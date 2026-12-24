@@ -50,6 +50,8 @@ def test_cli_help_exits_zero():
     assert "--source-dir" in res.stdout
     assert "--out" in res.stdout
     assert "--strict-release-gate" in res.stdout
+    assert "--mode" in res.stdout
+    assert "--baseline-json" in res.stdout
 
 
 def test_utf8_no_bom_helper():
@@ -182,3 +184,219 @@ def test_tool_output_spooled_filter_gate():
     )
     assert res.get("jev_calls", 0) == 0
     assert res.get("bytes_saved_verified", 0) == 0
+
+
+def _make_fake_run(mod, *, capabilities_ok: bool = True, jev_ok: bool = True, spool_ok: bool = True, smartscript_ok: bool = True):
+    def fake_run(cmd, *, cwd=None, env=None, timeout=120):
+        cmd_str = " ".join(str(c) for c in cmd)
+        if "-m venv" in cmd_str:
+            venv_dir = Path(cmd[-1])
+            py = mod._venv_python(venv_dir)
+            py.parent.mkdir(parents=True, exist_ok=True)
+            py.write_text("", encoding="utf-8")
+            fp = mod._venv_fractalpus(venv_dir)
+            fp.write_text("", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+        if "pip install" in cmd_str:
+            return subprocess.CompletedProcess(cmd, 0, b"installed", b"")
+        if "importlib.metadata" in cmd_str:
+            return subprocess.CompletedProcess(cmd, 0, b"2.15.0\n", b"")
+        if "sys.prefix" in cmd_str:
+            return subprocess.CompletedProcess(cmd, 0, str(REPO_ROOT).encode("utf-8"), b"")
+        if "capabilities --json --out" in cmd_str:
+            if not capabilities_ok:
+                return subprocess.CompletedProcess(cmd, 1, b"", b"missing capability")
+            out_idx = cmd.index("--out") + 1
+            Path(cmd[out_idx]).write_text('{"capabilities": []}', encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, b"{}", b"")
+        if "jev_gates.audit_done_receipt" in cmd_str:
+            if not jev_ok:
+                return subprocess.CompletedProcess(cmd, 1, b"", b"jev_gates missing")
+            return subprocess.CompletedProcess(cmd, 0, b'{"pos": {"ok": true}, "neg": {"ok": false}}', b"")
+        if "filter_tool_output" in cmd_str:
+            if not spool_ok:
+                return subprocess.CompletedProcess(cmd, 1, b"", b"spool filter missing")
+            return subprocess.CompletedProcess(cmd, 0, b'{"action": "passthrough", "bytes_saved_verified": 0, "jev_calls": 0}', b"")
+        if "SmartScriptCompiler" in cmd_str:
+            if not smartscript_ok:
+                return subprocess.CompletedProcess(cmd, 1, b"", b"smartscript missing")
+            return subprocess.CompletedProcess(cmd, 0, b'{"compiler_ready": true, "index_type": "dict"}', b"")
+        return subprocess.CompletedProcess(cmd, 0, b"{}", b"")
+
+    return fake_run
+
+
+def test_mode_cli_flags_and_baseline_json(tmp_path: Path):
+    mod = _load_harness()
+    fake_wheel = tmp_path / "fractalpus-2.15.0-py3-none-any.whl"
+    fake_wheel.write_bytes(b"fake-wheel")
+
+    custom_baseline = tmp_path / "baseline_v214.json"
+    custom_baseline.write_text(
+        json.dumps(
+            {
+                "version": "2.14.0",
+                "control_variables": {
+                    "model_config": "custom-tier-routing",
+                    "task_id": "nat-custom-002",
+                    "task_difficulty": "hard",
+                    "resource_budget": {"max_turns": 15, "max_tokens": 50000},
+                },
+                "telemetry": {
+                    "organic_discovery_events": 2,
+                    "operator_interventions": 4,
+                    "completion_rate": 0.75,
+                    "coordination_latency_sec": 18.0,
+                    "unnecessary_model_calls": 5,
+                    "compiled_skill_reuse_count": 1,
+                    "context_and_recovery_events": 2,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_mech = tmp_path / "report_mech.json"
+    with patch.object(mod, "_run", side_effect=_make_fake_run(mod)):
+        rc_mech = mod.main(["--wheel", str(fake_wheel), "--mode", "mechanistic", "--out", str(out_mech)])
+    assert rc_mech == 0
+    rep_mech = json.loads(out_mech.read_text(encoding="utf-8"))
+    assert rep_mech["mode"] == "mechanistic"
+    assert rep_mech["mechanistic_results"]["status"] == "passed"
+    assert rep_mech["naturalistic_results"]["status"] == "skipped"
+    assert rep_mech["comparative_telemetry"] == {}
+
+    out_nat = tmp_path / "report_nat.json"
+    with patch.object(mod, "_run", side_effect=_make_fake_run(mod)):
+        rc_nat = mod.main(["--wheel", str(fake_wheel), "--mode", "naturalistic", "--out", str(out_nat)])
+    assert rc_nat == 0
+    rep_nat = json.loads(out_nat.read_text(encoding="utf-8"))
+    assert rep_nat["mode"] == "naturalistic"
+    assert rep_nat["mechanistic_results"]["status"] == "skipped"
+    assert rep_nat["naturalistic_results"]["status"] == "passed"
+    assert rep_nat["comparative_telemetry"]["baseline_version"] == "2.14.0"
+
+    out_both = tmp_path / "report_both.json"
+    with patch.object(mod, "_run", side_effect=_make_fake_run(mod)):
+        rc_both = mod.main(
+            ["--wheel", str(fake_wheel), "--mode", "both", "--baseline-json", str(custom_baseline), "--out", str(out_both)]
+        )
+    assert rc_both == 0
+    rep_both = json.loads(out_both.read_text(encoding="utf-8"))
+    assert rep_both["mode"] == "both"
+    assert rep_both["mechanistic_results"]["status"] == "passed"
+    assert rep_both["naturalistic_results"]["status"] == "passed"
+    assert rep_both["comparative_telemetry"]["control_variables"]["model_config"] == "custom-tier-routing"
+    assert rep_both["comparative_telemetry"]["control_variables"]["task_id"] == "nat-custom-002"
+    assert rep_both["comparative_telemetry"]["deltas"]["operator_interventions_delta"] == -4
+
+
+def test_strict_release_gate_fails_on_skip_and_passes_when_all_live(tmp_path: Path):
+    mod = _load_harness()
+    fake_wheel = tmp_path / "fractalpus-2.15.0-py3-none-any.whl"
+    fake_wheel.write_bytes(b"fake-wheel")
+
+    # 1. --strict-release-gate without --live -> live_results has status="skipped" -> MUST fail
+    out_no_live = tmp_path / "strict_no_live.json"
+    with patch.object(mod, "_run", side_effect=_make_fake_run(mod)):
+        rc_no_live = mod.main(["--wheel", str(fake_wheel), "--strict-release-gate", "--out", str(out_no_live)])
+    rep_no_live = json.loads(out_no_live.read_text(encoding="utf-8"))
+    assert rc_no_live != 0
+    assert rep_no_live["gate_passed"] is False
+    assert rep_no_live["overall_pass"] is False
+    assert rep_no_live["exit_code"] != 0
+
+    # 2. --strict-release-gate with --live, but a fault check fails/skips -> MUST fail
+    out_cap_fail = tmp_path / "strict_cap_fail.json"
+    with patch.object(mod, "_run", side_effect=_make_fake_run(mod, capabilities_ok=False)):
+        rc_cap_fail = mod.main(["--wheel", str(fake_wheel), "--live", "--strict-release-gate", "--out", str(out_cap_fail)])
+    rep_cap_fail = json.loads(out_cap_fail.read_text(encoding="utf-8"))
+    assert rc_cap_fail != 0
+    assert rep_cap_fail["gate_passed"] is False
+    assert rep_cap_fail["overall_pass"] is False
+    assert rep_cap_fail["exit_code"] != 0
+
+    # 3. --strict-release-gate with --live and all checks passing -> MUST pass
+    out_all_ok = tmp_path / "strict_all_ok.json"
+    with patch.object(mod, "_run", side_effect=_make_fake_run(mod)):
+        rc_all_ok = mod.main(["--wheel", str(fake_wheel), "--live", "--strict-release-gate", "--out", str(out_all_ok)])
+    rep_all_ok = json.loads(out_all_ok.read_text(encoding="utf-8"))
+    assert rc_all_ok == 0
+    assert rep_all_ok["gate_passed"] is True
+    assert rep_all_ok["overall_pass"] is True
+    assert rep_all_ok["exit_code"] == 0
+
+
+def test_negative_deliverable_rejection_jev_gates(tmp_path: Path):
+    scripts_dir = str(REPO_ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import jev_gates
+
+    present_file = tmp_path / "deliverable.py"
+    present_file.write_text("VALUE = 1\n", encoding="utf-8")
+    missing_file = tmp_path / "missing_deliverable.py"
+
+    pos_receipt = {
+        "status": "done",
+        "deliverables": [str(present_file)],
+        "tests_passed": True,
+        "verified_files": [str(present_file)],
+    }
+    neg_receipt = {
+        "status": "done",
+        "deliverables": [str(missing_file)],
+        "tests_passed": True,
+        "verified_files": [],
+    }
+
+    r_pos = jev_gates.audit_done_receipt(pos_receipt, live=False)
+    r_neg = jev_gates.audit_done_receipt(neg_receipt, live=False)
+    assert isinstance(r_pos, dict)
+    assert isinstance(r_neg, dict)
+    assert r_neg.get("ok", False) is False
+    assert r_neg.get("claims_match_receipts", False) is False
+
+
+def test_naturalistic_acceptance_and_comparative_telemetry_schema(tmp_path: Path):
+    mod = _load_harness()
+    res = mod.run_naturalistic_acceptance(
+        temp_root=tmp_path,
+        wheel_version="2.15.0",
+        live=False,
+    )
+
+    nat_repo = tmp_path / "repos" / "naturalistic_repo"
+    assert nat_repo.is_dir()
+    assert not (nat_repo / ".ops").exists()
+
+    prompt = res["objective_prompt"]
+    assert "fractalpus init" not in prompt.lower()
+    assert "fractalpus bus" not in prompt.lower()
+    assert "multiply" in prompt
+
+    expected_metrics = {
+        "organic_discovery_events",
+        "operator_interventions",
+        "completion_rate",
+        "coordination_latency_sec",
+        "unnecessary_model_calls",
+        "compiled_skill_reuse_count",
+        "context_and_recovery_events",
+    }
+    assert expected_metrics.issubset(res["telemetry"].keys())
+
+    expected_controls = {"model_config", "task_id", "resource_budget", "repo_template_hash"}
+    assert expected_controls.issubset(res["control_variables"].keys())
+
+    comp = res["comparative_telemetry"]
+    assert comp["baseline_version"] == "2.14.0"
+    assert comp["candidate_version"] == "2.15.0"
+    assert comp["control_variables_enforced"] is True
+    assert expected_metrics.issubset(comp["baseline"].keys())
+    assert expected_metrics.issubset(comp["candidate"].keys())
+    assert {
+        "operator_interventions_delta",
+        "completion_rate_delta",
+        "unnecessary_model_calls_delta",
+    }.issubset(comp["deltas"].keys())

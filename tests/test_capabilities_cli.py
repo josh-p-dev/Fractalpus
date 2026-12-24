@@ -305,3 +305,24 @@ def test_capabilities_pcp_and_all_subsystems_available(tmp_path: Path, monkeypat
     assert cli_data["subsystems"]["pcp"]["available"] is True
     for name in expected:
         assert cli_data["subsystems"][name]["available"] is True, f"{name} should be available in CLI output"
+
+
+def test_preset_updates_models_and_preset_field(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = tmp_path / "preset_repo"
+    repo.mkdir()
+    _init_git_repo(repo, commit=True)
+    (repo / ".ops").mkdir()
+    cfg_path = repo / ".ops" / "fractalpus.json"
+    cfg_path.write_text(
+        json.dumps({"schema_version": "2", "preset": "eco", "models": {"l0": "old-model"}}),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(sys, "argv", ["fractalpus", "preset", "balanced", "--repo", str(repo)])
+    rc = fractalpus_cli.main()
+    assert rc == 0
+
+    updated = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert updated["preset"] == "balanced"
+    assert updated["models"] != {"l0": "old-model"}
+    assert "l0" in updated["models"]

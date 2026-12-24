@@ -65,6 +65,7 @@ fractalpus upgrade --all-repos
 - `fractalpus onboard`: `[repo_dir] [--auto] [--json]` — guided repository onboarding and readiness verification
 - `fractalpus models`: `set` (`--l0`..`--l3-subagent`, `--worker`, `--ban`), `show`
 - `fractalpus oss-shield`: run OSS hygiene and zero-leakage shield checks (`--repo`, `--json`)
+- `fractalpus peer-review`: `enable|disable|status|run [--harness claude-code|codex] [--pr <num>] [--json]` — unified cross-harness PR peer review (`scripts/peer_reviewer.py`)
 - `fractalpus preset`: list/apply `balanced`, `frontier-heavy`, `budget-fast` (`--list`, `--repo`, `--config`)
 - `fractalpus profile`: `[--ledger <path>] [--json]` — inspect cognitive trace profiler ledger and spend summaries
 - `fractalpus script`: `record`, `compile`, `run`, `list`, `inspect`, `heal`, `rollback`, `stats` — record, compile, run, list, inspect, heal, rollback, and stat SmartScripts
@@ -99,7 +100,7 @@ fractalpus upgrade --all-repos
 
 ## 16 Bundled Skills (`skills/*/SKILL.md`)
 
-`astra-sniper`, `borax-party`, `chief-of-staff`, `cul`, `gh-board`, `init-org`, `l0`, `l1`, `l2`, `l3`, `/ops-delegate`, `pcp`, `research-plan`, `rsi-loop`, `shift-handoff`, `upgrade` (`/upgrade`).
+`astra-sniper`, `borax-party`, `chief-of-staff`, `cul`, `gh-board`, `init-org`, `l0`, `l1`, `l2`, `l3`, `/ops-delegate`, `pcp`, `peer-reviewer`, `research-plan`, `rsi-loop`, `shift-handoff`, `upgrade` (`/upgrade`).
 
 ## RSI Ethos
 

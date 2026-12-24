@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import pytest
 
-from fractalpus.experiment_scientist import ExperimentScientist
+from fractalpus.rsi.experiment import ExperimentScientist
 from fractalpus.holdout_gate import (
     DEFAULT_HOLDOUT_PACK_PATH,
     FORBIDDEN_LEAK_FIELDS,
@@ -93,7 +93,7 @@ def test_holdout_regression_auto_reverts_and_blocks_promotion(tmp_path: Path) ->
 
     receipt_path = tmp_path / "regress_receipt.json"
     scientist = ExperimentScientist(state_dir=tmp_path / "state")
-    with patch("fractalpus.experiment_scientist.promote_winner") as mock_promote:
+    with patch("fractalpus.rsi.lineage.promote_winner") as mock_promote:
         with pytest.raises(ValueError, match="Holdout promotion gate auto_revert"):
             scientist.promote_winner(
                 proposal={"proposal_id": "p-1"},
@@ -129,7 +129,7 @@ def test_pass1_astra_fail_auto_reverts_and_blocks_promotion(tmp_path: Path) -> N
     assert "pass1_astra_failed" in receipt.reasons
 
     scientist = ExperimentScientist(state_dir=tmp_path / "state")
-    with patch("fractalpus.experiment_scientist.promote_winner") as mock_promote:
+    with patch("fractalpus.rsi.lineage.promote_winner") as mock_promote:
         with pytest.raises(ValueError, match="pass1_astra_failed"):
             scientist.promote_winner(
                 proposal={"proposal_id": "p-2"},
@@ -239,7 +239,7 @@ def test_missing_receipt_fails_closed(tmp_path: Path) -> None:
         verify_holdout_receipt(None)
 
     scientist = ExperimentScientist(state_dir=tmp_path / "state")
-    with patch("fractalpus.experiment_scientist.promote_winner") as mock_promote:
+    with patch("fractalpus.rsi.lineage.promote_winner") as mock_promote:
         with pytest.raises(ValueError, match="missing_holdout_receipt"):
             scientist.promote_winner(
                 proposal={"proposal_id": "prop-1386", "proposal_digest": "p-dig"},

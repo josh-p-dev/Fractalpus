@@ -12,7 +12,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts import prior_art_consult as pac  # noqa: E402
+from scripts import graveyard_graph as pac  # noqa: E402
 
 
 def test_graveyard_matching_and_corrupt_line(tmp_path: pathlib.Path) -> None:
@@ -151,7 +151,7 @@ def test_cli_main_emits_valid_json(
         json.dumps({"id": "scar-cli", "signature": "prior-art-search"}) + "\n",
         encoding="utf-8",
     )
-    exit_code = pac.main(
+    exit_code = pac.consult_main(
         [
             "--keywords",
             "prior-art",

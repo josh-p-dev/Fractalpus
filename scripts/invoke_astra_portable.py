@@ -55,7 +55,7 @@ _emit_summary = _load_sibling_module("summary_emitter").emit_summary
 
 pcp_engine = _try_load_sibling_module("pcp_engine")
 jev_gates = _try_load_sibling_module("jev_gates")
-astra_scar_harvester = _try_load_sibling_module("astra_scar_harvester")
+astra_scar_harvester = _try_load_sibling_module("scar_harvester")
 
 DEFAULT_MODEL = config_loader.resolve_model("peer_sniper", cwd=_DEFAULT_POLICY_ROOT)
 DEFAULT_EFFORT = str(

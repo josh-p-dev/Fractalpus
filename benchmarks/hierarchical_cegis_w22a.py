@@ -38,7 +38,7 @@ from fractalpus.invention_synthesizer import (
     eval_ast,
 )
 from fractalpus.proof_verifier import Interval, certify_capsule
-from fractalpus.stigmergy_compiler import compile_fsm_smartscript, execute_fsm
+from fractalpus.smartscripts._primitives import compile_fsm_smartscript, execute_fsm
 
 DEFAULT_SEED = 20260422
 PILOT_N = 8

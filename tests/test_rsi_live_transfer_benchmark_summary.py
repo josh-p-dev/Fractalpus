@@ -8,10 +8,10 @@ import sys
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
-if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-import rsi_live_transfer_benchmark as bench  # noqa: E402
+from benchmarks.rsi import rsi_live_transfer_benchmark as bench  # noqa: E402
 
 
 def test_offline_summary_cli_single_line_json(capsys, tmp_path: Path) -> None:

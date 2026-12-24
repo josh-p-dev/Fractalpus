@@ -1885,13 +1885,7 @@ def __getattr__(name: str) -> Any:
             )
             return _forge
         except ImportError:
-            try:
-                from fractalpus.coevolution_forge import (  # type: ignore[import-not-found]
-                    AnchoredCoevolutionForge as _forge,
-                )
-                return _forge
-            except ImportError:
-                return None
+            return None
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

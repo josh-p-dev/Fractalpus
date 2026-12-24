@@ -24,8 +24,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts import live_topology_race as ltr
-from scripts import octopus_cycle as oc
+from scripts import speculative_race as ltr
+from benchmarks.rsi import octopus_cycle as oc
 
 
 def _write_octopus_stubs(tmp_path: Path) -> tuple[Path, Path, Path, Path]:

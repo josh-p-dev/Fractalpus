@@ -21,9 +21,9 @@ if str(REPO_ROOT) not in sys.path:
 
 from benchmarks.alchemy_grid import paired_sign_flip_permutation_pvalue
 from benchmarks.wire_protocol_bench import wilson_ci
-from fractalpus.skill_compiler import CompilationGateError
-from fractalpus.stigmergy_compiler import (
-    PheromoneBlackboard,
+from fractalpus.pheromones import PheromoneBlackboard
+from fractalpus.smartscripts._primitives import (
+    CompilationGateError,
     compile_fsm_smartscript,
     compute_behavior_freedom,
     execute_fsm,

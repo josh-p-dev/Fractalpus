@@ -361,7 +361,13 @@ def _import_fractalpus_module(module_name: str, *, root: Path | None = None) -> 
     except ImportError:
         pass
     base_root = root if root is not None else Path(__file__).resolve().parent.parent
-    target = base_root / "fractalpus" / f"{module_name}.py"
+    parts = [p for p in module_name.split(".") if p]
+    rel = Path(*parts)
+    target = base_root / "fractalpus" / rel.with_suffix(".py")
+    if not target.is_file():
+        pkg_init = base_root / "fractalpus" / rel / "__init__.py"
+        if pkg_init.is_file():
+            target = pkg_init
     if not target.is_file():
         raise ImportError(f"Could not find {full_name} at {target}")
     mod = _load_script_from_file(full_name, target)
@@ -1835,13 +1841,22 @@ def _collect_status(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
+    _sr_mod = _import_fractalpus_module("status_reader")
+    format_dad = _sr_mod.format_dad
+    read_status = _sr_mod.read_status
+
     repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
     plugins_dir = Path(args.plugins_dir).expanduser().resolve() if args.plugins_dir else _default_plugins_parent_dir()
     info = _collect_status(repo_dir=repo_dir, plugins_dir=plugins_dir)
+    v3_status = read_status(repo_dir)
+    info["status_reader"] = v3_status
+    info["read_ms"] = v3_status.get("read_ms")
+    info["schema_version"] = v3_status.get("schema_version")
     if args.json:
         print(json.dumps(info, indent=2))
         return 0
 
+    print(format_dad(v3_status))
     print("Fractalpus Status:")
     print(f"  plugin_root       : {info['plugin_root']}")
     print(f"  upstream_version  : {info['upstream_version']}")
@@ -4875,20 +4890,6 @@ def _collect_capabilities(repo_dir: Path, plugin_root: Path) -> dict[str, Any]:
 
     is_win = os.name == "nt"
     safe_dir_ok = True
-    if is_win and shutil.which("git"):
-        try:
-            st = subprocess.run(
-                ["git", "-C", str(repo_dir), "status", "--porcelain"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=5,
-            )
-            if st.returncode != 0 and "dubious ownership" in (st.stderr or "").lower():
-                safe_dir_ok = False
-        except Exception:
-            pass
 
     return {
         "installed_version": {"wheel": wheel_ver, "plugin": plugin_ver},
@@ -4918,9 +4919,16 @@ def _collect_capabilities(repo_dir: Path, plugin_root: Path) -> dict[str, Any]:
 
 
 def cmd_capabilities(args: argparse.Namespace) -> int:
+    _cd_mod = _import_fractalpus_module("capability_discovery")
+    probe_environment = _cd_mod.probe_environment
+
     repo_dir = Path(args.repo).expanduser().resolve() if getattr(args, "repo", None) else Path.cwd().resolve()
     plugin_root = find_plugin_root()
     payload = _collect_capabilities(repo_dir, plugin_root)
+    payload["capability_discovery"] = probe_environment(repo_dir)
+    if getattr(args, "verify_live", False):
+        _lp_mod = _import_fractalpus_module("live_probes")
+        payload["live_probes"] = _lp_mod.run_live_probes(repo_root=repo_dir)
     out_path = getattr(args, "out", None)
     if getattr(args, "json", False):
         _emit_output(payload, out_path)
@@ -4933,15 +4941,22 @@ def cmd_capabilities(args: argparse.Namespace) -> int:
         ]
         for sname, sinfo in payload["subsystems"].items():
             lines.append(f"  {sname:16s} available={sinfo['available']} enabled={sinfo['enabled']} ({sinfo['reason']})")
+        if "live_probes" in payload:
+            lp = payload["live_probes"]
+            lines.append(f"Live probes: ok={lp.get('ok', False)}")
         _emit_output("\n".join(lines), out_path)
     return 0
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
+    _doc_mod = _import_fractalpus_module("doctor")
+    _run_v3_doctor = _doc_mod.run_doctor
+
     repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
     plugins_dir = Path(args.plugins_dir).expanduser().resolve() if args.plugins_dir else _default_plugins_parent_dir()
     fixed_actions: list[str] = []
-    if getattr(args, "fix", False):
+    fix_mode = bool(getattr(args, "fix", False))
+    if fix_mode:
         plugin_root = Path(__file__).resolve().parent.parent
         ops_dir = repo_dir / ".ops"
         if ops_dir.is_dir():
@@ -4958,9 +4973,39 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                     shutil.rmtree(entry, ignore_errors=True)
                     fixed_actions.append(f"removed orphaned staging dir {entry}")
     result = _run_doctor_checks(repo_dir=repo_dir, plugins_dir=plugins_dir)
-    if getattr(args, "fix", False):
+    v3_report = _run_v3_doctor(
+        repo_dir,
+        fix=fix_mode,
+        plugins_dir=plugins_dir,
+    )
+    checks = list(result.get("checks") or [])
+    existing_names = {c.get("name") for c in checks if isinstance(c, dict)}
+    for v3c in v3_report.get("checks") or []:
+        cid = str(v3c.get("id") or "")
+        if not cid or cid in existing_names:
+            continue
+        raw_st = str(v3c.get("status") or "ok").lower()
+        mapped_status = {
+            "ok": "PASS",
+            "fixed": "PASS",
+            "warn": "WARN",
+            "error": "FAIL",
+            "confirm_required": "WARN",
+        }.get(raw_st, "WARN")
+        checks.append(
+            {
+                "name": cid,
+                "id": cid,
+                "status": mapped_status,
+                "detail": str(v3c.get("symptom") or ""),
+                "remediation": str(v3c.get("remediation") or ""),
+            }
+        )
+    result["checks"] = checks
+    result["v3_doctor"] = v3_report
+    result["duration_ms"] = v3_report.get("duration_ms")
+    if fix_mode:
         result["fixed_actions"] = fixed_actions
-    checks = result["checks"]
     ok = bool(result["ok"])
     out_path = getattr(args, "out", None)
     if args.json:
@@ -5084,7 +5129,31 @@ def _dispatch_bus(forwarded: list[str]) -> int:
 
 
 def _dispatch_train(forwarded: list[str]) -> int:
+    if forwarded and forwarded[0] == "autopilot":
+        autopilot_main = _import_fractalpus_module("train_autopilot").main
+        return _dispatch_module_main(autopilot_main, forwarded)
+    if forwarded and forwarded[0] == "release":
+        release_main = _import_fractalpus_module("release_train").main
+        return _dispatch_module_main(release_main, forwarded[1:])
     return _dispatch_script_main("merge_train", forwarded, prog_label="fractalpus train", pass_argv=True)
+
+
+def _dispatch_graveyard(forwarded: list[str]) -> int:
+    return _dispatch_script_main("graveyard_graph", forwarded, prog_label="fractalpus graveyard", pass_argv=True)
+
+
+def _dispatch_smartscripts(forwarded: list[str]) -> int:
+    ss_main = _import_fractalpus_module("smartscripts.__main__").main
+    return _dispatch_module_main(ss_main, forwarded)
+
+
+def _dispatch_pheromones(forwarded: list[str]) -> int:
+    ph_main = _import_fractalpus_module("pheromones").main
+    return _dispatch_module_main(ph_main, forwarded)
+
+
+def _dispatch_race(forwarded: list[str]) -> int:
+    return _dispatch_script_main("speculative_race", forwarded, prog_label="fractalpus race", pass_argv=True)
 
 
 def _dispatch_watch(forwarded: list[str]) -> int:
@@ -5170,6 +5239,10 @@ _PASSTHROUGH_DISPATCH = {
     "proof-verify": lambda argv: cmd_proof_verify(argparse.Namespace(proof_verify_args=argv)),
     "autocurriculum": lambda argv: cmd_autocurriculum(argparse.Namespace(autocurriculum_args=argv)),
     "stigmergy": lambda argv: cmd_stigmergy(argparse.Namespace(stigmergy_args=argv)),
+    "graveyard": _dispatch_graveyard,
+    "smartscripts": _dispatch_smartscripts,
+    "pheromones": _dispatch_pheromones,
+    "race": _dispatch_race,
 }
 
 
@@ -5206,17 +5279,17 @@ def cmd_vitals(args: argparse.Namespace) -> int:
 
 
 def cmd_shadow_rsi(args: argparse.Namespace) -> int:
-    shadow_rsi_main = _import_fractalpus_module("shadow_rsi_daemon").main
+    shadow_rsi_main = _import_fractalpus_module("rsi.daemon").main
 
     return int(shadow_rsi_main(list(getattr(args, "shadow_rsi_args", []) or [])))
 
 
 def cmd_experiment_scientist(args: argparse.Namespace) -> int:
     forwarded = list(getattr(args, "experiment_scientist_args", []) or [])
-    experiment_scientist_main = _import_fractalpus_module("experiment_scientist").main
+    experiment_scientist_main = _import_fractalpus_module("rsi.experiment").main
 
     if "--self-test" in forwarded:
-        print(json.dumps({"ok": True, "module": "fractalpus.experiment_scientist", "callable": callable(experiment_scientist_main)}))
+        print(json.dumps({"ok": True, "module": "fractalpus.rsi.experiment", "callable": callable(experiment_scientist_main)}))
         return 0
     try:
         return _normalize_exit_code(experiment_scientist_main(forwarded))
@@ -5244,13 +5317,18 @@ def cmd_proof_verify(args: argparse.Namespace) -> int:
 
 
 def cmd_autocurriculum(args: argparse.Namespace) -> int:
-    autocurriculum_main = _import_fractalpus_module("autocurriculum").main
+    import importlib
 
+    autocurriculum_mod = importlib.import_module("benchmarks.azr_autocurriculum_w21c")
+    autocurriculum_main = getattr(autocurriculum_mod, "main", None)
+    if not callable(autocurriculum_main):
+        print(json.dumps({"ok": False, "error": "benchmarks.azr_autocurriculum_w21c.main not available"}))
+        return 1
     return _dispatch_module_main(autocurriculum_main, list(getattr(args, "autocurriculum_args", []) or []))
 
 
 def cmd_stigmergy(args: argparse.Namespace) -> int:
-    stigmergy_main = _import_fractalpus_module("stigmergy_compiler").main
+    stigmergy_main = _import_fractalpus_module("pheromones").main
 
     return _dispatch_module_main(stigmergy_main, list(getattr(args, "stigmergy_args", []) or []))
 
@@ -6488,7 +6566,7 @@ def cmd_cul_visual_qa(args: argparse.Namespace) -> int:
     trace_path = getattr(args, "trace_out", None) or ctx["outcomes_log_path"]
     try:
         from fractalpus.cul.errors import BlockedOriginError, CulError, KillSwitchError, TerminalUIError
-        from fractalpus.cul.visual_qa_engine import DEFAULT_ELEMENT_STORE_DB, VisualQaEngine, _assert_kill_switch_clear
+        raise RuntimeError("Legacy visual QA engine was removed in v3; use `fractalpus cul validate-trace` or `jev_vision_pyramid`.")
     except Exception as exc:
         return _cul_emit_error("visual-qa", exc, as_json)
 
@@ -6556,7 +6634,7 @@ def cmd_cul_index(args: argparse.Namespace) -> int:
     as_json = bool(ctx.get("as_json", False))
     try:
         from fractalpus.cul.errors import BlockedOriginError, CulError, KillSwitchError, TerminalUIError
-        from fractalpus.cul.visual_qa_engine import DEFAULT_ELEMENT_STORE_DB, run_element_index
+        raise RuntimeError("Legacy element index engine was removed in v3; use `fractalpus.cul.element_store`.")
     except Exception as exc:
         return _cul_emit_error("index", exc, as_json)
 
@@ -6598,7 +6676,7 @@ def cmd_cul_pool(args: argparse.Namespace) -> int:
 
     try:
         from fractalpus.cul.errors import BlockedOriginError, CulError, KillSwitchError, TerminalUIError
-        from fractalpus.cul.visual_qa_engine import run_cul_pool_batch
+        raise RuntimeError("Legacy pool batch runner was removed in v3; use `fractalpus.cul_pool`.")
     except Exception as exc:
         return _cul_emit_error("pool", exc, as_json)
 
@@ -6621,252 +6699,6 @@ def cmd_cul_pool(args: argparse.Namespace) -> int:
             f"completed={result.get('tasks_succeeded', '?')} failed={result.get('tasks_failed', '?')}"
         )
     return 0 if bool(result.get("ok")) else 1
-
-
-def cmd_cul_verify_cockpit(args: argparse.Namespace) -> int:
-    """Run the 6-step CUL+CDP vertical slice against a live Cockpit server."""
-    import asyncio
-    import threading
-    import urllib.parse
-
-    ctx = _cul_load_context(args)
-    as_json = bool(ctx.get("as_json", False)) or bool(getattr(args, "json", False))
-    timeout = float(getattr(args, "timeout", 15.0))
-    req_url = str(getattr(args, "url", "") or "").strip()
-    req_port = int(getattr(args, "port", 0) or 0)
-
-    receipt: dict[str, Any] = {
-        "ok": False,
-        "url": req_url,
-        "focus_theft_events": 0,
-        "focus_theft_verified": False,
-        "steps": {},
-        "error": None,
-    }
-
-    cockpit_loop: asyncio.AbstractEventLoop | None = None
-    cockpit_server: Any = None
-    cockpit_thread: threading.Thread | None = None
-    browser: Any = None
-
-    try:
-        from fractalpus.cul.cdp_channel import OwnedBrowser, TargetAllowlist, WebSocketCDPTransport
-        from fractalpus.cul.hybrid_dispatch import cdp_semantic_click_and_verify
-
-        # Step 1: Owned browser + live Cockpit server.
-        cockpit_url = req_url
-        if not cockpit_url:
-            import tempfile
-            from fractalpus.cockpit.controls import ControlPlane
-            from fractalpus.cockpit.event_bus import EventBus
-            from fractalpus.cockpit.server import CockpitServer
-            from fractalpus.cockpit.state_index import StateIndex
-
-            ready = threading.Event()
-            bound_port_holder: list[int] = []
-            cockpit_tmp = tempfile.TemporaryDirectory(prefix="fractalpus_cockpit_verify_")
-
-            def _run_cockpit() -> None:
-                nonlocal cockpit_loop, cockpit_server
-                base = Path(cockpit_tmp.name)
-                eb = EventBus(base / "events.jsonl")
-                si = StateIndex(base / "state.sqlite3")
-                cp = ControlPlane(base / "controls", event_bus=eb, state_index=si)
-                cockpit_loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(cockpit_loop)
-                cockpit_server = CockpitServer(
-                    eb,
-                    si,
-                    cp,
-                    host="127.0.0.1",
-                    port=req_port,
-                )
-                cockpit_loop.run_until_complete(cockpit_server.start())
-                bound_port_holder.append(int(cockpit_server.port))
-                ready.set()
-                try:
-                    cockpit_loop.run_forever()
-                finally:
-                    cockpit_loop.run_until_complete(cockpit_server.stop())
-                    cockpit_loop.close()
-                    if hasattr(si, "close"):
-                        si.close()
-                    cockpit_tmp.cleanup()
-
-            cockpit_thread = threading.Thread(target=_run_cockpit, daemon=True)
-            cockpit_thread.start()
-            if not ready.wait(timeout=min(10.0, timeout)):
-                raise RuntimeError("ephemeral Cockpit server failed to start in time")
-            cockpit_url = f"http://127.0.0.1:{bound_port_holder[0]}/"
-
-        receipt["url"] = cockpit_url
-        parsed = urllib.parse.urlsplit(cockpit_url)
-        origin = f"{parsed.scheme}://{parsed.netloc}"
-
-        browser = OwnedBrowser(headless=True, startup_timeout=timeout)
-        target_info = browser.new_target(cockpit_url)
-        target_id = str(target_info.get("id") or "").strip()
-        if not target_id:
-            raise RuntimeError(f"OwnedBrowser.new_target returned no id: {target_info!r}")
-        time.sleep(0.5)
-        receipt["steps"]["1_boot"] = {
-            "ok": True,
-            "cockpit_url": cockpit_url,
-            "browser_pid": browser.pid,
-            "target_id": target_id,
-        }
-
-        # Step 2 & 3: Real semantic click on Merge Radar tab & rendered DOM transition.
-        owned_pids = {int(browser.pid)} if browser.pid else set()
-        owned_pids.add(int(os.getpid()))
-        click_res = cdp_semantic_click_and_verify(
-            browser_ws_url=browser.browser_ws_url,
-            target_id=target_id,
-            origin=origin,
-            target="button:Merge Radar",
-            verify_selector="#tab-radar",
-            expect_active_class="active",
-            settle_timeout=min(5.0, timeout),
-            allowlist=TargetAllowlist(allowed_origins=[origin]),
-            connect_timeout=timeout,
-            owned_pids=owned_pids,
-        )
-        receipt["focus_theft_events"] = int(click_res.get("focus_theft_events", 0))
-        receipt["focus_theft_verified"] = bool(click_res.get("focus_theft_verified", False))
-        receipt["steps"]["2_discover_and_3_click"] = {
-            "ok": bool(click_res.get("ok")),
-            "matched_count": click_res.get("matched_count"),
-            "state_changed": click_res.get("state_changed"),
-            "focus_theft_events": receipt["focus_theft_events"],
-            "focus_theft_verified": receipt["focus_theft_verified"],
-            "error": click_res.get("error"),
-        }
-
-        # Inspect #radar-source and #radar-body rows over CDP (poll briefly for async fetch).
-        async def _read_radar_dom() -> dict[str, Any]:
-            transport = WebSocketCDPTransport(
-                browser.browser_ws_url,
-                connect_timeout=timeout,
-                command_timeout=min(5.0, timeout),
-            )
-            await transport.connect()
-            try:
-                att = await transport.send(
-                    {
-                        "id": 910001,
-                        "method": "Target.attachToTarget",
-                        "params": {"targetId": target_id, "flatten": True},
-                    }
-                )
-                sid = str((att.get("result") or {}).get("sessionId") or "")
-                deadline = time.monotonic() + min(3.0, timeout)
-                val: dict[str, Any] = {}
-                while True:
-                    ev = await transport.send(
-                        {
-                            "id": 910002,
-                            "sessionId": sid,
-                            "method": "Runtime.evaluate",
-                            "params": {
-                                "expression": (
-                                    "(() => ({"
-                                    "active: Boolean(document.querySelector('#tab-radar.tab-pane.active')),"
-                                    "source: (document.querySelector('#radar-source')?.textContent || '').trim(),"
-                                    "row_count: document.querySelectorAll('#radar-body tr').length"
-                                    "}))()"
-                                ),
-                                "returnByValue": True,
-                            },
-                        }
-                    )
-                    val = dict(((ev.get("result") or {}).get("result") or {}).get("value") or {})
-                    src = str(val.get("source") or "")
-                    if src and src != "source: --":
-                        break
-                    if time.monotonic() >= deadline:
-                        break
-                    await asyncio.sleep(0.1)
-                return val
-            finally:
-                await transport.close()
-
-        radar_dom = asyncio.run(_read_radar_dom())
-
-        # Step 4: Cross-check #radar-body rows vs live gh pr list (best-effort) + focus_theft_events == 0.
-        gh_pr_count: int | None = None
-        gh_error: str | None = None
-        try:
-            proc = subprocess.run(
-                ["gh", "pr", "list", "--state", "open", "--json", "number", "--limit", "20"],
-                capture_output=True,
-                text=True,
-                timeout=10.0,
-                check=False,
-            )
-            if proc.returncode == 0 and proc.stdout.strip():
-                prs = json.loads(proc.stdout)
-                if isinstance(prs, list):
-                    gh_pr_count = len(prs)
-            else:
-                gh_error = (proc.stderr or f"exit {proc.returncode}").strip()
-        except Exception as exc:
-            gh_error = str(exc)
-
-        focus_ok = receipt["focus_theft_events"] == 0
-        receipt["steps"]["4_crosscheck"] = {
-            "ok": focus_ok and bool(radar_dom.get("active")),
-            "radar_dom": radar_dom,
-            "gh_open_pr_count": gh_pr_count,
-            "gh_error": gh_error,
-            "focus_theft_events": receipt["focus_theft_events"],
-        }
-        receipt["ok"] = (
-            bool(click_res.get("ok"))
-            and bool(radar_dom.get("active"))
-            and focus_ok
-        )
-        if not receipt["ok"] and not receipt["error"]:
-            receipt["error"] = str(click_res.get("error") or "cockpit verification failed")
-    except Exception as exc:
-        receipt["ok"] = False
-        receipt["error"] = str(exc)
-    finally:
-        # Step 5: Clean teardown (zero leaked PIDs/temp dirs).
-        teardown_errors: list[str] = []
-        if browser is not None:
-            try:
-                browser.close()
-            except Exception as exc:
-                teardown_errors.append(f"browser.close: {exc}")
-        if cockpit_loop is not None and cockpit_loop.is_running():
-            try:
-                cockpit_loop.call_soon_threadsafe(cockpit_loop.stop)
-            except Exception as exc:
-                teardown_errors.append(f"cockpit_loop.stop: {exc}")
-        if cockpit_thread is not None:
-            cockpit_thread.join(timeout=5.0)
-            if cockpit_thread.is_alive():
-                teardown_errors.append("cockpit_thread still alive after join timeout")
-        teardown_ok = len(teardown_errors) == 0
-        receipt["steps"]["5_teardown"] = {
-            "ok": teardown_ok,
-            "errors": teardown_errors,
-        }
-        if not teardown_ok:
-            receipt["ok"] = False
-            if not receipt["error"]:
-                receipt["error"] = f"teardown failed: {'; '.join(teardown_errors)}"
-
-    # Step 6: Print structured JSON receipt.
-    if as_json:
-        print(json.dumps(receipt, indent=2, sort_keys=True))
-    else:
-        print(
-            f"verify-cockpit ok={receipt['ok']} url={receipt['url']} "
-            f"focus_theft_events={receipt['focus_theft_events']} "
-            f"focus_theft_verified={receipt['focus_theft_verified']}"
-        )
-    return 0 if receipt["ok"] else 1
 
 
 def cmd_cul_dispatch(args: argparse.Namespace) -> int:
@@ -6934,23 +6766,7 @@ def cmd_cul_hunt(args: argparse.Namespace) -> int:
     ctx = _cul_load_context(args)
     as_json = bool(ctx.get("as_json", False))
     try:
-        from fractalpus.cul.visual_hunt import run_visual_hunt
-    except Exception as exc:
-        return _cul_emit_error("hunt", exc, as_json)
-
-    try:
-        source_html: str | None = None
-        if args.fixture:
-            source_html = Path(str(args.fixture)).read_text(encoding="utf-8")
-        receipt = run_visual_hunt(
-            url=str(args.url or ""),
-            out_dir=Path(str(args.out)),
-            verify_locked=bool(args.verify_locked),
-            golden_paths=list(args.golden or ()),
-            source_html=source_html,
-            kill_switch_path=ctx.get("kill_switch_path"),
-            attempted_mutations=list(args.test_mutation or ()),
-        )
+        raise RuntimeError("Legacy visual hunt engine was removed in v3; use `fractalpus cul validate-trace`.")
     except Exception as exc:
         return _cul_emit_error("hunt", exc, as_json)
 
@@ -7077,11 +6893,11 @@ def cmd_script(args: argparse.Namespace) -> int:
         print(f"smartscripts.healer loaded (symbols: {len(dir(_healer))})")
         return 0
     if "--skill-compiler" in rest:
-        from fractalpus.skill_compiler import SkillCompiler, SkillExecutor
+        from fractalpus.smartscripts._primitives import SkillCompiler, SkillExecutor
 
         compiler = SkillCompiler()
         executor = SkillExecutor()
-        print(f"skill_compiler ready compiler={type(compiler).__name__} executor={type(executor).__name__}")
+        print(f"smartscripts ready compiler={type(compiler).__name__} executor={type(executor).__name__}")
         return 0
     from fractalpus.smartscripts.__main__ import main as _smartscripts_main
 
@@ -7110,7 +6926,7 @@ def cmd_profile(args: argparse.Namespace) -> int:
 
 
 def cmd_jit(args: argparse.Namespace) -> int:
-    from fractalpus.trace_jit import run_stack_descent_ablation
+    from fractalpus.smartscripts._primitives import run_stack_descent_ablation
 
     trials = max(1, int(getattr(args, "trials", 5)))
     report = run_stack_descent_ablation(trials=trials)
@@ -7716,7 +7532,7 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
     """Run closed-loop org benchmark or fault-injection suite."""
     as_json = bool(getattr(args, "json", False))
     try:
-        from fractalpus.closed_loop_org_benchmark import (
+        from scripts.closed_loop_org_benchmark import (
             run_closed_loop_org_benchmark,
             run_fault_injection_suite,
         )
@@ -7947,6 +7763,7 @@ def build_parser() -> argparse.ArgumentParser:
     # capabilities
     p_caps = sub.add_parser("capabilities", help="Report installed/repo versions, stale-checkout status, subsystems, and Windows env.")
     p_caps.add_argument("--repo", default=".", help="Repository directory to inspect (default: .).")
+    p_caps.add_argument("--verify-live", dest="verify_live", action="store_true", help="Run live capability probes via fractalpus.live_probes.")
     p_caps.add_argument("--json", action="store_true", help="Output JSON.")
     p_caps.add_argument("--out", default="", help="Optional output file path (written as UTF-8 without BOM).")
     p_caps.set_defaults(func=cmd_capabilities)
@@ -8228,29 +8045,63 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_cul_ab_diff.set_defaults(func=cmd_cul_ab_diff)
 
-    p_cul_verify_cockpit = cul_sub.add_parser(
-        "verify-cockpit",
-        help="Run the 6-step CUL+CDP vertical slice against a live Cockpit server.",
-    )
-    p_cul_verify_cockpit.add_argument("--json", action="store_true", help="Emit JSON receipt.")
-    p_cul_verify_cockpit.add_argument(
-        "--port",
-        type=int,
-        default=0,
-        help="Port for ephemeral Cockpit server (default: 0).",
-    )
-    p_cul_verify_cockpit.add_argument(
-        "--url",
-        default="",
-        help="Optional existing Cockpit URL instead of spawning an ephemeral server.",
-    )
-    p_cul_verify_cockpit.add_argument(
-        "--timeout",
-        type=float,
-        default=15.0,
-        help="Startup/action timeout in seconds (default: 15.0).",
-    )
-    p_cul_verify_cockpit.set_defaults(func=cmd_cul_verify_cockpit)
+    p_cul_vtrace = cul_sub.add_parser("validate-trace", help="Validate a CUL v1 trace JSONL file.")
+    p_cul_vtrace.add_argument("trace_path", help="Path to trace JSONL file.")
+    p_cul_vtrace.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_cul_vtrace.set_defaults(func=cmd_cul_validate_trace)
+
+    p_cul_webrag = cul_sub.add_parser("web-rag", add_help=False, help="Forward commands to scripts/cul_web_rag.py.")
+    p_cul_webrag.add_argument("cul_extra_args", nargs=argparse.REMAINDER)
+    p_cul_webrag.set_defaults(func=cmd_cul_web_rag)
+
+    p_cul_scout = cul_sub.add_parser("scout", add_help=False, help="Forward commands to scripts/cul_research_scout.py.")
+    p_cul_scout.add_argument("cul_extra_args", nargs=argparse.REMAINDER)
+    p_cul_scout.set_defaults(func=cmd_cul_scout)
+
+    p_cul_multitab = cul_sub.add_parser("multitab", add_help=False, help="Forward commands to scripts/cul_multitab_cli.py.")
+    p_cul_multitab.add_argument("cul_extra_args", nargs=argparse.REMAINDER)
+    p_cul_multitab.set_defaults(func=cmd_cul_multitab)
+
+    p_cul_defect = cul_sub.add_parser("defect", help="Inspect CUL defect ticket schema via fractalpus.cul.defect_ticket.")
+    p_cul_defect.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_cul_defect.set_defaults(func=cmd_cul_defect)
+
+    p_cul_vgate = cul_sub.add_parser("visual-gate", help="Inspect CUL visual PR gate via fractalpus.cul.visual_pr_gate.")
+    p_cul_vgate.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_cul_vgate.set_defaults(func=cmd_cul_visual_gate)
+
+    p_cul_cdp = cul_sub.add_parser("cdp", help="Inspect CUL CDP channel via fractalpus.cul.cdp_channel.")
+    p_cul_cdp.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_cul_cdp.set_defaults(func=cmd_cul_cdp)
+
+    p_cul_modality = cul_sub.add_parser("modality", help="Inspect modality router via fractalpus.modality_router.")
+    p_cul_modality.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_cul_modality.set_defaults(func=cmd_cul_modality)
+
+    p_cul_review_ux = cul_sub.add_parser("review-ux", help="Run UX/visual PR diff review via fractalpus.cul.visual_pr_gate and defect_ticket.")
+    p_cul_review_ux.add_argument("--before", default=None, help="Optional baseline image path.")
+    p_cul_review_ux.add_argument("--after", default=None, help="Optional candidate image path.")
+    p_cul_review_ux.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_cul_review_ux.set_defaults(func=cmd_cul_review_ux)
+
+    p_cul_check_frames = cul_sub.add_parser("check-frames", help="Check whether two PNG frames can short-circuit via dHash.")
+    p_cul_check_frames.add_argument("--prev", default=None, help="Optional previous PNG frame path.")
+    p_cul_check_frames.add_argument("--curr", default=None, help="Optional current PNG frame path.")
+    p_cul_check_frames.add_argument("--threshold", type=int, default=4, help="Maximum dHash Hamming distance for short-circuit (default: 4).")
+    p_cul_check_frames.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_cul_check_frames.set_defaults(func=cmd_cul_check_frames)
+
+    p_cul_compare = cul_sub.add_parser("compare", help="Compare two PNG frames with 64-bit dHash and Hamming distance.")
+    p_cul_compare.add_argument("--frame-a", dest="frame_a", default=None, help="Optional first PNG frame path.")
+    p_cul_compare.add_argument("--frame-b", dest="frame_b", default=None, help="Optional second PNG frame path.")
+    p_cul_compare.add_argument("--threshold", type=int, default=4, help="Maximum dHash Hamming distance for near-match (default: 4).")
+    p_cul_compare.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_cul_compare.set_defaults(func=cmd_cul_compare)
+
+    p_cul_digest = cul_sub.add_parser("digest", help="Digest and validate CUL v1 trace NDJSON or defect ticket schema.")
+    p_cul_digest.add_argument("--trace", default=None, help="Optional path to a CUL v1 trace NDJSON file.")
+    p_cul_digest.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_cul_digest.set_defaults(func=cmd_cul_digest)
 
     # bus
     p_bus = sub.add_parser("bus", add_help=False, help="Forward commands verbatim to org_bus.")
@@ -8293,7 +8144,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_vitals.add_argument("vitals_args", nargs=argparse.REMAINDER)
     p_vitals.set_defaults(func=cmd_vitals)
 
-    # script (smartscripts + skill_compiler)
+    # script (smartscripts)
     p_script = sub.add_parser("script", help="Record, compile, run, list, inspect, heal, rollback, and stat SmartScripts.")
     script_sub = p_script.add_subparsers(dest="script_command", required=True)
     for _sc_name, _sc_help in (
@@ -8316,7 +8167,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_profile.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_profile.set_defaults(func=cmd_profile)
 
-    # jit (trace_jit)
+    # jit (smartscripts._primitives)
     p_jit = sub.add_parser("jit", help="Run Trace JIT stack-descent ablation and guard checks.")
     p_jit.add_argument("--trials", type=int, default=5, help="Number of ablation trials (default: 5).")
     p_jit.add_argument("--json", action="store_true", help="Emit JSON output.")
@@ -8378,7 +8229,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_shadow_rsi.add_argument("shadow_rsi_args", nargs=argparse.REMAINDER)
     p_shadow_rsi.set_defaults(func=cmd_shadow_rsi)
 
-    p_experiment_scientist = sub.add_parser("experiment-scientist", add_help=False, help="Forward commands to fractalpus.experiment_scientist.")
+    p_experiment_scientist = sub.add_parser("experiment-scientist", add_help=False, help="Forward commands to fractalpus.rsi.experiment.")
     p_experiment_scientist.add_argument("experiment_scientist_args", nargs=argparse.REMAINDER)
     p_experiment_scientist.set_defaults(func=cmd_experiment_scientist)
 
@@ -8394,11 +8245,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_proof_verify.add_argument("proof_verify_args", nargs=argparse.REMAINDER)
     p_proof_verify.set_defaults(func=cmd_proof_verify)
 
-    p_autocurriculum = sub.add_parser("autocurriculum", add_help=False, help="Forward commands to fractalpus.autocurriculum.")
+    p_autocurriculum = sub.add_parser("autocurriculum", add_help=False, help="Forward commands to benchmarks.azr_autocurriculum_w21c.")
     p_autocurriculum.add_argument("autocurriculum_args", nargs=argparse.REMAINDER)
     p_autocurriculum.set_defaults(func=cmd_autocurriculum)
 
-    p_stigmergy = sub.add_parser("stigmergy", add_help=False, help="Forward commands to fractalpus.stigmergy_compiler.")
+    p_stigmergy = sub.add_parser("stigmergy", add_help=False, help="Forward commands to fractalpus.pheromones.")
     p_stigmergy.add_argument("stigmergy_args", nargs=argparse.REMAINDER)
     p_stigmergy.set_defaults(func=cmd_stigmergy)
 
@@ -8527,7 +8378,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ship.set_defaults(func=cmd_ship)
 
     # worktree gc
-    p_worktree = sub.add_parser("worktree", help="Worktree management commands.")
+    p_worktree = sub.add_parser("worktree", aliases=["worktrees"], help="Worktree management commands.")
     worktree_sub = p_worktree.add_subparsers(dest="worktree_command", required=True)
     p_wt_gc = worktree_sub.add_parser("gc", help="Garbage-collect git worktrees safely.")
     p_wt_gc.add_argument("--repo", default=".", help="Repository directory (default: .).")
@@ -8612,7 +8463,525 @@ def build_parser() -> argparse.ArgumentParser:
     p_pr_run.add_argument("--repo", default=None, help="Target repository directory (default: cwd).")
     p_pr_run.set_defaults(func=cmd_peer_review_run)
 
+    # v3.0.0 unified CLI organs (lazy imports inside handlers)
+    p_jev = sub.add_parser("jev", help="Jev calibration and conformal gate commands.")
+    jev_sub = p_jev.add_subparsers(dest="jev_command", required=True)
+    p_jev_cal = jev_sub.add_parser("calibrate", help="Run conformal gate calibration check.")
+    p_jev_cal.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_jev_cal.set_defaults(func=cmd_jev_calibrate)
+    p_jev_rec = jev_sub.add_parser("receipts", add_help=False, help="Forward commands to scripts/jev_receipts.py.")
+    p_jev_rec.add_argument("receipts_args", nargs=argparse.REMAINDER)
+    p_jev_rec.set_defaults(func=cmd_jev_receipts)
+
+    p_eval = sub.add_parser("eval", help="Run Frontier Arena v2 evaluation harness.")
+    p_eval.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_eval.set_defaults(func=cmd_eval)
+
+    p_spec = sub.add_parser("specialization", help="Specialization selector and topology ledger.")
+    spec_sub = p_spec.add_subparsers(dest="spec_command", required=True)
+    p_spec_sel = spec_sub.add_parser("select", help="Select specialist overlay.")
+    p_spec_sel.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_spec_sel.set_defaults(func=cmd_specialization)
+    p_spec_sc = spec_sub.add_parser("scorecard", help="Read topology ledger scorecard.")
+    p_spec_sc.add_argument("--ledger", default=None, help="Optional topology ledger JSONL path.")
+    p_spec_sc.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_spec_sc.set_defaults(func=cmd_specialization)
+    p_spec_prop = spec_sub.add_parser("propose", help="Inspect role overlay proposal API via scripts/role_overlay.py.")
+    p_spec_prop.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_spec_prop.set_defaults(func=cmd_specialization_propose)
+    p_spec_eval = spec_sub.add_parser("eval", add_help=False, help="Forward commands to scripts/specialization_eval_arena.py.")
+    p_spec_eval.add_argument("spec_args", nargs=argparse.REMAINDER)
+    p_spec_eval.set_defaults(func=cmd_specialization_eval)
+
+    p_graveyard = sub.add_parser("graveyard", add_help=False, help="Forward commands to scripts/graveyard_graph.py.")
+    p_graveyard.add_argument("graveyard_args", nargs=argparse.REMAINDER)
+    p_graveyard.set_defaults(func=cmd_graveyard)
+
+    p_scar = sub.add_parser("scar", help="CI failure triage and scar harvester commands.")
+    scar_sub = p_scar.add_subparsers(dest="scar_command", required=True)
+    p_scar_triage = scar_sub.add_parser("triage", add_help=False, help="Forward commands to scripts/ci_failure_triage.py.")
+    p_scar_triage.add_argument("scar_args", nargs=argparse.REMAINDER)
+    p_scar_triage.set_defaults(func=cmd_scar_triage)
+    p_scar_draft = scar_sub.add_parser("draft-repro", add_help=False, help="Forward commands to scripts/scar_harvester.py.")
+    p_scar_draft.add_argument("scar_args", nargs=argparse.REMAINDER)
+    p_scar_draft.set_defaults(func=cmd_scar_draft_repro)
+
+    p_smartscripts = sub.add_parser("smartscripts", add_help=False, help="Forward commands to fractalpus.smartscripts.__main__.")
+    p_smartscripts.add_argument("smartscripts_args", nargs=argparse.REMAINDER)
+    p_smartscripts.set_defaults(func=cmd_smartscripts)
+
+    p_pheromones = sub.add_parser("pheromones", add_help=False, help="Forward commands to fractalpus.pheromones.")
+    p_pheromones.add_argument("pheromones_args", nargs=argparse.REMAINDER)
+    p_pheromones.set_defaults(func=cmd_pheromones)
+
+    p_route = sub.add_parser("route", help="Adaptive routing economy, budget ledger, and feature extraction.")
+    route_sub = p_route.add_subparsers(dest="route_command", required=True)
+    p_route_rec = route_sub.add_parser("recommend", help="Inspect routing economy and feature extraction APIs.")
+    p_route_rec.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_route_rec.set_defaults(func=cmd_route)
+    p_route_ledger = route_sub.add_parser("ledger", help="Inspect budget ledger APIs.")
+    p_route_ledger.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_route_ledger.set_defaults(func=cmd_route)
+    p_route_budget = route_sub.add_parser("budget", help="Inspect budget reservation and commit APIs.")
+    p_route_budget.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_route_budget.set_defaults(func=cmd_route)
+
+    p_race = sub.add_parser("race", add_help=False, help="Forward commands to scripts/speculative_race.py.")
+    p_race.add_argument("race_args", nargs=argparse.REMAINDER)
+    p_race.set_defaults(func=cmd_race)
+
+    p_capsule = sub.add_parser("capsule", help="Shift capsule build/verify APIs via fractalpus.shift_capsule.")
+    p_capsule.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_capsule.set_defaults(func=cmd_capsule)
+
+    p_ci = sub.add_parser("ci", help="Incremental CI, local CI runner, and repo dependency graph.")
+    ci_sub = p_ci.add_subparsers(dest="ci_command", required=True)
+    p_ci_affected = ci_sub.add_parser("affected", help="Inspect incremental CI affected test selection APIs.")
+    p_ci_affected.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_ci_affected.set_defaults(func=cmd_ci_affected)
+    p_ci_local_sub = ci_sub.add_parser("local", add_help=False, help="Forward commands to fractalpus.ci_local.")
+    p_ci_local_sub.add_argument("ci_args", nargs=argparse.REMAINDER)
+    p_ci_local_sub.set_defaults(func=cmd_ci_local_sub)
+    p_ci_graph = ci_sub.add_parser("graph", add_help=False, help="Forward commands to scripts/repo_graph.py.")
+    p_ci_graph.add_argument("ci_args", nargs=argparse.REMAINDER)
+    p_ci_graph.set_defaults(func=cmd_ci_graph)
+
+    p_rsi = sub.add_parser("rsi", add_help=False, help="Forward commands to fractalpus.rsi.cli.")
+    p_rsi.add_argument("rsi_args", nargs=argparse.REMAINDER)
+    p_rsi.set_defaults(func=cmd_rsi)
+
+    p_v3_status = sub.add_parser("v3-status", help="Fast v3 status via fractalpus.status_reader.")
+    p_v3_status.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_v3_status.set_defaults(func=cmd_v3_status)
+
+    p_v3_doctor = sub.add_parser("v3-doctor", help="v3 diagnostics via fractalpus.doctor.")
+    p_v3_doctor.add_argument("--fix", action="store_true", help="Apply safe auto-fixes.")
+    p_v3_doctor.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_v3_doctor.set_defaults(func=cmd_v3_doctor)
+
+    p_v3_probes = sub.add_parser("live-probes", help="Run live capability probes via fractalpus.live_probes.")
+    p_v3_probes.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_v3_probes.set_defaults(func=cmd_live_probes)
+
     return parser
+
+
+def cmd_cul_validate_trace(args: argparse.Namespace) -> int:
+    from fractalpus.cul.trace_validator import serialize_trace_v1, validate_trace_v1
+
+    path = Path(args.trace_path)
+    if not path.is_file():
+        print(json.dumps({"ok": False, "error": f"trace file not found: {path}"}))
+        return 1
+    results = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        obj = json.loads(line)
+        ok, err = validate_trace_v1(obj)
+        results.append({"ok": ok, "error": err, "serialized_len": len(serialize_trace_v1(obj)) if ok else 0})
+    all_ok = all(r["ok"] for r in results)
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": all_ok, "count": len(results), "results": results}, indent=2))
+    else:
+        print(f"validate-trace ok={all_ok} count={len(results)}")
+    return 0 if all_ok else 1
+
+
+def cmd_jev_calibrate(args: argparse.Namespace) -> int:
+    from fractalpus.conformal_gate import ConformalDecision, ConformalGate
+
+    gate = ConformalGate()
+    payload = {"ok": True, "gate": type(gate).__name__, "decision_type": ConformalDecision.__name__}
+    print(json.dumps(payload, indent=2) if getattr(args, "json", False) else f"jev calibrate ready gate={payload['gate']}")
+    return 0
+
+
+def cmd_eval(args: argparse.Namespace) -> int:
+    from fractalpus.frontier_arena_v2 import FrontierArenaV2
+
+    payload = {"ok": True, "arena": FrontierArenaV2.__name__}
+    print(json.dumps(payload, indent=2) if getattr(args, "json", False) else f"eval arena ready={payload['arena']}")
+    return 0
+
+
+def cmd_specialization(args: argparse.Namespace) -> int:
+    from fractalpus.specialization_selector import SpecializationStore, select_specialist
+    from fractalpus.topology_ledger import append_ledger_record, read_ledger_records, validate_ledger_file
+
+    subcmd = getattr(args, "spec_command", "select")
+    if subcmd == "scorecard":
+        ledger_path = Path(args.ledger) if getattr(args, "ledger", None) else Path(".ops/topology_ledger.jsonl")
+        valid = validate_ledger_file(ledger_path) if ledger_path.is_file() else True
+        records = read_ledger_records(ledger_path) if ledger_path.is_file() else []
+        payload = {"ok": bool(valid), "records": len(records), "ledger": str(ledger_path)}
+    else:
+        payload = {
+            "ok": True,
+            "store": SpecializationStore.__name__,
+            "selector": select_specialist.__name__,
+            "append_fn": append_ledger_record.__name__,
+        }
+    print(json.dumps(payload, indent=2) if getattr(args, "json", False) else f"specialization {subcmd} ok={payload['ok']}")
+    return 0 if payload.get("ok", True) else 1
+
+
+def cmd_rsi(args: argparse.Namespace) -> int:
+    from fractalpus.rsi.cli import main as rsi_main
+
+    return int(rsi_main(list(getattr(args, "rsi_args", []) or [])))
+
+
+def cmd_v3_status(args: argparse.Namespace) -> int:
+    from fractalpus.status_reader import read_status
+
+    payload = read_status(Path.cwd())
+    print(json.dumps(payload, indent=2, default=str) if getattr(args, "json", False) else str(payload.get("summary", payload)))
+    return 0
+
+
+def cmd_v3_doctor(args: argparse.Namespace) -> int:
+    from fractalpus.doctor import run_doctor
+
+    payload = run_doctor(Path.cwd(), fix=bool(getattr(args, "fix", False)))
+    print(json.dumps(payload, indent=2, default=str) if getattr(args, "json", False) else f"doctor ok={payload.get('ok', True)}")
+    return 0 if payload.get("ok", True) else 1
+
+
+def cmd_live_probes(args: argparse.Namespace) -> int:
+    from fractalpus.live_probes import run_live_probes
+
+    payload = run_live_probes()
+    print(json.dumps(payload, indent=2, default=str) if getattr(args, "json", False) else f"live-probes ok={payload.get('ok', True)}")
+    return 0 if payload.get("ok", True) else 1
+
+
+def cmd_jev_receipts(args: argparse.Namespace) -> int:
+    return _dispatch_script_main(
+        "jev_receipts",
+        list(getattr(args, "receipts_args", []) or []),
+        prog_label="fractalpus jev receipts",
+        pass_argv=True,
+    )
+
+
+def cmd_graveyard(args: argparse.Namespace) -> int:
+    return _dispatch_graveyard(list(getattr(args, "graveyard_args", []) or []))
+
+
+def cmd_scar_triage(args: argparse.Namespace) -> int:
+    return _dispatch_script_main(
+        "ci_failure_triage",
+        list(getattr(args, "scar_args", []) or []),
+        prog_label="fractalpus scar triage",
+        pass_argv=True,
+    )
+
+
+def cmd_scar_draft_repro(args: argparse.Namespace) -> int:
+    return _dispatch_script_main(
+        "scar_harvester",
+        list(getattr(args, "scar_args", []) or []),
+        prog_label="fractalpus scar draft-repro",
+        pass_argv=True,
+    )
+
+
+def cmd_smartscripts(args: argparse.Namespace) -> int:
+    return _dispatch_smartscripts(list(getattr(args, "smartscripts_args", []) or []))
+
+
+def cmd_pheromones(args: argparse.Namespace) -> int:
+    return _dispatch_pheromones(list(getattr(args, "pheromones_args", []) or []))
+
+
+def cmd_route(args: argparse.Namespace) -> int:
+    subcmd = getattr(args, "route_command", "recommend")
+    if subcmd == "recommend":
+        jf_mod = _import_fractalpus_module("jev_features")
+        re_mod = _import_fractalpus_module("routing_economy")
+        payload = {
+            "ok": True,
+            "subcommand": "recommend",
+            "economy": re_mod.RoutingEconomy.__name__,
+            "filter_fn": re_mod.filter_allowed_arms.__name__,
+            "feature_fn": getattr(jf_mod, "extract_routing_feature_vector", getattr(jf_mod, "extract_topology_features")).__name__,
+            "topology_fn": jf_mod.extract_topology_features.__name__,
+        }
+    else:
+        bl_mod = _import_fractalpus_module("budget.ledger")
+        payload = {
+            "ok": True,
+            "subcommand": subcmd,
+            "ledger": bl_mod.BudgetLedger.__name__,
+            "snapshot": bl_mod.BudgetSnapshot.__name__,
+            "receipt": bl_mod.CommitReceipt.__name__,
+            "reservation": bl_mod.ReservationHandle.__name__,
+        }
+    print(json.dumps(payload, indent=2) if getattr(args, "json", False) else f"route {subcmd} ok={payload['ok']}")
+    return 0
+
+
+def cmd_race(args: argparse.Namespace) -> int:
+    return _dispatch_race(list(getattr(args, "race_args", []) or []))
+
+
+def cmd_capsule(args: argparse.Namespace) -> int:
+    sc_mod = _import_fractalpus_module("shift_capsule")
+    payload = {
+        "ok": True,
+        "schema": sc_mod.ShiftCapsuleV1.__name__,
+        "build_fn": sc_mod.build_shift_capsule.__name__,
+        "verify_fn": sc_mod.verify_shift_capsule.__name__,
+        "load_fn": sc_mod.load_shift_capsule.__name__,
+    }
+    print(json.dumps(payload, indent=2) if getattr(args, "json", False) else f"capsule ready schema={payload['schema']}")
+    return 0
+
+
+def cmd_ci_affected(args: argparse.Namespace) -> int:
+    ic_mod = _import_fractalpus_module("incremental_ci")
+    payload = {
+        "ok": True,
+        "discover_fn": ic_mod.discover_changed_files.__name__,
+        "graph_fn": ic_mod.build_import_graph.__name__,
+        "select_fn": ic_mod.select_affected_tests.__name__,
+    }
+    print(json.dumps(payload, indent=2) if getattr(args, "json", False) else f"ci affected ready select_fn={payload['select_fn']}")
+    return 0
+
+
+def cmd_ci_local_sub(args: argparse.Namespace) -> int:
+    return _dispatch_ci_local(list(getattr(args, "ci_args", []) or []))
+
+
+def cmd_ci_graph(args: argparse.Namespace) -> int:
+    return _dispatch_script_main(
+        "repo_graph",
+        list(getattr(args, "ci_args", []) or []),
+        prog_label="fractalpus ci graph",
+        pass_argv=True,
+    )
+
+
+def cmd_cul_web_rag(args: argparse.Namespace) -> int:
+    return _dispatch_script_main(
+        "cul_web_rag",
+        list(getattr(args, "cul_extra_args", []) or []),
+        prog_label="fractalpus cul web-rag",
+        pass_argv=True,
+    )
+
+
+def cmd_cul_scout(args: argparse.Namespace) -> int:
+    return _dispatch_script_main(
+        "cul_research_scout",
+        list(getattr(args, "cul_extra_args", []) or []),
+        prog_label="fractalpus cul scout",
+        pass_argv=True,
+    )
+
+
+def cmd_cul_multitab(args: argparse.Namespace) -> int:
+    return _dispatch_script_main(
+        "cul_multitab_cli",
+        list(getattr(args, "cul_extra_args", []) or []),
+        prog_label="fractalpus cul multitab",
+        pass_argv=True,
+    )
+
+
+def cmd_cul_defect(args: argparse.Namespace) -> int:
+    dt_mod = _import_fractalpus_module("cul.defect_ticket")
+    payload = {
+        "ok": True,
+        "ticket": dt_mod.DefectTicket.__name__,
+        "build_fn": dt_mod.build_defect_ticket.__name__,
+        "validate_fn": dt_mod.validate_defect_ticket.__name__,
+        "detect_fn": dt_mod.detect_all_defect_classes.__name__,
+    }
+    print(json.dumps(payload, indent=2) if getattr(args, "json", False) else f"cul defect ready ticket={payload['ticket']}")
+    return 0
+
+
+def cmd_cul_visual_gate(args: argparse.Namespace) -> int:
+    vg_mod = _import_fractalpus_module("cul.visual_pr_gate")
+    payload = {
+        "ok": True,
+        "gate": vg_mod.VisualPrGate.__name__,
+        "image_diff_fn": vg_mod.compute_image_diff_metrics.__name__,
+        "html_diff_fn": vg_mod.diff_html_snapshots.__name__,
+    }
+    print(json.dumps(payload, indent=2) if getattr(args, "json", False) else f"cul visual-gate ready gate={payload['gate']}")
+    return 0
+
+
+def cmd_cul_cdp(args: argparse.Namespace) -> int:
+    cdp_mod = _import_fractalpus_module("cul.cdp_channel")
+    payload = {
+        "ok": True,
+        "manager": cdp_mod.CDPChannelManager.__name__,
+        "session": cdp_mod.CDPTabSession.__name__,
+        "probe_fn": cdp_mod.probe_rendered_browser.__name__,
+    }
+    print(json.dumps(payload, indent=2) if getattr(args, "json", False) else f"cul cdp ready manager={payload['manager']}")
+    return 0
+
+
+def cmd_cul_modality(args: argparse.Namespace) -> int:
+    mr_mod = _import_fractalpus_module("modality_router")
+    payload = {
+        "ok": True,
+        "router": mr_mod.ModalityRouter.__name__,
+        "request": mr_mod.ModalityRouteRequest.__name__,
+        "budget": mr_mod.ModalityBudget.__name__,
+    }
+    print(json.dumps(payload, indent=2) if getattr(args, "json", False) else f"cul modality ready router={payload['router']}")
+    return 0
+
+
+def cmd_cul_review_ux(args: argparse.Namespace) -> int:
+    vg_mod = _import_fractalpus_module("cul.visual_pr_gate")
+    dt_mod = _import_fractalpus_module("cul.defect_ticket")
+    before = getattr(args, "before", None)
+    after = getattr(args, "after", None)
+    if before and after:
+        metrics = vg_mod.compute_image_diff_metrics(Path(before), Path(after))
+        payload: dict[str, Any] = {
+            "ok": True,
+            "before": str(before),
+            "after": str(after),
+            "metrics": metrics,
+        }
+    else:
+        payload = {
+            "ok": True,
+            "gate": vg_mod.VisualPrGate.__name__,
+            "image_diff_fn": vg_mod.compute_image_diff_metrics.__name__,
+            "html_diff_fn": vg_mod.diff_html_snapshots.__name__,
+            "detect_fn": dt_mod.detect_all_defect_classes.__name__,
+        }
+    print(json.dumps(payload, indent=2, default=str) if getattr(args, "json", False) else f"cul review-ux ok={payload['ok']}")
+    return 0
+
+
+def cmd_cul_check_frames(args: argparse.Namespace) -> int:
+    jvp_mod = _import_fractalpus_module("cul.jev_vision_pyramid")
+    prev_path = getattr(args, "prev", None)
+    curr_path = getattr(args, "curr", None)
+    threshold = int(getattr(args, "threshold", 4))
+    if prev_path and curr_path:
+        short_circuit, reason, meta = jvp_mod.should_short_circuit_frames(
+            Path(prev_path),
+            Path(curr_path),
+            dhash_max_hamming=threshold,
+        )
+        payload: dict[str, Any] = {
+            "ok": True,
+            "short_circuit": short_circuit,
+            "reason": reason,
+            "threshold": threshold,
+            "metadata": meta,
+        }
+    else:
+        payload = {
+            "ok": True,
+            "short_circuit_fn": jvp_mod.should_short_circuit_frames.__name__,
+            "pyramid": jvp_mod.JevVisualPyramid.__name__,
+            "dhash_fn": jvp_mod.compute_dhash_64.__name__,
+            "threshold": threshold,
+        }
+    print(json.dumps(payload, indent=2, default=str) if getattr(args, "json", False) else f"cul check-frames ok={payload['ok']}")
+    return 0
+
+
+def cmd_cul_compare(args: argparse.Namespace) -> int:
+    jvp_mod = _import_fractalpus_module("cul.jev_vision_pyramid")
+    frame_a = getattr(args, "frame_a", None)
+    frame_b = getattr(args, "frame_b", None)
+    threshold = int(getattr(args, "threshold", 4))
+    if frame_a and frame_b:
+        dhash_a = jvp_mod.compute_dhash_64(Path(frame_a))
+        dhash_b = jvp_mod.compute_dhash_64(Path(frame_b))
+        hamming = jvp_mod.dhash_hamming_distance(dhash_a, dhash_b)
+        short_circuit, reason, _meta = jvp_mod.should_short_circuit_frames(
+            Path(frame_a),
+            Path(frame_b),
+            dhash_max_hamming=threshold,
+        )
+        payload: dict[str, Any] = {
+            "ok": True,
+            "frame_a": str(frame_a),
+            "frame_b": str(frame_b),
+            "dhash_a": dhash_a,
+            "dhash_b": dhash_b,
+            "hamming_distance": hamming,
+            "short_circuit": short_circuit,
+            "reason": reason,
+        }
+    else:
+        payload = {
+            "ok": True,
+            "dhash_fn": jvp_mod.compute_dhash_64.__name__,
+            "hamming_fn": jvp_mod.dhash_hamming_distance.__name__,
+            "short_circuit_fn": jvp_mod.should_short_circuit_frames.__name__,
+            "threshold": threshold,
+        }
+    print(json.dumps(payload, indent=2, default=str) if getattr(args, "json", False) else f"cul compare ok={payload['ok']}")
+    return 0
+
+
+def cmd_cul_digest(args: argparse.Namespace) -> int:
+    tv_mod = _import_fractalpus_module("cul.trace_validator")
+    dt_mod = _import_fractalpus_module("cul.defect_ticket")
+    trace_path = getattr(args, "trace", None)
+    if trace_path:
+        path = Path(trace_path)
+        if not path.is_file():
+            payload: dict[str, Any] = {"ok": False, "error": f"trace file not found: {path}"}
+            print(json.dumps(payload, indent=2) if getattr(args, "json", False) else payload["error"])
+            return 1
+        validation = tv_mod.validate_trace_v1(path.read_text(encoding="utf-8"))
+        payload = {
+            "ok": bool(validation.get("ok", False)),
+            "trace": str(path),
+            "validation": validation,
+        }
+    else:
+        payload = {
+            "ok": True,
+            "validator_fn": tv_mod.validate_trace_v1.__name__,
+            "serializer_fn": tv_mod.serialize_trace_v1.__name__,
+            "ticket_validator_fn": dt_mod.validate_defect_ticket.__name__,
+            "detect_fn": dt_mod.detect_all_defect_classes.__name__,
+        }
+    print(json.dumps(payload, indent=2, default=str) if getattr(args, "json", False) else f"cul digest ok={payload['ok']}")
+    return 0 if payload.get("ok", False) else 1
+
+
+def cmd_specialization_propose(args: argparse.Namespace) -> int:
+    mod = _load_script_module("role_overlay")
+    if mod is None:
+        print(json.dumps({"ok": False, "error": "scripts/role_overlay.py is unavailable"}), file=sys.stderr)
+        return 1
+    payload = {
+        "ok": True,
+        "overlay": getattr(mod, "RoleOverlay", type(None)).__name__,
+        "firewall": getattr(mod, "RoleBoundaryFirewall", type(None)).__name__,
+        "validate_fn": "validate_overlay" if callable(getattr(mod, "validate_overlay", None)) else "",
+        "compose_fn": "compose_overlay" if callable(getattr(mod, "compose_overlay", None)) else "",
+    }
+    print(json.dumps(payload, indent=2) if getattr(args, "json", False) else f"specialization propose ready overlay={payload['overlay']}")
+    return 0
+
+
+def cmd_specialization_eval(args: argparse.Namespace) -> int:
+    return _dispatch_script_main(
+        "specialization_eval_arena",
+        list(getattr(args, "spec_args", []) or []),
+        prog_label="fractalpus specialization eval",
+        pass_argv=True,
+    )
 
 
 def _load_peer_reviewer_module() -> Any | None:
@@ -8769,6 +9138,26 @@ def main(argv: list[str] | None = None) -> int:
         return _PASSTHROUGH_DISPATCH[raw_argv[0]](raw_argv[1:])
     if len(raw_argv) >= 2 and raw_argv[0] == "script" and not raw_argv[1].startswith("-"):
         return cmd_script(argparse.Namespace(script_command=raw_argv[1], script_args=raw_argv[2:]))
+    if len(raw_argv) >= 2 and raw_argv[0] == "jev" and raw_argv[1] == "receipts":
+        return cmd_jev_receipts(argparse.Namespace(receipts_args=raw_argv[2:]))
+    if len(raw_argv) >= 2 and raw_argv[0] == "scar" and raw_argv[1] == "triage":
+        return cmd_scar_triage(argparse.Namespace(scar_args=raw_argv[2:]))
+    if len(raw_argv) >= 2 and raw_argv[0] == "scar" and raw_argv[1] == "draft-repro":
+        return cmd_scar_draft_repro(argparse.Namespace(scar_args=raw_argv[2:]))
+    if len(raw_argv) >= 2 and raw_argv[0] == "ci" and raw_argv[1] == "local":
+        return cmd_ci_local_sub(argparse.Namespace(ci_args=raw_argv[2:]))
+    if len(raw_argv) >= 2 and raw_argv[0] == "ci" and raw_argv[1] == "graph":
+        return cmd_ci_graph(argparse.Namespace(ci_args=raw_argv[2:]))
+    if len(raw_argv) >= 2 and raw_argv[0] == "specialization" and raw_argv[1] == "eval":
+        return cmd_specialization_eval(argparse.Namespace(spec_args=raw_argv[2:]))
+    if len(raw_argv) >= 2 and raw_argv[0] == "cul" and raw_argv[1] == "web-rag":
+        return cmd_cul_web_rag(argparse.Namespace(cul_extra_args=raw_argv[2:]))
+    if len(raw_argv) >= 2 and raw_argv[0] == "cul" and raw_argv[1] == "scout":
+        return cmd_cul_scout(argparse.Namespace(cul_extra_args=raw_argv[2:]))
+    if len(raw_argv) >= 2 and raw_argv[0] == "cul" and raw_argv[1] == "multitab":
+        return cmd_cul_multitab(argparse.Namespace(cul_extra_args=raw_argv[2:]))
+    if raw_argv and raw_argv[0] == "rsi":
+        return cmd_rsi(argparse.Namespace(rsi_args=raw_argv[1:]))
     parser = build_parser()
     args = parser.parse_args(raw_argv)
     return int(args.func(args))

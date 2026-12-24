@@ -22,7 +22,7 @@ def _load_script_module(name: str, filename: str):
     return mod
 
 
-harvester = _load_script_module("astra_scar_harvester", "astra_scar_harvester.py")
+harvester = _load_script_module("scar_harvester", "scar_harvester.py")
 iap = _load_script_module("invoke_astra_portable", "invoke_astra_portable.py")
 
 _SAMPLE_FAIL_RECEIPT = """# Astra Pass-1 Audit (PR #1353)

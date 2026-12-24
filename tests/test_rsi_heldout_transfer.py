@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SCRIPT_PATH = REPO_ROOT / "scripts" / "rsi_transfer_eval.py"
+SCRIPT_PATH = REPO_ROOT / "benchmarks" / "rsi" / "rsi_transfer_eval.py"
 _HELPER_PATH = REPO_ROOT / "scripts" / "_sibling_loader.py"
 _HELPER_SPEC = importlib.util.spec_from_file_location("_sibling_loader", _HELPER_PATH)
 assert _HELPER_SPEC is not None and _HELPER_SPEC.loader is not None
@@ -26,7 +26,7 @@ if _HELPER_MOD is None:
 
 
 def _load_module() -> Any:
-    return _HELPER_MOD.load_sibling_module("rsi_transfer_eval")
+    return _HELPER_MOD.load_sibling_module("rsi_transfer_eval", base_dir=SCRIPT_PATH.parent)
 
 
 @pytest.fixture(scope="module")

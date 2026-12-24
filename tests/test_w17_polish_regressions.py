@@ -30,7 +30,7 @@ from fractalpus.cognitive_profiler import (
     CognitiveTraceLedger,
     CognitiveTraceRecord,
 )
-from fractalpus.trace_jit import (
+from fractalpus.smartscripts._primitives import (
     GuardedTrace,
     _run_ablation_with_ledger,
 )

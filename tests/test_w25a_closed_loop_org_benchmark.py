@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from fractalpus.closed_loop_org_benchmark import (
+from benchmarks.rsi.closed_loop_org_benchmark import (
     FaultType,
     inject_fault,
     run_closed_loop_org_benchmark,

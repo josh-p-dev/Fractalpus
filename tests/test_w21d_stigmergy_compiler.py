@@ -9,17 +9,19 @@ from pathlib import Path
 
 import pytest
 
-from fractalpus.skill_compiler import CompilationGateError, InputParamSpec, SkillCondition
-from fractalpus.stigmergy_compiler import (
+from fractalpus.pheromones import PheromoneBlackboard
+from fractalpus.smartscripts._primitives import (
+    CompilationGateError,
     CompiledFSMWorkflow,
     FSMExecutionResult,
     FSMState,
     FSMTransition,
+    FSMWorkflowTrajectory as WorkflowTrajectory,
+    InputParamSpec,
     LeakageError,
-    PheromoneBlackboard,
+    SkillCondition,
     TrajectoryMiner,
     WorkflowStep,
-    WorkflowTrajectory,
     compile_fsm_smartscript,
     compute_behavior_freedom,
     execute_fsm,

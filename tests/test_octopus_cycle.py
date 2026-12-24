@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SCRIPT_PATH = REPO_ROOT / "scripts" / "octopus_cycle.py"
+SCRIPT_PATH = REPO_ROOT / "benchmarks" / "rsi" / "octopus_cycle.py"
 
 EXPECTED_STAGES = [
     "stage1_frontier_b",

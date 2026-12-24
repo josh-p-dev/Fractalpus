@@ -29,10 +29,8 @@ from fractalpus.budget.ledger import (
     BudgetLedger,
     InsufficientBudgetError,
 )
-from fractalpus.stigmergy_compiler import (
-    LeakageError,
-    PheromoneBlackboard,
-)
+from fractalpus.pheromones import PheromoneBlackboard
+from fractalpus.smartscripts._primitives import LeakageError
 from fractalpus.topology_router import (
     LinUCBBandit,
     get_default_state_path,

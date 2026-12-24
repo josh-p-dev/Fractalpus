@@ -11,9 +11,10 @@ import pytest
 
 # Import harness module directly from repo scripts/
 REPO_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(REPO_ROOT / "scripts"))
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-import live_topology_race as ltr  # noqa: E402
+from scripts import speculative_race as ltr  # noqa: E402
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -96,7 +97,7 @@ def test_mutation_judge_scores_pass_fail_and_timeout(tmp_path: Path) -> None:
             return "timeout", 120.0, "timed out after 120s", ltr.CostBreakdown(worker_calls=1, idle_waits=10)
         raise AssertionError(f"unexpected contestant: {contestant}")
 
-    report = ltr.run_race(
+    report = ltr.run_live_race(
         repo_root=repo,
         base_ref=base_sha,
         spec=spec,

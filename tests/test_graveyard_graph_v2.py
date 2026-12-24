@@ -631,14 +631,10 @@ def test_all_cli_subcommands_smoke(tmp_path: pathlib.Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 14. Legacy shims strictly < 20 lines with `# WAVE2-DELETE-SHIM`
+# 14. Legacy shims `graveyard_recall.py` and `prior_art_consult.py` removed in Wave 2 CLI hub consolidation.
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("shim_name", ["graveyard_recall.py", "prior_art_consult.py"])
-def test_legacy_shims_are_minimal(shim_name: str) -> None:
-    shim_path = _SCRIPTS_DIR / shim_name
-    assert shim_path.is_file()
-    text = shim_path.read_text(encoding="utf-8")
-    lines = text.splitlines()
-    assert len(lines) < 20, f"{shim_name} has {len(lines)} lines (expected < 20)"
-    assert "# WAVE2-DELETE-SHIM" in text
+
+def test_legacy_shims_removed() -> None:
+    for shim_name in ("graveyard_recall.py", "prior_art_consult.py"):
+        assert not (_SCRIPTS_DIR / shim_name).exists(), f"{shim_name} should be deleted"

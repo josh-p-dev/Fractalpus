@@ -12,7 +12,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from scripts import rsi_recursion_experiment
+from benchmarks.rsi import rsi_recursion_experiment
 
 
 def test_summary_text_offline_single_line(capsys: pytest.CaptureFixture[str]) -> None:

@@ -12,7 +12,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from fractalpus import invention_synthesizer as inv_synth
-from fractalpus.autocurriculum import AutocurriculumEngine
+from benchmarks.rsi.autocurriculum import AutocurriculumEngine
 from fractalpus.hierarchical_cegis import (
     HierarchicalCEGISSynthesizer,
     HierarchicalSynthesisConfig,

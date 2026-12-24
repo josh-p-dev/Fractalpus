@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "ci_failure_repro_draft.py"
+SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "scar_harvester.py"
 
 SAMPLE_LOG = """\
 ============================= test session starts =============================
@@ -41,7 +41,13 @@ FAILED tests/test_alpha.py::test_one - AssertionError: assert 1 == 2
 
 def _run(*args: str, stdin_text: str | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, str(SCRIPT), *args],
+        [
+            sys.executable,
+            "-c",
+            "import sys; from scripts.scar_harvester import repro_draft_main; raise SystemExit(repro_draft_main(sys.argv[1:]))",
+            *args,
+        ],
+        cwd=str(SCRIPT.parent.parent),
         input=stdin_text,
         capture_output=True,
         text=True,

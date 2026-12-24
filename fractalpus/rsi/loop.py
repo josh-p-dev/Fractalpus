@@ -20,18 +20,11 @@ from pathlib import Path
 import sys
 from typing import Any, Mapping, Sequence
 
-try:
-    from fractalpus.rsi.experiment import (
-        AnytimeConfig,
-        AnytimeScientist,
-        BettingEProcess,
-    )
-except ImportError:
-    from fractalpus.anytime_scientist import (  # type: ignore[no-redef]
-        AnytimeConfig,
-        AnytimeScientist,
-        BettingEProcess,
-    )
+from fractalpus.rsi.experiment import (
+    AnytimeConfig,
+    AnytimeScientist,
+    BettingEProcess,
+)
 
 from fractalpus.eval_firewall import SymmetricEProcess
 
@@ -585,10 +578,7 @@ class MetaRSILoop:
     ) -> tuple[str, float, str, bool]:
         if AnchoredCoevolutionForge is not None and AnchorOracleSpec is not None:
             try:
-                try:
-                    from benchmarks.rsi.coevolution_forge import ForgeConfig
-                except ImportError:
-                    from fractalpus.coevolution_forge import ForgeConfig  # type: ignore[import-not-found]
+                from benchmarks.rsi.coevolution_forge import ForgeConfig
 
                 forge_cfg = ForgeConfig(
                     generations=self.config.forge_generations,

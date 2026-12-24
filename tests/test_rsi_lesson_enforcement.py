@@ -18,7 +18,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts import rsi_lesson_registry as reg
-from scripts import rsi_live_transfer_benchmark as bench
+from benchmarks.rsi import rsi_live_transfer_benchmark as bench
 
 REGISTRY_SCRIPT_PATH = REPO_ROOT / "scripts" / "rsi_lesson_registry.py"
 

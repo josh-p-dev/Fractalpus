@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-EVAL_SCRIPT = REPO_ROOT / "scripts" / "rsi_transfer_eval.py"
+EVAL_SCRIPT = REPO_ROOT / "benchmarks" / "rsi" / "rsi_transfer_eval.py"
 CANONICAL_EVAL_SCRIPT = REPO_ROOT / "benchmarks" / "rsi" / "rsi_transfer_eval.py"
 MUTATION_SCRIPT = REPO_ROOT / "scripts" / "mutation_check.py"
 SEEDS = tuple(range(1000, 1025))

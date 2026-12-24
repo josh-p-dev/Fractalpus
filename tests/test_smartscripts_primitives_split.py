@@ -11,18 +11,14 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
-def test_shims_are_thin_and_marked_for_wave2_delete() -> None:
+def test_shims_are_deleted() -> None:
     shims = [
         REPO_ROOT / "fractalpus" / "skill_compiler.py",
         REPO_ROOT / "fractalpus" / "stigmergy_compiler.py",
         REPO_ROOT / "fractalpus" / "trace_jit.py",
     ]
     for shim in shims:
-        assert shim.is_file(), f"Missing shim: {shim}"
-        text = shim.read_text(encoding="utf-8")
-        lines = text.splitlines()
-        assert len(lines) < 25, f"{shim.name} has {len(lines)} lines (expected < 25)"
-        assert "# WAVE2-DELETE-SHIM" in text, f"{shim.name} missing # WAVE2-DELETE-SHIM marker"
+        assert not shim.exists(), f"Shim should be deleted: {shim}"
 
 
 def test_compile_ops_skills_script_removed() -> None:
@@ -63,14 +59,10 @@ def test_pheromone_blackboard_round_trip_and_schema(tmp_path: Path) -> None:
     assert signal.attract > 0.0
 
 
-def test_shim_reexports_preserve_identity() -> None:
+def test_canonical_modules_export_expected_symbols() -> None:
     import fractalpus.pheromones as pheromones
-    import fractalpus.skill_compiler as skill_compiler
     import fractalpus.smartscripts._primitives as prim
-    import fractalpus.stigmergy_compiler as stigmergy_compiler
-    import fractalpus.trace_jit as trace_jit
 
-    # skill_compiler -> _primitives
     for name in (
         "CompilationGateError",
         "TrajectoryStep",
@@ -84,18 +76,10 @@ def test_shim_reexports_preserve_identity() -> None:
         "SkillExecutor",
         "extract_parameter_names",
     ):
-        assert hasattr(skill_compiler, name), f"skill_compiler missing {name}"
         assert hasattr(prim, name), f"_primitives missing {name}"
-        assert getattr(skill_compiler, name) is getattr(prim, name), (
-            f"skill_compiler.{name} is not _primitives.{name}"
-        )
 
-    # stigmergy_compiler -> pheromones & _primitives
     for name in ("PheromoneEntry", "PheromoneSignal", "PheromoneBlackboard"):
-        assert hasattr(stigmergy_compiler, name), f"stigmergy_compiler missing {name}"
-        assert getattr(stigmergy_compiler, name) is getattr(pheromones, name), (
-            f"stigmergy_compiler.{name} is not pheromones.{name}"
-        )
+        assert hasattr(pheromones, name), f"pheromones missing {name}"
 
     for name in (
         "sanitize_public_text",
@@ -104,13 +88,8 @@ def test_shim_reexports_preserve_identity() -> None:
         "compile_fsm_smartscript",
         "execute_fsm",
     ):
-        assert hasattr(stigmergy_compiler, name), f"stigmergy_compiler missing {name}"
         assert hasattr(prim, name), f"_primitives missing {name}"
-        assert getattr(stigmergy_compiler, name) is getattr(prim, name), (
-            f"stigmergy_compiler.{name} is not _primitives.{name}"
-        )
 
-    # trace_jit -> _primitives
     for name in (
         "IRTGuard",
         "non_null_guard",
@@ -122,11 +101,7 @@ def test_shim_reexports_preserve_identity() -> None:
         "ReadSetMemoGraph",
         "TraceStep",
     ):
-        assert hasattr(trace_jit, name), f"trace_jit missing {name}"
         assert hasattr(prim, name), f"_primitives missing {name}"
-        assert getattr(trace_jit, name) is getattr(prim, name), (
-            f"trace_jit.{name} is not _primitives.{name}"
-        )
 
 
 def test_commit_point_osr_deopt_100_fault_property() -> None:

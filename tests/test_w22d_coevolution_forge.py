@@ -1,4 +1,4 @@
-"""Unit and integration tests for fractalpus.coevolution_forge (W22-D)."""
+"""Unit and integration tests for benchmarks.rsi.coevolution_forge (W22-D)."""
 
 from __future__ import annotations
 
@@ -6,13 +6,13 @@ from unittest.mock import patch
 
 import pytest
 
-from fractalpus.autocurriculum import (
+from benchmarks.rsi.autocurriculum import (
     CoevolutionForge as AutoCoevolutionForge,
     CoevolutionGenerationReceipt as AutoCoevolutionGenerationReceipt,
     ForgeConfig as AutoForgeConfig,
     ForgeResult as AutoForgeResult,
 )
-from fractalpus.coevolution_forge import (
+from benchmarks.rsi.coevolution_forge import (
     CoevolutionForge,
     CoevolutionGenerationReceipt,
     ForgeConfig,

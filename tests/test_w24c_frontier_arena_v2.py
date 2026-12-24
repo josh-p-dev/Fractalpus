@@ -7,7 +7,7 @@ import json
 
 import pytest
 
-from fractalpus.autocurriculum import (
+from benchmarks.rsi.autocurriculum import (
     replenish_arena_suite,
     run_frontier_arena_self_test,
 )
@@ -19,7 +19,7 @@ from fractalpus.evolve_calibration import (
     fit_bradley_terry_elo,
     fit_irt_2pl,
 )
-from fractalpus.experiment_scientist import ExperimentScientist, PreRegisteredHypothesis
+from fractalpus.rsi.experiment import ExperimentScientist, PreRegisteredHypothesis
 from fractalpus.frontier_arena_v2 import (
     DEFAULT_MIN_DISCRIMINATION,
     DEFAULT_POINT_SATURATION,

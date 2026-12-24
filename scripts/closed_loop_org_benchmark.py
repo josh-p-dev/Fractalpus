@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Thin CLI wrapper & head-to-head generational benchmark runner for Closed-Loop Org Benchmark.
 
-Wraps `fractalpus.closed_loop_org_benchmark` (`run_closed_loop_org_benchmark`,
+Wraps `benchmarks.rsi.closed_loop_org_benchmark` (`run_closed_loop_org_benchmark`,
 `run_fault_injection_suite`) and adds `--compare --base-ref <tag>` to run an
 isolated head-to-head comparison via temporary `git worktree` (always cleaned up
 via `git worktree remove`).
@@ -22,7 +22,7 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ASTRA_SCAR_PACK = REPO_ROOT / "benchmarks" / "astra_scar_eval_pack.json"
 
-from fractalpus.closed_loop_org_benchmark import (
+from benchmarks.rsi.closed_loop_org_benchmark import (
     run_closed_loop_org_benchmark,
     run_fault_injection_suite,
 )
@@ -158,13 +158,13 @@ def _is_safe_relative_path(raw_path: str) -> bool:
 
 def _import_validate_record():
     try:
-        from scripts.astra_scar_harvester import validate_record
+        from scripts.scar_harvester import validate_record
         return validate_record
     except ImportError:
         import importlib.util
 
-        module_path = REPO_ROOT / "scripts" / "astra_scar_harvester.py"
-        spec = importlib.util.spec_from_file_location("astra_scar_harvester", module_path)
+        module_path = REPO_ROOT / "scripts" / "scar_harvester.py"
+        spec = importlib.util.spec_from_file_location("scar_harvester", module_path)
         if spec is None or spec.loader is None:
             raise ImportError(f"Could not load {module_path}")
         module = importlib.util.module_from_spec(spec)
@@ -281,10 +281,13 @@ def _run_in_subprocess(
 ) -> tuple[dict[str, Any], float]:
     """Run `run_closed_loop_org_benchmark` inside an isolated subprocess rooted at `worktree_path`."""
     code = (
-        "import json, sys; "
-        f"sys.path.insert(0, {str(worktree_path)!r}); "
-        "from fractalpus.closed_loop_org_benchmark import run_closed_loop_org_benchmark; "
-        f"r = run_closed_loop_org_benchmark(repo_root={str(worktree_path)!r}, waves={waves!r}, budget_cap_usd={budget_cap_usd!r}); "
+        "import json, sys\n"
+        f"sys.path.insert(0, {str(worktree_path)!r})\n"
+        "try:\n"
+        "    from benchmarks.rsi.closed_loop_org_benchmark import run_closed_loop_org_benchmark\n"
+        "except ModuleNotFoundError:\n"
+        "    from fractalpus.closed_loop_org_benchmark import run_closed_loop_org_benchmark\n"
+        f"r = run_closed_loop_org_benchmark(repo_root={str(worktree_path)!r}, waves={waves!r}, budget_cap_usd={budget_cap_usd!r})\n"
         "print(r.to_json())"
     )
     t0 = time.perf_counter()

@@ -1,4 +1,4 @@
-"""Unit tests for scripts/dispatch_topology_router.py."""
+"""Unit tests for fractalpus.topology_router."""
 
 from __future__ import annotations
 
@@ -9,16 +9,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-SCRIPT_PATH = REPO_ROOT / "scripts" / "dispatch_topology_router.py"
-
-sys.path.insert(0, str(REPO_ROOT / "scripts"))
-import dispatch_topology_router as dtr  # noqa: E402
+from fractalpus import topology_router as dtr
 
 
 def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, str(SCRIPT_PATH), *args],
+        [sys.executable, "-m", "fractalpus.topology_router", *args],
         capture_output=True,
         text=True,
         check=False,

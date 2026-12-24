@@ -1301,6 +1301,35 @@ def scan_ops_dir(
             elif not rec["wave"]:
                 _set_wave(rec, "root", explicit=False)
 
+    def _resolve_sibling_pcp_conversation_id(artifact_path: Path) -> str:
+        pcp_path = artifact_path.parent / "pcp_card.json"
+        if not pcp_path.is_file():
+            return ""
+        try:
+            pcp_data = json.loads(pcp_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return ""
+        if not isinstance(pcp_data, dict):
+            return ""
+        cid = str(pcp_data.get("conversation_id") or "").strip()
+        if cid:
+            return cid
+        ref = str(pcp_data.get("$ref") or "").strip()
+        if ref:
+            ref_candidates = [pcp_path.parent / ref, ops_dir / ref]
+            for ref_path in ref_candidates:
+                if not ref_path.is_file():
+                    continue
+                try:
+                    ref_data = json.loads(ref_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if isinstance(ref_data, dict):
+                    ref_cid = str(ref_data.get("conversation_id") or "").strip()
+                    if ref_cid:
+                        return ref_cid
+        return ""
+
     done_parsed = 0
     for path in done_files:
         data = _load_json_file(path, warnings, ops_dir)
@@ -1309,11 +1338,18 @@ def scan_ops_dir(
         done_parsed += 1
         file_wave = _infer_wave_from_path(path, ops_dir)
         cid = str(data.get("conversation_id") or "").strip()
+        cid_backfilled = False
+        if not cid:
+            cid = _resolve_sibling_pcp_conversation_id(path)
+            if cid:
+                cid_backfilled = True
         if not cid:
             slot_fb = str(data.get("slot") or path.parent.name).strip() or path.parent.name
             cid = _unlinked_cid(path, ops_dir, file_wave, slot_fb)
             warnings.append(f"missing_conversation_id: {_rel_label(path, ops_dir)} slot={slot_fb}")
         rec = _get(cid)
+        if cid_backfilled and not rec.get("conversation_id_source"):
+            rec["conversation_id_source"] = "pcp_card_backfill"
         rec["has_done"] = True
         if not rec["slot"] and isinstance(data.get("slot"), str):
             rec["slot"] = data["slot"].strip()
@@ -1365,11 +1401,18 @@ def scan_ops_dir(
         handoffs_parsed += 1
         file_wave = _infer_wave_from_path(path, ops_dir)
         cid = str(data.get("conversation_id") or "").strip()
+        cid_backfilled = False
+        if not cid:
+            cid = _resolve_sibling_pcp_conversation_id(path)
+            if cid:
+                cid_backfilled = True
         if not cid:
             shift_fb = str(data.get("shift_id") or path.parent.name).strip() or path.parent.name
             cid = _unlinked_cid(path, ops_dir, file_wave, shift_fb)
             warnings.append(f"missing_conversation_id: {_rel_label(path, ops_dir)} shift={shift_fb}")
         rec = _get(cid)
+        if cid_backfilled and not rec.get("conversation_id_source"):
+            rec["conversation_id_source"] = "pcp_card_backfill"
         rec["has_handoff"] = True
         if not rec["slot"] and isinstance(data.get("shift_id"), str):
             rec["slot"] = data["shift_id"].strip()

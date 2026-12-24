@@ -132,7 +132,6 @@ _HUMAN_PLATFORM_TOKENS = ("slack", "discord", "telegram", "teams", "whatsapp", "
 _UUID_LIKE_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
-DEFAULT_SHIFTS_DIR = Path("shifts")
 
 
 def _extract_recipient(args: dict[str, Any]) -> str:

@@ -123,12 +123,96 @@ except ImportError:
     PivotSeverity = _pivot_controller.PivotSeverity
     PivotState = _pivot_controller.PivotState
 
+try:
+    from fractalpus.bus_io import (
+        TERMINAL_SHIFT_STATUSES as _BUS_IO_TERMINAL_SHIFT_STATUSES,
+        atomic_write_json as _bus_io_atomic_write_json,
+        canonical_path_key as _bus_io_canonical_path_key,
+        file_lock as _bus_io_file_lock,
+        has_active_background_task as _bus_io_has_active_background_task,
+        is_not_found_error as _bus_io_is_not_found_error,
+    )
+except ImportError:
+    try:
+        _bus_io = _load_fractalpus_module("bus_io")
+        _BUS_IO_TERMINAL_SHIFT_STATUSES = frozenset(_bus_io.TERMINAL_SHIFT_STATUSES)
+        _bus_io_atomic_write_json = _bus_io.atomic_write_json
+        _bus_io_canonical_path_key = _bus_io.canonical_path_key
+        _bus_io_file_lock = _bus_io.file_lock
+        _bus_io_has_active_background_task = _bus_io.has_active_background_task
+        _bus_io_is_not_found_error = _bus_io.is_not_found_error
+    except Exception:
+        _BUS_IO_TERMINAL_SHIFT_STATUSES = frozenset({"retired", "completed", "done", "archived"})
+        _bus_io_atomic_write_json = None
+        _bus_io_canonical_path_key = None
+        _bus_io_file_lock = None
+        _bus_io_has_active_background_task = None
+        _bus_io_is_not_found_error = None
+
+
+def _fallback_has_active_background_task(
+    cid: str,
+    *,
+    brain_root: Path | None = None,
+    active_window_s: float = 120.0,
+    now_s: float | None = None,
+) -> tuple[bool, dict[str, Any]]:
+    """Stdlib fallback matching `fractalpus.bus_io.has_active_background_task`."""
+    safe_cid = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(cid or "").strip())
+    if not safe_cid:
+        return False, {}
+    root = (
+        Path(brain_root)
+        if brain_root is not None
+        else Path.home() / ".gemini" / "antigravity" / "brain"
+    )
+    tasks_dir = root / safe_cid / ".system_generated" / "tasks"
+    if not tasks_dir.is_dir():
+        alt_dir = root / "brain" / safe_cid / ".system_generated" / "tasks"
+        if alt_dir.is_dir():
+            tasks_dir = alt_dir
+        else:
+            return False, {}
+    ref_now = time.time() if now_s is None else float(now_s)
+    best_age: float | None = None
+    newest_name = ""
+    active_count = 0
+    try:
+        entries = list(tasks_dir.iterdir())
+    except OSError:
+        return False, {}
+    for entry in entries:
+        try:
+            if not entry.is_file():
+                continue
+            age_s = ref_now - entry.stat().st_mtime
+        except OSError:
+            continue
+        if age_s <= active_window_s:
+            active_count += 1
+            if best_age is None or age_s < best_age:
+                best_age = age_s
+                newest_name = entry.name
+    if active_count > 0 and best_age is not None:
+        return True, {
+            "reason": "active_background_task",
+            "task_count": active_count,
+            "newest_task": newest_name,
+            "age_s": round(best_age, 2),
+        }
+    return False, {}
+
+
+has_active_background_task = _bus_io_has_active_background_task or _fallback_has_active_background_task
+
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
 
 INACTIVE_ENTRY_STATUSES: frozenset[str] = frozenset({"completed", "retired", "closed", "failed"})
-TERMINAL_SHIFT_STATUSES: frozenset[str] = INACTIVE_ENTRY_STATUSES | frozenset({"done"})
+TERMINAL_SHIFT_STATUSES: frozenset[str] = (
+    INACTIVE_ENTRY_STATUSES | frozenset({"done"}) | _BUS_IO_TERMINAL_SHIFT_STATUSES
+)
 
 _TELEMETRY_INT_KEYS: tuple[str, ...] = ("compactions", "steps", "ops_steps", "strategy_steps")
 _TELEMETRY_BOOL_KEYS: tuple[str, ...] = ("ci_caught", "ci_failed", "ci_passed")
@@ -502,8 +586,25 @@ def _atomic_write_text(path: pathlib.Path, content: str) -> None:
         raise
 
 
-def _atomic_write_json(path: pathlib.Path, obj: Any) -> None:
-    _atomic_write_text(path, json.dumps(obj, indent=2) + "\n")
+_HELD_CARD_LOCKS = threading.local()
+
+
+def _card_lock_key(path: pathlib.Path | str) -> str:
+    if _bus_io_canonical_path_key is not None:
+        return _bus_io_canonical_path_key(path)
+    return os.path.normcase(os.path.abspath(os.fspath(path)))
+
+
+def _is_card_lock_held(path: pathlib.Path | str) -> bool:
+    held = getattr(_HELD_CARD_LOCKS, "keys", None)
+    return bool(held and _card_lock_key(path) in held)
+
+
+def _atomic_write_json(path: pathlib.Path, obj: Any, *, indent: int = 2) -> None:
+    if _bus_io_atomic_write_json is not None and not _is_card_lock_held(path):
+        _bus_io_atomic_write_json(path, obj, indent=indent)
+        return
+    _atomic_write_text(path, json.dumps(obj, indent=indent) + "\n")
 
 
 _FILE_THREAD_LOCKS_GUARD = threading.Lock()
@@ -529,6 +630,24 @@ def _card_file_lock(
 ):
     """Cross-process + intra-process exclusive advisory lock for card JSON RMW writes."""
     resolved = pathlib.Path(card_path).resolve()
+    key = _card_lock_key(resolved)
+    held = getattr(_HELD_CARD_LOCKS, "keys", None)
+    if held is None:
+        held = set()
+        _HELD_CARD_LOCKS.keys = held
+    if key in held:
+        yield
+        return
+
+    if _bus_io_file_lock is not None:
+        with _bus_io_file_lock(resolved, timeout_s=max(0.05, float(timeout)), stale_s=60.0):
+            held.add(key)
+            try:
+                yield
+            finally:
+                held.discard(key)
+        return
+
     resolved.parent.mkdir(parents=True, exist_ok=True)
     lock_path = resolved.parent / f".{resolved.name}.lock"
     tlock = _get_file_thread_lock(lock_path)
@@ -560,7 +679,11 @@ def _card_file_lock(
                             f"Timed out acquiring card lock for {resolved} after {timeout:.1f}s"
                         )
                     time.sleep(poll_interval)
-            yield
+            held.add(key)
+            try:
+                yield
+            finally:
+                held.discard(key)
         finally:
             if locked:
                 try:
@@ -923,6 +1046,13 @@ def _has_recent_brain_or_swarm_activity(
     roots = list(brain_roots) if brain_roots is not None else _default_brain_roots()
     now = time.time()
     for root in roots:
+        bg_active, _ = has_active_background_task(
+            safe_cid,
+            brain_root=root / "brain",
+            active_window_s=grace_seconds,
+        )
+        if bg_active:
+            return True
         brain_dir = root / "brain" / safe_cid / ".system_generated"
         swarm_dir = brain_dir / "swarm"
         subagents_dir = brain_dir / "subagents"
@@ -1391,12 +1521,29 @@ def check_child_liveness(
         if entry is None:
             entry = cid
         cid = str(cid.get("conversation_id") or cid.get("cid") or "").strip()
-    act_fn = has_recent_activity_fn or (
-        lambda target_cid, *, grace_seconds=grace_seconds: _has_recent_brain_or_swarm_activity(
-            target_cid, grace_seconds=grace_seconds, brain_roots=brain_roots
+    background_task_busy = False
+    background_task_info: dict[str, Any] = {}
+    if has_recent_activity_fn is not None:
+        swarm_busy = bool(has_recent_activity_fn(cid, grace_seconds=grace_seconds))
+    else:
+        safe_cid = _safe_cid(cid) if cid else ""
+        if safe_cid:
+            roots = list(brain_roots) if brain_roots is not None else _default_brain_roots()
+            for root in roots:
+                bg_active, bg_info = has_active_background_task(
+                    safe_cid,
+                    brain_root=root / "brain",
+                    active_window_s=grace_seconds,
+                )
+                if bg_active:
+                    background_task_busy = True
+                    background_task_info = dict(bg_info) if isinstance(bg_info, Mapping) else {}
+                    break
+        swarm_busy = background_task_busy or bool(
+            _has_recent_brain_or_swarm_activity(
+                cid, grace_seconds=grace_seconds, brain_roots=brain_roots
+            )
         )
-    )
-    swarm_busy = bool(act_fn(cid, grace_seconds=grace_seconds))
     active_descendants: list[str] = []
     children_busy = False
     if not swarm_busy:
@@ -1408,8 +1555,12 @@ def check_child_liveness(
             entry=entry,
         )
         children_busy = bool(active_descendants)
-    reason = "swarm_active" if swarm_busy else ("children_active" if children_busy else "idle")
-    return {
+    reason = (
+        "active_background_task"
+        if background_task_busy
+        else ("swarm_active" if swarm_busy else ("children_active" if children_busy else "idle"))
+    )
+    out: dict[str, Any] = {
         "swarm_busy": swarm_busy,
         "children_busy": children_busy,
         "has_active_descendants": children_busy,
@@ -1418,6 +1569,11 @@ def check_child_liveness(
         "busy": swarm_busy or children_busy,
         "reason": reason,
     }
+    if background_task_busy:
+        out["background_task_busy"] = True
+        if background_task_info:
+            out["active_background_task"] = background_task_info
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -2242,6 +2398,7 @@ def add_watch_cli_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--slots", default="")
     parser.add_argument("--wake-mode", choices=["all", "any"], default="all")
     parser.add_argument("--interval", type=float, default=15.0)
+    # `--timeout`, `--timeout-sec`, and `--timeout-s` aliases are registered on `p_watch` in `scripts/org_bus.py`.
     parser.add_argument("--max-wait", type=float, default=1800.0)
     parser.add_argument(
         "--swarm-idle-grace",
@@ -3369,6 +3526,14 @@ def _is_not_found_error(exc: BaseException) -> bool:
     msg = str(exc or "").lower()
     if any(tok in msg for tok in ("route not found", "endpoint not found", "method not found")):
         return False
+    if _bus_io_is_not_found_error is not None:
+        if bool(_bus_io_is_not_found_error(exc)):
+            return True
+        return (
+            "code = not_found" in msg
+            or ("grpc" in msg and "not_found" in msg)
+            or ("conversation" in msg and "not_found" in msg)
+        )
     return (
         "http 404" in msg
         or "status 404" in msg
@@ -3997,7 +4162,21 @@ def retire_conversation_tree(
                     return ("not_found", None)
                 return ("error", str(exc))
 
-        for res in parallel_retire_tree(target_desc_cids, _retire_one_desc):
+        try:
+            _retire_sig = inspect.signature(parallel_retire_tree)
+            _accepts_retries = "retries" in _retire_sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in _retire_sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            _accepts_retries = False
+        _retire_kwargs: dict[str, Any] = {"retries": 1} if _accepts_retries else {}
+        try:
+            _retire_results = parallel_retire_tree(target_desc_cids, _retire_one_desc, **_retire_kwargs)
+        except TypeError as _retire_exc:
+            if "retries" not in str(_retire_exc):
+                raise
+            _retire_results = parallel_retire_tree(target_desc_cids, _retire_one_desc)
+        for res in _retire_results:
             desc_cid = res.item
             if not res.ok or res.value is None:
                 descendant_errors.append({"conversation_id": desc_cid, "error": res.error or "unknown error"})
@@ -4799,8 +4978,44 @@ def _run_lifecycle_action(
         receipt["pin_error"] = pin_error
     if severed_new_parent is not None:
         receipt["severed_new_parent"] = severed_new_parent
+    if action == "close-wave":
+        receipt["worktree_gc_dry_run"] = _run_closeout_worktree_gc_dry_run(repo_root)
     print(json.dumps(receipt, indent=2), flush=True)
     return 0 if (receipt["handoff_valid"] and not retire_errors) else 1
+
+
+def _run_closeout_worktree_gc_dry_run(repo_root: str | pathlib.Path | None) -> dict[str, Any]:
+    """Run a non-destructive `worktree_ops.gc_worktrees(..., dry_run=True)` closeout hook."""
+    if os.environ.get("FRACTALPUS_DISABLE_AUTO_WT_GC", "").strip() == "1":
+        return {"skipped": True, "reason": "FRACTALPUS_DISABLE_AUTO_WT_GC=1", "dry_run": True}
+    try:
+        try:
+            from fractalpus.worktree_ops import gc_worktrees
+        except ImportError:
+            gc_worktrees = _load_fractalpus_module("worktree_ops").gc_worktrees
+        raw = gc_worktrees(repo_root=repo_root, dry_run=True, apply=False)
+        if not isinstance(raw, Mapping):
+            return {
+                "ok": False,
+                "dry_run": True,
+                "error": f"unexpected_return_type:{type(raw).__name__}",
+            }
+        out: dict[str, Any] = {
+            "ok": bool(raw.get("ok", True)),
+            "dry_run": True,
+            "would_remove_count": int(
+                raw.get("candidate_count", len(raw.get("candidates", []) or []))
+            ),
+            "kept_count": int(
+                raw.get("skipped_count", len(raw.get("skipped", []) or []))
+            ),
+        }
+        for key in ("scanned_count", "removed_count", "kill_switch_active", "summary", "exit_code"):
+            if key in raw:
+                out[key] = raw[key]
+        return out
+    except Exception as exc:
+        return {"ok": False, "dry_run": True, "error": f"{type(exc).__name__}: {exc}"}
 
 
 def cmd_close_wave(args: argparse.Namespace, **deps: Any) -> int:
@@ -4958,6 +5173,8 @@ def _resolve_all_shifts_dirs_for_manifest(
 
 
 def _norm_dedup_path_key(path: pathlib.Path) -> str:
+    if _bus_io_canonical_path_key is not None:
+        return _bus_io_canonical_path_key(path)
     try:
         return os.path.normcase(str(path.resolve()))
     except OSError:
@@ -5241,26 +5458,29 @@ def _stamp_retired_shift_cards(
     )
     updated_paths: list[str] = []
     for cp, card in card_pairs:
-        updated_card = dict(card)
-        if status == "draining":
-            updated_card["status"] = "draining"
-            updated_card["retired"] = False
-            updated_card["active"] = True
-            updated_card["draining_utc"] = ts
-            if drain_custodian_cid:
-                updated_card["drain_custodian_cid"] = drain_custodian_cid
-        else:
-            updated_card["status"] = "retired"
-            updated_card["retired"] = True
-            updated_card["active"] = False
-            updated_card["retired_utc"] = ts
-            updated_card["archived"] = bool(archived) or bool(card.get("archived"))
-        if retired_by:
-            updated_card["retired_by"] = retired_by
-        if retire_reason:
-            updated_card["retire_reason"] = retire_reason
-        updated_card["updated_utc"] = ts
-        write_json(cp, updated_card)
+        with _card_file_lock(cp):
+            latest_card = _read_json_dict_quiet(cp)
+            base_card = latest_card if isinstance(latest_card, dict) else card
+            updated_card = dict(base_card)
+            if status == "draining":
+                updated_card["status"] = "draining"
+                updated_card["retired"] = False
+                updated_card["active"] = True
+                updated_card["draining_utc"] = ts
+                if drain_custodian_cid:
+                    updated_card["drain_custodian_cid"] = drain_custodian_cid
+            else:
+                updated_card["status"] = "retired"
+                updated_card["retired"] = True
+                updated_card["active"] = False
+                updated_card["retired_utc"] = ts
+                updated_card["archived"] = bool(archived) or bool(base_card.get("archived"))
+            if retired_by:
+                updated_card["retired_by"] = retired_by
+            if retire_reason:
+                updated_card["retire_reason"] = retire_reason
+            updated_card["updated_utc"] = ts
+            write_json(cp, updated_card)
         updated_paths.append(str(cp))
     return updated_paths
 

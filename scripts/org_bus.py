@@ -103,6 +103,7 @@ def _make_stigmergic_bridge(
     ops_dir: pathlib.Path | str | None,
     *,
     repo_id: str = "fractalpus",
+    use_jev: bool = True,
 ) -> Any | None:
     if StigmergicBusBridge is None:
         return None
@@ -112,12 +113,86 @@ def _make_stigmergic_bridge(
             target_ops,
             repo_id=repo_id or "fractalpus",
             enabled=True,
-            use_jev=False,
+            use_jev=bool(use_jev),
             telemetry_path=None,
         )
     except Exception as exc:
         print(f"[stigmergic-bridge] warn: init failed ({exc})", file=sys.stderr, flush=True)
         return None
+
+
+try:
+    from fractalpus.routing_economy import (
+        RoutingDecisionReceiptV1,
+        RoutingEconomy,
+        TierOutcomeLedgerEntryV1,
+        emit_routing_decision_receipt,
+        emit_tier_outcome_entry,
+    )
+except Exception:
+    RoutingDecisionReceiptV1 = None  # type: ignore[assignment]
+    RoutingEconomy = None  # type: ignore[assignment]
+    TierOutcomeLedgerEntryV1 = None  # type: ignore[assignment]
+    emit_routing_decision_receipt = None  # type: ignore[assignment]
+    emit_tier_outcome_entry = None  # type: ignore[assignment]
+
+try:
+    from scripts.gear_shifting import (
+        AdaptiveGearController,
+        CoDelQueueDetector,
+        aimd_concurrency_step,
+        resolve_gear,
+        usl_n_peak,
+    )
+except Exception:
+    try:
+        from gear_shifting import (  # type: ignore[import-not-found]
+            AdaptiveGearController,
+            CoDelQueueDetector,
+            aimd_concurrency_step,
+            resolve_gear,
+            usl_n_peak,
+        )
+    except Exception:
+        AdaptiveGearController = None  # type: ignore[assignment]
+        CoDelQueueDetector = None  # type: ignore[assignment]
+        aimd_concurrency_step = None  # type: ignore[assignment]
+        resolve_gear = None  # type: ignore[assignment]
+        usl_n_peak = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.specialization_selector import (
+        DEFAULT_STORE_DIR as SPECIALIZATION_DEFAULT_STORE_DIR,
+        RoleOutcomeEventV1,
+        SelectionReceiptV1,
+        SpecializationStore,
+        select_specialist,
+    )
+except Exception:
+    SPECIALIZATION_DEFAULT_STORE_DIR = pathlib.Path(".ops") / "specialization"  # type: ignore[assignment]
+    RoleOutcomeEventV1 = None  # type: ignore[assignment]
+    SelectionReceiptV1 = None  # type: ignore[assignment]
+    SpecializationStore = None  # type: ignore[assignment]
+    select_specialist = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.shift_capsule import (
+        MAX_CAPSULE_CHARS,
+        ShiftCapsuleV1,
+        build_shift_capsule,
+        load_shift_capsule,
+        render_capsule_injection,
+        save_shift_capsule,
+        verify_shift_capsule,
+    )
+except Exception:
+    MAX_CAPSULE_CHARS = 2400  # type: ignore[assignment]
+    ShiftCapsuleV1 = None  # type: ignore[assignment]
+    build_shift_capsule = None  # type: ignore[assignment]
+    load_shift_capsule = None  # type: ignore[assignment]
+    render_capsule_injection = None  # type: ignore[assignment]
+    save_shift_capsule = None  # type: ignore[assignment]
+    verify_shift_capsule = None  # type: ignore[assignment]
 
 try:
     from fractalpus.infra.resilience import (
@@ -159,6 +234,570 @@ except Exception:
         from blind_excerpt import create_blind_excerpt as _be_create_blind_excerpt  # type: ignore[import-not-found]
     except Exception:
         _be_create_blind_excerpt = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.bus_io import (
+        BusUserError,
+        atomic_write_json as _bus_atomic_write_json,
+        file_lock as _bus_file_lock,
+        has_active_background_task as _has_active_background_task,
+    )
+except Exception:
+    class BusUserError(ValueError):  # type: ignore[no-redef]
+        def __init__(self, message: str, *, exit_code: int = 2, hint: str = "") -> None:
+            super().__init__(message)
+            self.exit_code = exit_code
+            self.hint = hint
+
+    _bus_atomic_write_json = None  # type: ignore[assignment]
+    _bus_file_lock = None  # type: ignore[assignment]
+    _has_active_background_task = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.bus_parallel import (
+        RpcResult,
+        parallel_fetch_status,
+        parallel_map_rpc,
+        parallel_retire_tree,
+    )
+except Exception:
+    RpcResult = None  # type: ignore[assignment]
+    parallel_fetch_status = None  # type: ignore[assignment]
+    parallel_map_rpc = None  # type: ignore[assignment]
+    parallel_retire_tree = None  # type: ignore[assignment]
+
+try:
+    from fractalpus import worktree_ops
+except Exception:
+    worktree_ops = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.rsi.consult import enrich_launch_brief as _rsi_enrich_launch_brief
+except Exception:
+    _rsi_enrich_launch_brief = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.rsi.adapter import on_retire_closeout as _rsi_on_retire_closeout
+except Exception:
+    _rsi_on_retire_closeout = None  # type: ignore[assignment]
+
+
+def _enrich_brief_with_rsi(
+    *,
+    repo_root: pathlib.Path,
+    ops_dir: pathlib.Path | None,
+    slot: str,
+    level: str,
+    role: str,
+    owned_globs: list[str] | tuple[str, ...],
+    tags: list[str] | tuple[str, ...],
+    brief_text: str,
+    wave_id: str | None = None,
+) -> str:
+    """Fail-open Trigger A enrichment via fractalpus.rsi.consult.enrich_launch_brief (<= 900c)."""
+    if _rsi_enrich_launch_brief is None:
+        return brief_text
+    target_ops = ops_dir if ops_dir is not None else (repo_root / ".ops")
+    if not target_ops.exists():
+        return brief_text
+    try:
+        return _rsi_enrich_launch_brief(
+            repo_root=repo_root,
+            ops_dir=target_ops,
+            slot=slot,
+            level=level,
+            role=role,
+            owned_globs=owned_globs,
+            tags=tags,
+            brief_text=brief_text,
+            wave_id=wave_id,
+        )
+    except Exception:
+        return brief_text
+
+
+def _emit_launch_routing_receipt(
+    *,
+    ops_dir: pathlib.Path | None,
+    conversation_id: str,
+    budget_reservation_id: str = "",
+    slot: str = "",
+    level: str = "",
+    role: str = "",
+    model: str = "",
+    active_gear: str = "cruise",
+    tags: list[str] | tuple[str, ...] = (),
+    policy_mode: str = "shadow",
+    policy_version: str = "v3.0.0",
+    reason_codes: list[str] | None = None,
+    jev_signals: dict[str, Any] | None = None,
+    candidates: list[dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """Fail-open emit RoutingDecisionReceiptV1 to <ops_dir>/routing_ledger.jsonl."""
+    if RoutingDecisionReceiptV1 is None or emit_routing_decision_receipt is None:
+        return None
+    if ops_dir is None or not ops_dir.exists():
+        return None
+    try:
+        receipt = RoutingDecisionReceiptV1(
+            schema_version="1.0",
+            receipt_id=f"rdr-{uuid.uuid4().hex[:16]}",
+            policy_version=policy_version,
+            policy_mode=policy_mode,
+            conversation_id=str(conversation_id or ""),
+            budget_reservation_id=str(budget_reservation_id or ""),
+            input_features={
+                "slot": str(slot or ""),
+                "level": str(level or ""),
+                "role": str(role or ""),
+                "tags": [str(t) for t in tags if str(t).strip()],
+            },
+            active_gear=str(active_gear or "cruise"),
+            jev_signals=dict(jev_signals or {}),
+            candidates=list(candidates or []),
+            selected={
+                "model": str(model or ""),
+                "level": str(level or ""),
+                "role": str(role or ""),
+                "external_peer_sniper": False,
+            },
+            reason_codes=list(reason_codes or ["route_model_for_role"]),
+            peer_sniper_enabled=False,
+        )
+        ledger_path = ops_dir / "routing_ledger.jsonl"
+        return emit_routing_decision_receipt(ledger_path, receipt)
+    except Exception:
+        return None
+
+
+def _emit_retire_tier_outcome(
+    *,
+    ops_dir: pathlib.Path | None,
+    conversation_id: str,
+    budget_reservation_id: str = "",
+    receipt_id: str = "",
+    model: str = "",
+    level: str = "",
+    role: str = "",
+    active_gear: str = "cruise",
+    passed: bool = True,
+    actual_usd: float = 0.0,
+    wall_seconds: float = 0.0,
+    context_vector: tuple[float, ...] = (),
+) -> dict[str, Any] | None:
+    """Fail-open emit TierOutcomeLedgerEntryV1 to <ops_dir>/tier_outcomes.jsonl."""
+    if TierOutcomeLedgerEntryV1 is None or emit_tier_outcome_entry is None:
+        return None
+    if ops_dir is None or not ops_dir.exists():
+        return None
+    try:
+        usd_val = float(actual_usd) if actual_usd is not None else 0.0
+        entry = TierOutcomeLedgerEntryV1(
+            schema_version="1.0",
+            entry_id=f"toe-{uuid.uuid4().hex[:16]}",
+            receipt_id=str(receipt_id or ""),
+            conversation_id=str(conversation_id or ""),
+            budget_reservation_id=str(budget_reservation_id or ""),
+            active_gear=str(active_gear or "cruise"),
+            model=str(model or ""),
+            level=str(level or ""),
+            role=str(role or ""),
+            first_pass_ci=bool(passed),
+            merged=bool(passed),
+            rolled_back=not bool(passed),
+            wall_seconds=float(wall_seconds or 0.0),
+            actual_usd=usd_val,
+            cost_per_merged_pr_usd=usd_val if passed else 0.0,
+            context_vector=tuple(float(v) for v in context_vector),
+            reward_scalar=1.0 if passed else 0.0,
+        )
+        outcomes_path = ops_dir / "tier_outcomes.jsonl"
+        return emit_tier_outcome_entry(outcomes_path, entry)
+    except Exception:
+        return None
+
+
+def _record_launch_specialization(
+    *,
+    ops_dir: pathlib.Path | None,
+    conversation_id: str,
+    task_text: str,
+    task_family: str,
+    level: str,
+    role: str,
+    tags: list[str] | tuple[str, ...] = (),
+    delivered_prompt_sha256: str = "",
+    use_jev: bool = True,
+) -> dict[str, str]:
+    """Fail-open specialization selection + receipt recording on launch."""
+    if select_specialist is None or SpecializationStore is None:
+        return {}
+    if ops_dir is None or not ops_dir.exists():
+        return {}
+    try:
+        store = SpecializationStore(ops_dir / "specialization")
+        try:
+            scorecards = store.load_scorecards()
+        except Exception:
+            scorecards = None
+        candidates = [
+            {
+                "role": normalize_composable_role(role),
+                "task_families": [task_family] if task_family else [],
+                "tags": [str(t) for t in tags if str(t).strip()],
+                "prompt_sha256": delivered_prompt_sha256,
+            }
+        ]
+        if normalize_composable_role(role) != "coordinator":
+            candidates.append(
+                {
+                    "role": "coordinator",
+                    "task_families": [],
+                    "tags": ["generalist", "coordinator"],
+                    "prompt_sha256": "",
+                }
+            )
+        receipt = select_specialist(
+            task_text=str(task_text or "")[:1200],
+            task_family=str(task_family or "general"),
+            candidates=candidates,
+            scorecards=scorecards,
+            task_tags=tuple(str(t) for t in tags if str(t).strip()),
+            conversation_id=str(conversation_id or ""),
+            level=str(level or "L3"),
+            generalist_role=normalize_composable_role(role) or "coordinator",
+            use_jev=bool(use_jev),
+            delivered_prompt_sha256=delivered_prompt_sha256,
+        )
+        store.record_selection_receipt(receipt)
+        return {
+            "selection_receipt_id": str(receipt.receipt_id),
+            "outcome_link_id": str(receipt.outcome_link_id),
+            "selection_chosen_role": str(receipt.chosen_role),
+        }
+    except Exception:
+        return {}
+
+
+def _record_role_outcome_event(
+    *,
+    ops_dir: pathlib.Path | None,
+    conversation_id: str,
+    role_id: str,
+    task_family: str = "general",
+    outcome_link_id: str = "",
+    receipt_id: str = "",
+    prompt_sha256: str = "",
+    verified_pass: bool = False,
+    first_pass_merge: bool = False,
+    ci_passed: bool = False,
+    independent_verifier_passed: bool = False,
+    token_cost_usd: float = 0.0,
+    latency_sec: float = 0.0,
+) -> bool:
+    """Fail-open RoleOutcomeEventV1 ingestion into SpecializationStore."""
+    if RoleOutcomeEventV1 is None or SpecializationStore is None:
+        return False
+    if ops_dir is None or not ops_dir.exists():
+        return False
+    try:
+        store = SpecializationStore(ops_dir / "specialization")
+        event = RoleOutcomeEventV1(
+            schema_version="1.0",
+            event_id=f"roe-{uuid.uuid4().hex[:16]}",
+            outcome_link_id=str(outcome_link_id or ""),
+            receipt_id=str(receipt_id or ""),
+            conversation_id=str(conversation_id or ""),
+            role_id=normalize_composable_role(role_id or "coordinator"),
+            prompt_sha256=str(prompt_sha256 or ""),
+            task_family=str(task_family or "general"),
+            verified_pass=bool(verified_pass),
+            first_pass_merge=bool(first_pass_merge),
+            ci_passed=bool(ci_passed),
+            independent_verifier_passed=bool(independent_verifier_passed),
+            token_cost_usd=float(token_cost_usd or 0.0),
+            latency_sec=float(latency_sec or 0.0),
+            recorded_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        )
+        store.ingest_outcome_event(event)
+        return True
+    except Exception:
+        return False
+
+
+def _render_launch_pcp_hashes(
+    *,
+    card: dict[str, Any],
+    workspace_root: pathlib.Path | None = None,
+    overlay: Any = None,
+) -> dict[str, str]:
+    """Fail-open compute delivered prompt_sha256 & optional overlay_receipt_sha256 via pcp_engine.render_pcp."""
+    render_fn = getattr(pcp_engine, "render_pcp", None)
+    if not callable(render_fn):
+        return {}
+    try:
+        rendered = render_fn(
+            card=card,
+            card_source="launch",
+            workspace_root=workspace_root,
+            overlay=overlay,
+        )
+        if not isinstance(rendered, dict):
+            return {}
+        out: dict[str, str] = {}
+        psha = str(rendered.get("prompt_sha256") or "").strip()
+        if psha:
+            out["prompt_sha256"] = psha
+        osha = str(rendered.get("overlay_receipt_sha256") or "").strip()
+        if osha:
+            out["overlay_receipt_sha256"] = osha
+        return out
+    except Exception:
+        return {}
+
+
+def _build_and_save_shift_capsule(
+    *,
+    ops_dir: pathlib.Path | None,
+    repo_root: pathlib.Path | None,
+    scope_id: str,
+    wave_id: str = "",
+    covered_files: list[str] | tuple[str, ...] = (),
+    invariants: list[dict[str, Any]] | None = None,
+    verified_receipts: list[dict[str, Any]] | None = None,
+    blackboard_pointers: list[str] | None = None,
+    memory_query: str = "",
+) -> dict[str, Any]:
+    """Fail-open build, verify, persist, and render a bounded ShiftCapsuleV1 (<= MAX_CAPSULE_CHARS)."""
+    if build_shift_capsule is None or save_shift_capsule is None or verify_shift_capsule is None:
+        return {}
+    if ops_dir is None:
+        return {}
+    try:
+        base_dir = repo_root if repo_root is not None else pathlib.Path.cwd()
+        existing_covered: list[str] = []
+        for raw in covered_files or ():
+            p = pathlib.Path(str(raw))
+            cand = p if p.is_absolute() else (base_dir / p)
+            if cand.is_file():
+                existing_covered.append(str(raw))
+        inv_list = list(invariants or [])
+        if memory_query:
+            recalled = recall_shift_memory(scope_id, memory_query, max_chars=700, limit=5, base_dir=ops_dir / "memory_rollups")
+            for item in recalled:
+                summary = str(item.get("summary") or item.get("text") or "").strip()
+                if summary:
+                    inv_list.append({"text": summary[:220], "depends_on": []})
+        cap = build_shift_capsule(
+            scope_id=str(scope_id or "shift"),
+            wave_id=str(wave_id or "wave"),
+            git_head_sha="HEAD",
+            covered_files=existing_covered,
+            base_dir=base_dir,
+            verified_receipts=list(verified_receipts or ()),
+            invariants=inv_list,
+            blackboard_pointers=list(blackboard_pointers or ()),
+            max_chars=int(MAX_CAPSULE_CHARS),
+        )
+        verified = verify_shift_capsule(cap, base_dir=base_dir)
+        cap_dir = ops_dir / "capsules"
+        cap_dir.mkdir(parents=True, exist_ok=True)
+        safe_scope = _sanitize_rollup_scope_id(scope_id)
+        cap_path = cap_dir / f"{safe_scope}.json"
+        save_shift_capsule(cap_path, verified)
+        injection = ""
+        if render_capsule_injection is not None:
+            injection = render_capsule_injection(verified, max_chars=int(MAX_CAPSULE_CHARS))
+        return {
+            "capsule_path": str(cap_path),
+            "capsule_id": verified.capsule_id,
+            "freshness_status": verified.freshness_status,
+            "injection": injection,
+        }
+    except Exception:
+        return {}
+
+
+def _load_verified_capsule_injection(
+    *,
+    ops_dir: pathlib.Path | None,
+    repo_root: pathlib.Path | None,
+    scope_id: str,
+) -> str:
+    """Fail-open load, verify, and render a persisted ShiftCapsuleV1 injection string."""
+    if load_shift_capsule is None or verify_shift_capsule is None or render_capsule_injection is None:
+        return ""
+    if ops_dir is None or not ops_dir.exists() or not scope_id:
+        return ""
+    try:
+        safe_scope = _sanitize_rollup_scope_id(scope_id)
+        cap_path = ops_dir / "capsules" / f"{safe_scope}.json"
+        if not cap_path.is_file():
+            return ""
+        loaded = load_shift_capsule(cap_path)
+        verified = verify_shift_capsule(loaded, base_dir=repo_root or pathlib.Path.cwd())
+        if verified.freshness_status == "tampered":
+            return ""
+        return render_capsule_injection(verified, max_chars=int(MAX_CAPSULE_CHARS))
+    except Exception:
+        return ""
+
+
+def _resolve_retire_card_metadata(
+    cid: str,
+    *,
+    shifts_dir: pathlib.Path | None = None,
+    repo_root: pathlib.Path | None = None,
+) -> dict[str, Any]:
+    """Best-effort shift card lookup for retire settlement/telemetry hooks."""
+    if not cid:
+        return {}
+    try:
+        cards = _load_shift_cards_map(shifts_dir, repo_root=repo_root)
+        return _safe_dict(cards.get(cid))
+    except Exception:
+        return {}
+
+
+def _run_post_retire_hooks(
+    *,
+    repo_root: pathlib.Path,
+    ops_dir: pathlib.Path | None = None,
+    wave_id: str | None = None,
+    retired_cids: list[str] | None = None,
+    slot: str = "",
+    dry_run: bool = False,
+    context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Shared Trigger B post-retire hook called across ALL cmd_retire execution paths.
+
+    Fail-open: never breaks retirement if .ops/ is absent or a hook fails.
+    Owns BudgetLedger settlement (Fix D3), TierOutcomeLedgerEntryV1 emission,
+    and RoleOutcomeEventV1 recording across single, --manifest, and --all-completed modes.
+    """
+    if dry_run:
+        return {"ok": True, "skipped": "dry_run"}
+    target_ops = ops_dir if ops_dir is not None else (repo_root / ".ops")
+    ctx = dict(context or {})
+    cids = [str(c).strip() for c in (retired_cids or ()) if str(c).strip()]
+    rollback_flag = bool(ctx.get("rollback_budget", False))
+    actual_usd_arg = ctx.get("actual_usd", None)
+    passed_flag = not rollback_flag
+    explicit_res_id = str(ctx.get("reservation_id") or "").strip()
+    shifts_dir_hint: pathlib.Path | None = None
+    raw_sdir = str(ctx.get("shifts_dir") or "").strip()
+    if raw_sdir:
+        shifts_dir_hint = pathlib.Path(raw_sdir)
+
+    result: dict[str, Any] = {
+        "ok": True,
+        "ops_dir": str(target_ops),
+        "wave_id": wave_id,
+        "retired_count": len(cids),
+        "slot": slot,
+        "budget_settled": [],
+        "tier_outcomes_emitted": 0,
+        "role_outcomes_emitted": 0,
+    }
+
+    if target_ops.exists() and _rsi_on_retire_closeout is not None:
+        try:
+            result["rsi"] = _rsi_on_retire_closeout(
+                repo_root=repo_root,
+                ops_dir=target_ops,
+                wave_id=wave_id,
+            )
+        except Exception as exc:
+            result["ok"] = False
+            result["rsi_error"] = f"{type(exc).__name__}: {exc}"
+
+    budget_ledger = None
+    if target_ops.exists():
+        try:
+            budget_ledger = get_budget_ledger(target_ops)
+        except Exception:
+            budget_ledger = None
+    settled_ids: list[str] = []
+    seen_res_ids: set[str] = set()
+    try:
+        for cid in cids:
+            card = _resolve_retire_card_metadata(cid, shifts_dir=shifts_dir_hint, repo_root=repo_root)
+            res_id = str(card.get("budget_reservation_id") or "").strip()
+            if not res_id and len(cids) == 1 and explicit_res_id:
+                res_id = explicit_res_id
+            if budget_ledger is not None and res_id and res_id not in seen_res_ids:
+                seen_res_ids.add(res_id)
+                try:
+                    budget_finalize_launch(
+                        budget_ledger,
+                        res_id,
+                        ok=passed_flag,
+                        actual_usd=actual_usd_arg,
+                        reason="retired" if rollback_flag else "",
+                    )
+                    settled_ids.append(res_id)
+                except Exception:
+                    pass
+            role_val = str(card.get("composable_role") or card.get("role") or ctx.get("role") or "coordinator").strip()
+            level_val = str(card.get("level") or ctx.get("level") or "L2").strip()
+            model_val = str(card.get("model") or card.get("effective_model_arg") or ctx.get("model") or "").strip()
+            gear_val = str(card.get("active_gear") or ctx.get("active_gear") or "cruise").strip()
+            usd_val = float(actual_usd_arg) if (actual_usd_arg is not None and len(cids) == 1) else 0.0
+            toe = _emit_retire_tier_outcome(
+                ops_dir=target_ops,
+                conversation_id=cid,
+                budget_reservation_id=res_id,
+                receipt_id=str(card.get("routing_receipt_id") or ""),
+                model=model_val,
+                level=level_val,
+                role=role_val,
+                active_gear=gear_val,
+                passed=passed_flag,
+                actual_usd=usd_val,
+            )
+            if toe is not None:
+                result["tier_outcomes_emitted"] += 1
+            if _record_role_outcome_event(
+                ops_dir=target_ops,
+                conversation_id=cid,
+                role_id=role_val,
+                task_family=str(card.get("task_family") or wave_id or "general"),
+                outcome_link_id=str(card.get("outcome_link_id") or ""),
+                receipt_id=str(card.get("selection_receipt_id") or ""),
+                prompt_sha256=str(card.get("prompt_sha256") or ""),
+                verified_pass=passed_flag,
+                first_pass_merge=passed_flag,
+                ci_passed=passed_flag,
+                independent_verifier_passed=passed_flag,
+                token_cost_usd=usd_val,
+            ):
+                result["role_outcomes_emitted"] += 1
+        if budget_ledger is not None:
+            if explicit_res_id and explicit_res_id not in seen_res_ids and not cids:
+                try:
+                    budget_finalize_launch(
+                        budget_ledger,
+                        explicit_res_id,
+                        ok=passed_flag,
+                        actual_usd=actual_usd_arg,
+                        reason="retired" if rollback_flag else "",
+                    )
+                    settled_ids.append(explicit_res_id)
+                except Exception:
+                    pass
+            try:
+                budget_ledger.reap_expired()
+            except Exception:
+                pass
+    finally:
+        if budget_ledger is not None:
+            try:
+                budget_ledger.close()
+            except Exception:
+                pass
+    result["budget_settled"] = settled_ids
+    return result
+
 
 config_loader = _load_sibling_module("config_loader")  # noqa: E402
 pcp_engine = _load_sibling_module("pcp_engine")  # noqa: E402
@@ -1600,6 +2239,7 @@ _PCP_ENGINE_ROLE_FALLBACKS: dict[str, str] = {
     "integrator": "coordinator",
     "architect": "researcher",
     "verifier": "skeptic",
+    "mutation_verifier": "skeptic",
 }
 MAX_SNIPER_FILES = 3  # strictly < 4 files
 RESERVATION_TTL_SECONDS = 120
@@ -2013,6 +2653,14 @@ def assert_no_owned_glob_overlaps(
         )
 
 
+def _is_read_only_entry(entry: dict[str, Any]) -> bool:
+    """Return True when a manifest slot or card is explicitly marked read-only."""
+    return (
+        entry.get("read_only") is True
+        or str(entry.get("mode") or "").strip().lower() == "read_only"
+    )
+
+
 def evaluate_manifest_topology(manifest: dict[str, Any]) -> list[dict[str, Any]]:
     """Detect redundant or unscoped overlapping slots in a launch manifest (Brooks's Law check).
 
@@ -2075,6 +2723,8 @@ def evaluate_manifest_topology(manifest: dict[str, Any]) -> list[dict[str, Any]]
             "epic": epic,
             "issue": issue,
             "owned_globs": list(dict.fromkeys(norm_globs)),
+            "read_only": entry.get("read_only") is True,
+            "mode": str(entry.get("mode") or "").strip(),
         })
 
     warnings: list[dict[str, Any]] = []
@@ -2128,6 +2778,8 @@ def evaluate_manifest_topology(manifest: dict[str, Any]) -> list[dict[str, Any]]
 
     by_role_epic: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for item in active_items:
+        if _is_read_only_entry(item):
+            continue
         if item["epic"] and not item["issue"]:
             by_role_epic.setdefault((item["role"], item["epic"]), []).append(item)
     for (role, epic), grp in by_role_epic.items():
@@ -2185,13 +2837,24 @@ def route_model_for_role(
     explicit: str = "",
     tags: list[str] | None = None,
     cwd: pathlib.Path | None = None,
+    slot: str | None = None,
+    epic: str | int | None = None,
+    path: str | None = None,
+    requested_gear: str | None = None,
+    routing_state_path: pathlib.Path | str | None = None,
+    task_context: dict[str, Any] | None = None,
+    sojourn_time_s: float | None = None,
+    current_concurrency: int | None = None,
 ) -> str:
     """Select the cheapest policy-compliant model for (level, role, tags).
 
-    Reads `models.role_overrides` defensively from `config_loader.load_config(cwd)` without
-    requiring changes to `config_loader.py`, routes `chief_of_staff` to cheap worker tier even
-    at L1 when unconfigured, supports `level='l3'` safely with fallback defaults, and always
-    enforces banned-model and child-only rules via `validate_child_model`.
+    Reads `models.role_overrides` defensively from `config_loader.load_config(cwd)`,
+    integrates `gear_shifting` (`resolve_gear`, `AdaptiveGearController`,
+    `CoDelQueueDetector`, `aimd_concurrency_step`, `usl_n_peak`) and `RoutingEconomy`
+    when state/metrics are available (fail-open on missing state), routes
+    `chief_of_staff` to cheap worker tier even at L1 when unconfigured, supports
+    `level='l3'` safely with fallback defaults, and always enforces banned-model
+    and allowlist rules fail-closed via `validate_child_model`.
     """
     norm_lvl = normalize_bus_level(level)
     norm_role = normalize_composable_role(role)
@@ -2201,6 +2864,58 @@ def route_model_for_role(
     role_overrides = models_cfg.get("role_overrides") if isinstance(models_cfg.get("role_overrides"), dict) else {}
     norm_overrides = {normalize_composable_role(k): str(v or "").strip() for k, v in role_overrides.items() if str(v or "").strip()}
 
+    # Optional fail-open gear & queue telemetry resolution (does not override explicit model or role_overrides).
+    gear_info: dict[str, Any] | None = None
+    if resolve_gear is not None and not explicit.strip():
+        try:
+            gear_info = resolve_gear(
+                cfg=cfg,
+                slot=slot,
+                epic=epic,
+                path=path,
+                requested_gear=requested_gear,
+                override=bool(requested_gear),
+            )
+            if (
+                AdaptiveGearController is not None
+                and sojourn_time_s is not None
+                and CoDelQueueDetector is not None
+                and aimd_concurrency_step is not None
+                and usl_n_peak is not None
+            ):
+                det = CoDelQueueDetector()
+                drop = bool(det.observe(float(sojourn_time_s))) if hasattr(det, "observe") else False
+                n_pk = usl_n_peak(0.05, 0.01)
+                _ = aimd_concurrency_step(int(current_concurrency or 1), float(sojourn_time_s), n_peak=n_pk, codel_drop=drop)
+        except Exception:
+            gear_info = None
+
+    # Optional fail-open RoutingEconomy selection when routing state file exists.
+    economy_model = ""
+    if (
+        RoutingEconomy is not None
+        and not explicit.strip()
+        and norm_role not in norm_overrides
+        and norm_lvl != "l0"
+        and routing_state_path is not None
+    ):
+        state_p = pathlib.Path(routing_state_path)
+        if state_p.is_file():
+            try:
+                econ = RoutingEconomy(state_path=state_p)
+                if getattr(econ, "mode", "shadow") == "active":
+                    decision = econ.select_arm(task_context or {}, is_child=not allow_l0)
+                    cand_model = str(getattr(decision, "model_or_tool", "") or "").strip()
+                    if cand_model and cand_model != "local_jev_rule":
+                        try:
+                            resolved_cand = config_loader.resolve_model_alias(cand_model, cfg)
+                            validate_child_model(resolved_cand, allow_l0=allow_l0, cwd=cwd)
+                            economy_model = resolved_cand
+                        except Exception:
+                            economy_model = ""
+            except Exception:
+                economy_model = ""
+
     if explicit.strip():
         model = config_loader.resolve_model_alias(explicit.strip(), cfg)
     elif norm_role in norm_overrides:
@@ -2209,6 +2924,8 @@ def route_model_for_role(
             model = _resolve_tier_model_safe(raw_ov.lower(), cfg=cfg, cwd=cwd)
         else:
             model = config_loader.resolve_model_alias(raw_ov, cfg)
+    elif economy_model:
+        model = economy_model
     elif norm_lvl == "l0":
         model = config_loader.resolve_model("l0", cfg=cfg)
     elif norm_lvl == "l3":
@@ -2226,6 +2943,7 @@ def route_model_for_role(
     else:
         model = resolve_default_model(norm_lvl, cwd=cwd)
 
+    _ = gear_info
     validate_child_model(model, allow_l0=allow_l0, cwd=cwd)
     return model
 
@@ -2334,6 +3052,8 @@ def _verify_returned_model(
     requested: str,
     *,
     allow_l0: bool = False,
+    level: str = "",
+    allowed_models: set[str] | frozenset[str] | list[str] | tuple[str, ...] | None = None,
     cwd: pathlib.Path | None = None,
 ) -> None:
     conv_d = _safe_dict(conv)
@@ -2345,11 +3065,40 @@ def _verify_returned_model(
     ).strip().lower()
     if not returned:
         return
-    banned, _ = config_loader.is_model_banned(returned, allow_l0=allow_l0, cwd=cwd)
+    eff_allow_l0 = bool(allow_l0) or (
+        bool(str(level or "").strip()) and normalize_bus_level(level) == "l0"
+    )
+    cfg = config_loader.load_config(cwd)
+    banned, _ = config_loader.is_model_banned(returned, allow_l0=eff_allow_l0, cwd=cwd, cfg=cfg)
     if banned:
         cid = str(conv_d.get("id") or "").strip()
         raise PostCreateVerificationError(
             f"ConversationService returned banned model {returned!r} (requested {requested!r})"
+            + (f" (conversation_id={cid!r})" if cid else "")
+            + ".",
+            conversation_id=cid,
+            returned_model=returned,
+        )
+    if allowed_models is not None:
+        allowset = {str(m).strip().lower() for m in allowed_models if str(m).strip()}
+    else:
+        base_set = ALLOWED_L0_MODELS if eff_allow_l0 else ALLOWED_CHILD_MODELS
+        allowset = {str(m).strip().lower() for m in base_set if str(m).strip()}
+        allowset.update(
+            str(m).strip().lower()
+            for m in config_loader.resolve_allowed_models(allow_l0=eff_allow_l0, cfg=cfg)
+            if str(m).strip()
+        )
+        models_cfg = cfg.get("models") if isinstance(cfg.get("models"), dict) else {}
+        extra_key = "allowed_l0_models" if eff_allow_l0 else "allowed_child_models"
+        raw_extra = models_cfg.get(extra_key)
+        if isinstance(raw_extra, (list, tuple, set, frozenset)):
+            allowset.update(str(m).strip().lower() for m in raw_extra if str(m).strip())
+    if allowset and returned not in allowset:
+        cid = str(conv_d.get("id") or "").strip()
+        raise PostCreateVerificationError(
+            f"ConversationService returned non-allowlisted model {returned!r} "
+            f"(requested {requested!r}, allow_l0={eff_allow_l0}, allowed={sorted(allowset)})"
             + (f" (conversation_id={cid!r})" if cid else "")
             + ".",
             conversation_id=cid,
@@ -2420,7 +3169,7 @@ def create_full_conversation(
     # Never silently downgrade or retry on HTTP 5xx (risks duplicate children or unverified alias routing!)
     resp = call_cs("CreateConversation", payload)
     conv = _safe_dict(resp.get("conversation")) if isinstance(resp, dict) and "conversation" in resp else _safe_dict(resp)
-    _verify_returned_model(conv, model, allow_l0=allow_l0, cwd=cwd)
+    _verify_returned_model(conv, model, allow_l0=allow_l0, level=level, cwd=cwd)
     if auto_pin is not None or bool(str(level or "").strip()) or bool(ephemeral):
         pin = bool(auto_pin) if auto_pin is not None else _should_auto_pin_level(
             level, is_sniper=is_sniper, ephemeral=ephemeral
@@ -2940,9 +3689,15 @@ def cmd_launch(args: argparse.Namespace) -> int:
                     cand_entry["sniper_files"] = sfiles
                     cand_entry["owned_globs"] = list(dict.fromkeys(list(cand_entry.get("owned_globs") or []) + sfiles))
                 elif cand_entry.get("owned_globs"):
-                    cand_entry["owned_globs"] = [
-                        normalize_owned_glob(str(g)) for g in cand_entry["owned_globs"] if str(g).strip()
-                    ]
+                    try:
+                        cand_entry["owned_globs"] = [
+                            normalize_owned_glob(str(g)) for g in cand_entry["owned_globs"] if str(g).strip()
+                        ]
+                    except ValueError as exc:
+                        raise BusUserError(
+                            str(exc),
+                            hint="Use repo-relative POSIX globs (no absolute paths or '..').",
+                        ) from exc
                 cand_entry["status"] = "reserving"
                 snap_candidates.append(cand_entry)
             _validate_reservation_conflicts(
@@ -3002,7 +3757,13 @@ def cmd_launch(args: argparse.Namespace) -> int:
                 if not entry.get("role"):
                     pcp_role = "builder"
             elif entry.get("owned_globs"):
-                entry["owned_globs"] = [normalize_owned_glob(str(g)) for g in entry["owned_globs"] if str(g).strip()]
+                try:
+                    entry["owned_globs"] = [normalize_owned_glob(str(g)) for g in entry["owned_globs"] if str(g).strip()]
+                except ValueError as exc:
+                    raise BusUserError(
+                        str(exc),
+                        hint="Use repo-relative POSIX globs (no absolute paths or '..').",
+                    ) from exc
 
             pcp_engine_role = _map_role_for_pcp_engine(pcp_role)
             valid_pcp_roles = set(getattr(pcp_engine, "VALID_ROLES", ("coordinator", "researcher", "builder", "skeptic")))
@@ -3045,6 +3806,17 @@ def cmd_launch(args: argparse.Namespace) -> int:
             cap_header = _format_capability_hints_header(resolved_cwd, task_context=brief_text[:500])
             if cap_header:
                 brief_text = f"{cap_header}\n\n{brief_text}"
+            brief_text = _enrich_brief_with_rsi(
+                repo_root=resolved_cwd,
+                ops_dir=resolved_cwd / ".ops",
+                slot=slot_name,
+                level=pcp_level,
+                role=pcp_role,
+                owned_globs=list(entry.get("owned_globs") or []),
+                tags=tags,
+                brief_text=brief_text,
+                wave_id=str(snap_manifest.get("wave_id") or "") or None,
+            )
 
             resolved_model = route_model_for_role(
                 pcp_level,
@@ -3235,7 +4007,11 @@ def cmd_launch(args: argparse.Namespace) -> int:
     def _run_lane_rpc(lane: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None, str, BaseException | None]:
         entry = lane["entry"]
         try:
-            bridge = _make_stigmergic_bridge(budget_ops_dir, repo_id=proj_id or "fractalpus")
+            bridge = _make_stigmergic_bridge(
+                budget_ops_dir,
+                repo_id=proj_id or "fractalpus",
+                use_jev=not bool(getattr(args, "no_jev", False)),
+            )
             if bridge is not None:
                 try:
                     bridge.pre_launch_route_and_claim(
@@ -3464,6 +4240,38 @@ def cmd_launch(args: argparse.Namespace) -> int:
                 card_extra["parent_issue"] = parent_issue_val
             if no_gh:
                 card_extra["no_gh_issue"] = True
+            if entry.get("budget_reservation_id"):
+                card_extra["budget_reservation_id"] = str(entry["budget_reservation_id"])
+            pcp_hashes = _render_launch_pcp_hashes(
+                card=card_obj,
+                workspace_root=resolved_cwd,
+                overlay=entry.get("overlay"),
+            )
+            card_extra.update(pcp_hashes)
+            spec_info = _record_launch_specialization(
+                ops_dir=budget_ops_dir,
+                conversation_id=cid,
+                task_text=lane["brief_text"],
+                task_family=str(entry.get("task_family") or lane["epic_val"] or "general"),
+                level=pcp_level,
+                role=pcp_role,
+                tags=lane["tags"],
+                delivered_prompt_sha256=pcp_hashes.get("prompt_sha256", ""),
+                use_jev=not bool(getattr(args, "no_jev", False)),
+            )
+            card_extra.update(spec_info)
+            rdr = _emit_launch_routing_receipt(
+                ops_dir=budget_ops_dir,
+                conversation_id=cid,
+                budget_reservation_id=str(entry.get("budget_reservation_id") or ""),
+                slot=entry["slot"],
+                level=pcp_level,
+                role=pcp_role,
+                model=used_model or resolved_model,
+                tags=lane["tags"],
+            )
+            if isinstance(rdr, dict) and rdr.get("receipt_id"):
+                card_extra["routing_receipt_id"] = str(rdr["receipt_id"])
             if entry.get("sniper"):
                 card_extra["sniper"] = True
                 if entry.get("sniper_files"):
@@ -3587,7 +4395,13 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
     is_sniper = bool(getattr(args, "sniper", False))
     sniper_files: list[str] = []
     raw_owned_globs = [str(g) for g in (getattr(args, "owned_glob", None) or []) if str(g).strip()]
-    owned_globs = [normalize_owned_glob(g) for g in raw_owned_globs]
+    try:
+        owned_globs = [normalize_owned_glob(g) for g in raw_owned_globs]
+    except ValueError as exc:
+        raise BusUserError(
+            str(exc),
+            hint="Use repo-relative POSIX globs (no absolute paths or '..').",
+        ) from exc
 
     if is_sniper:
         sniper_files = validate_sniper_scope(list(getattr(args, "sniper_file", None) or []))
@@ -3628,6 +4442,30 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
     )
     if scar_block:
         brief_text = f"{brief_text}\n\n{scar_block}\n"
+    if is_sniper:
+        brief_text = (
+            f"{brief_text}\n\n"
+            "IMPORTANT (sniper closeout): Record your exact `conversation_id` in `DONE.json`.\n"
+        )
+    _rsi_root = resolved_cwd or pathlib.Path.cwd()
+    _capsule_inj = _load_verified_capsule_injection(
+        ops_dir=_rsi_root / ".ops",
+        repo_root=_rsi_root,
+        scope_id=str(getattr(args, "slot", "") or ""),
+    )
+    if _capsule_inj:
+        brief_text = f"{_capsule_inj}\n\n{brief_text}"
+    brief_text = _enrich_brief_with_rsi(
+        repo_root=_rsi_root,
+        ops_dir=_rsi_root / ".ops",
+        slot=args.slot,
+        level=pcp_level,
+        role=pcp_role,
+        owned_globs=owned_globs,
+        tags=tags,
+        brief_text=brief_text,
+        wave_id=str(getattr(args, "wave_id", "") or "") or None,
+    )
 
     parent_issue_val = str(getattr(args, "parent_issue", "") or "").strip()
     standalone_issue = str(getattr(args, "standalone_issue", "") or "").strip()
@@ -3707,7 +4545,11 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
     budget_receipt: dict[str, Any] | None = None
     try:
         try:
-            bridge = _make_stigmergic_bridge(budget_ops_dir, repo_id=proj_id or "fractalpus")
+            bridge = _make_stigmergic_bridge(
+                budget_ops_dir,
+                repo_id=proj_id or "fractalpus",
+                use_jev=not bool(getattr(args, "no_jev", False)),
+            )
             if bridge is not None:
                 try:
                     bridge.pre_launch_route_and_claim(
@@ -3876,6 +4718,38 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
         card_extra["parent_issue"] = parent_issue_val
     if is_no_gh:
         card_extra["no_gh_issue"] = True
+    if rec.get("budget_reservation_id"):
+        card_extra["budget_reservation_id"] = str(rec["budget_reservation_id"])
+    pcp_hashes = _render_launch_pcp_hashes(
+        card=card_obj,
+        workspace_root=resolved_cwd,
+        overlay=getattr(args, "overlay", None),
+    )
+    card_extra.update(pcp_hashes)
+    spec_info = _record_launch_specialization(
+        ops_dir=budget_ops_dir,
+        conversation_id=cid,
+        task_text=brief_text,
+        task_family=str(epic_val or "general"),
+        level=pcp_level,
+        role=pcp_role,
+        tags=tags,
+        delivered_prompt_sha256=pcp_hashes.get("prompt_sha256", ""),
+        use_jev=not bool(getattr(args, "no_jev", False)),
+    )
+    card_extra.update(spec_info)
+    rdr = _emit_launch_routing_receipt(
+        ops_dir=budget_ops_dir,
+        conversation_id=cid,
+        budget_reservation_id=str(rec.get("budget_reservation_id") or ""),
+        slot=args.slot,
+        level=pcp_level,
+        role=pcp_role,
+        model=used_model or resolved_model,
+        tags=tags,
+    )
+    if isinstance(rdr, dict) and rdr.get("receipt_id"):
+        card_extra["routing_receipt_id"] = str(rdr["receipt_id"])
     if is_sniper:
         card_extra["sniper"] = True
         if sniper_files:
@@ -4145,6 +5019,69 @@ def _build_status_tree(
     nodes: dict[str, dict[str, Any]] = {}
     extra_nodes: list[dict[str, Any]] = []
 
+    def _fetch_node_rpc(item: tuple[str, dict[str, Any] | None, dict[str, Any] | None, bool]) -> tuple[str | None, int | None]:
+        req_cid, req_card, req_entry, need_state = item
+        fetched_state: str | None = None
+        if need_state and req_cid:
+            fetched_state = get_conv_state(req_cid)
+        fetched_steps = _resolve_live_steps(req_cid, card=req_card, entry=req_entry)
+        return fetched_state, fetched_steps
+
+    # Pre-collect unique node CIDs requiring live RPC state / step resolution and fetch concurrently.
+    rpc_requests: dict[str, tuple[str, dict[str, Any] | None, dict[str, Any] | None, bool]] = {}
+    manifest_entries = [e for e in _safe_list(manifest_d.get("conversations")) if isinstance(e, dict)]
+    for e in manifest_entries:
+        e_cid = str(e.get("conversation_id") or "").strip()
+        if not e_cid or e_cid in rpc_requests:
+            continue
+        card = _safe_dict(cards_by_cid.get(e_cid))
+        is_retired = _is_retired_card(e) or _is_retired_card(card)
+        if is_retired and not include_retired:
+            continue
+        if not include_retired and max_age_hours is not None and max_age_hours > 0:
+            has_entry_ts = any(_is_nonempty_str(e.get(k)) for k in ("updated_utc", "launch_utc", "created_utc"))
+            age_src = e if has_entry_ts else card
+            if _is_stale_age_card(age_src, max_age_hours=max_age_hours, now_dt=now_dt):
+                continue
+        need_state = not bool(e.get("status")) and not bool(card.get("status"))
+        rpc_requests[e_cid] = (e_cid, card, e, need_state)
+
+    for card_cid, card in cards_by_cid.items():
+        if not card_cid or card_cid in rpc_requests or not isinstance(card, dict):
+            continue
+        is_retired = _is_retired_card(card)
+        if is_retired and not include_retired:
+            continue
+        if not include_retired and _is_stale_age_card(card, max_age_hours=max_age_hours, now_dt=now_dt):
+            continue
+        need_state = not bool(card.get("status"))
+        rpc_requests[card_cid] = (card_cid, card, None, need_state)
+
+    prefetched_rpc: dict[str, tuple[str | None, int | None]] = {}
+    if rpc_requests:
+        req_items = list(rpc_requests.values())
+        if parallel_fetch_status is not None and len(req_items) > 1:
+            rpc_results = parallel_fetch_status(
+                req_items,
+                _fetch_node_rpc,
+                max_workers=16,
+                timeout_s=10.0,
+            )
+            for res in rpc_results:
+                r_cid = res.item[0]
+                if res.ok and isinstance(res.value, tuple):
+                    prefetched_rpc[r_cid] = res.value
+                else:
+                    err_label = "ERR(TimeoutError)" if res.timed_out else "ERR(RpcError)"
+                    prefetched_rpc[r_cid] = (err_label, None)
+        else:
+            for req in req_items:
+                r_cid = req[0]
+                try:
+                    prefetched_rpc[r_cid] = _fetch_node_rpc(req)
+                except Exception as exc:
+                    prefetched_rpc[r_cid] = (f"ERR({type(exc).__name__})", None)
+
     def _node_from_entry(e: dict[str, Any]) -> dict[str, Any] | None:
         cid = str(e.get("conversation_id") or "").strip()
         card = _safe_dict(cards_by_cid.get(cid)) if cid else {}
@@ -4182,6 +5119,7 @@ def _build_status_tree(
             if (dp and cid)
             else (False, "missing")
         )
+        pf_state, pf_steps = prefetched_rpc.get(cid, (None, None)) if cid else (None, None)
         if done_ok:
             status = "DONE"
         elif e.get("status"):
@@ -4189,7 +5127,7 @@ def _build_status_tree(
         elif card.get("status"):
             status = str(card["status"])
         elif cid:
-            status = get_conv_state(cid)
+            status = pf_state if pf_state is not None else get_conv_state(cid)
         else:
             status = "UNLAUNCHED"
         parent_cid = str(
@@ -4201,7 +5139,7 @@ def _build_status_tree(
         ).strip()
         if parent_cid == cid:
             parent_cid = ""
-        steps = _resolve_live_steps(cid, card=card, entry=e)
+        steps = pf_steps if cid in prefetched_rpc else _resolve_live_steps(cid, card=card, entry=e)
         watchdog_zone = _compute_watchdog_zone(steps)
         model = _resolve_entry_model(e, card)
         issue = _extract_issue_label(e, card)
@@ -4222,9 +5160,7 @@ def _build_status_tree(
             "children": [],
         }
 
-    for e in _safe_list(manifest_d.get("conversations")):
-        if not isinstance(e, dict):
-            continue
+    for e in manifest_entries:
         node = _node_from_entry(e)
         if node is None:
             continue
@@ -4264,9 +5200,11 @@ def _build_status_tree(
                     if dp
                     else (False, "missing")
                 )
-                status = "DONE" if done_ok else str(card.get("status") or get_conv_state(card_cid))
+                pf_state, pf_steps = prefetched_rpc.get(card_cid, (None, None))
+                fallback_state = str(card.get("status") or (pf_state if pf_state is not None else get_conv_state(card_cid)))
+                status = "DONE" if done_ok else fallback_state
                 eff_parent = parent_cid if parent_cid != card_cid else ""
-                steps = _resolve_live_steps(card_cid, card=card, entry=None)
+                steps = pf_steps if card_cid in prefetched_rpc else _resolve_live_steps(card_cid, card=card, entry=None)
                 watchdog_zone = _compute_watchdog_zone(steps)
                 model = _resolve_entry_model({}, card)
                 nodes[card_cid] = {
@@ -4743,6 +5681,14 @@ def _watch_parent_cid(args: argparse.Namespace) -> int:
                     idle_since.pop(cid, None)
                     continue
             all_done = False
+            if _has_active_background_task is not None:
+                try:
+                    bg_active, _bg_info = _has_active_background_task(cid)
+                    if bg_active:
+                        idle_since.pop(cid, None)
+                        continue
+                except Exception:
+                    pass
             try:
                 state = str(get_conv_state(cid) or "")
             except Exception:
@@ -4826,7 +5772,10 @@ def cmd_watch(args: argparse.Namespace) -> int:
             if ops_dir_arg
             else (pathlib.Path(repo_root_arg) / ".ops")
         )
-        bridge = _make_stigmergic_bridge(watch_ops_dir)
+        bridge = _make_stigmergic_bridge(
+            watch_ops_dir,
+            use_jev=not bool(getattr(args, "no_jev", False)),
+        )
         if bridge is not None:
             try:
                 manifest_arg = str(getattr(args, "manifest", "") or "").strip()
@@ -4938,6 +5887,7 @@ def _stamp_retired_shift_cards(
     manifest_path: str = "",
     now_utc: str = "",
 ) -> list[str]:
+    _writer = _bus_atomic_write_json if _bus_atomic_write_json is not None else _atomic_write_json
     return org_bus_supervisor._stamp_retired_shift_cards(
         cid,
         archived=archived,
@@ -4946,7 +5896,7 @@ def _stamp_retired_shift_cards(
         manifest_path=manifest_path,
         now_utc=now_utc,
         resolve_shifts_dir_fn=_resolve_shifts_dir_for_manifest,
-        atomic_write_json_fn=_atomic_write_json,
+        atomic_write_json_fn=_writer,
     )
 
 
@@ -5094,24 +6044,66 @@ def cmd_retire(args: argparse.Namespace) -> int:
     dry_run_flag = bool(getattr(args, "dry_run", False))
 
     resolved_repo = pathlib.Path(repo_root_arg) if repo_root_arg else pathlib.Path.cwd()
+    ops_dir_arg = str(getattr(args, "ops_dir", "") or "").strip() or None
+    retire_ops_dir = (
+        pathlib.Path(ops_dir_arg)
+        if ops_dir_arg
+        else (resolved_repo / ".ops")
+    )
+    wave_id_arg = str(getattr(args, "wave_id", "") or "").strip() or None
     resolved_shifts_dir = pcp_engine.resolve_shifts_dir(
         ws_root=resolved_repo,
         explicit_shifts_dir=shifts_dir_arg or None,
     )
 
+    def _retire_one_cid(target_cid: str) -> dict[str, Any]:
+        return retire_conversation_tree(
+            target_cid,
+            archive=archive_flag,
+            recursive=recursive_flag,
+            prefix=prefix_arg,
+            shifts_dir=shifts_dir_arg,
+            repo_root=repo_root_arg,
+            manifest_path=manifest_arg,
+        )
+
     if all_completed_flag and not cid_arg:
         cards_map = _load_shift_cards_map(resolved_shifts_dir, repo_root=resolved_repo)
+        manifest_cids: set[str] | None = None
+        if manifest_arg:
+            m_path = pathlib.Path(manifest_arg).resolve()
+            try:
+                raw_m = json.loads(m_path.read_text(encoding="utf-8-sig"))
+                m_entries, _ = org_bus_supervisor._normalize_registry_payload(raw_m)
+            except Exception as exc:
+                print(
+                    json.dumps({"manifest": str(m_path), "error": f"Failed to load manifest: {exc}"}),
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return 2
+            # Strictly scope --all-completed ONLY to CIDs present in --manifest!
+            manifest_cids = {
+                str(e.get("conversation_id") or e.get("cid") or e.get("id") or "").strip()
+                for e in m_entries
+                if isinstance(e, dict)
+            }
+            manifest_cids.discard("")
         selected: list[tuple[str, str]] = []
+        seen_sel: set[str] = set()
         for card_cid, card in sorted(cards_map.items()):
+            if manifest_cids is not None and card_cid not in manifest_cids:
+                continue
             if card.get("retired") or card.get("active") is False:
                 continue
             if _is_card_completed(card, expected_cid=card_cid):
+                seen_sel.add(card_cid)
                 selected.append((str(card.get("slot") or "").strip(), card_cid))
         lanes: list[dict[str, Any]] = []
         errors: list[dict[str, Any]] = []
-        retired_count = 0
-        for slot_name, lane_cid in selected:
-            if dry_run_flag:
+        retired_cids: list[str] = []
+        if dry_run_flag:
+            for slot_name, lane_cid in selected:
                 lanes.append(
                     {
                         "slot": slot_name,
@@ -5121,30 +6113,62 @@ def cmd_retire(args: argparse.Namespace) -> int:
                         "planned_recursive": recursive_flag,
                     }
                 )
-                continue
-            try:
-                res = retire_conversation_tree(
-                    lane_cid,
-                    archive=archive_flag,
-                    recursive=recursive_flag,
-                    prefix=prefix_arg,
-                    shifts_dir=shifts_dir_arg,
-                    repo_root=repo_root_arg,
-                    manifest_path=manifest_arg,
+        elif selected:
+            sel_cids = [lane_cid for _, lane_cid in selected]
+            slot_by_cid = {lane_cid: slot_name for slot_name, lane_cid in selected}
+            if parallel_retire_tree is not None and len(sel_cids) > 1:
+                rpc_results = parallel_retire_tree(
+                    sel_cids,
+                    _retire_one_cid,
+                    max_workers=8,
+                    timeout_s=30.0,
+                    retries=1,
+                    retry_backoff_s=0.5,
                 )
-                lanes.append({"slot": slot_name, "conversation_id": lane_cid, "result": res})
-                retired_count += 1
-                if res.get("descendant_errors"):
-                    errors.append({"slot": slot_name, "conversation_id": lane_cid, "descendant_errors": res["descendant_errors"]})
-            except Exception as exc:
-                errors.append({"slot": slot_name, "conversation_id": lane_cid, "error": str(exc)})
+                for r in rpc_results:
+                    l_cid = r.item
+                    l_slot = slot_by_cid.get(l_cid, "")
+                    if r.ok and isinstance(r.value, dict):
+                        lanes.append({"slot": l_slot, "conversation_id": l_cid, "result": r.value})
+                        retired_cids.append(l_cid)
+                        if r.value.get("descendant_errors"):
+                            errors.append({"slot": l_slot, "conversation_id": l_cid, "descendant_errors": r.value["descendant_errors"]})
+                    else:
+                        errors.append({"slot": l_slot, "conversation_id": l_cid, "error": str(r.error or "retire_failed")})
+            else:
+                for slot_name, lane_cid in selected:
+                    try:
+                        res = _retire_one_cid(lane_cid)
+                        lanes.append({"slot": slot_name, "conversation_id": lane_cid, "result": res})
+                        retired_cids.append(lane_cid)
+                        if res.get("descendant_errors"):
+                            errors.append({"slot": slot_name, "conversation_id": lane_cid, "descendant_errors": res["descendant_errors"]})
+                    except Exception as exc:
+                        errors.append({"slot": slot_name, "conversation_id": lane_cid, "error": str(exc)})
+        retired_count = len(retired_cids)
+        post_retire = _run_post_retire_hooks(
+            repo_root=resolved_repo,
+            ops_dir=retire_ops_dir,
+            wave_id=wave_id_arg,
+            retired_cids=retired_cids,
+            dry_run=dry_run_flag,
+            context={
+                "mode": "all_completed",
+                "manifest": manifest_arg or None,
+                "shifts_dir": shifts_dir_arg,
+                "rollback_budget": bool(getattr(args, "rollback_budget", False)),
+                "actual_usd": getattr(args, "actual_usd", None),
+            },
+        )
         payload = {
             "all_completed": True,
+            "manifest": str(pathlib.Path(manifest_arg).resolve()) if manifest_arg else None,
             "dry_run": dry_run_flag,
             "selected_count": len(selected),
             "retired_count": retired_count,
             "lanes": lanes,
             "errors": errors,
+            "post_retire": post_retire,
         }
         print(json.dumps(payload), flush=True)
         return 1 if errors else 0
@@ -5213,15 +6237,19 @@ def cmd_retire(args: argparse.Namespace) -> int:
             )
             return 2
 
-        lanes: list[dict[str, Any]] = []
-        errors: list[dict[str, Any]] = []
-        retired_count = 0
+        manifest_targets: list[tuple[str, str]] = []
         for entry in entries:
             lane_cid = str(entry.get("conversation_id") or entry.get("cid") or entry.get("id") or "").strip()
             slot = str(entry.get("slot") or "").strip()
             if not lane_cid:
                 continue
-            if dry_run_flag:
+            manifest_targets.append((slot, lane_cid))
+
+        lanes: list[dict[str, Any]] = []
+        errors: list[dict[str, Any]] = []
+        retired_cids: list[str] = []
+        if dry_run_flag:
+            for slot, lane_cid in manifest_targets:
                 lanes.append(
                     {
                         "slot": slot,
@@ -5231,10 +6259,13 @@ def cmd_retire(args: argparse.Namespace) -> int:
                         "planned_recursive": recursive_flag,
                     }
                 )
-                continue
-            try:
-                res = retire_conversation_tree(
-                    lane_cid,
+        elif manifest_targets:
+            m_cids = [lc for _, lc in manifest_targets]
+            m_slot_by_cid = {lc: sl for sl, lc in manifest_targets}
+
+            def _retire_manifest_cid(target_cid: str) -> dict[str, Any]:
+                return retire_conversation_tree(
+                    target_cid,
                     archive=archive_flag,
                     recursive=recursive_flag,
                     prefix=prefix_arg,
@@ -5242,19 +6273,59 @@ def cmd_retire(args: argparse.Namespace) -> int:
                     repo_root=repo_root_arg,
                     manifest_path=str(manifest_path),
                 )
-                lanes.append({"slot": slot, "conversation_id": lane_cid, "result": res})
-                retired_count += 1
-                if res.get("descendant_errors"):
-                    errors.append({"slot": slot, "conversation_id": lane_cid, "descendant_errors": res["descendant_errors"]})
-            except Exception as exc:
-                errors.append({"slot": slot, "conversation_id": lane_cid, "error": str(exc)})
 
+            if parallel_retire_tree is not None and len(m_cids) > 1:
+                rpc_results = parallel_retire_tree(
+                    m_cids,
+                    _retire_manifest_cid,
+                    max_workers=8,
+                    timeout_s=30.0,
+                    retries=1,
+                    retry_backoff_s=0.5,
+                )
+                for r in rpc_results:
+                    l_cid = r.item
+                    l_slot = m_slot_by_cid.get(l_cid, "")
+                    if r.ok and isinstance(r.value, dict):
+                        lanes.append({"slot": l_slot, "conversation_id": l_cid, "result": r.value})
+                        retired_cids.append(l_cid)
+                        if r.value.get("descendant_errors"):
+                            errors.append({"slot": l_slot, "conversation_id": l_cid, "descendant_errors": r.value["descendant_errors"]})
+                    else:
+                        errors.append({"slot": l_slot, "conversation_id": l_cid, "error": str(r.error or "retire_failed")})
+            else:
+                for slot, lane_cid in manifest_targets:
+                    try:
+                        res = _retire_manifest_cid(lane_cid)
+                        lanes.append({"slot": slot, "conversation_id": lane_cid, "result": res})
+                        retired_cids.append(lane_cid)
+                        if res.get("descendant_errors"):
+                            errors.append({"slot": slot, "conversation_id": lane_cid, "descendant_errors": res["descendant_errors"]})
+                    except Exception as exc:
+                        errors.append({"slot": slot, "conversation_id": lane_cid, "error": str(exc)})
+
+        retired_count = len(retired_cids)
+        post_retire = _run_post_retire_hooks(
+            repo_root=resolved_repo,
+            ops_dir=retire_ops_dir,
+            wave_id=wave_id_arg,
+            retired_cids=retired_cids,
+            dry_run=dry_run_flag,
+            context={
+                "mode": "manifest",
+                "manifest": str(manifest_path),
+                "shifts_dir": shifts_dir_arg,
+                "rollback_budget": bool(getattr(args, "rollback_budget", False)),
+                "actual_usd": getattr(args, "actual_usd", None),
+            },
+        )
         payload = {
             "manifest": str(manifest_path),
             "dry_run": dry_run_flag,
             "lanes": lanes,
             "retired_count": retired_count,
             "errors": errors,
+            "post_retire": post_retire,
         }
         print(json.dumps(payload), flush=True)
         return 1 if errors else 0
@@ -5284,54 +6355,63 @@ def cmd_retire(args: argparse.Namespace) -> int:
     )
     ops_dir_arg = str(getattr(args, "ops_dir", "") or "").strip() or None
     res_id = str(getattr(args, "budget_reservation_id", "") or "").strip()
-    if not res_id:
-        try:
-            s_dir = _resolve_shifts_dir_for_manifest({}, shifts_dir=shifts_dir_arg, repo_root=repo_root_arg)
-            if s_dir is not None:
-                cards = _load_shift_cards_map(s_dir)
-                card = _safe_dict(cards.get(cid_arg))
-                res_id = str(card.get("budget_reservation_id") or "").strip()
-        except Exception:
-            res_id = ""
-    budget_ledger = get_budget_ledger(ops_dir_arg)
-    if budget_ledger is not None:
-        try:
-            if res_id:
-                rollback_flag = bool(getattr(args, "rollback_budget", False))
-                budget_finalize_launch(
-                    budget_ledger,
-                    res_id,
-                    ok=not rollback_flag,
-                    actual_usd=getattr(args, "actual_usd", None),
-                    reason="retired" if rollback_flag else "",
-                )
-            try:
-                budget_ledger.reap_expired()
-            except Exception:
-                pass
-        finally:
-            try:
-                budget_ledger.close()
-            except Exception:
-                pass
+    retired_card: dict[str, Any] = {}
+    try:
+        s_dir = _resolve_shifts_dir_for_manifest({}, shifts_dir=shifts_dir_arg, repo_root=repo_root_arg)
+        if s_dir is not None:
+            cards = _load_shift_cards_map(s_dir)
+            retired_card = _safe_dict(cards.get(cid_arg))
+            if not res_id:
+                res_id = str(retired_card.get("budget_reservation_id") or "").strip()
+    except Exception:
+        retired_card = {}
     retire_ops_dir = (
         pathlib.Path(ops_dir_arg)
         if ops_dir_arg
         else ((pathlib.Path(repo_root_arg) / ".ops") if repo_root_arg else (pathlib.Path.cwd() / ".ops"))
     )
-    bridge = _make_stigmergic_bridge(retire_ops_dir)
+    rollback_flag = bool(getattr(args, "rollback_budget", False))
+    actual_usd_arg = getattr(args, "actual_usd", None)
+    delegation_mode = str(
+        retired_card.get("delegation_mode")
+        or retired_card.get("chosen_arm")
+        or retired_card.get("selection_chosen_role")
+        or retired_card.get("composable_role")
+        or retired_card.get("role")
+        or "unknown"
+    ).strip() or "unknown"
+    bridge = _make_stigmergic_bridge(
+        retire_ops_dir,
+        use_jev=not bool(getattr(args, "no_jev", False)),
+    )
     if bridge is not None:
         try:
             bridge.post_retire_settle(
                 {"conversation_id": cid_arg, "reservation_id": res_id},
-                "single_agent",
-                passed=not bool(getattr(args, "rollback_budget", False)),
+                delegation_mode,
+                passed=not rollback_flag,
                 task_key=cid_arg or None,
             )
         except BaseException as exc:
             if _is_budget_or_leakage_error(exc):
                 raise
             print(f"[stigmergic-bridge] warn: post_retire_settle failed ({exc})", file=sys.stderr, flush=True)
+    _run_post_retire_hooks(
+        repo_root=resolved_repo,
+        ops_dir=retire_ops_dir,
+        wave_id=wave_id_arg,
+        retired_cids=[cid_arg],
+        slot=slot_arg,
+        dry_run=dry_run_flag,
+        context={
+            "mode": "single_cid",
+            "reservation_id": res_id,
+            "actual_usd": actual_usd_arg,
+            "rollback_budget": rollback_flag,
+            "shifts_dir": shifts_dir_arg,
+            "role": delegation_mode,
+        },
+    )
     print(json.dumps(result), flush=True)
     return 1 if result.get("descendant_errors") else 0
 
@@ -5707,7 +6787,8 @@ def _validate_l3_telemetry_fields(data: dict[str, Any]) -> list[str]:
     if "delegation_mode" in data and data["delegation_mode"] is not None:
         dm = data["delegation_mode"]
         if not isinstance(dm, str) or not dm.strip() or dm.strip() not in VALID_DELEGATION_MODES:
-            errs.append(f"invalid_delegation_mode:{dm!r}")
+            allowed_dm = ", ".join(sorted(VALID_DELEGATION_MODES))
+            errs.append(f"invalid_delegation_mode:{dm!r} (allowed: {allowed_dm})")
     return errs
 
 
@@ -5717,7 +6798,8 @@ def _validate_honesty_fields(data: dict[str, Any]) -> list[str]:
     if "verification_tier" in data and data["verification_tier"] is not None:
         vt = data["verification_tier"]
         if not isinstance(vt, str) or vt.strip().lower() not in VALID_VERIFICATION_TIERS:
-            errs.append(f"invalid_verification_tier:{vt!r}")
+            allowed_vt = ", ".join(sorted(VALID_VERIFICATION_TIERS))
+            errs.append(f"invalid_verification_tier:{vt!r} (allowed: {allowed_vt})")
     if "activated_live" in data and data["activated_live"] is not None:
         if not isinstance(data["activated_live"], bool):
             errs.append(f"invalid_activated_live:{data['activated_live']!r}")
@@ -6291,6 +7373,21 @@ def cmd_done(args: argparse.Namespace) -> int:
     )
     if gh_warn:
         report.setdefault("warnings", []).append(gh_warn)
+    _done_ops_dir = pathlib.Path(str(getattr(args, "repo_root", "") or pathlib.Path.cwd())) / ".ops"
+    _ver = _safe_dict(payload.get("verification"))
+    _ver_ok = int(_ver.get("exit_code", 0) or 0) == 0 and int(_ver.get("tests_failed", 0) or 0) == 0
+    _record_role_outcome_event(
+        ops_dir=_done_ops_dir,
+        conversation_id=cid,
+        role_id=str(card_data.get("composable_role") or payload.get("role") or "builder"),
+        task_family=str(card_data.get("task_family") or card_data.get("epic_issue") or "general"),
+        outcome_link_id=str(card_data.get("outcome_link_id") or ""),
+        receipt_id=str(card_data.get("selection_receipt_id") or ""),
+        prompt_sha256=str(card_data.get("prompt_sha256") or ""),
+        verified_pass=bool(report.get("valid")) and _ver_ok,
+        first_pass_merge=bool(report.get("valid")) and _ver_ok,
+        ci_passed=_ver_ok,
+    )
     print(json.dumps(report, indent=2), flush=True)
     return 0 if report.get("valid") else 1
 
@@ -6335,6 +7432,22 @@ def cmd_validate(args: argparse.Namespace) -> int:
         _jev_audit = _maybe_run_jev_done_audit(path, data)
         if _jev_audit is not None:
             out["jev_done_audit"] = _jev_audit
+        if data is not None:
+            _val_ops_dir = pathlib.Path.cwd() / ".ops"
+            _ver_d = _safe_dict(data.get("verification"))
+            _ver_pass = int(_ver_d.get("exit_code", 0) or 0) == 0 and int(_ver_d.get("tests_failed", 0) or 0) == 0
+            _record_role_outcome_event(
+                ops_dir=_val_ops_dir,
+                conversation_id=str(data.get("conversation_id") or ""),
+                role_id=str(data.get("composable_role") or data.get("role") or "builder"),
+                task_family=str(data.get("task_family") or data.get("epic_issue") or "general"),
+                outcome_link_id=str(data.get("outcome_link_id") or ""),
+                receipt_id=str(data.get("selection_receipt_id") or ""),
+                prompt_sha256=str(data.get("prompt_sha256") or ""),
+                verified_pass=_ver_pass,
+                ci_passed=_ver_pass,
+                independent_verifier_passed=bool(report.get("valid")) and _ver_pass,
+            )
         print(json.dumps(out), flush=True)
         return 0
     errs = validate_json_packet(path, args.kind)
@@ -6565,16 +7678,33 @@ def audit_worktrees(
             if _norm_resolved_path(wt_path) == main_norm:
                 continue
             # Strictly `git worktree remove` without `--force` (never rm -rf / shutil.rmtree).
-            r_rc, r_out, r_err = runner(["git", "-C", str(resolved_root), "worktree", "remove", str(wt_path)])
-            if r_rc == 0:
-                report["removed"].append(str(wt.get("resolved_path") or wt_path))
+            if run_cmd is None and worktree_ops is not None:
+                wt_res = worktree_ops.remove_worktree_safe(
+                    wt_path,
+                    repo_root=resolved_root,
+                    dry_run=not apply,
+                    prune=prune,
+                )
+                if wt_res.get("ok") and wt_res.get("removed"):
+                    report["removed"].append(str(wt.get("resolved_path") or wt_path))
+                elif not wt_res.get("ok"):
+                    report["errors"].append({
+                        "path": str(wt.get("resolved_path") or wt_path),
+                        "returncode": 1,
+                        "stderr": str(wt_res.get("error") or wt_res.get("reason_code") or "remove_worktree_safe failed"),
+                    })
+                    exit_code = 1
             else:
-                report["errors"].append({
-                    "path": str(wt.get("resolved_path") or wt_path),
-                    "returncode": r_rc,
-                    "stderr": (r_err or r_out).strip(),
-                })
-                exit_code = 1
+                r_rc, r_out, r_err = runner(["git", "-C", str(resolved_root), "worktree", "remove", str(wt_path)])
+                if r_rc == 0:
+                    report["removed"].append(str(wt.get("resolved_path") or wt_path))
+                else:
+                    report["errors"].append({
+                        "path": str(wt.get("resolved_path") or wt_path),
+                        "returncode": r_rc,
+                        "stderr": (r_err or r_out).strip(),
+                    })
+                    exit_code = 1
 
     if prune:
         p_rc, p_out, p_err = runner(["git", "-C", str(resolved_root), "worktree", "prune"])
@@ -6727,6 +7857,21 @@ def cmd_rotate_shift(args: argparse.Namespace) -> int:
             )
         except Exception:
             pass
+        _cap_ops_dir = (
+            pathlib.Path(ops_dir_raw)
+            if ops_dir_raw
+            else (pathlib.Path(str(getattr(args, "repo_root", "") or pathlib.Path.cwd())) / ".ops")
+        )
+        _cap_repo_root = pathlib.Path(str(getattr(args, "repo_root", "") or pathlib.Path.cwd()))
+        _build_and_save_shift_capsule(
+            ops_dir=_cap_ops_dir,
+            repo_root=_cap_repo_root,
+            scope_id=shift_id,
+            wave_id=str(getattr(args, "wave_id", "") or shift_id),
+            covered_files=[],
+            invariants=[{"text": episode_summary[:240], "depends_on": []}],
+            memory_query=intent or shift_id,
+        )
         blind_queue = str(getattr(args, "blind_excerpt_queue", "") or "").strip()
         if blind_queue:
             try:
@@ -7080,6 +8225,7 @@ def main() -> int:
     p_launch.add_argument("--allow-peer-takeover", action="store_true", help="Explicitly allow binding a peer-swarm-labeled ticket ONLY after operator reassignment")
     p_launch.add_argument("--allow-glob-overlap", action="store_true", help="Bypass pre-flight owned_globs overlap rejection")
     p_launch.add_argument("--strict-topology", action="store_true", help="Fail closed (exit 2) when Brooks's Law topology warnings are detected")
+    p_launch.add_argument("--no-jev", action="store_true", help="Disable Jev System-1 scoring in stigmergic bridge and specialization selector")
     p_launch.set_defaults(func=cmd_launch)
 
     p_one = sub.add_parser("launch-one", allow_abbrev=False)
@@ -7115,6 +8261,7 @@ def main() -> int:
     p_one.add_argument("--retire-old-cid", default="", help="For L0 shift rotation (--level L0): non-recursively retire & archive the previous L0 CID after launch succeeds")
     p_one.add_argument("--no-gh-issue", action="store_true", help="Bypass GitHub Epic/Issue binding requirement strictly for repo-meta chores")
     p_one.add_argument("--allow-peer-takeover", action="store_true", help="Explicitly allow binding a peer-swarm-labeled ticket ONLY after operator reassignment")
+    p_one.add_argument("--no-jev", action="store_true", help="Disable Jev System-1 scoring in stigmergic bridge and specialization selector")
     p_one.set_defaults(func=cmd_launch_one)
 
     p_sniper = sub.add_parser("launch-sniper", allow_abbrev=False, help=f"Launch a direct <{MAX_SNIPER_FILES + 1}-file L2 sniper hotfix conversation (delegates to launch-one)")
@@ -7146,6 +8293,7 @@ def main() -> int:
     p_sniper.add_argument("--sniper-file", action="append", default=[], required=True, help=f"Target file for sniper hotfix (1..{MAX_SNIPER_FILES} files; repeatable)")
     p_sniper.add_argument("--no-gh-issue", action="store_true")
     p_sniper.add_argument("--allow-peer-takeover", action="store_true")
+    p_sniper.add_argument("--no-jev", action="store_true", help="Disable Jev System-1 scoring in stigmergic bridge and specialization selector")
     p_sniper.set_defaults(func=cmd_launch_one, sniper=True, allow_l0_model=False)
 
     p_status = sub.add_parser("status", allow_abbrev=False)
@@ -7174,8 +8322,9 @@ def main() -> int:
     p_watch = sub.add_parser("watch", allow_abbrev=False)
     org_bus_supervisor.add_watch_cli_args(p_watch)
     p_watch.add_argument("--parent-cid", "--parent-id", dest="parent_cid", default="", help="Watch all active children of a parent conversation ID without a manifest")
-    p_watch.add_argument("--timeout", dest="max_wait", type=float, default=argparse.SUPPRESS, help="Alias for --max-wait")
+    p_watch.add_argument("--timeout", "--timeout-sec", "--timeout-s", dest="max_wait", type=float, default=argparse.SUPPRESS, help="Alias for --max-wait")
     p_watch.add_argument("--restore", action="store_true", help="Restore persisted watches from supervisor state")
+    p_watch.add_argument("--no-jev", action="store_true", help="Disable Jev System-1 scoring in stigmergic bridge")
     p_watch.set_defaults(func=cmd_watch)
 
     p_retire = sub.add_parser("retire", allow_abbrev=False)
@@ -7195,6 +8344,7 @@ def main() -> int:
     p_retire.add_argument("--actual-usd", type=float, default=None, help="Optional actual USD spend to commit on retire")
     p_retire.add_argument("--rollback-budget", action="store_true", help="Roll back the budget reservation instead of committing")
     p_retire.add_argument("--ops-dir", default="", help="Optional .ops runtime directory for BudgetLedger resolution")
+    p_retire.add_argument("--no-jev", action="store_true", help="Disable Jev System-1 scoring in stigmergic bridge")
     p_retire.set_defaults(func=cmd_retire, archive=True, recursive=None)
 
     p_rotate = sub.add_parser(
@@ -7417,7 +8567,20 @@ def main() -> int:
     if not getattr(args, "func", None):
         ap.print_help()
         return 2
-    return args.func(args)
+    try:
+        return args.func(args)
+    except BusUserError as exc:
+        print(
+            json.dumps({
+                "ok": False,
+                "error": str(exc),
+                "error_type": type(exc).__name__,
+                "hint": getattr(exc, "hint", ""),
+            }),
+            file=sys.stderr,
+            flush=True,
+        )
+        return int(getattr(exc, "exit_code", 2) or 2)
 
 
 if __name__ == "__main__":

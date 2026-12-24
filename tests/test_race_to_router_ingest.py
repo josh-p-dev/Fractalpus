@@ -12,7 +12,7 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from scripts import dispatch_topology_router as dtr
+from fractalpus import topology_router as dtr
 from scripts import race_to_router_ingest as rtri
 
 

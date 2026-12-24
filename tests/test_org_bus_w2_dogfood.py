@@ -162,7 +162,7 @@ def test_cmd_launch_one_calls_rsi_enrich_normal_and_sniper(tmp_path: pathlib.Pat
             owned_globs=["scripts/org_bus.py"],
             owned_glob=["scripts/org_bus.py"],
             parent_cid="",
-            project_id="",
+            project_id="proj-test-ci",
             sniper=is_sniper,
             allow_l0_model=False,
             dry_run=True,

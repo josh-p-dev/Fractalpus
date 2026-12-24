@@ -1,8 +1,8 @@
 """Wave-2 Org Bus hub wiring unit tests.
 
 Covers all Wave-2 wiring helpers and regressions in ``scripts/org_bus.py``
-with zero ``sys.path`` mutations, zero network calls, and full ``tmp_path``
-isolation so the suite passes with ``PYTHONPATH=""`` and ``JEV_API_KEY=""``.
+with zero network calls and full ``tmp_path`` isolation so the suite passes
+with ``PYTHONPATH=""`` and ``JEV_API_KEY=""``.
 """
 
 from __future__ import annotations
@@ -11,14 +11,18 @@ import argparse
 import inspect
 import json
 import pathlib
+import sys
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from scripts import org_bus
-
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts import org_bus  # noqa: E402
+
 ORG_BUS_PATH = REPO_ROOT / "scripts" / "org_bus.py"
 
 

@@ -10,10 +10,12 @@ from pathlib import Path
 
 import pytest
 
-from fractalpus import topology_router as tr
-from scripts import race_to_router_ingest as rtri
-
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from fractalpus import topology_router as tr  # noqa: E402
+from scripts import race_to_router_ingest as rtri  # noqa: E402
 
 LEGACY_SYMBOLS = (
     "TOPOLOGIES",

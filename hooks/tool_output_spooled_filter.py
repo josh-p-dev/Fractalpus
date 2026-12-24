@@ -695,7 +695,7 @@ def record_spool_reread_label(
 def filter_tool_output(
     raw_text: str,
     *,
-    threshold_bytes: int = DEFAULT_THRESHOLD_BYTES,
+    threshold_bytes: int = 4096,
     spool_dir: str | Path = DEFAULT_SPOOL_DIR,
     ledger_path: str | Path = DEFAULT_LEDGER_PATH,
     opener: Callable[..., Any] | None = None,

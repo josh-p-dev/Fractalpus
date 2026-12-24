@@ -317,10 +317,14 @@ def evaluate_staleness(
             yellow_reasons.append(f"context={context_pct * 100:.0f}% >= {yellow_ctx * 100:.0f}%")
 
     # Step watchdog is a separate safeguard (not an else clause!)
-    if initial_num_steps >= thresholds["red_steps"]:
-        red_reasons.append(f"steps={initial_num_steps} >= {int(thresholds['red_steps'])}")
-    elif initial_num_steps >= thresholds["yellow_steps"]:
-        yellow_reasons.append(f"steps={initial_num_steps} >= {int(thresholds['yellow_steps'])}")
+    # When real transcript turns are available, raise the step floor so micro-events
+    # (e.g. 185 steps for 14 real turns) do not false-trigger on lower repo yellow_steps.
+    eff_red_steps = max(thresholds["red_steps"], 400.0) if has_transcript else thresholds["red_steps"]
+    eff_yellow_steps = max(thresholds["yellow_steps"], 300.0) if has_transcript else thresholds["yellow_steps"]
+    if initial_num_steps >= eff_red_steps:
+        red_reasons.append(f"steps={initial_num_steps} >= {int(eff_red_steps)}")
+    elif initial_num_steps >= eff_yellow_steps:
+        yellow_reasons.append(f"steps={initial_num_steps} >= {int(eff_yellow_steps)}")
 
     # Wall-clock session_age intentionally does NOT trigger Yellow/Red rotation:
     # idle/watching/overnight-paused shifts accumulate zero context rot from elapsed time.
@@ -599,13 +603,13 @@ def _run_self_test() -> int:
         # 3. Wall-clock idle age (e.g. 24h overnight sleep at 50 steps) MUST stay GREEN (no time-based rotation!)
         r_age = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 50, "conversationId": "c1", "artifactDirectoryPath": str(art)}, now=t0 + 24.0 * 3600)
         assert r_age == {}, f"Expected green on 24h idle wall-clock age: {r_age}"
-        # Yellow triggers on real step load (165 steps >= 160), then debounces at 175
-        r_y = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 165, "conversationId": "c1", "artifactDirectoryPath": str(art)}, now=t0 + 24.1 * 3600)
-        assert "YELLOW" in r_y["injectSteps"][0]["systemMessage"]["systemMessage"] and "steps=165" in r_y["injectSteps"][0]["systemMessage"]["systemMessage"], r_y
-        assert handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 175, "conversationId": "c1", "artifactDirectoryPath": str(art)}, now=t0 + 24.2 * 3600) == {}
+        # Yellow triggers on real step load (305 steps >= 300), then debounces at 315
+        r_y = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 305, "conversationId": "c1", "artifactDirectoryPath": str(art)}, now=t0 + 24.1 * 3600)
+        assert "YELLOW" in r_y["injectSteps"][0]["systemMessage"]["systemMessage"] and "steps=305" in r_y["injectSteps"][0]["systemMessage"]["systemMessage"], r_y
+        assert handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 315, "conversationId": "c1", "artifactDirectoryPath": str(art)}, now=t0 + 24.2 * 3600) == {}
 
-        # 4. Escalation to Red at 290 steps fires once, then debounces
-        r_r1 = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 290, "conversationId": "c1", "artifactDirectoryPath": str(art)}, now=t0 + 5.1 * 3600)
+        # 4. Escalation to Red at 405 steps fires once, then debounces
+        r_r1 = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 405, "conversationId": "c1", "artifactDirectoryPath": str(art)}, now=t0 + 5.1 * 3600)
         assert "RED" in r_r1["injectSteps"][0]["systemMessage"]["systemMessage"], r_r1
         assert handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 310, "conversationId": "c1", "artifactDirectoryPath": str(art)}, now=t0 + 5.2 * 3600) == {}
 
@@ -638,14 +642,14 @@ def _run_self_test() -> int:
         tr4 = Path(td) / "tr4.jsonl"
         lines4 = [json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": f"r {i}"}) for i in range(150)]
         tr4.write_text("\n".join(lines4) + "\n", encoding="utf-8")
-        r_turns_l0 = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 70, "conversationId": "c4_l0", "artifactDirectoryPath": str(art4), "transcriptPath": str(tr4)}, now=t0)
+        r_turns_l0 = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 70, "conversationId": "c4_l0", "cwd": td, "artifactDirectoryPath": str(art4), "transcriptPath": str(tr4)}, now=t0)
         assert r_turns_l0 == {}, f"Expected default L0 GREEN at 150 turns: {r_turns_l0}"
-        r_turns = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 70, "level": "L1", "conversationId": "c4_l1", "artifactDirectoryPath": str(art4), "transcriptPath": str(tr4)}, now=t0)
+        r_turns = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 70, "level": "L1", "conversationId": "c4_l1", "cwd": td, "artifactDirectoryPath": str(art4), "transcriptPath": str(tr4)}, now=t0)
         assert r_turns == {} or "YELLOW" in r_turns["injectSteps"][0]["systemMessage"]["systemMessage"], r_turns
-        r_turns_300 = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 70, "conversationId": "c4_l0_300", "artifactDirectoryPath": str(art4), "transcriptPath": str(Path(td) / "tr4_300.jsonl")}, now=t0) if (Path(td) / "tr4_300.jsonl").exists() else None
+        r_turns_300 = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 70, "conversationId": "c4_l0_300", "cwd": td, "artifactDirectoryPath": str(art4), "transcriptPath": str(Path(td) / "tr4_300.jsonl")}, now=t0) if (Path(td) / "tr4_300.jsonl").exists() else None
         tr4_300 = Path(td) / "tr4_300.jsonl"
         tr4_300.write_text("\n".join(json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": f"r {i}"}) for i in range(300)) + "\n", encoding="utf-8")
-        r_turns_300 = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 70, "conversationId": "c4_l0_300", "artifactDirectoryPath": str(art4), "transcriptPath": str(tr4_300)}, now=t0)
+        r_turns_300 = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 70, "conversationId": "c4_l0_300", "cwd": td, "artifactDirectoryPath": str(art4), "transcriptPath": str(tr4_300)}, now=t0)
         assert "YELLOW" in r_turns_300["injectSteps"][0]["systemMessage"]["systemMessage"] and "turns=300" in r_turns_300["injectSteps"][0]["systemMessage"]["systemMessage"], r_turns_300
 
         # 8. Transcript exceeding yellow_context_pct (0.65) triggers YELLOW

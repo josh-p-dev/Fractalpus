@@ -1327,7 +1327,7 @@ def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
             artifact_dir=payload.get("artifactDirectoryPath"),
             cwd=ws_root,
         )
-        if card_source == "interactive_default":
+        if card_source == "interactive_default" and not any("[STRATEGIC PORTFOLIO" in b for b in header_bits):
             header_bits.append(
                 '[BOOTSTRAP-TO-OFFICIAL-L0] Interactive chat has no bus-created L0 shift card. '
                 'Upon receiving a substantive mission from the user: '

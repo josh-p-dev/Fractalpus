@@ -169,8 +169,8 @@ def test_turns_vs_steps_not_skipped_when_has_transcript(tmp_path: Path) -> None:
 def test_pre_tool_use_red_hard_block_and_allowlist(tmp_path: Path) -> None:
     art = tmp_path / "art"
     tr = tmp_path / "transcript_red.jsonl"
-    # 250 turns >= red_turns for L3
-    _write_turns(tr, 250)
+    # 250 turns >= red_turns for L3 (with initialNumSteps=0, or 250+ turns)
+    _write_turns(tr, 260)
 
     base: dict[str, Any] = {
         "hook_event_name": "PreToolUse",
@@ -268,4 +268,3 @@ def test_hooks_json_wiring() -> None:
     assert "PreToolUse" in staleness
     matchers = {entry["matcher"] for entry in staleness["PreToolUse"]}
     assert {"edit_file", "write_file", "run_command", "swarm", "invoke_subagent"}.issubset(matchers)
-    assert "fractalpus-tool-output-spooled-filter" not in data

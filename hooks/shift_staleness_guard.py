@@ -74,7 +74,12 @@ _ALLOWED_FILE_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 
 def _resolve_conversation_level(payload: dict[str, Any]) -> str:
-    """Resolve current conversation tier via PCP shift card, falling back to interactive_defaults.level."""
+    """Resolve current conversation tier via explicit payload level, PCP shift card, or interactive_defaults.level."""
+    explicit_level = payload.get("level")
+    if explicit_level is not None:
+        norm = config_loader.normalize_shift_budget_level(explicit_level)
+        if norm is not None:
+            return norm
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
     conv_id = str(payload.get("conversationId") or payload.get("conversation_id") or "").strip()
     art_dir = payload.get("artifactDirectoryPath")
@@ -593,25 +598,25 @@ def _run_self_test() -> int:
         t0 = time.time()
         r0 = handle_pre_invocation({
             "invocationNum": 0, "initialNumSteps": 40, "conversationId": "c1",
-            "artifactDirectoryPath": str(art), "transcriptPath": str(tr),
+            "cwd": td, "artifactDirectoryPath": str(art), "transcriptPath": str(tr),
         }, now=t0)
         assert r0 == {}, f"Expected green (CP#2 owned by pcp_recovery_hook): {r0}"
 
         # 2. Mid-turn invocationNum > 0 -> ignored
-        assert handle_pre_invocation({"invocationNum": 2, "initialNumSteps": 300, "conversationId": "c1", "artifactDirectoryPath": str(art)}, now=t0) == {}
+        assert handle_pre_invocation({"invocationNum": 2, "initialNumSteps": 300, "conversationId": "c1", "cwd": td, "artifactDirectoryPath": str(art), "transcriptPath": str(tr)}, now=t0) == {}
 
         # 3. Wall-clock idle age (e.g. 24h overnight sleep at 50 steps) MUST stay GREEN (no time-based rotation!)
-        r_age = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 50, "conversationId": "c1", "artifactDirectoryPath": str(art)}, now=t0 + 24.0 * 3600)
+        r_age = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 50, "conversationId": "c1", "cwd": td, "artifactDirectoryPath": str(art), "transcriptPath": str(tr)}, now=t0 + 24.0 * 3600)
         assert r_age == {}, f"Expected green on 24h idle wall-clock age: {r_age}"
         # Yellow triggers on real step load (305 steps >= 300), then debounces at 315
-        r_y = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 305, "conversationId": "c1", "artifactDirectoryPath": str(art)}, now=t0 + 24.1 * 3600)
+        r_y = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 305, "conversationId": "c1", "cwd": td, "artifactDirectoryPath": str(art), "transcriptPath": str(tr)}, now=t0 + 24.1 * 3600)
         assert "YELLOW" in r_y["injectSteps"][0]["systemMessage"]["systemMessage"] and "steps=305" in r_y["injectSteps"][0]["systemMessage"]["systemMessage"], r_y
-        assert handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 315, "conversationId": "c1", "artifactDirectoryPath": str(art)}, now=t0 + 24.2 * 3600) == {}
+        assert handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 315, "conversationId": "c1", "cwd": td, "artifactDirectoryPath": str(art), "transcriptPath": str(tr)}, now=t0 + 24.2 * 3600) == {}
 
         # 4. Escalation to Red at 405 steps fires once, then debounces
-        r_r1 = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 405, "conversationId": "c1", "artifactDirectoryPath": str(art)}, now=t0 + 5.1 * 3600)
+        r_r1 = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 405, "conversationId": "c1", "cwd": td, "artifactDirectoryPath": str(art), "transcriptPath": str(tr)}, now=t0 + 5.1 * 3600)
         assert "RED" in r_r1["injectSteps"][0]["systemMessage"]["systemMessage"], r_r1
-        assert handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 310, "conversationId": "c1", "artifactDirectoryPath": str(art)}, now=t0 + 5.2 * 3600) == {}
+        assert handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 310, "conversationId": "c1", "cwd": td, "artifactDirectoryPath": str(art), "transcriptPath": str(tr)}, now=t0 + 5.2 * 3600) == {}
 
         # 5. Hard Red compaction ceiling (>= 4 real DONE checkpoints) triggers Red
         art2 = Path(td) / "art2"
@@ -620,7 +625,7 @@ def _run_self_test() -> int:
             "".join(json.dumps({"step_index": i * 50, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE", "content": "# R"}) + "\n" for i in range(1, 5)),
             encoding="utf-8",
         )
-        r_cp4 = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 50, "conversationId": "c2", "artifactDirectoryPath": str(art2), "transcriptPath": str(tr2)}, now=t0)
+        r_cp4 = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 50, "conversationId": "c2", "cwd": td, "artifactDirectoryPath": str(art2), "transcriptPath": str(tr2)}, now=t0)
         assert "compactions=4 >= 4" in r_cp4["injectSteps"][0]["systemMessage"]["systemMessage"], r_cp4
 
         # 6. Transcript with 14 real turns + 170 micro-steps (initialNumSteps=185) MUST stay GREEN
@@ -633,7 +638,7 @@ def _run_self_test() -> int:
         for i in range(170):
             lines3.append(json.dumps({"source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": f"micro {i}"}))
         tr3.write_text("\n".join(lines3) + "\n", encoding="utf-8")
-        r_micro = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 185, "conversationId": "c3", "artifactDirectoryPath": str(art3), "transcriptPath": str(tr3)}, now=t0)
+        r_micro = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 185, "conversationId": "c3", "cwd": td, "artifactDirectoryPath": str(art3), "transcriptPath": str(tr3)}, now=t0)
         assert r_micro == {}, f"Expected green for 14 real turns + 170 micro-steps: {r_micro}"
 
         # 7. Transcript exceeding default lower-tier yellow_turns (150) triggers YELLOW for L1,

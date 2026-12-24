@@ -175,6 +175,7 @@ def test_pre_tool_use_red_hard_block_and_allowlist(tmp_path: Path) -> None:
     base: dict[str, Any] = {
         "hook_event_name": "PreToolUse",
         "conversationId": "red-1",
+        "cwd": str(tmp_path),
         "artifactDirectoryPath": str(art),
         "transcriptPath": str(tr),
         "level": "L3",

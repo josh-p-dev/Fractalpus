@@ -33,6 +33,12 @@ pub struct WinInputLease {
     pub armed: bool,
 }
 
+/// Normalize a virtual-screen coordinate into Win32 `SendInput` absolute space `[0, 65535]`.
+pub fn normalize_virtual_screen_coord(coord: i32, origin: i32, span: i32) -> i32 {
+    let denom = (span - 1).max(1) as i64;
+    (((coord - origin) as i64 * 65535) / denom).clamp(0, 65535) as i32
+}
+
 pub struct WinSendInputAdapter {
     lease: WinInputLease,
     interrupt_source: WinHumanInterruptSource,
@@ -160,8 +166,8 @@ impl WinSendInputAdapter {
                 let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1);
                 let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1);
 
-                let norm_x = (((pt.x - vx) as i64 * 65535) / (vw as i64)).clamp(0, 65535) as i32;
-                let norm_y = (((pt.y - vy) as i64 * 65535) / (vh as i64)).clamp(0, 65535) as i32;
+                let norm_x = normalize_virtual_screen_coord(pt.x, vx, vw);
+                let norm_y = normalize_virtual_screen_coord(pt.y, vy, vh);
 
                 let inputs = [
                     INPUT {
@@ -329,5 +335,30 @@ impl InputBoundary for WinSendInputAdapter {
 
     fn is_armed(&self) -> bool {
         self.lease.armed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_virtual_screen_coord;
+
+    #[test]
+    fn normalizes_standard_1080p_bounds() {
+        assert_eq!(normalize_virtual_screen_coord(0, 0, 1920), 0);
+        assert_eq!(normalize_virtual_screen_coord(1919, 0, 1920), 65535);
+    }
+
+    #[test]
+    fn normalizes_negative_virtual_screen_origin() {
+        assert_eq!(normalize_virtual_screen_coord(-1920, -1920, 3840), 0);
+        assert_eq!(normalize_virtual_screen_coord(1919, -1920, 3840), 65535);
+    }
+
+    #[test]
+    fn handles_degenerate_span_safely() {
+        assert_eq!(normalize_virtual_screen_coord(0, 0, 1), 0);
+        assert_eq!(normalize_virtual_screen_coord(0, 0, 0), 0);
+        assert_eq!(normalize_virtual_screen_coord(10, 0, 1), 65535);
+        assert_eq!(normalize_virtual_screen_coord(-5, 0, -10), 0);
     }
 }

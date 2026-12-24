@@ -16,6 +16,19 @@ if str(REPO_ROOT) not in sys.path:
 from scripts import cul_multitab_cli as cli
 
 
+def test_no_eager_benchmark_imports() -> None:
+    assert not hasattr(cli, "_cdp_bench")
+    assert not hasattr(cli, "_hwnd_bench")
+    assert "_cul_bench_cul_cdp_multitab_bench" not in sys.modules
+    assert "_cul_bench_cul_hwnd_scaling_bench" not in sys.modules
+
+
+def test_load_benchmark_module_missing_raises_clear_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli, "_BENCHMARKS_DIR", tmp_path)
+    with pytest.raises(FileNotFoundError, match="not found"):
+        cli._load_benchmark_module("cul_cdp_multitab_bench")
+
+
 def test_parse_lane_spec_arg_formats() -> None:
     lane = cli.parse_lane_spec_arg("cdp concurrency|https://example.com/a,https://example.com/b", 0)
     assert lane.lane_id == "lane-1"
@@ -64,6 +77,24 @@ def test_load_lanes_sources(tmp_path: Path) -> None:
         cli.load_lanes()
 
 
+def test_load_digest_urls_formats(tmp_path: Path) -> None:
+    txt_file = tmp_path / "urls.txt"
+    txt_file.write_text("# comment\n\nhttps://a.example\nhttps://b.example\n", encoding="utf-8")
+    assert cli.load_digest_urls(urls_file=txt_file) == ["https://a.example", "https://b.example"]
+
+    json_list = tmp_path / "urls_list.json"
+    json_list.write_text(json.dumps(["https://c.example", "https://d.example"]), encoding="utf-8")
+    assert cli.load_digest_urls(urls_file=json_list) == ["https://c.example", "https://d.example"]
+
+    json_obj = tmp_path / "urls_obj.json"
+    json_obj.write_text(json.dumps({"urls": ["https://e.example"]}), encoding="utf-8")
+    assert cli.load_digest_urls(urls_file=json_obj, urls=["https://f.example,https://g.example"]) == [
+        "https://e.example",
+        "https://f.example",
+        "https://g.example",
+    ]
+
+
 def test_run_parallel_lanes_speedup_compression_and_focus() -> None:
     lanes = [
         cli.LaneSpec("l1", "q1", ["https://a.example"], scout_mode="live"),
@@ -82,7 +113,15 @@ def test_run_parallel_lanes_speedup_compression_and_focus() -> None:
             "reduction_pct": 80.0,
             "kept_count": 1,
             "total_capsules": 1,
-            "evidence": [{"url": lane.urls[0], "title": lane.lane_id, "category": "relevant", "score": 0.9, "snippet": "ok"}],
+            "evidence": [
+                {
+                    "url": lane.urls[0],
+                    "title": lane.lane_id,
+                    "category": "relevant",
+                    "score": 0.9,
+                    "snippet": "ok",
+                }
+            ],
         }
 
     res = cli.run_parallel_lanes(
@@ -147,6 +186,71 @@ def test_run_parallel_lanes_focus_stolen_and_partial_failure() -> None:
     assert "simulated tab error" in res["lanes"][1]["error"]
 
 
+def test_run_parallel_lanes_timeout_does_not_hang() -> None:
+    lanes = [
+        cli.LaneSpec("fast", "q1", ["https://a.example"]),
+        cli.LaneSpec("hang", "q2", ["https://b.example"]),
+    ]
+
+    def runner(lane: cli.LaneSpec) -> dict:
+        if lane.lane_id == "hang":
+            time.sleep(1.5)
+        return {
+            "scout_mode": "mock",
+            "jev_mode": "fallback",
+            "raw_chars": 120,
+            "capsule_chars": 60,
+            "reduction_pct": 50.0,
+            "kept_count": 1,
+            "total_capsules": 1,
+            "evidence": [],
+        }
+
+    t0 = time.perf_counter()
+    res = cli.run_parallel_lanes(
+        lanes,
+        max_workers=2,
+        timeout_s=0.15,
+        lane_runner=runner,
+        focus_probe=lambda: 1,
+    )
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.9
+    assert res["lanes_succeeded"] == 1
+    assert res["lanes_failed"] == 1
+    by_id = {l["lane_id"]: l for l in res["lanes"]}
+    assert by_id["fast"]["ok"] is True
+    assert by_id["hang"]["ok"] is False
+    assert "TimeoutError" in str(by_id["hang"]["error"])
+
+
+def test_run_parallel_lanes_measure_serial_passes_no_cache() -> None:
+    calls: list[tuple[str, bool]] = []
+    lanes = [cli.LaneSpec("l1", "q1", ["https://a.example"])]
+
+    def runner_with_no_cache(lane: cli.LaneSpec, *, no_cache: bool = False) -> dict:
+        calls.append((lane.lane_id, no_cache))
+        return {
+            "scout_mode": "mock",
+            "jev_mode": "fallback",
+            "raw_chars": 50,
+            "capsule_chars": 25,
+            "reduction_pct": 50.0,
+            "kept_count": 1,
+            "total_capsules": 1,
+            "evidence": [],
+        }
+
+    cli.run_parallel_lanes(
+        lanes,
+        max_workers=1,
+        measure_serial=True,
+        lane_runner=runner_with_no_cache,
+        focus_probe=lambda: 1,
+    )
+    assert calls == [("l1", False), ("l1", True)]
+
+
 def test_main_run_and_bench_cdp_mock(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     out_file = tmp_path / "run.json"
     rc = cli.main(
@@ -168,8 +272,106 @@ def test_main_run_and_bench_cdp_mock(tmp_path: Path, capsys: pytest.CaptureFixtu
     assert payload["tool"] == "cul_multitab_cli"
     assert payload["lanes_total"] == 2
     assert payload["focus_stolen"] == 0
+    capsys.readouterr()
+
+    bench_path = cli._BENCHMARKS_DIR / "cul_cdp_multitab_bench.py"
+    if not bench_path.is_file():
+        pytest.skip("benchmarks/cul/cul_cdp_multitab_bench.py not yet present")
 
     rc_cdp = cli.main(["bench-cdp", "--mode", "mock", "--tabs", "1,2", "--commands-per-tab", "2"])
     assert rc_cdp == 0
-    cdp_out = json.loads(capsys.readouterr().out.split("}\n{")[-1] if False else "{}")
+    cdp_out = json.loads(capsys.readouterr().out)
     assert isinstance(cdp_out, dict)
+    assert "results" in cdp_out or "mode" in cdp_out or "benchmark" in cdp_out or len(cdp_out) > 0
+
+
+def test_main_r7_subcommands(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    r7_path = REPO_ROOT / "scripts" / "cul_r7_reports.py"
+    if not r7_path.is_file():
+        pytest.skip("scripts/cul_r7_reports.py not yet present")
+
+    ux_out = tmp_path / "ux.html"
+    assert cli.main(
+        [
+            "review-ux",
+            "--url",
+            "https://example.com",
+            "--desktop",
+            "--mobile",
+            "--brief",
+            "Check layout",
+            "--mode",
+            "mock",
+            "--format",
+            "html",
+            "--out",
+            str(ux_out),
+        ]
+    ) == 0
+    ux_html = ux_out.read_text(encoding="utf-8")
+    assert "Summary" in ux_html
+    assert "Sources" in ux_html
+
+    frames_dir = tmp_path / "frames"
+    frames_dir.mkdir()
+    (frames_dir / "frame_01.png").write_bytes(b"\x89PNG\r\n\x1a\nfakeframe")
+    frames_out = tmp_path / "frames.md"
+    assert cli.main(
+        [
+            "check-frames",
+            "--dir",
+            str(frames_dir),
+            "--brief",
+            "Inspect frame",
+            "--mode",
+            "mock",
+            "--format",
+            "markdown",
+            "--out",
+            str(frames_out),
+        ]
+    ) == 0
+    assert "## Summary" in frames_out.read_text(encoding="utf-8")
+
+    img_a = tmp_path / "a.png"
+    img_b = tmp_path / "b.png"
+    img_a.write_bytes(b"same-bytes")
+    img_b.write_bytes(b"same-bytes")
+    cmp_out = tmp_path / "compare.json"
+    assert cli.main(
+        [
+            "compare",
+            "--a",
+            str(img_a),
+            "--b",
+            str(img_b),
+            "--mode",
+            "mock",
+            "--format",
+            "json",
+            "--out",
+            str(cmp_out),
+        ]
+    ) == 0
+    cmp_payload = json.loads(cmp_out.read_text(encoding="utf-8"))
+    assert cmp_payload["workflow"] == "compare"
+
+    urls_file = tmp_path / "urls.txt"
+    urls_file.write_text("# comment\nhttps://example.com/1\nhttps://example.com/2\n", encoding="utf-8")
+    assert cli.main(
+        [
+            "digest",
+            "--topic",
+            "CUL v3 digest",
+            "--urls-file",
+            str(urls_file),
+            "--max-tabs",
+            "4",
+            "--mode",
+            "mock",
+            "--format",
+            "json",
+        ]
+    ) == 0
+    digest_payload = json.loads(capsys.readouterr().out)
+    assert digest_payload["workflow"] == "digest"

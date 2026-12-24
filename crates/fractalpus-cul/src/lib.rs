@@ -2,6 +2,8 @@
 //! The caller provides a locally observed generation and permission for each
 //! target. This example is a proposal scorer, not a transaction with another app.
 
+extern crate self as fractalpus_cul;
+
 pub mod seat;
 pub mod platform;
 pub mod perception;
@@ -13,6 +15,7 @@ pub use router::{
     ActionChannelBackend, ActionChannelKind, ActionChannelRouter, ForegroundStealPolicy,
     RouteError, RouteOutcome, RouteRequest,
 };
+pub use world_state::SurfaceRef;
 
 pub const COUNT: usize = 40;
 

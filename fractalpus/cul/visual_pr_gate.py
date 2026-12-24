@@ -12,6 +12,7 @@ combining:
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 import re
@@ -22,23 +23,34 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Callable
 
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
 from fractalpus.cul.errors import KillSwitchError
 from fractalpus.cul.jev_vision_pyramid import (
     JevVisualPyramid,
     VisionSearchBudget,
+    compute_dhash_64,
+    dhash_hamming_distance,
     encode_png_rgb,
     generate_overlapping_tiles,
     load_png_rgb,
 )
-from fractalpus.cul.live_cockpit_qa import probe_rust_dxgi_cul
 from fractalpus.cul.native_bridge import NativeBridge
+from fractalpus.cul.native_probe import probe_rust_dxgi_cul
 
 __all__ = [
     "VisualPrGateConfig",
     "TileDiffResult",
     "VisualPrReceipt",
     "VisualPrGate",
+    "R7OracleResult",
     "run_visual_pr_gate",
+    "compute_image_diff_metrics",
+    "verify_r7_before_after",
+    "append_jev_outcome",
     "load_ppm_rgb",
     "rasterize_svg_to_rgb",
     "check_svg_structural_invariants",
@@ -698,12 +710,11 @@ class VisualPrGate:
                     tier3_cost_usd = float(getattr(esc_res, "estimated_cost_usd", 0.0))
                     tier3_escalated = True
             else:
-                esc_res = pyramid.search(
+                esc_res = pyramid.find_target(
                     cand_png,
                     query=f"visual regression in {target_label}",
-                    dirty_rects=[t.bbox_px for t in mutated_tiles],
                 )
-                tier3_cost_usd = float(esc_res.estimated_cost_usd)
+                tier3_cost_usd = float(getattr(esc_res, "cost_usd_est", None) or getattr(esc_res, "estimated_cost_usd", 0.0) or 0.0)
                 tier3_escalated = True
 
         # Verdict
@@ -949,6 +960,548 @@ class VisualPrGate:
             tier0_findings=[],
             dxgi_probe=probe,
         )
+
+
+def _load_image_rgb_any(source: bytes | str | Path) -> tuple[int, int, bytes, bytes]:
+    """Load PNG, PPM, or SVG into ``(width, height, rgb_bytes, raw_bytes)``."""
+    raw = _read_raw_bytes(source)
+    if raw.startswith(_PNG_MAGIC):
+        w, h, rgb = load_png_rgb(raw)
+        return w, h, rgb, raw
+    if raw[:2] in (b"P6", b"P3"):
+        w, h, rgb = load_ppm_rgb(raw)
+        return w, h, rgb, raw
+    text = raw.decode("utf-8", errors="replace")
+    if "<svg" in text.lower():
+        w, h, rgb = rasterize_svg_to_rgb(text)
+        return w, h, rgb, raw
+    raise ValueError("Unsupported image format; expected PNG, PPM (P6/P3), or SVG")
+
+
+def compute_image_diff_metrics(
+    baseline: bytes | str | Path,
+    candidate: bytes | str | Path,
+    *,
+    tile_grid: tuple[int, int] | None = None,
+    overlap_ratio: float = 0.20,
+    tile_diff_threshold: float = 0.02,
+    ssim_min_threshold: float = 0.92,
+    dhash_max_hamming: int = 4,
+) -> dict[str, Any]:
+    """Compute SHA-256, 64-bit dHash, and overlapping tile-grid perceptual diff metrics."""
+    w_b, h_b, rgb_b, raw_b = _load_image_rgb_any(baseline)
+    w_c, h_c, rgb_c, raw_c = _load_image_rgb_any(candidate)
+
+    base_sha = hashlib.sha256(raw_b).hexdigest()
+    cand_sha = hashlib.sha256(raw_c).hexdigest()
+    exact_match = base_sha == cand_sha
+
+    base_png = raw_b if raw_b.startswith(_PNG_MAGIC) else encode_png_rgb(w_b, h_b, rgb_b)
+    cand_png = raw_c if raw_c.startswith(_PNG_MAGIC) else encode_png_rgb(w_c, h_c, rgb_c)
+
+    baseline_dhash: str | None = None
+    candidate_dhash: str | None = None
+    dhash_hamming: int | None = None
+    try:
+        baseline_dhash = compute_dhash_64(base_png)
+        candidate_dhash = compute_dhash_64(cand_png)
+        dhash_hamming = dhash_hamming_distance(baseline_dhash, candidate_dhash)
+    except (ValueError, OSError):
+        baseline_dhash = None
+        candidate_dhash = None
+        dhash_hamming = None
+
+    dimension_mismatch = (w_b, h_b) != (w_c, h_c)
+    blank_frame_collapse = False
+    if len(rgb_c) >= 3 and rgb_c != rgb_b:
+        first_px = rgb_c[:3]
+        if rgb_c == first_px * (len(rgb_c) // 3):
+            blank_frame_collapse = True
+
+    if dimension_mismatch:
+        return {
+            "baseline_sha256": base_sha,
+            "candidate_sha256": cand_sha,
+            "exact_match": exact_match,
+            "baseline_dhash": baseline_dhash,
+            "candidate_dhash": candidate_dhash,
+            "dhash_hamming": dhash_hamming,
+            "short_circuited": False,
+            "short_circuit_reason": "dimension_mismatch",
+            "blank_frame_collapse": blank_frame_collapse,
+            "dimension_mismatch": True,
+            "tiles_total": 0,
+            "tiles_pruned": 0,
+            "mutated_tiles_count": 0,
+            "mean_abs_diff": 1.0,
+            "min_ssim_proxy": 0.0,
+            "min_ncc_score": 0.0,
+        }
+
+    tiles = generate_overlapping_tiles(
+        w_b,
+        h_b,
+        grid=tile_grid,
+        overlap_ratio=overlap_ratio,
+    )
+    tiles_total = len(tiles)
+
+    if exact_match and not blank_frame_collapse:
+        return {
+            "baseline_sha256": base_sha,
+            "candidate_sha256": cand_sha,
+            "exact_match": True,
+            "baseline_dhash": baseline_dhash,
+            "candidate_dhash": candidate_dhash,
+            "dhash_hamming": dhash_hamming,
+            "short_circuited": True,
+            "short_circuit_reason": "exact_sha256_match",
+            "blank_frame_collapse": False,
+            "dimension_mismatch": False,
+            "tiles_total": tiles_total,
+            "tiles_pruned": tiles_total,
+            "mutated_tiles_count": 0,
+            "mean_abs_diff": 0.0,
+            "min_ssim_proxy": 1.0,
+            "min_ncc_score": 1.0,
+        }
+
+    if (
+        not blank_frame_collapse
+        and dhash_hamming is not None
+        and dhash_hamming <= dhash_max_hamming
+    ):
+        return {
+            "baseline_sha256": base_sha,
+            "candidate_sha256": cand_sha,
+            "exact_match": False,
+            "baseline_dhash": baseline_dhash,
+            "candidate_dhash": candidate_dhash,
+            "dhash_hamming": dhash_hamming,
+            "short_circuited": True,
+            "short_circuit_reason": "dhash_near_match",
+            "blank_frame_collapse": False,
+            "dimension_mismatch": False,
+            "tiles_total": tiles_total,
+            "tiles_pruned": tiles_total,
+            "mutated_tiles_count": 0,
+            "mean_abs_diff": 0.0,
+            "min_ssim_proxy": 1.0,
+            "min_ncc_score": 1.0,
+        }
+
+    mutated_tiles_count = 0
+    mad_sum = 0.0
+    min_ssim = 1.0
+    min_ncc = 1.0
+
+    for _tile_id, tx, ty, tw, th in tiles:
+        luma_a = _extract_tile_luma(rgb_b, w_b, tx, ty, tw, th)
+        luma_b = _extract_tile_luma(rgb_c, w_c, tx, ty, tw, th)
+        mad, ssim_proxy, ncc = _compute_tile_metrics(luma_a, luma_b)
+        mad_sum += mad
+        if ssim_proxy < min_ssim:
+            min_ssim = ssim_proxy
+        if ncc < min_ncc:
+            min_ncc = ncc
+        if mad > tile_diff_threshold or ssim_proxy < ssim_min_threshold:
+            mutated_tiles_count += 1
+
+    mean_abs_diff = (mad_sum / tiles_total) if tiles_total > 0 else 0.0
+    tiles_pruned = tiles_total - mutated_tiles_count
+    reason = "blank_frame_collapse" if blank_frame_collapse else "frame_changed"
+    return {
+        "baseline_sha256": base_sha,
+        "candidate_sha256": cand_sha,
+        "exact_match": exact_match,
+        "baseline_dhash": baseline_dhash,
+        "candidate_dhash": candidate_dhash,
+        "dhash_hamming": dhash_hamming,
+        "short_circuited": False,
+        "short_circuit_reason": reason,
+        "blank_frame_collapse": blank_frame_collapse,
+        "dimension_mismatch": False,
+        "tiles_total": tiles_total,
+        "tiles_pruned": tiles_pruned,
+        "mutated_tiles_count": mutated_tiles_count,
+        "mean_abs_diff": round(mean_abs_diff, 6),
+        "min_ssim_proxy": round(min_ssim, 6),
+        "min_ncc_score": round(min_ncc, 6),
+    }
+
+
+@dataclass
+class R7OracleResult:
+    """Result of an R7 before/after visual diff oracle evaluation."""
+
+    verdict: str
+    reason: str
+    provenance_verified: bool
+    before_sha256: str
+    after_sha256: str
+    before_call_id: str | None
+    after_call_id: str | None
+    parent_event_id: str | None
+    diff_metrics: dict[str, Any]
+    outcome_emitted: bool
+    outcome_path: str | None
+    timestamp_utc: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize oracle result to a JSON-compatible dictionary."""
+        return asdict(self)
+
+
+def append_jev_outcome(
+    record: dict[str, Any],
+    *,
+    outcomes_path: str | Path = ".ops/jev_outcomes.jsonl",
+) -> Path:
+    """Safely append a single JSONL outcome record with cross-platform file locking."""
+    target = Path(outcomes_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = target.with_name(target.name + ".lock")
+    payload = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+
+    with open(lock_path, "a+b") as lock_file:
+        if os.name == "nt":
+            lock_file.seek(0)
+            if lock_file.tell() == 0:
+                lock_file.write(b"0")
+                lock_file.flush()
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                with open(target, "ab") as out_file:
+                    out_file.write(payload)
+                    out_file.flush()
+                    os.fsync(out_file.fileno())
+            finally:
+                lock_file.seek(0)
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                with open(target, "ab") as out_file:
+                    out_file.write(payload)
+                    out_file.flush()
+                    os.fsync(out_file.fileno())
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+    return target
+
+
+def _collect_digests(value: Any, out: set[str]) -> None:
+    if isinstance(value, str):
+        s = value.strip().lower()
+        if s:
+            out.add(s)
+    elif isinstance(value, dict):
+        for v in value.values():
+            _collect_digests(v, out)
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        for item in value:
+            _collect_digests(item, out)
+
+
+def _get_receipt_attr(receipt: Any, key: str) -> Any:
+    if receipt is None:
+        return None
+    if isinstance(receipt, dict):
+        return receipt.get(key)
+    return getattr(receipt, key, None)
+
+
+def _extract_receipt_fields(receipt: Any) -> tuple[str | None, str | None, set[str], bool | None]:
+    """Extract ``(call_id, parent_event_id, frame_sha256s, defect_present)`` from a receipt."""
+    if receipt is None:
+        return None, None, set(), None
+
+    raw_call_id = _get_receipt_attr(receipt, "call_id")
+    call_id = str(raw_call_id).strip() if isinstance(raw_call_id, str) and raw_call_id.strip() else None
+
+    raw_parent = _get_receipt_attr(receipt, "parent_event_id")
+    parent_event_id = str(raw_parent).strip() if isinstance(raw_parent, str) and raw_parent.strip() else None
+
+    digests: set[str] = set()
+    for dkey in ("image_digests", "image_sha256", "sha256", "frame_sha256"):
+        _collect_digests(_get_receipt_attr(receipt, dkey), digests)
+
+    defect_present: bool | None = None
+    raw_defect = _get_receipt_attr(receipt, "defect_present")
+    if isinstance(raw_defect, bool):
+        defect_present = raw_defect
+    else:
+        raw_verdict = _get_receipt_attr(receipt, "verdict")
+        if isinstance(raw_verdict, str):
+            v = raw_verdict.strip().upper()
+            if v in {"FAIL", "REGRESSED", "DEFECT"}:
+                defect_present = True
+            elif v in {"PASS", "FIXED", "CLEAN"}:
+                defect_present = False
+        if defect_present is None:
+            raw_score = _get_receipt_attr(receipt, "score")
+            if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool):
+                defect_present = float(raw_score) >= 0.5
+        if defect_present is None:
+            raw_answer = _get_receipt_attr(receipt, "answer")
+            if isinstance(raw_answer, bool):
+                defect_present = raw_answer
+            elif isinstance(raw_answer, (int, float)):
+                defect_present = float(raw_answer) >= 0.5
+            elif isinstance(raw_answer, str):
+                a = raw_answer.strip().upper()
+                if a in {"FAIL", "REGRESSED", "DEFECT", "YES", "TRUE"}:
+                    defect_present = True
+                elif a in {"PASS", "FIXED", "CLEAN", "NO", "FALSE"}:
+                    defect_present = False
+
+    return call_id, parent_event_id, digests, defect_present
+
+
+def verify_r7_before_after(
+    before_frame: bytes | str | Path,
+    after_frame: bytes | str | Path,
+    *,
+    before_receipt: Any = None,
+    after_receipt: Any = None,
+    before_call_id: str | None = None,
+    after_call_id: str | None = None,
+    parent_event_id: str | None = None,
+    expected_before_sha256: str | None = None,
+    expected_after_sha256: str | None = None,
+    defect_before: bool = True,
+    ask_pack_fn: Callable[..., Any] | None = None,
+    config: VisualPrGateConfig | None = None,
+    outcomes_path: str | Path = ".ops/jev_outcomes.jsonl",
+    emit_outcome: bool = True,
+    caller_scope: str = "cul.visual_pr_gate",
+) -> R7OracleResult:
+    """Verify a before/after visual frame pair with fail-closed R7 provenance checks."""
+    del ask_pack_fn
+    cfg = config or VisualPrGateConfig()
+    ts = datetime.now(timezone.utc).isoformat()
+
+    raw_before = _read_raw_bytes(before_frame)
+    raw_after = _read_raw_bytes(after_frame)
+    before_sha = hashlib.sha256(raw_before).hexdigest()
+    after_sha = hashlib.sha256(raw_after).hexdigest()
+
+    r_b_call_id, _r_b_parent, r_b_digests, _r_b_defect = _extract_receipt_fields(before_receipt)
+    r_a_call_id, r_a_parent, r_a_digests, r_a_defect = _extract_receipt_fields(after_receipt)
+
+    effective_before_call_id = (
+        before_call_id.strip()
+        if isinstance(before_call_id, str) and before_call_id.strip()
+        else r_b_call_id
+    )
+    effective_after_call_id = (
+        after_call_id.strip()
+        if isinstance(after_call_id, str) and after_call_id.strip()
+        else r_a_call_id
+    )
+    effective_parent_event_id = (
+        parent_event_id.strip()
+        if isinstance(parent_event_id, str) and parent_event_id.strip()
+        else r_a_parent
+    )
+
+    exp_before = (
+        expected_before_sha256.strip().lower()
+        if isinstance(expected_before_sha256, str) and expected_before_sha256.strip()
+        else None
+    )
+    exp_after = (
+        expected_after_sha256.strip().lower()
+        if isinstance(expected_after_sha256, str) and expected_after_sha256.strip()
+        else None
+    )
+
+    before_digest_present = bool(r_b_digests) or exp_before is not None
+    before_digest_ok = before_digest_present
+    if exp_before is not None and exp_before != before_sha:
+        before_digest_ok = False
+    if r_b_digests and before_sha not in r_b_digests:
+        before_digest_ok = False
+
+    after_digest_present = bool(r_a_digests) or exp_after is not None
+    after_digest_ok = after_digest_present
+    if exp_after is not None and exp_after != after_sha:
+        after_digest_ok = False
+    if r_a_digests and after_sha not in r_a_digests:
+        after_digest_ok = False
+
+    provenance_verified = bool(
+        effective_before_call_id
+        and effective_after_call_id
+        and effective_parent_event_id
+        and effective_parent_event_id == effective_before_call_id
+        and before_digest_ok
+        and after_digest_ok
+    )
+
+    diff_metrics = compute_image_diff_metrics(
+        raw_before,
+        raw_after,
+        tile_grid=cfg.tile_grid,
+        overlap_ratio=cfg.overlap_ratio,
+        tile_diff_threshold=cfg.tile_diff_threshold,
+        ssim_min_threshold=cfg.ssim_min_threshold,
+    )
+
+    if not provenance_verified:
+        return R7OracleResult(
+            verdict="UNRESOLVED",
+            reason="unverified_provenance",
+            provenance_verified=False,
+            before_sha256=before_sha,
+            after_sha256=after_sha,
+            before_call_id=effective_before_call_id,
+            after_call_id=effective_after_call_id,
+            parent_event_id=effective_parent_event_id,
+            diff_metrics=diff_metrics,
+            outcome_emitted=False,
+            outcome_path=None,
+            timestamp_utc=ts,
+        )
+
+    # Clean-pair negative control (NC-P4-03)
+    if (
+        not defect_before
+        and not diff_metrics["blank_frame_collapse"]
+        and not diff_metrics["dimension_mismatch"]
+        and (diff_metrics["short_circuited"] or diff_metrics["mutated_tiles_count"] == 0)
+    ):
+        return R7OracleResult(
+            verdict="UNRESOLVED",
+            reason="clean_pair_no_defect",
+            provenance_verified=True,
+            before_sha256=before_sha,
+            after_sha256=after_sha,
+            before_call_id=effective_before_call_id,
+            after_call_id=effective_after_call_id,
+            parent_event_id=effective_parent_event_id,
+            diff_metrics=diff_metrics,
+            outcome_emitted=False,
+            outcome_path=None,
+            timestamp_utc=ts,
+        )
+
+    if diff_metrics["blank_frame_collapse"]:
+        return R7OracleResult(
+            verdict="REGRESSED",
+            reason="blank_frame_collapse",
+            provenance_verified=True,
+            before_sha256=before_sha,
+            after_sha256=after_sha,
+            before_call_id=effective_before_call_id,
+            after_call_id=effective_after_call_id,
+            parent_event_id=effective_parent_event_id,
+            diff_metrics=diff_metrics,
+            outcome_emitted=False,
+            outcome_path=None,
+            timestamp_utc=ts,
+        )
+
+    if diff_metrics["dimension_mismatch"]:
+        return R7OracleResult(
+            verdict="REGRESSED",
+            reason="dimension_mismatch",
+            provenance_verified=True,
+            before_sha256=before_sha,
+            after_sha256=after_sha,
+            before_call_id=effective_before_call_id,
+            after_call_id=effective_after_call_id,
+            parent_event_id=effective_parent_event_id,
+            diff_metrics=diff_metrics,
+            outcome_emitted=False,
+            outcome_path=None,
+            timestamp_utc=ts,
+        )
+
+    if r_a_defect is True:
+        return R7OracleResult(
+            verdict="REGRESSED",
+            reason="defect_persists_or_regressed",
+            provenance_verified=True,
+            before_sha256=before_sha,
+            after_sha256=after_sha,
+            before_call_id=effective_before_call_id,
+            after_call_id=effective_after_call_id,
+            parent_event_id=effective_parent_event_id,
+            diff_metrics=diff_metrics,
+            outcome_emitted=False,
+            outcome_path=None,
+            timestamp_utc=ts,
+        )
+
+    if defect_before and diff_metrics["short_circuited"]:
+        return R7OracleResult(
+            verdict="UNRESOLVED",
+            reason="no_visual_change",
+            provenance_verified=True,
+            before_sha256=before_sha,
+            after_sha256=after_sha,
+            before_call_id=effective_before_call_id,
+            after_call_id=effective_after_call_id,
+            parent_event_id=effective_parent_event_id,
+            diff_metrics=diff_metrics,
+            outcome_emitted=False,
+            outcome_path=None,
+            timestamp_utc=ts,
+        )
+
+    if defect_before and not diff_metrics["short_circuited"] and r_a_defect is False:
+        outcome_emitted = False
+        outcome_path_str: str | None = None
+        if emit_outcome and provenance_verified:
+            record = {
+                "schema_version": "3.0.0",
+                "event_type": "outcome",
+                "label_type": "defect_confirmed_fixed",
+                "y_true": 1,
+                "caller_scope": caller_scope,
+                "call_id": effective_before_call_id,
+                "after_call_id": effective_after_call_id,
+                "parent_event_id": effective_before_call_id,
+                "before_sha256": before_sha,
+                "after_sha256": after_sha,
+                "verdict": "FIXED",
+                "timestamp_utc": ts,
+            }
+            written_path = append_jev_outcome(record, outcomes_path=outcomes_path)
+            outcome_emitted = True
+            outcome_path_str = str(written_path)
+        return R7OracleResult(
+            verdict="FIXED",
+            reason="defect_confirmed_fixed",
+            provenance_verified=True,
+            before_sha256=before_sha,
+            after_sha256=after_sha,
+            before_call_id=effective_before_call_id,
+            after_call_id=effective_after_call_id,
+            parent_event_id=effective_parent_event_id,
+            diff_metrics=diff_metrics,
+            outcome_emitted=outcome_emitted,
+            outcome_path=outcome_path_str,
+            timestamp_utc=ts,
+        )
+
+    return R7OracleResult(
+        verdict="UNRESOLVED",
+        reason="awaiting_pass2_confirmation",
+        provenance_verified=True,
+        before_sha256=before_sha,
+        after_sha256=after_sha,
+        before_call_id=effective_before_call_id,
+        after_call_id=effective_after_call_id,
+        parent_event_id=effective_parent_event_id,
+        diff_metrics=diff_metrics,
+        outcome_emitted=False,
+        outcome_path=None,
+        timestamp_utc=ts,
+    )
 
 
 def run_visual_pr_gate(

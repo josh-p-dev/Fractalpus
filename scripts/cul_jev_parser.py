@@ -10,23 +10,25 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping, Sequence
+import hashlib
+from html.parser import HTMLParser
 import importlib.util as _importlib_util
+import inspect
 import json
 from pathlib import Path
 import re
 import sys
 from typing import Any, Callable
+import uuid
 
 try:
     from scripts._sibling_loader import (
         load_sibling_module as _load_sibling_module,
-        try_load_sibling_module as _try_load_sibling_module,
     )
 except ImportError:
     try:
         from _sibling_loader import (  # type: ignore[no-redef]
             load_sibling_module as _load_sibling_module,
-            try_load_sibling_module as _try_load_sibling_module,
         )
     except ImportError:
         _sl_path = Path(__file__).resolve().parent / "_sibling_loader.py"
@@ -37,7 +39,6 @@ except ImportError:
         sys.modules.setdefault("scripts._sibling_loader", _sl_mod)
         _sl_spec.loader.exec_module(_sl_mod)
         _load_sibling_module = _sl_mod.load_sibling_module
-        _try_load_sibling_module = _sl_mod.try_load_sibling_module
 
 try:
     from scripts import jev_gates
@@ -71,7 +72,8 @@ _SCORE_CRITERIA: list[str] = [
     "Critical primary evidence directly addressing the query (1.0).",
 ]
 
-_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_SKIP_HTML_TAGS: frozenset[str] = frozenset({"script", "style", "noscript", "template"})
+_ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]")
 _WS_RE = re.compile(r"\s+")
 _WORD_RE = re.compile(r"[a-z0-9]+")
 
@@ -135,8 +137,57 @@ _PRIOR_ART_TERMS: tuple[str, ...] = (
 )
 
 
+class _SafeHTMLTextExtractor(HTMLParser):
+    """Strip markup and drop content inside script/style/noscript/template tags."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._chunks: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() in _SKIP_HTML_TAGS:
+            self._skip_depth += 1
+        elif self._skip_depth == 0:
+            self._chunks.append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() in _SKIP_HTML_TAGS:
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+        elif self._skip_depth == 0:
+            self._chunks.append(" ")
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self._skip_depth == 0 and tag.lower() not in _SKIP_HTML_TAGS:
+            self._chunks.append(" ")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0:
+            self._chunks.append(data)
+
+    def get_text(self) -> str:
+        joined = "".join(self._chunks)
+        cleaned = _ZERO_WIDTH_RE.sub("", joined)
+        return _WS_RE.sub(" ", cleaned).strip()
+
+
 def _strip_html(raw: str) -> str:
-    return _WS_RE.sub(" ", _HTML_TAG_RE.sub(" ", raw)).strip()
+    parser = _SafeHTMLTextExtractor()
+    parser.feed(raw)
+    parser.close()
+    return parser.get_text()
+
+
+def _canonical_input_sha256(payload: Mapping[str, Any], questions: Sequence[Mapping[str, Any]]) -> str:
+    canonical = json.dumps(
+        {"payload": payload, "questions": questions},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        default=str,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _normalize_capsule(capsule: Any) -> dict[str, Any]:
@@ -307,7 +358,8 @@ def _call_jev_live(
     title: str,
     snippet: str,
     jev_fn: Callable[..., Any] | None,
-) -> tuple[str, float, bool]:
+    parent_event_id: str | None = None,
+) -> tuple[str, float, bool, dict[str, Any]]:
     questions = [
         jev_gates.choice_question(
             "category",
@@ -331,25 +383,38 @@ def _call_jev_live(
     else:
         adapter = getattr(jev_gates, "jev_adapter", None)
         if adapter is None:
+            try:
+                adapter = _load_sibling_module("jev_adapter")
+            except Exception as exc:
+                raise RuntimeError("jev_adapter is unavailable") from exc
+        if adapter is None:
             raise RuntimeError("jev_adapter is unavailable")
-        evaluate = getattr(adapter, "evaluate", None)
-        if not callable(evaluate):
-            raise RuntimeError("jev_adapter.evaluate is unavailable")
-        raw_response = evaluate(payload, questions)
+        ask_pack = getattr(adapter, "ask_pack", None)
+        if not callable(ask_pack):
+            raise RuntimeError("jev_adapter.ask_pack is unavailable")
+        sig = inspect.signature(ask_pack)
+        kwargs: dict[str, Any] = {}
+        if "caller_scope" in sig.parameters:
+            kwargs["caller_scope"] = "cul.jev_parser"
+        if "parent_event_id" in sig.parameters:
+            kwargs["parent_event_id"] = parent_event_id
+        raw_response = ask_pack(payload, questions, **kwargs)
 
+    decision_obj: Any = None
     decision_cache_hit = False
     if hasattr(raw_response, "answer") and hasattr(raw_response, "status"):
+        decision_obj = raw_response
         status = getattr(raw_response, "status")
         if status != "ok":
-            raise ValueError(f"Jev decision status is {status!r}")
+            raise RuntimeError(f"Jev decision status is {status!r}")
         decision_cache_hit = bool(getattr(raw_response, "cache_hit", False))
         raw_response = getattr(raw_response, "answer")
 
     if not isinstance(raw_response, Mapping):
-        raise ValueError("Invalid Jev response envelope")
+        raise RuntimeError("Invalid Jev response envelope")
     answers = jev_gates._extract_answer_map(raw_response)
     if not answers:
-        raise ValueError("Empty Jev answer map")
+        raise RuntimeError("Empty Jev answer map")
 
     category = _extract_choice(answers.get("category"))
     score = _extract_score(answers.get("relevance_score"))
@@ -359,7 +424,37 @@ def _call_jev_live(
         or raw_response.get("cache_hit", False)
         or (isinstance(meta, Mapping) and meta.get("cache_hit", False))
     )
-    return category, score, cache_hit
+
+    call_id_raw = getattr(decision_obj, "call_id", None) if decision_obj is not None else raw_response.get("call_id")
+    call_id = str(call_id_raw) if call_id_raw else str(uuid.uuid4())
+
+    input_sha_raw = (
+        getattr(decision_obj, "input_sha256", None)
+        if decision_obj is not None
+        else raw_response.get("input_sha256")
+    )
+    input_sha256 = str(input_sha_raw) if input_sha_raw else _canonical_input_sha256(payload, questions)
+
+    latency_raw = (
+        getattr(decision_obj, "latency_ms", 0.0)
+        if decision_obj is not None
+        else raw_response.get("latency_ms", 0.0)
+    )
+    cost_raw = (
+        getattr(decision_obj, "cost_usd_est", 0.0)
+        if decision_obj is not None
+        else raw_response.get("cost_usd_est", 0.0)
+    )
+
+    receipt: dict[str, Any] = {
+        "call_id": call_id,
+        "modality": "text",
+        "input_sha256": input_sha256,
+        "latency_ms": float(latency_raw or 0.0),
+        "cost_usd_est": float(cost_raw or 0.0),
+        "parent_event_id": parent_event_id,
+    }
+    return category, score, cache_hit, receipt
 
 
 def classify_capsule(
@@ -368,32 +463,30 @@ def classify_capsule(
     *,
     live: bool = False,
     jev_fn: Callable[..., Any] | None = None,
+    parent_event_id: str | None = None,
 ) -> dict[str, Any]:
     """Classify and score a single DOM capsule against ``query``."""
     norm = _normalize_capsule(capsule)
     snippet = _make_snippet(norm["text"], query)
     jev_mode = "fallback"
     cache_hit = False
+    jev_receipt: dict[str, Any] | None = None
 
     if live:
         try:
-            category, score, cache_hit = _call_jev_live(
+            category, score, cache_hit, jev_receipt = _call_jev_live(
                 query=query,
                 url=norm["url"],
                 title=norm["title"],
                 snippet=snippet,
                 jev_fn=jev_fn,
+                parent_event_id=parent_event_id,
             )
             jev_mode = "live"
-        except Exception:
-            category, score = _offline_classify(
-                title=norm["title"],
-                text=norm["text"],
-                url=norm["url"],
-                query=query,
-            )
-            jev_mode = "fallback"
-            cache_hit = False
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            raise RuntimeError(f"Live Jev classification failed: {exc}") from exc
     else:
         category, score = _offline_classify(
             title=norm["title"],
@@ -412,6 +505,7 @@ def classify_capsule(
         "capsule_chars": len(snippet),
         "jev_mode": jev_mode,
         "cache_hit": cache_hit,
+        "jev_receipt": jev_receipt,
     }
 
 
@@ -422,23 +516,37 @@ def parse_capsules(
     live: bool = False,
     min_score: float = 0.25,
     jev_fn: Callable[..., Any] | None = None,
+    parent_event_id: str | None = None,
 ) -> dict[str, Any]:
     """Classify, score, filter, and compress a sequence of DOM capsules."""
     total_capsules = len(capsules)
     raw_chars = 0
     capsule_chars = 0
     evidence: list[dict[str, Any]] = []
-    any_live = False
+    jev_receipts: list[dict[str, Any]] = []
+    live_count = 0
+    fallback_count = 0
     any_cache_hit = False
 
     for item in capsules:
-        result = classify_capsule(item, query, live=live, jev_fn=jev_fn)
+        result = classify_capsule(
+            item,
+            query,
+            live=live,
+            jev_fn=jev_fn,
+            parent_event_id=parent_event_id,
+        )
         raw_chars += int(result["raw_chars"])
         if result["jev_mode"] == "live":
-            any_live = True
+            live_count += 1
+        else:
+            fallback_count += 1
         item_cache_hit = bool(result.get("cache_hit", False))
         if item_cache_hit:
             any_cache_hit = True
+        receipt = result.get("jev_receipt")
+        if receipt is not None:
+            jev_receipts.append(receipt)
         if result["category"] == "boilerplate" or result["score"] < min_score:
             continue
         compact = {
@@ -451,9 +559,17 @@ def parse_capsules(
             "capsule_chars": result["capsule_chars"],
             "jev_mode": result["jev_mode"],
             "cache_hit": item_cache_hit,
+            "jev_receipt": receipt,
         }
         capsule_chars += compact["capsule_chars"]
         evidence.append(compact)
+
+    if total_capsules > 0 and live_count == total_capsules:
+        batch_jev_mode = "live"
+    elif live_count > 0 and fallback_count > 0:
+        batch_jev_mode = "partial"
+    else:
+        batch_jev_mode = "fallback"
 
     if raw_chars == 0:
         reduction_pct = 0.0
@@ -463,7 +579,7 @@ def parse_capsules(
     kept_count = len(evidence)
     return {
         "query": query,
-        "jev_mode": "live" if any_live else "fallback",
+        "jev_mode": batch_jev_mode,
         "cache_hit": any_cache_hit,
         "raw_chars": raw_chars,
         "capsule_chars": capsule_chars,
@@ -471,6 +587,8 @@ def parse_capsules(
         "total_capsules": total_capsules,
         "kept_count": kept_count,
         "filtered_count": total_capsules - kept_count,
+        "jev_receipts": jev_receipts,
+        "jev_receipt_count": len(jev_receipts),
         "evidence": evidence,
     }
 
@@ -492,6 +610,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=0.25,
         help="Minimum relevance score to keep a capsule (default: 0.25).",
     )
+    parser.add_argument(
+        "--parent-event-id",
+        default=None,
+        help="Optional parent event identifier propagated into Jev receipts.",
+    )
     args = parser.parse_args(argv)
 
     if args.input == "-":
@@ -506,12 +629,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         raise ValueError("Input JSON must be a list of DOM capsules or a dict with a 'capsules' list.")
 
-    result = parse_capsules(
-        capsules,
-        args.query,
-        live=args.live,
-        min_score=args.min_score,
-    )
+    try:
+        result = parse_capsules(
+            capsules,
+            args.query,
+            live=args.live,
+            min_score=args.min_score,
+            parent_event_id=args.parent_event_id,
+        )
+    except Exception as exc:
+        if args.live:
+            err_payload = {
+                "status": "error",
+                "error": str(exc),
+                "jev_mode": "error",
+            }
+            sys.stdout.write(json.dumps(err_payload, indent=2) + "\n")
+            return 2
+        raise
     sys.stdout.write(json.dumps(result, indent=2) + "\n")
     return 0
 

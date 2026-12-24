@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 from pathlib import Path
 import sys
@@ -9,10 +10,24 @@ import sys
 import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
+_DEMO_PATH = _REPO_ROOT / "benchmarks" / "cul" / "north_star_cul_demo.py"
 
-from scripts import north_star_cul_demo
+
+def _load_demo_module():
+    spec = importlib.util.spec_from_file_location("north_star_cul_demo", _DEMO_PATH)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+north_star_cul_demo = _load_demo_module()
+
+
+def test_old_script_removed() -> None:
+    assert not (_REPO_ROOT / "scripts" / "north_star_cul_demo.py").exists()
+    assert _DEMO_PATH.is_file()
 
 
 def test_summary_text_single_line(capsys: pytest.CaptureFixture[str]) -> None:

@@ -11,12 +11,14 @@ use crate::world_state::{
 pub enum UiaPatternKind {
     Invoke,
     Value,
+    Toggle,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UiaPatternAction {
     Invoke { element_id: u64 },
     SetValue { element_id: u64, value: String },
+    Toggle { element_id: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +44,12 @@ pub fn encode_uia_action(surface_id: SurfaceId, action: &UiaPatternAction) -> En
             element_id: *element_id,
             value: Some(value.clone()),
         },
+        UiaPatternAction::Toggle { element_id } => EncodedUiaCommand {
+            pattern: UiaPatternKind::Toggle,
+            surface_id: surface_id.0,
+            element_id: *element_id,
+            value: None,
+        },
     }
 }
 
@@ -51,6 +59,8 @@ pub fn encode_uia_action(surface_id: SurfaceId, action: &UiaPatternAction) -> En
 /// - `"invoke"` or `"uia:invoke"` (requires `element_id`)
 /// - `"invoke:<id>"` or `"uia:invoke:<id>"`
 /// - `"set_value:<value>"` or `"uia:value:<value>"` (requires `element_id`)
+/// - `"toggle"` or `"uia:toggle"` (requires `element_id`)
+/// - `"toggle:<id>"` or `"uia:toggle:<id>"`
 pub fn parse_uia_action_kind(
     kind: &str,
     element_id: Option<ElementId>,
@@ -82,6 +92,22 @@ pub fn parse_uia_action_kind(
             element_id: id,
             value: value.to_string(),
         });
+    }
+    if kind == "toggle" || kind == "uia:toggle" {
+        let id = element_id
+            .map(|e| e.0)
+            .ok_or(PlatformError::PermissionDenied("uia_missing_element_id"))?;
+        return Ok(UiaPatternAction::Toggle { element_id: id });
+    }
+    if let Some(rest) = kind
+        .strip_prefix("uia:toggle:")
+        .or_else(|| kind.strip_prefix("toggle:"))
+    {
+        let id = rest
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| PlatformError::PermissionDenied("invalid_uia_element_id"))?;
+        return Ok(UiaPatternAction::Toggle { element_id: id });
     }
     Err(PlatformError::PermissionDenied("invalid_uia_action"))
 }
@@ -211,7 +237,17 @@ impl ActionChannel for UiaChannelAdapter {
     }
 
     fn is_available(&self) -> bool {
-        self.dry_run || cfg!(all(windows, feature = "windows_live"))
+        if self.dry_run {
+            return true;
+        }
+        #[cfg(all(windows, feature = "windows_live"))]
+        {
+            crate::platform::uia_win::is_com_uia_available()
+        }
+        #[cfg(not(all(windows, feature = "windows_live")))]
+        {
+            false
+        }
     }
 
     fn execute(
@@ -239,10 +275,147 @@ impl ActionChannel for UiaChannelAdapter {
     }
 }
 
-fn dispatch_uia_command(_cmd: &EncodedUiaCommand) -> Result<(), DispatchError> {
-    // Cursor-free live UIA InvokePattern/ValuePattern COM dispatch is gated behind
-    // explicit opt-in; return ChannelUnavailable until the live COM backend is wired.
-    Err(DispatchError::ChannelUnavailable(
-        ActionChannelKind::SemanticUia,
-    ))
+fn dispatch_uia_command(cmd: &EncodedUiaCommand) -> Result<(), DispatchError> {
+    #[cfg(all(windows, feature = "windows_live"))]
+    {
+        let backend = crate::platform::uia_win::WinUiaBackend::new()
+            .map_err(|_| DispatchError::ChannelUnavailable(ActionChannelKind::SemanticUia))?;
+        backend.execute_command(cmd)
+    }
+    #[cfg(not(all(windows, feature = "windows_live")))]
+    {
+        let _ = cmd;
+        Err(DispatchError::ChannelUnavailable(
+            ActionChannelKind::SemanticUia,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world_state::{AtomicKillSwitch, StaticAllowlist};
+
+    fn make_allowlists(surface: SurfaceId, elem: ElementId) -> (Arc<AtomicKillSwitch>, Arc<StaticAllowlist>, Arc<StaticElementAllowlist>) {
+        let ks = Arc::new(AtomicKillSwitch::new());
+        ks.disarm();
+        let mut s_allow = StaticAllowlist::new();
+        s_allow.allow(surface);
+        let mut e_allow = StaticElementAllowlist::new();
+        e_allow.allow(surface, elem);
+        (ks, Arc::new(s_allow), Arc::new(e_allow))
+    }
+
+    #[test]
+    fn live_adapter_honesty_invariant_when_non_live() {
+        let surface = SurfaceId(0x1001);
+        let elem = ElementId(0x2002);
+        let (ks, s_allow, e_allow) = make_allowlists(surface, elem);
+        let _adapter = UiaChannelAdapter::new_live(ks, s_allow, e_allow);
+
+        #[cfg(not(all(windows, feature = "windows_live")))]
+        {
+            assert!(
+                !_adapter.is_available(),
+                "is_available() must return false when dispatch_uia_command is unavailable"
+            );
+            let err = _adapter
+                .dispatch_raw(surface, &UiaPatternAction::Invoke { element_id: elem.0 })
+                .expect_err("non-live dispatch must fail closed");
+            assert_eq!(
+                err,
+                DispatchError::ChannelUnavailable(ActionChannelKind::SemanticUia)
+            );
+        }
+    }
+
+    #[test]
+    fn dry_run_adapter_is_available_and_records_commands() {
+        let surface = SurfaceId(0x1001);
+        let elem = ElementId(0x2002);
+        let (ks, s_allow, e_allow) = make_allowlists(surface, elem);
+        let adapter = UiaChannelAdapter::new_dry_run(ks, s_allow, e_allow);
+
+        assert!(adapter.is_available());
+        adapter
+            .dispatch_raw(surface, &UiaPatternAction::Invoke { element_id: elem.0 })
+            .expect("dry-run invoke should succeed");
+        adapter
+            .dispatch_raw(
+                surface,
+                &UiaPatternAction::SetValue {
+                    element_id: elem.0,
+                    value: "hello".to_string(),
+                },
+            )
+            .expect("dry-run set_value should succeed");
+        adapter
+            .dispatch_raw(surface, &UiaPatternAction::Toggle { element_id: elem.0 })
+            .expect("dry-run toggle should succeed");
+
+        let recorded = adapter.recorded_commands();
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(recorded[0].pattern, UiaPatternKind::Invoke);
+        assert_eq!(recorded[1].pattern, UiaPatternKind::Value);
+        assert_eq!(recorded[1].value.as_deref(), Some("hello"));
+        assert_eq!(recorded[2].pattern, UiaPatternKind::Toggle);
+    }
+
+    #[test]
+    fn parse_uia_action_kind_supports_invoke_set_value_and_toggle() {
+        let elem = Some(ElementId(42));
+
+        assert_eq!(
+            parse_uia_action_kind("invoke", elem).unwrap(),
+            UiaPatternAction::Invoke { element_id: 42 }
+        );
+        assert_eq!(
+            parse_uia_action_kind("uia:invoke", elem).unwrap(),
+            UiaPatternAction::Invoke { element_id: 42 }
+        );
+        assert_eq!(
+            parse_uia_action_kind("invoke:99", None).unwrap(),
+            UiaPatternAction::Invoke { element_id: 99 }
+        );
+        assert_eq!(
+            parse_uia_action_kind("uia:invoke:100", None).unwrap(),
+            UiaPatternAction::Invoke { element_id: 100 }
+        );
+
+        assert_eq!(
+            parse_uia_action_kind("set_value:abc", elem).unwrap(),
+            UiaPatternAction::SetValue {
+                element_id: 42,
+                value: "abc".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_uia_action_kind("uia:value:xyz", elem).unwrap(),
+            UiaPatternAction::SetValue {
+                element_id: 42,
+                value: "xyz".to_string(),
+            }
+        );
+
+        assert_eq!(
+            parse_uia_action_kind("toggle", elem).unwrap(),
+            UiaPatternAction::Toggle { element_id: 42 }
+        );
+        assert_eq!(
+            parse_uia_action_kind("uia:toggle", elem).unwrap(),
+            UiaPatternAction::Toggle { element_id: 42 }
+        );
+        assert_eq!(
+            parse_uia_action_kind("toggle:7", None).unwrap(),
+            UiaPatternAction::Toggle { element_id: 7 }
+        );
+        assert_eq!(
+            parse_uia_action_kind("uia:toggle:8", None).unwrap(),
+            UiaPatternAction::Toggle { element_id: 8 }
+        );
+
+        assert!(parse_uia_action_kind("toggle", None).is_err());
+        assert!(parse_uia_action_kind("toggle:notanid", None).is_err());
+        assert!(parse_uia_action_kind("unknown", elem).is_err());
+    }
 }

@@ -1,6 +1,6 @@
 """Live counterfactual regression harness (#1370, Epic #1093).
 
-Wraps ``scripts/cul_counterfactual_gauntlet.py`` with:
+Wraps ``fractalpus.cul.counterfactual_harness`` with:
 - Graceful HTTP probes for optional Rust capture and shared world-state daemon.
 - Origin allowlist enforcement check and kill-switch check.
 - Deterministic SLA evaluation (false positives, false negatives, latency).
@@ -12,9 +12,8 @@ Pure stdlib, no ``sys.path.insert`` mutations.
 from __future__ import annotations
 
 import argparse
-import importlib.util
+import importlib
 import json
-import sys
 import time
 import urllib.error
 import urllib.parse
@@ -33,17 +32,81 @@ DISALLOWED_SAMPLE_URL = "https://evil.example/blocked"
 
 
 def _load_gauntlet() -> Any:
-    cached = sys.modules.get("cul_counterfactual_gauntlet")
-    if cached is not None:
-        return cached
-    gauntlet_path = Path(__file__).resolve().parent / "cul_counterfactual_gauntlet.py"
-    spec = importlib.util.spec_from_file_location("cul_counterfactual_gauntlet", gauntlet_path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"Unable to load gauntlet module from {gauntlet_path}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["cul_counterfactual_gauntlet"] = module
-    spec.loader.exec_module(module)
-    return module
+    return importlib.import_module("fractalpus.cul.counterfactual_harness")
+
+
+def _make_deterministic_runner(harness: Any, evaluator: Any = None) -> Any:
+    def _run_local(
+        *,
+        variants: Sequence[Any] = (),
+        parallel: bool = True,
+        headless: bool = True,
+    ) -> tuple[list[Any], float]:
+        del parallel, headless
+        started = time.perf_counter()
+        outcomes: list[Any] = []
+        for variant in variants:
+            v_start = time.perf_counter()
+            if evaluator is not None:
+                raw = evaluator(variant)
+                if isinstance(raw, harness.VariantOutcome):
+                    outcomes.append(raw)
+                elif isinstance(raw, dict):
+                    outcomes.append(
+                        harness.VariantOutcome(
+                            id=str(raw["id"]),
+                            expected=str(raw["expected"]),
+                            predicted=str(raw["predicted"]),
+                            passed=bool(raw.get("pass", raw.get("passed", False))),
+                            duration_s=float(raw.get("duration_s", 0.0)),
+                            focus_theft_events=raw.get("focus_theft_events"),
+                            error=raw.get("error"),
+                            defect_count=int(raw.get("defect_count", 0)),
+                            categories=list(raw.get("categories", [])),
+                        )
+                    )
+                else:
+                    raw_duration_s = getattr(raw, "duration_s", None)
+                    if raw_duration_s is None:
+                        raw_duration_s = float(getattr(raw, "duration_ms", 0.0)) / 1000.0
+                    raw_theft = getattr(raw, "focus_theft_events", None)
+                    if raw_theft is None:
+                        raw_theft = getattr(raw, "foreground_interference", None)
+                    outcomes.append(
+                        harness.VariantOutcome(
+                            id=str(getattr(raw, "id", variant.id)),
+                            expected=str(getattr(raw, "expected", variant.expected)),
+                            predicted=str(getattr(raw, "predicted")),
+                            passed=bool(getattr(raw, "passed", getattr(raw, "correct", False))),
+                            duration_s=float(raw_duration_s),
+                            focus_theft_events=raw_theft,
+                            error=getattr(raw, "error", None),
+                            defect_count=int(getattr(raw, "defect_count", 0)),
+                            categories=list(getattr(raw, "categories", [])),
+                        )
+                    )
+                continue
+
+            categories = harness.evaluate_variant_dom_defects(variant.html, [])
+            predicted = "defect" if categories else "pass"
+            elapsed_s = max(time.perf_counter() - v_start, 1e-6)
+            outcomes.append(
+                harness.VariantOutcome(
+                    id=variant.id,
+                    expected=variant.expected,
+                    predicted=predicted,
+                    passed=(predicted == variant.expected),
+                    duration_s=elapsed_s,
+                    focus_theft_events=0,
+                    error=None,
+                    defect_count=len(categories),
+                    categories=categories,
+                )
+            )
+        total_s = max(time.perf_counter() - started, 1e-6)
+        return outcomes, total_s
+
+    return _run_local
 
 
 @dataclass(frozen=True)
@@ -92,6 +155,7 @@ class RegressionReceipt:
     probes: list[dict[str, Any]]
     safety_checks: list[dict[str, Any]]
     gauntlet_receipt: dict[str, Any]
+    aborted: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -149,7 +213,7 @@ def _origin_of(url: str) -> str:
     parts = urllib.parse.urlsplit(url)
     if not parts.scheme or not parts.netloc:
         return ""
-    return f"{parts.scheme}://{parts.netloc}"
+    return f"{parts.scheme.lower()}://{parts.netloc.lower()}"
 
 
 def is_origin_allowed(allowed_origins: Sequence[str], url: str) -> bool:
@@ -276,6 +340,7 @@ def run_regression(
         return RegressionReceipt(
             schema_version=SCHEMA_VERSION,
             ok=False,
+            aborted=True,
             verification_level="unit_verified",
             gauntlet_ok=False,
             false_positives=0,
@@ -294,6 +359,7 @@ def run_regression(
         return RegressionReceipt(
             schema_version=SCHEMA_VERSION,
             ok=False,
+            aborted=True,
             verification_level="unit_verified",
             gauntlet_ok=False,
             false_positives=0,
@@ -311,14 +377,48 @@ def run_regression(
         probe_world_state_daemon(daemon_url),
     ]
 
-    gauntlet = _load_gauntlet()
-    gauntlet_receipt = gauntlet.run_gauntlet(mode=mode, use_browser=use_browser, evaluator=evaluator)
+    harness = _load_gauntlet()
+    if use_browser and evaluator is None:
+        harness_receipt = harness.run_counterfactual_harness(mode=mode)
+    else:
+        local_runner = _make_deterministic_runner(harness, evaluator=evaluator)
+        harness_receipt = harness.run_counterfactual_harness(mode=mode, runner=local_runner)
 
-    false_positives = int(gauntlet_receipt.false_positives)
-    false_negatives = int(gauntlet_receipt.false_negatives)
-    parallel_ms = float(gauntlet_receipt.parallel_ms)
-    gauntlet_ok = bool(gauntlet_receipt.ok)
-    gauntlet_live = getattr(gauntlet_receipt, "verification_level", None) == "live_verified"
+    if isinstance(harness_receipt, dict):
+        gauntlet_dict = dict(harness_receipt)
+    elif hasattr(harness_receipt, "to_dict"):
+        gauntlet_dict = dict(harness_receipt.to_dict())
+    else:
+        gauntlet_dict = {}
+
+    false_positives = int(
+        getattr(harness_receipt, "false_positives", gauntlet_dict.get("false_positives", 0))
+    )
+    false_negatives = int(
+        getattr(harness_receipt, "false_negatives", gauntlet_dict.get("false_negatives", 0))
+    )
+    if hasattr(harness_receipt, "parallel_ms"):
+        parallel_ms = float(getattr(harness_receipt, "parallel_ms"))
+    elif "parallel_ms" in gauntlet_dict:
+        parallel_ms = float(gauntlet_dict["parallel_ms"])
+    else:
+        dur_s = gauntlet_dict.get("parallel_duration_s")
+        if dur_s is None:
+            dur_s = gauntlet_dict.get("sequential_duration_s")
+        parallel_ms = float(dur_s) * 1000.0 if dur_s is not None else 0.0
+
+    gauntlet_ok = bool(getattr(harness_receipt, "ok", gauntlet_dict.get("ok", False)))
+    raw_verification = gauntlet_dict.get("verification_level")
+    if raw_verification is None:
+        raw_verification = getattr(harness_receipt, "verification_level", None)
+    if raw_verification is None:
+        raw_verification = (
+            "live_verified" if (use_browser and evaluator is None and gauntlet_ok) else "fixture_only"
+        )
+        gauntlet_dict["verification_level"] = raw_verification
+
+    gauntlet_live = raw_verification == "live_verified"
+    aborted = bool(getattr(harness_receipt, "aborted", gauntlet_dict.get("aborted", False)))
 
     sla_verdicts = evaluate_sla(false_positives, false_negatives, parallel_ms, active_sla)
     verification_level = (
@@ -326,11 +426,17 @@ def run_regression(
         if all(p.available for p in probes) and use_browser and gauntlet_live
         else "unit_verified"
     )
-    ok = gauntlet_ok and all(sla_verdicts.values()) and all(c.passed for c in safety_checks)
+    ok = (
+        not aborted
+        and gauntlet_ok
+        and all(sla_verdicts.values())
+        and all(c.passed for c in safety_checks)
+    )
 
     return RegressionReceipt(
         schema_version=SCHEMA_VERSION,
         ok=ok,
+        aborted=aborted,
         verification_level=verification_level,
         gauntlet_ok=gauntlet_ok,
         false_positives=false_positives,
@@ -340,24 +446,27 @@ def run_regression(
         sla_verdicts=sla_verdicts,
         probes=[p.to_dict() for p in probes],
         safety_checks=[c.to_dict() for c in safety_checks],
-        gauntlet_receipt=gauntlet_receipt.to_dict(),
+        gauntlet_receipt=gauntlet_dict,
     )
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run live counterfactual regression checks wrapping cul_counterfactual_gauntlet."
+        description=(
+            "Run live counterfactual regression checks wrapping "
+            "fractalpus.cul.counterfactual_harness."
+        )
     )
     parser.add_argument(
         "--mode",
         choices=("parallel", "sequential", "both"),
         default="parallel",
-        help="Execution mode passed to cul_counterfactual_gauntlet.",
+        help="Execution mode passed to fractalpus.cul.counterfactual_harness.",
     )
     parser.add_argument(
         "--use-browser",
         action="store_true",
-        help="Enable live browser evaluation via cul_counterfactual_gauntlet.",
+        help="Enable live browser evaluation via fractalpus.cul.counterfactual_harness.",
     )
     parser.add_argument(
         "--json",
@@ -369,11 +478,6 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Write the JSON receipt to the given path.",
-    )
-    parser.add_argument(
-        "--self-test",
-        action="store_true",
-        help="Run a deterministic self-test pass.",
     )
     parser.add_argument(
         "--max-fp",

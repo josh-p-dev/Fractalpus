@@ -298,18 +298,30 @@ impl TopologyResolver for MockTopologyResolver {
     }
 }
 
+/// Explicit opt-in to Per-Monitor DPI Awareness V2 for the current process.
+#[cfg(all(windows, feature = "windows_live"))]
+pub fn enable_per_monitor_dpi_v2() -> Result<(), PlatformError> {
+    use windows::Win32::UI::HiDpi::{
+        SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+            .map_err(|_| PlatformError::BackendUnavailable("set_dpi_awareness_failed"))
+    }
+}
+
+/// Fail-closed stub when `windows_live` is disabled or not running on Windows.
+#[cfg(not(all(windows, feature = "windows_live")))]
+pub fn enable_per_monitor_dpi_v2() -> Result<(), PlatformError> {
+    Err(PlatformError::BackendUnavailable(
+        "windows_live_feature_disabled",
+    ))
+}
+
 /// Query the live OS display topology using read-only Win32 calls when `win_fixture` or `windows_live` is enabled.
 #[cfg(all(windows, any(feature = "win_fixture", feature = "windows_live")))]
 pub fn query_live_topology() -> Result<Vec<MonitorInfo>, PlatformError> {
     use std::ffi::c_void;
-
-    #[cfg(feature = "windows_live")]
-    unsafe {
-        use windows::Win32::UI::HiDpi::{
-            SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-        };
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -400,8 +412,14 @@ pub fn query_live_topology() -> Result<Vec<MonitorInfo>, PlatformError> {
             #[cfg(not(feature = "windows_live"))]
             let dpi = 96;
 
+            let label = if is_primary {
+                format!("{id} (primary)")
+            } else {
+                id.clone()
+            };
+
             out.push(MonitorInfo {
-                label: id.clone(),
+                label,
                 id,
                 is_internal: false,
                 rect: MonitorRect {

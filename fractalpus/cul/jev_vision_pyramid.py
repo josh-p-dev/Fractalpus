@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import inspect
 import io
 import json
 import math
@@ -25,14 +26,17 @@ import struct
 import sys
 import time
 import zlib
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from fractalpus.cul.errors import BudgetExhaustedError, KillSwitchError
 
 MAX_BODY_BYTES: int = 32 * 1024 * 1024
+DEFAULT_INPUT_USD_PER_MTOK: float = 0.04
+DEFAULT_OUTPUT_USD_PER_MTOK: float = 0.16
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
 
 try:
     from PIL import Image as _PILImage  # type: ignore[import-not-found]
@@ -84,6 +88,12 @@ class VisualPyramidResult:
     estimated_cost_usd: float
     answered_model: str | None
     cache_written: bool
+    vision_receipts: list[dict[str, Any]] = field(default_factory=list)
+    image_digests: list[dict[str, Any]] = field(default_factory=list)
+    call_id: str | None = None
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd_est: float | None = None
 
 
 @dataclass(frozen=True)
@@ -365,6 +375,138 @@ def pad_png_min_size(
 
 
 # ---------------------------------------------------------------------------
+# Perceptual hashing (64-bit dHash) & frame short-circuit
+# ---------------------------------------------------------------------------
+
+
+def _resample_gray_9x8_stdlib(width: int, height: int, rgb: bytes) -> list[list[float]]:
+    """Resample packed RGB bytes to a 9x8 grayscale luma grid using box/area averaging."""
+    target_w, target_h = 9, 8
+    gray = [
+        0.299 * rgb[i] + 0.587 * rgb[i + 1] + 0.114 * rgb[i + 2]
+        for i in range(0, width * height * 3, 3)
+    ]
+    scale_x = width / target_w
+    scale_y = height / target_h
+    grid: list[list[float]] = []
+    for r in range(target_h):
+        y0 = r * scale_y
+        y1 = (r + 1) * scale_y
+        iy0 = int(math.floor(y0))
+        iy1 = min(height, int(math.ceil(y1)))
+        row_vals: list[float] = []
+        for c in range(target_w):
+            x0 = c * scale_x
+            x1 = (c + 1) * scale_x
+            ix0 = int(math.floor(x0))
+            ix1 = min(width, int(math.ceil(x1)))
+            total = 0.0
+            weight_sum = 0.0
+            for sy in range(iy0, iy1):
+                wy = min(y1, sy + 1.0) - max(y0, float(sy))
+                if wy <= 0.0:
+                    continue
+                row_off = sy * width
+                for sx in range(ix0, ix1):
+                    wx = min(x1, sx + 1.0) - max(x0, float(sx))
+                    if wx <= 0.0:
+                        continue
+                    w = wx * wy
+                    total += gray[row_off + sx] * w
+                    weight_sum += w
+            row_vals.append(total / weight_sum if weight_sum > 0.0 else 0.0)
+        grid.append(row_vals)
+    return grid
+
+
+def compute_dhash_64(
+    image: bytes | str | Path,
+    *,
+    force_stdlib: bool = False,
+) -> str:
+    """Compute a 64-bit horizontal gradient difference hash (dHash) as 16-char lowercase hex.
+
+    Converts the PNG to grayscale luma (``0.299*R + 0.587*G + 0.114*B``), resamples to a
+    ``9x8`` grid via box/area averaging (pure stdlib with optional Pillow fast-path), and
+    sets bit ``r*8 + c`` to ``1`` when ``gray[r, c] > gray[r, c+1]`` else ``0``.
+    """
+    if not force_stdlib and _PILImage is not None:
+        data = _read_png_bytes(image)
+        with _PILImage.open(io.BytesIO(data)) as im:
+            gray_im = im.convert("L")
+            resample = getattr(getattr(_PILImage, "Resampling", _PILImage), "BOX", 4)
+            small = gray_im.resize((9, 8), resample=resample)
+            px = list(small.tobytes())
+            grid = [px[r * 9 : (r + 1) * 9] for r in range(8)]
+    else:
+        w, h, rgb = load_png_rgb(image, force_stdlib=True)
+        grid = _resample_gray_9x8_stdlib(w, h, rgb)
+
+    bits = 0
+    for r in range(8):
+        row = grid[r]
+        for c in range(8):
+            if row[c] > row[c + 1]:
+                bits |= 1 << (r * 8 + c)
+    return f"{bits:016x}"
+
+
+def dhash_hamming_distance(hash_a: str, hash_b: str) -> int:
+    """Return the Hamming distance between two 16-char hex 64-bit dHash strings."""
+    for name, value in (("hash_a", hash_a), ("hash_b", hash_b)):
+        if (
+            not isinstance(value, str)
+            or len(value) != 16
+            or not all(ch in _HEX_CHARS for ch in value)
+        ):
+            raise ValueError(f"{name} must be a 16-character hexadecimal string, got {value!r}")
+    return (int(hash_a, 16) ^ int(hash_b, 16)).bit_count()
+
+
+def should_short_circuit_frames(
+    prev_png: bytes | str | Path,
+    curr_png: bytes | str | Path,
+    *,
+    dhash_max_hamming: int = 4,
+    force_stdlib: bool = False,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Decide whether two frames are unchanged (exact SHA-256 or dHash near-match).
+
+    Returns ``(short_circuit, reason, metadata)``.
+    """
+    prev_bytes = _read_png_bytes(prev_png)
+    curr_bytes = _read_png_bytes(curr_png)
+    prev_sha = hashlib.sha256(prev_bytes).hexdigest()
+    curr_sha = hashlib.sha256(curr_bytes).hexdigest()
+    if prev_sha == curr_sha:
+        return (
+            True,
+            "exact_sha256_match",
+            {
+                "prev_sha256": prev_sha,
+                "curr_sha256": curr_sha,
+                "prev_dhash": None,
+                "curr_dhash": None,
+                "dhash_hamming": 0,
+            },
+        )
+
+    prev_dhash = compute_dhash_64(prev_bytes, force_stdlib=force_stdlib)
+    curr_dhash = compute_dhash_64(curr_bytes, force_stdlib=force_stdlib)
+    hamming = dhash_hamming_distance(prev_dhash, curr_dhash)
+    meta: dict[str, Any] = {
+        "prev_sha256": prev_sha,
+        "curr_sha256": curr_sha,
+        "prev_dhash": prev_dhash,
+        "curr_dhash": curr_dhash,
+        "dhash_hamming": hamming,
+    }
+    if hamming <= dhash_max_hamming:
+        return True, "dhash_near_match", meta
+    return False, "frame_changed", meta
+
+
+# ---------------------------------------------------------------------------
 # Geometry, tiling, projection, IoU NMS
 # ---------------------------------------------------------------------------
 
@@ -549,6 +691,66 @@ def _extract_box_dict(value: Any) -> dict[str, Any] | None:
     return None
 
 
+def _estimate_cost_usd(
+    raw_cost: Any,
+    input_tokens: Any,
+    output_tokens: Any,
+    fallback_per_req: float | None,
+) -> float | None:
+    """Resolve request cost honestly without fabricating a hardcoded flat rate."""
+    if (
+        isinstance(raw_cost, (int, float))
+        and not isinstance(raw_cost, bool)
+        and math.isfinite(raw_cost)
+        and raw_cost >= 0.0
+    ):
+        return float(raw_cost)
+
+    in_tok = (
+        input_tokens
+        if isinstance(input_tokens, int) and not isinstance(input_tokens, bool) and input_tokens >= 0
+        else None
+    )
+    out_tok = (
+        output_tokens
+        if isinstance(output_tokens, int) and not isinstance(output_tokens, bool) and output_tokens >= 0
+        else None
+    )
+    if in_tok is not None or out_tok is not None:
+        return (
+            (in_tok or 0) * DEFAULT_INPUT_USD_PER_MTOK
+            + (out_tok or 0) * DEFAULT_OUTPUT_USD_PER_MTOK
+        ) / 1_000_000.0
+
+    if fallback_per_req is not None:
+        return float(fallback_per_req)
+
+    return None
+
+
+def _extract_provenance(raw: Any) -> dict[str, Any]:
+    """Extract JevDecision provenance fields from an object or dict."""
+    keys = (
+        "call_id",
+        "parent_event_id",
+        "input_tokens",
+        "output_tokens",
+        "latency_ms",
+        "cost_usd_est",
+        "state_digest",
+        "judgment_key",
+        "cache_hit",
+        "fallback_reason",
+        "error_code",
+    )
+    is_dict = isinstance(raw, dict)
+    prov: dict[str, Any] = {}
+    for k in keys:
+        val = raw.get(k) if is_dict else getattr(raw, k, None)
+        prov[k] = val
+    return prov
+
+
 def _lazy_default_ask_pack(*args: Any, **kwargs: Any) -> Any:
     from scripts.jev_adapter import ask_pack  # type: ignore[import-not-found]
 
@@ -593,7 +795,7 @@ class JevVisualPyramid:
         confirm_threshold: float = 0.50,
         min_box_confidence: float = 0.40,
         nms_iou_threshold: float = 0.50,
-        cost_per_request_usd: float = 0.005,
+        cost_per_request_usd: float | None = None,
         ask_pack_fn: Callable[..., Any] | None = None,
         kill_switch_fn: Callable[[], bool] | None = None,
         default_budget: VisionSearchBudget | None = None,
@@ -643,8 +845,12 @@ class JevVisualPyramid:
             return f"max_requests({budget.max_requests})"
         if tiles_processed + next_tiles > budget.max_tiles:
             return f"max_tiles({budget.max_tiles})"
-        if estimated_cost_usd + next_requests * self.cost_per_request_usd > budget.max_cost_usd + 1e-12:
-            return f"max_cost_usd({budget.max_cost_usd})"
+        if self.cost_per_request_usd is not None:
+            if estimated_cost_usd + next_requests * self.cost_per_request_usd > budget.max_cost_usd + 1e-12:
+                return f"max_cost_usd({budget.max_cost_usd})"
+        else:
+            if budget.max_cost_usd <= 0.0 or estimated_cost_usd >= budget.max_cost_usd - 1e-12:
+                return f"max_cost_usd({budget.max_cost_usd})"
         return None
 
     def _call_ask_pack(
@@ -654,22 +860,58 @@ class JevVisualPyramid:
         assets: dict[str, dict[str, str]],
         *,
         timeout_s: float | None = None,
+        caller_scope: str = "cul.visual_qa",
+        parent_event_id: str | None = None,
+        conversation_id: str | None = None,
     ) -> dict[str, Any]:
         self._check_kill_switch()
-        call_kwargs: dict[str, Any] = {
-            "model": self.model,
-            "base_url": self.base_url,
-            "assets": assets,
-            "enable_images": True,
-            "max_retries": 0,
-        }
-        if timeout_s is not None:
+
+        params: dict[str, inspect.Parameter] = {}
+        has_var_kw = False
+        try:
+            sig = inspect.signature(self._ask_pack_fn)
+            params = dict(sig.parameters)
+            has_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            has_var_kw = False
+
+        def _accepts(name: str) -> bool:
+            return has_var_kw or name in params
+
+        call_kwargs: dict[str, Any] = {}
+        for name, value in (
+            ("model", self.model),
+            ("base_url", self.base_url),
+            ("assets", assets),
+            ("enable_images", True),
+            ("max_retries", 0),
+        ):
+            if _accepts(name):
+                call_kwargs[name] = value
+        if timeout_s is not None and _accepts("timeout_s"):
             call_kwargs["timeout_s"] = timeout_s
+        if _accepts("caller_scope"):
+            call_kwargs["caller_scope"] = caller_scope
+        if parent_event_id is not None and _accepts("parent_event_id"):
+            call_kwargs["parent_event_id"] = parent_event_id
+        if conversation_id is not None and _accepts("conversation_id"):
+            call_kwargs["conversation_id"] = conversation_id
+
         raw = self._ask_pack_fn(
             state,
             questions,
             **call_kwargs,
         )
+        prov = _extract_provenance(raw)
+        prov["resolved_cost_usd"] = _estimate_cost_usd(
+            prov.get("cost_usd_est"),
+            prov.get("input_tokens"),
+            prov.get("output_tokens"),
+            self.cost_per_request_usd,
+        )
+
         # Unpack JevDecision objects returned by scripts.jev_adapter.ask_pack
         if hasattr(raw, "answer") and hasattr(raw, "status"):
             status = getattr(raw, "status", None)
@@ -681,21 +923,26 @@ class JevVisualPyramid:
                     if answered_model is not None and not out.get("model"):
                         out["model"] = answered_model
                     out["status"] = status
+                    out["_provenance"] = prov
                     return out
                 return {
                     "answers": dict(ans) if isinstance(ans, dict) else {},
                     "model": answered_model,
                     "status": status,
+                    "_provenance": prov,
                 }
             return {
                 "answers": {},
                 "model": answered_model,
                 "status": status,
                 "fallback_reason": getattr(raw, "fallback_reason", None),
+                "_provenance": prov,
             }
         if isinstance(raw, dict):
-            return raw
-        return {"answers": raw}
+            out = dict(raw)
+            out["_provenance"] = prov
+            return out
+        return {"answers": raw, "_provenance": prov}
 
     def _extract_answers_and_model(self, resp: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
         answered_model = resp.get("model") or resp.get("answered_model")
@@ -718,11 +965,20 @@ class JevVisualPyramid:
         estimated_cost_usd: float,
         answered_model: str | None,
         raise_on_budget: bool,
+        vision_receipts: list[dict[str, Any]] | None = None,
+        image_digests: list[dict[str, Any]] | None = None,
+        call_id: str | None = None,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cost_usd_est: float | None = None,
     ) -> VisualPyramidResult:
         full_reason = f"budget_exhausted:{reason}"
         if raise_on_budget:
             raise BudgetExhaustedError(full_reason, details={"reason": reason})
         prune_ratio = (tiles_pruned / tiles_total) if tiles_total > 0 else 0.0
+        resolved_cost_est = (
+            0.0 if requests_made == 0 else cost_usd_est
+        )
         return VisualPyramidResult(
             matches=[],
             abstained=True,
@@ -735,6 +991,12 @@ class JevVisualPyramid:
             estimated_cost_usd=estimated_cost_usd,
             answered_model=answered_model,
             cache_written=False,
+            vision_receipts=list(vision_receipts or ()),
+            image_digests=list(image_digests or ()),
+            call_id=call_id,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cost_usd_est=resolved_cost_est,
         )
 
     def _run_pipeline(
@@ -753,6 +1015,11 @@ class JevVisualPyramid:
         route_pattern: str = "/",
         viewport_hash: str = "",
         element_key: str | None = None,
+        prev_image: bytes | str | Path | None = None,
+        dhash_max_hamming: int = 4,
+        caller_scope: str = "cul.visual_qa",
+        parent_event_id: str | None = None,
+        conversation_id: str | None = None,
     ) -> VisualPyramidResult:
         start_time = time.monotonic()
         active_budget = budget if budget is not None else self.default_budget
@@ -761,6 +1028,41 @@ class JevVisualPyramid:
         self._check_kill_switch()
 
         raw_png = _read_png_bytes(image)
+        if prev_image is not None:
+            skip, skip_reason, skip_meta = should_short_circuit_frames(
+                prev_image,
+                raw_png,
+                dhash_max_hamming=dhash_max_hamming,
+                force_stdlib=force_stdlib,
+            )
+            if skip:
+                return VisualPyramidResult(
+                    matches=[],
+                    abstained=True,
+                    abstain_reason=skip_reason,
+                    tiles_total=0,
+                    tiles_pruned=0,
+                    prune_ratio=1.0,
+                    requests_made=0,
+                    latency_ms=(time.monotonic() - start_time) * 1000.0,
+                    estimated_cost_usd=0.0,
+                    answered_model=None,
+                    cache_written=False,
+                    vision_receipts=[
+                        {
+                            "stage": "short_circuit",
+                            "reason": skip_reason,
+                            "cost_usd_est": 0.0,
+                            **skip_meta,
+                        }
+                    ],
+                    image_digests=[],
+                    call_id=None,
+                    input_tokens=0,
+                    output_tokens=0,
+                    cost_usd_est=0.0,
+                )
+
         width, height, _rgb = load_png_rgb(raw_png, force_stdlib=force_stdlib)
         grid = coarse_grid if coarse_grid is not None else self.coarse_grid
         raw_tiles = generate_overlapping_tiles(width, height, grid=grid, overlap_ratio=self.overlap_ratio)
@@ -789,12 +1091,68 @@ class JevVisualPyramid:
                 estimated_cost_usd=0.0,
                 answered_model=None,
                 cache_written=False,
+                cost_usd_est=0.0,
             )
 
         requests_made = 0
         tiles_processed = 0
         estimated_cost_usd = 0.0
+        has_unknown_cost = False
+        total_input_tokens = 0
+        total_output_tokens = 0
+        latest_call_id: str | None = None
         answered_model: str | None = None
+        vision_receipts: list[dict[str, Any]] = []
+        image_digests: list[dict[str, Any]] = []
+
+        def _record_call(
+            stage: str,
+            resp: dict[str, Any],
+            m_name: str | None,
+            asset_keys: list[str],
+        ) -> None:
+            nonlocal estimated_cost_usd, has_unknown_cost
+            nonlocal total_input_tokens, total_output_tokens, latest_call_id
+            prov = resp.get("_provenance") if isinstance(resp.get("_provenance"), dict) else {}
+            cid = prov.get("call_id")
+            if cid is not None:
+                latest_call_id = str(cid)
+            in_tok = prov.get("input_tokens")
+            if isinstance(in_tok, int) and not isinstance(in_tok, bool) and in_tok >= 0:
+                total_input_tokens += in_tok
+            out_tok = prov.get("output_tokens")
+            if isinstance(out_tok, int) and not isinstance(out_tok, bool) and out_tok >= 0:
+                total_output_tokens += out_tok
+            req_cost = prov.get("resolved_cost_usd")
+            if req_cost is None:
+                has_unknown_cost = True
+            else:
+                estimated_cost_usd += float(req_cost)
+            vision_receipts.append(
+                {
+                    "stage": stage,
+                    "call_id": cid,
+                    "parent_event_id": prov.get("parent_event_id"),
+                    "input_tokens": in_tok,
+                    "output_tokens": out_tok,
+                    "latency_ms": prov.get("latency_ms"),
+                    "cost_usd_est": req_cost,
+                    "state_digest": prov.get("state_digest"),
+                    "judgment_key": prov.get("judgment_key"),
+                    "cache_hit": prov.get("cache_hit"),
+                    "fallback_reason": prov.get("fallback_reason"),
+                    "error_code": prov.get("error_code"),
+                    "answered_model": m_name,
+                    "asset_keys": asset_keys,
+                }
+            )
+
+        def _final_cost_usd_est() -> float | None:
+            if requests_made == 0:
+                return 0.0
+            if has_unknown_cost:
+                return None
+            return estimated_cost_usd
 
         # Crop active tiles once so Stage 1 and Stage 2 share PNG bytes.
         # Optionally pad right/bottom edges to satisfy live API min dimensions.
@@ -847,13 +1205,31 @@ class JevVisualPyramid:
                     estimated_cost_usd=estimated_cost_usd,
                     answered_model=answered_model,
                     raise_on_budget=should_raise,
+                    vision_receipts=vision_receipts,
+                    image_digests=image_digests,
+                    call_id=latest_call_id,
+                    input_tokens=total_input_tokens,
+                    output_tokens=total_output_tokens,
+                    cost_usd_est=_final_cost_usd_est(),
                 )
 
             assets: dict[str, dict[str, str]] = {}
             questions: list[dict[str, Any]] = []
             for t in chunk:
                 asset_key = f"tile_{t.tile_id}"
-                assets[asset_key] = _encode_asset(tile_crops[t.tile_id][0])
+                png_bytes, pw, ph = tile_crops[t.tile_id]
+                assets[asset_key] = _encode_asset(png_bytes)
+                image_digests.append(
+                    {
+                        "path_or_label": asset_key,
+                        "sha256": hashlib.sha256(png_bytes).hexdigest(),
+                        "width_px": pw,
+                        "height_px": ph,
+                        "bytes": len(png_bytes),
+                        "padded_from_px": [t.w, t.h] if (pw != t.w or ph != t.h) else None,
+                        "tile_bbox_px": [t.x, t.y, t.w, t.h],
+                    }
+                )
                 if mode == "defect":
                     q_text = f"Does image {asset_key} contain a visual defect matching: {query}?"
                 else:
@@ -871,14 +1247,22 @@ class JevVisualPyramid:
                 "images": list(assets.keys()),
             }
             remaining_s = max(0.001, active_budget.max_seconds - (time.monotonic() - start_time))
-            resp = self._call_ask_pack(state, questions, assets, timeout_s=remaining_s)
+            resp = self._call_ask_pack(
+                state,
+                questions,
+                assets,
+                timeout_s=remaining_s,
+                caller_scope=caller_scope,
+                parent_event_id=parent_event_id,
+                conversation_id=conversation_id,
+            )
             requests_made += 1
             tiles_processed += len(chunk)
-            estimated_cost_usd += self.cost_per_request_usd
             self._check_kill_switch()
             answers, m_name = self._extract_answers_and_model(resp)
             if m_name is not None:
                 answered_model = m_name
+            _record_call("coarse", resp, m_name, list(assets.keys()))
 
             for t in chunk:
                 q_key = f"coarse_{t.tile_id}"
@@ -902,6 +1286,12 @@ class JevVisualPyramid:
                 estimated_cost_usd=estimated_cost_usd,
                 answered_model=answered_model,
                 cache_written=False,
+                vision_receipts=vision_receipts,
+                image_digests=image_digests,
+                call_id=latest_call_id,
+                input_tokens=total_input_tokens,
+                output_tokens=total_output_tokens,
+                cost_usd_est=_final_cost_usd_est(),
             )
 
         # Stage 2: Targeted high-res zoom + box localization + companion noul
@@ -932,11 +1322,28 @@ class JevVisualPyramid:
                     estimated_cost_usd=estimated_cost_usd,
                     answered_model=answered_model,
                     raise_on_budget=should_raise,
+                    vision_receipts=vision_receipts,
+                    image_digests=image_digests,
+                    call_id=latest_call_id,
+                    input_tokens=total_input_tokens,
+                    output_tokens=total_output_tokens,
+                    cost_usd_est=_final_cost_usd_est(),
                 )
 
             asset_key = f"zoom_{t.tile_id}"
             crop_bytes, padded_w, padded_h = tile_crops[t.tile_id]
             zoom_assets = {asset_key: _encode_asset(crop_bytes)}
+            image_digests.append(
+                {
+                    "path_or_label": asset_key,
+                    "sha256": hashlib.sha256(crop_bytes).hexdigest(),
+                    "width_px": padded_w,
+                    "height_px": padded_h,
+                    "bytes": len(crop_bytes),
+                    "padded_from_px": [t.w, t.h] if (padded_w != t.w or padded_h != t.h) else None,
+                    "tile_bbox_px": [t.x, t.y, t.w, t.h],
+                }
+            )
             box_key = f"box_{t.tile_id}"
             noul_key = f"confirm_{t.tile_id}"
             questions = [
@@ -965,11 +1372,22 @@ class JevVisualPyramid:
             }
 
             remaining_s = max(0.001, active_budget.max_seconds - (time.monotonic() - start_time))
-            resp = self._call_ask_pack(state, questions, zoom_assets, timeout_s=remaining_s)
+            resp = self._call_ask_pack(
+                state,
+                questions,
+                zoom_assets,
+                timeout_s=remaining_s,
+                caller_scope=caller_scope,
+                parent_event_id=parent_event_id,
+                conversation_id=conversation_id,
+            )
             requests_made += 1
             tiles_processed += 1
-            estimated_cost_usd += self.cost_per_request_usd
             self._check_kill_switch()
+            answers, m_name = self._extract_answers_and_model(resp)
+            if m_name is not None:
+                answered_model = m_name
+            _record_call("zoom", resp, m_name, [asset_key])
             if time.monotonic() - start_time > active_budget.max_seconds:
                 return self._budget_fail_result(
                     f"max_seconds({active_budget.max_seconds})",
@@ -980,10 +1398,13 @@ class JevVisualPyramid:
                     estimated_cost_usd=estimated_cost_usd,
                     answered_model=answered_model,
                     raise_on_budget=should_raise,
+                    vision_receipts=vision_receipts,
+                    image_digests=image_digests,
+                    call_id=latest_call_id,
+                    input_tokens=total_input_tokens,
+                    output_tokens=total_output_tokens,
+                    cost_usd_est=_final_cost_usd_est(),
                 )
-            answers, m_name = self._extract_answers_and_model(resp)
-            if m_name is not None:
-                answered_model = m_name
 
             confirm_noul = _extract_noul(answers.get(noul_key))
             if confirm_noul is None or confirm_noul < self.confirm_threshold:
@@ -1068,6 +1489,12 @@ class JevVisualPyramid:
                 estimated_cost_usd=estimated_cost_usd,
                 answered_model=answered_model,
                 raise_on_budget=should_raise,
+                vision_receipts=vision_receipts,
+                image_digests=image_digests,
+                call_id=latest_call_id,
+                input_tokens=total_input_tokens,
+                output_tokens=total_output_tokens,
+                cost_usd_est=_final_cost_usd_est(),
             )
 
         final_matches = nms_matches(raw_matches, iou_threshold=self.nms_iou_threshold)
@@ -1122,6 +1549,12 @@ class JevVisualPyramid:
             estimated_cost_usd=estimated_cost_usd,
             answered_model=answered_model,
             cache_written=cache_written,
+            vision_receipts=vision_receipts,
+            image_digests=image_digests,
+            call_id=latest_call_id,
+            input_tokens=total_input_tokens,
+            output_tokens=total_output_tokens,
+            cost_usd_est=_final_cost_usd_est(),
         )
 
     def find_target(
@@ -1139,6 +1572,11 @@ class JevVisualPyramid:
         coarse_grid: tuple[int, int] | None = None,
         force_stdlib: bool = False,
         raise_on_budget: bool | None = None,
+        prev_image: bytes | str | Path | None = None,
+        dhash_max_hamming: int = 4,
+        caller_scope: str = "cul.visual_qa",
+        parent_event_id: str | None = None,
+        conversation_id: str | None = None,
     ) -> VisualPyramidResult:
         """Locate ``query`` inside ``image_path`` using the 3-stage visual pyramid."""
         return self._run_pipeline(
@@ -1155,6 +1593,11 @@ class JevVisualPyramid:
             route_pattern=route_pattern,
             viewport_hash=viewport_hash,
             element_key=element_key,
+            prev_image=prev_image,
+            dhash_max_hamming=dhash_max_hamming,
+            caller_scope=caller_scope,
+            parent_event_id=parent_event_id,
+            conversation_id=conversation_id,
         )
 
     def inspect_visual_defects(
@@ -1167,6 +1610,11 @@ class JevVisualPyramid:
         coarse_grid: tuple[int, int] | None = None,
         force_stdlib: bool = False,
         raise_on_budget: bool | None = None,
+        prev_image: bytes | str | Path | None = None,
+        dhash_max_hamming: int = 4,
+        caller_scope: str = "cul.visual_qa",
+        parent_event_id: str | None = None,
+        conversation_id: str | None = None,
     ) -> VisualPyramidResult:
         """Inspect ``image_path`` for visual defects described by ``rubric``."""
         return self._run_pipeline(
@@ -1178,6 +1626,11 @@ class JevVisualPyramid:
             coarse_grid=coarse_grid,
             force_stdlib=force_stdlib,
             raise_on_budget=raise_on_budget,
+            prev_image=prev_image,
+            dhash_max_hamming=dhash_max_hamming,
+            caller_scope=caller_scope,
+            parent_event_id=parent_event_id,
+            conversation_id=conversation_id,
         )
 
     def escalate_changed_rois(
@@ -1191,6 +1644,9 @@ class JevVisualPyramid:
         confidence_threshold: float = 0.85,
         local_confidence: float = 1.0,
         force_stdlib: bool = False,
+        caller_scope: str = "cul.visual_qa",
+        parent_event_id: str | None = None,
+        conversation_id: str | None = None,
     ) -> dict[str, Any]:
         """Selectively escalate ONLY mutated ROI tiles to Tier-3 VLM when budget-gated.
 
@@ -1240,6 +1696,9 @@ class JevVisualPyramid:
             budget=budget,
             force_stdlib=force_stdlib,
             raise_on_budget=False,
+            caller_scope=caller_scope,
+            parent_event_id=parent_event_id,
+            conversation_id=conversation_id,
         )
 
         findings = [
@@ -1413,11 +1872,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 __all__ = [
     "MAX_BODY_BYTES",
+    "DEFAULT_INPUT_USD_PER_MTOK",
+    "DEFAULT_OUTPUT_USD_PER_MTOK",
     "VisionSearchBudget",
     "VisualMatch",
     "VisualPyramidResult",
     "JevVisualPyramid",
     "make_jev_vision_handler",
+    "compute_dhash_64",
+    "dhash_hamming_distance",
+    "should_short_circuit_frames",
     "compute_iou",
     "nms_matches",
     "load_png_rgb",

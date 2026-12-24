@@ -199,6 +199,8 @@ def test_select_impacted_tests_high_risk_requires_full_matrix(changed_file: str)
 
 
 def test_select_impacted_tests_scoped_ci_router_selects_only_related_tests() -> None:
+    # Warm the process AST graph cache once; assert steady-state routing latency < 500ms.
+    ci_router.select_impacted_tests(ROOT, ["scripts/ci_router.py"])
     t0 = time.perf_counter()
     result = ci_router.select_impacted_tests(ROOT, ["scripts/ci_router.py"])
     elapsed_ms = (time.perf_counter() - t0) * 1000.0

@@ -1757,14 +1757,15 @@ def _run_stage_cul_pool(ops_dir: Path, live_mode: bool) -> EngineStageReceipt:
         kill_switch_path = Path(ks_tmp) / "kill_switch_sentinel"
         pool = CulSessionPool(
             drivers=[
-                HeadlessBrowserCdpDriver(max_concurrency=4),
-                VirtualDisplayContainerDriver(max_concurrency=4),
-                LocalDesktopExclusiveDriver(max_concurrency=1),
+                HeadlessBrowserCdpDriver(max_concurrency=4, allow_simulated=True),
+                VirtualDisplayContainerDriver(max_concurrency=4, allow_simulated=True),
+                LocalDesktopExclusiveDriver(max_concurrency=1, allow_simulated=True),
             ],
             kill_switch_path=kill_switch_path,
             telemetry_path=telemetry_path,
             default_ttl_sec=15.0,
             host_desktop_lock_path=lock_path,
+            allow_simulated=True,
         )
         try:
             lease_cdp = pool.acquire("agent_cdp_1", preferred_backend=BACKEND_HEADLESS_BROWSER_CDP)

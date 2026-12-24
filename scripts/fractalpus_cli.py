@@ -5205,12 +5205,6 @@ def cmd_vitals(args: argparse.Namespace) -> int:
     return _dispatch_vitals(list(getattr(args, "vitals_args", []) or []))
 
 
-def cmd_cul_cockpit_qa(args: argparse.Namespace) -> int:
-    from fractalpus.cul.live_cockpit_qa import main as cockpit_qa_main
-
-    return int(cockpit_qa_main(list(getattr(args, "cockpit_qa_args", []) or [])))
-
-
 def cmd_shadow_rsi(args: argparse.Namespace) -> int:
     shadow_rsi_main = _import_fractalpus_module("shadow_rsi_daemon").main
 
@@ -8234,14 +8228,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_cul_ab_diff.set_defaults(func=cmd_cul_ab_diff)
 
-    p_cul_cockpit_qa = cul_sub.add_parser(
-        "cockpit-qa",
-        add_help=False,
-        help="Run live loopback Cockpit QA and mint/verify Wave 17/18 federated tablets.",
-    )
-    p_cul_cockpit_qa.add_argument("cockpit_qa_args", nargs=argparse.REMAINDER)
-    p_cul_cockpit_qa.set_defaults(func=cmd_cul_cockpit_qa)
-
     p_cul_verify_cockpit = cul_sub.add_parser(
         "verify-cockpit",
         help="Run the 6-step CUL+CDP vertical slice against a live Cockpit server.",
@@ -8781,8 +8767,6 @@ def main(argv: list[str] | None = None) -> int:
         raw_argv[0] = "init"
     if raw_argv and raw_argv[0] in _PASSTHROUGH_DISPATCH:
         return _PASSTHROUGH_DISPATCH[raw_argv[0]](raw_argv[1:])
-    if len(raw_argv) >= 2 and raw_argv[0] == "cul" and raw_argv[1] == "cockpit-qa":
-        return cmd_cul_cockpit_qa(argparse.Namespace(cockpit_qa_args=raw_argv[2:]))
     if len(raw_argv) >= 2 and raw_argv[0] == "script" and not raw_argv[1].startswith("-"):
         return cmd_script(argparse.Namespace(script_command=raw_argv[1], script_args=raw_argv[2:]))
     parser = build_parser()

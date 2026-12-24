@@ -3,14 +3,26 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
+import sys
+import types
+from pathlib import Path
 from typing import Any
 
 import pytest
 
+from fractalpus.cul import cdp_channel
 from fractalpus.cul.cdp_channel import (
+    MAX_WS_FRAME_BYTES,
     CDPChannelManager,
     CDPCommand,
     TargetAllowlist,
+    WebSocketCDPTransport,
+    _register_browser_pid,
+    _unregister_browser_pid,
+    capture_rendered_page_cdp,
+    probe_rendered_browser,
 )
 from fractalpus.cul.errors import (
     BlockedOriginError,
@@ -164,3 +176,215 @@ def test_cdp_error_wrapped_in_bridge_error() -> None:
 
     with pytest.raises(BridgeError, match="mock cdp error"):
         asyncio.run(mgr.send_command("s-1", "Runtime.evaluate", {"expression": "bad"}))
+
+
+class _FakeWebSocket:
+    """Controllable async fake WebSocket for testing WebSocketCDPTransport."""
+
+    def __init__(self) -> None:
+        self.sent: list[dict[str, Any]] = []
+        self.inbox: asyncio.Queue[str | BaseException] = asyncio.Queue()
+        self.closed = False
+
+    async def send(self, raw: str) -> None:
+        self.sent.append(json.loads(raw))
+
+    async def recv(self) -> str:
+        item = await self.inbox.get()
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+def _install_fake_websockets(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_ws: _FakeWebSocket,
+    recorded_kwargs: dict[str, Any],
+) -> None:
+    async def _fake_connect(url: str, **kwargs: Any) -> _FakeWebSocket:
+        recorded_kwargs["url"] = url
+        recorded_kwargs.update(kwargs)
+        return fake_ws
+
+    ws_mod = types.ModuleType("websockets")
+    ws_asyncio_mod = types.ModuleType("websockets.asyncio")
+    ws_client_mod = types.ModuleType("websockets.asyncio.client")
+    ws_client_mod.connect = _fake_connect  # type: ignore[attr-defined]
+    ws_mod.connect = _fake_connect  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "websockets", ws_mod)
+    monkeypatch.setitem(sys.modules, "websockets.asyncio", ws_asyncio_mod)
+    monkeypatch.setitem(sys.modules, "websockets.asyncio.client", ws_client_mod)
+
+
+def test_ws_transport_pipelined_out_of_order_and_events(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_ws = _FakeWebSocket()
+    connect_kwargs: dict[str, Any] = {}
+    _install_fake_websockets(monkeypatch, fake_ws, connect_kwargs)
+    events: list[dict[str, Any]] = []
+
+    async def _run() -> None:
+        async with WebSocketCDPTransport(
+            "ws://127.0.0.1:9222/devtools/browser/test",
+            command_timeout=2.0,
+            event_handler=events.append,
+        ) as transport:
+            assert connect_kwargs["max_size"] == 16 * 1024 * 1024
+            assert connect_kwargs["max_size"] == MAX_WS_FRAME_BYTES
+
+            task1 = asyncio.create_task(transport.send({"id": 1, "method": "Slow.cmd"}))
+            task2 = asyncio.create_task(transport.send({"id": 2, "method": "Fast.cmd"}))
+
+            while len(fake_ws.sent) < 2:
+                await asyncio.sleep(0.005)
+
+            # Deliver unsolicited event and out-of-order responses (2 before 1).
+            await fake_ws.inbox.put(json.dumps({"method": "Page.loadEventFired", "params": {"timestamp": 1.0}}))
+            await fake_ws.inbox.put(json.dumps({"id": 2, "result": {"order": "second-sent-first-recv"}}))
+            await fake_ws.inbox.put(json.dumps({"id": 1, "result": {"order": "first-sent-second-recv"}}))
+
+            res2 = await task2
+            res1 = await task1
+            assert res2["result"]["order"] == "second-sent-first-recv"
+            assert res1["result"]["order"] == "first-sent-second-recv"
+            assert events == [{"method": "Page.loadEventFired", "params": {"timestamp": 1.0}}]
+            assert transport._pending == {}
+
+    asyncio.run(_run())
+
+
+def test_ws_transport_timeout_and_close_clean_pending(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_ws = _FakeWebSocket()
+    connect_kwargs: dict[str, Any] = {}
+    _install_fake_websockets(monkeypatch, fake_ws, connect_kwargs)
+
+    async def _run() -> None:
+        transport = WebSocketCDPTransport(
+            "ws://127.0.0.1:9222/devtools/browser/test",
+            command_timeout=0.05,
+        )
+        await transport.connect()
+
+        with pytest.raises(asyncio.TimeoutError):
+            await transport.send({"id": 10, "method": "Never.replies"})
+        assert 10 not in transport._pending
+
+        pending_task = asyncio.create_task(transport.send({"id": 11, "method": "Still.pending"}))
+        while not fake_ws.sent or fake_ws.sent[-1]["id"] != 11:
+            await asyncio.sleep(0.005)
+
+        await transport.close()
+        with pytest.raises(BridgeError, match="closed"):
+            await pending_task
+        assert transport._pending == {}
+        assert fake_ws.closed is True
+
+    asyncio.run(_run())
+
+
+def test_ws_transport_oversized_frame_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _PayloadTooBig(Exception):
+        pass
+
+    fake_ws = _FakeWebSocket()
+    connect_kwargs: dict[str, Any] = {}
+    _install_fake_websockets(monkeypatch, fake_ws, connect_kwargs)
+
+    async def _run() -> None:
+        transport = WebSocketCDPTransport(
+            "ws://127.0.0.1:9222/devtools/browser/test",
+            command_timeout=1.0,
+        )
+        await transport.connect()
+        assert connect_kwargs["max_size"] == 16 * 1024 * 1024
+
+        task = asyncio.create_task(transport.send({"id": 42, "method": "Page.captureScreenshot"}))
+        while not fake_ws.sent:
+            await asyncio.sleep(0.005)
+
+        await fake_ws.inbox.put(_PayloadTooBig("message too big: exceeds limit"))
+        with pytest.raises(BridgeError, match="MAX_WS_FRAME_BYTES"):
+            await task
+        assert transport._pending == {}
+        await transport.close()
+
+    asyncio.run(_run())
+
+
+def test_close_tab_and_unregister_tab_send_close_target_and_log_errors(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class _CloseTargetMockTransport:
+        def __init__(self, fail: bool = False) -> None:
+            self.received: list[dict[str, Any]] = []
+            self.fail = fail
+
+        async def send(self, payload: dict[str, Any]) -> dict[str, Any]:
+            self.received.append(payload)
+            if self.fail:
+                raise RuntimeError("socket gone")
+            return {"id": payload["id"], "result": {"success": True}}
+
+    async def _run() -> None:
+        ok_transport = _CloseTargetMockTransport(fail=False)
+        mgr = CDPChannelManager(ok_transport, TargetAllowlist(allow_all_origins=True))
+        mgr.register_tab("t-1", "s-1", "http://127.0.0.1:8000")
+        mgr.register_tab("t-2", "s-2", "http://127.0.0.1:8000")
+
+        removed1 = await mgr.close_tab("s-1", timeout=2.0)
+        assert removed1 is not None and removed1.target_id == "t-1"
+        assert ok_transport.received[0]["method"] == "Target.closeTarget"
+        assert ok_transport.received[0]["params"] == {"targetId": "t-1"}
+
+        removed2 = mgr.unregister_tab("s-2")
+        assert removed2 is not None and removed2.target_id == "t-2"
+        if mgr._close_tasks:
+            await asyncio.gather(*list(mgr._close_tasks))
+        assert ok_transport.received[1]["method"] == "Target.closeTarget"
+        assert ok_transport.received[1]["params"] == {"targetId": "t-2"}
+
+        fail_transport = _CloseTargetMockTransport(fail=True)
+        fail_mgr = CDPChannelManager(fail_transport, TargetAllowlist(allow_all_origins=True))
+        fail_mgr.register_tab("t-err", "s-err", "http://127.0.0.1:8000")
+        with caplog.at_level(logging.WARNING):
+            await fail_mgr.close_tab("s-err", timeout=2.0)
+        assert any("t-err" in rec.message and "s-err" in rec.message for rec in caplog.records)
+
+    asyncio.run(_run())
+
+
+def test_pid_registry_atomic_register_and_unregister(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    reg_path = tmp_path / "ops" / "browser_farm_pids.json"
+    monkeypatch.setenv("FRACTALPUS_BROWSER_PID_REGISTRY", str(reg_path))
+
+    _register_browser_pid(999991, executable="fake-chrome")
+    assert reg_path.is_file()
+    data = json.loads(reg_path.read_text(encoding="utf-8"))
+    assert "999991" in data
+    assert data["999991"]["executable"] == "fake-chrome"
+
+    _unregister_browser_pid(999991)
+    data_after = json.loads(reg_path.read_text(encoding="utf-8"))
+    assert "999991" not in data_after
+
+
+def test_rescued_exports_and_loopback_validation() -> None:
+    assert "MAX_WS_FRAME_BYTES" in cdp_channel.__all__
+    assert "probe_rendered_browser" in cdp_channel.__all__
+    assert "capture_rendered_page_cdp" in cdp_channel.__all__
+    assert MAX_WS_FRAME_BYTES == 16 * 1024 * 1024
+
+    available, backend = probe_rendered_browser()
+    assert isinstance(available, bool)
+    assert isinstance(backend, str) and backend
+
+    with pytest.raises(BlockedOriginError):
+        capture_rendered_page_cdp("https://example.com/secret")
+    with pytest.raises(BlockedOriginError):
+        cdp_channel._validate_loopback_http_url("file:///etc/passwd")

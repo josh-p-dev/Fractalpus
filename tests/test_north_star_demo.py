@@ -14,19 +14,39 @@ Covers:
 from __future__ import annotations
 
 import copy
+import importlib.util
 import json
-import sys
 from pathlib import Path
+import sys
 from typing import Any
 
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS_DIR = REPO_ROOT / "scripts"
-if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
+from fractalpus.cul import trace_validator
 
-import north_star_cul_demo as demo  # noqa: E402
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DEMO_PATH = REPO_ROOT / "benchmarks" / "cul" / "north_star_cul_demo.py"
+
+
+def _load_demo_module():
+    spec = importlib.util.spec_from_file_location("north_star_cul_demo_test", DEMO_PATH)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+demo = _load_demo_module()
+
+
+def test_trace_validator_extracted_and_old_script_removed() -> None:
+    assert not (REPO_ROOT / "scripts" / "north_star_cul_demo.py").exists()
+    assert DEMO_PATH.is_file()
+    assert demo.validate_trace_v1 is trace_validator.validate_trace_v1
+    assert demo.serialize_trace_v1 is trace_validator.serialize_trace_v1
+    assert trace_validator.SCHEMA_VERSION == 1
+    assert trace_validator.TRACE_KEYS == demo.TRACE_KEYS
 
 
 def _parse_ndjson_lines(ndjson_text: str) -> list[dict[str, Any]]:

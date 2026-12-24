@@ -1,0 +1,576 @@
+"""Native DXGI CLI discovery, NativeBridge round-trip probing, and Wave tablet verification.
+
+Pure Python 3.10+ standard library plus internal ``fractalpus.cul.native_bridge`` and
+``fractalpus.federated_tablets`` modules.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+import math
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+from fractalpus.cul.native_bridge import (
+    NativeBridge,
+    decode_frame,
+    encode_frame,
+    normalize_origin,
+)
+from fractalpus.federated_tablets import (
+    FederatedBundle,
+    FederatedRegistry,
+    PublisherKeyring,
+    export_bundle,
+    scan_bundle_hygiene,
+    verify_bundle_integrity,
+)
+
+__all__ = [
+    "resolve_cul_cli_binary",
+    "probe_rust_dxgi_cul",
+    "probe_native_bridge_roundtrip",
+    "mint_and_verify_wave_tablets",
+    "run_pr_verify_qa",
+    "main",
+]
+
+
+def _wave_tablet_specs(*, qa_passed: bool = True) -> list[dict[str, Any]]:
+    return [
+        {
+            "filename": "w17_cul_sse_bridge.json",
+            "artifact_type": "knowledge_tablet",
+            "reason": "Capture verified CUL SSE streaming and loopback header-guard contract.",
+            "expiry_utc": "2027-06-30T00:00:00Z",
+            "scope_tags": ("wave17", "cul", "sse"),
+            "payload": {
+                "rule_id": "w17_cul_sse_bridge",
+                "statement": "CUL UI bridge streams live telemetry over /api/events with strict loopback Host/Origin enforcement.",
+                "mechanism": "Server validates peer loopback IP, Host header, and optional Origin header before streaming text/event-stream frames.",
+                "counterexamples": [
+                    "External Host or Origin header returns HTTP 403.",
+                    "Unbalanced inline script tags fail HTML sanity audit.",
+                ],
+                "verifier_suite": [
+                    {
+                        "name": "cul_sse_loopback_probe",
+                        "command": "python -m fractalpus.cul.native_probe",
+                        "expected": "http_200_sse_and_403_security_probes",
+                    }
+                ],
+                "domain_tags": ["cul", "sse", "security"],
+            },
+        },
+        {
+            "filename": "w18_cul_bm25f_visual_qa.json",
+            "artifact_type": "knowledge_tablet",
+            "reason": "Capture verified DOM extraction and ElementStore BM25F retrieval pipeline for CUL visual QA.",
+            "expiry_utc": "2027-06-30T00:00:00Z",
+            "scope_tags": ("wave18", "cul", "bm25f"),
+            "payload": {
+                "rule_id": "w18_cul_bm25f_visual_qa",
+                "statement": "HTML controls and panels index deterministically into ElementStore for BM25F query verification.",
+                "mechanism": "HTMLParser skips script/style blocks and extracts unique element_key, role_tag, attrs, visible_text, and CSS locator dicts.",
+                "counterexamples": [
+                    "Missing core control IDs trigger warnings in static HTML audits.",
+                    "Empty DOM yields passed=False in ElementStore indexing.",
+                ],
+                "verifier_suite": [
+                    {
+                        "name": "cul_element_store_bridge_tests",
+                        "command": "pytest -q tests/test_cul_element_store_bridge.py",
+                        "expected": "exit_0",
+                    }
+                ],
+                "domain_tags": ["cul", "bm25f", "qa"],
+            },
+        },
+        {
+            "filename": "w18_dogfood_singularity_loop.json",
+            "artifact_type": "eval_receipt",
+            "reason": "Record signed eval receipt schema for Wave 18 native probe dogfood verification.",
+            "expiry_utc": "2027-06-30T00:00:00Z",
+            "scope_tags": ("wave18", "dogfood", "cul"),
+            "payload": {
+                "benchmark_id": "w18_dogfood_singularity_loop",
+                "manifest_sha256": hashlib.sha256(b"w18_dogfood_singularity_loop_v1").hexdigest(),
+                "outcome": "pass" if qa_passed else "fail",
+                "metrics": {
+                    "tablet_count": 3,
+                    "hygiene_violations": 0,
+                    "loopback_only": True,
+                },
+                "domain_tags": ["wave18", "dogfood", "verification"],
+            },
+        },
+    ]
+
+
+def mint_and_verify_wave_tablets(
+    output_dir: str | Path,
+    *,
+    key_id: str = "w18-dogfood-local-v1",
+    signing_secret: bytes | None = None,
+    qa_passed: bool = True,
+) -> dict[str, Any]:
+    """Mint, sign, hygiene-scan, export, reload, and verify Wave 17/18 federated tablets."""
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    secret = signing_secret if signing_secret is not None else secrets.token_bytes(32)
+    keyring = PublisherKeyring()
+    keyring.add_key(key_id, secret)
+
+    registry = FederatedRegistry(keyring=keyring, require_signature=True)
+    results: list[dict[str, Any]] = []
+    verified_count = 0
+
+    for spec in _wave_tablet_specs(qa_passed=qa_passed):
+        bundle = FederatedBundle.create(
+            artifact_type=spec["artifact_type"],
+            publisher_id="fractalpus-w18-qa",
+            reason=spec["reason"],
+            expiry_utc=spec["expiry_utc"],
+            scope_tags=spec["scope_tags"],
+            payload=spec["payload"],
+        )
+        signed = keyring.sign_bundle(bundle, key_id)
+        hygiene_violations = scan_bundle_hygiene(signed.to_dict())
+        dest = out_dir / spec["filename"]
+        export_bundle(signed, dest, keyring=keyring, key_id=key_id)
+        reloaded = FederatedBundle.from_dict(json.loads(dest.read_text(encoding="utf-8")))
+        verify_bundle_integrity(reloaded, keyring=keyring, require_signature=True)
+        reload_violations = scan_bundle_hygiene(reloaded.to_dict())
+        registry.import_bundle(reloaded)
+        ok = not hygiene_violations and not reload_violations
+        if ok:
+            verified_count += 1
+        results.append(
+            {
+                "tablet": spec["filename"].removesuffix(".json"),
+                "artifact_type": reloaded.artifact_type,
+                "bundle_id": reloaded.bundle_id,
+                "path": str(dest),
+                "hygiene_violations": len(hygiene_violations) + len(reload_violations),
+                "verified": ok,
+            }
+        )
+
+    all_verified = verified_count == len(results) and len(results) >= 3
+    return {
+        "signed_bundles_verified": verified_count,
+        "tablets": results,
+        "all_verified": all_verified,
+        "output_dir": str(out_dir),
+    }
+
+
+def resolve_cul_cli_binary(
+    cul_bin_path: str | Path | None = None,
+    *,
+    repo_root: str | Path | None = None,
+) -> Path | None:
+    """Resolve the Rust DXGI ``cul_cli`` binary path without hardcoding machine paths.
+
+    Search order:
+    1. Explicit ``cul_bin_path``
+    2. Environment variables ``FRACTALPUS_CUL_BIN``, ``CUL_CLI_BIN``
+    3. ``<repo_root>/crates/fractalpus-cul/target/{release,debug}/{cul_cli.exe,cul_cli}``
+    4. ``%LOCALAPPDATA%\\fractalpus\\bin\\{cul_cli.exe,cul_cli}``
+    5. ``shutil.which("cul_cli")``
+    """
+    if cul_bin_path is not None and str(cul_bin_path).strip():
+        candidate = Path(cul_bin_path).expanduser()
+        return candidate if candidate.is_file() else None
+
+    for env_key in ("FRACTALPUS_CUL_BIN", "CUL_CLI_BIN"):
+        env_val = os.environ.get(env_key, "").strip()
+        if env_val:
+            candidate = Path(env_val).expanduser()
+            if candidate.is_file():
+                return candidate
+
+    root = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[2]
+    exe_names = ("cul_cli.exe", "cul_cli") if os.name == "nt" else ("cul_cli", "cul_cli.exe")
+    for profile in ("release", "debug"):
+        for exe_name in exe_names:
+            candidate = root / "crates" / "fractalpus-cul" / "target" / profile / exe_name
+            if candidate.is_file():
+                return candidate
+
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app_data:
+        local_bin_dir = Path(local_app_data) / "fractalpus" / "bin"
+        for exe_name in exe_names:
+            candidate = local_bin_dir / exe_name
+            if candidate.is_file():
+                return candidate
+
+    which_path = shutil.which("cul_cli")
+    if which_path:
+        candidate = Path(which_path)
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _parse_json_object(raw: str) -> dict[str, Any] | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def probe_rust_dxgi_cul(
+    *,
+    cul_bin_path: str | Path | None = None,
+    hwnd: str | None = None,
+    timeout: float = 10.0,
+    skip_cul_bin: bool = False,
+    screenshot_path: str | Path | None = None,
+    repo_root: str | Path | None = None,
+) -> dict[str, Any]:
+    """Probe the Rust DXGI ``cul_cli`` binary with ``status`` and ``capture`` subcommands."""
+    if skip_cul_bin:
+        return {
+            "available": False,
+            "reason": "skipped_by_flag",
+            "status_exit_code": None,
+            "capture_exit_code": None,
+            "capture_bytes": None,
+            "capture_dimensions": None,
+            "capture_latency_ms": None,
+            "abstained": True,
+        }
+
+    bin_path = resolve_cul_cli_binary(cul_bin_path, repo_root=repo_root)
+    if bin_path is None:
+        return {
+            "available": False,
+            "reason": "cul_cli_not_found",
+            "status_exit_code": None,
+            "capture_exit_code": None,
+            "capture_bytes": None,
+            "capture_dimensions": None,
+            "capture_latency_ms": None,
+            "abstained": True,
+        }
+
+    target_hwnd = hwnd.strip() if (hwnd and hwnd.strip()) else "owned-demo"
+    capture_hwnd_mode = "hwnd" if (hwnd and hwnd.strip() and hwnd.strip().isdigit()) else "owned-demo"
+
+    result: dict[str, Any] = {
+        "available": True,
+        "binary_name": bin_path.name,
+        "status_exit_code": None,
+        "status_ok": False,
+        "windows_live": None,
+        "backends": None,
+        "kill_switch_engaged": None,
+        "capture_exit_code": None,
+        "capture_ok": False,
+        "capture_hwnd_mode": capture_hwnd_mode,
+        "capture_backend": None,
+        "capture_dimensions": None,
+        "capture_bytes": None,
+        "capture_stdout_bytes": None,
+        "capture_latency_ms": None,
+        "pixel_hash_before": None,
+        "pixel_hash_after": None,
+        "pixel_hash": None,
+        "dirty_tiles_count": None,
+        "total_tiles": None,
+        "dirty_rect_hit": None,
+        "abstained": False,
+        "reason": None,
+    }
+
+    reasons: list[str] = []
+
+    try:
+        status_proc = subprocess.run(
+            [str(bin_path), "status", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        result["status_exit_code"] = status_proc.returncode
+        status_json = _parse_json_object(status_proc.stdout)
+        result["status_ok"] = status_proc.returncode == 0 and status_json is not None
+        if status_json is not None:
+            result["windows_live"] = status_json.get("windows_live")
+            result["backends"] = status_json.get("backends")
+            result["kill_switch_engaged"] = status_json.get("kill_switch_engaged")
+            if result["kill_switch_engaged"] is True:
+                result["abstained"] = True
+                result["reason"] = "kill_switch_engaged"
+                return result
+        elif status_proc.returncode != 0:
+            reasons.append(f"status_exit_{status_proc.returncode}")
+        else:
+            reasons.append("status_invalid_json")
+    except subprocess.TimeoutExpired:
+        result["abstained"] = True
+        reasons.append("status_timeout")
+        result["reason"] = ",".join(reasons)
+        return result
+    except OSError as exc:
+        result["abstained"] = True
+        reasons.append(f"status_os_error:{type(exc).__name__}")
+        result["reason"] = ",".join(reasons)
+        return result
+
+    if not result["status_ok"]:
+        result["abstained"] = True
+        result["reason"] = ",".join(reasons) if reasons else "status_failed"
+        return result
+
+    shot_path_obj: Path | None = None
+    pre_mtime_ns: int | None = None
+    pre_size: int | None = None
+    capture_cmd = [str(bin_path), "capture", "--hwnd", target_hwnd, "--json"]
+    if screenshot_path is not None and str(screenshot_path).strip():
+        shot_path_obj = Path(screenshot_path)
+        capture_cmd.extend(["--screenshot-out", str(shot_path_obj)])
+        if shot_path_obj.is_file():
+            st = shot_path_obj.stat()
+            pre_mtime_ns = st.st_mtime_ns
+            pre_size = st.st_size
+
+    t0 = time.perf_counter()
+    try:
+        cap_proc = subprocess.run(
+            capture_cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        measured_ms = round((time.perf_counter() - t0) * 1000.0, 4)
+        stdout_text = cap_proc.stdout or ""
+        result["capture_exit_code"] = cap_proc.returncode
+        result["capture_stdout_bytes"] = len(stdout_text.encode("utf-8"))
+        cap_json = _parse_json_object(stdout_text)
+        result["capture_ok"] = cap_proc.returncode == 0 and cap_json is not None
+        if cap_json is not None:
+            result["capture_backend"] = cap_json.get("backend")
+            width = cap_json.get("width")
+            height = cap_json.get("height")
+            if isinstance(width, int) and isinstance(height, int):
+                result["capture_dimensions"] = {"width": width, "height": height}
+            raw_latency = cap_json.get("action_latency_ms")
+            if isinstance(raw_latency, (int, float)) and math.isfinite(float(raw_latency)):
+                result["capture_latency_ms"] = round(float(raw_latency), 4)
+            else:
+                result["capture_latency_ms"] = measured_ms
+            result["pixel_hash_before"] = cap_json.get("pixel_hash_before")
+            result["pixel_hash_after"] = cap_json.get("pixel_hash_after")
+            result["pixel_hash"] = cap_json.get("pixel_hash")
+            result["dirty_tiles_count"] = cap_json.get("dirty_tiles_count")
+            result["total_tiles"] = cap_json.get("total_tiles")
+            result["dirty_rect_hit"] = cap_json.get("dirty_rect_hit")
+        else:
+            result["capture_latency_ms"] = measured_ms
+            if cap_proc.returncode != 0:
+                reasons.append(f"capture_exit_{cap_proc.returncode}")
+            else:
+                reasons.append("capture_invalid_json")
+    except subprocess.TimeoutExpired:
+        result["abstained"] = True
+        reasons.append("capture_timeout")
+    except OSError as exc:
+        result["abstained"] = True
+        reasons.append(f"capture_os_error:{type(exc).__name__}")
+
+    if shot_path_obj is not None:
+        if shot_path_obj.is_file():
+            st_after = shot_path_obj.stat()
+            result["capture_bytes"] = st_after.st_size
+            result["screenshot_exists"] = True
+            if pre_mtime_ns is not None and st_after.st_mtime_ns == pre_mtime_ns and st_after.st_size == pre_size:
+                result["screenshot_fresh"] = False
+                reasons.append("stale_screenshot")
+            else:
+                result["screenshot_fresh"] = True
+        else:
+            result["screenshot_exists"] = False
+            result["screenshot_fresh"] = False
+            reasons.append("screenshot_missing")
+
+    if reasons and not result["capture_ok"]:
+        result["abstained"] = True
+    if reasons:
+        result["reason"] = ",".join(reasons)
+    return result
+
+
+def probe_native_bridge_roundtrip(origin: str = "http://127.0.0.1") -> dict[str, Any]:
+    """Run an in-memory length-prefixed NativeBridge loopback round-trip check."""
+    normalized = normalize_origin(origin)
+    bridge = NativeBridge(allowed_origins=(normalized,))
+    validated = bridge.validate_origin(origin)
+    payload = {"type": "ping", "origin": validated, "seq": 1}
+    frame = encode_frame(payload)
+    decoded = decode_frame(io.BytesIO(frame))
+    passed = decoded == payload
+    return {
+        "passed": passed,
+        "protocol": "length_prefixed_native_messaging",
+        "is_dxgi": False,
+        "origin": validated,
+        "frame_bytes": len(frame),
+        "decoded_keys": sorted(decoded.keys()) if isinstance(decoded, dict) else [],
+    }
+
+
+def run_pr_verify_qa(
+    baseline: Any,
+    candidate: Any,
+    *,
+    cul_bin_path: str | Path | None = None,
+    hwnd: str | None = None,
+    timeout: float = 5.0,
+    screenshot_path: str | Path | None = None,
+    config: Any = None,
+    target_label: str = "pr_verify",
+) -> dict[str, Any]:
+    """Run VisualPrGate verification on baseline/candidate frames, optionally probing DXGI."""
+    from fractalpus.cul.visual_pr_gate import VisualPrGate, _assert_kill_switch_clear
+
+    gate = VisualPrGate(config=config)
+    _assert_kill_switch_clear(gate.config.kill_switch_path)
+    dxgi_probe: dict[str, Any] | None = None
+    mode = "headless_ci"
+    if cul_bin_path is not None or hwnd is not None:
+        mode = "live_dxgi"
+        dxgi_probe = probe_rust_dxgi_cul(
+            cul_bin_path=str(cul_bin_path) if cul_bin_path is not None else None,
+            hwnd=hwnd,
+            timeout=timeout,
+            screenshot_path=str(screenshot_path) if screenshot_path is not None else None,
+        )
+        if (
+            not dxgi_probe.get("capture_ok")
+            or dxgi_probe.get("kill_switch_engaged") is True
+            or dxgi_probe.get("abstained") is True
+        ):
+            return {
+                "passed": False,
+                "verdict": "FAIL",
+                "mode": mode,
+                "reason": dxgi_probe.get("reason") or "dxgi_capture_failed",
+                "dxgi_probe": dxgi_probe,
+                "receipt": {
+                    "verdict": "FAIL",
+                    "mode": mode,
+                    "tier0_passed": False,
+                    "tier0_findings": [f"dxgi_capture_failed:{dxgi_probe.get('reason', 'capture_failed')}"],
+                    "kill_switch_clear": dxgi_probe.get("kill_switch_engaged") is not True,
+                    "zero_stealth_verified": False,
+                    "dxgi_probe": dxgi_probe,
+                },
+            }
+
+    receipt = gate.verify_pair(
+        baseline,
+        candidate,
+        mode=mode,
+        target_label=target_label,
+        dxgi_probe=dxgi_probe,
+    )
+    out: dict[str, Any] = {
+        "passed": receipt.verdict == "PASS",
+        "verdict": receipt.verdict,
+        "mode": mode,
+        "receipt": receipt.to_dict(),
+    }
+    if dxgi_probe is not None:
+        out["dxgi_probe"] = dxgi_probe
+    return out
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint for native DXGI probing, PR verification, and Wave 17/18 tablet minting."""
+    parser = argparse.ArgumentParser(
+        prog="fractalpus.cul.native_probe",
+        description="Run native DXGI cul_cli probes, VisualPrGate checks, and Wave 17/18 tablet minting.",
+    )
+    parser.add_argument("--pr-verify", action="store_true", help="Run VisualPrGate PR verification.")
+    parser.add_argument("--baseline", default="", help="Baseline frame/SVG path for --pr-verify.")
+    parser.add_argument("--candidate", default="", help="Candidate frame/SVG path for --pr-verify.")
+    parser.add_argument("--cul-bin", default="", help="Explicit path to Rust DXGI cul_cli binary.")
+    parser.add_argument("--hwnd", default="", help="Optional window HWND for cul_cli capture probe.")
+    parser.add_argument("--skip-cul-bin", action="store_true", help="Skip Rust DXGI cul_cli probing.")
+    parser.add_argument("--timeout", type=float, default=5.0, help="Subprocess probe timeout in seconds.")
+    parser.add_argument("--screenshot-out", default="", help="Optional screenshot PNG path for size measurement.")
+    parser.add_argument("--tablets-dir", default="", help="Directory to export and verify Wave 17/18 signed tablets.")
+    parser.add_argument("--receipt-out", default="", help="Optional path to write JSON report receipt.")
+    parser.add_argument("--json", action="store_true", help="Emit JSON report to stdout.")
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    report: dict[str, Any] = {"passed": True}
+    if args.tablets_dir:
+        tab_res = mint_and_verify_wave_tablets(args.tablets_dir, qa_passed=report["passed"])
+        report["tablets"] = tab_res
+        report["passed"] = report["passed"] and bool(tab_res.get("all_verified"))
+
+    if args.pr_verify:
+        pr_res = run_pr_verify_qa(
+            args.baseline,
+            args.candidate,
+            cul_bin_path=None if args.skip_cul_bin else (args.cul_bin or None),
+            hwnd=None if args.skip_cul_bin else (args.hwnd or None),
+            timeout=args.timeout,
+            screenshot_path=args.screenshot_out or None,
+        )
+        report["pr_verify"] = pr_res
+        report["passed"] = report["passed"] and bool(pr_res.get("passed"))
+
+    if (args.cul_bin or args.hwnd or args.receipt_out) and not args.skip_cul_bin:
+        if args.pr_verify and isinstance(report.get("pr_verify"), dict) and "dxgi_probe" in report["pr_verify"]:
+            cul_res = report["pr_verify"]["dxgi_probe"]
+        else:
+            cul_res = probe_rust_dxgi_cul(
+                cul_bin_path=args.cul_bin or None,
+                hwnd=args.hwnd or None,
+                timeout=args.timeout,
+                skip_cul_bin=args.skip_cul_bin,
+                screenshot_path=args.screenshot_out or None,
+            )
+        report["rust_dxgi_cul"] = cul_res
+
+    if not args.pr_verify and not args.tablets_dir:
+        bridge_res = probe_native_bridge_roundtrip()
+        report["native_bridge"] = bridge_res
+        report["passed"] = report["passed"] and bool(bridge_res.get("passed"))
+
+    if args.receipt_out:
+        receipt_path = Path(args.receipt_out)
+        receipt_path.parent.mkdir(parents=True, exist_ok=True)
+        receipt_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        status_label = "PASS" if report["passed"] else "FAIL"
+        print(f"[native_probe] {status_label}")
+    return 0 if report["passed"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

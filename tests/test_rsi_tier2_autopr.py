@@ -139,6 +139,7 @@ def _make_valid_holdout_receipt(
         holdout_pack_path=pack_path,
         evaluated_utc="2026-12-24T12:00:00Z",
         proposal_id=proposal_id,
+        evaluator=lambda _task: candidate_score >= baseline_score,
     )
 
 

@@ -12,7 +12,7 @@ STEP_NAME = "Run ci-local incremental & elegance preflight (advisory)"
 
 
 def _extract_fast_gate_job(text: str) -> str:
-    match = re.search(r"^  fast-gate:\n(.*?)(?=^  [A-Za-z0-9_-]+:|\Z)", text, re.M | re.S)
+    match = re.search(r"^  fast-gate-static:\n(.*?)(?=^  [A-Za-z0-9_-]+:|\Z)", text, re.M | re.S)
     if not match:
         raise AssertionError("fast-gate job not found in .github/workflows/ci.yml")
     return match.group(1)

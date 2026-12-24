@@ -11,7 +11,7 @@ def _extract_fast_gate_job(text: str) -> str:
     lines = text.splitlines()
     start_idx = None
     for idx, line in enumerate(lines):
-        if line == "  fast-gate:":
+        if line == "  fast-gate-static:":
             start_idx = idx
             break
     if start_idx is None:

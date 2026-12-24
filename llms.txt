@@ -1,4 +1,4 @@
-# Fractalpus (`2.14.0`)
+# Fractalpus (`2.15.0`)
 
 > **For Agents Reading This Repo:** Start with [`docs/AGENT-ONBOARDING-INTERVIEW.md`](docs/AGENT-ONBOARDING-INTERVIEW.md) to run the interactive onboarding interview. See also [`docs/CAPABILITIES-AND-ROADMAP.md`](docs/CAPABILITIES-AND-ROADMAP.md), [`docs/JEV-SETUP.md`](docs/JEV-SETUP.md), and [`docs/UPGRADE-AND-MIGRATION.md`](docs/UPGRADE-AND-MIGRATION.md).
 
@@ -9,8 +9,8 @@
 ## Quickstart (Native `fractalpus` CLI)
 
 ```bash
-# Pinned v2.14.0 release wheel (recommended one-liner)
-pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v2.14.0/fractalpus-2.14.0-py3-none-any.whl
+# Pinned v2.15.0 release wheel (recommended one-liner)
+pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v2.15.0/fractalpus-2.15.0-py3-none-any.whl
 # Or track main directly:
 # pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
 fractalpus install --mode copy
@@ -72,7 +72,7 @@ fractalpus upgrade --all-repos
 - `fractalpus profile`: `[--ledger <path>] [--json]` — inspect cognitive trace profiler ledger and spend summaries
 - `fractalpus script`: `record`, `compile`, `run`, `list`, `inspect`, `heal`, `rollback`, `stats` — record, compile, run, list, inspect, heal, rollback, and stat SmartScripts
 - `fractalpus ship`: `[--repo <dir>] [--json] [options]` — end-to-end PR, verification, and release shipping workflow
-- `fractalpus status`: report version `2.14.0`, install mode, repo schema, conflicts (`--repo`, `--json`)
+- `fractalpus status`: report version `2.15.0`, install mode, repo schema, conflicts (`--repo`, `--json`)
 - `fractalpus team`: `join`, `lease`, `renew`, `release`, `status`, `branch` — multi-human co-swarm coordination via GitHub-native TTL leases, monotonic fencing tokens, `.ops/fractalpus.local.json` gitignore firewall, and `swarm/<handle>/<slug>` branches (see `docs/W23E_MULTI_HUMAN_COSWARM.md`)
 - `fractalpus tablets`: `[--registry-dir <dir>] [--json]` — inspect `FederatedRegistry` tablets and bundle hygiene
 - `fractalpus top`: live supervisor and org-bus dashboard backed by `org_bus_supervisor.py`
@@ -117,7 +117,7 @@ Friction is a gift. Hone autonomic reflex. Improve through the work. Channel the
 
 ## Control Plane & Release Evolution (`fractalpus.config.json`)
 
-- **Shipped in `2.14.0`:** Recommended canonical defaults (`l0: gemini-4-neon-high`, `l1: gemini-helium-high`, `l2/l3: gemini-helium-medium`, `l3_subagent/worker/subagent: gemini-helium-low`), unlimited default concurrency (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3: null`), per-tier `shift_budgets.by_level` (`#1456`) with `L0` `300/450` and lower tiers `150/240`, overhauled `README.md` + `docs/AGENT-SETUP.md` welcoming builders & contributors, plus `anti_theater_guard.py --strict`, `worktree_reaper.py --max-remove` + self-removal protection, `tests/test_judge_mutation.py`, CUL anti-theater fixes, and Race #1/#2 router calibration.
+- **Shipped in `2.15.0`:** Recommended canonical defaults (`l0: gemini-4-neon-high`, `l1: gemini-helium-high`, `l2/l3: gemini-helium-medium`, `l3_subagent/worker/subagent: gemini-helium-low`), unlimited default concurrency (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3: null`), per-tier `shift_budgets.by_level` (`#1456`) with `L0` `300/450` and lower tiers `150/240`, overhauled `README.md` + `docs/AGENT-SETUP.md` welcoming builders & contributors, plus `anti_theater_guard.py --strict`, `worktree_reaper.py --max-remove` + self-removal protection, `tests/test_judge_mutation.py`, CUL anti-theater fixes, and Race #1/#2 router calibration.
 - **Shipped in `2.9.0`:** Wave 39 RSI (`#794`/`#791` upload advisory `ci-local-receipt.json` artifact in fast-gate, `#796`/`#792` actionable remediation hints in `org-vitals` JSON/CLI alarm output, `#795`/`#793` deterministic `--baseline-eval` evaluator in `alchemy-grid`).
 - **Shipped in `2.8.0`:** Waves 36 & 37 RSI (`#775`/`#771` dogfood `--run-tests` in advisory fast-gate, `#776`/`#772` `ci-local` `--json` `status` field & base-ref auto-detect, `#777`/`#773` `alchemy_grid` `--receipt`/`--seed`/`--verify-cross-seed`, `#781`/`#778` dogfood `--json` receipt in advisory fast-gate, `#782`/`#779` `alchemy-grid` multi-seed eval isolation suite runner, `#783`/`#780` `ci-local` receipt schema metadata & `--output-json`).
 - **Shipped in `2.7.0`:** Waves 34 & 35 RSI (`#762`/`#758` CI `--baseline origin/main` elegance delta, `#763`/`#760` advisory registry/worktree hygiene check, `#764`/`#759` `PublicWorldView` enforcement in `alchemy-grid`, `#768`/`#765` advisory hygiene check in `fractalpus doctor`, `#769`/`#767` deterministic world-seed reproducibility receipt helper, `#770`/`#766` `ci-local --run-tests` changed unit test runner).

@@ -2006,9 +2006,9 @@ def _build_pre_invocation_pulse(level: str, pulse_msg: str = "") -> str:
     if level == "L0":
         base = "[FRACTAL-TOPOLOGY GUARD] L0 | GREEN | delegate via fractalpus bus launch-one --level L1"
     elif level == "L1":
-        base = "[FRACTAL-TOPOLOGY GUARD] L1 | GREEN | delegate via fractalpus bus launch-one --level L2"
+        base = "[FRACTAL-TOPOLOGY GUARD] L1 | GREEN | >=4 files: launch-one --level L2 | 1-3 files: launch-sniper --sniper-file <f>"
     else:
-        base = "[FRACTAL-TOPOLOGY GUARD] L2 | GREEN | delegate via fractalpus bus launch-one --level L3 (L2->L3 Mode A/B)"
+        base = "[FRACTAL-TOPOLOGY GUARD] L2 | GREEN | >=4 files: launch-one --level L3 | 1-3 files: launch-sniper --sniper-file <f>"
     clean_pulse = " ".join(pulse_msg.splitlines()).strip() if pulse_msg else ""
     return f"{base} | {clean_pulse}" if clean_pulse else base
 
@@ -3252,6 +3252,47 @@ def _deny_with_lease_escalation(
     return _deny_response(reason, harness)
 
 
+_BUS_CHILD_WAIT_SCHEDULE_RE = re.compile(
+    r"(?:done\.json\b|bus\s+child|child\s+shift|org_bus|fractalpus\s+bus|launch-one|launch-sniper|"
+    r"(?:wait(?:ing)?|poll(?:ing)?|check(?:ing)?)\s+(?:for\s+)?(?:l[123]\b|child\b|children\b|shifts?\b|sniper\b|deliverable\.md))",
+    re.IGNORECASE,
+)
+
+_BUS_CHILD_WAIT_SCHEDULE_BLOCK_REASON = (
+    "Do not use blind schedule() timers to wait for bus children — use "
+    "fractalpus bus watch --parent-cid <cid> --shifts-dir <dir> --wake-mode any "
+    "(WaitMsBeforeAsync=500), which wakes in ~2s."
+)
+
+
+def _is_bus_child_wait_schedule(
+    tool_name: str | None,
+    args: dict[str, Any],
+    payload: dict[str, Any],
+) -> bool:
+    """Return True if `schedule` with DurationSeconds is used to wait on a bus child/DONE.json."""
+    if str(tool_name or "").strip().lower() != "schedule":
+        return False
+    dur = args.get("DurationSeconds")
+    if dur is None:
+        dur = args.get("duration_seconds")
+    if dur is None:
+        return False
+    parts: list[str] = []
+    for key in ("Prompt", "prompt"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            parts.append(val)
+    for key in ("prompt", "context"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            parts.append(val)
+    text = " ".join(parts)
+    if not text:
+        return False
+    return bool(_BUS_CHILD_WAIT_SCHEDULE_RE.search(text))
+
+
 def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
     """Route `PreToolUse` and `PreInvocation` hook payloads."""
     ws_root = _resolve_workspace_root(payload)
@@ -3269,6 +3310,8 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
     l2_mode = str(topo.get("l2_enforce_mode", "nudge")).lower()
 
     if tool_name is not None:
+        if level in ("L1", "L2") and _is_bus_child_wait_schedule(tool_name, args, payload):
+            return _deny_response(_BUS_CHILD_WAIT_SCHEDULE_BLOCK_REASON, harness)
         active_leases, lease_error = _find_active_ops_leases(ws_root)
         caller_cid = str(
             payload.get("conversationId")
@@ -3982,10 +4025,13 @@ def _run_self_test() -> int:
         (ops_dir / "fractalpus.json").unlink()
 
         # 9. PreInvocation 1-line pulse (invocationNum=0) & full reminder on postCompaction; invocationNum=1 or L3/worker -> {}
-        for lvl, target_lvl in (("L0", "L1"), ("L1", "L2")):
+        for lvl, expected_pulse in (
+            ("L0", "[FRACTAL-TOPOLOGY GUARD] L0 | GREEN | delegate via fractalpus bus launch-one --level L1"),
+            ("L1", "[FRACTAL-TOPOLOGY GUARD] L1 | GREEN | >=4 files: launch-one --level L2 | 1-3 files: launch-sniper --sniper-file <f>"),
+        ):
             r9 = handle_payload({"cwd": cwd, "level": lvl, "invocationNum": 0})
             msg9 = r9["injectSteps"][0]["systemMessage"]["systemMessage"]
-            assert msg9 == f"[FRACTAL-TOPOLOGY GUARD] {lvl} | GREEN | delegate via fractalpus bus launch-one --level {target_lvl}", msg9
+            assert msg9 == expected_pulse, msg9
             assert "\n" not in msg9, msg9
             assert handle_payload({"cwd": cwd, "level": lvl, "invocationNum": 1}) == {}
             r9_pc = handle_payload({"cwd": cwd, "level": lvl, "invocationNum": 1, "postCompaction": True})
@@ -3999,7 +4045,7 @@ def _run_self_test() -> int:
             "invocationNum": 0,
         })
         msg9_l2 = r9_l2["injectSteps"][0]["systemMessage"]["systemMessage"]
-        assert msg9_l2 == "[FRACTAL-TOPOLOGY GUARD] L2 | GREEN | delegate via fractalpus bus launch-one --level L3 (L2->L3 Mode A/B)", msg9_l2
+        assert msg9_l2 == "[FRACTAL-TOPOLOGY GUARD] L2 | GREEN | >=4 files: launch-one --level L3 | 1-3 files: launch-sniper --sniper-file <f>", msg9_l2
         assert "\n" not in msg9_l2, msg9_l2
         r9_l2_pc = handle_payload({
             "cwd": cwd,

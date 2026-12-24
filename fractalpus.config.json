@@ -133,13 +133,7 @@
     "l2_enforce_mode": "strict",
     "adaptive_depth": false,
     "sprint_max_files": 3,
-    "readonly_exempt_roles": ["researcher", "investigator", "skeptic"],
-    "provenance": {
-      "reason": "Enforce strict hierarchical fanout and coordinator edit boundaries to prevent direct code edits at L0/L1 and uncoordinated L2 edits.",
-      "introduced_in": "v2.15.0",
-      "expiry": null,
-      "superseded_by": null
-    }
+    "readonly_exempt_roles": ["researcher", "investigator", "skeptic"]
   },
   "planning": {
     "enabled": true,

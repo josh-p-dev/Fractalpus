@@ -313,8 +313,7 @@ def sync_project_v2(
             repo,
             "--state",
             "open",
-            "--limit",
-            "200",
+            "--paginate",
             "--json",
             "id,number,title,state,labels,milestone,url",
         ],
@@ -323,12 +322,16 @@ def sync_project_v2(
 
     # Query Project v2 metadata, fields, and existing items via GraphQL.
     query = """
-query($owner: String!, $number: Int!) {
+query($owner: String!, $number: Int!, $fieldsCursor: String, $itemsCursor: String) {
   user(login: $owner) {
     projectV2(number: $number) {
       id
       title
-      fields(first: 20) {
+      fields(first: 100, after: $fieldsCursor) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
         nodes {
           ... on ProjectV2SingleSelectField {
             id
@@ -340,7 +343,11 @@ query($owner: String!, $number: Int!) {
           }
         }
       }
-      items(first: 100) {
+      items(first: 100, after: $itemsCursor) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
         nodes {
           id
           content {
@@ -369,7 +376,11 @@ query($owner: String!, $number: Int!) {
     projectV2(number: $number) {
       id
       title
-      fields(first: 20) {
+      fields(first: 100, after: $fieldsCursor) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
         nodes {
           ... on ProjectV2SingleSelectField {
             id
@@ -381,7 +392,11 @@ query($owner: String!, $number: Int!) {
           }
         }
       }
-      items(first: 100) {
+      items(first: 100, after: $itemsCursor) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
         nodes {
           id
           content {
@@ -410,7 +425,12 @@ query($owner: String!, $number: Int!) {
 """.strip()
     gql_payload = {
         "query": query,
-        "variables": {"owner": resolved_owner, "number": project_number},
+        "variables": {
+            "owner": resolved_owner,
+            "number": project_number,
+            "fieldsCursor": None,
+            "itemsCursor": None,
+        },
     }
     try:
         gql_raw = _call_runner(
@@ -425,24 +445,42 @@ query($owner: String!, $number: Int!) {
         raise
 
     gql_data = _parse_json_dict(gql_raw, context="project v2 query")
+    data = gql_data.get("data") or {}
+    if not isinstance(data, dict):
+        data = {}
+    user_proj = (data.get("user") or {}).get("projectV2")
+    org_proj = (data.get("organization") or {}).get("projectV2")
+    project = org_proj or user_proj
+
     errors = gql_data.get("errors")
     if isinstance(errors, list) and errors:
-        combined = "; ".join(
+        error_messages = [
             str(err.get("message") or err) if isinstance(err, dict) else str(err)
             for err in errors
-        )
+        ]
+        combined = "; ".join(error_messages)
         if _is_project_scope_error(combined):
             return _scope_error_result(combined)
-        return {
-            "ok": False,
-            "error": combined,
-        }
+        if isinstance(project, dict):
+            # When querying both user(login:) and organization(login:), GraphQL
+            # returns a partial error for whichever branch did not match.
+            non_resolution_errors = [
+                msg
+                for msg in error_messages
+                if "could not resolve to an organization" not in msg.lower()
+                and "could not resolve to a user" not in msg.lower()
+            ]
+            if non_resolution_errors:
+                return {
+                    "ok": False,
+                    "error": "; ".join(non_resolution_errors),
+                }
+        else:
+            return {
+                "ok": False,
+                "error": combined,
+            }
 
-    data = gql_data.get("data") or {}
-    project = (
-        (data.get("organization") or {}).get("projectV2")
-        or (data.get("user") or {}).get("projectV2")
-    )
     if not isinstance(project, dict):
         return {
             "ok": False,
@@ -450,24 +488,128 @@ query($owner: String!, $number: Int!) {
         }
 
     project_id = project.get("id")
-    existing_items = ((project.get("items") or {}).get("nodes")) or []
+    all_fields: list[Any] = list(((project.get("fields") or {}).get("nodes")) or [])
+    fields_page = (project.get("fields") or {}).get("pageInfo") or {}
+    fields_has_next = bool(fields_page.get("hasNextPage"))
+    fields_cursor = fields_page.get("endCursor")
+    while fields_has_next and fields_cursor and project_id:
+        fields_page_query = """
+query($projectId: ID!, $fieldsCursor: String) {
+  node(id: $projectId) {
+    ... on ProjectV2 {
+      fields(first: 100, after: $fieldsCursor) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          ... on ProjectV2SingleSelectField {
+            id
+            name
+            options {
+              id
+              name
+            }
+          }
+        }
+      }
+    }
+  }
+}
+""".strip()
+        page_raw = _call_runner(
+            runner,
+            ["api", "graphql", "--input", "-"],
+            json.dumps(
+                {
+                    "query": fields_page_query,
+                    "variables": {"projectId": project_id, "fieldsCursor": fields_cursor},
+                }
+            ),
+        )
+        page_data = _parse_json_dict(page_raw, context="project v2 fields page")
+        node_fields = ((page_data.get("data") or {}).get("node") or {}).get("fields") or {}
+        all_fields.extend(node_fields.get("nodes") or [])
+        next_page = node_fields.get("pageInfo") or {}
+        next_cursor = next_page.get("endCursor")
+        fields_has_next = bool(next_page.get("hasNextPage")) and next_cursor != fields_cursor
+        fields_cursor = next_cursor
 
-    # Map existing issue number/id -> project item metadata.
-    existing_by_number: dict[int, dict[str, Any]] = {}
-    existing_by_content_id: dict[str, dict[str, Any]] = {}
+    existing_items: list[Any] = list(((project.get("items") or {}).get("nodes")) or [])
+    items_page = (project.get("items") or {}).get("pageInfo") or {}
+    items_has_next = bool(items_page.get("hasNextPage"))
+    items_cursor = items_page.get("endCursor")
+    while items_has_next and items_cursor and project_id:
+        items_page_query = """
+query($projectId: ID!, $itemsCursor: String) {
+  node(id: $projectId) {
+    ... on ProjectV2 {
+      items(first: 100, after: $itemsCursor) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          id
+          content {
+            ... on Issue {
+              id
+              number
+            }
+          }
+          fieldValues(first: 10) {
+            nodes {
+              ... on ProjectV2ItemFieldSingleSelectValue {
+                name
+                field {
+                  ... on ProjectV2SingleSelectField {
+                    name
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+""".strip()
+        page_raw = _call_runner(
+            runner,
+            ["api", "graphql", "--input", "-"],
+            json.dumps(
+                {
+                    "query": items_page_query,
+                    "variables": {"projectId": project_id, "itemsCursor": items_cursor},
+                }
+            ),
+        )
+        page_data = _parse_json_dict(page_raw, context="project v2 items page")
+        node_items = ((page_data.get("data") or {}).get("node") or {}).get("items") or {}
+        existing_items.extend(node_items.get("nodes") or [])
+        next_page = node_items.get("pageInfo") or {}
+        next_cursor = next_page.get("endCursor")
+        items_has_next = bool(next_page.get("hasNextPage")) and next_cursor != items_cursor
+        items_cursor = next_cursor
+
+    # Map existing (issue_number, project_v2_id) / (content_id, project_v2_id) -> project item metadata.
+    pid_key = str(project_id or "")
+    existing_by_number: dict[tuple[int, str], dict[str, Any]] = {}
+    existing_by_content_id: dict[tuple[str, str], dict[str, Any]] = {}
     for item in existing_items:
         if not isinstance(item, dict):
             continue
         content = item.get("content") or {}
         if isinstance(content.get("number"), int):
-            existing_by_number[content["number"]] = item
+            existing_by_number[(content["number"], pid_key)] = item
         if isinstance(content.get("id"), str):
-            existing_by_content_id[content["id"]] = item
+            existing_by_content_id[(content["id"], pid_key)] = item
 
     # Locate optional Status single-select field and option map.
     status_field_id: str | None = None
     status_options: dict[str, dict[str, str]] = {}
-    for field in ((project.get("fields") or {}).get("nodes")) or []:
+    for field in all_fields:
         if not isinstance(field, dict):
             continue
         if str(field.get("name") or "").lower() == "status" and field.get("id"):
@@ -482,14 +624,24 @@ query($owner: String!, $number: Int!) {
 
     planned_additions: list[dict[str, Any]] = []
     planned_status_updates: list[dict[str, Any]] = []
+    seen_issue_keys: set[tuple[int, str]] = set()
+    seen_content_keys: set[tuple[str, str]] = set()
 
     for issue in sorted(issues, key=lambda i: int(i.get("number") or 0)):
         num = issue.get("number")
         content_id = issue.get("id")
         if not isinstance(num, int):
             continue
-        existing = existing_by_number.get(num) or (
-            existing_by_content_id.get(content_id) if isinstance(content_id, str) else None
+        num_key = (num, pid_key)
+        cid_key = (content_id, pid_key) if isinstance(content_id, str) else None
+        if num_key in seen_issue_keys or (cid_key is not None and cid_key in seen_content_keys):
+            continue
+        seen_issue_keys.add(num_key)
+        if cid_key is not None:
+            seen_content_keys.add(cid_key)
+
+        existing = existing_by_number.get(num_key) or (
+            existing_by_content_id.get(cid_key) if cid_key is not None else None
         )
         if existing is None:
             planned_additions.append(
@@ -756,8 +908,7 @@ def export_roadmap(
             repo,
             "--state",
             "all",
-            "--limit",
-            "200",
+            "--paginate",
             "--json",
             "number,title,state,labels,milestone,url,body",
         ],
@@ -868,8 +1019,7 @@ def list_claimable_tickets(
             repo,
             "--state",
             "open",
-            "--limit",
-            "200",
+            "--paginate",
             "--json",
             "number,title,state,labels,milestone,url,body",
         ],

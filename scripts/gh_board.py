@@ -379,30 +379,226 @@ def cmd_create(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_transition(args: argparse.Namespace) -> int:
-    repo = resolve_repo(args.repo)
-    if getattr(args, "dry_run", False):
-        add_lb, rem_lbs = compute_status_label_delta([], args.status, issue_number=args.issue)
-        print(json.dumps({
+PROJECT_V2_STATUS_MAP: dict[str, str] = {
+    "ready": "Ready",
+    "status:ready": "Ready",
+    "in-progress": "In Progress",
+    "in_progress": "In Progress",
+    "in progress": "In Progress",
+    "status:in-progress": "In Progress",
+    "in-review": "In Review",
+    "in_review": "In Review",
+    "in review": "In Review",
+    "status:in-review": "In Review",
+    "done": "Done",
+    "status:done": "Done",
+    "blocked": "Blocked",
+    "status:blocked": "Blocked",
+}
+
+
+def sync_issue_project_status(
+    repo: str,
+    issue_number: int,
+    status_label: str,
+    *,
+    project_number: int | None = None,
+    owner: str | None = None,
+    runner=None,
+) -> dict[str, Any]:
+    """Best-effort sync of an issue's Project v2 Status single-select column."""
+    cfg = _load_org_config()
+    github_cfg = cfg.get("github") if isinstance(cfg, dict) else {}
+    if not isinstance(github_cfg, dict):
+        github_cfg = {}
+
+    proj_num = project_number if project_number is not None else github_cfg.get("project_v2_number")
+    if not proj_num:
+        return {"ok": False, "skipped": True, "warning": "github.project_v2_number is not configured"}
+
+    norm_key = str(status_label or "").strip().lower()
+    target_option = PROJECT_V2_STATUS_MAP.get(norm_key)
+    if not target_option:
+        return {"ok": False, "warning": f"Unmapped status label for Project v2: {status_label!r}"}
+
+    repo_owner, repo_name = _split_repo_owner_name(repo)
+    resolved_owner = str(owner or github_cfg.get("project_v2_owner") or repo_owner).strip()
+    run = runner or run_gh
+
+    def _run_gql(query: str, variables: dict[str, Any]) -> dict[str, Any]:
+        if runner is None:
+            return graphql(query, variables)
+        cmd = ["api", "graphql", "-f", f"query={query}"]
+        for k, v in variables.items():
+            if isinstance(v, int):
+                cmd.extend(["-F", f"{k}={v}"])
+            elif v is not None:
+                cmd.extend(["-f", f"{k}={v}"])
+        raw = run(cmd)
+        return json.loads(raw) if raw else {}
+
+    try:
+        lookup_query = (
+            "query($owner: String!, $repoOwner: String!, $repoName: String!, $issueNumber: Int!, $projectNumber: Int!) {"
+            " repository(owner: $repoOwner, name: $repoName) {"
+            "  issue(number: $issueNumber) {"
+            "   id"
+            "   projectItems(first: 20) { nodes { id project { id number } } }"
+            "  }"
+            " }"
+            " organization(login: $owner) {"
+            "  projectV2(number: $projectNumber) {"
+            "   id"
+            "   field(name: \"Status\") {"
+            "    ... on ProjectV2SingleSelectField { id options { id name } }"
+            "   }"
+            "  }"
+            " }"
+            "}"
+        )
+        resp = _run_gql(
+            lookup_query,
+            {
+                "owner": resolved_owner,
+                "repoOwner": repo_owner,
+                "repoName": repo_name,
+                "issueNumber": int(issue_number),
+                "projectNumber": int(proj_num),
+            },
+        )
+        data = resp.get("data") if isinstance(resp, dict) else None
+        if not isinstance(data, dict):
+            return {"ok": False, "warning": "Empty GraphQL response for Project v2 lookup"}
+
+        issue_node = ((data.get("repository") or {}).get("issue")) if isinstance(data.get("repository"), dict) else None
+        if not isinstance(issue_node, dict) or not issue_node.get("id"):
+            return {"ok": False, "warning": f"Issue #{issue_number} not found in {repo}"}
+
+        proj_node = ((data.get("organization") or {}).get("projectV2")) if isinstance(data.get("organization"), dict) else None
+        if not isinstance(proj_node, dict) or not proj_node.get("id"):
+            return {"ok": False, "warning": f"Project v2 #{proj_num} not found for owner {resolved_owner}"}
+
+        field_node = proj_node.get("field") or {}
+        field_id = field_node.get("id")
+        options = field_node.get("options") or []
+        option_id = None
+        for opt in options:
+            if isinstance(opt, dict) and str(opt.get("name", "")).strip().lower() == target_option.lower():
+                option_id = opt.get("id")
+                break
+        if not field_id or not option_id:
+            return {"ok": False, "warning": f"Project v2 Status option {target_option!r} not found"}
+
+        project_id = proj_node["id"]
+        item_id = None
+        for item in ((issue_node.get("projectItems") or {}).get("nodes") or []):
+            if isinstance(item, dict) and ((item.get("project") or {}).get("id") == project_id):
+                item_id = item.get("id")
+                break
+
+        if not item_id:
+            add_mutation = (
+                "mutation($projectId: ID!, $contentId: ID!) {"
+                " addProjectV2ItemById(input: {projectId: $projectId, contentId: $contentId}) {"
+                "  item { id }"
+                " }"
+                "}"
+            )
+            add_resp = _run_gql(add_mutation, {"projectId": project_id, "contentId": issue_node["id"]})
+            item_id = (((add_resp.get("data") or {}).get("addProjectV2ItemById") or {}).get("item") or {}).get("id")
+            if not item_id:
+                return {"ok": False, "warning": f"Failed to add issue #{issue_number} to Project v2 #{proj_num}"}
+
+        update_mutation = (
+            "mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $optionId: String!) {"
+            " updateProjectV2ItemFieldValue(input: {"
+            "  projectId: $projectId, itemId: $itemId, fieldId: $fieldId, value: {singleSelectOptionId: $optionId}"
+            " }) { projectV2Item { id } }"
+            "}"
+        )
+        _run_gql(
+            update_mutation,
+            {"projectId": project_id, "itemId": item_id, "fieldId": field_id, "optionId": option_id},
+        )
+        return {
+            "ok": True,
+            "project_number": int(proj_num),
+            "owner": resolved_owner,
+            "status": target_option,
+            "item_id": item_id,
+        }
+    except Exception as exc:
+        return {"ok": False, "warning": str(exc)}
+
+
+def transition_issue(
+    repo: str,
+    issue_number: int,
+    status: str,
+    *,
+    comment: str | None = None,
+    dry_run: bool = False,
+    project_number: int | None = None,
+    owner: str | None = None,
+    runner=None,
+) -> dict[str, Any]:
+    """Idempotently transition an issue's status label and best-effort sync Project v2."""
+    if dry_run:
+        add_lb, rem_lbs = compute_status_label_delta([], status, issue_number=issue_number)
+        return {
             "dry_run": True,
             "action": "transition",
             "repo": repo,
-            "issue": args.issue,
+            "issue": issue_number,
             "added": add_lb,
             "removed": rem_lbs,
-            "has_comment": bool(args.comment),
-        }))
-        return 0
-    info = _get_issue_node(repo, args.issue)
+            "has_comment": bool(comment),
+        }
+
+    run = runner or run_gh
+    if runner is None:
+        info = _get_issue_node(repo, issue_number)
+    else:
+        raw_view = run(["issue", "view", str(issue_number), "-R", repo, "--json", "labels"])
+        info = json.loads(raw_view) if raw_view else {}
     cur_labels = [lb["name"] for lb in info.get("labels", []) if isinstance(lb, dict) and "name" in lb]
-    add_lb, rem_lbs = compute_status_label_delta(cur_labels, args.status, issue_number=args.issue)
-    edit_cmd = ["issue", "edit", str(args.issue), "-R", repo, "--add-label", add_lb]
+    add_lb, rem_lbs = compute_status_label_delta(cur_labels, status, issue_number=issue_number)
+    edit_cmd = ["issue", "edit", str(issue_number), "-R", repo, "--add-label", add_lb]
     for rlb in rem_lbs:
         edit_cmd.extend(["--remove-label", rlb])
-    run_gh(edit_cmd)
-    if args.comment:
-        run_gh(["issue", "comment", str(args.issue), "-R", repo, "--body-file", "-"], stdin_text=args.comment)
-    print(json.dumps({"repo": repo, "issue": args.issue, "added": add_lb, "removed": rem_lbs}))
+    run(edit_cmd)
+    if comment:
+        if runner is None:
+            run_gh(["issue", "comment", str(issue_number), "-R", repo, "--body-file", "-"], stdin_text=comment)
+        else:
+            run(["issue", "comment", str(issue_number), "-R", repo, "--body", comment])
+
+    result: dict[str, Any] = {"repo": repo, "issue": issue_number, "added": add_lb, "removed": rem_lbs}
+    cfg = _load_org_config()
+    github_cfg = cfg.get("github") if isinstance(cfg, dict) else {}
+    configured_proj = github_cfg.get("project_v2_number") if isinstance(github_cfg, dict) else None
+    if project_number is not None or configured_proj:
+        result["project_v2_sync"] = sync_issue_project_status(
+            repo,
+            issue_number,
+            add_lb,
+            project_number=project_number,
+            owner=owner,
+            runner=runner,
+        )
+    return result
+
+
+def cmd_transition(args: argparse.Namespace) -> int:
+    repo = resolve_repo(args.repo)
+    result = transition_issue(
+        repo,
+        args.issue,
+        args.status,
+        comment=args.comment,
+        dry_run=bool(getattr(args, "dry_run", False)),
+    )
+    print(json.dumps(result))
     return 0
 
 
@@ -840,6 +1036,28 @@ def collect_plan_labels(plan: dict[str, Any]) -> list[str]:
     return sorted(dedup.values())
 
 
+def _parse_paginated_json_list(raw: str) -> list[dict[str, Any]]:
+    """Parse a JSON array or concatenated JSON arrays from `gh api --paginate`."""
+    text = (raw or "").strip()
+    if not text:
+        return []
+    decoder = json.JSONDecoder()
+    idx = 0
+    items: list[dict[str, Any]] = []
+    while idx < len(text):
+        while idx < len(text) and text[idx].isspace():
+            idx += 1
+        if idx >= len(text):
+            break
+        obj, next_idx = decoder.raw_decode(text, idx)
+        if isinstance(obj, list):
+            items.extend(x for x in obj if isinstance(x, dict))
+        elif isinstance(obj, dict):
+            items.append(obj)
+        idx = next_idx
+    return items
+
+
 def ensure_plan_labels(
     repo: str,
     required_labels: list[str],
@@ -850,8 +1068,8 @@ def ensure_plan_labels(
     """Verify (and optionally idempotently create) every label required by a wave plan."""
     run = runner or run_gh
     req = _normalize_plan_labels(required_labels)
-    raw = run(["label", "list", "-R", repo, "--limit", "500", "--json", "name"])
-    existing_items = json.loads(raw) if raw else []
+    raw = run(["api", "--paginate", f"repos/{repo}/labels"])
+    existing_items = _parse_paginated_json_list(raw)
     existing_names: set[str] = set()
     for item in existing_items:
         if isinstance(item, dict) and item.get("name"):
@@ -1407,12 +1625,13 @@ def cmd_apply_plan(args: argparse.Namespace) -> int:
 def cmd_board(args: argparse.Namespace) -> int:
     repo = resolve_repo(args.repo)
     peer_cfg = config_loader.resolve_peer_swarms(cfg=_load_org_config())
-    issues = json.loads(
-        run_gh([
-            "issue", "list", "-R", repo, "--state", "open", "--limit", "100",
-            "--json", "number,title,labels,milestone,url",
-        ])
-    )
+    issues = [
+        it
+        for it in _parse_paginated_json_list(
+            run_gh(["api", "--paginate", f"repos/{repo}/issues?state=open&per_page=100"])
+        )
+        if "pull_request" not in it
+    ]
     peer_reports = evaluate_peer_swarm_lanes(issues, peer_cfg)
     epics, decisions, ready, active, blocked = [], [], [], [], []
     for it in issues:
@@ -2658,35 +2877,12 @@ def _fetch_audit_data(
     repo: str,
     *,
     merged_limit: int = 100,
-    use_cursor_pagination: bool = False,
+    use_cursor_pagination: bool = True,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    def _list_issues() -> list[dict[str, Any]]:
-        return json.loads(
-            run_gh([
-                "issue", "list", "-R", repo, "--state", "open", "--limit", "200",
-                "--json", "number,title,body,labels,state,createdAt,updatedAt,url",
-            ]) or "[]"
-        )
-
-    if use_cursor_pagination:
-        try:
-            issues = fetch_paginated_issues(repo)
-        except Exception:
-            issues = _enrich_native_parent_links(repo, _list_issues())
-    else:
-        issues = _list_issues()
-        if len(issues) >= 200:
-            try:
-                issues = fetch_paginated_issues(repo)
-            except Exception:
-                issues = _enrich_native_parent_links(repo, issues)
-        else:
-            issues = _enrich_native_parent_links(repo, issues)
-    open_prs = json.loads(
-        run_gh([
-            "pr", "list", "-R", repo, "--state", "open", "--limit", "100",
-            "--json", "number,title,body,headRefName,url,closingIssuesReferences",
-        ]) or "[]"
+    del use_cursor_pagination
+    issues = fetch_paginated_issues(repo)
+    open_prs = _parse_paginated_json_list(
+        run_gh(["api", "--paginate", f"repos/{repo}/pulls?state=open&per_page=100"])
     )
     merged_prs = json.loads(
         run_gh([

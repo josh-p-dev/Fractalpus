@@ -1268,10 +1268,32 @@ def get_discounted_linucb_kernel(
     try:
         from fractalpus.routing_economy import DiscountedLinUCB
     except ImportError:
-        repo_root = str(Path(__file__).resolve().parents[1])
-        if repo_root not in sys.path:
-            sys.path.insert(0, repo_root)
-        from fractalpus.routing_economy import DiscountedLinUCB
+        try:
+            from scripts._sibling_loader import (
+                load_sibling_module as _load_sibling_module,
+            )
+        except ImportError:
+            try:
+                from _sibling_loader import (  # type: ignore[no-redef]
+                    load_sibling_module as _load_sibling_module,
+                )
+            except ImportError:
+                import importlib.util
+
+                _sl_path = Path(__file__).resolve().parent / "_sibling_loader.py"
+                _sl_spec = importlib.util.spec_from_file_location("scripts._sibling_loader", _sl_path)
+                if _sl_spec is None or _sl_spec.loader is None:
+                    raise ImportError(f"Unable to load _sibling_loader from {_sl_path}")
+                _sl_mod = importlib.util.module_from_spec(_sl_spec)
+                sys.modules.setdefault("scripts._sibling_loader", _sl_mod)
+                _sl_spec.loader.exec_module(_sl_mod)
+                _load_sibling_module = _sl_mod.load_sibling_module
+        _routing_economy_mod = _load_sibling_module(
+            "routing_economy",
+            base_dir=Path(__file__).resolve().parents[1] / "fractalpus",
+            cache_name="fractalpus.routing_economy",
+        )
+        DiscountedLinUCB = _routing_economy_mod.DiscountedLinUCB
     return DiscountedLinUCB(
         dim=dim,
         alpha=alpha,

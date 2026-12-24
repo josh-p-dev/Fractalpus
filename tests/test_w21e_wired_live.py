@@ -58,16 +58,50 @@ def test_helium_gear_alignment_in_config() -> None:
         assert model in models["allowed_l0_models"], f"{model} missing from allowed_l0_models"
         assert model in models["allowed_child_models"], f"{model} missing from allowed_child_models"
 
+    expected_gears = {
+        "eco": {
+            "l0": ["gemini-4-neon-high"],
+            "l1": ["gemini-helium-high"],
+            "l2": ["gemini-helium-medium"],
+            "l3": ["gemini-helium-low"],
+            "worker": ["gemini-helium-low"],
+            "native_verifier": ["gemini-helium-medium"],
+            "peer_sniper": ["gpt-6.3-astra"],
+        },
+        "cruise": {
+            "l0": ["gemini-4-neon-high"],
+            "l1": ["gemini-helium-high"],
+            "l2": ["gemini-helium-medium"],
+            "l3": ["gemini-helium-medium"],
+            "worker": ["gemini-helium-low"],
+            "native_verifier": ["gemini-helium-high"],
+            "peer_sniper": ["gpt-6.3-astra"],
+        },
+        "high": {
+            "l0": ["gemini-4-neon-xhigh"],
+            "l1": ["gemini-4-neon-high"],
+            "l2": ["gemini-helium-high"],
+            "l3": ["gemini-helium-medium"],
+            "worker": ["gemini-helium-medium"],
+            "native_verifier": ["gemini-4-neon-high"],
+            "peer_sniper": ["gpt-6.3-astra"],
+        },
+        "overdrive": {
+            "l0": ["gemini-4-neon-xhigh"],
+            "l1": ["gemini-4-neon-high"],
+            "l2": ["gemini-4-neon-high"],
+            "l3": ["gemini-helium-high"],
+            "worker": ["gemini-helium-medium"],
+            "native_verifier": ["gemini-4-neon-high"],
+            "peer_sniper": ["gpt-6.3-astra"],
+        },
+    }
     gears = config["gears"]
-    for gear_name in ("eco", "cruise", "high", "overdrive"):
+    for gear_name, expected_models in expected_gears.items():
         assert gear_name in gears, f"Missing gear: {gear_name}"
         gear_models = gears[gear_name]["models"]
-        assert gear_models["l0"] == ["gemini-4-neon-high"], f"{gear_name}.l0 mismatch"
-        assert gear_models["l1"] == ["gemini-helium-high"], f"{gear_name}.l1 mismatch"
-        for role in ("l2", "l3"):
-            assert gear_models[role] == ["gemini-helium-medium"], f"{gear_name}.{role} mismatch"
-        assert gear_models["worker"] == ["gemini-helium-low"], f"{gear_name}.worker mismatch"
-        assert gear_models["peer_sniper"] == ["gpt-6.3-astra"], f"{gear_name}.peer_sniper mismatch"
+        for role, expected_val in expected_models.items():
+            assert gear_models[role] == expected_val, f"{gear_name}.{role} mismatch"
 
 
 def test_upgrade_check_json_and_latest_offline_mocked(

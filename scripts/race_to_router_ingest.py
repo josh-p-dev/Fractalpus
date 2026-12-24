@@ -11,25 +11,46 @@ validates dispatch-time features with zero-leakage enforcement via
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import sys
 from pathlib import Path
 from typing import Any
 
-# Ensure repo root is on sys.path so `from fractalpus import storage_io`
-# always resolves even when invoked directly as a script.
-_REPO_ROOT = str(Path(__file__).resolve().parents[1])
-if _REPO_ROOT not in sys.path:
-    sys.path.insert(0, _REPO_ROOT)
+try:
+    from scripts._sibling_loader import load_sibling_module as _load_sibling_module
+except ImportError:
+    try:
+        from _sibling_loader import load_sibling_module as _load_sibling_module  # type: ignore[no-redef]
+    except ImportError:
+        _sl_path = Path(__file__).resolve().parent / "_sibling_loader.py"
+        _sl_spec = importlib.util.spec_from_file_location("scripts._sibling_loader", _sl_path)
+        if _sl_spec is None or _sl_spec.loader is None:
+            raise ImportError(f"Unable to load _sibling_loader from {_sl_path}")
+        _sl_mod = importlib.util.module_from_spec(_sl_spec)
+        sys.modules.setdefault("scripts._sibling_loader", _sl_mod)
+        _sl_spec.loader.exec_module(_sl_mod)
+        _load_sibling_module = _sl_mod.load_sibling_module
 
-from fractalpus import storage_io
+try:
+    from fractalpus import storage_io
+except ImportError:
+    storage_io = _load_sibling_module(  # type: ignore[assignment]
+        "storage_io",
+        base_dir=Path(__file__).resolve().parents[1] / "fractalpus",
+        cache_name="fractalpus.storage_io",
+    )
 
 # Ensure sibling scripts/ module can be imported whether run as
 # `python scripts/race_to_router_ingest.py` or imported under pytest.
 try:
     from scripts import dispatch_topology_router as dtr
 except ImportError:
-    import dispatch_topology_router as dtr  # type: ignore[no-redef]
+    dtr = _load_sibling_module(  # type: ignore[assignment]
+        "dispatch_topology_router",
+        base_dir=Path(__file__).resolve().parent,
+        cache_name="scripts.dispatch_topology_router",
+    )
 
 TOPOLOGIES = dtr.TOPOLOGIES
 ALLOWED_FEATURE_FIELDS = dtr.ALLOWED_FEATURE_FIELDS

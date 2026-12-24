@@ -29,6 +29,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -40,11 +41,29 @@ import threading
 import time
 from typing import Any, Callable, Sequence
 
-_REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
+try:
+    from scripts._sibling_loader import load_sibling_module as _load_sibling_module
+except ImportError:
+    try:
+        from _sibling_loader import load_sibling_module as _load_sibling_module  # type: ignore[no-redef]
+    except ImportError:
+        _sl_path = Path(__file__).resolve().parent / "_sibling_loader.py"
+        _sl_spec = importlib.util.spec_from_file_location("scripts._sibling_loader", _sl_path)
+        if _sl_spec is None or _sl_spec.loader is None:
+            raise ImportError(f"Unable to load _sibling_loader from {_sl_path}")
+        _sl_mod = importlib.util.module_from_spec(_sl_spec)
+        sys.modules.setdefault("scripts._sibling_loader", _sl_mod)
+        _sl_spec.loader.exec_module(_sl_mod)
+        _load_sibling_module = _sl_mod.load_sibling_module
 
-from fractalpus import storage_io  # noqa: E402
+try:
+    from fractalpus import storage_io  # noqa: E402
+except ImportError:
+    storage_io = _load_sibling_module(  # type: ignore[assignment]
+        "storage_io",
+        base_dir=Path(__file__).resolve().parents[1] / "fractalpus",
+        cache_name="fractalpus.storage_io",
+    )
 
 TAIL_CHARS = 2000
 

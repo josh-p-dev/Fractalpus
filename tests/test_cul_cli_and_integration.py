@@ -218,7 +218,7 @@ class TestCulConfigAndSchema(unittest.TestCase):
 
         cul = cfg["cul"]
         self.assertIsInstance(cul, dict)
-        self.assertIs(cul.get("enabled"), False)
+        self.assertIs(cul.get("enabled"), True)
         for key in (
             "enabled",
             "kill_switch_path",

@@ -15,6 +15,7 @@ Covers:
 
 from __future__ import annotations
 
+import json
 import shutil
 import socket
 import subprocess
@@ -138,7 +139,7 @@ def _launch_and_smoke_culd(binary: Path, host: str = "127.0.0.1", port: Optional
     """Spawn ``culd`` on ``host:port``, wait for readiness, run smoke, and clean up."""
     bind_port = pick_free_port() if port is None else port
     proc = subprocess.Popen(
-        [str(binary), "--bind", f"{host}:{bind_port}"],
+        [str(binary), "--dry-run", "--bind", f"{host}:{bind_port}"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
     )
@@ -314,7 +315,7 @@ def test_launch_and_smoke_culd_mocked_subprocess() -> None:
 
     assert result == expected
     popen_mock.assert_called_once_with(
-        [str(fake_bin), "--bind", "127.0.0.1:45678"],
+        [str(fake_bin), "--dry-run", "--bind", "127.0.0.1:45678"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
     )
@@ -336,3 +337,125 @@ def test_router_e2e_smoke_live_culd_binary() -> None:
         "wm_char_ops": "2",
         "last_surface": "99",
     }
+
+
+def _launch_culd_dry_run(binary: Path, host: str = "127.0.0.1", port: Optional[int] = None) -> Tuple[subprocess.Popen[bytes], int]:
+    """Spawn ``culd`` with ``--dry-run --bind host:port`` and wait for readiness."""
+    bind_port = pick_free_port() if port is None else port
+    proc = subprocess.Popen(
+        [str(binary), "--dry-run", "--bind", f"{host}:{bind_port}"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        _wait_for_port(host, bind_port, timeout_s=5.0)
+        return proc, bind_port
+    except BaseException:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2.0)
+        raise
+
+
+def _stop_culd_proc(proc: subprocess.Popen[bytes]) -> None:
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2.0)
+
+
+@pytest.mark.skipif(find_culd_binary() is None, reason="culd binary not built")
+def test_upsert_surface_reflected_in_status_and_snapshot_live() -> None:
+    """Regression test: UPSERT_SURFACE updates both STATUS and SNAPSHOT (no split state)."""
+    binary = find_culd_binary()
+    assert binary is not None
+    proc, port = _launch_culd_dry_run(binary)
+    try:
+        with CuldClient(host="127.0.0.1", port=port, timeout=5.0) as client:
+            upsert = client.send_command("UPSERT_SURFACE 7 10 20 64 64 true")
+            assert upsert.startswith("OK rev=")
+
+            status = client.status()
+            snapshot = client.snapshot()
+            assert int(status["rev"]) >= 1
+            assert int(status["surfaces"]) >= 1
+            assert int(snapshot["rev"]) >= 1
+            assert int(snapshot["surfaces"]) >= 1
+            assert status["rev"] == snapshot["rev"]
+
+            assert client.shutdown() == "OK BYE"
+    finally:
+        _stop_culd_proc(proc)
+
+
+@pytest.mark.skipif(find_culd_binary() is None, reason="culd binary not built")
+def test_culd_json_ipc_v1_round_trip_live() -> None:
+    """Regression test: JSON-lines ``culd-ipc`` v1 round-trip over TCP loopback."""
+    binary = find_culd_binary()
+    assert binary is not None
+    proc, port = _launch_culd_dry_run(binary)
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+            sock.settimeout(5.0)
+            reader = sock.makefile("r", encoding="utf-8", newline="\n")
+
+            def rpc(req_id: str, op: str, params: Dict[str, object]) -> Dict[str, object]:
+                payload = json.dumps({"v": 1, "id": req_id, "op": op, "params": params})
+                sock.sendall(f"{payload}\n".encode("utf-8"))
+                line = reader.readline()
+                assert line, f"EOF waiting for reply to op={op}"
+                resp = json.loads(line)
+                assert resp["v"] == 1
+                assert resp["id"] == req_id
+                assert resp["ok"] is True, f"unexpected error for op={op}: {resp}"
+                return resp
+
+            rpc("1", "ping", {})
+            rpc(
+                "2",
+                "upsert_surface",
+                {"id": 7, "x": 10, "y": 20, "w": 64, "h": 64, "visible": True},
+            )
+            st = rpc("3", "status", {})
+            sn = rpc("4", "snapshot", {})
+            st_data = st.get("result") or st
+            sn_data = sn.get("result") or sn
+            assert int(st_data["rev"]) >= 1  # type: ignore[index]
+            assert int(st_data["surfaces"]) >= 1  # type: ignore[index]
+            assert int(sn_data["rev"]) >= 1  # type: ignore[index]
+            assert int(sn_data["surfaces"]) >= 1  # type: ignore[index]
+            rpc("5", "shutdown", {})
+    finally:
+        _stop_culd_proc(proc)
+
+
+@pytest.mark.skipif(find_culd_binary() is None, reason="culd binary not built")
+def test_live_culd_fails_closed_without_dry_run() -> None:
+    """Verify live ``culd`` without ``--dry-run`` fails closed on fake HWND 42."""
+    binary = find_culd_binary()
+    assert binary is not None
+    bind_port = pick_free_port()
+    proc = subprocess.Popen(
+        [str(binary), "--bind", f"127.0.0.1:{bind_port}"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        _wait_for_port("127.0.0.1", bind_port, timeout_s=5.0)
+        with CuldClient(host="127.0.0.1", port=bind_port, timeout=5.0) as client:
+            assert client.ping() is True
+            with pytest.raises(Exception, match="kill_switch_engaged"):
+                client.post_bm_click(42)
+            assert client.shutdown() == "OK BYE"
+    finally:
+        _stop_culd_proc(proc)

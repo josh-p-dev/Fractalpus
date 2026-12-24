@@ -8,13 +8,16 @@
 use std::sync::Arc;
 
 use fractalpus_cul::perception::{
-    benchmark_shared_vs_private, dispatch_dirty_tile_batch, verify_hypothesis_for_action,
-    AuthorizedVisit, BindingExpectation, BudgetLimits, DirtyTileIndex, FeatureBank,
-    InvalidationCause, LayoutAnchor, LocalMockVisionClient, PerceptionError, QueryKind,
-    QueryStatus, Rect, RemoteHypothesis, SemanticTargetEntry, SemanticTargetKey,
-    SemanticTargetRegistry, SharedSnapshotStore, SnapshotStore, SubscriptionRequest,
-    SurfaceSnapshot, TileCoord, TileCrop, TileSubscriptionBatcher, Transform2D, VisionClient,
-    VisionQuery, VisionQueryStatus, VisionResult, VisionTaskKind,
+    benchmark_shared_vs_private, coalesce_dirty_tiles, compute_dhash_rgba8,
+    dispatch_dirty_tile_batch, hamming_distance, is_perceptually_unchanged,
+    verify_hypothesis_for_action, AuthorizedVisit, BindingExpectation, BudgetLimits,
+    DirtyTileIndex, FeatureBank, InvalidationCause, JevBridgeVisionClient, LayoutAnchor,
+    LocalMockVisionClient, PerceptionError, QueryKind, QueryStatus, Rect, RemoteHypothesis,
+    SemanticTargetEntry, SemanticTargetKey, SemanticTargetRegistry, SharedSnapshotStore,
+    SnapshotStore, SpeculativeActionBatcher, SpeculativeStep, SpeculativeStepObservation,
+    SpeculativeStepStatus, SubscriptionRequest, SurfaceSnapshot, TileCoord, TileCrop,
+    TileDiffDecision, TileDiffGate, TileSubscriptionBatcher, Transform2D, VisionBridgeTransport,
+    VisionClient, VisionQuery, VisionQueryStatus, VisionResult, VisionTaskKind,
 };
 
 fn base_transform() -> Transform2D {
@@ -1253,4 +1256,357 @@ fn vision_adapter_rejects_stale_and_duplicate_enforces_gate_and_preserves_outcom
         exhausted[0].abstention_reason.as_deref(),
         Some("budget_exhausted")
     );
+}
+
+// ---------------------------------------------------------------------------
+// 8. dHash, Hamming short-circuit, TileDiffGate & adjacent tile coalescing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn dhash_exact_aa_noise_short_circuit_and_tile_diff_gate() {
+    let w = 18u32;
+    let h = 16u32;
+    let mut base = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let v = if x < w / 2 { 220u8 } else { 30u8 };
+            set_pixel(&mut base, w, x, y, v, v, v);
+        }
+    }
+    let h_base = compute_dhash_rgba8(w, h, &base).unwrap();
+    assert_eq!(hamming_distance(h_base, h_base), 0);
+    assert!(is_perceptually_unchanged(h_base, h_base, 0));
+
+    // Apply subtle AA-like luma perturbation that keeps relative gradients intact.
+    let mut aa_noise = base.clone();
+    for y in 0..h {
+        for x in 0..w {
+            let idx = ((y * w + x) * 4) as usize;
+            aa_noise[idx] = aa_noise[idx].saturating_add(3);
+            aa_noise[idx + 1] = aa_noise[idx + 1].saturating_add(2);
+            aa_noise[idx + 2] = aa_noise[idx + 2].saturating_add(1);
+        }
+    }
+    let h_aa = compute_dhash_rgba8(w, h, &aa_noise).unwrap();
+    assert!(is_perceptually_unchanged(h_base, h_aa, 2));
+
+    // Invert image => strong gradient flip => large Hamming distance.
+    let mut inverted = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let v = if x < w / 2 { 30u8 } else { 220u8 };
+            set_pixel(&mut inverted, w, x, y, v, v, v);
+        }
+    }
+    let h_inv = compute_dhash_rgba8(w, h, &inverted).unwrap();
+    assert!(!is_perceptually_unchanged(h_base, h_inv, 2));
+    assert!(hamming_distance(h_base, h_inv) > 2);
+
+    // TileDiffGate combines exact FNV-1a fast path and dHash threshold.
+    let mut gate = TileDiffGate::new(2);
+    let coord = TileCoord { col: 0, row: 0 };
+    assert!(matches!(
+        gate.evaluate_tile(coord, w, h, &base).unwrap(),
+        TileDiffDecision::Changed { prev_dhash: None, .. }
+    ));
+    assert!(matches!(
+        gate.evaluate_tile(coord, w, h, &base).unwrap(),
+        TileDiffDecision::ExactMatch { .. }
+    ));
+    assert!(matches!(
+        gate.evaluate_tile(coord, w, h, &aa_noise).unwrap(),
+        TileDiffDecision::PerceptuallyUnchanged { .. }
+    ));
+    assert!(matches!(
+        gate.evaluate_tile(coord, w, h, &inverted).unwrap(),
+        TileDiffDecision::Changed { prev_dhash: Some(_), .. }
+    ));
+
+    gate.clear();
+    assert!(matches!(
+        gate.evaluate_tile(coord, w, h, &base).unwrap(),
+        TileDiffDecision::Changed { prev_dhash: None, .. }
+    ));
+}
+
+#[test]
+fn coalesce_dirty_tiles_merges_adjacent_and_reports_padding() {
+    // 20x12 frame with 8x8 tiles => cols 0..=2 (last col width 4), rows 0..=1 (last row height 4).
+    let tiles = vec![
+        TileCoord { col: 0, row: 0 },
+        TileCoord { col: 1, row: 0 },
+        TileCoord { col: 2, row: 1 },
+    ];
+    let regions = coalesce_dirty_tiles(&tiles, 8, 20, 12).unwrap();
+    assert_eq!(regions.len(), 2);
+
+    // Component 1: (0,0) + (1,0) => exact 16x8, no padding.
+    assert_eq!(regions[0].tile_count, 2);
+    assert_eq!(
+        regions[0].bbox_px,
+        Rect {
+            x: 0,
+            y: 0,
+            width: 16,
+            height: 8
+        }
+    );
+    assert_eq!(regions[0].padded_from_px, None);
+
+    // Component 2: edge tile (2,1) => clamped to 4x4, raw tile size 8x8.
+    assert_eq!(regions[1].tile_count, 1);
+    assert_eq!(
+        regions[1].bbox_px,
+        Rect {
+            x: 16,
+            y: 8,
+            width: 4,
+            height: 4
+        }
+    );
+    assert_eq!(regions[1].padded_from_px, Some((8, 8)));
+
+    // DirtyTileIndex::coalesce_last_dirty integrates cleanly.
+    let mut idx = DirtyTileIndex::new(8).unwrap();
+    let snap = make_snapshot("app:coal", 1, 1, 20, 12, vec![10u8; 20 * 12 * 4]);
+    let _ = idx.index_snapshot(&snap).unwrap();
+    let all = idx.coalesce_last_dirty().unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].tile_count, 6);
+    assert_eq!(all[0].padded_from_px, Some((24, 16)));
+}
+
+// ---------------------------------------------------------------------------
+// 9. UFO2-style SpeculativeActionBatcher
+// ---------------------------------------------------------------------------
+
+#[test]
+fn speculative_action_batcher_happy_path_abort_and_epoch_drift() {
+    let batcher = SpeculativeActionBatcher::default();
+    assert_eq!(batcher.max_batch_len(), 5);
+    assert!(SpeculativeActionBatcher::new(0).is_err());
+    assert!(SpeculativeActionBatcher::new(6).is_err());
+
+    let steps = vec![
+        SpeculativeStep {
+            step_index: 0,
+            action: "focus".into(),
+            expected_seat_epoch: 10,
+            expected_dhash: Some(0xAA),
+            max_hamming: 1,
+            expected_uia_hash: Some(100),
+        },
+        SpeculativeStep {
+            step_index: 1,
+            action: "click_ok".into(),
+            expected_seat_epoch: 10,
+            expected_dhash: Some(0xBB),
+            max_hamming: 0,
+            expected_uia_hash: Some(200),
+        },
+        SpeculativeStep {
+            step_index: 2,
+            action: "confirm".into(),
+            expected_seat_epoch: 10,
+            expected_dhash: Some(0xCC),
+            max_hamming: 2,
+            expected_uia_hash: None,
+        },
+    ];
+
+    // Happy path: all 3 steps verified.
+    let ok_report = batcher
+        .execute_batch(10, &steps, |idx, _s| match idx {
+            0 => SpeculativeStepObservation {
+                actual_seat_epoch: 10,
+                actual_dhash: 0xAA ^ 1, // hamming 1 <= 1
+                actual_uia_hash: Some(100),
+                detail: "focused".into(),
+            },
+            1 => SpeculativeStepObservation {
+                actual_seat_epoch: 10,
+                actual_dhash: 0xBB,
+                actual_uia_hash: Some(200),
+                detail: "clicked".into(),
+            },
+            _ => SpeculativeStepObservation {
+                actual_seat_epoch: 10,
+                actual_dhash: 0xCC,
+                actual_uia_hash: None,
+                detail: "confirmed".into(),
+            },
+        })
+        .unwrap();
+    assert_eq!(ok_report.completed_steps, 3);
+    assert_eq!(ok_report.aborted_at_step, None);
+    assert!(!ok_report.escalated_to_tier3);
+
+    // Abort on first failed post-condition (step 1 dHash mismatch): step 2 must NOT run.
+    let mut called = Vec::new();
+    let fail_report = batcher
+        .execute_batch(10, &steps, |idx, _s| {
+            called.push(idx);
+            match idx {
+                0 => SpeculativeStepObservation {
+                    actual_seat_epoch: 10,
+                    actual_dhash: 0xAA,
+                    actual_uia_hash: Some(100),
+                    detail: "focused".into(),
+                },
+                _ => SpeculativeStepObservation {
+                    actual_seat_epoch: 10,
+                    actual_dhash: 0xFF, // mismatch!
+                    actual_uia_hash: Some(200),
+                    detail: "wrong_screen".into(),
+                },
+            }
+        })
+        .unwrap();
+    assert_eq!(called, vec![0, 1]);
+    assert_eq!(fail_report.completed_steps, 1);
+    assert_eq!(fail_report.aborted_at_step, Some(1));
+    assert!(fail_report.escalated_to_tier3);
+    assert_eq!(
+        fail_report.steps[1].status,
+        SpeculativeStepStatus::PostConditionFailed
+    );
+
+    // Seat epoch drift before step 0: executor must NOT run at all.
+    let mut drift_called = false;
+    let drift_report = batcher
+        .execute_batch(11, &steps, |_idx, _s| {
+            drift_called = true;
+            SpeculativeStepObservation {
+                actual_seat_epoch: 11,
+                actual_dhash: 0,
+                actual_uia_hash: None,
+                detail: String::new(),
+            }
+        })
+        .unwrap();
+    assert!(!drift_called);
+    assert_eq!(drift_report.completed_steps, 0);
+    assert_eq!(drift_report.aborted_at_step, Some(0));
+    assert!(drift_report.escalated_to_tier3);
+    assert_eq!(
+        drift_report.steps[0].status,
+        SpeculativeStepStatus::EpochDriftBeforeStep
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 10. JevBridgeVisionClient timeout, in_flight RAII, stderr, loopback IPC
+// ---------------------------------------------------------------------------
+
+#[test]
+fn jev_bridge_subprocess_timeout_stderr_and_in_flight_raii() {
+    let query = VisionQuery {
+        query_id: 404,
+        task: VisionTaskKind::Localize,
+        prompt: "save".into(),
+        crop: TileCrop {
+            rect: Rect {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2,
+            },
+            width: 2,
+            height: 2,
+            pixels_rgba: vec![128; 16],
+        },
+        confidence_threshold_milli: 700,
+        snapshot_revision: 1,
+        binding_id: 1,
+    };
+
+    // Subprocess timeout: spawn slow command with timeout_ms=50.
+    let mut timeout_client = JevBridgeVisionClient::default();
+    timeout_client.python_bin = if cfg!(windows) { "powershell" } else { "sleep" }.into();
+    timeout_client.bridge_module = "unused".into();
+    timeout_client.timeout_ms = 50;
+    let timeout_res = timeout_client.evaluate(&query);
+    assert_eq!(timeout_res.status, VisionQueryStatus::Unavailable);
+    assert_eq!(timeout_client.in_flight(), 0);
+    let reason = timeout_res.abstention_reason.unwrap_or_default();
+    assert!(
+        reason.contains("bridge_timeout")
+            || reason.contains("bridge_exit_nonzero")
+            || reason.contains("bridge_spawn_failed"),
+        "unexpected reason: {reason}"
+    );
+
+    // Nonexistent binary still leaves in_flight == 0.
+    let mut missing_bin_client = JevBridgeVisionClient::default();
+    missing_bin_client.python_bin = "definitely_nonexistent_fractalpus_bin_xyz".into();
+    let err_res = missing_bin_client.evaluate(&query);
+    assert_eq!(err_res.status, VisionQueryStatus::Unavailable);
+    assert_eq!(missing_bin_client.in_flight(), 0);
+    assert!(err_res
+        .abstention_reason
+        .as_deref()
+        .is_some_and(|r| r.contains("bridge_spawn_failed")));
+}
+
+#[test]
+fn jev_bridge_ipc_loopback_roundtrip_and_serde_json() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let req: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(req["query_id"], 55);
+        assert_eq!(req["prompt"], "submit");
+        let resp = r#"{"label":"submit_btn","confidence":0.91,"rect":{"x":4,"y":8,"width":40,"height":16}}"#;
+        stream.write_all(resp.as_bytes()).unwrap();
+        stream.write_all(b"\n").unwrap();
+        stream.flush().unwrap();
+    });
+
+    let mut client = JevBridgeVisionClient::default();
+    client.transport = VisionBridgeTransport::IpcLoopback { addr };
+    client.timeout_ms = 2_000;
+    let query = VisionQuery {
+        query_id: 55,
+        task: VisionTaskKind::Localize,
+        prompt: "submit".into(),
+        crop: TileCrop {
+            rect: Rect {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2,
+            },
+            width: 2,
+            height: 2,
+            pixels_rgba: vec![200; 16],
+        },
+        confidence_threshold_milli: 800,
+        snapshot_revision: 3,
+        binding_id: 9,
+    };
+
+    let res = client.evaluate(&query);
+    server.join().unwrap();
+
+    assert_eq!(res.status, VisionQueryStatus::Resolved);
+    assert_eq!(res.label.as_deref(), Some("submit_btn"));
+    assert_eq!(res.confidence_milli, 910);
+    assert_eq!(
+        res.localized_rect,
+        Some(Rect {
+            x: 4,
+            y: 8,
+            width: 40,
+            height: 16
+        })
+    );
+    assert_eq!(client.in_flight(), 0);
 }

@@ -7,6 +7,7 @@
 
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::sync::Arc;
 
 use windows::core::Interface;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
@@ -24,16 +25,18 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-    GetMonitorInfoW, MonitorFromWindow, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
+    GetMonitorInfoW, GetWindowDC, MonitorFromWindow, ReleaseDC, SelectObject, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    SRCCOPY,
 };
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetClientRect, GetWindowRect, IsWindow, WindowFromPoint, GA_ROOT,
+    GetAncestor, GetClientRect, GetWindowRect, IsIconic, IsWindow, WindowFromPoint, GA_ROOT,
 };
 
 use crate::platform::dxgi::{DxgiDuplicationSource, DxgiFrame};
 use crate::platform::PlatformError;
+use crate::world_state::{KillSwitch, SurfaceAllowlist, SurfaceId};
 
 const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
 const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -45,7 +48,40 @@ const DXGI_FRAME_TIMEOUT_MS: u32 = 16;
 pub enum CaptureBackendKind {
     DxgiDuplication,
     WindowBitBlt,
+    RustWgcHwnd,
+    RustDxgiHwnd,
+    RustPrintWindowHwnd,
 }
+
+impl CaptureBackendKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CaptureBackendKind::RustWgcHwnd => "rust_wgc_hwnd",
+            CaptureBackendKind::RustDxgiHwnd | CaptureBackendKind::DxgiDuplication => {
+                "rust_dxgi_hwnd"
+            }
+            CaptureBackendKind::RustPrintWindowHwnd | CaptureBackendKind::WindowBitBlt => {
+                "rust_printwindow_hwnd"
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CaptureRectKind {
+    Window(RECT),
+    Client(RECT),
+}
+
+impl CaptureRectKind {
+    fn rect(self) -> RECT {
+        match self {
+            CaptureRectKind::Window(r) | CaptureRectKind::Client(r) => r,
+        }
+    }
+}
+
+type StagingKey = (u32, u32, u32);
 
 /// Axis-aligned dirty rectangle in HWND-relative pixel coordinates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +107,7 @@ struct DxgiSession {
     context: ID3D11DeviceContext,
     duplication: IDXGIOutputDuplication,
     output_rect: RECT,
+    staging_cache: Option<(StagingKey, ID3D11Texture2D)>,
 }
 
 /// Live Windows pixel capture source scoped to a single authorized HWND.
@@ -81,6 +118,9 @@ pub struct WinDxgiDuplicationSource {
     seq: u64,
     backend: CaptureBackendKind,
     dxgi: Option<DxgiSession>,
+    kill_switch: Option<Arc<dyn KillSwitch>>,
+    surface_allowlist: Option<Arc<dyn SurfaceAllowlist>>,
+    allowlist_surface_id: Option<SurfaceId>,
     prev_pixels: Vec<u8>,
     prev_width: u32,
     prev_height: u32,
@@ -106,8 +146,8 @@ impl WinDxgiDuplicationSource {
         }
 
         let (dxgi, backend) = match try_init_dxgi(hwnd_val) {
-            Ok(session) => (Some(session), CaptureBackendKind::DxgiDuplication),
-            Err(_) => (None, CaptureBackendKind::WindowBitBlt),
+            Ok(session) => (Some(session), CaptureBackendKind::RustDxgiHwnd),
+            Err(_) => (None, CaptureBackendKind::RustPrintWindowHwnd),
         };
 
         Ok(Self {
@@ -117,10 +157,32 @@ impl WinDxgiDuplicationSource {
             seq: 0,
             backend,
             dxgi,
+            kill_switch: None,
+            surface_allowlist: None,
+            allowlist_surface_id: None,
             prev_pixels: Vec::new(),
             prev_width: 0,
             prev_height: 0,
         })
+    }
+
+    /// Attach fail-closed kill-switch and surface allowlist guards checked on every capture.
+    pub fn with_safety_guards(
+        mut self,
+        kill_switch: Arc<dyn KillSwitch>,
+        surface_allowlist: Arc<dyn SurfaceAllowlist>,
+    ) -> Self {
+        self.kill_switch = Some(kill_switch);
+        self.surface_allowlist = Some(surface_allowlist);
+        self.allowlist_surface_id = Some(SurfaceId(self.hwnd.0 as usize as u64));
+        self
+    }
+
+    /// Attempt Windows.Graphics.Capture (WGC) HWND capture.
+    ///
+    /// Fails closed because WinRT WGC features are not enabled in this build.
+    pub fn try_capture_wgc(&self) -> Result<PixelCaptureFrame, PlatformError> {
+        Err(PlatformError::BackendUnavailable("wgc_feature_disabled"))
     }
 
     /// Reject any attempt to broaden a window grant into a full-display grant.
@@ -135,60 +197,91 @@ impl WinDxgiDuplicationSource {
 
     /// Capture real 32-bpp BGRA pixels strictly cropped to the authorized HWND.
     pub fn capture_pixels(&mut self) -> Result<PixelCaptureFrame, PlatformError> {
+        if let Some(ks) = self.kill_switch.as_ref() {
+            if ks.is_engaged() {
+                return Err(PlatformError::KillSwitchActive);
+            }
+        }
+        if let Some(allowlist) = self.surface_allowlist.as_ref() {
+            let sid = self
+                .allowlist_surface_id
+                .unwrap_or_else(|| SurfaceId(self.hwnd.0 as usize as u64));
+            if !allowlist.is_allowed(sid) {
+                return Err(PlatformError::PermissionDenied("surface_not_allowed"));
+            }
+        }
         if !unsafe { IsWindow(self.hwnd).as_bool() } {
             return Err(PlatformError::CaptureLost);
         }
+        if unsafe { IsIconic(self.hwnd).as_bool() } {
+            return Err(PlatformError::BackendUnavailable("hwnd_minimized_or_occluded"));
+        }
 
-        let win_rect = read_window_rect(self.hwnd)?;
+        let rect_kind = read_window_rect(self.hwnd)?;
+        let win_rect = rect_kind.rect();
         let width = (win_rect.right - win_rect.left) as u32;
         let height = (win_rect.bottom - win_rect.top) as u32;
         if width == 0 || height == 0 {
             return Err(PlatformError::CaptureLost);
         }
 
-        let (bgra_pixels, used_backend) = match self.capture_via_dxgi(win_rect, width, height) {
-            Ok(DxgiCaptureOutcome::Pixels(pixels)) => (pixels, CaptureBackendKind::DxgiDuplication),
-            Ok(DxgiCaptureOutcome::UnchangedTimeout) => {
-                // Keep DXGI session alive across DXGI_ERROR_WAIT_TIMEOUT.
-                if !self.prev_pixels.is_empty()
-                    && self.prev_width == width
-                    && self.prev_height == height
-                {
-                    let pixels = self.prev_pixels.clone();
-                    let pixel_hash = fnv1a_64(&pixels);
-                    self.seq = self.seq.saturating_add(1);
-                    let frame = DxgiFrame {
-                        surface_id: self.surface_id.clone(),
-                        width,
-                        height,
-                        seq: self.seq,
-                        window_incarnation: self.window_incarnation,
-                    };
-                    return Ok(PixelCaptureFrame {
-                        frame,
-                        bgra_pixels: pixels,
-                        pixel_hash,
-                        dirty_rects: Vec::new(),
-                        backend: CaptureBackendKind::DxgiDuplication,
-                    });
+        let (bgra_pixels, used_backend) = match rect_kind {
+            CaptureRectKind::Client(_) => {
+                // GetClientRect is client-relative, not screen coordinates; use client DC fallback.
+                let pixels = capture_via_print_window_or_bitblt(self.hwnd, width, height, false)?;
+                (pixels, CaptureBackendKind::RustPrintWindowHwnd)
+            }
+            CaptureRectKind::Window(screen_rect) => {
+                match self.capture_via_dxgi(screen_rect, width, height) {
+                    Ok(DxgiCaptureOutcome::Pixels(pixels)) => {
+                        (pixels, CaptureBackendKind::RustDxgiHwnd)
+                    }
+                    Ok(DxgiCaptureOutcome::UnchangedTimeout) => {
+                        // Keep DXGI session alive across DXGI_ERROR_WAIT_TIMEOUT.
+                        if !self.prev_pixels.is_empty()
+                            && self.prev_width == width
+                            && self.prev_height == height
+                        {
+                            let pixels = self.prev_pixels.clone();
+                            let pixel_hash = fnv1a_64(&pixels);
+                            self.seq = self.seq.saturating_add(1);
+                            let frame = DxgiFrame {
+                                surface_id: self.surface_id.clone(),
+                                width,
+                                height,
+                                seq: self.seq,
+                                window_incarnation: self.window_incarnation,
+                            };
+                            return Ok(PixelCaptureFrame {
+                                frame,
+                                bgra_pixels: pixels,
+                                pixel_hash,
+                                dirty_rects: Vec::new(),
+                                backend: CaptureBackendKind::RustDxgiHwnd,
+                            });
+                        }
+                        let pixels =
+                            capture_via_print_window_or_bitblt(self.hwnd, width, height, true)?;
+                        (pixels, CaptureBackendKind::RustPrintWindowHwnd)
+                    }
+                    Ok(DxgiCaptureOutcome::UsePrintWindow) => {
+                        // Keep DXGI session alive; this frame requires HWND-isolated PrintWindow.
+                        let pixels =
+                            capture_via_print_window_or_bitblt(self.hwnd, width, height, true)?;
+                        (pixels, CaptureBackendKind::RustPrintWindowHwnd)
+                    }
+                    Err(PlatformError::AccessLost) => {
+                        if self.dxgi.is_some() {
+                            self.dxgi = None;
+                            self.backend = CaptureBackendKind::RustPrintWindowHwnd;
+                        }
+                        let pixels =
+                            capture_via_print_window_or_bitblt(self.hwnd, width, height, true)?;
+                        (pixels, CaptureBackendKind::RustPrintWindowHwnd)
+                    }
+                    Err(err) => return Err(err),
                 }
-                let pixels = capture_via_print_window_or_bitblt(self.hwnd, width, height)?;
-                (pixels, CaptureBackendKind::WindowBitBlt)
             }
-            Ok(DxgiCaptureOutcome::UsePrintWindow) => {
-                // Keep DXGI session alive; this frame requires HWND-isolated PrintWindow.
-                let pixels = capture_via_print_window_or_bitblt(self.hwnd, width, height)?;
-                (pixels, CaptureBackendKind::WindowBitBlt)
-            }
-            Err(PlatformError::AccessLost) => {
-                if self.dxgi.is_some() {
-                    self.dxgi = None;
-                    self.backend = CaptureBackendKind::WindowBitBlt;
-                }
-                let pixels = capture_via_print_window_or_bitblt(self.hwnd, width, height)?;
-                (pixels, CaptureBackendKind::WindowBitBlt)
-            }
-            Err(err) => return Err(err),
         };
 
         let pixel_hash = fnv1a_64(&bgra_pixels);
@@ -288,30 +381,38 @@ impl WinDxgiDuplicationSource {
             let crop_w = (crop_right - crop_left) as u32;
             let crop_h = (crop_bottom - crop_top) as u32;
 
-            let staging_desc = D3D11_TEXTURE2D_DESC {
-                Width: crop_w,
-                Height: crop_h,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_STAGING,
-                BindFlags: 0,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                MiscFlags: 0,
-            };
+            let staging_key: StagingKey = (crop_w, crop_h, DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32);
+            let staging_tex = match session.staging_cache.as_ref() {
+                Some((key, tex)) if *key == staging_key => tex.clone(),
+                _ => {
+                    let staging_desc = D3D11_TEXTURE2D_DESC {
+                        Width: crop_w,
+                        Height: crop_h,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Usage: D3D11_USAGE_STAGING,
+                        BindFlags: 0,
+                        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                        MiscFlags: 0,
+                    };
 
-            let mut staging_tex: Option<ID3D11Texture2D> = None;
-            unsafe {
-                session
-                    .device
-                    .CreateTexture2D(&staging_desc, None, Some(&mut staging_tex))
-                    .map_err(|_| PlatformError::CaptureLost)?;
-            }
-            let staging_tex = staging_tex.ok_or(PlatformError::CaptureLost)?;
+                    let mut created: Option<ID3D11Texture2D> = None;
+                    unsafe {
+                        session
+                            .device
+                            .CreateTexture2D(&staging_desc, None, Some(&mut created))
+                            .map_err(|_| PlatformError::CaptureLost)?;
+                    }
+                    let tex = created.ok_or(PlatformError::CaptureLost)?;
+                    session.staging_cache = Some((staging_key, tex.clone()));
+                    tex
+                }
+            };
 
             let src_box = D3D11_BOX {
                 left: box_left,
@@ -504,16 +605,17 @@ fn try_init_dxgi(hwnd: HWND) -> Result<DxgiSession, PlatformError> {
         context,
         duplication,
         output_rect,
+        staging_cache: None,
     })
 }
 
-fn read_window_rect(hwnd: HWND) -> Result<RECT, PlatformError> {
+fn read_window_rect(hwnd: HWND) -> Result<CaptureRectKind, PlatformError> {
     let mut rect = RECT::default();
     if unsafe { GetWindowRect(hwnd, &mut rect).is_ok() } {
         let w = rect.right - rect.left;
         let h = rect.bottom - rect.top;
         if w > 0 && h > 0 {
-            return Ok(rect);
+            return Ok(CaptureRectKind::Window(rect));
         }
     }
     let mut client = RECT::default();
@@ -521,7 +623,7 @@ fn read_window_rect(hwnd: HWND) -> Result<RECT, PlatformError> {
         let w = client.right - client.left;
         let h = client.bottom - client.top;
         if w > 0 && h > 0 {
-            return Ok(client);
+            return Ok(CaptureRectKind::Client(client));
         }
     }
     Err(PlatformError::CaptureLost)
@@ -531,8 +633,13 @@ fn capture_via_print_window_or_bitblt(
     hwnd: HWND,
     width: u32,
     height: u32,
+    use_window_dc: bool,
 ) -> Result<Vec<u8>, PlatformError> {
-    let hdc_win: HDC = unsafe { GetDC(hwnd) };
+    let hdc_win: HDC = if use_window_dc {
+        unsafe { GetWindowDC(hwnd) }
+    } else {
+        unsafe { GetDC(hwnd) }
+    };
     if hdc_win.0.is_null() {
         return Err(PlatformError::CaptureLost);
     }

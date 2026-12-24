@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import json
 import sys
@@ -11,6 +12,7 @@ MODULE_PATH = Path(__file__).resolve().parent.parent / "scripts" / "cul_research
 
 REQUIRED_CAPSULE_KEYS = {
     "url",
+    "final_url",
     "title",
     "headings",
     "text_blocks",
@@ -19,6 +21,7 @@ REQUIRED_CAPSULE_KEYS = {
     "console_errors",
     "elapsed_ms",
     "error",
+    "block_reason",
 }
 
 
@@ -29,6 +32,12 @@ def _load_module():
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
+
+
+def test_no_multitab_bench_or_unused_cdp_command():
+    source = MODULE_PATH.read_text(encoding="utf-8")
+    assert "cul_cdp_multitab_bench" not in source
+    assert "CDPCommand" not in source
 
 
 def test_mock_concurrent_multitab_fetch():
@@ -59,6 +68,163 @@ def test_mock_concurrent_multitab_fetch():
     for capsule in capsules:
         assert REQUIRED_CAPSULE_KEYS.issubset(capsule.keys())
         assert capsule["error"] is None
+        assert capsule["block_reason"] is None
+
+
+def test_max_concurrency_clamped_to_hard_cap():
+    mod = _load_module()
+    assert mod.HARD_CAP_TABS == 16
+    assert mod._clamp_max_concurrency(99) == 16
+    assert mod._clamp_max_concurrency(0) == 1
+
+    urls = [f"https://h{i}.example/p" for i in range(20)]
+    transport = mod.MockScoutCDPTransport(delay_s=0.03)
+    result = mod.scout_urls(
+        urls,
+        mode="mock",
+        max_concurrency=99,
+        mock_transport=transport,
+    )
+    assert result["urls_requested"] == 20
+    assert result["urls_succeeded"] == 20
+    assert transport.max_in_flight <= mod.HARD_CAP_TABS
+
+
+def test_per_host_semaphore_caps_same_host_concurrency():
+    mod = _load_module()
+    urls = [f"https://same.example/{i}" for i in range(4)]
+    transport = mod.MockScoutCDPTransport(delay_s=0.04)
+    result = mod.scout_urls(
+        urls,
+        mode="mock",
+        max_concurrency=8,
+        mock_transport=transport,
+    )
+    assert result["urls_succeeded"] == 4
+    assert transport.host_max_in_flight.get("same.example", 0) <= mod.MAX_CONCURRENCY_PER_HOST
+
+
+def test_ssrf_urls_blocked_without_calling_transport():
+    mod = _load_module()
+    urls = [
+        "http://169.254.169.254/latest/meta-data/",
+        "file:///etc/passwd",
+        "http://127.0.0.1:8080/admin",
+        "http://localhost/secret",
+    ]
+    transport = mod.MockScoutCDPTransport()
+    result = mod.scout_urls(
+        urls,
+        mode="mock",
+        max_concurrency=4,
+        mock_transport=transport,
+    )
+
+    assert transport.total_sent == 0
+    assert result["urls_requested"] == 4
+    assert result["urls_succeeded"] == 0
+    assert result["urls_failed"] == 4
+    for capsule in result["capsules"]:
+        assert capsule["block_reason"] == "BLOCKED_SSRF"
+        assert capsule["error"] is not None
+        assert "BLOCKED_SSRF" in capsule["error"]
+
+
+def test_robots_disallow_blocks_url():
+    mod = _load_module()
+    transport = mod.MockScoutCDPTransport()
+
+    def _disallow_robots(_robots_url: str) -> tuple[int, str]:
+        return 200, "User-agent: *\nDisallow: /private/\n"
+
+    result = mod.scout_urls(
+        ["https://docs.example/private/secret", "https://docs.example/public/ok"],
+        mode="mock",
+        strict_robots=True,
+        robots_fetcher=_disallow_robots,
+        mock_transport=transport,
+    )
+
+    by_url = {c["url"]: c for c in result["capsules"]}
+    assert by_url["https://docs.example/private/secret"]["block_reason"] == "BLOCKED_ROBOTS"
+    assert "BLOCKED_ROBOTS" in (by_url["https://docs.example/private/secret"]["error"] or "")
+    assert by_url["https://docs.example/public/ok"]["error"] is None
+    assert by_url["https://docs.example/public/ok"]["block_reason"] is None
+
+
+def test_captcha_and_auth_detection_fail_closed():
+    mod = _load_module()
+    fixtures = {
+        "https://captcha.example/page": {
+            "title": "Just a moment...",
+            "headings": ["Checking your browser"],
+            "text_blocks": ["Verify you are human to continue."],
+            "code_blocks": ["secret-should-be-cleared"],
+            "links": [{"text": "next", "href": "https://captcha.example/next"}],
+            "console_errors": [],
+        },
+        "https://auth.example/page": {
+            "title": "Sign in",
+            "headings": ["Login"],
+            "text_blocks": ["Sign in to continue to the dashboard."],
+            "code_blocks": ["secret-should-be-cleared"],
+            "links": [],
+            "console_errors": [],
+        },
+    }
+    result = mod.scout_urls(
+        ["https://captcha.example/page", "https://auth.example/page"],
+        mode="mock",
+        mock_transport=mod.MockScoutCDPTransport(fixtures=fixtures),
+    )
+
+    by_url = {c["url"]: c for c in result["capsules"]}
+    cap = by_url["https://captcha.example/page"]
+    assert cap["block_reason"] == "BLOCKED_BY_CAPTCHA"
+    assert "BLOCKED_BY_CAPTCHA" in (cap["error"] or "")
+    assert cap["text_blocks"] == []
+    assert cap["code_blocks"] == []
+
+    auth = by_url["https://auth.example/page"]
+    assert auth["block_reason"] == "AUTH_REQUIRED"
+    assert "AUTH_REQUIRED" in (auth["error"] or "")
+    assert auth["text_blocks"] == []
+    assert auth["code_blocks"] == []
+
+
+def test_normalize_capsule_strips_zero_width_and_caps_chars():
+    mod = _load_module()
+    raw_zw = {
+        "title": "Hello\u200bWorld\ufeff",
+        "headings": ["A" * 5000],
+        "text_blocks": ["B" * 5000],
+        "code_blocks": ["code\u200d\u2060block"],
+        "links": [{"text": "x\u200c", "href": "https://a.example"}],
+        "console_errors": ["err\u200b"],
+    }
+    capsule = mod._normalize_capsule("https://a.example", raw_zw)
+    assert capsule["title"] == "HelloWorld"
+    assert len(capsule["headings"][0]) == mod.MAX_BLOCK_CHARS
+    assert len(capsule["text_blocks"][0]) == mod.MAX_BLOCK_CHARS
+    assert capsule["code_blocks"] == ["codeblock"]
+    assert capsule["links"] == [{"text": "x", "href": "https://a.example"}]
+    assert capsule["console_errors"] == ["err"]
+
+    raw_budget = {
+        "title": "Budget",
+        "headings": ["H" * 5000],
+        "text_blocks": ["B" * 5000 for _ in range(25)],
+        "code_blocks": ["should_be_trimmed_by_budget"],
+    }
+    budgeted = mod._normalize_capsule("https://a.example", raw_budget)
+    total_chars = (
+        len(budgeted["title"])
+        + sum(len(x) for x in budgeted["headings"])
+        + sum(len(x) for x in budgeted["text_blocks"])
+        + sum(len(x) for x in budgeted["code_blocks"])
+    )
+    assert total_chars <= mod.MAX_PAGE_CHARS
+    assert budgeted["code_blocks"] == []
 
 
 def test_deterministic_json_output():
@@ -139,6 +305,7 @@ def test_cli_urls_and_out(tmp_path: Path):
             "https://b.example",
             "--mode",
             "mock",
+            "--no-strict-robots",
             "--out",
             str(out_file),
         ]
@@ -197,8 +364,6 @@ def test_no_sys_path_mutation():
 
 
 def test_wait_for_dom_ready_before_capsule_eval():
-    import asyncio
-
     mod = _load_module()
 
     class _FakeMgr:
@@ -280,7 +445,9 @@ def test_cache_different_inputs_different_hash():
     k3 = mod.compute_cache_key(["https://a.example"], mode="live", timeout_s=15.0, max_concurrency=8)
     k4 = mod.compute_cache_key(["https://a.example"], mode="mock", timeout_s=30.0, max_concurrency=8)
     k5 = mod.compute_cache_key(["https://a.example"], mode="mock", timeout_s=15.0, max_concurrency=4)
-    assert len({k1, k2, k3, k4, k5}) == 5
+    assert len({k1, k2, k3}) == 3
+    # Schema v2 keys are hermetic across hosts: non-semantic knobs are ignored.
+    assert k1 == k4 == k5
 
 
 def test_cache_ttl_expiry(tmp_path: Path):

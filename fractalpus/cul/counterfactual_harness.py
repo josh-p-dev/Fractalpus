@@ -1,6 +1,6 @@
 """Multi-tab CDP counterfactual UI verification harness.
 
-Runs 10 isolated Cockpit UI HTML/DOM variants (2 clean negative controls and
+Runs 10 isolated Target UI HTML/DOM variants (2 clean negative controls and
 8 positive defect variants) against an owned headless Chromium instance via
 flattened CDP sessions, supporting sequential, parallel, and dual-mode speedup
 benchmarking plus blind external rubric scoring.
@@ -21,6 +21,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from fractalpus.cul.cdp_channel import (
     CDPChannelManager,
@@ -29,9 +30,10 @@ from fractalpus.cul.cdp_channel import (
     WebSocketCDPTransport,
     find_chromium_executable,
     has_websockets,
+    probe_rendered_browser,
 )
+from fractalpus.cul.defect_ticket import detect_html_defects
 from fractalpus.cul.hybrid_dispatch import get_foreground_window, get_window_pid
-from fractalpus.cul.visual_hunt import detect_html_defects, probe_rendered_browser
 
 __all__ = [
     "COUNTERFACTUAL_VARIANTS",
@@ -85,7 +87,7 @@ class VariantOutcome:
     predicted: str
     passed: bool
     duration_s: float
-    focus_theft_events: int
+    focus_theft_events: int | None
     error: str | None
     defect_count: int
     categories: list[str]
@@ -97,7 +99,7 @@ class VariantOutcome:
             "predicted": self.predicted,
             "pass": self.passed,
             "duration_s": round(self.duration_s, 6),
-            "focus_theft_events": int(self.focus_theft_events),
+            "focus_theft_events": None if self.focus_theft_events is None else int(self.focus_theft_events),
             "error": self.error,
             "defect_count": int(self.defect_count),
             "categories": list(self.categories),
@@ -111,11 +113,12 @@ class CounterfactualReceipt:
     schema_version: str = "1.0"
     mode: str = "both"
     ok: bool = False
+    aborted: bool = False
     errors_count: int = 0
     correct_outcomes_per_min: float = 0.0
     false_positives: int = 0
     false_negatives: int = 0
-    owned_pid_focus_theft_events: int = 0
+    owned_pid_focus_theft_events: int | None = None
     total_cost: float = 0.0
     sequential_vs_parallel_speedup: float = 0.0
     variants: list[dict[str, Any]] = field(default_factory=list)
@@ -131,11 +134,16 @@ class CounterfactualReceipt:
             "schema_version": self.schema_version,
             "mode": self.mode,
             "ok": bool(self.ok),
+            "aborted": bool(self.aborted),
             "errors_count": int(self.errors_count),
             "correct_outcomes_per_min": round(self.correct_outcomes_per_min, 3),
             "false_positives": int(self.false_positives),
             "false_negatives": int(self.false_negatives),
-            "owned_pid_focus_theft_events": int(self.owned_pid_focus_theft_events),
+            "owned_pid_focus_theft_events": (
+                None
+                if self.owned_pid_focus_theft_events is None
+                else int(self.owned_pid_focus_theft_events)
+            ),
             "total_cost": float(self.total_cost),
             "sequential_vs_parallel_speedup": round(self.sequential_vs_parallel_speedup, 4),
             "variants": list(self.variants),
@@ -154,12 +162,12 @@ class CounterfactualReceipt:
         return payload
 
 
-def _wrap_cockpit_html(
+def _wrap_target_html(
     title: str,
     body_inner: str,
     *,
     extra_css: str = "",
-    extra_script: str = "<script>window.__cockpitReady = true;</script>",
+    extra_script: str = "<script>window.__targetReady = true;</script>",
 ) -> str:
     return (
         "<!DOCTYPE html>"
@@ -188,11 +196,11 @@ COUNTERFACTUAL_VARIANTS: tuple[CounterfactualVariant, ...] = (
     CounterfactualVariant(
         id="v01_baseline_healthy",
         expected="pass",
-        description="Healthy Cockpit baseline with visible CTA, accessible input, balanced scripts.",
-        html=_wrap_cockpit_html(
-            "Cockpit Baseline",
+        description="Healthy Target UI baseline with visible CTA, accessible input, balanced scripts.",
+        html=_wrap_target_html(
+            "Target Baseline",
             '<div class="panel">'
-            '<h1>Swarm Cockpit</h1>'
+            '<h1>Target UI</h1>'
             '<span id="status-badge" class="badge">READY</span> '
             '<input id="mission-filter" class="field" type="text" aria-label="Filter missions" placeholder="Filter missions">'
             '<button id="launch-btn" class="cta" aria-label="Launch Mission">Launch Mission</button>'
@@ -203,8 +211,8 @@ COUNTERFACTUAL_VARIANTS: tuple[CounterfactualVariant, ...] = (
         id="v02_clean_alternate_theme",
         expected="pass",
         description="Healthy compact alternate theme control with distinct IDs and high contrast.",
-        html=_wrap_cockpit_html(
-            "Cockpit Compact",
+        html=_wrap_target_html(
+            "Target Compact",
             '<section class="panel">'
             '<h2>Compact Control Deck</h2>'
             '<span id="deck-status" class="badge">ONLINE</span> '
@@ -219,7 +227,7 @@ COUNTERFACTUAL_VARIANTS: tuple[CounterfactualVariant, ...] = (
         id="v03_hidden_primary_cta",
         expected="defect",
         description="Primary CTA #launch-btn hidden via display:none.",
-        html=_wrap_cockpit_html(
+        html=_wrap_target_html(
             "Hidden CTA",
             '<div class="panel">'
             '<span id="status-badge" class="badge">READY</span> '
@@ -231,7 +239,7 @@ COUNTERFACTUAL_VARIANTS: tuple[CounterfactualVariant, ...] = (
         id="v04_hidden_ancestor_panel",
         expected="defect",
         description="Interactive button nested inside a visibility:hidden ancestor.",
-        html=_wrap_cockpit_html(
+        html=_wrap_target_html(
             "Hidden Ancestor",
             '<div class="panel" style="visibility:hidden">'
             '<button id="launch-btn" class="cta" aria-label="Launch Mission">Launch Mission</button>'
@@ -242,7 +250,7 @@ COUNTERFACTUAL_VARIANTS: tuple[CounterfactualVariant, ...] = (
         id="v05_zero_contrast_badge",
         expected="defect",
         description="Status badge with white text on white background (zero contrast).",
-        html=_wrap_cockpit_html(
+        html=_wrap_target_html(
             "Zero Contrast",
             '<div class="panel">'
             '<span id="status-badge" style="color:#fff; background:#fff">READY</span> '
@@ -254,7 +262,7 @@ COUNTERFACTUAL_VARIANTS: tuple[CounterfactualVariant, ...] = (
         id="v06_clipped_overflow_card",
         expected="defect",
         description="Card container with overflow:hidden and fixed 20px width clipping content.",
-        html=_wrap_cockpit_html(
+        html=_wrap_target_html(
             "Clipped Card",
             '<div class="panel" style="overflow:hidden; width:20px">'
             '<button id="launch-btn" class="cta" aria-label="Launch Mission">Launch Mission</button>'
@@ -265,7 +273,7 @@ COUNTERFACTUAL_VARIANTS: tuple[CounterfactualVariant, ...] = (
         id="v07_disabled_primary_cta",
         expected="defect",
         description="Primary button #launch-btn has disabled attribute.",
-        html=_wrap_cockpit_html(
+        html=_wrap_target_html(
             "Disabled CTA",
             '<div class="panel">'
             '<span id="status-badge" class="badge">BLOCKED</span> '
@@ -277,7 +285,7 @@ COUNTERFACTUAL_VARIANTS: tuple[CounterfactualVariant, ...] = (
         id="v08_missing_aria_input",
         expected="defect",
         description="Text input lacking aria-label, placeholder, title, and id.",
-        html=_wrap_cockpit_html(
+        html=_wrap_target_html(
             "Missing Aria",
             '<div class="panel">'
             '<input type="text">'
@@ -289,7 +297,7 @@ COUNTERFACTUAL_VARIANTS: tuple[CounterfactualVariant, ...] = (
         id="v09_duplicate_id_selector",
         expected="defect",
         description="Two buttons sharing id='launch-btn' causing ambiguous selector.",
-        html=_wrap_cockpit_html(
+        html=_wrap_target_html(
             "Duplicate ID",
             '<div class="panel">'
             '<button id="launch-btn" class="cta" aria-label="Launch Primary">Launch Primary</button>'
@@ -301,12 +309,12 @@ COUNTERFACTUAL_VARIANTS: tuple[CounterfactualVariant, ...] = (
         id="v10_unbalanced_script_dom",
         expected="defect",
         description="Unbalanced <script> tag breaking DOM sanity.",
-        html=_wrap_cockpit_html(
+        html=_wrap_target_html(
             "Unbalanced Script",
             '<div class="panel">'
             '<button id="launch-btn" class="cta" aria-label="Launch Mission">Launch Mission</button>'
             '</div>',
-            extra_script="<script>window.__cockpitReady = true;",
+            extra_script="<script>window.__targetReady = true;",
         ),
     ),
 )
@@ -388,7 +396,7 @@ _DOM_INVARIANT_JS = r"""(() => {
   const swallowedClosing = Array.from(document.scripts).some(
     (s) => /<\/(body|html)\s*>/i.test(s.textContent || '')
   );
-  if (swallowedClosing || window.__cockpitReady !== true) {
+  if (swallowedClosing || window.__targetReady !== true) {
     add('unbalanced_script');
   }
 
@@ -493,13 +501,50 @@ def load_external_rubric(rubric_path: Path) -> dict[str, Any]:
     }
 
 
-def _check_focus_theft(before_hwnd: int | None, after_hwnd: int | None, owned_pid: int | None) -> int:
+def _check_focus_theft(
+    before_hwnd: int | None, after_hwnd: int | None, owned_pid: int | None
+) -> int | None:
     if owned_pid is None or before_hwnd is None or after_hwnd is None:
-        return 0
+        return None
     if before_hwnd == after_hwnd:
         return 0
     after_pid = get_window_pid(after_hwnd)
+    if after_pid is None:
+        return None
     return 1 if after_pid == owned_pid else 0
+
+
+def _build_pinned_allowlist(base_url: str) -> TargetAllowlist:
+    parsed = urlsplit(base_url.strip())
+    origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}" if parsed.scheme and parsed.netloc else ""
+    return TargetAllowlist(allowed_origins=(origin,) if origin else ())
+
+
+def _is_trusted_loopback_url(url: str) -> bool:
+    raw = (url or "").strip()
+    if not raw:
+        return False
+    parsed = urlsplit(raw)
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    host = (parsed.hostname or "").lower()
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def _is_kill_switch_tripped(
+    kill_switch_active: bool,
+    kill_switch_check: Callable[[], bool] | None,
+) -> bool:
+    if kill_switch_active:
+        return True
+    if kill_switch_check is None:
+        return False
+    try:
+        return bool(kill_switch_check())
+    except Exception:
+        return True
 
 
 class _VariantHTTPHandler(http.server.BaseHTTPRequestHandler):
@@ -556,7 +601,7 @@ async def _evaluate_single_tab(
     session_id = ""
     error: str | None = None
     cdp_categories: list[str] = []
-    focus_theft = 0
+    focus_theft: int | None = None
 
     try:
         target = browser.new_target("about:blank")
@@ -655,7 +700,9 @@ async def _run_browser_mode_async(
     t_start = time.perf_counter()
     with OwnedBrowser(headless=headless, startup_timeout=timeout) as browser:
         async with WebSocketCDPTransport(browser.browser_ws_url, connect_timeout=timeout) as transport:
-            manager = CDPChannelManager(transport, allowlist=TargetAllowlist(allow_all_origins=True))
+            manager = CDPChannelManager(
+                transport, allowlist=_build_pinned_allowlist(base_url)
+            )
             if parallel:
                 outcomes = list(
                     await asyncio.gather(
@@ -683,7 +730,7 @@ def _score_outcomes(
     *,
     expected_ids: set[str] | None = None,
     rubric_expected: dict[str, str] | None = None,
-) -> tuple[list[dict[str, Any]], int, int, int, int, int]:
+) -> tuple[list[dict[str, Any]], int, int, int, int, int | None]:
     outcome_ids = {item.id for item in outcomes}
     if rubric_expected is not None:
         unmatched = sorted(set(rubric_expected.keys()) - outcome_ids)
@@ -699,7 +746,7 @@ def _score_outcomes(
     fn = 0
     correct = 0
     errors_count = 0
-    focus_theft_total = 0
+    focus_theft_total: int | None = 0
 
     for item in outcomes:
         expected = (
@@ -716,7 +763,10 @@ def _score_outcomes(
             fp += 1
         elif item.error is None and item.predicted == "pass" and expected == "defect":
             fn += 1
-        focus_theft_total += item.focus_theft_events
+        if item.focus_theft_events is None or focus_theft_total is None:
+            focus_theft_total = None
+        else:
+            focus_theft_total += item.focus_theft_events
         rows.append(
             {
                 "id": item.id,
@@ -724,7 +774,9 @@ def _score_outcomes(
                 "predicted": item.predicted,
                 "pass": passed,
                 "duration_s": round(item.duration_s, 6),
-                "focus_theft_events": int(item.focus_theft_events),
+                "focus_theft_events": (
+                    None if item.focus_theft_events is None else int(item.focus_theft_events)
+                ),
                 "error": item.error,
                 "defect_count": int(item.defect_count),
                 "categories": list(item.categories),
@@ -739,7 +791,7 @@ def _summarize_mode_receipt(
     *,
     expected_ids: set[str],
     rubric_expected: dict[str, str] | None = None,
-) -> tuple[dict[str, Any], int, int, int, int, int]:
+) -> tuple[dict[str, Any], int, int, int, int, int | None]:
     rows, correct, fp, fn, errors_count, focus_theft = _score_outcomes(
         outcomes, expected_ids=expected_ids, rubric_expected=rubric_expected
     )
@@ -764,6 +816,9 @@ def run_counterfactual_harness(
     timeout: float = 15.0,
     variants: Sequence[CounterfactualVariant] = COUNTERFACTUAL_VARIANTS,
     runner: Callable[..., tuple[list[VariantOutcome], float]] | None = None,
+    kill_switch_active: bool = False,
+    kill_switch_check: Callable[[], bool] | None = None,
+    daemon_url: str | None = None,
 ) -> CounterfactualReceipt:
     """Execute the counterfactual harness and return a structured receipt."""
     if mode not in ("sequential", "parallel", "both"):
@@ -774,6 +829,28 @@ def run_counterfactual_harness(
     if rubric_path is not None:
         rubric_info = load_external_rubric(rubric_path)
         rubric_expected = rubric_info["expected_by_id"]
+
+    if daemon_url is not None and not _is_trusted_loopback_url(daemon_url):
+        return CounterfactualReceipt(
+            schema_version="1.0",
+            mode=mode,
+            ok=False,
+            aborted=False,
+            errors_count=1,
+            rubric_applied=bool(rubric_info and rubric_info.get("rubric_loaded")),
+            rubric_path=str(rubric_info["rubric_path"]) if rubric_info else None,
+        )
+
+    if _is_kill_switch_tripped(kill_switch_active, kill_switch_check):
+        return CounterfactualReceipt(
+            schema_version="1.0",
+            mode=mode,
+            ok=False,
+            aborted=True,
+            errors_count=0,
+            rubric_applied=bool(rubric_info and rubric_info.get("rubric_loaded")),
+            rubric_path=str(rubric_info["rubric_path"]) if rubric_info else None,
+        )
 
     expected_ids = {v.id for v in variants}
 
@@ -799,6 +876,16 @@ def run_counterfactual_harness(
             par_s: float | None = None
             if mode in ("sequential", "both"):
                 seq_outcomes, seq_s = _exec(False)
+            if _is_kill_switch_tripped(kill_switch_active, kill_switch_check):
+                return CounterfactualReceipt(
+                    schema_version="1.0",
+                    mode=mode,
+                    ok=False,
+                    aborted=True,
+                    errors_count=0,
+                    rubric_applied=bool(rubric_info and rubric_info.get("rubric_loaded")),
+                    rubric_path=str(rubric_info["rubric_path"]) if rubric_info else None,
+                )
             if mode in ("parallel", "both"):
                 par_outcomes, par_s = _exec(True)
         finally:
@@ -811,6 +898,16 @@ def run_counterfactual_harness(
         par_s = None
         if mode in ("sequential", "both"):
             seq_outcomes, seq_s = runner(variants=variants, parallel=False, headless=headless)
+        if _is_kill_switch_tripped(kill_switch_active, kill_switch_check):
+            return CounterfactualReceipt(
+                schema_version="1.0",
+                mode=mode,
+                ok=False,
+                aborted=True,
+                errors_count=0,
+                rubric_applied=bool(rubric_info and rubric_info.get("rubric_loaded")),
+                rubric_path=str(rubric_info["rubric_path"]) if rubric_info else None,
+            )
         if mode in ("parallel", "both"):
             par_outcomes, par_s = runner(variants=variants, parallel=True, headless=headless)
 
@@ -818,8 +915,8 @@ def run_counterfactual_harness(
     par_receipt: dict[str, Any] | None = None
     seq_errors = 0
     par_errors = 0
-    seq_theft = 0
-    par_theft = 0
+    seq_theft: int | None = None
+    par_theft: int | None = None
 
     if seq_outcomes is not None and seq_s is not None:
         seq_receipt, seq_correct, seq_fp, seq_fn, seq_errors, seq_theft = _summarize_mode_receipt(
@@ -830,6 +927,7 @@ def run_counterfactual_harness(
             par_outcomes, par_s, expected_ids=expected_ids, rubric_expected=rubric_expected
         )
 
+    total_theft: int | None
     if mode == "both":
         assert seq_receipt is not None and par_receipt is not None
         assert seq_s is not None and par_s is not None
@@ -839,7 +937,10 @@ def run_counterfactual_harness(
         fp = par_fp
         fn = par_fn
         total_errors = seq_errors + par_errors
-        total_theft = seq_theft + par_theft
+        if seq_theft is None or par_theft is None:
+            total_theft = None
+        else:
+            total_theft = seq_theft + par_theft
         overall_ok = bool(seq_receipt["ok"] and par_receipt["ok"])
         speedup = (seq_s / max(par_s, 1e-6)) if overall_ok else 0.0
     elif mode == "parallel":

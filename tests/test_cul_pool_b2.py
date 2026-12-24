@@ -14,6 +14,7 @@ from fractalpus.cul_pool import (
     BACKEND_LOCAL_DESKTOP_EXCLUSIVE,
     BACKEND_VIRTUAL_DISPLAY_CONTAINER,
     BackendHandle,
+    CulPoolError,
     CulSessionPool,
     ExclusiveLeaseContentionError,
     FencingViolationError,
@@ -111,6 +112,7 @@ def _make_pool(
     drivers: list[Any] | None = None,
     default_ttl_sec: float = 30.0,
     clock_monotonic: Any = None,
+    allow_simulated: bool = True,
 ) -> tuple[CulSessionPool, Path, Path]:
     kill_switch_path = tmp_path / "cul_kill_switch"
     telemetry_path = tmp_path / "cul_pool_telemetry.jsonl"
@@ -120,6 +122,7 @@ def _make_pool(
         telemetry_path=telemetry_path,
         default_ttl_sec=default_ttl_sec,
         clock_monotonic=clock_monotonic,
+        allow_simulated=allow_simulated,
     )
     return pool, kill_switch_path, telemetry_path
 
@@ -395,9 +398,9 @@ def test_honest_telemetry_counters_and_jsonl_schema(tmp_path: Path) -> None:
 
 
 def test_context_manager_clean_teardown_no_leaked_handles(tmp_path: Path) -> None:
-    cdp_driver = _TrackingDriver(HeadlessBrowserCdpDriver())
-    vdisp_driver = _TrackingDriver(VirtualDisplayContainerDriver())
-    local_driver = _TrackingDriver(LocalDesktopExclusiveDriver())
+    cdp_driver = _TrackingDriver(HeadlessBrowserCdpDriver(allow_simulated=True))
+    vdisp_driver = _TrackingDriver(VirtualDisplayContainerDriver(allow_simulated=True))
+    local_driver = _TrackingDriver(LocalDesktopExclusiveDriver(allow_simulated=True))
 
     kill_switch_path = tmp_path / "cul_kill_switch"
     telemetry_path = tmp_path / "cul_pool_telemetry.jsonl"
@@ -406,6 +409,7 @@ def test_context_manager_clean_teardown_no_leaked_handles(tmp_path: Path) -> Non
         drivers=[cdp_driver, vdisp_driver, local_driver],
         kill_switch_path=kill_switch_path,
         telemetry_path=telemetry_path,
+        allow_simulated=True,
     ) as pool:
         pool.acquire(agent_id="ctx-cdp-1", preferred_backend=BACKEND_HEADLESS_BROWSER_CDP)
         pool.acquire(agent_id="ctx-cdp-2", preferred_backend=BACKEND_HEADLESS_BROWSER_CDP)
@@ -829,7 +833,7 @@ def test_hung_driver_execute_does_not_block_kill_switch(tmp_path: Path) -> None:
             unblock.wait(timeout=5.0)
             return super().execute(handle, action_kind, payload)
 
-    driver = _HungDriver(HeadlessBrowserCdpDriver())
+    driver = _HungDriver(HeadlessBrowserCdpDriver(allow_simulated=True))
     pool, _, _ = _make_pool(tmp_path, drivers=[driver])
     try:
         lease = pool.acquire(
@@ -916,3 +920,83 @@ def test_builtin_drivers_mark_simulated_and_honest_counters(tmp_path: Path) -> N
         pool.release(lease.session_id, lease.fencing_token)
     finally:
         pool.close()
+
+
+def test_default_pool_and_drivers_fail_closed_for_simulated(tmp_path: Path) -> None:
+    # Default CulSessionPool (allow_simulated=False) fails closed on execute_action
+    pool = CulSessionPool(
+        kill_switch_path=tmp_path / "ks_default",
+        telemetry_path=tmp_path / "tel_default.jsonl",
+    )
+    try:
+        lease = pool.acquire(
+            agent_id="default-sim-agent",
+            preferred_backend=BACKEND_HEADLESS_BROWSER_CDP,
+        )
+        with pytest.raises(CulPoolError, match="simulated"):
+            pool.execute_action(
+                lease.session_id, lease.fencing_token, "click", {"x": 1, "y": 2}
+            )
+        status = pool.status()
+        assert status["failed_actions"] == 1
+        assert status["succeeded_actions"] == 0
+        pool.release(lease.session_id, lease.fencing_token)
+    finally:
+        pool.close()
+
+    # Standalone default drivers fail closed when allow_simulated=False
+    for drv in (
+        HeadlessBrowserCdpDriver(),
+        VirtualDisplayContainerDriver(),
+        LocalDesktopExclusiveDriver(),
+    ):
+        handle = drv.allocate("sess-1", "agent-1")
+        with pytest.raises(CulPoolError, match="simulated"):
+            drv.execute(handle, "click", {"x": 1, "y": 2})
+
+    # Injected custom driver returning simulated=True is rejected when allow_simulated=False
+    class _SimCustomDriver:
+        @property
+        def name(self) -> str:
+            return "custom_sim"
+
+        @property
+        def max_concurrency(self) -> int:
+            return 2
+
+        @property
+        def physical_cursor_shared(self) -> bool:
+            return False
+
+        def allocate(self, session_id: str, agent_id: str) -> BackendHandle:
+            return BackendHandle(session_id, self.name, f"custom://{session_id}")
+
+        def execute(
+            self,
+            handle: BackendHandle,
+            action_kind: str,
+            payload: dict[str, Any] | None = None,
+        ) -> dict[str, Any]:
+            return {"status": "ok", "simulated": True}
+
+        def close_handle(self, handle: BackendHandle) -> None:
+            handle.closed = True
+
+    custom_pool = CulSessionPool(
+        drivers=[_SimCustomDriver()],
+        kill_switch_path=tmp_path / "ks_custom",
+        telemetry_path=tmp_path / "tel_custom.jsonl",
+        allow_simulated=False,
+    )
+    try:
+        lease = custom_pool.acquire(agent_id="custom-agent", preferred_backend="custom_sim")
+        with pytest.raises(CulPoolError, match="[Ss]imulated"):
+            custom_pool.execute_action(
+                lease.session_id, lease.fencing_token, "click", {"x": 1, "y": 2}
+            )
+        status = custom_pool.status()
+        assert status["failed_actions"] == 1
+        assert status["succeeded_actions"] == 0
+        custom_pool.release(lease.session_id, lease.fencing_token)
+    finally:
+        custom_pool.close()

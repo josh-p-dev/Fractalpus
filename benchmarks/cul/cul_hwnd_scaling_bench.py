@@ -7,8 +7,8 @@ message-pump thread, and concurrently posts custom WM_APP messages via
 PostMessageW while verifying zero cursor or foreground stealing.
 
 Usage:
-    python scripts/cul_hwnd_scaling_bench.py
-    python scripts/cul_hwnd_scaling_bench.py --windows 1,2,4,8 --messages-per-window 10000 --output scaling.json
+    python benchmarks/cul/cul_hwnd_scaling_bench.py
+    python benchmarks/cul/cul_hwnd_scaling_bench.py --windows 1,2,4,8 --messages-per-window 10000 --output scaling.json
 """
 
 from __future__ import annotations

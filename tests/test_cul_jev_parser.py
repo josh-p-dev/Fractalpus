@@ -65,6 +65,7 @@ def test_live_mocked_jev_path() -> None:
 
 
 def test_live_fallback_on_error() -> None:
+    """NC-P4-01: live=True must fail closed with RuntimeError when jev_fn raises."""
     def broken_jev(_payload: dict, _questions: list[dict]) -> dict:
         raise RuntimeError("API unreachable")
 
@@ -75,15 +76,13 @@ def test_live_fallback_on_error() -> None:
             "text": "Critical CVE vulnerability and regression risk in parser.",
         }
     ]
-    result = cul_jev_parser.parse_capsules(
-        capsules,
-        "parser security",
-        live=True,
-        jev_fn=broken_jev,
-    )
-    assert result["jev_mode"] == "fallback"
-    assert result["kept_count"] == 1
-    assert result["evidence"][0]["category"] == "risk"
+    with pytest.raises(RuntimeError, match="API unreachable"):
+        cul_jev_parser.parse_capsules(
+            capsules,
+            "parser security",
+            live=True,
+            jev_fn=broken_jev,
+        )
 
 
 def test_offline_fallback_all_five_categories() -> None:
@@ -342,7 +341,7 @@ def test_live_jev_decision_envelope_cache_hit() -> None:
 
 
 def test_live_jev_decision_non_ok_status_fallback() -> None:
-    """Regression test: JevDecision with status != 'ok' falls back cleanly."""
+    """NC-P4-01: JevDecision with status != 'ok' must fail closed with RuntimeError."""
     from dataclasses import dataclass
 
     @dataclass
@@ -369,11 +368,253 @@ def test_live_jev_decision_non_ok_status_fallback() -> None:
             cache_hit=True,
         )
 
-    item = cul_jev_parser.classify_capsule(
-        capsule,
-        "latency benchmark",
-        live=True,
-        jev_fn=jev_error_decision_fn,
+    with pytest.raises(RuntimeError, match="status is 'error'"):
+        cul_jev_parser.classify_capsule(
+            capsule,
+            "latency benchmark",
+            live=True,
+            jev_fn=jev_error_decision_fn,
+        )
+
+
+def test_html_parser_strips_dangerous_tags_and_zero_width() -> None:
+    raw_html = (
+        "<html><head><style>.hidden{display:none}</style>"
+        "<script>alert('xss'); var secret = 1;</script></head>"
+        "<body><div>Hello\u200bworld\u200c!\u200d</div>"
+        "<noscript>Enable JS</noscript>"
+        "<template><p>Hidden template</p></template>"
+        "<p>\ufeffVisible\u2060 content</p></body></html>"
     )
-    assert item["jev_mode"] == "fallback"
-    assert item["cache_hit"] is False
+    cleaned = cul_jev_parser._strip_html(raw_html)
+    assert "alert" not in cleaned
+    assert "secret" not in cleaned
+    assert "display:none" not in cleaned
+    assert "Enable JS" not in cleaned
+    assert "Hidden template" not in cleaned
+    for zw in ("\u200b", "\u200c", "\u200d", "\u2060", "\ufeff"):
+        assert zw not in cleaned
+    assert "Helloworld!" in cleaned
+    assert "Visible content" in cleaned
+
+
+def test_jev_receipt_synthesized_and_real_attrs() -> None:
+    from dataclasses import dataclass
+
+    @dataclass
+    class MinimalDecision:
+        status: str
+        answer: dict
+        cache_hit: bool = False
+
+    @dataclass
+    class RichDecision:
+        status: str
+        answer: dict
+        cache_hit: bool = True
+        call_id: str = "call-123"
+        input_sha256: str = "deadbeef" * 8
+        latency_ms: float = 42.5
+        cost_usd_est: float = 0.0012
+
+    answer_env = {
+        "answers": {
+            "category": {"choice": "benchmark"},
+            "relevance_score": {"score": 0.9},
+        }
+    }
+    capsule = {
+        "url": "https://example.com/bench",
+        "title": "Bench",
+        "text": "Latency benchmark evidence.",
+    }
+
+    # Synthesized fallback when JevDecision lacks receipt attributes
+    min_res = cul_jev_parser.classify_capsule(
+        capsule,
+        "latency",
+        live=True,
+        parent_event_id="evt-parent-1",
+        jev_fn=lambda _p, _q: MinimalDecision(status="ok", answer=answer_env),
+    )
+    r_min = min_res["jev_receipt"]
+    assert isinstance(r_min, dict)
+    assert isinstance(r_min["call_id"], str) and len(r_min["call_id"]) > 0
+    assert r_min["modality"] == "text"
+    assert isinstance(r_min["input_sha256"], str) and len(r_min["input_sha256"]) == 64
+    assert r_min["latency_ms"] == 0.0
+    assert r_min["cost_usd_est"] == 0.0
+    assert r_min["parent_event_id"] == "evt-parent-1"
+
+    # Real attributes when JevDecision provides them
+    rich_res = cul_jev_parser.parse_capsules(
+        [capsule],
+        "latency",
+        live=True,
+        parent_event_id="evt-parent-2",
+        jev_fn=lambda _p, _q: RichDecision(status="ok", answer=answer_env),
+    )
+    assert rich_res["jev_mode"] == "live"
+    assert rich_res["cache_hit"] is True
+    assert rich_res["jev_receipt_count"] == 1
+    r_rich = rich_res["jev_receipts"][0]
+    assert r_rich == {
+        "call_id": "call-123",
+        "modality": "text",
+        "input_sha256": "deadbeef" * 8,
+        "latency_ms": 42.5,
+        "cost_usd_est": 0.0012,
+        "parent_event_id": "evt-parent-2",
+    }
+    assert rich_res["evidence"][0]["jev_receipt"] == r_rich
+
+    # Offline fallback emits None receipt and zero receipt count
+    off_res = cul_jev_parser.parse_capsules([capsule], "latency", live=False)
+    assert off_res["jev_mode"] == "fallback"
+    assert off_res["jev_receipts"] == []
+    assert off_res["jev_receipt_count"] == 0
+    assert off_res["evidence"][0]["jev_receipt"] is None
+
+
+def test_batch_jev_mode_live_partial_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    capsules = [
+        {"url": "https://example.com/1", "title": "A", "text": "alpha benchmark"},
+        {"url": "https://example.com/2", "title": "B", "text": "beta benchmark"},
+    ]
+    results = [
+        {
+            "url": "https://example.com/1",
+            "title": "A",
+            "category": "benchmark",
+            "score": 0.9,
+            "snippet": "alpha benchmark",
+            "raw_chars": 15,
+            "capsule_chars": 15,
+            "jev_mode": "live",
+            "cache_hit": False,
+            "jev_receipt": {
+                "call_id": "c1",
+                "modality": "text",
+                "input_sha256": "a" * 64,
+                "latency_ms": 1.0,
+                "cost_usd_est": 0.0,
+                "parent_event_id": None,
+            },
+        },
+        {
+            "url": "https://example.com/2",
+            "title": "B",
+            "category": "benchmark",
+            "score": 0.8,
+            "snippet": "beta benchmark",
+            "raw_chars": 14,
+            "capsule_chars": 14,
+            "jev_mode": "fallback",
+            "cache_hit": False,
+            "jev_receipt": None,
+        },
+    ]
+    it = iter(results)
+    monkeypatch.setattr(cul_jev_parser, "classify_capsule", lambda *a, **kw: next(it))
+    partial = cul_jev_parser.parse_capsules(capsules, "benchmark", live=True)
+    assert partial["jev_mode"] == "partial"
+    assert partial["jev_receipt_count"] == 1
+
+
+def test_ask_pack_signature_compatibility(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    captured_old: list[dict] = []
+    captured_new: list[dict] = []
+
+    class OldAdapter:
+        @staticmethod
+        def ask_pack(state, questions, *, caller_scope=None):
+            captured_old.append({"state": state, "questions": questions, "caller_scope": caller_scope})
+            return SimpleNamespace(
+                status="ok",
+                cache_hit=False,
+                answer={
+                    "answers": {
+                        "category": {"choice": "relevant"},
+                        "relevance_score": {"score": 0.8},
+                    }
+                },
+            )
+
+    class NewAdapter:
+        @staticmethod
+        def ask_pack(state, questions, *, caller_scope=None, parent_event_id=None):
+            captured_new.append(
+                {
+                    "state": state,
+                    "questions": questions,
+                    "caller_scope": caller_scope,
+                    "parent_event_id": parent_event_id,
+                }
+            )
+            return SimpleNamespace(
+                status="ok",
+                cache_hit=True,
+                answer={
+                    "answers": {
+                        "category": {"choice": "benchmark"},
+                        "relevance_score": {"score": 0.95},
+                    }
+                },
+            )
+
+    capsule = {"url": "https://example.com/sig", "title": "Sig", "text": "Testing signature compat."}
+
+    monkeypatch.setattr(cul_jev_parser.jev_gates, "jev_adapter", OldAdapter, raising=False)
+    res_old = cul_jev_parser.classify_capsule(
+        capsule,
+        "compat",
+        live=True,
+        parent_event_id="evt-old",
+    )
+    assert res_old["jev_mode"] == "live"
+    assert len(captured_old) == 1
+    assert captured_old[0]["caller_scope"] == "cul.jev_parser"
+    assert res_old["jev_receipt"]["parent_event_id"] == "evt-old"
+
+    monkeypatch.setattr(cul_jev_parser.jev_gates, "jev_adapter", NewAdapter, raising=False)
+    res_new = cul_jev_parser.classify_capsule(
+        capsule,
+        "compat",
+        live=True,
+        parent_event_id="evt-new",
+    )
+    assert res_new["jev_mode"] == "live"
+    assert res_new["cache_hit"] is True
+    assert len(captured_new) == 1
+    assert captured_new[0]["caller_scope"] == "cul.jev_parser"
+    assert captured_new[0]["parent_event_id"] == "evt-new"
+
+
+def test_cli_live_fails_closed(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    input_file = tmp_path / "capsules.json"
+    input_file.write_text(
+        json.dumps([{"url": "https://example.com", "title": "T", "text": "alpha beta"}]),
+        encoding="utf-8",
+    )
+
+    def broken_parse(*args, **kwargs):
+        assert kwargs.get("parent_event_id") == "evt-cli-1"
+        raise RuntimeError("adapter offline")
+
+    monkeypatch.setattr(cul_jev_parser, "parse_capsules", broken_parse)
+    rc = cul_jev_parser.main(
+        ["--query", "alpha", "--input", str(input_file), "--live", "--parent-event-id", "evt-cli-1"]
+    )
+    assert rc == 2
+    err_out = json.loads(capsys.readouterr().out)
+    assert err_out == {
+        "status": "error",
+        "error": "adapter offline",
+        "jev_mode": "error",
+    }

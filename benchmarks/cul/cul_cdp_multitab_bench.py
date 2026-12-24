@@ -10,8 +10,8 @@ Measures concurrent background browser tab dispatch via CDPChannelManager:
   available, otherwise falls back to ``mock``.
 
 Usage:
-    python scripts/cul_cdp_multitab_bench.py --mode mock --tabs 1,2,4,8 --commands-per-tab 20
-    python scripts/cul_cdp_multitab_bench.py --mode live --tabs 1,2,4,8 --commands-per-tab 20 --output cdp_bench.json
+    python benchmarks/cul/cul_cdp_multitab_bench.py --mode mock --tabs 1,2,4,8 --commands-per-tab 20
+    python benchmarks/cul/cul_cdp_multitab_bench.py --mode live --tabs 1,2,4,8 --commands-per-tab 20 --output cdp_bench.json
 """
 
 from __future__ import annotations
@@ -25,7 +25,6 @@ import platform
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 from pathlib import Path
@@ -35,20 +34,11 @@ from fractalpus.cul.cdp_channel import (
     CDPChannelManager,
     CDPCommand,
     TargetAllowlist,
+    find_chromium_executable,
+    has_websockets,
 )
 
 _WS_URL_RE = re.compile(r"DevTools listening on (ws://\S+)")
-
-_CANDIDATE_BROWSERS = (
-    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-    "/usr/bin/google-chrome",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-)
 
 
 def find_browser_binary(override: str = "") -> str | None:
@@ -56,23 +46,11 @@ def find_browser_binary(override: str = "") -> str | None:
     if override:
         p = Path(override)
         return str(p) if p.is_file() else None
-    for name in ("chrome", "google-chrome", "chromium", "chromium-browser", "msedge"):
-        found = shutil.which(name)
-        if found:
-            return found
-    for candidate in _CANDIDATE_BROWSERS:
-        if Path(candidate).is_file():
-            return candidate
-    return None
+    return find_chromium_executable()
 
 
 def _websockets_available() -> bool:
-    try:
-        import websockets  # noqa: F401
-
-        return True
-    except Exception:
-        return False
+    return has_websockets()
 
 
 def _percentile(sorted_values: list[float], pct: float) -> float:

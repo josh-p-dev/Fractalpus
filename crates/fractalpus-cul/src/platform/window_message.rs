@@ -11,6 +11,15 @@ pub const WM_KEYUP: u32 = 0x0101;
 pub const WM_LBUTTONDOWN: u32 = 0x0201;
 pub const WM_LBUTTONUP: u32 = 0x0202;
 pub const MK_LBUTTON: usize = 0x0001;
+pub const SEND_MESSAGE_TIMEOUT_MS: u32 = 1_000;
+
+/// Format a bounded `SendMessageTimeoutW` failure/timeout error.
+pub fn format_timeout_error(msg: u32, timeout_ms: u32) -> DispatchError {
+    DispatchError::ExecutionFailed(format!(
+        "SendMessageTimeoutW failed/timed out after {}ms (msg={:#x})",
+        timeout_ms, msg
+    ))
+}
 
 /// Pack client coordinates `(x, y)` into a Win32 `LPARAM` (`MAKELPARAM(x, y)`).
 pub fn pack_client_coords(x: i32, y: i32) -> isize {
@@ -300,15 +309,29 @@ fn send_win32_message(
     synchronous: bool,
 ) -> Result<(), DispatchError> {
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SendMessageW};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        PostMessageW, SendMessageTimeoutW, SMTO_ABORTIFHUNG,
+    };
 
     let target = HWND(hwnd as *mut core::ffi::c_void);
     let wp = WPARAM(wparam);
     let lp = LPARAM(lparam);
 
     if synchronous {
-        unsafe {
-            let _ = SendMessageW(target, msg, wp, lp);
+        let mut result: usize = 0;
+        let ok = unsafe {
+            SendMessageTimeoutW(
+                target,
+                msg,
+                wp,
+                lp,
+                SMTO_ABORTIFHUNG,
+                SEND_MESSAGE_TIMEOUT_MS,
+                Some(&mut result),
+            )
+        };
+        if ok.0 == 0 {
+            return Err(format_timeout_error(msg, SEND_MESSAGE_TIMEOUT_MS));
         }
         Ok(())
     } else {
@@ -331,4 +354,65 @@ fn send_win32_message(
     Err(DispatchError::ChannelUnavailable(
         ActionChannelKind::WindowMessage,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(not(all(windows, feature = "windows_live")))]
+    struct TestKillSwitch(bool);
+    #[cfg(not(all(windows, feature = "windows_live")))]
+    impl KillSwitch for TestKillSwitch {
+        fn is_engaged(&self) -> bool {
+            self.0
+        }
+    }
+
+    #[cfg(not(all(windows, feature = "windows_live")))]
+    struct TestAllowlist;
+    #[cfg(not(all(windows, feature = "windows_live")))]
+    impl SurfaceAllowlist for TestAllowlist {
+        fn is_allowed(&self, _surface_id: SurfaceId) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn timeout_error_formatting_and_bound() {
+        assert!(SEND_MESSAGE_TIMEOUT_MS > 0 && SEND_MESSAGE_TIMEOUT_MS <= 5_000);
+        let err = format_timeout_error(WM_KEYDOWN, SEND_MESSAGE_TIMEOUT_MS);
+        match err {
+            DispatchError::ExecutionFailed(msg) => {
+                assert!(msg.contains("SendMessageTimeoutW"));
+                assert!(msg.contains("1000ms"));
+                assert!(msg.contains("0x100"));
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+    }
+
+    #[cfg(not(all(windows, feature = "windows_live")))]
+    #[test]
+    fn live_dispatch_without_feature_returns_channel_unavailable() {
+        let adapter = WindowMessageAdapter::new_live(
+            Arc::new(TestKillSwitch(false)),
+            Arc::new(TestAllowlist),
+            true,
+        );
+        let res = adapter.dispatch_raw(
+            SurfaceId(1),
+            &WindowMessageAction::Key {
+                vk: 0x41,
+                scan_code: 0,
+                extended: false,
+            },
+        );
+        assert_eq!(
+            res,
+            Err(DispatchError::ChannelUnavailable(
+                ActionChannelKind::WindowMessage
+            ))
+        );
+    }
 }

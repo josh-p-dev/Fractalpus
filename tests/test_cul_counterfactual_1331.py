@@ -16,6 +16,8 @@ from fractalpus.cul.counterfactual_harness import (
     CounterfactualVariant,
     VariantOutcome,
     _build_arg_parser,
+    _build_pinned_allowlist,
+    _check_focus_theft,
     evaluate_variant_dom_defects,
     load_external_rubric,
     main,
@@ -499,5 +501,140 @@ def test_rubric_canonical_variants_schema_loads_cleanly(tmp_path: Path) -> None:
     loaded = load_external_rubric(rubric)
     assert loaded["rubric_loaded"] is True
     assert loaded["expected_by_id"] == {"v01_baseline_healthy": "pass"}
+
+
+def test_focus_theft_null_vs_zero_semantics() -> None:
+    # Unmeasured inputs must return None, never 0.
+    assert _check_focus_theft(None, 2, 1234) is None
+    assert _check_focus_theft(1, None, 1234) is None
+    assert _check_focus_theft(1, 2, None) is None
+    with patch("fractalpus.cul.counterfactual_harness.get_window_pid", return_value=None):
+        assert _check_focus_theft(1, 2, 1234) is None
+
+    # Measured inputs return 0 or 1.
+    assert _check_focus_theft(1, 1, 1234) == 0
+    with patch("fractalpus.cul.counterfactual_harness.get_window_pid", return_value=1234):
+        assert _check_focus_theft(1, 2, 1234) == 1
+    with patch("fractalpus.cul.counterfactual_harness.get_window_pid", return_value=9999):
+        assert _check_focus_theft(1, 2, 1234) == 0
+
+    # VariantOutcome preserves None vs int.
+    unmeasured = VariantOutcome(
+        id="v01_baseline_healthy",
+        expected="pass",
+        predicted="pass",
+        passed=True,
+        duration_s=0.01,
+        focus_theft_events=None,
+        error=None,
+        defect_count=0,
+        categories=[],
+    )
+    assert unmeasured.to_dict()["focus_theft_events"] is None
+
+    # Any unmeasured variant makes receipt owned_pid_focus_theft_events None (never 0).
+    def _unmeasured_runner(*, variants, parallel: bool, headless: bool):
+        outcomes = [
+            VariantOutcome(
+                id=v.id,
+                expected=v.expected,
+                predicted=v.expected,
+                passed=True,
+                duration_s=0.01,
+                focus_theft_events=None if idx == 0 else 0,
+                error=None,
+                defect_count=0 if v.expected == "pass" else 1,
+                categories=[] if v.expected == "pass" else ["cat"],
+            )
+            for idx, v in enumerate(variants)
+        ]
+        return outcomes, 0.5
+
+    receipt = run_counterfactual_harness(mode="parallel", runner=_unmeasured_runner).to_dict()
+    assert receipt["owned_pid_focus_theft_events"] is None
+    assert receipt["variants"][0]["focus_theft_events"] is None
+    assert receipt["variants"][1]["focus_theft_events"] == 0
+
+
+def test_pinned_target_allowlist_no_allow_all() -> None:
+    allowlist = _build_pinned_allowlist("http://127.0.0.1:54321/variants/v01")
+    assert allowlist.allow_all_origins is False
+    assert allowlist.allowed_origins == frozenset({"http://127.0.0.1:54321"})
+
+    src = (
+        Path(__file__).resolve().parents[1]
+        / "fractalpus"
+        / "cul"
+        / "counterfactual_harness.py"
+    ).read_text(encoding="utf-8")
+    assert "allow_all_origins=True" not in src
+
+
+def test_nc_p4_02_kill_switch_aborts_receipt() -> None:
+    called = False
+
+    def _never_called_runner(*, variants, parallel: bool, headless: bool):
+        nonlocal called
+        called = True
+        return [], 0.1
+
+    receipt = run_counterfactual_harness(
+        mode="both",
+        kill_switch_active=True,
+        runner=_never_called_runner,
+    ).to_dict()
+    assert called is False
+    assert receipt["ok"] is False
+    assert receipt["aborted"] is True
+
+    receipt_cb = run_counterfactual_harness(
+        mode="parallel",
+        kill_switch_check=lambda: True,
+        runner=_never_called_runner,
+    ).to_dict()
+    assert called is False
+    assert receipt_cb["ok"] is False
+    assert receipt_cb["aborted"] is True
+
+    def _exploding_check() -> bool:
+        raise RuntimeError("switch read failed")
+
+    receipt_err = run_counterfactual_harness(
+        mode="parallel",
+        kill_switch_check=_exploding_check,
+        runner=_never_called_runner,
+    ).to_dict()
+    assert called is False
+    assert receipt_err["ok"] is False
+    assert receipt_err["aborted"] is True
+
+
+def test_nc_p4_03_untrusted_daemon_url_rejected() -> None:
+    called = False
+
+    def _never_called_runner(*, variants, parallel: bool, headless: bool):
+        nonlocal called
+        called = True
+        return [], 0.1
+
+    receipt = run_counterfactual_harness(
+        mode="parallel",
+        daemon_url="https://evil.example/blocked",
+        runner=_never_called_runner,
+    ).to_dict()
+    assert called is False
+    assert receipt["ok"] is False
+    assert receipt["errors_count"] >= 1
+
+
+def test_no_legacy_ui_label_in_counterfactual_harness() -> None:
+    src = (
+        Path(__file__).resolve().parents[1]
+        / "fractalpus"
+        / "cul"
+        / "counterfactual_harness.py"
+    ).read_text(encoding="utf-8")
+    banned = "cock" + "pit"
+    assert banned not in src.lower()
 
 

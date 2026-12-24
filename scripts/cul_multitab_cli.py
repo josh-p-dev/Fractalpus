@@ -1,27 +1,35 @@
 #!/usr/bin/env python3
 """Single runnable multi-tab / multi-window concurrency CLI for Fractalpus CUL.
 
-Wraps the existing CUL multi-tab and WebRAG stack behind one command:
+Wraps the CUL multi-tab, WebRAG, and R7 Dad-Proof report stack behind one CLI:
 - ``run``: Run N parallel isolated research/QA lanes via ``cul_web_rag``
   (``cul_research_scout`` -> ``cul_jev_parser``) with wall-clock speedup
   measurement, ``focus_stolen`` verification, and char/token compression stats.
-- ``bench-cdp``: Delegate to ``cul_cdp_multitab_bench.run_benchmark``.
-- ``bench-hwnd``: Delegate to ``cul_hwnd_scaling_bench.main`` (Windows Win32).
+- ``review-ux``: Build a self-contained R7 UX review report for a URL.
+- ``check-frames``: Build a self-contained R7 report over captured frame images.
+- ``compare``: Build a self-contained R7 A/B comparison report.
+- ``digest``: Build a self-contained R7 multi-tab research digest report.
+- ``bench-cdp``: Lazy-load and delegate to ``benchmarks/cul/cul_cdp_multitab_bench.py``.
+- ``bench-hwnd``: Lazy-load and delegate to ``benchmarks/cul/cul_hwnd_scaling_bench.py``.
 
 Zero ``sys.path`` mutations; sibling scripts load via ``_sibling_loader``.
+Benchmark scripts under ``benchmarks/cul/`` are loaded strictly on demand so
+importing this module never fails when benchmarks are absent.
 """
 
 from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 import importlib.util
+import inspect
 import json
 from pathlib import Path
 import sys
 import time
+from types import ModuleType
 from typing import Any
 
 try:
@@ -39,9 +47,34 @@ except ImportError:
         load_sibling_module = _loader_mod.load_sibling_module
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = _SCRIPTS_DIR.parent
+_BENCHMARKS_DIR = REPO_ROOT / "benchmarks" / "cul"
+
 _web_rag = load_sibling_module("cul_web_rag", base_dir=_SCRIPTS_DIR)
-_cdp_bench = load_sibling_module("cul_cdp_multitab_bench", base_dir=_SCRIPTS_DIR)
-_hwnd_bench = load_sibling_module("cul_hwnd_scaling_bench", base_dir=_SCRIPTS_DIR) if sys.platform == "win32" else None
+
+
+def _load_benchmark_module(name: str) -> ModuleType:
+    """Lazy-load a benchmark script from ``benchmarks/cul/<name>.py``."""
+    target = _BENCHMARKS_DIR / f"{name}.py"
+    if not target.is_file():
+        raise FileNotFoundError(
+            f"Benchmark module '{name}' not found at {target}. "
+            "Ensure benchmarks/cul/ scripts are present before running benchmark subcommands."
+        )
+    spec = importlib.util.spec_from_file_location(f"_cul_bench_{name}", target)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not create module spec for benchmark '{name}' at {target}")
+    module = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(module)
+    except Exception as exc:
+        raise RuntimeError(f"Failed to load benchmark '{name}' from {target}: {exc}") from exc
+    return module
+
+
+def _load_r7_reports() -> ModuleType:
+    """Lazy-load ``scripts/cul_r7_reports.py`` when R7 subcommands run."""
+    return load_sibling_module("cul_r7_reports", base_dir=_SCRIPTS_DIR)
 
 
 @dataclass(frozen=True)
@@ -67,6 +100,23 @@ def _default_focus_probe() -> int:
         return int(hwnd) if hwnd else 0
     except Exception:
         return 0
+
+
+def _runner_accepts_no_cache(runner: Callable[..., Any]) -> bool:
+    """Return True if ``runner`` accepts a ``no_cache`` keyword argument."""
+    try:
+        sig = inspect.signature(runner)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.name == "no_cache" and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+    return False
 
 
 def parse_lane_spec_arg(
@@ -111,6 +161,43 @@ def _coerce_lane_urls(raw_urls: Any) -> list[str]:
     if isinstance(raw_urls, Sequence) and not isinstance(raw_urls, (str, bytes)):
         return [str(u).strip() for u in raw_urls if str(u).strip()]
     return []
+
+
+def load_digest_urls(
+    *,
+    urls_file: str | Path | None = None,
+    urls: Sequence[str] | None = None,
+) -> list[str]:
+    """Load URLs for ``digest`` from JSON/text file and/or CLI arguments."""
+    loaded: list[str] = []
+
+    if urls_file is not None and str(urls_file).strip():
+        raw_text = Path(urls_file).read_text(encoding="utf-8")
+        stripped = raw_text.lstrip()
+        parsed_json = False
+        if stripped.startswith(("[", "{")):
+            try:
+                payload = json.loads(raw_text)
+                if isinstance(payload, list):
+                    loaded.extend(str(u).strip() for u in payload if str(u).strip())
+                    parsed_json = True
+                elif isinstance(payload, Mapping) and isinstance(payload.get("urls"), list):
+                    loaded.extend(str(u).strip() for u in payload["urls"] if str(u).strip())
+                    parsed_json = True
+            except json.JSONDecodeError:
+                parsed_json = False
+        if not parsed_json:
+            for line in raw_text.splitlines():
+                clean = line.strip()
+                if not clean or clean.startswith("#"):
+                    continue
+                loaded.append(clean)
+
+    if urls:
+        for entry in urls:
+            loaded.extend(u.strip() for u in str(entry).split(",") if u.strip())
+
+    return loaded
 
 
 def load_lanes(
@@ -184,13 +271,44 @@ def load_lanes(
     return specs
 
 
+def _failed_lane_dict(
+    lane: LaneSpec,
+    *,
+    error: str,
+    elapsed_s: float,
+) -> dict[str, Any]:
+    return {
+        "lane_id": lane.lane_id,
+        "query": lane.query,
+        "urls": list(lane.urls),
+        "ok": False,
+        "error": error,
+        "elapsed_s": elapsed_s,
+        "scout_mode": lane.scout_mode,
+        "jev_mode": "fallback",
+        "cache_hit": False,
+        "honesty_label": "unit_verified",
+        "raw_chars": 0,
+        "capsule_chars": 0,
+        "reduction_pct": 0.0,
+        "kept_count": 0,
+        "total_capsules": 0,
+        "evidence": [],
+    }
+
+
 def _execute_one_lane(
     lane: LaneSpec,
-    runner: Callable[[LaneSpec], Mapping[str, Any]],
+    runner: Callable[..., Mapping[str, Any]],
+    *,
+    no_cache: bool = False,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     try:
-        res = runner(lane)
+        if no_cache and _runner_accepts_no_cache(runner):
+            res = runner(lane, no_cache=True)
+        else:
+            res = runner(lane)
         elapsed_s = round(time.perf_counter() - t0, 6)
         raw_chars = int(res.get("raw_chars") or 0)
         capsule_chars = int(res.get("capsule_chars") or 0)
@@ -222,24 +340,7 @@ def _execute_one_lane(
         }
     except Exception as exc:
         elapsed_s = round(time.perf_counter() - t0, 6)
-        return {
-            "lane_id": lane.lane_id,
-            "query": lane.query,
-            "urls": list(lane.urls),
-            "ok": False,
-            "error": f"{type(exc).__name__}: {exc}",
-            "elapsed_s": elapsed_s,
-            "scout_mode": lane.scout_mode,
-            "jev_mode": "fallback",
-            "cache_hit": False,
-            "honesty_label": "unit_verified",
-            "raw_chars": 0,
-            "capsule_chars": 0,
-            "reduction_pct": 0.0,
-            "kept_count": 0,
-            "total_capsules": 0,
-            "evidence": [],
-        }
+        return _failed_lane_dict(lane, error=f"{type(exc).__name__}: {exc}", elapsed_s=elapsed_s)
 
 
 def render_markdown_report(result: Mapping[str, Any]) -> str:
@@ -310,38 +411,64 @@ def run_parallel_lanes(
     timeout_s: float = 15.0,
     browser_path: str = "",
     measure_serial: bool = False,
-    lane_runner: Callable[[LaneSpec], Mapping[str, Any]] | None = None,
+    lane_runner: Callable[..., Mapping[str, Any]] | None = None,
     focus_probe: Callable[[], int] | None = None,
 ) -> dict[str, Any]:
-    """Execute ``lanes`` concurrently across threads and aggregate telemetry."""
+    """Execute ``lanes`` concurrently across threads with per-lane timeout handling."""
     if not lanes:
         raise ValueError("lanes must be non-empty")
 
     probe = focus_probe if focus_probe is not None else _default_focus_probe
-    runner = lane_runner if lane_runner is not None else (
-        lambda lane: _web_rag.run_web_rag(
-            lane.query,
-            urls=lane.urls,
-            scout_mode=lane.scout_mode,
-            jev_live=lane.jev_live,
-            min_score=lane.min_score,
-            browser_path=browser_path,
-            timeout_s=timeout_s,
-        )
-    )
+    web_rag_supports_no_cache = _runner_accepts_no_cache(_web_rag.run_web_rag)
+
+    def _default_runner(lane: LaneSpec, *, no_cache: bool = False) -> Mapping[str, Any]:
+        kwargs: dict[str, Any] = {
+            "urls": lane.urls,
+            "scout_mode": lane.scout_mode,
+            "jev_live": lane.jev_live,
+            "min_score": lane.min_score,
+            "browser_path": browser_path,
+            "timeout_s": timeout_s,
+        }
+        if no_cache and web_rag_supports_no_cache:
+            kwargs["no_cache"] = True
+        return _web_rag.run_web_rag(lane.query, **kwargs)
+
+    runner = lane_runner if lane_runner is not None else _default_runner
     workers = max(1, min(len(lanes), max_workers if max_workers else len(lanes)))
 
     fg_before = int(probe())
     t_par_start = time.perf_counter()
     results_by_idx: dict[int, dict[str, Any]] = {}
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    pool = ThreadPoolExecutor(max_workers=workers)
+    timed_out = False
+    try:
         futures = {
             pool.submit(_execute_one_lane, lane, runner): idx
             for idx, lane in enumerate(lanes)
         }
-        for fut in as_completed(futures):
+        effective_timeout = timeout_s if (timeout_s is not None and timeout_s > 0) else None
+        done, not_done = wait(futures.keys(), timeout=effective_timeout)
+        for fut in done:
             idx = futures[fut]
             results_by_idx[idx] = fut.result()
+        if not_done:
+            timed_out = True
+            elapsed_timeout = round(time.perf_counter() - t_par_start, 6)
+            for fut in not_done:
+                fut.cancel()
+                idx = futures[fut]
+                results_by_idx[idx] = _failed_lane_dict(
+                    lanes[idx],
+                    error=f"TimeoutError: lane exceeded timeout_s={timeout_s}",
+                    elapsed_s=elapsed_timeout,
+                )
+    finally:
+        if timed_out:
+            pool.shutdown(wait=False, cancel_futures=True)
+        else:
+            pool.shutdown(wait=True)
+
     parallel_elapsed_s = time.perf_counter() - t_par_start
     fg_after = int(probe())
 
@@ -350,7 +477,7 @@ def run_parallel_lanes(
     if measure_serial:
         t_ser_start = time.perf_counter()
         for lane in lanes:
-            _execute_one_lane(lane, runner)
+            _execute_one_lane(lane, runner, no_cache=True)
         serial_elapsed_s = time.perf_counter() - t_ser_start
         serial_mode = "measured"
     else:
@@ -400,9 +527,55 @@ def _write_output(text: str, out_path: str) -> None:
         path.write_text(text, encoding="utf-8")
 
 
+def _format_r7_report(r7: ModuleType, report: Mapping[str, Any], fmt: str) -> str:
+    if fmt == "html":
+        return str(r7.render_html_report(report))
+    if fmt == "markdown":
+        return str(r7.render_markdown_report(report))
+    return json.dumps(report, indent=2) + "\n"
+
+
+def _ext_format(path_str: str) -> str | None:
+    suffix = Path(path_str).suffix.lower()
+    if suffix in (".html", ".htm"):
+        return "html"
+    if suffix in (".md", ".markdown"):
+        return "markdown"
+    if suffix == ".json":
+        return "json"
+    return None
+
+
+def _emit_r7_report(
+    r7: ModuleType,
+    report: Mapping[str, Any],
+    *,
+    out_path: str,
+    fmt: str,
+) -> None:
+    if out_path:
+        ext_fmt = _ext_format(out_path)
+        if ext_fmt == fmt:
+            r7.write_report_bundle(report, out_path)
+        else:
+            _write_output(_format_r7_report(r7, report, fmt), out_path)
+    else:
+        print(_format_r7_report(r7, report, fmt), end="")
+
+
+def _add_r7_output_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--out", default="", help="Optional path to write the report.")
+    parser.add_argument(
+        "--format",
+        choices=("html", "markdown", "json"),
+        default="html",
+        help="Output format (default: html).",
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Unified multi-tab / multi-window concurrency CLI for Fractalpus CUL"
+        description="Unified multi-tab / multi-window concurrency & R7 report CLI for Fractalpus CUL"
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
@@ -425,7 +598,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--jev-live", action="store_true", help="Enable live Jev API calls.")
     p_run.add_argument("--min-score", type=float, default=0.25, help="Minimum relevance score.")
     p_run.add_argument("--max-workers", type=int, default=None, help="Max concurrent lane threads.")
-    p_run.add_argument("--timeout", type=float, default=15.0, help="Per-command timeout in seconds.")
+    p_run.add_argument("--timeout", type=float, default=15.0, help="Per-lane timeout in seconds.")
     p_run.add_argument("--browser-path", default="", help="Optional Chromium/Edge binary path.")
     p_run.add_argument(
         "--measure-serial",
@@ -440,6 +613,36 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_run.add_argument("--json", action="store_true", help="Shorthand for --format json.")
     p_run.add_argument("--out", default="", help="Optional path to write output.")
+
+    p_ux = sub.add_parser("review-ux", help="Build a Dad-Proof R7 UX review report for a URL")
+    p_ux.add_argument("--url", required=True, help="Target URL to review.")
+    p_ux.add_argument("--desktop", action="store_true", help="Include desktop viewport (1280x720).")
+    p_ux.add_argument("--mobile", action="store_true", help="Include mobile viewport (390x844).")
+    p_ux.add_argument("--brief", default="", help="Optional UX review goal or focus.")
+    p_ux.add_argument("--mode", choices=("mock", "live", "auto"), default="mock")
+    _add_r7_output_args(p_ux)
+
+    p_frames = sub.add_parser("check-frames", help="Build a Dad-Proof R7 report over frame images")
+    p_frames.add_argument("--dir", required=True, dest="frames_dir", help="Directory containing captured frames.")
+    p_frames.add_argument("--brief", default="", help="Optional frame inspection goal.")
+    p_frames.add_argument("--mode", choices=("mock", "live", "auto"), default="mock")
+    _add_r7_output_args(p_frames)
+
+    p_cmp = sub.add_parser("compare", help="Build a Dad-Proof R7 A/B comparison report")
+    p_cmp.add_argument("--a", required=True, dest="target_a", help="First URL or image/file path.")
+    p_cmp.add_argument("--b", required=True, dest="target_b", help="Second URL or image/file path.")
+    p_cmp.add_argument("--brief", default="", help="Optional comparison goal.")
+    p_cmp.add_argument("--mode", choices=("mock", "live", "auto"), default="mock")
+    _add_r7_output_args(p_cmp)
+
+    p_digest = sub.add_parser("digest", help="Build a Dad-Proof R7 multi-tab research digest report")
+    p_digest.add_argument("--topic", required=True, help="Research topic or question.")
+    p_digest.add_argument("--urls-file", default=None, help="JSON list/object or newline-delimited URLs file.")
+    p_digest.add_argument("--urls", nargs="*", default=None, help="Space- or comma-separated URLs.")
+    p_digest.add_argument("--max-tabs", type=int, default=6, help="Maximum concurrent tabs (default: 6).")
+    p_digest.add_argument("--mode", choices=("mock", "live", "auto"), default="mock")
+    p_digest.add_argument("--jev-live", action="store_true", help="Enable live Jev API calls.")
+    _add_r7_output_args(p_digest)
 
     p_cdp = sub.add_parser("bench-cdp", help="Run multi-tab CDP concurrency benchmark")
     p_cdp.add_argument("--tabs", default="1,2,4,8", help="Comma-separated tab counts.")
@@ -480,11 +683,60 @@ def main(argv: list[str] | None = None) -> int:
         print(text, end="")
         return 0 if result["lanes_succeeded"] > 0 else 1
 
+    if args.subcommand == "review-ux":
+        r7 = _load_r7_reports()
+        desktop = bool(args.desktop or not args.mobile)
+        mobile = bool(args.mobile)
+        report = r7.build_review_ux_report(
+            args.url,
+            desktop=desktop,
+            mobile=mobile,
+            brief=args.brief,
+            mode=args.mode,
+        )
+        _emit_r7_report(r7, report, out_path=args.out, fmt=args.format)
+        return 0
+
+    if args.subcommand == "check-frames":
+        r7 = _load_r7_reports()
+        report = r7.build_check_frames_report(
+            args.frames_dir,
+            brief=args.brief,
+            mode=args.mode,
+        )
+        _emit_r7_report(r7, report, out_path=args.out, fmt=args.format)
+        return 0
+
+    if args.subcommand == "compare":
+        r7 = _load_r7_reports()
+        report = r7.build_compare_report(
+            args.target_a,
+            args.target_b,
+            brief=args.brief,
+            mode=args.mode,
+        )
+        _emit_r7_report(r7, report, out_path=args.out, fmt=args.format)
+        return 0
+
+    if args.subcommand == "digest":
+        r7 = _load_r7_reports()
+        urls = load_digest_urls(urls_file=args.urls_file, urls=args.urls)
+        report = r7.build_digest_report(
+            args.topic,
+            urls,
+            max_tabs=args.max_tabs,
+            mode=args.mode,
+            jev_live=args.jev_live,
+        )
+        _emit_r7_report(r7, report, out_path=args.out, fmt=args.format)
+        return 0
+
     if args.subcommand == "bench-cdp":
         tab_counts = [int(x.strip()) for x in args.tabs.split(",") if x.strip()]
         if not tab_counts or any(n <= 0 for n in tab_counts):
             parser.error("--tabs must contain positive integers")
-        payload = _cdp_bench.run_benchmark(
+        cdp_bench = _load_benchmark_module("cul_cdp_multitab_bench")
+        payload = cdp_bench.run_benchmark(
             tab_counts=tab_counts,
             commands_per_tab=args.commands_per_tab,
             mode=args.mode,
@@ -497,9 +749,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.subcommand == "bench-hwnd":
-        if _hwnd_bench is None:
+        if sys.platform != "win32":
             print("bench-hwnd is only supported on Windows (win32).", file=sys.stderr)
             return 1
+        hwnd_bench = _load_benchmark_module("cul_hwnd_scaling_bench")
         hwnd_argv = [
             "--windows",
             args.windows,
@@ -510,7 +763,7 @@ def main(argv: list[str] | None = None) -> int:
         ]
         if args.output:
             hwnd_argv.extend(["--output", args.output])
-        return int(_hwnd_bench.main(hwnd_argv))
+        return int(hwnd_bench.main(hwnd_argv))
 
     return 2
 

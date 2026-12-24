@@ -1,10 +1,19 @@
 //! Deterministic vision adapter interface for dirty-tile perception queries.
 //!
-//! Pure `std` Rust implementation with zero external dependencies.
-//! Wraps [`SurfaceSnapshot`] sub-rect extraction, confidence-gated abstention,
-//! a local/mock [`VisionClient`], and [`TileSubscriptionBatcher`] dispatch.
+//! Uses `std` + `serde_json` to wrap [`SurfaceSnapshot`] sub-rect extraction,
+//! confidence-gated abstention, local/mock and persistent-IPC/subprocess
+//! [`VisionClient`] implementations, and [`TileSubscriptionBatcher`] dispatch.
 
 use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
 
 use super::batcher::{
     QueryKind, QueryStatus, RemoteHypothesis, SubscriptionRequest, TileSubscriptionBatcher,
@@ -236,13 +245,33 @@ impl VisionClient for LocalMockVisionClient {
     }
 }
 
-/// Production [`VisionClient`] backed by the Python `jev_vision_pyramid` bridge.
+/// Transport used by [`JevBridgeVisionClient`] to reach the vision bridge.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VisionBridgeTransport {
+    /// Spawn a Python subprocess per query with bounded timeout and stderr capture.
+    Subprocess,
+    /// Persistent `culd-ipc` JSON-lines over loopback TCP (`host:port`).
+    IpcLoopback { addr: String },
+    /// Persistent `culd-ipc` JSON-lines over a Named Pipe / pipe file path.
+    IpcNamedPipe { pipe_path: String },
+}
+
+impl Default for VisionBridgeTransport {
+    fn default() -> Self {
+        Self::Subprocess
+    }
+}
+
+/// Production [`VisionClient`] backed by the Python `jev_vision_pyramid` bridge
+/// or a persistent `culd-ipc` JSON-lines endpoint.
+#[derive(Debug, Clone)]
 pub struct JevBridgeVisionClient {
     pub python_bin: String,
     pub bridge_module: String,
     pub kill_switch_file: Option<std::path::PathBuf>,
     pub timeout_ms: u64,
+    pub transport: VisionBridgeTransport,
+    in_flight: Arc<AtomicUsize>,
 }
 
 impl Default for JevBridgeVisionClient {
@@ -252,6 +281,8 @@ impl Default for JevBridgeVisionClient {
             bridge_module: "fractalpus.cul.jev_vision_pyramid".to_string(),
             kill_switch_file: None,
             timeout_ms: 30_000,
+            transport: VisionBridgeTransport::default(),
+            in_flight: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -259,6 +290,11 @@ impl Default for JevBridgeVisionClient {
 impl JevBridgeVisionClient {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Current number of active in-flight bridge queries for this client instance.
+    pub fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::Acquire)
     }
 
     fn is_kill_switch_active(&self) -> bool {
@@ -275,53 +311,108 @@ impl JevBridgeVisionClient {
         }
         false
     }
-}
 
-impl VisionClient for JevBridgeVisionClient {
-    fn evaluate(&self, query: &VisionQuery) -> VisionResult {
-        if self.is_kill_switch_active() {
-            return VisionResult {
-                query_id: query.query_id,
-                status: VisionQueryStatus::Unavailable,
-                label: None,
-                localized_rect: None,
-                confidence_milli: 0,
-                abstention_reason: Some("kill_switch_active".into()),
-            };
+    fn unavailable(query_id: u64, reason: impl Into<String>) -> VisionResult {
+        VisionResult {
+            query_id,
+            status: VisionQueryStatus::Unavailable,
+            label: None,
+            localized_rect: None,
+            confidence_milli: 0,
+            abstention_reason: Some(reason.into()),
         }
+    }
 
+    fn build_ipc_request_line(&self, query: &VisionQuery) -> String {
+        let task = match query.task {
+            VisionTaskKind::Search => "search",
+            VisionTaskKind::Localize => "localize",
+            VisionTaskKind::Classify => "classify",
+        };
+        let payload = json!({
+            "query_id": query.query_id,
+            "task": task,
+            "prompt": query.prompt,
+            "crop_width": query.crop.width,
+            "crop_height": query.crop.height,
+            "snapshot_revision": query.snapshot_revision,
+            "binding_id": query.binding_id,
+            "confidence_threshold_milli": query.confidence_threshold_milli,
+        });
+        format!("{payload}\n")
+    }
+
+    fn evaluate_ipc_loopback(&self, query: &VisionQuery, addr: &str) -> VisionResult {
+        let timeout = Duration::from_millis(self.timeout_ms.max(1));
+        let sock_addr = match addr.to_socket_addrs().ok().and_then(|mut it| it.next()) {
+            Some(a) => a,
+            None => return Self::unavailable(query.query_id, format!("ipc_invalid_addr: {addr}")),
+        };
+        let mut stream = match TcpStream::connect_timeout(&sock_addr, timeout) {
+            Ok(s) => s,
+            Err(e) => return Self::unavailable(query.query_id, format!("ipc_connect_failed: {e}")),
+        };
+        if let Err(e) = stream.set_read_timeout(Some(timeout)) {
+            return Self::unavailable(query.query_id, format!("ipc_timeout_config_failed: {e}"));
+        }
+        if let Err(e) = stream.set_write_timeout(Some(timeout)) {
+            return Self::unavailable(query.query_id, format!("ipc_timeout_config_failed: {e}"));
+        }
+        let req_line = self.build_ipc_request_line(query);
+        if let Err(e) = stream.write_all(req_line.as_bytes()).and_then(|_| stream.flush()) {
+            return Self::unavailable(query.query_id, format!("ipc_write_failed: {e}"));
+        }
+        let mut reader = BufReader::new(stream);
+        let mut resp_line = String::new();
+        match reader.read_line(&mut resp_line) {
+            Ok(0) => Self::unavailable(query.query_id, "ipc_empty_response"),
+            Ok(_) => parse_bridge_json_result(query, resp_line.trim()),
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock => {
+                Self::unavailable(query.query_id, "ipc_timeout")
+            }
+            Err(e) => Self::unavailable(query.query_id, format!("ipc_read_failed: {e}")),
+        }
+    }
+
+    fn evaluate_ipc_named_pipe(&self, query: &VisionQuery, pipe_path: &str) -> VisionResult {
+        let mut pipe = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(pipe_path)
+        {
+            Ok(f) => f,
+            Err(e) => return Self::unavailable(query.query_id, format!("ipc_pipe_failed: {e}")),
+        };
+        let req_line = self.build_ipc_request_line(query);
+        if let Err(e) = pipe.write_all(req_line.as_bytes()).and_then(|_| pipe.flush()) {
+            return Self::unavailable(query.query_id, format!("ipc_pipe_write_failed: {e}"));
+        }
+        let mut reader = BufReader::new(pipe);
+        let mut resp_line = String::new();
+        match reader.read_line(&mut resp_line) {
+            Ok(0) => Self::unavailable(query.query_id, "ipc_pipe_empty_response"),
+            Ok(_) => parse_bridge_json_result(query, resp_line.trim()),
+            Err(e) => Self::unavailable(query.query_id, format!("ipc_pipe_read_failed: {e}")),
+        }
+    }
+
+    fn evaluate_subprocess(&self, query: &VisionQuery) -> VisionResult {
         let png_bytes = match encode_rgba_png(
             query.crop.width,
             query.crop.height,
             &query.crop.pixels_rgba,
         ) {
             Ok(bytes) => bytes,
-            Err(reason) => {
-                return VisionResult {
-                    query_id: query.query_id,
-                    status: VisionQueryStatus::Unavailable,
-                    label: None,
-                    localized_rect: None,
-                    confidence_milli: 0,
-                    abstention_reason: Some(reason.into()),
-                };
-            }
+            Err(reason) => return Self::unavailable(query.query_id, reason),
         };
 
         let temp_path = unique_temp_png_path(query.query_id);
         if let Err(e) = std::fs::write(&temp_path, &png_bytes) {
-            return VisionResult {
-                query_id: query.query_id,
-                status: VisionQueryStatus::Unavailable,
-                label: None,
-                localized_rect: None,
-                confidence_milli: 0,
-                abstention_reason: Some(format!("temp_png_write_failed: {e}")),
-            };
+            return Self::unavailable(query.query_id, format!("temp_png_write_failed: {e}"));
         }
         let _guard = TempFileGuard(temp_path.clone());
 
-        let output = match std::process::Command::new(&self.python_bin)
+        let mut child = match Command::new(&self.python_bin)
             .arg("-m")
             .arg(&self.bridge_module)
             .arg("find")
@@ -329,47 +420,128 @@ impl VisionClient for JevBridgeVisionClient {
             .arg(&temp_path)
             .arg("--query")
             .arg(&query.prompt)
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
         {
-            Ok(out) => out,
-            Err(e) => {
-                return VisionResult {
-                    query_id: query.query_id,
-                    status: VisionQueryStatus::Unavailable,
-                    label: None,
-                    localized_rect: None,
-                    confidence_milli: 0,
-                    abstention_reason: Some(format!("bridge_spawn_failed: {e}")),
-                };
+            Ok(c) => c,
+            Err(e) => return Self::unavailable(query.query_id, format!("bridge_spawn_failed: {e}")),
+        };
+
+        let stdout_handle = child.stdout.take().map(|mut pipe| {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                buf
+            })
+        });
+        let stderr_handle = child.stderr.take().map(|mut pipe| {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                buf
+            })
+        });
+
+        let deadline = Instant::now() + Duration::from_millis(self.timeout_ms);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(exit_status)) => break Ok(exit_status),
+                Ok(None) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break Err("bridge_timeout".to_string());
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    thread::sleep(remaining.min(Duration::from_millis(5)));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(format!("bridge_wait_failed: {e}"));
+                }
             }
         };
 
-        if !output.status.success() {
-            return VisionResult {
-                query_id: query.query_id,
-                status: VisionQueryStatus::Unavailable,
-                label: None,
-                localized_rect: None,
-                confidence_milli: 0,
-                abstention_reason: Some(format!("bridge_exit_nonzero: {}", output.status)),
+        let stdout_bytes = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr_bytes = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr_snippet = redact_and_truncate_stderr(&stderr_bytes);
+
+        let exit_status = match status {
+            Ok(s) => s,
+            Err(reason) => return Self::unavailable(query.query_id, reason),
+        };
+
+        if !exit_status.success() {
+            let reason = if stderr_snippet.is_empty() {
+                format!("bridge_exit_nonzero: {exit_status}")
+            } else {
+                format!("bridge_exit_nonzero: {exit_status} | stderr: {stderr_snippet}")
             };
+            return Self::unavailable(query.query_id, reason);
         }
 
-        let stdout = match std::str::from_utf8(&output.stdout) {
+        let stdout = match std::str::from_utf8(&stdout_bytes) {
             Ok(s) if !s.trim().is_empty() => s.trim(),
             _ => {
-                return VisionResult {
-                    query_id: query.query_id,
-                    status: VisionQueryStatus::Unavailable,
-                    label: None,
-                    localized_rect: None,
-                    confidence_milli: 0,
-                    abstention_reason: Some("bridge_empty_or_invalid_stdout".into()),
+                let reason = if stderr_snippet.is_empty() {
+                    "bridge_empty_or_invalid_stdout".to_string()
+                } else {
+                    format!("bridge_empty_or_invalid_stdout | stderr: {stderr_snippet}")
                 };
+                return Self::unavailable(query.query_id, reason);
             }
         };
 
-        parse_bridge_json_result(query, stdout)
+        let mut res = parse_bridge_json_result(query, stdout);
+        if res.status == VisionQueryStatus::Unavailable && !stderr_snippet.is_empty() {
+            if let Some(ref mut reason) = res.abstention_reason {
+                if !reason.contains("stderr:") {
+                    reason.push_str(" | stderr: ");
+                    reason.push_str(&stderr_snippet);
+                }
+            }
+        }
+        res
+    }
+}
+
+struct InFlightGuard(Arc<AtomicUsize>);
+
+impl InFlightGuard {
+    fn enter(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl VisionClient for JevBridgeVisionClient {
+    fn evaluate(&self, query: &VisionQuery) -> VisionResult {
+        let _in_flight_guard = InFlightGuard::enter(&self.in_flight);
+
+        if self.is_kill_switch_active() {
+            return Self::unavailable(query.query_id, "kill_switch_active");
+        }
+
+        match &self.transport {
+            VisionBridgeTransport::Subprocess => self.evaluate_subprocess(query),
+            VisionBridgeTransport::IpcLoopback { addr } => self.evaluate_ipc_loopback(query, addr),
+            VisionBridgeTransport::IpcNamedPipe { pipe_path } => {
+                self.evaluate_ipc_named_pipe(query, pipe_path)
+            }
+        }
     }
 }
 
@@ -479,23 +651,79 @@ fn adler32(data: &[u8]) -> u32 {
     (b << 16) | a
 }
 
-fn parse_bridge_json_result(query: &VisionQuery, json: &str) -> VisionResult {
-    let trimmed = json.trim();
-    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
-        return VisionResult {
-            query_id: query.query_id,
-            status: VisionQueryStatus::Unavailable,
-            label: None,
-            localized_rect: None,
-            confidence_milli: 0,
-            abstention_reason: Some("bridge_invalid_json".into()),
-        };
+fn redact_and_truncate_stderr(bytes: &[u8]) -> String {
+    const MAX_LEN: usize = 240;
+    let raw = String::from_utf8_lossy(bytes);
+    let collapsed: Vec<&str> = raw.split_whitespace().collect();
+    if collapsed.is_empty() {
+        return String::new();
     }
 
-    let status_str = json_extract_string(trimmed, "status")
+    let mut out = String::new();
+    let mut skip_next_bearer = false;
+    for (idx, token) in collapsed.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        if skip_next_bearer {
+            out.push_str("[REDACTED]");
+            skip_next_bearer = false;
+            continue;
+        }
+        if token.eq_ignore_ascii_case("bearer") {
+            out.push_str("Bearer");
+            skip_next_bearer = true;
+            continue;
+        }
+        if let Some(eq_pos) = token.find('=') {
+            let key = &token[..eq_pos];
+            let upper = key.to_ascii_uppercase();
+            if upper.contains("KEY")
+                || upper.contains("TOKEN")
+                || upper.contains("SECRET")
+                || upper.contains("PASS")
+            {
+                out.push_str(key);
+                out.push_str("=[REDACTED]");
+                continue;
+            }
+        }
+        out.push_str(token);
+    }
+
+    if out.chars().count() > MAX_LEN {
+        let mut truncated: String = out.chars().take(MAX_LEN - 3).collect();
+        truncated.push_str("...");
+        truncated
+    } else {
+        out
+    }
+}
+
+fn parse_bridge_json_result(query: &VisionQuery, json: &str) -> VisionResult {
+    let value: Value = match serde_json::from_str::<Value>(json.trim()) {
+        Ok(v) if v.is_object() => v,
+        _ => {
+            return VisionResult {
+                query_id: query.query_id,
+                status: VisionQueryStatus::Unavailable,
+                label: None,
+                localized_rect: None,
+                confidence_milli: 0,
+                abstention_reason: Some("bridge_invalid_json".into()),
+            };
+        }
+    };
+
+    let status_str = value
+        .get("status")
+        .and_then(Value::as_str)
         .map(|s| s.to_ascii_lowercase());
-    let reason = json_extract_string(trimmed, "abstention_reason")
-        .or_else(|| json_extract_string(trimmed, "reason"));
+    let reason = value
+        .get("abstention_reason")
+        .and_then(Value::as_str)
+        .or_else(|| value.get("reason").and_then(Value::as_str))
+        .map(str::to_string);
 
     if status_str.as_deref() == Some("unavailable") {
         return VisionResult {
@@ -508,8 +736,8 @@ fn parse_bridge_json_result(query: &VisionQuery, json: &str) -> VisionResult {
         };
     }
 
-    let abstained = json_extract_bool(trimmed, "abstained") == Some(true)
-        || json_extract_bool(trimmed, "found") == Some(false)
+    let abstained = value.get("abstained").and_then(Value::as_bool) == Some(true)
+        || value.get("found").and_then(Value::as_bool) == Some(false)
         || status_str.as_deref() == Some("abstained");
     if abstained {
         return VisionResult {
@@ -522,9 +750,13 @@ fn parse_bridge_json_result(query: &VisionQuery, json: &str) -> VisionResult {
         };
     }
 
-    let confidence_milli = if let Some(milli) = json_extract_u32(trimmed, "confidence_milli") {
+    let confidence_milli = if let Some(milli) = value
+        .get("confidence_milli")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+    {
         milli
-    } else if let Some(conf) = json_extract_f64(trimmed, "confidence") {
+    } else if let Some(conf) = value.get("confidence").and_then(Value::as_f64) {
         (conf.clamp(0.0, 1.0) * 1000.0).round() as u32
     } else {
         return VisionResult {
@@ -537,111 +769,28 @@ fn parse_bridge_json_result(query: &VisionQuery, json: &str) -> VisionResult {
         };
     };
 
-    let label = json_extract_string(trimmed, "label");
-    let rect = json_extract_object(trimmed, "rect")
-        .or_else(|| json_extract_object(trimmed, "localized_rect"))
+    let label = value
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let rect = value
+        .get("rect")
+        .or_else(|| value.get("localized_rect"))
+        .and_then(Value::as_object)
         .and_then(|obj| {
+            let x = u32::try_from(obj.get("x")?.as_u64()?).ok()?;
+            let y = u32::try_from(obj.get("y")?.as_u64()?).ok()?;
+            let width = u32::try_from(obj.get("width")?.as_u64()?).ok()?;
+            let height = u32::try_from(obj.get("height")?.as_u64()?).ok()?;
             Some(Rect {
-                x: json_extract_u32(obj, "x")?,
-                y: json_extract_u32(obj, "y")?,
-                width: json_extract_u32(obj, "width")?,
-                height: json_extract_u32(obj, "height")?,
+                x,
+                y,
+                width,
+                height,
             })
         });
 
     apply_confidence_gate(query, label, rect, confidence_milli)
-}
-
-fn json_find_key_value<'a>(json: &'a str, key: &str) -> Option<&'a str> {
-    let needle = format!("\"{key}\"");
-    let mut search_from = 0usize;
-    while let Some(pos) = json[search_from..].find(&needle) {
-        let after_key = search_from + pos + needle.len();
-        let rest = json[after_key..].trim_start();
-        if let Some(after_colon) = rest.strip_prefix(':') {
-            return Some(after_colon.trim_start());
-        }
-        search_from = after_key;
-    }
-    None
-}
-
-fn json_extract_string(json: &str, key: &str) -> Option<String> {
-    let val = json_find_key_value(json, key)?;
-    let rest = val.strip_prefix('"')?;
-    let mut out = String::new();
-    let mut chars = rest.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                '/' => out.push('/'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                other => out.push(other),
-            },
-            other => out.push(other),
-        }
-    }
-    None
-}
-
-fn json_extract_bool(json: &str, key: &str) -> Option<bool> {
-    let val = json_find_key_value(json, key)?;
-    if val.starts_with("true") {
-        Some(true)
-    } else if val.starts_with("false") {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-fn json_extract_u32(json: &str, key: &str) -> Option<u32> {
-    let val = json_find_key_value(json, key)?;
-    let digits: String = val.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() {
-        None
-    } else {
-        digits.parse::<u32>().ok()
-    }
-}
-
-fn json_extract_f64(json: &str, key: &str) -> Option<f64> {
-    let val = json_find_key_value(json, key)?;
-    let num_str: String = val
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E'))
-        .collect();
-    if num_str.is_empty() {
-        None
-    } else {
-        num_str.parse::<f64>().ok()
-    }
-}
-
-fn json_extract_object<'a>(json: &'a str, key: &str) -> Option<&'a str> {
-    let val = json_find_key_value(json, key)?;
-    if !val.starts_with('{') {
-        return None;
-    }
-    let mut depth = 0usize;
-    for (idx, ch) in val.char_indices() {
-        match ch {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(&val[..=idx]);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
 }
 
 fn task_to_query_kind(task: VisionTaskKind) -> QueryKind {

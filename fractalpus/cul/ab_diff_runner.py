@@ -61,6 +61,11 @@ from fractalpus.cul.cdp_channel import (
     has_websockets,
 )
 from fractalpus.cul.hybrid_dispatch import get_foreground_window, get_window_pid
+from fractalpus.cul.jev_vision_pyramid import (
+    compute_dhash_64,
+    dhash_hamming_distance,
+)
+from fractalpus.cul.visual_pr_gate import compute_image_diff_metrics
 
 SCHEMA_VERSION = "fractalpus.cul.ab_diff.v1"
 
@@ -350,6 +355,8 @@ class TabSnapshot:
     dom_state: dict[str, Any] = field(default_factory=dict)
     screenshot_sha256: str = ""
     screenshot_bytes: int = 0
+    screenshot_dhash: str = ""
+    screenshot_png_bytes: bytes | None = None
     console_errors: list[str] = field(default_factory=list)
     network_errors: list[str] = field(default_factory=list)
     focus_stolen: int = 0
@@ -357,7 +364,9 @@ class TabSnapshot:
     error: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        data.pop("screenshot_png_bytes", None)
+        return data
 
 
 @dataclass
@@ -401,6 +410,7 @@ def compare_tab_snapshots(
     candidate: TabSnapshot,
     *,
     assertions: dict[str, Any] | None = None,
+    dhash_max_hamming: int = 4,
 ) -> ABDiffReceipt:
     """Pure comparison of baseline and candidate tab snapshots."""
     regressions: list[dict[str, Any]] = []
@@ -486,21 +496,70 @@ def compare_tab_snapshots(
             }
         )
 
-    # 3. Screenshot SHA-256 diff metadata (fail closed if either capture is empty)
+    # 3. Screenshot SHA-256 + 64-bit dHash perceptual short-circuit (fail closed if empty)
     ss_same = bool(
         baseline.screenshot_sha256
         and candidate.screenshot_sha256
         and baseline.screenshot_sha256 == candidate.screenshot_sha256
     )
     ss_missing = baseline.screenshot_bytes <= 0 or candidate.screenshot_bytes <= 0
-    checks["screenshot"] = {
+    dhash_hamming: int | None = None
+    perceptual_match = ss_same
+    short_circuited = ss_same
+    short_circuit_reason = "exact_sha256_match" if ss_same else "frame_changed"
+    baseline_dhash = baseline.screenshot_dhash or None
+    candidate_dhash = candidate.screenshot_dhash or None
+    diff_metrics: dict[str, Any] | None = None
+
+    if baseline.screenshot_png_bytes is not None and candidate.screenshot_png_bytes is not None:
+        try:
+            diff_metrics = compute_image_diff_metrics(
+                baseline.screenshot_png_bytes,
+                candidate.screenshot_png_bytes,
+                dhash_max_hamming=dhash_max_hamming,
+            )
+            dhash_hamming = diff_metrics.get("dhash_hamming")
+            baseline_dhash = diff_metrics.get("baseline_dhash") or baseline_dhash
+            candidate_dhash = diff_metrics.get("candidate_dhash") or candidate_dhash
+            short_circuited = bool(diff_metrics.get("short_circuited", False))
+            short_circuit_reason = str(diff_metrics.get("short_circuit_reason", short_circuit_reason))
+            perceptual_match = ss_same or (
+                dhash_hamming is not None
+                and dhash_hamming <= dhash_max_hamming
+                and not bool(diff_metrics.get("blank_frame_collapse", False))
+                and not bool(diff_metrics.get("dimension_mismatch", False))
+            )
+        except (ValueError, OSError):
+            diff_metrics = None
+    elif baseline.screenshot_dhash and candidate.screenshot_dhash:
+        try:
+            dhash_hamming = dhash_hamming_distance(
+                baseline.screenshot_dhash, candidate.screenshot_dhash
+            )
+            if not ss_same and dhash_hamming <= dhash_max_hamming:
+                perceptual_match = True
+                short_circuited = True
+                short_circuit_reason = "dhash_near_match"
+        except ValueError:
+            dhash_hamming = None
+
+    screenshot_check: dict[str, Any] = {
         "ok": not ss_missing,
         "identical": ss_same,
         "baseline_sha256": baseline.screenshot_sha256,
         "candidate_sha256": candidate.screenshot_sha256,
         "baseline_bytes": baseline.screenshot_bytes,
         "candidate_bytes": candidate.screenshot_bytes,
+        "dhash_hamming": dhash_hamming,
+        "perceptual_match": perceptual_match,
+        "short_circuited": short_circuited,
+        "short_circuit_reason": short_circuit_reason,
+        "baseline_dhash": baseline_dhash,
+        "candidate_dhash": candidate_dhash,
     }
+    if diff_metrics is not None:
+        screenshot_check["diff_metrics"] = diff_metrics
+    checks["screenshot"] = screenshot_check
     if ss_missing:
         regressions.append(
             {
@@ -640,6 +699,8 @@ async def _run_tab_journey(
     dom_state: dict[str, Any] = {}
     screenshot_sha256 = ""
     screenshot_bytes = 0
+    screenshot_dhash = ""
+    screenshot_png_bytes: bytes | None = None
 
     def _check_focus() -> None:
         nonlocal focus_stolen
@@ -797,6 +858,11 @@ async def _run_tab_journey(
         raw = base64.b64decode(ss_b64)
         screenshot_bytes = len(raw)
         screenshot_sha256 = hashlib.sha256(raw).hexdigest()
+        screenshot_png_bytes = raw
+        try:
+            screenshot_dhash = compute_dhash_64(raw)
+        except ValueError:
+            screenshot_dhash = ""
 
         _check_focus()
     except Exception as exc:
@@ -814,6 +880,8 @@ async def _run_tab_journey(
         dom_state=dom_state,
         screenshot_sha256=screenshot_sha256,
         screenshot_bytes=screenshot_bytes,
+        screenshot_dhash=screenshot_dhash,
+        screenshot_png_bytes=screenshot_png_bytes,
         console_errors=console_errors,
         network_errors=network_errors,
         focus_stolen=focus_stolen,

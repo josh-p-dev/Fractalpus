@@ -1373,10 +1373,7 @@ mod win_live {
     }
 
     fn backend_kind_str(kind: CaptureBackendKind) -> &'static str {
-        match kind {
-            CaptureBackendKind::DxgiDuplication => "dxgi_duplication",
-            CaptureBackendKind::WindowBitBlt => "window_bitblt",
-        }
+        kind.as_str()
     }
 
     pub fn capture_owned_demo_once(tile_index: &mut DirtyTileIndex) -> Result<(bool, usize), String> {

@@ -5,6 +5,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use super::arbiter::SeatArbiter;
 use super::types::ObjectKey;
 
+pub use crate::world_state::SurfaceRef;
+
 /// Identifies a distinct display/window surface for concurrent arbitration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SurfaceId {
@@ -15,6 +17,24 @@ pub struct SurfaceId {
 impl SurfaceId {
     pub const fn new(display_id: u32, hwnd: u64) -> Self {
         Self { display_id, hwnd }
+    }
+}
+
+impl From<SurfaceId> for SurfaceRef {
+    fn from(id: SurfaceId) -> Self {
+        SurfaceRef::from_display_hwnd(id.display_id, id.hwnd)
+    }
+}
+
+impl From<&SurfaceRef> for SurfaceId {
+    fn from(s: &SurfaceRef) -> Self {
+        SurfaceId::new(s.display_id, s.hwnd)
+    }
+}
+
+impl From<SurfaceRef> for SurfaceId {
+    fn from(s: SurfaceRef) -> Self {
+        SurfaceId::new(s.display_id, s.hwnd)
     }
 }
 

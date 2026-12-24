@@ -3,6 +3,73 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SurfaceId(pub u64);
 
+/// Canonical unified identifier for a window surface across `world_state`, `seat`, and `router`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SurfaceRef {
+    pub desktop_id: String,
+    pub display_id: u32,
+    pub hwnd: u64,
+    pub incarnation: u64,
+}
+
+impl SurfaceRef {
+    pub fn new(
+        desktop_id: impl Into<String>,
+        display_id: u32,
+        hwnd: u64,
+        incarnation: u64,
+    ) -> Self {
+        Self {
+            desktop_id: desktop_id.into(),
+            display_id,
+            hwnd,
+            incarnation,
+        }
+    }
+
+    pub fn from_hwnd(hwnd: u64) -> Self {
+        Self {
+            desktop_id: String::new(),
+            display_id: 0,
+            hwnd,
+            incarnation: 0,
+        }
+    }
+
+    pub fn from_display_hwnd(display_id: u32, hwnd: u64) -> Self {
+        Self {
+            desktop_id: String::new(),
+            display_id,
+            hwnd,
+            incarnation: 0,
+        }
+    }
+}
+
+impl From<SurfaceId> for SurfaceRef {
+    fn from(id: SurfaceId) -> Self {
+        Self::from_hwnd(id.0)
+    }
+}
+
+impl From<u64> for SurfaceRef {
+    fn from(hwnd: u64) -> Self {
+        Self::from_hwnd(hwnd)
+    }
+}
+
+impl From<&SurfaceRef> for SurfaceId {
+    fn from(s: &SurfaceRef) -> Self {
+        SurfaceId(s.hwnd)
+    }
+}
+
+impl From<SurfaceRef> for SurfaceId {
+    fn from(s: SurfaceRef) -> Self {
+        SurfaceId(s.hwnd)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ElementId(pub u64);
 

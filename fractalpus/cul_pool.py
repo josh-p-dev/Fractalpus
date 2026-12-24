@@ -227,12 +227,13 @@ class SessionBackendDriver(Protocol):
 class HeadlessBrowserCdpDriver:
     """Isolated control-plane stub for headless browser CDP sessions (no OS I/O)."""
 
-    def __init__(self, max_concurrency: int = 256) -> None:
+    def __init__(self, max_concurrency: int = 256, *, allow_simulated: bool = False) -> None:
         if isinstance(max_concurrency, bool) or max_concurrency < 1:
             raise ValueError(f"max_concurrency must be >= 1, got {max_concurrency!r}")
         self._name = BACKEND_HEADLESS_BROWSER_CDP
         self._max_concurrency = int(max_concurrency)
         self._physical_cursor_shared = False
+        self._allow_simulated = bool(allow_simulated)
 
     @property
     def name(self) -> str:
@@ -262,6 +263,10 @@ class HeadlessBrowserCdpDriver:
     ) -> dict[str, Any]:
         if handle.closed:
             raise CulPoolError(f"Cannot execute on closed handle {handle.session_id}")
+        if not self._allow_simulated:
+            raise CulPoolError(
+                f"{self._name} is a simulated stub; pass allow_simulated=True to opt in"
+            )
         return {
             "status": "ok",
             "backend": self._name,
@@ -278,12 +283,13 @@ class HeadlessBrowserCdpDriver:
 class VirtualDisplayContainerDriver:
     """Isolated control-plane stub for virtual display container sessions (no OS I/O)."""
 
-    def __init__(self, max_concurrency: int = 256) -> None:
+    def __init__(self, max_concurrency: int = 256, *, allow_simulated: bool = False) -> None:
         if isinstance(max_concurrency, bool) or max_concurrency < 1:
             raise ValueError(f"max_concurrency must be >= 1, got {max_concurrency!r}")
         self._name = BACKEND_VIRTUAL_DISPLAY_CONTAINER
         self._max_concurrency = int(max_concurrency)
         self._physical_cursor_shared = False
+        self._allow_simulated = bool(allow_simulated)
         self._counter_lock = threading.Lock()
         self._display_counter = 0
 
@@ -322,6 +328,10 @@ class VirtualDisplayContainerDriver:
     ) -> dict[str, Any]:
         if handle.closed:
             raise CulPoolError(f"Cannot execute on closed handle {handle.session_id}")
+        if not self._allow_simulated:
+            raise CulPoolError(
+                f"{self._name} is a simulated stub; pass allow_simulated=True to opt in"
+            )
         return {
             "status": "ok",
             "backend": self._name,
@@ -338,7 +348,7 @@ class VirtualDisplayContainerDriver:
 class LocalDesktopExclusiveDriver:
     """Control-plane stub for the exclusive host desktop (max_concurrency == 1, no OS I/O)."""
 
-    def __init__(self, max_concurrency: int = 1) -> None:
+    def __init__(self, max_concurrency: int = 1, *, allow_simulated: bool = False) -> None:
         if isinstance(max_concurrency, bool) or max_concurrency != 1:
             raise ValueError(
                 f"LocalDesktopExclusiveDriver strictly requires max_concurrency == 1, got {max_concurrency!r}"
@@ -347,6 +357,7 @@ class LocalDesktopExclusiveDriver:
         self._max_concurrency = 1
         self._physical_cursor_shared = True
         self._is_exclusive = True
+        self._allow_simulated = bool(allow_simulated)
 
     @property
     def name(self) -> str:
@@ -380,6 +391,10 @@ class LocalDesktopExclusiveDriver:
     ) -> dict[str, Any]:
         if handle.closed:
             raise CulPoolError(f"Cannot execute on closed handle {handle.session_id}")
+        if not self._allow_simulated:
+            raise CulPoolError(
+                f"{self._name} is a simulated stub; pass allow_simulated=True to opt in"
+            )
         return {
             "status": "ok",
             "backend": self._name,
@@ -436,16 +451,19 @@ class CulSessionPool:
         auto_reclaim_expired: bool = True,
         clock_monotonic: Callable[[], float] | None = None,
         host_desktop_lock_path: Path | str | None = None,
+        allow_simulated: bool = False,
     ) -> None:
         if isinstance(default_ttl_sec, bool) or default_ttl_sec <= 0:
             raise ValueError(f"default_ttl_sec must be > 0, got {default_ttl_sec!r}")
 
+        self._allow_simulated = bool(allow_simulated)
+
         driver_list: list[SessionBackendDriver]
         if drivers is None:
             driver_list = [
-                HeadlessBrowserCdpDriver(),
-                VirtualDisplayContainerDriver(),
-                LocalDesktopExclusiveDriver(),
+                HeadlessBrowserCdpDriver(allow_simulated=self._allow_simulated),
+                VirtualDisplayContainerDriver(allow_simulated=self._allow_simulated),
+                LocalDesktopExclusiveDriver(allow_simulated=self._allow_simulated),
             ]
         else:
             driver_list = list(drivers)
@@ -1146,6 +1164,10 @@ class CulSessionPool:
                 driver_result = driver_snap.execute(handle_snap, action_kind, payload)
                 if isinstance(driver_result, dict):
                     simulated = bool(driver_result.get("simulated", False))
+                if simulated and not self._allow_simulated:
+                    raise CulPoolError(
+                        "Simulated driver execution refused: set allow_simulated=True to opt in"
+                    )
         except Exception as exc:
             error_msg = f"{type(exc).__name__}: {exc}"
             raise

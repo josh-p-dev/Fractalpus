@@ -167,6 +167,7 @@ def test_jev_api_key_live_parity_unset() -> None:
     urls = ["https://example.com/bench"]
     query = "example bench"
     env = _env_without_jev_key()
+    env.pop("JEV_API_KEY_FILE", None)
 
     scout_proc = subprocess.run(
         [sys.executable, str(_SCOUT_PATH), "--mode", "mock", "--urls", *urls],
@@ -177,21 +178,41 @@ def test_jev_api_key_live_parity_unset() -> None:
     )
     assert scout_proc.returncode == 0, scout_proc.stderr
 
+    # NC-P4-01: --live / --jev-live must fail closed (non-zero exit) when no API key resolves.
+    # Mask host winreg lookup in the child process so the test is deterministic on machines with
+    # a key persisted in the Windows user registry.
+    _run_no_key_cli = (
+        "import importlib.util, os, sys; "
+        "os.environ.pop('JEV_API_KEY', None); "
+        "os.environ.pop('JEV_API_KEY_FILE', None); "
+        "path = sys.argv[1]; argv = sys.argv[2:]; "
+        "spec = importlib.util.spec_from_file_location('target_cli', path); "
+        "mod = importlib.util.module_from_spec(spec); "
+        "spec.loader.exec_module(mod); "
+        "from scripts import jev_adapter as ja; "
+        "ja._read_winreg_key = lambda *_a, **_kw: None; "
+        "ja._read_local_config_key = lambda *_a, **_kw: None; "
+        "raise SystemExit(mod.main(argv))"
+    )
+
     jev_proc = subprocess.run(
-        [sys.executable, str(_JEV_PATH), "--query", query, "--input", "-", "--live"],
+        [sys.executable, "-c", _run_no_key_cli, str(_JEV_PATH), "--query", query, "--input", "-", "--live"],
         input=scout_proc.stdout,
         capture_output=True,
         text=True,
         env=env,
         check=False,
     )
-    assert jev_proc.returncode == 0, jev_proc.stderr
+    assert jev_proc.returncode != 0, jev_proc.stdout + jev_proc.stderr
     jev_payload = json.loads(jev_proc.stdout)
-    assert jev_payload["jev_mode"] == "fallback"
+    assert jev_payload.get("jev_mode") == "error"
+    assert jev_payload.get("status") == "error"
 
     rag_proc = subprocess.run(
         [
             sys.executable,
+            "-c",
+            _run_no_key_cli,
             str(_WEB_RAG_PATH),
             "--query",
             query,
@@ -207,9 +228,10 @@ def test_jev_api_key_live_parity_unset() -> None:
         env=env,
         check=False,
     )
-    assert rag_proc.returncode == 0, rag_proc.stderr
+    assert rag_proc.returncode != 0, rag_proc.stdout + rag_proc.stderr
     rag_payload = json.loads(rag_proc.stdout)
-    assert rag_payload["jev_mode"] == "fallback"
+    assert rag_payload.get("jev_mode") == "error"
+    assert rag_payload.get("status") == "error"
 
 
 def test_web_rag_jev_live_mocked_fn() -> None:

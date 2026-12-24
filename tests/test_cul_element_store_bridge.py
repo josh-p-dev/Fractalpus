@@ -1037,6 +1037,86 @@ def test_modality_router_adapters_budget_exceeded(tmp_path) -> None:
         store.close()
 
 
+def test_tier3_vision_tier0_writeback_persists_and_hits_cache(tmp_path) -> None:
+    store = ElementStore(tmp_path / "writeback.db")
+    scheduler = PoolScheduler(tmp_path / "sched_wb.db", paid_budget_usd=1.0)
+    bridge = _make_bridge()
+    try:
+        vision_calls = 0
+
+        def _miss_a11y(q: str, o: str, r: str, v: str, p: dict[str, Any]) -> Any:
+            raise TransientUIError("a11y miss")
+
+        def _miss_dom(q: str, o: str, r: str, v: str, p: dict[str, Any]) -> Any:
+            raise TransientUIError("dom miss")
+
+        def _vision_hit(q: str, o: str, r: str, v: str, p: dict[str, Any]) -> dict[str, Any]:
+            nonlocal vision_calls
+            vision_calls += 1
+            return {
+                "bbox": [12, 24, 120, 48],
+                "label": "SaveChanges",
+                "confidence": 0.94,
+                "tier0_writeback": True,
+                "locator": "#save-changes",
+            }
+
+        router = CulModalityRouter(
+            store,
+            bridge,
+            scheduler,
+            a11y_handler=_miss_a11y,
+            dom_handler=_miss_dom,
+            vision_handler=_vision_hit,
+            tier3_estimated_cost_usd=0.02,
+        )
+
+        res1 = router.route(
+            "SaveChanges",
+            app_origin=ORIGIN,
+            route_pattern=ROUTE,
+            viewport_hash="vp-wb",
+        )
+        assert res1.success is True
+        assert res1.selected_tier == CulTier.VISION_FALLBACK
+        assert vision_calls == 1
+
+        rec = store.get(ORIGIN, ROUTE, "SaveChanges", viewport_hash="vp-wb")
+        assert rec is not None
+        assert rec.visible_text == "SaveChanges"
+        assert rec.role_tag == "visual_target"
+        assert rec.bbox == [12, 24, 120, 48]
+        assert rec.locator == "#save-changes"
+        assert '"confidence": 0.94' in rec.attrs
+        assert '"source": "tier3_vision"' in rec.attrs
+
+        hit = store.lookup_tier0(
+            "SaveChanges",
+            app_origin=ORIGIN,
+            route_pattern=ROUTE,
+            viewport_hash="vp-wb",
+        )
+        assert hit is not None
+        assert hit.record.element_key == "SaveChanges"
+
+        # Next route call hits Tier-0 cache directly without invoking Tier-3 vision again.
+        res2 = router.route(
+            "SaveChanges",
+            app_origin=ORIGIN,
+            route_pattern=ROUTE,
+            viewport_hash="vp-wb",
+        )
+        assert res2.success is True
+        assert res2.selected_tier == CulTier.CACHED_LOCATOR
+        assert res2.stats.tier0_calls == 1
+        assert res2.stats.tier3_calls == 0
+        assert vision_calls == 1
+    finally:
+        bridge.close()
+        scheduler.close()
+        store.close()
+
+
 def test_cul_package_reexports() -> None:
     expected = {
         "CulError",

@@ -284,3 +284,36 @@ fn allowlist_stale_revision_and_channel_availability_and_gate_order() {
         ))
     );
 }
+
+#[test]
+fn surface_ref_unification_conversions_and_reexports() {
+    use fractalpus_cul::{RouteRequest, SurfaceRef as RootSurfaceRef};
+    use fractalpus_cul::world_state::SurfaceRef as WsSurfaceRef;
+
+    let sr = RootSurfaceRef::new("desk-1", 2, 0xABCD, 7);
+    let ws_sr: WsSurfaceRef = sr.clone();
+    assert_eq!(ws_sr.desktop_id, "desk-1");
+    assert_eq!(ws_sr.display_id, 2);
+    assert_eq!(ws_sr.hwnd, 0xABCD);
+    assert_eq!(ws_sr.incarnation, 7);
+
+    // world_state::SurfaceId <-> SurfaceRef
+    let sid = SurfaceId::from(&sr);
+    assert_eq!(sid, SurfaceId(0xABCD));
+    assert_eq!(WsSurfaceRef::from(sid), WsSurfaceRef::from_hwnd(0xABCD));
+
+    // ActionRequest::surface_ref()
+    let areq = ActionRequest {
+        surface_id: sid,
+        element_id: None,
+        expected_revision: 0,
+        channel: ActionChannelKind::SemanticUia,
+        kind: "invoke".into(),
+    };
+    assert_eq!(areq.surface_ref(), WsSurfaceRef::from_hwnd(0xABCD));
+
+    // RouteRequest::from_surface_ref / surface_ref()
+    let rreq = RouteRequest::from_surface_ref(&sr, "click");
+    assert_eq!(rreq.surface_id, 0xABCD);
+    assert_eq!(rreq.surface_ref(), WsSurfaceRef::from_hwnd(0xABCD));
+}

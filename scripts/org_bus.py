@@ -6644,7 +6644,7 @@ def main() -> int:
     p_status.add_argument("--repo-root", default="", help="Workspace root hint for --tree / bare status shift card lookup")
     p_status.add_argument("--max-age-hours", type=float, default=24.0, help="Skip cards older than this many hours in active-only --tree mode (0 disables age filtering)")
     p_status.add_argument("--include-retired", action="store_true", help="Include retired/archived shift cards in output")
-    p_status.add_argument("--only-active", action="store_true", help="Hide retired/archived entries in both JSON and table status modes")
+    p_status.add_argument("--only-active", "--active-only", dest="only_active", action="store_true", help="Hide retired/archived entries in both JSON and table status modes")
     p_status.add_argument("--all", action="store_true", help="Show full history (retired, [SHIFT-ENDED], and stale-age cards)")
     p_status.set_defaults(func=cmd_status)
 

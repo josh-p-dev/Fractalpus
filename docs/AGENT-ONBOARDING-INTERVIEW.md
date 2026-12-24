@@ -27,11 +27,18 @@ Present a brief summary of what Phase 0 detected, then offer **3 clear paths**:
 - **C) Explore Capabilities** *(point to [`CAPABILITIES-AND-ROADMAP.md`](CAPABILITIES-AND-ROADMAP.md) and [`../fractalpus.config.json`](../fractalpus.config.json) before committing)*
 
 ### Decision 1: Model Tiering & Budget Philosophy
-Explain clearly why **atomized fast/low-cost workers** (e.g., Helium/Hydrogen Low) paired with **medium/high coordinators** deliver massive uplift over burning frontier models everywhere:
-- **Balanced (Recommended):** High/Medium coordinators + Low-cost atomic workers (`balanced` preset).
+Interview the user about their preferred **gearing ratio & budget**, and explain clearly why **atomized fast/low-cost workers** (`gemini-helium-low`) paired with **Neon/Helium coordinators** deliver massive uplift over burning frontier models everywhere. Recommend the **Neon + Helium cascade** (`balanced` preset) as the default sweet spot:
+- `L0=gemini-4-neon-high`
+- `L1=gemini-4-neon-medium` (or `high`)
+- `L2=gemini-helium-medium` (geared `high -> low`)
+- `L3=gemini-helium-low` (geared `high -> low`)
+- `L4/workers=gemini-helium-low`
+
+Offer these options:
+- **Balanced — Neon + Helium Cascade (Recommended):** `L0=gemini-4-neon-high`, `L1=gemini-4-neon-medium` (or `high`), `L2=gemini-helium-medium` (`high -> low`), `L3=gemini-helium-low` (`high -> low`), `L4/workers=gemini-helium-low` (`balanced` preset).
 - **High-Throughput / Value:** Maximum worker parallelism at minimal token cost (`budget-fast` preset).
 - **Frontier Research:** Frontier-heavy reasoning for complex architecture/research (`frontier-heavy` preset).
-- **Custom:** User-specified tier slugs in `.ops/fractalpus.json` (see [`AGENT-SETUP.md`](AGENT-SETUP.md)).
+- **Custom:** User-specified tier slugs and gearing ratio in `.ops/fractalpus.json` (see [`AGENT-SETUP.md`](AGENT-SETUP.md)).
 
 ### Decision 2: Cross-Family Second-Opinion Peer Review (Optional)
 If Phase 0 detected `claude` or `codex` CLIs (or the user has those subscriptions), offer a **low-pressure pitch**:

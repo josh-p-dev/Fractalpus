@@ -14,6 +14,37 @@ import os
 import sys
 import time
 
+_HOOK_DIR = os.path.dirname(os.path.abspath(__file__))
+_HOOK_REPO_ROOT = os.path.dirname(_HOOK_DIR)
+_ENVELOPE_CACHE: tuple[bool, object, object, object, object] | None = None
+_SCRIPT_MODULE_CACHE: dict[tuple[str, str], object] = {}
+
+
+def _get_envelope_helpers():
+    global _ENVELOPE_CACHE
+    if _ENVELOPE_CACHE is not None:
+        return _ENVELOPE_CACHE
+    if _HOOK_REPO_ROOT not in sys.path:
+        sys.path.insert(0, _HOOK_REPO_ROOT)
+    try:
+        from hooks._hook_envelope import (
+            detect_harness,
+            ensure_scripts_on_path,
+            load_script_module,
+            redact_secret_text,
+        )
+
+        _ENVELOPE_CACHE = (
+            True,
+            detect_harness,
+            ensure_scripts_on_path,
+            load_script_module,
+            redact_secret_text,
+        )
+    except ImportError:
+        _ENVELOPE_CACHE = (False, None, None, None, None)
+    return _ENVELOPE_CACHE
+
 EDIT_TOOLS: frozenset[str] = frozenset(
     {
         "edit_file",
@@ -83,6 +114,12 @@ def resolve_repo_root(target_path: str, cwd: str | None = None) -> str | None:
 
 
 def _redact_text(text: str) -> str:
+    _, _, _, _, redact_secret_text = _get_envelope_helpers()
+    if redact_secret_text is not None:
+        try:
+            return " ".join(str(redact_secret_text(text)).splitlines())[:400]
+        except Exception:
+            pass
     import re
 
     redacted = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._\-+/=]+", r"\1[REDACTED]", text)
@@ -120,26 +157,63 @@ def _log_error(repo_root: str | None, exc: BaseException) -> None:
 
 
 def _load_script_module(module_name: str, repo_root: str):
-    if module_name in sys.modules:
-        return sys.modules[module_name]
-    try:
-        return __import__(f"scripts.{module_name}", fromlist=[module_name])
-    except ImportError:
-        pass
+    norm_root = os.path.normcase(os.path.abspath(repo_root))
+    cache_key = (norm_root, module_name)
+
+    hook_repo_scripts = os.path.join(_HOOK_REPO_ROOT, "scripts")
+    target_repo_scripts = os.path.join(repo_root, "scripts")
+    allowed_dirs = (target_repo_scripts, hook_repo_scripts)
+    for existing_name in (module_name, f"scripts.{module_name}"):
+        existing_mod = sys.modules.get(existing_name)
+        if existing_mod is None:
+            continue
+        mod_file = getattr(existing_mod, "__file__", None)
+        if isinstance(mod_file, str) and any(_is_inside_dir(d, mod_file) for d in allowed_dirs):
+            _SCRIPT_MODULE_CACHE[cache_key] = existing_mod
+            return existing_mod
+
+    if cache_key in _SCRIPT_MODULE_CACHE:
+        return _SCRIPT_MODULE_CACHE[cache_key]
+
+    _, _, ensure_scripts_on_path, load_script_module, _ = _get_envelope_helpers()
+    if ensure_scripts_on_path is not None:
+        try:
+            ensure_scripts_on_path(repo_root)
+        except TypeError:
+            try:
+                ensure_scripts_on_path()
+            except Exception:
+                pass
+        except Exception:
+            pass
+    for scripts_dir in (target_repo_scripts, hook_repo_scripts):
+        if os.path.isdir(scripts_dir) and scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+
+    if load_script_module is not None:
+        try:
+            mod = load_script_module(module_name, repo_root)
+            _SCRIPT_MODULE_CACHE[cache_key] = mod
+            return mod
+        except Exception:
+            pass
+
     import importlib.util
 
-    hook_repo_scripts = os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"
-    )
-    target_repo_scripts = os.path.join(repo_root, "scripts")
     for scripts_dir in (hook_repo_scripts, target_repo_scripts):
         candidate = os.path.join(scripts_dir, f"{module_name}.py")
         if os.path.isfile(candidate):
-            spec = importlib.util.spec_from_file_location(module_name, candidate)
+            scoped_name = f"_fp_sg_{abs(hash(norm_root))}_{module_name}"
+            if scoped_name in sys.modules:
+                mod = sys.modules[scoped_name]
+                _SCRIPT_MODULE_CACHE[cache_key] = mod
+                return mod
+            spec = importlib.util.spec_from_file_location(scoped_name, candidate)
             if spec is not None and spec.loader is not None:
                 mod = importlib.util.module_from_spec(spec)
-                sys.modules[module_name] = mod
+                sys.modules[scoped_name] = mod
                 spec.loader.exec_module(mod)
+                _SCRIPT_MODULE_CACHE[cache_key] = mod
                 return mod
     raise ImportError(f"Could not locate {module_name}.py")
 
@@ -190,7 +264,8 @@ def _extract_patch_text(tool_input: dict[str, object]) -> str | None:
 def _parse_apply_patch(patch_text: str) -> list[dict[str, object]]:
     """Parse Codex ``apply_patch`` text into per-file operations (pure string ops)."""
     ops: list[dict[str, object]] = []
-    lines = patch_text.splitlines()
+    normalized = patch_text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.splitlines()
     i = 0
     n = len(lines)
     while i < n:
@@ -313,7 +388,7 @@ def _detect_event(payload: dict[str, object], event_override: str | None) -> str
                 return "post"
             if "pre" in low:
                 return "pre"
-    for key in ("tool_response", "response", "tool_output"):
+    for key in ("toolResult", "tool_response", "response", "tool_output"):
         if key in payload:
             return "post"
     return "pre"
@@ -330,7 +405,7 @@ def _compute_rel_and_full(
         if is_rel
         else os.path.abspath(target_path)
     )
-    if is_rel and ".." in posix_raw.split("/"):
+    if not _is_inside_dir(repo_root, full_path):
         return posix_raw, full_path
     try:
         rel = os.path.relpath(full_path, repo_root).replace("\\", "/")
@@ -767,12 +842,22 @@ def _build_response(
             "elapsed_ms": elapsed_ms,
         },
     }
-    is_codex_event = (
+    is_codex_or_claude = (
         tool_name in _CODEX_EDIT_TOOLS
         or payload.get("hook_event_name") in ("PreToolUse", "PostToolUse")
         or "hook_event_name" in payload
     )
-    if is_codex_event:
+    if not is_codex_or_claude:
+        _, detect_harness, _, _, _ = _get_envelope_helpers()
+        if detect_harness is not None:
+            try:
+                harness = detect_harness(payload)
+                harness_val = str(getattr(harness, "value", harness)).lower()
+                if harness_val in ("codex", "claude", "claude_code"):
+                    is_codex_or_claude = True
+            except Exception:
+                pass
+    if is_codex_or_claude:
         response["hookSpecificOutput"] = {
             "hookEventName": "PreToolUse" if event == "pre" else "PostToolUse",
             "additionalContext": summary,
@@ -912,9 +997,18 @@ def _evaluate_file_op(
                     cur_src = old_disk_source
                     applied = False
                     for tgt, rep in pairs:
-                        if tgt and tgt in cur_src:
+                        if not tgt:
+                            continue
+                        if tgt in cur_src:
                             cur_src = cur_src.replace(tgt, rep, 1)
                             applied = True
+                        else:
+                            tgt_lf = tgt.replace("\r\n", "\n").replace("\r", "\n")
+                            cur_lf = cur_src.replace("\r\n", "\n").replace("\r", "\n")
+                            if tgt_lf in cur_lf:
+                                rep_lf = rep.replace("\r\n", "\n").replace("\r", "\n")
+                                cur_src = cur_lf.replace(tgt_lf, rep_lf, 1)
+                                applied = True
                     if applied:
                         proposed = cur_src
                 if proposed is not None:
@@ -983,20 +1077,41 @@ def handle_payload(payload: object, *, event_override: str | None = None) -> dic
             py_ops = [
                 op
                 for op in all_ops
-                if isinstance(op.get("path"), str)
-                and str(op["path"]).lower().endswith(".py")
+                if (
+                    isinstance(op.get("path"), str)
+                    and str(op["path"]).lower().endswith(".py")
+                )
+                or (
+                    isinstance(op.get("move_to"), str)
+                    and str(op["move_to"]).lower().endswith(".py")
+                )
             ]
             if not py_ops:
                 return {}
 
             resolved_ops: list[tuple[dict[str, object], str, str, str]] = []
             for op in py_ops:
-                raw_path = str(op["path"])
-                op_root = resolve_repo_root(raw_path, cwd)
-                if op_root is None:
-                    continue
-                rel_p, full_p = _compute_rel_and_full(raw_path, op_root, cwd)
-                resolved_ops.append((op, op_root, rel_p, full_p))
+                raw_path = str(op.get("path") or "")
+                raw_move_to = op.get("move_to")
+                if raw_path.lower().endswith(".py"):
+                    op_root = resolve_repo_root(raw_path, cwd)
+                    if op_root is not None:
+                        rel_p, full_p = _compute_rel_and_full(raw_path, op_root, cwd)
+                        if _is_inside_dir(op_root, full_p):
+                            resolved_ops.append((op, op_root, rel_p, full_p))
+                if isinstance(raw_move_to, str) and raw_move_to.lower().endswith(".py"):
+                    move_root = resolve_repo_root(raw_move_to, cwd)
+                    if move_root is not None:
+                        move_rel, move_full = _compute_rel_and_full(raw_move_to, move_root, cwd)
+                        if _is_inside_dir(move_root, move_full):
+                            move_op: dict[str, object] = {
+                                "op": "add",
+                                "path": raw_move_to,
+                                "move_to": None,
+                                "pairs": [],
+                                "full_content": None,
+                            }
+                            resolved_ops.append((move_op, move_root, move_rel, move_full))
             if not resolved_ops:
                 return {}
 

@@ -148,3 +148,55 @@ def test_schedule_timer_condition_fallback_blocked(tmp_path: Path, level: str) -
     res = guard.handle_payload(payload)
     assert res.get("decision") == "deny", res
     assert res.get("reason") == EXPECTED_BLOCK_REASON
+
+
+def test_direct_invocation_without_pythonpath_loads_sibling_helpers() -> None:
+    import json
+    import os
+    import subprocess
+
+    env = dict(os.environ)
+    env.pop("PYTHONPATH", None)
+    payload = {"level": "L1", "toolCall": {"name": "run_command", "args": {"CommandLine": "echo ok"}}}
+    proc = subprocess.run(
+        [sys.executable, str(_HOOKS_DIR / "fractal_topology_guard.py")],
+        input=json.dumps(payload),
+        text=True,
+        capture_output=True,
+        cwd=str(_REPO_ROOT),
+        env=env,
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stderr == "", proc.stderr
+    data = json.loads(proc.stdout)
+    assert data.get("decision") == "allow", data
+
+
+@pytest.mark.parametrize("level", ["L1", "L2"])
+def test_set_content_ops_dir_encoding_utf8_no_false_positive(tmp_path: Path, level: str) -> None:
+    import json
+
+    repo = tmp_path / "repo"
+    ops_dir = tmp_path / "ops_runtime"
+    (repo / ".ops").mkdir(parents=True, exist_ok=True)
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    (repo / ".ops" / "fractalpus.json").write_text(
+        json.dumps(
+            {
+                "topology": {"l2_enforce_mode": "strict", "l2_direct_edit_soft_limit": 0},
+                "paths": {"ops_runtime_dir": str(ops_dir)},
+            }
+        ),
+        encoding="utf-8",
+    )
+    payload = {
+        "cwd": str(repo),
+        "level": level,
+        "toolCall": {
+            "name": "run_command",
+            "args": {"CommandLine": f'Set-Content -Path {ops_dir / "note.md"} -Value "ok" -Encoding UTF8'},
+        },
+    }
+    res = guard.handle_payload(payload)
+    assert res.get("decision") == "allow", (level, res)

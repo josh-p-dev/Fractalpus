@@ -1,0 +1,777 @@
+"""Canonical hook envelope, harness detection, formatting, and I/O helpers.
+
+Pure Python 3.10+ stdlib only, LF line endings, zero import-time side effects.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from enum import Enum
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+import time
+from typing import Any, Iterator
+
+__all__ = [
+    "Harness",
+    "EventType",
+    "HookEvent",
+    "read_stdin_json",
+    "read_json_file",
+    "detect_harness",
+    "parse_hook_event",
+    "format_hook_response",
+    "emit_response",
+    "find_repo_root",
+    "resolve_ops_dir",
+    "resolve_shifts_dir",
+    "safe_cid",
+    "file_lock",
+    "atomic_write_json",
+    "append_jsonl_locked",
+    "ensure_scripts_on_path",
+    "load_script_module",
+    "check_or_claim_receipt",
+    "redact_secret_text",
+]
+
+
+class Harness(str, Enum):
+    ANTIGRAVITY = "antigravity"
+    CODEX = "codex"
+    CLAUDE_CODE = "claude_code"
+    CURSOR = "cursor"
+    GENERIC = "generic"
+
+
+class EventType(str, Enum):
+    SESSION_START = "SessionStart"
+    PRE_INVOCATION = "PreInvocation"
+    PRE_TOOL_USE = "PreToolUse"
+    POST_TOOL_USE = "PostToolUse"
+    UNKNOWN = "unknown"
+
+
+@dataclass
+class HookEvent:
+    harness: Harness = Harness.GENERIC
+    event_type: EventType = EventType.UNKNOWN
+    tool_name: str = ""
+    tool_input: dict[str, Any] = field(default_factory=dict)
+    tool_output: Any = None
+    tool_result: dict[str, Any] | None = None
+    conversation_id: str = ""
+    session_id: str = ""
+    cwd: str = ""
+    workspace_paths: list[str] = field(default_factory=list)
+    transcript_path: str = ""
+    artifact_dir: str = ""
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
+_ANTIGRAVITY_KEYS = frozenset({
+    "toolCall",
+    "toolResult",
+    "conversationId",
+    "workspacePaths",
+    "transcriptPath",
+    "artifactDirectoryPath",
+    "terminationBehavior",
+    "injectSteps",
+})
+
+_CURSOR_KEYS = frozenset({
+    "cursor_version",
+    "composer_id",
+    "generation_id",
+})
+
+_CURSOR_EVENTS = frozenset({
+    "beforeshellexecution",
+    "aftershellexecution",
+    "beforereadfile",
+    "afterfileedit",
+    "beforemcpexecution",
+    "aftermcpexecution",
+    "beforetabfileedit",
+    "aftertabfileedit",
+    "beforesubmitprompt",
+})
+
+_CLAUDE_CODE_KEYS = frozenset({
+    "claude_code",
+    "claude_code_version",
+    "permission_mode",
+    "hook_event_name",
+    "tool_name",
+    "tool_input",
+    "tool_response",
+    "session_id",
+    "transcript_path",
+})
+
+_EVENT_ALIASES: dict[str, EventType] = {
+    "sessionstart": EventType.SESSION_START,
+    "preinvocation": EventType.PRE_INVOCATION,
+    "userpromptsubmit": EventType.PRE_INVOCATION,
+    "beforesubmitprompt": EventType.PRE_INVOCATION,
+    "pretooluse": EventType.PRE_TOOL_USE,
+    "beforeshellexecution": EventType.PRE_TOOL_USE,
+    "beforereadfile": EventType.PRE_TOOL_USE,
+    "beforemcpexecution": EventType.PRE_TOOL_USE,
+    "beforetabfileedit": EventType.PRE_TOOL_USE,
+    "posttooluse": EventType.POST_TOOL_USE,
+    "aftershellexecution": EventType.POST_TOOL_USE,
+    "afterfileedit": EventType.POST_TOOL_USE,
+    "aftermcpexecution": EventType.POST_TOOL_USE,
+    "aftertabfileedit": EventType.POST_TOOL_USE,
+}
+
+_SAFE_CID_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+_PRIVATE_KEY_BLOCK_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----)?",
+)
+_GITHUB_TOKEN_RE = re.compile(
+    r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b"
+)
+_API_KEY_RE = re.compile(
+    r"\bsk-(?:ant|proj)-[A-Za-z0-9_-]{12,}\b|\bsk-[A-Za-z0-9_-]{20,}\b|\bAIza[0-9A-Za-z_-]{20,}\b"
+)
+_BEARER_RE = re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
+_KV_SECRET_RE = re.compile(
+    r"(?i)\b((?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key)"
+    r"\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)"
+)
+
+
+def _strip_bom(text: str) -> str:
+    if text.startswith("\ufeff"):
+        return text[1:]
+    return text
+
+
+def _normalize_event_key(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    return value.strip().lower().replace("_", "").replace("-", "").replace(" ", "")
+
+
+def _parse_event_type_str(value: Any) -> EventType | None:
+    key = _normalize_event_key(value)
+    if not key:
+        return None
+    return _EVENT_ALIASES.get(key)
+
+
+def _coerce_harness(value: Harness | str) -> Harness:
+    if isinstance(value, Harness):
+        return value
+    raw = str(value).strip().lower().replace("-", "_")
+    for member in Harness:
+        if member.value == raw or member.name.lower() == raw:
+            return member
+    return Harness.GENERIC
+
+
+def _coerce_event_type(value: EventType | str) -> EventType:
+    if isinstance(value, EventType):
+        return value
+    parsed = _parse_event_type_str(value)
+    return parsed if parsed is not None else EventType.UNKNOWN
+
+
+def _normalize_str_list(value: Any) -> list[str]:
+    if isinstance(value, list):
+        return [str(item) for item in value if item is not None and str(item)]
+    if isinstance(value, str) and value:
+        return [value]
+    return []
+
+
+def read_stdin_json(default: Any = None) -> dict[str, Any]:
+    """Read a JSON object from stdin, stripping UTF-8 BOM and handling errors gracefully."""
+    fallback = {} if default is None else default
+    stream = getattr(sys, "stdin", None)
+    if stream is None:
+        return fallback
+    raw_text = ""
+    try:
+        buf = getattr(stream, "buffer", None)
+        if buf is not None:
+            raw_bytes = buf.read()
+            if not raw_bytes:
+                return fallback
+            raw_text = raw_bytes.decode("utf-8-sig", errors="replace")
+        else:
+            raw_text = stream.read()
+    except (OSError, ValueError, UnicodeDecodeError):
+        return fallback
+    cleaned = _strip_bom(raw_text).strip()
+    if not cleaned:
+        return fallback
+    try:
+        parsed = json.loads(cleaned)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return fallback
+    if isinstance(parsed, dict):
+        return parsed
+    return fallback
+
+
+def read_json_file(path: str | Path, default: Any = None) -> Any:
+    """Read UTF-8 JSON (stripping BOM), returning `default` on missing/OSError/invalid JSON."""
+    try:
+        target = Path(path)
+        if not target.is_file():
+            return default
+        raw_text = target.read_text(encoding="utf-8-sig")
+    except (OSError, ValueError, UnicodeDecodeError, TypeError):
+        return default
+    cleaned = _strip_bom(raw_text).strip()
+    if not cleaned:
+        return default
+    try:
+        return json.loads(cleaned)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return default
+
+
+def detect_harness(payload: dict[str, Any]) -> Harness:
+    """Detect which agent harness produced `payload` using payload keys first."""
+    if not isinstance(payload, dict):
+        return Harness.GENERIC
+
+    if any(k in payload for k in _ANTIGRAVITY_KEYS):
+        return Harness.ANTIGRAVITY
+
+    # Explicit self-reported harness/client/source markers.
+    for marker_key in ("harness", "client", "source"):
+        val = payload.get(marker_key)
+        if isinstance(val, str):
+            low = val.strip().lower()
+            if "antigravity" in low:
+                return Harness.ANTIGRAVITY
+            if "cursor" in low:
+                return Harness.CURSOR
+            if "codex" in low:
+                return Harness.CODEX
+            if "claude" in low:
+                return Harness.CLAUDE_CODE
+
+    if any(k in payload for k in _CURSOR_KEYS):
+        return Harness.CURSOR
+    if any(isinstance(k, str) and k.startswith("cursor_") for k in payload):
+        return Harness.CURSOR
+
+    event_key = _normalize_event_key(payload.get("hook_event_name"))
+    if event_key in _CURSOR_EVENTS:
+        return Harness.CURSOR
+
+    has_claude_explicit = any(k in payload for k in ("claude_code", "claude_code_version", "permission_mode"))
+    has_codex_explicit = (
+        "codex" in payload
+        or "turn_id" in payload
+        or any(isinstance(k, str) and k.startswith("codex_") for k in payload)
+    )
+    if has_codex_explicit:
+        return Harness.CODEX
+    if "hook_event_name" in payload and "model" in payload and not has_claude_explicit:
+        return Harness.CODEX
+
+    if has_claude_explicit or any(k in payload for k in _CLAUDE_CODE_KEYS):
+        return Harness.CLAUDE_CODE
+
+    return Harness.GENERIC
+
+
+def parse_hook_event(payload: dict[str, Any], default_event: str | None = None) -> HookEvent:
+    """Normalize a raw hook payload from any supported harness into a `HookEvent`."""
+    raw: dict[str, Any] = payload if isinstance(payload, dict) else {}
+    harness = detect_harness(raw)
+
+    tool_call_obj = raw.get("toolCall") if isinstance(raw.get("toolCall"), dict) else None
+    tool_result_obj: dict[str, Any] | None = None
+    if isinstance(raw.get("toolResult"), dict):
+        tool_result_obj = raw.get("toolResult")
+    elif isinstance(raw.get("tool_response"), dict):
+        tool_result_obj = raw.get("tool_response")
+
+    # Tool name
+    tool_name = ""
+    if harness == Harness.ANTIGRAVITY and tool_call_obj is not None:
+        raw_name = tool_call_obj.get("name")
+        if raw_name is not None:
+            tool_name = str(raw_name)
+    if not tool_name:
+        for key in ("tool_name", "tool"):
+            val = raw.get(key)
+            if isinstance(val, str) and val:
+                tool_name = val
+                break
+        if not tool_name and tool_call_obj is not None and tool_call_obj.get("name") is not None:
+            tool_name = str(tool_call_obj.get("name"))
+
+    # Tool input (must be a dict; null/non-dict -> {})
+    tool_input: dict[str, Any] = {}
+    if harness == Harness.ANTIGRAVITY and tool_call_obj is not None:
+        args = tool_call_obj.get("args")
+        if isinstance(args, dict):
+            tool_input = args
+    else:
+        for key in ("tool_input", "input", "parameters", "args"):
+            if key in raw:
+                candidate = raw.get(key)
+                if isinstance(candidate, dict):
+                    tool_input = candidate
+                    break
+        if not tool_input and tool_call_obj is not None and isinstance(tool_call_obj.get("args"), dict):
+            tool_input = tool_call_obj["args"]
+
+    # Tool output
+    tool_output: Any = None
+    for key in ("tool_response", "tool_output", "output", "result", "response"):
+        if key in raw and raw.get(key) is not None:
+            tool_output = raw.get(key)
+            break
+    if tool_output is None and tool_result_obj is not None:
+        if "result" in tool_result_obj:
+            tool_output = tool_result_obj.get("result")
+        elif "output" in tool_result_obj:
+            tool_output = tool_result_obj.get("output")
+        else:
+            tool_output = tool_result_obj
+
+    # Identifiers & paths
+    conversation_id = str(
+        raw.get("conversationId")
+        or raw.get("conversation_id")
+        or raw.get("composer_id")
+        or ""
+    )
+    session_id = str(raw.get("sessionId") or raw.get("session_id") or "")
+
+    workspace_paths: list[str] = []
+    for key in ("workspacePaths", "workspace_paths", "workspace_roots"):
+        if key in raw:
+            workspace_paths = _normalize_str_list(raw.get(key))
+            if workspace_paths:
+                break
+
+    cwd = str(raw.get("cwd") or (workspace_paths[0] if workspace_paths else ""))
+    transcript_path = str(raw.get("transcriptPath") or raw.get("transcript_path") or "")
+    artifact_dir = str(raw.get("artifactDirectoryPath") or raw.get("artifact_dir") or "")
+
+    # Event type resolution
+    event_type: EventType | None = None
+    for key in ("hook_event_name", "event", "event_type"):
+        if key in raw:
+            parsed = _parse_event_type_str(raw.get(key))
+            if parsed is not None:
+                event_type = parsed
+                break
+    if event_type is None:
+        if "toolResult" in raw or "tool_response" in raw or "tool_output" in raw:
+            event_type = EventType.POST_TOOL_USE
+        elif "toolCall" in raw or "tool_name" in raw or "tool" in raw:
+            event_type = EventType.PRE_TOOL_USE
+    if event_type is None and default_event:
+        event_type = _parse_event_type_str(default_event)
+    if event_type is None:
+        event_type = EventType.UNKNOWN
+
+    return HookEvent(
+        harness=harness,
+        event_type=event_type,
+        tool_name=tool_name,
+        tool_input=tool_input,
+        tool_output=tool_output,
+        tool_result=tool_result_obj,
+        conversation_id=conversation_id,
+        session_id=session_id,
+        cwd=cwd,
+        workspace_paths=workspace_paths,
+        transcript_path=transcript_path,
+        artifact_dir=artifact_dir,
+        raw=raw,
+    )
+
+
+def format_hook_response(
+    decision: str = "allow",
+    reason: str = "",
+    *,
+    harness: Harness | str = Harness.ANTIGRAVITY,
+    event_type: EventType | str = EventType.PRE_TOOL_USE,
+    additional_context: str = "",
+    system_message: str = "",
+) -> dict[str, Any]:
+    """Build exit-0 structured JSON hook responses for Antigravity, Codex, Claude Code, and Cursor."""
+    h = _coerce_harness(harness)
+    ev = _coerce_event_type(event_type)
+    dec = (decision or "allow").strip().lower()
+    is_codex_or_claude = h in (Harness.CODEX, Harness.CLAUDE_CODE)
+
+    if ev in (EventType.PRE_INVOCATION, EventType.SESSION_START):
+        msg = system_message or additional_context or reason
+        if is_codex_or_claude:
+            resp: dict[str, Any] = {
+                "hookSpecificOutput": {
+                    "hookEventName": ev.value,
+                    "additionalContext": msg,
+                },
+            }
+            if msg:
+                resp["systemMessage"] = msg
+            return resp
+        if msg:
+            return {
+                "injectSteps": [{"systemMessage": {"systemMessage": msg}}],
+                "terminationBehavior": "",
+            }
+        return {"injectSteps": [], "terminationBehavior": ""}
+
+    if dec == "deny":
+        if is_codex_or_claude:
+            hso: dict[str, Any] = {
+                "hookEventName": EventType.PRE_TOOL_USE.value,
+                "permissionDecision": "deny",
+                "permissionDecisionReason": reason,
+            }
+            if additional_context:
+                hso["additionalContext"] = additional_context
+            resp = {
+                "decision": "deny",
+                "reason": reason,
+                "hookSpecificOutput": hso,
+            }
+            if additional_context:
+                resp["additionalContext"] = additional_context
+            if system_message:
+                resp["systemMessage"] = system_message
+            return resp
+        resp = {"decision": "deny", "reason": reason}
+        if additional_context:
+            resp["additionalContext"] = additional_context
+        if system_message:
+            resp["systemMessage"] = system_message
+        return resp
+
+    resp = {"decision": dec or "allow"}
+    if reason:
+        resp["reason"] = reason
+    if additional_context:
+        resp["additionalContext"] = additional_context
+    if system_message:
+        resp["systemMessage"] = system_message
+    if is_codex_or_claude and additional_context:
+        resp["hookSpecificOutput"] = {
+            "hookEventName": EventType.PRE_TOOL_USE.value,
+            "additionalContext": additional_context,
+        }
+    return resp
+
+
+def emit_response(payload: dict[str, Any], *, flush: bool = True) -> None:
+    """Write a JSON response with LF newline to stdout."""
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    if flush:
+        sys.stdout.flush()
+
+
+def find_repo_root(start: str | Path | None = None) -> Path:
+    """Walk upward from `start` (or this file's directory) to locate the repository root."""
+    origin = Path(start).resolve() if start is not None else Path(__file__).resolve().parent
+    if origin.is_file():
+        origin = origin.parent
+    for candidate in (origin, *origin.parents):
+        if (
+            (candidate / ".ops").exists()
+            or (candidate / ".git").exists()
+            or (candidate / "fractalpus.config.json").is_file()
+            or (candidate / "scripts" / "config_loader.py").is_file()
+        ):
+            return candidate
+    return origin
+
+
+def resolve_ops_dir(repo_root: str | Path | None = None) -> Path:
+    """Resolve the `.ops` directory, honoring `FRACTALPUS_OPS_DIR`."""
+    env_val = os.environ.get("FRACTALPUS_OPS_DIR", "").strip()
+    if env_val:
+        return Path(env_val).expanduser()
+    return find_repo_root(repo_root) / ".ops"
+
+
+def resolve_shifts_dir(repo_root: str | Path | None = None) -> Path:
+    """Resolve the shifts directory via env var, `config_loader`, or `<repo_root>/shifts`."""
+    env_val = os.environ.get("FRACTALPUS_SHIFTS_DIR", "").strip()
+    if env_val:
+        return Path(env_val).expanduser()
+
+    root = find_repo_root(repo_root)
+    try:
+        cfg_mod = load_script_module("config_loader", repo_root=root)
+        load_cfg = getattr(cfg_mod, "load_config", None)
+        if callable(load_cfg):
+            cfg = load_cfg(repo_root=root)
+            if isinstance(cfg, dict):
+                paths_cfg = cfg.get("paths")
+                if isinstance(paths_cfg, dict):
+                    raw_shifts = paths_cfg.get("shifts_dir")
+                    if isinstance(raw_shifts, str) and raw_shifts.strip():
+                        p = Path(raw_shifts.strip()).expanduser()
+                        return p if p.is_absolute() else (root / p)
+    except Exception:
+        pass
+    return root / "shifts"
+
+
+def safe_cid(cid: str) -> str:
+    """Sanitize a conversation ID into safe filename characters without separators or `..`."""
+    if not isinstance(cid, str):
+        cid = "" if cid is None else str(cid)
+    cleaned = _SAFE_CID_RE.sub("_", cid)
+    while ".." in cleaned:
+        cleaned = cleaned.replace("..", "_")
+    cleaned = cleaned.strip("._-")
+    if not cleaned:
+        return "unknown"
+    return cleaned[:128]
+
+
+@contextmanager
+def file_lock(lock_path: Path, timeout_s: float = 0.5) -> Iterator[None]:
+    """Best-effort cross-platform file lock that never blocks longer than `timeout_s`."""
+    target = Path(lock_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+
+    msvcrt_mod: Any = None
+    fcntl_mod: Any = None
+    if os.name == "nt":
+        try:
+            import msvcrt as msvcrt_mod  # type: ignore[import-not-found]
+        except ImportError:
+            msvcrt_mod = None
+    else:
+        try:
+            import fcntl as fcntl_mod  # type: ignore[import-not-found]
+        except ImportError:
+            fcntl_mod = None
+
+    if msvcrt_mod is not None:
+        fh = open(target, "a+b")
+        locked = False
+        try:
+            while True:
+                try:
+                    fh.seek(0)
+                    msvcrt_mod.locking(fh.fileno(), msvcrt_mod.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.01)
+            yield
+        finally:
+            if locked:
+                try:
+                    fh.seek(0)
+                    msvcrt_mod.locking(fh.fileno(), msvcrt_mod.LK_UNLCK, 1)
+                except OSError:
+                    pass
+            fh.close()
+        return
+
+    if fcntl_mod is not None:
+        fh = open(target, "a+b")
+        locked = False
+        try:
+            while True:
+                try:
+                    fcntl_mod.flock(fh.fileno(), fcntl_mod.LOCK_EX | fcntl_mod.LOCK_NB)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.01)
+            yield
+        finally:
+            if locked:
+                try:
+                    fcntl_mod.flock(fh.fileno(), fcntl_mod.LOCK_UN)
+                except OSError:
+                    pass
+            fh.close()
+        return
+
+    fd: int | None = None
+    acquired = False
+    try:
+        while True:
+            try:
+                fd = os.open(str(target), os.O_CREAT | os.O_EXCL | os.O_RDWR)
+                acquired = True
+                break
+            except FileExistsError:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.01)
+            except OSError:
+                break
+        yield
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if acquired:
+            try:
+                target.unlink()
+            except OSError:
+                pass
+
+
+def atomic_write_json(path: Path, data: Any, indent: int = 2) -> None:
+    """Atomically write UTF-8 LF JSON to `path` via temp file + fsync + `os.replace`."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = (json.dumps(data, ensure_ascii=False, indent=indent) + "\n").encode("utf-8")
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = tf.name
+            tf.write(payload)
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.replace(tmp_path, str(target))
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def append_jsonl_locked(path: Path, record: dict[str, Any], lock_timeout_s: float = 0.5) -> None:
+    """Append a single JSON line with LF newline under `file_lock`."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = target.parent / f".{target.name}.lock"
+    line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+    with file_lock(lock_path, timeout_s=lock_timeout_s):
+        with open(target, "ab") as fh:
+            fh.write(line)
+            fh.flush()
+
+
+def ensure_scripts_on_path(repo_root: Path | None = None) -> Path:
+    """Resolve `<repo_root>/scripts` and ensure it is on `sys.path`."""
+    scripts_dir = find_repo_root(repo_root) / "scripts"
+    scripts_str = str(scripts_dir)
+    if scripts_str not in sys.path:
+        sys.path.insert(0, scripts_str)
+    return scripts_dir
+
+
+def load_script_module(name: str, repo_root: Path | None = None) -> Any:
+    """Load `<repo_root>/scripts/<name>.py` with a repo-scoped `sys.modules` cache key."""
+    root = find_repo_root(repo_root).resolve()
+    module_path = root / "scripts" / f"{name}.py"
+    digest = hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:12]
+    cache_key = f"_fractalpus_script_{digest}_{name}"
+    existing = sys.modules.get(cache_key)
+    if existing is not None:
+        return existing
+    spec = importlib.util.spec_from_file_location(cache_key, str(module_path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load script module {name!r} from {module_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[cache_key] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(cache_key, None)
+        raise
+    return module
+
+
+def check_or_claim_receipt(
+    spool_dir: Path,
+    sha256_hex: str,
+    receipt: dict[str, Any] | None = None,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Check or atomically claim a receipt file for `sha256_hex` using exclusive create."""
+    spool = Path(spool_dir)
+    key = re.sub(r"[^a-fA-F0-9]", "", str(sha256_hex or "")).lower()
+    if not key:
+        key = safe_cid(str(sha256_hex or ""))
+    receipt_path = spool / f"{key}.json"
+
+    if receipt_path.is_file():
+        return (True, read_json_file(receipt_path, default={}))
+    if receipt is None:
+        return (False, None)
+
+    spool.mkdir(parents=True, exist_ok=True)
+    payload = (json.dumps(receipt, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    try:
+        fd = os.open(str(receipt_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        return (True, read_json_file(receipt_path, default={}))
+
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+    except Exception:
+        try:
+            receipt_path.unlink()
+        except OSError:
+            pass
+        raise
+    return (False, receipt)
+
+
+def redact_secret_text(text: str, max_len: int = 240) -> str:
+    """Redact common secret patterns from `text` and truncate to `max_len`."""
+    if text is None:
+        cleaned = ""
+    elif isinstance(text, str):
+        cleaned = text
+    else:
+        cleaned = str(text)
+
+    if cleaned:
+        cleaned = _PRIVATE_KEY_BLOCK_RE.sub("[REDACTED_PRIVATE_KEY]", cleaned)
+        cleaned = _GITHUB_TOKEN_RE.sub("[REDACTED_TOKEN]", cleaned)
+        cleaned = _API_KEY_RE.sub("[REDACTED_API_KEY]", cleaned)
+        cleaned = _BEARER_RE.sub(r"\1[REDACTED]", cleaned)
+        cleaned = _KV_SECRET_RE.sub(r"\1[REDACTED]", cleaned)
+
+    if max_len > 0 and len(cleaned) > max_len:
+        if max_len > 3:
+            return cleaned[: max_len - 3] + "..."
+        return cleaned[:max_len]
+    return cleaned

@@ -644,38 +644,33 @@ def test_codex_hooks_json_registers_symbol_guard_and_preserves_existing() -> Non
     pre_rules = data.get("hooks", {}).get("PreToolUse", [])
     assert isinstance(pre_rules, list)
 
-    bash_hooks = [
-        h
-        for r in pre_rules
-        if isinstance(r, dict) and r.get("matcher") == "Bash"
-        for h in r.get("hooks", [])
-    ]
+    def _hooks_matching(rules: list[Any], tool_name: str) -> list[dict[str, Any]]:
+        return [
+            h
+            for r in rules
+            if isinstance(r, dict) and tool_name in str(r.get("matcher", "")).split("|")
+            for h in r.get("hooks", [])
+            if isinstance(h, dict)
+        ]
+
+    bash_hooks = _hooks_matching(pre_rules, "Bash")
     assert any(
         "guard_universal_safety.py" in str(h.get("command", "")) for h in bash_hooks
     ), "Missing preserved guard_universal_safety.py Bash hook"
 
-    edit_hooks = [
-        h
-        for r in pre_rules
-        if isinstance(r, dict) and r.get("matcher") == "Edit|Write|MultiEdit"
-        for h in r.get("hooks", [])
-    ]
-    assert any(
-        "fractal_topology_guard.py" in str(h.get("command", "")) for h in edit_hooks
-    ), "Missing preserved fractal_topology_guard.py Edit|Write|MultiEdit hook"
-    assert any(
-        "symbol_guard_hook.py" in str(h.get("command", ""))
-        and ".codex/run_hook.py" in str(h.get("command", ""))
-        and h.get("timeout") == 5
-        for h in edit_hooks
-    ), "Missing symbol_guard_hook.py Edit|Write|MultiEdit hook with timeout=5"
+    for edit_tool in ("Edit", "Write", "MultiEdit"):
+        edit_hooks = _hooks_matching(pre_rules, edit_tool)
+        assert any(
+            "fractal_topology_guard.py" in str(h.get("command", "")) for h in edit_hooks
+        ), f"Missing preserved fractal_topology_guard.py {edit_tool} hook"
+        assert any(
+            "symbol_guard_hook.py" in str(h.get("command", ""))
+            and ".codex/run_hook.py" in str(h.get("command", ""))
+            and h.get("timeout") == 5
+            for h in edit_hooks
+        ), f"Missing symbol_guard_hook.py {edit_tool} hook with timeout=5"
 
-    apply_patch_hooks = [
-        h
-        for r in pre_rules
-        if isinstance(r, dict) and r.get("matcher") == "apply_patch"
-        for h in r.get("hooks", [])
-    ]
+    apply_patch_hooks = _hooks_matching(pre_rules, "apply_patch")
     assert any(
         "symbol_guard_hook.py" in str(h.get("command", ""))
         and ".codex/run_hook.py" in str(h.get("command", ""))
@@ -733,10 +728,11 @@ def test_codex_hooks_json_registers_all_three_fail_open_hooks() -> None:
     assert isinstance(post_rules, list)
 
     def _hooks_for(rules: list[Any], matcher: str) -> list[dict[str, Any]]:
+        required = set(matcher.split("|"))
         return [
             h
             for r in rules
-            if isinstance(r, dict) and r.get("matcher") == matcher
+            if isinstance(r, dict) and required.issubset(set(str(r.get("matcher", "")).split("|")))
             for h in r.get("hooks", [])
             if isinstance(h, dict)
         ]

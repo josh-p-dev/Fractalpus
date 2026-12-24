@@ -4815,7 +4815,7 @@ def _collect_capabilities(repo_dir: Path, plugin_root: Path) -> dict[str, Any]:
 
     subsystem_specs = {
         "org_bus": ("org_bus.py",),
-        "pcp": ("pcp_render.py", "pcp.py"),
+        "pcp": ("pcp_engine.py", "pcp_render.py", "pcp.py"),
         "gh_board": ("gh_board.py",),
         "roadmap_sync": ("roadmap_sync.py",),
         "smartscripts": ("smart_scripts.py", "smartscripts.py"),

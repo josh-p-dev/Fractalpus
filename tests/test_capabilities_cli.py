@@ -271,3 +271,37 @@ def test_init_org_alias_help_and_init(tmp_path: Path, monkeypatch: pytest.Monkey
     rc = fractalpus_cli.main()
     assert rc == 0
     assert (repo / ".ops" / "fractalpus.json").is_file()
+
+
+def test_capabilities_pcp_and_all_subsystems_available(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    repo = tmp_path / "caps_repo"
+    repo.mkdir()
+    _init_git_repo(repo, commit=True)
+    (repo / ".ops").mkdir()
+    (repo / ".ops" / "fractalpus.json").write_text(json.dumps({"schema_version": "2"}), encoding="utf-8")
+
+    plugin_root = Path(__file__).resolve().parent.parent
+    caps = fractalpus_cli._collect_capabilities(repo, plugin_root)
+    expected = {
+        "org_bus",
+        "pcp",
+        "gh_board",
+        "roadmap_sync",
+        "smartscripts",
+        "jev_gates",
+        "topology_guard",
+        "worktree_gc",
+    }
+    assert set(caps["subsystems"].keys()) == expected
+    assert caps["subsystems"]["pcp"]["available"] is True
+    for name in expected:
+        assert caps["subsystems"][name]["available"] is True, f"{name} should be available"
+
+    monkeypatch.setattr(sys, "argv", ["fractalpus", "capabilities", "--repo", str(repo), "--json"])
+    rc = fractalpus_cli.main()
+    assert rc == 0
+    cli_data = json.loads(capsys.readouterr().out)
+    assert set(cli_data["subsystems"].keys()) == expected
+    assert cli_data["subsystems"]["pcp"]["available"] is True
+    for name in expected:
+        assert cli_data["subsystems"][name]["available"] is True, f"{name} should be available in CLI output"

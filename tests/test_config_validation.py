@@ -1,0 +1,219 @@
+from __future__ import annotations
+
+import copy
+import datetime
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.config_loader import (
+    DEFAULT_OPERATIONAL_CAPS,
+    ConfigError,
+    _FALLBACK_DEFAULTS,
+    get_operational_caps,
+    validate_constraint_provenance,
+    validate_effective_config,
+)
+
+
+def _clean_config() -> dict[str, Any]:
+    cfg = copy.deepcopy(_FALLBACK_DEFAULTS)
+    # Ensure a clean baseline without any banned models
+    cfg["models"] = {
+        "l0": "gemini-4-neon-high",
+        "l1": "gemini-helium-high",
+        "l2": "gemini-helium-medium",
+        "l3": "gemini-helium-medium",
+        "l3_subagent": "gemini-helium-low",
+        "worker": "gemini-helium-low",
+        "subagent": "gemini-helium-low",
+        "peer_sniper": "gpt-6.3-astra",
+        "role_overrides": {},
+    }
+    cfg["banned_models"] = {
+        "universal_substrings": ["flash_lite", "claude", "opus"],
+        "child_only_substrings": ["neon-high"],
+        "unban_substrings": [],
+        "child_only_unban_substrings": [],
+        "allow_overrides": {},
+    }
+    cfg["gears"] = {
+        "eco": {
+            "models": {
+                "l0": "gemini-4-neon-high",
+                "l1": "gemini-helium-medium",
+                "l2": "gemini-helium-low",
+                "worker": "gemini-helium-low",
+            }
+        }
+    }
+    return cfg
+
+
+def test_clean_valid_config() -> None:
+    cfg = _clean_config()
+    result = validate_effective_config(cfg)
+    assert result["ok"] is True
+    assert result["errors"] == []
+    assert result["contradictions"] == []
+    assert result["provenance_issues"] == []
+
+
+def test_universal_ban_hits() -> None:
+    # 1. Hit in l0
+    cfg_l0 = _clean_config()
+    cfg_l0["models"]["l0"] = "claude-3-opus"
+    res_l0 = validate_effective_config(cfg_l0)
+    assert res_l0["ok"] is False
+    assert any(c["path"] == "models.l0" and c["model"] == "claude-3-opus" for c in res_l0["contradictions"])
+
+    # 2. Hit in worker
+    cfg_worker = _clean_config()
+    cfg_worker["models"]["worker"] = "gemini-flash_lite"
+    res_worker = validate_effective_config(cfg_worker)
+    assert res_worker["ok"] is False
+    assert any(c["path"] == "models.worker" and c["model"] == "gemini-flash_lite" for c in res_worker["contradictions"])
+
+    # 3. Hit in role_overrides (direct model slug)
+    cfg_ro_slug = _clean_config()
+    cfg_ro_slug["models"]["role_overrides"] = {"architect": "claude-3-sonnet"}
+    res_ro_slug = validate_effective_config(cfg_ro_slug)
+    assert res_ro_slug["ok"] is False
+    assert any("role_overrides" in c["path"] and c["model"] == "claude-3-sonnet" for c in res_ro_slug["contradictions"])
+
+    # 4. Hit in role_overrides (tier alias resolving to banned tier)
+    cfg_ro_tier = _clean_config()
+    cfg_ro_tier["models"]["l2"] = "opus-4"
+    cfg_ro_tier["models"]["role_overrides"] = {"reviewer": "l2"}
+    res_ro_tier = validate_effective_config(cfg_ro_tier)
+    assert res_ro_tier["ok"] is False
+    assert any("models.l2" in c["path"] for c in res_ro_tier["contradictions"])
+    assert any("role_overrides" in c["path"] for c in res_ro_tier["contradictions"])
+
+    # 5. Hit in gears.eco.models.l2
+    cfg_gear = _clean_config()
+    cfg_gear["gears"]["eco"]["models"]["l2"] = "claude-haiku"
+    res_gear = validate_effective_config(cfg_gear)
+    assert res_gear["ok"] is False
+    assert any(c["path"] == "gears.eco.models.l2" and c["model"] == "claude-haiku" for c in res_gear["contradictions"])
+
+
+def test_child_only_ban_hits_and_l0_allowed() -> None:
+    # Allowed in l0
+    cfg = _clean_config()
+    cfg["models"]["l0"] = "gemini-4-neon-high"
+    res = validate_effective_config(cfg)
+    assert res["ok"] is True
+
+    # Hit in l1, l2, worker
+    for tier in ("l1", "l2", "worker"):
+        cfg_bad = _clean_config()
+        cfg_bad["models"][tier] = "gemini-4-neon-high"
+        res_bad = validate_effective_config(cfg_bad)
+        assert res_bad["ok"] is False
+        assert any(c["path"] == f"models.{tier}" for c in res_bad["contradictions"])
+
+
+def test_unban_and_allow_overrides_exemptions() -> None:
+    # unban_substrings exempts universal ban
+    cfg_unban = _clean_config()
+    cfg_unban["models"]["worker"] = "claude-3-opus"
+    cfg_unban["banned_models"]["unban_substrings"] = ["claude-3-opus"]
+    res_unban = validate_effective_config(cfg_unban)
+    assert res_unban["ok"] is True
+
+    # child_only_unban_substrings exempts child-only ban
+    cfg_child_unban = _clean_config()
+    cfg_child_unban["models"]["l1"] = "gemini-4-neon-high"
+    cfg_child_unban["banned_models"]["child_only_unban_substrings"] = ["gemini-4-neon-high"]
+    res_child_unban = validate_effective_config(cfg_child_unban)
+    assert res_child_unban["ok"] is True
+
+    # allow_overrides exempts specific role/tier
+    cfg_allow = _clean_config()
+    cfg_allow["models"]["l2"] = "claude-3-opus"
+    cfg_allow["banned_models"]["allow_overrides"] = {"l2": ["claude-3-opus"]}
+    res_allow = validate_effective_config(cfg_allow)
+    assert res_allow["ok"] is True
+
+
+def test_provenance_schema_validation() -> None:
+    future_date = (datetime.date.today() + datetime.timedelta(days=30)).isoformat()
+    past_date = (datetime.date.today() - datetime.timedelta(days=30)).isoformat()
+
+    # Valid provenance
+    warnings, issues = validate_constraint_provenance(
+        {
+            "reason": "Cost optimization",
+            "introduced_in": "v2.15",
+            "expiry": future_date,
+            "superseded_by": None,
+        },
+        path="constraints[0].provenance",
+    )
+    assert warnings == []
+    assert issues == []
+
+    # Missing required reason
+    warnings_no_reason, issues_no_reason = validate_constraint_provenance(
+        {"introduced_in": "v2.15", "expiry": future_date},
+        path="constraints[0].provenance",
+    )
+    assert len(issues_no_reason) >= 1
+    assert any("reason" in item.lower() for item in issues_no_reason)
+
+    # Expired provenance
+    warnings_exp, issues_exp = validate_constraint_provenance(
+        {"reason": "Temporary", "expiry": past_date},
+        path="constraints[0].provenance",
+    )
+    assert len(issues_exp) >= 1
+    assert len(warnings_exp) >= 1
+    assert any("expir" in item.lower() for item in issues_exp)
+
+    # Superseded provenance
+    warnings_sup, issues_sup = validate_constraint_provenance(
+        {"reason": "Old rule", "superseded_by": "new-rule-1"},
+        path="constraints[0].provenance",
+    )
+    assert len(issues_sup) >= 1
+    assert len(warnings_sup) >= 1
+    assert any("supersed" in item.lower() for item in issues_sup)
+
+    # Config omitting provenance completely still passes cleanly
+    cfg_no_prov = _clean_config()
+    res_no_prov = validate_effective_config(cfg_no_prov)
+    assert res_no_prov["ok"] is True
+    assert res_no_prov["provenance_issues"] == []
+
+
+def test_operational_caps_defaults_merging_and_bounds() -> None:
+    assert DEFAULT_OPERATIONAL_CAPS == {
+        "max_sniper_files": 3,
+        "stall_seconds": 300,
+        "reservation_ttl_seconds": 120,
+        "unbranched_cmd_steps_limit": 8,
+        "default_tool_spool_threshold_bytes": 16384,
+    }
+    assert _FALLBACK_DEFAULTS["operational_caps"] == DEFAULT_OPERATIONAL_CAPS
+
+    # Default when cfg is None or omits operational_caps
+    assert get_operational_caps(None) == DEFAULT_OPERATIONAL_CAPS
+    assert get_operational_caps({}) == DEFAULT_OPERATIONAL_CAPS
+
+    # Override merging
+    merged = get_operational_caps({"operational_caps": {"max_sniper_files": 5, "stall_seconds": 600}})
+    assert merged["max_sniper_files"] == 5
+    assert merged["stall_seconds"] == 600
+    assert merged["reservation_ttl_seconds"] == 120
+
+    # Positive numeric bound validation
+    for bad_val in (0, -1, True, "5", 1.5, None):
+        with pytest.raises(ConfigError):
+            get_operational_caps({"operational_caps": {"max_sniper_files": bad_val}})

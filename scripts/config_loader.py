@@ -20,6 +20,7 @@ Merge precedence (lowest -> highest):
 from __future__ import annotations
 
 import copy
+import datetime
 import importlib.util
 import json
 import math
@@ -83,6 +84,14 @@ _TEMPLATE_TOKEN_RE = re.compile(r"\{\{([A-Z0-9_]+)\}\}")
 class ConfigError(ValueError):
     """Raised when a Fractalpus configuration file or value is invalid."""
 
+DEFAULT_OPERATIONAL_CAPS: dict[str, int] = {
+    "max_sniper_files": 3,
+    "stall_seconds": 300,
+    "reservation_ttl_seconds": 120,
+    "unbranched_cmd_steps_limit": 8,
+    "default_tool_spool_threshold_bytes": 16384,
+}
+
 # Minimal fallback ONLY if plugin fractalpus.config.json is deleted/unreadable.
 _FALLBACK_DEFAULTS: dict[str, Any] = {
     "schema_version": "1.0",
@@ -141,6 +150,7 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
         "max_pins_block_chars": 1600,
         "max_current_chars": 4096,
     },
+    "operational_caps": copy.deepcopy(DEFAULT_OPERATIONAL_CAPS),
     "paths": {
         "worktree_root": "",
         "ops_runtime_dir": "",
@@ -2020,6 +2030,226 @@ def _summarize_config(overrides: list[dict[str, Any]], cfg: dict[str, Any]) -> d
         "model_lock_active": _is_model_lock_active(cfg),
         "overrides_count": len(overrides),
         "worker_model": str(models.get("worker", "")),
+    }
+
+
+def get_operational_caps(cfg: dict[str, Any] | None = None) -> dict[str, int]:
+    """Merge DEFAULT_OPERATIONAL_CAPS with cfg['operational_caps'] and validate positive ints."""
+    loaded = cfg if cfg is not None else load_config()
+    raw_caps = loaded.get("operational_caps")
+    if raw_caps is None:
+        raw_caps = {}
+    if not isinstance(raw_caps, dict):
+        raise ConfigError(f"operational_caps must be a dict, got {type(raw_caps).__name__}")
+    merged: dict[str, int] = dict(DEFAULT_OPERATIONAL_CAPS)
+    for k, v in raw_caps.items():
+        if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
+            raise ConfigError(
+                f"operational_caps.{k} must be a positive integer, got {v!r}"
+            )
+        merged[str(k)] = v
+    return merged
+
+
+def validate_constraint_provenance(
+    entry: Any,
+    *,
+    path: str = "provenance",
+) -> tuple[list[str], list[str]]:
+    """Validate optional constraint provenance metadata.
+
+    Returns (warnings, provenance_issues).
+    """
+    warnings: list[str] = []
+    issues: list[str] = []
+    if entry is None:
+        return warnings, issues
+    if not isinstance(entry, dict):
+        msg = f"{path}: provenance must be a dict, got {type(entry).__name__}"
+        warnings.append(msg)
+        issues.append(msg)
+        return warnings, issues
+
+    reason = entry.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        msg = f"{path}: missing required non-empty 'reason'"
+        warnings.append(msg)
+        issues.append(msg)
+
+    if "introduced_in" in entry and entry["introduced_in"] is not None:
+        intro = entry["introduced_in"]
+        if not isinstance(intro, str) or not intro.strip():
+            msg = f"{path}: 'introduced_in' must be a non-empty string"
+            warnings.append(msg)
+            issues.append(msg)
+
+    if "expiry" in entry and entry["expiry"] is not None:
+        expiry = entry["expiry"]
+        if not isinstance(expiry, str) or not expiry.strip():
+            msg = f"{path}: 'expiry' must be an ISO date string (YYYY-MM-DD)"
+            warnings.append(msg)
+            issues.append(msg)
+        else:
+            try:
+                exp_date = datetime.date.fromisoformat(expiry.strip())
+                if exp_date < datetime.date.today():
+                    msg = f"{path}: provenance expired on {expiry.strip()}"
+                    warnings.append(msg)
+                    issues.append(msg)
+            except ValueError:
+                msg = f"{path}: malformed 'expiry' date {expiry!r}"
+                warnings.append(msg)
+                issues.append(msg)
+
+    if "superseded_by" in entry and entry["superseded_by"] is not None:
+        sup = entry["superseded_by"]
+        if not isinstance(sup, str):
+            msg = f"{path}: 'superseded_by' must be a string"
+            warnings.append(msg)
+            issues.append(msg)
+        elif sup.strip():
+            msg = f"{path}: constraint superseded by {sup.strip()!r}"
+            warnings.append(msg)
+            issues.append(msg)
+
+    return warnings, issues
+
+
+def validate_effective_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Validate effective config for model-tier contradictions, provenance, and operational caps."""
+    errors: list[str] = []
+    warnings: list[str] = []
+    contradictions: list[dict[str, Any]] = []
+    provenance_issues: list[str] = []
+
+    child_tiers = ("l1", "l2", "l3", "worker", "subagent", "l3_subagent", "peer_sniper")
+    all_tiers = ("l0",) + child_tiers
+
+    bm_raw = cfg.get("banned_models")
+    check_cfg = cfg
+    if isinstance(bm_raw, dict) and isinstance(bm_raw.get("allow_overrides"), dict):
+        bm_copy = dict(bm_raw)
+        bm_copy["allow_overrides"] = []
+        check_cfg = dict(cfg)
+        check_cfg["banned_models"] = bm_copy
+
+    def _check_model(path: str, model_val: Any, *, allow_l0: bool) -> None:
+        if not isinstance(model_val, str) or not model_val.strip():
+            return
+        banned, matched_sub = is_model_banned(model_val, allow_l0=allow_l0, cfg=check_cfg)
+        if banned:
+            model_low = model_val.strip().lower()
+            if isinstance(bm_raw, dict):
+                unbans = [
+                    str(u).strip().lower()
+                    for u in (bm_raw.get("unban_substrings") or [])
+                    if str(u).strip()
+                ]
+                if not allow_l0:
+                    unbans.extend(
+                        str(u).strip().lower()
+                        for u in (bm_raw.get("child_only_unban_substrings") or [])
+                        if str(u).strip()
+                    )
+                if any(u in model_low for u in unbans):
+                    return
+                allow_ov = bm_raw.get("allow_overrides")
+                if isinstance(allow_ov, dict):
+                    tier_key = path.rsplit(".", 1)[-1]
+                    allowed_for_tier = allow_ov.get(tier_key)
+                    if isinstance(allowed_for_tier, (list, tuple)) and any(
+                        str(m).strip().lower() == model_low for m in allowed_for_tier
+                    ):
+                        return
+            reason = f"banned_substring:{matched_sub}"
+            contradictions.append({"path": path, "model": model_val, "reason": reason})
+            errors.append(
+                f"Contradiction at {path}: model {model_val!r} is banned (matched {matched_sub!r})"
+            )
+
+    models = cfg.get("models")
+    if isinstance(models, dict):
+        _check_model("models.l0", models.get("l0"), allow_l0=True)
+        for tier in child_tiers:
+            _check_model(f"models.{tier}", models.get(tier), allow_l0=False)
+
+        role_overrides = models.get("role_overrides")
+        if isinstance(role_overrides, dict):
+            for role, target in role_overrides.items():
+                if not isinstance(target, str) or not target.strip():
+                    continue
+                target_clean = target.strip()
+                target_low = target_clean.lower()
+                if target_low in all_tiers:
+                    resolved = models.get(target_low)
+                    _check_model(
+                        f"models.role_overrides.{role}",
+                        resolved,
+                        allow_l0=(target_low == "l0"),
+                    )
+                else:
+                    _check_model(
+                        f"models.role_overrides.{role}",
+                        target_clean,
+                        allow_l0=False,
+                    )
+
+    gears = cfg.get("gears")
+    if isinstance(gears, dict):
+        for gear_name, gear_cfg in gears.items():
+            if not isinstance(gear_cfg, dict):
+                continue
+            gear_models = gear_cfg.get("models")
+            if not isinstance(gear_models, dict):
+                continue
+            _check_model(f"gears.{gear_name}.models.l0", gear_models.get("l0"), allow_l0=True)
+            for tier in child_tiers:
+                _check_model(
+                    f"gears.{gear_name}.models.{tier}",
+                    gear_models.get(tier),
+                    allow_l0=False,
+                )
+
+    # Operational caps validation
+    try:
+        get_operational_caps(cfg)
+    except ConfigError as exc:
+        errors.append(str(exc))
+
+    # Provenance validation (top-level, sections, and constraints list)
+    if "provenance" in cfg:
+        w, pi = validate_constraint_provenance(cfg.get("provenance"), path="provenance")
+        warnings.extend(w)
+        provenance_issues.extend(pi)
+
+    for sec_name, sec_val in cfg.items():
+        if sec_name in ("provenance", "constraints"):
+            continue
+        if isinstance(sec_val, dict) and "provenance" in sec_val:
+            w, pi = validate_constraint_provenance(
+                sec_val.get("provenance"),
+                path=f"{sec_name}.provenance",
+            )
+            warnings.extend(w)
+            provenance_issues.extend(pi)
+
+    constraints = cfg.get("constraints")
+    if isinstance(constraints, list):
+        for idx, item in enumerate(constraints):
+            if isinstance(item, dict) and "provenance" in item:
+                w, pi = validate_constraint_provenance(
+                    item.get("provenance"),
+                    path=f"constraints[{idx}].provenance",
+                )
+                warnings.extend(w)
+                provenance_issues.extend(pi)
+
+    return {
+        "ok": len(errors) == 0,
+        "errors": errors,
+        "warnings": warnings,
+        "contradictions": contradictions,
+        "provenance_issues": provenance_issues,
     }
 
 

@@ -1,4 +1,4 @@
-"""Unit tests for scripts.release_train status and readiness reporting."""
+"""Unit tests for fractalpus.release_train status and readiness reporting."""
 
 from __future__ import annotations
 
@@ -13,16 +13,17 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.release_train import (
+from fractalpus.release_train import (
     _format_summary,
+    build_release_train_status,
     collect_release_train_status,
     compute_artifact_identity,
     compute_oldest_verified_fix_missing,
     compute_readiness_and_blockers,
     compute_unreleased_user_facing_age,
     compute_wheel_artifact_identity,
-    main,
     parse_commits,
+    status_main as main,
 )
 
 
@@ -275,7 +276,7 @@ def test_collect_and_cli_json_and_output_file(
             str(output_file),
         ]
     )
-    assert exit_code == 0
+    assert exit_code == 1
 
     stdout = capsys.readouterr().out
     payload = json.loads(stdout)
@@ -296,9 +297,18 @@ def test_collect_and_cli_json_and_output_file(
     assert payload["readiness_and_blockers"]["ready"] is False
     assert payload["artifact_identity"]["is_ahead"] is True
 
+    allow_rc = main(["--repo-root", str(repo), "--json", "--allow-not-ready"])
+    assert allow_rc == 0
+    capsys.readouterr()
+
+    always_zero_rc = main(["--repo-root", str(repo), "--json", "--always-exit-zero"])
+    assert always_zero_rc == 0
+    capsys.readouterr()
+
     direct = collect_release_train_status(repo)
     assert direct["latest_tag"] == "v2.11.1"
     assert direct["artifact_identity"]["aligned"] is False
+    assert build_release_train_status is collect_release_train_status
 
 
 def test_missing_base_ref_fails_closed(tmp_path: Path) -> None:
@@ -327,15 +337,15 @@ def test_failed_git_status_fails_closed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import scripts.release_train as rt
+    import fractalpus.release_train as rt
 
     repo = _init_temp_repo(tmp_path, version="2.11.0", tag="v2.11.0")
     orig_run_git = rt._run_git
 
-    def fake_run_git(repo_root: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+    def fake_run_git(repo_root: Path, args: list[str], *, timeout: float = 60.0) -> subprocess.CompletedProcess[str]:
         if args[:2] == ["status", "--porcelain"]:
             return subprocess.CompletedProcess(args, 128, "", "fatal: status failed")
-        return orig_run_git(repo_root, args)
+        return orig_run_git(repo_root, args, timeout=timeout)
 
     monkeypatch.setattr(rt, "_run_git", fake_run_git)
     status = collect_release_train_status(repo)
@@ -350,15 +360,15 @@ def test_failed_rev_list_and_log_fail_closed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import scripts.release_train as rt
+    import fractalpus.release_train as rt
 
     repo = _init_temp_repo(tmp_path, version="2.11.0", tag="v2.11.0")
     orig_run_git = rt._run_git
 
-    def fake_run_git(repo_root: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+    def fake_run_git(repo_root: Path, args: list[str], *, timeout: float = 60.0) -> subprocess.CompletedProcess[str]:
         if args[0] in ("rev-list", "log"):
             return subprocess.CompletedProcess(args, 128, "", f"fatal: {args[0]} failed")
-        return orig_run_git(repo_root, args)
+        return orig_run_git(repo_root, args, timeout=timeout)
 
     monkeypatch.setattr(rt, "_run_git", fake_run_git)
     status = collect_release_train_status(repo)
@@ -391,10 +401,16 @@ def test_non_semver_tag_ignored_in_baseline_discovery(tmp_path: Path) -> None:
 
 def test_standalone_cli_subprocess_json(tmp_path: Path) -> None:
     repo = _init_temp_repo(tmp_path, version="2.11.0", tag="v2.11.0")
-    script_path = REPO_ROOT / "scripts" / "release_train.py"
     proc = subprocess.run(
-        [sys.executable, str(script_path), "--repo-root", str(repo), "--json"],
-        cwd=str(tmp_path),
+        [
+            sys.executable,
+            "-c",
+            "import sys; from fractalpus.release_train import status_main; raise SystemExit(status_main(sys.argv[1:]))",
+            "--repo-root",
+            str(repo),
+            "--json",
+        ],
+        cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
         encoding="utf-8",

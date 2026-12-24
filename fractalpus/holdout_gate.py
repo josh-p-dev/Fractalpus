@@ -5,10 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+import hmac
 import json
 import math
+import os
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 DEFAULT_HOLDOUT_PACK_PATH = Path("benchmarks/frontier_holdout_pack.json")
 FORBIDDEN_LEAK_FIELDS = frozenset(
@@ -16,6 +18,8 @@ FORBIDDEN_LEAK_FIELDS = frozenset(
         "expected_behavior",
         "counterexample",
         "scoring_criteria",
+        "witness_solution",
+        "contamination_canary",
     }
 )
 ALLOWED_ACTIONS = frozenset({"allow", "auto_revert", "blocked"})
@@ -48,16 +52,58 @@ def load_holdout_pack_readonly(
     return data, sha256_hex
 
 
+def _sanitize_value(value: Any) -> Any:
+    """Recursively strip forbidden leak fields from nested mappings and sequences."""
+    if isinstance(value, Mapping):
+        return {
+            k: _sanitize_value(v)
+            for k, v in value.items()
+            if k not in FORBIDDEN_LEAK_FIELDS
+        }
+    if isinstance(value, list):
+        return [_sanitize_value(item) for item in value]
+    return value
+
+
 def sanitize_tasks_for_candidate(
     tasks: Sequence[Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Strip answer/rubric fields so holdout answers never leak into candidate generation."""
-    sanitized: list[dict[str, Any]] = []
-    for task in tasks:
-        sanitized.append(
-            {k: v for k, v in task.items() if k not in FORBIDDEN_LEAK_FIELDS}
-        )
-    return sanitized
+    """Recursively strip answer/rubric fields so holdout answers never leak into candidate generation."""
+    return [_sanitize_value(task) for task in tasks]
+
+
+def check_holdout_contamination(
+    payload: Any,
+    holdout_tasks: Sequence[Mapping[str, Any]],
+) -> list[str]:
+    """Recursively scan ``payload`` for holdout task IDs, canaries, or witness solutions."""
+    markers: set[str] = set()
+    for task in holdout_tasks:
+        for key in ("id", "canary_hash", "contamination_canary", "witness_solution"):
+            val = task.get(key)
+            if isinstance(val, str) and val.strip():
+                markers.add(val.strip())
+
+    if not markers:
+        return []
+
+    matches: set[str] = set()
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, str):
+            for marker in markers:
+                if marker in node:
+                    matches.add(marker)
+        elif isinstance(node, Mapping):
+            for k, v in node.items():
+                _walk(k)
+                _walk(v)
+        elif isinstance(node, (list, tuple)):
+            for item in node:
+                _walk(item)
+
+    _walk(payload)
+    return sorted(matches)
 
 
 @dataclass(frozen=True)
@@ -79,6 +125,9 @@ class HoldoutGateReceipt:
     proposal_id: str | None = None
     proposal_digest: str | None = None
     trial_digest: str | None = None
+    execution_mode: str = "unexecuted"
+    executed_tasks_count: int = 0
+    hmac_signature: str | None = None
     receipt_sha256: str = ""
 
     def __post_init__(self) -> None:
@@ -98,6 +147,14 @@ class HoldoutGateReceipt:
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
         return hashlib.sha256(encoded).hexdigest()
 
+    def compute_receipt_hmac(self, secret_key: str) -> str:
+        """Compute HMAC-SHA256 hex digest over canonical payload excluding ``receipt_sha256`` and ``hmac_signature``."""
+        payload = self.to_dict()
+        payload.pop("receipt_sha256", None)
+        payload.pop("hmac_signature", None)
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+        return hmac.new(secret_key.encode("utf-8"), encoded, hashlib.sha256).hexdigest()
+
     def to_dict(self) -> dict[str, Any]:
         """Serialize receipt to a JSON-compatible dictionary."""
         return {
@@ -116,6 +173,9 @@ class HoldoutGateReceipt:
             "proposal_id": self.proposal_id,
             "proposal_digest": self.proposal_digest,
             "trial_digest": self.trial_digest,
+            "execution_mode": self.execution_mode,
+            "executed_tasks_count": self.executed_tasks_count,
+            "hmac_signature": self.hmac_signature,
             "receipt_sha256": self.receipt_sha256,
         }
 
@@ -130,6 +190,7 @@ class HoldoutGateReceipt:
         raw_sha = data.get("receipt_sha256")
         if not isinstance(raw_sha, str) or not raw_sha.strip():
             raise ValueError("holdout_receipt_tampered")
+        raw_hmac = data.get("hmac_signature")
         return cls(
             action=str(data["action"]),
             allowed=bool(data["allowed"]),
@@ -146,6 +207,9 @@ class HoldoutGateReceipt:
             proposal_id=str(data["proposal_id"]) if data.get("proposal_id") is not None else None,
             proposal_digest=str(data["proposal_digest"]) if data.get("proposal_digest") is not None else None,
             trial_digest=str(data["trial_digest"]) if data.get("trial_digest") is not None else None,
+            execution_mode=str(data.get("execution_mode", "unexecuted")),
+            executed_tasks_count=int(data.get("executed_tasks_count", 0)),
+            hmac_signature=str(raw_hmac).strip() if isinstance(raw_hmac, str) and raw_hmac.strip() else None,
             receipt_sha256=raw_sha.strip(),
         )
 
@@ -154,7 +218,7 @@ def evaluate_holdout_gate(
     baseline_score: float,
     candidate_score: float,
     *,
-    astra_passed: bool = True,
+    astra_passed: bool = False,
     astra_status: str | None = None,
     holdout_pack_path: Path | str = DEFAULT_HOLDOUT_PACK_PATH,
     expected_holdout_sha256: str | None = None,
@@ -164,6 +228,9 @@ def evaluate_holdout_gate(
     proposal_id: str | None = None,
     proposal_digest: str | None = None,
     trial_digest: str | None = None,
+    evaluator: Callable[[dict[str, Any]], bool] | None = None,
+    require_execution: bool = True,
+    secret_key: str | None = None,
 ) -> HoldoutGateReceipt:
     """Evaluate a candidate promotion against the read-only holdout pack and Pass-1 Astra."""
     if action_on_fail not in {"auto_revert", "blocked"}:
@@ -180,11 +247,23 @@ def evaluate_holdout_gate(
         raise ValueError(f"tolerance must be finite and non-negative, got {tolerance!r}")
 
     path = Path(holdout_pack_path)
-    _, actual_sha256 = load_holdout_pack_readonly(path)
+    tasks, actual_sha256 = load_holdout_pack_readonly(path)
 
     reasons: list[str] = []
     if expected_holdout_sha256 is not None and actual_sha256 != expected_holdout_sha256:
         reasons.append("holdout_sha256_mismatch")
+
+    if evaluator is not None:
+        sanitized = sanitize_tasks_for_candidate(tasks)
+        passed = sum(1 for t in sanitized if bool(evaluator(t)))
+        cand_val = (passed / len(sanitized)) if sanitized else 0.0
+        execution_mode = "evaluated"
+        executed_tasks_count = len(sanitized)
+    else:
+        execution_mode = "unexecuted"
+        executed_tasks_count = 0
+        if require_execution:
+            reasons.append("holdout_tasks_unexecuted")
 
     delta = round(cand_val - base_val, 12)
     regressed = delta < -tol_val
@@ -202,7 +281,7 @@ def evaluate_holdout_gate(
     allowed = len(reasons) == 0
     action = "allow" if allowed else action_on_fail
 
-    return HoldoutGateReceipt(
+    draft_receipt = HoldoutGateReceipt(
         action=action,
         allowed=allowed,
         baseline_score=base_val,
@@ -217,7 +296,35 @@ def evaluate_holdout_gate(
         proposal_id=proposal_id,
         proposal_digest=proposal_digest,
         trial_digest=trial_digest,
+        execution_mode=execution_mode,
+        executed_tasks_count=executed_tasks_count,
     )
+
+    resolved_key = secret_key if secret_key is not None else os.environ.get("FRACTALPUS_HOLDOUT_HMAC_KEY")
+    if resolved_key:
+        sig = draft_receipt.compute_receipt_hmac(resolved_key)
+        return HoldoutGateReceipt(
+            action=draft_receipt.action,
+            allowed=draft_receipt.allowed,
+            baseline_score=draft_receipt.baseline_score,
+            candidate_score=draft_receipt.candidate_score,
+            regression_delta=draft_receipt.regression_delta,
+            holdout_regressed=draft_receipt.holdout_regressed,
+            astra_status=draft_receipt.astra_status,
+            holdout_sha256=draft_receipt.holdout_sha256,
+            holdout_pack_path=draft_receipt.holdout_pack_path,
+            reasons=draft_receipt.reasons,
+            evaluated_utc=draft_receipt.evaluated_utc,
+            schema_version=draft_receipt.schema_version,
+            proposal_id=draft_receipt.proposal_id,
+            proposal_digest=draft_receipt.proposal_digest,
+            trial_digest=draft_receipt.trial_digest,
+            execution_mode=draft_receipt.execution_mode,
+            executed_tasks_count=draft_receipt.executed_tasks_count,
+            hmac_signature=sig,
+        )
+
+    return draft_receipt
 
 
 def verify_holdout_receipt(
@@ -228,6 +335,7 @@ def verify_holdout_receipt(
     trial_digest: str | None = None,
     holdout_pack_path: Path | str | None = None,
     require_binding: bool = True,
+    secret_key: str | None = None,
 ) -> HoldoutGateReceipt:
     """Strictly verify a holdout gate receipt before allowing promotion."""
     if receipt is None:
@@ -250,8 +358,17 @@ def verify_holdout_receipt(
             f"Holdout promotion gate {parsed.action}: {', '.join(parsed.reasons)}"
         )
 
-    if parsed.receipt_sha256 != parsed.compute_receipt_sha256():
+    if not hmac.compare_digest(parsed.receipt_sha256, parsed.compute_receipt_sha256()):
         raise ValueError("holdout_receipt_tampered")
+
+    resolved_key = secret_key if secret_key is not None else os.environ.get("FRACTALPUS_HOLDOUT_HMAC_KEY")
+    if resolved_key:
+        if (
+            not isinstance(parsed.hmac_signature, str)
+            or not parsed.hmac_signature
+            or not hmac.compare_digest(parsed.hmac_signature, parsed.compute_receipt_hmac(resolved_key))
+        ):
+            raise ValueError("holdout_receipt_hmac_invalid")
 
     if proposal_id is not None:
         if (require_binding and not parsed.proposal_id) or (

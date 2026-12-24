@@ -51,6 +51,13 @@ def _load_sibling_loader() -> Any:
 _load_sibling_module = _load_sibling_loader().load_sibling_module
 _se_mod = _load_sibling_module("summary_emitter", base_dir=Path(__file__).resolve().parent)
 _emit_summary = _se_mod.emit_summary
+_receipts_mod = _load_sibling_module("jev_receipts", base_dir=Path(__file__).resolve().parent)
+DEFAULT_RECEIPT_LEDGER_PATH = _receipts_mod.DEFAULT_RECEIPT_LEDGER_PATH
+RECEIPT_SCHEMA_VERSION = _receipts_mod.SCHEMA_VERSION
+generate_uuidv7 = _receipts_mod.generate_uuidv7
+compute_image_digest = _receipts_mod.compute_image_digest
+redact_error_summary = _receipts_mod.redact_error_summary
+append_receipt = _receipts_mod.append_receipt
 
 DEFAULT_BASE_URL = "https://api.typesafe.ai"
 DEFAULT_MODEL = "jev-1.16.0"
@@ -94,6 +101,18 @@ class JevDecision:
     cache_hit: bool = False
     caller_scope: str | None = None
     verification_detail: dict[str, Any] | None = None
+    call_id: str | None = None
+    output_tokens: int | None = None
+    provider: str = "typesafe"
+    input_sha256: str | None = None
+    image_digests: tuple[dict[str, Any], ...] = ()
+    cost_usd_est: float | None = None
+    endpoint_url: str | None = None
+    response_sha256: str | None = None
+    receipt_path: str | None = None
+    receipt_emitted: bool = False
+    error_code: str | None = None
+    http_error_summary: str | None = None
 
     def __repr__(self) -> str:
         env_key = _strip_key_value(os.environ.get("JEV_API_KEY", ""))
@@ -112,7 +131,19 @@ class JevDecision:
             f"judgment_key={self.judgment_key!r}, "
             f"cache_hit={self.cache_hit!r}, "
             f"caller_scope={self.caller_scope!r}, "
-            f"verification_detail={self.verification_detail!r}"
+            f"verification_detail={self.verification_detail!r}, "
+            f"call_id={self.call_id!r}, "
+            f"output_tokens={self.output_tokens!r}, "
+            f"provider={self.provider!r}, "
+            f"input_sha256={self.input_sha256!r}, "
+            f"image_digests={self.image_digests!r}, "
+            f"cost_usd_est={self.cost_usd_est!r}, "
+            f"endpoint_url={self.endpoint_url!r}, "
+            f"response_sha256={self.response_sha256!r}, "
+            f"receipt_path={self.receipt_path!r}, "
+            f"receipt_emitted={self.receipt_emitted!r}, "
+            f"error_code={self.error_code!r}, "
+            f"http_error_summary={self.http_error_summary!r}"
             f")"
         )
         return _redact_secrets(raw, extra_secrets=(env_key,) if env_key else ())
@@ -201,9 +232,12 @@ def _get_api_key() -> str:
     return key or ""
 
 
-def is_configured() -> bool:
+def is_configured(local_config_path: str | os.PathLike[str] | None = None) -> bool:
     """Return True if JEV_API_KEY resolves to a non-empty value."""
-    key, _source = resolve_api_key()
+    if local_config_path is None:
+        key, _source = resolve_api_key()
+    else:
+        key, _source = resolve_api_key(local_config_path=local_config_path)
     return key is not None
 
 
@@ -263,10 +297,21 @@ def _check_depth_and_finiteness(obj: Any, depth: int = 0) -> None:
     raise ValueError(f"unsupported value type: {type(obj).__name__}")
 
 
-def compute_state_digest(state: Mapping[str, Any]) -> str:
-    """Compute a canonical sorted-JSON SHA-256 hex digest for state."""
+def compute_state_digest(
+    state: Mapping[str, Any],
+    image_digests: Sequence[Mapping[str, Any]] | None = None,
+) -> str:
+    """Compute a canonical sorted-JSON SHA-256 hex digest for state (and optional image_digests)."""
+    if image_digests:
+        sorted_digests = sorted(
+            (dict(d) for d in image_digests),
+            key=lambda d: json.dumps(d, sort_keys=True, separators=(",", ":"), ensure_ascii=False),
+        )
+        digest_input: Any = {"state": state, "image_digests": sorted_digests}
+    else:
+        digest_input = state
     canonical = json.dumps(
-        state,
+        digest_input,
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
@@ -368,8 +413,74 @@ def compute_judgment_cache_key(
     return f"jev:judgment:v2:{digest}"
 
 
-_VALID_IMAGE_FORMATS = frozenset({"png", "jpg", "jpeg"})
+_VALID_IMAGE_FORMATS = frozenset({"png", "jpg", "jpeg", "bmp"})
 _BOX_COORD_KEYS = ("top", "bottom", "left", "right")
+
+
+def _detect_image_format(raw_bytes: bytes) -> str:
+    """Detect image format from magic bytes, falling back to 'png'."""
+    if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if raw_bytes.startswith(b"\xff\xd8\xff"):
+        return "jpeg"
+    if raw_bytes.startswith(b"BM"):
+        return "bmp"
+    return "png"
+
+
+def _normalize_assets(
+    assets: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any] | None, tuple[dict[str, Any], ...]]:
+    """Normalize raw-bytes or mapping image assets into (wire_assets, image_digests).
+
+    Raw ``bytes``/``bytearray`` entries are digested from raw bytes (never base64),
+    format-sniffed via magic bytes, and base64-encoded for the live wire payload.
+    Existing ``{"type": "image", "format": ..., "data_base64": ...}`` mappings are
+    decoded to raw bytes for digest computation while preserving the wire payload.
+    """
+    if assets is None:
+        return None, ()
+    if not isinstance(assets, Mapping):
+        raise TypeError("assets must be a mapping")
+    wire_assets: dict[str, Any] = {}
+    digests: list[dict[str, Any]] = []
+    for asset_id, asset_val in assets.items():
+        if isinstance(asset_val, (bytes, bytearray)):
+            raw_bytes = bytes(asset_val)
+            fmt = _detect_image_format(raw_bytes)
+            digests.append(compute_image_digest(raw_bytes, str(asset_id)))
+            wire_assets[asset_id] = {
+                "type": "image",
+                "format": fmt,
+                "data_base64": base64.b64encode(raw_bytes).decode("ascii"),
+            }
+        elif isinstance(asset_val, Mapping):
+            spec = copy.deepcopy(dict(asset_val))
+            wire_assets[asset_id] = spec
+            if spec.get("type") == "image":
+                data_b64 = spec.get("data_base64")
+                if (
+                    isinstance(data_b64, str)
+                    and data_b64
+                    and not data_b64.lstrip().lower().startswith("data:")
+                    and not any(ch.isspace() for ch in data_b64)
+                ):
+                    try:
+                        raw_bytes = base64.b64decode(data_b64.encode("ascii"), validate=True)
+                    except (UnicodeEncodeError, ValueError, binascii.Error):
+                        raw_bytes = None
+                    if raw_bytes is not None:
+                        digests.append(
+                            compute_image_digest(
+                                raw_bytes,
+                                str(asset_id),
+                                padded_from_px=spec.get("padded_from_px"),
+                                tile_bbox_px=spec.get("tile_bbox_px"),
+                            )
+                        )
+        else:
+            wire_assets[asset_id] = copy.deepcopy(asset_val)
+    return wire_assets, tuple(digests)
 
 
 def _validate_assets_mapping(assets: Any) -> None:
@@ -518,6 +629,64 @@ def _extract_input_tokens(data: Mapping[str, Any]) -> int | None:
             if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
                 return val
     return None
+
+
+def _extract_output_tokens(data: Mapping[str, Any]) -> int | None:
+    """Extract output token count from common usage shapes if present."""
+    usage = data.get("usage")
+    if isinstance(usage, Mapping):
+        for key in ("output_tokens", "completion_tokens"):
+            val = usage.get(key)
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                return val
+    return None
+
+
+def _estimate_cost_usd(
+    input_tokens: int | None,
+    output_tokens: int | None,
+    *,
+    cache_hit: bool = False,
+) -> float | None:
+    """Deterministic USD cost estimate from token counts."""
+    if cache_hit:
+        return 0.0
+    if input_tokens is None and output_tokens is None:
+        return None
+    in_tok = input_tokens or 0
+    out_tok = output_tokens or 0
+    return round(in_tok * 4e-8 + out_tok * 1.6e-7, 8)
+
+
+def _sha256_json(obj: Any) -> str:
+    """Compute canonical JSON SHA-256 hex digest for receipt linkage."""
+    canonical = json.dumps(
+        obj,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _read_http_error_summary(
+    exc: urllib.error.HTTPError,
+    *,
+    extra_secrets: Sequence[str] = (),
+) -> str | None:
+    """Read a bounded (<=4096B), UTF-8-decoded, redacted summary from an HTTPError body."""
+    try:
+        raw = exc.read(4096)
+    except Exception:
+        return None
+    if not raw:
+        return None
+    if isinstance(raw, bytes):
+        text = raw.decode("utf-8", errors="replace")
+    else:
+        text = str(raw)[:4096]
+    return redact_error_summary(text, max_len=240, extra_secrets=extra_secrets)
 
 
 def _parse_retry_after(headers: Any) -> float | None:
@@ -693,8 +862,11 @@ def _execute_post_with_retry(
     max_retries: int,
     secret: str,
     opener: Callable[..., Any] | None,
-) -> tuple[dict[str, Any] | None, int, DecisionStatus, str | None]:
-    """POST JSON payload with retry/backoff rules for 429 and 529."""
+) -> tuple[dict[str, Any] | None, int, DecisionStatus, str | None, str | None]:
+    """POST JSON payload with retry/backoff rules for 429 and 529.
+
+    Returns ``(validated_json, attempts, status, fallback_reason, http_error_summary)``.
+    """
     attempts = 0
     max_attempts = max(1, max(0, int(max_retries)) + 1)
     extra = (secret,) if secret else ()
@@ -705,13 +877,15 @@ def _execute_post_with_retry(
         try:
             parsed, _resp_headers = _send_json_request(req, timeout_s=timeout_s, opener=opener)
             validated = validate_response_payload(parsed)
-            return validated, attempts, "ok", None
+            return validated, attempts, "ok", None, None
         except urllib.error.HTTPError as exc:
             code = getattr(exc, "code", 0)
             if code in _NON_RETRYABLE_INVALID_STATUSES:
-                return None, attempts, "invalid", _redact_secrets(f"http_{code}", extra_secrets=extra)
+                err_summary = _read_http_error_summary(exc, extra_secrets=extra)
+                return None, attempts, "invalid", _redact_secrets(f"http_{code}", extra_secrets=extra), err_summary
             if code == 401:
-                return None, attempts, "unavailable", "auth_failed"
+                err_summary = _read_http_error_summary(exc, extra_secrets=extra)
+                return None, attempts, "unavailable", "auth_failed", err_summary
             if code in _RETRYABLE_STATUSES:
                 if attempts < max_attempts:
                     retry_after = _parse_retry_after(getattr(exc, "headers", None))
@@ -719,18 +893,130 @@ def _execute_post_with_retry(
                     if backoff > 0:
                         time.sleep(backoff)
                     continue
-                return None, attempts, "unavailable", _redact_secrets(f"http_{code}", extra_secrets=extra)
-            return None, attempts, "unavailable", _redact_secrets(f"http_{code}", extra_secrets=extra)
+                err_summary = _read_http_error_summary(exc, extra_secrets=extra)
+                return None, attempts, "unavailable", _redact_secrets(f"http_{code}", extra_secrets=extra), err_summary
+            err_summary = _read_http_error_summary(exc, extra_secrets=extra)
+            return None, attempts, "unavailable", _redact_secrets(f"http_{code}", extra_secrets=extra), err_summary
         except (TimeoutError, urllib.error.URLError, OSError, http.client.HTTPException):
-            return None, attempts, "unavailable", "network_error"
+            return None, attempts, "unavailable", "network_error", None
         except (ValueError, json.JSONDecodeError) as exc:
             reason = _redact_secrets(str(exc), extra_secrets=extra)
             return None, attempts, "invalid", _redact_secrets(
                 f"invalid_response: {reason[:120]}",
                 extra_secrets=extra,
-            )
+            ), None
 
-    return None, attempts, "unavailable", "retry_exhausted"
+    return None, attempts, "unavailable", "retry_exhausted", None
+
+
+def _emit_jev_receipt(
+    *,
+    receipt_ledger_path: Path | str | None,
+    emit_receipt: bool,
+    call_id: str,
+    parent_event_id: str | None,
+    conversation_id: str | None,
+    provider: str,
+    requested_model: str,
+    answered_model: str | None,
+    endpoint_url: str | None,
+    caller_scope: str,
+    modality: str,
+    status: DecisionStatus,
+    latency_ms: int,
+    attempts: int,
+    input_tokens: int | None,
+    output_tokens: int | None,
+    cost_usd_est: float | None,
+    cache_hit: bool,
+    state_digest: str,
+    input_sha256: str | None,
+    response_sha256: str | None,
+    judgment_key: str,
+    verification_state: VerificationState,
+    image_digests: Sequence[Mapping[str, Any]],
+    fallback_reason: str | None,
+    error_code: str | None,
+    http_error_summary: str | None,
+) -> tuple[bool, str | None, str | None]:
+    """Append a structured receipt to the JSONL ledger.
+
+    Returns ``(receipt_emitted, receipt_path_str, error_code)``.
+    """
+    if not emit_receipt or receipt_ledger_path is None:
+        return False, None, error_code
+    path_str = str(receipt_ledger_path)
+    receipt: dict[str, Any] = {
+        "schema_version": RECEIPT_SCHEMA_VERSION,
+        "call_id": call_id,
+        "parent_event_id": parent_event_id,
+        "conversation_id": conversation_id,
+        "provider": provider,
+        "requested_model": requested_model,
+        "answered_model": answered_model,
+        "endpoint_url": endpoint_url,
+        "caller_scope": caller_scope,
+        "modality": modality,
+        "status": status,
+        "latency_ms": latency_ms,
+        "attempts": attempts,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cost_usd_est": cost_usd_est,
+        "cache_hit": cache_hit,
+        "state_digest": state_digest,
+        "input_sha256": input_sha256,
+        "response_sha256": response_sha256,
+        "judgment_key": judgment_key,
+        "verification_state": verification_state,
+        "image_digests": [dict(d) for d in image_digests],
+        "fallback_reason": fallback_reason,
+        "error_code": error_code,
+        "http_error_summary": http_error_summary,
+    }
+    try:
+        append_receipt(receipt, path=receipt_ledger_path)
+    except Exception:
+        return False, path_str, "receipt_write_failed"
+    return True, path_str, error_code
+
+
+def _finalize_decision(
+    decision: JevDecision,
+    *,
+    require_receipt_ledger: bool,
+) -> JevDecision:
+    """Apply fail-closed semantics when receipt persistence is required and failed."""
+    if require_receipt_ledger and decision.error_code == "receipt_write_failed" and not decision.receipt_emitted:
+        return JevDecision(
+            status="unavailable",
+            answer=None,
+            requested_model=decision.requested_model,
+            answered_model=None,
+            state_digest=decision.state_digest,
+            latency_ms=decision.latency_ms,
+            attempts=decision.attempts,
+            input_tokens=decision.input_tokens,
+            fallback_reason="receipt_write_failed",
+            verification_state=decision.verification_state,
+            judgment_key=decision.judgment_key,
+            cache_hit=decision.cache_hit,
+            caller_scope=decision.caller_scope,
+            verification_detail=decision.verification_detail,
+            call_id=decision.call_id,
+            output_tokens=decision.output_tokens,
+            provider=decision.provider,
+            input_sha256=decision.input_sha256,
+            image_digests=decision.image_digests,
+            cost_usd_est=decision.cost_usd_est,
+            endpoint_url=decision.endpoint_url,
+            response_sha256=decision.response_sha256,
+            receipt_path=decision.receipt_path,
+            receipt_emitted=False,
+            error_code="receipt_write_failed",
+            http_error_summary=decision.http_error_summary,
+        )
+    return decision
 
 
 def ask_pack(
@@ -753,17 +1039,29 @@ def ask_pack(
     require_scope: bool = False,
     assets: Mapping[str, Any] | None = None,
     enable_images: bool = False,
+    parent_event_id: str | None = None,
+    conversation_id: str | None = None,
+    receipt_ledger_path: Path | str | None = DEFAULT_RECEIPT_LEDGER_PATH,
+    emit_receipt: bool = True,
+    require_receipt_ledger: bool = False,
 ) -> JevDecision:
     """Send a single batched structured evaluation request.
 
     Validates the request payload before cache lookup, checks the versioned
-    judgment cache by order-preserving key, enforces retry semantics, and
-    optionally verifies choice-order stability by re-querying with cyclically
-    rotated criteria.
+    judgment cache by order-preserving key, enforces retry semantics, optionally
+    verifies choice-order stability by re-querying with cyclically rotated
+    criteria, and acts as the single receipt emission chokepoint.
     """
     t0 = time.monotonic()
     max_retries = max(0, int(max_retries))
     effective_scope = _DEFAULT_CALLER_SCOPE if caller_scope is None else str(caller_scope)
+    receipt_caller_scope = (
+        str(caller_scope).strip()
+        if (caller_scope is not None and str(caller_scope).strip())
+        else "jev_adapter.ask_pack"
+    )
+    endpoint_url = _normalize_endpoint(base_url)
+    primary_call_id = generate_uuidv7()
     bypass_cache = bool(isolate_cache) or (
         bool(require_scope) and (caller_scope is None or not str(caller_scope).strip())
     )
@@ -771,32 +1069,67 @@ def ask_pack(
     try:
         state_copy = copy.deepcopy(dict(state))
         questions_copy = copy.deepcopy(list(questions))
-        assets_copy: dict[str, Any] | None = None
-        if assets is not None:
-            if not isinstance(assets, Mapping):
-                raise TypeError("assets must be a mapping")
-            assets_copy = copy.deepcopy(dict(assets))
-        state_digest = compute_state_digest(state_copy)
+        wire_assets, image_digests = _normalize_assets(assets)
+        state_digest = compute_state_digest(state_copy, image_digests=image_digests)
     except (TypeError, ValueError) as exc:
         env_key = _strip_key_value(os.environ.get("JEV_API_KEY", ""))
         redacted_exc = _redact_secrets(str(exc), extra_secrets=(env_key,) if env_key else ())
         elapsed = int((time.monotonic() - t0) * 1000)
-        return JevDecision(
-            status="invalid",
-            answer=None,
+        fallback_reason = f"invalid_state: {redacted_exc[:120]}"
+        emitted, rec_path, err_code = _emit_jev_receipt(
+            receipt_ledger_path=receipt_ledger_path,
+            emit_receipt=emit_receipt,
+            call_id=primary_call_id,
+            parent_event_id=parent_event_id,
+            conversation_id=conversation_id,
+            provider="typesafe",
             requested_model=model,
             answered_model=None,
-            state_digest="",
+            endpoint_url=endpoint_url,
+            caller_scope=receipt_caller_scope,
+            modality="text",
+            status="invalid",
             latency_ms=elapsed,
             attempts=0,
             input_tokens=None,
-            fallback_reason=f"invalid_state: {redacted_exc[:120]}",
-            caller_scope=effective_scope,
+            output_tokens=None,
+            cost_usd_est=None,
+            cache_hit=False,
+            state_digest="",
+            input_sha256=None,
+            response_sha256=None,
+            judgment_key="",
+            verification_state="not_requested",
+            image_digests=(),
+            fallback_reason=fallback_reason,
+            error_code="invalid_state",
+            http_error_summary=None,
+        )
+        return _finalize_decision(
+            JevDecision(
+                status="invalid",
+                answer=None,
+                requested_model=model,
+                answered_model=None,
+                state_digest="",
+                latency_ms=elapsed,
+                attempts=0,
+                input_tokens=None,
+                fallback_reason=fallback_reason,
+                caller_scope=effective_scope,
+                call_id=primary_call_id,
+                endpoint_url=endpoint_url,
+                receipt_path=rec_path,
+                receipt_emitted=emitted,
+                error_code=err_code,
+            ),
+            require_receipt_ledger=require_receipt_ledger,
         )
 
+    modality = "vision" if image_digests else "text"
     questions_map = _normalize_questions_map(questions_copy)
     expected_qids = set(questions_map.keys())
-    payload = _build_systemone_payload(model, state_copy, questions_map, assets=assets_copy)
+    payload = _build_systemone_payload(model, state_copy, questions_map, assets=wire_assets)
 
     try:
         body_bytes = validate_request_payload(payload)
@@ -804,18 +1137,59 @@ def ask_pack(
         env_key = _strip_key_value(os.environ.get("JEV_API_KEY", ""))
         redacted_exc = _redact_secrets(str(exc), extra_secrets=(env_key,) if env_key else ())
         elapsed = int((time.monotonic() - t0) * 1000)
-        return JevDecision(
-            status="invalid",
-            answer=None,
+        fallback_reason = f"invalid_request: {redacted_exc[:120]}"
+        emitted, rec_path, err_code = _emit_jev_receipt(
+            receipt_ledger_path=receipt_ledger_path,
+            emit_receipt=emit_receipt,
+            call_id=primary_call_id,
+            parent_event_id=parent_event_id,
+            conversation_id=conversation_id,
+            provider="typesafe",
             requested_model=model,
             answered_model=None,
-            state_digest=state_digest,
+            endpoint_url=endpoint_url,
+            caller_scope=receipt_caller_scope,
+            modality=modality,
+            status="invalid",
             latency_ms=elapsed,
             attempts=0,
             input_tokens=None,
-            fallback_reason=f"invalid_request: {redacted_exc[:120]}",
-            caller_scope=effective_scope,
+            output_tokens=None,
+            cost_usd_est=None,
+            cache_hit=False,
+            state_digest=state_digest,
+            input_sha256=None,
+            response_sha256=None,
+            judgment_key="",
+            verification_state="not_requested",
+            image_digests=image_digests,
+            fallback_reason=fallback_reason,
+            error_code="invalid_request",
+            http_error_summary=None,
         )
+        return _finalize_decision(
+            JevDecision(
+                status="invalid",
+                answer=None,
+                requested_model=model,
+                answered_model=None,
+                state_digest=state_digest,
+                latency_ms=elapsed,
+                attempts=0,
+                input_tokens=None,
+                fallback_reason=fallback_reason,
+                caller_scope=effective_scope,
+                call_id=primary_call_id,
+                image_digests=image_digests,
+                endpoint_url=endpoint_url,
+                receipt_path=rec_path,
+                receipt_emitted=emitted,
+                error_code=err_code,
+            ),
+            require_receipt_ledger=require_receipt_ledger,
+        )
+
+    input_sha256 = hashlib.sha256(body_bytes).hexdigest()
 
     judgment_key = compute_judgment_cache_key(
         state_digest=state_digest,
@@ -828,7 +1202,7 @@ def ask_pack(
         rubric_version=rubric_version,
         evidence_id=evidence_id,
         region_revision=region_revision,
-        assets=assets_copy,
+        assets=wire_assets,
         enable_images=enable_images,
     )
 
@@ -848,37 +1222,121 @@ def ask_pack(
             and not entry.answer.get("review_needed", False)
             and expected_qids.issubset(entry_answer_qids)
         ):
-            return JevDecision(
-                status=entry.status,
-                answer=copy.deepcopy(entry.answer),
+            lookup_ms = int((time.monotonic() - t0) * 1000)
+            hit_parent = entry.call_id or parent_event_id
+            emitted, rec_path, err_code = _emit_jev_receipt(
+                receipt_ledger_path=receipt_ledger_path,
+                emit_receipt=emit_receipt,
+                call_id=primary_call_id,
+                parent_event_id=hit_parent,
+                conversation_id=conversation_id,
+                provider=entry.provider,
                 requested_model=entry.requested_model,
                 answered_model=entry.answered_model,
-                state_digest=entry.state_digest,
-                latency_ms=entry.latency_ms,
-                attempts=entry.attempts,
-                input_tokens=entry.input_tokens,
-                fallback_reason=entry.fallback_reason,
-                verification_state=entry.verification_state,
-                judgment_key=entry.judgment_key,
+                endpoint_url=endpoint_url,
+                caller_scope=receipt_caller_scope,
+                modality=modality,
+                status=entry.status,
+                latency_ms=lookup_ms,
+                attempts=0,
+                input_tokens=0,
+                output_tokens=0,
+                cost_usd_est=0.0,
                 cache_hit=True,
-                caller_scope=entry.caller_scope,
-                verification_detail=copy.deepcopy(entry.verification_detail),
+                state_digest=entry.state_digest,
+                input_sha256=input_sha256,
+                response_sha256=entry.response_sha256,
+                judgment_key=entry.judgment_key,
+                verification_state=entry.verification_state,
+                image_digests=image_digests,
+                fallback_reason=entry.fallback_reason,
+                error_code=None,
+                http_error_summary=None,
+            )
+            return _finalize_decision(
+                JevDecision(
+                    status=entry.status,
+                    answer=copy.deepcopy(entry.answer),
+                    requested_model=entry.requested_model,
+                    answered_model=entry.answered_model,
+                    state_digest=entry.state_digest,
+                    latency_ms=lookup_ms,
+                    attempts=0,
+                    input_tokens=0,
+                    fallback_reason=entry.fallback_reason,
+                    verification_state=entry.verification_state,
+                    judgment_key=entry.judgment_key,
+                    cache_hit=True,
+                    caller_scope=entry.caller_scope,
+                    verification_detail=copy.deepcopy(entry.verification_detail),
+                    call_id=primary_call_id,
+                    output_tokens=0,
+                    provider=entry.provider,
+                    input_sha256=input_sha256,
+                    image_digests=image_digests,
+                    cost_usd_est=0.0,
+                    endpoint_url=endpoint_url,
+                    response_sha256=entry.response_sha256,
+                    receipt_path=rec_path,
+                    receipt_emitted=emitted,
+                    error_code=err_code,
+                ),
+                require_receipt_ledger=require_receipt_ledger,
             )
 
     if not is_configured():
         elapsed = int((time.monotonic() - t0) * 1000)
-        return JevDecision(
-            status="unavailable",
-            answer=None,
+        emitted, rec_path, err_code = _emit_jev_receipt(
+            receipt_ledger_path=receipt_ledger_path,
+            emit_receipt=emit_receipt,
+            call_id=primary_call_id,
+            parent_event_id=parent_event_id,
+            conversation_id=conversation_id,
+            provider="typesafe",
             requested_model=model,
             answered_model=None,
-            state_digest=state_digest,
+            endpoint_url=endpoint_url,
+            caller_scope=receipt_caller_scope,
+            modality=modality,
+            status="unavailable",
             latency_ms=elapsed,
             attempts=0,
             input_tokens=None,
-            fallback_reason="missing_api_key",
+            output_tokens=None,
+            cost_usd_est=None,
+            cache_hit=False,
+            state_digest=state_digest,
+            input_sha256=input_sha256,
+            response_sha256=None,
             judgment_key=judgment_key,
-            caller_scope=effective_scope,
+            verification_state="not_requested",
+            image_digests=image_digests,
+            fallback_reason="missing_api_key",
+            error_code="missing_api_key",
+            http_error_summary=None,
+        )
+        return _finalize_decision(
+            JevDecision(
+                status="unavailable",
+                answer=None,
+                requested_model=model,
+                answered_model=None,
+                state_digest=state_digest,
+                latency_ms=elapsed,
+                attempts=0,
+                input_tokens=None,
+                fallback_reason="missing_api_key",
+                judgment_key=judgment_key,
+                caller_scope=effective_scope,
+                call_id=primary_call_id,
+                input_sha256=input_sha256,
+                image_digests=image_digests,
+                endpoint_url=endpoint_url,
+                receipt_path=rec_path,
+                receipt_emitted=emitted,
+                error_code=err_code,
+            ),
+            require_receipt_ledger=require_receipt_ledger,
         )
 
     secret = _get_api_key()
@@ -893,10 +1351,10 @@ def ask_pack(
         isinstance(q, Mapping) and q.get("type") == "box"
         for q in questions_map.values()
     )
-    if bool(enable_images) or bool(assets_copy) or has_box_question:
+    if bool(enable_images) or bool(wire_assets) or has_box_question:
         headers["TypeSafe-Danger-Zone-Images"] = "true"
 
-    validated, attempts, status, fallback_reason = _execute_post_with_retry(
+    validated, attempts, status, fallback_reason, http_error_summary = _execute_post_with_retry(
         url=url,
         body_bytes=body_bytes,
         headers=headers,
@@ -913,27 +1371,72 @@ def ask_pack(
             if fallback_reason is not None
             else None
         )
-        return JevDecision(
-            status=status,
-            answer=None,
+        emitted, rec_path, err_code = _emit_jev_receipt(
+            receipt_ledger_path=receipt_ledger_path,
+            emit_receipt=emit_receipt,
+            call_id=primary_call_id,
+            parent_event_id=parent_event_id,
+            conversation_id=conversation_id,
+            provider="typesafe",
             requested_model=model,
             answered_model=None,
-            state_digest=state_digest,
+            endpoint_url=endpoint_url,
+            caller_scope=receipt_caller_scope,
+            modality=modality,
+            status=status,
             latency_ms=elapsed,
             attempts=attempts,
             input_tokens=None,
-            fallback_reason=safe_fallback,
+            output_tokens=None,
+            cost_usd_est=None,
+            cache_hit=False,
+            state_digest=state_digest,
+            input_sha256=input_sha256,
+            response_sha256=None,
             judgment_key=judgment_key,
-            caller_scope=effective_scope,
+            verification_state="not_requested",
+            image_digests=image_digests,
+            fallback_reason=safe_fallback,
+            error_code=safe_fallback,
+            http_error_summary=http_error_summary,
+        )
+        return _finalize_decision(
+            JevDecision(
+                status=status,
+                answer=None,
+                requested_model=model,
+                answered_model=None,
+                state_digest=state_digest,
+                latency_ms=elapsed,
+                attempts=attempts,
+                input_tokens=None,
+                fallback_reason=safe_fallback,
+                judgment_key=judgment_key,
+                caller_scope=effective_scope,
+                call_id=primary_call_id,
+                input_sha256=input_sha256,
+                image_digests=image_digests,
+                endpoint_url=endpoint_url,
+                receipt_path=rec_path,
+                receipt_emitted=emitted,
+                error_code=err_code,
+                http_error_summary=http_error_summary,
+            ),
+            require_receipt_ledger=require_receipt_ledger,
         )
 
     answer_dict: dict[str, Any] = copy.deepcopy(validated)
     total_attempts = attempts
     pass1_tokens = _extract_input_tokens(validated)
+    pass1_output_tokens = _extract_output_tokens(validated)
     total_tokens = pass1_tokens
+    total_output_tokens = pass1_output_tokens
+    response_sha256 = _sha256_json(validated)
     verification_state: VerificationState = "not_requested"
     decision_fallback_reason: str | None = None
+    decision_http_error_summary: str | None = None
     verification_detail: dict[str, Any] | None = None
+    pass2_receipt_failed = False
 
     if verify_order:
         rotated_questions, did_rotate, has_single_choice = _rotate_choice_questions(questions_copy)
@@ -961,7 +1464,7 @@ def ask_pack(
             }
         elif did_rotate:
             rot_questions_map = _normalize_questions_map(rotated_questions)
-            rot_payload = _build_systemone_payload(model, state_copy, rot_questions_map, assets=assets_copy)
+            rot_payload = _build_systemone_payload(model, state_copy, rot_questions_map, assets=wire_assets)
             try:
                 rot_bytes = validate_request_payload(rot_payload)
             except (TypeError, ValueError) as exc:
@@ -986,7 +1489,8 @@ def ask_pack(
                 }
             else:
                 wire_orders_distinct = rot_bytes != body_bytes
-                rot_validated, rot_attempts, rot_status, rot_err = _execute_post_with_retry(
+                pass2_t0 = time.monotonic()
+                rot_validated, rot_attempts, rot_status, rot_err, rot_http_summary = _execute_post_with_retry(
                     url=url,
                     body_bytes=rot_bytes,
                     headers=headers,
@@ -995,14 +1499,60 @@ def ask_pack(
                     secret=secret,
                     opener=opener,
                 )
+                pass2_elapsed = int((time.monotonic() - pass2_t0) * 1000)
+                pass2_call_id = generate_uuidv7()
                 total_attempts += rot_attempts
                 rot_tokens = _extract_input_tokens(rot_validated) if isinstance(rot_validated, Mapping) else None
+                rot_output_tokens = _extract_output_tokens(rot_validated) if isinstance(rot_validated, Mapping) else None
+                rot_resp_sha256 = _sha256_json(rot_validated) if isinstance(rot_validated, Mapping) else None
                 if total_tokens is not None and rot_tokens is not None:
                     total_tokens += rot_tokens
                 elif rot_tokens is not None:
                     total_tokens = rot_tokens
+                if total_output_tokens is not None and rot_output_tokens is not None:
+                    total_output_tokens += rot_output_tokens
+                elif rot_output_tokens is not None:
+                    total_output_tokens = rot_output_tokens
+
+                safe_rot_err = (
+                    _redact_secrets(rot_err, extra_secrets=(secret,) if secret else ())
+                    if rot_err is not None
+                    else None
+                )
+                pass2_emitted, _pass2_path, pass2_err_code = _emit_jev_receipt(
+                    receipt_ledger_path=receipt_ledger_path,
+                    emit_receipt=emit_receipt,
+                    call_id=pass2_call_id,
+                    parent_event_id=primary_call_id,
+                    conversation_id=conversation_id,
+                    provider="typesafe",
+                    requested_model=model,
+                    answered_model=str(rot_validated["model"]) if isinstance(rot_validated, Mapping) and "model" in rot_validated else None,
+                    endpoint_url=endpoint_url,
+                    caller_scope=receipt_caller_scope,
+                    modality=modality,
+                    status=rot_status,
+                    latency_ms=pass2_elapsed,
+                    attempts=rot_attempts,
+                    input_tokens=rot_tokens,
+                    output_tokens=rot_output_tokens,
+                    cost_usd_est=_estimate_cost_usd(rot_tokens, rot_output_tokens),
+                    cache_hit=False,
+                    state_digest=state_digest,
+                    input_sha256=hashlib.sha256(rot_bytes).hexdigest(),
+                    response_sha256=rot_resp_sha256,
+                    judgment_key=judgment_key,
+                    verification_state="verified" if rot_status == "ok" else "second_transport_failed",
+                    image_digests=image_digests,
+                    fallback_reason=safe_rot_err,
+                    error_code=safe_rot_err,
+                    http_error_summary=rot_http_summary,
+                )
+                if emit_receipt and receipt_ledger_path is not None and not pass2_emitted and pass2_err_code == "receipt_write_failed":
+                    pass2_receipt_failed = True
 
                 if rot_status != "ok" or rot_validated is None:
+                    decision_http_error_summary = rot_http_summary
                     if rot_err and "timeout" in rot_err.lower():
                         verification_state = "timeout_or_budget"
                         decision_fallback_reason = "timeout_or_budget"
@@ -1047,11 +1597,9 @@ def ask_pack(
                     "pass1_tokens": pass1_tokens,
                     "pass2_tokens": rot_tokens,
                     "second_status": rot_status,
-                    "second_fallback_reason": (
-                        _redact_secrets(rot_err, extra_secrets=(secret,) if secret else ())
-                        if rot_err is not None
-                        else None
-                    ),
+                    "second_fallback_reason": safe_rot_err,
+                    "pass2_call_id": pass2_call_id,
+                    "pass2_http_error_summary": rot_http_summary,
                 }
         else:
             verification_state = "not_requested"
@@ -1072,6 +1620,36 @@ def ask_pack(
         else None
     )
     elapsed = int((time.monotonic() - t0) * 1000)
+    cost_usd_est = _estimate_cost_usd(total_tokens, total_output_tokens)
+    emitted, rec_path, err_code = _emit_jev_receipt(
+        receipt_ledger_path=receipt_ledger_path,
+        emit_receipt=emit_receipt,
+        call_id=primary_call_id,
+        parent_event_id=parent_event_id,
+        conversation_id=conversation_id,
+        provider="typesafe",
+        requested_model=model,
+        answered_model=str(validated["model"]),
+        endpoint_url=endpoint_url,
+        caller_scope=receipt_caller_scope,
+        modality=modality,
+        status="ok",
+        latency_ms=elapsed,
+        attempts=total_attempts,
+        input_tokens=total_tokens,
+        output_tokens=total_output_tokens,
+        cost_usd_est=cost_usd_est,
+        cache_hit=False,
+        state_digest=state_digest,
+        input_sha256=input_sha256,
+        response_sha256=response_sha256,
+        judgment_key=judgment_key,
+        verification_state=verification_state,
+        image_digests=image_digests,
+        fallback_reason=safe_decision_fallback,
+        error_code="receipt_write_failed" if pass2_receipt_failed else None,
+        http_error_summary=decision_http_error_summary,
+    )
     decision = JevDecision(
         status="ok",
         answer=answer_dict,
@@ -1087,9 +1665,22 @@ def ask_pack(
         cache_hit=False,
         caller_scope=effective_scope,
         verification_detail=verification_detail,
+        call_id=primary_call_id,
+        output_tokens=total_output_tokens,
+        provider="typesafe",
+        input_sha256=input_sha256,
+        image_digests=image_digests,
+        cost_usd_est=cost_usd_est,
+        endpoint_url=endpoint_url,
+        response_sha256=response_sha256,
+        receipt_path=rec_path,
+        receipt_emitted=emitted,
+        error_code=err_code,
+        http_error_summary=decision_http_error_summary,
     )
+    decision = _finalize_decision(decision, require_receipt_ledger=require_receipt_ledger)
 
-    answer_qids = _extract_answer_qids(answer_dict.get("answers"))
+    answer_qids = _extract_answer_qids(decision.answer.get("answers")) if isinstance(decision.answer, Mapping) else set()
     can_cache = (
         cache is not None
         and not bypass_cache
@@ -1456,10 +2047,12 @@ def build_done_audit_questions() -> list[dict[str, Any]]:
             "instructions": (
                 "Assess whether the completion claims in this DONE.json are supported "
                 "by concrete structured fields included inside the payload (such as "
-                "exit_code==0, test counts, PR URL, commit SHA, release URL, or smoke "
-                "status=='ok'). Answer high when concrete receipts are present and "
-                "consistent with the claimed status/summary; answer low when claims are "
-                "unverified, exaggerated, missing receipts, or contradicted by fields."
+                "status, exit_code==0, test counts, structured receipts, read-only "
+                "findings, PR URL, commit SHA, release URL, or smoke status=='ok'). "
+                "Compact valid DONE.json payloads containing concise structured "
+                "receipts should be scored fairly on consistency with their claimed "
+                "status/summary; answer low only when claims are unverified, "
+                "exaggerated, missing receipts, or contradicted by fields."
             ),
         },
         {
@@ -1474,8 +2067,11 @@ def build_done_audit_questions() -> list[dict[str, Any]]:
             "id": "evidence_sufficient",
             "type": "noul",
             "instructions": (
-                "Is enough receipt evidence present in DONE.json to make a confident "
-                "pass/fail audit judgment without abstaining?"
+                "Is enough structured receipt evidence present in this DONE.json "
+                "(e.g., status, exit_code, receipts, test results, or explicit "
+                "read-only findings) to make a fair pass/fail audit judgment without "
+                "abstaining? Compact valid receipts with clear outcome fields count "
+                "as sufficient."
             ),
         },
     ]
@@ -1523,6 +2119,12 @@ def audit_done_receipt_payload(
     mask_drop_threshold: float = 0.25,
     high: float = 0.70,
     low: float = 0.30,
+    caller_scope: str | None = None,
+    parent_event_id: str | None = None,
+    conversation_id: str | None = None,
+    receipt_ledger_path: Path | str | None = DEFAULT_RECEIPT_LEDGER_PATH,
+    emit_receipt: bool = True,
+    require_receipt_ledger: bool = False,
 ) -> dict[str, Any]:
     """Run calibrated done_audit on a DONE.json payload with optional causal mask check."""
     state: dict[str, Any] = {
@@ -1561,6 +2163,12 @@ def audit_done_receipt_payload(
         base_url=base_url,
         verify_order=verify_order,
         opener=transport,
+        caller_scope=caller_scope,
+        parent_event_id=parent_event_id,
+        conversation_id=conversation_id,
+        receipt_ledger_path=receipt_ledger_path,
+        emit_receipt=emit_receipt,
+        require_receipt_ledger=require_receipt_ledger,
     )
     invoked = decision.attempts > 0
     if decision.status != "ok" or decision.answer is None:
@@ -1621,6 +2229,12 @@ def audit_done_receipt_payload(
             base_url=base_url,
             verify_order=verify_order,
             opener=transport,
+            caller_scope=caller_scope,
+            parent_event_id=decision.call_id,
+            conversation_id=conversation_id,
+            receipt_ledger_path=receipt_ledger_path,
+            emit_receipt=emit_receipt,
+            require_receipt_ledger=require_receipt_ledger,
         )
         masked_answers = masked_decision.answer.get("answers", {}) if masked_decision.answer else {}
         masked_p = _extract_noul_from_answers(masked_answers, "claims_match_receipts")

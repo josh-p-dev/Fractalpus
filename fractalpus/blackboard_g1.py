@@ -10,17 +10,21 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 import math
-import os
 from pathlib import Path
 import re
-import tempfile
 import time
 from typing import Any, Callable, Iterable, Sequence
+
+from fractalpus.storage_io import atomic_write_json, file_lock
 
 __all__ = [
     "ENTRY_KINDS",
     "DEFAULT_INJECTION_BUDGET_CHARS",
     "SCAR_STATUSES",
+    "LWWRegister",
+    "ORSet",
+    "PNCounter",
+    "DeltaCRDTState",
     "BlackboardEntry",
     "DeliveryRecord",
     "StigmergicBlackboard",
@@ -42,6 +46,7 @@ ENTRY_KINDS: frozenset[str] = frozenset(
 )
 DEFAULT_INJECTION_BUDGET_CHARS: int = 799
 SCAR_STATUSES: frozenset[str] = frozenset({"active", "quarantined", "invalidated"})
+_DEFAULT_LOCK_TIMEOUT_S: float = 30.0
 
 _TOKEN_RE = re.compile(r"\w+", re.UNICODE)
 
@@ -81,36 +86,409 @@ def _require_budget(max_chars: Any, field_name: str = "max_injection_chars") -> 
     return max_chars
 
 
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=path.parent,
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-            json.dump(payload, handle, sort_keys=True, indent=2)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
-    except BaseException:
-        if tmp_path is not None:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-        raise
-
-
 def _read_json(path: Path) -> dict[str, Any]:
     with path.open("r", encoding="utf-8") as handle:
         data = json.load(handle)
     if not isinstance(data, dict):
         raise ValueError(f"Expected JSON object in {path}")
     return data
+
+
+def _canonical_tie_key(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), default=repr)
+
+
+# ---------------------------------------------------------------------------
+# 0. Lock-Backed δ-CRDT Primitives
+# ---------------------------------------------------------------------------
+
+
+class LWWRegister:
+    """Last-Write-Wins Register ordered by ``(timestamp, node_id, tie_key)``."""
+
+    def __init__(
+        self,
+        value: Any = None,
+        timestamp: float = float("-inf"),
+        node_id: str = "",
+        *,
+        _dirty: bool = False,
+    ) -> None:
+        self._value: Any = value
+        self.timestamp: float = float(timestamp)
+        self.node_id: str = node_id
+        self._dirty: bool = _dirty
+
+    @property
+    def value(self) -> Any:
+        return self._value
+
+    def _order_key(self) -> tuple[float, str, str]:
+        return (self.timestamp, self.node_id, _canonical_tie_key(self._value))
+
+    def set(self, value: Any, timestamp: float, node_id: str) -> bool:
+        ts = _require_finite_float(timestamp, "timestamp")
+        nid = _require_non_empty_str(node_id, "node_id")
+        candidate_key = (ts, nid, _canonical_tie_key(value))
+        if candidate_key > self._order_key():
+            self._value = value
+            self.timestamp = ts
+            self.node_id = nid
+            self._dirty = True
+            return True
+        return False
+
+    def delta(self) -> LWWRegister:
+        out = LWWRegister(
+            value=self._value,
+            timestamp=self.timestamp,
+            node_id=self.node_id,
+            _dirty=False,
+        )
+        self._dirty = False
+        return out
+
+    def merge(self, other: LWWRegister) -> LWWRegister:
+        if not isinstance(other, LWWRegister):
+            raise ValueError("other must be an LWWRegister")
+        if other._order_key() > self._order_key():
+            self._value = other._value
+            self.timestamp = other.timestamp
+            self.node_id = other.node_id
+            self._dirty = True
+        return self
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "value": self._value,
+            "timestamp": None if math.isinf(self.timestamp) else float(self.timestamp),
+            "node_id": self.node_id,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> LWWRegister:
+        raw_ts = data.get("timestamp")
+        ts = float("-inf") if raw_ts is None else float(raw_ts)
+        return cls(
+            value=data.get("value"),
+            timestamp=ts,
+            node_id=str(data.get("node_id", "")),
+            _dirty=False,
+        )
+
+
+class ORSet:
+    """Add-wins Observed-Remove Set keyed by unique ``(node_id, dot)`` add tags."""
+
+    def __init__(self) -> None:
+        self._entries: dict[Any, set[tuple[str, int]]] = {}
+        self._tombstones: set[tuple[str, int]] = set()
+        self._clocks: dict[str, int] = {}
+        self._dirty_entries: dict[Any, set[tuple[str, int]]] = {}
+        self._dirty_tombstones: set[tuple[str, int]] = set()
+
+    def _is_dirty(self) -> bool:
+        return bool(self._dirty_entries or self._dirty_tombstones)
+
+    def add(self, elem: Any, node_id: str, dot: int | None = None) -> tuple[str, int]:
+        nid = _require_non_empty_str(node_id, "node_id")
+        if dot is None:
+            next_dot = self._clocks.get(nid, 0) + 1
+        else:
+            next_dot = _require_non_negative_int(dot, "dot")
+        if next_dot > self._clocks.get(nid, 0):
+            self._clocks[nid] = next_dot
+        tag = (nid, next_dot)
+        if tag not in self._tombstones:
+            self._entries.setdefault(elem, set()).add(tag)
+            self._dirty_entries.setdefault(elem, set()).add(tag)
+        return tag
+
+    def remove(self, elem: Any) -> None:
+        tags = self._entries.pop(elem, None)
+        if not tags:
+            return
+        self._tombstones.update(tags)
+        self._dirty_tombstones.update(tags)
+        if elem in self._dirty_entries:
+            self._dirty_entries[elem].difference_update(tags)
+            if not self._dirty_entries[elem]:
+                self._dirty_entries.pop(elem, None)
+
+    def elements(self) -> set[Any]:
+        return {
+            elem for elem, tags in self._entries.items() if tags - self._tombstones
+        }
+
+    def delta(self) -> ORSet:
+        out = ORSet()
+        if self._is_dirty():
+            for elem, tags in self._dirty_entries.items():
+                if tags:
+                    out._entries[elem] = set(tags)
+            out._tombstones = set(self._dirty_tombstones)
+            touched_nodes = {t[0] for t in out._tombstones}
+            for tags in out._entries.values():
+                touched_nodes.update(t[0] for t in tags)
+            for nid in touched_nodes:
+                if nid in self._clocks:
+                    out._clocks[nid] = self._clocks[nid]
+            self._dirty_entries.clear()
+            self._dirty_tombstones.clear()
+        else:
+            for elem, tags in self._entries.items():
+                live = tags - self._tombstones
+                if live:
+                    out._entries[elem] = set(live)
+            out._tombstones = set(self._tombstones)
+            out._clocks = dict(self._clocks)
+        return out
+
+    def merge(self, other: ORSet) -> ORSet:
+        if not isinstance(other, ORSet):
+            raise ValueError("other must be an ORSet")
+        new_tombs = other._tombstones - self._tombstones
+        if new_tombs:
+            self._tombstones.update(new_tombs)
+            self._dirty_tombstones.update(new_tombs)
+        for nid, clock in other._clocks.items():
+            if clock > self._clocks.get(nid, 0):
+                self._clocks[nid] = clock
+        for elem, tags in other._entries.items():
+            live = tags - self._tombstones
+            if live:
+                dest = self._entries.setdefault(elem, set())
+                added = live - dest
+                if added:
+                    dest.update(added)
+                    self._dirty_entries.setdefault(elem, set()).update(added)
+        if self._tombstones:
+            empty_elems: list[Any] = []
+            for elem, tags in self._entries.items():
+                tags.difference_update(self._tombstones)
+                if not tags:
+                    empty_elems.append(elem)
+            for elem in empty_elems:
+                del self._entries[elem]
+        return self
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "entries": [
+                {
+                    "elem": elem,
+                    "tags": [[nid, dot] for nid, dot in sorted(tags)],
+                }
+                for elem, tags in self._entries.items()
+                if tags - self._tombstones
+            ],
+            "tombstones": [[nid, dot] for nid, dot in sorted(self._tombstones)],
+            "clocks": dict(self._clocks),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ORSet:
+        orset = cls()
+        for raw_tomb in data.get("tombstones", []):
+            orset._tombstones.add((str(raw_tomb[0]), int(raw_tomb[1])))
+        for nid, clock in data.get("clocks", {}).items():
+            orset._clocks[str(nid)] = int(clock)
+        for item in data.get("entries", []):
+            elem = item["elem"]
+            tags = {
+                (str(t[0]), int(t[1]))
+                for t in item.get("tags", [])
+                if (str(t[0]), int(t[1])) not in orset._tombstones
+            }
+            if tags:
+                orset._entries[elem] = tags
+        return orset
+
+
+class PNCounter:
+    """Positive-Negative Grow-Only Counter map keyed by ``node_id``."""
+
+    def __init__(self) -> None:
+        self._pos: dict[str, int] = {}
+        self._neg: dict[str, int] = {}
+        self._dirty_pos: set[str] = set()
+        self._dirty_neg: set[str] = set()
+
+    def _is_dirty(self) -> bool:
+        return bool(self._dirty_pos or self._dirty_neg)
+
+    def increment(self, node_id: str, amount: int = 1) -> None:
+        nid = _require_non_empty_str(node_id, "node_id")
+        amt = _require_non_negative_int(amount, "amount")
+        self._pos[nid] = self._pos.get(nid, 0) + amt
+        self._dirty_pos.add(nid)
+
+    def decrement(self, node_id: str, amount: int = 1) -> None:
+        nid = _require_non_empty_str(node_id, "node_id")
+        amt = _require_non_negative_int(amount, "amount")
+        self._neg[nid] = self._neg.get(nid, 0) + amt
+        self._dirty_neg.add(nid)
+
+    @property
+    def value(self) -> int:
+        return sum(self._pos.values()) - sum(self._neg.values())
+
+    def delta(self) -> PNCounter:
+        out = PNCounter()
+        if self._is_dirty():
+            for nid in self._dirty_pos:
+                out._pos[nid] = self._pos[nid]
+            for nid in self._dirty_neg:
+                out._neg[nid] = self._neg[nid]
+            self._dirty_pos.clear()
+            self._dirty_neg.clear()
+        else:
+            out._pos = dict(self._pos)
+            out._neg = dict(self._neg)
+        return out
+
+    def merge(self, other: PNCounter) -> PNCounter:
+        if not isinstance(other, PNCounter):
+            raise ValueError("other must be a PNCounter")
+        for nid, val in other._pos.items():
+            if val > self._pos.get(nid, 0):
+                self._pos[nid] = val
+                self._dirty_pos.add(nid)
+        for nid, val in other._neg.items():
+            if val > self._neg.get(nid, 0):
+                self._neg[nid] = val
+                self._dirty_neg.add(nid)
+        return self
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pos": dict(self._pos),
+            "neg": dict(self._neg),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PNCounter:
+        counter = cls()
+        for nid, val in data.get("pos", {}).items():
+            counter._pos[str(nid)] = _require_non_negative_int(val, "pos")
+        for nid, val in data.get("neg", {}).items():
+            counter._neg[str(nid)] = _require_non_negative_int(val, "neg")
+        return counter
+
+
+class DeltaCRDTState:
+    """Bundled δ-CRDT state with lock-backed atomic persistence."""
+
+    def __init__(
+        self,
+        registers: dict[str, LWWRegister] | None = None,
+        sets: dict[str, ORSet] | None = None,
+        counters: dict[str, PNCounter] | None = None,
+    ) -> None:
+        self.registers: dict[str, LWWRegister] = dict(registers) if registers else {}
+        self.sets: dict[str, ORSet] = dict(sets) if sets else {}
+        self.counters: dict[str, PNCounter] = dict(counters) if counters else {}
+
+    def _has_dirty(self) -> bool:
+        return (
+            any(r._dirty for r in self.registers.values())
+            or any(s._is_dirty() for s in self.sets.values())
+            or any(c._is_dirty() for c in self.counters.values())
+        )
+
+    def delta(self) -> DeltaCRDTState:
+        if self._has_dirty():
+            regs = {k: v.delta() for k, v in self.registers.items() if v._dirty}
+            sets = {k: v.delta() for k, v in self.sets.items() if v._is_dirty()}
+            ctrs = {k: v.delta() for k, v in self.counters.items() if v._is_dirty()}
+            return DeltaCRDTState(registers=regs, sets=sets, counters=ctrs)
+        return DeltaCRDTState(
+            registers={k: v.delta() for k, v in self.registers.items()},
+            sets={k: v.delta() for k, v in self.sets.items()},
+            counters={k: v.delta() for k, v in self.counters.items()},
+        )
+
+    def merge(self, other: DeltaCRDTState) -> DeltaCRDTState:
+        if not isinstance(other, DeltaCRDTState):
+            raise ValueError("other must be a DeltaCRDTState")
+        for key, reg in other.registers.items():
+            if key in self.registers:
+                self.registers[key].merge(reg)
+            else:
+                self.registers[key] = LWWRegister(
+                    value=reg._value,
+                    timestamp=reg.timestamp,
+                    node_id=reg.node_id,
+                    _dirty=True,
+                )
+        for key, orset in other.sets.items():
+            if key in self.sets:
+                self.sets[key].merge(orset)
+            else:
+                new_set = ORSet()
+                new_set.merge(orset)
+                self.sets[key] = new_set
+        for key, ctr in other.counters.items():
+            if key in self.counters:
+                self.counters[key].merge(ctr)
+            else:
+                new_ctr = PNCounter()
+                new_ctr.merge(ctr)
+                self.counters[key] = new_ctr
+        return self
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "version": 1,
+            "registers": {k: v.to_dict() for k, v in self.registers.items()},
+            "sets": {k: v.to_dict() for k, v in self.sets.items()},
+            "counters": {k: v.to_dict() for k, v in self.counters.items()},
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> DeltaCRDTState:
+        regs = {
+            str(k): LWWRegister.from_dict(v)
+            for k, v in data.get("registers", {}).items()
+        }
+        sets = {
+            str(k): ORSet.from_dict(v)
+            for k, v in data.get("sets", {}).items()
+        }
+        ctrs = {
+            str(k): PNCounter.from_dict(v)
+            for k, v in data.get("counters", {}).items()
+        }
+        return cls(registers=regs, sets=sets, counters=ctrs)
+
+    def save(self, path: Path | str, *, timeout_s: float = _DEFAULT_LOCK_TIMEOUT_S) -> None:
+        target = Path(path)
+        with file_lock(target, timeout_s=timeout_s):
+            atomic_write_json(target, self.to_dict())
+
+    @classmethod
+    def load(cls, path: Path | str) -> DeltaCRDTState:
+        return cls.from_dict(_read_json(Path(path)))
+
+    @classmethod
+    def transact(
+        cls,
+        path: Path | str,
+        fn: Callable[[DeltaCRDTState], Any],
+        *,
+        timeout_s: float = _DEFAULT_LOCK_TIMEOUT_S,
+    ) -> Any:
+        target = Path(path)
+        with file_lock(target, timeout_s=timeout_s):
+            if target.exists():
+                state = cls.from_dict(_read_json(target))
+            else:
+                state = cls()
+            result = fn(state)
+            if isinstance(result, DeltaCRDTState) and result is not state:
+                state.merge(result)
+            atomic_write_json(target, state.to_dict())
+            return result if result is not None else state
 
 
 def _tokenize(text: str) -> frozenset[str]:
@@ -249,64 +627,114 @@ class StigmergicBlackboard:
         self._entries: dict[str, BlackboardEntry] = {}
         self._deliveries: dict[tuple[str, str], DeliveryRecord] = {}
 
+    def _merge_disk_into_state(self, data: dict[str, Any]) -> None:
+        for raw_entry in data.get("entries", []):
+            entry = BlackboardEntry.from_dict(raw_entry)
+            if entry.artifact_id not in self._entries:
+                self._entries[entry.artifact_id] = entry
+        for raw_delivery in data.get("deliveries", []):
+            rec = DeliveryRecord.from_dict(raw_delivery)
+            key = (rec.artifact_id, rec.consumer_id)
+            local = self._deliveries.get(key)
+            if local is None:
+                self._deliveries[key] = rec
+            elif local.consumed_at is None and rec.consumed_at is not None:
+                self._deliveries[key] = DeliveryRecord(
+                    artifact_id=local.artifact_id,
+                    consumer_id=local.consumer_id,
+                    delivered_at=min(local.delivered_at, rec.delivered_at),
+                    consumed_at=rec.consumed_at,
+                )
+
+    def _build_payload(self) -> dict[str, Any]:
+        return {
+            "version": 1,
+            "max_injection_chars": self.max_injection_chars,
+            "entries": [entry.to_dict() for entry in self._entries.values()],
+            "deliveries": [rec.to_dict() for rec in self._deliveries.values()],
+        }
+
     def publish(self, entry: BlackboardEntry) -> BlackboardEntry:
         if not isinstance(entry, BlackboardEntry):
             raise ValueError("entry must be a BlackboardEntry")
-        self._entries[entry.artifact_id] = entry
-        if self.path is not None:
-            self.save()
+        if self.path is None:
+            self._entries[entry.artifact_id] = entry
+            return entry
+        with file_lock(self.path, timeout_s=_DEFAULT_LOCK_TIMEOUT_S):
+            if self.path.exists():
+                self._merge_disk_into_state(_read_json(self.path))
+            self._entries[entry.artifact_id] = entry
+            atomic_write_json(self.path, self._build_payload())
         return entry
 
     def deliver(
         self, artifact_id: str, consumer_id: str, now: float | None = None
     ) -> DeliveryRecord:
-        if artifact_id not in self._entries:
-            raise KeyError(f"Unknown artifact_id: {artifact_id!r}")
         _require_non_empty_str(consumer_id, "consumer_id")
         ts = time.time() if now is None else _require_finite_float(now, "now")
         key = (artifact_id, consumer_id)
-        existing = self._deliveries.get(key)
-        if existing is not None:
-            record = DeliveryRecord(
-                artifact_id=artifact_id,
-                consumer_id=consumer_id,
-                delivered_at=existing.delivered_at,
-                consumed_at=existing.consumed_at,
-            )
-        else:
-            record = DeliveryRecord(
-                artifact_id=artifact_id,
-                consumer_id=consumer_id,
-                delivered_at=ts,
-                consumed_at=None,
-            )
-        self._deliveries[key] = record
-        if self.path is not None:
-            self.save()
+
+        def _apply() -> DeliveryRecord:
+            if artifact_id not in self._entries:
+                raise KeyError(f"Unknown artifact_id: {artifact_id!r}")
+            existing = self._deliveries.get(key)
+            if existing is not None:
+                record = DeliveryRecord(
+                    artifact_id=artifact_id,
+                    consumer_id=consumer_id,
+                    delivered_at=existing.delivered_at,
+                    consumed_at=existing.consumed_at,
+                )
+            else:
+                record = DeliveryRecord(
+                    artifact_id=artifact_id,
+                    consumer_id=consumer_id,
+                    delivered_at=ts,
+                    consumed_at=None,
+                )
+            self._deliveries[key] = record
+            return record
+
+        if self.path is None:
+            return _apply()
+        with file_lock(self.path, timeout_s=_DEFAULT_LOCK_TIMEOUT_S):
+            if self.path.exists():
+                self._merge_disk_into_state(_read_json(self.path))
+            record = _apply()
+            atomic_write_json(self.path, self._build_payload())
         return record
 
     def acknowledge_consumed(
         self, artifact_id: str, consumer_id: str, now: float | None = None
     ) -> DeliveryRecord:
-        if artifact_id not in self._entries:
-            raise KeyError(f"Unknown artifact_id: {artifact_id!r}")
         _require_non_empty_str(consumer_id, "consumer_id")
         ts = time.time() if now is None else _require_finite_float(now, "now")
         key = (artifact_id, consumer_id)
-        existing = self._deliveries.get(key)
-        if existing is None:
-            raise ValueError(
-                f"Cannot acknowledge undelivered artifact {artifact_id!r} for consumer {consumer_id!r}"
+
+        def _apply() -> DeliveryRecord:
+            if artifact_id not in self._entries:
+                raise KeyError(f"Unknown artifact_id: {artifact_id!r}")
+            existing = self._deliveries.get(key)
+            if existing is None:
+                raise ValueError(
+                    f"Cannot acknowledge undelivered artifact {artifact_id!r} for consumer {consumer_id!r}"
+                )
+            record = DeliveryRecord(
+                artifact_id=artifact_id,
+                consumer_id=consumer_id,
+                delivered_at=existing.delivered_at,
+                consumed_at=ts,
             )
-        record = DeliveryRecord(
-            artifact_id=artifact_id,
-            consumer_id=consumer_id,
-            delivered_at=existing.delivered_at,
-            consumed_at=ts,
-        )
-        self._deliveries[key] = record
-        if self.path is not None:
-            self.save()
+            self._deliveries[key] = record
+            return record
+
+        if self.path is None:
+            return _apply()
+        with file_lock(self.path, timeout_s=_DEFAULT_LOCK_TIMEOUT_S):
+            if self.path.exists():
+                self._merge_disk_into_state(_read_json(self.path))
+            record = _apply()
+            atomic_write_json(self.path, self._build_payload())
         return record
 
     def pending_for_consumer(
@@ -417,13 +845,10 @@ class StigmergicBlackboard:
     def save(self) -> None:
         if self.path is None:
             raise ValueError("Cannot save StigmergicBlackboard without a configured path")
-        payload = {
-            "version": 1,
-            "max_injection_chars": self.max_injection_chars,
-            "entries": [entry.to_dict() for entry in self._entries.values()],
-            "deliveries": [rec.to_dict() for rec in self._deliveries.values()],
-        }
-        _atomic_write_json(self.path, payload)
+        with file_lock(self.path, timeout_s=_DEFAULT_LOCK_TIMEOUT_S):
+            if self.path.exists():
+                self._merge_disk_into_state(_read_json(self.path))
+            atomic_write_json(self.path, self._build_payload())
 
     @classmethod
     def load(
@@ -537,40 +962,110 @@ class CausalGraveyard:
         self.path: Path | None = Path(path) if path is not None else None
         self._scars: dict[str, CausalScar] = {}
 
+    @staticmethod
+    def _has_cycle_with_candidate(
+        scars: dict[str, CausalScar], candidate: CausalScar
+    ) -> bool:
+        """Iterative 3-color DFS over both ``parent_scar_id`` and ``caused_by`` edges.
+
+        Accepts valid diamond DAGs while rejecting self-, 2-, and multi-hop cycles
+        without mutating ``scars``.
+        """
+
+        def _neighbors(node_id: str) -> list[str]:
+            node = candidate if node_id == candidate.scar_id else scars.get(node_id)
+            if node is None:
+                return []
+            out: list[str] = []
+            if node.parent_scar_id is not None:
+                out.append(node.parent_scar_id)
+            out.extend(node.caused_by)
+            return out
+
+        # 0 = unvisited (absent), 1 = visiting (on active stack), 2 = visited (done)
+        color: dict[str, int] = {}
+        stack: list[tuple[str, bool]] = [(candidate.scar_id, False)]
+        while stack:
+            node_id, exiting = stack.pop()
+            if exiting:
+                color[node_id] = 2
+                continue
+            state = color.get(node_id, 0)
+            if state == 2:
+                continue
+            if state == 1:
+                return True
+            color[node_id] = 1
+            stack.append((node_id, True))
+            for nbr in _neighbors(node_id):
+                nbr_state = color.get(nbr, 0)
+                if nbr_state == 1:
+                    return True
+                if nbr_state == 0:
+                    stack.append((nbr, False))
+        return False
+
+    def _merge_disk_into_state(self, data: dict[str, Any]) -> None:
+        for raw_scar in data.get("scars", []):
+            scar = CausalScar.from_dict(raw_scar)
+            if scar.scar_id not in self._scars:
+                self._scars[scar.scar_id] = scar
+
+    def _build_payload(self) -> dict[str, Any]:
+        return {
+            "version": 1,
+            "quarantine_threshold": self.quarantine_threshold,
+            "scars": [scar.to_dict() for scar in self._scars.values()],
+        }
+
     def record_scar(self, scar: CausalScar) -> CausalScar:
         if not isinstance(scar, CausalScar):
             raise ValueError("scar must be a CausalScar")
-        if scar.parent_scar_id == scar.scar_id:
-            raise ValueError(f"Self-cycle detected for scar_id={scar.scar_id!r}")
-        if scar.parent_scar_id is not None:
-            visited: set[str] = {scar.scar_id}
-            cur_id: str | None = scar.parent_scar_id
-            while cur_id is not None:
-                if cur_id in visited:
-                    raise ValueError(
-                        f"Causal cycle detected involving scar_id={scar.scar_id!r}"
-                    )
-                visited.add(cur_id)
-                parent = self._scars.get(cur_id)
-                cur_id = parent.parent_scar_id if parent is not None else None
-        self._scars[scar.scar_id] = scar
-        if self.path is not None:
-            self.save()
+        if self.path is None:
+            if self._has_cycle_with_candidate(self._scars, scar):
+                raise ValueError(
+                    f"Causal cycle detected involving scar_id={scar.scar_id!r}"
+                )
+            self._scars[scar.scar_id] = scar
+            return scar
+        with file_lock(self.path, timeout_s=_DEFAULT_LOCK_TIMEOUT_S):
+            merged = dict(self._scars)
+            if self.path.exists():
+                for raw_scar in _read_json(self.path).get("scars", []):
+                    disk_scar = CausalScar.from_dict(raw_scar)
+                    if disk_scar.scar_id not in merged:
+                        merged[disk_scar.scar_id] = disk_scar
+            if self._has_cycle_with_candidate(merged, scar):
+                raise ValueError(
+                    f"Causal cycle detected involving scar_id={scar.scar_id!r}"
+                )
+            merged[scar.scar_id] = scar
+            self._scars = merged
+            atomic_write_json(self.path, self._build_payload())
         return scar
 
     def invalidate_scar(self, scar_id: str, invalid_at: float) -> CausalScar:
-        scar = self._scars.get(scar_id)
-        if scar is None:
-            raise KeyError(f"Unknown scar_id: {scar_id!r}")
         inv_ts = _require_finite_float(invalid_at, "invalid_at")
-        if inv_ts < scar.valid_at:
-            raise ValueError(
-                f"invalid_at ({inv_ts}) must be >= valid_at ({scar.valid_at})"
-            )
-        scar.invalid_at = inv_ts
-        scar.status = "invalidated"
-        if self.path is not None:
-            self.save()
+
+        def _apply() -> CausalScar:
+            scar = self._scars.get(scar_id)
+            if scar is None:
+                raise KeyError(f"Unknown scar_id: {scar_id!r}")
+            if inv_ts < scar.valid_at:
+                raise ValueError(
+                    f"invalid_at ({inv_ts}) must be >= valid_at ({scar.valid_at})"
+                )
+            scar.invalid_at = inv_ts
+            scar.status = "invalidated"
+            return scar
+
+        if self.path is None:
+            return _apply()
+        with file_lock(self.path, timeout_s=_DEFAULT_LOCK_TIMEOUT_S):
+            if self.path.exists():
+                self._merge_disk_into_state(_read_json(self.path))
+            scar = _apply()
+            atomic_write_json(self.path, self._build_payload())
         return scar
 
     def is_valid_at(self, scar: CausalScar, at_time: float) -> bool:
@@ -585,9 +1080,6 @@ class CausalGraveyard:
         lr_fp: float = 2.5,
         lr_tp: float = 0.5,
     ) -> CausalScar:
-        scar = self._scars.get(scar_id)
-        if scar is None:
-            raise KeyError(f"Unknown scar_id: {scar_id!r}")
         fp_mult = _require_finite_float(lr_fp, "lr_fp")
         tp_mult = _require_finite_float(lr_tp, "lr_tp")
         if fp_mult <= 0.0:
@@ -597,18 +1089,27 @@ class CausalGraveyard:
         if not isinstance(false_positive, bool):
             raise ValueError("false_positive must be a bool")
 
-        if false_positive:
-            scar.e_value *= fp_mult
-            scar.false_alarm_count += 1
-        else:
-            scar.e_value *= tp_mult
-            scar.true_prevent_count += 1
+        def _apply() -> CausalScar:
+            scar = self._scars.get(scar_id)
+            if scar is None:
+                raise KeyError(f"Unknown scar_id: {scar_id!r}")
+            if false_positive:
+                scar.e_value *= fp_mult
+                scar.false_alarm_count += 1
+            else:
+                scar.e_value *= tp_mult
+                scar.true_prevent_count += 1
+            if scar.e_value >= self.quarantine_threshold and scar.status == "active":
+                scar.status = "quarantined"
+            return scar
 
-        if scar.e_value >= self.quarantine_threshold and scar.status == "active":
-            scar.status = "quarantined"
-
-        if self.path is not None:
-            self.save()
+        if self.path is None:
+            return _apply()
+        with file_lock(self.path, timeout_s=_DEFAULT_LOCK_TIMEOUT_S):
+            if self.path.exists():
+                self._merge_disk_into_state(_read_json(self.path))
+            scar = _apply()
+            atomic_write_json(self.path, self._build_payload())
         return scar
 
     def query_active(
@@ -680,12 +1181,10 @@ class CausalGraveyard:
     def save(self) -> None:
         if self.path is None:
             raise ValueError("Cannot save CausalGraveyard without a configured path")
-        payload = {
-            "version": 1,
-            "quarantine_threshold": self.quarantine_threshold,
-            "scars": [scar.to_dict() for scar in self._scars.values()],
-        }
-        _atomic_write_json(self.path, payload)
+        with file_lock(self.path, timeout_s=_DEFAULT_LOCK_TIMEOUT_S):
+            if self.path.exists():
+                self._merge_disk_into_state(_read_json(self.path))
+            atomic_write_json(self.path, self._build_payload())
 
     @classmethod
     def load(cls, path: Path | str) -> CausalGraveyard:
@@ -1098,6 +1597,61 @@ class PeerReputationLedger:
         self._fingerprint_counts: dict[tuple[str, str, str], int] = {}
         self._civic_events: dict[str, CivicReputationEvent] = {}
 
+    def _merge_disk_into_state(self, data: dict[str, Any]) -> None:
+        for raw_rec in data.get("records", []):
+            rec = PeerAuditRecord.from_dict(raw_rec)
+            if rec.audit_id not in self._records:
+                self._records[rec.audit_id] = rec
+        for reviewer_id, rep in data.get("reputations", {}).items():
+            if reviewer_id not in self._reputations:
+                self._reputations[reviewer_id] = float(rep)
+        for reviewer_id, scores in data.get("brier_history", {}).items():
+            if reviewer_id not in self._brier_history:
+                self._brier_history[reviewer_id] = [float(s) for s in scores]
+        for item in data.get("reviewer_pr_counts", []):
+            key = (item["reviewer_id"], item["pr_id"])
+            disk_count = int(item["count"])
+            if disk_count > self._reviewer_pr_counts.get(key, 0):
+                self._reviewer_pr_counts[key] = disk_count
+        for item in data.get("fingerprint_counts", []):
+            fp_key = (item["pr_id"], item["failing_test"], item["output_sha256"])
+            disk_count = int(item["count"])
+            if disk_count > self._fingerprint_counts.get(fp_key, 0):
+                self._fingerprint_counts[fp_key] = disk_count
+        for raw_ev in data.get("civic_events", []):
+            ev = CivicReputationEvent.from_dict(raw_ev)
+            if ev.event_id not in self._civic_events:
+                self._civic_events[ev.event_id] = ev
+
+    def _build_payload(self) -> dict[str, Any]:
+        return {
+            "version": 1,
+            "initial_reputation": self.initial_reputation,
+            "min_reputation": self.min_reputation,
+            "max_reputation": self.max_reputation,
+            "max_audits_per_pr": self.max_audits_per_pr,
+            "base_bounty": self.base_bounty,
+            "slot_decay": self.slot_decay,
+            "bounty_floor": self.bounty_floor,
+            "records": [rec.to_dict() for rec in self._records.values()],
+            "reputations": dict(self._reputations),
+            "brier_history": {k: list(v) for k, v in self._brier_history.items()},
+            "reviewer_pr_counts": [
+                {"reviewer_id": k[0], "pr_id": k[1], "count": v}
+                for k, v in self._reviewer_pr_counts.items()
+            ],
+            "fingerprint_counts": [
+                {
+                    "pr_id": k[0],
+                    "failing_test": k[1],
+                    "output_sha256": k[2],
+                    "count": v,
+                }
+                for k, v in self._fingerprint_counts.items()
+            ],
+            "civic_events": [ev.to_dict() for ev in self._civic_events.values()],
+        }
+
     def submit_audit(
         self,
         *,
@@ -1116,92 +1670,106 @@ class PeerReputationLedger:
             raise ValueError(f"predicted_defect_prob must be in [0.0, 1.0], got {prob}")
         if not isinstance(claimed_defect, bool):
             raise ValueError("claimed_defect must be a bool")
-        if audit_id in self._records:
-            raise ValueError(f"Duplicate audit_id: {audit_id!r}")
 
-        rp_key = (reviewer_id, pr_id)
-        current_audits = self._reviewer_pr_counts.get(rp_key, 0)
-        if current_audits >= self.max_audits_per_pr:
-            raise ValueError(
-                f"Reviewer {reviewer_id!r} exceeded max_audits_per_pr={self.max_audits_per_pr} "
-                f"for pr_id={pr_id!r}"
+        def _apply() -> PeerAuditRecord:
+            if audit_id in self._records:
+                raise ValueError(f"Duplicate audit_id: {audit_id!r}")
+            rp_key = (reviewer_id, pr_id)
+            current_audits = self._reviewer_pr_counts.get(rp_key, 0)
+            if current_audits >= self.max_audits_per_pr:
+                raise ValueError(
+                    f"Reviewer {reviewer_id!r} exceeded max_audits_per_pr={self.max_audits_per_pr} "
+                    f"for pr_id={pr_id!r}"
+                )
+            bounty = 0.0
+            if claimed_defect and receipt is not None and receipt.is_valid_counterexample():
+                fp_key = (pr_id, receipt.failing_test.strip(), receipt.output_sha256)
+                prior_claims = self._fingerprint_counts.get(fp_key, 0)
+                bounty = max(self.bounty_floor, self.base_bounty * (self.slot_decay ** prior_claims))
+                self._fingerprint_counts[fp_key] = prior_claims + 1
+
+            record = PeerAuditRecord(
+                audit_id=audit_id,
+                reviewer_id=reviewer_id,
+                pr_id=pr_id,
+                predicted_defect_prob=prob,
+                claimed_defect=claimed_defect,
+                actual_defect=None,
+                receipt=receipt,
+                bounty_awarded=bounty,
+                brier_score=None,
             )
+            self._records[audit_id] = record
+            self._reviewer_pr_counts[rp_key] = current_audits + 1
+            return record
 
-        bounty = 0.0
-        if claimed_defect and receipt is not None and receipt.is_valid_counterexample():
-            fp_key = (pr_id, receipt.failing_test.strip(), receipt.output_sha256)
-            prior_claims = self._fingerprint_counts.get(fp_key, 0)
-            bounty = max(self.bounty_floor, self.base_bounty * (self.slot_decay ** prior_claims))
-            self._fingerprint_counts[fp_key] = prior_claims + 1
-
-        record = PeerAuditRecord(
-            audit_id=audit_id,
-            reviewer_id=reviewer_id,
-            pr_id=pr_id,
-            predicted_defect_prob=prob,
-            claimed_defect=claimed_defect,
-            actual_defect=None,
-            receipt=receipt,
-            bounty_awarded=bounty,
-            brier_score=None,
-        )
-        self._records[audit_id] = record
-        self._reviewer_pr_counts[rp_key] = current_audits + 1
-
-        if self.path is not None:
-            self.save()
+        if self.path is None:
+            return _apply()
+        with file_lock(self.path, timeout_s=_DEFAULT_LOCK_TIMEOUT_S):
+            if self.path.exists():
+                self._merge_disk_into_state(_read_json(self.path))
+            record = _apply()
+            atomic_write_json(self.path, self._build_payload())
         return record
 
     def resolve_outcome(self, audit_id: str, *, actual_defect: bool) -> PeerAuditRecord:
-        rec = self._records.get(audit_id)
-        if rec is None:
-            raise KeyError(f"Unknown audit_id: {audit_id!r}")
-        if rec.actual_defect is not None:
-            raise ValueError(f"Audit {audit_id!r} is already resolved")
         if not isinstance(actual_defect, bool):
             raise ValueError("actual_defect must be a bool")
 
-        y = 1.0 if actual_defect else 0.0
-        brier = (rec.predicted_defect_prob - y) ** 2
-        rep = self.reputation(rec.reviewer_id)
-        bounty = rec.bounty_awarded
+        def _apply() -> PeerAuditRecord:
+            rec = self._records.get(audit_id)
+            if rec is None:
+                raise KeyError(f"Unknown audit_id: {audit_id!r}")
+            if rec.actual_defect is not None:
+                raise ValueError(f"Audit {audit_id!r} is already resolved")
 
-        if not rec.claimed_defect and actual_defect:
-            # Rubber-stamper slash (missed P0)
-            rep *= 0.55
-        elif rec.claimed_defect and not actual_defect:
-            # Nitpicker slash (false positive)
-            rep *= 0.65
-            bounty = 0.0
-        elif rec.claimed_defect and actual_defect:
-            # True counterexample
-            if rec.receipt is not None and rec.receipt.is_valid_counterexample():
-                rep += 0.25 * (1.0 - brier)
+            y = 1.0 if actual_defect else 0.0
+            brier = (rec.predicted_defect_prob - y) ** 2
+            rep = self.reputation(rec.reviewer_id)
+            bounty = rec.bounty_awarded
+
+            if not rec.claimed_defect and actual_defect:
+                # Rubber-stamper slash (missed P0)
+                rep *= 0.55
+            elif rec.claimed_defect and not actual_defect:
+                # Nitpicker slash (false positive)
+                rep *= 0.65
+                bounty = 0.0
+            elif rec.claimed_defect and actual_defect:
+                # True counterexample
+                if rec.receipt is not None and rec.receipt.is_valid_counterexample():
+                    rep += 0.25 * (1.0 - brier)
+                else:
+                    rep += 0.08 * (1.0 - brier)
             else:
-                rep += 0.08 * (1.0 - brier)
-        else:
-            # True clean pass
-            rep += 0.12 * (1.0 - brier)
+                # True clean pass
+                rep += 0.12 * (1.0 - brier)
 
-        rep = max(self.min_reputation, min(self.max_reputation, rep))
-        self._reputations[rec.reviewer_id] = rep
-        self._brier_history.setdefault(rec.reviewer_id, []).append(brier)
+            rep = max(self.min_reputation, min(self.max_reputation, rep))
+            self._reputations[rec.reviewer_id] = rep
+            self._brier_history.setdefault(rec.reviewer_id, []).append(brier)
 
-        updated = PeerAuditRecord(
-            audit_id=rec.audit_id,
-            reviewer_id=rec.reviewer_id,
-            pr_id=rec.pr_id,
-            predicted_defect_prob=rec.predicted_defect_prob,
-            claimed_defect=rec.claimed_defect,
-            actual_defect=actual_defect,
-            receipt=rec.receipt,
-            bounty_awarded=bounty,
-            brier_score=brier,
-        )
-        self._records[audit_id] = updated
+            updated = PeerAuditRecord(
+                audit_id=rec.audit_id,
+                reviewer_id=rec.reviewer_id,
+                pr_id=rec.pr_id,
+                predicted_defect_prob=rec.predicted_defect_prob,
+                claimed_defect=rec.claimed_defect,
+                actual_defect=actual_defect,
+                receipt=rec.receipt,
+                bounty_awarded=bounty,
+                brier_score=brier,
+            )
+            self._records[audit_id] = updated
+            return updated
 
-        if self.path is not None:
-            self.save()
+        if self.path is None:
+            return _apply()
+        with file_lock(self.path, timeout_s=_DEFAULT_LOCK_TIMEOUT_S):
+            if self.path.exists():
+                self._merge_disk_into_state(_read_json(self.path))
+            updated = _apply()
+            atomic_write_json(self.path, self._build_payload())
         return updated
 
     def reputation(self, reviewer_id: str) -> float:
@@ -1231,28 +1799,36 @@ class PeerReputationLedger:
         evidence_ref: str = "",
         metadata: dict[str, Any] | None = None,
     ) -> CivicReputationEvent:
-        existing = self._civic_events.get(event_id)
-        if existing is not None:
-            return existing
-        event = CivicReputationEvent(
-            event_id=event_id,
-            actor_id=actor_id,
-            event_type=event_type,
-            delta=delta,
-            timestamp=timestamp,
-            pr_id=pr_id,
-            issue_number=issue_number,
-            evidence_ref=evidence_ref,
-            metadata=dict(metadata) if metadata is not None else {},
-        )
-        new_rep = max(
-            self.min_reputation,
-            min(self.max_reputation, self.reputation(actor_id) + event.delta),
-        )
-        self._reputations[actor_id] = new_rep
-        self._civic_events[event_id] = event
-        if self.path is not None:
-            self.save()
+        def _apply() -> CivicReputationEvent:
+            existing = self._civic_events.get(event_id)
+            if existing is not None:
+                return existing
+            event = CivicReputationEvent(
+                event_id=event_id,
+                actor_id=actor_id,
+                event_type=event_type,
+                delta=delta,
+                timestamp=timestamp,
+                pr_id=pr_id,
+                issue_number=issue_number,
+                evidence_ref=evidence_ref,
+                metadata=dict(metadata) if metadata is not None else {},
+            )
+            new_rep = max(
+                self.min_reputation,
+                min(self.max_reputation, self.reputation(actor_id) + event.delta),
+            )
+            self._reputations[actor_id] = new_rep
+            self._civic_events[event_id] = event
+            return event
+
+        if self.path is None:
+            return _apply()
+        with file_lock(self.path, timeout_s=_DEFAULT_LOCK_TIMEOUT_S):
+            if self.path.exists():
+                self._merge_disk_into_state(_read_json(self.path))
+            event = _apply()
+            atomic_write_json(self.path, self._build_payload())
         return event
 
     def civic_events(self, actor_id: str | None = None) -> list[CivicReputationEvent]:
@@ -1263,34 +1839,10 @@ class PeerReputationLedger:
     def save(self) -> None:
         if self.path is None:
             raise ValueError("Cannot save PeerReputationLedger without a configured path")
-        payload = {
-            "version": 1,
-            "initial_reputation": self.initial_reputation,
-            "min_reputation": self.min_reputation,
-            "max_reputation": self.max_reputation,
-            "max_audits_per_pr": self.max_audits_per_pr,
-            "base_bounty": self.base_bounty,
-            "slot_decay": self.slot_decay,
-            "bounty_floor": self.bounty_floor,
-            "records": [rec.to_dict() for rec in self._records.values()],
-            "reputations": dict(self._reputations),
-            "brier_history": {k: list(v) for k, v in self._brier_history.items()},
-            "reviewer_pr_counts": [
-                {"reviewer_id": k[0], "pr_id": k[1], "count": v}
-                for k, v in self._reviewer_pr_counts.items()
-            ],
-            "fingerprint_counts": [
-                {
-                    "pr_id": k[0],
-                    "failing_test": k[1],
-                    "output_sha256": k[2],
-                    "count": v,
-                }
-                for k, v in self._fingerprint_counts.items()
-            ],
-            "civic_events": [ev.to_dict() for ev in self._civic_events.values()],
-        }
-        _atomic_write_json(self.path, payload)
+        with file_lock(self.path, timeout_s=_DEFAULT_LOCK_TIMEOUT_S):
+            if self.path.exists():
+                self._merge_disk_into_state(_read_json(self.path))
+            atomic_write_json(self.path, self._build_payload())
 
     @classmethod
     def load(cls, path: Path | str) -> PeerReputationLedger:

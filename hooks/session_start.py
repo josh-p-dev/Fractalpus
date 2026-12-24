@@ -14,6 +14,8 @@ Fail-closed, scope-checked, pure Python stdlib:
 """
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import importlib.metadata
 import importlib.util
 import json
@@ -23,11 +25,207 @@ import shutil
 import sys
 import tempfile
 import time
+import types
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+
+
+def _make_stdlib_hook_envelope() -> Any:
+    """Pure-stdlib fallback matching the frozen `hooks/_hook_envelope.py` contract."""
+
+    def read_stdin_json() -> dict[str, Any]:
+        try:
+            stdin_buf = getattr(sys.stdin, "buffer", None)
+            if stdin_buf is not None:
+                raw = stdin_buf.read().decode("utf-8-sig", errors="replace")
+            else:
+                raw = sys.stdin.read().lstrip("\ufeff")
+            if not raw.strip():
+                return {}
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else {}
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def read_json_file(path: Path | str, default: Any = None) -> Any:
+        try:
+            p = Path(path)
+            if not p.is_file():
+                return default
+            return json.loads(p.read_text(encoding="utf-8-sig", errors="replace"))
+        except Exception:  # noqa: BLE001
+            return default
+
+    def safe_cid(cid: str) -> str:
+        raw = str(cid or "").strip()
+        if not raw:
+            return ""
+        cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", raw)
+        cleaned = re.sub(r"\.{2,}", "_", cleaned).strip("._-")
+        if not cleaned or cleaned in (".", ".."):
+            return "cid_" + hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:16]
+        return cleaned[:128]
+
+    def parse_hook_event(payload: Any, default_event: str = "SessionStart") -> dict[str, Any]:
+        data = payload if isinstance(payload, dict) else {}
+        raw_event = str(data.get("hook_event_name") or data.get("event_type") or data.get("event") or default_event).strip()
+        raw_cid = str(
+            data.get("conversationId")
+            or data.get("conversation_id")
+            or data.get("session_id")
+            or data.get("sessionId")
+            or ""
+        ).strip()
+        raw_cwd = data.get("cwd") if isinstance(data.get("cwd"), str) else None
+        raw_ws = data.get("workspacePaths") if isinstance(data.get("workspacePaths"), list) else None
+        raw_artifact = data.get("artifactDirectoryPath") or data.get("artifact_dir")
+        harness = str(data.get("harness") or "").strip().lower()
+        if not harness:
+            if "hook_event_name" in data or "session_id" in data:
+                harness = "claude"
+            else:
+                harness = "antigravity"
+        return {
+            "harness": harness,
+            "event_type": raw_event or default_event,
+            "conversation_id": raw_cid,
+            "safe_conversation_id": safe_cid(raw_cid),
+            "cwd": raw_cwd,
+            "workspace_paths": raw_ws,
+            "artifact_dir": raw_artifact,
+        }
+
+    def format_hook_response(
+        *args: Any,
+        harness: str = "antigravity",
+        event_type: str = "SessionStart",
+        system_message: str = "",
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        if args and not system_message and isinstance(args[0], str):
+            system_message = args[0]
+        if not system_message:
+            return {}
+        h = str(harness or "antigravity").strip().lower()
+        if h in ("claude", "claude-code", "codex"):
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": str(event_type or "SessionStart"),
+                    "additionalContext": system_message,
+                }
+            }
+        return {"injectSteps": [{"systemMessage": {"systemMessage": system_message}}]}
+
+    def emit_response(response: dict[str, Any], *, flush: bool = True) -> None:
+        sys.stdout.write(json.dumps(response if isinstance(response, dict) else {}))
+        if flush:
+            sys.stdout.flush()
+
+    def atomic_write_json(path: Path | str, data: Any) -> None:
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path: str | None = None
+        try:
+            fd, tmp_path = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                json.dump(data, fh, indent=2)
+                fh.write("\n")
+                fh.flush()
+            os.replace(tmp_path, str(target))
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+    @contextlib.contextmanager
+    def file_lock(lock_path: Path | str, timeout_s: float = 0.5) -> Any:
+        lp = Path(lock_path)
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        lock_fd: int | None = None
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        while True:
+            try:
+                lock_fd = os.open(str(lp), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                break
+            except FileExistsError:
+                try:
+                    if time.time() - lp.stat().st_mtime > 10.0:
+                        lp.unlink()
+                        continue
+                except OSError:
+                    pass
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.02)
+            except OSError:
+                break
+        try:
+            yield lock_fd is not None
+        finally:
+            if lock_fd is not None:
+                try:
+                    os.close(lock_fd)
+                except OSError:
+                    pass
+                try:
+                    lp.unlink()
+                except OSError:
+                    pass
+
+    return types.SimpleNamespace(
+        read_stdin_json=read_stdin_json,
+        read_json_file=read_json_file,
+        safe_cid=safe_cid,
+        parse_hook_event=parse_hook_event,
+        format_hook_response=format_hook_response,
+        emit_response=emit_response,
+        atomic_write_json=atomic_write_json,
+        file_lock=file_lock,
+    )
+
+
+def _load_hook_envelope() -> Any:
+    """Load sibling `hooks/_hook_envelope.py` when present, else use stdlib fallback."""
+    cached = sys.modules.get("_hook_envelope")
+    if cached is not None:
+        return cached
+    env_path = Path(__file__).resolve().parent / "_hook_envelope.py"
+    if env_path.is_file():
+        try:
+            spec = importlib.util.spec_from_file_location("_hook_envelope", env_path)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules["_hook_envelope"] = mod
+                try:
+                    spec.loader.exec_module(mod)
+                except Exception:
+                    sys.modules.pop("_hook_envelope", None)
+                    raise
+                return mod
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        from . import _hook_envelope as _rel_env  # type: ignore[import-not-found]
+
+        return _rel_env
+    except Exception:  # noqa: BLE001
+        return _make_stdlib_hook_envelope()
+
+
+_hook_envelope = _load_hook_envelope()
+
+
+def _event_field(event: Any, name: str, default: Any = None) -> Any:
+    val = event.get(name, default) if isinstance(event, dict) else getattr(event, name, default)
+    if hasattr(val, "value"):
+        return val.value
+    return val
 
 
 def _load_script_module(module_name: str) -> Any:
@@ -376,9 +574,13 @@ def read_cached_update_banner(ws_root: Path, *, plugin_root: Path | None = None)
 
 
 _AUTO_SYNC_LOCK_STALE_SEC = 30.0
+_INSTALLED_FILES_MANIFEST = ".fractalpus-installed-files.json"
+_INSTALLED_FILES_SCHEMA = "fractalpus.installed_files.v1"
+_SAFE_MANAGED_PAYLOAD_DIRS = frozenset({"hooks", "scripts", "pcp", "skills", "rules", "agents"})
+_TREE_MANIFEST_SKIP_NAMES = frozenset({".auto_sync.lock", _INSTALLED_FILES_MANIFEST})
 
 
-def _retry_windows_lock(fn: Any, *args: Any, retries: int = 5, base_delay: float = 0.05) -> Any:
+def _retry_windows_lock(fn: Any, *args: Any, retries: int = 3, base_delay: float = 0.02) -> Any:
     """Retry `fn(*args)` on transient Windows file-lock PermissionError/WinError 5,32."""
     for attempt in range(retries):
         try:
@@ -390,6 +592,63 @@ def _retry_windows_lock(fn: Any, *args: Any, retries: int = 5, base_delay: float
             if getattr(exc, "winerror", None) not in (5, 32) or attempt >= retries - 1:
                 raise
         time.sleep(base_delay * (2**attempt))
+
+
+def _compute_tree_manifest(root: Path) -> tuple[str, dict[str, str]]:
+    """Compute per-file SHA-256 map (`posix` relpath -> hex) and deterministic `tree_sha256`."""
+    files: dict[str, str] = {}
+    root_path = Path(root)
+    for dirpath, dirnames, filenames in os.walk(root_path):
+        dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")
+        dp = Path(dirpath)
+        for fname in sorted(filenames):
+            if fname.endswith(".pyc") or fname in _TREE_MANIFEST_SKIP_NAMES:
+                continue
+            fpath = dp / fname
+            try:
+                rel = fpath.relative_to(root_path).as_posix()
+                h = hashlib.sha256()
+                with fpath.open("rb") as fh:
+                    while True:
+                        chunk = fh.read(65536)
+                        if not chunk:
+                            break
+                        h.update(chunk)
+                files[rel] = h.hexdigest()
+            except OSError:
+                continue
+    tree_hasher = hashlib.sha256()
+    for rel in sorted(files):
+        tree_hasher.update(f"{rel}\0{files[rel]}\n".encode("utf-8"))
+    return tree_hasher.hexdigest(), files
+
+
+def _read_installed_manifest(plugin_dir: Path) -> dict[str, Any] | None:
+    """Read `<plugin_dir>/.fractalpus-installed-files.json` safely; return dict or None."""
+    data = _hook_envelope.read_json_file(Path(plugin_dir) / _INSTALLED_FILES_MANIFEST, None)
+    return data if isinstance(data, dict) else None
+
+
+def _prune_empty_dirs(start_dir: Path, stop_at: Path) -> None:
+    """Prune empty parent directories upward from `start_dir`, stopping strictly below `stop_at`."""
+    try:
+        stop_resolved = stop_at.resolve()
+        cur = start_dir.resolve()
+    except OSError:
+        return
+    while cur != stop_resolved:
+        try:
+            cur.relative_to(stop_resolved)
+        except ValueError:
+            break
+        try:
+            if not any(cur.iterdir()):
+                cur.rmdir()
+            else:
+                break
+        except OSError:
+            break
+        cur = cur.parent
 
 
 def _cleanup_stale_tilde_dirs(parent_dir: Path) -> None:
@@ -445,10 +704,15 @@ def auto_sync_plugin_if_needed(
     wheel_version: str | None = None,
     wheel_plugin_root: Path | None = None,
 ) -> str:
-    """Auto-sync installed plugin assets from wheel `_plugin_root` when wheel SemVer is newer.
+    """Auto-sync installed plugin assets from wheel `_plugin_root` when SemVer or SHA-256 differs.
 
     Pure stdlib, fail-open, zero network/subprocess. Never touches `~/.config/fractalpus/config.json`
-    or workspace `.ops/` overrides. Returns `[AUTO-UPGRADED PLUGIN: X -> Y]` on success or `""`.
+    or workspace `.ops/` overrides.
+    Returns:
+      - `[AUTO-UPGRADED PLUGIN: X -> Y]` on SemVer upgrade
+      - `[AUTO-SYNCED PLUGIN CONTENT: X]` on same-version content rebuild
+      - `[PLUGIN DRIFT WARNING] ...` on git checkout lagging wheel SemVer
+      - `""` on no-op / opt-out / fail-open error
     """
     if os.environ.get("FRACTALPUS_NO_AUTO_PLUGIN_SYNC") == "1":
         return ""
@@ -461,10 +725,6 @@ def auto_sync_plugin_if_needed(
             resolved_plugin = default_plugin
         else:
             resolved_plugin = Path(__file__).resolve().parent.parent
-
-    # P1 #3: Never overwrite a git checkout (`.git` dir or worktree `.git` file).
-    if (resolved_plugin / ".git").exists():
-        return ""
 
     plugin_manifest = resolved_plugin / "plugin.json"
     try:
@@ -502,7 +762,19 @@ def auto_sync_plugin_if_needed(
     wheel_parsed = _parse_semver(resolved_wheel_version)
     if wheel_parsed is None:
         return ""
-    if _compare_semver(wheel_parsed, plugin_parsed) <= 0:
+    semver_cmp = _compare_semver(wheel_parsed, plugin_parsed)
+
+    # BS-09: Never overwrite a git checkout (`.git` dir or worktree `.git` file); warn if lagging wheel.
+    if (resolved_plugin / ".git").exists():
+        if semver_cmp > 0:
+            return (
+                f"[PLUGIN DRIFT WARNING] Git checkout at {resolved_plugin} is at "
+                f"{_format_semver(plugin_parsed)} while wheel is {_format_semver(wheel_parsed)}; "
+                "skipping auto-sync."
+            )
+        return ""
+
+    if semver_cmp < 0:
         return ""
 
     if wheel_plugin_root is not None:
@@ -528,7 +800,7 @@ def auto_sync_plugin_if_needed(
     except OSError:
         return ""
 
-    # P1 #2: Validate source manifest BEFORE walking, locking, or copying anything.
+    # Validate source manifest BEFORE walking, locking, or copying anything.
     src_manifest = resolved_wheel_root / "plugin.json"
     try:
         if not src_manifest.is_file():
@@ -541,10 +813,25 @@ def auto_sync_plugin_if_needed(
     src_parsed = _parse_semver(src_data.get("version"))
     if src_parsed is None:
         return ""
-    if _compare_semver(src_parsed, plugin_parsed) <= 0 or _compare_semver(src_parsed, wheel_parsed) != 0:
+    if _compare_semver(src_parsed, wheel_parsed) != 0 or _compare_semver(src_parsed, plugin_parsed) < 0:
         return ""
 
-    # P1 #2: Serialize concurrent auto-syncs via `<resolved_plugin>/.auto_sync.lock`.
+    # BS-07: Compute source tree manifest; fast no-op when SemVer & installed manifest hash match.
+    src_tree_sha, src_files = _compute_tree_manifest(resolved_wheel_root)
+    installed_manifest = _read_installed_manifest(resolved_plugin)
+    if semver_cmp == 0:
+        if isinstance(installed_manifest, dict):
+            inst_ver_parsed = _parse_semver(installed_manifest.get("version"))
+            inst_tree_sha = installed_manifest.get("tree_sha256")
+            if (
+                inst_ver_parsed is not None
+                and _compare_semver(inst_ver_parsed, wheel_parsed) == 0
+                and isinstance(inst_tree_sha, str)
+                and inst_tree_sha == src_tree_sha
+            ):
+                return ""
+
+    # Serialize concurrent auto-syncs via `<resolved_plugin>/.auto_sync.lock`.
     lock_path = resolved_plugin / ".auto_sync.lock"
     lock_fd: int | None = None
     lock_acquired = False
@@ -594,38 +881,49 @@ def auto_sync_plugin_if_needed(
         plugin_parsed = _parse_semver(plugin_data.get("version"))
         if plugin_parsed is None:
             return ""
-        if (
-            _compare_semver(wheel_parsed, plugin_parsed) <= 0
-            or _compare_semver(src_parsed, plugin_parsed) <= 0
-            or _compare_semver(src_parsed, wheel_parsed) != 0
-        ):
+        semver_cmp = _compare_semver(wheel_parsed, plugin_parsed)
+        if semver_cmp < 0 or _compare_semver(src_parsed, wheel_parsed) != 0:
             return ""
 
+        installed_manifest = _read_installed_manifest(resolved_plugin)
+        if semver_cmp == 0 and isinstance(installed_manifest, dict):
+            inst_ver_parsed = _parse_semver(installed_manifest.get("version"))
+            if (
+                inst_ver_parsed is not None
+                and _compare_semver(inst_ver_parsed, wheel_parsed) == 0
+                and installed_manifest.get("tree_sha256") == src_tree_sha
+            ):
+                return ""
+
         manifest_src: Path | None = None
-        other_files: list[tuple[Path, Path]] = []
+        other_files: list[tuple[str, Path, Path]] = []
+        src_managed_top_dirs: set[str] = set()
         try:
             for dirpath, dirnames, filenames in os.walk(resolved_wheel_root):
                 dirnames[:] = [d for d in dirnames if d != "__pycache__"]
                 dp = Path(dirpath)
                 for fname in filenames:
-                    if fname.endswith(".pyc"):
+                    if fname.endswith(".pyc") or fname in _TREE_MANIFEST_SKIP_NAMES:
                         continue
                     src = dp / fname
                     rel = src.relative_to(resolved_wheel_root)
-                    if rel == Path("plugin.json"):
+                    rel_posix = rel.as_posix()
+                    if len(rel.parts) > 1 and rel.parts[0] in _SAFE_MANAGED_PAYLOAD_DIRS:
+                        src_managed_top_dirs.add(rel.parts[0])
+                    if rel_posix == "plugin.json":
                         manifest_src = src
                     else:
-                        other_files.append((src, resolved_plugin / rel))
+                        other_files.append((rel_posix, src, resolved_plugin / rel))
         except OSError:
             return ""
 
         if manifest_src is None:
             return ""
 
-        # P1 #1: Clean stale ~-* temp folders, atomic copy + retry, advance plugin.json ONLY if all others succeed.
+        # Clean stale ~-* temp folders, atomic copy + retry, advance plugin.json ONLY if all others succeed.
         _cleanup_stale_tilde_dirs(resolved_plugin.parent)
         failed_count = 0
-        for src, dst in other_files:
+        for _rel_posix, src, dst in other_files:
             try:
                 _atomic_copy2(src, dst)
             except OSError:
@@ -634,6 +932,60 @@ def auto_sync_plugin_if_needed(
 
         if failed_count > 0:
             return ""
+
+        # BS-08: Delete orphan files from previous manifest or safe managed payload dirs present in source.
+        prev_files_map = installed_manifest.get("files") if isinstance(installed_manifest, dict) else None
+        orphan_rels: set[str] = set()
+        if isinstance(prev_files_map, dict):
+            for prev_rel in prev_files_map:
+                if not isinstance(prev_rel, str):
+                    continue
+                norm = prev_rel.replace("\\", "/").lstrip("./")
+                if not norm or norm in src_files or norm == "plugin.json":
+                    continue
+                if norm.startswith(".ops/") or norm in _TREE_MANIFEST_SKIP_NAMES:
+                    continue
+                orphan_rels.add(norm)
+        for top_dir_name in src_managed_top_dirs:
+            dst_top = resolved_plugin / top_dir_name
+            if not dst_top.is_dir():
+                continue
+            try:
+                for dirpath, dirnames, filenames in os.walk(dst_top):
+                    dirnames[:] = [d for d in dirnames if d != "__pycache__"]
+                    dp = Path(dirpath)
+                    for fname in filenames:
+                        if fname.endswith(".pyc") or fname in _TREE_MANIFEST_SKIP_NAMES:
+                            continue
+                        if fname.startswith("."):
+                            continue
+                        rel_posix = (dp / fname).relative_to(resolved_plugin).as_posix()
+                        if rel_posix not in src_files:
+                            orphan_rels.add(rel_posix)
+            except OSError:
+                pass
+
+        plugin_resolved = resolved_plugin.resolve()
+        for rel_posix in sorted(orphan_rels):
+            if rel_posix.startswith(".ops/") or rel_posix in _TREE_MANIFEST_SKIP_NAMES:
+                continue
+            parts = Path(rel_posix).parts
+            if not parts or ".." in parts:
+                continue
+            if len(parts) == 1 and parts[0].startswith("."):
+                continue
+            target = resolved_plugin / Path(*parts)
+            try:
+                target_resolved = target.resolve()
+                target_resolved.relative_to(plugin_resolved)
+            except (OSError, ValueError):
+                continue
+            if target.is_file() or target.is_symlink():
+                try:
+                    target.unlink()
+                    _prune_empty_dirs(target.parent, plugin_resolved)
+                except OSError:
+                    pass
 
         try:
             _atomic_copy2(manifest_src, plugin_manifest)
@@ -657,7 +1009,21 @@ def auto_sync_plugin_if_needed(
             if post_pyproject_ver is None or _compare_semver(post_pyproject_ver, wheel_parsed) != 0:
                 return ""
 
-        return f"[AUTO-UPGRADED PLUGIN: {_format_semver(plugin_parsed)} -> {_format_semver(wheel_parsed)}]"
+        # Persist installed-files manifest atomically after plugin.json succeeds.
+        manifest_payload = {
+            "schema": _INSTALLED_FILES_SCHEMA,
+            "version": _format_semver(wheel_parsed),
+            "tree_sha256": src_tree_sha,
+            "files": src_files,
+        }
+        try:
+            _hook_envelope.atomic_write_json(resolved_plugin / _INSTALLED_FILES_MANIFEST, manifest_payload)
+        except Exception:  # noqa: BLE001
+            pass
+
+        if semver_cmp > 0:
+            return f"[AUTO-UPGRADED PLUGIN: {_format_semver(plugin_parsed)} -> {_format_semver(wheel_parsed)}]"
+        return f"[AUTO-SYNCED PLUGIN CONTENT: {_format_semver(wheel_parsed)}]"
     finally:
         if lock_acquired:
             try:
@@ -818,7 +1184,6 @@ def _refresh_mega_epics_from_gh(
     timeout: float = PORTFOLIO_REFRESH_TIMEOUT_SEC,
 ) -> dict[str, Any] | None:
     """Bounded `gh issue list` refresh for open `type:mega-epic` issues; fails open to None."""
-    _ = timeout
     args = [
         "issue", "list",
         "--repo", gh_repo,
@@ -829,8 +1194,10 @@ def _refresh_mega_epics_from_gh(
     ]
     try:
         gh_board = _load_script_module("gh_board")
-
-        raw_stdout = gh_board.run_gh(args)
+        try:
+            raw_stdout = gh_board.run_gh(args, timeout=timeout)
+        except TypeError:
+            raw_stdout = gh_board.run_gh(args)
     except Exception:  # noqa: BLE001
         return None
     try:
@@ -1077,15 +1444,55 @@ def build_astra_pass1_banner(ws_root: Path) -> str:
         return ""
 
 
-def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
-    ws_paths = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else None
-    cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
+def _commit_pending_inbox_writes(pending_writes: list[tuple[Path, dict[str, Any]]]) -> None:
+    """Atomically persist deferred durable bus inbox status updates."""
+    for msg_path, msg_data in pending_writes:
+        try:
+            _hook_envelope.atomic_write_json(msg_path, msg_data)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _extract_watch_entries(raw_watches: Any) -> list[dict[str, Any]]:
+    """Safely extract dict watch entries from `{"watches": [...]}`, `{"watches": {...}}`, `{id: {...}}`, or `[...]`."""
+    candidates: list[Any] = []
+    if isinstance(raw_watches, list):
+        candidates = raw_watches
+    elif isinstance(raw_watches, dict):
+        inner = raw_watches.get("watches")
+        if isinstance(inner, list):
+            candidates = inner
+        elif isinstance(inner, dict):
+            candidates = list(inner.values())
+        elif "watches" not in raw_watches:
+            candidates = list(raw_watches.values())
+    return [w for w in candidates if isinstance(w, dict)]
+
+
+def _build_session_injection_with_pending(
+    payload: dict[str, Any],
+) -> tuple[dict[str, Any], list[tuple[Path, dict[str, Any]]]]:
+    pending_inbox_writes: list[tuple[Path, dict[str, Any]]] = []
+    event = _hook_envelope.parse_hook_event(payload, default_event="SessionStart")
+    harness = str(_event_field(event, "harness", "antigravity") or "antigravity")
+    event_type = str(_event_field(event, "event_type", "SessionStart") or "SessionStart")
+    ws_paths = _event_field(event, "workspace_paths", None)
+    if not isinstance(ws_paths, list):
+        ws_paths = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else None
+    cwd = _event_field(event, "cwd", None)
+    if not isinstance(cwd, str):
+        cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
+    artifact_dir = _event_field(event, "artifact_dir", None) or payload.get("artifactDirectoryPath")
+    cid = str(_event_field(event, "conversation_id", "") or "").strip()
+    if not cid:
+        cid = str(payload.get("conversationId") or payload.get("conversation_id") or payload.get("session_id") or "").strip()
+
     ws_root = pcp_engine.resolve_workspace_root(cwd, ws_paths)
     if ws_root is None:
-        return {}
+        return {}, pending_inbox_writes
     ops_dir = ws_root / ".ops"
     if not ops_dir.is_dir():
-        return {}
+        return {}, pending_inbox_writes
 
     env_plugin_root = os.environ.get("PLUGIN_ROOT")
     plugin_root = env_plugin_root or str(Path(__file__).resolve().parent.parent)
@@ -1130,7 +1537,10 @@ def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
             f"{_AUTONOMIC_REFLEX}\n"
             f"{compounding_heartbeat}"
         )
-        return {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
+        return (
+            _hook_envelope.format_hook_response(harness=harness, event_type=event_type, system_message=msg),
+            pending_inbox_writes,
+        )
 
     try:
         mission = json.loads(mission_path.read_text(encoding="utf-8-sig"))
@@ -1141,7 +1551,10 @@ def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
             f"{_AUTONOMIC_REFLEX}\n"
             f"{compounding_heartbeat}"
         )
-        return {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
+        return (
+            _hook_envelope.format_hook_response(harness=harness, event_type=event_type, system_message=msg),
+            pending_inbox_writes,
+        )
 
     ok, reason = validate_mission_authority(mission, ws_root)
     if not ok:
@@ -1152,7 +1565,10 @@ def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
             f"{_AUTONOMIC_REFLEX}\n"
             f"{compounding_heartbeat}"
         )
-        return {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
+        return (
+            _hook_envelope.format_hook_response(harness=harness, event_type=event_type, system_message=msg),
+            pending_inbox_writes,
+        )
 
     rev = mission.get("revision", "?")
     auth = mission.get("authorized_by", "unknown")
@@ -1237,51 +1653,40 @@ def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
     header_bits.append(compounding_heartbeat)
 
     current_path, board_status = pcp_engine.resolve_validated_board_path(ws_root)
-    if board_status != "ok" or current_path is None:
-        return {}
+    if board_status == "board_path_escapes_workspace":
+        return {}, pending_inbox_writes
 
-    body = current_path.read_text(encoding="utf-8", errors="replace").strip()
-    if not body:
-        return {}
-    max_chars = int(config_loader.resolve_shift_budgets(cfg=cfg).get("max_current_chars", MAX_CURRENT_CHARS))
-    staleness_banner = _get_current_staleness_banner(ws_root, body)
-    body = _truncate_current_md(body, max_chars, current_path.name)
-    if staleness_banner:
-        body = f"{staleness_banner}\n\n{body}"
+    body = ""
+    if board_status == "ok" and current_path is not None:
+        try:
+            body = current_path.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            body = ""
+        if body:
+            max_chars = int(config_loader.resolve_shift_budgets(cfg=cfg).get("max_current_chars", MAX_CURRENT_CHARS))
+            staleness_banner = _get_current_staleness_banner(ws_root, body)
+            body = _truncate_current_md(body, max_chars, current_path.name)
+            if staleness_banner:
+                body = f"{staleness_banner}\n\n{body}"
 
-    # F-1 / F-9: Durable bus inbox consumption (§4 complete lifecycle, lock-protected)
-    cid = str(payload.get("conversationId") or payload.get("conversation_id") or "").strip()
-    if cid:
+    if not body and not (ws_root / ".ops" / "bus_inbox").is_dir() and not (ws_root / ".ops" / "bus_watches.json").is_file():
+        return {}, pending_inbox_writes
+
+    # F-1 / F-9: Durable bus inbox consumption (§4 complete lifecycle, lock-protected, safe_cid, deferred writes)
+    safe_id = _hook_envelope.safe_cid(cid) if cid else ""
+    if safe_id:
         inbox_dir = ws_root / ".ops" / "bus_inbox"
         if inbox_dir.is_dir():
             inbox_entries: list[str] = []
             now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            lock_path = inbox_dir / f".{cid}.lock"
-            lock_fd: int | None = None
-            for _ in range(25):
-                try:
-                    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                    break
-                except FileExistsError:
-                    try:
-                        if time.time() - lock_path.stat().st_mtime > 10.0:
-                            lock_path.unlink()
-                            continue
-                    except OSError:
-                        pass
-                    time.sleep(0.02)
-                except OSError:
-                    break
-            try:
-                msg_files = sorted(inbox_dir.glob(f"{cid}_*.json"))
+            lock_path = inbox_dir / f".{safe_id}.lock"
+            with _hook_envelope.file_lock(lock_path, timeout_s=0.5):
+                msg_files = sorted(inbox_dir.glob(f"{safe_id}_*.json"))
                 loaded_msgs: list[tuple[Path, dict[str, Any]]] = []
                 superseded_ids: set[str] = set()
                 already_handled_keys: set[str] = set()
                 for msg_path in msg_files:
-                    try:
-                        msg_data = json.loads(msg_path.read_text(encoding="utf-8-sig", errors="replace"))
-                    except (OSError, json.JSONDecodeError):
-                        continue
+                    msg_data = _hook_envelope.read_json_file(msg_path, None)
                     if not isinstance(msg_data, dict):
                         continue
                     loaded_msgs.append((msg_path, msg_data))
@@ -1321,49 +1726,27 @@ def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
                         meta_parts.append(f"supersedes={sup_id}")
                     header_line = f"- [{ ' | '.join(meta_parts) }] {subj}"
 
+                    updated_data = dict(msg_data)
                     if len(body_text) <= 4000:
                         entry = f"- [{sender}] {subj}: {body_text}" if body_text else f"- [{sender}] {subj}"
-                        msg_data["status"] = "delivered"
-                        msg_data["delivered_utc"] = now_utc
+                        updated_data["status"] = "delivered"
+                        updated_data["delivered_utc"] = now_utc
                     else:
                         preview = body_text[:400].replace("\n", " ").rstrip()
                         entry = (
                             f"{header_line}\n"
                             f"  [TRUNCATED: {len(body_text)} chars > 4000] Preview: {preview}...\n"
                             f"  File: {msg_path}\n"
-                            f"  Full read & ack: fractalpus bus inbox --cid {cid} --full --ack"
+                            f"  Full read & ack: fractalpus bus inbox --cid {safe_id} --full --ack"
                         )
-                        msg_data["status"] = "notified"
-                        msg_data["notified_utc"] = now_utc
+                        updated_data["status"] = "notified"
+                        updated_data["notified_utc"] = now_utc
 
-                    msg_data["delivery_attempts"] = int(msg_data.get("delivery_attempts") or 0) + 1
-                    msg_data["last_surfaced_utc"] = now_utc
-                    msg_data["last_surfaced_by"] = "session_start"
+                    updated_data["delivery_attempts"] = int(msg_data.get("delivery_attempts") or 0) + 1
+                    updated_data["last_surfaced_utc"] = now_utc
+                    updated_data["last_surfaced_by"] = "session_start"
                     inbox_entries.append(entry)
-
-                    try:
-                        fd, tmp_name = tempfile.mkstemp(prefix=".inbox_", suffix=".tmp", dir=str(inbox_dir))
-                        try:
-                            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                                json.dump(msg_data, fh, indent=2)
-                            os.replace(tmp_name, msg_path)
-                        except Exception:
-                            try:
-                                os.unlink(tmp_name)
-                            except OSError:
-                                pass
-                    except OSError:
-                        pass
-            finally:
-                if lock_fd is not None:
-                    try:
-                        os.close(lock_fd)
-                    except OSError:
-                        pass
-                    try:
-                        lock_path.unlink()
-                    except OSError:
-                        pass
+                    pending_inbox_writes.append((msg_path, updated_data))
             if inbox_entries:
                 header_bits.append("[DURABLE BUS INBOX]\n" + "\n".join(inbox_entries))
 
@@ -1374,16 +1757,14 @@ def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
             obs_mod = _load_script_module("org_bus_supervisor")
             restore_fn = getattr(obs_mod, "restore_persisted_watches", None)
             if callable(restore_fn):
-                restore_fn(ws_root)
+                restore_fn(watches_path=watches_path, repo_root=ws_root)
         except Exception:  # noqa: BLE001
             pass
         try:
-            raw_watches = json.loads(watches_path.read_text(encoding="utf-8-sig", errors="replace"))
-            watch_list = raw_watches.get("watches", []) if isinstance(raw_watches, dict) else (raw_watches if isinstance(raw_watches, list) else [])
+            raw_watches = _hook_envelope.read_json_file(watches_path, None)
+            watch_list = _extract_watch_entries(raw_watches)
             rearm_lines: list[str] = []
             for w in watch_list:
-                if not isinstance(w, dict):
-                    continue
                 w_status = str(w.get("status") or "active").strip().lower()
                 if w_status not in ("active", "pending", "armed", ""):
                     continue
@@ -1454,7 +1835,7 @@ def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
     try:
         _, card_source, _ = pcp_engine.resolve_shift_card(
             conversation_id=cid,
-            artifact_dir=payload.get("artifactDirectoryPath"),
+            artifact_dir=artifact_dir,
             cwd=ws_root,
         )
         if card_source == "interactive_default" and not any("[STRATEGIC PORTFOLIO" in b for b in header_bits):
@@ -1468,8 +1849,16 @@ def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
     except Exception:  # noqa: BLE001
         pass
 
-    msg = "\n".join(header_bits) + "\n\n" + body
-    return {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
+    msg = ("\n".join(header_bits) + "\n\n" + body) if body else "\n".join(header_bits)
+    response = _hook_envelope.format_hook_response(harness=harness, event_type=event_type, system_message=msg)
+    return response, pending_inbox_writes
+
+
+def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
+    response, pending_inbox_writes = _build_session_injection_with_pending(payload)
+    if pending_inbox_writes:
+        _commit_pending_inbox_writes(pending_inbox_writes)
+    return response
 
 
 def _run_self_test() -> int:
@@ -1484,10 +1873,12 @@ def _run_self_test() -> int:
         return mock_result
 
     orig_no_sync = os.environ.get("FRACTALPUS_NO_AUTO_PLUGIN_SYNC")
+    orig_user_config = os.environ.get("FRACTALPUS_USER_CONFIG")
     _refresh_mega_epics_from_gh = _mock_refresh
     try:
         os.environ["FRACTALPUS_NO_AUTO_PLUGIN_SYNC"] = "1"
         with tempfile.TemporaryDirectory() as td:
+            os.environ["FRACTALPUS_USER_CONFIG"] = str(Path(td) / "__no_user_config__.json")
             root = Path(td) / "demo_repo"
             ops = root / ".ops"
             ops.mkdir(parents=True)
@@ -2038,7 +2429,7 @@ def _run_self_test() -> int:
                 assert (inst_dir / "scripts" / "tool.py").read_text(encoding="utf-8") == "# v1.7-guard\n", label
                 assert not (inst_dir / ".auto_sync.lock").exists(), label
 
-            # Git checkout guard: both `.git` dir and `.git` file block sync with no lock/edits
+            # Git checkout guard (BS-09): both `.git` dir and `.git` file emit drift warning with no lock/edits
             for git_kind in ("dir", "file"):
                 git_plugin = sync_root / f"git_plugin_{git_kind}"
                 (git_plugin / "scripts").mkdir(parents=True)
@@ -2049,14 +2440,12 @@ def _run_self_test() -> int:
                     git_marker.mkdir()
                 else:
                     git_marker.write_text("gitdir: ../.git/worktrees/test\n", encoding="utf-8")
-                assert (
-                    auto_sync_plugin_if_needed(
-                        plugin_dir=git_plugin,
-                        wheel_version="1.9.0",
-                        wheel_plugin_root=wheel_dir,
-                    )
-                    == ""
-                ), git_kind
+                git_res = auto_sync_plugin_if_needed(
+                    plugin_dir=git_plugin,
+                    wheel_version="1.9.0",
+                    wheel_plugin_root=wheel_dir,
+                )
+                assert git_res.startswith("[PLUGIN DRIFT WARNING]") and "1.7.0" in git_res and "1.9.0" in git_res, (git_kind, git_res)
                 assert (git_plugin / "scripts" / "tool.py").read_text(encoding="utf-8") == "# git-local\n", git_kind
                 assert not (git_plugin / ".auto_sync.lock").exists(), git_kind
 
@@ -2092,6 +2481,10 @@ def _run_self_test() -> int:
             os.environ.pop("FRACTALPUS_NO_AUTO_PLUGIN_SYNC", None)
         else:
             os.environ["FRACTALPUS_NO_AUTO_PLUGIN_SYNC"] = orig_no_sync
+        if orig_user_config is None:
+            os.environ.pop("FRACTALPUS_USER_CONFIG", None)
+        else:
+            os.environ["FRACTALPUS_USER_CONFIG"] = orig_user_config
         _refresh_mega_epics_from_gh = orig_refresh
 
     print("PASS: all session_start checks verified (missing-mission fail-closed, exact scope equality, typed supersession, containment, GitHub board mandate, offline SemVer update banner, strategic portfolio digest & starvation alarms).")
@@ -2102,18 +2495,16 @@ def main() -> None:
     if len(sys.argv) == 2 and sys.argv[1] == "--self-test":
         raise SystemExit(_run_self_test())
     try:
-        stdin_buf = getattr(sys.stdin, "buffer", None)
-        if stdin_buf is not None:
-            raw = stdin_buf.read().decode("utf-8-sig", errors="replace")
-        else:
-            raw = sys.stdin.read().lstrip("\ufeff")
-        if not raw.strip():
-            sys.stdout.write("{}")
+        payload = _hook_envelope.read_stdin_json()
+        if not isinstance(payload, dict) or not payload:
+            _hook_envelope.emit_response({}, flush=True)
             return
-        payload = json.loads(raw)
-        sys.stdout.write(json.dumps(build_session_injection(payload)))
+        response, pending_inbox_writes = _build_session_injection_with_pending(payload)
+        _hook_envelope.emit_response(response, flush=True)
+        if pending_inbox_writes:
+            _commit_pending_inbox_writes(pending_inbox_writes)
     except Exception:
-        sys.stdout.write("{}")
+        _hook_envelope.emit_response({}, flush=True)
 
 
 if __name__ == "__main__":

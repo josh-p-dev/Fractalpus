@@ -271,6 +271,7 @@ def test_fric04_python_only_and_unmatched_non_code_unchanged() -> None:
     assert "tests/test_ci_router.py" in py_res["pytest_targets"]
 
     notes_res = ci_router.select_impacted_tests(ROOT, ["some_unmatched_dir/notes.txt"])
-    assert notes_res["full_matrix_required"] is False
+    # Fail-closed incremental_ci fallback for unmapped non-Python assets.
+    assert notes_res["full_matrix_required"] is True
     assert notes_res["pytest_targets"] == ["tests"]
     assert notes_res["polyglot_commands"] == []

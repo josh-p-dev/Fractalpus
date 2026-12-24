@@ -26,6 +26,7 @@ import os
 import re
 import secrets
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -63,18 +64,63 @@ _se_mod = _load_sibling_module("summary_emitter", base_dir=Path(__file__).resolv
 _emit_summary = _se_mod.emit_summary
 
 
-def _load_train_autopilot():
-    existing = sys.modules.get("fractalpus.train_autopilot")
+def _load_fractalpus_submodule(submodule: str) -> Any:
+    """Lazily load a `fractalpus.<submodule>` module without violating stdlib-only top imports."""
+    full_name = f"fractalpus.{submodule}"
+    existing = sys.modules.get(full_name)
     if existing is not None:
         return existing
+    repo_root = Path(__file__).resolve().parent.parent
+    pkg_dir = repo_root / "fractalpus"
+    if (pkg_dir / f"{submodule}.py").is_file():
+        pkg_mod = sys.modules.get("fractalpus")
+        pkg_dir_str = str(pkg_dir)
+        if pkg_mod is None:
+            init_path = pkg_dir / "__init__.py"
+            if init_path.is_file():
+                spec = _importlib_util.spec_from_file_location(
+                    "fractalpus",
+                    init_path,
+                    submodule_search_locations=[pkg_dir_str],
+                )
+                if spec is not None and spec.loader is not None:
+                    pkg_mod = _importlib_util.module_from_spec(spec)
+                    sys.modules["fractalpus"] = pkg_mod
+                    try:
+                        spec.loader.exec_module(pkg_mod)
+                    except Exception:
+                        sys.modules.pop("fractalpus", None)
+                        raise
+        else:
+            pkg_file = getattr(pkg_mod, "__file__", None)
+            try:
+                same_pkg = bool(pkg_file) and Path(pkg_file).resolve().parent == pkg_dir.resolve()
+            except OSError:
+                same_pkg = False
+            if not same_pkg:
+                pkg_path = getattr(pkg_mod, "__path__", None)
+                if pkg_path is not None and pkg_dir_str not in pkg_path:
+                    if isinstance(pkg_path, list):
+                        pkg_path.insert(0, pkg_dir_str)
+                    else:
+                        pkg_mod.__path__ = [pkg_dir_str, *pkg_path]
+        return _load_sibling_module(
+            submodule,
+            base_dir=pkg_dir,
+            cache_name=full_name,
+        )
     try:
-        return importlib.import_module("fractalpus.train_autopilot")
+        return importlib.import_module(full_name)
     except ImportError:
         return _load_sibling_module(
-            "train_autopilot",
-            base_dir=Path(__file__).resolve().parent.parent / "fractalpus",
-            cache_name="fractalpus.train_autopilot",
+            submodule,
+            base_dir=pkg_dir,
+            cache_name=full_name,
         )
+
+
+def _load_train_autopilot():
+    return _load_fractalpus_submodule("train_autopilot")
 
 # High-risk security and orchestration paths requiring adversarial review under --risk-gate.
 HIGH_RISK_EXACT_FILES: frozenset[str] = frozenset({
@@ -273,17 +319,70 @@ def _kill_process_group(proc: subprocess.Popen[str]) -> None:
                 pass
 
 
+def _split_cmd_argv(cmd: str | Sequence[str]) -> list[str]:
+    """Split a command string or sequence into an argv list for `shell=False` execution."""
+    if not isinstance(cmd, str):
+        argv = [str(part) for part in cmd]
+    elif os.name == "nt":
+        # Parse Windows CommandLineToArgvW / subprocess.list2cmdline quoting rules.
+        argv = []
+        i = 0
+        n = len(cmd)
+        while i < n:
+            while i < n and cmd[i] in (" ", "\t"):
+                i += 1
+            if i >= n:
+                break
+            arg_chars: list[str] = []
+            in_quotes = False
+            while i < n:
+                bs_count = 0
+                while i < n and cmd[i] == "\\":
+                    bs_count += 1
+                    i += 1
+                if i < n and cmd[i] == '"':
+                    arg_chars.append("\\" * (bs_count // 2))
+                    if bs_count % 2 == 0:
+                        if in_quotes and i + 1 < n and cmd[i + 1] == '"':
+                            arg_chars.append('"')
+                            i += 1
+                        else:
+                            in_quotes = not in_quotes
+                    else:
+                        arg_chars.append('"')
+                    i += 1
+                else:
+                    arg_chars.append("\\" * bs_count)
+                    if i >= n or (not in_quotes and cmd[i] in (" ", "\t")):
+                        break
+                    arg_chars.append(cmd[i])
+                    i += 1
+            argv.append("".join(arg_chars))
+    else:
+        argv = shlex.split(cmd, posix=True)
+
+    if argv and os.name == "nt":
+        resolved = shutil.which(argv[0])
+        if resolved:
+            argv[0] = resolved
+    return argv
+
+
 def _run_cmd_with_pg_kill(
     cmd: str | Sequence[str],
     *,
     cwd: Path,
     timeout: int = 300,
     extra_env: dict[str, str] | None = None,
-    shell: bool = True,
+    shell: bool = False,
     tail_output: bool = True,
     stream_output: bool = False,
 ) -> tuple[int, str, str]:
-    """Run a command in its own process group and kill the entire tree on timeout."""
+    """Run a command in its own process group with shell=False and kill the entire tree on timeout."""
+    del shell  # Always enforce shell=False.
+    argv = _split_cmd_argv(cmd)
+    if not argv:
+        return 2, "", "[merge_train] empty command"
     env = os.environ.copy()
     if extra_env:
         env.update(extra_env)
@@ -291,7 +390,7 @@ def _run_cmd_with_pg_kill(
         env["PYTHONUNBUFFERED"] = "1"
     popen_kwargs: dict[str, Any] = {
         "cwd": str(cwd),
-        "shell": shell,
+        "shell": False,
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
         "text": True,
@@ -304,7 +403,7 @@ def _run_cmd_with_pg_kill(
     else:
         popen_kwargs["start_new_session"] = True
 
-    proc = subprocess.Popen(cmd, **popen_kwargs)
+    proc = subprocess.Popen(argv, **popen_kwargs)
     if stream_output:
         out_chunks: list[str] = []
         err_chunks: list[str] = []
@@ -402,7 +501,7 @@ def _run_shell_cmd(
         cwd=cwd,
         timeout=timeout,
         extra_env=extra_env,
-        shell=True,
+        shell=False,
         tail_output=True,
         stream_output=stream_output,
     )
@@ -1283,7 +1382,7 @@ def _resolve_impacted_test_cmd(
 def _resolve_configured_high_risk_globs(repo_root: Path) -> list[str] | None:
     """Resolve merge_train.high_risk_globs from config_loader or local JSON configs."""
     try:
-        config_loader = importlib.import_module("config_loader")
+        config_loader = _load_sibling_module("config_loader", base_dir=Path(__file__).resolve().parent)
         cfg = config_loader.load_config(cwd=repo_root) if hasattr(config_loader, "load_config") else None
         if isinstance(cfg, dict):
             mt = cfg.get("merge_train")
@@ -1428,17 +1527,23 @@ def _count_leaks(repo_root: Path, wt_prefix: str, ref_prefix: str) -> tuple[int,
     wt_proc = _run_git(["worktree", "list", "--porcelain"], cwd=repo_root, check=False)
     leaked_wt = 0
     if wt_proc.returncode == 0:
-        norm_prefix = wt_prefix.replace("\\", "/").lower()
+        norm_prefix = wt_prefix.replace("\\", "/").rstrip("/").lower()
+        prefix_name = norm_prefix.rsplit("/", 1)[-1]
         for line in wt_proc.stdout.splitlines():
             if line.startswith("worktree "):
-                wt_str = line[len("worktree "):].strip().replace("\\", "/").lower()
-                if norm_prefix in wt_str:
+                wt_str = line[len("worktree "):].strip().replace("\\", "/").rstrip("/").lower()
+                wt_name = wt_str.rsplit("/", 1)[-1]
+                if wt_name == prefix_name or wt_name.startswith(f"{prefix_name}_"):
                     leaked_wt += 1
 
     ref_proc = _run_git(["for-each-ref", "--format=%(refname)", "refs/heads/_train/"], cwd=repo_root, check=False)
     leaked_refs = 0
     if ref_proc.returncode == 0:
-        full_prefix = f"refs/heads/{ref_prefix}_"
+        norm_ref_prefix = ref_prefix.strip().lstrip("/")
+        if norm_ref_prefix.startswith("refs/heads/"):
+            full_prefix = f"{norm_ref_prefix}_"
+        else:
+            full_prefix = f"refs/heads/{norm_ref_prefix}_"
         leaked_refs = len([
             ln for ln in ref_proc.stdout.splitlines()
             if ln.strip().startswith(full_prefix)
@@ -1486,7 +1591,7 @@ def evaluate_crosscheck_gate(
         if verdict in allowed_verdicts:
             return (True, None)
         return (False, f"behavioral crosscheck failed under gate_p0 policy: verdict={verdict}")
-    return (True, None)
+    return (False, "unknown_crosscheck_policy")
 
 
 _ALLOWED_RANKING_FALLBACK_REASONS: frozenset[str] = frozenset({
@@ -1500,6 +1605,8 @@ _ALLOWED_RANKING_FALLBACK_REASONS: frozenset[str] = frozenset({
     "jev_type_error",
     "ranking_fallback",
 })
+_SAFE_FALLBACK_REASON_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+_FALLBACK_SECRET_MARKERS: tuple[str, ...] = ("key", "token", "secret", "bearer", "password")
 
 
 def _sanitize_ranking_fallback_reason(
@@ -1509,7 +1616,14 @@ def _sanitize_ranking_fallback_reason(
         return None
     if isinstance(reason, str):
         cleaned = reason.strip()
+        if not cleaned:
+            return default
         if cleaned in _ALLOWED_RANKING_FALLBACK_REASONS:
+            return cleaned
+        lowered = cleaned.lower()
+        if _SAFE_FALLBACK_REASON_RE.match(cleaned) and not any(
+            marker in lowered for marker in _FALLBACK_SECRET_MARKERS
+        ):
             return cleaned
     return default
 
@@ -1565,7 +1679,7 @@ def resolve_jev_live_config(config_path: Path | None = None) -> dict[str, Any]:
         }
 
     try:
-        _jev = importlib.import_module("jev_adapter")
+        _jev = _load_sibling_module("jev_adapter", base_dir=Path(__file__).resolve().parent)
         if callable(getattr(_jev, "is_configured", None)) and _jev.is_configured():
             return {
                 "configured": True,
@@ -1668,7 +1782,7 @@ def _run_behavioral_crosscheck(
         return out
 
     try:
-        _bc = importlib.import_module("behavioral_crosscheck")
+        _bc = _load_sibling_module("behavioral_crosscheck", base_dir=Path(__file__).resolve().parent)
         ProbeSpec = _bc.ProbeSpec
         run_crosscheck = _bc.run_crosscheck
     except (ImportError, AttributeError):
@@ -1896,12 +2010,12 @@ def _resolve_active_gear(repo_root: Path) -> tuple[str, int]:
     gears_map: dict[str, Any] = {}
     gs_module: Any = None
     try:
-        gs_module = importlib.import_module("gear_shifting")
+        gs_module = _load_sibling_module("gear_shifting", base_dir=Path(__file__).resolve().parent)
     except Exception:
         gs_module = None
 
     try:
-        config_loader = importlib.import_module("config_loader")
+        config_loader = _load_sibling_module("config_loader", base_dir=Path(__file__).resolve().parent)
         cfg = config_loader.load_config(cwd=repo_root) if hasattr(config_loader, "load_config") else {}
         if isinstance(cfg, dict):
             if isinstance(cfg.get("gears"), dict):
@@ -2048,7 +2162,7 @@ def _resolve_jev_hook_flags(repo_root: Path, hook_names: Sequence[str]) -> dict[
     enabled_seen = False
     used_merged_jev = False
     try:
-        config_loader = importlib.import_module("config_loader")
+        config_loader = _load_sibling_module("config_loader", base_dir=Path(__file__).resolve().parent)
         jev_cfg: Any = None
         if hasattr(config_loader, "resolve_jev_config"):
             jev_cfg = config_loader.resolve_jev_config(cwd=repo_root)
@@ -2104,6 +2218,7 @@ def _maybe_run_jev_pr_gate_advisory(
     touched_files: Sequence[str] | None = None,
     diff_text: str = "",
     issue_contract: str = "",
+    _attempted: list[bool] | None = None,
 ) -> dict[str, Any] | None:
     """Strictly fail-open (except TypeError), config-gated advisory Jev PR gate hook (W105-J)."""
     try:
@@ -2111,20 +2226,22 @@ def _maybe_run_jev_pr_gate_advisory(
         if not (flags.get("pr_risk", False) or flags.get("merge_train_pr_gate", False)):
             return None
 
-        jev_adapter = importlib.import_module("jev_adapter")
+        jev_adapter = _load_sibling_module("jev_adapter", base_dir=Path(__file__).resolve().parent)
 
         if not hasattr(jev_adapter, "compute_judgment_cache_key"):
             return None
         if not jev_adapter.is_configured():
             return None
 
-        jev_gates = importlib.import_module("jev_gates")
+        jev_gates = _load_sibling_module("jev_gates", base_dir=Path(__file__).resolve().parent)
 
         files_arg = list(touched_files) if touched_files else list(high_risk_files)
         bounded_diff = (diff_text or "")[:8000]
         contract = issue_contract or (
             f"merge_train base={base} branches={','.join(branches)} risk_score={risk_score}"
         )
+        if _attempted is not None:
+            _attempted.append(True)
         return jev_gates.evaluate_pr_gate(
             files=files_arg,
             diff_text=bounded_diff,
@@ -2144,6 +2261,7 @@ def _run_jev_pr_risk_prescreen(
     diff_text: str = "",
     issue_contract: str = "",
     existing_advisory: dict[str, Any] | None = None,
+    skip_live_if_attempted: bool = False,
 ) -> dict[str, Any] | None:
     """System-1 Jev pr_risk pre-screen before System-2 Astra (fail-open to Astra)."""
     flags = _resolve_jev_hook_flags(repo_root, ("pr_risk", "merge_train_pr_gate"))
@@ -2151,14 +2269,17 @@ def _run_jev_pr_risk_prescreen(
         return None
     if existing_advisory is not None:
         return existing_advisory
+    if skip_live_if_attempted:
+        return None
     try:
-        jev_adapter = importlib.import_module("jev_adapter")
+        jev_adapter = _load_sibling_module("jev_adapter", base_dir=Path(__file__).resolve().parent)
         if hasattr(jev_adapter, "is_configured") and not jev_adapter.is_configured():
             return {"status": "unavailable", "enabled": True, "reason": "unconfigured"}
-        jev_gates = importlib.import_module("jev_gates")
+        jev_gates = _load_sibling_module("jev_gates", base_dir=Path(__file__).resolve().parent)
+        bounded_diff = (diff_text or "")[:8000]
         res = jev_gates.evaluate_pr_gate(
             files=list(touched_files),
-            diff_text=diff_text,
+            diff_text=bounded_diff,
             issue_contract=issue_contract,
             live=True,
         )
@@ -2456,143 +2577,7 @@ def _evaluate_subset(
             result.passed = True
             return result
 
-        # 4. Uncorrelated dual-family adversarial risk gate.
-        rg_reusable: dict[str, Any] | None = None
-        if risk_gate and risk_score >= risk_threshold:
-            print(
-                f"[merge_train] risk_gate triggered (score={risk_score}): "
-                f"high_risk_files={high_risk_files}",
-                file=sys.stderr,
-                flush=True,
-            )
-            rg_t0 = time.monotonic()
-            rg_session_id: str | None = None
-            rg_model_used = _DEFAULT_ASTRA_MODEL
-            rg_effort_used = _DEFAULT_ASTRA_EFFORT
-            rg_meta_stubbed = False
-            rg_output_text = ""
-            with tempfile.TemporaryDirectory(prefix="astra_risk_gate_") as tmp_dir:
-                meta_path = Path(tmp_dir) / "astra_meta.json"
-                out_path = Path(tmp_dir) / "astra_out.txt"
-                cmd = astra_cmd or _build_default_astra_cmd(
-                    wt_path=wt_path,
-                    repo_root=repo_root,
-                    high_risk_files=high_risk_files,
-                    base=base,
-                    meta_path=meta_path,
-                    out_path=out_path,
-                    timeout=_inner_astra_timeout(timeout),
-                )
-                rc, stdout_full, stderr_full = _run_cmd_with_pg_kill(
-                    cmd,
-                    cwd=wt_path,
-                    timeout=timeout,
-                    extra_env={
-                        "MERGE_TRAIN_HIGH_RISK_FILES": ",".join(high_risk_files),
-                        "MERGE_TRAIN_RISK_SCORE": str(risk_score),
-                        "MERGE_TRAIN_BASE": base,
-                    },
-                    shell=True,
-                    tail_output=False,
-                )
-                rg_elapsed_s = round(time.monotonic() - rg_t0, 3)
-                if out_path.is_file():
-                    try:
-                        file_text = out_path.read_text(encoding="utf-8", errors="replace")
-                        if file_text.strip():
-                            rg_output_text = file_text
-                    except OSError:
-                        pass
-                if not rg_output_text:
-                    rg_output_text = stdout_full or ""
-                if meta_path.is_file():
-                    try:
-                        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                        if isinstance(meta, dict):
-                            if isinstance(meta.get("session_id"), str):
-                                rg_session_id = meta["session_id"]
-                            if isinstance(meta.get("model"), str):
-                                rg_model_used = meta["model"]
-                            if isinstance(meta.get("effort"), str):
-                                rg_effort_used = meta["effort"]
-                            if isinstance(meta.get("stubbed"), bool):
-                                rg_meta_stubbed = meta["stubbed"]
-                    except Exception:
-                        pass
-
-            rg_parsed = _parse_astra_output(rg_output_text, rc)
-            rg_counts = rg_parsed["severity_counts"]
-            if rg_session_id is None and isinstance(rg_parsed.get("session_id"), str):
-                rg_session_id = rg_parsed["session_id"]
-            rg_stubbed = bool(astra_cmd) or bool(rg_meta_stubbed) or bool(rg_parsed.get("stubbed"))
-            result.risk_gate_result = {
-                "triggered": True,
-                "reason": "risk_threshold_exceeded",
-                "command": cmd,
-                "returncode": rc,
-                "stdout_tail": _tail(stdout_full),
-                "stderr_tail": _tail(stderr_full),
-                "severity_counts": rg_counts,
-                "session_id": rg_session_id,
-                "model": rg_model_used,
-                "effort": rg_effort_used,
-                "stubbed": rg_stubbed,
-            }
-            if rc != 0:
-                result.failure_stage = "risk_gate"
-                result.error_summary = (
-                    f"risk gate failed (rc={rc}) for high-risk files: {', '.join(high_risk_files)}"
-                )
-                return result
-            if not rg_output_text.strip():
-                result.failure_stage = "risk_gate"
-                result.risk_gate_result["reason"] = "empty_output"
-                result.error_summary = (
-                    f"risk gate failed (empty stdout) for high-risk files: {', '.join(high_risk_files)}"
-                )
-                return result
-            if not rg_parsed["ok"]:
-                result.failure_stage = "risk_gate"
-                result.risk_gate_result["reason"] = str(rg_parsed["reason"])
-                result.error_summary = (
-                    f"risk gate failed ({rg_parsed['reason']}) for high-risk files: {', '.join(high_risk_files)}"
-                )
-                return result
-            if rg_counts["P0"] > 0 or rg_counts["P1"] > 0:
-                reason_str = f"blocking_findings:P0={rg_counts['P0']},P1={rg_counts['P1']}"
-                result.failure_stage = "risk_gate"
-                result.risk_gate_result["reason"] = reason_str
-                result.error_summary = (
-                    f"risk gate failed ({reason_str}) for high-risk files: {', '.join(high_risk_files)}"
-                )
-                return result
-            rg_reusable = {
-                "rc": rc,
-                "output_text": rg_output_text,
-                "elapsed_s": rg_elapsed_s,
-                "session_id": rg_session_id,
-                "model_used": rg_model_used,
-                "effort_used": rg_effort_used,
-                "stubbed": rg_stubbed,
-                "parsed": rg_parsed,
-            }
-
-        diff_proc = _run_git(["diff", "--no-color", base_sha, "HEAD"], cwd=wt_path, check=False)
-        diff_text = diff_proc.stdout if diff_proc.returncode == 0 else ""
-
-        jev_advisory = _maybe_run_jev_pr_gate_advisory(
-            repo_root=repo_root,
-            base=base,
-            branches=branches,
-            high_risk_files=high_risk_files,
-            risk_score=risk_score,
-            touched_files=touched_files,
-            diff_text=diff_text,
-        )
-        if jev_advisory is not None:
-            result.risk_gate_result["jev_advisory"] = jev_advisory
-
-        # 5. Execute verification command inside the ephemeral worktree.
+        # 4. Execute verification command inside the ephemeral worktree (F-16: tests run before risk_gate/audits).
         effective_cmd = test_cmd
         if auto_select_tests:
             default_raw = _resolve_repo_default_test_cmd_raw(repo_root)
@@ -2611,6 +2596,24 @@ def _evaluate_subset(
                 result.failure_stage = "test"
                 result.error_summary = f"test command exited with code {rc}"
                 return result
+
+        # 5. Compute bounded diff & run optional Jev advisory ONCE after tests pass (F-16).
+        diff_proc = _run_git(["diff", "--no-color", base_sha, "HEAD"], cwd=wt_path, check=False)
+        diff_text = diff_proc.stdout if diff_proc.returncode == 0 else ""
+
+        jev_advisory_attempted: list[bool] = []
+        jev_advisory = _maybe_run_jev_pr_gate_advisory(
+            repo_root=repo_root,
+            base=base,
+            branches=branches,
+            high_risk_files=high_risk_files,
+            risk_score=risk_score,
+            touched_files=touched_files,
+            diff_text=diff_text,
+            _attempted=jev_advisory_attempted,
+        )
+        if jev_advisory is not None:
+            result.risk_gate_result["jev_advisory"] = jev_advisory
 
         # 6. Optional behavioral crosscheck between merged branches.
         if crosscheck:
@@ -2631,7 +2634,136 @@ def _evaluate_subset(
                 result.error_summary = cc_reason or "behavioral crosscheck failed"
                 return result
 
-        # 7. System-1 Jev pr_risk -> System-2 Astra audit (F-16: runs AFTER test_cmd & crosscheck pass).
+        # 7. Uncorrelated dual-family adversarial risk gate (strictly after test_cmd & crosscheck pass).
+        rg_reusable: dict[str, Any] | None = None
+        if risk_gate and risk_score >= risk_threshold:
+            if not astra_cmd:
+                result.risk_gate_result = {
+                    "triggered": False,
+                    "verdict": "skipped",
+                    "would_block": False,
+                    "reason": "external_llm_unavailable",
+                    "command": None,
+                    "returncode": None,
+                    "stdout_tail": "",
+                    "stderr_tail": "",
+                }
+                if jev_advisory is not None:
+                    result.risk_gate_result["jev_advisory"] = jev_advisory
+            else:
+                print(
+                    f"[merge_train] risk_gate triggered (score={risk_score}): "
+                    f"high_risk_files={high_risk_files}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                rg_t0 = time.monotonic()
+                rg_session_id: str | None = None
+                rg_model_used = _DEFAULT_ASTRA_MODEL
+                rg_effort_used = _DEFAULT_ASTRA_EFFORT
+                rg_meta_stubbed = False
+                rg_output_text = ""
+                with tempfile.TemporaryDirectory(prefix="astra_risk_gate_") as tmp_dir:
+                    meta_path = Path(tmp_dir) / "astra_meta.json"
+                    out_path = Path(tmp_dir) / "astra_out.txt"
+                    cmd = astra_cmd
+                    rc, stdout_full, stderr_full = _run_cmd_with_pg_kill(
+                        cmd,
+                        cwd=wt_path,
+                        timeout=timeout,
+                        extra_env={
+                            "MERGE_TRAIN_HIGH_RISK_FILES": ",".join(high_risk_files),
+                            "MERGE_TRAIN_RISK_SCORE": str(risk_score),
+                            "MERGE_TRAIN_BASE": base,
+                        },
+                        shell=False,
+                        tail_output=False,
+                    )
+                    rg_elapsed_s = round(time.monotonic() - rg_t0, 3)
+                    if out_path.is_file():
+                        try:
+                            file_text = out_path.read_text(encoding="utf-8", errors="replace")
+                            if file_text.strip():
+                                rg_output_text = file_text
+                        except OSError:
+                            pass
+                    if not rg_output_text:
+                        rg_output_text = stdout_full or ""
+                    if meta_path.is_file():
+                        try:
+                            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                            if isinstance(meta, dict):
+                                if isinstance(meta.get("session_id"), str):
+                                    rg_session_id = meta["session_id"]
+                                if isinstance(meta.get("model"), str):
+                                    rg_model_used = meta["model"]
+                                if isinstance(meta.get("effort"), str):
+                                    rg_effort_used = meta["effort"]
+                                if isinstance(meta.get("stubbed"), bool):
+                                    rg_meta_stubbed = meta["stubbed"]
+                        except Exception:
+                            pass
+
+                rg_parsed = _parse_astra_output(rg_output_text, rc)
+                rg_counts = rg_parsed["severity_counts"]
+                if rg_session_id is None and isinstance(rg_parsed.get("session_id"), str):
+                    rg_session_id = rg_parsed["session_id"]
+                rg_stubbed = bool(astra_cmd) or bool(rg_meta_stubbed) or bool(rg_parsed.get("stubbed"))
+                result.risk_gate_result = {
+                    "triggered": True,
+                    "reason": "risk_threshold_exceeded",
+                    "command": cmd,
+                    "returncode": rc,
+                    "stdout_tail": _tail(stdout_full),
+                    "stderr_tail": _tail(stderr_full),
+                    "severity_counts": rg_counts,
+                    "session_id": rg_session_id,
+                    "model": rg_model_used,
+                    "effort": rg_effort_used,
+                    "stubbed": rg_stubbed,
+                }
+                if jev_advisory is not None:
+                    result.risk_gate_result["jev_advisory"] = jev_advisory
+                if rc != 0:
+                    result.failure_stage = "risk_gate"
+                    result.error_summary = (
+                        f"risk gate failed (rc={rc}) for high-risk files: {', '.join(high_risk_files)}"
+                    )
+                    return result
+                if not rg_output_text.strip():
+                    result.failure_stage = "risk_gate"
+                    result.risk_gate_result["reason"] = "empty_output"
+                    result.error_summary = (
+                        f"risk gate failed (empty stdout) for high-risk files: {', '.join(high_risk_files)}"
+                    )
+                    return result
+                if not rg_parsed["ok"]:
+                    result.failure_stage = "risk_gate"
+                    result.risk_gate_result["reason"] = str(rg_parsed["reason"])
+                    result.error_summary = (
+                        f"risk gate failed ({rg_parsed['reason']}) for high-risk files: {', '.join(high_risk_files)}"
+                    )
+                    return result
+                if rg_counts["P0"] > 0 or rg_counts["P1"] > 0:
+                    reason_str = f"blocking_findings:P0={rg_counts['P0']},P1={rg_counts['P1']}"
+                    result.failure_stage = "risk_gate"
+                    result.risk_gate_result["reason"] = reason_str
+                    result.error_summary = (
+                        f"risk gate failed ({reason_str}) for high-risk files: {', '.join(high_risk_files)}"
+                    )
+                    return result
+                rg_reusable = {
+                    "rc": rc,
+                    "output_text": rg_output_text,
+                    "elapsed_s": rg_elapsed_s,
+                    "session_id": rg_session_id,
+                    "model_used": rg_model_used,
+                    "effort_used": rg_effort_used,
+                    "stubbed": rg_stubbed,
+                    "parsed": rg_parsed,
+                }
+
+        # 8. System-1 Jev pr_risk -> System-2 Astra audit (F-16: runs AFTER test_cmd & crosscheck pass).
         if effective_astra.get("enabled"):
             eff_policy = str(effective_astra.get("policy", "warn"))
             auto_on_gear = effective_astra.get("auto_on_gear")
@@ -2644,12 +2776,14 @@ def _evaluate_subset(
             if astra_dedup_cache is not None and subset_cache_key:
                 if subset_cache_key in astra_dedup_cache:
                     cached_entry = dict(astra_dedup_cache[subset_cache_key])
-                elif subset_keys and all(k in astra_dedup_cache for k in subset_keys):
-                    # Individual (br, sha) entries are only written for clean "pass" verdicts.
-                    cached_entry = dict(astra_dedup_cache[subset_keys[0]])
 
             if cached_entry is not None:
                 cached = cached_entry
+                cached_jev = cached.pop("_jev_pr_risk_result", None)
+                if cached_jev is not None:
+                    result.jev_pr_risk_result = cached_jev
+                elif jev_advisory is not None:
+                    result.jev_pr_risk_result = jev_advisory
                 cached["passes_used"] = 0
                 cached["reason"] = "dedup_hit"
                 cached["dedup_key"] = dedup_key
@@ -2659,6 +2793,32 @@ def _evaluate_subset(
                     result.failure_stage = "astra_audit"
                     result.error_summary = f"astra audit {cached.get('verdict')} (dedup_hit)"
                     return result
+            elif not astra_cmd and rg_reusable is None:
+                result.jev_pr_risk_result = _run_jev_pr_risk_prescreen(
+                    repo_root=repo_root,
+                    touched_files=touched_files,
+                    diff_text=diff_text,
+                    issue_contract=f"merge_train base={base} branches={','.join(branches)} risk_score={risk_score}",
+                    existing_advisory=jev_advisory,
+                    skip_live_if_attempted=bool(jev_advisory_attempted),
+                )
+                audit_rec = _default_astra_audit_result(
+                    enabled=True,
+                    auto_on_gear=auto_on_gear,
+                    policy=eff_policy,
+                    passes_used=0,
+                    pass_cap=1,
+                    dedup_key=dedup_key,
+                    verdict="skipped",
+                    would_block=False,
+                    reason="external_llm_unavailable",
+                )
+                result.astra_audit_result = audit_rec
+                if astra_dedup_cache is not None and subset_cache_key:
+                    cached_store = dict(audit_rec)
+                    if result.jev_pr_risk_result is not None:
+                        cached_store["_jev_pr_risk_result"] = result.jev_pr_risk_result
+                    astra_dedup_cache[subset_cache_key] = cached_store
             else:
                 result.jev_pr_risk_result = _run_jev_pr_risk_prescreen(
                     repo_root=repo_root,
@@ -2666,6 +2826,7 @@ def _evaluate_subset(
                     diff_text=diff_text,
                     issue_contract=f"merge_train base={base} branches={','.join(branches)} risk_score={risk_score}",
                     existing_advisory=jev_advisory,
+                    skip_live_if_attempted=bool(jev_advisory_attempted),
                 )
 
                 if rg_reusable is not None:
@@ -2680,7 +2841,6 @@ def _evaluate_subset(
                 else:
                     jev_ctx_status = ""
                     jev_ctx_json = ""
-                    jev_prompt_note = ""
                     if isinstance(result.jev_pr_risk_result, dict):
                         jev_ctx_status = str(
                             result.jev_pr_risk_result.get("jev_status")
@@ -2692,11 +2852,6 @@ def _evaluate_subset(
                             jev_ctx_json = json.dumps(result.jev_pr_risk_result, sort_keys=True)[:2000]
                         except Exception:
                             jev_ctx_json = ""
-                        jev_prompt_note = (
-                            f" System-1 Jev pr_risk pre-screen (advisory; mandatory Astra audit still runs): "
-                            f"status={jev_ctx_status}"
-                            + (f" summary={jev_ctx_json}" if jev_ctx_json else "")
-                        )
 
                     t0 = time.monotonic()
                     session_id = None
@@ -2708,24 +2863,7 @@ def _evaluate_subset(
                     with tempfile.TemporaryDirectory(prefix="astra_audit_") as tmp_dir:
                         meta_path = Path(tmp_dir) / "astra_meta.json"
                         out_path = Path(tmp_dir) / "astra_out.txt"
-                        audit_files = high_risk_files or touched_files
-                        files_str = ", ".join(audit_files) if audit_files else "(all changed files)"
-                        prompt_with_jev = (
-                            f"Audit high-risk merge train changes against {base} in files: {files_str}. "
-                            "Report any P0/P1 security, safety-rail, or orchestration regressions."
-                            + jev_prompt_note
-                        )
-                        audit_cmd = astra_cmd or _build_default_astra_cmd(
-                            wt_path=wt_path,
-                            repo_root=repo_root,
-                            high_risk_files=audit_files,
-                            base=base,
-                            effort=_DEFAULT_ASTRA_EFFORT,
-                            meta_path=meta_path,
-                            out_path=out_path,
-                            timeout=_inner_astra_timeout(timeout),
-                            prompt_override=prompt_with_jev if jev_prompt_note else None,
-                        )
+                        audit_cmd = astra_cmd
                         extra_env = {
                             "MERGE_TRAIN_HIGH_RISK_FILES": ",".join(high_risk_files),
                             "MERGE_TRAIN_RISK_SCORE": str(risk_score),
@@ -2740,7 +2878,7 @@ def _evaluate_subset(
                             cwd=wt_path,
                             timeout=timeout,
                             extra_env=extra_env,
-                            shell=True,
+                            shell=False,
                             tail_output=False,
                         )
                         elapsed_s = round(time.monotonic() - t0, 3)
@@ -2825,10 +2963,10 @@ def _evaluate_subset(
                 )
                 result.astra_audit_result = audit_rec
                 if astra_dedup_cache is not None and subset_cache_key:
-                    astra_dedup_cache[subset_cache_key] = dict(audit_rec)
-                    if verdict == "pass":
-                        for key in subset_keys:
-                            astra_dedup_cache[key] = dict(audit_rec)
+                    cached_store = dict(audit_rec)
+                    if result.jev_pr_risk_result is not None:
+                        cached_store["_jev_pr_risk_result"] = result.jev_pr_risk_result
+                    astra_dedup_cache[subset_cache_key] = cached_store
 
                 if eff_policy == "gate" and verdict in ("blocked", "error"):
                     result.failure_stage = "astra_audit"
@@ -3337,10 +3475,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_drain.add_argument("--auto-merge", action="store_true", help="Enable auto-merge for IN_PROGRESS PRs.")
     p_drain.add_argument("--dry-run", action="store_true", help="Evaluate PRs without merging.")
     p_drain.add_argument("--json", action="store_true", help="Emit JSON receipt to stdout.")
+
+    sub.add_parser("stream", help="Run continuous PR merge train stream.")
+    sub.add_parser("recover", help="Recover merge train state after crash or stale lock.")
+    sub.add_parser("lock-status", help="Inspect merge train lock status.")
+    sub.add_parser("release-status", help="Inspect release train status.")
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv:
+        sub_cmd = raw_argv[0]
+        sub_argv = raw_argv[1:]
+        if sub_cmd == "drain":
+            return int(_load_fractalpus_submodule("train_autopilot").run_drain_cli(sub_argv))
+        if sub_cmd == "stream":
+            return int(_load_fractalpus_submodule("train_autopilot").run_stream_cli(sub_argv))
+        if sub_cmd == "recover":
+            return int(_load_fractalpus_submodule("train_state").run_recover_cli(sub_argv))
+        if sub_cmd == "lock-status":
+            return int(_load_fractalpus_submodule("train_state").run_lock_status_cli(sub_argv))
+        if sub_cmd == "release-status":
+            return int(_load_fractalpus_submodule("release_train").status_main(sub_argv))
+
     parser = build_parser()
     args = parser.parse_args(argv)
 
@@ -3432,19 +3590,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print(json.dumps(res, indent=2), flush=True)
         return 0 if res.get("ok") else 1
-
-    if args.command == "drain":
-        mqd = _load_sibling_module("merge_queue_drain", base_dir=Path(__file__).resolve().parent)
-        fwd: list[str] = ["--prs", *args.prs]
-        if args.repo is not None:
-            fwd.extend(["--repo", args.repo])
-        if args.auto_merge:
-            fwd.append("--auto-merge")
-        if args.dry_run:
-            fwd.append("--dry-run")
-        if args.json:
-            fwd.append("--json")
-        return int(mqd.main(fwd))
 
     if args.command in ("release", "release-cut", "release-verify", "release-publish"):
         ta = _load_train_autopilot()

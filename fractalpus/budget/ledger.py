@@ -438,6 +438,16 @@ class BudgetLedger:
 
         self._run_write_txn(_op)
 
+    def set_cap_usd(
+        self,
+        scope_key: str,
+        cap_usd: float,
+        *,
+        window_seconds: float | None = None,
+    ) -> None:
+        """Explicit USD-named alias for set_cap()."""
+        self.set_cap(scope_key, cap_usd, window_seconds=window_seconds)
+
     def reserve(
         self,
         agent_id: str,
@@ -706,15 +716,17 @@ class BudgetLedger:
         self,
         scope_key: str,
         *,
+        cap_usd: float | None = None,
         now: float | None = None,
     ) -> BudgetSnapshot:
         _validate_non_empty_str("scope_key", scope_key)
+        cap_override = None if cap_usd is None else _to_decimal("cap_usd", cap_usd)
         fixed_now = None if now is None else _validate_float("now", now, allow_zero=True)
 
         def _op(conn: sqlite3.Connection) -> BudgetSnapshot:
             now_ts = time.time() if fixed_now is None else fixed_now
             self._reap_expired_in_txn(conn, scope_key, now_ts)
-            eff_cap, eff_win = self._resolve_scope_config(conn, scope_key)
+            eff_cap, eff_win = self._resolve_scope_config(conn, scope_key, cap_override)
             if eff_cap is None:
                 raise ValueError(f"No budget cap configured for scope_key={scope_key!r}")
             window_id = _window_id_for(now_ts, eff_win)

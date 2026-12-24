@@ -124,3 +124,33 @@ def test_json_output_takes_precedence_over_summary(
     parsed = json.loads(out)
     assert "file_checks" in parsed
     assert "pass_count" not in parsed
+
+
+def test_summary_reads_files_key_from_real_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    receipt = {
+        "activated_live": False,
+        "files": [
+            {"path": "a.py", "status": "matched"},
+            {"path": "b.py", "status": "missing_runtime"},
+            {"path": "c.py", "status": "skipped"},
+        ],
+        "canary": {"passed": False},
+        "failure_reasons": ["missing_runtime:b.py", "canary_failed"],
+    }
+    with patch.object(lav, "verify_activation", return_value=receipt):
+        rc = lav.main(["--summary"])
+
+    assert rc == 1
+    payload = json.loads(capsys.readouterr().out.strip())
+    assert payload == {
+        "activated_live": False,
+        "pass_count": 1,
+        "fail_count": 1,
+        "skip_count": 1,
+        "canary_passed": False,
+        "failing_checks": ["missing_runtime:b.py", "canary_failed"],
+    }
+

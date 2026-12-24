@@ -11,10 +11,8 @@ Zero external dependencies; ``python -I`` compatible.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import sys
-import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -38,8 +36,24 @@ from fractalpus.proof_verifier import (
     Interval,
     verify_ast_node_safety,
 )
+from fractalpus.storage_io import atomic_write_json, sha256_canonical
+
+__all__ = [
+    "CompressedPrimitive",
+    "CompressionReport",
+    "LibraryCompressor",
+    "normalize_ast_op",
+    "primitive_from_dict",
+    "primitive_to_dict",
+    "save_primitives",
+]
 
 _HOLE_PREFIX = "_hole_"
+
+
+def normalize_ast_op(op: str) -> str:
+    """Normalize an AST operator name to canonical lowercase matching proof_carrying_capsules."""
+    return str(op).strip().lower()
 
 
 @dataclass(frozen=True)
@@ -88,6 +102,12 @@ def primitive_from_dict(data: Mapping[str, Any]) -> CompressedPrimitive:
     )
 
 
+def save_primitives(path: str | Path, primitives: Sequence[CompressedPrimitive]) -> None:
+    """Atomically persist a sequence of CompressedPrimitives as JSON."""
+    payload = [primitive_to_dict(p) for p in primitives]
+    atomic_write_json(Path(path), payload)
+
+
 @dataclass(frozen=True)
 class CompressionReport:
     """Summary metrics for a corpus compression pass."""
@@ -102,13 +122,13 @@ class CompressionReport:
 
 
 def _ast_depth(node: ASTNode) -> int:
-    if node.op in ("CONST", "VAR"):
+    if normalize_ast_op(node.op) in ("const", "var"):
         return 1
     return 1 + max(_ast_depth(arg) for arg in node.args)
 
 
 def _ast_size(node: ASTNode) -> int:
-    if node.op in ("CONST", "VAR"):
+    if normalize_ast_op(node.op) in ("const", "var"):
         return 1
     return 1 + sum(_ast_size(arg) for arg in node.args)
 
@@ -118,8 +138,7 @@ def _canonical_ast_json(node: ASTNode) -> str:
 
 
 def _canonical_sha256(payload: Mapping[str, Any]) -> str:
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return sha256_canonical(payload)
 
 
 def _collect_hole_vars(node: ASTNode) -> list[str]:
@@ -128,13 +147,14 @@ def _collect_hole_vars(node: ASTNode) -> list[str]:
     ordered: list[str] = []
 
     def _walk(n: ASTNode) -> None:
-        if n.op == "VAR":
+        op = normalize_ast_op(n.op)
+        if op == "var":
             name = n.args[0]
             if isinstance(name, str) and name.startswith(_HOLE_PREFIX) and name not in seen:
                 seen.add(name)
                 ordered.append(name)
             return
-        if n.op == "CONST":
+        if op == "const":
             return
         for arg in n.args:
             _walk(arg)
@@ -148,10 +168,11 @@ def _collect_all_vars(node: ASTNode) -> tuple[str, ...]:
     found: set[str] = set()
 
     def _walk(n: ASTNode) -> None:
-        if n.op == "VAR":
+        op = normalize_ast_op(n.op)
+        if op == "var":
             found.add(str(n.args[0]))
             return
-        if n.op == "CONST":
+        if op == "const":
             return
         for arg in n.args:
             _walk(arg)
@@ -161,12 +182,13 @@ def _collect_all_vars(node: ASTNode) -> tuple[str, ...]:
 
 
 def _substitute_vars(node: ASTNode, env: Mapping[str, ASTNode]) -> ASTNode:
-    if node.op == "VAR":
+    op = normalize_ast_op(node.op)
+    if op == "var":
         name = node.args[0]
         if name in env:
             return env[name]
         return node
-    if node.op == "CONST":
+    if op == "const":
         return node
     return ASTNode(node.op, tuple(_substitute_vars(arg, env) for arg in node.args))
 
@@ -176,15 +198,17 @@ def _match_pattern(pattern: ASTNode, target: ASTNode) -> dict[str, ASTNode] | No
     bindings: dict[str, ASTNode] = {}
 
     def _walk(p: ASTNode, t: ASTNode) -> bool:
-        if p.op == "VAR" and isinstance(p.args[0], str) and p.args[0].startswith(_HOLE_PREFIX):
+        p_op = normalize_ast_op(p.op)
+        t_op = normalize_ast_op(t.op)
+        if p_op == "var" and isinstance(p.args[0], str) and p.args[0].startswith(_HOLE_PREFIX):
             hole = p.args[0]
             if hole in bindings:
                 return bindings[hole] == t
             bindings[hole] = t
             return True
-        if p.op != t.op or len(p.args) != len(t.args):
+        if p_op != t_op or len(p.args) != len(t.args):
             return False
-        if p.op in ("CONST", "VAR"):
+        if p_op in ("const", "var"):
             return p.args == t.args
         return all(_walk(pa, ta) for pa, ta in zip(p.args, t.args))
 
@@ -204,7 +228,7 @@ def _effective_depth_with_patterns(
             if not bindings:
                 return 1
             return 1 + max(_effective_depth_with_patterns(arg, patterns) for arg in bindings.values())
-    if node.op in ("CONST", "VAR"):
+    if normalize_ast_op(node.op) in ("const", "var"):
         return 1
     return 1 + max(_effective_depth_with_patterns(arg, patterns) for arg in node.args)
 
@@ -214,7 +238,7 @@ def _iter_subtrees(node: ASTNode, min_depth: int = 2) -> list[ASTNode]:
     out: list[ASTNode] = []
 
     def _walk(n: ASTNode) -> int:
-        if n.op in ("CONST", "VAR"):
+        if normalize_ast_op(n.op) in ("const", "var"):
             return 1
         d = 1 + max(_walk(arg) for arg in n.args)
         if d >= min_depth:
@@ -260,10 +284,12 @@ class LibraryCompressor:
         def _lgg(a: ASTNode, b: ASTNode) -> ASTNode:
             if a == b:
                 return a
+            a_op = normalize_ast_op(a.op)
+            b_op = normalize_ast_op(b.op)
             if (
-                a.op == b.op
+                a_op == b_op
                 and len(a.args) == len(b.args)
-                and a.op not in ("CONST", "VAR")
+                and a_op not in ("const", "var")
             ):
                 return ASTNode(a.op, tuple(_lgg(x, y) for x, y in zip(a.args, b.args)))
 
@@ -357,7 +383,7 @@ class LibraryCompressor:
             for j in range(i + 1, len(programs)):
                 for sub_a in prog_subtrees[i]:
                     for sub_b in prog_subtrees[j]:
-                        if sub_a.op != sub_b.op:
+                        if normalize_ast_op(sub_a.op) != normalize_ast_op(sub_b.op):
                             continue
                         pat, _, _ = self.anti_unify(sub_a, sub_b)
                         pat_depth = _ast_depth(pat)
@@ -399,7 +425,8 @@ class LibraryCompressor:
 
         primitives: list[CompressedPrimitive] = []
         selected_patterns: list[ASTNode] = []
-        for idx, (utility, depth_saved, pat, src_ids) in enumerate(scored):
+        seen_prim_ids: set[str] = set()
+        for utility, depth_saved, pat, src_ids in scored:
             if len(primitives) >= self.max_primitives:
                 break
             if intervals is not None:
@@ -409,8 +436,14 @@ class LibraryCompressor:
                     continue
 
             holes = _collect_hole_vars(pat)
-            prim_id = f"prim_{uuid.uuid4().hex[:12]}"
-            cert_sha = _canonical_sha256(
+            content_hash = sha256_canonical(
+                {"arity": len(holes), "body": ast_to_dict(pat)}
+            )
+            prim_id = f"prim_{content_hash[:16]}"
+            if prim_id in seen_prim_ids:
+                continue
+            seen_prim_ids.add(prim_id)
+            cert_sha = sha256_canonical(
                 {
                     "primitive_id": prim_id,
                     "arity": len(holes),
@@ -421,7 +454,7 @@ class LibraryCompressor:
             primitives.append(
                 CompressedPrimitive(
                     primitive_id=prim_id,
-                    name=f"lib_prim_{idx}",
+                    name=f"lib_prim_{len(primitives)}",
                     arity=len(holes),
                     body=pat,
                     depth_saved=depth_saved,

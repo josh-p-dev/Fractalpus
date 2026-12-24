@@ -22,11 +22,74 @@ from typing import Iterable
 try:
     from scripts.summary_emitter import emit_summary
 except ImportError:
-    from summary_emitter import emit_summary
+    try:
+        from summary_emitter import emit_summary
+    except ImportError:
+        import importlib.util as _importlib_util
+
+        _se_path = Path(__file__).resolve().parent / "summary_emitter.py"
+        if _se_path.is_file():
+            _se_spec = _importlib_util.spec_from_file_location("summary_emitter", _se_path)
+            if _se_spec and _se_spec.loader:
+                _se_mod = _importlib_util.module_from_spec(_se_spec)
+                _se_spec.loader.exec_module(_se_mod)
+                emit_summary = _se_mod.emit_summary
+            else:
+                def emit_summary(data: dict[str, int]) -> None:  # type: ignore[misc]
+                    print(json.dumps(data))
+        else:
+            def emit_summary(data: dict[str, int]) -> None:  # type: ignore[misc]
+                print(json.dumps(data))
 
 IGNORED_DIRS: frozenset[str] = frozenset(
     {".git", ".ops", "__pycache__", ".venv", "venv", "node_modules", ".pytest_cache"}
 )
+
+DURABILITY_HIGH = "HIGH"
+DURABILITY_MEDIUM = "MEDIUM"
+DURABILITY_LOW = "LOW"
+
+_HIGH_DURABILITY_FILES: frozenset[str] = frozenset(
+    {
+        "pyproject.toml",
+        "plugin.json",
+        "hooks.json",
+        "fractalpus.config.json",
+        "fractalpus.config.schema.json",
+        "AGENTS.md",
+        ".ops/fractalpus.json",
+    }
+)
+_HIGH_DURABILITY_PREFIXES: tuple[str, ...] = (
+    "schemas/",
+    ".github/workflows/",
+    "hooks/",
+    "rules/",
+)
+_MEDIUM_DURABILITY_PREFIXES: tuple[str, ...] = (
+    "fractalpus/",
+    "scripts/",
+)
+
+
+def _strip_leading_dot_slash(path_str: str) -> str:
+    """Normalize backslashes to forward slashes and strip leading ``./`` safely."""
+    norm = path_str.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def classify_durability(rel_path: str) -> str:
+    """Classify a repository-relative path into Salsa durability tiers (HIGH/MEDIUM/LOW)."""
+    norm = _strip_leading_dot_slash(rel_path)
+    if norm in _HIGH_DURABILITY_FILES or any(
+        norm.startswith(prefix) for prefix in _HIGH_DURABILITY_PREFIXES
+    ):
+        return DURABILITY_HIGH
+    if any(norm.startswith(prefix) for prefix in _MEDIUM_DURABILITY_PREFIXES):
+        return DURABILITY_MEDIUM
+    return DURABILITY_LOW
 
 _THRESHOLD_KEYWORDS: tuple[str, ...] = (
     "threshold",
@@ -614,7 +677,14 @@ class RepoGraph:
             self.repo_root = Path(repo_root).resolve()
 
         self._conn = sqlite3.connect(str(self.db_path))
+        self.last_stats: dict[str, int] = {
+            "backdated_count": 0,
+            "semantic_changed_count": 0,
+            "durability_skipped_high": 0,
+            "skipped_unchanged": 0,
+        }
         try:
+            self._conn.execute("PRAGMA busy_timeout = 5000;")
             row = self._conn.execute("PRAGMA journal_mode;").fetchone()
             if not row or str(row[0]).lower() != "wal":
                 self._conn.execute("PRAGMA journal_mode=WAL;")
@@ -649,12 +719,14 @@ class RepoGraph:
         required_indexes = {
             "idx_edges_resolved_to_qual",
             "idx_edges_from_qual",
+            "idx_edges_to_name",
             "idx_symbols_rel_path",
             "idx_symbols_name",
         }
         if required_tables.issubset(existing_objs) and required_indexes.issubset(
             existing_objs
         ):
+            self._migrate_schema()
             return
 
         self._conn.executescript(
@@ -663,7 +735,10 @@ class RepoGraph:
                 rel_path TEXT PRIMARY KEY,
                 mtime_ns INTEGER NOT NULL,
                 content_sha256 TEXT NOT NULL,
-                ast_sha256 TEXT NOT NULL
+                ast_sha256 TEXT NOT NULL,
+                durability TEXT NOT NULL DEFAULT 'MEDIUM',
+                changed_at INTEGER NOT NULL DEFAULT 1,
+                verified_at INTEGER NOT NULL DEFAULT 1
             );
             CREATE TABLE IF NOT EXISTS symbols (
                 qual_id TEXT PRIMARY KEY,
@@ -703,13 +778,84 @@ class RepoGraph:
                 ON edges(resolved, to_qual, from_qual, kind);
             CREATE INDEX IF NOT EXISTS idx_edges_from_qual
                 ON edges(from_qual, resolved, kind, to_qual);
+            CREATE INDEX IF NOT EXISTS idx_edges_to_name
+                ON edges(to_name);
             CREATE INDEX IF NOT EXISTS idx_symbols_rel_path
                 ON symbols(rel_path);
             CREATE INDEX IF NOT EXISTS idx_symbols_name
                 ON symbols(name);
             """
         )
+        self._migrate_schema()
         self._conn.commit()
+
+    def _migrate_schema(self) -> None:
+        """Idempotently migrate legacy DBs to include Salsa columns and indexes."""
+        cols = {
+            row[1]
+            for row in self._conn.execute("PRAGMA table_info(files)").fetchall()
+        }
+        changed = False
+        if "durability" not in cols:
+            self._conn.execute(
+                "ALTER TABLE files ADD COLUMN durability TEXT NOT NULL DEFAULT 'MEDIUM'"
+            )
+            changed = True
+        if "changed_at" not in cols:
+            self._conn.execute(
+                "ALTER TABLE files ADD COLUMN changed_at INTEGER NOT NULL DEFAULT 1"
+            )
+            changed = True
+        if "verified_at" not in cols:
+            self._conn.execute(
+                "ALTER TABLE files ADD COLUMN verified_at INTEGER NOT NULL DEFAULT 1"
+            )
+            changed = True
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_edges_to_name ON edges(to_name)"
+        )
+        if changed:
+            self._conn.commit()
+
+    def _current_revision(self) -> int:
+        """Return the current Salsa revision integer from graph_meta (default 0)."""
+        row = self._conn.execute(
+            "SELECT value FROM graph_meta WHERE key = 'revision'"
+        ).fetchone()
+        if row is None:
+            return 0
+        try:
+            return int(row[0])
+        except (TypeError, ValueError):
+            return 0
+
+    def _bump_revision(self) -> int:
+        """Increment and persist the Salsa revision integer in graph_meta."""
+        next_rev = self._current_revision() + 1
+        self._conn.execute(
+            "INSERT OR REPLACE INTO graph_meta (key, value) VALUES ('revision', ?)",
+            (str(next_rev),),
+        )
+        return next_rev
+
+    def get_file_meta(self, rel_path: str) -> dict[str, object] | None:
+        """Return stored file metadata and Salsa revision/durability fields."""
+        norm = _strip_leading_dot_slash(rel_path)
+        row = self._conn.execute(
+            "SELECT mtime_ns, content_sha256, ast_sha256, durability, changed_at, verified_at "
+            "FROM files WHERE rel_path = ?",
+            (norm,),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "mtime_ns": row[0],
+            "content_sha256": row[1],
+            "ast_sha256": row[2],
+            "durability": row[3],
+            "changed_at": row[4],
+            "verified_at": row[5],
+        }
 
     def close(self) -> None:
         """Close the underlying SQLite connection."""
@@ -747,11 +893,28 @@ class RepoGraph:
             (f"{rel_path}::", f"{rel_path}:;"),
         )
 
-    def _insert_parsed_file(self, parsed: _ParsedFile) -> None:
+    def _insert_parsed_file(
+        self,
+        parsed: _ParsedFile,
+        *,
+        revision: int = 1,
+        durability: str | None = None,
+    ) -> None:
         cur = self._conn.cursor()
+        dur = durability if durability is not None else classify_durability(parsed.rel_path)
         cur.execute(
-            "INSERT INTO files (rel_path, mtime_ns, content_sha256, ast_sha256) VALUES (?, ?, ?, ?)",
-            (parsed.rel_path, parsed.mtime_ns, parsed.content_sha256, parsed.ast_sha256),
+            "INSERT INTO files "
+            "(rel_path, mtime_ns, content_sha256, ast_sha256, durability, changed_at, verified_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                parsed.rel_path,
+                parsed.mtime_ns,
+                parsed.content_sha256,
+                parsed.ast_sha256,
+                dur,
+                revision,
+                revision,
+            ),
         )
         for sym in parsed.symbols:
             cur.execute(
@@ -955,6 +1118,7 @@ class RepoGraph:
         self.repo_root = root
 
         cur = self._conn.cursor()
+        rev = self._bump_revision()
         cur.execute("DELETE FROM graph_meta WHERE key = 'build_complete'")
         cur.execute("DELETE FROM symbols_fts")
         cur.execute("DELETE FROM edges")
@@ -964,19 +1128,33 @@ class RepoGraph:
 
         alias_cache: dict[str, dict[str, dict[str, tuple[str, str]]]] = {}
         parsed_count = 0
+        seen_durabilities: set[str] = set()
         for rel_path in _walk_python_files(root):
             parsed = _parse_python_file(root / rel_path, rel_path)
             if parsed is None:
                 continue
-            self._insert_parsed_file(parsed)
+            dur = classify_durability(rel_path)
+            seen_durabilities.add(dur)
+            self._insert_parsed_file(parsed, revision=rev, durability=dur)
             alias_cache[rel_path] = parsed.import_aliases
             parsed_count += 1
 
         self._resolve_edges(alias_cache, rowids_to_resolve=None)
+        for dur in seen_durabilities:
+            cur.execute(
+                "INSERT OR REPLACE INTO graph_meta (key, value) VALUES (?, ?)",
+                (f"rev_{dur}", str(rev)),
+            )
         cur.execute(
             "INSERT OR REPLACE INTO graph_meta (key, value) VALUES ('build_complete', '1')"
         )
         self._conn.commit()
+        self.last_stats = {
+            "backdated_count": 0,
+            "semantic_changed_count": parsed_count,
+            "durability_skipped_high": 0,
+            "skipped_unchanged": 0,
+        }
         return parsed_count
 
     def is_build_complete(self) -> bool:
@@ -1007,30 +1185,60 @@ class RepoGraph:
             seen_norm.add(rel)
             normalized.append(rel)
 
+        self.last_stats = {
+            "backdated_count": 0,
+            "semantic_changed_count": 0,
+            "durability_skipped_high": 0,
+            "skipped_unchanged": 0,
+        }
         if not normalized:
             return 0
 
+        all_low_durability = all(
+            classify_durability(rel) == DURABILITY_LOW for rel in normalized
+        )
+
         cur = self._conn.cursor()
-        existing_meta: dict[str, tuple[int, str]] = {}
+        existing_meta: dict[str, tuple[int, str, str, str, int, int]] = {}
         for idx in range(0, len(normalized), 500):
             chunk = normalized[idx : idx + 500]
             placeholders = ",".join("?" for _ in chunk)
             for row in cur.execute(
-                f"SELECT rel_path, mtime_ns, content_sha256 FROM files WHERE rel_path IN ({placeholders})",
+                f"SELECT rel_path, mtime_ns, content_sha256, ast_sha256, "
+                f"durability, changed_at, verified_at FROM files WHERE rel_path IN ({placeholders})",
                 chunk,
             ).fetchall():
-                existing_meta[row[0]] = (row[1], row[2])
+                existing_meta[row[0]] = (row[1], row[2], row[3], row[4], row[5], row[6])
 
         alias_cache: dict[str, dict[str, dict[str, tuple[str, str]]]] = {}
         touched_files: set[str] = set()
         delta_sym_names: set[str] = set()
         added_or_deleted_stems: set[str] = set()
         parsed_count = 0
+        backdated_count = 0
+        semantic_changed_count = 0
+        durability_skipped_high = 0
+        skipped_unchanged = 0
+        next_rev: int | None = None
+        changed_durabilities: set[str] = set()
+
+        def _ensure_rev() -> int:
+            nonlocal next_rev
+            if next_rev is None:
+                next_rev = self._bump_revision()
+            return next_rev
 
         for rel in normalized:
+            dur = classify_durability(rel)
+            if all_low_durability and dur == DURABILITY_HIGH:
+                durability_skipped_high += 1
+                continue
+
             full = root / rel
             if not full.is_file():
                 if rel in existing_meta:
+                    _ensure_rev()
+                    changed_durabilities.add(dur)
                     for (name,) in cur.execute(
                         "SELECT name FROM symbols WHERE rel_path = ?", (rel,)
                     ).fetchall():
@@ -1051,8 +1259,28 @@ class RepoGraph:
 
             content_sha = hashlib.sha256(raw_bytes).hexdigest()
             prev = existing_meta.get(rel)
-            if prev is not None and prev == (stat.st_mtime_ns, content_sha):
+            if prev is not None and (prev[0], prev[1]) == (stat.st_mtime_ns, content_sha):
+                skipped_unchanged += 1
                 continue
+
+            parsed = _parse_python_file(
+                full, rel, raw_bytes=raw_bytes, mtime_ns=stat.st_mtime_ns
+            )
+            if parsed is not None and prev is not None and parsed.ast_sha256 == prev[2]:
+                # Salsa early-cutoff backdating: whitespace/comment-only edit keeps changed_at unchanged.
+                verified_rev = self._current_revision() + 1
+                if next_rev is not None:
+                    verified_rev = next_rev
+                cur.execute(
+                    "UPDATE files SET mtime_ns = ?, content_sha256 = ?, durability = ?, verified_at = ? "
+                    "WHERE rel_path = ?",
+                    (stat.st_mtime_ns, content_sha, dur, verified_rev, rel),
+                )
+                backdated_count += 1
+                continue
+
+            rev = _ensure_rev()
+            changed_durabilities.add(dur)
 
             # Collect old (name, qual_id) pairs before deleting
             old_syms = set(
@@ -1067,15 +1295,13 @@ class RepoGraph:
                     added_or_deleted_stems.add(p.parent.name)
 
             self._delete_file_rows(rel)
-            parsed = _parse_python_file(
-                full, rel, raw_bytes=raw_bytes, mtime_ns=stat.st_mtime_ns
-            )
             new_syms: set[tuple[str, str]] = set()
             if parsed is not None:
-                self._insert_parsed_file(parsed)
+                self._insert_parsed_file(parsed, revision=rev, durability=dur)
                 alias_cache[rel] = parsed.import_aliases
                 new_syms = {(sym.name, sym.qual_id) for sym in parsed.symbols}
                 parsed_count += 1
+                semantic_changed_count += 1
             elif prev is not None:
                 p = Path(rel)
                 added_or_deleted_stems.add(p.stem)
@@ -1086,7 +1312,16 @@ class RepoGraph:
                 delta_sym_names.add(name)
             touched_files.add(rel)
 
+        self.last_stats = {
+            "backdated_count": backdated_count,
+            "semantic_changed_count": semantic_changed_count,
+            "durability_skipped_high": durability_skipped_high,
+            "skipped_unchanged": skipped_unchanged,
+        }
+
         if not touched_files:
+            if backdated_count > 0:
+                self._conn.commit()
             return 0
 
         # Collect rowids of all edges that could be affected by touched_files
@@ -1141,8 +1376,38 @@ class RepoGraph:
                 rowids_to_resolve.add(rowid)
 
         self._resolve_edges(alias_cache, rowids_to_resolve=list(rowids_to_resolve))
+        if next_rev is not None:
+            for dur in changed_durabilities:
+                cur.execute(
+                    "INSERT OR REPLACE INTO graph_meta (key, value) VALUES (?, ?)",
+                    (f"rev_{dur}", str(next_rev)),
+                )
         self._conn.commit()
         return parsed_count
+
+    def refresh_by_durability(
+        self,
+        changed_paths: Iterable[str | Path],
+        repo_root: Path | str | None = None,
+    ) -> dict[str, int]:
+        """Run incremental update and return Salsa durability/backdating metrics."""
+        paths = list(changed_paths)
+        root = Path(repo_root).resolve() if repo_root is not None else self.repo_root
+        all_low = True
+        for raw_path in paths:
+            rel = _to_posix_rel(raw_path, root)
+            if rel is not None and classify_durability(rel) != DURABILITY_LOW:
+                all_low = False
+                break
+        parsed_count = self.update_incremental(paths, repo_root=root)
+        return {
+            "parsed_count": parsed_count,
+            "backdated_count": self.last_stats.get("backdated_count", 0),
+            "semantic_changed_count": self.last_stats.get("semantic_changed_count", 0),
+            "durability_skipped_high": self.last_stats.get("durability_skipped_high", 0),
+            "revision": self._current_revision(),
+            "high_durability_scanned": 0 if all_low else 1,
+        }
 
     def search_bm25f(self, query: str, limit: int = 10) -> list[SearchHit]:
         """Search indexed symbols using weighted FTS5 BM25F with confidence scoring."""
@@ -1246,7 +1511,7 @@ class RepoGraph:
         for raw_path in rel_paths:
             rel = _to_posix_rel(raw_path, self.repo_root)
             if rel is None:
-                fallback = str(raw_path).replace("\\", "/").lstrip("./")
+                fallback = _strip_leading_dot_slash(str(raw_path))
                 if fallback:
                     rel = fallback
             if rel and rel not in visited:

@@ -298,3 +298,47 @@ def test_models_show_displays_hydrogen_in_banned(tmp_path: Path) -> None:
     res_text = _run_cli(["models", "show", "--repo", str(repo)])
     assert res_text.returncode == 0, res_text.stderr
     assert "hydrogen" in res_text.stdout.lower()
+
+
+def test_cul_visual_qa_exposed_in_primitive_gaps(tmp_path: Path) -> None:
+    repo = tmp_path / "cul_repo"
+    repo.mkdir()
+    gaps = analyze_primitive_gaps(repo)
+    by_name = {g["primitive"]: g for g in gaps}
+    assert "cul_visual_qa" in by_name
+    assert by_name["cul_visual_qa"]["status"] in ("missing", "configured", "under_utilized")
+
+
+def test_export_harness_bridges_inverted_markers_fail_closed(tmp_path: Path) -> None:
+    repo = tmp_path / "inverted_repo"
+    repo.mkdir()
+    (repo / "AGENTS.md").write_text("# AGENTS\n", encoding="utf-8")
+    corrupt_content = f"header\n{BRIDGE_END}\nmiddle\n{BRIDGE_START}\nfooter\n"
+    claude_path = repo / "CLAUDE.md"
+    claude_path.write_text(corrupt_content, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="(?i)inverted|marker|order"):
+        export_harness_bridges(repo, harnesses=["claude"])
+
+    # Original file content must remain completely untouched
+    assert claude_path.read_text(encoding="utf-8") == corrupt_content
+
+
+def test_export_harness_bridges_atomic_write_leaves_no_temp_files(tmp_path: Path) -> None:
+    repo = tmp_path / "atomic_repo"
+    repo.mkdir()
+    (repo / "AGENTS.md").write_text("# AGENTS\n", encoding="utf-8")
+
+    res = export_harness_bridges(repo, harnesses=["codex", "claude", "cursor"])
+    assert res["ok"] is True
+    assert res["exit_code"] == 0
+
+    for parent in (repo, repo / ".codex", repo / ".cursor" / "rules"):
+        leftovers = [p.name for p in parent.iterdir() if p.name.endswith(".tmp") or ".tmp" in p.name]
+        assert leftovers == []
+
+
+def test_capability_discovery_worktree_gc_reference() -> None:
+    cap_src = (REPO_ROOT / "fractalpus" / "capability_discovery.py").read_text(encoding="utf-8")
+    assert "scripts/worktree_gc.py" not in cap_src
+

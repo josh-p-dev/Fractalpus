@@ -32,6 +32,7 @@ from fractalpus.frontier_arena_v2 import (
     SuiteState,
     SuiteStatus,
     TrialOutcome,
+    check_budget_parity,
     wilson_lower_bound,
 )
 from fractalpus.pivot_controller import (
@@ -240,12 +241,12 @@ class TestLeaderboardAndParetoRanking:
         assert arena.check_saturation("dead_suite") is not None
 
         # On live_suite: arm_fast dominates arm_dom; arm_best has higher quality at higher cost/latency
-        arena.record_outcome(TrialOutcome("arm_fast", "live_suite", "live_suite_t0", True, 0.01, 80.0))
-        arena.record_outcome(TrialOutcome("arm_fast", "live_suite", "live_suite_t0", False, 0.01, 80.0))
-        arena.record_outcome(TrialOutcome("arm_dom", "live_suite", "live_suite_t0", True, 0.05, 200.0))
-        arena.record_outcome(TrialOutcome("arm_dom", "live_suite", "live_suite_t0", False, 0.05, 200.0))
-        arena.record_outcome(TrialOutcome("arm_best", "live_suite", "live_suite_t0", True, 0.10, 300.0))
-        arena.record_outcome(TrialOutcome("arm_best", "live_suite", "live_suite_t0", True, 0.10, 300.0))
+        arena.record_outcome(TrialOutcome("arm_fast", "live_suite", "live_suite_t1", True, 0.01, 80.0))
+        arena.record_outcome(TrialOutcome("arm_fast", "live_suite", "live_suite_t1", False, 0.01, 80.0))
+        arena.record_outcome(TrialOutcome("arm_dom", "live_suite", "live_suite_t1", True, 0.05, 200.0))
+        arena.record_outcome(TrialOutcome("arm_dom", "live_suite", "live_suite_t1", False, 0.05, 200.0))
+        arena.record_outcome(TrialOutcome("arm_best", "live_suite", "live_suite_t1", True, 0.10, 300.0))
+        arena.record_outcome(TrialOutcome("arm_best", "live_suite", "live_suite_t1", True, 0.10, 300.0))
 
         lb = arena.compute_leaderboard(honesty_tag="unit_verified")
         assert isinstance(lb, FrontierLeaderboard)
@@ -503,3 +504,135 @@ class TestP1RegressionSuite:
         # Late outcome arriving after GRAVEYARDED must not raise ValueError or create duplicate successor
         arena.record_outcome(TrialOutcome("arm_a", "late_suite", "late_suite_t0", True, 0.01, 100.0))
         assert arena.check_saturation("late_suite") == receipt
+
+
+class TestP0HardeningNegativeControls:
+    def test_arena_task_prompt_dict_and_default_to_dict_exclude_witness_and_canary(self) -> None:
+        task = _make_task("leak_suite", 7)
+        prompt_d = task.to_prompt_dict()
+        default_d = task.to_dict()
+        full_d = task.to_dict(include_witness=True)
+
+        assert "witness_solution" not in prompt_d
+        assert "contamination_canary" not in prompt_d["metadata"]
+        assert "witness_solution" not in default_d
+        assert "contamination_canary" not in default_d["metadata"]
+        assert full_d["witness_solution"] == 7
+        assert full_d["metadata"]["contamination_canary"] == "canary_leak_suite_7"
+
+    def test_spoofed_program_sha256_rejected(self) -> None:
+        arena = FrontierArenaV2()
+        spoofed = ArenaTask(
+            task_id="spoof_t0",
+            suite_id="spoof_suite",
+            domain="swe",
+            difficulty=0.5,
+            canary_hash=_sha("spoof_canary"),
+            prompt_or_ast={"op": "CONST", "value": 42},
+            witness_solution=42,
+            metadata={"program_sha256": "0" * 64},
+        )
+        with pytest.raises(ValueError, match="Spoofed program_sha256"):
+            arena.register_suite("spoof_suite", "swe", [spoofed])
+
+    def test_replenish_suite_without_verifier_votes_rejected(self) -> None:
+        arena = FrontierArenaV2(min_trials=10)
+        arena.register_suite("novote_suite", "swe", [_make_task("novote_suite", 0)])
+        for _ in range(10):
+            arena.record_outcome(TrialOutcome("a", "novote_suite", "novote_suite_t0", True, 0.01, 100.0))
+            arena.record_outcome(TrialOutcome("b", "novote_suite", "novote_suite_t0", True, 0.02, 120.0))
+        assert arena.check_saturation("novote_suite") is not None
+
+        with pytest.raises(ValueError, match="verifier_votes is required"):
+            arena.replenish_suite("novote_suite", verifier_votes=None)
+
+    def test_step_lifecycle_without_verifier_votes_on_saturation_rejected(self) -> None:
+        arena = FrontierArenaV2(min_trials=10)
+        arena.register_suite("step_novote", "swe", [_make_task("step_novote", 0)])
+        outcomes = []
+        for _ in range(10):
+            outcomes.append(TrialOutcome("a", "step_novote", "step_novote_t0", True, 0.01, 100.0))
+            outcomes.append(TrialOutcome("b", "step_novote", "step_novote_t0", True, 0.02, 120.0))
+        with pytest.raises(ValueError, match="verifier_votes is required"):
+            arena.step_lifecycle(outcomes, verifier_votes=None)
+
+    def test_same_family_prefix_variants_rejected_by_quorum(self) -> None:
+        arena = FrontierArenaV2(min_trials=10)
+        arena.register_suite("prefix_suite", "swe", [_make_task("prefix_suite", 0)])
+        for _ in range(10):
+            arena.record_outcome(TrialOutcome("a", "prefix_suite", "prefix_suite_t0", True, 0.01, 100.0))
+            arena.record_outcome(TrialOutcome("b", "prefix_suite", "prefix_suite_t0", True, 0.02, 120.0))
+        assert arena.check_saturation("prefix_suite") is not None
+
+        votes = [
+            Vote("v1", "gemini-2.5-pro", "APPROVE", "ok"),
+            Vote("v2", "gemini-flash", "APPROVE", "ok"),
+        ]
+        with pytest.raises(ValueError, match="quorum failed"):
+            arena.replenish_suite("prefix_suite", verifier_votes=votes)
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"cost_usd": -0.01},
+            {"compute_cost": -1.0},
+            {"latency_ms": -5.0},
+            {"input_tokens": -1},
+            {"output_tokens": -1},
+            {"total_tokens": -1},
+        ],
+    )
+    def test_negative_trial_outcome_metrics_rejected(self, kwargs: dict) -> None:
+        base = {
+            "arm_id": "a",
+            "suite_id": "s",
+            "task_id": "t",
+            "passed": True,
+            "cost_usd": 0.0,
+            "latency_ms": 0.0,
+        }
+        base.update(kwargs)
+        with pytest.raises(ValueError):
+            TrialOutcome(**base)
+
+    def test_trial_outcome_auto_sums_tokens_and_budget_parity(self) -> None:
+        outcome = TrialOutcome(
+            "a",
+            "s",
+            "t",
+            True,
+            0.01,
+            10.0,
+            input_tokens=120,
+            output_tokens=80,
+        )
+        assert outcome.total_tokens == 200
+
+        ok_parity, ratio_ok = check_budget_parity(1000, 960, max_ratio=0.05)
+        assert ok_parity is True
+        assert ratio_ok == pytest.approx(0.04)
+
+        bad_parity, ratio_bad = check_budget_parity(1000, 900, max_ratio=0.05)
+        assert bad_parity is False
+        assert ratio_bad == pytest.approx(0.10)
+
+    def test_unknown_task_id_rejected_in_record_outcome(self) -> None:
+        arena = FrontierArenaV2()
+        arena.register_suite("s_task", "swe", [_make_task("s_task", 0)])
+        with pytest.raises(ValueError, match="Unknown task_id"):
+            arena.record_outcome(TrialOutcome("a", "s_task", "nonexistent_task", True, 0.01, 10.0))
+
+    def test_live_verified_requires_provenance_receipt(self) -> None:
+        arena = FrontierArenaV2()
+        arena.register_suite("s_live", "swe", [_make_task("s_live", 0)])
+        arena.record_outcome(TrialOutcome("a", "s_live", "s_live_t0", True, 0.01, 10.0))
+
+        with pytest.raises(ValueError, match="run_receipt"):
+            arena.compute_leaderboard(honesty_tag="live_verified")
+
+        lb = arena.compute_leaderboard(
+            honesty_tag="live_verified",
+            run_receipt={"receipt_sha256": _sha("run"), "provenance": "unit_test_fixture"},
+        )
+        assert lb.honesty_tag == "live_verified"
+        assert lb.run_receipt is not None

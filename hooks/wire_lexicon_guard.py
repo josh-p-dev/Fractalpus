@@ -14,11 +14,11 @@ Design principle (generation-time priming > post-hoc retry blocking):
 Environment variable `FRACTALPUS_WIRE_ENFORCE`:
   - `0`      : disabled (allow, exit 0 immediately, no audit write).
   - `audit`  : (default) logs token metrics to `.ops/wire_audit.jsonl`, exits 0.
-  - `1`      : blocks verbose non-FWP prose & malformed FWP headers in
-               `send_message` (exit 2 + JSON); fails open on malformed stdin
-               or unknown mode values.
-  - `strict` : same blocking rules as `1`, plus fails closed (exit 2) on
-               malformed stdin JSON.
+  - `1`      : denies verbose non-FWP prose & malformed FWP headers in
+               `send_message` (exit 0 + deny JSON); fails open on malformed
+               stdin or unknown mode values.
+  - `strict` : same deny rules as `1`, plus fails closed (exit 0 + deny JSON)
+               on malformed stdin JSON.
 
 Only agent-to-agent `send_message` tool calls are inspected. Human-facing
 responses and all other tools are immediately allowed (exit 0, <1ms).
@@ -35,6 +35,28 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import importlib.util
+
+try:
+    from hooks._hook_envelope import (
+        detect_harness,
+        format_hook_response,
+        resolve_ops_dir,
+        resolve_shifts_dir,
+    )
+except ImportError:
+    _env_path = Path(__file__).resolve().parent / "_hook_envelope.py"
+    _env_spec = importlib.util.spec_from_file_location("hooks._hook_envelope", _env_path)
+    if _env_spec is None or _env_spec.loader is None:
+        raise ImportError(f"Cannot load _hook_envelope from {_env_path}")
+    _env_mod = importlib.util.module_from_spec(_env_spec)
+    sys.modules.setdefault("hooks._hook_envelope", _env_mod)
+    _env_spec.loader.exec_module(_env_mod)
+    detect_harness = _env_mod.detect_harness
+    format_hook_response = _env_mod.format_hook_response
+    resolve_ops_dir = _env_mod.resolve_ops_dir
+    resolve_shifts_dir = _env_mod.resolve_shifts_dir
+
 VERBOSE_PROSE_TOKEN_THRESHOLD = 24
 VERBOSE_PROSE_CHAR_THRESHOLD = 120
 DEFAULT_AUDIT_PATH = Path(".ops") / "wire_audit.jsonl"
@@ -44,7 +66,6 @@ VALID_MODES = frozenset({"0", "1", "audit", "strict"})
 _MESSAGE_KEYS = ("Message", "message", "content", "text", "body")
 _FWP_PREFIXES = ("!FWP1@", "!FWP1T@", "!FWP3|")
 _FWP_LIKE_PREFIX_RE = re.compile(r"^!FWP(?:1T?|3)\b|^!FWP(?:1T?|3)[@|]")
-_TOOL_BASENAME_SPLIT_RE = re.compile(r"[/.:]+|__")
 # BPE-style fast subword tokenizer: splits words, numbers, and individual
 # punctuation/symbol chars separately so symbol soup is penalized honestly
 # rather than underestimated via `len // 4`.
@@ -122,6 +143,18 @@ def _extract_recipient(args: dict[str, Any]) -> str:
     return ""
 
 
+def _extract_repo_root_hint(payload: dict[str, Any] | None) -> str | None:
+    if not isinstance(payload, dict):
+        return None
+    cwd = payload.get("cwd")
+    if isinstance(cwd, str) and cwd.strip():
+        return cwd.strip()
+    ws = payload.get("workspacePaths")
+    if isinstance(ws, list) and ws and isinstance(ws[0], str) and ws[0].strip():
+        return ws[0].strip()
+    return None
+
+
 def _check_recipient_uuid(
     recipient: str,
     payload: dict[str, Any],
@@ -134,7 +167,11 @@ def _check_recipient_uuid(
     """
     if not recipient or not _UUID_LIKE_RE.match(recipient):
         return None, ""
-    target_dir = shifts_dir if shifts_dir is not None else DEFAULT_SHIFTS_DIR
+    target_dir = (
+        shifts_dir
+        if shifts_dir is not None
+        else resolve_shifts_dir(_extract_repo_root_hint(payload))
+    )
     if not target_dir.is_dir():
         return None, ""
     try:
@@ -146,7 +183,8 @@ def _check_recipient_uuid(
 
     rec_low = recipient.lower()
     caller_id = str(
-        payload.get("conversation_id")
+        payload.get("conversationId")
+        or payload.get("conversation_id")
         or payload.get("session_id")
         or payload.get("sender")
         or ""
@@ -305,8 +343,16 @@ def _validate_fwp_message(text: str) -> tuple[bool, str]:
     return False, "Malformed FWP prefix (expected !FWP1@, !FWP1T@, or !FWP3|)"
 
 
-def _append_audit_record(audit_path: Path | None, record: dict[str, Any]) -> None:
-    target = audit_path if audit_path is not None else DEFAULT_AUDIT_PATH
+def _append_audit_record(
+    audit_path: Path | None,
+    record: dict[str, Any],
+    payload: dict[str, Any] | None = None,
+) -> None:
+    target = (
+        audit_path
+        if audit_path is not None
+        else resolve_ops_dir(_extract_repo_root_hint(payload)) / "wire_audit.jsonl"
+    )
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open("a", encoding="utf-8") as fh:
@@ -407,10 +453,14 @@ def evaluate_hook_payload(
         recipient = _extract_recipient(args)
         suggested_uuid, slot = _check_recipient_uuid(recipient, payload)
         if suggested_uuid is not None:
+            enforce_block = effective_mode in ("1", "strict")
             reason = (
                 f"Recipient {recipient} not found in shifts index. "
                 f"Did you mean {suggested_uuid} (slot={slot})?"
             )
+            if not enforce_block:
+                reason = f"Warning: {reason}"
+            uuid_decision = "deny" if enforce_block else "allow"
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
             audit_record = {
                 "timestamp_utc": datetime.now(timezone.utc).isoformat(),
@@ -424,15 +474,15 @@ def evaluate_hook_payload(
                 "estimated_savings_tokens": 0,
                 "generation_time_primed": False,
                 "gen2_shorthand_default": GEN2_SHORTHAND_DEFAULT,
-                "decision": "block",
+                "decision": uuid_decision,
                 "retry_overhead_tokens": 0,
                 "latency_ms": latency_ms,
                 "reason": reason,
             }
-            _append_audit_record(audit_path, audit_record)
-            return {
-                "decision": "block",
-                "exit_code": 2,
+            _append_audit_record(audit_path, audit_record, payload)
+            result_uuid: dict[str, Any] = {
+                "decision": uuid_decision,
+                "exit_code": 0,
                 "mode": effective_mode,
                 "tool_name": tool_name,
                 "is_fwp": False,
@@ -445,9 +495,11 @@ def evaluate_hook_payload(
                 "gen2_shorthand_default": GEN2_SHORTHAND_DEFAULT,
                 "latency_ms": latency_ms,
                 "reason": reason,
-                "example_wire": EXAMPLE_WIRE,
-                "suggestion": reason,
             }
+            if enforce_block:
+                result_uuid["example_wire"] = EXAMPLE_WIRE
+                result_uuid["suggestion"] = reason
+            return result_uuid
 
     text = _extract_message_text(args).strip()
     is_fwp_prefix = text.startswith(_FWP_PREFIXES)
@@ -470,8 +522,8 @@ def evaluate_hook_payload(
         if not valid:
             reason = f"Malformed FWP message: {err}. {_PRIMING_NOTE}"
             if enforce_block:
-                decision = "block"
-                exit_code = 2
+                decision = "deny"
+                exit_code = 0
                 block_feedback_tokens = estimate_bpe_tokens(reason) + estimate_bpe_tokens(EXAMPLE_WIRE)
                 retry_overhead_tokens = msg_tokens + block_feedback_tokens
             else:
@@ -490,8 +542,8 @@ def evaluate_hook_payload(
                 f"{VERBOSE_PROSE_CHAR_THRESHOLD} chars). {_PRIMING_NOTE}"
             )
             if enforce_block:
-                decision = "block"
-                exit_code = 2
+                decision = "deny"
+                exit_code = 0
                 block_feedback_tokens = estimate_bpe_tokens(reason) + estimate_bpe_tokens(EXAMPLE_WIRE)
                 retry_overhead_tokens = msg_tokens + block_feedback_tokens
         else:
@@ -516,7 +568,7 @@ def evaluate_hook_payload(
         "latency_ms": latency_ms,
         "reason": reason,
     }
-    _append_audit_record(audit_path, audit_record)
+    _append_audit_record(audit_path, audit_record, payload)
 
     result: dict[str, Any] = {
         "decision": decision,
@@ -534,7 +586,7 @@ def evaluate_hook_payload(
         "latency_ms": latency_ms,
         "reason": reason,
     }
-    if decision == "block":
+    if decision == "deny":
         result["example_wire"] = EXAMPLE_WIRE
         result["suggestion"] = (
             f"Format agent-to-agent send_message payloads as FWP wire frames "
@@ -553,36 +605,39 @@ def main() -> int:
         payload = json.loads(raw_stdin)
     except Exception as exc:
         if effective_mode == "strict" and mode_known:
-            err_out = {
-                "decision": "block",
-                "reason": f"Malformed hook payload JSON in strict mode: {exc}. {_PRIMING_NOTE}",
-                "example_wire": EXAMPLE_WIRE,
-                "retry_overhead_tokens": 0,
-            }
+            reason = f"Malformed hook payload JSON in strict mode: {exc}. {_PRIMING_NOTE}"
+            err_out = format_hook_response(
+                decision="deny",
+                reason=reason,
+                harness=detect_harness({}),
+                event_type="PreToolUse",
+            )
             sys.stdout.write(json.dumps(err_out) + "\n")
-            return 2
+            return 0
         return 0
 
     if not isinstance(payload, dict):
         if effective_mode == "strict" and mode_known:
-            err_out = {
-                "decision": "block",
-                "reason": f"Hook payload must be a JSON object in strict mode. {_PRIMING_NOTE}",
-                "example_wire": EXAMPLE_WIRE,
-                "retry_overhead_tokens": 0,
-            }
+            reason = f"Hook payload must be a JSON object in strict mode. {_PRIMING_NOTE}"
+            err_out = format_hook_response(
+                decision="deny",
+                reason=reason,
+                harness=detect_harness({}),
+                event_type="PreToolUse",
+            )
             sys.stdout.write(json.dumps(err_out) + "\n")
-            return 2
+            return 0
         return 0
 
     result = evaluate_hook_payload(payload, mode=effective_mode)
-    if result["decision"] == "block":
-        out = {
-            "decision": "block",
-            "reason": result["reason"],
-            "example_wire": result["example_wire"],
-            "retry_overhead_tokens": result["retry_overhead_tokens"],
-        }
+    if result["decision"] == "deny":
+        harness = detect_harness(payload)
+        out = format_hook_response(
+            decision="deny",
+            reason=result["reason"],
+            harness=harness,
+            event_type="PreToolUse",
+        )
         sys.stdout.write(json.dumps(out) + "\n")
     return int(result["exit_code"])
 

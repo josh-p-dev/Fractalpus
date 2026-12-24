@@ -16,6 +16,7 @@ Covers Frozen Contract C.3 & M-WATCH.md merge-train integration:
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -72,6 +73,33 @@ def _git(repo: Path, *args: str) -> None:
         capture_output=True,
         text=True,
     )
+
+
+_TEMPLATE_REPO_TMP: tempfile.TemporaryDirectory[str] | None = None
+_TEMPLATE_REPO_PATH: Path | None = None
+
+
+def _get_template_repo() -> Path:
+    global _TEMPLATE_REPO_TMP, _TEMPLATE_REPO_PATH
+    if _TEMPLATE_REPO_PATH is not None and _TEMPLATE_REPO_PATH.exists():
+        return _TEMPLATE_REPO_PATH
+    _TEMPLATE_REPO_TMP = tempfile.TemporaryDirectory()
+    _TEMPLATE_REPO_PATH = _make_temp_repo_with_two_branches(Path(_TEMPLATE_REPO_TMP.name))
+    return _TEMPLATE_REPO_PATH
+
+
+def _copy_template_repo(tmp_dir: Path) -> Path:
+    repo = tmp_dir / "repo"
+    shutil.copytree(_get_template_repo(), repo)
+    return repo
+
+
+def tearDownModule() -> None:
+    global _TEMPLATE_REPO_TMP, _TEMPLATE_REPO_PATH
+    if _TEMPLATE_REPO_TMP is not None:
+        _TEMPLATE_REPO_TMP.cleanup()
+        _TEMPLATE_REPO_TMP = None
+        _TEMPLATE_REPO_PATH = None
 
 
 def _make_temp_repo_with_two_branches(tmp_dir: Path) -> Path:
@@ -156,20 +184,22 @@ class TestCrosscheckReceiptAndPolicies(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp_path = Path(self._tmp.name)
-        self.repo = _make_temp_repo_with_two_branches(self.tmp_path)
+        self.repo = _copy_template_repo(self.tmp_path)
         self.wt_root = self.tmp_path / "wt"
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
     def test_receipt_preserves_existing_keys_and_has_crosscheck_result(self) -> None:
-        receipt = merge_train.run_merge_train(
-            branches=["feat-a", "feat-b"],
-            base="main",
-            test_cmd="",
-            repo_root=self.repo,
-            worktree_root=self.wt_root,
-        )
+        fake_mod = _fake_crosscheck_module("no_interaction_in_probes")
+        with mock.patch.dict(sys.modules, {"behavioral_crosscheck": fake_mod}):
+            receipt = merge_train.run_merge_train(
+                branches=["feat-a", "feat-b"],
+                base="main",
+                test_cmd="",
+                repo_root=self.repo,
+                worktree_root=self.wt_root,
+            )
         self.assertTrue(EXPECTED_BASE_RECEIPT_KEYS.issubset(receipt.keys()))
         self.assertEqual(receipt["status"], "pass")
         self.assertIsInstance(receipt["crosscheck_result"], dict)
@@ -200,6 +230,7 @@ class TestCrosscheckReceiptAndPolicies(unittest.TestCase):
                         "run",
                         "--branches", "feat-a", "feat-b",
                         "--base", "main",
+                        "--test-cmd", "",
                         "--repo-root", str(self.repo),
                         "--worktree-root", str(self.wt_root),
                         "--crosscheck",
@@ -223,6 +254,7 @@ class TestCrosscheckReceiptAndPolicies(unittest.TestCase):
                 "run",
                 "--branches", "feat-a", "feat-b",
                 "--base", "main",
+                "--test-cmd", "",
                 "--repo-root", str(self.repo),
                 "--worktree-root", str(self.wt_root),
                 "--crosscheck",
@@ -246,6 +278,7 @@ class TestCrosscheckReceiptAndPolicies(unittest.TestCase):
                         "run",
                         "--branches", "feat-a", "feat-b",
                         "--base", "main",
+                        "--test-cmd", "",
                         "--repo-root", str(self.repo),
                         "--worktree-root", str(self.wt_root),
                         "--crosscheck",
@@ -264,7 +297,7 @@ class TestJevPrGateAdvisoryHook(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp_path = Path(self._tmp.name)
-        self.repo = _make_temp_repo_with_two_branches(self.tmp_path)
+        self.repo = _copy_template_repo(self.tmp_path)
         self.wt_root = self.tmp_path / "wt"
 
     def tearDown(self) -> None:
@@ -369,6 +402,7 @@ class TestJevPrGateAdvisoryHook(unittest.TestCase):
             receipt = merge_train.run_merge_train(
                 branches=["feat-a", "feat-b"],
                 base="main",
+                test_cmd="",
                 repo_root=self.repo,
                 worktree_root=self.wt_root,
                 crosscheck=True,
@@ -389,7 +423,7 @@ class TestEndToEndSyntheticTrace(unittest.TestCase):
     def test_watch_crosscheck_fail_repair_verified_wake(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            repo = _make_temp_repo_with_two_branches(tmp_path)
+            repo = _copy_template_repo(tmp_path)
             wt_root = tmp_path / "wt"
 
             # 1. Watch detects pending candidate branches.
@@ -402,6 +436,7 @@ class TestEndToEndSyntheticTrace(unittest.TestCase):
                 failed_receipt = merge_train.run_merge_train(
                     branches=watch_event["branches"],
                     base="main",
+                    test_cmd="",
                     repo_root=repo,
                     worktree_root=wt_root,
                     crosscheck=True,
@@ -425,6 +460,7 @@ class TestEndToEndSyntheticTrace(unittest.TestCase):
                 verified_receipt = merge_train.run_merge_train(
                     branches=watch_event["branches"],
                     base="main",
+                    test_cmd="",
                     repo_root=repo,
                     worktree_root=wt_root,
                     crosscheck=True,

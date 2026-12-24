@@ -40,6 +40,7 @@ __all__ = [
     "SuiteState",
     "SuiteStatus",
     "TrialOutcome",
+    "check_budget_parity",
     "wilson_lower_bound",
 ]
 
@@ -64,6 +65,40 @@ def _utc_now_iso() -> str:
 def _canonical_sha256(payload: Any) -> str:
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _normalize_model_family(model_family: str) -> str:
+    """Normalize model family name to its canonical prefix (e.g. 'gemini-2.5-pro' -> 'gemini')."""
+    normalized = (model_family or "").strip().lower()
+    for sep in ("-", "_", "/", ":"):
+        if sep in normalized:
+            normalized = normalized.split(sep, 1)[0]
+    return normalized
+
+
+def check_budget_parity(
+    specialist_tokens: int, generalist_tokens: int, max_ratio: float = 0.05
+) -> tuple[bool, float]:
+    """Check whether specialist and generalist token budgets are within max_ratio parity."""
+    if (
+        isinstance(specialist_tokens, bool)
+        or not isinstance(specialist_tokens, int)
+        or specialist_tokens < 0
+    ):
+        raise ValueError(f"specialist_tokens must be a non-negative int, got {specialist_tokens!r}")
+    if (
+        isinstance(generalist_tokens, bool)
+        or not isinstance(generalist_tokens, int)
+        or generalist_tokens < 0
+    ):
+        raise ValueError(f"generalist_tokens must be a non-negative int, got {generalist_tokens!r}")
+    if not math.isfinite(max_ratio) or max_ratio < 0.0:
+        raise ValueError(f"max_ratio must be finite and >= 0.0, got {max_ratio!r}")
+    denom = max(specialist_tokens, generalist_tokens)
+    if denom == 0:
+        return (True, 0.0)
+    ratio = abs(specialist_tokens - generalist_tokens) / denom
+    return (ratio <= max_ratio, ratio)
 
 
 def wilson_lower_bound(wins: int, total: int, z: float = 1.96) -> float:
@@ -93,7 +128,21 @@ class ArenaTask:
     witness_solution: Any
     metadata: dict[str, Any] = field(default_factory=dict)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_prompt_dict(self) -> dict[str, Any]:
+        meta = {k: v for k, v in self.metadata.items() if k != "contamination_canary"}
+        return {
+            "task_id": self.task_id,
+            "suite_id": self.suite_id,
+            "domain": self.domain,
+            "difficulty": self.difficulty,
+            "canary_hash": self.canary_hash,
+            "prompt_or_ast": self.prompt_or_ast,
+            "metadata": meta,
+        }
+
+    def to_dict(self, *, include_witness: bool = False) -> dict[str, Any]:
+        if not include_witness:
+            return self.to_prompt_dict()
         return {
             "task_id": self.task_id,
             "suite_id": self.suite_id,
@@ -118,6 +167,22 @@ class TrialOutcome:
     latency_ms: float
     model_family: str = ""
     timestamp_utc: str = ""
+    input_tokens: int = 0
+    output_tokens: int = 0
+    total_tokens: int = 0
+    compute_cost: float = 0.0
+
+    def __post_init__(self) -> None:
+        for name in ("cost_usd", "latency_ms", "compute_cost"):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val < 0.0:
+                raise ValueError(f"{name} must be finite and >= 0.0, got {val!r}")
+        for name in ("input_tokens", "output_tokens", "total_tokens"):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise ValueError(f"{name} must be a non-negative int, got {val!r}")
+        if self.total_tokens == 0 and (self.input_tokens > 0 or self.output_tokens > 0):
+            object.__setattr__(self, "total_tokens", self.input_tokens + self.output_tokens)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -129,6 +194,10 @@ class TrialOutcome:
             "latency_ms": self.latency_ms,
             "model_family": self.model_family,
             "timestamp_utc": self.timestamp_utc,
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "total_tokens": self.total_tokens,
+            "compute_cost": self.compute_cost,
         }
 
 
@@ -172,13 +241,13 @@ class SuiteState:
     canary_hashes: frozenset[str]
     retirement_receipt: dict[str, Any] | None = None
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, include_witness: bool = False) -> dict[str, Any]:
         return {
             "suite_id": self.suite_id,
             "domain": self.domain,
             "status": self.status.value,
             "generation": self.generation,
-            "tasks": [t.to_dict() for t in self.tasks],
+            "tasks": [t.to_dict(include_witness=include_witness) for t in self.tasks],
             "canary_hashes": sorted(self.canary_hashes),
             "retirement_receipt": dict(self.retirement_receipt)
             if self.retirement_receipt is not None
@@ -241,12 +310,22 @@ class FrontierLeaderboard:
     irt_summary: IRTCalibrationSummary
     generated_utc: str
     provenance_sha256: str
+    run_receipt: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.honesty_tag not in {"unit_verified", "live_verified"}:
             raise ValueError(
                 f"honesty_tag must be 'unit_verified' or 'live_verified', got {self.honesty_tag!r}"
             )
+        if self.honesty_tag == "live_verified":
+            if (
+                not isinstance(self.run_receipt, dict)
+                or not bool(self.run_receipt.get("receipt_sha256"))
+                or not bool(self.run_receipt.get("provenance"))
+            ):
+                raise ValueError(
+                    "honesty_tag='live_verified' requires immutable run_receipt with receipt_sha256 and provenance"
+                )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -257,6 +336,7 @@ class FrontierLeaderboard:
             "irt_summary": self.irt_summary.to_dict(),
             "generated_utc": self.generated_utc,
             "provenance_sha256": self.provenance_sha256,
+            "run_receipt": dict(self.run_receipt) if self.run_receipt is not None else None,
         }
 
     def to_markdown(self) -> str:
@@ -336,16 +416,19 @@ class FrontierArenaV2:
                 raise ValueError(
                     f"Duplicate canary_hash {task.canary_hash!r} detected in suite {suite_id!r}"
                 )
-            prog_hash = str(
-                task.metadata.get("program_sha256")
-                or _canonical_sha256(task.prompt_or_ast)
-            )
-            if prog_hash in self._known_program_hashes or prog_hash in local_program_hashes:
+            canonical_sha = _canonical_sha256(task.prompt_or_ast)
+            declared_sha = task.metadata.get("program_sha256")
+            if declared_sha is not None and str(declared_sha) != "" and str(declared_sha) != canonical_sha:
                 raise ValueError(
-                    f"Duplicate program_hash {prog_hash!r} detected in suite {suite_id!r}"
+                    f"Spoofed program_sha256 mismatch for task {task.task_id!r}: "
+                    f"declared {str(declared_sha)!r} != canonical {canonical_sha!r}"
+                )
+            if canonical_sha in self._known_program_hashes or canonical_sha in local_program_hashes:
+                raise ValueError(
+                    f"Duplicate program_hash {canonical_sha!r} detected in suite {suite_id!r}"
                 )
             local_canaries.add(task.canary_hash)
-            local_program_hashes.add(prog_hash)
+            local_program_hashes.add(canonical_sha)
 
         self._known_canaries.update(local_canaries)
         self._known_program_hashes.update(local_program_hashes)
@@ -365,6 +448,11 @@ class FrontierArenaV2:
         """Append an immutable trial outcome to history."""
         if outcome.suite_id not in self._suites:
             raise ValueError(f"Unknown suite_id {outcome.suite_id!r}")
+        valid_task_ids = {t.task_id for t in self._suites[outcome.suite_id].tasks}
+        if outcome.task_id not in valid_task_ids:
+            raise ValueError(
+                f"Unknown task_id {outcome.task_id!r} for suite {outcome.suite_id!r}"
+            )
         self._outcomes.append(outcome)
 
     def _suite_arm_stats(
@@ -568,27 +656,19 @@ class FrontierArenaV2:
                 f"Suite {retired_suite_id!r} must be GRAVEYARDED before replenishment, got {retired.status.value}"
             )
 
+        if not verifier_votes:
+            raise ValueError(
+                "Replenishment quorum failed: verifier_votes is required"
+            )
         ballot = QuorumBallot(min_voters=2, require_diverse_models=True)
-        votes = (
-            list(verifier_votes)
-            if verifier_votes is not None
-            else [
-                Vote(
-                    voter_id="verifier_alpha",
-                    model_family="gemini",
-                    choice="APPROVE",
-                    rationale="ZPD difficulty and witness verified.",
-                ),
-                Vote(
-                    voter_id="verifier_beta",
-                    model_family="gpt",
-                    choice="APPROVE",
-                    rationale="Contamination canary unique.",
-                ),
-            ]
-        )
-        for v in votes:
-            ballot.record_vote(v)
+        for v in verifier_votes:
+            normalized_vote = Vote(
+                voter_id=v.voter_id,
+                model_family=_normalize_model_family(v.model_family),
+                choice=v.choice,
+                rationale=v.rationale,
+            )
+            ballot.record_vote(normalized_vote)
         quorum_res = ballot.tally()
         if (
             quorum_res.outcome != BallotOutcome.CONSENSUS
@@ -636,6 +716,8 @@ class FrontierArenaV2:
             canary_hash = _canonical_sha256(
                 {"program_sha": azr.sha256, "contamination_canary": salt}
             )
+            program_ast = azr.to_dict()["program_ast"]
+            canonical_prog_sha = _canonical_sha256(program_ast)
             arena_tasks.append(
                 ArenaTask(
                     task_id=f"{new_suite_id}_t{idx}",
@@ -643,11 +725,11 @@ class FrontierArenaV2:
                     domain=retired.domain,
                     difficulty=norm_diff,
                     canary_hash=canary_hash,
-                    prompt_or_ast=azr.to_dict()["program_ast"],
-                    witness_solution=witness if not hasattr(witness, "op") else azr.to_dict()["program_ast"],
+                    prompt_or_ast=program_ast,
+                    witness_solution=witness if not hasattr(witness, "op") else program_ast,
                     metadata={
                         "contamination_canary": salt,
-                        "program_sha256": azr.sha256,
+                        "program_sha256": canonical_prog_sha,
                         "azr_difficulty": azr.difficulty,
                         "azr_task_type": azr.task_type,
                         "parent_suite": retired_suite_id,
@@ -662,7 +744,12 @@ class FrontierArenaV2:
             generation=new_gen,
         )
 
-    def step_lifecycle(self, outcomes: Sequence[TrialOutcome]) -> dict[str, Any]:
+    def step_lifecycle(
+        self,
+        outcomes: Sequence[TrialOutcome],
+        *,
+        verifier_votes: Sequence[Vote] | None = None,
+    ) -> dict[str, Any]:
         """Record outcomes, check saturation on touched suites, and replenish any newly retired."""
         touched: list[str] = []
         for o in outcomes:
@@ -677,7 +764,7 @@ class FrontierArenaV2:
             receipt = self.check_saturation(sid)
             if was_active and receipt is not None:
                 retired_receipts.append(receipt.to_dict())
-                new_state = self.replenish_suite(sid)
+                new_state = self.replenish_suite(sid, verifier_votes=verifier_votes)
                 replenished_suites.append(new_state.suite_id)
 
         return {
@@ -687,7 +774,10 @@ class FrontierArenaV2:
         }
 
     def compute_leaderboard(
-        self, *, honesty_tag: str = "unit_verified"
+        self,
+        *,
+        honesty_tag: str = "unit_verified",
+        run_receipt: dict[str, Any] | None = None,
     ) -> FrontierLeaderboard:
         """Compute Pareto + Elo + IRT leaderboard strictly over ACTIVE suites."""
         active_ids = [
@@ -773,6 +863,7 @@ class FrontierArenaV2:
             irt_summary=irt_summary,
             generated_utc=generated_utc,
             provenance_sha256=prov_sha,
+            run_receipt=run_receipt,
         )
 
     def run_self_test(self) -> dict[str, Any]:
@@ -798,7 +889,23 @@ class FrontierArenaV2:
             outcomes_r1.append(
                 TrialOutcome("arm_b", "suite_alpha", "seed_t0", True, 0.02, 120.0, "gpt")
             )
-        step1 = self.step_lifecycle(outcomes_r1)
+        step1 = self.step_lifecycle(
+            outcomes_r1,
+            verifier_votes=[
+                Vote(
+                    voter_id="verifier_alpha",
+                    model_family="gemini",
+                    choice="APPROVE",
+                    rationale="ZPD difficulty and witness verified.",
+                ),
+                Vote(
+                    voter_id="verifier_beta",
+                    model_family="gpt",
+                    choice="APPROVE",
+                    rationale="Contamination canary unique.",
+                ),
+            ],
+        )
 
         # Round 2: record outcomes on replenished suite
         new_sid = step1["replenished_suites"][0]

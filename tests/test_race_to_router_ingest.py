@@ -157,3 +157,93 @@ def test_missing_trace_fails_closed(tmp_path: Path) -> None:
     missing_dir = tmp_path / "does_not_exist"
     assert rtri.main(["--race-dir", str(missing_dir), "--ledger", str(ledger)]) == 2
     assert not ledger.exists()
+
+
+@pytest.mark.parametrize(
+    "bad_mode", ["simulated", "incomplete", "failed", "unknown", "", None]
+)
+def test_non_live_evidence_mode_in_trace_fails_closed(
+    tmp_path: Path, bad_mode: object
+) -> None:
+    race_dir = _make_race_dir(tmp_path)
+    trace_path = race_dir / "flat_dag_successor" / "trace.json"
+    trace = json.loads(trace_path.read_text(encoding="utf-8"))
+    trace["evidence_mode"] = bad_mode
+    trace_path.write_text(json.dumps(trace), encoding="utf-8")
+
+    ledger = tmp_path / "ledger.jsonl"
+    assert rtri.main(["--race-dir", str(race_dir), "--ledger", str(ledger)]) == 2
+    assert not ledger.exists()
+
+
+@pytest.mark.parametrize("meta_name", ["race_report.json", "race_meta.json"])
+@pytest.mark.parametrize(
+    "bad_mode", ["simulated", "incomplete", "failed", "unknown", "", None]
+)
+def test_non_live_evidence_mode_in_meta_fails_closed(
+    tmp_path: Path, meta_name: str, bad_mode: object
+) -> None:
+    race_dir = _make_race_dir(tmp_path)
+    (race_dir / meta_name).write_text(
+        json.dumps({"evidence_mode": bad_mode}), encoding="utf-8"
+    )
+
+    ledger = tmp_path / "ledger.jsonl"
+    assert rtri.main(["--race-dir", str(race_dir), "--ledger", str(ledger)]) == 2
+    assert not ledger.exists()
+
+
+def test_live_evidence_mode_succeeds_and_overwrites_atomically(
+    tmp_path: Path,
+) -> None:
+    race_dir = _make_race_dir(tmp_path)
+    (race_dir / "race_report.json").write_text(
+        json.dumps({"evidence_mode": "live"}), encoding="utf-8"
+    )
+    (race_dir / "race_meta.json").write_text(
+        json.dumps({"evidence_mode": "live"}), encoding="utf-8"
+    )
+    trace_path = race_dir / "flat_dag_successor" / "trace.json"
+    trace = json.loads(trace_path.read_text(encoding="utf-8"))
+    trace["evidence_mode"] = "live"
+    trace_path.write_text(json.dumps(trace), encoding="utf-8")
+
+    ledger = tmp_path / "ledger.jsonl"
+    assert rtri.main(["--race-dir", str(race_dir), "--ledger", str(ledger)]) == 0
+    assert (
+        rtri.main(
+            [
+                "--race-dir",
+                str(race_dir),
+                "--ledger",
+                str(ledger),
+                "--notes",
+                "live overwrite",
+                "--allow-overwrite",
+            ]
+        )
+        == 0
+    )
+    records = dtr.load_ledger(ledger)
+    assert len(records) == 1
+    assert records[0]["notes"] == "live overwrite"
+
+
+def test_rewrite_ledger_replacing_uses_locked_rewrite_jsonl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger = tmp_path / "ledger.jsonl"
+    called: list[tuple[Path, list[dict[str, object]]]] = []
+
+    def fake_locked_rewrite(path: Path, records: object) -> None:
+        called.append((path, list(records)))  # type: ignore[arg-type]
+
+    monkeypatch.setattr(rtri.storage_io, "locked_rewrite_jsonl", fake_locked_rewrite)
+
+    entry = {"task_id": "t1", "winner": "flat_dag_successor"}
+    rtri._rewrite_ledger_replacing(ledger, "t1", entry)
+
+    assert len(called) == 1
+    assert called[0][0] == ledger
+    assert called[0][1] == [entry]
+    assert not ledger.exists()

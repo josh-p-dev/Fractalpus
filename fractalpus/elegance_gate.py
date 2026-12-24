@@ -292,13 +292,14 @@ def analyze_file_elegance(
     )
 
 
-def _discover_changed_py_files(repo_root: Path) -> list[Path]:
+def _discover_changed_py_files(repo_root: Path) -> tuple[list[Path], list[str]]:
     """Discover changed and untracked Python files via git."""
     commands = (
         ["git", "diff", "--name-only", "HEAD"],
         ["git", "ls-files", "--others", "--exclude-standard"],
     )
     rel_paths: set[str] = set()
+    errors: list[str] = []
     for cmd in commands:
         try:
             proc = subprocess.run(
@@ -309,22 +310,28 @@ def _discover_changed_py_files(repo_root: Path) -> list[Path]:
                 check=False,
                 timeout=15,
             )
-        except (OSError, subprocess.SubprocessError):
-            return []
+        except (OSError, subprocess.SubprocessError) as exc:
+            errors.append(f"{' '.join(cmd)} failed: {exc}")
+            continue
         if proc.returncode != 0:
+            stderr = (proc.stderr or "").strip()
+            errors.append(
+                f"{' '.join(cmd)} exited {proc.returncode}"
+                + (f": {stderr}" if stderr else "")
+            )
             continue
         for line in proc.stdout.splitlines():
             item = line.strip()
             if item.endswith(".py"):
                 rel_paths.add(item)
-    return [repo_root / p for p in sorted(rel_paths)]
+    return [repo_root / p for p in sorted(rel_paths)], errors
 
 
 def audit_changed_elegance(
     repo_root: Path,
     files: list[Path] | None = None,
     *,
-    strict: bool = False,
+    strict: bool = True,
 ) -> dict[str, Any]:
     """Audit changed (or explicitly specified) Python files for elegance.
 
@@ -332,8 +339,9 @@ def audit_changed_elegance(
     and ``p2_count``, per-file results in ``files``, ``strict``, and ``ok``.
     """
     root = Path(repo_root)
+    git_errors: list[str] = []
     if files is None:
-        candidates = _discover_changed_py_files(root)
+        candidates, git_errors = _discover_changed_py_files(root)
     else:
         candidates = [Path(f) if Path(f).is_absolute() else root / f for f in files]
 
@@ -342,14 +350,46 @@ def audit_changed_elegance(
         if candidate.suffix == ".py" and candidate.is_file():
             results.append(analyze_file_elegance(candidate))
 
+    if git_errors:
+        results.append(
+            {
+                "path": str(root),
+                "elegance_score": 0,
+                "p1_count": 1,
+                "p2_count": 0,
+                "findings": [
+                    _make_finding(
+                        "p1",
+                        "git_error",
+                        "<git>",
+                        1,
+                        "; ".join(git_errors),
+                        "Fix the git repository error so changed files can be discovered.",
+                    )
+                ],
+                "metrics": {
+                    "func_count": 0,
+                    "class_count": 0,
+                    "line_count": 0,
+                    "max_nesting": 0,
+                    "max_func_lines": 0,
+                },
+            }
+        )
+
     p1_count = sum(r["p1_count"] for r in results)
     p2_count = sum(r["p2_count"] for r in results)
     if results:
         avg_score = round(sum(r["elegance_score"] for r in results) / len(results), 2)
     else:
-        avg_score = 100
+        avg_score = 0 if git_errors else 100
 
-    ok = (p1_count == 0) if strict else True
+    has_syntax_or_git_error = any(
+        f["rule"] in {"syntax_error", "git_error"}
+        for r in results
+        for f in r["findings"]
+    )
+    ok = (p1_count == 0 and not has_syntax_or_git_error) if strict else (not has_syntax_or_git_error)
     return {
         "elegance_score": avg_score,
         "p1_count": p1_count,

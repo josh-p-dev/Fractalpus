@@ -1,0 +1,883 @@
+"""Read-only, stdlib-only Fractalpus status reader and formatter.
+
+Implements ``status_view.v1`` with strict honesty, cost, schema-drift,
+performance, and Dad-mode output invariants. Pure Python 3.10+ stdlib,
+``python -I`` safe, zero subprocesses, zero network calls, zero disk writes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import math
+import os
+import re
+import sqlite3
+import stat
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+SCHEMA_VERSION = "status_view.v1"
+COMMAND_NAME = "fractalpus status"
+
+MAX_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB
+JSONL_TAIL_BYTES = 256 * 1024  # 256 KiB
+MAX_SUMMARY_BYTES = 2047
+MIN_INTERVAL_SECONDS = 0.5
+DEFAULT_INTERVAL_SECONDS = 2.0
+PERMISSION_RETRY_DELAY_S = 0.025  # 25ms
+
+JSONL_STREAMS = (
+    "routing_ledger.jsonl",
+    "cognitive_traces.jsonl",
+    "cul_outcomes.jsonl",
+    "wire_audit.jsonl",
+    "wave8_scars.jsonl",
+)
+
+UUID_RE = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+    re.IGNORECASE,
+)
+JARGON_RE = re.compile(r"\b(?:pcp_card|headRefOid|MAST)\b", re.IGNORECASE)
+BRACES_RE = re.compile(r"[{}]")
+
+
+def _sanitize_cost(value: Any) -> float | None:
+    """Return a finite float cost, or None if unmeasured/invalid.
+
+    ``None`` = unmeasured (never coerced to 0.0).
+    ``0.0`` = verified free.
+    Booleans, NaN, Inf, and non-numeric values are rejected as None.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        fval = float(value)
+        if not math.isfinite(fval):
+            return None
+        return fval
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            fval = float(text)
+        except ValueError:
+            return None
+        if not math.isfinite(fval):
+            return None
+        return fval
+    return None
+
+
+def _normalize_timestamp(record: dict[str, Any]) -> str | None:
+    """Normalize timestamp in priority order: ts_utc -> timestamp_utc -> ts."""
+    for key in ("ts_utc", "timestamp_utc", "ts"):
+        val = record.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+            return str(val)
+    return None
+
+
+def _clean_text(text: Any) -> str:
+    """Strip UUIDs, raw braces, jargon tokens, and newlines for Dad-mode output."""
+    if text is None:
+        return ""
+    s = str(text).replace("\r", " ").replace("\n", " ").strip()
+    s = UUID_RE.sub("", s)
+    s = BRACES_RE.sub("", s)
+    s = JARGON_RE.sub("card", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def _source_entry(
+    name: str,
+    path: Path,
+    state: str,
+    *,
+    required: bool = False,
+    detail: str | None = None,
+    count: int | None = None,
+) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "name": name,
+        "path": str(path),
+        "state": state,
+        "required": required,
+    }
+    if detail:
+        entry["detail"] = detail
+    if count is not None:
+        entry["count"] = count
+    return entry
+
+
+def _read_bytes_with_retry(
+    path: Path,
+    *,
+    max_bytes: int = MAX_FILE_BYTES,
+    tail_bytes: int | None = None,
+) -> tuple[bytes | None, str, str | None, bool, tuple[int, int] | None]:
+    """Read file bytes safely with 1 retry on Windows PermissionError.
+
+    Returns ``(data, state, detail, truncated_head, stat_key)``.
+    ``state`` is one of ``"ok"``, ``"missing"``, ``"locked"``, ``"oversized"``, ``"error"``.
+    """
+    for attempt in range(2):
+        try:
+            with path.open("rb") as fh:
+                st = os.fstat(fh.fileno())
+                if not stat.S_ISREG(st.st_mode):
+                    return None, "missing", "not a regular file", False, None
+                stat_key = (st.st_mtime_ns, st.st_size)
+                if tail_bytes is not None:
+                    if st.st_size > tail_bytes:
+                        fh.seek(st.st_size - tail_bytes)
+                        return fh.read(tail_bytes), "ok", None, True, stat_key
+                    return fh.read(tail_bytes), "ok", None, False, stat_key
+                if st.st_size > max_bytes:
+                    return (
+                        None,
+                        "oversized",
+                        f"exceeds {max_bytes} byte cap ({st.st_size} bytes)",
+                        False,
+                        stat_key,
+                    )
+                return fh.read(max_bytes), "ok", None, False, stat_key
+        except FileNotFoundError:
+            return None, "missing", None, False, None
+        except PermissionError as exc:
+            if attempt == 0:
+                time.sleep(PERMISSION_RETRY_DELAY_S)
+                continue
+            return None, "locked", str(exc), False, None
+        except OSError as exc:
+            return None, "error", str(exc), False, None
+    return None, "locked", "permission denied", False, None
+
+
+def _read_json_file(
+    path: Path,
+    *,
+    cache: dict[str, tuple[tuple[int, int], Any]] | None = None,
+) -> tuple[Any, str, str | None]:
+    """Read and parse a JSON file, respecting size cap, retry, and optional cache."""
+    cache_key = str(path)
+    if cache is not None:
+        try:
+            st = path.stat()
+            stat_key = (st.st_mtime_ns, st.st_size)
+            cached = cache.get(cache_key)
+            if cached is not None and cached[0] == stat_key:
+                return cached[1], "ok", None
+        except (FileNotFoundError, PermissionError, OSError):
+            pass
+
+    data, state, detail, _trunc, stat_key = _read_bytes_with_retry(path, max_bytes=MAX_FILE_BYTES)
+    if state != "ok" or data is None:
+        if cache is not None:
+            cache.pop(cache_key, None)
+        return None, state, detail
+    try:
+        parsed = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        if cache is not None:
+            cache.pop(cache_key, None)
+        return None, "corrupt", str(exc)
+
+    if cache is not None and stat_key is not None:
+        cache[cache_key] = (stat_key, parsed)
+    return parsed, "ok", None
+
+
+def _read_jsonl_tail(
+    path: Path,
+    *,
+    cache: dict[str, tuple[tuple[int, int], Any]] | None = None,
+) -> tuple[list[dict[str, Any]], int, str, str | None]:
+    """Read bounded tail of a JSONL file (<= 256 KiB).
+
+    Skips partial first line when seeking mid-file. Skips corrupt lines and
+    returns ``(records, bad_lines, state, detail)``.
+    """
+    cache_key = f"jsonl:{path}"
+    if cache is not None:
+        try:
+            st = path.stat()
+            stat_key = (st.st_mtime_ns, st.st_size)
+            cached = cache.get(cache_key)
+            if cached is not None and cached[0] == stat_key:
+                recs, bad = cached[1]
+                return recs, bad, "ok", None
+        except (FileNotFoundError, PermissionError, OSError):
+            pass
+
+    data, state, detail, truncated_head, stat_key = _read_bytes_with_retry(
+        path, tail_bytes=JSONL_TAIL_BYTES
+    )
+    if state != "ok" or data is None:
+        if cache is not None:
+            cache.pop(cache_key, None)
+        return [], 0, state, detail
+
+    if truncated_head:
+        nl = data.find(b"\n")
+        if nl == -1:
+            return [], 0, "ok", None
+        data = data[nl + 1 :]
+
+    records: list[dict[str, Any]] = []
+    bad_lines = 0
+    for raw_line in data.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            bad_lines += 1
+            continue
+        if isinstance(obj, dict):
+            records.append(obj)
+        else:
+            bad_lines += 1
+
+    if bad_lines > 0:
+        if cache is not None:
+            cache.pop(cache_key, None)
+        return records, bad_lines, "corrupt", f"{bad_lines} corrupt JSONL line(s)"
+
+    if cache is not None and stat_key is not None:
+        cache[cache_key] = (stat_key, (records, bad_lines))
+    return records, 0, "ok", None
+
+
+def _read_sqlite_budget(path: Path) -> tuple[dict[str, Any], str, str | None]:
+    """Open SQLite ledger strictly read-only via URI ``?mode=ro``."""
+    for attempt in range(2):
+        try:
+            if not path.exists():
+                return {}, "missing", None
+            uri = f"{path.resolve().as_uri()}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=0.5)
+            try:
+                cur = conn.cursor()
+                cur.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+                )
+                tables = [row[0] for row in cur.fetchall()]
+                total_cost: float | None = None
+                has_measured = False
+                row_count = 0
+                for tbl in tables:
+                    if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", tbl):
+                        continue
+                    cur.execute(f"PRAGMA table_info({tbl})")
+                    cols = [r[1] for r in cur.fetchall()]
+                    cost_col = next(
+                        (c for c in ("cost_usd", "actual_cost_usd", "cost") if c in cols),
+                        None,
+                    )
+                    if cost_col is not None:
+                        cur.execute(f"SELECT {cost_col} FROM {tbl}")
+                        for (val,) in cur.fetchall():
+                            row_count += 1
+                            cleaned = _sanitize_cost(val)
+                            if cleaned is not None:
+                                has_measured = True
+                                total_cost = (total_cost or 0.0) + cleaned
+                return {
+                    "tables": tables,
+                    "row_count": row_count,
+                    "total_cost_usd": total_cost if has_measured else None,
+                }, "ok", None
+            finally:
+                conn.close()
+        except PermissionError as exc:
+            if attempt == 0:
+                time.sleep(PERMISSION_RETRY_DELAY_S)
+                continue
+            return {}, "locked", str(exc)
+        except sqlite3.DatabaseError as exc:
+            return {}, "corrupt", str(exc)
+        except OSError as exc:
+            return {}, "error", str(exc)
+    return {}, "locked", "permission denied"
+
+
+def _discover_shift_files(shifts_dir: Path) -> list[tuple[str, Path]]:
+    """Discover shift JSON files using ``os.walk(..., followlinks=False)``."""
+    if not shifts_dir.exists() or not shifts_dir.is_dir():
+        return []
+    discovered: list[tuple[str, Path]] = []
+    root_str = str(shifts_dir)
+    for dirpath, dirnames, filenames in os.walk(root_str, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        dp = Path(dirpath)
+        rel_parts = dp.relative_to(shifts_dir).parts
+        depth = len(rel_parts)
+        if depth > 1:
+            # Only scan shifts_dir/*.json and shifts_dir/*/{pcp_card,DONE,manifest_telemetry_*}.json
+            dirnames[:] = []
+            continue
+        for fname in filenames:
+            if not fname.endswith(".json"):
+                continue
+            fpath = dp / fname
+            if depth == 0:
+                discovered.append(("shift_card", fpath))
+            elif (
+                fname == "pcp_card.json"
+                or fname == "DONE.json"
+                or fname.startswith("manifest_telemetry_")
+            ):
+                discovered.append((fname, fpath))
+    return discovered
+
+
+def read_status(
+    repo_root: str | os.PathLike[str] | None = None,
+    *,
+    ops_dir: str | os.PathLike[str] | None = None,
+    shifts_dir: str | os.PathLike[str] | None = None,
+    include_telemetry: bool = True,
+    cache: dict[str, tuple[tuple[int, int], Any]] | None = None,
+) -> dict[str, Any]:
+    """Read Fractalpus status strictly read-only and return ``status_view.v1``."""
+    t0 = time.perf_counter()
+
+    root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
+    ops_path = Path(ops_dir) if ops_dir is not None else (root / ".ops")
+    shifts_path = Path(shifts_dir) if shifts_dir is not None else (ops_path / "shifts")
+
+    source_status: list[dict[str, Any]] = []
+    schema_warnings: list[str] = []
+    blockers: list[dict[str, str]] = []
+    lanes: list[dict[str, Any]] = []
+    recent_events: list[dict[str, Any]] = []
+    exit_code = 0
+
+    # 1. .ops/MISSION.json (required)
+    mission_path = ops_path / "MISSION.json"
+    mission_raw, m_state, m_detail = _read_json_file(mission_path, cache=cache)
+    source_status.append(
+        _source_entry("MISSION.json", mission_path, m_state, required=True, detail=m_detail)
+    )
+    mission_data: dict[str, Any] = {
+        "title": "Unknown mission",
+        "state": "missing",
+        "objective": "",
+        "schema_version": None,
+    }
+    if m_state == "ok" and isinstance(mission_raw, dict):
+        mission_data = {
+            "title": str(mission_raw.get("title") or mission_raw.get("name") or mission_raw.get("mission") or "Active mission"),
+            "state": str(mission_raw.get("state") or mission_raw.get("status") or "active"),
+            "objective": str(mission_raw.get("objective") or mission_raw.get("summary") or ""),
+            "schema_version": mission_raw.get("schema_version"),
+        }
+    else:
+        exit_code = 1
+        if m_state == "missing":
+            blockers.append(
+                {
+                    "severity": "STUCK",
+                    "message": "Mission file is missing",
+                    "fix": "fractalpus init",
+                }
+            )
+        elif m_state == "corrupt":
+            blockers.append(
+                {
+                    "severity": "DEGRADED",
+                    "message": "Mission file is corrupt",
+                    "fix": "fractalpus doctor",
+                }
+            )
+        elif m_state == "locked":
+            blockers.append(
+                {
+                    "severity": "WARN",
+                    "message": "Mission file is locked by another process",
+                    "fix": "fractalpus status --watch",
+                }
+            )
+        else:
+            blockers.append(
+                {
+                    "severity": "DEGRADED",
+                    "message": "Mission file could not be read",
+                    "fix": "fractalpus doctor",
+                }
+            )
+
+    # 2. .ops/CURRENT.md (optional)
+    current_path = ops_path / "CURRENT.md"
+    c_bytes, c_state, c_detail, _c_trunc, _c_key = _read_bytes_with_retry(
+        current_path, max_bytes=MAX_FILE_BYTES
+    )
+    source_status.append(_source_entry("CURRENT.md", current_path, c_state, detail=c_detail))
+    if c_state in ("locked", "oversized", "error"):
+        exit_code = 1
+
+    # 3. .ops/fractalpus.json (optional)
+    cfg_path = ops_path / "fractalpus.json"
+    cfg_raw, cfg_state, cfg_detail = _read_json_file(cfg_path, cache=cache)
+    source_status.append(_source_entry("fractalpus.json", cfg_path, cfg_state, detail=cfg_detail))
+    if cfg_state in ("corrupt", "locked", "oversized", "error"):
+        exit_code = 1
+    if cfg_state == "corrupt":
+        blockers.append(
+            {
+                "severity": "DEGRADED",
+                "message": "Org config file is corrupt",
+                "fix": "fractalpus doctor",
+            }
+        )
+    elif cfg_state == "locked":
+        blockers.append(
+            {
+                "severity": "WARN",
+                "message": "Org config file is locked",
+                "fix": "fractalpus status",
+            }
+        )
+
+    # 4. .ops/board_audit_cache.json (optional)
+    board_path = ops_path / "board_audit_cache.json"
+    board_raw, b_state, b_detail = _read_json_file(board_path, cache=cache)
+    source_status.append(_source_entry("board_audit_cache.json", board_path, b_state, detail=b_detail))
+    if b_state in ("corrupt", "locked", "oversized", "error"):
+        exit_code = 1
+
+    # 5. Shift cards / DONE.json / manifest_telemetry_*.json
+    shift_files = _discover_shift_files(shifts_path)
+    if not include_telemetry:
+        shift_files = [
+            (k, p) for k, p in shift_files if not k.startswith("manifest_telemetry_")
+        ]
+
+    if len(shift_files) >= 8:
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(12, len(shift_files))
+        ) as pool:
+            shift_reads = list(
+                pool.map(
+                    lambda item: _read_json_file(item[1], cache=cache),
+                    shift_files,
+                )
+            )
+    else:
+        shift_reads = [_read_json_file(fpath, cache=cache) for _k, fpath in shift_files]
+
+    cost_measured_values: list[float] = []
+    unmeasured_count = 0
+    done_count = 0
+    working_count = 0
+    stuck_count = 0
+    shift_corrupt = 0
+    shift_locked = 0
+
+    for (kind, fpath), (obj, f_state, f_detail) in zip(shift_files, shift_reads):
+        if f_state != "ok" or not isinstance(obj, dict):
+            if f_state == "corrupt" or (f_state == "ok" and not isinstance(obj, dict)):
+                shift_corrupt += 1
+                exit_code = 1
+                source_status.append(
+                    _source_entry(fpath.name, fpath, "corrupt", detail=f_detail or "expected JSON object")
+                )
+            elif f_state == "locked":
+                shift_locked += 1
+                exit_code = 1
+                source_status.append(_source_entry(fpath.name, fpath, "locked", detail=f_detail))
+            else:
+                exit_code = 1
+                source_status.append(_source_entry(fpath.name, fpath, f_state, detail=f_detail))
+            continue
+
+        # Schema drift checks
+        if kind == "DONE.json" and obj.get("schema_version") == "1.0":
+            schema_warnings.append(
+                f"{fpath.name}: undeclared legacy schema_version '1.0'"
+            )
+        if "model" not in obj or not obj.get("model"):
+            schema_warnings.append(f"{fpath.name}: missing model field")
+
+        ts = _normalize_timestamp(obj)
+        cost_val = _sanitize_cost(
+            obj.get("cost_usd", obj.get("actual_cost_usd", obj.get("cost")))
+        )
+        if cost_val is not None:
+            cost_measured_values.append(cost_val)
+        else:
+            unmeasured_count += 1
+
+        raw_status = str(obj.get("status") or obj.get("state") or ("done" if kind == "DONE.json" else "active")).lower()
+        if raw_status in ("done", "complete", "completed", "merged", "closed", "ok"):
+            done_count += 1
+            norm_state = "DONE"
+        elif raw_status in ("stuck", "blocked", "failed", "error"):
+            stuck_count += 1
+            norm_state = "STUCK"
+        else:
+            working_count += 1
+            norm_state = "WORK"
+
+        lane_name = str(
+            obj.get("lane")
+            or obj.get("worker")
+            or obj.get("shift_id")
+            or fpath.parent.name
+            if fpath.parent != shifts_path
+            else fpath.stem
+        )
+        lanes.append(
+            {
+                "name": lane_name,
+                "state": norm_state,
+                "model": obj.get("model"),
+                "cost_usd": cost_val,
+                "timestamp": ts,
+                "summary": str(obj.get("summary") or obj.get("title") or ""),
+                "source": fpath.name,
+            }
+        )
+
+    if shift_corrupt > 0:
+        blockers.append(
+            {
+                "severity": "DEGRADED",
+                "message": f"{shift_corrupt} shift file(s) are corrupt",
+                "fix": "fractalpus doctor",
+            }
+        )
+    if shift_locked > 0:
+        blockers.append(
+            {
+                "severity": "WARN",
+                "message": f"{shift_locked} shift file(s) are locked",
+                "fix": "fractalpus status",
+            }
+        )
+
+    if not shift_files:
+        source_status.append(_source_entry("shifts", shifts_path, "missing", count=0))
+    else:
+        source_status.append(
+            _source_entry("shifts", shifts_path, "ok", count=len(shift_files))
+        )
+
+    # 6. Bounded tail of JSONL telemetry streams
+    if include_telemetry:
+        for stream_name in JSONL_STREAMS:
+            stream_path = ops_path / stream_name
+            recs, bad_lines, s_state, s_detail = _read_jsonl_tail(stream_path, cache=cache)
+            source_status.append(
+                _source_entry(
+                    stream_name,
+                    stream_path,
+                    s_state,
+                    detail=s_detail,
+                    count=len(recs) if s_state in ("ok", "corrupt") else None,
+                )
+            )
+            if s_state in ("corrupt", "locked", "oversized", "error"):
+                exit_code = 1
+            if s_state == "corrupt":
+                blockers.append(
+                    {
+                        "severity": "WARN",
+                        "message": f"Skipped {bad_lines} bad line(s) in {stream_name}",
+                        "fix": "fractalpus doctor",
+                    }
+                )
+            for rec in recs[-10:]:
+                c_val = _sanitize_cost(
+                    rec.get("cost_usd", rec.get("actual_cost_usd", rec.get("cost")))
+                )
+                if c_val is not None:
+                    cost_measured_values.append(c_val)
+                recent_events.append(
+                    {
+                        "stream": stream_name,
+                        "timestamp": _normalize_timestamp(rec),
+                        "event": str(rec.get("event") or rec.get("kind") or rec.get("action") or "event"),
+                        "summary": str(rec.get("summary") or rec.get("message") or rec.get("note") or ""),
+                        "cost_usd": c_val,
+                    }
+                )
+
+    # 7. SQLite budget ledger (strictly read-only ?mode=ro)
+    db_path = ops_path / "budget_ledger.db"
+    db_info, db_state, db_detail = _read_sqlite_budget(db_path)
+    source_status.append(_source_entry("budget_ledger.db", db_path, db_state, detail=db_detail))
+    if db_state in ("corrupt", "locked", "error"):
+        exit_code = 1
+    db_cost = _sanitize_cost(db_info.get("total_cost_usd"))
+    if db_cost is not None:
+        cost_measured_values.append(db_cost)
+
+    # Sort recent events by timestamp descending (keep newest 20)
+    recent_events.sort(key=lambda e: e.get("timestamp") or "", reverse=True)
+    recent_events = recent_events[:20]
+
+    total_lanes = len(lanes)
+    measured_total: float | None = (
+        round(sum(cost_measured_values), 6) if cost_measured_values else None
+    )
+    cost_state = "measured" if measured_total is not None else "unmeasured"
+
+    read_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "command": COMMAND_NAME,
+        "repo_root": str(root),
+        "read_ms": read_ms,
+        "exit_code": exit_code,
+        "mission": mission_data,
+        "progress": {
+            "total": total_lanes,
+            "done": done_count,
+            "working": working_count,
+            "stuck": stuck_count,
+        },
+        "lanes": lanes,
+        "blockers": blockers,
+        "recent_events": recent_events,
+        "cost": {
+            "state": cost_state,
+            "total_usd": measured_total,
+            "measured_items": len(cost_measured_values),
+            "unmeasured_items": unmeasured_count,
+        },
+        "source_status": source_status,
+        "schema_warnings": schema_warnings,
+    }
+
+
+def _use_ansi() -> bool:
+    if os.environ.get("NO_COLOR"):
+        return False
+    return bool(getattr(sys.stdout, "isatty", lambda: False)())
+
+
+def _format_cost_label(cost: dict[str, Any]) -> str:
+    total = _sanitize_cost(cost.get("total_usd"))
+    if total is None:
+        return "unmeasured"
+    if total == 0.0:
+        return "$0.00 (verified free)"
+    return f"${total:.2f}"
+
+
+def format_dad(view: dict[str, Any]) -> str:
+    """Format compact Dad-mode status (<= 15 lines, zero UUIDs/braces/jargon)."""
+    lines: list[str] = []
+    mission = view.get("mission") or {}
+    progress = view.get("progress") or {}
+    cost = view.get("cost") or {}
+    blockers = view.get("blockers") or []
+    lanes = view.get("lanes") or []
+
+    title = _clean_text(mission.get("title") or "Fractalpus")
+    m_state = _clean_text(mission.get("state") or "unknown").upper()
+    if m_state == "MISSING":
+        lines.append(f"[STUCK] Mission: missing | Fix: fractalpus init")
+    else:
+        lines.append(f"[OK] Mission: {title} ({m_state})")
+
+    total = int(progress.get("total") or 0)
+    done = int(progress.get("done") or 0)
+    working = int(progress.get("working") or 0)
+    stuck = int(progress.get("stuck") or 0)
+    cost_label = _format_cost_label(cost)
+    lines.append(
+        f"[OK] Progress: {done}/{total} done, {working} working, {stuck} stuck | Cost: {cost_label}"
+    )
+
+    # Show up to 5 blockers, each with an explicit runnable Fix: hint
+    for blk in blockers[:5]:
+        sev = _clean_text(blk.get("severity") or "WARN").upper()
+        if sev not in ("WARN", "STUCK", "DEGRADED"):
+            sev = "WARN"
+        msg = _clean_text(blk.get("message") or "Issue detected")
+        fix = _clean_text(blk.get("fix") or "fractalpus doctor")
+        if m_state == "MISSING" and "Mission file is missing" in msg:
+            continue
+        lines.append(f"[{sev}] {msg} | Fix: {fix}")
+
+    # Show up to 5 active/recent lanes within the 15-line budget
+    remaining = max(0, 15 - len(lines) - 1)
+    for lane in lanes[: min(5, remaining)]:
+        l_state = _clean_text(lane.get("state") or "WORK").upper()
+        if l_state not in ("OK", "DONE", "WORK", "NEXT", "WARN", "STUCK", "DEGRADED"):
+            l_state = "WORK"
+        l_name = _clean_text(lane.get("name") or "lane")
+        l_sum = _clean_text(lane.get("summary") or "")
+        if l_sum:
+            lines.append(f"[{l_state}] {l_name}: {l_sum[:72]}")
+        else:
+            lines.append(f"[{l_state}] {l_name}")
+
+    if len(lines) < 15:
+        if not blockers and m_state != "MISSING":
+            lines.append("[NEXT] Run fractalpus status --tree for lane details")
+        else:
+            lines.append("[NEXT] Run fractalpus status --verbose for details")
+
+    return "\n".join(lines[:15])
+
+
+def format_tree(view: dict[str, Any]) -> str:
+    """Format hierarchical tree view of mission and lanes."""
+    mission = view.get("mission") or {}
+    lines = [
+        f"Mission: {mission.get('title', 'Unknown')} [{mission.get('state', 'unknown')}]",
+        f"  Cost: {_format_cost_label(view.get('cost') or {})}",
+    ]
+    lanes = view.get("lanes") or []
+    if not lanes:
+        lines.append("  +-- (no shift lanes found)")
+    for idx, lane in enumerate(lanes):
+        branch = "`--" if idx == len(lanes) - 1 else "|--"
+        cost_str = "unmeasured" if lane.get("cost_usd") is None else f"${lane['cost_usd']:.2f}"
+        lines.append(
+            f"  {branch} [{lane.get('state', 'WORK')}] {lane.get('name', 'lane')} "
+            f"(model={lane.get('model') or 'unspecified'}, cost={cost_str})"
+        )
+    return "\n".join(lines)
+
+
+def format_swarm(view: dict[str, Any]) -> str:
+    """Format compact swarm-oriented status table."""
+    lines = [
+        f"SWARM | read={view.get('read_ms', 0)}ms | exit={view.get('exit_code', 0)} | "
+        f"cost={_format_cost_label(view.get('cost') or {})}"
+    ]
+    for lane in view.get("lanes") or []:
+        lines.append(
+            f"- {lane.get('name', 'lane')} [{lane.get('state', 'WORK')}] "
+            f"src={lane.get('source', '')} ts={lane.get('timestamp') or '-'}"
+        )
+    for blk in view.get("blockers") or []:
+        lines.append(f"! [{blk.get('severity', 'WARN')}] {blk.get('message', '')}")
+    return "\n".join(lines)
+
+
+def format_verbose(view: dict[str, Any]) -> str:
+    """Format detailed diagnostic status including source_status and schema_warnings."""
+    lines = [format_tree(view), "", "Sources:"]
+    for src in view.get("source_status") or []:
+        detail = f" ({src['detail']})" if src.get("detail") else ""
+        cnt = f" count={src['count']}" if src.get("count") is not None else ""
+        lines.append(f"  - {src['name']}: {src['state']}{cnt}{detail}")
+    warnings = view.get("schema_warnings") or []
+    if warnings:
+        lines.append("")
+        lines.append("Schema Warnings:")
+        for w in warnings:
+            lines.append(f"  - {w}")
+    events = view.get("recent_events") or []
+    if events:
+        lines.append("")
+        lines.append("Recent Events:")
+        for ev in events[:10]:
+            lines.append(
+                f"  - [{ev.get('stream')}] {ev.get('timestamp') or '-'} "
+                f"{ev.get('event')}: {ev.get('summary')}"
+            )
+    return "\n".join(lines)
+
+
+def format_summary(view: dict[str, Any]) -> str:
+    """Format single-block summary strictly capped at MAX_SUMMARY_BYTES (2047 UTF-8 bytes)."""
+    dad = format_dad(view)
+    raw = dad.encode("utf-8")
+    if len(raw) <= MAX_SUMMARY_BYTES:
+        return dad
+    # Truncate cleanly on UTF-8 byte boundary
+    truncated = raw[: MAX_SUMMARY_BYTES - 3].decode("utf-8", errors="ignore").rstrip()
+    return truncated + "..."
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="fractalpus status",
+        description="Read-only Fractalpus status reader (status_view.v1).",
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--tree", action="store_true", help="Show hierarchical lane tree.")
+    mode.add_argument("--swarm", action="store_true", help="Show compact swarm summary.")
+    mode.add_argument("--verbose", action="store_true", help="Show source health and schema warnings.")
+    mode.add_argument("--json", action="store_true", dest="as_json", help="Emit status_view.v1 JSON.")
+    mode.add_argument("--summary", action="store_true", help="Emit <=2047-byte summary.")
+    parser.add_argument("--watch", action="store_true", help="Poll status until interrupted (TTY only).")
+    parser.add_argument(
+        "--interval",
+        type=float,
+        default=DEFAULT_INTERVAL_SECONDS,
+        help=f"Watch refresh interval in seconds (default {DEFAULT_INTERVAL_SECONDS}, min {MIN_INTERVAL_SECONDS}).",
+    )
+    parser.add_argument("--repo", default=None, help="Repository root path (default: cwd).")
+    parser.add_argument("--shifts-dir", default=None, help="Override shifts directory path.")
+    return parser
+
+
+def _render(view: dict[str, Any], args: argparse.Namespace) -> str:
+    if args.as_json:
+        return json.dumps(view, indent=2, sort_keys=False)
+    if args.tree:
+        return format_tree(view)
+    if args.swarm:
+        return format_swarm(view)
+    if args.verbose:
+        return format_verbose(view)
+    if args.summary:
+        return format_summary(view)
+    return format_dad(view)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    interval = float(args.interval)
+    if not math.isfinite(interval) or interval < MIN_INTERVAL_SECONDS:
+        interval = MIN_INTERVAL_SECONDS
+
+    cache: dict[str, tuple[tuple[int, int], Any]] = {}
+    is_tty = bool(getattr(sys.stdout, "isatty", lambda: False)())
+
+    if args.watch and is_tty:
+        try:
+            while True:
+                view = read_status(
+                    args.repo,
+                    shifts_dir=args.shifts_dir,
+                    cache=cache,
+                )
+                print(_render(view, args), flush=True)
+                time.sleep(interval)
+        except KeyboardInterrupt:
+            return 0
+
+    view = read_status(
+        args.repo,
+        shifts_dir=args.shifts_dir,
+        cache=cache,
+    )
+    print(_render(view, args))
+    return int(view.get("exit_code", 0))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

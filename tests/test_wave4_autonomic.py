@@ -282,6 +282,10 @@ class TestValidateTelemetryEnrichment(unittest.TestCase):
                 _make_done_payload(slot="l2_empty", cid="cid-no-state", deliverable=deliv),
             )
             before_raw = done_path.read_text(encoding="utf-8")
+            cfg_path = _write_json(
+                root / "no_done_audit.json",
+                {"jev": {"enabled": False, "live_hooks": {"done_audit": False}}},
+            )
 
             buf = io.StringIO()
             with mock.patch.dict(
@@ -289,6 +293,7 @@ class TestValidateTelemetryEnrichment(unittest.TestCase):
                 {
                     "ANTIGRAVITY_APP_DATA_DIR": str(fake_app_data),
                     "FRACTALPUS_USER_CONFIG": str(root / "no_user_config.json"),
+                    "FRACTALPUS_CONFIG": str(cfg_path),
                 },
             ), mock.patch.object(
                 sys,

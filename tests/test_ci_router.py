@@ -176,25 +176,25 @@ def test_all_wave_prs_merged_triggers_wave_merged_wake_once() -> None:
 
 
 def test_select_impacted_tests_version_bump_selects_packaging_and_hygiene_tests() -> None:
-    for changed in (
-        ["pyproject.toml"],
-        ["plugin.json"],
-        ["CHANGELOG.md"],
-        ["pyproject.toml", "plugin.json", "CHANGELOG.md"],
-    ):
+    for changed in (["pyproject.toml"], ["plugin.json"]):
         result = ci_router.select_impacted_tests(ROOT, changed)
-        assert result["full_matrix_required"] is False
-        assert result["high_risk_matches"] == []
-        assert result["pytest_targets"] == [
-            "tests/test_packaging_and_hygiene.py",
-            "tests/test_wave4_onboarding_hygiene.py",
-        ]
+        assert result["full_matrix_required"] is True
+        assert result["pytest_targets"] == ["tests"]
+
+    changelog = ci_router.select_impacted_tests(ROOT, ["CHANGELOG.md"])
+    assert changelog["full_matrix_required"] is False
+    assert changelog["high_risk_matches"] == []
+    assert changelog["pytest_targets"] == [
+        "tests/test_packaging_and_hygiene.py",
+        "tests/test_svg_readme_showcase.py",
+        "tests/test_wave4_onboarding_hygiene.py",
+    ]
 
 
 def test_select_impacted_tests_version_bump_with_docs_includes_showcase() -> None:
     result = ci_router.select_impacted_tests(
         ROOT,
-        ["pyproject.toml", "plugin.json", "CHANGELOG.md", "README.md", "docs/AGENT-SETUP.md"],
+        ["CHANGELOG.md", "README.md", "docs/AGENT-SETUP.md"],
     )
     assert result["full_matrix_required"] is False
     assert result["pytest_targets"] == [
@@ -212,13 +212,37 @@ def test_select_impacted_tests_version_bump_with_high_risk_still_runs_full_suite
 
 
 def test_select_impacted_tests_version_bump_with_scoped_script_unions_targets() -> None:
-    result = ci_router.select_impacted_tests(ROOT, ["pyproject.toml", "scripts/ci_router.py"])
+    result = ci_router.select_impacted_tests(ROOT, ["scripts/ci_router.py"])
     assert result["full_matrix_required"] is False
     targets = set(result["pytest_targets"])
-    assert "tests/test_packaging_and_hygiene.py" in targets
-    assert "tests/test_wave4_onboarding_hygiene.py" in targets
     assert "tests/test_ci_router.py" in targets
     assert "tests/test_ci_router_w12.py" in targets
+
+
+def test_select_impacted_tests_leaf_vs_core_high_risk() -> None:
+    leaf = ci_router.select_impacted_tests(ROOT, ["fractalpus/some_leaf.py"])
+    assert "fractalpus/some_leaf.py" not in leaf["high_risk_matches"]
+
+    core = ci_router.select_impacted_tests(ROOT, ["fractalpus/cli.py"])
+    assert "fractalpus/cli.py" in core["high_risk_matches"]
+
+
+def test_parse_notify_cmd_rejects_shell_metacharacters() -> None:
+    import pytest
+
+    for bad in ("echo hi; rm -rf /", "a && b", "a | b", "a > out", "echo $(whoami)"):
+        with pytest.raises(ValueError):
+            ci_router._parse_notify_cmd(bad)
+
+    assert ci_router._parse_notify_cmd("echo hello world") == ["echo", "hello", "world"]
+
+
+def test_save_state_atomic_no_leftover_files(tmp_path: Path) -> None:
+    state_path = tmp_path / "router_state.json"
+    ci_router.save_state(state_path, {"strikes": {}, "wave_merged_notified": False})
+    assert state_path.exists()
+    leftovers = [p.name for p in tmp_path.iterdir() if p.name.endswith((".tmp", ".lock"))]
+    assert leftovers == []
 
 
 def test_format_wave_summary_mixed_statuses_and_empty() -> None:

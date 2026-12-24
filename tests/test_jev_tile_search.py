@@ -147,3 +147,236 @@ def test_offline_deterministic_search(tmp_path: Path) -> None:
     assert res.fallback_reason == "offline_deterministic"
     assert res.citations
     assert ":L" in res.citations[0].format()
+
+
+def test_search_haystack_forwards_transport_scope_and_ledger(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    recorded_calls: list[dict] = []
+
+    def _stub_ask_pack(
+        state,
+        questions,
+        *,
+        model=jts.DEFAULT_MODEL,
+        long_context=False,
+        opener=None,
+        caller_scope=None,
+        parent_event_id=None,
+        receipt_ledger_path=None,
+        timeout_s=None,
+    ):
+        recorded_calls.append(
+            {
+                "opener": opener,
+                "caller_scope": caller_scope,
+                "parent_event_id": parent_event_id,
+                "receipt_ledger_path": receipt_ledger_path,
+                "timeout_s": timeout_s,
+            }
+        )
+        return type(
+            "_Dec",
+            (),
+            {
+                "status": "ok",
+                "answer": {
+                    "answers": {
+                        "has_relevant_match": {"noul": 0.9},
+                        "is_noise_only": {"noul": 0.05},
+                    }
+                },
+                "input_tokens": 42,
+                "fallback_reason": None,
+                "call_id": "call-123",
+            },
+        )()
+
+    monkeypatch.setattr(jts.jev_adapter, "ask_pack", _stub_ask_pack)
+    transport_fn = _make_opener(0.9)
+    ledger = tmp_path / "receipts.jsonl"
+
+    res = jts.search_haystack(
+        "needle line here\n" * 5,
+        "needle line",
+        path="sample.log",
+        transport=transport_fn,
+        caller_scope="custom_scope",
+        parent_event_id="evt-42",
+        receipt_ledger_path=ledger,
+        live=True,
+    )
+    assert res.status == "ok"
+    assert recorded_calls
+    for call in recorded_calls:
+        assert call["opener"] is transport_fn
+        assert call["caller_scope"] == "custom_scope"
+        assert call["parent_event_id"] == "evt-42"
+        assert call["receipt_ledger_path"] == ledger
+        assert call["timeout_s"] is not None and 0.0 < call["timeout_s"] <= 3.0
+
+
+def test_search_haystack_default_scope_and_omits_none_ledger(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorded_kwargs: list[dict] = []
+
+    def _var_kw_ask_pack(state, questions, **kwargs):
+        recorded_kwargs.append(dict(kwargs))
+        return type(
+            "_Dec",
+            (),
+            {
+                "status": "ok",
+                "answer": {
+                    "answers": {
+                        "has_relevant_match": {"noul": 0.1},
+                        "is_noise_only": {"noul": 0.9},
+                    }
+                },
+                "input_tokens": 10,
+                "fallback_reason": None,
+            },
+        )()
+
+    monkeypatch.setattr(jts.jev_adapter, "ask_pack", _var_kw_ask_pack)
+    res = jts.search_haystack(
+        "boring filler line\n" * 5,
+        "missing needle",
+        path="boring.log",
+        transport=_make_opener(0.1),
+        live=True,
+    )
+    assert res.status == "no_match"
+    assert res.abstained is True
+    assert recorded_kwargs
+    for kw in recorded_kwargs:
+        assert kw["caller_scope"] == "jev_tile_search"
+        assert "receipt_ledger_path" not in kw
+        assert "parent_event_id" not in kw
+
+
+def test_search_haystack_respects_narrow_ask_pack_signature(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[dict] = []
+
+    def _narrow_ask_pack(state, questions, *, model=jts.DEFAULT_MODEL, long_context=False, opener=None):
+        seen.append({"model": model, "long_context": long_context, "opener": opener})
+        return type(
+            "_Dec",
+            (),
+            {
+                "status": "ok",
+                "answer": {
+                    "answers": {
+                        "has_relevant_match": {"noul": 0.1},
+                        "is_noise_only": {"noul": 0.9},
+                    }
+                },
+                "input_tokens": 5,
+                "fallback_reason": None,
+            },
+        )()
+
+    monkeypatch.setattr(jts.jev_adapter, "ask_pack", _narrow_ask_pack)
+    res = jts.search_haystack(
+        "plain line\n" * 4,
+        "nope",
+        transport=_make_opener(0.1),
+        caller_scope="ignored_by_stub",
+        parent_event_id="evt-99",
+        receipt_ledger_path="ignored.jsonl",
+        live=True,
+    )
+    assert res.status == "no_match"
+    assert seen
+    assert seen[0]["opener"] is not None
+
+
+def test_default_wall_clock_budget_under_3s_and_stops_tiles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert jts.DEFAULT_MAX_SECONDS < 3.0
+    assert jts.SearchBudget().max_seconds < 3.0
+    parsed = jts._build_parser().parse_args(["--query", "x"])
+    assert parsed.max_seconds < 3.0
+
+    import time as _time
+
+    calls = 0
+
+    def _slow_ask_pack(state, questions, **kwargs):
+        nonlocal calls
+        calls += 1
+        _time.sleep(0.08)
+        return type(
+            "_Dec",
+            (),
+            {
+                "status": "ok",
+                "answer": {
+                    "answers": {
+                        "has_relevant_match": {"noul": 0.9},
+                        "is_noise_only": {"noul": 0.05},
+                    }
+                },
+                "input_tokens": 10,
+                "fallback_reason": None,
+            },
+        )()
+
+    monkeypatch.setattr(jts.jev_adapter, "ask_pack", _slow_ask_pack)
+    haystack = ("alpha filler line\n" * 60) + "NEEDLE_TOKEN\n" + ("beta filler line\n" * 60)
+    budget = jts.SearchBudget(max_requests=50, max_tokens=50000, max_seconds=0.05)
+    # Wait just past deadline to deterministically trigger exhaustion before further calls.
+    _time.sleep(0.06)
+    res = jts.search_haystack(
+        haystack,
+        "NEEDLE_TOKEN",
+        path="slow.log",
+        budget=budget,
+        transport=_make_opener(0.9),
+        live=True,
+        max_chars=300,
+        overlap_chars=30,
+    )
+    assert calls == 0
+    assert res.budget_exhausted is True
+    assert res.fallback_reason == "max_seconds_exhausted"
+
+
+def test_cli_repo_mode_offline_end_to_end(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = tmp_path / "mini_repo"
+    repo.mkdir()
+    (repo / "alpha.py").write_text("def alpha():\n    return 'ordinary'\n", encoding="utf-8")
+    (repo / "beta.py").write_text("def beta():\n    return 'UNIQUE_REPO_NEEDLE'\n", encoding="utf-8")
+    ledger = tmp_path / "repo_ledger.jsonl"
+
+    rc = jts.main(
+        [
+            "--repo",
+            str(repo),
+            "--query",
+            "UNIQUE_REPO_NEEDLE",
+            "--offline",
+            "--ledger",
+            str(ledger),
+            "--json",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert rc == 0
+    payload = json.loads(out)
+    assert payload["status"] == "ok"
+    assert payload["abstained"] is False
+    assert payload["tiles_scanned"] >= 2
+    assert payload["tiles_zoomed"] == 0
+    assert payload["citations"]
+    assert payload["citations"][0]["path"] == "beta.py"
+    assert payload["citations"][0]["start_line"] >= 1
+    assert "UNIQUE_REPO_NEEDLE" in payload["citations"][0]["snippet"]

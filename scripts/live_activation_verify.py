@@ -658,6 +658,13 @@ def run_canary(
     )
 
 
+def _is_plugin_asset_path(rel_posix_path: str) -> bool:
+    return (
+        rel_posix_path in RELEVANT_EXACT_NAMES
+        or rel_posix_path.startswith(("hooks/", "skills/", "pcp/", "rules/", "scripts/"))
+    )
+
+
 def _evaluate_file(
     repo_root: Path,
     commit_sha: str,
@@ -669,6 +676,10 @@ def _evaluate_file(
     """Compute 3-way SHA-256 digests and classify status for one file."""
     repo_bytes = _read_git_blob(repo_root, commit_sha, rel_posix_path)
     runtime_path = runtime_root / rel_posix_path
+    if not runtime_path.exists() and _is_plugin_asset_path(rel_posix_path):
+        fallback_path = runtime_root / "fractalpus" / "_plugin_root" / rel_posix_path
+        if fallback_path.exists():
+            runtime_path = fallback_path
     plugin_path = plugin_dir / rel_posix_path
     runtime_bytes = _read_disk_bytes(runtime_path)
     plugin_bytes = _read_disk_bytes(plugin_path)
@@ -1032,6 +1043,14 @@ def verify_activation(
         failure_categories_set.add("wrong_verifier_root")
         failure_reasons.append("wrong_verifier_root")
 
+    hook_surface = {
+        "hooks_dir_exists": (resolved_plugin_dir / "hooks").is_dir(),
+        "hooks_json_exists": (resolved_plugin_dir / "hooks.json").is_file(),
+    }
+    if not hook_surface["hooks_dir_exists"] or not hook_surface["hooks_json_exists"]:
+        failure_categories_set.add("stale_plugin_hooks")
+        failure_reasons.append("missing_hook_surface")
+
     for rel_path in target_files:
         record, reasons, cats = _evaluate_file(
             resolved_repo_root,
@@ -1083,6 +1102,7 @@ def verify_activation(
         },
         "checked_files": checked_files,
         "matched_files": matched_files,
+        "hook_surface": hook_surface,
         "files": file_records,
         "canary": canary,
         "activated_live": activated_live,
@@ -1197,7 +1217,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _format_compact_summary(receipt: dict[str, Any]) -> dict[str, Any]:
     """Build a compact token-saving summary dict from a full activation receipt."""
-    checks = receipt.get("file_checks") or []
+    checks = receipt.get("files")
+    if checks is None:
+        checks = receipt.get("file_checks") or []
     pass_count = 0
     fail_count = 0
     skip_count = 0

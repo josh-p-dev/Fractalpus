@@ -865,6 +865,19 @@ _ROLE_REGISTRY_SOURCES: tuple[tuple[str, str], ...] = (
     ("scripts/pcp_engine.py", "VALID_ROLES"),
     ("scripts/org_bus.py", "COMPOSABLE_ROLES"),
 )
+_ROLE_REGISTRY_REL_PATH = "pcp/roles/registry.json"
+_SPECIALIZATION_OVERLAYS_REL_PATH = ".ops/specialization/overlays.jsonl"
+_OVERLAY_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_DEFAULT_ALLOWED_OVERLAY_STATES: frozenset[str] = frozenset({
+    "PROPOSED",
+    "SHADOW_EVAL",
+    "QUALIFIED",
+    "ACTIVE",
+    "REFINED",
+    "MERGED",
+    "RETIRED",
+})
 _LEVEL_REGISTRY_SOURCES: tuple[tuple[str, str], ...] = (
     ("scripts/pcp_engine.py", "VALID_LEVELS"),
 )
@@ -1014,6 +1027,146 @@ def _extract_tuple_constant_ast(py_path: Path, name: str) -> tuple[list[str] | N
     return None, None
 
 
+def _validate_emergent_overlay_entry(
+    entry: Any,
+    core_roles: set[str] | None,
+    allowed_states: frozenset[str],
+) -> tuple[str | None, list[str]]:
+    """Validate one emergent role overlay registry entry against structural invariants."""
+    if not isinstance(entry, dict):
+        return None, ["entry must be a JSON object"]
+
+    errors: list[str] = []
+
+    overlay_id = entry.get("overlay_id")
+    if not isinstance(overlay_id, str) or not overlay_id or not _OVERLAY_ID_RE.fullmatch(overlay_id):
+        errors.append("overlay_id must be a non-empty string matching ^[a-z0-9][a-z0-9_-]*$")
+
+    base_role_affinity = entry.get("base_role_affinity")
+    if not isinstance(base_role_affinity, str) or not base_role_affinity:
+        errors.append("base_role_affinity must be a non-empty string")
+    elif core_roles is not None and base_role_affinity not in core_roles:
+        errors.append(f"base_role_affinity {base_role_affinity!r} is not in core_roles")
+
+    state = entry.get("state")
+    if not isinstance(state, str) or not state or state not in allowed_states:
+        errors.append(f"state must be one of {sorted(allowed_states)}")
+
+    instructions_sha256 = entry.get("instructions_sha256")
+    if not isinstance(instructions_sha256, str) or not _SHA256_HEX_RE.fullmatch(instructions_sha256):
+        errors.append("instructions_sha256 must be a 64-character lowercase hex SHA-256 digest")
+
+    boundary_receipt = entry.get("boundary_firewall_receipt_sha256")
+    if not isinstance(boundary_receipt, str) or not _SHA256_HEX_RE.fullmatch(boundary_receipt):
+        errors.append("boundary_firewall_receipt_sha256 must be a 64-character lowercase hex SHA-256 digest")
+
+    if errors:
+        return None, errors
+    return overlay_id, []
+
+
+def _load_role_registry(repo_root: Path) -> tuple[dict[str, Any] | None, set[str], list[dict[str, Any]]]:
+    """Load pcp/roles/registry.json and optional .ops/specialization/overlays.jsonl."""
+    registry_data: dict[str, Any] | None = None
+    overlay_ids: set[str] = set()
+    findings: list[dict[str, Any]] = []
+    core_roles_set: set[str] | None = None
+    allowed_states: frozenset[str] = _DEFAULT_ALLOWED_OVERLAY_STATES
+
+    registry_path = repo_root / _ROLE_REGISTRY_REL_PATH
+    if registry_path.is_file():
+        try:
+            parsed = json.loads(registry_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            findings.append(_doc_sync_finding(
+                "invalid_emergent_overlay_registry",
+                _ROLE_REGISTRY_REL_PATH,
+                f"Invalid JSON in {_ROLE_REGISTRY_REL_PATH}: {exc}",
+            ))
+        else:
+            if not isinstance(parsed, dict):
+                findings.append(_doc_sync_finding(
+                    "invalid_emergent_overlay_registry",
+                    _ROLE_REGISTRY_REL_PATH,
+                    f"{_ROLE_REGISTRY_REL_PATH} must be a JSON object.",
+                ))
+            else:
+                registry_data = parsed
+                if "core_roles" in registry_data:
+                    raw_core_roles = registry_data["core_roles"]
+                    if (
+                        isinstance(raw_core_roles, list)
+                        and all(isinstance(r, str) and r for r in raw_core_roles)
+                    ):
+                        core_roles_set = set(raw_core_roles)
+                    else:
+                        findings.append(_doc_sync_finding(
+                            "invalid_emergent_overlay_registry",
+                            _ROLE_REGISTRY_REL_PATH,
+                            "core_roles must be a list of non-empty strings.",
+                        ))
+
+                raw_schema = registry_data.get("emergent_overlay_schema")
+                if isinstance(raw_schema, dict):
+                    raw_states = raw_schema.get("allowed_states")
+                    if (
+                        isinstance(raw_states, list)
+                        and raw_states
+                        and all(isinstance(s, str) and s for s in raw_states)
+                    ):
+                        allowed_states = frozenset(raw_states)
+
+                if "emergent_overlays" in registry_data:
+                    raw_overlays = registry_data["emergent_overlays"]
+                    if not isinstance(raw_overlays, list):
+                        findings.append(_doc_sync_finding(
+                            "invalid_emergent_overlay_registry",
+                            _ROLE_REGISTRY_REL_PATH,
+                            "emergent_overlays must be a list.",
+                        ))
+                    else:
+                        for idx, entry in enumerate(raw_overlays):
+                            overlay_id, errs = _validate_emergent_overlay_entry(
+                                entry,
+                                core_roles_set,
+                                allowed_states,
+                            )
+                            if errs:
+                                findings.append(_doc_sync_finding(
+                                    "invalid_emergent_overlay_registry",
+                                    _ROLE_REGISTRY_REL_PATH,
+                                    f"emergent_overlays[{idx}] invalid: {'; '.join(errs)}.",
+                                ))
+                            elif overlay_id is not None:
+                                overlay_ids.add(overlay_id)
+
+    overlays_jsonl_path = repo_root / _SPECIALIZATION_OVERLAYS_REL_PATH
+    if overlays_jsonl_path.is_file():
+        try:
+            jsonl_text = overlays_jsonl_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            jsonl_text = ""
+        for raw_line in jsonl_text.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            overlay_id, errs = _validate_emergent_overlay_entry(
+                entry,
+                core_roles_set,
+                allowed_states,
+            )
+            if not errs and overlay_id is not None:
+                overlay_ids.add(overlay_id)
+
+    return registry_data, overlay_ids, findings
+
+
 def _discover_pcp_roles(repo_root: Path) -> tuple[list[str], str | None]:
     """Return sorted role stems from pcp/roles/*.md."""
     roles_dir = repo_root / "pcp" / "roles"
@@ -1062,10 +1215,17 @@ def _evaluate_doc_sync(repo_root: Path, version: str | None) -> tuple[dict[str, 
     if cli_err:
         findings.append(_doc_sync_finding("missing_or_invalid_cli_source", cli_rel, cli_err))
 
-    pcp_roles, roles_err = _discover_pcp_roles(repo_root)
+    _registry_data, emergent_overlay_ids, registry_findings = _load_role_registry(repo_root)
+    findings.extend(registry_findings)
+
+    all_pcp_roles, roles_err = _discover_pcp_roles(repo_root)
+    emergent_roles: list[str] = []
     if roles_err:
+        pcp_roles: list[str] = []
         findings.append(_doc_sync_finding("missing_or_empty_pcp_roles", "pcp/roles", roles_err))
     else:
+        emergent_roles = sorted(r for r in all_pcp_roles if r in emergent_overlay_ids)
+        pcp_roles = sorted(r for r in all_pcp_roles if r not in emergent_overlay_ids)
         roles_set = set(pcp_roles)
         for rel_src, const_name in _ROLE_REGISTRY_SOURCES:
             src_path = repo_root / rel_src
@@ -1198,6 +1358,7 @@ def _evaluate_doc_sync(repo_root: Path, version: str | None) -> tuple[dict[str, 
         "ok": len(findings) == 0,
         "cli_commands": cli_commands,
         "pcp_roles": pcp_roles,
+        "emergent_roles": emergent_roles,
         "pcp_levels": pcp_levels,
         "skills": skills,
         "version": version,
@@ -1262,6 +1423,7 @@ def scan_repo(repo_root: Path) -> dict[str, Any]:
             "ok": True,
             "cli_commands": [],
             "pcp_roles": [],
+            "emergent_roles": [],
             "pcp_levels": [],
             "skills": [],
             "version": version,

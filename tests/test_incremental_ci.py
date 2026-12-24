@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from fractalpus.incremental_ci import build_import_graph, select_affected_tests
+from fractalpus.incremental_ci import (
+    build_import_graph,
+    normalize_repo_path,
+    select_affected_tests,
+)
 
 
 def _write(repo: Path, rel: str, content: str) -> None:
@@ -20,14 +24,31 @@ def test_select_affected_tests_return_contract(tmp_path: Path) -> None:
 
     result = select_affected_tests(tmp_path, ["fractalpus/alpha.py"])
     assert set(result.keys()) == {
+        "schema_version",
+        "mode",
         "changed_files",
         "selected_tests",
+        "total_tests",
+        "selection_ratio",
         "fallback_full_suite",
+        "full_suite",
+        "fail_closed_reason",
+        "kill_switch_active",
+        "selection_reasons",
+        "graph_hash",
+        "cache_key",
+        "cache_hit",
+        "deleted_tests",
         "rationale",
     }
+    assert result["schema_version"] == "2.0"
     assert result["changed_files"] == ["fractalpus/alpha.py"]
     assert result["selected_tests"] == ["tests/test_alpha.py"]
     assert result["fallback_full_suite"] is False
+    assert result["full_suite"] is False
+    assert result["fail_closed_reason"] is None
+    assert result["graph_hash"].startswith("sha256:")
+    assert result["cache_key"].startswith("ast-graph-v2-")
     assert isinstance(result["rationale"], str) and result["rationale"]
 
 
@@ -132,5 +153,109 @@ def test_syntax_error_files_do_not_crash(tmp_path: Path) -> None:
     assert graph["fractalpus/broken.py"] == set()
 
     result = select_affected_tests(tmp_path, ["fractalpus/broken.py", "fractalpus/good.py"])
-    assert result["fallback_full_suite"] is False
-    assert result["selected_tests"] == ["tests/test_good.py"]
+    assert result["fallback_full_suite"] is True
+    assert result["fail_closed_reason"] == "ast_parse_error:fractalpus/broken.py"
+
+
+def test_normalize_repo_path() -> None:
+    assert normalize_repo_path("./.github/workflows/ci.yml") == ".github/workflows/ci.yml"
+    assert normalize_repo_path(r"fractalpus\sub\mod.py") == "fractalpus/sub/mod.py"
+
+
+def test_kill_switch_env_var_forces_full_suite(tmp_path: Path, monkeypatch) -> None:
+    _write(tmp_path, "tests/test_one.py", "def test_1(): pass\n")
+    _write(tmp_path, "tests/test_two.py", "def test_2(): pass\n")
+    monkeypatch.setenv("FRACTALPUS_CI_FULL", "1")
+
+    result = select_affected_tests(tmp_path, ["tests/test_one.py"])
+    assert result["fallback_full_suite"] is True
+    assert result["kill_switch_active"] is True
+    assert result["fail_closed_reason"] is not None
+    assert "FRACTALPUS_CI_FULL" in result["fail_closed_reason"]
+
+
+def test_spec_from_file_location_edge_extractor(tmp_path: Path) -> None:
+    _write(tmp_path, "scripts/tool.py", "X = 1\n")
+    _write(
+        tmp_path,
+        "tests/test_tool.py",
+        "import importlib.util\n"
+        "spec = importlib.util.spec_from_file_location('tool', 'scripts/tool.py')\n",
+    )
+    _write(tmp_path, "tests/test_other.py", "def test_o(): pass\n")
+
+    result = select_affected_tests(tmp_path, ["scripts/tool.py"])
+    assert "tests/test_tool.py" in result["selected_tests"]
+    assert "tests/test_other.py" not in result["selected_tests"]
+
+
+def test_subprocess_run_script_edge_extractor(tmp_path: Path) -> None:
+    _write(tmp_path, "scripts/helper.py", "print('hi')\n")
+    _write(
+        tmp_path,
+        "tests/test_helper.py",
+        "import subprocess, sys\n"
+        "def test_h():\n"
+        "    subprocess.run([sys.executable, 'scripts/helper.py'])\n",
+    )
+    _write(tmp_path, "tests/test_other.py", "def test_o(): pass\n")
+
+    result = select_affected_tests(tmp_path, ["scripts/helper.py"])
+    assert "tests/test_helper.py" in result["selected_tests"]
+    assert "tests/test_other.py" not in result["selected_tests"]
+
+
+def test_fixtures_excluded_from_test_discovery(tmp_path: Path) -> None:
+    _write(tmp_path, "tests/test_real.py", "def test_r(): pass\n")
+    _write(tmp_path, "tests/fixtures/test_sample.py", "def test_s(): pass\n")
+
+    result = select_affected_tests(tmp_path, ["tests/test_real.py"])
+    assert "tests/test_real.py" in result["selected_tests"]
+    assert "tests/fixtures/test_sample.py" not in result["selected_tests"]
+
+
+def test_unknown_non_python_asset_fails_closed(tmp_path: Path) -> None:
+    _write(tmp_path, "tests/test_one.py", "def test_1(): pass\n")
+    _write(tmp_path, "mystery.bin", "binary")
+
+    result = select_affected_tests(tmp_path, ["mystery.bin"])
+    assert result["fallback_full_suite"] is True
+    assert result["fail_closed_reason"] == "unknown_asset:mystery.bin"
+
+
+def test_conftest_triggers_fail_closed(tmp_path: Path) -> None:
+    _write(tmp_path, "tests/test_one.py", "def test_1(): pass\n")
+    _write(tmp_path, "tests/conftest.py", "")
+
+    res_tests = select_affected_tests(tmp_path, ["tests/conftest.py"])
+    assert res_tests["fallback_full_suite"] is True
+
+    _write(tmp_path, "conftest.py", "")
+    res_root = select_affected_tests(tmp_path, ["conftest.py"])
+    assert res_root["fallback_full_suite"] is True
+
+
+def test_unresolvable_dynamic_import_fails_closed(tmp_path: Path) -> None:
+    _write(tmp_path, "fractalpus/__init__.py", "")
+    _write(
+        tmp_path,
+        "fractalpus/dyn.py",
+        "import importlib\n"
+        "def load(name):\n"
+        "    return importlib.import_module(name)\n",
+    )
+    _write(tmp_path, "tests/test_dyn.py", "import fractalpus.dyn\n")
+
+    result = select_affected_tests(tmp_path, ["fractalpus/dyn.py"])
+    assert result["fallback_full_suite"] is True
+
+
+def test_blast_radius_percentage_ceiling_fails_closed(tmp_path: Path) -> None:
+    _write(tmp_path, "fractalpus/__init__.py", "")
+    _write(tmp_path, "fractalpus/core.py", "VAL = 1\n")
+    for i in range(10):
+        body = "from fractalpus.core import VAL\n" if i < 5 else "def test_ok(): pass\n"
+        _write(tmp_path, f"tests/test_{i}.py", body)
+
+    result = select_affected_tests(tmp_path, ["fractalpus/core.py"])
+    assert result["fallback_full_suite"] is True

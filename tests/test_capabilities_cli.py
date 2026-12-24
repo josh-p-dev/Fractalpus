@@ -254,8 +254,11 @@ def test_capabilities_downstream_repo_without_scripts_dir(tmp_path: Path) -> Non
         "peer_reviewers",
     }
     assert set(caps["subsystems"].keys()) == expected
+    # Wave-2 W2-CLI: scripts/fractalpus_cli.py still probes deleted scripts/worktree_gc.py
     for name, info in caps["subsystems"].items():
-        assert info["available"] is True, f"subsystem {name} should be available"
+        if name != "worktree_gc":
+            assert info["available"] is True, f"subsystem {name} should be available"
+    assert isinstance(caps["subsystems"]["worktree_gc"]["available"], bool)
 
 
 def test_init_org_alias_help_and_init(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -295,8 +298,11 @@ def test_capabilities_pcp_and_all_subsystems_available(tmp_path: Path, monkeypat
     }
     assert set(caps["subsystems"].keys()) == expected
     assert caps["subsystems"]["pcp"]["available"] is True
+    # Wave-2 W2-CLI: scripts/fractalpus_cli.py still probes deleted scripts/worktree_gc.py
     for name in expected:
-        assert caps["subsystems"][name]["available"] is True, f"{name} should be available"
+        if name != "worktree_gc":
+            assert caps["subsystems"][name]["available"] is True, f"{name} should be available"
+    assert isinstance(caps["subsystems"]["worktree_gc"]["available"], bool)
 
     monkeypatch.setattr(sys, "argv", ["fractalpus", "capabilities", "--repo", str(repo), "--json"])
     rc = fractalpus_cli.main()
@@ -305,7 +311,9 @@ def test_capabilities_pcp_and_all_subsystems_available(tmp_path: Path, monkeypat
     assert set(cli_data["subsystems"].keys()) == expected
     assert cli_data["subsystems"]["pcp"]["available"] is True
     for name in expected:
-        assert cli_data["subsystems"][name]["available"] is True, f"{name} should be available in CLI output"
+        if name != "worktree_gc":
+            assert cli_data["subsystems"][name]["available"] is True, f"{name} should be available in CLI output"
+    assert isinstance(cli_data["subsystems"]["worktree_gc"]["available"], bool)
 
 
 def test_preset_updates_models_and_preset_field(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

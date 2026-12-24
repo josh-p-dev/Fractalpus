@@ -14,14 +14,18 @@ Stdlib-only helper for chief_of_staff:
 from __future__ import annotations
 
 import argparse
-import ast
+import importlib.util
 import json
+import os
 import re
+import shlex
 import subprocess
 import sys
+import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 from urllib.parse import urlparse
 
 DEFAULT_GH_TIMEOUT_SECONDS = 30
@@ -408,14 +412,82 @@ def load_state(path: Path | None) -> dict[str, Any]:
     return data
 
 
+@contextmanager
+def _state_file_lock(
+    path: Path,
+    timeout_seconds: float = 5.0,
+    stale_seconds: float = 30.0,
+    poll_interval: float = 0.02,
+) -> Iterator[None]:
+    """Acquire a lightweight sibling lock file via O_CREAT | O_EXCL."""
+    lock_path = path.with_name(f"{path.name}.lock")
+    deadline = time.monotonic() + timeout_seconds
+    fd: int | None = None
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, str(os.getpid()).encode("ascii", errors="ignore"))
+            break
+        except FileExistsError:
+            try:
+                age = time.time() - lock_path.stat().st_mtime
+                if age > stale_seconds:
+                    lock_path.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                continue
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out waiting for state lock: {lock_path}")
+            time.sleep(poll_interval)
+    try:
+        yield
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def save_state(path: Path | None, state: dict[str, Any]) -> None:
-    """Persist failure-strike state atomically."""
+    """Persist failure-strike state atomically with a sibling lock file."""
     if path is None:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    payload = json.dumps(state, indent=2, sort_keys=True) + "\n"
+    with _state_file_lock(path):
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            last_err: OSError | None = None
+            for attempt in range(5):
+                try:
+                    os.replace(tmp_path, path)
+                    last_err = None
+                    break
+                except (PermissionError, OSError) as exc:
+                    last_err = exc
+                    time.sleep(0.02 * (attempt + 1))
+            if last_err is not None:
+                raise last_err
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
 
 def _check_name(check: dict[str, Any]) -> str:
@@ -670,12 +742,17 @@ _HIGH_RISK_EXACT = {
     "scripts/config_loader.py",
     "scripts/live_activation_verify.py",
     "scripts/fractalpus_cli.py",
+    "fractalpus/__init__.py",
+    "fractalpus/cli.py",
+    "fractalpus/_paths.py",
+    "fractalpus/config_loader.py",
+    "fractalpus/incremental_ci.py",
+    "fractalpus/ci_local.py",
 }
 _HIGH_RISK_PREFIXES = (
     "hooks/",
     "scripts/org_bus",
     ".github/workflows/",
-    "fractalpus/",
 )
 _PACKAGING_METADATA_FILES = {
     "pyproject.toml",
@@ -947,60 +1024,52 @@ def _route_polyglot_changes(
     )
 
 
-def _scan_tests_for_module(tests_dir: Path, module_name: str) -> list[str]:
-    """Return sorted repo-relative test files referencing ``module_name``."""
-    matched: list[str] = []
-    if not tests_dir.is_dir():
-        return matched
+def _load_incremental_ci(repo_root: Path) -> Any:
+    """Import ``fractalpus.incremental_ci`` with a file-location fallback for ``python -I``."""
+    try:
+        from fractalpus import incremental_ci as mod  # type: ignore[import-not-found]
+        return mod
+    except ImportError:
+        inc_path = repo_root / "fractalpus" / "incremental_ci.py"
+        if not inc_path.is_file():
+            inc_path = Path(__file__).resolve().parent.parent / "fractalpus" / "incremental_ci.py"
+        spec = importlib.util.spec_from_file_location("fractalpus_incremental_ci", inc_path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Unable to load incremental_ci from {inc_path}")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
 
-    py_file_ref = f"{module_name}.py"
-    dotted_ref = f"scripts.{module_name}"
 
-    for test_path in sorted(tests_dir.glob("test_*.py")):
-        try:
-            source = test_path.read_text(encoding="utf-8")
-        except OSError:
-            continue
-
-        if module_name not in source:
-            continue
-
-        found = py_file_ref in source
-        if not found:
-            try:
-                tree = ast.parse(source, filename=str(test_path))
-                for node in ast.walk(tree):
-                    if isinstance(node, ast.Import):
-                        for alias in node.names:
-                            if alias.name == module_name or alias.name == dotted_ref:
-                                found = True
-                                break
-                    elif isinstance(node, ast.ImportFrom):
-                        mod = node.module or ""
-                        if mod == module_name or mod == dotted_ref:
-                            found = True
-                            break
-                        if mod == "scripts" and any(alias.name == module_name for alias in node.names):
-                            found = True
-                            break
-                    if found:
-                        break
-            except SyntaxError:
-                pass
-
-        if found:
-            matched.append(f"tests/{test_path.name}")
-
-    return matched
+def _receipt_fields_from_inc(inc_result: dict[str, Any] | None) -> dict[str, Any]:
+    """Extract Receipt v2.0 fields from an incremental_ci selection result."""
+    res = inc_result or {}
+    return {
+        "schema_version": res.get("schema_version"),
+        "selected_tests": list(res.get("selected_tests") or []),
+        "total_tests": res.get("total_tests"),
+        "selection_ratio": res.get("selection_ratio"),
+        "full_suite": bool(res.get("full_suite", res.get("fallback_full_suite", False))),
+        "fail_closed_reason": res.get("fail_closed_reason"),
+        "kill_switch_active": res.get("kill_switch_active"),
+        "selection_reasons": res.get("selection_reasons"),
+        "graph_hash": res.get("graph_hash"),
+        "cache_key": res.get("cache_key"),
+        "cache_hit": res.get("cache_hit"),
+        "deleted_tests": list(res.get("deleted_tests") or []),
+    }
 
 
 def select_impacted_tests(repo_root: Path | str, changed_files: list[str]) -> dict[str, Any]:
     """Select minimal impacted pytest targets for a set of changed repo-relative paths."""
     root = Path(repo_root)
+    inc = _load_incremental_ci(root)
+    norm_fn = getattr(inc, "normalize_repo_path", None) or getattr(inc, "_normalize_path", _normalize_repo_path)
+
     normalized: list[str] = []
     seen_files: set[str] = set()
     for raw in changed_files:
-        norm = _normalize_repo_path(raw)
+        norm = norm_fn(raw)
         if norm and norm not in seen_files:
             seen_files.add(norm)
             normalized.append(norm)
@@ -1015,6 +1084,8 @@ def select_impacted_tests(repo_root: Path | str, changed_files: list[str]) -> di
             "impacted_packages": [],
             "polyglot_commands": [],
             "ecosystem_checks": {},
+            **_receipt_fields_from_inc(None),
+            "full_suite": True,
         }
 
     repo_config = _load_repo_config(root)
@@ -1043,25 +1114,21 @@ def select_impacted_tests(repo_root: Path | str, changed_files: list[str]) -> di
             "impacted_packages": impacted_packages,
             "polyglot_commands": polyglot_commands,
             "ecosystem_checks": ecosystem_checks,
+            **_receipt_fields_from_inc(None),
+            "full_suite": True,
         }
 
-    targets: set[str] = set()
+    inc_result = inc.select_affected_tests(root, normalized)
+    receipt = _receipt_fields_from_inc(inc_result)
+    fallback_full = bool(inc_result.get("fallback_full_suite"))
+    selected_tests = list(inc_result.get("selected_tests") or [])
+    rationale = str(inc_result.get("rationale") or "")
+
+    targets: set[str] = set(selected_tests)
     tests_dir = root / "tests"
     showcase_test = tests_dir / "test_svg_readme_showcase.py"
 
     for path_str in normalized:
-        if path_str.startswith("tests/test_") and path_str.endswith(".py"):
-            if (root / path_str).is_file():
-                targets.add(path_str)
-            continue
-
-        if path_str.startswith("scripts/") and path_str.endswith(".py"):
-            rel_in_scripts = path_str[len("scripts/") :]
-            if "/" not in rel_in_scripts:
-                module_name = rel_in_scripts[: -len(".py")]
-                targets.update(_scan_tests_for_module(tests_dir, module_name))
-            continue
-
         if path_str in _PACKAGING_METADATA_FILES:
             for pkg_test in _PACKAGING_METADATA_TESTS:
                 if (root / pkg_test).is_file():
@@ -1077,7 +1144,10 @@ def select_impacted_tests(repo_root: Path | str, changed_files: list[str]) -> di
                 targets.add("tests/test_svg_readme_showcase.py")
 
     if polyglot_ecosystems:
-        pg_pytest_targets = sorted(targets) if targets else (["tests"] if has_python_changes else [])
+        if fallback_full:
+            pg_pytest_targets = ["tests"] if (has_python_changes or (root / "tests").is_dir()) else []
+        else:
+            pg_pytest_targets = sorted(targets) if targets else (["tests"] if has_python_changes else [])
         return {
             "full_matrix_required": True,
             "reason": (
@@ -1090,29 +1160,45 @@ def select_impacted_tests(repo_root: Path | str, changed_files: list[str]) -> di
             "impacted_packages": impacted_packages,
             "polyglot_commands": polyglot_commands,
             "ecosystem_checks": ecosystem_checks,
+            **receipt,
         }
 
-    if not targets:
+    if fallback_full:
         return {
-            "full_matrix_required": False,
-            "reason": "No specific test files matched; falling back to tests directory.",
+            "full_matrix_required": True,
+            "reason": rationale or "incremental_ci requested full suite fallback.",
             "changed_files": normalized,
             "pytest_targets": ["tests"],
             "high_risk_matches": [],
             "impacted_packages": impacted_packages,
             "polyglot_commands": polyglot_commands,
             "ecosystem_checks": ecosystem_checks,
+            **receipt,
+        }
+
+    if not targets:
+        return {
+            "full_matrix_required": False,
+            "reason": rationale or "No specific test files matched; falling back to tests directory.",
+            "changed_files": normalized,
+            "pytest_targets": ["tests"],
+            "high_risk_matches": [],
+            "impacted_packages": impacted_packages,
+            "polyglot_commands": polyglot_commands,
+            "ecosystem_checks": ecosystem_checks,
+            **receipt,
         }
 
     return {
         "full_matrix_required": False,
-        "reason": f"Scoped change matched {len(targets)} test file(s).",
+        "reason": rationale or f"Scoped change matched {len(targets)} test file(s).",
         "changed_files": normalized,
         "pytest_targets": sorted(targets),
         "high_risk_matches": [],
         "impacted_packages": impacted_packages,
         "polyglot_commands": polyglot_commands,
         "ecosystem_checks": ecosystem_checks,
+        **receipt,
     }
 
 
@@ -1311,6 +1397,30 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+_SHELL_METACHAR_TOKENS = (";", "&&", "||", "|", ">", "<", "`", "$(")
+
+
+def _parse_notify_cmd(raw_cmd: str) -> list[str]:
+    """Parse --notify-cmd safely without a shell, rejecting shell metacharacters."""
+    if not raw_cmd or not raw_cmd.strip():
+        raise ValueError("--notify-cmd must not be empty.")
+    for token in _SHELL_METACHAR_TOKENS:
+        if token in raw_cmd:
+            raise ValueError(f"--notify-cmd rejects shell metacharacter {token!r}.")
+    parts = shlex.split(raw_cmd, posix=(os.name != "nt"))
+    if os.name == "nt":
+        cleaned: list[str] = []
+        for part in parts:
+            if len(part) >= 2 and part[0] == part[-1] and part[0] in ("'", '"'):
+                cleaned.append(part[1:-1])
+            else:
+                cleaned.append(part)
+        parts = cleaned
+    if not parts:
+        raise ValueError("--notify-cmd must contain an executable.")
+    return parts
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -1379,9 +1489,10 @@ def main(argv: list[str] | None = None) -> int:
         print(payload)
 
     if args.notify_cmd and (report["l1_routes"] or report["l0_wakes"]):
+        cmd_argv = _parse_notify_cmd(args.notify_cmd)
         subprocess.run(
-            args.notify_cmd,
-            shell=True,
+            cmd_argv,
+            shell=False,
             input=payload,
             text=True,
             timeout=args.timeout,

@@ -113,13 +113,15 @@ def _init_git_repo(repo_dir: Path, *, commit_files: bool) -> None:
         _run(["git", "commit", "-m", "chore: initial commit"], cwd=repo_dir)
 
 
-def _probe_wheel_version(venv_py: Path) -> str:
+def _probe_wheel_version(venv_py: Path, *, cwd: Path | None = None) -> str:
     res = _run(
         [
             str(venv_py),
+            "-I",
             "-c",
             "import importlib.metadata as m; print(m.version('fractalpus'))",
-        ]
+        ],
+        cwd=cwd,
     )
     if res.returncode == 0:
         return res.stdout.decode("utf-8", errors="replace").strip()
@@ -196,7 +198,7 @@ def run_acceptance(
         if res_pip.returncode != 0:
             raise RuntimeError(f"pip install failed: {res_pip.stderr.decode('utf-8', errors='replace')}")
 
-        wheel_version = _probe_wheel_version(venv_py)
+        wheel_version = _probe_wheel_version(venv_py, cwd=temp_root)
         share_env = _share_scripts_env(venv_py)
 
         # 3. Provision 3 clean-room scenarios

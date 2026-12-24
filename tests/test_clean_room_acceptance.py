@@ -165,12 +165,20 @@ def test_report_schema_and_strict_release_gate_mocked(tmp_path: Path):
 
 
 def test_tool_output_spooled_filter_gate():
-    jev_gates = pytest.importorskip("fractalpus.jev_gates")
+    repo_root_str = str(REPO_ROOT)
+    if repo_root_str not in sys.path:
+        sys.path.insert(0, repo_root_str)
+    scripts_dir = str(REPO_ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import jev_gates  # noqa: F401
+    from hooks import tool_output_spooled_filter as f
+
     small_output = "ok\n" * 100  # < 16KB
-    res = jev_gates.tool_output_spooled_filter(
-        tool_name="pytest",
-        output=small_output,
+    res = f.filter_tool_output(
+        small_output,
+        threshold_bytes=16384,
         host_supports_output_replacement=False,
     )
-    assert res["jev_calls_count"] == 0
-    assert res["bytes_saved_verified"] == 0
+    assert res.get("jev_calls", 0) == 0
+    assert res.get("bytes_saved_verified", 0) == 0

@@ -230,3 +230,43 @@ def test_top_snapshot_and_cli_out_honest_liveness_states(tmp_path: Path, monkeyp
     assert not raw.startswith(b"\xff\xfe")
     parsed = json.loads(raw.decode("utf-8"))
     assert len(parsed["nodes"]) == 7
+
+
+def test_capabilities_downstream_repo_without_scripts_dir(tmp_path: Path) -> None:
+    downstream = tmp_path / "downstream"
+    downstream.mkdir()
+    _init_git_repo(downstream, commit=True)
+    (downstream / ".ops").mkdir()
+    (downstream / ".ops" / "fractalpus.json").write_text(json.dumps({"schema_version": "2"}), encoding="utf-8")
+    assert not (downstream / "scripts").exists()
+
+    # Even if a caller passes a plugin_root without scripts/, _PLUGIN_ROOT / importlib fallback resolves all 8.
+    caps = fractalpus_cli._collect_capabilities(downstream, downstream)
+    expected = {
+        "org_bus",
+        "pcp",
+        "gh_board",
+        "roadmap_sync",
+        "smartscripts",
+        "jev_gates",
+        "topology_guard",
+        "worktree_gc",
+    }
+    assert set(caps["subsystems"].keys()) == expected
+    for name, info in caps["subsystems"].items():
+        assert info["available"] is True, f"subsystem {name} should be available"
+
+
+def test_init_org_alias_help_and_init(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["fractalpus", "init-org", "--help"])
+    with pytest.raises(SystemExit) as exc:
+        fractalpus_cli.main()
+    assert exc.value.code == 0
+
+    repo = tmp_path / "alias_repo"
+    repo.mkdir()
+    _init_git_repo(repo, commit=True)
+    monkeypatch.setattr(sys, "argv", ["fractalpus", "init-org", str(repo)])
+    rc = fractalpus_cli.main()
+    assert rc == 0
+    assert (repo / ".ops" / "fractalpus.json").is_file()

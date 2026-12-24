@@ -6,6 +6,7 @@ import importlib.util
 import json
 from pathlib import Path
 import sys
+import uuid
 import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -109,7 +110,9 @@ def test_active_lease_grants_safe_teardown_escape_hatch(tmp_path: Path, cmd: str
     )
     guard.reset_l1_execution_guard_state()
 
-    res = guard.handle_payload(_make_payload(ws, cmd, level="L1"))
+    res = guard.handle_payload(
+        _make_payload(ws, cmd, level="L1", cid=f"conv-test-1306-{uuid.uuid4().hex[:8]}")
+    )
     assert res == {"decision": "allow"} or res == {}
 
 

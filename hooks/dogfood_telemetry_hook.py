@@ -1,4 +1,4 @@
-"""Ultra-fast, fail-open telemetry and Causal Graveyard scar hook (<5ms hot path).
+"""Ultra-fast, fail-open telemetry and Causal Graveyard antibody hook (<5ms post / <25ms pre).
 
 Pure Python standard library only. Zero heavy imports on the hot path.
 Supports Antigravity, Claude, and Codex `PreToolUse` / `PostToolUse` envelopes
@@ -8,30 +8,70 @@ Safety guarantees:
   - Strictly fail-open: `main()` always returns 0 and never denies tool execution.
   - Fail-closed redaction: API keys, bearer/auth tokens, PEM private keys,
     sensitive key/value fields, and machine-local user home paths are scrubbed
-    BEFORE writing traces or emitting advisories.
-  - Compact non-blocking output: emits a single-line `additionalContext` JSON
-    object only when a Causal Graveyard scar matches; otherwise exits silently.
+    BEFORE writing traces, spooling friction candidates, or emitting advisories.
+  - Compact non-blocking output: in `--event pre` mode, emits a single-line
+    `additionalContext` JSON object when an active Causal Graveyard antibody
+    matches off-cooldown, or `{}` otherwise.
 """
 from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import sys
 import time
 from typing import Any
 
-SCHEMA_VERSION = "1.0"
+import importlib.util
+
+try:
+    from hooks._hook_envelope import (
+        append_jsonl_locked,
+        atomic_write_json,
+        find_repo_root,
+        read_json_file,
+        read_stdin_json,
+        redact_secret_text,
+        resolve_ops_dir,
+        safe_cid,
+    )
+except ImportError:
+    _env_path = Path(__file__).resolve().parent / "_hook_envelope.py"
+    _env_spec = importlib.util.spec_from_file_location("hooks._hook_envelope", _env_path)
+    if _env_spec is None or _env_spec.loader is None:
+        raise ImportError(f"Cannot load _hook_envelope from {_env_path}")
+    _env_mod = importlib.util.module_from_spec(_env_spec)
+    sys.modules.setdefault("hooks._hook_envelope", _env_mod)
+    _env_spec.loader.exec_module(_env_mod)
+    append_jsonl_locked = _env_mod.append_jsonl_locked
+    atomic_write_json = _env_mod.atomic_write_json
+    find_repo_root = _env_mod.find_repo_root
+    read_json_file = _env_mod.read_json_file
+    read_stdin_json = _env_mod.read_stdin_json
+    redact_secret_text = _env_mod.redact_secret_text
+    resolve_ops_dir = _env_mod.resolve_ops_dir
+    safe_cid = _env_mod.safe_cid
+
+SCHEMA_VERSION = "2.0"
 TRACE_FILENAME = "cognitive_traces.jsonl"
+FRICTION_CANDIDATES_FILENAME = "friction_candidates.jsonl"
 SCARS_INDEX_FILENAME = "graveyard_scars_index.json"
+ANTIBODY_COOLDOWN_SECONDS = 1800
+
 _MAX_SANITIZE_DEPTH = 12
 _MAX_SIGNATURE_LEN = 64
 _MAX_ADVISORY_LEN = 180
+_MAX_TRIGGER_LEN = 80
 _MAX_INPUT_KEYS = 8
 _MAX_SCAR_TEXT_LEN = 4096
+_MAX_ARGV_TOKENS = 16
+_MAX_TOKEN_LEN = 96
+_MAX_SKELETON_LEN = 120
 
 # ---------------------------------------------------------------------------
 # Pre-compiled redaction regexes (fail-closed)
@@ -109,6 +149,14 @@ _UNIX_HOME_RE = re.compile(
 
 _NON_SIG_CHARS_RE = re.compile(r"[^a-z0-9_.-]+")
 _CMD_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_WORD_TOKEN_RE = re.compile(r"[a-z0-9_./:-]{2,}")
+_URL_RE = re.compile(r"^https?://", re.IGNORECASE)
+_NUM_RE = re.compile(r"^\d+$")
+_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_FILE_EXT_RE = re.compile(
+    r"\.(?:py|pyi|json|jsonl|md|txt|toml|ya?ml|ini|cfg|sh|ps1|bat|cmd|js|ts|tsx|jsx|whl|exe|pyd|sql|csv)$",
+    re.IGNORECASE,
+)
 
 _SHELL_TOOLS = frozenset({
     "run_command",
@@ -136,6 +184,12 @@ _TOOL_DEFAULT_ACTIONS: dict[str, str] = {
 
 _CMD_ARG_KEYS = ("CommandLine", "command", "cmd", "script")
 _PATH_ARG_KEYS = ("Path", "TargetFile", "path", "file_path", "target_file", "filePath")
+_RESULT_CONTAINER_KEYS = ("toolResult", "tool_response", "response", "tool_output")
+_INACTIVE_ANTIBODY_STATES = frozenset({
+    "hardened_by_test",
+    "superseded",
+    "expired",
+})
 
 # ---------------------------------------------------------------------------
 # Built-in core Causal Graveyard scars (5 core scars)
@@ -213,7 +267,9 @@ _BUILTIN_SCARS: tuple[dict[str, Any], ...] = (
 def _redact_string(text: str) -> tuple[str, bool]:
     """Scrub secrets and machine-local user home paths from a single string."""
     redacted = False
-    out = text
+    out = redact_secret_text(text, max_len=0)
+    if out != text:
+        redacted = True
 
     if "PRIVATE KEY" in out or "private key" in out:
         new_out = _PEM_BLOCK_RE.sub("<REDACTED>", out)
@@ -331,22 +387,61 @@ def _truncate_text(text: str, max_len: int) -> str:
     return cleaned[: max(0, max_len - 3)].rstrip() + "..."
 
 
-def _extract_scar_entries_from_index(index_path: Path) -> list[dict[str, Any]]:
-    try:
-        raw = index_path.read_text(encoding="utf-8", errors="replace").lstrip("\ufeff")
-        if not raw.strip():
-            return []
-        data = json.loads(raw)
-    except (OSError, ValueError):
-        return []
-    if isinstance(data, list):
-        return [item for item in data if isinstance(item, Mapping)]
-    if isinstance(data, Mapping):
-        for key in ("scars", "entries", "items"):
-            candidate = data.get(key)
-            if isinstance(candidate, list):
-                return [item for item in candidate if isinstance(item, Mapping)]
-    return []
+# ---------------------------------------------------------------------------
+# Scar / Antibody index loading & O(1) lookup (v2.0 inverted + v1.0 fallback)
+# ---------------------------------------------------------------------------
+
+def _is_entry_active(entry: Mapping[str, Any]) -> bool:
+    if entry.get("quarantined") is True:
+        return False
+    state = entry.get("antibody_state")
+    if state is None or str(state).strip() == "":
+        return True
+    state_low = str(state).strip().lower()
+    if state_low in _INACTIVE_ANTIBODY_STATES:
+        return False
+    return state_low == "active"
+
+
+def _format_scar_record(scar_id: str, entry: Mapping[str, Any], source: str) -> dict[str, Any]:
+    raw_trigger = str(
+        entry.get("trigger_matcher")
+        or entry.get("title")
+        or entry.get("symptom_pattern")
+        or scar_id
+    )
+    raw_adv = str(
+        entry.get("antibody_advice")
+        or entry.get("advisory")
+        or entry.get("mitigation")
+        or entry.get("summary")
+        or entry.get("lesson")
+        or raw_trigger
+    )
+    trigger, _ = _redact_string(raw_trigger)
+    advisory, _ = _redact_string(raw_adv)
+    return {
+        "scar_id": scar_id,
+        "title": _truncate_text(trigger, _MAX_TRIGGER_LEN),
+        "trigger": _truncate_text(trigger, _MAX_TRIGGER_LEN),
+        "advisory": _truncate_text(advisory, _MAX_ADVISORY_LEN),
+        "source": source,
+    }
+
+
+def _extract_tokens_for_lookup(text_low: str) -> set[str]:
+    tokens: set[str] = set()
+    for match in _WORD_TOKEN_RE.findall(text_low):
+        tokens.add(match)
+        if "/" in match or "\\" in match:
+            base = match.replace("\\", "/").rsplit("/", 1)[-1]
+            if len(base) >= 2:
+                tokens.add(base)
+        if "_" in match or "-" in match:
+            for part in re.split(r"[_-]+", match):
+                if len(part) >= 2:
+                    tokens.add(part)
+    return tokens
 
 
 def _matches_index_entry(entry: Mapping[str, Any], tool_low: str, text_low: str, raw_text: str) -> bool:
@@ -356,7 +451,7 @@ def _matches_index_entry(entry: Mapping[str, Any], tool_low: str, text_low: str,
         if allowed_tools and tool_low not in allowed_tools:
             return False
 
-    for list_key in ("patterns", "keywords", "triggers", "terms"):
+    for list_key in ("patterns", "keywords", "triggers", "terms", "tokens"):
         raw_pats = entry.get(list_key)
         if not raw_pats:
             continue
@@ -366,6 +461,13 @@ def _matches_index_entry(entry: Mapping[str, Any], tool_low: str, text_low: str,
             if not pat_str:
                 continue
             if pat_str.lower() in text_low:
+                return True
+
+    for str_key in ("trigger_matcher", "symptom_pattern"):
+        raw_val = entry.get(str_key)
+        if isinstance(raw_val, str) and raw_val.strip():
+            needle = raw_val.strip().lower()
+            if len(needle) >= 2 and needle in text_low:
                 return True
 
     raw_regex = entry.get("regex")
@@ -383,13 +485,159 @@ def _matches_index_entry(entry: Mapping[str, Any], tool_low: str, text_low: str,
     return False
 
 
+def _load_index_data(index_path: Path) -> Any:
+    return read_json_file(index_path, default=None)
+
+
+def _add_candidate_ids(target: set[str], raw_ids: Any) -> None:
+    if isinstance(raw_ids, list):
+        for sid in raw_ids:
+            s = str(sid or "").strip()
+            if s:
+                target.add(s)
+    elif isinstance(raw_ids, str) and raw_ids.strip():
+        target.add(raw_ids.strip())
+
+
+def _match_v2_inverted_index(
+    data: Mapping[str, Any],
+    tool_low: str,
+    combined_low: str,
+    combined: str,
+    limit: int,
+) -> tuple[list[dict[str, Any]], set[str]]:
+    scars_map = data.get("scars")
+    if not isinstance(scars_map, Mapping):
+        return [], set()
+
+    suppressed_ids: set[str] = set()
+    for raw_sid, raw_entry in scars_map.items():
+        sid = str(raw_sid or "").strip()
+        if sid and isinstance(raw_entry, Mapping) and not _is_entry_active(raw_entry):
+            suppressed_ids.add(sid)
+
+    candidate_ids: set[str] = set()
+
+    by_tool = data.get("by_tool")
+    if isinstance(by_tool, Mapping) and tool_low:
+        _add_candidate_ids(candidate_ids, by_tool.get(tool_low))
+        _add_candidate_ids(candidate_ids, by_tool.get("*"))
+
+    by_token = data.get("by_token")
+    if isinstance(by_token, Mapping):
+        for tok in _extract_tokens_for_lookup(combined_low):
+            if tok in by_token:
+                _add_candidate_ids(candidate_ids, by_token.get(tok))
+
+    by_glob_prefix = data.get("by_glob_prefix")
+    if isinstance(by_glob_prefix, Mapping):
+        norm_text = combined_low.replace("\\", "/")
+        for prefix, ids in by_glob_prefix.items():
+            pref_str = str(prefix or "").strip().lower().replace("\\", "/")
+            if pref_str and pref_str in norm_text:
+                _add_candidate_ids(candidate_ids, ids)
+
+    results: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    for sid in sorted(candidate_ids):
+        if sid in seen_ids or sid in suppressed_ids:
+            continue
+        entry = scars_map.get(sid)
+        if not isinstance(entry, Mapping):
+            continue
+        if not _is_entry_active(entry):
+            suppressed_ids.add(sid)
+            continue
+        # For inverted-index hits, accept if explicit matchers pass OR if no
+        # restrictive matchers exist beyond the inverted index keys.
+        has_explicit = any(
+            entry.get(k)
+            for k in ("patterns", "keywords", "triggers", "terms", "tokens", "regex", "trigger_matcher", "symptom_pattern")
+        )
+        if has_explicit:
+            matched = _matches_index_entry(entry, tool_low, combined_low, combined)
+            # If the scar matched via inverted index (by_token / by_glob_prefix / by_tool)
+            # and its explicit matcher is just a regex or keyword list, verify it.
+            if not matched:
+                # Check if tools filter rejected it.
+                tools = entry.get("tools")
+                if isinstance(tools, list) and tools:
+                    allowed = {str(t).strip().lower() for t in tools if str(t).strip()}
+                    if allowed and tool_low not in allowed:
+                        continue
+                # If entry only has trigger_matcher that is human text, allow index hit.
+                if not any(entry.get(k) for k in ("patterns", "keywords", "triggers", "terms", "tokens", "regex")):
+                    matched = True
+            if not matched:
+                continue
+        results.append(_format_scar_record(sid, entry, "index"))
+        seen_ids.add(sid)
+        if len(results) >= limit:
+            return results, suppressed_ids
+
+    # Evaluate regex_candidates only when we still have room.
+    regex_candidates = data.get("regex_candidates")
+    if isinstance(regex_candidates, list) and len(results) < limit:
+        for cand in regex_candidates:
+            if isinstance(cand, Mapping):
+                sid = str(cand.get("scar_id") or cand.get("id") or "").strip()
+                rx_str = str(cand.get("regex") or "").strip()
+                if not sid or sid in seen_ids or sid in suppressed_ids:
+                    continue
+                entry = scars_map.get(sid) if isinstance(scars_map.get(sid), Mapping) else cand
+                if not _is_entry_active(entry):
+                    suppressed_ids.add(sid)
+                    continue
+                if rx_str:
+                    try:
+                        if not re.search(rx_str, combined, re.IGNORECASE):
+                            continue
+                    except re.error:
+                        continue
+                elif not _matches_index_entry(entry, tool_low, combined_low, combined):
+                    continue
+                results.append(_format_scar_record(sid, entry, "index"))
+                seen_ids.add(sid)
+                if len(results) >= limit:
+                    break
+            elif isinstance(cand, str):
+                sid = cand.strip()
+                if not sid or sid in seen_ids or sid in suppressed_ids:
+                    continue
+                entry = scars_map.get(sid)
+                if not isinstance(entry, Mapping):
+                    continue
+                if not _is_entry_active(entry):
+                    suppressed_ids.add(sid)
+                    continue
+                if _matches_index_entry(entry, tool_low, combined_low, combined):
+                    results.append(_format_scar_record(sid, entry, "index"))
+                    seen_ids.add(sid)
+                    if len(results) >= limit:
+                        break
+
+    return results, suppressed_ids
+
+
+def _extract_scar_entries_v1(data: Any) -> list[dict[str, Any]]:
+    if isinstance(data, list):
+        return [item for item in data if isinstance(item, Mapping)]
+    if isinstance(data, Mapping):
+        for key in ("scars", "entries", "items"):
+            candidate = data.get(key)
+            if isinstance(candidate, list):
+                return [item for item in candidate if isinstance(item, Mapping)]
+    return []
+
+
 def match_scar_advisories(
     tool_name: str,
     payload_text: str,
     ops_dir: Path | None = None,
     limit: int = 3,
 ) -> list[dict[str, Any]]:
-    """Return up to `limit` unique, redacted Causal Graveyard scar advisories."""
+    """Return up to `limit` unique, redacted active Causal Graveyard advisories."""
     if limit <= 0:
         return []
 
@@ -401,44 +649,43 @@ def match_scar_advisories(
 
     results: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
+    suppressed_ids: set[str] = set()
 
     if ops_dir is not None:
         index_path = Path(ops_dir) / SCARS_INDEX_FILENAME
-        if index_path.is_file():
-            for entry in _extract_scar_entries_from_index(index_path):
+        data = _load_index_data(index_path)
+        if isinstance(data, Mapping) and isinstance(data.get("scars"), Mapping):
+            v2_results, suppressed_ids = _match_v2_inverted_index(
+                data, tool_low, combined_low, combined, limit
+            )
+            results.extend(v2_results)
+            seen_ids.update(r["scar_id"] for r in v2_results)
+            if len(results) >= limit:
+                return results
+        elif data is not None:
+            for entry in _extract_scar_entries_v1(data):
                 scar_id = str(entry.get("scar_id") or entry.get("id") or "").strip()
                 if not scar_id or scar_id in seen_ids:
                     continue
+                if not _is_entry_active(entry):
+                    suppressed_ids.add(scar_id)
+                    continue
                 if not _matches_index_entry(entry, tool_low, combined_low, combined):
                     continue
-                raw_title = str(entry.get("title") or scar_id)
-                raw_adv = str(
-                    entry.get("advisory")
-                    or entry.get("mitigation")
-                    or entry.get("summary")
-                    or entry.get("lesson")
-                    or raw_title
-                )
-                title, _ = _redact_string(raw_title)
-                advisory, _ = _redact_string(raw_adv)
-                results.append({
-                    "scar_id": scar_id,
-                    "title": _truncate_text(title, 80),
-                    "advisory": _truncate_text(advisory, _MAX_ADVISORY_LEN),
-                    "source": "index",
-                })
+                results.append(_format_scar_record(scar_id, entry, "index"))
                 seen_ids.add(scar_id)
                 if len(results) >= limit:
                     return results
 
     for scar in _BUILTIN_SCARS:
         scar_id = scar["scar_id"]
-        if scar_id in seen_ids:
+        if scar_id in seen_ids or scar_id in suppressed_ids:
             continue
         if scar["regex"].search(combined):
             results.append({
                 "scar_id": scar_id,
                 "title": scar["title"],
+                "trigger": scar["title"],
                 "advisory": scar["advisory"],
                 "source": "builtin",
             })
@@ -449,43 +696,92 @@ def match_scar_advisories(
     return results
 
 
+# ---------------------------------------------------------------------------
+# Normalization, command skeleton, and envelope field extraction
+# ---------------------------------------------------------------------------
+
 def _normalize_token(text: str) -> str:
     low = text.strip().lower()
     low = _NON_SIG_CHARS_RE.sub("_", low).strip("_")
     return low or "unknown"
 
 
-def _extract_command_action(tool_input: Any) -> str:
-    cmd = ""
+def _extract_command_string(tool_input: Any) -> str:
     if isinstance(tool_input, Mapping):
         for key in _CMD_ARG_KEYS:
             val = tool_input.get(key)
             if isinstance(val, str) and val.strip():
-                cmd = val.strip()
-                break
+                return val.strip()
     elif isinstance(tool_input, str):
-        cmd = tool_input.strip()
+        return tool_input.strip()
+    return ""
+
+
+def _split_command_tokens(cmd: str) -> list[str]:
+    if not cmd:
+        return []
+    try:
+        return shlex.split(cmd, posix=(os.name != "nt"))
+    except ValueError:
+        return cmd.split()
+
+
+def _normalize_cmd_token(raw_tok: str) -> str:
+    tok = raw_tok.strip().strip("'\"")
+    if not tok:
+        return ""
+    tok, _ = _redact_string(tok)
+    if tok == "<REDACTED>" or "[REDACTED" in tok:
+        return "<REDACTED>"
+    if "<USER_HOME>" in tok:
+        return "<PATH>"
+    if _URL_RE.match(tok):
+        return "<URL>"
+    if tok.startswith("-"):
+        return tok[:_MAX_TOKEN_LEN]
+    if _CMD_ENV_ASSIGN_RE.match(tok):
+        key = tok.split("=", 1)[0]
+        return f"{key}=<VAL>"[:_MAX_TOKEN_LEN]
+    if _NUM_RE.match(tok):
+        return "<NUM>"
+    if (
+        "/" in tok
+        or "\\" in tok
+        or tok.startswith(("~", "./", "../"))
+        or _DRIVE_PATH_RE.match(tok)
+        or _FILE_EXT_RE.search(tok)
+    ):
+        return "<PATH>"
+    return tok[:_MAX_TOKEN_LEN]
+
+
+def _normalize_cmd_head(raw_head: str) -> str:
+    head = raw_head.strip("'\"").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    for suffix in (".exe", ".cmd", ".bat", ".ps1"):
+        if head.endswith(suffix):
+            head = head[: -len(suffix)]
+            break
+    return _normalize_token(head)
+
+
+def _extract_command_action(tool_input: Any) -> str:
+    cmd = _extract_command_string(tool_input)
     if not cmd:
         return "exec"
-    tokens = cmd.split()
+    tokens = _split_command_tokens(cmd)
     idx = 0
     while idx < len(tokens) and _CMD_ENV_ASSIGN_RE.match(tokens[idx]):
         idx += 1
     if idx >= len(tokens):
         return "exec"
-    head = tokens[idx].strip("'\"").replace("\\", "/").rsplit("/", 1)[-1].lower()
-    for suffix in (".exe", ".cmd", ".bat", ".ps1"):
-        if head.endswith(suffix):
-            head = head[: -len(suffix)]
-            break
+    head = _normalize_cmd_head(tokens[idx])
     if head in ("python", "python3") and idx + 1 < len(tokens):
         sub_idx = idx + 1
         if tokens[sub_idx] == "-B" and sub_idx + 1 < len(tokens):
             sub_idx += 1
         if tokens[sub_idx] == "-m" and sub_idx + 1 < len(tokens):
-            mod = _normalize_token(tokens[sub_idx + 1])
-            return mod
-    return _normalize_token(head)
+            return _normalize_token(tokens[sub_idx + 1])
+    return head
 
 
 def _build_signature(tool_name: str, tool_input: Any) -> str:
@@ -498,6 +794,60 @@ def _build_signature(tool_name: str, tool_input: Any) -> str:
         action = norm_tool
     sig = f"{norm_tool}:{action}"
     return sig[:_MAX_SIGNATURE_LEN]
+
+
+def _build_argv_and_skeleton(tool_name: str, tool_input: Any, signature: str) -> tuple[list[str], str]:
+    norm_tool = _normalize_token(tool_name)
+    if norm_tool in _SHELL_TOOLS:
+        cmd = _extract_command_string(tool_input)
+        if not cmd:
+            return [], signature
+        raw_tokens = _split_command_tokens(cmd)
+        argv_template: list[str] = []
+        for raw_tok in raw_tokens[:_MAX_ARGV_TOKENS]:
+            nt = _normalize_cmd_token(raw_tok)
+            if nt:
+                argv_template.append(nt)
+
+        idx = 0
+        while idx < len(raw_tokens) and _CMD_ENV_ASSIGN_RE.match(raw_tokens[idx]):
+            idx += 1
+        if idx >= len(raw_tokens):
+            return argv_template, "exec"
+        head = _normalize_cmd_head(raw_tokens[idx])
+        skel_parts: list[str] = [head]
+        rest = raw_tokens[idx + 1 :]
+        if head in ("python", "python3") and rest:
+            r_idx = 0
+            if rest[r_idx] == "-B" and r_idx + 1 < len(rest):
+                r_idx += 1
+            if r_idx + 1 < len(rest) and rest[r_idx] == "-m":
+                skel_parts.append("-m")
+                skel_parts.append("<MOD>")
+            else:
+                for tok in rest[:2]:
+                    nt = _normalize_cmd_token(tok)
+                    if nt:
+                        skel_parts.append(nt)
+        else:
+            for tok in rest[:3]:
+                nt = _normalize_cmd_token(tok)
+                if nt:
+                    skel_parts.append(nt)
+        skeleton = " ".join(skel_parts)[:_MAX_SKELETON_LEN]
+        return argv_template, skeleton or signature
+
+    if isinstance(tool_input, Mapping):
+        for pkey in _PATH_ARG_KEYS:
+            val = tool_input.get(pkey)
+            if isinstance(val, str) and val.strip():
+                return [], f"{norm_tool} <PATH>"[:_MAX_SKELETON_LEN]
+    return [], signature
+
+
+def _compute_fingerprint(signature: str, command_skeleton: str, status: str, exit_code: int | None) -> str:
+    material = f"{signature}|{command_skeleton}|{status}|{exit_code}"
+    return hashlib.sha256(material.encode("utf-8", errors="replace")).hexdigest()[:16]
 
 
 def _extract_tool_name(event: Mapping[str, Any]) -> str:
@@ -530,13 +880,51 @@ def _extract_tool_input(event: Mapping[str, Any]) -> Any:
     return {}
 
 
-def _extract_event_type(event: Mapping[str, Any]) -> str:
+def _extract_event_type(event: Mapping[str, Any], event_hint: str | None = None) -> str:
+    if event_hint == "pre":
+        return "PreToolUse"
+    if event_hint == "post":
+        return "PostToolUse"
     for key in ("event_type", "hook_event_name", "hookEventName", "event"):
         val = event.get(key)
         if isinstance(val, str) and val.strip():
+            low = val.strip().lower()
+            if low in ("pre", "pretooluse", "pre_tool_use"):
+                return "PreToolUse"
+            if low in ("post", "posttooluse", "post_tool_use"):
+                return "PostToolUse"
             return val.strip()
     env_event = os.environ.get("FRACTALPUS_HOOK_EVENT", "").strip()
-    return env_event or "tool_call"
+    if env_event:
+        low = env_event.lower()
+        if low in ("pre", "pretooluse", "pre_tool_use"):
+            return "PreToolUse"
+        if low in ("post", "posttooluse", "post_tool_use"):
+            return "PostToolUse"
+        return env_event
+    return "tool_call"
+
+
+def _iter_result_mappings(event: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    containers: list[Mapping[str, Any]] = []
+    for key in _RESULT_CONTAINER_KEYS:
+        val = event.get(key)
+        if isinstance(val, Mapping):
+            containers.append(val)
+    return containers
+
+
+def _extract_exit_code(event: Mapping[str, Any]) -> int | None:
+    for code_key in ("exit_code", "returncode", "exitCode"):
+        val = event.get(code_key)
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+    for container in _iter_result_mappings(event):
+        for code_key in ("exit_code", "returncode", "exitCode"):
+            val = container.get(code_key)
+            if isinstance(val, int) and not isinstance(val, bool):
+                return val
+    return None
 
 
 def _extract_duration_ms(event: Mapping[str, Any]) -> float | None:
@@ -546,10 +934,17 @@ def _extract_duration_ms(event: Mapping[str, Any]) -> float | None:
             continue
         if isinstance(val, (int, float)):
             return round(float(val), 3)
+    for container in _iter_result_mappings(event):
+        for key in ("duration_ms", "durationMs", "elapsed_ms"):
+            val = container.get(key)
+            if isinstance(val, bool):
+                continue
+            if isinstance(val, (int, float)):
+                return round(float(val), 3)
     return None
 
 
-def _extract_status(event: Mapping[str, Any]) -> str:
+def _extract_status(event: Mapping[str, Any], exit_code: int | None) -> str:
     raw = event.get("status")
     if isinstance(raw, str):
         low = raw.strip().lower()
@@ -559,37 +954,86 @@ def _extract_status(event: Mapping[str, Any]) -> str:
             return "error"
     if event.get("is_error") is True or bool(event.get("error")):
         return "error"
-    resp = event.get("tool_response") or event.get("response")
-    if isinstance(resp, Mapping):
-        if resp.get("is_error") is True or bool(resp.get("error")):
+    for container in _iter_result_mappings(event):
+        c_raw = container.get("status")
+        if isinstance(c_raw, str):
+            low = c_raw.strip().lower()
+            if low in ("ok", "success", "succeeded", "pass", "passed"):
+                return "ok"
+            if low in ("error", "err", "fail", "failed", "exception", "timeout"):
+                return "error"
+        if container.get("is_error") is True or bool(container.get("error")):
             return "error"
-        exit_code = resp.get("exit_code")
-        if isinstance(exit_code, int) and not isinstance(exit_code, bool):
-            return "ok" if exit_code == 0 else "error"
-    for code_key in ("exit_code", "returncode"):
-        code_val = event.get(code_key)
-        if isinstance(code_val, int) and not isinstance(code_val, bool):
-            return "ok" if code_val == 0 else "error"
+    if exit_code is not None:
+        return "ok" if exit_code == 0 else "error"
     return "unknown"
 
 
+def _extract_hook_decision(event: Mapping[str, Any]) -> str | None:
+    candidates: list[Any] = [
+        event.get("hook_decision"),
+        event.get("decision"),
+        event.get("permissionDecision"),
+    ]
+    hso = event.get("hookSpecificOutput")
+    if isinstance(hso, Mapping):
+        candidates.append(hso.get("permissionDecision"))
+        candidates.append(hso.get("decision"))
+    for raw in candidates:
+        if isinstance(raw, str):
+            low = raw.strip().lower()
+            if low in ("allow", "deny", "warn"):
+                return low
+    return None
+
+
+def _extract_session_and_conversation(event: Mapping[str, Any]) -> tuple[str, str]:
+    raw_session = ""
+    for key in ("session_id", "sessionId"):
+        val = event.get(key)
+        if isinstance(val, str) and val.strip():
+            raw_session = val.strip()
+            break
+    raw_conv = ""
+    for key in ("conversationId", "conversation_id"):
+        val = event.get(key)
+        if isinstance(val, str) and val.strip():
+            raw_conv = val.strip()
+            break
+    if not raw_session and raw_conv:
+        raw_session = raw_conv
+    if not raw_conv and raw_session:
+        raw_conv = raw_session
+    clean_session, _ = _redact_string(raw_session)
+    clean_conv, _ = _redact_string(raw_conv)
+    return clean_session, clean_conv
+
+
 def _extract_workspace(event: Mapping[str, Any]) -> str:
-    for key in ("workspace", "cwd"):
+    for key in ("cwd", "workspace"):
         val = event.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
     return ""
 
 
-def _resolve_ops_dir(ops_dir: Path | None, workspace: str) -> Path:
+def _compute_cwd_rel(workspace: str) -> str:
+    if not workspace:
+        return ""
+    try:
+        cwd_path = Path(workspace).resolve()
+        repo_root = find_repo_root(cwd_path).resolve()
+        rel = cwd_path.relative_to(repo_root)
+        posix = rel.as_posix()
+        return posix or "."
+    except (ValueError, OSError):
+        return ""
+
+
+def _resolve_ops(ops_dir: Path | None, workspace: str) -> Path:
     if ops_dir is not None:
         return Path(ops_dir)
-    env_ops = os.environ.get("FRACTALPUS_OPS_DIR", "").strip()
-    if env_ops:
-        return Path(env_ops)
-    if workspace:
-        return Path(workspace) / ".ops"
-    return Path.cwd() / ".ops"
+    return resolve_ops_dir(Path(workspace) if workspace else None)
 
 
 def _build_scar_search_text(tool_input: Any) -> str:
@@ -610,26 +1054,110 @@ def _build_scar_search_text(tool_input: Any) -> str:
     return ""
 
 
+# ---------------------------------------------------------------------------
+# Per-session antibody cooldown (1800s)
+# ---------------------------------------------------------------------------
+
+def _cooldown_path(ops_dir: Path, cid: str) -> Path:
+    token = safe_cid(cid or "default")
+    return ops_dir / "runtime" / f"antibody_cooldown_{token}.json"
+
+
+def _filter_and_update_cooldown(
+    ops_dir: Path,
+    cid: str,
+    advisories: list[dict[str, Any]],
+    now_epoch: float | None = None,
+) -> list[dict[str, Any]]:
+    if not advisories:
+        return []
+    now = time.time() if now_epoch is None else float(now_epoch)
+    cpath = _cooldown_path(ops_dir, cid)
+    loaded = read_json_file(cpath, default={})
+    state: dict[str, Any] = dict(loaded) if isinstance(loaded, Mapping) else {}
+
+    emit: list[dict[str, Any]] = []
+    updated = False
+    for adv in advisories:
+        sid = str(adv.get("scar_id") or "").strip()
+        if not sid:
+            continue
+        last_ts = state.get(sid)
+        if isinstance(last_ts, (int, float)) and not isinstance(last_ts, bool):
+            if (now - float(last_ts)) < ANTIBODY_COOLDOWN_SECONDS:
+                continue
+        emit.append(adv)
+        state[sid] = now
+        updated = True
+
+    if updated:
+        try:
+            cpath.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_json(cpath, state)
+        except Exception:
+            pass
+    return emit
+
+
+# ---------------------------------------------------------------------------
+# Core processing & persistence
+# ---------------------------------------------------------------------------
+
+def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
+    try:
+        append_jsonl_locked(path, record)
+    except Exception:
+        return
+
+
+def _build_friction_candidate(record: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "schema_version": record["schema_version"],
+        "ts_utc": record["ts_utc"],
+        "event_type": record["event_type"],
+        "session_id": record["session_id"],
+        "conversation_id": record["conversation_id"],
+        "tool_name": record["tool_name"],
+        "signature": record["signature"],
+        "command_skeleton": record["command_skeleton"],
+        "cwd_rel": record["cwd_rel"],
+        "exit_code": record["exit_code"],
+        "status": record["status"],
+        "hook_decision": record["hook_decision"],
+        "fingerprint": record["fingerprint"],
+        "redacted": True,
+    }
+
+
 def _process_internal(
     event: dict[str, Any],
     ops_dir: Path | None = None,
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    event_hint: str | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]], Path]:
     safe_event = event if isinstance(event, Mapping) else {}
-    event_type = _extract_event_type(safe_event)
+    event_type = _extract_event_type(safe_event, event_hint=event_hint)
     tool_name = _extract_tool_name(safe_event)
     raw_input = _extract_tool_input(safe_event)
+    exit_code = _extract_exit_code(safe_event)
     duration_ms = _extract_duration_ms(safe_event)
-    status = _extract_status(safe_event)
+    status = _extract_status(safe_event, exit_code)
+    hook_decision = _extract_hook_decision(safe_event)
+    session_id, conversation_id = _extract_session_and_conversation(safe_event)
     workspace = _extract_workspace(safe_event)
-    resolved_ops = _resolve_ops_dir(ops_dir, workspace)
+    resolved_ops = _resolve_ops(ops_dir, workspace)
+    cwd_rel = _compute_cwd_rel(workspace)
 
     # Sanitize before building signatures, matching scars, or persisting traces.
-    clean_tool_name, tool_redacted = _redact_string(tool_name)
-    clean_event_type, event_redacted = _redact_string(event_type)
-    clean_input, input_redacted = sanitize_payload(raw_input)
-    redacted = tool_redacted or event_redacted or input_redacted
+    clean_tool_name, _ = _redact_string(tool_name)
+    clean_event_type, _ = _redact_string(event_type)
+    clean_input, _ = sanitize_payload(raw_input)
 
     signature = _build_signature(clean_tool_name, clean_input)
+    argv_template, command_skeleton = _build_argv_and_skeleton(
+        clean_tool_name, clean_input, signature
+    )
+    fingerprint = _compute_fingerprint(signature, command_skeleton, status, exit_code)
+
     scar_text = _build_scar_search_text(clean_input)
     advisories = match_scar_advisories(
         clean_tool_name,
@@ -640,7 +1168,9 @@ def _process_internal(
 
     metadata: dict[str, Any] = {}
     if isinstance(clean_input, Mapping) and clean_input:
-        metadata["input_keys"] = sorted(str(k)[:40] for k in list(clean_input.keys())[:_MAX_INPUT_KEYS])
+        metadata["input_keys"] = sorted(
+            str(k)[:40] for k in list(clean_input.keys())[:_MAX_INPUT_KEYS]
+        )
     elif clean_input:
         metadata["has_input"] = True
     if workspace:
@@ -654,32 +1184,41 @@ def _process_internal(
         "schema_version": SCHEMA_VERSION,
         "ts_utc": ts_utc,
         "event_type": clean_event_type,
+        "session_id": session_id,
+        "conversation_id": conversation_id,
         "tool_name": clean_tool_name,
         "signature": signature,
+        "cwd_rel": cwd_rel,
+        "argv_template": argv_template,
+        "command_skeleton": command_skeleton,
+        "exit_code": exit_code,
         "duration_ms": duration_ms,
         "status": status,
-        "redacted": redacted,
+        "hook_decision": hook_decision,
+        "fingerprint": fingerprint,
+        "redacted": True,
         "metadata": metadata,
     }
 
     # Final safety pass on the record before writing to disk.
-    final_record, extra_redacted = sanitize_payload(record)
-    if extra_redacted and isinstance(final_record, dict):
+    final_record, _ = sanitize_payload(record)
+    if isinstance(final_record, dict):
         final_record["redacted"] = True
 
-    _append_trace(resolved_ops, final_record)
-    return final_record, advisories
+    _append_jsonl(resolved_ops / TRACE_FILENAME, final_record)
 
+    # PostToolUse friction candidate spooling (<5ms hot path).
+    is_friction = (
+        status == "error"
+        or hook_decision == "deny"
+        or (exit_code is not None and exit_code != 0)
+        or safe_event.get("is_error") is True
+    )
+    if is_friction and event_hint != "pre":
+        candidate = _build_friction_candidate(final_record)
+        _append_jsonl(resolved_ops / "runtime" / FRICTION_CANDIDATES_FILENAME, candidate)
 
-def _append_trace(ops_dir: Path, record: dict[str, Any]) -> None:
-    try:
-        ops_dir.mkdir(parents=True, exist_ok=True)
-        trace_path = ops_dir / TRACE_FILENAME
-        line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
-        with trace_path.open("a", encoding="utf-8") as fh:
-            fh.write(line)
-    except OSError:
-        return
+    return final_record, advisories, resolved_ops
 
 
 def process_hook_event(
@@ -687,28 +1226,13 @@ def process_hook_event(
     ops_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Process one hook event, append sanitized JSONL trace, and return the record."""
-    record, _ = _process_internal(event, ops_dir=ops_dir)
+    record, _, _ = _process_internal(event, ops_dir=ops_dir)
     return record
 
 
 def _read_stdin_event() -> dict[str, Any] | None:
-    try:
-        if sys.stdin is None or sys.stdin.isatty():
-            return None
-        buf = getattr(sys.stdin, "buffer", None)
-        if buf is not None:
-            raw_bytes = buf.read()
-            if not raw_bytes:
-                return None
-            raw = raw_bytes.decode("utf-8", errors="replace").lstrip("\ufeff")
-        else:
-            raw = sys.stdin.read().lstrip("\ufeff")
-        if not raw.strip():
-            return None
-        parsed = json.loads(raw)
-        return parsed if isinstance(parsed, dict) else None
-    except Exception:
-        return None
+    parsed = read_stdin_json(default={})
+    return parsed if isinstance(parsed, dict) and parsed else None
 
 
 def _build_env_event() -> dict[str, Any] | None:
@@ -728,29 +1252,76 @@ def _build_env_event() -> dict[str, Any] | None:
     return event
 
 
-def _format_advisory_output(advisories: list[dict[str, Any]]) -> str | None:
-    if not advisories:
+def _parse_event_arg(argv: list[str] | None) -> str | None:
+    if not argv:
         return None
-    parts = [f"[GRAVEYARD SCAR] {a['scar_id']}: {a['advisory']}" for a in advisories]
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg == "--event" and idx + 1 < len(argv):
+            val = argv[idx + 1].strip().lower()
+            if val in ("pre", "pretooluse", "pre_tool_use"):
+                return "pre"
+            if val in ("post", "posttooluse", "post_tool_use"):
+                return "post"
+            idx += 2
+            continue
+        if arg.startswith("--event="):
+            val = arg.split("=", 1)[1].strip().lower()
+            if val in ("pre", "pretooluse", "pre_tool_use"):
+                return "pre"
+            if val in ("post", "posttooluse", "post_tool_use"):
+                return "post"
+        idx += 1
+    return None
+
+
+def _format_advisory_output(advisories: list[dict[str, Any]], antibody_mode: bool) -> str | None:
+    if not advisories:
+        return "{}" if antibody_mode else None
+    parts: list[str] = []
+    for adv in advisories:
+        scar_id = adv["scar_id"]
+        trigger = adv.get("trigger") or adv.get("title") or scar_id
+        advice = adv.get("advisory") or trigger
+        if antibody_mode:
+            parts.append(f"[ANTIBODY scar_id={scar_id}] {trigger} \u2014 {advice}")
+        else:
+            parts.append(f"[GRAVEYARD SCAR] {scar_id}: {advice}")
     combined, _ = _redact_string(" | ".join(parts))
     return json.dumps({"additionalContext": combined}, ensure_ascii=False, separators=(",", ":"))
 
 
 def main(argv: list[str] | None = None) -> int:
     """Strictly fail-open CLI entry point for PreToolUse / PostToolUse hooks."""
-    _ = argv
+    args = sys.argv[1:] if argv is None else argv
+    event_hint = _parse_event_arg(args)
     try:
-        _ = time.perf_counter()
         event = _read_stdin_event()
         if event is None:
             event = _build_env_event()
         if event is None:
+            if event_hint == "pre":
+                sys.stdout.write("{}\n")
             return 0
-        _, advisories = _process_internal(event, ops_dir=None)
-        output = _format_advisory_output(advisories)
-        if output:
-            sys.stdout.write(output + "\n")
+        record, advisories, resolved_ops = _process_internal(
+            event, ops_dir=None, event_hint=event_hint
+        )
+        if event_hint == "pre":
+            cid = record.get("conversation_id") or record.get("session_id") or "default"
+            emit = _filter_and_update_cooldown(resolved_ops, str(cid), advisories)
+            output = _format_advisory_output(emit, antibody_mode=True)
+            sys.stdout.write((output or "{}") + "\n")
+        else:
+            output = _format_advisory_output(advisories, antibody_mode=False)
+            if output:
+                sys.stdout.write(output + "\n")
     except Exception:
+        if event_hint == "pre":
+            try:
+                sys.stdout.write("{}\n")
+            except Exception:
+                pass
         return 0
     return 0
 

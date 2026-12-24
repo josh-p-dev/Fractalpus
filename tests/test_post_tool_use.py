@@ -509,6 +509,23 @@ def test_done_audit_local_config_false_overrides_repo_true(tmp_path: Path, monke
     assert post_tool_use._is_done_audit_enabled(done) is False
 
 
+def test_done_audit_local_non_bool_override_resets_inherited_true(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Explicit non-bool override in higher-precedence config resets inherited True to False."""
+    for idx, override_val in enumerate(("false", "0", "no", "off", None)):
+        case_dir = tmp_path / f"case_{idx}"
+        case_dir.mkdir()
+        ops_dir, done = _setup_done_audit_env(
+            case_dir, monkeypatch, {"jev": {"enabled": True, "live_hooks": {"done_audit": True}}}
+        )
+        (ops_dir / "fractalpus.local.json").write_text(
+            json.dumps({"jev": {"live_hooks": {"done_audit": override_val}}}),
+            encoding="utf-8",
+        )
+        assert post_tool_use._is_done_audit_enabled(done) is False, f"Failed for override={override_val!r}"
+
+
 def test_done_audit_timeout_does_not_delay_notify_or_cache(tmp_path: Path, monkeypatch) -> None:
     """#12: slow audit_fn does not delay notification and hook finishes within bounded time."""
     import time
@@ -671,3 +688,109 @@ def test_default_notify_passes_timeout_le_5_and_fail_open(tmp_path: Path, monkey
     assert post_tool_use.handle_post_tool_use(
         {"tool_name": "write_file", "tool_input": {"Path": str(done)}}
     ) is False
+
+
+def test_antigravity_tool_call_triggers_done_wakeup(tmp_path: Path) -> None:
+    done = tmp_path / "DONE.json"
+    done.write_text(
+        json.dumps({
+            "schema_version": "1.0",
+            "slot": "l3_ag_test",
+            "parent_conversation_id": "parent-ag-1",
+            "level": "L3",
+            "role": "builder",
+            "status": "completed",
+        }),
+        encoding="utf-8",
+    )
+    calls: list[tuple[str, str]] = []
+
+    fired = post_tool_use.handle_post_tool_use(
+        {
+            "toolCall": {"name": "write_file", "args": {"Path": str(done)}},
+            "conversationId": "child-ag",
+        },
+        notify_fn=lambda cid, msg: calls.append((cid, msg)),
+    )
+    assert fired is True
+    assert len(calls) == 1
+    assert calls[0][0] == "parent-ag-1"
+    assert "[DONE]" in calls[0][1]
+
+
+def test_done_json_utf8_bom_and_relative_cwd_resolution(tmp_path: Path) -> None:
+    done = tmp_path / "DONE.json"
+    done.write_text(
+        json.dumps({
+            "schema_version": "1.0",
+            "slot": "l3_bom_rel",
+            "parent_conversation_id": "parent-bom-1",
+            "level": "L3",
+            "role": "builder",
+            "status": "completed",
+        }),
+        encoding="utf-8-sig",
+    )
+    calls: list[tuple[str, str]] = []
+
+    fired = post_tool_use.handle_post_tool_use(
+        {
+            "tool_name": "write_file",
+            "tool_input": {"Path": "DONE.json"},
+            "cwd": str(tmp_path),
+        },
+        notify_fn=lambda cid, msg: calls.append((cid, msg)),
+    )
+    assert fired is True
+    assert len(calls) == 1
+    assert calls[0][0] == "parent-bom-1"
+    assert "[DONE]" in calls[0][1]
+
+
+def test_reread_spool_occurred_emitted(tmp_path: Path) -> None:
+    digest = "a" * 64
+    spool_file = tmp_path / ".ops" / "tool_spools" / f"{digest}.txt"
+    spool_file.parent.mkdir(parents=True, exist_ok=True)
+    spool_file.write_text("spooled output body", encoding="utf-8")
+
+    fired = post_tool_use.handle_post_tool_use(
+        {
+            "tool_name": "read_file",
+            "tool_input": {"Path": str(spool_file)},
+            "cwd": str(tmp_path),
+        }
+    )
+    assert fired is False
+
+    ledger = tmp_path / ".ops" / "routing_ledger.jsonl"
+    assert ledger.is_file()
+    entries = [
+        json.loads(line)
+        for line in ledger.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    reread = [e for e in entries if e.get("event") == "reread_spool_occurred"]
+    assert len(reread) == 1
+    assert reread[0]["spool_sha256"] == digest
+    assert reread[0]["tool_name"] == "read_file"
+
+
+def test_spooled_filter_dispatched_on_run_command_only(tmp_path: Path, monkeypatch) -> None:
+    calls: list[dict] = []
+    monkeypatch.setattr(
+        post_tool_use,
+        "_dispatch_optional_tool_output_filter",
+        lambda payload: calls.append(dict(payload)),
+    )
+
+    non_done = tmp_path / "notes.md"
+    non_done.write_text("hello", encoding="utf-8")
+    post_tool_use.handle_post_tool_use(
+        {"tool_name": "write_file", "tool_input": {"Path": str(non_done)}}
+    )
+    assert calls == []
+
+    rc_payload = {"tool_name": "run_command", "tool_output": "ok"}
+    post_tool_use.handle_post_tool_use(rc_payload)
+    assert len(calls) == 1
+    assert calls[0] == rc_payload

@@ -71,7 +71,7 @@ def _write_transcript(path: Path, count: int) -> None:
 
 
 def _is_blocked(res: dict[str, Any]) -> bool:
-    if res.get("decision") == "block":
+    if res.get("decision") in ("block", "deny"):
         return True
     hook_out = res.get("hookSpecificOutput")
     if isinstance(hook_out, dict) and hook_out.get("permissionDecision") == "deny":

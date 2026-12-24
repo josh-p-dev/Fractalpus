@@ -1003,3 +1003,163 @@ def test_post_tool_use_done_audit_before_notify_and_surfaces_warning(
     assert len(sent_messages) == 1
     assert sent_messages[0][0] == "cid-parent"
     assert "WARNING=claims_match_receipts_false(status=mismatch)" in sent_messages[0][1]
+
+
+def test_antigravity_tool_result_extracted_and_spooled(tmp_path: Path) -> None:
+    oversized = "INFO antigravity stdout line\n" * 40
+    payload = {
+        "toolCall": {"name": "run_command"},
+        "toolResult": {"stdout": oversized, "stderr": "boom"},
+    }
+    res = spool.handle_post_tool_use(
+        payload,
+        threshold_bytes=200,
+        spool_dir=tmp_path / "spools",
+        ledger_path=tmp_path / "ledger.jsonl",
+        offline=True,
+    )
+    assert res is not None
+    assert res["spooled"] is True
+    assert Path(res["spool_path"]).is_file()
+    assert "boom" in Path(res["spool_path"]).read_text(encoding="utf-8")
+    assert (tmp_path / "ledger.jsonl").is_file()
+
+
+def test_cli_flags_honored(tmp_path: Path) -> None:
+    sdir = tmp_path / "custom_spools"
+    ledger = tmp_path / "custom_ledger.jsonl"
+    inp = tmp_path / "payload.json"
+    body = "INFO cli payload line\n" * 25  # ~550B > 100B
+    inp.write_text(json.dumps({"tool_name": "run_command", "tool_output": body}), encoding="utf-8")
+
+    rc = spool.main([
+        "--threshold-bytes", "100",
+        "--spool-dir", str(sdir),
+        "--ledger-path", str(ledger),
+        "--offline",
+        "--file", str(inp),
+    ])
+    assert rc == 0
+    assert sdir.is_dir()
+    assert list(sdir.glob("*.txt"))
+    assert ledger.is_file()
+
+
+def test_receipt_dedup_skips_second_prediction(tmp_path: Path) -> None:
+    sdir = tmp_path / "spools"
+    ledger = tmp_path / "ledger.jsonl"
+    raw = "INFO duplicate oversized output\n" * 100
+
+    res1 = spool.filter_tool_output(
+        raw,
+        threshold_bytes=200,
+        spool_dir=sdir,
+        ledger_path=ledger,
+        live=False,
+    )
+    assert res1["spooled"] is True
+    assert res1.get("dedup_skipped") is not True
+
+    res2 = spool.filter_tool_output(
+        raw,
+        threshold_bytes=200,
+        spool_dir=sdir,
+        ledger_path=ledger,
+        live=False,
+    )
+    assert res2["spooled"] is True
+    assert res2["dedup_skipped"] is True
+    assert res2["jev_calls"] == 0
+
+    lines = [
+        json.loads(line)
+        for line in ledger.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    pred_lines = [e for e in lines if e.get("event") == "spool_filter_prediction"]
+    assert len(pred_lines) == 1
+
+
+def test_consumer_decision_bool_not_string(tmp_path: Path, monkeypatch) -> None:
+    witnessed: list[dict] = []
+
+    def _fake_witness(event_id, **kwargs):
+        rec = {"event_id": event_id, **kwargs}
+        witnessed.append(rec)
+        return rec
+
+    monkeypatch.setattr(spool.org_vitals, "record_witnessed_event", _fake_witness, raising=False)
+
+    # Case 1: evict_to_graveyard -> consumer_decision is False (strict bool)
+    ok_evict = _make_fake_search_result(
+        status="ok",
+        fallback_reason="abstained_low_relevance",
+        tiles_total=1,
+        tiles_succeeded=1,
+        tiles_failed=0,
+        partial_coverage=False,
+        failure_reasons=[],
+        citations=[],
+        abstained=True,
+    )
+    monkeypatch.setattr(spool.jev_tile_search, "search_haystack", lambda *a, **kw: ok_evict)
+    res_evict = spool.filter_tool_output(
+        "INFO harmless line evict\n" * 100,
+        threshold_bytes=200,
+        spool_dir=tmp_path / "evict" / "spools",
+        ledger_path=tmp_path / "evict" / "ledger.jsonl",
+        live=True,
+    )
+    assert res_evict["action"] == "evict_to_graveyard"
+    assert len(witnessed) == 1
+    assert isinstance(witnessed[0]["consumer_decision"], bool)
+    assert witnessed[0]["consumer_decision"] is False
+
+    # Case 2: compress_to_receipt / keep_verbatim -> consumer_decision is True (strict bool)
+    from types import SimpleNamespace
+
+    cit = SimpleNamespace(score=0.95, format=lambda: "cmd.log:L1-L5")
+    ok_keep = _make_fake_search_result(
+        status="ok",
+        fallback_reason=None,
+        tiles_total=1,
+        tiles_succeeded=1,
+        tiles_failed=0,
+        partial_coverage=False,
+        failure_reasons=[],
+        citations=[cit],
+        abstained=False,
+    )
+    monkeypatch.setattr(spool.jev_tile_search, "search_haystack", lambda *a, **kw: ok_keep)
+    res_keep = spool.filter_tool_output(
+        "INFO important output keep\n" * 100,
+        threshold_bytes=200,
+        spool_dir=tmp_path / "keep" / "spools",
+        ledger_path=tmp_path / "keep" / "ledger.jsonl",
+        live=True,
+    )
+    assert res_keep["action"] in ("compress_to_receipt", "keep_verbatim")
+    assert len(witnessed) == 2
+    assert isinstance(witnessed[1]["consumer_decision"], bool)
+    assert witnessed[1]["consumer_decision"] is True
+
+
+def test_jev_tile_search_timeout_cap_falls_back(monkeypatch) -> None:
+    import time
+
+    def _slow_search(*a, **kw):
+        time.sleep(5.0)
+        return _make_fake_search_result()
+
+    monkeypatch.setattr(spool.jev_tile_search, "search_haystack", _slow_search)
+    t0 = time.monotonic()
+    res = spool.classify_keep_filter(
+        "INFO some oversized log output\n" * 100,
+        spool_path="cmd.log",
+        receipts={"exit_code": 0, "has_secret_risk": False},
+        live=True,
+    )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 3.5
+    assert res["source"] == "offline_deterministic"
+    assert res["fallback_reason"] == "timeout"

@@ -1,17 +1,22 @@
-"""Antigravity PostToolUse hook for synchronous DONE.json wake-up notifications.
+"""Cross-harness PostToolUse hook for DONE.json wake-ups, spool filtering, and telemetry.
 
 Reads the PostToolUse JSON payload from stdin (fail-open: always exits 0 on
 malformed payloads, non-matching tools, missing files, or notifier errors).
 
-When a file-edit tool (`write_file`, `edit_file`, `write_to_file`,
-`replace_file_content`, `multi_replace_file_content`) targets a file whose
-basename is `DONE.json` (case-insensitive), this hook:
-  1. Loads `DONE.json` from disk.
+When a file-edit tool (Antigravity, Claude, or Codex aliases) targets a file
+whose basename is `DONE.json` (case-insensitive), this hook:
+  1. Loads `DONE.json` from disk (UTF-8 / UTF-8-BOM safe).
   2. Resolves `parent_conversation_id` from `DONE.json` (or sibling `pcp_card.json`).
-  3. Synchronously calls `org_bus.send_conversation_message()` with a `[DONE]` payload.
+  3. Optionally runs `jev_gates.audit_done_receipt` when explicitly enabled.
+  4. Synchronously calls `org_bus.send_conversation_message()` with a `[DONE]` payload.
 
-Also exposes a clean optional dispatch point (`_dispatch_optional_tool_output_filter`)
-so `hooks/tool_output_spooled_filter.py` (K2) can plug in without merge conflicts.
+For shell execution tools (`run_command` and aliases), dispatches once to
+`hooks/tool_output_spooled_filter.py` (`handle_post_tool_use`) to spool
+oversized output and emit a compact `[SPOOL RECEIPT]` card.
+
+Whenever any tool call references a spool file matching
+`tool_spools/<sha256>.txt`, appends a `reread_spool_occurred` telemetry event
+to `<ops_dir>/routing_ledger.jsonl` (fail-open).
 """
 from __future__ import annotations
 
@@ -22,22 +27,49 @@ import importlib.util
 import inspect
 import json
 import os
+from pathlib import Path
+import re
 import sys
 import threading
 import time
-from pathlib import Path
 from typing import Any, Callable, Iterator
+
+try:
+    from hooks import _hook_envelope as _env
+except ImportError:
+    try:
+        import _hook_envelope as _env  # type: ignore[no-redef]
+    except ImportError:
+        _env_path = Path(__file__).resolve().parent / "_hook_envelope.py"
+        _env_spec = importlib.util.spec_from_file_location("hooks._hook_envelope", _env_path)
+        if _env_spec is None or _env_spec.loader is None:
+            raise ImportError(f"Cannot load _hook_envelope from {_env_path}")
+        _env = importlib.util.module_from_spec(_env_spec)  # type: ignore[assignment]
+        sys.modules.setdefault("hooks._hook_envelope", _env)
+        _env_spec.loader.exec_module(_env)  # type: ignore[union-attr]
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 
 
 def _load_script_module(module_name: str, directory: Path | None = None) -> Any:
-    """Load a module from `_SCRIPTS_DIR` (or `directory`) without mutating `sys.path`."""
+    """Load a module preferring an already-registered `sys.modules[module_name]`."""
     cached = sys.modules.get(module_name)
     if cached is not None:
         return cached
-    target_dir = directory if directory is not None else _SCRIPTS_DIR
-    module_path = target_dir / f"{module_name}.py"
+    if directory is None:
+        mod = _env.load_script_module(module_name)
+        sys.modules.setdefault(module_name, mod)
+        return mod
+    loader = _env.load_script_module
+    try:
+        params = inspect.signature(loader).parameters
+        if "directory" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ):
+            return loader(module_name, directory=directory)
+    except (TypeError, ValueError):
+        pass
+    module_path = directory / f"{module_name}.py"
     spec = importlib.util.spec_from_file_location(module_name, module_path)
     if spec is None or spec.loader is None:
         raise ImportError(f"Cannot load {module_name} from {module_path}")
@@ -50,12 +82,31 @@ def _load_script_module(module_name: str, directory: Path | None = None) -> Any:
         raise
     return module
 
+
 _EDIT_TOOL_NAMES: frozenset[str] = frozenset({
     "write_file",
     "edit_file",
     "write_to_file",
     "replace_file_content",
     "multi_replace_file_content",
+    "write",
+    "edit",
+    "apply_patch",
+    "str_replace_editor",
+    "create_file",
+    "update_file",
+    "patch_file",
+    "multi_edit",
+})
+
+_SHELL_TOOL_NAMES: frozenset[str] = frozenset({
+    "run_command",
+    "bash",
+    "execute_command",
+    "shell",
+    "powershell",
+    "exec_command",
+    "terminal",
 })
 
 _PATH_ARG_KEYS: tuple[str, ...] = (
@@ -67,21 +118,24 @@ _PATH_ARG_KEYS: tuple[str, ...] = (
     "filePath",
 )
 
+_SPOOL_REF_RE = re.compile(
+    r"((?:[^\s\"'<>|]+[/\\])?tool_spools[/\\]([0-9a-fA-F]{64})\.txt)",
+    re.IGNORECASE,
+)
+
 
 def _extract_tool_name(payload: dict[str, Any]) -> str:
-    raw = payload.get("tool_name") or payload.get("tool") or ""
-    return str(raw).strip()
+    event = _env.parse_hook_event(payload)
+    return str(getattr(event, "tool_name", "") or "").strip()
 
 
 def _extract_tool_input(payload: dict[str, Any]) -> dict[str, Any]:
-    for key in ("tool_input", "input", "parameters", "args"):
-        val = payload.get(key)
-        if isinstance(val, dict):
-            return val
-    return {}
+    event = _env.parse_hook_event(payload)
+    raw = getattr(event, "tool_input", None)
+    return dict(raw) if isinstance(raw, Mapping) else {}
 
 
-def _extract_target_path(tool_input: dict[str, Any]) -> str:
+def _extract_target_path(tool_input: Mapping[str, Any]) -> str:
     for key in _PATH_ARG_KEYS:
         val = tool_input.get(key)
         if isinstance(val, str) and val.strip():
@@ -91,9 +145,10 @@ def _extract_target_path(tool_input: dict[str, Any]) -> str:
 
 def _read_json_file(path: Path) -> dict[str, Any] | None:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
-    except (OSError, json.JSONDecodeError, ValueError):
+        data = _env.read_json_file(path)
+        return dict(data) if isinstance(data, Mapping) else None
+    except Exception as exc:  # noqa: BLE001
+        print(f"[post_tool_use] failed to read JSON {path}: {exc}", file=sys.stderr)
         return None
 
 
@@ -277,18 +332,19 @@ def _dedup_file_lock(ops_dir: Path, timeout_s: float = 1.0) -> Iterator[None]:
                 except OSError:
                     continue
                 time.sleep(0.01)
-            except OSError:
+            except OSError as exc:
+                print(f"[post_tool_use] dedup lock open error: {exc}", file=sys.stderr)
                 break
-    except OSError:
-        pass
+    except OSError as exc:
+        print(f"[post_tool_use] dedup lock dir error: {exc}", file=sys.stderr)
     try:
         yield
     finally:
         if acquired:
             try:
                 lock_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            except OSError as exc:
+                print(f"[post_tool_use] dedup lock unlink error: {exc}", file=sys.stderr)
 
 
 def _find_config_repo_root(done_path: Path) -> Path:
@@ -297,9 +353,11 @@ def _find_config_repo_root(done_path: Path) -> Path:
         cur = done_path.parent.resolve()
     except OSError:
         cur = done_path.parent
-    for anc in (cur, *cur.parents):
-        if (anc / ".ops").is_dir() or (anc / ".git").exists():
-            return anc
+    root = _env.find_repo_root(cur)
+    if isinstance(root, Path):
+        return root
+    if isinstance(root, str) and root.strip():
+        return Path(root)
     return Path.cwd()
 
 
@@ -314,8 +372,8 @@ def _resolve_plugin_root() -> Path:
                 return root
             if isinstance(root, str) and root.strip():
                 return Path(root)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        print(f"[post_tool_use] resolve_plugin_root fallback: {exc}", file=sys.stderr)
     return Path(__file__).resolve().parent.parent
 
 
@@ -364,11 +422,13 @@ def _is_done_audit_enabled(done_path: Path) -> bool:
         jev_raw = data.get("jev")
         if not isinstance(jev_raw, Mapping):
             continue
-        if isinstance(jev_raw.get("enabled"), bool):
-            jev_enabled = jev_raw["enabled"]
+        if "enabled" in jev_raw:
+            jev_val = jev_raw["enabled"]
+            jev_enabled = jev_val if isinstance(jev_val, bool) else False
         lh_raw = jev_raw.get("live_hooks")
-        if isinstance(lh_raw, Mapping) and isinstance(lh_raw.get("done_audit"), bool):
-            done_audit = lh_raw["done_audit"]
+        if isinstance(lh_raw, Mapping) and "done_audit" in lh_raw:
+            da_val = lh_raw["done_audit"]
+            done_audit = da_val if isinstance(da_val, bool) else False
 
     if jev_enabled is False:
         return False
@@ -376,15 +436,16 @@ def _is_done_audit_enabled(done_path: Path) -> bool:
 
 
 def _resolve_ops_dir(done_path: Path) -> Path:
-    """Locate nearest `.ops` directory walking up from `done_path.parent` (max 6 levels)."""
-    cur = done_path.parent
-    for _ in range(6):
-        candidate = cur / ".ops"
-        if candidate.is_dir():
-            return candidate
-        if cur.parent == cur:
-            break
-        cur = cur.parent
+    """Locate nearest `.ops` directory walking up from `done_path.parent` to filesystem root."""
+    try:
+        start = done_path.parent.resolve()
+    except OSError:
+        start = done_path.parent
+    ops = _env.resolve_ops_dir(start)
+    if isinstance(ops, Path):
+        return ops
+    if isinstance(ops, str) and ops.strip():
+        return Path(ops)
     return Path.cwd() / ".ops"
 
 
@@ -419,7 +480,7 @@ def _load_seen_done_audit_keys(dedup_path: Path) -> set[tuple[str, str, str, str
     try:
         if not dedup_path.is_file():
             return seen
-        for line in dedup_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        for line in dedup_path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
             line = line.strip()
             if not line:
                 continue
@@ -441,7 +502,8 @@ def _load_seen_done_audit_keys(dedup_path: Path) -> set[tuple[str, str, str, str
             )
             if key[0]:
                 seen.add(key)
-    except OSError:
+    except OSError as exc:
+        print(f"[post_tool_use] failed to load dedup keys: {exc}", file=sys.stderr)
         return seen
     return seen
 
@@ -453,7 +515,6 @@ def _record_done_audit_key(
     jev_status: str = "",
 ) -> None:
     try:
-        dedup_path.parent.mkdir(parents=True, exist_ok=True)
         entry = {
             "logical_completion": key[0],
             "scope": key[1],
@@ -465,10 +526,9 @@ def _record_done_audit_key(
             "jev_status": jev_status,
             "ts": round(time.time(), 6),
         }
-        with dedup_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    except OSError:
-        pass
+        _env.append_jsonl_locked(dedup_path, entry)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[post_tool_use] failed to record dedup key: {exc}", file=sys.stderr)
 
 
 def _maybe_audit_done_receipt(
@@ -487,10 +547,12 @@ def _maybe_audit_done_receipt(
     """
     if not _is_done_audit_enabled(done_path):
         return None
+    repo_root = _find_config_repo_root(done_path)
     ops_dir = _resolve_ops_dir(done_path)
     dedup_path = ops_dir / "done_audit_dedup.jsonl"
     dedup_key_tuple = _done_audit_dedup_key(done_path, done_data)
     dedup_key_str = "|".join(dedup_key_tuple)
+    parent_event_id = f"done_audit:{dedup_key_str}"
 
     result_box: list[dict[str, Any]] = []
     timed_out = threading.Event()
@@ -525,7 +587,7 @@ def _maybe_audit_done_receipt(
                     rec_eligible = getattr(org_vitals_mod, "record_eligible_event", None)
                     if callable(rec_eligible):
                         eligible_entry = rec_eligible(
-                            event_id=f"done_audit:{dedup_key_str}",
+                            event_id=parent_event_id,
                             revision=1,
                             deadline_s=60.0,
                             ops_dir=ops_dir,
@@ -536,10 +598,24 @@ def _maybe_audit_done_receipt(
                                 "done_sha256": dedup_key_tuple[4],
                             },
                         )
-                except Exception:  # noqa: BLE001
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[post_tool_use] org_vitals eligible error: {exc}", file=sys.stderr)
+
+                audit_kwargs: dict[str, Any] = {"live": True}
+                try:
+                    audit_params = inspect.signature(audit_fn).parameters
+                    has_var_kw = any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in audit_params.values()
+                    )
+                    if has_var_kw or "repo_root" in audit_params:
+                        audit_kwargs["repo_root"] = str(repo_root)
+                    if has_var_kw or "parent_event_id" in audit_params:
+                        audit_kwargs["parent_event_id"] = parent_event_id
+                except (TypeError, ValueError):
                     pass
 
-                res = audit_fn(done_data, live=True)
+                res = audit_fn(done_data, **audit_kwargs)
                 if not isinstance(res, Mapping):
                     result_box.append({
                         "status": "invalid_response",
@@ -599,7 +675,7 @@ def _maybe_audit_done_receipt(
                         witness_fn = getattr(org_vitals_mod, "record_witnessed_event", None)
                         if callable(witness_fn):
                             witness_fn(
-                                f"done_audit:{dedup_key_str}",
+                                parent_event_id,
                                 revision=1,
                                 stage="witnessed_effect",
                                 deadline=(
@@ -613,11 +689,12 @@ def _maybe_audit_done_receipt(
                                 valid_response=True,
                                 metadata={"status": canonical, "jev_status": jev_status},
                             )
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"[post_tool_use] org_vitals witnessed error: {exc}", file=sys.stderr)
 
                 result_box.append(out)
             except Exception as exc:  # noqa: BLE001
+                print(f"[post_tool_use] done_audit error: {exc}", file=sys.stderr)
                 result_box.append({
                     "status": "unavailable",
                     "jev_status": "unavailable",
@@ -644,11 +721,72 @@ def _maybe_audit_done_receipt(
     }
 
 
+def _collect_spool_refs(obj: Any, *, max_depth: int = 6) -> list[tuple[str, str]]:
+    """Collect unique `(spool_sha256, spool_path)` pairs referenced inside `obj`."""
+    found: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _walk(value: Any, depth: int) -> None:
+        if depth > max_depth:
+            return
+        if isinstance(value, str):
+            for match in _SPOOL_REF_RE.finditer(value):
+                spool_path = match.group(1)
+                spool_sha = match.group(2).lower()
+                key = (spool_sha, spool_path)
+                if key not in seen:
+                    seen.add(key)
+                    found.append(key)
+        elif isinstance(value, Mapping):
+            for item in value.values():
+                _walk(item, depth + 1)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                _walk(item, depth + 1)
+
+    _walk(obj, 0)
+    return found
+
+
+def _emit_reread_spool_telemetry(
+    tool_name: str,
+    tool_input: Mapping[str, Any],
+    *,
+    cwd: str = "",
+    conversation_id: str = "",
+) -> int:
+    """Emit `reread_spool_occurred` JSONL events when tool args reference a spool file."""
+    refs = _collect_spool_refs(tool_input)
+    if not refs:
+        return 0
+    emitted = 0
+    try:
+        anchor = Path(cwd) if cwd else Path.cwd()
+        ops = _env.resolve_ops_dir(anchor)
+        ops_dir = ops if isinstance(ops, Path) else Path(ops) if ops else Path.cwd() / ".ops"
+        ledger_path = ops_dir / "routing_ledger.jsonl"
+        now_ts = round(time.time(), 6)
+        for spool_sha, spool_path in refs:
+            record = {
+                "event": "reread_spool_occurred",
+                "spool_sha256": spool_sha,
+                "spool_path": spool_path,
+                "tool_name": tool_name,
+                "conversation_id": conversation_id,
+                "ts": now_ts,
+            }
+            _env.append_jsonl_locked(ledger_path, record)
+            emitted += 1
+    except Exception as exc:  # noqa: BLE001
+        print(f"[post_tool_use] reread_spool telemetry error: {exc}", file=sys.stderr)
+    return emitted
+
+
 def _dispatch_optional_tool_output_filter(payload: dict[str, Any]) -> dict[str, Any] | None:
     """Optional K2 dispatch hook for `hooks/tool_output_spooled_filter.py`.
 
-    No-op unless the module is present and exposes `handle_post_tool_use(payload)`.
-    Emits the compact `[SPOOL RECEIPT]` card on stdout when present.
+    Invoked only for shell execution tools. Emits the compact `[SPOOL RECEIPT]`
+    card on stdout when present. Fail-open with concise stderr diagnostics.
     """
     filter_path = Path(__file__).resolve().parent / "tool_output_spooled_filter.py"
     if not filter_path.is_file():
@@ -684,12 +822,27 @@ def handle_post_tool_use(
     if not isinstance(payload, dict):
         return False
 
-    tool_name = _extract_tool_name(payload)
-    if tool_name.lower() in _EDIT_TOOL_NAMES:
-        tool_input = _extract_tool_input(payload)
+    event = _env.parse_hook_event(payload)
+    tool_name = str(getattr(event, "tool_name", "") or "").strip()
+    raw_input = getattr(event, "tool_input", None)
+    tool_input: dict[str, Any] = dict(raw_input) if isinstance(raw_input, Mapping) else {}
+    cwd = str(getattr(event, "cwd", "") or "").strip()
+    conversation_id = str(getattr(event, "conversation_id", "") or "").strip()
+    tool_lower = tool_name.lower()
+
+    _emit_reread_spool_telemetry(
+        tool_name,
+        tool_input,
+        cwd=cwd,
+        conversation_id=conversation_id,
+    )
+
+    if tool_lower in _EDIT_TOOL_NAMES:
         target_str = _extract_target_path(tool_input)
         if target_str:
             target_path = Path(target_str)
+            if not target_path.is_absolute() and cwd:
+                target_path = Path(cwd) / target_path
             if target_path.name.lower() == "done.json" and target_path.is_file():
                 done_data = _read_json_file(target_path)
                 if done_data is not None:
@@ -702,7 +855,8 @@ def handle_post_tool_use(
                                 done_data,
                                 timeout_s=_DONE_AUDIT_TIMEOUT_S,
                             )
-                        except Exception:  # noqa: BLE001
+                        except Exception as exc:  # noqa: BLE001
+                            print(f"[post_tool_use] audit_done_receipt error: {exc}", file=sys.stderr)
                             audit_result = None
                         message = build_done_message(
                             target_path,
@@ -719,21 +873,22 @@ def handle_post_tool_use(
                             )
                             return False
                         return True
+        return False
 
-    _dispatch_optional_tool_output_filter(payload)
+    if tool_lower in _SHELL_TOOL_NAMES:
+        _dispatch_optional_tool_output_filter(payload)
+
     return False
 
 
 def main() -> int:
     try:
-        raw = sys.stdin.read()
-        if not raw or not raw.strip():
-            return 0
-        payload = json.loads(raw)
+        payload = _env.read_stdin_json()
         if not isinstance(payload, dict):
             return 0
         handle_post_tool_use(payload)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        print(f"[post_tool_use] main error: {exc}", file=sys.stderr)
         return 0
     return 0
 

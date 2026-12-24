@@ -445,3 +445,212 @@ def test_session_start_rejects_malformed_mega_epics_dict_and_calls_refresh_mock(
     digest = ss_mod.build_strategic_portfolio_digest(ws)
     assert calls == ["owner/repo"]
     assert "(none open)" not in digest
+
+
+# ---------------------------------------------------------------------------
+# PCP recovery hook regression tests (8 scenarios)
+# ---------------------------------------------------------------------------
+
+
+def test_pcp_restore_persisted_watches_dir_as_file_and_dict_as_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pcp_mod = _import_hook_module("pcp_recovery_hook_watches_test", PCP_RECOVERY_HOOK)
+    ws = _init_repo(tmp_path, github_repo="owner/repo")
+    watches_path = ws / ".ops" / "bus_watches.json"
+
+    # Case A: watches path is a directory, not a file -> must not crash
+    watches_path.mkdir()
+    payload = {"cwd": str(ws), "workspacePaths": [str(ws)]}
+    assert pcp_mod._check_bus_watches(payload) == ""
+    watches_path.rmdir()
+
+    # Case B: dict-keyed watches + dict return receipt from restore_persisted_watches
+    watches_path.write_text(
+        json.dumps({"watches": {"w1": {"status": "active", "parent_cid": "p1"}}}),
+        encoding="utf-8",
+    )
+
+    class _FakeSupervisor:
+        @staticmethod
+        def restore_persisted_watches(*, watches_path: Path | None = None, repo_root: Path | None = None, **_: Any) -> dict[str, Any]:
+            assert repo_root == ws
+            assert watches_path == ws / ".ops" / "bus_watches.json"
+            return {"restored": {"w1": "active"}, "count": 1}
+
+    orig_loader = pcp_mod._load_script_module
+    monkeypatch.setattr(
+        pcp_mod,
+        "_load_script_module",
+        lambda name: _FakeSupervisor if name == "org_bus_supervisor" else orig_loader(name),
+    )
+    out = pcp_mod._check_bus_watches(payload)
+    assert "[ACTIVE BUS WATCHES]" in out
+    assert "w1" in out
+
+
+def test_pcp_restore_persisted_watches_cooldown_gating(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pcp_mod = _import_hook_module("pcp_recovery_hook_cooldown_test", PCP_RECOVERY_HOOK)
+    ws = _init_repo(tmp_path, github_repo="owner/repo")
+    watches_path = ws / ".ops" / "bus_watches.json"
+    watches_path.write_text(
+        json.dumps({"watches": [{"id": "w-cool", "status": "active", "cid": "c1"}]}),
+        encoding="utf-8",
+    )
+
+    calls: list[Path] = []
+
+    class _FakeSupervisor:
+        @staticmethod
+        def restore_persisted_watches(*, watches_path: Path | None = None, repo_root: Path | None = None, **_: Any) -> dict[str, Any]:
+            _ = watches_path
+            if repo_root is not None:
+                calls.append(repo_root)
+            return {"restored": 1}
+
+    orig_loader = pcp_mod._load_script_module
+    monkeypatch.setattr(
+        pcp_mod,
+        "_load_script_module",
+        lambda name: _FakeSupervisor if name == "org_bus_supervisor" else orig_loader(name),
+    )
+    payload = {"cwd": str(ws), "workspacePaths": [str(ws)]}
+
+    pcp_mod._check_bus_watches(payload)
+    assert len(calls) == 1
+
+    # Immediate repeat with unchanged mtime must be skipped by cooldown gating.
+    pcp_mod._check_bus_watches(payload)
+    assert len(calls) == 1
+
+    # Updating mtime invalidates cooldown and triggers a re-run.
+    st = watches_path.stat()
+    os.utime(watches_path, (st.st_atime + 5.0, st.st_mtime + 5.0))
+    pcp_mod._check_bus_watches(payload)
+    assert len(calls) == 2
+
+
+def test_pcp_state_rmw_lock_default_timeout_is_bounded() -> None:
+    import inspect
+
+    pcp_mod = _import_hook_module("pcp_recovery_hook_lock_timeout_test", PCP_RECOVERY_HOOK)
+    sig = inspect.signature(pcp_mod._state_rmw_lock)
+    default_timeout = sig.parameters["timeout_s"].default
+    assert isinstance(default_timeout, (int, float))
+    assert default_timeout <= 0.5
+
+
+def test_pcp_deferred_durable_inbox_commit(tmp_path: Path) -> None:
+    pcp_mod = _import_hook_module("pcp_recovery_hook_inbox_commit_test", PCP_RECOVERY_HOOK)
+    cid = "conv-inbox-deferred-1"
+    ws = _init_repo(tmp_path, github_repo="owner/repo")
+    inbox_dir = ws / ".ops" / "bus_inbox"
+    inbox_dir.mkdir(parents=True, exist_ok=True)
+    msg_path = inbox_dir / f"{cid}_msg1.json"
+    msg_path.write_text(
+        json.dumps(
+            {
+                "message_id": "m-defer-1",
+                "from": "l1-lead",
+                "subject": "Status ping",
+                "body": "Please report progress.",
+                "status": "queued",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    payload = _make_pcp_payload(tmp_path, ws, cid=cid)
+    result, commit_fn = pcp_mod.handle_pre_invocation_with_commit(payload)
+    assert result
+    assert callable(commit_fn)
+
+    # Before commit callback runs (e.g. error before stdout emission), status must stay queued/unread.
+    before = json.loads(msg_path.read_text(encoding="utf-8"))
+    assert before["status"] in ("queued", "unread")
+
+    # After successful commit callback, status must be marked delivered.
+    commit_fn()
+    after = json.loads(msg_path.read_text(encoding="utf-8"))
+    assert after["status"] == "delivered"
+
+
+def test_pcp_bom_prefixed_cache_and_stdin_json(tmp_path: Path) -> None:
+    cache = _sample_cache(active_children=0)
+    bom_cache_text = "\ufeff" + json.dumps(cache)
+    ws = _init_repo(tmp_path, github_repo="owner/repo", cache_obj=bom_cache_text)
+    payload = _make_pcp_payload(tmp_path, ws, cid="conv-pcp-bom")
+    env = _offline_env(tmp_path, gh_exit_code=1)
+
+    raw_bom_stdin = ("\ufeff" + json.dumps(payload)).encode("utf-8")
+    proc = subprocess.run(
+        [sys.executable, str(PCP_RECOVERY_HOOK)],
+        input=raw_bom_stdin,
+        capture_output=True,
+        cwd=str(ws),
+        env=env,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0
+    data = json.loads(proc.stdout.decode("utf-8"))
+    msg = _extract_system_message(data)
+    assert "[STRATEGIC PORTFOLIO ANCHOR]" in msg
+    assert "317" in msg
+
+
+def test_pcp_codex_post_compact_envelope_response(tmp_path: Path) -> None:
+    cache = _sample_cache(active_children=0)
+    ws = _init_repo(tmp_path, github_repo="owner/repo", cache_obj=cache)
+    ag_payload = _make_pcp_payload(tmp_path, ws, cid="conv-codex-1")
+    codex_payload = {
+        "session_id": "conv-codex-1",
+        "transcript_path": ag_payload["transcriptPath"],
+        "hook_event_name": "PostCompact",
+        "cwd": str(ws),
+    }
+    env = _offline_env(tmp_path, gh_exit_code=1)
+
+    proc, result = _run_hook(PCP_RECOVERY_HOOK, codex_payload, cwd=ws, env=env)
+    assert proc.returncode == 0
+    assert result != {}
+    assert "hookSpecificOutput" in result or "systemMessage" in result
+
+
+def test_pcp_unsafe_conv_id_sanitized_in_state_and_lock_filenames(tmp_path: Path) -> None:
+    pcp_mod = _import_hook_module("pcp_recovery_hook_safecid_test", PCP_RECOVERY_HOOK)
+    unsafe_cid = "../../evil"
+    sanitized = pcp_mod._safe_cid(unsafe_cid)
+    assert ".." not in sanitized
+    assert "/" not in sanitized
+    assert "\\" not in sanitized
+
+    state_files = pcp_mod._primary_and_fallback_state_files(
+        {"conversationId": unsafe_cid, "artifactDirectoryPath": str(tmp_path / "art")}
+    )
+    assert state_files
+    for sf in state_files:
+        assert ".." not in sf.name
+        assert "/" not in sf.name
+        assert "\\" not in sf.name
+
+    with pcp_mod._state_rmw_lock(state_files, unsafe_cid):
+        pass
+
+
+def test_pcp_config_loader_cache_repo_check_without_scripts_on_sys_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pcp_mod = _import_hook_module("pcp_recovery_hook_nopath_test", PCP_RECOVERY_HOOK)
+    scripts_dir = os.path.normcase(os.path.normpath(str(REPO_ROOT / "scripts")))
+    filtered_path = [
+        p for p in sys.path if os.path.normcase(os.path.normpath(p or ".")) != scripts_dir
+    ]
+    monkeypatch.setattr(sys, "path", filtered_path)
+
+    cache = _sample_cache(repo="other/repo", active_children=0)
+    ws = _init_repo(tmp_path, github_repo="owner/repo", cache_obj=cache)
+
+    assert pcp_mod.format_strategic_portfolio_anchor(ws) == ""

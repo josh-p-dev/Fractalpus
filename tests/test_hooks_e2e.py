@@ -628,7 +628,9 @@ class TestFractalTopologyGuard:
         _, empty_out = _run_hook_cli("fractal_topology_guard.py", "", cwd=repo)
         assert empty_out == {}
         _, bad_out = _run_hook_cli("fractal_topology_guard.py", "{not-json", cwd=repo)
-        assert bad_out == {}
+        assert bad_out["decision"] == "deny"
+        assert bad_out["hookSpecificOutput"]["permissionDecision"] == "deny"
+        assert "FAIL-CLOSED" in bad_out["hookSpecificOutput"]["permissionDecisionReason"]
 
         self_test = subprocess.run(
             [sys.executable, "-B", str(HOOKS_DIR / "fractal_topology_guard.py"), "--self-test"],
@@ -1558,7 +1560,7 @@ class TestGuardUniversalSafety:
             "guard_universal_safety.py",
             {"cwd": str(tmp_path), "input": {"command": "git status"}},
         )
-        assert cx_allow == {}
+        assert cx_allow == {"decision": "allow"}
 
         _, bad_out = _run_hook_cli("guard_universal_safety.py", "{broken")
         assert bad_out == {}

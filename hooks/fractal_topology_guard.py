@@ -19,9 +19,12 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import ast
 import hashlib
+import importlib
 import importlib.util
 import json
+import ntpath
 import os
 import posixpath
 import random
@@ -33,7 +36,29 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterator, TypeVar
 
-_SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+_HOOKS_DIR = Path(__file__).resolve().parent
+_SCRIPTS_DIR = _HOOKS_DIR.parent / "scripts"
+
+
+def _load_hook_helper(name: str) -> Any:
+    """Load a sibling helper module from `hooks/` without requiring PYTHONPATH."""
+    if __package__:
+        return importlib.import_module(f"{__package__}.{name}")
+    existing = sys.modules.get(name)
+    if existing is not None:
+        return existing
+    path = _HOOKS_DIR / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load hook helper {name!r} from {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(name, None)
+        raise
+    return module
 
 
 def _load_script_module(name: str) -> Any:
@@ -55,8 +80,62 @@ def _load_script_module(name: str) -> Any:
     return module
 
 
+_hook_envelope = _load_hook_helper("_hook_envelope")
+_shell_split = _load_hook_helper("_shell_split")
 config_loader = _load_script_module("config_loader")
 pcp_engine = _load_script_module("pcp_engine")
+
+_ID_KEYS: tuple[str, ...] = ("conversationId", "conversation_id", "session_id", "sessionId", "cid")
+
+
+def _extract_caller_id(payload: dict[str, Any], event: Any = None) -> str:
+    """Extract canonical caller conversation/session ID consistently across harnesses."""
+    if event is not None:
+        conv_id = str(getattr(event, "conversation_id", "") or "").strip()
+        if conv_id:
+            return conv_id
+    for key in ("conversationId", "conversation_id"):
+        val = payload.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    if event is not None:
+        sess_id = str(getattr(event, "session_id", "") or "").strip()
+        if sess_id:
+            return sess_id
+    for key in ("session_id", "sessionId", "cid"):
+        val = payload.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return ""
+
+
+def _split_segments(cmd_text: str) -> list[str]:
+    """Split shell command into quote-aware segments via `_shell_split`."""
+    if not cmd_text:
+        return []
+    return _shell_split.split_shell_segments(cmd_text)
+
+
+def _expand_command_candidates(cmd_text: str) -> list[str]:
+    """Return `[cmd_text]` plus any wrapper-extracted inner commands (bounded depth)."""
+    if not cmd_text:
+        return []
+    candidates = [cmd_text]
+    for inner in _shell_split.detect_wrapper_commands(cmd_text):
+        if inner and inner not in candidates:
+            candidates.append(inner)
+    return candidates
+
+
+def _dequote_segment_tokens(seg: str) -> str:
+    """Return a segment with outer quotes stripped per token for regex matching."""
+    tokens, ok = _shell_split.tokenize_shell_segment(seg)
+    if not tokens:
+        return seg
+    if ok:
+        return " ".join(_shell_split.strip_shell_quotes(tok) for tok in tokens)
+    # Fail-closed fallback on malformed quoting: drop quote chars so obfuscated tokens still match.
+    return seg.replace('"', "").replace("'", "")
 
 _DEFAULT_TOPOLOGY: dict[str, Any] = {
     "fanout_law": {
@@ -118,7 +197,6 @@ _COMMAND_TOOLS: frozenset[str] = frozenset({
     "cmd",
 })
 _COMMAND_ARG_KEYS: tuple[str, ...] = ("CommandLine", "command", "cmd", "command_line", "script")
-_CMD_SEGMENT_SPLIT_RE = re.compile(r"[;\r\n|&]+")
 _NON_EXEC_PREFIXES: tuple[str, ...] = (
     "git ",
     "echo ",
@@ -133,7 +211,7 @@ _NON_EXEC_PREFIXES: tuple[str, ...] = (
 )
 _PYTEST_MOD_PREFIX_RE = re.compile(r"^(?:python3?|py)\s+(?:-\S+\s+)*-m\s+pytest\b", re.IGNORECASE)
 _ORG_BUS_CMD_RE = re.compile(
-    r"(?:org_bus\.py\b|\bfractalpus\s+bus\b|fractalpus_cli\.py[\"']?\s+bus\b|-m\s+scripts\.org_bus\b|-m\s+fractalpus(?:\.cli)?\s+bus\b)",
+    r"(?:org_bus\.py\b|\bfractalpus(?:\.exe)?[\"']?\s+bus\b|fractalpus_cli\.py[\"']?\s+bus\b|-m\s+scripts\.org_bus\b|-m\s+fractalpus(?:\.cli)?\s+bus\b)",
     re.IGNORECASE,
 )
 _BUS_LAUNCH_SUBCMD_RE = re.compile(r"\blaunch(?:-[a-z0-9]+)?\b", re.IGNORECASE)
@@ -158,7 +236,7 @@ _ALLOWED_COORDINATOR_SUBAGENT_TYPES: frozenset[str] = frozenset({
     "image-generator",
 })
 _LEVEL_FLAG_RE = re.compile(
-    r"--lev(?:e(?:l)?)?(?:=|\s+)(?P<val>[\"']?\$?[A-Za-z0-9_.-]+[\"']?)",
+    r"[\"']?--lev(?:e(?:l)?)?[\"']?(?:=|\s+)(?P<val>[\"']?\$?[A-Za-z0-9_.-]+[\"']?)",
     re.IGNORECASE,
 )
 _PS_SCALAR_ASSIGN_RE = re.compile(
@@ -250,6 +328,11 @@ _IMPULSE_EDIT_TOOLS: frozenset[str] = frozenset({
     "replace_file_content",
     "multi_replace_file_content",
     "write_to_file",
+    "Edit",
+    "Write",
+    "MultiEdit",
+    "NotebookEdit",
+    "apply_patch",
 })
 _IMPULSE_GH_PR_CREATE_RE = re.compile(r"\bgh\s+pr\s+create\b", re.IGNORECASE)
 _IMPULSE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -444,9 +527,7 @@ def resolve_caller_level(payload: dict[str, Any], ws_root: Path | None) -> str:
         if val and val.strip():
             return _normalize_level(val)
 
-    conv_id = str(
-        payload.get("conversationId") or payload.get("conversation_id") or ""
-    ).strip()
+    conv_id = _extract_caller_id(payload)
     art_dir = payload.get("artifactDirectoryPath")
     art_path = Path(art_dir) if isinstance(art_dir, str) and art_dir.strip() else None
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else (str(ws_root) if ws_root else None)
@@ -712,29 +793,33 @@ def is_allowed_coordinator_path(
 
 def _extract_tool_info(payload: dict[str, Any]) -> tuple[str | None, dict[str, Any], str]:
     """Return `(tool_name, tool_args, harness)` or `(None, {}, harness)` if PreInvocation."""
+    event = _hook_envelope.parse_hook_event(payload)
+    has_explicit_tool = (
+        isinstance(payload.get("toolCall"), dict)
+        or "tool_name" in payload
+        or "tool" in payload
+    )
     if isinstance(payload.get("toolCall"), dict):
-        tc = payload["toolCall"]
-        name = tc.get("name")
-        args = tc.get("args")
-        return (str(name) if name is not None else "", args if isinstance(args, dict) else {}, "antigravity")
+        harness_tag = "antigravity"
+    elif event.harness in (_hook_envelope.Harness.CODEX, _hook_envelope.Harness.CLAUDE_CODE):
+        harness_tag = event.harness.value
+    elif has_explicit_tool:
+        harness_tag = "codex_or_generic"
+    else:
+        harness_tag = "antigravity"
 
-    if "tool_name" in payload or "tool" in payload:
-        name = payload.get("tool_name") if "tool_name" in payload else payload.get("tool")
-        tool_input = payload.get("tool_input")
-        generic_input = payload.get("input")
-        if isinstance(tool_input, dict) and tool_input:
-            args = tool_input
-        elif isinstance(generic_input, dict) and generic_input:
-            args = generic_input
-        elif isinstance(tool_input, dict):
-            args = tool_input
-        elif isinstance(generic_input, dict):
-            args = generic_input
-        else:
-            args = {}
-        return (str(name) if name is not None else "", args, "codex_or_generic")
+    if has_explicit_tool:
+        name = event.tool_name
+        args = event.tool_input if isinstance(event.tool_input, dict) else {}
+        if not args and isinstance(payload.get("input"), dict) and payload["input"]:
+            args = payload["input"]
+        return (name, args, harness_tag)
 
-    return (None, {}, "antigravity")
+    # Respect explicit PreToolUse event even when tool field is absent (do not route to PreInvocation).
+    if event.event_type == _hook_envelope.EventType.PRE_TOOL_USE:
+        return ("", {}, harness_tag)
+
+    return (None, {}, harness_tag)
 
 
 def _extract_patch_texts(args: dict[str, Any], _depth: int = 0) -> list[str]:
@@ -855,7 +940,8 @@ def _parse_ps_variables(cmd_text: str) -> tuple[dict[str, str], dict[str, list[s
     """Parse simple PowerShell scalar and array assignments from `cmd_text`."""
     scalar_vars: dict[str, str] = {}
     array_vars: dict[str, list[str]] = {}
-    for seg in _CMD_SEGMENT_SPLIT_RE.split(cmd_text):
+    # Split on statement separators (not parentheses) so PowerShell `@(...)` arrays stay intact.
+    for seg in re.split(r"[;\r\n]+", cmd_text):
         stripped = seg.strip()
         if not stripped:
             continue
@@ -922,39 +1008,67 @@ def _strip_unquoted_shell_comment(segment: str) -> str:
     return segment
 
 
+def _extract_level_values_from_candidate(cand: str, scalar_vars: dict[str, str]) -> list[str]:
+    """Extract `--level` values from a bus launch candidate, handling quoted flags & values."""
+    vals: list[str] = []
+    tokens, ok = _shell_split.tokenize_shell_segment(cand)
+    if ok and tokens:
+        i = 0
+        while i < len(tokens):
+            tok = _shell_split.strip_shell_quotes(tokens[i])
+            low = tok.lower()
+            raw_val: str | None = None
+            if low in ("--lev", "--leve", "--level") and i + 1 < len(tokens):
+                raw_val = _shell_split.strip_shell_quotes(tokens[i + 1]).strip()
+                i += 2
+            elif "=" in tok:
+                flag_part, val_part = tok.split("=", 1)
+                if flag_part.lower() in ("--lev", "--leve", "--level"):
+                    raw_val = _shell_split.strip_shell_quotes(val_part).strip()
+                i += 1
+            else:
+                i += 1
+            if raw_val:
+                resolved = scalar_vars.get(raw_val[1:].lower()) if raw_val.startswith("$") else raw_val
+                if resolved:
+                    vals.append(resolved)
+        if vals:
+            return vals
+    for match in _LEVEL_FLAG_RE.finditer(cand):
+        raw_val = match.group("val").strip().strip("\"'")
+        if not raw_val:
+            continue
+        resolved = scalar_vars.get(raw_val[1:].lower()) if raw_val.startswith("$") else raw_val
+        if resolved:
+            vals.append(resolved)
+    return vals
+
+
 def _iter_bus_launch_level_values(cmd_text: str) -> list[str]:
     """Extract `--level` argument values from `org_bus.py` / `fractalpus bus` launch segments."""
     if not cmd_text:
         return []
-    cmd_text = _normalize_line_continuations(cmd_text)
-    scalar_vars, array_vars = _parse_ps_variables(cmd_text)
     values: list[str] = []
-    for seg in _CMD_SEGMENT_SPLIT_RE.split(cmd_text):
-        stripped = _strip_unquoted_shell_comment(seg.strip())
-        if not stripped or _is_non_exec_segment(stripped):
-            continue
-        if not _ORG_BUS_CMD_RE.search(stripped):
-            continue
-        candidates: list[str] = [stripped]
-        for v_match in _PS_VAR_REF_RE.finditer(stripped):
-            v_key = v_match.group(1).lower()
-            if v_key in array_vars:
-                candidates.append(stripped + " " + " ".join(array_vars[v_key]))
-        seen_vals: list[str] = []
-        for cand in candidates:
-            if not _BUS_LAUNCH_SUBCMD_RE.search(cand):
+    for raw_cmd in _expand_command_candidates(cmd_text):
+        norm_cmd = _shell_split.normalize_ps_command(_normalize_line_continuations(raw_cmd))
+        scalar_vars, array_vars = _parse_ps_variables(norm_cmd)
+        for seg in _split_segments(norm_cmd):
+            stripped = _strip_unquoted_shell_comment(seg.strip())
+            if not stripped or _is_non_exec_segment(stripped):
                 continue
-            for match in _LEVEL_FLAG_RE.finditer(cand):
-                raw_val = match.group("val").strip().strip("\"'")
-                if not raw_val:
+            dequoted = _dequote_segment_tokens(stripped)
+            if not _ORG_BUS_CMD_RE.search(dequoted):
+                continue
+            candidates: list[str] = [stripped]
+            for v_match in _PS_VAR_REF_RE.finditer(dequoted):
+                v_key = v_match.group(1).lower()
+                if v_key in array_vars:
+                    candidates.append(stripped + " " + " ".join(array_vars[v_key]))
+            for cand in candidates:
+                cand_deq = _dequote_segment_tokens(cand)
+                if not _BUS_LAUNCH_SUBCMD_RE.search(cand_deq):
                     continue
-                if raw_val.startswith("$"):
-                    resolved = scalar_vars.get(raw_val[1:].lower())
-                    if resolved:
-                        seen_vals.append(resolved)
-                else:
-                    seen_vals.append(raw_val)
-        values.extend(seen_vals)
+                values.extend(_extract_level_values_from_candidate(cand, scalar_vars))
     return values
 
 
@@ -973,67 +1087,62 @@ def _iter_bus_launch_events(cmd_text: str) -> list[dict[str, Any]]:
     """Extract launch/rotate-shift events (subcmd, level values, flags) from `org_bus` segments."""
     if not cmd_text:
         return []
-    cmd_text = _normalize_line_continuations(cmd_text)
-    scalar_vars, array_vars = _parse_ps_variables(cmd_text)
     events: list[dict[str, Any]] = []
-    for seg in _CMD_SEGMENT_SPLIT_RE.split(cmd_text):
-        stripped = _strip_unquoted_shell_comment(seg.strip())
-        if not stripped or _is_non_exec_segment(stripped):
-            continue
-        if not _ORG_BUS_CMD_RE.search(stripped):
-            continue
-        candidates: list[str] = [stripped]
-        for v_match in _PS_VAR_REF_RE.finditer(stripped):
-            v_key = v_match.group(1).lower()
-            if v_key in array_vars:
-                candidates.append(stripped + " " + " ".join(array_vars[v_key]))
-        matched_subcmd = ""
-        is_rotate = False
-        is_sniper = False
-        is_help = False
-        has_manifest = False
-        levels: list[str] = []
-        seen_levels: set[str] = set()
-        for cand in candidates:
-            sub_m = _BUS_LAUNCH_SUBCMD_RE.search(cand)
-            cand_rotate = bool(_ROTATE_SHIFT_RE.search(cand))
-            if not sub_m and not cand_rotate:
+    for raw_cmd in _expand_command_candidates(cmd_text):
+        norm_cmd = _shell_split.normalize_ps_command(_normalize_line_continuations(raw_cmd))
+        scalar_vars, array_vars = _parse_ps_variables(norm_cmd)
+        for seg in _split_segments(norm_cmd):
+            stripped = _strip_unquoted_shell_comment(seg.strip())
+            if not stripped or _is_non_exec_segment(stripped):
                 continue
-            if sub_m and not matched_subcmd:
-                matched_subcmd = sub_m.group(0).lower()
-            if cand_rotate:
-                is_rotate = True
-            if _LAUNCH_SNIPER_RE.search(cand):
-                is_sniper = True
-            if re.search(r"(?:^|\s)(?:--help|-h)(?:\s|$)", cand):
-                is_help = True
-            if re.search(
-                r"(?:^|\s)--manifest(?:=|\s+)(?:\"[^\"]+\"|'[^']+'|[^\s;|&\"'-][^\s;|&]*)",
-                cand,
-                re.IGNORECASE,
-            ):
-                has_manifest = True
-            for match in _LEVEL_FLAG_RE.finditer(cand):
-                raw_val = match.group("val").strip().strip("\"'")
-                if not raw_val:
+            dequoted = _dequote_segment_tokens(stripped)
+            if not _ORG_BUS_CMD_RE.search(dequoted):
+                continue
+            candidates: list[str] = [stripped]
+            for v_match in _PS_VAR_REF_RE.finditer(dequoted):
+                v_key = v_match.group(1).lower()
+                if v_key in array_vars:
+                    candidates.append(stripped + " " + " ".join(array_vars[v_key]))
+            matched_subcmd = ""
+            is_rotate = False
+            is_sniper = False
+            is_help = False
+            has_manifest = False
+            levels: list[str] = []
+            seen_levels: set[str] = set()
+            for cand in candidates:
+                cand_deq = _dequote_segment_tokens(cand)
+                sub_m = _BUS_LAUNCH_SUBCMD_RE.search(cand_deq)
+                cand_rotate = bool(_ROTATE_SHIFT_RE.search(cand_deq))
+                if not sub_m and not cand_rotate:
                     continue
-                resolved = (
-                    scalar_vars.get(raw_val[1:].lower())
-                    if raw_val.startswith("$")
-                    else raw_val
-                )
-                if resolved and resolved.lower() not in seen_levels:
-                    seen_levels.add(resolved.lower())
-                    levels.append(resolved)
-        if matched_subcmd or is_rotate:
-            events.append({
-                "subcmd": matched_subcmd or "rotate-shift",
-                "levels": levels,
-                "is_rotate": is_rotate,
-                "is_sniper": is_sniper,
-                "is_help": is_help,
-                "has_manifest": has_manifest,
-            })
+                if sub_m and not matched_subcmd:
+                    matched_subcmd = sub_m.group(0).lower()
+                if cand_rotate:
+                    is_rotate = True
+                if _LAUNCH_SNIPER_RE.search(cand_deq):
+                    is_sniper = True
+                if re.search(r"(?:^|\s)(?:--help|-h)(?:\s|$)", cand_deq):
+                    is_help = True
+                if re.search(
+                    r"(?:^|\s)--manifest(?:=|\s+)(?:\"[^\"]+\"|'[^']+'|[^\s;|&\"'-][^\s;|&]*)",
+                    cand_deq,
+                    re.IGNORECASE,
+                ):
+                    has_manifest = True
+                for resolved in _extract_level_values_from_candidate(cand, scalar_vars):
+                    if resolved and resolved.lower() not in seen_levels:
+                        seen_levels.add(resolved.lower())
+                        levels.append(resolved)
+            if matched_subcmd or is_rotate:
+                events.append({
+                    "subcmd": matched_subcmd or "rotate-shift",
+                    "levels": levels,
+                    "is_rotate": is_rotate,
+                    "is_sniper": is_sniper,
+                    "is_help": is_help,
+                    "has_manifest": has_manifest,
+                })
     return events
 
 
@@ -1144,11 +1253,12 @@ def _is_exempt_bus_control_cmd(cmd_text: str) -> bool:
         return False
     cmd_text = _normalize_line_continuations(cmd_text)
     saw_bus = False
-    for seg in _CMD_SEGMENT_SPLIT_RE.split(cmd_text):
+    for seg in _split_segments(cmd_text):
         stripped = _strip_unquoted_shell_comment(seg.strip())
         if not stripped:
             continue
-        if _ORG_BUS_CMD_RE.search(stripped) and _BUS_CONTROL_SUBCMD_RE.search(stripped):
+        deq = _dequote_segment_tokens(stripped)
+        if _ORG_BUS_CMD_RE.search(deq) and _BUS_CONTROL_SUBCMD_RE.search(deq):
             saw_bus = True
             continue
         return False
@@ -1156,7 +1266,6 @@ def _is_exempt_bus_control_cmd(cmd_text: str) -> bool:
 
 
 _READONLY_QUOTED_STR_RE = re.compile(r'"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'')
-_READONLY_REDIRECT_RE = re.compile(r"(?:>>?|[0-9&]>>?)")
 _READONLY_SHELL_NAV_RE = re.compile(
     r"^(?:set-location|cd|get-childitem|ls|dir|test-path|write-output|echo|pwd|"
     r"get-content|cat|type|select-string|rg)(?:\s|$)",
@@ -1194,8 +1303,7 @@ def _is_exempt_readonly_meta_cmd(cmd_text: str) -> bool:
     """Return True if every non-empty segment is a strict read-only/meta command without unsafe redirects or subshells."""
     if not cmd_text or not cmd_text.strip():
         return False
-    # Strip PowerShell backtick line continuations before checking for subshells/stray backticks.
-    norm = re.sub(r"`[ \t]*\r?\n[ \t]*", " ", _normalize_line_continuations(cmd_text))
+    norm = _normalize_line_continuations(cmd_text)
     if "$(" in norm or "`" in norm:
         return False
     unquoted = _READONLY_QUOTED_STR_RE.sub("", norm)
@@ -1206,7 +1314,7 @@ def _is_exempt_readonly_meta_cmd(cmd_text: str) -> bool:
     # Remove validated safe .local/ redirects before matching strict read-only command segments.
     norm = re.sub(r"(?:>>?|[0-9&]>>?)\s*(?:\.[/\\])?\.local[/\\]\S+", "", norm)
     saw_cmd = False
-    for seg in _CMD_SEGMENT_SPLIT_RE.split(norm):
+    for seg in _split_segments(norm):
         stripped = _strip_unquoted_shell_comment(seg.strip())
         if not stripped:
             continue
@@ -1288,9 +1396,24 @@ _PS_NEW_ITEM_VALUE_RE = re.compile(
     re.IGNORECASE,
 )
 _PS_PATH_ARG_RE = re.compile(
-    r"(?:-(?:literal)?path|-name)\s+(?P<val>\"[^\"]+\"|'[^']+'|[^\s;|&]+)",
+    r"(?:-(?:literal|file)?path|-name)\s+(?P<val>\"[^\"]+\"|'[^']+'|[^\s;|&]+)",
     re.IGNORECASE,
 )
+_PS_WRITE_VALUE_FLAGS: frozenset[str] = frozenset({
+    "-value",
+    "-encoding",
+    "-delimiter",
+    "-width",
+    "-stream",
+    "-credential",
+    "-filter",
+    "-include",
+    "-exclude",
+    "-inputobject",
+    "-itemtype",
+    "-type",
+    "-newline",
+})
 _TEE_CMD_RE = re.compile(
     r"^\s*tee(?:\s+-[a-zA-Z]+)*\s+(?P<val>\"[^\"]+\"|'[^']+'|[^\s;|&]+)",
     re.IGNORECASE,
@@ -1300,7 +1423,7 @@ _CAT_HEREDOC_REDIRECT_RE = re.compile(
     re.IGNORECASE,
 )
 _SHELL_REDIRECT_RE = re.compile(
-    r"(?:^|[^0-9>&=-])>>?\s*(?P<val>\"[^\"]+\"|'[^']+'|[^\s;|&]+)"
+    r"(?:^|[^0-9>&=-])>>?(?![=>])\s*(?P<val>\"[^\"]+\"|'[^']+'|[^\s;|&]+)"
 )
 _PS_HERE_STRING_RE = re.compile(
     r'@"\r?\n(?:.*?\r?\n)?"@|@\'\r?\n(?:.*?\r?\n)?\'@',
@@ -1316,13 +1439,15 @@ _TEMP_REDIRECT_TARGET_RE = re.compile(
 )
 _PATH_TRAVERSAL_SEG_RE = re.compile(r"(?:^|[\\/])\.\.(?:[\\/]|$)")
 _INLINE_PY_CMD_RE = re.compile(
-    r"^(?:python3?|py)\s+(?:-\S+\s+)*-c\b",
+    r"^(?:python3?|py)(?:\.exe)?\s+(?:-\S+\s+)*-c\b",
     re.IGNORECASE,
 )
 _INLINE_PY_WRITE_RE = re.compile(
-    r"(?:\.write_text\s*\(|\.write_bytes\s*\(|\bopen\s*\([^)]*,\s*['\"][wa+][bt+]?['\"])",
+    r"(?:\.write_text\s*\(|\.write_bytes\s*\(|\bopen\s*\([^)]*,\s*['\"][wa+x][bt+]?['\"])",
     re.IGNORECASE,
 )
+_INLINE_PY_WRITE_OPEN_MODE_RE = re.compile(r"[wax+]", re.IGNORECASE)
+_INLINE_PY_DANGEROUS_CALLS: frozenset[str] = frozenset({"eval", "exec", "compile", "__import__"})
 _IGNORED_REDIRECT_TARGETS: frozenset[str] = frozenset({
     "/dev/null",
     "$null",
@@ -1330,6 +1455,206 @@ _IGNORED_REDIRECT_TARGETS: frozenset[str] = frozenset({
     "stdout",
     "stderr",
 })
+
+
+def _extract_ps_write_target(rest: str) -> str | None:
+    """Extract target file path from a PowerShell write cmdlet argument list.
+
+    Honors `-Path`, `-LiteralPath`, `-FilePath`, `-Name`, and skips value-taking
+    flags (like `-Encoding UTF8`, `-Value ...`) so flag values are never misread
+    as positional target paths.
+    """
+    m_path = _PS_PATH_ARG_RE.search(rest)
+    if m_path:
+        return m_path.group("val")
+    tokens, ok = _shell_split.tokenize_shell_segment(rest)
+    if not ok:
+        # Fail-closed fallback on malformed quoting.
+        tokens = re.findall(r"\"[^\"]+\"|'[^']+'|[^\s]+", rest)
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        unq = _shell_split.strip_shell_quotes(tok)
+        low = unq.lower()
+        if low.startswith("-"):
+            if ":" in low:
+                i += 1
+                continue
+            if low in ("-path", "-literalpath", "-filepath", "-name") and i + 1 < len(tokens):
+                return tokens[i + 1]
+            if low in _PS_WRITE_VALUE_FLAGS and i + 1 < len(tokens):
+                i += 2
+                continue
+            i += 1
+            continue
+        return tok
+    return None
+
+
+def _is_abs_path_cross_platform(raw: str) -> bool:
+    """Return True if `raw` is an absolute POSIX or Windows path."""
+    s = _strip_extended_length_prefix(raw).strip()
+    if not s:
+        return False
+    return os.path.isabs(s) or ntpath.isabs(s) or posixpath.isabs(s)
+
+
+def _eval_static_path_expr(node: ast.AST, env: dict[str, str | None]) -> str | None:
+    """Resolve a strictly static constant string or `Path(...)` join expression, or None."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name):
+        return env.get(node.id)
+    if isinstance(node, ast.Call):
+        func = node.func
+        is_path_ctor = (
+            (isinstance(func, ast.Name) and func.id in ("Path", "PurePath", "PosixPath", "WindowsPath"))
+            or (
+                isinstance(func, ast.Attribute)
+                and func.attr in ("Path", "PurePath", "PosixPath", "WindowsPath")
+                and isinstance(func.value, ast.Name)
+                and func.value.id == "pathlib"
+            )
+        )
+        if is_path_ctor and node.args and not node.keywords:
+            parts: list[str] = []
+            for arg in node.args:
+                val = _eval_static_path_expr(arg, env)
+                if val is None:
+                    return None
+                parts.append(val)
+            return "/".join(p.replace("\\", "/") for p in parts) if parts else None
+        if isinstance(func, ast.Attribute) and func.attr == "join" and isinstance(func.value, ast.Attribute) and func.value.attr == "path":
+            parts = []
+            for arg in node.args:
+                val = _eval_static_path_expr(arg, env)
+                if val is None:
+                    return None
+                parts.append(val)
+            return "/".join(p.replace("\\", "/") for p in parts) if parts else None
+        return None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        left = _eval_static_path_expr(node.left, env)
+        right = _eval_static_path_expr(node.right, env)
+        if left is None or right is None:
+            return None
+        return left.rstrip("\\/") + "/" + right.lstrip("\\/")
+    return None
+
+
+def _is_safe_ops_only_inline_py_write(
+    stripped_seg: str,
+    ws_root: Path | None,
+    allowed_dirs: list[Path] | None,
+) -> bool:
+    """Return True iff every write target in an inline Python segment is strictly static and inside `allowed_dirs` outside `ws_root`."""
+    if not allowed_dirs:
+        return False
+    tokens, ok = _shell_split.tokenize_shell_segment(stripped_seg)
+    if not ok or not tokens:
+        return False
+    code: str | None = None
+    for idx, tok in enumerate(tokens[1:], start=1):
+        if _shell_split.strip_shell_quotes(tok) == "-c":
+            if idx + 1 < len(tokens):
+                code = _shell_split.strip_shell_quotes(tokens[idx + 1])
+            break
+    if not code:
+        return False
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError):
+        return False
+
+    # Build unambiguous single-assignment map for static path variables.
+    env: dict[str, str | None] = {}
+    assign_counts: dict[str, int] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in _INLINE_PY_DANGEROUS_CALLS:
+                return False
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "chdir":
+                return False
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name):
+                    assign_counts[tgt.id] = assign_counts.get(tgt.id, 0) + 1
+        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            assign_counts[node.target.id] = assign_counts.get(node.target.id, 0) + 2
+
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            name = node.targets[0].id
+            if assign_counts.get(name, 0) == 1:
+                env[name] = _eval_static_path_expr(node.value, env)
+
+    write_targets: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Attribute) and func.attr in ("write_text", "write_bytes"):
+            resolved_expr = _eval_static_path_expr(func.value, env)
+            if resolved_expr is None:
+                return False
+            write_targets.append(resolved_expr)
+            continue
+        is_builtin_open = isinstance(func, ast.Name) and func.id == "open"
+        is_io_open = (
+            isinstance(func, ast.Attribute)
+            and func.attr == "open"
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "io"
+        )
+        is_path_open = isinstance(func, ast.Attribute) and func.attr == "open" and not is_io_open
+        if is_builtin_open or is_io_open or is_path_open:
+            mode_node: ast.AST | None = None
+            target_node: ast.AST | None = None
+            if is_path_open:
+                target_node = func.value
+                if node.args:
+                    mode_node = node.args[0]
+            else:
+                if node.args:
+                    target_node = node.args[0]
+                if len(node.args) >= 2:
+                    mode_node = node.args[1]
+            for kw in node.keywords:
+                if kw.arg == "mode":
+                    mode_node = kw.value
+                elif kw.arg == "file" and not is_path_open and target_node is None:
+                    target_node = kw.value
+            if mode_node is None:
+                # Default open() mode is read-only.
+                continue
+            if not (isinstance(mode_node, ast.Constant) and isinstance(mode_node.value, str)):
+                return False
+            if not _INLINE_PY_WRITE_OPEN_MODE_RE.search(mode_node.value):
+                continue
+            if target_node is None:
+                return False
+            resolved_expr = _eval_static_path_expr(target_node, env)
+            if resolved_expr is None:
+                return False
+            write_targets.append(resolved_expr)
+
+    if not write_targets:
+        return False
+
+    for raw_target in write_targets:
+        cleaned = raw_target.strip()
+        if not cleaned or _PATH_TRAVERSAL_SEG_RE.search(cleaned):
+            return False
+        if not _is_abs_path_cross_platform(cleaned):
+            return False
+        resolved_path = _resolve_target_path(cleaned, ws_root)
+        if resolved_path is None:
+            return False
+        if ws_root is not None and _path_is_within(resolved_path, ws_root):
+            return False
+        if not any(_path_is_within(resolved_path, d) for d in allowed_dirs):
+            return False
+    return True
 
 
 def _detect_shell_file_write_bypass(
@@ -1344,7 +1669,7 @@ def _detect_shell_file_write_bypass(
         return None
 
     def _is_disallowed(raw_target: str) -> str | None:
-        cleaned = raw_target.strip().strip("\"'")
+        cleaned = _shell_split.strip_shell_quotes(raw_target.strip())
         if not cleaned or cleaned.startswith("&"):
             return None
         if cleaned.lower() in _IGNORED_REDIRECT_TARGETS:
@@ -1354,79 +1679,69 @@ def _detect_shell_file_write_bypass(
         return cleaned
 
     def _is_allowed_temp_redirect(cmd_prefix: str, raw_target: str) -> bool:
-        cleaned = raw_target.strip().strip("\"'")
+        cleaned = _shell_split.strip_shell_quotes(raw_target.strip())
         if not cleaned or _PATH_TRAVERSAL_SEG_RE.search(cleaned):
             return False
         if not _TEMP_REDIRECT_TARGET_RE.match(cleaned):
             return False
         return bool(_READ_ONLY_REDIRECT_CMD_RE.match(cmd_prefix))
 
-    # Check inline python writes on the full command text first because `;` inside
-    # `python -c "from pathlib import Path; Path('x').write_text('y')"` splits segments.
-    stripped_full = cmd_text.strip()
-    if _INLINE_PY_CMD_RE.match(stripped_full) and _INLINE_PY_WRITE_RE.search(stripped_full):
-        return "<inline-python-write>"
+    for raw_cmd in _expand_command_candidates(cmd_text):
+        # Strip PowerShell multi-line here-strings (@"..."@ and @'...'@) before splitting
+        # on newlines/semicolons so body text (e.g. '>', '->', '=>', '=') is not misparsed
+        # as shell redirects, while preserving commands after the closing "@ or '@.
+        sanitized_cmd = _shell_split.normalize_ps_command(_PS_HERE_STRING_RE.sub("", raw_cmd))
 
-    # Strip PowerShell multi-line here-strings (@"..."@ and @'...'@) before splitting
-    # on newlines/semicolons so body text (e.g. '>', '->', '=>', '=') is not misparsed
-    # as shell redirects, while preserving commands after the closing "@ or '@.
-    sanitized_cmd = _PS_HERE_STRING_RE.sub("", cmd_text)
+        for seg in _split_segments(sanitized_cmd):
+            stripped = seg.strip()
+            if not stripped:
+                continue
+            low = stripped.lower()
+            if low.startswith(_SHELL_WRITE_SKIP_PREFIXES) or _PYTEST_MOD_PREFIX_RE.match(stripped):
+                continue
 
-    for seg in _CMD_SEGMENT_SPLIT_RE.split(sanitized_cmd):
-        stripped = seg.strip()
-        if not stripped:
-            continue
-        low = stripped.lower()
-        if low.startswith(_SHELL_WRITE_SKIP_PREFIXES) or _PYTEST_MOD_PREFIX_RE.match(stripped):
-            continue
-
-        m_ps = _PS_WRITE_CMDLET_RE.match(stripped) or _PS_NEW_ITEM_VALUE_RE.match(stripped)
-        if m_ps:
-            rest = m_ps.group(1)
-            m_path = _PS_PATH_ARG_RE.search(rest)
-            if m_path:
-                bad = _is_disallowed(m_path.group("val"))
-                if bad:
-                    return bad
-            else:
-                # First non-flag token is the positional path argument.
-                for tok in re.findall(r"\"[^\"]+\"|'[^']+'|[^\s]+", rest):
-                    if tok.startswith("-"):
-                        continue
-                    bad = _is_disallowed(tok)
+            m_ps = _PS_WRITE_CMDLET_RE.match(stripped) or _PS_NEW_ITEM_VALUE_RE.match(stripped)
+            if m_ps:
+                target_tok = _extract_ps_write_target(m_ps.group(1))
+                if target_tok:
+                    bad = _is_disallowed(target_tok)
                     if bad:
                         return bad
-                    break
-            continue
-
-        m_tee = _TEE_CMD_RE.match(stripped)
-        if m_tee:
-            bad = _is_disallowed(m_tee.group("val"))
-            if bad:
-                return bad
-            continue
-
-        m_heredoc = _CAT_HEREDOC_REDIRECT_RE.search(stripped)
-        if m_heredoc:
-            bad = _is_disallowed(m_heredoc.group("val"))
-            if bad:
-                return bad
-            continue
-
-        if _INLINE_PY_CMD_RE.match(stripped) and _INLINE_PY_WRITE_RE.search(stripped):
-            return "<inline-python-write>"
-
-        # Strip quoted strings before scanning for shell `>` / `>>` redirects
-        # so arguments like `rg 'a > b'` or `echo 'x > y'` don't false-positive.
-        unquoted = re.sub(r"'[^']*'|\"(?:\\.|[^\"])*\"", " ", stripped)
-        for m_red in _SHELL_REDIRECT_RE.finditer(unquoted):
-            target = m_red.group("val")
-            cmd_prefix = unquoted[: m_red.start()]
-            if _is_allowed_temp_redirect(cmd_prefix, target):
                 continue
-            bad = _is_disallowed(target)
-            if bad:
-                return bad
+
+            m_tee = _TEE_CMD_RE.match(stripped)
+            if m_tee:
+                bad = _is_disallowed(m_tee.group("val"))
+                if bad:
+                    return bad
+                continue
+
+            m_heredoc = _CAT_HEREDOC_REDIRECT_RE.search(stripped)
+            if m_heredoc:
+                bad = _is_disallowed(m_heredoc.group("val"))
+                if bad:
+                    return bad
+                continue
+
+            if _INLINE_PY_CMD_RE.match(stripped) and _INLINE_PY_WRITE_RE.search(stripped):
+                if not _is_safe_ops_only_inline_py_write(stripped, ws_root, allowed_dirs):
+                    return "<inline-python-write>"
+                continue
+
+            # Strip quoted strings before scanning for shell `>` / `>>` redirects
+            # so arguments like `rg 'a > b'`, `echo 'x > y'`, or `python -c "print(i>=0)"`
+            # don't false-positive, while keeping real redirects outside quotes enforced.
+            unquoted = _READONLY_QUOTED_STR_RE.sub(" ", stripped)
+            if _shell_split.is_python_redirect_or_comparison(stripped) and ">" not in unquoted:
+                continue
+            for m_red in _SHELL_REDIRECT_RE.finditer(unquoted):
+                target = m_red.group("val")
+                cmd_prefix = unquoted[: m_red.start()]
+                if _is_allowed_temp_redirect(cmd_prefix, target):
+                    continue
+                bad = _is_disallowed(target)
+                if bad:
+                    return bad
 
     return None
 
@@ -1524,10 +1839,10 @@ def _default_l2_state() -> dict[str, Any]:
 
 
 def _l2_temp_state_path(payload: dict[str, Any]) -> Path:
-    raw_cid = str(payload.get("conversationId") or "").strip()
+    raw_cid = _extract_caller_id(payload)
     if raw_cid:
-        safe_cid = _SAFE_CID_RE.sub("_", raw_cid)[:64] or "default"
-        return Path(tempfile.gettempdir()) / f"fractalpus_topology_l2_{safe_cid}.json"
+        safe_id = _hook_envelope.safe_cid(raw_cid)[:64] or "default"
+        return Path(tempfile.gettempdir()) / f"fractalpus_topology_l2_{safe_id}.json"
     ws_key = ""
     cwd_val = payload.get("cwd")
     if isinstance(cwd_val, str) and cwd_val.strip():
@@ -1594,7 +1909,7 @@ def _load_l2_state(payload: dict[str, Any]) -> dict[str, Any]:
     primary = _l2_state_path(payload)
     candidates: list[Path] = [primary]
     temp_path = _l2_temp_state_path(payload)
-    if temp_path != primary and str(payload.get("conversationId") or "").strip():
+    if temp_path != primary and _extract_caller_id(payload):
         candidates.append(temp_path)
 
     best_state: dict[str, Any] | None = None
@@ -1625,14 +1940,11 @@ def _l2_state_lock_path(payload: dict[str, Any]) -> Path:
 
 @contextmanager
 def _l2_state_lock(lock_path: Path, timeout_s: float = 2.0) -> Iterator[None]:
-    """Cross-process bounded file lock (msvcrt on Windows, fcntl on POSIX)."""
+    """Cross-process bounded file lock (msvcrt on Windows, fcntl on POSIX); fails closed on timeout."""
     fh = None
     locked = False
     try:
-        try:
-            lock_path.parent.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            pass
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
         deadline = time.monotonic() + max(0.05, float(timeout_s))
         delay = 0.005
         if os.name == "nt":
@@ -1676,6 +1988,8 @@ def _l2_state_lock(lock_path: Path, timeout_s: float = 2.0) -> Iterator[None]:
                         break
                     time.sleep(delay * random.uniform(0.5, 1.5))
                     delay = min(0.05, delay * 1.5)
+        if not locked:
+            raise TimeoutError(f"Timed out acquiring topology state lock: {lock_path}")
         yield
     finally:
         if fh is not None:
@@ -1744,7 +2058,13 @@ def _modify_l2_state(
     mutator: Callable[[dict[str, Any]], tuple[bool, _T]],
 ) -> tuple[dict[str, Any], _T]:
     """Perform a cross-process locked read-modify-write cycle on L2 sidecar state."""
-    lock_path = _l2_state_lock_path(payload)
+    primary_lock = _l2_state_lock_path(payload)
+    try:
+        primary_lock.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = primary_lock
+    except OSError:
+        temp_path = _l2_temp_state_path(payload)
+        lock_path = temp_path.with_suffix(temp_path.suffix + ".lock")
     with _l2_state_lock(lock_path):
         state = _load_l2_state(payload)
         should_save, result = mutator(state)
@@ -1777,9 +2097,7 @@ def _is_critical_governance_path(path_str: str, ws_root: Path | None) -> bool:
 
 def _resolve_shift_card_dict(payload: dict[str, Any], ws_root: Path | None) -> dict[str, Any] | None:
     """Resolve the caller's shift card dictionary via `pcp_engine.resolve_shift_card`."""
-    conv_id = str(
-        payload.get("conversationId") or payload.get("conversation_id") or ""
-    ).strip()
+    conv_id = _extract_caller_id(payload)
     art_dir = payload.get("artifactDirectoryPath")
     art_path = Path(art_dir) if isinstance(art_dir, str) and art_dir.strip() else None
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else (str(ws_root) if ws_root else None)
@@ -1913,7 +2231,7 @@ def _is_exempt_cos_ops_cmd(cmd_text: str) -> bool:
     """Return True if every command segment is a read-only/git/gh/board/bus/borax/worktree ops command."""
     if not cmd_text or not cmd_text.strip():
         return False
-    segments = [s.strip() for s in _CMD_SEGMENT_SPLIT_RE.split(cmd_text) if s.strip()]
+    segments = [s.strip() for s in _split_segments(cmd_text) if s.strip()]
     if not segments:
         return False
     for seg in segments:
@@ -2751,6 +3069,34 @@ def _extract_written_text(tool_name: str, tool_input: dict[str, Any]) -> str:
                     chunk_rep = item.get("ReplacementContent")
                     if isinstance(chunk_rep, str) and chunk_rep:
                         parts.append(chunk_rep)
+    elif tool_name == "Edit":
+        val = tool_input.get("new_string")
+        if isinstance(val, str) and val:
+            parts.append(val)
+    elif tool_name == "Write":
+        val = tool_input.get("content")
+        if isinstance(val, str) and val:
+            parts.append(val)
+    elif tool_name == "MultiEdit":
+        edits = tool_input.get("edits")
+        if isinstance(edits, list):
+            for item in edits:
+                if isinstance(item, dict):
+                    item_rep = item.get("new_string")
+                    if isinstance(item_rep, str) and item_rep:
+                        parts.append(item_rep)
+    elif tool_name == "NotebookEdit":
+        val = tool_input.get("new_source")
+        if isinstance(val, str) and val:
+            parts.append(val)
+    elif tool_name == "apply_patch":
+        for patch_text in _extract_patch_texts(tool_input):
+            added = [
+                line[1:]
+                for line in patch_text.splitlines()
+                if line.startswith("+") and not line.startswith("+++")
+            ]
+            parts.append("\n".join(added) if added else patch_text)
     return "\n".join(parts)
 
 
@@ -2840,13 +3186,10 @@ def impulse_gate_decision(
         return {"level": "allow", "signature": "", "count": 0, "message": "", "block": False}
     norm = str(tool_name or "").strip()
     matched_reason = ""
-    if norm == "run_command":
-        for key in ("CommandLine", "command", "cmd"):
-            val = tool_input.get(key)
-            if isinstance(val, str) and val.strip():
-                if _IMPULSE_GH_PR_CREATE_RE.search(val):
-                    matched_reason = "gh pr create"
-                break
+    if _is_command_tool(norm):
+        cmd_text = _extract_command_text(tool_input)
+        if cmd_text and _IMPULSE_GH_PR_CREATE_RE.search(cmd_text):
+            matched_reason = "gh pr create"
     elif norm in _IMPULSE_EDIT_TOOLS:
         written = _extract_written_text(norm, tool_input)
         if written:
@@ -2923,10 +3266,11 @@ def _match_l0_ops_surface(cmd_text: str) -> str:
     """Return the matched ops/scraping command label at L0, or empty string if allowed."""
     if not cmd_text or not cmd_text.strip():
         return ""
-    scrubbed = _strip_quoted_msg_args(cmd_text)
-    for label, pat in _L0_OPS_PATTERNS:
-        if pat.search(scrubbed):
-            return label
+    for raw_cmd in _expand_command_candidates(cmd_text):
+        scrubbed = _READONLY_QUOTED_STR_RE.sub('""', _strip_quoted_msg_args(raw_cmd))
+        for label, pat in _L0_OPS_PATTERNS:
+            if pat.search(scrubbed):
+                return label
     return ""
 
 
@@ -3117,14 +3461,60 @@ def _allow_response(harness: str) -> dict[str, Any]:
 
 def _deny_response(reason: str, harness: str) -> dict[str, Any]:
     if harness == "antigravity":
-        return {"decision": "deny", "reason": reason}
-    return {
-        "hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": "deny",
-            "permissionDecisionReason": reason,
-        }
-    }
+        return _hook_envelope.format_hook_response(
+            decision="deny",
+            reason=reason,
+            harness=_hook_envelope.Harness.ANTIGRAVITY,
+            event_type=_hook_envelope.EventType.PRE_TOOL_USE,
+        )
+    target_harness = (
+        _hook_envelope.Harness.CLAUDE_CODE
+        if harness == _hook_envelope.Harness.CLAUDE_CODE.value
+        else _hook_envelope.Harness.CODEX
+    )
+    return _hook_envelope.format_hook_response(
+        decision="deny",
+        reason=reason,
+        harness=target_harness,
+        event_type=_hook_envelope.EventType.PRE_TOOL_USE,
+    )
+
+
+def _advisory_response(
+    message: str,
+    harness: str,
+    *,
+    event_type: Any = None,
+) -> dict[str, Any]:
+    """Emit advisory/whisper/pulse using harness-appropriate schema (never leak `injectSteps` to Codex/Claude)."""
+    ev_type = event_type if event_type is not None else _hook_envelope.EventType.PRE_INVOCATION
+    if harness in (_hook_envelope.Harness.CODEX.value, _hook_envelope.Harness.CLAUDE_CODE.value):
+        target_harness = (
+            _hook_envelope.Harness.CLAUDE_CODE
+            if harness == _hook_envelope.Harness.CLAUDE_CODE.value
+            else _hook_envelope.Harness.CODEX
+        )
+        return _hook_envelope.format_hook_response(
+            decision="allow",
+            harness=target_harness,
+            event_type=ev_type,
+            additional_context=message,
+            system_message=message,
+        )
+    if harness == "codex_or_generic":
+        return _hook_envelope.format_hook_response(
+            decision="allow",
+            harness=_hook_envelope.Harness.CODEX,
+            event_type=ev_type,
+            additional_context=message,
+            system_message=message,
+        )
+    return _hook_envelope.format_hook_response(
+        decision="allow",
+        harness=_hook_envelope.Harness.ANTIGRAVITY,
+        event_type=_hook_envelope.EventType.PRE_INVOCATION,
+        system_message=message,
+    )
 
 
 _SAFE_TEARDOWN_SEGMENT_RE = re.compile(
@@ -3144,7 +3534,7 @@ def _is_safe_teardown_cmd(cmd_text: str) -> bool:
         return False
     if _SAFE_TEARDOWN_FORBIDDEN_RE.search(cmd_text):
         return False
-    segments = [seg.strip() for seg in _CMD_SEGMENT_SPLIT_RE.split(cmd_text) if seg.strip()]
+    segments = [seg.strip() for seg in _split_segments(cmd_text) if seg.strip()]
     if not segments:
         return False
     return all(_SAFE_TEARDOWN_SEGMENT_RE.match(seg) for seg in segments)
@@ -3191,12 +3581,7 @@ def _record_lease_escalation(
     """Append a structured parent auto-escalation event; returns ``(event, error_msg)``."""
     if ws_root is None or not active_leases:
         return None, ""
-    cid = str(
-        payload.get("conversationId")
-        or payload.get("session_id")
-        or payload.get("sessionId")
-        or ""
-    ).strip()
+    cid = _extract_caller_id(payload)
     event: dict[str, Any] = {
         "event": "lease_hard_block_escalation",
         "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
@@ -3318,15 +3703,12 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
     l2_mode = str(topo.get("l2_enforce_mode", "nudge")).lower()
 
     if tool_name is not None:
+        if not tool_name:
+            return _allow_response(harness)
         if level in ("L0", "L1", "L2") and _is_bus_child_wait_schedule(tool_name, args, payload):
             return _deny_response(_BUS_CHILD_WAIT_SCHEDULE_BLOCK_REASON, harness)
         active_leases, lease_error = _find_active_ops_leases(ws_root)
-        caller_cid = str(
-            payload.get("conversationId")
-            or payload.get("session_id")
-            or payload.get("sessionId")
-            or ""
-        ).strip()
+        caller_cid = _extract_caller_id(payload)
         if _is_command_tool(tool_name):
             cmd_text = _extract_command_text(args)
             if active_leases and _is_safe_teardown_cmd(cmd_text):
@@ -3352,6 +3734,7 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                     payload=payload,
                     level=level,
                     active_leases=active_leases,
+                    lease_error=lease_error,
                 )
 
             allowed_globs = list(topo.get("allowed_coordinator_edit_globs") or [])
@@ -3377,6 +3760,7 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                         payload=payload,
                         level=level,
                         active_leases=active_leases,
+                        lease_error=lease_error,
                     )
 
             anti_serial_msg = ""
@@ -3477,15 +3861,11 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                         payload=payload,
                         level=level,
                         active_leases=active_leases,
+                        lease_error=lease_error,
                     )
 
             if level == "L0":
-                sid = str(
-                    payload.get("conversationId")
-                    or payload.get("session_id")
-                    or payload.get("sessionId")
-                    or "default"
-                ).strip() or "default"
+                sid = _extract_caller_id(payload) or "default"
                 art_dir = payload.get("artifactDirectoryPath")
                 ops_state_path = (
                     Path(art_dir) / "l0_ops_guard_state.json"
@@ -3501,19 +3881,16 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                         payload=payload,
                         level=level,
                         active_leases=active_leases,
+                        lease_error=lease_error,
                     )
                 if ops_dec["message"]:
-                    return {
-                        "injectSteps": [{"systemMessage": {"systemMessage": ops_dec["message"]}}],
-                        "terminationBehavior": "",
-                    }
+                    return _advisory_response(
+                        ops_dec["message"],
+                        harness,
+                        event_type=_hook_envelope.EventType.PRE_TOOL_USE,
+                    )
             elif level == "L1" and not is_declared_l1_sniper and not is_cos_ops:
-                sid = str(
-                    payload.get("conversationId")
-                    or payload.get("session_id")
-                    or payload.get("sessionId")
-                    or "default"
-                ).strip() or "default"
+                sid = _extract_caller_id(payload) or "default"
                 art_dir = payload.get("artifactDirectoryPath")
                 l1_state_path = (
                     Path(art_dir) / "l1_exec_guard_state.json"
@@ -3529,18 +3906,21 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                         payload=payload,
                         level=level,
                         active_leases=active_leases,
+                        lease_error=lease_error,
                     )
                 if l1_dec["message"]:
-                    return {
-                        "injectSteps": [{"systemMessage": {"systemMessage": l1_dec["message"]}}],
-                        "terminationBehavior": "",
-                    }
+                    return _advisory_response(
+                        l1_dec["message"],
+                        harness,
+                        event_type=_hook_envelope.EventType.PRE_TOOL_USE,
+                    )
 
             if anti_serial_msg:
-                return {
-                    "injectSteps": [{"systemMessage": {"systemMessage": anti_serial_msg}}],
-                    "terminationBehavior": "",
-                }
+                return _advisory_response(
+                    anti_serial_msg,
+                    harness,
+                    event_type=_hook_envelope.EventType.PRE_TOOL_USE,
+                )
 
         # Close invoke_subagent(TypeName="self") & non-allowlisted TypeName bypass at L0/L1/non-sniper L2
         if _is_invoke_subagent(tool_name):
@@ -3864,10 +4244,11 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
         impulse_msg = evaluate_impulse_gate(tool_name, args)
         if impulse_msg:
-            return {
-                "injectSteps": [{"systemMessage": {"systemMessage": impulse_msg}}],
-                "terminationBehavior": "",
-            }
+            return _advisory_response(
+                impulse_msg,
+                harness,
+                event_type=_hook_envelope.EventType.PRE_TOOL_USE,
+            )
 
         return _allow_response(harness)
 
@@ -3885,10 +4266,11 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 msg = f"{msg}\n{pulse_msg}"
         else:
             msg = _build_pre_invocation_pulse(level, pulse_msg)
-        return {
-            "injectSteps": [{"systemMessage": {"systemMessage": msg}}],
-            "terminationBehavior": "",
-        }
+        return _advisory_response(
+            msg,
+            harness,
+            event_type=_hook_envelope.EventType.PRE_INVOCATION,
+        )
 
     if level == "L2" and topo.get("l2_enforce_mode", "nudge") != "off":
         def _consume_nudge(st: dict[str, Any]) -> tuple[bool, str | None]:
@@ -3902,20 +4284,23 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
         if nudge_msg is not None:
             if inv_num == 0 or post_compact:
                 nudge_msg = f"{_build_l2_pre_invocation_reminder(topo)}\n{nudge_msg}"
-            return {
-                "injectSteps": [{"systemMessage": {"systemMessage": nudge_msg}}],
-                "terminationBehavior": "",
-            }
+            return _advisory_response(
+                nudge_msg,
+                harness,
+                event_type=_hook_envelope.EventType.PRE_INVOCATION,
+            )
         if post_compact:
-            return {
-                "injectSteps": [{"systemMessage": {"systemMessage": _build_l2_pre_invocation_reminder(topo)}}],
-                "terminationBehavior": "",
-            }
+            return _advisory_response(
+                _build_l2_pre_invocation_reminder(topo),
+                harness,
+                event_type=_hook_envelope.EventType.PRE_INVOCATION,
+            )
         if inv_num == 0:
-            return {
-                "injectSteps": [{"systemMessage": {"systemMessage": _build_pre_invocation_pulse("L2")}}],
-                "terminationBehavior": "",
-            }
+            return _advisory_response(
+                _build_pre_invocation_pulse("L2"),
+                harness,
+                event_type=_hook_envelope.EventType.PRE_INVOCATION,
+            )
 
     return {}
 
@@ -4565,22 +4950,78 @@ def _run_self_test() -> int:
     return 0
 
 
+def _fail_closed_response(reason: str, payload: Any = None) -> dict[str, Any]:
+    """Build a fail-closed deny response understood by both Antigravity and Codex/Claude."""
+    safe_reason = _hook_envelope.redact_secret_text(reason, max_len=360)
+    if isinstance(payload, dict):
+        detected = _hook_envelope.detect_harness(payload)
+        if detected == _hook_envelope.Harness.ANTIGRAVITY:
+            return _hook_envelope.format_hook_response(
+                decision="deny",
+                reason=safe_reason,
+                harness=_hook_envelope.Harness.ANTIGRAVITY,
+                event_type=_hook_envelope.EventType.PRE_TOOL_USE,
+            )
+    return _hook_envelope.format_hook_response(
+        decision="deny",
+        reason=safe_reason,
+        harness=_hook_envelope.Harness.CODEX,
+        event_type=_hook_envelope.EventType.PRE_TOOL_USE,
+    )
+
+
+def _read_stdin_raw() -> str:
+    """Read UTF-8 stdin text (stripping BOM), letting I/O errors propagate to `main()`."""
+    stdin_buf = getattr(sys.stdin, "buffer", None)
+    if stdin_buf is not None:
+        raw_bytes = stdin_buf.read()
+        if not raw_bytes:
+            return ""
+        return raw_bytes.decode("utf-8-sig", errors="replace")
+    return sys.stdin.read().lstrip("\ufeff")
+
+
 def main() -> None:
     if len(sys.argv) == 2 and sys.argv[1] == "--self-test":
         raise SystemExit(_run_self_test())
+    payload: Any = None
     try:
-        stdin_buf = getattr(sys.stdin, "buffer", None)
-        if stdin_buf is not None:
-            raw = stdin_buf.read().decode("utf-8-sig", errors="replace")
-        else:
-            raw = sys.stdin.read().lstrip("\ufeff")
-        if not raw.strip():
-            sys.stdout.write("{}")
+        raw = _read_stdin_raw()
+        cleaned = raw.strip()
+        if not cleaned:
+            _hook_envelope.emit_response({})
             return
-        payload = json.loads(raw)
-        sys.stdout.write(json.dumps(handle_payload(payload)))
-    except Exception:
-        sys.stdout.write("{}")
+        parsed = json.loads(cleaned)
+        if not isinstance(parsed, dict):
+            detail = _hook_envelope.redact_secret_text(
+                f"expected JSON object, got {type(parsed).__name__}",
+                max_len=200,
+            )
+            sys.stderr.write(f"[fractal_topology_guard] ERROR: invalid stdin payload: {detail}\n")
+            sys.stderr.flush()
+            _hook_envelope.emit_response(
+                _fail_closed_response(f"[FRACTAL-TOPOLOGY GUARD] FAIL-CLOSED: invalid stdin payload ({detail}).")
+            )
+            return
+        payload = parsed
+        _hook_envelope.emit_response(handle_payload(payload))
+    except (json.JSONDecodeError, ValueError) as exc:
+        detail = _hook_envelope.redact_secret_text(f"{type(exc).__name__}: {exc}", max_len=200)
+        sys.stderr.write(f"[fractal_topology_guard] ERROR: malformed JSON on stdin: {detail}\n")
+        sys.stderr.flush()
+        _hook_envelope.emit_response(
+            _fail_closed_response(f"[FRACTAL-TOPOLOGY GUARD] FAIL-CLOSED: malformed JSON on stdin ({detail}).")
+        )
+    except Exception as exc:
+        detail = _hook_envelope.redact_secret_text(f"{type(exc).__name__}: {exc}", max_len=200)
+        sys.stderr.write(f"[fractal_topology_guard] ERROR: unhandled guard exception: {detail}\n")
+        sys.stderr.flush()
+        _hook_envelope.emit_response(
+            _fail_closed_response(
+                f"[FRACTAL-TOPOLOGY GUARD] FAIL-CLOSED: internal guard error ({detail}).",
+                payload=payload,
+            )
+        )
 
 
 if __name__ == "__main__":

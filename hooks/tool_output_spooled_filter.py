@@ -22,10 +22,26 @@ from pathlib import Path
 import re
 import sys
 import tempfile
+import threading
 from typing import Any, Callable
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-_SCRIPTS_DIR = _REPO_ROOT / "scripts"
+
+try:
+    from hooks import _hook_envelope as _env
+except ImportError:
+    try:
+        import _hook_envelope as _env  # type: ignore[no-redef]
+    except ImportError:
+        import importlib.util as _importlib_util
+
+        _env_path = Path(__file__).resolve().parent / "_hook_envelope.py"
+        _env_spec = _importlib_util.spec_from_file_location("hooks._hook_envelope", _env_path)
+        if _env_spec is None or _env_spec.loader is None:
+            raise ImportError(f"Could not locate {_env_path}")
+        _env = _importlib_util.module_from_spec(_env_spec)  # type: ignore[assignment]
+        sys.modules.setdefault("hooks._hook_envelope", _env)
+        _env_spec.loader.exec_module(_env)
 
 
 def _load_script_module(module_name: str, *, required: bool = False):
@@ -33,24 +49,20 @@ def _load_script_module(module_name: str, *, required: bool = False):
         return __import__(f"scripts.{module_name}", fromlist=[module_name])
     except ImportError:
         pass
-    if module_name in sys.modules:
-        return sys.modules[module_name]
-    import importlib.util
-
-    candidate = _SCRIPTS_DIR / f"{module_name}.py"
-    if candidate.is_file():
-        spec = importlib.util.spec_from_file_location(module_name, candidate)
-        if spec is not None and spec.loader is not None:
-            mod = importlib.util.module_from_spec(spec)
-            sys.modules[module_name] = mod
-            spec.loader.exec_module(mod)
-            return mod
-    if required:
-        raise ImportError(f"Could not locate {module_name}.py in {_SCRIPTS_DIR}")
-    return None
+    cached = sys.modules.get(module_name)
+    if cached is not None:
+        return cached
+    try:
+        mod = _env.load_script_module(module_name)
+        sys.modules.setdefault(module_name, mod)
+        return mod
+    except (ImportError, OSError):
+        if required:
+            raise
+        return None
 
 
-jev_tile_search = _load_script_module("jev_tile_search", required=True)
+jev_tile_search = _load_script_module("jev_tile_search", required=False)
 jev_adapter = _load_script_module("jev_adapter")
 config_loader = _load_script_module("config_loader")
 org_vitals = _load_script_module("org_vitals")
@@ -58,6 +70,8 @@ org_vitals = _load_script_module("org_vitals")
 DEFAULT_THRESHOLD_BYTES = 16384
 DEFAULT_SPOOL_DIR = Path(".ops") / "tool_spools"
 DEFAULT_LEDGER_PATH = Path(".ops") / "routing_ledger.jsonl"
+MAX_JEV_BUDGET_TIMEOUT_S = 2.5
+MAX_JEV_THREAD_JOIN_S = 2.8
 DEFAULT_KEEP_CRITERIA = (
     "failure_root_cause",
     "binding_decision_or_sha",
@@ -101,15 +115,29 @@ def _unique_capped(items: Sequence[str], cap: int = 8) -> list[str]:
     return out
 
 
+def _resolve_default_ops_dir(start: str | Path | None = None) -> Path:
+    base = Path(start) if start is not None else Path.cwd()
+    root = _env.find_repo_root(base)
+    return _env.resolve_ops_dir(root if root is not None else base)
+
+
+def _resolve_default_spool_dir(start: str | Path | None = None) -> Path:
+    return _resolve_default_ops_dir(start) / "tool_spools"
+
+
+def _resolve_default_ledger_path(start: str | Path | None = None) -> Path:
+    return _resolve_default_ops_dir(start) / "routing_ledger.jsonl"
+
+
 def write_spool(
     raw_text: str,
     *,
-    spool_dir: str | Path = DEFAULT_SPOOL_DIR,
+    spool_dir: str | Path | None = None,
 ) -> tuple[Path, str]:
     """Write full raw output to a content-addressed ``<sha256>.txt`` spool file."""
     data = raw_text.encode("utf-8")
     digest = hashlib.sha256(data).hexdigest()
-    target_dir = Path(spool_dir)
+    target_dir = Path(spool_dir) if spool_dir is not None else _resolve_default_spool_dir()
     target_dir.mkdir(parents=True, exist_ok=True)
     spool_path = target_dir / f"{digest}.txt"
     if not spool_path.exists():
@@ -171,15 +199,9 @@ def extract_deterministic_receipts(raw_text: str) -> dict[str, Any]:
 def _find_repo_root(start: str | Path | None = None) -> Path | None:
     """Walk upward from ``start`` (or cwd) to locate a repo root with ``.ops`` or ``.git``."""
     base = Path(start) if start is not None else Path.cwd()
-    try:
-        cur = base.resolve()
-    except OSError:
-        return None
-    if cur.is_file():
-        cur = cur.parent
-    for anc in (cur, *cur.parents):
-        if (anc / ".ops").is_dir() or (anc / ".git").exists():
-            return anc
+    root = _env.find_repo_root(base)
+    if (root / ".ops").exists() or (root / ".git").exists():
+        return root
     return None
 
 
@@ -377,11 +399,14 @@ def _resolve_live_filter_settings(
     budget_cfg = jev_cfg.get("budget") if isinstance(jev_cfg.get("budget"), Mapping) else {}
     max_tiles = min(16, max(1, int(budget_cfg.get("max_tiles_per_call", 16))))
     max_input_bytes = min(131072, max(1, int(budget_cfg.get("max_input_bytes", 131072))))
-    timeout_s = min(4.0, max(0.1, float(budget_cfg.get("timeout_s", 4.0))))
+    timeout_s = min(
+        MAX_JEV_BUDGET_TIMEOUT_S,
+        max(0.1, float(budget_cfg.get("timeout_s", MAX_JEV_BUDGET_TIMEOUT_S))),
+    )
     model = str(jev_cfg.get("model") or budget_cfg.get("model") or "jev-1.16.0")
 
     budget: Any | None = None
-    budget_cls = getattr(jev_tile_search, "SearchBudget", None)
+    budget_cls = getattr(jev_tile_search, "SearchBudget", None) if jev_tile_search is not None else None
     if budget_cls is not None:
         try:
             sig = inspect.signature(budget_cls)
@@ -513,6 +538,38 @@ def classify_keep_filter(
         "security_or_secret_risk": "Does this text reveal a security issue or leaked secret?",
     }
     query = " ".join(DEFAULT_KEEP_CRITERIA)
+    has_failure = bool(receipts.get("failing_assertions")) or (
+        receipts.get("exit_code") not in (None, 0)
+    )
+    has_binding = bool(receipts.get("shas") or receipts.get("pr_urls"))
+    has_secret = bool(receipts.get("has_secret_risk"))
+
+    def _offline_fallback(fallback_reason: str, failure_reasons: list[str] | None = None) -> dict[str, Any]:
+        if has_secret:
+            fb_action = "keep_verbatim"
+        elif has_failure or has_binding or bool(failure_reasons):
+            fb_action = "compress_to_receipt"
+        else:
+            fb_action = "evict_to_graveyard"
+        return {
+            "action": fb_action,
+            "scores": {"top_citation_score": 0.0},
+            "citations": [],
+            "source": "offline_deterministic",
+            "fallback_reason": fallback_reason,
+            "coverage": {
+                "tiles_total": None,
+                "tiles_succeeded": 0,
+                "tiles_failed": None,
+                "partial_coverage": False,
+            },
+            "failure_reasons": list(failure_reasons or ()),
+        }
+
+    search_fn = getattr(jev_tile_search, "search_haystack", None) if jev_tile_search is not None else None
+    if not callable(search_fn):
+        return _offline_fallback("jev_unavailable", ["jev_tile_search_unavailable"])
+
     search_kwargs: dict[str, Any] = {
         "path": spool_path,
         "criteria": criteria_map,
@@ -522,7 +579,7 @@ def classify_keep_filter(
         "top_k": 3,
     }
     try:
-        search_params = inspect.signature(jev_tile_search.search_haystack).parameters
+        search_params = inspect.signature(search_fn).parameters
     except (TypeError, ValueError):
         search_params = {}
     if model is not None and "model" in search_params:
@@ -531,7 +588,27 @@ def classify_keep_filter(
         search_kwargs["transport"] = transport
     if caller_scope is not None and "caller_scope" in search_params:
         search_kwargs["caller_scope"] = caller_scope
-    search_res = jev_tile_search.search_haystack(raw_text, query, **search_kwargs)
+
+    box: dict[str, Any] = {}
+
+    def _run_search() -> None:
+        try:
+            box["result"] = search_fn(raw_text, query, **search_kwargs)
+        except Exception as exc:
+            box["exc"] = exc
+
+    worker = threading.Thread(target=_run_search, name="jev-keep-filter", daemon=True)
+    worker.start()
+    worker.join(timeout=MAX_JEV_THREAD_JOIN_S)
+    if worker.is_alive():
+        return _offline_fallback("timeout", ["timeout"])
+    if "exc" in box:
+        exc = box["exc"]
+        reason_tok = "timeout" if isinstance(exc, TimeoutError) else "error"
+        return _offline_fallback(reason_tok, [type(exc).__name__])
+    search_res = box.get("result")
+    if search_res is None:
+        return _offline_fallback("error", ["empty_search_result"])
 
     citations = [c.format() for c in search_res.citations]
     top_score = search_res.citations[0].score if search_res.citations else 0.0
@@ -568,11 +645,6 @@ def classify_keep_filter(
     )
     source = "offline_deterministic" if is_offline else "jev"
 
-    has_failure = bool(receipts.get("failing_assertions")) or (
-        receipts.get("exit_code") not in (None, 0)
-    )
-    has_binding = bool(receipts.get("shas") or receipts.get("pr_urls"))
-    has_secret = bool(receipts.get("has_secret_risk"))
     has_tile_failure = bool(isinstance(tiles_failed, int) and tiles_failed > 0) or bool(failure_reasons)
 
     if has_secret:
@@ -656,10 +728,16 @@ def _build_receipt_card(
 
 
 def _append_jsonl(path: str | Path, record: Mapping[str, Any]) -> None:
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with target.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(dict(record), ensure_ascii=False) + "\n")
+    _env.append_jsonl_locked(Path(path), dict(record))
+
+
+def _check_or_claim_receipt(
+    spool_dir: Path,
+    sha256_hex: str,
+) -> tuple[bool, Mapping[str, Any] | None]:
+    """Check whether a content-addressed receipt already exists for ``sha256_hex``."""
+    exists, existing = _env.check_or_claim_receipt(spool_dir, sha256_hex, receipt=None)
+    return bool(exists), existing if isinstance(existing, Mapping) else None
 
 
 def record_spool_reread_label(
@@ -668,13 +746,14 @@ def record_spool_reread_label(
     was_reread: bool,
     predicted_action: str = "compress_to_receipt",
     predicted_prob: float | None = None,
-    ledger_path: str | Path = DEFAULT_LEDGER_PATH,
+    ledger_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Record free ground-truth Brier calibration label from spool-reread signal.
 
     If the agent never re-reads the raw spool file, implicit ``correct = 1``.
     If the agent had to re-read the spool file, implicit ``correct = 0``.
     """
+    resolved_ledger = Path(ledger_path) if ledger_path is not None else _resolve_default_ledger_path()
     correct = 0 if was_reread else 1
     entry: dict[str, Any] = {
         "ts": _utc_now(),
@@ -688,7 +767,7 @@ def record_spool_reread_label(
         p = max(0.0, min(1.0, float(predicted_prob)))
         entry["predicted_prob"] = round(p, 4)
         entry["brier_error"] = round((p - float(correct)) ** 2, 6)
-    _append_jsonl(ledger_path, entry)
+    _append_jsonl(resolved_ledger, entry)
     return entry
 
 
@@ -696,8 +775,8 @@ def filter_tool_output(
     raw_text: str,
     *,
     threshold_bytes: int = 4096,
-    spool_dir: str | Path = DEFAULT_SPOOL_DIR,
-    ledger_path: str | Path = DEFAULT_LEDGER_PATH,
+    spool_dir: str | Path | None = None,
+    ledger_path: str | Path | None = None,
     opener: Callable[..., Any] | None = None,
     live: bool | None = None,
     budget: Any | None = None,
@@ -710,6 +789,9 @@ def filter_tool_output(
     host_supports_output_replacement: bool = False,
 ) -> dict[str, Any]:
     """Filter oversized tool output into a lossless spool + compact receipt card."""
+    resolved_spool_dir = Path(spool_dir) if spool_dir is not None else _resolve_default_spool_dir()
+    resolved_ledger_path = Path(ledger_path) if ledger_path is not None else _resolve_default_ledger_path()
+
     original_bytes = len(raw_text.encode("utf-8"))
     if original_bytes <= threshold_bytes:
         return {
@@ -726,7 +808,33 @@ def filter_tool_output(
             "live": bool(live) if live is not None else False,
         }
 
-    spool_path, digest = write_spool(raw_text, spool_dir=spool_dir)
+    spool_path, digest = write_spool(raw_text, spool_dir=resolved_spool_dir)
+    receipt_path = resolved_spool_dir / f"{digest}.json"
+    try:
+        already_exists, cached = _check_or_claim_receipt(resolved_spool_dir, digest)
+        if already_exists and isinstance(cached, Mapping) and "card" in cached and "action" in cached:
+            cached_out = dict(cached)
+            cached_out["dedup_skipped"] = True
+            cached_out["spooled"] = True
+            cached_out["jev_calls"] = 0
+            cached_out["bytes_saved_verified"] = 0
+            cached_out["llm_used"] = False
+            cached_out.setdefault("spool_path", str(spool_path))
+            cached_out.setdefault("sha256", digest)
+            cached_out.setdefault("verdict", cached_out["action"])
+            cached_out.setdefault("reason", "dedup_skipped")
+            cached_out.setdefault("spool_bytes", original_bytes)
+            cached_out.setdefault("original_bytes", original_bytes)
+            cached_out.setdefault("threshold_bytes", threshold_bytes)
+            cached_out.setdefault("host_replaced", bool(host_supports_output_replacement))
+            cached_out.setdefault("live", bool(live) if live is not None else False)
+            return cached_out
+    except Exception as exc:
+        print(
+            f"[tool_output_spooled_filter] receipt dedup check failed: {_env.redact_secret_text(str(exc))}",
+            file=sys.stderr,
+        )
+
     receipts = extract_deterministic_receipts(raw_text)
 
     should_record_observer = (
@@ -743,7 +851,7 @@ def filter_tool_output(
             )
         )
     )
-    ops_dir = Path(ledger_path).parent
+    ops_dir = resolved_ledger_path.parent
     eligible_entry: Mapping[str, Any] | None = None
     if should_record_observer and org_vitals is not None:
         record_eligible_fn = getattr(org_vitals, "record_eligible_event", None)
@@ -788,7 +896,7 @@ def filter_tool_output(
                     source="organic",
                     effect_witnessed=True,
                     valid_response=True,
-                    consumer_decision=action,
+                    consumer_decision=(action != "evict_to_graveyard"),
                     metadata={"coverage": keep.get("coverage"), "action": action},
                 )
             except Exception:
@@ -818,7 +926,7 @@ def filter_tool_output(
 
     if log_ledger:
         _append_jsonl(
-            ledger_path,
+            resolved_ledger_path,
             {
                 "ts": _utc_now(),
                 "event": "spool_filter_prediction",
@@ -836,7 +944,7 @@ def filter_tool_output(
             },
         )
 
-    return {
+    result = {
         "spooled": True,
         "host_replaced": host_replaced,
         "jev_calls": jev_calls,
@@ -859,50 +967,119 @@ def filter_tool_output(
         "coverage": keep.get("coverage"),
         "failure_reasons": keep.get("failure_reasons") or [],
     }
+    try:
+        _env.atomic_write_json(receipt_path, result)
+    except Exception as exc:
+        print(
+            f"[tool_output_spooled_filter] failed to persist receipt: {_env.redact_secret_text(str(exc))}",
+            file=sys.stderr,
+        )
+    return result
 
 
-def handle_post_tool_use(payload: Mapping[str, Any]) -> dict[str, Any] | None:
-    """PostToolUse hook entrypoint called by ``hooks/post_tool_use.py``.
+def _extract_raw_output(payload: Mapping[str, Any]) -> tuple[str | None, str | None]:
+    """Extract tool output text and optional cwd via ``_hook_envelope.parse_hook_event``."""
+    event = _env.parse_hook_event(dict(payload))
+    cwd = getattr(event, "cwd", None)
+    if not isinstance(cwd, str) or not cwd.strip():
+        raw_cwd = payload.get("cwd")
+        cwd = raw_cwd if isinstance(raw_cwd, str) and raw_cwd.strip() else None
 
-    Extracts text from common tool-response payload keys, skips payloads below
-    configured ``spool_threshold_bytes`` (default ``DEFAULT_THRESHOLD_BYTES``),
-    and runs ``filter_tool_output`` when oversized. Never raises (fail-open).
-    """
-    if not isinstance(payload, Mapping):
-        return None
     raw_output: Any = None
-    for key in ("tool_output", "tool_response", "output", "result", "response"):
-        val = payload.get(key)
+    for attr in ("tool_output", "tool_result"):
+        val = getattr(event, attr, None)
         if val is not None:
             raw_output = val
             break
     if raw_output is None:
-        return None
-    if isinstance(raw_output, str):
-        raw_text = raw_output
-    else:
+        for key in ("toolResult", "tool_result", "tool_output", "tool_response", "output", "result", "response"):
+            val = payload.get(key)
+            if val is not None:
+                raw_output = val
+                break
+    if raw_output is None:
+        return None, cwd
+
+    if isinstance(raw_output, Mapping):
+        stdout = raw_output.get("stdout")
+        stderr = raw_output.get("stderr")
+        if isinstance(stdout, str) and isinstance(stderr, str):
+            joined = f"{stdout}\n{stderr}" if (stdout and stderr) else (stdout or stderr)
+            return joined, cwd
+        for nested_key in ("stdout", "stderr", "output", "result", "response", "text", "content"):
+            nested = raw_output.get(nested_key)
+            if isinstance(nested, str) and nested:
+                return nested, cwd
         try:
-            raw_text = json.dumps(raw_output, ensure_ascii=False)
+            return json.dumps(dict(raw_output), ensure_ascii=False), cwd
         except (TypeError, ValueError):
-            raw_text = str(raw_output)
+            return str(raw_output), cwd
+
+    if isinstance(raw_output, str):
+        return raw_output, cwd
     try:
-        settings = _resolve_live_filter_settings()
-        threshold_bytes = int(settings.get("threshold_bytes", DEFAULT_THRESHOLD_BYTES))
-        if len(raw_text.encode("utf-8")) <= threshold_bytes:
+        return json.dumps(raw_output, ensure_ascii=False), cwd
+    except (TypeError, ValueError):
+        return str(raw_output), cwd
+
+
+def handle_post_tool_use(
+    payload: Mapping[str, Any],
+    *,
+    threshold_bytes: int | None = None,
+    spool_dir: str | Path | None = None,
+    ledger_path: str | Path | None = None,
+    offline: bool = False,
+) -> dict[str, Any] | None:
+    """PostToolUse hook entrypoint called by ``hooks/post_tool_use.py``.
+
+    Extracts text from common tool-response payload keys (including Antigravity
+    ``toolResult``), skips payloads below configured ``spool_threshold_bytes``
+    (default ``DEFAULT_THRESHOLD_BYTES``), and runs ``filter_tool_output`` when
+    oversized. Never raises (fail-open).
+    """
+    if not isinstance(payload, Mapping):
+        return None
+    try:
+        raw_text, cwd = _extract_raw_output(payload)
+        if raw_text is None:
             return None
+        repo_root = _env.find_repo_root(cwd) if cwd else None
+        settings = _resolve_live_filter_settings(repo_root=repo_root)
+        effective_threshold = (
+            int(threshold_bytes)
+            if threshold_bytes is not None
+            else int(settings.get("threshold_bytes", DEFAULT_THRESHOLD_BYTES))
+        )
+        if len(raw_text.encode("utf-8")) <= effective_threshold:
+            return None
+        effective_live = False if offline else settings["live"]
+        effective_reason = "offline_flag" if offline else settings["reason"]
+        effective_spool_dir = (
+            Path(spool_dir) if spool_dir is not None else _resolve_default_spool_dir(cwd)
+        )
+        effective_ledger_path = (
+            Path(ledger_path) if ledger_path is not None else _resolve_default_ledger_path(cwd)
+        )
         return filter_tool_output(
             raw_text,
-            threshold_bytes=threshold_bytes,
-            live=settings["live"],
+            threshold_bytes=effective_threshold,
+            spool_dir=effective_spool_dir,
+            ledger_path=effective_ledger_path,
+            live=effective_live,
             budget=settings["budget"],
             model=settings["model"],
             caller_scope=settings["caller_scope"],
-            reason=settings["reason"],
+            reason=effective_reason,
             host_supports_output_replacement=bool(
                 settings.get("host_supports_output_replacement", False)
             ),
         )
-    except Exception:
+    except Exception as exc:
+        print(
+            f"[tool_output_spooled_filter] fail-open error: {_env.redact_secret_text(str(exc))}",
+            file=sys.stderr,
+        )
         return None
 
 
@@ -912,9 +1089,9 @@ def _build_parser() -> argparse.ArgumentParser:
         description="Spool oversized tool output and emit a compact receipt card.",
     )
     parser.add_argument("--file", "-f", help="Optional input file (defaults to stdin)")
-    parser.add_argument("--threshold-bytes", type=int, default=DEFAULT_THRESHOLD_BYTES)
-    parser.add_argument("--spool-dir", default=str(DEFAULT_SPOOL_DIR))
-    parser.add_argument("--ledger-path", default=str(DEFAULT_LEDGER_PATH))
+    parser.add_argument("--threshold-bytes", type=int, default=None)
+    parser.add_argument("--spool-dir", default=None)
+    parser.add_argument("--ledger-path", default=None)
     parser.add_argument("--offline", action="store_true", help="Force deterministic offline mode")
     return parser
 
@@ -922,9 +1099,11 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     if args.file:
-        raw_text = Path(args.file).read_text(encoding="utf-8", errors="replace")
+        raw_text = Path(args.file).read_text(encoding="utf-8-sig", errors="replace")
     else:
         raw_text = sys.stdin.read()
+        if raw_text.startswith("\ufeff"):
+            raw_text = raw_text[1:]
 
     if not raw_text or not raw_text.strip():
         return 0
@@ -935,7 +1114,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (json.JSONDecodeError, ValueError):
         payload = {"tool_output": raw_text}
 
-    result = handle_post_tool_use(payload)
+    call_kwargs: dict[str, Any] = {}
+    if args.threshold_bytes is not None:
+        call_kwargs["threshold_bytes"] = args.threshold_bytes
+    if args.spool_dir is not None:
+        call_kwargs["spool_dir"] = args.spool_dir
+    if args.ledger_path is not None:
+        call_kwargs["ledger_path"] = args.ledger_path
+    if args.offline:
+        call_kwargs["offline"] = True
+
+    result = handle_post_tool_use(payload, **call_kwargs)
     if result is not None:
         print(json.dumps(result, indent=2))
     return 0

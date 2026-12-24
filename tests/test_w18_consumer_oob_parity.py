@@ -294,7 +294,7 @@ def test_auto_sync_plugin_skips_git_checkout(
         wheel_version="1.9.0",
         wheel_plugin_root=wheel_root,
     )
-    assert banner == ""
+    assert banner.startswith("[PLUGIN DRIFT WARNING]")
     assert json.loads((plugin_dir / "plugin.json").read_text(encoding="utf-8"))["version"] == "1.7.0"
     assert (plugin_dir / "hooks" / "sample_hook.py").read_text(encoding="utf-8") == "# v1.7.0\n"
     assert not (plugin_dir / "scripts" / "new_script.py").exists()

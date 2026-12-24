@@ -1055,6 +1055,44 @@ class SmartScriptCompiler:
                         raise CompilationGateError(
                             f"AG-RSI-1: Workflow {workflow_name!r} rejected trivial no-op shell command {argv[0]!r}"
                         )
+            if preconditions is None:
+                req_inputs = [s for s in input_schema if s.required]
+                if req_inputs:
+                    preconditions = [
+                        SkillCondition(
+                            name=f"pre_input_{s.name}_exists",
+                            field_path=f"inputs.{s.name}",
+                            operator="exists",
+                        )
+                        for s in req_inputs
+                    ]
+                else:
+                    preconditions = [
+                        SkillCondition(
+                            name="pre_inputs_present",
+                            field_path="inputs",
+                            operator="exists",
+                        )
+                    ]
+            if postconditions is None:
+                last_idx = len(compiled_steps) - 1
+                if any(st.step_kind == "shell" for st in compiled_steps):
+                    postconditions = [
+                        SkillCondition(
+                            name="post_outputs_exit_code",
+                            field_path="outputs.exit_code",
+                            operator="equals",
+                            expected=int(compiled_steps[last_idx].expected_exit_code),
+                        )
+                    ]
+                else:
+                    postconditions = [
+                        SkillCondition(
+                            name="post_outputs_present",
+                            field_path="outputs",
+                            operator="exists",
+                        )
+                    ]
             if not preconditions:
                 raise CompilationGateError(
                     f"AG-RSI-1: Workflow {workflow_name!r} rejected: preconditions are required"

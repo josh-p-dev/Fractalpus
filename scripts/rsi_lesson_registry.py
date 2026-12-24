@@ -312,6 +312,7 @@ def prune_registry_rules_mdl(
             )
             quarantined_any = True
         out_decisions.append(d_dict)
+    registry["history"] = list(history)
     _ = quarantined_any
     return out_decisions
 

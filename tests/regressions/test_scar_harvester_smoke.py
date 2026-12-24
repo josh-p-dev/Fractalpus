@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import ast
+import importlib.util
 import json
 import subprocess
 import sys
 from pathlib import Path
 
-from scripts.scar_harvester import draft_repro_test
+_SCAR_HARVESTER_PATH = Path(__file__).resolve().parents[2] / "scripts" / "scar_harvester.py"
+_spec = importlib.util.spec_from_file_location("scripts_scar_harvester", _SCAR_HARVESTER_PATH)
+assert _spec is not None and _spec.loader is not None
+_scar_harvester = importlib.util.module_from_spec(_spec)
+sys.modules["scripts_scar_harvester"] = _scar_harvester
+_spec.loader.exec_module(_scar_harvester)
+draft_repro_test = _scar_harvester.draft_repro_test
 
 
 def test_draft_repro_test_generates_runnable_zero_skip_pytest(tmp_path: Path) -> None:

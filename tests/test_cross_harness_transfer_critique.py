@@ -13,6 +13,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 EVAL_SCRIPT = REPO_ROOT / "scripts" / "rsi_transfer_eval.py"
+CANONICAL_EVAL_SCRIPT = REPO_ROOT / "benchmarks" / "rsi" / "rsi_transfer_eval.py"
 MUTATION_SCRIPT = REPO_ROOT / "scripts" / "mutation_check.py"
 SEEDS = tuple(range(1000, 1025))
 
@@ -301,7 +302,7 @@ def test_mutation_kill_blank_principle(
     mutation_mod: Any, tmp_path: Path
 ) -> None:
     temp_copy = tmp_path / "rsi_transfer_eval.py"
-    shutil.copy2(EVAL_SCRIPT, temp_copy)
+    shutil.copy2(CANONICAL_EVAL_SCRIPT, temp_copy)
 
     cmd = (
         f'"{sys.executable}" -B -c "'
@@ -333,7 +334,7 @@ def test_mutation_kill_blank_contract_summary(
     mutation_mod: Any, tmp_path: Path
 ) -> None:
     temp_copy = tmp_path / "rsi_transfer_eval.py"
-    shutil.copy2(EVAL_SCRIPT, temp_copy)
+    shutil.copy2(CANONICAL_EVAL_SCRIPT, temp_copy)
 
     cmd = (
         f'"{sys.executable}" -B -c "'

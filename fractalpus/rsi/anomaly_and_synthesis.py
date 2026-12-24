@@ -89,7 +89,10 @@ class AdaptiveAnomalyDetector:
         self._cooldowns: dict[str, float] = {}
 
     def _mode_at(self, now: float) -> str:
-        if self._sample_count >= self.warmup_min_samples:
+        if (
+            self._sample_count >= self.warmup_min_samples
+            or (now - self._started_at) >= self.warmup_min_seconds
+        ):
             return "adaptive"
         return "fallback"
 
@@ -138,18 +141,16 @@ class AdaptiveAnomalyDetector:
         if now < self._cooldowns.get(event_type, float("-inf")):
             return None
 
-        if self._sample_count < self.warmup_min_samples:
-            return None
-
         active_mode = self._mode_at(now)
         if active_mode == "fallback":
+            fallback_threshold = max(self.min_count_floor, self.fallback_rate_threshold)
             score = float(count)
-            threshold = float(self.fallback_rate_threshold)
-            if count < self.fallback_rate_threshold:
+            threshold = float(fallback_threshold)
+            if count < fallback_threshold:
                 return None
             message = (
                 f"Anomaly detected for {event_type!r} in fallback mode: "
-                f"count={count} >= threshold={self.fallback_rate_threshold} "
+                f"count={count} >= threshold={fallback_threshold} "
                 f"over {self.window_seconds:.1f}s"
             )
         else:

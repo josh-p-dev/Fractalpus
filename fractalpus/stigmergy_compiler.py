@@ -6,6 +6,7 @@ from fractalpus.pheromones import (  # noqa: F401
     PheromoneBlackboard,
     PheromoneEntry,
     PheromoneSignal,
+    main,
     run_self_test,
 )
 from fractalpus.smartscripts._primitives import (  # noqa: F401

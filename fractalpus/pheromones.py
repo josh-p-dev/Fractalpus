@@ -25,6 +25,7 @@ __all__ = [
     "PheromoneSignal",
     "PheromoneBlackboard",
     "run_self_test",
+    "main",
 ]
 
 _SAFE_REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")

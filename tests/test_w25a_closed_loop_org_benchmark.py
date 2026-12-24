@@ -108,7 +108,7 @@ def test_export_stage_telemetry_read_only_non_mutating() -> None:
 
 
 def test_live_self_host_dogfood_integration_honesty(tmp_path: Path) -> None:
-    """Live dogfood cycle integrates closed_loop_org_benchmark and preserves honesty labels."""
+    """Live dogfood cycle integrates decoupled rsi_empirical_checks and preserves honesty labels."""
     repo_root = Path(__file__).resolve().parents[1]
     report = run_self_host_dogfood_cycle(
         repo_root=repo_root,
@@ -117,12 +117,15 @@ def test_live_self_host_dogfood_integration_honesty(tmp_path: Path) -> None:
     )
     assert len(report.stages) == 6
 
-    assert "closed_loop_org_benchmark" in report.measured_benefit
-    bench_benefit = report.measured_benefit["closed_loop_org_benchmark"]
-    assert bench_benefit["status"] in {"ok", "degraded"}
-    assert isinstance(bench_benefit["unit_verified"], bool)
-    assert isinstance(bench_benefit["live_verified"], bool)
-    assert "evidence_class" in bench_benefit
-    assert "metrics" in bench_benefit
-    if not bench_benefit["live_verified"]:
-        assert bench_benefit["evidence_class"] != "measured_live"
+    assert "rsi_empirical_checks" in report.measured_benefit
+    rsi_benefit = report.measured_benefit["rsi_empirical_checks"]
+    assert rsi_benefit["status"] in {"ok", "degraded"}
+    assert isinstance(rsi_benefit["unit_verified"], bool)
+    assert isinstance(rsi_benefit["live_verified"], bool)
+    assert "evidence_class" in rsi_benefit
+    assert "metrics" in rsi_benefit
+    assert "warmup_fail_closed_ok" in rsi_benefit["metrics"]
+    assert "dr_ope_fail_closed_ok" in rsi_benefit["metrics"]
+    assert "ast_validation_ok" in rsi_benefit["metrics"]
+    if not rsi_benefit["live_verified"]:
+        assert rsi_benefit["evidence_class"] != "measured_live"

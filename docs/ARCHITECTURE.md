@@ -1,4 +1,4 @@
-# Fractalpus Architecture (`v1.10.0`)
+# Fractalpus Architecture (`v3.0.0`)
 
 Fractalpus is a local-first organizational operating system for multi-agent engineering. It separates durable repository-level governance from runtime harnesses so teams can scale from a single focused shift to a coordinated swarm with deterministic gates, mutable model gearing, zero-trust knowledge exchange, and authorized, replayable computer-use automation.
 
@@ -45,7 +45,7 @@ Model routing is decoupled from role definitions and stored in user-level config
 Fractalpus coordinates up to three complementary runtimes inside one governed workflow:
 
 1. **Primary Orchestration & Execution Swarm:** Runs the `L0 -> L1 -> L2 -> L3` hierarchy, parallel disjoint workers, and board-based coordination.
-2. **Peer Sniper Challenger (Optional, 1-Pass Cap):** Isolated cross-harness auditor invoked for forensic audits, diff reviews, and adversarial cross-checks (`max_astra_audits_per_pr = 1`).
+2. **Peer Sniper Challenger (Strictly Opt-In, Default `peer_sniper_enabled: false`, 1-Pass Cap):** Isolated cross-harness auditor invoked only when explicitly opted in for forensic audits, diff reviews, and adversarial cross-checks (`max_passes_per_pr = 1`, `peer_reviewers.codex.enabled: false`, `peer_reviewers.claude_code.enabled: false` by default). Zero silent external API calls occur.
 3. **System-1 Hot-Loop (Optional):** Low-latency local/sidecar gatekeeper for fast classification, guardrails, and watch loops before expensive reasoning tiers engage.
 
 ![Cross-Harness Triad](../assets/cross-harness-triad-animated.svg)
@@ -97,7 +97,7 @@ All core governance, budget, code-graph, and memory primitives run on **pure Pyt
 
 ### 3.5 `v1.10.0` ("The Zero-Stub Singularity") Live Wiring & Enforcers
 
-- **Live Control Plane (`W18-A`, `W18-B`, `W18-C`):** `<5ms` (`4.685ms`) `symbol_guard_hook.py` + all 3 hooks LIVE in `hooks.json` (`W18-A #516`); SQLite-WAL `BudgetLedger`, 3-Class `CircuitRegistry`, `O(1)` `MemoryRollup`, and `PivotController` wired in `org_bus.py` / `org_bus_supervisor.py` (`W18-B #503`); Swarm Cockpit active-fleet boot (`1,403` lanes) + Rust DXGI `cul_cli.exe` + `3/3` signed tablets (`W18-C #515`).
+- **Live Control Plane (`W18-A`, `W18-B`, `W18-C`):** `<5ms` (`4.685ms`) `symbol_guard_hook.py` + all 3 hooks LIVE in `hooks.json` (`W18-A #516`); SQLite-WAL `BudgetLedger`, 3-Class `CircuitRegistry`, `O(1)` `MemoryRollup`, and `PivotController` wired in `org_bus.py` / `org_bus_supervisor.py` (`W18-B #503`); CLI fleet observability + Rust DXGI `cul_cli.exe` + `3/3` signed tablets (`W18-C #515`).
 - **Real Live `jev-1.16.0` Coarse-to-Fine Visual Pyramid (`W18-J` + `W18-L` + `W18-O`):** `IoU=0.924`, `83%` tile pruning, `100%` absent abstention, `542×` Tier-3->Tier-0 speedup (`414.88 ms ($0.01) -> 0.7645 ms ($0.00)`) mounted live in `VisualQaEngine` Tier-3, Rust `VisionClient`, and `fractalpus cul find`.
 - **Real Self-Healing SmartScripts (`W18-M` + `W18-O`):** `fractalpus script record|compile|run|heal|rollback`, `v1 -> heal -> v2` `$0`-token execution.
 - **Mechanical Anti-Stub & Anti-Theater Enforcer (`W18-N` + `W18-O`):** `scripts/borax_stub_audit.py --fail-on-p0` EXIT `0` LIVE in `org_vitals --assert-live` + CI, plus honest `self_host_dogfood.py`.
@@ -105,28 +105,19 @@ All core governance, budget, code-graph, and memory primitives run on **pure Pyt
 
 ---
 
-## 4. Zero-Bloat Localhost Live SSE Swarm Cockpit
+## 4. Living RSI, Adaptive Anomaly Detection & CLI Observability
 
-The Live Swarm Cockpit (`fractalpus/cockpit/` + `fractalpus/rsi/anomaly_and_synthesis.py`) provides pure-stdlib observability and operator safety controls over loopback-only HTTP/1.1 + SSE (`127.0.0.1`, `::1`, or `localhost`).
+In `v3.0.0`, Fractalpus provides **pure CLI / local-file observability and Living RSI** (`fractalpus/rsi/`) with zero HTTP dashboard server or browser daemon required:
 
-```mermaid
-flowchart LR
-    Swarm["Swarm Tasks (L0-L3)"] -->|"emit()"| EB["EventBus (JSONL, fsync_every=10)"]
-    EB -->|"ingest_event / batch"| SI["StateIndex (SQLite WAL)"]
-    EB -->|"on_event"| AM["CockpitAnomalyMonitor"]
-    EB -->|"bounded SSE queues"| CS["CockpitServer (loopback HTTP/1.1 + SSE)"]
-    AM --> AD["AdaptiveAnomalyDetector"]
-    AM -->|"optional"| PS["ProposalSynthesizer (advisory_only)"]
-    CP["ControlPlane (kill / throttle / rollback)"] --> CS
-    UI["static_ui.py (&lt;= 150 KB gzip)"] -->|"GET /"| CS
-    CS -->|"127.0.0.1 / ::1"| Op["Operator Browser"]
-```
-
-- **Bundle & UI budget:** `static_ui.py` serves a single dark-mode HTML bundle strictly `<= 150 KB` gzipped with zero external CDN links and XSS-safe DOM rendering (`document.createElement` + `textContent`).
-- **Ledger & materialized state:** `EventBus` uses batched `fsync` (`fsync_every_lines=10`, `fsync_interval_s=1.0`) with crash-safe rename rotation and `drop-oldest` backpressure emitting `overflow` frames. `StateIndex` maintains SQLite WAL tables (`busy_timeout=5000`) with strict three-way cost semantics (`null` unmeasured vs. `0.0` verified free vs. numeric USD).
-- **Security invariants:** Proxy headers (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`) are ignored; peer IP, `Host`, and `Origin` are enforced on every request with `X-Frame-Options: DENY` and `Content-Security-Policy: default-src 'self' 'unsafe-inline'; connect-src 'self'`. Two-phase rollback returns `409 Conflict` when any worker lease is active.
-- **Warm-up adaptive RSI anomaly detector:** `AdaptiveAnomalyDetector` transitions from `fallback` (`fallback_rate_threshold=5`) to `adaptive` z-score (`adaptive_z_threshold=3.0`) after dual-criteria warm-up (`warmup_min_samples=100` or `warmup_min_seconds=86400.0`), guarded by `min_count_floor=3` and `cooldown_seconds=60.0`. `ProposalSynthesizer` writes strictly advisory proposals (`advisory_only: true`, `auto_commit: false`) into `.ops/rsi_proposals/`.
-- **Deep dive:** [live_swarm_cockpit.md](live_swarm_cockpit.md)
+- **Dad-Mode CLI Surfaces (`scripts/fractalpus_cli.py`, `fractalpus/live_probes.py`):**
+  - `fractalpus status` — inspects plugin version, install mode/target, repo schema, and legacy conflicts.
+  - `fractalpus doctor --fix` — validates config, git, `gh` CLI, hooks, repo state, and applies safe non-destructive repairs.
+  - `fractalpus capabilities` (and `fractalpus capabilities --verify-live` via `fractalpus/live_probes.py`) — reports installed/repo versions, stale-checkout status, subsystems, and live/offline probe readiness.
+  - `fractalpus top` — live ASCII tree of active agent conversations from local `.ops/` manifests.
+- **Living RSI Runtime (`fractalpus/rsi/`):** Includes `daemon.py`, `loop.py`, `autopr.py`, `immutable_rails.py`, `telemetry_miner.py`, `policy_mutator.py`, `reflective_mutator.py`, `ephemeral_promoter.py`, and `anomaly_and_synthesis.py`.
+- **Warm-up Adaptive Anomaly Detector:** `AdaptiveAnomalyDetector` transitions from `fallback` (`fallback_rate_threshold=5`) to `adaptive` z-score (`adaptive_z_threshold=3.0`) after dual-criteria warm-up (`warmup_min_samples=100` or `warmup_min_seconds=86400.0`), guarded by `min_count_floor=3` and `cooldown_seconds=60.0`. `ProposalSynthesizer` writes strictly advisory proposals (`advisory_only: true`, `auto_commit: false`) into `.ops/rsi_proposals/`.
+- **Full Jeverage SHA-256 / Hash-Sealed Receipts:** Holdout gates (`fractalpus/holdout_gate.py`) and AutoPR pipelines (`fractalpus/rsi/autopr.py`) seal artifacts with canonical SHA-256 digests (`receipt_sha256`, `payload_sha256`, `receipt_sha256s`) and optional HMAC signatures (`hmac_signature`), with `JEV_API_KEY` strictly optional for deterministic offline-safe parity.
+- **Deep dives:** [SHADOW-RSI-DAEMON.md](SHADOW-RSI-DAEMON.md) · [W23C_META_RSI_AND_MEGA_M.md](W23C_META_RSI_AND_MEGA_M.md) · [W24C_FRONTIER_ARENA_V2.md](W24C_FRONTIER_ARENA_V2.md)
 
 ---
 
@@ -143,7 +134,8 @@ Fractalpus combines the Rust `fractalpus-cul` crate (`O v1` NDJSON Replay Lab) w
 - **`PoolScheduler`:** Dual `BoundedSemaphore` pools isolating deterministic Tiers `0–2` (`tier0_2_slots=128`) from Tier `3` vision (`tier3_vision_slots=8`), backed by SQLite WAL monotonic fencing leases, per-app circuit breakers, and Tier-3 paid budget reservation/commit/refund.
 - **`CulSessionPool` & global atomic kill switch:** Isolates concurrent agents on `headless_browser_cdp` and `virtual_display_container` (`max_concurrency=256`, `physical_cursor_shared=False`), while enforcing host-wide `max_concurrency=1` exclusivity for `local_desktop_exclusive`. Monotonic fencing tokens (`type(token) is int`) reject stale/expired/revoked calls. Tripping `.ops/cul_kill_switch` or `trigger_kill_switch()` revokes all leases in memory first and appends durable JSONL revocation receipts.
 - **Modality Router & Skill Compiler:** `ModalityRouter` (`cli_api` -> `browser_dom_uia` -> `cul_dirty_tile_vision` -> `system2_llm`) pairs with `SkillCompiler` (`min_verified_runs >= 2`, SHA-256-sealed `CompiledSkillManifest`) and `SkillExecutor` (6-step guard pipeline with automatic `system2_fallback`).
-- **Deep dives:** [cul/README.md](cul/README.md) · [cul_element_store_and_bridge.md](cul_element_store_and_bridge.md) · [cul_multi_agent_pool_b2.md](cul_multi_agent_pool_b2.md) · [modality_router_skill_compiler_g2.md](modality_router_skill_compiler_g2.md)
+- **MAX CUL v3 Visual QA & Offline Lab:** `fractalpus/cul/` includes `jev_vision_pyramid.py`, `visual_pr_gate.py`, `ab_diff_runner.py`, `counterfactual_harness.py`, `cdp_channel.py`, and `culd_client.py`. The offline static replay viewer (`docs/cul/Fractalpus-CUL-Lab.html`) is preserved with strict zero-network CSP.
+- **Deep dives:** [cul/README.md](cul/README.md) · [cul_element_store_and_bridge.md](cul_element_store_and_bridge.md) · [cul_multi_agent_pool_b2.md](cul_multi_agent_pool_b2.md) · [W23D_CUL_VISUAL_PR_GATE.md](W23D_CUL_VISUAL_PR_GATE.md)
 
 ---
 
@@ -160,7 +152,7 @@ flowchart LR
 ```
 
 - **Fail-closed registers:** `!FWP1` (strict bijective key/enum frames with SHA-256 lexicon hash), `!FWP1T` (telegraphic causal shorthand with registered `$MACRO` and `C:<CONCEPT_ID>` tokens), and `!FWP3` (versioned `EvidenceGraph` delta pointers). Unknown hashes, macros, concepts, or steganographic payloads raise `WireProtocolError`.
-- **`SidecarDecoderSentinel` & `SpookyAlert`:** Performs a `$0` deterministic decode pass first, invokes an optional sidecar callback only when `deterministic_coverage < 1.0`, and emits `SpookyAlert` objects (`OPAQUE_DRIFT`, `UNKNOWN_SIGIL`, `POLICY_EVASION`, `ROUNDTRIP_MISMATCH`) formatted for the Cockpit SSE stream.
+- **`SidecarDecoderSentinel` & `SpookyAlert`:** Performs a `$0` deterministic decode pass first, invokes an optional sidecar callback only when `deterministic_coverage < 1.0`, and emits `SpookyAlert` objects (`OPAQUE_DRIFT`, `UNKNOWN_SIGIL`, `POLICY_EVASION`, `ROUNDTRIP_MISMATCH`) for structured event/alert logging and CLI inspection.
 - **Gen-4 `EventSubscriptionBus`:** Evaluates declarative predicates on `EvidenceGraph` transitions and fires `StigmergicTrigger` actions with `llm_tokens_used = 0`.
 - **Honest offline benchmark (`tiktoken:cl100k_base`, 16 messages, `live_llm_mode: false`):**
   - Generation-time primed: `C3` achieves **`+91.6%` payload / `+90.4%` E2E token reduction** vs. `B0` (`267` vs. `2782` total tokens, `5/16` messages eliminated at `0` tokens, `100.0%` fidelity).

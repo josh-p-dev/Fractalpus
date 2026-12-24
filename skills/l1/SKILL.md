@@ -22,10 +22,12 @@ Universal laws live in `pcp/base.md` and `rules/AGENTS.md`.
 | :--- | :--- |
 | Recon (`/research-plan`) | `fractalpus bus launch-one --level L2 --role <role> --auto-role-layer` |
 | Ops (`/ops-delegate`, `/chief-of-staff`) | `--level L2 --role chief_of_staff --auto-role-layer` |
-| RSI closeout | Fold wave friction via `/rsi-loop` |
+| RSI closeout | Fold wave friction via `/rsi-loop` (Living RSI: Immutable Rails, Graveyard v2, SmartScripts JIT v3.0, Empirical GEPA/AutoPR) |
 | Parallel streams | Top-level L2s (`--level L2 --auto-role-layer`, line 1 = `/swarm`) |
 | Flat `< 3` files | `fractalpus bus launch-sniper` |
-| PR audit | 1-pass `scripts/invoke_astra_portable.py --mode audit` |
+| PR audit | 1-pass `scripts/invoke_astra_portable.py --mode audit` (opt-in; `peer_sniper_enabled: false` default — zero silent external Claude/Codex API calls; `/astra-sniper` strictly opt-in) |
+
+Health check (dad-mode CLI): `fractalpus status`, `fractalpus doctor --fix`, and the capabilities command with --verify-live.
 
 ## 3. Launch & Watch
 Write `<l1_dir>/l2_briefs/<slot>.md`, launch, and park (`WaitMsBeforeAsync=500`, `NotificationTimeoutSeconds=1800`; no polling):

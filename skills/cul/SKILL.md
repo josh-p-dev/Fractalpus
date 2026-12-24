@@ -95,4 +95,4 @@ Passing `.html` writes a self-contained HTML file alongside a sibling `.proof.js
 ## 7. Outcome Telemetry
 
 - **`.ops/cul_outcomes.jsonl`** — append-only per-command receipts (`timestamp_utc`, `command`, `backend`, `task_success`, `action_latency_ms`, `dirty_rect_hit`, `preempted`, `abstained`, `reason`).
-- **`.ops/jev_receipts.jsonl`** — verifiable Jev perception/extraction receipts (`call_id`, `modality`, `input_sha256`, `latency_ms`, `cost_usd_est`, `parent_event_id`, `screenshot_sha256`, `confidence`, `timestamp_utc`).
+- **`.ops/jev_receipts.jsonl`** — Full Jeverage hash-chained receipts (`call_id`, `modality`, `input_sha256`, `latency_ms`, `cost_usd_est`, `parent_event_id`, `screenshot_sha256`, `confidence`, `timestamp_utc`).

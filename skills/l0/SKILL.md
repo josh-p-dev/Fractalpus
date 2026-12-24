@@ -17,8 +17,10 @@ Universal laws live in `pcp/base.md` and `rules/AGENTS.md`.
 
 ## 2. Wake-Up Ground Truth
 1. `git status --short`, `git log -n 10 --oneline`, `gh pr list --state open --limit 15`, `fractalpus board board`.
-2. Read `.ops/CURRENT.md` / `.ops/fractalpus.json` if present; never bulk-read `> 50 KB` indexes.
-3. Active tree: `fractalpus bus status --manifest <path> --tree`.
+2. Dad-mode CLI health check: `fractalpus status`, `fractalpus doctor --fix`, and the capabilities command with --verify-live.
+3. Read `.ops/CURRENT.md` / `.ops/fractalpus.json` if present; never bulk-read `> 50 KB` indexes.
+4. Active tree: `fractalpus bus status --manifest <path> --tree`.
+5. **v3.0.0 Receipts & Living RSI:** Full Jeverage hash-chained receipts are enabled with `peer_sniper_enabled: false` by default (zero silent external Claude/Codex API calls; `/astra-sniper` is strictly opt-in). Living RSI covers Immutable Rails, Graveyard v2, SmartScripts JIT v3.0, and Empirical GEPA/AutoPR.
 
 ## 3. Dispatching L1s
 - Ops offload (`/chief-of-staff`, `/ops-delegate`): `fractalpus bus launch-one --level L1 --role chief_of_staff --auto-role-layer`.

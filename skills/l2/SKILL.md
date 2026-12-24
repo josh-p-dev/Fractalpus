@@ -31,9 +31,12 @@ Universal laws live in `pcp/base.md` and `rules/AGENTS.md`.
 - **L4+ is forbidden** (blocked by `fractalpus bus`). Flat escape hatch: `fractalpus bus launch-sniper`.
 
 ## 3. Verification & Closeout
-1. **Verifier Separation:** Dispatch read-only verifier L3 (`--role verifier`); builders never self-grade. Fast `< 10s` loop; full suite once before PR. Cap `scripts/invoke_astra_portable.py --mode audit` at 1 pass.
+1. **Verifier Separation:** Dispatch read-only verifier L3 (`--role verifier`); builders never self-grade. Fast `< 10s` loop; full suite once before PR with `PYTHONPATH="" JEV_API_KEY=""` verifier parity. Cap `scripts/invoke_astra_portable.py --mode audit` at 1 pass (`peer_sniper_enabled: false` default — zero silent external Claude/Codex API calls; `/astra-sniper` strictly opt-in).
 2. Board: `fractalpus board transition --issue <M> --status in-review --comment "PR #<pr> ready."`.
-3. Write `deliverable.md` FIRST (receipts, deductions, open tensions, `/rsi-loop` notes).
+3. Write `deliverable.md` FIRST (receipts, deductions, open tensions, `/rsi-loop` notes; Living RSI + Jeverage hash-chained receipts).
 4. Retire L3s: `fractalpus bus retire --conversation-id <L3_CID> --archive`.
-5. Write atomic `DONE.json` SECOND (`slot`, `status`, `conversation_id`, `deliverable_path`, `completed_utc`, `gh_issue_updated`, `l3_children_count`, `l3_subagents_count`, `independent_verifier_used`, `delegation_mode`, `open_tensions`).
+5. Write atomic `DONE.json` SECOND (`slot`, `status`, `conversation_id`, `deliverable_path`, `completed_utc`, `gh_issue_updated`, `l3_children_count`, `l3_subagents_count >= 1`, `independent_verifier_used`, `delegation_mode`, `done_sentinel`, `verification_tier`, `open_tensions`):
+   - `delegation_mode: "mode_b"` (allowed values: `direct_sniper|mode_a|mode_b|hybrid|none`)
+   - `done_sentinel`: literal absolute path to the completion sentinel file
+   - `verification_tier`: allowed values `unit_verified|live_verified`
 6. Validate `fractalpus bus validate --kind done --file <output_dir>/DONE.json` and `send_message` parent.

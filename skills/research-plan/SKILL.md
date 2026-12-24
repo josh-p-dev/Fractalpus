@@ -5,9 +5,10 @@ description: >-
   Prior-Art + graveyard recall, frozen plan.md contracts, ColMAD dual-checks.
 ---
 
-# `/research-plan` — 2-Phase Scout to Plan
+# `/research-plan` — 2-Phase Scout to Plan (v3.0.0)
 
-Freeze a disjoint, falsifiable contract on `plan.md` before repo edits. Canonical rules: `pcp/base.md`, `rules/AGENTS.md`.
+Freeze a disjoint, falsifiable contract on `plan.md` before repo edits, backed by **Living RSI** (Immutable Rails, Graveyard v2, SmartScripts JIT v3.0, Empirical GEPA/AutoPR) and full **Jeverage hash-chained receipts** (`peer_sniper_enabled: false` default — zero silent external Claude/Codex API calls; `/astra-sniper` strictly opt-in). Canonical rules: `pcp/base.md`, `rules/AGENTS.md`.
+Preflight via dad-mode CLI: `fractalpus status`, `fractalpus doctor --fix`, and the capabilities command with --verify-live.
 
 ## 1. When to Run
 - **Full 2-Phase:** Multi-file epics or `>= 2` parallel builders on disjoint files.

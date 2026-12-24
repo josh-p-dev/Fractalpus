@@ -32,7 +32,9 @@ High-trust, truth-obsessed engineering beats checkbox theater. Canonical Honesty
 
 Never self-award unverified points; celebrate fast honest falsifications as loudly as breakthroughs.
 
-## 4. CLI Touchpoints
+## 4. CLI Touchpoints (v3.0.0)
+- Dad-mode health & live verification: `fractalpus status`, `fractalpus doctor --fix`, and the capabilities command with --verify-live.
 - Tickets/cleanup: `fractalpus board board|create|transition|close`.
 - ROI metrics: `fractalpus metrics --ops-dir "<ops_dir>" --markdown`.
 - Tree/closeouts: `fractalpus bus status --tree`, `fractalpus bus validate --kind done --file <DONE.json>`.
+- Living RSI (Immutable Rails, Graveyard v2, SmartScripts JIT v3.0, Empirical GEPA/AutoPR) and full Jeverage hash-chained receipts (`peer_sniper_enabled: false` default — zero silent external Claude/Codex API calls; `/astra-sniper` strictly opt-in).

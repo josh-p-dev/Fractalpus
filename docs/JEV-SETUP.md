@@ -64,4 +64,10 @@ Confirm that `jev` reports `ready` (healthy/ready).
 ### Cleanly Skip Jev (Offline-Safe Fail-Open)
 Jev System-1 is **strictly optional** and designed for **deterministic offline-safe fail-open** behavior:
 - If `JEV_API_KEY` is not set (or you are offline / air-gapped), Jev gates cleanly skip without blocking your agents, hooks, or CI.
-- No extra flags are required—Fractalpus automatically falls back to deterministic local checks.
+- No extra flags are required—Fractalpus automatically falls back to deterministic local checks (`jev.adapter_offline` and `jev.gates_offline` probes in `fractalpus/live_probes.py`).
+
+## Full Jeverage Receipts & Offline Parity
+
+- Holdout evaluation receipts (`fractalpus/holdout_gate.py`) seal canonical payloads with SHA-256 (`receipt_sha256`) and HMAC-SHA256 (`hmac_signature`) verified via `hmac.compare_digest`.
+- AutoPR promotion gates (`fractalpus/rsi/autopr.py`) collect canonical `payload_sha256` and `receipt_sha256s` digests across holdout and ColMAD receipts so downstream artifacts remain tamper-evident even when `JEV_API_KEY` is unset.
+- Offline fallback heuristics live directly in `scripts/jev_gates.py` (for PR gates, `DONE.json` receipt auditing, and ticket topology), ensuring full parity without external network calls.

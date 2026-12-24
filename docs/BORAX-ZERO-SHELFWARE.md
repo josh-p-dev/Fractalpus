@@ -9,7 +9,7 @@ Prior to Wave 20-C, `scripts/borax_stub_audit.py` reported `DEAD_SHELFWARE=10` b
 Wave 20-C eliminated all 10 false-positive and unmounted shelfware entries by:
 
 1. **Fixing proxy-shim and bridge-module BFS traversal** in `scripts/borax_stub_audit.py` so static reachability follows `load_plugin_script("<name>")` indirections and traverses excluded/bridge module imports.
-2. **Mounting previously unmounted CLI surfaces** (`fractalpus quorum`, `fractalpus cul cockpit-qa`, and `fractalpus shadow-rsi`) into `scripts/fractalpus_cli.py`.
+2. **Mounting previously unmounted CLI surfaces** (`fractalpus quorum`, `fractalpus cul`, and `fractalpus shadow-rsi`) into `scripts/fractalpus_cli.py`.
 3. **Resolving live-execution friction** discovered while exercising the newly mounted and audited paths.
 
 ---
@@ -40,7 +40,7 @@ The following subcommands are mounted in `scripts/fractalpus_cli.py` (exposed vi
 | CLI Mount | Purpose |
 | --- | --- |
 | `fractalpus quorum` | Exposes quorum policy and voting/gating operations (`fractalpus/quorum_policy.py`) via the main CLI. |
-| `fractalpus cul cockpit-qa` | Mounts the Closed-Loop CUL visual/cockpit QA runner under `fractalpus cul`. |
+| `fractalpus cul` | Mounts the desktop/window CUL operator, capture, probe, topology, replay, auth, and kill-switch runner. |
 | `fractalpus shadow-rsi` | Mounts the Shadow RSI daemon / telemetry mining / policy mutation workflow under the main CLI. |
 
 ---
@@ -49,6 +49,6 @@ The following subcommands are mounted in `scripts/fractalpus_cli.py` (exposed vi
 
 Alongside static graph convergence and CLI mounting, Wave 20-C addressed live-run friction in the mounted paths:
 
-- **End-to-end CLI dispatch:** Verified that `fractalpus quorum`, `fractalpus cul cockpit-qa`, and `fractalpus shadow-rsi` resolve through `fractalpus/cli.py` -> `scripts/fractalpus_cli.py` without import-path or missing-entrypoint errors.
+- **End-to-end CLI dispatch:** Verified that `fractalpus quorum`, `fractalpus cul`, and `fractalpus shadow-rsi` resolve through `fractalpus/cli.py` -> `scripts/fractalpus_cli.py` without import-path or missing-entrypoint errors.
 - **Shim alias consistency:** Ensured `load_plugin_script("<name>", alias=__name__ if __name__ != "__main__" else None)` preserves module identity when imported as `fractalpus.<name>` or executed directly.
 - **Zero-shelfware audit gate:** `scripts/borax_stub_audit.py` now reports `DEAD_SHELFWARE=0` with all engines and CLI mounts accounted for in the live reachability graph.

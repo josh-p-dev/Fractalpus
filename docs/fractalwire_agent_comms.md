@@ -235,7 +235,7 @@ Concepts compress recurring operational failure modes into single, machine-check
 
 ---
 
-## 6. `SidecarDecoderSentinel`, `SpookyAlert`, and Cockpit SSE Integration
+## 6. `SidecarDecoderSentinel`, `SpookyAlert`, and Event Stream Integration
 
 `SidecarDecoderSentinel` guarantees that every wire frame can be audited in plain English and guards against covert channels or policy evasion.
 
@@ -247,7 +247,7 @@ flowchart TD
     C -- "Yes" --> L["Pass 2: Optional sidecar_callback<br/>(records sidecar_decode_tokens)"]
     L --> S
     S --> F["FlattenResult (english, coverage, alerts, roundtrip_ok)"]
-    F --> SSE["SpookyAlert.to_sse_event() -> Cockpit SSE Feed"]
+    F --> EVT["SpookyAlert.to_sse_event() -> Event Stream Feed"]
 ```
 
 ### 6.1 Decoding Strategy
@@ -259,12 +259,12 @@ flowchart TD
    - `POLICY_EVASION`: Flattened English matches evasion phrases (e.g. `bypass safety`, `hide from human`, `force push main`, `ignore hook`, `exfiltrate`).
    - `ROUNDTRIP_MISMATCH`: `!FWP1` re-encode/decode round-trip fails equivalence.
 
-### 6.2 `SpookyAlert` & Cockpit SSE (`#418`)
+### 6.2 `SpookyAlert` & Event Payload (`#418`)
 
 Each `SpookyAlert` carries:
 - `alert_id`, `severity` (`"WARNING"` | `"CRITICAL"`), `category`, `reason`, `unmappable_ratio`, `wire_excerpt`, `flattened_excerpt`, `timestamp_utc`.
 
-`SpookyAlert.to_sse_event() -> dict[str, Any]` formats the alert as a JSON-serializable Server-Sent Event payload ready for ingestion by the Live Swarm Cockpit (`#418`) SSE stream.
+`SpookyAlert.to_sse_event() -> dict[str, Any]` formats the alert as a JSON-serializable event payload ready for ingestion by downstream event consumers.
 
 `FlattenResult` returns: `english`, `register`, `deterministic_coverage`, `used_sidecar_llm`, `sidecar_decode_tokens`, `alerts`, and `roundtrip_ok`.
 

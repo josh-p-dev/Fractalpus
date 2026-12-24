@@ -120,7 +120,10 @@ def _load_fractalpus_submodule(submodule: str) -> Any:
 
 
 def _load_train_autopilot():
-    return _load_fractalpus_submodule("train_autopilot")
+    try:
+        return importlib.import_module("fractalpus.train_autopilot")
+    except ImportError:
+        return _load_fractalpus_submodule("train_autopilot")
 
 # High-risk security and orchestration paths requiring adversarial review under --risk-gate.
 HIGH_RISK_EXACT_FILES: frozenset[str] = frozenset({

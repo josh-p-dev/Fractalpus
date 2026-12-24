@@ -1330,10 +1330,7 @@ def _build_and_record_capability_hints(
         try:
             from fractalpus import capability_discovery as _cap_disc
         except ImportError:
-            repo_pkg_parent = str(Path(__file__).resolve().parent.parent)
-            if repo_pkg_parent not in sys.path:
-                sys.path.insert(0, repo_pkg_parent)
-            from fractalpus import capability_discovery as _cap_disc
+            return ""
 
         build_fn = getattr(_cap_disc, "build_action_time_capability_index", None)
         if not callable(build_fn):

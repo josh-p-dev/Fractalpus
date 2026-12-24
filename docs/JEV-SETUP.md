@@ -14,30 +14,41 @@
 - **PostToolUse Tile Filtering**: Filters noisy tool output into compact, high-signal tiles.
 
 **Just Tell Your Agent...**
-> *"Check if Jev System-1 is active in this environment, and verify my `GEMINI_API_KEY` with `fractalpus doctor --json`."*
+> *"Check if Jev System-1 is active in this environment, and verify my `JEV_API_KEY` with `fractalpus doctor --json`."*
 
 ---
 
-## Step-by-Step: Getting & Setting `GEMINI_API_KEY`
+## Step-by-Step: Getting & Setting `JEV_API_KEY`
 
-1. **Create a Gemini API Key**:
-   - Visit [Google AI Studio](https://aistudio.google.com/) and sign in.
-   - Click **Get API key** -> **Create API key** and copy the generated key.
-2. **Set `GEMINI_API_KEY` Safely in Your Local Environment**:
+Jev System-1 (`scripts/jev_adapter.py`) calls **Typesafe AI** (`https://api.typesafe.ai`, model `jev-1.16.0`) using **`JEV_API_KEY`** — it is **not** a Gemini API / Google AI Studio service.
+
+1. **Get a Jev API Key**:
+   - Obtain a `JEV_API_KEY` for Typesafe AI (`https://api.typesafe.ai`).
+2. **Set `JEV_API_KEY` Safely in Your Local Environment**:
+   `scripts/jev_adapter.py` resolves `JEV_API_KEY` in the following order:
+   1. `JEV_API_KEY` environment variable
+   2. `JEV_API_KEY_FILE` (path to a local file containing the key)
+   3. Untracked `.ops/fractalpus.local.json`
+   4. Windows `HKCU\Environment` user environment variable
+
    Choose **one** of the following local-only methods (**NEVER** commit API keys to git):
    - **Shell environment variable (recommended)**:
      - **PowerShell (Windows)**:
        ```powershell
-       $env:GEMINI_API_KEY = "your-api-key-here"
+       $env:JEV_API_KEY = "your-api-key-here"
        ```
      - **macOS / Linux (bash/zsh)**:
        ```bash
-       export GEMINI_API_KEY="your-api-key-here"
+       export JEV_API_KEY="your-api-key-here"
        ```
-   - **Gitignored `.env` file**:
-     Add `GEMINI_API_KEY=your-api-key-here` to `.env` in your project root and confirm `.env` is listed in `.gitignore`.
+   - **Key file (`JEV_API_KEY_FILE`)**:
+     ```bash
+     export JEV_API_KEY_FILE="/path/to/jev_api_key"
+     ```
    - **Local config**:
      Store it in your untracked `.ops/fractalpus.local.json` (which is gitignored).
+   - **Windows user environment variable (`HKCU\Environment`)**:
+     Set `JEV_API_KEY` via `[Environment]::SetEnvironmentVariable("JEV_API_KEY", "your-api-key-here", "User")` or System Properties.
 
 ---
 
@@ -48,9 +59,9 @@ Run:
 ```bash
 fractalpus doctor --json
 ```
-Confirm that `jev` / `GEMINI_API_KEY` checks report healthy/ready.
+Confirm that `jev` reports `ready` (healthy/ready).
 
 ### Cleanly Skip Jev (Offline-Safe Fail-Open)
 Jev System-1 is **strictly optional** and designed for **deterministic offline-safe fail-open** behavior:
-- If `GEMINI_API_KEY` is not set (or you are offline / air-gapped), Jev gates cleanly skip without blocking your agents, hooks, or CI.
+- If `JEV_API_KEY` is not set (or you are offline / air-gapped), Jev gates cleanly skip without blocking your agents, hooks, or CI.
 - No extra flags are required—Fractalpus automatically falls back to deterministic local checks.

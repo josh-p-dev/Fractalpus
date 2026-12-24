@@ -14,7 +14,7 @@
 2. **Python & `pip`:** `python --version` / `python3 --version` (require 3.10+) and `pip` availability.
 3. **Git State:** `git remote get-url origin` (public vs private visibility, personal vs org GitHub account), and whether `main` is unborn (`git rev-parse --verify HEAD`).
 4. **GitHub CLI (`gh`):** `gh auth status` (authenticated account, repo/project scopes).
-5. **Installed Peer CLIs & Keys:** Check `claude --version`, `codex --version`, and whether `GEMINI_API_KEY` is already set in the environment (never print or log secret values).
+5. **Installed Peer CLIs & Keys:** Check `claude --version`, `codex --version`, and whether `JEV_API_KEY` is already set in the environment (never print or log secret values).
 6. **Existing Fractalpus State:** Check for `.ops/fractalpus.json`, `.ops/fractalpus.lock.json`, and `fractalpus --version`.
 
 ---

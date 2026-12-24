@@ -310,11 +310,12 @@ def test_ci_workflow_slim_job_gating_and_caching() -> None:
     content = wf_path.read_text(encoding="utf-8")
     jobs = _parse_job_blocks(content)
 
-    # 1. Exact fast-gate job name preserved and uses pytest-xdist for multi-target/full runs
+    # 1. Exact fast-gate job name preserved and fast-gate-tests uses pytest-xdist for sharded runs
     assert "fast-gate" in jobs
     assert "name: Fast gate (ubuntu-latest / Python 3.12)" in jobs["fast-gate"]
-    assert "pytest-xdist" in jobs["fast-gate"]
-    assert "pytest -n auto --dist worksteal -q" in jobs["fast-gate"]
+    assert "fast-gate-tests" in jobs
+    assert "pytest-xdist" in jobs["fast-gate-tests"]
+    assert '"pytest", "-n", "auto", "--dist", "worksteal", "-q"' in jobs["fast-gate-tests"]
 
     # 2. PR windows-fast-gate job removed (Windows coverage lives in full-matrix on tags/dispatch)
     assert "windows-fast-gate" not in jobs
@@ -340,7 +341,7 @@ def test_ci_workflow_slim_job_gating_and_caching() -> None:
     # 5. No redundant pip self-upgrade
     assert "pip install --upgrade pip" not in content
 
-    # 6. pip cache configured in each test job block
-    for job_id in ("fast-gate", "full-matrix"):
+    # 6. pip cache configured in each test/static job block
+    for job_id in ("fast-gate-static", "fast-gate-tests", "full-matrix"):
         assert "cache: pip" in jobs[job_id], f"Missing cache: pip in {job_id}"
 

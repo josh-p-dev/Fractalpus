@@ -29,5 +29,5 @@ def _extract_job_block(yaml_text: str, job_name: str) -> str:
 
 def test_fast_gate_runs_release_parity_dry_run() -> None:
     text = CI_WORKFLOW.read_text(encoding="utf-8")
-    fast_gate = _extract_job_block(text, "fast-gate")
-    assert "python -B scripts/check_release_parity.py --dry-run" in fast_gate
+    fast_gate_static = _extract_job_block(text, "fast-gate-static")
+    assert "python -B scripts/check_release_parity.py --dry-run" in fast_gate_static

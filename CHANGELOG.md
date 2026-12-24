@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.15.0] - 2026-12-24
+
+Major reliability, capability-discovery, and cross-harness parity release spanning Waves 1–6: terminal-state wake semantics, 8-state capability discovery, SmartScripts, shift succession with zero-deadlock RED allowlists, GitHub Project v2 lifecycle sync, Claude Code + ChatGPT Codex cross-family peer review, DRY bidirectional onboarding, 4-shard CI speedup, and hardened guardrails.
+
+### Added
+- **8-State Capability Discovery (`fractalpus capabilities`):** Added structured 8-state capability discovery, SmartScripts, and Jev System-1 value gating for fast, deterministic capability routing.
+- **GitHub Personal-Account & Project v2 Lifecycle Sync (`gh_board`):** Added `gh_board` support for personal-account repositories and GitHub Projects v2 lifecycle synchronization.
+- **Cross-Family Peer Reviewer Parity (`peer_reviewer`):** Added Claude Code + ChatGPT Codex cross-family peer reviewer parity in `peer_reviewer` for independent adversarial review.
+- **DRY Bidirectional Agent-Native Onboarding (`AGENT-ONBOARDING-INTERVIEW.md`):** Added `AGENT-ONBOARDING-INTERVIEW.md` and Session Zero handoff for streamlined, bidirectional agent-native onboarding.
+- **Dual-Mode Clean-Room Acceptance (`clean_room_acceptance.py`):** Added dual-mode clean-room acceptance verification alongside a 4-shard CI `Fast gate` speedup.
+
+### Changed
+- **Terminal-State Wake Semantics & Durable Inbox:** Upgraded wake semantics for terminal states, added a full durable inbox (eliminating 240-char truncation loss), and enabled automatic `watch` recovery.
+- **Shift Succession & `pcp_card` Custody:** Improved shift succession with a zero-deadlock RED allowlist and explicit `pcp_card` custody handoffs.
+- **Hardened Guardrails & Fast Paths:** Added a hard no-blind-timer `schedule()` hook, fail-fast `watch` behavior, and a `1-3` file `launch-sniper` fast path.
+- **Version Bump:** Bumped package and plugin version from `2.14.0` to `2.15.0`.
+
 ## [2.14.0] - 2026-12-22
 
 Recommended defaults & builder-ready release shipping tiered model defaults, unlimited default fan-out caps, per-tier `shift_budgets.by_level` overrides, overhauled README/agent docs inviting builders & contributors, plus CI anti-theater enforcement, worktree-reaper safety, judge mutation testing, CUL anti-theater fixes, and Race #1/#2 router calibration.

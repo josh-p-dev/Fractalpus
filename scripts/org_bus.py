@@ -3919,6 +3919,9 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
                 "error": str(exc),
             }
 
+    if norm_bus_lvl == "l2" and 1 <= len(raw_owned_globs) <= 3 and all("*" not in g for g in raw_owned_globs):
+        rec["warning"] = "SNIPER_FAST_PATH_RECOMMENDED"
+
     print(json.dumps(rec), flush=True)
     return 0
 
@@ -4843,6 +4846,74 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 print(f"[stigmergic-bridge] warn: on_watch_tick failed ({exc})", file=sys.stderr, flush=True)
     if str(getattr(args, "parent_cid", "") or "").strip() and not str(getattr(args, "manifest", "") or "").strip():
         return _watch_parent_cid(args)
+
+    # Resolve paths.shifts_dir from .ops/fractalpus.json when --shifts-dir isn't explicitly passed
+    # (or when explicit --slots has 0 matching cards in the current shifts_dir).
+    explicit_sdir = str(getattr(args, "shifts_dir", "") or "").strip()
+    slots_arg = str(getattr(args, "slots", "") or "").strip()
+    requested_slots = {s.strip() for s in slots_arg.split(",") if s.strip()} if slots_arg else set()
+
+    def _resolve_cfg_shifts_dir() -> pathlib.Path | None:
+        base_root = pathlib.Path(repo_root_arg).resolve() if repo_root_arg else pathlib.Path.cwd().resolve()
+        cfg_path = (
+            (pathlib.Path(ops_dir_arg).resolve() / "fractalpus.json")
+            if ops_dir_arg
+            else (base_root / ".ops" / "fractalpus.json")
+        )
+        if not cfg_path.is_file():
+            return None
+        try:
+            cfg_data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+        except Exception:
+            return None
+        raw_cfg_sdir = str((cfg_data.get("paths") or {}).get("shifts_dir") or "").strip()
+        if not raw_cfg_sdir:
+            return None
+        p = pathlib.Path(raw_cfg_sdir)
+        if not p.is_absolute():
+            p = (cfg_path.parent.parent / p).resolve()
+        return p.resolve()
+
+    def _count_matching_slots(sdir: pathlib.Path | None, slots: set[str]) -> int:
+        if sdir is None or not sdir.is_dir() or not slots:
+            return 0
+        count = 0
+        for cp in list(sdir.glob("*.json")) + list(sdir.glob("*/pcp_card.json")):
+            try:
+                card = json.loads(cp.read_text(encoding="utf-8-sig"))
+            except Exception:
+                continue
+            if isinstance(card, dict) and str(card.get("slot") or "").strip() in slots:
+                count += 1
+        return count
+
+    cfg_sdir = _resolve_cfg_shifts_dir()
+    if not explicit_sdir and cfg_sdir is not None:
+        args.shifts_dir = str(cfg_sdir)
+        explicit_sdir = str(cfg_sdir)
+    elif explicit_sdir and requested_slots:
+        cur_sdir = pathlib.Path(explicit_sdir).resolve()
+        if _count_matching_slots(cur_sdir, requested_slots) == 0 and cfg_sdir is not None:
+            if _count_matching_slots(cfg_sdir, requested_slots) > 0:
+                args.shifts_dir = str(cfg_sdir)
+                explicit_sdir = str(cfg_sdir)
+
+    if requested_slots:
+        check_sdir = pathlib.Path(explicit_sdir).resolve() if explicit_sdir else cfg_sdir
+        if _count_matching_slots(check_sdir, requested_slots) == 0:
+            print(
+                json.dumps(
+                    {
+                        "event": "ERROR",
+                        "reason": "no_matching_slots_in_shifts_dir",
+                        "slots": sorted(requested_slots),
+                        "shifts_dir": str(check_sdir) if check_sdir is not None else "",
+                    }
+                ),
+                flush=True,
+            )
+            return 1
+
     return org_bus_supervisor.cmd_watch(
         args,
         get_conv_state_fn=get_conv_state,

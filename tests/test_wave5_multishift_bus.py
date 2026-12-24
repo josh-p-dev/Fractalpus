@@ -518,7 +518,7 @@ class TestHooksPortfolioPulseAndImpulseGate(unittest.TestCase):
             self.assertEqual(proc_l2.returncode, 0, proc_l2.stderr)
             msg_l2 = data_l2["injectSteps"][0]["systemMessage"]["systemMessage"]
             self.assertIn("[FRACTAL-TOPOLOGY GUARD]", msg_l2)
-            self.assertIn("L2->L3", msg_l2)
+            self.assertIn("launch-one --level L3", msg_l2)
             self.assertIn("[PORTFOLIO PULSE WARNING]", msg_l2)
             proc_l2_next, data_l2_next = _run_hook(
                 _TOPOLOGY_HOOK_PY,

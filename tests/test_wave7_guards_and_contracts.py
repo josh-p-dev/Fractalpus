@@ -45,7 +45,7 @@ import pcp_engine  # noqa: E402
 import pcp_recovery_hook as hook  # noqa: E402
 
 SHA = "a" * 64
-PULSE_L2 = "[FRACTAL-TOPOLOGY GUARD] L2 | GREEN | delegate via fractalpus bus launch-one --level L3 (L2->L3 Mode A/B)"
+PULSE_L2 = "[FRACTAL-TOPOLOGY GUARD] L2 | GREEN | >=4 files: launch-one --level L3 | 1-3 files: launch-sniper --sniper-file <f>"
 
 
 @pytest.fixture(autouse=True)
@@ -453,7 +453,7 @@ class TestPreInvocationPulse:
         )
         m = _msg(res)
         assert "\n" not in m and "\r" not in m
-        assert m.startswith(f"[FRACTAL-TOPOLOGY GUARD] {level} | GREEN | delegate via fractalpus bus launch-one --level ")
+        assert m.startswith(f"[FRACTAL-TOPOLOGY GUARD] {level} | GREEN | ")
         assert res["terminationBehavior"] == ""
         if level == "L2":
             assert m == PULSE_L2
@@ -525,7 +525,7 @@ class TestPreInvocationPulse:
             {"cwd": str(repo), "level": "L1", "invocationNum": 0},
             cwd=repo,
         )
-        assert _msg(res) == "[FRACTAL-TOPOLOGY GUARD] L1 | GREEN | delegate via fractalpus bus launch-one --level L2"
+        assert _msg(res) == "[FRACTAL-TOPOLOGY GUARD] L1 | GREEN | >=4 files: launch-one --level L2 | 1-3 files: launch-sniper --sniper-file <f>"
 
 
 # =========================================================================== 4. session_start

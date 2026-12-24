@@ -232,7 +232,7 @@ def test_wire_guard_blocks_typo_uuid_with_exact_hint(
         ),
         encoding="utf-8",
     )
-    monkeypatch.setattr(wire_guard, "DEFAULT_SHIFTS_DIR", shifts_dir)
+    monkeypatch.setenv("FRACTALPUS_SHIFTS_DIR", str(shifts_dir))
 
     # Close typo match (prefix / edit distance)
     typo_payload = {
@@ -280,7 +280,7 @@ def test_wire_guard_fail_open_cases(
 ) -> None:
     # 1. Missing shifts dir -> fail open
     missing_dir = tmp_path / "no_such_shifts"
-    monkeypatch.setattr(wire_guard, "DEFAULT_SHIFTS_DIR", missing_dir)
+    monkeypatch.setenv("FRACTALPUS_SHIFTS_DIR", str(missing_dir))
     payload = {
         "hook_event_name": "PreToolUse",
         "tool_name": "send_message",
@@ -296,7 +296,7 @@ def test_wire_guard_fail_open_cases(
     # 2. Empty shifts dir -> fail open
     empty_dir = tmp_path / "empty_shifts"
     empty_dir.mkdir()
-    monkeypatch.setattr(wire_guard, "DEFAULT_SHIFTS_DIR", empty_dir)
+    monkeypatch.setenv("FRACTALPUS_SHIFTS_DIR", str(empty_dir))
     res_empty = wire_guard.evaluate_hook_payload(payload, mode="audit", audit_path=tmp_path / "audit.jsonl")
     assert res_empty["decision"] == "allow"
     assert res_empty["exit_code"] == 0
@@ -309,7 +309,7 @@ def test_wire_guard_fail_open_cases(
         json.dumps({"slot": "L1-Alpha", "conversation_id": real_parent}),
         encoding="utf-8",
     )
-    monkeypatch.setattr(wire_guard, "DEFAULT_SHIFTS_DIR", shifts_dir)
+    monkeypatch.setenv("FRACTALPUS_SHIFTS_DIR", str(shifts_dir))
     monkeypatch.setenv("FRACTALPUS_WIRE_ENFORCE", "0")
     res_off = wire_guard.evaluate_hook_payload(payload, mode=None, audit_path=tmp_path / "audit.jsonl")
     assert res_off["decision"] == "allow"

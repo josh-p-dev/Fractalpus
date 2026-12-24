@@ -2884,6 +2884,65 @@ def _count_active_shifts(
     return len(active_ids)
 
 
+def _has_child_shift_card(
+    ws_root: Path | None,
+    parent_cid: str,
+    *,
+    cfg: dict[str, Any] | None = None,
+    shifts_dir: Path | None = None,
+) -> bool:
+    """Return True if any active, retired, or archived child shift card matches `parent_cid`."""
+    target_parent = str(parent_cid or "").strip()
+    if not target_parent:
+        return False
+
+    eff_shifts_dir: Path | None = None
+    if shifts_dir is not None:
+        eff_shifts_dir = Path(shifts_dir)
+    elif ws_root is not None:
+        paths_cfg: dict[str, Any] = {}
+        resolver = getattr(config_loader, "resolve_paths", None)
+        if callable(resolver):
+            try:
+                resolved = resolver(cwd=str(ws_root), cfg=cfg)
+                if isinstance(resolved, dict):
+                    paths_cfg = resolved
+            except Exception:
+                paths_cfg = {}
+        raw_sd = paths_cfg.get("shifts_dir")
+        if isinstance(raw_sd, str) and raw_sd.strip():
+            eff_shifts_dir = _resolve_target_path(str(raw_sd), ws_root)
+
+    if eff_shifts_dir is None or not eff_shifts_dir.is_dir():
+        return False
+
+    candidate_dirs = [eff_shifts_dir]
+    archive_dir = eff_shifts_dir / "archive"
+    if archive_dir.is_dir():
+        candidate_dirs.append(archive_dir)
+
+    scanned = 0
+    for sdir in candidate_dirs:
+        try:
+            card_paths = sorted(sdir.glob("*.json"))
+        except OSError:
+            continue
+        for card_path in card_paths:
+            if scanned >= _PULSE_MAX_SCAN_ENTRIES:
+                return False
+            scanned += 1
+            if not card_path.is_file():
+                continue
+            card = _read_json_dict_quiet(card_path)
+            if card is None:
+                continue
+            for p_key in ("parent_conversation_id", "parentConversationId", "parent_cid", "parentId"):
+                p_val = str(card.get(p_key) or "").strip()
+                if p_val and p_val == target_parent:
+                    return True
+    return False
+
+
 def _extract_commit_subject(raw_line: str) -> str:
     line = str(raw_line or "").strip()
     if "\x1f" in line:
@@ -3834,6 +3893,10 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                             st["unbranched_cmd_steps"] = steps
                             changed = True
                             if steps >= 8:
+                                caller_cid = _extract_caller_id(payload)
+                                if caller_cid and _has_child_shift_card(ws_root, caller_cid):
+                                    st["child_launches"] = 1
+                                    return True, (None, warn_msg)
                                 child_lvl = "L2" if level == "L1" else "L3"
                                 if level == "L2":
                                     deny_msg = (

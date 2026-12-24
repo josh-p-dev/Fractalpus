@@ -1,65 +1,34 @@
 #!/usr/bin/env python3
-"""Ingest live race artifacts into dispatch_topology_router's calibration ledger.
+"""Ingest live race artifacts into fractalpus.topology_router's calibration ledger.
 
 Pure-stdlib CLI that reads per-topology `trace.json` files from a `--race-dir`
 (e.g. `live_race_1413/{flat_dag_successor,fractalpus_4tier,heterarchy}/trace.json`),
 validates dispatch-time features with zero-leakage enforcement via
-`scripts/dispatch_topology_router.py`, and appends (or replaces with
-`--allow-overwrite`) a single race outcome record in a JSONL ledger.
+`fractalpus.topology_router`, and appends (or replaces with `--allow-overwrite`)
+a single race outcome record in a JSONL ledger using atomic locked writes.
 """
 
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import sys
 from pathlib import Path
 from typing import Any
 
-try:
-    from scripts._sibling_loader import load_sibling_module as _load_sibling_module
-except ImportError:
-    try:
-        from _sibling_loader import load_sibling_module as _load_sibling_module  # type: ignore[no-redef]
-    except ImportError:
-        _sl_path = Path(__file__).resolve().parent / "_sibling_loader.py"
-        _sl_spec = importlib.util.spec_from_file_location("scripts._sibling_loader", _sl_path)
-        if _sl_spec is None or _sl_spec.loader is None:
-            raise ImportError(f"Unable to load _sibling_loader from {_sl_path}")
-        _sl_mod = importlib.util.module_from_spec(_sl_spec)
-        sys.modules.setdefault("scripts._sibling_loader", _sl_mod)
-        _sl_spec.loader.exec_module(_sl_mod)
-        _load_sibling_module = _sl_mod.load_sibling_module
-
-try:
-    from fractalpus import storage_io
-except ImportError:
-    storage_io = _load_sibling_module(  # type: ignore[assignment]
-        "storage_io",
-        base_dir=Path(__file__).resolve().parents[1] / "fractalpus",
-        cache_name="fractalpus.storage_io",
-    )
-
-# Ensure sibling scripts/ module can be imported whether run as
-# `python scripts/race_to_router_ingest.py` or imported under pytest.
-try:
-    from scripts import dispatch_topology_router as dtr
-except ImportError:
-    dtr = _load_sibling_module(  # type: ignore[assignment]
-        "dispatch_topology_router",
-        base_dir=Path(__file__).resolve().parent,
-        cache_name="scripts.dispatch_topology_router",
-    )
-
-TOPOLOGIES = dtr.TOPOLOGIES
-ALLOWED_FEATURE_FIELDS = dtr.ALLOWED_FEATURE_FIELDS
-FORBIDDEN_LEAKAGE_FIELDS = dtr.FORBIDDEN_LEAKAGE_FIELDS
-LeakageError = dtr.LeakageError
-_validate_features = dtr._validate_features
-load_ledger = dtr.load_ledger
-record_outcome = dtr.record_outcome
-evaluate_ledger = dtr.evaluate_ledger
+from fractalpus import storage_io
+from fractalpus.topology_router import (
+    ALLOWED_FEATURE_FIELDS,
+    FORBIDDEN_LEAKAGE_FIELDS,
+    TOPOLOGIES,
+    LeakageError,
+    _extract_outcome_map,
+    _oracle_winner,
+    _validate_features,
+    evaluate_ledger,
+    load_ledger,
+    record_outcome,
+)
 
 DEFAULT_FEATURES: dict[str, Any] = {
     "files": 1,
@@ -87,7 +56,7 @@ def _validate_evidence_mode(payload: dict[str, Any], path: Path) -> None:
     if "evidence_mode" not in payload:
         return
     mode = payload["evidence_mode"]
-    if mode != "live":
+    if not isinstance(mode, str) or mode != "live":
         raise IngestError(
             f"non-live evidence_mode {mode!r} in {path}: only 'live' evidence may be ingested"
         )
@@ -211,10 +180,10 @@ def _build_entry(
     outcomes: dict[str, dict[str, Any]],
     notes: str = "",
 ) -> dict[str, Any]:
-    """Build a normalized ledger entry matching dispatch_topology_router.record_outcome."""
+    """Build a normalized ledger entry matching fractalpus.topology_router.record_outcome."""
     clean_features = _validate_features(features, context="ingest.features")
-    outcome_map = dtr._extract_outcome_map(outcomes)
-    winner, winner_elapsed = dtr._oracle_winner(outcome_map)
+    outcome_map = _extract_outcome_map(outcomes)
+    winner, winner_elapsed = _oracle_winner(outcome_map)
 
     ranked = sorted(
         outcome_map.items(),
@@ -240,8 +209,28 @@ def _build_entry(
     return entry
 
 
+def _read_ledger_unlocked(ledger_path: Path) -> list[dict[str, Any]]:
+    """Read JSONL ledger records assuming caller already holds file_lock."""
+    if not ledger_path.exists():
+        return []
+    records: list[dict[str, Any]] = []
+    with ledger_path.open("r", encoding="utf-8") as fh:
+        for lineno, raw in enumerate(fh, start=1):
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Invalid JSON in ledger {ledger_path}:{lineno}: {exc}") from exc
+            if not isinstance(rec, dict):
+                raise ValueError(f"Ledger record at {ledger_path}:{lineno} must be a JSON object")
+            records.append(rec)
+    return records
+
+
 def _rewrite_ledger_replacing(ledger_path: Path, task_id: str, entry: dict[str, Any]) -> None:
-    """Rewrite JSONL ledger replacing any existing record with matching `task_id`."""
+    """Rewrite JSONL ledger atomically replacing any existing record with matching `task_id`."""
     existing = load_ledger(ledger_path)
     kept = [rec for rec in existing if str(rec.get("task_id", "")) != task_id]
     kept.append(entry)
@@ -259,7 +248,7 @@ def ingest_race(
     allow_overwrite: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Ingest a race artifact directory into a dispatch_topology_router JSONL ledger."""
+    """Ingest a race artifact directory into a fractalpus.topology_router JSONL ledger."""
     resolved_task_id = task_id or race_dir.name
     outcomes, _meta = load_race_outcomes(race_dir)
     features = load_dispatch_features(race_dir, features_arg=features_arg)
@@ -272,37 +261,38 @@ def ingest_race(
             notes=notes,
         )
 
+    entry = _build_entry(
+        task_id=resolved_task_id,
+        features=features,
+        outcomes=outcomes,
+        notes=notes,
+    )
+
     if allow_overwrite:
-        entry = _build_entry(
-            task_id=resolved_task_id,
-            features=features,
-            outcomes=outcomes,
-            notes=notes,
-        )
         _rewrite_ledger_replacing(ledger_path, resolved_task_id, entry)
         return entry
 
     with storage_io.file_lock(ledger_path):
-        existing = load_ledger(ledger_path)
+        existing = _read_ledger_unlocked(ledger_path)
         has_duplicate = any(str(rec.get("task_id", "")) == resolved_task_id for rec in existing)
         if has_duplicate:
             raise IngestError(
                 f"duplicate task_id {resolved_task_id!r} already exists in {ledger_path}; "
                 "pass --allow-overwrite to replace it"
             )
-        return record_outcome(
-            ledger_path,
-            task_id=resolved_task_id,
-            features=features,
-            outcomes=outcomes,
-            notes=notes,
+        existing.append(entry)
+        content = "".join(
+            json.dumps(rec, sort_keys=True, ensure_ascii=False) + "\n"
+            for rec in existing
         )
+        storage_io.atomic_write_text(ledger_path, content, encoding="utf-8")
+        return entry
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="race_to_router_ingest",
-        description="Ingest live race artifacts into dispatch_topology_router's JSONL ledger.",
+        description="Ingest live race artifacts into fractalpus.topology_router's JSONL ledger.",
     )
     parser.add_argument(
         "--race-dir",
@@ -314,7 +304,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--ledger",
         type=Path,
         required=True,
-        help="Path to dispatch_topology_router JSONL calibration ledger.",
+        help="Path to fractalpus.topology_router JSONL calibration ledger.",
     )
     parser.add_argument(
         "--race-id",

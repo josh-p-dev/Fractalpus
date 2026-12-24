@@ -1109,7 +1109,11 @@ def normalize_owned_glob(pattern: str) -> str:
         raise ValueError("owned_glob pattern cannot be empty.")
     posix = raw.replace("\\", "/")
     if posix.startswith("/") or re.match(r"^[a-zA-Z]:(/|$)", posix):
-        raise ValueError(f"owned_glob {pattern!r} must be relative (absolute paths are not allowed).")
+        raise ValueError(
+            f"owned_glob {pattern!r} must be a repo-relative glob "
+            "(e.g. 'scripts/org_bus.py' or 'waves/...'), not an absolute path. "
+            "Use output_dir for external artifact paths."
+        )
     parts: list[str] = []
     for seg in posix.split("/"):
         if not seg or seg == ".":
@@ -1240,6 +1244,14 @@ def globs_may_overlap(pat_a: str, pat_b: str) -> bool:
     return False
 
 
+def _is_read_only_entry(entry: dict[str, Any]) -> bool:
+    """Return True when an epic or sub-issue is explicitly marked read-only."""
+    return (
+        entry.get("read_only") is True
+        or str(entry.get("mode") or "").strip().lower() == "read_only"
+    )
+
+
 def _collect_epic_owned_globs(epic: dict[str, Any]) -> list[str]:
     globs: list[str] = []
     seen: set[str] = set()
@@ -1257,7 +1269,7 @@ def _collect_epic_owned_globs(epic: dict[str, Any]) -> list[str]:
 
     _add(epic.get("owned_globs"))
     for sub in epic.get("sub_issues") or []:
-        if isinstance(sub, dict):
+        if isinstance(sub, dict) and not _is_read_only_entry(sub):
             _add(sub.get("owned_globs"))
     return globs
 
@@ -1266,7 +1278,7 @@ def find_epic_glob_overlaps(plan: dict[str, Any]) -> list[dict[str, Any]]:
     """Detect overlapping owned_globs across sibling epics (including their sub_issues)."""
     epics_info: list[tuple[str, str, list[str]]] = []
     for ep in plan.get("epics") or []:
-        if not isinstance(ep, dict):
+        if not isinstance(ep, dict) or _is_read_only_entry(ep):
             continue
         key = str(ep.get("key") or "").strip() or "<unnamed>"
         title = str(ep.get("title") or "").strip()

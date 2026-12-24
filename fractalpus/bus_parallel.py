@@ -34,66 +34,93 @@ def parallel_map_rpc(
     fn: Callable[[T], R],
     max_workers: int = 8,
     timeout_s: float = 30.0,
+    *,
+    retries: int = 0,
+    retry_backoff_s: float = 0.5,
 ) -> list[RpcResult[R]]:
     """Execute ``fn(item)`` concurrently while preserving input order.
 
     Never drops partial results: per-item exceptions and timeouts are captured
     into ``RpcResult`` entries at their original index.
+
+    When ``retries > 0``, items that fail with a timeout (``timed_out=True``
+    or ``TimeoutError``) are retried up to ``retries`` times, sleeping
+    ``retry_backoff_s * attempt`` (1-indexed) seconds before each retry round.
+    Non-timeout exceptions are never retried.
     """
     item_list = list(items)
     if not item_list:
         return []
 
-    workers = max(1, min(max_workers, len(item_list)))
+    max_retries = max(0, retries)
     results: list[RpcResult[R] | None] = [None] * len(item_list)
-    start_all = time.perf_counter()
+    pending_indices = list(range(len(item_list)))
 
     def _run_one(item: T) -> tuple[R, float]:
         t0 = time.perf_counter()
         val = fn(item)
         return val, time.perf_counter() - t0
 
-    executor = ThreadPoolExecutor(max_workers=workers)
-    try:
-        future_to_idx = {
-            executor.submit(_run_one, item): (idx, item)
-            for idx, item in enumerate(item_list)
-        }
-        done, not_done = wait(future_to_idx.keys(), timeout=timeout_s)
+    for attempt in range(max_retries + 1):
+        if attempt > 0:
+            delay_s = retry_backoff_s * attempt
+            if delay_s > 0:
+                time.sleep(delay_s)
 
-        for fut in done:
-            idx, item = future_to_idx[fut]
-            try:
-                val, elapsed = fut.result()
-                results[idx] = RpcResult(
-                    index=idx,
-                    item=item,
-                    ok=True,
-                    value=val,
-                    elapsed_s=elapsed,
-                )
-            except Exception as exc:  # noqa: BLE001
+        workers = max(1, min(max_workers, len(pending_indices)))
+        start_round = time.perf_counter()
+        next_pending: list[int] = []
+
+        executor = ThreadPoolExecutor(max_workers=workers)
+        try:
+            future_to_idx = {
+                executor.submit(_run_one, item_list[idx]): (idx, item_list[idx])
+                for idx in pending_indices
+            }
+            done, not_done = wait(future_to_idx.keys(), timeout=timeout_s)
+
+            for fut in done:
+                idx, item = future_to_idx[fut]
+                try:
+                    val, elapsed = fut.result()
+                    results[idx] = RpcResult(
+                        index=idx,
+                        item=item,
+                        ok=True,
+                        value=val,
+                        elapsed_s=elapsed,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    is_timeout = isinstance(exc, TimeoutError)
+                    results[idx] = RpcResult(
+                        index=idx,
+                        item=item,
+                        ok=False,
+                        error=f"{type(exc).__name__}: {exc}",
+                        timed_out=is_timeout,
+                        elapsed_s=time.perf_counter() - start_round,
+                    )
+                    if is_timeout:
+                        next_pending.append(idx)
+
+            for fut in not_done:
+                idx, item = future_to_idx[fut]
+                fut.cancel()
                 results[idx] = RpcResult(
                     index=idx,
                     item=item,
                     ok=False,
-                    error=f"{type(exc).__name__}: {exc}",
-                    elapsed_s=time.perf_counter() - start_all,
+                    error=f"TimeoutError: exceeded {timeout_s}s",
+                    timed_out=True,
+                    elapsed_s=time.perf_counter() - start_round,
                 )
+                next_pending.append(idx)
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
 
-        for fut in not_done:
-            idx, item = future_to_idx[fut]
-            fut.cancel()
-            results[idx] = RpcResult(
-                index=idx,
-                item=item,
-                ok=False,
-                error=f"TimeoutError: exceeded {timeout_s}s",
-                timed_out=True,
-                elapsed_s=time.perf_counter() - start_all,
-            )
-    finally:
-        executor.shutdown(wait=False, cancel_futures=True)
+        if not next_pending or attempt >= max_retries:
+            break
+        pending_indices = sorted(next_pending)
 
     return [r for r in results if r is not None]
 
@@ -104,9 +131,32 @@ def parallel_retire_tree(
     *,
     max_workers: int = 8,
     timeout_s: float = 30.0,
+    retries: int = 1,
+    retry_backoff_s: float = 0.5,
 ) -> list[RpcResult[R]]:
-    """Concurrently retire a tree of conversation IDs, preserving order."""
-    return parallel_map_rpc(cids, retire_fn, max_workers=max_workers, timeout_s=timeout_s)
+    """Concurrently retire a tree of conversation IDs, preserving order.
+
+    Defaults to 1 automatic backoff retry on timeout for deep subtrees.
+    """
+    return parallel_map_rpc(
+        cids,
+        retire_fn,
+        max_workers=max_workers,
+        timeout_s=timeout_s,
+        retries=retries,
+        retry_backoff_s=retry_backoff_s,
+    )
+
+
+def parallel_fetch_status(
+    items: Iterable[T],
+    fetch_fn: Callable[[T], R],
+    *,
+    max_workers: int = 16,
+    timeout_s: float = 10.0,
+) -> list[RpcResult[R]]:
+    """Concurrently fetch status records, tuned for ``bus status --tree``."""
+    return parallel_map_rpc(items, fetch_fn, max_workers=max_workers, timeout_s=timeout_s)
 
 
 def parallel_launch_slots(

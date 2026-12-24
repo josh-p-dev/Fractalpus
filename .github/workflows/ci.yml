@@ -93,7 +93,7 @@ jobs:
       - name: Run ci-local incremental & elegance preflight (advisory)
         continue-on-error: true
         timeout-minutes: 3
-        run: if git rev-parse --verify --quiet origin/main >/dev/null; then fractalpus ci-local --changed --elegance --baseline origin/main --run-tests --github-summary --json --output-json "${RUNNER_TEMP:-/tmp}/ci-local-receipt.json"; else fractalpus ci-local --changed --elegance --run-tests --github-summary --json --output-json "${RUNNER_TEMP:-/tmp}/ci-local-receipt.json"; fi
+        run: if git rev-parse --verify --quiet origin/main >/dev/null; then fractalpus ci-local --changed --elegance --baseline origin/main --github-summary --json --output-json "${RUNNER_TEMP:-/tmp}/ci-local-receipt.json"; else fractalpus ci-local --changed --elegance --github-summary --json --output-json "${RUNNER_TEMP:-/tmp}/ci-local-receipt.json"; fi
 
       - name: Upload ci-local receipt artifact (advisory)
         if: always()
@@ -173,7 +173,7 @@ jobs:
           if [ "$#" -eq 1 ] && [ -f "$1" ]; then
             pytest -q "$1"
           else
-            pytest -n auto --dist loadfile -q "$@"
+            pytest -n auto --dist worksteal -q "$@"
           fi
 
   full-matrix:

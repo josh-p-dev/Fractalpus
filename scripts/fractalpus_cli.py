@@ -7687,7 +7687,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     # init
-    p_init = sub.add_parser("init", aliases=["init-org"], help="Adapt a repository with .ops/, AGENTS.md, and optional .codex/ hooks.")
+    p_init = sub.add_parser("init", help="Adapt a repository with .ops/, AGENTS.md, and optional .codex/ hooks.")
     p_init.add_argument(
         "repo_dir",
         nargs="?",
@@ -8557,6 +8557,8 @@ def cmd_discover(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "init-org":
+        raw_argv[0] = "init"
     if raw_argv and raw_argv[0] in _PASSTHROUGH_DISPATCH:
         return _PASSTHROUGH_DISPATCH[raw_argv[0]](raw_argv[1:])
     if len(raw_argv) >= 2 and raw_argv[0] == "cul" and raw_argv[1] == "cockpit-qa":

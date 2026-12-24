@@ -3254,6 +3254,7 @@ def _deny_with_lease_escalation(
 
 _BUS_CHILD_WAIT_SCHEDULE_RE = re.compile(
     r"(?:done\.json\b|bus\s+child|child\s+shift|org_bus|fractalpus\s+bus|launch-one|launch-sniper|"
+    r"\b(?:fallback|merge|watch|bus|slot)\b|\bl[123]_[a-z0-9_]*|"
     r"(?:wait(?:ing)?|poll(?:ing)?|check(?:ing)?)\s+(?:for\s+)?(?:l[123]\b|child\b|children\b|shifts?\b|sniper\b|deliverable\.md))",
     re.IGNORECASE,
 )
@@ -3273,11 +3274,18 @@ def _is_bus_child_wait_schedule(
     """Return True if `schedule` with DurationSeconds is used to wait on a bus child/DONE.json."""
     if str(tool_name or "").strip().lower() != "schedule":
         return False
+    if args.get("CronExpression") or args.get("cron_expression"):
+        return False
     dur = args.get("DurationSeconds")
     if dur is None:
         dur = args.get("duration_seconds")
     if dur is None:
         return False
+    timer_cond = args.get("TimerCondition")
+    if timer_cond is None:
+        timer_cond = args.get("timer_condition")
+    if isinstance(timer_cond, str) and timer_cond.strip():
+        return True
     parts: list[str] = []
     for key in ("Prompt", "prompt"):
         val = args.get(key)
@@ -3310,7 +3318,7 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
     l2_mode = str(topo.get("l2_enforce_mode", "nudge")).lower()
 
     if tool_name is not None:
-        if level in ("L1", "L2") and _is_bus_child_wait_schedule(tool_name, args, payload):
+        if level in ("L0", "L1", "L2") and _is_bus_child_wait_schedule(tool_name, args, payload):
             return _deny_response(_BUS_CHILD_WAIT_SCHEDULE_BLOCK_REASON, harness)
         active_leases, lease_error = _find_active_ops_leases(ws_root)
         caller_cid = str(

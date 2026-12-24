@@ -114,3 +114,37 @@ def test_preinvocation_reminder_shows_both_paths_for_l1_and_l2(tmp_path: Path) -
         "[FRACTAL-TOPOLOGY GUARD] L2 | GREEN | >=4 files: launch-one --level L3 | "
         "1-3 files: launch-sniper --sniper-file <f>"
     )
+
+
+def test_hooks_json_registers_schedule_matcher_for_topology_guard() -> None:
+    import json
+
+    hooks_data = json.loads((_REPO_ROOT / "hooks.json").read_text(encoding="utf-8"))
+    pre_tool_use = hooks_data["fractalpus-topology-guard"]["PreToolUse"]
+    schedule_entries = [e for e in pre_tool_use if e.get("matcher") == "schedule"]
+    assert schedule_entries, "hooks.json must register matcher 'schedule' under fractalpus-topology-guard.PreToolUse"
+    commands = [
+        h.get("command", "")
+        for entry in schedule_entries
+        for h in entry.get("hooks", [])
+    ]
+    assert any("hooks/fractal_topology_guard.py" in cmd for cmd in commands), commands
+
+
+@pytest.mark.parametrize("level", ["L0", "L1", "L2"])
+def test_schedule_timer_condition_fallback_blocked(tmp_path: Path, level: str) -> None:
+    payload = {
+        "cwd": str(tmp_path),
+        "level": level,
+        "toolCall": {
+            "name": "schedule",
+            "args": {
+                "DurationSeconds": 120,
+                "TimerCondition": "any",
+                "Prompt": "Waiting reactively for l2_w2a_merge... fallback",
+            },
+        },
+    }
+    res = guard.handle_payload(payload)
+    assert res.get("decision") == "deny", res
+    assert res.get("reason") == EXPECTED_BLOCK_REASON

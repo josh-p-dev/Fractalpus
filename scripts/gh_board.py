@@ -3331,7 +3331,7 @@ def _run_self_test() -> int:
     created_calls: list[list[str]] = []
 
     def _mock_preflight(args: list[str], stdin_text: str | None = None) -> str:
-        if args[:2] == ["label", "list"]:
+        if args[:2] == ["label", "list"] or (args[:2] == ["api", "--paginate"] and args[-1].endswith("/labels")):
             return json.dumps([{"name": "type:epic"}, {"name": "status:ready"}])
         if args[:2] == ["label", "create"]:
             created_calls.append(args)
@@ -3682,6 +3682,17 @@ def _run_self_test() -> int:
             fetch_calls.append(args)
             if args[:2] == ["issue", "list"]:
                 return json.dumps([{"number": 1, "title": "Small", "state": "OPEN", "labels": [{"name": "type:epic"}], "body": ""}])
+            if args[:2] == ["api", "graphql"]:
+                return json.dumps({
+                    "data": {
+                        "repository": {
+                            "issues": {
+                                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                "nodes": [{"number": 1, "title": "Small", "state": "OPEN", "labels": {"nodes": [{"name": "type:epic"}]}, "body": "", "comments": {"nodes": []}}],
+                            }
+                        }
+                    }
+                })
             return json.dumps([])
         globals()["run_gh"] = _mock_small_board
         got_issues, got_open_prs, got_merged_prs = _fetch_audit_data("acme/demo", use_cursor_pagination=False)

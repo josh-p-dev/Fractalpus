@@ -813,8 +813,8 @@ class TestWireLexiconGuardHook:
             p2 = {"tool_name": "send_message", "tool_input": {"message": self._verbose_prose()}}
             for payload in (p1, p2):
                 res = evaluate_hook_payload(payload, mode=mode, audit_path=audit)
-                assert res["decision"] == "block"
-                assert res.get("exit_code", 2) == 2
+                assert res["decision"] == "deny"
+                assert res.get("exit_code", 0) == 0
                 assert res["retry_overhead_tokens"] > 0
                 assert "!FWP1" in json.dumps(res)
 
@@ -1230,8 +1230,8 @@ class TestAstraPass1Regressions:
         for tool in ("send_message", "fractalpus__send_message", "org_bus__send_message"):
             agent_payload = {"toolCall": {"name": tool, "args": {"message": verbose}}}
             res = evaluate_hook_payload(agent_payload, mode="strict", audit_path=audit)
-            assert res["decision"] == "block"
-            assert res.get("exit_code", 2) == 2
+            assert res["decision"] == "deny"
+            assert res.get("exit_code", 0) == 0
 
     def test_p1_10_benchmark_fidelity_and_action_equivalence(self) -> None:
         report = wpb.run_benchmark(live_llm=False)

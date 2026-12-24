@@ -1669,6 +1669,9 @@ def _build_session_injection_with_pending(
             if staleness_banner:
                 body = f"{staleness_banner}\n\n{body}"
 
+    if not body and not (ws_root / ".ops" / "bus_inbox").is_dir() and not (ws_root / ".ops" / "bus_watches.json").is_file():
+        return {}, pending_inbox_writes
+
     # F-1 / F-9: Durable bus inbox consumption (§4 complete lifecycle, lock-protected, safe_cid, deferred writes)
     safe_id = _hook_envelope.safe_cid(cid) if cid else ""
     if safe_id:

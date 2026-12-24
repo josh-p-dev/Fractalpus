@@ -508,6 +508,23 @@ def test_done_audit_local_config_false_overrides_repo_true(tmp_path: Path, monke
     assert post_tool_use._is_done_audit_enabled(done) is False
 
 
+def test_done_audit_local_non_bool_override_resets_inherited_true(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Explicit non-bool override in higher-precedence config resets inherited True to False."""
+    for idx, override_val in enumerate(("false", "0", "no", "off", None)):
+        case_dir = tmp_path / f"case_{idx}"
+        case_dir.mkdir()
+        ops_dir, done = _setup_done_audit_env(
+            case_dir, monkeypatch, {"jev": {"enabled": True, "live_hooks": {"done_audit": True}}}
+        )
+        (ops_dir / "fractalpus.local.json").write_text(
+            json.dumps({"jev": {"live_hooks": {"done_audit": override_val}}}),
+            encoding="utf-8",
+        )
+        assert post_tool_use._is_done_audit_enabled(done) is False, f"Failed for override={override_val!r}"
+
+
 def test_done_audit_timeout_does_not_delay_notify_or_cache(tmp_path: Path, monkeypatch) -> None:
     """#12: slow audit_fn does not delay notification and hook finishes within bounded time."""
     import time

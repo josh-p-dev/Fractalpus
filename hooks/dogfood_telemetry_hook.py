@@ -27,21 +27,35 @@ import sys
 import time
 from typing import Any
 
-# Path-safe repo-root insert so direct execution works without PYTHONPATH.
-_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
-if _REPO_ROOT not in sys.path:
-    sys.path.insert(0, _REPO_ROOT)
+import importlib.util
 
-from hooks._hook_envelope import (  # noqa: E402
-    append_jsonl_locked,
-    atomic_write_json,
-    find_repo_root,
-    read_json_file,
-    read_stdin_json,
-    redact_secret_text,
-    resolve_ops_dir,
-    safe_cid,
-)
+try:
+    from hooks._hook_envelope import (
+        append_jsonl_locked,
+        atomic_write_json,
+        find_repo_root,
+        read_json_file,
+        read_stdin_json,
+        redact_secret_text,
+        resolve_ops_dir,
+        safe_cid,
+    )
+except ImportError:
+    _env_path = Path(__file__).resolve().parent / "_hook_envelope.py"
+    _env_spec = importlib.util.spec_from_file_location("hooks._hook_envelope", _env_path)
+    if _env_spec is None or _env_spec.loader is None:
+        raise ImportError(f"Cannot load _hook_envelope from {_env_path}")
+    _env_mod = importlib.util.module_from_spec(_env_spec)
+    sys.modules.setdefault("hooks._hook_envelope", _env_mod)
+    _env_spec.loader.exec_module(_env_mod)
+    append_jsonl_locked = _env_mod.append_jsonl_locked
+    atomic_write_json = _env_mod.atomic_write_json
+    find_repo_root = _env_mod.find_repo_root
+    read_json_file = _env_mod.read_json_file
+    read_stdin_json = _env_mod.read_stdin_json
+    redact_secret_text = _env_mod.redact_secret_text
+    resolve_ops_dir = _env_mod.resolve_ops_dir
+    safe_cid = _env_mod.safe_cid
 
 SCHEMA_VERSION = "2.0"
 TRACE_FILENAME = "cognitive_traces.jsonl"

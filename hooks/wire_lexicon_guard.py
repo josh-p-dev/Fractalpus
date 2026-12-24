@@ -35,16 +35,27 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-_REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
+import importlib.util
 
-from hooks._hook_envelope import (
-    detect_harness,
-    format_hook_response,
-    resolve_ops_dir,
-    resolve_shifts_dir,
-)
+try:
+    from hooks._hook_envelope import (
+        detect_harness,
+        format_hook_response,
+        resolve_ops_dir,
+        resolve_shifts_dir,
+    )
+except ImportError:
+    _env_path = Path(__file__).resolve().parent / "_hook_envelope.py"
+    _env_spec = importlib.util.spec_from_file_location("hooks._hook_envelope", _env_path)
+    if _env_spec is None or _env_spec.loader is None:
+        raise ImportError(f"Cannot load _hook_envelope from {_env_path}")
+    _env_mod = importlib.util.module_from_spec(_env_spec)
+    sys.modules.setdefault("hooks._hook_envelope", _env_mod)
+    _env_spec.loader.exec_module(_env_mod)
+    detect_harness = _env_mod.detect_harness
+    format_hook_response = _env_mod.format_hook_response
+    resolve_ops_dir = _env_mod.resolve_ops_dir
+    resolve_shifts_dir = _env_mod.resolve_shifts_dir
 
 VERBOSE_PROSE_TOKEN_THRESHOLD = 24
 VERBOSE_PROSE_CHAR_THRESHOLD = 120

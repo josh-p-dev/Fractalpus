@@ -683,12 +683,8 @@ def append_jsonl_locked(path: Path, record: dict[str, Any], lock_timeout_s: floa
 
 
 def ensure_scripts_on_path(repo_root: Path | None = None) -> Path:
-    """Resolve `<repo_root>/scripts` and ensure it is on `sys.path`."""
-    scripts_dir = find_repo_root(repo_root) / "scripts"
-    scripts_str = str(scripts_dir)
-    if scripts_str not in sys.path:
-        sys.path.insert(0, scripts_str)
-    return scripts_dir
+    """Resolve and return `<repo_root>/scripts` (no `sys.path` mutation)."""
+    return find_repo_root(repo_root) / "scripts"
 
 
 def load_script_module(name: str, repo_root: Path | None = None) -> Any:

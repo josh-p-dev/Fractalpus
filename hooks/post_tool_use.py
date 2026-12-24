@@ -422,11 +422,13 @@ def _is_done_audit_enabled(done_path: Path) -> bool:
         jev_raw = data.get("jev")
         if not isinstance(jev_raw, Mapping):
             continue
-        if isinstance(jev_raw.get("enabled"), bool):
-            jev_enabled = jev_raw["enabled"]
+        if "enabled" in jev_raw:
+            jev_val = jev_raw["enabled"]
+            jev_enabled = jev_val if isinstance(jev_val, bool) else False
         lh_raw = jev_raw.get("live_hooks")
-        if isinstance(lh_raw, Mapping) and isinstance(lh_raw.get("done_audit"), bool):
-            done_audit = lh_raw["done_audit"]
+        if isinstance(lh_raw, Mapping) and "done_audit" in lh_raw:
+            da_val = lh_raw["done_audit"]
+            done_audit = da_val if isinstance(da_val, bool) else False
 
     if jev_enabled is False:
         return False

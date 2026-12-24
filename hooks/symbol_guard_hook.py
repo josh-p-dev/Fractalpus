@@ -24,8 +24,8 @@ def _get_envelope_helpers():
     global _ENVELOPE_CACHE
     if _ENVELOPE_CACHE is not None:
         return _ENVELOPE_CACHE
-    if _HOOK_REPO_ROOT not in sys.path:
-        sys.path.insert(0, _HOOK_REPO_ROOT)
+    import importlib.util
+
     try:
         from hooks._hook_envelope import (
             detect_harness,
@@ -42,7 +42,23 @@ def _get_envelope_helpers():
             redact_secret_text,
         )
     except ImportError:
-        _ENVELOPE_CACHE = (False, None, None, None, None)
+        try:
+            _env_path = os.path.join(_HOOK_DIR, "_hook_envelope.py")
+            _env_spec = importlib.util.spec_from_file_location("hooks._hook_envelope", _env_path)
+            if _env_spec is None or _env_spec.loader is None:
+                raise ImportError(_env_path)
+            _env_mod = importlib.util.module_from_spec(_env_spec)
+            sys.modules.setdefault("hooks._hook_envelope", _env_mod)
+            _env_spec.loader.exec_module(_env_mod)
+            _ENVELOPE_CACHE = (
+                True,
+                _env_mod.detect_harness,
+                _env_mod.ensure_scripts_on_path,
+                _env_mod.load_script_module,
+                _env_mod.redact_secret_text,
+            )
+        except Exception:
+            _ENVELOPE_CACHE = (False, None, None, None, None)
     return _ENVELOPE_CACHE
 
 EDIT_TOOLS: frozenset[str] = frozenset(
@@ -186,10 +202,6 @@ def _load_script_module(module_name: str, repo_root: str):
                 pass
         except Exception:
             pass
-    for scripts_dir in (target_repo_scripts, hook_repo_scripts):
-        if os.path.isdir(scripts_dir) and scripts_dir not in sys.path:
-            sys.path.insert(0, scripts_dir)
-
     if load_script_module is not None:
         try:
             mod = load_script_module(module_name, repo_root)

@@ -1443,7 +1443,12 @@ def _consume_bus_inbox(payload: dict[str, Any]) -> str:
 def _check_bus_watches(payload: dict[str, Any]) -> str:
     """Best-effort fast watch recovery check on .ops/bus_watches.json (§5)."""
     pe = _get_pcp_engine()
-    ws = pe.resolve_workspace_root(payload.get("cwd"), payload.get("workspacePaths"))
+    resolve_fn = getattr(pe, "resolve_workspace_root", None)
+    if callable(resolve_fn):
+        ws = resolve_fn(payload.get("cwd"), payload.get("workspacePaths"))
+    else:
+        cwd_val = payload.get("cwd")
+        ws = Path(str(cwd_val)).resolve() if cwd_val else None
     if ws is None:
         return ""
     watches_path = ws / ".ops" / "bus_watches.json"
@@ -1471,7 +1476,10 @@ def _check_bus_watches(payload: dict[str, Any]) -> str:
             obs_mod = _load_script_module("org_bus_supervisor")
             restore_fn = getattr(obs_mod, "restore_persisted_watches", None)
             if callable(restore_fn):
-                res = restore_fn(watches_path=watches_path, repo_root=ws)
+                try:
+                    res = restore_fn(watches_path=watches_path, repo_root=ws)
+                except TypeError:
+                    res = restore_fn(ws)
                 _ = isinstance(res, (dict, list))
             _atomic_write_json(marker_path, {"checked_at": now_ts, "mtime": current_mtime})
         except Exception:  # noqa: BLE001

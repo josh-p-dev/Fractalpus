@@ -94,24 +94,23 @@ jobs:
           python -B - <<'PY'
           import json
           import os
-          import urllib.request
+          import subprocess
 
           repo = os.environ["REPO"]
           sha = os.environ["SHA"]
-          token = os.environ["GH_TOKEN"]
-          url = f"https://api.github.com/repos/{repo}/commits/{sha}/check-runs"
-          req = urllib.request.Request(
-              url,
-              headers={
-                  "Authorization": f"Bearer {token}",
-                  "Accept": "application/vnd.github+json",
-                  "User-Agent": "fractalpus-release-gate",
-              },
-          )
           ci_passed = False
           try:
-              with urllib.request.urlopen(req, timeout=15) as resp:
-                  data = json.loads(resp.read().decode("utf-8"))
+              res = subprocess.run(
+                  ["gh", "api", f"repos/{repo}/commits/{sha}/check-runs"],
+                  capture_output=True,
+                  text=True,
+                  timeout=15,
+              )
+              if res.returncode != 0:
+                  raise RuntimeError(
+                      f"gh api exited {res.returncode}: {res.stderr.strip()}"
+                  )
+              data = json.loads(res.stdout)
               runs = data.get("check_runs", [])
               fast_gate = [r for r in runs if r.get("name", "").startswith("Fast gate")]
               if fast_gate and all(r.get("conclusion") == "success" for r in fast_gate):

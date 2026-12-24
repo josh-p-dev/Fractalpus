@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -174,20 +175,36 @@ def test_low_durability_refresh_skips_high_files(
         orig_stat = Path.stat
         orig_read_bytes = Path.read_bytes
 
+        def _norm(p: Path | str) -> str:
+            return os.path.normcase(os.path.normpath(os.path.abspath(os.fspath(p))))
+
+        high_targets = {
+            _norm(high_file),
+            _norm(high_file.resolve()),
+        }
+        in_spy = False
+
         def spy_stat(self: Path, *args: object, **kwargs: object):
-            if self.resolve() == high_file.resolve():
-                high_reads.append(self)
+            nonlocal in_spy
+            if not in_spy:
+                in_spy = True
+                try:
+                    if _norm(self) in high_targets:
+                        high_reads.append(self)
+                finally:
+                    in_spy = False
             return orig_stat(self, *args, **kwargs)  # type: ignore[arg-type]
 
         def spy_read_bytes(self: Path) -> bytes:
-            if self.resolve() == high_file.resolve():
+            if _norm(self) in high_targets:
                 high_reads.append(self)
             return orig_read_bytes(self)
 
-        monkeypatch.setattr(Path, "stat", spy_stat)
-        monkeypatch.setattr(Path, "read_bytes", spy_read_bytes)
+        with monkeypatch.context() as mp:
+            mp.setattr(Path, "stat", spy_stat)
+            mp.setattr(Path, "read_bytes", spy_read_bytes)
+            stats = graph.refresh_by_durability([low_file], repo_root=tmp_path)
 
-        stats = graph.refresh_by_durability([low_file], repo_root=tmp_path)
         assert stats["high_durability_scanned"] == 0
         assert high_reads == []
 

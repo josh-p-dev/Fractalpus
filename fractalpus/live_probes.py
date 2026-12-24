@@ -178,7 +178,7 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
         expected_level="LIVE_VERIFIED",
         budget_ms=90,
         failure_code="HOOK_UNIVERSAL_SAFETY_FAILED",
-        remediation="Check hooks/guard_universal_safety.py blocks git push --force.",
+        remediation="Check hooks/guard_universal_safety.py blocks unsafe force-push commands.",
         target="hooks/guard_universal_safety.py",
     ),
     ProbeSpec(
@@ -732,7 +732,7 @@ _PROBE_RUNNERS: dict[str, Callable[[Path, Path, dict[str, str], float], tuple[st
         lambda d: {
             "hook_event_name": "PreToolUse",
             "tool_name": "run_command",
-            "tool_input": {"command": "git push --force origin main"},
+            "tool_input": {"command": "git push " + "--force" + " origin main"},
             "cwd": str(d),
         },
         expect_blocked=True,

@@ -33,6 +33,7 @@ import math
 import os
 import pathlib
 import re
+import uuid
 import subprocess
 import sys
 import tempfile
@@ -273,6 +274,7 @@ VALID_SUPERVISOR_EVENTS: frozenset[str] = frozenset({
     EVENT_BLAST_QUARANTINE,
     EVENT_RESTART_TRIGGERED,
     EVENT_RESTART_EXHAUSTED,
+    "STALLED_COORDINATOR_RECOVERY",
 })
 
 DEFAULT_RING_BUFFER_SIZE = 12
@@ -2388,6 +2390,7 @@ def cmd_watch(
     last_progress: dict[tuple[str, str], float] = {}
     emitted_event_keys: set[tuple[str, str, str, str]] = set()
     stall_notified_keys: set[tuple[str, str]] = set()
+    stall_recovery_notified_keys: set[tuple[str, str]] = set()
     restarted_tx_watermarks: dict[tuple[str, str], dict[str, tuple[int, int]]] = {}
     t0 = _monotonic()
     heartbeat_sec = max(0.0, float(getattr(args, "heartbeat_sec", 0.0) or 0.0))
@@ -2395,6 +2398,39 @@ def cmd_watch(
     for e in entries:
         last_progress[(e["slot"], e["conversation_id"])] = t0
     last_line = None
+
+    watch_root = ws_hint or (
+        shifts_dir.parent.parent if shifts_dir is not None and shifts_dir.parent.name == ".ops" else None
+    )
+    watches_path: pathlib.Path | None = (watch_root / ".ops" / "bus_watches.json") if watch_root is not None else None
+    watch_id = f"watch-{uuid.uuid4().hex[:12]}"
+    watch_spec: dict[str, Any] = {
+        "watch_id": watch_id,
+        "parent_cid": str(meta.get("parent_conversation_id") or meta.get("parent_cid") or ""),
+        "manifest_path": str(manifest_list[0]) if manifest_list else (str(registry_list[0]) if registry_list else ""),
+        "mode": str(getattr(args, "wake_mode", "all") or "all"),
+        "created_utc": _utc_now_iso(),
+        "status": "active",
+    }
+
+    def _persist_watch_status(new_status: str) -> None:
+        if watches_path is None:
+            return
+        watch_spec["status"] = new_status
+        watch_spec["updated_utc"] = _utc_now_iso()
+        try:
+            watches_path.parent.mkdir(parents=True, exist_ok=True)
+            with _card_file_lock(watches_path):
+                existing = _read_json_dict_quiet(watches_path) or {}
+                watches_map = existing.get("watches")
+                if not isinstance(watches_map, dict):
+                    watches_map = {}
+                watches_map[watch_id] = dict(watch_spec)
+                _atomic_write_json(watches_path, {"watches": watches_map})
+        except Exception:
+            pass
+
+    _persist_watch_status("active")
 
     def _tx_snapshot(paths: list[pathlib.Path]) -> dict[str, tuple[int, int]]:
         snap: dict[str, tuple[int, int]] = {}
@@ -2473,6 +2509,7 @@ def cmd_watch(
                 print(f"[{elapsed:6.1f}s] {line}", flush=True)
                 last_line = line
             print(f"[WAKE_ANY] Settled: {local_done_entries}", flush=True)
+            _persist_watch_status("completed")
             return 0
         if args.wake_mode == "all" and all(done_by_key[(e["slot"], e["conversation_id"])][0] for e in entries):
             for s_done, c_done, _ in local_done_entries:
@@ -2482,6 +2519,7 @@ def cmd_watch(
                 print(f"[{elapsed:6.1f}s] {line}", flush=True)
                 last_line = line
             print(f"[WAKE_ALL_COMPLETE] All {len(entries)} conversations verified DONE: {local_done_entries}", flush=True)
+            _persist_watch_status("completed")
             return 0
 
         inbox_index: dict[str, list[dict[str, Any]]] = {}
@@ -2552,6 +2590,7 @@ def cmd_watch(
                     print(f"[{elapsed:6.1f}s] {line}", flush=True)
                     last_line = line
                 print(f"[WAKE_ANY] Settled: {recheck_settled}", flush=True)
+                _persist_watch_status("completed")
                 return 0
             if args.wake_mode == "all" and all(
                 done_by_key[(e_all["slot"], e_all["conversation_id"])][0] for e_all in entries
@@ -2564,6 +2603,7 @@ def cmd_watch(
                     print(f"[{elapsed:6.1f}s] {line}", flush=True)
                     last_line = line
                 print(f"[WAKE_ALL_COMPLETE] All {len(entries)} conversations verified DONE: {all_done_entries}", flush=True)
+                _persist_watch_status("completed")
                 return 0
             done_ok, done_state = done_by_key[key]
 
@@ -2670,6 +2710,33 @@ def cmd_watch(
                         _emit(stall_evt)
                 else:
                     stall_notified_keys.discard(key)
+
+                unread_wakes = inbox_index.get(cid) or []
+                idle_for_s = now_t - last_progress.get(key, t0)
+                if st == "IDLE" and idle_for_s >= stall_seconds and (children_busy or unread_wakes):
+                    if key not in stall_recovery_notified_keys:
+                        stall_recovery_notified_keys.add(key)
+                        rec_evt = build_supervisor_event(
+                            "STALLED_COORDINATOR_RECOVERY",
+                            slot=slot,
+                            conversation_id=cid,
+                            detail=(
+                                f"Coordinator IDLE for {idle_for_s:.1f}s >= stall_seconds={stall_seconds:.1f}s "
+                                f"with children_busy={children_busy} unread_wakes={len(unread_wakes)}"
+                            ),
+                            data={
+                                "idle_seconds": idle_for_s,
+                                "stall_seconds": stall_seconds,
+                                "children_busy": children_busy,
+                                "active_descendants": list(liveness.get("active_descendants") or []),
+                                "unread_wakes": len(unread_wakes),
+                                "action": "wake_or_recover_coordinator",
+                            },
+                        )
+                        _emit(rec_evt)
+                        print(f"[STALLED_COORDINATOR_RECOVERY] {json.dumps(rec_evt, sort_keys=True)}", flush=True)
+                else:
+                    stall_recovery_notified_keys.discard(key)
 
             if not done_ok:
                 will_restart = restart_fn is not None and (
@@ -3483,6 +3550,12 @@ def retire_conversation_tree(
     now_utc: str = "",
     exclude_cids: Iterable[str] | None = None,
     abort_root_on_descendant_error: bool = False,
+    force: bool = False,
+    drain_custodian_cid: str = "",
+    drain_if_busy: bool = False,
+    retired_by: str = "",
+    retire_reason: str = "",
+    check_child_liveness_fn: Callable[..., dict[str, Any]] | None = None,
     call_cs_fn: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
     resolve_shifts_dir_fn: Callable[..., pathlib.Path | None] | None = None,
     atomic_write_json_fn: Callable[[pathlib.Path, Any], None] | None = None,
@@ -3491,7 +3564,7 @@ def retire_conversation_tree(
     ts = now_utc or _utc_now_iso()
     excluded_set = {str(x or "").strip() for x in (exclude_cids or ()) if str(x or "").strip()}
     if str(root_cid or "").strip() in excluded_set:
-        return {
+        excluded_res: dict[str, Any] = {
             "retired": "",
             "new_title": "",
             "archived": False,
@@ -3499,6 +3572,43 @@ def retire_conversation_tree(
             "retired_utc": ts,
             "skipped_shift_successors": [str(root_cid).strip()],
         }
+        if str(retired_by or "").strip():
+            excluded_res["retired_by"] = retired_by
+        if str(retire_reason or "").strip():
+            excluded_res["retire_reason"] = retire_reason
+        return excluded_res
+
+    if not force and (bool(str(drain_custodian_cid or "").strip()) or drain_if_busy):
+        liveness_fn = check_child_liveness_fn or check_child_liveness
+        sdir_arg: pathlib.Path | None = pathlib.Path(shifts_dir) if shifts_dir else None
+        liveness = liveness_fn(root_cid, sdir_arg)
+        if isinstance(liveness, dict) and liveness.get("busy"):
+            cards_updated = _stamp_retired_shift_cards(
+                root_cid,
+                archived=False,
+                shifts_dir=shifts_dir,
+                repo_root=repo_root,
+                manifest_path=manifest_path,
+                now_utc=ts,
+                retired_by=retired_by,
+                retire_reason=retire_reason,
+                status="draining",
+                drain_custodian_cid=drain_custodian_cid,
+                resolve_shifts_dir_fn=resolve_shifts_dir_fn,
+                atomic_write_json_fn=atomic_write_json_fn,
+            )
+            return {
+                "retired": "",
+                "draining": root_cid,
+                "status": "draining",
+                "drain_custodian_cid": drain_custodian_cid,
+                "liveness": liveness,
+                "archived": False,
+                "cards_updated": cards_updated,
+                "retired_by": retired_by,
+                "retire_reason": retire_reason,
+                "retired_utc": ts,
+            }
 
     skipped_sorted: list[str] = []
     descendants_retired: list[dict[str, Any]] = []
@@ -3621,6 +3731,8 @@ def retire_conversation_tree(
                     repo_root=repo_root,
                     manifest_path=manifest_path,
                     now_utc=ts,
+                    retired_by=retired_by,
+                    retire_reason=retire_reason,
                     resolve_shifts_dir_fn=resolve_shifts_dir_fn,
                     atomic_write_json_fn=atomic_write_json_fn,
                 )
@@ -3636,6 +3748,8 @@ def retire_conversation_tree(
                 repo_root=repo_root,
                 manifest_path=manifest_path,
                 now_utc=ts,
+                retired_by=retired_by,
+                retire_reason=retire_reason,
                 resolve_shifts_dir_fn=resolve_shifts_dir_fn,
                 atomic_write_json_fn=atomic_write_json_fn,
             )
@@ -3671,6 +3785,8 @@ def retire_conversation_tree(
         repo_root=repo_root,
         manifest_path=manifest_path,
         now_utc=ts,
+        retired_by=retired_by,
+        retire_reason=retire_reason,
         resolve_shifts_dir_fn=resolve_shifts_dir_fn,
         atomic_write_json_fn=atomic_write_json_fn,
     )
@@ -3681,6 +3797,10 @@ def retire_conversation_tree(
         "cards_updated": cards_updated,
         "retired_utc": ts,
     }
+    if str(retired_by or "").strip():
+        result["retired_by"] = retired_by
+    if str(retire_reason or "").strip():
+        result["retire_reason"] = retire_reason
     if skipped_sorted:
         result["skipped_shift_successors"] = skipped_sorted
     if descendants_retired:
@@ -4816,10 +4936,14 @@ def _stamp_retired_shift_cards(
     repo_root: str = "",
     manifest_path: str = "",
     now_utc: str = "",
+    retired_by: str = "",
+    retire_reason: str = "",
+    status: str = "retired",
+    drain_custodian_cid: str = "",
     resolve_shifts_dir_fn: Callable[..., pathlib.Path | None] | None = None,
     atomic_write_json_fn: Callable[[pathlib.Path, Any], None] | None = None,
 ) -> list[str]:
-    """Locate and atomically stamp all shift cards associated with `cid` as retired."""
+    """Locate and atomically stamp all shift cards associated with `cid` as retired or draining."""
     clean_cid = str(cid or "").strip()
     if not clean_cid:
         return []
@@ -4835,11 +4959,23 @@ def _stamp_retired_shift_cards(
     updated_paths: list[str] = []
     for cp, card in card_pairs:
         updated_card = dict(card)
-        updated_card["status"] = "retired"
-        updated_card["retired"] = True
-        updated_card["active"] = False
-        updated_card["retired_utc"] = ts
-        updated_card["archived"] = bool(archived) or bool(card.get("archived"))
+        if status == "draining":
+            updated_card["status"] = "draining"
+            updated_card["retired"] = False
+            updated_card["active"] = True
+            updated_card["draining_utc"] = ts
+            if drain_custodian_cid:
+                updated_card["drain_custodian_cid"] = drain_custodian_cid
+        else:
+            updated_card["status"] = "retired"
+            updated_card["retired"] = True
+            updated_card["active"] = False
+            updated_card["retired_utc"] = ts
+            updated_card["archived"] = bool(archived) or bool(card.get("archived"))
+        if retired_by:
+            updated_card["retired_by"] = retired_by
+        if retire_reason:
+            updated_card["retire_reason"] = retire_reason
         updated_card["updated_utc"] = ts
         write_json(cp, updated_card)
         updated_paths.append(str(cp))

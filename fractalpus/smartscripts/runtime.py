@@ -38,7 +38,10 @@ from fractalpus.smartscripts.compiler import (
     SmartScriptStep,
     validate_step_safety,
 )
-from fractalpus.smartscripts.recorder import atomic_append_jsonl
+from fractalpus.smartscripts.recorder import (
+    atomic_append_jsonl,
+    emit_capability_ledger_event,
+)
 
 if TYPE_CHECKING:
     from fractalpus.smartscripts.healer import SelfHealingEngine
@@ -461,6 +464,7 @@ class SmartScriptRuntime:
         cul_adapter: Callable[[SmartScriptStep, dict[str, Any]], dict[str, Any]] | None = None,
         healer: SelfHealingEngine | None = None,
         receipt_log_path: Path | str | None = None,
+        ledger_path: Path | str | None = None,
     ) -> None:
         self.store = SmartScriptStore(store_dir)
         fleet_callables: dict[str, Callable[..., Any]] = {}
@@ -480,6 +484,11 @@ class SmartScriptRuntime:
             Path(receipt_log_path)
             if receipt_log_path is not None
             else self.store.store_dir / "exec_receipts.jsonl"
+        )
+        self.ledger_path = (
+            Path(ledger_path)
+            if ledger_path is not None
+            else self.store.store_dir.parent / "capability_ledger.jsonl"
         )
 
     def render_step_params(
@@ -822,6 +831,18 @@ class SmartScriptRuntime:
     def _record_receipt(self, receipt: SmartScriptExecutionReceipt) -> SmartScriptExecutionReceipt:
         self.receipt_log_path.parent.mkdir(parents=True, exist_ok=True)
         atomic_append_jsonl(self.receipt_log_path, receipt.to_dict())
+        if receipt.execution_mode != "dry_run" and receipt.success:
+            emit_capability_ledger_event(
+                self.ledger_path,
+                capability_id=receipt.skill_id,
+                state="effective",
+                kind="smartscript",
+                detail={
+                    "receipt_id": receipt.receipt_id,
+                    "execution_mode": receipt.execution_mode,
+                    "version": receipt.version,
+                },
+            )
         return receipt
 
     def _make_failure_receipt(
@@ -872,6 +893,24 @@ class SmartScriptRuntime:
     ) -> SmartScriptExecutionReceipt:
         """Execute a compiled SmartScript through the full guarded pipeline."""
         t_start = time.perf_counter()
+
+        if not dry_run:
+            emit_capability_ledger_event(
+                self.ledger_path,
+                capability_id=skill_id,
+                state="invoked",
+                kind="smartscript",
+                detail={"version": version},
+            )
+
+        if not dry_run:
+            emit_capability_ledger_event(
+                self.ledger_path,
+                capability_id=skill_id,
+                state="invoked",
+                kind="smartscript",
+                detail={"version": version},
+            )
 
         # 1. Load manifest & script
         try:
@@ -1300,4 +1339,52 @@ class SmartScriptRuntime:
             "avg_latency_ms": total_latency_ms / total_runs,
             "tokens_used": tokens_used,
             "baseline_tokens_saved": baseline_tokens_saved,
+        }
+
+    def verify_deterministic_replay(
+        self,
+        skill_id: str,
+        inputs: dict[str, Any] | None = None,
+        *,
+        expected_outputs: dict[str, Any] | None = None,
+        ledger_path: Path | str | None = None,
+    ) -> dict[str, Any]:
+        """Run ``skill_id`` deterministically, verify outputs, and record ledger events."""
+        target_ledger = Path(ledger_path) if ledger_path is not None else self.ledger_path
+        emit_capability_ledger_event(
+            target_ledger,
+            capability_id=skill_id,
+            state="invoked",
+            kind="smartscript",
+            detail={"mode": "deterministic_replay"},
+        )
+        receipt = self.run(skill_id, inputs or {}, auto_heal=False, dry_run=False)
+        succeeded = bool(receipt.success)
+        if expected_outputs is None:
+            outputs_match = True
+        else:
+            outputs_match = all(
+                k in receipt.outputs and receipt.outputs[k] == v
+                for k, v in expected_outputs.items()
+            )
+        verified = succeeded and outputs_match
+        if verified:
+            emit_capability_ledger_event(
+                target_ledger,
+                capability_id=skill_id,
+                state="effective",
+                kind="smartscript",
+                detail={
+                    "mode": "deterministic_replay",
+                    "receipt_id": receipt.receipt_id,
+                },
+            )
+        return {
+            "skill_id": skill_id,
+            "verified": verified,
+            "succeeded": succeeded,
+            "outputs_match": outputs_match,
+            "receipt_id": receipt.receipt_id,
+            "outputs": copy.deepcopy(receipt.outputs),
+            "ledger_path": str(target_ledger),
         }

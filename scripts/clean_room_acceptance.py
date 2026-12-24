@@ -505,10 +505,11 @@ def run_acceptance(
             # Fault-injection: SmartScript lifecycle & 8-state capability ledger provenance
             smartscript_probe = (
                 "import json\n"
+                "from pathlib import Path\n"
                 "from fractalpus.smartscripts.compiler import SmartScriptCompiler\n"
                 "from fractalpus.capability_discovery import build_action_time_capability_index\n"
                 "c = SmartScriptCompiler(min_verified_runs=1)\n"
-                "idx = build_action_time_capability_index()\n"
+                "idx = build_action_time_capability_index(Path('.').resolve())\n"
                 "print(json.dumps({'compiler_ready': c is not None, 'index_type': type(idx).__name__}))\n"
             )
             res_ss = _run([str(venv_py), "-c", smartscript_probe], cwd=existing_repo)

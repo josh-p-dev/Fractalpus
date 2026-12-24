@@ -291,6 +291,7 @@ def test_capabilities_pcp_and_all_subsystems_available(tmp_path: Path, monkeypat
         "jev_gates",
         "topology_guard",
         "worktree_gc",
+        "peer_reviewers",
     }
     assert set(caps["subsystems"].keys()) == expected
     assert caps["subsystems"]["pcp"]["available"] is True

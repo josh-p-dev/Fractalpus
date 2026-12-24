@@ -598,6 +598,12 @@ def mint_shift_card(
     deliverable_path: str = "",
     done_sentinel: str = "",
     handoff_file: str = "",
+    predecessor_cid: str = "",
+    successor_cid: str = "",
+    handoff_ack_path: str = "",
+    rebound_children: list[str] | None = None,
+    transferred_watches: list[str] | None = None,
+    drain_custodian_cid: str = "",
     epic_issue: str | int = "",
     ticket_issue: str | int = "",
     custom_layers: list[str] | None = None,
@@ -629,6 +635,12 @@ def mint_shift_card(
         "deliverable_path": str(deliverable_path or "").strip(),
         "done_sentinel": str(done_sentinel or "").strip(),
         "handoff_file": str(handoff_file or "").strip(),
+        "predecessor_cid": str(predecessor_cid or "").strip(),
+        "successor_cid": str(successor_cid or "").strip(),
+        "handoff_ack_path": str(handoff_ack_path or "").strip(),
+        "rebound_children": [str(x).strip() for x in (rebound_children or []) if str(x).strip()],
+        "transferred_watches": [str(x).strip() for x in (transferred_watches or []) if str(x).strip()],
+        "drain_custodian_cid": str(drain_custodian_cid or "").strip(),
         "epic_issue": str(epic_issue or "").strip(),
         "ticket_issue": str(ticket_issue or "").strip(),
         "custom_layers": [str(x).strip() for x in (custom_layers or []) if str(x).strip()],
@@ -708,6 +720,7 @@ def resolve_shift_card(
     cwd: str | Path | None = None,
     workspace_paths: list[str] | None = None,
     explicit_card: str | Path | None = None,
+    shifts_dir: str | Path | None = None,
 ) -> tuple[dict[str, Any], str, Path | None]:
     ws = resolve_workspace_root(cwd, workspace_paths)
     org_cfg = load_org_config(ws)
@@ -734,6 +747,8 @@ def resolve_shift_card(
         rt = str(paths_cfg.get("ops_runtime_dir") or org_cfg.get("ops_runtime_dir") or "").strip()
         pdata = os.environ.get("PLUGIN_DATA", "").strip()
 
+        if shifts_dir:
+            _add_shift_cand("custom_shifts_index", Path(shifts_dir).expanduser().resolve() / filename)
         if sdir_cfg:
             _add_shift_cand("configured_shifts_index", resolved_sdir / filename)
         if rt:
@@ -1109,6 +1124,8 @@ def render_pcp(
     ctx_lines = ["## Active Shift Context (Verify On Disk Before Acting)"]
     slot_capped = _truncate_field(card.get("slot"), MAX_SLOT_CHARS)
     title_capped = _truncate_field(card.get("title"), MAX_TITLE_CHARS)
+    rebound_children = [str(x).strip() for x in (card.get("rebound_children") or []) if str(x).strip()]
+    transferred_watches = [str(x).strip() for x in (card.get("transferred_watches") or []) if str(x).strip()]
     field_map = (
         ("Conversation ID", card.get("conversation_id")),
         ("Level / Role", f"{level_key.upper() if level_key != 'worker' else 'worker'} / {role_key}"),
@@ -1117,6 +1134,12 @@ def render_pcp(
         ("GitHub Epic", f"#{card['epic_issue']}" if str(card.get("epic_issue") or "").strip().lstrip("#") else ""),
         ("GitHub Ticket", f"#{card['ticket_issue']}" if str(card.get("ticket_issue") or "").strip().lstrip("#") else ""),
         ("Parent Conversation", card.get("parent_conversation_id")),
+        ("Predecessor", card.get("predecessor_cid")),
+        ("Successor", card.get("successor_cid")),
+        ("Handoff Ack", _truncate_field(card.get("handoff_ack_path"), MAX_PATH_FIELD_CHARS)),
+        ("Rebound Children", _truncate_field(", ".join(rebound_children), MAX_PATH_FIELD_CHARS) if rebound_children else ""),
+        ("Transferred Watches", _truncate_field(", ".join(transferred_watches), MAX_PATH_FIELD_CHARS) if transferred_watches else ""),
+        ("Drain Custodian", card.get("drain_custodian_cid")),
         ("Workspace Root", _truncate_field(str(ws) if ws else card.get("workspace_root"), MAX_PATH_FIELD_CHARS)),
         ("Brief File", _truncate_field(card.get("brief_file"), MAX_PATH_FIELD_CHARS)),
         ("Child Manifest", _truncate_field(card.get("child_manifest"), MAX_PATH_FIELD_CHARS)),
@@ -1316,6 +1339,12 @@ def cmd_init(args: argparse.Namespace) -> int:
         deliverable_path=args.deliverable_path,
         done_sentinel=args.done_sentinel,
         handoff_file=args.handoff_file,
+        predecessor_cid=args.predecessor_cid,
+        successor_cid=args.successor_cid,
+        handoff_ack_path=args.handoff_ack_path,
+        rebound_children=args.rebound_child,
+        transferred_watches=args.transferred_watch,
+        drain_custodian_cid=args.drain_custodian_cid,
         epic_issue=args.epic,
         ticket_issue=args.issue,
         custom_layers=args.custom_layer,
@@ -1601,6 +1630,12 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("--deliverable-path", default="")
     p_init.add_argument("--done-sentinel", default="")
     p_init.add_argument("--handoff-file", default="")
+    p_init.add_argument("--predecessor-cid", default="")
+    p_init.add_argument("--successor-cid", default="")
+    p_init.add_argument("--handoff-ack-path", default="")
+    p_init.add_argument("--rebound-child", action="append", default=[])
+    p_init.add_argument("--transferred-watch", action="append", default=[])
+    p_init.add_argument("--drain-custodian-cid", default="")
     p_init.add_argument("--epic", default="", help="GitHub Epic issue number owned by or parenting this shift")
     p_init.add_argument("--issue", default="", help="GitHub Ticket issue number owned by this shift")
     p_init.add_argument("--custom-layer", action="append", default=[])

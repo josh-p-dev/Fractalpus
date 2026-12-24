@@ -63,12 +63,13 @@ _EXTRA_BUDGET_DEFAULTS: dict[str, float] = {
 }
 
 _ALLOWED_FILE_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?:^|[/\\])\.ops[/\\]CURRENT\.md$", re.IGNORECASE),
-    re.compile(r"(?:^|[/\\])\.ops[/\\]shifts[/\\][^/\\]+[/\\]SHIFT_HANDOFF\.[^/\\]+$", re.IGNORECASE),
-    re.compile(r"(?:^|[/\\])\.ops[/\\]shifts[/\\][^/\\]+[/\\]HANDOFF_ACK\.json$", re.IGNORECASE),
-    re.compile(r"(?:^|[/\\])\.ops[/\\]shifts[/\\][^/\\]+[/\\]brief\.md$", re.IGNORECASE),
-    re.compile(r"(?:^|[/\\])\.ops[/\\]runs[/\\][^/\\]+[/\\]DONE\.json$", re.IGNORECASE),
-    re.compile(r"(?:^|[/\\])\.ops[/\\]runs[/\\][^/\\]+[/\\]deliverable\.md$", re.IGNORECASE),
+    re.compile(r"(?:^|[/\\])CURRENT\.md$", re.IGNORECASE),
+    re.compile(r"(?:^|[/\\])MISSION\.json$", re.IGNORECASE),
+    re.compile(r"(?:^|[/\\])SHIFT_HANDOFF\.(?:md|json)$", re.IGNORECASE),
+    re.compile(r"(?:^|[/\\])HANDOFF_ACK\.json$", re.IGNORECASE),
+    re.compile(r"(?:^|[/\\])brief\.md$", re.IGNORECASE),
+    re.compile(r"(?:^|[/\\])DONE\.json$", re.IGNORECASE),
+    re.compile(r"(?:^|[/\\])deliverable\.md$", re.IGNORECASE),
     re.compile(r"\.fractalpus_shift_state", re.IGNORECASE),
 )
 
@@ -399,8 +400,8 @@ def _is_allowed_command_segment(segment: str) -> bool:
     if re.match(r"^(?:python3?\s+(?:\S+[/\\])?)?fractalpus(?:\.exe)?\s+board\s+(comment|transition)(?:\s+.*)?$", seg, re.IGNORECASE):
         return True
 
-    # 5. fractalpus bus status, watch, inbox, rotate, rotate-shift, retire, rebind
-    if re.match(r"^(?:python3?\s+(?:\S+[/\\])?)?fractalpus(?:\.exe)?\s+bus\s+(status|watch|inbox|rotate|rotate-shift|retire|rebind)(?:\s+.*)?$", seg, re.IGNORECASE):
+    # 5. fractalpus bus status, watch, inbox, rotate, rotate-shift, retire, rebind, validate, done, send
+    if re.match(r"^(?:python3?\s+(?:\S+[/\\])?)?fractalpus(?:\.exe)?\s+bus\s+(status|watch|inbox|rotate|rotate-shift|retire|rebind|validate|done|send)(?:\s+.*)?$", seg, re.IGNORECASE):
         return True
 
     # 6. fractalpus bus launch-one (must specify --handoff-file or --retire-old-cid)

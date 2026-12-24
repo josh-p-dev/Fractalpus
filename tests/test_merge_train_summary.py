@@ -103,3 +103,175 @@ def test_run_json_output_takes_precedence_over_summary(capsys: pytest.CaptureFix
     out = capsys.readouterr().out
     assert json.loads(out) == receipt
     assert len(out.splitlines()) > 1
+
+
+def test_evaluate_crosscheck_gate_unknown_policy_fails_closed() -> None:
+    passed, reason = merge_train.evaluate_crosscheck_gate(
+        {"verdict": "no_interaction_in_probes"},
+        policy="bogus_policy",
+    )
+    assert passed is False
+    assert reason == "unknown_crosscheck_policy"
+
+
+def test_sanitize_ranking_fallback_reason_preserves_distinct_safe_tokens() -> None:
+    assert merge_train._sanitize_ranking_fallback_reason("jev_http_429") == "jev_http_429"
+    assert merge_train._sanitize_ranking_fallback_reason("empty_diff") == "empty_diff"
+    assert merge_train._sanitize_ranking_fallback_reason("jev_transport_timeout") == "jev_transport_timeout"
+    assert merge_train._sanitize_ranking_fallback_reason("api_key_leaked") == "ranking_fallback"
+    assert merge_train._sanitize_ranking_fallback_reason("bad reason with spaces") == "ranking_fallback"
+    assert merge_train._sanitize_ranking_fallback_reason(None) is None
+
+
+def test_count_leaks_respects_path_boundaries(tmp_path: Path) -> None:
+    wt_out = (
+        "worktree /tmp/repo\n"
+        "worktree /tmp/wt/_train_run10_batch\n"
+        "worktree /tmp/wt/prefix_train_run1_batch\n"
+        "worktree /tmp/wt/_train_run1_batch\n"
+    )
+    ref_out = (
+        "refs/heads/_train/run10_batch\n"
+        "refs/heads/_train/run1_batch\n"
+    )
+
+    def _fake_git(args: list[str], **_kwargs: object) -> object:
+        class _Proc:
+            returncode = 0
+            stdout = wt_out if args[0] == "worktree" else ref_out
+
+        return _Proc()
+
+    with mock.patch.object(merge_train, "_run_git", side_effect=_fake_git):
+        leaked_wt, leaked_refs = merge_train._count_leaks(tmp_path, "_train_run1", "_train/run1")
+
+    assert leaked_wt == 1
+    assert leaked_refs == 1
+
+
+def test_jev_pr_risk_prescreen_caps_diff_and_skips_duplicate_live_call(tmp_path: Path) -> None:
+    import types
+
+    calls: list[dict] = []
+    cfg_path = tmp_path / ".ops" / "fractalpus.json"
+    cfg_path.parent.mkdir(parents=True)
+    cfg_path.write_text(json.dumps({"jev": {"live_hooks": {"pr_risk": True}}}), encoding="utf-8")
+
+    fake_cl = types.ModuleType("config_loader")
+    fake_cl.load_config = lambda cwd=None: {}  # type: ignore[attr-defined]
+    fake_adapter = types.ModuleType("jev_adapter")
+    fake_adapter.is_configured = lambda: True  # type: ignore[attr-defined]
+    fake_gates = types.ModuleType("jev_gates")
+
+    def _eval(**kwargs: object) -> dict:
+        calls.append(dict(kwargs))
+        return {"status": "ok"}
+
+    fake_gates.evaluate_pr_gate = _eval  # type: ignore[attr-defined]
+
+    with mock.patch.dict(sys.modules, {"config_loader": fake_cl, "jev_adapter": fake_adapter, "jev_gates": fake_gates}):
+        res = merge_train._run_jev_pr_risk_prescreen(
+            repo_root=tmp_path,
+            touched_files=["a.py"],
+            diff_text="x" * 12000,
+        )
+        assert res == {"status": "ok"}
+        assert len(calls) == 1
+        assert len(calls[0]["diff_text"]) == 8000
+
+        res_dup = merge_train._run_jev_pr_risk_prescreen(
+            repo_root=tmp_path,
+            touched_files=["a.py"],
+            diff_text="x" * 12000,
+            skip_live_if_attempted=True,
+        )
+        assert res_dup is None
+        assert len(calls) == 1
+
+
+def test_lazy_subcommands_forward_argv_to_fractalpus_modules() -> None:
+    import types
+
+    recorded: list[tuple[str, list[str]]] = []
+
+    fake_ta = types.ModuleType("fractalpus.train_autopilot")
+    fake_ta.run_drain_cli = lambda argv: (recorded.append(("drain", list(argv))) or 11)  # type: ignore[attr-defined]
+    fake_ta.run_stream_cli = lambda argv: (recorded.append(("stream", list(argv))) or 12)  # type: ignore[attr-defined]
+
+    fake_ts = types.ModuleType("fractalpus.train_state")
+    fake_ts.run_recover_cli = lambda argv: (recorded.append(("recover", list(argv))) or 13)  # type: ignore[attr-defined]
+    fake_ts.run_lock_status_cli = lambda argv: (recorded.append(("lock-status", list(argv))) or 14)  # type: ignore[attr-defined]
+
+    fake_rt = types.ModuleType("fractalpus.release_train")
+    fake_rt.status_main = lambda argv: (recorded.append(("release-status", list(argv))) or 15)  # type: ignore[attr-defined]
+
+    with mock.patch.dict(sys.modules, {
+        "fractalpus.train_autopilot": fake_ta,
+        "fractalpus.train_state": fake_ts,
+        "fractalpus.release_train": fake_rt,
+    }):
+        assert merge_train.main(["drain", "--prs", "1", "2", "--dry-run"]) == 11
+        assert merge_train.main(["stream", "--once"]) == 12
+        assert merge_train.main(["recover", "--force"]) == 13
+        assert merge_train.main(["lock-status", "--json"]) == 14
+        assert merge_train.main(["release-status", "--version", "1.0.0"]) == 15
+
+    assert recorded == [
+        ("drain", ["--prs", "1", "2", "--dry-run"]),
+        ("stream", ["--once"]),
+        ("recover", ["--force"]),
+        ("lock-status", ["--json"]),
+        ("release-status", ["--version", "1.0.0"]),
+    ]
+
+
+def test_split_cmd_argv_handles_quoted_arguments() -> None:
+    argv = merge_train._split_cmd_argv([sys.executable, "-c", "print('ok')"])
+    assert len(argv) == 3
+    assert argv[1] == "-c"
+    assert argv[2] == "print('ok')"
+
+    str_cmd = merge_train._cmd_from_argv([sys.executable, "-B", "-c", 'assert "a" == "a"'])
+    parsed = merge_train._split_cmd_argv(str_cmd)
+    assert parsed[1:3] == ["-B", "-c"]
+    assert parsed[3] == 'assert "a" == "a"'
+
+
+def test_load_fractalpus_submodule_prefers_sibling_worktree_over_sys_path(tmp_path: Path) -> None:
+    import importlib.util
+
+    fake_other_root = tmp_path / "other_repo"
+    fake_other_pkg = fake_other_root / "fractalpus"
+    fake_other_pkg.mkdir(parents=True)
+    (fake_other_pkg / "__init__.py").write_text("SOURCE = 'other'\n", encoding="utf-8")
+    (fake_other_pkg / "train_autopilot.py").write_text("ORIGIN = 'other'\n", encoding="utf-8")
+    (fake_other_pkg / "train_state.py").write_text("ORIGIN = 'other'\n", encoding="utf-8")
+    (fake_other_pkg / "release_train.py").write_text("ORIGIN = 'other'\n", encoding="utf-8")
+
+    script_path = REPO_ROOT / "scripts" / "merge_train.py"
+    code = (
+        "import importlib.util, json, sys\n"
+        f"sys.path.insert(0, {str(fake_other_root)!r})\n"
+        "import fractalpus\n"
+        f"spec = importlib.util.spec_from_file_location('mt_probe', {str(script_path)!r})\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "sys.modules['mt_probe'] = mod\n"
+        "spec.loader.exec_module(mod)\n"
+        "ta = mod._load_fractalpus_submodule('train_autopilot')\n"
+        "ts = mod._load_fractalpus_submodule('train_state')\n"
+        "rt = mod._load_fractalpus_submodule('release_train')\n"
+        "print(json.dumps({'ta': ta.__file__, 'ts': ts.__file__, 'rt': rt.__file__}))\n"
+    )
+    import subprocess
+
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", code],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    resolved = json.loads(proc.stdout.strip().splitlines()[-1])
+    expected_pkg_dir = (REPO_ROOT / "fractalpus").resolve()
+    for key in ("ta", "ts", "rt"):
+        assert Path(resolved[key]).resolve().parent == expected_pkg_dir

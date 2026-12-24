@@ -1,28 +1,15 @@
-"""Unit tests for scripts/merge_queue_drain.py."""
+"""Unit tests for merge queue drain APIs folded into fractalpus.train_autopilot."""
 
 from __future__ import annotations
 
-import importlib.util
 import io
 import json
-import pathlib
 import subprocess
 import sys
 import unittest
 from unittest import mock
 
-_SCRIPT_PATH = (
-    pathlib.Path(__file__).resolve().parent.parent / "scripts" / "merge_queue_drain.py"
-)
-
-
-def _load_module():
-    spec = importlib.util.spec_from_file_location("merge_queue_drain", _SCRIPT_PATH)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
+from fractalpus import train_autopilot
 
 
 def _proc(stdout: str = "", stderr: str = "", returncode: int = 0):
@@ -60,26 +47,22 @@ def _pr_view_payload(
 
 
 class TestParsePrList(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.mod = _load_module()
-
     def test_comma_separated(self):
-        self.assertEqual(self.mod.parse_pr_list(["101,102"]), [101, 102])
+        self.assertEqual(train_autopilot.parse_pr_list(["101,102"]), [101, 102])
 
     def test_space_separated(self):
-        self.assertEqual(self.mod.parse_pr_list(["101", "102"]), [101, 102])
+        self.assertEqual(train_autopilot.parse_pr_list(["101", "102"]), [101, 102])
 
     def test_duplicates_removed_preserving_order(self):
         self.assertEqual(
-            self.mod.parse_pr_list(["101, 102", "101,103", "102"]), [101, 102, 103]
+            train_autopilot.parse_pr_list(["101, 102", "101,103", "102"]),
+            [101, 102, 103],
         )
 
 
 class TestDrainPrs(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.mod = _load_module()
+    def test_drain_queue_alias(self):
+        self.assertIs(train_autopilot.drain_queue, train_autopilot.drain_prs)
 
     def test_merged_live_squash(self):
         calls: list[list[str]] = []
@@ -112,7 +95,7 @@ class TestDrainPrs(unittest.TestCase):
                 return _proc("Merged PR #101\n")
             raise AssertionError(f"Unexpected command: {cmd}")
 
-        result = self.mod.drain_prs([101], runner=runner)
+        result = train_autopilot.drain_prs([101], runner=runner)
         self.assertEqual(result["counts"]["MERGED"], 1)
         item = result["prs"][0]
         self.assertEqual(item["category"], "MERGED")
@@ -138,7 +121,7 @@ class TestDrainPrs(unittest.TestCase):
                 )
             )
 
-        result = self.mod.drain_prs([102], runner=runner)
+        result = train_autopilot.drain_prs([102], runner=runner)
         self.assertEqual(result["counts"]["MERGED"], 1)
         item = result["prs"][0]
         self.assertEqual(item["category"], "MERGED")
@@ -164,7 +147,7 @@ class TestDrainPrs(unittest.TestCase):
                 )
             )
 
-        result = self.mod.drain_prs([103], auto_merge=False, runner=runner)
+        result = train_autopilot.drain_prs([103], auto_merge=False, runner=runner)
         self.assertEqual(result["counts"]["IN_PROGRESS"], 1)
         item = result["prs"][0]
         self.assertEqual(item["category"], "IN_PROGRESS")
@@ -192,7 +175,7 @@ class TestDrainPrs(unittest.TestCase):
                 return _proc("Auto-merge enabled\n")
             raise AssertionError(f"Unexpected command: {cmd}")
 
-        result = self.mod.drain_prs([104], auto_merge=True, runner=runner)
+        result = train_autopilot.drain_prs([104], auto_merge=True, runner=runner)
         self.assertEqual(result["counts"]["IN_PROGRESS"], 1)
         item = result["prs"][0]
         self.assertEqual(item["category"], "IN_PROGRESS")
@@ -228,7 +211,7 @@ class TestDrainPrs(unittest.TestCase):
                 )
             )
 
-        result = self.mod.drain_prs([105], auto_merge=True, runner=runner)
+        result = train_autopilot.drain_prs([105], auto_merge=True, runner=runner)
         self.assertEqual(result["counts"]["FAILED"], 1)
         item = result["prs"][0]
         self.assertEqual(item["category"], "FAILED")
@@ -252,7 +235,7 @@ class TestDrainPrs(unittest.TestCase):
                     return _proc(_payload)
 
                 pr_num = json.loads(payload)["number"]
-                result = self.mod.drain_prs([pr_num], runner=runner)
+                result = train_autopilot.drain_prs([pr_num], runner=runner)
                 self.assertEqual(result["counts"]["BLOCKED"], 1)
                 self.assertEqual(result["prs"][0]["category"], "BLOCKED")
                 self.assertEqual([c for c in calls if "merge" in c], [])
@@ -276,7 +259,7 @@ class TestDrainPrs(unittest.TestCase):
                 return _proc(stderr="merge failed: branch protection", returncode=1)
             raise AssertionError(f"Unexpected command: {cmd}")
 
-        result = self.mod.drain_prs([206], runner=runner)
+        result = train_autopilot.drain_prs([206], runner=runner)
         self.assertEqual(result["counts"]["BLOCKED"], 1)
         self.assertEqual(result["prs"][0]["category"], "BLOCKED")
 
@@ -298,7 +281,7 @@ class TestDrainPrs(unittest.TestCase):
                 )
             )
 
-        result = self.mod.drain_prs([301], dry_run=True, runner=runner)
+        result = train_autopilot.drain_prs([301], dry_run=True, runner=runner)
         self.assertEqual(result["counts"]["MERGED"], 1)
         item = result["prs"][0]
         self.assertEqual(item["action"], "dry_run_merge")
@@ -324,7 +307,7 @@ class TestDrainPrs(unittest.TestCase):
                 )
             )
 
-        result = self.mod.drain_prs([302], runner=runner)
+        result = train_autopilot.drain_prs([302], runner=runner)
         self.assertEqual(result["counts"]["BLOCKED"], 1)
         self.assertEqual(result["prs"][0]["category"], "BLOCKED")
         self.assertEqual([c for c in calls if "merge" in c], [])
@@ -353,18 +336,25 @@ class TestDrainPrs(unittest.TestCase):
                 return _proc("Queued for merge\n")
             raise AssertionError(f"Unexpected command: {cmd}")
 
-        result = self.mod.drain_prs([303], runner=runner)
+        result = train_autopilot.drain_prs([303], runner=runner)
         self.assertEqual(result["counts"]["IN_PROGRESS"], 1)
         self.assertEqual(result["counts"]["MERGED"], 0)
         self.assertEqual(result["prs"][0]["category"], "IN_PROGRESS")
 
+    def test_default_drain_runner_uses_30s_timeout(self):
+        captured: dict[str, object] = {}
 
-class TestMainCli(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.mod = _load_module()
+        def fake_run(cmd, **kwargs):
+            captured["timeout"] = kwargs.get("timeout")
+            return _proc("ok")
 
-    def test_main_exit_0_when_clean(self):
+        with mock.patch.object(train_autopilot.subprocess, "run", side_effect=fake_run):
+            train_autopilot._default_drain_runner(["gh", "pr", "view", "1"])
+        self.assertEqual(captured["timeout"], 30.0)
+
+
+class TestRunDrainCli(unittest.TestCase):
+    def test_exit_0_when_clean(self):
         payload = _pr_view_payload(
             401,
             state="MERGED",
@@ -373,30 +363,47 @@ class TestMainCli(unittest.TestCase):
         stdout = io.StringIO()
         with (
             mock.patch.object(
-                self.mod.subprocess, "run", return_value=_proc(payload)
+                train_autopilot.subprocess, "run", return_value=_proc(payload)
             ),
             mock.patch.object(sys, "stdout", stdout),
         ):
-            code = self.mod.main(["--prs", "401"])
+            code = train_autopilot.run_drain_cli(["--prs", "401"])
         self.assertEqual(code, 0)
         data = json.loads(stdout.getvalue())
         self.assertEqual(data["counts"]["MERGED"], 1)
         self.assertEqual(data["prs"][0]["category"], "MERGED")
 
-    def test_main_exit_1_when_failed_or_blocked(self):
+    def test_exit_1_when_failed_or_blocked(self):
         payload = _pr_view_payload(402, is_draft=True)
         stdout = io.StringIO()
         with (
             mock.patch.object(
-                self.mod.subprocess, "run", return_value=_proc(payload)
+                train_autopilot.subprocess, "run", return_value=_proc(payload)
             ),
             mock.patch.object(sys, "stdout", stdout),
         ):
-            code = self.mod.main(["--prs", "402"])
+            code = train_autopilot.run_drain_cli(["--prs", "402"])
         self.assertEqual(code, 1)
         data = json.loads(stdout.getvalue())
         self.assertEqual(data["counts"]["BLOCKED"], 1)
         self.assertEqual(data["prs"][0]["category"], "BLOCKED")
+
+    def test_exit_75_on_rate_limit_exhaustion(self):
+        stdout = io.StringIO()
+        with (
+            mock.patch.object(
+                train_autopilot,
+                "drain_prs",
+                side_effect=train_autopilot.RateLimitExceededError(
+                    "HTTP 429 rate limit exceeded", attempts=4
+                ),
+            ),
+            mock.patch.object(sys, "stdout", stdout),
+        ):
+            code = train_autopilot.run_drain_cli(["--prs", "403", "--json"])
+        self.assertEqual(code, 75)
+        data = json.loads(stdout.getvalue())
+        self.assertEqual(data["exit_code"], 75)
 
 
 if __name__ == "__main__":

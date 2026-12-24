@@ -127,7 +127,11 @@ class TestRequestHygiene(_IsolatedEnvTestCase):
     def _validate(self, payload):
         with mock.patch.dict(os.environ, {"JEV_API_KEY": "fake-key"}, clear=True):
             with mock.patch("urllib.request.urlopen") as m_open:
-                res = jev_adapter.ask_pack(payload, questions=[{"id": "q1", "type": "noul", "prompt": "?"}])
+                res = jev_adapter.ask_pack(
+                    payload,
+                    questions=[{"id": "q1", "type": "noul", "prompt": "?"}],
+                    emit_receipt=False,
+                )
                 m_open.assert_not_called()
                 return res
 
@@ -172,8 +176,8 @@ class TestAskPackHappyPathAndCache(_IsolatedEnvTestCase):
         ]
         with mock.patch.dict(os.environ, {"JEV_API_KEY": "fake-bearer-token"}, clear=True):
             with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
-                r1 = jev_adapter.ask_pack(state, questions=questions, cache=cache)
-                r2 = jev_adapter.ask_pack(state, questions=questions, cache=cache)
+                r1 = jev_adapter.ask_pack(state, questions=questions, cache=cache, emit_receipt=False)
+                r2 = jev_adapter.ask_pack(state, questions=questions, cache=cache, emit_receipt=False)
 
         self.assertEqual(len(seen_requests), 1, "Second call with same digest should hit cache")
         req = seen_requests[0]
@@ -195,7 +199,11 @@ class TestMissingApiKey(_IsolatedEnvTestCase):
     def test_missing_api_key(self):
         with mock.patch.dict(os.environ, {}, clear=True):
             with mock.patch("urllib.request.urlopen") as m_open:
-                res = jev_adapter.ask_pack({"k": 1}, questions=[{"id": "q1", "type": "noul", "prompt": "?"}])
+                res = jev_adapter.ask_pack(
+                    {"k": 1},
+                    questions=[{"id": "q1", "type": "noul", "prompt": "?"}],
+                    emit_receipt=False,
+                )
                 m_open.assert_not_called()
         self.assertEqual(res.status, "unavailable")
         self.assertEqual(res.fallback_reason, "missing_api_key")
@@ -206,6 +214,7 @@ class TestHTTPErrorsAndRetries(_IsolatedEnvTestCase):
         with mock.patch.dict(os.environ, {"JEV_API_KEY": "fake-key"}, clear=True):
             with mock.patch("time.sleep") as m_sleep:
                 with mock.patch("urllib.request.urlopen", side_effect=side_effect) as m_open:
+                    kwargs.setdefault("emit_receipt", False)
                     res = jev_adapter.ask_pack(
                         {"err_case": id(side_effect)},
                         questions=[{"id": "q1", "type": "noul", "prompt": "?"}],
@@ -280,6 +289,7 @@ class TestResponseValidation(_IsolatedEnvTestCase):
                 return jev_adapter.ask_pack(
                     {"resp_case": hash(raw_body)},
                     questions=[{"id": "q1", "type": "noul", "prompt": "?"}],
+                    emit_receipt=False,
                 )
 
     def test_missing_model_is_invalid(self):
@@ -345,6 +355,7 @@ class TestAgentNativeHelpers(_IsolatedEnvTestCase):
                     {"order_test": 1},
                     questions=[{"id": "q1", "type": "choice", "criteria": ["a", "b"], "prompt": "?"}],
                     verify_order=True,
+                    emit_receipt=False,
                 )
         self.assertIsNotNone(res.answer)
         self.assertTrue(res.answer.get("review_needed"))
@@ -578,6 +589,7 @@ class TestDoneAuditCalibration(_IsolatedEnvTestCase):
                 live=True,
                 transport=fake_opener,
                 check_causal_mask=True,
+                emit_receipt=False,
             )
         self.assertEqual(len(calls), 2)
         self.assertTrue(res["claims_match_receipts"])
@@ -603,6 +615,7 @@ class TestDoneAuditCalibration(_IsolatedEnvTestCase):
                 {"status": "completed", "tests": {"exit_code": 0}},
                 live=True,
                 transport=fake_opener,
+                emit_receipt=False,
             )
         self.assertTrue(res["claims_match_receipts"])
         self.assertEqual(res["claims_abstention"], "uncertain")
@@ -624,6 +637,7 @@ class TestDoneAuditCalibration(_IsolatedEnvTestCase):
                 [{"id": "route", "type": "choice", "criteria": ["local", "escalate"]}],
                 verify_order=True,
                 opener=fake_opener,
+                emit_receipt=False,
             )
         self.assertEqual(decision.status, "ok")
         self.assertEqual(len(seen_bodies), 2)
@@ -699,6 +713,7 @@ class TestSyntheticCanaryZeroLeak(_IsolatedEnvTestCase):
                                     {"case": name},
                                     questions=[{"id": "q1", "type": "noul", "prompt": "?"}],
                                     max_retries=0,
+                                    emit_receipt=False,
                                 )
                             receipt = json.dumps(
                                 {
@@ -759,6 +774,289 @@ class TestSyntheticCanaryZeroLeak(_IsolatedEnvTestCase):
                     self.assertEqual(proc.returncode, 0, msg=proc.stderr)
                     self._assert_no_canary(proc.stdout)
                     self._assert_no_canary(proc.stderr)
+
+
+class TestJevAdapterV3Upgrades(_IsolatedEnvTestCase):
+    """Comprehensive tests for v3 receipts, raw bytes assets, error bodies, and chaining."""
+
+    @staticmethod
+    def _tiny_png_bytes() -> bytes:
+        import struct
+        import zlib
+
+        def _chunk(ctype: bytes, data: bytes) -> bytes:
+            crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+            return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+        ihdr = struct.pack(">IIBBBBB", 2, 3, 8, 2, 0, 0, 0)
+        raw_scanlines = b"".join(b"\x00" + b"\xff\x00\x00" * 2 for _ in range(3))
+        idat = zlib.compress(raw_scanlines)
+        return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+
+    def _read_ledger(self, path: Path) -> list[dict]:
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def test_jev_decision_new_fields_and_backwards_compat_defaults(self):
+        d = jev_adapter.JevDecision(
+            status="ok",
+            answer={"model": "jev-1.16.0", "answers": []},
+            requested_model="jev-1.16.0",
+            answered_model="jev-1.16.0",
+            state_digest="abc",
+            latency_ms=5,
+            attempts=1,
+            input_tokens=10,
+            fallback_reason=None,
+        )
+        self.assertIsNone(d.call_id)
+        self.assertIsNone(d.output_tokens)
+        self.assertEqual(d.provider, "typesafe")
+        self.assertIsNone(d.input_sha256)
+        self.assertEqual(d.image_digests, ())
+        self.assertIsNone(d.cost_usd_est)
+        self.assertIsNone(d.endpoint_url)
+        self.assertIsNone(d.response_sha256)
+        self.assertIsNone(d.receipt_path)
+        self.assertFalse(d.receipt_emitted)
+        self.assertIsNone(d.error_code)
+        self.assertIsNone(d.http_error_summary)
+
+    def test_is_configured_local_config_path(self):
+        key_file = self._tmp_home_path / "my_key.txt"
+        key_file.write_text("local-cfg-secret-key\n", encoding="utf-8")
+        cfg_file = self._tmp_home_path / "local.json"
+        cfg_file.write_text(json.dumps({"jev_key_file": str(key_file)}), encoding="utf-8")
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(jev_adapter.is_configured())
+            self.assertTrue(jev_adapter.is_configured(local_config_path=cfg_file))
+
+    def test_output_tokens_extraction(self):
+        self.assertEqual(jev_adapter._extract_output_tokens({"usage": {"output_tokens": 17}}), 17)
+        self.assertEqual(jev_adapter._extract_output_tokens({"usage": {"completion_tokens": 23}}), 23)
+        self.assertIsNone(jev_adapter._extract_output_tokens({"usage": {"input_tokens": 10}}))
+        self.assertIsNone(jev_adapter._extract_output_tokens({"usage": {"output_tokens": True}}))
+
+        ledger = self._tmp_home_path / "out_tok.jsonl"
+        payload = {
+            "model": "jev-1.16.0",
+            "usage": {"input_tokens": 100, "output_tokens": 25},
+            "answers": {"q1": {"noul": 0.8}},
+        }
+        with mock.patch.dict(os.environ, {"JEV_API_KEY": "fake-key"}, clear=True):
+            with mock.patch("urllib.request.urlopen", return_value=_FakeHTTPResponse(json.dumps(payload))):
+                res = jev_adapter.ask_pack(
+                    {"k": "v"},
+                    [{"id": "q1", "type": "noul", "prompt": "?"}],
+                    receipt_ledger_path=ledger,
+                )
+        self.assertEqual(res.input_tokens, 100)
+        self.assertEqual(res.output_tokens, 25)
+        self.assertTrue(res.receipt_emitted)
+        rows = self._read_ledger(ledger)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["output_tokens"], 25)
+        self.assertGreater(rows[0]["cost_usd_est"], 0.0)
+
+    def test_http_error_body_retention_redaction_and_cap(self):
+        secret = "SUPER_SECRET_HTTP_ERR_KEY_7788"
+        long_detail = f"detail={'x' * 400} Authorization: Bearer {secret} token={secret}"
+        ledger = self._tmp_home_path / "http_err.jsonl"
+
+        for code in (400, 413, 422):
+            with self.subTest(code=code):
+                err = _make_http_error(code, body=json.dumps({"error": long_detail}))
+                with mock.patch.dict(os.environ, {"JEV_API_KEY": secret}, clear=True):
+                    with mock.patch("urllib.request.urlopen", side_effect=err):
+                        res = jev_adapter.ask_pack(
+                            {"err": code},
+                            [{"id": "q1", "type": "noul", "prompt": "?"}],
+                            receipt_ledger_path=ledger,
+                        )
+                self.assertEqual(res.status, "invalid")
+                self.assertEqual(res.attempts, 1)
+                self.assertIsNotNone(res.http_error_summary)
+                assert res.http_error_summary is not None
+                self.assertLessEqual(len(res.http_error_summary), 240)
+                self.assertNotIn(secret, res.http_error_summary)
+                self.assertNotIn(secret, repr(res))
+
+        rows = self._read_ledger(ledger)
+        self.assertEqual(len(rows), 3)
+        for row in rows:
+            self.assertEqual(row["attempts"], 1)
+            self.assertIsNotNone(row["http_error_summary"])
+            self.assertLessEqual(len(row["http_error_summary"]), 240)
+            self.assertNotIn(secret, row["http_error_summary"])
+
+    def test_raw_png_bytes_asset_digest_and_wire_encoding(self):
+        import base64
+        import hashlib
+
+        png_bytes = self._tiny_png_bytes()
+        b64_str = base64.b64encode(png_bytes).decode("ascii")
+        raw_sha = hashlib.sha256(png_bytes).hexdigest()
+        b64_sha = hashlib.sha256(b64_str.encode("ascii")).hexdigest()
+        self.assertNotEqual(raw_sha, b64_sha)
+
+        seen_bodies = []
+
+        def fake_urlopen(req, timeout=None):
+            seen_bodies.append(json.loads(req.data.decode("utf-8")))
+            return _FakeHTTPResponse(json.dumps(_ok_systemone_payload()))
+
+        ledger = self._tmp_home_path / "vision.jsonl"
+        state = {"task": "inspect"}
+        with mock.patch.dict(os.environ, {"JEV_API_KEY": "fake-key"}, clear=True):
+            with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                res = jev_adapter.ask_pack(
+                    state,
+                    [{"id": "q1", "type": "noul", "prompt": "?"}],
+                    assets={"frame_0": png_bytes},
+                    receipt_ledger_path=ledger,
+                )
+
+        self.assertEqual(res.status, "ok")
+        self.assertEqual(len(seen_bodies), 1)
+        wire_asset = seen_bodies[0]["assets"]["frame_0"]
+        self.assertEqual(wire_asset["type"], "image")
+        self.assertEqual(wire_asset["format"], "png")
+        self.assertEqual(wire_asset["data_base64"], b64_str)
+
+        self.assertEqual(len(res.image_digests), 1)
+        self.assertEqual(res.image_digests[0]["sha256"], raw_sha)
+        self.assertNotEqual(res.image_digests[0]["sha256"], b64_sha)
+        self.assertNotEqual(res.state_digest, jev_adapter.compute_state_digest(state))
+        self.assertEqual(
+            res.state_digest,
+            jev_adapter.compute_state_digest(state, image_digests=res.image_digests),
+        )
+
+        rows = self._read_ledger(ledger)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["modality"], "vision")
+        self.assertEqual(rows[0]["image_digests"][0]["sha256"], raw_sha)
+
+    def test_cache_hit_emits_chained_receipt_with_zero_cost(self):
+        ledger = self._tmp_home_path / "cache_hit.jsonl"
+        cache: dict = {}
+        state = {"cache_chain": 1}
+        qs = [{"id": "q1", "type": "noul", "prompt": "?"}]
+        resp_body = json.dumps(
+            {
+                "model": "jev-1.16.0",
+                "usage": {"input_tokens": 50, "output_tokens": 10},
+                "answers": {"q1": {"noul": 0.9}},
+            }
+        )
+        with mock.patch.dict(os.environ, {"JEV_API_KEY": "fake-key"}, clear=True):
+            with mock.patch("urllib.request.urlopen", return_value=_FakeHTTPResponse(resp_body)):
+                r1 = jev_adapter.ask_pack(state, qs, cache=cache, receipt_ledger_path=ledger)
+                r2 = jev_adapter.ask_pack(state, qs, cache=cache, receipt_ledger_path=ledger)
+
+        self.assertFalse(r1.cache_hit)
+        self.assertTrue(r2.cache_hit)
+        self.assertEqual(r2.input_tokens, 0)
+        self.assertEqual(r2.output_tokens, 0)
+        self.assertEqual(r2.cost_usd_est, 0.0)
+        self.assertNotEqual(r1.call_id, r2.call_id)
+
+        rows = self._read_ledger(ledger)
+        self.assertEqual(len(rows), 2)
+        self.assertFalse(rows[0]["cache_hit"])
+        self.assertTrue(rows[1]["cache_hit"])
+        self.assertEqual(rows[1]["parent_event_id"], r1.call_id)
+        self.assertEqual(rows[1]["input_tokens"], 0)
+        self.assertEqual(rows[1]["output_tokens"], 0)
+        self.assertEqual(rows[1]["cost_usd_est"], 0.0)
+
+    def test_verify_order_pass2_chaining_receipts(self):
+        ledger = self._tmp_home_path / "verify_order.jsonl"
+        responses = [
+            _FakeHTTPResponse(
+                json.dumps(
+                    {
+                        "model": "jev-1.16.0",
+                        "usage": {"input_tokens": 20, "output_tokens": 5},
+                        "answers": {"q1": {"type": "choice", "choice": "a"}},
+                    }
+                )
+            ),
+            _FakeHTTPResponse(
+                json.dumps(
+                    {
+                        "model": "jev-1.16.0",
+                        "usage": {"input_tokens": 21, "output_tokens": 6},
+                        "answers": {"q1": {"type": "choice", "choice": "a"}},
+                    }
+                )
+            ),
+        ]
+        with mock.patch.dict(os.environ, {"JEV_API_KEY": "fake-key"}, clear=True):
+            with mock.patch("urllib.request.urlopen", side_effect=responses):
+                res = jev_adapter.ask_pack(
+                    {"vo": 1},
+                    [{"id": "q1", "type": "choice", "criteria": ["a", "b"]}],
+                    verify_order=True,
+                    receipt_ledger_path=ledger,
+                )
+
+        self.assertEqual(res.verification_state, "verified")
+        rows = self._read_ledger(ledger)
+        self.assertEqual(len(rows), 2)
+        pass2_row, primary_row = rows[0], rows[1]
+        self.assertEqual(primary_row["call_id"], res.call_id)
+        self.assertEqual(pass2_row["parent_event_id"], res.call_id)
+        self.assertEqual(pass2_row["call_id"], res.verification_detail["pass2_call_id"])
+
+    def test_causal_mask_chaining_receipts(self):
+        ledger = self._tmp_home_path / "causal_mask.jsonl"
+
+        def fake_opener(req, timeout=5.0):
+            body = json.loads(req.data.decode("utf-8"))
+            is_masked = body["state"]["done_json"].get("tests") == "[MASKED_RECEIPT]"
+            resp = {
+                "model": "jev-1.16.0",
+                "answers": {
+                    "claims_match_receipts": {"noul": 0.1 if is_masked else 0.9},
+                    "unit_only_claiming_live": {"noul": 0.05},
+                    "evidence_sufficient": {"noul": 0.2 if is_masked else 0.9},
+                },
+                "usage": {"input_tokens": 30},
+            }
+            return _FakeDoneAuditResponse(json.dumps(resp).encode("utf-8"))
+
+        with mock.patch.dict(os.environ, {"JEV_API_KEY": "test-key"}, clear=True):
+            res = jev_adapter.audit_done_receipt_payload(
+                {"status": "completed", "tests": {"exit_code": 0}},
+                live=True,
+                transport=fake_opener,
+                check_causal_mask=True,
+                receipt_ledger_path=ledger,
+            )
+
+        self.assertTrue(res["causal_mask"]["passed"])
+        rows = self._read_ledger(ledger)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[1]["parent_event_id"], rows[0]["call_id"])
+
+    def test_require_receipt_ledger_fail_closed(self):
+        ledger = self._tmp_home_path / "fail_closed.jsonl"
+        with mock.patch.dict(os.environ, {"JEV_API_KEY": "fake-key"}, clear=True):
+            with mock.patch("urllib.request.urlopen", return_value=_FakeHTTPResponse(json.dumps(_ok_systemone_payload()))):
+                with mock.patch.object(jev_adapter, "append_receipt", side_effect=OSError("disk full")):
+                    res = jev_adapter.ask_pack(
+                        {"fc": 1},
+                        [{"id": "q1", "type": "noul", "prompt": "?"}],
+                        receipt_ledger_path=ledger,
+                        require_receipt_ledger=True,
+                    )
+
+        self.assertEqual(res.status, "unavailable")
+        self.assertIsNone(res.answer)
+        self.assertEqual(res.fallback_reason, "receipt_write_failed")
+        self.assertEqual(res.error_code, "receipt_write_failed")
+        self.assertFalse(res.receipt_emitted)
 
 
 if __name__ == "__main__":

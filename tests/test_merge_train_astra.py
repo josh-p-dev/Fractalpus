@@ -176,7 +176,7 @@ class TestM2601TrustBoundaryHijack(unittest.TestCase):
                 },
             )
 
-            # 1) --risk-gate must run host repo_root script (rc=7).
+            # 1) --risk-gate without explicit --astra-cmd skips cleanly (never executes branch or default external LLM).
             rc_risk_path = tmp / "risk_gate_receipt.json"
             rc_risk = merge_train.main([
                 "run",
@@ -187,15 +187,17 @@ class TestM2601TrustBoundaryHijack(unittest.TestCase):
                 "--risk-gate",
                 "--receipt-out", str(rc_risk_path),
             ])
-            self.assertEqual(rc_risk, 1)
+            self.assertEqual(rc_risk, 0)
             rec_risk = json.loads(rc_risk_path.read_text(encoding="utf-8"))
-            self.assertEqual(rec_risk["status"], "fail")
-            self.assertEqual(rec_risk["failure_stage"], "risk_gate")
-            self.assertEqual(rec_risk["risk_gate_result"]["returncode"], 7)
+            self.assertEqual(rec_risk["status"], "pass")
+            self.assertFalse(rec_risk["risk_gate_result"]["triggered"])
+            self.assertEqual(rec_risk["risk_gate_result"]["verdict"], "skipped")
+            self.assertEqual(rec_risk["risk_gate_result"]["reason"], "external_llm_unavailable")
+            self.assertFalse(rec_risk["risk_gate_result"]["would_block"])
             self.assertEqual(rec_risk["leaked_worktrees"], 0)
             self.assertEqual(rec_risk["leaked_refs"], 0)
 
-            # 2) --astra-audit --astra-policy gate must also run host repo_root script (rc=7).
+            # 2) --astra-audit --astra-policy gate without explicit --astra-cmd skips cleanly.
             rc_astra_path = tmp / "astra_gate_receipt.json"
             rc_astra = merge_train.main([
                 "run",
@@ -207,13 +209,34 @@ class TestM2601TrustBoundaryHijack(unittest.TestCase):
                 "--astra-policy", "gate",
                 "--receipt-out", str(rc_astra_path),
             ])
-            self.assertEqual(rc_astra, 1)
+            self.assertEqual(rc_astra, 0)
             rec_astra = json.loads(rc_astra_path.read_text(encoding="utf-8"))
-            self.assertEqual(rec_astra["status"], "fail")
-            self.assertEqual(rec_astra["failure_stage"], "astra_audit")
-            self.assertEqual(rec_astra["astra_audit_result"]["exit_code"], 7)
+            self.assertEqual(rec_astra["status"], "pass")
+            self.assertEqual(rec_astra["astra_audit_result"]["verdict"], "skipped")
+            self.assertEqual(rec_astra["astra_audit_result"]["reason"], "external_llm_unavailable")
+            self.assertFalse(rec_astra["astra_audit_result"]["would_block"])
             self.assertEqual(rec_astra["leaked_worktrees"], 0)
             self.assertEqual(rec_astra["leaked_refs"], 0)
+
+            # 3) Explicit --astra-cmd pointing to the trusted host script executes with shell=False and fails closed (rc=7).
+            rc_explicit_path = tmp / "explicit_gate_receipt.json"
+            rc_explicit = merge_train.main([
+                "run",
+                "--branches", "evil-branch",
+                "--base", "main",
+                "--repo-root", str(repo),
+                "--worktree-root", str(wt_root),
+                "--risk-gate",
+                "--astra-cmd", _py_cmd(host_script),
+                "--receipt-out", str(rc_explicit_path),
+            ])
+            self.assertEqual(rc_explicit, 1)
+            rec_explicit = json.loads(rc_explicit_path.read_text(encoding="utf-8"))
+            self.assertEqual(rec_explicit["status"], "fail")
+            self.assertEqual(rec_explicit["failure_stage"], "risk_gate")
+            self.assertEqual(rec_explicit["risk_gate_result"]["returncode"], 7)
+            self.assertEqual(rec_explicit["leaked_worktrees"], 0)
+            self.assertEqual(rec_explicit["leaked_refs"], 0)
 
 
 class TestM2602DedupCap(unittest.TestCase):
@@ -269,13 +292,11 @@ class TestM2602DedupCap(unittest.TestCase):
 
             self.assertTrue(counter_file.is_file())
             invocations = [json.loads(ln) for ln in counter_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
-            per_branch_counts = {f: 0 for f in ("f1.txt", "bad.txt", "f3.txt", "f4.txt")}
-            for inv in invocations:
-                for fname in inv["present"]:
-                    per_branch_counts[fname] += 1
-            for fname, count in per_branch_counts.items():
-                self.assertLessEqual(count, 1, f"branch file {fname} saw {count} Astra passes (expected <= 1)")
-            self.assertEqual(per_branch_counts["bad.txt"], 0)
+            seen_batches = [tuple(sorted(inv["present"])) for inv in invocations]
+            # Exact-batch dedup: no exact branch combination is ever audited twice, and bad.txt is never audited.
+            self.assertEqual(len(seen_batches), len(set(seen_batches)), f"duplicate batch audit: {seen_batches}")
+            for batch in seen_batches:
+                self.assertNotIn("bad.txt", batch)
 
     def test_bisect_after_astra_p1_failure_never_reinvokes_same_branch_sha(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1321,8 +1342,10 @@ class TestW11AstraRsiRegressions(unittest.TestCase):
                 )
 
             self.assertTrue(res.passed)
-            self.assertEqual(seen_timeouts, [55])
-            self.assertLess(seen_timeouts[0], 60)
+            self.assertEqual(seen_timeouts, [])
+            self.assertEqual(res.astra_audit_result["verdict"], "skipped")
+            self.assertEqual(res.astra_audit_result["reason"], "external_llm_unavailable")
+            self.assertFalse(res.astra_audit_result["would_block"])
 
     def test_p2_19_batch_astra_failure_does_not_falsely_implicate_clean_branches(self) -> None:
         with tempfile.TemporaryDirectory() as td:

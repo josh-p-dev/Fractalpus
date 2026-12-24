@@ -62,7 +62,7 @@ def _make_jev_transport(
 class TestJevProportionalEffortRouter(unittest.TestCase):
     def _route(self, **kwargs):
         with mock.patch.dict("os.environ", {"JEV_API_KEY": "test-placeholder-key"}, clear=False):
-            return jev_gates.resolve_proportional_sniper_effort(**kwargs)
+            return jev_gates.resolve_proportional_effort(**kwargs)
 
     def test_pass1_all_five_effort_tiers(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -343,7 +343,7 @@ class TestJevProportionalEffortRouter(unittest.TestCase):
             lines = ledger.read_text(encoding="utf-8").strip().splitlines()
             self.assertEqual(len(lines), 1)
             entry = json.loads(lines[0])
-            self.assertEqual(entry["record_type"], "astra_effort_route")
+            self.assertEqual(entry["record_type"], "effort_route")
             self.assertEqual(entry["effort"], "medium")
             self.assertEqual(entry["active_gear"], "cruise")
 
@@ -479,7 +479,7 @@ class TestInvokeAstraPortableEffortRouting(unittest.TestCase):
             self.assertEqual(meta["effort"], "skip")
             self.assertTrue(meta["skipped"])
             self.assertEqual(meta["effort_reason"], "mechanical_only_low_risk")
-            self.assertTrue((repo / ".ops" / "routing_ledger.jsonl").exists())
+            self.assertFalse((repo / ".ops" / "routing_ledger.jsonl").exists())
             self.assertIn("[SKIPPED BY JEV PROPORTIONAL EFFORT GATE]", out_md.read_text(encoding="utf-8"))
 
 

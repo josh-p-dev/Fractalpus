@@ -93,6 +93,7 @@ def _ask(
 ) -> Any:
     kwargs.setdefault("base_url", BASE_URL)
     kwargs.setdefault("max_retries", 0)
+    kwargs.setdefault("emit_receipt", False)
     return adapter.ask_pack(STATE, questions, opener=opener, **kwargs)
 
 

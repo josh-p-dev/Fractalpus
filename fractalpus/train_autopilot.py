@@ -1,25 +1,96 @@
-"""Zero-token PR autopilot, CI failure diagnosis, speculative stacking, and stall monitor."""
+"""Zero-token PR autopilot, CI failure diagnosis, speculative stacking, drain, and stall monitor."""
 
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import random
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 
 SUCCESS_CONCLUSIONS = frozenset({"SUCCESS", "SKIPPED", "NEUTRAL"})
 FAILURE_CONCLUSIONS = frozenset({"FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "CANCELLED"})
 DONE_STATES = frozenset({"DONE", "COMPLETED", "KILLED", "CLOSED", "MERGED"})
+
+_FAILING_STATES: frozenset[str] = frozenset({
+    "FAILURE",
+    "ERROR",
+    "TIMED_OUT",
+    "CANCELLED",
+    "ACTION_REQUIRED",
+    "STARTUP_FAILURE",
+    "STALE",
+})
+_PENDING_STATES: frozenset[str] = frozenset({
+    "PENDING",
+    "IN_PROGRESS",
+    "QUEUED",
+    "WAITING",
+    "REQUESTED",
+})
+_PASSING_STATES: frozenset[str] = frozenset({
+    "SUCCESS",
+    "NEUTRAL",
+    "SKIPPED",
+})
+
+SHARED_CONFIG_BARRIERS: frozenset[str] = frozenset({
+    "pyproject.toml",
+    "contract.sha256",
+    "plugin.json",
+    "fractalpus.config.json",
+    "hooks/hooks.json",
+    "hooks.json",
+})
+
+DEFAULT_SUBPROCESS_TIMEOUT = 60.0
+DEFAULT_GH_TIMEOUT = 30.0
+DEFAULT_MAX_BATCH_SIZE = 8
+DEFAULT_MAX_BISECT_DEPTH = 4
+DEFAULT_MAX_REBASE_ATTEMPTS = 2
+DEFAULT_PARALLEL_FETCH_WORKERS = 8
+
+GH_RATE_LIMIT_EXIT_CODE = 75
+RATE_LIMIT_BACKOFF_SCHEDULE: tuple[float, ...] = (2.0, 4.0, 8.0)
+RATE_LIMIT_MAX_RETRIES = 3
+RATE_LIMIT_MAX_BACKOFF_SECONDS = 60.0
+
+ZERO_SHA = "0000000000000000000000000000000000000000"
+
+_RATE_LIMIT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bHTTP\s+403\b", re.IGNORECASE),
+    re.compile(r"\bHTTP\s+429\b", re.IGNORECASE),
+    re.compile(r"\b403\s+Forbidden\b", re.IGNORECASE),
+    re.compile(r"\b429\s+Too\s+Many\s+Requests\b", re.IGNORECASE),
+    re.compile(r"API\s+rate\s+limit\s+exceeded", re.IGNORECASE),
+    re.compile(r"secondary\s+rate\s+limit", re.IGNORECASE),
+    re.compile(r"abuse\s+detection", re.IGNORECASE),
+    re.compile(r"rate\s+limit\s+exceeded", re.IGNORECASE),
+)
+
+_DEPENDS_ON_LINE_RE = re.compile(r"(?im)\bDepends-on\s*:\s*([^\n]+)")
+_PR_REF_RE = re.compile(r"#(\d+)\b")
+
+
+class RateLimitExceededError(RuntimeError):
+    """Raised when GitHub API HTTP 403/429 backoff retries are exhausted."""
+
+    exit_code: int = GH_RATE_LIMIT_EXIT_CODE
+
+    def __init__(self, message: str, *, attempts: int = 0) -> None:
+        super().__init__(message)
+        self.attempts = attempts
 
 
 @dataclass(frozen=True)
@@ -34,21 +105,21 @@ class CommandResult:
 CommandRunner = Callable[[list[str], str | None], CommandResult]
 
 
-DEFAULT_SUBPROCESS_TIMEOUT = 60.0
-ZERO_SHA = "0000000000000000000000000000000000000000"
-
-
 def _default_runner(
     cmd: list[str],
     cwd: str | None = None,
-    timeout: float = DEFAULT_SUBPROCESS_TIMEOUT,
+    timeout: float | None = None,
 ) -> CommandResult:
+    if timeout is None:
+        timeout = DEFAULT_GH_TIMEOUT if (cmd and cmd[0] == "gh") else DEFAULT_SUBPROCESS_TIMEOUT
     try:
         proc = subprocess.run(
             cmd,
             cwd=cwd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=timeout,
         )
@@ -65,12 +136,199 @@ def _default_runner(
     )
 
 
+def _default_drain_runner(
+    cmd: list[str],
+    *,
+    capture_output: bool = True,
+    text: bool = True,
+    check: bool = False,
+    timeout: float = DEFAULT_GH_TIMEOUT,
+) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            cmd,
+            capture_output=capture_output,
+            text=text,
+            encoding="utf-8",
+            errors="replace",
+            check=check,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=124,
+            stdout="",
+            stderr=f"Command timed out after {timeout}s: {cmd[0] if cmd else ''}",
+        )
+
+
+def _is_rate_limit_response(returncode: int, stdout: str, stderr: str) -> bool:
+    if returncode == 0:
+        return False
+    combined = f"{stderr or ''}\n{stdout or ''}"
+    return any(pat.search(combined) for pat in _RATE_LIMIT_PATTERNS)
+
+
+def _compute_backoff_delay(
+    retry_index: int,
+    *,
+    schedule: tuple[float, ...] = RATE_LIMIT_BACKOFF_SCHEDULE,
+    max_backoff: float = RATE_LIMIT_MAX_BACKOFF_SECONDS,
+    jitter_fn: Callable[[float], float] | None = None,
+) -> float:
+    if retry_index < len(schedule):
+        base = float(schedule[retry_index])
+    else:
+        base = float(schedule[-1]) * (2.0 ** (retry_index - len(schedule) + 1))
+    jitter = (
+        float(jitter_fn(base))
+        if jitter_fn is not None
+        else random.uniform(0.0, base * 0.25)
+    )
+    return min(max(0.0, base + jitter), float(max_backoff))
+
+
+def _invoke_gh_cmd_with_backoff(
+    cmd: list[str],
+    runner: CommandRunner,
+    *,
+    timeout: float = DEFAULT_GH_TIMEOUT,
+    max_retries: int = RATE_LIMIT_MAX_RETRIES,
+    schedule: tuple[float, ...] = RATE_LIMIT_BACKOFF_SCHEDULE,
+    max_backoff: float = RATE_LIMIT_MAX_BACKOFF_SECONDS,
+    sleep_fn: Callable[[float], None] | None = None,
+    jitter_fn: Callable[[float], float] | None = None,
+) -> CommandResult:
+    """Execute a gh command with unified timeout and HTTP 403/429 jittered backoff."""
+    sleeper = sleep_fn or time.sleep
+    attempts = 0
+    while True:
+        attempts += 1
+        if runner is _default_runner:
+            res = _default_runner(cmd, None, timeout=timeout)
+        else:
+            res = runner(cmd, None)
+        if not _is_rate_limit_response(res.returncode, res.stdout, res.stderr):
+            return res
+        if attempts > max_retries:
+            detail = (res.stderr or res.stdout or f"gh exited {res.returncode}").strip()
+            raise RateLimitExceededError(
+                f"GitHub rate limit persisted after {max_retries} retries: {detail}",
+                attempts=attempts,
+            )
+        delay = _compute_backoff_delay(
+            attempts - 1,
+            schedule=schedule,
+            max_backoff=max_backoff,
+            jitter_fn=jitter_fn,
+        )
+        sleeper(delay)
+
+
+def _invoke_drain_runner_with_backoff(
+    cmd: list[str],
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+    *,
+    timeout: float = DEFAULT_GH_TIMEOUT,
+    max_retries: int = RATE_LIMIT_MAX_RETRIES,
+    schedule: tuple[float, ...] = RATE_LIMIT_BACKOFF_SCHEDULE,
+    max_backoff: float = RATE_LIMIT_MAX_BACKOFF_SECONDS,
+    sleep_fn: Callable[[float], None] | None = None,
+    jitter_fn: Callable[[float], float] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Execute a drain subprocess command with 30s timeout and HTTP 403/429 backoff."""
+    sleeper = sleep_fn or time.sleep
+    attempts = 0
+    while True:
+        attempts += 1
+        if runner is _default_drain_runner:
+            proc = _default_drain_runner(
+                cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=timeout,
+            )
+        else:
+            proc = runner(cmd, capture_output=True, text=True, check=False)
+        if not _is_rate_limit_response(proc.returncode, proc.stdout or "", proc.stderr or ""):
+            return proc
+        if attempts > max_retries:
+            detail = (proc.stderr or proc.stdout or f"gh exited {proc.returncode}").strip()
+            raise RateLimitExceededError(
+                f"GitHub rate limit persisted after {max_retries} retries: {detail}",
+                attempts=attempts,
+            )
+        delay = _compute_backoff_delay(
+            attempts - 1,
+            schedule=schedule,
+            max_backoff=max_backoff,
+            jitter_fn=jitter_fn,
+        )
+        sleeper(delay)
+
+
+def _atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> None:
+    """Atomically write text using mkstemp in the target directory + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding=encoding) as handle:
+            handle.write(content)
+            handle.flush()
+            try:
+                os.fsync(handle.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
 def _is_valid_head_sha(sha: str) -> bool:
     return bool(re.fullmatch(r"[0-9a-fA-F]{7,64}", sha or ""))
+
+
+def _normalize_path_ntfs(raw_path: str) -> str:
+    """Normalize a file path for case-insensitive NTFS overlap comparison."""
+    norm = raw_path.strip().replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm = norm.lstrip("/")
+    norm = re.sub(r"/{2,}", "/", norm)
+    return norm.lower()
+
+
+def _is_config_barrier(norm_path: str) -> bool:
+    """Return True if a normalized path matches a shared config/schema barrier."""
+    if norm_path in SHARED_CONFIG_BARRIERS:
+        return True
+    basename = norm_path.rsplit("/", 1)[-1]
+    return basename in SHARED_CONFIG_BARRIERS
+
+
+def _extract_depends_on_edges(body: str) -> set[int]:
+    """Extract PR numbers referenced by `Depends-on: #N` lines in a PR body."""
+    deps: set[int] = set()
+    for match in _DEPENDS_ON_LINE_RE.finditer(body or ""):
+        for pr_match in _PR_REF_RE.finditer(match.group(1)):
+            deps.add(int(pr_match.group(1)))
+    return deps
 
 
 def _has_complete_file_evidence(pr_data: dict[str, Any]) -> tuple[bool, str | None]:
@@ -104,6 +362,283 @@ def _parse_pr_files(pr_data: dict[str, Any]) -> set[str]:
     return result
 
 
+class TrainGraph:
+    """Union-Find dependency graph over PRs for streaming merge trains.
+
+    Unions PRs when they share:
+    1. Normalized case-insensitive NTFS file paths.
+    2. Shared config/schema barriers (`SHARED_CONFIG_BARRIERS`).
+    3. `Depends-on: #<N>` PR body edges (when both PRs are in the graph).
+    """
+
+    def __init__(self, prs: Sequence[dict[str, Any]]) -> None:
+        self._prs: dict[int, dict[str, Any]] = {}
+        self._parent: dict[int, int] = {}
+        self._rank: dict[int, int] = {}
+        self._norm_files: dict[int, set[str]] = {}
+        self._barriers: dict[int, list[str]] = {}
+        self._deps: dict[int, list[int]] = {}
+        self._neighbors: dict[int, set[int]] = {}
+
+        for pr in prs:
+            num = int(pr["number"])
+            self._prs[num] = pr
+            self._parent[num] = num
+            self._rank[num] = 0
+            normed = {_normalize_path_ntfs(p) for p in _parse_pr_files(pr) if p.strip()}
+            self._norm_files[num] = normed
+            self._barriers[num] = sorted(p for p in normed if _is_config_barrier(p))
+            self._deps[num] = sorted(_extract_depends_on_edges(str(pr.get("body") or "")))
+            self._neighbors[num] = set()
+
+        self._build_edges()
+
+    @classmethod
+    def from_prs(cls, prs: Sequence[dict[str, Any]]) -> "TrainGraph":
+        return cls(prs)
+
+    def find(self, x: int) -> int:
+        root = x
+        while self._parent[root] != root:
+            root = self._parent[root]
+        while self._parent[x] != root:
+            nxt = self._parent[x]
+            self._parent[x] = root
+            x = nxt
+        return root
+
+    def union(self, a: int, b: int) -> None:
+        if a == b or a not in self._parent or b not in self._parent:
+            return
+        self._neighbors[a].add(b)
+        self._neighbors[b].add(a)
+        ra, rb = self.find(a), self.find(b)
+        if ra == rb:
+            return
+        if self._rank[ra] < self._rank[rb]:
+            ra, rb = rb, ra
+        self._parent[rb] = ra
+        if self._rank[ra] == self._rank[rb]:
+            self._rank[ra] += 1
+
+    def _build_edges(self) -> None:
+        nums = sorted(self._prs)
+
+        # 1. Normalized case-insensitive NTFS file overlaps.
+        file_owners: dict[str, list[int]] = {}
+        for num in nums:
+            for norm_path in self._norm_files[num]:
+                file_owners.setdefault(norm_path, []).append(num)
+        for owners in file_owners.values():
+            if len(owners) >= 2:
+                head = owners[0]
+                for other in owners[1:]:
+                    self.union(head, other)
+
+        # 2. Shared config/schema barriers.
+        barrier_prs = [num for num in nums if self._barriers[num]]
+        if len(barrier_prs) >= 2:
+            head = barrier_prs[0]
+            for other in barrier_prs[1:]:
+                self.union(head, other)
+
+        # 3. Depends-on: #<N> edges.
+        for num in nums:
+            for dep in self._deps[num]:
+                if dep in self._prs and dep != num:
+                    self.union(num, dep)
+
+    def components(self) -> list[list[int]]:
+        """Return sorted connected components of PR numbers."""
+        groups: dict[int, list[int]] = {}
+        for num in sorted(self._prs):
+            groups.setdefault(self.find(num), []).append(num)
+        return sorted(groups.values(), key=lambda c: c[0])
+
+    def singletons(self) -> list[list[int]]:
+        """Return connected components with |C| == 1."""
+        return [comp for comp in self.components() if len(comp) == 1]
+
+    def coupled_batches(
+        self,
+        *,
+        max_batch_size: int = DEFAULT_MAX_BATCH_SIZE,
+    ) -> list[list[int]]:
+        """Return connected components with |C| >= 2, chunked to max_batch_size."""
+        limit = max(1, int(max_batch_size))
+        batches: list[list[int]] = []
+        for comp in self.components():
+            if len(comp) < 2:
+                continue
+            for idx in range(0, len(comp), limit):
+                batches.append(comp[idx : idx + limit])
+        return batches
+
+    def overlap_matrix(self) -> dict[int, list[int]]:
+        """Return sorted neighbor list for each PR."""
+        return {num: sorted(self._neighbors[num]) for num in sorted(self._prs)}
+
+    def barriers_by_pr(self) -> dict[int, list[str]]:
+        return {num: list(self._barriers[num]) for num in sorted(self._prs)}
+
+    def dependencies(self) -> dict[int, list[int]]:
+        return {num: list(self._deps[num]) for num in sorted(self._prs)}
+
+
+def bisect_coupled_batch(
+    batch: Sequence[int],
+    evaluator: Callable[[list[int]], bool],
+    *,
+    max_batch_size: int = DEFAULT_MAX_BATCH_SIZE,
+    max_bisect_depth: int = DEFAULT_MAX_BISECT_DEPTH,
+) -> dict[str, Any]:
+    """Gate and bisect a coupled batch with bounded size and recursion depth."""
+    limit = max(1, int(max_batch_size))
+    depth_cap = max(0, int(max_bisect_depth))
+    items = list(batch)[:limit]
+    overflow = list(batch)[limit:]
+    passing: list[int] = []
+    failing: list[int] = []
+    max_depth_seen = 0
+    depth_limited = False
+
+    def _recurse(chunk: list[int], depth: int) -> None:
+        nonlocal max_depth_seen, depth_limited
+        if not chunk:
+            return
+        max_depth_seen = max(max_depth_seen, depth)
+        if evaluator(chunk):
+            passing.extend(chunk)
+            return
+        if len(chunk) == 1 or depth >= depth_cap:
+            if len(chunk) > 1 and depth >= depth_cap:
+                depth_limited = True
+            failing.extend(chunk)
+            return
+        mid = len(chunk) // 2
+        _recurse(chunk[:mid], depth + 1)
+        _recurse(chunk[mid:], depth + 1)
+
+    _recurse(items, 0)
+    return {
+        "passing": passing,
+        "failing": failing,
+        "overflow": overflow,
+        "max_batch_size": limit,
+        "max_bisect_depth": depth_cap,
+        "depth_reached": max_depth_seen,
+        "depth_limited": depth_limited,
+    }
+
+
+def _split_repo_owner_name(repo: str) -> tuple[str, str]:
+    parts = [p.strip() for p in repo.split("/", 1)]
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        raise ValueError(f"Expected repo in 'owner/name' format, got: {repo!r}")
+    return parts[0], parts[1]
+
+
+def update_branch_cas(
+    pr_number: int,
+    expected_head_sha: str,
+    *,
+    repo: str | None = None,
+    runner: CommandRunner | None = None,
+    max_attempts: int = DEFAULT_MAX_REBASE_ATTEMPTS,
+    sleep_fn: Callable[[float], None] | None = None,
+    jitter_fn: Callable[[float], float] | None = None,
+) -> dict[str, Any]:
+    """Zero-force-push CAS branch update via GitHub REST API `update-branch`.
+
+    Calls `PUT /repos/{owner}/{repo}/pulls/{number}/update-branch` with
+    `expected_head_sha` as a compare-and-swap guard. Never invokes `--force`
+    or `--force-with-lease`.
+    """
+    if not _is_valid_head_sha(expected_head_sha):
+        return {
+            "ok": False,
+            "pr": pr_number,
+            "expected_head_sha": expected_head_sha,
+            "attempts": 0,
+            "status": "invalid_head_sha",
+            "error": f"Invalid expected_head_sha: {expected_head_sha!r}",
+        }
+    if not repo:
+        return {
+            "ok": False,
+            "pr": pr_number,
+            "expected_head_sha": expected_head_sha,
+            "attempts": 0,
+            "status": "missing_repo",
+            "error": "repo (owner/name) is required for update-branch CAS",
+        }
+    try:
+        owner, repo_name = _split_repo_owner_name(repo)
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "pr": pr_number,
+            "expected_head_sha": expected_head_sha,
+            "attempts": 0,
+            "status": "invalid_repo",
+            "error": str(exc),
+        }
+
+    exec_runner: CommandRunner = runner or _default_runner
+    endpoint = f"/repos/{owner}/{repo_name}/pulls/{pr_number}/update-branch"
+    cmd = [
+        "gh",
+        "api",
+        "-X",
+        "PUT",
+        endpoint,
+        "-f",
+        f"expected_head_sha={expected_head_sha}",
+    ]
+
+    attempts_cap = max(1, int(max_attempts))
+    last_error = ""
+    for attempt in range(1, attempts_cap + 1):
+        res = _invoke_gh_cmd_with_backoff(
+            cmd,
+            exec_runner,
+            timeout=DEFAULT_GH_TIMEOUT,
+            sleep_fn=sleep_fn,
+            jitter_fn=jitter_fn,
+        )
+        if res.returncode == 0:
+            return {
+                "ok": True,
+                "pr": pr_number,
+                "expected_head_sha": expected_head_sha,
+                "attempts": attempt,
+                "status": "updated",
+                "endpoint": endpoint,
+                "error": None,
+            }
+        last_error = (res.stderr or res.stdout or f"gh api exited {res.returncode}").strip()
+        if "422" in last_error or "expected head sha" in last_error.lower():
+            return {
+                "ok": False,
+                "pr": pr_number,
+                "expected_head_sha": expected_head_sha,
+                "attempts": attempt,
+                "status": "cas_mismatch",
+                "endpoint": endpoint,
+                "error": last_error,
+            }
+
+    return {
+        "ok": False,
+        "pr": pr_number,
+        "expected_head_sha": expected_head_sha,
+        "attempts": attempts_cap,
+        "status": "failed",
+        "endpoint": endpoint,
+        "error": last_error,
+    }
+
+
 def _check_rollup_entry(entry: dict[str, Any]) -> tuple[bool, str]:
     """Return (is_ok, reason) for a single statusCheckRollup item."""
     name = str(entry.get("name") or entry.get("context") or "unknown")
@@ -124,6 +659,343 @@ def _check_rollup_entry(entry: dict[str, Any]) -> tuple[bool, str]:
         return True, ""
 
     return False, f"{name}:missing_status"
+
+
+def _classify_rollup(
+    rollup: list[dict[str, Any]] | None,
+) -> tuple[list[str], list[str], list[str]]:
+    """Classify statusCheckRollup entries into (failing, pending, passing) names."""
+    failing: list[str] = []
+    pending: list[str] = []
+    passing: list[str] = []
+    for item in rollup or []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or item.get("context") or "unknown")
+        if "state" in item and "conclusion" not in item:
+            state = str(item.get("state") or "").upper()
+            if state in _FAILING_STATES:
+                failing.append(name)
+            elif state in _PENDING_STATES or not state:
+                pending.append(name)
+            elif state in _PASSING_STATES:
+                passing.append(name)
+            else:
+                pending.append(name)
+        else:
+            status = str(item.get("status") or "").upper()
+            conclusion = str(item.get("conclusion") or "").upper()
+            if status != "COMPLETED":
+                pending.append(name)
+            elif conclusion in _FAILING_STATES:
+                failing.append(name)
+            elif conclusion in _PENDING_STATES or not conclusion:
+                pending.append(name)
+            elif conclusion in _PASSING_STATES:
+                passing.append(name)
+            else:
+                pending.append(name)
+    return failing, pending, passing
+
+
+def _repo_args(repo: str | None) -> list[str]:
+    return ["--repo", repo] if repo else []
+
+
+def _extract_merge_sha(data: dict[str, Any]) -> str | None:
+    mc = data.get("mergeCommit")
+    if isinstance(mc, dict):
+        oid = mc.get("oid")
+        return str(oid) if oid else None
+    return None
+
+
+def parse_pr_list(raw: Sequence[str]) -> list[int]:
+    """Parse space- and/or comma-separated PR numbers, deduplicating in order."""
+    seen: set[int] = set()
+    result: list[int] = []
+    for token in raw:
+        for part in str(token).split(","):
+            s = part.strip()
+            if not s:
+                continue
+            pr = int(s)
+            if pr not in seen:
+                seen.add(pr)
+                result.append(pr)
+    return result
+
+
+def drain_prs(
+    prs: list[int],
+    repo: str | None = None,
+    auto_merge: bool = False,
+    dry_run: bool = False,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    *,
+    timeout: float = DEFAULT_GH_TIMEOUT,
+    sleep_fn: Callable[[float], None] | None = None,
+    jitter_fn: Callable[[float], float] | None = None,
+) -> dict[str, Any]:
+    """Evaluate and drain a list of GitHub PR numbers in a single deterministic pass."""
+    run = runner or _default_drain_runner
+    repo_flags = _repo_args(repo)
+
+    buckets: dict[str, list[dict[str, Any]]] = {
+        "MERGED": [],
+        "IN_PROGRESS": [],
+        "FAILED": [],
+        "BLOCKED": [],
+    }
+    pr_records: list[dict[str, Any]] = []
+
+    for pr in prs:
+        view_cmd = [
+            "gh",
+            "pr",
+            "view",
+            str(pr),
+            *repo_flags,
+            "--json",
+            "number,state,isDraft,mergeable,mergeStateStatus,statusCheckRollup,headRefOid,mergeCommit",
+        ]
+        proc = _invoke_drain_runner_with_backoff(
+            view_cmd,
+            run,
+            timeout=timeout,
+            sleep_fn=sleep_fn,
+            jitter_fn=jitter_fn,
+        )
+        if proc.returncode != 0:
+            reason = (proc.stderr or proc.stdout or f"gh pr view exited {proc.returncode}").strip()
+            rec: dict[str, Any] = {"pr": pr, "category": "BLOCKED", "reason": reason}
+            buckets["BLOCKED"].append(rec)
+            pr_records.append(rec)
+            continue
+
+        try:
+            data = json.loads(proc.stdout or "")
+        except json.JSONDecodeError as exc:
+            rec = {"pr": pr, "category": "BLOCKED", "reason": f"invalid JSON from gh pr view: {exc}"}
+            buckets["BLOCKED"].append(rec)
+            pr_records.append(rec)
+            continue
+
+        state = str(data.get("state") or "").upper()
+        is_draft = bool(data.get("isDraft"))
+        mergeable = str(data.get("mergeable") or "").upper()
+        merge_state = str(data.get("mergeStateStatus") or "").upper()
+        head_sha = data.get("headRefOid")
+
+        if state == "MERGED":
+            rec = {
+                "pr": pr,
+                "category": "MERGED",
+                "action": "already_merged",
+                "merge_sha": _extract_merge_sha(data),
+                "head_sha": head_sha,
+            }
+            buckets["MERGED"].append(rec)
+            pr_records.append(rec)
+            continue
+
+        if state == "CLOSED":
+            rec = {"pr": pr, "category": "BLOCKED", "reason": "PR is closed", "head_sha": head_sha}
+            buckets["BLOCKED"].append(rec)
+            pr_records.append(rec)
+            continue
+
+        if is_draft:
+            rec = {"pr": pr, "category": "BLOCKED", "reason": "PR is draft", "head_sha": head_sha}
+            buckets["BLOCKED"].append(rec)
+            pr_records.append(rec)
+            continue
+
+        if mergeable == "CONFLICTING" or merge_state == "DIRTY":
+            rec = {"pr": pr, "category": "BLOCKED", "reason": "merge conflicts", "head_sha": head_sha}
+            buckets["BLOCKED"].append(rec)
+            pr_records.append(rec)
+            continue
+
+        failing, pending, _passing = _classify_rollup(data.get("statusCheckRollup"))
+
+        if failing:
+            rec = {
+                "pr": pr,
+                "category": "FAILED",
+                "failing_checks": failing,
+                "head_sha": head_sha,
+            }
+            buckets["FAILED"].append(rec)
+            pr_records.append(rec)
+            continue
+
+        if pending:
+            rec = {
+                "pr": pr,
+                "category": "IN_PROGRESS",
+                "pending_checks": pending,
+                "head_sha": head_sha,
+            }
+            if auto_merge:
+                if dry_run:
+                    rec["action"] = "dry_run_auto_merge"
+                else:
+                    if not head_sha:
+                        rec = {
+                            "pr": pr,
+                            "category": "BLOCKED",
+                            "reason": "missing headRefOid",
+                            "head_sha": head_sha,
+                        }
+                        buckets["BLOCKED"].append(rec)
+                        pr_records.append(rec)
+                        continue
+                    am_cmd = [
+                        "gh",
+                        "pr",
+                        "merge",
+                        str(pr),
+                        "--auto",
+                        "--squash",
+                        "--match-head-commit",
+                        str(head_sha),
+                        *repo_flags,
+                    ]
+                    am_proc = _invoke_drain_runner_with_backoff(
+                        am_cmd,
+                        run,
+                        timeout=timeout,
+                        sleep_fn=sleep_fn,
+                        jitter_fn=jitter_fn,
+                    )
+                    if am_proc.returncode == 0:
+                        rec["auto_merge_enabled"] = True
+                    else:
+                        rec["auto_merge_enabled"] = False
+                        rec["auto_merge_error"] = (
+                            am_proc.stderr
+                            or am_proc.stdout
+                            or f"gh pr merge --auto exited {am_proc.returncode}"
+                        ).strip()
+            buckets["IN_PROGRESS"].append(rec)
+            pr_records.append(rec)
+            continue
+
+        if merge_state == "BLOCKED":
+            rec = {"pr": pr, "category": "BLOCKED", "reason": "mergeStateStatus=BLOCKED", "head_sha": head_sha}
+            buckets["BLOCKED"].append(rec)
+            pr_records.append(rec)
+            continue
+
+        if mergeable == "UNKNOWN" and merge_state not in ("CLEAN", "HAS_HOOKS", "UNSTABLE"):
+            rec = {"pr": pr, "category": "BLOCKED", "reason": "mergeability UNKNOWN", "head_sha": head_sha}
+            buckets["BLOCKED"].append(rec)
+            pr_records.append(rec)
+            continue
+
+        if dry_run:
+            rec = {
+                "pr": pr,
+                "category": "MERGED",
+                "action": "dry_run_merge",
+                "merge_sha": None,
+                "dry_run": True,
+                "head_sha": head_sha,
+            }
+            buckets["MERGED"].append(rec)
+            pr_records.append(rec)
+            continue
+
+        if not head_sha:
+            rec = {"pr": pr, "category": "BLOCKED", "reason": "missing headRefOid", "head_sha": head_sha}
+            buckets["BLOCKED"].append(rec)
+            pr_records.append(rec)
+            continue
+
+        merge_cmd = [
+            "gh",
+            "pr",
+            "merge",
+            str(pr),
+            "--squash",
+            "--match-head-commit",
+            str(head_sha),
+            *repo_flags,
+        ]
+        merge_proc = _invoke_drain_runner_with_backoff(
+            merge_cmd,
+            run,
+            timeout=timeout,
+            sleep_fn=sleep_fn,
+            jitter_fn=jitter_fn,
+        )
+        if merge_proc.returncode != 0:
+            reason = (
+                merge_proc.stderr
+                or merge_proc.stdout
+                or f"gh pr merge exited {merge_proc.returncode}"
+            ).strip()
+            rec = {"pr": pr, "category": "BLOCKED", "reason": reason, "head_sha": head_sha}
+            buckets["BLOCKED"].append(rec)
+            pr_records.append(rec)
+            continue
+
+        post_state = "UNKNOWN"
+        merge_sha: str | None = None
+        sha_proc = _invoke_drain_runner_with_backoff(
+            ["gh", "pr", "view", str(pr), *repo_flags, "--json", "state,mergeCommit"],
+            run,
+            timeout=timeout,
+            sleep_fn=sleep_fn,
+            jitter_fn=jitter_fn,
+        )
+        if sha_proc.returncode == 0:
+            try:
+                sha_data = json.loads(sha_proc.stdout or "")
+                post_state = str(sha_data.get("state") or "UNKNOWN").upper()
+                merge_sha = _extract_merge_sha(sha_data)
+            except json.JSONDecodeError:
+                post_state = "UNKNOWN"
+                merge_sha = None
+
+        if post_state == "MERGED":
+            rec = {
+                "pr": pr,
+                "category": "MERGED",
+                "action": "merged",
+                "merge_sha": merge_sha,
+                "head_sha": head_sha,
+            }
+            buckets["MERGED"].append(rec)
+            pr_records.append(rec)
+        else:
+            rec = {
+                "pr": pr,
+                "category": "IN_PROGRESS",
+                "reason": f"merge command succeeded but state={post_state}",
+                "merge_sha": merge_sha,
+                "head_sha": head_sha,
+            }
+            buckets["IN_PROGRESS"].append(rec)
+            pr_records.append(rec)
+
+    counts = {k: len(v) for k, v in buckets.items()}
+    return {
+        "schema_version": "1.0",
+        "repo": repo,
+        "dry_run": dry_run,
+        "auto_merge": auto_merge,
+        "prs": pr_records,
+        "MERGED": buckets["MERGED"],
+        "IN_PROGRESS": buckets["IN_PROGRESS"],
+        "FAILED": buckets["FAILED"],
+        "BLOCKED": buckets["BLOCKED"],
+        "counts": counts,
+    }
+
+
+drain_queue = drain_prs
 
 
 def _has_receipt(pr_data: dict[str, Any], receipt: str) -> bool:
@@ -147,7 +1019,6 @@ def _has_receipt(pr_data: dict[str, Any], receipt: str) -> bool:
             if isinstance(val, str) and val.strip().upper() in {"PASS", "PASSED", "OK", "TRUE"}:
                 return True
 
-    # Check-runs in statusCheckRollup are bound to headRefOid by GitHub.
     for entry in pr_data.get("statusCheckRollup") or []:
         name = str(entry.get("name") or entry.get("context") or "").strip()
         if name == receipt or name == f"receipt:{receipt}":
@@ -155,7 +1026,6 @@ def _has_receipt(pr_data: dict[str, Any], receipt: str) -> bool:
             if ok:
                 return True
 
-    # Body receipts must be explicitly SHA-pinned to headRefOid.
     body = str(pr_data.get("body") or "")
     pattern = re.compile(
         rf"(?im)^\s*{re.escape(receipt)}\s*[:=]\s*(?:PASS|PASSED|OK|TRUE)\b[^\n]*\bsha\s*[:=]\s*([0-9a-fA-F]{{7,64}})\b"
@@ -190,7 +1060,7 @@ class PREvaluation:
 
 
 class AutopilotEngine:
-    """Zero-token PR state machine with stale-CI guard and overlap detection."""
+    """Zero-token streaming PR state machine with TrainGraph and CAS auto-rebase."""
 
     def __init__(
         self,
@@ -202,11 +1072,17 @@ class AutopilotEngine:
         required_receipts: list[str] | None = None,
         require_checks: bool = True,
         dry_run: bool = True,
-        interval: float = 15.0,
+        interval: float = 0.0,
         max_cycles: int | None = None,
+        max_batch_size: int = DEFAULT_MAX_BATCH_SIZE,
+        max_bisect_depth: int = DEFAULT_MAX_BISECT_DEPTH,
+        max_rebase_attempts: int = DEFAULT_MAX_REBASE_ATTEMPTS,
+        auto_rebase: bool = False,
+        gh_timeout: float = DEFAULT_GH_TIMEOUT,
         runner: CommandRunner | None = None,
         gh_runner: CommandRunner | None = None,
         sleep_fn: Callable[[float], None] | None = None,
+        jitter_fn: Callable[[float], float] | None = None,
         event_sink: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.repo = repo
@@ -218,8 +1094,14 @@ class AutopilotEngine:
         self.dry_run = dry_run
         self.interval = interval
         self.max_cycles = max_cycles
+        self.max_batch_size = max(1, int(max_batch_size))
+        self.max_bisect_depth = max(0, int(max_bisect_depth))
+        self.max_rebase_attempts = max(1, int(max_rebase_attempts))
+        self.auto_rebase = auto_rebase
+        self.gh_timeout = gh_timeout
         self.runner: CommandRunner = gh_runner or runner or _default_runner
         self.sleep_fn: Callable[[float], None] = sleep_fn or time.sleep
+        self.jitter_fn = jitter_fn
         self.event_sink = event_sink
 
     def _emit(self, event: dict[str, Any]) -> dict[str, Any]:
@@ -232,18 +1114,30 @@ class AutopilotEngine:
         cmd = ["gh", *args]
         if self.repo and "--repo" not in args:
             cmd.extend(["--repo", self.repo])
-        return self.runner(cmd, None)
+        return _invoke_gh_cmd_with_backoff(
+            cmd,
+            self.runner,
+            timeout=self.gh_timeout,
+            sleep_fn=self.sleep_fn,
+            jitter_fn=self.jitter_fn,
+        )
 
     def fetch_candidate_prs(self) -> list[dict[str, Any]]:
-        fields = "number,headRefOid,headRefName,mergeable,statusCheckRollup,files,body,state"
+        fields = "number,headRefOid,headRefName,isDraft,mergeable,mergeStateStatus,statusCheckRollup,files,body,state"
         if self.pr_numbers:
-            prs: list[dict[str, Any]] = []
-            for num in self.pr_numbers:
+            pr_nums = list(self.pr_numbers)
+            max_workers = min(DEFAULT_PARALLEL_FETCH_WORKERS, max(1, len(pr_nums)))
+
+            def _fetch_one(num: int) -> dict[str, Any]:
                 res = self._gh(["pr", "view", str(num), "--json", fields])
                 if res.returncode != 0:
                     raise RuntimeError(f"gh pr view {num} failed: {res.stderr.strip()}")
-                prs.append(json.loads(res.stdout))
-            return prs
+                return json.loads(res.stdout)
+
+            if max_workers == 1:
+                return [_fetch_one(pr_nums[0])]
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                return list(pool.map(_fetch_one, pr_nums))
 
         res = self._gh(["pr", "list", "--state", "open", "--json", fields])
         if res.returncode != 0:
@@ -258,17 +1152,21 @@ class AutopilotEngine:
 
     @staticmethod
     def compute_overlap_matrix(prs: list[dict[str, Any]]) -> dict[int, list[int]]:
-        files_by_pr: dict[int, set[str]] = {
-            int(pr["number"]): _parse_pr_files(pr) for pr in prs
-        }
-        overlaps: dict[int, list[int]] = {num: [] for num in files_by_pr}
-        nums = sorted(files_by_pr)
-        for i, num_a in enumerate(nums):
-            for num_b in nums[i + 1 :]:
-                if files_by_pr[num_a] & files_by_pr[num_b]:
-                    overlaps[num_a].append(num_b)
-                    overlaps[num_b].append(num_a)
-        return overlaps
+        return TrainGraph(prs).overlap_matrix()
+
+    def build_train_graph(self, prs: list[dict[str, Any]]) -> TrainGraph:
+        return TrainGraph(prs)
+
+    def rebase_pr_cas(self, pr_number: int, expected_head_sha: str) -> dict[str, Any]:
+        return update_branch_cas(
+            pr_number,
+            expected_head_sha,
+            repo=self.repo,
+            runner=self.runner,
+            max_attempts=self.max_rebase_attempts,
+            sleep_fn=self.sleep_fn,
+            jitter_fn=self.jitter_fn,
+        )
 
     def evaluate_pr(
         self,
@@ -280,7 +1178,11 @@ class AutopilotEngine:
         num = int(pr_data["number"])
         head_sha = str(pr_data.get("headRefOid") or "")
         mergeable = str(pr_data.get("mergeable") or "UNKNOWN")
+        merge_state = str(pr_data.get("mergeStateStatus") or "").upper()
         reasons: list[str] = []
+
+        if bool(pr_data.get("isDraft")):
+            reasons.append("PR_IS_DRAFT")
 
         if not _is_valid_head_sha(head_sha):
             reasons.append("missing_head_sha" if not head_sha else f"invalid_head_sha:{head_sha}")
@@ -290,6 +1192,9 @@ class AutopilotEngine:
 
         if mergeable != "MERGEABLE":
             reasons.append(f"not_mergeable:{mergeable}")
+
+        if merge_state == "DIRTY":
+            reasons.append("merge_state:DIRTY")
 
         files_ok, files_reason = _has_complete_file_evidence(pr_data)
         if not files_ok and files_reason:
@@ -321,11 +1226,41 @@ class AutopilotEngine:
 
     def run_cycle(self) -> list[dict[str, Any]]:
         prs = self.fetch_candidate_prs()
-        overlaps = self.compute_overlap_matrix(prs)
+        graph = TrainGraph(prs)
+        overlaps = graph.overlap_matrix()
+        coupled_batches = graph.coupled_batches(max_batch_size=self.max_batch_size)
         events: list[dict[str, Any]] = []
+
+        # Emit coupled batch metadata for components with |C| >= 2.
+        coupled_pr_set: set[int] = set()
+        for batch in coupled_batches:
+            coupled_pr_set.update(batch)
 
         for pr in prs:
             num = int(pr["number"])
+            merge_state = str(pr.get("mergeStateStatus") or "").upper()
+            head_sha = str(pr.get("headRefOid") or "")
+
+            if (
+                self.auto_rebase
+                and not self.dry_run
+                and merge_state == "BEHIND"
+                and _is_valid_head_sha(head_sha)
+                and num not in coupled_pr_set
+            ):
+                rebase_res = self.rebase_pr_cas(num, head_sha)
+                events.append(
+                    self._emit(
+                        {
+                            "event": "PR_REBASE_CAS" if rebase_res["ok"] else "PR_REBASE_FAILED",
+                            "pr": num,
+                            "head_sha": head_sha,
+                            "result": rebase_res,
+                        }
+                    )
+                )
+                continue
+
             ev = self.evaluate_pr(
                 pr,
                 expected_sha=self.expected_shas.get(num),
@@ -369,6 +1304,8 @@ class AutopilotEngine:
                 )
                 continue
 
+            # Immediate disjoint singleton stream-merge: merge all ready singletons
+            # in the same cycle without a 1-merge break or inter-merge sleep.
             res = self._gh(
                 [
                     "pr",
@@ -390,8 +1327,6 @@ class AutopilotEngine:
                         }
                     )
                 )
-                # Stop after 1 merge per cycle so the next cycle re-fetches fresh PR state & checks.
-                break
             else:
                 events.append(
                     self._emit(
@@ -414,7 +1349,8 @@ class AutopilotEngine:
             all_events.extend(self.run_cycle())
             if limit is not None and cycle >= limit:
                 break
-            self.sleep_fn(self.interval)
+            if self.interval > 0:
+                self.sleep_fn(self.interval)
         return all_events
 
 
@@ -477,6 +1413,8 @@ def diagnose_failed_pr(
     output_dir: str | Path | None = None,
     runner: CommandRunner | None = None,
     gh_runner: CommandRunner | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+    jitter_fn: Callable[[float], float] | None = None,
 ) -> dict[str, Any]:
     """Fetch failed CI job logs for a PR and emit structured diagnosis + sniper brief."""
     exec_runner: CommandRunner = gh_runner or runner or _default_runner
@@ -491,7 +1429,13 @@ def diagnose_failed_pr(
     if repo:
         view_cmd.extend(["--repo", repo])
 
-    view_res = exec_runner(view_cmd, None)
+    view_res = _invoke_gh_cmd_with_backoff(
+        view_cmd,
+        exec_runner,
+        timeout=DEFAULT_GH_TIMEOUT,
+        sleep_fn=sleep_fn,
+        jitter_fn=jitter_fn,
+    )
     if view_res.returncode != 0:
         raise RuntimeError(f"gh pr view {pr_number} failed: {view_res.stderr.strip()}")
     pr_data = json.loads(view_res.stdout)
@@ -518,7 +1462,13 @@ def diagnose_failed_pr(
         log_cmd = ["gh", "run", "view", run_id, "--log-failed"]
         if repo:
             log_cmd.extend(["--repo", repo])
-        log_res = exec_runner(log_cmd, None)
+        log_res = _invoke_gh_cmd_with_backoff(
+            log_cmd,
+            exec_runner,
+            timeout=DEFAULT_GH_TIMEOUT,
+            sleep_fn=sleep_fn,
+            jitter_fn=jitter_fn,
+        )
         if log_res.returncode == 0 and log_res.stdout:
             combined_logs.append(log_res.stdout)
 
@@ -537,9 +1487,9 @@ def diagnose_failed_pr(
     if output_dir is not None:
         out_path = Path(output_dir)
         out_path.mkdir(parents=True, exist_ok=True)
-        (out_path / "diagnosis.json").write_text(
+        _atomic_write_text(
+            out_path / "diagnosis.json",
             json.dumps(diagnosis, indent=2) + "\n",
-            encoding="utf-8",
         )
         brief_lines = [
             f"# Sniper Brief: PR #{diagnosis['pr_number']}",
@@ -558,7 +1508,10 @@ def diagnose_failed_pr(
             *[f"- `{path}`" for path in affected_files],
             "",
         ]
-        (out_path / "sniper_brief.md").write_text("\n".join(brief_lines), encoding="utf-8")
+        _atomic_write_text(
+            out_path / "sniper_brief.md",
+            "\n".join(brief_lines),
+        )
 
     return diagnosis
 
@@ -757,7 +1710,6 @@ class HeartbeatStallMonitor:
 
 
 def _run_self_test() -> int:
-    # 1. AutopilotEngine: stale SHA, overlap, and dry-run/execute
     merged_cmds: list[list[str]] = []
 
     def mock_gh(cmd: list[str], _cwd: str | None) -> CommandResult:
@@ -820,7 +1772,6 @@ def _run_self_test() -> int:
     assert events[1]["event"] == "PR_MERGED" and events[1]["pr"] == 101
     assert len(merged_cmds) == 1
 
-    # 2. diagnose_failed_pr
     with tempfile.TemporaryDirectory() as tmp:
         diag = diagnose_failed_pr(201, output_dir=tmp, gh_runner=mock_gh)
         assert diag["failed_nodeids"] == ["tests/test_mod.py::test_x"]
@@ -828,7 +1779,6 @@ def _run_self_test() -> int:
         assert (Path(tmp) / "diagnosis.json").exists()
         assert (Path(tmp) / "sniper_brief.md").exists()
 
-    # 3. build_speculative_stack (fail-closed on conflict)
     git_calls: list[list[str]] = []
 
     def mock_git(cmd: list[str], _cwd: str | None) -> CommandResult:
@@ -843,7 +1793,6 @@ def _run_self_test() -> int:
     assert any(c[:3] == ["git", "merge", "--abort"] for c in git_calls)
     assert any(c[:3] == ["git", "worktree", "remove"] for c in git_calls)
 
-    # 4. HeartbeatStallMonitor
     mon = HeartbeatStallMonitor(stall_seconds=90.0, now_fn=lambda: 1000.0)
     alerts = mon.check_stalls(
         [
@@ -1004,6 +1953,153 @@ def release_run(
     return ctrl.run()
 
 
+def build_drain_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="fractalpus.train_autopilot drain",
+        description="One-pass deterministic GitHub PR merge queue drain.",
+    )
+    parser.add_argument(
+        "--prs",
+        nargs="+",
+        required=True,
+        help="PR numbers (space- or comma-separated).",
+    )
+    parser.add_argument(
+        "--repo",
+        default=None,
+        help="GitHub repository (owner/name).",
+    )
+    parser.add_argument(
+        "--auto-merge",
+        action="store_true",
+        help="Enable GitHub auto-merge (--auto --squash) for IN_PROGRESS PRs.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Evaluate PRs without executing gh pr merge.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit JSON receipt to stdout (always emitted for machine readability).",
+    )
+    return parser
+
+
+def run_drain_cli(argv: list[str] | None = None) -> int:
+    """Frozen cross-L3 CLI entrypoint for deterministic merge queue draining."""
+    parser = build_drain_parser()
+    args = parser.parse_args(argv)
+    prs = parse_pr_list(args.prs)
+    try:
+        receipt = drain_prs(
+            prs=prs,
+            repo=args.repo,
+            auto_merge=args.auto_merge,
+            dry_run=args.dry_run,
+        )
+    except RateLimitExceededError as exc:
+        print(
+            json.dumps(
+                {
+                    "error": str(exc),
+                    "exit_code": GH_RATE_LIMIT_EXIT_CODE,
+                    "attempts": exc.attempts,
+                },
+                indent=2,
+            ),
+            flush=True,
+        )
+        return GH_RATE_LIMIT_EXIT_CODE
+    print(json.dumps(receipt, indent=2), flush=True)
+    if args.dry_run:
+        return 0
+    counts = receipt["counts"]
+    return 0 if (counts["FAILED"] == 0 and counts["BLOCKED"] == 0) else 1
+
+
+def build_stream_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="fractalpus.train_autopilot stream",
+        description="Streaming PR autopilot with TrainGraph and CAS auto-rebase.",
+    )
+    parser.add_argument("--repo", default=None)
+    parser.add_argument("--pr", type=int, action="append", dest="prs")
+    parser.add_argument("--prs", nargs="+", default=None, dest="prs_raw")
+    parser.add_argument("--branch-prefix", default=None)
+    parser.add_argument("--require-receipt", action="append", dest="receipts")
+    parser.add_argument("--interval", type=float, default=0.0)
+    parser.add_argument("--max-cycles", type=int, default=1)
+    parser.add_argument("--once", action="store_true")
+    parser.add_argument("--max-batch-size", type=int, default=DEFAULT_MAX_BATCH_SIZE)
+    parser.add_argument("--max-bisect-depth", type=int, default=DEFAULT_MAX_BISECT_DEPTH)
+    parser.add_argument("--max-rebase-attempts", type=int, default=DEFAULT_MAX_REBASE_ATTEMPTS)
+    parser.add_argument("--auto-rebase", action="store_true")
+    parser.add_argument(
+        "--execute",
+        action="store_true",
+        help="Opt-in to live merging (defaults to dry-run).",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit JSON result payload to stdout.",
+    )
+    return parser
+
+
+def run_stream_cli(argv: list[str] | None = None) -> int:
+    """Frozen cross-L3 CLI entrypoint for streaming PR autopilot (dry-run by default)."""
+    parser = build_stream_parser()
+    args = parser.parse_args(argv)
+    pr_nums: list[int] = []
+    if args.prs:
+        pr_nums.extend(int(p) for p in args.prs)
+    if args.prs_raw:
+        for p in parse_pr_list(args.prs_raw):
+            if p not in pr_nums:
+                pr_nums.append(p)
+
+    engine = AutopilotEngine(
+        repo=args.repo,
+        pr_numbers=pr_nums or None,
+        branch_prefix=args.branch_prefix,
+        required_receipts=args.receipts,
+        dry_run=not args.execute,
+        interval=args.interval,
+        max_cycles=args.max_cycles,
+        max_batch_size=args.max_batch_size,
+        max_bisect_depth=args.max_bisect_depth,
+        max_rebase_attempts=args.max_rebase_attempts,
+        auto_rebase=args.auto_rebase,
+    )
+    try:
+        events = engine.run(once=args.once or (args.max_cycles == 1))
+    except RateLimitExceededError as exc:
+        err_payload = {
+            "error": str(exc),
+            "exit_code": GH_RATE_LIMIT_EXIT_CODE,
+            "attempts": exc.attempts,
+        }
+        print(json.dumps(err_payload, indent=2), flush=True)
+        return GH_RATE_LIMIT_EXIT_CODE
+
+    payload = {
+        "dry_run": not args.execute,
+        "execute": bool(args.execute),
+        "events": events,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2), flush=True)
+    else:
+        print(json.dumps(events, indent=2), flush=True)
+    if not args.execute:
+        return 0
+    has_failure = any(e.get("event") in {"PR_MERGE_FAILED", "PR_REBASE_FAILED"} for e in events)
+    return 1 if has_failure else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="fractalpus.train_autopilot")
     parser.add_argument("--self-test", action="store_true", help="Run offline self-tests")
@@ -1030,6 +2126,29 @@ def main(argv: list[str] | None = None) -> int:
     p_stack.add_argument("--target-ref", default="refs/heads/speculative/next")
     p_stack.add_argument("--repo-dir", default=".")
 
+    p_drain = sub.add_parser("drain", help="One-pass deterministic merge queue drain")
+    p_drain.add_argument("--prs", nargs="+", required=True)
+    p_drain.add_argument("--repo", default=None)
+    p_drain.add_argument("--auto-merge", action="store_true")
+    p_drain.add_argument("--dry-run", action="store_true")
+    p_drain.add_argument("--json", action="store_true")
+
+    p_stream = sub.add_parser("stream", help="Streaming PR autopilot (dry-run default)")
+    p_stream.add_argument("--repo", default=None)
+    p_stream.add_argument("--pr", type=int, action="append", dest="prs")
+    p_stream.add_argument("--prs", nargs="+", default=None, dest="prs_raw")
+    p_stream.add_argument("--branch-prefix", default=None)
+    p_stream.add_argument("--require-receipt", action="append", dest="receipts")
+    p_stream.add_argument("--interval", type=float, default=0.0)
+    p_stream.add_argument("--max-cycles", type=int, default=1)
+    p_stream.add_argument("--once", action="store_true")
+    p_stream.add_argument("--max-batch-size", type=int, default=DEFAULT_MAX_BATCH_SIZE)
+    p_stream.add_argument("--max-bisect-depth", type=int, default=DEFAULT_MAX_BISECT_DEPTH)
+    p_stream.add_argument("--max-rebase-attempts", type=int, default=DEFAULT_MAX_REBASE_ATTEMPTS)
+    p_stream.add_argument("--auto-rebase", action="store_true")
+    p_stream.add_argument("--execute", action="store_true")
+    p_stream.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
     if args.self_test:
         return _run_self_test()
@@ -1044,12 +2163,20 @@ def main(argv: list[str] | None = None) -> int:
             interval=args.interval,
             max_cycles=args.max_cycles,
         )
-        events = engine.run(once=args.once)
+        try:
+            events = engine.run(once=args.once)
+        except RateLimitExceededError as exc:
+            print(json.dumps({"error": str(exc), "exit_code": GH_RATE_LIMIT_EXIT_CODE}, indent=2))
+            return GH_RATE_LIMIT_EXIT_CODE
         print(json.dumps(events, indent=2))
         return 0
 
     if args.command == "diagnose-pr":
-        diag = diagnose_failed_pr(args.pr, repo=args.repo, output_dir=args.output_dir)
+        try:
+            diag = diagnose_failed_pr(args.pr, repo=args.repo, output_dir=args.output_dir)
+        except RateLimitExceededError as exc:
+            print(json.dumps({"error": str(exc), "exit_code": GH_RATE_LIMIT_EXIT_CODE}, indent=2))
+            return GH_RATE_LIMIT_EXIT_CODE
         print(json.dumps(diag, indent=2))
         return 0
 
@@ -1062,6 +2189,45 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
+
+    if args.command == "drain":
+        fwd: list[str] = ["--prs", *args.prs]
+        if args.repo is not None:
+            fwd.extend(["--repo", args.repo])
+        if args.auto_merge:
+            fwd.append("--auto-merge")
+        if args.dry_run:
+            fwd.append("--dry-run")
+        if args.json:
+            fwd.append("--json")
+        return run_drain_cli(fwd)
+
+    if args.command == "stream":
+        fwd_stream: list[str] = []
+        if args.repo is not None:
+            fwd_stream.extend(["--repo", args.repo])
+        for p in args.prs or []:
+            fwd_stream.extend(["--pr", str(p)])
+        if args.prs_raw:
+            fwd_stream.extend(["--prs", *args.prs_raw])
+        if args.branch_prefix is not None:
+            fwd_stream.extend(["--branch-prefix", args.branch_prefix])
+        for r in args.receipts or []:
+            fwd_stream.extend(["--require-receipt", r])
+        fwd_stream.extend(["--interval", str(args.interval)])
+        fwd_stream.extend(["--max-cycles", str(args.max_cycles)])
+        if args.once:
+            fwd_stream.append("--once")
+        fwd_stream.extend(["--max-batch-size", str(args.max_batch_size)])
+        fwd_stream.extend(["--max-bisect-depth", str(args.max_bisect_depth)])
+        fwd_stream.extend(["--max-rebase-attempts", str(args.max_rebase_attempts)])
+        if args.auto_rebase:
+            fwd_stream.append("--auto-rebase")
+        if args.execute:
+            fwd_stream.append("--execute")
+        if args.json:
+            fwd_stream.append("--json")
+        return run_stream_cli(fwd_stream)
 
     parser.print_help()
     return 0

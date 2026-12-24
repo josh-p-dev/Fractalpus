@@ -6,9 +6,11 @@ import io
 import json
 import sys
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -18,6 +20,9 @@ from scripts.rolling_ledger import (
     DEFAULT_BUDGET_TOKENS,
     VALID_TYPES,
     RollingLedger,
+    _file_lock,
+    _lock_path_for,
+    _write_jsonl,
     estimate_tokens,
     main,
 )
@@ -285,6 +290,130 @@ class TestRollingLedger(unittest.TestCase):
         default_render = buf.getvalue()
         self.assertIn("# Default Render", default_render)
         self.assertIn("Hot window: 2 entries", default_render)
+
+    def test_write_jsonl_creates_sidecar_lock_and_leaves_no_tmp(self) -> None:
+        payload = [{"id": "a1", "type": "decision", "content": "atomic write ok"}]
+        _write_jsonl(self.ledger_path, payload)
+
+        self.assertTrue(_lock_path_for(self.ledger_path).exists())
+        self.assertEqual(list(self.ledger_path.parent.glob("*.tmp")), [])
+        reloaded = RollingLedger(self.ledger_path, self.graveyard_path).load_active()
+        self.assertEqual(reloaded, payload)
+
+    def test_write_jsonl_cleans_temp_and_preserves_target_on_replace_error(self) -> None:
+        original = [{"id": "orig1", "type": "decision", "content": "must survive"}]
+        _write_jsonl(self.ledger_path, original)
+
+        with mock.patch(
+            "scripts.rolling_ledger.os.replace",
+            side_effect=OSError("simulated replace failure"),
+        ):
+            with self.assertRaises(OSError):
+                _write_jsonl(
+                    self.ledger_path,
+                    [{"id": "new1", "type": "receipt", "content": "should not land"}],
+                )
+
+        self.assertEqual(list(self.ledger_path.parent.glob("*.tmp")), [])
+        reloaded = RollingLedger(self.ledger_path, self.graveyard_path).load_active()
+        self.assertEqual(reloaded, original)
+
+    def test_write_jsonl_cleans_temp_and_preserves_target_on_serialize_error(self) -> None:
+        original = [{"id": "orig2", "type": "decision", "content": "still intact"}]
+        _write_jsonl(self.ledger_path, original)
+
+        with self.assertRaises(TypeError):
+            _write_jsonl(self.ledger_path, [{"id": "bad", "obj": object()}])
+
+        self.assertEqual(list(self.ledger_path.parent.glob("*.tmp")), [])
+        reloaded = RollingLedger(self.ledger_path, self.graveyard_path).load_active()
+        self.assertEqual(reloaded, original)
+
+    def test_file_lock_times_out_when_contended_on_windows(self) -> None:
+        if sys.platform != "win32":
+            self.skipTest("bounded non-blocking retry uses msvcrt on Windows")
+
+        errors: list[BaseException] = []
+
+        def _contender() -> None:
+            try:
+                with _file_lock(self.ledger_path, timeout_s=0.05):
+                    pass
+            except BaseException as exc:  # pragma: no cover - captured for assertion
+                errors.append(exc)
+
+        with _file_lock(self.ledger_path, timeout_s=1.0):
+            thread = threading.Thread(target=_contender)
+            thread.start()
+            thread.join(timeout=2.0)
+
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], TimeoutError)
+
+    def test_concurrent_appends_and_compacts_preserve_jsonl_integrity(self) -> None:
+        ledger = RollingLedger(self.ledger_path, self.graveyard_path, budget_tokens=10_000)
+        threads_count = 6
+        per_thread = 15
+        errors: list[BaseException] = []
+
+        def _append_worker(worker_idx: int) -> None:
+            try:
+                for i in range(per_thread):
+                    ledger.append(
+                        "receipt",
+                        f"worker-{worker_idx}-item-{i}",
+                        auto_compact=False,
+                    )
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=_append_worker, args=(idx,))
+            for idx in range(threads_count)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+
+        self.assertEqual(errors, [])
+        active = ledger.load_active()
+        self.assertEqual(len(active), threads_count * per_thread)
+        self.assertEqual(len({e["id"] for e in active}), threads_count * per_thread)
+
+        # Now run concurrent auto-compacting appends (including dead_ends) and explicit compacts.
+        def _compact_worker(worker_idx: int) -> None:
+            try:
+                for i in range(8):
+                    entry_type = "dead_end" if i % 2 == 0 else "decision"
+                    ledger.append(
+                        entry_type,
+                        f"compact-{worker_idx}-item-{i}",
+                        auto_compact=True,
+                    )
+                    if i % 3 == 0:
+                        ledger.compact()
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=_compact_worker, args=(idx,))
+            for idx in range(4)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(list(self.ledger_path.parent.glob("*.tmp")), [])
+        active_after = ledger.load_active()
+        grave_after = ledger.load_graveyard()
+        self.assertTrue(all(e["type"] != "dead_end" for e in active_after))
+        self.assertEqual(
+            len(active_after) + len(grave_after),
+            threads_count * per_thread + 4 * 8,
+        )
 
 
 if __name__ == "__main__":

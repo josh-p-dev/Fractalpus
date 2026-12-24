@@ -553,7 +553,7 @@ class TestRSIDaemonFixes:
 class TestExperimentCLI:
     def test_experiment_scientist_without_args_exits_2(self) -> None:
         proc = subprocess.run(
-            [sys.executable, "-m", "fractalpus.experiment_scientist"],
+            [sys.executable, "-m", "fractalpus.rsi.experiment"],
             cwd=str(REPO_ROOT),
             capture_output=True,
             text=True,
@@ -565,7 +565,7 @@ class TestExperimentCLI:
         base_file = tmp_path / "base.json"
         base_file.write_text(json.dumps([0.5, 0.6]), encoding="utf-8")
         proc = subprocess.run(
-            [sys.executable, "-m", "fractalpus.experiment_scientist", "--baseline", str(base_file)],
+            [sys.executable, "-m", "fractalpus.rsi.experiment", "--baseline", str(base_file)],
             cwd=str(REPO_ROOT),
             capture_output=True,
             text=True,
@@ -575,7 +575,7 @@ class TestExperimentCLI:
 
     def test_anytime_scientist_self_test_exits_0(self) -> None:
         proc = subprocess.run(
-            [sys.executable, "-m", "fractalpus.anytime_scientist", "--self-test"],
+            [sys.executable, "-m", "fractalpus.rsi.experiment", "--self-test"],
             cwd=str(REPO_ROOT),
             capture_output=True,
             text=True,
@@ -647,20 +647,16 @@ class TestBenchmarkCircularImportFix:
 
 class TestShimHygiene:
     @pytest.mark.parametrize(
-        ("rel_path", "max_lines"),
+        "rel_path",
         [
-            ("fractalpus/shadow_rsi_daemon.py", 25),
-            ("fractalpus/anytime_scientist.py", 25),
-            ("fractalpus/experiment_scientist.py", 25),
-            ("fractalpus/closed_loop_org_benchmark.py", 15),
-            ("fractalpus/coevolution_forge.py", 15),
-            ("fractalpus/autocurriculum.py", 15),
+            "fractalpus/closed_loop_org_benchmark.py",
+            "fractalpus/coevolution_forge.py",
+            "fractalpus/autocurriculum.py",
+            "fractalpus/shadow_rsi_daemon.py",
+            "fractalpus/evolve_engine.py",
+            "fractalpus/anytime_scientist.py",
+            "fractalpus/experiment_scientist.py",
         ],
     )
-    def test_shim_line_count_and_marker(self, rel_path: str, max_lines: int) -> None:
-        path = REPO_ROOT / rel_path
-        assert path.is_file(), f"Missing shim: {rel_path}"
-        text = path.read_text(encoding="utf-8")
-        lines = text.splitlines()
-        assert len(lines) < max_lines, f"{rel_path} has {len(lines)} lines (must be < {max_lines})"
-        assert "# WAVE2-DELETE-SHIM" in text, f"{rel_path} missing # WAVE2-DELETE-SHIM marker"
+    def test_wave2_shims_deleted(self, rel_path: str) -> None:
+        assert not (REPO_ROOT / rel_path).exists(), f"Shim should be deleted: {rel_path}"

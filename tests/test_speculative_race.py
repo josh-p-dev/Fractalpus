@@ -16,7 +16,6 @@ if str(REPO_ROOT) not in sys.path:
 from scripts import speculative_race as sr  # noqa: E402
 
 SCRIPT = REPO_ROOT / "scripts" / "speculative_race.py"
-SHIM_SCRIPT = REPO_ROOT / "scripts" / "live_topology_race.py"
 
 
 def _py_cmd(code: str) -> str:
@@ -361,14 +360,14 @@ def test_manifest_race_with_managed_worktrees_and_json_out(tmp_path: Path) -> No
     assert not wt_slow.exists()
 
 
-def test_live_topology_race_shim_deprecation_and_nonzero_exit(tmp_path: Path) -> None:
+def test_live_topology_race_nonzero_exit_on_total_failure(tmp_path: Path) -> None:
     repo, base_sha = _init_git_repo(tmp_path)
-    state_dir = tmp_path / "shim_state"
+    state_dir = tmp_path / "live_state"
     spec_path = tmp_path / "spec.json"
     spec_path.write_text(
         json.dumps(
             {
-                "race_id": "shim-fail-001",
+                "race_id": "live-fail-001",
                 "mode": "rehearsal",
                 "rehearsal": True,
                 "acceptance_cmd": [sys.executable, "-m", "pytest", "test_calc.py", "-v"],
@@ -378,8 +377,11 @@ def test_live_topology_race_shim_deprecation_and_nonzero_exit(tmp_path: Path) ->
         encoding="utf-8",
     )
 
-    res = _run_cli(
+    res = subprocess.run(
         [
+            sys.executable,
+            "-c",
+            "import sys; from scripts.speculative_race import live_main; raise SystemExit(live_main(sys.argv[1:]))",
             "--repo-root",
             str(repo),
             "--base-ref",
@@ -391,22 +393,14 @@ def test_live_topology_race_shim_deprecation_and_nonzero_exit(tmp_path: Path) ->
             "--format",
             "json",
         ],
-        script=SHIM_SCRIPT,
-        python_flags=("-W", "default"),
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
     )
     # Non-zero exit on total failure / non-live evidence
     assert res.returncode == 1
-    assert "DeprecationWarning" in res.stderr
     # Stdout JSON must remain clean and parseable
     report = json.loads(res.stdout)
     assert report["winner"] is None
     assert report["evidence_mode"] == "failed"
-
-    # Also verify module-level DeprecationWarning on reload/import
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        import importlib
-        import scripts.live_topology_race as ltr_mod
-
-        importlib.reload(ltr_mod)
-    assert any(issubclass(w.category, DeprecationWarning) for w in caught)

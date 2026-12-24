@@ -35,6 +35,8 @@ PUBLIC_API_SYMBOLS: dict[str, dict[str, str]] = {
     "export_harness_bridges": {"stability": "stable", "since": "2.1", "kind": "function"},
     "analyze_file_elegance": {"stability": "stable", "since": "2.1", "kind": "function"},
     "audit_changed_elegance": {"stability": "stable", "since": "2.1", "kind": "function"},
+    "status": {"stability": "stable", "since": "3.0", "kind": "function"},
+    "doctor": {"stability": "stable", "since": "3.0", "kind": "function"},
 }
 
 __all__ = list(PUBLIC_API_SYMBOLS.keys())
@@ -434,3 +436,17 @@ def migrate_repo_schema(
         dry_run=dry_run,
         rollback=rollback,
     )
+
+
+def status(repo_root: str | Path | None = None) -> dict[str, Any]:
+    """Read Fractalpus repository status lazily via `fractalpus.status_reader.read_status`."""
+    from .status_reader import read_status
+
+    return read_status(repo_root)
+
+
+def doctor(repo_root: str | Path | None = None, fix: bool = False) -> dict[str, Any]:
+    """Run Fractalpus health diagnostics lazily via `fractalpus.doctor.run_doctor`."""
+    from .doctor import run_doctor
+
+    return run_doctor(repo_root, fix=fix)

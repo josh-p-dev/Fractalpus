@@ -20,7 +20,7 @@ from fractalpus.cognitive_profiler import (
     canonical_json,
     summarize_traces,
 )
-from fractalpus.trace_jit import (
+from fractalpus.smartscripts._primitives import (
     GuardedTrace,
     IRTGuard,
     ReadSetMemoGraph,
@@ -607,16 +607,16 @@ class TestStackDescentAblation:
     def test_ablation_detects_wrong_guarded_trace_output(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from fractalpus import trace_jit
+        from fractalpus.smartscripts import _primitives as prim
 
-        orig_execute = trace_jit.GuardedTrace.execute
+        orig_execute = prim.GuardedTrace.execute
 
         def _corrupt_execute(self: GuardedTrace, initial_state: dict[str, Any], *args: Any, **kwargs: Any):
             res = orig_execute(self, initial_state, *args, **kwargs)
             if self.name == "scale_fast_path" and res.guard_result == "pass":
                 bad_state = dict(res.final_state)
                 bad_state["result"] = -999999
-                return trace_jit.TraceExecutionResult(
+                return prim.TraceExecutionResult(
                     succeeded=res.succeeded,
                     final_state=bad_state,
                     steps_executed=res.steps_executed,
@@ -627,7 +627,7 @@ class TestStackDescentAblation:
                 )
             return res
 
-        monkeypatch.setattr(trace_jit.GuardedTrace, "execute", _corrupt_execute)
+        monkeypatch.setattr(prim.GuardedTrace, "execute", _corrupt_execute)
         report = run_stack_descent_ablation(ledger_path=tmp_path / "corrupt_ablation.jsonl", seed=42)
         assert report.c2_guarded_jit.id_accuracy == 0.0
 

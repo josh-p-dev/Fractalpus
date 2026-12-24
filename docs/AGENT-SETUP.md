@@ -116,14 +116,14 @@ Files stamped by `fractalpus init`:
 
 ### What Shipped in `v1.11.0` ("The Adaptive Organism")
 
-- **Experiment Scientist (`fractalpus.experiment_scientist`):** Pre-registered, paired randomized blind evaluation (`PreRegisteredHypothesis`, `ExperimentScientist`, `ExperimentReceipt`) using anytime-valid `SymmetricEProcess` betting martingales ([`EXPERIMENT-SCIENTIST.md`](EXPERIMENT-SCIENTIST.md)).
+- **Experiment Scientist (`fractalpus experiment-scientist`):** Pre-registered, paired randomized blind evaluation (`PreRegisteredHypothesis`, `ExperimentScientist`, `ExperimentReceipt`) using anytime-valid `SymmetricEProcess` betting martingales ([`EXPERIMENT-SCIENTIST.md`](EXPERIMENT-SCIENTIST.md)).
 - **Adaptive Topology Gearing Router (`fractalpus.topology_router`):** Deterministic pre-dispatch router (`route_topology`, `TopologyDecision`, `LinUCBBandit`, `update_bandit`) combining AdaptOrch $O(|V|+|E|)$ DAG shape classification, AgentConductor density-aware cost penalty, Symphony-Coord online LinUCB contextual bandit, and optional Jev System-1 live feature extraction ([`ADAPTIVE-TOPOLOGY-ROUTER.md`](ADAPTIVE-TOPOLOGY-ROUTER.md)).
 - **CEGIS/SyGuS Invention Synthesizer (`fractalpus.invention_synthesizer`):** Bounded pure-expression AST (`MAX_AST_DEPTH=10`, `MAX_EVAL_STEPS=512`, zero `eval`/`exec`), `CEGISSynthesizer`, compositional `H-4` recombination, and hash-pinned, repo-isolated `CapsuleArchive` ([`INVENTION-SYNTHESIZER.md`](INVENTION-SYNTHESIZER.md)).
-- **Borax Zero-Shelfware Convergence (`W20-C`):** `DEAD_SHELFWARE` converged `10 -> 0` in `scripts/borax_stub_audit.py` via proxy-shim/bridge BFS traversal and mounting `fractalpus quorum`, `fractalpus cul cockpit-qa`, and `fractalpus shadow-rsi` ([`BORAX-ZERO-SHELFWARE.md`](BORAX-ZERO-SHELFWARE.md)).
+- **Borax Zero-Shelfware Convergence (`W20-C`):** `DEAD_SHELFWARE` converged `10 -> 0` in `scripts/borax_stub_audit.py` via proxy-shim/bridge BFS traversal and mounting `fractalpus quorum` and `fractalpus shadow-rsi` ([`BORAX-ZERO-SHELFWARE.md`](BORAX-ZERO-SHELFWARE.md)).
 
 ### What Shipped in `v1.10.0` ("The Zero-Stub Singularity")
 
-- **Live Control Plane (`W18-A`, `W18-B`, `W18-C`):** `<5ms` (`4.685ms`) `symbol_guard_hook.py` + all 3 hooks LIVE in `hooks.json` (`W18-A #516`); SQLite-WAL `BudgetLedger` + 3-Class `CircuitRegistry` + `O(1)` `MemoryRollup` + `PivotController` wired in `org_bus.py`/`org_bus_supervisor.py` (`W18-B #503`); Swarm Cockpit active-fleet boot (`1,403` lanes) + Rust DXGI `cul_cli.exe` + `3/3` signed tablets (`W18-C #515`).
+- **Live Control Plane (`W18-A`, `W18-B`, `W18-C`):** `<5ms` (`4.685ms`) `symbol_guard_hook.py` + all 3 hooks LIVE in `hooks.json` (`W18-A #516`); SQLite-WAL `BudgetLedger` + 3-Class `CircuitRegistry` + `O(1)` `MemoryRollup` + `PivotController` wired in `org_bus.py`/`org_bus_supervisor.py` (`W18-B #503`); active-fleet boot (`1,403` lanes) + Rust DXGI `cul_cli.exe` + `3/3` signed tablets (`W18-C #515`).
 - **Real Live `jev-1.16.0` Coarse-to-Fine Visual Pyramid (`W18-J` + `W18-L` + `W18-O`):** `IoU=0.924`, `83%` tile pruning, `100%` absent abstention, `542×` Tier-3->Tier-0 speedup (`414.88 ms ($0.01) -> 0.7645 ms ($0.00)`) mounted live in `VisualQaEngine` Tier-3, Rust `VisionClient`, and `fractalpus cul find`.
 - **Real Self-Healing SmartScripts (`W18-M` + `W18-O`):** `fractalpus script record|compile|run|heal|rollback`, `v1 -> heal -> v2` `$0`-token execution.
 - **Mechanical Anti-Stub & Anti-Theater Enforcer (`W18-N` + `W18-O`):** `scripts/borax_stub_audit.py --fail-on-p0` EXIT `0` LIVE in `org_vitals --assert-live` + CI, plus honest `self_host_dogfood.py`.
@@ -136,7 +136,7 @@ Files stamped by `fractalpus init`:
 - **PR `#452` (`#415`, `F-3`):** Immutable `OrgPhysicsContract` vs mutable `OrgRuntimeBounds`, overwrite-proof `PivotController` FSM, diverse `QuorumBallot`, non-bypassable `PolicyGate`, and `CalibrationStore`.
 - **PR `#456` (`#416`, `B-3`):** Authorized, zero-stealth CUL SQLite-WAL FTS5/BM25F `ElementStore`, framed stdio `NativeBridge`, tier-isolated `PoolScheduler`, and `CulModalityRouter` (`0 SQLITE_BUSY`, p99 `0.919ms`).
 - **PR `#454` (`#417`, `G-3`):** Pure `RoleOverlay`, `O(1)`-delta bounded `MemoryRollup`, leave-one-out `BaselineScorer`, and evidence-safe `BlindExcerpt`.
-- **PR `#461` (`#418`, `A-2`):** Zero-bloat localhost live SSE Swarm Cockpit (`7,678 B` gzipped UI, loopback-only HTTP/SSE, snapshot-backed rollback, `1.016ms` p95 at 100k events) & warm-up adaptive RSI anomaly detector.
+- **PR `#461` (`#418`, `A-2`):** Adaptive RSI anomaly detector and telemetry aggregation (`1.016ms` p95 at 100k events).
 - **PR `#450` (`#419`, `J-3`):** Active Executable Tablets (`C5` + BOED EIG) harness + honest `NEGATIVE` live trial (`1/24=4.17%`, Double Premature Closure + `6/12` budget cannibalization discovery).
 - **PR `#455` (`#420`, `D-2`):** Consumer UX, `fractalpus board audit` (`0 P0`, `0 mega_epic_orphan`), Cognitive Profiler/JIT polish, and dynamic `__version__`.
 - **PR `#457` (`#440`, `A-3`):** Live self-hosting dogfood loop wiring all 6 `v1.8.0` engines + `1.093ms` fail-open telemetry/graveyard hook (`6/6` stages `ok`, `live_verified: true`).
@@ -161,9 +161,16 @@ Files stamped by `fractalpus init`:
 
 ---
 
-## 4. Native CLI Reference (All 42 Top-Level Commands)
+## 4. Native CLI Reference (All 59 Top-Level Commands — v3.0.0)
 
-Fractalpus `v2.3.0` exposes **42 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
+Fractalpus `v3.0.0` exposes **59 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
+
+Key nested v3 surfaces:
+- **Dad-mode diagnostics:** `fractalpus v3-status`, `fractalpus v3-doctor`, `fractalpus live-probes`, `fractalpus capabilities --verify-live`
+- **Jeverage & train:** `fractalpus jev receipts`, `fractalpus jev calibrate`, `fractalpus train autopilot`, `fractalpus train release`
+- **CUL:** `fractalpus cul web-rag`, `scout`, `multitab`, `probe`, `defect`, `visual-gate`, `cdp`, `modality`, `validate-trace`
+- **Autonomous RSI:** `fractalpus graveyard`, `fractalpus scar [triage|draft-repro]`, `fractalpus smartscripts`, `fractalpus pheromones`, `fractalpus rsi`
+- **Collective IQ & Eval/CI:** `fractalpus specialization [select|propose|eval|scorecard]`, `fractalpus route [recommend|ledger|budget]`, `fractalpus race`, `fractalpus capsule`, `fractalpus eval`, `fractalpus ci [affected|local|graph]`
 
 | Command | Subcommands / Flags | Purpose |
 | :--- | :--- | :--- |
@@ -183,7 +190,7 @@ Fractalpus `v2.3.0` exposes **42 top-level `fractalpus` commands**. Always invok
 | `fractalpus init` | `[repo_dir] [--auto] [--interactive] [--preset <name>] ...` | Bootstrap a repository (defaults to `.`) with `AGENTS.md`, `.ops/` (including Day-1 `.ops/fractalpus.lock.json`), and optional `.codex/` bridge |
 | `fractalpus install` | `[--mode symlink\|copy] [--target <dir>] [--force]` | Install the bundled plugin tree into your harness plugins directory |
 | `fractalpus jit` | `[--trials <n>] [--json]` | Run Trace JIT stack-descent ablation and guard checks |
-| `fractalpus metrics` | `[--ops-dir <dir>] [--json \| --markdown] [--out <path>]` | Aggregate empirical cross-wave RSI & depth telemetry (Swarm RSI Cockpit reporting) |
+| `fractalpus metrics` | `[--ops-dir <dir>] [--json \| --markdown] [--out <path>]` | Aggregate empirical cross-wave RSI & depth telemetry (Swarm RSI reporting) |
 | `fractalpus models` | `set`, `show` | View merged effective model config/overrides or atomically update tier slugs and bans |
 | `fractalpus onboard` | `[--repo <dir>] [options]` | Guided `<30s` cold onboarding and repository readiness workflow |
 | `fractalpus oss-shield` | `[--repo <dir>] [--json] [options]` | Run OSS hygiene and zero-leakage shield checks |
@@ -199,17 +206,32 @@ Fractalpus `v2.3.0` exposes **42 top-level `fractalpus` commands**. Always invok
 | `fractalpus upgrade` | `[--from-github] [--ref <ref>] [--repo <dir> \| --all-repos] [--dry-run] [--json]` | Pull updates from GitHub (pinning `.ops/fractalpus.lock.json`), run idempotent migrations, and verify with `doctor` |
 | `fractalpus vitals` | `[--assert-live] [--strict-advisory] [--json] [--repo-root <path>] [--config <path>]` | Organizational vitals, anti-dormancy, and `borax_stub_audit` checker with `--assert-live` enforcement (`CRITICAL` alarm on `p0_count > 0`), backed by `scripts/org_vitals.py` ([`docs/META_RSI_VITALS.md`](META_RSI_VITALS.md), [`docs/borax_anti_stub_enforcer.md`](borax_anti_stub_enforcer.md)) |
 | `fractalpus watch` | `<subcmd> [options]` | Standing evidence watch and idempotent wake CLI backed by `jev_watch` ([`docs/wave11_cli.md`](wave11_cli.md)) |
-| `fractalpus worktree` | `gc \| [subcmd] [options]` | Manage and garbage-collect (`gc`) isolated agent git worktrees |
+| `fractalpus worktree` (alias: `fractalpus worktrees`) | `gc \| [subcmd] [options]` | Manage and garbage-collect (`gc`) isolated agent git worktrees |
 | `fractalpus wire` | `protocol`, `bridge` | Run wire protocol (`wire_protocol`) or shadow fleet bridge (`wire_fleet_bridge`) commands |
 | `fractalpus quorum` | `[--json]` | Run quorum consensus and voting checks |
 | `fractalpus shadow-rsi` | `[--json]` | Run shadow RSI cycle and telemetry checks |
 | `fractalpus ship` | `[options]` | End-to-end feature-branch ship workflow (tests, hygiene, PR, and merge-train readiness) |
 | `fractalpus experiment-scientist` | `--baseline <path> --candidate <path> --output <path>` | Run pre-registered, paired randomized blind evaluation with anytime-valid `SymmetricEProcess` |
 | `fractalpus topology` | `[--task-json <json>] [--use-jev] [--state-path <path>] [--self-test]` | Route tasks via Adaptive Topology Gearing Router (`AdaptOrch` + `AgentConductor` + `LinUCBBandit`) |
-| `fractalpus autocurriculum` | `[args...]` | Forwards commands to `fractalpus.autocurriculum` |
+| `fractalpus autocurriculum` | `[args...]` | Adaptive task curriculum runner (`fractalpus.learning`) |
+| `fractalpus capsule` | `[args...]` | Proof-carrying knowledge capsules |
 | `fractalpus causal-replay` | `[args...]` | Forwards commands to `fractalpus.causal_replay` |
+| `fractalpus ci` | `[affected\|local\|graph]` | Unified CI routing, affected-test selection, and graph inspection |
+| `fractalpus eval` | `[args...]` | Continuous frontier eval arena |
+| `fractalpus graveyard` | `[args...]` | Bi-temporal causal graveyard & scar recall |
+| `fractalpus jev` | `[receipts\|calibrate]` | Jev System-1 receipts and calibration |
+| `fractalpus live-probes` | `[--json]` | Run live diagnostic probes |
+| `fractalpus pheromones` | `[args...]` | Stigmergic pheromone ledger and decay |
 | `fractalpus proof-verify` | `[args...]` | Forwards commands to `fractalpus.proof_verifier` |
-| `fractalpus stigmergy` | `[args...]` | Forwards commands to `fractalpus.stigmergy_compiler` |
+| `fractalpus race` | `[args...]` | Multi-candidate race & routing calibration |
+| `fractalpus route` | `[recommend\|ledger\|budget]` | Cross-harness routing economy |
+| `fractalpus rsi` | `[args...]` | Autonomous RSI cycle and diagnostics |
+| `fractalpus scar` | `[triage\|draft-repro]` | Scar triage and repro drafting |
+| `fractalpus smartscripts` | `[args...]` | SmartScript catalog and lifecycle |
+| `fractalpus specialization` | `[select\|propose\|eval\|scorecard]` | Agent specialization selection & scorecards |
+| `fractalpus stigmergy` | `[args...]` | Stigmergic coordination compiler |
+| `fractalpus v3-doctor` | `[--json]` | v3.0.0 health and readiness diagnostics |
+| `fractalpus v3-status` | `[--json]` | v3.0.0 concise status summary |
 
 > **Merge-train crosscheck:** `fractalpus train run --branches feature-a feature-b --crosscheck [--crosscheck-policy {advisory,gate,gate_p0}] [--crosscheck-cmd <cmd>]` runs the 4-variant behavioral crosscheck during train execution (`--branches` is required; defaults to enabled with `gate_p0` for 2+ branches, `advisory` otherwise) and attaches `crosscheck_result` to the receipt (see [`docs/wave11_cli.md`](wave11_cli.md)).
 
@@ -558,9 +580,9 @@ fractalpus models show --repo /path/to/your-repo --json
      ```bash
      fractalpus bus retire --conversation-id <SHIFT_N_CID> --archive
      ```
-5. **Swarm RSI Cockpit & Telemetry (`fractalpus metrics`):**
+5. **Swarm RSI Telemetry (`fractalpus metrics`):**
    - Aggregates cross-wave ops artifacts (`registries`, `DONE.json`, `SHIFT_HANDOFF.json`, deduplicated `pcp_card.json`) with depth metrics (`max_tree_depth`, `l3_utilization_pct`, `verifier_separation_rate`, `cost_per_verified_slice`, and PILOT/MAST routing).
-   - Run `fractalpus metrics --ops-dir /path/to/ops --markdown` (or `--json --out rsi_report.json`) to emit reports (HTML cockpit available via `scripts/rsi_metrics.py --format html`).
+   - Run `fractalpus metrics --ops-dir /path/to/ops --markdown` (or `--json --out rsi_report.json`) to emit reports (HTML report available via `scripts/rsi_metrics.py --format html`).
    - See `python -B scripts/check_public_hygiene.py` for automated leak, version/schema parity, and CLI/level/role/skill/version doc-sync checks.
 
 ---
@@ -569,8 +591,8 @@ fractalpus models show --repo /path/to/your-repo --json
 
 - **Flagship Overview & Research:** [`../README.md`](../README.md) · [`ARCHITECTURE.md`](ARCHITECTURE.md) · [`FRONTIER-RESEARCH.md`](FRONTIER-RESEARCH.md) · [`ORIGIN_AND_PHILOSOPHY.md`](ORIGIN_AND_PHILOSOPHY.md)
 - **Wave 20 (`v1.11.0` The Adaptive Organism):** [`EXPERIMENT-SCIENTIST.md`](EXPERIMENT-SCIENTIST.md) · [`ADAPTIVE-TOPOLOGY-ROUTER.md`](ADAPTIVE-TOPOLOGY-ROUTER.md) · [`INVENTION-SYNTHESIZER.md`](INVENTION-SYNTHESIZER.md) · [`BORAX-ZERO-SHELFWARE.md`](BORAX-ZERO-SHELFWARE.md)
-- **Wave 17 (`v1.9.0` Control Plane):** [`budget_ledger_and_resilience.md`](budget_ledger_and_resilience.md) · [`repo_graph_and_symbol_guard.md`](repo_graph_and_symbol_guard.md) · [`world_contract_pivot_quorum.md`](world_contract_pivot_quorum.md) · [`cul_element_store_and_bridge.md`](cul_element_store_and_bridge.md) · [`overlays_rollups_and_blind_review.md`](overlays_rollups_and_blind_review.md) · [`live_swarm_cockpit.md`](live_swarm_cockpit.md) · [`active_executable_tablets_j3.md`](active_executable_tablets_j3.md) · [`self_host_dogfood_loop.md`](self_host_dogfood_loop.md) · [`fractalwire_agent_comms.md`](fractalwire_agent_comms.md)
-- **Wave 16 (`v1.8.0` Evolution & Collective IQ):** [`shadow_evolution_f2.md`](shadow_evolution_f2.md) · [`federated_swarm_protocol_e2.md`](federated_swarm_protocol_e2.md) · [`modality_router_skill_compiler_g2.md`](modality_router_skill_compiler_g2.md) · [`cul_multi_agent_pool_b2.md`](cul_multi_agent_pool_b2.md) · [`blackboard_collective_iq.md`](blackboard_collective_iq.md) · [`boed_scientist_i1.md`](boed_scientist_i1.md) · [`topology_arena_l1.md`](topology_arena_l1.md) · [`mechanism_index_h1.md`](mechanism_index_h1.md) · [`cognitive_profiler_trace_jit.md`](cognitive_profiler_trace_jit.md) · [`alchemy_grid_lost_civilization.md`](alchemy_grid_lost_civilization.md) · [`second_order_recursion_k1.md`](second_order_recursion_k1.md)
+- **Wave 17 (`v1.9.0` Control Plane):** [`budget_ledger_and_resilience.md`](budget_ledger_and_resilience.md) · [`repo_graph_and_symbol_guard.md`](repo_graph_and_symbol_guard.md) · [`world_contract_pivot_quorum.md`](world_contract_pivot_quorum.md) · [`cul_element_store_and_bridge.md`](cul_element_store_and_bridge.md) · [`overlays_rollups_and_blind_review.md`](overlays_rollups_and_blind_review.md) · [`active_executable_tablets_j3.md`](active_executable_tablets_j3.md) · [`self_host_dogfood_loop.md`](self_host_dogfood_loop.md) · [`fractalwire_agent_comms.md`](fractalwire_agent_comms.md)
+- **Wave 16 (`v1.8.0` Evolution & Collective IQ):** [`shadow_evolution_f2.md`](shadow_evolution_f2.md) · [`federated_swarm_protocol_e2.md`](federated_swarm_protocol_e2.md) · [`cul_multi_agent_pool_b2.md`](cul_multi_agent_pool_b2.md) · [`blackboard_collective_iq.md`](blackboard_collective_iq.md) · [`boed_scientist_i1.md`](boed_scientist_i1.md) · [`topology_arena_l1.md`](topology_arena_l1.md) · [`mechanism_index_h1.md`](mechanism_index_h1.md) · [`cognitive_profiler_trace_jit.md`](cognitive_profiler_trace_jit.md) · [`alchemy_grid_lost_civilization.md`](alchemy_grid_lost_civilization.md) · [`second_order_recursion_k1.md`](second_order_recursion_k1.md)
 
 ---
 

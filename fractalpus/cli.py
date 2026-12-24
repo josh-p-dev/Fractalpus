@@ -15,7 +15,7 @@ from typing import Any
 
 from ._paths import load_plugin_script
 from .invention_synthesizer import CapsuleArchive
-from .stigmergy_compiler import PheromoneBlackboard, run_self_test
+from .pheromones import PheromoneBlackboard, run_self_test
 
 _cli_mod = load_plugin_script("fractalpus_cli")
 
@@ -122,40 +122,6 @@ def _add_evolve_subparser(parser: argparse.ArgumentParser) -> None:
     p_status.add_argument("--json", action="store_true")
 
 
-def _add_cockpit_subparser(parser: argparse.ArgumentParser) -> None:
-    subparsers: argparse._SubParsersAction[Any] | None = None
-    for action in parser._actions:
-        if isinstance(action, argparse._SubParsersAction):
-            subparsers = action
-            break
-    if subparsers is None:
-        subparsers = parser.add_subparsers(dest="command")
-
-    if "cockpit" in subparsers.choices:
-        return
-
-    cockpit_parser = subparsers.add_parser(
-        "cockpit",
-        help="Live loopback Swarm Cockpit server.",
-    )
-    cockpit_sub = cockpit_parser.add_subparsers(dest="cockpit_command", required=True)
-
-    p_serve = cockpit_sub.add_parser(
-        "serve",
-        help="Start the loopback-only Swarm Cockpit HTTP/SSE server.",
-    )
-    p_serve.add_argument("--host", default="127.0.0.1")
-    p_serve.add_argument("--port", type=int, default=0)
-    p_serve.add_argument("--shifts-dir", required=True)
-    p_serve.add_argument("--runs-dir", default=None)
-    p_serve.add_argument("--budget-ledger", default=None)
-    p_serve.add_argument("--org-vitals", default=None)
-    p_serve.add_argument("--poll-interval", type=float, default=1.0)
-    p_serve.add_argument("--db-path", default=None)
-    p_serve.add_argument("--events-path", default=None)
-    p_serve.add_argument("--ready-file", default=None)
-
-
 def _add_ci_local_subparser(parser: argparse.ArgumentParser) -> None:
     subparsers: argparse._SubParsersAction[Any] | None = None
     for action in parser._actions:
@@ -195,7 +161,6 @@ def _add_elegance_subparser(parser: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = _cli_mod.build_parser()
     _add_evolve_subparser(parser)
-    _add_cockpit_subparser(parser)
     _add_ci_local_subparser(parser)
     _add_elegance_subparser(parser)
     return parser
@@ -277,7 +242,7 @@ def _handle_evolve(args: argparse.Namespace) -> int:
     cmd = getattr(args, "evolve_command", None)
 
     try:
-        from fractalpus import evolve_engine as ee
+        from fractalpus.rsi import lineage as ee
 
         if cmd == "propose":
             proposal = _build_proposal_dict(args)
@@ -573,131 +538,12 @@ def _handle_evolve(args: argparse.Namespace) -> int:
         return 1
 
 
-_ALLOWED_COCKPIT_HOSTS = frozenset({"127.0.0.1", "::1", "[::1]", "localhost"})
-
-
-def _write_ready_file_atomic(path_str: str, content: str) -> None:
-    target = Path(path_str)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{target.name}.",
-        suffix=".tmp",
-        dir=str(target.parent),
-    )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(content)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_name, target)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-
-
-async def _run_cockpit_serve(args: argparse.Namespace, host: str) -> int:
-    from fractalpus.cockpit.fleet_bridge import build_cockpit_stack
-
-    stop_event = threading.Event()
-    loop = asyncio.get_running_loop()
-    async_stop = asyncio.Event()
-
-    def _on_signal(_signum: int, _frame: Any) -> None:
-        stop_event.set()
-        try:
-            loop.call_soon_threadsafe(async_stop.set)
-        except RuntimeError:
-            pass
-
-    prev_handlers: dict[int, Any] = {}
-    for sig_name in ("SIGINT", "SIGTERM"):
-        sig = getattr(signal, sig_name, None)
-        if sig is not None:
-            try:
-                prev_handlers[sig] = signal.getsignal(sig)
-                signal.signal(sig, _on_signal)
-            except (ValueError, OSError):
-                pass
-
-    stack = build_cockpit_stack(
-        args.shifts_dir,
-        host=host,
-        port=args.port,
-        runs_dir=args.runs_dir,
-        budget_ledger_path=args.budget_ledger,
-        org_vitals_path=args.org_vitals,
-        poll_interval_s=args.poll_interval,
-        db_path=args.db_path,
-        events_path=args.events_path,
-    )
-    try:
-        bound_host, bound_port = await stack.start()
-        display_host = f"[{bound_host}]" if bound_host == "::1" else bound_host
-        url = f"http://{display_host}:{bound_port}"
-        readiness = {
-            "status": "listening",
-            "host": bound_host,
-            "port": bound_port,
-            "pid": os.getpid(),
-            "url": url,
-        }
-        line = json.dumps(readiness, separators=(",", ":"))
-        if args.ready_file:
-            _write_ready_file_atomic(args.ready_file, line + "\n")
-        print(line, flush=True)
-
-        while not stop_event.is_set() and not async_stop.is_set():
-            try:
-                await asyncio.wait_for(async_stop.wait(), timeout=0.25)
-            except asyncio.TimeoutError:
-                continue
-        return 0
-    finally:
-        for sig, prev in prev_handlers.items():
-            try:
-                signal.signal(sig, prev)
-            except (ValueError, OSError):
-                pass
-        await stack.stop()
-
-
-def _handle_cockpit(args: argparse.Namespace) -> int:
-    cmd = getattr(args, "cockpit_command", None)
-    if cmd != "serve":
-        print(f"error: unknown cockpit command: {cmd}", file=sys.stderr)
-        return 2
-
-    raw_host = (args.host or "").strip()
-    if raw_host.lower() not in _ALLOWED_COCKPIT_HOSTS:
-        print(
-            f"error: cockpit serve must bind to a loopback host "
-            f"(127.0.0.1, ::1, [::1], localhost); got {args.host!r}",
-            file=sys.stderr,
-        )
-        return 2
-
-    try:
-        return asyncio.run(_run_cockpit_serve(args, raw_host.lower()))
-    except KeyboardInterrupt:
-        return 0
-    except Exception as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
-
-
 def main(argv: list[str] | None = None) -> int:
     effective_argv = sys.argv[1:] if argv is None else argv
     if effective_argv and effective_argv[0] == "evolve":
         parser = build_parser()
         args = parser.parse_args(effective_argv)
         return _handle_evolve(args)
-    if effective_argv and effective_argv[0] == "cockpit":
-        parser = build_parser()
-        args = parser.parse_args(effective_argv)
-        return _handle_cockpit(args)
     if effective_argv and effective_argv[0] == "ci-local":
         from fractalpus import ci_local
 
@@ -718,7 +564,7 @@ def main(argv: list[str] | None = None) -> int:
     if effective_argv and effective_argv[0] == "stigmergy":
         stig_parser = argparse.ArgumentParser(prog="fractalpus stigmergy")
         stig_sub = stig_parser.add_subparsers(dest="stig_command", required=True)
-        stig_sub.add_parser("self-test", help="Run stigmergy_compiler self-test.")
+        stig_sub.add_parser("self-test", help="Run pheromones self-test.")
         p_sense = stig_sub.add_parser("sense", help="Sense pheromone signal for a key.")
         p_sense.add_argument("key")
         p_sense.add_argument("--store-dir", default=".ops/pheromones")

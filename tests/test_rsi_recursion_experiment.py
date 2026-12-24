@@ -13,10 +13,10 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
-if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-import rsi_recursion_experiment as exp  # noqa: E402
+from benchmarks.rsi import rsi_recursion_experiment as exp  # noqa: E402
 
 
 EXPECTED_TASK_IDS = (
@@ -615,7 +615,7 @@ def test_cli_offline_json_smoke() -> None:
         [
             sys.executable,
             "-B",
-            str(SCRIPTS_DIR / "rsi_recursion_experiment.py"),
+            str(REPO_ROOT / "benchmarks" / "rsi" / "rsi_recursion_experiment.py"),
             "--offline",
             "--json",
         ],

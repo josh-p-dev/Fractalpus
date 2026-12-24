@@ -11,11 +11,11 @@ from types import ModuleType
 import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-_SCRIPT_PATH = _REPO_ROOT / "scripts" / "scar_to_bench_compiler.py"
+_SCRIPT_PATH = _REPO_ROOT / "scripts" / "scar_harvester.py"
 
 
 def _load_compiler() -> ModuleType:
-    spec = importlib.util.spec_from_file_location("scar_to_bench_compiler", _SCRIPT_PATH)
+    spec = importlib.util.spec_from_file_location("scar_harvester", _SCRIPT_PATH)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -91,7 +91,7 @@ def test_dry_run_default_writes_no_files(tmp_path: Path, capsys: pytest.CaptureF
     assert not bench_out.exists()
     assert all(stub["status"] == "planned" for stub in plan["stubs"])
 
-    rc = COMPILER.main(
+    rc = COMPILER.compiler_main(
         ["--input", str(input_path), "--stubs-dir", str(stubs_dir), "--bench-out", str(bench_out)]
     )
     assert rc == 0
@@ -216,10 +216,10 @@ def test_holdout_pack_refused_for_bench_out_and_stubs_dir(
         with pytest.raises(ValueError):
             COMPILER.compile_scars(_sample_scars(), stubs_dir=bad_path, dry_run=True)
 
-        assert COMPILER.main(["--input", str(input_path), "--bench-out", str(bad_path)]) == 2
+        assert COMPILER.compiler_main(["--input", str(input_path), "--bench-out", str(bad_path)]) == 2
         assert "holdout" in capsys.readouterr().err.lower()
 
-        assert COMPILER.main(["--input", str(input_path), "--stubs-dir", str(bad_path)]) == 2
+        assert COMPILER.compiler_main(["--input", str(input_path), "--stubs-dir", str(bad_path)]) == 2
         assert "holdout" in capsys.readouterr().err.lower()
 
 
@@ -229,7 +229,7 @@ def test_cli_exit_codes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> N
     stubs_dir = tmp_path / "stubs"
     bench_out = tmp_path / "draft_bench.json"
 
-    rc_ok = COMPILER.main(
+    rc_ok = COMPILER.compiler_main(
         [
             "--input",
             str(input_path),
@@ -246,6 +246,6 @@ def test_cli_exit_codes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> N
     assert out_data["count"] == 3
 
     missing_path = tmp_path / "does_not_exist.json"
-    rc_missing = COMPILER.main(["--input", str(missing_path)])
+    rc_missing = COMPILER.compiler_main(["--input", str(missing_path)])
     assert rc_missing == 2
     assert capsys.readouterr().err.strip()

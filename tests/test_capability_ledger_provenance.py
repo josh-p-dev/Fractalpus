@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from fractalpus.skill_compiler import SkillCondition
+from fractalpus.smartscripts._primitives import SkillCondition
 from fractalpus.smartscripts import (
     PROVENANCE_LIVE,
     PROVENANCE_SYNTHETIC,

@@ -11,7 +11,7 @@ import pytest
 
 from fractalpus import cli
 from fractalpus import eval_firewall as ef
-from fractalpus import evolve_engine as ee
+from fractalpus.rsi import lineage as ee
 
 
 # ---------------------------------------------------------------------------

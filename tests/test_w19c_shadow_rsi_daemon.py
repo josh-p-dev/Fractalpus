@@ -71,7 +71,7 @@ def test_evaluate_paired_eprocess_inconclusive_and_zero_decisive_ci() -> None:
 
 
 def test_shadow_proposal_and_cycle_report_serialization() -> None:
-    from fractalpus.shadow_rsi_daemon import ShadowCycleReport, ShadowProposal
+    from fractalpus.rsi.daemon import ShadowCycleReport, ShadowProposal
 
     proposal = ShadowProposal(
         proposal_id="prop-001",
@@ -159,7 +159,7 @@ class _SyntheticTraceBundle:
 
 
 def test_shadow_rsi_daemon_run_cycle_outputs(tmp_path: Path) -> None:
-    from fractalpus.shadow_rsi_daemon import ShadowCycleReport, ShadowRSIDaemon
+    from fractalpus.rsi.daemon import ShadowCycleReport, ShadowRSIDaemon
 
     try:
         from fractalpus.rsi.telemetry_miner import SanitizedTraceRecord, TraceBundle

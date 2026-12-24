@@ -43,12 +43,12 @@ def _import_sibling_loader():
 _load_sibling_module = _import_sibling_loader()
 
 try:
-    from fractalpus.experiment_scientist import PreRegisteredHypothesis
+    from fractalpus.rsi.experiment import PreRegisteredHypothesis
 except ImportError:  # pragma: no cover - optional when package not on path
     PreRegisteredHypothesis = None  # type: ignore[assignment]
 
 try:
-    from fractalpus.anytime_scientist import BettingEProcess
+    from fractalpus.rsi.experiment import BettingEProcess
 except ImportError:  # pragma: no cover - optional when package not on path
     BettingEProcess = None  # type: ignore[assignment]
 

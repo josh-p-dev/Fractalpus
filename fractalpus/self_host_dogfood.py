@@ -54,7 +54,7 @@ from fractalpus.cul_pool import (
     LocalDesktopExclusiveDriver,
     VirtualDisplayContainerDriver,
 )
-from fractalpus.evolve_engine import (
+from fractalpus.rsi.lineage import (
     EvaluationReceipt,
     NegativeResultLedger,
     PairedTaskOutcome,
@@ -84,20 +84,18 @@ from fractalpus.modality_router import (
     ModalityRouter,
     ModalityTier,
 )
-from fractalpus.skill_compiler import (
+from fractalpus.smartscripts._primitives import (
+    GuardedTrace,
+    ReadSetMemoGraph,
     SkillCompiler,
     SkillExecutor,
+    TraceStep,
     TrajectoryStep,
     VerificationReceipt,
     WorkflowTrajectory,
-    run_skill_compiler_r1_5,
-)
-from fractalpus.trace_jit import (
-    GuardedTrace,
-    ReadSetMemoGraph,
-    TraceStep,
     non_null_guard,
     range_guard,
+    run_skill_compiler_r1_5,
     schema_guard,
 )
 

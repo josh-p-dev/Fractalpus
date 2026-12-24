@@ -15,10 +15,10 @@ import pytest
 
 WORKTREE_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = WORKTREE_ROOT / "scripts"
-if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
+if str(WORKTREE_ROOT) not in sys.path:
+    sys.path.insert(0, str(WORKTREE_ROOT))
 
-import rsi_live_transfer_benchmark as bench  # noqa: E402
+from benchmarks.rsi import rsi_live_transfer_benchmark as bench  # noqa: E402
 
 
 REPO_ROOT = bench._REPO_ROOT.resolve()
@@ -643,7 +643,7 @@ def test_summarize_results_pairs_1_four_zero_exact_p_and_slices() -> None:
 
 
 def test_cli_offline_json() -> None:
-    script = SCRIPTS_DIR / "rsi_live_transfer_benchmark.py"
+    script = WORKTREE_ROOT / "benchmarks" / "rsi" / "rsi_live_transfer_benchmark.py"
     proc = subprocess.run(
         [sys.executable, "-B", str(script), "--offline", "--json"],
         cwd=str(WORKTREE_ROOT),

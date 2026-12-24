@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from fractalpus.autocurriculum import (
+from benchmarks.rsi.autocurriculum import (
     TASK_TYPES,
     AZRTask,
     AdversarialTestVerifier,
@@ -180,7 +180,7 @@ def test_self_test_function_and_cli_entrypoint() -> None:
 
     repo_root = Path(__file__).resolve().parent.parent
     proc = subprocess.run(
-        [sys.executable, "-m", "fractalpus.autocurriculum", "--self-test"],
+        [sys.executable, "-m", "benchmarks.rsi.autocurriculum", "--self-test"],
         cwd=str(repo_root),
         capture_output=True,
         text=True,

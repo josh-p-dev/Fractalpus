@@ -10,7 +10,7 @@ import sys
 
 import pytest
 
-from fractalpus.anytime_scientist import (
+from fractalpus.rsi.experiment import (
     AnytimeConfig,
     AnytimeScientist,
     BettingEProcess,
@@ -185,7 +185,7 @@ class TestSelfTestCLI:
     def test_self_test_isolated_python_flag(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent
         proc = subprocess.run(
-            [sys.executable, "-m", "fractalpus.anytime_scientist", "--self-test"],
+            [sys.executable, "-m", "fractalpus.rsi.experiment", "--self-test"],
             cwd=str(repo_root),
             capture_output=True,
             text=True,

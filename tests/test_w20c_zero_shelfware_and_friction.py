@@ -225,6 +225,6 @@ def test_fractalpus_cli_subcommands_help_live(subcmd_args: list[str]) -> None:
         text=True,
         timeout=30,
     )
-    if proc.returncode != 0 and "No module named 'fractalpus.shadow_rsi_daemon'" in proc.stderr:
-        pytest.skip("fractalpus.shadow_rsi_daemon not yet mounted in this worktree")
+    if proc.returncode != 0 and "No module named 'fractalpus.rsi.daemon'" in proc.stderr:
+        pytest.skip("fractalpus.rsi.daemon not yet mounted in this worktree")
     assert proc.returncode == 0, f"CLI {subcmd_args} failed: rc={proc.returncode}, stderr={proc.stderr}"

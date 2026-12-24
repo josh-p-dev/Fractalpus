@@ -36,11 +36,8 @@ if TYPE_CHECKING:
     )
 
 def _load_lineage_symbol(name: str) -> Any:
-    """Lazily resolve a symbol from fractalpus.rsi.lineage, falling back to evolve_engine."""
-    try:
-        from fractalpus.rsi import lineage as _lineage
-    except ImportError:
-        from fractalpus import evolve_engine as _lineage
+    """Lazily resolve a symbol from fractalpus.rsi.lineage."""
+    from fractalpus.rsi import lineage as _lineage
     return getattr(_lineage, name)
 
 

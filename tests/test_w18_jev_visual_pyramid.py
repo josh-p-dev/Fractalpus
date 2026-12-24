@@ -343,6 +343,7 @@ def test_stage1_assets_and_topk_cold_tile_pruning(tmp_path: Path) -> None:
         overlap_ratio=0.0,
         coarse_threshold=0.35,
         top_k=2,
+        min_tile_side=0,
         ask_pack_fn=fake_ask_pack,
     )
     res = pyramid.find_target(img, "Save button")
@@ -441,6 +442,7 @@ def test_companion_noul_and_confidence_abstention(
         overlap_ratio=0.0,
         confirm_threshold=0.50,
         min_box_confidence=0.40,
+        min_tile_side=0,
         ask_pack_fn=fake_ask_pack,
     )
     res = pyramid.find_target(img, "Delete")
@@ -1415,7 +1417,9 @@ def test_provenance_propagation_and_honest_unknown_cost() -> None:
             seen_assets[k] = base64.b64decode(v["data_base64"])
         return {"answers": {q["id"]: {"noul": 0.1} for q in questions}, "model": "jev-test"}
 
-    pyramid_unknown = JevVisualPyramid(coarse_grid=(1, 1), ask_pack_fn=fake_unknown_cost)
+    pyramid_unknown = JevVisualPyramid(
+        coarse_grid=(1, 1), min_tile_side=0, ask_pack_fn=fake_unknown_cost
+    )
     res_unknown = pyramid_unknown.find_target(frame, "Missing", force_stdlib=True)
     assert res_unknown.requests_made == 1
     assert res_unknown.cost_usd_est is None

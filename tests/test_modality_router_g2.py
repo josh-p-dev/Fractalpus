@@ -24,7 +24,7 @@ from fractalpus.modality_router import (
     ModalityRoutingError,
     ModalityTier,
 )
-from fractalpus.skill_compiler import (
+from fractalpus.smartscripts._primitives import (
     CompilationGateError,
     CompiledSkillManifest,
     InputParamSpec,

@@ -11,9 +11,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from fractalpus.anytime_scientist import AnytimeConfig, AnytimeScientist
+from fractalpus.rsi.experiment import AnytimeConfig, AnytimeScientist
 from fractalpus.causal_replay import LoggedTrace
-import fractalpus.evolve_engine as evolve_engine
+import fractalpus.rsi.lineage as evolve_engine
 import fractalpus.rsi.loop as meta_rsi_mod
 from fractalpus.rsi.loop import (
     MetaRSIConfig,
@@ -22,7 +22,7 @@ from fractalpus.rsi.loop import (
     ShadowPRProposalPacket,
     compute_policy_sha256,
 )
-from fractalpus.shadow_rsi_daemon import ShadowRSIDaemon, _build_parser
+from fractalpus.rsi.daemon import ShadowRSIDaemon, _build_parser
 
 
 def _make_traces(n: int = 20, reward_a: float = 1.0, reward_b: float = 0.0) -> list[LoggedTrace]:

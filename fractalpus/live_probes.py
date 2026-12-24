@@ -122,8 +122,8 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
         expected_level="LIVE_VERIFIED",
         budget_ms=50,
         failure_code="GRAVEYARD_RECALL_FAILED",
-        remediation="Check scripts/graveyard_recall.py JSONL recall against temp graveyard.",
-        target="scripts/graveyard_recall.py",
+        remediation="Check scripts/graveyard_graph.py JSONL recall against temp graveyard.",
+        target="scripts/graveyard_graph.py",
     ),
     ProbeSpec(
         id="memory.graveyard_graph",
@@ -138,8 +138,8 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
         expected_level="LIVE_VERIFIED",
         budget_ms=50,
         failure_code="PRIOR_ART_CONSULT_FAILED",
-        remediation="Check scripts/prior_art_consult.py consult_prior_art(include_gh=False).",
-        target="scripts/prior_art_consult.py",
+        remediation="Check scripts/graveyard_graph.py consult_prior_art(include_gh=False).",
+        target="scripts/graveyard_graph.py",
     ),
     ProbeSpec(
         id="ops.org_vitals",
@@ -532,7 +532,7 @@ def _probe_jev_tile_search(repo_root: Path, temp_dir: Path, env: dict[str, str],
 
 
 def _probe_memory_graveyard_recall(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
-    mod = _load_module_from_path("_lp_graveyard_recall", repo_root / "scripts" / "graveyard_recall.py")
+    mod = _load_module_from_path("_lp_graveyard_recall", repo_root / "scripts" / "graveyard_graph.py")
     ops_dir = temp_dir / ".ops"
     ops_dir.mkdir(parents=True, exist_ok=True)
     gy = ops_dir / "graveyard.jsonl"
@@ -581,7 +581,7 @@ def _probe_memory_graveyard_graph(repo_root: Path, temp_dir: Path, env: dict[str
 
 
 def _probe_memory_prior_art_consult(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
-    mod = _load_module_from_path("_lp_prior_art", repo_root / "scripts" / "prior_art_consult.py")
+    mod = _load_module_from_path("_lp_prior_art", repo_root / "scripts" / "graveyard_graph.py")
     ops_dir = temp_dir / ".ops"
     ops_dir.mkdir(parents=True, exist_ok=True)
     gy = ops_dir / "graveyard.jsonl"

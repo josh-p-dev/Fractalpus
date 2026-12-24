@@ -15,7 +15,7 @@ from fractalpus.modality_router import (
     ModalityTier,
 )
 import fractalpus.self_host_dogfood as dogfood_mod
-from fractalpus.skill_compiler import (
+from fractalpus.smartscripts._primitives import (
     CompilationGateError,
     CompiledSkillManifest,
     TrajectoryStep,

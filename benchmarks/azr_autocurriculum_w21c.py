@@ -19,7 +19,7 @@ if _REPO_ROOT not in sys.path:
 
 from benchmarks.alchemy_grid import paired_sign_flip_permutation_pvalue
 from benchmarks.wire_protocol_bench import mcnemar_exact_test, wilson_ci
-from fractalpus.autocurriculum import (
+from benchmarks.rsi.autocurriculum import (
     AZRTask,
     AutocurriculumEngine,
     TASK_TYPES,

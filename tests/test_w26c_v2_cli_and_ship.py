@@ -286,7 +286,7 @@ def test_benchmark_waves_json(monkeypatch: pytest.MonkeyPatch, capsys: pytest.Ca
         run_closed_loop_org_benchmark=MagicMock(return_value=fake_report),
         run_fault_injection_suite=MagicMock(return_value={"ok": True}),
     )
-    monkeypatch.setitem(sys.modules, "fractalpus.closed_loop_org_benchmark", fake_mod)
+    monkeypatch.setitem(sys.modules, "scripts.closed_loop_org_benchmark", fake_mod)
 
     rc = cli.main(["benchmark", "--waves", "1", "--json"])
     assert rc == 0

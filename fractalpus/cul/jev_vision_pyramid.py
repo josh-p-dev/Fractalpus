@@ -568,8 +568,15 @@ def project_bbox_to_full_frame(
     local_box_norm: tuple[float, float, float, float],
     tile_bbox_px: tuple[int, int, int, int],
     frame_size: tuple[int, int],
+    *,
+    padded_size: tuple[int, int] | None = None,
 ) -> tuple[tuple[int, int, int, int], tuple[float, float, float, float]]:
     """Project tile-local normalized ``(top, bottom, left, right)`` to full-frame.
+
+    When ``padded_size=(padded_w, padded_h)`` is provided (because a tile was
+    padded on the right/bottom before dispatch), normalized coordinates are
+    scaled by ``(padded_w, padded_h)`` and clamped to the tile's actual
+    unpadded ``(tx, ty, tx + tw, ty + th)`` region as well as ``frame_size``.
 
     Returns ``(bbox_px, bbox_norm)`` where ``bbox_px`` is ``(x, y, w, h)`` clamped
     to ``frame_size=(width, height)`` and ``bbox_norm`` is ``(top, bottom, left, right)``
@@ -578,6 +585,7 @@ def project_bbox_to_full_frame(
     top, bottom, left, right = local_box_norm
     tx, ty, tw, th = tile_bbox_px
     fw, fh = frame_size
+    scale_w, scale_h = padded_size if padded_size is not None else (tw, th)
 
     t = max(0.0, min(1.0, float(top)))
     b = max(0.0, min(1.0, float(bottom)))
@@ -588,10 +596,15 @@ def project_bbox_to_full_frame(
     if r < l:
         l, r = r, l
 
-    x0 = max(0, min(fw - 1, int(round(tx + l * tw))))
-    y0 = max(0, min(fh - 1, int(round(ty + t * th))))
-    x1 = max(x0 + 1, min(fw, int(round(tx + r * tw))))
-    y1 = max(y0 + 1, min(fh, int(round(ty + b * th))))
+    min_x = max(0, tx) if padded_size is not None else 0
+    min_y = max(0, ty) if padded_size is not None else 0
+    max_x = min(fw, tx + tw) if padded_size is not None else fw
+    max_y = min(fh, ty + th) if padded_size is not None else fh
+
+    x0 = max(min_x, min(max_x - 1, int(round(tx + l * scale_w))))
+    y0 = max(min_y, min(max_y - 1, int(round(ty + t * scale_h))))
+    x1 = max(x0 + 1, min(max_x, int(round(tx + r * scale_w))))
+    y1 = max(y0 + 1, min(max_y, int(round(ty + b * scale_h))))
 
     bbox_px = (x0, y0, x1 - x0, y1 - y0)
     bbox_norm = (
@@ -821,7 +834,7 @@ class JevVisualPyramid:
         if min_tile_side is not None:
             self.min_tile_side = max(0, int(min_tile_side))
         else:
-            self.min_tile_side = 512 if ask_pack_fn is None else 0
+            self.min_tile_side = 512
 
     def _check_kill_switch(self) -> None:
         if self._kill_switch_fn is not None and bool(self._kill_switch_fn()):

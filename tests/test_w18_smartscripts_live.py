@@ -22,7 +22,7 @@ from typing import Any
 
 import pytest
 
-from fractalpus.skill_compiler import CompilationGateError, SkillCondition
+from fractalpus.smartscripts._primitives import CompilationGateError, SkillCondition
 from fractalpus.smartscripts import (
     PROVENANCE_LIVE,
     PROVENANCE_SYNTHETIC,

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from fractalpus.experiment_scientist import (
+from fractalpus.rsi.experiment import (
     ExperimentReceipt,
     ExperimentScientist,
     PreRegisteredHypothesis,
@@ -16,7 +16,7 @@ from fractalpus.experiment_scientist import (
 )
 from fractalpus.rsi.policy_mutator import PolicyMutator, PolicyProgram, PolicySurface, validate_policy_ast
 from fractalpus.rsi.telemetry_miner import SanitizedTraceRecord, TraceBundle
-from fractalpus.shadow_rsi_daemon import ShadowCycleReport, ShadowRSIDaemon
+from fractalpus.rsi.daemon import ShadowCycleReport, ShadowRSIDaemon
 
 
 def _make_record(i: int, *, good: bool) -> SanitizedTraceRecord:

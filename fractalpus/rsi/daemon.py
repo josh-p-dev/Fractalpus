@@ -149,14 +149,9 @@ def _is_empirical_outcome(res: Any) -> bool:
 
 
 def _load_archive_cls() -> tuple[Any, Any]:
-    try:
-        from fractalpus.rsi.lineage import ArchiveEntry3D, MapElitesArchive3D
+    from fractalpus.rsi.lineage import ArchiveEntry3D, MapElitesArchive3D
 
-        return ArchiveEntry3D, MapElitesArchive3D
-    except ImportError:
-        from fractalpus.evolve_engine import ArchiveEntry3D, MapElitesArchive3D
-
-        return ArchiveEntry3D, MapElitesArchive3D
+    return ArchiveEntry3D, MapElitesArchive3D
 
 
 def _load_or_create_archive(

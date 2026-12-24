@@ -671,12 +671,9 @@ class TestLineageAndEvolveEngine:
             (e.program_id, e.cell, e.fitness) for e in arch.best_entries(5)
         ]
 
-    def test_evolve_engine_is_delete_shim(self) -> None:
+    def test_evolve_engine_shim_deleted(self) -> None:
         shim_path = REPO_ROOT / "fractalpus" / "evolve_engine.py"
-        text = shim_path.read_text(encoding="utf-8")
-        lines = text.splitlines()
-        assert len(lines) < 25
-        assert "# WAVE2-DELETE-SHIM" in text
+        assert not shim_path.exists()
 
 
 # ---------------------------------------------------------------------------

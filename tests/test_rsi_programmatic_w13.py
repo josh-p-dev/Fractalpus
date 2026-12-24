@@ -23,11 +23,13 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import routing_bandit as rb  # noqa: E402
-import rsi_recursion_experiment as exp  # noqa: E402
+from benchmarks.rsi import rsi_recursion_experiment as exp  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -534,7 +536,7 @@ def test_mine_git_benchmark_tasks_and_cli(tmp_path: Path) -> None:
         [
             sys.executable,
             "-B",
-            str(SCRIPTS_DIR / "rsi_recursion_experiment.py"),
+            str(REPO_ROOT / "benchmarks" / "rsi" / "rsi_recursion_experiment.py"),
             "--mine-git-tasks",
             "--repo-root",
             str(repo),

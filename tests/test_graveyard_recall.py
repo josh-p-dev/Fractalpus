@@ -12,9 +12,9 @@ import xml.etree.ElementTree as ET
 
 import pytest
 
-SCRIPT_PATH = pathlib.Path(__file__).resolve().parent.parent / "scripts" / "graveyard_recall.py"
+SCRIPT_PATH = pathlib.Path(__file__).resolve().parent.parent / "scripts" / "graveyard_graph.py"
 
-_SPEC = importlib.util.spec_from_file_location("graveyard_recall", SCRIPT_PATH)
+_SPEC = importlib.util.spec_from_file_location("graveyard_graph", SCRIPT_PATH)
 assert _SPEC is not None and _SPEC.loader is not None
 gr = importlib.util.module_from_spec(_SPEC)
 sys.modules[_SPEC.name] = gr
@@ -34,7 +34,13 @@ def _write_jsonl(path: pathlib.Path, records: list[dict | str]) -> None:
 
 def _run_cli(args: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, str(SCRIPT_PATH), *args],
+        [
+            sys.executable,
+            "-c",
+            "import sys; from scripts.graveyard_graph import recall_main; raise SystemExit(recall_main(sys.argv[1:]))",
+            *args,
+        ],
+        cwd=str(SCRIPT_PATH.parent.parent),
         capture_output=True,
         text=True,
         check=False,

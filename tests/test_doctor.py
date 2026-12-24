@@ -22,6 +22,7 @@ EXPECTED_CHECK_IDS = (
     "parity.release_semver",
     "parity.live_runtime_plugin",
     "parity.plugin_root_order",
+    "parity.ops_lock_json",
     "plugin.legacy_conflicts",
     "hooks.registration",
     "hooks.hash_runtime",
@@ -90,7 +91,7 @@ def test_exact_check_ids_and_schema(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert doctor.CHECK_IDS == EXPECTED_CHECK_IDS
     assert set(report.keys()) == EXPECTED_TOP_KEYS
     assert set(report["summary"].keys()) == EXPECTED_SUMMARY_KEYS
-    assert len(report["checks"]) == 20
+    assert len(report["checks"]) == 21
     assert tuple(c["id"] for c in report["checks"]) == EXPECTED_CHECK_IDS
     for chk in report["checks"]:
         assert set(chk.keys()) == EXPECTED_CHECK_KEYS
@@ -284,6 +285,89 @@ def test_hooks_smartscripts_banned_and_semver(tmp_path: Path) -> None:
     cp.mkdir()
     (cp / "plugin.json").write_text(json.dumps({"version": "2.0.0"}), encoding="utf-8")
     assert doctor.run_doctor(tmp_path, check="parity.release_semver")["checks"][0]["status"] == "error"
+
+
+def test_parity_ops_lock_json_absent_ops_dir(tmp_path: Path) -> None:
+    report = doctor.run_doctor(tmp_path, check="parity.ops_lock_json")
+    chk = report["checks"][0]
+    assert chk["status"] == "ok"
+    assert chk["evidence"]["ops_exists"] is False
+
+
+def test_parity_ops_lock_json_matching_lock(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "fractalpus"\nversion = "3.1.0"\n', encoding="utf-8")
+    ops = tmp_path / ".ops"
+    ops.mkdir()
+    (ops / "fractalpus.lock.json").write_text(
+        json.dumps({"schema_version": "1.0", "installed_version": "3.1.0"}),
+        encoding="utf-8",
+    )
+    chk = doctor.run_doctor(tmp_path, check="parity.ops_lock_json")["checks"][0]
+    assert chk["status"] == "ok"
+    assert chk["evidence"]["expected_version"] == "3.1.0"
+
+
+def test_parity_ops_lock_json_missing_dry_run_and_fix(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "fractalpus"\nversion = "3.2.0"\n', encoding="utf-8")
+    ops = tmp_path / ".ops"
+    ops.mkdir()
+    lock_path = ops / "fractalpus.lock.json"
+
+    chk_warn = doctor.run_doctor(tmp_path, check="parity.ops_lock_json")["checks"][0]
+    assert chk_warn["status"] == "warn"
+    assert chk_warn["fixable"] is True
+    assert chk_warn["evidence"]["issue"] == "missing"
+    assert not lock_path.exists()
+
+    chk_dry = doctor.run_doctor(tmp_path, check="parity.ops_lock_json", fix=True, dry_run=True)["checks"][0]
+    assert chk_dry["status"] == "warn"
+    assert not lock_path.exists()
+
+    chk_fix = doctor.run_doctor(tmp_path, check="parity.ops_lock_json", fix=True)["checks"][0]
+    assert chk_fix["status"] == "fixed"
+    assert chk_fix["fixed"] is True
+    saved = json.loads(lock_path.read_text(encoding="utf-8"))
+    assert saved["installed_version"] == "3.2.0"
+    assert saved["schema_version"] == "1.0"
+
+
+def test_parity_ops_lock_json_version_drift_preserves_fields(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "fractalpus"\nversion = "3.3.0"\n', encoding="utf-8")
+    ops = tmp_path / ".ops"
+    ops.mkdir()
+    lock_path = ops / "fractalpus.lock.json"
+    lock_path.write_text(
+        json.dumps({"schema_version": "1.0", "installed_version": "2.0.0", "custom_flag": True}),
+        encoding="utf-8",
+    )
+
+    chk_warn = doctor.run_doctor(tmp_path, check="parity.ops_lock_json")["checks"][0]
+    assert chk_warn["status"] == "warn"
+    assert chk_warn["evidence"]["issue"] == "version_drift"
+    assert chk_warn["evidence"]["mismatches"] == {"installed_version": "2.0.0"}
+
+    chk_fix = doctor.run_doctor(tmp_path, check="parity.ops_lock_json", fix=True)["checks"][0]
+    assert chk_fix["status"] == "fixed"
+    saved = json.loads(lock_path.read_text(encoding="utf-8"))
+    assert saved["installed_version"] == "3.3.0"
+    assert saved["custom_flag"] is True
+
+
+def test_parity_ops_lock_json_malformed_and_fix(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "fractalpus"\nversion = "3.4.0"\n', encoding="utf-8")
+    ops = tmp_path / ".ops"
+    ops.mkdir()
+    lock_path = ops / "fractalpus.lock.json"
+    lock_path.write_text("{not valid json", encoding="utf-8")
+
+    chk_warn = doctor.run_doctor(tmp_path, check="parity.ops_lock_json")["checks"][0]
+    assert chk_warn["status"] == "warn"
+    assert chk_warn["evidence"]["issue"] == "malformed"
+
+    chk_fix = doctor.run_doctor(tmp_path, check="parity.ops_lock_json", fix=True)["checks"][0]
+    assert chk_fix["status"] == "fixed"
+    saved = json.loads(lock_path.read_text(encoding="utf-8"))
+    assert saved["installed_version"] == "3.4.0"
 
 
 def test_verify_live_and_cli_outputs(

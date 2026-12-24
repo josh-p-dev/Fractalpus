@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from fractalpus.cul.defect_ticket import detect_html_defects
 
-REGRESSED_COCKPIT_HTML = """<!DOCTYPE html>
+REGRESSED_DASHBOARD_HTML = """<!DOCTYPE html>
 <html>
-<head><title>Cockpit Regression Fixture</title></head>
+<head><title>Dashboard Regression Fixture</title></head>
 <body>
-  <header><h1>Swarm Cockpit</h1></header>
+  <header><h1>Ops Dashboard</h1></header>
   <button style="color:#fff; background-color:#fff;">Save</button>
   <div style="overflow:hidden; width:20px;">Clipped badge</div>
   <input type="text">
@@ -20,7 +20,7 @@ REGRESSED_COCKPIT_HTML = """<!DOCTYPE html>
 
 
 def test_detect_html_defects_ranking() -> None:
-    defects = detect_html_defects(REGRESSED_COCKPIT_HTML)
+    defects = detect_html_defects(REGRESSED_DASHBOARD_HTML)
     assert defects[0].severity == "P0"
     assert defects[0].category == "low_contrast"
     categories = {d.category for d in defects}

@@ -69,7 +69,7 @@ from fractalpus.self_host_dogfood import (
     seed_causal_graveyard,
     validate_stage_honesty,
 )
-from fractalpus.skill_compiler import (
+from fractalpus.smartscripts._primitives import (
     TrajectoryStep,
     VerificationReceipt,
     WorkflowTrajectory,

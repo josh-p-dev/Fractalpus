@@ -20,7 +20,7 @@ _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from fractalpus.autocurriculum import (
+from benchmarks.rsi.autocurriculum import (
     AZRTask,
     AdversarialTestVerifier,
     AutocurriculumEngine,
@@ -132,7 +132,7 @@ def run_benchmark(
     seed: int = DEFAULT_SEED,
 ) -> dict[str, Any]:
     """Run the N=30 seed-matched paired benchmark."""
-    from fractalpus.coevolution_forge import CoevolutionForge, ForgeConfig
+    from benchmarks.rsi.coevolution_forge import CoevolutionForge, ForgeConfig
 
     tasks, firewall_receipt = generate_holdout_tasks(n_tasks=n_tasks, seed=seed)
 

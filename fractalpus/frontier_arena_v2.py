@@ -3,7 +3,7 @@
 Pure Python stdlib implementation integrating:
 - `PivotController` (`fractalpus.pivot_controller`) for monotonic pivot signaling on saturation.
 - `QuorumBallot` / `Vote` (`fractalpus.quorum_policy`) for diverse-model verifier quorum on suite replenishment.
-- `ZPDProposer` / `AdversarialTestVerifier` (`fractalpus.autocurriculum`) for ZPD task generation and witness verification.
+- `ZPDProposer` / `AdversarialTestVerifier` (`benchmarks.rsi.autocurriculum`) for ZPD task generation and witness verification.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Sequence
 
-from fractalpus.autocurriculum import AZRTask, AdversarialTestVerifier, ZPDProposer
+from benchmarks.rsi.autocurriculum import AZRTask, AdversarialTestVerifier, ZPDProposer
 from fractalpus.pivot_controller import (
     PivotController,
     PivotEvent,

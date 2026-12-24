@@ -16,12 +16,14 @@ from typing import Any, Callable, Literal, Mapping, Sequence
 
 from fractalpus import storage_io
 from fractalpus.budget.ledger import InsufficientBudgetError
-from fractalpus.stigmergy_compiler import (
+from fractalpus.pheromones import (
+    PheromoneBlackboard,
+    PheromoneSignal,
+)
+from fractalpus.smartscripts._primitives import (
     CompiledFSMWorkflow,
     FSMExecutionResult,
     LeakageError,
-    PheromoneBlackboard,
-    PheromoneSignal,
     execute_fsm,
     try_compile_fsm_smartscript,
 )
@@ -490,7 +492,7 @@ def run_calibrated_mega_m_benchmark(
         CognitiveTraceRecord,
         SpendBudgetGate,
     )
-    from fractalpus.trace_jit import GuardedTrace, IRTGuard, ReadSetMemoGraph, TraceStep
+    from fractalpus.smartscripts._primitives import GuardedTrace, IRTGuard, ReadSetMemoGraph, TraceStep
 
     cfg = config or CalibratedBenchmarkConfig()
     rng = random.Random(cfg.seed)

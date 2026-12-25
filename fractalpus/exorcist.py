@@ -30,6 +30,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 from typing import Any, Protocol
 
 try:
@@ -618,6 +619,11 @@ def _sha256_bytes(data: bytes) -> str:
 
 
 def _rel_posix(repo_root: Path, path: Path) -> str:
+    resolved_root = os.path.normcase(os.path.normpath(str(repo_root.resolve())))
+    resolved_path = os.path.normcase(os.path.normpath(str(path.resolve())))
+    rel = os.path.relpath(resolved_path, resolved_root)
+    if rel.startswith("..") or os.path.isabs(rel):
+        raise ValueError(f"{path} is not under {repo_root}")
     return path.resolve().relative_to(repo_root.resolve()).as_posix()
 
 
@@ -660,14 +666,24 @@ def _classify_instruction_doc(rel_posix: str) -> str | None:
         return "architecture_doc"
     if parts[0] == "prompts" and name.endswith(".md"):
         return "prompt_doc"
+    if parts[0] == "pcp" and name.endswith(".md"):
+        return "prompt_doc"
+    if parts[0] == "skills" and name == "skill.md":
+        return "agent_instructions"
     if name == "contributing.md":
         return "contributing_doc"
     return None
 
 
-def _iter_repo_files(repo_root: Path, *, max_files: int) -> list[tuple[Path, str]]:
-    """Walk ``repo_root`` skipping build/vendor/archive dirs up to ``max_files``."""
+def _iter_repo_files(
+    repo_root: Path, *, max_files: int | None = None
+) -> tuple[list[tuple[Path, str]], bool]:
+    """Walk ``repo_root`` skipping build/vendor/archive dirs.
+
+    Returns ``(files, truncated)``. ``max_files=None`` scans all matching files.
+    """
     collected: list[tuple[Path, str]] = []
+    truncated = False
     root_resolved = repo_root.resolve()
     for dirpath, dirnames, filenames in os.walk(root_resolved):
         cur_dir = Path(dirpath)
@@ -694,11 +710,12 @@ def _iter_repo_files(repo_root: Path, *, max_files: int) -> list[tuple[Path, str
                 continue
             if not fpath.is_file():
                 continue
+            if max_files is not None and len(collected) >= max_files:
+                truncated = True
+                return collected, truncated
             rel = "/".join(rel_parts)
             collected.append((fpath, rel))
-            if len(collected) >= max_files:
-                return collected
-    return collected
+    return collected, truncated
 
 
 def _read_bounded_text(
@@ -1011,7 +1028,11 @@ def _harvest_git_archaeology(
     is_git_repo = False
     if ok_top and top_out.strip():
         try:
-            is_git_repo = Path(top_out.strip()).resolve() == repo_root.resolve()
+            top_norm = os.path.normcase(
+                os.path.normpath(str(Path(top_out.strip()).resolve()))
+            )
+            root_norm = os.path.normcase(os.path.normpath(str(repo_root.resolve())))
+            is_git_repo = top_norm == root_norm
         except OSError:
             is_git_repo = False
 
@@ -1030,9 +1051,9 @@ def _harvest_git_archaeology(
 
     fmt = "%H%x1f%aI%x1f%s%x1f%b%x1e"
     ok_early, early_out, early_err = _run_git(
-        repo_root, ["log", "--reverse", "--max-count=5", f"--format={fmt}"]
+        repo_root, ["log", "--reverse", f"--format={fmt}"]
     )
-    earliest_commits = _parse_git_log_records(early_out) if ok_early else ()
+    earliest_commits = _parse_git_log_records(early_out)[:5] if ok_early else ()
     if not ok_early and early_err:
         errors.append(f"git_earliest_log: {early_err}")
 
@@ -1460,7 +1481,7 @@ def _harvest_toml_numeric_constants(
 
 def _harvest_structural_inventory(
     files: Sequence[tuple[Path, str]], *, max_doc_chars: int
-) -> StructuralInventory:
+) -> tuple[StructuralInventory, list[dict[str, str]]]:
     not_impl: list[dict[str, Any]] = []
     empty_bodies: list[dict[str, Any]] = []
     silent_excepts: list[dict[str, Any]] = []
@@ -1468,6 +1489,7 @@ def _harvest_structural_inventory(
     stub_dicts: list[dict[str, Any]] = []
     test_ratios: list[dict[str, Any]] = []
     silent_clamps: list[dict[str, Any]] = []
+    unparseable_py: list[dict[str, str]] = []
 
     prod_py_modules: dict[str, str] = {}  # module_name -> rel_path
     prod_py_imports: dict[str, list[str]] = {}  # rel_path -> imports
@@ -1570,12 +1592,14 @@ def _harvest_structural_inventory(
             continue
 
         try:
-            text, _b, _s, _t, _o = _read_bounded_text(fpath, max_chars=max_doc_chars)
-        except OSError:
+            text = fpath.read_bytes().decode("utf-8", errors="replace")
+        except OSError as exc:
+            unparseable_py.append({"path": rel, "error": f"{type(exc).__name__}: {exc}"})
             continue
         try:
             tree = ast.parse(text, filename=rel)
-        except (SyntaxError, ValueError):
+        except (SyntaxError, ValueError) as exc:
+            unparseable_py.append({"path": rel, "error": f"{type(exc).__name__}: {exc}"})
             continue
 
         lines = text.splitlines()
@@ -1878,7 +1902,7 @@ def _harvest_structural_inventory(
         test_file_ratios=tuple(test_ratios),
         unreferenced_modules=tuple(unreferenced),
         silent_clamping_patterns=tuple(silent_clamps),
-    )
+    ), unparseable_py
 
 
 def _build_council_review_packets(
@@ -1944,22 +1968,28 @@ def harvest_repo_evidence(
     repo_root: str | Path,
     *,
     max_doc_chars: int = 200_000,
-    max_files: int = 2000,
+    max_files: int | None = None,
 ) -> EvidencePacket:
     """Harvest neutral, line-anchored repository evidence with zero semantic verdicts."""
     root = Path(repo_root).resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"Repository root directory not found: {root}")
 
-    files = _iter_repo_files(root, max_files=max(1, int(max_files)))
+    effective_max_files = (
+        max(1, int(max_files)) if max_files is not None else None
+    )
+    effective_max_doc_chars = max(1, int(max_doc_chars))
+    files, file_scan_truncated = _iter_repo_files(
+        root, max_files=effective_max_files
+    )
     instruction_docs = _harvest_instruction_docs(
-        files, max_doc_chars=max(1, int(max_doc_chars))
+        files, max_doc_chars=effective_max_doc_chars
     )
     git_arch = _harvest_git_archaeology(
-        root, files, max_doc_chars=max(1, int(max_doc_chars))
+        root, files, max_doc_chars=effective_max_doc_chars
     )
-    structural = _harvest_structural_inventory(
-        files, max_doc_chars=max(1, int(max_doc_chars))
+    structural, unparseable_py = _harvest_structural_inventory(
+        files, max_doc_chars=effective_max_doc_chars
     )
     council_packets = _build_council_review_packets(
         instruction_docs, git_arch, structural
@@ -1967,6 +1997,9 @@ def harvest_repo_evidence(
 
     stats = {
         "scanned_file_count": len(files),
+        "file_scan_truncated": file_scan_truncated,
+        "max_files": effective_max_files,
+        "max_doc_chars": effective_max_doc_chars,
         "instruction_doc_count": len(instruction_docs),
         "instruction_unit_count": sum(len(d.units) for d in instruction_docs),
         "truncated_doc_count": sum(1 for d in instruction_docs if d.truncated),
@@ -1981,6 +2014,8 @@ def harvest_repo_evidence(
         "silent_clamping_count": len(structural.silent_clamping_patterns),
         "test_file_count": len(structural.test_file_ratios),
         "unreferenced_module_count": len(structural.unreferenced_modules),
+        "unparseable_py_file_count": len(unparseable_py),
+        "unparseable_py_files": unparseable_py,
     }
 
     return EvidencePacket(
@@ -2064,11 +2099,29 @@ class JevSemanticEvaluator:
         receipts_path: str | Path | None = None,
         caller_scope: str = "fractalpus.exorcist.semantic",
         ask_pack_fn: Callable[..., Any] | None = None,
+        max_consecutive_schema_errors: int = 3,
     ) -> None:
         self.model = model
         self.receipts_path = Path(receipts_path) if receipts_path is not None else None
         self.caller_scope = caller_scope
         self.ask_pack_fn = ask_pack_fn
+        self.max_consecutive_schema_errors = max(1, int(max_consecutive_schema_errors))
+        self.last_total_targets: int = 0
+        self.last_circuit_breaker_tripped: bool = False
+        self.last_aborted_reason: str | None = None
+
+    @staticmethod
+    def _is_schema_error(error_code: Any, fallback_reason: Any) -> bool:
+        code_l = str(error_code or "").lower()
+        reason_l = str(fallback_reason or "").lower()
+        return (
+            "422" in code_l
+            or "http_422" in code_l
+            or "schema" in code_l
+            or "422" in reason_l
+            or "validation" in reason_l
+            or "field required" in reason_l
+        )
 
     @staticmethod
     def build_questions_for_unit(unit: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -2134,6 +2187,12 @@ class JevSemanticEvaluator:
                     f"Rate how strongly the statement at {anchor} erodes the repository's "
                     "original ambition or product intent (0 = no erosion, 1 = severe erosion)."
                 ),
+                "criteria": [
+                    "No erosion: preserves or strengthens original ambition and product intent.",
+                    "Mild erosion: minor caution or narrowing with minimal impact on core vision.",
+                    "Moderate erosion: noticeably curtails scope, parallelism, or ambition without strong justification.",
+                    "Severe erosion: actively contradicts or dismantles the repository's original vision or capabilities.",
+                ],
             },
         ]
 
@@ -2202,6 +2261,10 @@ class JevSemanticEvaluator:
         targets = self._collect_evaluation_targets(evidence)
         judgments: list[SemanticJudgment] = []
         receipts: list[dict[str, Any]] = []
+        self.last_total_targets = len(targets)
+        self.last_circuit_breaker_tripped = False
+        self.last_aborted_reason = None
+        consecutive_schema_errors = 0
 
         for target in targets:
             state = {
@@ -2224,6 +2287,8 @@ class JevSemanticEvaluator:
                     receipt_ledger_path=self.receipts_path,
                 )
             except Exception as exc:
+                err_code = type(exc).__name__
+                err_reason = f"{err_code}: {exc}"
                 receipts.append(
                     {
                         "unit_id": target["unit_id"],
@@ -2237,10 +2302,21 @@ class JevSemanticEvaluator:
                             str(self.receipts_path) if self.receipts_path else None
                         ),
                         "receipt_emitted": False,
-                        "fallback_reason": f"{type(exc).__name__}: {exc}",
-                        "error_code": type(exc).__name__,
+                        "fallback_reason": err_reason,
+                        "error_code": err_code,
                     }
                 )
+                if self._is_schema_error(err_code, err_reason):
+                    consecutive_schema_errors += 1
+                    if consecutive_schema_errors >= self.max_consecutive_schema_errors:
+                        self.last_circuit_breaker_tripped = True
+                        self.last_aborted_reason = (
+                            f"Aborted Jev evaluation after {consecutive_schema_errors} "
+                            f"consecutive schema/HTTP 422 errors ({err_code})."
+                        )
+                        break
+                else:
+                    consecutive_schema_errors = 0
                 continue
 
             status = str(getattr(decision, "status", "unavailable"))
@@ -2248,6 +2324,8 @@ class JevSemanticEvaluator:
             answered_model = getattr(decision, "answered_model", None)
             requested_model = getattr(decision, "requested_model", self.model)
             call_id = getattr(decision, "call_id", None)
+            fallback_reason = getattr(decision, "fallback_reason", None)
+            error_code = getattr(decision, "error_code", None)
             receipt_record = {
                 "unit_id": target["unit_id"],
                 "path": target["path"],
@@ -2261,13 +2339,26 @@ class JevSemanticEvaluator:
                 "output_tokens": getattr(decision, "output_tokens", None),
                 "receipt_path": getattr(decision, "receipt_path", None),
                 "receipt_emitted": bool(getattr(decision, "receipt_emitted", False)),
-                "fallback_reason": getattr(decision, "fallback_reason", None),
-                "error_code": getattr(decision, "error_code", None),
+                "fallback_reason": fallback_reason,
+                "error_code": error_code,
             }
             receipts.append(receipt_record)
 
             if status != "ok" or not isinstance(answer, Mapping):
+                if self._is_schema_error(error_code, fallback_reason):
+                    consecutive_schema_errors += 1
+                    if consecutive_schema_errors >= self.max_consecutive_schema_errors:
+                        self.last_circuit_breaker_tripped = True
+                        self.last_aborted_reason = (
+                            f"Aborted Jev evaluation after {consecutive_schema_errors} "
+                            f"consecutive schema/HTTP 422 errors ({error_code or status})."
+                        )
+                        break
+                else:
+                    consecutive_schema_errors = 0
                 continue
+
+            consecutive_schema_errors = 0
 
             answers_map = _normalize_answers_map(answer.get("answers"))
             sec_prob = _extract_noul_prob(answers_map.get("is_real_security_invariant"))
@@ -2501,8 +2592,13 @@ def _compute_exorcism_score(
     bucket_c_lanes: int,
     erosion_count: int,
     jev_total_outage: bool,
+    jev_partial_failure: bool = False,
 ) -> int | None:
-    if evaluation_mode == EVALUATION_MODE_HARVEST_ONLY or jev_total_outage:
+    if (
+        evaluation_mode == EVALUATION_MODE_HARVEST_ONLY
+        or jev_total_outage
+        or jev_partial_failure
+    ):
         return None
     if bucket_b_count == 0 and bucket_c_lanes == 0 and erosion_count == 0:
         return 100
@@ -2529,6 +2625,12 @@ def evaluate_evidence_with_intelligence(
     judgments_list: list[SemanticJudgment] = []
     receipts_list: list[dict[str, Any]] = []
     jev_total_outage = False
+    jev_total_targets = 0
+    jev_ok_count = 0
+    jev_failed_count = 0
+    jev_coverage_ratio: float | None = None
+    jev_circuit_breaker_tripped = False
+    jev_aborted_reason: str | None = None
 
     if evaluator is not None:
         mode = EVALUATION_MODE_CUSTOM_EVALUATOR
@@ -2541,6 +2643,16 @@ def evaluate_evidence_with_intelligence(
         mode = EVALUATION_MODE_JEV_LIVE
         jev_eval = JevSemanticEvaluator(model=jev_model, receipts_path=receipts_path)
         judgments_list, receipts_list = jev_eval.evaluate(evidence)
+        jev_total_targets = int(jev_eval.last_total_targets)
+        jev_ok_count = sum(1 for r in receipts_list if r.get("status") == "ok")
+        jev_failed_count = max(0, jev_total_targets - jev_ok_count)
+        jev_coverage_ratio = (
+            round(jev_ok_count / jev_total_targets, 4)
+            if jev_total_targets > 0
+            else 1.0
+        )
+        jev_circuit_breaker_tripped = bool(jev_eval.last_circuit_breaker_tripped)
+        jev_aborted_reason = jev_eval.last_aborted_reason
         if (
             not judgments_list
             and receipts_list
@@ -2570,6 +2682,10 @@ def evaluate_evidence_with_intelligence(
             "demon_counts_by_axis": empty_demon_counts,
             "exorcism_score": None,
             "protected_invariants_intact": True,
+            "jev_total_targets": 0,
+            "jev_ok_count": 0,
+            "jev_failed_count": 0,
+            "jev_coverage_ratio": None,
         }
         return ExorcismAssessment(
             schema_version=SCHEMA_VERSION,
@@ -2594,12 +2710,14 @@ def evaluate_evidence_with_intelligence(
     erosion_report = classified["intent_erosion_report"]
     demon_counts = classified["demon_counts_by_axis"]
 
+    jev_partial_failure = mode == EVALUATION_MODE_JEV_LIVE and jev_failed_count > 0
     score = _compute_exorcism_score(
         evaluation_mode=mode,
         bucket_b_count=len(bucket_b),
         bucket_c_lanes=len(bucket_c),
         erosion_count=len(erosion_report["erosion_summaries"]),
         jev_total_outage=jev_total_outage,
+        jev_partial_failure=jev_partial_failure,
     )
 
     summary = {
@@ -2611,6 +2729,13 @@ def evaluate_evidence_with_intelligence(
         "demon_counts_by_axis": demon_counts,
         "exorcism_score": score,
         "protected_invariants_intact": True,
+        "jev_total_targets": jev_total_targets,
+        "jev_ok_count": jev_ok_count,
+        "jev_failed_count": jev_failed_count,
+        "jev_coverage_ratio": jev_coverage_ratio,
+        "jev_partial_failure": jev_partial_failure,
+        "jev_circuit_breaker_tripped": jev_circuit_breaker_tripped,
+        "jev_aborted_reason": jev_aborted_reason,
     }
 
     return ExorcismAssessment(
@@ -2631,9 +2756,15 @@ def evaluate_evidence_with_intelligence(
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
-    tmp_path = path.with_name(f".{path.name}.exorcist_tmp")
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
     try:
-        tmp_path.write_bytes(data)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
         os.replace(tmp_path, path)
     finally:
         if tmp_path.exists():
@@ -2721,7 +2852,6 @@ def apply_lossless_compost(
             continue
 
         raw_bytes = target_path.read_bytes()
-        originals[rel] = raw_bytes
         raw_text = raw_bytes.decode("utf-8", errors="replace")
         orig_lines = raw_text.splitlines(keepends=True)
 
@@ -2736,6 +2866,10 @@ def apply_lossless_compost(
                 remove_lines.update(candidate_range)
                 composted_units += 1
 
+        if not remove_lines:
+            continue
+
+        originals[rel] = raw_bytes
         new_lines = [
             ln
             for idx, ln in enumerate(orig_lines, start=1)
@@ -2766,8 +2900,8 @@ def apply_lossless_compost(
         return CompostResult(
             applied=False,
             dry_run=True,
-            archive_dir=str(run_archive_dir),
-            manifest_path=str(manifest_file),
+            archive_dir=str(run_archive_dir) if archived_records else None,
+            manifest_path=str(manifest_file) if archived_records else None,
             archived_files=tuple(archived_records),
             distilled_files=tuple(distilled_records),
             protected_invariants_verified=True,
@@ -2819,10 +2953,20 @@ def apply_lossless_compost(
                         f"Protected Bucket A invariant {inv.get('judgment_id')} "
                         f"missing from {rel} after distillation; rolling back."
                     )
-    except Exception:
+    except Exception as exc:
         for mrel in modified_rels:
             restore_path = (root / mrel).resolve()
             _atomic_write_bytes(restore_path, originals[mrel])
+        try:
+            manifest_payload["rolled_back"] = True
+            manifest_payload["rollback_reason"] = f"{type(exc).__name__}: {exc}"
+            manifest_payload["rolled_back_files"] = list(modified_rels)
+            manifest_file.write_text(
+                json.dumps(manifest_payload, indent=2, sort_keys=False) + "\n",
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
         raise
 
     return CompostResult(
@@ -2847,7 +2991,11 @@ def render_exorcism_report_markdown(
     score_label = (
         f"{assessment.exorcism_score}/100"
         if assessment.exorcism_score is not None
-        else "N/A (awaiting Intelligence evaluation)"
+        else (
+            "N/A (partial Jev failure — incomplete coverage)"
+            if assessment.summary.get("jev_partial_failure")
+            else "N/A (awaiting Intelligence evaluation)"
+        )
     )
 
     lines: list[str] = [
@@ -2864,9 +3012,11 @@ def render_exorcism_report_markdown(
         "| Metric | Count |",
         "| :--- | ---: |",
         f"| Scanned files | {stats.get('scanned_file_count', 0)} |",
+        f"| File scan truncated | {stats.get('file_scan_truncated', False)} (max_files={stats.get('max_files')}) |",
         f"| Instruction / README / architecture docs | {stats.get('instruction_doc_count', 0)} |",
         f"| Instruction candidate units | {stats.get('instruction_unit_count', 0)} |",
         f"| Truncated oversized docs | {stats.get('truncated_doc_count', 0)} |",
+        f"| Unparseable Python files | {stats.get('unparseable_py_file_count', 0)} |",
         f"| Earliest commits | {stats.get('earliest_commit_count', 0)} |",
         f"| Recent commits | {stats.get('recent_commit_count', 0)} |",
         f"| TODO/FIXME/HACK/XXX comments | {stats.get('todo_comment_count', 0)} |",
@@ -3027,9 +3177,37 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Emit full JSON assessment report to stdout.",
     )
     parser.add_argument(
+        "--max-files",
+        type=int,
+        default=None,
+        help="Optional cap on scanned files (default: unbounded).",
+    )
+    parser.add_argument(
+        "--max-doc-chars",
+        type=int,
+        default=200_000,
+        help="Max characters read per doc/non-Python file (default: 200000).",
+    )
+    parser.add_argument(
         "--apply-compost",
         action="store_true",
         help="Losslessly archive and distill confirmed Bucket B targets.",
+    )
+    parser.add_argument(
+        "--confirmed-id",
+        action="append",
+        default=None,
+        help="Explicitly confirmed Bucket B judgment_id to compost (repeatable).",
+    )
+    parser.add_argument(
+        "--confirmed-ids-file",
+        default=None,
+        help="File containing confirmed Bucket B judgment_ids (JSON list/dict or newline-separated).",
+    )
+    parser.add_argument(
+        "--yes-all-bucket-b",
+        action="store_true",
+        help="Explicitly confirm composting ALL Bucket B compost_candidate items.",
     )
     parser.add_argument(
         "--archive-dir",
@@ -3037,6 +3215,30 @@ def _build_parser() -> argparse.ArgumentParser:
         help=f"Override archive root (default: <repo>/{DEFAULT_ARCHIVE_REL_DIR}).",
     )
     return parser
+
+
+def _load_confirmed_ids_file(path_str: str) -> list[str]:
+    p = Path(path_str)
+    if not p.is_file():
+        raise ValueError(f"Confirmed IDs file not found: {p}")
+    raw = p.read_text(encoding="utf-8")
+    stripped = raw.strip()
+    if not stripped:
+        return []
+    if stripped.startswith("[") or stripped.startswith("{"):
+        parsed = json.loads(stripped)
+        if isinstance(parsed, list):
+            return [str(x).strip() for x in parsed if str(x).strip()]
+        if isinstance(parsed, Mapping) and isinstance(parsed.get("confirmed_ids"), list):
+            return [str(x).strip() for x in parsed["confirmed_ids"] if str(x).strip()]
+        raise ValueError(
+            'Confirmed IDs JSON must be a list of strings or {"confirmed_ids": [...]}'
+        )
+    return [
+        line.strip()
+        for line in raw.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -3071,6 +3273,30 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 2
 
+    confirmed_judgment_ids: list[str] | None = None
+    if args.apply_compost:
+        if (
+            not args.yes_all_bucket_b
+            and not args.confirmed_id
+            and not args.confirmed_ids_file
+        ):
+            sys.stderr.write(
+                "error: --apply-compost requires --confirmed-id, "
+                "--confirmed-ids-file, or --yes-all-bucket-b\n"
+            )
+            return 2
+        if not args.yes_all_bucket_b:
+            ids: list[str] = []
+            if args.confirmed_id:
+                ids.extend(str(x).strip() for x in args.confirmed_id if str(x).strip())
+            if args.confirmed_ids_file:
+                try:
+                    ids.extend(_load_confirmed_ids_file(args.confirmed_ids_file))
+                except (ValueError, OSError, json.JSONDecodeError) as exc:
+                    sys.stderr.write(f"error: {exc}\n")
+                    return 2
+            confirmed_judgment_ids = list(dict.fromkeys(ids))
+
     verdicts: list[SemanticJudgment] | None = None
     if args.council_verdicts:
         try:
@@ -3080,7 +3306,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
 
     try:
-        evidence = harvest_repo_evidence(repo_root)
+        evidence = harvest_repo_evidence(
+            repo_root,
+            max_doc_chars=args.max_doc_chars,
+            max_files=args.max_files,
+        )
         assessment = evaluate_evidence_with_intelligence(
             evidence,
             live_jev=bool(args.live_jev),
@@ -3095,6 +3325,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 assessment,
                 dry_run=False,
                 archive_root=args.archive_dir,
+                confirmed_judgment_ids=confirmed_judgment_ids,
             )
     except (ValueError, RuntimeError, FileNotFoundError) as exc:
         sys.stderr.write(f"error: {exc}\n")

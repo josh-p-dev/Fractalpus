@@ -120,9 +120,9 @@ _V1_AGENTS_HEADER_RE = re.compile(
     r"fractalpus models set --l0 <model> --l1 <model> --l2 <model> --worker <model>\n"
     r"```\n"
     r"- \*\*L0 \(`[^`\n]*`\):\*\* Portfolio strategy, ground-truth checks, and cross-shift coordination\.\n"
-    r"- \*\*L1 \(`[^`\n]*`\):\*\* Domain lead owning a coherent workstream and dispatching L2/worker lanes\.\n"
-    r"- \*\*L2 \(`[^`\n]*`\):\*\* Feature coordinator / reviewer driving scoped branches to merged PRs\.\n"
-    r"- \*\*Workers \(`[^`\n]*`\):\*\* Disjoint file authors, investigators, and verifiers\.\n\n"
+    r"- \*\*L1 \(`[^`\n]*`\):\*\* Domain lead owning a coherent workstream and dispatching (?:L2/worker lanes|L2 -> Mode A L3 -> worker lanes)\.\n"
+    r"- \*\*L2 \(`[^`\n]*`\):\*\* Feature coordinator (?:/ reviewer driving scoped branches to merged PRs|driving scoped branches via Mode A L3 -> atomic workers)\.\n"
+    r"- \*\*Workers \(`[^`\n]*`\):\*\* Disjoint (?:file authors, investigators, and verifiers|leaf authors, investigators, and verifiers \(under L3\))\.\n\n"
     r"## 2\. Core Engineering Laws\n"
     r"- \*\*Honesty Ladder:\*\* Never conflate \*Intended\*, \*Implemented\*, \*Tested\*, \*Merged\*, and \*Verified Live\*\. Attach command receipts to every claim\.\n"
     r"- \*\*Small Real PRs:\*\* Land changes on feature branches -> open PR -> independent review -> merge -> fast-forward `main`\. Never force-push or bypass hooks\.\n"
@@ -495,9 +495,9 @@ def render_managed_agents_block(
         "fractalpus models set --l0 <model> --l1 <model> --l2 <model> --worker <model>",
         "```",
         f"- **L0 (`{model_l0}`):** Portfolio strategy, ground-truth checks, and cross-shift coordination.",
-        f"- **L1 (`{model_l1}`):** Domain lead owning a coherent workstream and dispatching L2/worker lanes.",
-        f"- **L2 (`{model_l2}`):** Feature coordinator / reviewer driving scoped branches to merged PRs.",
-        f"- **Workers (`{model_worker}`):** Disjoint file authors, investigators, and verifiers.",
+        f"- **L1 (`{model_l1}`):** Domain lead owning a coherent workstream and dispatching L2 -> Mode A L3 -> worker lanes.",
+        f"- **L2 (`{model_l2}`):** Feature coordinator driving scoped branches via Mode A L3 -> atomic workers.",
+        f"- **Workers (`{model_worker}`):** Disjoint leaf authors, investigators, and verifiers (under L3).",
         f"- **Banned (universal):** `{univ_banned}`",
         (
             "- **Topology Caps:** "
@@ -505,6 +505,8 @@ def render_managed_agents_block(
             f"`max_parallel_l2_per_l1={'unlimited' if not topo.get('max_parallel_l2_per_l1') else int(topo['max_parallel_l2_per_l1'])}`, "
             f"`max_workers_per_l2={'unlimited' if not topo.get('max_workers_per_l2') else int(topo['max_workers_per_l2'])}`"
         ),
+        "- **Adaptive Topology:** Strict 4-tier (`L0 -> L1 -> L2 -> Mode A L3 -> atomic /swarm workers & subagents`) for multi-subsystem waves; 1-hop sniper fast path (`fractalpus bus launch-sniper`) for focused fixes.",
+        "- **Living Organism CLI:** `fractalpus status` · `fractalpus doctor` · `fractalpus capabilities --verify-live` · `fractalpus rsi`",
     ]
     if gh_repo:
         lines.append(f"- **GitHub Board:** `{gh_repo}`")

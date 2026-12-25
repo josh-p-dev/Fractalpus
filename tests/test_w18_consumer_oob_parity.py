@@ -346,7 +346,7 @@ def test_build_compounding_heartbeat_contract() -> None:
         "dogfood_telemetry",
         "BudgetLedger",
         "CUL visual-qa",
-        "Swarm Cockpit",
+        "Fractalpus Org OS",
     ):
         assert token in hb, f"Missing {token!r} in heartbeat: {hb!r}"
 

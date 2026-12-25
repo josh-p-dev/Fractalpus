@@ -56,6 +56,8 @@ CHECK_IDS: tuple[str, ...] = (
 _DEBRIS_RE = re.compile(r"^(?:~+ractalpus-.*\.dist-info|~-fractalpus-.*)$", re.IGNORECASE)
 _PYPROJECT_VER_RE = re.compile(r'(?m)^\s*version\s*=\s*["\']([^"\']+)["\']')
 _HOOK_SCRIPT_RE = re.compile(r"hooks[\\/]+([A-Za-z0-9_.-]+\.py)")
+# Intentionally unregistered in hooks.json because hooks/post_tool_use.py invokes them directly (AG-W1 / NC-W1).
+_DELEGATED_HOOK_SCRIPTS: frozenset[str] = frozenset({"tool_output_spooled_filter.py"})
 _DEFAULT_BANNED_MODELS = (
     "flash_lite",
     "flash-lite",
@@ -721,6 +723,12 @@ def _check_parity_ops_lock_json(repo_root: Path, ctx: dict[str, Any]) -> dict[st
 def _check_plugin_legacy_conflicts(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
     cid = "plugin.legacy_conflicts"
     conflicts: list[str] = []
+    corrupt_plugins: list[dict[str, str]] = []
+    manifest_relpaths = (
+        Path("plugin.json"),
+        Path(".claude-plugin") / "plugin.json",
+        Path(".codex-plugin") / "plugin.json",
+    )
     scan_dirs: list[Path] = []
     if ctx.get("plugins_dir") is not None:
         scan_dirs.append(ctx["plugins_dir"])
@@ -731,41 +739,98 @@ def _check_plugin_legacy_conflicts(repo_root: Path, ctx: dict[str, Any]) -> dict
             for entry in base.iterdir():
                 if "megaultraswarm" in entry.name.lower():
                     conflicts.append(str(entry))
+                if not entry.is_dir():
+                    continue
+                if entry.name == "fractalpus" or entry.name.startswith("."):
+                    continue
+                for rel in manifest_relpaths:
+                    manifest = entry / rel
+                    if not manifest.exists():
+                        continue
+                    try:
+                        raw = manifest.read_text(encoding="utf-8")
+                        parsed = json.loads(raw)
+                    except (json.JSONDecodeError, OSError) as exc:
+                        corrupt_plugins.append({"path": str(manifest), "error": str(exc)})
+                        continue
+                    if not isinstance(parsed, dict):
+                        corrupt_plugins.append(
+                            {
+                                "path": str(manifest),
+                                "error": f"expected JSON object root, got {type(parsed).__name__}",
+                            }
+                        )
         except OSError:
             continue
 
-    if not conflicts:
+    if not conflicts and not corrupt_plugins:
         return _make_check(
             cid,
             severity="WARN",
             status="ok",
             destructive=False,
-            symptom="No legacy megaultraswarm plugin conflicts detected.",
+            symptom="No legacy megaultraswarm plugin conflicts or corrupt manifests detected.",
         )
 
-    if ctx["apply_fix"] and not ctx["yes"]:
+    corrupt_paths = [item["path"] for item in corrupt_plugins]
+    symptom_parts: list[str] = []
+    root_cause_parts: list[str] = []
+    evidence: dict[str, Any] = {}
+    remediation_parts: list[str] = []
+
+    if conflicts:
+        evidence["conflicts"] = conflicts
+        symptom_parts.append(f"Found {len(conflicts)} legacy plugin conflict(s)")
+        root_cause_parts.append("Legacy megaultraswarm installation coexists with Fractalpus.")
+        remediation_parts.append("fractalpus doctor --fix --yes --check plugin.legacy_conflicts")
+    if corrupt_plugins:
+        evidence["corrupt_plugins"] = corrupt_plugins
+        symptom_parts.append(
+            f"Found {len(corrupt_plugins)} corrupt plugin manifest(s): {', '.join(corrupt_paths)}"
+        )
+        root_cause_parts.append(
+            "One or more non-fractalpus plugin.json manifests contain invalid JSON, are unreadable, or do not have a JSON object root."
+        )
+        remediation_parts.append(
+            "Inspect and repair or remove the corrupt plugin.json file(s) manually (not auto-deleted by --fix)."
+        )
+
+    if conflicts and ctx["apply_fix"] and not ctx["yes"]:
         return _make_check(
             cid,
             severity="WARN",
             status="confirm_required",
             fixable=True,
             destructive=True,
-            symptom=f"Found {len(conflicts)} legacy plugin conflict(s); removal requires --yes.",
-            root_cause="Legacy megaultraswarm installation coexists with Fractalpus.",
-            evidence={"conflicts": conflicts},
-            remediation="fractalpus doctor --fix --yes --check plugin.legacy_conflicts",
+            symptom=f"{'; '.join(symptom_parts)}; legacy removal requires --yes.",
+            root_cause=" ".join(root_cause_parts),
+            evidence=evidence,
+            remediation=" ".join(remediation_parts),
+        )
+
+    if conflicts:
+        return _make_check(
+            cid,
+            severity="WARN",
+            status="confirm_required" if ctx["yes"] is False else "warn",
+            fixable=True,
+            destructive=True,
+            symptom=f"{'; '.join(symptom_parts)}.",
+            root_cause=" ".join(root_cause_parts),
+            evidence=evidence,
+            remediation=" ".join(remediation_parts),
         )
 
     return _make_check(
         cid,
         severity="WARN",
-        status="confirm_required" if ctx["yes"] is False else "warn",
-        fixable=True,
-        destructive=True,
-        symptom=f"Found {len(conflicts)} legacy plugin conflict(s).",
-        root_cause="Legacy megaultraswarm installation coexists with Fractalpus.",
-        evidence={"conflicts": conflicts},
-        remediation="fractalpus doctor --fix --yes --check plugin.legacy_conflicts",
+        status="warn",
+        fixable=False,
+        destructive=False,
+        symptom=f"{'; '.join(symptom_parts)}.",
+        root_cause=" ".join(root_cause_parts),
+        evidence=evidence,
+        remediation=" ".join(remediation_parts),
     )
 
 
@@ -827,7 +892,11 @@ def _check_hooks_registration(repo_root: Path, ctx: dict[str, Any]) -> dict[str,
                 disabled.append(f"{name}:{m.group(1)}")
 
     on_disk = (
-        sorted(p.name for p in hooks_dir.glob("*.py") if not p.name.startswith("_"))
+        sorted(
+            p.name
+            for p in hooks_dir.glob("*.py")
+            if not p.name.startswith("_") and p.name not in _DELEGATED_HOOK_SCRIPTS
+        )
         if hooks_dir.is_dir()
         else []
     )

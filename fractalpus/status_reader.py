@@ -7,13 +7,10 @@ performance, and Dad-mode output invariants. Pure Python 3.10+ stdlib,
 
 from __future__ import annotations
 
-import argparse
-import concurrent.futures
 import json
 import math
 import os
 import re
-import sqlite3
 import stat
 import sys
 import time
@@ -261,6 +258,10 @@ def _read_jsonl_tail(
 
 def _read_sqlite_budget(path: Path) -> tuple[dict[str, Any], str, str | None]:
     """Open SQLite ledger strictly read-only via URI ``?mode=ro``."""
+    if not path.exists():
+        return {}, "missing", None
+    import sqlite3
+
     for attempt in range(2):
         try:
             if not path.exists():
@@ -458,25 +459,28 @@ def read_status(
     if b_state in ("corrupt", "locked", "oversized", "error"):
         exit_code = 1
 
-    # 5. Shift cards / DONE.json / manifest_telemetry_*.json
+    # 5. Shift cards / DONE.json / manifest_telemetry_*.json (+ JSONL tails in parallel)
     shift_files = _discover_shift_files(shifts_path)
     if not include_telemetry:
         shift_files = [
             (k, p) for k, p in shift_files if not k.startswith("manifest_telemetry_")
         ]
 
-    if len(shift_files) >= 8:
-        with concurrent.futures.ThreadPoolExecutor(
-            max_workers=min(12, len(shift_files))
-        ) as pool:
-            shift_reads = list(
-                pool.map(
-                    lambda item: _read_json_file(item[1], cache=cache),
-                    shift_files,
-                )
-            )
+    jsonl_results: list[tuple[list[dict[str, Any]], int, str, str | None]] = []
+    stream_paths = [ops_path / stream_name for stream_name in JSONL_STREAMS] if include_telemetry else []
+
+    if len(shift_files) + len(stream_paths) >= 4:
+        import concurrent.futures
+
+        max_workers = min(16, len(shift_files) + len(stream_paths))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            shift_futs = [pool.submit(_read_json_file, item[1], cache=cache) for item in shift_files]
+            jsonl_futs = [pool.submit(_read_jsonl_tail, sp, cache=cache) for sp in stream_paths]
+            shift_reads = [f.result() for f in shift_futs]
+            jsonl_results = [f.result() for f in jsonl_futs]
     else:
         shift_reads = [_read_json_file(fpath, cache=cache) for _k, fpath in shift_files]
+        jsonl_results = [_read_jsonl_tail(sp, cache=cache) for sp in stream_paths]
 
     cost_measured_values: list[float] = []
     unmeasured_count = 0
@@ -577,9 +581,9 @@ def read_status(
 
     # 6. Bounded tail of JSONL telemetry streams
     if include_telemetry:
-        for stream_name in JSONL_STREAMS:
-            stream_path = ops_path / stream_name
-            recs, bad_lines, s_state, s_detail = _read_jsonl_tail(stream_path, cache=cache)
+        for stream_name, stream_path, (recs, bad_lines, s_state, s_detail) in zip(
+            JSONL_STREAMS, stream_paths, jsonl_results
+        ):
             source_status.append(
                 _source_entry(
                     stream_name,
@@ -809,7 +813,9 @@ def format_summary(view: dict[str, Any]) -> str:
     return truncated + "..."
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def _build_parser() -> Any:
+    import argparse
+
     parser = argparse.ArgumentParser(
         prog="fractalpus status",
         description="Read-only Fractalpus status reader (status_view.v1).",
@@ -832,7 +838,7 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _render(view: dict[str, Any], args: argparse.Namespace) -> str:
+def _render(view: dict[str, Any], args: Any) -> str:
     if args.as_json:
         return json.dumps(view, indent=2, sort_keys=False)
     if args.tree:

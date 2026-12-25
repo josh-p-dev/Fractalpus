@@ -71,7 +71,7 @@ exclude = ["benchmarks*", "tests*"]
 "share/fractalpus/skills/rsi-loop" = ["skills/rsi-loop/*.md"]
 "share/fractalpus/skills/shift-handoff" = ["skills/shift-handoff/*.md"]
 "share/fractalpus/skills/upgrade" = ["skills/upgrade/*.md"]
-"share/fractalpus/templates" = ["templates/*"]
+"share/fractalpus/templates" = ["templates/*.tmpl", "templates/*.json", "templates/*.py"]
 "share/fractalpus/examples" = ["examples/*.json"]
 
 [tool.pytest.ini_options]

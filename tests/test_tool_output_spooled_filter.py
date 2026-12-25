@@ -1163,3 +1163,23 @@ def test_jev_tile_search_timeout_cap_falls_back(monkeypatch) -> None:
     assert elapsed < 3.5
     assert res["source"] == "offline_deterministic"
     assert res["fallback_reason"] == "timeout"
+
+
+def test_extract_deterministic_receipts_no_redos() -> None:
+    """DEFECT-1 / P5-DEF-07: _FILE_PATH_RE and sibling regexes stay linear on 60KB repetitive inputs."""
+    import time
+
+    cases = {
+        "x_60k": "x" * 60000,
+        "a_slash_30k": "a/" * 30000,
+        "ones_60k": "1" * 60000,
+        "a_dot_30k": "a." * 30000,
+        "exit_code_6k": "exit code " * 6000,
+    }
+    for label, payload in cases.items():
+        t0 = time.perf_counter()
+        res = spool.extract_deterministic_receipts(payload)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert elapsed_ms < 500.0, f"{label} took {elapsed_ms:.2f}ms (expected < 500ms)"
+        assert res["file_paths"] == []
+

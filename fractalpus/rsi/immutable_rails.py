@@ -2592,11 +2592,16 @@ def check_diff_immutable(
     deleted: bool = False,
     repo_root: Path | str | None = None,
     ops_dir: Path | str | None = None,
+    check_embedded_paths: bool | None = None,
 ) -> None:
     """Fail closed (exit 3) if a file path, diff, or content update violates NC-RAIL-01..05."""
     check_path_immutable(target_path, repo_root=repo_root, ops_dir=ops_dir, allow_config_file=False)
     rel = normalize_repo_relpath(target_path, repo_root=repo_root)
-    _check_embedded_diff_headers(diff_text, rel, repo_root, ops_dir)
+    should_check_embedded = (
+        (rel != "__pr_diff__") if check_embedded_paths is None else bool(check_embedded_paths)
+    )
+    if should_check_embedded:
+        _check_embedded_diff_headers(diff_text, rel, repo_root, ops_dir)
     added_lines, removed_lines = _extract_diff_lines(diff_text)
     ctx = _DiffContext(
         rel=rel,

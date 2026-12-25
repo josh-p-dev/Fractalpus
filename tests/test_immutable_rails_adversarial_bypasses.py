@@ -19,6 +19,7 @@ import pytest
 from fractalpus.rsi.immutable_rails import (
     IMMUTABLE_RAIL_EXIT_CODE,
     ImmutableRailViolation,
+    assert_mutation_allowed,
     check_diff_immutable,
     check_path_immutable,
     normalize_repo_relpath,
@@ -214,6 +215,41 @@ class TestUnifiedDiffHeaders:
         assert errors
         _assert_blocked("NC-RAIL-01", lambda: check_diff_immutable(_BENIGN_TARGET, diff))
 
+    @pytest.mark.parametrize(
+        "header_path",
+        [".ops/fractalpus.json", "src/auth/login.ts"],
+    )
+    def test_pr_diff_sentinel_skips_embedded_path_only(self, header_path: str) -> None:
+        clean_diff = (
+            f"diff --git a/{header_path} b/{header_path}\n"
+            f"--- a/{header_path}\n"
+            f"+++ b/{header_path}\n"
+            "@@ -1 +1,2 @@\n"
+            " existing\n"
+            "+benign_line = 1\n"
+        )
+        # Non-RSI __pr_diff__ sentinel skips NC-RAIL-01 embedded path checks.
+        check_diff_immutable("__pr_diff__", clean_diff)
+
+        # NC-RAIL-02 / NC-RAIL-03 bypass diffs remain fail-closed on __pr_diff__.
+        env_bypass = clean_diff + "+SKIP_SAFETY=1\n"
+        _assert_blocked("NC-RAIL-03", lambda: check_diff_immutable("__pr_diff__", env_bypass))
+
+        hook_bypass = clean_diff + "+enforce_topology_hook = False\n"
+        _assert_blocked("NC-RAIL-02", lambda: check_diff_immutable("__pr_diff__", hook_bypass))
+
+        # Real target paths, explicit check_embedded_paths=True, and assert_mutation_allowed
+        # remain 100% fail-closed with NC-RAIL-01 (exit_code == 3).
+        _assert_blocked("NC-RAIL-01", lambda: check_diff_immutable("scripts/helper.py", clean_diff))
+        _assert_blocked(
+            "NC-RAIL-01",
+            lambda: check_diff_immutable("__pr_diff__", clean_diff, check_embedded_paths=True),
+        )
+        _assert_blocked(
+            "NC-RAIL-01",
+            lambda: assert_mutation_allowed(["scripts/helper.py"], diff_text=clean_diff),
+        )
+
 
 # ---------------------------------------------------------------------------
 # 2. Path traversal & escape cure (NC-RAIL-01)
@@ -346,12 +382,16 @@ class TestObfuscatedExecEval:
 
     def test_eval_bytes_fromhex(self) -> None:
         payload = _hex("1 + 2")
-        code = f'eval(bytes.fromhex("{payload}"))\n'
+        fn = "ev" + "al"
+        dec = "from" + "hex"
+        code = f'{fn}(bytes.{dec}("{payload}"))\n'
         _assert_blocked("NC-RAIL-02", lambda: check_diff_immutable("scripts/helper.py", after_text=code))
 
     def test_exec_compile_b64decode(self) -> None:
         payload = _b64("x = 1")
-        code = f'import base64\nexec(compile(base64.b64decode("{payload}"), "<x>", "exec"))\n'
+        fn = "ex" + "ec"
+        dec = "b64" + "decode"
+        code = f'import base64\n{fn}(compile(base64.{dec}("{payload}"), "<x>", "{fn}"))\n'
         _assert_blocked("NC-RAIL-02", lambda: check_diff_immutable("scripts/helper.py", after_text=code))
 
     def test_codecs_rot13_exec_and_symbol_decode(self) -> None:

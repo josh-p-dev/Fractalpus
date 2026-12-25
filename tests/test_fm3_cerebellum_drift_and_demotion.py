@@ -24,6 +24,7 @@ All frames are synthesized in-memory (Hard Privacy Rail: zero real captures).
 
 from __future__ import annotations
 
+import re
 import statistics
 import time
 from typing import Any
@@ -355,8 +356,8 @@ def test_compiler_auto_populates_anchor_rings_and_strips_raw_frames() -> None:
     step = report.compiled_dags[0].steps[0]
     anchor = step.desktop_anchor
     assert anchor is not None
-    assert len(anchor.inner_ring_dhash) == 16
-    assert len(anchor.outer_ring_dhash) == 16
+    assert re.fullmatch(r"[0-9a-f]{16}", anchor.inner_ring_dhash)
+    assert re.fullmatch(r"[0-9a-f]{16}", anchor.outer_ring_dhash)
     assert anchor.roi_norm_milli is not None
     assert len(anchor.sibling_offsets) == 2
     # Hard Privacy Rail: transient raw frames are stripped from compiled metadata.

@@ -73,6 +73,13 @@ LIVING_DOCS_REMEDIATION_CMD = "python -B scripts/sync_living_docs.py --write"
 ADVISORY_SYNC_PENDING = "ADVISORY_SYNC_PENDING"
 _INT_TOKEN_RE = re.compile(r"\d+")
 _SEMVER_FINDALL_RE = re.compile(SEMVER_RE)
+_LLMS_ADDITIVE_COUNT_IDS = frozenset(
+    {
+        "top_level_cli_heading",
+        "bundled_skills_heading",
+        "live_scripts_count",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -363,6 +370,11 @@ def _check_living_docs_parity(
                 entry["hint"] = f"{raw_hint} — Run: {LIVING_DOCS_REMEDIATION_CMD}"
             else:
                 entry["hint"] = _remediation_hint(entry)
+            if isinstance(item.get("_actual_block"), str) and isinstance(
+                item.get("_expected_block"), str
+            ):
+                entry["_actual_block"] = item["_actual_block"]
+                entry["_expected_block"] = item["_expected_block"]
             ld_mismatches.append(entry)
 
     has_nonzero_without_mismatches = (
@@ -548,47 +560,89 @@ def _resolve_strict_mode(strict: bool | None = None) -> bool:
     return os.environ.get("GITHUB_REF_TYPE", "").strip().lower() == "tag"
 
 
+def _check_additive_line_pair(found: str, expected: str) -> tuple[bool, bool]:
+    """Validate one doc-vs-live line pair for monotonic additive capability count drift.
+
+    Returns ``(is_valid, has_increase)`` where ``is_valid`` is True iff the two lines
+    are identical or differ solely in integer capability counts with zero regressions
+    (``live < doc``) and identical SemVer tokens.
+    """
+    if found == expected:
+        return True, False
+    if (
+        not found
+        or not expected
+        or found in {"<missing>", "<EOF>"}
+        or expected in {"<missing>", "<EOF>"}
+    ):
+        return False, False
+
+    # Never relax SemVer version mismatches.
+    if _SEMVER_FINDALL_RE.findall(found) != _SEMVER_FINDALL_RE.findall(expected):
+        return False, False
+
+    # Non-numeric text must be identical; only integer capability counts may differ.
+    if _INT_TOKEN_RE.sub("\x00", found) != _INT_TOKEN_RE.sub("\x00", expected):
+        return False, False
+
+    doc_counts = [int(tok) for tok in _INT_TOKEN_RE.findall(found)]
+    live_counts = [int(tok) for tok in _INT_TOKEN_RE.findall(expected)]
+    if not doc_counts or len(doc_counts) != len(live_counts):
+        return False, False
+
+    # Fail closed on any capability count regression (live < doc).
+    if any(live < doc for doc, live in zip(doc_counts, live_counts)):
+        return False, False
+
+    return True, any(live > doc for doc, live in zip(doc_counts, live_counts))
+
+
 def _is_additive_capability_count_drift(item: dict[str, Any]) -> bool:
     """Return True iff *item* is a monotonic additive numeric count drift.
 
-    Feature PRs that add drop-in commands/skills/roles/scripts should not
-    serialize on ``README.md`` / ``docs/ARCHITECTURE.md`` autogen count blocks.
+    Feature PRs that add drop-in commands/skills/roles/scripts/modules should not
+    serialize on ``README.md`` / ``docs/ARCHITECTURE.md`` / ``llms.txt`` count blocks.
     Version mismatches, missing/malformed markers, broken links, non-numeric
-    diffs, and capability count regressions (``live < doc``) always return False.
+    diffs, non-capability config drifts, and capability count regressions
+    (``live < doc``) always return False.
     """
     label = str(item.get("label") or "")
     parts = label.split(".")
-    if len(parts) != 3 or parts[0] != "living_doc" or parts[1] not in {
-        "autogen",
-        "version_replacement",
-    }:
+    if len(parts) != 3 or parts[0] != "living_doc":
         return False
+    if parts[1] == "llms":
+        if parts[2] not in _LLMS_ADDITIVE_COUNT_IDS:
+            return False
+    elif parts[1] not in {"autogen", "version_replacement"}:
+        return False
+
+    actual_block = item.get("_actual_block")
+    expected_block = item.get("_expected_block")
+    if isinstance(actual_block, str) and isinstance(expected_block, str):
+        if not actual_block or not expected_block:
+            return False
+        actual_lines = actual_block.splitlines()
+        expected_lines = expected_block.splitlines()
+        if not actual_lines or len(actual_lines) != len(expected_lines):
+            return False
+        saw_increase = False
+        for a_line, e_line in zip(actual_lines, expected_lines):
+            valid, increased = _check_additive_line_pair(a_line, e_line)
+            if not valid:
+                return False
+            if increased:
+                saw_increase = True
+        return saw_increase
 
     found = item.get("found")
     expected = item.get("expected")
     if not isinstance(found, str) or not isinstance(expected, str):
         return False
-    if not found or not expected or found in {"<missing>", "<EOF>"} or expected in {"<missing>", "<EOF>"}:
+    if not found or not expected:
         return False
 
-    # Never relax SemVer version mismatches.
-    if _SEMVER_FINDALL_RE.findall(found) != _SEMVER_FINDALL_RE.findall(expected):
-        return False
-
-    # Non-numeric text must be identical; only integer capability counts may differ.
-    if _INT_TOKEN_RE.sub("\x00", found) != _INT_TOKEN_RE.sub("\x00", expected):
-        return False
-
-    doc_counts = [int(tok) for tok in _INT_TOKEN_RE.findall(found)]
-    live_counts = [int(tok) for tok in _INT_TOKEN_RE.findall(expected)]
-    if not doc_counts or len(doc_counts) != len(live_counts):
-        return False
-
-    # Fail closed on any capability count regression (live < doc).
-    if any(live < doc for doc, live in zip(doc_counts, live_counts)):
-        return False
-
-    return any(live > doc for doc, live in zip(doc_counts, live_counts))
+    valid, increased = _check_additive_line_pair(found, expected)
+    return valid and increased
 
 
 def check_release_parity(
@@ -663,12 +717,13 @@ def check_release_parity(
             file_val = str(item.get("file", "")).replace("\\", "/")
             if file_val:
                 manifest_scanned_files.add(file_val)
-            if not strict_mode and _is_additive_capability_count_drift(item):
-                advisory = dict(item)
-                advisory["code"] = ADVISORY_SYNC_PENDING
-                advisories.append(advisory)
+            is_additive = not strict_mode and _is_additive_capability_count_drift(item)
+            public_item = {k: v for k, v in item.items() if not str(k).startswith("_")}
+            if is_additive:
+                public_item["code"] = ADVISORY_SYNC_PENDING
+                advisories.append(public_item)
             else:
-                mismatches.append(item)
+                mismatches.append(public_item)
 
     ti_matches, ti_mismatches = _check_doc_jev_honesty(
         repo_root, freshness_doc_paths, skip_files=manifest_scanned_files

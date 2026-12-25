@@ -330,3 +330,118 @@ def test_gh_board_self_test_clean_stderr() -> None:
     assert proc.returncode == 0, f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
     assert proc.stderr == "", f"expected empty stderr, got {proc.stderr!r}"
     assert "PASS:" in proc.stdout
+
+
+# ---------------------------------------------------------------------------
+# 7. Live CLI seams: _collect_capabilities worktree inheritance, wheel-safe
+#    worktree_gc, and repo_profiler pytest preference (#1675, #1678)
+# ---------------------------------------------------------------------------
+
+
+def test_cli_collect_capabilities_linked_worktree_inherits_primary_ops_and_override(
+    tmp_path: Path,
+) -> None:
+    from scripts import fractalpus_cli
+
+    primary = _init_git_repo(tmp_path / "cli_primary_repo")
+    ops_dir = primary / ".ops"
+    ops_dir.mkdir()
+    (ops_dir / "fractalpus.json").write_text(
+        json.dumps({"schema_version": "1.0", "org_name": "PrimaryCLIOrg"}),
+        encoding="utf-8",
+    )
+    (ops_dir / "fractalpus.lock.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "1.2",
+                "installed_version": "3.1.0",
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert _git(primary, "status", "--porcelain").startswith("?? .ops")
+
+    wt_path = tmp_path / "cli_linked_wt"
+    _git(primary, "worktree", "add", "-b", "feat/cli-inherit-ops", str(wt_path), "main")
+    try:
+        assert not (wt_path / ".ops").exists()
+        inherited = fractalpus_cli._collect_capabilities(wt_path, REPO_ROOT)
+        rcv = inherited["repo_config_version"]
+        assert rcv["schema_version"] == "1.0"
+        assert rcv["lock_version"] == "3.1.0"
+        assert rcv["lock_schema_version"] == "1.2"
+
+        # Worktree-local .ops/fractalpus.json overrides primary while inheriting lockfile.
+        wt_ops = wt_path / ".ops"
+        wt_ops.mkdir()
+        (wt_ops / "fractalpus.json").write_text(
+            json.dumps({"schema_version": "2.5", "org_name": "WorktreeOverrideOrg"}),
+            encoding="utf-8",
+        )
+        overridden = fractalpus_cli._collect_capabilities(wt_path, REPO_ROOT)
+        rcv_override = overridden["repo_config_version"]
+        assert rcv_override["schema_version"] == "2.5"
+        assert rcv_override["lock_version"] == "3.1.0"
+        assert rcv_override["lock_schema_version"] == "1.2"
+    finally:
+        subprocess.run(
+            ["git", "worktree", "remove", "--force", str(wt_path)],
+            cwd=str(primary),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+
+def test_cli_collect_capabilities_worktree_gc_wheel_safe_with_empty_plugin_root(
+    tmp_path: Path,
+) -> None:
+    from scripts import fractalpus_cli
+
+    repo = _init_git_repo(tmp_path / "wheel_repo")
+    fake_empty_plugin_root = tmp_path / "fake_empty_plugin_root"
+    fake_empty_plugin_root.mkdir()
+    assert not (fake_empty_plugin_root / "scripts").exists()
+    assert not (REPO_ROOT / "scripts" / "worktree_gc.py").exists()
+
+    caps = fractalpus_cli._collect_capabilities(repo, fake_empty_plugin_root)
+    assert caps["subsystems"]["worktree_gc"]["available"] is True
+    assert caps["subsystems"]["worktree_gc"]["enabled"] is True
+
+
+def test_repo_profiler_prefers_pytest_for_polyglot_repo_importing_pytest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import repo_profiler
+
+    polyglot_repo = tmp_path / "polyglot_pytest_repo"
+    (polyglot_repo / "api").mkdir(parents=True)
+    (polyglot_repo / "api" / "service.py").write_text(
+        "def health() -> dict[str, str]:\n    return {'status': 'ok'}\n",
+        encoding="utf-8",
+    )
+    (polyglot_repo / "tests").mkdir(parents=True)
+    (polyglot_repo / "tests" / "test_api_integration.py").write_text(
+        "import pytest\n\ndef test_health():\n    assert True\n",
+        encoding="utf-8",
+    )
+    (polyglot_repo / "cli").mkdir(parents=True)
+    (polyglot_repo / "cli" / "package.json").write_text(
+        json.dumps({"name": "cli", "version": "1.0.0", "scripts": {"test": "node --test"}}),
+        encoding="utf-8",
+    )
+    (polyglot_repo / "tools" / "digest_rs").mkdir(parents=True)
+    (polyglot_repo / "tools" / "digest_rs" / "Cargo.toml").write_text(
+        '[package]\nname = "digest_rs"\nversion = "0.1.0"\n',
+        encoding="utf-8",
+    )
+
+    # Even without pytest on PATH, importing pytest in tests/test_api_integration.py
+    # must select python -m pytest (not unittest).
+    monkeypatch.setattr(polyglot_onboard.shutil, "which", lambda _name: None)
+    profile = repo_profiler.profile_repo(polyglot_repo)
+    test_cmds = profile["commands"]["test"]
+    assert any("pytest" in cmd for cmd in test_cmds), f"expected pytest in {test_cmds!r}"
+    assert not any("unittest" in cmd for cmd in test_cmds), f"unexpected unittest in {test_cmds!r}"
+    assert "python -m pytest" in test_cmds

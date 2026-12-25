@@ -39,6 +39,28 @@ from typing import Any, Iterator, Mapping
 _THIS_DIR = pathlib.Path(__file__).resolve().parent
 
 
+def _unify_org_bus_module_aliases() -> None:
+    """Keep ``scripts.org_bus`` and ``org_bus`` bound to one module object.
+
+    Prevents a dual-module split when one caller imports ``scripts.org_bus``
+    and another imports ``org_bus`` (with ``scripts/`` on ``sys.path``) or
+    loads via ``_fractalpus_org_bus_loaded`` in the same process.
+    """
+    if __name__ not in ("scripts.org_bus", "org_bus", "_fractalpus_org_bus_loaded"):
+        return
+    current_mod = sys.modules.get(__name__)
+    if current_mod is None:
+        return
+    sys.modules.setdefault("scripts.org_bus", current_mod)
+    sys.modules.setdefault("org_bus", current_mod)
+    scripts_pkg = sys.modules.get("scripts")
+    if scripts_pkg is not None and not hasattr(scripts_pkg, "org_bus"):
+        setattr(scripts_pkg, "org_bus", current_mod)
+
+
+_unify_org_bus_module_aliases()
+
+
 try:
     from scripts._sibling_loader import load_sibling_module
 except ImportError:

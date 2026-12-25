@@ -1277,6 +1277,49 @@ def _install_plugin_target(
                 pass
 
 
+def _run_init_contention_scan(
+    repo_dir: Path,
+    *,
+    timeout_s: float = 4.5,
+    top_n: int = 5,
+) -> str | None:
+    """Run a fail-open, bounded-time read-only Amdahl contention scan and format its summary.
+
+    Uses a daemon thread so a slow scan can never block interpreter exit (e.g. pytest-xdist).
+    """
+    import threading
+
+    try:
+        from fractalpus.polyglot_onboard import (
+            _format_contention_radar,
+            _run_contention_radar,
+        )
+    except Exception:
+        return None
+
+    result_box: list[str | None] = [None]
+
+    def _worker() -> None:
+        try:
+            radar = _run_contention_radar(repo_dir, top_n=top_n)
+            formatted = _format_contention_radar(radar)
+            if isinstance(formatted, str) and formatted.strip():
+                result_box[0] = formatted.strip()
+        except Exception:
+            result_box[0] = None
+
+    worker = threading.Thread(
+        target=_worker,
+        name="fractalpus-init-amdahl-scan",
+        daemon=True,
+    )
+    worker.start()
+    worker.join(timeout=timeout_s)
+    if worker.is_alive():
+        return None
+    return result_box[0]
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     plugin_root = find_plugin_root()
     templates_dir = plugin_root / "templates"
@@ -1700,6 +1743,12 @@ def cmd_init(args: argparse.Namespace) -> int:
             _mig.register_fleet_repo(repo_dir, name=project_name, auto=True)
         except Exception:
             pass
+
+    contention_summary = _run_init_contention_scan(repo_dir, timeout_s=4.5)
+    if contention_summary:
+        print(f"\n[Amdahl Contention Scan]\n{contention_summary}")
+        if "fractalpus architect plan" not in contention_summary:
+            print("Hint: run 'fractalpus architect plan <path>' to decompose contention bottlenecks.")
 
     print(f"Fractalpus initialized in {repo_dir}")
     return 0

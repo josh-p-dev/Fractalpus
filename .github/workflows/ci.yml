@@ -159,7 +159,7 @@ jobs:
           cache: pip
 
       - name: Install Fractalpus
-        run: PIP_DISABLE_PIP_VERSION_CHECK=1 python -m pip install -e ".[dev]"
+        run: PIP_DISABLE_PIP_VERSION_CHECK=1 python -m pip install -e ".[dev]" "setuptools>=77.0.3" wheel
 
       - name: Run static gates in parallel
         run: |
@@ -169,7 +169,8 @@ jobs:
             "$LOG_DIR/static-borax.log" \
             "$LOG_DIR/static-anti-theater.log" \
             "$LOG_DIR/static-parity-and-selftests.log" \
-            "$LOG_DIR/static-invariants.log"
+            "$LOG_DIR/static-invariants.log" \
+            "$LOG_DIR/static-wheel-smoke.log"
 
           python -B scripts/check_public_hygiene.py >"$LOG_DIR/static-hygiene.log" 2>&1 &
           PID_HYGIENE=$!
@@ -186,11 +187,15 @@ jobs:
           python -B -m pytest -n auto --dist worksteal -q tests/test_no_sys_path_mutations.py tests/test_no_bare_scripts_import.py tests/test_packaging_and_hygiene.py tests/test_hook_contract_parity.py tests/test_ops_config_override_isolation.py tests/test_release_parity_workflow.py >"$LOG_DIR/static-invariants.log" 2>&1 &
           PID_INVARIANTS=$!
 
+          python -B scripts/wheel_smoke_gate.py --json >"$LOG_DIR/static-wheel-smoke.log" 2>&1 &
+          PID_WHEEL_SMOKE=$!
+
           if wait "$PID_HYGIENE"; then RC_HYGIENE=0; else RC_HYGIENE=$?; fi
           if wait "$PID_BORAX"; then RC_BORAX=0; else RC_BORAX=$?; fi
           if wait "$PID_ANTI_THEATER"; then RC_ANTI_THEATER=0; else RC_ANTI_THEATER=$?; fi
           if wait "$PID_PARITY"; then RC_PARITY=0; else RC_PARITY=$?; fi
           if wait "$PID_INVARIANTS"; then RC_INVARIANTS=0; else RC_INVARIANTS=$?; fi
+          if wait "$PID_WHEEL_SMOKE"; then RC_WHEEL_SMOKE=0; else RC_WHEEL_SMOKE=$?; fi
 
           FAILED=0
           for entry in \
@@ -198,7 +203,8 @@ jobs:
             "borax:$RC_BORAX:$LOG_DIR/static-borax.log" \
             "anti-theater:$RC_ANTI_THEATER:$LOG_DIR/static-anti-theater.log" \
             "parity-and-selftests:$RC_PARITY:$LOG_DIR/static-parity-and-selftests.log" \
-            "invariants:$RC_INVARIANTS:$LOG_DIR/static-invariants.log"; do
+            "invariants:$RC_INVARIANTS:$LOG_DIR/static-invariants.log" \
+            "wheel-smoke:$RC_WHEEL_SMOKE:$LOG_DIR/static-wheel-smoke.log"; do
             LANE="${entry%%:*}"
             REST="${entry#*:}"
             RC="${REST%%:*}"
@@ -386,7 +392,7 @@ jobs:
           exit 1
 
   full-matrix:
-    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    name: Full matrix (scheduled/tag)
     needs: classify-risk
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') || vars.FRACTALPUS_CI_FULL == 'true'
     runs-on: ${{ matrix.os }}

@@ -65,6 +65,7 @@ __all__ = [
     "R7OracleResult",
     "run_visual_pr_gate",
     "run_cli_visual_qa",
+    "run_cli_auto_pr_visual_reflex",
     "compute_image_diff_metrics",
     "verify_r7_before_after",
     "append_jev_outcome",
@@ -1964,4 +1965,38 @@ def run_cli_visual_qa(
         vision_mode=vision_mode,
         kill_switch_path=kill_switch_path,
         repo_root=repo_root,
+    )
+
+
+def run_cli_auto_pr_visual_reflex(
+    *,
+    repo_root: str | Path = ".",
+    base_ref: str = "origin/main",
+    head_ref: str = "HEAD",
+    explicit_files: list[str] | tuple[str, ...] | None = None,
+    live: bool = False,
+    offline: bool = False,
+    screenshots_dir: str | Path | None = None,
+    outcomes_path: str | Path | None = None,
+    receipts_path: str | Path | None = None,
+    model: str = "jev-1.16.0",
+    strict: bool = False,
+    ask_pack_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Run the Auto-CUL Visual PR Gate + optional Jev-1.16.0 vision reflex."""
+    from fractalpus.cul.auto_pr_visual_reflex import run_auto_pr_visual_reflex
+
+    return run_auto_pr_visual_reflex(
+        repo_root=repo_root,
+        base_ref=base_ref,
+        head_ref=head_ref,
+        explicit_files=explicit_files,
+        live=live,
+        offline=offline,
+        screenshots_dir=screenshots_dir,
+        outcomes_path=outcomes_path,
+        receipts_path=receipts_path,
+        model=model,
+        strict=strict,
+        ask_pack_fn=ask_pack_fn,
     )

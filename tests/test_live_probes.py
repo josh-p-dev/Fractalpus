@@ -31,6 +31,7 @@ EXPECTED_PROBE_IDS: tuple[str, ...] = (
     "hook.dogfood_telemetry",
     "hook.wire_lexicon",
     "hook.spool_filter",
+    "organ.runtime_activation",
 )
 
 EXPECTED_HONESTY_LEVELS: tuple[str, ...] = (
@@ -59,7 +60,7 @@ def test_probe_specs_ids_and_budget_sum() -> None:
     assert len(ids) >= 23
     assert ids == EXPECTED_PROBE_IDS
     total_budget = sum(spec.budget_ms for spec in live_probes.PROBE_SPECS)
-    assert total_budget == 1770
+    assert total_budget == 1920
     assert total_budget < 2000
 
 

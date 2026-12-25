@@ -51,6 +51,7 @@ CHECK_IDS: tuple[str, ...] = (
     "ops.state_files",
     "smartscripts.integrity",
     "prereq.toolchains",
+    "organ.runtime_activation",
 )
 
 _DEBRIS_RE = re.compile(r"^(?:~+ractalpus-.*\.dist-info|~-fractalpus-.*)$", re.IGNORECASE)
@@ -2322,6 +2323,171 @@ def _check_prereq_toolchains(repo_root: Path, ctx: dict[str, Any]) -> dict[str, 
     )
 
 
+def _check_organ_runtime_activation(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
+    cid = "organ.runtime_activation"
+    _ = ctx
+    root_cfg_exists = (repo_root / "fractalpus.config.json").is_file()
+    ops_cfg_path = repo_root / ".ops" / "fractalpus.json"
+    ops_cfg_exists = ops_cfg_path.is_file()
+    if not root_cfg_exists and not ops_cfg_exists:
+        return _make_check(
+            cid,
+            severity="INFO",
+            status="ok",
+            symptom="Organ runtime activation audit skipped (uninitialized repository).",
+            evidence={"available": True, "skipped": True, "reason": "not_applicable"},
+        )
+    ops_local_cfg_path = repo_root / ".ops" / "fractalpus.local.json"
+    ops_cfg: dict[str, Any] | None = None
+    for cfg_path in (ops_cfg_path, ops_local_cfg_path):
+        if not cfg_path.is_file():
+            continue
+        try:
+            parsed = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return _make_check(
+                cid,
+                severity="INFO",
+                status="ok",
+                symptom="Organ runtime activation audit skipped (invalid JSON in .ops config).",
+                evidence={"available": True, "skipped": True, "reason": "invalid_config_json"},
+            )
+        if not isinstance(parsed, dict):
+            return _make_check(
+                cid,
+                severity="INFO",
+                status="ok",
+                symptom="Organ runtime activation audit skipped (invalid JSON in .ops config).",
+                evidence={"available": True, "skipped": True, "reason": "invalid_config_json"},
+            )
+        if cfg_path == ops_cfg_path:
+            ops_cfg = parsed
+    if isinstance(ops_cfg, dict):
+        oa_cfg = ops_cfg.get("organ_activation_audit")
+        if oa_cfg is False or (
+            isinstance(oa_cfg, dict)
+            and (
+                oa_cfg.get("enabled") is False
+                or oa_cfg.get("retired") is True
+                or str(oa_cfg.get("status") or "").strip().lower() in {"disabled", "retired"}
+            )
+        ):
+            return _make_check(
+                cid,
+                severity="INFO",
+                status="ok",
+                symptom="Organ runtime activation audit skipped (disabled in config).",
+                evidence={"available": True, "skipped": True, "reason": "disabled_in_config"},
+            )
+    try:
+        from fractalpus import organ_activation_audit  # type: ignore[import-not-found]
+    except ImportError as exc:
+        return _make_check(
+            cid,
+            severity="WARN",
+            status="warn",
+            fixable=False,
+            symptom="Organ runtime activation audit module is unavailable.",
+            root_cause=f"ImportError loading fractalpus.organ_activation_audit: {exc}",
+            evidence={"available": False, "error": str(exc)},
+            remediation="Ensure fractalpus/organ_activation_audit.py is installed and importable.",
+        )
+
+    try:
+        report = organ_activation_audit.run_organ_activation_audit(
+            repo_root=repo_root,
+            include_downstream_init=False,
+        )
+    except Exception as exc:
+        return _make_check(
+            cid,
+            severity="WARN",
+            status="warn",
+            fixable=False,
+            symptom=f"Organ runtime activation audit raised {type(exc).__name__}: {exc}",
+            root_cause="Unexpected exception while auditing organ runtime activation.",
+            evidence={"available": True, "error": f"{type(exc).__name__}: {exc}"},
+            remediation="Inspect fractalpus.organ_activation_audit for runtime errors.",
+        )
+
+    if not isinstance(report, dict):
+        return _make_check(
+            cid,
+            severity="WARN",
+            status="warn",
+            fixable=False,
+            symptom="Organ runtime activation audit returned a non-dict report.",
+            root_cause="Unexpected return type from run_organ_activation_audit.",
+            evidence={"available": True, "type": type(report).__name__},
+            remediation="Ensure run_organ_activation_audit returns the documented report dict.",
+        )
+
+    summary = report.get("summary") if isinstance(report.get("summary"), dict) else {}
+    failing_verdicts = getattr(
+        organ_activation_audit,
+        "FAILING_VERDICTS",
+        frozenset({"SHADOW_ONLY", "FLAG_GATED", "BYPASSED", "HALF_WIRED"}),
+    )
+    failing_organs: list[str] = [
+        str(oid) for oid in (report.get("failing_organs") or []) if oid
+    ]
+    organs = report.get("organs") if isinstance(report.get("organs"), list) else []
+    for org in organs:
+        if isinstance(org, dict) and org.get("verdict") in failing_verdicts:
+            oid = str(org.get("id") or "")
+            if oid and oid not in failing_organs:
+                failing_organs.append(oid)
+
+    dormant_count = int(summary.get("dormant", 0) or 0)
+    dormant_organs = [
+        str(org.get("id"))
+        for org in organs
+        if isinstance(org, dict) and org.get("verdict") == "DORMANT" and org.get("id")
+    ]
+    evidence = {
+        "available": True,
+        "ok": report.get("ok"),
+        "summary": summary,
+        "failing_organs": failing_organs,
+        "dormant_organs": dormant_organs,
+        "elapsed_ms": report.get("elapsed_ms"),
+    }
+
+    if failing_organs or not report.get("ok", False):
+        failing_label = ", ".join(failing_organs) if failing_organs else "unknown"
+        return _make_check(
+            cid,
+            severity="ERROR",
+            status="error",
+            fixable=False,
+            symptom=f"Core organ runtime activation failure: {failing_label}",
+            root_cause="One or more core organs are SHADOW_ONLY, FLAG_GATED, BYPASSED, or HALF_WIRED.",
+            evidence=evidence,
+            remediation="Run `python -m fractalpus.organ_activation_audit` for per-organ details and remediations.",
+        )
+
+    if dormant_count > 0 or dormant_organs:
+        dormant_label = ", ".join(dormant_organs) if dormant_organs else f"{dormant_count} organ(s)"
+        return _make_check(
+            cid,
+            severity="WARN",
+            status="warn",
+            fixable=False,
+            symptom=f"Core organ(s) active in config but dormant (zero recent receipts): {dormant_label}",
+            root_cause="One or more active organs have no L4 ops receipts yet.",
+            evidence=evidence,
+            remediation="Run `python -m fractalpus.organ_activation_audit --strict-live` to inspect dormant organs.",
+        )
+
+    return _make_check(
+        cid,
+        severity="INFO",
+        status="ok",
+        symptom=f"All {summary.get('total', len(organs))} core organ(s) passed runtime activation checks.",
+        evidence=evidence,
+    )
+
+
 _CHECK_REGISTRY = {
     "lock.upgrade_stale": _check_lock_upgrade_stale,
     "lock.pip_debris": _check_lock_pip_debris,
@@ -2344,6 +2510,7 @@ _CHECK_REGISTRY = {
     "ops.state_files": _check_ops_state_files,
     "smartscripts.integrity": _check_smartscripts_integrity,
     "prereq.toolchains": _check_prereq_toolchains,
+    "organ.runtime_activation": _check_organ_runtime_activation,
 }
 
 

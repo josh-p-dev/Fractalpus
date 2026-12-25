@@ -747,6 +747,57 @@ def _detect_repo_signals(repo_root: Path) -> dict[str, Any]:
     }
 
 
+def get_organ_activation_summary(repo_root: Path) -> dict[str, Any]:
+    """Return a compact JSON-serializable summary of core organ runtime activation."""
+    try:
+        from fractalpus import organ_activation_audit  # type: ignore[import-not-found]
+    except ImportError:
+        return {
+            "available": False,
+            "ok": None,
+            "summary": {},
+            "failing_organs": [],
+            "error": "organ_activation_audit module unavailable",
+        }
+    try:
+        report = organ_activation_audit.run_organ_activation_audit(
+            repo_root=Path(repo_root),
+            include_downstream_init=False,
+        )
+    except Exception as exc:
+        return {
+            "available": True,
+            "ok": None,
+            "summary": {},
+            "failing_organs": [],
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    if not isinstance(report, dict):
+        return {
+            "available": True,
+            "ok": None,
+            "summary": {},
+            "failing_organs": [],
+            "error": f"unexpected report type: {type(report).__name__}",
+        }
+    raw_summary = report.get("summary")
+    summary = dict(raw_summary) if isinstance(raw_summary, dict) else {}
+    raw_failing = report.get("failing_organs")
+    failing_organs = (
+        [str(oid) for oid in raw_failing if oid]
+        if isinstance(raw_failing, list)
+        else []
+    )
+    elapsed_ms = report.get("elapsed_ms")
+    return {
+        "available": True,
+        "ok": bool(report.get("ok")) if report.get("ok") is not None else None,
+        "summary": summary,
+        "failing_organs": failing_organs,
+        "elapsed_ms": elapsed_ms if isinstance(elapsed_ms, (int, float)) else None,
+    }
+
+
 def probe_environment(
     repo_root: Path,
     *,
@@ -808,6 +859,7 @@ def probe_environment(
         "available_toolchains": available_toolchains,
         "repo_signals": repo_signals,
         "subsystems": subsystems,
+        "organ_activation": get_organ_activation_summary(root),
     }
 
 

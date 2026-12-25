@@ -1827,7 +1827,9 @@ def main(argv: list[str] | None = None) -> int:
 
         return int(exorcist.main(effective_argv[1:]))
     if effective_argv and effective_argv[0] == "portals":
-        from fractalpus import portal_composer
+        import importlib
+
+        portal_composer = importlib.import_module("fractalpus.portal_composer")
 
         return int(portal_composer.main(effective_argv[1:]))
     if effective_argv and effective_argv[0] == "capsules":

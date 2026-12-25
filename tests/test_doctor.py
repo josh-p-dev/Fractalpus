@@ -36,6 +36,7 @@ EXPECTED_CHECK_IDS = (
     "ops.state_files",
     "smartscripts.integrity",
     "prereq.toolchains",
+    "organ.runtime_activation",
 )
 
 EXPECTED_TOP_KEYS = {

@@ -3163,6 +3163,7 @@ def route_model_for_role(
     owned_globs: list[str] | None = None,
     retry_count: int = 0,
     use_jev: bool = True,
+    emit_ledger: bool = True,
 ) -> str:
     """Select the cheapest policy-compliant model for (level, role, tags).
 
@@ -3292,6 +3293,7 @@ def route_model_for_role(
                 cfg=cfg,
                 cwd=cwd,
                 use_jev=use_jev,
+                emit_ledger=emit_ledger,
                 explicit_model="",
                 requested_gear=requested_gear,
                 slot=slot,

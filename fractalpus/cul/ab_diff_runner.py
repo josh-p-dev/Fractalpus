@@ -1107,6 +1107,22 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _classify_cli_error(exc: BaseException) -> str:
+    if isinstance(exc, FileNotFoundError):
+        return "file_not_found"
+    if isinstance(exc, PermissionError):
+        return "permission_denied"
+    if isinstance(exc, IsADirectoryError):
+        return "is_a_directory"
+    if isinstance(exc, TimeoutError):
+        return "timeout"
+    if isinstance(exc, OSError):
+        return "os_error"
+    if isinstance(exc, (json.JSONDecodeError, ValueError)):
+        return "invalid_input"
+    return "runtime_error"
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
@@ -1121,15 +1137,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                 timeout=float(args.timeout),
             )
         )
+        payload = receipt.to_dict()
+        if args.output:
+            out_path = Path(args.output)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     except Exception as exc:
-        print(json.dumps({"verdict": "FAIL", "error": str(exc)}), file=sys.stderr)
+        err_payload = {
+            "ok": False,
+            "verdict": "FAIL",
+            "error": _classify_cli_error(exc),
+            "detail": str(exc),
+        }
+        if args.json:
+            print(json.dumps(err_payload))
+        else:
+            print(json.dumps(err_payload), file=sys.stderr)
         return 1
-
-    payload = receipt.to_dict()
-    if args.output:
-        out_path = Path(args.output)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
     if args.json:
         print(json.dumps(payload, indent=2))

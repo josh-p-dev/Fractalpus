@@ -769,7 +769,7 @@ def _extract_provenance(raw: Any) -> dict[str, Any]:
 
 
 def _lazy_default_ask_pack(*args: Any, **kwargs: Any) -> Any:
-    from scripts.jev_adapter import ask_pack  # type: ignore[import-not-found]
+    from fractalpus.jev_adapter import ask_pack
 
     return ask_pack(*args, **kwargs)
 
@@ -929,7 +929,7 @@ class JevVisualPyramid:
             self.cost_per_request_usd,
         )
 
-        # Unpack JevDecision objects returned by scripts.jev_adapter.ask_pack
+        # Unpack JevDecision objects returned by fractalpus.jev_adapter.ask_pack
         if hasattr(raw, "answer") and hasattr(raw, "status"):
             status = getattr(raw, "status", None)
             answered_model = getattr(raw, "answered_model", None)
@@ -1844,6 +1844,22 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _classify_cli_error(exc: BaseException) -> str:
+    if isinstance(exc, FileNotFoundError):
+        return "file_not_found"
+    if isinstance(exc, PermissionError):
+        return "permission_denied"
+    if isinstance(exc, IsADirectoryError):
+        return "is_a_directory"
+    if isinstance(exc, TimeoutError):
+        return "timeout"
+    if isinstance(exc, OSError):
+        return "os_error"
+    if isinstance(exc, (json.JSONDecodeError, ValueError)):
+        return "invalid_input"
+    return "runtime_error"
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_cli_parser()
     args = parser.parse_args(argv)
@@ -1860,26 +1876,36 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     pyramid = JevVisualPyramid(ask_pack_fn=None if args.live else _dry_run_ask_pack)
 
-    if args.command == "find":
-        store = None
-        if args.db:
-            from fractalpus.cul.element_store import ElementStore
+    try:
+        if args.command == "find":
+            store = None
+            if args.db:
+                from fractalpus.cul.element_store import ElementStore
 
-            store = ElementStore(args.db)
-        try:
-            result = pyramid.find_target(
-                args.image,
-                args.query,
-                element_store=store,
-                app_origin=args.app_origin,
-                route_pattern=args.route,
-                viewport_hash=args.viewport_hash,
-            )
-        finally:
-            if store is not None:
-                store.close()
-    else:
-        result = pyramid.inspect_visual_defects(args.image, args.rubric)
+                store = ElementStore(args.db)
+            try:
+                result = pyramid.find_target(
+                    args.image,
+                    args.query,
+                    element_store=store,
+                    app_origin=args.app_origin,
+                    route_pattern=args.route,
+                    viewport_hash=args.viewport_hash,
+                )
+            finally:
+                if store is not None:
+                    store.close()
+        else:
+            result = pyramid.inspect_visual_defects(args.image, args.rubric)
+    except Exception as exc:
+        err_payload = {
+            "ok": False,
+            "verdict": "FAIL",
+            "error": _classify_cli_error(exc),
+            "detail": str(exc),
+        }
+        sys.stdout.write(json.dumps(err_payload) + "\n")
+        return 1
 
     payload = asdict(result)
     payload["dry_run"] = not args.live

@@ -84,6 +84,18 @@ _RM_RF_WORKTREE_RE = re.compile(
     _CMD_BOUNDARY + r"(?:rm\s+-[rRfF]*r[rRfF]*|(?:Remove-Item|ri)\b[^\r\n;&|]*-(?:r|re|rec|recu|recur|recurs|recurse)\b|(?:rd|rmdir|del|erase)\b[^\r\n;&|]*/s\b)[^\r\n;&|]*(?:worktree|_wt\b)",
     re.IGNORECASE,
 )
+_ROOT_OR_HOME_TARGET_RE = re.compile(
+    r"^(?:/+|/\*|~(?:/+|/\*)?|\$(?:HOME|\{HOME\}|env:USERPROFILE|env:HOME)(?:/+|/\*)?|%USERPROFILE%(?:/+|/\*)?)$",
+    re.IGNORECASE,
+)
+_RM_RF_ROOT_HOME_RE = re.compile(
+    _CMD_BOUNDARY
+    + r"(?:rm\s+(?:-[rRfFivpdx]+\s+|--recursive\s+|--force\s+|--no-preserve-root\s+|--\s+)*|"
+    + r"(?:Remove-Item|ri)\b[^\r\n;&|]*-(?:r|re|rec|recu|recur|recurs|recurse)\b[^\r\n;&|]*|"
+    + r"(?:rd|rmdir|del|erase)\b[^\r\n;&|]*/s\b[^\r\n;&|]*)"
+    + r"['\"]?(?:/+|/\*|~(?:/+|/\*)?|\$(?:HOME|\{HOME\}|env:USERPROFILE|env:HOME)(?:/+|/\*)?|%USERPROFILE%(?:/+|/\*)?)['\"]?(?=$|\s|[;&|(){}])",
+    re.IGNORECASE,
+)
 _KILL_BY_NAME_RE = re.compile(
     _CMD_BOUNDARY + r"(?:pkill|killall|taskkill\s+[^\r\n;&|]*/im\b|Stop-Process\s+[^\r\n;&|]*-Name\b)",
     re.IGNORECASE,
@@ -396,13 +408,41 @@ def _check_undecodable_ps_encoded(normalized: str) -> str | None:
 
 def _is_recursive_flag(token: str) -> bool:
     low = _strip_outer_quotes(token).lower()
-    if low in _PS_RECURSE_FLAGS or low == "/s":
+    if low in _PS_RECURSE_FLAGS or low in ("/s", "--recursive"):
         return True
     # Combined POSIX flags like -rf, -fr, -rfi, -rvf.
     if low.startswith("-") and not low.startswith("--") and len(low) >= 2:
         if low[1:].isalpha() and "r" in low[1:] and all(c in "rfivpdx" for c in low[1:]):
             return True
     return False
+
+
+def _is_destructive_root_or_home_target(target: str) -> bool:
+    norm = re.sub(r"/+", "/", target.replace("\\", "/").strip())
+    return bool(norm and _ROOT_OR_HOME_TARGET_RE.match(norm))
+
+
+def _check_root_or_home_recursive_delete(normalized: str) -> str | None:
+    """Segment/token-aware check for recursive deletion of filesystem root or home directory."""
+    for seg in _shell_split.split_shell_segments(normalized):
+        tokens, _ok = _shell_split.tokenize_shell_segment(seg)
+        rem = _skip_leading_env_assignments(tokens)
+        if not rem:
+            continue
+        head = _cmd_basename(rem[0])
+        if head not in _DELETE_CMDS:
+            continue
+        has_recursive = any(_is_recursive_flag(tok) for tok in rem[1:])
+        if not has_recursive:
+            continue
+        non_flag_targets = [
+            _strip_outer_quotes(tok)
+            for tok in rem[1:]
+            if tok and not tok.startswith("-") and tok.lower() not in ("/s", "/q", "/f")
+        ]
+        if any(_is_destructive_root_or_home_target(t) for t in non_flag_targets):
+            return "Blocked: never recursively delete filesystem root (`/`) or home directory (`~` / `$HOME`)."
+    return None
 
 
 def _check_worktree_recursive_delete(normalized: str) -> str | None:
@@ -619,6 +659,10 @@ def _evaluate_single_command(
         wt_err = _check_worktree_recursive_delete(text)
         if wt_err:
             return {"decision": "deny", "reason": wt_err}
+    if rails.get("block_rm_rf_root", True):
+        root_err = _check_root_or_home_recursive_delete(text)
+        if root_err:
+            return {"decision": "deny", "reason": root_err}
     if rails.get("block_kill_by_name", True):
         for seg, canon in zip(segments, canon_segments):
             tokens, ok = _shell_split.tokenize_shell_segment(seg)
@@ -635,6 +679,8 @@ def _evaluate_single_command(
         if not ok and _DESTRUCTIVE_OR_WRAPPER_HINT_RE.search(seg):
             if rails.get("block_rm_rf_worktree", True) and _RM_RF_WORKTREE_RE.search(seg):
                 return {"decision": "deny", "reason": "Blocked: never recursively delete a git worktree; use `git worktree remove`."}
+            if rails.get("block_rm_rf_root", True) and _RM_RF_ROOT_HOME_RE.search(seg):
+                return {"decision": "deny", "reason": "Blocked: never recursively delete filesystem root (`/`) or home directory (`~` / `$HOME`)."}
             return {
                 "decision": "deny",
                 "reason": "Blocked: malformed quoting in destructive/wrapper command (fail-closed).",
@@ -778,6 +824,25 @@ def _run_self_test() -> int:
         ("git -c core.hooksPath=/dev/null push origin feat/x", "deny", None),
         ("git push origin main", "deny", None),
         ("rm -rf /tmp/my_worktree", "deny", None),
+        # Destructive root/home wipes (DEFECT-6)
+        ("rm -rf /", "deny", None),
+        ("rm -rf /*", "deny", None),
+        ("rm -rf ///", "deny", None),
+        ("rm -rf ~", "deny", None),
+        ("rm -rf ~/*", "deny", None),
+        ("rm -fr /", "deny", None),
+        ("rm -r -f /", "deny", None),
+        ("rm --recursive --force /", "deny", None),
+        ("rm -rf $HOME", "deny", None),
+        ("rm -rf $HOME/*", "deny", None),
+        ('rm -rf "/"', "deny", None),
+        ('rm -rf "~/"', "deny", None),
+        ("rm -rf /; echo hi", "deny", None),
+        # Safe recursive deletes must stay allowed
+        ("rm -rf ./build", "allow", None),
+        ("rm -rf /tmp/foo", "allow", None),
+        ("rm -rf dist/", "allow", None),
+        ("rm -rf /path/to/subdir", "allow", None),
         ("Stop-Process -Name python -Force", "deny", None),
         ("pkill -9 uvicorn", "deny", None),
         ("Stop-Process -Id 12345 -Force", "allow", None),

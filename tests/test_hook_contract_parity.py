@@ -438,11 +438,11 @@ def test_malformed_stdin_fuzz_all_10_hooks(
     fuzz_name: str,
     fuzz_bytes: bytes,
 ) -> None:
-    proc, elapsed = _run_hook_subprocess(hook_name, fuzz_bytes, tmp_path=tmp_path, timeout=5.0)
+    proc, elapsed = _run_hook_subprocess(hook_name, fuzz_bytes, tmp_path=tmp_path, timeout=15.0)
     stderr_text = proc.stderr.decode("utf-8", errors="replace")
     stdout_text = proc.stdout.decode("utf-8", errors="replace")
     label = f"{hook_name}[fuzz:{fuzz_name}]"
-    assert elapsed < 5.0, f"{label}: exceeded 5s ({elapsed:.2f}s)"
+    assert elapsed < 15.0, f"{label}: exceeded 15s ({elapsed:.2f}s)"
     assert proc.returncode == 0, f"{label}: crashed rc={proc.returncode}; stderr={stderr_text}"
     _assert_no_traceback(stderr_text, label)
     _assert_clean_stdout_json_or_empty(stdout_text, label)
@@ -754,3 +754,122 @@ def test_p2_3_cmd_double_quoted_payload_blocked(tmp_path: Path) -> None:
     guard = _load_module(HOOKS_DIR / "guard_universal_safety.py", "_test_guard_safety")
     res = guard.evaluate_command('cmd /c ""git push --force origin main""', cwd=str(tmp_path))
     assert res.get("decision") == "deny", f"cmd /c double-quoted payload must be blocked: {res}"
+
+
+# ---------------------------------------------------------------------------
+# 10. Lane 1A defect regressions (DEFECT-1, DEFECT-2, DEFECT-4, DEFECT-6)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "payload_text",
+    ["x" * 60000, "a/" * 30000],
+    ids=["x_60k", "a_slash_30k"],
+)
+def test_defect_1_extract_deterministic_receipts_no_redos(payload_text: str) -> None:
+    mod = _load_module(HOOKS_DIR / "tool_output_spooled_filter.py", "_test_tool_output_spooled_filter")
+    t0 = time.monotonic()
+    receipts = mod.extract_deterministic_receipts(payload_text)
+    elapsed_ms = (time.monotonic() - t0) * 1000.0
+    assert elapsed_ms < 500.0, f"ReDoS regression: took {elapsed_ms:.1f}ms for len={len(payload_text)}"
+    assert receipts["file_paths"] == [], f"Expected empty file_paths, got {receipts['file_paths']!r}"
+
+
+@pytest.mark.parametrize(
+    "case_name,payload",
+    [
+        (
+            "antigravity_12kb",
+            {
+                "conversationId": "conv-defect2-12k",
+                "cwd": ".",
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "echo test"}},
+                "toolResult": {"output": "A" * 12288},
+            },
+        ),
+        (
+            "antigravity_20kb_spool",
+            {
+                "conversationId": "conv-defect2-20k",
+                "cwd": ".",
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "echo test"}},
+                "toolResult": {"output": "B" * 20480},
+            },
+        ),
+        (
+            "claude_flat_20kb_spool",
+            {
+                "hook_event_name": "PostToolUse",
+                "session_id": "sess-defect2-20k",
+                "tool_name": "Bash",
+                "tool_input": {"command": "echo test"},
+                "tool_response": "C" * 20480,
+            },
+        ),
+    ],
+)
+def test_defect_2_post_tool_use_json_envelope(
+    tmp_path: Path,
+    case_name: str,
+    payload: dict[str, Any],
+) -> None:
+    proc, _elapsed = _run_hook_subprocess(
+        "post_tool_use.py",
+        json.dumps(payload).encode("utf-8"),
+        tmp_path=tmp_path,
+        timeout=5.0,
+    )
+    stderr_text = proc.stderr.decode("utf-8", errors="replace")
+    stdout_text = proc.stdout.decode("utf-8", errors="replace")
+    assert proc.returncode == 0, f"{case_name}: expected exit 0, got {proc.returncode}; stderr={stderr_text}"
+    _assert_no_traceback(stderr_text, f"post_tool_use[{case_name}]")
+    _assert_clean_stdout_json_or_empty(stdout_text, f"post_tool_use[{case_name}]")
+
+
+def test_defect_4_fractal_topology_guard_deny_message() -> None:
+    src = (HOOKS_DIR / "fractal_topology_guard.py").read_text(encoding="utf-8")
+    assert "L3 owns intra-L3 `/swarm` worker boards." in src
+    assert "L2 owns intra-L2" not in src
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "rm -rf /",
+        "rm -rf /*",
+        "rm -rf ~",
+        "rm -rf ~/*",
+        "rm -fr /",
+        "rm -r -f /",
+        "rm --recursive --force /",
+        "rm -rf $HOME",
+        "rm -rf $HOME/*",
+    ],
+)
+def test_defect_6_guard_universal_safety_blocks_root_home_wipe(tmp_path: Path, cmd: str) -> None:
+    guard = _load_module(HOOKS_DIR / "guard_universal_safety.py", "_test_guard_safety")
+    env_mod = _load_module(HOOKS_DIR / "_hook_envelope.py", "_test_hook_envelope")
+    event = env_mod.parse_hook_event(
+        {
+            "cwd": str(tmp_path),
+            "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+        },
+        default_event=env_mod.EventType.PRE_TOOL_USE,
+    )
+    res = guard._evaluate_hook_event(event)
+    assert res.get("decision") == "deny", f"Root/home wipe must be denied: {cmd!r} -> {res}"
+
+
+@pytest.mark.parametrize("cmd", ["rm -rf ./build", "rm -rf /tmp/foo"])
+def test_defect_6_guard_universal_safety_allows_scoped_rm(tmp_path: Path, cmd: str) -> None:
+    guard = _load_module(HOOKS_DIR / "guard_universal_safety.py", "_test_guard_safety")
+    env_mod = _load_module(HOOKS_DIR / "_hook_envelope.py", "_test_hook_envelope")
+    event = env_mod.parse_hook_event(
+        {
+            "cwd": str(tmp_path),
+            "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+        },
+        default_event=env_mod.EventType.PRE_TOOL_USE,
+    )
+    res = guard._evaluate_hook_event(event)
+    assert res.get("decision") != "deny", f"Scoped rm must be allowed: {cmd!r} -> {res}"

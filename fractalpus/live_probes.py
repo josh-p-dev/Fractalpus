@@ -32,7 +32,8 @@ HONESTY_LEVELS: tuple[str, ...] = (
 _HONESTY_SET: frozenset[str] = frozenset(HONESTY_LEVELS)
 
 DEFAULT_GLOBAL_BUDGET_MS: int = 1950
-DEFAULT_MAX_WORKERS: int = 6
+DEFAULT_MAX_WORKERS: int = min(8, max(6, os.cpu_count() or 6))
+_SUBPROCESS_CREATIONFLAGS: int = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 COMMAND_NAME: str = "fractalpus capabilities --verify-live"
 SCHEMA_VERSION: str = "1.0"
 
@@ -248,23 +249,54 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
 )
 
 _PROBE_MAP: dict[str, ProbeSpec] = {spec.id: spec for spec in PROBE_SPECS}
+_PKG_ROOT = Path(__file__).resolve().parent.parent
+_PLUGIN_RELATIVE_PREFIXES: tuple[str, ...] = ("scripts/", "hooks/", "pcp/", "templates/")
 _MOD_LOCK = threading.Lock()
 _MOD_LOCKS: dict[tuple[str, str], threading.Lock] = {}
 _MOD_CACHE: dict[tuple[str, str], Any] = {}
 
 
+def _resolve_plugin_root() -> Path:
+    for env_key in ("FRACTALPUS_ROOT", "PLUGIN_ROOT"):
+        env_root = os.environ.get(env_key, "").strip()
+        if env_root:
+            candidate = Path(env_root).expanduser().resolve()
+            if (candidate / "fractalpus.config.json").is_file() or (candidate / "pcp").is_dir():
+                return candidate
+    bundled = _PKG_ROOT / "fractalpus" / "_plugin_root"
+    if (bundled / "fractalpus.config.json").is_file() and (bundled / "scripts").is_dir():
+        return bundled
+    if (_PKG_ROOT / "fractalpus.config.json").is_file() and (_PKG_ROOT / "scripts").is_dir():
+        return _PKG_ROOT
+    legacy_share = Path(sys.prefix) / "share" / "fractalpus"
+    if (legacy_share / "fractalpus.config.json").is_file() or (legacy_share / "pcp").is_dir():
+        return legacy_share.resolve()
+    return _PKG_ROOT
+
+
+def _resolve_engine_path(repo_root: Path, rel: str) -> Path:
+    """Resolve ``rel`` from ``repo_root`` first, falling back to package/plugin root."""
+    rel_norm = rel.replace("\\", "/")
+    local = repo_root / rel_norm
+    if local.exists():
+        return local
+    if rel_norm.startswith("fractalpus/"):
+        pkg_candidate = _PKG_ROOT / rel_norm
+        if pkg_candidate.exists():
+            return pkg_candidate
+    if rel_norm.startswith(_PLUGIN_RELATIVE_PREFIXES) or rel_norm == "fractalpus.config.json":
+        plugin_candidate = _resolve_plugin_root() / rel_norm
+        if plugin_candidate.exists():
+            return plugin_candidate
+    return local
+
+
 def _resolve_repo_root(repo_root: Path | str | None) -> Path:
     if repo_root is not None:
         return Path(repo_root).resolve()
-    checkout = Path(__file__).resolve().parent.parent
-    if (checkout / "fractalpus.config.json").is_file() and (checkout / "hooks").is_dir():
-        return checkout
-    try:
-        from fractalpus._paths import get_plugin_root
-
-        return Path(get_plugin_root()).resolve()
-    except Exception:
-        return checkout
+    if (_PKG_ROOT / "fractalpus.config.json").is_file() and (_PKG_ROOT / "hooks").is_dir():
+        return _PKG_ROOT
+    return _resolve_plugin_root()
 
 
 def _load_module_from_path(name: str, path: Path) -> Any:
@@ -337,7 +369,6 @@ def build_scrubbed_env(
             env.pop(key, None)
     ops_dir = temp_dir / ".ops"
     shifts_dir = ops_dir / "shifts"
-    ops_dir.mkdir(parents=True, exist_ok=True)
     shifts_dir.mkdir(parents=True, exist_ok=True)
     env["HOME"] = str(temp_dir)
     env["USERPROFILE"] = str(temp_dir)
@@ -369,6 +400,7 @@ def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
                 stderr=subprocess.DEVNULL,
                 timeout=1.0,
                 check=False,
+                creationflags=_SUBPROCESS_CREATIONFLAGS,
             )
         except Exception:
             pass
@@ -400,6 +432,7 @@ def run_subprocess_with_timeout(
         errors="replace",
         env=env,
         cwd=str(cwd) if cwd is not None else None,
+        creationflags=_SUBPROCESS_CREATIONFLAGS,
     )
     try:
         stdout, stderr = proc.communicate(input=stdin_text, timeout=max(0.05, timeout_s))
@@ -430,7 +463,7 @@ def _make_result(
 
 
 def _probe_core_bus_contract(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
-    mod = _load_module_from_path("_lp_bus_contract", repo_root / "fractalpus" / "bus_contract.py")
+    mod = _load_module_from_path("_lp_bus_contract", _resolve_engine_path(repo_root, "fractalpus/bus_contract.py"))
     contract = mod.OrgPhysicsContract()
     assert contract.validate_tier("L0") is True
     assert contract.validate_tier("L4") is False
@@ -446,8 +479,8 @@ def _probe_core_bus_contract(repo_root: Path, temp_dir: Path, env: dict[str, str
 
 
 def _probe_core_bus_roundtrip(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
-    bus_mod = _load_module_from_path("_lp_org_bus", repo_root / "scripts" / "org_bus.py")
-    bc_mod = _load_module_from_path("_lp_bus_contract", repo_root / "fractalpus" / "bus_contract.py")
+    bus_mod = _load_module_from_path("_lp_org_bus", _resolve_engine_path(repo_root, "scripts/org_bus.py"))
+    bc_mod = _load_module_from_path("_lp_bus_contract", _resolve_engine_path(repo_root, "fractalpus/bus_contract.py"))
     contract = bc_mod.OrgPhysicsContract()
     assert contract.validate_tier("L3") is True
     assert contract.validate_tier("L4") is False
@@ -458,7 +491,7 @@ def _probe_core_bus_roundtrip(repo_root: Path, temp_dir: Path, env: dict[str, st
 
 
 def _probe_core_config_loader(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
-    mod = _load_module_from_path("_lp_config_loader", repo_root / "scripts" / "config_loader.py")
+    mod = _load_module_from_path("_lp_config_loader", _resolve_engine_path(repo_root, "scripts/config_loader.py"))
     repo_ops = temp_dir / ".ops"
     repo_ops.mkdir(parents=True, exist_ok=True)
     cfg_path = repo_ops / "fractalpus.json"
@@ -472,7 +505,7 @@ def _probe_core_config_loader(repo_root: Path, temp_dir: Path, env: dict[str, st
 
 
 def _probe_core_capability_discovery(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
-    mod = _load_module_from_path("_lp_cap_disc", repo_root / "fractalpus" / "capability_discovery.py")
+    mod = _load_module_from_path("_lp_cap_disc", _resolve_engine_path(repo_root, "fractalpus/capability_discovery.py"))
     fn = getattr(mod, "build_action_time_capability_index", None)
     if fn is None:
         return "UNAVAILABLE", "CAPABILITY_INDEX_MISSING", "build_action_time_capability_index not found."
@@ -488,7 +521,7 @@ def _probe_core_capability_discovery(repo_root: Path, temp_dir: Path, env: dict[
 
 
 def _probe_jev_adapter_offline(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
-    mod = _load_module_from_path("_lp_jev_adapter", repo_root / "scripts" / "jev_adapter.py")
+    mod = _load_module_from_path("_lp_jev_adapter", _resolve_engine_path(repo_root, "scripts/jev_adapter.py"))
     d1 = mod.compute_state_digest({"a": 1, "b": 2})
     d2 = mod.compute_state_digest({"b": 2, "a": 1})
     assert d1 == d2
@@ -500,7 +533,7 @@ def _probe_jev_adapter_offline(repo_root: Path, temp_dir: Path, env: dict[str, s
 
 
 def _probe_jev_gates_offline(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
-    mod = _load_module_from_path("_lp_jev_gates", repo_root / "scripts" / "jev_gates.py")
+    mod = _load_module_from_path("_lp_jev_gates", _resolve_engine_path(repo_root, "scripts/jev_gates.py"))
     ledger = temp_dir / ".ops" / "routing_ledger.jsonl"
     ledger.parent.mkdir(parents=True, exist_ok=True)
     res = mod.evaluate_pr_gate(
@@ -515,7 +548,7 @@ def _probe_jev_gates_offline(repo_root: Path, temp_dir: Path, env: dict[str, str
 
 
 def _probe_jev_tile_search(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
-    mod = _load_module_from_path("_lp_jev_tile_search", repo_root / "scripts" / "jev_tile_search.py")
+    mod = _load_module_from_path("_lp_jev_tile_search", _resolve_engine_path(repo_root, "scripts/jev_tile_search.py"))
     log_path = temp_dir / "haystack.log"
     lines = [f"INFO line {i}: normal operation ok\n" for i in range(450)]
     lines.insert(225, "ERROR NEEDLE_TOKEN_42: synthetic fault detected\n")
@@ -532,7 +565,7 @@ def _probe_jev_tile_search(repo_root: Path, temp_dir: Path, env: dict[str, str],
 
 
 def _probe_memory_graveyard_recall(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
-    mod = _load_module_from_path("_lp_graveyard_recall", repo_root / "scripts" / "graveyard_graph.py")
+    mod = _load_module_from_path("_lp_graveyard_recall", _resolve_engine_path(repo_root, "scripts/graveyard_graph.py"))
     ops_dir = temp_dir / ".ops"
     ops_dir.mkdir(parents=True, exist_ok=True)
     gy = ops_dir / "graveyard.jsonl"
@@ -556,7 +589,7 @@ def _probe_memory_graveyard_recall(repo_root: Path, temp_dir: Path, env: dict[st
 
 
 def _probe_memory_graveyard_graph(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
-    mod = _load_module_from_path("_lp_graveyard_graph", repo_root / "scripts" / "graveyard_graph.py")
+    mod = _load_module_from_path("_lp_graveyard_graph", _resolve_engine_path(repo_root, "scripts/graveyard_graph.py"))
     bb_dir = str(temp_dir / ".ops" / "blackboard")
     posted = mod.blackboard_post(
         scope="probe-scope",
@@ -581,7 +614,7 @@ def _probe_memory_graveyard_graph(repo_root: Path, temp_dir: Path, env: dict[str
 
 
 def _probe_memory_prior_art_consult(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
-    mod = _load_module_from_path("_lp_prior_art", repo_root / "scripts" / "graveyard_graph.py")
+    mod = _load_module_from_path("_lp_prior_art", _resolve_engine_path(repo_root, "scripts/graveyard_graph.py"))
     ops_dir = temp_dir / ".ops"
     ops_dir.mkdir(parents=True, exist_ok=True)
     gy = ops_dir / "graveyard.jsonl"
@@ -601,7 +634,7 @@ def _probe_memory_prior_art_consult(repo_root: Path, temp_dir: Path, env: dict[s
 
 
 def _probe_ops_org_vitals(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
-    mod = _load_module_from_path("_lp_org_vitals", repo_root / "scripts" / "org_vitals.py")
+    mod = _load_module_from_path("_lp_org_vitals", _resolve_engine_path(repo_root, "scripts/org_vitals.py"))
     ops_dir = temp_dir / ".ops"
     ops_dir.mkdir(parents=True, exist_ok=True)
     mod.record_eligible_event("evt-probe-1", ops_dir=ops_dir)
@@ -612,7 +645,12 @@ def _probe_ops_org_vitals(repo_root: Path, temp_dir: Path, env: dict[str, str], 
 
 
 def _probe_ops_pcp_engine(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
-    mod = _load_module_from_path("_lp_pcp_engine", repo_root / "scripts" / "pcp_engine.py")
+    mod = _load_module_from_path("_lp_pcp_engine", _resolve_engine_path(repo_root, "scripts/pcp_engine.py"))
+    plugin_root = (
+        repo_root
+        if (repo_root / "pcp").is_dir() and (repo_root / "fractalpus.config.json").is_file()
+        else _resolve_plugin_root()
+    )
     card = {
         "slot": "l3-probes",
         "level": "l3",
@@ -620,7 +658,7 @@ def _probe_ops_pcp_engine(repo_root: Path, temp_dir: Path, env: dict[str, str], 
         "title": "Synthetic PCP Probe",
         "brief": "Verify PCP rendering without unresolved placeholders.",
     }
-    res = mod.render_pcp(card=card, plugin_root=repo_root, workspace_root=temp_dir)
+    res = mod.render_pcp(card=card, plugin_root=plugin_root, workspace_root=temp_dir)
     text = str(res.get("prompt", res.get("rendered", res.get("text", ""))))
     if "{{" in text and "}}" in text:
         return "FAILED", "PCP_UNRESOLVED_PLACEHOLDER", "Rendered PCP contains unresolved {{...}} placeholders."
@@ -662,7 +700,7 @@ def _run_hook_probe(
     *,
     expect_blocked: bool = False,
 ) -> tuple[str, str, str]:
-    hook_path = repo_root / "hooks" / hook_name
+    hook_path = _resolve_engine_path(repo_root, f"hooks/{hook_name}")
     if not hook_path.is_file():
         return "UNAVAILABLE", "HOOK_MISSING", f"Missing hooks/{hook_name}"
     timed_out, rc, stdout, stderr = run_subprocess_with_timeout(
@@ -826,7 +864,7 @@ def _execute_single_probe(
 ) -> dict[str, Any]:
     start = time.perf_counter()
     if skip_live:
-        target_path = repo_root / spec.target
+        target_path = _resolve_engine_path(repo_root, spec.target)
         status = "PRESENT_ONLY" if target_path.exists() else "UNAVAILABLE"
         return _make_result(
             spec,
@@ -908,17 +946,17 @@ def run_live_probes(
 
     # LPT-first dispatch ordering so slowest probes start in Wave 1 of the pool.
     _lpt_rank = {
-        "hook.spool_filter": 0,
-        "hook.topology_guard": 1,
-        "hook.session_start": 2,
-        "hook.post_tool_use": 3,
-        "hook.shift_staleness": 4,
-        "core.bus_roundtrip": 5,
-        "hook.pcp_recovery": 6,
-        "hook.universal_safety": 7,
-        "hook.wire_lexicon": 8,
-        "hook.symbol_guard": 9,
-        "hook.dogfood_telemetry": 10,
+        "hook.session_start": 0,
+        "core.bus_roundtrip": 1,
+        "hook.spool_filter": 2,
+        "hook.pcp_recovery": 3,
+        "hook.topology_guard": 4,
+        "hook.universal_safety": 5,
+        "hook.wire_lexicon": 6,
+        "hook.dogfood_telemetry": 7,
+        "hook.shift_staleness": 8,
+        "hook.post_tool_use": 9,
+        "hook.symbol_guard": 10,
     }
     dispatch_order = sorted(
         selected,

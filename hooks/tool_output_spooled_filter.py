@@ -85,7 +85,7 @@ _EXIT_CODE_RE = re.compile(
     re.IGNORECASE,
 )
 _FILE_PATH_RE = re.compile(
-    r"(?:[A-Za-z]:\\[^\s\"'<>|]+|[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.[A-Za-z0-9]{1,8})"
+    r"(?:[A-Za-z]:\\[^\s\"'<>|]+|(?<![A-Za-z0-9_.-/])[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.[A-Za-z0-9]{1,8})"
 )
 _SHA_RE = re.compile(r"\b[0-9a-f]{7,40}\b")
 _PR_URL_RE = re.compile(r"https://github\.com/[^\s/]+/[^\s/]+/pull/\d+")

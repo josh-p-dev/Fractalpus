@@ -157,6 +157,7 @@ _SHOWCASE_STALE_THRESHOLD = 3
 _ADVISORY_SEVERITY = "advisory"
 _OBSERVER_EXPECTED_FILENAME = "observer_expected.jsonl"
 _OBSERVER_WITNESSED_FILENAME = "observer_witnessed.jsonl"
+OBSERVER_RECOVERY_CONSECUTIVE_WITNESSED = 100
 BOARD_AUDIT_CACHE_SCHEMA = "board_audit_cache.v1"
 BOARD_AUDIT_CACHE_RELPATH = Path(".ops") / "board_audit_cache.json"
 
@@ -455,6 +456,7 @@ def reconcile_observer_events(
     now_ts: float | None = None,
     observer_heartbeat_ts: float | None = None,
     max_observer_staleness_s: float = 300.0,
+    recovery_window: int = OBSERVER_RECOVERY_CONSECUTIVE_WITNESSED,
 ) -> dict[str, Any]:
     """Reconcile expected vs witnessed observer events and classify health state."""
     target_ops = Path(ops_dir).expanduser() if ops_dir is not None else (Path.cwd() / ".ops")
@@ -486,6 +488,9 @@ def reconcile_observer_events(
                 "missed_count": 0,
                 "pending_count": 0,
                 "missed_events": [],
+                "trailing_consecutive_witnessed": 0,
+                "historical_missed_count": 0,
+                "recovered_from_missed": False,
                 "causal_chain": causal_chain,
                 "traffic_counts": traffic_counts,
             }
@@ -497,6 +502,9 @@ def reconcile_observer_events(
             "missed_count": 0,
             "pending_count": 0,
             "missed_events": [],
+            "trailing_consecutive_witnessed": 0,
+            "historical_missed_count": 0,
+            "recovered_from_missed": False,
             "causal_chain": causal_chain,
             "traffic_counts": traffic_counts,
         }
@@ -531,10 +539,20 @@ def reconcile_observer_events(
     matched_count = 0
     missed_events: list[dict[str, Any]] = []
     pending_count = 0
+    resolved_outcomes: list[tuple[float, int, bool]] = []
 
-    for key, exp in expected_by_key.items():
+    for seq_idx, (key, exp) in enumerate(expected_by_key.items()):
         bucket = _normalize_traffic_bucket(exp.get("source"))
         traffic_counts[bucket] += 1
+
+        rec_ts_raw = exp.get("recorded_at")
+        deadline_raw = exp.get("deadline", exp.get("deadline_ts"))
+        if isinstance(rec_ts_raw, (int, float)) and not isinstance(rec_ts_raw, bool):
+            sort_ts = float(rec_ts_raw)
+        elif isinstance(deadline_raw, (int, float)) and not isinstance(deadline_raw, bool):
+            sort_ts = float(deadline_raw)
+        else:
+            sort_ts = 0.0
 
         matched_wits = list(witnessed_by_key.get(key, ())) + list(
             witnessed_by_pair.get((key[0], key[1]), ())
@@ -582,9 +600,9 @@ def reconcile_observer_events(
             if has_terminal:
                 matched_count += 1
                 causal_chain["independently_witnessed_effect"] += 1
+                resolved_outcomes.append((sort_ts, seq_idx, True))
                 continue
 
-        deadline_raw = exp.get("deadline", exp.get("deadline_ts"))
         if isinstance(deadline_raw, (int, float)) and not isinstance(deadline_raw, bool):
             deadline_ts = float(deadline_raw)
         else:
@@ -595,6 +613,7 @@ def reconcile_observer_events(
             deadline_ts = base_ts + ds
 
         if now > deadline_ts:
+            resolved_outcomes.append((sort_ts, seq_idx, False))
             missed_events.append(
                 {
                     "event_id": key[0],
@@ -605,6 +624,22 @@ def reconcile_observer_events(
             )
         else:
             pending_count += 1
+
+    resolved_outcomes.sort(key=lambda item: (item[0], item[1]))
+    trailing_consecutive_witnessed = 0
+    for _, _, was_witnessed in reversed(resolved_outcomes):
+        if was_witnessed:
+            trailing_consecutive_witnessed += 1
+        else:
+            break
+    effective_recovery_window = max(1, int(recovery_window))
+    if missed_events and trailing_consecutive_witnessed >= effective_recovery_window:
+        historical_missed_count = len(missed_events)
+        missed_events = []
+        recovered_from_missed = True
+    else:
+        historical_missed_count = 0
+        recovered_from_missed = False
 
     causal_chain["eligible"] = len(expected_by_key)
 
@@ -633,6 +668,9 @@ def reconcile_observer_events(
         "missed_count": len(missed_events),
         "pending_count": pending_count,
         "missed_events": missed_events,
+        "trailing_consecutive_witnessed": trailing_consecutive_witnessed,
+        "historical_missed_count": historical_missed_count,
+        "recovered_from_missed": recovered_from_missed,
         "causal_chain": causal_chain,
         "traffic_counts": traffic_counts,
     }
@@ -662,6 +700,32 @@ def dedup_done_audit_receipts(records: Sequence[Mapping[str, Any]]) -> list[dict
     return result
 
 
+_REAL_PATH_HOME = Path.home
+
+
+def _resolve_home_dir() -> Path:
+    """Resolve user home, honoring monkeypatched Path.home(), then HOME, then USERPROFILE."""
+    if getattr(Path.home, "__func__", None) is not getattr(_REAL_PATH_HOME, "__func__", None):
+        return Path.home()
+    home_env = os.environ.get("HOME", "").strip()
+    if home_env:
+        return Path(home_env).expanduser()
+    userprofile_env = os.environ.get("USERPROFILE", "").strip()
+    if userprofile_env:
+        return Path(userprofile_env).expanduser()
+    return Path.home()
+
+
+def _resolve_fractalpus_plugin_dir(plugins_dir: Path | str | None = None) -> Path:
+    """Resolve the Fractalpus plugin directory without host fallback when explicit."""
+    if plugins_dir is not None:
+        base = Path(plugins_dir).expanduser()
+        if (base / "plugin.json").is_file() or base.name.lower() == "fractalpus":
+            return base
+        return base / "fractalpus"
+    return _resolve_home_dir() / ".gemini" / "config" / "plugins" / "fractalpus"
+
+
 def _config_candidate_paths(
     repo_root: Path | str | None = None,
     config_path: Path | str | None = None,
@@ -669,16 +733,23 @@ def _config_candidate_paths(
     """Return config paths in increasing precedence order (aligned with ``config_loader``)."""
     if config_path is not None:
         return [Path(config_path).expanduser()]
-    home = Path.home()
+    home = _resolve_home_dir()
     root = Path(repo_root).expanduser() if repo_root is not None else Path.cwd()
     user_env = os.environ.get("FRACTALPUS_USER_CONFIG", "").strip()
     if user_env:
         paths = [Path(user_env).expanduser()]
     else:
-        paths = [
-            home / ".config" / "fractalpus" / "config.json",
-            home / ".fractalpus" / "config.json",
-        ]
+        xdg_env = os.environ.get("XDG_CONFIG_HOME", "").strip()
+        if xdg_env:
+            paths = [
+                Path(xdg_env) / "fractalpus" / "config.json",
+                home / ".fractalpus" / "config.json",
+            ]
+        else:
+            paths = [
+                home / ".config" / "fractalpus" / "config.json",
+                home / ".fractalpus" / "config.json",
+            ]
     paths.extend(
         [
             root / ".ops" / "ORG_CONFIG.json",
@@ -2732,13 +2803,14 @@ def check_plugin_version_drift(
     *,
     plugin_json_path: Path | None = None,
     wheel_version: str | None = None,
+    plugins_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Detect whether the installed Fractalpus plugin lags the wheel or repo version."""
     root = Path(repo_root).expanduser()
     target_plugin_json = (
         Path(plugin_json_path).expanduser()
         if plugin_json_path is not None
-        else (Path.home() / ".gemini" / "config" / "plugins" / "fractalpus" / "plugin.json")
+        else (_resolve_fractalpus_plugin_dir(plugins_dir) / "plugin.json")
     )
     resolved_wheel_ver = _resolve_wheel_version(wheel_version)
     repo_ver = _resolve_repo_version(root)
@@ -2852,6 +2924,7 @@ def check_compounding_hooks_unwired(
     *,
     hooks_dir: Path | None = None,
     hooks_json_path: Path | None = None,
+    plugins_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Detect ``*_hook.py`` / ``*_guard.py`` files not referenced by enabled ``hooks.json`` commands."""
     root = Path(repo_root).expanduser()
@@ -2865,12 +2938,17 @@ def check_compounding_hooks_unwired(
             else (root / "hooks.json")
         )
         no_dir_reason = "no_hooks_dir"
+    elif plugins_dir is not None:
+        plugin_dir = _resolve_fractalpus_plugin_dir(plugins_dir)
+        target_hooks_dir = plugin_dir / "hooks"
+        target_hooks_json = plugin_dir / "hooks.json"
+        no_dir_reason = "no_plugin_installed"
     elif (root / "hooks").is_dir() and (root / "hooks.json").is_file():
         target_hooks_dir = root / "hooks"
         target_hooks_json = root / "hooks.json"
         no_dir_reason = "no_hooks_dir"
     else:
-        plugin_dir = Path.home() / ".gemini" / "config" / "plugins" / "fractalpus"
+        plugin_dir = _resolve_fractalpus_plugin_dir(None)
         target_hooks_dir = plugin_dir / "hooks"
         target_hooks_json = plugin_dir / "hooks.json"
         no_dir_reason = "no_plugin_installed"
@@ -3794,6 +3872,7 @@ def run_vitals(
     fast_local_only: bool = False,
     shifts_dir: Path | str | None = None,
     runs_dir: Path | str | None = None,
+    plugins_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Run all Meta-RSI vitals checks and return a structured report dict."""
     t0 = time.perf_counter()
@@ -3853,10 +3932,10 @@ def run_vitals(
     cul_check, cul_alarms = _check_cul_outcomes(root, ops_dir, cul_cfg)
     alarms.extend(cul_alarms)
 
-    plugin_version_check = check_plugin_version_drift(root)
+    plugin_version_check = check_plugin_version_drift(root, plugins_dir=plugins_dir)
     alarms.extend(plugin_version_check.get("alarms", []))
 
-    compounding_hooks_check = check_compounding_hooks_unwired(root)
+    compounding_hooks_check = check_compounding_hooks_unwired(root, plugins_dir=plugins_dir)
     alarms.extend(compounding_hooks_check.get("alarms", []))
 
     borax_stub_audit_check, borax_stub_alarms = _check_borax_stub_audit(root)
@@ -4493,6 +4572,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Explicit JSON config file path (overrides default overlay search).",
     )
     parser.add_argument(
+        "--plugins-dir",
+        dest="plugins_dir",
+        default=None,
+        help="Explicit plugins directory (parent containing fractalpus/ or plugin root); disables fallback to ~/.gemini/config/plugins/fractalpus.",
+    )
+    parser.add_argument(
         "--only-warnings",
         action="store_true",
         help="Filter displayed output to warning/alarm/error/critical/degraded entries only (does not alter exit-code gates).",
@@ -4542,6 +4627,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         repo_root=args.repo_root,
         config_path=args.config_path,
         fast_local_only=False,
+        plugins_dir=args.plugins_dir,
     )
 
     if args.check_board:

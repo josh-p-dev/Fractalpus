@@ -47,6 +47,7 @@ __all__ = [
     "PROVENANCE_SYNTHETIC",
     "VALID_PROVENANCES",
     "CAPABILITY_LEDGER_STATES",
+    "CAPABILITY_LEDGER_EXTENSION_STATES",
     "deferredWriteFailures",
     "get_deferred_write_failures",
     "reset_deferred_write_failures",
@@ -82,6 +83,10 @@ CAPABILITY_LEDGER_STATES: frozenset[str] = frozenset(
         "executed",
         "effective",
         "verified",
+    }
+)
+CAPABILITY_LEDGER_EXTENSION_STATES: frozenset[str] = frozenset(
+    {
         "terminal_run",
         "return_edge",
         "faculty_feedback",
@@ -436,10 +441,11 @@ def emit_capability_ledger_event(
     provenance: str = PROVENANCE_LIVE,
 ) -> dict[str, Any]:
     """Validate and atomically append a capability ledger event to ``ledger_path``."""
-    if state not in CAPABILITY_LEDGER_STATES:
+    allowed_states = CAPABILITY_LEDGER_STATES | CAPABILITY_LEDGER_EXTENSION_STATES
+    if state not in allowed_states:
         raise ValueError(
             f"Invalid capability ledger state {state!r}; "
-            f"expected one of {sorted(CAPABILITY_LEDGER_STATES)}"
+            f"expected one of {sorted(allowed_states)}"
         )
     if provenance not in VALID_PROVENANCES:
         raise ValueError(

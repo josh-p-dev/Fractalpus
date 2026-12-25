@@ -3,42 +3,19 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from decimal import Decimal
 from pathlib import Path
 import re
 from typing import Any
 
 from ._paths import load_plugin_script
+from .budget.ledger import (
+    HOSTED_JEV_PRICING_BASIS,
+    TYPESAFE_STD_2027_INPUT_USD_PER_1M,
+    TYPESAFE_STD_2027_OUTPUT_USD_PER_1M,
+    estimate_hosted_jev_cost_usd,
+)
 
 _mod = load_plugin_script("jev_receipts")
-
-TYPESAFE_STD_2027_INPUT_USD_PER_1M: float = 0.042
-TYPESAFE_STD_2027_OUTPUT_USD_PER_1M: float = 0.0
-HOSTED_JEV_PRICING_BASIS: str = "typesafe_std_2027_0.042_per_1M_in_0_out"
-
-
-def estimate_hosted_jev_cost_usd(
-    input_tokens: int | None,
-    output_tokens: int | None = 0,
-    *,
-    cache_hit: bool = False,
-) -> float | None:
-    """Estimate hosted Jev API cost under TypeSafe Std 2027 pricing."""
-    if cache_hit:
-        return 0.0
-    if input_tokens is None and output_tokens is None:
-        return None
-    in_tok = 0 if input_tokens is None else input_tokens
-    out_tok = 0 if output_tokens is None else output_tokens
-    if isinstance(in_tok, bool) or isinstance(out_tok, bool):
-        raise ValueError("Token counts must be integers, not bool")
-    if in_tok < 0 or out_tok < 0:
-        raise ValueError("Token counts must be non-negative")
-    cost = (
-        Decimal(in_tok) * Decimal("0.042") / Decimal("1000000")
-        + Decimal(out_tok) * Decimal("0") / Decimal("1000000")
-    )
-    return round(float(cost), 10)
 
 
 _EXTRA_FORBIDDEN_RAW_KEYS: frozenset[str] = frozenset(
@@ -160,6 +137,16 @@ def validate_receipt_privacy(receipt: Mapping[str, Any]) -> None:
     _validate_privacy_node(receipt, "$", forbidden)
 
 
+_EXTRA_CANONICAL_FIELDS: tuple[str, ...] = (
+    "native_tokens",
+    "normalized_tokens",
+)
+_mod.CANONICAL_FIELDS = tuple(
+    dict.fromkeys((*_mod.CANONICAL_FIELDS, *_EXTRA_CANONICAL_FIELDS))
+)
+for _field in _EXTRA_CANONICAL_FIELDS:
+    _mod._FIELD_DEFAULTS.setdefault(_field, None)
+
 DEFAULT_RECEIPT_LEDGER_PATH = _mod.DEFAULT_RECEIPT_LEDGER_PATH
 SCHEMA_VERSION = _mod.SCHEMA_VERSION
 GENESIS_PREV_SHA256 = _mod.GENESIS_PREV_SHA256
@@ -175,6 +162,76 @@ redact_error_summary = _mod.redact_error_summary
 _raw_append_receipt = getattr(_mod, "_orig_append_receipt", _mod.append_receipt)
 
 
+def _valid_non_negative_int(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
+def _enrich_receipt_tokens(receipt: Mapping[str, Any]) -> dict[str, Any]:
+    enriched = dict(receipt)
+    input_tokens = _valid_non_negative_int(receipt.get("input_tokens"))
+    output_tokens = _valid_non_negative_int(receipt.get("output_tokens"))
+    cache_hit = bool(receipt.get("cache_hit"))
+    raw_cached = _valid_non_negative_int(receipt.get("cached_tokens"))
+    if raw_cached is not None:
+        cached_tokens = raw_cached
+    elif cache_hit and isinstance(input_tokens, int):
+        cached_tokens = input_tokens
+    else:
+        cached_tokens = 0
+
+    if isinstance(input_tokens, int) and input_tokens > 0:
+        cached_share = round(min(cached_tokens, input_tokens) / input_tokens, 6)
+    else:
+        cached_share = 1.0 if cache_hit else 0.0
+
+    native_defaults: dict[str, Any] = {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cached_tokens": cached_tokens,
+        "cached_share": cached_share,
+    }
+    existing_native = receipt.get("native_tokens")
+    if isinstance(existing_native, Mapping):
+        native_merged = dict(native_defaults)
+        native_merged.update(existing_native)
+        native_merged.setdefault("cached_share", cached_share)
+        enriched["native_tokens"] = native_merged
+    else:
+        enriched["native_tokens"] = native_defaults
+
+    if isinstance(input_tokens, int):
+        billable_input_tokens: int | None = max(
+            0, input_tokens - min(cached_tokens, input_tokens)
+        )
+    else:
+        billable_input_tokens = None
+
+    total_tokens = (
+        billable_input_tokens + (output_tokens or 0)
+        if billable_input_tokens is not None
+        else output_tokens
+    )
+    normalized_defaults: dict[str, Any] = {
+        "billable_input_tokens": billable_input_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": total_tokens,
+        "pricing_basis": HOSTED_JEV_PRICING_BASIS,
+        "input_usd_per_1m": TYPESAFE_STD_2027_INPUT_USD_PER_1M,
+        "output_usd_per_1m": TYPESAFE_STD_2027_OUTPUT_USD_PER_1M,
+    }
+    existing_normalized = receipt.get("normalized_tokens")
+    if isinstance(existing_normalized, Mapping):
+        normalized_merged = dict(normalized_defaults)
+        normalized_merged.update(existing_normalized)
+        enriched["normalized_tokens"] = normalized_merged
+    else:
+        enriched["normalized_tokens"] = normalized_defaults
+
+    return enriched
+
+
 def _hardened_append_receipt(
     receipt: Mapping[str, Any],
     path: Path | str | None = None,
@@ -183,16 +240,17 @@ def _hardened_append_receipt(
     lock_timeout_s: float = 2.0,
     strict_privacy: bool = True,
 ) -> dict[str, Any]:
+    enriched = _enrich_receipt_tokens(receipt)
     if strict_privacy:
-        validate_receipt_privacy(receipt)
+        validate_receipt_privacy(enriched)
     if path is None:
         return _raw_append_receipt(
-            receipt,
+            enriched,
             max_bytes=max_bytes,
             lock_timeout_s=lock_timeout_s,
         )
     return _raw_append_receipt(
-        receipt,
+        enriched,
         path=path,
         max_bytes=max_bytes,
         lock_timeout_s=lock_timeout_s,

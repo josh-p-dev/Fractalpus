@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.4.1] - 2026-12-25
+
+Patch release **Fractalpus v3.4.1** (Rev 36 `<3-Min` Zero-Drag Release & CI pipeline, CI env-isolation, and clean-checkout organ audit parity; published cleanly instead of retagging `v3.4.0` @ `069122b`).
+
+### Added, Changed & Fixed
+- **`<3-Min` Zero-Drag Release & CI Pipeline (`#1835`):** Switched `push: main` `--tdd-slop-guard` to diff-scoped checking, moved main verification to a fast 1-shard invariant gate, streamlined the Python `3.12`/`3.13` matrix, and ran direct hygiene, parity, organ-activation, isolated-venv, and downstream-transfer release verification alongside prebuilt Windows Ghost Hands binaries (`cul_cli.exe`/`culd.exe`).
+- **Full `v3.4.0` Batteries-Included Living Organism Payload:** Carries forward Project Ghost Hands (`MAX CUL v4`), hosted `jev-1.16.0` Auto-Transmission default-ON, Runtime Organ-Wiring Audit (`--strict`), Self-Exorcism (`/exorcise`), Anti-TDD-Slop overhaul, Emergent Cracked Squads & Portals, and the Downstream Transferability Gate.
+- **Pytest CI Env-Isolation & Clean-Checkout Organ Audit Parity:** Hardened `tests/conftest.py` CI environment isolation and ensured clean-checkout parity for `python -B -m fractalpus.organ_activation_audit --strict`.
+
 ## [3.4.0] - 2026-12-25
 
 Minor release **Fractalpus v3.4.0** (Project Ghost Hands / MAX CUL v4, Hosted `jev-1.16.0` Auto-Transmission Default-ON, Runtime Organ-Activation Audit, Brownfield `/exorcise`, Emergent Cracked Squads & Portals, and Anti-TDD-Slop 1-Shard CI; `36` commits since `v3.3.0` @ `440ee400d3468a9f4cdf0a04bb63b55280ef6e6a` -> `032616e6a6a4ae4153bcd417ab7332697793e746`: `444 files changed, +139,110 / -50,745` lines).

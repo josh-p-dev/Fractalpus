@@ -8,7 +8,6 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 import ctypes
 from dataclasses import dataclass
-from decimal import Decimal
 import os
 from pathlib import Path
 import random
@@ -25,6 +24,9 @@ from fractalpus.budget.ledger import (
     InsufficientBudgetError,
     ReservationHandle,
     ReservationStateError,
+    TYPESAFE_STD_2027_INPUT_USD_PER_1M,
+    TYPESAFE_STD_2027_OUTPUT_USD_PER_1M,
+    estimate_hosted_jev_cost_usd,
 )
 from fractalpus.cul.errors import (
     BudgetExhaustedError,
@@ -42,8 +44,8 @@ _MAX_TX_RETRIES = 8
 
 JEV_MODEL_NAME = "jev-1.16.0"
 JEV_PRICING_TIER = "TypeSafe Std 2027"
-JEV_INPUT_USD_PER_MILLION_TOKENS = 0.042
-JEV_OUTPUT_USD_PER_MILLION_TOKENS = 0.0
+JEV_INPUT_USD_PER_MILLION_TOKENS = TYPESAFE_STD_2027_INPUT_USD_PER_1M
+JEV_OUTPUT_USD_PER_MILLION_TOKENS = TYPESAFE_STD_2027_OUTPUT_USD_PER_1M
 JEV_MEASURED_TEXT_P50_MS = 134.5
 JEV_MEASURED_VISION_P50_MS = 402.0
 JEV_MEASURED_VISION_P95_MS = 2037.0
@@ -54,19 +56,17 @@ def estimate_jev_cost_usd(
     input_tokens: int = DEFAULT_JEV_VISION_INPUT_TOKENS,
     output_tokens: int = 0,
 ) -> float:
-    """Estimate hosted jev-1.16.0 API cost in USD using exact Decimal math.
+    """Estimate hosted jev-1.16.0 API cost in USD.
 
-    TypeSafe Std 2027 published rates: 0.042 USD per 1M input tokens and
-    0.0 USD per 1M output tokens.
+    Delegates to ``fractalpus.budget.ledger.estimate_hosted_jev_cost_usd`` as
+    the single source of truth for TypeSafe Std 2027 pricing rates.
     """
     if isinstance(input_tokens, bool) or not isinstance(input_tokens, int) or input_tokens < 0:
         raise ValueError(f"input_tokens must be a non-negative int, got {input_tokens!r}")
     if isinstance(output_tokens, bool) or not isinstance(output_tokens, int) or output_tokens < 0:
         raise ValueError(f"output_tokens must be a non-negative int, got {output_tokens!r}")
-    cost = (
-        Decimal(input_tokens) * Decimal("0.042")
-        + Decimal(output_tokens) * Decimal("0.0")
-    ) / Decimal("1000000")
+    cost = estimate_hosted_jev_cost_usd(input_tokens, output_tokens)
+    assert cost is not None
     return float(cost)
 
 

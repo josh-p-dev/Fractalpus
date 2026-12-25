@@ -34,9 +34,13 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
+import shutil
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Callable, Sequence
@@ -80,6 +84,36 @@ _PYTEST_LINE_RE = re.compile(
     re.MULTILINE,
 )
 
+_ORACLE_SCRIPT_EXTS: frozenset[str] = frozenset({".py", ".sh", ".ps1", ".bat", ".cmd"})
+
+_SCRUBBED_ENV_ALLOWLIST: frozenset[str] = frozenset({
+    "PATH",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "TEMP",
+    "TMP",
+    "PATHEXT",
+    "WINDIR",
+    "HOME",
+    "USERPROFILE",
+    "LANG",
+    "LC_ALL",
+    "PYTHONUTF8",
+    "PYTHONIOENCODING",
+    "SYSTEMDRIVE",
+})
+
+_DENIED_ENV_SUFFIXES: tuple[str, ...] = ("_KEY", "_TOKEN", "_SECRET", "_PASSWORD")
+_DENIED_ENV_PREFIXES: tuple[str, ...] = (
+    "FRACTALPUS_",
+    "GEMINI_",
+    "OPENAI_",
+    "ANTHROPIC_",
+    "AWS_",
+    "GH_",
+    "GITHUB_",
+)
+
 
 # ---------------------------------------------------------------------------
 # Speculative race data structures
@@ -116,6 +150,11 @@ class CandidateResult:
     cancelled: bool = False
     cancel_reason: str = ""
     pid: int | None = None
+    oracle_isolated: bool = False
+    oracle_isolation_mode: str = "none"
+    oracle_tampered: bool = False
+    oracle_pre_sha256: dict[str, str] = field(default_factory=dict)
+    oracle_post_sha256: dict[str, str] = field(default_factory=dict)
 
 
 def _tail(value: str | bytes | None, limit: int = TAIL_CHARS) -> str:
@@ -176,6 +215,236 @@ def parse_candidate_spec(raw: str) -> CandidateSpec:
 
 
 # ---------------------------------------------------------------------------
+# Security helpers: oracle requirement, command validation, env scrubbing,
+# and oracle file isolation (DEF-RG-01, DEF-RG-02, DEF-RG-03)
+# ---------------------------------------------------------------------------
+
+def _has_oracle_command(oracle_command: str | None) -> bool:
+    """Return True iff ``oracle_command`` is a non-empty string."""
+    return isinstance(oracle_command, str) and bool(oracle_command.strip())
+
+
+def _is_denied_env_key(key: str) -> bool:
+    upper = key.upper()
+    return upper.endswith(_DENIED_ENV_SUFFIXES) or upper.startswith(_DENIED_ENV_PREFIXES)
+
+
+def _build_scrubbed_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Build a minimal allowlisted subprocess environment stripped of secrets."""
+    env: dict[str, str] = {}
+    for key, value in os.environ.items():
+        if key.upper() in _SCRUBBED_ENV_ALLOWLIST and not _is_denied_env_key(key):
+            env[key] = value
+    if extra_env:
+        for key, value in extra_env.items():
+            if not _is_denied_env_key(key):
+                env[key] = value
+    return env
+
+
+def _validate_command_string(command: str) -> None:
+    """Reject empty commands, control chars, unclosed quotes, and shell metacharacters."""
+    if not isinstance(command, str) or not command.strip():
+        raise ValueError("command must be a non-empty string")
+    if "\r" in command or "\n" in command or "\x00" in command:
+        raise ValueError("command must not contain newlines or null bytes")
+
+    in_single = False
+    in_double = False
+    length = len(command)
+    i = 0
+    while i < length:
+        ch = command[i]
+        nxt = command[i + 1] if (i + 1) < length else ""
+
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+
+        if in_double:
+            if ch == '"':
+                bs_count = 0
+                j = i - 1
+                while j >= 0 and command[j] == "\\":
+                    bs_count += 1
+                    j -= 1
+                if bs_count % 2 == 0:
+                    in_double = False
+            elif ch == "`":
+                raise ValueError("shell metacharacter '`' is forbidden inside double quotes")
+            elif ch == "$" and nxt == "(":
+                raise ValueError("shell metacharacter '$(' is forbidden inside double quotes")
+            i += 1
+            continue
+
+        # Outside quotes: treat '\' as a literal path separator (Windows-safe).
+        if ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        elif ch == "&" and nxt == "&":
+            raise ValueError("shell metacharacter '&&' is forbidden outside quotes")
+        elif ch == "|" and nxt == "|":
+            raise ValueError("shell metacharacter '||' is forbidden outside quotes")
+        elif ch in (";", "|", ">", "<", "`"):
+            raise ValueError(f"shell metacharacter {ch!r} is forbidden outside quotes")
+        elif ch == "$" and nxt == "(":
+            raise ValueError("shell metacharacter '$(' is forbidden outside quotes")
+        i += 1
+
+    if in_single or in_double:
+        raise ValueError("unclosed quote in command string")
+
+
+def _strip_windows_token_quotes(token: str) -> str:
+    """Strip outer matching quotes left by ``shlex.split(..., posix=False)`` on Windows."""
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in ('"', "'"):
+        inner = token[1:-1]
+        if token[0] == '"':
+            inner = inner.replace('\\"', '"')
+        return inner
+    if "=" in token:
+        key, val = token.split("=", 1)
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+            inner = val[1:-1]
+            if val[0] == '"':
+                inner = inner.replace('\\"', '"')
+            return f"{key}={inner}"
+    return token
+
+
+def _parse_command_argv(command: str) -> list[str]:
+    """Validate and split a command string into an argv list for ``shell=False``."""
+    _validate_command_string(command)
+    argv = shlex.split(command, posix=(os.name != "nt"))
+    if os.name == "nt":
+        argv = [_strip_windows_token_quotes(tok) for tok in argv]
+    if not argv or not argv[0]:
+        raise ValueError("command parsed to empty argv")
+    return argv
+
+
+def _is_within(child: Path, parent: Path) -> bool:
+    """Return True iff ``child`` resolves inside (or equal to) ``parent``."""
+    try:
+        child.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _resolve_existing_file(token: str, candidate_cwd: str | None) -> Path | None:
+    """Resolve a command token to an existing regular file, or None."""
+    if not token:
+        return None
+    try:
+        p = Path(token)
+        if p.is_absolute():
+            return p.resolve() if p.is_file() else None
+        if candidate_cwd:
+            cand_path = Path(candidate_cwd) / p
+            if cand_path.is_file():
+                return cand_path.resolve()
+        cwd_path = Path.cwd() / p
+        if cwd_path.is_file():
+            return cwd_path.resolve()
+    except OSError:
+        return None
+    return None
+
+
+def _capture_oracle_snapshot(
+    oracle_command: str,
+    candidate_cwd: str | None = None,
+    base_snapshot: dict[str, tuple[str, bytes]] | None = None,
+) -> tuple[list[str], dict[str, tuple[str, bytes]], list[tuple[int, str]], str]:
+    """Parse ``oracle_command`` and snapshot any referenced oracle script files.
+
+    Returns ``(argv, snapshot, token_refs, mode)`` where ``snapshot`` maps
+    resolved file path strings to ``(sha256_hex, raw_bytes)`` and ``token_refs``
+    lists ``(argv_index, resolved_path_str)`` entries to rewrite into an
+    isolated read-only tempdir.
+    """
+    argv = _parse_command_argv(oracle_command)
+    snapshot: dict[str, tuple[str, bytes]] = dict(base_snapshot or {})
+    token_refs: list[tuple[int, str]] = []
+    mode = "none"
+    captured_first_positional = False
+
+    i = 1
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "-c":
+            mode = "inline_command"
+            break
+        if tok.lower() == "-file":
+            i += 1
+            if i < len(argv):
+                resolved = _resolve_existing_file(argv[i], candidate_cwd)
+                if resolved is not None:
+                    resolved_str = str(resolved)
+                    if resolved_str not in snapshot:
+                        raw_bytes = resolved.read_bytes()
+                        snapshot[resolved_str] = (hashlib.sha256(raw_bytes).hexdigest(), raw_bytes)
+                    token_refs.append((i, resolved_str))
+                    captured_first_positional = True
+            i += 1
+            continue
+        if tok == "-m":
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+
+        resolved = _resolve_existing_file(tok, candidate_cwd)
+        if resolved is not None:
+            should_capture = (not captured_first_positional) or (
+                resolved.suffix.lower() in _ORACLE_SCRIPT_EXTS
+            )
+            if should_capture:
+                resolved_str = str(resolved)
+                if resolved_str not in snapshot:
+                    raw_bytes = resolved.read_bytes()
+                    snapshot[resolved_str] = (hashlib.sha256(raw_bytes).hexdigest(), raw_bytes)
+                token_refs.append((i, resolved_str))
+                captured_first_positional = True
+        i += 1
+
+    if token_refs:
+        mode = "isolated_readonly_tempdir"
+    elif mode != "inline_command":
+        mode = "inline_command"
+
+    return argv, snapshot, token_refs, mode
+
+
+def _sha256_file_or_missing(path: str | Path) -> str:
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return "MISSING"
+
+
+def _cleanup_isolated_dir(iso_dir: Path) -> None:
+    """Clear read-only bits and remove an isolated oracle tempdir."""
+    if not iso_dir.exists():
+        return
+    try:
+        for child in iso_dir.rglob("*"):
+            try:
+                os.chmod(child, stat.S_IWRITE | stat.S_IREAD)
+            except OSError:
+                pass
+        os.chmod(iso_dir, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+    except OSError:
+        pass
+    shutil.rmtree(iso_dir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
 # Process tree helpers (Popen + exact PID cancellation)
 # ---------------------------------------------------------------------------
 
@@ -202,8 +471,8 @@ def _kill_process_tree(pid: int | None) -> None:
             pass
 
 
-def _run_shell_command(
-    command: str,
+def _run_argv_command(
+    argv: list[str],
     cwd: str,
     timeout: float,
     *,
@@ -214,9 +483,10 @@ def _run_shell_command(
     proc: subprocess.Popen[str] | None = None
     try:
         proc = subprocess.Popen(
-            command,
-            shell=True,
+            argv,
+            shell=False,
             cwd=cwd,
+            env=_build_scrubbed_env(),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -234,6 +504,9 @@ def _run_shell_command(
             _tail(stderr),
             proc.pid,
         )
+    except (FileNotFoundError, OSError) as exc:
+        elapsed = round(time.monotonic() - start, 6)
+        return (127, elapsed, False, "", f"command execution error: {exc}", None)
     except subprocess.TimeoutExpired:
         pid = proc.pid if proc is not None else None
         _kill_process_tree(pid)
@@ -253,6 +526,30 @@ def _run_shell_command(
             on_exit()
 
 
+def _run_shell_command(
+    command: str,
+    cwd: str,
+    timeout: float,
+    *,
+    on_start: Callable[[subprocess.Popen[str]], None] | None = None,
+    on_exit: Callable[[], None] | None = None,
+) -> tuple[int | None, float, bool, str, str, int | None]:
+    """Validate and execute ``command`` with ``shell=False`` and scrubbed env."""
+    start = time.monotonic()
+    try:
+        argv = _parse_command_argv(command)
+    except ValueError as exc:
+        elapsed = round(time.monotonic() - start, 6)
+        return (126, elapsed, False, "", f"command rejected: {exc}", None)
+    return _run_argv_command(
+        argv,
+        cwd,
+        timeout,
+        on_start=on_start,
+        on_exit=on_exit,
+    )
+
+
 def run_candidate(
     spec: CandidateSpec,
     oracle_command: str | None,
@@ -261,7 +558,38 @@ def run_candidate(
     on_proc_start: Callable[[str, subprocess.Popen[str]], None] | None = None,
     on_proc_exit: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
+    oracle_snapshot: dict[str, tuple[str, bytes]] | None = None,
 ) -> CandidateResult:
+    if not _has_oracle_command(oracle_command):
+        return CandidateResult(
+            name=spec.name,
+            cwd=spec.cwd,
+            command=spec.command,
+            candidate_rc=None,
+            candidate_elapsed_s=0.0,
+            candidate_timed_out=False,
+            candidate_stdout_tail="",
+            candidate_stderr_tail="",
+            oracle_command=oracle_command,
+            oracle_rc=None,
+            oracle_elapsed_s=0.0,
+            oracle_timed_out=False,
+            oracle_stdout_tail="",
+            oracle_stderr_tail="error: --oracle command is required (fail-closed)",
+            total_elapsed_s=0.0,
+            passed=False,
+            cancelled=False,
+            cancel_reason="",
+            pid=None,
+            oracle_isolated=False,
+            oracle_isolation_mode="none",
+            oracle_tampered=False,
+            oracle_pre_sha256={},
+            oracle_post_sha256={},
+        )
+
+    assert oracle_command is not None
+
     if cancel_event is not None and cancel_event.is_set():
         return CandidateResult(
             name=spec.name,
@@ -284,6 +612,34 @@ def run_candidate(
             cancel_reason="skipped_after_first_pass",
             pid=None,
         )
+
+    # Snapshot oracle script files BEFORE running the candidate.
+    oracle_argv: list[str] | None = None
+    snapshot: dict[str, tuple[str, bytes]] = {}
+    token_refs: list[tuple[int, str]] = []
+    oracle_mode = "none"
+    oracle_parse_error: str | None = None
+    oracle_pre_sha256: dict[str, str] = {}
+    oracle_post_sha256: dict[str, str] = {}
+    oracle_isolated = False
+    oracle_tampered = False
+
+    try:
+        oracle_argv, snapshot, token_refs, oracle_mode = _capture_oracle_snapshot(
+            oracle_command,
+            candidate_cwd=spec.cwd,
+            base_snapshot=oracle_snapshot,
+        )
+        ref_paths = sorted({src_path for _, src_path in token_refs})
+        if ref_paths:
+            oracle_pre_sha256 = {src_path: snapshot[src_path][0] for src_path in ref_paths}
+        else:
+            oracle_pre_sha256 = {
+                "<inline>": hashlib.sha256(oracle_command.encode("utf-8")).hexdigest()
+            }
+    except (ValueError, OSError) as exc:
+        oracle_parse_error = f"command rejected: {exc}"
+        oracle_mode = "none"
 
     def _start(proc: subprocess.Popen[str]) -> None:
         if on_proc_start is not None:
@@ -310,28 +666,121 @@ def run_candidate(
     oracle_err = ""
 
     if (
-        oracle_command is not None
-        and not cand_timed_out
+        not cand_timed_out
         and cand_rc == 0
         and not (cancel_event is not None and cancel_event.is_set())
     ):
-        oracle_rc, oracle_elapsed, oracle_timed_out, oracle_out, oracle_err, _ = (
-            _run_shell_command(
-                oracle_command,
-                spec.cwd,
-                timeout,
-                on_start=_start,
-                on_exit=_exit,
+        if oracle_parse_error is not None or oracle_argv is None:
+            oracle_rc = 126
+            oracle_err = oracle_parse_error or "oracle command rejected"
+            oracle_isolated = False
+            oracle_mode = "none"
+        elif token_refs:
+            ref_paths = sorted({src_path for _, src_path in token_refs})
+            # Post-candidate source integrity check before executing the oracle.
+            tampered_src: list[str] = []
+            for src_path in ref_paths:
+                pre_sha, _ = snapshot[src_path]
+                post_sha = _sha256_file_or_missing(src_path)
+                oracle_post_sha256[src_path] = post_sha
+                if post_sha != pre_sha:
+                    tampered_src.append(src_path)
+
+            if tampered_src:
+                oracle_tampered = True
+                oracle_isolated = False
+                oracle_mode = "tampered"
+                oracle_rc = None
+                oracle_err = (
+                    "ORACLE_TAMPER_DETECTED: source oracle modified or deleted before execution: "
+                    + ", ".join(tampered_src)
+                )
+            else:
+                iso_dir = Path(tempfile.mkdtemp(prefix="fp_oracle_iso_"))
+                if _is_within(iso_dir, Path(spec.cwd)):
+                    _cleanup_isolated_dir(iso_dir)
+                    oracle_tampered = True
+                    oracle_isolated = False
+                    oracle_mode = "tampered"
+                    oracle_rc = None
+                    oracle_err = (
+                        "ORACLE_TAMPER_DETECTED: isolated oracle tempdir resolved inside candidate cwd"
+                    )
+                else:
+                    try:
+                        iso_paths: dict[str, Path] = {}
+                        for idx, src_path in enumerate(ref_paths):
+                            _, raw_bytes = snapshot[src_path]
+                            iso_path = iso_dir / f"{idx}_{Path(src_path).name}"
+                            iso_path.write_bytes(raw_bytes)
+                            os.chmod(iso_path, stat.S_IREAD)
+                            iso_paths[src_path] = iso_path
+
+                        iso_argv = list(oracle_argv)
+                        for tok_idx, src_path in token_refs:
+                            iso_argv[tok_idx] = str(iso_paths[src_path])
+
+                        oracle_rc, oracle_elapsed, oracle_timed_out, oracle_out, oracle_err, _ = (
+                            _run_argv_command(
+                                iso_argv,
+                                spec.cwd,
+                                timeout,
+                                on_start=_start,
+                                on_exit=_exit,
+                            )
+                        )
+
+                        # Post-oracle integrity check on BOTH source and isolated copies.
+                        tampered_after: list[str] = []
+                        for src_path in ref_paths:
+                            pre_sha, _ = snapshot[src_path]
+                            post_src_sha = _sha256_file_or_missing(src_path)
+                            oracle_post_sha256[src_path] = post_src_sha
+                            if post_src_sha != pre_sha:
+                                tampered_after.append(src_path)
+                            post_iso_sha = _sha256_file_or_missing(iso_paths[src_path])
+                            if post_iso_sha != pre_sha:
+                                tampered_after.append(str(iso_paths[src_path]))
+
+                        if tampered_after:
+                            oracle_tampered = True
+                            oracle_isolated = False
+                            oracle_mode = "tampered"
+                            msg = (
+                                "ORACLE_TAMPER_DETECTED: oracle modified during execution: "
+                                + ", ".join(tampered_after)
+                            )
+                            oracle_err = f"{oracle_err}\n{msg}".strip() if oracle_err else msg
+                        else:
+                            oracle_isolated = True
+                            oracle_mode = "isolated_readonly_tempdir"
+                    finally:
+                        _cleanup_isolated_dir(iso_dir)
+        else:
+            oracle_rc, oracle_elapsed, oracle_timed_out, oracle_out, oracle_err, _ = (
+                _run_shell_command(
+                    oracle_command,
+                    spec.cwd,
+                    timeout,
+                    on_start=_start,
+                    on_exit=_exit,
+                )
             )
-        )
+            oracle_isolated = False
+            oracle_mode = "inline_command"
+            oracle_post_sha256 = dict(oracle_pre_sha256)
+
         if cancel_event is not None and cancel_event.is_set() and oracle_rc != 0:
             was_cancelled = True
 
-    if cancel_event is not None and cancel_event.is_set() and oracle_command is not None and oracle_rc is None and cand_rc == 0:
+    if cancel_event is not None and cancel_event.is_set() and oracle_rc is None and cand_rc == 0 and not oracle_tampered:
         was_cancelled = True
 
     oracle_passed = (
-        True if oracle_command is None else (not oracle_timed_out and oracle_rc == 0)
+        _has_oracle_command(oracle_command)
+        and (not oracle_timed_out)
+        and (oracle_rc == 0)
+        and (not oracle_tampered)
     )
     passed = (not was_cancelled) and (not cand_timed_out) and (cand_rc == 0) and oracle_passed
     total_elapsed = round(cand_elapsed + oracle_elapsed, 6)
@@ -356,6 +805,11 @@ def run_candidate(
         cancelled=was_cancelled,
         cancel_reason="cancelled_after_first_pass" if was_cancelled else "",
         pid=cand_pid,
+        oracle_isolated=oracle_isolated,
+        oracle_isolation_mode=oracle_mode,
+        oracle_tampered=oracle_tampered,
+        oracle_pre_sha256=oracle_pre_sha256,
+        oracle_post_sha256=oracle_post_sha256,
     )
 
 
@@ -465,9 +919,11 @@ def _run_tie_breaker(
 def _compute_promotion_gates(
     winner: str | None,
     requested_gates: dict[str, Any] | None = None,
+    *,
+    oracle_command: str | None = None,
 ) -> dict[str, bool]:
     g = requested_gates or {}
-    oracle_ok = (winner is not None) and bool(g.get("oracle", True))
+    oracle_ok = (winner is not None) and _has_oracle_command(oracle_command) and bool(g.get("oracle", True))
     ci_ok = bool(g.get("ci", False))
     holdout_ok = bool(g.get("holdout", False))
     colmad_ok = bool(g.get("colmad", False))
@@ -507,6 +963,54 @@ def run_race(
 
     resolved_race_id = race_id or f"race-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
 
+    if not _has_oracle_command(oracle_command):
+        return {
+            "schema_version": "RaceVerdictV1",
+            "race_id": resolved_race_id,
+            "evidence_mode": "failed",
+            "winner": None,
+            "all_failed": True,
+            "auto_promoted": False,
+            "promotion_gates": {
+                "oracle": False,
+                "ci": False,
+                "holdout": False,
+                "colmad": False,
+            },
+            "promoted_branch": None,
+            "oracle_command": None,
+            "oracle_isolated": False,
+            "oracle_isolation_mode": "none",
+            "oracle_tampered": False,
+            "oracle_pre_sha256": {},
+            "oracle_post_sha256": {},
+            "cancelled_losers": [],
+            "cleaned_worktrees": [],
+            "tie_breaker": None,
+            "verdicts": [],
+            "candidates": [],
+            "error": (
+                "error: --oracle command is required "
+                "(fail-closed: cannot declare a winner without an objective oracle)"
+            ),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+
+    assert oracle_command is not None
+
+    # Capture shared oracle files ONCE before any candidate executes.
+    shared_oracle_snapshot: dict[str, tuple[str, bytes]] = {}
+    shared_oracle_mode = "none"
+    try:
+        _, shared_oracle_snapshot, shared_refs, shared_oracle_mode = _capture_oracle_snapshot(
+            oracle_command, candidate_cwd=None
+        )
+        if not shared_refs:
+            shared_oracle_snapshot = {}
+    except (ValueError, OSError):
+        shared_oracle_snapshot = {}
+        shared_oracle_mode = "none"
+
     lock = threading.Lock()
     active_procs: dict[str, subprocess.Popen[str]] = {}
     cancel_event = threading.Event()
@@ -543,6 +1047,7 @@ def run_race(
                 on_proc_start=_on_proc_start,
                 on_proc_exit=_on_proc_exit,
                 cancel_event=cancel_event if cancel_on_first_pass else None,
+                oracle_snapshot=shared_oracle_snapshot,
             ): spec.name
             for spec in candidates
         }
@@ -570,14 +1075,39 @@ def run_race(
                     )
 
     results = [results_by_name[spec.name] for spec in candidates]
-    passing = [res for res in results if res.passed]
+
+    # Merge pre/post SHA-256 digests and perform final post-race check on shared oracle files.
+    merged_pre_sha256: dict[str, str] = {}
+    merged_post_sha256: dict[str, str] = {}
+    for src_path, (pre_sha, _) in shared_oracle_snapshot.items():
+        merged_pre_sha256[src_path] = pre_sha
+    for res in results:
+        merged_pre_sha256.update(res.oracle_pre_sha256)
+        merged_post_sha256.update(res.oracle_post_sha256)
+
+    tampered_shared: list[str] = []
+    for src_path, (pre_sha, _) in shared_oracle_snapshot.items():
+        post_sha = _sha256_file_or_missing(src_path)
+        merged_post_sha256[src_path] = post_sha
+        if post_sha != pre_sha:
+            tampered_shared.append(src_path)
+
+    any_tampered = bool(tampered_shared) or any(res.oracle_tampered for res in results)
+    race_error: str | None = None
+    if tampered_shared:
+        race_error = (
+            "ORACLE_TAMPER_DETECTED: shared oracle modified or deleted during race: "
+            + ", ".join(tampered_shared)
+        )
+
+    passing = [] if any_tampered else [res for res in results if res.passed]
     passing.sort(key=lambda res: (res.total_elapsed_s, res.name))
 
     tie_breaker: dict[str, Any] | None = None
     if len(passing) >= 2 and distinguishing_inputs:
         passing, tie_breaker = _run_tie_breaker(passing, distinguishing_inputs, timeout)
 
-    winner = passing[0].name if passing else None
+    winner = None if any_tampered else (passing[0].name if passing else None)
 
     cleaned_worktrees: list[str] = []
     if cancel_on_first_pass and winner is not None:
@@ -587,9 +1117,23 @@ def run_race(
                 if _remove_worktree(repo_root, spec.worktree_path):
                     cleaned_worktrees.append(spec.worktree_path)
 
-    gates = _compute_promotion_gates(winner, promotion_gates)
+    gates = _compute_promotion_gates(winner, promotion_gates, oracle_command=oracle_command)
+    if any_tampered:
+        gates["oracle"] = False
     auto_promoted = (winner is not None) and all(gates.values())
     promoted_branch = spec_by_name[winner].branch if (auto_promoted and winner is not None) else None
+
+    executed_oracles = [res for res in results if res.oracle_rc is not None or res.oracle_timed_out]
+    if any_tampered:
+        oracle_isolated_summary = False
+        oracle_isolation_mode_summary = "tampered"
+    elif executed_oracles:
+        oracle_isolated_summary = all(res.oracle_isolated for res in executed_oracles)
+        modes = {res.oracle_isolation_mode for res in executed_oracles}
+        oracle_isolation_mode_summary = next(iter(modes)) if len(modes) == 1 else "mixed"
+    else:
+        oracle_isolated_summary = False
+        oracle_isolation_mode_summary = shared_oracle_mode if shared_oracle_snapshot else "none"
 
     if evidence_mode_override is not None:
         if evidence_mode_override not in VALID_EVIDENCE_MODES:
@@ -598,7 +1142,9 @@ def run_race(
             )
         evidence_mode = evidence_mode_override
     else:
-        if winner is not None:
+        if any_tampered:
+            evidence_mode = "failed"
+        elif winner is not None:
             evidence_mode = "live"
         elif any(res.candidate_timed_out or res.oracle_timed_out for res in results):
             evidence_mode = "incomplete"
@@ -615,11 +1161,14 @@ def run_race(
             "candidate_rc": res.candidate_rc,
             "oracle_rc": res.oracle_rc,
             "branch": spec_by_name[res.name].branch,
+            "oracle_isolated": res.oracle_isolated,
+            "oracle_isolation_mode": res.oracle_isolation_mode,
+            "oracle_tampered": res.oracle_tampered,
         }
         for res in results
     ]
 
-    return {
+    receipt: dict[str, object] = {
         "schema_version": "RaceVerdictV1",
         "race_id": resolved_race_id,
         "evidence_mode": evidence_mode,
@@ -629,6 +1178,11 @@ def run_race(
         "promotion_gates": gates,
         "promoted_branch": promoted_branch,
         "oracle_command": oracle_command,
+        "oracle_isolated": oracle_isolated_summary,
+        "oracle_isolation_mode": oracle_isolation_mode_summary,
+        "oracle_tampered": any_tampered,
+        "oracle_pre_sha256": merged_pre_sha256,
+        "oracle_post_sha256": merged_post_sha256,
         "cancelled_losers": cancelled_losers,
         "cleaned_worktrees": cleaned_worktrees,
         "tie_breaker": tie_breaker,
@@ -636,6 +1190,9 @@ def run_race(
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "candidates": [asdict(res) for res in results],
     }
+    if race_error is not None:
+        receipt["error"] = race_error
+    return receipt
 
 
 def run_manifest_race(
@@ -888,8 +1445,9 @@ def make_anonymized_patch_id(race_id: str, contestant: str, base_ref: str) -> st
 
 
 def _run_git(repo_dir: Path, args: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
+    cmd = ["git", "-c", "core.longpaths=true", *args] if os.name == "nt" else ["git", *args]
     return subprocess.run(
-        ["git", *args],
+        cmd,
         cwd=str(repo_dir),
         capture_output=True,
         text=True,
@@ -956,10 +1514,7 @@ def run_blind_acceptance(
     """Run the pinned independent acceptance command with ``PYTHONPATH=""``."""
     diff_stat, changed_files, _ = get_diff_summary(worktree_path, base_ref)
 
-    env = os.environ.copy()
-    env["PYTHONPATH"] = ""
-    if extra_env:
-        env.update(extra_env)
+    env = _build_scrubbed_env(extra_env={"PYTHONPATH": "", **(extra_env or {})})
 
     t0 = time.monotonic()
     timed_out = False
@@ -1020,11 +1575,14 @@ def _execute_contestant_command(
 
     contestant_state_dir.mkdir(parents=True, exist_ok=True)
     cost_file = contestant_state_dir / "cost.json"
-    env = os.environ.copy()
-    env["RACE_CONTESTANT"] = contestant
-    env["RACE_WORKTREE"] = str(worktree_path)
-    env["RACE_STATE_DIR"] = str(contestant_state_dir)
-    env["RACE_COST_FILE"] = str(cost_file)
+    env = _build_scrubbed_env(
+        extra_env={
+            "RACE_CONTESTANT": contestant,
+            "RACE_WORKTREE": str(worktree_path),
+            "RACE_STATE_DIR": str(contestant_state_dir),
+            "RACE_COST_FILE": str(cost_file),
+        }
+    )
 
     t0 = time.monotonic()
     try:
@@ -1331,18 +1889,41 @@ def live_main(argv: list[str] | None = None) -> int:
     parser = build_live_parser()
     args = parser.parse_args(argv)
 
-    repo_root = Path(args.repo_root).resolve()
-    spec = _load_spec(Path(args.spec).resolve())
-    state_dir = Path(args.state_dir).resolve()
+    try:
+        repo_root = Path(args.repo_root).resolve()
+        spec = _load_spec(Path(args.spec).resolve())
+        state_dir = Path(args.state_dir).resolve()
 
-    report = run_live_race(
-        repo_root=repo_root,
-        base_ref=args.base_ref,
-        spec=spec,
-        state_dir=state_dir,
-        resume=args.resume,
-        blind_eval=args.blind_eval,
-    )
+        report = run_live_race(
+            repo_root=repo_root,
+            base_ref=args.base_ref,
+            spec=spec,
+            state_dir=state_dir,
+            resume=args.resume,
+            blind_eval=args.blind_eval,
+        )
+    except (ValueError, OSError, json.JSONDecodeError, subprocess.CalledProcessError) as exc:
+        err_msg = str(exc)
+        if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+            stderr_detail = exc.stderr.strip()
+            if stderr_detail:
+                err_msg = f"{err_msg}: {stderr_detail}"
+        if args.format == "json":
+            print(
+                json.dumps(
+                    {
+                        "schema": "fractalpus.live_topology_race.v1",
+                        "race_id": None,
+                        "evidence_mode": "failed",
+                        "winner": None,
+                        "error": err_msg,
+                        "results": [],
+                    },
+                    indent=2,
+                )
+            )
+        print(f"error: {err_msg}", file=sys.stderr)
+        return 1
 
     if args.format == "json":
         print(json.dumps(report, indent=2))
@@ -1448,11 +2029,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
+    if receipt.get("error"):
+        print(receipt["error"], file=sys.stderr)
+
     if args.json_out:
         storage_io.atomic_write_json(Path(args.json_out), receipt, indent=2, sort_keys=True)
 
     print(json.dumps(receipt, indent=2))
-    if receipt.get("winner") is None or receipt.get("evidence_mode") in {"failed", "incomplete"}:
+    if (
+        receipt.get("winner") is None
+        or receipt.get("evidence_mode") in {"failed", "incomplete"}
+        or receipt.get("oracle_tampered")
+    ):
         return 1
     return 0
 

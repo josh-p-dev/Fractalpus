@@ -35,9 +35,11 @@ MANDATORY_ARMS = (
     "generalist_matched_budget",
     "wrong_role_control",
     "prompt_ablation_control",
+    "stale_specialization_control",
 )
-OPTIONAL_ARMS = ("stale_specialization_control",)
+OPTIONAL_ARMS: tuple[str, ...] = ()
 ALL_ARMS = MANDATORY_ARMS + OPTIONAL_ARMS
+APPROVING_VERDICTS = frozenset({"pass", "approve"})
 
 DEFAULT_BUDGET_PARITY_TOLERANCE = 0.05
 DEFAULT_WILSON_Z = 1.96
@@ -85,11 +87,87 @@ def canonical_sha256(obj: Any) -> str:
 # ---------------------------------------------------------------------------
 
 
+_SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
+_CALL_ID_RE = re.compile(r"[A-Za-z0-9._:/-]{8,}")
+_PLACEHOLDER_CALL_IDS = frozenset(
+    {
+        "fake",
+        "stub",
+        "mock",
+        "test",
+        "todo",
+        "none",
+        "null",
+        "n/a",
+        "na",
+        "placeholder",
+        "example",
+        "tbd",
+        "dummy",
+        "sample",
+        "synthetic",
+    }
+)
+_SYNTHETIC_MARKERS = (
+    "synthetic",
+    "self_test",
+    "self-test",
+    "offline_contract_only",
+    "offline_fixture",
+    "offline_synthetic",
+    "fixture",
+    "stub",
+    "mock",
+)
+_REQUIRED_TRIAL_KEYS = (
+    "task_id",
+    "arm",
+    "family",
+    "passed",
+    "input_tokens",
+    "output_tokens",
+)
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _canonical_family_fallback(stripped: str) -> str:
+    if stripped.startswith("gemini"):
+        return "gemini"
+    if stripped.startswith("gpt"):
+        return "gpt"
+    if stripped.startswith("claude") or stripped.startswith("anthropic"):
+        return "claude"
+    if stripped.startswith("llama"):
+        return "llama"
+    if stripped.startswith("mistral"):
+        return "mistral"
+    if stripped.startswith("qwen"):
+        return "qwen"
+    if stripped.startswith("deepseek"):
+        return "deepseek"
+    return re.split(r"[-_:/\s]", stripped, maxsplit=1)[0]
+
+
+def _canonical_model_family_helper(stripped: str) -> str:
+    try:
+        from fractalpus.quorum_policy import _canonical_model_family
+
+        return _canonical_model_family(stripped)
+    except ImportError:
+        return _canonical_family_fallback(stripped)
+
+
 def model_family(model: str) -> str:
-    """Extract normalized model family token (split on -, _, / and lowercase)."""
+    """Extract normalized canonical model family token."""
     if not isinstance(model, str) or not model.strip():
         raise ValueError(f"Invalid model name: {model!r}")
-    token = re.split(r"[-_/]", model.strip().lower(), maxsplit=1)[0]
+    stripped = model.strip().lower().rsplit("/", 1)[-1].strip()
+    if not stripped:
+        raise ValueError(f"Could not determine model family for: {model!r}")
+    token = _canonical_model_family_helper(stripped)
     if not token:
         raise ValueError(f"Could not determine model family for: {model!r}")
     return token
@@ -109,16 +187,44 @@ class TrialRecord:
     cost_usd: float = 0.0
 
     def __post_init__(self) -> None:
+        for field_name in ("task_id", "arm", "family"):
+            val = getattr(self, field_name)
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(
+                    f"{field_name} must be a non-empty string, got {val!r}"
+                )
+        if not isinstance(self.passed, bool):
+            raise ValueError(f"passed must be a bool, got {self.passed!r}")
+        if not _is_strict_int(self.input_tokens) or self.input_tokens < 0:
+            raise ValueError(
+                f"input_tokens must be a non-negative int, got {self.input_tokens!r}"
+            )
+        if not _is_strict_int(self.output_tokens) or self.output_tokens < 0:
+            raise ValueError(
+                f"output_tokens must be a non-negative int, got {self.output_tokens!r}"
+            )
+        expected_total = self.input_tokens + self.output_tokens
         if self.total_tokens is None:
-            self.total_tokens = self.input_tokens + self.output_tokens
-        if self.input_tokens < 0:
-            raise ValueError(f"input_tokens must be >= 0, got {self.input_tokens}")
-        if self.output_tokens < 0:
-            raise ValueError(f"output_tokens must be >= 0, got {self.output_tokens}")
-        if self.total_tokens < 0:
-            raise ValueError(f"total_tokens must be >= 0, got {self.total_tokens}")
-        if self.cost_usd < 0.0:
-            raise ValueError(f"cost_usd must be >= 0.0, got {self.cost_usd}")
+            self.total_tokens = expected_total
+        else:
+            if not _is_strict_int(self.total_tokens) or self.total_tokens < 0:
+                raise ValueError(
+                    f"total_tokens must be a non-negative int, got {self.total_tokens!r}"
+                )
+            if self.total_tokens != expected_total:
+                raise ValueError(
+                    f"total_tokens ({self.total_tokens}) must equal "
+                    f"input_tokens + output_tokens ({expected_total})"
+                )
+        if (
+            isinstance(self.cost_usd, bool)
+            or not isinstance(self.cost_usd, (int, float))
+            or not math.isfinite(self.cost_usd)
+            or self.cost_usd < 0.0
+        ):
+            raise ValueError(
+                f"cost_usd must be a finite float >= 0.0, got {self.cost_usd!r}"
+            )
 
 
 @dataclasses.dataclass
@@ -274,44 +380,96 @@ def _contains_key_recursive(value: Any, target_keys: frozenset[str]) -> bool:
 def verify_verifier_quorum(
     verifier_votes: Sequence[VerifierVote | dict[str, str]] | None,
     min_families: int = 2,
+    external: bool = False,
 ) -> dict[str, Any]:
-    """Ensure verifier votes come from at least min_families distinct model families."""
-    if not verifier_votes:
-        raise ValueError("quorum failed: verifier_votes is empty or missing")
+    """Ensure approving verifier votes come from at least min_families distinct families."""
+    if not _is_strict_int(min_families) or min_families < 1:
+        raise ValueError(f"min_families must be an int >= 1, got {min_families!r}")
+    if not isinstance(external, bool):
+        raise ValueError(f"external must be a bool, got {external!r}")
 
-    families: set[str] = set()
+    if not verifier_votes or isinstance(verifier_votes, (str, bytes)):
+        return {
+            "ok": False,
+            "reason": "quorum failed: verifier_votes is empty or missing",
+            "distinct_families": [],
+            "approving_families": [],
+            "vote_count": 0,
+            "approving_vote_count": 0,
+            "rejected_or_invalid_count": 0,
+            "external": external,
+        }
+
+    all_valid_families: set[str] = set()
+    approving_families: set[str] = set()
+    approving_vote_count = 0
+    rejected_or_invalid_count = 0
+
     for vote in verifier_votes:
         if isinstance(vote, VerifierVote):
-            model = vote.model
-        elif isinstance(vote, dict) and "model" in vote:
-            model = str(vote["model"])
+            raw_model = vote.model
+            raw_verdict = vote.verdict
+        elif isinstance(vote, dict):
+            raw_model = vote.get("model")
+            raw_verdict = vote.get("verdict")
         else:
-            raise ValueError(f"quorum failed: invalid verifier vote entry {vote!r}")
-        families.add(model_family(model))
+            rejected_or_invalid_count += 1
+            continue
 
-    if len(families) < min_families:
-        raise ValueError(
-            f"quorum failed: expected >= {min_families} distinct model families, "
-            f"got {len(families)} ({sorted(families)})"
-        )
+        try:
+            fam = model_family(raw_model)  # type: ignore[arg-type]
+        except ValueError:
+            rejected_or_invalid_count += 1
+            continue
+
+        all_valid_families.add(fam)
+        if (
+            isinstance(raw_verdict, str)
+            and raw_verdict.strip().lower() in APPROVING_VERDICTS
+        ):
+            approving_families.add(fam)
+            approving_vote_count += 1
+        else:
+            rejected_or_invalid_count += 1
+
+    if len(approving_families) < min_families:
+        return {
+            "ok": False,
+            "reason": (
+                f"quorum failed: expected >= {min_families} distinct approving model "
+                f"families, got {len(approving_families)} ({sorted(approving_families)})"
+            ),
+            "distinct_families": sorted(all_valid_families),
+            "approving_families": sorted(approving_families),
+            "vote_count": len(verifier_votes),
+            "approving_vote_count": approving_vote_count,
+            "rejected_or_invalid_count": rejected_or_invalid_count,
+            "external": external,
+        }
 
     return {
         "ok": True,
-        "distinct_families": sorted(families),
+        "reason": "ok",
+        "distinct_families": sorted(approving_families),
+        "approving_families": sorted(approving_families),
         "vote_count": len(verifier_votes),
-        "external": True,
+        "approving_vote_count": approving_vote_count,
+        "rejected_or_invalid_count": rejected_or_invalid_count,
+        "external": external,
     }
 
 
 # ---------------------------------------------------------------------------
-# Wilson LB & Non-Ceiling Auto-Retirement (NC-P3-01)
+# Wilson LB, Newcombe-Wilson Diff CI & Leaderboard Helpers (NC-P3-01)
 # ---------------------------------------------------------------------------
 
 
-def wilson_lower_bound(wins: int, total: int, z: float = DEFAULT_WILSON_Z) -> float:
-    """Compute the Wilson score interval lower bound for wins/total."""
+def wilson_score_interval(
+    wins: int, total: int, z: float = DEFAULT_WILSON_Z
+) -> tuple[float, float]:
+    """Compute the Wilson score confidence interval (lower, upper) for wins/total."""
     if total <= 0:
-        return 0.0
+        return (0.0, 0.0)
     if wins < 0 or wins > total:
         raise ValueError(f"Invalid wins={wins} for total={total}")
     phat = wins / total
@@ -319,7 +477,62 @@ def wilson_lower_bound(wins: int, total: int, z: float = DEFAULT_WILSON_Z) -> fl
     denom = 1.0 + z2 / total
     center = phat + z2 / (2.0 * total)
     margin = z * math.sqrt((phat * (1.0 - phat) + z2 / (4.0 * total)) / total)
-    return max(0.0, (center - margin) / denom)
+    return (max(0.0, (center - margin) / denom), min(1.0, (center + margin) / denom))
+
+
+def wilson_lower_bound(wins: int, total: int, z: float = DEFAULT_WILSON_Z) -> float:
+    """Compute the Wilson score interval lower bound for wins/total."""
+    return wilson_score_interval(wins, total, z=z)[0]
+
+
+def newcombe_wilson_diff_ci(
+    wins_a: int,
+    total_a: int,
+    wins_b: int,
+    total_b: int,
+    z: float = DEFAULT_WILSON_Z,
+) -> tuple[float, float]:
+    """Compute Newcombe-Wilson Method 10 CI for proportion difference p_a - p_b."""
+    if total_a <= 0 or total_b <= 0:
+        return (-1.0, 1.0)
+    l1, u1 = wilson_score_interval(wins_a, total_a, z=z)
+    l2, u2 = wilson_score_interval(wins_b, total_b, z=z)
+    p1 = wins_a / total_a
+    p2 = wins_b / total_b
+    diff = p1 - p2
+    lo = max(-1.0, diff - math.sqrt((p1 - l1) ** 2 + (u2 - p2) ** 2))
+    hi = min(1.0, diff + math.sqrt((u1 - p1) ** 2 + (p2 - l2) ** 2))
+    return (lo, hi)
+
+
+def filter_leaderboard_suites(
+    suites: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Filter out GRAVEYARDED suites from leaderboard candidates."""
+    filtered: list[dict[str, Any]] = []
+    for entry in suites:
+        if not isinstance(entry, dict):
+            raise ValueError(f"Leaderboard suite entry must be a dict, got {entry!r}")
+        if str(entry.get("suite_status", "")).strip().upper() == "GRAVEYARDED":
+            continue
+        filtered.append(entry)
+    return filtered
+
+
+def build_leaderboard(
+    suites: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Filter GRAVEYARDED suites and sort remaining suites descending."""
+    active = filter_leaderboard_suites(suites)
+    return sorted(
+        active,
+        key=lambda s: (
+            float(s.get("diff_ci_lower", float("-inf"))),
+            float(s.get("baseline_delta", float("-inf"))),
+            str(s.get("suite_id", "")),
+        ),
+        reverse=True,
+    )
 
 
 def compute_budget_parity_ratio(specialist_tokens: int, generalist_tokens: int) -> float:
@@ -402,21 +615,65 @@ def check_non_ceiling(
 # ---------------------------------------------------------------------------
 
 
+def _validate_sha256_hex(val: Any, label: str) -> None:
+    if not isinstance(val, str) or not _SHA256_HEX_RE.fullmatch(val):
+        raise ValueError(
+            f"{label} must be a 64-character lowercase hex SHA-256 string, got {val!r}"
+        )
+
+
+def _validate_call_id(val: Any) -> None:
+    if (
+        not isinstance(val, str)
+        or len(val) < 8
+        or any(ch.isspace() for ch in val)
+        or not _CALL_ID_RE.fullmatch(val)
+        or val.lower() in _PLACEHOLDER_CALL_IDS
+        or len(set(val)) < 3
+    ):
+        raise ValueError(
+            f"unprovenanced live_verified honesty_tag rejected: invalid call_id {val!r}"
+        )
+
+
+def _validate_verified_utc(val: Any) -> None:
+    if not isinstance(val, str) or val != val.strip() or not val:
+        raise ValueError(
+            f"unprovenanced live_verified honesty_tag rejected: invalid verified_utc {val!r}"
+        )
+    iso_text = val[:-1] + "+00:00" if val.endswith("Z") else val
+    try:
+        parsed = dt.datetime.fromisoformat(iso_text)
+    except ValueError as exc:
+        raise ValueError(
+            f"unprovenanced live_verified honesty_tag rejected: malformed verified_utc {val!r}"
+        ) from exc
+    if parsed.tzinfo is None or parsed.utcoffset() != dt.timedelta(0):
+        raise ValueError(
+            f"unprovenanced live_verified honesty_tag rejected: verified_utc must be UTC, got {val!r}"
+        )
+
+
 def _verify_honesty_provenance(
     honesty_tag: str, external_run_receipt: dict[str, Any] | None
 ) -> None:
     if honesty_tag != "live_verified":
+        if (
+            isinstance(external_run_receipt, dict)
+            and "receipt_sha256" in external_run_receipt
+            and external_run_receipt["receipt_sha256"] is not None
+        ):
+            _validate_sha256_hex(
+                external_run_receipt["receipt_sha256"], "receipt_sha256"
+            )
         return
     if not isinstance(external_run_receipt, dict):
         raise ValueError(
             "unprovenanced live_verified honesty_tag rejected: external_run_receipt is required"
         )
-    for field in ("receipt_sha256", "call_id", "verified_utc"):
-        val = external_run_receipt.get(field)
-        if not isinstance(val, str) or not val.strip():
-            raise ValueError(
-                f"unprovenanced live_verified honesty_tag rejected: missing or empty {field!r}"
-            )
+    _validate_sha256_hex(external_run_receipt.get("receipt_sha256"), "receipt_sha256")
+    _validate_call_id(external_run_receipt.get("call_id"))
+    _validate_verified_utc(external_run_receipt.get("verified_utc"))
 
 
 # ---------------------------------------------------------------------------
@@ -435,16 +692,21 @@ def evaluate_specialization_arena(
     current_release_version: str = "v3.0.0",
     prev_delta: float = 0.0,
     noise_floor: float = 0.0,
-    oracle_isolated: bool = True,
+    oracle_isolated: bool = False,
     budget_tolerance: float = DEFAULT_BUDGET_PARITY_TOLERANCE,
     min_trials: int = DEFAULT_MIN_TRIALS,
     require_all_mandatory_arms: bool = True,
     allow_budget_skew: bool = False,
     z: float = DEFAULT_WILSON_Z,
+    *,
+    verifier_votes_external: bool = False,
+    honesty_tier: str | None = None,
 ) -> dict[str, Any]:
     """Run full Pillar 3 specialization arena evaluation and emit receipt."""
     integrity = verify_pack_integrity(pack)
-    quorum = verify_verifier_quorum(verifier_votes)
+    quorum = verify_verifier_quorum(verifier_votes, external=verifier_votes_external)
+    if not quorum["ok"]:
+        raise ValueError(quorum["reason"])
     _verify_honesty_provenance(honesty_tag, external_run_receipt)
 
     # Verify sanitization strips witness/canary at every nesting depth
@@ -456,9 +718,27 @@ def evaluate_specialization_arena(
     if not trials:
         raise ValueError("trials must be non-empty")
 
+    valid_tasks: dict[str, str] = {
+        t["task_id"]: t["family"] for t in pack["tasks"]
+    }
+    seen_arm_tasks: set[tuple[str, str]] = set()
+
     arm_buckets: dict[str, list[TrialRecord]] = {}
     family_arm_buckets: dict[str, dict[str, list[TrialRecord]]] = {}
     for trial in trials:
+        if trial.task_id not in valid_tasks:
+            raise ValueError(f"Unknown task_id in trial: {trial.task_id!r}")
+        if trial.family != valid_tasks[trial.task_id]:
+            raise ValueError(
+                f"Trial family mismatch for task {trial.task_id!r}: "
+                f"expected {valid_tasks[trial.task_id]!r}, got {trial.family!r}"
+            )
+        arm_task_key = (trial.arm, trial.task_id)
+        if arm_task_key in seen_arm_tasks:
+            raise ValueError(
+                f"Duplicate trial record for (arm={trial.arm!r}, task_id={trial.task_id!r})"
+            )
+        seen_arm_tasks.add(arm_task_key)
         if (
             trial.input_tokens < 0
             or trial.output_tokens < 0
@@ -500,10 +780,11 @@ def evaluate_specialization_arena(
         }
 
     spec_stats = arm_stats.get(
-        "specialist", {"pass_rate": 0.0, "total_tokens": 0}
+        "specialist", {"pass_rate": 0.0, "total_tokens": 0, "wins": 0, "trials": 0}
     )
     gen_stats = arm_stats.get(
-        "generalist_matched_budget", {"pass_rate": 0.0, "total_tokens": 0}
+        "generalist_matched_budget",
+        {"pass_rate": 0.0, "total_tokens": 0, "wins": 0, "trials": 0},
     )
     specialist_total_tokens = int(spec_stats["total_tokens"])
     generalist_total_tokens = int(gen_stats["total_tokens"])
@@ -541,9 +822,17 @@ def evaluate_specialization_arena(
 
     specialist_pass_rate = float(spec_stats["pass_rate"])
     generalist_pass_rate = float(gen_stats["pass_rate"])
+    diff_ci_lower, diff_ci_upper = newcombe_wilson_diff_ci(
+        int(spec_stats["wins"]),
+        int(spec_stats["trials"]),
+        int(gen_stats["wins"]),
+        int(gen_stats["trials"]),
+        z=z,
+    )
     baseline_delta = round(specialist_pass_rate - generalist_pass_rate, 6)
     regression_count = 1 if baseline_delta < (prev_delta - noise_floor) else 0
     monotonic_ok = regression_count == 0
+    resolved_honesty_tier = honesty_tier if honesty_tier is not None else honesty_tag
 
     provenance_sha256 = (
         external_run_receipt["receipt_sha256"]
@@ -566,10 +855,16 @@ def evaluate_specialization_arena(
         "suite_status": suite_status,
         "non_ceiling_ok": non_ceiling_ok,
         "honesty_tag": honesty_tag,
+        "honesty_tier": resolved_honesty_tier,
         "generalist_arm": "generalist_matched_budget",
         "specialist_arm": "specialist",
         "generalist_pass_rate": round(generalist_pass_rate, 6),
         "specialist_pass_rate": round(specialist_pass_rate, 6),
+        "diff_ci_lower": round(diff_ci_lower, 6),
+        "diff_ci_upper": round(diff_ci_upper, 6),
+        "specialist_beats_generalist": bool(
+            diff_ci_lower > 0.0 and specialist_pass_rate > generalist_pass_rate
+        ),
         "generalist_total_tokens": generalist_total_tokens,
         "specialist_total_tokens": specialist_total_tokens,
         "budget_parity_ratio": round(budget_parity_ratio, 6),
@@ -652,16 +947,31 @@ def build_self_test_trials(pack: dict[str, Any]) -> list[TrialRecord]:
     }
     tasks = pack["tasks"]
     n_tasks = len(tasks)
+    family_order: list[str] = []
+    family_rank_counts: dict[str, int] = {}
+    indexed_tasks: list[tuple[int, int, dict[str, Any]]] = []
+    for task in tasks:
+        fam = task["family"]
+        if fam not in family_rank_counts:
+            family_order.append(fam)
+            family_rank_counts[fam] = 0
+        fam_idx = family_order.index(fam)
+        rank_in_fam = family_rank_counts[fam]
+        family_rank_counts[fam] += 1
+        indexed_tasks.append((rank_in_fam, fam_idx, task))
+
+    ordered_tasks = [t for _, _, t in sorted(indexed_tasks, key=lambda x: (x[0], x[1]))]
     trials: list[TrialRecord] = []
     for arm in ALL_ARMS:
         target_wins = int(round(win_ratios[arm] * n_tasks))
-        for idx, task in enumerate(tasks):
+        winning_ids = {t["task_id"] for t in ordered_tasks[:target_wins]}
+        for task in tasks:
             trials.append(
                 TrialRecord(
                     task_id=task["task_id"],
                     arm=arm,
                     family=task["family"],
-                    passed=idx < target_wins,
+                    passed=task["task_id"] in winning_ids,
                     input_tokens=600,
                     output_tokens=400,
                     total_tokens=1000,
@@ -669,6 +979,69 @@ def build_self_test_trials(pack: dict[str, Any]) -> list[TrialRecord]:
                 )
             )
     return trials
+
+
+def _is_synthetic_payload(obj: Any) -> bool:
+    if not isinstance(obj, dict):
+        return False
+    if obj.get("synthetic") is True:
+        return True
+    for key in ("honesty_tier", "honesty_tag", "source"):
+        val = obj.get(key)
+        if isinstance(val, str):
+            low = val.strip().lower()
+            if any(marker in low for marker in _SYNTHETIC_MARKERS):
+                return True
+    return False
+
+
+def _assert_not_synthetic(obj: Any, label: str) -> None:
+    if _is_synthetic_payload(obj):
+        raise ValueError(f"synthetic payload rejected for {label}")
+
+
+def _load_json_file(path: str | Path, label: str) -> Any:
+    file_path = Path(path)
+    if not file_path.is_file():
+        raise ValueError(f"{label} file not found: {file_path}")
+    try:
+        raw = file_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"Failed to read {label} file {file_path}: {exc}") from exc
+    if not raw.strip():
+        raise ValueError(f"{label} file is empty: {file_path}")
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Malformed JSON in {label} file {file_path}: {exc}") from exc
+
+
+def _parse_trial_dicts(raw_items: Any) -> list[TrialRecord]:
+    if not isinstance(raw_items, list) or not raw_items:
+        raise ValueError("trials payload must be a non-empty list")
+    records: list[TrialRecord] = []
+    for idx, item in enumerate(raw_items):
+        if not isinstance(item, dict):
+            raise ValueError(f"trial entry at index {idx} must be a dict")
+        _assert_not_synthetic(item, f"trials[{idx}]")
+        missing = [k for k in _REQUIRED_TRIAL_KEYS if k not in item]
+        if missing:
+            raise ValueError(
+                f"trial entry at index {idx} missing required keys: {missing}"
+            )
+        records.append(
+            TrialRecord(
+                task_id=item["task_id"],
+                arm=item["arm"],
+                family=item["family"],
+                passed=item["passed"],
+                input_tokens=item["input_tokens"],
+                output_tokens=item["output_tokens"],
+                total_tokens=item.get("total_tokens"),
+                cost_usd=item.get("cost_usd", 0.0),
+            )
+        )
+    return records
 
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -685,6 +1058,21 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         choices=("verify", "self-test", "evaluate"),
         default="verify",
         help="Execution mode (default: verify)",
+    )
+    parser.add_argument(
+        "--trials",
+        default=None,
+        help="Path to trials JSON file (required for --mode evaluate)",
+    )
+    parser.add_argument(
+        "--votes",
+        default=None,
+        help="Path to external verifier votes JSON file (required for --mode evaluate)",
+    )
+    parser.add_argument(
+        "--external-receipt",
+        default=None,
+        help="Optional path to external run receipt JSON file for --mode evaluate",
     )
     parser.add_argument(
         "--out",
@@ -733,7 +1121,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 pack=pack,
                 trials=trials,
                 verifier_votes=votes,
-                honesty_tag="unit_verified",
+                honesty_tag="offline_contract_only",
+                honesty_tier="offline_contract_only",
+                verifier_votes_external=False,
             )
             _write_output(receipt, args.out)
             return 0 if receipt["non_ceiling_ok"] and receipt["monotonic_ok"] else 1
@@ -744,22 +1134,81 @@ def main(argv: Sequence[str] | None = None) -> int:
             _write_output(summary, args.out)
             return 0
 
-        # mode == "evaluate"
+        # mode == "evaluate": strictly fail-closed on missing/synthetic inputs
+        if not args.trials:
+            raise ValueError("--mode evaluate requires --trials <path>")
+        if not args.votes:
+            raise ValueError("--mode evaluate requires --votes <path>")
+
         pack = load_holdout_pack(args.pack)
-        trials = build_self_test_trials(pack)
-        votes = [
-            VerifierVote(model="gemini-2.5-pro", verdict="pass"),
-            VerifierVote(model="gpt-5", verdict="pass"),
-        ]
+        raw_trials = _load_json_file(args.trials, "trials")
+        trials_meta: dict[str, Any] = {}
+        if isinstance(raw_trials, dict):
+            _assert_not_synthetic(raw_trials, "trials")
+            trials_meta = raw_trials
+            trial_items = raw_trials.get("trials")
+        else:
+            trial_items = raw_trials
+        trials = _parse_trial_dicts(trial_items)
+
+        raw_votes = _load_json_file(args.votes, "votes")
+        if isinstance(raw_votes, dict):
+            _assert_not_synthetic(raw_votes, "votes")
+            if "external" in raw_votes and raw_votes["external"] is not True:
+                raise ValueError(
+                    "votes payload must declare external: true for --mode evaluate"
+                )
+            vote_items = (
+                raw_votes.get("votes")
+                if "votes" in raw_votes
+                else raw_votes.get("verifier_votes")
+            )
+        else:
+            vote_items = raw_votes
+
+        if not isinstance(vote_items, list) or not vote_items:
+            raise ValueError("votes payload must be a non-empty list")
+        for idx, vote_item in enumerate(vote_items):
+            if not isinstance(vote_item, dict):
+                raise ValueError(f"vote entry at index {idx} must be a dict")
+            _assert_not_synthetic(vote_item, f"votes[{idx}]")
+
+        external_receipt: dict[str, Any] | None = trials_meta.get(
+            "external_run_receipt"
+        )
+        if args.external_receipt:
+            loaded_receipt = _load_json_file(
+                args.external_receipt, "external_receipt"
+            )
+            if not isinstance(loaded_receipt, dict):
+                raise ValueError("external_receipt payload must be a JSON object")
+            _assert_not_synthetic(loaded_receipt, "external_receipt")
+            external_receipt = loaded_receipt
+
+        honesty_tag = str(trials_meta.get("honesty_tag", "live_verified"))
         receipt = evaluate_specialization_arena(
-            suite_id=f"{pack['pack_id']}-evaluate",
+            suite_id=str(
+                trials_meta.get("suite_id", f"{pack['pack_id']}-evaluate")
+            ),
             pack=pack,
             trials=trials,
-            verifier_votes=votes,
-            honesty_tag="unit_verified",
+            verifier_votes=vote_items,
+            honesty_tag=honesty_tag,
+            external_run_receipt=external_receipt,
+            prev_delta=float(trials_meta.get("prev_delta", 0.0)),
+            noise_floor=float(trials_meta.get("noise_floor", 0.0)),
+            oracle_isolated=bool(trials_meta.get("oracle_isolated", False)),
+            verifier_votes_external=True,
         )
         _write_output(receipt, args.out)
-        return 0 if receipt["non_ceiling_ok"] and receipt["monotonic_ok"] else 1
+        ok = (
+            bool(receipt["non_ceiling_ok"])
+            and bool(receipt["monotonic_ok"])
+            and float(receipt["diff_ci_lower"]) > 0.0
+            and float(receipt["specialist_pass_rate"])
+            > float(receipt["generalist_pass_rate"])
+        )
+        return 0 if ok else 1
     except Exception as exc:
         print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
         return 1

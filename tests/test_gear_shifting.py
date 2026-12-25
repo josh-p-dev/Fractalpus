@@ -161,16 +161,25 @@ def test_cli_gear_set_and_show(tmp_path: Path, capsys: pytest.CaptureFixture[str
 def test_gear_safety_clamp_invariant_and_fallback_reason(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Every gear resolves every tier to a non-empty allowed model list under strict bans."""
     cfg = _base_cfg()
     cfg["banned_models"] = {
+        "mode": "replace",
+        "allow_overrides": [],
         "universal_substrings": [
             "carbon", "neon-xhigh", "flash_lite", "flash-lite", "claude",
             "anthropic", "opus", "sonnet", "haiku", "neon-high", "neon-medium",
             "neon-low", "helium-high",
         ],
         "child_only_substrings": ["gemini-helium-medium"],
+    }
+    cfg["gear_state"] = {
+        "default_gear": "cruise",
+        "active_gear": "cruise",
+        "min_gear": "cruise",
+        "max_gear": "overdrive",
     }
 
     for gear_name in gs.GEAR_ORDER:
@@ -195,6 +204,7 @@ def test_gear_safety_clamp_invariant_and_fallback_reason(
     cfg_path = tmp_path / ".ops" / "fractalpus.json"
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
     cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
     rc = fractalpus_cli.main(["gear", "show", "--config", str(cfg_path)])
     assert rc == 0
     stdout = capsys.readouterr().out
@@ -762,4 +772,37 @@ def test_adaptive_gear_controller_ttl_override_and_persistence(tmp_path: Path) -
     assert state["scope"] == "org"
     assert state["current_gear"] == "cruise"
     assert state["override_gear"] == "overdrive"
+
+
+@pytest.mark.parametrize("bad_val", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_float_guards(bad_val: float) -> None:
+    # usl_n_peak must return safe clamped lo on non-finite alpha/beta.
+    assert gs.usl_n_peak(bad_val, 0.1, min_n=2, max_n=10) == 2
+    assert gs.usl_n_peak(0.1, bad_val, min_n=2, max_n=10) == 2
+    assert gs.usl_n_peak(bad_val, bad_val, min_n=2, max_n=10) == 2
+
+    # CoDelQueueDetector.update must not trigger dropping or poison first_above_time_s.
+    det = gs.CoDelQueueDetector(target_s=1.0, interval_s=2.0)
+    assert det.update(bad_val, 10.0) is False
+    assert det.first_above_time_s is None
+    assert det.dropping is False
+    assert det.update(1.5, bad_val) is False
+    assert det.first_above_time_s is None
+    assert det.dropping is False
+
+    # aimd_concurrency_step must hold clamped current_n and never scale up on non-finite inputs.
+    assert (
+        gs.aimd_concurrency_step(5, bad_val, n_peak=10, min_n=1, max_n=10, target_s=1.0)
+        == 5
+    )
+    assert (
+        gs.aimd_concurrency_step(5, 0.1, n_peak=10, min_n=1, max_n=10, target_s=bad_val)
+        == 5
+    )
+    assert (
+        gs.aimd_concurrency_step(
+            5, bad_val, n_peak=10, codel_drop=True, min_n=1, max_n=10, target_s=1.0
+        )
+        == 2
+    )
 

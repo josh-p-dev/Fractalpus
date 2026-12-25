@@ -368,7 +368,13 @@ def find_banned_substring(
     model_l = str(model or "").strip().lower()
     if not model_l:
         return None
-    if cfg is not None:
+    bm_raw = (cfg or {}).get("banned_models")
+    has_tier_override = (
+        tier is not None
+        and isinstance(bm_raw, dict)
+        and isinstance(bm_raw.get("allow_overrides"), dict)
+    )
+    if cfg is not None and not has_tier_override:
         try:
             import config_loader
         except ImportError:
@@ -798,11 +804,16 @@ def usl_n_peak(alpha: float, beta: float, min_n: int = 1, max_n: int = 10) -> in
         raise ValueError(f"invalid concurrency bounds: min_n={lo} > max_n={hi}")
     beta_f = float(beta)
     alpha_f = float(alpha)
+    if not (math.isfinite(alpha_f) and math.isfinite(beta_f)):
+        return lo
     if beta_f <= 0.0:
         return hi
     if alpha_f >= 1.0:
         return lo
-    raw = math.floor(math.sqrt(max(0.0, (1.0 - alpha_f) / beta_f)))
+    ratio = (1.0 - alpha_f) / beta_f
+    if not math.isfinite(ratio):
+        return lo
+    raw = math.floor(math.sqrt(max(0.0, ratio)))
     return max(lo, min(hi, int(raw)))
 
 
@@ -826,10 +837,13 @@ class CoDelQueueDetector:
 
     def update(self, sojourn_time_s: float, now_s: float) -> bool:
         """Update detector with observed sojourn time and return whether to drop."""
-        if float(sojourn_time_s) < self.target_s:
+        sojourn_f = float(sojourn_time_s)
+        now_f = float(now_s)
+        if not (math.isfinite(sojourn_f) and math.isfinite(now_f)):
+            return False
+        if sojourn_f < self.target_s:
             self.reset()
             return False
-        now_f = float(now_s)
         if self.first_above_time_s is None:
             self.first_above_time_s = now_f
             return False
@@ -857,7 +871,10 @@ def aimd_concurrency_step(
     if codel_drop:
         return max(lo, min(ceil_n, math.floor(0.5 * cur)))
     sojourn = float(sojourn_time_s)
-    if sojourn >= 0.8 * float(target_s):
+    target_f = float(target_s)
+    if not (math.isfinite(sojourn) and math.isfinite(target_f)):
+        return max(lo, min(ceil_n, cur))
+    if sojourn >= 0.8 * target_f:
         return max(lo, min(ceil_n, cur))
     return min(ceil_n, max(lo, cur) + 1)
 

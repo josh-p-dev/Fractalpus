@@ -447,3 +447,59 @@ def test_check_holdout_contamination_catches_nested_leaks() -> None:
     }
     matches = check_holdout_contamination(payload, holdout_tasks)
     assert matches == ["HO-999", "canary_abc123", "witness_xyz789"]
+
+
+def test_verify_receipt_rejects_unexecuted_or_zero_tasks_without_hmac_key(monkeypatch) -> None:
+    """DEF-RG-04: forged allowed=True unexecuted receipts fail closed even when HMAC key is unset."""
+    monkeypatch.delenv("FRACTALPUS_HOLDOUT_HMAC_KEY", raising=False)
+    unexecuted = evaluate_holdout_gate(
+        baseline_score=0.50,
+        candidate_score=0.90,
+        astra_passed=True,
+        holdout_pack_path=HOLDOUT_PACK,
+        evaluated_utc="2026-12-22T00:00:00Z",
+        require_execution=False,
+    )
+    assert unexecuted.allowed is True
+    assert unexecuted.execution_mode == "unexecuted"
+    assert unexecuted.executed_tasks_count == 0
+    with pytest.raises(ValueError, match="holdout_receipt_unexecuted"):
+        verify_holdout_receipt(unexecuted, require_binding=False)
+
+    zero_tasks = HoldoutGateReceipt(
+        action="allow",
+        allowed=True,
+        baseline_score=0.50,
+        candidate_score=0.90,
+        regression_delta=0.40,
+        holdout_regressed=False,
+        astra_status="pass",
+        holdout_sha256=compute_holdout_sha256(HOLDOUT_PACK),
+        holdout_pack_path=HOLDOUT_PACK.as_posix(),
+        reasons=(),
+        evaluated_utc="2026-12-22T00:00:00Z",
+        execution_mode="evaluated",
+        executed_tasks_count=0,
+    )
+    with pytest.raises(ValueError, match="holdout_receipt_unexecuted"):
+        verify_holdout_receipt(zero_tasks, require_binding=False)
+
+
+def test_load_and_evaluate_reject_empty_and_duplicate_holdout_packs(tmp_path: Path) -> None:
+    """DEF-RG-05: empty [] and duplicate task ID holdout packs raise ValueError."""
+    empty_pack = tmp_path / "empty_pack.json"
+    empty_pack.write_text("[]", encoding="utf-8")
+    with pytest.raises(ValueError, match="must not be empty"):
+        load_holdout_pack_readonly(empty_pack)
+    with pytest.raises(ValueError, match="must not be empty"):
+        evaluate_holdout_gate(0.5, 0.9, astra_passed=True, holdout_pack_path=empty_pack)
+
+    dup_pack = tmp_path / "dup_pack.json"
+    dup_pack.write_text(
+        json.dumps([{"id": "HO-1", "title": "First"}, {"id": "HO-1", "title": "Dup"}]),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Duplicate holdout task id"):
+        load_holdout_pack_readonly(dup_pack)
+    with pytest.raises(ValueError, match="Duplicate holdout task id"):
+        evaluate_holdout_gate(0.5, 0.9, astra_passed=True, holdout_pack_path=dup_pack)

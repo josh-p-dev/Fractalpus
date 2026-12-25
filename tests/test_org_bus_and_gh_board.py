@@ -23,6 +23,14 @@ import org_bus  # noqa: E402
 import pcp_engine  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _isolate_user_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(
+        "FRACTALPUS_USER_CONFIG",
+        str(tmp_path / "nonexistent_user_config.json"),
+    )
+
+
 def _write_repo_config(repo: Path, data: dict[str, Any], filename: str = "fractalpus.json") -> Path:
     ops = repo / ".ops"
     ops.mkdir(parents=True, exist_ok=True)
@@ -1294,6 +1302,9 @@ def test_org_bus_l3_routing_and_hard_l4_reject(
     _write_repo_config(repo, {"antigravity_project_id": "proj-l3"})
 
     # Default L3 model routing (v2.14.0 canonical default)
+    import importlib
+
+    importlib.reload(org_bus)
     assert org_bus.DEFAULT_MODELS_BY_LEVEL["l3"] == "gemini-helium-medium"
     for raw in ("L3", "l3", "3", "level3", "level-3", "level_3"):
         assert org_bus.normalize_bus_level(raw) == "l3"

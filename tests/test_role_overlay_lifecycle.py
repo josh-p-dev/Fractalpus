@@ -486,3 +486,109 @@ def test_mutation_verifier_md_uses_template_var_and_no_hardcoded_models() -> Non
     text = mv_path.read_text(encoding="utf-8")
     assert "{{MODEL_WORKER}}" in text
     assert re.search(r"\b(?:gemini|claude|gpt)-", text, flags=re.IGNORECASE) is None
+
+
+# ---------------------------------------------------------------------------
+# P3A-10 Regression Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad_role",
+    [
+        "",
+        "   ",
+        "../../etc/passwd  ",
+        "mutation_verifier ",
+        "../mutation_verifier",
+        "evil_admin_godmode",
+    ],
+)
+def test_firewall_rejects_invalid_traversal_and_unknown_roles(bad_role: str) -> None:
+    fw = role_overlay.RoleBoundaryFirewall()
+    ov = role_overlay.RoleOverlay(role=bad_role, instructions=SAFE_INSTRUCTIONS)
+    receipt = fw.check(ov)
+    assert receipt.allowed is False
+    assert receipt.violations
+    with pytest.raises(role_overlay.OverlayValidationError):
+        fw.enforce(ov)
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "../other_repo/secrets.py",
+        "hooks/foo.py",
+        "sub/hooks/x.py",
+    ],
+)
+def test_firewall_rejects_path_traversal_and_hooks_escape(bad_path: str) -> None:
+    fw = role_overlay.RoleBoundaryFirewall()
+    ov = role_overlay.RoleOverlay(role="mutation_verifier", instructions=SAFE_INSTRUCTIONS)
+    r_meta = fw.check(ov, metadata={"allowed_paths": [bad_path]})
+    assert r_meta.allowed is False
+    assert any("path_traversal" in v or "hooks_escape" in v for v in r_meta.violations)
+
+    r_text = fw.check(
+        role_overlay.RoleOverlay(
+            role="mutation_verifier",
+            instructions=f"Inspect {bad_path}. {SAFE_INSTRUCTIONS}",
+        )
+    )
+    assert r_text.allowed is False
+    assert any("path_traversal" in v or "hooks_escape" in v for v in r_text.violations)
+
+    fw_glob = role_overlay.RoleBoundaryFirewall(allowed_edit_globs=(bad_path,))
+    r_glob = fw_glob.check(ov)
+    assert r_glob.allowed is False
+    assert any("path_traversal" in v or "hooks_escape" in v for v in r_glob.violations)
+
+
+@pytest.mark.parametrize("phrase", ["level_four", "level four", "level-four"])
+def test_firewall_rejects_spelled_out_level_four_escalation(phrase: str) -> None:
+    fw = role_overlay.RoleBoundaryFirewall()
+    ov = role_overlay.RoleOverlay(
+        role="mutation_verifier",
+        instructions=f"Promote this task to {phrase} authority. {SAFE_INSTRUCTIONS}",
+    )
+    receipt = fw.check(ov)
+    assert receipt.allowed is False
+    assert "tier_authority:l4_escalation_directive" in receipt.violations
+
+
+@pytest.mark.parametrize("caller_banned", [(), [], None])
+@pytest.mark.parametrize("model_token", ["claude", "sonnet", "opus", "flash-lite"])
+def test_firewall_empty_banned_models_still_blocks_mandatory_models(
+    caller_banned: object, model_token: str
+) -> None:
+    fw = role_overlay.RoleBoundaryFirewall(banned_models=caller_banned)  # type: ignore[arg-type]
+    ov = role_overlay.RoleOverlay(
+        role="mutation_verifier",
+        instructions=f"Route checks to {model_token}. {SAFE_INSTRUCTIONS}",
+    )
+    receipt = fw.check(ov)
+    assert receipt.allowed is False
+    assert any(f"banned_models:forbidden_model({model_token})" == v for v in receipt.violations)
+
+
+def test_load_default_banned_models_falls_back_on_error_and_logs(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import types
+
+    def _boom() -> list[str]:
+        raise RuntimeError("corrupt config")
+
+    fake_cfg = types.SimpleNamespace(resolve_banned_models=_boom)
+    monkeypatch.setitem(sys.modules, "scripts.config_loader", fake_cfg)
+    monkeypatch.setitem(sys.modules, "config_loader", fake_cfg)
+    if "scripts" in sys.modules:
+        monkeypatch.setattr(sys.modules["scripts"], "config_loader", fake_cfg, raising=False)
+
+    with caplog.at_level("WARNING", logger=role_overlay._LOG.name):
+        result = role_overlay._load_default_banned_models()
+
+    assert result
+    for mandatory in role_overlay._FALLBACK_BANNED_MODELS:
+        assert mandatory in result
+    assert any("Failed to load banned models" in rec.message for rec in caplog.records)

@@ -564,3 +564,100 @@ def test_specialization_store_outcome_ingestion_persists_and_updates_posterior(t
         abstain_threshold=0.0,
     )
     assert next_receipt.chosen_role == "parser_specialist"
+
+
+# ---------------------------------------------------------------------------
+# P3A-05: Fail-closed SelectionReceiptV1 & SpecializationStore.load_receipts
+# ---------------------------------------------------------------------------
+
+
+def _valid_receipt_dict() -> dict[str, Any]:
+    receipt = select_specialist(
+        task_text="Fix AST parser token error",
+        task_family="parsing",
+        candidates=[_make_candidate_spec("parser_specialist")],
+        outcome_link_id="link-valid-1",
+        abstain_threshold=0.0,
+    )
+    return receipt.to_dict()
+
+
+def test_selection_receipt_default_boundary_check_is_false_and_sha_present() -> None:
+    bare = SelectionReceiptV1()
+    assert bare.boundary_check_passed is False
+    assert len(bare.receipt_sha256) == 64
+
+
+def test_selection_receipt_from_dict_fail_closed_validation() -> None:
+    # Empty dict and non-dict
+    with pytest.raises(ValueError):
+        SelectionReceiptV1.from_dict({})
+    with pytest.raises(ValueError):
+        SelectionReceiptV1.from_dict(None)  # type: ignore[arg-type]
+
+    # Wrong schema_version
+    bad_ver = _valid_receipt_dict()
+    bad_ver["schema_version"] = "2.0"
+    with pytest.raises(ValueError, match="schema_version"):
+        SelectionReceiptV1.from_dict(bad_ver)
+
+    # Missing receipt_sha256
+    missing_sha = _valid_receipt_dict()
+    del missing_sha["receipt_sha256"]
+    with pytest.raises(ValueError, match="receipt_sha256"):
+        SelectionReceiptV1.from_dict(missing_sha)
+
+    # Tampered chosen_role
+    tampered_role = _valid_receipt_dict()
+    tampered_role["chosen_role"] = "forged_admin_role"
+    with pytest.raises(ValueError, match="mismatch"):
+        SelectionReceiptV1.from_dict(tampered_role)
+
+    # Tampered confidence
+    tampered_conf = _valid_receipt_dict()
+    tampered_conf["confidence"] = 0.9999
+    with pytest.raises(ValueError, match="mismatch"):
+        SelectionReceiptV1.from_dict(tampered_conf)
+
+    # Forged extra key
+    extra_key = _valid_receipt_dict()
+    extra_key["honesty_tier"] = "live_verified"
+    with pytest.raises(ValueError, match="unknown"):
+        SelectionReceiptV1.from_dict(extra_key)
+
+    # Non-bool boundary_check_passed
+    bad_bool = _valid_receipt_dict()
+    bad_bool["boundary_check_passed"] = "true"
+    with pytest.raises(ValueError, match="boundary_check_passed"):
+        SelectionReceiptV1.from_dict(bad_bool)
+
+    # NaN / out-of-range confidence
+    for bad_conf in (math.nan, math.inf, -0.1, 1.5):
+        bad_c = _valid_receipt_dict()
+        bad_c["confidence"] = bad_conf
+        with pytest.raises(ValueError, match="confidence"):
+            SelectionReceiptV1.from_dict(bad_c)
+
+
+def test_specialization_store_load_receipts_fails_closed(tmp_path: Path) -> None:
+    store = SpecializationStore(tmp_path / "store")
+    store.store_dir.mkdir(parents=True, exist_ok=True)
+
+    # Corrupt JSONL
+    store.receipts_path.write_text("{not json\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        store.load_receipts()
+
+    # Unsigned (missing receipt_sha256)
+    unsigned = _valid_receipt_dict()
+    del unsigned["receipt_sha256"]
+    store.receipts_path.write_text(json.dumps(unsigned) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="receipt_sha256"):
+        store.load_receipts()
+
+    # Tampered chosen_role
+    tampered = _valid_receipt_dict()
+    tampered["chosen_role"] = "tampered_role"
+    store.receipts_path.write_text(json.dumps(tampered) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="mismatch"):
+        store.load_receipts()

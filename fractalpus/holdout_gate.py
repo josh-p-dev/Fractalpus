@@ -49,6 +49,16 @@ def load_holdout_pack_readonly(
     data = json.loads(raw_bytes.decode("utf-8"))
     if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
         raise ValueError(f"Holdout pack must be a JSON list of task objects: {path}")
+    if len(data) == 0:
+        raise ValueError(f"Holdout pack must not be empty: {path}")
+    seen_ids: set[str] = set()
+    for item in data:
+        task_id = item.get("id")
+        if isinstance(task_id, str) and task_id.strip():
+            norm_id = task_id.strip()
+            if norm_id in seen_ids:
+                raise ValueError(f"Duplicate holdout task id {norm_id!r} in pack: {path}")
+            seen_ids.add(norm_id)
     return data, sha256_hex
 
 
@@ -248,6 +258,16 @@ def evaluate_holdout_gate(
 
     path = Path(holdout_pack_path)
     tasks, actual_sha256 = load_holdout_pack_readonly(path)
+    if len(tasks) == 0:
+        raise ValueError(f"Holdout pack must not be empty: {path}")
+    seen_ids: set[str] = set()
+    for task in tasks:
+        task_id = task.get("id")
+        if isinstance(task_id, str) and task_id.strip():
+            norm_id = task_id.strip()
+            if norm_id in seen_ids:
+                raise ValueError(f"Duplicate holdout task id {norm_id!r} in pack: {path}")
+            seen_ids.add(norm_id)
 
     reasons: list[str] = []
     if expected_holdout_sha256 is not None and actual_sha256 != expected_holdout_sha256:
@@ -360,6 +380,9 @@ def verify_holdout_receipt(
 
     if not hmac.compare_digest(parsed.receipt_sha256, parsed.compute_receipt_sha256()):
         raise ValueError("holdout_receipt_tampered")
+
+    if parsed.execution_mode != "evaluated" or parsed.executed_tasks_count <= 0:
+        raise ValueError("holdout_receipt_unexecuted")
 
     resolved_key = secret_key if secret_key is not None else os.environ.get("FRACTALPUS_HOLDOUT_HMAC_KEY")
     if resolved_key:

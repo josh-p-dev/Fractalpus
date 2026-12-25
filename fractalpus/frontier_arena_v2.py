@@ -8,9 +8,12 @@ Pure Python stdlib implementation integrating:
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
+import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -24,7 +27,12 @@ from fractalpus.pivot_controller import (
     PivotSeverity,
     PivotState,
 )
-from fractalpus.quorum_policy import BallotOutcome, QuorumBallot, Vote
+from fractalpus.quorum_policy import (
+    BallotOutcome,
+    QuorumBallot,
+    Vote,
+    _canonical_model_family,
+)
 
 __all__ = [
     "DEFAULT_MIN_DISCRIMINATION",
@@ -49,6 +57,10 @@ DEFAULT_SATURATION_THRESHOLD: float = 0.90
 DEFAULT_POINT_SATURATION: float = 0.95
 DEFAULT_MIN_DISCRIMINATION: float = 0.25
 
+_SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
+_FORBIDDEN_PROMPT_KEYS = frozenset({"witness_solution", "contamination_canary"})
+_INERT_AST_KEY_PREFIXES = ("_noop", "_pad", "_comment", "_meta")
+
 
 class SuiteStatus(str, Enum):
     """Lifecycle status of an evaluation suite."""
@@ -67,13 +79,48 @@ def _canonical_sha256(payload: Any) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def _sanitize_prompt_obj(obj: Any) -> Any:
+    """Recursively deep-copy JSON-like objects and strip forbidden keys."""
+    if isinstance(obj, dict):
+        return {
+            copy.deepcopy(k): _sanitize_prompt_obj(v)
+            for k, v in obj.items()
+            if not (isinstance(k, str) and k.lower() in _FORBIDDEN_PROMPT_KEYS)
+        }
+    if isinstance(obj, list):
+        return [_sanitize_prompt_obj(item) for item in obj]
+    if isinstance(obj, tuple):
+        return tuple(_sanitize_prompt_obj(item) for item in obj)
+    return copy.deepcopy(obj)
+
+
+def _strip_inert_ast_keys(obj: Any) -> Any:
+    """Recursively strip inert padding keys before canonical AST hashing."""
+    if isinstance(obj, dict):
+        return {
+            k: _strip_inert_ast_keys(v)
+            for k, v in obj.items()
+            if not (isinstance(k, str) and k.lower().startswith(_INERT_AST_KEY_PREFIXES))
+        }
+    if isinstance(obj, list):
+        return [_strip_inert_ast_keys(item) for item in obj]
+    if isinstance(obj, tuple):
+        return tuple(_strip_inert_ast_keys(item) for item in obj)
+    return obj
+
+
+def _validate_min_trials(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"min_trials must be a strict int >= 1, got {value!r}")
+    return value
+
+
 def _normalize_model_family(model_family: str) -> str:
-    """Normalize model family name to its canonical prefix (e.g. 'gemini-2.5-pro' -> 'gemini')."""
+    """Normalize model family name to its canonical prefix (e.g. 'google/gemini-2.5-pro' -> 'gemini')."""
     normalized = (model_family or "").strip().lower()
-    for sep in ("-", "_", "/", ":"):
-        if sep in normalized:
-            normalized = normalized.split(sep, 1)[0]
-    return normalized
+    if "/" in normalized:
+        normalized = normalized.rsplit("/", 1)[-1].strip()
+    return _canonical_model_family(normalized)
 
 
 def check_budget_parity(
@@ -128,16 +175,25 @@ class ArenaTask:
     witness_solution: Any
     metadata: dict[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.difficulty, bool)
+            or not isinstance(self.difficulty, (int, float))
+            or not math.isfinite(self.difficulty)
+        ):
+            raise ValueError(
+                f"difficulty must be a finite numeric value, got {self.difficulty!r}"
+            )
+
     def to_prompt_dict(self) -> dict[str, Any]:
-        meta = {k: v for k, v in self.metadata.items() if k != "contamination_canary"}
         return {
             "task_id": self.task_id,
             "suite_id": self.suite_id,
             "domain": self.domain,
             "difficulty": self.difficulty,
             "canary_hash": self.canary_hash,
-            "prompt_or_ast": self.prompt_or_ast,
-            "metadata": meta,
+            "prompt_or_ast": _sanitize_prompt_obj(self.prompt_or_ast),
+            "metadata": _sanitize_prompt_obj(self.metadata),
         }
 
     def to_dict(self, *, include_witness: bool = False) -> dict[str, Any]:
@@ -149,9 +205,9 @@ class ArenaTask:
             "domain": self.domain,
             "difficulty": self.difficulty,
             "canary_hash": self.canary_hash,
-            "prompt_or_ast": self.prompt_or_ast,
-            "witness_solution": self.witness_solution,
-            "metadata": dict(self.metadata),
+            "prompt_or_ast": copy.deepcopy(self.prompt_or_ast),
+            "witness_solution": copy.deepcopy(self.witness_solution),
+            "metadata": copy.deepcopy(self.metadata),
         }
 
 
@@ -173,6 +229,10 @@ class TrialOutcome:
     compute_cost: float = 0.0
 
     def __post_init__(self) -> None:
+        if not isinstance(self.arm_id, str) or not self.arm_id.strip():
+            raise ValueError(f"arm_id must be a non-empty string, got {self.arm_id!r}")
+        if not isinstance(self.passed, bool):
+            raise ValueError(f"passed must be a strict bool, got {self.passed!r}")
         for name in ("cost_usd", "latency_ms", "compute_cost"):
             val = getattr(self, name)
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val < 0.0:
@@ -183,6 +243,11 @@ class TrialOutcome:
                 raise ValueError(f"{name} must be a non-negative int, got {val!r}")
         if self.total_tokens == 0 and (self.input_tokens > 0 or self.output_tokens > 0):
             object.__setattr__(self, "total_tokens", self.input_tokens + self.output_tokens)
+        elif self.total_tokens > 0 and self.total_tokens != self.input_tokens + self.output_tokens:
+            raise ValueError(
+                f"total_tokens ({self.total_tokens}) must equal input_tokens + output_tokens "
+                f"({self.input_tokens + self.output_tokens})"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -318,14 +383,22 @@ class FrontierLeaderboard:
                 f"honesty_tag must be 'unit_verified' or 'live_verified', got {self.honesty_tag!r}"
             )
         if self.honesty_tag == "live_verified":
+            receipt = self.run_receipt
+            receipt_sha = receipt.get("receipt_sha256") if isinstance(receipt, Mapping) else None
+            provenance = receipt.get("provenance") if isinstance(receipt, Mapping) else None
             if (
-                not isinstance(self.run_receipt, dict)
-                or not bool(self.run_receipt.get("receipt_sha256"))
-                or not bool(self.run_receipt.get("provenance"))
+                not isinstance(receipt, Mapping)
+                or not isinstance(receipt_sha, str)
+                or not _SHA256_HEX_RE.fullmatch(receipt_sha)
+                or not isinstance(provenance, str)
+                or not provenance.strip()
             ):
                 raise ValueError(
-                    "honesty_tag='live_verified' requires immutable run_receipt with receipt_sha256 and provenance"
+                    "honesty_tag='live_verified' requires immutable run_receipt with "
+                    "valid 64-hex receipt_sha256 and non-empty provenance"
                 )
+        if isinstance(self.run_receipt, Mapping):
+            object.__setattr__(self, "run_receipt", copy.deepcopy(dict(self.run_receipt)))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -336,7 +409,7 @@ class FrontierLeaderboard:
             "irt_summary": self.irt_summary.to_dict(),
             "generated_utc": self.generated_utc,
             "provenance_sha256": self.provenance_sha256,
-            "run_receipt": dict(self.run_receipt) if self.run_receipt is not None else None,
+            "run_receipt": copy.deepcopy(self.run_receipt) if self.run_receipt is not None else None,
         }
 
     def to_markdown(self) -> str:
@@ -377,7 +450,7 @@ class FrontierArenaV2:
         self.seed = seed
         self.saturation_threshold = saturation_threshold
         self.point_saturation = point_saturation
-        self.min_trials = min_trials
+        self.min_trials = _validate_min_trials(min_trials)
         self.min_discrimination = min_discrimination
         self.zpd_band = zpd_band
         self.pivot_controller = pivot_controller
@@ -416,13 +489,18 @@ class FrontierArenaV2:
                 raise ValueError(
                     f"Duplicate canary_hash {task.canary_hash!r} detected in suite {suite_id!r}"
                 )
-            canonical_sha = _canonical_sha256(task.prompt_or_ast)
-            declared_sha = task.metadata.get("program_sha256")
-            if declared_sha is not None and str(declared_sha) != "" and str(declared_sha) != canonical_sha:
-                raise ValueError(
-                    f"Spoofed program_sha256 mismatch for task {task.task_id!r}: "
-                    f"declared {str(declared_sha)!r} != canonical {canonical_sha!r}"
-                )
+            canonical_sha = _canonical_sha256(_strip_inert_ast_keys(task.prompt_or_ast))
+            for meta_key, meta_val in task.metadata.items():
+                if isinstance(meta_key, str) and meta_key.lower() == "program_sha256":
+                    if (
+                        not isinstance(meta_val, str)
+                        or not meta_val.strip()
+                        or meta_val != canonical_sha
+                    ):
+                        raise ValueError(
+                            f"Spoofed program_sha256 mismatch for task {task.task_id!r}: "
+                            f"key {meta_key!r} declared {meta_val!r} != canonical {canonical_sha!r}"
+                        )
             if canonical_sha in self._known_program_hashes or canonical_sha in local_program_hashes:
                 raise ValueError(
                     f"Duplicate program_hash {canonical_sha!r} detected in suite {suite_id!r}"
@@ -527,6 +605,7 @@ class FrontierArenaV2:
 
     def check_saturation(self, suite_id: str) -> RetirementReceipt | None:
         """Check if suite_id has hit ceiling or lost discrimination; retire if so."""
+        _validate_min_trials(self.min_trials)
         if suite_id not in self._suites:
             raise ValueError(f"Unknown suite_id {suite_id!r}")
         state = self._suites[suite_id]
@@ -641,21 +720,9 @@ class FrontierArenaV2:
             "non_ceiling_ok": len(active) > 0,
         }
 
-    def replenish_suite(
-        self,
-        retired_suite_id: str,
-        *,
-        verifier_votes: Sequence[Vote] | None = None,
-    ) -> SuiteState:
-        """Replenish a GRAVEYARDED suite with ZPD-calibrated, witness-verified tasks."""
-        if retired_suite_id not in self._suites:
-            raise ValueError(f"Unknown suite_id {retired_suite_id!r}")
-        retired = self._suites[retired_suite_id]
-        if retired.status != SuiteStatus.GRAVEYARDED:
-            raise ValueError(
-                f"Suite {retired_suite_id!r} must be GRAVEYARDED before replenishment, got {retired.status.value}"
-            )
-
+    @staticmethod
+    def _validate_replenishment_votes(verifier_votes: Sequence[Vote] | None) -> None:
+        """Validate diverse-model approval quorum before mutating arena state."""
         if not verifier_votes:
             raise ValueError(
                 "Replenishment quorum failed: verifier_votes is required"
@@ -678,6 +745,71 @@ class FrontierArenaV2:
                 f"Replenishment quorum failed: outcome={quorum_res.outcome.value}, "
                 f"winner={quorum_res.winner!r}, reason={quorum_res.reason}"
             )
+
+    def _would_saturate(
+        self, suite_id: str, extra_outcomes: Sequence[TrialOutcome]
+    ) -> bool:
+        """Read-only saturation check for suite_id if extra_outcomes were recorded."""
+        min_trials = _validate_min_trials(self.min_trials)
+        state = self._suites[suite_id]
+        if state.status != SuiteStatus.ACTIVE:
+            return False
+
+        stats: dict[str, list[int]] = {}
+        for o in self._outcomes:
+            if o.suite_id == suite_id:
+                entry = stats.setdefault(o.arm_id, [0, 0])
+                entry[0] += 1 if o.passed else 0
+                entry[1] += 1
+        for o in extra_outcomes:
+            if o.suite_id == suite_id:
+                entry = stats.setdefault(o.arm_id, [0, 0])
+                entry[0] += 1 if o.passed else 0
+                entry[1] += 1
+
+        eligible = {
+            arm: (wins, total)
+            for arm, (wins, total) in stats.items()
+            if total >= min_trials
+        }
+        if len(eligible) < 2:
+            return False
+
+        wlb_map = {
+            arm: wilson_lower_bound(wins, total)
+            for arm, (wins, total) in eligible.items()
+        }
+        point_map = {arm: wins / total for arm, (wins, total) in eligible.items()}
+        sorted_arms = sorted(
+            eligible.keys(), key=lambda a: (wlb_map[a], point_map[a]), reverse=True
+        )
+        top2 = sorted_arms[:2]
+        top2_saturated = all(
+            wlb_map[a] >= self.saturation_threshold
+            or point_map[a] >= self.point_saturation
+            for a in top2
+        )
+        all_rates = [wins / total for wins, total in stats.values() if total > 0]
+        disc = max(0.0, max(all_rates) - min(all_rates)) if len(all_rates) >= 2 else 0.0
+        low_disc = disc < self.min_discrimination
+        return top2_saturated or low_disc
+
+    def replenish_suite(
+        self,
+        retired_suite_id: str,
+        *,
+        verifier_votes: Sequence[Vote] | None = None,
+    ) -> SuiteState:
+        """Replenish a GRAVEYARDED suite with ZPD-calibrated, witness-verified tasks."""
+        if retired_suite_id not in self._suites:
+            raise ValueError(f"Unknown suite_id {retired_suite_id!r}")
+        retired = self._suites[retired_suite_id]
+        if retired.status != SuiteStatus.GRAVEYARDED:
+            raise ValueError(
+                f"Suite {retired_suite_id!r} must be GRAVEYARDED before replenishment, got {retired.status.value}"
+            )
+
+        self._validate_replenishment_votes(verifier_votes)
 
         new_gen = retired.generation + 1
         new_suite_id = f"{retired_suite_id}_gen{new_gen}"
@@ -717,7 +849,7 @@ class FrontierArenaV2:
                 {"program_sha": azr.sha256, "contamination_canary": salt}
             )
             program_ast = azr.to_dict()["program_ast"]
-            canonical_prog_sha = _canonical_sha256(program_ast)
+            canonical_prog_sha = _canonical_sha256(_strip_inert_ast_keys(program_ast))
             arena_tasks.append(
                 ArenaTask(
                     task_id=f"{new_suite_id}_t{idx}",
@@ -750,12 +882,25 @@ class FrontierArenaV2:
         *,
         verifier_votes: Sequence[Vote] | None = None,
     ) -> dict[str, Any]:
-        """Record outcomes, check saturation on touched suites, and replenish any newly retired."""
+        """Atomically validate, record outcomes, check saturation, and replenish newly retired suites."""
         touched: list[str] = []
         for o in outcomes:
-            self.record_outcome(o)
+            if o.suite_id not in self._suites:
+                raise ValueError(f"Unknown suite_id {o.suite_id!r}")
+            valid_task_ids = {t.task_id for t in self._suites[o.suite_id].tasks}
+            if o.task_id not in valid_task_ids:
+                raise ValueError(
+                    f"Unknown task_id {o.task_id!r} for suite {o.suite_id!r}"
+                )
             if o.suite_id not in touched:
                 touched.append(o.suite_id)
+
+        # Preflight saturation & quorum validation BEFORE mutating _outcomes or suite status
+        if any(self._would_saturate(sid, outcomes) for sid in touched):
+            self._validate_replenishment_votes(verifier_votes)
+
+        for o in outcomes:
+            self.record_outcome(o)
 
         retired_receipts: list[dict[str, Any]] = []
         replenished_suites: list[str] = []
@@ -778,6 +923,7 @@ class FrontierArenaV2:
         *,
         honesty_tag: str = "unit_verified",
         run_receipt: dict[str, Any] | None = None,
+        max_budget_ratio: float = 0.05,
     ) -> FrontierLeaderboard:
         """Compute Pareto + Elo + IRT leaderboard strictly over ACTIVE suites."""
         active_ids = [
@@ -793,9 +939,28 @@ class FrontierArenaV2:
         for o in active_outcomes:
             by_arm.setdefault(o.arm_id, []).append(o)
 
+        # Enforce token budget parity across arms when >= 2 arms report tokens > 0
+        arm_total_tokens = {
+            arm_id: sum(o.total_tokens for o in outs)
+            for arm_id, outs in by_arm.items()
+        }
+        nonzero_tokens = [tok for tok in arm_total_tokens.values() if tok > 0]
+        disqualified_arms: set[str] = set()
+        if len(nonzero_tokens) >= 2:
+            baseline_tokens = min(nonzero_tokens)
+            for arm_id, total_tok in arm_total_tokens.items():
+                if total_tok > 0:
+                    ok_parity, _ = check_budget_parity(
+                        total_tok, baseline_tokens, max_ratio=max_budget_ratio
+                    )
+                    if not ok_parity:
+                        disqualified_arms.add(arm_id)
+
         irt_active = self._calibrate_irt(active_ids)
         raw_entries: list[ParetoEntry] = []
         for arm_id, outs in sorted(by_arm.items()):
+            if arm_id in disqualified_arms:
+                continue
             wins = sum(1 for o in outs if o.passed)
             n = len(outs)
             quality = wins / n if n else 0.0

@@ -19,7 +19,13 @@ from typing import Any
 from fractalpus import storage_io
 
 SCHEMA_VERSION = "shift_capsule/v1"
+# Bounds the rendered prompt injection length in Python chars (not UTF-8 bytes
+# or raw serialized JSON size).
 MAX_CAPSULE_CHARS = 2400
+# Per-item character caps to prevent a single oversized entry from bloating
+# raw JSON or starving subsequent invariants/receipts during rendering.
+_MAX_ITEM_CHARS = 512
+_MAX_RENDER_ITEM_CHARS = 240
 
 _VALID_FRESHNESS_STATUSES = frozenset(
     {"fresh", "partial_stale", "expired", "tampered"}
@@ -260,6 +266,12 @@ class ShiftCapsuleV1:
     def from_dict(cls, data: dict[str, Any]) -> ShiftCapsuleV1:
         if not isinstance(data, dict):
             raise ValueError("ShiftCapsuleV1 data must be a dict")
+        raw_status = data.get("freshness_status")
+        status = (
+            raw_status
+            if isinstance(raw_status, str) and raw_status in _VALID_FRESHNESS_STATUSES
+            else "tampered"
+        )
         return cls(
             schema_version=str(data.get("schema_version", "")),
             capsule_id=str(data.get("capsule_id", "")),
@@ -288,7 +300,7 @@ class ShiftCapsuleV1:
             stale_files=[
                 _normalize_path(p) for p in (data.get("stale_files") or [])
             ],
-            freshness_status=str(data.get("freshness_status", "fresh")),
+            freshness_status=status,
         )
 
 
@@ -471,15 +483,23 @@ def build_shift_capsule(
     covered_map = dict(sorted(covered_map.items()))
     combined = _combined_digest(covered_map)
 
+    clamped_max_chars = max(1, min(int(max_chars), MAX_CAPSULE_CHARS))
+
     norm_receipts = [
         _normalize_receipt(r, base_dir=base_path, stale=False)
         for r in verified_receipts
     ]
     norm_invariants = [
-        _normalize_invariant(inv, base_dir=base_path, stale=False)
-        for inv in invariants
+        {
+            **inv,
+            "text": _truncate(inv["text"], _MAX_ITEM_CHARS),
+        }
+        for inv in (
+            _normalize_invariant(item, base_dir=base_path, stale=False)
+            for item in invariants
+        )
     ]
-    norm_pointers = [str(p) for p in blackboard_pointers]
+    norm_pointers = [_truncate(str(p), _MAX_ITEM_CHARS) for p in blackboard_pointers]
 
     created_dt = _parse_utc(now)
     expiry_dt = created_dt + timedelta(seconds=float(ttl_seconds))
@@ -493,7 +513,7 @@ def build_shift_capsule(
         "git_head_sha": str(git_head_sha),
         "created_utc": created_utc,
         "expiry_utc": expiry_utc,
-        "max_chars": int(max_chars),
+        "max_chars": clamped_max_chars,
         "covered_files_sha256": covered_map,
         "combined_digest": combined,
         "verified_receipts": norm_receipts,
@@ -510,7 +530,7 @@ def build_shift_capsule(
         git_head_sha=str(git_head_sha),
         created_utc=created_utc,
         expiry_utc=expiry_utc,
-        max_chars=int(max_chars),
+        max_chars=clamped_max_chars,
         covered_files_sha256=covered_map,
         combined_digest=combined,
         verified_receipts=norm_receipts,
@@ -657,19 +677,21 @@ def render_capsule_injection(
     capsule: ShiftCapsuleV1,
     max_chars: int = MAX_CAPSULE_CHARS,
 ) -> str:
-    """Render a compact prompt injection string strictly bounded by ``min(max_chars, capsule.max_chars)``.
+    """Render a compact prompt injection string strictly bounded by
+    ``min(max_chars, capsule.max_chars, MAX_CAPSULE_CHARS)`` Python chars.
 
     Priority order:
       1. Header (schema, id, scope, wave, git head, freshness_status)
       2. ``stale_files`` (when non-empty)
-      3. Non-stale ``invariants``
+      3. Non-stale ``invariants`` (per-item capped so no single entry starves later items)
       4. Non-stale ``verified_receipts``
       5. ``blackboard_pointers``
       6. Stale ``invariants`` / ``verified_receipts`` (if space remains)
     """
-    limit = min(int(max_chars), int(capsule.max_chars))
+    limit = max(0, min(int(max_chars), int(capsule.max_chars), MAX_CAPSULE_CHARS))
     if limit <= 0:
         return ""
+    item_limit = min(_MAX_RENDER_ITEM_CHARS, max(32, limit // 4))
 
     short_id = capsule.capsule_id[:12]
     short_head = capsule.git_head_sha[:12]
@@ -691,27 +713,27 @@ def render_capsule_injection(
     if fresh_invariants:
         lines.append("invariants:")
         for inv in fresh_invariants:
-            lines.append(f"- {inv['text']}")
+            lines.append(f"- {_truncate(str(inv['text']), item_limit)}")
 
     if fresh_receipts:
         lines.append("receipts:")
         for rec in fresh_receipts:
-            lines.append(f"- [exit={rec['exit_code']}] {rec['cmd']}")
+            lines.append(f"- [exit={rec['exit_code']}] {_truncate(str(rec['cmd']), item_limit)}")
 
     if capsule.blackboard_pointers:
         lines.append("pointers:")
         for ptr in capsule.blackboard_pointers:
-            lines.append(f"- {ptr}")
+            lines.append(f"- {_truncate(str(ptr), item_limit)}")
 
     if stale_invariants:
         lines.append("stale_invariants:")
         for inv in stale_invariants:
-            lines.append(f"- [STALE] {inv['text']}")
+            lines.append(f"- [STALE] {_truncate(str(inv['text']), item_limit)}")
 
     if stale_receipts:
         lines.append("stale_receipts:")
         for rec in stale_receipts:
-            lines.append(f"- [STALE exit={rec['exit_code']}] {rec['cmd']}")
+            lines.append(f"- [STALE exit={rec['exit_code']}] {_truncate(str(rec['cmd']), item_limit)}")
 
     header = lines[0]
     if len(header) >= limit:

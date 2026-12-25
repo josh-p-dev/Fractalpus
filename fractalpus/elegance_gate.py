@@ -347,7 +347,9 @@ def audit_changed_elegance(
 
     results: list[dict[str, Any]] = []
     for candidate in candidates:
-        if candidate.suffix == ".py" and candidate.is_file():
+        if files is not None and not candidate.is_file():
+            results.append(analyze_file_elegance(candidate))
+        elif candidate.suffix == ".py" and candidate.is_file():
             results.append(analyze_file_elegance(candidate))
 
     if git_errors:
@@ -384,12 +386,12 @@ def audit_changed_elegance(
     else:
         avg_score = 0 if git_errors else 100
 
-    has_syntax_or_git_error = any(
-        f["rule"] in {"syntax_error", "git_error"}
+    has_blocking_error = any(
+        f["rule"] in {"syntax_error", "git_error", "read_error", "missing_file"}
         for r in results
         for f in r["findings"]
     )
-    ok = (p1_count == 0 and not has_syntax_or_git_error) if strict else (not has_syntax_or_git_error)
+    ok = (p1_count == 0 and not has_blocking_error) if strict else (not has_blocking_error)
     return {
         "elegance_score": avg_score,
         "p1_count": p1_count,

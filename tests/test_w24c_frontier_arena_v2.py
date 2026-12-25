@@ -636,3 +636,242 @@ class TestP0HardeningNegativeControls:
         )
         assert lb.honesty_tag == "live_verified"
         assert lb.run_receipt is not None
+
+
+class TestFE01ToFE06Regressions:
+    def test_fe01_provider_prefix_and_whitespace_model_family_rejected(self) -> None:
+        arena = FrontierArenaV2(min_trials=10)
+        arena.register_suite("fe01_suite", "swe", [_make_task("fe01_suite", 0)])
+        for _ in range(10):
+            arena.record_outcome(TrialOutcome("a", "fe01_suite", "fe01_suite_t0", True, 0.01, 100.0))
+            arena.record_outcome(TrialOutcome("b", "fe01_suite", "fe01_suite_t0", True, 0.02, 120.0))
+        assert arena.check_saturation("fe01_suite") is not None
+
+        for fam_a, fam_b in [
+            ("google/gemini-2.5", "gemini-pro"),
+            ("google/gemini-2.5-pro", "gemini-2.5-flash"),
+            ("gemini 2.5 pro", "google/gemini-flash"),
+        ]:
+            votes = [
+                Vote("v1", fam_a, "APPROVE", "ok"),
+                Vote("v2", fam_b, "APPROVE", "ok"),
+            ]
+            with pytest.raises(ValueError, match="homogeneous_model_panel_rejected"):
+                arena.replenish_suite("fe01_suite", verifier_votes=votes)
+
+    @pytest.mark.parametrize(
+        "bad_receipt",
+        [
+            {"receipt_sha256": "   ", "provenance": "ci"},
+            {"receipt_sha256": "not-a-sha", "provenance": "ci"},
+            {"receipt_sha256": "A" * 64, "provenance": "ci"},
+            {"receipt_sha256": _sha("ok"), "provenance": "   "},
+            {"receipt_sha256": _sha("ok"), "provenance": ""},
+            {"receipt_sha256": _sha("ok"), "provenance": 123},
+            "fake",
+        ],
+    )
+    def test_fe02_live_verified_rejects_invalid_receipt_and_seals_copy(
+        self, bad_receipt: object
+    ) -> None:
+        arena = FrontierArenaV2()
+        arena.register_suite("fe02_suite", "swe", [_make_task("fe02_suite", 0)])
+        arena.record_outcome(TrialOutcome("a", "fe02_suite", "fe02_suite_t0", True, 0.01, 10.0))
+
+        with pytest.raises(ValueError, match="run_receipt"):
+            arena.compute_leaderboard(
+                honesty_tag="live_verified",
+                run_receipt=bad_receipt,  # type: ignore[arg-type]
+            )
+
+        receipt = {"receipt_sha256": _sha("sealed"), "provenance": "ci_run", "nested": {"k": "v"}}
+        lb = arena.compute_leaderboard(honesty_tag="live_verified", run_receipt=receipt)
+        receipt["provenance"] = "tampered"
+        receipt["nested"]["k"] = "tampered"
+        assert lb.run_receipt is not None
+        assert lb.run_receipt["provenance"] == "ci_run"
+        assert lb.run_receipt["nested"]["k"] == "v"
+        exported = lb.to_dict()
+        exported["run_receipt"]["nested"]["k"] = "tampered_export"
+        assert lb.run_receipt["nested"]["k"] == "v"
+
+    def test_fe03_recursive_sanitization_and_deep_copy(self) -> None:
+        task = ArenaTask(
+            task_id="fe03_t0",
+            suite_id="fe03_suite",
+            domain="swe",
+            difficulty=0.5,
+            canary_hash=_sha("fe03_canary"),
+            prompt_or_ast={
+                "op": "SEQ",
+                "args": [
+                    {"op": "CONST", "value": 1, "Witness_Solution": 1},
+                    {"contamination_canary": "secret_inner", "ok": [1, 2]},
+                ],
+            },
+            witness_solution={"secret": [1, 2]},
+            metadata={
+                "CONTAMINATION_CANARY": "secret_meta",
+                "nested": {"witness_solution": "hidden", "keep": ["x"]},
+            },
+        )
+        prompt_d = task.to_prompt_dict()
+        assert "Witness_Solution" not in prompt_d["prompt_or_ast"]["args"][0]
+        assert "contamination_canary" not in prompt_d["prompt_or_ast"]["args"][1]
+        assert "CONTAMINATION_CANARY" not in prompt_d["metadata"]
+        assert "witness_solution" not in prompt_d["metadata"]["nested"]
+
+        # Mutating returned dicts/lists must not mutate ArenaTask internals
+        prompt_d["prompt_or_ast"]["args"][1]["ok"].append(999)
+        prompt_d["metadata"]["nested"]["keep"].append("mutated")
+        assert task.prompt_or_ast["args"][1]["ok"] == [1, 2]
+        assert task.metadata["nested"]["keep"] == ["x"]
+
+        full_d = task.to_dict(include_witness=True)
+        full_d["witness_solution"]["secret"].append(999)
+        full_d["metadata"]["nested"]["keep"].append("mutated_full")
+        assert task.witness_solution["secret"] == [1, 2]
+        assert task.metadata["nested"]["keep"] == ["x"]
+
+    def test_fe04_case_insensitive_program_sha_and_inert_ast_keys(self) -> None:
+        arena = FrontierArenaV2()
+        for bad_meta in [
+            {"PROGRAM_SHA256": "0" * 64},
+            {"PROGRAM_SHA256": ""},
+            {"Program_Sha256": "   "},
+            {"program_sha256": 12345},
+        ]:
+            t = ArenaTask(
+                task_id="bad_sha_t0",
+                suite_id="bad_sha_suite",
+                domain="swe",
+                difficulty=0.5,
+                canary_hash=_sha(f"bad_sha:{bad_meta}"),
+                prompt_or_ast={"op": "CONST", "value": 5},
+                witness_solution=5,
+                metadata=bad_meta,
+            )
+            with pytest.raises(ValueError, match="Spoofed program_sha256"):
+                arena.register_suite("bad_sha_suite", "swe", [t])
+
+        base_task = ArenaTask(
+            task_id="ast_t0",
+            suite_id="ast_s1",
+            domain="swe",
+            difficulty=0.5,
+            canary_hash=_sha("ast_c1"),
+            prompt_or_ast={"op": "ADD", "a": 1, "b": 2},
+            witness_solution=3,
+        )
+        arena.register_suite("ast_s1", "swe", [base_task])
+
+        padded_task = ArenaTask(
+            task_id="ast_t1",
+            suite_id="ast_s2",
+            domain="swe",
+            difficulty=0.5,
+            canary_hash=_sha("ast_c2"),
+            prompt_or_ast={
+                "op": "ADD",
+                "a": 1,
+                "b": 2,
+                "_noop": True,
+                "_Pad_info": "ignore",
+                "_COMMENT": "decoy",
+                "_meta_tag": "x",
+            },
+            witness_solution=3,
+        )
+        with pytest.raises(ValueError, match="Duplicate program_hash"):
+            arena.register_suite("ast_s2", "swe", [padded_task])
+
+    def test_fe05_step_lifecycle_is_atomic_on_rejected_replenishment(self) -> None:
+        arena = FrontierArenaV2(min_trials=10)
+        arena.register_suite("atomic_suite", "swe", [_make_task("atomic_suite", 0)])
+        outcomes = []
+        for _ in range(10):
+            outcomes.append(TrialOutcome("a", "atomic_suite", "atomic_suite_t0", True, 0.01, 100.0))
+            outcomes.append(TrialOutcome("b", "atomic_suite", "atomic_suite_t0", True, 0.02, 120.0))
+
+        with pytest.raises(ValueError, match="quorum failed"):
+            arena.step_lifecycle(outcomes, verifier_votes=None)
+
+        assert len(arena._outcomes) == 0
+        assert arena._suites["atomic_suite"].status == SuiteStatus.ACTIVE
+
+        same_fam_votes = [
+            Vote("v1", "google/gemini-2.5", "APPROVE", "ok"),
+            Vote("v2", "gemini-pro", "APPROVE", "ok"),
+        ]
+        with pytest.raises(ValueError, match="homogeneous_model_panel_rejected"):
+            arena.step_lifecycle(outcomes, verifier_votes=same_fam_votes)
+
+        assert len(arena._outcomes) == 0
+        assert arena._suites["atomic_suite"].status == SuiteStatus.ACTIVE
+
+    def test_fe06_strict_validation_and_budget_parity_enforcement(self) -> None:
+        with pytest.raises(ValueError, match="passed"):
+            TrialOutcome("a", "s", "t", "truthy_str", 0.0, 0.0)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="passed"):
+            TrialOutcome("a", "s", "t", 1, 0.0, 0.0)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="arm_id"):
+            TrialOutcome("   ", "s", "t", True, 0.0, 0.0)
+        with pytest.raises(ValueError, match="total_tokens"):
+            TrialOutcome(
+                "a",
+                "s",
+                "t",
+                True,
+                0.0,
+                0.0,
+                input_tokens=10000,
+                output_tokens=5000,
+                total_tokens=1,
+            )
+
+        for bad_diff in (True, False, "0.5", float("nan"), float("inf"), float("-inf")):
+            with pytest.raises(ValueError, match="difficulty"):
+                ArenaTask(
+                    task_id="bad_diff",
+                    suite_id="s",
+                    domain="swe",
+                    difficulty=bad_diff,  # type: ignore[arg-type]
+                    canary_hash=_sha("bad_diff"),
+                    prompt_or_ast={"op": "CONST", "value": 1},
+                    witness_solution=1,
+                )
+
+        for bad_min_trials in (-5, 0, True, "10"):
+            with pytest.raises(ValueError, match="min_trials"):
+                FrontierArenaV2(min_trials=bad_min_trials)  # type: ignore[arg-type]
+
+        arena = FrontierArenaV2()
+        arena.register_suite("bp_suite", "swe", [_make_task("bp_suite", 0)])
+        arena.record_outcome(
+            TrialOutcome(
+                "generalist",
+                "bp_suite",
+                "bp_suite_t0",
+                False,
+                0.01,
+                100.0,
+                input_tokens=500,
+                output_tokens=500,
+            )
+        )
+        arena.record_outcome(
+            TrialOutcome(
+                "token_whale",
+                "bp_suite",
+                "bp_suite_t0",
+                True,
+                0.01,
+                100.0,
+                input_tokens=5_000_000,
+                output_tokens=5_000_000,
+            )
+        )
+        lb = arena.compute_leaderboard(honesty_tag="unit_verified")
+        ranked_arms = [e.arm_id for e in lb.entries]
+        assert ranked_arms == ["generalist"]
+        assert "token_whale" not in ranked_arms

@@ -360,3 +360,64 @@ def test_render_capsule_injection_hard_cap_enforced(tmp_path: Path) -> None:
     assert len(rendered_cap_bound) <= 180
 
     assert render_capsule_injection(cap, max_chars=0) == ""
+
+
+def test_oversized_first_invariant_does_not_starve_subsequent_or_receipts(tmp_path: Path) -> None:
+    f_a, _ = _write_two_files(tmp_path)
+    now = _fixed_now()
+
+    cap = build_shift_capsule(
+        scope_id="starve-check",
+        wave_id="w2",
+        git_head_sha="abcdef123456",
+        covered_files=[f_a],
+        base_dir=tmp_path,
+        verified_receipts=[{"cmd": "pytest tests/ok.py", "exit_code": 0, "depends_on": [f_a]}],
+        invariants=[
+            {"text": "A" * 10000, "depends_on": [f_a]},
+            {"text": "MUST_NOT_DROP", "depends_on": [f_a]},
+        ],
+        now=now,
+    )
+
+    assert len(cap.invariants[0]["text"]) < 10000
+    assert len(cap.invariants[0]["text"]) <= shift_capsule._MAX_ITEM_CHARS
+
+    rendered = render_capsule_injection(cap)
+    assert len(rendered) <= MAX_CAPSULE_CHARS
+    assert "MUST_NOT_DROP" in rendered
+    assert "receipts:" in rendered
+    assert "pytest tests/ok.py" in rendered
+
+
+def test_max_chars_clamped_to_max_capsule_chars_everywhere(tmp_path: Path) -> None:
+    f_a, _ = _write_two_files(tmp_path)
+    now = _fixed_now()
+
+    cap = build_shift_capsule(
+        scope_id="clamp-check",
+        wave_id="w3",
+        git_head_sha="123456abcdef",
+        covered_files=[f_a],
+        base_dir=tmp_path,
+        verified_receipts=[{"cmd": "pytest " + ("R" * 100), "exit_code": 0, "depends_on": [f_a]}],
+        invariants=[{"text": f"inv-{i} " + ("X" * 200), "depends_on": [f_a]} for i in range(25)],
+        blackboard_pointers=["P" * 10000],
+        max_chars=10000,
+        now=now,
+    )
+
+    assert cap.max_chars == MAX_CAPSULE_CHARS
+    assert len(cap.blackboard_pointers[0]) <= shift_capsule._MAX_ITEM_CHARS
+
+    rendered = render_capsule_injection(cap, max_chars=10000)
+    assert len(rendered) <= MAX_CAPSULE_CHARS
+
+
+def test_from_dict_missing_freshness_status_is_not_fresh() -> None:
+    empty = ShiftCapsuleV1.from_dict({})
+    assert empty.freshness_status != "fresh"
+    assert empty.freshness_status == "tampered"
+
+    invalid = ShiftCapsuleV1.from_dict({"freshness_status": "unknown"})
+    assert invalid.freshness_status == "tampered"

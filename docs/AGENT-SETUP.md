@@ -109,7 +109,7 @@ Files stamped by `fractalpus init`:
 
 ### Day-1 Polyglot `init --auto` & Offline-Safe `doctor`
 
-- **Polyglot profiling (`init --auto`):** Zero-config discovery across root and nested monorepo package manifests (**Python / TS / Rust / Go**), auto-wiring `merge_train.default_test_cmd` with the detected test runner(s) (never falling back to `pytest` on non-Python repositories) and seeding `merge_train.high_risk_globs` routed through `scripts/ci_router.py` and consumed by `merge_train.assess_risk`. When `git remote get-url origin` resolves to a GitHub `owner/repo` (SSH or HTTPS), `github.repo` is populated with `github.enforce_issue_binding: true` and `require_sub_issues_per_wave: true`; when `github.repo` is empty/unconfigured, both flags default to `false` for local-first operation.
+- **Universal Stack-Aware Auto-Profiler (`<3s` via `init --auto` / `stack-profile`):** Zero-config discovery across root and nested monorepo package manifests (**Python / TS / Rust / Go**), auto-wiring `merge_train.default_test_cmd` with the detected test runner(s) (never falling back to `pytest` on non-Python repositories) and seeding `merge_train.high_risk_globs` routed through `scripts/ci_router.py` and consumed by `merge_train.assess_risk`. Run `fractalpus stack-profile --summary` for a compact `<2KB` single-line JSON repo profile or `fractalpus stack-profile --pre-pr-plan` for a deterministic stack-adaptive pre-PR verification plan. When `git remote get-url origin` resolves to a GitHub `owner/repo` (SSH or HTTPS), `github.repo` is populated with `github.enforce_issue_binding: true` and `require_sub_issues_per_wave: true`; when `github.repo` is empty/unconfigured, both flags default to `false` for local-first operation.
 - **Offline-safe diagnostics (`fractalpus doctor`):** Reports detected repository binaries on `PATH` under `repo_toolchains` (`PASS`/`WARN`) and surfaces optional accelerators (`jev`, `astra`) under `accelerators` as `ready` or `degraded_offline_safe` (advisory only — never `FAIL`). Pass `--fix` to auto-fix `.ops/fractalpus.lock.json` version drift and orphaned staging directories.
 - **Capability discovery & bridges (`fractalpus discover`):** Probes agent harnesses, toolchains, and primitive gaps, and exports/checks idempotent cross-harness bridges (`--export-bridges [--harnesses codex,claude,cursor,generic] [--dry-run] [--check]`). See [`CROSS_HARNESS_DISCOVERY.md`](guide/CROSS_HARNESS_DISCOVERY.md).
 - **Rev 40 QualityMaxx `eco` gear defaults:** `eco` routes `l0` to `gemini-4-neon-xhigh`, `l1` to `gemini-4-neon-high` / `gemini-helium-high`, `l2` / `l3` / `worker` to `gemini-helium-medium`, `peer_sniper` to `gemini-4-neon-medium`, and `native_verifier` to `gemini-4-neon-high`.
@@ -128,13 +128,35 @@ Files stamped by `fractalpus init`:
 > - **Single-Source Sync Gate:** `python -B scripts/sync_living_docs.py --write` (deterministic, offline-safe CI parity check).
 <!-- FRACTALPUS:AUTOGEN:END -->
 
-> **Release History:** See [`../CHANGELOG.md`](../CHANGELOG.md) for the full release history (`v1.7.0`–`v3.8.2`).
+> **Release History:** See [`../CHANGELOG.md`](../CHANGELOG.md) for the full release history (`v1.7.0`–`v3.9.0`).
 
 ---
 
 ## 4. Native CLI Reference (All 84 Top-Level Commands — v3.9.0)
 
 Fractalpus `v3.9.0` exposes **84 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
+
+### Unified Living CLI — 15 Domain Verbs (`fractalpus --help`)
+
+`fractalpus --help` organizes the everyday surface into **15 domain verbs** across three groups. Run `fractalpus --help --all` to list all 84 top-level and backward-compatible legacy commands documented in the complete table below.
+
+| Group | Domain Verb | Purpose |
+| :--- | :--- | :--- |
+| **Core Workflow** | `init` | Stack-aware onboarding, install & fleet setup |
+| | `status` | Live organism status, agent tree, metrics & spend profile |
+| | `doctor` | Health diagnostics, vitals, capabilities, live probes & security shield |
+| | `bus` | Multi-level conversation bus, Push-First Comms v2, auction scheduler & VoI scout planner |
+| | `board` | GitHub Epics/Sub-Issues & multi-human co-swarm |
+| | `ship` | Ship PRs, merge train, local CI, triage, crosscheck, peer-review & worktrees |
+| **Actuation, Memory & Autonomy** | `hands` | Universal Ghost Hands desktop + parallel browser actuation & visual grounding |
+| | `memory` | Bi-temporal provenance memory, graveyard, scars, blackboard, stigmergy, tablets, capsules & Merkle ledger |
+| | `evolve` | Governed self-evolution, RSI, autophagy, SmartScripts, cartridges, elegance & portals |
+| | `autopilot` | Background merge-train, heartbeat supervisor, watch & MCP server |
+| **Configuration, Evaluation & Surgery** | `config` | Model tiers, transmission gears, presets, routing, topology & Jev calibration |
+| | `eval` | Frontier Arena, benchmarks, experiment scientist, leaderboard, BoN-MAV & autocurriculum |
+| | `architect` | Polyglot contention radar, AST conflict cones & strangler refactoring |
+| | `exorcise` | AI-native brownfield repo exorcism engine |
+| | `upgrade` | Upgrade installed wheel/plugin & migrate `.ops/` + `AGENTS.md` |
 
 Key nested v3 surfaces:
 - **Dad-mode diagnostics:** `fractalpus v3-status`, `fractalpus v3-doctor`, `fractalpus live-probes`, `fractalpus capabilities --verify-live`
@@ -148,9 +170,10 @@ Key nested v3 surfaces:
 | `fractalpus benchmark` | `[--json] [options]` | Run closed-loop organizational benchmark and fault-injection suite |
 | `fractalpus blackboard` | `[--state-dir <dir>] [--json]` | Inspect `StigmergicBlackboard` and `CausalGraveyard` state |
 | `fractalpus board` | `bootstrap`, `create`, `link`, `transition`, `comment`, `close`, `board`, `audit`, `apply-plan` | Jira-grade GitHub Epics, native Sub-Issues, status transitions, self-healing drift audit, and wave plan application |
-| `fractalpus bus` | `launch`, `launch-one`, `launch-sniper`, `status`, `watch`, `retire`, `rebind`, `validate`, `board-post`, `board-read`, `board-clear`, `audit-worktrees`, `close-wave`, `rotate-shift` | Multi-level conversation bus (forwards verbatim to `org_bus`), ASCII 4-tier tree (`status --tree`), zero-token `watch`, blackboard, worktree audit, and shift lifecycle |
+| `fractalpus bus` | `launch`, `launch-one`, `launch-sniper`, `send`, `directory`, `inbox`, `done`, `status`, `retire`, `rebind`, `validate`, `board-post`, `board-read`, `board-clear`, `audit-worktrees`, `close-wave`, `rotate-shift` | Multi-level conversation bus (forwards verbatim to `org_bus`), Push-First Comms v2 (`send`, `directory`, `inbox`, `done`), ASCII 4-tier tree (`status --tree`), blackboard, worktree audit, and shift lifecycle |
 | `fractalpus capabilities` | `[--repo <dir>]`, `[--json]`, `[--out <path>]` | Machine-readable CLI & runtime capability manifest (`--out` writes UTF-8 without BOM) |
 | `fractalpus ci-local` | `[--repo <dir>] [--json] [options]` | Run local CI verification gates (lint, unit tests, hygiene) |
+| `fractalpus config` | `models`, `gear`, `preset`, `route`, `topology`, `jev` | Unified configuration hub for model tiers, auto-transmission gears, presets, routing economy, topology, and Jev calibration |
 | `fractalpus contribute` | `[subcmd] [options]` | Contributor economy ledger, bounty/attestation, and reward accounting |
 | `fractalpus crosscheck` | `--base <sha> --a <sha> --b <sha> [options]` | 4-variant behavioral crosscheck CLI backed by `behavioral_crosscheck` ([`docs/wave11_cli.md`](archive/research/wave11_cli.md)) |
 | `fractalpus cul` | `status`, `topology`, `operator --owned-window-demo`, `capture --hwnd owned-demo`, `probe --text <query>`, `find --image <path> --query <text>`, `replay`, `auth`, `kill-switch {engage\|status\|clear}` | Fail-closed Computer Use Layer wrapper (with safety hook & optional Rust `cul_cli` binary) for owned-window perception, transactional input, atomic kill-switch, and `.ops/cul_outcomes.jsonl` telemetry ([`skills/cul/SKILL.md`](../skills/cul/SKILL.md)) |
@@ -201,11 +224,12 @@ Key nested v3 surfaces:
 | `fractalpus scar` | `[triage\|draft-repro]` | Scar triage and repro drafting |
 | `fractalpus smartscripts` | `[args...]` | SmartScript catalog and lifecycle |
 | `fractalpus specialization` | `[select\|propose\|eval\|scorecard]` | Agent specialization selection & scorecards |
+| `fractalpus stack-profile` | `[--repo <dir>] [--max-depth <n>] [--json] [--summary] [--pre-pr-plan]` | `<3s` Universal Stack-Aware Repository Auto-Profiler (alias for `fractalpus init stack-profile`) |
 | `fractalpus stigmergy` | `[args...]` | Stigmergic coordination compiler |
 | `fractalpus architect` | `[args...]` | Generate architecture & Amdahl contention analysis for repositories and waves |
 | `fractalpus exorcise` | `[args...]` | AI-native 5-phase brownfield repository exorcism council |
-| `fractalpus v3-doctor` | `[--json]` | `v3.8.0` health and readiness diagnostics |
-| `fractalpus v3-status` | `[--json]` | `v3.8.0` concise status summary |
+| `fractalpus v3-doctor` | `[--json]` | Living organism health and readiness diagnostics |
+| `fractalpus v3-status` | `[--json]` | Concise living organism status summary |
 | `fractalpus auction` | `[args...]` | Conflict-Cone Auction Scheduler for disjoint wave/PR allocation |
 | `fractalpus autophagy-bot` | `[args...]` | Sleep Autophagy PR Bot for automated cruft and monolith pruning |
 | `fractalpus autopilot` | `[args...]` | Autonomous wave and workflow autopilot runner |
@@ -259,9 +283,9 @@ fractalpus metrics --ops-dir /path/to/ops --markdown
 fractalpus metrics --ops-dir /path/to/ops --json --out rsi_report.json
 ```
 
-### Multi-Level Bus (`fractalpus bus`)
+### Multi-Level Bus (`fractalpus bus`) — Push-First Comms v2
 
-Forwards subcommands and flags verbatim to `org_bus` (including `--help`).
+Forwards subcommands and flags verbatim to `org_bus` (including `--help`). Under **Rev 43 Push-First Comms v2**, parents end their turn cleanly with **zero polling loops** and wake reactively on `send_message`; ONE singleton `autopilot` / `supervisor-daemon` heartbeat daemon rescues stalled or canceled children (`120s` nudge -> `240s` parent alert).
 
 ```bash
 # Inspect the live 4-tier ASCII tree and watchdog zones
@@ -271,8 +295,11 @@ fractalpus bus status --tree
 fractalpus bus launch-one --level L1 --role chief_of_staff --slot l1_cos --title "L1 Chief of Staff" --brief-file <brief.md> --output-dir <run_dir>
 fractalpus bus launch-one --level L3 --parent-cid <L2_CID> --role builder --auto-role-layer --slot l3_impl --title "L3 Builder" --brief-file <brief.md> --output-dir <run_dir>
 
-# Wait reactively with zero LLM polling overhead
-fractalpus bus watch
+# Push-First Comms v2: send structured push messages, manage logical directory & durable inbox, and close out DONE.json
+fractalpus bus send --to @parent --subject "PR ready" --body "Merged checks green"   # targets: @l0, @cos, @parent, @lane:<slot>, @owner:<glob>, or topics #pr-ready, #contract-change, #blocker, #wave-complete
+fractalpus bus directory list                                                       # manage .ops/bus_directory.json logical role/topic bindings that survive shift rotations
+fractalpus bus inbox list                                                           # list, drain, or acknowledge durable .ops/bus_inbox/ messages
+fractalpus bus done --file <shift_dir>/DONE.json                                    # atomically write, validate, and close out DONE.json
 
 # Validate handoff or DONE receipts, rebind children, audit worktrees, and retire cleanly
 fractalpus bus validate --kind handoff --file <shift_dir>/SHIFT_HANDOFF.json
@@ -497,9 +524,9 @@ All six configuration sections below are schema-validated in `fractalpus.config.
 | `max_gear` | `string` | `"overdrive"` | Maximum allowed gear |
 | `scopes` | `object` | `{}` | Optional per-epic/slot/path overrides (`fanout_cap: null` across all 4 gears) |
 
-#### `cul` (Ghost Hands — Zero-Rust Binary Install)
+#### `cul` (Ghost Hands — Default-ON, Zero-Rust Binary Install)
 
-Ghost Hands (`cul_cli.exe` / native binary) downloads automatically as a prebuilt zero-Rust binary during `fractalpus upgrade --from-github`; no local Rust toolchain is required. Real desktop/browser captures stay strictly local/private outside git (`.ops/`, `.ops/captures/`).
+Ghost Hands is **default-ON** (`ghost_hands.enabled: true`): **Tier-A** runs autonomous hyper-parallel real-browser and native desktop automation in isolated virtual desktops/tab groups, while **Tier-B** auto-pauses per-tab/action for explicit human confirmation on payments, external posts/messages, destructive mutations, or login/MFA/CAPTCHA walls. The native binary (`cul_cli.exe` / prebuilt binary) downloads automatically during `fractalpus upgrade --from-github` (no local Rust toolchain required). Under the **Hard Privacy Rail**, real desktop/browser captures stay strictly local/private outside git (`.ops/`, `.ops/captures/`, `*.cul-capture.png`, `*.cul-capture.mp4` excluded via `.gitignore`).
 
 | Key | Type | Default |
 | :--- | :--- | :--- |
@@ -544,7 +571,7 @@ Registered in [`../hooks.json`](../hooks.json) under `PreInvocation` and `PreToo
 4. **Non-`add` Swarm Actions Allowed:** Coordinators can always call `swarm` `status`, `kill`, `model`, `title`, etc.
 5. **Per-Repo Opt-Out / Customization:** Override `topology.l2_enforce_mode`, `topology.forbid_direct_code_edits_at`, or set `"enforce_topology_hook": false` in `.ops/fractalpus.json` for single-agent micro-repos.
 
-Companion hooks bundled in `hooks/`: `guard_universal_safety.py` (universal safety rails including CUL fail-closed checks), `session_start.py` (`.ops/CURRENT.md` + mechanical Mega-Epic cold-start continuity), `pcp_recovery_hook.py` (incremental compaction recovery & Mega-Epic continuity), `shift_staleness_guard.py`, `post_tool_use.py`, and `tool_output_spooled_filter.py`.
+Companion hooks bundled in `hooks/` use **1-process-per-phase hook consolidation** to minimize per-turn spawn overhead: `guard_universal_safety.py` (universal safety rails including CUL fail-closed checks), `session_start.py` (`.ops/CURRENT.md` + mechanical Mega-Epic cold-start continuity), `pcp_recovery_hook.py` (incremental compaction recovery & Mega-Epic continuity), `shift_staleness_guard.py`, `post_tool_use.py`, `tool_output_spooled_filter.py`, and `stop_push_hook.py` (Comms v2 auto-push on `DONE.json` / PR open / unexpected stop).
 
 ---
 

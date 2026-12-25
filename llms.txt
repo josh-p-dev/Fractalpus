@@ -29,16 +29,19 @@ fractalpus upgrade --all-repos
 
 - **Topology Law:** `L0` (`org_bus:L1`) -> `L1` (`org_bus:L2`) -> `L2` (`org_bus:L3`) -> `L3` (`swarm:subagent`, label `level:L3`, `--l3` / `--l3-subagent` model flags). `L4+` is rejected by `scripts/org_bus.py` and hard-blocked by `hooks/fractal_topology_guard.py`. Default concurrency caps are `#unlimited` (`null`) across all tiers — zero arbitrary slot caps; bounded only by disjoint ownership and backpressure.
 - **L2 Rule:** Under strict mode (`l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`), L2 ONLY delegates execution to Top-Level Mode A L3 leads (or `<=20`-file 1-hop snipers via `topology.sniper_max_files` / `adaptive_topology.sniper_max_files`).
-- **Hooks & Recovery:** `hooks.json` wires `hooks/session_start.py`, `hooks/fractal_topology_guard.py`, and `hooks/pcp_recovery_hook.py` (restores PCP on `CHECKPOINT #1`; emits `[SHIFT_ROTATION_TRIGGER]` at `pcp_rotation_compactions: 1`).
+- **Hooks & Recovery:** `hooks.json` wires 1-process-per-phase hooks (`hooks/session_start.py`, `hooks/fractal_topology_guard.py`, and `hooks/pcp_recovery_hook.py`, which restores PCP on `CHECKPOINT #1` and emits `[SHIFT_ROTATION_TRIGGER]` at `pcp_rotation_compactions: 1`).
+- **Rev 43 Push-First Comms v2:** Event-driven coordination via `bus send`, `bus directory`, `bus inbox`, and `bus done` over a logical `@role`/`#topic` directory with a singleton `autopilot` heartbeat — replacing legacy `bus watch` polling.
 - **Rev-32 Shift Budgets & `gear_state`:** Shift limits are `50/60` L0, `15/20` L1–L3, `75/100` steps, `0.25/0.40` context, `pcp_rotation_compactions: 1`. `gear_state` defaults to `auto_transmission: true`, `default: "cruise"`, `min_gear: "eco"`, `max_gear: "overdrive"`, `fanout_cap: null` across all 4 gears.
 
 ## 84 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)
 
-Aliases: `fractalpus init-org` -> `fractalpus init`, `fractalpus worktrees` -> `fractalpus worktree`. `fractalpus/cli.py` also exposes `evolve` and `elegance`.
+Unified Living CLI: `fractalpus --help` groups commands into 15 domain verbs (pass `--all` for legacy top-level command compatibility). Aliases: `fractalpus init-org` -> `fractalpus init`, `fractalpus worktrees` -> `fractalpus worktree`, `fractalpus stack-profile` -> `fractalpus init stack-profile`. `fractalpus/cli.py` also exposes `evolve` and `elegance`.
 
 ### Core Lifecycle, Org Bus & Fleet
 - `fractalpus install` — link/copy plugin into Antigravity plugins dir (`--target`, `--mode`, `--force`).
 - `fractalpus init` — stamp `AGENTS.md`, `.ops/`, `.ops/fractalpus.lock.json`, and `github.repo` auto-detect (`init --auto`, `--interactive`, `--github-repo`, `--preset`, `--codex-hooks`, `--force`; alias `init-org`).
+- `fractalpus stack-profile` — `<3s` universal stack-aware auto-profiler (`--repo`, `--max-depth`, `--json`, `--summary`, `--pre-pr-plan`; alias for `fractalpus init stack-profile`).
+- `fractalpus config` — unified configuration hub (`models|gear|preset|route|topology|jev`).
 - `fractalpus onboard` — guided repository onboarding and readiness verification (`--auto`, `--json`).
 - `fractalpus doctor` — validate config, `git`, `gh`, `hooks.json`, core scripts, `.ops/` (`--repo`, `--fix`, `--json`).
 - `fractalpus status` — version `3.9.0`, install mode, schema, and conflicts (`--repo`, `--json`).
@@ -48,7 +51,7 @@ Aliases: `fractalpus init-org` -> `fractalpus init`, `fractalpus worktrees` -> `
 - `fractalpus preset` — list/apply `balanced`, `frontier-heavy`, `budget-fast`.
 - `fractalpus gear` — CoDel+AIMD+USL gear control (`show|set eco|cruise|high|overdrive`, default `cruise`).
 - `fractalpus board` — GitHub Epics/Sub-Issues (`bootstrap`, `create`, `link`, `transition`, `comment`, `close`, `board`, `audit`, `apply-plan`, `pr-closes`).
-- `fractalpus bus` — `org_bus` wrapper (`launch`, `launch-one`, `launch-sniper`, `status --tree`, `watch`, `retire`, `rebind`, `validate`, `board-post`, `board-read`, `board-clear`, `audit-worktrees`, `close-wave`, `rotate-shift`).
+- `fractalpus bus` — `org_bus` wrapper with Rev 43 Push-First Comms v2 (`send`, `directory`, `inbox`, `done` over logical `@role`/`#topic` directory + singleton `autopilot` heartbeat, replacing `watch` polling) plus `launch`, `launch-one`, `launch-sniper`, `status --tree`, `retire`, `rebind`, `validate`, `board-post`, `board-read`, `board-clear`, `audit-worktrees`, `close-wave`, `rotate-shift`.
 - `fractalpus top` — live supervisor and `org_bus_supervisor.py` dashboard.
 - `fractalpus team` — multi-human co-swarm leases (`join`, `lease`, `renew`, `release`, `status`, `branch`).
 - `fractalpus worktree` (alias: `fractalpus worktrees`) — manage/prune isolated git worktrees (`gc`).

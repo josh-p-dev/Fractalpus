@@ -38,9 +38,9 @@ High-trust, truth-obsessed engineering beats checkbox theater. Canonical Honesty
 
 Never self-award unverified points; celebrate fast honest falsifications as loudly as breakthroughs.
 
-## 4. CLI Touchpoints (v3.0.0)
-- Dad-mode health & live verification: `fractalpus status`, `fractalpus doctor --fix`, and the capabilities command with --verify-live.
+## 4. CLI Touchpoints (`v3.9.0`)
+- Health & live verification: `fractalpus status`, `fractalpus doctor --fix`, `fractalpus config`, `fractalpus capabilities --verify-live`.
 - Tickets/cleanup: `fractalpus board board|create|transition|close`.
 - ROI metrics: `fractalpus metrics --ops-dir "<ops_dir>" --markdown`.
-- Tree/closeouts: `fractalpus bus status --tree`, `fractalpus bus validate --kind done --file <DONE.json>`.
-- Living RSI (Immutable Rails, Graveyard v2, SmartScripts JIT v3.0, Empirical GEPA/AutoPR) and full Jeverage hash-chained receipts (`peer_sniper_enabled: false` default — zero silent external Claude/Codex API calls).
+- Bus Push-First Comms v2 & closeouts: `fractalpus bus send|directory|inbox|done` (logical `@l0`, `@cos`, `@parent`, `#pr-ready`, durable `.ops/bus_inbox/`, `hooks/stop_push_hook.py`; zero polling loops — singleton `fractalpus autopilot` / `supervisor-daemon` runs `120s` nudge -> `240s` parent alert), `fractalpus bus status --tree`, `fractalpus bus validate --kind done --file <DONE.json>`.
+- Living RSI (Immutable Rails, Graveyard v2, SmartScripts JIT, Empirical GEPA/AutoPR) and full Jeverage hash-chained receipts (`peer_sniper_enabled: false` default — strictly opt-in with 1-pass cap; zero silent external API calls).

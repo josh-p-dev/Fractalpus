@@ -100,14 +100,16 @@ All core governance, budget, code-graph, and memory primitives run on **pure Pyt
 - **`BlindExcerpt` (`scripts/blind_excerpt.py`):** Clean-room secret/email/path redaction, cross-platform lock-file queue transactions, finite positive TTLs, and hard deletion of `excerpt` and `metadata["excerpt"]` on finalization or expiry.
 - **Deep dive:** [overlays_rollups_and_blind_review.md](reference/overlays_rollups_and_blind_review.md)
 
-### 3.5 `v3.6.0` Swarm-Native Cellular Kernel & Living Brain
+### 3.5 Swarm-Native Cellular Kernel, Push-First Comms v2 & Living Brain
 
-- **2027 Swarm-Native Cellular Kernel:** Drop-in, self-registering subsystems replace monolithic registries across:
-  - `fractalpus/commands/` — modular CLI cells (`architect_cmd.py`, `board_cmd.py`, `bus_cmd.py`, `cul_cmd.py`, `doctor_cmd.py`, `exorcise_cmd.py`, `gear_cmd.py`, `profile_cmd.py`, `smartscripts_cmd.py`, `status_cmd.py`, `upgrade_cmd.py`) powering the top-level CLI command surface (see Synced Snapshot above).
+- **Swarm-Native Cellular Kernel:** Drop-in, self-registering subsystems replace monolithic registries across:
+  - `fractalpus/commands/` — modular CLI cells (`architect_cmd.py`, `board_cmd.py`, `bus_cmd.py`, `cul_cmd.py`, `doctor_cmd.py`, `exorcise_cmd.py`, `gear_cmd.py`, `profile_cmd.py`, `smartscripts_cmd.py`, `status_cmd.py`, `upgrade_cmd.py`) powering the Unified Living CLI domain surface (`fractalpus --help` exposes `15` clean domain verbs, including `fractalpus config` and `fractalpus stack-profile`, with `--all` compatibility for the full command set) and the `<3s` Universal Stack-Aware `init` Auto-Profiler.
+  - `fractalpus/comms/` — **Rev 43 Push-First Comms v2** event-driven messaging plane (`fractalpus bus send|directory|inbox|done`): resolves logical `@role`/`#topic` addresses via `.ops/bus_directory.json`, delivers durable messages to `.ops/bus_inbox/`, pushes unread wakeups at turn boundaries via `hooks/stop_push_hook.py`, and coordinates liveness through a singleton `autopilot` heartbeat daemon with zero per-agent `bus watch` polling.
   - `fractalpus/architect/` — polyglot Amdahl Contention Radar (`contention_radar.py`) and Strangler-Fig god-file decomposer (`strangler_planner.py`).
   - `fractalpus/bus/` — independent conversation bus (`launch.py`, `watch.py`, `retire.py`, `rebind.py`, `reap_orphans.py`, `status.py`, `worktrees.py`).
   - `fractalpus/vitals/` — modular health & hygiene checks (`checks_core.py`, `checks_topology.py`, `checks_hygiene.py`, `checks_astra.py`, `friction_radar.py`, `calibration.py`, `runner.py`).
   - `fractalpus/specialization/` — evolving role overlays, bandit selector, squads, and firewall (`archetypes.py`, `auto_evolver.py`, `bandit.py`, `overlays.py`, `squads.py`, `firewall.py`, `jev_scorer.py`).
+- **1-Process-Per-Phase Hook Dispatcher:** Consolidates multi-spawn lifecycle hook overhead into a single Python process per hook phase (`SessionStart`, `PreToolUse`, `PostToolUse`, `Stop`, `SubagentStop`), reducing hot-path latency while keeping fail-open telemetry and `hooks/stop_push_hook.py` push delivery deterministic.
 - **Procedural Cerebellum & SmartScripts v2 Hybrid DAG (`fractalpus/smartscripts/`):** Compiles verified action trajectories (`trajectory_cerebellum.py`, `cerebellum_compiler.py`) into deterministic local replay graphs (`dag.py`, `dag_executor.py`, `healer.py`, `breakers.py`, `jev_s1_adapter.py`). Deterministic tiers execute locally at `$0`, escalating only on drift to optional hosted `jev-1.16.0` API vision healing.
 - **Hosted `jev-1.16.0` Auto-Transmission & Active Defaults:** Configured in `fractalpus.config.json` with `gear_state.auto_transmission: true`, `default: "cruise"`, `fanout_cap: null`, `adaptive_routing.mode: "active"`, `cul.enabled: true`, `jev.enabled: true`, `jev.model: "jev-1.16.0"`, and `#unlimited` (`null`) topology caps (`sniper_max_files: 20`). Canonical Rev 40 QualityMaxx models: `l0: gemini-4-neon-xhigh`, `l1: gemini-4-neon-high`, `l2: gemini-4-neon-medium`, `l3: gemini-helium-high`, `worker/subagent/l3_subagent: gemini-helium-medium`, `peer_sniper: gemini-4-neon-medium` (`peer_sniper_enabled: false`). Hosted `jev-1.16.0` (`https://api.typesafe.ai`) is strictly optional with deterministic offline parity.
 - **Layer-4 Sleep Autophagy (`fractalpus/consolidation/`):** Post-release sleep consolidation (`sleep_engine.py`), entropy reaping (`autophagy.py`), evolving overlays (`overlay_evolver.py`), reflex harvesting (`reflex_harvester.py`), and shift compaction (`shift_compactor.py`).
@@ -121,10 +123,12 @@ All core governance, budget, code-graph, and memory primitives run on **pure Pyt
 
 In `v3.9.0`, Fractalpus provides **pure CLI / local-file observability and Living RSI** (`fractalpus/rsi/`) with zero HTTP dashboard server or browser daemon required:
 
-- **Dad-Mode CLI Surfaces (`scripts/fractalpus_cli.py`, `fractalpus/live_probes.py`):**
+- **Unified Living CLI Surfaces (`scripts/fractalpus_cli.py`, `fractalpus/live_probes.py`):**
+  - `fractalpus --help` presents `15` clean domain verbs (including `fractalpus config` and `fractalpus stack-profile`), with `--all` preserving full backwards-compatible access to legacy/extended subcommands.
+  - `fractalpus init` runs the `<3s` Universal Stack-Aware `init` Auto-Profiler to detect repository stack, test runners, and governance defaults automatically.
   - `fractalpus status` — inspects plugin version, install mode/target, repo schema, and legacy conflicts.
   - `fractalpus doctor --fix` — validates config, git, `gh` CLI, hooks, repo state, and applies safe non-destructive repairs.
-  - `fractalpus capabilities` (and `fractalpus capabilities --verify-live` via `fractalpus/live_probes.py`) — reports installed/repo versions, stale-checkout status, subsystems, and live/offline probe readiness.
+  - `fractalpus capabilities` (and `fractalpus capabilities --verify-live` via `fractalpus/live_probes.py`) — reports installed/repo versions, stale-checkout status, subsystems, and `10/10 ACTIVE_LIVE` organ-probe readiness.
   - `fractalpus top` — live ASCII tree of active agent conversations from local `.ops/` manifests.
 - **Living RSI Runtime (`fractalpus/rsi/`):** Includes `daemon.py`, `loop.py`, `autopr.py`, `immutable_rails.py`, `telemetry_miner.py`, `policy_mutator.py`, `reflective_mutator.py`, `ephemeral_promoter.py`, and `anomaly_and_synthesis.py`.
 - **Warm-up Adaptive Anomaly Detector:** `AdaptiveAnomalyDetector` transitions from `fallback` (`fallback_rate_threshold=5`) to `adaptive` z-score (`adaptive_z_threshold=3.0`) after dual-criteria warm-up (`warmup_min_samples=100` or `warmup_min_seconds=86400.0`), guarded by `min_count_floor=3` and `cooldown_seconds=60.0`. `ProposalSynthesizer` writes strictly advisory proposals (`advisory_only: true`, `auto_commit: false`) into `.ops/rsi_proposals/`.

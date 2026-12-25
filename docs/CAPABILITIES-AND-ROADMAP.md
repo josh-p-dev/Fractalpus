@@ -38,27 +38,15 @@ For full milestone details, Mermaid roadmap graph, and architectural invariants,
 
 ---
 
-## Ground-Truth Runtime Defaults (`v3.8.2` — Rev 40 QualityMaxx)
+## Ground-Truth Runtime Defaults (`fractalpus.config.json`)
 
-Runtime defaults live in [`fractalpus.config.json`](../fractalpus.config.json) (release wheel: `releases/download/v3.8.2/fractalpus-3.8.2-py3-none-any.whl`). Where generated text above lags behind config, `fractalpus.config.json` is authoritative:
+Runtime defaults live in [`fractalpus.config.json`](../fractalpus.config.json) (release wheel: `releases/download/v3.9.0/fractalpus-3.9.0-py3-none-any.whl`):
 
-- **Sniper Fast-Path Threshold:** `topology.sniper_max_files: 20` and `adaptive_topology.sniper_max_files: 20` (note: the autogen block above still displays `10` pending a `scripts/sync_living_docs.py` update).
-- **Rev 40 QualityMaxx Model Defaults:**
-  - `l0`: `gemini-4-neon-xhigh`
-  - `l1`: `gemini-4-neon-high`
-  - `l2`: `gemini-4-neon-medium`
-  - `l3`: `gemini-helium-high`
-  - `l3_subagent` / `worker` / `subagent`: `gemini-helium-medium`
-  - `peer_sniper`: `gemini-4-neon-medium` (disabled by default; opt-in only)
+- **Sniper Fast-Path Threshold:** `topology.sniper_max_files: 20` and `adaptive_topology.sniper_max_files: 20`.
+- **Rev 40 QualityMaxx Model Defaults:** `l0`: `gemini-4-neon-xhigh`, `l1`: `gemini-4-neon-high`, `l2`: `gemini-4-neon-medium`, `l3`: `gemini-helium-high`, `l3_subagent` / `worker` / `subagent`: `gemini-helium-medium`, `peer_sniper`: `gemini-4-neon-medium` (disabled by default; opt-in only).
 - **Universal Banned Model Substrings:** `flash_lite`, `flash-lite`, `claude`, `anthropic`, `opus`, `sonnet`, `haiku`, `hydrogen`.
-- **Evidence Standard:** Verify capabilities with live or offline command receipts (`fractalpus status`, `fractalpus doctor --json`, `fractalpus capabilities --json`) rather than unverified multipliers or stale static counts.
-
-## Roadmap Horizons Beyond `v3.8.2`
-
-- **`v3.9.0` — Exorcism, Distilled Docs & Stability (Planned):** Repository-wide Exorcism cleanup, distilled documentation hierarchy (`docs/README.md`, `guide/README.md`, `reference/README.md`, `archive/research/README.md`), drift purge across core living docs, and stability hardening.
-- **`v4.0.0` — Next-Generation Horizon (Planned):** Frontier evolution building on the clean, stable `v3.9.0` foundation.
-
-See [ROADMAP.md](./ROADMAP.md) for milestone tracking.
+- **`v3.9.0` Active Highlights:** Rev 43 Push-First Comms v2 (`fractalpus/comms/`, `fractalpus bus send|directory|inbox|done`, `.ops/bus_directory.json`, `.ops/bus_inbox/`, `hooks/stop_push_hook.py`, singleton `autopilot` heartbeat), 1-process-per-phase hook dispatcher, `<3s` Universal Stack-Aware `init` Auto-Profiler, Unified Living CLI (`15` domain verbs + `--all` compat, including `fractalpus config` and `fractalpus stack-profile`), and `10/10 ACTIVE_LIVE` organ probes.
+- **Evidence Standard:** Verify capabilities with live or offline command receipts (`fractalpus status`, `fractalpus doctor --json`, `fractalpus capabilities --verify-live`) rather than unverified multipliers or stale static counts.
 
 ## Documentation Navigation
 

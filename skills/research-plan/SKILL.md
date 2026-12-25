@@ -7,8 +7,8 @@ description: >-
 
 # `/research-plan` — 2-Phase Scout to Plan
 
-Freeze a disjoint, falsifiable contract on `plan.md` before repo edits, backed by **Living RSI** (Immutable Rails, Graveyard v2, SmartScripts JIT, Empirical GEPA/AutoPR) and full **Jeverage hash-chained receipts** (`peer_sniper_enabled: false` default — zero silent external Claude/Codex API calls; external peer reviewers are strictly opt-in). Canonical rules: `pcp/base.md`, `rules/AGENTS.md`.
-Preflight via dad-mode CLI: `fractalpus status`, `fractalpus doctor --fix`, and the capabilities command with --verify-live.
+Freeze a disjoint, falsifiable contract on `plan.md` before repo edits, backed by **Living RSI** (Immutable Rails, Graveyard v2, SmartScripts JIT, Empirical GEPA/AutoPR) and full **Jeverage hash-chained receipts** (`peer_sniper_enabled: false` default — strictly opt-in with 1-pass cap; zero silent external API calls). Canonical rules: `pcp/base.md`, `rules/AGENTS.md`.
+Preflight via Living CLI: `fractalpus status`, `fractalpus doctor --fix`, `fractalpus config`, and `fractalpus capabilities --verify-live`.
 
 ## 1. When to Run
 - **Unified Threshold (`topology.sniper_max_files`, default `20` in `fractalpus.config.json`):**
@@ -27,12 +27,13 @@ Preflight via dad-mode CLI: `fractalpus status`, `fractalpus doctor --fix`, and 
 
 **Autonomic Universal Full-Computer Actuation & Research Swarm (Default ON — `/cul`):** For live external SOTA, docs, GitHub prior art, or API references, `@researcher` scouts invoke `python -B -m fractalpus.research_swarm --topic "<query>" [--urls ...] [--out <ops_dir>/research] --json` by default (consuming `PRIOR_ART_PYRAMID.md` + `research_receipt.json` into `research.md`/`plan.md`), falling back cleanly to offline/local repo exploration when offline. It runs in an isolated `persistent_profile` (never attach to the user's live Chrome), keeps private `.ops/captures/` strictly out of git, honestly labels `hosted_jev` (`jev-1.16.0`) vs `deterministic_fallback` receipts, and pauses only the gated tab on Tier-B `HUMAN_HANDOFF_REQUIRED` / login / MFA / CAPTCHA non-bypass gates while sibling tabs keep flying. For arbitrary keyboard+mouse desktop apps (IDEs, CAD/3D, Office, DirectX/canvas on `isolated_hdesk`/`watchable_vd`) or custom multi-tab flows, use `GhostHands` (`computer_do` / `desktop_do` / `browse_swarm` / `act_universal`) or `scripts/cul_multitab_cli.py` (`mode="auto_dual"`, `TIER_A_AUTONOMOUS`, `[UNTRUSTED_WEB_CONTENT]` fenced); never bypass gates or `.ops/cul_kill_switch`.
 
-**Strict 4-tier:** `L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Native /swarm Atomic Workers & Subagents` (`L4+` forbidden).
-- **L0:** `fractalpus bus launch-one --level L1 --role <role>`
-- **L1:** `fractalpus bus launch-one --level L2 --role <role>`
-- **L2:** `fractalpus bus launch-one --level L3 --role <role> --auto-role-layer` (Mode A; zero edits or `/swarm` at L2)
-- **L3:** ONLY L3 spawns native `/swarm` workers (`models.l3_subagent`) & `invoke_subagent` helpers.
-- Audit: `fractalpus bus status --manifest <manifest> --tree`.
+**Strict 4-tier:** `L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Native /swarm Atomic Workers & Subagents` (`L4+` ceiling; `l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`; `#unlimited` / `null` default parallelism).
+- **L0 (`gemini-4-neon-xhigh`):** `fractalpus bus launch-one --level L1 --role <role>`
+- **L1 (`gemini-4-neon-high`):** `fractalpus bus launch-one --level L2 --role <role>`
+- **L2 (`gemini-4-neon-medium`):** `fractalpus bus launch-one --level L3 --role <role> --auto-role-layer` (Mode A; zero edits or `/swarm` at L2)
+- **L3 (`gemini-helium-high`):** ONLY L3 spawns native `/swarm` workers (`gemini-helium-medium`) & `invoke_subagent` helpers.
+- **Push-First Comms v2:** Children push reactively via `send_message` / `fractalpus bus send` (logical `@l0`, `@cos`, `@parent`, `#pr-ready` via `fractalpus bus directory`, durable `.ops/bus_inbox/` via `fractalpus bus inbox`, `hooks/stop_push_hook.py`). Parents end their turn cleanly with zero polling loops; ONE singleton `fractalpus autopilot` (`supervisor-daemon`) monitors dead/stalled children (`120s` nudge -> `240s` parent alert).
+- Audit & closeout: `fractalpus bus status --manifest <manifest> --tree`, `fractalpus bus done`.
 
 ## 3. Pre-Phase-2 Gate
 1. **Disjointness:** Each path appears once in `plan.md`.

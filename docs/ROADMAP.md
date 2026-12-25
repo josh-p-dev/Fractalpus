@@ -45,21 +45,13 @@ flowchart LR
 
 ---
 
-## Forward Roadmap Horizons
+## `v3.9.0` Delivery Scope & Authoritative Config Notes
 
-| Horizon | Focus | Status | Scope |
-| :--- | :--- | :--- | :--- |
-| **`v3.8.2`** | **Shipped Release Baseline** | **Shipped** | Current baseline (`releases/download/v3.8.2/fractalpus-3.8.2-py3-none-any.whl`). |
-| **`v3.9.0`** | **Exorcism, Distilled Docs & Stability** | **Planned** | Repository-wide Exorcism waves, distilled documentation hierarchy, drift/hygiene purge, and stability hardening. |
-| **`v4.0.0`** | **Next-Generation Horizon** | **Planned** | Major architectural and reliability evolution building on the `v3.9.0` baseline. |
-
-## Authoritative Config Notes (Rev 40 QualityMaxx)
-
-Runtime defaults in [`fractalpus.config.json`](../fractalpus.config.json) are authoritative wherever generated text above is pending refresh:
-
-- **Sniper Fast-Path Threshold:** `topology.sniper_max_files: 20` and `adaptive_topology.sniper_max_files: 20` (note: the autogen block above still displays `10` pending a `scripts/sync_living_docs.py` update).
-- **Model Defaults (Rev 40 QualityMaxx):** `l0`: `gemini-4-neon-xhigh`, `l1`: `gemini-4-neon-high`, `l2`: `gemini-4-neon-medium`, `l3`: `gemini-helium-high`, `l3_subagent` / `worker` / `subagent`: `gemini-helium-medium`, `peer_sniper`: `gemini-4-neon-medium` (disabled by default; opt-in only).
-- **Universal Banned Substrings:** `flash_lite`, `flash-lite`, `claude`, `anthropic`, `opus`, `sonnet`, `haiku`, `hydrogen`.
+- **`v3.9.0` Shipped Deliverables:** Rev 43 Push-First Comms v2 (`fractalpus/comms/`, `fractalpus bus send|directory|inbox|done`, `.ops/bus_directory.json`, `.ops/bus_inbox/`, `hooks/stop_push_hook.py`, singleton `autopilot` heartbeat), 1-process-per-phase hook dispatcher, `<3s` Universal Stack-Aware `init` Auto-Profiler, Unified Living CLI (`15` domain verbs + `--all` compat, including `fractalpus config` and `fractalpus stack-profile`), distilled documentation hierarchy, and `10/10 ACTIVE_LIVE` organ-probe receipts.
+- **Authoritative Runtime Defaults ([`fractalpus.config.json`](../fractalpus.config.json)):**
+  - **Sniper Fast-Path Threshold:** `topology.sniper_max_files: 20` and `adaptive_topology.sniper_max_files: 20`.
+  - **Model Defaults (Rev 40 QualityMaxx):** `l0`: `gemini-4-neon-xhigh`, `l1`: `gemini-4-neon-high`, `l2`: `gemini-4-neon-medium`, `l3`: `gemini-helium-high`, `l3_subagent` / `worker` / `subagent`: `gemini-helium-medium`, `peer_sniper`: `gemini-4-neon-medium` (disabled by default; opt-in only).
+  - **Universal Banned Substrings:** `flash_lite`, `flash-lite`, `claude`, `anthropic`, `opus`, `sonnet`, `haiku`, `hydrogen`.
 
 ## Documentation Navigation
 

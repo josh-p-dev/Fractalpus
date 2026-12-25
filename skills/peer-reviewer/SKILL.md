@@ -23,13 +23,13 @@ Configure enabled peer-review harnesses under `peer_reviewers` in `.ops/fractalp
     "codex": {
       "enabled": false,
       "cli": "codex",
-      "default_model": "gpt-5.3-codex",
+      "default_model": "<model-from-config>",
       "effort": "auto"
     },
     "claude_code": {
       "enabled": false,
       "cli": "claude",
-      "default_model": "claude-opus-4-6",
+      "default_model": "<model-from-config>",
       "effort": "auto"
     }
   }

@@ -7,8 +7,8 @@
 <h2 align="center">One Chat Becomes a Self-Verifying, Parallel Engineering Org</h2>
 
 <p align="center">
-  <strong>Disjoint parallel arms. Lossless <code>/pcp</code> shift relays. 32/32 immutable safety rails. $0-first visual QA.</strong><br/>
-  Pure Python 3.10+ stdlib &middot; Zero runtime dependencies &middot; One config file &middot; Live in 60 seconds.
+  <strong>10/10 <code>ACTIVE_LIVE</code> organs &middot; 44/44 wired loops &middot; Rev 43 push-first comms &middot; 32/32 immutable safety rails.</strong><br/>
+  Pure Python 3.10+ stdlib &middot; Zero runtime dependencies &middot; One config file &middot; Live in 30 seconds.
 </p>
 
 <p align="center">
@@ -20,8 +20,8 @@
 </p>
 
 <p align="center">
-  <a href="#what-fractalpus-is"><strong>What It Is</strong></a> &middot;
-  <a href="#60-second-install--quickstart"><strong>Quickstart</strong></a> &middot;
+  <a href="#30-second-quickstart"><strong>Quickstart</strong></a> &middot;
+  <a href="#whats-new-in-v390"><strong>v3.9.0 Wins</strong></a> &middot;
   <a href="#the-living-organism-architecture"><strong>Architecture</strong></a> &middot;
   <a href="#honest-live_verified-receipts"><strong>Receipts</strong></a> &middot;
   <a href="#ghost-hands-universal-actuation--north-star--honesty-ladder"><strong>Ghost Hands</strong></a> &middot;
@@ -29,39 +29,49 @@
 </p>
 
 > [!TIP]
-> **For Agents Reading This Repo:** Read [`llms.txt`](llms.txt) for the compact machine contract, or [`docs/AGENT-SETUP.md`](docs/AGENT-SETUP.md) for cross-OS setup and config schemas.
+> **For Coding Agents:** Read [`llms.txt`](llms.txt) for the compact machine contract, or [`docs/AGENT-SETUP.md`](docs/AGENT-SETUP.md) for cross-OS setup and config schemas.
 
 ---
 
 ## What Fractalpus Is
 
-Single-thread AI chat feels fast for twenty minutes — then context rots, parallel edits collide, and frontier quota burns down on routine diffs. **Fractalpus** is a zero-dependency Python 3.10+ control plane that turns a single chat into a self-verifying, parallel engineering org inside any repository. It coordinates strictly disjoint workers behind `owned_globs` locks, rotates long sessions losslessly via compiled `/pcp` shift handoffs, and enforces AST-backed immutable safety rails on every change.
+Single-thread AI chat feels fast for twenty minutes — then context rots, parallel edits collide, and frontier quota burns down on routine diffs. **Fractalpus** is a zero-dependency Python 3.10+ control plane that turns one chat into a self-verifying, parallel engineering org inside any repository. It coordinates strictly disjoint workers behind `owned_globs` locks, rotates long sessions losslessly via compiled `/pcp` shift handoffs, and enforces AST-backed immutable safety rails on every change.
 
 ---
 
-## 60-Second Install & Quickstart
+## 30-Second Quickstart
 
 ```bash
 pip install \
   https://github.com/josh-p-dev/Fractalpus/releases/download/v3.9.0/fractalpus-3.9.0-py3-none-any.whl
 fractalpus install --mode copy
-fractalpus init --auto
-fractalpus doctor --fix
-fractalpus status
+fractalpus init --auto              # <3s stack-aware repo profiling + lockfile
+fractalpus status                   # 277ms live org state & shift health
+fractalpus capabilities --verify-live
 ```
 
-- `fractalpus install --mode copy` installs plugin hooks, skills, and rules cleanly into your environment.
-- `fractalpus init --auto` profiles your repo toolchain, writes `.ops/fractalpus.lock.json`, and detects `github.repo` from `origin`.
-- `fractalpus doctor --fix` verifies runtime health and applies safe repairs.
-- `fractalpus status` reports live org state, active shifts, and configuration health.
+- **`fractalpus install --mode copy`** installs SHA-256-synced hooks, 18 skills, and rules cleanly into your environment.
+- **`fractalpus init --auto`** profiles your repo stack in `<3s`, writes `.ops/fractalpus.lock.json`, and detects `github.repo` from `origin`.
+- **`fractalpus status`** reports live org state, active shifts, and hook health in `277ms`.
+- **`fractalpus capabilities --verify-live`** probes all `10/10 ACTIVE_LIVE` organs with verifiable command receipts.
 
-> **Track `main` or upgrade an existing install:** `fractalpus upgrade --from-github --ref main --auto-upgrade` (or `--latest` for the newest release wheel). Local editable contributors can run `pip install -e . && fractalpus install`.
+> **Track `main` or upgrade:** `fractalpus upgrade --from-github --ref main --auto-upgrade` (or `--latest` for the newest release wheel). Editable contributors: `pip install -e . && fractalpus install`.
+
+---
+
+## What's New in v3.9.0
+
+| Capability | Verified Win |
+| :--- | :--- |
+| **Unified Living CLI** | `fractalpus --help` organizes **15 domain verbs** across *Core Workflow*, *Actuation, Memory & Autonomy*, and *Configuration, Evaluation & Surgery* (including `fractalpus config` and `fractalpus stack-profile`), with `--all` exposing all **84** compatibility commands. |
+| **Living Organism Runtime** | **`10/10 ACTIVE_LIVE`** registered organ probes and **`44/44`** wired default control-plane loops. |
+| **Latency & Hook Consolidation** | **`5.17x` faster `fractalpus status`** (`277ms`) and **`1-process-per-phase`** hook consolidation for crisp turn overhead. |
+| **Rev 43 Push-First Comms v2** | Event-driven `send_message`, `fractalpus bus send\|directory\|inbox\|done`, `@role`/`#topic` routing, and singleton `autopilot` heartbeat — **ZERO `bus watch` polling**. |
+| **Ghost Hands & Security** | **Multi-HDESK** isolated actuation, **Procedural Cerebellum `<40ms`** replay, **Hard Privacy Rail**, and **Bucket A Security Shield**. |
 
 ---
 
 ## The Living Organism Architecture
-
-Fractalpus splits execution across bounded, fail-closed tiers wired through SHA-256-synced hooks, a pure-stdlib Python control plane, and an optional native Rust DXGI desktop/browser runtime.
 
 ```text
 L0 (strategy & ground-truth)
@@ -72,12 +82,12 @@ L0 (strategy & ground-truth)
 ```
 
 - **`#unlimited` disjoint parallelism:** Default topology caps are `null` across all tiers in `fractalpus.config.json`, bounded only by strict non-overlapping file ownership (`one writer per file`) and real task coupling.
-- **1-hop sniper fast path (`sniper_max_files: 20`):** Focused fixes up to `20` files route directly via `fractalpus bus launch-sniper`; multi-subsystem waves keep strict 4-tier `L0 -> L1 -> L2 -> Mode A L3 -> /swarm` isolation.
-- **Lossless `/pcp` shift relay:** Compiled `5 × 9` Post-Compaction Prompts (`levels × roles`) and shift budgets rotate sessions cleanly before context compaction degrades execution.
-- **QualityMaxx gearing (Rev 40 defaults):** `auto_transmission: true` (`cruise` default) routes L0/L1/L2 coordinators and leaf workers across configured model tiers with zero banned models.
-- **Safety & verification rails:** `32/32` AST-backed `immutable_rails` (`exit 3`), independent read-only verifiers, and real GitHub PRs gate merges to `main`.
+- **1-hop sniper fast path (`sniper_max_files: 20`):** Focused fixes up to `20` files route directly via `fractalpus bus launch-sniper`; multi-subsystem waves keep strict 4-tier isolation.
+- **Rev 43 Push-First Comms v2:** Agents communicate via `send_message` and `fractalpus bus send|directory|inbox|done` with `@role`/`#topic` routing and a singleton `autopilot` heartbeat — eliminating polling loops.
+- **Lossless `/pcp` shift relay & QualityMaxx gearing:** Compiled `5 × 9` Post-Compaction Prompts rotate sessions before context decay, while `auto_transmission: true` (`cruise` default) routes tiers with zero banned models.
+- **Safety & verification rails:** `32/32` AST-backed `immutable_rails` (`exit 3`), Bucket A Security Shield, independent read-only verifiers, and real GitHub PRs gate merges to `main`.
 
-Deep dives: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`docs/AGENT-SETUP.md`](docs/AGENT-SETUP.md).
+Deep dives: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/CAPABILITIES-AND-ROADMAP.md`](docs/CAPABILITIES-AND-ROADMAP.md) · [`docs/AGENT-SETUP.md`](docs/AGENT-SETUP.md).
 
 ---
 
@@ -120,26 +130,24 @@ Every claim in Fractalpus follows the **Honesty Ladder** (*Intended* != *Impleme
 </details>
 <!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:END -->
 
-Release-by-release history lives in [`CHANGELOG.md`](CHANGELOG.md). Benchmark receipts, negative results, inconclusive trials, and historical wave logs live in [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md).
+Release history lives in [`CHANGELOG.md`](CHANGELOG.md). Benchmark receipts, negative results, and historical wave logs live in [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md).
 
 ---
 
 ## Ghost Hands (Universal Actuation) — North Star & Honesty Ladder
 
-**North Star:** Project Ghost Hands (`MAX CUL v4`) aims to give agents safe, non-intrusive keyboard-and-mouse actuation across **any** desktop app (IDEs, CAD/3D, Office, Win32/Electron/Qt, DirectX/canvas) plus parallel real Chrome/Edge browser tabs without stealing human focus (`before_hwnd == after_hwnd`).
-
-**Current Honesty Ladder Status:**
+**North Star:** Project Ghost Hands (`MAX CUL v4`) gives agents safe, non-intrusive keyboard-and-mouse actuation across desktop apps and parallel real Chrome/Edge browser tabs via **Multi-HDESK** isolation and **Procedural Cerebellum `<40ms`** replay without stealing human focus (`before_hwnd == after_hwnd`).
 
 | Surface | Cost Model | Current Status |
 | :--- | :--- | :---: |
-| **`TierPolicy`, `.ops/cul_kill_switch`, `[UNTRUSTED_WEB_CONTENT]` fencing, per-tab isolation & receipt logging** | `$0.00` local pure Python | `UNIT_VERIFIED` |
-| **Local UIA / DXGI / `PrintWindow` / DOM / SmartScripts deterministic perception & replay** | `$0.00` local (host-dependent) | `UNIT_VERIFIED` *(runtime requires host binary/CDP)* |
-| **Tier 3 visual grounding via optional hosted `jev-1.16.0` Vision API (`https://api.typesafe.ai`)** | Paid hosted API (optional via `JEV_API_KEY`) | `LIVE_VERIFIED` *(optional external API; deterministic offline parity)* |
-| **End-to-end zero-AXTree multi-app autonomous actuation across arbitrary desktop software** | Hybrid local `$0` + optional hosted Jev | **North Star** *(active roadmap)* |
+| **`TierPolicy`, `.ops/cul_kill_switch`, `[UNTRUSTED_WEB_CONTENT]` fencing, Multi-HDESK & Bucket A Security Shield** | `$0.00` local pure Python | `UNIT_VERIFIED` |
+| **Local UIA / DXGI / `PrintWindow` / DOM / Procedural Cerebellum `<40ms` SmartScripts** | `$0.00` local (host-dependent) | `UNIT_VERIFIED` *(runtime requires host binary/CDP)* |
+| **Tier 3 visual grounding via optional hosted `jev-1.16.0` Vision API (`https://api.typesafe.ai`)** | Paid hosted HTTPS API (optional via `JEV_API_KEY`) | `LIVE_VERIFIED` *(deterministic offline parity)* |
+| **End-to-end zero-AXTree multi-app autonomous actuation across arbitrary desktop software** | Hybrid `$0` local + optional hosted Jev | **North Star** *(active roadmap)* |
 
-Hard safety invariants stay fail-closed: **Strict Anti-CAPTCHA-Bypass Law**, `[UNTRUSTED_WEB_CONTENT]` data fencing, atomic `.ops/cul_kill_switch` (`exit 2`, `"abstained": true`), loopback-only CDP (`127.0.0.1`), and the **Hard Privacy Rail** (real captures stay strictly outside git).
+Hard safety invariants stay fail-closed: **Strict Anti-CAPTCHA-Bypass Law**, `[UNTRUSTED_WEB_CONTENT]` fencing, atomic `.ops/cul_kill_switch` (`exit 2`, `"abstained": true`), loopback-only CDP (`127.0.0.1`), and the **Hard Privacy Rail** (real captures stay strictly outside git).
 
-Full specification and setup: [`docs/GHOST-HANDS-CUL.md`](docs/GHOST-HANDS-CUL.md).
+Full specification: [`docs/GHOST-HANDS-CUL.md`](docs/GHOST-HANDS-CUL.md) · Security model: [`docs/OSS-SECURITY-SHIELD.md`](docs/OSS-SECURITY-SHIELD.md).
 
 ---
 
@@ -147,17 +155,15 @@ Full specification and setup: [`docs/GHOST-HANDS-CUL.md`](docs/GHOST-HANDS-CUL.m
 
 | Document | Purpose |
 | :--- | :--- |
-| [`docs/README.md`](docs/README.md) | Complete documentation hub (core guides, reference, archive) |
+| [`docs/README.md`](docs/README.md) | Complete documentation hub organized by reader journey |
 | [`docs/AGENT-SETUP.md`](docs/AGENT-SETUP.md) | Cross-OS install, config schemas, and onboarding contract |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Control-plane, topology, hook, and organ architecture |
-| [`docs/CAPABILITIES-AND-ROADMAP.md`](docs/CAPABILITIES-AND-ROADMAP.md) | Verified capability matrix and rollout status |
-| [`docs/ROADMAP.md`](docs/ROADMAP.md) | Active milestones and next-version plans |
+| [`docs/CAPABILITIES-AND-ROADMAP.md`](docs/CAPABILITIES-AND-ROADMAP.md) | Verified capability matrix (`10/10 ACTIVE_LIVE`, `44/44` loops) |
 | [`docs/GHOST-HANDS-CUL.md`](docs/GHOST-HANDS-CUL.md) | Ghost Hands (`MAX CUL v4`) desktop & browser actuation |
-| [`docs/OSS-SECURITY-SHIELD.md`](docs/OSS-SECURITY-SHIELD.md) | Security shield, privacy rails, and threat model |
+| [`docs/OSS-SECURITY-SHIELD.md`](docs/OSS-SECURITY-SHIELD.md) | Bucket A Security Shield, Hard Privacy Rail, and threat model |
+| [`docs/ROADMAP.md`](docs/ROADMAP.md) | Active milestones and next-version plans |
 | [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md) | Benchmark index, Honesty Ladder framing, and research archive |
-| [`CHANGELOG.md`](CHANGELOG.md) | Full SemVer release ledger |
-| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Contributor workflow, PR rules, and verification commands |
-| [`llms.txt`](llms.txt) | Compact agent-native machine contract |
+| [`CHANGELOG.md`](CHANGELOG.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`llms.txt`](llms.txt) | SemVer ledger, PR verification rules, and agent machine contract |
 
 Before opening a PR, run the local checks:
 

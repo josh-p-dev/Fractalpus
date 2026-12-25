@@ -275,6 +275,7 @@ def test_org_bus_launch_one_happy_path_and_repo_root_project_id(
 def test_org_bus_launch_one_gh_issue_binding_and_no_gh_issue(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     _clear_org_env(monkeypatch)
     repo = tmp_path / "repo"
@@ -319,23 +320,32 @@ def test_org_bus_launch_one_gh_issue_binding_and_no_gh_issue(
         str(shifts_dir),
     ]
 
-    # Missing both --epic and --issue fails before RPC call
+    # Missing both --epic and --issue fails before RPC call with structured BusUserError (exit 2)
     monkeypatch.setattr(sys, "argv", base_argv)
-    with pytest.raises(ValueError, match="missing --epic and --issue"):
-        org_bus.main()
+    assert org_bus.main() == 2
     assert called["count"] == 0
+    err = json.loads(capsys.readouterr().err.strip().splitlines()[-1])
+    assert err["ok"] is False
+    assert err["error_type"] == "BusUserError"
+    assert "missing --epic and --issue" in err["error"]
 
-    # Missing --issue only fails
+    # Missing --issue only fails with structured BusUserError (exit 2)
     monkeypatch.setattr(sys, "argv", base_argv + ["--epic", "4"])
-    with pytest.raises(ValueError, match="missing --issue"):
-        org_bus.main()
+    assert org_bus.main() == 2
     assert called["count"] == 0
+    err = json.loads(capsys.readouterr().err.strip().splitlines()[-1])
+    assert err["ok"] is False
+    assert err["error_type"] == "BusUserError"
+    assert "missing --issue" in err["error"]
 
-    # Missing --epic only fails
+    # Missing --epic only fails with structured BusUserError (exit 2)
     monkeypatch.setattr(sys, "argv", base_argv + ["--issue", "12"])
-    with pytest.raises(ValueError, match="missing --epic"):
-        org_bus.main()
+    assert org_bus.main() == 2
     assert called["count"] == 0
+    err = json.loads(capsys.readouterr().err.strip().splitlines()[-1])
+    assert err["ok"] is False
+    assert err["error_type"] == "BusUserError"
+    assert "missing --epic" in err["error"]
 
     # --no-gh-issue allows repo-meta chore launch without --epic/--issue
     monkeypatch.setattr(sys, "argv", base_argv + ["--no-gh-issue"])
@@ -1353,11 +1363,14 @@ def test_org_bus_launch_one_l3_inheritance_and_l4_reject(
         org_bus.main()
     assert calls == []
 
-    # L3 without --issue or --parent-issue rejected before RPC
+    # L3 without --issue or --parent-issue rejected before RPC with structured BusUserError (exit 2)
     monkeypatch.setattr(sys, "argv", base + ["--level", "L3", "--epic", "83"])
-    with pytest.raises(ValueError, match="missing --issue or --parent-issue"):
-        org_bus.main()
+    assert org_bus.main() == 2
     assert calls == []
+    err = json.loads(capsys.readouterr().err.strip().splitlines()[-1])
+    assert err["ok"] is False
+    assert err["error_type"] == "BusUserError"
+    assert "missing --issue or --parent-issue" in err["error"]
 
     # L3 with --parent-issue inherits parent Epic without setting no_gh_issue=True
     monkeypatch.setattr(
@@ -2294,6 +2307,76 @@ def test_gh_board_check_disjoint_fails_before_resolve_repo(
     assert "ep1" in err_out and "ep2" in err_out
     assert "Epic One" in err_out and "Epic Two" in err_out
     assert gh_calls == []
+
+
+def test_bus_launch_missing_issue_binding_returns_structured_bus_user_error(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True)
+    (ops_dir / "fractalpus.json").write_text(
+        json.dumps({"github": {"repo": "acme/demo", "enforce_issue_binding": True}}),
+        encoding="utf-8",
+    )
+    brief = tmp_path / "brief.md"
+    brief.write_text("# Task\nDo a thing.\n", encoding="utf-8")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "conversations": [
+                    {
+                        "slot": "l2_missing_issue",
+                        "title": "Missing issue binding",
+                        "level": "L2",
+                        "role": "builder",
+                        "brief_file": str(brief),
+                        "owned_globs": ["src/demo.py"],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(REPO_ROOT / "scripts" / "org_bus.py"),
+            "launch",
+            "--manifest",
+            str(manifest),
+            "--repo-root",
+            str(tmp_path),
+            "--ignore-disk-guard",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 2
+    assert "Traceback" not in proc.stderr
+    assert "Traceback" not in proc.stdout
+    payload = json.loads(proc.stderr.strip().splitlines()[-1])
+    assert payload["ok"] is False
+    assert payload["error_type"] == "BusUserError"
+    assert "missing --epic and --issue" in payload["error"]
+    hint = payload["hint"]
+    assert "--epic <N> --issue <M>" in hint
+    assert "--standalone-issue <M>" in hint
+    assert "--no-gh-issue" in hint
+
+
+def test_org_bus_normalize_task_family_rejects_numeric_issue_ids() -> None:
+    assert org_bus.normalize_task_family("1749") == "general"
+    assert org_bus.normalize_task_family("#1901") == "general"
+    assert org_bus.normalize_task_family(1974) == "general"
+    assert org_bus.normalize_task_family("") == "general"
+    assert org_bus.normalize_task_family(None) == "general"
+    assert org_bus.normalize_task_family("bus-launch-ux") == "bus-launch-ux"
+    assert org_bus.normalize_task_family("cellular_kernel") == "cellular_kernel"
+
 
 
 

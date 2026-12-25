@@ -1,0 +1,1 @@
+"""Fractalpus economics package."""

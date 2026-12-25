@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import stat
@@ -220,6 +221,132 @@ def _create_junction(src: Path, dst: Path) -> None:
         raise OSError(f"mklink /J failed: {detail}")
 
 
+def _fsync_dir_best_effort(directory: Path) -> None:
+    """Best-effort directory fsync for POSIX filesystems; no-op where unsupported."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        fd = os.open(str(directory), flags)
+    except (OSError, AttributeError):
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _atomic_write_bytes_durable(dst: Path, data: bytes) -> None:
+    """Atomically write *data* to *dst* via sibling temp file + flush + os.fsync + os.replace."""
+    dst_path = Path(dst)
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(dst_path.parent),
+            prefix=f".{dst_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            tmp_file.write(data)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_path, dst_path)
+        tmp_path = None
+        _fsync_dir_best_effort(dst_path.parent)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
+def _atomic_copy_file_durable(
+    src: str | os.PathLike[str],
+    dst: str | os.PathLike[str],
+    *,
+    follow_symlinks: bool = True,
+) -> str:
+    """Crash-resilient copy_function: sibling temp + flush + os.fsync + copystat + os.replace."""
+    src_path = Path(src)
+    dst_path = Path(dst)
+    if dst_path.is_dir():
+        dst_path = dst_path / src_path.name
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if not follow_symlinks and os.path.islink(src_path):
+        link_target = os.readlink(src_path)
+        tmp_link = dst_path.parent / f".{dst_path.name}.{os.getpid()}-{os.urandom(4).hex()}.tmp"
+        try:
+            os.symlink(link_target, tmp_link)
+            os.replace(tmp_link, dst_path)
+        except BaseException:
+            try:
+                tmp_link.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        return str(dst_path)
+
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(dst_path.parent),
+            prefix=f".{dst_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            with open(src_path, "rb") as src_file:
+                shutil.copyfileobj(src_file, tmp_file, length=1024 * 1024)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        try:
+            shutil.copystat(src_path, tmp_path, follow_symlinks=follow_symlinks)
+        except OSError:
+            pass
+        os.replace(tmp_path, dst_path)
+        tmp_path = None
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+    return str(dst_path)
+
+
+def _validate_staged_plugin_manifest(staged_dir: Path, src_resolved: Path) -> tuple[bool, str]:
+    """Fail-closed validation that staged plugin.json is non-empty, NUL-free, and valid JSON."""
+    manifest_path = staged_dir / "plugin.json"
+    if not manifest_path.is_file():
+        return False, f"staged copy missing plugin.json: {src_resolved}"
+    try:
+        raw = manifest_path.read_bytes()
+    except OSError as exc:
+        return False, f"failed to read staged plugin.json: {exc}"
+    if not raw or not raw.strip():
+        return False, f"staged plugin.json is empty: {manifest_path}"
+    if b"\x00" in raw:
+        return False, f"staged plugin.json contains NUL bytes: {manifest_path}"
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return False, f"staged plugin.json is invalid JSON: {exc}"
+    if not isinstance(parsed, dict):
+        return False, f"staged plugin.json must be a JSON object: {manifest_path}"
+    return True, ""
+
+
 def _prompt_with_default(label: str, default: str = "") -> str:
     """Prompt interactively via input(), falling back cleanly on blank input or EOF."""
     prompt = f"{label} [{default}]: " if default else f"{label}: "
@@ -309,34 +436,51 @@ def _install_plugin_target(
         except OSError as exc:
             return False, "error", f"failed to create symlink fallback for junction ({exc})"
 
-    # P1-A1: Atomic sibling staging & swap for copy mode (with Windows sharing-error fallback).
+    # P1-A1 + #2204: Durable atomic sibling staging & swap for copy mode (with Windows sharing-error fallback).
     ignore = shutil.ignore_patterns(*_COPY_IGNORE_PATTERNS)
     staged_dir = Path(
         tempfile.mkdtemp(prefix=f".{dst_abs.name}.staging-", dir=str(dst_abs.parent))
     )
     backup_dir: Path | None = None
     try:
-        shutil.copytree(src_resolved, staged_dir, ignore=ignore, dirs_exist_ok=True)
-        if not (staged_dir / "plugin.json").is_file():
-            return False, "error", f"staged copy missing plugin.json: {src_resolved}"
+        shutil.copytree(
+            src_resolved,
+            staged_dir,
+            ignore=ignore,
+            dirs_exist_ok=True,
+            copy_function=_atomic_copy_file_durable,
+        )
+        manifest_ok, manifest_err = _validate_staged_plugin_manifest(staged_dir, src_resolved)
+        if not manifest_ok:
+            return False, "error", manifest_err
+        _fsync_dir_best_effort(staged_dir)
 
         if not dst_exists:
             try:
                 os.replace(staged_dir, dst_abs)
             except OSError as exc:
                 if _is_win_sharing_error(exc):
-                    shutil.copytree(staged_dir, dst_abs, dirs_exist_ok=True)
+                    shutil.copytree(
+                        staged_dir,
+                        dst_abs,
+                        dirs_exist_ok=True,
+                        copy_function=_atomic_copy_file_durable,
+                    )
+                    _fsync_dir_best_effort(dst_abs)
+                    _fsync_dir_best_effort(dst_abs.parent)
                     return (
                         True,
                         "copy",
                         f"copied {src_resolved} -> {dst_abs} (in-place fallback after lock: {exc})",
                     )
                 raise
+            _fsync_dir_best_effort(dst_abs.parent)
             return True, "copy", f"copied {src_resolved} -> {dst_abs}"
 
         if dst_is_link:
             _remove_install_target(dst_abs)
             os.replace(staged_dir, dst_abs)
+            _fsync_dir_best_effort(dst_abs.parent)
             return True, "copy", f"copied {src_resolved} -> {dst_abs}"
 
         backup_dir = dst_abs.parent / f".{dst_abs.name}.backup-{os.getpid()}-{os.urandom(4).hex()}"
@@ -344,7 +488,14 @@ def _install_plugin_target(
             os.rename(dst_abs, backup_dir)
         except OSError as exc:
             if _is_win_sharing_error(exc):
-                shutil.copytree(staged_dir, dst_abs, dirs_exist_ok=True)
+                shutil.copytree(
+                    staged_dir,
+                    dst_abs,
+                    dirs_exist_ok=True,
+                    copy_function=_atomic_copy_file_durable,
+                )
+                _fsync_dir_best_effort(dst_abs)
+                _fsync_dir_best_effort(dst_abs.parent)
                 return (
                     True,
                     "copy",
@@ -364,7 +515,14 @@ def _install_plugin_target(
             except OSError as rb_exc:
                 rollback_err = rb_exc
             if _is_win_sharing_error(swap_exc) and rollback_err is None:
-                shutil.copytree(staged_dir, dst_abs, dirs_exist_ok=True)
+                shutil.copytree(
+                    staged_dir,
+                    dst_abs,
+                    dirs_exist_ok=True,
+                    copy_function=_atomic_copy_file_durable,
+                )
+                _fsync_dir_best_effort(dst_abs)
+                _fsync_dir_best_effort(dst_abs.parent)
                 return (
                     True,
                     "copy",
@@ -377,6 +535,8 @@ def _install_plugin_target(
                     f"failed to activate staged copy at {dst_abs} ({swap_exc}) and rollback failed ({rollback_err})",
                 )
             return False, "error", f"failed to activate staged copy at {dst_abs} (rolled back): {swap_exc}"
+
+        _fsync_dir_best_effort(dst_abs.parent)
 
         # Swap succeeded; clean up backup directory (warn if Windows still holds a handle).
         try:
@@ -421,6 +581,10 @@ BACKWARD_COMPAT_EXPORTS: tuple[str, ...] = (
     "_rmtree_safe",
     "_remove_install_target",
     "_create_junction",
+    "_fsync_dir_best_effort",
+    "_atomic_write_bytes_durable",
+    "_atomic_copy_file_durable",
+    "_validate_staged_plugin_manifest",
     "_prompt_with_default",
     "_install_plugin_target",
 )

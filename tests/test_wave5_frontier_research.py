@@ -36,6 +36,7 @@ EXPECTED_SKILLS: tuple[str, ...] = (
     "borax-party",
     "chief-of-staff",
     "cul",
+    "exorcise",
     "gh-board",
     "init-org",
     "l0",

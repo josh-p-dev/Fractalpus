@@ -1587,6 +1587,151 @@ def _build_selection_result(
     }
 
 
+_CLI_ADDITIVE_MAX_LINES = 80
+_CLI_ADDITIVE_UNSAFE_TOKENS: tuple[str, ...] = (
+    "subprocess",
+    "os.system",
+    "eval(",
+    "exec(",
+    "hooks/",
+    "org_bus",
+    "safety_rails",
+    "immutable_rails",
+)
+
+
+def _is_path_in_git_ref(
+    repo_root: Path,
+    git_ref: str,
+    rel_path: str,
+    runner: RunnerFn = default_runner,
+) -> bool:
+    """Return True if rel_path exists at git_ref (fails closed to True on error)."""
+    try:
+        proc = runner(
+            ["git", "-C", str(repo_root), "cat-file", "-e", f"{git_ref}:{rel_path}"],
+            DEFAULT_GH_TIMEOUT_SECONDS,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return True
+
+
+def _is_blast_radius_or_deleted_fallback(fail_closed_reason: str | None) -> bool:
+    """Return True for init blast-radius or deleted_module fail-closed reasons."""
+    if not isinstance(fail_closed_reason, str):
+        return False
+    return fail_closed_reason.startswith("blast_radius_tests:fractalpus/__init__.py:") or (
+        fail_closed_reason.startswith("deleted_module:")
+    )
+
+
+def _collect_scoped_override_targets(
+    root: Path,
+    normalized: list[str],
+    remaining_files: list[str],
+    fast_targets: set[str],
+    repo_graph_tests: list[str],
+) -> list[str]:
+    """Collect existing targeted test files for a scoped blast-radius override."""
+    candidates: set[str] = set()
+    for p in normalized:
+        if p.startswith("tests/") and p.endswith(".py") and (root / p).is_file():
+            candidates.add(p)
+    for p in remaining_files:
+        if not p.endswith(".py"):
+            continue
+        is_test = p.startswith("tests/") or p.rsplit("/", 1)[-1].startswith("test_")
+        if not is_test:
+            matching_test = f"tests/test_{Path(p).stem}.py"
+            if (root / matching_test).is_file():
+                candidates.add(matching_test)
+    for t in repo_graph_tests:
+        if (root / t).is_file():
+            candidates.add(t)
+    for t in fast_targets:
+        if (root / t).is_file():
+            candidates.add(t)
+    for t in ALWAYS_ON_INVARIANT_TESTS:
+        if (root / t).is_file():
+            candidates.add(t)
+    return sorted(candidates)
+
+
+def _can_override_init_blast_radius(
+    root: Path,
+    normalized: list[str],
+    remaining_files: list[str],
+    configured_globs: list[str],
+    base_ref: str | None,
+    runner: RunnerFn = default_runner,
+) -> bool:
+    """Return True iff it is safe to override an __init__.py blast-radius fallback."""
+    if "fractalpus/__init__.py" in normalized or "fractalpus/__init__.py" in remaining_files:
+        return False
+    allowed_doc_suffixes = (".md", ".txt", ".rst", ".svg")
+    for p in remaining_files:
+        if _is_high_risk_path(p, configured_globs) or _is_conftest_path(p):
+            return False
+        if not (p.endswith(".py") or p.endswith(allowed_doc_suffixes)):
+            return False
+        if p.endswith(".py"):
+            is_test = p.startswith("tests/") or p.rsplit("/", 1)[-1].startswith("test_")
+            if not is_test and not (root / p).is_file():
+                if base_ref:
+                    if _is_path_in_git_ref(root, base_ref, p, runner=runner):
+                        return False
+                else:
+                    matching_test = f"tests/test_{Path(p).stem}.py"
+                    if matching_test not in normalized:
+                        return False
+    return True
+
+
+def _is_additive_only_cli_diff(
+    repo_root: Path,
+    base_ref: str | None,
+    head_ref: str | None,
+    runner: RunnerFn = default_runner,
+) -> bool:
+    """Return True iff fractalpus/cli.py diff is strictly additive, small, and token-safe."""
+    if not base_ref or not head_ref:
+        return False
+    try:
+        proc = runner(
+            [
+                "git",
+                "-C",
+                str(repo_root),
+                "diff",
+                "-U0",
+                f"{base_ref}...{head_ref}",
+                "--",
+                "fractalpus/cli.py",
+            ],
+            DEFAULT_GH_TIMEOUT_SECONDS,
+        )
+    except Exception:
+        return False
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return False
+    added_lines = 0
+    deleted_lines = 0
+    for line in proc.stdout.splitlines():
+        if line.startswith("+++") or line.startswith("---"):
+            continue
+        if line.startswith("+"):
+            added_lines += 1
+            content = line[1:]
+            if any(token in content for token in _CLI_ADDITIVE_UNSAFE_TOKENS):
+                return False
+        elif line.startswith("-"):
+            deleted_lines += 1
+    if deleted_lines != 0 or not (0 < added_lines <= _CLI_ADDITIVE_MAX_LINES):
+        return False
+    return True
+
+
 def select_impacted_tests(
     repo_root: Path | str,
     changed_files: list[str],
@@ -1687,6 +1832,12 @@ def select_impacted_tests(
         )
 
     high_risk_matches = [p for p in normalized if _is_high_risk_path(p, configured_globs)]
+    cli_additive_bypass = False
+    if high_risk_matches == ["fractalpus/cli.py"] and _is_additive_only_cli_diff(
+        root, base_ref, head_ref, runner=runner
+    ):
+        cli_additive_bypass = True
+        high_risk_matches = []
     if high_risk_matches:
         hr_pytest_targets = (
             ["tests"]
@@ -1753,6 +1904,10 @@ def select_impacted_tests(
     fast_targets: set[str] = set()
     remaining_files: list[str] = []
     for path_str in normalized:
+        if cli_additive_bypass and path_str == "fractalpus/cli.py":
+            if (root / "tests/test_cli_wiring.py").is_file():
+                fast_targets.add("tests/test_cli_wiring.py")
+            continue
         mapped = _fast_path_targets_for_file(path_str, version_only_set)
         if mapped is not None:
             for candidate in mapped:
@@ -1762,6 +1917,34 @@ def select_impacted_tests(
             remaining_files.append(path_str)
 
     if not remaining_files and not polyglot_ecosystems:
+        if cli_additive_bypass:
+            for invariant_test in ALWAYS_ON_INVARIANT_TESTS:
+                if (root / invariant_test).is_file():
+                    fast_targets.add(invariant_test)
+            selected_fast = sorted(fast_targets)
+            receipt = {
+                **_receipt_fields_from_inc(None),
+                "selected_tests": list(selected_fast),
+                "full_suite": False,
+            }
+            return _build_selection_result(
+                ci_path="ast_scoped",
+                full_matrix_required=False,
+                reason=(
+                    "Additive-only fractalpus/cli.py subcommand diff bypassed full matrix; "
+                    f"running {len(selected_fast)} targeted test(s)."
+                ),
+                changed_files=normalized,
+                pytest_targets=selected_fast,
+                high_risk_matches=[],
+                impacted_packages=impacted_packages,
+                polyglot_commands=polyglot_commands,
+                ecosystem_checks=ecosystem_checks,
+                receipt=receipt,
+                repo_graph_used=False,
+                repo_graph_tests=[],
+                version_only_metadata_files=version_only_metadata_files,
+            )
         if fast_targets:
             selected_fast = sorted(fast_targets)
             reason = f"Docs/assets/release fast path matched {len(selected_fast)} test file(s)."
@@ -1917,6 +2100,43 @@ def select_impacted_tests(
         targets.update(rg_tests)
 
     if fallback_full:
+        if _is_blast_radius_or_deleted_fallback(
+            receipt.get("fail_closed_reason")
+        ) and _can_override_init_blast_radius(
+            root,
+            normalized,
+            remaining_files,
+            configured_globs,
+            base_ref,
+            runner=runner,
+        ):
+            override_targets = _collect_scoped_override_targets(
+                root, normalized, remaining_files, fast_targets, repo_graph_tests
+            )
+            if override_targets:
+                return _build_selection_result(
+                    ci_path="ast_scoped",
+                    full_matrix_required=False,
+                    reason=(
+                        "Scoped override avoided fractalpus/__init__.py blast-radius fallback "
+                        f"({receipt.get('fail_closed_reason')}); "
+                        f"running {len(override_targets)} targeted test(s)."
+                    ),
+                    changed_files=normalized,
+                    pytest_targets=override_targets,
+                    high_risk_matches=[],
+                    impacted_packages=impacted_packages,
+                    polyglot_commands=polyglot_commands,
+                    ecosystem_checks=ecosystem_checks,
+                    receipt={
+                        **receipt,
+                        "full_suite": False,
+                        "selected_tests": list(override_targets),
+                    },
+                    repo_graph_used=repo_graph_used,
+                    repo_graph_tests=repo_graph_tests,
+                    version_only_metadata_files=version_only_metadata_files,
+                )
         return _build_selection_result(
             ci_path="full_matrix",
             full_matrix_required=True,

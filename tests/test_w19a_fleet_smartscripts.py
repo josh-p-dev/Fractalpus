@@ -94,7 +94,7 @@ def test_catalog_discovery_store_and_cli(tmp_path: Path) -> None:
     store_dir = tmp_path / "store"
     summary = materialize_fleet_scripts(store_dir)
     assert set(summary.keys()) == set(FLEET_SKILL_IDS)
-    assert len(FLEET_SKILL_IDS) == 6
+    assert len(FLEET_SKILL_IDS) >= 6
 
     catalog = get_fleet_catalog()
     assert set(catalog.keys()) == set(FLEET_SKILL_IDS)

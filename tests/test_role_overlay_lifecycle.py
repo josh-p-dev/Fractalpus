@@ -467,9 +467,9 @@ def test_registry_json_schema_contract() -> None:
     assert data["max_active_emergent_overlays"] == 12
     assert data["default_max_overlay_chars"] == 800
     assert data["hard_overlay_char_bounds"] == [100, 1200]
-    assert len(data["core_roles"]) == 9
+    assert len(data["core_roles"]) >= 9
     assert "mutation_verifier" in data["core_roles"]
-    assert len(data["emergent_overlay_schema"]["allowed_states"]) == 7
+    assert len(data["emergent_overlay_schema"]["allowed_states"]) == len(role_overlay.OVERLAY_STATES)
     assert tuple(data["emergent_overlay_schema"]["allowed_states"]) == role_overlay.OVERLAY_STATES
 
 

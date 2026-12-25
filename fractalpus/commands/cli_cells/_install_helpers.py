@@ -1,0 +1,426 @@
+"""Filesystem and install-mode helpers for Fractalpus CLI cells."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from fractalpus.commands.cli_cells._shared import _cli_attr, _read_plugin_meta
+
+
+def _default_plugins_parent_dir() -> Path:
+    return Path.home() / ".gemini" / "config" / "plugins"
+
+
+def _default_plugins_dir() -> Path:
+    return _cli_attr("_default_plugins_parent_dir", _default_plugins_parent_dir)() / "fractalpus"
+
+
+def _absolute_no_follow(raw: Path) -> Path:
+    """Return an absolute path without resolving a final symlink/junction component."""
+    expanded = raw.expanduser()
+    if expanded.name:
+        return expanded.parent.resolve() / expanded.name
+    return expanded.resolve()
+
+
+def _is_junction(path: Path) -> bool:
+    """Return True if *path* is a Windows NTFS directory junction."""
+    if hasattr(os.path, "isjunction"):
+        try:
+            if os.path.isjunction(path):
+                return True
+        except OSError:
+            pass
+    if os.name != "nt":
+        return False
+    # Python 3.10-3.11 fallback: inspect reparse point attribute without following links.
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    file_attrs = getattr(st, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    if not (file_attrs & reparse_flag):
+        return False
+    reparse_tag = getattr(st, "st_reparse_tag", None)
+    mount_point_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+    if reparse_tag is not None:
+        return reparse_tag == mount_point_tag
+    if stat.S_ISLNK(st.st_mode):
+        return False
+    try:
+        os.readlink(path)
+        return True
+    except OSError:
+        return False
+
+
+def _strip_win_extended_prefix(raw: str) -> str:
+    if os.name == "nt":
+        if raw.startswith("\\\\?\\UNC\\"):
+            return "\\\\" + raw[len("\\\\?\\UNC\\") :]
+        if raw.startswith("\\\\?\\"):
+            return raw[len("\\\\?\\") :]
+    return raw
+
+
+def _read_link_target(path: Path) -> str | None:
+    try:
+        target = os.readlink(path)
+    except OSError:
+        return None
+    return _strip_win_extended_prefix(target)
+
+
+def _detect_install_mode(path: Path) -> str:
+    if _is_junction(path):
+        return "junction"
+    if path.is_symlink():
+        return "symlink"
+    if path.exists():
+        return "copy"
+    return "not_installed"
+
+
+def _same_path(a: Path, b: Path) -> bool:
+    try:
+        ra = os.path.normcase(os.path.normpath(str(a.resolve())))
+        rb = os.path.normcase(os.path.normpath(str(b.resolve())))
+        return ra == rb
+    except OSError:
+        return os.path.normcase(os.path.normpath(str(a))) == os.path.normcase(os.path.normpath(str(b)))
+
+
+_INSTALL_MARKER_FILE = ".fractalpus-managed"
+
+_COPY_EXCLUDED_DIR_NAMES: tuple[str, ...] = (
+    ".git",
+    ".ops",
+    "dist",
+    "build",
+    "node_modules",
+    ".tmp",
+    "__pycache__",
+    ".pytest_cache",
+    "venv",
+    ".venv",
+)
+_COPY_IGNORE_PATTERNS: tuple[str, ...] = (
+    *_COPY_EXCLUDED_DIR_NAMES,
+    "fractalpus-*",
+    "*.pyc",
+    "*.pyo",
+    "*.pyd",
+    "*.tmp",
+    "*.egg-info",
+)
+
+
+def _norm_abs_path(path: Path) -> str:
+    """Return a normalized, case-folded absolute real path string."""
+    return os.path.normcase(os.path.normpath(os.path.realpath(str(path))))
+
+
+def _norm_no_follow(path: Path) -> str:
+    """Return a normalized, case-folded path string without following the final component."""
+    return os.path.normcase(os.path.normpath(str(_absolute_no_follow(path))))
+
+
+def _is_same_or_within_norm(child_norm: str, parent_norm: str) -> bool:
+    """Return True if *child_norm* equals or is nested inside *parent_norm*."""
+    if child_norm == parent_norm:
+        return True
+    try:
+        return os.path.commonpath([child_norm, parent_norm]) == parent_norm
+    except ValueError:
+        return False
+
+
+def _is_managed_install_target(path: Path) -> bool:
+    """Return True if *path* is a symlink/junction or a Fractalpus-managed plugin directory."""
+    if _is_junction(path) or path.is_symlink():
+        return True
+    if not path.is_dir():
+        return False
+    if (path / _INSTALL_MARKER_FILE).is_file():
+        return True
+    meta = _cli_attr("_read_plugin_meta", _read_plugin_meta)(path)
+    if isinstance(meta, dict):
+        name = meta.get("name")
+        if isinstance(name, str) and name.strip().lower() == "fractalpus":
+            return True
+    return False
+
+
+def _is_win_sharing_error(exc: BaseException) -> bool:
+    """Return True if *exc* represents a Windows file-lock/sharing/permission error."""
+    if getattr(exc, "winerror", None) in (5, 32, 33):
+        return True
+    return isinstance(exc, PermissionError)
+
+
+def _clear_readonly_and_retry(func: Any, path: str, exc: BaseException) -> None:
+    """shutil.rmtree error handler that clears read-only attributes and retries."""
+    if not isinstance(exc, PermissionError):
+        raise exc
+    try:
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+    except OSError:
+        raise exc
+    func(path)
+
+
+def _rmtree_safe(path: Path) -> None:
+    """Remove a directory tree, handling read-only files on Windows (Python 3.10+)."""
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_clear_readonly_and_retry)
+    else:
+        def _onerror(func: Any, target: str, exc_info: tuple[Any, BaseException, Any]) -> None:
+            _clear_readonly_and_retry(func, target, exc_info[1])
+
+        shutil.rmtree(path, onerror=_onerror)
+
+
+def _remove_install_target(dst: Path) -> None:
+    """Safely remove an existing Fractalpus-managed install target without traversing links."""
+    if not _is_managed_install_target(dst):
+        raise PermissionError(
+            f"Refusing to remove unmanaged target (not a symlink/junction, missing valid "
+            f"plugin.json with name='fractalpus', and missing {_INSTALL_MARKER_FILE}): {dst}"
+        )
+    if _is_junction(dst):
+        os.rmdir(dst)
+    elif dst.is_symlink() or dst.is_file():
+        dst.unlink()
+    else:
+        from fractalpus.commands.cli_cells._plugin_detect import _win_retry_os_op
+
+        _cli_attr("_win_retry_os_op", _win_retry_os_op)(_rmtree_safe, dst)
+
+
+def _create_junction(src: Path, dst: Path) -> None:
+    """Create a native Windows NTFS directory junction pointing dst -> src."""
+    if os.name != "nt":
+        raise OSError("NTFS directory junctions are only supported on Windows")
+    proc = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(dst), str(src)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0 or not _is_junction(dst):
+        detail = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
+        raise OSError(f"mklink /J failed: {detail}")
+
+
+def _prompt_with_default(label: str, default: str = "") -> str:
+    """Prompt interactively via input(), falling back cleanly on blank input or EOF."""
+    prompt = f"{label} [{default}]: " if default else f"{label}: "
+    try:
+        answer = input(prompt)
+    except (EOFError, KeyboardInterrupt):
+        return default
+    cleaned = answer.strip()
+    return cleaned if cleaned else default
+
+
+def _install_plugin_target(
+    src: Path,
+    dst: Path,
+    mode: str,
+    *,
+    force: bool = False,
+) -> tuple[bool, str, str]:
+    """Install *src* into *dst* using *mode*. Returns `(ok, actual_mode, message)`."""
+    src_resolved = src.resolve()
+    dst_abs = _absolute_no_follow(dst)
+    dst_is_link = _is_junction(dst_abs) or dst_abs.is_symlink()
+    dst_exists = dst_abs.exists() or dst_is_link
+
+    # P0-2: Reject equal or overlapping source/destination in BOTH directions before any mutation.
+    # For a symlink/junction dst, compare its unfollowed location so replacing a live link
+    # pointing at src with --mode copy remains allowed (P1-A2).
+    src_norm = _norm_abs_path(src_resolved)
+    dst_cmp_norm = _norm_no_follow(dst_abs) if dst_is_link else _norm_abs_path(dst_abs)
+    if dst_cmp_norm == src_norm:
+        return False, "error", f"target path cannot be the plugin source root itself: {dst_abs}"
+    if _is_same_or_within_norm(dst_cmp_norm, src_norm):
+        return False, "error", f"target path cannot be inside plugin source root ({src_resolved}): {dst_abs}"
+    if _is_same_or_within_norm(src_norm, dst_cmp_norm):
+        return False, "error", f"plugin source root ({src_resolved}) cannot be inside target path: {dst_abs}"
+
+    # P0-1: Guard against overwriting/deleting unmanaged directories before touching anything.
+    if dst_exists:
+        if not force:
+            return False, "error", f"target already exists: {dst_abs} (use --force to replace)"
+        if not _is_managed_install_target(dst_abs):
+            return (
+                False,
+                "error",
+                f"refusing to remove unmanaged target (not a symlink/junction, missing valid "
+                f"plugin.json with name='fractalpus', and missing {_INSTALL_MARKER_FILE}): {dst_abs}",
+            )
+
+    dst_abs.parent.mkdir(parents=True, exist_ok=True)
+
+    chosen = mode
+    if chosen in ("link", "symlink"):
+        if dst_exists:
+            _remove_install_target(dst_abs)
+            dst_exists = False
+            dst_is_link = False
+        try:
+            os.symlink(str(src_resolved), str(dst_abs), target_is_directory=True)
+            return True, "symlink", f"symlinked {dst_abs} -> {src_resolved}"
+        except OSError as exc:
+            if os.name == "nt":
+                try:
+                    _create_junction(src_resolved, dst_abs)
+                    return True, "junction", f"junctioned {dst_abs} -> {src_resolved}"
+                except OSError as j_exc:
+                    print(
+                        f"warn: symlink failed ({exc}) and junction failed ({j_exc}); falling back to copy",
+                        file=sys.stderr,
+                    )
+            else:
+                print(f"warn: symlink failed ({exc}); falling back to copy", file=sys.stderr)
+            chosen = "copy"
+    elif chosen == "junction":
+        if dst_exists:
+            _remove_install_target(dst_abs)
+            dst_exists = False
+            dst_is_link = False
+        if os.name == "nt":
+            try:
+                _create_junction(src_resolved, dst_abs)
+                return True, "junction", f"junctioned {dst_abs} -> {src_resolved}"
+            except OSError as exc:
+                return False, "error", f"failed to create NTFS junction ({exc})"
+        try:
+            os.symlink(str(src_resolved), str(dst_abs), target_is_directory=True)
+            return True, "symlink", f"symlinked {dst_abs} -> {src_resolved} (POSIX fallback for --mode junction)"
+        except OSError as exc:
+            return False, "error", f"failed to create symlink fallback for junction ({exc})"
+
+    # P1-A1: Atomic sibling staging & swap for copy mode (with Windows sharing-error fallback).
+    ignore = shutil.ignore_patterns(*_COPY_IGNORE_PATTERNS)
+    staged_dir = Path(
+        tempfile.mkdtemp(prefix=f".{dst_abs.name}.staging-", dir=str(dst_abs.parent))
+    )
+    backup_dir: Path | None = None
+    try:
+        shutil.copytree(src_resolved, staged_dir, ignore=ignore, dirs_exist_ok=True)
+        if not (staged_dir / "plugin.json").is_file():
+            return False, "error", f"staged copy missing plugin.json: {src_resolved}"
+
+        if not dst_exists:
+            try:
+                os.replace(staged_dir, dst_abs)
+            except OSError as exc:
+                if _is_win_sharing_error(exc):
+                    shutil.copytree(staged_dir, dst_abs, dirs_exist_ok=True)
+                    return (
+                        True,
+                        "copy",
+                        f"copied {src_resolved} -> {dst_abs} (in-place fallback after lock: {exc})",
+                    )
+                raise
+            return True, "copy", f"copied {src_resolved} -> {dst_abs}"
+
+        if dst_is_link:
+            _remove_install_target(dst_abs)
+            os.replace(staged_dir, dst_abs)
+            return True, "copy", f"copied {src_resolved} -> {dst_abs}"
+
+        backup_dir = dst_abs.parent / f".{dst_abs.name}.backup-{os.getpid()}-{os.urandom(4).hex()}"
+        try:
+            os.rename(dst_abs, backup_dir)
+        except OSError as exc:
+            if _is_win_sharing_error(exc):
+                shutil.copytree(staged_dir, dst_abs, dirs_exist_ok=True)
+                return (
+                    True,
+                    "copy",
+                    f"copied {src_resolved} -> {dst_abs} (in-place fallback after lock: {exc})",
+                )
+            backup_dir = None
+            raise
+
+        try:
+            os.rename(staged_dir, dst_abs)
+        except OSError as swap_exc:
+            # Roll back backup -> dst_abs if activating staged copy fails.
+            rollback_err: OSError | None = None
+            try:
+                os.rename(backup_dir, dst_abs)
+                backup_dir = None
+            except OSError as rb_exc:
+                rollback_err = rb_exc
+            if _is_win_sharing_error(swap_exc) and rollback_err is None:
+                shutil.copytree(staged_dir, dst_abs, dirs_exist_ok=True)
+                return (
+                    True,
+                    "copy",
+                    f"copied {src_resolved} -> {dst_abs} (in-place fallback after lock: {swap_exc})",
+                )
+            if rollback_err is not None:
+                return (
+                    False,
+                    "error",
+                    f"failed to activate staged copy at {dst_abs} ({swap_exc}) and rollback failed ({rollback_err})",
+                )
+            return False, "error", f"failed to activate staged copy at {dst_abs} (rolled back): {swap_exc}"
+
+        # Swap succeeded; clean up backup directory (warn if Windows still holds a handle).
+        try:
+            _rmtree_safe(backup_dir)
+        except OSError as rm_exc:
+            if _is_win_sharing_error(rm_exc):
+                print(
+                    f"warn: replaced {dst_abs} but could not remove old backup {backup_dir} ({rm_exc})",
+                    file=sys.stderr,
+                )
+            else:
+                raise
+        finally:
+            backup_dir = None
+        return True, "copy", f"copied {src_resolved} -> {dst_abs}"
+    finally:
+        if staged_dir.exists():
+            try:
+                _rmtree_safe(staged_dir)
+            except OSError:
+                pass
+
+
+BACKWARD_COMPAT_EXPORTS: tuple[str, ...] = (
+    "_default_plugins_parent_dir",
+    "_default_plugins_dir",
+    "_absolute_no_follow",
+    "_is_junction",
+    "_strip_win_extended_prefix",
+    "_read_link_target",
+    "_detect_install_mode",
+    "_same_path",
+    "_INSTALL_MARKER_FILE",
+    "_COPY_EXCLUDED_DIR_NAMES",
+    "_COPY_IGNORE_PATTERNS",
+    "_norm_abs_path",
+    "_norm_no_follow",
+    "_is_same_or_within_norm",
+    "_is_managed_install_target",
+    "_is_win_sharing_error",
+    "_clear_readonly_and_retry",
+    "_rmtree_safe",
+    "_remove_install_target",
+    "_create_junction",
+    "_prompt_with_default",
+    "_install_plugin_target",
+)

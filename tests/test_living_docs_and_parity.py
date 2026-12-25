@@ -13,8 +13,6 @@ import sys
 from pathlib import Path
 from types import ModuleType
 
-import pytest
-
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 REAL_MANIFEST_PATH = REPO_ROOT / "docs" / "LIVING_DOCS_MANIFEST.json"
@@ -469,3 +467,53 @@ def test_roadmap_milestones_reflect_v360_shipped_and_v370_planned(tmp_path: Path
     assert "Shipped (Current)" in v360_row
     assert "Shipped" not in v370_row
     assert ("In Progress" in v370_row) or ("Planned" in v370_row)
+
+
+def test_cli_command_discovery_includes_cli_cells_direct_and_loop_registrations(tmp_path: Path) -> None:
+    sync_mod = _load_script_module("sync_living_docs")
+    repo = tmp_path / "repo"
+    _write(
+        repo / "scripts" / "fractalpus_cli.py",
+        "\n".join(
+            [
+                "import argparse",
+                "",
+                "def build_parser():",
+                "    parser = argparse.ArgumentParser(prog='fractalpus')",
+                "    sub = parser.add_subparsers(dest='command')",
+                "    return parser",
+                "",
+            ]
+        ),
+    )
+    _write(
+        repo / "fractalpus" / "commands" / "root_cmd.py",
+        "def CommandSpec(**kwargs): return kwargs\nSPEC = CommandSpec(name='root-spec')\n",
+    )
+    _write(
+        repo / "fractalpus" / "commands" / "cli_cells" / "alpha_cell.py",
+        "\n".join(
+            [
+                "MODULE_SPECS = (('mod-loop', 'help'),)",
+                "def register_parser(subparsers, skip_cmds=None):",
+                "    p = subparsers.add_parser('direct', help='direct cmd')",
+                "    nested = p.add_subparsers(dest='nested')",
+                "    nested.add_parser('nested-should-ignore')",
+                "    for cmd, desc in (('inline-a', 'a'), ('inline-b', 'b')):",
+                "        subparsers.add_parser(cmd, help=desc)",
+                "    local_specs = (('local-x', 'x', False), ('root-spec', 'dup', True))",
+                "    for name, desc, _skip in local_specs:",
+                "        subparsers.add_parser(name, help=desc)",
+                "    for name, desc in MODULE_SPECS:",
+                "        subparsers.add_parser(name, help=desc)",
+                "",
+            ]
+        ),
+    )
+    _write(
+        repo / "fractalpus" / "commands" / "cli_cells" / "_private_helper.py",
+        "def register_parser(subparsers):\n    subparsers.add_parser('private-ignore')\n",
+    )
+
+    cmds = sync_mod.discover_top_level_cli_commands(repo)
+    assert cmds == ["direct", "inline-a", "inline-b", "local-x", "mod-loop", "root-spec"]

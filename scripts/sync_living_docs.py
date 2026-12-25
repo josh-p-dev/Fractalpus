@@ -319,12 +319,125 @@ def _extract_command_cell_subcommands_ast(commands_dir: Path) -> list[str]:
     return sorted(commands)
 
 
+def _extract_cli_cell_register_parser_subcommands_ast(cells_dir: Path) -> list[str]:
+    """Extract top-level CLI subcommand names from ``cli_cells/*.py`` ``register_parser`` via AST.
+
+    Handles direct ``subparsers.add_parser("cmd", ...)`` calls as well as
+    ``for`` loops over inline or locally/module-bound tuple/list literals.
+    """
+    if not cells_dir.is_dir():
+        return []
+
+    def _collect_sequence_bindings(stmts: list[ast.stmt]) -> dict[str, ast.Tuple | ast.List]:
+        bindings: dict[str, ast.Tuple | ast.List] = {}
+        for stmt in stmts:
+            for node in ast.walk(stmt):
+                if isinstance(node, ast.Assign) and isinstance(node.value, (ast.Tuple, ast.List)):
+                    for target in node.targets:
+                        if isinstance(target, ast.Name):
+                            bindings[target.id] = node.value
+                elif (
+                    isinstance(node, ast.AnnAssign)
+                    and isinstance(node.target, ast.Name)
+                    and isinstance(node.value, (ast.Tuple, ast.List))
+                ):
+                    bindings[node.target.id] = node.value
+        return bindings
+
+    commands: set[str] = set()
+    for cell_path in sorted(cells_dir.glob("*.py")):
+        if cell_path.name.startswith("_"):
+            continue
+        try:
+            source = cell_path.read_text(encoding="utf-8")
+            tree = ast.parse(source, filename=str(cell_path))
+        except (OSError, UnicodeDecodeError, SyntaxError):
+            continue
+
+        module_seqs = _collect_sequence_bindings(tree.body)
+        for top_node in tree.body:
+            if not (isinstance(top_node, ast.FunctionDef) and top_node.name == "register_parser"):
+                continue
+            if not top_node.args.args:
+                continue
+            sub_param = top_node.args.args[0].arg
+            seqs = dict(module_seqs)
+            seqs.update(_collect_sequence_bindings(top_node.body))
+
+            for node in ast.walk(top_node):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "add_parser"
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == sub_param
+                    and node.args
+                    and isinstance(node.args[0], ast.Constant)
+                    and isinstance(node.args[0].value, str)
+                ):
+                    cmd = node.args[0].value
+                    if cmd and not cmd.startswith("_"):
+                        commands.add(cmd)
+                    continue
+
+                if not isinstance(node, ast.For):
+                    continue
+                if isinstance(node.iter, (ast.Tuple, ast.List)):
+                    iter_seq: ast.Tuple | ast.List | None = node.iter
+                elif isinstance(node.iter, ast.Name):
+                    iter_seq = seqs.get(node.iter.id)
+                else:
+                    iter_seq = None
+                if iter_seq is None:
+                    continue
+
+                loop_cmd_vars: set[str] = set()
+                for body_stmt in node.body:
+                    for sub_node in ast.walk(body_stmt):
+                        if (
+                            isinstance(sub_node, ast.Call)
+                            and isinstance(sub_node.func, ast.Attribute)
+                            and sub_node.func.attr == "add_parser"
+                            and isinstance(sub_node.func.value, ast.Name)
+                            and sub_node.func.value.id == sub_param
+                            and sub_node.args
+                            and isinstance(sub_node.args[0], ast.Name)
+                        ):
+                            loop_cmd_vars.add(sub_node.args[0].id)
+                if not loop_cmd_vars:
+                    continue
+
+                for var_name in loop_cmd_vars:
+                    if isinstance(node.target, ast.Name) and node.target.id == var_name:
+                        for elt in iter_seq.elts:
+                            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                                cmd = elt.value
+                                if cmd and not cmd.startswith("_"):
+                                    commands.add(cmd)
+                    elif isinstance(node.target, (ast.Tuple, ast.List)):
+                        for idx, tgt_elt in enumerate(node.target.elts):
+                            if isinstance(tgt_elt, ast.Name) and tgt_elt.id == var_name:
+                                for elt in iter_seq.elts:
+                                    if (
+                                        isinstance(elt, (ast.Tuple, ast.List))
+                                        and idx < len(elt.elts)
+                                        and isinstance(elt.elts[idx], ast.Constant)
+                                        and isinstance(elt.elts[idx].value, str)
+                                    ):
+                                        cmd = elt.elts[idx].value
+                                        if cmd and not cmd.startswith("_"):
+                                            commands.add(cmd)
+    return sorted(commands)
+
+
 def discover_top_level_cli_commands(repo_root: Path) -> list[str]:
     """Discover sorted unique non-alias top-level CLI commands via stdlib AST."""
     root = Path(repo_root).resolve()
+    commands_dir = root / "fractalpus" / "commands"
     return sorted(
         set(_extract_cli_subcommands_ast(root / "scripts" / "fractalpus_cli.py"))
-        | set(_extract_command_cell_subcommands_ast(root / "fractalpus" / "commands"))
+        | set(_extract_command_cell_subcommands_ast(commands_dir))
+        | set(_extract_cli_cell_register_parser_subcommands_ast(commands_dir / "cli_cells"))
     )
 
 
@@ -1463,8 +1576,8 @@ def _check_doc_content(
                     e_line = expected_lines[idx] if idx < len(expected_lines) else "<EOF>"
                     if a_line != e_line:
                         first_diff_line = line + 1 + idx
-                        found_snippet = a_line[:160]
-                        expected_snippet = e_line[:160]
+                        found_snippet = a_line
+                        expected_snippet = e_line
                         break
                 else:
                     found_snippet = f"{len(inner_actual)} chars"

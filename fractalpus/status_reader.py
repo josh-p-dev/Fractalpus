@@ -44,6 +44,46 @@ JARGON_RE = re.compile(r"\b(?:pcp_card|headRefOid|MAST)\b", re.IGNORECASE)
 BRACES_RE = re.compile(r"[{}]")
 
 
+def _resolve_ops_dir(root: Path, *, filename: str | None = None) -> Path:
+    """Resolve the effective ``.ops/`` directory (worktree-inheritance aware).
+
+    Delegates to ``fractalpus.config_loader.resolve_ops_root`` (then
+    ``scripts.config_loader.resolve_ops_root``), falling back to
+    ``root / ".ops"`` so ``python -I`` / isolated runs never crash.
+    """
+    for mod_name in ("fractalpus.config_loader", "scripts.config_loader"):
+        try:
+            mod = __import__(mod_name, fromlist=["resolve_ops_root"])
+            resolver = getattr(mod, "resolve_ops_root", None)
+            if callable(resolver):
+                resolved = resolver(root, filename=filename)
+                if resolved is not None:
+                    return Path(resolved)
+        except Exception:
+            continue
+    return root / ".ops"
+
+
+def _count_jsonl_receipts(
+    path: Path,
+    *,
+    cache: dict[str, tuple[tuple[int, int], Any]] | None = None,
+) -> tuple[int, str, str | None]:
+    """Count valid JSON object lines in an optional receipt JSONL file.
+
+    Uses a bounded tail read (<= 256 KiB) and gracefully ignores missing or
+    corrupt lines so optional receipt files never degrade ``exit_code``.
+    """
+    recs, bad_lines, state, detail = _read_jsonl_tail(path, cache=cache)
+    if state == "missing":
+        return 0, "missing", None
+    if state == "ok":
+        return len(recs), "ok", None
+    if state == "corrupt":
+        return len(recs), "corrupt", detail or f"{bad_lines} corrupt JSONL line(s)"
+    return 0, state, detail
+
+
 def _sanitize_cost(value: Any) -> float | None:
     """Return a finite float cost, or None if unmeasured/invalid.
 
@@ -278,7 +318,63 @@ def _read_sqlite_budget(path: Path) -> tuple[dict[str, Any], str, str | None]:
                 total_cost: float | None = None
                 has_measured = False
                 row_count = 0
+
+                # BudgetLedger schema: avoid double-counting window_spend vs reservations.
+                ws_has_positive = False
+                ws_total: float | None = None
+                ws_rows = 0
+                if "window_spend" in tables:
+                    cur.execute("PRAGMA table_info(window_spend)")
+                    ws_cols = [r[1] for r in cur.fetchall()]
+                    if "spent_usd" in ws_cols:
+                        cur.execute("SELECT spent_usd FROM window_spend")
+                        for (val,) in cur.fetchall():
+                            ws_rows += 1
+                            cleaned = _sanitize_cost(val)
+                            if cleaned is not None:
+                                if cleaned > 0.0:
+                                    ws_has_positive = True
+                                    ws_total = (ws_total or 0.0) + cleaned
+                                elif ws_total is None:
+                                    ws_total = 0.0
+
+                res_has_committed = False
+                res_total: float | None = None
+                res_rows = 0
+                if "reservations" in tables:
+                    cur.execute("PRAGMA table_info(reservations)")
+                    res_cols = [r[1] for r in cur.fetchall()]
+                    if "actual_usd" in res_cols:
+                        if "state" in res_cols:
+                            cur.execute(
+                                "SELECT actual_usd FROM reservations "
+                                "WHERE state = 'COMMITTED' AND actual_usd IS NOT NULL"
+                            )
+                        else:
+                            cur.execute(
+                                "SELECT actual_usd FROM reservations WHERE actual_usd IS NOT NULL"
+                            )
+                        for (val,) in cur.fetchall():
+                            res_rows += 1
+                            cleaned = _sanitize_cost(val)
+                            if cleaned is not None:
+                                res_has_committed = True
+                                res_total = (res_total or 0.0) + cleaned
+
+                if ws_has_positive:
+                    has_measured = True
+                    total_cost = ws_total
+                    row_count += ws_rows
+                elif res_has_committed:
+                    has_measured = True
+                    total_cost = res_total
+                    row_count += res_rows
+
+                # Also support generic spend tables with cost_usd / actual_cost_usd / cost columns.
+                ledger_tables = {"window_spend", "reservations", "scope_caps"}
                 for tbl in tables:
+                    if tbl in ledger_tables:
+                        continue
                     if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", tbl):
                         continue
                     cur.execute(f"PRAGMA table_info({tbl})")
@@ -357,8 +453,14 @@ def read_status(
     t0 = time.perf_counter()
 
     root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
-    ops_path = Path(ops_dir) if ops_dir is not None else (root / ".ops")
+    explicit_ops = ops_dir is not None
+    ops_path = Path(ops_dir) if explicit_ops else _resolve_ops_dir(root)
     shifts_path = Path(shifts_dir) if shifts_dir is not None else (ops_path / "shifts")
+
+    def _ops_file(fname: str) -> Path:
+        if explicit_ops:
+            return ops_path / fname
+        return _resolve_ops_dir(root, filename=fname) / fname
 
     source_status: list[dict[str, Any]] = []
     schema_warnings: list[str] = []
@@ -368,7 +470,7 @@ def read_status(
     exit_code = 0
 
     # 1. .ops/MISSION.json (required)
-    mission_path = ops_path / "MISSION.json"
+    mission_path = _ops_file("MISSION.json")
     mission_raw, m_state, m_detail = _read_json_file(mission_path, cache=cache)
     source_status.append(
         _source_entry("MISSION.json", mission_path, m_state, required=True, detail=m_detail)
@@ -422,7 +524,7 @@ def read_status(
             )
 
     # 2. .ops/CURRENT.md (optional)
-    current_path = ops_path / "CURRENT.md"
+    current_path = _ops_file("CURRENT.md")
     c_bytes, c_state, c_detail, _c_trunc, _c_key = _read_bytes_with_retry(
         current_path, max_bytes=MAX_FILE_BYTES
     )
@@ -431,7 +533,7 @@ def read_status(
         exit_code = 1
 
     # 3. .ops/fractalpus.json (optional)
-    cfg_path = ops_path / "fractalpus.json"
+    cfg_path = _ops_file("fractalpus.json")
     cfg_raw, cfg_state, cfg_detail = _read_json_file(cfg_path, cache=cache)
     source_status.append(_source_entry("fractalpus.json", cfg_path, cfg_state, detail=cfg_detail))
     if cfg_state in ("corrupt", "locked", "oversized", "error"):
@@ -454,7 +556,7 @@ def read_status(
         )
 
     # 4. .ops/board_audit_cache.json (optional)
-    board_path = ops_path / "board_audit_cache.json"
+    board_path = _ops_file("board_audit_cache.json")
     board_raw, b_state, b_detail = _read_json_file(board_path, cache=cache)
     source_status.append(_source_entry("board_audit_cache.json", board_path, b_state, detail=b_detail))
     if b_state in ("corrupt", "locked", "oversized", "error"):
@@ -630,6 +732,31 @@ def read_status(
     if db_cost is not None:
         cost_measured_values.append(db_cost)
 
+    # 8. Optional $0 local receipt counters (never degrade exit_code on missing/corrupt)
+    jev_path = ops_path / "jev_receipts.jsonl"
+    local_jev_count, jev_state, jev_detail = _count_jsonl_receipts(jev_path, cache=cache)
+    source_status.append(
+        _source_entry(
+            "jev_receipts.jsonl",
+            jev_path,
+            jev_state,
+            detail=jev_detail,
+            count=local_jev_count if jev_state in ("ok", "corrupt") else None,
+        )
+    )
+
+    ss_exec_path = ops_path / "smartscripts" / "exec_receipts.jsonl"
+    smartscript_count, ss_state, ss_detail = _count_jsonl_receipts(ss_exec_path, cache=cache)
+    source_status.append(
+        _source_entry(
+            "smartscripts/exec_receipts.jsonl",
+            ss_exec_path,
+            ss_state,
+            detail=ss_detail,
+            count=smartscript_count if ss_state in ("ok", "corrupt") else None,
+        )
+    )
+
     # Sort recent events by timestamp descending (keep newest 20)
     recent_events.sort(key=lambda e: e.get("timestamp") or "", reverse=True)
     recent_events = recent_events[:20]
@@ -638,7 +765,8 @@ def read_status(
     measured_total: float | None = (
         round(sum(cost_measured_values), 6) if cost_measured_values else None
     )
-    cost_state = "measured" if measured_total is not None else "unmeasured"
+    has_local_receipts = local_jev_count > 0 or smartscript_count > 0
+    cost_state = "measured" if (measured_total is not None or has_local_receipts) else "unmeasured"
 
     read_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
@@ -646,6 +774,8 @@ def read_status(
         "schema_version": SCHEMA_VERSION,
         "command": COMMAND_NAME,
         "repo_root": str(root),
+        "ops_dir": str(ops_path),
+        "config_path": str(cfg_path) if cfg_state == "ok" else None,
         "read_ms": read_ms,
         "exit_code": exit_code,
         "mission": mission_data,
@@ -661,6 +791,9 @@ def read_status(
         "cost": {
             "state": cost_state,
             "total_usd": measured_total,
+            "ledger_usd": db_cost,
+            "local_jev_calls": local_jev_count,
+            "smartscript_executions": smartscript_count,
             "measured_items": len(cost_measured_values),
             "unmeasured_items": unmeasured_count,
         },
@@ -677,11 +810,23 @@ def _use_ansi() -> bool:
 
 def _format_cost_label(cost: dict[str, Any]) -> str:
     total = _sanitize_cost(cost.get("total_usd"))
-    if total is None:
-        return "unmeasured"
-    if total == 0.0:
-        return "$0.00 (verified free)"
-    return f"${total:.2f}"
+    local_jev = int(cost.get("local_jev_calls") or 0)
+    smartscripts = int(cost.get("smartscript_executions") or 0)
+    if local_jev > 0 or smartscripts > 0:
+        terms: list[str] = []
+        if local_jev > 0:
+            terms.append(f"{local_jev} local Jev")
+        if smartscripts > 0:
+            terms.append(
+                f"{smartscripts} SmartScript" if smartscripts == 1 else f"{smartscripts} SmartScripts"
+            )
+        usd = total if total is not None else 0.0
+        return f"${usd:.2f} ({', '.join(terms)})"
+    if total is not None:
+        if total == 0.0:
+            return "$0.00 (verified free)"
+        return f"${total:.2f}"
+    return "no spend recorded (unmeasured)"
 
 
 def format_dad(view: dict[str, Any]) -> str:

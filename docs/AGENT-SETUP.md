@@ -118,7 +118,7 @@ Files stamped by `fractalpus init`:
 > **Live Release Summary (`v3.8.2` — Auto-Synced):**
 > - **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`) — zero arbitrary slot caps; bounded only by disjoint file ownership and physical backpressure.
 > - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
-> - **Verified Surface Parity:** `82` top-level `fractalpus` CLI commands · `5` PCP levels × `9` core PCP roles · `18` bundled skills · `68` scripts.
+> - **Verified Surface Parity:** `82` top-level `fractalpus` CLI commands · `5` PCP levels × `9` core PCP roles · `18` bundled skills · `64` scripts.
 > - **Latest Highlights (`v3.8.2` from `CHANGELOG.md`):**
 >   - **Topology Guard — Ban L0/L1/L2 `research` Subagents (`#2220`, `#2222`):** Hard-banned `invoke_subagent(research)` from L0/L1/L2 in `hooks/fractal_topology_guard.py` (and `rules/AGENTS.md`…
 >   - **Exorcist Bus Manifest Emission & Dogfood Harvest Fixes (`#2220`, `#2222`):** Auto-emitted ready-to-launch `fractalpus bus` council manifests from `fractalpus/exorcist.py` and fixed dogfood harvest bugs…

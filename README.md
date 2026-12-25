@@ -84,8 +84,8 @@ The medium is the message. Fractalpus builds, audits, releases, and self-upgrade
 | **Top-Level CLI Commands** | `82` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
 | **Bundled Skills** | `18` | `skills/*/SKILL.md` |
 | **PCP Matrix** | `5 × 9` (`5` levels × `9` core roles) | `pcp/levels/` × `pcp/roles/` |
-| **Live Scripts** | `68` | `scripts/*.py` |
-| **Core Python Modules** | `376` | `fractalpus/**/*.py` |
+| **Live Scripts** | `64` | `scripts/*.py` |
+| **Core Python Modules** | `378` | `fractalpus/**/*.py` |
 | **Shift Budgets (Turns)** | L0 `50/60` · L1–L3 `15/20` | `fractalpus.config.json` (`shift_budgets`) |
 | **Gear & Auto-Transmission** | `cruise` (`auto_transmission: true`) | `fractalpus.config.json` (`gear_state`) |
 | **Parallelism Default** | `#unlimited` (`null` caps across all tiers) | `fractalpus.config.json` (`topology`) |

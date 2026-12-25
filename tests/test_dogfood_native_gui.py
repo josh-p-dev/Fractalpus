@@ -285,8 +285,9 @@ def test_dynamic_hdesk_honors_above_six_when_headroom_permits(tmp_path: Path) ->
     missing_ks = tmp_path / "no_kill_switch"
     art_root = tmp_path / "artifacts_high_ram"
 
+    requested_count = 12
     res = run_native_gui_gauntlet(
-        hdesk_count=12,
+        hdesk_count=requested_count,
         artifact_root=art_root,
         kill_switch_path=missing_ks,
         cul_cli_exe=cli_exe,
@@ -297,11 +298,11 @@ def test_dynamic_hdesk_honors_above_six_when_headroom_permits(tmp_path: Path) ->
         desktop_heap_kb=20480.0,
     )
     assert res["exit_code"] == EXIT_OK
-    assert res["requested_hdesk_count"] == 12
-    assert res["effective_hdesk_count"] == 12
+    assert res["requested_hdesk_count"] == requested_count
+    assert res["effective_hdesk_count"] == requested_count
     assert res["available_ram_mb"] == 16384.0
     assert res["governing_constraint"] == "requested"
-    assert len(res["fixtures"]) == 12
+    assert len(res["fixtures"]) == res["effective_hdesk_count"]
 
 
 def test_dynamic_hdesk_scales_down_under_low_ram_and_low_heap(tmp_path: Path) -> None:

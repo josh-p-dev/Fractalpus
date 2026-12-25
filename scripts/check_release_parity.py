@@ -40,6 +40,9 @@ PYPROJECT_VERSION_RE = re.compile(
 README_BADGE_RE = re.compile(
     rf'img\s+alt="Version:\s*(?P<version>{SEMVER_RE})"',
 )
+_README_MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\((?P<target>[^)\s]+)(?:\s+\"[^\"]*\")?\)")
+_README_HTML_ATTR_RE = re.compile(r'(?:href|src)="(?P<target>[^"]+)"')
+_EXTERNAL_SCHEMES = ("http://", "https://", "mailto:", "tel:", "data:", "javascript:")
 WHEEL_URL_RE = re.compile(
     rf"releases/download/v(?P<tag_version>{SEMVER_RE})/fractalpus-(?P<whl_version>{SEMVER_RE})-py3-none-any\.whl"
 )
@@ -372,6 +375,63 @@ def _check_living_docs_parity(
     return ld_matches, ld_mismatches
 
 
+def _check_readme_relative_links(
+    repo_root: Path,
+    text: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Verify that relative file links in README.md resolve to existing repo paths."""
+    matches: list[dict[str, Any]] = []
+    mismatches: list[dict[str, Any]] = []
+    in_fence = False
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        stripped = raw_line.lstrip()
+        if stripped.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        targets: list[str] = []
+        for pattern in (_README_MD_LINK_RE, _README_HTML_ATTR_RE):
+            for match in pattern.finditer(raw_line):
+                targets.append(match.group("target").strip())
+        for raw_target in targets:
+            if not raw_target or raw_target.startswith("#"):
+                continue
+            lower = raw_target.lower()
+            if lower.startswith(_EXTERNAL_SCHEMES):
+                continue
+            rel_part = raw_target.split("#", 1)[0].split("?", 1)[0].strip()
+            if not rel_part:
+                continue
+            resolved = (repo_root / rel_part).resolve()
+            try:
+                resolved.relative_to(repo_root.resolve())
+                inside_repo = True
+            except ValueError:
+                inside_repo = False
+            if inside_repo and resolved.exists():
+                matches.append(
+                    {
+                        "file": "README.md",
+                        "label": "readme.relative_link",
+                        "line": line_no,
+                        "found": raw_target,
+                        "expected": rel_part,
+                    }
+                )
+            else:
+                entry: dict[str, Any] = {
+                    "file": "README.md",
+                    "label": "readme.broken_relative_link",
+                    "line": line_no,
+                    "found": raw_target,
+                    "expected": "existing repo path",
+                }
+                entry["hint"] = _remediation_hint(entry)
+                mismatches.append(entry)
+    return matches, mismatches
+
+
 def check_release_parity(
     repo_root: Path,
     expected_version: str | None = None,
@@ -417,6 +477,14 @@ def check_release_parity(
             entry["hint"] = _remediation_hint(entry)
             mismatches.append(entry)
 
+    readme_path = repo_root / "README.md"
+    if readme_path.is_file():
+        rl_matches, rl_mismatches = _check_readme_relative_links(
+            repo_root, readme_path.read_text(encoding="utf-8")
+        )
+        matches.extend(rl_matches)
+        mismatches.extend(rl_mismatches)
+
     manifest_path = repo_root / LIVING_DOCS_MANIFEST_REL
     if manifest_path.is_file() or manifest_path.is_symlink():
         ld_matches, ld_mismatches = _check_living_docs_parity(repo_root, baseline)
@@ -456,6 +524,8 @@ def _remediation_hint(item: dict[str, Any]) -> str:
 
     if label == "json.parse_error":
         return "Fix invalid JSON syntax in plugin.json"
+    if label == "readme.broken_relative_link":
+        return f"Fix or remove broken relative link '{item.get('found', '')}' in README.md"
     if label == "living_doc.manifest_error":
         return f"Fix {LIVING_DOCS_MANIFEST_REL} and run: {LIVING_DOCS_REMEDIATION_CMD}"
     if label.startswith("living_doc."):

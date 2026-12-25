@@ -372,6 +372,34 @@ def _collect_script_count(repo_root: Path) -> int:
     return count if count > 0 else DEFAULT_SCRIPT_COUNT
 
 
+def _read_config_defaults(repo_root: Path) -> dict[str, Any]:
+    """Read live config defaults from fractalpus.config.json (offline, stdlib-only)."""
+    defaults: dict[str, Any] = {
+        "gear_default": "cruise",
+        "pcp_rotation_compactions": 1,
+    }
+    cfg_path = repo_root / "fractalpus.config.json"
+    if not cfg_path.is_file():
+        return defaults
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return defaults
+    if not isinstance(data, dict):
+        return defaults
+    gear_state = data.get("gear_state")
+    if isinstance(gear_state, dict):
+        raw_gear = gear_state.get("default")
+        if isinstance(raw_gear, str) and raw_gear.strip():
+            defaults["gear_default"] = raw_gear.strip()
+    shift_budgets = data.get("shift_budgets")
+    if isinstance(shift_budgets, dict):
+        raw_comp = shift_budgets.get("pcp_rotation_compactions")
+        if isinstance(raw_comp, int) and raw_comp >= 0:
+            defaults["pcp_rotation_compactions"] = raw_comp
+    return defaults
+
+
 def _read_repo_slug(repo_root: Path) -> str:
     for rel in (".ops/fractalpus.json", "fractalpus.config.json"):
         cfg_path = repo_root / rel
@@ -690,6 +718,7 @@ def collect_canonical_facts(
     changelog_version, changelog_highlights = _parse_changelog_highlights(root, version)
     capability_index = _collect_capability_index(root)
     repo = _read_repo_slug(root)
+    config_defaults = _read_config_defaults(root)
 
     facts: dict[str, Any] = {
         "version": version,
@@ -706,6 +735,8 @@ def collect_canonical_facts(
         "changelog_highlights": changelog_highlights,
         "capability_index": capability_index,
         "repo": repo,
+        "gear_default": config_defaults["gear_default"],
+        "pcp_rotation_compactions": config_defaults["pcp_rotation_compactions"],
     }
 
     roadmap_block: str | None = None
@@ -729,6 +760,7 @@ def collect_canonical_facts(
 
 def _render_capabilities_and_roadmap(facts: dict[str, Any]) -> str:
     ver = facts["version"]
+    ver_tuple = _parse_version_tuple(ver)
     cli_count = facts["cli_count"]
     role_count = facts["role_count"]
     level_count = facts["level_count"]
@@ -739,6 +771,16 @@ def _render_capabilities_and_roadmap(facts: dict[str, Any]) -> str:
         "",
         "| Capability | What It Does & Why It's Powerful | Just Tell Your Agent... | Exact Command |",
         "| :--- | :--- | :--- | :--- |",
+    ]
+    if ver_tuple >= (3, 5, 0):
+        lines.append(
+            "| **Cellular Kernel, Anti-Fossilization, SmartScripts v2 & Layer-4 Sleep Autophagy (`v3.5.0+`)** | Self-registering cellular CLI/bus/organ-probe kernel, Polyglot `fractalpus architect` Amdahl Contention Radar, SmartScript v2 Hybrid DAG Executor, Layer-4 Sleep Autophagy & Entropy Reaper, and 3-Axis Non-Ceiling Frontier Eval Arena. | *\"Run the cellular architecture audit or SmartScripts v2 DAG pipeline.\"* | `fractalpus architect` / `fractalpus script list` |"
+        )
+    if ver_tuple >= (3, 4, 0):
+        lines.append(
+            "| **Project Ghost Hands (MAX CUL v4, `v3.4.0+`)** | 3-tier Windows HDESK + Watchable Virtual Desktops + Dual-Mode Real Chrome/Edge Swarm Bridge + Autonomic Tier A/B policy + **Hard Privacy Rail** (private local captures only; public repo contains approved synthetic artwork/SVGs only). | *\"Drive desktop apps or parallel browsers with Ghost Hands under Tier A/B safety rails.\"* | `fractalpus hands status` / `fractalpus cul status` |"
+        )
+    lines.extend([
         "| **Sleep Consolidation & Living Brain Engine (`v3.0–v3.3`)** | Auto-graveyard antibody injection, cognitive-trace to `$0` local SmartScript mining, GEPA evolving specialization overlays, watch/shift compaction, and post-release sleep consolidation. | *\"Run sleep consolidation and inspect recent graveyard antibodies.\"* | `fractalpus rsi cycle` / `fractalpus script list` |",
         "| **RepoGraph Co-Change Disjoint Wave Planner & Box-A/Box-Z Tournament** | Incremental AST + co-change wave planner (`464ms`, `0` file overlaps) paired with Box-A/Box-Z speculative patch tournaments (`6.43x` speedup) for safe parallel execution. | *\"Plan disjoint parallel waves from the RepoGraph co-change index.\"* | `fractalpus status` / `fractalpus capabilities --json` |",
         "| **Auto-CUL Visual PR Gate & MAX CUL v3 Offline Replay Lab** | Deterministic-first UI automation (`fractalpus/cul/`: `jev_vision_pyramid.py`, `visual_pr_gate.py`, `ab_diff_runner.py`, `counterfactual_harness.py`, `cdp_channel.py`), Windows Rust DXGI `cul_cli.exe`, Playwright visual QA, and offline static `docs/cul/Fractalpus-CUL-Lab.html`. | *\"Run the CUL visual QA gate or offline replay validator.\"* | `fractalpus cul visual-qa` / `node docs/cul/check.mjs --self-test` |",
@@ -757,13 +799,34 @@ def _render_capabilities_and_roadmap(facts: dict[str, Any]) -> str:
         "",
         f"Items below are tracked in [ROADMAP.md](./ROADMAP.md) and open GitHub milestones — they are **not** yet shipped as default-on `v{ver}` capabilities:",
         "",
-        "- **`v3.4.0` — Project Ghost Hands (MAX CUL v4)**: 3-tier Windows HDESK + Watchable Virtual Desktops + Dual-Mode Real Chrome/Edge Swarm Bridge + **Hard Privacy Rail** (private local captures only; public repo contains approved synthetic artwork/SVGs only).",
-        "- **`v3.5.0` — Procedural Cerebellum**: Trajectory compilation to `<50ms` `$0` local SmartScripts paired with a hosted-Jev Vision (`https://api.typesafe.ai`, `jev-1.16.0`) drift self-healer.",
-        "- **`v3.6.0` — Multi-App Swarm Choreography**: Coordinated multi-application workflows and a Cross-Desktop Stigmergic State Bus.",
-        "- **`v3.7.0+` — Multi-Domain Holdout Arena Self-Evolution**: Continuous cross-domain holdout benchmarking and hash-sealed autonomous policy evolution.",
+    ])
+    planned_milestones: list[tuple[tuple[int, int, int], str]] = [
+        (
+            (3, 4, 0),
+            "- **`v3.4.0` — Project Ghost Hands (MAX CUL v4)**: 3-tier Windows HDESK + Watchable Virtual Desktops + Dual-Mode Real Chrome/Edge Swarm Bridge + **Hard Privacy Rail** (private local captures only; public repo contains approved synthetic artwork/SVGs only).",
+        ),
+        (
+            (3, 5, 0),
+            "- **`v3.5.0` — Procedural Cerebellum**: Trajectory compilation to `<50ms` `$0` local SmartScripts paired with a hosted-Jev Vision (`https://api.typesafe.ai`, `jev-1.16.0`) drift self-healer.",
+        ),
+        (
+            (3, 6, 0),
+            "- **`v3.6.0` — Multi-App Swarm Choreography**: Coordinated multi-application workflows and a Cross-Desktop Stigmergic State Bus.",
+        ),
+        (
+            (3, 7, 0),
+            "- **`v3.7.0+` — Multi-Domain Holdout Arena Self-Evolution**: Continuous cross-domain holdout benchmarking and hash-sealed autonomous policy evolution.",
+        ),
+    ]
+    emitted_planned = [bullet for target_ver, bullet in planned_milestones if target_ver > ver_tuple]
+    if emitted_planned:
+        lines.extend(emitted_planned)
+    else:
+        lines.append("- Upcoming milestones are tracked in [ROADMAP.md](./ROADMAP.md) and open GitHub milestones.")
+    lines.extend([
         "",
         "For full milestone details, Mermaid roadmap graph, and architectural invariants, see [ROADMAP.md](./ROADMAP.md).",
-    ]
+    ])
     return "\n".join(lines)
 
 
@@ -911,6 +974,30 @@ def _load_truth_patterns(manifest: dict[str, Any]) -> list[tuple[str, re.Pattern
     return specs
 
 
+_LLMS_DYNAMIC_SYNC_SPECS: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    (
+        "llms.bundled_skills_heading",
+        re.compile(r"(?m)^## \d+ Bundled Skills \(`skills/\*/SKILL\.md`\)$"),
+        "## {skill_count} Bundled Skills (`skills/*/SKILL.md`)",
+    ),
+    (
+        "llms.live_scripts_count",
+        re.compile(r"- \*\*Live Scripts \(`\d+` `scripts/\*\.py` modules\):\*\*"),
+        "- **Live Scripts (`{script_count}` `scripts/*.py` modules):**",
+    ),
+    (
+        "llms.gear_default",
+        re.compile(r"\(`show\|set eco\|cruise\|high\|overdrive`, default `[^`]+`\)"),
+        "(`show|set eco|cruise|high|overdrive`, default `{gear_default}`)",
+    ),
+    (
+        "llms.pcp_rotation_compactions",
+        re.compile(r"at `pcp_rotation_compactions: \d+`"),
+        "at `pcp_rotation_compactions: {pcp_rotation_compactions}`",
+    ),
+)
+
+
 def _apply_doc_rewrites(
     text: str,
     doc_spec: dict[str, Any],
@@ -926,9 +1013,16 @@ def _apply_doc_rewrites(
         "skill_count": facts["skill_count"],
         "script_count": facts["script_count"],
         "level_count": facts["level_count"],
+        "gear_default": facts.get("gear_default", "cruise"),
+        "pcp_rotation_compactions": facts.get("pcp_rotation_compactions", 1),
     }
     updated = _normalize_newlines(text)
     structural_errors: list[dict[str, Any]] = []
+
+    if rel_path == "llms.txt":
+        for _spec_id, dyn_re, dyn_tmpl in _LLMS_DYNAMIC_SYNC_SPECS:
+            expected_val = dyn_tmpl.format(**fmt_vars)
+            updated = dyn_re.sub(lambda _m, rep=expected_val: rep, updated)
 
     header_spec = doc_spec.get("expected_version_header")
     if isinstance(header_spec, dict):
@@ -1008,10 +1102,32 @@ def _check_doc_content(
         "skill_count": facts["skill_count"],
         "script_count": facts["script_count"],
         "level_count": facts["level_count"],
+        "gear_default": facts.get("gear_default", "cruise"),
+        "pcp_rotation_compactions": facts.get("pcp_rotation_compactions", 1),
     }
     norm = _normalize_newlines(text)
     matches: list[dict[str, Any]] = []
     mismatches: list[dict[str, Any]] = []
+
+    if rel_path == "llms.txt":
+        for spec_id, dyn_re, dyn_tmpl in _LLMS_DYNAMIC_SYNC_SPECS:
+            expected_val = dyn_tmpl.format(**fmt_vars)
+            for dyn_match in dyn_re.finditer(norm):
+                line = _line_number_at(norm, dyn_match.start())
+                found_val = dyn_match.group(0)
+                if found_val == expected_val:
+                    matches.append(_make_match(rel_path, spec_id, line, found_val, expected_val))
+                else:
+                    mismatches.append(
+                        _make_mismatch(
+                            rel_path,
+                            spec_id,
+                            line,
+                            found_val,
+                            expected_val,
+                            f"Sync {spec_id} in {rel_path} to match live repo/config SSOT.",
+                        )
+                    )
 
     # 1. expected_version_header
     header_spec = doc_spec.get("expected_version_header")

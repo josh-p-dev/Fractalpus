@@ -219,13 +219,19 @@ def _load_smartscript_last_receipt(ops_dir: Path) -> dict[str, datetime]:
         script_id = str(
             rec.get("script_id")
             or rec.get("smartscript_id")
+            or rec.get("skill_id")
             or rec.get("name")
             or rec.get("script")
             or ""
         ).strip()
         if not script_id:
             continue
-        ts_raw = rec.get("ts_utc") or rec.get("timestamp") or rec.get("ts")
+        ts_raw = (
+            rec.get("ts_utc")
+            or rec.get("timestamp_utc")
+            or rec.get("timestamp")
+            or rec.get("ts")
+        )
         dt = _parse_date(ts_raw)
         if dt is None:
             continue
@@ -233,6 +239,16 @@ def _load_smartscript_last_receipt(ops_dir: Path) -> dict[str, datetime]:
         if prev is None or dt > prev:
             last_seen[script_id] = dt
     return last_seen
+
+
+def _read_json_dict(path: Path) -> dict[str, Any]:
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        if isinstance(loaded, dict):
+            return loaded
+    except (OSError, ValueError, TypeError):
+        pass
+    return {}
 
 
 def _scan_smartscripts(
@@ -246,6 +262,7 @@ def _scan_smartscripts(
         return
     last_receipts = _load_smartscript_last_receipt(ops_dir)
     cutoff = now_dt - timedelta(days=max(0, int(stale_days)))
+    ts_keys = ("updated_utc", "compiled_utc", "compiled_at_utc", "created_utc", "ts_utc")
 
     try:
         entries = sorted(ss_dir.iterdir(), key=lambda p: p.name)
@@ -261,21 +278,32 @@ def _scan_smartscripts(
         if meta_path is None:
             continue
 
-        meta: dict[str, Any] = {}
-        try:
-            loaded = json.loads(meta_path.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(loaded, dict):
-                meta = loaded
-        except (OSError, ValueError, TypeError):
-            meta = {}
+        meta = _read_json_dict(meta_path)
+        manifest_meta: dict[str, Any] = {}
+        if meta_path == active_file and manifests:
+            active_ver = meta.get("active_version")
+            preferred = sub / f"v{active_ver}.manifest.json" if active_ver is not None else None
+            fallback_manifest = preferred if (preferred is not None and preferred.is_file()) else manifests[0]
+            manifest_meta = _read_json_dict(fallback_manifest)
 
-        script_id = str(meta.get("script_id") or meta.get("name") or sub.name).strip()
+        script_id = str(
+            meta.get("script_id")
+            or meta.get("skill_id")
+            or meta.get("name")
+            or manifest_meta.get("script_id")
+            or manifest_meta.get("skill_id")
+            or manifest_meta.get("name")
+            or sub.name
+        ).strip()
         last_dt = last_receipts.get(script_id) or last_receipts.get(sub.name)
         if last_dt is None:
-            for ts_key in ("updated_utc", "compiled_utc", "created_utc", "ts_utc"):
-                dt = _parse_date(meta.get(ts_key))
-                if dt is not None:
-                    last_dt = dt
+            for source_meta in (meta, manifest_meta):
+                for ts_key in ts_keys:
+                    dt = _parse_date(source_meta.get(ts_key))
+                    if dt is not None:
+                        last_dt = dt
+                        break
+                if last_dt is not None:
                     break
 
         if last_dt is not None and last_dt < cutoff:

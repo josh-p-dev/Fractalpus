@@ -53,6 +53,12 @@ _MAST_RULE_TEMPLATES: dict[str, str] = {
     "FM-3.1": "Premature-termination guard: never report done without passing verification receipts.",
     "FM-3.2": "No-or-incomplete-verification guard: run targeted tests and attach exit status.",
     "FM-3.3": "Incorrect-verification guard: assert exact behavior and edge cases, not just syntax.",
+    "watch_stall": "Watch-stall guard: avoid long silent waits; bound poll intervals and escalate stalled tasks promptly.",
+    "wasted_retry": "Wasted-retry guard: stop blind retries after repeated failures; diagnose root cause before re-running.",
+    "gear_mismatch": "Gear-mismatch guard: match model tier to task level and offload routine ops to lower-tier workers.",
+    "step_budget_spike": "Step-budget guard: decompose oversized slices early and delegate scans to stay within step budgets.",
+    "compaction_churn": "Compaction-churn guard: persist concise handoff state and avoid bloated context loops across shifts.",
+    "ci_failure": "CI-failure guard: run targeted verification locally and fix failing checks before opening or updating PRs.",
 }
 
 _KV_LINE_RE = re.compile(r"^\s*(?:[-*]\s+)?([A-Za-z][A-Za-z0-9_.\-]{1,63})\s*[:=]\s*(.+?)\s*$")
@@ -402,13 +408,38 @@ def _rule_for_failure(mast_code: str, summary: str) -> str:
     return f"- [{mast_code}] {base_rule}"
 
 
+def _aggregate_summaries(summaries: Sequence[str], *, max_chars: int = 120) -> str:
+    unique: list[str] = []
+    seen: set[str] = set()
+    for raw in summaries:
+        cleaned = raw.strip().rstrip(".")
+        if not cleaned:
+            continue
+        norm = _normalize_line_key(cleaned)
+        if norm not in seen:
+            seen.add(norm)
+            unique.append(cleaned)
+    if not unique:
+        return ""
+    if len(unique) == 1:
+        return unique[0][:max_chars].rstrip(".")
+    joined = "; ".join(unique)
+    if len(joined) <= max_chars:
+        return joined
+    suffix = f" (+{len(unique) - 1} more)"
+    head_limit = max(16, max_chars - len(suffix))
+    return unique[0][:head_limit].rstrip(". ;") + suffix
+
+
 def _diagnose_failures_deterministic(
     failures: Sequence[Mapping[str, Any]],
 ) -> tuple[str, list[str], tuple[str, ...]]:
-    """Produce natural-language diagnosis, rule lines, and MAST codes."""
+    """Produce natural-language diagnosis, one rule line per MAST tag, and MAST codes."""
     mast_codes = _extract_failure_mast_codes(failures)
     rules: list[str] = []
-    seen_rules: set[str] = set()
+    tag_order: list[str] = []
+    tag_canonical: dict[str, str] = {}
+    tag_summaries: dict[str, list[str]] = {}
     diag_parts: list[str] = []
 
     for failure in failures:
@@ -428,15 +459,22 @@ def _diagnose_failures_deterministic(
 
         summary = _extract_failure_summary(failure)
         for code in codes:
-            rule = _rule_for_failure(code, summary)
-            norm = _normalize_line_key(rule)
-            if norm not in seen_rules:
-                seen_rules.add(norm)
-                rules.append(rule)
+            tag_key = code.lower()
+            if tag_key not in tag_canonical:
+                tag_order.append(tag_key)
+                tag_canonical[tag_key] = code
+                tag_summaries[tag_key] = []
+            if summary:
+                tag_summaries[tag_key].append(summary)
         if summary:
             diag_parts.append(f"{','.join(codes)}: {summary[:120]}")
         else:
             diag_parts.append(",".join(codes))
+
+    for tag_key in tag_order:
+        code = tag_canonical[tag_key]
+        combined_summary = _aggregate_summaries(tag_summaries[tag_key], max_chars=120)
+        rules.append(_rule_for_failure(code, combined_summary))
 
     if not diag_parts:
         rationale = "No failure items provided; retained base candidate content."
@@ -636,6 +674,12 @@ def _apply_rules_with_budget(
         for line in base_content.splitlines()
         if line.strip()
     }
+    existing_tag_keys: set[str] = set()
+    for line in base_content.splitlines():
+        kv = _extract_conflict_key_value(line)
+        if kv is not None and kv[0].startswith("tag:"):
+            existing_tag_keys.add(kv[0])
+
     candidate_rules: list[str] = []
     for raw_rule in rules:
         rule = raw_rule.strip()
@@ -644,9 +688,15 @@ def _apply_rules_with_budget(
         if not rule.startswith(("- ", "* ")):
             rule = f"- {rule}"
         key = _normalize_line_key(rule)
-        if key not in existing_keys:
-            existing_keys.add(key)
-            candidate_rules.append(rule)
+        if key in existing_keys:
+            continue
+        kv = _extract_conflict_key_value(rule)
+        if kv is not None and kv[0].startswith("tag:"):
+            if kv[0] in existing_tag_keys:
+                continue
+            existing_tag_keys.add(kv[0])
+        existing_keys.add(key)
+        candidate_rules.append(rule)
 
     if not candidate_rules:
         return (base_content, [])

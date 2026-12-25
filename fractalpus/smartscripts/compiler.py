@@ -1103,6 +1103,14 @@ class SmartScriptCompiler:
                 )
 
         skill_id = _slugify(workflow_name)
+        try:
+            from fractalpus.smartscripts.fleet_ops import FLEET_SKILL_IDS
+
+            if skill_id in FLEET_SKILL_IDS:
+                short_hash = _sha256_hex(workflow_name)[:6]
+                skill_id = f"{skill_id}-jit-{short_hash}"
+        except ImportError:
+            pass
         provenance = str(getattr(verified[0], "provenance", "live_execution"))
         commit_point_index = compute_commit_point_index(compiled_steps)
 

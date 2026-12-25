@@ -2846,11 +2846,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.frontier:
             from .frontier_tasks import run_frontier_suite
 
-            frontier_candidate = run_frontier_suite(
-                repo_root,
-                axes=(1, 2, 3),
-                timeout_s=args.timeout_s,
-            )
+            if args.ref == "WORKTREE":
+                frontier_candidate = run_frontier_suite(
+                    repo_root,
+                    axes=(1, 2, 3),
+                    timeout_s=args.timeout_s,
+                )
+            else:
+                with tempfile.TemporaryDirectory(prefix="arena_frontier_cand_") as cand_tmp:
+                    cand_sandbox, _ = materialize_ref_sandbox(
+                        repo_root,
+                        args.ref,
+                        Path(cand_tmp),
+                    )
+                    frontier_candidate = run_frontier_suite(
+                        cand_sandbox,
+                        axes=(1, 2, 3),
+                        timeout_s=args.timeout_s,
+                    )
 
         candidate = run_release_arena(
             repo_root,
@@ -3008,3 +3021,7 @@ __all__ = [
     "build_parser",
     "main",
 ]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

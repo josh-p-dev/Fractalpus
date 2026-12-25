@@ -87,8 +87,8 @@ fractalpus bus status --tree
 # Bind shifts to an open Epic/Sub-Issue and validate DONE.json before closeout
 fractalpus bus validate --kind done --file <path>/DONE.json
 
-# Wait reactively instead of polling loops
-fractalpus bus watch
+# Push, Don't Poll: children push send_message(Recipient=parent_cid) on completion/error/blocker;
+# parents end their turn with zero polling tasks (native reactive messaging + `fractalpus autopilot` / `heartbeat_supervisor` crash-rescue)
 ```
 
 ## Good-First-Swarm & Dogfooding Workflow

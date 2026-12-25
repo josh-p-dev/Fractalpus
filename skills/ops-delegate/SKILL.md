@@ -46,9 +46,10 @@ Follow `/chief-of-staff`. Parent: `<PARENT_CID>`.
 - Boundary: Read-only on source code (ops dir only; L1 `chief_of_staff` repo ops unblocked without `L1-EXEC GUARD`).
 ```
 
-## 4. Wait, Tree & Rebind
+## 4. Push-Based Wait, Tree & Rebind
+Children MUST push `send_message(Recipient=parent_cid)` on completion, error, or blocker. Parents simply end their turn with **zero polling background tasks** (Antigravity's native reactive messaging wakes them on push; `fractalpus autopilot` / `heartbeat_supervisor` is the single OS-level crash-rescue watchdog). NEVER use blind `schedule(DurationSeconds=...)` timers to poll children or `DONE.json` (blocked at L0/L1/L2 by `hooks/guards/schedule_guard.py`).
+
 ```powershell
-fractalpus bus watch --manifest <m> --wake-mode any --interval 15 --max-wait 1800
 fractalpus bus status --manifest <m> --tree
 fractalpus bus rebind --manifest <m> --parent-cid <NEW_CID>
 ```

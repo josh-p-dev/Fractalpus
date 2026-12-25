@@ -26,8 +26,8 @@ Universal laws live in `pcp/base.md` and `rules/AGENTS.md`.
     --owned-glob "<glob>" --brief-file "<l2_dir>/l3_briefs/<slot>.md" \
     --output-dir "<l2_dir>/<slot>" --registry-json "<l2_dir>/l3_registry.json"
   fractalpus bus status --manifest "<l2_dir>/l3_registry.json" --tree
-  fractalpus bus watch --manifest "<l2_dir>/l3_registry.json" --wake-mode all --interval 15 --max-wait 1800
   ```
+- **Push, Don't Poll:** Children MUST push `send_message(Recipient=parent_cid)` on completion, error, or blocker. End your turn with **ZERO polling background tasks** (NEVER use blind `schedule(DurationSeconds=...)` timers to poll children or `DONE.json` — blocked at L0/L1/L2 by `hooks/guards/schedule_guard.py`); Antigravity's native reactive messaging wakes L2 on push, with `fractalpus autopilot` / `heartbeat_supervisor` as the single OS-level crash-rescue watchdog.
 - **L4+ is forbidden** (blocked by `fractalpus bus`). **Isolated / Focused Single-Subsystem Tasks (`<= topology.sniper_max_files` files, default `20` in `fractalpus.config.json`):** May use 1-hop `fractalpus bus launch-sniper`.
 
 ## 3. Verification & Closeout

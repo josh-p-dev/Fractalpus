@@ -31,15 +31,16 @@ Universal laws live in `pcp/base.md` and `rules/AGENTS.md`.
 
 Health check (dad-mode CLI): `fractalpus status`, `fractalpus doctor --fix`, and the capabilities command with --verify-live.
 
-## 3. Launch & Watch
-Write `<l1_dir>/l2_briefs/<slot>.md`, launch, and park (`WaitMsBeforeAsync=500`, `NotificationTimeoutSeconds=1800`; no polling):
+## 3. Launch & Park (Push, Don't Poll)
+Write `<l1_dir>/l2_briefs/<slot>.md`, launch, and **end your turn** with ZERO polling background tasks (NEVER use blind `schedule(DurationSeconds=...)` timers to poll children or `DONE.json` — blocked at L0/L1/L2 by `hooks/guards/schedule_guard.py`):
 ```bash
 fractalpus bus launch-one --slot "<slot>" --title "[L2-X] <Title>" --level L2 \
   --role researcher --auto-role-layer --epic "<N>" --issue "<M>" --parent-cid "<L1_CID>" \
   --brief-file "<l1_dir>/l2_briefs/<slot>.md" --output-dir "<l1_dir>/<slot>" --registry-json "<l1_dir>/l2_registry.json"
 fractalpus bus status --manifest "<l1_dir>/l2_registry.json" --tree
-fractalpus bus watch --manifest "<l1_dir>/l2_registry.json" --wake-mode all --interval 15 --max-wait 1800
 ```
+- Children MUST push `send_message(Recipient=parent_cid)` on completion, error, or blocker.
+- Antigravity's native reactive messaging wakes L1 on push; `fractalpus autopilot` / `heartbeat_supervisor` is the single OS-level crash-rescue watchdog.
 
 ## 4. Verification, Closeout & Shifts
 1. Audit raw diffs, exit codes, and `DONE.json` (`l3_children_count`, `l3_subagents_count`, `independent_verifier_used`, `delegation_mode`).

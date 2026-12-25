@@ -29,11 +29,12 @@ Universal laws live in `pcp/base.md` and `rules/AGENTS.md`.
 - Run Phase 1 read-only scouts (`/research-plan`) before builders on multi-L1 epics; fold friction via `/rsi-loop`.
 - **NEVER** use `invoke_subagent` for L1s; prompt line 1 = `/swarm`.
 - Track issues: `fractalpus board create --epic <N>`, `fractalpus board transition --issue <M> --status in-progress`.
-- Launch & park (`WaitMsBeforeAsync=500`, `NotificationTimeoutSeconds=1800`; no polling):
+- Launch & end turn (**Push, Don't Poll** — ZERO polling background tasks, ZERO blind `schedule(DurationSeconds=...)` timers to poll children or `DONE.json`, blocked at L0/L1/L2 by `hooks/guards/schedule_guard.py`):
   ```bash
   fractalpus bus launch --manifest "<ops_dir>/MANIFEST_L1.json"
-  fractalpus bus watch --manifest "<ops_dir>/MANIFEST_L1.json" --wake-mode any --interval 15 --max-wait 1800
   ```
+  - Children MUST push `send_message(Recipient=parent_cid)` on completion, error, or blocker.
+  - End your turn with zero polling tasks; Antigravity's native reactive messaging wakes L0 on push (`fractalpus autopilot` / `heartbeat_supervisor` is the single OS-level crash-rescue watchdog).
 
 ## 4. Pipelined Velocity, Streaming Train & Shift Rotation
 - **Stream-Merge Green Disjoint PRs Immediately:** Never park CI-green disjoint PRs behind slower lanes; run `fractalpus train run --prs <green_prs> --crosscheck --crosscheck-policy gate` (omit `--astra-audit` when lanes already ran Pass 1) and batch-gate ONLY coupled branches sharing an integration probe.

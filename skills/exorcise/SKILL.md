@@ -32,7 +32,9 @@ python -B -m fractalpus.exorcist --repo . --harvest --json-out .ops/exorcism/evi
 Launch all 4 disjoint Council investigators over `council_review_packets` as **real Fractalpus bus conversations** (native `invoke_subagent`, including `TypeName="research"`, is **BANNED** at L0/L1/L2 — coordinators may call `invoke_subagent` only for tool-native `browser`/`image-generator`; research subagents are L3 leaf-only):
 ```bash
 fractalpus bus launch --manifest .ops/exorcism/council_manifest.json --parent-cid <CID>
-fractalpus bus watch --manifest .ops/exorcism/council_manifest.json
+# Push, Don't Poll: end your turn with ZERO polling background tasks.
+# Each investigator pushes send_message(Recipient=<CID>) on completion, error, or blocker
+# (Antigravity reactive messaging wakes you; fractalpus autopilot / heartbeat_supervisor is the OS-level crash-rescue watchdog).
 fractalpus bus retire --manifest .ops/exorcism/council_manifest.json --archive
 ```
 1. **`rule_archaeologist`:** Reads every instruction/prompt/architecture doc (even 3-line files) to split Bucket A invariants from Bucket B laundered hedges, unreasoned bans, and defensive minimalism.

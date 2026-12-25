@@ -3,7 +3,7 @@
 Always-on rules. Config: `fractalpus.config.json` (overrides: `~/.config/fractalpus/config.json`, `<repo>/.ops/fractalpus.json`); project: `<repo>/AGENTS.md`. **Newest human words outrank every file.**
 
 ## 1. Multi-Level Topology (`L0 -> L1 -> L2 -> L3 -> Atomic Subagents`)
-- **Independent Conversations (`fractalpus bus`):** Canonical launcher (`ConversationService/CreateConversation`, line 1=`/swarm`, OS `watch`, `retire`) for `L0->L1->L2->L3` & isolated `/swarm` rotations. Built-in subagents: leaf only.
+- **Independent Conversations (`fractalpus bus`):** Canonical launcher (`ConversationService/CreateConversation`, line 1=`/swarm`, event-driven `send_message`, `retire`, plus `fractalpus autopilot` / `heartbeat_supervisor` crash-rescue) for `L0->L1->L2->L3` & isolated `/swarm` rotations. Built-in subagents: leaf only.
 - **Adaptive Topology (Zero Native `/swarm` Workers at L0/L1/L2):**
   - **L0** spawns **ONLY** `L1`s (`fractalpus bus launch-one --level L1 --role <role>`). **L1** spawns **ONLY** `L2`s (`--level L2`) or runs `chief_of_staff` ops.
   - **L2** spawns Mode A `L3`s (`--level L3 --role <role> --auto-role-layer`; `l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`).
@@ -27,7 +27,7 @@ Resolve models via `scripts/config_loader.py` (no hardcoded IDs/`--effort xhigh`
 - **Razor-Thin Coordinators, Phase 1 & RSI:**
   - Offload board/PR/worktree/release ops to `chief_of_staff` (`/chief-of-staff`, `/ops-delegate`; `--level L1 --role chief_of_staff`). Direct ops (`gh pr merge`, `git pull --ff-only`, `git tag`, `git push origin v*`, `git worktree remove/prune`, `fractalpus upgrade`, `borax_stub_audit`, `anti_theater_guard`, `check_public_hygiene`) skip `L1-EXEC GUARD`; source edits stay blocked at L1.
   - `/research-plan` (`plan.md`, Prior-Art + graveyard) before multi-subsystem epics or `> topology.sniper_max_files`-file waves (default `20`; else isolated single-subsystem `<= topology.sniper_max_files` via `--sniper`).
-  - `/rsi-loop` (*"Friction is a gift. Reduce, Reuse, Recycle."*) folds friction into MAST-tagged PRs and deletes superseded rules. Wait via `fractalpus bus watch` (`WaitMsBeforeAsync=500`) or `swarm_wait`.
+  - `/rsi-loop` (*"Friction is a gift. Reduce, Reuse, Recycle."*) folds friction into MAST-tagged PRs and deletes superseded rules. **Push, Don't Poll:** children push `send_message(Recipient=parent_cid)` on completion/error/blocker; parents end their turn with zero polling background tasks (native reactive wakeup, with `fractalpus autopilot` / `heartbeat_supervisor` as OS-level crash-rescue watchdog).
   - **Pipelined Parallelism:** Stream-merge green disjoint PRs (`fractalpus train run --prs <green_subset>`); pipeline next-wave `L1`s on stacked worktrees.
 - **Work Efficiently:** Batch reads/searches/edits; chain shell steps (`&&`/`;` POSIX/`pwsh`, `;`+`$LASTEXITCODE` PS 5.1); fix all errors before re-running.
 

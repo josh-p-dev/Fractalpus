@@ -332,7 +332,7 @@ jobs:
         run: python -B scripts/check_public_hygiene.py
 
       - name: Build sdist and wheel
-        run: python -B -m build --sdist --wheel --outdir dist
+        run: python -m build --sdist --wheel --outdir dist
 
       - name: Inspect zero-dependency wheel and sdist
         run: |

@@ -5,10 +5,90 @@ import argparse
 import inspect
 import json
 import pathlib
+import re
 import sys
+import tempfile
 from typing import Any
 
 from fractalpus.bus import BusCommandSpec, resolve_org_bus
+
+_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+
+
+def _is_manifest_filename(name: str) -> bool:
+    """Return True for `*_manifest.json` (case-insensitive) or exact `manifest.json`."""
+    fname = pathlib.Path(name).name.lower()
+    return fname == "manifest.json" or fname.endswith("_manifest.json")
+
+
+def _is_valid_uuid(value: str) -> bool:
+    """Return True if value is a strict 8-4-4-4-12 hex UUID string."""
+    return bool(_UUID_RE.match(str(value or "").strip()))
+
+
+def _is_valid_shift_card_file(path: pathlib.Path) -> tuple[bool, str]:
+    """Validate that a JSON file is a real shift card with a UUID conversation ID."""
+    if _is_manifest_filename(path.name):
+        return False, "manifest_filename"
+    if path.suffix.lower() != ".json" or not path.is_file():
+        return False, "not_json_file"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return False, "invalid_json"
+    if not isinstance(data, dict):
+        return False, "invalid_json"
+    if isinstance(data.get("conversations"), list) and not str(data.get("conversation_id") or "").strip():
+        return False, "manifest_schema"
+    candidate_cid = str(data.get("conversation_id") or data.get("cid") or "").strip()
+    if not candidate_cid:
+        return False, "missing_conversation_id"
+    if not _is_valid_uuid(candidate_cid):
+        return False, "invalid_uuid"
+    return True, "ok"
+
+
+def _rewrite_staged_path(
+    raw_path: str,
+    staging_dir: pathlib.Path,
+    real_dir: pathlib.Path,
+) -> str:
+    """Map a staged card path inside `staging_dir` back to its real path under `real_dir`."""
+    cand = pathlib.Path(raw_path)
+    for base in (staging_dir, staging_dir.resolve()):
+        try:
+            rel = cand.relative_to(base)
+        except ValueError:
+            try:
+                rel = cand.resolve().relative_to(base.resolve())
+            except Exception:
+                continue
+        return str(real_dir / rel)
+    return raw_path
+
+
+def _resolve_effective_shifts_dir(
+    ob: Any,
+    *,
+    shifts_dir: str,
+    repo_root: str,
+) -> pathlib.Path | None:
+    if str(shifts_dir or "").strip():
+        return pathlib.Path(shifts_dir)
+    if str(repo_root or "").strip():
+        return pathlib.Path(repo_root) / ".ops" / "shifts"
+    try:
+        cand = ob._resolve_shifts_dir_for_manifest(
+            {}, shifts_dir=shifts_dir, repo_root=repo_root
+        )
+        if cand is not None:
+            return pathlib.Path(cand)
+    except Exception:
+        return None
+    return None
 
 
 def rebind_children(
@@ -29,11 +109,40 @@ def rebind_children(
     ob = resolve_org_bus()
     receipts: dict[str, dict[str, Any]] = {}
     warnings: list[str] = []
+    skipped_manifests: list[str] = []
+    skipped_invalid_cards: list[dict[str, str]] = []
     for target_cid in (new_parent_cid, from_parent_cid):
         if str(target_cid or "").strip():
             w = ob._warn_non_uuid_cid(target_cid, context="rebind")
             if w:
                 warnings.append(w)
+
+    raw_manifest = str(manifest_path or "").strip()
+    if raw_manifest:
+        mp_check = pathlib.Path(raw_manifest).resolve()
+        if not mp_check.is_file():
+            return {
+                "action": "rebind",
+                "error": f"Manifest not found: {mp_check}",
+                "skipped_manifests": skipped_manifests,
+                "skipped_invalid_cards": skipped_invalid_cards,
+            }, 2
+        try:
+            mp_data = json.loads(mp_check.read_text(encoding="utf-8-sig"))
+        except Exception as exc:
+            return {
+                "action": "rebind",
+                "error": f"Failed to read manifest {mp_check}: {exc}",
+                "skipped_manifests": skipped_manifests,
+                "skipped_invalid_cards": skipped_invalid_cards,
+            }, 2
+        if not isinstance(mp_data, dict) or not isinstance(mp_data.get("conversations"), list):
+            return {
+                "action": "rebind",
+                "error": f"Manifest must be a JSON object with a 'conversations' list: {mp_check}",
+                "skipped_manifests": skipped_manifests,
+                "skipped_invalid_cards": skipped_invalid_cards,
+            }, 2
 
     def _check_done_with_active(
         dp: pathlib.Path, *, expected_cid: str, expected_slot: str
@@ -51,10 +160,27 @@ def rebind_children(
         return done_ok, reason
 
     def _wrapped_send_msg(cid: str, text: str) -> dict[str, Any]:
+        clean_cid = str(cid or "").strip()
+        if (
+            not _is_valid_uuid(clean_cid)
+            or _is_manifest_filename(f"{clean_cid}.json")
+            or "manifest" in clean_cid.lower()
+        ):
+            skipped_receipt = {
+                "sent": False,
+                "skipped": True,
+                "reason": "non_uuid_or_manifest_cid",
+                "transport": "guard:skipped",
+                "http_status": None,
+                "fallback_used": False,
+                "queued": False,
+            }
+            receipts[clean_cid] = skipped_receipt
+            return skipped_receipt
         try:
             receipt = ob.send_conversation_message(cid, text)
         except Exception as exc:
-            receipts[str(cid or "").strip()] = {
+            receipts[clean_cid] = {
                 "transport": "rpc:SendMessage",
                 "http_status": ob._parse_http_status(str(exc)),
                 "fallback_used": False,
@@ -63,36 +189,112 @@ def rebind_children(
             }
             raise
         if isinstance(receipt, dict):
-            receipts[str(cid or "").strip()] = receipt
+            receipts[clean_cid] = receipt
             if receipt.get("sent") is False:
                 raise RuntimeError(str(receipt.get("error") or "send failed"))
         return receipt
 
-    result, rc = ob.org_bus_supervisor.rebind_children(
-        manifest_path=manifest_path,
-        new_parent_cid=new_parent_cid,
-        from_parent_cid=from_parent_cid,
-        out_manifest_path=out_manifest_path,
-        dry_run=dry_run,
-        no_notify=no_notify,
-        only_live=only_live,
-        exclude_cids=exclude_cids,
-        shifts_dir=shifts_dir,
-        repo_root=repo_root,
-        slot=slot,
-        resolve_shifts_dir_fn=ob._resolve_shifts_dir_for_manifest,
-        is_retired_card_fn=ob._is_retired_card,
-        check_done_fn=_check_done_with_active if include_done_active else ob._check_matching_done_sentinel,
-        get_conv_state_fn=ob.get_conv_state,
-        send_msg_fn=_wrapped_send_msg,
-        normalize_bus_level_fn=ob.normalize_bus_level,
-        resolve_project_id_fn=ob.resolve_project_id,
-        atomic_write_json_fn=ob._atomic_write_json,
+    resolved_shifts_dir = _resolve_effective_shifts_dir(
+        ob, shifts_dir=shifts_dir, repo_root=repo_root
     )
+    valid_card_paths: list[pathlib.Path] = []
+    if resolved_shifts_dir is not None and resolved_shifts_dir.is_dir():
+        try:
+            candidate_files = sorted(resolved_shifts_dir.glob("*.json"))
+        except OSError:
+            candidate_files = []
+        for p in candidate_files:
+            if _is_manifest_filename(p.name):
+                skipped_manifests.append(p.name)
+                continue
+            ok, reason = _is_valid_shift_card_file(p)
+            if ok:
+                valid_card_paths.append(p)
+            elif reason == "manifest_schema":
+                skipped_manifests.append(p.name)
+            else:
+                skipped_invalid_cards.append({"file": p.name, "reason": reason})
+
+    rebind_kwargs: dict[str, Any] = {
+        "manifest_path": manifest_path,
+        "new_parent_cid": new_parent_cid,
+        "from_parent_cid": from_parent_cid,
+        "out_manifest_path": out_manifest_path,
+        "dry_run": dry_run,
+        "no_notify": no_notify,
+        "only_live": only_live,
+        "exclude_cids": exclude_cids,
+        "shifts_dir": shifts_dir,
+        "repo_root": repo_root,
+        "slot": slot,
+        "resolve_shifts_dir_fn": ob._resolve_shifts_dir_for_manifest,
+        "is_retired_card_fn": ob._is_retired_card,
+        "check_done_fn": _check_done_with_active if include_done_active else ob._check_matching_done_sentinel,
+        "get_conv_state_fn": ob.get_conv_state,
+        "send_msg_fn": _wrapped_send_msg,
+        "normalize_bus_level_fn": ob.normalize_bus_level,
+        "resolve_project_id_fn": ob.resolve_project_id,
+        "atomic_write_json_fn": ob._atomic_write_json,
+    }
+
+    if resolved_shifts_dir is not None and resolved_shifts_dir.is_dir():
+        with tempfile.TemporaryDirectory(prefix="fractalpus_rebind_stage_") as tmp_dir:
+            staging_dir = pathlib.Path(tmp_dir)
+            orig_bytes: dict[str, bytes] = {}
+            for card_path in valid_card_paths:
+                try:
+                    raw = card_path.read_bytes()
+                except OSError:
+                    continue
+                orig_bytes[card_path.name] = raw
+                (staging_dir / card_path.name).write_bytes(raw)
+
+            def _staged_resolve_shifts_dir(*_args: Any, **_kwargs: Any) -> pathlib.Path:
+                return staging_dir
+
+            orig_repo_root = str(repo_root or "").strip()
+
+            def _wrapped_resolve_project_id(**kwargs: Any) -> str:
+                if orig_repo_root and kwargs.get("cwd") is None:
+                    kwargs["cwd"] = pathlib.Path(orig_repo_root)
+                return ob.resolve_project_id(**kwargs)
+
+            rebind_kwargs["shifts_dir"] = str(staging_dir)
+            rebind_kwargs["repo_root"] = ""
+            rebind_kwargs["resolve_shifts_dir_fn"] = _staged_resolve_shifts_dir
+            rebind_kwargs["resolve_project_id_fn"] = _wrapped_resolve_project_id
+
+            result, rc = ob.org_bus_supervisor.rebind_children(**rebind_kwargs)
+
+            if not dry_run:
+                for name, before in orig_bytes.items():
+                    staged_file = staging_dir / name
+                    if not staged_file.is_file():
+                        continue
+                    after = staged_file.read_bytes()
+                    if after != before:
+                        updated_obj = json.loads(after.decode("utf-8-sig"))
+                        ob._atomic_write_json(resolved_shifts_dir / name, updated_obj)
+
+            if isinstance(result, dict):
+                rebound_list = result.get("rebound")
+                if isinstance(rebound_list, list):
+                    for rec in rebound_list:
+                        if isinstance(rec, dict) and isinstance(rec.get("cards_updated"), list):
+                            rec["cards_updated"] = [
+                                _rewrite_staged_path(str(cp), staging_dir, resolved_shifts_dir)
+                                for cp in rec["cards_updated"]
+                            ]
+    else:
+        result, rc = ob.org_bus_supervisor.rebind_children(**rebind_kwargs)
+
     enriched = ob._enrich_rebind_receipts(result, receipts)
-    if warnings and isinstance(enriched, dict):
-        existing_warnings = list(enriched.get("warnings") or [])
-        enriched["warnings"] = existing_warnings + warnings
+    if isinstance(enriched, dict):
+        enriched["skipped_manifests"] = skipped_manifests
+        enriched["skipped_invalid_cards"] = skipped_invalid_cards
+        if warnings:
+            existing_warnings = list(enriched.get("warnings") or [])
+            enriched["warnings"] = existing_warnings + warnings
     return enriched, rc
 
 

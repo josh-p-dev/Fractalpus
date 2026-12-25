@@ -1,14 +1,80 @@
 """Cellular registration for the reap-orphans subcommand."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import pathlib
+import shutil
+import time
 from typing import Any
 
 from fractalpus.bus import register_bus_command, resolve_org_bus
 
 _TERMINAL_STATUSES = frozenset({"retired", "archived", "completed", "done"})
 _PROTECTED_LEVELS = frozenset({"L0", "L1"})
+_TIMESTAMP_FIELDS = (
+    "retired_utc",
+    "archived_utc",
+    "completed_utc",
+    "updated_utc",
+    "created_utc",
+    "timestamp",
+)
+
+
+def _is_manifest_filename(name: str) -> bool:
+    lower = pathlib.Path(name).name.lower()
+    return lower == "manifest.json" or lower.endswith("_manifest.json")
+
+
+def _parse_card_timestamp(card: dict[str, Any]) -> float | None:
+    for field in _TIMESTAMP_FIELDS:
+        raw = card.get(field)
+        if not isinstance(raw, str):
+            continue
+        text = raw.strip()
+        if not text:
+            continue
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            continue
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    return None
+
+
+def _card_age_hours(card: dict[str, Any], path: pathlib.Path, now_ts: float) -> float | None:
+    ts = _parse_card_timestamp(card)
+    if ts is None:
+        try:
+            ts = path.stat().st_mtime
+        except OSError:
+            return None
+    return (now_ts - ts) / 3600.0
+
+
+def _resolve_shifts_dirs_list(
+    org_bus: Any,
+    *,
+    shifts_dir: str = "",
+    repo_root: str = "",
+) -> list[pathlib.Path]:
+    resolver = getattr(org_bus, "_resolve_shifts_dirs", None)
+    if callable(resolver):
+        try:
+            resolved = resolver(shifts_dir=shifts_dir, repo_root=repo_root)
+            return [pathlib.Path(d) for d in (resolved or [])]
+        except Exception:
+            return []
+    if shifts_dir:
+        return [pathlib.Path(shifts_dir)]
+    if repo_root:
+        return [pathlib.Path(repo_root) / ".ops" / "shifts"]
+    return []
 
 
 def _load_cards(org_bus: Any, *, shifts_dir: str = "", repo_root: str = "") -> list[dict[str, Any]]:
@@ -28,18 +94,7 @@ def _load_cards(org_bus: Any, *, shifts_dir: str = "", repo_root: str = "") -> l
         except Exception:
             pass
 
-    resolver = getattr(org_bus, "_resolve_shifts_dirs", None)
-    dirs: list[pathlib.Path] = []
-    if callable(resolver):
-        try:
-            resolved = resolver(shifts_dir=shifts_dir, repo_root=repo_root)
-            dirs = [pathlib.Path(d) for d in (resolved or [])]
-        except Exception:
-            dirs = []
-    elif shifts_dir:
-        dirs = [pathlib.Path(shifts_dir)]
-    elif repo_root:
-        dirs = [pathlib.Path(repo_root) / ".ops" / "shifts"]
+    dirs = _resolve_shifts_dirs_list(org_bus, shifts_dir=shifts_dir, repo_root=repo_root)
 
     cards: list[dict[str, Any]] = []
     seen_paths: set[str] = set()
@@ -47,6 +102,8 @@ def _load_cards(org_bus: Any, *, shifts_dir: str = "", repo_root: str = "") -> l
         if not d.is_dir():
             continue
         for p in sorted(d.glob("*.json")):
+            if _is_manifest_filename(p.name):
+                continue
             key = str(p.resolve()) if p.exists() else str(p)
             if key in seen_paths:
                 continue
@@ -89,16 +146,101 @@ def _is_terminal_card(card: dict[str, Any]) -> bool:
     return False
 
 
+def _is_protected_live_card(card: dict[str, Any]) -> bool:
+    if card.get("protected") is True:
+        return True
+    return not _is_terminal_card(card)
+
+
+def _prune_retired_shift_cards(
+    dirs: list[pathlib.Path],
+    *,
+    max_age_hours: float,
+    dry_run: bool,
+) -> dict[str, Any]:
+    now_ts = time.time()
+    seen_paths: set[str] = set()
+    skipped_manifests: list[str] = []
+    would_prune_cards: list[dict[str, Any]] = []
+    pruned_cards: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        for p in sorted(d.glob("*.json")):
+            if not p.is_file():
+                continue
+            key = str(p.resolve()) if p.exists() else str(p)
+            if key in seen_paths:
+                continue
+            seen_paths.add(key)
+
+            if _is_manifest_filename(p.name):
+                skipped_manifests.append(str(p))
+                continue
+            if p.name.lower() in {"done.json", "deliverable.md"}:
+                continue
+
+            try:
+                data = json.loads(p.read_text(encoding="utf-8-sig"))
+            except Exception:
+                continue
+            if not isinstance(data, dict):
+                continue
+
+            if isinstance(data.get("conversations"), list) and not data.get("conversation_id"):
+                skipped_manifests.append(str(p))
+                continue
+
+            if _is_protected_live_card(data) or not _is_terminal_card(data):
+                continue
+
+            age_h = _card_age_hours(data, p, now_ts)
+            if max_age_hours > 0 and (age_h is None or age_h < max_age_hours):
+                continue
+
+            dest = d / "archived" / p.name
+            record = {
+                "file": str(p),
+                "destination": str(dest),
+                "conversation_id": _card_cid(data),
+                "level": _card_level(data),
+                "status": str(data.get("status") or ""),
+                "age_hours": round(age_h, 2) if age_h is not None else 0.0,
+            }
+            if dry_run:
+                would_prune_cards.append(record)
+                continue
+
+            if dest.exists():
+                errors.append({"file": str(p), "error": f"destination already exists: {dest}"})
+                continue
+            try:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(p), str(dest))
+                pruned_cards.append(record)
+            except Exception as exc:
+                errors.append({"file": str(p), "error": str(exc)})
+
+    return {
+        "skipped_manifests": skipped_manifests,
+        "would_prune_cards": would_prune_cards,
+        "pruned_cards": pruned_cards,
+        "errors": errors,
+    }
+
+
 def sweep_orphans(
     *,
     shifts_dir: str = "",
     repo_root: str = "",
     dry_run: bool = False,
     max_age_hours: float = 24.0,
+    prune_retired_cards: bool = False,
     org_bus_mod: Any = None,
 ) -> dict[str, Any]:
     """Unpin and archive orphaned non-L0/L1 conversations."""
-    _ = max_age_hours  # Reserved for stale-age heuristics.
     org_bus = resolve_org_bus(org_bus_mod)
     cards = _load_cards(org_bus, shifts_dir=shifts_dir, repo_root=repo_root)
 
@@ -144,7 +286,19 @@ def sweep_orphans(
             }
         )
 
+    skipped_manifests: list[str] = []
+    would_prune_cards: list[dict[str, Any]] = []
+    pruned_cards: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+
     if dry_run:
+        if prune_retired_cards:
+            dirs = _resolve_shifts_dirs_list(org_bus, shifts_dir=shifts_dir, repo_root=repo_root)
+            prune_res = _prune_retired_shift_cards(dirs, max_age_hours=max_age_hours, dry_run=True)
+            skipped_manifests = prune_res["skipped_manifests"]
+            would_prune_cards = prune_res["would_prune_cards"]
+            pruned_cards = prune_res["pruned_cards"]
+            errors.extend(prune_res["errors"])
         return {
             "ok": True,
             "dry_run": True,
@@ -153,11 +307,13 @@ def sweep_orphans(
             "reaped": [],
             "would_reap": candidates,
             "skipped_protected": skipped_protected,
-            "errors": [],
+            "skipped_manifests": skipped_manifests,
+            "would_prune_cards": would_prune_cards,
+            "pruned_cards": pruned_cards,
+            "errors": errors,
         }
 
     reaped: list[dict[str, Any]] = []
-    errors: list[dict[str, str]] = []
     apply_pin = getattr(org_bus, "_apply_conversation_pin", None)
 
     for cand in candidates:
@@ -171,6 +327,14 @@ def sweep_orphans(
         except Exception as exc:
             errors.append({"conversation_id": cid, "error": str(exc)})
 
+    if prune_retired_cards:
+        dirs = _resolve_shifts_dirs_list(org_bus, shifts_dir=shifts_dir, repo_root=repo_root)
+        prune_res = _prune_retired_shift_cards(dirs, max_age_hours=max_age_hours, dry_run=False)
+        skipped_manifests = prune_res["skipped_manifests"]
+        would_prune_cards = prune_res["would_prune_cards"]
+        pruned_cards = prune_res["pruned_cards"]
+        errors.extend(prune_res["errors"])
+
     return {
         "ok": True,
         "dry_run": False,
@@ -179,6 +343,9 @@ def sweep_orphans(
         "reaped": reaped,
         "would_reap": [],
         "skipped_protected": skipped_protected,
+        "skipped_manifests": skipped_manifests,
+        "would_prune_cards": would_prune_cards,
+        "pruned_cards": pruned_cards,
         "errors": errors,
     }
 
@@ -189,6 +356,7 @@ def _cmd_reap_orphans(args: Any) -> int:
         repo_root=getattr(args, "repo_root", ""),
         dry_run=bool(getattr(args, "dry_run", False)),
         max_age_hours=float(getattr(args, "max_age_hours", 24.0)),
+        prune_retired_cards=bool(getattr(args, "prune_retired_cards", False)),
     )
     print(json.dumps(result, indent=2))
     return 0
@@ -213,6 +381,11 @@ def register_reap_orphans_commands(subparsers: Any, org_bus_mod: Any = None) -> 
         type=float,
         default=24.0,
         help="Consider terminal/stale non-L0/L1 cards older than this many hours",
+    )
+    p.add_argument(
+        "--prune-retired-cards",
+        action="store_true",
+        help="Archive stale retired/terminal shift-card JSON files older than --max-age-hours into <shifts_dir>/archived/ (skips manifests and live cards)",
     )
     p.add_argument(
         "--json",

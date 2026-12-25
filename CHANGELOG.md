@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.9.0] - 2026-12-25
+
+Minor release **Fractalpus v3.9.0** ("The Awakened & Exorcised Organism", Epic `#2209`, 21 PRs merged since `v3.8.2` `c822507`).
+
+### Added, Changed & Fixed
+- **Awakening Spine (A1–A4 + W1) (`#2272`, `#2273`, `#2265`, `#2271`, `#2282`):** Wired all runtime organs LIVE into the default lifecycle loop (`10/10 ACTIVE_LIVE`, `44/44 WIRED_IN_DEFAULT_LOOP`) with unified dispatch/memory spine, autopilot daemon, stigmergy/Merkle provenance, fail-closed organ audit v2, full 4-axis live crucible runner, Comms v2 hooks/MCP integration, lazy CLI passthrough, and live singleton OS heartbeat storm guard (`72` cards scanned, `70` stale skipped, `0` storm actions).
+- **5 Awakening Force-Multipliers (FM-1..FM-5) (`#2256`, `#2268`, `#2255`, `#2252`, `#2253`):** Shipped Proof-Carrying Capability-Containment Certificates (`PC2`/`PCAA`, `#2256`), AgentDojo/OS-Harm Chaos Axis 4 + `ProofCarryingCapsule` attestation & Exorcism `ts_12`/`sk_15` (`#2268`), Cerebellum `<40ms` visual-anchor drift self-heal & UI-TARS-2 GUI->CLI/FS action-space demotion (`#2255`), fail-closed Phase-4 semantic merge verification gate & `ts_03` zero-cap fetch (`#2252`), and universal `<3s` stack-aware `fractalpus init` auto-profiler (`#2253`).
+- **Self-Exorcism & Push-First Comms v2 (E1–E7 + C1–C2 + Fixes) (`#2278`, `#2274`, `#2269`, `#2270`, `#2275`, `#2279`, `#2276`, `#2266`, `#2267`, `#2277`, `#2281`):**
+  - **Single-process hooks (`#2278`):** Consolidated `hooks.json` dispatchers `8->1` (`-87.5%`; `4.14x` faster PreToolUse / `3.42x` faster PostToolUse) with Windows quoting, fail-closed safety, and Borax `impulse_gate`/`wire_lexicon`.
+  - **Zero-cap eradication & guards (`#2274`):** Eradicated invented cap clamps, added scar-harvester contracts, slim shims, and `ci_local` `tdd_slop_guard`.
+  - **Unified domain-verb CLI (`#2269`):** Reduced top-level CLI surface `82->~12` domain verbs (`-85.4%`) with hidden deprecation aliases.
+  - **Monolith cellular splits (`#2270`, `#2275`):** Split all 4 remaining god-monoliths into cellular packages (`jev_adapter`, `exorcist`, `graveyard_graph`, `rsi_propose`).
+  - **Product-clarity reset (`#2279`):** Trimmed `README.md` `985->180` lines (`-81.7%`), upgraded `sync_living_docs` v2, landed 13 prompt/skill/PCP SSOT fixes, push-don't-poll guidance, and `docs/` reorg.
+  - **Push-First Comms v2 (`#2276`):** Added logical `@role`/`#topic` directory, typed priority envelopes, wake coalescer, `stop_push_hook`, and MCP comms tools.
+  - **Crucible hardening & fixes (`#2266`, `#2267`, `#2277`, `#2281`):** Fixed 5 live Axis-B P1/P2 bugs (`browser_farm_v2`, `gh_screenspot`, `zero_axtree_gauntlet`, `gh-cerebellum`, `smartscript.pre_pr_verify`), Borax composted zero-caller losers with `elegance_gate`/`conformal_gate` behavioral tests, fixed `hooks.guards` importlib loading in `test_awakening_a3_evolution_and_audit_v2`, and resolved SSOT pricing re-exports dynamically in `transport_retry`.
+
+### Verified Live Crucible Receipts (`61d7567` vs `v3.8.2` `c822507`)
+- **Paired Singularity Arena:** `PROMOTE` (`pareto_dominates=true`, `monotonic_improvement=true`, pass rate `0.929 -> 1.000`, `fractalpus status` `1,431.9 ms -> 277.1 ms` `5.17x` faster, `d2_memory_rollup_rps` `2,333.6 -> 2,616.6` `+12.1%`, Bucket A `32/32`, `0` Borax/shelfware/anti-theater, `ProofCarryingCapsule` `sha256:8622a332c1ccaeb7d9a18b51eb15d09fb0402b923a167a8c3ebd70a666981920`).
+- **Live Capabilities & Ghost Hands:** `capabilities --verify-live` `24/24` (`18 LIVE_VERIFIED`, `6 UNIT_VERIFIED`, `0 FAILED`); Ghost Hands Axis B `EXECUTED` (`6/6` real Chrome tabs in `637.5ms`, real Win32 `HDESK`, Hard Privacy Rail).
+- **Honesty Note:** Hosted `jev-1.16.0` (`https://api.typesafe.ai`) is an optional paid hosted API (never local or `$0`); only local deterministic tiers run at `$0`.
+
 ## [3.8.2] - 2026-12-25
 
 Patch release **Fractalpus v3.8.2** (packaging P0 `#2220` / PR `#2222` fixes for immediate host upgrade ahead of the `v3.9.0` megaswarm).

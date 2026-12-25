@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="#license"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-6d28d9?style=flat-square&amp;labelColor=0f172a" /></a>
-  <img alt="Version: 3.8.2" src="https://img.shields.io/badge/version-3.8.2-7e22ce?style=flat-square&amp;labelColor=0f172a" />
+  <img alt="Version: 3.9.0" src="https://img.shields.io/badge/version-3.9.0-7e22ce?style=flat-square&amp;labelColor=0f172a" />
   <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-0e7490?style=flat-square&amp;labelColor=0f172a" />
   <img alt="Dependencies: zero" src="https://img.shields.io/badge/dependencies-zero-047857?style=flat-square&amp;labelColor=0f172a" />
   <a href="llms.txt"><img alt="Agent-Native: llms.txt" src="https://img.shields.io/badge/agent--native-llms.txt-6b21a8?style=flat-square&amp;labelColor=0f172a" /></a>
@@ -43,7 +43,7 @@ Single-thread AI chat feels fast for twenty minutes — then context rots, paral
 
 ```bash
 pip install \
-  https://github.com/josh-p-dev/Fractalpus/releases/download/v3.8.2/fractalpus-3.8.2-py3-none-any.whl
+  https://github.com/josh-p-dev/Fractalpus/releases/download/v3.9.0/fractalpus-3.9.0-py3-none-any.whl
 fractalpus install --mode copy
 fractalpus init --auto
 fractalpus doctor --fix
@@ -88,12 +88,12 @@ Every claim in Fractalpus follows the **Honesty Ladder** (*Intended* != *Impleme
 <!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:START -->
 | Metric | Live Value | Source |
 | :--- | :--- | :--- |
-| **Version** | `v3.8.2` | `pyproject.toml` |
+| **Version** | `v3.9.0` | `pyproject.toml` |
 | **Top-Level CLI Commands** | `84` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
 | **Bundled Skills** | `18` | `skills/*/SKILL.md` |
 | **PCP Matrix** | `5 × 9` (`5` levels × `9` core roles) | `pcp/levels/` × `pcp/roles/` |
 | **Live Scripts** | `65` | `scripts/*.py` |
-| **Core Python Modules** | `433` | `fractalpus/**/*.py` |
+| **Core Python Modules** | `440` | `fractalpus/**/*.py` |
 | **Registered Organ Probes** | `10` (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`) | `fractalpus/organ_probes/` |
 | **Model Defaults (Rev 40)** | L0 `gemini-4-neon-xhigh` · L1 `gemini-4-neon-high` · L2 `gemini-4-neon-medium` · L3 `gemini-helium-high` · Worker `gemini-helium-medium` | `fractalpus.config.json` (`models`) |
 | **Shift Budgets (Turns)** | L0 `50/60` · L1–L3 `15/20` | `fractalpus.config.json` (`shift_budgets`) |

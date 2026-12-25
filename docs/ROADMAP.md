@@ -1,4 +1,4 @@
-# Fractalpus Roadmap (`v3.8.2`) — `josh-p-dev/Fractalpus`
+# Fractalpus Roadmap (`v3.9.0`) — `josh-p-dev/Fractalpus`
 
 > Living roadmap synchronized deterministically from repository state via `python -B scripts/sync_living_docs.py --write` (zero network calls in CI).
 
@@ -11,8 +11,8 @@
 | **`v3.5.0`** | **2027 Swarm-Native Cellular Architecture** | Shipped | `fractalpus architect`, Rev 37/38 Autonomic Anti-Fossilization & Layer-4 Sleep Autophagy, SmartScripts v2 Hybrid DAG, Multi-App Ghost Hands Choreographer + 3-Axis Frontier Eval Arena. |
 | **`v3.6.0`** | **Self-Dogfooded Cellular Monolith Surgery** | Shipped | Cellular Monolith Surgery (`specialization_selector.py`, `fractalpus_cli.py`, `org_bus.py`), Procedural Cerebellum Auto-Compiler, Live Emergent Cracked Squads + Hosted Jev Scorer, `fractalpus architect` CLI + `init` Amdahl Scan. |
 | **`v3.7.0`** | **Box A+Z Frontier Singularity** | Shipped | `research_swarm` Main-Content Extractor & Bi-Temporal Prior-Art Pyramid, Non-Ceiling Self-Evolving Pareto Archive Loop (GEPA + Darwin Gödel Machine + AlphaEvolve), Ghost Hands 3-Tier Visual Grounding Cascade, Wave 11 Monolith Surgery. |
-| **`v3.8.2`** | **Rev 40 QualityMaxx & Adaptive Sniper Baseline** | **Shipped (Current)** | Rev 40 QualityMaxx model defaults (`gemini-4-neon-xhigh`/`high`/`medium`, `gemini-helium-high`/`medium`), `#unlimited` parallelism with `sniper_max_files: 20`, and strict L0–L2 research-subagent topology enforcement. |
-| **`v3.9.0`** | **The Awakened & Exorcised Organism** | In Progress | Full repository exorcism & truth-sync, E3 CLI domain consolidation, Living-Docs v2 config/slash-command SSOT generation, fail-closed doc drift guards, and Honesty Ladder `LIVE_VERIFIED` organ-wiring receipts. |
+| **`v3.8.2`** | **Rev 40 QualityMaxx & Adaptive Sniper Baseline** | Shipped | Rev 40 QualityMaxx model defaults (`gemini-4-neon-xhigh`/`high`/`medium`, `gemini-helium-high`/`medium`), `#unlimited` parallelism with `sniper_max_files: 20`, and strict L0–L2 research-subagent topology enforcement. |
+| **`v3.9.0`** | **The Awakened & Exorcised Organism** | **Shipped (Current)** | Full repository exorcism & truth-sync, E3 CLI domain consolidation, Living-Docs v2 config/slash-command SSOT generation, fail-closed doc drift guards, and Honesty Ladder `LIVE_VERIFIED` organ-wiring receipts. |
 | **`v4.0.0`** | **Autonomous Multi-Repo Federation** | Planned | Autonomous multi-repo fleet federation, opt-in federated knowledge tablets, cross-repo merge-train orchestration, and self-verifying release pipelines. |
 
 ## Roadmap Graph

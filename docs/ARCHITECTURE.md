@@ -1,4 +1,4 @@
-# Fractalpus Architecture (`v3.8.2`)
+# Fractalpus Architecture (`v3.9.0`)
 
 Fractalpus is a local-first organizational operating system for multi-agent engineering. It separates durable repository-level governance from runtime harnesses so teams can scale from a single focused shift to a coordinated swarm with deterministic gates, mutable model gearing, zero-trust knowledge exchange, and authorized, replayable computer-use automation.
 
@@ -7,7 +7,7 @@ For the motivation and design principles behind this model, see [ORIGIN_AND_PHIL
 ![Fractalpus Topology](../assets/fractal-topology-animated.svg)
 
 <!-- FRACTALPUS:AUTOGEN:START -->
-> **Synced Snapshot (`v3.8.2`):** Self-registering Cellular Kernel (`10` registered organ probes, Honesty Ladder `LIVE_VERIFIED` receipts via `fractalpus capabilities --verify-live`), Procedural Cerebellum Auto-Compiler, `fractalpus architect` Amdahl Scan, `fractalpus exorcise`, and Rev 40 QualityMaxx model routing (L0 `gemini-4-neon-xhigh`, L1 `gemini-4-neon-high`, L2 `gemini-4-neon-medium`, L3 `gemini-helium-high`, Worker `gemini-helium-medium`) + **Project Ghost Hands (`MAX CUL v4`)** (zero-Rust Windows binaries, Auto-CUL Visual PR Gate, Playwright Visual QA, offline replay lab) + **Hosted `jev-1.16.0` Auto-Transmission** (`https://api.typesafe.ai`, default-ON, deterministic offline parity) vs **`$0` local deterministic tiers** (UIA/DXGI/DOM/SmartScripts) + **Shift Budgets** (`15/20` turns sub-L0, `50/60` turns L0) + **Unlimited Fractal Topology** (`#unlimited` / `null` default caps across all tiers, `sniper_max_files: 20`, `84` top-level CLI commands, `9` core PCP roles, `18` bundled skills, `65` scripts, `433` `fractalpus/` Python modules). Deterministically synced via `python -B scripts/sync_living_docs.py --write`.
+> **Synced Snapshot (`v3.9.0`):** Self-registering Cellular Kernel (`10` registered organ probes, Honesty Ladder `LIVE_VERIFIED` receipts via `fractalpus capabilities --verify-live`), Procedural Cerebellum Auto-Compiler, `fractalpus architect` Amdahl Scan, `fractalpus exorcise`, and Rev 40 QualityMaxx model routing (L0 `gemini-4-neon-xhigh`, L1 `gemini-4-neon-high`, L2 `gemini-4-neon-medium`, L3 `gemini-helium-high`, Worker `gemini-helium-medium`) + **Project Ghost Hands (`MAX CUL v4`)** (zero-Rust Windows binaries, Auto-CUL Visual PR Gate, Playwright Visual QA, offline replay lab) + **Hosted `jev-1.16.0` Auto-Transmission** (`https://api.typesafe.ai`, default-ON, deterministic offline parity) vs **`$0` local deterministic tiers** (UIA/DXGI/DOM/SmartScripts) + **Shift Budgets** (`15/20` turns sub-L0, `50/60` turns L0) + **Unlimited Fractal Topology** (`#unlimited` / `null` default caps across all tiers, `sniper_max_files: 20`, `84` top-level CLI commands, `9` core PCP roles, `18` bundled skills, `65` scripts, `440` `fractalpus/` Python modules). Deterministically synced via `python -B scripts/sync_living_docs.py --write`.
 <!-- FRACTALPUS:AUTOGEN:END -->
 
 ---
@@ -119,7 +119,7 @@ All core governance, budget, code-graph, and memory primitives run on **pure Pyt
 
 ## 4. Living RSI, Adaptive Anomaly Detection & CLI Observability
 
-In `v3.8.2`, Fractalpus provides **pure CLI / local-file observability and Living RSI** (`fractalpus/rsi/`) with zero HTTP dashboard server or browser daemon required:
+In `v3.9.0`, Fractalpus provides **pure CLI / local-file observability and Living RSI** (`fractalpus/rsi/`) with zero HTTP dashboard server or browser daemon required:
 
 - **Dad-Mode CLI Surfaces (`scripts/fractalpus_cli.py`, `fractalpus/live_probes.py`):**
   - `fractalpus status` — inspects plugin version, install mode/target, repo schema, and legacy conflicts.

@@ -258,6 +258,9 @@ python -B scripts/sleep_consolidation.py \
 | `--repo-root` | `.` | Repository root used for graveyard/overlay/hygiene resolution. |
 | `--dry-run` / `--apply` | `--dry-run` | Mutually exclusive mode switch. |
 | `--arena-mode` | `fast` | Holdout Arena evaluation mode: `fast`, `full`, or `skip`. |
+| `--archive-dir` | `<shifts-dir>/archive` | Optional archive directory for compacted shift tarballs. |
+| `--fetch-gh-bugs` | `false` | Attempt to fetch closed GitHub `type:bug` issues for scar harvesting. |
+| `--watch-ttl-hours` | `12.0` | Age threshold (hours) for pruning watches without an explicit live PID. |
 | `--out` | none | Optional output path for the unified JSON consolidation report. |
 | `--next-wave-out` | none | Optional output path for the generated `next_wave_plan.json`. |
 | `--json` | `false` | Emit JSON receipt to stdout. |
@@ -404,7 +407,9 @@ Disjoint work-seeding artifact emitted by `sleep_engine.py` for the subsequent w
   "open_friction_specs": [],
   "top_scars": [],
   "underperforming_role_slices": [],
-  "proposed_lanes": []
+  "proposed_lanes": [],
+  "disjoint_verified": true,
+  "plan_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
 }
 ```
 

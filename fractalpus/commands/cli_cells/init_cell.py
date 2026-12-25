@@ -1,0 +1,486 @@
+"""CLI cell for ``fractalpus init``."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as _dt
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+from fractalpus.commands.cli_cells._config_defaults import _FALLBACK_DEFAULT_CONFIG
+from fractalpus.commands.cli_cells._install_helpers import _prompt_with_default
+from fractalpus.commands.cli_cells._plugin_detect import (
+    _check_unborn_head,
+    _run_init_contention_scan,
+    _sync_repo_lockfile,
+)
+from fractalpus.commands.cli_cells._shared import (
+    _atomic_write_json,
+    _atomic_write_text,
+    _cli_attr,
+    _deep_merge,
+    _detect_github_repo,
+    _detect_repo_slug,
+    _find_banned_substring,
+    _get_models_dict,
+    _list_presets,
+    _load_base_config,
+    _load_script_module,
+    _read_json,
+    _render_template,
+    _resolve_preset_path,
+    _try_load_migrations_module,
+    _try_load_profiler_module,
+    find_plugin_root,
+)
+
+PRIORITY = 20
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    plugin_root = _cli_attr("find_plugin_root", find_plugin_root)()
+    templates_dir = plugin_root / "templates"
+    repo_dir = Path(args.repo_dir).expanduser().resolve()
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    ops_dir = repo_dir / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+
+    is_unborn, _head_detail = _cli_attr("_check_unborn_head", _check_unborn_head)(repo_dir)
+    if is_unborn:
+        if getattr(args, "bootstrap_main", False):
+            boot_proc = subprocess.run(
+                ["git", "-C", str(repo_dir), "commit", "--allow-empty", "-m", "chore: initial baseline"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+            )
+            if boot_proc.returncode == 0:
+                print(f"[INIT] created initial baseline commit in {repo_dir}")
+            else:
+                print(
+                    f"[WARN] --bootstrap-main failed in {repo_dir}: {(boot_proc.stderr or boot_proc.stdout).strip()}",
+                    file=sys.stderr,
+                )
+        else:
+            print(
+                f"[WARN] unborn HEAD (0 commits) detected in {repo_dir}; "
+                "run 'git commit --allow-empty -m \"chore: initial baseline\"' (or pass --bootstrap-main)",
+                file=sys.stderr,
+            )
+
+    detected_gh = _cli_attr("_detect_github_repo", _detect_github_repo)(repo_dir)
+    project_name = args.project or repo_dir.name
+    mission_text = args.mission or f"Ship reliable, tested progress in {project_name} with Fractalpus."
+    preset_name = args.preset or ""
+    explicit_gh_repo = (args.github_repo or "").strip()
+    worktree_root = (args.worktree_root or "").strip()
+    ops_runtime_dir = (args.ops_runtime_dir or "").strip()
+
+    if args.interactive:
+        print(f"Fractalpus interactive setup for {repo_dir}")
+        project_name = _prompt_with_default("Project name", project_name)
+        mission_default = args.mission or f"Ship reliable, tested progress in {project_name} with Fractalpus."
+        mission_text = _prompt_with_default("Mission summary", mission_default)
+        gh_default = explicit_gh_repo or detected_gh
+        gh_answer = _prompt_with_default("GitHub repo (owner/repo, optional)", gh_default)
+        if gh_answer:
+            explicit_gh_repo = gh_answer
+        worktree_root = _prompt_with_default("Machine-local worktree_root (optional, stored in .ops/fractalpus.local.json)", worktree_root)
+        ops_runtime_dir = _prompt_with_default("Machine-local ops_runtime_dir (optional, stored in .ops/fractalpus.local.json)", ops_runtime_dir)
+        available_presets = [
+            p.stem[len("preset-") :] if p.stem.startswith("preset-") else p.stem
+            for p in _list_presets(plugin_root)
+        ]
+        preset_label = (
+            f"Preset ({', '.join(available_presets)}, optional)"
+            if available_presets
+            else "Preset (optional)"
+        )
+        preset_answer = _prompt_with_default(preset_label, preset_name)
+        preset_name = preset_answer
+
+    # 0. Optional repo auto-profiling (--auto)
+    profiler_mod: Any | None = None
+    auto_profile: dict[str, Any] | None = None
+    auto_summary: dict[str, Any] | None = None
+    if getattr(args, "auto", False):
+        profiler_mod = _cli_attr("_try_load_profiler_module", _try_load_profiler_module)()
+        if profiler_mod is None or not callable(getattr(profiler_mod, "profile_repo", None)):
+            print("error: repo profiler module (scripts/repo_profiler.py) is unavailable", file=sys.stderr)
+            return 1
+        auto_profile = profiler_mod.profile_repo(repo_dir)
+        compact_fn = getattr(profiler_mod, "compact_profile_summary", None)
+        if callable(compact_fn):
+            auto_summary = compact_fn(auto_profile)
+        else:
+            mono = auto_profile.get("monorepo") if isinstance(auto_profile.get("monorepo"), dict) else {}
+            cmds = auto_profile.get("commands") if isinstance(auto_profile.get("commands"), dict) else {}
+            auto_summary = {
+                "primary_stack": str(auto_profile.get("primary_stack") or "Generic"),
+                "languages": list(auto_profile.get("languages") or []),
+                "frameworks": list(auto_profile.get("frameworks") or []),
+                "package_managers": list(auto_profile.get("package_managers") or []),
+                "commands": {
+                    "build": list(cmds.get("build") or []),
+                    "test": list(cmds.get("test") or []),
+                    "lint": list(cmds.get("lint") or []),
+                    "typecheck": list(cmds.get("typecheck") or []),
+                },
+                "monorepo": {
+                    "is_monorepo": bool(mono.get("is_monorepo", False)),
+                    "tool": str(mono.get("tool") or ""),
+                    "workspaces": list(mono.get("workspaces") or []),
+                },
+                "packages": list(auto_profile.get("packages") or []),
+                "risk_globs": list(auto_profile.get("risk_globs") or []),
+            }
+
+    # 1. .ops/fractalpus.json (kept portable — never receives machine-local path overrides)
+    cfg_target = ops_dir / "fractalpus.json"
+    if preset_name:
+        preset_path = _resolve_preset_path(plugin_root, preset_name)
+        preset_data = _read_json(preset_path)
+        cfg = _deep_merge(_load_base_config(plugin_root), preset_data)
+    else:
+        preset_data = {}
+        cfg = _load_base_config(plugin_root)
+
+    existing_cfg: dict[str, Any] | None = None
+    existing_gh: dict[str, Any] = {}
+    existing_mt: dict[str, Any] = {}
+    auto_detected_applied = False
+
+    if args.force or not cfg_target.is_file():
+        if auto_summary is not None:
+            if args.force and cfg_target.is_file() and not preset_name:
+                try:
+                    loaded_existing = _read_json(cfg_target)
+                except Exception:
+                    loaded_existing = None
+                if isinstance(loaded_existing, dict):
+                    existing_cfg = loaded_existing
+                    if isinstance(existing_cfg.get("github"), dict):
+                        existing_gh = existing_cfg["github"]
+                    if isinstance(existing_cfg.get("merge_train"), dict):
+                        existing_mt = existing_cfg["merge_train"]
+                    cfg = _deep_merge(cfg, existing_cfg)
+            cfg["repo_profile"] = auto_summary
+
+            mt_section = cfg.get("merge_train")
+            if not isinstance(mt_section, dict):
+                mt_section = dict(_FALLBACK_DEFAULT_CONFIG.get("merge_train", {}))
+            else:
+                mt_section = dict(mt_section)
+            prof_cmds = auto_profile.get("commands") if isinstance(auto_profile, dict) and isinstance(auto_profile.get("commands"), dict) else {}
+            test_cmds = [str(c).strip() for c in (prof_cmds.get("test") or []) if str(c).strip()]
+            langs = set((auto_profile.get("languages") or []) if isinstance(auto_profile, dict) else [])
+            existing_test_cmd = existing_mt.get("default_test_cmd")
+            has_custom_test_cmd = (
+                existing_test_cmd is not None
+                and str(existing_test_cmd).strip() not in ("", "python -B -m pytest -q")
+            )
+            if not has_custom_test_cmd:
+                if test_cmds:
+                    config_loader_mod = _cli_attr("_load_script_module", _load_script_module)("config_loader", plugin_root=plugin_root)
+                    chain_fn = (
+                        getattr(config_loader_mod, "chain_shell_commands", None)
+                        if config_loader_mod is not None
+                        else None
+                    )
+                    if callable(chain_fn):
+                        mt_section["default_test_cmd"] = chain_fn(test_cmds, shell="auto")
+                    else:
+                        cleaned_cmds = [str(c).strip() for c in test_cmds if str(c).strip()]
+                        mt_section["default_test_cmd"] = (
+                            ""
+                            if not cleaned_cmds
+                            else (cleaned_cmds[0] if len(cleaned_cmds) == 1 else " && ".join(cleaned_cmds))
+                        )
+                elif "python" not in langs:
+                    mt_section["default_test_cmd"] = ""
+            prof_risk_globs = (auto_profile.get("risk_globs") or []) if isinstance(auto_profile, dict) else []
+            existing_risk_globs = existing_mt.get("high_risk_globs")
+            has_custom_risk_globs = (
+                isinstance(existing_risk_globs, list)
+                and len(existing_risk_globs) > 0
+                and not preset_name
+            )
+            if prof_risk_globs and not has_custom_risk_globs:
+                mt_section["high_risk_globs"] = list(prof_risk_globs)
+            cfg["merge_train"] = mt_section
+
+        gh_section = cfg.get("github")
+        if not isinstance(gh_section, dict):
+            gh_section = dict(_FALLBACK_DEFAULT_CONFIG["github"])
+        if explicit_gh_repo:
+            gh_section["repo"] = explicit_gh_repo
+        elif not str(gh_section.get("repo") or "").strip() and detected_gh:
+            gh_section["repo"] = detected_gh
+            auto_detected_applied = True
+        elif "repo" not in gh_section:
+            gh_section["repo"] = ""
+        if auto_detected_applied:
+            for gh_flag in ("enforce_issue_binding", "require_sub_issues_per_wave"):
+                if preset_name:
+                    gh_section.setdefault(gh_flag, True)
+                elif gh_flag not in existing_gh:
+                    gh_section[gh_flag] = True
+        elif not str(gh_section.get("repo") or "").strip():
+            preset_gh = preset_data.get("github") if isinstance(preset_data.get("github"), dict) else {}
+            if "enforce_issue_binding" not in preset_gh and "enforce_issue_binding" not in existing_gh:
+                gh_section["enforce_issue_binding"] = False
+            if "require_sub_issues_per_wave" not in preset_gh and "require_sub_issues_per_wave" not in existing_gh:
+                gh_section["require_sub_issues_per_wave"] = False
+        cfg["github"] = gh_section
+
+        if getattr(args, "airgap", False):
+            cfg["privacy"] = _deep_merge(
+                cfg.get("privacy") if isinstance(cfg.get("privacy"), dict) else {},
+                {"airgap_mode": True},
+            )
+            cfg["federated_tablets"] = _deep_merge(
+                cfg.get("federated_tablets") if isinstance(cfg.get("federated_tablets"), dict) else {},
+                {"export_enabled": False},
+            )
+            cfg["gear_state"] = _deep_merge(
+                cfg.get("gear_state") if isinstance(cfg.get("gear_state"), dict) else {},
+                {"default": "eco", "min_gear": "eco", "max_gear": "cruise", "scopes": {}},
+            )
+            cfg["models"] = _deep_merge(
+                cfg.get("models") if isinstance(cfg.get("models"), dict) else {},
+                {
+                    "l0": "gemini-4-neon-xhigh",
+                    "l1": "gemini-helium-medium",
+                    "l2": "gemini-helium-medium",
+                    "l3": "gemini-helium-low",
+                    "l3_subagent": "gemini-helium-low",
+                    "worker": "gemini-helium-low",
+                    "subagent": "gemini-helium-low",
+                    "chief_of_staff": "gemini-helium-low",
+                },
+            )
+            cfg["paths"] = _deep_merge(
+                cfg.get("paths") if isinstance(cfg.get("paths"), dict) else {},
+                {"ops_runtime_dir": ".ops", "shifts_dir": ".ops/shifts"},
+            )
+        bm_sec = cfg.get("banned_models")
+        if not isinstance(bm_sec, dict):
+            bm_sec = {}
+        bm_sec.setdefault("mode", "merge")
+        bm_sec.setdefault("universal_substrings", [])
+        bm_sec.setdefault("child_only_substrings", [])
+        bm_sec.setdefault("unban_substrings", [])
+        bm_sec.setdefault("child_only_unban_substrings", [])
+        bm_sec.setdefault("allow_overrides", [])
+        cfg["banned_models"] = bm_sec
+        schema_ref = cfg.get("$schema")
+        if (
+            isinstance(schema_ref, str)
+            and schema_ref.strip()
+            and not schema_ref.startswith(("http://", "https://"))
+            and not (cfg_target.parent / schema_ref).is_file()
+        ):
+            cfg.pop("$schema", None)
+        pr_sec = cfg.get("peer_reviewers")
+        if isinstance(pr_sec, dict):
+            for _pr_cfg in pr_sec.values():
+                if isinstance(_pr_cfg, dict) and isinstance(_pr_cfg.get("default_model"), str):
+                    _dm = _pr_cfg["default_model"]
+                    if _dm and _find_banned_substring(_dm, cfg, allow_l0=False) is not None:
+                        _pr_cfg["default_model"] = ""
+        _atomic_write_json(cfg_target, cfg)
+        print(f"wrote {cfg_target}")
+    else:
+        cfg = _deep_merge(cfg, _read_json(cfg_target))
+        print(f"kept  {cfg_target} (use --force to overwrite)")
+
+    # 1b. Machine-local .ops/fractalpus.local.json (gitignored via *.local.json)
+    local_paths: dict[str, str] = {}
+    if worktree_root:
+        local_paths["worktree_root"] = worktree_root
+    if ops_runtime_dir:
+        local_paths["ops_runtime_dir"] = ops_runtime_dir
+    if local_paths:
+        local_target = ops_dir / "fractalpus.local.json"
+        local_patch: dict[str, Any] = {"paths": local_paths}
+        if args.force or not local_target.is_file():
+            local_payload = local_patch
+        else:
+            try:
+                existing_local = _read_json(local_target)
+            except Exception as exc:
+                print(
+                    f"error: cannot merge into invalid JSON {local_target}: {exc} (fix file or pass --force)",
+                    file=sys.stderr,
+                )
+                return 1
+            local_payload = _deep_merge(existing_local, local_patch)
+        _atomic_write_json(local_target, local_payload)
+        print(f"wrote {local_target} (machine-local override; ensure *.local.json is gitignored)")
+
+    # 1c. Always ensure .gitignore covers privacy patterns (.env, *.local.json)
+    gitignore_path = repo_dir / ".gitignore"
+    existing_gi = gitignore_path.read_text(encoding="utf-8") if gitignore_path.is_file() else ""
+    gi_entries = {
+        ln.strip() for ln in existing_gi.splitlines() if ln.strip() and not ln.strip().startswith("#")
+    }
+    gi_additions: list[str] = []
+    for required_pat in (".env", "*.local.json", "*.cul-capture.png", "*.cul-capture.mp4"):
+        if required_pat not in gi_entries and required_pat not in existing_gi:
+            gi_additions.append(required_pat)
+    if ".ops/" not in existing_gi and ".ops/captures/" not in existing_gi:
+        gi_additions.append(".ops/captures/")
+    if local_paths and not gi_entries.intersection(
+        {".ops/fractalpus.local.json", "/.ops/fractalpus.local.json", ".ops/"}
+    ):
+        gi_additions.append(".ops/fractalpus.local.json")
+    if gi_additions:
+        prefix = "" if (not existing_gi or existing_gi.endswith("\n")) else "\n"
+        _atomic_write_text(gitignore_path, existing_gi + prefix + "\n".join(gi_additions) + "\n")
+
+    models = _get_models_dict(cfg)
+    now_iso = _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    repo_slug = explicit_gh_repo or _detect_repo_slug(repo_dir)
+    if not repo_slug:
+        print(
+            "info: no git remote configured; leaving MISSION.json repo empty "
+            "(pass --github-repo or set github.repo in .ops/fractalpus.json)"
+        )
+
+    tmpl_vars = {
+        "PROJECT_NAME": project_name,
+        "REPO_SLUG": repo_slug,
+        "SCOPE_REPO": ".",
+        "MISSION_TEXT": mission_text,
+        "CREATED_AT": now_iso,
+        "MODEL_L0": models.get("l0", _FALLBACK_DEFAULT_CONFIG["models"]["l0"]),
+        "MODEL_L1": models.get("l1", _FALLBACK_DEFAULT_CONFIG["models"]["l1"]),
+        "MODEL_L2": models.get("l2", _FALLBACK_DEFAULT_CONFIG["models"]["l2"]),
+        "MODEL_WORKER": models.get("worker", _FALLBACK_DEFAULT_CONFIG["models"]["worker"]),
+    }
+
+    # 2. .ops/MISSION.json, .ops/CURRENT.md, AGENTS.md
+    outputs = [
+        (templates_dir / "MISSION.json.tmpl", ops_dir / "MISSION.json", args.force),
+        (templates_dir / "CURRENT.md.tmpl", ops_dir / "CURRENT.md", args.force),
+        (templates_dir / "AGENTS.project.md.tmpl", repo_dir / "AGENTS.md", args.force),
+    ]
+    missing_templates = [src for src, _dst, _overwrite in outputs if not src.is_file()]
+    if missing_templates:
+        missing_str = ", ".join(str(p) for p in missing_templates)
+        print(f"error: missing required template(s): {missing_str}", file=sys.stderr)
+        return 1
+    for src, dst, overwrite in outputs:
+        if overwrite or not dst.is_file():
+            rendered = _render_template(src.read_text(encoding="utf-8"), tmpl_vars)
+            if dst.name == "AGENTS.md":
+                if auto_profile is not None and profiler_mod is not None:
+                    head, sep, _tail = rendered.partition("## 3. Project-Specific Rules")
+                    if sep:
+                        rendered = head + profiler_mod.render_agents_project_rules(auto_profile)
+                if "<!-- FRACTALPUS:MANAGED:START -->" not in rendered or "<!-- FRACTALPUS:MANAGED:END -->" not in rendered:
+                    head, sep, tail = rendered.partition("## 3. Project-Specific Rules")
+                    if sep:
+                        rendered = (
+                            "<!-- FRACTALPUS:MANAGED:START -->\n" + head.rstrip()
+                            + "\n<!-- FRACTALPUS:MANAGED:END -->\n\n" + sep + tail
+                        )
+                    else:
+                        rendered = (
+                            "<!-- FRACTALPUS:MANAGED:START -->\n" + rendered.rstrip()
+                            + "\n<!-- FRACTALPUS:MANAGED:END -->\n"
+                        )
+            _atomic_write_text(dst, rendered)
+            print(f"wrote {dst}")
+        else:
+            print(f"kept  {dst} (use --force to overwrite)")
+
+    # 2b. .ops/pcp/project.md overlay (Day-1 0-WARN SLO)
+    pcp_project_path = ops_dir / "pcp" / "project.md"
+    if args.force or not pcp_project_path.is_file():
+        if auto_profile is not None and profiler_mod is not None:
+            pcp_content = profiler_mod.render_project_pcp_md(auto_profile)
+        else:
+            pcp_content = (
+                f"# Project PCP Overlay — {project_name}\n\n"
+                "## Mission\n"
+                f"{mission_text}\n\n"
+                "## Project Context\n"
+                "- Run `fractalpus init --auto` to populate stack detection and verification commands.\n"
+            )
+        _atomic_write_text(pcp_project_path, pcp_content)
+        print(f"wrote {pcp_project_path}")
+    else:
+        print(f"kept  {pcp_project_path} (use --force to overwrite)")
+
+    # 3. Optional .codex/ hooks
+    if args.codex_hooks:
+        codex_dir = repo_dir / ".codex"
+        codex_dir.mkdir(parents=True, exist_ok=True)
+        for src, dst in (
+            (templates_dir / "codex_hooks.json", codex_dir / "hooks.json"),
+            (templates_dir / "codex_run_hook.py", codex_dir / "run_hook.py"),
+        ):
+            if not src.is_file():
+                print(f"warn: missing codex template {src}", file=sys.stderr)
+                continue
+            if args.force or not dst.is_file():
+                _atomic_write_text(dst, src.read_text(encoding="utf-8"))
+                print(f"wrote {dst}")
+            else:
+                print(f"kept  {dst} (use --force to overwrite)")
+
+    lock_path, lockfile_written = _cli_attr("_sync_repo_lockfile", _sync_repo_lockfile)(repo_dir, plugin_root)
+    if lockfile_written:
+        print(f"wrote {lock_path}")
+
+    _mig = _cli_attr("_try_load_migrations_module", _try_load_migrations_module)()
+    if _mig is not None and callable(getattr(_mig, "register_fleet_repo", None)):
+        try:
+            _mig.register_fleet_repo(repo_dir, name=project_name, auto=True)
+        except Exception:
+            pass
+
+    contention_summary = _cli_attr("_run_init_contention_scan", _run_init_contention_scan)(repo_dir, timeout_s=4.5)
+    if contention_summary:
+        print(f"\n[Amdahl Contention Scan]\n{contention_summary}")
+        if "fractalpus architect plan" not in contention_summary:
+            print("Hint: run 'fractalpus architect plan <path>' to decompose contention bottlenecks.")
+
+    print(f"Fractalpus initialized in {repo_dir}")
+    return 0
+
+
+def register_parser(subparsers: Any, skip_cmds: set[str] | frozenset[str] | None = None) -> None:
+    if skip_cmds and "init" in skip_cmds:
+        return
+    p_init = subparsers.add_parser("init", help="Adapt a repository with .ops/, AGENTS.md, and optional .codex/ hooks.")
+    p_init.add_argument(
+        "repo_dir",
+        nargs="?",
+        default=".",
+        help="Target repository directory (defaults to current directory).",
+    )
+    p_init.add_argument("--project", help="Human-readable project name (defaults to directory name).")
+    p_init.add_argument("--mission", help="Initial mission summary.")
+    p_init.add_argument("--github-repo", dest="github_repo", help="Override github.repo (owner/repo) in .ops/fractalpus.json.")
+    p_init.add_argument("--worktree-root", dest="worktree_root", help="Write machine-local paths.worktree_root into .ops/fractalpus.local.json.")
+    p_init.add_argument("--ops-runtime-dir", dest="ops_runtime_dir", help="Write machine-local paths.ops_runtime_dir into .ops/fractalpus.local.json.")
+    p_init.add_argument("--interactive", action="store_true", help="Run interactive setup prompts (EOF falls back to defaults).")
+    p_init.add_argument("--auto", action="store_true", help="Auto-profile the repo and tailor .ops/pcp/project.md, AGENTS.md rules, and .ops/fractalpus.json.")
+    p_init.add_argument("--preset", help="Optional preset name from examples/ to apply to .ops/fractalpus.json.")
+    p_init.add_argument("--airgap", action="store_true", help="Configure airgap privacy mode, default-off tablet export, Helium eco gear, and repo-isolated .ops/ paths.")
+    p_init.add_argument("--codex-hooks", action="store_true", help="Also stamp .codex/hooks.json and .codex/run_hook.py.")
+    p_init.add_argument("--bootstrap-main", dest="bootstrap_main", action="store_true", help="If inside a git repo with unborn HEAD (0 commits), create an initial empty baseline commit.")
+    p_init.add_argument("--force", action="store_true", help="Overwrite existing stamped files.")
+    p_init.set_defaults(func=cmd_init)
+
+
+BACKWARD_COMPAT_EXPORTS: tuple[str, ...] = (
+    "_run_init_contention_scan",
+    "cmd_init",
+)

@@ -162,6 +162,8 @@ _DEFAULT_TOPOLOGY: dict[str, Any] = {
     "l2_enforce_mode": "nudge",
     "adaptive_depth": False,
     "sprint_max_files": 3,
+    "sniper_max_files": 10,
+    "direct_l1_cos_ops": True,
     "readonly_exempt_roles": ["researcher", "investigator", "skeptic", "verifier"],
     "high_risk_globs": [
         "hooks/**",
@@ -354,13 +356,19 @@ def _load_topology(ws_root: Path | None) -> dict[str, Any]:
     resolver = getattr(config_loader, "resolve_topology", None)
     raw: dict[str, Any] = {}
     raw_cfg_topo: dict[str, Any] = {}
+    raw_cfg_adaptive: dict[str, Any] = {}
     try:
         cfg = config_loader.load_config(cwd_arg)
-        topo = cfg.get("topology") if isinstance(cfg, dict) else None
-        if isinstance(topo, dict):
-            raw_cfg_topo = topo
+        if isinstance(cfg, dict):
+            topo = cfg.get("topology")
+            if isinstance(topo, dict):
+                raw_cfg_topo = topo
+            adaptive = cfg.get("adaptive_topology")
+            if isinstance(adaptive, dict):
+                raw_cfg_adaptive = adaptive
     except Exception:
         raw_cfg_topo = {}
+        raw_cfg_adaptive = {}
 
     if callable(resolver):
         try:
@@ -416,6 +424,21 @@ def _load_topology(ws_root: Path | None) -> dict[str, Any]:
         val_soft = raw.get("l2_direct_edit_soft_limit")
         if isinstance(val_soft, int) and not isinstance(val_soft, bool) and val_soft >= 0:
             merged["l2_direct_edit_soft_limit"] = val_soft
+    for _candidate_sniper_max in (
+        raw_cfg_topo.get("sniper_max_files"),
+        raw.get("sniper_max_files"),
+        raw_cfg_adaptive.get("sniper_max_files"),
+    ):
+        if (
+            isinstance(_candidate_sniper_max, int)
+            and not isinstance(_candidate_sniper_max, bool)
+            and _candidate_sniper_max >= 1
+        ):
+            merged["sniper_max_files"] = _candidate_sniper_max
+            break
+    raw_direct_l1_cos_ops = raw_cfg_adaptive.get("direct_l1_cos_ops")
+    if isinstance(raw_direct_l1_cos_ops, bool):
+        merged["direct_l1_cos_ops"] = raw_direct_l1_cos_ops
     mode_val = raw.get("l2_enforce_mode") if "l2_enforce_mode" in raw else raw_cfg_topo.get("l2_enforce_mode")
     if isinstance(mode_val, str):
         norm_mode = mode_val.strip().lower()
@@ -2175,28 +2198,93 @@ def _resolve_velocity_tier(payload: dict[str, Any], ws_root: Path | None) -> str
     return "L"
 
 
+def _is_cos_role_value(val: Any) -> bool:
+    """Return True if `val` normalizes to `chief_of_staff` (case-insensitive, `-` -> `_`)."""
+    return str(val or "").strip().lower().replace("-", "_") == "chief_of_staff"
+
+
 def _resolve_is_chief_of_staff(payload: dict[str, Any], ws_root: Path | None) -> bool:
-    """Return True if payload or caller's shift card has role `chief_of_staff`."""
-    payload_role = str(payload.get("role") or "").strip().lower()
-    payload_comp_role = str(payload.get("composable_role") or "").strip().lower()
-    if payload_role == "chief_of_staff" or payload_comp_role == "chief_of_staff":
+    """Return True if payload or a non-default shift card has role `chief_of_staff` / `chief-of-staff`."""
+    if _is_cos_role_value(payload.get("role")) or _is_cos_role_value(payload.get("composable_role")):
         return True
-    card = _resolve_shift_card_dict(payload, ws_root)
-    if isinstance(card, dict):
-        card_role = str(card.get("role") or "").strip().lower()
-        card_comp_role = str(card.get("composable_role") or "").strip().lower()
-        if card_role == "chief_of_staff" or card_comp_role == "chief_of_staff":
-            return True
+    conv_id = _extract_caller_id(payload)
+    art_dir = payload.get("artifactDirectoryPath")
+    art_path = Path(art_dir) if isinstance(art_dir, str) and art_dir.strip() else None
+    cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else (str(ws_root) if ws_root else None)
+    ws_paths = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else None
+    try:
+        result = pcp_engine.resolve_shift_card(
+            conversation_id=conv_id,
+            artifact_dir=art_path,
+            cwd=cwd,
+            workspace_paths=ws_paths,
+        )
+        if isinstance(result, tuple):
+            card = result[0] if len(result) > 0 else None
+            source = str(result[1]) if len(result) > 1 else ""
+        else:
+            card = result
+            source = ""
+        if source != "interactive_default" and isinstance(card, dict):
+            if _is_cos_role_value(card.get("role")) or _is_cos_role_value(card.get("composable_role")):
+                return True
+    except Exception:
+        return False
     return False
 
 
+_COS_FRACTALPUS_SUBCMDS = (
+    r"(?:board|bus|borax|status|version|models|config|metrics|vitals|train|doctor|"
+    r"gear|ship|release|upgrade|install|init|capabilities|fleet|crosscheck|watch|top|"
+    r"peer-review|rsi)"
+)
+_COS_FP_BIN = (
+    r'(?:"(?:[^"]*[/\\])?fractalpus(?:\.exe)?"'
+    r'|\'(?:[^\']*[/\\])?fractalpus(?:\.exe)?\''
+    r'|(?:[^\s"\']*[/\\])?fractalpus(?:\.exe)?)'
+)
+_COS_PY_BIN = (
+    r'(?:"(?:[^"]*[/\\])?(?:python3?|py)(?:\.exe)?"'
+    r'|\'(?:[^\']*[/\\])?(?:python3?|py)(?:\.exe)?\''
+    r'|(?:[^\s"\']*[/\\])?(?:python3?|py)(?:\.exe)?)'
+)
+_COS_PY_OPTS = r"(?:-(?:[BuEsSIOvqbPd]+|3(?:\.\d+)?|[WX]\s+\S+)\s+)*"
+_COS_PY_SCRIPTS = (
+    r"(?:org_bus|org_vitals|borax|borax_stub_audit|anti_theater_guard|"
+    r"check_public_hygiene|check_release_parity|clean_room_acceptance|"
+    r"live_activation_verify|oss_shield_check|behavioral_crosscheck|"
+    r"merge_train|fractalpus_cli|quick_onboard|board|gh_board|ci_router|"
+    r"release|bump_version|version_bump|fractal_topology_guard)"
+)
+_COS_PY_SCRIPT_ARG = (
+    rf'(?:"(?:[^"]*[/\\])?{_COS_PY_SCRIPTS}\.py"'
+    rf'|\'(?:[^\']*[/\\])?{_COS_PY_SCRIPTS}\.py\''
+    rf'|(?:[^\s"\']*[/\\])?{_COS_PY_SCRIPTS}\.py)'
+)
+
+_GIT_PATH_VAL = r'(?:"[^"]*"|\'[^\']*\'|[^\s;&|"\']+)'
+_GIT_CFG_VAL = r'(?:"[^"]*"|\'[^\']*\'|[^\s;&|"\'=]+(?:=(?:"[^"]*"|\'[^\']*\'|[^\s;&|"\']+))?)'
+_GIT_GLOBAL_OPTS = (
+    rf"(?:(?:"
+    rf"-C\s+{_GIT_PATH_VAL}"
+    rf"|-c\s+{_GIT_CFG_VAL}"
+    rf"|--(?:git-dir|work-tree|namespace|exec-path|super-prefix|config-env)(?:=|\s+){_GIT_PATH_VAL}"
+    rf"|--(?:no-pager|paginate|bare|no-replace-objects|literal-pathspecs|glob-pathspecs|noglob-pathspecs|icase-pathspecs|no-optional-locks|no-lazy-fetch)"
+    rf"|-p"
+    rf")\s+)*"
+)
+
 _COS_OPS_CMD_RE = re.compile(
-    r"^(?:\$[A-Za-z_][A-Za-z0-9_]*\s*=|"
-    r"(?:set-location|cd|pushd|popd|git|gh|rg|pytest|ls|dir|cat|type|head|tail|pwd|whoami|echo|write-output|write-host|"
-    r"select-string|get-content|get-childitem|get-item|test-path|measure-object|"
-    r"fractalpus\s+(?:board|bus|borax|status|version|models|config|metrics|vitals|train|doctor|gear|ship|release)|"
-    r"(?:python3?|py)\s+(?:-\S+\s+)*(?:-m\s+(?:pytest|scripts\.org_bus|fractalpus(?:\.cli)?\s+(?:board|bus|borax|metrics|status|vitals|train|doctor|gear|ship|release))|"
-    r"[\"']?(?:[A-Za-z]:[/\\])?[^\"']*?(?:org_bus|org_vitals|borax|board|ci_router|release|bump_version|version_bump)\.py[\"']?))\b)",
+    rf"^(?:\$[A-Za-z_][A-Za-z0-9_]*\s*=|"
+    rf"(?:set-location|cd|pushd|popd|rg|pytest|ls|dir|cat|type|head|tail|pwd|whoami|echo|write-output|write-host|"
+    rf"select-string|get-content|get-childitem|get-item|test-path|measure-object)(?:\s|$)|"
+    rf"gh\s+(?:pr\s+(?:merge|view|checks|list)|issue|run|release)(?:\s|$)|"
+    rf"git\s+{_GIT_GLOBAL_OPTS}(?:pull(?:\s+[^;&|]+)?\s+--ff-only|pull\s+--ff-only|tag|worktree\s+(?:remove|prune)|branch\s+-D|status|log|diff|show|add|commit|push)(?:\s|$)|"
+    rf"{_COS_FP_BIN}\s+{_COS_FRACTALPUS_SUBCMDS}(?:\s|$)|"
+    rf"{_COS_PY_BIN}\s+{_COS_PY_OPTS}(?:"
+    rf"-m\s+(?:pytest|scripts\.org_bus|fractalpus\.rsi\.immutable_rails|fractalpus(?:\.cli)?\s+{_COS_FRACTALPUS_SUBCMDS})"
+    rf"|{_COS_PY_SCRIPT_ARG}"
+    rf")(?:\s|$))",
     re.IGNORECASE,
 )
 
@@ -2205,12 +2293,16 @@ _QUOTED_MSG_ARG_RE = re.compile(
     re.IGNORECASE,
 )
 
-_GIT_PUSH_RE = re.compile(r"\bgit\s+push\b", re.IGNORECASE)
+_GIT_PUSH_RE = re.compile(rf"\bgit\s+{_GIT_GLOBAL_OPTS}push\b(?P<args>[^\r\n]*)", re.IGNORECASE)
 _GIT_PUSH_ORIGIN_TAG_RE = re.compile(
-    r"\bgit\s+push(?:\s+(?:-u|--set-upstream))?\s+origin\s+(?:(?:refs/tags/)?v\S+|(?:refs/heads/)?(?:release/\S+|chore/release-\S+))",
+    rf"\bgit\s+{_GIT_GLOBAL_OPTS}push(?:\s+(?:-u|--set-upstream))?\s+origin\s+"
+    rf"(?:(?:refs/tags/)?v[^\s:;&|]+|(?:refs/heads/)?(?:release/[^\s:;&|]+|chore/release-[^\s:;&|]+))\s*$",
     re.IGNORECASE,
 )
-_GIT_PUSH_FORBIDDEN_RE = re.compile(r"(?:--force|\s-f\b|\b(?:main|master)\b)", re.IGNORECASE)
+_GIT_PUSH_FORBIDDEN_RE = re.compile(
+    r"(?:--force(?:-with-lease|-if-includes)?|(?:^|\s)-[a-zA-Z]*f[a-zA-Z]*\b|\b(?:main|master)\b|:)",
+    re.IGNORECASE,
+)
 
 
 def _strip_quoted_msg_args(cmd_text: str) -> str:
@@ -2231,14 +2323,22 @@ def _is_exempt_cos_ops_cmd(cmd_text: str) -> bool:
     """Return True if every command segment is a read-only/git/gh/board/bus/borax/worktree ops command."""
     if not cmd_text or not cmd_text.strip():
         return False
-    segments = [s.strip() for s in _split_segments(cmd_text) if s.strip()]
+    norm_cmd = _normalize_line_continuations(cmd_text)
+    segments: list[str] = []
+    for raw_seg in _split_segments(norm_cmd):
+        stripped = _strip_unquoted_shell_comment(raw_seg.strip()).strip()
+        if stripped:
+            segments.append(stripped)
     if not segments:
         return False
     for seg in segments:
         if _COS_OPS_CMD_RE.search(seg) is None:
             return False
-        if _GIT_PUSH_RE.search(seg):
-            if _GIT_PUSH_FORBIDDEN_RE.search(seg) or _GIT_PUSH_ORIGIN_TAG_RE.search(seg) is None:
+        scrubbed_seg = _strip_quoted_msg_args(seg)
+        m_push = _GIT_PUSH_RE.search(scrubbed_seg)
+        if m_push:
+            push_args = m_push.group("args") or ""
+            if _GIT_PUSH_FORBIDDEN_RE.search(push_args) or _GIT_PUSH_ORIGIN_TAG_RE.search(scrubbed_seg) is None:
                 return False
     return True
 
@@ -3293,8 +3393,8 @@ _L0_OPS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("gh api .../logs", re.compile(r"\bgh\s+api\b[^\r\n;&|]*/logs\b", re.IGNORECASE)),
     ("gh pr merge", re.compile(r"\bgh\s+pr\s+merge\b", re.IGNORECASE)),
     ("pytest", re.compile(r"(?:^|[;&|\r\n]\s*)(?:(?:python3?|py)\s+(?:-\S+\s+)*-m\s+)?pytest\b", re.IGNORECASE)),
-    ("git commit", re.compile(r"\bgit\s+commit\b", re.IGNORECASE)),
-    ("git push", re.compile(r"\bgit\s+push\b", re.IGNORECASE)),
+    ("git commit", re.compile(rf"\bgit\s+{_GIT_GLOBAL_OPTS}commit\b", re.IGNORECASE)),
+    ("git push", _GIT_PUSH_RE),
     ("bus retire", re.compile(r"\bbus\s+retire\b(?![^\r\n;&|]*--archive\b)", re.IGNORECASE)),
     ("polling loop", re.compile(r"\b(?:while|for|foreach)\b[\s\S]*?\b(?:sleep|Start-Sleep)\b", re.IGNORECASE)),
     (
@@ -3401,8 +3501,8 @@ def l0_ops_guard_decision(
 
 _L1_EXECUTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("pytest", re.compile(r"(?:^|[;&|\r\n]\s*)(?:(?:python3?|py)\s+(?:-\S+\s+)*-m\s+)?pytest\b", re.IGNORECASE)),
-    ("git commit", re.compile(r"\bgit\s+commit\b", re.IGNORECASE)),
-    ("git push", re.compile(r"\bgit\s+push\b", re.IGNORECASE)),
+    ("git commit", re.compile(rf"\bgit\s+{_GIT_GLOBAL_OPTS}commit\b", re.IGNORECASE)),
+    ("git push", _GIT_PUSH_RE),
     ("gh pr merge", re.compile(r"\bgh\s+pr\s+merge\b", re.IGNORECASE)),
     ("merge_train.py / fractalpus train", re.compile(r"(?:\bmerge_train\.py\b|\bfractalpus\s+train\b)", re.IGNORECASE)),
     ("invoke_astra_portable.py", re.compile(r"\binvoke_astra_portable\.py\b", re.IGNORECASE)),
@@ -3760,6 +3860,7 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
     fanout_law = topo.get("fanout_law") or {}
     law_val = str(fanout_law.get(level, "")).strip().lower()
     l2_mode = str(topo.get("l2_enforce_mode", "nudge")).lower()
+    sniper_max_files = int(topo.get("sniper_max_files", 10))
 
     if tool_name is not None:
         if not tool_name:
@@ -3851,7 +3952,10 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                     else (False, False)
                 )
                 is_cos_ops = (
-                    level in ("L1", "L2")
+                    (
+                        (level == "L1" and bool(topo.get("direct_l1_cos_ops", True)))
+                        or level == "L2"
+                    )
                     and _resolve_is_chief_of_staff(payload, ws_root)
                     and _is_exempt_cos_ops_cmd(cmd_text)
                 )
@@ -4075,9 +4179,9 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                             for norm_target in l1_product_targets:
                                 if norm_target not in edited_files:
                                     edited_files.append(norm_target)
-                            if len(edited_files) > 3:
+                            if len(edited_files) > sniper_max_files:
                                 return False, (
-                                    f"HARD BLOCK: Sniper L1 edit cap exceeded ({len(edited_files)} > 3 files). "
+                                    f"HARD BLOCK: Sniper L1 edit cap exceeded ({len(edited_files)} > {sniper_max_files} files). "
                                     "Delegate via `fractalpus bus launch-one --level L2`."
                                 )
                             st["edited_files"] = edited_files
@@ -4120,7 +4224,7 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                         product_targets.append(norm_target)
                 if (
                     allowed_sniper_globs
-                    and len(product_targets) <= 3
+                    and len(product_targets) <= sniper_max_files
                     and all(
                         _matches_any_glob(nt, allowed_sniper_globs, ws_root)
                         and not _is_critical_governance_path(nt, ws_root)
@@ -4249,6 +4353,8 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                                         harness,
                                     )
 
+                        effective_cap = sniper_max_files if sniper_files else min(3, sniper_max_files)
+
                         def _track_sniper_edit(st: dict[str, Any]) -> tuple[bool, str | None]:
                             edited_files = list(st.get("edited_files") or [])
                             concern_buckets = list(st.get("concern_buckets") or [])
@@ -4258,9 +4364,9 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                                 bucket = _classify_concern_bucket(norm_target)
                                 if bucket and bucket not in concern_buckets:
                                     concern_buckets.append(bucket)
-                            if len(edited_files) > 3:
+                            if len(edited_files) > effective_cap:
                                 return False, (
-                                    f"HARD BLOCK: Sniper L2 edit cap exceeded ({len(edited_files)} > 3 files). "
+                                    f"HARD BLOCK: Sniper L2 edit cap exceeded ({len(edited_files)} > {effective_cap} files). "
                                     "Delegate via `fractalpus bus launch-one --level L3`."
                                 )
                             st["edited_files"] = edited_files

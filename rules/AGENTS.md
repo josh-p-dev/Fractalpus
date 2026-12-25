@@ -4,12 +4,11 @@ Always-on org rules where **Fractalpus** is active. Single config: `fractalpus.c
 
 ## 1. Multi-Level Topology (`L0 -> L1 -> L2 -> L3 -> Atomic Subagents`)
 - **Independent Conversations (`fractalpus bus`):** Canonical launcher (`ConversationService/CreateConversation`, line 1 = `/swarm`, OS `watch`, `retire`) for `L0->L1`, `L1->L2`, `L2->L3`, and shift rotations needing isolated context and `/swarm` boards. Built-in subagents are for leaf helpers only.
-- **Hard Topology Lock (Zero Native `/swarm` Workers at L0, L1, or L2 under strict defaults):**
-  - **L0** spawns **ONLY** `L1` conversations via `fractalpus bus launch-one --level L1 --role <role>`.
-  - **L1** spawns **ONLY** `L2` conversations via `fractalpus bus launch-one --level L2 --role <role>`.
-  - **L2** spawns **ONLY** Mode A `L3` via `fractalpus bus launch-one --level L3 --role <role> --auto-role-layer` (`l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`; `--sniper` escape hatch).
-    - **1-Hop CI/Hotfix Fast Path (`< 4` files):** Use `fractalpus bus launch-sniper` (`1` boot, auto-archived immediately on push) for `< 4`-file deterministic CI/test fixups instead of spawning multi-tier `L2 -> Mode A L3 -> worker` chains.
-  - **ONLY L3** spawns native `/swarm` atomic workers (`workspace:"inherit"`, `models.l3_subagent` / `models.worker`) and `invoke_subagent` leaf helpers for disjoint atomic slices — and L3s MUST delegate atomic leaf slices and record `l3_subagents_count >= 1` in `DONE.json`. **Hard L4 ceiling** (never launch `L4`).
+- **Adaptive Topology (Zero Native `/swarm` Workers at L0, L1, or L2):**
+  - **L0** spawns **ONLY** `L1`s (`fractalpus bus launch-one --level L1 --role <role>`). **L1** spawns **ONLY** `L2`s (`--level L2`) or runs `chief_of_staff` ops (below).
+  - **L2** spawns Mode A `L3`s (`fractalpus bus launch-one --level L3 --role <role> --auto-role-layer`; `l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`).
+    - **1-Hop Sniper (`<= 10` files, `topology.sniper_max_files: 10`):** `fractalpus bus launch-sniper` (`1` boot, auto-archived on push) for PRs/release bumps/fixes; `> 10` files: strict 4-tier.
+  - **ONLY L3** spawns native `/swarm` workers (`workspace:"inherit"`, `models.l3_subagent`/`models.worker`) & leaf helpers (`l3_subagents_count >= 1` in `DONE.json`). **Hard L4+ ceiling.**
 - **Bootstrap-to-Official-L0 Auto-Spawn (Interactive Chats):** When an interactive user-created chat has no bus-created L0 shift card (`[BOOTSTRAP-TO-OFFICIAL-L0]`), upon receiving a substantive mission from the user it MUST immediately say `"Got it — spawning an official pinned [L0] to own this mission"`, spawn a real bus-created pinned `L0` via `fractalpus bus launch-one --level L0 ...` carrying the full mission, and retire/archive the bootstrap chat after `[HANDOFF_ACK]`.
 - **Sidebar Pinning & Recursive Auto-Archive Hygiene:** Auto-pin **ONLY** active `L0` and active `L1` conversations (`annotations.pinned = true`); keep `L2`/`L3`/sniper/trial chats unpinned. Every completion, retirement, or shift rotation MUST recursively unpin and archive (`pinned = false, archived = true`) the conversation and all descendant `L2`/`L3` chats, and ephemeral benchmark/trial runners MUST archive trial chats in `try/finally` *(Reason: prevents operator sidebar & `ListConversations` bloat; valid while `ConversationService` annotations govern UI visibility)*.
 - **DRY Roles:** Define each role once in `pcp/roles/<role>.md` and compose at any level (`--level <L1|L2|L3> --role <role>` or L3 leaf workers).
@@ -21,8 +20,8 @@ Never hardcode model IDs or `--effort xhigh` — resolve models via `scripts/con
 ## 3. Honesty, Org Physics & Operating Loops
 - **Core Invariants (`pcp/base.md`):** Honesty Ladder (separate receipts, deductions, hypotheses; `unit_verified` ≠ `live_verified`), memory/docs as fallible evidence (`.ops/MISSION.json` governs only when `status == "active"`, matching `scope_repo`, `superseded_by == null`), Anti-Monkey-Paw / Box A+Z ambition, Programs vs. Intelligence, and Reason+Expiry + Hedge Preservation.
 - **Razor-Thin Coordinators (`< 30` steps/wave), Phase 1 & RSI:**
-  - Offload board sync, issues, briefs, worktrees, and PR prep to `chief_of_staff` (`/chief-of-staff`, `/ops-delegate`; e.g., `fractalpus bus launch-one --level L1 --role chief_of_staff`).
-  - Run `/research-plan` (Phase 1 read-only scouts -> disjoint `plan.md`, contract-first, Prior-Art Pyramid + graveyard scan) before non-trivial multi-L1/L2/L3 coding (escape hatch: 1-file `--sniper` hotfix).
+  - Offload board/PR/worktree/release/hygiene ops to `chief_of_staff` (`/chief-of-staff`, `/ops-delegate`; `fractalpus bus launch-one --level L1 --role chief_of_staff`). Direct `L1 chief_of_staff` ops (`gh pr merge`, `git pull --ff-only`, `git tag`, `git push origin v*`, `git worktree remove/prune`, `fractalpus upgrade`, `borax_stub_audit`, `anti_theater_guard`, `check_public_hygiene`) skip `L1-EXEC GUARD`; source edits stay blocked at L1, L0 stays razor-thin.
+  - Run `/research-plan` (scouts -> disjoint `plan.md`, Prior-Art Pyramid + graveyard scan) before `> 10`-file waves (else `<= 10`-file `--sniper`).
   - Run `/rsi-loop` (*"Friction is a gift. Signal-to-noisemaxx... Reduce, Reuse, Recycle."*) to fold wave friction into minimal, MAST-tagged PRs and delete superseded rules. Wait reactively via `fractalpus bus watch` (`WaitMsBeforeAsync=500`) or `swarm_wait` — never LLM polling loops.
   - **Pipelined Parallelism:** Stream-merge CI-green disjoint PRs (`fractalpus train run --prs <green_subset>`); batch-gate only coupled branches; pipeline next-wave `L1`s on stacked worktrees.
 - **Work Efficiently (Batch Every Turn):**

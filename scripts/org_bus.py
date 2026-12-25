@@ -2244,6 +2244,7 @@ _PCP_ENGINE_ROLE_FALLBACKS: dict[str, str] = {
     "mutation_verifier": "skeptic",
 }
 MAX_SNIPER_FILES = 3  # strictly < 4 files
+DEFAULT_SNIPER_MAX_FILES = 10
 RESERVATION_TTL_SECONDS = 120
 
 
@@ -3084,8 +3085,68 @@ def build_dry_role_prompt(
     return f"{header}\n\n{brief_text}"
 
 
-def validate_sniper_scope(files: list[str], *, max_files: int = MAX_SNIPER_FILES) -> list[str]:
-    """Normalize and deduplicate sniper target files. Reject empty or >= 3 files."""
+def _parse_positive_int(raw: Any) -> int | None:
+    """Parse a positive integer (>= 1), rejecting booleans and malformed values."""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw >= 1 else None
+    if isinstance(raw, str):
+        try:
+            val = int(raw.strip())
+        except ValueError:
+            return None
+        return val if val >= 1 else None
+    return None
+
+
+def resolve_sniper_max_files(
+    cwd: str | pathlib.Path | None = None,
+    *,
+    cfg: dict[str, Any] | None = None,
+) -> int:
+    """Resolve the configured sniper file cap with strict precedence.
+
+    Precedence:
+    1. `topology.sniper_max_files` (per-repo override)
+    2. `adaptive_topology.sniper_max_files` (canonical plugin config default)
+    3. `DEFAULT_SNIPER_MAX_FILES` (fallback)
+
+    Invalid or non-positive values fall through to the next source.
+    Does not read `operational_caps.max_sniper_files`.
+    """
+    if cfg is None:
+        try:
+            loaded_cfg = config_loader.load_config(str(cwd) if cwd else None)
+        except Exception:
+            return DEFAULT_SNIPER_MAX_FILES
+    else:
+        loaded_cfg = cfg
+    if not isinstance(loaded_cfg, dict):
+        return DEFAULT_SNIPER_MAX_FILES
+    for section_name in ("topology", "adaptive_topology"):
+        section = loaded_cfg.get(section_name)
+        if not isinstance(section, dict):
+            continue
+        parsed = _parse_positive_int(section.get("sniper_max_files"))
+        if parsed is not None:
+            return parsed
+    return DEFAULT_SNIPER_MAX_FILES
+
+
+def validate_sniper_scope(
+    files: list[str],
+    *,
+    max_files: int | None = None,
+    cwd: str | pathlib.Path | None = None,
+) -> list[str]:
+    """Normalize and deduplicate sniper target files. Reject empty or > eff_max files."""
+    if max_files is not None:
+        eff_max = int(max_files)
+    elif cwd is not None:
+        eff_max = resolve_sniper_max_files(cwd=cwd)
+    else:
+        eff_max = MAX_SNIPER_FILES
     normalized: list[str] = []
     seen: set[str] = set()
     for raw in files or []:
@@ -3096,10 +3157,10 @@ def validate_sniper_scope(files: list[str], *, max_files: int = MAX_SNIPER_FILES
             normalized.append(norm)
     if not normalized:
         raise ValueError("Sniper mode requires at least 1 target file via `--sniper-file`.")
-    if len(normalized) > max_files:
+    if len(normalized) > eff_max:
         raise ValueError(
-            f"Sniper mode is restricted to <{max_files + 1} files (got {len(normalized)}: {normalized}). "
-            "Use a standard L2 shift for broader changes."
+            f"Sniper mode is restricted to <={eff_max} files (got {len(normalized)}: {normalized}). "
+            "Use a standard 4-tier L2 shift for broader changes."
         )
     return normalized
 
@@ -3719,6 +3780,7 @@ def _format_capability_hints_header(
 def cmd_launch(args: argparse.Namespace) -> int:
     spec_path = pathlib.Path(args.manifest).resolve()
     resolved_cwd = pathlib.Path(args.repo_root) if args.repo_root else None
+    sniper_cap = resolve_sniper_max_files(cwd=resolved_cwd)
     cli_parent_cid = str(getattr(args, "parent_cid", "") or "").strip()
     allow_unverified_parent = bool(getattr(args, "allow_unverified_parent", False))
     if cli_parent_cid and cli_parent_cid.lower() != "human":
@@ -3768,7 +3830,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
             for idx in snap_target_indices:
                 cand_entry = copy.deepcopy(snap_pruned[idx])
                 if cand_entry.get("sniper"):
-                    sfiles = validate_sniper_scope(list(cand_entry.get("sniper_files") or []))
+                    sfiles = validate_sniper_scope(list(cand_entry.get("sniper_files") or []), max_files=sniper_cap)
                     cand_entry["sniper_files"] = sfiles
                     cand_entry["owned_globs"] = list(dict.fromkeys(list(cand_entry.get("owned_globs") or []) + sfiles))
                 elif cand_entry.get("owned_globs"):
@@ -3831,7 +3893,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
             pcp_level = _format_level_display(norm_bus_lvl)
             pcp_role = normalize_composable_role(str(entry.get("role") or inferred_role))
             if entry.get("sniper"):
-                sfiles = validate_sniper_scope(list(entry.get("sniper_files") or []))
+                sfiles = validate_sniper_scope(list(entry.get("sniper_files") or []), max_files=sniper_cap)
                 entry["sniper_files"] = sfiles
                 entry["owned_globs"] = list(dict.fromkeys(list(entry.get("owned_globs") or []) + sfiles))
                 if not entry.get("level"):
@@ -4492,8 +4554,9 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
             hint="Use repo-relative POSIX globs (no absolute paths or '..').",
         ) from exc
 
+    sniper_cap = resolve_sniper_max_files(cwd=resolved_cwd)
     if is_sniper:
-        sniper_files = validate_sniper_scope(list(getattr(args, "sniper_file", None) or []))
+        sniper_files = validate_sniper_scope(list(getattr(args, "sniper_file", None) or []), max_files=sniper_cap)
         for sf in sniper_files:
             if sf.lower() not in {g.lower() for g in owned_globs}:
                 owned_globs.append(sf)
@@ -4882,7 +4945,7 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
                 "error": str(exc),
             }
 
-    if norm_bus_lvl == "l2" and 1 <= len(raw_owned_globs) <= 3 and all("*" not in g for g in raw_owned_globs):
+    if norm_bus_lvl == "l2" and 1 <= len(raw_owned_globs) <= sniper_cap and all("*" not in g for g in raw_owned_globs):
         rec["warning"] = "SNIPER_FAST_PATH_RECOMMENDED"
 
     print(json.dumps(rec), flush=True)
@@ -8345,8 +8408,8 @@ def main() -> int:
     p_one.add_argument("--owned-glob", action="append", default=[], help="Repo-relative glob owned by this slot (repeatable; checked against registry for overlaps)")
     p_one.add_argument("--allow-glob-overlap", action="store_true", help="Bypass pre-flight owned_globs overlap rejection")
     p_one.add_argument("--auto-role-layer", action="store_true", help="Auto-prepend DRY pcp/levels/<level>.md + pcp/roles/<role>.md layers ahead of brief")
-    p_one.add_argument("--sniper", action="store_true", help=f"Direct sniper mode for <{MAX_SNIPER_FILES + 1}-file hotfixes (defaults to L2/builder)")
-    p_one.add_argument("--sniper-file", action="append", default=[], help=f"Target file for sniper mode (1..{MAX_SNIPER_FILES} files; repeatable)")
+    p_one.add_argument("--sniper", action="store_true", help=f"Direct sniper mode for <={DEFAULT_SNIPER_MAX_FILES}-file hotfixes (configurable via topology.sniper_max_files; defaults to L2/builder)")
+    p_one.add_argument("--sniper-file", action="append", default=[], help=f"Target file for sniper mode (1..{DEFAULT_SNIPER_MAX_FILES} files by default, configurable via topology.sniper_max_files; repeatable)")
     p_one.add_argument("--allow-l0-model", action="store_true", help="Allow L0 model (gemini-4-neon-xhigh) strictly for L0 shift rotation (--level L0 required)")
     p_one.add_argument("--retire-old-cid", default="", help="For L0 shift rotation (--level L0): non-recursively retire & archive the previous L0 CID after launch succeeds")
     p_one.add_argument("--no-gh-issue", action="store_true", help="Bypass GitHub Epic/Issue binding requirement strictly for repo-meta chores")
@@ -8354,7 +8417,7 @@ def main() -> int:
     p_one.add_argument("--no-jev", action="store_true", help="Disable Jev System-1 scoring in stigmergic bridge and specialization selector")
     p_one.set_defaults(func=cmd_launch_one)
 
-    p_sniper = sub.add_parser("launch-sniper", allow_abbrev=False, help=f"Launch a direct <{MAX_SNIPER_FILES + 1}-file L2 sniper hotfix conversation (delegates to launch-one)")
+    p_sniper = sub.add_parser("launch-sniper", allow_abbrev=False, help=f"Launch a direct <={DEFAULT_SNIPER_MAX_FILES}-file L2 sniper hotfix conversation (configurable via topology.sniper_max_files; delegates to launch-one)")
     p_sniper.add_argument("--slot", required=True)
     p_sniper.add_argument("--title", required=True)
     p_sniper.add_argument("--model", default="", help="Model slug; defaults from .ops/fractalpus.json (L2=helium-high)")
@@ -8380,7 +8443,7 @@ def main() -> int:
     p_sniper.add_argument("--owned-glob", action="append", default=[])
     p_sniper.add_argument("--allow-glob-overlap", action="store_true")
     p_sniper.add_argument("--auto-role-layer", action="store_true")
-    p_sniper.add_argument("--sniper-file", action="append", default=[], required=True, help=f"Target file for sniper hotfix (1..{MAX_SNIPER_FILES} files; repeatable)")
+    p_sniper.add_argument("--sniper-file", action="append", default=[], required=True, help=f"Target file for sniper hotfix (1..{DEFAULT_SNIPER_MAX_FILES} files by default, configurable via topology.sniper_max_files; repeatable)")
     p_sniper.add_argument("--no-gh-issue", action="store_true")
     p_sniper.add_argument("--allow-peer-takeover", action="store_true")
     p_sniper.add_argument("--no-jev", action="store_true", help="Disable Jev System-1 scoring in stigmergic bridge and specialization selector")

@@ -1176,6 +1176,19 @@ def gc_worktrees(
             _release_lock(lock_path)
 
 
+worktree_gc = gc_worktrees
+
+
+__all__ = [
+    "SCHEMA_VERSION",
+    "format_summary",
+    "gc_worktrees",
+    "main",
+    "remove_worktree_safe",
+    "worktree_gc",
+]
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="worktree_ops",

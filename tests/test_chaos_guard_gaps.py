@@ -150,3 +150,54 @@ def test_cul_capture_fixture_path_remains_exempt(tmp_path: Path) -> None:
         discovered_files=["tests/fixtures/sample.cul-capture.png"],
     )
     assert [f for f in findings if f["rule"] == "forbidden_capture_filename"] == []
+
+
+def test_doc_missing_cli_command_warning_vs_strict(tmp_path: Path, monkeypatch: Any) -> None:
+    """Additive doc_missing_cli_command warns in default mode and fails closed in strict/tag mode."""
+    monkeypatch.delenv("GITHUB_REF_TYPE", raising=False)
+    monkeypatch.delenv("FRACTALPUS_STRICT_DOC_PARITY", raising=False)
+
+    assert check_public_hygiene._is_strict_doc_parity(False) is False
+    assert check_public_hygiene._is_strict_doc_parity(True) is True
+
+    monkeypatch.setenv("GITHUB_REF_TYPE", "tag")
+    assert check_public_hygiene._is_strict_doc_parity(False) is True
+    monkeypatch.delenv("GITHUB_REF_TYPE", raising=False)
+
+    monkeypatch.setenv("FRACTALPUS_STRICT_DOC_PARITY", "1")
+    assert check_public_hygiene._is_strict_doc_parity(False) is True
+    monkeypatch.delenv("FRACTALPUS_STRICT_DOC_PARITY", raising=False)
+
+    # Warning finding is excluded from --only-violations formatting.
+    warn_report = {
+        "ok": True,
+        "findings": [
+            {
+                "kind": "doc_sync",
+                "rule": "doc_missing_cli_command",
+                "path": "README.md",
+                "line": None,
+                "column": None,
+                "match": None,
+                "severity": "warning",
+                "message": "README.md is missing CLI subcommand 'fractalpus newcmd'.",
+            }
+        ],
+    }
+    assert check_public_hygiene._format_only_violations_report(warn_report) == ""
+
+    err_report = {
+        "ok": False,
+        "findings": [
+            {
+                "kind": "doc_sync",
+                "rule": "doc_missing_cli_command",
+                "path": "README.md",
+                "line": None,
+                "column": None,
+                "match": None,
+                "message": "README.md is missing CLI subcommand 'fractalpus newcmd'.",
+            }
+        ],
+    }
+    assert "doc_missing_cli_command" in check_public_hygiene._format_only_violations_report(err_report)

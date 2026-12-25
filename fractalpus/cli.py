@@ -587,6 +587,26 @@ def _add_elegance_subparser(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_exorcise_subparser(parser: argparse.ArgumentParser) -> None:
+    import argparse
+
+    subparsers: argparse._SubParsersAction[Any] | None = None
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            subparsers = action
+            break
+    if subparsers is None:
+        subparsers = parser.add_subparsers(dest="command")
+
+    if "exorcise" in subparsers.choices:
+        return
+
+    subparsers.add_parser(
+        "exorcise",
+        help="Run the AI-native brownfield repo exorcism engine.",
+    )
+
+
 def _add_hands_subparser(parser: argparse.ArgumentParser) -> None:
     import argparse
 
@@ -1771,6 +1791,10 @@ def main(argv: list[str] | None = None) -> int:
         from fractalpus import elegance_gate
 
         return int(elegance_gate.main(effective_argv[1:]))
+    if effective_argv and effective_argv[0] == "exorcise":
+        from fractalpus import exorcist
+
+        return int(exorcist.main(effective_argv[1:]))
     if effective_argv and effective_argv[0] == "capsules":
         import argparse
 

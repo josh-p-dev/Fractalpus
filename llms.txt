@@ -82,7 +82,7 @@ Aliases: `fractalpus init-org` -> `fractalpus init`, `fractalpus worktrees` -> `
 
 ## 17 Bundled Skills (`skills/*/SKILL.md`)
 
-`astra-sniper`, `borax-party`, `chief-of-staff`, `cul`, `gh-board`, `init-org`, `l0`, `l1`, `l2`, `l3`, `ops-delegate` (`/ops-delegate`), `pcp`, `peer-reviewer`, `research-plan`, `rsi-loop`, `shift-handoff`, `upgrade`.
+`astra-sniper`, `borax-party`, `chief-of-staff`, `cul`, `exorcise`, `gh-board`, `init-org`, `l0`, `l1`, `l2`, `l3`, `ops-delegate` (`/ops-delegate`), `pcp`, `peer-reviewer`, `research-plan`, `rsi-loop`, `shift-handoff`, `upgrade`.
 
 ## 5x9 DRY PCP Matrix (`scripts/pcp_engine.py`)
 

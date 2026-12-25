@@ -1,0 +1,55 @@
+---
+name: exorcise
+description: >-
+  AI-native 5-phase brownfield repo exorcism council: harvest neutral facts,
+  separate real invariants from AI-invented dogma, recover the original vision,
+  losslessly compost cruft, and launch disjoint rescue lanes.
+---
+
+# `/exorcise` — Brownfield Repo Exorcism
+
+Works on any polyglot repo (Python, JS/TS, Rust, Go) regardless of doc length — tiny 3-5 line files with subtle laundered hedges, massive docs, or zero instruction docs.
+
+## Core Ethos — Programs vs. Intelligence & Human Supremacy
+- **Programs** (`fractalpus.exorcist`) harvest neutral facts (`file:line`) and archive losslessly.
+- **AI Intelligence** (investigators + optional `jev-1.16.0` rubrics) owns semantic judgment.
+- **Forbidden:** invented file-size/bloat thresholds and naive regex/keyword policing of meaning.
+
+### Fail-Closed 3-Bucket Safety Law (Anti-Pendulum)
+- **Bucket A (`KEEP_REAL_INVARIANT`) — Protected:** Genuine security, auth, secrets, compliance, or data-integrity rules (`is_real_security_invariant` or `security_invariant_confidence >= 0.50` fails closed here; never silently deleted).
+- **Bucket B (`CHALLENGE_SUSPECT_DEMON`):** AI dogma, laundered hedges (`is_laundered_hedge`), unjustified caps (`is_unjustified_ai_cap`), and bureaucratic theater (`is_bureaucratic_theater`) challenged with `file:line`.
+- **Bucket C (`DISJOINT_RESCUE_PLAN`):** Disjoint parallel rescue lanes (`parallelism: "unlimited"`) with Honesty Ladder proof bars.
+
+## 5-Phase Runbook
+
+### Phase 1 — Harvest Ground Truth (Programs)
+```bash
+python -B -m fractalpus.exorcist --repo . --harvest --json-out .ops/exorcism/evidence_packet.json
+```
+*(Alias: `fractalpus exorcise --harvest ...`.)* Captures all instruction/vision/architecture/prompt docs regardless of size, Git archaeology (earliest commits, `README.md` diff, abandoned branches, `TODO`/`FIXME`), neutral AST facts (hollow stubs, `NotImplementedError`, empty bodies, hardcoded numeric constants, silent `except`, stub-like return dicts, test mock-to-assert ratios, unreferenced modules), and `council_review_packets`. Never fabricates a score (`exorcism_score: null`).
+
+### Phase 2 — Parallel AI Exorcism Council (Intelligence — `#unlimited`)
+Fan out 4 disjoint investigators over `council_review_packets`:
+1. **`rule_archaeologist`:** Reads every instruction/prompt/architecture doc (even 3-line files) to split Bucket A invariants from Bucket B laundered hedges, unreasoned bans, and defensive minimalism.
+2. **`vision_detective`:** Diffs earliest commits, original `README.md`/specs, and abandoned branches vs. current code to expose shrinkage (`intent_erosion_summary`).
+3. **`theater_surgeon`:** Audits hollow bodies, hardcoded caps (`HARD_CAP_*`, `MAX_WORKERS = 2`), silent-clamping patterns (`clamp_*`, `min(requested, CAP)`), mock prod handlers, unreferenced modules, and mock-only tests.
+4. **`dual_blade_skeptic` (`@skeptic`):** Protects real human safety/domain rules and flags learned helplessness disguised as "pragmatic simplicity".
+
+Synthesize `.ops/exorcism/council_verdicts.json` and run:
+```bash
+python -B -m fractalpus.exorcist --repo . --council-verdicts .ops/exorcism/council_verdicts.json --report-out EXORCISM_REPORT.md
+```
+Optional: `--live-jev --jev-model jev-1.16.0 --receipts-path .ops/exorcism/jev_receipts.jsonl`, `--json-out PATH`, `--json`.
+
+### Phase 3 — Original Dream Recovery Interview (Human Gate)
+Present `EXORCISM_REPORT.md`: **Bucket A** protected rules first, plain-English **Bucket B** questions with exact `file:line` citations, then the **Box A + Box Z Uncapped Vision** question to recover the architecture the human actually wanted.
+
+### Phase 4 — Lossless Composting & Vision Lock
+Only after human confirmation:
+```bash
+python -B -m fractalpus.exorcist --repo . --council-verdicts .ops/exorcism/council_verdicts.json --apply-compost --report-out EXORCISM_REPORT.md
+```
+Optional `--archive-dir PATH` (default `.ops/exorcism_archive/<timestamp>/`); exits `2` in harvest-only mode. Archives originals byte-for-byte + SHA-256 `archive_manifest.json` before edits, verifies 100% Bucket A preservation (atomic rollback on failure), and locks `.ops/MISSION.json` (`authorized_by: "human"`).
+
+### Phase 5 — Unleash `#unlimited` Disjoint Rescue
+Feed **Bucket C (`DISJOINT_RESCUE_PLAN`)** into `/l0` and `/research-plan` for strictly disjoint parallel builders (`parallelism: "unlimited"`, Honesty Ladder: `unit_verified` != `live_verified`).

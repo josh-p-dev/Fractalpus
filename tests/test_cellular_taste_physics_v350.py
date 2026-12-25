@@ -12,6 +12,7 @@ from fractalpus.anti_sandbag_auditor import (
     DETECTOR_CELLULAR_TASTE_BLOAT,
     audit_cellular_taste_diff,
     audit_repo,
+    extract_tdd_slop_guard_evidence,
 )
 
 WORKTREE_ROOT = Path(__file__).resolve().parents[1]
@@ -215,3 +216,85 @@ def test_cli_e2e_repo_and_diff_base(tmp_path: Path) -> None:
     findings = diff_payload["findings"]
     assert len(findings) >= 1
     assert all(f["severity"] == "P2" for f in findings)
+
+
+def test_cement_workflow_yaml_string_grep_bad_and_clean() -> None:
+    bad_src = r'''
+from pathlib import Path
+
+def test_ci_has_python_310() -> None:
+    ci_yml = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert '"3.10"' in ci_yml
+'''
+    bad_findings = extract_tdd_slop_guard_evidence(bad_src, path="tests/test_sample_ci.py")
+    assert any(
+        f.get("rule") == "CEMENT_TEST_SLOP" and f.get("kind") == "workflow_yaml_string_grep"
+        for f in bad_findings
+    )
+
+    clean_src = r'''
+from pathlib import Path
+import yaml
+
+def test_ci_jobs_structure() -> None:
+    ci_yml = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
+    parsed = yaml.safe_load(ci_yml)
+    assert isinstance(parsed, dict)
+    assert "jobs" in parsed
+'''
+    clean_findings = extract_tdd_slop_guard_evidence(clean_src, path="tests/test_sample_ci.py")
+    assert not any(f.get("kind") == "workflow_yaml_string_grep" for f in clean_findings)
+
+
+def test_cement_exact_registry_equality_bad_and_clean() -> None:
+    bad_src = r'''
+def test_exact_exports(mod, reg, skills) -> None:
+    assert set(mod.__all__) == {"a", "b"}
+    assert reg.keys() == EXPECTED_KEYS
+    assert len(skills) == 4
+'''
+    bad_findings = extract_tdd_slop_guard_evidence(bad_src, path="tests/test_sample_registry.py")
+    assert any(
+        f.get("rule") == "CEMENT_TEST_SLOP" and f.get("kind") == "exact_registry_equality"
+        for f in bad_findings
+    )
+
+    waived_src = r'''
+def test_exact_exports_waived(mod) -> None:
+    # tdd-slop-guard: allow-next-line[CEMENT_TEST_SLOP] reason=fixture expires=2099-12-31
+    assert set(mod.__all__) == {"a", "b"}
+'''
+    waived_findings = extract_tdd_slop_guard_evidence(waived_src, path="tests/test_sample_registry.py")
+    assert not any(
+        f.get("rule") == "CEMENT_TEST_SLOP" and f.get("kind") == "exact_registry_equality"
+        for f in waived_findings
+    )
+
+    clean_src = r'''
+def test_membership_exports(mod, skills) -> None:
+    assert "a" in mod.__all__
+    assert len(skills) >= 1
+'''
+    clean_findings = extract_tdd_slop_guard_evidence(clean_src, path="tests/test_sample_registry.py")
+    assert not any(f.get("kind") == "exact_registry_equality" for f in clean_findings)
+
+
+def test_cement_wave_snapshot_filename_bad_and_clean() -> None:
+    minimal_src = "def test_ok():\n    assert True\n"
+
+    bad_w8 = extract_tdd_slop_guard_evidence(minimal_src, path="tests/test_w8_feature.py")
+    assert any(
+        f.get("rule") == "CEMENT_TEST_SLOP" and f.get("kind") == "wave_snapshot_filename"
+        for f in bad_w8
+    )
+
+    bad_wave12 = extract_tdd_slop_guard_evidence(minimal_src, path="tests/test_wave12_ci.py")
+    assert any(
+        f.get("rule") == "CEMENT_TEST_SLOP" and f.get("kind") == "wave_snapshot_filename"
+        for f in bad_wave12
+    )
+
+    clean_findings = extract_tdd_slop_guard_evidence(
+        minimal_src, path="tests/test_cellular_taste_physics.py"
+    )
+    assert not any(f.get("kind") == "wave_snapshot_filename" for f in clean_findings)

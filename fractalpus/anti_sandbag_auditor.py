@@ -2428,6 +2428,13 @@ def audit_repo(
 _SLOP_RULE_LIVE_CONFIG = "LIVE_CONFIG_SNAPSHOT_SLOP"
 _SLOP_RULE_MOCK_BEHAVIOR = "MOCK_TO_BEHAVIOR_SLOP"
 _SLOP_RULE_COUNT_PROSE = "HARDCODED_COUNT_PROSE_SLOP"
+_SLOP_RULE_CEMENT_TEST = "CEMENT_TEST_SLOP"
+_SLOP_WAVE_FILENAME_RE = re.compile(r"^test_(?:w|wave)\d+_.+\.py$")
+_SLOP_WORKFLOW_PATH_RE = re.compile(r"\.github/workflows/.*\.ya?ml")
+_SLOP_REGISTRY_NAME_RE = re.compile(
+    r"\b(?:skills|roles|levels|detectors|ALL_DETECTORS|commands|plugins|tools|agents|workflows|handlers|registry)\b",
+    re.IGNORECASE,
+)
 
 _SLOP_MODEL_SLUG_RE = re.compile(
     r"^(?:gemini-(?:helium|4-neon|neon|carbon)-(?:low|medium|high|xhigh)|gpt-\d+\.\d+-astra)$"
@@ -2882,12 +2889,77 @@ def extract_tdd_slop_guard_evidence(
         for stmt in tree.body
     )
 
+    def _is_workflow_read_text_call(expr: ast.AST) -> bool:
+        if (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Attribute)
+            and expr.func.attr == "read_text"
+        ):
+            return bool(_SLOP_WORKFLOW_PATH_RE.search(_safe_unparse(expr.func.value)))
+        return False
+
+    def _is_workflow_content_expr(expr: ast.AST, workflow_vars: set[str]) -> bool:
+        if isinstance(expr, ast.Name) and expr.id in workflow_vars:
+            return True
+        return _is_workflow_read_text_call(expr)
+
+    def _expr_references_dunder_all(expr: ast.AST) -> bool:
+        return any(isinstance(sub, ast.Attribute) and sub.attr == "__all__" for sub in ast.walk(expr))
+
+    def _expr_keys_call_receiver(expr: ast.AST) -> ast.AST | None:
+        for sub in ast.walk(expr):
+            if (
+                isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Attribute)
+                and sub.func.attr == "keys"
+                and not sub.args
+            ):
+                return sub.func.value
+        return None
+
+    def _check_cement_equality(node: ast.AST, left: ast.AST, right: ast.AST, local_literals: set[str]) -> None:
+        left_all = _expr_references_dunder_all(left)
+        right_all = _expr_references_dunder_all(right)
+        if left_all != right_all:
+            _emit(
+                _SLOP_RULE_CEMENT_TEST,
+                "exact_registry_equality",
+                node,
+                _safe_unparse(left if left_all else right),
+                "Exact equality assertion against __all__ cements the module export list.",
+                "Assert membership of specific public symbols or behavioral contracts instead of exact __all__ equality.",
+            )
+            return
+        for side in (left, right):
+            recv = _expr_keys_call_receiver(side)
+            if recv is not None:
+                is_local_lit = isinstance(recv, ast.Name) and recv.id in local_literals
+                if not is_local_lit:
+                    _emit(
+                        _SLOP_RULE_CEMENT_TEST,
+                        "exact_registry_equality",
+                        node,
+                        _safe_unparse(side),
+                        f"Exact equality assertion on {_safe_unparse(recv)}.keys() cements registry keys.",
+                        "Assert required keys are present or test lookup behavior on a synthetic fixture.",
+                    )
+                    return
+
     def _check_function(func_node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         is_test_fn = func_node.name.startswith("test_")
         check_live_cfg = (module_has_live_config or _scope_references_live_config(func_node)) and not _is_synthetic_config_fixture(func_node)
         local_literals = _collect_local_literal_containers(func_node)
         mock_vars = _collect_local_mock_vars(func_node)
         reads_doc = is_test_fn and _func_reads_doc_file(func_node)
+        workflow_vars: set[str] = set()
+        if is_test_fn:
+            for sub in ast.walk(func_node):
+                if isinstance(sub, ast.Assign) and _is_workflow_read_text_call(sub.value):
+                    for target in sub.targets:
+                        if isinstance(target, ast.Name):
+                            workflow_vars.add(target.id)
+                elif isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name) and sub.value is not None and _is_workflow_read_text_call(sub.value):
+                    workflow_vars.add(sub.target.id)
 
         mock_patches = 0
         mock_asserts = 0
@@ -2917,6 +2989,43 @@ def extract_tdd_slop_guard_evidence(
                                 f"Hardcoded count assertion len({_safe_unparse(len_arg)}) == {int_val} is brittle.",
                                 "Assert >=/<= invariants, membership, or exact behavior on a synthetic fixture.",
                             )
+                        if (
+                            not is_local_lit
+                            and _SLOP_REGISTRY_NAME_RE.search(_safe_unparse(len_arg))
+                            and _SLOP_RULE_COUNT_PROSE not in valid_waivers.get(int(getattr(node, "lineno", 1)), set())
+                        ):
+                            _emit(
+                                _SLOP_RULE_CEMENT_TEST,
+                                "exact_registry_equality",
+                                node,
+                                f"len({_safe_unparse(len_arg)}) == {int_val}",
+                                f"Exact registry count assertion len({_safe_unparse(len_arg)}) == {int_val} cements registry size.",
+                                "Assert >=/<= invariants or membership of required entries instead of exact registry size.",
+                            )
+                    else:
+                        _check_cement_equality(node, cmp.left, cmp.comparators[0], local_literals)
+                # Cement test check 1: workflow_yaml_string_grep
+                if is_test_fn and len(cmp.ops) == 1 and isinstance(cmp.ops[0], (ast.In, ast.NotIn, ast.Eq)) and len(cmp.comparators) == 1:
+                    left, right = cmp.left, cmp.comparators[0]
+                    if (
+                        isinstance(left, ast.Constant)
+                        and isinstance(left.value, str)
+                        and _is_workflow_content_expr(right, workflow_vars)
+                    ) or (
+                        isinstance(cmp.ops[0], ast.Eq)
+                        and isinstance(right, ast.Constant)
+                        and isinstance(right.value, str)
+                        and _is_workflow_content_expr(left, workflow_vars)
+                    ):
+                        lit_val = left.value if isinstance(left, ast.Constant) and isinstance(left.value, str) else right.value
+                        _emit(
+                            _SLOP_RULE_CEMENT_TEST,
+                            "workflow_yaml_string_grep",
+                            node,
+                            str(lit_val)[:60],
+                            "Raw string assertion against .github/workflows YAML content is brittle.",
+                            "Parse the workflow YAML with yaml.safe_load() and assert structured keys/values instead.",
+                        )
                 # Rule 3b: brittle_prose_substring_assert
                 if reads_doc and len(cmp.ops) == 1 and isinstance(cmp.ops[0], (ast.In, ast.Eq)) and len(cmp.comparators) == 1:
                     if isinstance(cmp.left, ast.Constant) and isinstance(cmp.left.value, str) and _is_brittle_prose_string(cmp.left.value):
@@ -2950,6 +3059,42 @@ def extract_tdd_slop_guard_evidence(
                                 f"Hardcoded count assertion len({_safe_unparse(len_arg)}) == {int_val} is brittle.",
                                 "Assert >=/<= invariants, membership, or exact behavior on a synthetic fixture.",
                             )
+                        if (
+                            not is_local_lit
+                            and _SLOP_REGISTRY_NAME_RE.search(_safe_unparse(len_arg))
+                            and _SLOP_RULE_COUNT_PROSE not in valid_waivers.get(int(getattr(node, "lineno", 1)), set())
+                        ):
+                            _emit(
+                                _SLOP_RULE_CEMENT_TEST,
+                                "exact_registry_equality",
+                                node,
+                                f"len({_safe_unparse(len_arg)}) == {int_val}",
+                                f"Exact registry count assertion len({_safe_unparse(len_arg)}) == {int_val} cements registry size.",
+                                "Assert >=/<= invariants or membership of required entries instead of exact registry size.",
+                            )
+                    else:
+                        _check_cement_equality(node, node.args[0], node.args[1], local_literals)
+                if is_test_fn and attr in ("assertIn", "assertEqual") and len(node.args) >= 2:
+                    a0, a1 = node.args[0], node.args[1]
+                    if (
+                        isinstance(a0, ast.Constant)
+                        and isinstance(a0.value, str)
+                        and _is_workflow_content_expr(a1, workflow_vars)
+                    ) or (
+                        attr == "assertEqual"
+                        and isinstance(a1, ast.Constant)
+                        and isinstance(a1.value, str)
+                        and _is_workflow_content_expr(a0, workflow_vars)
+                    ):
+                        lit_val = a0.value if isinstance(a0, ast.Constant) and isinstance(a0.value, str) else a1.value
+                        _emit(
+                            _SLOP_RULE_CEMENT_TEST,
+                            "workflow_yaml_string_grep",
+                            node,
+                            str(lit_val)[:60],
+                            "Raw string assertion against .github/workflows YAML content is brittle.",
+                            "Parse the workflow YAML with yaml.safe_load() and assert structured keys/values instead.",
+                        )
                 if reads_doc and attr in ("assertIn", "assertEqual") and node.args:
                     if isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str) and _is_brittle_prose_string(node.args[0].value):
                         _emit(
@@ -3018,6 +3163,24 @@ def extract_tdd_slop_guard_evidence(
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             _check_function(node)
+
+    # Cement test check 3: wave_snapshot_filename
+    fname = Path(path).name
+    if _SLOP_WAVE_FILENAME_RE.match(fname):
+        raw_findings.append(
+            _build_slop_finding(
+                rule=_SLOP_RULE_CEMENT_TEST,
+                kind="wave_snapshot_filename",
+                severity="P1",
+                path=path,
+                line=1,
+                col=0,
+                symbol=fname,
+                evidence=fname,
+                message=f"Test filename '{fname}' embeds a wave snapshot prefix instead of a durable domain name.",
+                remediation="Rename the test file after the module or behavioral contract it verifies.",
+            )
+        )
 
     all_findings = invalid_waiver_findings + raw_findings
     all_findings.sort(key=lambda item: (item["line"], item["col"], item["rule"], item["kind"], item["symbol"]))

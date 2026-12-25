@@ -18,12 +18,30 @@ def _resolve_repo(repo_arg: str | None) -> Path:
     return Path(repo_arg).expanduser().resolve() if repo_arg else Path.cwd().resolve()
 
 
+def _parse_subsystems_arg(raw: str | None) -> list[str] | None:
+    if raw is None:
+        return None
+    parts = [item.strip() for item in str(raw).split(",") if item.strip()]
+    return parts
+
+
 def cmd_autopilot_start(args: argparse.Namespace) -> int:
     repo_dir = _resolve_repo(args.repo)
-    supervisor = AutopilotDaemonSupervisor(
-        repo_dir=repo_dir,
-        interval_seconds=float(args.interval),
-    )
+    subsystems = _parse_subsystems_arg(getattr(args, "subsystems", None))
+    shifts_dir = getattr(args, "shifts_dir", None)
+    try:
+        supervisor = AutopilotDaemonSupervisor(
+            repo_dir=repo_dir,
+            interval_seconds=float(args.interval),
+            shifts_dir=shifts_dir,
+            subsystems=subsystems,
+        )
+    except ValueError as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"[autopilot start] error: {exc}")
+        return 2
     result = supervisor.start(
         background=bool(args.background),
         dry_run=bool(args.dry_run),
@@ -69,10 +87,21 @@ def cmd_autopilot_status(args: argparse.Namespace) -> int:
 
 def cmd_autopilot_tick(args: argparse.Namespace) -> int:
     repo_dir = _resolve_repo(args.repo)
-    supervisor = AutopilotDaemonSupervisor(
-        repo_dir=repo_dir,
-        interval_seconds=float(args.interval),
-    )
+    subsystems = _parse_subsystems_arg(getattr(args, "subsystems", None))
+    shifts_dir = getattr(args, "shifts_dir", None)
+    try:
+        supervisor = AutopilotDaemonSupervisor(
+            repo_dir=repo_dir,
+            interval_seconds=float(args.interval),
+            shifts_dir=shifts_dir,
+            subsystems=subsystems,
+        )
+    except ValueError as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"[autopilot tick] error: {exc}")
+        return 2
     result = supervisor.tick(dry_run=bool(args.dry_run), force_all=True)
     if args.json:
         print(json.dumps(result, indent=2))
@@ -136,11 +165,26 @@ def cmd_autopilot_release_cut(args: argparse.Namespace) -> int:
     return 0 if not res.errors else 1
 
 
+def cmd_autopilot_chaos(args: argparse.Namespace) -> int:
+    repo_dir = _resolve_repo(args.repo)
+    supervisor = AutopilotDaemonSupervisor(repo_dir=repo_dir)
+    result = supervisor.run_chaos_suite(dry_run=bool(args.dry_run))
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        mode = "DRY-RUN" if result.get("dry_run") else "LIVE"
+        print(
+            f"[autopilot chaos {mode}] ok={result.get('ok')} "
+            f"total_scenarios={result.get('total_scenarios')}"
+        )
+    return 0 if result.get("ok", False) else 1
+
+
 def cmd_autopilot(args: argparse.Namespace) -> int:
     sub_handler = getattr(args, "autopilot_func", None)
     if callable(sub_handler):
         return int(sub_handler(args))
-    print("Usage: fractalpus autopilot {start,stop,status,tick,merge-train,release-cut} [options]")
+    print("Usage: fractalpus autopilot {start,stop,status,tick,chaos,merge-train,release-cut} [options]")
     return 2
 
 
@@ -175,6 +219,16 @@ def register_parser(
     p_start.add_argument("--json", action="store_true", default=False, help="Emit JSON output.")
     p_start.add_argument("--interval", type=float, default=5.0, help="Base tick interval in seconds (default: 5).")
     p_start.add_argument("--max-ticks", type=int, default=None, help="Optional maximum number of ticks.")
+    p_start.add_argument(
+        "--subsystems",
+        default=None,
+        help="Comma-separated subset of subsystems to run (e.g. heartbeat).",
+    )
+    p_start.add_argument(
+        "--shifts-dir",
+        default=None,
+        help="Override shifts directory path for heartbeat/orphan subsystems.",
+    )
     p_start.set_defaults(autopilot_func=cmd_autopilot_start)
 
     p_stop = auto_sub.add_parser(
@@ -202,6 +256,16 @@ def register_parser(
     p_tick.add_argument("--dry-run", action="store_true", default=False, help="Run without mutating external state.")
     p_tick.add_argument("--json", action="store_true", default=False, help="Emit JSON output.")
     p_tick.add_argument("--interval", type=float, default=5.0, help="Base interval used for backoff computation.")
+    p_tick.add_argument(
+        "--subsystems",
+        default=None,
+        help="Comma-separated subset of subsystems to run (e.g. heartbeat).",
+    )
+    p_tick.add_argument(
+        "--shifts-dir",
+        default=None,
+        help="Override shifts directory path for heartbeat/orphan subsystems.",
+    )
     p_tick.set_defaults(autopilot_func=cmd_autopilot_tick)
 
     p_mt = auto_sub.add_parser(
@@ -230,6 +294,15 @@ def register_parser(
     p_rel.add_argument("--repo", default=None, help="Target repository directory.")
     p_rel.add_argument("--json", action="store_true", default=False, help="Emit JSON output.")
     p_rel.set_defaults(autopilot_func=cmd_autopilot_release_cut)
+
+    p_chaos = auto_sub.add_parser(
+        "chaos",
+        help="Run or dry-run the Axis D live bus chaos fault-injection suite.",
+    )
+    p_chaos.add_argument("--dry-run", action="store_true", default=False, help="Preview chaos scenarios without running.")
+    p_chaos.add_argument("--json", action="store_true", default=False, help="Emit JSON output.")
+    p_chaos.add_argument("--repo", default=None, help="Target repository directory.")
+    p_chaos.set_defaults(autopilot_func=cmd_autopilot_chaos)
 
     p_auto.set_defaults(func=cmd_autopilot)
     return p_auto

@@ -80,6 +80,21 @@ class MCPToolSpec:
 
 
 _TOOL_REGISTRY: dict[str, MCPToolSpec] = {}
+_COMMS_TOOLS_BOOTSTRAPPED: bool = False
+
+
+def _ensure_comms_tools_registered() -> None:
+    """Lazily, idempotently, and fail-open register Comms v2 MCP tools."""
+    global _COMMS_TOOLS_BOOTSTRAPPED
+    if _COMMS_TOOLS_BOOTSTRAPPED:
+        return
+    _COMMS_TOOLS_BOOTSTRAPPED = True
+    try:
+        from fractalpus.mcp_server.comms_tools import register_comms_tools
+
+        register_comms_tools()
+    except Exception:
+        pass
 
 
 def register_mcp_tool(
@@ -117,11 +132,13 @@ def unregister_mcp_tool(name: str) -> bool:
 
 def get_tool(name: str) -> MCPToolSpec | None:
     """Return a registered tool spec by name, or ``None``."""
+    _ensure_comms_tools_registered()
     return _TOOL_REGISTRY.get(name)
 
 
 def list_tools() -> list[dict[str, Any]]:
     """Return all registered MCP tools sorted deterministically by name."""
+    _ensure_comms_tools_registered()
     return [_TOOL_REGISTRY[k].to_mcp_dict() for k in sorted(_TOOL_REGISTRY)]
 
 
@@ -219,6 +236,7 @@ def call_tool(
     repo_root: str | Path | None = None,
 ) -> dict[str, Any]:
     """Invoke a registered MCP tool by name with fail-closed path validation."""
+    _ensure_comms_tools_registered()
     spec = _TOOL_REGISTRY.get(name)
     if spec is None:
         raise MCPToolError(f"Unknown MCP tool: '{name}'.")

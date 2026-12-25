@@ -30,6 +30,22 @@ ACTIVE_SUBPROCESS_NAMES: frozenset[str] = frozenset(
 INACTIVE_CARD_STATUSES: frozenset[str] = frozenset(
     {"done", "retired", "archived", "completed", "closed"}
 )
+
+
+def _is_card_inactive(data: dict[str, Any]) -> bool:
+    """Return True if a shift card represents a retired, archived, or completed lane."""
+    status = str(data.get("status") or "").strip().lower()
+    if status in INACTIVE_CARD_STATUSES:
+        return True
+    if bool(data.get("retired")) or bool(data.get("archived")) or bool(data.get("done")):
+        return True
+    if data.get("active") is False:
+        return True
+    if str(data.get("retired_utc") or "").strip():
+        return True
+    if str(data.get("title") or "").strip().startswith("[SHIFT-ENDED]"):
+        return True
+    return False
 IDLE_STATE_VALUES: frozenset[str] = frozenset({"IDLE", "RUN_STATE_IDLE"})
 CANCELLATION_MARKERS: tuple[tuple[str, str], ...] = (
     ("PLANNER_RESPONSE: CANCELED", "planner_response_canceled"),
@@ -411,6 +427,7 @@ class HeartbeatSupervisorDaemon:
     interval: int = 15
     nudge_sec: int = 120
     rescue_sec: int = 240
+    max_watch_age_sec: float = 3600.0
     dry_run: bool = False
     use_jev: bool = True
     governor: DynamicResourceGovernor | None = None
@@ -451,21 +468,38 @@ class HeartbeatSupervisorDaemon:
     def _iter_active_shift_cards(self) -> list[dict[str, Any]]:
         if not self.shifts_dir.is_dir():
             return []
-        cards: list[dict[str, Any]] = []
+        loaded: list[tuple[Path, dict[str, Any], str]] = []
+        cards_by_cid: dict[str, dict[str, Any]] = {}
         for path in sorted(self.shifts_dir.glob("*.json")):
             data = _read_json(path, None)
             if not isinstance(data, dict):
                 continue
-            status = str(data.get("status") or "").strip().lower()
-            if status in INACTIVE_CARD_STATUSES:
+            cid = str(data.get("cid") or data.get("conversation_id") or "").strip()
+            if cid:
+                cards_by_cid[cid] = data
+            loaded.append((path, data, cid))
+
+        cards: list[dict[str, Any]] = []
+        for path, data, cid in loaded:
+            if not cid:
                 continue
-            if data.get("retired") or data.get("archived") or data.get("done"):
+            if _is_card_inactive(data):
+                continue
+            if str(data.get("level") or "").strip().upper() == "L0":
+                continue
+            ds = data.get("done_sentinel")
+            if ds and Path(str(ds)).is_file():
+                continue
+            od = data.get("output_dir")
+            if od and (Path(str(od)) / "DONE.json").is_file():
                 continue
             worktree = data.get("worktree") or data.get("worktree_path")
-            if worktree and (Path(worktree) / "DONE.json").is_file():
+            if worktree and (Path(str(worktree)) / "DONE.json").is_file():
                 continue
-            cid = str(data.get("cid") or data.get("conversation_id") or "").strip()
-            if not cid:
+            parent_cid = str(
+                data.get("parent_cid") or data.get("parent_conversation_id") or ""
+            ).strip()
+            if parent_cid and parent_cid in cards_by_cid and _is_card_inactive(cards_by_cid[parent_cid]):
                 continue
             card = dict(data)
             card["_card_path"] = str(path)
@@ -533,6 +567,7 @@ class HeartbeatSupervisorDaemon:
         gov = self.governor.evaluate()
         cards = self._iter_active_shift_cards()
         actions: list[dict[str, Any]] = []
+        skipped_stale_history: int = 0
 
         for card in cards:
             cid = card["cid"]
@@ -540,6 +575,9 @@ class HeartbeatSupervisorDaemon:
             issue = card.get("issue") or card.get("github_issue")
             transcript_path = self._resolve_transcript_path(cid, card)
             age, source_path = self._transcript_silence_age(cid, Path(card["_card_path"]), card)
+            if self.max_watch_age_sec > 0 and age > self.max_watch_age_sec:
+                skipped_stale_history += 1
+                continue
             signal = _inspect_lane_transcript(card, transcript_path)
             lane_state = lanes.setdefault(cid, {})
 
@@ -825,6 +863,7 @@ class HeartbeatSupervisorDaemon:
         return {
             "ok": True,
             "scanned_cards": len(cards),
+            "skipped_stale_history": skipped_stale_history,
             "actions": actions,
             "governor": gov,
             "dry_run": self.dry_run,

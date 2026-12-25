@@ -271,15 +271,63 @@ def get_command_registry() -> dict[str, CommandSpec]:
     return dict(_REGISTRY)
 
 
+def _try_load_single_command_module(name: str) -> CommandSpec | None:
+    """Lazily load a single command cell by name without full package discovery."""
+    if _DISCOVERED_DEFAULT:
+        return None
+    name_norm = name.strip().replace("-", "_")
+    if not name_norm or not name_norm.isidentifier() or name_norm.startswith("_"):
+        return None
+
+    scan_dir = Path(__file__).resolve().parent
+    for stem in (f"{name_norm}_cmd", name_norm):
+        py_file = scan_dir / f"{stem}.py"
+        if not py_file.is_file():
+            continue
+        full_name = f"{__name__}.{stem}"
+        try:
+            if stem in _BUILTIN_COMMAND_LOADERS:
+                mod = _BUILTIN_COMMAND_LOADERS[stem]()
+            else:
+                mod = importlib.import_module(full_name)
+            _LOADED_MODULES.add(full_name)
+        except Exception as exc:
+            _record_error(full_name, py_file, exc, strict=False)
+            continue
+
+        raw_spec = getattr(mod, "COMMAND_SPEC", None)
+        if raw_spec is not None:
+            try:
+                coerced = _coerce_spec(raw_spec)
+                _store_spec(coerced, _REGISTRY)
+            except Exception as exc:
+                _record_error(getattr(mod, "__name__", stem), py_file, exc, strict=False)
+
+        if name in _REGISTRY:
+            return _REGISTRY[name]
+        target = _ALIAS_MAP.get(name)
+        if target is not None:
+            return _REGISTRY.get(target)
+    return None
+
+
 def get_command_spec(name: str) -> CommandSpec | None:
     """Look up a command spec by canonical name or alias."""
-    if not _DISCOVERED_DEFAULT:
-        discover_commands()
     if name in _REGISTRY:
         return _REGISTRY[name]
     target = _ALIAS_MAP.get(name)
     if target is not None:
         return _REGISTRY.get(target)
+    if not _DISCOVERED_DEFAULT:
+        spec = _try_load_single_command_module(name)
+        if spec is not None:
+            return spec
+        discover_commands()
+        if name in _REGISTRY:
+            return _REGISTRY[name]
+        target = _ALIAS_MAP.get(name)
+        if target is not None:
+            return _REGISTRY.get(target)
     return None
 
 

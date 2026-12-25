@@ -6,7 +6,10 @@ import importlib.util
 import json
 from pathlib import Path
 import sys
-import yaml
+try:
+    import yaml  # type: ignore[import-untyped]
+except ImportError:
+    yaml = None
 
 import pytest
 
@@ -378,18 +381,25 @@ def test_gh_actions_workflow_generation_is_valid_yaml_and_deterministic() -> Non
     validation = validate_workflow_yaml(first)
     assert validation["valid"] is True
     assert validation["errors"] == []
-    assert validation["parsed_with_pyyaml"] is True
-
-    parsed = yaml.safe_load(first)
-    assert isinstance(parsed, dict)
-    assert parsed["name"] == "Fractalpus Guard: CI #1"
-    assert "fractalpus-guard" in parsed["jobs"]
-    assert "self-healing-triage" in parsed["jobs"]
+    assert validation["parsed_with_pyyaml"] is (yaml is not None)
+    assert "Fractalpus Guard: CI #1" in first
+    assert "fractalpus-guard:" in first
+    assert "self-healing-triage:" in first
     assert "--strict" in first
 
+    if yaml is not None:
+        parsed = yaml.safe_load(first)
+        assert isinstance(parsed, dict)
+        assert parsed["name"] == "Fractalpus Guard: CI #1"
+        assert "fractalpus-guard" in parsed["jobs"]
+        assert "self-healing-triage" in parsed["jobs"]
+
     no_heal = generate_gh_actions_workflow(WorkflowGenConfig(enable_self_heal=False))
-    parsed_no_heal = yaml.safe_load(no_heal)
-    assert "self-healing-triage" not in parsed_no_heal["jobs"]
+    assert validate_workflow_yaml(no_heal)["valid"] is True
+    assert "self-healing-triage:" not in no_heal
+    if yaml is not None:
+        parsed_no_heal = yaml.safe_load(no_heal)
+        assert "self-healing-triage" not in parsed_no_heal["jobs"]
 
 
 def test_gh_actions_validate_workflow_rejects_secret_patterns() -> None:
@@ -448,10 +458,14 @@ def test_write_gh_actions_workflow_rejects_path_traversal_and_writes_safely(
     assert Path(result["path"]).resolve() == expected_path
     assert result["validation"]["valid"] is True
     assert expected_path.is_file()
-    parsed = yaml.safe_load(expected_path.read_text(encoding="utf-8"))
-    assert isinstance(parsed, dict)
-    assert parsed.get("name") == WorkflowGenConfig().workflow_name
-    assert len(parsed) > 0
+    written_text = expected_path.read_text(encoding="utf-8")
+    assert validate_workflow_yaml(written_text)["valid"] is True
+    assert WorkflowGenConfig().workflow_name in written_text
+    if yaml is not None:
+        parsed = yaml.safe_load(written_text)
+        assert isinstance(parsed, dict)
+        assert parsed.get("name") == WorkflowGenConfig().workflow_name
+        assert len(parsed) > 0
 
 
 @pytest.mark.parametrize(

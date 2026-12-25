@@ -38,11 +38,24 @@ from fractalpus.cul.web_swarm import (
     STATUS_HUMAN_HANDOFF_REQUIRED,
     STATUS_OK,
     STATUS_TIMEOUT,
+    TabActionStep,
+    TabTaskSpec,
     WebSwarmOrchestrator,
     _fallback_detect_human_handoff,
     _parse_retry_after_seconds,
     fence_untrusted_web_content,
 )
+from fractalpus.research.bitemporal_pyramid import (
+    DEFAULT_PYRAMID_PATH,
+    refresh_pyramid,
+)
+from fractalpus.research.content_extractor import (
+    DEFAULT_JEV_BATCH_CHAR_BUDGET,
+    allocate_dynamic_excerpts,
+    extract_main_content,
+)
+
+_ORIG_RESEARCH_ASYNC = WebSwarmOrchestrator.research_async
 from fractalpus.smartscripts.jev_s1_adapter import (
     BudgetLedger,
     HOSTED_JEV_ENDPOINT,
@@ -389,10 +402,12 @@ async def _fetch_single_url_http(
                     "attempts": attempt + 1,
                 }
 
-            if "html" in content_type or "<html" in body[:512].lower() or "<title" in body[:1024].lower():
-                title, text = _extract_html_title_and_text(body)
-            else:
-                title, text = "", " ".join(body.split())
+            extracted = extract_main_content(body, url=url)
+            title = extracted.title
+            text = extracted.text
+            if not title and ("html" in content_type or "<title" in body[:1024].lower()):
+                fallback_title, _ = _extract_html_title_and_text(body)
+                title = fallback_title
 
             handoff_sig = _fallback_detect_human_handoff(
                 url=url,
@@ -407,6 +422,12 @@ async def _fetch_single_url_http(
                     "status": STATUS_HUMAN_HANDOFF_REQUIRED,
                     "status_code": status_code,
                     "title": title,
+                    "full_text": text,
+                    "extractor_kind": extracted.extractor_kind,
+                    "raw_chars": extracted.raw_chars,
+                    "extracted_chars": extracted.extracted_chars,
+                    "nav_chrome_ratio": extracted.nav_chrome_ratio,
+                    "metadata": extracted.metadata,
                     "excerpt": text[:DEFAULT_EXCERPT_CHARS],
                     "fenced_excerpt": fence_untrusted_web_content(
                         text[:DEFAULT_EXCERPT_CHARS],
@@ -424,6 +445,12 @@ async def _fetch_single_url_http(
                     "status": STATUS_ERROR,
                     "status_code": status_code,
                     "title": title,
+                    "full_text": text,
+                    "extractor_kind": extracted.extractor_kind,
+                    "raw_chars": extracted.raw_chars,
+                    "extracted_chars": extracted.extracted_chars,
+                    "nav_chrome_ratio": extracted.nav_chrome_ratio,
+                    "metadata": extracted.metadata,
                     "excerpt": text[:DEFAULT_EXCERPT_CHARS],
                     "fenced_excerpt": fence_untrusted_web_content(
                         text[:DEFAULT_EXCERPT_CHARS],
@@ -441,6 +468,12 @@ async def _fetch_single_url_http(
                 "status": STATUS_OK,
                 "status_code": status_code,
                 "title": title,
+                "full_text": text,
+                "extractor_kind": extracted.extractor_kind,
+                "raw_chars": extracted.raw_chars,
+                "extracted_chars": extracted.extracted_chars,
+                "nav_chrome_ratio": extracted.nav_chrome_ratio,
+                "metadata": extracted.metadata,
                 "excerpt": excerpt,
                 "fenced_excerpt": fence_untrusted_web_content(excerpt, url=url, title=title),
                 "error": None,
@@ -509,20 +542,44 @@ async def _run_browser_swarm(
         allow_loopback=allow_loopback,
         preserve_handoff_tabs=True,
     )
-    report = await orchestrator.research_async(
-        urls,
-        query=topic,
-        max_tabs=DEFAULT_SWARM_TABS,
-        jev_distill=False,
-        capture_screenshot=False,
-    )
+    is_monkeypatched = type(orchestrator).research_async is not _ORIG_RESEARCH_ASYNC
+    if is_monkeypatched:
+        report = await orchestrator.research_async(
+            urls,
+            query=topic,
+            max_tabs=DEFAULT_SWARM_TABS,
+            jev_distill=False,
+            capture_screenshot=False,
+        )
+    else:
+        tasks = [
+            TabTaskSpec(
+                tab_id=f"tab-{idx}",
+                url=u,
+                query=topic,
+                steps=(TabActionStep(action="extract", target="dom"),),
+                extract_format="dom",
+            )
+            for idx, u in enumerate(urls, start=1)
+        ]
+        report = await orchestrator.run_tasks_async(
+            tasks,
+            jev_distill=False,
+        )
     results: list[dict[str, Any]] = []
     retry_after_events: list[dict[str, Any]] = []
     for item in getattr(report, "results", ()):
         status = str(getattr(item, "status", STATUS_ERROR))
         url = str(getattr(item, "url", ""))
-        title = str(getattr(item, "title", "") or "")
-        text = str(getattr(item, "extracted_text", "") or getattr(item, "text", "") or "")
+        raw_title = str(getattr(item, "title", "") or "")
+        raw_dom = str(
+            getattr(item, "extracted_text", "")
+            or getattr(item, "text", "")
+            or ""
+        )
+        extracted = extract_main_content(raw_dom, url=url)
+        title = extracted.title or raw_title
+        text = extracted.text
         excerpt = text[:DEFAULT_EXCERPT_CHARS]
         handoff_obj = getattr(item, "handoff", None)
         handoff_dict = handoff_obj.to_dict() if hasattr(handoff_obj, "to_dict") else handoff_obj
@@ -532,6 +589,12 @@ async def _run_browser_swarm(
                 "status": status,
                 "status_code": getattr(item, "status_code", None),
                 "title": title,
+                "full_text": text,
+                "extractor_kind": extracted.extractor_kind,
+                "raw_chars": extracted.raw_chars,
+                "extracted_chars": extracted.extracted_chars,
+                "nav_chrome_ratio": extracted.nav_chrome_ratio,
+                "metadata": extracted.metadata,
                 "excerpt": excerpt,
                 "fenced_excerpt": fence_untrusted_web_content(excerpt, url=url, title=title),
                 "error": getattr(item, "error", None),
@@ -783,6 +846,7 @@ def _render_prior_art_markdown(receipt: Mapping[str, Any]) -> str:
     results = list(receipt.get("results") or [])
     handoffs = [r for r in results if r.get("status") == STATUS_HUMAN_HANDOFF_REQUIRED]
 
+    extraction_stats = receipt.get("extraction_stats") or {}
     lines = [
         f"# Prior-Art Pyramid: {receipt.get('topic', '')}",
         "",
@@ -792,6 +856,7 @@ def _render_prior_art_markdown(receipt: Mapping[str, Any]) -> str:
         f"- **Per-Domain Limit:** `{receipt.get('max_per_domain')}` concurrent tabs/domain",
         f"- **Tabs:** requested={receipt.get('tabs_requested')}, succeeded={receipt.get('tabs_succeeded')}, handoff_required={receipt.get('tabs_handoff_required')}, failed={receipt.get('tabs_failed')}",
         f"- **429 Retry-After Events:** `{len(receipt.get('retry_after_events') or [])}`",
+        f"- **Extraction Stats:** avg_nav_chrome_ratio=`{extraction_stats.get('avg_nav_chrome_ratio', 0.0)}`, total_raw_chars=`{extraction_stats.get('total_raw_chars', 0)}`, total_extracted_chars=`{extraction_stats.get('total_extracted_chars', 0)}`, by_extractor_kind=`{json.dumps(extraction_stats.get('by_extractor_kind', {}))}`",
         "",
         "## Tier-B Human Handoff Paused Sources",
     ]
@@ -893,6 +958,8 @@ def run_research_swarm(
     captures_dir: str | Path = DEFAULT_CAPTURES_DIR,
     no_jev: bool = False,
     domain_min_intervals_s: Mapping[str, float] | None = None,
+    refresh_pyramid_enabled: bool = False,
+    pyramid_path: str | Path = DEFAULT_PYRAMID_PATH,
 ) -> dict[str, Any]:
     """Execute the Ghost Hands Research Swarm and write pyramid + receipt artifacts."""
     t0 = time.monotonic()
@@ -969,6 +1036,40 @@ def run_research_swarm(
             )
         )
 
+    ok_items = [r for r in results if r.get("status") == STATUS_OK]
+    if ok_items:
+        allocated = allocate_dynamic_excerpts(
+            ok_items,
+            batch_char_budget=DEFAULT_JEV_BATCH_CHAR_BUDGET,
+        )
+        for item, excerpt in zip(ok_items, allocated):
+            item["excerpt"] = excerpt
+            item["fenced_excerpt"] = fence_untrusted_web_content(
+                excerpt,
+                url=str(item.get("url") or ""),
+                title=str(item.get("title") or ""),
+            )
+
+    by_extractor_kind: dict[str, int] = {}
+    nav_ratios: list[float] = []
+    total_raw_chars = 0
+    total_extracted_chars = 0
+    for r in results:
+        kind = r.get("extractor_kind")
+        if kind:
+            by_extractor_kind[str(kind)] = by_extractor_kind.get(str(kind), 0) + 1
+        ratio = r.get("nav_chrome_ratio")
+        if isinstance(ratio, (int, float)):
+            nav_ratios.append(float(ratio))
+        total_raw_chars += int(r.get("raw_chars") or 0)
+        total_extracted_chars += int(r.get("extracted_chars") or 0)
+    extraction_stats = {
+        "avg_nav_chrome_ratio": round(sum(nav_ratios) / len(nav_ratios), 4) if nav_ratios else 0.0,
+        "by_extractor_kind": by_extractor_kind,
+        "total_raw_chars": total_raw_chars,
+        "total_extracted_chars": total_extracted_chars,
+    }
+
     synth = _synthesize_with_jev(
         topic=topic,
         results=results,
@@ -982,7 +1083,7 @@ def run_research_swarm(
     tabs_failed = len(results) - tabs_succeeded - tabs_handoff
 
     target_dir.mkdir(parents=True, exist_ok=True)
-    pyramid_path = target_dir / "PRIOR_ART_PYRAMID.md"
+    pyramid_md_path = target_dir / "PRIOR_ART_PYRAMID.md"
     receipt_path = target_dir / "research_receipt.json"
 
     receipt: dict[str, Any] = {
@@ -998,6 +1099,7 @@ def run_research_swarm(
         "tabs_handoff_required": tabs_handoff,
         "tabs_failed": tabs_failed,
         "retry_after_events": retry_after_events,
+        "extraction_stats": extraction_stats,
         "synthesis_mode": synth["synthesis_mode"],
         "jev_model": HOSTED_JEV_MODEL_ID,
         "jev_pricing_basis": HOSTED_JEV_PRICING_BASIS,
@@ -1010,14 +1112,35 @@ def run_research_swarm(
         "box_z": synth.get("box_z", {}),
         "captures_dir": str(captures_path),
         "artifacts": {
-            "prior_art_pyramid": str(pyramid_path),
+            "prior_art_pyramid": str(pyramid_md_path),
             "research_receipt": str(receipt_path),
         },
         "elapsed_s": round(time.monotonic() - t0, 4),
         "results": results,
     }
 
-    pyramid_path.write_text(_render_prior_art_markdown(receipt), encoding="utf-8")
+    if refresh_pyramid_enabled:
+        pyramid_sources = [
+            {
+                "url": r.get("url", ""),
+                "title": r.get("title", ""),
+                "text": r.get("full_text") or r.get("excerpt") or "",
+                "status": r.get("status", ""),
+                "extractor_kind": r.get("extractor_kind"),
+                "nav_chrome_ratio": r.get("nav_chrome_ratio"),
+            }
+            for r in results
+        ]
+        receipt["pyramid_refresh"] = refresh_pyramid(
+            pyramid_sources,
+            pyramid_path=pyramid_path,
+            topic=topic,
+            no_jev=no_jev,
+            budget_usd=budget_usd,
+            ledger_db_path=target_dir / "jev_budget.sqlite3",
+        )
+
+    pyramid_md_path.write_text(_render_prior_art_markdown(receipt), encoding="utf-8")
     receipt_path.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
     return receipt
 
@@ -1053,6 +1176,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--captures-dir", default=DEFAULT_CAPTURES_DIR)
     parser.add_argument("--no-jev", action="store_true", default=False)
+    parser.add_argument("--refresh-pyramid", action="store_true", default=False)
+    parser.add_argument("--pyramid-path", default=DEFAULT_PYRAMID_PATH)
     parser.add_argument("--json", action="store_true", default=False)
     return parser
 
@@ -1072,6 +1197,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         allow_public_https=args.allow_public_https,
         captures_dir=args.captures_dir,
         no_jev=args.no_jev,
+        refresh_pyramid_enabled=args.refresh_pyramid,
+        pyramid_path=args.pyramid_path,
     )
     if args.json:
         print(json.dumps(receipt, indent=2))

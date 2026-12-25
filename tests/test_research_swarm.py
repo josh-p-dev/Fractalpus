@@ -412,3 +412,318 @@ def test_auto_mode_falls_back_to_http_when_browser_returns_zero_ok(
 
     assert receipt["mode_used"] == "http"
     assert receipt["tabs_succeeded"] == len(urls)
+
+
+# ---------------------------------------------------------------------------
+# Content extraction & dynamic excerpt budgeting tests
+# ---------------------------------------------------------------------------
+
+
+def test_extract_arxiv_html() -> None:
+    from fractalpus.research.content_extractor import extract_main_content
+
+    html = """
+    <html>
+      <head><title>[2501.01234] Fractal Attention Networks</title></head>
+      <body>
+        <header><nav>Skip to content | Search | Login | Submit | Help</nav></header>
+        <div id="content">
+          <h1 class="title">Title: Fractal Attention Networks</h1>
+          <div class="authors">Authors: Ada Lovelace, Alan Turing</div>
+          <div class="dateline">[Submitted on 12 Jan 2025]</div>
+          <blockquote class="abstract">
+            Abstract: We introduce Fractal Attention Networks, a hierarchical sparse attention
+            mechanism that scales linearly with sequence length while preserving long-range recall.
+          </blockquote>
+        </div>
+        <footer>arXiv Copyright | Privacy Policy | Accessibility</footer>
+      </body>
+    </html>
+    """
+    extracted = extract_main_content(html, url="https://arxiv.org/abs/2501.01234")
+    assert extracted.extractor_kind == "arxiv"
+    assert "Fractal Attention Networks" in extracted.text
+    assert "Ada Lovelace" in extracted.text
+    assert "12 Jan 2025" in extracted.text
+    assert "hierarchical sparse attention" in extracted.text
+    assert "Skip to content" not in extracted.text
+    assert "Privacy Policy" not in extracted.text
+    assert extracted.nav_chrome_ratio > 0.0
+    assert extracted.extracted_chars > 0
+
+
+def test_extract_github_html() -> None:
+    from fractalpus.research.content_extractor import extract_main_content
+
+    html = """
+    <html>
+      <head><title>example/fractalpus</title></head>
+      <body>
+        <header><nav>Product | Solutions | Pricing | Sign in | Sign up</nav></header>
+        <aside>File tree: src/ tests/ docs/ .gitignore</aside>
+        <div class="repository-content">
+          <p class="f4 my-3">Multi-agent orchestration framework with bi-temporal memory.</p>
+          <a class="topic-tag">agents</a>
+          <a class="topic-tag">research-swarm</a>
+          <article class="markdown-body">
+            <h1>Fractalpus</h1>
+            <p>Disjoint file ownership enables parallel worker execution without merge conflicts.</p>
+            <h2>Architecture</h2>
+            <p>Layered topology routes tasks from L0 strategy down to atomic leaf workers.</p>
+          </article>
+        </div>
+        <footer>GitHub Terms | Security | Status</footer>
+      </body>
+    </html>
+    """
+    extracted = extract_main_content(html, url="https://github.com/example/fractalpus")
+    assert extracted.extractor_kind == "github"
+    assert "bi-temporal memory" in extracted.text
+    assert "agents" in extracted.metadata.get("topics", []) or "agents" in extracted.text
+    assert "Disjoint file ownership" in extracted.text
+    assert "Sign in" not in extracted.text
+    assert "GitHub Terms" not in extracted.text
+
+
+def test_extract_wikipedia_html() -> None:
+    from fractalpus.research.content_extractor import extract_main_content
+
+    html = """
+    <html>
+      <head><title>Bitemporal modeling - Wikipedia</title></head>
+      <body>
+        <nav>Main page | Contents | Current events | Random article</nav>
+        <aside>Languages | Tools | Printable version</aside>
+        <div id="mw-content-text">
+          <h2>Overview</h2>
+          <p>Bitemporal modeling tracks both valid time and transaction time for historical facts.</p>
+          <p>This enables point-in-time queries as well as retroactive corrections without data loss.</p>
+        </div>
+        <footer>This page was last edited | Wikimedia Foundation</footer>
+      </body>
+    </html>
+    """
+    extracted = extract_main_content(
+        html, url="https://en.wikipedia.org/wiki/Bitemporal_modeling"
+    )
+    assert extracted.extractor_kind == "wikipedia"
+    assert "valid time and transaction time" in extracted.text
+    assert "point-in-time queries" in extracted.text
+    assert "Random article" not in extracted.text
+    assert "Wikimedia Foundation" not in extracted.text
+
+
+def test_extract_generic_article_main_html() -> None:
+    from fractalpus.research.content_extractor import extract_main_content
+
+    html = """
+    <html>
+      <head>
+        <title>Engineering Notes</title>
+        <style>.nav { color: red; }</style>
+        <script>window.__tracking = true;</script>
+      </head>
+      <body>
+        <header><nav>Home | Docs | Blog | Login</nav></header>
+        <aside>Related links: Link A | Link B</aside>
+        <main>
+          <article>
+            <h1>Water-Filling Excerpt Budgets</h1>
+            <p>Short sources donate unused character budget to richer sibling documents.</p>
+          </article>
+        </main>
+        <footer>Copyright 2026 | Contact</footer>
+      </body>
+    </html>
+    """
+    extracted = extract_main_content(html, url="https://docs.example.org/notes")
+    assert extracted.extractor_kind == "article_main"
+    assert "Water-Filling Excerpt Budgets" in extracted.text
+    assert "Short sources donate unused character budget" in extracted.text
+    assert "window.__tracking" not in extracted.text
+    assert ".nav { color: red; }" not in extracted.text
+    assert "Related links" not in extracted.text
+    assert "Copyright 2026" not in extracted.text
+
+
+def test_extract_plain_text_fallback() -> None:
+    from fractalpus.research.content_extractor import extract_main_content
+
+    text = (
+        "# Prior Art Notes\n\n"
+        "Bi-temporal claims record valid_from and invalid_at timestamps.\n"
+        "Identical content hashes skip redundant hosted API calls."
+    )
+    extracted = extract_main_content(text, url="https://example.org/plain.txt")
+    assert extracted.extractor_kind == "plain_text"
+    assert "Bi-temporal claims record valid_from" in extracted.text
+
+
+def test_allocate_dynamic_excerpts_water_filling() -> None:
+    from fractalpus.research.content_extractor import allocate_dynamic_excerpts
+
+    short_text = "Short note."
+    rich_sentences = [
+        f"Sentence {i} describes a distinct mechanism for hierarchical retrieval."
+        for i in range(40)
+    ]
+    rich_text = " ".join(rich_sentences)
+    sources = [
+        {"url": "https://example.org/short", "full_text": short_text},
+        {"url": "https://example.org/rich", "full_text": rich_text},
+    ]
+
+    excerpts = allocate_dynamic_excerpts(sources, batch_char_budget=1200)
+    assert len(excerpts) == 2
+    assert excerpts[0] == short_text
+    assert len(excerpts[1]) > 400
+    assert excerpts[1].endswith(".")
+
+
+# ---------------------------------------------------------------------------
+# Bi-temporal prior-art pyramid lifecycle tests
+# ---------------------------------------------------------------------------
+
+
+def test_bitemporal_pyramid_lifecycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fractalpus.research.bitemporal_pyramid as bp
+
+    pyramid_path = tmp_path / "prior_art_pyramid.jsonl"
+    url = "https://example.org/spec"
+
+    # 1. Initial insert
+    res1 = bp.refresh_pyramid(
+        [{"url": url, "title": "Spec v1", "text": "Initial mechanism claim alpha."}],
+        pyramid_path=pyramid_path,
+        topic="bitemporal test",
+        no_jev=True,
+    )
+    assert res1["added"] == 1
+    assert res1["unchanged"] == 0
+    assert res1["superseded"] == 0
+    records = bp.load_pyramid_records(pyramid_path)
+    assert len(records) == 1
+    assert records[0]["invalid_at"] is None
+    assert records[0]["superseded_by"] is None
+    assert records[0]["cost_provenance"] == "deterministic_hash_only"
+
+    # 2. Re-run identical content -> unchanged, no redundant ask_s1_pack call
+    calls: list[dict[str, Any]] = []
+
+    def _fail_if_called(state, questions, **kwargs):
+        calls.append({"state": state, "questions": questions})
+        raise AssertionError("ask_s1_pack must not be called for unchanged content")
+
+    monkeypatch.setenv("JEV_API_KEY", "test-key-for-stub")
+    monkeypatch.setattr(bp, "ask_s1_pack", _fail_if_called)
+
+    res2 = bp.refresh_pyramid(
+        [{"url": url, "title": "Spec v1", "text": "Initial mechanism claim alpha."}],
+        pyramid_path=pyramid_path,
+        topic="bitemporal test",
+        no_jev=False,
+    )
+    assert res2["unchanged"] == 1
+    assert res2["superseded"] == 0
+    assert len(calls) == 0
+
+    # 3. Changed content with JEV_API_KEY set -> triggers semantic drift check
+    captured_questions: list[dict[str, Any]] = []
+
+    def _drift_ask_s1_pack(state, questions, **kwargs):
+        captured_questions.extend(questions)
+        return JevS1Decision(
+            status="ok",
+            answer={"material_semantic_drift": True, "semantic_drift_score": 0.92},
+            answered_model=HOSTED_JEV_MODEL_ID,
+            estimated_cost_usd=0.0004,
+            call_id="call_drift_001",
+            tri_state="act",
+        )
+
+    monkeypatch.setattr(bp, "ask_s1_pack", _drift_ask_s1_pack)
+
+    res3 = bp.refresh_pyramid(
+        [{"url": url, "title": "Spec v2", "text": "Revised mechanism claim beta replaces alpha."}],
+        pyramid_path=pyramid_path,
+        topic="bitemporal test",
+        no_jev=False,
+        ledger_db_path=tmp_path / "ledger.sqlite3",
+    )
+    assert res3["superseded"] == 1
+    assert "call_drift_001" in res3["jev_call_ids"]
+    q_types = {q.get("type") for q in captured_questions}
+    assert "yes_no" in q_types or "score" in q_types
+    assert any(q.get("criteria") for q in captured_questions)
+
+    records_after = bp.load_pyramid_records(pyramid_path)
+    assert len(records_after) == 2
+    old_rec, new_rec = records_after[0], records_after[1]
+    assert old_rec["invalid_at"] is not None
+    assert old_rec["superseded_by"] == new_rec["claim_id"]
+    assert old_rec["jev_call_id"] == "call_drift_001"
+    assert old_rec["cost_provenance"] == "hosted_api_receipt"
+    assert new_rec["invalid_at"] is None
+    assert new_rec["superseded_by"] is None
+    assert new_rec["cost_provenance"] == "hosted_api_receipt"
+
+    # 4. Deterministic mode (no_jev=True) on changed content
+    res4 = bp.refresh_pyramid(
+        [{"url": url, "title": "Spec v3", "text": "Deterministic claim gamma replaces beta."}],
+        pyramid_path=pyramid_path,
+        topic="bitemporal test",
+        no_jev=True,
+    )
+    assert res4["superseded"] == 1
+    records_det = bp.load_pyramid_records(pyramid_path)
+    assert len(records_det) == 3
+    assert records_det[-1]["cost_provenance"] == "deterministic_hash_only"
+
+
+# ---------------------------------------------------------------------------
+# cul_research_scout.py CLI parser tests
+# ---------------------------------------------------------------------------
+
+
+def test_cul_research_scout_cli_accepts_refresh_pyramid_flags(tmp_path: Path) -> None:
+    import os
+
+    scout_script = (
+        Path(__file__).resolve().parent.parent / "scripts" / "cul_research_scout.py"
+    )
+    pyramid_path = tmp_path / "scout_pyramid.jsonl"
+    env = {**os.environ, "PYTHONPATH": str(scout_script.parent.parent)}
+
+    help_proc = subprocess.run(
+        [sys.executable, "-B", str(scout_script), "--help"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        env=env,
+    )
+    assert help_proc.returncode == 0, f"stderr: {help_proc.stderr}"
+    assert "--refresh-pyramid" in help_proc.stdout
+    assert "--pyramid-path" in help_proc.stdout
+
+    run_proc = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(scout_script),
+            "--mode",
+            "mock",
+            "--urls",
+            "https://example.com",
+            "--refresh-pyramid",
+            "--pyramid-path",
+            str(pyramid_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env,
+    )
+    assert run_proc.returncode == 0, f"stderr: {run_proc.stderr}\nstdout: {run_proc.stdout}"
+    assert pyramid_path.is_file()

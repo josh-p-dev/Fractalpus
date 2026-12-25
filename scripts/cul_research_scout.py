@@ -66,6 +66,10 @@ from fractalpus.cul.cdp_channel import (  # noqa: E402
     find_chromium_executable,
 )
 from fractalpus.cul.pool_scheduler import PoolScheduler  # noqa: E402
+from fractalpus.research.bitemporal_pyramid import (  # noqa: E402
+    DEFAULT_PYRAMID_PATH,
+    refresh_pyramid,
+)
 
 # R6 dynamic concurrency / timeout / size bounds (zero invented hard caps)
 DEFAULT_MAX_TABS: int | None = None
@@ -2849,6 +2853,17 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Bypass the cache for this run",
     )
+    parser.add_argument(
+        "--refresh-pyramid",
+        action="store_true",
+        default=False,
+        help="Refresh the bi-temporal prior-art pyramid JSONL with scout results",
+    )
+    parser.add_argument(
+        "--pyramid-path",
+        default=DEFAULT_PYRAMID_PATH,
+        help=f"Path to bi-temporal prior-art pyramid JSONL (default: {DEFAULT_PYRAMID_PATH})",
+    )
     args = parser.parse_args(argv)
 
     target_urls = load_urls(urls=args.urls, urls_file=args.urls_file)
@@ -2888,6 +2903,25 @@ def main(argv: list[str] | None = None) -> int:
             no_cache=args.no_cache,
             hyper_parallel=False,
             max_per_domain=eff_max_per_domain,
+        )
+    if args.refresh_pyramid:
+        pyramid_sources = [
+            {
+                "url": str(cap.get("final_url") or cap.get("url") or ""),
+                "title": str(cap.get("title") or ""),
+                "text": "\n".join(
+                    [
+                        *(str(h) for h in (cap.get("headings") or [])),
+                        *(str(tb) for tb in (cap.get("text_blocks") or [])),
+                    ]
+                ),
+                "status": str(cap.get("status") or (STATUS_ERROR if cap.get("error") else STATUS_OK)),
+            }
+            for cap in (payload.get("capsules") or [])
+        ]
+        payload["pyramid_refresh"] = refresh_pyramid(
+            pyramid_sources,
+            pyramid_path=args.pyramid_path,
         )
     text = json.dumps(payload, indent=2)
     if args.out:

@@ -1526,6 +1526,13 @@ def cmd_init(args: argparse.Namespace) -> int:
             and not (cfg_target.parent / schema_ref).is_file()
         ):
             cfg.pop("$schema", None)
+        pr_sec = cfg.get("peer_reviewers")
+        if isinstance(pr_sec, dict):
+            for _pr_cfg in pr_sec.values():
+                if isinstance(_pr_cfg, dict) and isinstance(_pr_cfg.get("default_model"), str):
+                    _dm = _pr_cfg["default_model"]
+                    if _dm and _find_banned_substring(_dm, cfg, allow_l0=False) is not None:
+                        _pr_cfg["default_model"] = ""
         _atomic_write_json(cfg_target, cfg)
         print(f"wrote {cfg_target}")
     else:
@@ -1554,6 +1561,16 @@ def cmd_init(args: argparse.Namespace) -> int:
                 return 1
             local_payload = _deep_merge(existing_local, local_patch)
         _atomic_write_json(local_target, local_payload)
+        gitignore_path = repo_dir / ".gitignore"
+        existing_gi = gitignore_path.read_text(encoding="utf-8") if gitignore_path.is_file() else ""
+        gi_entries = {
+            ln.strip()
+            for ln in existing_gi.splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        }
+        if not gi_entries.intersection({".ops/fractalpus.local.json", "/.ops/fractalpus.local.json", ".ops/"}):
+            prefix = "" if (not existing_gi or existing_gi.endswith("\n")) else "\n"
+            _atomic_write_text(gitignore_path, existing_gi + prefix + ".ops/fractalpus.local.json\n")
         print(f"wrote {local_target} (machine-local override; ensure *.local.json is gitignored)")
 
     models = _get_models_dict(cfg)
@@ -1561,9 +1578,8 @@ def cmd_init(args: argparse.Namespace) -> int:
     repo_slug = explicit_gh_repo or _detect_repo_slug(repo_dir)
     if not repo_slug:
         print(
-            "warning: no git remote configured; leaving MISSION.json repo empty "
-            "(pass --github-repo or set github.repo in .ops/fractalpus.json)",
-            file=sys.stderr,
+            "info: no git remote configured; leaving MISSION.json repo empty "
+            "(pass --github-repo or set github.repo in .ops/fractalpus.json)"
         )
 
     tmpl_vars = {
@@ -1618,14 +1634,23 @@ def cmd_init(args: argparse.Namespace) -> int:
         else:
             print(f"kept  {dst} (use --force to overwrite)")
 
-    # 2b. Optional .ops/pcp/project.md overlay (--auto)
-    if auto_profile is not None and profiler_mod is not None:
-        pcp_project_path = ops_dir / "pcp" / "project.md"
-        if args.force or not pcp_project_path.is_file():
-            _atomic_write_text(pcp_project_path, profiler_mod.render_project_pcp_md(auto_profile))
-            print(f"wrote {pcp_project_path}")
+    # 2b. .ops/pcp/project.md overlay (Day-1 0-WARN SLO)
+    pcp_project_path = ops_dir / "pcp" / "project.md"
+    if args.force or not pcp_project_path.is_file():
+        if auto_profile is not None and profiler_mod is not None:
+            pcp_content = profiler_mod.render_project_pcp_md(auto_profile)
         else:
-            print(f"kept  {pcp_project_path} (use --force to overwrite)")
+            pcp_content = (
+                f"# Project PCP Overlay — {project_name}\n\n"
+                "## Mission\n"
+                f"{mission_text}\n\n"
+                "## Project Context\n"
+                "- Run `fractalpus init --auto` to populate stack detection and verification commands.\n"
+            )
+        _atomic_write_text(pcp_project_path, pcp_content)
+        print(f"wrote {pcp_project_path}")
+    else:
+        print(f"kept  {pcp_project_path} (use --force to overwrite)")
 
     # 3. Optional .codex/ hooks
     if args.codex_hooks:
@@ -1645,10 +1670,9 @@ def cmd_init(args: argparse.Namespace) -> int:
             else:
                 print(f"kept  {dst} (use --force to overwrite)")
 
-    if getattr(args, "auto", False):
-        lock_path, lockfile_written = _sync_repo_lockfile(repo_dir, plugin_root)
-        if lockfile_written:
-            print(f"wrote {lock_path}")
+    lock_path, lockfile_written = _sync_repo_lockfile(repo_dir, plugin_root)
+    if lockfile_written:
+        print(f"wrote {lock_path}")
 
     _mig = _try_load_migrations_module()
     if _mig is not None and callable(getattr(_mig, "register_fleet_repo", None)):
@@ -4273,16 +4297,40 @@ def _run_doctor_checks(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
                 warnings = list(raw_res.get("warnings") or [])
                 provenance_issues = list(raw_res.get("provenance_issues") or [])
                 issues: list[str] = [str(e) for e in errors]
+                remediation_cmds: list[str] = []
                 for c in contradictions:
                     if isinstance(c, dict):
-                        issues.append(f"{c.get('path')}: {c.get('model')} ({c.get('reason')})")
+                        c_path = str(c.get("path") or "")
+                        issues.append(f"{c_path}: {c.get('model')} ({c.get('reason')})")
+                        m_tier = re.search(r"\bmodels\.([a-z0-9_]+)\b", c_path)
+                        if m_tier:
+                            cmd_hint = f"fractalpus models set --{m_tier.group(1)} <allowed_model>"
+                            if cmd_hint not in remediation_cmds:
+                                remediation_cmds.append(cmd_hint)
                     else:
-                        issues.append(str(c))
+                        c_str = str(c)
+                        issues.append(c_str)
+                        m_tier = re.search(r"\bmodels\.([a-z0-9_]+)\b", c_str)
+                        if m_tier:
+                            cmd_hint = f"fractalpus models set --{m_tier.group(1)} <allowed_model>"
+                            if cmd_hint not in remediation_cmds:
+                                remediation_cmds.append(cmd_hint)
+                for e in errors:
+                    m_tier = re.search(r"\bmodels\.([a-z0-9_]+)\b", str(e))
+                    if m_tier:
+                        cmd_hint = f"fractalpus models set --{m_tier.group(1)} <allowed_model>"
+                        if cmd_hint not in remediation_cmds:
+                            remediation_cmds.append(cmd_hint)
                 if not is_ok or issues:
+                    remed_suffix = (
+                        f" (remediate: {'; '.join(remediation_cmds)})"
+                        if remediation_cmds
+                        else ""
+                    )
                     add_check(
                         "config_contradictions",
                         "FAIL",
-                        f"{len(issues)} config contradiction(s): {'; '.join(issues[:5])}",
+                        f"{len(issues)} config contradiction(s): {'; '.join(issues[:5])}{remed_suffix}",
                     )
                 elif warnings or provenance_issues:
                     warn_items = [str(w) for w in (warnings + provenance_issues)]
@@ -4296,10 +4344,22 @@ def _run_doctor_checks(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
             else:
                 cfg_contradictions = list(raw_res or [])
                 if cfg_contradictions:
+                    remediation_cmds = []
+                    for x in cfg_contradictions:
+                        m_tier = re.search(r"\bmodels\.([a-z0-9_]+)\b", str(x))
+                        if m_tier:
+                            cmd_hint = f"fractalpus models set --{m_tier.group(1)} <allowed_model>"
+                            if cmd_hint not in remediation_cmds:
+                                remediation_cmds.append(cmd_hint)
+                    remed_suffix = (
+                        f" (remediate: {'; '.join(remediation_cmds)})"
+                        if remediation_cmds
+                        else ""
+                    )
                     add_check(
                         "config_contradictions",
                         "FAIL",
-                        f"{len(cfg_contradictions)} config contradiction(s): {'; '.join(str(x) for x in cfg_contradictions[:5])}",
+                        f"{len(cfg_contradictions)} config contradiction(s): {'; '.join(str(x) for x in cfg_contradictions[:5])}{remed_suffix}",
                     )
                 else:
                     add_check("config_contradictions", "PASS", "no tier/role/gear vs banned_models contradictions")
@@ -4379,7 +4439,8 @@ def _run_doctor_checks(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
                         hit = _find_banned_substring(cleaned, eff_cfg_for_checks, allow_l0=False)
                         if hit is not None:
                             l3_errors.append(
-                                f"models.{tier}={cleaned!r} matches banned substring {hit!r}"
+                                f"models.{tier}={cleaned!r} matches banned substring {hit!r} "
+                                f"(remediate: fractalpus models set --{tier} <allowed_model>)"
                             )
                         else:
                             l3_summary.append(f"{tier}={cleaned}")
@@ -5056,7 +5117,10 @@ def cmd_capabilities(args: argparse.Namespace) -> int:
     lp_ok = True
     if getattr(args, "verify_live", False):
         _lp_mod = _import_fractalpus_module("live_probes")
-        lp = _lp_mod.run_live_probes(repo_root=repo_dir)
+        lp = _lp_mod.run_live_probes(
+            repo_root=repo_dir,
+            include_network=bool(getattr(args, "live_network", False)),
+        )
         payload["live_probes"] = lp
         summary = (lp.get("summary") if isinstance(lp, dict) else None) or {}
         probes = (lp.get("probes") if isinstance(lp, dict) else None) or []
@@ -5114,12 +5178,20 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 ):
                     shutil.rmtree(entry, ignore_errors=True)
                     fixed_actions.append(f"removed orphaned staging dir {entry}")
-    result = _run_doctor_checks(repo_dir=repo_dir, plugins_dir=plugins_dir)
-    v3_report = _run_v3_doctor(
-        repo_dir,
-        fix=fix_mode,
-        plugins_dir=plugins_dir,
-    )
+    if fix_mode:
+        v3_report = _run_v3_doctor(
+            repo_dir,
+            fix=True,
+            plugins_dir=plugins_dir,
+        )
+        result = _run_doctor_checks(repo_dir=repo_dir, plugins_dir=plugins_dir)
+    else:
+        result = _run_doctor_checks(repo_dir=repo_dir, plugins_dir=plugins_dir)
+        v3_report = _run_v3_doctor(
+            repo_dir,
+            fix=False,
+            plugins_dir=plugins_dir,
+        )
     checks = list(result.get("checks") or [])
     existing_names = {c.get("name") for c in checks if isinstance(c, dict)}
     for v3c in v3_report.get("checks") or []:
@@ -5148,6 +5220,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     result["duration_ms"] = v3_report.get("duration_ms")
     if fix_mode:
         result["fixed_actions"] = fixed_actions
+    v3_exit_code = int(v3_report.get("exit_code", 0) or 0)
+    v3_has_error = (v3_exit_code == 2) or any(
+        isinstance(c, dict) and str(c.get("status") or "").lower() == "error"
+        for c in (v3_report.get("checks") or [])
+    )
+    if v3_has_error:
+        result["ok"] = False
     ok = bool(result["ok"])
     out_path = getattr(args, "out", None)
     if args.json:
@@ -5159,7 +5238,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 lines.append(f"[FIX ] {act}")
         lines.append(f"Result: {'OK' if ok else 'FAIL'}")
         _emit_output("\n".join(lines), out_path)
-    return 0 if ok else 1
+    return 0 if ok else (2 if v3_has_error else 1)
 
 
 def cmd_metrics(args: argparse.Namespace) -> int:
@@ -5247,14 +5326,11 @@ def _dispatch_script_main(
     if not callable(main_fn):
         print(f"error: scripts/{module_name}.py is unavailable", file=sys.stderr)
         return 1
-    if pass_argv:
-        try:
-            return _normalize_exit_code(main_fn(forwarded))
-        except SystemExit as exc:
-            return _normalize_exit_code(exc.code)
     prev_argv = sys.argv
     sys.argv = [prog_label, *forwarded]
     try:
+        if pass_argv:
+            return _normalize_exit_code(main_fn(forwarded))
         return _normalize_exit_code(main_fn())
     except SystemExit as exc:
         return _normalize_exit_code(exc.code)
@@ -5412,13 +5488,58 @@ def _dispatch_train(forwarded: list[str]) -> int:
     return _dispatch_script_main("merge_train", forwarded, prog_label="fractalpus train", pass_argv=True)
 
 
+def _invoke_module_main_with_prog(
+    module_obj: Any,
+    main_fn: Any,
+    forwarded: list[str],
+    *,
+    prog_label: str,
+) -> int:
+    """Invoke *main_fn(forwarded)* with normalized argparse ``prog`` label."""
+    prev_argv = sys.argv
+    patched: list[tuple[str, Any]] = []
+    if module_obj is not None:
+        for attr_name in ("build_parser", "_build_parser"):
+            orig_builder = getattr(module_obj, attr_name, None)
+            if not callable(orig_builder):
+                continue
+
+            def _wrapped_builder(
+                *b_args: Any,
+                _orig: Any = orig_builder,
+                _prog: str = prog_label,
+                **b_kwargs: Any,
+            ) -> Any:
+                built_parser = _orig(*b_args, **b_kwargs)
+                if hasattr(built_parser, "prog"):
+                    built_parser.prog = _prog
+                return built_parser
+
+            setattr(module_obj, attr_name, _wrapped_builder)
+            patched.append((attr_name, orig_builder))
+    sys.argv = [prog_label, *forwarded]
+    try:
+        return _normalize_exit_code(main_fn(forwarded))
+    except SystemExit as exc:
+        return _normalize_exit_code(exc.code)
+    finally:
+        sys.argv = prev_argv
+        for attr_name, orig_builder in patched:
+            setattr(module_obj, attr_name, orig_builder)
+
+
 def _dispatch_graveyard(forwarded: list[str]) -> int:
-    return _dispatch_script_main("graveyard_graph", forwarded, prog_label="fractalpus graveyard", pass_argv=True)
+    mod = _load_script_module("graveyard_graph")
+    main_fn = getattr(mod, "main", None) if mod is not None else None
+    if not callable(main_fn):
+        print("error: scripts/graveyard_graph.py is unavailable", file=sys.stderr)
+        return 1
+    return _invoke_module_main_with_prog(mod, main_fn, forwarded, prog_label="fractalpus graveyard")
 
 
 def _dispatch_smartscripts(forwarded: list[str]) -> int:
-    ss_main = _import_fractalpus_module("smartscripts.__main__").main
-    return _dispatch_module_main(ss_main, forwarded)
+    ss_mod = _import_fractalpus_module("smartscripts.__main__")
+    return _invoke_module_main_with_prog(ss_mod, ss_mod.main, forwarded, prog_label="fractalpus smartscripts")
 
 
 def _dispatch_pheromones(forwarded: list[str]) -> int:
@@ -6297,26 +6418,9 @@ def _cul_load_context(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _cul_resolve_binary(repo_root: Path) -> Path | None:
-    env_bin = os.environ.get("CUL_CLI_BIN", "").strip()
-    if env_bin:
-        cand = Path(env_bin).expanduser()
-        if cand.is_file():
-            return cand
-    rel_candidates = (
-        repo_root / "crates" / "fractalpus-cul" / "target" / "release" / "cul_cli.exe",
-        repo_root / "crates" / "fractalpus-cul" / "target" / "release" / "cul_cli",
-        repo_root / "crates" / "fractalpus-cul" / "target" / "debug" / "cul_cli.exe",
-        repo_root / "crates" / "fractalpus-cul" / "target" / "debug" / "cul_cli",
-    )
-    for cand in rel_candidates:
-        if cand.is_file():
-            return cand
-    which_bin = shutil.which("cul_cli")
-    if which_bin:
-        cand = Path(which_bin)
-        if cand.is_file():
-            return cand
-    return None
+    from fractalpus.cul.native_probe import resolve_cul_cli_binary
+
+    return resolve_cul_cli_binary(repo_root=repo_root)
 
 
 def _cul_parse_culd_addr(raw: str) -> tuple[str, int] | None:
@@ -6834,44 +6938,54 @@ def _cul_emit_error(command: str, exc: Exception, as_json: bool) -> int:
     return 1
 
 
+def _assert_kill_switch_clear(kill_switch_path: str | Path | None = None) -> None:
+    """Fail-closed CUL kill-switch check (env var + sentinel file)."""
+    from fractalpus.cul.errors import KillSwitchError
+
+    env_val = os.environ.get("FRACTALPUS_CUL_KILL_SWITCH", "").strip().lower()
+    if env_val in {"1", "true", "yes", "on", "engaged"}:
+        raise KillSwitchError("FRACTALPUS_CUL_KILL_SWITCH is engaged")
+    candidates: list[Path] = []
+    if kill_switch_path is not None:
+        candidates.append(Path(kill_switch_path))
+    candidates.append(Path(".ops/cul_kill_switch"))
+    for path in candidates:
+        if path.exists():
+            raise KillSwitchError(f"Kill-switch sentinel file present: {path}")
+
+
 def cmd_cul_visual_qa(args: argparse.Namespace) -> int:
     ctx = _cul_load_context(args)
     as_json = bool(ctx.get("as_json", False))
     trace_path = getattr(args, "trace_out", None) or ctx["outcomes_log_path"]
-    try:
-        from fractalpus.cul.errors import BlockedOriginError, CulError, KillSwitchError, TerminalUIError
-        raise RuntimeError("Legacy visual QA engine was removed in v3; use `fractalpus cul validate-trace` or `jev_vision_pyramid`.")
-    except Exception as exc:
-        return _cul_emit_error("visual-qa", exc, as_json)
-
     vision_mode = getattr(args, "vision_mode", "jev-pyramid") or "jev-pyramid"
     try:
         _assert_kill_switch_clear(ctx["kill_switch_path"])
-        with VisualQaEngine(
-            db_path=args.db if args.db else DEFAULT_ELEMENT_STORE_DB,
+        from fractalpus.cul.visual_pr_gate import run_cli_visual_qa
+
+        result = run_cli_visual_qa(
+            target=args.target,
+            out_path=getattr(args, "out", None),
+            db_path=getattr(args, "db", None),
             trace_path=trace_path,
-            kill_switch_path=ctx["kill_switch_path"],
-            cul_cli_bin=args.cul_bin,
+            cul_bin=getattr(args, "cul_bin", None),
             vision_mode=vision_mode,
-        ) as engine:
-            result = engine.inspect_target(args.target, out_path=args.out)
-    except (BlockedOriginError, KillSwitchError, TerminalUIError, CulError, Exception) as exc:
+            kill_switch_path=ctx["kill_switch_path"],
+            repo_root=ctx.get("repo_root"),
+        )
+    except Exception as exc:
         return _cul_emit_error("visual-qa", exc, as_json)
 
     if as_json:
         print(json.dumps(result, indent=2, sort_keys=True))
     else:
-        assertions = result.get("assertions") if isinstance(result.get("assertions"), list) else []
-        passed = sum(1 for a in assertions if isinstance(a, dict) and a.get("passed"))
-        total = len(assertions)
         print(
             f"visual-qa target={result.get('target', args.target)} "
             f"ok={bool(result.get('ok'))} "
-            f"elements_indexed={result.get('elements_indexed', '?')} "
-            f"element_store_p99_ms={result.get('element_store_p99_ms', '?')} "
-            f"assertions={passed}/{total} "
-            f"zero_dollar_local_resolution_rate={result.get('zero_dollar_local_resolution_rate', '?')} "
-            f"trace_path={result.get('trace_path', trace_path)}"
+            f"vision_mode={result.get('vision_mode', vision_mode)} "
+            f"defects_count={result.get('defects_count', '?')} "
+            f"screenshot_path={result.get('screenshot_path', '?')} "
+            f"out_path={result.get('out_path', getattr(args, 'out', None))}"
         )
     return 0 if bool(result.get("ok")) else 1
 
@@ -6907,32 +7021,9 @@ def cmd_cul_index(args: argparse.Namespace) -> int:
     ctx = _cul_load_context(args)
     as_json = bool(ctx.get("as_json", False))
     try:
-        from fractalpus.cul.errors import BlockedOriginError, CulError, KillSwitchError, TerminalUIError
         raise RuntimeError("Legacy element index engine was removed in v3; use `fractalpus.cul.element_store`.")
     except Exception as exc:
         return _cul_emit_error("index", exc, as_json)
-
-    try:
-        result = run_element_index(
-            args.source,
-            args.query,
-            db_path=args.db if args.db else DEFAULT_ELEMENT_STORE_DB,
-            limit=int(args.limit),
-            kill_switch_path=ctx["kill_switch_path"],
-        )
-    except (BlockedOriginError, KillSwitchError, TerminalUIError, CulError, Exception) as exc:
-        return _cul_emit_error("index", exc, as_json)
-
-    if as_json:
-        print(json.dumps(result, indent=2, sort_keys=True))
-    else:
-        hits = result.get("hits") if isinstance(result.get("hits"), list) else []
-        print(
-            f"index source={args.source} query={args.query!r} "
-            f"ok={bool(result.get('ok', True))} hits={len(hits)} "
-            f"p99_ms={result.get('p99_latency_ms', result.get('element_store_p99_ms', '?'))}"
-        )
-    return 0 if bool(result.get("ok", True)) else 1
 
 
 def cmd_cul_pool(args: argparse.Namespace) -> int:
@@ -6949,30 +7040,9 @@ def cmd_cul_pool(args: argparse.Namespace) -> int:
         return _cul_emit_error("pool", exc, as_json)
 
     try:
-        from fractalpus.cul.errors import BlockedOriginError, CulError, KillSwitchError, TerminalUIError
         raise RuntimeError("Legacy pool batch runner was removed in v3; use `fractalpus.cul_pool`.")
     except Exception as exc:
         return _cul_emit_error("pool", exc, as_json)
-
-    try:
-        result = run_cul_pool_batch(
-            workers=int(args.workers),
-            tasks=tasks,
-            db_path=args.db,
-            kill_switch_path=ctx["kill_switch_path"],
-        )
-    except (BlockedOriginError, KillSwitchError, TerminalUIError, CulError, Exception) as exc:
-        return _cul_emit_error("pool", exc, as_json)
-
-    if as_json:
-        print(json.dumps(result, indent=2, sort_keys=True))
-    else:
-        print(
-            f"pool workers={args.workers} tasks={len(tasks)} "
-            f"ok={bool(result.get('ok'))} "
-            f"completed={result.get('tasks_succeeded', '?')} failed={result.get('tasks_failed', '?')}"
-        )
-    return 0 if bool(result.get("ok")) else 1
 
 
 def cmd_cul_dispatch(args: argparse.Namespace) -> int:
@@ -7043,20 +7113,6 @@ def cmd_cul_hunt(args: argparse.Namespace) -> int:
         raise RuntimeError("Legacy visual hunt engine was removed in v3; use `fractalpus cul validate-trace`.")
     except Exception as exc:
         return _cul_emit_error("hunt", exc, as_json)
-
-    payload = receipt.to_dict()
-    if as_json:
-        print(json.dumps(payload, indent=2, sort_keys=True))
-    else:
-        print(
-            f"hunt url={receipt.url or 'fixture'} verdict={receipt.verdict} "
-            f"defects={receipt.defects_total} auto_fixed={receipt.auto_fixed_count} "
-            f"precision={receipt.precision_estimate} "
-            f"anti_cheat_ok={receipt.anti_cheat_ok} "
-            f"blocked={receipt.blocked_mutations_count} "
-            f"unblocked={receipt.unblocked_mutations_count}"
-        )
-    return 0 if receipt.verdict == "PASS" else 1
 
 
 def cmd_cul_counterfactual(args: argparse.Namespace) -> int:
@@ -7173,9 +7229,9 @@ def cmd_script(args: argparse.Namespace) -> int:
         executor = SkillExecutor()
         print(f"smartscripts ready compiler={type(compiler).__name__} executor={type(executor).__name__}")
         return 0
-    from fractalpus.smartscripts.__main__ import main as _smartscripts_main
+    from fractalpus.smartscripts import __main__ as _smartscripts_mod
 
-    return int(_smartscripts_main([subcmd, *rest]))
+    return _invoke_module_main_with_prog(_smartscripts_mod, _smartscripts_mod.main, [subcmd, *rest], prog_label="fractalpus script")
 
 
 def cmd_profile(args: argparse.Namespace) -> int:
@@ -8038,6 +8094,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_caps = sub.add_parser("capabilities", help="Report installed/repo versions, stale-checkout status, subsystems, and Windows env.")
     p_caps.add_argument("--repo", default=".", help="Repository directory to inspect (default: .).")
     p_caps.add_argument("--verify-live", dest="verify_live", action="store_true", help="Run live capability probes via fractalpus.live_probes.")
+    p_caps.add_argument("--live-network", "--include-network", dest="live_network", action="store_true", help="Include live network capability probes.")
     p_caps.add_argument("--json", action="store_true", help="Output JSON.")
     p_caps.add_argument("--out", default="", help="Optional output file path (written as UTF-8 without BOM).")
     p_caps.set_defaults(func=cmd_capabilities)
@@ -8419,7 +8476,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_vitals.set_defaults(func=cmd_vitals)
 
     # script (smartscripts)
-    p_script = sub.add_parser("script", help="Record, compile, run, list, inspect, heal, rollback, and stat SmartScripts.")
+    p_script = sub.add_parser(
+        "script",
+        help="Deprecated alias for `fractalpus smartscripts`: record, compile, run, list, inspect, heal, rollback, and stat SmartScripts.",
+        description="Deprecated alias for `fractalpus smartscripts`. Prefer `fractalpus smartscripts` for new callers.",
+    )
     script_sub = p_script.add_subparsers(dest="script_command", required=True)
     for _sc_name, _sc_help in (
         ("record", "Record a SmartScript workflow."),
@@ -8741,8 +8802,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_jev = sub.add_parser("jev", help="Jev calibration and conformal gate commands.")
     jev_sub = p_jev.add_subparsers(dest="jev_command", required=True)
     p_jev_cal = jev_sub.add_parser("calibrate", help="Run conformal gate calibration check.")
+    p_jev_cal.add_argument("--receipts", default=None, help="Optional receipts JSONL path.")
+    p_jev_cal.add_argument("--alpha", type=float, default=0.1, help="Miscoverage rate alpha (default: 0.1).")
     p_jev_cal.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_jev_cal.set_defaults(func=cmd_jev_calibrate)
+    p_jev_probe = jev_sub.add_parser("probe", help="Run a live Jev text or vision probe with receipt logging.")
+    p_jev_probe.add_argument("--mode", choices=("text", "vision"), default="text", help="Probe mode (text or vision).")
+    p_jev_probe.add_argument("--prompt", default=None, help="Optional prompt text.")
+    p_jev_probe.add_argument("--image", default=None, help="Optional image path for vision probe.")
+    p_jev_probe.add_argument("--model", default=None, help="Optional model identifier.")
+    p_jev_probe.add_argument("--receipts", default=None, help="Optional receipts JSONL path.")
+    p_jev_probe.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_jev_probe.set_defaults(func=cmd_jev_probe)
     p_jev_rec = jev_sub.add_parser("receipts", add_help=False, help="Forward commands to scripts/jev_receipts.py.")
     p_jev_rec.add_argument("receipts_args", nargs=argparse.REMAINDER)
     p_jev_rec.set_defaults(func=cmd_jev_receipts)
@@ -8834,6 +8905,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_v3_doctor.set_defaults(func=cmd_v3_doctor)
 
     p_v3_probes = sub.add_parser("live-probes", help="Run live capability probes via fractalpus.live_probes.")
+    p_v3_probes.add_argument("--live-network", "--include-network", dest="live_network", action="store_true", help="Include live network capability probes.")
     p_v3_probes.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_v3_probes.set_defaults(func=cmd_live_probes)
 
@@ -8863,12 +8935,44 @@ def cmd_cul_validate_trace(args: argparse.Namespace) -> int:
 
 
 def cmd_jev_calibrate(args: argparse.Namespace) -> int:
-    from fractalpus.conformal_gate import ConformalDecision, ConformalGate
+    from fractalpus.jev_adapter import run_cli_jev_calibrate
 
-    gate = ConformalGate()
-    payload = {"ok": True, "gate": type(gate).__name__, "decision_type": ConformalDecision.__name__}
-    print(json.dumps(payload, indent=2) if getattr(args, "json", False) else f"jev calibrate ready gate={payload['gate']}")
-    return 0
+    payload = run_cli_jev_calibrate(
+        repo_root=Path.cwd(),
+        receipts_path=getattr(args, "receipts", None),
+        alpha=float(getattr(args, "alpha", 0.1)),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(payload, indent=2, default=str))
+    else:
+        print(
+            f"jev calibrate ok={payload.get('ok')} "
+            f"count={payload.get('count', '?')} "
+            f"threshold={payload.get('threshold', '?')}"
+        )
+    return 0 if payload.get("ok") else 1
+
+
+def cmd_jev_probe(args: argparse.Namespace) -> int:
+    from fractalpus.jev_adapter import run_cli_jev_probe
+
+    payload = run_cli_jev_probe(
+        repo_root=Path.cwd(),
+        mode=str(getattr(args, "mode", "text") or "text"),
+        prompt=getattr(args, "prompt", None),
+        image=getattr(args, "image", None),
+        model=getattr(args, "model", None),
+        receipts_path=getattr(args, "receipts", None),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(payload, indent=2, default=str))
+    else:
+        print(
+            f"jev probe ok={payload.get('ok')} "
+            f"mode={payload.get('mode', getattr(args, 'mode', 'text'))} "
+            f"model={payload.get('model', getattr(args, 'model', ''))}"
+        )
+    return 0 if payload.get("ok") else 1
 
 
 def cmd_eval(args: argparse.Namespace) -> int:
@@ -8901,16 +9005,23 @@ def cmd_specialization(args: argparse.Namespace) -> int:
 
 
 def cmd_rsi(args: argparse.Namespace) -> int:
-    from fractalpus.rsi.cli import main as rsi_main
-
-    return int(rsi_main(list(getattr(args, "rsi_args", []) or [])))
+    rsi_mod = _import_fractalpus_module("rsi.cli")
+    return _invoke_module_main_with_prog(
+        rsi_mod,
+        rsi_mod.main,
+        list(getattr(args, "rsi_args", []) or []),
+        prog_label="fractalpus rsi",
+    )
 
 
 def cmd_v3_status(args: argparse.Namespace) -> int:
-    from fractalpus.status_reader import read_status
-
-    payload = read_status(Path.cwd())
-    print(json.dumps(payload, indent=2, default=str) if getattr(args, "json", False) else str(payload.get("summary", payload)))
+    sr_mod = _import_fractalpus_module("status_reader")
+    payload = sr_mod.read_status(Path.cwd())
+    if getattr(args, "json", False):
+        print(json.dumps(payload, indent=2, default=str))
+    else:
+        fmt = getattr(sr_mod, "format_v3_status_human", None) or sr_mod.format_dad
+        print(fmt(payload))
     return 0
 
 
@@ -8919,13 +9030,30 @@ def cmd_v3_doctor(args: argparse.Namespace) -> int:
 
     payload = run_doctor(Path.cwd(), fix=bool(getattr(args, "fix", False)))
     print(json.dumps(payload, indent=2, default=str) if getattr(args, "json", False) else f"doctor ok={payload.get('ok', True)}")
+    if isinstance(payload, dict) and "exit_code" in payload:
+        return int(payload["exit_code"])
     return 0 if payload.get("ok", True) else 1
 
 
 def cmd_live_probes(args: argparse.Namespace) -> int:
+    import inspect
+
     from fractalpus.live_probes import run_live_probes
 
-    payload = run_live_probes()
+    kwargs: dict[str, Any] = {
+        "include_network": bool(getattr(args, "live_network", False)),
+    }
+    try:
+        params = inspect.signature(run_live_probes).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "command_name" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    ):
+        kwargs["command_name"] = "fractalpus live-probes"
+    payload = run_live_probes(**kwargs)
+    if isinstance(payload, dict):
+        payload["command"] = "fractalpus live-probes"
     print(json.dumps(payload, indent=2, default=str) if getattr(args, "json", False) else f"live-probes ok={payload.get('ok', True)}")
     return 0 if payload.get("ok", True) else 1
 
@@ -9442,6 +9570,7 @@ def main(argv: list[str] | None = None) -> int:
         p_fast = argparse.ArgumentParser(prog="fractalpus capabilities", add_help=False)
         p_fast.add_argument("--repo", default=".")
         p_fast.add_argument("--verify-live", dest="verify_live", action="store_true")
+        p_fast.add_argument("--live-network", "--include-network", dest="live_network", action="store_true")
         p_fast.add_argument("--json", action="store_true")
         p_fast.add_argument("--out", default="")
         return int(cmd_capabilities(p_fast.parse_args(raw_argv[1:])))

@@ -23,7 +23,6 @@ from fractalpus.cul import (
     JevVisualPyramid,
     VisionSearchBudget,
     VisualMatch,
-    VisualPyramidResult,
     make_jev_vision_handler,
 )
 from fractalpus.cul.errors import BudgetExhaustedError, KillSwitchError
@@ -1193,12 +1192,12 @@ def test_dhash_determinism_validation_and_short_circuit() -> None:
         with pytest.raises(ValueError):
             dhash_hamming_distance(h1, bad)
 
-    # Exact SHA-256 short-circuit skips dHash
+    # Exact SHA-256 short-circuit still computes deterministic dHash metadata
     skip_exact, reason_exact, meta_exact = should_short_circuit_frames(frame_a, frame_a, force_stdlib=True)
     assert skip_exact is True
     assert reason_exact == "exact_sha256_match"
-    assert meta_exact["prev_dhash"] is None
-    assert meta_exact["curr_dhash"] is None
+    assert meta_exact["prev_dhash"] == h1
+    assert meta_exact["curr_dhash"] == h1
     assert meta_exact["dhash_hamming"] == 0
 
     # Near-match AA/noise short-circuit via dHash

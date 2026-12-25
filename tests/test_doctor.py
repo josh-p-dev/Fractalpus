@@ -370,6 +370,21 @@ def test_parity_ops_lock_json_malformed_and_fix(tmp_path: Path) -> None:
     assert saved["installed_version"] == "3.4.0"
 
 
+def test_parity_ops_lock_json_ignores_third_party_consumer_pyproject(tmp_path: Path) -> None:
+    """Third-party Python repos have their own pyproject.toml version (e.g. 0.1.0);
+    parity.ops_lock_json must NOT falsely flag Fractalpus installed_version as drift."""
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "consumer-app"\nversion = "0.1.0"\n', encoding="utf-8")
+    ops = tmp_path / ".ops"
+    ops.mkdir()
+    (ops / "fractalpus.lock.json").write_text(
+        json.dumps({"schema_version": "1.0", "installed_version": "3.1.0"}),
+        encoding="utf-8",
+    )
+    chk = doctor.run_doctor(tmp_path, check="parity.ops_lock_json")["checks"][0]
+    assert chk["status"] == "ok"
+    assert chk["evidence"]["expected_version"] is None
+
+
 def test_verify_live_and_cli_outputs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -447,3 +462,254 @@ def test_plugin_legacy_conflicts_detects_corrupt_and_non_dict_manifests(tmp_path
     assert chk_list["status"] == "warn"
     assert str(bad_manifest) in chk_list["symptom"]
     assert any("list" in item["error"] for item in chk_list["evidence"]["corrupt_plugins"])
+
+
+def test_config_banned_models_layering_scoping_and_remediation(tmp_path: Path) -> None:
+    ops = tmp_path / ".ops"
+    ops.mkdir()
+    cfg_path = ops / "fractalpus.json"
+    local_path = ops / "fractalpus.local.json"
+
+    # L0 allows child_only substrings like neon-xhigh and carbon
+    cfg_path.write_text(
+        json.dumps({"models": {"l0": "gemini-4-neon-xhigh", "worker": "gemini-helium-high"}}),
+        encoding="utf-8",
+    )
+    chk = doctor.run_doctor(tmp_path, check="config.banned_models")["checks"][0]
+    assert chk["status"] == "ok"
+
+    # Non-L0 tier with child_only substring is flagged with dynamic CLI remediation
+    cfg_path.write_text(
+        json.dumps({"models": {"l0": "gemini-4-neon-xhigh", "worker": "gemini-4-neon-xhigh"}}),
+        encoding="utf-8",
+    )
+    chk = doctor.run_doctor(tmp_path, check="config.banned_models")["checks"][0]
+    assert chk["status"] == "error"
+    assert "fractalpus models set --worker gemini-helium-high" in chk["remediation"]
+    assert "--l0" not in chk["remediation"]
+
+    # mode: "replace" clears inherited child_only/universal bans
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "banned_models": {
+                    "mode": "replace",
+                    "universal_substrings": ["claude"],
+                    "child_only_substrings": [],
+                },
+                "models": {"worker": "gemini-4-neon-xhigh", "l2": "gemini-4-carbon-high"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert doctor.run_doctor(tmp_path, check="config.banned_models")["checks"][0]["status"] == "ok"
+
+    # unban_substrings removes from both universal and child_only
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "banned_models": {"unban_substrings": ["hydrogen", "carbon"]},
+                "models": {"l0": "gemini-hydrogen-test", "worker": "gemini-4-carbon-high"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert doctor.run_doctor(tmp_path, check="config.banned_models")["checks"][0]["status"] == "ok"
+
+    # child_only_unban_substrings removes from child_only without unbanning universal
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "banned_models": {"child_only_unban_substrings": ["neon-xhigh"]},
+                "models": {"worker": "gemini-4-neon-xhigh"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert doctor.run_doctor(tmp_path, check="config.banned_models")["checks"][0]["status"] == "ok"
+
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "banned_models": {"child_only_unban_substrings": ["flash_lite"]},
+                "models": {"worker": "gemini-flash_lite"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    chk = doctor.run_doctor(tmp_path, check="config.banned_models")["checks"][0]
+    assert chk["status"] == "error"
+    assert "fractalpus models set --worker gemini-helium-high" in chk["remediation"]
+
+    # allow_overrides as list exempts exact lowercase match
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "banned_models": {"allow_overrides": ["Claude-Sonnet-Special"]},
+                "models": {"worker": "claude-sonnet-special"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert doctor.run_doctor(tmp_path, check="config.banned_models")["checks"][0]["status"] == "ok"
+
+    # allow_overrides as dict checks both "*" and tier.lower()
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "banned_models": {
+                    "allow_overrides": {
+                        "*": ["claude-global-ok"],
+                        "worker": ["claude-worker-ok"],
+                    }
+                },
+                "models": {
+                    "l0": "claude-global-ok",
+                    "worker": "claude-worker-ok",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert doctor.run_doctor(tmp_path, check="config.banned_models")["checks"][0]["status"] == "ok"
+
+    # Dict tier override does not exempt a different tier
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "banned_models": {"allow_overrides": {"worker": ["claude-worker-ok"]}},
+                "models": {"l2": "claude-worker-ok"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    chk = doctor.run_doctor(tmp_path, check="config.banned_models")["checks"][0]
+    assert chk["status"] == "error"
+    assert "fractalpus models set --l2 gemini-4-neon-high" in chk["remediation"]
+
+    # Non-model config keys are ignored for string checks, while banned_models: null is still flagged
+    local_path.write_text(
+        json.dumps(
+            {
+                "banned_models": None,
+                "models": {
+                    "l0": "claude-bad",
+                    "peer_sniper_effort": "claude-ignore-me",
+                    "peer_sniper_enabled": False,
+                    "aliases": {"x": "claude"},
+                    "role_overrides": {"r": "claude"},
+                    "allowed_child_models": ["custom-safe-child"],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg_path.write_text(json.dumps({"models": {"worker": "hydrogen-bad"}}), encoding="utf-8")
+    chk = doctor.run_doctor(tmp_path, check="config.banned_models")["checks"][0]
+    assert chk["status"] == "error"
+    fields = {(v["file"], v["field"]) for v in chk["evidence"]["violations"]}
+    assert (".ops/fractalpus.local.json", "banned_models") in fields
+    assert (".ops/fractalpus.local.json", "models.l0") in fields
+    assert (".ops/fractalpus.json", "models.worker") in fields
+    assert (".ops/fractalpus.local.json", "models.peer_sniper_effort") not in fields
+    assert "fractalpus models set --worker custom-safe-child" in chk["remediation"]
+    assert "fractalpus models set --l0 gemini-4-neon-high" in chk["remediation"]
+
+    # Null tier override emits dynamic remediation for that tier
+    local_path.unlink()
+    cfg_path.write_text(json.dumps({"models": {"peer_sniper": None}}), encoding="utf-8")
+    chk = doctor.run_doctor(tmp_path, check="config.banned_models")["checks"][0]
+    assert chk["status"] == "error"
+    assert "fractalpus models set --peer-sniper gpt-6.3-astra" in chk["remediation"]
+
+
+def test_config_local_gitignored_patterns_negation_and_git_fallback(tmp_path: Path) -> None:
+    ops = tmp_path / ".ops"
+    ops.mkdir()
+    (ops / "fractalpus.local.json").write_text("{}", encoding="utf-8")
+    gi = tmp_path / ".gitignore"
+
+    for pat in (
+        ".ops/",
+        "/.ops/",
+        ".ops",
+        "/.ops",
+        ".ops/*",
+        "/.ops/*",
+        ".ops/**",
+        "/.ops/**",
+        ".ops/fractalpus.local.json",
+        "/.ops/fractalpus.local.json",
+        "fractalpus.local.json",
+        "*.local.json",
+        "**/*.local.json",
+    ):
+        gi.write_text(f"# comment\n{pat}\n", encoding="utf-8")
+        chk = doctor.run_doctor(tmp_path, check="config.local_gitignored")["checks"][0]
+        assert chk["status"] == "ok", f"expected pattern {pat!r} to cover local config"
+
+    # Negated rule must not count as covering
+    gi.write_text("!.ops/fractalpus.local.json\n", encoding="utf-8")
+    with mock.patch("subprocess.run", side_effect=FileNotFoundError("no git")):
+        chk = doctor.run_doctor(tmp_path, check="config.local_gitignored")["checks"][0]
+        assert chk["status"] == "warn"
+
+    # git check-ignore fallback accepts when returncode == 0
+    gi.write_text("", encoding="utf-8")
+    fake_ok = types.SimpleNamespace(returncode=0)
+    with mock.patch("subprocess.run", return_value=fake_ok) as m_run:
+        chk = doctor.run_doctor(tmp_path, check="config.local_gitignored")["checks"][0]
+        assert chk["status"] == "ok"
+        assert m_run.call_args[0][0] == ["git", "-C", str(tmp_path), "check-ignore", "-q", ".ops/fractalpus.local.json"]
+        assert m_run.call_args[1]["timeout"] == 3
+        assert m_run.call_args[1]["check"] is False
+
+    # Graceful fallback on timeout
+    import subprocess
+
+    with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired("git", 3)):
+        chk = doctor.run_doctor(tmp_path, check="config.local_gitignored")["checks"][0]
+        assert chk["status"] == "warn"
+
+
+def test_smartscripts_integrity_accepts_crlf_lf_sha256_and_rejects_edits(tmp_path: Path) -> None:
+    ss = tmp_path / ".ops" / "smartscripts" / "crlf_demo"
+    ss.mkdir(parents=True)
+    script = ss / "v1_script.py"
+    lf_bytes = b"def run():\n    return 42\n"
+    crlf_bytes = lf_bytes.replace(b"\n", b"\r\n")
+    lf_sha = hashlib.sha256(lf_bytes).hexdigest()
+
+    script.write_bytes(crlf_bytes)
+    (ss / "v1.manifest.json").write_text(json.dumps({"sha256": lf_sha}), encoding="utf-8")
+    assert doctor.run_doctor(tmp_path, check="smartscripts.integrity")["checks"][0]["status"] == "ok"
+
+    # Real content edit still fails with sha256_mismatch
+    script.write_bytes(crlf_bytes + b"# tampered\r\n")
+    chk = doctor.run_doctor(tmp_path, check="smartscripts.integrity")["checks"][0]
+    assert chk["status"] == "error"
+    assert "crlf_demo:sha256_mismatch" in chk["evidence"]["drifted"]
+
+
+def test_ops_state_files_fix_scaffolds_both_cleanly(tmp_path: Path) -> None:
+    repo = tmp_path / "fresh"
+    repo.mkdir()
+    chk = doctor.run_doctor(repo, check="ops.state_files", fix=True)["checks"][0]
+    assert chk["status"] == "fixed"
+    assert chk["fixed"] is True
+    assert set(chk["evidence"]["created"]) == {".ops/MISSION.json", ".ops/CURRENT.md"}
+
+    mission = json.loads((repo / ".ops" / "MISSION.json").read_text(encoding="utf-8"))
+    assert mission["schema_version"] == "1.0"
+    assert mission["status"] == "active"
+    assert isinstance(mission["mission"], str) and mission["mission"].strip()
+    assert isinstance(mission["updated_at"], str) and mission["updated_at"].endswith("Z")
+
+    current_md = (repo / ".ops" / "CURRENT.md").read_text(encoding="utf-8")
+    assert current_md.startswith("# Current Mission State")
+
+    # Second run is clean ok and does not overwrite existing files
+    (repo / ".ops" / "CURRENT.md").write_text("# Custom\n", encoding="utf-8")
+    chk2 = doctor.run_doctor(repo, check="ops.state_files", fix=True)["checks"][0]
+    assert chk2["status"] == "ok"
+    assert (repo / ".ops" / "CURRENT.md").read_text(encoding="utf-8") == "# Custom\n"

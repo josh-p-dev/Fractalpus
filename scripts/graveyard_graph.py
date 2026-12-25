@@ -3731,14 +3731,14 @@ def recall_main(argv: list[str] | None = None) -> int:
 # ---------------------------------------------------------------------------
 
 def normalize_keywords(raw_keywords: Iterable[str] | None) -> list[str]:
-    """Normalize comma-separated or repeated keywords into a sorted unique list."""
+    """Normalize comma- or whitespace-separated or repeated keywords into a sorted unique list."""
     if not raw_keywords:
         return []
     seen: set[str] = set()
     for item in raw_keywords:
         if not item:
             continue
-        for part in str(item).split(","):
+        for part in re.split(r"[,\s]+", str(item)):
             token = part.strip().lower()
             if token:
                 seen.add(token)
@@ -4080,7 +4080,12 @@ def build_consult_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Consult local .ops/graveyard.jsonl scars and optional GitHub issues/PRs for prior art."
     )
-    parser.add_argument("--keywords", action="append", default=[])
+    parser.add_argument(
+        "--keywords",
+        action="append",
+        default=[],
+        help="Search keywords (comma-separated and/or whitespace-separated; may be repeated).",
+    )
     parser.add_argument("--repo-root", default=".")
     parser.add_argument("--graveyard-path", default=None)
     parser.add_argument("--include-gh", action="store_true")
@@ -4274,8 +4279,11 @@ def _add_common_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--json", action="store_true", help="Emit JSON output.")
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Blackboard and bi-temporal graveyard graph v2.0 utilities.")
+def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=prog,
+        description="Blackboard and bi-temporal graveyard graph v2.0 utilities.",
+    )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     p_read = subparsers.add_parser("read", help="Read blackboard entries.")
@@ -4296,21 +4304,88 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_rec = subparsers.add_parser("record", help="Record a v2.0 graveyard scar.")
     _add_common_flags(p_rec)
-    p_rec.add_argument("--source", default="manual")
-    p_rec.add_argument("--fingerprint", default="")
-    p_rec.add_argument("--symptom", required=True)
-    p_rec.add_argument("--advice", default="")
-    p_rec.add_argument("--glob", action="append", default=[])
-    p_rec.add_argument("--tool", action="append", default=[])
-    p_rec.add_argument("--cmd-regex", default="")
-    p_rec.add_argument("--symbol", action="append", default=[])
-    p_rec.add_argument("--severity", default="P1")
-    p_rec.add_argument("--trust-tier", default="receipt_verified")
-    p_rec.add_argument("--receipt", default="")
-    p_rec.add_argument("--falsifying-receipt-sha256", default="")
-    p_rec.add_argument("--ttl-days", type=float, default=None)
-    p_rec.add_argument("--mast-code", default="")
-    p_rec.add_argument("--graveyard-path", default=None)
+    p_rec.add_argument(
+        "--source",
+        default="manual",
+        choices=sorted(VALID_GRAVEYARD_SOURCES),
+        help="Origin of the graveyard scar (default: manual).",
+    )
+    p_rec.add_argument(
+        "--fingerprint",
+        default="",
+        help="Optional deterministic sha256 fingerprint override for deduplication.",
+    )
+    p_rec.add_argument(
+        "--symptom",
+        required=True,
+        help="Required failure symptom pattern or short summary describing what broke.",
+    )
+    p_rec.add_argument(
+        "--advice",
+        default="",
+        help="Concise antibody advice (what to do instead; truncated to 200 chars).",
+    )
+    p_rec.add_argument(
+        "--glob",
+        action="append",
+        default=[],
+        help="Relative file glob pattern this scar applies to (may be repeated).",
+    )
+    p_rec.add_argument(
+        "--tool",
+        action="append",
+        default=[],
+        help="Tool name for trigger matching (may be repeated).",
+    )
+    p_rec.add_argument(
+        "--cmd-regex",
+        default="",
+        help="Optional regex matched against commands for trigger matching.",
+    )
+    p_rec.add_argument(
+        "--symbol",
+        action="append",
+        default=[],
+        help="Symbol or tag associated with this scar (may be repeated).",
+    )
+    p_rec.add_argument(
+        "--severity",
+        default="P1",
+        choices=("P0", "P1", "P2"),
+        help="Scar severity level (default: P1).",
+    )
+    p_rec.add_argument(
+        "--trust-tier",
+        default="receipt_verified",
+        choices=sorted(VALID_GRAVEYARD_TRUST_TIERS),
+        help="Provenance trust tier (default: receipt_verified).",
+    )
+    p_rec.add_argument(
+        "--receipt",
+        default="",
+        help="Falsifying receipt / command evidence recorded as falsifying_receipt.",
+    )
+    p_rec.add_argument(
+        "--falsifying-receipt-sha256",
+        default="",
+        help="64-hex SHA-256 digest of the falsifying receipt (optional 'sha256:' prefix).",
+    )
+    p_rec.add_argument(
+        "--ttl-days",
+        type=float,
+        default=None,
+        help="Optional time-to-live in days before the scar expires.",
+    )
+    p_rec.add_argument(
+        "--mast-code",
+        default="",
+        help="Optional MAST taxonomy code linked to this failure.",
+    )
+    p_rec.add_argument(
+        "--graveyard-path",
+        default=None,
+        help="Override path to the graveyard JSONL file.",
+    )
     p_rec.set_defaults(func=_cmd_record)
 
     p_prom = subparsers.add_parser("promote", help="Promote friction candidates and deopt bailouts.")
@@ -4334,7 +4409,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_con = subparsers.add_parser("consult", help="Consult prior art in graveyard and optional GitHub.")
     _add_common_flags(p_con)
-    p_con.add_argument("--keywords", action="append", default=[])
+    p_con.add_argument(
+        "--keywords",
+        action="append",
+        default=[],
+        help="Search keywords (comma-separated and/or whitespace-separated; may be repeated).",
+    )
     p_con.add_argument("--include-gh", action="store_true")
     p_con.add_argument("--limit", type=int, default=DEFAULT_GH_LIMIT)
     p_con.add_argument("--max-matches", type=int, default=DEFAULT_MAX_MATCHES)

@@ -15,6 +15,7 @@ import stat
 import tempfile
 import time
 import uuid
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -125,6 +126,55 @@ def _read_json_safe(path: Path) -> dict[str, Any]:
     return dict(result)
 
 
+_PY_SCAN_SKIP_DIRS: frozenset[str] = frozenset({
+    ".git",
+    ".ops",
+    ".venv",
+    "venv",
+    "node_modules",
+    "__pycache__",
+    "target",
+    "dist",
+    "build",
+    ".tox",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+})
+
+
+def _has_python_source(
+    repo_root: Path,
+    *,
+    max_depth: int = 3,
+    max_entries: int = 200,
+) -> bool:
+    """Return True if any ``.py`` file exists within bounded depth/entry limits."""
+    queue: deque[tuple[Path, int]] = deque([(repo_root, 0)])
+    visited = 0
+    while queue and visited < max_entries:
+        current, depth = queue.popleft()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    visited += 1
+                    if visited > max_entries:
+                        return False
+                    name = entry.name
+                    try:
+                        if entry.is_file(follow_symlinks=False):
+                            if name.endswith(".py"):
+                                return True
+                        elif depth < max_depth and name not in _PY_SCAN_SKIP_DIRS:
+                            if entry.is_dir(follow_symlinks=False):
+                                queue.append((Path(entry.path), depth + 1))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return False
+
+
 def _detect_repo_signals(repo_root: Path) -> dict[str, Any]:
     workflows_dir = repo_root / ".github" / "workflows"
     workflow_files: list[str] = []
@@ -139,7 +189,7 @@ def _detect_repo_signals(repo_root: Path) -> dict[str, Any]:
     is_python = any(
         (repo_root / name).is_file()
         for name in ("pyproject.toml", "setup.py", "setup.cfg", "requirements.txt")
-    )
+    ) or _has_python_source(repo_root)
     is_rust = (repo_root / "Cargo.toml").is_file()
     is_node = any(
         (repo_root / name).is_file()

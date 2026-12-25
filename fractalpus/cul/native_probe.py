@@ -175,6 +175,10 @@ def mint_and_verify_wave_tablets(
     }
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 def resolve_cul_cli_binary(
     cul_bin_path: str | Path | None = None,
     *,
@@ -189,9 +193,11 @@ def resolve_cul_cli_binary(
     4. ``%LOCALAPPDATA%\\fractalpus\\bin\\{cul_cli.exe,cul_cli}``
     5. ``shutil.which("cul_cli")``
     """
-    if cul_bin_path is not None and str(cul_bin_path).strip():
-        candidate = Path(cul_bin_path).expanduser()
-        return candidate if candidate.is_file() else None
+    if cul_bin_path is not None:
+        explicit = str(cul_bin_path).strip()
+        if explicit:
+            candidate = Path(explicit).expanduser()
+            return candidate if candidate.is_file() else None
 
     for env_key in ("FRACTALPUS_CUL_BIN", "CUL_CLI_BIN"):
         env_val = os.environ.get(env_key, "").strip()
@@ -200,27 +206,35 @@ def resolve_cul_cli_binary(
             if candidate.is_file():
                 return candidate
 
-    root = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[2]
-    exe_names = ("cul_cli.exe", "cul_cli") if os.name == "nt" else ("cul_cli", "cul_cli.exe")
-    for profile in ("release", "debug"):
-        for exe_name in exe_names:
-            candidate = root / "crates" / "fractalpus-cul" / "target" / profile / exe_name
-            if candidate.is_file():
-                return candidate
+    exe_names = ("cul_cli.exe", "cul_cli") if _is_windows() else ("cul_cli", "cul_cli.exe")
+    if repo_root is not None:
+        root: Path | None = Path(repo_root).expanduser()
+    else:
+        resolved_file = Path(__file__).resolve()
+        root = resolved_file.parents[2] if len(resolved_file.parents) > 2 else None
+
+    if root is not None:
+        for profile in ("release", "debug"):
+            for exe_name in exe_names:
+                candidate = root / "crates" / "fractalpus-cul" / "target" / profile / exe_name
+                if candidate.is_file():
+                    return candidate
 
     local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
     if local_app_data:
-        local_bin_dir = Path(local_app_data) / "fractalpus" / "bin"
+        local_bin_dir = Path(local_app_data).expanduser() / "fractalpus" / "bin"
         for exe_name in exe_names:
             candidate = local_bin_dir / exe_name
             if candidate.is_file():
                 return candidate
 
-    which_path = shutil.which("cul_cli")
-    if which_path:
-        candidate = Path(which_path)
-        if candidate.is_file():
-            return candidate
+    which_names = ("cul_cli", "cul_cli.exe") if _is_windows() else ("cul_cli",)
+    for name in which_names:
+        which_path = shutil.which(name)
+        if which_path:
+            candidate = Path(which_path)
+            if candidate.is_file():
+                return candidate
     return None
 
 

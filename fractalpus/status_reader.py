@@ -687,16 +687,18 @@ def _format_cost_label(cost: dict[str, Any]) -> str:
 def format_dad(view: dict[str, Any]) -> str:
     """Format compact Dad-mode status (<= 15 lines, zero UUIDs/braces/jargon)."""
     lines: list[str] = []
-    mission = view.get("mission") or {}
-    progress = view.get("progress") or {}
-    cost = view.get("cost") or {}
-    blockers = view.get("blockers") or []
-    lanes = view.get("lanes") or []
+    mission = view.get("mission") if isinstance(view.get("mission"), dict) else {}
+    progress = view.get("progress") if isinstance(view.get("progress"), dict) else {}
+    cost = view.get("cost") if isinstance(view.get("cost"), dict) else {}
+    raw_blockers = view.get("blockers")
+    blockers = [b for b in raw_blockers if isinstance(b, dict)] if isinstance(raw_blockers, list) else []
+    raw_lanes = view.get("lanes")
+    lanes = [ln for ln in raw_lanes if isinstance(ln, dict)] if isinstance(raw_lanes, list) else []
 
     title = _clean_text(mission.get("title") or "Fractalpus")
     m_state = _clean_text(mission.get("state") or "unknown").upper()
     if m_state == "MISSING":
-        lines.append(f"[STUCK] Mission: missing | Fix: fractalpus init")
+        lines.append("[STUCK] Mission: missing | Fix: fractalpus init")
     else:
         lines.append(f"[OK] Mission: {title} ({m_state})")
 
@@ -812,6 +814,165 @@ def format_summary(view: dict[str, Any]) -> str:
     # Truncate cleanly on UTF-8 byte boundary
     truncated = raw[: MAX_SUMMARY_BYTES - 3].decode("utf-8", errors="ignore").rstrip()
     return truncated + "..."
+
+
+def _flatten_clean_value(value: Any, *, depth: int = 0) -> str:
+    """Render arbitrary JSON-like values cleanly without raw Python dict/list repr."""
+    if value is None:
+        return "none"
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if isinstance(value, (int, float)):
+        return _clean_text(value)
+    if isinstance(value, dict):
+        if not value:
+            return "empty"
+        if depth >= 2:
+            keys = [_clean_text(k) for k in list(value.keys())[:5] if _clean_text(k)]
+            return ", ".join(keys) if keys else "empty"
+        parts: list[str] = []
+        for k, v in list(value.items())[:6]:
+            ck = _clean_text(k)
+            if not ck:
+                continue
+            cv = _flatten_clean_value(v, depth=depth + 1)
+            parts.append(f"{ck}={cv}" if cv else ck)
+        return ", ".join(parts) if parts else "empty"
+    if isinstance(value, (list, tuple, set)):
+        if not value:
+            return "empty"
+        parts = [_flatten_clean_value(item, depth=depth + 1) for item in list(value)[:5]]
+        parts = [p for p in parts if p]
+        return ", ".join(parts) if parts else "empty"
+    return _clean_text(value)
+
+
+def _is_status_view_like(obj: dict[str, Any]) -> bool:
+    """Return True if ``obj`` looks like a ``status_view.v1`` mapping."""
+    if obj.get("schema_version") == SCHEMA_VERSION:
+        return True
+    if isinstance(obj.get("mission"), dict) or isinstance(obj.get("progress"), dict):
+        return True
+    if isinstance(obj.get("lanes"), list) or isinstance(obj.get("blockers"), list):
+        return True
+    return False
+
+
+def format_v3_status_human(payload: dict[str, Any]) -> str:
+    """Format a v3 status payload (raw view or wrapper) as clean Dad-Mode text.
+
+    Accepts:
+    - Raw ``status_view.v1`` dicts (``schema_version == "status_view.v1"`` or
+      containing ``mission`` / ``progress``).
+    - Wrapper dicts containing ``"status_reader"`` (a nested ``status_view.v1``).
+    - Wrapper dicts containing ``"summary"`` (a nested ``status_view.v1`` dict,
+      a summary string, or a dict of counts/fields).
+    - Unexpected dict shapes, rendered cleanly without raw Python ``{...}`` repr.
+    """
+    if not isinstance(payload, dict):
+        cleaned = _clean_text(payload)
+        return f"[OK] {cleaned}" if cleaned else "[OK] Status: no data available"
+
+    if not payload:
+        return "[OK] Status: no data available"
+
+    # 1. Wrapper containing a nested status_reader dict
+    sr_nested = payload.get("status_reader")
+    if isinstance(sr_nested, dict) and sr_nested:
+        return format_v3_status_human(sr_nested)
+
+    # 2. Raw status_view.v1 (or mission/progress-bearing dict)
+    if _is_status_view_like(payload):
+        view: dict[str, Any] = dict(payload)
+        if not isinstance(view.get("mission"), dict):
+            raw_title = view.get("mission")
+            if isinstance(raw_title, str) and raw_title.strip():
+                view["mission"] = {
+                    "title": raw_title,
+                    "state": str(payload.get("state") or payload.get("status") or "active"),
+                }
+        return format_dad(view)
+
+    # 3. Wrapper containing "summary"
+    if "summary" in payload:
+        summary = payload.get("summary")
+        if isinstance(summary, dict):
+            if _is_status_view_like(summary):
+                return format_dad(summary)
+            progress_keys = ("total", "done", "working", "stuck")
+            if any(k in summary for k in progress_keys):
+                title = (
+                    payload.get("title")
+                    or payload.get("name")
+                    or summary.get("title")
+                    or "Fractalpus"
+                )
+                state = (
+                    payload.get("state")
+                    or payload.get("status")
+                    or summary.get("state")
+                    or summary.get("status")
+                    or "active"
+                )
+                synth: dict[str, Any] = {
+                    "mission": {"title": str(title), "state": str(state)},
+                    "progress": {
+                        k: int(summary.get(k) or 0)
+                        for k in progress_keys
+                        if not isinstance(summary.get(k), bool)
+                    },
+                    "cost": summary.get("cost") if isinstance(summary.get("cost"), dict) else {},
+                }
+                for k in progress_keys:
+                    if isinstance(summary.get(k), bool):
+                        synth["progress"][k] = 0
+                lines = format_dad(synth).splitlines()
+                extra_parts: list[str] = []
+                for k, v in summary.items():
+                    if k in (*progress_keys, "title", "state", "status", "cost"):
+                        continue
+                    ck = _clean_text(k)
+                    if ck:
+                        extra_parts.append(f"{ck}={_flatten_clean_value(v)}")
+                if extra_parts and len(lines) < 15:
+                    lines.insert(-1, f"[OK] Details: {', '.join(extra_parts[:6])}")
+                return "\n".join(lines[:15])
+
+            # Arbitrary summary fields/counts dict
+            lines = []
+            title = _clean_text(payload.get("title") or payload.get("name") or "")
+            if title:
+                lines.append(f"[OK] Mission: {title}")
+            for k, v in summary.items():
+                if len(lines) >= 15:
+                    break
+                ck = _clean_text(k)
+                if not ck:
+                    continue
+                lines.append(f"[OK] {ck}: {_flatten_clean_value(v)}")
+            if not lines:
+                return "[OK] Status: no summary fields available"
+            return "\n".join(lines[:15])
+
+        if isinstance(summary, str):
+            cleaned = _clean_text(summary)
+            if cleaned:
+                raw_state = _clean_text(payload.get("state") or payload.get("status") or "").upper()
+                if raw_state in ("STUCK", "DEGRADED", "WARN"):
+                    return f"[{raw_state}] {cleaned}"
+                return f"[OK] {cleaned}"
+
+    # 4. Graceful fallback for unexpected dict shapes (never raw dict repr)
+    lines = []
+    for k, v in payload.items():
+        if len(lines) >= 15:
+            break
+        ck = _clean_text(k)
+        if not ck:
+            continue
+        cv = _flatten_clean_value(v)
+        lines.append(f"[OK] {ck}: {cv}" if cv else f"[OK] {ck}")
+    return "\n".join(lines[:15]) if lines else "[OK] Status: no data available"
 
 
 def _build_parser() -> Any:

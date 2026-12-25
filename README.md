@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="#license"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-6d28d9?style=flat-square&amp;labelColor=0f172a" /></a>
-  <img alt="Version: 3.8.1" src="https://img.shields.io/badge/version-3.8.1-7e22ce?style=flat-square&amp;labelColor=0f172a" />
+  <img alt="Version: 3.8.2" src="https://img.shields.io/badge/version-3.8.2-7e22ce?style=flat-square&amp;labelColor=0f172a" />
   <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-0e7490?style=flat-square&amp;labelColor=0f172a" />
   <img alt="Dependencies: zero" src="https://img.shields.io/badge/dependencies-zero-047857?style=flat-square&amp;labelColor=0f172a" />
   <a href="llms.txt"><img alt="Agent-Native: llms.txt" src="https://img.shields.io/badge/agent--native-llms.txt-6b21a8?style=flat-square&amp;labelColor=0f172a" /></a>
@@ -25,7 +25,7 @@
 
 ```bash
 pip install \
-  https://github.com/josh-p-dev/Fractalpus/releases/download/v3.8.1/fractalpus-3.8.1-py3-none-any.whl
+  https://github.com/josh-p-dev/Fractalpus/releases/download/v3.8.2/fractalpus-3.8.2-py3-none-any.whl
 fractalpus install --mode copy
 fractalpus init --auto
 fractalpus v3-status
@@ -80,7 +80,7 @@ The medium is the message. Fractalpus builds, audits, releases, and self-upgrade
 <!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:START -->
 | Metric | Live Value | Source |
 | :--- | :--- | :--- |
-| **Version** | `v3.8.1` | `pyproject.toml` |
+| **Version** | `v3.8.2` | `pyproject.toml` |
 | **Top-Level CLI Commands** | `82` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
 | **Bundled Skills** | `18` | `skills/*/SKILL.md` |
 | **PCP Matrix** | `5 × 9` (`5` levels × `9` core roles) | `pcp/levels/` × `pcp/roles/` |
@@ -103,7 +103,7 @@ Zero runtime dependencies. Python `3.10+`. Works inside any existing repository 
 ### Step 1 — Install & Initialize
 
 ```bash
-pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v3.8.1/fractalpus-3.8.1-py3-none-any.whl
+pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v3.8.2/fractalpus-3.8.2-py3-none-any.whl
 # Or track main: pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
 fractalpus install --mode copy
 fractalpus init --auto
@@ -159,7 +159,7 @@ Prefer pinned releases? Run `fractalpus upgrade --from-github --latest` to pull 
 
 ## What's New in v3.x
 
-### `v3.8.1` — Latest, Live on `main`
+### `v3.8.2` — Latest, Live on `main`
 
 Minor release shipping **Box A+Z Frontier Singularity** (`research_swarm` Main-Content Extractor & Bi-Temporal Prior-Art Pyramid, Ghost Hands 3-Tier Visual Grounding Cascade & Live Procedural Cerebellum Compilation, Non-Ceiling Self-Evolving Pareto Archive Loop), **Wave 11 Monolith Surgery (`-12,197` Net LOC)**, **Crucible & Arena Cures**, and the **Fail-Closed Living-Docs Parity Gate**:
 

@@ -16,6 +16,7 @@ import argparse
 import ast
 import copy
 import importlib
+import inspect
 import json
 import os
 import shutil
@@ -693,8 +694,20 @@ def _audit_auto_transmission(
                 )
                 routed: dict[str, str] = {}
                 demoted: list[str] = []
+                try:
+                    sig_params = inspect.signature(route_fn).parameters
+                except (TypeError, ValueError):
+                    sig_params = {}
+                has_var_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+                )
+                route_kwargs: dict[str, Any] = {"cwd": repo_root}
+                if has_var_kw or "use_jev" in sig_params:
+                    route_kwargs["use_jev"] = False
+                if has_var_kw or "emit_ledger" in sig_params:
+                    route_kwargs["emit_ledger"] = False
                 for lvl, role in probe_cases:
-                    model = str(route_fn(lvl, role, cwd=repo_root) or "").strip()
+                    model = str(route_fn(lvl, role, **route_kwargs) or "").strip()
                     routed[f"{lvl}:{role}"] = model
                     if lvl == "L1" and _is_low_tier_model(model):
                         demoted.append(f"{lvl}:{role}->{model}")

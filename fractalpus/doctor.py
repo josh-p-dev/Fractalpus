@@ -2337,28 +2337,48 @@ def _check_organ_runtime_activation(repo_root: Path, ctx: dict[str, Any]) -> dic
             symptom="Organ runtime activation audit skipped (uninitialized repository).",
             evidence={"available": True, "skipped": True, "reason": "not_applicable"},
         )
-    if ops_cfg_exists:
+    ops_local_cfg_path = repo_root / ".ops" / "fractalpus.local.json"
+    ops_cfg: dict[str, Any] | None = None
+    for cfg_path in (ops_cfg_path, ops_local_cfg_path):
+        if not cfg_path.is_file():
+            continue
         try:
-            ops_cfg = json.loads(ops_cfg_path.read_text(encoding="utf-8"))
+            parsed = json.loads(cfg_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
-            ops_cfg = None
-        if isinstance(ops_cfg, dict):
-            oa_cfg = ops_cfg.get("organ_activation_audit")
-            if oa_cfg is False or (
-                isinstance(oa_cfg, dict)
-                and (
-                    oa_cfg.get("enabled") is False
-                    or oa_cfg.get("retired") is True
-                    or str(oa_cfg.get("status") or "").strip().lower() in {"disabled", "retired"}
-                )
-            ):
-                return _make_check(
-                    cid,
-                    severity="INFO",
-                    status="ok",
-                    symptom="Organ runtime activation audit skipped (disabled in config).",
-                    evidence={"available": True, "skipped": True, "reason": "disabled_in_config"},
-                )
+            return _make_check(
+                cid,
+                severity="INFO",
+                status="ok",
+                symptom="Organ runtime activation audit skipped (invalid JSON in .ops config).",
+                evidence={"available": True, "skipped": True, "reason": "invalid_config_json"},
+            )
+        if not isinstance(parsed, dict):
+            return _make_check(
+                cid,
+                severity="INFO",
+                status="ok",
+                symptom="Organ runtime activation audit skipped (invalid JSON in .ops config).",
+                evidence={"available": True, "skipped": True, "reason": "invalid_config_json"},
+            )
+        if cfg_path == ops_cfg_path:
+            ops_cfg = parsed
+    if isinstance(ops_cfg, dict):
+        oa_cfg = ops_cfg.get("organ_activation_audit")
+        if oa_cfg is False or (
+            isinstance(oa_cfg, dict)
+            and (
+                oa_cfg.get("enabled") is False
+                or oa_cfg.get("retired") is True
+                or str(oa_cfg.get("status") or "").strip().lower() in {"disabled", "retired"}
+            )
+        ):
+            return _make_check(
+                cid,
+                severity="INFO",
+                status="ok",
+                symptom="Organ runtime activation audit skipped (disabled in config).",
+                evidence={"available": True, "skipped": True, "reason": "disabled_in_config"},
+            )
     try:
         from fractalpus import organ_activation_audit  # type: ignore[import-not-found]
     except ImportError as exc:

@@ -271,3 +271,35 @@ def test_cli_json_flag_and_organ_filter(capsys: Any) -> None:
     assert payload["summary"]["total"] == 1
     assert payload["organs"][0]["id"] == "exorcist"
     assert payload["organs"][0]["verdict"] in {"ACTIVE_LIVE", "DORMANT"}
+
+
+def test_audit_is_read_only_on_fresh_initialized_repo(tmp_path: Path) -> None:
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True)
+    (ops_dir / "fractalpus.json").write_text(json.dumps(_healthy_config()), encoding="utf-8")
+
+    run_organ_activation_audit(repo_root=tmp_path, include_downstream_init=False)
+
+    for forbidden in (
+        "routing_ledger.jsonl",
+        "jev_receipts.jsonl",
+        "jev_receipts.jsonl.lock",
+        "budget_ledger.db",
+    ):
+        assert not (ops_dir / forbidden).exists(), f"audit unexpectedly created {forbidden}"
+
+
+def test_doctor_organ_runtime_activation_skips_malformed_local_config(tmp_path: Path) -> None:
+    from fractalpus.doctor import _check_organ_runtime_activation
+
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True)
+    (ops_dir / "fractalpus.json").write_text(json.dumps(_healthy_config()), encoding="utf-8")
+    (ops_dir / "fractalpus.local.json").write_text("{not-valid-json", encoding="utf-8")
+
+    result = _check_organ_runtime_activation(tmp_path, {})
+
+    assert result["status"] == "ok"
+    assert result["severity"] == "INFO"
+    assert result["evidence"].get("skipped") is True
+    assert result["evidence"].get("reason") == "invalid_config_json"

@@ -145,7 +145,16 @@ Prefer pinned releases? Run `fractalpus upgrade --from-github --latest` to pull 
 
 ## What's New in v3.x
 
-### `v3.4.1` — Latest, Live on `main`
+### `v3.5.0` — Latest, Live on `main`
+
+Minor release shipping the **2027 Swarm-Native Cellular Architecture**, **Rev 37/38 Autonomic Anti-Fossilization & Zero-Drag CI**, **Unified Living Organism & SmartScripts v2**, and **Downstream Crucible Fixes (`3.19×` `doctor` speedup)**:
+
+- **2027 Swarm-Native Cellular Architecture (Epic `#1917`):** Self-registering cellular CLI/bus/organ-probe kernel, CoS allowlist, fail-closed Pre-PR gate (`#1947`), Polyglot `fractalpus architect` Amdahl Contention Radar + Strangler Planner + `/exorcise --modularize` (`#1955`), and Embedded 2027 Cellular Taste with the hosted `jev-1.16.0` Anti-Fossilization Judge (`#1985`).
+- **Rev 37/38 Autonomic Anti-Fossilization & Zero-Drag CI:** Nuclear test diet (`341 -> 26` pure invariant tests, `-182,342 LOC`, ~1 min 1-shard CI), dynamic `ci_router.py`, AST Cement-Test & SSOT-Shadow Killer (`#1982`), Layer-4 Sleep Autophagy & Entropy Reaper (`#1981`), and RED-staleness bus/rotation unmute (`#1978`).
+- **Unified Living Organism & SmartScripts v2:** SmartScript v2 Hybrid DAG Executor & Recursive `SubPlaybookAnchor` (`#1984`), `<5s` Self-Dogfooding Ops Autopilot Pack (`#1979`), `outcome_labels` store (`#1932`), Multi-App Ghost Hands Choreographer + `GhostTraceV2` (`#1977`), `16–32` Tab Ghost Hands SOTA Research Swarm (`#1980`), Uncheatable 3-Axis Non-Ceiling Frontier Eval Arena + monotonic `AUTO_REVERT` gate (`#1983`), and Ghost Hands Privacy Redactor (`#1987`).
+- **Downstream Crucible Fixes & `3.19×` Speedup:** Accelerated `doctor` by `3.19×` (`-68.6%`) and `organ.runtime_activation` by `5.28×` (`-81.1%`) alongside installed-wheel `organ_activation_audit` & `downstream_transfer_gate` fixes (`#1991`), auto-refreshed Windows `cul_cli.exe`/`culd.exe` on `fractalpus upgrade --from-github` (`#1988`), hardened `.gitignore` capture patterns (`#1989`), and `profile` live ledger reporting (`#1976`).
+
+### `v3.4.1` — Zero-Drag Release & CI Patch
 
 Patch release (`#1835`) shipping the `<3-Min` Zero-Drag Release & CI pipeline without force-retagging `v3.4.0` (`069122b`):
 
@@ -218,7 +227,7 @@ SemVer-major foundation (`17` merged PRs `#1513`–`#1563`, `540` files, `+112,8
 | **SemVer-Major Borax Purge** | Deleted the unused localhost UI (`-5,458 LOC`), purged `20` legacy shims and `13` `test_only` scripts, cut prod Python modules **`205 → 178` (`-27`)** while growing tests **`386 → 413` (`+27`)**, restoring **`99/99 WIRED_LIVE`** and **`0` anti-theater findings**. |
 | **Clean-Room UX & Unified CLI** | `59` AST-verified top-level commands, pure-stdlib zero-dep wheel (`dependencies = []`, Python `>= 3.10`), `12` SHA-256-synced hooks (`hooks.json`), ReDoS-hardened spooling (`53.4s → 15.2ms`), and strict `--live` clean-room acceptance. |
 
-> Full release-by-release ledger (`v1.0.0` – `v3.4.1`): [`CHANGELOG.md`](CHANGELOG.md).
+> Full release-by-release ledger (`v1.0.0` – `v3.5.0`): [`CHANGELOG.md`](CHANGELOG.md).
 
 ---
 
@@ -258,7 +267,7 @@ Two-thirds of a biological octopus's compute lives in its arms, not its head. `h
 
 - **Adaptive Fast Paths (`v3.1.0`):** Focused fixes up to `adaptive_topology.sniper_max_files: 10` files route via 1-hop `fractalpus bus launch-sniper`, while multi-subsystem waves (`>10` files) keep strict 4-tier isolation. High-risk governance files (`hooks/**`, `scripts/org_bus.py`, `scripts/pcp_engine.py`, `scripts/config_loader.py`, `fractalpus.config.json`) stay gated behind full review.
 - **Direct `L1` Ops (`direct_l1_cos_ops: true`):** Allows `L1` `chief_of_staff` lanes to execute PR merges, tags, releases, upgrades, and hook syncs directly without hollow middle-management hops.
-- **Single-Writer Bus & Lossless `/pcp` Recovery:** `fractalpus/bus_io.py` (`file_lock`, `atomic_write_json`) prevents registry corruption and `fractalpus/bus_parallel.py` runs parallel status probes in `<2s`. On `CHECKPOINT #1`, `hooks/pcp_recovery_hook.py` restores the compiled Post-Compaction Prompt (`max_pcp_chars: 8192`) from `scripts/pcp_engine.py` (`scan_transcript_checkpoints()`). At `CHECKPOINT #2+` or `shift_budgets` YELLOW/RED thresholds (`150/240` turns default; `300/450` at `L0`), `hooks/shift_staleness_guard.py` drains non-handoff calls so Shift `N` seals `SHIFT_HANDOFF.{md,json}` cleanly for Shift `N+1`.
+- **Single-Writer Bus & Lossless `/pcp` Recovery:** `fractalpus/bus_io.py` (`file_lock`, `atomic_write_json`) prevents registry corruption and `fractalpus/bus_parallel.py` runs parallel status probes in `<2s`. On `CHECKPOINT #1`, `hooks/pcp_recovery_hook.py` restores the compiled Post-Compaction Prompt (`max_pcp_chars: 8192`) from `scripts/pcp_engine.py` (`scan_transcript_checkpoints()`). At `CHECKPOINT #2+` or `shift_budgets` YELLOW/RED thresholds (`15/20` turns default; `50/60` at `L0`), `hooks/shift_staleness_guard.py` drains non-handoff calls so Shift `N` seals `SHIFT_HANDOFF.{md,json}` cleanly for Shift `N+1`.
 
 <details>
 <summary><strong>Diagram Drawer:</strong> Lossless Shift Relay &amp; <code>/pcp</code> Compaction Recovery</summary>
@@ -421,7 +430,7 @@ Every figure below maps to a concrete receipt on `v3.1.0` (`917d9c4`) or `v3.0.0
 | **Live Rust DXGI `cul_cli.exe`** | **`16.68 ms`** (`windows_live=true`, `8` backends)<br/>*(`v3.0.0`: `10.74 ms`, `windows_live=true`, `8` backends)* | `LIVE_VERIFIED` | `cul_cli.exe status --json` |
 | **Clean-Room Release Gate** | **`36.49 s`**, `gate_passed=true`, `pip_dir_pollution=false`<br/>*(`v3.0.0`: `31.78 s`, `gate_passed=true`, `pip_dir_pollution=false`)* | `INTEGRATION_VERIFIED` | [`clean_room_acceptance.py`](scripts/clean_room_acceptance.py) `--live` |
 | **ReDoS-Hardened Hook Extractor** | **Retained** (`15.20 ms` on 60 KB payload)<br/>*(`v3.0.0`: `15.20 ms` down from `53,411.7 ms`, **`3,514×` faster**)* | `INTEGRATION_VERIFIED` | `pytest -k no_redos` |
-| **`memory_rollup` Compaction** | **`>120×` speedup** (`>30 s → 0.25 s`, PR `#1594`)<br/>*(`v3.0.0`: `>30 s` baseline)* | `INTEGRATION_VERIFIED` | `pytest` [`overlays_rollups`](tests/test_overlays_rollups_blind_review.py) |
+| **`memory_rollup` Compaction** | **`>120×` speedup** (`>30 s → 0.25 s`, PR `#1594`)<br/>*(`v3.0.0`: `>30 s` baseline)* | `INTEGRATION_VERIFIED` | `pytest -k memory_rollup` |
 | **Release Publish & Self-Upgrade** | **`release.yml` SHA-reuse fast gate (`#1594`)** + `487 + 95` Wave 4 tests PASS<br/>*(`v3.0.0`: `51 s` publish, `4.34 MB` wheel · `23 s` host upgrade)* | `LIVE_VERIFIED` | `fractalpus upgrade --from-github --latest` |
 
 ---

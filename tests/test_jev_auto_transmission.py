@@ -283,3 +283,49 @@ def test_org_bus_route_model_engages_auto_transmission(monkeypatch: pytest.Monke
     )
     assert model_pin == "gemini-4-neon-high"
     assert "auto_transmission" not in org_bus.get_last_dispatch_policy()
+
+
+def test_jev_adapter_imports_cleanly_in_standalone_plugin_without_budget_ledger(
+    tmp_path: Any,
+) -> None:
+    """Importing scripts/jev_adapter.py without fractalpus/budget/ledger.py never raises FileNotFoundError."""
+    import shutil
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parent.parent
+    standalone_scripts = tmp_path / "scripts"
+    standalone_scripts.mkdir(parents=True)
+    for name in ("jev_adapter.py", "_sibling_loader.py", "summary_emitter.py", "jev_receipts.py"):
+        shutil.copy2(repo_root / "scripts" / name, standalone_scripts / name)
+
+    probe = (
+        "import importlib.util, json, sys\n"
+        f"path = {str(standalone_scripts / 'jev_adapter.py')!r}\n"
+        "spec = importlib.util.spec_from_file_location('standalone_jev_adapter', path)\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "sys.modules['standalone_jev_adapter'] = mod\n"
+        "spec.loader.exec_module(mod)\n"
+        "print(json.dumps({\n"
+        "    'default_model': mod.DEFAULT_MODEL,\n"
+        "    'cost': mod._estimate_cost_usd(1000, 100),\n"
+        "    'has_is_configured': callable(mod.is_configured),\n"
+        "}))\n"
+    )
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    env["PYTHONPATH"] = ""
+    proc = subprocess.run(
+        [sys.executable, "-I", "-S", "-c", probe],
+        cwd=str(tmp_path),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr!r} stdout={proc.stdout!r}"
+    data = json.loads(proc.stdout.strip())
+    assert data["default_model"] == jev_adapter.DEFAULT_MODEL
+    assert data["has_is_configured"] is True
+    assert data["cost"] is None
+

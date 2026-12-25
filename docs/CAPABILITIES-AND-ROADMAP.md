@@ -1,11 +1,11 @@
-# Fractalpus Capabilities & Roadmap (v3.8.0)
+# Fractalpus Capabilities & Roadmap (v3.8.1)
 
-> **Single Source of Truth** for what is **Live Today in v3.8.0** versus what is **Planned on the Roadmap**. Deterministically synced via `python -B scripts/sync_living_docs.py --write` (zero network calls in CI).
+> **Single Source of Truth** for what is **Live Today in v3.8.1** versus what is **Planned on the Roadmap**. Deterministically synced via `python -B scripts/sync_living_docs.py --write` (zero network calls in CI).
 
 ---
 
 <!-- FRACTALPUS:AUTOGEN:START -->
-## Live Today (v3.8.0)
+## Live Today (v3.8.1)
 
 | Capability | What It Does & Why It's Powerful | Just Tell Your Agent... | Exact Command |
 | :--- | :--- | :--- | :--- |
@@ -28,7 +28,7 @@
 
 ## Planned Roadmap
 
-Items below are tracked in [ROADMAP.md](./ROADMAP.md) and open GitHub milestones — they are **not** yet shipped as default-on `v3.8.0` capabilities:
+Items below are tracked in [ROADMAP.md](./ROADMAP.md) and open GitHub milestones — they are **not** yet shipped as default-on `v3.8.1` capabilities:
 
 - Upcoming milestones are tracked in [ROADMAP.md](./ROADMAP.md) and open GitHub milestones.
 

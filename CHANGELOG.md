@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.8.1] - 2026-12-25
+
+Patch release **Fractalpus v3.8.1** (append-only immutable SemVer patch release carrying the full `v3.8.0` 45-PR payload, matching `v3.4.1` immutable tag discipline — tag `v3.8.0` was never rewritten).
+
+### Fixed
+- **Installed-Wheel `bus_cells` Probe Discovery (`#2218`):** Fixed installed-wheel `_plugin_root` `bus_cells` discovery in `fractalpus/organ_probes/specialization_overlays.py` so `fractalpus doctor` (`organ.runtime_activation`) passes cleanly in isolated-venv wheel installs.
+- **Release Smoke-Gate Diagnostics (`#2218`):** Enhanced `.github/workflows/release.yml` to log full `fractalpus doctor` stdout/stderr diagnostics on non-zero exit in the isolated-venv wheel smoke gate.
+
 ## [3.8.0] - 2026-12-25
 
 Minor release **Fractalpus v3.8.0** (Wave 12 Monolith Extinction, Rev 39/40 Hyper-Parallelism & QualityMaxx Defaults, Ghost Hands v2 Body, and the Full Self-Evolving Brain, Economics, Proof & Bridges Organ Suite; `45` commits/PRs merged since `v3.7.0`).

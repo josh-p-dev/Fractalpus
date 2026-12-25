@@ -15,6 +15,15 @@ from pathlib import Path
 import threading
 from typing import Any
 
+from fractalpus.outcome_labels import (
+    OUTCOME_PRECEDENCE,
+    VALID_COST_PROVENANCES,
+    VALID_OUTCOME_LABELS,
+    OutcomeLabel,
+    reduce_outcome_labels,
+    verify_label_for_selection,
+)
+
 try:
     from fractalpus.storage_io import (
         file_lock as _file_lock,
@@ -89,6 +98,12 @@ __all__ = [
     "read_ledger_records",
     "verify_split_isolation",
     "validate_ledger_file",
+    "OUTCOME_PRECEDENCE",
+    "VALID_COST_PROVENANCES",
+    "VALID_OUTCOME_LABELS",
+    "OutcomeLabel",
+    "reduce_outcome_labels",
+    "verify_label_for_selection",
 ]
 
 TOPOLOGIES: tuple[str, ...] = ("flat_dag_successor", "fractalpus_4tier", "heterarchy")

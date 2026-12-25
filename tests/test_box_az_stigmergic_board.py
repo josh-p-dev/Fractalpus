@@ -248,8 +248,8 @@ def test_digest_deterministic_fallback_without_jev_key(
 def test_cli_stigmergy_autodiscovery_and_roundtrip(tmp_path: Path) -> None:
     """stigmergy_cmd auto-discovers via CommandSpec and runs post/recall/supersede/sweep."""
     commands = discover_commands()
-    assert "stigmergy" in commands
-    spec = commands["stigmergy"]
+    assert "stigmergic-board" in commands
+    spec = commands["stigmergic-board"]
     assert spec.register_parser is not None
     assert spec.handler is not None
 
@@ -260,7 +260,7 @@ def test_cli_stigmergy_autodiscovery_and_roundtrip(tmp_path: Path) -> None:
     board_dir = tmp_path / "cli-board"
 
     def _run_cli(*args: str) -> dict | list:
-        parsed = parser.parse_args(["stigmergy", *args])
+        parsed = parser.parse_args(["stigmergic-board", *args])
         buf = io.StringIO()
         with redirect_stdout(buf):
             rc = spec.handler(parsed)

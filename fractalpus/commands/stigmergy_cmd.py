@@ -1,4 +1,4 @@
-"""Self-registering cellular CLI command: ``fractalpus stigmergy``."""
+"""Self-registering cellular CLI command: ``fractalpus stigmergic-board``."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ def _add_common_flags(parser: argparse.ArgumentParser) -> None:
 
 def register_parser(subparsers: Any) -> argparse.ArgumentParser:
     parser = subparsers.add_parser(
-        "stigmergy",
+        "stigmergic-board",
         help="Live cross-worktree stigmergic discovery blackboard (post/recall/supersede/sweep).",
     )
     sub = parser.add_subparsers(dest="stigmergy_action", required=True)
@@ -145,7 +145,7 @@ def cmd_stigmergy(args: argparse.Namespace) -> int:
 
 
 COMMAND_SPEC = CommandSpec(
-    name="stigmergy",
+    name="stigmergic-board",
     help="Live cross-worktree stigmergic discovery blackboard.",
     register_parser=register_parser,
     handler=cmd_stigmergy,

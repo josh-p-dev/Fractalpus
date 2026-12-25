@@ -153,6 +153,27 @@ def _default_rpc_reply(req: dict[str, Any]) -> dict[str, Any]:
                 }
             ],
         }
+    elif op == "active_windows":
+        result = {
+            "windows": [
+                {
+                    "hwnd": 7001,
+                    "pid": 1111,
+                    "title": "Terminal - PowerShell",
+                    "class_name": "CASCADIA_HOSTING_WINDOW_CLASS",
+                    "visible": True,
+                    "bounds": {"left": 0, "top": 0, "right": 1000, "bottom": 700},
+                },
+                {
+                    "hwnd": 7002,
+                    "pid": 2222,
+                    "title": "Canvas Viewport",
+                    "class_name": "CanvasWindowClass",
+                    "visible": True,
+                    "bounds": {"left": 50, "top": 50, "right": 1280, "bottom": 720},
+                },
+            ],
+        }
     elif op == "desktop_capture":
         result = {
             "hwnd": params["hwnd"],
@@ -305,6 +326,36 @@ def _make_cli_runner(
                 "hwnd": int(_flag_value(cmd_list, "--hwnd")),
                 "desktop_guid": _flag_value(cmd_list, "--desktop-guid"),
                 "moved": True,
+            }
+        if "desktop-matrix" in cmd_list and "windows" in cmd_list:
+            desktop = (
+                _flag_value(cmd_list, "--desktop-name")
+                if "--desktop-name" in cmd_list
+                else None
+            )
+            return {
+                "command": "desktop-matrix",
+                "action": "windows",
+                "ok": True,
+                "desktop_name": desktop,
+                "windows": [
+                    {
+                        "hwnd": 8001,
+                        "pid": 3001,
+                        "title": "Alpha Editor",
+                        "class_name": "AlphaClass",
+                        "visible": True,
+                        "bounds": {"left": 0, "top": 0, "right": 640, "bottom": 480},
+                    },
+                    {
+                        "hwnd": 8002,
+                        "pid": 3002,
+                        "title": "Beta Canvas",
+                        "class_name": "BetaClass",
+                        "visible": True,
+                        "bounds": {"left": 10, "top": 10, "right": 800, "bottom": 600},
+                    },
+                ],
             }
         if "input" in cmd_list:
             raw_hwnd = _flag_value(cmd_list, "--hwnd")
@@ -1197,3 +1248,530 @@ def test_validation_rejects_bad_lease_args(tmp_path: Path) -> None:
     for bad_ttl in (0, -10, True, False):
         with pytest.raises(ValueError):
             matrix.create_isolated_desktop("valid-id", "valid reason", ttl_ms=bad_ttl)  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# 9. Sustained hold/release inputs, find_windows, and pixel-first UIA fallback
+# ---------------------------------------------------------------------------
+
+
+def test_hold_release_enums_and_spec_roundtrips() -> None:
+    assert InputActionKind.KEY_DOWN.value == "key_down"
+    assert InputActionKind.KEY_UP.value == "key_up"
+    assert InputActionKind.MOUSE_DOWN.value == "mouse_down"
+    assert InputActionKind.MOUSE_UP.value == "mouse_up"
+
+    key_down_spec = InputActionSpec(
+        action=InputActionKind.KEY_DOWN,
+        hwnd=101,
+        tier=DesktopTier.ISOLATED_HDESK,
+        mode="isolated_desktop",
+        desktop_name="fractalpus_hd_demo",
+        vk="W",
+    )
+    key_down_dict = key_down_spec.to_dict()
+    assert key_down_dict["action"] == "key_down"
+    assert key_down_dict["button"] is None
+    assert InputActionSpec.from_dict(key_down_dict) == key_down_spec
+
+    key_up_spec = InputActionSpec(
+        action=InputActionKind.KEY_UP,
+        hwnd=101,
+        vk=87,
+    )
+    assert InputActionSpec.from_dict(key_up_spec.to_dict()) == key_up_spec
+
+    for button in ("left", "right", "middle"):
+        md_spec = InputActionSpec(
+            action=InputActionKind.MOUSE_DOWN,
+            hwnd=202,
+            x=40,
+            y=60,
+            button=button,
+        )
+        md_dict = md_spec.to_dict()
+        assert md_dict["button"] == button
+        assert InputActionSpec.from_dict(md_dict) == md_spec
+
+        mu_spec = InputActionSpec(
+            action=InputActionKind.MOUSE_UP,
+            hwnd=202,
+            x=40,
+            y=60,
+            button=button,
+        )
+        mu_dict = mu_spec.to_dict()
+        assert mu_dict["button"] == button
+        assert InputActionSpec.from_dict(mu_dict) == mu_spec
+
+    mu_default = InputActionSpec(action=InputActionKind.MOUSE_UP, hwnd=202, x=1, y=2)
+    assert mu_default.button is None
+    assert InputActionSpec.from_dict(mu_default.to_dict()) == mu_default
+
+
+@pytest.mark.parametrize("bad_button", ["extra", "", "LEFT", "xbutton1", 123, True])
+def test_hold_release_rejects_invalid_button(bad_button: Any) -> None:
+    with pytest.raises(ValueError):
+        InputActionSpec(
+            action=InputActionKind.MOUSE_DOWN,
+            hwnd=1,
+            x=10,
+            y=20,
+            button=bad_button,
+        )
+    with pytest.raises(ValueError):
+        InputActionSpec(
+            action=InputActionKind.MOUSE_UP,
+            hwnd=1,
+            x=10,
+            y=20,
+            button=bad_button,
+        )
+
+
+@pytest.mark.parametrize("kind", [InputActionKind.KEY_DOWN, InputActionKind.KEY_UP])
+@pytest.mark.parametrize("bad_vk", [None, 0, -5, True, ""])
+def test_hold_release_requires_valid_vk(kind: InputActionKind, bad_vk: Any) -> None:
+    with pytest.raises(ValueError):
+        InputActionSpec(action=kind, hwnd=1, vk=bad_vk)
+
+
+@pytest.mark.parametrize("kind", [InputActionKind.MOUSE_DOWN, InputActionKind.MOUSE_UP])
+def test_hold_release_requires_xy(kind: InputActionKind) -> None:
+    with pytest.raises(ValueError):
+        InputActionSpec(action=kind, hwnd=1, x=10, button="left")
+    with pytest.raises(ValueError):
+        InputActionSpec(action=kind, hwnd=1, y=20, button="left")
+
+
+def test_hold_release_cli_argv_and_button_modes(tmp_path: Path) -> None:
+    recorded: list[list[str]] = []
+    matrix = DesktopMatrix(
+        cul_cli_path=_touch(tmp_path / "cul_cli.exe"),
+        kill_switch_path=tmp_path / "absent_kill_switch",
+        transport_runner=_make_cli_runner(recorded),
+        platform_name="win32",
+    )
+
+    r_kd = matrix.key_down(301, "SHIFT", mode="window_message")
+    kd_cmd = recorded[-1]
+    assert r_kd.ok is True and r_kd.action == "key_down"
+    assert _flag_value(kd_cmd, "--action") == "key_down"
+    assert _flag_value(kd_cmd, "--vk") == "SHIFT"
+    assert "--button" not in kd_cmd
+
+    r_ku = matrix.key_up(301, 16, mode="window_message")
+    ku_cmd = recorded[-1]
+    assert r_ku.ok is True and r_ku.action == "key_up"
+    assert _flag_value(ku_cmd, "--action") == "key_up"
+    assert _flag_value(ku_cmd, "--vk") == "16"
+    assert "--button" not in ku_cmd
+
+    # Default button ("left")
+    r_md_default = matrix.mouse_down(301, 10, 20, mode="window_message")
+    md_default_cmd = recorded[-1]
+    assert r_md_default.ok is True and r_md_default.action == "mouse_down"
+    assert _flag_value(md_default_cmd, "--action") == "mouse_down"
+    assert _flag_value(md_default_cmd, "--x") == "10"
+    assert _flag_value(md_default_cmd, "--y") == "20"
+    assert _flag_value(md_default_cmd, "--button") == "left"
+
+    # Positional button ("right")
+    r_md_pos = matrix.mouse_down(301, 11, 21, "right", mode="window_message")
+    md_pos_cmd = recorded[-1]
+    assert r_md_pos.ok is True and r_md_pos.action == "mouse_down"
+    assert _flag_value(md_pos_cmd, "--button") == "right"
+
+    # Keyword button ("middle")
+    r_mu_kw = matrix.mouse_up(301, 12, 22, button="middle", mode="window_message")
+    mu_kw_cmd = recorded[-1]
+    assert r_mu_kw.ok is True and r_mu_kw.action == "mouse_up"
+    assert _flag_value(mu_kw_cmd, "--action") == "mouse_up"
+    assert _flag_value(mu_kw_cmd, "--button") == "middle"
+
+    # Positional button ("left") on mouse_up
+    r_mu_pos = matrix.mouse_up(301, 13, 23, "left", mode="window_message")
+    mu_pos_cmd = recorded[-1]
+    assert r_mu_pos.ok is True and r_mu_pos.action == "mouse_up"
+    assert _flag_value(mu_pos_cmd, "--button") == "left"
+
+
+def test_hold_release_culd_rpc_loopback(tmp_path: Path) -> None:
+    kill_switch = tmp_path / "absent_kill_switch"
+    with _LoopbackCuldRpcServer() as srv:
+        with DesktopMatrix(
+            culd_host=srv.host,
+            culd_port=srv.port,
+            kill_switch_path=kill_switch,
+            platform_name="win32",
+        ) as matrix:
+            assert matrix.key_down(9001, "W", desktop_name="fractalpus_hd_demo").ok is True
+            assert matrix.key_up(9001, "W", desktop_name="fractalpus_hd_demo").ok is True
+            assert matrix.mouse_down(9001, 50, 60, "right", desktop_name="fractalpus_hd_demo").ok is True
+            assert (
+                matrix.mouse_up(
+                    9001,
+                    50,
+                    60,
+                    button="middle",
+                    desktop_name="fractalpus_hd_demo",
+                ).ok
+                is True
+            )
+
+        assert srv.accept_count == 1
+        assert [r["op"] for r in srv.requests] == ["input_dispatch"] * 4
+        p_kd, p_ku, p_md, p_mu = [r["params"] for r in srv.requests]
+        assert p_kd["action"] == "key_down" and p_kd["vk"] == "W" and "button" not in p_kd
+        assert p_ku["action"] == "key_up" and p_ku["vk"] == "W" and "button" not in p_ku
+        assert p_md["action"] == "mouse_down" and p_md["x"] == 50 and p_md["y"] == 60
+        assert p_md["button"] == "right"
+        assert p_mu["action"] == "mouse_up" and p_mu["x"] == 50 and p_mu["y"] == 60
+        assert p_mu["button"] == "middle"
+
+
+def test_hold_release_tier3_and_kill_switch_guards(tmp_path: Path) -> None:
+    # Tier-3 foreground copilot guards
+    recorded: list[list[str]] = []
+    matrix = DesktopMatrix(
+        cul_cli_path=_touch(tmp_path / "cul_cli.exe"),
+        kill_switch_path=tmp_path / "absent_kill_switch",
+        transport_runner=_make_cli_runner(recorded),
+        platform_name="win32",
+    )
+
+    unarmed_calls: list[Callable[[], DesktopActionReceipt]] = [
+        lambda: matrix.key_down(
+            401, "A", tier=DesktopTier.FOREGROUND_COPILOT, mode="foreground_copilot"
+        ),
+        lambda: matrix.key_up(
+            401, "A", tier=DesktopTier.FOREGROUND_COPILOT, mode="foreground_copilot"
+        ),
+        lambda: matrix.mouse_down(
+            401, 5, 6, "left", tier=DesktopTier.FOREGROUND_COPILOT, mode="foreground_copilot"
+        ),
+        lambda: matrix.mouse_up(
+            401, 5, 6, button="right", tier=DesktopTier.FOREGROUND_COPILOT, mode="foreground_copilot"
+        ),
+    ]
+    for fn in unarmed_calls:
+        with pytest.raises(PermissionDeniedError) as exc_info:
+            fn()
+        assert exc_info.value.code == "foreground_copilot_not_armed"
+    assert recorded == []
+
+    armed_calls: list[tuple[str, Callable[[], DesktopActionReceipt]]] = [
+        (
+            "key_down",
+            lambda: matrix.key_down(
+                401,
+                "A",
+                tier=DesktopTier.FOREGROUND_COPILOT,
+                mode="foreground_copilot",
+                arm_foreground_copilot=True,
+            ),
+        ),
+        (
+            "key_up",
+            lambda: matrix.key_up(
+                401,
+                "A",
+                tier=DesktopTier.FOREGROUND_COPILOT,
+                mode="foreground_copilot",
+                arm_foreground_copilot=True,
+            ),
+        ),
+        (
+            "mouse_down",
+            lambda: matrix.mouse_down(
+                401,
+                5,
+                6,
+                "left",
+                tier=DesktopTier.FOREGROUND_COPILOT,
+                mode="foreground_copilot",
+                arm_foreground_copilot=True,
+            ),
+        ),
+        (
+            "mouse_up",
+            lambda: matrix.mouse_up(
+                401,
+                5,
+                6,
+                button="right",
+                tier=DesktopTier.FOREGROUND_COPILOT,
+                mode="foreground_copilot",
+                arm_foreground_copilot=True,
+            ),
+        ),
+    ]
+    for expected_action, fn in armed_calls:
+        receipt = fn()
+        assert receipt.ok is True
+        assert receipt.action == expected_action
+        assert "--arm-foreground-copilot" in recorded[-1]
+
+    # Kill-switch blocks all 4 without calling transport
+    kill_switch = tmp_path / "active_kill_switch"
+    kill_switch.write_text("STOP", encoding="utf-8")
+    blocked_calls: list[list[str]] = []
+
+    def _forbid_transport(cmd: Sequence[str]) -> dict[str, Any]:
+        blocked_calls.append(list(cmd))
+        raise AssertionError(f"transport must not be called: {cmd!r}")
+
+    ks_matrix = DesktopMatrix(
+        cul_cli_path=tmp_path / "cul_cli.exe",
+        kill_switch_path=kill_switch,
+        transport_runner=_forbid_transport,
+        platform_name="win32",
+    )
+    for fn in (
+        lambda: ks_matrix.key_down(123, "A"),
+        lambda: ks_matrix.key_up(123, "A"),
+        lambda: ks_matrix.mouse_down(123, 1, 2, "left"),
+        lambda: ks_matrix.mouse_up(123, 1, 2, button="right"),
+    ):
+        with pytest.raises(KillSwitchError):
+            fn()
+    assert blocked_calls == []
+
+
+def test_find_windows_culd_and_filtering(tmp_path: Path) -> None:
+    kill_switch = tmp_path / "absent_kill_switch"
+    with _LoopbackCuldRpcServer() as srv:
+        with DesktopMatrix(
+            culd_host=srv.host,
+            culd_port=srv.port,
+            kill_switch_path=kill_switch,
+            platform_name="win32",
+        ) as matrix:
+            # Isolated HDESK uses desktop_windows
+            hdesk_wins = matrix.find_windows(desktop_name="fractalpus_hd_demo")
+            assert [w.hwnd for w in hdesk_wins] == [9001]
+
+            # Active desktop uses active_windows
+            active_all = matrix.find_windows()
+            assert [w.hwnd for w in active_all] == [7001, 7002]
+
+            # Case-insensitive title_contains (server returns all, client filters deterministically)
+            by_title = matrix.find_windows(title_contains="CANVAS")
+            assert [w.hwnd for w in by_title] == [7002]
+
+            # Exact pid filter
+            by_pid = matrix.find_windows(pid=1111)
+            assert [w.hwnd for w in by_pid] == [7001]
+
+            # Combined filter matching none
+            none_match = matrix.find_windows(title_contains="canvas", pid=1111)
+            assert none_match == []
+
+            # Isolated HDESK client-side filtering when no match
+            hdesk_filtered = matrix.find_windows(
+                desktop_name="fractalpus_hd_demo",
+                title_contains="app window",
+                pid=4242,
+            )
+            assert [w.hwnd for w in hdesk_filtered] == [9001]
+            assert (
+                matrix.find_windows(desktop_name="fractalpus_hd_demo", pid=9999) == []
+            )
+
+        assert srv.requests[0]["op"] == "desktop_windows"
+        assert srv.requests[0]["params"]["desktop_name"] == "fractalpus_hd_demo"
+
+        assert srv.requests[1]["op"] == "active_windows"
+        assert srv.requests[1]["params"] == {}
+
+        assert srv.requests[2]["op"] == "active_windows"
+        assert srv.requests[2]["params"] == {"title_contains": "CANVAS"}
+
+        assert srv.requests[3]["op"] == "active_windows"
+        assert srv.requests[3]["params"] == {"pid": 1111}
+
+        assert srv.requests[4]["op"] == "active_windows"
+        assert srv.requests[4]["params"] == {"title_contains": "canvas", "pid": 1111}
+
+
+def test_find_windows_cli_argv_and_filtering(tmp_path: Path) -> None:
+    recorded: list[list[str]] = []
+    kill_switch = tmp_path / "absent_kill_switch"
+    fake_cli = _touch(tmp_path / "cul_cli.exe")
+    matrix = DesktopMatrix(
+        cul_cli_path=fake_cli,
+        kill_switch_path=kill_switch,
+        transport_runner=_make_cli_runner(recorded),
+        platform_name="win32",
+    )
+
+    # Isolated HDESK via CLI
+    wins_hd = matrix.find_windows(
+        desktop_name="fractalpus_hd_iso",
+        title_contains="ALPHA",
+        pid=3001,
+    )
+    assert [w.hwnd for w in wins_hd] == [8001]
+    cmd_hd = recorded[-1]
+    assert cmd_hd[:3] == [str(fake_cli), "desktop-matrix", "windows"]
+    assert _flag_value(cmd_hd, "--desktop-name") == "fractalpus_hd_iso"
+    assert _flag_value(cmd_hd, "--title-contains") == "ALPHA"
+    assert _flag_value(cmd_hd, "--pid") == "3001"
+    assert "--json" in cmd_hd
+    assert _flag_value(cmd_hd, "--kill-switch-path") == str(kill_switch)
+
+    # Active desktop via CLI (no --desktop-name)
+    wins_active = matrix.find_windows(title_contains="beta")
+    assert [w.hwnd for w in wins_active] == [8002]
+    cmd_active = recorded[-1]
+    assert cmd_active[:3] == [str(fake_cli), "desktop-matrix", "windows"]
+    assert "--desktop-name" not in cmd_active
+    assert _flag_value(cmd_active, "--title-contains") == "beta"
+    assert "--pid" not in cmd_active
+    assert "--json" in cmd_active
+    assert _flag_value(cmd_active, "--kill-switch-path") == str(kill_switch)
+
+    # Exact pid match with no filters omitted
+    wins_all = matrix.find_windows()
+    assert [w.hwnd for w in wins_all] == [8001, 8002]
+    cmd_all = recorded[-1]
+    assert "--desktop-name" not in cmd_all
+    assert "--title-contains" not in cmd_all
+    assert "--pid" not in cmd_all
+
+
+def test_find_windows_validation_and_bad_payload(tmp_path: Path) -> None:
+    kill_switch = tmp_path / "absent_kill_switch"
+    matrix = DesktopMatrix(
+        cul_cli_path=_touch(tmp_path / "cul_cli.exe"),
+        kill_switch_path=kill_switch,
+        transport_runner=_make_cli_runner([]),
+        platform_name="win32",
+    )
+
+    for bad_pid in (0, -1, True, False):
+        with pytest.raises(ValueError):
+            matrix.find_windows(pid=bad_pid)  # type: ignore[arg-type]
+    for bad_title in ("", "   "):
+        with pytest.raises(ValueError):
+            matrix.find_windows(title_contains=bad_title)
+    for bad_desktop in ("", "   "):
+        with pytest.raises(ValueError):
+            matrix.find_windows(desktop_name=bad_desktop)
+
+    def _bad_windows_handler(req: dict[str, Any]) -> dict[str, Any]:
+        return {"v": 1, "id": req["id"], "ok": True, "result": {"windows": "bad"}}
+
+    with _LoopbackCuldRpcServer(handler=_bad_windows_handler) as srv:
+        with DesktopMatrix(
+            culd_host=srv.host,
+            culd_port=srv.port,
+            kill_switch_path=kill_switch,
+            platform_name="win32",
+        ) as bad_matrix:
+            with pytest.raises(CulError):
+                bad_matrix.find_windows()
+
+    bad_cli_matrix = DesktopMatrix(
+        cul_cli_path=_touch(tmp_path / "cul_cli.exe"),
+        kill_switch_path=kill_switch,
+        transport_runner=_make_cli_runner([], response={"ok": True, "windows": "bad"}),
+        platform_name="win32",
+    )
+    with pytest.raises(CulError):
+        bad_cli_matrix.find_windows(desktop_name="fractalpus_hd_demo")
+
+
+def test_native_bridge_find_and_active_windows(tmp_path: Path) -> None:
+    kill_switch = tmp_path / "absent_kill_switch"
+    origin = "https://desktop.example.test"
+    bridge = NativeBridge(
+        allowed_origins=[origin],
+        max_pending=2,
+        transport_handler=lambda raw: raw,
+    )
+
+    with _LoopbackCuldRpcServer() as srv:
+        matrix = bridge.open_desktop_matrix(
+            culd_host=srv.host,
+            culd_port=srv.port,
+            kill_switch_path=kill_switch,
+            platform_name="win32",
+        )
+        try:
+            res_find = bridge.call_desktop_matrix(
+                "find_windows",
+                {"desktop_name": "fractalpus_hd_demo", "title_contains": "app"},
+                origin=origin,
+                desktop_matrix=matrix,
+            )
+            assert [w["hwnd"] for w in res_find["windows"]] == [9001]
+
+            res_active = bridge.call_desktop_matrix(
+                "active_windows",
+                {"title_contains": "canvas", "pid": 2222},
+                origin=origin,
+                desktop_matrix=matrix,
+            )
+            assert [w["hwnd"] for w in res_active["windows"]] == [7002]
+
+            with pytest.raises(BlockedOriginError):
+                bridge.call_desktop_matrix(
+                    "find_windows",
+                    {},
+                    origin="https://evil.example.test",
+                    desktop_matrix=matrix,
+                )
+            with pytest.raises(BlockedOriginError):
+                bridge.call_desktop_matrix(
+                    "active_windows",
+                    {},
+                    origin="https://evil.example.test",
+                    desktop_matrix=matrix,
+                )
+        finally:
+            matrix.close()
+
+
+@pytest.mark.parametrize(
+    "result_payload",
+    [
+        {"elements": []},
+        {},
+        {"elements": None},
+    ],
+)
+def test_probe_desktop_uia_pixel_first_empty_fallback(
+    tmp_path: Path,
+    result_payload: dict[str, Any],
+) -> None:
+    def _uia_handler(req: dict[str, Any]) -> dict[str, Any]:
+        return {"v": 1, "id": req["id"], "ok": True, "result": result_payload}
+
+    with _LoopbackCuldRpcServer(handler=_uia_handler) as srv:
+        with DesktopMatrix(
+            culd_host=srv.host,
+            culd_port=srv.port,
+            kill_switch_path=tmp_path / "absent_kill_switch",
+            platform_name="win32",
+        ) as matrix:
+            assert matrix.probe_desktop_uia("fractalpus_hd_canvas", 9001) == []
+
+
+@pytest.mark.parametrize("bad_elements", ["bad", 123, {"name": "not-a-list"}])
+def test_probe_desktop_uia_rejects_invalid_non_none_elements(
+    tmp_path: Path,
+    bad_elements: Any,
+) -> None:
+    def _bad_uia_handler(req: dict[str, Any]) -> dict[str, Any]:
+        return {"v": 1, "id": req["id"], "ok": True, "result": {"elements": bad_elements}}
+
+    with _LoopbackCuldRpcServer(handler=_bad_uia_handler) as srv:
+        with DesktopMatrix(
+            culd_host=srv.host,
+            culd_port=srv.port,
+            kill_switch_path=tmp_path / "absent_kill_switch",
+            platform_name="win32",
+        ) as matrix:
+            with pytest.raises(CulError):
+                matrix.probe_desktop_uia("fractalpus_hd_canvas", 9001)

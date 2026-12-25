@@ -54,6 +54,8 @@ _DESKTOP_MATRIX_ALLOWED_OPS: frozenset[str] = frozenset(
         "watchable_move",
         "dispatch_input",
         "input_dispatch",
+        "find_windows",
+        "active_windows",
     }
 )
 
@@ -349,6 +351,8 @@ class NativeBridge:
             return matrix.spawn_in_desktop(**params)
         if op in ("list_desktop_windows", "desktop_windows"):
             return {"windows": [w.to_dict() for w in matrix.list_desktop_windows(**params)]}
+        if op in ("find_windows", "active_windows"):
+            return {"windows": [w.to_dict() for w in matrix.find_windows(**params)]}
         if op in ("capture_desktop_window", "desktop_capture"):
             return matrix.capture_desktop_window(**params).to_dict()
         if op in ("probe_desktop_uia", "desktop_uia_probe"):

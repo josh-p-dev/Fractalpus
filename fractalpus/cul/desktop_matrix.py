@@ -22,6 +22,7 @@ from fractalpus.cul.culd_client import CuldClient, CuldError
 from fractalpus.cul.errors import CulError, KillSwitchError, PermissionDeniedError
 
 _VALID_INPUT_MODES = frozenset({"window_message", "isolated_desktop", "foreground_copilot"})
+_VALID_MOUSE_BUTTONS = frozenset({"left", "right", "middle"})
 _OWNED_DEMO_TARGET = "owned-demo"
 _MAX_DRAG_STEPS = 65_535
 _DEFAULT_KILL_SWITCH_RELATIVE_PATH = Path(".ops/cul_kill_switch")
@@ -48,6 +49,10 @@ class InputActionKind(str, Enum):
     DRAG = "drag"
     WHEEL_SCROLL = "scroll"
     KEY_PRESS = "key_press"
+    KEY_DOWN = "key_down"
+    KEY_UP = "key_up"
+    MOUSE_DOWN = "mouse_down"
+    MOUSE_UP = "mouse_up"
     KEY_CHORD = "key_chord"
     TYPE_UNICODE = "type_unicode"
 
@@ -505,6 +510,7 @@ class InputActionSpec:
     vk: int | str | None = None
     modifiers: tuple[str | int, ...] = ()
     text: str | None = None
+    button: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.action, InputActionKind):
@@ -520,6 +526,13 @@ class InputActionSpec:
                 f"mode must be one of {sorted(_VALID_INPUT_MODES)}, got {self.mode!r}"
             )
         _require_opt_non_empty_str(self.desktop_name, "desktop_name")
+
+        if self.button is not None and (
+            not isinstance(self.button, str) or self.button not in _VALID_MOUSE_BUTTONS
+        ):
+            raise ValueError(
+                f"button must be one of {sorted(_VALID_MOUSE_BUTTONS)}, got {self.button!r}"
+            )
 
         if self.steps is not None:
             _require_int(self.steps, "steps", min_value=1, max_value=_MAX_DRAG_STEPS)
@@ -538,6 +551,8 @@ class InputActionSpec:
             InputActionKind.RIGHT_CLICK,
             InputActionKind.MIDDLE_CLICK,
             InputActionKind.DOUBLE_CLICK,
+            InputActionKind.MOUSE_DOWN,
+            InputActionKind.MOUSE_UP,
         }:
             if self.x is None or self.y is None:
                 raise ValueError(f"{self.action.value} requires both x and y coordinates")
@@ -552,7 +567,11 @@ class InputActionSpec:
         elif self.action == InputActionKind.WHEEL_SCROLL:
             if self.delta_x is None and self.delta_y is None:
                 raise ValueError("scroll requires delta_x or delta_y")
-        elif self.action == InputActionKind.KEY_PRESS:
+        elif self.action in {
+            InputActionKind.KEY_PRESS,
+            InputActionKind.KEY_DOWN,
+            InputActionKind.KEY_UP,
+        }:
             _validate_vk(self.vk, name="vk")
         elif self.action == InputActionKind.KEY_CHORD:
             _validate_vk(self.vk, name="vk")
@@ -579,6 +598,7 @@ class InputActionSpec:
             "vk": self.vk,
             "modifiers": list(self.modifiers),
             "text": self.text,
+            "button": self.button,
         }
 
     @classmethod
@@ -600,6 +620,7 @@ class InputActionSpec:
             vk=mapping.get("vk"),
             modifiers=_coerce_modifiers_seq(mapping.get("modifiers", ())),
             text=mapping.get("text"),
+            button=mapping.get("button"),
         )
 
 
@@ -1115,6 +1136,95 @@ class DesktopMatrix:
             raise CulError("desktop_windows result field 'windows' must be a sequence")
         return [DesktopWindow.from_dict(item) for item in raw_windows]
 
+    def find_windows(
+        self,
+        *,
+        desktop_name: str | None = None,
+        title_contains: str | None = None,
+        pid: int | None = None,
+    ) -> list[DesktopWindow]:
+        """Discover top-level windows across an isolated or active desktop."""
+        _require_opt_non_empty_str(desktop_name, "desktop_name")
+        _require_opt_non_empty_str(title_contains, "title_contains")
+        _require_opt_int(pid, "pid", min_value=1)
+
+        if desktop_name is not None:
+            if self._culd_client is not None:
+                windows = self.list_desktop_windows(desktop_name)
+            else:
+                cmd = [
+                    self._require_cli_str(),
+                    "desktop-matrix",
+                    "windows",
+                    "--desktop-name",
+                    desktop_name,
+                    "--json",
+                    "--kill-switch-path",
+                    str(self.kill_switch_path),
+                ]
+                if title_contains is not None:
+                    cmd.extend(["--title-contains", title_contains])
+                if pid is not None:
+                    cmd.extend(["--pid", str(pid)])
+                data = self._run_cli(cmd)
+                raw_windows = data.get("windows")
+                if raw_windows is None:
+                    windows = []
+                elif isinstance(raw_windows, (str, bytes)) or not isinstance(
+                    raw_windows, Sequence
+                ):
+                    raise CulError("windows result field 'windows' must be a sequence")
+                else:
+                    windows = [DesktopWindow.from_dict(item) for item in raw_windows]
+        elif self._culd_client is not None:
+            params: dict[str, Any] = {}
+            if title_contains is not None:
+                params["title_contains"] = title_contains
+            if pid is not None:
+                params["pid"] = pid
+            result = self._call_culd("active_windows", params)
+            raw_windows = result.get("windows")
+            if raw_windows is None:
+                windows = []
+            elif isinstance(raw_windows, (str, bytes)) or not isinstance(
+                raw_windows, Sequence
+            ):
+                raise CulError(
+                    "active_windows result field 'windows' must be a sequence"
+                )
+            else:
+                windows = [DesktopWindow.from_dict(item) for item in raw_windows]
+        else:
+            cmd = [
+                self._require_cli_str(),
+                "desktop-matrix",
+                "windows",
+                "--json",
+                "--kill-switch-path",
+                str(self.kill_switch_path),
+            ]
+            if title_contains is not None:
+                cmd.extend(["--title-contains", title_contains])
+            if pid is not None:
+                cmd.extend(["--pid", str(pid)])
+            data = self._run_cli(cmd)
+            raw_windows = data.get("windows")
+            if raw_windows is None:
+                windows = []
+            elif isinstance(raw_windows, (str, bytes)) or not isinstance(
+                raw_windows, Sequence
+            ):
+                raise CulError("windows result field 'windows' must be a sequence")
+            else:
+                windows = [DesktopWindow.from_dict(item) for item in raw_windows]
+
+        if title_contains is not None:
+            needle = title_contains.lower()
+            windows = [w for w in windows if needle in w.title.lower()]
+        if pid is not None:
+            windows = [w for w in windows if w.pid == pid]
+        return windows
+
     def capture_desktop_window(self, desktop_name: str, hwnd: int) -> DesktopCapture:
         """Capture an HWND-scoped window summary inside an isolated desktop."""
         _require_non_empty_str(desktop_name, "desktop_name")
@@ -1140,7 +1250,9 @@ class DesktopMatrix:
             "desktop_uia_probe",
             {"desktop_name": desktop_name, "hwnd": hwnd, "max_elements": max_elements},
         )
-        raw_elements = result.get("elements", ())
+        raw_elements = result.get("elements")
+        if raw_elements is None:
+            return []
         if isinstance(raw_elements, (str, bytes)) or not isinstance(raw_elements, Sequence):
             raise CulError("desktop_uia_probe result field 'elements' must be a sequence")
         return [UiaElement.from_dict(item) for item in raw_elements]
@@ -1303,6 +1415,8 @@ class DesktopMatrix:
                 params["modifiers"] = list(spec.modifiers)
             if spec.text is not None:
                 params["text"] = spec.text
+            if spec.button is not None:
+                params["button"] = spec.button
             result = self._call_culd("input_dispatch", params)
             merged = dict(result)
             merged.setdefault("tier", spec.tier.value)
@@ -1344,6 +1458,8 @@ class DesktopMatrix:
             cmd.extend(["--modifiers", ",".join(str(m) for m in spec.modifiers)])
         if spec.text is not None:
             cmd.extend(["--text", spec.text])
+        if spec.button is not None:
+            cmd.extend(["--button", spec.button])
         if arm_foreground_copilot:
             cmd.append("--arm-foreground-copilot")
 
@@ -1548,6 +1664,102 @@ class DesktopMatrix:
                 mode=mode,
                 desktop_name=desktop_name,
                 vk=vk,
+            ),
+            arm_foreground_copilot=arm_foreground_copilot,
+        )
+
+    def key_down(
+        self,
+        hwnd: int | str,
+        vk: int | str,
+        *,
+        tier: DesktopTier = DesktopTier.ISOLATED_HDESK,
+        mode: str | None = None,
+        desktop_name: str | None = None,
+        arm_foreground_copilot: bool = False,
+    ) -> DesktopActionReceipt:
+        return self.dispatch_input(
+            InputActionSpec(
+                action=InputActionKind.KEY_DOWN,
+                hwnd=hwnd,
+                tier=tier,
+                mode=mode,
+                desktop_name=desktop_name,
+                vk=vk,
+            ),
+            arm_foreground_copilot=arm_foreground_copilot,
+        )
+
+    def key_up(
+        self,
+        hwnd: int | str,
+        vk: int | str,
+        *,
+        tier: DesktopTier = DesktopTier.ISOLATED_HDESK,
+        mode: str | None = None,
+        desktop_name: str | None = None,
+        arm_foreground_copilot: bool = False,
+    ) -> DesktopActionReceipt:
+        return self.dispatch_input(
+            InputActionSpec(
+                action=InputActionKind.KEY_UP,
+                hwnd=hwnd,
+                tier=tier,
+                mode=mode,
+                desktop_name=desktop_name,
+                vk=vk,
+            ),
+            arm_foreground_copilot=arm_foreground_copilot,
+        )
+
+    def mouse_down(
+        self,
+        hwnd: int | str,
+        x: int,
+        y: int,
+        button: str = "left",
+        *,
+        tier: DesktopTier = DesktopTier.ISOLATED_HDESK,
+        mode: str | None = None,
+        desktop_name: str | None = None,
+        arm_foreground_copilot: bool = False,
+    ) -> DesktopActionReceipt:
+        return self.dispatch_input(
+            InputActionSpec(
+                action=InputActionKind.MOUSE_DOWN,
+                hwnd=hwnd,
+                tier=tier,
+                mode=mode,
+                desktop_name=desktop_name,
+                x=x,
+                y=y,
+                button=button,
+            ),
+            arm_foreground_copilot=arm_foreground_copilot,
+        )
+
+    def mouse_up(
+        self,
+        hwnd: int | str,
+        x: int,
+        y: int,
+        button: str = "left",
+        *,
+        tier: DesktopTier = DesktopTier.ISOLATED_HDESK,
+        mode: str | None = None,
+        desktop_name: str | None = None,
+        arm_foreground_copilot: bool = False,
+    ) -> DesktopActionReceipt:
+        return self.dispatch_input(
+            InputActionSpec(
+                action=InputActionKind.MOUSE_UP,
+                hwnd=hwnd,
+                tier=tier,
+                mode=mode,
+                desktop_name=desktop_name,
+                x=x,
+                y=y,
+                button=button,
             ),
             arm_foreground_copilot=arm_foreground_copilot,
         )

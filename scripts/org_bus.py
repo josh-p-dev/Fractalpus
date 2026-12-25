@@ -212,6 +212,7 @@ try:
         RoleOutcomeEventV1,
         SelectionReceiptV1,
         SpecializationStore,
+        normalize_task_family,
         select_specialist,
     )
 except Exception:
@@ -220,6 +221,13 @@ except Exception:
     SelectionReceiptV1 = None  # type: ignore[assignment]
     SpecializationStore = None  # type: ignore[assignment]
     select_specialist = None  # type: ignore[assignment]
+
+    def normalize_task_family(value: Any, *, default: str = "general") -> str:  # type: ignore[misc]
+        fallback = str(default or "general").strip() or "general"
+        cleaned = str(value or "").strip().lstrip("#").strip()
+        if not cleaned or cleaned.isdigit():
+            return fallback
+        return cleaned
 
 try:
     from fractalpus.shift_capsule import (
@@ -1452,22 +1460,29 @@ def _enforce_gh_issue_binding(
     if norm_lvl == "l3":
         if has_issue or has_parent:
             return
-        raise ValueError(
+        raise BusUserError(
             f"Refusing to launch L3 slot {slot!r} without GitHub Issue binding "
-            f"(missing --issue or --parent-issue; `github.repo={gh_repo!r}`). "
-            "L3 leaves inherit their parent L2/Epic issue via `--parent-issue <N>` or bind `--issue <M>`, "
-            "or pass `--no-gh-issue` strictly for repo-meta chores."
-            f" {_MINIMAL_MANIFEST_HINT}"
+            f"(missing --issue or --parent-issue; `github.repo={gh_repo!r}`).",
+            exit_code=2,
+            hint=(
+                "L3 leaves inherit their parent L2/Epic issue via `--parent-issue <N>` "
+                "or bind `--issue <M>`, pass `--standalone-issue <M>` for standalone tasks, "
+                f"or pass `--no-gh-issue` strictly for repo-meta chores. {_MINIMAL_MANIFEST_HINT}"
+            ),
         )
     if not (has_epic and has_issue):
         missing = [name for flag, name in ((has_epic, "--epic"), (has_issue, "--issue")) if not flag]
-        raise ValueError(
+        raise BusUserError(
             f"Refusing to launch {norm_lvl.upper()} slot {slot!r} without GitHub Issue binding "
-            f"(missing {' and '.join(missing)}; `github.repo={gh_repo!r}`). "
-            "Plan on GitHub Epics & Sub-Issues via `fractalpus board` first and pass `--epic <N> --issue <M>` "
-            "(`epic_issue`/`ticket_issue` in manifest; for an L1 Epic owner you may pass `--epic <N> --issue <N>`), "
-            "or pass `--no-gh-issue` strictly for repo-meta chores."
-            f" {_MINIMAL_MANIFEST_HINT}"
+            f"(missing {' and '.join(missing)}; `github.repo={gh_repo!r}`).",
+            exit_code=2,
+            hint=(
+                "Plan on GitHub Epics & Sub-Issues via `fractalpus board` first and pass "
+                "`--epic <N> --issue <M>` (`epic_issue`/`ticket_issue` in manifest; for an L1 "
+                "Epic owner you may pass `--epic <N> --issue <N>`), pass `--standalone-issue <M>` "
+                "for standalone tasks, or pass `--no-gh-issue` strictly for repo-meta chores. "
+                f"{_MINIMAL_MANIFEST_HINT}"
+            ),
         )
 
 
@@ -4902,7 +4917,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
                 card_extra["no_gh_issue"] = True
             if entry.get("budget_reservation_id"):
                 card_extra["budget_reservation_id"] = str(entry["budget_reservation_id"])
-            task_family_val = str(entry.get("task_family") or lane["epic_val"] or "general")
+            task_family_val = normalize_task_family(entry.get("task_family") or lane["epic_val"])
             effective_overlay, auto_overlay_id = _resolve_auto_specialist_overlay(
                 ops_dir=budget_ops_dir,
                 role=pcp_role,
@@ -5424,7 +5439,7 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
         card_extra["no_gh_issue"] = True
     if rec.get("budget_reservation_id"):
         card_extra["budget_reservation_id"] = str(rec["budget_reservation_id"])
-    task_family_val = str(epic_val or "general")
+    task_family_val = normalize_task_family(epic_val)
     effective_overlay, auto_overlay_id = _resolve_auto_specialist_overlay(
         ops_dir=budget_ops_dir,
         role=pcp_role,
@@ -8311,7 +8326,7 @@ def cmd_done(args: argparse.Namespace) -> int:
         ops_dir=_done_ops_dir,
         conversation_id=cid,
         role_id=str(card_data.get("composable_role") or payload.get("role") or "builder"),
-        task_family=str(card_data.get("task_family") or card_data.get("epic_issue") or "general"),
+        task_family=normalize_task_family(card_data.get("task_family") or card_data.get("epic_issue")),
         outcome_link_id=str(card_data.get("outcome_link_id") or ""),
         receipt_id=str(card_data.get("selection_receipt_id") or ""),
         prompt_sha256=str(card_data.get("prompt_sha256") or ""),
@@ -8371,7 +8386,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
                 ops_dir=_val_ops_dir,
                 conversation_id=str(data.get("conversation_id") or ""),
                 role_id=str(data.get("composable_role") or data.get("role") or "builder"),
-                task_family=str(data.get("task_family") or data.get("epic_issue") or "general"),
+                task_family=normalize_task_family(data.get("task_family") or data.get("epic_issue")),
                 outcome_link_id=str(data.get("outcome_link_id") or ""),
                 receipt_id=str(data.get("selection_receipt_id") or ""),
                 prompt_sha256=str(data.get("prompt_sha256") or ""),

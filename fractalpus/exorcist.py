@@ -708,6 +708,9 @@ def _prune_empty_markdown_headings(lines: list[str]) -> list[str]:
 
         to_remove: set[int] = set()
         for h_pos, (line_idx, level) in enumerate(headings):
+            # Always preserve the document's top-level H1 heading (# ...).
+            if level == 1 and h_pos == 0:
+                continue
             end_idx = len(current)
             for next_line_idx, next_level in headings[h_pos + 1 :]:
                 if next_level <= level:
@@ -736,6 +739,8 @@ def _prune_empty_markdown_headings(lines: list[str]) -> list[str]:
         else:
             blank_run = 0
             cleaned.append(ln)
+    while cleaned and not cleaned[0].strip():
+        cleaned.pop(0)
     while cleaned and not cleaned[-1].strip():
         cleaned.pop()
     return cleaned
@@ -2579,6 +2584,14 @@ def classify_three_buckets(
 
         demon_axes = [axis for axis in _DEMON_AXES if bool(getattr(j, axis))]
         if demon_axes:
+            # Exclude non-rule project documentation/vision prose (e.g. README.md,
+            # docs/VISION.md) from Bucket B rule-slop classification unless explicitly opted in.
+            if (
+                j.source_kind == "instruction_unit"
+                and not include_non_rule_docs
+                and not _is_compostable_rule_doc(j.path)
+            ):
+                continue
             for axis in demon_axes:
                 demon_counts[axis] += 1
             default_q = (
@@ -2951,7 +2964,17 @@ def apply_lossless_compost(
         raw_text = raw_bytes.decode("utf-8", errors="replace")
         orig_lines = raw_text.splitlines(keepends=True)
 
-        prot_lines = protected_lines_by_file.get(rel, set())
+        prot_lines = set(protected_lines_by_file.get(rel, set()))
+        if rel.lower().endswith((".md", ".mdc")):
+            # Preserve the document's top-level H1 heading (# ...) during distillation.
+            for line_no, ln in enumerate(orig_lines, start=1):
+                stripped = ln.strip()
+                if not stripped:
+                    continue
+                m = _MARKDOWN_HEADING_RE.match(stripped)
+                if m and len(m.group(1)) == 1:
+                    prot_lines.add(line_no)
+                break
         remove_lines: set[int] = set()
         composted_units = 0
         for item in targets_by_file[rel]:

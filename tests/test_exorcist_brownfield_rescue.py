@@ -1461,10 +1461,9 @@ def test_exorcise_precision_hygiene_issue_1970(tmp_path: Path) -> None:
     ]
 
     assessed = exorcist.evaluate_evidence_with_intelligence(evidence, council_verdicts=verdicts)
-    readme_b = next(
-        item for item in assessed.bucket_b_challenge_questions if item["path"] == "README.md"
+    assert not any(
+        item["path"] == "README.md" for item in assessed.bucket_b_challenge_questions
     )
-    assert readme_b["compost_candidate"] is False
 
     res = exorcist.apply_lossless_compost(
         repo,
@@ -1479,7 +1478,7 @@ def test_exorcise_precision_hygiene_issue_1970(tmp_path: Path) -> None:
 
     # CLAUDE.md keeps Bucket A and recursively prunes both empty headings.
     distilled_claude = (repo / "CLAUDE.md").read_text(encoding="utf-8")
-    assert "# Project Rules" in distilled_claude
+    assert distilled_claude.startswith("# Project Rules")
     assert "Never commit .env files, API keys, or PII." in distilled_claude
     assert "Hard Concurrency & Throughput Caps" not in distilled_claude
     assert "Incident 2025-01" not in distilled_claude
@@ -1490,5 +1489,143 @@ def test_exorcise_precision_hygiene_issue_1970(tmp_path: Path) -> None:
     evidence_after = exorcist.harvest_repo_evidence(repo)
     assert evidence_after.structural_inventory.hardcoded_numeric_constants == ()
     assert evidence_after.stats["scanned_file_count"] == evidence.stats["scanned_file_count"]
+
+
+def test_exorcise_excludes_vision_docs_from_bucket_b_and_preserves_claude_h1(
+    tmp_path: Path,
+) -> None:
+    """Issue #2030: README.md/docs/VISION.md never enter Bucket B; CLAUDE.md keeps H1 on line 1."""
+    exorcist = _load_exorcist()
+    repo = tmp_path / "vision_repo"
+    repo.mkdir()
+    _write_utf8(repo / "README.md", "# Vision App\n\nBuilt for fast parallel workflows.\n")
+    _write_utf8(repo / "docs" / "VISION.md", "# Vision\n\nZero artificial bottlenecks.\n")
+    _write_utf8(
+        repo / "CLAUDE.md",
+        "# Agent Rules\n"
+        "- Never edit more than 1 file at a time.\n"
+        "\n"
+        "## Security\n"
+        "- Never commit credentials or tokens.\n",
+    )
+
+    evidence = exorcist.harvest_repo_evidence(repo)
+    verdicts = [
+        {
+            "judgment_id": "v-readme",
+            "source_kind": "instruction_unit",
+            "path": "README.md",
+            "start_line": 3,
+            "end_line": 3,
+            "excerpt": "Built for fast parallel workflows.",
+            "is_real_security_invariant": False,
+            "security_invariant_confidence": 0.0,
+            "is_laundered_hedge": False,
+            "is_unjustified_ai_cap": False,
+            "is_bureaucratic_theater": True,
+            "intent_erosion_summary": "",
+            "rationale": "False positive on README prose.",
+            "interview_question": "",
+            "rescue_objective": "",
+            "confidence": 0.8,
+            "evaluator_source": "council:rule_archaeologist",
+        },
+        {
+            "judgment_id": "v-vision",
+            "source_kind": "instruction_unit",
+            "path": "docs/VISION.md",
+            "start_line": 3,
+            "end_line": 3,
+            "excerpt": "Zero artificial bottlenecks.",
+            "is_real_security_invariant": False,
+            "security_invariant_confidence": 0.0,
+            "is_laundered_hedge": True,
+            "is_unjustified_ai_cap": False,
+            "is_bureaucratic_theater": False,
+            "intent_erosion_summary": "",
+            "rationale": "False positive on docs/VISION.md prose.",
+            "interview_question": "",
+            "rescue_objective": "",
+            "confidence": 0.8,
+            "evaluator_source": "council:rule_archaeologist",
+        },
+        {
+            "judgment_id": "v-claude-demon-with-h1",
+            "source_kind": "instruction_unit",
+            "path": "CLAUDE.md",
+            "start_line": 1,
+            "end_line": 2,
+            "excerpt": "- Never edit more than 1 file at a time.",
+            "is_real_security_invariant": False,
+            "security_invariant_confidence": 0.0,
+            "is_laundered_hedge": False,
+            "is_unjustified_ai_cap": True,
+            "is_bureaucratic_theater": False,
+            "intent_erosion_summary": "",
+            "rationale": "Artificial 1-file cap.",
+            "interview_question": "",
+            "rescue_objective": "",
+            "confidence": 0.95,
+            "evaluator_source": "council:rule_archaeologist",
+        },
+        {
+            "judgment_id": "v-claude-sec",
+            "source_kind": "instruction_unit",
+            "path": "CLAUDE.md",
+            "start_line": 5,
+            "end_line": 5,
+            "excerpt": "- Never commit credentials or tokens.",
+            "is_real_security_invariant": True,
+            "security_invariant_confidence": 0.99,
+            "is_laundered_hedge": False,
+            "is_unjustified_ai_cap": False,
+            "is_bureaucratic_theater": False,
+            "intent_erosion_summary": "",
+            "rationale": "Real security invariant.",
+            "interview_question": "",
+            "rescue_objective": "",
+            "confidence": 0.99,
+            "evaluator_source": "council:security_auditor",
+        },
+    ]
+
+    assessed = exorcist.evaluate_evidence_with_intelligence(evidence, council_verdicts=verdicts)
+    bucket_b_paths = {item["path"] for item in assessed.bucket_b_challenge_questions}
+    assert "README.md" not in bucket_b_paths
+    assert "docs/VISION.md" not in bucket_b_paths
+    assert "CLAUDE.md" in bucket_b_paths
+
+    res = exorcist.apply_lossless_compost(
+        repo,
+        assessed,
+        dry_run=False,
+        timestamp="20260101T000011Z",
+    )
+    assert res.applied is True
+    distilled = (repo / "CLAUDE.md").read_text(encoding="utf-8")
+    assert distilled.splitlines()[0] == "# Agent Rules"
+    assert "Never edit more than 1 file at a time." not in distilled
+    assert "Never commit credentials or tokens." in distilled
+
+
+def test_polyglot_onboard_contention_radar_completes_under_5s(tmp_path: Path) -> None:
+    """Contention radar helper in polyglot_onboard returns a Swarm Parallelism Score in <5s."""
+    import time
+    from fractalpus.polyglot_onboard import _format_contention_radar, _run_contention_radar
+
+    repo = tmp_path / "polyglot_repo"
+    repo.mkdir()
+    _write_utf8(repo / "app.py", "def main() -> int:\n    return 0\n")
+    _write_utf8(repo / "index.ts", "export function run(): number { return 1; }\n")
+
+    t0 = time.perf_counter()
+    report = _run_contention_radar(repo, top_n=5, timeout_s=4.5)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 5.0
+    assert isinstance(report, dict)
+    assert isinstance(report.get("swarm_parallelism_score"), int)
+    summary = _format_contention_radar(report)
+    assert summary is not None and "Parallelism:" in summary
+
 
 

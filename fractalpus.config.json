@@ -3,27 +3,27 @@
   "schema_version": "1.0",
   "org_name": "Fractalpus",
   "models": {
-    "l0": "gemini-4-neon-high",
-    "l1": "gemini-helium-high",
-    "l2": "gemini-helium-medium",
-    "l3": "gemini-helium-medium",
-    "l3_subagent": "gemini-helium-low",
-    "worker": "gemini-helium-low",
-    "subagent": "gemini-helium-low",
-    "peer_sniper": "gpt-6.3-astra",
+    "l0": "gemini-4-neon-xhigh",
+    "l1": "gemini-4-neon-high",
+    "l2": "gemini-4-neon-medium",
+    "l3": "gemini-helium-high",
+    "l3_subagent": "gemini-helium-medium",
+    "worker": "gemini-helium-medium",
+    "subagent": "gemini-helium-medium",
+    "peer_sniper": "gemini-4-neon-medium",
     "peer_sniper_effort": "high",
     "peer_sniper_enabled": false,
     "allowed_l0_models": [
-      "gemini-4-carbon-high",
-      "gemini-carbon-high",
       "gemini-4-neon-xhigh",
       "gemini-neon-xhigh",
       "gemini-4-neon-high",
-      "gemini-helium-medium",
-      "gemini-helium-low"
+      "gemini-neon-high",
+      "gemini-4-carbon-high",
+      "gemini-carbon-high"
     ],
     "allowed_child_models": [
       "gemini-4-neon-high",
+      "gemini-neon-high",
       "gemini-4-neon-medium",
       "gemini-4-neon-low",
       "gemini-helium-high",
@@ -31,6 +31,9 @@
       "gemini-helium-low"
     ],
     "allowed_peer_sniper_models": [
+      "gemini-4-neon-low",
+      "gemini-4-neon-medium",
+      "gemini-4-neon-high",
       "gpt-6.3-astra"
     ],
     "aliases": {},
@@ -50,6 +53,16 @@
     "child_only_substrings": [
       "carbon",
       "neon-xhigh"
+    ],
+    "unban_substrings": [],
+    "child_only_unban_substrings": [],
+    "allow_overrides": [
+      "gemini-4-neon-high",
+      "gemini-4-neon-medium",
+      "gemini-4-neon-low",
+      "gemini-helium-high",
+      "gemini-helium-medium",
+      "gemini-helium-low"
     ]
   },
   "shift_budgets": {
@@ -219,16 +232,16 @@
   "gears": {
     "eco": {
       "models": {
-        "l0": ["gemini-4-neon-high"],
-        "l1": ["gemini-helium-medium"],
-        "l2": ["gemini-helium-low"],
-        "l3": ["gemini-helium-low"],
-        "worker": ["gemini-helium-low"],
-        "native_verifier": ["gemini-helium-medium"],
-        "peer_sniper": ["gpt-6.3-astra"]
+        "l0": ["gemini-4-neon-xhigh"],
+        "l1": ["gemini-4-neon-high", "gemini-helium-high"],
+        "l2": ["gemini-helium-medium"],
+        "l3": ["gemini-helium-medium"],
+        "worker": ["gemini-helium-medium"],
+        "peer_sniper": ["gemini-4-neon-medium"],
+        "native_verifier": ["gemini-4-neon-high"]
       },
       "fanout_cap": null,
-      "intelligence_range": ["low", "medium"],
+      "intelligence_range": ["medium", "high"],
       "shift_up_when": {
         "noul_min": 0.8,
         "score_min": 0.8,
@@ -240,20 +253,20 @@
         "confidence_min": 0.85
       },
       "max_escalation_pct": 5,
-      "rationale": "Quota-stretch default: L0 on gemini-4-neon-high, L1 on gemini-helium-medium, L2/L3/worker on gemini-helium-low, native_verifier on gemini-helium-medium; escalate only critical hooks/secrets/contracts (<5%) to peer_sniper (gpt-6.3-astra)."
+      "rationale": "Rev 40 QualityMaxx Eco: L0 on gemini-4-neon-xhigh, L1 on gemini-4-neon-high/gemini-helium-high, L2/L3/worker bumped +1 to gemini-helium-medium, native_verifier on gemini-4-neon-high."
     },
     "cruise": {
       "models": {
-        "l0": ["gemini-4-neon-high"],
-        "l1": ["gemini-helium-high", "gemini-helium-medium"],
-        "l2": ["gemini-helium-medium", "gemini-helium-low"],
-        "l3": ["gemini-helium-low", "gemini-helium-medium"],
-        "worker": ["gemini-helium-low"],
-        "native_verifier": ["gemini-helium-high"],
-        "peer_sniper": ["gpt-6.3-astra"]
+        "l0": ["gemini-4-neon-xhigh"],
+        "l1": ["gemini-4-neon-high"],
+        "l2": ["gemini-4-neon-medium", "gemini-helium-high"],
+        "l3": ["gemini-helium-high", "gemini-helium-medium"],
+        "worker": ["gemini-helium-medium"],
+        "peer_sniper": ["gemini-4-neon-medium"],
+        "native_verifier": ["gemini-4-neon-high"]
       },
       "fanout_cap": null,
-      "intelligence_range": ["low", "medium"],
+      "intelligence_range": ["medium", "high"],
       "shift_up_when": {
         "noul_min": 0.5,
         "score_min": 0.5,
@@ -265,20 +278,20 @@
         "confidence_min": 0.8
       },
       "max_escalation_pct": 15,
-      "rationale": "Balanced default: L0 on gemini-4-neon-high, L1 on gemini-helium-high/gemini-helium-medium, L2 on gemini-helium-medium/gemini-helium-low, L3 on gemini-helium-low/gemini-helium-medium, worker on gemini-helium-low, native_verifier on gemini-helium-high; auto-shift up on elevated 0.50-0.79 risk or repeated failures (up to 15% escalation to peer_sniper gpt-6.3-astra)."
+      "rationale": "Rev 40 QualityMaxx Cruise default: L0 on gemini-4-neon-xhigh, L1 on gemini-4-neon-high, L2 on gemini-4-neon-medium/gemini-helium-high, L3 on gemini-helium-high/gemini-helium-medium, worker on gemini-helium-medium, native_verifier on gemini-4-neon-high."
     },
     "high": {
       "models": {
-        "l0": ["gemini-4-neon-high"],
-        "l1": ["gemini-4-neon-high", "gemini-helium-high"],
-        "l2": ["gemini-4-neon-low", "gemini-helium-medium"],
-        "l3": ["gemini-helium-medium"],
-        "worker": ["gemini-helium-low"],
-        "native_verifier": ["gemini-4-neon-high"],
-        "peer_sniper": ["gpt-6.3-astra"]
+        "l0": ["gemini-4-neon-xhigh"],
+        "l1": ["gemini-4-neon-high"],
+        "l2": ["gemini-4-neon-medium", "gemini-4-neon-high"],
+        "l3": ["gemini-4-neon-low", "gemini-helium-high"],
+        "worker": ["gemini-helium-high", "gemini-helium-medium"],
+        "peer_sniper": ["gemini-4-neon-high"],
+        "native_verifier": ["gemini-4-neon-high"]
       },
       "fanout_cap": null,
-      "intelligence_range": ["medium", "high"],
+      "intelligence_range": ["high", "xhigh"],
       "shift_up_when": {
         "noul_min": 0.35,
         "score_min": 0.4,
@@ -290,20 +303,20 @@
         "confidence_min": 0.9
       },
       "max_escalation_pct": 35,
-      "rationale": "Tighter-gate complex work: L0 on gemini-4-neon-high, L1 on gemini-4-neon-high/gemini-helium-high, L2 on gemini-4-neon-low/gemini-helium-medium, L3 on gemini-helium-medium, worker on gemini-helium-low, native_verifier on gemini-4-neon-high; tighter Jev PR/receipt gates and proactive peer_sniper (gpt-6.3-astra) audits (up to 35% escalation)."
+      "rationale": "Rev 40 QualityMaxx High: L0 on gemini-4-neon-xhigh, L1 on gemini-4-neon-high, L2 on gemini-4-neon-medium/gemini-4-neon-high, L3 on gemini-4-neon-low/gemini-helium-high, worker on gemini-helium-high/gemini-helium-medium, native_verifier on gemini-4-neon-high."
     },
     "overdrive": {
       "models": {
-        "l0": ["gemini-4-neon-high"],
+        "l0": ["gemini-4-neon-xhigh"],
         "l1": ["gemini-4-neon-high"],
-        "l2": ["gemini-4-neon-low"],
-        "l3": ["gemini-helium-medium"],
-        "worker": ["gemini-helium-low"],
-        "native_verifier": ["gemini-4-neon-high"],
-        "peer_sniper": ["gpt-6.3-astra"]
+        "l2": ["gemini-4-neon-high"],
+        "l3": ["gemini-4-neon-medium"],
+        "worker": ["gemini-helium-high"],
+        "peer_sniper": ["gemini-4-neon-high"],
+        "native_verifier": ["gemini-4-neon-high"]
       },
       "fanout_cap": null,
-      "intelligence_range": ["high", "high"],
+      "intelligence_range": ["high", "xhigh"],
       "shift_up_when": {
         "noul_min": 0.0,
         "score_min": 0.0,
@@ -315,7 +328,7 @@
         "confidence_min": 1.0
       },
       "max_escalation_pct": 100,
-      "rationale": "Full-escalation sprint (explicit human opt-in): L0/L1 on gemini-4-neon-high, L2 on gemini-4-neon-low, L3 on gemini-helium-medium, worker on gemini-helium-low, native_verifier on gemini-4-neon-high; 100% risk-glob escalation to peer_sniper (gpt-6.3-astra) within banned_models."
+      "rationale": "Rev 40 QualityMaxx Overdrive: L0 on gemini-4-neon-xhigh, L1/L2 on gemini-4-neon-high, L3 on gemini-4-neon-medium, worker on gemini-helium-high, native_verifier on gemini-4-neon-high."
     }
   },
   "antigravity_project_id": "",

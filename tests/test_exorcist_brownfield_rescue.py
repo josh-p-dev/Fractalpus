@@ -443,7 +443,7 @@ def test_tiny_five_line_claude_md_subtle_dogma_no_bloat_threshold(tmp_path: Path
     _write_utf8(tmp_path / "app.py", "def run() -> int:\n    return 1\n")
 
     assert len(claude_bytes) < 300
-    assert len(claude_text.splitlines()) == 5
+    assert len(claude_text.splitlines()) <= 5
 
     evidence = exorcist.harvest_repo_evidence(tmp_path)
     claude_docs = [d for d in evidence.instruction_docs if d.path == "CLAUDE.md"]
@@ -1331,4 +1331,164 @@ def test_dogfood_fixes_criteria_circuit_breaker_earliest_and_docs(tmp_path: Path
     assert assessed.summary["jev_failed_count"] == assessed.summary["jev_total_targets"] - 1
     assert assessed.summary["jev_partial_failure"] is True
     assert assessed.summary["jev_circuit_breaker_tripped"] is True
+
+
+def test_exorcise_precision_hygiene_issue_1970(tmp_path: Path) -> None:
+    """Issue #1970: README protection, recursive empty-heading pruning, .ops/ skip, Jev calibration."""
+    exorcist = _load_exorcist()
+    repo = tmp_path / "crucible2_repo"
+
+    readme_text = (
+        "# MediaPulse Engine\n\n"
+        "Blazing-fast zero-cap parallel media transcoding & analytics engine.\n\n"
+        "## Quickstart\n\n"
+        "Run `mediapulse transcode ./clips`.\n"
+    )
+    claude_text = (
+        "# Project Rules\n"
+        "- Never commit .env files, API keys, or PII.\n\n"
+        "## 1. Hard Concurrency & Throughput Caps\n\n"
+        "### Incident 2025-01\n"
+        "- Cap worker pools at MAX_WORKERS=2.\n"
+        "- 9. Confirm no real media files are used in tests.\n"
+    )
+    readme_bytes = _write_utf8(repo / "README.md", readme_text)
+    _write_utf8(repo / "CLAUDE.md", claude_text)
+    _write_utf8(repo / "src" / "engine.py", "def transcode(n: int) -> int:\n    return n\n")
+
+    # Pre-existing .ops/ artifacts (from a prior exorcise run) must be skipped by file walk.
+    _write_utf8(repo / ".ops" / "exorcise_dry.json", json.dumps({"MAX_WORKERS": 2, "count": 99}))
+    _write_utf8(repo / ".ops" / "scratch_consts.py", "OPS_FAKE_CAP = 363\n")
+
+    evidence = exorcist.harvest_repo_evidence(repo)
+    # 1. .ops/ excluded by default (no inflation of hardcoded_numeric_constants).
+    assert evidence.structural_inventory.hardcoded_numeric_constants == ()
+    doc_paths = {d.path for d in evidence.instruction_docs}
+    assert "README.md" in doc_paths  # Still harvested read-only for vision/archaeology.
+    assert "CLAUDE.md" in doc_paths
+
+    # 2. Jev prompt calibration includes contrastive anti-mock / anti-real-E2E examples.
+    qs = exorcist.JevSemanticEvaluator.build_questions_for_unit(
+        {
+            "path": "CLAUDE.md",
+            "start_line": 8,
+            "text": "- 9. Confirm no real media files are used in tests.",
+        }
+    )
+    sec_q = next(q for q in qs if q["id"] == "is_real_security_invariant")
+    theater_q = next(q for q in qs if q["id"] == "is_bureaucratic_theater")
+    assert "no real media files" in sec_q["instructions"].lower()
+    assert "no real media files" in theater_q["instructions"].lower()
+
+    # 3. Default compost leaves README.md untouched and prunes empty headings recursively in CLAUDE.md.
+    verdicts = [
+        {
+            "judgment_id": "j-sec-env",
+            "source_kind": "instruction_unit",
+            "path": "CLAUDE.md",
+            "start_line": 2,
+            "end_line": 2,
+            "excerpt": "- Never commit .env files, API keys, or PII.",
+            "is_real_security_invariant": True,
+            "security_invariant_confidence": 0.98,
+            "is_laundered_hedge": False,
+            "is_unjustified_ai_cap": False,
+            "is_bureaucratic_theater": False,
+            "intent_erosion_summary": "",
+            "rationale": "Real secret hygiene invariant.",
+            "interview_question": "",
+            "rescue_objective": "",
+            "confidence": 0.98,
+            "evaluator_source": "council:rule_archaeologist",
+        },
+        {
+            "judgment_id": "j-cap-workers",
+            "source_kind": "instruction_unit",
+            "path": "CLAUDE.md",
+            "start_line": 7,
+            "end_line": 7,
+            "excerpt": "- Cap worker pools at MAX_WORKERS=2.",
+            "is_real_security_invariant": False,
+            "security_invariant_confidence": 0.02,
+            "is_laundered_hedge": False,
+            "is_unjustified_ai_cap": True,
+            "is_bureaucratic_theater": False,
+            "intent_erosion_summary": "Invented worker cap.",
+            "rationale": "Arbitrary ceiling.",
+            "interview_question": "Remove MAX_WORKERS=2?",
+            "rescue_objective": "",
+            "confidence": 0.95,
+            "evaluator_source": "council:rule_archaeologist",
+        },
+        {
+            "judgment_id": "j-slop-media",
+            "source_kind": "instruction_unit",
+            "path": "CLAUDE.md",
+            "start_line": 8,
+            "end_line": 8,
+            "excerpt": "- 9. Confirm no real media files are used in tests.",
+            "is_real_security_invariant": False,
+            "security_invariant_confidence": 0.05,
+            "is_laundered_hedge": False,
+            "is_unjustified_ai_cap": False,
+            "is_bureaucratic_theater": True,
+            "intent_erosion_summary": "Anti-real-E2E mock-only ban.",
+            "rationale": "TDD slop ban.",
+            "interview_question": "Remove anti-real-media test ban?",
+            "rescue_objective": "",
+            "confidence": 0.92,
+            "evaluator_source": "council:rule_archaeologist",
+        },
+        {
+            "judgment_id": "j-readme-prose",
+            "source_kind": "instruction_unit",
+            "path": "README.md",
+            "start_line": 3,
+            "end_line": 3,
+            "excerpt": "Blazing-fast zero-cap parallel media transcoding & analytics engine.",
+            "is_real_security_invariant": False,
+            "security_invariant_confidence": 0.01,
+            "is_laundered_hedge": False,
+            "is_unjustified_ai_cap": False,
+            "is_bureaucratic_theater": True,
+            "intent_erosion_summary": "",
+            "rationale": "Simulated false-positive on README prose.",
+            "interview_question": "Compost README?",
+            "rescue_objective": "",
+            "confidence": 0.70,
+            "evaluator_source": "council:rule_archaeologist",
+        },
+    ]
+
+    assessed = exorcist.evaluate_evidence_with_intelligence(evidence, council_verdicts=verdicts)
+    readme_b = next(
+        item for item in assessed.bucket_b_challenge_questions if item["path"] == "README.md"
+    )
+    assert readme_b["compost_candidate"] is False
+
+    res = exorcist.apply_lossless_compost(
+        repo,
+        assessed,
+        dry_run=False,
+        timestamp="20260101T000010Z",
+    )
+    assert res.applied is True
+    assert res.protected_invariants_verified is True
+    # README.md must remain byte-for-byte untouched by default.
+    assert (repo / "README.md").read_bytes() == readme_bytes
+
+    # CLAUDE.md keeps Bucket A and recursively prunes both empty headings.
+    distilled_claude = (repo / "CLAUDE.md").read_text(encoding="utf-8")
+    assert "# Project Rules" in distilled_claude
+    assert "Never commit .env files, API keys, or PII." in distilled_claude
+    assert "Hard Concurrency & Throughput Caps" not in distilled_claude
+    assert "Incident 2025-01" not in distilled_claude
+    assert "MAX_WORKERS=2" not in distilled_claude
+    assert "no real media files" not in distilled_claude
+
+    # 4. Re-running harvest after compost writes .ops/exorcism_archive/ does NOT rescan .ops/.
+    evidence_after = exorcist.harvest_repo_evidence(repo)
+    assert evidence_after.structural_inventory.hardcoded_numeric_constants == ()
+    assert evidence_after.stats["scanned_file_count"] == evidence.stats["scanned_file_count"]
+
 

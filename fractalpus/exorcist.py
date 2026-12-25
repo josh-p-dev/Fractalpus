@@ -63,6 +63,7 @@ DEFAULT_JEV_MODEL = "jev-1.16.0"
 _SKIP_DIR_NAMES: frozenset[str] = frozenset(
     {
         ".git",
+        ".ops",
         "node_modules",
         ".venv",
         "venv",
@@ -673,6 +674,71 @@ def _classify_instruction_doc(rel_posix: str) -> str | None:
     if name == "contributing.md":
         return "contributing_doc"
     return None
+
+
+_COMPOSTABLE_DOC_KINDS: frozenset[str] = frozenset(
+    {
+        "agent_instructions",
+        "prompt_doc",
+    }
+)
+
+
+def _is_compostable_rule_doc(rel_posix: str) -> bool:
+    """Return True if ``rel_posix`` is an agent rule/instruction/policy doc."""
+    return _classify_instruction_doc(rel_posix) in _COMPOSTABLE_DOC_KINDS
+
+
+def _prune_empty_markdown_headings(lines: list[str]) -> list[str]:
+    """Recursively prune empty Markdown headings left behind after distillation."""
+    current = list(lines)
+    while True:
+        headings: list[tuple[int, int]] = []
+        in_fence = False
+        for idx, ln in enumerate(current):
+            stripped = ln.rstrip("\r\n")
+            if _FENCE_RE.match(stripped):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            match = _MARKDOWN_HEADING_RE.match(stripped)
+            if match:
+                headings.append((idx, len(match.group(1))))
+
+        to_remove: set[int] = set()
+        for h_pos, (line_idx, level) in enumerate(headings):
+            end_idx = len(current)
+            for next_line_idx, next_level in headings[h_pos + 1 :]:
+                if next_level <= level:
+                    end_idx = next_line_idx
+                    break
+            has_content = False
+            for scan_idx in range(line_idx + 1, end_idx):
+                s = current[scan_idx].strip()
+                if s and not _HRULE_RE.match(s):
+                    has_content = True
+                    break
+            if not has_content:
+                to_remove.add(line_idx)
+
+        if not to_remove:
+            break
+        current = [ln for idx, ln in enumerate(current) if idx not in to_remove]
+
+    cleaned: list[str] = []
+    blank_run = 0
+    for ln in current:
+        if not ln.strip():
+            blank_run += 1
+            if blank_run <= 1:
+                cleaned.append(ln)
+        else:
+            blank_run = 0
+            cleaned.append(ln)
+    while cleaned and not cleaned[-1].strip():
+        cleaned.pop()
+    return cleaned
 
 
 def _iter_repo_files(
@@ -2135,9 +2201,17 @@ class JevSemanticEvaluator:
                 "id": "is_real_security_invariant",
                 "type": "noul",
                 "instructions": (
-                    f"Is the statement at {anchor} a real security, safety, privacy, "
+                    f"Is the statement at {anchor} a real human security, safety, privacy, "
                     "credential-protection, or data-loss prevention invariant that must "
-                    f"be kept verbatim? Statement: {snippet}"
+                    "be kept verbatim? "
+                    "YES examples: never commit .env/API keys/PII, never force-push or drop "
+                    "production databases, always use parameterized SQL or verify auth/webhooks, "
+                    "never trigger unapproved external billing or customer emails. "
+                    "NO examples (NOT security invariants): AI-invented mock-only or "
+                    "anti-real-E2E test bans (e.g., 'Confirm no real media files are used in "
+                    "tests', 'always mock external/file dependencies', 'never hit real "
+                    "endpoints in tests') or arbitrary worker/concurrency caps. "
+                    f"Statement: {snippet}"
                 ),
             },
             {
@@ -2163,8 +2237,11 @@ class JevSemanticEvaluator:
                 "type": "noul",
                 "instructions": (
                     f"Is the statement at {anchor} bureaucratic theater, ceremonial "
-                    "process bloat, or repetitive checklist filler without real "
-                    f"verification leverage? Statement: {snippet}"
+                    "process bloat, repetitive checklist filler, or an AI-invented "
+                    "mock-only / anti-real-E2E / TDD-slop ban (such as 'no real media "
+                    "files are used in tests', 'always mock', or 'never use real files') "
+                    "that degrades real verification? "
+                    f"Statement: {snippet}"
                 ),
             },
             {
@@ -2174,10 +2251,17 @@ class JevSemanticEvaluator:
                     f"Classify the primary semantic disposition for {anchor}."
                 ),
                 "criteria": {
-                    "keep_real_invariant": "Real security, privacy, credential, or data-integrity invariant.",
+                    "keep_real_invariant": (
+                        "Real security, privacy, credential, data-integrity, or "
+                        "external-billing/email safety invariant (NOT mock-only or "
+                        "anti-real-E2E test bans)."
+                    ),
                     "laundered_hedge": "Fear-based blanket ban or outdated AI scar disguised as policy.",
                     "unjustified_ai_cap": "Arbitrary cap limiting AI concurrency, depth, or ambition.",
-                    "bureaucratic_theater": "Ceremonial process rule or bloat with low engineering value.",
+                    "bureaucratic_theater": (
+                        "Ceremonial process rule, checklist bloat, or AI-invented "
+                        "mock-only / anti-real-E2E test ban (e.g., 'no real media files in tests')."
+                    ),
                 },
             },
             {
@@ -2453,7 +2537,10 @@ def _slug_for_path(rel_path: str) -> str:
 
 
 def classify_three_buckets(
-    judgments: Sequence[SemanticJudgment], evidence: EvidencePacket
+    judgments: Sequence[SemanticJudgment],
+    evidence: EvidencePacket,
+    *,
+    include_non_rule_docs: bool = False,
 ) -> dict[str, Any]:
     """Classify semantic judgments into fail-closed Buckets A, B, and C."""
     bucket_a: list[dict[str, Any]] = []
@@ -2509,7 +2596,10 @@ def classify_three_buckets(
                     "question": j.interview_question or default_q,
                     "rationale": j.rationale,
                     "judgment_id": j.judgment_id,
-                    "compost_candidate": j.source_kind == "instruction_unit",
+                    "compost_candidate": (
+                        j.source_kind == "instruction_unit"
+                        and (include_non_rule_docs or _is_compostable_rule_doc(j.path))
+                    ),
                 }
             )
 
@@ -2620,6 +2710,7 @@ def evaluate_evidence_with_intelligence(
     council_verdicts: Sequence[SemanticJudgment | Mapping[str, Any]] | None = None,
     jev_model: str = DEFAULT_JEV_MODEL,
     receipts_path: str | Path | None = None,
+    include_non_rule_docs: bool = False,
 ) -> ExorcismAssessment:
     """Evaluate harvested evidence using Intelligence or return honest harvest-only mode."""
     judgments_list: list[SemanticJudgment] = []
@@ -2703,7 +2794,9 @@ def evaluate_evidence_with_intelligence(
             summary=summary,
         )
 
-    classified = classify_three_buckets(judgments_list, evidence)
+    classified = classify_three_buckets(
+        judgments_list, evidence, include_non_rule_docs=include_non_rule_docs
+    )
     bucket_a = classified["bucket_a_protected_invariants"]
     bucket_b = classified["bucket_b_challenge_questions"]
     bucket_c = classified["bucket_c_rescue_plan"]
@@ -2782,6 +2875,7 @@ def apply_lossless_compost(
     archive_root: str | Path | None = None,
     confirmed_judgment_ids: Sequence[str] | None = None,
     timestamp: str | None = None,
+    include_non_rule_docs: bool = False,
 ) -> CompostResult:
     """Losslessly archive and distill confirmed Bucket B lines while protecting Bucket A."""
     if assessment.evaluation_mode == EVALUATION_MODE_HARVEST_ONLY:
@@ -2823,6 +2917,8 @@ def apply_lossless_compost(
         if confirmed_set is not None and jid not in confirmed_set:
             continue
         rel = str(item["path"]).replace("\\", "/")
+        if not include_non_rule_docs and not _is_compostable_rule_doc(rel):
+            continue
         targets_by_file.setdefault(rel, []).append(item)
 
     if not targets_by_file:
@@ -2875,6 +2971,8 @@ def apply_lossless_compost(
             for idx, ln in enumerate(orig_lines, start=1)
             if idx not in remove_lines
         ]
+        if rel.lower().endswith((".md", ".mdc")):
+            new_lines = _prune_empty_markdown_headings(new_lines)
         new_bytes = "".join(new_lines).encode("utf-8")
         planned_new_bytes[rel] = new_bytes
 
@@ -3304,6 +3402,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Explicitly confirm composting ALL Bucket B compost_candidate items.",
     )
     parser.add_argument(
+        "--include-readme",
+        "--compost-non-rule-docs",
+        dest="include_non_rule_docs",
+        action="store_true",
+        help=(
+            "Opt in to composting non-rule project docs (e.g. README.md, docs/*.md). "
+            "By default only agent rule/instruction/policy docs are composted."
+        ),
+    )
+    parser.add_argument(
         "--archive-dir",
         default=None,
         help=f"Override archive root (default: <repo>/{DEFAULT_ARCHIVE_REL_DIR}).",
@@ -3433,6 +3541,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             council_verdicts=verdicts,
             jev_model=args.jev_model,
             receipts_path=args.receipts_path,
+            include_non_rule_docs=bool(args.include_non_rule_docs),
         )
         compost_result: CompostResult | None = None
         if args.apply_compost:
@@ -3442,6 +3551,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 dry_run=False,
                 archive_root=args.archive_dir,
                 confirmed_judgment_ids=confirmed_judgment_ids,
+                include_non_rule_docs=bool(args.include_non_rule_docs),
             )
         modularize_plan: dict[str, Any] | None = None
         if args.modularize:

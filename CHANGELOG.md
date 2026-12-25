@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.16.0] - 2026-12-25
+
+Minor dogfood release shipping the 10 merged Living Organism Waves 1–2 PRs while Wave 3.1b closes the remaining `v3.0.0` P0/NC remediation items.
+
+### Added & Changed
+- `#1513` (`cd1a3fe`): `feat(collective-iq): Wave 1.5 specialization, routing/gears, capsules, races & CRDT blackboard (#1491)`
+- `#1514` (`24fffa2`): `feat(cul): MAX CUL v3 runtime, visual QA, Web RAG & Borax purges (#1488)`
+- `#1515` (`ecc02c5`): `feat(hooks): Wave 1.1 envelope sync, safety/topology hardening & offline parity suite (#1487)`
+- `#1516` (`c0b8166`): `feat(v3): Full Jeverage hash-chained receipt ledger, conformal/Brier calibration & streaming TrainGraph (#1489)`
+- `#1517` (`01d49f6`): `feat(v3): uncheatable eval arena (9 P0 fixes), AST-incremental CI, worktree_ops, live probes & Cockpit/orphan Borax purge (#1485 #1492)`
+- `#1518` (`4e0f978`): `feat(rsi): Wave 1.4 Living Autonomous RSI Organism — Immutable Rails, Graveyard v2, SmartScripts JIT v3.0 & Empirical GEPA/AutoPR (#1490)`
+- `#1535` (`705fc5c`): `docs(v3): sync skills, done.schema.json, AGENTS.tmpl & purge Web Cockpit UI docs (#1521)`
+- `#1536` (`9d86db0`): `feat(v3): Unified v3.0.0 CLI Hub, Live Jev 512x512 Vision Padding & 20-Shim Borax Purge (#1520)`
+- `#1537` (`c0fa346`): `feat(v3-w2-1): Single-Writer org_bus + Supervisor + Board Hub Integration & Parallel <2s bus status (#1519)`
+- `#1538` (`fdd6be6`): `ci(borax): restore --strict on borax_stub_audit.py (#1485)`
+
 ## [2.15.0] - 2026-12-24
 
 Major reliability, capability-discovery, and cross-harness parity release spanning Waves 1–6: terminal-state wake semantics, 8-state capability discovery, SmartScripts, shift succession with zero-deadlock RED allowlists, GitHub Project v2 lifecycle sync, Claude Code + ChatGPT Codex cross-family peer review, DRY bidirectional onboarding, 4-shard CI speedup, and hardened guardrails.

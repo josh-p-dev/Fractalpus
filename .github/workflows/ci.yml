@@ -33,10 +33,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      ci_path: ${{ steps.classify.outputs.ci_path }}
       full_matrix_required: ${{ steps.classify.outputs.full_matrix_required }}
       pytest_targets: ${{ steps.classify.outputs.pytest_targets }}
       shard_matrix: ${{ steps.classify.outputs.shard_matrix }}
       shard_count: ${{ steps.classify.outputs.shard_count }}
+      selected_test_count: ${{ steps.classify.outputs.selected_test_count }}
     steps:
       - name: Checkout repository (full history for PR diff)
         if: github.event_name == 'pull_request'
@@ -49,7 +51,6 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
 
       - name: Determine CI scope
         id: classify
@@ -59,44 +60,90 @@ jobs:
           HEAD_SHA: ${{ github.sha }}
           INPUT_FULL: ${{ inputs.full_matrix }}
         run: |
+          emit_defaults() {
+            {
+              echo "ci_path=full_matrix"
+              echo "full_matrix_required=true"
+              echo "pytest_targets=tests"
+              echo "shard_count=4"
+              echo "shard_matrix=[1,2,3,4]"
+              echo "selected_test_count=0"
+            } >> "$GITHUB_OUTPUT"
+          }
           if [ "$EVENT_NAME" = "pull_request" ] && [ "$FRACTALPUS_CI_FULL" != "true" ]; then
-            python -B scripts/ci_router.py --select-tests --base "$BASE_SHA" --head "$HEAD_SHA" --github-output "$GITHUB_OUTPUT"
-            COUNT=$(python3 - <<'PY'
+            TMP_OUT="${RUNNER_TEMP:-/tmp}/ci-router-output.txt"
+            rm -f "$TMP_OUT"
+            ROUTER_OK=0
+            if python -B scripts/ci_router.py --select-tests --base "$BASE_SHA" --head "$HEAD_SHA" --github-output "$TMP_OUT" --github-summary; then
+              if TMP_OUT="$TMP_OUT" python3 - <<'PY'
+          import json
           import os
           from pathlib import Path
-          out = Path(os.environ["GITHUB_OUTPUT"]).read_text(encoding="utf-8")
-          targets_line = ""
-          for line in out.splitlines():
-              if line.startswith("pytest_targets="):
-                  targets_line = line.split("=", 1)[1].strip()
-          targets = targets_line.split() if targets_line else ["tests"]
-          files = set()
-          for t in targets:
-              p = Path(t)
-              if p.is_dir():
-                  files.update(str(f) for f in p.rglob("test_*.py"))
-              elif p.is_file():
-                  files.add(str(p))
-          print(len(files))
+
+          path = Path(os.environ["TMP_OUT"])
+          if not path.is_file():
+              raise SystemExit(1)
+
+          kv = {}
+          for raw_line in path.read_text(encoding="utf-8").splitlines():
+              line = raw_line.strip()
+              if not line:
+                  continue
+              if "=" not in line:
+                  raise SystemExit(1)
+              key, value = line.split("=", 1)
+              key = key.strip()
+              if not key:
+                  raise SystemExit(1)
+              kv[key] = value.strip()
+
+          if not kv.get("ci_path"):
+              raise SystemExit(1)
+          if kv.get("full_matrix_required") not in ("true", "false"):
+              raise SystemExit(1)
+          if not kv.get("pytest_targets"):
+              raise SystemExit(1)
+
+          raw_shard_count = kv.get("shard_count", "")
+          if not (raw_shard_count.isascii() and raw_shard_count.isdigit()):
+              raise SystemExit(1)
+          shard_count = int(raw_shard_count)
+          if shard_count < 1:
+              raise SystemExit(1)
+
+          raw_selected_count = kv.get("selected_test_count", "")
+          if not (raw_selected_count.isascii() and raw_selected_count.isdigit()):
+              raise SystemExit(1)
+          selected_test_count = int(raw_selected_count)
+          if selected_test_count < 0:
+              raise SystemExit(1)
+
+          try:
+              shard_matrix = json.loads(kv["shard_matrix"])
+          except (KeyError, ValueError, TypeError):
+              raise SystemExit(1)
+
+          if not isinstance(shard_matrix, list) or len(shard_matrix) != shard_count:
+              raise SystemExit(1)
+          if not all(isinstance(x, int) and not isinstance(x, bool) and x >= 1 for x in shard_matrix):
+              raise SystemExit(1)
           PY
-          )
-            if [ "${COUNT:-0}" -le 10 ]; then
-              echo "shard_count=1" >> "$GITHUB_OUTPUT"
-              echo "shard_matrix=[1]" >> "$GITHUB_OUTPUT"
+              then
+                ROUTER_OK=1
+              fi
+            fi
+            if [ "$ROUTER_OK" = "1" ]; then
+              cat "$TMP_OUT" >> "$GITHUB_OUTPUT"
             else
-              echo "shard_count=4" >> "$GITHUB_OUTPUT"
-              echo "shard_matrix=[1,2,3,4]" >> "$GITHUB_OUTPUT"
+              echo "::warning::ci_router failed or produced invalid outputs; failing closed to 4-shard full_matrix" >&2
+              emit_defaults
             fi
           else
-            echo "full_matrix_required=true" >> "$GITHUB_OUTPUT"
-            echo "pytest_targets=tests" >> "$GITHUB_OUTPUT"
-            echo "shard_count=4" >> "$GITHUB_OUTPUT"
-            echo "shard_matrix=[1,2,3,4]" >> "$GITHUB_OUTPUT"
+            emit_defaults
           fi
 
   fast-gate-static:
     name: Fast gate static (ubuntu-latest / Python 3.12)
-    needs: classify-risk
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -111,29 +158,55 @@ jobs:
           python-version: "3.12"
           cache: pip
 
-      - name: Install Fractalpus and dev dependencies
-        run: python -m pip install -e ".[dev]"
+      - name: Install Fractalpus
+        run: PIP_DISABLE_PIP_VERSION_CHECK=1 python -m pip install -e .
 
-      - name: Run public hygiene check
-        run: python -B scripts/check_public_hygiene.py
+      - name: Run static gates in parallel
+        run: |
+          LOG_DIR="${RUNNER_TEMP:-/tmp}"
+          rm -f \
+            "$LOG_DIR/static-hygiene.log" \
+            "$LOG_DIR/static-borax.log" \
+            "$LOG_DIR/static-anti-theater.log" \
+            "$LOG_DIR/static-parity-and-selftests.log"
 
-      - name: Run release version parity check (dry-run)
-        run: python -B scripts/check_release_parity.py --dry-run
+          python -B scripts/check_public_hygiene.py >"$LOG_DIR/static-hygiene.log" 2>&1 &
+          PID_HYGIENE=$!
 
-      - name: Run org_bus self-test
-        run: python -B scripts/org_bus.py --self-test
+          python -B scripts/borax_stub_audit.py --strict --json >"$LOG_DIR/static-borax.log" 2>&1 &
+          PID_BORAX=$!
 
-      - name: Run gh_board self-test
-        run: python -B scripts/gh_board.py --self-test
+          PYTHONPATH="" python -B scripts/anti_theater_guard.py --strict --format json >"$LOG_DIR/static-anti-theater.log" 2>&1 &
+          PID_ANTI_THEATER=$!
 
-      - name: Run guard_universal_safety self-test
-        run: python -B hooks/guard_universal_safety.py --self-test
+          (python -B scripts/check_release_parity.py --dry-run && python -B scripts/org_bus.py --self-test && python -B scripts/gh_board.py --self-test && python -B hooks/guard_universal_safety.py --self-test) >"$LOG_DIR/static-parity-and-selftests.log" 2>&1 &
+          PID_PARITY=$!
 
-      - name: Run Borax stub audit
-        run: python -B scripts/borax_stub_audit.py --strict --json
+          if wait "$PID_HYGIENE"; then RC_HYGIENE=0; else RC_HYGIENE=$?; fi
+          if wait "$PID_BORAX"; then RC_BORAX=0; else RC_BORAX=$?; fi
+          if wait "$PID_ANTI_THEATER"; then RC_ANTI_THEATER=0; else RC_ANTI_THEATER=$?; fi
+          if wait "$PID_PARITY"; then RC_PARITY=0; else RC_PARITY=$?; fi
 
-      - name: Run anti-theater guard (strict)
-        run: PYTHONPATH="" python -B scripts/anti_theater_guard.py --strict --format json
+          FAILED=0
+          for entry in \
+            "hygiene:$RC_HYGIENE:$LOG_DIR/static-hygiene.log" \
+            "borax:$RC_BORAX:$LOG_DIR/static-borax.log" \
+            "anti-theater:$RC_ANTI_THEATER:$LOG_DIR/static-anti-theater.log" \
+            "parity-and-selftests:$RC_PARITY:$LOG_DIR/static-parity-and-selftests.log"; do
+            LANE="${entry%%:*}"
+            REST="${entry#*:}"
+            RC="${REST%%:*}"
+            LOG_FILE="${REST#*:}"
+            echo "=== static lane: $LANE (exit $RC) ==="
+            if [ -f "$LOG_FILE" ]; then
+              cat "$LOG_FILE"
+            fi
+            if [ "$RC" -ne 0 ]; then
+              FAILED=1
+            fi
+          done
+
+          exit "$FAILED"
 
       - name: Immutable Rails Guard
         env:
@@ -248,10 +321,11 @@ jobs:
           cache: pip
 
       - name: Install Fractalpus and dev dependencies
-        run: python -m pip install -e ".[dev]"
+        run: PIP_DISABLE_PIP_VERSION_CHECK=1 python -m pip install -e ".[dev]"
 
       - name: Run selected pytest suite (shard ${{ matrix.shard }}/${{ needs.classify-risk.outputs.shard_count }})
         env:
+          CI_PATH: ${{ needs.classify-risk.outputs.ci_path }}
           PYTEST_TARGETS: ${{ needs.classify-risk.outputs.pytest_targets }}
           SHARD: ${{ matrix.shard }}
           SHARD_COUNT: ${{ needs.classify-risk.outputs.shard_count }}
@@ -262,6 +336,7 @@ jobs:
           import sys
           from pathlib import Path
 
+          ci_path = os.environ.get("CI_PATH", "unknown")
           raw_targets = os.environ.get("PYTEST_TARGETS", "").strip()
           targets = raw_targets.split() if raw_targets else ["tests"]
           shard = int(os.environ.get("SHARD", "1"))
@@ -281,6 +356,7 @@ jobs:
               print(f"Shard {shard}/{shard_count} has 0 test files; skipping gracefully.")
               sys.exit(0)
 
+          print(f"CI path={ci_path} | shard={shard}/{shard_count} | files={len(shard_files)}")
           cmd = ["pytest", "-n", "auto", "--dist", "worksteal", "-q", *shard_files]
           sys.exit(subprocess.call(cmd))
           PY

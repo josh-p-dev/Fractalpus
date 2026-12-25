@@ -2,14 +2,16 @@
 
 Verifies three layers work together so repo-wide invariants cannot be bypassed:
 1. ``.github/workflows/ci.yml`` (``fast-gate-static``) runs ungated, installs
-   ``.[dev]``, runs all 5 invariant tests, and checks immutable rails.
+   ``.[dev]``, runs all 6 static invariant tests (including
+   ``tests/test_no_bare_scripts_import.py``), and checks immutable rails.
 2. ``scripts/ci_router.py`` injects ``ALWAYS_ON_INVARIANT_TESTS`` into
    ``ast_scoped`` Python PR selections while keeping ``docs_release_fast``
    clean and handling synthetic repos without those files.
-3. ``fractalpus/smartscripts/fleet_ops.py`` (``pre-pr-verify``) runs all 5
-   pre-push gates plus ``git diff --stat``, fails closed on every single gate,
-   supports ``skip_pytest=True`` and deduplicated custom ``pytest_targets``,
-   and passes a live smoke run against the repository.
+3. ``fractalpus/smartscripts/fleet_ops.py`` (``pre-pr-verify``) runs all
+   pre-push gates (including both ``test_no_sys_path_mutations.py`` and
+   ``test_no_bare_scripts_import.py``) plus ``git diff --stat``, fails closed
+   on every single gate, supports ``skip_pytest=True`` and deduplicated custom
+   ``pytest_targets``, and passes a live smoke run against the repository.
 """
 
 from __future__ import annotations
@@ -37,6 +39,20 @@ EXPECTED_INVARIANT_TESTS: tuple[str, ...] = (
     "tests/test_release_parity_workflow.py",
 )
 
+FAST_GATE_STATIC_INVARIANT_TESTS: tuple[str, ...] = (
+    "tests/test_no_sys_path_mutations.py",
+    "tests/test_no_bare_scripts_import.py",
+    "tests/test_packaging_and_hygiene.py",
+    "tests/test_hook_contract_parity.py",
+    "tests/test_ops_config_override_isolation.py",
+    "tests/test_release_parity_workflow.py",
+)
+
+PRE_PR_INVARIANT_TESTS: tuple[str, ...] = (
+    "tests/test_no_sys_path_mutations.py",
+    "tests/test_no_bare_scripts_import.py",
+)
+
 # Pure docs/markdown changes intentionally keep packaging hygiene, NOT the
 # other four code/hook/config/workflow invariant tests.
 NON_DOCS_INVARIANT_TESTS: tuple[str, ...] = tuple(
@@ -45,6 +61,7 @@ NON_DOCS_INVARIANT_TESTS: tuple[str, ...] = tuple(
 
 GATE_MATCHERS: tuple[tuple[str, str], ...] = (
     ("pytest_invariants", "test_no_sys_path_mutations.py"),
+    ("pytest_bare_scripts_import", "test_no_bare_scripts_import.py"),
     ("public_hygiene", "check_public_hygiene.py"),
     ("borax_stub_audit", "borax_stub_audit.py"),
     ("anti_theater_guard", "anti_theater_guard.py"),
@@ -104,7 +121,7 @@ def _create_invariant_stub_files(repo: Path) -> None:
 
 
 def test_ci_workflow_invariant_files_exist() -> None:
-    missing = [rel for rel in EXPECTED_INVARIANT_TESTS if not (REPO_ROOT / rel).is_file()]
+    missing = [rel for rel in FAST_GATE_STATIC_INVARIANT_TESTS if not (REPO_ROOT / rel).is_file()]
     assert not missing, f"Expected invariant test files missing: {missing}"
 
 
@@ -123,12 +140,12 @@ def test_fast_gate_static_has_no_needs_and_installs_dev_extras() -> None:
     )
 
 
-def test_fast_gate_static_runs_all_five_invariants_and_immutable_rails() -> None:
+def test_fast_gate_static_runs_all_six_invariants_and_immutable_rails() -> None:
     workflow_text = CI_WORKFLOW.read_text(encoding="utf-8")
     job_text = _extract_job_block(workflow_text, "fast-gate-static")
 
     parallel_step = _extract_step_block(job_text, "Run static gates in parallel")
-    for inv_path in EXPECTED_INVARIANT_TESTS:
+    for inv_path in FAST_GATE_STATIC_INVARIANT_TESTS:
         assert inv_path in parallel_step, (
             f"fast-gate-static parallel step must run {inv_path}"
         )
@@ -335,6 +352,14 @@ def test_pre_pr_verify_fails_closed_on_each_single_gate(
     assert _cmd_matches(receipt.outputs["failed_cmd"], token)
 
 
+def test_pre_pr_verify_spec_describes_both_static_invariants() -> None:
+    spec = fleet_ops.get_fleet_spec("pre-pr-verify")
+    for inv_path in PRE_PR_INVARIANT_TESTS:
+        assert Path(inv_path).name in spec.description, (
+            f"pre-pr-verify description must mention {Path(inv_path).name}: {spec.description}"
+        )
+
+
 def test_pre_pr_verify_skip_pytest_omits_pytest_but_runs_other_gates(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -358,7 +383,7 @@ def test_pre_pr_verify_skip_pytest_omits_pytest_but_runs_other_gates(
         f"skip_pytest=True must omit pytest, got: {recorded}"
     )
     for gate_name, token in GATE_MATCHERS:
-        if gate_name == "pytest_invariants":
+        if gate_name in {"pytest_invariants", "pytest_bare_scripts_import"}:
             continue
         assert any(_cmd_matches(cmd, token) for cmd in recorded), (
             f"skip_pytest=True must still run {gate_name} ({token}): {recorded}"
@@ -370,9 +395,10 @@ def test_pre_pr_verify_custom_pytest_targets_prepends_invariant_and_dedups(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo = tmp_path / "repo"
-    inv_file = repo / "tests" / "test_no_sys_path_mutations.py"
-    inv_file.parent.mkdir(parents=True)
-    inv_file.write_text("def test_ok() -> None:\n    assert True\n", encoding="utf-8")
+    for inv_rel in PRE_PR_INVARIANT_TESTS:
+        inv_file = repo / inv_rel
+        inv_file.parent.mkdir(parents=True, exist_ok=True)
+        inv_file.write_text("def test_ok() -> None:\n    assert True\n", encoding="utf-8")
 
     lock = threading.Lock()
     recorded: list[list[str]] = []
@@ -385,7 +411,13 @@ def test_pre_pr_verify_custom_pytest_targets_prepends_invariant_and_dedups(
     monkeypatch.setattr(fleet_ops, "_run_cmd", _stub_run_cmd)
     result = fleet_ops._fleet_pre_pr_checks(
         repo_root=str(repo),
-        pytest_targets=["tests/test_alpha.py", "tests/test_no_sys_path_mutations.py", "tests/test_beta.py", "tests/test_alpha.py"],
+        pytest_targets=[
+            "tests/test_alpha.py",
+            "tests/test_no_sys_path_mutations.py",
+            "tests/test_no_bare_scripts_import.py",
+            "tests/test_beta.py",
+            "tests/test_alpha.py",
+        ],
         dry_run=False,
     )
     assert result["exit_code"] == 0
@@ -396,6 +428,7 @@ def test_pre_pr_verify_custom_pytest_targets_prepends_invariant_and_dedups(
     target_args = [tok for tok in pytest_cmds[0] if tok.startswith("tests/")]
     assert target_args == [
         "tests/test_no_sys_path_mutations.py",
+        "tests/test_no_bare_scripts_import.py",
         "tests/test_alpha.py",
         "tests/test_beta.py",
     ]

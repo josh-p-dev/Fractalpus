@@ -24,10 +24,12 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
+import contextlib
 import datetime as _dt
 import fnmatch
 from functools import lru_cache
 import importlib.util
+import io
 import json
 import pathlib
 import re
@@ -3306,8 +3308,24 @@ def cmd_roadmap_export(args: argparse.Namespace) -> int:
     return 0
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="Fractalpus Jira-Grade GitHub Epic & Ticket CLI")
+def _build_parser(prog: str | None = None) -> argparse.ArgumentParser:
+    if prog is not None:
+        resolved_prog: str | None = prog
+    else:
+        raw_argv0 = (sys.argv[0] or "") if sys.argv else ""
+        base_name = raw_argv0.strip().replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].strip()
+        base_lower = base_name.lower()
+        if (
+            base_lower in ("fractalpus", "fractalpus.exe", "fractalpus_cli.py")
+            or base_lower.startswith("fractalpus board")
+        ):
+            resolved_prog = "fractalpus board"
+        else:
+            resolved_prog = None
+    ap = argparse.ArgumentParser(
+        prog=resolved_prog,
+        description="Fractalpus Jira-Grade GitHub Epic & Ticket CLI",
+    )
     ap.add_argument("--self-test", action="store_true")
     sub = ap.add_subparsers(dest="cmd")
 
@@ -3927,12 +3945,15 @@ def _run_self_test() -> int:
                 }
             }
         }
-    with warnings.catch_warnings(record=True) as caught_w:
+    captured_err = io.StringIO()
+    with warnings.catch_warnings(record=True) as caught_w, contextlib.redirect_stderr(captured_err):
         warnings.simplefilter("always")
         meta = fetch_paginated_issues("acme/demo", max_pages=1, return_meta=True, gql=_mock_trunc_gql)
     assert isinstance(meta, dict) and meta["truncated"] is True and meta["pages_fetched"] == 1 and meta["end_cursor"] == "cur-1"
     assert meta["issues"][0]["comments"] == [{"body": format_relation_entry("depends_on", 501)}]
     assert any(issubclass(w.category, RuntimeWarning) and "max_pages" in str(w.message) for w in caught_w)
+    captured_err_text = captured_err.getvalue()
+    assert "WARNING:" in captured_err_text and "max_pages=1" in captured_err_text, captured_err_text
 
     fetch_calls: list[list[str]] = []
     orig_run_gh_sec7 = globals()["run_gh"]

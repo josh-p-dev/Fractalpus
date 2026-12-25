@@ -7,11 +7,13 @@ Pure Python stdlib. Security guarantees:
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
 import shutil
 import stat
+import subprocess
 import tempfile
 import time
 import uuid
@@ -19,6 +21,11 @@ from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+
+try:
+    from scripts import config_loader as _config_loader
+except ImportError:
+    _config_loader = None  # type: ignore[assignment]
 
 try:
     from scripts.peer_reviewer import detect_peer_reviewers
@@ -140,16 +147,220 @@ _PY_SCAN_SKIP_DIRS: frozenset[str] = frozenset({
     ".pytest_cache",
     ".mypy_cache",
     ".ruff_cache",
+    ".next",
 })
 
+_PYTHON_MARKERS: frozenset[str] = frozenset({
+    "pyproject.toml",
+    "setup.py",
+    "setup.cfg",
+    "requirements.txt",
+})
+_NODE_MARKERS: frozenset[str] = frozenset({
+    "package.json",
+    "tsconfig.json",
+})
+_NODE_EXTS: tuple[str, ...] = (".ts", ".tsx", ".js", ".mjs")
 
-def _has_python_source(
+
+def _deep_merge_dicts(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(base)
+    for key, val in override.items():
+        if isinstance(val, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge_dicts(merged[key], val)
+        else:
+            merged[key] = val
+    return merged
+
+
+def _normalize_git_repo_root(repo_root: Path) -> Path:
+    """Normalize a path inside a git repository or linked worktree to its top-level root."""
+    cur = Path(repo_root).expanduser().resolve()
+    if cur.is_file():
+        cur = cur.parent
+    for anc in (cur, *cur.parents):
+        if (anc / ".git").exists():
+            return anc
+    if os.environ.get("GIT_DIR") or os.environ.get("GIT_WORK_TREE"):
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(cur), "rev-parse", "--show-toplevel"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return Path(proc.stdout.strip()).resolve()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return cur
+
+
+_PRIMARY_REPO_ROOT_CACHE: dict[tuple[str, int | None, str], Path | None] = {}
+
+
+def _resolve_primary_repo_root_safe(repo_root: Path) -> Path | None:
+    """Resolve the primary repo root for a linked worktree, if applicable."""
+    norm_root = _normalize_git_repo_root(repo_root)
+    dot_git = norm_root / ".git"
+    git_dir_env = os.environ.get("GIT_DIR") or ""
+    if not dot_git.is_file() and not git_dir_env:
+        return None
+    try:
+        dot_git_mtime_ns: int | None = dot_git.stat().st_mtime_ns
+    except OSError:
+        dot_git_mtime_ns = None
+    cache_key = (str(norm_root), dot_git_mtime_ns, git_dir_env)
+    if cache_key in _PRIMARY_REPO_ROOT_CACHE:
+        return _PRIMARY_REPO_ROOT_CACHE[cache_key]
+
+    result: Path | None = None
+    primary_fn = getattr(_config_loader, "resolve_primary_repo_root", None) if _config_loader is not None else None
+    if callable(primary_fn):
+        try:
+            primary = primary_fn(norm_root)
+            if primary is not None:
+                p = Path(primary).resolve()
+                if p != norm_root and p.is_dir():
+                    result = p
+        except Exception:
+            pass
+    if result is None and dot_git.is_file():
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(norm_root), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                raw_common = Path(proc.stdout.strip())
+                common_dir = raw_common.resolve() if raw_common.is_absolute() else (norm_root / raw_common).resolve()
+                if common_dir.is_dir() and common_dir.name == ".git":
+                    candidate = common_dir.parent
+                    if candidate != norm_root and (candidate / ".git").is_dir():
+                        result = candidate
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+    if len(_PRIMARY_REPO_ROOT_CACHE) >= 128:
+        _PRIMARY_REPO_ROOT_CACHE.clear()
+    _PRIMARY_REPO_ROOT_CACHE[cache_key] = result
+    return result
+
+
+def _resolve_ops_dir(repo_root: Path, *, filename: str | None = None) -> Path:
+    """Resolve ``.ops/`` for a repo or linked worktree, preferring worktree-local overrides.
+
+    Uses ``scripts.config_loader.resolve_ops_root`` when available; otherwise falls back
+    to worktree-aware ``--git-common-dir`` / ``resolve_primary_repo_root`` resolution.
+    """
+    norm_root = _normalize_git_repo_root(Path(repo_root).expanduser().resolve())
+    local_ops = norm_root / ".ops"
+    if not (norm_root / ".git").is_file() and not os.environ.get("GIT_DIR"):
+        return local_ops
+
+    external_resolver = getattr(_config_loader, "resolve_ops_root", None) if _config_loader is not None else None
+    if callable(external_resolver):
+        try:
+            resolved = external_resolver(norm_root, filename=filename)
+            if resolved is not None:
+                return Path(resolved)
+        except Exception:
+            pass
+
+    if filename is not None and (local_ops / filename).exists():
+        return local_ops
+
+    primary_root = _resolve_primary_repo_root_safe(norm_root)
+    if primary_root is not None:
+        primary_ops = primary_root / ".ops"
+        if filename is not None:
+            if (primary_ops / filename).exists():
+                return primary_ops
+        else:
+            if not local_ops.is_dir() and primary_ops.is_dir():
+                return primary_ops
+            if local_ops.is_dir():
+                return local_ops
+
+    return local_ops
+
+
+def _read_effective_ops_config(repo_root: Path) -> dict[str, Any]:
+    """Read ``.ops/fractalpus.json``, merging primary and worktree-local overrides if both exist."""
+    norm_root = _normalize_git_repo_root(Path(repo_root).expanduser().resolve())
+    resolved_ops = _resolve_ops_dir(norm_root, filename="fractalpus.json")
+    resolved_cfg = _read_json_safe(resolved_ops / "fractalpus.json")
+    primary_root = _resolve_primary_repo_root_safe(norm_root)
+    if primary_root is not None and resolved_ops == norm_root / ".ops":
+        primary_cfg = _read_json_safe(primary_root / ".ops" / "fractalpus.json")
+        if primary_cfg and resolved_cfg:
+            return _deep_merge_dicts(primary_cfg, resolved_cfg)
+        return resolved_cfg or primary_cfg
+    return resolved_cfg
+
+
+def resolve_repo_config_version(repo_root: Path) -> dict[str, str]:
+    """Resolve config and lock version metadata via worktree-aware ``.ops/`` inheritance."""
+    norm_root = _normalize_git_repo_root(Path(repo_root).expanduser().resolve())
+    cfg = _read_effective_ops_config(norm_root)
+    lock_ops = _resolve_ops_dir(norm_root, filename="fractalpus.lock.json")
+    lock = _read_json_safe(lock_ops / "fractalpus.lock.json")
+
+    schema_ver = str(cfg.get("schema_version") or "").strip()
+    lock_ver = str(
+        lock.get("installed_version")
+        or lock.get("lock_version")
+        or lock.get("version")
+        or ""
+    ).strip()
+    lock_schema_ver = str(lock.get("schema_version") or "").strip()
+
+    return {
+        "schema_version": schema_ver,
+        "lock_version": lock_ver,
+        "lock_schema_version": lock_schema_ver,
+    }
+
+
+def probe_worktree_gc_subsystem(
+    repo_root: Path | None = None,
+    *,
+    find_spec: Callable[[str], Any] = importlib.util.find_spec,
+) -> dict[str, Any]:
+    """Probe wheel-safe availability of the packaged ``fractalpus.worktree_ops`` subsystem."""
+    _ = repo_root
+    spec = None
+    try:
+        spec = find_spec("fractalpus.worktree_ops")
+    except (ImportError, ValueError, ModuleNotFoundError):
+        spec = None
+    sibling_exists = (Path(__file__).resolve().parent / "worktree_ops.py").is_file()
+    available = spec is not None or sibling_exists
+    return {
+        "available": available,
+        "enabled": available,
+        "host_supported": True,
+        "reason": "module present" if available else "module not found",
+        "module": "fractalpus.worktree_ops",
+    }
+
+
+def _scan_repo_languages(
     repo_root: Path,
     *,
     max_depth: int = 3,
-    max_entries: int = 200,
-) -> bool:
-    """Return True if any ``.py`` file exists within bounded depth/entry limits."""
+    max_entries: int = 2000,
+) -> dict[str, bool]:
+    """Detect Python, Rust, Node/TS, and Go across bounded nested directories."""
+    found = {
+        "python": False,
+        "rust": False,
+        "node_ts": False,
+        "go": False,
+    }
     queue: deque[tuple[Path, int]] = deque([(repo_root, 0)])
     visited = 0
     while queue and visited < max_entries:
@@ -159,12 +370,20 @@ def _has_python_source(
                 for entry in it:
                     visited += 1
                     if visited > max_entries:
-                        return False
+                        return found
                     name = entry.name
                     try:
                         if entry.is_file(follow_symlinks=False):
-                            if name.endswith(".py"):
-                                return True
+                            if not found["python"] and (name in _PYTHON_MARKERS or name.endswith(".py")):
+                                found["python"] = True
+                            if not found["rust"] and (name == "Cargo.toml" or name.endswith(".rs")):
+                                found["rust"] = True
+                            if not found["node_ts"] and (name in _NODE_MARKERS or name.endswith(_NODE_EXTS)):
+                                found["node_ts"] = True
+                            if not found["go"] and (name == "go.mod" or name.endswith(".go")):
+                                found["go"] = True
+                            if all(found.values()):
+                                return found
                         elif depth < max_depth and name not in _PY_SCAN_SKIP_DIRS:
                             if entry.is_dir(follow_symlinks=False):
                                 queue.append((Path(entry.path), depth + 1))
@@ -172,7 +391,17 @@ def _has_python_source(
                         continue
         except OSError:
             continue
-    return False
+    return found
+
+
+def _has_python_source(
+    repo_root: Path,
+    *,
+    max_depth: int = 3,
+    max_entries: int = 2000,
+) -> bool:
+    """Return True if any Python manifest or ``.py`` file exists within bounded limits."""
+    return _scan_repo_languages(repo_root, max_depth=max_depth, max_entries=max_entries)["python"]
 
 
 def _detect_repo_signals(repo_root: Path) -> dict[str, Any]:
@@ -185,18 +414,13 @@ def _detect_repo_signals(repo_root: Path) -> dict[str, Any]:
             if p.is_file() and p.suffix in {".yml", ".yaml"}
         )
 
-    languages: list[str] = []
-    is_python = any(
-        (repo_root / name).is_file()
-        for name in ("pyproject.toml", "setup.py", "setup.cfg", "requirements.txt")
-    ) or _has_python_source(repo_root)
-    is_rust = (repo_root / "Cargo.toml").is_file()
-    is_node = any(
-        (repo_root / name).is_file()
-        for name in ("package.json", "tsconfig.json")
-    )
-    is_go = (repo_root / "go.mod").is_file()
+    lang_flags = _scan_repo_languages(repo_root)
+    is_python = lang_flags["python"]
+    is_rust = lang_flags["rust"]
+    is_node = lang_flags["node_ts"]
+    is_go = lang_flags["go"]
 
+    languages: list[str] = []
     if is_python:
         languages.append("python")
     if is_rust:
@@ -206,8 +430,10 @@ def _detect_repo_signals(repo_root: Path) -> dict[str, Any]:
     if is_go:
         languages.append("go")
 
-    has_ops_config = (repo_root / ".ops" / "fractalpus.json").is_file()
+    has_ops_config = (_resolve_ops_dir(repo_root, filename="fractalpus.json") / "fractalpus.json").is_file()
     has_agents_md = (repo_root / "AGENTS.md").is_file()
+    has_graveyard = (_resolve_ops_dir(repo_root, filename="graveyard.jsonl") / "graveyard.jsonl").is_file()
+    has_routing_ledger = (_resolve_ops_dir(repo_root, filename="routing_ledger.jsonl") / "routing_ledger.jsonl").is_file()
 
     return {
         "languages": languages,
@@ -221,8 +447,8 @@ def _detect_repo_signals(repo_root: Path) -> dict[str, Any]:
         "fractalpus_cartridge": has_ops_config and has_agents_md,
         "has_ops_config": has_ops_config,
         "has_agents_md": has_agents_md,
-        "has_graveyard": (repo_root / ".ops" / "graveyard.jsonl").is_file(),
-        "has_routing_ledger": (repo_root / ".ops" / "routing_ledger.jsonl").is_file(),
+        "has_graveyard": has_graveyard,
+        "has_routing_ledger": has_routing_ledger,
     }
 
 
@@ -270,17 +496,23 @@ def probe_environment(
         }
 
     repo_signals = _detect_repo_signals(root)
+    repo_config_version = resolve_repo_config_version(root)
+    subsystems = {
+        "worktree_gc": probe_worktree_gc_subsystem(root),
+    }
     detected_harnesses = sorted(k for k, v in harnesses.items() if v["detected"])
     available_toolchains = sorted(k for k, v in toolchains.items() if v["available"])
 
     return {
         "schema_version": "1.0",
         "repo_name": root.name,
+        "repo_config_version": repo_config_version,
         "harnesses": harnesses,
         "detected_harnesses": detected_harnesses,
         "toolchains": toolchains,
         "available_toolchains": available_toolchains,
         "repo_signals": repo_signals,
+        "subsystems": subsystems,
     }
 
 
@@ -303,7 +535,7 @@ def analyze_primitive_gaps(
     root = Path(repo_root).expanduser().resolve()
     probe = env_probe if isinstance(env_probe, dict) else probe_environment(root)
     signals = probe.get("repo_signals") if isinstance(probe.get("repo_signals"), dict) else _detect_repo_signals(root)
-    cfg = _read_json_safe(root / ".ops" / "fractalpus.json")
+    cfg = _read_effective_ops_config(root)
     agents_text = ""
     agents_path = root / "AGENTS.md"
     if agents_path.is_file():
@@ -376,7 +608,8 @@ def analyze_primitive_gaps(
         )
 
     # 3. worktree_gc (implemented in fractalpus/worktree_ops.py)
-    if "worktree" in wf_blob or (root / ".ops" / "worktree_gc.json").is_file():
+    wt_gc_ops = _resolve_ops_dir(root, filename="worktree_gc.json")
+    if "worktree" in wf_blob or (wt_gc_ops / "worktree_gc.json").is_file():
         _add(
             "p2",
             "worktree_gc",
@@ -437,7 +670,8 @@ def analyze_primitive_gaps(
         )
 
     # 6. budget_ledger
-    if (root / ".ops" / "budget_ledger.jsonl").is_file() or (cfg.get("budget_ledger") or {}).get("enabled"):
+    budget_ops = _resolve_ops_dir(root, filename="budget_ledger.jsonl")
+    if (budget_ops / "budget_ledger.jsonl").is_file() or (cfg.get("budget_ledger") or {}).get("enabled"):
         _add(
             "p2",
             "budget_ledger",
@@ -507,7 +741,8 @@ def analyze_primitive_gaps(
         )
 
     # 9. cul_visual_qa
-    if (cfg.get("cul") or {}).get("enabled") or (root / ".ops" / "cul.json").is_file():
+    cul_ops = _resolve_ops_dir(root, filename="cul.json")
+    if (cfg.get("cul") or {}).get("enabled") or (cul_ops / "cul.json").is_file():
         _add(
             "p2",
             "cul_visual_qa",
@@ -931,13 +1166,15 @@ def build_action_time_capability_index(
     roles, and tools by situational relevance.
     """
     t0 = time.perf_counter()
-    root = Path(repo_root).expanduser().resolve()
-    ops_dir = root / ".ops"
+    root = _normalize_git_repo_root(Path(repo_root).expanduser().resolve())
+    local_ops_dir = root / ".ops"
+    primary_root = _resolve_primary_repo_root_safe(root)
+    primary_ops_dir = (primary_root / ".ops") if primary_root is not None else None
 
-    # 1. Scan .ops/smartscripts/
+    # 1. Scan .ops/smartscripts/ (worktree-local overrides primary)
     smartscripts: list[dict[str, Any]] = []
     smartscripts_meta: dict[str, str] = {}
-    smartscripts_dir = ops_dir / "smartscripts"
+    smartscripts_dir = _resolve_ops_dir(root, filename="smartscripts") / "smartscripts"
     if smartscripts_dir.is_dir():
         for entry in sorted(smartscripts_dir.iterdir(), key=lambda p: p.name):
             if not entry.is_dir() or entry.name.startswith("."):
@@ -977,10 +1214,19 @@ def build_action_time_capability_index(
                 if x
             )
 
-    # 2. Scan config (fractalpus.config.json + .ops/fractalpus.json override)
+    # 2. Scan config (fractalpus.config.json + primary .ops/fractalpus.json + local .ops/fractalpus.json)
     capabilities: dict[str, bool] = {}
     loaded_cfgs: list[dict[str, Any]] = []
-    for cfg_path in (root / "fractalpus.config.json", ops_dir / "fractalpus.json"):
+    cfg_paths: list[Path] = [root / "fractalpus.config.json"]
+    if primary_ops_dir is not None and primary_ops_dir != local_ops_dir:
+        cfg_paths.append(primary_ops_dir / "fractalpus.json")
+    resolved_cfg_path = _resolve_ops_dir(root, filename="fractalpus.json") / "fractalpus.json"
+    if resolved_cfg_path not in cfg_paths:
+        cfg_paths.append(resolved_cfg_path)
+    local_cfg_path = local_ops_dir / "fractalpus.json"
+    if local_cfg_path not in cfg_paths:
+        cfg_paths.append(local_cfg_path)
+    for cfg_path in cfg_paths:
         cfg = _read_json_safe(cfg_path)
         if not cfg:
             continue
@@ -996,15 +1242,22 @@ def build_action_time_capability_index(
                 capabilities[str(k)] = v
 
     # 3. Summarize .ops/capability_ledger.jsonl (tail-bounded + mtime/size cached)
-    ledger_summary = _read_ledger_summary_fast(ops_dir / "capability_ledger.jsonl")
+    ledger_ops_dir = _resolve_ops_dir(root, filename="capability_ledger.jsonl")
+    ledger_summary = _read_ledger_summary_fast(ledger_ops_dir / "capability_ledger.jsonl")
 
     # 3b. Resolve peer_reviewers config & availability (opt-in auto-leverage)
     peer_cfg: dict[str, Any] = {}
+    override_ops_dirs = [local_ops_dir]
+    if primary_ops_dir is not None and primary_ops_dir != local_ops_dir:
+        override_ops_dirs.append(primary_ops_dir)
     has_external_cfg_override = bool(
         os.environ.get("FRACTALPUS_CONFIG")
         or os.environ.get("FRACTALPUS_USER_CONFIG")
-        or (ops_dir / "fractalpus.local.json").is_file()
-        or (ops_dir / "ORG_CONFIG.json").is_file()
+        or any(
+            (d / fname).is_file()
+            for d in override_ops_dirs
+            for fname in ("fractalpus.local.json", "ORG_CONFIG.json")
+        )
     )
     if has_external_cfg_override and callable(resolve_peer_reviewers_config):
         try:
@@ -1107,7 +1360,8 @@ def build_action_time_capability_index(
                     candidates.append(
                         _score_capability(entry.name, "skill", "available", head, ctx_tokens, ctx_blob)
                     )
-        for roles_dir in (root / "pcp" / "roles", ops_dir / "roles"):
+        ops_roles_dir = _resolve_ops_dir(root, filename="roles") / "roles"
+        for roles_dir in (root / "pcp" / "roles", ops_roles_dir):
             if roles_dir.is_dir():
                 for entry in roles_dir.iterdir():
                     if (time.perf_counter() - t0) * 1000.0 > budget_ms * 0.85:

@@ -677,7 +677,7 @@ def resolve_blackboard_dir(
     blackboard_dir: str = "",
     cwd: pathlib.Path | None = None,
 ) -> pathlib.Path:
-    """Order: --blackboard-dir -> <ops_dir>/blackboard -> config ops_runtime_dir/blackboard -> <cwd>/.ops/blackboard."""
+    """Order: --blackboard-dir -> <ops_dir>/blackboard -> config ops_runtime_dir/blackboard -> resolve_ops_root(<cwd>)/blackboard."""
     if str(blackboard_dir or "").strip():
         return pathlib.Path(blackboard_dir).resolve()
     if str(ops_dir or "").strip():
@@ -687,7 +687,7 @@ def resolve_blackboard_dir(
     runtime_dir = str(paths.get("ops_runtime_dir") or "").strip()
     if runtime_dir:
         return pathlib.Path(runtime_dir).resolve() / "blackboard"
-    return base_cwd / ".ops" / "blackboard"
+    return config_loader.resolve_ops_root(base_cwd) / "blackboard"
 
 
 def _blackboard_sort_key(data: dict[str, Any], filename: str) -> tuple[str, int, int, int, str]:
@@ -1214,7 +1214,7 @@ def resolve_graveyard_path(
     """Resolve append-only `.ops/graveyard.jsonl` path for a repository root."""
     if graveyard_path is not None and str(graveyard_path).strip():
         return pathlib.Path(graveyard_path).resolve()
-    return pathlib.Path(repo_root).resolve() / GRAVEYARD_JSONL_RELPATH
+    return config_loader.resolve_ops_root(repo_root) / "graveyard.jsonl"
 
 
 def resolve_graveyard_index_path(
@@ -1225,7 +1225,7 @@ def resolve_graveyard_index_path(
     """Resolve compiled `.ops/graveyard_scars_index.json` path for a repository root."""
     if index_path is not None and str(index_path).strip():
         return pathlib.Path(index_path).resolve()
-    return pathlib.Path(repo_root).resolve() / GRAVEYARD_INDEX_RELPATH
+    return config_loader.resolve_ops_root(repo_root) / "graveyard_scars_index.json"
 
 
 def _clean_tags(tags: Sequence[str] | None) -> list[str]:
@@ -2700,15 +2700,16 @@ def promote_candidates(
     root = pathlib.Path(repo_root).resolve()
     gy_path = resolve_graveyard_path(root, graveyard_path=graveyard_path)
     idx_path = resolve_graveyard_index_path(root, index_path=index_path)
+    ops_root = config_loader.resolve_ops_root(root)
     cand_path = (
         pathlib.Path(candidates_path).resolve()
         if candidates_path is not None
-        else root / DEFAULT_FRICTION_CANDIDATES_RELPATH
+        else ops_root / "runtime" / "friction_candidates.jsonl"
     )
     ev_path = (
         pathlib.Path(events_path).resolve()
         if events_path is not None
-        else root / DEFAULT_RSI_EVENTS_RELPATH
+        else ops_root / "rsi" / "events.jsonl"
     )
 
     jev_used = False
@@ -3459,7 +3460,10 @@ def discover_graveyard_paths(
     runtime_dir = _resolve_ops_runtime_dir(root, ops_runtime_dir)
     home = pathlib.Path(home_dir) if home_dir is not None else pathlib.Path.home()
 
-    raw_candidates: list[pathlib.Path] = [root / GRAVEYARD_JSONL_RELPATH]
+    raw_candidates: list[pathlib.Path] = [
+        config_loader.resolve_ops_root(root) / "graveyard.jsonl",
+        root / GRAVEYARD_JSONL_RELPATH,
+    ]
     if runtime_dir is not None and str(runtime_dir).strip():
         raw_candidates.append(runtime_dir / GRAVEYARD_JSONL_RELPATH)
         raw_candidates.append(runtime_dir / "graveyard.jsonl")
@@ -3489,7 +3493,11 @@ def seed_graveyard_entry(
     if rec_id == "unknown":
         raise ValueError("graveyard entry must have a non-empty id/scar_id/target_id/entry_id")
 
-    target = pathlib.Path(path) if path is not None else pathlib.Path(repo_root) / GRAVEYARD_JSONL_RELPATH
+    target = (
+        pathlib.Path(path)
+        if path is not None
+        else config_loader.resolve_ops_root(repo_root) / "graveyard.jsonl"
+    )
     if target.is_file():
         existing, _ = load_graveyard_entries(target)
         if any(_entry_id(item) == rec_id for item in existing):
@@ -3529,7 +3537,9 @@ def query_graveyard_recall(
         sources_checked.extend(str(p) for p in candidates)
         existing_candidates = [p for p in candidates if p.is_file()]
         if not existing_candidates:
-            warnings.append(f"missing graveyard file: {root / GRAVEYARD_JSONL_RELPATH}")
+            warnings.append(
+                f"missing graveyard file: {config_loader.resolve_ops_root(root) / 'graveyard.jsonl'}"
+            )
         else:
             seen_ids: set[str] = set()
             for candidate in existing_candidates:
@@ -4034,7 +4044,7 @@ def consult_prior_art(
     gy_path = (
         pathlib.Path(graveyard_path)
         if graveyard_path is not None
-        else root_path / DEFAULT_GRAVEYARD_RELPATH
+        else config_loader.resolve_ops_root(root_path) / "graveyard.jsonl"
     )
 
     warnings: list[str] = []

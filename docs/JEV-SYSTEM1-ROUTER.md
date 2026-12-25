@@ -31,7 +31,7 @@ This document describes the three System-1 routing and self-repair components in
 
 ### 2.1 `scripts/jev_gates.py` (`_build_arg_parser`, `scripts/jev_gates.py:1290-1320`)
 - **Top-level flags**:
-  - `--live`: Invoke the live Jev API (defaults to dry-run with zero network).
+  - `--live`: Invoke the live hosted Typesafe AI Jev API (`https://api.typesafe.ai`, model `jev-1.16.0`; defaults to dry-run offline heuristics with zero network).
   - `--model`: Model identifier (default: `jev_adapter.DEFAULT_MODEL`).
   - `--base-url`: API base URL (default: `jev_adapter.DEFAULT_BASE_URL`).
 - **Subcommands**:
@@ -61,7 +61,7 @@ This document describes the three System-1 routing and self-repair components in
 ### 2.3 `fractalpus/cul/visual_repair.py` (`_build_cli_parser`, `fractalpus/cul/visual_repair.py:494-507`)
 - `--demo`: Run visual repair demo.
 - `--out-dir`: Output directory for demo artifacts (default: `artifacts/visual_repair_demo`).
-- `--offline`: Use deterministic local `jev-1.16.0` simulator instead of live endpoint.
+- `--offline`: Use deterministic offline heuristic simulator instead of the live hosted `https://api.typesafe.ai` `jev-1.16.0` API endpoint.
 
 *(Note: `fractalpus/cul/visual_qa_engine.py` is a library module and exposes no `argparse` CLI.)*
 
@@ -94,4 +94,4 @@ This document describes the three System-1 routing and self-repair components in
 5. **Offline Deterministic Fallback**:
    - `jev_gates.py` defaults to dry-run heuristics (`_local_pr_gate_heuristic`, `_local_done_audit_heuristic`) with zero network calls.
    - `ci_router.py` runs `_deterministic_classify` (`live=False` default) and only optionally queries `jev_adapter.ask_pack` when `live=True and confidence < 0.75` (`scripts/ci_router.py:315-330`).
-   - `visual_repair.py` provides `--offline` (`_demo_ask_pack_factory`, `fractalpus/cul/visual_repair.py:357-405`) and automatically falls back to it if the live endpoint is unavailable during `run_visual_repair_demo` (`fractalpus/cul/visual_repair.py:452-463`).
+   - `visual_repair.py` provides `--offline` (`_demo_ask_pack_factory`, `fractalpus/cul/visual_repair.py:357-405`) and automatically falls back to deterministic offline heuristics if the live hosted Typesafe AI API endpoint is unavailable during `run_visual_repair_demo` (`fractalpus/cul/visual_repair.py:452-463`).

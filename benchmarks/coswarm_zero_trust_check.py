@@ -29,7 +29,7 @@ def _load_sibling_loader() -> Any:
     except ImportError:
         pass
 
-    loader_path = Path(__file__).resolve().parent / "_sibling_loader.py"
+    loader_path = Path(__file__).resolve().parent.parent / "scripts" / "_sibling_loader.py"
     key = "scripts._sibling_loader"
     existing = sys.modules.get(key)
     if existing is not None:

@@ -35,6 +35,7 @@ VALID_TOP_LEVEL_COMMANDS: frozenset[str] = frozenset({
     "vitals",
     "watch",
     "peer-review",
+    "capabilities",
 })
 
 VALID_BUS_SUBCOMMANDS: frozenset[str] = frozenset({

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -12,6 +13,9 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) in sys.path:
+    sys.path.remove(str(ROOT))
+sys.path.insert(0, str(ROOT))
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
@@ -245,6 +249,11 @@ def test_select_impacted_tests_unmatched_scoped_file_falls_back_to_tests() -> No
 
 def test_cli_select_tests_end_to_end(tmp_path: Path) -> None:
     gh_out = tmp_path / "github_output.txt"
+    existing_pp = os.environ.get("PYTHONPATH", "")
+    env = {
+        **os.environ,
+        "PYTHONPATH": f"{ROOT}{os.pathsep}{existing_pp}" if existing_pp else str(ROOT),
+    }
     proc = subprocess.run(
         [
             sys.executable,
@@ -256,6 +265,7 @@ def test_cli_select_tests_end_to_end(tmp_path: Path) -> None:
             "--github-output",
             str(gh_out),
         ],
+        env=env,
         capture_output=True,
         text=True,
         timeout=30,

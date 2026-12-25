@@ -9,10 +9,10 @@ import threading
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SCRIPT_PATH = REPO_ROOT / "scripts" / "rolling_ledger.py"
+SCRIPT_PATH = REPO_ROOT / "benchmarks" / "rolling_ledger.py"
 
 sys.path.insert(0, str(REPO_ROOT))
-from scripts import rolling_ledger  # noqa: E402
+from benchmarks import rolling_ledger  # noqa: E402
 
 
 def _seed_ledger(tmp_path: Path) -> Path:

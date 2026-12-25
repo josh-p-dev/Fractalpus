@@ -13,7 +13,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts import mutation_check  # noqa: E402
+from benchmarks import mutation_check  # noqa: E402
 
 
 def test_emit_summary_json_compact_sorted_and_exact_keys(
@@ -118,7 +118,7 @@ def test_emit_summary_human_readable_single_line(
 
 def test_cli_isolated_mode_help() -> None:
     proc = subprocess.run(
-        [sys.executable, "-I", "scripts/mutation_check.py", "--help"],
+        [sys.executable, "-I", "benchmarks/mutation_check.py", "--help"],
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
@@ -134,7 +134,7 @@ def test_cli_isolated_mode_summary_json_missing_file(tmp_path: Path) -> None:
         [
             sys.executable,
             "-I",
-            "scripts/mutation_check.py",
+            "benchmarks/mutation_check.py",
             "--file",
             str(missing),
             "--find",

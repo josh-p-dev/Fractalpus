@@ -1,4 +1,4 @@
-"""Tests for scripts/mutation_check.py (Wave 9 / Epic I / Issue #197)."""
+"""Tests for benchmarks/mutation_check.py (Wave 9 / Epic I / Issue #197)."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-SCRIPT_PATH = Path(__file__).resolve().parent.parent / "scripts" / "mutation_check.py"
+SCRIPT_PATH = Path(__file__).resolve().parent.parent / "benchmarks" / "mutation_check.py"
 
 
 def _sha256(path: Path) -> str:
@@ -360,7 +360,7 @@ def test_generate_ast_mutants_covers_all_fault_classes() -> None:
     """AST generator produces comparison, boolop, bool_const, arithmetic, return, and branch mutants."""
     if str(SCRIPT_PATH.parent.parent) not in sys.path:
         sys.path.insert(0, str(SCRIPT_PATH.parent.parent))
-    from scripts import mutation_check
+    from benchmarks import mutation_check
 
     src = (
         "def check(a, b):\n"

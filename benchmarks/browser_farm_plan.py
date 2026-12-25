@@ -85,7 +85,7 @@ def build_cleanup_receipt(plan: SlotPlan) -> CleanupReceipt:
         desktop_ids=desktop_ids,
         profile_dirs=profile_dirs,
         released_slot_ids=released_slot_ids,
-        command_hint=f"python scripts/browser_farm_plan.py cleanup --plan-file {plan.run_id}.plan.json --json",
+        command_hint=f"python benchmarks/browser_farm_plan.py cleanup --plan-file {plan.run_id}.plan.json --json",
         verified=False,
     )
 

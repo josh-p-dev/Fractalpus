@@ -1,4 +1,4 @@
-"""Unit tests for scripts.rolling_ledger."""
+"""Unit tests for benchmarks.rolling_ledger."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.rolling_ledger import (
+from benchmarks.rolling_ledger import (
     DEFAULT_BUDGET_TOKENS,
     VALID_TYPES,
     RollingLedger,
@@ -305,7 +305,7 @@ class TestRollingLedger(unittest.TestCase):
         _write_jsonl(self.ledger_path, original)
 
         with mock.patch(
-            "scripts.rolling_ledger.os.replace",
+            "benchmarks.rolling_ledger.os.replace",
             side_effect=OSError("simulated replace failure"),
         ):
             with self.assertRaises(OSError):

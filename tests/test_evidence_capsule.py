@@ -1,4 +1,4 @@
-"""Unit tests for scripts/evidence_capsule.py."""
+"""Unit tests for benchmarks/evidence_capsule.py."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.evidence_capsule import (
+from benchmarks.evidence_capsule import (
     EvidenceCapsule,
     build_capsule,
     format_capsule_markdown,

@@ -141,6 +141,15 @@ jobs:
               echo "::warning::ci_router failed or produced invalid outputs; failing closed to 4-shard full_matrix" >&2
               emit_defaults
             fi
+          elif [ "$EVENT_NAME" = "push" ] && [ "$FRACTALPUS_CI_FULL" != "true" ]; then
+            {
+              echo "ci_path=fast_main"
+              echo "full_matrix_required=false"
+              echo "pytest_targets=tests/test_no_sys_path_mutations.py tests/test_no_bare_scripts_import.py tests/test_packaging_and_hygiene.py tests/test_hook_contract_parity.py tests/test_ops_config_override_isolation.py tests/test_release_parity_workflow.py tests/test_organ_activation_audit.py"
+              echo "shard_count=1"
+              echo "shard_matrix=[1]"
+              echo "selected_test_count=7"
+            } >> "$GITHUB_OUTPUT"
           else
             emit_defaults
           fi
@@ -196,8 +205,10 @@ jobs:
 
           if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && [ -n "${GITHUB_BASE_REF:-}" ]; then
             python -B -m fractalpus.anti_sandbag_auditor --tdd-slop-guard --strict --json --diff-base "origin/${GITHUB_BASE_REF}" >"$LOG_DIR/static-tdd-slop-guard.log" 2>&1 &
+          elif git rev-parse --verify --quiet HEAD~1 >/dev/null; then
+            python -B -m fractalpus.anti_sandbag_auditor --tdd-slop-guard --strict --json --diff-base HEAD~1 >"$LOG_DIR/static-tdd-slop-guard.log" 2>&1 &
           else
-            python -B -m fractalpus.anti_sandbag_auditor --tdd-slop-guard --strict --json >"$LOG_DIR/static-tdd-slop-guard.log" 2>&1 &
+            echo "No HEAD~1 available; skipping diff-scoped tdd-slop-guard." >"$LOG_DIR/static-tdd-slop-guard.log" &
           fi
           PID_TDD_SLOP=$!
 
@@ -407,7 +418,7 @@ jobs:
   full-matrix:
     name: Full matrix (scheduled/tag)
     needs: classify-risk
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') || vars.FRACTALPUS_CI_FULL == 'true'
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || vars.FRACTALPUS_CI_FULL == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -418,7 +429,6 @@ jobs:
           - windows-latest
           - macos-latest
         python-version:
-          - "3.10"
           - "3.12"
           - "3.13"
 

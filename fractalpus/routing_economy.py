@@ -25,12 +25,19 @@ logger = logging.getLogger(__name__)
 LAST_CONTEXT_FALLBACK_REASON: str | None = None
 CONTEXT_FALLBACK_COUNT: int = 0
 
+from fractalpus.budget.ledger import (
+    HOSTED_JEV_PRICING_BASIS,
+    TYPESAFE_STD_2027_INPUT_USD_PER_1M,
+    TYPESAFE_STD_2027_OUTPUT_USD_PER_1M,
+    estimate_hosted_jev_cost_usd,
+)
+
 JEV_HOSTED_MODEL_ID: str = "jev-1.16.0"
 JEV_PRICING_PROFILE_NAME: str = "TypeSafe Std 2027"
-JEV_INPUT_USD_PER_1M_TOKENS: float = 0.042
-JEV_INPUT_USD_PER_TOKEN: float = 0.042 / 1_000_000
-JEV_OUTPUT_USD_PER_1M_TOKENS: float = 0.0
-JEV_OUTPUT_USD_PER_TOKEN: float = 0.0
+JEV_INPUT_USD_PER_1M_TOKENS: float = TYPESAFE_STD_2027_INPUT_USD_PER_1M
+JEV_INPUT_USD_PER_TOKEN: float = TYPESAFE_STD_2027_INPUT_USD_PER_1M / 1_000_000
+JEV_OUTPUT_USD_PER_1M_TOKENS: float = TYPESAFE_STD_2027_OUTPUT_USD_PER_1M
+JEV_OUTPUT_USD_PER_TOKEN: float = TYPESAFE_STD_2027_OUTPUT_USD_PER_1M / 1_000_000
 JEV_TEXT_LATENCY_P50_MS: float = 134.5
 JEV_VISION_LATENCY_P50_MS: float = 402.0
 JEV_VISION_LATENCY_P95_MS: float = 2037.0
@@ -50,9 +57,12 @@ JEV_HOSTED_PROFILE: dict[str, Any] = {
 
 def estimate_jev_hosted_cost_usd(input_tokens: int, output_tokens: int = 0) -> float:
     """Estimate hosted TypeSafe Std 2027 cost in USD for `jev-1.16.0`."""
-    return (
-        max(0, int(input_tokens)) * JEV_INPUT_USD_PER_TOKEN
-        + max(0, int(output_tokens)) * JEV_OUTPUT_USD_PER_TOKEN
+    return float(
+        estimate_hosted_jev_cost_usd(
+            max(0, int(input_tokens)),
+            max(0, int(output_tokens)),
+        )
+        or 0.0
     )
 
 try:
@@ -2058,11 +2068,77 @@ def emit_routing_decision_receipt(
     return payload
 
 
+def _backfill_model_from_ops(ledger_path: Path, conversation_id: str) -> str:
+    """Backfill an empty model field from real recorded metadata adjacent to ledger_path.
+
+    Checks shift cards under ``shifts/`` and adjacent ``routing_decisions.jsonl``.
+    Never invents model names; returns ``""`` if no recorded metadata is found.
+    """
+    cid = str(conversation_id or "").strip()
+    if not cid:
+        return ""
+    parent = ledger_path.parent
+    candidate_ops_dirs = [parent]
+    if parent.name in ("routing", "economy", "ledger", "telemetry") and parent.parent != parent:
+        candidate_ops_dirs.append(parent.parent)
+    for ops_dir in candidate_ops_dirs:
+        shifts_dir = ops_dir / "shifts"
+        if shifts_dir.is_dir():
+            direct = shifts_dir / f"{cid}.json"
+            cards = [direct] if direct.is_file() else sorted(shifts_dir.glob("*.json"))
+            for card_path in cards:
+                try:
+                    data = json.loads(card_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                card_cid = str(data.get("conversation_id") or "").strip()
+                if card_path != direct and card_cid != cid:
+                    continue
+                for key in ("model", "effective_model_arg", "requested_model"):
+                    val = str(data.get(key) or "").strip()
+                    if val:
+                        return val
+        rd_path = ops_dir / "routing_decisions.jsonl"
+        if rd_path.is_file():
+            try:
+                lines = rd_path.read_text(encoding="utf-8").splitlines()
+            except OSError:
+                lines = []
+            for line in reversed(lines):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                if str(rec.get("conversation_id") or "").strip() != cid:
+                    continue
+                sel = rec.get("selected")
+                if isinstance(sel, dict):
+                    val = str(sel.get("model") or "").strip()
+                    if val:
+                        return val
+                val = str(rec.get("model") or "").strip()
+                if val:
+                    return val
+    return ""
+
+
 def emit_tier_outcome_entry(
     path: str | Path,
     entry: TierOutcomeLedgerEntryV1,
 ) -> dict[str, Any]:
     """Append a TierOutcomeLedgerEntryV1 as a canonical JSONL line under a cross-process lock."""
+    target = Path(path)
     payload = entry.to_dict()
-    _locked_append_jsonl(Path(path), payload)
+    if not str(payload.get("model") or "").strip() and str(payload.get("conversation_id") or "").strip():
+        backfilled = _backfill_model_from_ops(target, str(payload["conversation_id"]))
+        if backfilled:
+            payload["model"] = backfilled
+    _locked_append_jsonl(target, payload)
     return payload

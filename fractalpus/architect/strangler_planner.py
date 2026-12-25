@@ -1,0 +1,619 @@
+"""Strangler-Fig modularization planner and safe dry-run/staged executor.
+
+Pure Python 3.10+ stdlib implementation with zero external dependencies.
+"""
+
+from __future__ import annotations
+
+import ast
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+from typing import Any
+
+SCHEMA_VERSION = "1.0.0"
+
+_EXT_TO_LANGUAGE: dict[str, str] = {
+    ".py": "python",
+    ".ts": "typescript",
+    ".tsx": "typescript",
+    ".mts": "typescript",
+    ".cts": "typescript",
+    ".js": "javascript",
+    ".jsx": "javascript",
+    ".mjs": "javascript",
+    ".cjs": "javascript",
+    ".rs": "rust",
+    ".go": "go",
+}
+
+_LANGUAGE_EXT: dict[str, str] = {
+    "python": ".py",
+    "typescript": ".ts",
+    "javascript": ".js",
+    "rust": ".rs",
+    "go": ".go",
+}
+
+_PY_DEF_RE = re.compile(r"^(?:async\s+)?(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+_TS_JS_DEF_RE = re.compile(
+    r"^(?:export\s+)?(?:default\s+)?(?:async\s+)?"
+    r"(?:function\*?|class|interface|type|enum|const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b"
+)
+_RUST_DEF_RE = re.compile(
+    r"^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+|unsafe\s+|const\s+)*"
+    r"(?:fn|struct|enum|trait|type|mod|impl)\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+)
+_GO_DEF_RE = re.compile(
+    r"^(?:func\s+(?:\([^)]*\)\s*)?|type\s+|const\s+|var\s+)([A-Za-z_][A-Za-z0-9_]*)\b"
+)
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _resolve_within_repo(repo_root: Path, raw_path: str | Path, *, label: str) -> Path:
+    candidate = Path(raw_path)
+    if not candidate.is_absolute():
+        candidate = repo_root / candidate
+    resolved = candidate.resolve()
+    try:
+        resolved.relative_to(repo_root)
+    except ValueError as exc:
+        raise ValueError(f"{label} resolves outside repo_root: {raw_path}") from exc
+    return resolved
+
+
+def _extract_python_symbols(text: str) -> list[dict[str, Any]]:
+    lines = text.splitlines()
+    total_lines = max(1, len(lines))
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return _extract_regex_symbols(text, _PY_DEF_RE, kind_fallback="def")
+
+    symbols: list[dict[str, Any]] = []
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            start = int(getattr(node, "lineno", 1))
+            end = int(getattr(node, "end_lineno", start))
+            kind = "class" if isinstance(node, ast.ClassDef) else "function"
+            symbols.append(
+                {
+                    "name": node.name,
+                    "kind": kind,
+                    "start_line": start,
+                    "end_line": min(max(end, start), total_lines),
+                }
+            )
+    return symbols
+
+
+def _extract_regex_symbols(
+    text: str,
+    pattern: re.Pattern[str],
+    *,
+    kind_fallback: str = "symbol",
+) -> list[dict[str, Any]]:
+    lines = text.splitlines()
+    total_lines = max(1, len(lines))
+    raw: list[tuple[str, int]] = []
+    for idx, line in enumerate(lines, start=1):
+        if line[:1] in (" ", "\t"):
+            continue
+        match = pattern.match(line)
+        if match:
+            raw.append((match.group(1), idx))
+
+    symbols: list[dict[str, Any]] = []
+    for i, (name, start) in enumerate(raw):
+        end = raw[i + 1][1] - 1 if i + 1 < len(raw) else total_lines
+        symbols.append(
+            {
+                "name": name,
+                "kind": kind_fallback,
+                "start_line": start,
+                "end_line": max(start, end),
+            }
+        )
+    return symbols
+
+
+def _extract_symbols(text: str, language: str) -> list[dict[str, Any]]:
+    if language == "python":
+        return _extract_python_symbols(text)
+    if language in ("typescript", "javascript"):
+        return _extract_regex_symbols(text, _TS_JS_DEF_RE, kind_fallback="export")
+    if language == "rust":
+        return _extract_regex_symbols(text, _RUST_DEF_RE, kind_fallback="item")
+    if language == "go":
+        return _extract_regex_symbols(text, _GO_DEF_RE, kind_fallback="decl")
+    return []
+
+
+def _slugify(value: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9]+", "_", value).strip("_").lower()
+    return slug or "core"
+
+
+def _registration_contract(language: str, cells_dir_rel: str, facade_rel: str) -> dict[str, Any]:
+    if language == "python":
+        entry_file = f"{cells_dir_rel}/__init__.py"
+        mechanism = "auto-export __all__ from sibling cell modules via importlib"
+    elif language == "typescript":
+        entry_file = f"{cells_dir_rel}/index.ts"
+        mechanism = "barrel re-export (`export * from './<cell>'`)"
+    elif language == "javascript":
+        entry_file = f"{cells_dir_rel}/index.js"
+        mechanism = "barrel re-export (`export * from './<cell>.js'`)"
+    elif language == "rust":
+        entry_file = f"{cells_dir_rel}/mod.rs"
+        mechanism = "module registry (`pub mod <cell>; pub use <cell>::*;`)"
+    else:
+        entry_file = f"{cells_dir_rel}/doc.go"
+        mechanism = "Go package files sharing the same package declaration"
+
+    return {
+        "language": language,
+        "entry_file": entry_file,
+        "facade_path": facade_rel,
+        "mechanism": mechanism,
+        "disjoint_ownership": True,
+    }
+
+
+def _group_symbols_into_cells(
+    symbols: list[dict[str, Any]],
+    *,
+    total_lines: int,
+    stem: str,
+    cells_dir_rel: str,
+    ext: str,
+) -> list[dict[str, Any]]:
+    if not symbols:
+        cell_name = f"{_slugify(stem)}_core"
+        cell_path = f"{cells_dir_rel}/{cell_name}{ext}"
+        return [
+            {
+                "cell_name": cell_name,
+                "cell_path": cell_path,
+                "symbols": [],
+                "start_line": 1,
+                "end_line": max(1, total_lines),
+                "est_lines": max(1, total_lines),
+                "owned_glob": cell_path,
+                "disjoint": True,
+            }
+        ]
+
+    n = len(symbols)
+    if n <= 3:
+        num_cells = n
+    elif n <= 8:
+        num_cells = min(3, n)
+    else:
+        num_cells = min(6, max(3, (n + 2) // 3))
+
+    total_sym_lines = sum(max(1, s["end_line"] - s["start_line"] + 1) for s in symbols)
+    target_per_cell = max(1, total_sym_lines / num_cells)
+
+    buckets: list[list[dict[str, Any]]] = []
+    current: list[dict[str, Any]] = []
+    current_lines = 0
+
+    for idx, sym in enumerate(symbols):
+        sym_lines = max(1, sym["end_line"] - sym["start_line"] + 1)
+        remaining_syms = n - idx
+        remaining_buckets = num_cells - len(buckets)
+        if (
+            current
+            and len(buckets) + 1 < num_cells
+            and current_lines >= target_per_cell
+            and remaining_syms >= remaining_buckets
+        ):
+            buckets.append(current)
+            current = []
+            current_lines = 0
+        current.append(sym)
+        current_lines += sym_lines
+    if current:
+        buckets.append(current)
+
+    used_names: set[str] = set()
+    cells: list[dict[str, Any]] = []
+    for i, bucket in enumerate(buckets, start=1):
+        lead = _slugify(bucket[0]["name"])
+        base_name = f"cell_{i:02d}_{lead}"
+        cell_name = base_name
+        suffix = 2
+        while cell_name in used_names:
+            cell_name = f"{base_name}_{suffix}"
+            suffix += 1
+        used_names.add(cell_name)
+
+        start_line = min(s["start_line"] for s in bucket)
+        end_line = max(s["end_line"] for s in bucket)
+        est_lines = sum(max(1, s["end_line"] - s["start_line"] + 1) for s in bucket)
+        cell_path = f"{cells_dir_rel}/{cell_name}{ext}"
+        cells.append(
+            {
+                "cell_name": cell_name,
+                "cell_path": cell_path,
+                "symbols": [s["name"] for s in bucket],
+                "start_line": start_line,
+                "end_line": end_line,
+                "est_lines": est_lines,
+                "owned_glob": cell_path,
+                "disjoint": True,
+            }
+        )
+    return cells
+
+
+def plan_strangler_split(
+    target_file: str | Path,
+    *,
+    repo_path: str | Path = ".",
+    cells_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Build a non-destructive Strangler-Fig decomposition blueprint."""
+    repo_root = Path(repo_path).resolve()
+    target_path = _resolve_within_repo(repo_root, target_file, label="target_file")
+
+    if not target_path.exists():
+        raise FileNotFoundError(f"target_file does not exist: {target_path}")
+    if target_path.is_dir():
+        raise ValueError(f"target_file must be a file, not a directory: {target_path}")
+
+    ext = target_path.suffix.lower()
+    language = _EXT_TO_LANGUAGE.get(ext)
+    if language is None:
+        supported = ", ".join(sorted(_EXT_TO_LANGUAGE))
+        raise ValueError(f"Unsupported extension '{ext}'. Supported: {supported}")
+
+    if cells_dir is None:
+        cells_dir_path = (target_path.parent / f"{target_path.stem}_cells").resolve()
+    else:
+        cells_dir_path = _resolve_within_repo(repo_root, cells_dir, label="cells_dir")
+
+    target_rel = target_path.relative_to(repo_root).as_posix()
+    cells_dir_rel = cells_dir_path.relative_to(repo_root).as_posix()
+
+    text = target_path.read_text(encoding="utf-8", errors="replace")
+    total_lines = len(text.splitlines())
+    symbols = _extract_symbols(text, language)
+    cell_ext = ext if ext in (".py", ".ts", ".js", ".rs", ".go") else _LANGUAGE_EXT[language]
+
+    cells = _group_symbols_into_cells(
+        symbols,
+        total_lines=total_lines,
+        stem=target_path.stem,
+        cells_dir_rel=cells_dir_rel,
+        ext=cell_ext,
+    )
+
+    facade_exports = [sym for cell in cells for sym in cell["symbols"]]
+    reg_contract = _registration_contract(language, cells_dir_rel, target_rel)
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "repo_root": str(repo_root),
+        "target_file": target_rel,
+        "language": language,
+        "lines": total_lines,
+        "facade_path": target_rel,
+        "cells_dir": cells_dir_rel,
+        "registration_contract": reg_contract,
+        "cells": cells,
+        "facade_exports": facade_exports,
+        "verification_steps": [
+            f"Run existing unit tests covering `{target_rel}` before moving symbols.",
+            f"Create `{reg_contract['entry_file']}` implementing: {reg_contract['mechanism']}.",
+            "Extract one cell at a time and re-export all symbols via the facade.",
+            "Confirm zero behavioral diff and unchanged public exports.",
+        ],
+        "rollback_strategy": (
+            f"Restore `{target_rel}` from backup manifest (or `git checkout -- {target_rel}`) "
+            f"and remove `{cells_dir_rel}/`."
+        ),
+        "safety_checks": {
+            "non_destructive_plan": True,
+            "disjoint_cell_globs": True,
+            "preserves_facade_path": True,
+            "symbol_count": len(symbols),
+            "cell_count": len(cells),
+        },
+    }
+
+
+def format_plan_markdown(plan: dict[str, Any]) -> str:
+    """Render a Strangler-Fig blueprint as readable Markdown."""
+    reg = plan.get("registration_contract", {})
+    lines = [
+        f"# Strangler-Fig Plan: `{plan.get('target_file', '')}`",
+        "",
+        f"- **Language:** {plan.get('language', 'unknown')}",
+        f"- **Lines:** {plan.get('lines', 0)}",
+        f"- **Facade:** `{plan.get('facade_path', '')}`",
+        f"- **Cells Directory:** `{plan.get('cells_dir', '')}`",
+        f"- **Registration Entry:** `{reg.get('entry_file', '')}` ({reg.get('mechanism', '')})",
+        "",
+        "## Planned Cells",
+        "",
+        "| Cell | Path | Lines | Est. LOC | Symbols |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    for cell in plan.get("cells", []):
+        syms = ", ".join(f"`{s}`" for s in cell.get("symbols", [])) or "_(module body)_"
+        span = f"{cell.get('start_line', 0)}-{cell.get('end_line', 0)}"
+        lines.append(
+            f"| `{cell.get('cell_name', '')}` | `{cell.get('cell_path', '')}` "
+            f"| {span} | {cell.get('est_lines', 0)} | {syms} |"
+        )
+
+    lines.extend(["", "## Verification Steps", ""])
+    for step in plan.get("verification_steps", []):
+        lines.append(f"1. {step}")
+
+    lines.extend(
+        [
+            "",
+            "## Rollback Strategy",
+            "",
+            str(plan.get("rollback_strategy", "")),
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+def _check_git_status(repo_root: Path) -> tuple[bool, bool]:
+    """Return (is_git_repo, is_clean)."""
+    try:
+        proc = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False, False
+    if proc.returncode != 0:
+        return False, False
+    return True, proc.stdout.strip() == ""
+
+
+def _write_backup_manifest(
+    repo_root: Path,
+    backup_root: Path,
+    targets: list[str],
+) -> dict[str, Any]:
+    backup_root.mkdir(parents=True, exist_ok=True)
+    entries: list[dict[str, Any]] = []
+    for rel_path in targets:
+        src = repo_root / rel_path
+        if not src.exists() or not src.is_file():
+            continue
+        raw = src.read_bytes()
+        dst = backup_root / rel_path
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+        entries.append(
+            {
+                "path": rel_path,
+                "backup_path": str(dst),
+                "size_bytes": len(raw),
+                "sha256": _sha256_bytes(raw),
+            }
+        )
+    manifest = {
+        "schema_version": SCHEMA_VERSION,
+        "repo_root": str(repo_root),
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "files": entries,
+    }
+    manifest_path = backup_root / "backup_manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return manifest
+
+
+def _rollback_staged(created_files: list[Path], manifest: dict[str, Any]) -> None:
+    repo_root = Path(manifest.get("repo_root", "."))
+    for path in reversed(created_files):
+        try:
+            if path.is_file() or path.is_symlink():
+                path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    for entry in manifest.get("files", []):
+        src = Path(entry["backup_path"])
+        dst = repo_root / entry["path"]
+        try:
+            if src.exists():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+        except OSError:
+            pass
+
+
+def modularize_repo(
+    repo_path: str | Path = ".",
+    *,
+    targets: list[str | Path] | None = None,
+    dry_run: bool = True,
+    top_n: int = 3,
+    verify_cmd: str | None = None,
+    backup_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Scan contention, plan Strangler-Fig splits, and optionally stage artifacts safely."""
+    from .contention_radar import scan_contention
+
+    repo_root = Path(repo_path).resolve()
+    radar = scan_contention(repo_root, top_n=max(1, top_n))
+    top_locks = radar.get("top_locks", []) if isinstance(radar, dict) else []
+    swarm_score = radar.get("swarm_parallelism_score", 0.0) if isinstance(radar, dict) else 0.0
+
+    is_git_repo, git_clean = _check_git_status(repo_root)
+
+    if targets is not None:
+        candidate_targets = [str(t) for t in targets]
+    else:
+        candidate_targets = [
+            item["path"]
+            for item in top_locks
+            if isinstance(item, dict) and isinstance(item.get("path"), str)
+        ][: max(0, top_n)]
+
+    plans: list[dict[str, Any]] = []
+    for target in candidate_targets:
+        try:
+            plans.append(plan_strangler_split(target, repo_path=repo_root))
+        except (FileNotFoundError, ValueError):
+            continue
+
+    if dry_run:
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "repo_root": str(repo_root),
+            "dry_run": True,
+            "ok": True,
+            "git_clean": git_clean,
+            "swarm_parallelism_score": swarm_score,
+            "top_locks": top_locks,
+            "plans": plans,
+            "staged_files": [],
+            "backup_dir": None,
+            "backup_manifest": None,
+            "verification_result": None,
+            "blocked_reason": None,
+        }
+
+    # Fail closed on dirty git worktree, or non-git repo without explicit backup_dir.
+    if is_git_repo and not git_clean:
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "repo_root": str(repo_root),
+            "dry_run": False,
+            "ok": False,
+            "git_clean": False,
+            "swarm_parallelism_score": swarm_score,
+            "top_locks": top_locks,
+            "plans": plans,
+            "staged_files": [],
+            "backup_dir": None,
+            "backup_manifest": None,
+            "verification_result": None,
+            "blocked_reason": "dirty_worktree",
+        }
+    if not is_git_repo and backup_dir is None:
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "repo_root": str(repo_root),
+            "dry_run": False,
+            "ok": False,
+            "git_clean": False,
+            "swarm_parallelism_score": swarm_score,
+            "top_locks": top_locks,
+            "plans": plans,
+            "staged_files": [],
+            "backup_dir": None,
+            "backup_manifest": None,
+            "verification_result": None,
+            "blocked_reason": "dirty_worktree",
+        }
+
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    if backup_dir is not None:
+        backup_root = Path(backup_dir).resolve()
+    else:
+        backup_root = repo_root / ".ops" / "architect_backups" / timestamp
+
+    planned_targets = [plan["target_file"] for plan in plans]
+    manifest = _write_backup_manifest(repo_root, backup_root, planned_targets)
+
+    staged_paths: list[Path] = []
+    staged_rel: list[str] = []
+    plans_dir = repo_root / ".ops" / "architect_plans"
+    plans_dir.mkdir(parents=True, exist_ok=True)
+
+    for plan in plans:
+        slug = _slugify(plan["target_file"])
+        plan_file = plans_dir / f"{slug}.json"
+        plan_file.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+        staged_paths.append(plan_file)
+        staged_rel.append(plan_file.relative_to(repo_root).as_posix())
+
+        contract_dir = repo_root / plan["cells_dir"]
+        contract_dir.mkdir(parents=True, exist_ok=True)
+        contract_file = contract_dir / "CELL_CONTRACT.json"
+        contract_payload = {
+            "schema_version": SCHEMA_VERSION,
+            "target_file": plan["target_file"],
+            "registration_contract": plan["registration_contract"],
+            "cells": plan["cells"],
+        }
+        contract_file.write_text(json.dumps(contract_payload, indent=2) + "\n", encoding="utf-8")
+        staged_paths.append(contract_file)
+        staged_rel.append(contract_file.relative_to(repo_root).as_posix())
+
+    verification_result: dict[str, Any] | None = None
+    ok = True
+    blocked_reason: str | None = None
+
+    if verify_cmd:
+        cmd_parts = shlex.split(verify_cmd)
+        try:
+            proc = subprocess.run(
+                cmd_parts,
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                timeout=120,
+                shell=False,
+                check=False,
+            )
+            verification_result = {
+                "command": verify_cmd,
+                "returncode": proc.returncode,
+                "stdout": proc.stdout,
+                "stderr": proc.stderr,
+                "ok": proc.returncode == 0,
+            }
+            if proc.returncode != 0:
+                _rollback_staged(staged_paths, manifest)
+                ok = False
+                blocked_reason = "verification_failed"
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            verification_result = {
+                "command": verify_cmd,
+                "returncode": -1,
+                "stdout": "",
+                "stderr": str(exc),
+                "ok": False,
+            }
+            _rollback_staged(staged_paths, manifest)
+            ok = False
+            blocked_reason = "verification_failed"
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "repo_root": str(repo_root),
+        "dry_run": False,
+        "ok": ok,
+        "git_clean": git_clean,
+        "swarm_parallelism_score": swarm_score,
+        "top_locks": top_locks,
+        "plans": plans,
+        "staged_files": staged_rel,
+        "backup_dir": str(backup_root),
+        "backup_manifest": manifest,
+        "verification_result": verification_result,
+        "blocked_reason": blocked_reason,
+    }

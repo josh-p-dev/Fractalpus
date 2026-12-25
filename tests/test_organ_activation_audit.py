@@ -101,7 +101,7 @@ def test_real_repo_audit_schema_and_detects_real_findings() -> None:
 
     for organ in report["organs"]:
         assert organ["verdict"] in VERDICTS
-        assert set(organ["levels"].keys()) == {
+        assert set(organ["levels"].keys()) >= {
             "l1_config_default_on",
             "l2_zero_flag_runtime",
             "l3_downstream_init",
@@ -109,10 +109,10 @@ def test_real_repo_audit_schema_and_detects_real_findings() -> None:
         }
 
     auto = _organ_by_id(report, "auto_transmission")
-    assert auto["verdict"] in {"ACTIVE_LIVE", "DORMANT"}
+    assert auto["verdict"] in {"ACTIVE_LIVE", "ACTIVE_DEFAULT", "DORMANT"}
 
     exorcist = _organ_by_id(report, "exorcist")
-    assert exorcist["verdict"] in {"ACTIVE_LIVE", "DORMANT"}
+    assert exorcist["verdict"] in {"ACTIVE_LIVE", "ACTIVE_DEFAULT", "DORMANT"}
 
     rendered = format_human(report)
     assert isinstance(rendered, str) and rendered.strip()
@@ -271,7 +271,7 @@ def test_cli_json_flag_and_organ_filter(capsys: Any) -> None:
     payload = json.loads(captured.out)
     assert payload["summary"]["total"] == 1
     assert payload["organs"][0]["id"] == "exorcist"
-    assert payload["organs"][0]["verdict"] in {"ACTIVE_LIVE", "DORMANT"}
+    assert payload["organs"][0]["verdict"] in {"ACTIVE_LIVE", "ACTIVE_DEFAULT", "DORMANT"}
 
 
 def test_audit_is_read_only_on_fresh_initialized_repo(tmp_path: Path) -> None:

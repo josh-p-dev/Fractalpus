@@ -14,6 +14,11 @@ import time
 from enum import IntEnum
 from typing import Any
 
+from fractalpus.budget.ledger import (
+    TYPESAFE_STD_2027_INPUT_USD_PER_1M,
+    TYPESAFE_STD_2027_OUTPUT_USD_PER_1M,
+    estimate_hosted_jev_cost_usd,
+)
 from fractalpus.cul.element_store import ElementSearchHit, ElementStore
 from fractalpus.cul.errors import (
     BudgetExhaustedError,
@@ -52,8 +57,8 @@ __all__ = [
 ]
 
 JEV_MODEL_ID = "jev-1.16.0"
-JEV_STD_2027_INPUT_USD_PER_1M_TOKENS = 0.042
-JEV_STD_2027_OUTPUT_USD_PER_1M_TOKENS = 0.0
+JEV_STD_2027_INPUT_USD_PER_1M_TOKENS = TYPESAFE_STD_2027_INPUT_USD_PER_1M
+JEV_STD_2027_OUTPUT_USD_PER_1M_TOKENS = TYPESAFE_STD_2027_OUTPUT_USD_PER_1M
 JEV_TEXT_CALL_COST_USD = 0.000032
 JEV_VISION_CALL_COST_USD = 0.000234
 JEV_PYRAMID_7TILE_COST_USD = 0.000310
@@ -65,10 +70,9 @@ def estimate_jev_cost_usd(input_tokens: int, output_tokens: int = 0) -> float:
         raise ValueError(f"input_tokens must be a non-negative int, got {input_tokens!r}")
     if isinstance(output_tokens, bool) or not isinstance(output_tokens, int) or output_tokens < 0:
         raise ValueError(f"output_tokens must be a non-negative int, got {output_tokens!r}")
-    return (
-        (input_tokens / 1_000_000.0) * JEV_STD_2027_INPUT_USD_PER_1M_TOKENS
-        + (output_tokens / 1_000_000.0) * JEV_STD_2027_OUTPUT_USD_PER_1M_TOKENS
-    )
+    cost = estimate_hosted_jev_cost_usd(input_tokens, output_tokens)
+    assert cost is not None
+    return float(cost)
 
 logger = logging.getLogger(__name__)
 

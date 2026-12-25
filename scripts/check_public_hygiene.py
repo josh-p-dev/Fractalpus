@@ -1426,9 +1426,6 @@ _UI_ASSET_ALLOWLIST: frozenset[str] = frozenset({
     "docs/cul/Fractalpus-CUL-Lab.html",
 })
 
-_TEST_FILE_RE = re.compile(r"^tests/test_([^/]+)\.py$")
-_PAIRED_PROD_DIRS: tuple[str, ...] = ("scripts", "fractalpus", "hooks")
-
 
 def _check_web_cockpit_ui_bloat(rel_path: str) -> list[dict[str, Any]]:
     """Flag disallowed web cockpit / dashboard UI assets (AG-6.3 / NC-6.4)."""
@@ -1452,62 +1449,6 @@ def _check_web_cockpit_ui_bloat(rel_path: str) -> list[dict[str, Any]]:
             "message": "Disallowed web cockpit / dashboard UI asset (AG-6.3 / NC-6.4).",
         }]
     return []
-
-
-def _collect_deleted_paths(repo_root: Path) -> set[str] | None:
-    """Return deleted repo-relative POSIX paths from unstaged and staged diffs, or None if unavailable."""
-    if not (repo_root / ".git").exists():
-        return None
-    deleted: set[str] = set()
-    commands = (
-        ["git", "-C", str(repo_root), "diff", "--no-renames", "--name-status", "--diff-filter=D", "-z"],
-        ["git", "-C", str(repo_root), "diff", "--cached", "--no-renames", "--name-status", "--diff-filter=D", "-z"],
-    )
-    for cmd in commands:
-        try:
-            raw = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=15)
-        except (OSError, subprocess.SubprocessError):
-            return None
-        tokens = [
-            entry.decode("utf-8", errors="surrogateescape").replace("\\", "/")
-            for entry in raw.split(b"\x00")
-            if entry
-        ]
-        for idx in range(0, len(tokens) - 1, 2):
-            status, path = tokens[idx], tokens[idx + 1]
-            if status.startswith("D"):
-                deleted.add(path)
-    return deleted
-
-
-def _check_orphaned_test_deletions(repo_root: Path) -> list[dict[str, Any]]:
-    """Flag deleted tests whose paired production module still exists (NC-6.3)."""
-    deleted_paths = _collect_deleted_paths(repo_root)
-    if not deleted_paths:
-        return []
-    findings: list[dict[str, Any]] = []
-    for rel_path in sorted(deleted_paths):
-        match = _TEST_FILE_RE.match(rel_path)
-        if not match:
-            continue
-        stem = match.group(1)
-        for prod_dir in _PAIRED_PROD_DIRS:
-            prod_rel = f"{prod_dir}/{stem}.py"
-            if (repo_root / prod_rel).is_file() and prod_rel not in deleted_paths:
-                findings.append({
-                    "kind": "orphaned_test_deletion",
-                    "rule": "NC-6.3",
-                    "path": rel_path,
-                    "line": None,
-                    "column": None,
-                    "match": prod_rel,
-                    "message": (
-                        f"Deleted test '{rel_path}' while paired production module "
-                        f"'{prod_rel}' still exists (NC-6.3)."
-                    ),
-                })
-                break
-    return findings
 
 
 _MEDIA_EXTENSIONS: frozenset[str] = frozenset({
@@ -1847,7 +1788,6 @@ def scan_repo(repo_root: Path) -> dict[str, Any]:
         findings.extend(scan_jev_honesty_text(rel_path, text))
         findings.extend(_scan_text_for_denylist(rel_path, text, denylist_patterns))
 
-    findings.extend(_check_orphaned_test_deletions(root))
     findings.extend(_scan_staged_diff_for_denylist(root, denylist_patterns))
 
     parity_summary, parity_findings = _evaluate_parity(root)

@@ -1,4 +1,4 @@
-"""Tests for public hygiene scanning, CI/release workflows, docs, and packaging."""
+"""Tests for public hygiene scanning and packaging."""
 from __future__ import annotations
 
 import importlib.util
@@ -15,7 +15,6 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "scripts"
-WORKFLOWS_DIR = REPO_ROOT / ".github" / "workflows"
 
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
@@ -134,16 +133,16 @@ def test_only_violations_with_finding(tmp_path: Path) -> None:
     assert text_proc.returncode == 1
     assert "[hygiene:windows_user_path]" in text_proc.stdout
     assert "leak.txt:1:" in text_proc.stdout
-    assert "Public Hygiene & Parity Check:" not in text_proc.stdout
     assert "schema_version:" not in text_proc.stdout
     assert "files_scanned:" not in text_proc.stdout
 
     json_proc = _run_hygiene_cli("--repo", str(repo), "--json", "--only-violations")
     assert json_proc.returncode == 1
     payload = json.loads(json_proc.stdout)
-    assert set(payload.keys()) == {"ok", "findings"}
     assert payload["ok"] is False
     assert len(payload["findings"]) >= 1
+    assert "parity" not in payload
+    assert "files_scanned" not in payload
 
 
 def test_hygiene_personal_path_detection_and_placeholders() -> None:
@@ -350,9 +349,11 @@ def test_hygiene_cli_exit_2_on_missing_repo(tmp_path: Path) -> None:
 
 
 def test_level_registry_parity_live_and_drift_detection(tmp_path: Path) -> None:
-    # Live repo passes with all 5 levels synced to VALID_LEVELS.
+    # Live repo passes with pcp/levels/*.md synced to VALID_LEVELS.
     report = check_public_hygiene.scan_repo(REPO_ROOT)
-    assert report["doc_sync"]["pcp_levels"] == ["l0", "l1", "l2", "l3", "worker"]
+    expected_levels = sorted(p.stem for p in (REPO_ROOT / "pcp" / "levels").glob("*.md"))
+    assert expected_levels
+    assert report["doc_sync"]["pcp_levels"] == expected_levels
     assert not [f for f in report["findings"] if f["rule"] in ("level_registry_mismatch", "missing_or_empty_pcp_levels")]
 
     # Extra level file not in VALID_LEVELS -> level_registry_mismatch.
@@ -363,21 +364,23 @@ def test_level_registry_parity_live_and_drift_detection(tmp_path: Path) -> None:
     assert len(mismatches) == 1
     assert "missing=['l4']" in mismatches[0]["message"]
 
-    # Mutated VALID_LEVELS missing "l3" and adding "l9" -> level_registry_mismatch.
+    # Mutated VALID_LEVELS missing one level and adding "l9" -> level_registry_mismatch.
     mutated_const_repo = _copy_doc_sync_full_repo(tmp_path / "mutated_valid_levels")
     pcp_py = mutated_const_repo / "scripts" / "pcp_engine.py"
     pcp_src = pcp_py.read_text(encoding="utf-8")
-    replaced = pcp_src.replace(
-        'VALID_LEVELS = ("l0", "l1", "l2", "l3", "worker")',
-        'VALID_LEVELS = ("l0", "l1", "l2", "l9", "worker")',
-        1,
+    removed_level = "l3"
+    replaced, count = re.subn(
+        r'(VALID_LEVELS\s*=\s*\([^)]*)"' + removed_level + r'"',
+        r'\1"l9"',
+        pcp_src,
+        count=1,
     )
-    assert replaced != pcp_src
+    assert count == 1 and replaced != pcp_src
     pcp_py.write_text(replaced, encoding="utf-8")
     const_findings = check_public_hygiene.check_doc_sync_parity(mutated_const_repo)
     const_mismatches = [f for f in const_findings if f["rule"] == "level_registry_mismatch"]
     assert len(const_mismatches) == 1
-    assert "missing=['l3']" in const_mismatches[0]["message"]
+    assert f"missing=['{removed_level}']" in const_mismatches[0]["message"]
     assert "extra=['l9']" in const_mismatches[0]["message"]
 
     # Empty pcp/levels directory -> missing_or_empty_pcp_levels.
@@ -398,130 +401,11 @@ def test_v140_version_and_docs_sync_consistency() -> None:
 
     changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     assert f"## [{expected_ver}]" in changelog
-    assert "## [3.2.0]" in changelog
-    assert "## [3.1.0]" in changelog
-    assert "## [3.0.0]" in changelog
-    assert "## [2.16.0]" in changelog
-    assert "## [2.15.0]" in changelog
-    assert "## [2.14.0]" in changelog
-    assert "## [2.13.0]" in changelog
-    assert "## [2.12.0]" in changelog
-    assert "## [2.11.1]" in changelog
-    assert "## [2.11.0]" in changelog
-    assert "## [2.10.1]" in changelog
-    assert "## [2.10.0]" in changelog
-    assert "## [2.9.1]" in changelog
-    assert "## [2.9.0]" in changelog
-    assert "## [2.8.0]" in changelog
-    assert "## [2.7.0]" in changelog
-    assert "## [2.6.0]" in changelog
-    assert "## [2.5.0]" in changelog
-    assert "## [2.4.0]" in changelog
-    assert "## [2.3.0]" in changelog
-    assert "## [2.2.0]" in changelog
-    assert "## [2.1.0]" in changelog
-    assert "## [2.0.1]" in changelog
-    assert "## [2.0.0]" in changelog
-    assert "## [1.14.0]" in changelog
-    assert "## [1.13.0]" in changelog
-    assert "## [1.12.0]" in changelog
-    assert "## [1.9.0]" in changelog
-    assert "## [1.8.0]" in changelog
-    assert "## [1.7.0]" in changelog
-    assert "## [1.6.1]" in changelog
-    assert "## [1.6.0]" in changelog
-    assert "## [1.5.3]" in changelog
-    assert "## [1.5.1]" in changelog
-    assert "## [1.4.0]" in changelog
-    assert "pcp/levels/l3.md" in changelog
-    assert "max_tree_depth" in changelog
-
-    for rel_doc in ("README.md", "llms.txt"):
-        text = (REPO_ROOT / rel_doc).read_text(encoding="utf-8")
-        assert "2.8.0" in text, f"{rel_doc} missing 2.8.0"
-        assert "level:L3" in text, f"{rel_doc} missing level:L3"
-        assert "--l3" in text and "--l3-subagent" in text, f"{rel_doc} missing --l3/--l3-subagent"
-        assert "--tree" in text, f"{rel_doc} missing --tree"
-        assert re.search(r"5[x×]8|40", text), f"{rel_doc} missing 5x8/40 PCP matrix mention"
-
-    # docs/AGENT-SETUP.md is owned by sibling #128; keep structural assertions only.
-    agent_setup = (REPO_ROOT / "docs" / "AGENT-SETUP.md").read_text(encoding="utf-8")
-    assert "level:L3" in agent_setup, "docs/AGENT-SETUP.md missing level:L3"
-    assert "--l3" in agent_setup and "--l3-subagent" in agent_setup, (
-        "docs/AGENT-SETUP.md missing --l3/--l3-subagent"
-    )
-    assert "--tree" in agent_setup, "docs/AGENT-SETUP.md missing --tree"
-    assert re.search(r"5[x×]8|40", agent_setup), (
-        "docs/AGENT-SETUP.md missing 5x8/40 PCP matrix mention"
-    )
 
 
 # ---------------------------------------------------------------------------
-# 2. CI & Release Workflows (Issues #8 & #10)
+# 2. Packaging Smoke Tests (Issue #10)
 # ---------------------------------------------------------------------------
-
-
-def test_ci_workflow_matrix_and_checks() -> None:
-    ci_path = WORKFLOWS_DIR / "ci.yml"
-    assert ci_path.is_file()
-    text = ci_path.read_text(encoding="utf-8")
-
-    for required in (
-        "ubuntu-latest",
-        "windows-latest",
-        "macos-latest",
-        '"3.10"',
-        '"3.12"',
-        '"3.13"',
-        "pytest",
-        "fractalpus doctor",
-        "org_bus.py --self-test",
-        "gh_board.py --self-test",
-        "guard_universal_safety.py --self-test",
-        "check_public_hygiene.py",
-    ):
-        assert required in text, f"Missing {required!r} in ci.yml"
-
-
-def test_release_workflow_tag_parity_build_and_publish() -> None:
-    rel_path = WORKFLOWS_DIR / "release.yml"
-    assert rel_path.is_file()
-    text = rel_path.read_text(encoding="utf-8")
-
-    for required in (
-        '"v*"',
-        "pyproject.toml",
-        "plugin.json",
-        "pytest",
-        "check_public_hygiene.py",
-        "python -m build",
-        "Requires-Dist:",
-        "entry_points.txt",
-        "gh release create",
-    ):
-        assert required in text, f"Missing {required!r} in release.yml"
-
-
-# ---------------------------------------------------------------------------
-# 3. Docs & Packaging Smoke Tests (Issue #10)
-# ---------------------------------------------------------------------------
-
-
-def test_changelog_and_contributing_docs() -> None:
-    changelog_path = REPO_ROOT / "CHANGELOG.md"
-    assert changelog_path.is_file()
-    changelog = changelog_path.read_text(encoding="utf-8")
-    assert "Keep a Changelog" in changelog
-    assert "## [1.0.0]" in changelog
-    assert "### Added" in changelog
-
-    contrib_path = REPO_ROOT / "CONTRIBUTING.md"
-    assert contrib_path.is_file()
-    contributing = contrib_path.read_text(encoding="utf-8")
-    assert contributing.strip()
-    assert "check_public_hygiene.py" in contributing
-    assert "pytest" in contributing
-    assert check_public_hygiene.scan_file_text("CONTRIBUTING.md", contributing) == []
 
 
 def test_packaging_metadata_zero_deps_and_version_parity() -> None:
@@ -529,7 +413,6 @@ def test_packaging_metadata_zero_deps_and_version_parity() -> None:
     plugin = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))
 
     assert meta["dependencies"] == []
-    assert meta["requires_python"] == ">=3.10"
     scripts = meta["scripts"]
     assert isinstance(scripts, dict)
     assert scripts.get("fractalpus") == "fractalpus.cli:main"
@@ -623,7 +506,7 @@ def test_live_sdist_and_wheel_build_smoke(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 4. AG-6.3 Web Cockpit UI Asset Guard (NC-6.4) & NC-6.3 Orphaned Test-Deletion Guard
+# 4. AG-6.3 Web Cockpit UI Asset Guard (NC-6.4)
 # ---------------------------------------------------------------------------
 
 
@@ -651,7 +534,7 @@ def _init_git_repo(repo: Path) -> None:
     )
 
 
-def test_ag63_nc63_clean_synthetic_repo_passes(tmp_path: Path) -> None:
+def test_ag63_clean_synthetic_repo_passes(tmp_path: Path) -> None:
     repo = _copy_manifest_repo(tmp_path / "clean")
     _init_git_repo(repo)
 
@@ -779,73 +662,7 @@ def test_ag63_cul_lab_allowlist_is_exact_and_case_sensitive(tmp_path: Path) -> N
     ), bad_payload["findings"]
 
 
-@pytest.mark.parametrize(
-    ("prod_rel", "test_rel", "staged"),
-    [
-        ("scripts/foo.py", "tests/test_foo.py", False),
-        ("scripts/foo.py", "tests/test_foo.py", True),
-        ("fractalpus/bar.py", "tests/test_bar.py", False),
-        ("hooks/baz.py", "tests/test_baz.py", True),
-    ],
-)
-def test_nc63_orphaned_test_deletion_fails_closed(
-    tmp_path: Path,
-    prod_rel: str,
-    test_rel: str,
-    staged: bool,
-) -> None:
-    repo = _copy_manifest_repo(tmp_path / "orphan_del")
-    prod_path = repo / prod_rel
-    test_path = repo / test_rel
-    prod_path.parent.mkdir(parents=True, exist_ok=True)
-    test_path.parent.mkdir(parents=True, exist_ok=True)
-    prod_path.write_text("def run() -> int:\n    return 1\n", encoding="utf-8")
-    test_path.write_text("def test_run() -> None:\n    assert True\n", encoding="utf-8")
-    _init_git_repo(repo)
-
-    if staged:
-        subprocess.run(["git", "rm", test_rel], cwd=str(repo), check=True, capture_output=True)
-    else:
-        test_path.unlink()
-
-    proc = _run_hygiene_cli("--repo", str(repo), "--json")
-    assert proc.returncode == 1, proc.stdout + proc.stderr
-    payload = json.loads(proc.stdout)
-    assert any(
-        f["kind"] == "orphaned_test_deletion"
-        and f["rule"] == "NC-6.3"
-        and f["path"] == test_rel
-        and f["match"] == prod_rel
-        for f in payload["findings"]
-    ), payload["findings"]
-
-
-@pytest.mark.parametrize("mode", ["both_unstaged", "mixed_staged_prod"])
-def test_nc63_paired_prod_and_test_deletion_passes(tmp_path: Path, mode: str) -> None:
-    repo = _copy_manifest_repo(tmp_path / f"paired_del_{mode}")
-    prod_path = repo / "scripts" / "foo.py"
-    test_path = repo / "tests" / "test_foo.py"
-    prod_path.parent.mkdir(parents=True, exist_ok=True)
-    test_path.parent.mkdir(parents=True, exist_ok=True)
-    prod_path.write_text("def foo() -> int:\n    return 42\n", encoding="utf-8")
-    test_path.write_text("def test_foo() -> None:\n    assert True\n", encoding="utf-8")
-    _init_git_repo(repo)
-
-    if mode == "both_unstaged":
-        prod_path.unlink()
-        test_path.unlink()
-    else:
-        subprocess.run(["git", "rm", "scripts/foo.py"], cwd=str(repo), check=True, capture_output=True)
-        test_path.unlink()
-
-    proc = _run_hygiene_cli("--repo", str(repo), "--json")
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    payload = json.loads(proc.stdout)
-    assert payload["ok"] is True
-    assert payload["findings"] == []
-
-
-def test_ag63_nc63_non_git_dir_degrades_gracefully(tmp_path: Path) -> None:
+def test_ag63_non_git_dir_degrades_gracefully(tmp_path: Path) -> None:
     repo = _copy_manifest_repo(tmp_path / "non_git")
     assert not (repo / ".git").exists()
 

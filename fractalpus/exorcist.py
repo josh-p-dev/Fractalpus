@@ -2980,10 +2980,33 @@ def apply_lossless_compost(
     )
 
 
+def _run_modularize_plan(
+    repo_root: Path,
+    *,
+    targets: Sequence[str] | None = None,
+    dry_run: bool = True,
+    top_n: int = 3,
+) -> dict[str, Any]:
+    """Run the polyglot Amdahl Contention Radar and Strangler-Fig planner."""
+    try:
+        from fractalpus.architect.strangler_planner import modularize_repo
+    except ImportError as exc:
+        raise RuntimeError(
+            f"fractalpus.architect.strangler_planner is unavailable: {exc}"
+        ) from exc
+    return modularize_repo(
+        repo_root,
+        targets=list(targets) if targets else None,
+        dry_run=dry_run,
+        top_n=top_n,
+    )
+
+
 def render_exorcism_report_markdown(
     assessment: ExorcismAssessment,
     *,
     compost_result: CompostResult | None = None,
+    modularize_plan: dict[str, Any] | None = None,
 ) -> str:
     """Render a human-readable Markdown exorcism report."""
     ev = assessment.evidence
@@ -3122,6 +3145,77 @@ def render_exorcism_report_markdown(
             ]
         )
 
+    if modularize_plan is not None:
+        lines.extend(
+            [
+                "## Modularization Plan (Strangler-Fig Cellular Splits)",
+                "",
+                f"- **Swarm Parallelism Score:** `{modularize_plan.get('swarm_parallelism_score')}`",
+                f"- **Dry Run:** `{modularize_plan.get('dry_run')}`",
+            ]
+        )
+        blocked_reason = modularize_plan.get("blocked_reason")
+        if blocked_reason:
+            lines.append(f"- **Blocked Reason:** {blocked_reason}")
+        lines.append("")
+
+        lines.extend(["### Top Monolith Locks", ""])
+        top_locks = modularize_plan.get("top_locks") or ()
+        if top_locks:
+            for lock in top_locks:
+                if isinstance(lock, Mapping):
+                    lock_path = lock.get("path") or lock.get("file") or "<unknown>"
+                    details: list[str] = []
+                    if lock.get("score") is not None:
+                        details.append(f"score={lock['score']}")
+                    if lock.get("lines") is not None:
+                        details.append(f"lines={lock['lines']}")
+                    if lock.get("contention_score") is not None:
+                        details.append(f"contention_score={lock['contention_score']}")
+                    suffix = f" ({', '.join(details)})" if details else ""
+                    lines.append(f"- **`{lock_path}`**{suffix}")
+                else:
+                    lines.append(f"- {lock}")
+        else:
+            lines.append("- None identified.")
+        lines.append("")
+
+        lines.extend(["### Proposed Strangler-Fig Plans", ""])
+        plans = modularize_plan.get("plans") or ()
+        if plans:
+            format_plan_markdown = None
+            try:
+                from fractalpus.architect.strangler_planner import (
+                    format_plan_markdown as _format_plan_markdown,
+                )
+
+                format_plan_markdown = _format_plan_markdown
+            except ImportError:
+                format_plan_markdown = None
+
+            for plan in plans:
+                rendered_plan: str | None = None
+                if format_plan_markdown is not None and isinstance(plan, Mapping):
+                    try:
+                        rendered_plan = format_plan_markdown(plan)
+                    except Exception:
+                        rendered_plan = None
+                if rendered_plan:
+                    lines.append(rendered_plan)
+                    lines.append("")
+                elif isinstance(plan, Mapping):
+                    target = plan.get("target") or plan.get("path") or plan.get("file") or "<unknown>"
+                    summary = plan.get("summary") or plan.get("status") or ""
+                    suffix = f": {summary}" if summary else ""
+                    lines.append(f"- **`{target}`**{suffix}")
+                else:
+                    lines.append(f"- {plan}")
+            if lines and lines[-1] != "":
+                lines.append("")
+        else:
+            lines.append("- No plans generated.")
+            lines.append("")
+
     return "\n".join(lines)
 
 
@@ -3213,6 +3307,28 @@ def _build_parser() -> argparse.ArgumentParser:
         "--archive-dir",
         default=None,
         help=f"Override archive root (default: <repo>/{DEFAULT_ARCHIVE_REL_DIR}).",
+    )
+    parser.add_argument(
+        "--modularize",
+        action="store_true",
+        help="Run the polyglot Amdahl Contention Radar and Strangler-Fig cellular split planner for monolith god-files.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview modularization without writing files.",
+    )
+    parser.add_argument(
+        "--modularize-top-n",
+        type=int,
+        default=3,
+        help="Number of top monolith lock files to generate Strangler-Fig plans for (default: 3).",
+    )
+    parser.add_argument(
+        "--modularize-target",
+        action="append",
+        default=None,
+        help="Optional explicit target file(s) to plan for modularization (repeatable).",
     )
     return parser
 
@@ -3327,16 +3443,28 @@ def main(argv: Sequence[str] | None = None) -> int:
                 archive_root=args.archive_dir,
                 confirmed_judgment_ids=confirmed_judgment_ids,
             )
+        modularize_plan: dict[str, Any] | None = None
+        if args.modularize:
+            modularize_plan = _run_modularize_plan(
+                repo_root,
+                targets=args.modularize_target,
+                dry_run=True,
+                top_n=args.modularize_top_n,
+            )
     except (ValueError, RuntimeError, FileNotFoundError) as exc:
         sys.stderr.write(f"error: {exc}\n")
         return 2
 
     report_md = render_exorcism_report_markdown(
-        assessment, compost_result=compost_result
+        assessment,
+        compost_result=compost_result,
+        modularize_plan=modularize_plan,
     )
     payload = assessment.to_dict()
     if compost_result is not None:
         payload["compost_result"] = compost_result.to_dict()
+    if modularize_plan is not None:
+        payload["modularize_plan"] = modularize_plan
 
     if args.report_out:
         out_path = Path(args.report_out)

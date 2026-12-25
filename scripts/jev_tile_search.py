@@ -73,7 +73,31 @@ except ImportError:
 
 DEFAULT_MODEL = jev_adapter.DEFAULT_MODEL
 DEFAULT_LEDGER_PATH = Path(".ops") / "routing_ledger.jsonl"
-DEFAULT_INPUT_USD_PER_MTOK = 0.04
+try:
+    from fractalpus.budget.ledger import TYPESAFE_STD_2027_INPUT_USD_PER_1M
+except ImportError:
+    _ledger_mod = sys.modules.get("fractalpus.budget.ledger")
+    if _ledger_mod is None or not hasattr(_ledger_mod, "TYPESAFE_STD_2027_INPUT_USD_PER_1M"):
+        import importlib.util as _importlib_util
+
+        _ledger_path = Path(__file__).resolve().parent.parent / "fractalpus" / "budget" / "ledger.py"
+        _ledger_spec = _importlib_util.spec_from_file_location("fractalpus.budget.ledger", _ledger_path)
+        if _ledger_spec is None or _ledger_spec.loader is None:
+            raise ImportError(f"Unable to load fractalpus.budget.ledger from {_ledger_path}")
+        _prev_ledger_mod = sys.modules.get("fractalpus.budget.ledger")
+        _ledger_mod = _importlib_util.module_from_spec(_ledger_spec)
+        sys.modules["fractalpus.budget.ledger"] = _ledger_mod
+        try:
+            _ledger_spec.loader.exec_module(_ledger_mod)
+        except Exception:
+            if _prev_ledger_mod is None:
+                sys.modules.pop("fractalpus.budget.ledger", None)
+            else:
+                sys.modules["fractalpus.budget.ledger"] = _prev_ledger_mod
+            raise
+    TYPESAFE_STD_2027_INPUT_USD_PER_1M = _ledger_mod.TYPESAFE_STD_2027_INPUT_USD_PER_1M
+
+DEFAULT_INPUT_USD_PER_MTOK = TYPESAFE_STD_2027_INPUT_USD_PER_1M
 DEFAULT_MAX_SECONDS = 2.5
 DEFAULT_CALLER_SCOPE = "jev_tile_search"
 MAX_QUESTION_CONTEXT_CHARS = 24000

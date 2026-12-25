@@ -633,6 +633,26 @@ def _add_portals_subparser(parser: argparse.ArgumentParser) -> None:
     portals_parser.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON")
     portals_parser.add_argument("--max-combos", type=int, default=8, help="Maximum combos to return")
     portals_parser.add_argument("--stale-hours", type=float, default=72.0, help="Staleness threshold in hours")
+
+
+def _add_research_swarm_subparser(parser: argparse.ArgumentParser) -> None:
+    import argparse
+
+    subparsers: argparse._SubParsersAction[Any] | None = None
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            subparsers = action
+            break
+    if subparsers is None:
+        subparsers = parser.add_subparsers(dest="command")
+
+    if "research-swarm" in subparsers.choices:
+        return
+
+    subparsers.add_parser(
+        "research-swarm",
+        help="Run a parallel Ghost Hands browser research swarm to synthesize a Prior-Art Pyramid.",
+    )
     portals_parser.add_argument("--max-chars", type=int, default=1800, help="Max chars for hook_injection_text")
     portals_parser.add_argument("--use-jev", action="store_true", help="Opt into hosted jev-1.16.0 semantic ranking if configured")
 
@@ -1402,6 +1422,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_elegance_subparser(parser)
     _add_hands_subparser(parser)
     _add_portals_subparser(parser)
+    _add_research_swarm_subparser(parser)
     return parser
 
 
@@ -1832,6 +1853,10 @@ def main(argv: list[str] | None = None) -> int:
         portal_composer = importlib.import_module("fractalpus.portal_composer")
 
         return int(portal_composer.main(effective_argv[1:]))
+    if effective_argv and effective_argv[0] == "research-swarm":
+        from fractalpus import research_swarm
+
+        return int(research_swarm.main(effective_argv[1:]))
     if effective_argv and effective_argv[0] == "capsules":
         import argparse
 

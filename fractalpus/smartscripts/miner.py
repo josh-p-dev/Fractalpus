@@ -60,6 +60,11 @@ def _resolve_jev_ask_pack() -> tuple[Any, str]:
         if not candidate.is_file():
             continue
         mod_name = "_fractalpus_jev_adapter_dynamic"
+        existing = sys.modules.get(mod_name)
+        if existing is not None:
+            ask_pack_fn = getattr(existing, "ask_pack", None)
+            if callable(ask_pack_fn):
+                return ask_pack_fn, ""
         spec = importlib.util.spec_from_file_location(mod_name, candidate)
         if spec is None or spec.loader is None:
             continue

@@ -150,17 +150,11 @@ def _load_budget_ledger_module() -> Any | None:
 
 
 _ledger_mod = _load_budget_ledger_module()
-TYPESAFE_STD_2027_INPUT_USD_PER_1M: float | None = (
-    _ledger_mod.TYPESAFE_STD_2027_INPUT_USD_PER_1M if _ledger_mod is not None else None
-)
-TYPESAFE_STD_2027_OUTPUT_USD_PER_1M: float | None = (
-    _ledger_mod.TYPESAFE_STD_2027_OUTPUT_USD_PER_1M if _ledger_mod is not None else None
-)
-HOSTED_JEV_PRICING_BASIS: str | None = (
-    _ledger_mod.HOSTED_JEV_PRICING_BASIS if _ledger_mod is not None else None
-)
-estimate_hosted_jev_cost_usd: Callable[..., float | None] | None = (
-    _ledger_mod.estimate_hosted_jev_cost_usd if _ledger_mod is not None else None
+globals().update(
+    {
+        _attr: getattr(_ledger_mod, _attr, None) if _ledger_mod is not None else None
+        for _attr in _REQUIRED_LEDGER_ATTRS
+    }
 )
 DEFAULT_BUDGET_LEDGER_PATH = Path(".ops/budget_ledger.db")
 DEFAULT_DOGFOOD_RUN_CAP_USD = 0.50

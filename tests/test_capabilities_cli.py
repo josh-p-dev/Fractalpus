@@ -335,3 +335,31 @@ def test_preset_updates_models_and_preset_field(tmp_path: Path, monkeypatch: pyt
     assert updated["preset"] == "balanced"
     assert updated["models"] != {"l0": "old-model"}
     assert "l0" in updated["models"]
+
+
+def test_detect_repo_signals_python_source_fallback(tmp_path: Path) -> None:
+    from fractalpus import capability_discovery
+
+    root_py = tmp_path / "root_py"
+    root_py.mkdir()
+    (root_py / "calc_cli.py").write_text("print('hi')\n", encoding="utf-8")
+    assert capability_discovery._detect_repo_signals(root_py)["python"] is True
+
+    nested_py = tmp_path / "nested_py"
+    (nested_py / "src").mkdir(parents=True)
+    (nested_py / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+    assert capability_discovery._detect_repo_signals(nested_py)["python"] is True
+
+    empty_repo = tmp_path / "empty_repo"
+    empty_repo.mkdir()
+    assert capability_discovery._detect_repo_signals(empty_repo)["python"] is False
+
+    venv_only = tmp_path / "venv_only"
+    (venv_only / ".venv" / "lib").mkdir(parents=True)
+    (venv_only / ".venv" / "lib" / "site.py").write_text("x = 1\n", encoding="utf-8")
+    assert capability_discovery._detect_repo_signals(venv_only)["python"] is False
+
+    node_modules_only = tmp_path / "node_modules_only"
+    (node_modules_only / "node_modules" / "pkg").mkdir(parents=True)
+    (node_modules_only / "node_modules" / "pkg" / "helper.py").write_text("x = 1\n", encoding="utf-8")
+    assert capability_discovery._detect_repo_signals(node_modules_only)["python"] is False

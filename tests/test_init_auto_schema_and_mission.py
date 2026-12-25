@@ -31,7 +31,8 @@ def test_init_auto_no_remote_omits_dangling_schema_and_placeholder_repo(tmp_path
     assert mission["repo"] == "", f"expected empty repo sentinel, got {mission['repo']!r}"
     assert "owner/" not in mission["repo"]
     assert mission["scope_repo"] == "."
-    assert "no git remote" in proc.stderr.lower()
+    assert "no git remote" in proc.stdout.lower()
+    assert "no git remote" not in proc.stderr.lower()
 
 
 def test_init_auto_explicit_github_repo_sets_mission_repo(tmp_path: Path) -> None:

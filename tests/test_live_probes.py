@@ -156,3 +156,74 @@ def test_format_table_and_cli_invalid_probe(capsys) -> None:
     assert rc_json == 0
     payload = json.loads(capsys.readouterr().out)
     assert len(payload["probes"]) == 23
+
+
+def test_smartscript_pre_pr_verify_consumer_repo_builtin_fallback(tmp_path: Path) -> None:
+    consumer_repo = tmp_path / "consumer"
+    consumer_repo.mkdir()
+    assert not (consumer_repo / ".ops" / "smartscripts").exists()
+
+    skip_report = live_probes.run_live_probes(
+        repo_root=consumer_repo,
+        skip_live=True,
+        probe_ids=["smartscript.pre_pr_verify"],
+    )
+    assert skip_report["probes"][0]["status"] == "PRESENT_ONLY"
+
+    live_report = live_probes.run_live_probes(
+        repo_root=consumer_repo,
+        probe_ids=["smartscript.pre_pr_verify"],
+    )
+    assert live_report["probes"][0]["status"] == "LIVE_VERIFIED"
+
+
+def test_smartscript_pre_pr_verify_crlf_and_tamper(tmp_path: Path) -> None:
+    import hashlib
+
+    repo = tmp_path / "repo"
+    ss_dir = repo / ".ops" / "smartscripts" / "pre-pr-verify"
+    ss_dir.mkdir(parents=True)
+
+    lf_content = b"def run():\n    return True\n"
+    crlf_content = lf_content.replace(b"\n", b"\r\n")
+    expected_sha = hashlib.sha256(lf_content).hexdigest()
+
+    (ss_dir / "v1_script.py").write_bytes(crlf_content)
+    (ss_dir / "v1.manifest.json").write_text(
+        json.dumps(
+            {
+                "skill_id": "pre-pr-verify",
+                "script_filename": "v1_script.py",
+                "script_sha256": expected_sha,
+                "manifest_sha256": "0" * 64,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ok_report = live_probes.run_live_probes(
+        repo_root=repo,
+        probe_ids=["smartscript.pre_pr_verify"],
+    )
+    assert ok_report["probes"][0]["status"] == "LIVE_VERIFIED"
+
+    (ss_dir / "v1_script.py").write_bytes(b"def run():\n    return False\n")
+    bad_report = live_probes.run_live_probes(
+        repo_root=repo,
+        probe_ids=["smartscript.pre_pr_verify"],
+    )
+    assert bad_report["probes"][0]["status"] == "FAILED"
+    assert bad_report["probes"][0]["failure_code"] == "SMARTSCRIPT_SHA_MISMATCH"
+
+
+def test_command_name_and_live_network_flag(capsys) -> None:
+    report = live_probes.run_live_probes(
+        command_name="fractalpus live-probes",
+        skip_live=True,
+    )
+    assert report["command"] == "fractalpus live-probes"
+
+    rc = live_probes.main(["--live-network", "--skip-live", "--json"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["include_network"] is True

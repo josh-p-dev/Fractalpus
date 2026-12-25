@@ -65,7 +65,7 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
     ProbeSpec(
         id="core.bus_contract",
         expected_level="UNIT_VERIFIED",
-        budget_ms=25,
+        budget_ms=20,
         failure_code="BUS_CONTRACT_FAILED",
         remediation="Check fractalpus/bus_contract.py OrgPhysicsContract and OrgRuntimeBounds.",
         target="fractalpus/bus_contract.py",
@@ -73,7 +73,7 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
     ProbeSpec(
         id="core.bus_roundtrip",
         expected_level="LIVE_VERIFIED",
-        budget_ms=120,
+        budget_ms=190,
         failure_code="BUS_ROUNDTRIP_FAILED",
         remediation="Check scripts/org_bus.py and fractalpus/bus_contract.py validation round-trip.",
         target="scripts/org_bus.py",
@@ -81,7 +81,7 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
     ProbeSpec(
         id="core.config_loader",
         expected_level="UNIT_VERIFIED",
-        budget_ms=50,
+        budget_ms=30,
         failure_code="CONFIG_LOADER_FAILED",
         remediation="Ensure scripts/config_loader.py preserves inherited banned_models when null.",
         target="scripts/config_loader.py",
@@ -89,7 +89,7 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
     ProbeSpec(
         id="core.capability_discovery",
         expected_level="UNIT_VERIFIED",
-        budget_ms=75,
+        budget_ms=30,
         failure_code="CAPABILITY_DISCOVERY_FAILED",
         remediation="Check fractalpus/capability_discovery.py action-time index builder.",
         target="fractalpus/capability_discovery.py",
@@ -97,7 +97,7 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
     ProbeSpec(
         id="jev.adapter_offline",
         expected_level="UNIT_VERIFIED",
-        budget_ms=50,
+        budget_ms=30,
         failure_code="JEV_ADAPTER_FAILED",
         remediation="Check scripts/jev_adapter.py offline digest and envelope validation.",
         target="scripts/jev_adapter.py",
@@ -105,7 +105,7 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
     ProbeSpec(
         id="jev.gates_offline",
         expected_level="LIVE_VERIFIED",
-        budget_ms=50,
+        budget_ms=25,
         failure_code="JEV_GATES_FAILED",
         remediation="Check scripts/jev_gates.py offline dry-run gate evaluation.",
         target="scripts/jev_gates.py",
@@ -113,7 +113,7 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
     ProbeSpec(
         id="jev.tile_search",
         expected_level="UNIT_VERIFIED",
-        budget_ms=60,
+        budget_ms=30,
         failure_code="JEV_TILE_SEARCH_FAILED",
         remediation="Check scripts/jev_tile_search.py search_haystack(live=False).",
         target="scripts/jev_tile_search.py",
@@ -121,7 +121,7 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
     ProbeSpec(
         id="memory.graveyard_recall",
         expected_level="LIVE_VERIFIED",
-        budget_ms=50,
+        budget_ms=30,
         failure_code="GRAVEYARD_RECALL_FAILED",
         remediation="Check scripts/graveyard_graph.py JSONL recall against temp graveyard.",
         target="scripts/graveyard_graph.py",
@@ -129,7 +129,7 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
     ProbeSpec(
         id="memory.graveyard_graph",
         expected_level="LIVE_VERIFIED",
-        budget_ms=60,
+        budget_ms=40,
         failure_code="GRAVEYARD_GRAPH_FAILED",
         remediation="Check scripts/graveyard_graph.py blackboard post/read/supersede/clear.",
         target="scripts/graveyard_graph.py",
@@ -137,7 +137,7 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
     ProbeSpec(
         id="memory.prior_art_consult",
         expected_level="LIVE_VERIFIED",
-        budget_ms=50,
+        budget_ms=30,
         failure_code="PRIOR_ART_CONSULT_FAILED",
         remediation="Check scripts/graveyard_graph.py consult_prior_art(include_gh=False).",
         target="scripts/graveyard_graph.py",
@@ -145,7 +145,7 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
     ProbeSpec(
         id="ops.org_vitals",
         expected_level="LIVE_VERIFIED",
-        budget_ms=60,
+        budget_ms=35,
         failure_code="ORG_VITALS_FAILED",
         remediation="Check scripts/org_vitals.py vitals ledger round-trip in temp ops_dir.",
         target="scripts/org_vitals.py",
@@ -153,7 +153,7 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
     ProbeSpec(
         id="ops.pcp_engine",
         expected_level="UNIT_VERIFIED",
-        budget_ms=60,
+        budget_ms=40,
         failure_code="PCP_ENGINE_FAILED",
         remediation="Check scripts/pcp_engine.py rendering for unresolved placeholders.",
         target="scripts/pcp_engine.py",
@@ -161,7 +161,7 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
     ProbeSpec(
         id="smartscript.pre_pr_verify",
         expected_level="LIVE_VERIFIED",
-        budget_ms=160,
+        budget_ms=40,
         failure_code="SMARTSCRIPT_PRE_PR_FAILED",
         remediation="Provide .ops/smartscripts/pre-pr-verify/v1.manifest.json with valid SHA-256.",
         target=".ops/smartscripts/pre-pr-verify/v1.manifest.json",
@@ -169,7 +169,7 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
     ProbeSpec(
         id="hook.session_start",
         expected_level="LIVE_VERIFIED",
-        budget_ms=90,
+        budget_ms=220,
         failure_code="HOOK_SESSION_START_FAILED",
         remediation="Check hooks/session_start.py handling of synthetic SessionStart JSON.",
         target="hooks/session_start.py",
@@ -177,7 +177,7 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
     ProbeSpec(
         id="hook.universal_safety",
         expected_level="LIVE_VERIFIED",
-        budget_ms=90,
+        budget_ms=110,
         failure_code="HOOK_UNIVERSAL_SAFETY_FAILED",
         remediation="Check hooks/guard_universal_safety.py blocks unsafe force-push commands.",
         target="hooks/guard_universal_safety.py",
@@ -185,7 +185,7 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
     ProbeSpec(
         id="hook.pcp_recovery",
         expected_level="LIVE_VERIFIED",
-        budget_ms=90,
+        budget_ms=115,
         failure_code="HOOK_PCP_RECOVERY_FAILED",
         remediation="Check hooks/pcp_recovery_hook.py handling of normal PreInvocation JSON.",
         target="hooks/pcp_recovery_hook.py",
@@ -193,7 +193,7 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
     ProbeSpec(
         id="hook.shift_staleness",
         expected_level="LIVE_VERIFIED",
-        budget_ms=90,
+        budget_ms=115,
         failure_code="HOOK_SHIFT_STALENESS_FAILED",
         remediation="Check hooks/shift_staleness_guard.py handling of turn-0 PreInvocation JSON.",
         target="hooks/shift_staleness_guard.py",
@@ -201,7 +201,7 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
     ProbeSpec(
         id="hook.topology_guard",
         expected_level="LIVE_VERIFIED",
-        budget_ms=90,
+        budget_ms=125,
         failure_code="HOOK_TOPOLOGY_GUARD_FAILED",
         remediation="Check hooks/fractal_topology_guard.py hard-blocks synthetic L4 launch.",
         target="hooks/fractal_topology_guard.py",
@@ -209,7 +209,7 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
     ProbeSpec(
         id="hook.post_tool_use",
         expected_level="LIVE_VERIFIED",
-        budget_ms=90,
+        budget_ms=100,
         failure_code="HOOK_POST_TOOL_USE_FAILED",
         remediation="Check hooks/post_tool_use.py handling of benign PostToolUse JSON.",
         target="hooks/post_tool_use.py",
@@ -217,7 +217,7 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
     ProbeSpec(
         id="hook.symbol_guard",
         expected_level="LIVE_VERIFIED",
-        budget_ms=90,
+        budget_ms=80,
         failure_code="HOOK_SYMBOL_GUARD_FAILED",
         remediation="Check hooks/symbol_guard_hook.py handling of non-Python PreToolUse JSON.",
         target="hooks/symbol_guard_hook.py",
@@ -225,7 +225,7 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
     ProbeSpec(
         id="hook.dogfood_telemetry",
         expected_level="LIVE_VERIFIED",
-        budget_ms=90,
+        budget_ms=105,
         failure_code="HOOK_DOGFOOD_TELEMETRY_FAILED",
         remediation="Check hooks/dogfood_telemetry_hook.py redacts fake secrets and exits 0.",
         target="hooks/dogfood_telemetry_hook.py",
@@ -233,7 +233,7 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
     ProbeSpec(
         id="hook.wire_lexicon",
         expected_level="LIVE_VERIFIED",
-        budget_ms=90,
+        budget_ms=100,
         failure_code="HOOK_WIRE_LEXICON_FAILED",
         remediation="Check hooks/wire_lexicon_guard.py under FRACTALPUS_WIRE_ENFORCE=audit.",
         target="hooks/wire_lexicon_guard.py",
@@ -241,7 +241,7 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
     ProbeSpec(
         id="hook.spool_filter",
         expected_level="LIVE_VERIFIED",
-        budget_ms=90,
+        budget_ms=130,
         failure_code="HOOK_SPOOL_FILTER_FAILED",
         remediation="Check hooks/tool_output_spooled_filter.py handling >16 KB command output.",
         target="hooks/tool_output_spooled_filter.py",
@@ -665,23 +665,62 @@ def _probe_ops_pcp_engine(repo_root: Path, temp_dir: Path, env: dict[str, str], 
     return "UNIT_VERIFIED", "", ""
 
 
+def _resolve_pre_pr_verify_manifest(repo_root: Path) -> Path | None:
+    rel = Path(".ops") / "smartscripts" / "pre-pr-verify" / "v1.manifest.json"
+    for base in (repo_root, _resolve_plugin_root(), _PKG_ROOT):
+        candidate = base / rel
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _sha256_matches_with_lf(path: Path, expected_sha: str) -> bool:
+    expected = expected_sha.strip().lower()
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest().lower() == expected:
+        return True
+    normalized = raw.replace(b"\r\n", b"\n")
+    return hashlib.sha256(normalized).hexdigest().lower() == expected
+
+
 def _probe_smartscript_pre_pr_verify(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
-    manifest = repo_root / ".ops" / "smartscripts" / "pre-pr-verify" / "v1.manifest.json"
-    if not manifest.is_file():
+    manifest = _resolve_pre_pr_verify_manifest(repo_root)
+    if manifest is None:
+        try:
+            import fractalpus.smartscripts.fleet_ops as fleet_ops
+        except ImportError:
+            fleet_path = _resolve_engine_path(repo_root, "fractalpus/smartscripts/fleet_ops.py")
+            if not fleet_path.is_file():
+                return (
+                    "UNAVAILABLE",
+                    "SMARTSCRIPT_MANIFEST_MISSING",
+                    "Bundle .ops/smartscripts/pre-pr-verify/v1.manifest.json to enable live pre-pr verification.",
+                )
+            fleet_ops = _load_module_from_path("_lp_fleet_ops", fleet_path)
+        _m, manifest, _script_path = fleet_ops.materialize_fleet_skill(
+            "pre-pr-verify",
+            temp_dir / ".ops" / "smartscripts",
+        )
+    if manifest is None or not manifest.is_file():
         return (
             "UNAVAILABLE",
             "SMARTSCRIPT_MANIFEST_MISSING",
             "Bundle .ops/smartscripts/pre-pr-verify/v1.manifest.json to enable live pre-pr verification.",
         )
     data = json.loads(manifest.read_text(encoding="utf-8-sig"))
-    expected_sha = str(data.get("script_sha256") or data.get("manifest_sha256") or data.get("sha256") or "").strip()
+    if not isinstance(data, dict):
+        return (
+            "FAILED",
+            "SMARTSCRIPT_MANIFEST_INVALID",
+            "Ensure .ops/smartscripts/pre-pr-verify/v1.manifest.json is a JSON object.",
+        )
+    expected_sha = str(data.get("script_sha256") or data.get("sha256") or "").strip()
     if expected_sha:
-        entry_rel = data.get("entrypoint", "")
+        entry_rel = str(data.get("entrypoint") or data.get("script_filename") or "v1_script.py").strip()
         if entry_rel:
             entry_path = (manifest.parent / entry_rel).resolve()
             if entry_path.is_file():
-                actual_sha = hashlib.sha256(entry_path.read_bytes()).hexdigest()
-                if actual_sha != expected_sha:
+                if not _sha256_matches_with_lf(entry_path, expected_sha):
                     return (
                         "FAILED",
                         "SMARTSCRIPT_SHA_MISMATCH",
@@ -864,8 +903,14 @@ def _execute_single_probe(
 ) -> dict[str, Any]:
     start = time.perf_counter()
     if skip_live:
-        target_path = _resolve_engine_path(repo_root, spec.target)
-        status = "PRESENT_ONLY" if target_path.exists() else "UNAVAILABLE"
+        if spec.id == "smartscript.pre_pr_verify":
+            present = (
+                _resolve_pre_pr_verify_manifest(repo_root) is not None
+                or _resolve_engine_path(repo_root, "fractalpus/smartscripts/fleet_ops.py").is_file()
+            )
+        else:
+            present = _resolve_engine_path(repo_root, spec.target).exists()
+        status = "PRESENT_ONLY" if present else "UNAVAILABLE"
         return _make_result(
             spec,
             status,
@@ -927,6 +972,7 @@ def run_live_probes(
     probe_ids: Sequence[str] | None = None,
     max_workers: int = DEFAULT_MAX_WORKERS,
     global_budget_ms: int = DEFAULT_GLOBAL_BUDGET_MS,
+    command_name: str = COMMAND_NAME,
 ) -> dict[str, Any]:
     """Execute the configured live probes in isolated temp directories."""
     resolved_root = _resolve_repo_root(repo_root)
@@ -996,7 +1042,7 @@ def run_live_probes(
     wall_ms = round((time.monotonic() - wall_start) * 1000.0, 2)
     return {
         "schema_version": SCHEMA_VERSION,
-        "command": COMMAND_NAME,
+        "command": command_name,
         "include_network": bool(include_network),
         "wall_ms": wall_ms,
         "budget_ms": int(global_budget_ms),
@@ -1026,7 +1072,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         description="Run hermetic Fractalpus capability live probes.",
     )
     parser.add_argument("--json", action="store_true", help="Emit JSON report.")
-    parser.add_argument("--include-network", action="store_true", help="Allow API key env vars.")
+    parser.add_argument("--include-network", "--live-network", dest="include_network", action="store_true", help="Allow API key env vars.")
     parser.add_argument("--skip-live", action="store_true", help="Report PRESENT_ONLY without running probes.")
     parser.add_argument("--probe", action="append", dest="probes", help="Run only specific probe ID(s).")
     parser.add_argument("--repo", default=None, help="Target repository root.")

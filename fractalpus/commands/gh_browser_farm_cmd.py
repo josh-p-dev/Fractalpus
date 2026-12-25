@@ -14,6 +14,7 @@ from fractalpus.cul.browser_farm_v2 import (
     LoopbackHTTPFarmBackend,
     RealBrowserBridgeBackend,
     TabJob,
+    _origin_of,
 )
 from fractalpus.cul.dogfood_loopback_server import DogfoodLoopbackServer
 
@@ -45,14 +46,29 @@ def _run_farm_cli(args: argparse.Namespace) -> dict[str, Any]:
         "attach-user": "attach_user",
         "persistent-profile": "persistent_profile",
     }
+    allowed_origins = sorted({_origin_of(u) for u in args.urls if u})
+    allow_public_https = any(str(u).strip().lower().startswith("https://") for u in args.urls)
     backend = RealBrowserBridgeBackend(
         mode=mode_map[args.mode],
+        allow_live_browser_attach=bool(getattr(args, "allow_live_browser_attach", False)),
         cdp_url=args.cdp_url,
         profile_dir=args.profile_dir,
+        allowed_origins=allowed_origins,
+        allow_public_https=allow_public_https,
     )
     jobs = [TabJob(job_id=f"tab-{i}", url=u) for i, u in enumerate(args.urls)]
     farm = HyperParallelBrowserFarmV2(backend, governor=governor)
-    report = asyncio.run(farm.run_batch(jobs))
+
+    async def _run_and_teardown() -> Any:
+        try:
+            return await farm.run_batch(jobs)
+        finally:
+            await backend.aclose()
+
+    try:
+        report = asyncio.run(_run_and_teardown())
+    finally:
+        backend.close()
     return report.to_dict()
 
 
@@ -120,6 +136,12 @@ def register_parser(
         "--profile-dir",
         default=None,
         help="Optional persistent Chrome/Edge profile directory.",
+    )
+    p.add_argument(
+        "--allow-live-browser-attach",
+        action="store_true",
+        default=False,
+        help="Explicit opt-in required to attach to a live user browser profile in attach-user mode.",
     )
     p.add_argument("--json", action="store_true", help="Output JSON report.")
     p.set_defaults(func=cmd_gh_browser_farm)

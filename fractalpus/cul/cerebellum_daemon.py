@@ -656,6 +656,120 @@ class LiveTrajectoryRecorder:
         return loaded
 
 
+def _parse_noul_verdict(raw_val: Any) -> bool | None:
+    """Interpret a calibrated ``noul`` answer into True (affirm), False (reject), or None."""
+    if isinstance(raw_val, bool):
+        return raw_val
+    if isinstance(raw_val, (int, float)):
+        return float(raw_val) >= 0.5
+    if isinstance(raw_val, str):
+        cleaned = raw_val.strip().lower()
+        if cleaned in {"yes", "true", "ok", "approve", "approved", "match", "1"}:
+            return True
+        if cleaned in {"no", "false", "reject", "rejected", "mismatch", "0"}:
+            return False
+        return None
+    if isinstance(raw_val, Mapping):
+        for key in ("noul", "yes_prob", "probability", "yes", "answer", "value", "verdict", "ok"):
+            if key in raw_val:
+                parsed = _parse_noul_verdict(raw_val[key])
+                if parsed is not None:
+                    return parsed
+    return None
+
+
+def _build_observed_anchor_patch(step: Any, observed: Mapping[str, Any]) -> dict[str, Any]:
+    """Derive a validated anchor patch from ``signal.observed_state`` for changed fields only."""
+    if not isinstance(observed, Mapping):
+        return {}
+    patch: dict[str, Any] = {}
+
+    if step.modality == "browser" and step.browser_anchor is not None:
+        anchor = step.browser_anchor
+        field_sources: tuple[tuple[str, tuple[str, ...]], ...] = (
+            ("pixel_hash_anchor", ("observed_pixel_hash", "pixel_hash")),
+            ("url_pattern", ("observed_url", "url")),
+            ("css_selector", ("observed_css_selector", "css_selector")),
+            ("ax_role", ("observed_ax_role", "ax_role")),
+            ("ax_name", ("observed_ax_name", "ax_name")),
+        )
+        for anchor_field, obs_keys in field_sources:
+            if not hasattr(anchor, anchor_field):
+                continue
+            for key in obs_keys:
+                val = observed.get(key)
+                if isinstance(val, str) and val.strip() and val != getattr(anchor, anchor_field):
+                    patch[anchor_field] = val
+                    break
+    elif step.modality == "desktop" and step.desktop_anchor is not None:
+        anchor = step.desktop_anchor
+        desktop_sources: tuple[tuple[str, tuple[str, ...]], ...] = (
+            ("pixel_hash_anchor", ("observed_pixel_hash", "pixel_hash")),
+            ("window_title_pattern", ("observed_window_title", "window_title")),
+            ("uia_automation_id", ("observed_uia_automation_id", "uia_automation_id")),
+            ("uia_name", ("observed_uia_name", "uia_name")),
+            ("bbox_px", ("observed_bbox_px", "bbox_px")),
+        )
+        for anchor_field, obs_keys in desktop_sources:
+            if not hasattr(anchor, anchor_field):
+                continue
+            for key in obs_keys:
+                val = observed.get(key)
+                if val is not None and val != "" and val != getattr(anchor, anchor_field):
+                    patch[anchor_field] = copy.deepcopy(val)
+                    break
+    elif step.modality == "cli" and step.cli_anchor is not None:
+        anchor = step.cli_anchor
+        for key in ("observed_stdout_contains", "stdout_contains"):
+            val = observed.get(key)
+            if isinstance(val, str) and val.strip() and val != getattr(anchor, "stdout_contains", None):
+                patch["stdout_contains"] = val
+                break
+        for key in ("observed_exit_code", "exit_code"):
+            val = observed.get(key)
+            if (
+                isinstance(val, int)
+                and not isinstance(val, bool)
+                and val != getattr(anchor, "expected_exit_code", None)
+            ):
+                patch["expected_exit_code"] = val
+                break
+    return patch
+
+
+def _extract_anchor_patch_from_jev_decision(
+    decision: Any,
+    *,
+    step: Any,
+    signal: Any,
+) -> tuple[dict[str, Any] | None, str]:
+    """Extract or synthesize a validated anchor patch from a hosted Jev decision."""
+    answer = getattr(decision, "answer", None)
+    if not isinstance(answer, Mapping):
+        return None, "hosted_jev_response_without_anchor_patch"
+
+    # 1. Explicit anchor_patch / patch at top-level or nested under question ID.
+    for container in (answer, answer.get("drift_anchor_ok")):
+        if isinstance(container, Mapping):
+            explicit = container.get("anchor_patch")
+            if explicit is None:
+                explicit = container.get("patch")
+            if isinstance(explicit, Mapping) and explicit:
+                return dict(explicit), "hosted_jev_explicit_anchor_patch"
+
+    # 2. Calibrated noul verdict for "drift_anchor_ok".
+    verdict = _parse_noul_verdict(answer.get("drift_anchor_ok"))
+    if verdict is False:
+        return None, "hosted_jev_rejected_drift_match"
+    if verdict is True:
+        patch = _build_observed_anchor_patch(step, getattr(signal, "observed_state", {}) or {})
+        if patch:
+            return patch, "hosted_jev_noul_affirmed_anchor_patch"
+        return None, "hosted_jev_response_without_anchor_patch"
+
+    return None, "hosted_jev_response_without_anchor_patch"
+
+
 class HostedJevDriftResolverAdapter:
     """Drift resolver backed by hosted ``jev-1.16.0`` Vision via ``fractalpus.jev_adapter``.
 
@@ -799,8 +913,10 @@ class HostedJevDriftResolverAdapter:
                             "id": "drift_anchor_ok",
                             "type": "noul",
                             "instructions": (
-                                f"Resolve UI drift ({signal.drift_kind}) for step {step.step_index} "
-                                f"({step.modality}:{step.action})."
+                                f"Evaluate whether observed_state represents the same intended UI target/step "
+                                f"after UI drift ({signal.drift_kind}) for step {step.step_index} "
+                                f"({step.modality}:{step.action}), and whether safely updating the drifted "
+                                f"anchor fields to match observed_state is valid."
                             ),
                         }
                     ],
@@ -825,14 +941,20 @@ class HostedJevDriftResolverAdapter:
                         jev_call_id=str(getattr(decision, "call_id", "") or ""),
                         reason=self.last_fallback_reason,
                     )
+                extracted_patch, patch_reason = _extract_anchor_patch_from_jev_decision(
+                    decision,
+                    step=step,
+                    signal=signal,
+                )
                 raw_resp = {
-                    "resolved": False,
+                    "resolved": extracted_patch is not None,
+                    "anchor_patch": extracted_patch,
                     "input_tokens": in_tok,
                     "output_tokens": out_tok,
                     "call_id": str(getattr(decision, "call_id", "") or ""),
                     "model_id": str(getattr(decision, "answered_model", None) or self.model_id),
                     "latency_ms": float(getattr(decision, "latency_ms", 0.0) or 0.0),
-                    "reason": "hosted_jev_response_without_anchor_patch",
+                    "reason": patch_reason,
                 }
             except Exception as exc:
                 self.last_fallback_used = True

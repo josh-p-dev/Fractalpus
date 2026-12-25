@@ -40,7 +40,9 @@ from fractalpus.cul.pool_scheduler import probe_live_host_headroom
 from fractalpus.cul.real_browser_bridge import (
     DEFAULT_SWARM_TAB_GROUP_COLOR,
     DEFAULT_SWARM_TAB_GROUP_NAME,
+    DiscoveredCDPEndpoint,
     SwarmTabHandle,
+    UserBrowserSession,
     acquire_real_browser,
 )
 from fractalpus.cul.tier_policy import (
@@ -749,20 +751,36 @@ class RealBrowserBridgeBackend:
         self,
         *,
         mode: str = "attach_user",
+        allow_live_browser_attach: bool = False,
         cdp_url: str | None = None,
         profile_dir: str | None = None,
         tab_group_name: str = DEFAULT_SWARM_TAB_GROUP_NAME,
         tab_group_color: str = DEFAULT_SWARM_TAB_GROUP_COLOR,
+        allowed_origins: Sequence[str] = (),
+        allow_public_https: bool = False,
         timeout_s: float = 15.0,
     ) -> None:
         self._mode = mode
+        self._allow_live_browser_attach = bool(allow_live_browser_attach)
         self._cdp_url = cdp_url
         self._profile_dir = profile_dir
         self._tab_group_name = tab_group_name
         self._tab_group_color = tab_group_color
+        self._allowed_origins = tuple(allowed_origins)
+        self._allow_public_https = bool(allow_public_https)
         self._timeout_s = float(timeout_s)
+        self._browser: Any = None
         self._session: Any = None
         self._handles: dict[str, SwarmTabHandle] = {}
+        self._bootstrap_lock: asyncio.Lock | None = None
+        self._bootstrap_lock_loop: asyncio.AbstractEventLoop | None = None
+
+    def _get_bootstrap_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._bootstrap_lock is None or self._bootstrap_lock_loop is not loop:
+            self._bootstrap_lock = asyncio.Lock()
+            self._bootstrap_lock_loop = loop
+        return self._bootstrap_lock
 
     @property
     def protected_user_target_ids(self) -> frozenset[str]:
@@ -773,62 +791,188 @@ class RealBrowserBridgeBackend:
     def _ensure_session(self) -> Any:
         if self._session is not None:
             return self._session
-        self._session = acquire_real_browser(
+        acquired = acquire_real_browser(
             mode=self._mode,
+            allow_live_browser_attach=self._allow_live_browser_attach,
             cdp_url=self._cdp_url,
             profile_dir=self._profile_dir,
+            allowed_origins=self._allowed_origins,
+            allow_public_https=self._allow_public_https,
+            timeout=self._timeout_s,
+        )
+        if hasattr(acquired, "open_swarm_tab"):
+            if hasattr(acquired, "tab_group_name"):
+                acquired.tab_group_name = self._tab_group_name
+            if hasattr(acquired, "tab_group_color"):
+                acquired.tab_group_color = self._tab_group_color
+            self._session = acquired
+            return self._session
+
+        # PersistentSwarmBrowser (or any object lacking open_swarm_tab): wrap in UserBrowserSession
+        self._browser = acquired
+        http_url = str(getattr(acquired, "http_url", "") or getattr(acquired, "debug_url", "") or "")
+        ws_url = str(getattr(acquired, "browser_ws_url", "") or "")
+        browser_name = str(getattr(acquired, "browser_name", "chromium") or "chromium")
+        port_raw = getattr(acquired, "port", None)
+        if isinstance(port_raw, int) and not isinstance(port_raw, bool) and port_raw > 0:
+            port = port_raw
+        else:
+            parsed = urlparse(http_url)
+            port = int(parsed.port or 0)
+        profile_dir_str = str(getattr(acquired, "profile_dir", "") or self._profile_dir or "")
+        endpoint = DiscoveredCDPEndpoint(
+            browser_name=browser_name,
+            port=port,
+            http_url=http_url,
+            browser_ws_url=ws_url,
+            user_data_dir=profile_dir_str,
+            source="persistent_profile",
+        )
+        self._session = UserBrowserSession(
+            endpoint=endpoint,
+            initial_user_target_ids=(),
             tab_group_name=self._tab_group_name,
             tab_group_color=self._tab_group_color,
+            allowed_origins=self._allowed_origins,
+            allow_public_https=self._allow_public_https,
+            timeout=self._timeout_s,
         )
         return self._session
 
-    async def reconnect(self) -> None:
+    async def aclose(self) -> None:
+        """Asynchronously close CDP session/channel and terminate any owned browser process."""
+        session = self._session
+        browser = self._browser
         self._session = None
+        self._browser = None
+        self._handles.clear()
+        try:
+            if session is not None:
+                close_fn = getattr(session, "close", None)
+                if callable(close_fn):
+                    res = close_fn()
+                    if asyncio.iscoroutine(res):
+                        await res
+        except Exception as exc:
+            logger.debug("Best-effort session aclose failed: %s", exc)
+        finally:
+            if browser is not None:
+                browser_close = getattr(browser, "close", None)
+                if callable(browser_close):
+                    browser_close()
+
+    def close(self) -> None:
+        """Synchronously close CDP session and terminate any owned browser process."""
+        session = self._session
+        browser = self._browser
+        self._session = None
+        self._browser = None
+        self._handles.clear()
+        try:
+            if session is not None:
+                close_fn = getattr(session, "close", None)
+                if callable(close_fn):
+                    res = close_fn()
+                    if asyncio.iscoroutine(res):
+                        try:
+                            asyncio.get_running_loop()
+                        except RuntimeError:
+                            asyncio.run(res)
+                        else:
+                            res.close()
+        except Exception as exc:
+            logger.debug("Best-effort session close failed: %s", exc)
+        finally:
+            if browser is not None:
+                browser_close = getattr(browser, "close", None)
+                if callable(browser_close):
+                    browser_close()
+
+    async def reconnect(self) -> None:
+        try:
+            await self.aclose()
+        except Exception as exc:
+            logger.debug("Cleanup before reconnect failed: %s", exc)
         self._ensure_session()
 
     async def close_swarm_tab(self, target_id: str) -> None:
         if target_id in self.protected_user_target_ids:
             raise BridgeError(f"Refusing to close user-owned tab {target_id!r}")
-        if self._session is not None and hasattr(self._session, "close_swarm_tab"):
-            await self._session.close_swarm_tab(target_id)
-        self._handles.pop(target_id, None)
+        handle = self._handles.pop(target_id, None)
+        if self._session is not None:
+            if hasattr(self._session, "close_swarm_tab"):
+                await self._session.close_swarm_tab(target_id)
+            elif getattr(self._session, "channel", None) is not None and handle is not None:
+                await self._session.channel.close_tab(handle.session_id, timeout=min(self._timeout_s, 5.0))
+                swarm_ids = getattr(self._session, "swarm_target_ids", None)
+                if isinstance(swarm_ids, set):
+                    swarm_ids.discard(target_id)
+                swarm_tabs = getattr(self._session, "swarm_tabs", None)
+                if isinstance(swarm_tabs, dict):
+                    swarm_tabs.pop(target_id, None)
 
     async def execute_tab(self, job: TabJob) -> TabFetchOutcome:
         session = self._ensure_session()
-        handle = await session.open_swarm_tab(
-            url=job.url,
-            background=True,
-            timeout=self._timeout_s,
-        )
+        needs_bootstrap = getattr(session, "channel", None) is None or not getattr(session, "swarm_tabs", None)
+        if needs_bootstrap:
+            async with self._get_bootstrap_lock():
+                handle = await session.open_swarm_tab(
+                    url=job.url,
+                    background=True,
+                    timeout=self._timeout_s,
+                )
+        else:
+            handle = await session.open_swarm_tab(
+                url=job.url,
+                background=True,
+                timeout=self._timeout_s,
+            )
         self._handles[handle.target_id] = handle
-        channel = session.channel
+        channel = getattr(session, "channel", None)
         title = ""
         body = ""
         if channel is not None:
-            eval_resp = await channel.send_command(
-                handle.session_id,
-                "Runtime.evaluate",
-                {
-                    "expression": "JSON.stringify({title: document.title || '', text: (document.body && document.body.innerText) ? document.body.innerText.slice(0, 4000) : ''})",
-                    "returnByValue": True,
-                },
-                timeout=self._timeout_s,
-            )
-            raw_val = (
-                (eval_resp or {})
-                .get("result", {})
-                .get("result", {})
-                .get("value", "")
-            )
-            if isinstance(raw_val, str) and raw_val:
-                import json
+            import json
 
-                try:
-                    parsed = json.loads(raw_val)
-                    title = str(parsed.get("title", ""))
-                    body = str(parsed.get("text", ""))
-                except Exception:
-                    body = raw_val
+            eval_expr = (
+                "JSON.stringify({"
+                "ready: document.readyState || '', "
+                "title: document.title || '', "
+                "text: (document.body && document.body.innerText) ? document.body.innerText.slice(0, 4000) : ''"
+                "})"
+            )
+            deadline = time.monotonic() + min(self._timeout_s, 5.0)
+            while True:
+                eval_resp = await channel.send_command(
+                    handle.session_id,
+                    "Runtime.evaluate",
+                    {
+                        "expression": eval_expr,
+                        "returnByValue": True,
+                    },
+                    timeout=self._timeout_s,
+                )
+                raw_val = (
+                    (eval_resp or {})
+                    .get("result", {})
+                    .get("result", {})
+                    .get("value", "")
+                )
+                if not raw_val and isinstance(eval_resp, dict):
+                    raw_val = (eval_resp.get("result") or {}).get("value", "")
+                ready_state = ""
+                if isinstance(raw_val, str) and raw_val:
+                    try:
+                        parsed = json.loads(raw_val)
+                        ready_state = str(parsed.get("ready", ""))
+                        title = str(parsed.get("title", ""))
+                        body = str(parsed.get("text", ""))
+                    except Exception:
+                        body = raw_val
+                        break
+                if ready_state == "complete" or title or body or time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(0.05)
         return TabFetchOutcome(
             target_id=handle.target_id,
             http_status=200,

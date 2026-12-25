@@ -1123,9 +1123,8 @@ def build_entropy_reaper_pr_plan(
     entropy_threshold: float = 1.0,
 ) -> dict[str, Any]:
     """Build a fail-closed entropy-reaper PR plan gated by immutable rails."""
-    _ = dry_run
     root = Path(repo_root)
-    resolved_ops = Path(ops_dir) if ops_dir is not None else root / ".ops"
+    audit_ops = None if dry_run else (Path(ops_dir) if ops_dir is not None else root / ".ops")
     cement_list, drift_list = _extract_finding_lists(findings)
     entropy_score = _compute_entropy_score(cement_list, drift_list)
     threshold_crossed = entropy_score >= entropy_threshold
@@ -1172,7 +1171,7 @@ def build_entropy_reaper_pr_plan(
             )
             continue
         try:
-            check_path_immutable(path, repo_root=root, ops_dir=resolved_ops)
+            check_path_immutable(path, repo_root=root, ops_dir=audit_ops)
         except (ImmutableRailViolation, PermissionError) as exc:
             rejected_candidates.append(
                 {
@@ -1191,7 +1190,7 @@ def build_entropy_reaper_pr_plan(
             assert_mutation_allowed(
                 unique_paths,
                 repo_root=root,
-                ops_dir=resolved_ops,
+                ops_dir=audit_ops,
             )
         except (ImmutableRailViolation, PermissionError) as exc:
             immutable_rails_ok = False

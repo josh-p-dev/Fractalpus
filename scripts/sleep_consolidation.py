@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -435,6 +436,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         parsed: Any = json.loads(engine_stdout) if engine_stdout.strip() else {}
         if isinstance(parsed, dict):
             parsed["autophagy"] = autophagy_report
+            if "receipt_sha256" in parsed:
+                body = {k: v for k, v in parsed.items() if k != "receipt_sha256"}
+                sha_fn = getattr(sleep_engine, "_sha256_canonical", None)
+                if callable(sha_fn):
+                    parsed["receipt_sha256"] = sha_fn(body)
+                else:
+                    raw = json.dumps(
+                        body,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        ensure_ascii=False,
+                        default=str,
+                    )
+                    parsed["receipt_sha256"] = hashlib.sha256(raw.encode("utf-8")).hexdigest()
         if out_path is not None:
             _atomic_write_json(out_path, parsed)
         print(json.dumps(parsed, indent=2))

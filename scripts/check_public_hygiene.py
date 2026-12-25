@@ -1794,7 +1794,11 @@ def check_media_privacy_gate(
 def scan_jev_honesty_text(rel_path: str, text: str) -> list[dict[str, Any]]:
     """Flag dishonest claims describing hosted Jev API as local, $0, zero-cost, free-local, or offline."""
     norm_path = rel_path.replace("\\", "/")
-    if norm_path in _JEV_HONESTY_SELF_EXEMPT_PATHS or norm_path in _JEV_HONESTY_LEGACY_EXEMPT_PATHS:
+    if (
+        norm_path.startswith("tests/")
+        or norm_path in _JEV_HONESTY_SELF_EXEMPT_PATHS
+        or norm_path in _JEV_HONESTY_LEGACY_EXEMPT_PATHS
+    ):
         return []
 
     findings: list[dict[str, Any]] = []

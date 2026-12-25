@@ -396,7 +396,7 @@ L0 (org_bus:L1) -> L1 (org_bus:L2) -> L2 (org_bus:L3) -> Top-Level Mode A L3 -> 
 
 - **Core Orchestration & Tiers:** `init-org`, `upgrade`, `l0`, `l1`, `l2`, `l3`, `chief-of-staff`, `/ops-delegate`
 - **Planning, Board & Recovery:** `research-plan`, `gh-board`, `pcp`, `shift-handoff`, `rsi-loop`
-- **Computer Use & Adversarial QA:** `cul`, `astra-sniper`, `borax-party`, `peer-reviewer`
+- **Computer Use & Adversarial QA:** `cul`, `astra-sniper`, `borax-party`, `exorcise`, `peer-reviewer`
 
 ### RSI Ethos
 

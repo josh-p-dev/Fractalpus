@@ -1399,6 +1399,83 @@ def run_box_a_vs_box_z_live_demo(
         return receipt
 
 
+def record_tournament_to_pareto_archive(
+    receipt: TournamentReceiptV1,
+    archive_dir: Path | str,
+    *,
+    artifact_kind: str = "prompt_cell",
+    parent_id: str | None = None,
+    generation: int = 0,
+) -> list[Any]:
+    """Persist evaluated tournament candidates into a :class:`ParetoArchive`."""
+    from fractalpus.arena.pareto_archive import ParetoArchive, ParetoMetrics
+
+    archive = ParetoArchive(archive_dir)
+    recorded_nodes: list[Any] = []
+    for ev in receipt.evaluations:
+        metrics = ParetoMetrics(
+            holdout_pass_rate=1.0 if ev.gate_outcome.tests_passed else 0.0,
+            median_latency_ms=max(0.0, ev.perf.median_ms),
+            est_cost_usd=0.0,
+            anti_fossilization_score=(
+                1.0 if (ev.gate_outcome.anti_theater_ok and ev.gate_outcome.no_sys_path_ok) else 0.0
+            ),
+            char_budget_delta=ev.perf.loc_delta,
+        )
+        if ev.candidate_id == receipt.winner_id:
+            status = "promoted"
+        elif ev.gate_outcome.disqualified:
+            status = "auto_reverted"
+        else:
+            status = "archived_frontier"
+        node = archive.add_node(
+            candidate_id=f"{receipt.tournament_id}:{ev.candidate_id}",
+            parent_id=parent_id,
+            artifact_kind=artifact_kind,
+            target_path="",
+            patch_sha256=ev.patch_sha256,
+            metrics=metrics,
+            status=status,
+            rationale=ev.label,
+            generation=generation,
+            metadata={
+                "tournament_id": receipt.tournament_id,
+                "rank": ev.rank,
+                "eligible": ev.eligible,
+                "bradley_terry_score": ev.bradley_terry_score,
+            },
+        )
+        recorded_nodes.append(node)
+    return recorded_nodes
+
+
+def run_pareto_guided_tournament(
+    spec: TournamentSpec,
+    archive_dir: Path | str,
+    *,
+    artifact_kind: str = "prompt_cell",
+    generation: int = 0,
+    seed: int | None = None,
+) -> tuple[TournamentReceiptV1, list[Any]]:
+    """Sample a stepping-stone parent, run a tournament, and archive its results."""
+    from fractalpus.arena.pareto_archive import ParetoArchive
+
+    parent_node = ParetoArchive(archive_dir).sample_stepping_stone_parent(
+        artifact_kind=artifact_kind,
+        seed=seed,
+    )
+    parent_id = parent_node.candidate_id if parent_node is not None else None
+    receipt = run_patch_tournament(spec)
+    recorded_nodes = record_tournament_to_pareto_archive(
+        receipt,
+        archive_dir,
+        artifact_kind=artifact_kind,
+        parent_id=parent_id,
+        generation=generation,
+    )
+    return receipt, recorded_nodes
+
+
 __all__ = [
     "SCHEMA_VERSION",
     "PatchCandidate",
@@ -1413,4 +1490,6 @@ __all__ = [
     "verify_tournament_receipt",
     "load_tournament_spec",
     "run_box_a_vs_box_z_live_demo",
+    "record_tournament_to_pareto_archive",
+    "run_pareto_guided_tournament",
 ]

@@ -2061,3 +2061,40 @@ def plan_wave(
         usl_summary=usl_summary,
         plan_sha256=plan_sha256,
     )
+
+
+def plan_pareto_evolution_wave(
+    repo_root: Path | str,
+    work_dir: Path | str,
+    *,
+    generations: int = 1,
+    alpha: float = 0.05,
+    live_jev: bool = False,
+    dry_run: bool = True,
+    artifact_kind: str = "prompt_cell",
+    target_path: str = "pcp/roles/builder.md",
+) -> dict[str, Any]:
+    """Harvest execution traces and run a GEPA Pareto evolution wave."""
+    from fractalpus.arena.gepa_evolve_loop import GepaEvolveConfig, run_gepa_evolve_loop
+    from fractalpus.rsi.pareto_evolver import (
+        harvest_execution_traces,
+        propose_reflective_mutation,
+    )
+
+    bundle = harvest_execution_traces(repo_root)
+    config = GepaEvolveConfig(
+        work_dir=work_dir,
+        repo_root=repo_root,
+        generations=generations,
+        alpha=alpha,
+        live_jev=live_jev,
+        dry_run=dry_run,
+        artifact_kind=artifact_kind,
+        target_path=target_path,
+    )
+    report = run_gepa_evolve_loop(config)
+    return {
+        "trace_count": bundle.trace_count,
+        "summary": bundle.summary,
+        "evolve_report": report.to_dict(),
+    }

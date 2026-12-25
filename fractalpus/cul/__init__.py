@@ -80,6 +80,61 @@ from fractalpus.cul.native_bridge import (
     normalize_origin,
 )
 from fractalpus.cul.pool_scheduler import PoolScheduler, TierLease
+from fractalpus.cul.defect_board_filer import (
+    labels_for_severity,
+    triage_and_file_defect,
+)
+from fractalpus.cul.defect_emitter import (
+    append_defect_jsonl,
+    build_dogfood_defect_record,
+    deduplicate_defects,
+    load_defects_jsonl,
+)
+from fractalpus.cul.dogfood_browser_swarm import (
+    run_browser_dogfood_gauntlet,
+    run_public_surface_audit,
+)
+from fractalpus.cul.dogfood_chaos_probes import (
+    FocusClipboardMonitor,
+    detect_opaque_black_frame,
+    probe_copilot_preemption,
+    probe_culd_crash_recovery,
+    probe_uia_timeout_and_fallback,
+)
+from fractalpus.cul.dogfood_fixtures import (
+    FIXTURE_SPECS,
+    assert_safe_non_msix,
+    is_msix_or_reparse_stub,
+    launch_fixture_command,
+)
+from fractalpus.cul.dogfood_fixtures.tk_form_grid import run_form_grid
+from fractalpus.cul.dogfood_fixtures.win32_modal_bleed import run_modal_bleed
+from fractalpus.cul.dogfood_fixtures.zero_uia_canvas import hit_test_target
+from fractalpus.cul.dogfood_loopback_server import DogfoodLoopbackServer
+from fractalpus.cul.dogfood_native_gui import (
+    BudgetLedger,
+    PrivateArtifactRingBuffer,
+    run_native_gui_gauntlet,
+)
+from fractalpus.cul.dogfood_rate_limiter import (
+    DomainRateLimiter,
+    DomainRateRule,
+    extract_domain,
+)
+from fractalpus.cul.dogfood_redactor import (
+    RedactionResult,
+    compute_defect_fingerprint,
+    run_public_hygiene_scan,
+    sanitize_public_issue_payload,
+    scan_for_leaks,
+    scrub_text,
+    strip_forbidden_keys,
+)
+from fractalpus.cul.dogfood_reporter import (
+    render_public_issue_markdown,
+    summarize_triage_queue,
+    write_draft_or_blocked,
+)
 
 __all__ = [
     # errors
@@ -135,6 +190,44 @@ __all__ = [
     # ghost_hands
     "GhostHandsConfig",
     "GhostHands",
+    # dogfood & defect triage
+    "labels_for_severity",
+    "triage_and_file_defect",
+    "append_defect_jsonl",
+    "build_dogfood_defect_record",
+    "deduplicate_defects",
+    "load_defects_jsonl",
+    "run_browser_dogfood_gauntlet",
+    "run_public_surface_audit",
+    "FocusClipboardMonitor",
+    "detect_opaque_black_frame",
+    "probe_copilot_preemption",
+    "probe_culd_crash_recovery",
+    "probe_uia_timeout_and_fallback",
+    "FIXTURE_SPECS",
+    "assert_safe_non_msix",
+    "is_msix_or_reparse_stub",
+    "launch_fixture_command",
+    "run_form_grid",
+    "run_modal_bleed",
+    "hit_test_target",
+    "DogfoodLoopbackServer",
+    "BudgetLedger",
+    "PrivateArtifactRingBuffer",
+    "run_native_gui_gauntlet",
+    "DomainRateLimiter",
+    "DomainRateRule",
+    "extract_domain",
+    "RedactionResult",
+    "compute_defect_fingerprint",
+    "run_public_hygiene_scan",
+    "sanitize_public_issue_payload",
+    "scan_for_leaks",
+    "scrub_text",
+    "strip_forbidden_keys",
+    "render_public_issue_markdown",
+    "summarize_triage_queue",
+    "write_draft_or_blocked",
     # choreographer
     "HUMAN_HANDOFF_REQUIRED",
     "PROVENANCE_LIVE",

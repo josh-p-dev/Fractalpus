@@ -125,7 +125,7 @@
 | Unspecified `criteria` on hosted `jev-1.16.0` `score` questions | Sends `{type: "score", instructions: ...}` without `criteria` list | All hosted `https://api.typesafe.ai/v1/systemone` calls | First live run returned HTTP 422 (`missing: criteria`); fixed by emitting explicit `criteria`. | `2026-12-25` |
 | Raw `text[:400]` prefix extraction for research synthesis | Feeds arXiv/GitHub header/nav chrome instead of abstract/README body | Any content-heavy HTML page with top nav > 400 chars | Hosted `jev-1.16.0` honestly returned `box_z_ready=0.07..0.10` and `tri_state="escalate"`. | `2026-12-25` |
 | Memory-based arXiv ID citation without live fetch | Assumes an arXiv ID matches a paper title without reading fetched `<title>` | Prior-art reports citing papers from LLM memory | Live fetch proved `arxiv.org/abs/2402.14034` is *AgentScope*, not *SWE-agent*. | `2026-12-25` |
-| Proxy/mock-tautology testing & `"local jev"` / `"$0"` framing | Claims free local Jev execution or substitutes regex checks for live E2E receipts | All Fractalpus verification & public docs | `jev-1.16.0` is hosted (`typesafe_std_2027_0.042_per_1M_in_0_out`, live receipt `$0.000327894`). | `2026-12-25` |
+| Proxy/mock-tautology testing & dishonest Jev cost/hosting framing | Misrepresents hosted Jev as zero-cost/on-device or substitutes regex checks for live E2E receipts | All Fractalpus verification & public docs | `jev-1.16.0` is hosted (`typesafe_std_2027_0.042_per_1M_in_0_out`, live receipt `$0.000327894`). | `2026-12-25` |
 
 ---
 

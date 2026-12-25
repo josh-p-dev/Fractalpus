@@ -1043,9 +1043,18 @@ def run_fast_gate(
             )
         else:
             selection = select_tests_with_pcp_rule(repo_root, changed_files, force_all=force_all)
+            raw_targets = list(selection.get("pytest_targets") or ["tests"])
+            if not force_all and (
+                selection.get("full_matrix_required")
+                or selection.get("fallback_full_suite")
+                or raw_targets == ["tests"]
+            ):
+                # Rev-30 Anti-TDD-Theater: keep local pre-PR parity focused on
+                # fast invariants + changed unit tests unless --all is passed.
+                raw_targets = discover_changed_unit_tests(repo_root, changed_files)
             pytest_targets = _merge_invariant_and_targets(
                 repo_root,
-                list(selection.get("pytest_targets") or ["tests"]),
+                raw_targets,
             )
         steps = build_pre_pr_parity_steps(
             repo_root,

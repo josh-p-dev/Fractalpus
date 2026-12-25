@@ -157,7 +157,8 @@ def test_cartridge_v1_canonical_signing_and_roundtrip() -> None:
     sha1 = c.compute_bundle_sha256()
     sha2 = c.compute_bundle_sha256()
     assert sha1 == sha2
-    assert len(sha1) == 64
+    expected_sha = canonical_json_sha256({k: v for k, v in c.to_dict().items() if k != "bundle_sha256"})
+    assert sha1 == expected_sha
 
     signed = CartridgeV1.from_dict({**c.to_dict(), "bundle_sha256": sha1})
     assert signed.verify_bundle_sha256() is True
@@ -405,7 +406,14 @@ def test_import_strategies_and_provenance(tmp_path: Path) -> None:
     assert overlays[0]["imported_from_cartridge_sha256"] == json.loads(b_mid.read_text(encoding="utf-8"))["bundle_sha256"]
 
     listing = list_cartridges(repo_root=target, search_dir=tmp_path)
-    assert len(listing["imported"]) == 5
+    recorded_imports = [(row["cartridge_id"], row["strategy"]) for row in listing["imported"]]
+    assert recorded_imports == [
+        ("bundle-low", "union"),
+        ("bundle-high", "union"),
+        ("bundle-high", "prefer_existing"),
+        ("bundle-high", "prefer_higher_score"),
+        ("bundle-mid", "prefer_imported"),
+    ]
     assert len(listing["discovered"]) >= 3
 
 
@@ -461,34 +469,33 @@ def test_speciation_dual_outcomes_wilson_promotion_split_and_prune(tmp_path: Pat
     _seed_polyglot_repo(repo)
 
     # Dual outcome files: .ops/role_outcomes.jsonl + .ops/specialization/role_outcomes.jsonl
-    _write_jsonl(
-        repo / ".ops" / "role_outcomes.jsonl",
-        [
-            {"event_id": f"e-rust-{i}", "squad_id": "rust-win32-cul-squad", "task_family": "rust-win32-cul", "verified_pass": True, "token_cost_usd": 0.01}
-            for i in range(6)
+    rust_rows = [
+        {"event_id": f"e-rust-{i}", "squad_id": "rust-win32-cul-squad", "task_family": "rust-win32-cul", "verified_pass": True, "token_cost_usd": 0.01}
+        for i in range(6)
+    ]
+    spec_rows = [
+        {"event_id": "e-rust-0", "squad_id": "rust-win32-cul-squad", "task_family": "rust-win32-cul", "verified_pass": True},  # duplicate
+        *[
+            {"event_id": f"e-bad-{i}", "squad_id": "cloudflare-workers-squad", "task_family": "cloudflare-workers", "verified_pass": False}
+            for i in range(5)
         ],
-    )
-    _write_jsonl(
-        repo / ".ops" / "specialization" / "role_outcomes.jsonl",
-        [
-            {"event_id": "e-rust-0", "squad_id": "rust-win32-cul-squad", "task_family": "rust-win32-cul", "verified_pass": True},  # duplicate
-            *[
-                {"event_id": f"e-bad-{i}", "squad_id": "cloudflare-workers-squad", "task_family": "cloudflare-workers", "verified_pass": False}
-                for i in range(5)
-            ],
-            *[
-                {"event_id": f"e-poly-a-{i}", "squad_id": "polyglot-swe-squad", "task_family": "backend", "verified_pass": True}
-                for i in range(3)
-            ],
-            *[
-                {"event_id": f"e-poly-b-{i}", "squad_id": "polyglot-swe-squad", "task_family": "frontend", "verified_pass": False}
-                for i in range(3)
-            ],
+        *[
+            {"event_id": f"e-poly-a-{i}", "squad_id": "polyglot-swe-squad", "task_family": "backend", "verified_pass": True}
+            for i in range(3)
         ],
-    )
+        *[
+            {"event_id": f"e-poly-b-{i}", "squad_id": "polyglot-swe-squad", "task_family": "frontend", "verified_pass": False}
+            for i in range(3)
+        ],
+    ]
+    _write_jsonl(repo / ".ops" / "role_outcomes.jsonl", rust_rows)
+    _write_jsonl(repo / ".ops" / "specialization" / "role_outcomes.jsonl", spec_rows)
 
     loaded = load_repo_outcomes(repo)
-    assert len(loaded) == 17  # 6 + 5 + 3 + 3 (duplicate e-rust-0 deduplicated)
+    loaded_ids = [r["event_id"] for r in loaded]
+    expected_ids = {r["event_id"] for r in (*rust_rows, *spec_rows)}
+    assert set(loaded_ids) == expected_ids
+    assert len(loaded_ids) == len(expected_ids)
 
     report = run_speciation_cycle(repo, use_jev=False, persist=True, min_evidence=3, min_wilson_promote=0.55)
     assert "rust-win32-cul-squad" in report.promoted_ids

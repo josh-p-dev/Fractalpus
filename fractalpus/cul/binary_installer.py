@@ -38,6 +38,10 @@ WINDOWS_STANDALONE_ASSETS: tuple[str, ...] = (
 )
 CHECKSUMS_ASSET = "SHA256SUMS.txt"
 EXPECTED_WINDOWS_BINARIES: tuple[str, ...] = ("cul_cli.exe", "culd.exe")
+BINARY_CHECKSUM_ALIASES: dict[str, tuple[str, ...]] = {
+    "cul_cli.exe": ("cul_cli.exe", "cul_cli-windows-x86_64.exe"),
+    "culd.exe": ("culd.exe", "culd-windows-x86_64.exe"),
+}
 ALLOWED_DOWNLOAD_HOSTS: frozenset[str] = frozenset(
     {
         "github.com",
@@ -482,11 +486,62 @@ def _validate_archive_members(
     return selected
 
 
+def _fsync_dir_best_effort(directory: Path) -> None:
+    """Best-effort fsync of a parent directory on platforms that support it."""
+    if os.name == "nt":
+        return
+    try:
+        dir_fd = os.open(str(directory), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
+
+
+def _resolve_expected_binary_hashes(
+    sums: Mapping[str, str],
+    expected_names: Sequence[str],
+) -> dict[str, str]:
+    """Extract per-binary SHA-256 digests from ``SHA256SUMS.txt`` entries."""
+    resolved: dict[str, str] = {}
+    for name in expected_names:
+        aliases = BINARY_CHECKSUM_ALIASES.get(name, (name,))
+        matched_digests: list[tuple[str, str]] = []
+        for alias in aliases:
+            digest = sums.get(alias)
+            if digest is not None:
+                cleaned = digest.strip().lower()
+                if _HEX64_RE.fullmatch(cleaned) is None:
+                    raise ChecksumVerificationError(
+                        f"Expected SHA-256 digest for {alias!r} must be 64 hex characters, got {digest!r}."
+                    )
+                matched_digests.append((alias, cleaned))
+        if not matched_digests:
+            continue
+        first_alias, first_digest = matched_digests[0]
+        for alias, digest in matched_digests[1:]:
+            if not hmac.compare_digest(first_digest, digest):
+                raise ChecksumVerificationError(
+                    f"Conflicting SHA-256 entries for {name} in {CHECKSUMS_ASSET}: "
+                    f"{first_alias}={first_digest} vs {alias}={digest}."
+                )
+        resolved[name] = first_digest
+    return resolved
+
+
 def safe_extract_binaries(
     zip_bytes: bytes,
     target_dir: Path,
     *,
     expected_names: Sequence[str] = EXPECTED_WINDOWS_BINARIES,
+    expected_hashes: Mapping[str, str] | None = None,
     max_uncompressed_bytes: int = 256 * 1024 * 1024,
 ) -> list[Path]:
     """Validate and atomically extract expected binaries from ``zip_bytes``."""
@@ -504,7 +559,7 @@ def safe_extract_binaries(
         dest = Path(target_dir)
         dest.mkdir(parents=True, exist_ok=True)
 
-        temp_pairs: list[tuple[Path, Path]] = []
+        temp_triples: list[tuple[Path, Path, str]] = []
         actual_total = 0
         try:
             for info in members:
@@ -514,24 +569,53 @@ def safe_extract_binaries(
                     dir=str(dest),
                 )
                 tmp_path = Path(tmp_name)
-                temp_pairs.append((tmp_path, dest / info.filename))
-                with os.fdopen(fd, "wb") as out_handle, zf.open(info, "r") as in_handle:
-                    while True:
-                        chunk = in_handle.read(_CHUNK_SIZE)
-                        if not chunk:
-                            break
-                        actual_total += len(chunk)
-                        if actual_total > max_uncompressed_bytes:
-                            raise UnsafeArchiveError(
-                                f"Actual extracted size exceeds limit ({max_uncompressed_bytes} bytes)."
-                            )
-                        out_handle.write(chunk)
+                hasher = hashlib.sha256()
+                try:
+                    with os.fdopen(fd, "wb") as out_handle, zf.open(info, "r") as in_handle:
+                        while True:
+                            chunk = in_handle.read(_CHUNK_SIZE)
+                            if not chunk:
+                                break
+                            actual_total += len(chunk)
+                            if actual_total > max_uncompressed_bytes:
+                                raise UnsafeArchiveError(
+                                    f"Actual extracted size exceeds limit ({max_uncompressed_bytes} bytes)."
+                                )
+                            hasher.update(chunk)
+                            out_handle.write(chunk)
+                        out_handle.flush()
+                        os.fsync(out_handle.fileno())
+                except Exception:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
+                temp_triples.append((tmp_path, dest / info.filename, hasher.hexdigest().lower()))
 
-            for tmp_path, final_path in temp_pairs:
+            if expected_hashes:
+                for _tmp_path, final_path, extracted_hex in temp_triples:
+                    expected_hex = expected_hashes.get(final_path.name)
+                    if expected_hex is None:
+                        continue
+                    cleaned = expected_hex.strip().lower()
+                    if _HEX64_RE.fullmatch(cleaned) is None:
+                        raise ChecksumVerificationError(
+                            f"Expected SHA-256 digest for {final_path.name!r} must be 64 hex characters, "
+                            f"got {expected_hex!r}."
+                        )
+                    if not hmac.compare_digest(extracted_hex, cleaned):
+                        raise ChecksumVerificationError(
+                            f"SHA-256 mismatch for extracted binary {final_path.name}: "
+                            f"expected {cleaned}, got {extracted_hex}."
+                        )
+
+            for tmp_path, final_path, _extracted_hex in temp_triples:
                 os.replace(tmp_path, final_path)
-            temp_pairs.clear()
+            _fsync_dir_best_effort(dest)
+            temp_triples.clear()
         finally:
-            for tmp_path, _ in temp_pairs:
+            for tmp_path, _final_path, _extracted_hex in temp_triples:
                 try:
                     tmp_path.unlink(missing_ok=True)
                 except OSError:
@@ -551,7 +635,10 @@ def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             json.dump(payload, handle, indent=2, sort_keys=True)
             handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(tmp_path, path)
+        _fsync_dir_best_effort(path.parent)
     except Exception:
         try:
             tmp_path.unlink(missing_ok=True)
@@ -714,12 +801,24 @@ def install_ghost_hands_binaries(
             f"expected {expected_hex}, got {actual_hex}."
         )
 
+    expected_binary_hashes = _resolve_expected_binary_hashes(
+        sums,
+        EXPECTED_WINDOWS_BINARIES,
+    )
     installed_paths = safe_extract_binaries(
         zip_bytes,
         dest,
         expected_names=EXPECTED_WINDOWS_BINARIES,
+        expected_hashes=expected_binary_hashes,
     )
     binary_hashes = {path.name: _sha256_file(path) for path in installed_paths}
+    for name, expected_bin_hex in expected_binary_hashes.items():
+        actual_bin_hex = binary_hashes.get(name, "")
+        if not hmac.compare_digest(actual_bin_hex, expected_bin_hex):
+            raise ChecksumVerificationError(
+                f"Post-install SHA-256 mismatch for {name}: "
+                f"expected {expected_bin_hex}, got {actual_bin_hex}."
+            )
     receipt_path = dest / RECEIPT_FILENAME
     receipt_payload: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,

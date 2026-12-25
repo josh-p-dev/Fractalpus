@@ -1,0 +1,373 @@
+"""GitHub release, ref-resolution, and pip-install helpers for Fractalpus upgrade."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from fractalpus.commands.cli_cells._shared import (
+    _cli_attr,
+    _is_windows,
+    find_plugin_root,
+)
+
+_DEFAULT_GITHUB_REPO = "josh-p-dev/Fractalpus"
+_SHA_HEX_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_WIN_EXE_LOCK_HINT = (
+    "Run 'python -m fractalpus upgrade --from-github ...' on Windows "
+    "to avoid locking fractalpus.exe."
+)
+_PIP_RESOLVED_COMMIT_RE = re.compile(r"Resolved\s+\S+\s+to\s+commit\s+([0-9a-fA-F]{40})")
+_WHEEL_ASSET_RE = re.compile(r"^fractalpus-[^-]+-py3-none-any\.whl$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_LATEST_RELEASE_API_URL = "https://api.github.com/repos/josh-p-dev/Fractalpus/releases/latest"
+
+
+def _format_win_pip_lock_hint(detail: str) -> str:
+    """Return an actionable hint if pip failed on Windows due to a locked fractalpus.exe."""
+    if not _cli_attr("_is_windows", _is_windows)():
+        return ""
+    low = (detail or "").lower()
+    is_lock = (
+        "winerror 32" in low
+        or "being used by another process" in low
+        or "access is denied" in low
+        or "winerror 5" in low
+    )
+    if is_lock and ("fractalpus.exe" in low or "winerror 32" in low):
+        return _WIN_EXE_LOCK_HINT
+    return ""
+
+
+def _resolve_github_ref(repo_slug: str, ref: str, *, timeout: int = 10) -> dict[str, Any]:
+    """Resolve a GitHub branch, tag, or commit SHA via GitHub API with git ls-remote fallback."""
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+
+    urllib_mod = _cli_attr("urllib", None)
+    url_req = getattr(urllib_mod, "request", urllib.request)
+    url_parse = getattr(urllib_mod, "parse", urllib.parse)
+    url_err = getattr(urllib_mod, "error", urllib.error)
+    subproc = _cli_attr("subprocess", subprocess)
+
+    repo_clean = repo_slug.strip()
+    ref_clean = ref.strip()
+    if not repo_clean or not ref_clean:
+        return {
+            "ok": False,
+            "error": "repo_slug and ref must be non-empty",
+            "repo": repo_clean,
+            "ref": ref_clean,
+            "commit_sha": None,
+        }
+
+    api_error = ""
+    api_url = f"https://api.github.com/repos/{repo_clean}/commits/{url_parse.quote(ref_clean, safe='')}"
+    req = url_req.Request(
+        api_url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "fractalpus-cli",
+        },
+    )
+    try:
+        with url_req.urlopen(req, timeout=timeout) as resp:
+            raw_body = resp.read().decode("utf-8")
+        data = json.loads(raw_body)
+        sha = str(data.get("sha") or "").strip() if isinstance(data, dict) else ""
+        if _SHA_HEX_RE.match(sha):
+            return {
+                "ok": True,
+                "repo": repo_clean,
+                "ref": ref_clean,
+                "commit_sha": sha.lower(),
+                "source": "github_api",
+            }
+        api_error = "GitHub API response missing valid 40-char commit sha"
+    except (url_err.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
+        api_error = str(exc)
+
+    try:
+        proc = subproc.run(
+            ["git", "ls-remote", f"https://github.com/{repo_clean}.git", ref_clean],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {
+            "ok": False,
+            "error": f"github_api: {api_error}; git_ls_remote: {exc}",
+            "repo": repo_clean,
+            "ref": ref_clean,
+            "commit_sha": None,
+        }
+
+    if proc.returncode == 0:
+        parsed_rows: list[tuple[str, str]] = []
+        for line in proc.stdout.splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 2 and _SHA_HEX_RE.match(parts[0]):
+                parsed_rows.append((parts[0].lower(), parts[1]))
+        if parsed_rows:
+            preferred = (
+                f"refs/tags/{ref_clean}^{{}}",
+                f"refs/heads/{ref_clean}",
+                f"refs/tags/{ref_clean}",
+                ref_clean,
+            )
+            chosen_sha = parsed_rows[0][0]
+            for target_ref in preferred:
+                for row_sha, row_ref in parsed_rows:
+                    if row_ref == target_ref:
+                        chosen_sha = row_sha
+                        break
+                else:
+                    continue
+                break
+            return {
+                "ok": True,
+                "repo": repo_clean,
+                "ref": ref_clean,
+                "commit_sha": chosen_sha,
+                "source": "git_ls_remote",
+            }
+        ls_detail = f"no matching ref {ref_clean!r}"
+    else:
+        ls_detail = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
+
+    return {
+        "ok": False,
+        "error": f"github_api: {api_error}; git_ls_remote: {ls_detail}",
+        "repo": repo_clean,
+        "ref": ref_clean,
+        "commit_sha": None,
+    }
+
+
+def _extract_resolved_commit_sha(pip_detail: str) -> str | None:
+    """Extract the 40-char commit SHA resolved by pip for a git+https install, if present."""
+    matches = _PIP_RESOLVED_COMMIT_RE.findall(pip_detail or "")
+    if not matches:
+        return None
+    return matches[-1].lower()
+
+
+def _pip_install_from_github(
+    package_spec: str,
+    *,
+    force_reinstall: bool = False,
+) -> tuple[bool, str]:
+    """Install/upgrade Fractalpus from a GitHub VCS spec using the active Python interpreter."""
+    subproc = _cli_attr("subprocess", subprocess)
+    cmd = [sys.executable, "-m", "pip", "install", "--upgrade"]
+    if force_reinstall:
+        cmd.extend(["--force-reinstall", "--no-deps"])
+    cmd.append(package_spec)
+    try:
+        proc = subproc.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+    detail = f"{proc.stdout}\n{proc.stderr}".strip()
+    return proc.returncode == 0, detail
+
+
+def _resolve_verified_release_wheel_spec(
+    repo_slug: str,
+    ref: str,
+    *,
+    dry_run: bool = False,
+    timeout: int = 15,
+) -> dict[str, Any]:
+    """Resolve a GitHub release tag to a SHA256-verified wheel spec, or fall back to git+https."""
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+
+    hashlib_mod = _cli_attr("hashlib", hashlib)
+    hmac_mod = _cli_attr("hmac", hmac)
+    urllib_mod = _cli_attr("urllib", None)
+    url_req = getattr(urllib_mod, "request", urllib.request)
+    url_parse = getattr(urllib_mod, "parse", urllib.parse)
+    url_err = getattr(urllib_mod, "error", urllib.error)
+
+    fallback: dict[str, Any] = {
+        "ok": True,
+        "package_spec": f"fractalpus @ git+https://github.com/{repo_slug}.git@{ref}",
+        "wheel_sha256_verified": False,
+        "install_source": "git+https",
+        "temp_dir": None,
+    }
+    if not ref or ref in {"main", "master"} or _SHA_HEX_RE.match(ref):
+        return fallback
+
+    api_url = (
+        f"https://api.github.com/repos/{repo_slug}/releases/tags/"
+        f"{url_parse.quote(ref, safe='')}"
+    )
+    req = url_req.Request(
+        api_url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "fractalpus-cli",
+        },
+    )
+    try:
+        with url_req.urlopen(req, timeout=timeout) as resp:
+            release_data = json.loads(resp.read().decode("utf-8"))
+    except (url_err.URLError, url_err.HTTPError, TimeoutError, OSError, ValueError):
+        return fallback
+
+    if not isinstance(release_data, dict):
+        return fallback
+    assets = release_data.get("assets")
+    if not isinstance(assets, list):
+        return fallback
+
+    wheel_name = ""
+    wheel_url = ""
+    sums_url = ""
+    for asset in assets:
+        if not isinstance(asset, dict):
+            continue
+        name = str(asset.get("name") or "").strip()
+        url = str(asset.get("browser_download_url") or "").strip()
+        if not name or not url:
+            continue
+        if not wheel_url and _WHEEL_ASSET_RE.match(name):
+            wheel_name = name
+            wheel_url = url
+        elif not sums_url and name == "SHA256SUMS.txt":
+            sums_url = url
+
+    if not wheel_url or not sums_url:
+        return fallback
+
+    try:
+        sums_req = url_req.Request(sums_url, headers={"User-Agent": "fractalpus-cli"})
+        with url_req.urlopen(sums_req, timeout=timeout) as resp:
+            sums_text = resp.read().decode("utf-8")
+    except (url_err.URLError, url_err.HTTPError, TimeoutError, OSError, ValueError):
+        return fallback
+
+    expected = ""
+    for line in sums_text.splitlines():
+        parts = line.strip().split()
+        if len(parts) < 2:
+            continue
+        digest, fname = parts[0], parts[1].lstrip("*")
+        if fname == wheel_name and _SHA256_HEX_RE.match(digest):
+            expected = digest.lower()
+            break
+
+    if not expected:
+        return fallback
+
+    if dry_run:
+        return {
+            "ok": True,
+            "package_spec": wheel_url,
+            "wheel_sha256_verified": False,
+            "install_source": "release_wheel",
+            "temp_dir": None,
+        }
+
+    tmp_dir = tempfile.TemporaryDirectory(prefix="fractalpus-whl-")
+    try:
+        whl_req = url_req.Request(wheel_url, headers={"User-Agent": "fractalpus-cli"})
+        with url_req.urlopen(whl_req, timeout=timeout) as resp:
+            wheel_bytes = resp.read()
+    except (url_err.URLError, url_err.HTTPError, TimeoutError, OSError, ValueError):
+        tmp_dir.cleanup()
+        return fallback
+
+    actual = hashlib_mod.sha256(wheel_bytes).hexdigest().lower()
+    if not hmac_mod.compare_digest(actual, expected):
+        tmp_dir.cleanup()
+        return {
+            "ok": False,
+            "package_spec": wheel_url,
+            "wheel_sha256_verified": False,
+            "install_source": "release_wheel",
+            "temp_dir": None,
+            "error": f"SHA256 mismatch for {wheel_name}: expected {expected}, got {actual}",
+        }
+
+    whl_path = Path(tmp_dir.name) / wheel_name
+    whl_path.write_bytes(wheel_bytes)
+    return {
+        "ok": True,
+        "package_spec": str(whl_path),
+        "wheel_sha256_verified": True,
+        "install_source": "release_wheel",
+        "temp_dir": tmp_dir,
+    }
+
+
+def _fetch_latest_github_release(api_url: str = _LATEST_RELEASE_API_URL, timeout: float = 10.0) -> dict[str, Any]:
+    """Fetch latest GitHub release metadata (mockable for offline tests)."""
+    import urllib.request
+
+    urllib_mod = _cli_attr("urllib", None)
+    url_req = getattr(urllib_mod, "request", urllib.request)
+    req = url_req.Request(
+        api_url,
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "fractalpus-cli"},
+    )
+    with url_req.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _parse_semver_tuple(version_str: str) -> tuple[int, ...]:
+    cleaned = str(version_str or "").strip().lstrip("vV")
+    parts: list[int] = []
+    for seg in cleaned.split("."):
+        digits = "".join(ch for ch in seg if ch.isdigit())
+        if digits:
+            parts.append(int(digits))
+        else:
+            break
+    return tuple(parts)
+
+
+def _is_auto_upgrade_hook_enabled() -> bool:
+    hooks_json = _cli_attr("find_plugin_root", find_plugin_root)() / "hooks" / "hooks.json"
+    if not hooks_json.is_file():
+        return False
+    try:
+        return "auto_upgrade" in hooks_json.read_text(encoding="utf-8")
+    except OSError:
+        return False
+
+
+BACKWARD_COMPAT_EXPORTS: tuple[str, ...] = (
+    "_DEFAULT_GITHUB_REPO",
+    "_SHA_HEX_RE",
+    "_WIN_EXE_LOCK_HINT",
+    "_PIP_RESOLVED_COMMIT_RE",
+    "_WHEEL_ASSET_RE",
+    "_SHA256_HEX_RE",
+    "_LATEST_RELEASE_API_URL",
+    "_format_win_pip_lock_hint",
+    "_resolve_github_ref",
+    "_extract_resolved_commit_sha",
+    "_pip_install_from_github",
+    "_resolve_verified_release_wheel_spec",
+    "_fetch_latest_github_release",
+    "_parse_semver_tuple",
+    "_is_auto_upgrade_hook_enabled",
+)

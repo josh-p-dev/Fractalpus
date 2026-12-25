@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import copy
 import hmac
+import inspect
 import json
 import os
 import re
@@ -44,6 +45,7 @@ __all__ = [
     # Constants & Exceptions
     "CEREBELLUM_SCHEMA_VERSION",
     "VALID_ACTION_MODALITIES",
+    "VALID_HYBRID_NODE_TIERS",
     "VALID_DESKTOP_ACTIONS",
     "VALID_BROWSER_ACTIONS",
     "VALID_CLI_ACTIONS",
@@ -61,6 +63,8 @@ __all__ = [
     "DesktopAnchor",
     "BrowserAnchor",
     "CliAnchor",
+    "SubPlaybookAnchor",
+    "HybridNodeAnchor",
     "TrajectoryStep",
     "ActionTrajectory",
     # Normalization, Fingerprinting, Tier-B Gate & Clustering
@@ -73,6 +77,7 @@ __all__ = [
     # Compiled Playbook & Compiler
     "PlaybookVerificationReceipt",
     "CompiledPlaybook",
+    "PlaybookRegistry",
     "ProceduralCerebellumCompiler",
     # Drift Detection, Hosted Jev Vision Self-Healer & Replay Engine
     "DriftSignal",
@@ -90,7 +95,12 @@ __all__ = [
 # ===========================================================================
 
 CEREBELLUM_SCHEMA_VERSION: str = "3.5.0"
-VALID_ACTION_MODALITIES: frozenset[str] = frozenset({"desktop", "browser", "cli"})
+VALID_ACTION_MODALITIES: frozenset[str] = frozenset(
+    {"desktop", "browser", "cli", "smartscript", "system1_judge", "system2_escalate"}
+)
+VALID_HYBRID_NODE_TIERS: frozenset[str] = frozenset(
+    {"local_code", "system1_jev", "system2_escalate"}
+)
 VALID_DESKTOP_ACTIONS: frozenset[str] = frozenset(
     {
         "click",
@@ -141,6 +151,9 @@ _VALID_ACTIONS_BY_MODALITY: dict[str, frozenset[str]] = {
     "desktop": VALID_DESKTOP_ACTIONS,
     "browser": VALID_BROWSER_ACTIONS,
     "cli": VALID_CLI_ACTIONS,
+    "smartscript": frozenset({"invoke", "call", "replay", "run"}),
+    "system1_judge": frozenset({"judge", "classify", "extract", "verify", "ground", "evaluate"}),
+    "system2_escalate": frozenset({"escalate", "plan", "heal", "solve", "recover"}),
 }
 
 _TEMPLATE_TOKEN_RE = re.compile(r"\{\{([A-Za-z_][A-Za-z0-9_.-]*)\}\}")
@@ -421,30 +434,390 @@ def _collect_strings(value: Any, out: list[str]) -> None:
             _collect_strings(item, out)
 
 
-def _substitute_template_str(template: str, context: Mapping[str, Any]) -> str:
+def _traverse_mapping(root: Any, parts: Sequence[str]) -> tuple[bool, Any]:
+    current = root
+    for part in parts:
+        if isinstance(current, Mapping):
+            if part not in current:
+                return False, None
+            current = current[part]
+        elif isinstance(current, list) and part.isdigit():
+            idx = int(part)
+            if idx < 0 or idx >= len(current):
+                return False, None
+            current = current[idx]
+        else:
+            return False, None
+    return True, current
+
+
+def _resolve_template_key(
+    key: str,
+    context: Mapping[str, Any],
+    *,
+    inputs_map: Mapping[str, Any] | None = None,
+    outputs_map: Mapping[str, Any] | None = None,
+    step_outputs: Sequence[Mapping[str, Any]] = (),
+) -> tuple[bool, Any]:
+    if key in context:
+        return True, context[key]
+    parts = key.split(".")
+    head = parts[0]
+    if head == "inputs" and len(parts) >= 2 and inputs_map is not None:
+        return _traverse_mapping(inputs_map, parts[1:])
+    if head == "outputs" and len(parts) >= 2 and outputs_map is not None:
+        return _traverse_mapping(outputs_map, parts[1:])
+    if head == "steps" and len(parts) >= 3 and parts[1].isdigit():
+        idx = int(parts[1])
+        if 0 <= idx < len(step_outputs):
+            entry = step_outputs[idx]
+            if isinstance(entry, Mapping):
+                if parts[2] == "outputs":
+                    inner = entry.get("outputs")
+                    if isinstance(inner, Mapping):
+                        if len(parts) == 3:
+                            return True, inner
+                        return _traverse_mapping(inner, parts[3:])
+                    if len(parts) == 3:
+                        return True, entry
+                    return _traverse_mapping(entry, parts[3:])
+                return _traverse_mapping(entry, parts[2:])
+        return False, None
+    if len(parts) >= 2:
+        return _traverse_mapping(context, parts)
+    return False, None
+
+
+def _build_template_context(
+    inputs: Mapping[str, Any],
+    step_outputs: Sequence[Mapping[str, Any]] = (),
+    outputs: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    inputs_map = copy.deepcopy(dict(inputs))
+    outputs_map: dict[str, Any] = {}
+    flat_context: dict[str, Any] = {}
+    for entry in step_outputs:
+        if isinstance(entry, Mapping):
+            inner = entry.get("outputs")
+            if isinstance(inner, Mapping):
+                inner_copy = copy.deepcopy(dict(inner))
+                outputs_map.update(inner_copy)
+                flat_context.update(inner_copy)
+            else:
+                entry_copy = copy.deepcopy(dict(entry))
+                outputs_map.update(entry_copy)
+                flat_context.update(entry_copy)
+    if isinstance(outputs, Mapping):
+        out_copy = copy.deepcopy(dict(outputs))
+        outputs_map.update(out_copy)
+        flat_context.update(out_copy)
+    flat_context.update(inputs_map)
+    return flat_context, inputs_map, outputs_map
+
+
+def _substitute_template_str(
+    template: str,
+    context: Mapping[str, Any],
+    *,
+    inputs_map: Mapping[str, Any] | None = None,
+    outputs_map: Mapping[str, Any] | None = None,
+    step_outputs: Sequence[Mapping[str, Any]] = (),
+    defer_missing_steps: bool = False,
+) -> str:
     def _replace(match: re.Match[str]) -> str:
         key = match.group(1)
-        if key not in context:
+        found, val = _resolve_template_key(
+            key,
+            context,
+            inputs_map=inputs_map,
+            outputs_map=outputs_map,
+            step_outputs=step_outputs,
+        )
+        if not found:
+            if defer_missing_steps and key.startswith("steps."):
+                return match.group(0)
             raise KeyError(f"missing template input key {key!r}")
-        return str(context[key])
+        return str(val)
 
     return _TEMPLATE_TOKEN_RE.sub(_replace, template)
 
 
-def _substitute_template_value(value: Any, context: Mapping[str, Any]) -> Any:
+def _substitute_template_value(
+    value: Any,
+    context: Mapping[str, Any],
+    *,
+    inputs_map: Mapping[str, Any] | None = None,
+    outputs_map: Mapping[str, Any] | None = None,
+    step_outputs: Sequence[Mapping[str, Any]] = (),
+    defer_missing_steps: bool = False,
+) -> Any:
     if isinstance(value, str):
         full_match = _TEMPLATE_TOKEN_RE.fullmatch(value)
         if full_match is not None:
             key = full_match.group(1)
-            if key not in context:
+            found, val = _resolve_template_key(
+                key,
+                context,
+                inputs_map=inputs_map,
+                outputs_map=outputs_map,
+                step_outputs=step_outputs,
+            )
+            if not found:
+                if defer_missing_steps and key.startswith("steps."):
+                    return value
                 raise KeyError(f"missing template input key {key!r}")
-            return copy.deepcopy(context[key])
-        return _substitute_template_str(value, context)
+            return copy.deepcopy(val)
+        return _substitute_template_str(
+            value,
+            context,
+            inputs_map=inputs_map,
+            outputs_map=outputs_map,
+            step_outputs=step_outputs,
+            defer_missing_steps=defer_missing_steps,
+        )
     if isinstance(value, dict):
-        return {k: _substitute_template_value(v, context) for k, v in value.items()}
+        return {
+            k: _substitute_template_value(
+                v,
+                context,
+                inputs_map=inputs_map,
+                outputs_map=outputs_map,
+                step_outputs=step_outputs,
+                defer_missing_steps=defer_missing_steps,
+            )
+            for k, v in value.items()
+        }
     if isinstance(value, list):
-        return [_substitute_template_value(item, context) for item in value]
+        return [
+            _substitute_template_value(
+                item,
+                context,
+                inputs_map=inputs_map,
+                outputs_map=outputs_map,
+                step_outputs=step_outputs,
+                defer_missing_steps=defer_missing_steps,
+            )
+            for item in value
+        ]
     return copy.deepcopy(value)
+
+
+def _render_single_step(
+    step: TrajectoryStep,
+    inputs: Mapping[str, Any],
+    step_outputs: Sequence[Mapping[str, Any]] = (),
+    outputs: Mapping[str, Any] | None = None,
+    *,
+    defer_missing_steps: bool = False,
+) -> TrajectoryStep:
+    flat_ctx, inputs_map, outputs_map = _build_template_context(inputs, step_outputs, outputs)
+    copy_step = copy.deepcopy(step)
+    copy_step.params = _substitute_template_value(
+        copy_step.params,
+        flat_ctx,
+        inputs_map=inputs_map,
+        outputs_map=outputs_map,
+        step_outputs=step_outputs,
+        defer_missing_steps=defer_missing_steps,
+    )
+    if copy_step.browser_anchor is not None and copy_step.browser_anchor.url_pattern:
+        copy_step.browser_anchor.url_pattern = _substitute_template_str(
+            copy_step.browser_anchor.url_pattern,
+            flat_ctx,
+            inputs_map=inputs_map,
+            outputs_map=outputs_map,
+            step_outputs=step_outputs,
+            defer_missing_steps=defer_missing_steps,
+        )
+    if copy_step.cli_anchor is not None:
+        copy_step.cli_anchor.argv = [
+            _substitute_template_str(
+                arg,
+                flat_ctx,
+                inputs_map=inputs_map,
+                outputs_map=outputs_map,
+                step_outputs=step_outputs,
+                defer_missing_steps=defer_missing_steps,
+            )
+            for arg in copy_step.cli_anchor.argv
+        ]
+        if copy_step.cli_anchor.cwd_pattern:
+            copy_step.cli_anchor.cwd_pattern = _substitute_template_str(
+                copy_step.cli_anchor.cwd_pattern,
+                flat_ctx,
+                inputs_map=inputs_map,
+                outputs_map=outputs_map,
+                step_outputs=step_outputs,
+                defer_missing_steps=defer_missing_steps,
+            )
+    if copy_step.desktop_anchor is not None and copy_step.desktop_anchor.window_title_pattern:
+        copy_step.desktop_anchor.window_title_pattern = _substitute_template_str(
+            copy_step.desktop_anchor.window_title_pattern,
+            flat_ctx,
+            inputs_map=inputs_map,
+            outputs_map=outputs_map,
+            step_outputs=step_outputs,
+            defer_missing_steps=defer_missing_steps,
+        )
+    if copy_step.sub_playbook_anchor is not None and copy_step.sub_playbook_anchor.input_bindings:
+        copy_step.sub_playbook_anchor.input_bindings = _substitute_template_value(
+            copy_step.sub_playbook_anchor.input_bindings,
+            flat_ctx,
+            inputs_map=inputs_map,
+            outputs_map=outputs_map,
+            step_outputs=step_outputs,
+            defer_missing_steps=defer_missing_steps,
+        )
+    if copy_step.hybrid_anchor is not None and copy_step.hybrid_anchor.prompt_template:
+        copy_step.hybrid_anchor.prompt_template = _substitute_template_str(
+            copy_step.hybrid_anchor.prompt_template,
+            flat_ctx,
+            inputs_map=inputs_map,
+            outputs_map=outputs_map,
+            step_outputs=step_outputs,
+            defer_missing_steps=defer_missing_steps,
+        )
+    return copy_step
+
+
+def _matches_schema_type(value: Any, type_spec: str) -> bool:
+    norm = type_spec.strip().lower()
+    if norm == "any":
+        return True
+    if norm == "none":
+        return value is None
+    if norm in {"str", "string"}:
+        return isinstance(value, str)
+    if norm in {"int", "integer"}:
+        return isinstance(value, int) and not isinstance(value, bool)
+    if norm in {"float", "number"}:
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if norm in {"bool", "boolean"}:
+        return isinstance(value, bool)
+    if norm in {"list", "array"}:
+        return isinstance(value, list)
+    if norm in {"dict", "object"}:
+        return isinstance(value, dict)
+    return _matches_param_type(value, norm)
+
+
+def _validate_expected_schema(
+    data: Mapping[str, Any],
+    expected_schema: Mapping[str, Any],
+) -> tuple[bool, list[str]]:
+    if not expected_schema:
+        return True, []
+    if not isinstance(data, Mapping):
+        return False, [f"expected mapping outputs, got {type(data).__name__}"]
+    violations: list[str] = []
+    for field_name, spec in expected_schema.items():
+        key = str(field_name)
+        if isinstance(spec, str):
+            if key not in data:
+                violations.append(f"schema field {key!r} missing")
+                continue
+            if not _matches_schema_type(data[key], spec):
+                violations.append(
+                    f"schema field {key!r} expected type {spec!r}, got {type(data[key]).__name__}"
+                )
+        elif isinstance(spec, Mapping):
+            required = bool(spec.get("required", True))
+            if key not in data:
+                if required:
+                    violations.append(f"schema field {key!r} missing")
+                continue
+            val = data[key]
+            spec_type = spec.get("type")
+            if isinstance(spec_type, str) and spec_type.strip():
+                if not _matches_schema_type(val, spec_type):
+                    violations.append(
+                        f"schema field {key!r} expected type {spec_type!r}, got {type(val).__name__}"
+                    )
+                    continue
+            allowed = spec.get("allowed_values")
+            if isinstance(allowed, (list, tuple, set)):
+                if not any(_strict_equal(val, item) for item in allowed):
+                    violations.append(
+                        f"schema field {key!r}={val!r} not in allowed_values {list(allowed)!r}"
+                    )
+        else:
+            violations.append(f"schema field {key!r} has unsupported spec {spec!r}")
+    return (len(violations) == 0), violations
+
+
+def _evaluate_step_postconditions(
+    step: TrajectoryStep,
+    inputs: Mapping[str, Any],
+    outputs: Mapping[str, Any],
+) -> list[str]:
+    violations: list[str] = []
+    if not step.postconditions:
+        return violations
+    eval_ctx = {
+        "inputs": copy.deepcopy(dict(inputs)),
+        "outputs": copy.deepcopy(dict(outputs)),
+    }
+    for cond in step.postconditions:
+        cond_ok, cond_err = _evaluate_condition(cond, eval_ctx)
+        if not cond_ok:
+            violations.append(f"{cond.name}: {cond_err}")
+    return violations
+
+
+def _extract_call_usage(raw: Mapping[str, Any], *, is_jev: bool = False) -> tuple[int, float]:
+    raw_in = raw.get("input_tokens")
+    raw_out = raw.get("output_tokens")
+    in_tok = int(raw_in) if type(raw_in) is int and raw_in >= 0 else 0
+    out_tok = int(raw_out) if type(raw_out) is int and raw_out >= 0 else 0
+    raw_total = raw.get("tokens_used")
+    if type(raw_total) is int and raw_total >= 0:
+        total_tok = raw_total
+    else:
+        total_tok = in_tok + out_tok
+    raw_cost = raw.get("estimated_cost_usd")
+    if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) and float(raw_cost) >= 0.0:
+        cost_usd = float(raw_cost)
+    elif is_jev:
+        if in_tok > 0 or out_tok > 0:
+            cost_usd = _estimate_jev_cost_usd(in_tok, out_tok)
+        elif total_tok > 0:
+            cost_usd = _estimate_jev_cost_usd(total_tok, 0)
+        else:
+            cost_usd = 0.0
+    else:
+        cost_usd = 0.0
+    return total_tok, cost_usd
+
+
+def _invoke_system2_escalator(
+    escalator: Any,
+    step: TrajectoryStep,
+    inputs: dict[str, Any],
+    outputs: dict[str, Any],
+    escalation_ctx: dict[str, Any],
+) -> Mapping[str, Any]:
+    try:
+        sig = inspect.signature(escalator)
+    except (TypeError, ValueError):
+        sig = None
+    if sig is not None:
+        params = list(sig.parameters.values())
+        accepts_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+        positional = [
+            p
+            for p in params
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        if accepts_varargs or len(positional) >= 4:
+            raw = escalator(step, inputs, outputs, escalation_ctx)
+        else:
+            raw = escalator(step, inputs, outputs)
+    else:
+        try:
+            raw = escalator(step, inputs, outputs, escalation_ctx)
+        except TypeError:
+            raw = escalator(step, inputs, outputs)
+    return raw if isinstance(raw, Mapping) else {}
 
 
 def _pattern_matches_observed(pattern: str, observed: str) -> bool:
@@ -818,6 +1191,158 @@ class CliAnchor:
 
 
 @dataclass
+class SubPlaybookAnchor:
+    """Declarative invocation anchor for composing a sealed child SmartScript."""
+
+    target_playbook_id: str
+    target_version: int | None = None
+    target_sha256: str = ""
+    input_bindings: dict[str, Any] = field(default_factory=dict)
+    output_namespace: str = ""
+    max_recursion_depth: int = 8
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.target_playbook_id, str) or not self.target_playbook_id.strip():
+            raise CerebellumError("SubPlaybookAnchor.target_playbook_id must be a non-empty string")
+        self.target_playbook_id = self.target_playbook_id.strip()
+        if self.target_version is not None:
+            self.target_version = _require_exact_int(
+                self.target_version,
+                "SubPlaybookAnchor.target_version",
+                minimum=1,
+            )
+        if not isinstance(self.target_sha256, str):
+            raise CerebellumError(
+                f"SubPlaybookAnchor.target_sha256 must be a string, got {type(self.target_sha256).__name__}"
+            )
+        self.target_sha256 = self.target_sha256.strip().lower()
+        if not isinstance(self.input_bindings, Mapping):
+            raise CerebellumError("SubPlaybookAnchor.input_bindings must be a mapping")
+        self.input_bindings = copy.deepcopy(dict(self.input_bindings))
+        if not isinstance(self.output_namespace, str):
+            raise CerebellumError("SubPlaybookAnchor.output_namespace must be a string")
+        self.output_namespace = self.output_namespace.strip()
+        self.max_recursion_depth = _require_exact_int(
+            self.max_recursion_depth,
+            "SubPlaybookAnchor.max_recursion_depth",
+            minimum=1,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "target_playbook_id": str(self.target_playbook_id),
+            "target_version": int(self.target_version) if self.target_version is not None else None,
+            "target_sha256": str(self.target_sha256),
+            "input_bindings": copy.deepcopy(self.input_bindings),
+            "output_namespace": str(self.output_namespace),
+            "max_recursion_depth": int(self.max_recursion_depth),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SubPlaybookAnchor:
+        if not isinstance(data, Mapping):
+            raise CerebellumError("SubPlaybookAnchor must be a mapping")
+        raw_bindings = data.get("input_bindings")
+        if raw_bindings is None:
+            bindings: dict[str, Any] = {}
+        elif isinstance(raw_bindings, Mapping):
+            bindings = copy.deepcopy(dict(raw_bindings))
+        else:
+            raise CerebellumError("SubPlaybookAnchor.input_bindings must be a mapping")
+        return cls(
+            target_playbook_id=data.get("target_playbook_id", ""),
+            target_version=data.get("target_version"),
+            target_sha256=data.get("target_sha256", ""),
+            input_bindings=bindings,
+            output_namespace=data.get("output_namespace", ""),
+            max_recursion_depth=data.get("max_recursion_depth", 8),
+        )
+
+
+@dataclass
+class HybridNodeAnchor:
+    """Anchor describing a 3-tier hybrid execution node (local / hosted jev-1.16.0 / System-2)."""
+
+    node_tier: str
+    prompt_template: str = ""
+    expected_schema: dict[str, Any] = field(default_factory=dict)
+    confidence_threshold: float = 0.80
+    model_id: str = HOSTED_JEV_VISION_MODEL
+    fallback_to_system2: bool = True
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.node_tier, str) or self.node_tier not in VALID_HYBRID_NODE_TIERS:
+            raise CerebellumError(
+                f"Invalid HybridNodeAnchor.node_tier {self.node_tier!r}; "
+                f"expected one of {sorted(VALID_HYBRID_NODE_TIERS)}"
+            )
+        if not isinstance(self.prompt_template, str):
+            raise CerebellumError(
+                f"HybridNodeAnchor.prompt_template must be a string, got {type(self.prompt_template).__name__}"
+            )
+        if not isinstance(self.expected_schema, Mapping):
+            raise CerebellumError("HybridNodeAnchor.expected_schema must be a mapping")
+        self.expected_schema = copy.deepcopy(dict(self.expected_schema))
+        if isinstance(self.confidence_threshold, bool) or not isinstance(
+            self.confidence_threshold, (int, float)
+        ):
+            raise CerebellumError(
+                f"HybridNodeAnchor.confidence_threshold must be a non-bool number in 0.0..1.0, "
+                f"got {self.confidence_threshold!r}"
+            )
+        conf = float(self.confidence_threshold)
+        if not (0.0 <= conf <= 1.0):
+            raise CerebellumError(
+                f"HybridNodeAnchor.confidence_threshold must be in 0.0..1.0, got {conf}"
+            )
+        self.confidence_threshold = conf
+        if not isinstance(self.model_id, str):
+            raise CerebellumError(
+                f"HybridNodeAnchor.model_id must be a string, got {type(self.model_id).__name__}"
+            )
+        self.model_id = self.model_id.strip() or HOSTED_JEV_VISION_MODEL
+        if type(self.fallback_to_system2) is not bool:
+            raise CerebellumError(
+                f"HybridNodeAnchor.fallback_to_system2 must be a bool, got {self.fallback_to_system2!r}"
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "node_tier": str(self.node_tier),
+            "prompt_template": str(self.prompt_template),
+            "expected_schema": copy.deepcopy(self.expected_schema),
+            "confidence_threshold": float(self.confidence_threshold),
+            "model_id": str(self.model_id),
+            "fallback_to_system2": bool(self.fallback_to_system2),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> HybridNodeAnchor:
+        if not isinstance(data, Mapping):
+            raise CerebellumError("HybridNodeAnchor must be a mapping")
+        raw_schema = data.get("expected_schema")
+        if raw_schema is None:
+            schema: dict[str, Any] = {}
+        elif isinstance(raw_schema, Mapping):
+            schema = copy.deepcopy(dict(raw_schema))
+        else:
+            raise CerebellumError("HybridNodeAnchor.expected_schema must be a mapping")
+        raw_fallback = data.get("fallback_to_system2", True)
+        if type(raw_fallback) is not bool:
+            raise CerebellumError(
+                f"HybridNodeAnchor.fallback_to_system2 must be a bool, got {raw_fallback!r}"
+            )
+        return cls(
+            node_tier=data.get("node_tier", ""),
+            prompt_template=data.get("prompt_template", ""),
+            expected_schema=schema,
+            confidence_threshold=data.get("confidence_threshold", 0.80),
+            model_id=data.get("model_id", HOSTED_JEV_VISION_MODEL),
+            fallback_to_system2=raw_fallback,
+        )
+
+
+@dataclass
 class TrajectoryStep:
     step_index: int
     modality: str
@@ -826,6 +1351,8 @@ class TrajectoryStep:
     desktop_anchor: DesktopAnchor | None = None
     browser_anchor: BrowserAnchor | None = None
     cli_anchor: CliAnchor | None = None
+    sub_playbook_anchor: SubPlaybookAnchor | None = None
+    hybrid_anchor: HybridNodeAnchor | None = None
     preconditions: list[SkillCondition] = field(default_factory=list)
     postconditions: list[SkillCondition] = field(default_factory=list)
     expected_outputs: dict[str, Any] = field(default_factory=dict)
@@ -885,6 +1412,28 @@ class TrajectoryStep:
         else:
             sig["cli_anchor"] = None
 
+        if self.sub_playbook_anchor is not None:
+            sig["sub_playbook_anchor"] = {
+                "target_playbook_id": str(self.sub_playbook_anchor.target_playbook_id),
+                "target_version": (
+                    int(self.sub_playbook_anchor.target_version)
+                    if self.sub_playbook_anchor.target_version is not None
+                    else None
+                ),
+                "target_sha256": str(self.sub_playbook_anchor.target_sha256),
+                "input_binding_keys": sorted(str(k) for k in self.sub_playbook_anchor.input_bindings.keys()),
+                "output_namespace": str(self.sub_playbook_anchor.output_namespace),
+            }
+
+        if self.hybrid_anchor is not None:
+            sig["hybrid_anchor"] = {
+                "node_tier": str(self.hybrid_anchor.node_tier),
+                "model_id": str(self.hybrid_anchor.model_id),
+                "expected_schema_keys": sorted(str(k) for k in self.hybrid_anchor.expected_schema.keys()),
+                "has_prompt_template": bool(self.hybrid_anchor.prompt_template),
+                "fallback_to_system2": bool(self.hybrid_anchor.fallback_to_system2),
+            }
+
         return sig
 
     def to_dict(self) -> dict[str, Any]:
@@ -896,6 +1445,10 @@ class TrajectoryStep:
             "desktop_anchor": self.desktop_anchor.to_dict() if self.desktop_anchor is not None else None,
             "browser_anchor": self.browser_anchor.to_dict() if self.browser_anchor is not None else None,
             "cli_anchor": self.cli_anchor.to_dict() if self.cli_anchor is not None else None,
+            "sub_playbook_anchor": (
+                self.sub_playbook_anchor.to_dict() if self.sub_playbook_anchor is not None else None
+            ),
+            "hybrid_anchor": self.hybrid_anchor.to_dict() if self.hybrid_anchor is not None else None,
             "preconditions": [cond.to_dict() for cond in self.preconditions],
             "postconditions": [cond.to_dict() for cond in self.postconditions],
             "expected_outputs": copy.deepcopy(self.expected_outputs),
@@ -914,6 +1467,8 @@ class TrajectoryStep:
         raw_desktop = data.get("desktop_anchor")
         raw_browser = data.get("browser_anchor")
         raw_cli = data.get("cli_anchor")
+        raw_sub_playbook = data.get("sub_playbook_anchor")
+        raw_hybrid = data.get("hybrid_anchor")
         return cls(
             step_index=_require_exact_int(data["step_index"], "TrajectoryStep.step_index", minimum=0),
             modality=str(data["modality"]),
@@ -922,6 +1477,10 @@ class TrajectoryStep:
             desktop_anchor=DesktopAnchor.from_dict(raw_desktop) if raw_desktop is not None else None,
             browser_anchor=BrowserAnchor.from_dict(raw_browser) if raw_browser is not None else None,
             cli_anchor=CliAnchor.from_dict(raw_cli) if raw_cli is not None else None,
+            sub_playbook_anchor=(
+                SubPlaybookAnchor.from_dict(raw_sub_playbook) if raw_sub_playbook is not None else None
+            ),
+            hybrid_anchor=HybridNodeAnchor.from_dict(raw_hybrid) if raw_hybrid is not None else None,
             preconditions=[SkillCondition.from_dict(dict(c)) for c in (data.get("preconditions") or [])],
             postconditions=[SkillCondition.from_dict(dict(c)) for c in (data.get("postconditions") or [])],
             expected_outputs=copy.deepcopy(dict(data.get("expected_outputs") or {})),
@@ -1083,6 +1642,23 @@ def normalize_trajectory(trajectory: ActionTrajectory) -> ActionTrajectory:
             step.cli_anchor.cwd_pattern = _redact_string(step.cli_anchor.cwd_pattern)
             step.cli_anchor.stdout_contains = _redact_string(step.cli_anchor.stdout_contains)
 
+        if step.sub_playbook_anchor is not None:
+            step.sub_playbook_anchor.input_bindings = _redact_value(
+                step.sub_playbook_anchor.input_bindings,
+                redact_all_strings=bool(step.sensitive_redacted),
+            )
+            step.sub_playbook_anchor.output_namespace = _redact_string(
+                step.sub_playbook_anchor.output_namespace
+            )
+
+        if step.hybrid_anchor is not None:
+            if step.sensitive_redacted:
+                step.hybrid_anchor.prompt_template = (
+                    "<REDACTED>" if step.hybrid_anchor.prompt_template else ""
+                )
+            else:
+                step.hybrid_anchor.prompt_template = _redact_string(step.hybrid_anchor.prompt_template)
+
         normalized_steps.append(step)
 
     norm.steps = normalized_steps
@@ -1135,6 +1711,16 @@ def is_tier_b_blocked_step(step: TrajectoryStep) -> tuple[bool, str]:
         cli_command_text = " ".join(step.cli_anchor.argv)
         fragments.append(cli_command_text)
         fragments.append(step.cli_anchor.cwd_pattern)
+
+    if step.sub_playbook_anchor is not None:
+        fragments.append(step.sub_playbook_anchor.target_playbook_id)
+        fragments.append(step.sub_playbook_anchor.output_namespace)
+        _collect_strings(step.sub_playbook_anchor.input_bindings, fragments)
+
+    if step.hybrid_anchor is not None:
+        if step.hybrid_anchor.prompt_template:
+            fragments.append(step.hybrid_anchor.prompt_template)
+        _collect_strings(step.hybrid_anchor.expected_schema, fragments)
 
     combined = " | ".join(part for part in fragments if part)
 
@@ -1318,6 +1904,40 @@ def _analyze_cluster_parametrization(
                 title_vals,
                 f"steps[{step_idx}].desktop_anchor.window_title_pattern",
                 f"step{step_idx}_window_title",
+                allow_substring=True,
+            )
+
+        if tmpl.sub_playbook_anchor is not None and all(
+            s.sub_playbook_anchor is not None for s in step_group
+        ):
+            for bkey in sorted(tmpl.sub_playbook_anchor.input_bindings.keys()):
+                if all(
+                    s.sub_playbook_anchor is not None and bkey in s.sub_playbook_anchor.input_bindings
+                    for s in step_group
+                ):
+                    bvals = [
+                        s.sub_playbook_anchor.input_bindings[bkey]
+                        for s in step_group
+                        if s.sub_playbook_anchor is not None
+                    ]
+                    safe_bkey = _slugify(bkey).replace("-", "_")
+                    tmpl.sub_playbook_anchor.input_bindings[bkey] = _bind_values(
+                        bvals,
+                        f"steps[{step_idx}].sub_playbook_anchor.input_bindings.{bkey}",
+                        f"step{step_idx}_bind_{safe_bkey}",
+                        allow_substring=True,
+                    )
+
+        if tmpl.hybrid_anchor is not None and all(s.hybrid_anchor is not None for s in step_group):
+            prompt_vals = [
+                s.hybrid_anchor.prompt_template
+                for s in step_group
+                if s.hybrid_anchor is not None
+            ]
+            tmpl.hybrid_anchor.prompt_template = _bind_values(
+                prompt_vals,
+                f"steps[{step_idx}].hybrid_anchor.prompt_template",
+                f"step{step_idx}_prompt",
                 allow_substring=True,
             )
 
@@ -1565,37 +2185,16 @@ class CompiledPlaybook:
         inputs: Mapping[str, Any],
         step_outputs: Sequence[Mapping[str, Any]] = (),
     ) -> list[TrajectoryStep]:
-        context: dict[str, Any] = {}
-        for out in step_outputs:
-            if isinstance(out, Mapping):
-                context.update(copy.deepcopy(dict(out)))
-        context.update(copy.deepcopy(dict(inputs)))
-
-        rendered: list[TrajectoryStep] = []
-        for step in self.steps:
-            copy_step = copy.deepcopy(step)
-            copy_step.params = _substitute_template_value(copy_step.params, context)
-            if copy_step.browser_anchor is not None and copy_step.browser_anchor.url_pattern:
-                copy_step.browser_anchor.url_pattern = _substitute_template_str(
-                    copy_step.browser_anchor.url_pattern,
-                    context,
-                )
-            if copy_step.cli_anchor is not None:
-                copy_step.cli_anchor.argv = [
-                    _substitute_template_str(arg, context) for arg in copy_step.cli_anchor.argv
-                ]
-                if copy_step.cli_anchor.cwd_pattern:
-                    copy_step.cli_anchor.cwd_pattern = _substitute_template_str(
-                        copy_step.cli_anchor.cwd_pattern,
-                        context,
-                    )
-            if copy_step.desktop_anchor is not None and copy_step.desktop_anchor.window_title_pattern:
-                copy_step.desktop_anchor.window_title_pattern = _substitute_template_str(
-                    copy_step.desktop_anchor.window_title_pattern,
-                    context,
-                )
-            rendered.append(copy_step)
-        return rendered
+        defer_missing_steps = len(step_outputs) == 0
+        return [
+            _render_single_step(
+                step,
+                inputs,
+                step_outputs=step_outputs,
+                defer_missing_steps=defer_missing_steps,
+            )
+            for step in self.steps
+        ]
 
     def save(self, path: Path | str) -> Path:
         target = Path(path)
@@ -1851,6 +2450,7 @@ class HealProvenanceReceipt:
         )
 
 
+PlaybookRegistry = Mapping[str, CompiledPlaybook] | Callable[[str, int | None], CompiledPlaybook | None]
 DriftResolver = Callable[[DriftSignal, TrajectoryStep, CompiledPlaybook], DriftResolution | None]
 StepExecutor = Callable[[TrajectoryStep, dict[str, Any], dict[str, Any]], dict[str, Any]]
 
@@ -2048,16 +2648,26 @@ class ProceduralCerebellumCompiler:
                     timestamp_utc=_utc_now_iso(),
                 )
 
-        rendered_steps = playbook.render_steps(valid_inputs)
         drift_signals: list[dict[str, Any]] = []
         steps_executed = 0
+        step_outputs_history: list[dict[str, Any]] = []
 
         if dry_run_executor is not None:
-            for step in rendered_steps:
+            for step_idx, template_step in enumerate(playbook.steps):
+                step = _render_single_step(
+                    template_step,
+                    valid_inputs,
+                    step_outputs=step_outputs_history,
+                    outputs=outputs,
+                    defer_missing_steps=False,
+                )
                 result = dry_run_executor(step, valid_inputs, outputs)
                 steps_executed += 1
+                step_out: dict[str, Any] = {}
                 if isinstance(result, Mapping) and isinstance(result.get("outputs"), Mapping):
-                    outputs.update(copy.deepcopy(dict(result["outputs"])))
+                    step_out = copy.deepcopy(dict(result["outputs"]))
+                    outputs.update(step_out)
+                step_outputs_history.append({"outputs": step_out})
                 signal = detect_step_drift(step, result if isinstance(result, Mapping) else {}, playbook, {"inputs": valid_inputs, "outputs": outputs})
                 if signal is not None:
                     drift_signals.append(signal.to_dict())
@@ -2082,12 +2692,24 @@ class ProceduralCerebellumCompiler:
                         timestamp_utc=_utc_now_iso(),
                     )
         else:
-            steps_executed = len(rendered_steps)
-            for orig_step in sample_trajectory.steps:
-                if orig_step.expected_outputs:
-                    outputs.update(copy.deepcopy(orig_step.expected_outputs))
-                elif orig_step.outputs:
-                    outputs.update(copy.deepcopy(orig_step.outputs))
+            for step_idx, template_step in enumerate(playbook.steps):
+                _render_single_step(
+                    template_step,
+                    valid_inputs,
+                    step_outputs=step_outputs_history,
+                    outputs=outputs,
+                    defer_missing_steps=False,
+                )
+                steps_executed += 1
+                step_out = {}
+                if step_idx < len(sample_trajectory.steps):
+                    orig_step = sample_trajectory.steps[step_idx]
+                    if orig_step.expected_outputs:
+                        step_out = copy.deepcopy(orig_step.expected_outputs)
+                    elif orig_step.outputs:
+                        step_out = copy.deepcopy(orig_step.outputs)
+                outputs.update(copy.deepcopy(step_out))
+                step_outputs_history.append({"outputs": step_out})
             outputs.update(copy.deepcopy(sample_trajectory.outputs))
 
         post_ctx = {"inputs": valid_inputs, "outputs": outputs}
@@ -2580,6 +3202,31 @@ class HostedJevVisionDriftResolver:
         )
 
 
+def _lookup_playbook(
+    registry: PlaybookRegistry | None,
+    playbook_id: str,
+    target_version: int | None,
+) -> tuple[CompiledPlaybook | None, str]:
+    if registry is None:
+        return None, f"missing playbook_registry for sub-playbook {playbook_id!r}"
+    if callable(registry):
+        child = registry(playbook_id, target_version)
+        if child is None:
+            return None, f"sub-playbook {playbook_id!r} (version={target_version}) not found in registry"
+    elif isinstance(registry, Mapping):
+        child = registry.get(playbook_id)
+        if child is None:
+            return None, f"sub-playbook {playbook_id!r} not found in registry"
+    else:
+        return None, f"invalid playbook_registry type: {type(registry).__name__}"
+    if target_version is not None and child.version != target_version:
+        return (
+            None,
+            f"sub-playbook {playbook_id!r} version mismatch: expected {target_version}, got {child.version}",
+        )
+    return child, ""
+
+
 class ProceduralCerebellumEngine:
     """Executes sealed playbooks locally at $0 tokens and self-heals single-step drift."""
 
@@ -2588,9 +3235,15 @@ class ProceduralCerebellumEngine:
         *,
         default_drift_resolver: DriftResolver | None = None,
         sla_ms: float = DEFAULT_SLA_MS,
+        playbook_registry: PlaybookRegistry | None = None,
+        system1_judge: Any = None,
+        system2_escalator: Any = None,
     ) -> None:
         self.default_drift_resolver = default_drift_resolver
         self.sla_ms = float(sla_ms)
+        self.playbook_registry = playbook_registry
+        self.system1_judge = system1_judge
+        self.system2_escalator = system2_escalator
 
     def replay(
         self,
@@ -2600,11 +3253,22 @@ class ProceduralCerebellumEngine:
         step_executor: StepExecutor,
         drift_resolver: DriftResolver | None = None,
         auto_heal: bool = True,
+        playbook_registry: PlaybookRegistry | None = None,
+        system1_judge: Any = None,
+        system2_escalator: Any = None,
+        _depth: int = 0,
+        _call_stack: tuple[str, ...] = (),
     ) -> tuple[PlaybookVerificationReceipt, CompiledPlaybook, HealProvenanceReceipt | None]:
         t0 = time.perf_counter()
         seal_ok, seal_reason = playbook.verify_seal()
         if not seal_ok:
             raise PlaybookIntegrityError(f"Playbook {playbook.playbook_id!r} failed seal verification: {seal_reason}")
+
+        active_resolver = drift_resolver if drift_resolver is not None else self.default_drift_resolver
+        active_registry = playbook_registry if playbook_registry is not None else self.playbook_registry
+        active_judge = system1_judge if system1_judge is not None else self.system1_judge
+        active_escalator = system2_escalator if system2_escalator is not None else self.system2_escalator
+        active_stack = _call_stack if _call_stack else (playbook.playbook_id,)
 
         ok, valid_inputs, err = playbook.validate_inputs(inputs)
         if not ok:
@@ -2653,72 +3317,424 @@ class ProceduralCerebellumEngine:
                 )
                 return receipt, playbook, None
 
-        rendered_steps = playbook.render_steps(valid_inputs)
         drift_signals: list[dict[str, Any]] = []
         steps_executed = 0
+        total_tokens = 0
+        total_cost_usd = 0.0
+        used_system1_jev = False
+        used_system2 = False
+        step_outputs_history: list[dict[str, Any]] = []
 
-        for step_idx, step in enumerate(rendered_steps):
+        def _fail_receipt(
+            error_message: str,
+            *,
+            postconditions_passed: int = 0,
+        ) -> PlaybookVerificationReceipt:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            return PlaybookVerificationReceipt(
+                playbook_id=playbook.playbook_id,
+                version=playbook.version,
+                playbook_sha256=playbook.playbook_sha256,
+                verified=False,
+                dry_run=False,
+                elapsed_ms=elapsed_ms,
+                under_50ms_sla=elapsed_ms < self.sla_ms,
+                tokens_used=total_tokens,
+                estimated_cost_usd=total_cost_usd,
+                execution_tier="failed",
+                steps_executed=steps_executed,
+                postconditions_passed=postconditions_passed,
+                postconditions_total=len(playbook.postconditions),
+                drift_signals=drift_signals,
+                outputs=outputs,
+                error_message=error_message,
+                timestamp_utc=_utc_now_iso(),
+            )
+
+        def _finalize_system2_result(
+            s2_raw: Mapping[str, Any],
+            step: TrajectoryStep,
+            anchor: HybridNodeAnchor | None,
+        ) -> tuple[bool, dict[str, Any], str]:
+            nonlocal total_tokens, total_cost_usd, used_system2
+            s2_tokens, s2_cost = _extract_call_usage(s2_raw, is_jev=False)
+            total_tokens += s2_tokens
+            total_cost_usd += s2_cost
+            used_system2 = True
+            if s2_raw.get("ok") is False or s2_raw.get("succeeded") is False:
+                return False, {}, str(s2_raw.get("error") or "system2_escalate_failed")
+            s2_out = (
+                copy.deepcopy(dict(s2_raw["outputs"]))
+                if isinstance(s2_raw.get("outputs"), Mapping)
+                else {}
+            )
+            if anchor is not None and anchor.expected_schema:
+                schema_ok, schema_violations = _validate_expected_schema(s2_out, anchor.expected_schema)
+                if not schema_ok:
+                    return False, s2_out, f"system2 schema validation failed: {'; '.join(schema_violations)}"
+            candidate_outputs = copy.deepcopy(outputs)
+            candidate_outputs.update(s2_out)
+            post_violations = _evaluate_step_postconditions(step, valid_inputs, candidate_outputs)
+            if post_violations:
+                return False, s2_out, f"system2 postcondition failed: {'; '.join(post_violations)}"
+            return True, s2_out, ""
+
+        for step_idx, template_step in enumerate(playbook.steps):
+            step = _render_single_step(
+                template_step,
+                valid_inputs,
+                step_outputs=step_outputs_history,
+                outputs=outputs,
+                defer_missing_steps=False,
+            )
+
+            # --------------------------------------------------------------
+            # Modality: Recursive SmartScript Composition
+            # --------------------------------------------------------------
+            if step.modality == "smartscript":
+                anchor = step.sub_playbook_anchor
+                if anchor is None:
+                    return _fail_receipt(f"smartscript step {step_idx} missing sub_playbook_anchor"), playbook, None
+                if _depth >= anchor.max_recursion_depth:
+                    return (
+                        _fail_receipt(
+                            f"max_recursion_depth exceeded ({_depth} >= {anchor.max_recursion_depth}) "
+                            f"invoking sub-playbook {anchor.target_playbook_id!r}"
+                        ),
+                        playbook,
+                        None,
+                    )
+                if anchor.target_playbook_id in active_stack:
+                    return (
+                        _fail_receipt(
+                            f"cycle detected invoking sub-playbook {anchor.target_playbook_id!r} "
+                            f"with call_stack={list(active_stack)}"
+                        ),
+                        playbook,
+                        None,
+                    )
+                child, lookup_err = _lookup_playbook(
+                    active_registry,
+                    anchor.target_playbook_id,
+                    anchor.target_version,
+                )
+                if child is None:
+                    return _fail_receipt(lookup_err), playbook, None
+                if child.playbook_id in active_stack:
+                    return (
+                        _fail_receipt(
+                            f"cycle detected invoking sub-playbook {child.playbook_id!r} "
+                            f"with call_stack={list(active_stack)}"
+                        ),
+                        playbook,
+                        None,
+                    )
+                child_seal_ok, child_seal_reason = child.verify_seal()
+                if not child_seal_ok:
+                    raise PlaybookIntegrityError(
+                        f"Sub-playbook {child.playbook_id!r} failed seal verification: {child_seal_reason}"
+                    )
+                if anchor.target_sha256 and not hmac.compare_digest(
+                    child.playbook_sha256.lower(),
+                    anchor.target_sha256.lower(),
+                ):
+                    raise PlaybookIntegrityError(
+                        f"Sub-playbook {child.playbook_id!r} SHA-256 pin mismatch: "
+                        f"expected {anchor.target_sha256}, got {child.playbook_sha256}"
+                    )
+
+                child_receipt, _child_playbook, _child_heal = self.replay(
+                    child,
+                    anchor.input_bindings,
+                    step_executor=step_executor,
+                    drift_resolver=active_resolver,
+                    auto_heal=auto_heal,
+                    playbook_registry=active_registry,
+                    system1_judge=active_judge,
+                    system2_escalator=active_escalator,
+                    _depth=_depth + 1,
+                    _call_stack=active_stack + (child.playbook_id,),
+                )
+                steps_executed += 1
+                total_tokens += int(child_receipt.tokens_used)
+                total_cost_usd += float(child_receipt.estimated_cost_usd)
+                if child_receipt.drift_signals:
+                    drift_signals.extend(copy.deepcopy(child_receipt.drift_signals))
+                if child_receipt.execution_tier == "hybrid_system2_escalate":
+                    used_system2 = True
+                elif child_receipt.execution_tier == "hybrid_system1_jev":
+                    used_system1_jev = True
+                if not child_receipt.verified:
+                    return (
+                        _fail_receipt(
+                            f"sub-playbook {child.playbook_id!r} failed: {child_receipt.error_message}"
+                        ),
+                        playbook,
+                        None,
+                    )
+                child_out = copy.deepcopy(child_receipt.outputs)
+                if anchor.output_namespace:
+                    outputs[anchor.output_namespace] = child_out
+                else:
+                    outputs.update(child_out)
+                step_outputs_history.append({"outputs": copy.deepcopy(child_out)})
+                post_violations = _evaluate_step_postconditions(step, valid_inputs, outputs)
+                if post_violations:
+                    return (
+                        _fail_receipt(
+                            f"smartscript step {step_idx} postcondition failed: {'; '.join(post_violations)}"
+                        ),
+                        playbook,
+                        None,
+                    )
+                continue
+
+            # --------------------------------------------------------------
+            # Modality: Hybrid System-1 Judge Node
+            # --------------------------------------------------------------
+            if step.modality == "system1_judge":
+                anchor = step.hybrid_anchor
+                if anchor is None:
+                    return _fail_receipt(f"system1_judge step {step_idx} missing hybrid_anchor"), playbook, None
+
+                if step.sensitive_redacted and anchor.node_tier == "system1_jev":
+                    return _fail_receipt("blocked_sensitive_redacted"), playbook, None
+
+                if anchor.node_tier == "local_code":
+                    raw_local = step_executor(step, valid_inputs, outputs)
+                    local_res = raw_local if isinstance(raw_local, Mapping) else {}
+                    steps_executed += 1
+                    signal = detect_step_drift(
+                        step,
+                        local_res,
+                        playbook,
+                        {"inputs": valid_inputs, "outputs": outputs},
+                    )
+                    if signal is not None:
+                        drift_signals.append(signal.to_dict())
+                        return _fail_receipt(signal.reason), playbook, None
+                    local_out = (
+                        copy.deepcopy(dict(local_res["outputs"]))
+                        if isinstance(local_res.get("outputs"), Mapping)
+                        else {}
+                    )
+                    if anchor.expected_schema:
+                        schema_ok, schema_violations = _validate_expected_schema(
+                            local_out, anchor.expected_schema
+                        )
+                        if not schema_ok:
+                            return (
+                                _fail_receipt(
+                                    f"local_code schema validation failed: {'; '.join(schema_violations)}"
+                                ),
+                                playbook,
+                                None,
+                            )
+                    outputs.update(local_out)
+                    step_outputs_history.append({"outputs": copy.deepcopy(local_out)})
+                    continue
+
+                if anchor.node_tier == "system2_escalate":
+                    steps_executed += 1
+                    if active_escalator is None:
+                        return _fail_receipt("missing system2_escalator"), playbook, None
+                    escalation_ctx = {
+                        "reason": "explicit_system2_escalate",
+                        "step_index": step_idx,
+                        "modality": step.modality,
+                        "node_tier": anchor.node_tier,
+                    }
+                    s2_raw = _invoke_system2_escalator(
+                        active_escalator,
+                        step,
+                        valid_inputs,
+                        outputs,
+                        escalation_ctx,
+                    )
+                    s2_ok, s2_out, s2_err = _finalize_system2_result(s2_raw, step, anchor)
+                    if not s2_ok:
+                        return _fail_receipt(s2_err), playbook, None
+                    outputs.update(s2_out)
+                    step_outputs_history.append({"outputs": copy.deepcopy(s2_out)})
+                    continue
+
+                # node_tier == "system1_jev" (hosted API, NEVER local or $0 when tokens > 0)
+                steps_executed += 1
+                failure_reason = ""
+                schema_violations: list[str] = []
+                post_violations: list[str] = []
+                judge_raw: Mapping[str, Any] = {}
+
+                if active_judge is None:
+                    failure_reason = "missing system1_judge"
+                else:
+                    raw_j = active_judge(step, valid_inputs, outputs)
+                    judge_raw = raw_j if isinstance(raw_j, Mapping) else {}
+                    j_tokens, j_cost = _extract_call_usage(judge_raw, is_jev=True)
+                    total_tokens += j_tokens
+                    total_cost_usd += j_cost
+                    used_system1_jev = True
+
+                    j_ok = judge_raw.get("ok") is not False and judge_raw.get("succeeded") is not False
+                    j_abstained = judge_raw.get("abstained") is True
+                    raw_conf = judge_raw.get("confidence")
+                    if isinstance(raw_conf, (int, float)) and not isinstance(raw_conf, bool):
+                        j_conf = float(raw_conf)
+                    else:
+                        j_conf = 0.0
+                    j_out = (
+                        copy.deepcopy(dict(judge_raw["outputs"]))
+                        if isinstance(judge_raw.get("outputs"), Mapping)
+                        else {}
+                    )
+
+                    if not j_ok:
+                        failure_reason = str(judge_raw.get("error") or "system1_judge_failed")
+                    elif j_abstained:
+                        failure_reason = "system1_judge_abstained"
+                    elif j_conf < anchor.confidence_threshold:
+                        failure_reason = (
+                            f"system1_judge confidence {j_conf:.4f} < threshold {anchor.confidence_threshold:.4f}"
+                        )
+                    else:
+                        if anchor.expected_schema:
+                            schema_ok, schema_violations = _validate_expected_schema(
+                                j_out, anchor.expected_schema
+                            )
+                            if not schema_ok:
+                                failure_reason = (
+                                    f"system1_judge schema validation failed: {'; '.join(schema_violations)}"
+                                )
+                        if not failure_reason:
+                            candidate_outputs = copy.deepcopy(outputs)
+                            candidate_outputs.update(j_out)
+                            post_violations = _evaluate_step_postconditions(
+                                step, valid_inputs, candidate_outputs
+                            )
+                            if post_violations:
+                                failure_reason = (
+                                    f"system1_judge postcondition failed: {'; '.join(post_violations)}"
+                                )
+                            else:
+                                outputs = candidate_outputs
+                                step_outputs_history.append({"outputs": copy.deepcopy(j_out)})
+                                continue
+
+                # Escalate on System-1 failure/low-confidence/abstention/schema/postcondition failure
+                if anchor.fallback_to_system2:
+                    if active_escalator is not None:
+                        escalation_ctx = {
+                            "reason": failure_reason,
+                            "step_index": step_idx,
+                            "modality": step.modality,
+                            "node_tier": anchor.node_tier,
+                            "system1_result": copy.deepcopy(dict(judge_raw)),
+                            "schema_violations": list(schema_violations),
+                            "postcondition_violations": list(post_violations),
+                        }
+                        s2_raw = _invoke_system2_escalator(
+                            active_escalator,
+                            step,
+                            valid_inputs,
+                            outputs,
+                            escalation_ctx,
+                        )
+                        s2_ok, s2_out, s2_err = _finalize_system2_result(s2_raw, step, anchor)
+                        if not s2_ok:
+                            return _fail_receipt(s2_err), playbook, None
+                        outputs.update(s2_out)
+                        step_outputs_history.append({"outputs": copy.deepcopy(s2_out)})
+                        continue
+                    if auto_heal and active_resolver is not None:
+                        esc_signal = DriftSignal(
+                            playbook_id=playbook.playbook_id,
+                            playbook_version=playbook.version,
+                            step_index=step_idx,
+                            modality=step.modality,
+                            drift_kind="postcondition_mismatch" if post_violations else "execution_error",
+                            reason=failure_reason,
+                            expected_anchor=_expected_anchor_dict(step),
+                            observed_state=_sanitize_observed_state(judge_raw),
+                            postcondition_violations=list(post_violations),
+                            detected_at_utc=_utc_now_iso(),
+                        )
+                        drift_signals.append(esc_signal.to_dict())
+                        esc_res = active_resolver(esc_signal, template_step, playbook)
+                        if esc_res is not None:
+                            total_tokens += int(esc_res.tokens_used)
+                            total_cost_usd += float(esc_res.estimated_cost_usd)
+                        if esc_res is not None and esc_res.resolved and esc_res.patched_step is not None:
+                            patched_out = (
+                                copy.deepcopy(dict(esc_res.patched_step.outputs))
+                                if isinstance(esc_res.patched_step.outputs, Mapping)
+                                else {}
+                            )
+                            outputs.update(patched_out)
+                            step_outputs_history.append({"outputs": copy.deepcopy(patched_out)})
+                            used_system2 = True
+                            continue
+                return _fail_receipt(failure_reason), playbook, None
+
+            # --------------------------------------------------------------
+            # Modality: Explicit System-2 Escalation Node
+            # --------------------------------------------------------------
+            if step.modality == "system2_escalate":
+                steps_executed += 1
+                if active_escalator is None:
+                    return _fail_receipt("missing system2_escalator"), playbook, None
+                anchor = step.hybrid_anchor
+                escalation_ctx = {
+                    "reason": "explicit_system2_escalate",
+                    "step_index": step_idx,
+                    "modality": step.modality,
+                    "node_tier": anchor.node_tier if anchor is not None else "system2_escalate",
+                }
+                s2_raw = _invoke_system2_escalator(
+                    active_escalator,
+                    step,
+                    valid_inputs,
+                    outputs,
+                    escalation_ctx,
+                )
+                s2_ok, s2_out, s2_err = _finalize_system2_result(s2_raw, step, anchor)
+                if not s2_ok:
+                    return _fail_receipt(s2_err), playbook, None
+                outputs.update(s2_out)
+                step_outputs_history.append({"outputs": copy.deepcopy(s2_out)})
+                continue
+
+            # --------------------------------------------------------------
+            # Standard Local Modalities: desktop / browser / cli
+            # --------------------------------------------------------------
             raw_result = step_executor(step, valid_inputs, outputs)
             result = raw_result if isinstance(raw_result, Mapping) else {}
             steps_executed += 1
 
             signal = detect_step_drift(step, result, playbook, {"inputs": valid_inputs, "outputs": outputs})
             if signal is None:
+                step_out: dict[str, Any] = {}
                 if isinstance(result.get("outputs"), Mapping):
-                    outputs.update(copy.deepcopy(dict(result["outputs"])))
+                    step_out = copy.deepcopy(dict(result["outputs"]))
+                    outputs.update(step_out)
+                step_outputs_history.append({"outputs": copy.deepcopy(step_out)})
                 continue
 
             drift_signals.append(signal.to_dict())
-            resolver = drift_resolver if drift_resolver is not None else self.default_drift_resolver
-            if not auto_heal or resolver is None:
-                elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                receipt = PlaybookVerificationReceipt(
-                    playbook_id=playbook.playbook_id,
-                    version=playbook.version,
-                    playbook_sha256=playbook.playbook_sha256,
-                    verified=False,
-                    dry_run=False,
-                    elapsed_ms=elapsed_ms,
-                    under_50ms_sla=elapsed_ms < self.sla_ms,
-                    tokens_used=0,
-                    estimated_cost_usd=0.0,
-                    execution_tier="failed",
-                    steps_executed=steps_executed,
-                    postconditions_passed=0,
-                    postconditions_total=len(playbook.postconditions),
-                    drift_signals=drift_signals,
-                    outputs=outputs,
-                    error_message=signal.reason,
-                    timestamp_utc=_utc_now_iso(),
-                )
-                return receipt, playbook, None
+            if not auto_heal or active_resolver is None:
+                return _fail_receipt(signal.reason), playbook, None
 
-            template_step = playbook.steps[step_idx]
-            resolution = resolver(signal, template_step, playbook)
+            resolution = active_resolver(signal, template_step, playbook)
             if resolution is None or not resolution.resolved or resolution.patched_step is None:
-                elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                receipt = PlaybookVerificationReceipt(
-                    playbook_id=playbook.playbook_id,
-                    version=playbook.version,
-                    playbook_sha256=playbook.playbook_sha256,
-                    verified=False,
-                    dry_run=False,
-                    elapsed_ms=elapsed_ms,
-                    under_50ms_sla=elapsed_ms < self.sla_ms,
-                    tokens_used=resolution.tokens_used if resolution is not None else 0,
-                    estimated_cost_usd=resolution.estimated_cost_usd if resolution is not None else 0.0,
-                    execution_tier="failed",
-                    steps_executed=steps_executed,
-                    postconditions_passed=0,
-                    postconditions_total=len(playbook.postconditions),
-                    drift_signals=drift_signals,
-                    outputs=outputs,
-                    error_message=(
+                if resolution is not None:
+                    total_tokens += int(resolution.tokens_used)
+                    total_cost_usd += float(resolution.estimated_cost_usd)
+                return (
+                    _fail_receipt(
                         resolution.reason if resolution is not None and resolution.reason else "drift_unresolved"
                     ),
-                    timestamp_utc=_utc_now_iso(),
+                    playbook,
+                    None,
                 )
-                return receipt, playbook, None
 
             blocked, block_reason = is_tier_b_blocked_step(resolution.patched_step)
             if blocked:
@@ -2758,10 +3774,19 @@ class ProceduralCerebellumEngine:
                 heal_history=copy.deepcopy(playbook.heal_history),
             )
 
-            healed_rendered = healed_playbook.render_steps(valid_inputs)
             reverified_outputs = copy.deepcopy(outputs)
-            for tail_idx in range(step_idx, len(healed_rendered)):
-                tail_step = healed_rendered[tail_idx]
+            reverified_history = copy.deepcopy(step_outputs_history)
+            total_tokens += int(resolution.tokens_used)
+            total_cost_usd += float(resolution.estimated_cost_usd)
+
+            for tail_idx in range(step_idx, len(healed_playbook.steps)):
+                tail_step = _render_single_step(
+                    healed_playbook.steps[tail_idx],
+                    valid_inputs,
+                    step_outputs=reverified_history,
+                    outputs=reverified_outputs,
+                    defer_missing_steps=False,
+                )
                 tail_raw = step_executor(tail_step, valid_inputs, reverified_outputs)
                 tail_result = tail_raw if isinstance(tail_raw, Mapping) else {}
                 steps_executed += 1
@@ -2773,29 +3798,17 @@ class ProceduralCerebellumEngine:
                 )
                 if tail_signal is not None:
                     drift_signals.append(tail_signal.to_dict())
-                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                    receipt = PlaybookVerificationReceipt(
-                        playbook_id=playbook.playbook_id,
-                        version=playbook.version,
-                        playbook_sha256=playbook.playbook_sha256,
-                        verified=False,
-                        dry_run=False,
-                        elapsed_ms=elapsed_ms,
-                        under_50ms_sla=elapsed_ms < self.sla_ms,
-                        tokens_used=resolution.tokens_used,
-                        estimated_cost_usd=resolution.estimated_cost_usd,
-                        execution_tier="failed",
-                        steps_executed=steps_executed,
-                        postconditions_passed=0,
-                        postconditions_total=len(playbook.postconditions),
-                        drift_signals=drift_signals,
-                        outputs=reverified_outputs,
-                        error_message=f"post-heal reverification failed at step {tail_idx}: {tail_signal.reason}",
-                        timestamp_utc=_utc_now_iso(),
+                    outputs = reverified_outputs
+                    return (
+                        _fail_receipt(f"post-heal reverification failed at step {tail_idx}: {tail_signal.reason}"),
+                        playbook,
+                        None,
                     )
-                    return receipt, playbook, None
+                tail_out: dict[str, Any] = {}
                 if isinstance(tail_result.get("outputs"), Mapping):
-                    reverified_outputs.update(copy.deepcopy(dict(tail_result["outputs"])))
+                    tail_out = copy.deepcopy(dict(tail_result["outputs"]))
+                    reverified_outputs.update(tail_out)
+                reverified_history.append({"outputs": copy.deepcopy(tail_out)})
 
             post_ctx = {"inputs": valid_inputs, "outputs": reverified_outputs}
             passed = 0
@@ -2808,27 +3821,8 @@ class ProceduralCerebellumEngine:
                     post_errors.append(f"{cond.name}: {cond_err}")
 
             if passed != len(healed_playbook.postconditions):
-                elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                receipt = PlaybookVerificationReceipt(
-                    playbook_id=playbook.playbook_id,
-                    version=playbook.version,
-                    playbook_sha256=playbook.playbook_sha256,
-                    verified=False,
-                    dry_run=False,
-                    elapsed_ms=elapsed_ms,
-                    under_50ms_sla=elapsed_ms < self.sla_ms,
-                    tokens_used=resolution.tokens_used,
-                    estimated_cost_usd=resolution.estimated_cost_usd,
-                    execution_tier="failed",
-                    steps_executed=steps_executed,
-                    postconditions_passed=passed,
-                    postconditions_total=len(healed_playbook.postconditions),
-                    drift_signals=drift_signals,
-                    outputs=reverified_outputs,
-                    error_message="; ".join(post_errors),
-                    timestamp_utc=_utc_now_iso(),
-                )
-                return receipt, playbook, None
+                outputs = reverified_outputs
+                return _fail_receipt("; ".join(post_errors), postconditions_passed=passed), playbook, None
 
             heal_receipt = HealProvenanceReceipt(
                 heal_id=f"heal-{uuid.uuid4().hex[:12]}",
@@ -2866,8 +3860,8 @@ class ProceduralCerebellumEngine:
                 dry_run=False,
                 elapsed_ms=elapsed_ms,
                 under_50ms_sla=elapsed_ms < self.sla_ms,
-                tokens_used=resolution.tokens_used,
-                estimated_cost_usd=resolution.estimated_cost_usd,
+                tokens_used=total_tokens,
+                estimated_cost_usd=total_cost_usd,
                 execution_tier="hosted_jev_vision_heal",
                 steps_executed=steps_executed,
                 postconditions_passed=passed,
@@ -2890,6 +3884,14 @@ class ProceduralCerebellumEngine:
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         verified = passed == len(playbook.postconditions)
+        if not verified:
+            final_tier = "failed"
+        elif used_system2:
+            final_tier = "hybrid_system2_escalate"
+        elif used_system1_jev:
+            final_tier = "hybrid_system1_jev"
+        else:
+            final_tier = "local_deterministic_smartscript"
         receipt = PlaybookVerificationReceipt(
             playbook_id=playbook.playbook_id,
             version=playbook.version,
@@ -2898,9 +3900,9 @@ class ProceduralCerebellumEngine:
             dry_run=False,
             elapsed_ms=elapsed_ms,
             under_50ms_sla=elapsed_ms < self.sla_ms,
-            tokens_used=0,
-            estimated_cost_usd=0.0,
-            execution_tier="local_deterministic_smartscript" if verified else "failed",
+            tokens_used=total_tokens,
+            estimated_cost_usd=total_cost_usd,
+            execution_tier=final_tier,
             steps_executed=steps_executed,
             postconditions_passed=passed,
             postconditions_total=len(playbook.postconditions),

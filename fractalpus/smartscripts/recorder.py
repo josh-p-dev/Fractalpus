@@ -213,12 +213,37 @@ def _validate_non_empty_action(action: str) -> str:
     return action.strip()
 
 
+_VALID_HYBRID_NODE_TIERS: frozenset[str] = frozenset(
+    {"local_code", "system1_jev", "system2_escalate"}
+)
+_VALID_SMARTSCRIPT_ACTIONS: frozenset[str] = frozenset(
+    {"invoke", "call", "replay", "run"}
+)
+_VALID_SYSTEM1_JUDGE_ACTIONS: frozenset[str] = frozenset(
+    {"judge", "classify", "extract", "verify", "ground", "evaluate"}
+)
+_VALID_SYSTEM2_ESCALATE_ACTIONS: frozenset[str] = frozenset(
+    {"escalate", "plan", "heal", "solve", "recover"}
+)
+
+
 def _validate_exact_int(value: Any, name: str, *, min_value: int | None = None) -> int:
     if type(value) is not int:
         raise ValueError(f"{name} must be an exact int (non-bool), got {value!r}")
     if min_value is not None and value < min_value:
         raise ValueError(f"{name} must be >= {min_value}, got {value}")
     return value
+
+
+def _validate_unit_interval_float(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(
+            f"{name} must be a non-bool int or float in [0.0, 1.0], got {value!r}"
+        )
+    number = float(value)
+    if not (0.0 <= number <= 1.0):
+        raise ValueError(f"{name} must be in [0.0, 1.0], got {value!r}")
+    return number
 
 
 def _utc_now_iso() -> str:
@@ -562,6 +587,8 @@ class RecordedTrajectory:
             BrowserAnchor,
             CliAnchor,
             DesktopAnchor,
+            HybridNodeAnchor,
+            SubPlaybookAnchor,
             TrajectoryStep as CerebellumTrajectoryStep,
             VALID_BROWSER_ACTIONS,
             VALID_CLI_ACTIONS,
@@ -619,6 +646,8 @@ class RecordedTrajectory:
                 desktop_anchor: DesktopAnchor | None = None
                 browser_anchor: BrowserAnchor | None = None
                 cli_anchor: CliAnchor | None = None
+                sub_playbook_anchor: SubPlaybookAnchor | None = None
+                hybrid_anchor: HybridNodeAnchor | None = None
 
                 if modality == "desktop":
                     raw_anchor_obj = cerebellum_meta.get("desktop_anchor") or {}
@@ -663,6 +692,54 @@ class RecordedTrajectory:
                     action = step.action if step.action in VALID_CLI_ACTIONS else "exec"
                     if action != step.action:
                         step_metadata["recorded_action"] = step.action
+                elif modality == "smartscript":
+                    raw_anchor_obj = cerebellum_meta.get("sub_playbook_anchor") or {}
+                    if not isinstance(raw_anchor_obj, Mapping):
+                        raise ValueError(
+                            f"sub_playbook_anchor at step {step.step_index} must be a mapping"
+                        )
+                    raw_anchor = copy.deepcopy(dict(raw_anchor_obj))
+                    if is_redacted and isinstance(raw_anchor.get("input_bindings"), Mapping):
+                        raw_anchor["input_bindings"] = _redact_sensitive_values(
+                            dict(raw_anchor["input_bindings"])
+                        )
+                    sub_playbook_anchor = SubPlaybookAnchor.from_dict(raw_anchor)
+                    raw_action = str(cerebellum_meta.get("action") or step.action).strip()
+                    if raw_action.startswith("smartscript:"):
+                        raw_action = raw_action.split(":", 1)[1].strip()
+                    action = raw_action if raw_action in _VALID_SMARTSCRIPT_ACTIONS else "invoke"
+                    if action != raw_action:
+                        step_metadata["recorded_action"] = step.action
+                elif modality in {"system1_judge", "system2_escalate"}:
+                    raw_anchor_obj = cerebellum_meta.get("hybrid_anchor") or {}
+                    if not isinstance(raw_anchor_obj, Mapping):
+                        raise ValueError(
+                            f"hybrid_anchor at step {step.step_index} must be a mapping"
+                        )
+                    raw_anchor = copy.deepcopy(dict(raw_anchor_obj))
+                    if is_redacted and raw_anchor.get("prompt_template"):
+                        raw_anchor["prompt_template"] = _redact_sensitive_values(
+                            str(raw_anchor["prompt_template"])
+                        )
+                    hybrid_anchor = HybridNodeAnchor.from_dict(raw_anchor)
+                    raw_action = str(cerebellum_meta.get("action") or step.action).strip()
+                    prefix = f"{modality}:"
+                    if raw_action.startswith(prefix):
+                        raw_action = raw_action[len(prefix):].strip()
+                    if modality == "system2_escalate":
+                        action = (
+                            raw_action
+                            if raw_action in _VALID_SYSTEM2_ESCALATE_ACTIONS
+                            else "escalate"
+                        )
+                    else:
+                        action = (
+                            raw_action
+                            if raw_action in _VALID_SYSTEM1_JUDGE_ACTIONS
+                            else "judge"
+                        )
+                    if action != raw_action:
+                        step_metadata["recorded_action"] = step.action
                 else:
                     raise ValueError(
                         f"Unsupported cerebellum modality {modality!r} at step {step.step_index}"
@@ -680,6 +757,8 @@ class RecordedTrajectory:
                         desktop_anchor=desktop_anchor,
                         browser_anchor=browser_anchor,
                         cli_anchor=cli_anchor,
+                        sub_playbook_anchor=sub_playbook_anchor,
+                        hybrid_anchor=hybrid_anchor,
                         preconditions=preconditions,
                         postconditions=postconditions,
                         outputs=copy.deepcopy(step.outputs),
@@ -1351,6 +1430,216 @@ class TrajectoryRecorder:
             outputs=out,
             tokens_used=int(tokens_used),
             succeeded=(exit_code_int == expected_exit_code_int),
+            attempt=1,
+        )
+        self.steps.append(step)
+        return step
+
+    def record_sub_playbook_action(
+        self,
+        target_playbook_id: str,
+        *,
+        target_version: int | None = None,
+        target_sha256: str = "",
+        input_bindings: dict[str, Any] | None = None,
+        output_namespace: str = "",
+        max_recursion_depth: int = 8,
+        action: str = "invoke",
+        params: dict[str, Any] | None = None,
+        outputs: dict[str, Any] | None = None,
+        preconditions: Sequence[Any] | None = None,
+        postconditions: Sequence[Any] | None = None,
+        exit_code: int = 0,
+        latency_ms: float = 0.0,
+        tokens_used: int = 0,
+        sensitive_redacted: bool = False,
+    ) -> RecordedStep:
+        if not isinstance(target_playbook_id, str) or not target_playbook_id.strip():
+            raise ValueError("target_playbook_id must be a non-empty string")
+        clean_target_id = target_playbook_id.strip()
+        norm_target_version = (
+            _validate_exact_int(target_version, "target_version", min_value=1)
+            if target_version is not None
+            else None
+        )
+        max_depth_int = _validate_exact_int(
+            max_recursion_depth, "max_recursion_depth", min_value=1
+        )
+        clean_action = _validate_non_empty_action(action)
+        exit_code_int = _validate_exact_int(exit_code, "exit_code")
+        if not isinstance(target_sha256, str):
+            raise ValueError("target_sha256 must be a string")
+        if not isinstance(output_namespace, str):
+            raise ValueError("output_namespace must be a string")
+        serialized_pre = _serialize_conditions(preconditions)
+        serialized_post = _serialize_conditions(postconditions)
+
+        if input_bindings is not None and not isinstance(input_bindings, Mapping):
+            raise TypeError("input_bindings must be a mapping when provided")
+        raw_bindings = (
+            copy.deepcopy(dict(input_bindings)) if input_bindings is not None else {}
+        )
+
+        if params is not None and not isinstance(params, Mapping):
+            raise TypeError("params must be a mapping when provided")
+        raw_user_params = copy.deepcopy(dict(params)) if params is not None else {}
+        raw_user_params.pop("cerebellum", None)
+
+        is_redacted = bool(sensitive_redacted)
+        if is_redacted:
+            clean_bindings = _redact_sensitive_values(raw_bindings)
+            clean_user_params = _redact_sensitive_values(raw_user_params)
+        else:
+            clean_bindings = _redact_obj(raw_bindings)
+            clean_user_params = _redact_obj(raw_user_params)
+
+        sub_playbook_anchor: dict[str, Any] = {
+            "target_playbook_id": clean_target_id,
+            "target_version": norm_target_version,
+            "target_sha256": _redact_text(target_sha256.strip()),
+            "input_bindings": clean_bindings,
+            "output_namespace": _redact_text(output_namespace.strip()),
+            "max_recursion_depth": max_depth_int,
+        }
+        step_params: dict[str, Any] = dict(clean_user_params)
+        step_params["cerebellum"] = {
+            "schema_version": "3.5.0",
+            "modality": "smartscript",
+            "action": clean_action,
+            "sub_playbook_anchor": sub_playbook_anchor,
+            "preconditions": serialized_pre,
+            "postconditions": serialized_post,
+            "sensitive_redacted": is_redacted,
+        }
+
+        out = _redact_obj(copy.deepcopy(outputs)) if outputs is not None else {}
+        stdout = json.dumps(out, sort_keys=True, default=str) if out else ""
+        now = _utc_now_iso()
+        step = RecordedStep(
+            step_index=self._next_step_index(),
+            step_kind="cul_action",
+            modality="smartscript",
+            action=f"smartscript:{clean_action}",
+            params=step_params,
+            exit_code=exit_code_int,
+            expected_exit_code=0,
+            started_at_utc=now,
+            ended_at_utc=now,
+            latency_ms=float(latency_ms),
+            stdout=stdout,
+            stderr="",
+            stdout_sha256=_sha256_text(stdout),
+            outputs=out,
+            tokens_used=int(tokens_used),
+            succeeded=(exit_code_int == 0),
+            attempt=1,
+        )
+        self.steps.append(step)
+        return step
+
+    def record_hybrid_node_action(
+        self,
+        node_tier: str,
+        *,
+        prompt_template: str = "",
+        expected_schema: dict[str, Any] | None = None,
+        confidence_threshold: float = 0.80,
+        model_id: str = "jev-1.16.0",
+        fallback_to_system2: bool = True,
+        action: str | None = None,
+        params: dict[str, Any] | None = None,
+        outputs: dict[str, Any] | None = None,
+        preconditions: Sequence[Any] | None = None,
+        postconditions: Sequence[Any] | None = None,
+        exit_code: int = 0,
+        latency_ms: float = 0.0,
+        tokens_used: int = 0,
+        sensitive_redacted: bool = False,
+    ) -> RecordedStep:
+        if not isinstance(node_tier, str) or node_tier.strip() not in _VALID_HYBRID_NODE_TIERS:
+            raise ValueError(
+                f"Invalid node_tier {node_tier!r}; expected one of "
+                f"{sorted(_VALID_HYBRID_NODE_TIERS)}"
+            )
+        clean_tier = node_tier.strip()
+        threshold_float = _validate_unit_interval_float(
+            confidence_threshold, "confidence_threshold"
+        )
+        if not isinstance(prompt_template, str):
+            raise ValueError("prompt_template must be a string")
+        if not isinstance(model_id, str):
+            raise ValueError("model_id must be a string")
+        modality = (
+            "system2_escalate" if clean_tier == "system2_escalate" else "system1_judge"
+        )
+        default_action = "escalate" if modality == "system2_escalate" else "judge"
+        clean_action = (
+            default_action if action is None else _validate_non_empty_action(action)
+        )
+        exit_code_int = _validate_exact_int(exit_code, "exit_code")
+        serialized_pre = _serialize_conditions(preconditions)
+        serialized_post = _serialize_conditions(postconditions)
+
+        if expected_schema is not None and not isinstance(expected_schema, Mapping):
+            raise TypeError("expected_schema must be a mapping when provided")
+        clean_schema = (
+            _redact_obj(copy.deepcopy(dict(expected_schema)))
+            if expected_schema is not None
+            else {}
+        )
+
+        if params is not None and not isinstance(params, Mapping):
+            raise TypeError("params must be a mapping when provided")
+        raw_user_params = copy.deepcopy(dict(params)) if params is not None else {}
+        raw_user_params.pop("cerebellum", None)
+
+        is_redacted = bool(sensitive_redacted)
+        if is_redacted:
+            clean_prompt = _redact_sensitive_values(prompt_template)
+            clean_user_params = _redact_sensitive_values(raw_user_params)
+        else:
+            clean_prompt = _redact_text(prompt_template)
+            clean_user_params = _redact_obj(raw_user_params)
+
+        hybrid_anchor: dict[str, Any] = {
+            "node_tier": clean_tier,
+            "prompt_template": clean_prompt,
+            "expected_schema": clean_schema,
+            "confidence_threshold": threshold_float,
+            "model_id": model_id.strip(),
+            "fallback_to_system2": bool(fallback_to_system2),
+        }
+        step_params: dict[str, Any] = dict(clean_user_params)
+        step_params["cerebellum"] = {
+            "schema_version": "3.5.0",
+            "modality": modality,
+            "action": clean_action,
+            "hybrid_anchor": hybrid_anchor,
+            "preconditions": serialized_pre,
+            "postconditions": serialized_post,
+            "sensitive_redacted": is_redacted,
+        }
+
+        out = _redact_obj(copy.deepcopy(outputs)) if outputs is not None else {}
+        stdout = json.dumps(out, sort_keys=True, default=str) if out else ""
+        now = _utc_now_iso()
+        step = RecordedStep(
+            step_index=self._next_step_index(),
+            step_kind="cul_action",
+            modality=modality,
+            action=clean_action,
+            params=step_params,
+            exit_code=exit_code_int,
+            expected_exit_code=0,
+            started_at_utc=now,
+            ended_at_utc=now,
+            latency_ms=float(latency_ms),
+            stdout=stdout,
+            stderr="",
+            stdout_sha256=_sha256_text(stdout),
+            outputs=out,
+            tokens_used=int(tokens_used),
+            succeeded=(exit_code_int == 0),
             attempt=1,
         )
         self.steps.append(step)

@@ -981,6 +981,9 @@ class SelfHealingEngine:
         step_executor: Any,
         drift_resolver: Any = None,
         out_dir: Path | str | None = None,
+        playbook_registry: Any = None,
+        system1_judge: Any = None,
+        system2_escalator: Any = None,
     ) -> tuple[Any, Any, Any]:
         """Replay a CompiledPlaybook with automatic drift healing and optional persistence."""
         from fractalpus.smartscripts.trajectory_cerebellum import (
@@ -989,12 +992,18 @@ class SelfHealingEngine:
 
         engine = ProceduralCerebellumEngine(
             default_drift_resolver=drift_resolver or self.drift_resolver,
+            playbook_registry=playbook_registry,
+            system1_judge=system1_judge,
+            system2_escalator=system2_escalator,
         )
         receipt, updated_playbook, heal_receipt = engine.replay(
             playbook,
             inputs,
             step_executor=step_executor,
             auto_heal=True,
+            playbook_registry=playbook_registry,
+            system1_judge=system1_judge,
+            system2_escalator=system2_escalator,
         )
 
         if out_dir is not None:

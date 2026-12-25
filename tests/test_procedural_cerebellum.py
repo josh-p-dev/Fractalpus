@@ -14,6 +14,11 @@ Covers:
 - Area 5: Hard privacy rail (redacted pixel anchors, secret & user-prefix scrubbing,
   data URI rejection, fail-closed hosted vision refusal on redacted steps).
 - Area 6: Public exports smoke on fractalpus.smartscripts under clean PYTHONPATH="".
+- Area 7: Recursive SmartScript composability (multi-level parameterized composition,
+  Mapping & Callable registries, SHA-256 pinning, cycle/depth guards, recorder WAL roundtrip).
+- Area 8: Hybrid System-1 / System-2 nodes (local -> hosted jev-1.16.0 -> System-2
+  escalation on all triggers, fallback_to_system2=False, explicit system2_escalate,
+  sensitive_redacted privacy rail, recorder WAL roundtrip, SelfHealingEngine passthrough).
 """
 
 from __future__ import annotations
@@ -1605,7 +1610,15 @@ def test_area6_public_exports_and_clean_subprocess_smoke() -> None:
         "verify_sealed_playbook",
         "build_hosted_jev_drift_resolver",
     ]
-    assert len(tc.__all__) == 37
+    assert len(tc.__all__) == 41
+    assert len(expected_symbols) == 46
+    for required_sym in (
+        "SubPlaybookAnchor",
+        "HybridNodeAnchor",
+        "VALID_HYBRID_NODE_TIERS",
+        "PlaybookRegistry",
+    ):
+        assert required_sym in tc.__all__, f"Missing {required_sym!r} in trajectory_cerebellum.__all__"
     assert len(ss.__all__) == len(set(ss.__all__)), "Duplicate symbol found in fractalpus.smartscripts.__all__"
 
     for sym in expected_symbols:
@@ -1627,3 +1640,894 @@ def test_area6_public_exports_and_clean_subprocess_smoke() -> None:
     )
     assert proc.returncode == 0, f"Subprocess import failed: stdout={proc.stdout!r} stderr={proc.stderr!r}"
     assert f"EXPORTS_OK {len(expected_symbols)}" in proc.stdout
+
+
+# ===========================================================================
+# Area 7 — Recursive SmartScript Composability
+# ===========================================================================
+
+
+def _make_sealed_playbook(
+    playbook_id: str,
+    steps: list[tc.TrajectoryStep],
+    *,
+    input_schema: list[_primitives.InputParamSpec] | None = None,
+    postconditions: list[_primitives.SkillCondition] | None = None,
+    version: int = 1,
+) -> tc.CompiledPlaybook:
+    pb = tc.CompiledPlaybook(
+        playbook_id=playbook_id,
+        workflow_name=playbook_id,
+        version=version,
+        input_schema=input_schema or [],
+        steps=steps,
+        postconditions=postconditions or [],
+        source_trajectory_ids=[f"{playbook_id}-t1", f"{playbook_id}-t2"],
+        support_count=2,
+        provenance="live_execution",
+    )
+    return pb.seal()
+
+
+def test_area7_recursive_multilevel_composition_mapping_and_callable_registry() -> None:
+    grandchild = _make_sealed_playbook(
+        "pb-grandchild",
+        [
+            tc.TrajectoryStep(
+                step_index=0,
+                modality="cli",
+                action="exec",
+                cli_anchor=tc.CliAnchor(
+                    argv=["echo_tool", "{{leaf_item}}", "{{leaf_mode}}"],
+                    expected_exit_code=0,
+                ),
+            )
+        ],
+        input_schema=[
+            _primitives.InputParamSpec(name="leaf_item", param_type="str", required=True),
+            _primitives.InputParamSpec(name="leaf_mode", param_type="str", required=True),
+        ],
+        postconditions=[
+            _primitives.SkillCondition(
+                name="leaf_done",
+                field_path="outputs.leaf_result",
+                operator="exists",
+            )
+        ],
+    )
+
+    child = _make_sealed_playbook(
+        "pb-child",
+        [
+            tc.TrajectoryStep(
+                step_index=0,
+                modality="smartscript",
+                action="invoke",
+                sub_playbook_anchor=tc.SubPlaybookAnchor(
+                    target_playbook_id="pb-grandchild",
+                    target_version=1,
+                    target_sha256=grandchild.playbook_sha256,
+                    input_bindings={
+                        "leaf_item": "{{item}}",
+                        "leaf_mode": "strict_literal",
+                    },
+                    output_namespace="leaf_ns",
+                ),
+            ),
+            tc.TrajectoryStep(
+                step_index=1,
+                modality="cli",
+                action="exec",
+                params={"from_leaf": "{{steps.0.outputs.leaf_result}}"},
+                cli_anchor=tc.CliAnchor(
+                    argv=["wrap_tool", "{{steps.0.outputs.leaf_result}}"],
+                    expected_exit_code=0,
+                ),
+            ),
+        ],
+        input_schema=[
+            _primitives.InputParamSpec(name="item", param_type="str", required=True),
+        ],
+        postconditions=[
+            _primitives.SkillCondition(
+                name="child_done",
+                field_path="outputs.child_result",
+                operator="exists",
+            )
+        ],
+    )
+
+    parent = _make_sealed_playbook(
+        "pb-parent",
+        [
+            tc.TrajectoryStep(
+                step_index=0,
+                modality="cli",
+                action="exec",
+                cli_anchor=tc.CliAnchor(
+                    argv=["prep_tool", "{{region}}"],
+                    expected_exit_code=0,
+                ),
+            ),
+            tc.TrajectoryStep(
+                step_index=1,
+                modality="smartscript",
+                action="invoke",
+                sub_playbook_anchor=tc.SubPlaybookAnchor(
+                    target_playbook_id="pb-child",
+                    target_version=1,
+                    target_sha256=child.playbook_sha256,
+                    input_bindings={"item": "{{steps.0.outputs.prepared_item}}"},
+                    output_namespace="child_ns",
+                ),
+            ),
+        ],
+        input_schema=[
+            _primitives.InputParamSpec(name="region", param_type="str", required=True),
+        ],
+        postconditions=[
+            _primitives.SkillCondition(
+                name="has_child_ns",
+                field_path="outputs.child_ns.child_result",
+                operator="exists",
+            )
+        ],
+    )
+
+    seen_argv: list[list[str]] = []
+
+    def _exec(step: tc.TrajectoryStep, inputs: dict[str, Any], outputs: dict[str, Any]) -> dict[str, Any]:
+        argv = list(step.cli_anchor.argv) if step.cli_anchor else []
+        seen_argv.append(argv)
+        if argv and argv[0] == "prep_tool":
+            return {"ok": True, "exit_code": 0, "outputs": {"prepared_item": f"prep-{argv[1]}"}}
+        if argv and argv[0] == "echo_tool":
+            return {"ok": True, "exit_code": 0, "outputs": {"leaf_result": f"{argv[1]}:{argv[2]}"}}
+        if argv and argv[0] == "wrap_tool":
+            return {"ok": True, "exit_code": 0, "outputs": {"child_result": f"wrapped({argv[1]})"}}
+        return {"ok": True, "exit_code": 0, "outputs": {}}
+
+    # Mapping registry
+    map_registry: tc.PlaybookRegistry = {
+        "pb-child": child,
+        "pb-grandchild": grandchild,
+    }
+    engine_map = tc.ProceduralCerebellumEngine(playbook_registry=map_registry)
+    rcpt_map, _pb_map, heal_map = engine_map.replay(parent, {"region": "apac"}, step_executor=_exec)
+    assert rcpt_map.verified is True
+    assert rcpt_map.under_50ms_sla is True
+    assert rcpt_map.elapsed_ms < 50.0
+    assert rcpt_map.tokens_used == 0
+    assert rcpt_map.estimated_cost_usd == 0.0
+    assert rcpt_map.execution_tier == "local_deterministic_smartscript"
+    assert heal_map is None
+    assert rcpt_map.outputs["child_ns"]["leaf_ns"]["leaf_result"] == "prep-apac:strict_literal"
+    assert rcpt_map.outputs["child_ns"]["child_result"] == "wrapped(prep-apac:strict_literal)"
+    assert seen_argv == [
+        ["prep_tool", "apac"],
+        ["echo_tool", "prep-apac", "strict_literal"],
+        ["wrap_tool", "prep-apac:strict_literal"],
+    ]
+
+    # Callable registry
+    lookup_calls: list[tuple[str, int | None]] = []
+
+    def _call_registry(pb_id: str, ver: int | None) -> tc.CompiledPlaybook | None:
+        lookup_calls.append((pb_id, ver))
+        return {"pb-child": child, "pb-grandchild": grandchild}.get(pb_id)
+
+    seen_argv.clear()
+    engine_call = tc.ProceduralCerebellumEngine()
+    rcpt_call, _pb_call, heal_call = engine_call.replay(
+        parent,
+        {"region": "emea"},
+        step_executor=_exec,
+        playbook_registry=_call_registry,
+    )
+    assert rcpt_call.verified is True
+    assert rcpt_call.under_50ms_sla is True
+    assert rcpt_call.elapsed_ms < 50.0
+    assert rcpt_call.tokens_used == 0
+    assert rcpt_call.estimated_cost_usd == 0.0
+    assert rcpt_call.execution_tier == "local_deterministic_smartscript"
+    assert heal_call is None
+    assert lookup_calls == [("pb-child", 1), ("pb-grandchild", 1)]
+    assert rcpt_call.outputs["child_ns"]["child_result"] == "wrapped(prep-emea:strict_literal)"
+
+
+def test_area7_sha256_pin_tamper_cycle_and_depth_guards() -> None:
+    def _noop_exec(step: tc.TrajectoryStep, inputs: dict[str, Any], outputs: dict[str, Any]) -> dict[str, Any]:
+        return {"ok": True, "exit_code": 0, "outputs": {"ok": True}}
+
+    child = _make_sealed_playbook(
+        "pb-pin-child",
+        [
+            tc.TrajectoryStep(
+                step_index=0,
+                modality="cli",
+                action="exec",
+                cli_anchor=tc.CliAnchor(argv=["ok_tool"], expected_exit_code=0),
+            )
+        ],
+    )
+
+    # Matching SHA-256 pin passes
+    parent_ok = _make_sealed_playbook(
+        "pb-pin-parent-ok",
+        [
+            tc.TrajectoryStep(
+                step_index=0,
+                modality="smartscript",
+                action="invoke",
+                sub_playbook_anchor=tc.SubPlaybookAnchor(
+                    target_playbook_id="pb-pin-child",
+                    target_version=1,
+                    target_sha256=child.playbook_sha256,
+                ),
+            )
+        ],
+    )
+    engine = tc.ProceduralCerebellumEngine(playbook_registry={"pb-pin-child": child})
+    rcpt_ok, _, _ = engine.replay(parent_ok, {}, step_executor=_noop_exec)
+    assert rcpt_ok.verified is True
+    assert rcpt_ok.tokens_used == 0
+    assert rcpt_ok.estimated_cost_usd == 0.0
+
+    # Mismatched / tampered SHA-256 pin raises PlaybookIntegrityError
+    parent_bad_pin = _make_sealed_playbook(
+        "pb-pin-parent-bad",
+        [
+            tc.TrajectoryStep(
+                step_index=0,
+                modality="smartscript",
+                action="invoke",
+                sub_playbook_anchor=tc.SubPlaybookAnchor(
+                    target_playbook_id="pb-pin-child",
+                    target_version=1,
+                    target_sha256="0" * 64,
+                ),
+            )
+        ],
+    )
+    with pytest.raises(tc.PlaybookIntegrityError, match="SHA-256 pin mismatch"):
+        engine.replay(parent_bad_pin, {}, step_executor=_noop_exec)
+
+    # Tampered child playbook raises PlaybookIntegrityError
+    tampered_child = copy.deepcopy(child)
+    tampered_child.steps[0].cli_anchor.argv = ["evil_tool"]  # type: ignore[union-attr]
+    tampered_engine = tc.ProceduralCerebellumEngine(playbook_registry={"pb-pin-child": tampered_child})
+    with pytest.raises(tc.PlaybookIntegrityError, match="seal verification"):
+        tampered_engine.replay(parent_ok, {}, step_executor=_noop_exec)
+
+    # Self-recursion cycle: A -> A
+    pb_self = _make_sealed_playbook(
+        "pb-self",
+        [
+            tc.TrajectoryStep(
+                step_index=0,
+                modality="smartscript",
+                action="invoke",
+                sub_playbook_anchor=tc.SubPlaybookAnchor(target_playbook_id="pb-self"),
+            )
+        ],
+    )
+    rcpt_self, _, _ = tc.ProceduralCerebellumEngine(
+        playbook_registry={"pb-self": pb_self}
+    ).replay(pb_self, {}, step_executor=_noop_exec)
+    assert rcpt_self.verified is False
+    assert rcpt_self.execution_tier == "failed"
+    assert "cycle" in rcpt_self.error_message.lower()
+
+    # Mutual cycle: A -> B -> A
+    pb_a = _make_sealed_playbook(
+        "pb-cycle-a",
+        [
+            tc.TrajectoryStep(
+                step_index=0,
+                modality="smartscript",
+                action="invoke",
+                sub_playbook_anchor=tc.SubPlaybookAnchor(target_playbook_id="pb-cycle-b"),
+            )
+        ],
+    )
+    pb_b = _make_sealed_playbook(
+        "pb-cycle-b",
+        [
+            tc.TrajectoryStep(
+                step_index=0,
+                modality="smartscript",
+                action="invoke",
+                sub_playbook_anchor=tc.SubPlaybookAnchor(target_playbook_id="pb-cycle-a"),
+            )
+        ],
+    )
+    rcpt_cycle, _, _ = tc.ProceduralCerebellumEngine(
+        playbook_registry={"pb-cycle-a": pb_a, "pb-cycle-b": pb_b}
+    ).replay(pb_a, {}, step_executor=_noop_exec)
+    assert rcpt_cycle.verified is False
+    assert rcpt_cycle.execution_tier == "failed"
+    assert "cycle" in rcpt_cycle.error_message.lower()
+
+    # max_recursion_depth enforcement: depth0 -> depth1 -> depth2 (limit 1 blocks depth1 -> depth2)
+    pb_d2 = _make_sealed_playbook(
+        "pb-d2",
+        [
+            tc.TrajectoryStep(
+                step_index=0,
+                modality="cli",
+                action="exec",
+                cli_anchor=tc.CliAnchor(argv=["leaf"], expected_exit_code=0),
+            )
+        ],
+    )
+    pb_d1 = _make_sealed_playbook(
+        "pb-d1",
+        [
+            tc.TrajectoryStep(
+                step_index=0,
+                modality="smartscript",
+                action="invoke",
+                sub_playbook_anchor=tc.SubPlaybookAnchor(
+                    target_playbook_id="pb-d2",
+                    max_recursion_depth=1,
+                ),
+            )
+        ],
+    )
+    pb_d0 = _make_sealed_playbook(
+        "pb-d0",
+        [
+            tc.TrajectoryStep(
+                step_index=0,
+                modality="smartscript",
+                action="invoke",
+                sub_playbook_anchor=tc.SubPlaybookAnchor(
+                    target_playbook_id="pb-d1",
+                    max_recursion_depth=1,
+                ),
+            )
+        ],
+    )
+    rcpt_depth, _, _ = tc.ProceduralCerebellumEngine(
+        playbook_registry={"pb-d1": pb_d1, "pb-d2": pb_d2}
+    ).replay(pb_d0, {}, step_executor=_noop_exec)
+    assert rcpt_depth.verified is False
+    assert rcpt_depth.execution_tier == "failed"
+    assert "max_recursion_depth" in rcpt_depth.error_message
+
+
+def test_area7_recorder_sub_playbook_wal_cluster_compile_and_replay(tmp_path: Path) -> None:
+    child = _make_sealed_playbook(
+        "pb-sub-helper",
+        [
+            tc.TrajectoryStep(
+                step_index=0,
+                modality="cli",
+                action="exec",
+                cli_anchor=tc.CliAnchor(
+                    argv=["helper_tool", "{{target_name}}"],
+                    expected_exit_code=0,
+                ),
+            )
+        ],
+        input_schema=[
+            _primitives.InputParamSpec(name="target_name", param_type="str", required=True),
+        ],
+        postconditions=[
+            _primitives.SkillCondition(
+                name="helper_ok",
+                field_path="outputs.helper_status",
+                operator="equals",
+                expected="ok",
+            )
+        ],
+    )
+
+    wal_path = tmp_path / "sub_playbook.wal.jsonl"
+    for idx, name in enumerate(("alpha", "beta")):
+        with ss_recorder.TrajectoryRecorder(
+            "composite_wf",
+            wal_path=wal_path,
+            inputs={"target_name": name},
+            trajectory_id=f"comp-t{idx}",
+        ) as rec:
+            rec.record_sub_playbook_action(
+                "pb-sub-helper",
+                target_version=1,
+                target_sha256=child.playbook_sha256,
+                input_bindings={"target_name": name},
+                output_namespace="sub_out",
+                max_recursion_depth=4,
+                outputs={"sub_out": {"helper_status": "ok"}},
+                postconditions=[
+                    _primitives.SkillCondition(
+                        name="sub_ns_present",
+                        field_path="outputs.sub_out.helper_status",
+                        operator="equals",
+                        expected="ok",
+                    )
+                ],
+                latency_ms=5.0,
+                tokens_used=0,
+            )
+            rec.record_assertion("composite_ok", True)
+
+    loaded = ss_recorder.load_wal(wal_path)
+    assert len(loaded) == 2
+    action_trajs = [t.to_action_trajectory() for t in loaded]
+    assert action_trajs[0].steps[0].modality == "smartscript"
+    assert action_trajs[0].steps[0].sub_playbook_anchor is not None
+    assert action_trajs[0].steps[0].sub_playbook_anchor.target_playbook_id == "pb-sub-helper"
+    assert action_trajs[0].steps[0].sub_playbook_anchor.target_sha256 == child.playbook_sha256
+    assert action_trajs[0].steps[0].sub_playbook_anchor.output_namespace == "sub_out"
+
+    clusters = tc.cluster_trajectories(action_trajs, min_support=2)
+    assert len(clusters) == 1
+    compiler = tc.ProceduralCerebellumCompiler(min_support=2)
+    compiled_parent, compile_rcpt = compiler.compile_cluster(
+        clusters[0],
+        playbook_id="pb-composite-compiled",
+        postconditions=[
+            _primitives.SkillCondition(
+                name="sub_ns_present",
+                field_path="outputs.sub_out.helper_status",
+                operator="equals",
+                expected="ok",
+            )
+        ],
+    )
+    assert compile_rcpt.verified is True
+    assert compile_rcpt.tokens_used == 0
+    assert compile_rcpt.estimated_cost_usd == 0.0
+    assert compile_rcpt.under_50ms_sla is True
+    assert compiled_parent.verify_seal() == (True, "ok")
+
+    seen_targets: list[str] = []
+
+    def _exec(step: tc.TrajectoryStep, inputs: dict[str, Any], outputs: dict[str, Any]) -> dict[str, Any]:
+        assert step.cli_anchor is not None
+        seen_targets.append(step.cli_anchor.argv[1])
+        return {"ok": True, "exit_code": 0, "outputs": {"helper_status": "ok"}}
+
+    replay_rcpt, _, _ = tc.ProceduralCerebellumEngine(
+        playbook_registry={"pb-sub-helper": child}
+    ).replay(compiled_parent, {"target_name": "gamma"}, step_executor=_exec)
+    assert replay_rcpt.verified is True
+    assert replay_rcpt.under_50ms_sla is True
+    assert replay_rcpt.elapsed_ms < 50.0
+    assert replay_rcpt.tokens_used == 0
+    assert replay_rcpt.estimated_cost_usd == 0.0
+    assert replay_rcpt.execution_tier == "local_deterministic_smartscript"
+    assert seen_targets == ["gamma"]
+    assert replay_rcpt.outputs["sub_out"]["helper_status"] == "ok"
+
+
+# ===========================================================================
+# Area 8 — Hybrid System-1 / System-2 Nodes
+# ===========================================================================
+
+
+def test_area8_three_tier_hybrid_system1_jev_happy_path() -> None:
+    pb = _make_sealed_playbook(
+        "pb-hybrid-happy",
+        [
+            tc.TrajectoryStep(
+                step_index=0,
+                modality="cli",
+                action="exec",
+                cli_anchor=tc.CliAnchor(argv=["fetch_ticket", "{{ticket_id}}"], expected_exit_code=0),
+            ),
+            tc.TrajectoryStep(
+                step_index=1,
+                modality="system1_judge",
+                action="classify",
+                hybrid_anchor=tc.HybridNodeAnchor(
+                    node_tier="system1_jev",
+                    prompt_template="Classify ticket {{ticket_id}}: {{steps.0.outputs.summary}}",
+                    expected_schema={
+                        "category": {"type": "str", "required": True, "allowed_values": ["billing", "infra"]},
+                        "priority": "int",
+                    },
+                    confidence_threshold=0.80,
+                    model_id=tc.HOSTED_JEV_VISION_MODEL,
+                    fallback_to_system2=True,
+                ),
+            ),
+            tc.TrajectoryStep(
+                step_index=2,
+                modality="cli",
+                action="exec",
+                cli_anchor=tc.CliAnchor(
+                    argv=["route_ticket", "{{steps.1.outputs.category}}"],
+                    expected_exit_code=0,
+                ),
+            ),
+        ],
+        input_schema=[_primitives.InputParamSpec(name="ticket_id", param_type="str", required=True)],
+        postconditions=[
+            _primitives.SkillCondition(name="routed", field_path="outputs.routed_to", operator="equals", expected="infra")
+        ],
+    )
+
+    s1_calls: list[tc.TrajectoryStep] = []
+    s2_calls = 0
+    local_argv: list[list[str]] = []
+
+    def _local_exec(step: tc.TrajectoryStep, inputs: dict[str, Any], outputs: dict[str, Any]) -> dict[str, Any]:
+        argv = list(step.cli_anchor.argv) if step.cli_anchor else []
+        local_argv.append(argv)
+        if argv and argv[0] == "fetch_ticket":
+            return {"ok": True, "exit_code": 0, "outputs": {"summary": "disk full alert"}}
+        if argv and argv[0] == "route_ticket":
+            return {"ok": True, "exit_code": 0, "outputs": {"routed_to": argv[1]}}
+        return {"ok": True, "exit_code": 0, "outputs": {}}
+
+    in_tok = 1000
+    out_tok = 250
+    expected_cost = _expected_jev_cost_usd(in_tok, out_tok)
+
+    def _s1_judge(step: tc.TrajectoryStep, inputs: dict[str, Any], outputs: dict[str, Any]) -> dict[str, Any]:
+        s1_calls.append(step)
+        return {
+            "ok": True,
+            "outputs": {"category": "infra", "priority": 1},
+            "confidence": 0.93,
+            "abstained": False,
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "model_id": tc.HOSTED_JEV_VISION_MODEL,
+            "resolver_kind": tc.HOSTED_JEV_VISION_EXECUTION_KIND,
+            "latency_ms": 140.0,
+            "call_id": "jev-s1-1",
+        }
+
+    def _s2_must_not_run(*args: Any) -> dict[str, Any]:
+        nonlocal s2_calls
+        s2_calls += 1
+        raise AssertionError("System-2 escalator must not run when System-1 succeeds with high confidence")
+
+    rcpt, _, _ = tc.ProceduralCerebellumEngine(
+        system1_judge=_s1_judge,
+        system2_escalator=_s2_must_not_run,
+    ).replay(pb, {"ticket_id": "T-42"}, step_executor=_local_exec)
+
+    assert rcpt.verified is True
+    assert rcpt.execution_tier == "hybrid_system1_jev"
+    assert rcpt.tokens_used == in_tok + out_tok
+    assert rcpt.estimated_cost_usd == pytest.approx(expected_cost)
+    assert rcpt.estimated_cost_usd > 0.0
+    assert s2_calls == 0
+    assert len(s1_calls) == 1
+    assert s1_calls[0].hybrid_anchor is not None
+    assert s1_calls[0].hybrid_anchor.prompt_template == "Classify ticket T-42: disk full alert"
+    assert local_argv == [["fetch_ticket", "T-42"], ["route_ticket", "infra"]]
+
+
+@pytest.mark.parametrize(
+    "trigger,s1_response,schema",
+    [
+        (
+            "low_confidence",
+            {"ok": True, "outputs": {"label": "ok"}, "confidence": 0.55, "abstained": False, "input_tokens": 500, "output_tokens": 100},
+            {"label": "str"},
+        ),
+        (
+            "abstained",
+            {"ok": True, "outputs": {"label": "ok"}, "confidence": 0.99, "abstained": True, "input_tokens": 600, "output_tokens": 50},
+            {"label": "str"},
+        ),
+        (
+            "schema_violation_simple",
+            {"ok": True, "outputs": {"score": "not-an-int"}, "confidence": 0.95, "abstained": False, "input_tokens": 400, "output_tokens": 80},
+            {"score": "int"},
+        ),
+        (
+            "schema_violation_rich",
+            {"ok": True, "outputs": {"label": "unknown"}, "confidence": 0.96, "abstained": False, "input_tokens": 450, "output_tokens": 90},
+            {"label": {"type": "str", "required": True, "allowed_values": ["allow", "deny"]}},
+        ),
+        (
+            "system1_ok_false",
+            {"ok": False, "error": "upstream_timeout", "input_tokens": 300, "output_tokens": 0},
+            {"label": "str"},
+        ),
+    ],
+)
+def test_area8_automatic_system1_to_system2_escalation_all_triggers(
+    trigger: str,
+    s1_response: dict[str, Any],
+    schema: dict[str, Any],
+) -> None:
+    pb = _make_sealed_playbook(
+        f"pb-esc-{trigger}",
+        [
+            tc.TrajectoryStep(
+                step_index=0,
+                modality="system1_judge",
+                action="judge",
+                hybrid_anchor=tc.HybridNodeAnchor(
+                    node_tier="system1_jev",
+                    prompt_template="Evaluate item",
+                    expected_schema=schema,
+                    confidence_threshold=0.80,
+                    fallback_to_system2=True,
+                ),
+            )
+        ],
+    )
+
+    s1_cost = _expected_jev_cost_usd(s1_response["input_tokens"], s1_response["output_tokens"])
+    s1_tokens = s1_response["input_tokens"] + s1_response["output_tokens"]
+    s2_tokens = 900
+    s2_cost = 0.0045
+    esc_ctxs: list[dict[str, Any]] = []
+    valid_out = {"score": 9} if "score" in schema else {"label": "allow"}
+
+    def _s2(
+        step: tc.TrajectoryStep,
+        inputs: dict[str, Any],
+        outputs: dict[str, Any],
+        escalation_ctx: dict[str, Any],
+    ) -> dict[str, Any]:
+        esc_ctxs.append(copy.deepcopy(escalation_ctx))
+        return {
+            "ok": True,
+            "outputs": valid_out,
+            "tokens_used": s2_tokens,
+            "estimated_cost_usd": s2_cost,
+        }
+
+    rcpt, _, _ = tc.ProceduralCerebellumEngine(
+        system1_judge=lambda _s, _i, _o: copy.deepcopy(s1_response),
+        system2_escalator=_s2,
+    ).replay(pb, {}, step_executor=lambda _s, _i, _o: {"ok": True, "outputs": {}})
+
+    assert rcpt.verified is True, f"trigger={trigger} failed: {rcpt.error_message}"
+    assert rcpt.execution_tier == "hybrid_system2_escalate"
+    assert len(esc_ctxs) == 1
+    assert rcpt.tokens_used == s1_tokens + s2_tokens
+    assert rcpt.estimated_cost_usd == pytest.approx(s1_cost + s2_cost)
+    assert rcpt.outputs == valid_out
+
+
+def test_area8_fallback_false_explicit_system2_and_privacy_rail() -> None:
+    def _noop_exec(_s: tc.TrajectoryStep, _i: dict[str, Any], _o: dict[str, Any]) -> dict[str, Any]:
+        return {"ok": True, "outputs": {}}
+
+    # fallback_to_system2=False fails closed immediately preserving System-1 tokens & cost
+    pb_no_fb = _make_sealed_playbook(
+        "pb-no-fb",
+        [
+            tc.TrajectoryStep(
+                step_index=0,
+                modality="system1_judge",
+                action="judge",
+                hybrid_anchor=tc.HybridNodeAnchor(
+                    node_tier="system1_jev",
+                    expected_schema={"label": "str"},
+                    confidence_threshold=0.85,
+                    fallback_to_system2=False,
+                ),
+            )
+        ],
+    )
+    s2_called = 0
+
+    def _never_s2(_s: tc.TrajectoryStep, _i: dict[str, Any], _o: dict[str, Any]) -> dict[str, Any]:
+        nonlocal s2_called
+        s2_called += 1
+        return {"ok": True, "outputs": {"label": "ok"}}
+
+    rcpt_no_fb, _, _ = tc.ProceduralCerebellumEngine(
+        system1_judge=lambda _s, _i, _o: {
+            "ok": True,
+            "outputs": {"label": "unsure"},
+            "confidence": 0.40,
+            "input_tokens": 500,
+            "output_tokens": 100,
+        },
+        system2_escalator=_never_s2,
+    ).replay(pb_no_fb, {}, step_executor=_noop_exec)
+    assert rcpt_no_fb.verified is False
+    assert rcpt_no_fb.execution_tier == "failed"
+    assert s2_called == 0
+    assert rcpt_no_fb.tokens_used == 600
+    assert rcpt_no_fb.estimated_cost_usd == pytest.approx(_expected_jev_cost_usd(500, 100))
+
+    # Explicit modality="system2_escalate" succeeds with honest tokens/cost
+    pb_s2 = _make_sealed_playbook(
+        "pb-explicit-s2",
+        [
+            tc.TrajectoryStep(
+                step_index=0,
+                modality="system2_escalate",
+                action="escalate",
+                hybrid_anchor=tc.HybridNodeAnchor(
+                    node_tier="system2_escalate",
+                    prompt_template="Resolve ambiguity",
+                    expected_schema={"plan": "str"},
+                ),
+            )
+        ],
+    )
+    rcpt_s2_ok, _, _ = tc.ProceduralCerebellumEngine(
+        system2_escalator=lambda _s, _i, _o: {
+            "ok": True,
+            "outputs": {"plan": "rollback_safely"},
+            "tokens_used": 1200,
+            "estimated_cost_usd": 0.006,
+        }
+    ).replay(pb_s2, {}, step_executor=_noop_exec)
+    assert rcpt_s2_ok.verified is True
+    assert rcpt_s2_ok.execution_tier == "hybrid_system2_escalate"
+    assert rcpt_s2_ok.tokens_used == 1200
+    assert rcpt_s2_ok.estimated_cost_usd == pytest.approx(0.006)
+    assert rcpt_s2_ok.outputs == {"plan": "rollback_safely"}
+
+    # Explicit modality="system2_escalate" fails closed when system2_escalator is missing
+    rcpt_s2_miss, _, _ = tc.ProceduralCerebellumEngine().replay(pb_s2, {}, step_executor=_noop_exec)
+    assert rcpt_s2_miss.verified is False
+    assert rcpt_s2_miss.execution_tier == "failed"
+    assert "missing system2_escalator" in rcpt_s2_miss.error_message
+
+    # Hard Privacy Rail: sensitive_redacted=True blocks system1_jev fail-closed with 0 judge calls
+    pb_priv = _make_sealed_playbook(
+        "pb-hybrid-priv",
+        [
+            tc.TrajectoryStep(
+                step_index=0,
+                modality="system1_judge",
+                action="judge",
+                hybrid_anchor=tc.HybridNodeAnchor(
+                    node_tier="system1_jev",
+                    prompt_template="<REDACTED>",
+                    expected_schema={"ok": "bool"},
+                ),
+                sensitive_redacted=True,
+            )
+        ],
+    )
+    judge_calls = 0
+
+    def _must_not_judge(_s: tc.TrajectoryStep, _i: dict[str, Any], _o: dict[str, Any]) -> dict[str, Any]:
+        nonlocal judge_calls
+        judge_calls += 1
+        return {"ok": True, "outputs": {"ok": True}, "confidence": 1.0}
+
+    rcpt_priv, _, _ = tc.ProceduralCerebellumEngine(
+        system1_judge=_must_not_judge
+    ).replay(pb_priv, {}, step_executor=_noop_exec)
+    assert rcpt_priv.verified is False
+    assert rcpt_priv.execution_tier == "failed"
+    assert "blocked_sensitive_redacted" in rcpt_priv.error_message
+    assert judge_calls == 0
+
+
+def test_area8_recorder_hybrid_wal_compile_replay_and_healer_passthrough(tmp_path: Path) -> None:
+    wal_path = tmp_path / "hybrid.wal.jsonl"
+    for idx, doc_id in enumerate(("doc-1", "doc-2")):
+        with ss_recorder.TrajectoryRecorder(
+            "hybrid_triage_wf",
+            wal_path=wal_path,
+            inputs={"doc_id": doc_id},
+            trajectory_id=f"hyb-t{idx}",
+        ) as rec:
+            rec.record_hybrid_node_action(
+                "system1_jev",
+                prompt_template=f"Classify {doc_id}",
+                expected_schema={"verdict": "str"},
+                confidence_threshold=0.80,
+                model_id=tc.HOSTED_JEV_VISION_MODEL,
+                fallback_to_system2=True,
+                outputs={"verdict": "pass"},
+                postconditions=[
+                    _primitives.SkillCondition(
+                        name="has_verdict",
+                        field_path="outputs.verdict",
+                        operator="equals",
+                        expected="pass",
+                    )
+                ],
+                latency_ms=145.0,
+                tokens_used=600,
+            )
+            rec.record_assertion("hybrid_ok", True)
+
+    loaded = ss_recorder.load_wal(wal_path)
+    assert len(loaded) == 2
+    action_trajs = [t.to_action_trajectory() for t in loaded]
+    assert action_trajs[0].steps[0].modality == "system1_judge"
+    assert action_trajs[0].steps[0].hybrid_anchor is not None
+    assert action_trajs[0].steps[0].hybrid_anchor.node_tier == "system1_jev"
+    assert action_trajs[0].steps[0].hybrid_anchor.model_id == tc.HOSTED_JEV_VISION_MODEL
+
+    clusters = tc.cluster_trajectories(action_trajs, min_support=2)
+    assert len(clusters) == 1
+    pb, dry_rcpt = tc.ProceduralCerebellumCompiler(min_support=2).compile_cluster(
+        clusters[0],
+        playbook_id="pb-hybrid-compiled",
+        postconditions=[
+            _primitives.SkillCondition(
+                name="has_verdict",
+                field_path="outputs.verdict",
+                operator="equals",
+                expected="pass",
+            )
+        ],
+    )
+    assert dry_rcpt.verified is True
+    assert pb.verify_seal() == (True, "ok")
+
+    # SelfHealingEngine.heal_playbook_drift forwards playbook_registry / system1_judge / system2_escalator
+    child = _make_sealed_playbook(
+        "pb-fwd-child",
+        [
+            tc.TrajectoryStep(
+                step_index=0,
+                modality="cli",
+                action="exec",
+                cli_anchor=tc.CliAnchor(argv=["fwd_tool"], expected_exit_code=0),
+            )
+        ],
+    )
+    combo = _make_sealed_playbook(
+        "pb-fwd-combo",
+        [
+            tc.TrajectoryStep(
+                step_index=0,
+                modality="smartscript",
+                action="invoke",
+                sub_playbook_anchor=tc.SubPlaybookAnchor(
+                    target_playbook_id="pb-fwd-child",
+                    target_sha256=child.playbook_sha256,
+                ),
+            ),
+            copy.deepcopy(pb.steps[0]),
+        ],
+        input_schema=copy.deepcopy(pb.input_schema),
+        postconditions=copy.deepcopy(pb.postconditions),
+    )
+
+    fwd_s1_calls = 0
+    fwd_s2_calls = 0
+
+    def _fwd_s1(_s: tc.TrajectoryStep, _i: dict[str, Any], _o: dict[str, Any]) -> dict[str, Any]:
+        nonlocal fwd_s1_calls
+        fwd_s1_calls += 1
+        return {"ok": True, "outputs": {"verdict": "uncertain"}, "confidence": 0.30, "input_tokens": 200, "output_tokens": 50}
+
+    def _fwd_s2(_s: tc.TrajectoryStep, _i: dict[str, Any], _o: dict[str, Any]) -> dict[str, Any]:
+        nonlocal fwd_s2_calls
+        fwd_s2_calls += 1
+        return {"ok": True, "outputs": {"verdict": "pass"}, "tokens_used": 400, "estimated_cost_usd": 0.002}
+
+    healer = ss_healer.SelfHealingEngine()
+    fwd_rcpt, _, _ = healer.heal_playbook_drift(
+        combo,
+        {"doc_id": "doc-3"},
+        step_executor=lambda _s, _i, _o: {"ok": True, "exit_code": 0, "outputs": {"child_ok": True}},
+        playbook_registry={"pb-fwd-child": child},
+        system1_judge=_fwd_s1,
+        system2_escalator=_fwd_s2,
+    )
+    assert fwd_rcpt.verified is True
+    assert fwd_rcpt.execution_tier == "hybrid_system2_escalate"
+    assert fwd_s1_calls == 1
+    assert fwd_s2_calls == 1
+    assert fwd_rcpt.tokens_used == 650
+    assert fwd_rcpt.estimated_cost_usd == pytest.approx(_expected_jev_cost_usd(200, 50) + 0.002)
+
+    # Also verify compiled hybrid playbook replays directly with high-confidence System-1
+    direct_rcpt, _, _ = tc.ProceduralCerebellumEngine(
+        system1_judge=lambda _s, _i, _o: {
+            "ok": True,
+            "outputs": {"verdict": "pass"},
+            "confidence": 0.94,
+            "input_tokens": 500,
+            "output_tokens": 100,
+        }
+    ).replay(pb, {"doc_id": "doc-4"}, step_executor=lambda _s, _i, _o: {"ok": True, "outputs": {}})
+    assert direct_rcpt.verified is True
+    assert direct_rcpt.execution_tier == "hybrid_system1_jev"
+    assert direct_rcpt.tokens_used == 600
+    assert direct_rcpt.estimated_cost_usd == pytest.approx(_expected_jev_cost_usd(500, 100))

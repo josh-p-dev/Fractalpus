@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.7.0] - 2026-12-25
+
+Minor release **Fractalpus v3.7.0** (Box A+Z Frontier Singularity: `research_swarm` Main-Content Extractor & Bi-Temporal Prior-Art Pyramid, Ghost Hands 3-Tier Visual Grounding Cascade & Live Procedural Cerebellum Compilation, Non-Ceiling Self-Evolving Pareto Archive Loop, Wave 11 Monolith Surgery `-12,197` Net LOC, Crucible & Arena Cures, and Living-Docs Parity Gate).
+
+### Added, Changed & Fixed
+- **Box A-1+Z-2 `research_swarm` Main-Content Extractor & Stigmergic Bi-Temporal Prior-Art Pyramid (`#2065` / `#2055`):** Shipped the stdlib Main-Content Extractor and Stigmergic Bi-Temporal Prior-Art Pyramid with hosted `jev-1.16.0` claim supersession.
+- **Wave 11 Monolith Surgery (`-12,197` Net LOC) & 4 RSI Cures (`#2072` / `#2058`, `#2025`):** Split `org_bus_supervisor` and `org_vitals` into 19 acyclic cells (`-12,197` net LOC) alongside 4 RSI cures (`#2025` Jev SSOT drift, `rebind.py` manifest/UUID filter, `reap_orphans.py --prune-retired-cards`, and `architect scan .`).
+- **Clean-Machine `v3.6.0` Downstream Crucibles, Paired 3-Axis Arena & Public-Surface Audit (`#2073` / `#2054`):** Published the clean-machine `v3.6.0` downstream crucibles, paired `v3.5.0` vs `v3.6.0` 3-axis arena results, and public-surface audit report.
+- **Box A-2+A-3 Ghost Hands 3-Tier Visual Grounding Cascade & Live Procedural Cerebellum Compilation (`#2128` / `#2057`):** Shipped the 3-tier universal visual grounding cascade (`1.00` vs `0.40` synthetic ScreenSpot hit rate) and live Procedural Cerebellum compilation (`39.52x` replay speedup).
+- **Crucible Polish — `<1s` `doctor`, `exorcise --live-jev` Receipts & `architect scan` Parity (`#2134` / `#2069`, `#2070`, `#2071`):** Accelerated `doctor --fix --dry-run` to `<1s` (`717ms`) with warn-only exit `0`, persisted JSON receipts (`call_id`s) + line-level `.cursorrules` chunking in `exorcise --live-jev`, and aligned `architect scan` method-group parity with `plan`.
+- **SingularityArena Frontier Axis 3, Installed-Wheel Axis 1 & Fresh-Clone Organ Audit Cures (`#2135` / `#2066`, `#2067`, `#2068`):** Unblocked `singularity_arena --frontier` Axis 3 SSOT (`PROMOTE`), fixed installed-wheel Axis 1 CLI lookup, and cured uninitialized-clone `organ_activation_audit --strict` (`9/9`) and `capabilities --verify-live` (`24/24`).
+- **Box Z-1 Non-Ceiling Self-Evolving Pareto Archive Loop (`#2136` / `#2056`):** Shipped the GEPA + Darwin Gödel Machine + AlphaEvolve Pareto archive loop with live hosted `jev-1.16.0` reflection, `AUTO_REVERT`, and immutable rail firewall.
+- **Living-Docs Freshness Overhaul & Fail-Closed Parity Gate (`#2161` / `#2074`, `#2062`, `#2063`, `#2064`):** Overhauled `README.md`, `llms.txt`, and 31 top-level docs with a fail-closed automated Living-Docs Parity Gate (`cli=62`, `skills=18`, `roles=9`).
+
 ## [3.6.0] - 2026-12-25
 
 Minor release **Fractalpus v3.6.0** (Self-Dogfooded Cellular Monolith Surgery `-12,089+` Net LOC across 3 God-Files, Procedural Cerebellum Auto-Compiler & Layer-4 Sleep Autophagy, and 100% Cure of `v3.5.0` Crucible, Arena & Public-Surface Audit Defects).

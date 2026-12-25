@@ -395,3 +395,52 @@ def test_doctor_fix_dry_run_exits_zero_without_mutation(tmp_path: Path, capsys: 
     payload = json.loads(captured.out)
     assert payload["dry_run"] is True
     assert lock_path.read_text(encoding="utf-8") == original_lock
+
+
+def test_budget_ledger_privacy_fresh_uninitialized_clone_vs_initialized_repo(tmp_path: Path) -> None:
+    healthy = _healthy_config()
+
+    # 1. Fresh uninitialized external git clone (no .ops/, no AGENTS.md, no .gitignore privacy lines)
+    fresh = tmp_path / "fresh_clone"
+    (fresh / ".git").mkdir(parents=True)
+    (fresh / ".gitignore").write_text("*.pyc\n", encoding="utf-8")
+    fresh_report = run_organ_activation_audit(
+        repo_root=fresh,
+        include_downstream_init=False,
+        organ_ids=["budget_ledger_privacy"],
+        shipped_config_override=copy.deepcopy(healthy),
+        config_override=copy.deepcopy(healthy),
+    )
+    fresh_organ = _organ_by_id(fresh_report, "budget_ledger_privacy")
+    assert fresh_organ["levels"]["l1_config_default_on"]["status"] == "pass"
+    assert fresh_organ["levels"]["l1_config_default_on"]["evidence"].get("uninitialized_repo") is True
+    assert fresh_organ["verdict"] in {"ACTIVE_DEFAULT", "ACTIVE_LIVE"}
+    assert fresh_report["ok"] is True
+
+    # 2. Fresh uninitialized clone with disabled safety_rails still fails closed BYPASSED
+    bad_rails = copy.deepcopy(healthy)
+    bad_rails["safety_rails"]["block_force_push"] = False
+    bad_report = run_organ_activation_audit(
+        repo_root=fresh,
+        include_downstream_init=False,
+        organ_ids=["budget_ledger_privacy"],
+        shipped_config_override=copy.deepcopy(healthy),
+        config_override=bad_rails,
+    )
+    assert _organ_by_id(bad_report, "budget_ledger_privacy")["verdict"] == "BYPASSED"
+    assert bad_report["ok"] is False
+
+    # 3. Initialized repo (.ops/ present) missing .gitignore privacy patterns STILL fails closed HALF_WIRED
+    initialized = tmp_path / "initialized_repo"
+    (initialized / ".git").mkdir(parents=True)
+    (initialized / ".ops").mkdir(parents=True)
+    (initialized / ".gitignore").write_text("*.pyc\n", encoding="utf-8")
+    init_report = run_organ_activation_audit(
+        repo_root=initialized,
+        include_downstream_init=False,
+        organ_ids=["budget_ledger_privacy"],
+        shipped_config_override=copy.deepcopy(healthy),
+        config_override=copy.deepcopy(healthy),
+    )
+    assert _organ_by_id(init_report, "budget_ledger_privacy")["verdict"] == "HALF_WIRED"
+    assert init_report["ok"] is False

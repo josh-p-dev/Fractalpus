@@ -265,6 +265,33 @@
           "reason": "llms.txt Live capabilities heading must match the current release version."
         }
       ]
+    },
+    {
+      "path": "README.md",
+      "required": true,
+      "version_replacements": [
+        {
+          "id": "latest_live_on_main_heading",
+          "pattern": "(?m)^### `v\\d+\\.\\d+\\.\\d+` — Latest, Live on `main`$",
+          "replacement": "### `v{version}` — Latest, Live on `main`",
+          "required": false
+        }
+      ],
+      "autogen_blocks": [
+        {
+          "id": "readme_live_metrics",
+          "start_marker": "<!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:START -->",
+          "end_marker": "<!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:END -->",
+          "generator": "readme_live_metrics"
+        }
+      ],
+      "forbidden_stale_live_headings": [
+        {
+          "id": "stale_latest_live_on_main_heading",
+          "pattern": "(?m)^###\\s+`?v(?!{version}\\b)\\d+\\.\\d+\\.\\d+`?\\s+—\\s+Latest,\\s+Live\\s+on\\s+`?main`?",
+          "reason": "README latest live release heading must match the current release version."
+        }
+      ]
     }
   ]
 }

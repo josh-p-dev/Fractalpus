@@ -67,12 +67,54 @@ class BusCommandSpec:
 _REGISTRY: dict[str, BusCommandSpec] = {}
 _DISCOVERED_DEFAULT: bool = False
 _CAPTURE_STACK: list[list[BusCommandSpec]] = []
+_ORG_BUS_MODULE: Any = None
+
+
+def set_org_bus_module(mod: Any) -> None:
+    """Register the active ``org_bus`` module for bus subcommand cells."""
+    global _ORG_BUS_MODULE
+    _ORG_BUS_MODULE = mod
+
+
+def _load_org_bus_by_path() -> Any:
+    """Load ``scripts/org_bus.py`` by file path when ``scripts`` is unimportable."""
+    global _ORG_BUS_MODULE
+    pkg_root = pathlib.Path(__file__).resolve().parent.parent
+    candidates = (
+        pkg_root.parent / "scripts" / "org_bus.py",
+        pkg_root / "_plugin_root" / "scripts" / "org_bus.py",
+        pkg_root / "scripts" / "org_bus.py",
+    )
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        module_name = "_fractalpus_org_bus_loaded"
+        existing = sys.modules.get(module_name)
+        if existing is not None:
+            _ORG_BUS_MODULE = existing
+            return existing
+        spec = importlib.util.spec_from_file_location(module_name, str(candidate))
+        if spec is None or spec.loader is None:
+            continue
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        try:
+            spec.loader.exec_module(module)
+        except Exception:
+            sys.modules.pop(module_name, None)
+            raise
+        _ORG_BUS_MODULE = module
+        return module
+    raise ModuleNotFoundError("Could not locate org_bus.py via package or path fallback")
 
 
 def resolve_org_bus(org_bus_mod: Any = None) -> Any:
     """Resolve the active org_bus module without triggering duplicate imports."""
     if org_bus_mod is not None:
         return org_bus_mod
+
+    if _ORG_BUS_MODULE is not None:
+        return _ORG_BUS_MODULE
 
     for key in ("scripts.org_bus", "org_bus"):
         mod = sys.modules.get(key)
@@ -89,7 +131,10 @@ def resolve_org_bus(org_bus_mod: Any = None) -> Any:
         ):
             return main_mod
 
-    return importlib.import_module("scripts.org_bus")
+    try:
+        return importlib.import_module("scripts.org_bus")
+    except ModuleNotFoundError:
+        return _load_org_bus_by_path()
 
 
 def register_bus_command(
@@ -311,4 +356,5 @@ __all__ = [
     "register_all_bus_commands",
     "register_bus_command",
     "resolve_org_bus",
+    "set_org_bus_module",
 ]

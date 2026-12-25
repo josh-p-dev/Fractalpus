@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 import types
 from pathlib import Path
@@ -404,3 +405,25 @@ def test_pre_pr_zero_red_x_advisory_is_non_blocking(tmp_path: Path) -> None:
     assert "[PRE-PR ZERO-RED-X]" in text
     assert "check_public_hygiene.py" in text
     assert "borax_stub_audit.py --strict" in text
+
+
+@pytest.mark.parametrize("subargs", [["doctor", "--json"], ["status"]])
+def test_direct_script_fractalpus_cli_runs_without_scripts_package(subargs: list[str]) -> None:
+    proc = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "fractalpus_cli.py"), *subargs],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert "ModuleNotFoundError" not in proc.stderr, f"Import failure ({subargs}): stderr={proc.stderr}"
+    if subargs == ["doctor", "--json"]:
+        payload = json.loads(proc.stdout)
+        assert isinstance(payload, dict) and isinstance(payload.get("checks"), list)
+        non_parity_fails = [
+            c for c in payload["checks"]
+            if c.get("status") == "FAIL" and c.get("name") != "wheel_plugin_parity"
+        ]
+        assert not non_parity_fails, f"Unexpected doctor failures: {non_parity_fails}"
+    else:
+        assert proc.returncode == 0, f"Direct script failed ({subargs}): stderr={proc.stderr}\nstdout={proc.stdout}"

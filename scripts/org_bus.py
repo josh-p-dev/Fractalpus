@@ -37,9 +37,6 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator, Mapping
 
 _THIS_DIR = pathlib.Path(__file__).resolve().parent
-_REPO_ROOT_STR = str(_THIS_DIR.parent)
-if _REPO_ROOT_STR not in sys.path:
-    sys.path.insert(0, _REPO_ROOT_STR)
 
 
 try:
@@ -9152,8 +9149,30 @@ def main() -> int:
     ap.add_argument("--self-test", action="store_true")
     sub = ap.add_subparsers(dest="cmd")
 
-    from fractalpus.bus import register_all_bus_commands
+    bus_init = _THIS_DIR.parent / "fractalpus" / "bus" / "__init__.py"
+    if bus_init.is_file():
+        bus_mod = sys.modules.get("fractalpus.bus")
+        if bus_mod is None or pathlib.Path(getattr(bus_mod, "__file__", "")).resolve() != bus_init.resolve():
+            bus_spec = importlib.util.spec_from_file_location(
+                "fractalpus.bus",
+                str(bus_init),
+                submodule_search_locations=[str(bus_init.parent)],
+            )
+            if bus_spec is None or bus_spec.loader is None:
+                raise ImportError(f"Could not create module spec for {bus_init}")
+            bus_mod = importlib.util.module_from_spec(bus_spec)
+            sys.modules["fractalpus.bus"] = bus_mod
+            try:
+                bus_spec.loader.exec_module(bus_mod)
+            except BaseException:
+                sys.modules.pop("fractalpus.bus", None)
+                raise
+        register_all_bus_commands = bus_mod.register_all_bus_commands
+        set_org_bus_module = bus_mod.set_org_bus_module
+    else:
+        from fractalpus.bus import register_all_bus_commands, set_org_bus_module
 
+    set_org_bus_module(sys.modules[__name__])
     register_all_bus_commands(sub, org_bus_mod=sys.modules[__name__])
 
     p_send = sub.add_parser("send", allow_abbrev=False, help="Send a direct message to an active conversation")

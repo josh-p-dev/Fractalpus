@@ -10149,6 +10149,12 @@ def _register_hands_subparser(subparsers: argparse._SubParsersAction[Any]) -> No
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        from fractalpus.commands._shared import set_cli_module
+
+        set_cli_module(sys.modules[__name__])
+    except ImportError:
+        pass
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "init-org":
         raw_argv[0] = "init"

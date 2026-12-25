@@ -1,11 +1,11 @@
-# Fractalpus Capabilities & Roadmap (v3.3.0)
+# Fractalpus Capabilities & Roadmap (v3.4.0)
 
-> **Single Source of Truth** for what is **Live Today in v3.3.0** versus what is **Planned on the Roadmap**. Deterministically synced via `python -B scripts/sync_living_docs.py --write` (zero network calls in CI).
+> **Single Source of Truth** for what is **Live Today in v3.4.0** versus what is **Planned on the Roadmap**. Deterministically synced via `python -B scripts/sync_living_docs.py --write` (zero network calls in CI).
 
 ---
 
 <!-- FRACTALPUS:AUTOGEN:START -->
-## Live Today (v3.3.0)
+## Live Today (v3.4.0)
 
 | Capability | What It Does & Why It's Powerful | Just Tell Your Agent... | Exact Command |
 | :--- | :--- | :--- | :--- |
@@ -25,7 +25,7 @@
 
 ## Planned Roadmap
 
-Items below are tracked in [ROADMAP.md](./ROADMAP.md) and open GitHub milestones — they are **not** yet shipped as default-on `v3.3.0` capabilities:
+Items below are tracked in [ROADMAP.md](./ROADMAP.md) and open GitHub milestones — they are **not** yet shipped as default-on `v3.4.0` capabilities:
 
 - **`v3.4.0` — Project Ghost Hands (MAX CUL v4)**: 3-tier Windows HDESK + Watchable Virtual Desktops + Dual-Mode Real Chrome/Edge Swarm Bridge + **Hard Privacy Rail** (private local captures only; public repo contains approved synthetic artwork/SVGs only).
 - **`v3.5.0` — Procedural Cerebellum**: Trajectory compilation to `<50ms` `$0` local SmartScripts paired with a hosted-Jev Vision (`https://api.typesafe.ai`, `jev-1.16.0`) drift self-healer.

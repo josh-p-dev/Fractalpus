@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.4.0] - 2026-12-25
+
+Minor release **Fractalpus v3.4.0** (Project Ghost Hands / MAX CUL v4, Hosted `jev-1.16.0` Auto-Transmission Default-ON, Runtime Organ-Activation Audit, Brownfield `/exorcise`, Emergent Cracked Squads & Portals, and Anti-TDD-Slop 1-Shard CI; `36` commits since `v3.3.0` @ `440ee400d3468a9f4cdf0a04bb63b55280ef6e6a` -> `032616e6a6a4ae4153bcd417ab7332697793e746`: `444 files changed, +139,110 / -50,745` lines).
+
+### Added, Changed & Fixed
+- **Project Ghost Hands (MAX CUL v4) (`#1746`, `#1747`, `#1760`, `#1861`, `#1838`, `#1894`, `#1895`, `#1897`, `#1889`):** Shipped the 3-tier Win32 Desktop Matrix (`cul_cli.exe`/`culd.exe` prebuilt Windows release binaries with zero-Rust installer), Dual-Mode Real Chrome/Edge Swarm Bridge (CDP actuation, Chrome 159 privacy hardening, 429 pacing, OS RAM-adaptive concurrency), Autonomic Tier A/B policy, and `fractalpus hands` universal CLI (`<15ms` readiness).
+- **Hosted `jev-1.16.0` Automatic Transmission Default-ON Downstream (`#1877`/`#1900`, `#1858`/`#1890`):** Enabled live hosted `jev-1.16.0` (`https://api.typesafe.ai`) gearing (`eco|cruise|high|overdrive`) default-ON downstream with zero invented hard caps (`rev 28`), Helium routing (`rev 29`), fail-closed `BudgetLedger.reserve()`, outbound capture/PII scrubber, `#000000` masking, JPEG q80, downstream `.gitignore`, and TypeSafe Std 2027 pricing transparency.
+- **Runtime Organ-Wiring & Live-Activation Audit (`--strict`) + Rev-32 Halved Sub-L0 Shift Budgets (`#1888`/`#1893`, `#1877`/`#1900`):** Added fail-closed `python -B -m fractalpus.organ_activation_audit --strict` proving every organ fires live default-ON, paired with Rev-32 halved sub-L0 shift budgets.
+- **`fractalpus exorcise` (`/exorcise`) Brownfield Healing & Anti-Sandbagging / Anti-Meta-Substitution (`#1823`/`#1866`, `#1903`/`#1913`, `#1808`/`#1899`):** Shipped AI-native brownfield repo exorcism (`fractalpus exorcise` / `/exorcise`), resolved live dogfood bugs, and wired semantic council checks + `fractalpus/anti_sandbag_auditor.py` against sandbagging, meta-substitution, invented hard caps, and TDD theater.
+- **Emergent Cracked Squads & Portal Composer (`#1873`, `#1896`, `#1902`, `#1907`/`#1914`):** Shipped evolving specialization & collective IQ engine, live organ recombination portals, dormancy detector, `<15ms` `[PORTAL-REFLEX]` hook wiring, sub-wave `disk_guard` reclaim, and resolved schema/lifecycle/bandit dogfood bugs.
+- **Anti-TDD-Slop Root-Cause Overhaul & Fast 1-Shard PR CI (`#1901`/`#1915`/`#1916`, `#1875`/`#1898`, `#1910`):** Wired AST `TDD_SLOP_GUARD`, nuked the 4-shard `full_matrix` PR swamp down to a fast 1-shard CI gate, purged `136` dead wave-snapshot slop test files (`-44,190` LOC), and de-brittled `79` test files.
+- **Living Docs Auto-Sync, Immune Guards & Release Readiness (`#1801`/`#1887`, `#1750`/`#1828`, `#1772`/`#1878`, `#1766`/`#1841`, `#1769`/`#1836`, `#1854`, `#1860`, `#1840`, `#1853`, `#1862`, `#1829`, `#1830`, `#1837`):** Shipped deterministic `scripts/sync_living_docs.py` parity gate, systemic immune guards (auto-disk-guard, truth/privacy CI gate, installed-wheel smoke gate), autonomic pre-PR CI parity & Meta-RSI cure synthesizer, recursive SmartScripts trajectory compiler, multi-domain Ghost Hands holdout arena, cross-desktop stigmergic choreography, and v3.2.0 crucible P0/P1/P2 cures.
+
 ## [3.3.0] - 2026-12-25
 
 Minor release **Fractalpus v3.3.0** (Wave 6 — Sleep Consolidation, Always-On Static Gates, Auto-CUL Visual PR Gate, RepoGraph Co-Change Wave Planner, Crucible Bug Eradication & Thread-Safe Sibling Loading; 7 merged PRs since `v3.2.0` @ `0080b119dfa3d968135156b41ce67c4180f11cd3` -> `49883581aef3782cace0b754caf20cbfa1ecc7c7`: `65 files changed, +29,611 / -962` lines).

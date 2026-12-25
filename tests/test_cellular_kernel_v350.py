@@ -219,6 +219,41 @@ def test_bus_resolve_org_bus_preserves_monkeypatch(monkeypatch: pytest.MonkeyPat
         bus_pkg.set_org_bus_module(prev)
 
 
+def test_org_bus_module_alias_unified_and_both_override_keys_win(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ordering-invariant regression test for scripts.org_bus / org_bus unification."""
+    import importlib
+
+    scripts_dir = str(REPO_ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        monkeypatch.syspath_prepend(scripts_dir)
+
+    scripts_org_bus = importlib.import_module("scripts.org_bus")
+    bare_org_bus = importlib.import_module("org_bus")
+
+    # (a) Both import paths resolve to the exact same module object so setattr on org_bus
+    # is always visible to resolve_org_bus() and delegated fractalpus.bus.* cells.
+    assert bare_org_bus is scripts_org_bus
+    assert sys.modules["org_bus"] is sys.modules["scripts.org_bus"]
+    assert bus_pkg.resolve_org_bus() is scripts_org_bus
+
+    sentinel = object()
+    monkeypatch.setattr(bare_org_bus, "alias_unification_probe", sentinel, raising=False)
+    assert getattr(bus_pkg.resolve_org_bus(), "alias_unification_probe", None) is sentinel
+
+    # (b) Explicit fake at sys.modules["scripts.org_bus"] wins even after real import.
+    fake_qualified = types.ModuleType("scripts.org_bus")
+    monkeypatch.setitem(sys.modules, "scripts.org_bus", fake_qualified)
+    assert bus_pkg.resolve_org_bus() is fake_qualified
+    monkeypatch.setitem(sys.modules, "scripts.org_bus", scripts_org_bus)
+
+    # (c) Explicit fake at sys.modules["org_bus"] ALSO wins when scripts.org_bus is real.
+    fake_bare = types.ModuleType("org_bus")
+    monkeypatch.setitem(sys.modules, "org_bus", fake_bare)
+    assert bus_pkg.resolve_org_bus() is fake_bare
+
+
 # ---------------------------------------------------------------------------
 # 3. fractalpus.organ_probes
 # ---------------------------------------------------------------------------

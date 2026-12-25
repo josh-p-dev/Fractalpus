@@ -10,9 +10,9 @@
         --grid-line: rgba(56, 189, 248, 0.055);
         --card-fill: #0f172a;
         --card-stroke: #1e293b;
-        --text-primary: #f1f5f9;
+        --text-primary: #f8fafc;
         --text-secondary: #94a3b8;
-        --text-muted: #64748b;
+        --text-muted: #8496ae;
         --pill-bg: rgba(15, 23, 42, 0.92);
         --pill-stroke: #334155;
         --badge-bg: rgba(251, 191, 36, 0.12);
@@ -22,16 +22,18 @@
         --bar-track: rgba(30, 41, 59, 0.55);
         --ref-line: #94a3b8;
         --accent-cyan: #22d3ee;
-        --accent-violet: #a78bfa;
+        --accent-violet: #a855f7;
         --accent-emerald: #34d399;
         --accent-emerald-dim: rgba(52, 211, 153, 0.42);
         --accent-amber: #fbbf24;
         --accent-rose: #fb7185;
-        --penalty-fill: rgba(251, 113, 133, 0.78);
+        --penalty-fill: rgba(225, 29, 72, 0.86);
         --penalty-stroke: #fb7185;
         --emerald-pill-bg: rgba(52, 211, 153, 0.14);
         --emerald-pill-stroke: rgba(52, 211, 153, 0.55);
         --emerald-pill-text: #6ee7b7;
+        --c3-grad-start: #059669;
+        --c3-grad-end: #34d399;
         --bar-label-ink: #070b14;
       }
 
@@ -48,22 +50,24 @@
           --pill-bg: #ffffff;
           --pill-stroke: #cbd5e1;
           --badge-bg: rgba(217, 119, 6, 0.09);
-          --badge-stroke: rgba(225, 29, 72, 0.55);
+          --badge-stroke: rgba(190, 18, 60, 0.55);
           --badge-text: #92400e;
           --bar-b0: #64748b;
           --bar-track: rgba(203, 213, 225, 0.45);
           --ref-line: #475569;
-          --accent-cyan: #0891b2;
+          --accent-cyan: #0e7490;
           --accent-violet: #7c3aed;
-          --accent-emerald: #059669;
-          --accent-emerald-dim: rgba(5, 150, 105, 0.35);
-          --accent-amber: #d97706;
-          --accent-rose: #e11d48;
-          --penalty-fill: rgba(225, 29, 72, 0.72);
-          --penalty-stroke: #e11d48;
-          --emerald-pill-bg: rgba(5, 150, 105, 0.1);
-          --emerald-pill-stroke: rgba(5, 150, 105, 0.45);
+          --accent-emerald: #047857;
+          --accent-emerald-dim: rgba(4, 120, 87, 0.24);
+          --accent-amber: #b45309;
+          --accent-rose: #be123c;
+          --penalty-fill: rgba(190, 18, 60, 0.88);
+          --penalty-stroke: #be123c;
+          --emerald-pill-bg: rgba(4, 120, 87, 0.1);
+          --emerald-pill-stroke: rgba(4, 120, 87, 0.45);
           --emerald-pill-text: #065f46;
+          --c3-grad-start: #065f46;
+          --c3-grad-end: #047857;
           --bar-label-ink: #ffffff;
         }
       }
@@ -75,9 +79,9 @@
           --grid-line: rgba(56, 189, 248, 0.055);
           --card-fill: #0f172a;
           --card-stroke: #1e293b;
-          --text-primary: #f1f5f9;
+          --text-primary: #f8fafc;
           --text-secondary: #94a3b8;
-          --text-muted: #64748b;
+          --text-muted: #8496ae;
           --pill-bg: rgba(15, 23, 42, 0.92);
           --pill-stroke: #334155;
           --badge-bg: rgba(251, 191, 36, 0.12);
@@ -87,32 +91,37 @@
           --bar-track: rgba(30, 41, 59, 0.55);
           --ref-line: #94a3b8;
           --accent-cyan: #22d3ee;
-          --accent-violet: #a78bfa;
+          --accent-violet: #a855f7;
           --accent-emerald: #34d399;
           --accent-emerald-dim: rgba(52, 211, 153, 0.42);
           --accent-amber: #fbbf24;
           --accent-rose: #fb7185;
-          --penalty-fill: rgba(251, 113, 133, 0.78);
+          --penalty-fill: rgba(225, 29, 72, 0.86);
           --penalty-stroke: #fb7185;
           --emerald-pill-bg: rgba(52, 211, 153, 0.14);
           --emerald-pill-stroke: rgba(52, 211, 153, 0.55);
           --emerald-pill-text: #6ee7b7;
+          --c3-grad-start: #059669;
+          --c3-grad-end: #34d399;
           --bar-label-ink: #070b14;
         }
       }
 
       .font-sans {
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+        font-family: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
       }
       .font-mono {
-        font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+        font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
       }
 
       .bg-base { fill: var(--bg-base); }
       .card-bg { fill: var(--card-fill); stroke: var(--card-stroke); stroke-width: 1.4; }
+      .card-bg-emerald { fill: var(--card-fill); stroke: var(--accent-emerald); stroke-width: 1.4; }
       .text-primary { fill: var(--text-primary); }
       .text-secondary { fill: var(--text-secondary); }
       .text-muted { fill: var(--text-muted); }
+      .c3-stop-0 { stop-color: var(--c3-grad-start); }
+      .c3-stop-1 { stop-color: var(--c3-grad-end); }
       .pill-bg { fill: var(--pill-bg); stroke: var(--pill-stroke); stroke-width: 1.2; }
       .honesty-badge { fill: var(--badge-bg); stroke: var(--badge-stroke); stroke-width: 1.4; }
       .honesty-text { fill: var(--badge-text); }
@@ -174,17 +183,23 @@
     </radialGradient>
 
     <linearGradient id="fw-grad-c3" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#059669"/>
-      <stop offset="100%" stop-color="#34d399"/>
+      <stop offset="0%" stop-color="#059669" class="c3-stop-0"/>
+      <stop offset="100%" stop-color="#34d399" class="c3-stop-1"/>
     </linearGradient>
 
     <marker id="fw-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
       <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--accent-cyan)"/>
     </marker>
+    <marker id="fw-arrow-violet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--accent-violet)"/>
+    </marker>
+    <marker id="fw-arrow-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--accent-emerald)"/>
+    </marker>
   </defs>
 
   <!-- Background -->
-  <rect width="1280" height="650" class="bg-base"/>
+  <rect width="1280" height="650" fill="#070b14" opacity="1" fill-opacity="1" class="bg-base"/>
   <rect width="1280" height="650" fill="url(#fw-grid)"/>
   <rect width="1280" height="650" fill="url(#fw-glow-tl)"/>
   <rect width="1280" height="650" fill="url(#fw-glow-br)"/>
@@ -203,7 +218,7 @@
       <rect x="0" y="0" width="464" height="34" rx="17" class="honesty-badge"/>
       <circle cx="18" cy="17" r="4.5" fill="var(--accent-amber)" class="pulse-dot"/>
       <text x="240" y="21" text-anchor="middle" class="font-mono honesty-text" font-size="10.4" font-weight="600">
-        Deterministic Sim (live_llm_mode=false) · Live-LLM Eval Active
+        Deterministic Sim (live_llm_mode=false) · unit_verified
       </text>
     </g>
   </g>
@@ -213,18 +228,21 @@
     <!-- Connectors with animated dashes -->
     <line x1="218" y1="34" x2="246" y2="34" stroke="var(--accent-cyan)" stroke-width="2" class="dash-flow" marker-end="url(#fw-arrow)"/>
     <line x1="468" y1="34" x2="496" y2="34" stroke="var(--accent-cyan)" stroke-width="2" class="dash-flow" marker-end="url(#fw-arrow)"/>
-    <line x1="718" y1="34" x2="746" y2="34" stroke="var(--accent-violet)" stroke-width="2" class="dash-flow" marker-end="url(#fw-arrow)"/>
-    <line x1="968" y1="34" x2="996" y2="34" stroke="var(--accent-emerald)" stroke-width="2" class="dash-flow" marker-end="url(#fw-arrow)"/>
+    <line x1="718" y1="34" x2="746" y2="34" stroke="var(--accent-violet)" stroke-width="2" class="dash-flow" marker-end="url(#fw-arrow-violet)"/>
+    <line x1="968" y1="34" x2="996" y2="34" stroke="var(--accent-emerald)" stroke-width="2" class="dash-flow" marker-end="url(#fw-arrow-emerald)"/>
 
-    <!-- Motion orbs traveling across top strip -->
+    <!-- Motion orbs traveling across top strip (negative begin offsets avoid t=0 (0,0) corner dot) -->
     <circle r="3" fill="var(--accent-cyan)" class="motion-orb">
-      <animateMotion dur="2.2s" repeatCount="indefinite" path="M 218 34 L 246 34"/>
+      <animateMotion dur="2.2s" begin="0s" repeatCount="indefinite" path="M 218 34 L 246 34"/>
+    </circle>
+    <circle r="3" fill="var(--accent-cyan)" class="motion-orb">
+      <animateMotion dur="2.2s" begin="-0.55s" repeatCount="indefinite" path="M 468 34 L 496 34"/>
     </circle>
     <circle r="3" fill="var(--accent-violet)" class="motion-orb">
-      <animateMotion dur="2.2s" begin="0.7s" repeatCount="indefinite" path="M 718 34 L 746 34"/>
+      <animateMotion dur="2.2s" begin="-1.1s" repeatCount="indefinite" path="M 718 34 L 746 34"/>
     </circle>
     <circle r="3" fill="var(--accent-emerald)" class="motion-orb">
-      <animateMotion dur="2.2s" begin="1.3s" repeatCount="indefinite" path="M 968 34 L 996 34"/>
+      <animateMotion dur="2.2s" begin="-1.65s" repeatCount="indefinite" path="M 968 34 L 996 34"/>
     </circle>
 
     <!-- Node 1: B0 -->
@@ -252,7 +270,7 @@
     <text x="766" y="48" class="font-mono text-secondary" font-size="11">Codebook + Concepts</text>
 
     <!-- Node 5: C3 -->
-    <rect x="1000" y="0" width="216" height="68" rx="10" class="card-bg" stroke="var(--accent-emerald)"/>
+    <rect x="1000" y="0" width="216" height="68" rx="10" class="card-bg-emerald"/>
     <rect x="1000" y="0" width="216" height="3.5" rx="1.75" fill="var(--accent-emerald)"/>
     <text x="1016" y="28" class="font-sans text-primary" font-size="13" font-weight="700">Gen 3/4: C3 !FWP3+Bus</text>
     <text x="1016" y="48" class="font-mono" fill="var(--accent-emerald)" font-size="11" font-weight="600">Shared state · 0-tok events</text>
@@ -351,7 +369,7 @@
       <rect x="320" y="6" width="648" height="24" rx="5" fill="var(--bar-track)"/>
       <rect x="320" y="6" width="500.1" height="24" rx="5" fill="var(--accent-amber)"/>
       <rect x="820.1" y="6" width="98.5" height="24" rx="4" fill="url(#fw-penalty-hatch)" stroke="var(--penalty-stroke)" stroke-width="1"/>
-      <text x="812" y="22" text-anchor="end" class="font-mono" fill="#070b14" font-size="10.5" font-weight="700">2,624</text>
+      <text x="812" y="22" text-anchor="end" class="font-mono" fill="var(--bar-label-ink)" font-size="10.5" font-weight="700">2,624</text>
       <text x="869.4" y="22" text-anchor="middle" class="font-mono" fill="#ffffff" font-size="9.5" font-weight="700">+517</text>
       <text x="984" y="22" class="font-mono text-primary" font-size="10.6">2,624 <tspan fill="var(--text-muted)">(-5.7%)</tspan> / <tspan fill="var(--accent-rose)" font-weight="600">3,141 (+12.9%)</tspan></text>
     </g>
@@ -363,7 +381,7 @@
       <rect x="320" y="6" width="648" height="24" rx="5" fill="var(--bar-track)"/>
       <rect x="320" y="6" width="125.0" height="24" rx="5" fill="var(--accent-emerald-dim)" stroke="var(--accent-emerald)" stroke-width="1"/>
       <rect x="320" y="6" width="50.9" height="24" rx="5" fill="url(#fw-grad-c3)" class="bar-sheen"/>
-      <text x="345" y="22" text-anchor="middle" class="font-mono" fill="#070b14" font-size="10" font-weight="700">267</text>
+      <text x="345" y="22" text-anchor="middle" class="font-mono" fill="var(--bar-label-ink)" font-size="10" font-weight="700">267</text>
       <!-- Gate Pill inside empty plot space -->
       <rect x="458" y="7" width="268" height="22" rx="11" fill="var(--emerald-pill-bg)" stroke="var(--emerald-pill-stroke)" stroke-width="1.1"/>
       <text x="592" y="21.5" text-anchor="middle" class="font-mono" fill="var(--emerald-pill-text)" font-size="10.2" font-weight="600">
@@ -402,10 +420,12 @@
     <rect x="824" y="0" width="392" height="80" rx="10" class="card-bg"/>
     <rect x="824" y="0" width="5" height="80" rx="2.5" fill="var(--accent-rose)"/>
     <text x="844" y="29" class="font-mono text-primary" font-size="13.5" font-weight="700">SpookyAlert</text>
+    <rect x="1048" y="14" width="152" height="20" rx="10" fill="var(--pill-bg)" stroke="var(--accent-rose)" stroke-width="1"/>
+    <text x="1124" y="27.5" text-anchor="middle" class="font-mono" fill="var(--accent-rose)" font-size="9.8" font-weight="600">wire_lexicon_guard</text>
     <text x="844" y="51" class="font-sans text-secondary" font-size="12">
-      opaque drift / evasion &#8594; <tspan fill="var(--accent-rose)" font-weight="600">Cockpit SSE</tspan>
+      opaque drift / evasion &#8594; <tspan fill="var(--accent-rose)" font-weight="600">JSONL Audit Bus</tspan>
     </text>
-    <text x="844" y="68" class="font-mono text-muted" font-size="10">real-time integrity telemetry</text>
+    <text x="844" y="68" class="font-mono text-muted" font-size="9.4">real-time integrity telemetry &#183; PreToolUse (hooks.json)</text>
   </g>
 
   <!-- Formula Footer -->

@@ -18,7 +18,7 @@ Universal laws live in `pcp/base.md` and `rules/AGENTS.md`.
 ## 2. Strict 4-Tier Lock: `L2 -> Top-Level Mode A L3`
 `L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Native /swarm Atomic Workers & Subagents`
 - **ZERO direct product edits and ZERO native `/swarm` workers (`swarm{action:"add"}`) at L2 in strict mode.**
-- **ONLY L3** spawns native `/swarm` atomic workers & `invoke_subagent` leaf helpers (`l3_subagents_count >= 1`).
+- **Large Multi-Subsystem Waves (`> 10` files):** Keep strict `L2 -> Top-Level Mode A L3 -> native /swarm`. **ONLY L3** spawns native `/swarm` atomic workers & `invoke_subagent` leaf helpers (`l3_subagents_count >= 1`).
 - Launch Mode A L3s (uncapped by default when `max_parallel_l3_per_l2` is `null` / `0`; honors explicit positive integer caps; inherit issue via `--parent-issue <M>`):
   ```bash
   fractalpus bus launch-one --slot "<slot>" --title "[L3-X] <Title>" --level L3 \
@@ -28,7 +28,7 @@ Universal laws live in `pcp/base.md` and `rules/AGENTS.md`.
   fractalpus bus status --manifest "<l2_dir>/l3_registry.json" --tree
   fractalpus bus watch --manifest "<l2_dir>/l3_registry.json" --wake-mode all --interval 15 --max-wait 1800
   ```
-- **L4+ is forbidden** (blocked by `fractalpus bus`). Flat escape hatch: `fractalpus bus launch-sniper`.
+- **L4+ is forbidden** (blocked by `fractalpus bus`). **Focused PRs / Release Bumps / Bugfixes (`<= 10` files, `topology.sniper_max_files: 10`):** Use 1-hop `fractalpus bus launch-sniper`.
 
 ## 3. Verification & Closeout
 1. **Verifier Separation:** Dispatch read-only verifier L3 (`--role verifier`); builders never self-grade. Fast `< 10s` loop; full suite once before PR with `PYTHONPATH="" JEV_API_KEY=""` verifier parity. Cap `scripts/invoke_astra_portable.py --mode audit` at 1 pass (`peer_sniper_enabled: false` default — zero silent external Claude/Codex API calls; `/astra-sniper` strictly opt-in).

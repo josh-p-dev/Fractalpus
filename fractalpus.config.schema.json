@@ -342,6 +342,30 @@
           "type": "string",
           "enum": ["off", "nudge", "strict"],
           "default": "strict"
+        },
+        "sniper_max_files": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 10,
+          "description": "Maximum number of target files allowed in 1-hop sniper mode (default 10)."
+        }
+      }
+    },
+    "adaptive_topology": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Adaptive topology defaults (1-hop sniper file cap and direct L1 chief_of_staff ops).",
+      "properties": {
+        "sniper_max_files": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 10,
+          "description": "Maximum number of target files allowed in 1-hop sniper mode (default 10)."
+        },
+        "direct_l1_cos_ops": {
+          "type": "boolean",
+          "default": true,
+          "description": "Allow L1 chief_of_staff to execute verified read/git/gh/board/bus/audit ops commands directly without L1-EXEC GUARD."
         }
       }
     },

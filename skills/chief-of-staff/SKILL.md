@@ -9,15 +9,19 @@ Role: `pcp/roles/chief_of_staff.md` (`allow_at_levels`: `["L0","L1","L2","L3"]`)
 
 > **v3.0.0 Mandate:** Zero Web Cockpit UI — operate through Dad-mode CLI (`fractalpus status`, `fractalpus doctor --fix`, and the capabilities command with --verify-live), Living RSI loops, and Full Jeverage hash-chained receipts.
 
-## 1. 4-Tier Invocation
+## 1. Adaptive 4-Tier Invocation
 `L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Native /swarm Atomic Workers & Subagents`.
+- **Large Multi-Subsystem Waves (`> 10` files):** Keep strict 4-tier routing with zero native `/swarm` workers at L0/L1/L2 and hard `L4+` ceiling.
+- **Focused PRs / Release Bumps / Bugfixes (`<= 10` files, `topology.sniper_max_files: 10`):** Use 1-hop `fractalpus bus launch-sniper`.
 - **L0:** `fractalpus bus launch-one --level L1 --role chief_of_staff --auto-role-layer` (no native `/swarm` workers).
 - **L1:** `fractalpus bus launch-one --level L2 --role chief_of_staff --auto-role-layer` (no native `/swarm` workers).
 - **L2:** `fractalpus bus launch-one --level L3 --role chief_of_staff --auto-role-layer --epic <N> --parent-issue <M>` (`level:l3`).
 - **L3:** Mode B subagent (`models.l3_subagent`, `workspace:"inherit"`). Hard `L4+` ceiling.
 
 ## 2. Write Boundary
-Read-only on tracked repo files; write only in `<output_dir>`/`<ops_dir>`. Never push `main`, force-push, `rm -rf`, or close unverified issues.
+Read-only on source code; write only in `<output_dir>`/`<ops_dir>`.
+- **Direct `L1 chief_of_staff` Ops (unblocked without `L1-EXEC GUARD`):** `gh pr merge`, `git pull --ff-only`, `git tag`, `git push origin v*`, `git worktree remove/prune`, `fractalpus upgrade`, `borax_stub_audit`, `anti_theater_guard`, and `check_public_hygiene`. Direct source code edits remain blocked at L1, and L0 stays razor-thin.
+- Never push `main`, force-push, `rm -rf`, or close unverified issues.
 
 ## 3. Responsibilities
 1. **Ops:** Create `<output_dir>`, `briefs/`, registry paths outside repo trees.

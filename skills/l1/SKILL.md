@@ -13,9 +13,11 @@ Universal laws live in `pcp/base.md` and `rules/AGENTS.md`.
 ## 1. Activation & Strict 4-Tier Lock
 1. Read builtin `swarm_pane` skill; call `swarm{action:"title", title:"<L1-X Shift N>: <Goal>"}`.
 2. Run 1-2 read-only checks, then dispatch immediately.
-3. **Topology:** `L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Native /swarm Atomic Workers & Subagents`.
+3. **Adaptive Topology:** `L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Native /swarm Atomic Workers & Subagents`.
    - **ZERO native `/swarm` workers (`swarm{action:"add"}`) and ZERO direct product edits at L1.**
-   - L1 launches only `L2` (`--level L2`); **ONLY L3** spawns native `/swarm` workers & `invoke_subagent` helpers. **L4+ is forbidden.**
+   - **Large Multi-Subsystem Waves (`> 10` files):** L1 launches only `L2` (`--level L2`); **ONLY L3** spawns native `/swarm` workers & `invoke_subagent` helpers. **L4+ is forbidden.**
+   - **Focused PRs / Release Bumps / Bugfixes (`<= 10` files, `topology.sniper_max_files: 10`):** Use 1-hop `fractalpus bus launch-sniper`.
+   - **Direct `L1 chief_of_staff` Ops:** Unblocked for direct repo ops (merge/tag/release/upgrade/hook-sync/hygiene: `gh pr merge`, `git pull --ff-only`, `git tag`, `git push origin v*`, `git worktree remove/prune`, `fractalpus upgrade`, `borax_stub_audit`, `anti_theater_guard`, `check_public_hygiene`) without `L1-EXEC GUARD`; direct source code edits remain blocked at L1.
 
 ## 2. Primitives (DRY Roles)
 | Need | Command |
@@ -24,7 +26,7 @@ Universal laws live in `pcp/base.md` and `rules/AGENTS.md`.
 | Ops (`/ops-delegate`, `/chief-of-staff`) | `--level L2 --role chief_of_staff --auto-role-layer` |
 | RSI closeout | Fold wave friction via `/rsi-loop` (Living RSI: Immutable Rails, Graveyard v2, SmartScripts JIT v3.0, Empirical GEPA/AutoPR) |
 | Parallel streams | Top-level L2s (`--level L2 --auto-role-layer`, line 1 = `/swarm`) |
-| Flat `< 3` files | `fractalpus bus launch-sniper` |
+| Focused `<= 10` files (`topology.sniper_max_files: 10`) | `fractalpus bus launch-sniper` |
 | PR audit | 1-pass `scripts/invoke_astra_portable.py --mode audit` (opt-in; `peer_sniper_enabled: false` default — zero silent external Claude/Codex API calls; `/astra-sniper` strictly opt-in) |
 
 Health check (dad-mode CLI): `fractalpus status`, `fractalpus doctor --fix`, and the capabilities command with --verify-live.

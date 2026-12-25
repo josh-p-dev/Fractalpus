@@ -312,3 +312,7 @@ def test_max_sniper_files_is_three() -> None:
     assert org_bus.validate_sniper_scope(["a.py", "b.py", "c.py"]) == ["a.py", "b.py", "c.py"]
     with pytest.raises(ValueError):
         org_bus.validate_sniper_scope(["a.py", "b.py", "c.py", "d.py"])
+
+
+def test_default_sniper_max_files_is_ten() -> None:
+    assert org_bus.DEFAULT_SNIPER_MAX_FILES == 10

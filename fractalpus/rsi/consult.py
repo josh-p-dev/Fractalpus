@@ -840,13 +840,23 @@ def consult_context(
 ) -> dict[str, Any]:
     """Build a bounded, wave-cached pre-flight context block. Fail-open."""
     t0 = time.monotonic()
-    deadline = t0 + max(0.01, float(budget_ms) / 1000.0)
     globs_list = _as_list(owned_globs)
     tags_list = _as_list(tags)
     safe_wave_id = _derive_wave_id(slot, globs_list, wave_id)
     effective_cap = max(0, min(int(max_chars), MAX_TOTAL_CHARS))
+    budget_ms_f = float(budget_ms)
 
     empty_sections = {"scars": "", "smartscripts": "", "prior_art": ""}
+    if effective_cap <= 0 or budget_ms_f <= 0.0:
+        return {
+            "prompt_block": "",
+            "cache_hit": False,
+            "duration_ms": round((time.monotonic() - t0) * 1000.0, 3),
+            "chars": 0,
+            "sections": dict(empty_sections),
+            "wave_id": safe_wave_id,
+        }
+    deadline = t0 + max(0.01, budget_ms_f / 1000.0)
     try:
         repo_path = Path(repo_root)
         ops_path = Path(ops_dir) if ops_dir is not None else (repo_path / ".ops")

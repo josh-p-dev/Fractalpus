@@ -165,6 +165,76 @@ def _check_jev_api_key_configured() -> bool:
     """Return True iff ``JEV_API_KEY`` is set in the environment (boolean only)."""
     return bool(os.environ.get("JEV_API_KEY"))
 
+
+def _format_contention_radar_line(radar: dict[str, Any] | None) -> str | None:
+    """Format a contention radar report into a concise display line."""
+    if not isinstance(radar, dict):
+        return None
+    try:
+        from fractalpus.architect.contention_radar import format_scan_summary
+
+        formatted = format_scan_summary(radar)
+        if isinstance(formatted, str) and formatted.strip():
+            return formatted.strip()
+    except Exception:
+        pass
+
+    score = radar.get("swarm_parallelism_score")
+    band = radar.get("parallelism_band")
+    top_locks_raw = radar.get("top_locks")
+    lock_paths: list[str] = []
+    if isinstance(top_locks_raw, list):
+        for item in top_locks_raw:
+            if isinstance(item, dict) and item.get("path"):
+                lock_paths.append(str(item["path"]))
+            elif isinstance(item, str) and item.strip():
+                lock_paths.append(item.strip())
+
+    parts: list[str] = []
+    if score is not None:
+        parts.append(f"Swarm Parallelism Score: {score}")
+    if band:
+        parts.append(f"band={band}")
+    if lock_paths:
+        parts.append(f"top_locks={', '.join(lock_paths[:5])}")
+    return " | ".join(parts) if parts else None
+
+
+def _run_contention_radar(
+    repo_path: Path,
+    *,
+    top_n: int = 5,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Lazily run contention radar scan without disk writes or ``sys.path`` mutation."""
+    try:
+        from fractalpus.architect.contention_radar import (
+            format_scan_summary,
+            scan_contention,
+        )
+    except Exception:
+        return None, None
+
+    try:
+        report = scan_contention(repo_path, top_n=top_n)
+    except Exception:
+        return None, None
+
+    if not isinstance(report, dict):
+        return None, None
+
+    summary: str | None = None
+    try:
+        formatted = format_scan_summary(report)
+        if isinstance(formatted, str) and formatted.strip():
+            summary = formatted.strip()
+    except Exception:
+        summary = None
+
+    if not summary:
+        summary = _format_contention_radar_line(report)
+
+    return report, summary
+
 _UNLIMITED_TOKENS = frozenset({"", "unlimited", "none", "null", "inf", "infinite"})
 
 AGENT_RULE_CONTEXT_PATHS: tuple[str, ...] = (
@@ -972,6 +1042,7 @@ def quick_onboard_repo(
             effective_schema = target_schema
 
     jev_api_key_configured = _check_jev_api_key_configured()
+    contention_radar, _contention_summary = _run_contention_radar(repo_root, top_n=5)
     hints: list[str] = []
     if brownfield_info["hint"]:
         hints.append(brownfield_info["hint"])
@@ -988,6 +1059,7 @@ def quick_onboard_repo(
         "gitignore_updated": gitignore_updated,
         "gitignore_patterns_added": gitignore_patterns_added,
         "jev_api_key_configured": jev_api_key_configured,
+        "contention_radar": contention_radar,
         "doctor_ok": doctor_ok,
         "head_unborn": head_unborn,
         "bootstrapped_main": bootstrapped_main,
@@ -1074,6 +1146,7 @@ def main(argv: list[str] | None = None) -> int:
         default_max_l2_per_l1=args.default_max_l2_per_l1,
     )
     if args.summary:
+        radar = result.get("contention_radar")
         summary_payload = {
             "ok": result["ok"],
             "schema_version": result["schema_version"],
@@ -1084,6 +1157,10 @@ def main(argv: list[str] | None = None) -> int:
             "airgap": result["airgap"],
             "elapsed_ms": result["elapsed_ms"],
         }
+        swarm_score_suffix = ""
+        if isinstance(radar, dict) and radar.get("swarm_parallelism_score") is not None:
+            summary_payload["swarm_parallelism_score"] = radar["swarm_parallelism_score"]
+            swarm_score_suffix = f" swarm_score={radar['swarm_parallelism_score']}"
         if args.json:
             print(json.dumps(summary_payload, separators=(",", ":"), sort_keys=True))
         else:
@@ -1093,6 +1170,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"created={len(result['created_files'])} warnings={len(result['warnings'])} "
                 f"doctor_ok={result['doctor_ok']} dry_run={result['dry_run']} "
                 f"airgap={result['airgap']} elapsed_ms={result['elapsed_ms']}"
+                f"{swarm_score_suffix}"
             )
     elif args.json:
         print(json.dumps(result, indent=2))
@@ -1106,6 +1184,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         if result["jev_api_key_configured"]:
             print(f"  auto-transmission: {_JEV_ROI_EXPLAINER}")
+        radar_line = _format_contention_radar_line(result.get("contention_radar"))
+        if radar_line:
+            print(f"  contention-radar: {radar_line}")
         for warning in result["warnings"]:
             print(f"  warning: {warning}", file=sys.stderr)
         for hint in result.get("hints", []):

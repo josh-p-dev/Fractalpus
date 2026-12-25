@@ -1455,7 +1455,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     from fractalpus.smartscripts.runtime import SmartScriptRuntime
 
     parser = argparse.ArgumentParser(
-        prog="python -m fractalpus.smartscripts.healer",
+        prog="fractalpus smartscripts healer",
         description="Run a SmartScript with SelfHealingEngine enabled.",
     )
     parser.add_argument("skill_id", help="Skill ID to run and heal.")

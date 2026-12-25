@@ -1701,7 +1701,27 @@ def _handle_cycle(args: argparse.Namespace) -> int:
                 payload = {"ok": False, "error": "cycle_failed", "reason": str(exc)}
                 _emit_output(payload, as_json=args.json, text=str(exc), stream=sys.stderr if not args.json else sys.stdout)
                 return EXIT_FAILURE
-            payload = {"ok": True, "command": "cycle", "result": result}
+            lane_a_backend = ""
+            verdict = ""
+            if isinstance(result, Mapping):
+                report_data = result.get("report")
+                if isinstance(report_data, Mapping):
+                    lane_a_backend = str(report_data.get("lane_a_backend") or "")
+                    verdict = str(report_data.get("scientist_verdict") or "")
+                if not lane_a_backend:
+                    lane_a_backend = str(result.get("lane_a_backend") or "")
+                if not verdict:
+                    verdict = str(result.get("scientist_verdict") or "")
+            lane_a_unavailable = lane_a_backend == "AnchoredCoevolutionForgeUnavailable"
+            is_inconclusive = verdict.upper() == "INCONCLUSIVE"
+            ok = not (lane_a_unavailable and is_inconclusive)
+            payload: dict[str, Any] = {"ok": ok, "command": "cycle", "result": result}
+            if not ok:
+                payload["error"] = "lane_a_backend_unavailable"
+                payload["reason"] = (
+                    "Lane A verification backend (AnchoredCoevolutionForge) is unavailable "
+                    "and scientist_verdict is INCONCLUSIVE."
+                )
             if isinstance(result, Mapping):
                 text = (
                     f"cycle {result.get('status', 'ok')} | "
@@ -1711,9 +1731,16 @@ def _handle_cycle(args: argparse.Namespace) -> int:
                     f"dry_run={bool(result.get('dry_run', args.dry_run))}"
                 )
             else:
-                text = f"cycle ok | dry_run={bool(args.dry_run)}"
-            _emit_output(payload, as_json=args.json, text=text)
-            return EXIT_OK
+                text = f"cycle {'ok' if ok else 'failed'} | dry_run={bool(args.dry_run)}"
+            if not ok and not args.json:
+                text = f"{text} | error={payload['error']}"
+            _emit_output(
+                payload,
+                as_json=args.json,
+                text=text,
+                stream=(sys.stderr if (not ok and not args.json) else sys.stdout),
+            )
+            return EXIT_OK if ok else EXIT_FAILURE
 
     harvest_result: dict[str, Any] | None = None
     harvest_error: str | None = None
@@ -1735,7 +1762,7 @@ def _handle_cycle(args: argparse.Namespace) -> int:
 
 
 def _build_parser() -> _RsiArgumentParser:
-    parser = _RsiArgumentParser(prog="python -m fractalpus.rsi", description="Fractalpus RSI spine CLI")
+    parser = _RsiArgumentParser(prog="fractalpus rsi", description="Fractalpus RSI spine CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_status = sub.add_parser("status", help="Inspect RSI spine state and immutable rail manifest.")

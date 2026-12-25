@@ -979,6 +979,16 @@ class SelectionReceiptV1:
         return canonical_json_sha256(self.to_dict())
 
 
+def normalize_task_family(value: Any, *, default: str = "general") -> str:
+    """Normalize a task family label, rejecting empty strings and numeric issue IDs."""
+    fallback = str(default or "general").strip() or "general"
+    raw = str(value or "").strip()
+    cleaned = raw.lstrip("#").strip()
+    if not cleaned or cleaned.isdigit():
+        return fallback
+    return cleaned
+
+
 @dataclass(frozen=True)
 class RoleOutcomeEventV1:
     schema_version: str = "1.0"
@@ -989,7 +999,7 @@ class RoleOutcomeEventV1:
     role_id: str = ""
     overlay_ids: tuple[str, ...] = ()
     prompt_sha256: str = ""
-    task_family: str = ""
+    task_family: str = "general"
     verified_pass: bool = False
     first_pass_merge: bool = False
     ci_passed: bool = False
@@ -1001,6 +1011,9 @@ class RoleOutcomeEventV1:
     predicted_confidence: float = 0.5
     utilized_behavior_verified: bool = True
     recorded_utc: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "task_family", normalize_task_family(self.task_family))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1037,7 +1050,7 @@ class RoleOutcomeEventV1:
             role_id=str(data.get("role_id", "")),
             overlay_ids=_as_str_tuple(data.get("overlay_ids")),
             prompt_sha256=str(data.get("prompt_sha256", "")),
-            task_family=str(data.get("task_family", "")),
+            task_family=normalize_task_family(data.get("task_family", "")),
             verified_pass=bool(data.get("verified_pass", False)),
             first_pass_merge=bool(data.get("first_pass_merge", False)),
             ci_passed=bool(data.get("ci_passed", False)),
@@ -1112,7 +1125,7 @@ class RoleScorecardV1:
             schema_version=str(data.get("schema_version", "1.0")),
             role_id=str(data.get("role_id", "")),
             prompt_sha256=str(data.get("prompt_sha256", "")),
-            task_family=str(data.get("task_family", "")),
+            task_family=normalize_task_family(data.get("task_family", "")),
             n_attempts=_as_int(data.get("n_attempts"), 0),
             n_verified=_as_int(data.get("n_verified"), 0),
             first_pass_merge_rate=_as_float(data.get("first_pass_merge_rate"), 0.0),
@@ -1306,7 +1319,7 @@ class RankedSpecializationComboV1:
             overlay_ids=_as_str_tuple(data.get("overlay_ids")),
             model_tier=str(data.get("model_tier", "")),
             resolved_model=str(data.get("resolved_model", "")),
-            task_family=str(data.get("task_family", "")),
+            task_family=normalize_task_family(data.get("task_family", "")),
             score=_as_float(data.get("score"), 0.0),
             thompson_sample=_as_float(data.get("thompson_sample"), 0.0),
             ucb_score=_as_float(data.get("ucb_score"), 0.0),

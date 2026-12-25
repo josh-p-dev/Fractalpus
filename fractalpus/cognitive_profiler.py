@@ -678,6 +678,10 @@ class CognitiveTraceLedger:
         """Return all valid records from the ledger."""
         return self.read_records_with_diagnostics().records
 
+    def read_all(self) -> list[dict[str, Any]]:
+        """Return all cognitive trace and hook events from the ledger."""
+        return load_mixed_trace_events(self._path)
+
 
 @dataclass(frozen=True)
 class SpendDecision:
@@ -867,40 +871,124 @@ class SignatureSummary:
 
 
 def summarize_traces(
-    records: Sequence[CognitiveTraceRecord],
+    records: Sequence[CognitiveTraceRecord | Mapping[str, Any]],
 ) -> dict[str, SignatureSummary]:
-    """Group *records* by trace_signature_hash and compute SignatureSummary values."""
-    grouped: dict[str, list[CognitiveTraceRecord]] = defaultdict(list)
+    """Group *records* by signature and compute SignatureSummary values."""
+    verified_statuses = {"ok", "success", "passed", "allow"}
+    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for rec in records:
-        grouped[rec.trace_signature_hash].append(rec)
+        if isinstance(rec, CognitiveTraceRecord):
+            grouped[rec.trace_signature_hash].append(
+                {
+                    "verified": bool(
+                        rec.outcome_verified and rec.guard_result != "bailout"
+                    ),
+                    "guard_result": rec.guard_result,
+                    "read_set_keys": rec.read_set_keys,
+                    "residual_llm_slots": rec.binding_classification.residual_llm_slots,
+                    "tier": rec.tier,
+                    "tokens_in": rec.tokens_in,
+                    "tokens_out": rec.tokens_out,
+                    "wall_clock_ms": float(rec.wall_clock_ms),
+                }
+            )
+            continue
+
+        meta = rec.get("metadata") if isinstance(rec.get("metadata"), Mapping) else {}
+        sig = (
+            _first_non_empty_str(
+                rec.get("trace_signature_hash"),
+                rec.get("signature"),
+                rec.get("command_skeleton"),
+                meta.get("command_skeleton"),
+                rec.get("tool_name"),
+                rec.get("event_type"),
+            )
+            or "unknown_hook"
+        )
+        guard_result = str(rec.get("guard_result") or "").strip().lower()
+        status = str(rec.get("status") or "").strip().lower()
+        exit_code = rec.get("exit_code", meta.get("exit_code"))
+        if isinstance(rec.get("outcome_verified"), bool):
+            verified = rec["outcome_verified"] and guard_result != "bailout"
+        else:
+            verified = (
+                status in verified_statuses or exit_code == 0
+            ) and guard_result != "bailout"
+
+        raw_read_keys = rec.get("read_set_keys")
+        read_set_keys = (
+            tuple(str(k) for k in raw_read_keys)
+            if isinstance(raw_read_keys, (list, tuple))
+            else ()
+        )
+        bc = rec.get("binding_classification")
+        residual_raw = bc.get("residual_llm_slots") if isinstance(bc, Mapping) else 0
+        residual_llm_slots = (
+            int(residual_raw)
+            if isinstance(residual_raw, (int, float))
+            and not isinstance(residual_raw, bool)
+            else 0
+        )
+        tier = _first_non_empty_str(rec.get("tier")) or "T3"
+        tokens_in_raw = rec.get("tokens_in")
+        tokens_in = (
+            int(tokens_in_raw)
+            if isinstance(tokens_in_raw, (int, float))
+            and not isinstance(tokens_in_raw, bool)
+            else 0
+        )
+        tokens_out_raw = rec.get("tokens_out")
+        tokens_out = (
+            int(tokens_out_raw)
+            if isinstance(tokens_out_raw, (int, float))
+            and not isinstance(tokens_out_raw, bool)
+            else 0
+        )
+        wall_raw = rec.get("wall_clock_ms")
+        if wall_raw is None:
+            wall_raw = rec.get("duration_ms")
+        wall_clock_ms = (
+            float(wall_raw)
+            if isinstance(wall_raw, (int, float)) and not isinstance(wall_raw, bool)
+            else 0.0
+        )
+        grouped[sig].append(
+            {
+                "verified": verified,
+                "guard_result": guard_result,
+                "read_set_keys": read_set_keys,
+                "residual_llm_slots": residual_llm_slots,
+                "tier": tier,
+                "tokens_in": tokens_in,
+                "tokens_out": tokens_out,
+                "wall_clock_ms": wall_clock_ms,
+            }
+        )
 
     summaries: dict[str, SignatureSummary] = {}
     for sig, recs in grouped.items():
         total_count = len(recs)
-        verified_count = sum(
-            1 for r in recs if r.outcome_verified and r.guard_result != "bailout"
-        )
+        verified_count = sum(1 for r in recs if r["verified"])
         pass_rate = verified_count / total_count if total_count > 0 else 0.0
-        unique_branch_variants = len({r.read_set_keys for r in recs})
-        max_residual_llm_slots = max(
-            r.binding_classification.residual_llm_slots for r in recs
-        )
+        unique_branch_variants = len({r["read_set_keys"] for r in recs})
+        max_residual_llm_slots = max(r["residual_llm_slots"] for r in recs)
         latest = recs[-1]
-        latest_residual_llm_slots = latest.binding_classification.residual_llm_slots
+        latest_residual_llm_slots = latest["residual_llm_slots"]
 
-        t2_recs = [r for r in recs if r.tier == "T2"]
+        t2_recs = [r for r in recs if r["tier"] == "T2"]
         tier2_call_count = len(t2_recs)
         if tier2_call_count > 0:
             window = t2_recs[-DEMOTION_WINDOW_SIZE:]
-            bailouts = sum(1 for r in window if r.guard_result == "bailout")
+            bailouts = sum(1 for r in window if r["guard_result"] == "bailout")
             rolling_20_bailout_rate = bailouts / len(window)
         else:
             rolling_20_bailout_rate = 0.0
 
-        total_tokens_in = sum(r.tokens_in for r in recs)
-        total_tokens_out = sum(r.tokens_out for r in recs)
-        mean_wall_clock_ms = sum(r.wall_clock_ms for r in recs) / total_count
-        latest_tier = latest.tier
+        total_tokens_in = sum(r["tokens_in"] for r in recs)
+        total_tokens_out = sum(r["tokens_out"] for r in recs)
+        mean_wall_clock_ms = sum(r["wall_clock_ms"] for r in recs) / total_count
+        latest_tier = latest["tier"]
 
         tier2_promotion_eligible = (
             total_count >= PROMOTION_MIN_COUNT

@@ -1105,7 +1105,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     parser = argparse.ArgumentParser(
-        prog="python -m fractalpus.smartscripts",
+        prog="fractalpus smartscripts",
         description=(
             "Fractalpus SmartScripts Engine CLI (alias: ss).\n\n"
             "Core verbs: list (catalog), run, heal, doctor, retire, forge"

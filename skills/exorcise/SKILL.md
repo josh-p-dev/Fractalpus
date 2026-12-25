@@ -57,3 +57,15 @@ Optional `--archive-dir PATH` (default `.ops/exorcism_archive/<timestamp>/`); ex
 
 ### Phase 5 — Unleash `#unlimited` Disjoint Rescue
 Feed **Bucket C (`DISJOINT_RESCUE_PLAN`)** into `/l0` and `/research-plan` for strictly disjoint parallel builders (`parallelism: "unlimited"`, Honesty Ladder: `unit_verified` != `live_verified`).
+
+### Optional — Polyglot Modularization (`/exorcise --modularize`)
+Run the polyglot Amdahl Contention Radar and generate safe Strangler-Fig cellular split plans for monolith god-files (always dry-run in `/exorcise`, never mutates source files):
+```bash
+python -B -m fractalpus.exorcist --repo . --modularize --dry-run --json
+```
+Optional flags:
+- `--modularize-top-n N` — number of top monolith lock files to plan for (default: `3`).
+- `--modularize-target <path>` — explicit target file(s) to plan for (repeatable).
+- `--dry-run` — explicitly mark modularization as preview-only (no files written).
+
+Works in harvest-only mode as well as with `--live-jev` or `--council-verdicts`, adding a `## Modularization Plan (Strangler-Fig Cellular Splits)` section to the Markdown report and `"modularize_plan"` to the JSON payload.

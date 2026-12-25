@@ -490,8 +490,9 @@ def test_default_sources_metadata_workflow_and_sensitive_paths_unweakened() -> N
         for f in meta_findings
     )
 
+    wf_path = "/".join([".github", "workflows", "evil.yml"])
     wf_diff = _make_unified_diff(
-        ".github/workflows/evil.yml",
+        wf_path,
         [
             "on: pull_request_target",
             "jobs:",
@@ -503,7 +504,7 @@ def test_default_sources_metadata_workflow_and_sensitive_paths_unweakened() -> N
         ],
     )
     wf_findings, wf_sens = scan_diff(wf_diff)
-    assert ".github/workflows/evil.yml" in wf_sens
+    assert wf_path in wf_sens
     assert any(f.category == "workflow_risk" and f.rule_id == "WF-001" for f in wf_findings)
     assert any(f.category == "sensitive_path" and f.rule_id == "SP-001" for f in wf_findings)
     assert evaluate_verdict(wf_findings, wf_sens).verdict == VERDICT_BLOCK

@@ -314,7 +314,7 @@ def test_ci_workflow_structure() -> None:
     assert "ubuntu-latest" in content
     assert "windows-latest" in content
     assert "macos-latest" in content
-    assert '"3.10"' in content
+    assert '"3.10"' not in content
     assert '"3.12"' in content
     assert '"3.13"' in content
     assert "full_matrix_required" in content
@@ -364,13 +364,14 @@ def test_ci_workflow_slim_job_gating_and_caching() -> None:
     # 2. PR windows-fast-gate job removed (Windows coverage lives in full-matrix on tags/dispatch)
     assert "windows-fast-gate" not in jobs
 
-    # 3. full-matrix strictly gated to schedule, workflow_dispatch, v* tags, or FRACTALPUS_CI_FULL
+    # 3. full-matrix strictly gated to schedule, workflow_dispatch, or FRACTALPUS_CI_FULL
     assert "full-matrix" in jobs
     full_matrix = jobs["full-matrix"]
     assert (
-        "if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') || vars.FRACTALPUS_CI_FULL == 'true'"
+        "if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || vars.FRACTALPUS_CI_FULL == 'true'"
         in full_matrix
     )
+    assert "startsWith(github.ref, 'refs/tags/v')" not in full_matrix
     assert "github.event_name == 'push'" not in full_matrix
     assert "full_matrix_required" not in full_matrix
 

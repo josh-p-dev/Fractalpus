@@ -572,7 +572,8 @@ def test_release_yml_installs_setuptools_wheel_and_checks_logo_svg() -> None:
         "Expected release.yml pip install step to include build, setuptools>=77.0.3, and wheel"
     )
     assert ".[dev]" in release_yml
-    assert "pytest -v" in release_yml
+    assert "check_release_parity.py" in release_yml
+    assert "organ_activation_audit" in release_yml
     assert '"assets/logo.svg"' in release_yml
 
 

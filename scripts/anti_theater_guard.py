@@ -24,11 +24,56 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 SCAN_DIRS = ("scripts", "benchmarks", "fractalpus", "hooks")
+
+_WAVE_SNAPSHOT_RE = re.compile(r"^test_(?:w\d+|wave\d+|s\d+)_", re.IGNORECASE)
+_WORKFLOW_REF_RE = re.compile(r"(?:\.github/workflows/|ci\.yml|release\.yml)", re.IGNORECASE)
+
+_DIFF_HEADER_RE = re.compile(r"^\+\+\+ b/(.+)$")
+_DIFF_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+
+_JEV_SSOT_PREFIXES = (
+    "fractalpus/budget/ledger.py",
+    "scripts/jev_adapter.py",
+    "fractalpus.config.json",
+    "docs/",
+)
+_JEV_SHADOW_RE = re.compile(r"api\.typesafe\.ai", re.IGNORECASE)
+
+_MODEL_SSOT_FILES = {
+    "fractalpus.config.json",
+    ".ops/fractalpus.json",
+    "scripts/config_loader.py",
+    "fractalpus/auto_transmission.py",
+    "fractalpus/gear_shifting.py",
+}
+_MODEL_SLUG_RE = re.compile(
+    r"(?:gemini-4-neon-|gemini-helium-|gemini-2\.|gemini-3\.)",
+    re.IGNORECASE,
+)
+
+_VERSION_SSOT_FILES = {
+    "pyproject.toml",
+    "plugin.json",
+    "CHANGELOG.md",
+    "README.md",
+    "llms.txt",
+    "docs/AGENT-SETUP.md",
+}
+_VERSION_SHADOW_RE = re.compile(
+    r"(?:fractalpus[^\n\r]{0,24}\b\d+\.\d+\.\d+\b|\bVERSION\s*=\s*['\"]\d+\.\d+\.\d+['\"])",
+    re.IGNORECASE,
+)
+
+_REPO_PATH_LITERAL_RE = re.compile(
+    r"^(?:tests/test_[^/]+\.py|scripts/[^/]+\.py|fractalpus/.+\.py)$"
+)
 
 
 def _is_test_path(path: Path) -> bool:
@@ -239,6 +284,368 @@ def _check_hardcoded_zero_safety_metric(tree: ast.AST, rel_path: str) -> list[di
     return findings
 
 
+def _iter_test_files(repo_root: Path) -> list[Path]:
+    tests_dir = repo_root / "tests"
+    if not tests_dir.is_dir():
+        return []
+    files: list[Path] = []
+    for py_file in sorted(tests_dir.rglob("*.py")):
+        rel = py_file.relative_to(repo_root)
+        parts_lower = [part.lower() for part in rel.parts]
+        if "__pycache__" in parts_lower:
+            continue
+        if len(parts_lower) >= 2 and parts_lower[0] == "tests" and parts_lower[1] == "fixtures":
+            continue
+        name_lower = py_file.name.lower()
+        if not (name_lower.startswith("test_") or name_lower.endswith("_test.py")):
+            continue
+        files.append(py_file)
+    return files
+
+
+def _expr_references_registry(node: ast.AST) -> bool:
+    """Return True if expression references ``.__all__`` or ``.keys()`` (even wrapped)."""
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Attribute) and sub.attr == "__all__":
+            return True
+        if (
+            isinstance(sub, ast.Call)
+            and isinstance(sub.func, ast.Attribute)
+            and sub.func.attr == "keys"
+        ):
+            return True
+    return False
+
+
+def _check_cement_wave_snapshot_name(rel_path: str) -> list[dict[str, Any]]:
+    basename = Path(rel_path).name
+    if _WAVE_SNAPSHOT_RE.match(basename):
+        return [
+            {
+                "rule": "cement_wave_snapshot_name",
+                "file": rel_path,
+                "line": 1,
+                "message": (
+                    f"Test filename '{basename}' matches wave-snapshot pattern "
+                    "(^test_(w\\d+|wave\\d+|s\\d+)_). Name tests by behavior, not wave."
+                ),
+            }
+        ]
+    return []
+
+
+def _iter_scope_nodes(scope_stmts: list[ast.stmt]) -> list[ast.AST]:
+    """Yield AST nodes within statements without descending into nested defs."""
+    nodes: list[ast.AST] = []
+    stack: list[ast.AST] = list(scope_stmts)
+    while stack:
+        current = stack.pop()
+        nodes.append(current)
+        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        stack.extend(ast.iter_child_nodes(current))
+    return nodes
+
+
+def _check_cement_workflow_yaml_grep(tree: ast.AST, rel_path: str) -> list[dict[str, Any]]:
+    scopes: list[list[ast.stmt]] = []
+    if isinstance(tree, ast.Module):
+        scopes.append(tree.body)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            scopes.append(node.body)
+
+    findings: list[dict[str, Any]] = []
+    for scope_stmts in scopes:
+        scope_nodes = _iter_scope_nodes(scope_stmts)
+        has_workflow_ref = any(
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and _WORKFLOW_REF_RE.search(node.value)
+            for node in scope_nodes
+        )
+        if not has_workflow_ref:
+            continue
+
+        for node in scope_nodes:
+            if not isinstance(node, ast.Assert):
+                continue
+            hit = False
+            for sub in ast.walk(node.test):
+                if (
+                    isinstance(sub, ast.Compare)
+                    and any(isinstance(op, (ast.In, ast.NotIn)) for op in sub.ops)
+                    and isinstance(sub.left, ast.Constant)
+                    and isinstance(sub.left.value, str)
+                    and len(sub.left.value) >= 2
+                ):
+                    findings.append(
+                        {
+                            "rule": "cement_workflow_yaml_grep",
+                            "file": rel_path,
+                            "line": getattr(node, "lineno", 1),
+                            "message": (
+                                "Test references workflow YAML and asserts literal string "
+                                f"membership ({sub.left.value!r}). Parse YAML or test behavior instead."
+                            ),
+                        }
+                    )
+                    hit = True
+                    break
+            if hit:
+                break
+    return findings
+
+
+def _check_cement_exact_registry_eq(tree: ast.AST, rel_path: str) -> list[dict[str, Any]]:
+    findings: list[dict[str, Any]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assert) and isinstance(node.test, ast.Compare):
+            if any(isinstance(op, ast.Eq) for op in node.test.ops):
+                sides = [node.test.left, *node.test.comparators]
+                if any(_expr_references_registry(side) for side in sides):
+                    findings.append(
+                        {
+                            "rule": "cement_exact_registry_eq",
+                            "file": rel_path,
+                            "line": getattr(node, "lineno", 1),
+                            "message": (
+                                "Test asserts exact equality against '.__all__' or '.keys()'. "
+                                "Assert required subset/membership instead of exact registry freeze."
+                            ),
+                        }
+                    )
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "assertEqual"
+            and len(node.args) >= 2
+        ):
+            if _expr_references_registry(node.args[0]) or _expr_references_registry(node.args[1]):
+                findings.append(
+                    {
+                        "rule": "cement_exact_registry_eq",
+                        "file": rel_path,
+                        "line": getattr(node, "lineno", 1),
+                        "message": (
+                            "Test calls assertEqual against '.__all__' or '.keys()'. "
+                            "Assert required subset/membership instead of exact registry freeze."
+                        ),
+                    }
+                )
+    return findings
+
+
+def scan_test_source(source: str, rel_path: str = "<memory>") -> list[dict[str, Any]]:
+    """Scan a test file source for cement-test anti-patterns."""
+    tree = ast.parse(source, filename=rel_path)
+    findings: list[dict[str, Any]] = []
+    findings.extend(_check_cement_wave_snapshot_name(rel_path))
+    findings.extend(_check_cement_workflow_yaml_grep(tree, rel_path))
+    findings.extend(_check_cement_exact_registry_eq(tree, rel_path))
+    findings.sort(key=lambda item: (item["file"], item["line"], item["rule"]))
+    return findings
+
+
+def _parse_unified_diff_added_lines(diff_text: str) -> dict[str, dict[int, str]]:
+    """Return mapping of repo-relative path -> {new_lineno: added_line_text}."""
+    added_by_file: dict[str, dict[int, str]] = {}
+    current_file: str | None = None
+    new_lineno = 0
+
+    for raw_line in diff_text.splitlines():
+        if raw_line.startswith("+++ "):
+            match = _DIFF_HEADER_RE.match(raw_line)
+            if match:
+                current_file = match.group(1).strip()
+                added_by_file.setdefault(current_file, {})
+            else:
+                current_file = None
+            continue
+        hunk_match = _DIFF_HUNK_RE.match(raw_line)
+        if hunk_match:
+            new_lineno = int(hunk_match.group(1))
+            continue
+        if current_file is None:
+            continue
+        if raw_line.startswith("+") and not raw_line.startswith("+++"):
+            added_by_file[current_file][new_lineno] = raw_line[1:]
+            new_lineno += 1
+        elif raw_line.startswith(" "):
+            new_lineno += 1
+
+    return added_by_file
+
+
+def _is_in_ssot_prefixes(rel_path: str, prefixes: tuple[str, ...]) -> bool:
+    return any(
+        rel_path == prefix or rel_path.startswith(prefix)
+        for prefix in prefixes
+    )
+
+
+def _check_diff_ssot_shadows(
+    rel_path: str,
+    added_lines: dict[int, str],
+) -> list[dict[str, Any]]:
+    findings: list[dict[str, Any]] = []
+    norm = rel_path.replace("\\", "/")
+
+    for lineno in sorted(added_lines):
+        text = added_lines[lineno]
+        if not _is_in_ssot_prefixes(norm, _JEV_SSOT_PREFIXES) and _JEV_SHADOW_RE.search(text):
+            findings.append(
+                {
+                    "rule": "ssot_shadow_literal",
+                    "file": norm,
+                    "line": lineno,
+                    "message": "Added line duplicates Jev API URL literal ('api.typesafe.ai') outside canonical SSOT.",
+                    "remediation": "Import Jev endpoint/pricing constants from scripts/jev_adapter.py or fractalpus/budget/ledger.py.",
+                }
+            )
+        if norm not in _MODEL_SSOT_FILES and _MODEL_SLUG_RE.search(text):
+            findings.append(
+                {
+                    "rule": "ssot_shadow_literal",
+                    "file": norm,
+                    "line": lineno,
+                    "message": "Added line hardcodes a Gemini model slug outside canonical config.",
+                    "remediation": "Read model slugs from fractalpus.config.json / .ops/fractalpus.json via scripts/config_loader.py.",
+                }
+            )
+        if (
+            norm not in _VERSION_SSOT_FILES
+            and not norm.startswith("tests/")
+            and _VERSION_SHADOW_RE.search(text)
+        ):
+            findings.append(
+                {
+                    "rule": "ssot_shadow_literal",
+                    "file": norm,
+                    "line": lineno,
+                    "message": "Added line hardcodes a Fractalpus SemVer version string outside canonical release metadata.",
+                    "remediation": "Read the version dynamically from pyproject.toml / plugin.json instead of hardcoding it.",
+                }
+            )
+    return findings
+
+
+def _check_diff_hand_rolled_file_lists(
+    repo_root: Path,
+    rel_path: str,
+    added_lines: dict[int, str],
+) -> list[dict[str, Any]]:
+    norm = rel_path.replace("\\", "/")
+    if not norm.endswith(".py"):
+        return []
+    full_path = repo_root / norm
+    if not full_path.is_file():
+        return []
+    try:
+        tree = ast.parse(full_path.read_text(encoding="utf-8"), filename=norm)
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return []
+
+    added_set = set(added_lines)
+    findings: list[dict[str, Any]] = []
+    seen_lines: set[int] = set()
+
+    for node in ast.walk(tree):
+        elts: list[ast.expr] | None = None
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            elts = node.elts
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "frozenset"
+            and node.args
+            and isinstance(node.args[0], (ast.List, ast.Tuple, ast.Set))
+        ):
+            elts = node.args[0].elts
+
+        if not elts or len(elts) <= 6:
+            continue
+
+        start_line = getattr(node, "lineno", 0)
+        end_line = getattr(node, "end_lineno", start_line)
+        if not any(ln in added_set for ln in range(start_line, end_line + 1)):
+            continue
+        if start_line in seen_lines:
+            continue
+
+        matching = sum(
+            1
+            for elt in elts
+            if isinstance(elt, ast.Constant)
+            and isinstance(elt.value, str)
+            and _REPO_PATH_LITERAL_RE.match(elt.value.strip())
+        )
+        if matching > 6:
+            seen_lines.add(start_line)
+            findings.append(
+                {
+                    "rule": "hand_rolled_file_list",
+                    "file": norm,
+                    "line": start_line,
+                    "message": (
+                        f"Added literal collection lists {matching} repo-relative Python file paths (>6)."
+                    ),
+                    "remediation": (
+                        "Use dynamic discovery (e.g. Path.glob/rglob or pkgutil) instead of hardcoding sibling file lists."
+                    ),
+                }
+            )
+    return findings
+
+
+def scan_diff(repo_root: Path, diff_base: str) -> dict[str, Any]:
+    """Scan added lines in ``git diff --unified=0 <diff_base>...HEAD``."""
+    repo_root = repo_root.resolve()
+    try:
+        proc = subprocess.run(
+            ["git", "diff", "--unified=0", f"{diff_base}...HEAD"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {
+            "diff_base": diff_base,
+            "skipped": True,
+            "warning": f"git diff unavailable: {exc}",
+            "findings": [],
+        }
+
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        msg = detail[0] if detail else f"git diff exited {proc.returncode}"
+        return {
+            "diff_base": diff_base,
+            "skipped": True,
+            "warning": f"git diff skipped for ref '{diff_base}': {msg}",
+            "findings": [],
+        }
+
+    added_by_file = _parse_unified_diff_added_lines(proc.stdout)
+    findings: list[dict[str, Any]] = []
+    for rel_path, added_lines in sorted(added_by_file.items()):
+        if not added_lines:
+            continue
+        findings.extend(_check_diff_ssot_shadows(rel_path, added_lines))
+        findings.extend(_check_diff_hand_rolled_file_lists(repo_root, rel_path, added_lines))
+
+    findings.sort(key=lambda item: (item["file"], item["line"], item["rule"]))
+    return {
+        "diff_base": diff_base,
+        "skipped": False,
+        "scanned_diff_files": len(added_by_file),
+        "findings": findings,
+    }
+
+
 def scan_source(source: str, rel_path: str = "<memory>") -> list[dict[str, Any]]:
     """Scan Python source text and return a list of finding dictionaries."""
     tree = ast.parse(source, filename=rel_path)
@@ -256,9 +663,10 @@ def scan_source(source: str, rel_path: str = "<memory>") -> list[dict[str, Any]]
 
 
 def scan_repo(repo_root: Path) -> dict[str, Any]:
-    """Scan ``scripts/``, ``benchmarks/``, ``fractalpus/``, and ``hooks/`` under ``repo_root``."""
+    """Scan production dirs and ``tests/`` (cement-test rules) under ``repo_root``."""
     repo_root = repo_root.resolve()
     files = _iter_target_files(repo_root)
+    test_files = _iter_test_files(repo_root)
     findings: list[dict[str, Any]] = []
     parse_errors: list[dict[str, Any]] = []
 
@@ -270,9 +678,18 @@ def scan_repo(repo_root: Path) -> dict[str, Any]:
         except (OSError, SyntaxError, UnicodeDecodeError) as exc:
             parse_errors.append({"file": rel_path, "error": str(exc)})
 
+    for path in test_files:
+        rel_path = path.relative_to(repo_root).as_posix()
+        try:
+            source = path.read_text(encoding="utf-8")
+            findings.extend(scan_test_source(source, rel_path=rel_path))
+        except (OSError, SyntaxError, UnicodeDecodeError) as exc:
+            parse_errors.append({"file": rel_path, "error": str(exc)})
+
     return {
         "repo_root": str(repo_root),
         "scanned_files": len(files),
+        "scanned_test_files": len(test_files),
         "findings": findings,
         "finding_count": len(findings),
         "parse_errors": parse_errors,
@@ -282,19 +699,28 @@ def scan_repo(repo_root: Path) -> dict[str, Any]:
 def _format_text(report: dict[str, Any]) -> str:
     findings = report["findings"]
     parse_errors = report["parse_errors"]
+    test_count = report.get("scanned_test_files", 0)
     if not findings and not parse_errors:
-        lines = [f"OK: scanned {report['scanned_files']} files, 0 findings."]
+        lines = [
+            f"OK: scanned {report['scanned_files']} files (+{test_count} test files), 0 findings."
+        ]
     else:
         lines = [
             (
-                f"FAIL: scanned {report['scanned_files']} files, "
+                f"FAIL: scanned {report['scanned_files']} files (+{test_count} test files), "
                 f"{len(findings)} finding(s), {len(parse_errors)} parse error(s):"
             ),
         ]
         for item in findings:
-            lines.append(f"  [{item['rule']}] {item['file']}:{item['line']} - {item['message']}")
+            rem = f" [remediation: {item['remediation']}]" if item.get("remediation") else ""
+            lines.append(
+                f"  [{item['rule']}] {item['file']}:{item['line']} - {item['message']}{rem}"
+            )
         for err in parse_errors:
             lines.append(f"  [parse_error] {err['file']} - {err['error']}")
+
+    if report.get("diff_warning"):
+        lines.append(f"DIFF_WARNING: {report['diff_warning']}")
 
     tdd_report = report.get("tdd_slop_guard")
     if isinstance(tdd_report, dict):
@@ -324,6 +750,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Exit 1 when any finding or parse error is reported.",
     )
     parser.add_argument(
+        "--diff-base",
+        default=None,
+        help="Optional git ref for diff-scoped SSOT-shadow and hand-rolled-list checks.",
+    )
+    parser.add_argument(
         "--include-tests",
         action="store_true",
         help="Also run fractalpus.anti_sandbag_auditor.scan_tdd_slop_guard on tests.",
@@ -344,6 +775,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         tdd_report = scan_tdd_slop_guard(Path(args.repo_root), strict=args.strict)
 
     report = scan_repo(Path(args.repo_root))
+    if args.diff_base:
+        diff_report = scan_diff(Path(args.repo_root), args.diff_base)
+        report["diff_base"] = args.diff_base
+        if diff_report.get("warning"):
+            report["diff_warning"] = diff_report["warning"]
+        if diff_report.get("findings"):
+            report["findings"].extend(diff_report["findings"])
+            report["finding_count"] = len(report["findings"])
     if tdd_report is not None:
         report["tdd_slop_guard"] = tdd_report
 

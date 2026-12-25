@@ -183,7 +183,7 @@ jobs:
           (python -B scripts/check_release_parity.py --dry-run && python -B scripts/org_bus.py --self-test && python -B scripts/gh_board.py --self-test && python -B hooks/guard_universal_safety.py --self-test) >"$LOG_DIR/static-parity-and-selftests.log" 2>&1 &
           PID_PARITY=$!
 
-          python -B -m pytest -n auto --dist worksteal -q tests/test_no_sys_path_mutations.py tests/test_packaging_and_hygiene.py tests/test_hook_contract_parity.py tests/test_ops_config_override_isolation.py tests/test_release_parity_workflow.py >"$LOG_DIR/static-invariants.log" 2>&1 &
+          python -B -m pytest -n auto --dist worksteal -q tests/test_no_sys_path_mutations.py tests/test_no_bare_scripts_import.py tests/test_packaging_and_hygiene.py tests/test_hook_contract_parity.py tests/test_ops_config_override_isolation.py tests/test_release_parity_workflow.py >"$LOG_DIR/static-invariants.log" 2>&1 &
           PID_INVARIANTS=$!
 
           if wait "$PID_HYGIENE"; then RC_HYGIENE=0; else RC_HYGIENE=$?; fi

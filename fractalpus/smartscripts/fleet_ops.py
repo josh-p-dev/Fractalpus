@@ -910,19 +910,25 @@ def _fleet_retire_lane_and_prune(
 
 
 _SYS_PATH_MUTATION_TEST = "tests/test_no_sys_path_mutations.py"
+_BARE_SCRIPTS_IMPORT_TEST = "tests/test_no_bare_scripts_import.py"
+_PRE_PR_INVARIANT_TESTS: tuple[str, ...] = (
+    _SYS_PATH_MUTATION_TEST,
+    _BARE_SCRIPTS_IMPORT_TEST,
+)
 
 
 def _resolve_pre_pr_pytest_targets(root: Path, pytest_targets: list[Any] | None) -> list[str]:
-    """Build ordered, deduplicated pytest targets including the sys.path mutation invariant."""
+    """Build ordered, deduplicated pytest targets including always-on static invariants."""
     raw_targets = [str(t) for t in (pytest_targets or []) if str(t).strip()]
     if not raw_targets:
-        return [_SYS_PATH_MUTATION_TEST]
+        return list(_PRE_PR_INVARIANT_TESTS)
 
     resolved: list[str] = []
     seen: set[str] = set()
-    if (root / _SYS_PATH_MUTATION_TEST).is_file():
-        resolved.append(_SYS_PATH_MUTATION_TEST)
-        seen.add(_SYS_PATH_MUTATION_TEST)
+    for inv_test in _PRE_PR_INVARIANT_TESTS:
+        if (root / inv_test).is_file():
+            resolved.append(inv_test)
+            seen.add(inv_test)
 
     for target in raw_targets:
         key = target.replace("\\", "/")
@@ -1329,7 +1335,7 @@ def _build_catalog() -> dict[str, FleetScriptSpec]:
         "pre-pr-verify": FleetScriptSpec(
             skill_id="pre-pr-verify",
             workflow_name="Fleet Pre-PR Verify",
-            description="Run targeted pytest (including test_no_sys_path_mutations.py), check_public_hygiene, borax_stub_audit --strict, anti_theater_guard --strict, immutable_rails --self-check, and git diff --stat in parallel at $0 tokens.",
+            description="Run targeted pytest (including test_no_sys_path_mutations.py and test_no_bare_scripts_import.py), check_public_hygiene, borax_stub_audit --strict, anti_theater_guard --strict, immutable_rails --self-check, and git diff --stat in parallel at $0 tokens.",
             category="verification",
             mutating=False,
             input_schema=(

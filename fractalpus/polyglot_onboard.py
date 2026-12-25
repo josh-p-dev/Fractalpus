@@ -1083,6 +1083,50 @@ def validate_cold_health(profile: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _run_contention_radar(
+    repo_path: Path,
+    *,
+    top_n: int = 5,
+) -> dict[str, Any] | None:
+    """Lazily run contention radar scan with zero crashes and zero disk writes."""
+    try:
+        from fractalpus.architect.contention_radar import scan_contention
+
+        result = scan_contention(repo_path, top_n=top_n)
+        return result if isinstance(result, dict) else None
+    except Exception:
+        return None
+
+
+def _format_contention_radar(radar: dict[str, Any] | None) -> str | None:
+    """Format a contention radar scan dict for human-readable output."""
+    if radar is None:
+        return None
+    try:
+        from fractalpus.architect.contention_radar import format_scan_summary
+
+        formatted = format_scan_summary(radar)
+        if isinstance(formatted, str) and formatted.strip():
+            return formatted
+    except Exception:
+        pass
+
+    score = radar.get("swarm_parallelism_score")
+    band = radar.get("parallelism_band")
+    top_locks = radar.get("top_locks")
+    lock_paths: list[str] = []
+    if isinstance(top_locks, list):
+        for item in top_locks:
+            if isinstance(item, dict) and item.get("path"):
+                lock_paths.append(str(item["path"]))
+            elif isinstance(item, str) and item:
+                lock_paths.append(item)
+    locks_part = ", ".join(lock_paths) if lock_paths else "none"
+    return (
+        f"Contention Radar: score={score} ({band}), top_locks={locks_part}"
+    )
+
+
 def preview_onboarding(repo_path: Path, **kwargs: Any) -> dict[str, Any]:
     """Return a dry-run onboarding preview for *repo_path* with zero disk writes."""
     base = Path(repo_path).resolve()
@@ -1093,6 +1137,7 @@ def preview_onboarding(repo_path: Path, **kwargs: Any) -> dict[str, Any]:
     disjoint_globs = ops_config["owned_globs"]
 
     jev_api_key_status = check_jev_api_key_presence()
+    radar = _run_contention_radar(base, top_n=5)
     profile: dict[str, Any] = {
         "repo_path": str(base),
         "stacks": stacks,
@@ -1100,6 +1145,7 @@ def preview_onboarding(repo_path: Path, **kwargs: Any) -> dict[str, Any]:
         "fast_gates": fast_gates,
         "disjoint_globs": disjoint_globs,
         "jev_api_key_status": jev_api_key_status,
+        "contention_radar": radar,
         "brownfield_exorcise_hint": brownfield_info if brownfield_info["is_brownfield"] else None,
         "hints": [brownfield_info["hint"]] if brownfield_info["hint"] else [],
     }
@@ -1216,6 +1262,11 @@ def main(argv: list[str] | None = None) -> int:
                     f"JEV_API_KEY configured: {jev_status['configured']} "
                     f"(fallback: {jev_status['fallback']})"
                 )
+                radar = preview.get("contention_radar")
+                if radar is not None:
+                    radar_summary = _format_contention_radar(radar)
+                    if radar_summary:
+                        print(radar_summary)
                 brownfield_hint = preview.get("brownfield_exorcise_hint")
                 if isinstance(brownfield_hint, dict) and brownfield_hint.get("hint"):
                     print(f"Hint: {brownfield_hint['hint']}")
@@ -1233,12 +1284,14 @@ def main(argv: list[str] | None = None) -> int:
 
     ops_cfg = _safe_read_json(target)
     jev_api_key_status = check_jev_api_key_presence()
+    radar = _run_contention_radar(repo, top_n=5)
     if args.json:
         payload = {
             "repo_path": str(repo),
             "ops_config_path": str(target),
             "ops_config": ops_cfg,
             "jev_api_key_status": jev_api_key_status,
+            "contention_radar": radar,
             "dry_run": False,
             "brownfield_exorcise_hint": brownfield_info if brownfield_info["is_brownfield"] else None,
             "hints": [brownfield_info["hint"]] if brownfield_info["hint"] else [],
@@ -1259,6 +1312,10 @@ def main(argv: list[str] | None = None) -> int:
             f"JEV_API_KEY configured: {jev_api_key_status['configured']} "
             f"(fallback: {jev_api_key_status['fallback']})"
         )
+        if radar is not None:
+            radar_summary = _format_contention_radar(radar)
+            if radar_summary:
+                print(radar_summary)
         if brownfield_info["is_brownfield"] and brownfield_info["hint"]:
             print(f"Hint: {brownfield_info['hint']}")
     return 0

@@ -45,6 +45,37 @@ _FORBIDDEN_OUTPUT_TOKENS: tuple[str, ...] = (
     "ModuleNotFoundError",
     "module_unavailable",
 )
+_PACKAGING_ROOT_FILES: tuple[str, ...] = (
+    "pyproject.toml",
+    "README.md",
+    "LICENSE",
+    "plugin.json",
+    "fractalpus.config.json",
+    "fractalpus.config.schema.json",
+    "hooks.json",
+)
+_PACKAGING_ROOT_DIRS: tuple[str, ...] = (
+    "fractalpus",
+    "hooks",
+    "scripts",
+    "skills",
+    "rules",
+    "pcp",
+    "templates",
+    "examples",
+    "assets",
+)
+_STAGING_IGNORE_PATTERNS: tuple[str, ...] = (
+    "__pycache__",
+    ".pytest_cache",
+    "*.pyc",
+    "*.pyo",
+    ".ops",
+    ".git",
+    "build",
+    "dist",
+    "*.egg-info",
+)
 
 _IMPORT_PROBE_SCRIPT = (
     "import importlib, json, sys, sysconfig\n"
@@ -201,8 +232,9 @@ def validate_import_origin(
     *,
     site_packages_dirs: Sequence[Path],
     repo_root: Path,
+    staged_src: Path | None = None,
 ) -> dict[str, Any]:
-    """Validate that an imported module came from venv site-packages, never repo_root."""
+    """Validate that an imported module came from venv site-packages, never repo_root or staged_src."""
     raw_file = (module_file or "").strip() if isinstance(module_file, str) else ""
     if not raw_file:
         return {
@@ -211,6 +243,7 @@ def validate_import_origin(
             "module_file": None,
             "in_site_packages": False,
             "in_repo_root": False,
+            "in_staged_src": False,
             "error": "missing module __file__",
         }
 
@@ -220,19 +253,25 @@ def validate_import_origin(
 
     in_site_packages = any(_is_within_dir(resolved_file, site_dir) for site_dir in resolved_sites)
     in_repo_root = _is_within_dir(resolved_file, resolved_repo)
+    in_staged_src = staged_src is not None and _is_within_dir(
+        resolved_file, Path(staged_src).resolve()
+    )
 
     reasons: list[str] = []
     if not in_site_packages:
         reasons.append("module origin is outside venv site-packages")
     if in_repo_root:
         reasons.append("module origin is inside repo_root")
+    if in_staged_src:
+        reasons.append("module origin is inside staged_src")
 
     return {
         "module": module_name,
-        "ok": in_site_packages and not in_repo_root,
+        "ok": in_site_packages and not in_repo_root and not in_staged_src,
         "module_file": str(resolved_file),
         "in_site_packages": in_site_packages,
         "in_repo_root": in_repo_root,
+        "in_staged_src": in_staged_src,
         "error": "; ".join(reasons) if reasons else None,
     }
 
@@ -300,22 +339,47 @@ def build_sterile_env(
     return env
 
 
+def _stage_packaging_source(repo_root: Path, staged_src: Path) -> Path:
+    """Copy minimal packaging inputs from repo_root into staged_src without mutating repo_root."""
+    staged_src.mkdir(parents=True, exist_ok=True)
+    ignore_fn = shutil.ignore_patterns(*_STAGING_IGNORE_PATTERNS)
+
+    for rel_file in _PACKAGING_ROOT_FILES:
+        src_file = repo_root / rel_file
+        if src_file.is_file():
+            shutil.copy2(src_file, staged_src / rel_file)
+
+    for rel_dir in _PACKAGING_ROOT_DIRS:
+        src_dir = repo_root / rel_dir
+        if src_dir.is_dir():
+            shutil.copytree(
+                src_dir,
+                staged_src / rel_dir,
+                ignore=ignore_fn,
+                dirs_exist_ok=True,
+            )
+
+    return staged_src.resolve()
+
+
 def _build_or_resolve_wheel(
     *,
     repo_root: Path,
     wheel_path: Path | None,
     wheel_dir: Path,
+    staged_src_dir: Path,
     timeout_s: int,
-) -> tuple[Path | None, list[str]]:
-    """Use a supplied wheel or build exactly one wheel offline into ``wheel_dir``."""
+) -> tuple[Path | None, Path | None, list[str]]:
+    """Use a supplied wheel or build exactly one wheel offline from a clean staged source copy."""
     if wheel_path is not None:
         candidate = Path(wheel_path).resolve()
         if not candidate.is_file():
-            return None, [f"supplied wheel does not exist: {candidate}"]
+            return None, None, [f"supplied wheel does not exist: {candidate}"]
         if candidate.suffix.lower() != ".whl":
-            return None, [f"supplied wheel must end with .whl: {candidate}"]
-        return candidate, []
+            return None, None, [f"supplied wheel must end with .whl: {candidate}"]
+        return candidate, None, []
 
+    staged_src = _stage_packaging_source(repo_root, staged_src_dir)
     wheel_dir.mkdir(parents=True, exist_ok=True)
     pip_env = dict(os.environ)
     pip_env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
@@ -329,37 +393,39 @@ def _build_or_resolve_wheel(
         "--no-build-isolation",
         "--wheel-dir",
         str(wheel_dir),
-        str(repo_root),
+        str(staged_src),
     ]
-    rc, out, err = _run_subprocess(primary_cmd, env=pip_env, timeout_s=timeout_s)
+    rc, out, err = _run_subprocess(primary_cmd, cwd=staged_src, env=pip_env, timeout_s=timeout_s)
     if rc != 0:
         primary_err = _excerpt(err or out)
-        # Clean any partial files before invoking the in-tree build backend directly.
+        # Clean any partial files before invoking the staged build backend directly.
         for leftover in wheel_dir.iterdir():
             if leftover.is_file() or leftover.is_symlink():
                 leftover.unlink(missing_ok=True)
             elif leftover.is_dir():
                 _remove_tree(leftover)
 
+        fallback_env = dict(pip_env)
+        fallback_env["PYTHONPATH"] = str(staged_src / "fractalpus")
         fallback_cmd = [
             sys.executable,
             "-B",
             "-c",
             (
                 "import sys; "
-                "import fractalpus._build_backend as bb; "
+                "import _build_backend as bb; "
                 "print(bb.build_wheel(sys.argv[1]))"
             ),
             str(wheel_dir),
         ]
         fb_rc, fb_out, fb_err = _run_subprocess(
             fallback_cmd,
-            cwd=repo_root,
-            env=pip_env,
+            cwd=staged_src,
+            env=fallback_env,
             timeout_s=timeout_s,
         )
         if fb_rc != 0:
-            return None, [
+            return None, staged_src, [
                 f"wheel build failed (pip rc={rc}: {primary_err}; "
                 f"fallback rc={fb_rc}: {_excerpt(fb_err or fb_out)})"
             ]
@@ -367,8 +433,12 @@ def _build_or_resolve_wheel(
     built_wheels = sorted(wheel_dir.glob("*.whl"))
     if len(built_wheels) != 1:
         names = [p.name for p in built_wheels]
-        return None, [f"expected exactly 1 wheel in {wheel_dir}, found {len(built_wheels)}: {names}"]
-    return built_wheels[0].resolve(), []
+        return (
+            None,
+            staged_src,
+            [f"expected exactly 1 wheel in {wheel_dir}, found {len(built_wheels)}: {names}"],
+        )
+    return built_wheels[0].resolve(), staged_src, []
 
 
 def _create_venv_and_install_wheel(
@@ -500,13 +570,15 @@ def run_wheel_smoke_gate(
             return _finish()
 
         wheel_dir = tmp_root / "wheels"
+        staged_src_dir = tmp_root / "src"
         empty_cwd = tmp_root / "empty_cwd"
         empty_cwd.mkdir(parents=True, exist_ok=True)
 
-        resolved_wheel, wheel_errors = _build_or_resolve_wheel(
+        resolved_wheel, staged_src, wheel_errors = _build_or_resolve_wheel(
             repo_root=resolved_repo,
             wheel_path=wheel_path,
             wheel_dir=wheel_dir,
+            staged_src_dir=staged_src_dir,
             timeout_s=timeout_s,
         )
         if wheel_errors or resolved_wheel is None:
@@ -597,6 +669,7 @@ def run_wheel_smoke_gate(
                     entry.get("module_file"),
                     site_packages_dirs=site_packages_paths,
                     repo_root=resolved_repo,
+                    staged_src=staged_src,
                 )
             imports_report.append(record)
             if not record["ok"]:

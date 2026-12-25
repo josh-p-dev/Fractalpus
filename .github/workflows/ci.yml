@@ -159,7 +159,7 @@ jobs:
           cache: pip
 
       - name: Install Fractalpus
-        run: PIP_DISABLE_PIP_VERSION_CHECK=1 python -m pip install -e ".[dev]" "setuptools>=77.0.3" wheel
+        run: PIP_DISABLE_PIP_VERSION_CHECK=1 python -m pip install -e ".[dev]" "setuptools>=77.0.3" wheel build
 
       - name: Run static gates in parallel
         run: |
@@ -333,7 +333,7 @@ jobs:
           cache: pip
 
       - name: Install Fractalpus and dev dependencies
-        run: PIP_DISABLE_PIP_VERSION_CHECK=1 python -m pip install -e ".[dev]"
+        run: PIP_DISABLE_PIP_VERSION_CHECK=1 python -m pip install -e ".[dev]" "setuptools>=77.0.3" wheel build
 
       - name: Run selected pytest suite (shard ${{ matrix.shard }}/${{ needs.classify-risk.outputs.shard_count }})
         env:
@@ -420,7 +420,7 @@ jobs:
           cache: pip
 
       - name: Install Fractalpus and dev dependencies
-        run: python -m pip install -e ".[dev]" build
+        run: python -m pip install -e ".[dev]" "setuptools>=77.0.3" wheel build
 
       - name: Run pytest suite
         run: pytest -v

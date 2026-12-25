@@ -34,7 +34,7 @@ import urllib.error
 import urllib.request
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Iterator
+from typing import Any, Iterator, Mapping
 
 _THIS_DIR = pathlib.Path(__file__).resolve().parent
 
@@ -568,6 +568,170 @@ def _record_role_outcome_event(
         return False
 
 
+def _is_overlay_record_expired(rec: Mapping[str, Any], now_utc: datetime) -> bool:
+    raw_exp = rec.get("expiry_utc")
+    if not isinstance(raw_exp, str) or not raw_exp.strip():
+        return False
+    exp_text = raw_exp.strip()
+    if exp_text.endswith("Z"):
+        exp_text = exp_text[:-1] + "+00:00"
+    try:
+        exp_dt = datetime.fromisoformat(exp_text)
+        if exp_dt.tzinfo is None:
+            exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+        return exp_dt <= now_utc
+    except ValueError:
+        return True
+
+
+def _overlay_record_to_pcp_dict(
+    rec: Mapping[str, Any],
+    fallback_role: str,
+) -> tuple[dict[str, Any], str] | None:
+    instructions = rec.get("instructions")
+    if not isinstance(instructions, str) or not instructions.strip():
+        return None
+    raw_affinity = str(rec.get("base_role_affinity") or rec.get("role") or fallback_role or "").strip()
+    core_role = _map_role_for_pcp_engine(raw_affinity or fallback_role)
+    raw_tags = rec.get("tags") or rec.get("applicability_task_families") or ()
+    if isinstance(raw_tags, str):
+        tag_list = [raw_tags.strip()] if raw_tags.strip() else []
+    elif isinstance(raw_tags, (list, tuple, set, frozenset)):
+        tag_list = [str(t).strip() for t in raw_tags if str(t).strip()]
+    else:
+        tag_list = []
+    overlay_dict: dict[str, Any] = {
+        "role": core_role,
+        "instructions": str(instructions),
+        "version": str(rec.get("version") or "1.0"),
+        "tags": tag_list,
+    }
+    mc = rec.get("max_chars")
+    if isinstance(mc, int) and not isinstance(mc, bool) and mc > 0:
+        overlay_dict["max_chars"] = mc
+    oid = str(rec.get("overlay_id") or "").strip()
+    return overlay_dict, oid
+
+
+def _resolve_auto_specialist_overlay(
+    *,
+    ops_dir: pathlib.Path | None,
+    role: str,
+    task_family: str = "",
+    tags: list[str] | tuple[str, ...] = (),
+    explicit_overlay: Any = None,
+    spec_info: Mapping[str, Any] | None = None,
+    disabled: bool = False,
+) -> tuple[Any, str]:
+    """Fail-open resolution of promoted ACTIVE specialist overlay for PCP injection."""
+    if explicit_overlay is not None:
+        oid = str(explicit_overlay.get("overlay_id", "")) if isinstance(explicit_overlay, dict) else ""
+        return explicit_overlay, oid
+    if disabled or os.environ.get("FRACTALPUS_DISABLE_AUTO_OVERLAY", "").strip() == "1":
+        return None, ""
+    try:
+        if isinstance(spec_info, Mapping):
+            direct_ov = spec_info.get("overlay")
+            if isinstance(direct_ov, Mapping):
+                converted = _overlay_record_to_pcp_dict(direct_ov, role)
+                if converted is not None:
+                    return converted
+
+        latest_by_id: dict[str, tuple[int, dict[str, Any]]] = {}
+        if ops_dir is not None:
+            overlays_path = pathlib.Path(ops_dir) / "specialization" / "overlays.jsonl"
+            if overlays_path.is_file():
+                with overlays_path.open("r", encoding="utf-8", errors="replace") as fh:
+                    for idx, raw_line in enumerate(fh):
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        try:
+                            rec = json.loads(line)
+                        except Exception:
+                            continue
+                        if not isinstance(rec, dict):
+                            continue
+                        rec_oid = str(rec.get("overlay_id") or "").strip()
+                        key = rec_oid if rec_oid else f"__anon_{idx}"
+                        latest_by_id[key] = (idx, rec)
+
+        if not latest_by_id:
+            return None, ""
+
+        now_utc = datetime.now(timezone.utc)
+        active_by_id: dict[str, tuple[int, dict[str, Any]]] = {}
+        for key, (idx, rec) in latest_by_id.items():
+            if str(rec.get("state", "")).strip().upper() != "ACTIVE":
+                continue
+            if _is_overlay_record_expired(rec, now_utc):
+                continue
+            instructions = rec.get("instructions")
+            if not isinstance(instructions, str) or not instructions.strip():
+                continue
+            active_by_id[key] = (idx, rec)
+
+        if not active_by_id:
+            return None, ""
+
+        if isinstance(spec_info, Mapping):
+            chosen_candidates: list[str] = []
+            single_chosen = str(spec_info.get("chosen_overlay_id") or "").strip()
+            if single_chosen:
+                chosen_candidates.append(single_chosen)
+            raw_chosen_ids = spec_info.get("chosen_overlay_ids")
+            if isinstance(raw_chosen_ids, (list, tuple)):
+                for item in raw_chosen_ids:
+                    cid_s = str(item or "").strip()
+                    if cid_s and cid_s not in chosen_candidates:
+                        chosen_candidates.append(cid_s)
+            for chosen_id in chosen_candidates:
+                matched = active_by_id.get(chosen_id)
+                if matched is not None:
+                    converted = _overlay_record_to_pcp_dict(matched[1], role)
+                    if converted is not None:
+                        return converted
+
+        norm_role = normalize_composable_role(role)
+        core_target_role = _map_role_for_pcp_engine(role)
+        tf_norm = str(task_family or "").strip().lower()
+        tag_set = {str(t).strip().lower() for t in (tags or ()) if str(t).strip()}
+
+        best_score: tuple[int, int, int] | None = None
+        best_rec: dict[str, Any] | None = None
+        for idx, rec in active_by_id.values():
+            rec_role_raw = str(rec.get("base_role_affinity") or rec.get("role") or "").strip()
+            if not rec_role_raw:
+                continue
+            rec_norm = normalize_composable_role(rec_role_raw)
+            rec_core = _map_role_for_pcp_engine(rec_role_raw)
+            if rec_norm != norm_role and rec_core != core_target_role:
+                continue
+            raw_fams = rec.get("applicability_task_families") or ()
+            if isinstance(raw_fams, str):
+                raw_fams = (raw_fams,)
+            fam_set = (
+                {str(f).strip().lower() for f in raw_fams if str(f).strip()}
+                if isinstance(raw_fams, (list, tuple, set, frozenset))
+                else set()
+            )
+            family_match = bool(tf_norm and tf_norm in fam_set)
+            tag_match = bool(tag_set and (fam_set & tag_set))
+            match_tier = 2 if family_match else (1 if tag_match else 0)
+            exact_role_bonus = 1 if rec_norm == norm_role else 0
+            score = (match_tier, exact_role_bonus, idx)
+            if best_score is None or score > best_score:
+                best_score = score
+                best_rec = rec
+
+        if best_rec is None:
+            return None, ""
+        converted = _overlay_record_to_pcp_dict(best_rec, role)
+        return converted if converted is not None else (None, "")
+    except Exception:
+        return None, ""
+
+
 def _render_launch_pcp_hashes(
     *,
     card: dict[str, Any],
@@ -578,6 +742,7 @@ def _render_launch_pcp_hashes(
     render_fn = getattr(pcp_engine, "render_pcp", None)
     if not callable(render_fn):
         return {}
+    rendered: Any = None
     try:
         rendered = render_fn(
             card=card,
@@ -585,18 +750,29 @@ def _render_launch_pcp_hashes(
             workspace_root=workspace_root,
             overlay=overlay,
         )
-        if not isinstance(rendered, dict):
-            return {}
-        out: dict[str, str] = {}
-        psha = str(rendered.get("prompt_sha256") or "").strip()
-        if psha:
-            out["prompt_sha256"] = psha
-        osha = str(rendered.get("overlay_receipt_sha256") or "").strip()
-        if osha:
-            out["overlay_receipt_sha256"] = osha
-        return out
     except Exception:
+        if overlay is not None:
+            try:
+                rendered = render_fn(
+                    card=card,
+                    card_source="launch",
+                    workspace_root=workspace_root,
+                    overlay=None,
+                )
+            except Exception:
+                return {}
+        else:
+            return {}
+    if not isinstance(rendered, dict):
         return {}
+    out: dict[str, str] = {}
+    psha = str(rendered.get("prompt_sha256") or "").strip()
+    if psha:
+        out["prompt_sha256"] = psha
+    osha = str(rendered.get("overlay_receipt_sha256") or "").strip()
+    if osha:
+        out["overlay_receipt_sha256"] = osha
+    return out
 
 
 def _build_and_save_shift_capsule(
@@ -4649,17 +4825,28 @@ def cmd_launch(args: argparse.Namespace) -> int:
                 card_extra["no_gh_issue"] = True
             if entry.get("budget_reservation_id"):
                 card_extra["budget_reservation_id"] = str(entry["budget_reservation_id"])
+            task_family_val = str(entry.get("task_family") or lane["epic_val"] or "general")
+            effective_overlay, auto_overlay_id = _resolve_auto_specialist_overlay(
+                ops_dir=budget_ops_dir,
+                role=pcp_role,
+                task_family=task_family_val,
+                tags=lane["tags"],
+                explicit_overlay=entry.get("overlay"),
+                disabled=bool(getattr(args, "no_auto_overlay", False)),
+            )
             pcp_hashes = _render_launch_pcp_hashes(
                 card=card_obj,
                 workspace_root=resolved_cwd,
-                overlay=entry.get("overlay"),
+                overlay=effective_overlay,
             )
             card_extra.update(pcp_hashes)
+            if pcp_hashes.get("overlay_receipt_sha256") and auto_overlay_id:
+                card_extra["auto_overlay_id"] = auto_overlay_id
             spec_info = _record_launch_specialization(
                 ops_dir=budget_ops_dir,
                 conversation_id=cid,
                 task_text=lane["brief_text"],
-                task_family=str(entry.get("task_family") or lane["epic_val"] or "general"),
+                task_family=task_family_val,
                 level=pcp_level,
                 role=pcp_role,
                 tags=lane["tags"],
@@ -5149,17 +5336,28 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
         card_extra["no_gh_issue"] = True
     if rec.get("budget_reservation_id"):
         card_extra["budget_reservation_id"] = str(rec["budget_reservation_id"])
+    task_family_val = str(epic_val or "general")
+    effective_overlay, auto_overlay_id = _resolve_auto_specialist_overlay(
+        ops_dir=budget_ops_dir,
+        role=pcp_role,
+        task_family=task_family_val,
+        tags=tags,
+        explicit_overlay=getattr(args, "overlay", None),
+        disabled=bool(getattr(args, "no_auto_overlay", False)),
+    )
     pcp_hashes = _render_launch_pcp_hashes(
         card=card_obj,
         workspace_root=resolved_cwd,
-        overlay=getattr(args, "overlay", None),
+        overlay=effective_overlay,
     )
     card_extra.update(pcp_hashes)
+    if pcp_hashes.get("overlay_receipt_sha256") and auto_overlay_id:
+        card_extra["auto_overlay_id"] = auto_overlay_id
     spec_info = _record_launch_specialization(
         ops_dir=budget_ops_dir,
         conversation_id=cid,
         task_text=brief_text,
-        task_family=str(epic_val or "general"),
+        task_family=task_family_val,
         level=pcp_level,
         role=pcp_role,
         tags=tags,
@@ -8862,6 +9060,7 @@ def main() -> int:
     p_launch.add_argument("--allow-glob-overlap", action="store_true", help="Bypass pre-flight owned_globs overlap rejection")
     p_launch.add_argument("--strict-topology", action="store_true", help="Fail closed (exit 2) when Brooks's Law topology warnings are detected")
     p_launch.add_argument("--no-jev", action="store_true", help="Disable Jev System-1 scoring in stigmergic bridge and specialization selector")
+    p_launch.add_argument("--no-auto-overlay", action="store_true", help="Disable fail-open automatic specialist overlay injection")
     p_launch.add_argument("--disk-warn-gb", type=float, default=None, help="Override disk guard warning threshold in GB")
     p_launch.add_argument("--disk-block-gb", type=float, default=None, help="Override disk guard block threshold in GB")
     p_launch.add_argument("--ignore-disk-guard", action="store_true", default=False, help="Downgrade disk guard block to a warning and proceed")
@@ -8901,6 +9100,7 @@ def main() -> int:
     p_one.add_argument("--no-gh-issue", action="store_true", help="Bypass GitHub Epic/Issue binding requirement strictly for repo-meta chores")
     p_one.add_argument("--allow-peer-takeover", action="store_true", help="Explicitly allow binding a peer-swarm-labeled ticket ONLY after operator reassignment")
     p_one.add_argument("--no-jev", action="store_true", help="Disable Jev System-1 scoring in stigmergic bridge and specialization selector")
+    p_one.add_argument("--no-auto-overlay", action="store_true", help="Disable fail-open automatic specialist overlay injection")
     p_one.add_argument("--disk-warn-gb", type=float, default=None, help="Override disk guard warning threshold in GB")
     p_one.add_argument("--disk-block-gb", type=float, default=None, help="Override disk guard block threshold in GB")
     p_one.add_argument("--ignore-disk-guard", action="store_true", default=False, help="Downgrade disk guard block to a warning and proceed")
@@ -8936,6 +9136,7 @@ def main() -> int:
     p_sniper.add_argument("--no-gh-issue", action="store_true")
     p_sniper.add_argument("--allow-peer-takeover", action="store_true")
     p_sniper.add_argument("--no-jev", action="store_true", help="Disable Jev System-1 scoring in stigmergic bridge and specialization selector")
+    p_sniper.add_argument("--no-auto-overlay", action="store_true", help="Disable fail-open automatic specialist overlay injection")
     p_sniper.add_argument("--disk-warn-gb", type=float, default=None, help="Override disk guard warning threshold in GB")
     p_sniper.add_argument("--disk-block-gb", type=float, default=None, help="Override disk guard block threshold in GB")
     p_sniper.add_argument("--ignore-disk-guard", action="store_true", default=False, help="Downgrade disk guard block to a warning and proceed")

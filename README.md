@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="#license"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-6d28d9?style=flat-square&amp;labelColor=0f172a" /></a>
-  <img alt="Version: 3.4.1" src="https://img.shields.io/badge/version-3.4.1-7e22ce?style=flat-square&amp;labelColor=0f172a" />
+  <img alt="Version: 3.5.0" src="https://img.shields.io/badge/version-3.5.0-7e22ce?style=flat-square&amp;labelColor=0f172a" />
   <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-0e7490?style=flat-square&amp;labelColor=0f172a" />
   <img alt="Dependencies: zero" src="https://img.shields.io/badge/dependencies-zero-047857?style=flat-square&amp;labelColor=0f172a" />
   <a href="llms.txt"><img alt="Agent-Native: llms.txt" src="https://img.shields.io/badge/agent--native-llms.txt-6b21a8?style=flat-square&amp;labelColor=0f172a" /></a>
@@ -25,7 +25,7 @@
 
 ```bash
 pip install \
-  https://github.com/josh-p-dev/Fractalpus/releases/download/v3.4.1/fractalpus-3.4.1-py3-none-any.whl
+  https://github.com/josh-p-dev/Fractalpus/releases/download/v3.5.0/fractalpus-3.5.0-py3-none-any.whl
 fractalpus install --mode copy
 fractalpus init --auto
 fractalpus v3-status
@@ -40,7 +40,7 @@ fractalpus v3-status
 
 Single-thread AI chat feels fast for twenty minutes — then context rots, edits collide on the same files, and frontier quota burns down on boilerplate. **Fractalpus turns one chat into a self-verifying, parallel engineering org inside your repository.**
 
-| Normal AI Chat | Fractalpus `v3.4.1` |
+| Normal AI Chat | Fractalpus `v3.5.0` |
 | :--- | :--- |
 | **Context rot degrades long runs** — requirements fade as the window fills. | **Lossless `/pcp` shift relay** — auto-rotates before compaction using a compiled `5×9` DRY PCP matrix and digest-verified `ShiftCapsuleV1` handoffs. |
 | **One slow sequential loop** editing one file at a time. | **Strictly disjoint parallel arms** — `L0 → L1 → L2 → L3 → /swarm` fans out behind mechanical `owned_globs` locks, while `<=10`-file fixes take the 1-hop sniper fast path. |
@@ -89,7 +89,7 @@ Zero runtime dependencies. Python `3.10+`. Works inside any existing repository 
 ### Step 1 — Install & Initialize
 
 ```bash
-pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v3.4.1/fractalpus-3.4.1-py3-none-any.whl
+pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v3.5.0/fractalpus-3.5.0-py3-none-any.whl
 # Or track main: pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
 fractalpus install --mode copy
 fractalpus init --auto

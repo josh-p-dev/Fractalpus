@@ -1,0 +1,2171 @@
+"""Universal Ghost Hands facade unifying Tier A/B policy, web swarm, desktop, and vision.
+
+Provides :class:`GhostHandsConfig` and :class:`GhostHands` over pure Python 3.10+
+stdlib plus internal ``fractalpus.cul.*`` modules.
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import importlib
+import inspect
+import json
+import logging
+import socket
+import sys
+import threading
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote_plus, urlparse, urlsplit
+
+from fractalpus.cul.cdp_channel import CDPChannelManager
+from fractalpus.cul.errors import (
+    AuthGateError,
+    KillSwitchError,
+    PermissionDeniedError,
+)
+from fractalpus.cul.hybrid_dispatch import HybridDispatcher
+from fractalpus.cul.jev_vision_pyramid import JevVisualPyramid
+from fractalpus.cul.modality_router import CulModalityRouter
+from fractalpus.cul.native_bridge import NativeBridge
+from fractalpus.cul.native_probe import resolve_cul_cli_binary
+from fractalpus.cul.tier_policy import (
+    _AUTH_CONTEXT_FLAGS,
+    ActionTier,
+    PolicyDecision,
+    TierPolicy,
+    fence_untrusted_web_content,
+)
+
+logger = logging.getLogger(__name__)
+
+VALID_BROWSER_MODES: frozenset[str] = frozenset(
+    {"auto_dual", "attach_user", "persistent_swarm"}
+)
+VALID_DESKTOP_TIERS: frozenset[str] = frozenset(
+    {"isolated_hdesk", "watchable_vd", "foreground_copilot"}
+)
+MODALITY_CASCADE: tuple[str, ...] = (
+    "dom_axtree",
+    "uia",
+    "dxgi_printwindow",
+    "jev_vision_pyramid",
+)
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_SIBLING_BRIDGES: tuple[str, ...] = (
+    "desktop_matrix",
+    "real_browser_bridge",
+    "web_swarm",
+)
+_MAX_SWARM_TABS = 32
+_CDP_PROBE_TIMEOUT_SEC = 0.12
+_VISUAL_DESKTOP_KEYWORDS: frozenset[str] = frozenset(
+    {"capture", "screenshot", "dxgi", "printwindow", "pixel", "visual", "frame"}
+)
+_COMPUTER_SURFACES: frozenset[str] = frozenset({"desktop", "computer"})
+_ZERO_AXTREE_FLAGS: tuple[str, ...] = (
+    "zero_axtree",
+    "pixel_only",
+    "directx",
+    "opengl",
+    "canvas",
+    "game",
+    "force_vision",
+    "occluded",
+    "unlabelled",
+    "uia_tree_empty",
+    "axtree_empty",
+)
+_DESKTOP_PIXEL_ONLY_CASCADE: tuple[str, ...] = (
+    "uia",
+    "dxgi_printwindow",
+    "jev_vision_pyramid",
+)
+_CONTENT_KEYS: tuple[str, ...] = ("content", "payload", "text", "body", "html", "summary")
+_TAB_STRUCTURAL_KEYS: frozenset[str] = frozenset(
+    {"url", "target", "action", "context", "query"}
+)
+_ACTION_STRUCTURAL_KEYS: frozenset[str] = frozenset({"action", "name", "type", "context"})
+_PRIVILEGED_CONTEXT_KEYS: frozenset[str] = frozenset(
+    {"is_local_or_staging", "copilot_armed", "allow_all_origins"}
+)
+
+__all__ = [
+    "GhostHandsConfig",
+    "GhostHands",
+    "VALID_BROWSER_MODES",
+    "VALID_DESKTOP_TIERS",
+    "MODALITY_CASCADE",
+]
+
+
+@dataclass
+class GhostHandsConfig:
+    """Configuration for the universal :class:`GhostHands` facade."""
+
+    repo_root: Path | str = "."
+    autonomic_default: bool = True
+    default_max_tabs: int = 16
+    default_browser_mode: str = "auto_dual"
+    default_desktop_tier: str = "isolated_hdesk"
+    kill_switch_path: str = ".ops/cul_kill_switch"
+    outcomes_log_path: str = ".ops/cul_outcomes.jsonl"
+    cdp_host: str = "127.0.0.1"
+    cdp_port: int = 9222
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _resolve_repo_path(raw: str | Path, repo_root: Path) -> Path:
+    candidate = Path(raw)
+    return candidate if candidate.is_absolute() else repo_root / candidate
+
+
+def _load_sibling_module(module_name: str) -> Any | None:
+    """Lazily import an optional sibling module, returning ``None`` if absent."""
+    try:
+        return importlib.import_module(module_name)
+    except (ImportError, ModuleNotFoundError):
+        return None
+
+
+def _is_loopback_host(host: str) -> bool:
+    cleaned = str(host or "").strip().strip("[]").lower()
+    return cleaned in _LOOPBACK_HOSTS
+
+
+def _probe_loopback_cdp(
+    host: str,
+    port: int,
+    *,
+    timeout: float = _CDP_PROBE_TIMEOUT_SEC,
+) -> bool:
+    """Check if a loopback CDP TCP port is accepting connections."""
+    if not _is_loopback_host(host):
+        return False
+    try:
+        port_num = int(port)
+    except (TypeError, ValueError):
+        return False
+    if not (1 <= port_num <= 65535):
+        return False
+    clean_host = str(host).strip().strip("[]").lower()
+    try:
+        with socket.create_connection((clean_host, port_num), timeout=timeout):
+            return True
+    except (OSError, ValueError):
+        return False
+
+
+def _looks_like_url(value: str) -> bool:
+    lowered = value.strip().lower()
+    return lowered.startswith(("http://", "https://", "file://"))
+
+
+def _origin_from_target(target: str) -> str:
+    parsed = urlparse(target.strip())
+    if parsed.scheme and parsed.netloc:
+        return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+    return "http://127.0.0.1"
+
+
+def _extract_raw_text(payload: Any) -> str:
+    if payload is None:
+        return ""
+    if isinstance(payload, str):
+        return payload
+    if isinstance(payload, Mapping):
+        for key in _CONTENT_KEYS:
+            if key in payload and payload[key] is not None:
+                val = payload[key]
+                if isinstance(val, str):
+                    return val
+                return json.dumps(val, ensure_ascii=False, default=str)
+        return json.dumps(dict(payload), ensure_ascii=False, default=str)
+    return str(payload)
+
+
+def _ensure_fenced_content(raw_payload: Any, *, source_url: str) -> str:
+    raw_text = _extract_raw_text(raw_payload)
+    return fence_untrusted_web_content(raw_text, source_url=source_url)
+
+
+def _invoke_with_signature(
+    fn: Callable[..., Any],
+    positional_candidates: Sequence[Any],
+    keyword_map: Mapping[str, Any],
+    single_dict_arg: Any,
+) -> Any:
+    """Invoke *fn* matching its declared signature without masking internal errors."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(single_dict_arg)
+
+    params = list(sig.parameters.values())
+    positional_params = [
+        p
+        for p in params
+        if p.kind
+        in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
+    ]
+    has_var_pos = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+    kw_only_params = [p for p in params if p.kind == inspect.Parameter.KEYWORD_ONLY]
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+
+    if not positional_params and not has_var_pos:
+        if has_var_kw:
+            return fn(**dict(keyword_map))
+        kwargs = {p.name: keyword_map[p.name] for p in kw_only_params if p.name in keyword_map}
+        return fn(**kwargs)
+
+    required_pos = sum(
+        1 for p in positional_params if p.default is inspect.Parameter.empty
+    )
+    n_pos = len(positional_params)
+    if has_var_pos and required_pos <= 1:
+        return fn(single_dict_arg)
+    if n_pos == 1:
+        return fn(single_dict_arg)
+    if n_pos >= len(positional_candidates) or (
+        required_pos >= len(positional_candidates)
+    ):
+        return fn(*positional_candidates)
+    return fn(*positional_candidates[:n_pos])
+
+
+def _kill_switch_handoff(
+    decision: PolicyDecision,
+    *,
+    action: str,
+    target: str,
+) -> dict[str, Any]:
+    return {
+        "rule_id": decision.rule_id,
+        "reason": decision.reason,
+        "requires_human_handoff": True,
+        "scope_isolated": True,
+        "tier": decision.tier,
+        "action": action,
+        "target": target,
+        "handoff_hint": decision.handoff_hint,
+        "policy": decision.to_dict(),
+    }
+
+
+def _tier_b_handoff(decision: PolicyDecision) -> dict[str, Any]:
+    return {
+        "rule_id": decision.rule_id,
+        "reason": decision.reason,
+        "requires_human_handoff": True,
+        "scope_isolated": True,
+        "tier": decision.tier,
+        "action": decision.action,
+        "target": decision.target,
+        "surface": decision.surface,
+        "handoff_hint": decision.handoff_hint,
+        "policy": decision.to_dict(),
+    }
+
+
+def _has_zero_axtree_flag(mapping: Mapping[str, Any] | None) -> bool:
+    """Return True if *mapping* declares any zero-AXTree / pixel-only trigger flag."""
+    if not isinstance(mapping, Mapping):
+        return False
+    return any(bool(mapping.get(flag)) for flag in _ZERO_AXTREE_FLAGS)
+
+
+def _is_visual_desktop_action(action_name: str) -> bool:
+    lowered = str(action_name or "").lower()
+    return any(kw in lowered for kw in _VISUAL_DESKTOP_KEYWORDS)
+
+
+def _extract_action_name(raw_action: str | Mapping[str, Any]) -> str:
+    if isinstance(raw_action, str):
+        return raw_action.strip()
+    if isinstance(raw_action, Mapping):
+        return str(
+            raw_action.get("action")
+            or raw_action.get("name")
+            or raw_action.get("type")
+            or ""
+        ).strip()
+    return ""
+
+
+def _backend_reports_empty_axtree(output: Any) -> bool:
+    """Detect whether a UIA/desktop backend response reports an empty AXTree."""
+    if not isinstance(output, Mapping):
+        return False
+    if any(
+        bool(output.get(flag))
+        for flag in ("uia_empty", "uia_tree_empty", "axtree_empty", "empty_axtree")
+    ):
+        return True
+    nodes = output.get("axtree_nodes")
+    if isinstance(nodes, int) and not isinstance(nodes, bool) and nodes == 0:
+        return True
+    if "axtree" in output:
+        tree = output.get("axtree")
+        if tree is None:
+            return True
+        if (
+            isinstance(tree, Sequence)
+            and not isinstance(tree, (str, bytes))
+            and len(tree) == 0
+        ):
+            return True
+    return False
+
+
+class GhostHands:
+    """Universal autonomic facade over TierPolicy, browser swarm, desktop, and vision."""
+
+    def __init__(
+        self,
+        config: GhostHandsConfig | None = None,
+        *,
+        policy: TierPolicy | None = None,
+        cdp_manager: CDPChannelManager | None = None,
+        hybrid_dispatcher: HybridDispatcher | None = None,
+        modality_router: CulModalityRouter | None = None,
+        vision_pyramid: JevVisualPyramid | None = None,
+        native_bridge: NativeBridge | None = None,
+    ) -> None:
+        self.config = config if config is not None else GhostHandsConfig()
+        self.repo_root = Path(self.config.repo_root)
+        self._kill_switch_path = _resolve_repo_path(
+            self.config.kill_switch_path, self.repo_root
+        )
+        self._outcomes_log_path = _resolve_repo_path(
+            self.config.outcomes_log_path, self.repo_root
+        )
+        self.policy = (
+            policy
+            if policy is not None
+            else TierPolicy(
+                repo_root=self.repo_root,
+                kill_switch_path=self._kill_switch_path,
+            )
+        )
+        self.cdp_manager = cdp_manager
+        self.hybrid_dispatcher = hybrid_dispatcher
+        self.modality_router = modality_router
+        self.vision_pyramid = vision_pyramid
+        self.native_bridge = native_bridge
+        self._log_lock = threading.Lock()
+
+    def _append_outcome(self, record: Mapping[str, Any]) -> None:
+        """Append a JSONL outcome receipt without failing callers on logging errors."""
+        line = json.dumps(dict(record), ensure_ascii=False, default=str) + "\n"
+        with self._log_lock:
+            try:
+                self._outcomes_log_path.parent.mkdir(parents=True, exist_ok=True)
+                with self._outcomes_log_path.open("a", encoding="utf-8") as fh:
+                    fh.write(line)
+            except OSError as exc:
+                logger.warning(
+                    "Failed to append CUL outcome receipt to %s: %s",
+                    self._outcomes_log_path,
+                    exc,
+                )
+
+    def _normalize_browser_targets(
+        self,
+        targets_or_query: str | Sequence[str | Mapping[str, Any]],
+        *,
+        action: str,
+        base_context: Mapping[str, Any],
+    ) -> list[dict[str, Any]]:
+        def _from_string(raw_item: str) -> dict[str, Any]:
+            cleaned = raw_item.strip()
+            if _looks_like_url(cleaned):
+                return {
+                    "url": cleaned,
+                    "target": cleaned,
+                    "action": action,
+                    "context": dict(base_context),
+                }
+            search_url = f"https://search.local/?q={quote_plus(cleaned)}"
+            tab_action = "search" if action == "browse" else action
+            return {
+                "query": cleaned,
+                "url": search_url,
+                "target": search_url,
+                "action": tab_action,
+                "context": dict(base_context),
+            }
+
+        if isinstance(targets_or_query, str):
+            return [_from_string(targets_or_query)]
+
+        tabs: list[dict[str, Any]] = []
+        for item in targets_or_query:
+            if isinstance(item, str):
+                tabs.append(_from_string(item))
+            elif isinstance(item, Mapping):
+                raw_query = item.get("query")
+                raw_url = item.get("url")
+                raw_target = item.get("target")
+                if raw_url is not None and str(raw_url).strip():
+                    target = str(raw_url).strip()
+                    url = target
+                elif raw_target is not None and str(raw_target).strip():
+                    target = str(raw_target).strip()
+                    url = target if _looks_like_url(target) else ""
+                elif raw_query is not None and str(raw_query).strip():
+                    q_str = str(raw_query).strip()
+                    url = f"https://search.local/?q={quote_plus(q_str)}"
+                    target = url
+                else:
+                    target = ""
+                    url = ""
+
+                tab_action = str(item.get("action") or (
+                    "search" if raw_query is not None and raw_url is None and action == "browse" else action
+                ))
+                merged_ctx = dict(base_context)
+                for key, val in item.items():
+                    if (
+                        key not in _TAB_STRUCTURAL_KEYS
+                        and key not in _PRIVILEGED_CONTEXT_KEYS
+                    ):
+                        merged_ctx[key] = val
+                item_ctx = item.get("context")
+                if isinstance(item_ctx, Mapping):
+                    for key, val in item_ctx.items():
+                        if key not in _PRIVILEGED_CONTEXT_KEYS:
+                            merged_ctx[key] = val
+                for flag in _AUTH_CONTEXT_FLAGS:
+                    if base_context.get(flag) or item.get(flag):
+                        merged_ctx[flag] = True
+
+                entry: dict[str, Any] = {
+                    "url": url or target,
+                    "target": target,
+                    "action": tab_action,
+                    "context": merged_ctx,
+                }
+                if raw_query is not None:
+                    entry["query"] = str(raw_query)
+                tabs.append(entry)
+            else:
+                raise TypeError(
+                    f"Unsupported browser target entry type: {type(item).__name__}"
+                )
+        return tabs
+
+    def _run_web_tab(
+        self,
+        idx: int,
+        tab: dict[str, Any],
+        *,
+        mode: str,
+        transport: Callable[..., Any] | None,
+    ) -> tuple[str, Any]:
+        """Delegate a single Tier A browser tab across configured backends."""
+        target = str(tab.get("target") or tab.get("url") or "")
+        tab_action = str(tab.get("action") or "browse")
+        tab_ctx = dict(tab.get("context") or {})
+        kw_map = {
+            "tab": tab,
+            "target": target,
+            "action": tab_action,
+            "mode": mode,
+            "context": tab_ctx,
+        }
+        pos_args = (target, tab_action, mode, tab_ctx)
+
+        if transport is not None:
+            return "transport", _invoke_with_signature(transport, pos_args, kw_map, tab)
+
+        web_swarm_mod = _load_sibling_module("fractalpus.cul.web_swarm")
+        if web_swarm_mod is not None:
+            for attr in ("run_swarm_tab", "browse_tab", "execute_tab"):
+                runner = getattr(web_swarm_mod, attr, None)
+                if callable(runner):
+                    return "web_swarm", _invoke_with_signature(
+                        runner, pos_args, kw_map, tab
+                    )
+            swarm_cls = getattr(web_swarm_mod, "WebSwarm", None)
+            if inspect.isclass(swarm_cls):
+                for method_name in ("run_swarm_tab", "browse_tab", "run_tab"):
+                    if callable(getattr(swarm_cls, method_name, None)):
+                        try:
+                            swarm_inst = swarm_cls(repo_root=self.repo_root)
+                        except TypeError:
+                            try:
+                                swarm_inst = swarm_cls()
+                            except TypeError:
+                                break
+                        runner = getattr(swarm_inst, method_name)
+                        return "web_swarm", _invoke_with_signature(
+                            runner, pos_args, kw_map, tab
+                        )
+
+        real_browser_mod = _load_sibling_module("fractalpus.cul.real_browser_bridge")
+        if real_browser_mod is not None:
+            for attr in ("browse_tab", "fetch_tab", "run_tab", "execute_tab"):
+                runner = getattr(real_browser_mod, attr, None)
+                if callable(runner):
+                    return "real_browser_bridge", _invoke_with_signature(
+                        runner, pos_args, kw_map, tab
+                    )
+            bridge_cls = getattr(real_browser_mod, "RealBrowserBridge", None)
+            if inspect.isclass(bridge_cls):
+                for method_name in ("browse_tab", "fetch_tab", "run_tab", "execute_tab"):
+                    if callable(getattr(bridge_cls, method_name, None)):
+                        try:
+                            bridge_inst = bridge_cls(repo_root=self.repo_root)
+                        except TypeError:
+                            try:
+                                bridge_inst = bridge_cls()
+                            except TypeError:
+                                break
+                        runner = getattr(bridge_inst, method_name)
+                        return "real_browser_bridge", _invoke_with_signature(
+                            runner, pos_args, kw_map, tab
+                        )
+
+        if self.hybrid_dispatcher is not None:
+            receipt = self.hybrid_dispatcher.dispatch(
+                tab=f"tab-{idx}",
+                target=target,
+                origin=_origin_from_target(target),
+            )
+            return "hybrid_dispatcher", receipt.to_dict()
+
+        if self.cdp_manager is not None and hasattr(self.cdp_manager, "list_tabs"):
+            registered = self.cdp_manager.list_tabs()
+            return "cdp_manager", {
+                "ok": True,
+                "target": target,
+                "action": tab_action,
+                "mode": mode,
+                "registered_tabs": len(registered),
+                "content": f"CDP channel ready for {target} (action={tab_action}, mode={mode})",
+            }
+
+        return "local_dispatch", {
+            "ok": True,
+            "url": tab.get("url", target),
+            "target": target,
+            "action": tab_action,
+            "mode": mode,
+            "content": (
+                f"Prepared autonomous browser dispatch for {target} "
+                f"(action={tab_action}, mode={mode})"
+            ),
+        }
+
+    def browse_swarm(
+        self,
+        targets_or_query: str | Sequence[str | Mapping[str, Any]],
+        max_tabs: int | None = None,
+        mode: str | None = None,
+        *,
+        action: str = "browse",
+        context: Mapping[str, Any] | None = None,
+        transport: Callable[..., Any] | None = None,
+        _prechecked_decision: PolicyDecision | None = None,
+        _skip_outcome_log: bool = False,
+    ) -> dict[str, Any]:
+        """Execute a policy-gated parallel browser swarm over URLs or queries."""
+        t0 = time.perf_counter()
+        effective_mode = (
+            self.config.default_browser_mode if mode is None else str(mode)
+        )
+        if effective_mode not in VALID_BROWSER_MODES:
+            raise ValueError(
+                f"Invalid browser mode {effective_mode!r}; "
+                f"expected one of {sorted(VALID_BROWSER_MODES)}"
+            )
+
+        raw_max_tabs = self.config.default_max_tabs if max_tabs is None else max_tabs
+        capped_max_tabs = max(1, min(int(raw_max_tabs), _MAX_SWARM_TABS))
+
+        if isinstance(targets_or_query, str) and targets_or_query.strip() == "":
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            if not _skip_outcome_log:
+                self._append_outcome(
+                    {
+                        "timestamp_utc": _utc_now_iso(),
+                        "method": "browse_swarm",
+                        "mode": effective_mode,
+                        "max_tabs": capped_max_tabs,
+                        "executed_count": 0,
+                        "paused_tier_b_count": 0,
+                        "abstained": False,
+                        "backend_used": "none",
+                        "latency_ms": latency_ms,
+                    }
+                )
+            return {
+                "ok": True,
+                "mode": effective_mode,
+                "max_tabs": capped_max_tabs,
+                "tabs": [],
+                "executed_count": 0,
+                "paused_tier_b_count": 0,
+                "handoffs": [],
+                "backend_used": "none",
+                "abstained": False,
+                "latency_ms": latency_ms,
+            }
+
+        base_context = dict(context) if context is not None else {}
+
+        normalized_tabs = self._normalize_browser_targets(
+            targets_or_query, action=action, base_context=base_context
+        )[:capped_max_tabs]
+
+        if self.policy.is_kill_switch_engaged():
+            first_target = normalized_tabs[0]["target"] if normalized_tabs else ""
+            decision = self.policy.evaluate(
+                action, first_target, surface="browser", context=base_context
+            )
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            handoffs = [
+                _kill_switch_handoff(decision, action=action, target=first_target)
+            ]
+            if not _skip_outcome_log:
+                self._append_outcome(
+                    {
+                        "timestamp_utc": _utc_now_iso(),
+                        "method": "browse_swarm",
+                        "mode": effective_mode,
+                        "max_tabs": capped_max_tabs,
+                        "executed_count": 0,
+                        "paused_tier_b_count": 0,
+                        "abstained": True,
+                        "backend_used": "kill_switch",
+                        "latency_ms": latency_ms,
+                    }
+                )
+            return {
+                "ok": False,
+                "mode": effective_mode,
+                "max_tabs": capped_max_tabs,
+                "tabs": [],
+                "executed_count": 0,
+                "paused_tier_b_count": 0,
+                "handoffs": handoffs,
+                "backend_used": "kill_switch",
+                "abstained": True,
+                "reason": "KILL_SWITCH_ENGAGED",
+                "latency_ms": latency_ms,
+            }
+
+        tab_results: list[dict[str, Any] | None] = [None] * len(normalized_tabs)
+        tier_a_tasks: list[tuple[int, dict[str, Any], PolicyDecision]] = []
+        handoffs: list[dict[str, Any]] = []
+        paused_tier_b_count = 0
+        abstained = False
+        reason: str | None = None
+
+        for idx, tab in enumerate(normalized_tabs):
+            if (
+                _prechecked_decision is not None
+                and idx == 0
+                and len(normalized_tabs) == 1
+                and _prechecked_decision.action == tab["action"]
+            ):
+                decision = _prechecked_decision
+            else:
+                decision = self.policy.evaluate(
+                    tab["action"],
+                    tab["target"],
+                    surface="browser",
+                    context=tab["context"],
+                )
+            if decision.kill_switch_engaged:
+                abstained = True
+                reason = "KILL_SWITCH_ENGAGED"
+                handoffs.append(
+                    _kill_switch_handoff(
+                        decision, action=tab["action"], target=tab["target"]
+                    )
+                )
+                tab_results[idx] = {
+                    "index": idx,
+                    "target": tab["target"],
+                    "url": tab.get("url", tab["target"]),
+                    "action": tab["action"],
+                    "status": "blocked_kill_switch",
+                    "allowed": False,
+                    "requires_human_handoff": True,
+                    "scope_isolated": True,
+                    "tier": decision.tier,
+                    "rule_id": decision.rule_id,
+                    "reason": decision.reason,
+                    "handoff_hint": decision.handoff_hint,
+                    "policy": decision.to_dict(),
+                }
+                break
+
+            if (
+                decision.tier == ActionTier.TIER_B_HUMAN_CONFIRM.value
+                or not decision.allowed
+            ):
+                paused_tier_b_count += 1
+                handoffs.append(_tier_b_handoff(decision))
+                tab_results[idx] = {
+                    "index": idx,
+                    "target": tab["target"],
+                    "url": tab.get("url", tab["target"]),
+                    "action": tab["action"],
+                    "status": "paused_tier_b",
+                    "allowed": False,
+                    "requires_human_handoff": True,
+                    "scope_isolated": True,
+                    "tier": decision.tier,
+                    "rule_id": decision.rule_id,
+                    "reason": decision.reason,
+                    "handoff_hint": decision.handoff_hint,
+                    "policy": decision.to_dict(),
+                }
+            else:
+                tier_a_tasks.append((idx, tab, decision))
+
+        executed_count = 0
+        error_count = 0
+        backends_seen: list[str] = []
+
+        def _execute_tier_a(
+            item: tuple[int, dict[str, Any], PolicyDecision],
+        ) -> tuple[int, str, dict[str, Any], bool, bool]:
+            idx, tab, decision = item
+            target = tab["target"]
+            if self.policy.is_kill_switch_engaged():
+                ks_decision = self.policy.evaluate(
+                    tab["action"], target, surface="browser", context=tab["context"]
+                )
+                return (
+                    idx,
+                    "kill_switch",
+                    {
+                        "index": idx,
+                        "target": target,
+                        "url": tab.get("url", target),
+                        "action": tab["action"],
+                        "status": "blocked_kill_switch",
+                        "allowed": False,
+                        "requires_human_handoff": True,
+                        "scope_isolated": True,
+                        "tier": ks_decision.tier,
+                        "rule_id": ks_decision.rule_id,
+                        "reason": ks_decision.reason,
+                        "policy": ks_decision.to_dict(),
+                    },
+                    True,
+                    False,
+                )
+            try:
+                backend_name, raw_payload = self._run_web_tab(
+                    idx, tab, mode=effective_mode, transport=transport
+                )
+            except KillSwitchError as exc:
+                return (
+                    idx,
+                    "kill_switch",
+                    {
+                        "index": idx,
+                        "target": target,
+                        "url": tab.get("url", target),
+                        "action": tab["action"],
+                        "status": "blocked_kill_switch",
+                        "allowed": False,
+                        "requires_human_handoff": True,
+                        "scope_isolated": True,
+                        "tier": ActionTier.BLOCKED.value,
+                        "rule_id": "KILL_SWITCH_ENGAGED",
+                        "reason": str(exc) or "Kill switch engaged",
+                    },
+                    True,
+                    False,
+                )
+            except (AuthGateError, PermissionDeniedError) as exc:
+                return (
+                    idx,
+                    "policy_paused",
+                    {
+                        "index": idx,
+                        "target": target,
+                        "url": tab.get("url", target),
+                        "action": tab["action"],
+                        "status": "paused_tier_b",
+                        "allowed": False,
+                        "requires_human_handoff": True,
+                        "scope_isolated": True,
+                        "tier": ActionTier.TIER_B_HUMAN_CONFIRM.value,
+                        "rule_id": exc.code,
+                        "reason": str(exc),
+                    },
+                    False,
+                    False,
+                )
+            except Exception as exc:
+                return (
+                    idx,
+                    "transport" if transport is not None else "local_dispatch",
+                    {
+                        "index": idx,
+                        "target": target,
+                        "url": tab.get("url", target),
+                        "action": tab["action"],
+                        "status": "error",
+                        "allowed": True,
+                        "requires_human_handoff": False,
+                        "scope_isolated": True,
+                        "tier": decision.tier,
+                        "rule_id": decision.rule_id,
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "policy": decision.to_dict(),
+                    },
+                    False,
+                    True,
+                )
+
+            fenced = _ensure_fenced_content(raw_payload, source_url=target)
+            tab_ok = not (
+                isinstance(raw_payload, Mapping) and raw_payload.get("ok") is False
+            )
+            entry: dict[str, Any] = {
+                "index": idx,
+                "target": target,
+                "url": tab.get("url", target),
+                "action": tab["action"],
+                "status": "ok" if tab_ok else "error",
+                "allowed": True,
+                "requires_human_handoff": False,
+                "scope_isolated": True,
+                "tier": decision.tier,
+                "rule_id": decision.rule_id,
+                "backend_used": backend_name,
+                "content": fenced,
+                "policy": decision.to_dict(),
+            }
+            if isinstance(raw_payload, Mapping):
+                if "title" in raw_payload:
+                    entry["title"] = raw_payload["title"]
+                if "error" in raw_payload and raw_payload["error"] is not None:
+                    entry["error"] = raw_payload["error"]
+            return idx, backend_name, entry, False, not tab_ok
+
+        if tier_a_tasks:
+            max_workers = min(len(tier_a_tasks), capped_max_tabs)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = [pool.submit(_execute_tier_a, item) for item in tier_a_tasks]
+                for fut in concurrent.futures.as_completed(futures):
+                    idx, backend_name, entry, hit_ks, hit_err = fut.result()
+                    tab_results[idx] = entry
+                    if backend_name not in backends_seen:
+                        backends_seen.append(backend_name)
+                    if hit_ks:
+                        abstained = True
+                        reason = "KILL_SWITCH_ENGAGED"
+                        handoffs.append(
+                            {
+                                "rule_id": entry.get("rule_id", "KILL_SWITCH_ENGAGED"),
+                                "reason": entry.get("reason", "Kill switch engaged"),
+                                "requires_human_handoff": True,
+                                "scope_isolated": True,
+                                "target": entry["target"],
+                                "action": entry["action"],
+                            }
+                        )
+                    elif entry.get("status") == "paused_tier_b":
+                        paused_tier_b_count += 1
+                        handoffs.append(
+                            {
+                                "rule_id": entry.get("rule_id", "policy_paused"),
+                                "reason": entry.get("reason", "Paused for confirmation"),
+                                "requires_human_handoff": True,
+                                "scope_isolated": True,
+                                "target": entry["target"],
+                                "action": entry["action"],
+                            }
+                        )
+                    elif hit_err:
+                        error_count += 1
+                    else:
+                        executed_count += 1
+
+        final_tabs = [item for item in tab_results if item is not None]
+        if abstained:
+            backend_used = "kill_switch"
+        elif backends_seen:
+            backend_used = backends_seen[0] if len(backends_seen) == 1 else "mixed"
+        elif paused_tier_b_count > 0:
+            backend_used = "policy_paused"
+        else:
+            backend_used = "none"
+
+        if abstained:
+            ok = False
+        elif error_count > 0:
+            ok = False
+        elif paused_tier_b_count > 0 and executed_count == 0:
+            ok = False
+        else:
+            ok = True
+
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        if not _skip_outcome_log:
+            self._append_outcome(
+                {
+                    "timestamp_utc": _utc_now_iso(),
+                    "method": "browse_swarm",
+                    "mode": effective_mode,
+                    "max_tabs": capped_max_tabs,
+                    "executed_count": executed_count,
+                    "paused_tier_b_count": paused_tier_b_count,
+                    "abstained": abstained,
+                    "backend_used": backend_used,
+                    "latency_ms": latency_ms,
+                }
+            )
+        result: dict[str, Any] = {
+            "ok": ok,
+            "mode": effective_mode,
+            "max_tabs": capped_max_tabs,
+            "tabs": final_tabs,
+            "executed_count": executed_count,
+            "paused_tier_b_count": paused_tier_b_count,
+            "handoffs": handoffs,
+            "backend_used": backend_used,
+            "abstained": abstained,
+            "latency_ms": latency_ms,
+        }
+        if reason is not None:
+            result["reason"] = reason
+        return result
+
+    def _run_desktop_action(
+        self,
+        app_or_hwnd: str | int,
+        action_spec: dict[str, Any],
+        *,
+        desktop_tier: str,
+        context: dict[str, Any],
+        backend: Callable[..., Any] | None,
+    ) -> tuple[str, Any]:
+        action_name = str(action_spec["action"])
+        modality = str(context.get("modality_selected") or context.get("modality") or "uia")
+        kw_map = {
+            "app_or_hwnd": app_or_hwnd,
+            "action": action_name,
+            "action_spec": action_spec,
+            "desktop_tier": desktop_tier,
+            "context": context,
+            "modality": modality,
+            "modality_selected": modality,
+            "zero_axtree_fallback_used": bool(context.get("zero_axtree_fallback_used", False)),
+            "modality_cascade_attempted": list(
+                context.get("modality_cascade_attempted") or (modality,)
+            ),
+        }
+        pos_args = (app_or_hwnd, action_name, desktop_tier, context)
+
+        if backend is not None:
+            return "backend", _invoke_with_signature(
+                backend, pos_args, kw_map, action_spec
+            )
+
+        desktop_mod = _load_sibling_module("fractalpus.cul.desktop_matrix")
+        if desktop_mod is not None:
+            for attr in ("execute_action", "run_action", "desktop_action"):
+                runner = getattr(desktop_mod, attr, None)
+                if callable(runner):
+                    return "desktop_matrix", _invoke_with_signature(
+                        runner, pos_args, kw_map, action_spec
+                    )
+            matrix_cls = getattr(desktop_mod, "DesktopMatrix", None)
+            if inspect.isclass(matrix_cls):
+                for method_name in ("execute_action", "run_action", "desktop_action"):
+                    if callable(getattr(matrix_cls, method_name, None)):
+                        try:
+                            matrix_inst = matrix_cls(repo_root=self.repo_root)
+                        except TypeError:
+                            try:
+                                matrix_inst = matrix_cls()
+                            except TypeError:
+                                break
+                        runner = getattr(matrix_inst, method_name)
+                        return "desktop_matrix", _invoke_with_signature(
+                            runner, pos_args, kw_map, action_spec
+                        )
+
+        if self.native_bridge is not None and hasattr(self.native_bridge, "call"):
+            try:
+                allowed = sorted(self.native_bridge.allowed_origins)
+                origin = allowed[0] if allowed else "http://127.0.0.1"
+                resp = self.native_bridge.call(
+                    f"desktop.{action_name}",
+                    {
+                        "app_or_hwnd": str(app_or_hwnd),
+                        "desktop_tier": desktop_tier,
+                        "modality": modality,
+                        "zero_axtree_fallback_used": bool(
+                            context.get("zero_axtree_fallback_used", False)
+                        ),
+                        "action_spec": action_spec,
+                    },
+                    origin=origin,
+                )
+                return "native_bridge", resp
+            except Exception as exc:
+                logger.debug("NativeBridge dispatch skipped: %s", exc)
+
+        local_payload: dict[str, Any] = {
+            "ok": True,
+            "app_or_hwnd": app_or_hwnd,
+            "action": action_name,
+            "desktop_tier": desktop_tier,
+            "modality": modality,
+            "zero_axtree_fallback_used": bool(
+                context.get("zero_axtree_fallback_used", False)
+            ),
+        }
+        if "vision_grounding" in context:
+            local_payload["vision_grounding"] = context["vision_grounding"]
+        elif local_payload["zero_axtree_fallback_used"]:
+            local_payload["vision_grounding"] = None
+            local_payload["vision_invoked"] = False
+        return "local_dispatch", local_payload
+
+    def _detect_initial_computer_modality(
+        self,
+        actions: Sequence[str | Mapping[str, Any]],
+        *,
+        zero_axtree: bool,
+        pixel_only: bool,
+        base_context: Mapping[str, Any],
+    ) -> tuple[str, list[str], bool]:
+        """Compute initial modality, attempted cascade, and zero-AXTree fallback flag."""
+        action_triggered_fallback = False
+        action_names: list[str] = []
+        for raw_action in actions:
+            if isinstance(raw_action, str):
+                action_names.append(raw_action.strip())
+            elif isinstance(raw_action, Mapping):
+                action_names.append(_extract_action_name(raw_action))
+                if _has_zero_axtree_flag(raw_action):
+                    action_triggered_fallback = True
+                inner_ctx = raw_action.get("context")
+                if isinstance(inner_ctx, Mapping) and _has_zero_axtree_flag(inner_ctx):
+                    action_triggered_fallback = True
+
+        if (
+            zero_axtree
+            or pixel_only
+            or _has_zero_axtree_flag(base_context)
+            or action_triggered_fallback
+        ):
+            return "jev_vision_pyramid", list(_DESKTOP_PIXEL_ONLY_CASCADE), True
+
+        non_empty_names = [name for name in action_names if name]
+        if non_empty_names and all(_is_visual_desktop_action(name) for name in non_empty_names):
+            return "dxgi_printwindow", ["dxgi_printwindow"], False
+
+        return "uia", ["uia"], False
+
+    def _invoke_vision_pyramid(
+        self,
+        app_or_hwnd: str | int,
+        image: Any,
+        query: str,
+    ) -> dict[str, Any] | None:
+        """Invoke configured JevVisualPyramid grounding when image is available."""
+        if (
+            self.vision_pyramid is None
+            or image is None
+            or not hasattr(self.vision_pyramid, "find_target")
+        ):
+            return None
+        vis_res = self.vision_pyramid.find_target(
+            image,
+            query,
+            app_origin=str(app_or_hwnd),
+        )
+        return {
+            "abstained": bool(getattr(vis_res, "abstained", False)),
+            "abstain_reason": getattr(vis_res, "abstain_reason", None),
+            "match_count": len(getattr(vis_res, "matches", None) or ()),
+            "requests_made": int(getattr(vis_res, "requests_made", 0) or 0),
+            "answered_model": getattr(vis_res, "answered_model", None),
+        }
+
+    def _execute_computer_actions(
+        self,
+        app_or_hwnd: str | int,
+        actions: Sequence[str | Mapping[str, Any]],
+        desktop_tier: str | None = None,
+        *,
+        zero_axtree: bool = False,
+        pixel_only: bool = False,
+        image: Any = None,
+        context: Mapping[str, Any] | None = None,
+        backend: Callable[..., Any] | None = None,
+        _method_name: str = "computer_do",
+        _policy_surface: str = "computer",
+        _prechecked_decision: PolicyDecision | None = None,
+        _skip_outcome_log: bool = False,
+    ) -> dict[str, Any]:
+        """Execute sequential full-computer actions under TierPolicy and modality cascade."""
+        t0 = time.perf_counter()
+        effective_tier = (
+            self.config.default_desktop_tier if desktop_tier is None else str(desktop_tier)
+        )
+        if effective_tier not in VALID_DESKTOP_TIERS:
+            raise ValueError(
+                f"Invalid desktop_tier {effective_tier!r}; "
+                f"expected one of {sorted(VALID_DESKTOP_TIERS)}"
+            )
+
+        base_context = dict(context) if context is not None else {}
+        base_context["desktop_tier"] = effective_tier
+
+        (
+            modality_selected,
+            modality_cascade_attempted,
+            zero_axtree_fallback_used,
+        ) = self._detect_initial_computer_modality(
+            actions,
+            zero_axtree=zero_axtree,
+            pixel_only=pixel_only,
+            base_context=base_context,
+        )
+
+        if self.policy.is_kill_switch_engaged():
+            first_action = _extract_action_name(actions[0]) if actions else ""
+            decision = self.policy.evaluate(
+                first_action or "desktop_action",
+                str(app_or_hwnd),
+                surface=_policy_surface,
+                context=base_context,
+            )
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            handoffs = [
+                _kill_switch_handoff(
+                    decision,
+                    action=first_action or "desktop_action",
+                    target=str(app_or_hwnd),
+                )
+            ]
+            if not _skip_outcome_log:
+                self._append_outcome(
+                    {
+                        "timestamp_utc": _utc_now_iso(),
+                        "method": _method_name,
+                        "desktop_tier": effective_tier,
+                        "modality_selected": modality_selected,
+                        "modality_cascade_attempted": list(modality_cascade_attempted),
+                        "zero_axtree_fallback_used": zero_axtree_fallback_used,
+                        "executed_count": 0,
+                        "paused_tier_b_count": 0,
+                        "abstained": True,
+                        "backend_used": "kill_switch",
+                        "latency_ms": latency_ms,
+                    }
+                )
+            return {
+                "ok": False,
+                "app_or_hwnd": app_or_hwnd,
+                "desktop_tier": effective_tier,
+                "modality_selected": modality_selected,
+                "modality_cascade_attempted": list(modality_cascade_attempted),
+                "zero_axtree_fallback_used": zero_axtree_fallback_used,
+                "results": [],
+                "executed_count": 0,
+                "paused_tier_b_count": 0,
+                "handoffs": handoffs,
+                "backend_used": "kill_switch",
+                "abstained": True,
+                "reason": "KILL_SWITCH_ENGAGED",
+                "latency_ms": latency_ms,
+            }
+
+        results: list[dict[str, Any]] = []
+        handoffs: list[dict[str, Any]] = []
+        backends_seen: list[str] = []
+        executed_count = 0
+        paused_tier_b_count = 0
+        error_count = 0
+        abstained = False
+        reason: str | None = None
+        vision_grounding: dict[str, Any] | None = None
+        vision_attempted = False
+
+        for idx, raw_action in enumerate(actions):
+            if isinstance(raw_action, str):
+                act_spec: dict[str, Any] = {"action": raw_action.strip()}
+                act_ctx = dict(base_context)
+            elif isinstance(raw_action, Mapping):
+                act_name = _extract_action_name(raw_action)
+                act_spec = dict(raw_action)
+                act_spec["action"] = act_name
+                act_ctx = dict(base_context)
+                for key, val in raw_action.items():
+                    if (
+                        key not in _ACTION_STRUCTURAL_KEYS
+                        and key not in _PRIVILEGED_CONTEXT_KEYS
+                    ):
+                        act_ctx[key] = val
+                inner_ctx = raw_action.get("context")
+                if isinstance(inner_ctx, Mapping):
+                    for key, val in inner_ctx.items():
+                        if key not in _PRIVILEGED_CONTEXT_KEYS:
+                            act_ctx[key] = val
+                act_ctx["desktop_tier"] = effective_tier
+                for flag in _AUTH_CONTEXT_FLAGS:
+                    if base_context.get(flag) or raw_action.get(flag):
+                        act_ctx[flag] = True
+            else:
+                raise TypeError(
+                    f"Unsupported desktop action entry type: {type(raw_action).__name__}"
+                )
+
+            act_name = act_spec["action"]
+            step_modality = modality_selected
+            act_ctx["modality"] = step_modality
+            act_ctx["modality_selected"] = step_modality
+            act_ctx["modality_cascade_attempted"] = list(modality_cascade_attempted)
+            act_ctx["zero_axtree_fallback_used"] = zero_axtree_fallback_used
+
+            has_action_overrides = isinstance(raw_action, Mapping) and (
+                any(k not in _ACTION_STRUCTURAL_KEYS for k in raw_action)
+                or (
+                    isinstance(raw_action.get("context"), Mapping)
+                    and any(
+                        base_context.get(k) != v
+                        for k, v in raw_action["context"].items()
+                        if k not in _PRIVILEGED_CONTEXT_KEYS
+                    )
+                )
+            )
+            if (
+                _prechecked_decision is not None
+                and idx == 0
+                and _prechecked_decision.action == act_name
+                and not has_action_overrides
+            ):
+                decision = _prechecked_decision
+            else:
+                decision = self.policy.evaluate(
+                    act_name,
+                    str(app_or_hwnd),
+                    surface=_policy_surface,
+                    context=act_ctx,
+                )
+            if decision.kill_switch_engaged:
+                abstained = True
+                reason = "KILL_SWITCH_ENGAGED"
+                handoffs.append(
+                    _kill_switch_handoff(
+                        decision, action=act_name, target=str(app_or_hwnd)
+                    )
+                )
+                results.append(
+                    {
+                        "index": idx,
+                        "action": act_name,
+                        "status": "blocked_kill_switch",
+                        "allowed": False,
+                        "requires_human_handoff": True,
+                        "scope_isolated": True,
+                        "tier": decision.tier,
+                        "rule_id": decision.rule_id,
+                        "reason": decision.reason,
+                        "handoff_hint": decision.handoff_hint,
+                        "policy": decision.to_dict(),
+                    }
+                )
+                break
+
+            if (
+                decision.tier == ActionTier.TIER_B_HUMAN_CONFIRM.value
+                or not decision.allowed
+            ):
+                paused_tier_b_count += 1
+                handoffs.append(_tier_b_handoff(decision))
+                results.append(
+                    {
+                        "index": idx,
+                        "action": act_name,
+                        "status": "paused_tier_b",
+                        "allowed": False,
+                        "requires_human_handoff": True,
+                        "scope_isolated": True,
+                        "tier": decision.tier,
+                        "rule_id": decision.rule_id,
+                        "reason": decision.reason,
+                        "handoff_hint": decision.handoff_hint,
+                        "policy": decision.to_dict(),
+                    }
+                )
+                break
+
+            if (
+                zero_axtree_fallback_used
+                and backend is None
+                and self.vision_pyramid is not None
+                and image is None
+            ):
+                abstained = True
+                reason = "VISION_IMAGE_REQUIRED"
+                backend_name = "jev_vision_pyramid"
+                if backend_name not in backends_seen:
+                    backends_seen.append(backend_name)
+                results.append(
+                    {
+                        "index": idx,
+                        "action": act_name,
+                        "status": "abstained",
+                        "allowed": True,
+                        "requires_human_handoff": False,
+                        "scope_isolated": True,
+                        "tier": decision.tier,
+                        "rule_id": decision.rule_id,
+                        "backend_used": backend_name,
+                        "modality_selected": "jev_vision_pyramid",
+                        "vision_calls": 0,
+                        "reason": reason,
+                        "output": {
+                            "ok": False,
+                            "abstained": True,
+                            "reason": reason,
+                            "vision_calls": 0,
+                        },
+                        "policy": decision.to_dict(),
+                    }
+                )
+                break
+
+            try:
+                if zero_axtree_fallback_used and not vision_attempted:
+                    vision_attempted = True
+                    vis_query = str(
+                        act_ctx.get("query") or base_context.get("query") or act_name or app_or_hwnd
+                    )
+                    vision_grounding = self._invoke_vision_pyramid(
+                        app_or_hwnd, image, vis_query
+                    )
+                if vision_grounding is not None:
+                    act_ctx["vision_grounding"] = vision_grounding
+
+                if backend is None and vision_grounding is not None:
+                    backend_name = "jev_vision_pyramid"
+                    output: Any = {
+                        "ok": not bool(vision_grounding.get("abstained", False)),
+                        "app_or_hwnd": app_or_hwnd,
+                        "action": act_name,
+                        "desktop_tier": effective_tier,
+                        "modality": step_modality,
+                        "zero_axtree_fallback_used": zero_axtree_fallback_used,
+                        "vision_grounding": vision_grounding,
+                    }
+                elif vision_grounding is not None and vision_grounding.get("abstained"):
+                    backend_name = "jev_vision_pyramid"
+                    output = {
+                        "ok": False,
+                        "abstained": True,
+                        "reason": str(
+                            vision_grounding.get("abstain_reason") or "VISION_ABSTAINED"
+                        ),
+                        "app_or_hwnd": app_or_hwnd,
+                        "action": act_name,
+                        "desktop_tier": effective_tier,
+                        "modality": step_modality,
+                        "zero_axtree_fallback_used": zero_axtree_fallback_used,
+                        "vision_grounding": vision_grounding,
+                    }
+                else:
+                    backend_name, output = self._run_desktop_action(
+                        app_or_hwnd,
+                        act_spec,
+                        desktop_tier=effective_tier,
+                        context=act_ctx,
+                        backend=backend,
+                    )
+            except KillSwitchError as exc:
+                abstained = True
+                reason = "KILL_SWITCH_ENGAGED"
+                handoffs.append(
+                    {
+                        "rule_id": "KILL_SWITCH_ENGAGED",
+                        "reason": str(exc) or "Kill switch engaged",
+                        "requires_human_handoff": True,
+                        "scope_isolated": True,
+                        "action": act_name,
+                        "target": str(app_or_hwnd),
+                    }
+                )
+                results.append(
+                    {
+                        "index": idx,
+                        "action": act_name,
+                        "status": "blocked_kill_switch",
+                        "allowed": False,
+                        "requires_human_handoff": True,
+                        "scope_isolated": True,
+                        "tier": ActionTier.BLOCKED.value,
+                        "rule_id": "KILL_SWITCH_ENGAGED",
+                        "reason": str(exc) or "Kill switch engaged",
+                    }
+                )
+                break
+            except (AuthGateError, PermissionDeniedError) as exc:
+                paused_tier_b_count += 1
+                handoffs.append(
+                    {
+                        "rule_id": exc.code,
+                        "reason": str(exc),
+                        "requires_human_handoff": True,
+                        "scope_isolated": True,
+                        "action": act_name,
+                        "target": str(app_or_hwnd),
+                    }
+                )
+                results.append(
+                    {
+                        "index": idx,
+                        "action": act_name,
+                        "status": "paused_tier_b",
+                        "allowed": False,
+                        "requires_human_handoff": True,
+                        "scope_isolated": True,
+                        "tier": ActionTier.TIER_B_HUMAN_CONFIRM.value,
+                        "rule_id": exc.code,
+                        "reason": str(exc),
+                    }
+                )
+                break
+            except Exception as exc:
+                error_count += 1
+                results.append(
+                    {
+                        "index": idx,
+                        "action": act_name,
+                        "status": "error",
+                        "allowed": True,
+                        "requires_human_handoff": False,
+                        "scope_isolated": True,
+                        "tier": decision.tier,
+                        "rule_id": decision.rule_id,
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "policy": decision.to_dict(),
+                    }
+                )
+                break
+
+            if not zero_axtree_fallback_used and _backend_reports_empty_axtree(output):
+                zero_axtree_fallback_used = True
+                step_modality = "jev_vision_pyramid"
+                modality_selected = "jev_vision_pyramid"
+                modality_cascade_attempted = list(_DESKTOP_PIXEL_ONLY_CASCADE)
+                if (
+                    not vision_attempted
+                    and self.vision_pyramid is not None
+                    and image is not None
+                ):
+                    vision_attempted = True
+                    vis_query = str(
+                        act_ctx.get("query") or base_context.get("query") or act_name or app_or_hwnd
+                    )
+                    try:
+                        vision_grounding = self._invoke_vision_pyramid(
+                            app_or_hwnd, image, vis_query
+                        )
+                    except KillSwitchError as exc:
+                        abstained = True
+                        reason = "KILL_SWITCH_ENGAGED"
+                        handoffs.append(
+                            {
+                                "rule_id": "KILL_SWITCH_ENGAGED",
+                                "reason": str(exc) or "Kill switch engaged",
+                                "requires_human_handoff": True,
+                                "scope_isolated": True,
+                                "action": act_name,
+                                "target": str(app_or_hwnd),
+                            }
+                        )
+                        results.append(
+                            {
+                                "index": idx,
+                                "action": act_name,
+                                "status": "blocked_kill_switch",
+                                "allowed": False,
+                                "requires_human_handoff": True,
+                                "scope_isolated": True,
+                                "tier": ActionTier.BLOCKED.value,
+                                "rule_id": "KILL_SWITCH_ENGAGED",
+                                "reason": str(exc) or "Kill switch engaged",
+                            }
+                        )
+                        break
+                elif (
+                    not vision_attempted
+                    and self.vision_pyramid is not None
+                    and image is None
+                ):
+                    abstained = True
+                    reason = "VISION_IMAGE_REQUIRED"
+                    if "jev_vision_pyramid" not in backends_seen:
+                        backends_seen.append("jev_vision_pyramid")
+                    results.append(
+                        {
+                            "index": idx,
+                            "action": act_name,
+                            "status": "abstained",
+                            "allowed": True,
+                            "requires_human_handoff": False,
+                            "scope_isolated": True,
+                            "tier": decision.tier,
+                            "rule_id": decision.rule_id,
+                            "backend_used": "jev_vision_pyramid",
+                            "modality_selected": "jev_vision_pyramid",
+                            "vision_calls": 0,
+                            "reason": reason,
+                            "output": {
+                                "ok": False,
+                                "abstained": True,
+                                "reason": reason,
+                                "vision_calls": 0,
+                            },
+                            "policy": decision.to_dict(),
+                        }
+                    )
+                    break
+
+            if vision_grounding is not None and isinstance(output, Mapping):
+                output = dict(output)
+                output["vision_grounding"] = vision_grounding
+
+            if backend_name not in backends_seen:
+                backends_seen.append(backend_name)
+            vision_abstained = bool(
+                vision_grounding is not None and vision_grounding.get("abstained")
+            )
+            if vision_abstained:
+                abstained = True
+                reason = str(
+                    vision_grounding.get("abstain_reason") or "VISION_ABSTAINED"
+                )
+                step_ok = False
+                step_status = "abstained"
+            else:
+                step_ok = not (isinstance(output, Mapping) and output.get("ok") is False)
+                if step_ok:
+                    executed_count += 1
+                    step_status = "ok"
+                else:
+                    error_count += 1
+                    step_status = "error"
+            step_entry: dict[str, Any] = {
+                "index": idx,
+                "action": act_name,
+                "status": step_status,
+                "allowed": True,
+                "requires_human_handoff": False,
+                "scope_isolated": True,
+                "tier": decision.tier,
+                "rule_id": decision.rule_id,
+                "backend_used": backend_name,
+                "modality_selected": step_modality,
+                "output": output,
+                "policy": decision.to_dict(),
+            }
+            if vision_grounding is not None:
+                step_entry["vision_grounding"] = vision_grounding
+            if vision_abstained and reason is not None:
+                step_entry["reason"] = reason
+            results.append(step_entry)
+            if not step_ok:
+                break
+
+        if abstained and reason == "KILL_SWITCH_ENGAGED":
+            backend_used = "kill_switch"
+        elif backends_seen:
+            backend_used = backends_seen[0] if len(backends_seen) == 1 else "mixed"
+        elif paused_tier_b_count > 0:
+            backend_used = "policy_paused"
+        else:
+            backend_used = "none"
+
+        ok = (not abstained) and (paused_tier_b_count == 0) and (error_count == 0)
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        if not _skip_outcome_log:
+            self._append_outcome(
+                {
+                    "timestamp_utc": _utc_now_iso(),
+                    "method": _method_name,
+                    "desktop_tier": effective_tier,
+                    "modality_selected": modality_selected,
+                    "modality_cascade_attempted": list(modality_cascade_attempted),
+                    "zero_axtree_fallback_used": zero_axtree_fallback_used,
+                    "executed_count": executed_count,
+                    "paused_tier_b_count": paused_tier_b_count,
+                    "abstained": abstained,
+                    "backend_used": backend_used,
+                    "latency_ms": latency_ms,
+                }
+            )
+        out: dict[str, Any] = {
+            "ok": ok,
+            "app_or_hwnd": app_or_hwnd,
+            "desktop_tier": effective_tier,
+            "modality_selected": modality_selected,
+            "modality_cascade_attempted": list(modality_cascade_attempted),
+            "zero_axtree_fallback_used": zero_axtree_fallback_used,
+            "results": results,
+            "executed_count": executed_count,
+            "paused_tier_b_count": paused_tier_b_count,
+            "handoffs": handoffs,
+            "backend_used": backend_used,
+            "abstained": abstained,
+            "latency_ms": latency_ms,
+        }
+        if reason is not None:
+            out["reason"] = reason
+        return out
+
+    def computer_do(
+        self,
+        app_or_hwnd: str | int,
+        actions: Sequence[str | Mapping[str, Any]],
+        desktop_tier: str | None = None,
+        *,
+        zero_axtree: bool = False,
+        pixel_only: bool = False,
+        image: Any = None,
+        context: Mapping[str, Any] | None = None,
+        backend: Callable[..., Any] | None = None,
+    ) -> dict[str, Any]:
+        """Operate any arbitrary desktop program via full keyboard/mouse and vision cascade."""
+        return self._execute_computer_actions(
+            app_or_hwnd,
+            actions,
+            desktop_tier=desktop_tier,
+            zero_axtree=zero_axtree,
+            pixel_only=pixel_only,
+            image=image,
+            context=context,
+            backend=backend,
+            _method_name="computer_do",
+            _policy_surface="computer",
+        )
+
+    def desktop_do(
+        self,
+        app_or_hwnd: str | int,
+        actions: Sequence[str | Mapping[str, Any]],
+        desktop_tier: str | None = None,
+        *,
+        context: Mapping[str, Any] | None = None,
+        backend: Callable[..., Any] | None = None,
+    ) -> dict[str, Any]:
+        """Execute sequential desktop actions by delegating to the full-computer engine."""
+        return self._execute_computer_actions(
+            app_or_hwnd,
+            actions,
+            desktop_tier=desktop_tier,
+            context=context,
+            backend=backend,
+            _method_name="desktop_do",
+            _policy_surface="desktop",
+        )
+
+    def _select_modality(
+        self,
+        goal_spec: Mapping[str, Any],
+        *,
+        surface: str,
+        action: str,
+        context: Mapping[str, Any] | None = None,
+    ) -> str:
+        hint = str(goal_spec.get("modality_hint") or "").strip().lower()
+        if hint in MODALITY_CASCADE:
+            return hint
+        if surface in _COMPUTER_SURFACES and (
+            _has_zero_axtree_flag(goal_spec) or _has_zero_axtree_flag(context)
+        ):
+            return "jev_vision_pyramid"
+        if any(bool(goal_spec.get(flag)) for flag in ("force_vision", "canvas", "occluded")):
+            return "jev_vision_pyramid"
+        if surface in _COMPUTER_SURFACES:
+            if _is_visual_desktop_action(action) or _is_visual_desktop_action(hint):
+                return "dxgi_printwindow"
+            return "uia"
+        return "dom_axtree"
+
+    def act_universal(
+        self,
+        goal_spec: Mapping[str, Any],
+        *,
+        transport: Callable[..., Any] | None = None,
+        backend: Callable[..., Any] | None = None,
+    ) -> dict[str, Any]:
+        """Route a universal goal across TierPolicy and the 4-step modality cascade."""
+        t0 = time.perf_counter()
+        raw_app = goal_spec.get("app_or_hwnd")
+        raw_url = goal_spec.get("url")
+        raw_target = goal_spec.get("target")
+        raw_surface = goal_spec.get("surface")
+
+        if raw_surface is not None and str(raw_surface).strip():
+            surface = str(raw_surface).strip().lower()
+        elif raw_app is not None:
+            surface = "desktop"
+        elif raw_url is not None:
+            surface = "browser"
+        else:
+            surface = "universal"
+
+        is_computer_surface = surface in _COMPUTER_SURFACES
+        action = str(
+            goal_spec.get("action")
+            or ("inspect" if is_computer_surface else "browse")
+        ).strip()
+        if raw_app is not None:
+            target = str(raw_app)
+        elif raw_url is not None:
+            target = str(raw_url)
+        elif raw_target is not None:
+            target = str(raw_target)
+        else:
+            target = str(goal_spec.get("query") or "")
+
+        ctx: dict[str, Any] = {}
+        raw_ctx = goal_spec.get("context")
+        if isinstance(raw_ctx, Mapping):
+            ctx.update(raw_ctx)
+        if is_computer_surface:
+            if "desktop_tier" not in ctx:
+                ctx["desktop_tier"] = str(
+                    goal_spec.get("desktop_tier") or self.config.default_desktop_tier
+                )
+            policy_surface = surface
+        else:
+            ctx.pop("desktop_tier", None)
+            policy_surface = (
+                "browser" if surface == "universal" and raw_app is None else surface
+            )
+
+        zero_axtree_requested = is_computer_surface and (
+            _has_zero_axtree_flag(goal_spec) or _has_zero_axtree_flag(ctx)
+        )
+        modality_cascade = list(MODALITY_CASCADE)
+        modality_selected = self._select_modality(
+            goal_spec, surface=surface, action=action, context=ctx
+        )
+        if zero_axtree_requested:
+            modality_cascade_attempted = list(_DESKTOP_PIXEL_ONLY_CASCADE)
+            zero_axtree_fallback_used = True
+        elif is_computer_surface:
+            modality_cascade_attempted = [modality_selected]
+            zero_axtree_fallback_used = False
+        elif modality_selected == "jev_vision_pyramid":
+            modality_cascade_attempted = ["dom_axtree", "jev_vision_pyramid"]
+            zero_axtree_fallback_used = False
+        else:
+            modality_cascade_attempted = [modality_selected]
+            zero_axtree_fallback_used = False
+
+        decision = self.policy.evaluate(
+            action, target, surface=policy_surface, context=ctx
+        )
+        if decision.kill_switch_engaged:
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            handoffs = [
+                _kill_switch_handoff(decision, action=action, target=target)
+            ]
+            self._append_outcome(
+                {
+                    "timestamp_utc": _utc_now_iso(),
+                    "method": "act_universal",
+                    "surface": surface,
+                    "modality_selected": modality_selected,
+                    "modality_cascade_attempted": list(modality_cascade_attempted),
+                    "zero_axtree_fallback_used": zero_axtree_fallback_used,
+                    "tier": decision.tier,
+                    "abstained": True,
+                    "latency_ms": latency_ms,
+                }
+            )
+            return {
+                "ok": False,
+                "status": "blocked_kill_switch",
+                "modality_selected": modality_selected,
+                "modality_cascade": modality_cascade,
+                "modality_cascade_attempted": list(modality_cascade_attempted),
+                "zero_axtree_fallback_used": zero_axtree_fallback_used,
+                "surface": surface,
+                "tier": decision.tier,
+                "result": None,
+                "abstained": True,
+                "reason": "KILL_SWITCH_ENGAGED",
+                "requires_human_handoff": True,
+                "scope_isolated": True,
+                "handoffs": handoffs,
+                "latency_ms": latency_ms,
+            }
+
+        if (
+            decision.tier == ActionTier.TIER_B_HUMAN_CONFIRM.value
+            or not decision.allowed
+        ):
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            handoffs = [_tier_b_handoff(decision)]
+            self._append_outcome(
+                {
+                    "timestamp_utc": _utc_now_iso(),
+                    "method": "act_universal",
+                    "surface": surface,
+                    "modality_selected": modality_selected,
+                    "modality_cascade_attempted": list(modality_cascade_attempted),
+                    "zero_axtree_fallback_used": zero_axtree_fallback_used,
+                    "tier": decision.tier,
+                    "abstained": False,
+                    "latency_ms": latency_ms,
+                }
+            )
+            return {
+                "ok": False,
+                "status": "paused_tier_b",
+                "modality_selected": modality_selected,
+                "modality_cascade": modality_cascade,
+                "modality_cascade_attempted": list(modality_cascade_attempted),
+                "zero_axtree_fallback_used": zero_axtree_fallback_used,
+                "surface": surface,
+                "tier": decision.tier,
+                "result": None,
+                "abstained": False,
+                "requires_human_handoff": True,
+                "scope_isolated": True,
+                "handoffs": handoffs,
+                "latency_ms": latency_ms,
+            }
+
+        dispatched_result: Any
+        handoffs: list[dict[str, Any]] = []
+        abstained = False
+        ok = True
+        reason: str | None = None
+        backend_used: str | None = None
+
+        if (
+            modality_selected == "jev_vision_pyramid"
+            and not is_computer_surface
+            and self.vision_pyramid is not None
+            and goal_spec.get("image") is None
+        ):
+            abstained = True
+            ok = False
+            reason = "VISION_IMAGE_REQUIRED"
+            dispatched_result = {
+                "ok": False,
+                "abstained": True,
+                "reason": reason,
+                "vision_calls": 0,
+            }
+        elif (
+            modality_selected == "jev_vision_pyramid"
+            and not is_computer_surface
+            and self.vision_pyramid is not None
+            and goal_spec.get("image") is not None
+            and hasattr(self.vision_pyramid, "find_target")
+        ):
+            query = str(goal_spec.get("query") or target or action)
+            vis_res = self.vision_pyramid.find_target(
+                goal_spec["image"],
+                query,
+                app_origin=_origin_from_target(target),
+            )
+            dispatched_result = {
+                "abstained": bool(getattr(vis_res, "abstained", False)),
+                "abstain_reason": getattr(vis_res, "abstain_reason", None),
+                "match_count": len(getattr(vis_res, "matches", None) or ()),
+                "requests_made": int(getattr(vis_res, "requests_made", 0) or 0),
+                "answered_model": getattr(vis_res, "answered_model", None),
+            }
+            abstained = bool(dispatched_result["abstained"])
+            ok = not abstained
+            if abstained:
+                reason = str(
+                    dispatched_result.get("abstain_reason") or "VISION_ABSTAINED"
+                )
+        elif is_computer_surface:
+            raw_actions = goal_spec.get("actions")
+            if isinstance(raw_actions, Sequence) and not isinstance(raw_actions, (str, bytes)):
+                act_list: list[str | Mapping[str, Any]] = list(raw_actions)
+            else:
+                act_list = [{"action": action, "context": ctx}]
+            dt_res = self._execute_computer_actions(
+                raw_app if raw_app is not None else target,
+                act_list,
+                desktop_tier=str(ctx.get("desktop_tier") or self.config.default_desktop_tier),
+                zero_axtree=zero_axtree_requested,
+                pixel_only=bool(goal_spec.get("pixel_only") or ctx.get("pixel_only")),
+                image=goal_spec.get("image"),
+                context=ctx,
+                backend=backend,
+                _method_name="computer_do",
+                _policy_surface=policy_surface,
+                _prechecked_decision=decision,
+                _skip_outcome_log=True,
+            )
+            dispatched_result = dt_res
+            ok = bool(dt_res.get("ok"))
+            abstained = bool(dt_res.get("abstained"))
+            handoffs = list(dt_res.get("handoffs") or [])
+            modality_selected = str(dt_res.get("modality_selected") or modality_selected)
+            modality_cascade_attempted = list(
+                dt_res.get("modality_cascade_attempted") or modality_cascade_attempted
+            )
+            zero_axtree_fallback_used = bool(
+                dt_res.get("zero_axtree_fallback_used", zero_axtree_fallback_used)
+            )
+            if dt_res.get("reason") is not None:
+                reason = str(dt_res["reason"])
+        else:
+            routed_via_modality_router = False
+            if self.modality_router is not None and surface in {"browser", "universal"}:
+                query = str(goal_spec.get("query") or target or action)
+                raw_route_pattern = goal_spec.get("route_pattern")
+                if raw_route_pattern is not None and str(raw_route_pattern).strip():
+                    route_pattern = str(raw_route_pattern).strip()
+                elif _looks_like_url(target):
+                    split_target = urlsplit(target.strip())
+                    route_pattern = split_target.path or "/"
+                    if split_target.query:
+                        route_pattern = f"{route_pattern}?{split_target.query}"
+                    if split_target.fragment:
+                        route_pattern = f"{route_pattern}#{split_target.fragment}"
+                else:
+                    route_pattern = "/"
+                route_kwargs: dict[str, Any] = {
+                    "app_origin": _origin_from_target(target),
+                    "action": action,
+                    "surface": policy_surface,
+                    "params": ctx,
+                }
+                if route_pattern and route_pattern != "/":
+                    route_kwargs["route_pattern"] = route_pattern
+                if getattr(self.modality_router, "tier_policy", None) is self.policy:
+                    route_kwargs["_prechecked_policy"] = True
+                try:
+                    route_res = self.modality_router.route(query, **route_kwargs)
+                except KillSwitchError as exc:
+                    latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+                    handoffs = [
+                        {
+                            "rule_id": "KILL_SWITCH_ENGAGED",
+                            "reason": str(exc) or "Kill switch engaged",
+                            "requires_human_handoff": True,
+                            "scope_isolated": True,
+                            "action": action,
+                            "target": target,
+                        }
+                    ]
+                    self._append_outcome(
+                        {
+                            "timestamp_utc": _utc_now_iso(),
+                            "method": "act_universal",
+                            "surface": surface,
+                            "modality_selected": modality_selected,
+                            "modality_cascade_attempted": list(modality_cascade_attempted),
+                            "zero_axtree_fallback_used": zero_axtree_fallback_used,
+                            "tier": ActionTier.BLOCKED.value,
+                            "abstained": True,
+                            "latency_ms": latency_ms,
+                        }
+                    )
+                    return {
+                        "ok": False,
+                        "status": "blocked_kill_switch",
+                        "modality_selected": modality_selected,
+                        "modality_cascade": modality_cascade,
+                        "modality_cascade_attempted": list(modality_cascade_attempted),
+                        "zero_axtree_fallback_used": zero_axtree_fallback_used,
+                        "surface": surface,
+                        "tier": ActionTier.BLOCKED.value,
+                        "result": None,
+                        "abstained": True,
+                        "reason": "KILL_SWITCH_ENGAGED",
+                        "requires_human_handoff": True,
+                        "scope_isolated": True,
+                        "handoffs": handoffs,
+                        "latency_ms": latency_ms,
+                    }
+                except (AuthGateError, PermissionDeniedError) as exc:
+                    latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+                    handoffs = [
+                        {
+                            "rule_id": exc.code,
+                            "reason": str(exc),
+                            "requires_human_handoff": True,
+                            "scope_isolated": True,
+                            "action": action,
+                            "target": target,
+                        }
+                    ]
+                    self._append_outcome(
+                        {
+                            "timestamp_utc": _utc_now_iso(),
+                            "method": "act_universal",
+                            "surface": surface,
+                            "modality_selected": modality_selected,
+                            "modality_cascade_attempted": list(modality_cascade_attempted),
+                            "zero_axtree_fallback_used": zero_axtree_fallback_used,
+                            "tier": ActionTier.TIER_B_HUMAN_CONFIRM.value,
+                            "abstained": False,
+                            "latency_ms": latency_ms,
+                        }
+                    )
+                    return {
+                        "ok": False,
+                        "status": "paused_tier_b",
+                        "modality_selected": modality_selected,
+                        "modality_cascade": modality_cascade,
+                        "modality_cascade_attempted": list(modality_cascade_attempted),
+                        "zero_axtree_fallback_used": zero_axtree_fallback_used,
+                        "surface": surface,
+                        "tier": ActionTier.TIER_B_HUMAN_CONFIRM.value,
+                        "result": None,
+                        "abstained": False,
+                        "requires_human_handoff": True,
+                        "scope_isolated": True,
+                        "handoffs": handoffs,
+                        "latency_ms": latency_ms,
+                    }
+
+                if route_res.success and route_res.selected_tier is not None:
+                    routed_via_modality_router = True
+                    backend_used = "modality_router"
+                    if int(route_res.selected_tier) == 3:
+                        modality_selected = "jev_vision_pyramid"
+                        modality_cascade_attempted = ["dom_axtree", "jev_vision_pyramid"]
+                    else:
+                        modality_selected = "dom_axtree"
+                        modality_cascade_attempted = ["dom_axtree"]
+                    routed_value = route_res.value
+                    if isinstance(routed_value, str):
+                        routed_value = _ensure_fenced_content(
+                            routed_value, source_url=target
+                        )
+                    elif isinstance(routed_value, Mapping):
+                        fenced_map = dict(routed_value)
+                        for ck in _CONTENT_KEYS:
+                            if ck in fenced_map and isinstance(fenced_map[ck], str):
+                                fenced_map[ck] = _ensure_fenced_content(
+                                    fenced_map[ck], source_url=target
+                                )
+                        routed_value = fenced_map
+                    dispatched_result = {
+                        "ok": True,
+                        "backend_used": "modality_router",
+                        "selected_tier": route_res.selected_tier.name,
+                        "value": routed_value,
+                        "stats": route_res.stats.to_dict(),
+                    }
+
+            if not routed_via_modality_router:
+                tab_spec: dict[str, Any] = {
+                    "target": target,
+                    "action": action,
+                    "context": ctx,
+                }
+                if raw_url is not None:
+                    tab_spec["url"] = str(raw_url)
+                if goal_spec.get("query") is not None:
+                    tab_spec["query"] = str(goal_spec["query"])
+                bs_res = self.browse_swarm(
+                    [tab_spec],
+                    max_tabs=1,
+                    mode=str(goal_spec.get("mode") or self.config.default_browser_mode),
+                    action=action,
+                    context=ctx,
+                    transport=transport,
+                    _prechecked_decision=decision,
+                    _skip_outcome_log=True,
+                )
+                dispatched_result = bs_res
+                ok = bool(bs_res.get("ok"))
+                abstained = bool(bs_res.get("abstained"))
+                handoffs = list(bs_res.get("handoffs") or [])
+                if bs_res.get("reason") is not None:
+                    reason = str(bs_res["reason"])
+
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        self._append_outcome(
+            {
+                "timestamp_utc": _utc_now_iso(),
+                "method": "act_universal",
+                "surface": surface,
+                "modality_selected": modality_selected,
+                "modality_cascade_attempted": list(modality_cascade_attempted),
+                "zero_axtree_fallback_used": zero_axtree_fallback_used,
+                "tier": decision.tier,
+                "abstained": abstained,
+                "latency_ms": latency_ms,
+            }
+        )
+        out: dict[str, Any] = {
+            "ok": ok,
+            "modality_selected": modality_selected,
+            "modality_cascade": modality_cascade,
+            "modality_cascade_attempted": list(modality_cascade_attempted),
+            "zero_axtree_fallback_used": zero_axtree_fallback_used,
+            "surface": surface,
+            "tier": decision.tier,
+            "result": dispatched_result,
+            "abstained": abstained,
+            "handoffs": handoffs,
+            "latency_ms": latency_ms,
+        }
+        if reason is not None:
+            out["reason"] = reason
+        if backend_used is not None:
+            out["backend_used"] = backend_used
+        return out
+
+    def status(self, *, probe_cdp: bool = True) -> dict[str, Any]:
+        """Return runtime status without modifying external processes or state."""
+        chrome_cdp_available = (
+            _probe_loopback_cdp(
+                self.config.cdp_host,
+                self.config.cdp_port,
+                timeout=_CDP_PROBE_TIMEOUT_SEC,
+            )
+            if probe_cdp
+            else False
+        )
+        cul_cli_path = resolve_cul_cli_binary(repo_root=self.repo_root)
+        sibling_bridges = {
+            name: _load_sibling_module(f"fractalpus.cul.{name}") is not None
+            for name in _SIBLING_BRIDGES
+        }
+        return {
+            "schema_version": "4.0.0",
+            "autonomic_default": bool(self.config.autonomic_default),
+            "kill_switch_engaged": self.policy.is_kill_switch_engaged(),
+            "kill_switch_path": str(self._kill_switch_path),
+            "chrome_cdp_available": chrome_cdp_available,
+            "chrome_cdp_endpoint": f"http://{self.config.cdp_host}:{self.config.cdp_port}",
+            "cul_cli_available": cul_cli_path is not None,
+            "cul_cli_path": str(cul_cli_path) if cul_cli_path is not None else None,
+            "sibling_bridges": sibling_bridges,
+            "tier_policy_counts": self.policy.get_counts(),
+            "outcomes_log_path": str(self._outcomes_log_path),
+            "platform": sys.platform,
+        }

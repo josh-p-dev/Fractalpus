@@ -17,7 +17,7 @@ import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 from fractalpus.smartscripts._primitives import (
     CompilationGateError,
@@ -37,6 +37,9 @@ __all__ = [
     "mint_patched_version",
     "refresh_capability_index",
     "SmartScriptCompiler",
+    "compile_action_trajectories",
+    "seal_cerebellum_playbook",
+    "verify_sealed_playbook",
 ]
 
 _FORBIDDEN_ACTION_RE = re.compile(r"\b(eval|exec)\s*\(")
@@ -47,6 +50,7 @@ _UNHEALTHY_STATES: frozenset[str] = frozenset(
     {"degraded", "quarantined", "retired", "disabled", "inactive", "broken", "failed"}
 )
 _VERSION_MANIFEST_RE = re.compile(r"^v(\d+)\.manifest\.json$")
+_VERSION_PLAYBOOK_RE = re.compile(r"^v(\d+)\.playbook\.json$")
 _TAG_SPLIT_RE = re.compile(r"[-_.\s]+")
 _DEFAULT_DEOPT_POLICY: dict[str, Any] = {
     "degrade_after": 1,
@@ -539,6 +543,97 @@ def _safe_read_json_dict(path: Path) -> dict[str, Any] | None:
     except (OSError, ValueError, TypeError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def _coerce_cerebellum_trajectory(item: Any) -> Any:
+    if callable(getattr(item, "to_action_trajectory", None)):
+        return item.to_action_trajectory()
+    if isinstance(item, Mapping):
+        from fractalpus.smartscripts.trajectory_cerebellum import ActionTrajectory
+
+        return ActionTrajectory.from_dict(item)
+    return item
+
+
+def _validate_playbook_dir(out_dir: Path | str, playbook_id: Any) -> tuple[Path, str]:
+    if not isinstance(playbook_id, str):
+        raise ValueError(
+            f"playbook_id must be a non-empty str, got {type(playbook_id).__name__}"
+        )
+    if not playbook_id or not playbook_id.strip():
+        raise ValueError("playbook_id must not be blank or whitespace-only")
+    if playbook_id != playbook_id.strip():
+        raise ValueError("playbook_id must not have leading or trailing whitespace")
+    if (
+        playbook_id in {".", ".."}
+        or "/" in playbook_id
+        or "\\" in playbook_id
+        or "\x00" in playbook_id
+    ):
+        raise ValueError(f"playbook_id contains disallowed path characters: {playbook_id!r}")
+    root = Path(out_dir).resolve()
+    candidate = (root / playbook_id).resolve()
+    if candidate == root or not candidate.is_relative_to(root):
+        raise ValueError(
+            f"playbook_id escapes output directory boundary: {playbook_id!r}"
+        )
+    return candidate, playbook_id
+
+
+def _update_active_playbook_json(
+    playbook_dir: Path,
+    playbook: Any,
+    version_filename: str,
+    *,
+    reason: str = "sealed",
+) -> Path:
+    active_path = playbook_dir / "active_playbook.json"
+    existing = _safe_read_json_dict(active_path) or {}
+    active_version = int(playbook.version)
+
+    version_set: set[int] = {active_version}
+    raw_versions = existing.get("versions")
+    if isinstance(raw_versions, list):
+        for v in raw_versions:
+            if type(v) is int:
+                version_set.add(v)
+    raw_active = existing.get("active_version")
+    if type(raw_active) is int:
+        version_set.add(raw_active)
+    versions = sorted(version_set)
+
+    raw_history = existing.get("history")
+    history: list[dict[str, Any]] = (
+        [dict(entry) for entry in raw_history if isinstance(entry, dict)]
+        if isinstance(raw_history, list)
+        else []
+    )
+    raw_parent = getattr(playbook, "parent_version", None)
+    parent_version: int | None = raw_parent if type(raw_parent) is int else None
+    active_sha256 = str(getattr(playbook, "playbook_sha256", ""))
+
+    history.append(
+        {
+            "version": active_version,
+            "parent_version": parent_version,
+            "playbook_sha256": active_sha256,
+            "filename": str(version_filename),
+            "reason": str(reason),
+            "timestamp_utc": _utc_now_iso(),
+        }
+    )
+    payload = {
+        "playbook_id": str(getattr(playbook, "playbook_id", playbook_dir.name)),
+        "workflow_name": str(getattr(playbook, "workflow_name", "")),
+        "active_version": active_version,
+        "active_sha256": active_sha256,
+        "active_filename": str(version_filename),
+        "versions": versions,
+        "history": history,
+    }
+    return _atomic_write_text(
+        active_path, json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    )
 
 
 def refresh_capability_index(
@@ -1336,3 +1431,227 @@ class SmartScriptCompiler:
             preconditions=preconditions,
             postconditions=postconditions,
         )
+
+    def compile_cerebellum_playbook(
+        self,
+        trajectories: Sequence[Any],
+        *,
+        workflow_name: str | None = None,
+        playbook_id: str | None = None,
+        min_support: int | None = None,
+        preconditions: list[SkillCondition] | None = None,
+        postconditions: list[SkillCondition] | None = None,
+        out_dir: Path | str | None = None,
+        dry_run_executor: Any = None,
+        max_dry_run_ms: float = 50.0,
+    ) -> tuple[Any, Any]:
+        """Compile trajectories into a SHA-256-sealed Procedural Cerebellum playbook."""
+        if isinstance(trajectories, (str, bytes)):
+            raise TypeError(
+                "trajectories must be a sequence of trajectories, not str or bytes"
+            )
+        try:
+            iter(trajectories)
+        except TypeError as exc:
+            raise TypeError(
+                f"trajectories must be iterable, got {type(trajectories).__name__}"
+            ) from exc
+
+        coerced = [_coerce_cerebellum_trajectory(item) for item in trajectories]
+        effective_min_support = (
+            self.min_verified_runs if min_support is None else min_support
+        )
+        if type(effective_min_support) is not int or effective_min_support < 1:
+            raise ValueError(
+                f"min_support must be an exact integer >= 1, got {effective_min_support!r}"
+            )
+
+        from fractalpus.smartscripts.trajectory_cerebellum import (
+            ProceduralCerebellumCompiler,
+        )
+
+        cerebellum_compiler = ProceduralCerebellumCompiler(
+            min_support=effective_min_support,
+            require_live_provenance=self.require_live_provenance,
+            max_dry_run_ms=max_dry_run_ms,
+        )
+        playbook, receipt = cerebellum_compiler.compile_trajectories(
+            coerced,
+            workflow_name=workflow_name,
+            playbook_id=playbook_id,
+            preconditions=preconditions,
+            postconditions=postconditions,
+            dry_run_executor=dry_run_executor,
+        )
+        if out_dir is not None:
+            playbook, _ = seal_cerebellum_playbook(playbook, out_dir=out_dir)
+            if hasattr(receipt, "version"):
+                receipt.version = int(playbook.version)
+            if hasattr(receipt, "playbook_sha256"):
+                receipt.playbook_sha256 = str(playbook.playbook_sha256)
+        return playbook, receipt
+
+
+# ---------------------------------------------------------------------------
+# Procedural Cerebellum module-level helpers
+# ---------------------------------------------------------------------------
+
+
+def compile_action_trajectories(
+    trajectories: Sequence[Any],
+    *,
+    workflow_name: str | None = None,
+    playbook_id: str | None = None,
+    min_support: int = 2,
+    require_live_provenance: bool = True,
+    preconditions: list[SkillCondition] | None = None,
+    postconditions: list[SkillCondition] | None = None,
+    out_dir: Path | str | None = None,
+    dry_run_executor: Any = None,
+    max_dry_run_ms: float = 50.0,
+) -> tuple[Any, Any]:
+    """Compile ActionTrajectory or RecordedTrajectory objects into a sealed playbook."""
+    compiler = SmartScriptCompiler(
+        min_verified_runs=min_support,
+        require_live_provenance=require_live_provenance,
+    )
+    return compiler.compile_cerebellum_playbook(
+        trajectories,
+        workflow_name=workflow_name,
+        playbook_id=playbook_id,
+        min_support=min_support,
+        preconditions=preconditions,
+        postconditions=postconditions,
+        out_dir=out_dir,
+        dry_run_executor=dry_run_executor,
+        max_dry_run_ms=max_dry_run_ms,
+    )
+
+
+def seal_cerebellum_playbook(
+    playbook: Any,
+    *,
+    out_dir: Path | str | None = None,
+) -> tuple[Any, Path | None]:
+    """SHA-256 seal a CompiledPlaybook and optionally persist an immutable version file."""
+    from fractalpus.smartscripts.trajectory_cerebellum import (
+        CompiledPlaybook,
+        PlaybookIntegrityError,
+    )
+
+    if isinstance(playbook, Mapping):
+        playbook = CompiledPlaybook.from_dict(playbook)
+
+    if not callable(getattr(playbook, "seal", None)) or not callable(
+        getattr(playbook, "verify_seal", None)
+    ):
+        raise TypeError(
+            "Expected CompiledPlaybook-compatible object with seal() and verify_seal(), "
+            f"got {type(playbook).__name__}"
+        )
+
+    raw_version = getattr(playbook, "version", 1)
+    if type(raw_version) is not int or raw_version < 1:
+        raise ValueError(
+            f"Playbook version must be an exact integer >= 1, got {raw_version!r}"
+        )
+
+    playbook_dir: Path | None = None
+    if out_dir is not None:
+        playbook_dir, _pid = _validate_playbook_dir(
+            out_dir, getattr(playbook, "playbook_id", "")
+        )
+        playbook_dir.mkdir(parents=True, exist_ok=True)
+        used_versions: set[int] = set()
+        for child in playbook_dir.iterdir():
+            if not child.is_file():
+                continue
+            match = _VERSION_PLAYBOOK_RE.match(child.name)
+            if match:
+                used_versions.add(int(match.group(1)))
+        active_data = _safe_read_json_dict(playbook_dir / "active_playbook.json")
+        if active_data is not None:
+            raw_versions = active_data.get("versions")
+            if isinstance(raw_versions, list):
+                for v in raw_versions:
+                    if type(v) is int:
+                        used_versions.add(v)
+            raw_active = active_data.get("active_version")
+            if type(raw_active) is int:
+                used_versions.add(raw_active)
+        if raw_version in used_versions:
+            next_version = max(used_versions) + 1
+            while (playbook_dir / f"v{next_version}.playbook.json").exists():
+                next_version += 1
+            playbook.version = next_version
+
+    sealed = playbook.seal()
+    if sealed is None:
+        sealed = playbook
+
+    ok, reason = sealed.verify_seal()
+    if not ok:
+        raise PlaybookIntegrityError(f"Playbook seal verification failed: {reason}")
+
+    if playbook_dir is None:
+        return sealed, None
+
+    version_filename = f"v{int(sealed.version)}.playbook.json"
+    version_path = playbook_dir / version_filename
+    if version_path.exists():
+        raise FileExistsError(
+            f"Refusing to overwrite existing playbook version file: {version_path}"
+        )
+
+    if callable(getattr(sealed, "save", None)):
+        saved_path = Path(sealed.save(version_path))
+    else:
+        saved_path = _atomic_write_text(
+            version_path,
+            json.dumps(sealed.to_dict(), indent=2, sort_keys=True) + "\n",
+        )
+
+    _update_active_playbook_json(
+        playbook_dir, sealed, version_filename, reason="sealed"
+    )
+    return sealed, saved_path
+
+
+def verify_sealed_playbook(playbook_or_path: Any) -> tuple[bool, str]:
+    """Strictly fail-closed SHA-256 verification of a sealed CompiledPlaybook."""
+    try:
+        if isinstance(playbook_or_path, (Path, str)):
+            target = Path(playbook_or_path)
+            if not target.is_file():
+                return False, f"playbook file not found: {target}"
+            data = json.loads(target.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return False, "playbook file JSON root must be an object"
+            from fractalpus.smartscripts.trajectory_cerebellum import CompiledPlaybook
+
+            playbook = CompiledPlaybook.from_dict(data)
+        elif isinstance(playbook_or_path, Mapping):
+            from fractalpus.smartscripts.trajectory_cerebellum import CompiledPlaybook
+
+            playbook = CompiledPlaybook.from_dict(playbook_or_path)
+        elif callable(getattr(playbook_or_path, "verify_seal", None)):
+            playbook = playbook_or_path
+        else:
+            return (
+                False,
+                f"unsupported playbook input type: {type(playbook_or_path).__name__}",
+            )
+
+        sha_val = getattr(playbook, "playbook_sha256", None)
+        if not isinstance(sha_val, str) or not sha_val.strip():
+            return False, "playbook_sha256 is missing or empty"
+
+        result = playbook.verify_seal()
+        if not isinstance(result, tuple) or len(result) != 2:
+            return False, "verify_seal() returned invalid result shape"
+        ok, reason = result
+        if type(ok) is not bool:
+            return False, "verify_seal() returned non-bool status"
+        return ok, str(reason)
+    except Exception as exc:
+        return False, f"playbook verification error: {type(exc).__name__}: {exc}"

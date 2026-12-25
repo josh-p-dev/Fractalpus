@@ -304,6 +304,28 @@ MAX CUL pairs a native **Rust DXGI Windows runtime** (`crates/fractalpus-cul/`) 
 - **Playwright/CDP Multi-Tab Browser QA & `fractalpus cul web-rag`:** `scripts/cul_multitab_cli.py` and `fractalpus/cul/cdp_channel.py` run parallel isolated browser lanes with XSS-escaped static reports and `.proof.json` receipts. `fractalpus cul web-rag` (`scripts/cul_web_rag.py`) chains `cul_url_guard.py` → `cul_http_fetcher.py` → `cul_web_rag_router.py` → `cul_jev_parser.py` inside `[UNTRUSTED_WEB_CONTENT]` data fences.
 - **SSRF `exit 2` & Atomic Kill-Switch:** `scripts/cul_url_guard.py` hard-blocks private, loopback, and cloud-metadata IPs (`BLOCKED_SSRF`, `exit 2`), honors `robots.txt`, and halts immediately on `BLOCKED_BY_CAPTCHA` (never bypassing anti-bot gates). `fractalpus cul kill-switch engage` writes `.ops/cul_kill_switch` (`exit 2`, `"abstained": true`).
 
+#### Project Ghost Hands (`MAX CUL v4`) — 40,000x Universal Computer Use (ANY App via Keyboard & Mouse)
+
+Project Ghost Hands is **not just for browsers** — it operates **ANY program that can run on a computer and be driven with a keyboard or mouse**: IDEs, CAD/3D suites (Blender, Unity), audio/video/creative apps, Excel/Office, games/canvas/DirectX apps (even with zero accessibility tree, via `$0` local `<15ms` DXGI/PrintWindow → `<200ms` hosted `jev-1.16.0` System-1 Vision API), native Win32/Electron/Qt tools, and OS dialogs. Core universal primitives (`computer_do`, `desktop_do`, `act_universal`, and `browse_swarm`) drive real OS desktops and apps with zero focus steal, with hyper-parallel `8–32` tab real Chrome/Edge swarms as one powerful surface among all computer software.
+
+<p align="center">
+  <img src="assets/ghost-in-the-shell-swarm-hands.jpg" alt="Project Ghost Hands — Cybernetic multi-fingered swarm hands inspired by Ghost in the Shell operating ANY app a human can run via real keyboard and mouse at 40,000x parallel speed with zero focus steal" width="560" /><br />
+  <sub><em>Inspired by Ghost in the Shell — true full-computer actuation across ANY app a human can run via real keyboard &amp; mouse, with zero focus steal.</em></sub>
+</p>
+
+<p align="center">
+  <img src="assets/ghost-hands-40000x-animated.svg" alt="Project Ghost Hands (MAX CUL v4) 40,000x architecture: universal full-computer actuation across ANY app (IDEs, CAD/3D, Creative, Office, DirectX/Games, Win32/Electron/Qt), 3-Tier Desktop Matrix, Autonomic Tier A/B Safety Gate, and Dual-Mode 8-32 Tab Real Chrome/Edge Swarm" width="100%" />
+</p>
+
+| Pillar | Runtime Surface & Primitives | Safety & Autonomy |
+| :--- | :--- | :--- |
+| **Universal Full-Computer Actuation (ANY App)** | `computer_do` / `act_universal` across IDEs, CAD/3D (Blender, Unity), A/V creative, Excel/Office, DirectX/games, Win32/Electron/Qt, and OS dialogs via real mouse, drag, scroll, chords, key-holds & Unicode. | Works even with zero accessibility tree (`$0` local `UIA` / `<15ms` DXGI → `<200ms` hosted `jev-1.16.0` System-1 Vision API). |
+| **3-Tier Desktop Matrix** | `desktop_do` across `isolated_hdesk` silent Win32 desktops, `watchable_vd` (`Desktop 2..N`, `Win+Ctrl+Right`), and preemptible `foreground_copilot`. | `focus_stolen = 0` on silent/virtual lanes; foreground yields immediately on human input. |
+| **Autonomic Tier A/B Safety Gate** | `TIER_A_AUTONOMOUS` ON by default across any desktop app, local/staging E2E, and research. | Fail-closed per-lane `TIER_B_HUMAN_CONFIRM` pause (payments, posts, prod deletes, login/CAPTCHA; sibling lanes keep flying) + `.ops/cul_kill_switch`. |
+| **Dual-Mode Real Chrome/Edge Swarm** | `browse_swarm` (one surface among all apps): live signed-in `Fractalpus Swarm` tab groups over local CDP + persistent headed profile (`8–32` tabs). | `focus_stolen = 0`, `[UNTRUSTED_WEB_CONTENT]` data fence, strict anti-bypass. |
+
+> Full architecture, CLI, and Tier A/B policy guide: [docs/GHOST-HANDS-CUL.md](docs/GHOST-HANDS-CUL.md).
+
 ---
 
 ### 4. Full Jeverage (System-1 / System-2 Cognitive Routing)
@@ -591,6 +613,7 @@ Common high-signal invocations: `fractalpus init --auto` · `fractalpus upgrade 
 | Command | Key Subcommands / Flags | Purpose |
 | :--- | :--- | :--- |
 | `fractalpus cul` | `status`, `topology`, `operator`, `capture`, `probe`, `find`, `replay`, `auth`, `kill-switch`, `web-rag`, `scout`, `multitab`, `defect`, `visual-gate`, `cdp`, `modality`, `validate-trace` | Desktop/window CUL operator, capture, probe, topology, replay, auth, kill-switch, and v3 QA ([`skills/cul/SKILL.md`](skills/cul/SKILL.md)) |
+| `fractalpus hands` | `status`, `desktop`, `act`, `windows`, `capture`, `browse`, `attach`, `policy` | Universal OS Desktop Apps/GUIs (Isolated HDESKs, Virtual Desktops 2..N, Co-Pilot — FIRST/EQUAL) + Parallel Real Browsers; Tier-A auto / Tier-B human-gated |
 | `fractalpus jev` | `receipts`, `calibrate` | Jev calibration, hash-chained receipts, and conformal gate commands ([`docs/JEV_HOT_LOOP.md`](docs/JEV_HOT_LOOP.md)) |
 | `fractalpus watch` | `<subcmd>` | Forward to `jev_watch` (standing evidence watch & idempotent wake) |
 

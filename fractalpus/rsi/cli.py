@@ -12,7 +12,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib
+import inspect
 import json
+import math
 from pathlib import Path
 import re
 import subprocess
@@ -604,6 +606,9 @@ def _handle_retire_audit(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+_SAFE_MUTATION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
 def _try_import_optional(module_name: str) -> Any | None:
     try:
         return importlib.import_module(module_name, __package__)
@@ -611,11 +616,406 @@ def _try_import_optional(module_name: str) -> Any | None:
         return None
 
 
+def _is_safe_mutation_id(value: str | None) -> bool:
+    return bool(
+        isinstance(value, str)
+        and value
+        and ".." not in value
+        and _SAFE_MUTATION_ID_RE.match(value)
+    )
+
+
+def _read_json_mapping_safe(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _collect_candidate_target_paths(candidate: Mapping[str, Any]) -> list[str]:
+    paths: list[str] = []
+    raw_many = candidate.get("target_paths")
+    if isinstance(raw_many, str) and raw_many.strip():
+        paths.append(raw_many.strip())
+    elif isinstance(raw_many, (list, tuple)):
+        for item in raw_many:
+            cleaned = str(item).strip()
+            if cleaned:
+                paths.append(cleaned)
+    raw_one = candidate.get("target")
+    if isinstance(raw_one, str) and raw_one.strip():
+        cleaned_one = raw_one.strip()
+        if cleaned_one not in paths:
+            paths.append(cleaned_one)
+    return paths
+
+
+def _read_candidate_diff_text(candidate: Mapping[str, Any]) -> str:
+    raw_diff = candidate.get("diff_text")
+    if isinstance(raw_diff, str) and raw_diff:
+        return raw_diff
+    raw_patch = candidate.get("patch")
+    if isinstance(raw_patch, str) and raw_patch:
+        return raw_patch
+    patch_file = candidate.get("patch_file")
+    if isinstance(patch_file, str) and patch_file.strip():
+        patch_path = Path(patch_file)
+        if patch_path.is_file():
+            try:
+                return patch_path.read_text(encoding="utf-8")
+            except OSError:
+                return ""
+    return ""
+
+
+def _validate_candidate_rails(
+    candidate: Mapping[str, Any],
+    *,
+    repo_root: Path,
+    ops_dir: Path | None,
+) -> None:
+    """Enforce immutable safety rails against a loaded candidate mapping."""
+    from .immutable_rails import (
+        ImmutableRailViolation,
+        check_config_mutation,
+        check_diff_immutable,
+        check_path_immutable,
+        match_immutable_surface,
+    )
+
+    for surface_key in ("surface", "target_surface"):
+        raw_surface = candidate.get(surface_key)
+        if isinstance(raw_surface, str) and raw_surface.strip():
+            matched_surface = match_immutable_surface(raw_surface)
+            if matched_surface is not None:
+                exc = ImmutableRailViolation(
+                    "NC-RAIL-04",
+                    raw_surface,
+                    f"Mutation surface '{raw_surface}' references immutable rail '{matched_surface}'",
+                    details={"matched_surface_token": matched_surface},
+                )
+                if ops_dir is not None:
+                    try:
+                        from .events import emit_event
+
+                        emit_event(
+                            ops_dir,
+                            "rsi.mutation_rejected_immutable",
+                            source="rsi.cli",
+                            payload={
+                                "violation_code": exc.violation_code,
+                                "target": exc.target,
+                                "reason": exc.reason,
+                                "details": exc.details,
+                                "exit_code": EXIT_IMMUTABLE_RAIL,
+                            },
+                        )
+                    except Exception:
+                        pass
+                raise exc
+
+    target_paths = _collect_candidate_target_paths(candidate)
+    diff_text = _read_candidate_diff_text(candidate)
+
+    for target_path in target_paths:
+        if diff_text:
+            before_text = _load_before_text(repo_root, target_path)
+            after_text = _apply_unified_diff_best_effort(before_text, diff_text)
+            check_diff_immutable(
+                target_path,
+                diff_text=diff_text,
+                before_text=before_text,
+                after_text=after_text,
+                repo_root=repo_root,
+                ops_dir=ops_dir,
+            )
+        else:
+            check_path_immutable(
+                target_path,
+                repo_root=repo_root,
+                ops_dir=ops_dir,
+            )
+
+    if diff_text and not target_paths:
+        fallback_target = str(candidate.get("surface") or candidate.get("target_surface") or "proposal.diff")
+        check_diff_immutable(
+            fallback_target,
+            diff_text=diff_text,
+            repo_root=repo_root,
+            ops_dir=ops_dir,
+        )
+
+    cfg_before = candidate.get("config_before")
+    cfg_after = candidate.get("config_after")
+    if isinstance(cfg_before, Mapping) or isinstance(cfg_after, Mapping):
+        cfg_target = target_paths[0] if target_paths else ".ops/fractalpus.json"
+        check_config_mutation(
+            cfg_target,
+            cfg_before if isinstance(cfg_before, Mapping) else None,
+            cfg_after if isinstance(cfg_after, Mapping) else None,
+            ops_dir=ops_dir,
+        )
+
+
+def _load_candidates_from_ops(
+    ops_dir: Path,
+    *,
+    mutation_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Read mutation candidates from existing `.ops/rsi/` state without mutating disk."""
+    by_id: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+
+    def _upsert(entry: Mapping[str, Any], source: str) -> None:
+        raw_id = entry.get("mutation_id") or entry.get("proposal_id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            return
+        mid = raw_id.strip()
+        if mutation_id is not None and mid != mutation_id:
+            return
+        merged = dict(by_id.get(mid, {}))
+        merged.update(dict(entry))
+        merged["mutation_id"] = mid
+        merged.setdefault("_source", source)
+        by_id[mid] = merged
+        if mid not in order:
+            order.append(mid)
+
+    rsi_dir = ops_dir / "rsi"
+
+    # 1. Events ledger (`rsi.mutation_proposed`)
+    events_mod = _try_import_optional(".events")
+    if events_mod is not None and callable(getattr(events_mod, "read_events", None)):
+        try:
+            for evt in events_mod.read_events(ops_dir, event_filter="rsi.mutation_proposed"):
+                payload = evt.get("payload")
+                if isinstance(payload, Mapping):
+                    _upsert(payload, "events.jsonl")
+        except Exception:
+            pass
+
+    # 2. Lineage ledger (`lineage.jsonl`)
+    lineage_mod = _try_import_optional(".lineage")
+    if lineage_mod is not None and callable(getattr(lineage_mod, "read_lineage", None)):
+        try:
+            entries = lineage_mod.read_lineage(ops_dir, mutation_id=mutation_id)
+            for rec in entries:
+                if isinstance(rec, Mapping):
+                    _upsert(rec, "lineage.jsonl")
+        except Exception:
+            pass
+
+    # 3. Direct proposal JSON files (`<ops_dir>/rsi/proposals/*.json`)
+    proposals_dir = rsi_dir / "proposals"
+    if proposals_dir.is_dir():
+        if mutation_id is not None:
+            if _is_safe_mutation_id(mutation_id):
+                data = _read_json_mapping_safe(proposals_dir / f"{mutation_id}.json")
+                if data is not None:
+                    data.setdefault("mutation_id", mutation_id)
+                    _upsert(data, "proposals")
+        else:
+            for p_file in sorted(proposals_dir.glob("*.json")):
+                data = _read_json_mapping_safe(p_file)
+                if data is not None:
+                    data.setdefault("mutation_id", p_file.stem)
+                    _upsert(data, "proposals")
+
+    return [by_id[mid] for mid in order]
+
+
+def _load_holdout_pack_data(holdout_pack: str) -> tuple[Any, dict[str, Any]]:
+    pack_path = Path(holdout_pack)
+    if not pack_path.is_file():
+        raise FileNotFoundError(f"holdout pack does not exist: {pack_path}")
+    raw_bytes = pack_path.read_bytes()
+    data = json.loads(raw_bytes.decode("utf-8"))
+    info: dict[str, Any] = {
+        "path": str(pack_path),
+        "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+        "entry_count": len(data) if isinstance(data, list) else (
+            len(data.get("tasks", [])) if isinstance(data, Mapping) and isinstance(data.get("tasks"), list) else None
+        ),
+    }
+    return data, info
+
+
+def _evaluate_candidate_with_experiment(
+    exp_mod: Any,
+    candidate: Mapping[str, Any],
+    *,
+    holdout_data: Any,
+    holdout_info: dict[str, Any] | None,
+    min_effect_size: float,
+    repo_root: Path,
+    ops_dir: Path,
+) -> dict[str, Any]:
+    """Run fail-closed immutable checks + real ExperimentScientist / AnytimeScientist eval."""
+    _validate_candidate_rails(candidate, repo_root=repo_root, ops_dir=ops_dir)
+
+    mutation_id = str(candidate.get("mutation_id") or candidate.get("proposal_id") or "unknown")
+    exp_sci_cls = getattr(exp_mod, "ExperimentScientist", None)
+    anytime_cls = getattr(exp_mod, "AnytimeScientist", None)
+    hyp_cls = getattr(exp_mod, "PreRegisteredHypothesis", None)
+
+    backend_classes = [
+        name
+        for name, obj in (
+            ("ExperimentScientist", exp_sci_cls),
+            ("AnytimeScientist", anytime_cls),
+            ("PreRegisteredHypothesis", hyp_cls),
+        )
+        if obj is not None
+    ]
+    backend_info: dict[str, Any] = {
+        "module": exp_mod.__name__,
+        "classes": backend_classes,
+    }
+
+    paired_source: Mapping[str, Any] | None = None
+    if (
+        isinstance(holdout_data, Mapping)
+        and isinstance(holdout_data.get("baseline"), list)
+        and isinstance(holdout_data.get("candidate"), list)
+    ):
+        paired_source = holdout_data
+    elif isinstance(candidate.get("baseline"), list) and isinstance(candidate.get("candidate"), list):
+        paired_source = candidate
+
+    if paired_source is not None and exp_sci_cls is not None:
+        scientist = exp_sci_cls()
+        hypothesis = scientist.pre_register(
+            hypothesis_id=f"shadow-{mutation_id}",
+            title=str(candidate.get("title") or candidate.get("rationale") or f"Shadow eval {mutation_id}"),
+            null_hypothesis="Candidate win-rate <= 0.50 against baseline.",
+            alternative_hypothesis="Candidate win-rate > 0.50 against baseline.",
+        )
+        receipt = scientist.evaluate_paired_blind(
+            hypothesis,
+            paired_source["baseline"],
+            paired_source["candidate"],
+        )
+        meets_min_effect = receipt.effect_size >= min_effect_size
+        effective_verdict = receipt.verdict
+        if effective_verdict == "PROMOTE" and not meets_min_effect:
+            effective_verdict = "INCONCLUSIVE"
+        return {
+            "status": "evaluated",
+            "mode": "paired_blind",
+            "mutation_id": mutation_id,
+            "immutable_check": "allowed",
+            "verdict": effective_verdict,
+            "raw_verdict": receipt.verdict,
+            "meets_min_effect_size": meets_min_effect,
+            "min_effect_size": min_effect_size,
+            "promoted": False,
+            "holdout_pack": holdout_info,
+            "receipt": receipt.to_dict(),
+            "backend": backend_info,
+        }
+
+    obs_source: Mapping[str, Any] | None = None
+    if isinstance(holdout_data, Mapping) and isinstance(holdout_data.get("observations"), list):
+        obs_source = holdout_data
+    elif isinstance(candidate.get("observations"), list):
+        obs_source = candidate
+
+    if obs_source is not None and anytime_cls is not None:
+        anytime = anytime_cls()
+        has_ess = isinstance(obs_source.get("ess"), (int, float)) and not isinstance(obs_source.get("ess"), bool)
+        has_clip = isinstance(obs_source.get("clipping_rate"), (int, float)) and not isinstance(obs_source.get("clipping_rate"), bool)
+        ess_val = float(obs_source["ess"]) if has_ess else 0.0
+        clip_val = float(obs_source["clipping_rate"]) if has_clip else 1.0
+        stream_receipt = anytime.evaluate_stream(
+            hypothesis_id=f"shadow-{mutation_id}",
+            observations=obs_source["observations"],
+            ess=ess_val,
+            clipping_rate=clip_val,
+            dry_run=True,
+        )
+        return {
+            "status": "evaluated",
+            "mode": "anytime_stream",
+            "mutation_id": mutation_id,
+            "immutable_check": "allowed",
+            "verdict": stream_receipt.verdict,
+            "e_value": stream_receipt.e_value,
+            "cs_low": stream_receipt.cs_low,
+            "cs_high": stream_receipt.cs_high,
+            "steps_executed": stream_receipt.steps_executed,
+            "ess": stream_receipt.ess,
+            "clipping_rate": stream_receipt.clipping_rate,
+            "reason": stream_receipt.reason,
+            "provenance_sha256": stream_receipt.provenance_sha256,
+            "min_effect_size": min_effect_size,
+            "promoted": False,
+            "holdout_pack": holdout_info,
+            "backend": backend_info,
+        }
+
+    return {
+        "status": "awaiting_eval_data",
+        "mutation_id": mutation_id,
+        "immutable_check": "allowed",
+        "verdict": "INCONCLUSIVE",
+        "e_value": None,
+        "effect_size": None,
+        "min_effect_size": min_effect_size,
+        "promoted": False,
+        "holdout_pack": holdout_info,
+        "backend": backend_info,
+        "reason": "immutable rails passed; no paired baseline/candidate data or observations supplied for evaluation",
+    }
+
+
 def _handle_shadow_eval(args: argparse.Namespace) -> int:
     from .immutable_rails import ImmutableRailViolation
 
-    mod = _try_import_optional(".experiment") or _try_import_optional(".loop")
-    if mod is None:
+    min_effect_size = float(args.min_effect_size)
+    if not math.isfinite(min_effect_size) or min_effect_size < 0.0:
+        payload = {
+            "ok": False,
+            "error": "invalid_args",
+            "command": "shadow-eval",
+            "reason": "min_effect_size must be a finite number >= 0",
+        }
+        _emit_output(payload, as_json=args.json, text=payload["reason"], stream=sys.stderr if not args.json else sys.stdout)
+        return EXIT_BAD_ARGS
+
+    ops_dir = _resolve_ops_dir(getattr(args, "repo_root", "."), args.ops_dir)
+    repo_root = Path(getattr(args, "repo_root", "."))
+
+    # Preserve optional monkeypatch lookup priority BEFORE real class wiring.
+    exp_mod = _try_import_optional(".experiment")
+    loop_mod = _try_import_optional(".loop")
+    for mod in (exp_mod, loop_mod):
+        if mod is None:
+            continue
+        fn = getattr(mod, "shadow_eval", None) or getattr(mod, "run_shadow_eval", None)
+        if callable(fn):
+            try:
+                result = fn(
+                    mutation_id=args.mutation_id,
+                    ops_dir=ops_dir,
+                    holdout_pack=args.holdout_pack,
+                    min_effect_size=min_effect_size,
+                )
+            except ImmutableRailViolation as exc:
+                payload = _immutable_violation_payload(exc)
+                _emit_output(payload, as_json=args.json, text=payload["reason"], stream=sys.stderr if not args.json else sys.stdout)
+                return EXIT_IMMUTABLE_RAIL
+            except Exception as exc:
+                payload = {"ok": False, "error": "shadow_eval_failed", "reason": str(exc)}
+                _emit_output(payload, as_json=args.json, text=str(exc), stream=sys.stderr if not args.json else sys.stdout)
+                return EXIT_FAILURE
+            payload = {"ok": True, "command": "shadow-eval", "result": result}
+            _emit_output(payload, as_json=args.json)
+            return EXIT_OK
+
+    if exp_mod is None and loop_mod is None:
         payload = {
             "ok": False,
             "error": "module_unavailable",
@@ -625,24 +1025,131 @@ def _handle_shadow_eval(args: argparse.Namespace) -> int:
         _emit_output(payload, as_json=args.json, text=payload["reason"], stream=sys.stderr if not args.json else sys.stdout)
         return EXIT_FAILURE
 
-    fn = getattr(mod, "shadow_eval", None) or getattr(mod, "run_shadow_eval", None)
-    if not callable(fn):
+    if exp_mod is None:
         payload = {
             "ok": False,
             "error": "module_unavailable",
             "command": "shadow-eval",
-            "reason": f"{mod.__name__} does not expose shadow_eval/run_shadow_eval",
+            "reason": "fractalpus.rsi.experiment is unavailable and loop does not expose shadow_eval/run_shadow_eval",
         }
         _emit_output(payload, as_json=args.json, text=payload["reason"], stream=sys.stderr if not args.json else sys.stdout)
         return EXIT_FAILURE
 
+    backend_info = {
+        "module": exp_mod.__name__,
+        "classes": [
+            name
+            for name in ("ExperimentScientist", "AnytimeScientist", "PreRegisteredHypothesis")
+            if getattr(exp_mod, name, None) is not None
+        ],
+    }
+
+    if args.mutation_id is not None and not _is_safe_mutation_id(args.mutation_id):
+        payload = {
+            "ok": False,
+            "error": "invalid_args",
+            "command": "shadow-eval",
+            "mutation_id": args.mutation_id,
+            "reason": f"invalid mutation_id: {args.mutation_id!r}",
+        }
+        _emit_output(payload, as_json=args.json, text=payload["reason"], stream=sys.stderr if not args.json else sys.stdout)
+        return EXIT_BAD_ARGS
+
+    holdout_data: Any = None
+    holdout_info: dict[str, Any] | None = None
+    if args.holdout_pack is not None:
+        try:
+            holdout_data, holdout_info = _load_holdout_pack_data(args.holdout_pack)
+        except (FileNotFoundError, OSError, ValueError) as exc:
+            payload = {
+                "ok": False,
+                "error": "invalid_holdout_pack",
+                "command": "shadow-eval",
+                "holdout_pack": args.holdout_pack,
+                "reason": str(exc),
+                "backend": backend_info,
+            }
+            _emit_output(payload, as_json=args.json, text=str(exc), stream=sys.stderr if not args.json else sys.stdout)
+            return EXIT_BAD_ARGS
+
+    candidates = _load_candidates_from_ops(ops_dir, mutation_id=args.mutation_id)
+
+    if args.mutation_id is not None and not candidates:
+        result = {
+            "status": "candidate_not_found",
+            "mutation_id": args.mutation_id,
+            "ops_dir": str(ops_dir),
+            "holdout_pack": holdout_info,
+            "min_effect_size": min_effect_size,
+            "promoted": False,
+            "verdict": "INCONCLUSIVE",
+            "backend": backend_info,
+            "reason": f"no proposal or lineage record found for mutation_id={args.mutation_id!r}",
+        }
+        payload = {
+            "ok": False,
+            "command": "shadow-eval",
+            "error": "candidate_not_found",
+            "result": result,
+        }
+        _emit_output(payload, as_json=args.json, text=result["reason"], stream=sys.stderr if not args.json else sys.stdout)
+        return EXIT_FAILURE
+
+    if not candidates:
+        result = {
+            "status": "no_candidates",
+            "mutation_id": None,
+            "ops_dir": str(ops_dir),
+            "holdout_pack": holdout_info,
+            "min_effect_size": min_effect_size,
+            "candidates_evaluated": 0,
+            "promoted": False,
+            "verdict": None,
+            "backend": backend_info,
+            "reason": "no pending mutation proposals found in ops_dir",
+        }
+        payload = {"ok": True, "command": "shadow-eval", "result": result}
+        _emit_output(payload, as_json=args.json, text=f"shadow-eval no_candidates | ops_dir={ops_dir}")
+        return EXIT_OK
+
     try:
-        result = fn(
-            mutation_id=args.mutation_id,
-            ops_dir=Path(args.ops_dir),
-            holdout_pack=args.holdout_pack,
-            min_effect_size=args.min_effect_size,
-        )
+        if args.mutation_id is not None:
+            result = _evaluate_candidate_with_experiment(
+                exp_mod,
+                candidates[-1],
+                holdout_data=holdout_data,
+                holdout_info=holdout_info,
+                min_effect_size=min_effect_size,
+                repo_root=repo_root,
+                ops_dir=ops_dir,
+            )
+        else:
+            eval_results = [
+                _evaluate_candidate_with_experiment(
+                    exp_mod,
+                    cand,
+                    holdout_data=holdout_data,
+                    holdout_info=holdout_info,
+                    min_effect_size=min_effect_size,
+                    repo_root=repo_root,
+                    ops_dir=ops_dir,
+                )
+                for cand in candidates
+            ]
+            if len(eval_results) == 1:
+                result = eval_results[0]
+            else:
+                result = {
+                    "status": "evaluated" if any(r.get("status") == "evaluated" for r in eval_results) else "awaiting_eval_data",
+                    "mutation_id": None,
+                    "ops_dir": str(ops_dir),
+                    "holdout_pack": holdout_info,
+                    "min_effect_size": min_effect_size,
+                    "candidates_evaluated": len(eval_results),
+                    "promoted": False,
+                    "results": eval_results,
+                    "backend": backend_info,
+                }
     except ImmutableRailViolation as exc:
         payload = _immutable_violation_payload(exc)
         _emit_output(payload, as_json=args.json, text=payload["reason"], stream=sys.stderr if not args.json else sys.stdout)
@@ -653,15 +1160,46 @@ def _handle_shadow_eval(args: argparse.Namespace) -> int:
         return EXIT_FAILURE
 
     payload = {"ok": True, "command": "shadow-eval", "result": result}
-    _emit_output(payload, as_json=args.json)
+    _emit_output(payload, as_json=args.json, text=f"shadow-eval {result.get('status', 'ok')} | mutation_id={result.get('mutation_id')}")
     return EXIT_OK
 
 
 def _handle_promote(args: argparse.Namespace) -> int:
     from .immutable_rails import ImmutableRailViolation
 
-    mod = _try_import_optional(".autopr") or _try_import_optional(".loop")
-    if mod is None:
+    ops_dir = _resolve_ops_dir(getattr(args, "repo_root", "."), args.ops_dir)
+    repo_root = Path(getattr(args, "repo_root", "."))
+    dry_run = bool(args.dry_run)
+    auto_pr = bool(args.auto_pr)
+
+    # Preserve optional monkeypatch lookup priority BEFORE real autopr wiring.
+    autopr_mod = _try_import_optional(".autopr")
+    loop_mod = _try_import_optional(".loop")
+    for mod in (autopr_mod, loop_mod):
+        if mod is None:
+            continue
+        fn = getattr(mod, "promote", None) or getattr(mod, "promote_mutation", None)
+        if callable(fn):
+            try:
+                result = fn(
+                    mutation_id=args.mutation_id,
+                    ops_dir=ops_dir,
+                    dry_run=dry_run,
+                    auto_pr=auto_pr,
+                )
+            except ImmutableRailViolation as exc:
+                payload = _immutable_violation_payload(exc)
+                _emit_output(payload, as_json=args.json, text=payload["reason"], stream=sys.stderr if not args.json else sys.stdout)
+                return EXIT_IMMUTABLE_RAIL
+            except Exception as exc:
+                payload = {"ok": False, "error": "promote_failed", "reason": str(exc)}
+                _emit_output(payload, as_json=args.json, text=str(exc), stream=sys.stderr if not args.json else sys.stdout)
+                return EXIT_FAILURE
+            payload = {"ok": True, "command": "promote", "result": result}
+            _emit_output(payload, as_json=args.json)
+            return EXIT_OK
+
+    if autopr_mod is None and loop_mod is None:
         payload = {
             "ok": False,
             "error": "module_unavailable",
@@ -671,24 +1209,291 @@ def _handle_promote(args: argparse.Namespace) -> int:
         _emit_output(payload, as_json=args.json, text=payload["reason"], stream=sys.stderr if not args.json else sys.stdout)
         return EXIT_FAILURE
 
-    fn = getattr(mod, "promote", None) or getattr(mod, "promote_mutation", None)
-    if not callable(fn):
+    if autopr_mod is None:
         payload = {
             "ok": False,
             "error": "module_unavailable",
             "command": "promote",
-            "reason": f"{mod.__name__} does not expose promote/promote_mutation",
+            "reason": "fractalpus.rsi.autopr is unavailable and loop does not expose promote/promote_mutation",
         }
         _emit_output(payload, as_json=args.json, text=payload["reason"], stream=sys.stderr if not args.json else sys.stdout)
         return EXIT_FAILURE
 
+    backend_info = {
+        "module": autopr_mod.__name__,
+        "functions": [
+            name
+            for name in (
+                "activate_tier1_overlay",
+                "evaluate_tier2_autopr_gate",
+                "prepare_tier2_autopr_packet",
+                "execute_tier2_autopr",
+            )
+            if callable(getattr(autopr_mod, name, None))
+        ],
+    }
+
+    if args.mutation_id is not None and not _is_safe_mutation_id(args.mutation_id):
+        payload = {
+            "ok": False,
+            "error": "invalid_args",
+            "command": "promote",
+            "mutation_id": args.mutation_id,
+            "reason": f"invalid mutation_id: {args.mutation_id!r}",
+        }
+        _emit_output(payload, as_json=args.json, text=payload["reason"], stream=sys.stderr if not args.json else sys.stdout)
+        return EXIT_BAD_ARGS
+
+    candidates = _load_candidates_from_ops(ops_dir, mutation_id=args.mutation_id)
+
+    if args.mutation_id is not None and not candidates:
+        result = {
+            "status": "candidate_not_found",
+            "mutation_id": args.mutation_id,
+            "ops_dir": str(ops_dir),
+            "dry_run": dry_run,
+            "auto_pr": auto_pr,
+            "promoted": False,
+            "tier": 2 if auto_pr else 1,
+            "backend": backend_info,
+            "reason": f"no proposal or lineage record found for mutation_id={args.mutation_id!r}",
+        }
+        payload = {
+            "ok": False,
+            "command": "promote",
+            "error": "candidate_not_found",
+            "result": result,
+        }
+        _emit_output(payload, as_json=args.json, text=result["reason"], stream=sys.stderr if not args.json else sys.stdout)
+        return EXIT_FAILURE
+
+    if not candidates:
+        result = {
+            "status": "no_candidates",
+            "mutation_id": None,
+            "ops_dir": str(ops_dir),
+            "dry_run": dry_run,
+            "auto_pr": auto_pr,
+            "promoted": False,
+            "tier": 2 if auto_pr else 1,
+            "backend": backend_info,
+            "reason": "no evaluated promotable mutation candidates found in ops_dir",
+        }
+        payload = {"ok": True, "command": "promote", "result": result}
+        _emit_output(payload, as_json=args.json, text=f"promote no_candidates | ops_dir={ops_dir} dry_run={dry_run}")
+        return EXIT_OK
+
+    candidate = candidates[-1]
+    eff_id = str(candidate.get("mutation_id") or args.mutation_id or "")
+    target_paths = _collect_candidate_target_paths(candidate)
+    diff_text = _read_candidate_diff_text(candidate)
+    cfg_before = candidate.get("config_before") if isinstance(candidate.get("config_before"), Mapping) else None
+    cfg_after = candidate.get("config_after") if isinstance(candidate.get("config_after"), Mapping) else None
+    raw_tier = candidate.get("tier", 1)
     try:
-        result = fn(
-            mutation_id=args.mutation_id,
-            ops_dir=Path(args.ops_dir),
-            dry_run=args.dry_run,
-            auto_pr=args.auto_pr,
+        cand_tier = int(raw_tier)
+    except (TypeError, ValueError):
+        cand_tier = 1
+    tier = 2 if (auto_pr or cand_tier == 2) else 1
+
+    try:
+        _validate_candidate_rails(
+            candidate,
+            repo_root=repo_root,
+            ops_dir=None if dry_run else ops_dir,
         )
+
+        if tier == 2:
+            eval_gate = getattr(autopr_mod, "evaluate_tier2_autopr_gate")
+            prepare_packet = getattr(autopr_mod, "prepare_tier2_autopr_packet")
+            exec_autopr = getattr(autopr_mod, "execute_tier2_autopr")
+
+            rollback_diff = str(candidate.get("rollback_diff") or "")
+            ci_passed = candidate.get("ci_passed") is True
+            eval_firewall_passed = candidate.get("eval_firewall_passed") is True
+            holdout_receipt = candidate.get("holdout_receipt")
+            colmad_receipt = candidate.get("colmad_receipt")
+            author_id = candidate.get("author_id") if isinstance(candidate.get("author_id"), str) else None
+
+            gate_result = eval_gate(
+                target_paths,
+                diff_text=diff_text,
+                ci_passed=ci_passed,
+                holdout_receipt=holdout_receipt,
+                eval_firewall_passed=eval_firewall_passed,
+                colmad_receipt=colmad_receipt,
+                rollback_diff=rollback_diff,
+                mutation_id=eff_id,
+                repo_root=repo_root,
+                ops_dir=None if dry_run else ops_dir,
+                config_before=cfg_before,
+                config_after=cfg_after,
+                author_id=author_id,
+            )
+            if gate_result.get("exit_code") == EXIT_IMMUTABLE_RAIL:
+                payload = {
+                    "ok": False,
+                    "command": "promote",
+                    "error": "immutable_rail_violation",
+                    "exit_code": EXIT_IMMUTABLE_RAIL,
+                    "result": {
+                        **dict(gate_result),
+                        "mutation_id": eff_id,
+                        "tier": 2,
+                        "dry_run": dry_run,
+                        "auto_pr": auto_pr,
+                        "promoted": False,
+                        "backend": backend_info,
+                    },
+                }
+                _emit_output(payload, as_json=args.json, text=f"immutable rail violation: {gate_result.get('reasons')}", stream=sys.stderr if not args.json else sys.stdout)
+                return EXIT_IMMUTABLE_RAIL
+
+            if not gate_result.get("allowed"):
+                payload = {
+                    "ok": False,
+                    "command": "promote",
+                    "error": "tier2_gate_blocked",
+                    "result": {
+                        "status": "blocked",
+                        "mutation_id": eff_id,
+                        "tier": 2,
+                        "dry_run": dry_run,
+                        "auto_pr": auto_pr,
+                        "promoted": False,
+                        "gate_result": gate_result,
+                        "backend": backend_info,
+                    },
+                }
+                _emit_output(payload, as_json=args.json, text=f"promote blocked | mutation_id={eff_id} reasons={gate_result.get('reasons')}", stream=sys.stderr if not args.json else sys.stdout)
+                return EXIT_FAILURE
+
+            if dry_run:
+                packet = prepare_packet(
+                    eff_id,
+                    target_paths,
+                    diff_text=diff_text,
+                    rollback_diff=rollback_diff,
+                    gate_result=gate_result,
+                    holdout_receipt=holdout_receipt,
+                    colmad_receipt=colmad_receipt,
+                )
+                result = {
+                    "status": "dry_run_packet_prepared",
+                    "mutation_id": eff_id,
+                    "tier": 2,
+                    "dry_run": True,
+                    "auto_pr": auto_pr,
+                    "promoted": False,
+                    "gate_result": gate_result,
+                    "packet": packet,
+                    "backend": backend_info,
+                }
+                payload = {"ok": True, "command": "promote", "result": result}
+                _emit_output(payload, as_json=args.json, text=f"promote dry_run_packet_prepared | mutation_id={eff_id}")
+                return EXIT_OK
+
+            exec_res = exec_autopr(
+                target_paths,
+                mutation_id=eff_id,
+                diff_text=diff_text,
+                rollback_diff=rollback_diff,
+                ci_passed=ci_passed,
+                holdout_receipt=holdout_receipt,
+                eval_firewall_passed=eval_firewall_passed,
+                colmad_receipt=colmad_receipt,
+                ops_dir=ops_dir,
+                repo_root=repo_root,
+                config_before=cfg_before,
+                config_after=cfg_after,
+                author_id=author_id,
+            )
+            exit_code = int(exec_res.get("exit_code", EXIT_OK if exec_res.get("allowed") else EXIT_FAILURE))
+            result = {
+                **dict(exec_res),
+                "mutation_id": eff_id,
+                "tier": 2,
+                "dry_run": False,
+                "auto_pr": auto_pr,
+                "promoted": exec_res.get("status") in {"merged", "verified_live"},
+                "backend": backend_info,
+            }
+            payload = {"ok": bool(exec_res.get("allowed")), "command": "promote", "result": result}
+            _emit_output(payload, as_json=args.json, stream=sys.stdout if (args.json or exit_code == EXIT_OK) else sys.stderr)
+            return exit_code
+
+        # Tier-1 local overlay activation
+        raw_surface = candidate.get("surface") or candidate.get("target_surface")
+        surface = raw_surface.strip() if isinstance(raw_surface, str) else ""
+        raw_overlay = candidate.get("payload")
+        if not isinstance(raw_overlay, Mapping):
+            raw_overlay = candidate.get("diff_or_patch")
+        overlay_payload = dict(raw_overlay) if isinstance(raw_overlay, Mapping) and raw_overlay else None
+
+        if not surface or overlay_payload is None:
+            result = {
+                "status": "missing_overlay_payload",
+                "mutation_id": eff_id,
+                "tier": 1,
+                "dry_run": dry_run,
+                "auto_pr": False,
+                "promoted": False,
+                "immutable_check": "allowed",
+                "backend": backend_info,
+                "reason": "tier-1 promote requires non-empty surface and mapping payload/diff_or_patch",
+            }
+            payload = {
+                "ok": False,
+                "command": "promote",
+                "error": "incomplete_candidate",
+                "result": result,
+            }
+            _emit_output(payload, as_json=args.json, text=result["reason"], stream=sys.stderr if not args.json else sys.stdout)
+            return EXIT_FAILURE
+
+        if dry_run:
+            result = {
+                "status": "dry_run_allowed",
+                "mutation_id": eff_id,
+                "tier": 1,
+                "surface": surface,
+                "dry_run": True,
+                "auto_pr": False,
+                "promoted": False,
+                "immutable_check": "allowed",
+                "backend": backend_info,
+            }
+            payload = {"ok": True, "command": "promote", "result": result}
+            _emit_output(payload, as_json=args.json, text=f"promote dry_run_allowed | mutation_id={eff_id} surface={surface}")
+            return EXIT_OK
+
+        activate_fn = getattr(autopr_mod, "activate_tier1_overlay")
+        overlay_res = activate_fn(
+            ops_dir,
+            eff_id,
+            surface,
+            overlay_payload,
+            repo_root=repo_root,
+            target_paths=target_paths,
+            config_before=cfg_before,
+            config_after=cfg_after,
+            diff_text=diff_text,
+            parent_mutation_id=candidate.get("parent_mutation_id"),
+            parent_git_sha=candidate.get("parent_git_sha"),
+        )
+        result = {
+            "status": overlay_res.get("status", "active"),
+            "mutation_id": eff_id,
+            "tier": 1,
+            "dry_run": False,
+            "auto_pr": False,
+            "promoted": True,
+            "overlay": overlay_res,
+            "backend": backend_info,
+        }
+        payload = {"ok": True, "command": "promote", "result": result}
+        _emit_output(payload, as_json=args.json, text=f"promote active | mutation_id={eff_id} surface={surface}")
+        return EXIT_OK
     except ImmutableRailViolation as exc:
         payload = _immutable_violation_payload(exc)
         _emit_output(payload, as_json=args.json, text=payload["reason"], stream=sys.stderr if not args.json else sys.stdout)
@@ -698,56 +1503,179 @@ def _handle_promote(args: argparse.Namespace) -> int:
         _emit_output(payload, as_json=args.json, text=str(exc), stream=sys.stderr if not args.json else sys.stdout)
         return EXIT_FAILURE
 
-    payload = {"ok": True, "command": "promote", "result": result}
-    _emit_output(payload, as_json=args.json)
-    return EXIT_OK
-
 
 def _handle_rollback(args: argparse.Namespace) -> int:
-    fn = None
-    source_name = ""
-    for mod_name, fn_names in (
-        (".autopr", ("rollback", "rollback_promotion")),
-        (".loop", ("rollback", "rollback_promotion")),
-        (".lineage", ("rollback_promotion",)),
-    ):
-        mod = _try_import_optional(mod_name)
+    ops_dir = _resolve_ops_dir(getattr(args, "repo_root", "."), args.ops_dir)
+    mutation_id = args.mutation_id
+    dry_run = bool(args.dry_run)
+
+    autopr_mod = _try_import_optional(".autopr")
+    loop_mod = _try_import_optional(".loop")
+    lineage_mod = _try_import_optional(".lineage")
+
+    # 1. Preserve monkeypatch / custom handler priority on autopr and loop.
+    for mod in (autopr_mod, loop_mod):
         if mod is None:
             continue
-        for candidate in fn_names:
+        for candidate in ("rollback", "rollback_promotion"):
             attr = getattr(mod, candidate, None)
             if callable(attr):
-                fn = attr
                 source_name = f"{mod.__name__}.{candidate}"
-                break
-        if fn is not None:
-            break
+                try:
+                    result = attr(
+                        mutation_id=mutation_id,
+                        ops_dir=ops_dir,
+                        dry_run=dry_run,
+                    )
+                except Exception as exc:
+                    payload = {"ok": False, "error": "rollback_failed", "handler": source_name, "reason": str(exc)}
+                    _emit_output(payload, as_json=args.json, text=str(exc), stream=sys.stderr if not args.json else sys.stdout)
+                    return EXIT_FAILURE
+                payload = {"ok": True, "command": "rollback", "handler": source_name, "result": result}
+                _emit_output(payload, as_json=args.json)
+                return EXIT_OK
 
-    if fn is None:
+    if autopr_mod is None and loop_mod is None and lineage_mod is None:
         payload = {
             "ok": False,
             "error": "module_unavailable",
             "command": "rollback",
-            "mutation_id": args.mutation_id,
+            "mutation_id": mutation_id,
             "reason": "no rollback handler available in autopr, loop, or lineage",
         }
         _emit_output(payload, as_json=args.json, text=payload["reason"], stream=sys.stderr if not args.json else sys.stdout)
         return EXIT_FAILURE
 
-    try:
-        result = fn(
-            mutation_id=args.mutation_id,
-            ops_dir=Path(args.ops_dir),
-            dry_run=args.dry_run,
-        )
-    except Exception as exc:
-        payload = {"ok": False, "error": "rollback_failed", "handler": source_name, "reason": str(exc)}
-        _emit_output(payload, as_json=args.json, text=str(exc), stream=sys.stderr if not args.json else sys.stdout)
+    if not _is_safe_mutation_id(mutation_id):
+        payload = {
+            "ok": False,
+            "command": "rollback",
+            "error": "invalid_args",
+            "mutation_id": mutation_id,
+            "dry_run": dry_run,
+            "reason": f"invalid mutation_id: {mutation_id!r}",
+        }
+        _emit_output(payload, as_json=args.json, text=payload["reason"], stream=sys.stderr if not args.json else sys.stdout)
+        return EXIT_BAD_ARGS
+
+    # 2. Check shipped Tier-1 overlay rollback (`autopr.rollback_tier1_overlay`).
+    rollback_overlay_fn = getattr(autopr_mod, "rollback_tier1_overlay", None) if autopr_mod is not None else None
+    overlay_path = ops_dir / "rsi" / "overlays" / f"{mutation_id}.json"
+    if callable(rollback_overlay_fn) and overlay_path.is_file():
+        source_name = f"{autopr_mod.__name__}.rollback_tier1_overlay"
+        if dry_run:
+            overlay_data = _read_json_mapping_safe(overlay_path)
+            if overlay_data is None:
+                payload = {
+                    "ok": False,
+                    "command": "rollback",
+                    "error": "rollback_failed",
+                    "handler": source_name,
+                    "mutation_id": mutation_id,
+                    "dry_run": True,
+                    "reason": f"tier-1 overlay is corrupted or not a JSON object: {overlay_path}",
+                }
+                _emit_output(payload, as_json=args.json, text=payload["reason"], stream=sys.stderr if not args.json else sys.stdout)
+                return EXIT_FAILURE
+            previous_pointer = overlay_data.get("previous_pointer")
+            result = {
+                "mutation_id": mutation_id,
+                "surface": overlay_data.get("surface"),
+                "current_status": overlay_data.get("status"),
+                "status": "dry_run_would_rollback",
+                "would_restore_previous": previous_pointer is not None,
+                "would_remove_active_pointer": previous_pointer is None,
+                "dry_run": True,
+            }
+            payload = {"ok": True, "command": "rollback", "handler": source_name, "result": result}
+            _emit_output(payload, as_json=args.json, text=f"rollback dry_run_would_rollback | mutation_id={mutation_id}")
+            return EXIT_OK
+        try:
+            result = rollback_overlay_fn(ops_dir, mutation_id)
+        except Exception as exc:
+            payload = {"ok": False, "error": "rollback_failed", "handler": source_name, "reason": str(exc)}
+            _emit_output(payload, as_json=args.json, text=str(exc), stream=sys.stderr if not args.json else sys.stdout)
+            return EXIT_FAILURE
+        payload = {"ok": True, "command": "rollback", "handler": source_name, "result": result}
+        _emit_output(payload, as_json=args.json, text=f"rollback ok | mutation_id={mutation_id}")
+        return EXIT_OK
+
+    # 3. Check `lineage.rollback_promotion` (supporting both monkeypatched keyword API and real positional API).
+    lineage_fn = getattr(lineage_mod, "rollback_promotion", None) if lineage_mod is not None else None
+    if callable(lineage_fn):
+        source_name = f"{lineage_mod.__name__}.rollback_promotion"
+        try:
+            sig = inspect.signature(lineage_fn)
+            if "mutation_id" in sig.parameters or "ops_dir" in sig.parameters:
+                result = lineage_fn(
+                    mutation_id=mutation_id,
+                    ops_dir=ops_dir,
+                    dry_run=dry_run,
+                )
+            else:
+                state_dir = ops_dir / "rsi" if (ops_dir / "rsi" / "promotions.jsonl").is_file() else ops_dir
+                result = lineage_fn(state_dir, mutation_id, dry_run=dry_run)
+        except ValueError as exc:
+            msg = str(exc)
+            if msg.startswith("promotion_not_found:"):
+                payload = {
+                    "ok": False,
+                    "command": "rollback",
+                    "error": "mutation_not_found",
+                    "handler": source_name,
+                    "mutation_id": mutation_id,
+                    "dry_run": dry_run,
+                    "reason": f"mutation not found in tier-1 overlays or promotions ledger: {mutation_id}",
+                }
+                _emit_output(payload, as_json=args.json, text=payload["reason"], stream=sys.stderr if not args.json else sys.stdout)
+                return EXIT_FAILURE
+            if msg.startswith("rollback_target_not_active:"):
+                payload = {
+                    "ok": False,
+                    "command": "rollback",
+                    "error": "rollback_target_not_active",
+                    "handler": source_name,
+                    "mutation_id": mutation_id,
+                    "dry_run": dry_run,
+                    "reason": msg,
+                }
+                _emit_output(payload, as_json=args.json, text=msg, stream=sys.stderr if not args.json else sys.stdout)
+                return EXIT_FAILURE
+            payload = {"ok": False, "error": "rollback_failed", "handler": source_name, "reason": msg}
+            _emit_output(payload, as_json=args.json, text=msg, stream=sys.stderr if not args.json else sys.stdout)
+            return EXIT_FAILURE
+        except Exception as exc:
+            payload = {"ok": False, "error": "rollback_failed", "handler": source_name, "reason": str(exc)}
+            _emit_output(payload, as_json=args.json, text=str(exc), stream=sys.stderr if not args.json else sys.stdout)
+            return EXIT_FAILURE
+
+        payload = {"ok": True, "command": "rollback", "handler": source_name, "result": result}
+        _emit_output(payload, as_json=args.json, text=f"rollback ok | mutation_id={mutation_id} dry_run={dry_run}")
+        return EXIT_OK
+
+    if callable(rollback_overlay_fn):
+        source_name = f"{autopr_mod.__name__}.rollback_tier1_overlay"
+        payload = {
+            "ok": False,
+            "command": "rollback",
+            "error": "mutation_not_found",
+            "handler": source_name,
+            "mutation_id": mutation_id,
+            "dry_run": dry_run,
+            "reason": f"tier-1 overlay not found: {mutation_id}",
+        }
+        _emit_output(payload, as_json=args.json, text=payload["reason"], stream=sys.stderr if not args.json else sys.stdout)
         return EXIT_FAILURE
 
-    payload = {"ok": True, "command": "rollback", "handler": source_name, "result": result}
-    _emit_output(payload, as_json=args.json)
-    return EXIT_OK
+    payload = {
+        "ok": False,
+        "error": "module_unavailable",
+        "command": "rollback",
+        "mutation_id": mutation_id,
+        "reason": "no rollback handler available in autopr, loop, or lineage",
+    }
+    _emit_output(payload, as_json=args.json, text=payload["reason"], stream=sys.stderr if not args.json else sys.stdout)
+    return EXIT_FAILURE
 
 
 def _handle_cycle(args: argparse.Namespace) -> int:

@@ -155,8 +155,8 @@ def _sanitize_cost(value: Any) -> float | None:
 
 
 def _normalize_timestamp(record: dict[str, Any]) -> str | None:
-    """Normalize timestamp in priority order: ts_utc -> timestamp_utc -> ts."""
-    for key in ("ts_utc", "timestamp_utc", "ts"):
+    """Normalize timestamp in priority order: ts_utc -> timestamp_utc -> timestamp -> ts."""
+    for key in ("ts_utc", "timestamp_utc", "timestamp", "ts"):
         val = record.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
@@ -175,6 +175,56 @@ def _clean_text(text: Any) -> str:
     s = JARGON_RE.sub("card", s)
     s = re.sub(r"\s+", " ", s).strip()
     return s
+
+
+_EVENT_SUMMARY_FIELDS = (
+    "gate",
+    "action",
+    "effort",
+    "active_gear",
+    "mode",
+    "jev_status",
+    "source",
+    "reason",
+    "status",
+)
+_MAX_EVENT_SUMMARY_LEN = 160
+
+
+def _extract_event_summary(rec: dict[str, Any]) -> str:
+    """Extract explicit event summary or synthesize a compact Dad-mode-safe one."""
+    existing = rec.get("summary") or rec.get("message") or rec.get("note")
+    if existing:
+        return str(existing)
+
+    parts: list[str] = []
+    for key in _EVENT_SUMMARY_FIELDS:
+        val = rec.get(key)
+        if val is None or isinstance(val, (dict, list, tuple, set)):
+            continue
+        if isinstance(val, bool):
+            cleaned = "true" if val else "false"
+        elif isinstance(val, float):
+            if not math.isfinite(val):
+                continue
+            cleaned = _clean_text(val)
+        elif isinstance(val, int):
+            cleaned = _clean_text(val)
+        elif isinstance(val, str):
+            if not val.strip():
+                continue
+            cleaned = _clean_text(val)
+        else:
+            continue
+        if cleaned:
+            parts.append(f"{key}={cleaned}")
+
+    if not parts:
+        return ""
+    joined = " ".join(parts)
+    if len(joined) > _MAX_EVENT_SUMMARY_LEN:
+        return joined[: _MAX_EVENT_SUMMARY_LEN - 3].rstrip() + "..."
+    return joined
 
 
 def _source_entry(
@@ -755,12 +805,20 @@ def read_status(
                 )
                 if c_val is not None:
                     cost_measured_values.append(c_val)
+                event_name = str(
+                    rec.get("event")
+                    or rec.get("record_type")
+                    or rec.get("event_type")
+                    or rec.get("kind")
+                    or rec.get("action")
+                    or "event"
+                )
                 recent_events.append(
                     {
                         "stream": stream_name,
                         "timestamp": _normalize_timestamp(rec),
-                        "event": str(rec.get("event") or rec.get("kind") or rec.get("action") or "event"),
-                        "summary": str(rec.get("summary") or rec.get("message") or rec.get("note") or ""),
+                        "event": event_name,
+                        "summary": _extract_event_summary(rec),
                         "cost_usd": c_val,
                     }
                 )

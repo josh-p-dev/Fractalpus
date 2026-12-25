@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from fractalpus.cul import cdp_channel
 from fractalpus.cul.cdp_channel import (
     OwnedBrowser,
     WebSocketCDPTransport,
@@ -15,10 +16,40 @@ from fractalpus.cul.cdp_channel import (
 )
 
 
-def test_find_chromium_executable_locates_binary() -> None:
-    exe = find_chromium_executable()
-    assert exe is not None, "Expected Chrome/Edge/Chromium to be installed on this host"
-    assert Path(exe).is_file()
+def test_find_chromium_executable_locates_binary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Exercise real host discovery when a browser binary is installed on the runner.
+    host_exe = find_chromium_executable()
+    if host_exe is not None:
+        assert Path(host_exe).is_file()
+
+    # Deterministic PATH discovery (cross-OS, including headless macOS/Linux runners).
+    fake_path_bin = tmp_path / "chromium"
+    fake_path_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    monkeypatch.setattr(
+        cdp_channel.shutil,
+        "which",
+        lambda name: str(fake_path_bin) if name == "chromium" else None,
+    )
+    monkeypatch.setattr(cdp_channel, "_WINDOWS_CHROMIUM_PATHS", ())
+    found = find_chromium_executable()
+    assert found == str(fake_path_bin)
+    assert Path(found).is_file()
+
+    # Deterministic fallback-path discovery when PATH lookup returns None.
+    fake_fallback_bin = tmp_path / "chrome.exe"
+    fake_fallback_bin.write_bytes(b"stub")
+    monkeypatch.setattr(cdp_channel.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(cdp_channel, "_WINDOWS_CHROMIUM_PATHS", (str(fake_fallback_bin),))
+    found_fallback = find_chromium_executable()
+    assert found_fallback == str(fake_fallback_bin)
+    assert Path(found_fallback).is_file()
+
+    # Deterministic None return when neither PATH nor fallback paths exist.
+    monkeypatch.setattr(cdp_channel, "_WINDOWS_CHROMIUM_PATHS", (str(tmp_path / "missing.exe"),))
+    assert find_chromium_executable() is None
 
 
 def test_has_websockets_returns_bool() -> None:

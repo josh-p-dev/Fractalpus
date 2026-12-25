@@ -1,0 +1,270 @@
+{
+  "schema_version": "1.0",
+  "generator": "scripts/sync_living_docs.py",
+  "remediation_command": "python -B scripts/sync_living_docs.py --write",
+  "version_source": "pyproject.toml",
+  "truth_invariants": {
+    "forbidden_phrases": [
+      {
+        "id": "no_local_jev",
+        "pattern": "(?i)\\blocal\\s+jev\\b",
+        "reason": "jev-1.16.0 is a hosted API (https://api.typesafe.ai), never local."
+      },
+      {
+        "id": "no_zero_dollar_jev",
+        "pattern": "(?i)\\$0(?:\\.00)?\\s+jev\\b",
+        "reason": "jev-1.16.0 is a paid hosted API, never $0; only local deterministic tiers (UIA/DXGI/DOM/SmartScripts) are $0."
+      },
+      {
+        "id": "no_in_process_jev",
+        "pattern": "(?i)\\bjev\\b[^\\n]{0,40}\\bin-process\\b",
+        "reason": "jev-1.16.0 runs over hosted HTTPS API, not in-process."
+      }
+    ]
+  },
+  "docs": [
+    {
+      "path": "docs/CAPABILITIES-AND-ROADMAP.md",
+      "required": true,
+      "expected_version_header": {
+        "pattern": "^#\\s+Fractalpus Capabilities & Roadmap \\(v(?P<version>\\d+\\.\\d+\\.\\d+)\\)$",
+        "template": "# Fractalpus Capabilities & Roadmap (v{version})",
+        "v_prefix": true
+      },
+      "version_replacements": [
+        {
+          "id": "live_today_intro",
+          "pattern": "Live Today in v\\d+\\.\\d+\\.\\d+",
+          "replacement": "Live Today in v{version}",
+          "required": false
+        }
+      ],
+      "autogen_blocks": [
+        {
+          "id": "capabilities_and_roadmap",
+          "start_marker": "<!-- FRACTALPUS:AUTOGEN:START -->",
+          "end_marker": "<!-- FRACTALPUS:AUTOGEN:END -->",
+          "generator": "capabilities_and_roadmap"
+        }
+      ],
+      "forbidden_stale_live_headings": [
+        {
+          "id": "stale_live_today_heading",
+          "pattern": "(?m)^##\\s+Live Today \\(v(?!{version}\\b)\\d+\\.\\d+\\.\\d+\\)",
+          "reason": "Live Today heading must match the current release version."
+        },
+        {
+          "id": "stale_live_today_intro",
+          "pattern": "Live Today in `?v(?!{version}\\b)\\d+\\.\\d+\\.\\d+`?",
+          "reason": "Live Today intro must match the current release version."
+        }
+      ]
+    },
+    {
+      "path": "docs/ARCHITECTURE.md",
+      "required": true,
+      "expected_version_header": {
+        "pattern": "^#\\s+Fractalpus Architecture \\(`v(?P<version>\\d+\\.\\d+\\.\\d+)`\\)$",
+        "template": "# Fractalpus Architecture (`v{version}`)",
+        "v_prefix": true
+      },
+      "version_replacements": [
+        {
+          "id": "section4_live_intro",
+          "pattern": "(?m)^In `v\\d+\\.\\d+\\.\\d+`, Fractalpus provides",
+          "replacement": "In `v{version}`, Fractalpus provides",
+          "required": false
+        }
+      ],
+      "autogen_blocks": [
+        {
+          "id": "architecture_runtime_snapshot",
+          "start_marker": "<!-- FRACTALPUS:AUTOGEN:START -->",
+          "end_marker": "<!-- FRACTALPUS:AUTOGEN:END -->",
+          "generator": "architecture_runtime_snapshot"
+        }
+      ],
+      "forbidden_stale_live_headings": [
+        {
+          "id": "stale_architecture_h1",
+          "pattern": "(?m)^#\\s+Fractalpus Architecture \\(`?v(?!{version}\\b)\\d+\\.\\d+\\.\\d+`?\\)$",
+          "reason": "Architecture H1 version must match the current release version."
+        },
+        {
+          "id": "stale_section4_intro",
+          "pattern": "(?m)^In\\s+`?v(?!{version}\\b)\\d+\\.\\d+\\.\\d+`?,\\s+Fractalpus provides",
+          "reason": "Section 4 live intro version must match the current release version."
+        }
+      ]
+    },
+    {
+      "path": "docs/ROADMAP.md",
+      "required": true,
+      "expected_version_header": {
+        "pattern": "^#\\s+Fractalpus Roadmap \\(`v(?P<version>\\d+\\.\\d+\\.\\d+)`\\)\\s+—\\s+`josh-p-dev/Fractalpus`$",
+        "template": "# Fractalpus Roadmap (`v{version}`) — `josh-p-dev/Fractalpus`",
+        "v_prefix": true
+      },
+      "version_replacements": [],
+      "autogen_blocks": [
+        {
+          "id": "roadmap_milestones",
+          "start_marker": "<!-- FRACTALPUS:AUTOGEN:START -->",
+          "end_marker": "<!-- FRACTALPUS:AUTOGEN:END -->",
+          "generator": "roadmap_milestones"
+        }
+      ],
+      "forbidden_stale_live_headings": [
+        {
+          "id": "stale_v1_12_open_milestone",
+          "pattern": "(?m)^\\|\\s*v1\\.12\\.0\\b.*\\|\\s*open\\s*\\|",
+          "reason": "Superseded v1.12.0 milestone must not remain listed as open."
+        },
+        {
+          "id": "stale_v2_0_open_milestone",
+          "pattern": "(?m)^\\|\\s*v2\\.0\\.0\\b.*\\|\\s*open\\s*\\|",
+          "reason": "Superseded v2.0.0 milestone must not remain listed as open."
+        }
+      ]
+    },
+    {
+      "path": "docs/AGENT-SETUP.md",
+      "required": true,
+      "expected_version_header": {
+        "pattern": "^#\\s+Fractalpus \\(`v(?P<version>\\d+\\.\\d+\\.\\d+)`\\) — Agent-Native Setup & Configuration Reference$",
+        "template": "# Fractalpus (`v{version}`) — Agent-Native Setup & Configuration Reference",
+        "v_prefix": true
+      },
+      "version_replacements": [
+        {
+          "id": "wheel_url",
+          "pattern": "releases/download/v\\d+\\.\\d+\\.\\d+/fractalpus-\\d+\\.\\d+\\.\\d+-py3-none-any\\.whl",
+          "replacement": "releases/download/v{version}/fractalpus-{version}-py3-none-any.whl",
+          "required": true
+        },
+        {
+          "id": "intro_verifying_version",
+          "pattern": "\\*\\*Fractalpus `v\\d+\\.\\d+\\.\\d+`\\*\\*",
+          "replacement": "**Fractalpus `v{version}`**",
+          "required": false
+        },
+        {
+          "id": "pinned_wheel_heading",
+          "pattern": "\\*\\*Option A — Pinned `v\\d+\\.\\d+\\.\\d+` Release Wheel \\(One-Liner\\):\\*\\*",
+          "replacement": "**Option A — Pinned `v{version}` Release Wheel (One-Liner):**",
+          "required": false
+        },
+        {
+          "id": "native_cli_heading",
+          "pattern": "(?m)^## 4\\. Native CLI Reference \\(All \\d+ Top-Level Commands — v\\d+\\.\\d+\\.\\d+\\)$",
+          "replacement": "## 4. Native CLI Reference (All {cli_count} Top-Level Commands — v{version})",
+          "required": false
+        },
+        {
+          "id": "native_cli_intro",
+          "pattern": "(?m)^Fractalpus `v\\d+\\.\\d+\\.\\d+` exposes \\*\\*\\d+ top-level `fractalpus` commands\\*\\*\\.",
+          "replacement": "Fractalpus `v{version}` exposes **{cli_count} top-level `fractalpus` commands**.",
+          "required": false
+        },
+        {
+          "id": "fleet_lifecycle_heading",
+          "pattern": "(?m)^### Fleet Lifecycle & Upgrade \\(`v\\d+\\.\\d+\\.\\d+`\\)$",
+          "replacement": "### Fleet Lifecycle & Upgrade (`v{version}`)",
+          "required": false
+        },
+        {
+          "id": "strict_4tier_intro",
+          "pattern": "(?m)^Fractalpus `v\\d+\\.\\d+\\.\\d+` enforces the \\*\\*strict 4-tier architecture\\*\\*",
+          "replacement": "Fractalpus `v{version}` enforces the **strict 4-tier architecture**",
+          "required": false
+        },
+        {
+          "id": "control_plane_heading",
+          "pattern": "(?m)^### Control Plane & Runtime Config Sections \\(Live in `v\\d+\\.\\d+\\.\\d+`\\)$",
+          "replacement": "### Control Plane & Runtime Config Sections (Live in `v{version}`)",
+          "required": false
+        }
+      ],
+      "autogen_blocks": [
+        {
+          "id": "agent_setup_live_summary",
+          "start_marker": "<!-- FRACTALPUS:AUTOGEN:START -->",
+          "end_marker": "<!-- FRACTALPUS:AUTOGEN:END -->",
+          "generator": "agent_setup_live_summary"
+        }
+      ],
+      "forbidden_stale_live_headings": [
+        {
+          "id": "stale_live_in_heading",
+          "pattern": "Live in `?v(?!{version}\\b)\\d+\\.\\d+\\.\\d+`?",
+          "reason": "Live-in version heading must match the current release version."
+        },
+        {
+          "id": "stale_fleet_lifecycle",
+          "pattern": "Fleet Lifecycle & Upgrade \\(`?v(?!{version}\\b)\\d+\\.\\d+\\.\\d+`?\\)",
+          "reason": "Fleet Lifecycle & Upgrade heading must match the current release version."
+        },
+        {
+          "id": "stale_native_cli_heading",
+          "pattern": "(?m)^##\\s+4\\.\\s+Native CLI Reference \\(All \\d+ Top-Level Commands — `?v(?!{version}\\b)\\d+\\.\\d+\\.\\d+`?\\)",
+          "reason": "Native CLI Reference heading must match the current release version."
+        },
+        {
+          "id": "stale_strict_4tier",
+          "pattern": "(?m)^Fractalpus `?v(?!{version}\\b)\\d+\\.\\d+\\.\\d+`? enforces the \\*\\*strict 4-tier architecture\\*\\*",
+          "reason": "Strict 4-tier architecture intro must match the current release version."
+        }
+      ]
+    },
+    {
+      "path": "llms.txt",
+      "required": true,
+      "expected_version_header": {
+        "pattern": "^#\\s+Fractalpus \\(`(?P<version>\\d+\\.\\d+\\.\\d+)`\\)$",
+        "template": "# Fractalpus (`{version}`)",
+        "v_prefix": false
+      },
+      "version_replacements": [
+        {
+          "id": "wheel_url",
+          "pattern": "releases/download/v\\d+\\.\\d+\\.\\d+/fractalpus-\\d+\\.\\d+\\.\\d+-py3-none-any\\.whl",
+          "replacement": "releases/download/v{version}/fractalpus-{version}-py3-none-any.whl",
+          "required": true
+        },
+        {
+          "id": "status_comment_version",
+          "pattern": "# version \\d+\\.\\d+\\.\\d+, install mode, schema, conflicts",
+          "replacement": "# version {version}, install mode, schema, conflicts",
+          "required": false
+        },
+        {
+          "id": "status_bullet_version",
+          "pattern": "- `fractalpus status` — version `\\d+\\.\\d+\\.\\d+`, install mode, schema, and conflicts",
+          "replacement": "- `fractalpus status` — version `{version}`, install mode, schema, and conflicts",
+          "required": false
+        },
+        {
+          "id": "live_capabilities_heading",
+          "pattern": "(?m)^## Live `v\\d+\\.\\d+\\.\\d+` Capabilities",
+          "replacement": "## Live `v{version}` Capabilities",
+          "required": false
+        }
+      ],
+      "autogen_blocks": [
+        {
+          "id": "llms_live_snapshot",
+          "start_marker": "<!-- FRACTALPUS:AUTOGEN:START -->",
+          "end_marker": "<!-- FRACTALPUS:AUTOGEN:END -->",
+          "generator": "llms_live_snapshot"
+        }
+      ],
+      "forbidden_stale_live_headings": [
+        {
+          "id": "stale_llms_live_heading",
+          "pattern": "(?m)^##\\s+Live `?v(?!{version}\\b)\\d+\\.\\d+\\.\\d+`?",
+          "reason": "llms.txt Live capabilities heading must match the current release version."
+        }
+      ]
+    }
+  ]
+}

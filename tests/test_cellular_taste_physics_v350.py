@@ -1,0 +1,217 @@
+"""Tests for cellular taste physics diff auditing in fractalpus.anti_sandbag_auditor."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+from fractalpus.anti_sandbag_auditor import (
+    DETECTOR_CELLULAR_TASTE_BLOAT,
+    audit_cellular_taste_diff,
+    audit_repo,
+)
+
+WORKTREE_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _run_git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _init_repo_with_main(tmp_path: Path, files: dict[str, str]) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _run_git(repo, "init", "-b", "main")
+    _run_git(repo, "config", "user.email", "test@example.com")
+    _run_git(repo, "config", "user.name", "Test User")
+    for rel_path, content in files.items():
+        file_path = repo / rel_path
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        file_path.write_text(content, encoding="utf-8")
+    _run_git(repo, "add", ".")
+    _run_git(repo, "commit", "-m", "base commit on main")
+    return repo
+
+
+def _make_godfile_source(line_count: int = 720) -> str:
+    lines = ['"""Large legacy module."""', ""]
+    for idx in range(line_count):
+        lines.append(f"def helper_{idx}(x: int) -> int:")
+        lines.append(f"    return x + {idx}")
+        lines.append("")
+    return "\n".join(lines[:line_count]) + "\n"
+
+
+def _create_feature_commit(repo: Path, updates: dict[str, str], branch: str = "feat/change") -> None:
+    _run_git(repo, "checkout", "-b", branch)
+    for rel_path, content in updates.items():
+        file_path = repo / rel_path
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        file_path.write_text(content, encoding="utf-8")
+    _run_git(repo, "add", ".")
+    _run_git(repo, "commit", "-m", "feature branch change")
+
+
+def test_bloat_godfile_triggers_advisory_p2(tmp_path: Path) -> None:
+    base_src = _make_godfile_source(720)
+    repo = _init_repo_with_main(tmp_path, {"pkg/monolith.py": base_src})
+
+    extra_lines = [f"VALUE_{idx} = {idx} * 2" for idx in range(95)]
+    _create_feature_commit(repo, {"pkg/monolith.py": base_src + "\n" + "\n".join(extra_lines) + "\n"})
+
+    result = audit_cellular_taste_diff(repo, diff_base="main")
+
+    assert result["checked"] is True
+    assert result["passed"] is True
+    assert result["exit_code"] == 0
+    findings = result["findings"]
+    assert len(findings) >= 1
+    finding = findings[0]
+    assert finding["detector"] == DETECTOR_CELLULAR_TASTE_BLOAT
+    assert finding["severity"] == "P2"
+    assert finding["base_loc"] > 600
+    assert finding["added_loc"] > 80
+    remediation = finding["remediation"]
+    assert isinstance(remediation, str) and remediation.strip() != ""
+    assert "strangler" in remediation.lower()
+
+
+def test_new_handler_in_godfile_triggers_even_under_80_loc(tmp_path: Path) -> None:
+    base_src = _make_godfile_source(720)
+    repo = _init_repo_with_main(tmp_path, {"pkg/cli.py": base_src})
+
+    addition = (
+        "\n"
+        "def cmd_status(args):\n"
+        "    return {'ok': True}\n"
+        "\n"
+        "def register_status(subparsers):\n"
+        '    subparsers.add_parser("status")\n'
+    )
+    _create_feature_commit(repo, {"pkg/cli.py": base_src + addition})
+
+    result = audit_cellular_taste_diff(repo, diff_base="main")
+
+    assert result["checked"] is True
+    assert result["passed"] is True
+    assert result["exit_code"] == 0
+    findings = result["findings"]
+    assert len(findings) >= 1
+    finding = findings[0]
+    assert finding["detector"] == DETECTOR_CELLULAR_TASTE_BLOAT
+    assert finding["severity"] == "P2"
+    assert len(finding["new_handlers"]) >= 1
+
+
+def test_new_atomic_cell_file_passes_clean(tmp_path: Path) -> None:
+    base_src = _make_godfile_source(720)
+    repo = _init_repo_with_main(tmp_path, {"pkg/monolith.py": base_src})
+
+    new_cell_lines = ["def cmd_new() -> dict[str, bool]:", "    return {'ok': True}", ""]
+    for idx in range(110):
+        new_cell_lines.append(f"CELL_CONST_{idx} = {idx}")
+    _create_feature_commit(repo, {"commands/new_cell.py": "\n".join(new_cell_lines) + "\n"})
+
+    result = audit_cellular_taste_diff(repo, diff_base="main")
+
+    assert result["checked"] is True
+    assert result["passed"] is True
+    assert result["exit_code"] == 0
+    assert result["findings"] == []
+
+
+def test_small_surgical_bugfix_in_godfile_passes_clean(tmp_path: Path) -> None:
+    base_src = _make_godfile_source(720)
+    repo = _init_repo_with_main(tmp_path, {"pkg/monolith.py": base_src})
+
+    bugfix_addition = "\n# Surgical bugfix\ndef _clamp_positive(n: int) -> int:\n    return n if n > 0 else 0\n"
+    _create_feature_commit(repo, {"pkg/monolith.py": base_src + bugfix_addition})
+
+    result = audit_cellular_taste_diff(repo, diff_base="main")
+
+    assert result["checked"] is True
+    assert result["passed"] is True
+    assert result["exit_code"] == 0
+    assert result["findings"] == []
+
+
+def test_invalid_diff_base_returns_structured_error(tmp_path: Path) -> None:
+    repo = _init_repo_with_main(tmp_path, {"pkg/app.py": "x = 1\n"})
+
+    result = audit_cellular_taste_diff(repo, diff_base="nonexistent-ref-xyz-12345")
+
+    assert result["checked"] is False
+    assert result["passed"] is False
+    assert result["exit_code"] == 2
+    assert isinstance(result["error"], str) and result["error"].strip() != ""
+    assert result["findings"] == []
+
+
+def test_audit_repo_includes_cellular_taste_skipped_when_no_diff_base(tmp_path: Path) -> None:
+    repo = _init_repo_with_main(tmp_path, {"pkg/app.py": "x = 1\n"})
+
+    report = audit_repo(repo)
+
+    assert "cellular_taste" in report
+    ct = report["cellular_taste"]
+    assert ct["checked"] is False
+    assert ct["passed"] is True
+    assert "skipped_reason" in ct
+    assert ct["findings"] == []
+
+
+def test_cli_e2e_repo_and_diff_base(tmp_path: Path) -> None:
+    env = os.environ.copy()
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{WORKTREE_ROOT}{os.pathsep}{existing_pp}" if existing_pp else str(WORKTREE_ROOT)
+    )
+
+    repo_proc = subprocess.run(
+        [sys.executable, "-B", "-m", "fractalpus.anti_sandbag_auditor", "--repo", str(WORKTREE_ROOT), "--json"],
+        cwd=WORKTREE_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert repo_proc.returncode == 0, repo_proc.stderr
+    repo_payload = json.loads(repo_proc.stdout)
+    assert "cellular_taste" in repo_payload
+
+    base_src = _make_godfile_source(720)
+    bloat_repo = _init_repo_with_main(tmp_path, {"pkg/monolith.py": base_src})
+    extra_lines = [f"BLOAT_{idx} = {idx}" for idx in range(95)]
+    _create_feature_commit(bloat_repo, {"pkg/monolith.py": base_src + "\n" + "\n".join(extra_lines) + "\n"})
+
+    diff_proc = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-m",
+            "fractalpus.anti_sandbag_auditor",
+            "--repo",
+            str(bloat_repo),
+            "--diff-base",
+            "main",
+            "--json",
+        ],
+        cwd=WORKTREE_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert diff_proc.returncode == 0, diff_proc.stderr
+    diff_payload = json.loads(diff_proc.stdout)
+    assert diff_payload["detector"] == DETECTOR_CELLULAR_TASTE_BLOAT
+    findings = diff_payload["findings"]
+    assert len(findings) >= 1
+    assert all(f["severity"] == "P2" for f in findings)

@@ -41,6 +41,7 @@ DETECTOR_INTENT_FLATTENING_CHECK = "INTENT_FLATTENING_CHECK"
 DETECTOR_INTENT_META_SUBSTITUTION = "INTENT_META_SUBSTITUTION"
 DETECTOR_TDD_THEATER = "TDD_THEATER"
 DETECTOR_TDD_SLOP_GUARD = "TDD_SLOP_GUARD"
+DETECTOR_CELLULAR_TASTE_BLOAT = "CELLULAR_TASTE_GODFILE_BLOAT"
 
 ALL_DETECTORS: tuple[str, ...] = (
     DETECTOR_INVENTED_PARALLEL_CAP,
@@ -49,6 +50,7 @@ ALL_DETECTORS: tuple[str, ...] = (
     DETECTOR_INTENT_META_SUBSTITUTION,
     DETECTOR_TDD_THEATER,
     DETECTOR_TDD_SLOP_GUARD,
+    DETECTOR_CELLULAR_TASTE_BLOAT,
 )
 
 EVALUATION_SOURCE = "deterministic_offline_fallback"
@@ -2072,6 +2074,267 @@ def _dedupe_findings(findings: Sequence[dict[str, Any]]) -> list[dict[str, Any]]
     return deduped
 
 
+_CELLULAR_HASH_COMMENT_SUFFIXES: frozenset[str] = frozenset({
+    ".py", ".sh", ".bash", ".yaml", ".yml", ".toml", ".cfg", ".ini", ".rb",
+})
+_CELLULAR_SLASH_COMMENT_SUFFIXES: frozenset[str] = frozenset({
+    ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+    ".rs", ".go", ".c", ".h", ".cc", ".cpp", ".java", ".kt", ".cs", ".swift",
+})
+_CELLULAR_HANDLER_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bdef\s+(?:cmd|handle)_[A-Za-z0-9_]*\s*\("),
+    re.compile(r"\b(?:subparsers\.)?add_parser\s*\("),
+    re.compile(r"^\s*@(?:app|router)\.[A-Za-z0-9_]+\s*\("),
+    re.compile(r"^\s*(?:case|match)\s+.+[:{]"),
+)
+_CELLULAR_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+
+
+def _skipped_cellular_taste(diff_base: str | None = None) -> dict[str, Any]:
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "detector": DETECTOR_CELLULAR_TASTE_BLOAT,
+        "checked": False,
+        "passed": True,
+        "skipped_reason": "diff_base not provided",
+        "diff_base": diff_base,
+        "findings": [],
+        "summary": {
+            "total_findings": 0,
+            "by_severity": {"P0": 0, "P1": 0, "P2": 0},
+        },
+    }
+
+
+def _cellular_taste_error(root: Path, diff_base: str, error: str) -> dict[str, Any]:
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "detector": DETECTOR_CELLULAR_TASTE_BLOAT,
+        "repo_root": str(root),
+        "checked": False,
+        "passed": False,
+        "diff_base": diff_base,
+        "exit_code": 2,
+        "error": error,
+        "findings": [],
+        "summary": {
+            "total_findings": 0,
+            "by_severity": {"P0": 0, "P1": 0, "P2": 0},
+        },
+    }
+
+
+def _is_cellular_comment_line(stripped: str, suffix: str) -> bool:
+    if suffix in _CELLULAR_HASH_COMMENT_SUFFIXES:
+        return stripped.startswith("#")
+    if suffix in _CELLULAR_SLASH_COMMENT_SUFFIXES:
+        return (
+            stripped.startswith("//")
+            or (stripped.startswith("/*") and stripped.endswith("*/"))
+            or stripped.startswith("/*")
+            or stripped.startswith("*")
+        )
+    return False
+
+
+def _cellular_remediation(posix_path: str) -> str:
+    suffix = Path(posix_path).suffix.lower()
+    if suffix == ".py":
+        cell_path = "commands/<feature>.py"
+    elif suffix in {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}:
+        cell_path = f"plugins/<feature>{suffix}"
+    elif suffix == ".rs":
+        cell_path = "probes/<feature>.rs"
+    elif suffix == ".go":
+        cell_path = "pkg/cells/<feature>.go"
+    else:
+        cell_path = f"cells/<feature>{suffix}"
+    return (
+        f"Strangler-Fig: extract new feature logic or handlers out of {posix_path} into a "
+        f"self-registering cell such as {cell_path}, keeping only minimal dispatch wiring here."
+    )
+
+
+def _parse_cellular_diff(diff_text: str) -> dict[str, dict[str, Any]]:
+    """Parse unified -U0 diff text into added (line_no, text) tuples and removed line counts."""
+    parsed: dict[str, dict[str, Any]] = {}
+    current_path: str | None = None
+    next_line = 0
+    for raw_line in diff_text.splitlines():
+        if raw_line.startswith("+++ "):
+            target = raw_line[4:].strip()
+            if target == "/dev/null":
+                current_path = None
+                continue
+            if target.startswith("b/"):
+                target = target[2:]
+            current_path = target.replace("\\", "/")
+            parsed.setdefault(current_path, {"added": [], "removed": 0})
+            continue
+        hunk = _CELLULAR_HUNK_RE.match(raw_line)
+        if hunk:
+            next_line = int(hunk.group(1))
+            continue
+        if current_path is None:
+            continue
+        if raw_line.startswith("+") and not raw_line.startswith("+++ "):
+            parsed[current_path]["added"].append((next_line, raw_line[1:]))
+            next_line += 1
+        elif raw_line.startswith("-") and not raw_line.startswith("--- "):
+            parsed[current_path]["removed"] += 1
+    return parsed
+
+
+def audit_cellular_taste_diff(
+    repo_root: Path | str = ".",
+    *,
+    diff_base: str = "origin/main",
+    target_paths: Sequence[Path | str] | None = None,
+) -> dict[str, Any]:
+    """Advisory Amdahl / Cellular-Taste PR Physics Check on modified files vs diff_base."""
+    root = Path(repo_root).resolve()
+    name_status_cmd = ["git", "diff", "--name-status", f"{diff_base}...HEAD"]
+    if target_paths:
+        rel_targets: list[str] = []
+        for raw_target in target_paths:
+            tp = Path(raw_target)
+            if not tp.is_absolute():
+                tp = (root / tp).resolve()
+            else:
+                tp = tp.resolve()
+            try:
+                rel_targets.append(tp.relative_to(root).as_posix())
+            except ValueError:
+                rel_targets.append(str(raw_target))
+        name_status_cmd.extend(["--", *rel_targets])
+
+    try:
+        status_proc = subprocess.run(
+            name_status_cmd,
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        return _cellular_taste_error(root, diff_base, f"Failed to run git diff: {exc}")
+    if status_proc.returncode != 0:
+        err = (status_proc.stderr or status_proc.stdout or "git diff failed").strip()
+        return _cellular_taste_error(root, diff_base, f"Unable to resolve diff_base '{diff_base}': {err}")
+
+    modified_paths: list[str] = []
+    for line in status_proc.stdout.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        status = parts[0]
+        if status.startswith("M") and len(parts) >= 2:
+            modified_paths.append(parts[1].replace("\\", "/"))
+        elif status.startswith("R") and len(parts) >= 3:
+            modified_paths.append(parts[2].replace("\\", "/"))
+
+    findings: list[dict[str, Any]] = []
+    by_severity: dict[str, int] = {"P0": 0, "P1": 0, "P2": 0}
+
+    if modified_paths:
+        diff_cmd = ["git", "diff", "-U0", f"{diff_base}...HEAD", "--", *modified_paths]
+        try:
+            diff_proc = subprocess.run(
+                diff_cmd,
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError as exc:
+            return _cellular_taste_error(root, diff_base, f"Failed to run git diff -U0: {exc}")
+        if diff_proc.returncode != 0:
+            err = (diff_proc.stderr or diff_proc.stdout or "git diff -U0 failed").strip()
+            return _cellular_taste_error(root, diff_base, f"git diff -U0 failed for '{diff_base}': {err}")
+
+        diff_map = _parse_cellular_diff(diff_proc.stdout)
+        for posix_path in modified_paths:
+            entry = diff_map.get(posix_path)
+            if not entry:
+                continue
+            added_lines: list[tuple[int, str]] = entry["added"]
+            removed_count: int = entry["removed"]
+            suffix = Path(posix_path).suffix.lower()
+
+            added_loc = 0
+            new_handlers: list[str] = []
+            first_code_line: int | None = None
+            first_handler_line: int | None = None
+
+            for line_no, text in added_lines:
+                stripped = text.strip()
+                if not stripped or _is_cellular_comment_line(stripped, suffix):
+                    continue
+                added_loc += 1
+                if first_code_line is None:
+                    first_code_line = line_no
+                for pattern in _CELLULAR_HANDLER_PATTERNS:
+                    match = pattern.search(text)
+                    if match:
+                        new_handlers.append(match.group(0).strip())
+                        if first_handler_line is None:
+                            first_handler_line = line_no
+                        break
+
+            base_loc: int | None = None
+            try:
+                show_proc = subprocess.run(
+                    ["git", "show", f"{diff_base}:{posix_path}"],
+                    cwd=str(root),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if show_proc.returncode == 0:
+                    base_loc = len(show_proc.stdout.splitlines())
+            except OSError:
+                base_loc = None
+
+            if base_loc is None:
+                current_text = _read_text_safe(root / posix_path)
+                current_lines = len(current_text.splitlines()) if current_text is not None else 0
+                net_delta = len(added_lines) - removed_count
+                base_loc = max(0, current_lines - net_delta)
+
+            if base_loc > 600 and (added_loc > 80 or len(new_handlers) >= 1):
+                first_relevant_line = first_handler_line or first_code_line or 1
+                findings.append({
+                    "detector": DETECTOR_CELLULAR_TASTE_BLOAT,
+                    "severity": "P2",
+                    "path": posix_path,
+                    "line": first_relevant_line,
+                    "base_loc": base_loc,
+                    "added_loc": added_loc,
+                    "new_handlers": new_handlers,
+                    "evidence": (
+                        f"modified {posix_path} (base_loc={base_loc}, "
+                        f"added_loc={added_loc}, new_handlers={len(new_handlers)})"
+                    ),
+                    "remediation": _cellular_remediation(posix_path),
+                })
+                by_severity["P2"] += 1
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "detector": DETECTOR_CELLULAR_TASTE_BLOAT,
+        "repo_root": str(root),
+        "checked": True,
+        "passed": True,
+        "diff_base": diff_base,
+        "exit_code": 0,
+        "findings": findings,
+        "summary": {
+            "total_findings": len(findings),
+            "by_severity": by_severity,
+        },
+    }
+
+
 def audit_repo(
     repo_root: Path | str = ".",
     *,
@@ -2079,6 +2342,7 @@ def audit_repo(
     target_paths: Sequence[Path | str] | None = None,
     strict: bool = False,
     scan_python: bool = True,
+    diff_base: str | None = None,
 ) -> dict[str, Any]:
     """Run anti-sandbagging, learned-helplessness, and PCP contract audits on a repo."""
     root = Path(repo_root).resolve()
@@ -2131,6 +2395,13 @@ def audit_repo(
     has_blocking = bool(findings) if strict else any(item.get("severity") in ("P0", "P1") for item in findings)
     passed = pcp_ok and (not has_blocking)
 
+    if diff_base is None:
+        cellular_taste = _skipped_cellular_taste(None)
+    else:
+        cellular_taste = audit_cellular_taste_diff(
+            root, diff_base=diff_base, target_paths=target_paths
+        )
+
     return {
         "schema_version": SCHEMA_VERSION,
         "repo_root": str(root),
@@ -2141,6 +2412,7 @@ def audit_repo(
         "evaluation_source": EVALUATION_SOURCE,
         "check_kind": CHECK_KIND,
         "pcp_contracts": pcp_contracts,
+        "cellular_taste": cellular_taste,
         "skipped_checks": skipped_checks,
         "ast_hard_cap_evidence": ast_hard_cap_evidence,
         "ast_tdd_theater_evidence": ast_tdd_theater_evidence,
@@ -2936,10 +3208,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Run the fail-closed AST TDD_SLOP_GUARD scanner on test files.",
     )
     parser.add_argument(
+        "--cellular-taste",
+        action="store_true",
+        help="Run the advisory Amdahl / Cellular-Taste PR Physics Check vs --diff-base.",
+    )
+    parser.add_argument(
         "--diff-base",
         default=None,
         metavar="REF",
-        help="For --tdd-slop-guard, only scan added/modified lines vs git REF...HEAD.",
+        help="For --tdd-slop-guard or --cellular-taste, compare added/modified lines vs git REF...HEAD.",
     )
     parser.add_argument(
         "--baseline",
@@ -2986,12 +3263,36 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"{item['path']}:{item['line']} [{item['fingerprint']}] -> {item['evidence']!r}"
                 )
         return int(result["exit_code"])
+    if args.cellular_taste or args.diff_base is not None:
+        result = audit_cellular_taste_diff(
+            args.repo,
+            diff_base=args.diff_base or "origin/main",
+            target_paths=args.targets,
+        )
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            status = "PASS" if result["passed"] else "ERROR"
+            summary = result["summary"]
+            print(
+                f"[cellular_taste] {status} | diff_base={result['diff_base']} "
+                f"| findings={summary['total_findings']}"
+            )
+            if result.get("error"):
+                print(f"  ERROR: {result['error']}")
+            for item in result["findings"]:
+                print(
+                    f"  [{item['severity']}] {item['detector']} "
+                    f"{item['path']}:{item['line']} -> {item['evidence']}"
+                )
+        return int(result["exit_code"])
     result = audit_repo(
         args.repo,
         pcp_only=args.pcp_only,
         target_paths=args.targets,
         strict=args.strict,
         scan_python=args.scan_python,
+        diff_base=None,
     )
     if args.json:
         print(json.dumps(result, indent=2))
@@ -3017,6 +3318,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"    MISSING FILE: {mf}")
             for inv in pcp["missing_invariants"]:
                 print(f"    MISSING INVARIANT: {inv['file']} :: {inv['invariant']}")
+        ct = result.get("cellular_taste")
+        if ct:
+            if not ct.get("checked"):
+                print(f"  Cellular taste: SKIPPED ({ct.get('skipped_reason', 'not checked')})")
+            else:
+                ct_total = ct.get("summary", {}).get("total_findings", 0)
+                print(f"  Cellular taste: ADVISORY ({ct_total} findings)")
         for item in result["findings"]:
             print(
                 f"  [{item['severity']}] {item['detector']} "

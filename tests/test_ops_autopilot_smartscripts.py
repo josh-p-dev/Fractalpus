@@ -873,3 +873,44 @@ def test_shift_hygiene_protects_omitted_status_bus_cards_and_archives_retired_fl
     assert l1_bus.exists()
     assert not l3_retired.exists()
     assert (shifts_dir / "archive" / "l3_retired.json").exists()
+
+
+def test_smartscripts_module_invocation_has_no_runpy_runtime_warning() -> None:
+    import sys
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-W",
+            "error::RuntimeWarning",
+            "-m",
+            "fractalpus.smartscripts.ops_autopilot",
+            "--help",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    assert "RuntimeWarning" not in proc.stderr
+
+
+def test_smartscripts_pep562_lazy_exports_resolve() -> None:
+    import fractalpus.smartscripts as ss
+    from fractalpus.smartscripts import (
+        CerebellumAutoCompiler,
+        HybridDagExecutor,
+        SmartScriptCompiler,
+        ops_autopilot as imported_ops_autopilot,
+    )
+
+    assert ss.ops_autopilot is imported_ops_autopilot
+    assert ss.SmartScriptCompiler is SmartScriptCompiler
+    assert ss.HybridDagExecutor is HybridDagExecutor
+    assert ss.CerebellumAutoCompiler is CerebellumAutoCompiler
+    assert "ops_autopilot" in dir(ss)
+    with pytest.raises(AttributeError):
+        _ = getattr(ss, "does_not_exist_symbol_xyz")

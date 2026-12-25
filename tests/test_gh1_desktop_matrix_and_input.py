@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+import ctypes
 import dataclasses
 import io
 import json
+import os
 from pathlib import Path
+import queue
+import re
 import shutil
 import socket
 import subprocess
+import sys
 import threading
+import time
 from typing import Any
 
 import pytest
@@ -1775,3 +1781,250 @@ def test_probe_desktop_uia_rejects_invalid_non_none_elements(
         ) as matrix:
             with pytest.raises(CulError):
                 matrix.probe_desktop_uia("fractalpus_hd_canvas", 9001)
+
+
+# ---------------------------------------------------------------------------
+# 10. Live Win32 integration tests (auto-skipped off Windows or without bins)
+# ---------------------------------------------------------------------------
+
+
+def _resolve_live_cul_binary(name: str) -> Path | None:
+    env_var = "FRACTALPUS_CUL_CLI_PATH" if name == "cul_cli" else "FRACTALPUS_CULD_PATH"
+    env_val = os.environ.get(env_var)
+    if env_val:
+        env_candidate = Path(env_val)
+        if env_candidate.is_file():
+            return env_candidate
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        exe_name = name if name.lower().endswith(".exe") else f"{name}.exe"
+        cargo_rel = Path(local_app_data) / "fractalpus-cargo-target" / "release" / exe_name
+        if cargo_rel.is_file():
+            return cargo_rel
+    found = find_cul_binary(name)
+    if found is not None and found.is_file():
+        return found
+    return None
+
+
+_LIVE_CUL_CLI = _resolve_live_cul_binary("cul_cli") if sys.platform == "win32" else None
+_LIVE_CULD = _resolve_live_cul_binary("culd") if sys.platform == "win32" else None
+_LIVE_CLI_READY = _LIVE_CUL_CLI is not None
+_LIVE_CULD_READY = _LIVE_CULD is not None
+_LISTEN_RE = re.compile(r"culd listening on 127\.0\.0\.1:(\d+)")
+
+
+def _win32_get_foreground_hwnd() -> int:
+    return int(ctypes.windll.user32.GetForegroundWindow())
+
+
+def _win32_is_pid_running(pid: int) -> bool:
+    process_query_limited_info = 0x1000
+    synchronize = 0x00100000
+    still_active = 259
+    handle = ctypes.windll.kernel32.OpenProcess(
+        process_query_limited_info | synchronize,
+        False,
+        int(pid),
+    )
+    if not handle:
+        return False
+    try:
+        exit_code = ctypes.c_ulong(0)
+        ok = ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+        if not ok:
+            return False
+        return exit_code.value == still_active
+    finally:
+        ctypes.windll.kernel32.CloseHandle(handle)
+
+
+def _spawn_live_culd(kill_switch_path: Path) -> tuple[subprocess.Popen[str], int]:
+    assert _LIVE_CULD is not None
+    proc = subprocess.Popen(
+        [
+            str(_LIVE_CULD),
+            "--bind",
+            "127.0.0.1:0",
+            "--kill-switch-path",
+            str(kill_switch_path),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        bufsize=1,
+    )
+    assert proc.stdout is not None
+    lines: queue.Queue[str | None] = queue.Queue()
+
+    def _reader() -> None:
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            lines.put(raw_line)
+        lines.put(None)
+
+    threading.Thread(target=_reader, daemon=True).start()
+    deadline = time.monotonic() + 10.0
+    collected: list[str] = []
+    while time.monotonic() < deadline:
+        remaining = max(0.05, deadline - time.monotonic())
+        try:
+            item = lines.get(timeout=remaining)
+        except queue.Empty:
+            break
+        if item is None:
+            break
+        collected.append(item.strip())
+        match = _LISTEN_RE.search(item)
+        if match:
+            return proc, int(match.group(1))
+    stderr_out = proc.stderr.read() if proc.stderr is not None else ""
+    proc.terminate()
+    proc.wait(timeout=5.0)
+    raise AssertionError(
+        f"culd failed to announce listening port; stdout={collected!r} stderr={stderr_out!r}"
+    )
+
+
+def _send_culd_shutdown(port: int) -> dict[str, Any]:
+    with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+        req = json.dumps({"v": 1, "id": 999999, "op": "shutdown", "params": {}}) + "\n"
+        sock.sendall(req.encode("utf-8"))
+        reader = sock.makefile("r", encoding="utf-8", newline="\n")
+        with reader:
+            reply_line = reader.readline()
+    return json.loads(reply_line)
+
+
+@pytest.mark.skipif(
+    not _LIVE_CLI_READY,
+    reason="Requires Windows and a compiled cul_cli.exe discovered via env/LOCALAPPDATA/target",
+)
+def test_live_win32_cul_cli_desktop_matrix_and_sustained_inputs(tmp_path: Path) -> None:
+    assert _LIVE_CUL_CLI is not None
+    kill_switch = tmp_path / "absent_kill_switch"
+    matrix = DesktopMatrix(
+        cul_cli_path=_LIVE_CUL_CLI,
+        kill_switch_path=kill_switch,
+    )
+
+    caps = matrix.capabilities()
+    assert caps.os == "windows"
+    assert caps.windows_live is True
+    assert caps.tier1_isolated_hdesk is True
+
+    windows = matrix.find_windows()
+    assert isinstance(windows, list)
+    for win in windows:
+        assert isinstance(win, DesktopWindow)
+
+    proof = matrix.run_isolated_proof(
+        executable="charmap.exe",
+        lease_id="pytest-cli-live",
+        ttl_ms=30_000,
+        wait_ms=5_000,
+        text="GhostHands",
+    )
+    assert proof["ok"] is True
+    assert proof["foreground_stolen"] is False
+    assert proof["cleanup_ok"] is True
+    assert proof["pid"] > 0
+    assert proof["hwnd"] != 0
+    assert proof["capture"]["non_zero_pixels"] > 0
+
+    for receipt in (
+        matrix.key_down("owned-demo", "shift", mode="window_message"),
+        matrix.key_up("owned-demo", "shift", mode="window_message"),
+        matrix.mouse_down("owned-demo", 20, 20, button="left", mode="window_message"),
+        matrix.mouse_up("owned-demo", 20, 20, button="left", mode="window_message"),
+    ):
+        assert receipt.ok is True
+        assert receipt.dispatched is True
+        assert receipt.dry_run is False
+        assert isinstance(receipt.hwnd, int) and receipt.hwnd > 0
+
+
+@pytest.mark.skipif(
+    not _LIVE_CULD_READY,
+    reason="Requires Windows and a compiled culd.exe discovered via env/LOCALAPPDATA/target",
+)
+def test_live_win32_culd_isolated_desktop_lifecycle(tmp_path: Path) -> None:
+    kill_switch = tmp_path / "absent_kill_switch"
+    proc, port = _spawn_live_culd(kill_switch)
+    fg_before = _win32_get_foreground_hwnd()
+    spawned_pid: int | None = None
+    try:
+        with DesktopMatrix(
+            culd_host="127.0.0.1",
+            culd_port=port,
+            kill_switch_path=kill_switch,
+        ) as matrix:
+            caps = matrix.capabilities()
+            assert caps.windows_live is True
+            assert caps.tier1_isolated_hdesk is True
+
+            lease = matrix.create_isolated_desktop(
+                "pytest-rpc-live",
+                "GH-1 pytest live RPC lifecycle",
+                ttl_ms=30_000,
+            )
+            assert lease.dry_run is False
+
+            spawn = matrix.spawn_in_desktop(
+                lease.desktop_name,
+                "charmap.exe",
+                wait_for_window_ms=5_000,
+            )
+            spawned_pid = int(spawn["pid"])
+            hwnd = int(spawn["hwnd"])
+            assert spawned_pid > 0
+            assert hwnd > 0
+
+            desktop_windows = matrix.list_desktop_windows(lease.desktop_name)
+            assert any(w.hwnd == hwnd for w in desktop_windows)
+
+            active_windows = matrix.find_windows()
+            assert isinstance(active_windows, list)
+
+            capture = matrix.capture_desktop_window(lease.desktop_name, hwnd)
+            assert capture.non_zero_pixels > 0
+            assert capture.pixel_hash.startswith("0x")
+
+            elements = matrix.probe_desktop_uia(lease.desktop_name, hwnd, max_elements=64)
+            assert isinstance(elements, list)
+            for elem in elements:
+                assert isinstance(elem, UiaElement)
+
+            for receipt in (
+                matrix.type_unicode(hwnd, "GhostHands", desktop_name=lease.desktop_name),
+                matrix.scroll(hwnd, delta_y=120, x=50, y=50, desktop_name=lease.desktop_name),
+                matrix.right_click(hwnd, 50, 50, desktop_name=lease.desktop_name),
+                matrix.key_down(hwnd, "shift", desktop_name=lease.desktop_name),
+                matrix.key_up(hwnd, "shift", desktop_name=lease.desktop_name),
+                matrix.mouse_down(hwnd, 50, 50, button="left", desktop_name=lease.desktop_name),
+                matrix.mouse_up(hwnd, 50, 50, button="left", desktop_name=lease.desktop_name),
+            ):
+                assert receipt.ok is True
+                assert receipt.dispatched is True
+                assert receipt.dry_run is False
+
+            closed = matrix.close_desktop(lease.desktop_name)
+            assert closed["closed"] is True
+            assert spawned_pid in closed["terminated_pids"]
+
+        shutdown_reply = _send_culd_shutdown(port)
+        assert shutdown_reply["ok"] is True
+        assert proc.wait(timeout=5.0) == 0
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=5.0)
+
+    fg_after = _win32_get_foreground_hwnd()
+    assert fg_after == fg_before
+    if spawned_pid is not None:
+        deadline = time.monotonic() + 3.0
+        while _win32_is_pid_running(spawned_pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not _win32_is_pid_running(spawned_pid)

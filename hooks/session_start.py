@@ -1453,6 +1453,141 @@ def _commit_pending_inbox_writes(pending_writes: list[tuple[Path, dict[str, Any]
             pass
 
 
+_ACTIVE_WATCH_STATUSES = ("active", "pending", "armed", "")
+_LEGACY_WATCH_TTL_S = 1800.0
+
+
+def _is_pid_alive(pid: Any) -> bool:
+    """Cross-platform pure-stdlib check for whether a numeric PID is alive."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        ERROR_ACCESS_DENIED = 5
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+            kernel32.GetExitCodeProcess.restype = ctypes.c_int
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = ctypes.c_int
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return ctypes.get_last_error() == ERROR_ACCESS_DENIED
+            try:
+                exit_code = ctypes.c_ulong(0)
+                ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+                return bool(ok and exit_code.value == STILL_ACTIVE)
+            finally:
+                kernel32.CloseHandle(handle)
+        except (OSError, OverflowError, ValueError):
+            return False
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _parse_watch_iso_utc_ts(raw: Any) -> float | None:
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def _is_watch_entry_live(
+    w: dict[str, Any],
+    *,
+    now_ts: float | None = None,
+    legacy_ttl_s: float = _LEGACY_WATCH_TTL_S,
+) -> bool:
+    w_status = str(w.get("status") if w.get("status") is not None else "active").strip().lower()
+    if w_status not in _ACTIVE_WATCH_STATUSES:
+        return False
+    if "pid" in w:
+        return _is_pid_alive(w.get("pid"))
+    ref_now = time.time() if now_ts is None else float(now_ts)
+    ts = _parse_watch_iso_utc_ts(w.get("updated_utc") or w.get("created_utc"))
+    if ts is not None and (ref_now - ts) > legacy_ttl_s:
+        return False
+    return True
+
+
+def _should_prune_watch_entry(
+    w: Any,
+    *,
+    now_ts: float,
+    legacy_ttl_s: float = _LEGACY_WATCH_TTL_S,
+) -> bool:
+    if not isinstance(w, dict):
+        return False
+    w_status = str(w.get("status") if w.get("status") is not None else "active").strip().lower()
+    if w_status not in _ACTIVE_WATCH_STATUSES:
+        return False
+    return not _is_watch_entry_live(w, now_ts=now_ts, legacy_ttl_s=legacy_ttl_s)
+
+
+def _prune_stale_bus_watches_obj(
+    raw_watches: Any,
+    *,
+    now_ts: float | None = None,
+    legacy_ttl_s: float = _LEGACY_WATCH_TTL_S,
+) -> tuple[Any, bool]:
+    ref_now = time.time() if now_ts is None else float(now_ts)
+    if isinstance(raw_watches, list):
+        filtered = [w for w in raw_watches if not _should_prune_watch_entry(w, now_ts=ref_now, legacy_ttl_s=legacy_ttl_s)]
+        return filtered, len(filtered) != len(raw_watches)
+    if isinstance(raw_watches, dict):
+        if "watches" in raw_watches:
+            inner = raw_watches.get("watches")
+            if isinstance(inner, dict):
+                filtered_d = {
+                    k: v
+                    for k, v in inner.items()
+                    if not _should_prune_watch_entry(v, now_ts=ref_now, legacy_ttl_s=legacy_ttl_s)
+                }
+                if len(filtered_d) != len(inner):
+                    updated = dict(raw_watches)
+                    updated["watches"] = filtered_d
+                    return updated, True
+            elif isinstance(inner, list):
+                filtered_l = [
+                    w for w in inner if not _should_prune_watch_entry(w, now_ts=ref_now, legacy_ttl_s=legacy_ttl_s)
+                ]
+                if len(filtered_l) != len(inner):
+                    updated = dict(raw_watches)
+                    updated["watches"] = filtered_l
+                    return updated, True
+        else:
+            filtered_d = {
+                k: v
+                for k, v in raw_watches.items()
+                if not _should_prune_watch_entry(v, now_ts=ref_now, legacy_ttl_s=legacy_ttl_s)
+            }
+            if len(filtered_d) != len(raw_watches):
+                return filtered_d, True
+    return raw_watches, False
+
+
 def _extract_watch_entries(raw_watches: Any) -> list[dict[str, Any]]:
     """Safely extract dict watch entries from `{"watches": [...]}`, `{"watches": {...}}`, `{id: {...}}`, or `[...]`."""
     candidates: list[Any] = []
@@ -1761,12 +1896,19 @@ def _build_session_injection_with_pending(
         except Exception:  # noqa: BLE001
             pass
         try:
+            now_ts = time.time()
             raw_watches = _hook_envelope.read_json_file(watches_path, None)
+            pruned_watches, did_prune = _prune_stale_bus_watches_obj(raw_watches, now_ts=now_ts)
+            if did_prune:
+                try:
+                    _hook_envelope.atomic_write_json(watches_path, pruned_watches)
+                except Exception:  # noqa: BLE001
+                    pass
+                raw_watches = pruned_watches
             watch_list = _extract_watch_entries(raw_watches)
             rearm_lines: list[str] = []
             for w in watch_list:
-                w_status = str(w.get("status") or "active").strip().lower()
-                if w_status not in ("active", "pending", "armed", ""):
+                if not _is_watch_entry_live(w, now_ts=now_ts):
                     continue
                 w_cid = str(w.get("conversation_id") or w.get("cid") or "").strip()
                 w_id = str(w.get("id") or w.get("watch_id") or "").strip()

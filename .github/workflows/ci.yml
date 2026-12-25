@@ -159,7 +159,7 @@ jobs:
           cache: pip
 
       - name: Install Fractalpus
-        run: PIP_DISABLE_PIP_VERSION_CHECK=1 python -m pip install -e .
+        run: PIP_DISABLE_PIP_VERSION_CHECK=1 python -m pip install -e ".[dev]"
 
       - name: Run static gates in parallel
         run: |
@@ -168,7 +168,8 @@ jobs:
             "$LOG_DIR/static-hygiene.log" \
             "$LOG_DIR/static-borax.log" \
             "$LOG_DIR/static-anti-theater.log" \
-            "$LOG_DIR/static-parity-and-selftests.log"
+            "$LOG_DIR/static-parity-and-selftests.log" \
+            "$LOG_DIR/static-invariants.log"
 
           python -B scripts/check_public_hygiene.py >"$LOG_DIR/static-hygiene.log" 2>&1 &
           PID_HYGIENE=$!
@@ -182,17 +183,22 @@ jobs:
           (python -B scripts/check_release_parity.py --dry-run && python -B scripts/org_bus.py --self-test && python -B scripts/gh_board.py --self-test && python -B hooks/guard_universal_safety.py --self-test) >"$LOG_DIR/static-parity-and-selftests.log" 2>&1 &
           PID_PARITY=$!
 
+          python -B -m pytest -n auto --dist worksteal -q tests/test_no_sys_path_mutations.py tests/test_packaging_and_hygiene.py tests/test_hook_contract_parity.py tests/test_ops_config_override_isolation.py tests/test_release_parity_workflow.py >"$LOG_DIR/static-invariants.log" 2>&1 &
+          PID_INVARIANTS=$!
+
           if wait "$PID_HYGIENE"; then RC_HYGIENE=0; else RC_HYGIENE=$?; fi
           if wait "$PID_BORAX"; then RC_BORAX=0; else RC_BORAX=$?; fi
           if wait "$PID_ANTI_THEATER"; then RC_ANTI_THEATER=0; else RC_ANTI_THEATER=$?; fi
           if wait "$PID_PARITY"; then RC_PARITY=0; else RC_PARITY=$?; fi
+          if wait "$PID_INVARIANTS"; then RC_INVARIANTS=0; else RC_INVARIANTS=$?; fi
 
           FAILED=0
           for entry in \
             "hygiene:$RC_HYGIENE:$LOG_DIR/static-hygiene.log" \
             "borax:$RC_BORAX:$LOG_DIR/static-borax.log" \
             "anti-theater:$RC_ANTI_THEATER:$LOG_DIR/static-anti-theater.log" \
-            "parity-and-selftests:$RC_PARITY:$LOG_DIR/static-parity-and-selftests.log"; do
+            "parity-and-selftests:$RC_PARITY:$LOG_DIR/static-parity-and-selftests.log" \
+            "invariants:$RC_INVARIANTS:$LOG_DIR/static-invariants.log"; do
             LANE="${entry%%:*}"
             REST="${entry#*:}"
             RC="${REST%%:*}"

@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -908,6 +909,29 @@ def _fleet_retire_lane_and_prune(
     }
 
 
+_SYS_PATH_MUTATION_TEST = "tests/test_no_sys_path_mutations.py"
+
+
+def _resolve_pre_pr_pytest_targets(root: Path, pytest_targets: list[Any] | None) -> list[str]:
+    """Build ordered, deduplicated pytest targets including the sys.path mutation invariant."""
+    raw_targets = [str(t) for t in (pytest_targets or []) if str(t).strip()]
+    if not raw_targets:
+        return [_SYS_PATH_MUTATION_TEST]
+
+    resolved: list[str] = []
+    seen: set[str] = set()
+    if (root / _SYS_PATH_MUTATION_TEST).is_file():
+        resolved.append(_SYS_PATH_MUTATION_TEST)
+        seen.add(_SYS_PATH_MUTATION_TEST)
+
+    for target in raw_targets:
+        key = target.replace("\\", "/")
+        if key not in seen:
+            seen.add(key)
+            resolved.append(target)
+    return resolved
+
+
 def _fleet_pre_pr_checks(
     *,
     repo_root: str,
@@ -921,49 +945,50 @@ def _fleet_pre_pr_checks(
         return err
     assert root is not None
 
-    targets = [str(t) for t in (pytest_targets or [])]
-    planned = [
-        f"python scripts/borax_stub_audit.py --repo-root {root} --fail-on-p0",
-        "python scripts/check_public_hygiene.py",
-        "python scripts/org_vitals.py --assert-live",
-    ]
+    cmds: list[list[str]] = []
     if not skip_pytest:
-        planned.append(f"python -m pytest {' '.join(targets) if targets else ''}".strip())
-    planned.append("git diff --stat")
+        resolved_targets = _resolve_pre_pr_pytest_targets(root, pytest_targets)
+        cmds.append(
+            [sys.executable, "-B", "-m", "pytest", "-p", "no:cacheprovider", "-q", *resolved_targets]
+        )
+    cmds.extend(
+        [
+            [sys.executable, "-B", "scripts/check_public_hygiene.py", "--repo", str(root)],
+            [sys.executable, "-B", "scripts/borax_stub_audit.py", "--repo-root", str(root), "--strict"],
+            [sys.executable, "-I", "-B", "scripts/anti_theater_guard.py", "--repo-root", str(root), "--strict"],
+            [sys.executable, "-B", "-m", "fractalpus.rsi.immutable_rails", "--self-check", "--json"],
+            ["git", "diff", "--stat"],
+        ]
+    )
 
     if dry_run:
         return {
             "exit_code": 0,
             "checks_passed": True,
             "dry_run": True,
-            "planned_actions": planned,
+            "planned_actions": [" ".join(cmd) for cmd in cmds],
         }
 
-    cmds: list[list[str]] = [
-        [sys.executable, "scripts/borax_stub_audit.py", "--repo-root", str(root), "--fail-on-p0"],
-        [sys.executable, "scripts/check_public_hygiene.py"],
-        [sys.executable, "scripts/org_vitals.py", "--assert-live"],
-    ]
-    if not skip_pytest:
-        pytest_cmd = [sys.executable, "-m", "pytest"]
-        pytest_cmd.extend(targets)
-        cmds.append(pytest_cmd)
-    cmds.append(["git", "diff", "--stat"])
-
     results: list[dict[str, Any]] = []
-    for cmd in cmds:
-        rc, out, err_txt = _run_cmd(cmd, cwd=root, timeout_s=120.0)
-        results.append({"cmd": cmd, "exit_code": rc})
-        if rc != 0:
-            return {
-                "exit_code": rc,
-                "checks_passed": False,
-                "failed_cmd": cmd,
-                "stderr": err_txt,
-                "stdout": out,
-                "results": results,
-                "dry_run": False,
-            }
+    first_failure: dict[str, Any] | None = None
+    with ThreadPoolExecutor(max_workers=len(cmds)) as pool:
+        futures = [pool.submit(_run_cmd, cmd, cwd=root, timeout_s=120.0) for cmd in cmds]
+        for cmd, future in zip(cmds, futures):
+            rc, out, err_txt = future.result()
+            results.append({"cmd": cmd, "exit_code": rc})
+            if rc != 0 and first_failure is None:
+                first_failure = {
+                    "exit_code": rc,
+                    "checks_passed": False,
+                    "failed_cmd": cmd,
+                    "stderr": err_txt,
+                    "stdout": out,
+                    "results": results,
+                    "dry_run": False,
+                }
+
+    if first_failure is not None:
+        return first_failure
 
     return {
         "exit_code": 0,
@@ -1304,7 +1329,7 @@ def _build_catalog() -> dict[str, FleetScriptSpec]:
         "pre-pr-verify": FleetScriptSpec(
             skill_id="pre-pr-verify",
             workflow_name="Fleet Pre-PR Verify",
-            description="Run borax_stub_audit, check_public_hygiene, org_vitals, targeted pytest, and git diff --stat at $0 tokens.",
+            description="Run targeted pytest (including test_no_sys_path_mutations.py), check_public_hygiene, borax_stub_audit --strict, anti_theater_guard --strict, immutable_rails --self-check, and git diff --stat in parallel at $0 tokens.",
             category="verification",
             mutating=False,
             input_schema=(
@@ -1333,7 +1358,7 @@ def _build_catalog() -> dict[str, FleetScriptSpec]:
             postconditions=(
                 SkillCondition(name="checks_passed", field_path="outputs.checks_passed", operator="equals", expected=True),
             ),
-            default_flag_hints={"--fail-p0": "--fail-on-p0"},
+            default_flag_hints={"--fail-p0": "--fail-on-p0", "--repo-dir": "--repo"},
         ),
         "shift-rotate": FleetScriptSpec(
             skill_id="shift-rotate",

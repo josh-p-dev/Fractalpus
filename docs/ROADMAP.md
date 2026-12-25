@@ -1,4 +1,4 @@
-# Fractalpus Roadmap (`v3.6.0`) — `josh-p-dev/Fractalpus`
+# Fractalpus Roadmap (`v3.7.0`) — `josh-p-dev/Fractalpus`
 
 > Living roadmap synchronized deterministically from repository state via `python -B scripts/sync_living_docs.py --write` (zero network calls in CI).
 
@@ -9,8 +9,8 @@
 | :--- | :--- | :--- | :--- |
 | **`v3.4.0`** | **Project Ghost Hands (MAX CUL v4)** | Shipped | 3-tier Windows HDESK + Watchable Virtual Desktops + Dual-Mode Real Chrome/Edge Swarm Bridge + Hard Privacy Rail, Hosted `jev-1.16.0` Auto-Transmission Default-ON, Runtime Organ-Activation Audit, `/exorcise`, Anti-TDD-Slop 1-Shard CI. |
 | **`v3.5.0`** | **2027 Swarm-Native Cellular Architecture** | Shipped | `fractalpus architect`, Rev 37/38 Autonomic Anti-Fossilization & Layer-4 Sleep Autophagy, SmartScripts v2 Hybrid DAG, Multi-App Ghost Hands Choreographer + 3-Axis Frontier Eval Arena. |
-| **`v3.6.0`** | **Self-Dogfooded Cellular Monolith Surgery** | **Shipped (Current)** | Cellular Monolith Surgery (`-12,089+` LOC across `specialization_selector.py`, `fractalpus_cli.py`, `org_bus.py`), Procedural Cerebellum Auto-Compiler, Live Emergent Cracked Squads + Hosted Jev Scorer, `fractalpus architect` CLI + `init` Amdahl Scan, `v3.5.0` Crucible/Arena/Public-Audit Cures. |
-| **`v3.7.0`** | **Box A+Z Frontier Singularity** | In Progress | `research_swarm` Main-Content Extractor & Bi-Temporal Prior-Art Pyramid, Non-Ceiling Self-Evolving Pareto Archive Loop (GEPA + Darwin Gödel Machine + AlphaEvolve), Ghost Hands 3-Tier Visual Grounding Cascade + Live E2E Cerebellum, Wave 11 Monolith Surgery (`org_bus_supervisor.py` & `org_vitals.py`, `-12,197` LOC). |
+| **`v3.6.0`** | **Self-Dogfooded Cellular Monolith Surgery** | Shipped | Cellular Monolith Surgery (`-12,089+` LOC across `specialization_selector.py`, `fractalpus_cli.py`, `org_bus.py`), Procedural Cerebellum Auto-Compiler, Live Emergent Cracked Squads + Hosted Jev Scorer, `fractalpus architect` CLI + `init` Amdahl Scan, `v3.5.0` Crucible/Arena/Public-Audit Cures. |
+| **`v3.7.0`** | **Box A+Z Frontier Singularity** | **Shipped (Current)** | `research_swarm` Main-Content Extractor & Bi-Temporal Prior-Art Pyramid, Non-Ceiling Self-Evolving Pareto Archive Loop (GEPA + Darwin Gödel Machine + AlphaEvolve), Ghost Hands 3-Tier Visual Grounding Cascade + Live E2E Cerebellum, Wave 11 Monolith Surgery (`org_bus_supervisor.py` & `org_vitals.py`, `-12,197` LOC). |
 
 ## Roadmap Graph
 

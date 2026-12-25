@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="#license"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-6d28d9?style=flat-square&amp;labelColor=0f172a" /></a>
-  <img alt="Version: 3.6.0" src="https://img.shields.io/badge/version-3.6.0-7e22ce?style=flat-square&amp;labelColor=0f172a" />
+  <img alt="Version: 3.7.0" src="https://img.shields.io/badge/version-3.7.0-7e22ce?style=flat-square&amp;labelColor=0f172a" />
   <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-0e7490?style=flat-square&amp;labelColor=0f172a" />
   <img alt="Dependencies: zero" src="https://img.shields.io/badge/dependencies-zero-047857?style=flat-square&amp;labelColor=0f172a" />
   <a href="llms.txt"><img alt="Agent-Native: llms.txt" src="https://img.shields.io/badge/agent--native-llms.txt-6b21a8?style=flat-square&amp;labelColor=0f172a" /></a>
@@ -25,7 +25,7 @@
 
 ```bash
 pip install \
-  https://github.com/josh-p-dev/Fractalpus/releases/download/v3.6.0/fractalpus-3.6.0-py3-none-any.whl
+  https://github.com/josh-p-dev/Fractalpus/releases/download/v3.7.0/fractalpus-3.7.0-py3-none-any.whl
 fractalpus install --mode copy
 fractalpus init --auto
 fractalpus v3-status
@@ -40,7 +40,7 @@ fractalpus v3-status
 
 Single-thread AI chat feels fast for twenty minutes — then context rots, edits collide on the same files, and frontier quota burns down on boilerplate. **Fractalpus turns one chat into a self-verifying, parallel engineering org inside your repository.**
 
-| Normal AI Chat | Fractalpus `v3.6.0` |
+| Normal AI Chat | Fractalpus `v3.7.0` |
 | :--- | :--- |
 | **Context rot degrades long runs** — requirements fade as the window fills. | **Lossless `/pcp` shift relay** — auto-rotates before compaction using a compiled `5×9` DRY PCP matrix and digest-verified `ShiftCapsuleV1` handoffs. |
 | **One slow sequential loop** editing one file at a time. | **Strictly disjoint parallel arms** — `L0 → L1 → L2 → L3 → /swarm` fans out behind mechanical `owned_globs` locks, while `<=10`-file fixes take the 1-hop sniper fast path. |
@@ -66,11 +66,11 @@ Single-thread AI chat feels fast for twenty minutes — then context rots, edits
   <sub><em>Octopus fractalis agenticus</em> — two-thirds of the neurons live in the arms.</sub>
 </p>
 
-The medium is the message. Fractalpus builds, audits, releases, and self-upgrades itself through its own disjoint multi-tier swarms. Every claim below maps to a concrete `v3.6.0` command receipt and an explicit Honesty Ladder tier.
+The medium is the message. Fractalpus builds, audits, releases, and self-upgrades itself through its own disjoint multi-tier swarms. Every claim below maps to a concrete `v3.7.0` command receipt and an explicit Honesty Ladder tier.
 
 | Proof Surface | Verified Evidence | Honesty Tier |
 | :--- | :--- | :---: |
-| **Self-Built `v3.6.0` Release** | **`v3.6.0` LIVE on `main`**, **`82+` PRs merged**, **`24/24` live probes** (`capabilities --verify-live`), and **`9/9` active-default organs** (`organ_activation_audit --strict`). | `LIVE_VERIFIED` |
+| **Self-Built `v3.7.0` Release** | **`v3.7.0` LIVE on `main`**, **`90+` PRs merged**, **`24/24` live probes** (`capabilities --verify-live`), and **`9/9` active-default organs** (`organ_activation_audit --strict`). | `LIVE_VERIFIED` |
 | **Cellular Monolith Surgery** | **`-24,000+` net monolith LOC eliminated** via self-dogfooded cellular surgery (`-12,089+` LOC in `v3.6.0` across `specialization_selector.py`, `fractalpus_cli.py`, and `org_bus.py` + `-12,197` LOC in Wave 11 across `org_bus_supervisor.py` & `org_vitals.py`). | `LIVE_VERIFIED` |
 | **Nuclear Test Diet & 1-Shard CI** | Down to **~29 lean behavioral/security/packaging invariant suites** (`<60s` 1-shard CI) with zero wave-snapshot slop. | `LIVE_VERIFIED` |
 | **Signed Release & Zero-Rust Binaries** | **`2m13s` GitHub Release** with **7 SHA-256 + SLSA v1 provenance assets**, including prebuilt zero-Rust Windows `cul_cli.exe` / `culd.exe` binaries. | `LIVE_VERIFIED` |
@@ -80,7 +80,7 @@ The medium is the message. Fractalpus builds, audits, releases, and self-upgrade
 <!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:START -->
 | Metric | Live Value | Source |
 | :--- | :--- | :--- |
-| **Version** | `v3.6.0` | `pyproject.toml` |
+| **Version** | `v3.7.0` | `pyproject.toml` |
 | **Top-Level CLI Commands** | `62` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
 | **Bundled Skills** | `18` | `skills/*/SKILL.md` |
 | **PCP Matrix** | `5 × 9` (`5` levels × `9` core roles) | `pcp/levels/` × `pcp/roles/` |
@@ -103,7 +103,7 @@ Zero runtime dependencies. Python `3.10+`. Works inside any existing repository 
 ### Step 1 — Install & Initialize
 
 ```bash
-pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v3.6.0/fractalpus-3.6.0-py3-none-any.whl
+pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v3.7.0/fractalpus-3.7.0-py3-none-any.whl
 # Or track main: pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
 fractalpus install --mode copy
 fractalpus init --auto
@@ -159,7 +159,20 @@ Prefer pinned releases? Run `fractalpus upgrade --from-github --latest` to pull 
 
 ## What's New in v3.x
 
-### `v3.6.0` — Latest, Live on `main`
+### `v3.7.0` — Latest, Live on `main`
+
+Minor release shipping **Box A+Z Frontier Singularity** (`research_swarm` Main-Content Extractor & Bi-Temporal Prior-Art Pyramid, Ghost Hands 3-Tier Visual Grounding Cascade & Live Procedural Cerebellum Compilation, Non-Ceiling Self-Evolving Pareto Archive Loop), **Wave 11 Monolith Surgery (`-12,197` Net LOC)**, **Crucible & Arena Cures**, and the **Fail-Closed Living-Docs Parity Gate**:
+
+- **Box A-1+Z-2 `research_swarm` & Bi-Temporal Prior-Art Pyramid (`#2065`/`#2055`):** Stdlib Main-Content Extractor and Stigmergic Bi-Temporal Prior-Art Pyramid with hosted `jev-1.16.0` claim supersession.
+- **Box A-2+A-3 Ghost Hands 3-Tier Grounding & Live Procedural Cerebellum (`#2128`/`#2057`):** 3-tier universal visual grounding cascade (`1.00` vs `0.40` synthetic ScreenSpot hit rate) and live Procedural Cerebellum compilation (`39.52x` replay speedup).
+- **Box Z-1 Self-Evolving Pareto Archive Loop (`#2136`/`#2056`):** GEPA + Darwin Gödel Machine + AlphaEvolve Pareto archive loop with live hosted `jev-1.16.0` reflection, `AUTO_REVERT`, and immutable rail firewall.
+- **Wave 11 Monolith Surgery (`-12,197` Net LOC) & 4 RSI Cures (`#2072`/`#2058`, `#2025`):** Split `org_bus_supervisor` and `org_vitals` into 19 acyclic cells alongside Jev SSOT drift, `rebind.py`, `reap_orphans.py`, and `architect scan .` cures.
+- **Crucible Polish, Frontier Arena & Living-Docs Parity (`#2073`, `#2134`, `#2135`, `#2161`):** `<1s` `doctor --fix --dry-run` (`717ms`) with warn-only exit `0`, `exorcise --live-jev` JSON receipts, `singularity_arena --frontier` Axis 3 (`PROMOTE`), fresh-clone `organ_activation_audit --strict` (`9/9`) & `capabilities --verify-live` (`24/24`), and fail-closed Living-Docs Parity Gate (`cli=62`, `skills=18`, `roles=9`).
+
+> [!NOTE]
+> **Next Horizon:** `v3.8.0+` milestones are tracked on [`docs/ROADMAP.md`](docs/ROADMAP.md).
+
+### `v3.6.0` — Self-Dogfooded Cellular Monolith Surgery & Procedural Cerebellum
 
 Minor release shipping **Self-Dogfooded Cellular Monolith Surgery (`-12,089+` Net LOC across 3 God-Files)**, the **Procedural Cerebellum Auto-Compiler & Layer-4 Sleep Autophagy**, and **100% Cure of `v3.5.0` Crucible, Arena & Public-Surface Audit Defects**:
 
@@ -167,9 +180,6 @@ Minor release shipping **Self-Dogfooded Cellular Monolith Surgery (`-12,089+` Ne
 - **Procedural Cerebellum, Ghost Hands Choreography & Layer-4 Autophagy:** Shipped the `v3.6.0` Procedural Cerebellum Auto-Compiler (`#1996`/`#2039`), verified `v3.5.0` Ghost Hands Multi-App Choreographer + private `GhostTraceV2` + 28-tab SOTA Prior-Art Research Swarm with hosted `jev-1.16.0` receipts (`#1995`/`#2035`), cured Layer-4 Sleep Autophagy precision/latency & `<5s` Ops Autopilot hosted `jev-1.16.0` receipts (`#1993`/`#2037`), and converted `fractalpus/smartscripts/__init__.py` to PEP 562 lazy `__getattr__` (`#2024`/`#2047`).
 - **100% of `v3.5.0` Crucible, Arena & Public-Surface Audit Defects Cured:** Fixed all public-surface audit drifts + permanent `README.md` link gate + dynamic `llms.txt` counts (`#2015`, `#2016`, `#2017`/`#2043`), cured standalone plugin install issues (`#2018`/`#2034`, `#2038`/`#2041`), added `fractalpus init` fail-open `<5s` Amdahl Contention Scan stdout (`#2028`/`#2050`), hardened Arena `d1_capabilities_live` clean git-archive tarball probes (`24/24 PASS`) & `3.26×` faster deduplicated parallel `doctor` (`45 -> 22` checks, `#2029`, `#2032`/`#2045`), and cured `exorcise` README/VISION Bucket B exclusion + `CLAUDE.md` H1 preservation + daemon-threaded `<5s` contention radar guard (`#2030`/`#2042`).
 - **Core `v3.6.0` Platform Highlights:** `fractalpus architect` (Polyglot Amdahl Contention Radar + Strangler-Fig Cellular Splitter + `<5s` scan in `init`), `fractalpus exorcise` (5-phase brownfield healing & rule-slop composting), **Hosted `jev-1.16.0` Auto-Transmission** (`https://api.typesafe.ai`, strictly optional via `JEV_API_KEY` with deterministic offline parity; `cruise` default-ON), **Project Ghost Hands (`MAX CUL v4`)** with zero-Rust prebuilt SHA-256 `cul_cli.exe`/`culd.exe`, **Live Emergent Cracked Squads**, **Procedural Cerebellum Auto-Compiler & SmartScripts v2 Hybrid DAG**, **Layer-4 Sleep Autophagy & 4-Layer Anti-Fossilization Reflex**, and the **3-Axis Non-Ceiling Frontier Eval Arena (`SingularityArena`)**.
-
-> [!NOTE]
-> **Next Horizon:** Wave 11 / `v3.7.0` **Box A+Z Frontier Singularity** is tracked on [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
 ### `v3.5.0` — 2027 Swarm-Native Cellular Architecture & Living Organism
 

@@ -2,7 +2,9 @@
 
 ## 1. Architecture Overview
 
-The **Heterogeneous Cross-Harness Routing Economy** unifies model/tool selection across three distinct execution harnesses—**Local Jev (`local_jev`)**, **Gemini (`gemini`)**, and **Astra (`astra`)**—under a single budget-aware, risk-protected contextual bandit and off-policy evaluation (OPE) framework.
+The **Heterogeneous Cross-Harness Routing Economy** unifies model/tool selection across three distinct execution harnesses—**Offline Deterministic Rules (legacy enum `local_jev`)**, **Gemini (`gemini`)**, and **Astra (`astra`)**—under a single budget-aware, risk-protected contextual bandit and off-policy evaluation (OPE) framework.
+
+> **Honesty Note (`local_jev` vs hosted `jev-1.16.0`):** Legacy enum `local_jev` represents `$0` pure-stdlib deterministic rules (`fractalpus/jev_features.py`), **not** a local Jev neural model. Real **`jev-1.16.0`** is a **hosted HTTP API** (`https://api.typesafe.ai/v1/systemone`) with measured latency **`134.5ms` p50** (`220.7ms` p95) text, **`402ms` p50 / `2,037ms` p95** vision (2-stage pyramid `0.7–1.2s` p50 / `2.0–4.0s` p95), and **TypeSafe Std 2027 pricing** (`$0.042 / 1M` input tokens, `$0.00 / 1M` output tokens), fail-closed gated by `BudgetLedger.reserve()` (`dogfood_run <= $0.50`, `daily_jev <= $2.00`).
 
 Rather than routing tasks with static heuristics or unbounded LLM escalations, `RoutingEconomy` treats each `(harness, model_or_tool)` pair as an arm $a \in \mathcal{A}$ with explicit cost units, baseline quality, and risk bounds:
 
@@ -12,7 +14,7 @@ Rather than routing tasks with static heuristics or unbounded LLM escalations, `
 - **Fail-Closed Policy Governance (`filter_allowed_arms` & `PromotionGate`):** Enforces `banned_models` constraints and per-PR Astra audit caps (`max_passes_per_pr=1`), and gates shadow-to-live promotion on Doubly-Robust Off-Policy Evaluation (`evaluate_routing_policy_dr_ope`).
 - **Live Router Integration (`WIRED_LIVE`):**
   - `fractalpus/topology_router.py`: Integrates `RoutingEconomy` via `route_topology(..., use_economy=True)` and CLI `--economy` / `--budget` flags.
-  - `fractalpus/modality_router.py`: Exports unified cost-quality telemetry via `ModalityRouter.export_economy_telemetry(...)` so `$0` local Jev and deterministic arms feed back into `RoutingEconomy`.
+  - `fractalpus/modality_router.py`: Exports unified cost-quality telemetry via `ModalityRouter.export_economy_telemetry(...)` so `$0` pure-stdlib deterministic heuristic arms (legacy enum `local_jev`) feed back into `RoutingEconomy` (distinct from hosted `jev-1.16.0` API calls billed at TypeSafe Std 2027 rates).
 
 ```
 Task Dict ─▶ extract_routing_context_vector (7-dim)

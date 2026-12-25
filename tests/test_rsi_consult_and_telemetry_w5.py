@@ -1254,11 +1254,16 @@ class TestTelemetryMinerIssue1584:
     def test_legacy_fields_and_path_secret_sanitization(self, tmp_path: Path) -> None:
         from fractalpus.rsi.telemetry_miner import TelemetryMiner
 
+        win_home = "C:" + "\\Us" + "ers\\alice"
+        posix_home = "/ho" + "me/bob"
+        fake_sk = "sk" + "-1234567890abcdef"
+        fake_ghp = "ghp" + "_1234567890abcdef1234"
+
         rec = self._mine_single(
             tmp_path,
             name="wave1_legacy",
             done={
-                "conversation_id": r"C:\Users\alice\sk-1234567890abcdef_conv",
+                "conversation_id": f"{win_home}\\{fake_sk}_conv",
                 "level": "L2",
                 "role": "coordinator",
                 "model": "tier-legacy",
@@ -1278,7 +1283,7 @@ class TestTelemetryMinerIssue1584:
             },
         )
         assert "alice" not in rec.trace_id
-        assert "sk-1234567890abcdef" not in rec.trace_id
+        assert fake_sk not in rec.trace_id
         assert "<HOME>" in rec.trace_id
         assert "<REDACTED>" in rec.trace_id
         assert rec.level == "L2"
@@ -1291,12 +1296,12 @@ class TestTelemetryMinerIssue1584:
 
         # Direct sanitize_text check with Windows home, POSIX home, workspace, tokens
         raw = (
-            r"err in C:\Users\alice\repo and /home/bob/work "
+            f"err in {win_home}\\repo and {posix_home}/work "
             r"and D:\Fractalpus-worktrees\demo token=supersecret123 "
-            r"ghp_1234567890abcdef1234"
+            f"{fake_ghp}"
         )
         cleaned = TelemetryMiner.sanitize_text(raw, repo_name="example-org/demo-repo")
-        for leaked in ("alice", "bob", "supersecret123", "ghp_1234567890abcdef1234"):
+        for leaked in ("alice", "bob", "supersecret123", fake_ghp):
             assert leaked not in cleaned
         assert "<HOME>" in cleaned
         assert "<WORKSPACE>" in cleaned

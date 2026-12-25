@@ -1135,3 +1135,45 @@ def test_config_loader_cli_help_without_flags(capsys: pytest.CaptureFixture[str]
     assert rc == 0
     assert "--show-overrides" in out
 
+
+def test_init_seeds_cul_capture_gitignore_patterns(tmp_path: Path) -> None:
+    target = tmp_path / "fresh_repo"
+    target.mkdir()
+    rc = fractalpus_cli.main(["init", str(target)])
+    assert rc == 0
+    gi_lines = {
+        ln.strip()
+        for ln in (target / ".gitignore").read_text(encoding="utf-8").splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    }
+    assert ".ops/captures/" in gi_lines
+    assert "*.cul-capture.png" in gi_lines
+    assert "*.cul-capture.mp4" in gi_lines
+
+
+def test_cul_check_frames_and_compare_missing_file_structured_json(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    missing_a = tmp_path / "missing_a.png"
+    missing_b = tmp_path / "missing_b.png"
+
+    rc_check = fractalpus_cli.main(
+        ["cul", "check-frames", "--prev", str(missing_a), "--curr", str(missing_b), "--json"]
+    )
+    out_check = json.loads(capsys.readouterr().out)
+    assert rc_check != 0
+    assert out_check["ok"] is False
+    assert out_check["path"] == str(missing_a)
+    assert out_check["error"]
+
+    rc_compare = fractalpus_cli.main(
+        ["cul", "compare", "--frame-a", str(missing_a), "--frame-b", str(missing_b), "--json"]
+    )
+    out_compare = json.loads(capsys.readouterr().out)
+    assert rc_compare != 0
+    assert out_compare["ok"] is False
+    assert out_compare["path"] == str(missing_a)
+    assert out_compare["error"]
+
+

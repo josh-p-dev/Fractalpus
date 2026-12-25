@@ -479,14 +479,18 @@ def should_short_circuit_frames(
     prev_sha = hashlib.sha256(prev_bytes).hexdigest()
     curr_sha = hashlib.sha256(curr_bytes).hexdigest()
     if prev_sha == curr_sha:
+        try:
+            dhash: str | None = compute_dhash_64(curr_bytes, force_stdlib=force_stdlib)
+        except (ValueError, OSError):
+            dhash = None
         return (
             True,
             "exact_sha256_match",
             {
                 "prev_sha256": prev_sha,
                 "curr_sha256": curr_sha,
-                "prev_dhash": None,
-                "curr_dhash": None,
+                "prev_dhash": dhash,
+                "curr_dhash": dhash,
                 "dhash_hamming": 0,
             },
         )

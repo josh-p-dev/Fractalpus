@@ -28,6 +28,22 @@ if os.name == "nt":
 else:
     import fcntl
 
+try:
+    import numpy as _np  # type: ignore[import-not-found]
+except Exception:  # pragma: no cover - optional fast-path
+    _np = None
+
+try:
+    from PIL import (  # type: ignore[import-not-found]
+        Image as _PILImage,
+        ImageChops as _PILImageChops,
+        ImageStat as _PILImageStat,
+    )
+except Exception:  # pragma: no cover - optional fast-path
+    _PILImage = None
+    _PILImageChops = None
+    _PILImageStat = None
+
 from fractalpus.cul.errors import KillSwitchError
 from fractalpus.cul.jev_vision_pyramid import (
     JevVisualPyramid,
@@ -48,6 +64,7 @@ __all__ = [
     "VisualPrGate",
     "R7OracleResult",
     "run_visual_pr_gate",
+    "run_cli_visual_qa",
     "compute_image_diff_metrics",
     "verify_r7_before_after",
     "append_jev_outcome",
@@ -521,6 +538,324 @@ def _estimate_roi_shift(
     return best_shift
 
 
+def _rgb_to_luma_np(rgb: bytes, w: int, h: int) -> Any:
+    """Convert raw RGB bytes into a float32 2D luma matrix in ``[0, 1]``."""
+    arr = _np.frombuffer(rgb, dtype=_np.uint8).reshape((h, w, 3))
+    return (
+        0.299 * arr[:, :, 0]
+        + 0.587 * arr[:, :, 1]
+        + 0.114 * arr[:, :, 2]
+    ).astype(_np.float32) * _np.float32(1.0 / 255.0)
+
+
+def _compute_tile_metrics_np(
+    luma_a: Any,
+    luma_b: Any,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+) -> tuple[float, float, float]:
+    """Vectorized NumPy tile metrics matching pure-stdlib semantics."""
+    a = luma_a[y : y + h, x : x + w]
+    b = luma_b[y : y + h, x : x + w]
+    if a.size == 0:
+        return 0.0, 1.0, 1.0
+
+    af = a.astype(_np.float64, copy=False)
+    bf = b.astype(_np.float64, copy=False)
+
+    mad = float(_np.mean(_np.abs(af - bf)))
+    mean_a = float(_np.mean(af))
+    mean_b = float(_np.mean(bf))
+
+    da = af - mean_a
+    db = bf - mean_b
+    var_a = float(_np.mean(da * da))
+    var_b = float(_np.mean(db * db))
+    cov = float(_np.mean(da * db))
+
+    denom_ncc = math.sqrt(var_a * var_b)
+    if denom_ncc < 1e-12:
+        ncc = 1.0 if mad < 1e-6 else 0.0
+    else:
+        ncc = max(-1.0, min(1.0, cov / denom_ncc))
+
+    c1 = 0.01 ** 2
+    c2 = 0.03 ** 2
+    ssim_num = (2.0 * mean_a * mean_b + c1) * (2.0 * cov + c2)
+    ssim_den = (mean_a ** 2 + mean_b ** 2 + c1) * (var_a + var_b + c2)
+    ssim_proxy = max(0.0, min(1.0, ssim_num / ssim_den)) if ssim_den > 0 else 1.0
+
+    return mad, ssim_proxy, ncc
+
+
+def _estimate_roi_shift_np(
+    luma_a: Any,
+    luma_b: Any,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    max_shift: int,
+) -> tuple[int, int]:
+    """Tier-2 vectorized NumPy local shift search (2-stage for large tiles)."""
+    if max_shift <= 0 or w <= 0 or h <= 0:
+        return (0, 0)
+
+    img_h, img_w = luma_a.shape
+    valid_shifts: list[tuple[int, int]] = []
+    for dy in range(-max_shift, max_shift + 1):
+        ny = y + dy
+        if ny < 0 or ny + h > img_h:
+            continue
+        for dx in range(-max_shift, max_shift + 1):
+            nx = x + dx
+            if nx < 0 or nx + w > img_w:
+                continue
+            valid_shifts.append((dx, dy))
+
+    if not valid_shifts:
+        return (0, 0)
+
+    patch_a = luma_a[y : y + h, x : x + w]
+    if patch_a.size == 0:
+        return (0, 0)
+
+    s = 4
+    if w * h <= 16384 or h < s or w < s:
+        best_shift = (0, 0)
+        best_mad = float("inf")
+        pa = patch_a.astype(_np.float64, copy=False)
+        for dx, dy in valid_shifts:
+            pb = luma_b[y + dy : y + dy + h, x + dx : x + dx + w].astype(
+                _np.float64, copy=False
+            )
+            mad = float(_np.mean(_np.abs(pa - pb)))
+            if mad < best_mad:
+                best_mad = mad
+                best_shift = (dx, dy)
+        return best_shift
+
+    # Stage 1: 4x4 box/area-averaged sweep via 2D summed-area table (integral image)
+    # to prevent thin-stroke aliasing; keep top-12 candidates (+ (0, 0)).
+    h_s = h // s
+    w_s = w // s
+    ch = h_s * s
+    cw = w_s * s
+    pa_box = (
+        patch_a[:ch, :cw]
+        .astype(_np.float64, copy=False)
+        .reshape(h_s, s, w_s, s)
+        .mean(axis=(1, 3))
+    )
+
+    min_y = min(y + dy for _, dy in valid_shifts)
+    max_y = max(y + dy for _, dy in valid_shifts) + ch
+    min_x = min(x + dx for dx, _ in valid_shifts)
+    max_x = max(x + dx for dx, _ in valid_shifts) + cw
+    sub_b = luma_b[min_y:max_y, min_x:max_x].astype(_np.float64, copy=False)
+    sat = _np.zeros((sub_b.shape[0] + 1, sub_b.shape[1] + 1), dtype=_np.float64)
+    sat[1:, 1:] = _np.cumsum(_np.cumsum(sub_b, axis=0), axis=1)
+    inv_area = 1.0 / float(s * s)
+
+    coarse_scores: list[tuple[float, int, int, int]] = []
+    for idx, (dx, dy) in enumerate(valid_shifts):
+        y0 = (y + dy) - min_y
+        y1 = y0 + ch
+        x0 = (x + dx) - min_x
+        x1 = x0 + cw
+        pb_box = (
+            sat[y0 + s : y1 + 1 : s, x0 + s : x1 + 1 : s]
+            - sat[y0 : y1 - s + 1 : s, x0 + s : x1 + 1 : s]
+            - sat[y0 + s : y1 + 1 : s, x0 : x1 - s + 1 : s]
+            + sat[y0 : y1 - s + 1 : s, x0 : x1 - s + 1 : s]
+        ) * inv_area
+        cmad = float(_np.mean(_np.abs(pa_box - pb_box)))
+        coarse_scores.append((cmad, idx, dx, dy))
+
+    coarse_scores.sort(key=lambda item: (item[0], item[1]))
+    top_map: dict[tuple[int, int], int] = {
+        (item[2], item[3]): item[1] for item in coarse_scores[:12]
+    }
+    if (0, 0) in valid_shifts and (0, 0) not in top_map:
+        top_map[(0, 0)] = valid_shifts.index((0, 0))
+    candidates = [shift for shift, _idx in sorted(top_map.items(), key=lambda kv: kv[1])]
+
+    # Stage 2: exact full-resolution NumPy MAD over selected candidates
+    best_shift = (0, 0)
+    best_mad = float("inf")
+    pa_full = patch_a.astype(_np.float64, copy=False)
+    for dx, dy in candidates:
+        pb_full = luma_b[y + dy : y + dy + h, x + dx : x + dx + w].astype(
+            _np.float64, copy=False
+        )
+        mad = float(_np.mean(_np.abs(pa_full - pb_full)))
+        if mad < best_mad:
+            best_mad = mad
+            best_shift = (dx, dy)
+    return best_shift
+
+
+def _rgb_to_luma_pil(rgb: bytes, w: int, h: int) -> Any:
+    """Convert raw RGB bytes into a PIL grayscale ('L') image."""
+    return _PILImage.frombytes("RGB", (w, h), rgb).convert("L")
+
+
+def _pil_diff_mad(img_a: Any, img_b: Any) -> float:
+    """Compute mean absolute difference in ``[0, 1]`` for equal-size 'L' images."""
+    hist = _PILImageChops.difference(img_a, img_b).histogram()
+    total_px = sum(hist)
+    if total_px == 0:
+        return 0.0
+    weighted = sum(val * count for val, count in enumerate(hist))
+    return weighted / (255.0 * total_px)
+
+
+def _compute_tile_metrics_pil(
+    gray_a: Any,
+    gray_b: Any,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+) -> tuple[float, float, float]:
+    """Fast Pillow fallback tile metrics matching pure-stdlib semantics."""
+    if w <= 0 or h <= 0:
+        return 0.0, 1.0, 1.0
+
+    box = (x, y, x + w, y + h)
+    tile_a = gray_a.crop(box)
+    tile_b = gray_b.crop(box)
+
+    mad = _pil_diff_mad(tile_a, tile_b)
+    if mad == 0.0:
+        return 0.0, 1.0, 1.0
+
+    stat_a = _PILImageStat.Stat(tile_a)
+    stat_b = _PILImageStat.Stat(tile_b)
+    mean_a = stat_a.mean[0] / 255.0
+    mean_b = stat_b.mean[0] / 255.0
+    inv_255_sq = 1.0 / (255.0 * 255.0)
+    var_a = stat_a.var[0] * inv_255_sq
+    var_b = stat_b.var[0] * inv_255_sq
+
+    if w * h <= 4096:
+        raw_a = tile_a.tobytes()
+        raw_b = tile_b.tobytes()
+        n = len(raw_a)
+        ma_255 = stat_a.mean[0]
+        mb_255 = stat_b.mean[0]
+        cov = (
+            sum((pa - ma_255) * (pb - mb_255) for pa, pb in zip(raw_a, raw_b)) / n
+        ) * inv_255_sq
+    else:
+        rw = min(w, 64)
+        rh = min(h, 64)
+        bilinear = getattr(_PILImage, "Resampling", _PILImage).BILINEAR
+        raw_a = tile_a.resize((rw, rh), bilinear).tobytes()
+        raw_b = tile_b.resize((rw, rh), bilinear).tobytes()
+        n = len(raw_a)
+        s_ma = sum(raw_a) / n
+        s_mb = sum(raw_b) / n
+        s_va = (sum((pa - s_ma) ** 2 for pa in raw_a) / n) * inv_255_sq
+        s_vb = (sum((pb - s_mb) ** 2 for pb in raw_b) / n) * inv_255_sq
+        s_cov = (
+            sum((pa - s_ma) * (pb - s_mb) for pa, pb in zip(raw_a, raw_b)) / n
+        ) * inv_255_sq
+        s_denom = math.sqrt(s_va * s_vb)
+        if s_denom < 1e-12:
+            cov = 0.0
+        else:
+            corr = max(-1.0, min(1.0, s_cov / s_denom))
+            cov = corr * math.sqrt(var_a * var_b)
+
+    denom_ncc = math.sqrt(var_a * var_b)
+    if denom_ncc < 1e-12:
+        ncc = 1.0 if mad < 1e-6 else 0.0
+    else:
+        ncc = max(-1.0, min(1.0, cov / denom_ncc))
+
+    c1 = 0.01 ** 2
+    c2 = 0.03 ** 2
+    ssim_num = (2.0 * mean_a * mean_b + c1) * (2.0 * cov + c2)
+    ssim_den = (mean_a ** 2 + mean_b ** 2 + c1) * (var_a + var_b + c2)
+    ssim_proxy = max(0.0, min(1.0, ssim_num / ssim_den)) if ssim_den > 0 else 1.0
+
+    return mad, ssim_proxy, ncc
+
+
+def _estimate_roi_shift_pil(
+    gray_a: Any,
+    gray_b: Any,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    max_shift: int,
+) -> tuple[int, int]:
+    """Tier-2 Pillow fallback local shift search (2-stage for large tiles)."""
+    if max_shift <= 0 or w <= 0 or h <= 0:
+        return (0, 0)
+
+    img_w, img_h = gray_a.size
+    valid_shifts: list[tuple[int, int]] = []
+    for dy in range(-max_shift, max_shift + 1):
+        ny = y + dy
+        if ny < 0 or ny + h > img_h:
+            continue
+        for dx in range(-max_shift, max_shift + 1):
+            nx = x + dx
+            if nx < 0 or nx + w > img_w:
+                continue
+            valid_shifts.append((dx, dy))
+
+    if not valid_shifts:
+        return (0, 0)
+
+    tile_a = gray_a.crop((x, y, x + w, y + h))
+    if w * h <= 16384:
+        best_shift = (0, 0)
+        best_mad = float("inf")
+        for dx, dy in valid_shifts:
+            tile_b = gray_b.crop((x + dx, y + dy, x + dx + w, y + dy + h))
+            mad = _pil_diff_mad(tile_a, tile_b)
+            if mad < best_mad:
+                best_mad = mad
+                best_shift = (dx, dy)
+        return best_shift
+
+    cw = max(1, w // 4)
+    ch = max(1, h // 4)
+    bilinear = getattr(_PILImage, "Resampling", _PILImage).BILINEAR
+    tile_a_coarse = tile_a.resize((cw, ch), bilinear)
+    coarse_scores: list[tuple[float, int, int, int]] = []
+    for idx, (dx, dy) in enumerate(valid_shifts):
+        tile_b_coarse = gray_b.crop((x + dx, y + dy, x + dx + w, y + dy + h)).resize(
+            (cw, ch), bilinear
+        )
+        cmad = _pil_diff_mad(tile_a_coarse, tile_b_coarse)
+        coarse_scores.append((cmad, idx, dx, dy))
+
+    coarse_scores.sort(key=lambda item: (item[0], item[1]))
+    top_map: dict[tuple[int, int], int] = {
+        (item[2], item[3]): item[1] for item in coarse_scores[:5]
+    }
+    if (0, 0) in valid_shifts and (0, 0) not in top_map:
+        top_map[(0, 0)] = valid_shifts.index((0, 0))
+    candidates = [shift for shift, _idx in sorted(top_map.items(), key=lambda kv: kv[1])]
+
+    best_shift = (0, 0)
+    best_mad = float("inf")
+    for dx, dy in candidates:
+        tile_b = gray_b.crop((x + dx, y + dy, x + dx + w, y + dy + h))
+        mad = _pil_diff_mad(tile_a, tile_b)
+        if mad < best_mad:
+            best_mad = mad
+            best_shift = (dx, dy)
+    return best_shift
+
+
 # ---------------------------------------------------------------------------
 # VisualPrGate
 # ---------------------------------------------------------------------------
@@ -624,50 +959,105 @@ class VisualPrGate:
             grid=self.config.tile_grid,
             overlap_ratio=self.config.overlap_ratio,
         )
-        tile_results: list[TileDiffResult] = []
         mutated_tiles: list[TileDiffResult] = []
         tier2_shifts: dict[str, tuple[int, int]] = {}
 
-        for tile_id, tx, ty, tw, th in tiles:
-            luma_a = _extract_tile_luma(rgb_base, w_base, tx, ty, tw, th)
-            luma_b = _extract_tile_luma(rgb_cand, w_cand, tx, ty, tw, th)
-            mad, ssim_proxy, ncc = _compute_tile_metrics(luma_a, luma_b)
-            is_mutated = (
-                mad > self.config.tile_diff_threshold
-                or ssim_proxy < self.config.ssim_min_threshold
+        if base_sha == cand_sha and rgb_base == rgb_cand:
+            # Tier 1 exact SHA-256 fast path: skip per-pixel tile math entirely
+            tiles_total = len(tiles)
+            tiles_pruned = tiles_total
+            prune_ratio = 1.0
+        else:
+            tile_results: list[TileDiffResult] = []
+            use_np = _np is not None
+            use_pil = (not use_np) and (
+                _PILImage is not None
+                and _PILImageChops is not None
+                and _PILImageStat is not None
             )
-            shift_px = (0, 0)
-            if is_mutated:
-                # Tier 2: Fine ROI shift localization on mutated tile only ($0.00)
-                shift_px = _estimate_roi_shift(
-                    rgb_base,
-                    rgb_cand,
-                    w_base,
-                    h_base,
-                    tx,
-                    ty,
-                    tw,
-                    th,
-                    self.config.roi_shift_tolerance_px,
+            luma_full_a: Any = None
+            luma_full_b: Any = None
+            gray_full_a: Any = None
+            gray_full_b: Any = None
+
+            if use_np:
+                luma_full_a = _rgb_to_luma_np(rgb_base, w_base, h_base)
+                luma_full_b = _rgb_to_luma_np(rgb_cand, w_cand, h_cand)
+            elif use_pil:
+                gray_full_a = _rgb_to_luma_pil(rgb_base, w_base, h_base)
+                gray_full_b = _rgb_to_luma_pil(rgb_cand, w_cand, h_cand)
+
+            for tile_id, tx, ty, tw, th in tiles:
+                if use_np:
+                    mad, ssim_proxy, ncc = _compute_tile_metrics_np(
+                        luma_full_a, luma_full_b, tx, ty, tw, th
+                    )
+                elif use_pil:
+                    mad, ssim_proxy, ncc = _compute_tile_metrics_pil(
+                        gray_full_a, gray_full_b, tx, ty, tw, th
+                    )
+                else:
+                    luma_a = _extract_tile_luma(rgb_base, w_base, tx, ty, tw, th)
+                    luma_b = _extract_tile_luma(rgb_cand, w_cand, tx, ty, tw, th)
+                    mad, ssim_proxy, ncc = _compute_tile_metrics(luma_a, luma_b)
+
+                is_mutated = (
+                    mad > self.config.tile_diff_threshold
+                    or ssim_proxy < self.config.ssim_min_threshold
                 )
-                tier2_shifts[tile_id] = shift_px
+                shift_px = (0, 0)
+                if is_mutated:
+                    # Tier 2: Fine ROI shift localization on mutated tile only ($0.00)
+                    if use_np:
+                        shift_px = _estimate_roi_shift_np(
+                            luma_full_a,
+                            luma_full_b,
+                            tx,
+                            ty,
+                            tw,
+                            th,
+                            self.config.roi_shift_tolerance_px,
+                        )
+                    elif use_pil:
+                        shift_px = _estimate_roi_shift_pil(
+                            gray_full_a,
+                            gray_full_b,
+                            tx,
+                            ty,
+                            tw,
+                            th,
+                            self.config.roi_shift_tolerance_px,
+                        )
+                    else:
+                        shift_px = _estimate_roi_shift(
+                            rgb_base,
+                            rgb_cand,
+                            w_base,
+                            h_base,
+                            tx,
+                            ty,
+                            tw,
+                            th,
+                            self.config.roi_shift_tolerance_px,
+                        )
+                    tier2_shifts[tile_id] = shift_px
 
-            td = TileDiffResult(
-                tile_id=tile_id,
-                bbox_px=(tx, ty, tw, th),
-                mean_abs_diff=round(mad, 6),
-                ssim_proxy=round(ssim_proxy, 6),
-                ncc_score=round(ncc, 6),
-                mutated=is_mutated,
-                shift_px=shift_px,
-            )
-            tile_results.append(td)
-            if is_mutated:
-                mutated_tiles.append(td)
+                td = TileDiffResult(
+                    tile_id=tile_id,
+                    bbox_px=(tx, ty, tw, th),
+                    mean_abs_diff=round(mad, 6),
+                    ssim_proxy=round(ssim_proxy, 6),
+                    ncc_score=round(ncc, 6),
+                    mutated=is_mutated,
+                    shift_px=shift_px,
+                )
+                tile_results.append(td)
+                if is_mutated:
+                    mutated_tiles.append(td)
 
-        tiles_total = len(tile_results)
-        tiles_pruned = tiles_total - len(mutated_tiles)
-        prune_ratio = (tiles_pruned / tiles_total) if tiles_total > 0 else 1.0
+            tiles_total = len(tile_results)
+            tiles_pruned = tiles_total - len(mutated_tiles)
+            prune_ratio = (tiles_pruned / tiles_total) if tiles_total > 0 else 1.0
 
         # Tier 1 confidence: 1.0 when all tiles match, lower when ambiguous
         if not mutated_tiles:
@@ -1095,10 +1485,37 @@ def compute_image_diff_metrics(
     min_ssim = 1.0
     min_ncc = 1.0
 
+    use_np = _np is not None
+    use_pil = (not use_np) and (
+        _PILImage is not None
+        and _PILImageChops is not None
+        and _PILImageStat is not None
+    )
+    luma_full_a: Any = None
+    luma_full_b: Any = None
+    gray_full_a: Any = None
+    gray_full_b: Any = None
+
+    if use_np:
+        luma_full_a = _rgb_to_luma_np(rgb_b, w_b, h_b)
+        luma_full_b = _rgb_to_luma_np(rgb_c, w_c, h_c)
+    elif use_pil:
+        gray_full_a = _rgb_to_luma_pil(rgb_b, w_b, h_b)
+        gray_full_b = _rgb_to_luma_pil(rgb_c, w_c, h_c)
+
     for _tile_id, tx, ty, tw, th in tiles:
-        luma_a = _extract_tile_luma(rgb_b, w_b, tx, ty, tw, th)
-        luma_b = _extract_tile_luma(rgb_c, w_c, tx, ty, tw, th)
-        mad, ssim_proxy, ncc = _compute_tile_metrics(luma_a, luma_b)
+        if use_np:
+            mad, ssim_proxy, ncc = _compute_tile_metrics_np(
+                luma_full_a, luma_full_b, tx, ty, tw, th
+            )
+        elif use_pil:
+            mad, ssim_proxy, ncc = _compute_tile_metrics_pil(
+                gray_full_a, gray_full_b, tx, ty, tw, th
+            )
+        else:
+            luma_a = _extract_tile_luma(rgb_b, w_b, tx, ty, tw, th)
+            luma_b = _extract_tile_luma(rgb_c, w_c, tx, ty, tw, th)
+            mad, ssim_proxy, ncc = _compute_tile_metrics(luma_a, luma_b)
         mad_sum += mad
         if ssim_proxy < min_ssim:
             min_ssim = ssim_proxy
@@ -1521,4 +1938,30 @@ def run_visual_pr_gate(
         mode=mode,
         target_label=target_label,
         ask_pack_fn=ask_pack_fn,
+    )
+
+
+def run_cli_visual_qa(
+    *,
+    target: str,
+    out_path: str | Path | None = None,
+    db_path: str | Path | None = None,
+    trace_path: str | Path | None = None,
+    cul_bin: str | Path | None = None,
+    vision_mode: str = "jev-pyramid",
+    kill_switch_path: str | Path | None = None,
+    repo_root: str | Path | None = None,
+) -> dict[str, Any]:
+    """Run the v3 Visual-QA pipeline against a local file or loopback URL."""
+    from fractalpus.cul.visual_qa_runner import run_visual_qa
+
+    return run_visual_qa(
+        target=target,
+        out_path=out_path,
+        db_path=db_path,
+        trace_path=trace_path,
+        cul_bin=cul_bin,
+        vision_mode=vision_mode,
+        kill_switch_path=kill_switch_path,
+        repo_root=repo_root,
     )

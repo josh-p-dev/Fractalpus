@@ -35,6 +35,7 @@ __all__ = [
     "validate_step_safety",
     "generate_script_source",
     "mint_patched_version",
+    "refresh_capability_index",
     "SmartScriptCompiler",
 ]
 
@@ -42,6 +43,11 @@ _FORBIDDEN_ACTION_RE = re.compile(r"\b(eval|exec)\s*\(")
 _FORBIDDEN_AST_CALLS: frozenset[str] = frozenset({"eval", "exec", "compile", "__import__"})
 _FORBIDDEN_AST_IMPORTS: frozenset[str] = frozenset({"ctypes", "pickle", "marshal", "pty", "socket"})
 _TRIVIAL_NOOP_COMMANDS: frozenset[str] = frozenset({"echo", "true", "pass", ":", "nop"})
+_UNHEALTHY_STATES: frozenset[str] = frozenset(
+    {"degraded", "quarantined", "retired", "disabled", "inactive", "broken", "failed"}
+)
+_VERSION_MANIFEST_RE = re.compile(r"^v(\d+)\.manifest\.json$")
+_TAG_SPLIT_RE = re.compile(r"[-_.\s]+")
 _DEFAULT_DEOPT_POLICY: dict[str, Any] = {
     "degrade_after": 1,
     "max_consecutive_failures": 3,
@@ -525,6 +531,156 @@ def _update_active_json(
     return active_path
 
 
+def _safe_read_json_dict(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def refresh_capability_index(
+    store_dir: Path | str,
+    *,
+    fractalpus_version: str = "3.1.0",
+) -> Path:
+    """Rebuild ``<store_dir>/capability_index.json`` from healthy compiled skills."""
+    root = Path(store_dir)
+    entries: list[dict[str, Any]] = []
+
+    if root.is_dir():
+        for entry in sorted(root.iterdir(), key=lambda p: p.name):
+            if not entry.is_dir():
+                continue
+
+            active_data = _safe_read_json_dict(entry / "active.json") or {}
+            version_files: dict[int, Path] = {}
+            try:
+                children = list(entry.iterdir())
+            except OSError:
+                continue
+            for child in children:
+                if not child.is_file():
+                    continue
+                match = _VERSION_MANIFEST_RE.match(child.name)
+                if match:
+                    version_files[int(match.group(1))] = child
+
+            raw_active_ver = active_data.get("active_version")
+            manifest_path: Path | None = None
+            if type(raw_active_ver) is int and raw_active_ver in version_files:
+                manifest_path = version_files[raw_active_ver]
+            elif version_files:
+                manifest_path = version_files[max(version_files)]
+            elif (entry / "manifest.json").is_file():
+                manifest_path = entry / "manifest.json"
+            else:
+                continue
+
+            manifest_data = _safe_read_json_dict(manifest_path)
+            if manifest_data is None:
+                continue
+
+            health_data = _safe_read_json_dict(entry / "health.json") or {}
+            health_state = (
+                str(
+                    health_data.get("health_state")
+                    or active_data.get("health_state")
+                    or "healthy"
+                )
+                .strip()
+                .lower()
+                or "healthy"
+            )
+
+            if (
+                manifest_data.get("enabled") is False
+                or manifest_data.get("rollback_disabled") is True
+                or manifest_data.get("degraded") is True
+                or health_data.get("degraded") is True
+                or health_data.get("quarantined") is True
+                or active_data.get("degraded") is True
+                or active_data.get("quarantined") is True
+                or health_state in _UNHEALTHY_STATES
+            ):
+                continue
+
+            sid = str(manifest_data.get("skill_id") or entry.name)
+            workflow_name = str(
+                manifest_data.get("workflow_name") or manifest_data.get("label") or sid
+            )
+
+            if type(raw_active_ver) is int:
+                active_version = raw_active_ver
+            else:
+                manifest_ver = manifest_data.get("version")
+                if type(manifest_ver) is int:
+                    active_version = manifest_ver
+                elif isinstance(raw_active_ver, str) and raw_active_ver.isdigit():
+                    active_version = int(raw_active_ver)
+                elif isinstance(manifest_ver, str) and manifest_ver.isdigit():
+                    active_version = int(manifest_ver)
+                else:
+                    active_version = 1
+
+            provenance = manifest_data.get("provenance", "")
+            steps = manifest_data.get("steps") or []
+            step_count = len(steps) if isinstance(steps, list) else 0
+            description = (
+                str(manifest_data.get("description") or "").strip()
+                or f"Compiled SmartScript for workflow '{workflow_name}' ({step_count} steps)"
+            )
+
+            tag_set: set[str] = {"smartscript"}
+            for raw_text in (sid, workflow_name):
+                for tok in _TAG_SPLIT_RE.split(raw_text):
+                    cleaned = tok.strip().lower()
+                    if len(cleaned) >= 2:
+                        tag_set.add(cleaned)
+            if isinstance(steps, list):
+                for step in steps:
+                    if not isinstance(step, dict):
+                        continue
+                    for key in ("action", "tool_name"):
+                        val = step.get(key)
+                        if not isinstance(val, str) or not val.strip():
+                            continue
+                        base = os.path.basename(val.strip().replace("\\", "/").rstrip("/")).lower()
+                        if len(base) >= 2:
+                            tag_set.add(base)
+            tags = sorted(tag_set)
+
+            entries.append(
+                {
+                    "skill_id": sid,
+                    "id": sid,
+                    "name": sid,
+                    "workflow_name": workflow_name,
+                    "description": description,
+                    "active_version": active_version,
+                    "provenance": provenance if isinstance(provenance, str) else "",
+                    "step_count": step_count,
+                    "health_state": health_state,
+                    "health": health_state,
+                    "command": f"fractalpus smartscripts run {sid}",
+                    "tags": tags,
+                }
+            )
+
+    payload: dict[str, Any] = {
+        "schema_version": "1.0",
+        "fractalpus_version": str(fractalpus_version),
+        "updated_utc": _utc_now_iso(),
+        "skills": entries,
+        "scripts": entries,
+    }
+    index_path = root / "capability_index.json"
+    _atomic_write_text(index_path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    return index_path
+
+
 def _write_version_artifacts(
     out_dir: Path,
     manifest: SmartScriptManifest,
@@ -569,6 +725,10 @@ def _write_version_artifacts(
         reason=active_reason,
         parent_version=manifest.parent_version,
     )
+    try:
+        refresh_capability_index(out_dir)
+    except Exception:
+        pass
     return script_path, manifest_path
 
 

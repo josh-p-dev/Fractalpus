@@ -17,8 +17,12 @@ import os
 import re
 import tempfile
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from datetime import datetime, timezone
+import importlib.util
+import math
 from pathlib import Path
+import sys
 from typing import Any
 
 try:
@@ -26,12 +30,58 @@ try:
 except Exception:  # pragma: no cover - fallback when _primitives is absent
     _ext_compute_behavior_freedom = None
 
+_jev_ask_pack: Any = None
 _jev_import_error: str = ""
-try:
-    from scripts.jev_adapter import ask_pack as _jev_ask_pack
-except Exception as _exc:  # pragma: no cover - optional Jev integration
-    _jev_ask_pack = None
-    _jev_import_error = f"{type(_exc).__name__}: {_exc}"
+
+
+def _resolve_jev_ask_pack() -> tuple[Any, str]:
+    """Resolve ``jev_adapter.ask_pack`` once at import time (wheel-safe)."""
+    last_exc: Exception | None = None
+    try:
+        from scripts.jev_adapter import ask_pack
+
+        return ask_pack, ""
+    except Exception as exc:
+        last_exc = exc
+
+    try:
+        from fractalpus._plugin_root.scripts.jev_adapter import ask_pack
+
+        return ask_pack, ""
+    except Exception as exc:
+        last_exc = exc
+
+    miner_path = Path(__file__).resolve()
+    candidate_paths = (
+        miner_path.parents[2] / "scripts" / "jev_adapter.py",
+        miner_path.parent.parent / "_plugin_root" / "scripts" / "jev_adapter.py",
+    )
+    for candidate in candidate_paths:
+        if not candidate.is_file():
+            continue
+        mod_name = "_fractalpus_jev_adapter_dynamic"
+        spec = importlib.util.spec_from_file_location(mod_name, candidate)
+        if spec is None or spec.loader is None:
+            continue
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        try:
+            spec.loader.exec_module(mod)
+            ask_pack_fn = getattr(mod, "ask_pack", None)
+            if callable(ask_pack_fn):
+                return ask_pack_fn, ""
+            sys.modules.pop(mod_name, None)
+            last_exc = AttributeError(f"ask_pack not callable in {candidate}")
+        except Exception as exc:
+            sys.modules.pop(mod_name, None)
+            last_exc = exc
+
+    if last_exc is not None:
+        return None, f"{type(last_exc).__name__}: {last_exc}"
+    return None, "ModuleNotFoundError: jev_adapter.py not found"
+
+
+_jev_ask_pack, _jev_import_error = _resolve_jev_ask_pack()
 
 CURSOR_FILENAME = ".miner_cursor.json"
 MOTIFS_FILENAME = "motifs.json"
@@ -314,6 +364,207 @@ def _normalize_wal_trajectory(raw: dict[str, Any]) -> list[dict[str, Any]]:
     return events
 
 
+_VALID_SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+
+_DOMAIN_CANDIDATE_RULES: tuple[tuple[re.Pattern[str], str, str], ...] = (
+    (
+        re.compile(r"\bgit[\s_]+(?:status|diff|log|show)\b"),
+        "git-workspace-inspect",
+        "Inspect git repository status, diffs, or commit history.",
+    ),
+    (
+        re.compile(r"\bgit[\s_]+(?:checkout|switch|branch|pull|push|merge|rebase|commit|fetch)\b"),
+        "git-branch-sync",
+        "Synchronize or update git branches and commits.",
+    ),
+    (
+        re.compile(r"\b(?:pytest|unittest|test|jest|vitest)\b"),
+        "run-test-suite",
+        "Execute automated tests and verify results.",
+    ),
+    (
+        re.compile(r"\b(?:ruff|flake8|mypy|eslint|lint|format|black)\b"),
+        "code-quality-check",
+        "Run linting, formatting, or static analysis checks.",
+    ),
+    (
+        re.compile(r"\b(?:build|compile|make|cargo|npm|pip|wheel)\b"),
+        "build-and-verify",
+        "Build artifacts and verify compilation or packaging.",
+    ),
+    (
+        re.compile(r"\b(?:read_file|grep|find|list|cat|ls|inspect|search)\b"),
+        "codebase-inspect",
+        "Read, search, and inspect source files or directories.",
+    ),
+    (
+        re.compile(r"\b(?:python\d*|py)\b"),
+        "python-script-workflow",
+        "Run a recurring sequence of Python commands or scripts.",
+    ),
+)
+
+_FALLBACK_CANDIDATES: tuple[tuple[str, str], ...] = (
+    ("shell-ops-workflow", "Execute a recurring sequence of shell operations."),
+    ("multi-step-dev-workflow", "Perform a multi-step software development workflow."),
+    ("automated-cli-routine", "Run an automated command-line routine."),
+)
+
+
+def _build_motif_label_candidates(step_signatures: list[str], det_label: str) -> dict[str, str]:
+    """Build 3..5 deterministic kebab-case label candidates for Jev choice selection."""
+    candidates: dict[str, str] = {}
+    if det_label and det_label != "motif" and _VALID_SLUG_RE.fullmatch(det_label):
+        candidates[det_label] = "Literal command-sequence slug derived directly from the tool steps."
+
+    joined = " ".join(str(sig) for sig in step_signatures).lower()
+    for pattern, slug, description in _DOMAIN_CANDIDATE_RULES:
+        if len(candidates) >= 5:
+            break
+        if pattern.search(joined) and slug not in candidates and _VALID_SLUG_RE.fullmatch(slug):
+            candidates[slug] = description
+
+    for slug, description in _FALLBACK_CANDIDATES:
+        if len(candidates) >= 3:
+            break
+        if slug not in candidates and _VALID_SLUG_RE.fullmatch(slug):
+            candidates[slug] = description
+
+    return candidates
+
+
+def _extract_label_from_answers(answers_node: Any) -> str:
+    """Extract a candidate label string from a Jev ``answers`` payload."""
+    entry: Any = None
+    if isinstance(answers_node, Mapping):
+        if "motif_label" in answers_node:
+            entry = answers_node.get("motif_label")
+        elif any(k in answers_node for k in ("choice", "answer", "label", "text", "probabilities")):
+            entry = answers_node
+        else:
+            entry = next(iter(answers_node.values()), None)
+    elif isinstance(answers_node, list):
+        for item in answers_node:
+            if isinstance(item, Mapping) and item.get("id") == "motif_label":
+                entry = item
+                break
+        if entry is None:
+            for item in answers_node:
+                if isinstance(item, Mapping):
+                    entry = item
+                    break
+
+    if isinstance(entry, str):
+        return entry
+    if not isinstance(entry, Mapping):
+        return ""
+
+    for key in ("choice", "answer", "label", "text"):
+        val = entry.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+
+    probs = entry.get("probabilities")
+    if isinstance(probs, Mapping) and probs:
+        best_key = ""
+        best_val: float | None = None
+        for k, v in probs.items():
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                continue
+            fv = float(v)
+            if not math.isfinite(fv):
+                continue
+            if best_val is None or fv > best_val:
+                best_val = fv
+                best_key = str(k)
+        if best_key:
+            return best_key
+    return ""
+
+
+def _label_motif_detailed(
+    motif_id: str,
+    step_signatures: list[str],
+    *,
+    use_jev: bool = False,
+    no_jev: bool = True,
+) -> tuple[str, str, str, dict[str, Any]]:
+    """Return ``(label, label_source, jev_fallback_reason, jev_meta)``."""
+    det_label = _slugify("-".join(sig.split(":")[0] for sig in step_signatures[:4]))
+    if no_jev or not use_jev:
+        return det_label, "deterministic", "", {}
+    if _jev_ask_pack is None:
+        reason = f"jev_adapter_unavailable: {_jev_import_error or 'ask_pack is None'}"
+        return det_label, "deterministic_fallback", reason, {}
+
+    try:
+        candidates = _build_motif_label_candidates(step_signatures, det_label)
+        state = {
+            "motif_id": motif_id,
+            "step_count": len(step_signatures),
+            "step_signatures": list(step_signatures[:8]),
+            "deterministic_label": det_label,
+        }
+        questions = [
+            {
+                "id": "motif_label",
+                "type": "choice",
+                "instructions": "Select the best concise kebab-case semantic label for this recurring tool motif.",
+                "criteria": candidates,
+            }
+        ]
+        resp = _jev_ask_pack(
+            state,
+            questions,
+            caller_scope="smartscripts.motif_label",
+            timeout_s=10.0,
+        )
+
+        # Duck-type JevDecision responses without importing jev_adapter at runtime.
+        if hasattr(resp, "status") and hasattr(resp, "answer") and not isinstance(resp, (dict, str)):
+            meta: dict[str, Any] = {}
+            for key in ("answered_model", "requested_model", "call_id", "latency_ms", "status"):
+                val = getattr(resp, key, None)
+                if val is not None:
+                    meta[key] = val
+            if hasattr(resp, "receipt_emitted"):
+                meta["receipt_emitted"] = bool(getattr(resp, "receipt_emitted"))
+
+            status = getattr(resp, "status", None)
+            answer = getattr(resp, "answer", None)
+            if status != "ok" or answer is None:
+                detail = getattr(resp, "fallback_reason", None) or getattr(resp, "error_code", None) or "no_answer"
+                return det_label, "deterministic_fallback", f"jev_{status}: {detail}", meta
+
+            answer_node = answer.get("answers", answer) if isinstance(answer, Mapping) else answer
+            candidate = answer_node if isinstance(answer_node, str) else _extract_label_from_answers(answer_node)
+            slug = _slugify(candidate) if candidate.strip() else ""
+            if slug and (slug != "motif" or "motif" in candidates):
+                return slug, "jev", "", meta
+            return det_label, "deterministic_fallback", f"jev_invalid_label: {candidate!r}", meta
+
+        candidate = ""
+        if isinstance(resp, dict):
+            if "answers" in resp:
+                candidate = _extract_label_from_answers(resp["answers"])
+            else:
+                candidate = str(resp.get("label") or resp.get("text") or resp.get("answer") or "")
+            slug = _slugify(candidate) if candidate.strip() else ""
+            if slug and slug != "motif":
+                return slug, "jev", "", {}
+            if resp.get("error"):
+                return det_label, "deterministic_fallback", f"jev_error_response: {resp.get('error')}", {}
+            return det_label, "deterministic_fallback", f"jev_invalid_label: {candidate!r}", {}
+        if isinstance(resp, str):
+            candidate = resp
+        slug = _slugify(candidate) if candidate.strip() else ""
+        if slug and slug != "motif":
+            return slug, "jev", "", {}
+        return det_label, "deterministic_fallback", f"jev_invalid_label: {candidate!r}", {}
+    except Exception as exc:
+        return det_label, "deterministic_fallback", f"{type(exc).__name__}: {exc}", {}
+
+
 def _label_motif_with_reason(
     motif_id: str,
     step_signatures: list[str],
@@ -322,37 +573,13 @@ def _label_motif_with_reason(
     no_jev: bool = True,
 ) -> tuple[str, str, str]:
     """Return ``(label, label_source, jev_fallback_reason)``."""
-    det_label = _slugify("-".join(sig.split(":")[0] for sig in step_signatures[:4]))
-    if no_jev or not use_jev:
-        return det_label, "deterministic", ""
-    if _jev_ask_pack is None:
-        reason = f"jev_adapter_unavailable: {_jev_import_error or 'ask_pack is None'}"
-        return det_label, "deterministic_fallback", reason
-
-    try:
-        prompt = (
-            f"Label this recurring tool motif in 2-5 lowercase kebab-case words.\n"
-            f"Motif ID: {motif_id}\n"
-            f"Steps: {json.dumps(step_signatures)}"
-        )
-        resp = _jev_ask_pack(
-            prompt,
-            caller_scope="smartscripts.motif_label",
-            timeout_s=5.0,
-        )
-        candidate = ""
-        if isinstance(resp, dict):
-            candidate = str(resp.get("label") or resp.get("text") or resp.get("answer") or "")
-        elif isinstance(resp, str):
-            candidate = resp
-        slug = _slugify(candidate)
-        if slug and slug != "motif":
-            return slug, "jev", ""
-        if isinstance(resp, dict) and resp.get("error"):
-            return det_label, "deterministic_fallback", f"jev_error_response: {resp.get('error')}"
-        return det_label, "deterministic_fallback", f"jev_invalid_label: {candidate!r}"
-    except Exception as exc:
-        return det_label, "deterministic_fallback", f"{type(exc).__name__}: {exc}"
+    label, label_source, jev_fallback_reason, _meta = _label_motif_detailed(
+        motif_id,
+        step_signatures,
+        use_jev=use_jev,
+        no_jev=no_jev,
+    )
+    return label, label_source, jev_fallback_reason
 
 
 def _label_motif(
@@ -562,7 +789,7 @@ def mine_traces(
             )
             continue
 
-        label, label_source, jev_fallback_reason = _label_motif_with_reason(
+        label, label_source, jev_fallback_reason, jev_meta = _label_motif_detailed(
             motif_id,
             list(sig_tuple),
             use_jev=use_jev,
@@ -598,8 +825,19 @@ def mine_traces(
             "session_ids": sorted({occ[0]["session_id"] for occ in occurrences}),
             "provenance": motif_provenance,
         }
-        if jev_fallback_reason:
+        if use_jev and not no_jev:
             motif_record["jev_fallback_reason"] = jev_fallback_reason
+        elif jev_fallback_reason:
+            motif_record["jev_fallback_reason"] = jev_fallback_reason
+        if jev_meta:
+            if jev_meta.get("answered_model"):
+                motif_record["jev_model"] = jev_meta["answered_model"]
+            if jev_meta.get("call_id"):
+                motif_record["jev_call_id"] = jev_meta["call_id"]
+            if "receipt_emitted" in jev_meta:
+                motif_record["jev_receipt_emitted"] = bool(jev_meta["receipt_emitted"])
+            if jev_meta.get("latency_ms") is not None:
+                motif_record["jev_latency_ms"] = jev_meta["latency_ms"]
         admitted_motifs.append(motif_record)
 
     motifs_store_path: str | None = None

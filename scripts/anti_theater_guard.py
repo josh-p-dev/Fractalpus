@@ -283,17 +283,27 @@ def _format_text(report: dict[str, Any]) -> str:
     findings = report["findings"]
     parse_errors = report["parse_errors"]
     if not findings and not parse_errors:
-        return f"OK: scanned {report['scanned_files']} files, 0 findings."
-    lines = [
-        (
-            f"FAIL: scanned {report['scanned_files']} files, "
-            f"{len(findings)} finding(s), {len(parse_errors)} parse error(s):"
-        ),
-    ]
-    for item in findings:
-        lines.append(f"  [{item['rule']}] {item['file']}:{item['line']} - {item['message']}")
-    for err in parse_errors:
-        lines.append(f"  [parse_error] {err['file']} - {err['error']}")
+        lines = [f"OK: scanned {report['scanned_files']} files, 0 findings."]
+    else:
+        lines = [
+            (
+                f"FAIL: scanned {report['scanned_files']} files, "
+                f"{len(findings)} finding(s), {len(parse_errors)} parse error(s):"
+            ),
+        ]
+        for item in findings:
+            lines.append(f"  [{item['rule']}] {item['file']}:{item['line']} - {item['message']}")
+        for err in parse_errors:
+            lines.append(f"  [parse_error] {err['file']} - {err['error']}")
+
+    tdd_report = report.get("tdd_slop_guard")
+    if isinstance(tdd_report, dict):
+        status = "PASS" if tdd_report.get("passed", False) else "FAIL"
+        n_findings = len(tdd_report.get("findings", ()))
+        n_errors = len(tdd_report.get("parse_errors", ()))
+        lines.append(
+            f"TDD_SLOP_GUARD: {status} ({n_findings} finding(s), {n_errors} parse error(s))"
+        )
     return "\n".join(lines)
 
 
@@ -313,15 +323,42 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Exit 1 when any finding or parse error is reported.",
     )
+    parser.add_argument(
+        "--include-tests",
+        action="store_true",
+        help="Also run fractalpus.anti_sandbag_auditor.scan_tdd_slop_guard on tests.",
+    )
     args = parser.parse_args(argv)
 
+    tdd_report: dict[str, Any] | None = None
+    if args.include_tests:
+        try:
+            from fractalpus.anti_sandbag_auditor import scan_tdd_slop_guard
+        except ImportError as exc:
+            print(
+                f"ERROR: --include-tests requires fractalpus.anti_sandbag_auditor "
+                f"({exc}).",
+                file=sys.stderr,
+            )
+            return 2
+        tdd_report = scan_tdd_slop_guard(Path(args.repo_root), strict=args.strict)
+
     report = scan_repo(Path(args.repo_root))
+    if tdd_report is not None:
+        report["tdd_slop_guard"] = tdd_report
+
     if args.format == "json":
         print(json.dumps(report, indent=2))
     else:
         print(_format_text(report))
 
-    if args.strict and (report["findings"] or report["parse_errors"]):
+    if tdd_report is not None and tdd_report.get("exit_code") == 2:
+        return 2
+    if args.strict and (
+        report["findings"]
+        or report["parse_errors"]
+        or (tdd_report is not None and not tdd_report.get("passed", False))
+    ):
         return 1
     return 0
 

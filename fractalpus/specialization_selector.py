@@ -5115,7 +5115,7 @@ def _build_member_delta(
         text = (
             f"Implement the assigned {focus_label} slice inside your owned paths. "
             f"Keep changes minimal and deterministic, preserve existing public "
-            f"contracts, add focused unit tests, and report exact verification receipts."
+            f"contracts, verify via real CLI/E2E runs and lean behavioral invariants (zero mock-heavy unit tests, snapshot pins, or count change-detectors), and report exact command receipts."
         )
     if len(text) > 800:
         text = text[:799].rstrip() + "."

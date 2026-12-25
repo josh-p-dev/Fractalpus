@@ -6,9 +6,9 @@ description: >-
   and Verify compounding ROI.
 ---
 
-# `/rsi-loop` — Operational RSI (v3.0.0 Living RSI)
+# `/rsi-loop` — Operational RSI (Living RSI)
 
-Convert wave friction into small upgrades in `pcp/roles/`, `skills/`, `hooks/`, and tests using **Living RSI** (Immutable Rails, Graveyard v2, SmartScripts JIT v3.0, Empirical GEPA/AutoPR). Canonical invariants: `pcp/base.md`, `rules/AGENTS.md`.
+Convert wave friction into small upgrades in `pcp/roles/`, `skills/`, `hooks/`, and tests using **Living RSI** (Immutable Rails, Graveyard v2, SmartScripts JIT, Empirical GEPA/AutoPR). Canonical invariants: `pcp/base.md`, `rules/AGENTS.md`.
 All claims require full **Jeverage hash-chained receipts** (`peer_sniper_enabled: false` default — zero silent external Claude/Codex API calls; `/astra-sniper` strictly opt-in). Quick health checks use the dad-mode CLI: `fractalpus status`, `fractalpus doctor --fix`, and the capabilities command with --verify-live.
 
 ## 1. Ethos
@@ -36,7 +36,7 @@ All claims require full **Jeverage hash-chained receipts** (`peer_sniper_enabled
 | One-off noise | Log & skip | Do not codify |
 
    Rank PRs by cross-shift toil eliminated / maintenance & token cost.
-3. **Patch:** Tie to `fractalpus board` issue (`level:L3` if applicable). State **Reason + Expiry**. Keep hedges (`"maybe"`, `"?"`) open. Add failing-first tests for program guards.
+3. **Patch:** Tie to `fractalpus board` issue (`level:L3` if applicable). State **Reason + Expiry**. Keep hedges (`"maybe"`, `"?"`) open. Verify program guards with real CLI/E2E repros and lean safety/schema invariants (no TDD/mock-tautology/count-pin bloat).
 4. **Verify (next wave via `fractalpus metrics`):**
    - Coordinator steps `< 30` (`/ops-delegate`); merge conflicts `0`.
    - Strict 4-tier (`L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Native /swarm Atomic Workers & Subagents`; `L4+` forbidden): launch via `fractalpus bus launch-one --level <L1|L2|L3> --role <role> --auto-role-layer`; audit with `fractalpus bus status --tree`.

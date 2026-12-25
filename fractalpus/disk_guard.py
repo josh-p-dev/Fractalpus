@@ -67,6 +67,8 @@ _SHIFT_LIST_FIELDS = (
     "shifts",
 )
 _LEGACY_WAVE_RE = re.compile(r"^(?:wave.*|w[0-9].*|canary_.*)$", re.IGNORECASE)
+_SUB_WAVE_RE = re.compile(r"^wave(\d+)([a-z0-9_-]*)$", re.IGNORECASE)
+_ACTIVE_WAVE_PHASE_RE = re.compile(r"^(wave\d+)", re.IGNORECASE)
 
 logger = logging.getLogger(__name__)
 
@@ -373,6 +375,46 @@ def _is_legacy_wave_name(name: str) -> bool:
     return bool(_LEGACY_WAVE_RE.match(name))
 
 
+def _parse_subwave_key(name: str) -> tuple[int, str] | None:
+    match = _SUB_WAVE_RE.match(name)
+    if match is None:
+        return None
+    return (int(match.group(1)), name.lower())
+
+
+def _read_active_subwave_prefix(
+    ops_path: Path,
+    repo_path: Path | None,
+) -> str | None:
+    """Best-effort read of `active_wave.phase` from MISSION.json -> e.g. 'wave7'."""
+    candidates: list[Path] = []
+    if repo_path is not None:
+        candidates.append(repo_path / ".ops" / "MISSION.json")
+    candidates.append(ops_path / "MISSION.json")
+    if ops_path.name.lower() != ".ops":
+        candidates.append(ops_path.parent / ".ops" / "MISSION.json")
+
+    for mission_path in candidates:
+        if _is_link_or_reparse(mission_path) or not mission_path.is_file():
+            continue
+        try:
+            payload = json.loads(mission_path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(payload, Mapping):
+            continue
+        active_wave = payload.get("active_wave")
+        if not isinstance(active_wave, Mapping):
+            continue
+        phase = active_wave.get("phase")
+        if not isinstance(phase, str) or not phase.strip():
+            continue
+        match = _ACTIVE_WAVE_PHASE_RE.match(phase.strip())
+        if match is not None:
+            return match.group(1).lower()
+    return None
+
+
 def _is_entry_active(
     node: Mapping[str, Any],
     *,
@@ -635,8 +677,10 @@ def _discover_candidates(
     include_backups: bool,
     include_runs: bool,
     worktree_root: Path | None,
-) -> list[tuple[Path, str, Path | None]]:
+    protected_lower: frozenset[str] | set[str] = frozenset(),
+) -> tuple[list[tuple[Path, str, Path | None]], dict[str, str]]:
     found: list[tuple[Path, str, Path | None]] = []
+    latest_subwaves: dict[str, str] = {}
 
     waves_dir = ops_path / "waves"
     if waves_dir.exists() and not _is_link_or_reparse(waves_dir) and waves_dir.is_dir():
@@ -647,10 +691,40 @@ def _discover_candidates(
                     found.append((entry_path, "wave_dir", None))
                     continue
                 try:
-                    if entry.is_dir(follow_symlinks=False):
-                        found.append((entry_path, "wave_dir", None))
+                    is_dir = entry.is_dir(follow_symlinks=False)
                 except OSError:
                     continue
+                if not is_dir:
+                    continue
+
+                if entry.name.lower() in protected_lower:
+                    subwave_entries: list[tuple[tuple[int, str], Path]] = []
+                    try:
+                        for sub in sorted(os.scandir(entry_path), key=lambda e: e.name):
+                            sub_path = Path(sub.path)
+                            sub_key = _parse_subwave_key(sub.name)
+                            if sub_key is None:
+                                continue
+                            if _is_link_or_reparse(sub_path):
+                                found.append((sub_path, "sub_wave_dir", None))
+                                continue
+                            try:
+                                if sub.is_dir(follow_symlinks=False):
+                                    subwave_entries.append((sub_key, sub_path))
+                            except OSError:
+                                continue
+                    except OSError:
+                        subwave_entries = []
+
+                    if subwave_entries:
+                        latest_key, latest_path = max(subwave_entries, key=lambda item: item[0])
+                        latest_norm = _normalize_path_key(latest_path)
+                        latest_subwaves[latest_norm] = f"wave{latest_key[0]}"
+                        for _, sub_path in subwave_entries:
+                            found.append((sub_path, "sub_wave_dir", None))
+                        continue
+
+                found.append((entry_path, "wave_dir", None))
         except OSError:
             pass
 
@@ -733,7 +807,7 @@ def _discover_candidates(
                                 found.append((crate_target, "cargo_target", wt_path))
 
     found.sort(key=lambda item: (item[1], str(item[0])))
-    return found
+    return found, latest_subwaves
 
 
 def _is_live_operational(cand_path: Path, ops_path: Path) -> bool:
@@ -790,11 +864,14 @@ def audit_and_reap_ops(
         if cleaned:
             protected_lower.add(cleaned)
 
-    raw_candidates = _discover_candidates(
+    active_subwave_prefix = _read_active_subwave_prefix(ops_path, repo_path)
+
+    raw_candidates, latest_subwaves = _discover_candidates(
         ops_path,
         include_backups=include_backups,
         include_runs=include_runs,
         worktree_root=wt_root_path,
+        protected_lower=protected_lower,
     )
 
     candidates: list[dict[str, Any]] = []
@@ -821,21 +898,63 @@ def audit_and_reap_ops(
             )
             continue
 
-        # 2. Protected wave/user names.
-        path_parts_lower = {part.lower() for part in cand_path.parts}
-        matched_protected = sorted(protected_lower & path_parts_lower)
-        if matched_protected:
-            size_bytes, _ = _inspect_tree(cand_path)
-            protected.append(
-                {
-                    "path": str(cand_path),
-                    "kind": kind,
-                    "reason_code": "protected_name",
-                    "reason": f"Matches protected name: {', '.join(matched_protected)}.",
-                    "size_bytes": size_bytes,
-                }
-            )
-            continue
+        # 2. Protected wave/user names (sub-wave scoped for protected containers).
+        cand_norm = _normalize_path_key(cand_path)
+        if kind == "sub_wave_dir":
+            cand_name_lower = cand_path.name.lower()
+            if cand_name_lower in protected_lower:
+                size_bytes, _ = _inspect_tree(cand_path)
+                protected.append(
+                    {
+                        "path": str(cand_path),
+                        "kind": kind,
+                        "reason_code": "protected_name",
+                        "reason": f"Matches protected name: {cand_name_lower}.",
+                        "size_bytes": size_bytes,
+                    }
+                )
+                continue
+            sub_key = _parse_subwave_key(cand_path.name)
+            sub_prefix = f"wave{sub_key[0]}" if sub_key is not None else ""
+            if active_subwave_prefix and sub_prefix == active_subwave_prefix:
+                size_bytes, _ = _inspect_tree(cand_path)
+                protected.append(
+                    {
+                        "path": str(cand_path),
+                        "kind": kind,
+                        "reason_code": "active_subwave",
+                        "reason": f"Matches active_wave.phase ({active_subwave_prefix}).",
+                        "size_bytes": size_bytes,
+                    }
+                )
+                continue
+            if cand_norm in latest_subwaves:
+                size_bytes, _ = _inspect_tree(cand_path)
+                protected.append(
+                    {
+                        "path": str(cand_path),
+                        "kind": kind,
+                        "reason_code": "latest_subwave",
+                        "reason": f"Preserving latest numbered sub-wave ({latest_subwaves[cand_norm]}).",
+                        "size_bytes": size_bytes,
+                    }
+                )
+                continue
+        else:
+            path_parts_lower = {part.lower() for part in cand_path.parts}
+            matched_protected = sorted(protected_lower & path_parts_lower)
+            if matched_protected:
+                size_bytes, _ = _inspect_tree(cand_path)
+                protected.append(
+                    {
+                        "path": str(cand_path),
+                        "kind": kind,
+                        "reason_code": "protected_name",
+                        "reason": f"Matches protected name: {', '.join(matched_protected)}.",
+                        "size_bytes": size_bytes,
+                    }
+                )
+                continue
 
         # 3. Live operational dirs/files.
         if _is_live_operational(cand_path, ops_path):
@@ -852,7 +971,6 @@ def audit_and_reap_ops(
             continue
 
         # 4. Active (non-terminal) shift-card references (bidirectional containment).
-        cand_norm = _normalize_path_key(cand_path)
         parent_wt_norm = _normalize_path_key(parent_wt) if parent_wt is not None else ""
         ref_match = next(
             (

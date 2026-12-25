@@ -6,14 +6,14 @@ import asyncio
 import base64
 from datetime import datetime, timedelta, timezone
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
+import struct
 import tempfile
 import time
+import zlib
 
-from PIL import Image, ImageDraw
 import pytest
 
 from fractalpus.cul import ab_diff_runner, visual_pr_gate, visual_qa_runner
@@ -43,6 +43,54 @@ from fractalpus.cul.visual_qa_runner import (
 )
 
 
+_MINIMAL_JPEG_BYTES = (
+    b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+    b"\xff\xdb\x00C\x00\x08\x06\x06\x07\x06\x05\x08\x07\x07\x07\x09\x09\x08\x0a\x0c"
+    b"\x14\x0d\x0c\x0b\x0b\x0c\x19\x12\x13\x0f\x14\x1d\x1a\x1f\x1e\x1d\x1a\x1c"
+    b"\x1c\x20\x24\x2e\x27\x20\x22\x2c\x23\x1c\x1c\x28\x37\x29\x2c\x30\x31\x34"
+    b"\x34\x34\x1f\x27\x39\x3d\x38\x32\x3c\x2e\x33\x34\x32"
+    b"\xff\xc0\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11\x00"
+    b"\xff\xc4\x00\x14\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x09"
+    b"\xff\xc4\x00\x14\x10\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    b"\xff\xda\x00\x08\x01\x01\x00\x00?\x00\xd2\xcf\x20\xff\xd9"
+)
+
+
+def _make_png_bytes(
+    *,
+    size: tuple[int, int] = (64, 64),
+    color: tuple[int, int, int] = (32, 64, 128),
+    draw_red_box: bool = False,
+) -> bytes:
+    """Build a valid RGB PNG using only stdlib struct + zlib."""
+    w, h = size
+    rows: list[bytes] = []
+    bg = bytes(color)
+    fg = bytes((255, 0, 0))
+    for y in range(h):
+        row = bytearray([0])  # filter type 0 (None)
+        in_y = draw_red_box and (8 <= y < h - 8)
+        for x in range(w):
+            if in_y and (8 <= x < w - 8):
+                row.extend(fg)
+            else:
+                row.extend(bg)
+        rows.append(bytes(row))
+    raw = b"".join(rows)
+
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", zlib.compress(raw, level=6))
+        + _chunk(b"IEND", b"")
+    )
+
+
 def _make_jpeg_bytes(
     *,
     size: tuple[int, int] = (64, 64),
@@ -50,9 +98,13 @@ def _make_jpeg_bytes(
     draw_red_box: bool = False,
     quality: int = 80,
 ) -> bytes:
-    img = Image.new("RGB", size, color)
+    import io
+
+    pil_image = pytest.importorskip("PIL.Image")
+    pil_draw = pytest.importorskip("PIL.ImageDraw")
+    img = pil_image.new("RGB", size, color)
     if draw_red_box:
-        draw = ImageDraw.Draw(img)
+        draw = pil_draw.Draw(img)
         draw.rectangle([8, 8, size[0] - 8, size[1] - 8], fill=(255, 0, 0))
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=quality)
@@ -211,7 +263,7 @@ def test_run_visual_qa_default_jpeg_and_sidecar_metadata(
 ) -> None:
     private_root = tmp_path / "private_qa"
     monkeypatch.setenv("FRACTALPUS_VISUAL_QA_CAPTURE_ROOT", str(private_root))
-    sample_jpg = _make_jpeg_bytes()
+    sample_jpg = _MINIMAL_JPEG_BYTES
 
     captured_kwargs: dict[str, object] = {}
 
@@ -265,7 +317,7 @@ def test_run_visual_qa_explicit_jpg_not_overwritten_with_json(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    sample_jpg = _make_jpeg_bytes()
+    sample_jpg = _MINIMAL_JPEG_BYTES
     out_file = tmp_path / "shot.jpg"
 
     def fake_capture(url: str, screenshot_file: Path, **kwargs: object) -> dict[str, object]:
@@ -291,6 +343,7 @@ def test_run_visual_qa_explicit_jpg_not_overwritten_with_json(
 
 
 def test_visual_pr_gate_jpeg_pair_parity() -> None:
+    pytest.importorskip("PIL")
     base_jpg = _make_jpeg_bytes()
     mutated_jpg = _make_jpeg_bytes(draw_red_box=True)
 
@@ -308,9 +361,9 @@ def test_visual_pr_gate_jpeg_pair_parity() -> None:
 
 
 def test_ab_diff_runner_default_jpeg_q80_and_sidecars(tmp_path: Path) -> None:
-    base_jpg = _make_jpeg_bytes()
-    mutated_jpg = _make_jpeg_bytes(draw_red_box=True)
-    b64_base = base64.b64encode(base_jpg).decode("ascii")
+    base_png = _make_png_bytes()
+    mutated_png = _make_png_bytes(draw_red_box=True)
+    b64_base = base64.b64encode(_MINIMAL_JPEG_BYTES).decode("ascii")
 
     sent_cdp: list[tuple[str, dict[str, object] | None]] = []
 
@@ -360,14 +413,14 @@ def test_ab_diff_runner_default_jpeg_q80_and_sidecars(tmp_path: Path) -> None:
             TabSnapshot(
                 url=baseline_url,
                 role="baseline",
-                screenshot_bytes=len(base_jpg),
-                screenshot_png_bytes=base_jpg,
+                screenshot_bytes=len(_MINIMAL_JPEG_BYTES),
+                screenshot_png_bytes=_MINIMAL_JPEG_BYTES,
             ),
             TabSnapshot(
                 url=candidate_url,
                 role="candidate",
-                screenshot_bytes=len(mutated_jpg),
-                screenshot_png_bytes=mutated_jpg,
+                screenshot_bytes=len(_MINIMAL_JPEG_BYTES),
+                screenshot_png_bytes=_MINIMAL_JPEG_BYTES,
             ),
         )
 
@@ -389,28 +442,28 @@ def test_ab_diff_runner_default_jpeg_q80_and_sidecars(tmp_path: Path) -> None:
         TabSnapshot(
             url="http://127.0.0.1:1",
             role="baseline",
-            screenshot_bytes=len(base_jpg),
-            screenshot_png_bytes=base_jpg,
+            screenshot_bytes=len(base_png),
+            screenshot_png_bytes=base_png,
         ),
         TabSnapshot(
             url="http://127.0.0.1:2",
             role="candidate",
-            screenshot_bytes=len(base_jpg),
-            screenshot_png_bytes=base_jpg,
+            screenshot_bytes=len(base_png),
+            screenshot_png_bytes=base_png,
         ),
     )
     diff_snap = compare_tab_snapshots(
         TabSnapshot(
             url="http://127.0.0.1:1",
             role="baseline",
-            screenshot_bytes=len(base_jpg),
-            screenshot_png_bytes=base_jpg,
+            screenshot_bytes=len(base_png),
+            screenshot_png_bytes=base_png,
         ),
         TabSnapshot(
             url="http://127.0.0.1:2",
             role="candidate",
-            screenshot_bytes=len(mutated_jpg),
-            screenshot_png_bytes=mutated_jpg,
+            screenshot_bytes=len(mutated_png),
+            screenshot_png_bytes=mutated_png,
         ),
     )
     assert same_snap.checks["screenshot"]["diff_metrics"]["exact_match"] is True

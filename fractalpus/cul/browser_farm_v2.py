@@ -1,0 +1,1054 @@
+"""Hyper-parallel real Chrome/Edge 32+ tab research & E2E farm (v2).
+
+Composes ``fractalpus.cul.real_browser_bridge``, ``fractalpus.cul.cdp_channel``,
+``fractalpus.cul.pool_scheduler.probe_live_host_headroom``, and
+``fractalpus.cul.tier_policy`` to execute unbounded concurrent browser jobs
+governed strictly by live host RAM/CPU headroom and per-origin HTTP 429 /
+``Retry-After`` AIMD backpressure.
+
+Hard invariants:
+- ZERO invented tab caps (no ``MAX_TABS``, ``HARD_CAP_*``, ``MAX_WORKERS``).
+- Per-tab Tier-B human handoff isolation (CAPTCHA / MFA / login / payment
+  pauses ONLY the affected tab while sibling tabs run unblocked; NEVER bypass
+  or solve bot checks).
+- Automatic CDP crash-reconnect recreates ONLY swarm-owned tabs and NEVER
+  touches or closes user-owned tabs in ``attach_user`` mode.
+- Extracted web content is always fenced with ``fence_untrusted_web_content``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass, field
+from datetime import timezone
+from email.utils import parsedate_to_datetime
+import html
+import logging
+import os
+import random
+import re
+import time
+import urllib.error
+import urllib.request
+from urllib.parse import urlparse
+import uuid
+from typing import Any, Protocol
+
+from fractalpus.cul.errors import BridgeError
+from fractalpus.cul.pool_scheduler import probe_live_host_headroom
+from fractalpus.cul.real_browser_bridge import (
+    DEFAULT_SWARM_TAB_GROUP_COLOR,
+    DEFAULT_SWARM_TAB_GROUP_NAME,
+    SwarmTabHandle,
+    acquire_real_browser,
+)
+from fractalpus.cul.tier_policy import (
+    PolicyDecision,
+    TierPolicy,
+    fence_untrusted_web_content,
+)
+
+logger = logging.getLogger(__name__)
+
+TAB_STATUS_PENDING = "PENDING"
+TAB_STATUS_RUNNING = "RUNNING"
+TAB_STATUS_COMPLETED = "COMPLETED"
+TAB_STATUS_FAILED = "FAILED"
+TAB_STATUS_PAUSED_FOR_HUMAN_HANDOFF = "PAUSED_FOR_HUMAN_HANDOFF"
+
+_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+_CHALLENGE_BODY_MARKERS: tuple[tuple[str, str], ...] = (
+    ("recaptcha", "CAPTCHA_WALL"),
+    ("hcaptcha", "CAPTCHA_WALL"),
+    ("cf-turnstile", "CAPTCHA_WALL"),
+    ("verify you are human", "CAPTCHA_WALL"),
+    ("captcha", "CAPTCHA_WALL"),
+    ("two-factor authentication", "MFA_WALL"),
+    ("enter your verification code", "MFA_WALL"),
+    ("one-time passcode", "MFA_WALL"),
+    ("sign in to continue", "LOGIN_WALL"),
+)
+
+_RECONNECTABLE_ERROR_MARKERS: tuple[str, ...] = (
+    "websocket",
+    "connection closed",
+    "connection reset",
+    "target closed",
+    "target detached",
+    "renderer crashed",
+    "session closed",
+    "cdp disconnected",
+    "broken pipe",
+    "eof",
+)
+
+
+def _origin_of(url: str) -> str:
+    parsed = urlparse((url or "").strip())
+    if parsed.scheme and parsed.netloc:
+        return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+    return (url or "unknown").strip().lower() or "unknown"
+
+
+def parse_retry_after(
+    value: str | int | float | None,
+    *,
+    now: float | None = None,
+) -> float | None:
+    """Parse an HTTP ``Retry-After`` header (delta-seconds or HTTP-date).
+
+    Returns a non-negative delay in seconds, or ``None`` if *value* is absent
+    or unparseable.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return max(0.0, float(value))
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        ref = time.time() if now is None else float(now)
+        return max(0.0, dt.timestamp() - ref)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+@dataclass
+class OriginRateState:
+    """Adaptive AIMD + Retry-After rate state for a single origin."""
+
+    origin: str
+    aimd_window: float | None = None
+    in_flight: int = 0
+    consecutive_429: int = 0
+    backoff_count: int = 0
+    cooldown_until: float = 0.0
+    last_retry_after_s: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "origin": self.origin,
+            "aimd_window": self.aimd_window,
+            "in_flight": self.in_flight,
+            "consecutive_429": self.consecutive_429,
+            "backoff_count": self.backoff_count,
+            "cooldown_until": self.cooldown_until,
+            "last_retry_after_s": self.last_retry_after_s,
+        }
+
+
+class DynamicFarmGovernor:
+    """Dynamic RAM / CPU / HTTP-429 backpressure governor with zero static caps.
+
+    Computes admissible concurrent tabs purely from live host free RAM headroom
+    (preserving ``min_free_ram_gb``) and optional live CPU load, plus per-origin
+    HTTP 429 / ``Retry-After`` AIMD backpressure.
+    """
+
+    def __init__(
+        self,
+        *,
+        min_free_ram_gb: float = 10.0,
+        per_tab_ram_mb: float = 180.0,
+        cpu_pressure_threshold: float = 0.85,
+        aimd_additive_step: float = 1.0,
+        aimd_multiplicative_decrease: float = 0.5,
+        default_429_base_backoff_s: float = 0.25,
+        headroom_probe: Callable[[], Mapping[str, Any]] = probe_live_host_headroom,
+        cpu_load_probe: Callable[[], float] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
+    ) -> None:
+        if min_free_ram_gb < 0:
+            raise ValueError("min_free_ram_gb must be non-negative")
+        if per_tab_ram_mb <= 0:
+            raise ValueError("per_tab_ram_mb must be positive")
+        if not (0.0 < aimd_multiplicative_decrease < 1.0):
+            raise ValueError("aimd_multiplicative_decrease must be in (0, 1)")
+
+        self.min_free_ram_gb = float(min_free_ram_gb)
+        self.per_tab_ram_mb = float(per_tab_ram_mb)
+        self.cpu_pressure_threshold = float(cpu_pressure_threshold)
+        self.aimd_additive_step = float(aimd_additive_step)
+        self.aimd_multiplicative_decrease = float(aimd_multiplicative_decrease)
+        self.default_429_base_backoff_s = float(default_429_base_backoff_s)
+
+        self._headroom_probe = headroom_probe
+        self._cpu_load_probe = cpu_load_probe
+        self._clock = clock
+        self._wall_clock = wall_clock
+
+        self._origins: dict[str, OriginRateState] = {}
+        self._min_free_ram_gb_observed: float | None = None
+        self._admissible_samples: list[int] = []
+        self._total_429_backoffs: int = 0
+        self._lock = asyncio.Lock()
+
+    def _origin_state(self, origin: str) -> OriginRateState:
+        key = origin.lower().strip() or "unknown"
+        state = self._origins.get(key)
+        if state is None:
+            state = OriginRateState(origin=key)
+            self._origins[key] = state
+        return state
+
+    def compute_admissible_concurrency(self) -> tuple[int, dict[str, Any]]:
+        """Compute admissible concurrent tabs from live host RAM and CPU."""
+        headroom = dict(self._headroom_probe() or {})
+        ram_avail_bytes = headroom.get("ram_available_bytes")
+        cpu_count = headroom.get("cpu_count") or os.cpu_count() or 4
+
+        free_ram_gb: float | None = None
+        if isinstance(ram_avail_bytes, (int, float)) and ram_avail_bytes >= 0:
+            free_ram_gb = float(ram_avail_bytes) / (1024.0**3)
+            if (
+                self._min_free_ram_gb_observed is None
+                or free_ram_gb < self._min_free_ram_gb_observed
+            ):
+                self._min_free_ram_gb_observed = free_ram_gb
+
+            reserve_bytes = int(self.min_free_ram_gb * (1024.0**3))
+            usable_bytes = max(0.0, float(ram_avail_bytes) - reserve_bytes)
+            per_tab_bytes = self.per_tab_ram_mb * (1024.0**2)
+            ram_admissible = max(1, int(usable_bytes // per_tab_bytes))
+        else:
+            # If OS RAM probe is unavailable, derive dynamically from CPU count
+            # without imposing any static cap.
+            ram_admissible = max(1, int(cpu_count) * 4)
+
+        cpu_load: float | None = None
+        admissible = ram_admissible
+        if self._cpu_load_probe is not None:
+            try:
+                raw_load = float(self._cpu_load_probe())
+                cpu_load = max(0.0, min(1.0, raw_load))
+                if cpu_load > self.cpu_pressure_threshold:
+                    span = max(0.05, 1.0 - self.cpu_pressure_threshold)
+                    excess = (cpu_load - self.cpu_pressure_threshold) / span
+                    scale = max(0.25, 1.0 - 0.75 * excess)
+                    admissible = max(1, int(admissible * scale))
+            except Exception as exc:
+                logger.debug("CPU load probe failed: %s", exc)
+
+        self._admissible_samples.append(admissible)
+        return admissible, {
+            "free_ram_gb": free_ram_gb,
+            "cpu_load": cpu_load,
+            "cpu_count": cpu_count,
+            "admissible_concurrency": admissible,
+        }
+
+    async def record_429(
+        self,
+        origin: str,
+        *,
+        retry_after: str | int | float | None = None,
+        current_in_flight: int | None = None,
+    ) -> float:
+        """Record an HTTP 429 response, apply AIMD multiplicative decrease, and return delay."""
+        async with self._lock:
+            state = self._origin_state(origin)
+            state.consecutive_429 += 1
+            state.backoff_count += 1
+            self._total_429_backoffs += 1
+
+            base_window = (
+                state.aimd_window
+                if state.aimd_window is not None
+                else float(max(2, current_in_flight or state.in_flight or 2))
+            )
+            state.aimd_window = max(1.0, base_window * self.aimd_multiplicative_decrease)
+
+            parsed_delay = parse_retry_after(retry_after, now=self._wall_clock())
+            if parsed_delay is not None:
+                delay = parsed_delay
+            else:
+                delay = self.default_429_base_backoff_s * (2 ** min(state.consecutive_429 - 1, 6))
+
+            now_mono = self._clock()
+            state.last_retry_after_s = delay
+            state.cooldown_until = max(state.cooldown_until, now_mono + delay)
+            return delay
+
+    async def record_success(self, origin: str) -> None:
+        """Record a successful response and apply AIMD additive increase."""
+        async with self._lock:
+            state = self._origin_state(origin)
+            state.consecutive_429 = 0
+            if state.aimd_window is not None:
+                state.aimd_window += self.aimd_additive_step / max(1.0, state.aimd_window)
+
+    async def acquire_origin_slot(self, origin: str) -> None:
+        """Wait for any active 429 cooldown and AIMD window capacity for *origin*."""
+        while True:
+            sleep_s = 0.0
+            async with self._lock:
+                state = self._origin_state(origin)
+                now_mono = self._clock()
+                if state.cooldown_until > now_mono:
+                    sleep_s = state.cooldown_until - now_mono
+                elif state.aimd_window is not None and state.in_flight >= int(state.aimd_window):
+                    sleep_s = 0.02
+                else:
+                    state.in_flight += 1
+                    return
+            await asyncio.sleep(sleep_s)
+
+    async def release_origin_slot(self, origin: str) -> None:
+        """Release an acquired origin slot."""
+        async with self._lock:
+            state = self._origin_state(origin)
+            state.in_flight = max(0, state.in_flight - 1)
+
+    @property
+    def total_429_backoffs(self) -> int:
+        return self._total_429_backoffs
+
+    @property
+    def min_free_ram_gb_observed(self) -> float | None:
+        return self._min_free_ram_gb_observed
+
+    @property
+    def admissible_samples(self) -> list[int]:
+        return list(self._admissible_samples)
+
+    def snapshot_telemetry(self) -> dict[str, Any]:
+        admissible, probe_info = self.compute_admissible_concurrency()
+        return {
+            **probe_info,
+            "admissible_concurrency": admissible,
+            "min_free_ram_gb_target": self.min_free_ram_gb,
+            "min_free_ram_gb_observed": self._min_free_ram_gb_observed,
+            "per_tab_ram_mb": self.per_tab_ram_mb,
+            "total_429_backoffs": self._total_429_backoffs,
+            "origins": {k: v.to_dict() for k, v in self._origins.items()},
+        }
+
+
+@dataclass
+class TabHandoffEvent:
+    """Structured event emitted when a single tab pauses for Tier-B human handoff."""
+
+    tab_id: str
+    job_id: str
+    url: str
+    reason: str
+    rule_id: str
+    handoff_hint: str
+    paused_at: float
+    resumed_at: float | None = None
+    operator_note: str = ""
+    status: str = TAB_STATUS_PAUSED_FOR_HUMAN_HANDOFF
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+class TabHandoffState:
+    """Per-tab Tier-B human handoff isolation manager.
+
+    Pauses ONLY the specific tab that hits a login, MFA, CAPTCHA, payment, or
+    destructive Tier-B gate while all sibling tabs continue executing unblocked.
+    NEVER attempts to solve or bypass CAPTCHAs or bot checks.
+    """
+
+    def __init__(
+        self,
+        *,
+        policy: TierPolicy | None = None,
+        on_handoff: Callable[[TabHandoffEvent], Any] | None = None,
+    ) -> None:
+        self._policy = policy if policy is not None else TierPolicy()
+        self._on_handoff = on_handoff
+        self._events: dict[str, TabHandoffEvent] = {}
+        self._resume_signals: dict[str, asyncio.Event] = {}
+
+    def evaluate_job(
+        self,
+        action: str,
+        url: str,
+        *,
+        context: Mapping[str, Any] | None = None,
+    ) -> PolicyDecision:
+        """Evaluate a tab action/URL against fail-closed TierPolicy."""
+        return self._policy.evaluate(
+            action,
+            url,
+            surface="browser",
+            context=context or {},
+        )
+
+    def detect_challenge_in_response(
+        self,
+        *,
+        url: str,
+        http_status: int,
+        body: str,
+        headers: Mapping[str, str] | None = None,
+    ) -> tuple[str, str] | None:
+        """Detect CAPTCHA, MFA, or login gates in an HTTP/DOM response."""
+        lower_headers = {k.lower(): v for k, v in (headers or {}).items()}
+        if lower_headers.get("x-tier-b-gate"):
+            return (
+                f"Server signaled Tier-B gate: {lower_headers['x-tier-b-gate']}",
+                "SERVER_TIER_B_GATE",
+            )
+        if http_status in (401, 403):
+            lower_body = (body or "").lower()
+            for marker, rule_id in _CHALLENGE_BODY_MARKERS:
+                if marker in lower_body:
+                    return (
+                        f"Challenge/auth wall detected in HTTP {http_status} response ({marker}).",
+                        rule_id,
+                    )
+        lower_body = (body or "").lower()
+        for marker, rule_id in _CHALLENGE_BODY_MARKERS:
+            if marker in lower_body:
+                return (
+                    f"Challenge/auth wall detected on {url} ({marker}); human handoff required.",
+                    rule_id,
+                )
+        return None
+
+    def pause_tab(
+        self,
+        *,
+        tab_id: str,
+        job_id: str,
+        url: str,
+        reason: str,
+        rule_id: str,
+        handoff_hint: str = "Complete login, MFA, or CAPTCHA directly in the visible browser tab, then resume.",
+    ) -> TabHandoffEvent:
+        """Pause ONLY *job_id*/*tab_id* and emit a structured handoff event."""
+        event = TabHandoffEvent(
+            tab_id=tab_id,
+            job_id=job_id,
+            url=url,
+            reason=reason,
+            rule_id=rule_id,
+            handoff_hint=handoff_hint,
+            paused_at=time.time(),
+            status=TAB_STATUS_PAUSED_FOR_HUMAN_HANDOFF,
+        )
+        self._events[job_id] = event
+        self._resume_signals[job_id] = asyncio.Event()
+        if self._on_handoff is not None:
+            try:
+                self._on_handoff(event)
+            except Exception as exc:
+                logger.warning("on_handoff callback raised for job %s: %s", job_id, exc)
+        return event
+
+    def resume_tab(self, job_id: str, *, operator_note: str = "") -> TabHandoffEvent | None:
+        """Mark a paused tab as resumed by the human operator."""
+        event = self._events.get(job_id)
+        if event is None:
+            return None
+        event.resumed_at = time.time()
+        event.operator_note = operator_note
+        event.status = TAB_STATUS_RUNNING
+        signal = self._resume_signals.get(job_id)
+        if signal is not None:
+            signal.set()
+        return event
+
+    async def wait_for_resume(self, job_id: str, *, timeout: float | None = None) -> bool:
+        """Await explicit human resume for *job_id*."""
+        signal = self._resume_signals.get(job_id)
+        if signal is None:
+            return True
+        try:
+            await asyncio.wait_for(signal.wait(), timeout=timeout)
+            return True
+        except asyncio.TimeoutError:
+            return False
+
+    def get_event(self, job_id: str) -> TabHandoffEvent | None:
+        return self._events.get(job_id)
+
+    def list_events(self) -> list[TabHandoffEvent]:
+        return list(self._events.values())
+
+
+@dataclass(frozen=True)
+class TabJob:
+    """Single research or E2E tab job submitted to ``HyperParallelBrowserFarmV2``."""
+
+    job_id: str
+    url: str
+    action: str = "navigate"
+    idempotent: bool = True
+    context: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class TabFetchOutcome:
+    """Raw outcome returned by a pluggable browser farm backend."""
+
+    target_id: str
+    http_status: int
+    title: str
+    body: str
+    headers: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class TabExecutionResult:
+    """Per-tab execution result included in ``BrowserFarmRunReport``."""
+
+    job_id: str
+    url: str
+    status: str
+    http_status: int | None = None
+    title: str = ""
+    content_excerpt: str = ""
+    latency_ms: float = 0.0
+    reconnect_count: int = 0
+    backoff_429_count: int = 0
+    handoff_event: TabHandoffEvent | None = None
+    error: str | None = None
+    target_id: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        if self.handoff_event is not None:
+            data["handoff_event"] = self.handoff_event.to_dict()
+        return data
+
+
+@dataclass
+class BrowserFarmRunReport:
+    """Aggregate telemetry and per-tab outcomes for a farm batch run."""
+
+    run_id: str
+    total_jobs: int
+    completed_count: int
+    paused_handoff_count: int
+    failed_count: int
+    peak_concurrency: int
+    total_reconnects: int
+    total_429_backoffs: int
+    min_free_ram_gb_observed: float | None
+    admissible_concurrency_samples: list[int]
+    elapsed_ms: float
+    results: list[TabExecutionResult]
+    handoff_events: list[TabHandoffEvent]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "run_id": self.run_id,
+            "total_jobs": self.total_jobs,
+            "completed_count": self.completed_count,
+            "paused_handoff_count": self.paused_handoff_count,
+            "failed_count": self.failed_count,
+            "peak_concurrency": self.peak_concurrency,
+            "total_reconnects": self.total_reconnects,
+            "total_429_backoffs": self.total_429_backoffs,
+            "min_free_ram_gb_observed": self.min_free_ram_gb_observed,
+            "admissible_concurrency_samples": list(self.admissible_concurrency_samples),
+            "elapsed_ms": self.elapsed_ms,
+            "results": [r.to_dict() for r in self.results],
+            "handoff_events": [e.to_dict() for e in self.handoff_events],
+        }
+
+
+class BrowserFarmBackend(Protocol):
+    """Pluggable CDP / loopback transport backend for ``HyperParallelBrowserFarmV2``."""
+
+    @property
+    def protected_user_target_ids(self) -> frozenset[str]:
+        ...
+
+    async def execute_tab(self, job: TabJob) -> TabFetchOutcome:
+        ...
+
+    async def reconnect(self) -> None:
+        ...
+
+    async def close_swarm_tab(self, target_id: str) -> None:
+        ...
+
+
+class CDPReconnectSupervisor:
+    """Automatic CDP crash-reconnect and swarm-only tab recovery supervisor.
+
+    Detects dropped WebSockets, crashed renderers, or detached targets,
+    reconnects the CDP transport with bounded exponential backoff + jitter,
+    and recreates ONLY swarm-owned tabs (never touching or closing user-owned
+    tabs in ``attach_user`` mode).
+    """
+
+    def __init__(
+        self,
+        *,
+        max_reconnect_attempts: int = 3,
+        base_backoff_s: float = 0.05,
+        backoff_ceiling_s: float = 2.0,
+        jitter_ratio: float = 0.25,
+        rng: random.Random | None = None,
+    ) -> None:
+        self.max_reconnect_attempts = max(0, int(max_reconnect_attempts))
+        self.base_backoff_s = max(0.001, float(base_backoff_s))
+        self.backoff_ceiling_s = max(self.base_backoff_s, float(backoff_ceiling_s))
+        self.jitter_ratio = max(0.0, float(jitter_ratio))
+        self._rng = rng if rng is not None else random.Random()
+        self._swarm_owned_targets: set[str] = set()
+        self._reconnect_lock = asyncio.Lock()
+        self.total_reconnects: int = 0
+
+    @staticmethod
+    def is_reconnectable_error(exc: BaseException) -> bool:
+        if isinstance(exc, (BridgeError, ConnectionError, OSError)):
+            return True
+        msg = str(exc).lower()
+        return any(marker in msg for marker in _RECONNECTABLE_ERROR_MARKERS)
+
+    def register_swarm_target(
+        self,
+        target_id: str,
+        *,
+        protected_user_targets: frozenset[str],
+    ) -> None:
+        if target_id in protected_user_targets:
+            raise BridgeError(
+                f"Refusing to claim protected user-owned target {target_id!r} as swarm-owned"
+            )
+        self._swarm_owned_targets.add(target_id)
+
+    async def safe_close_swarm_tab(
+        self,
+        backend: BrowserFarmBackend,
+        target_id: str,
+    ) -> None:
+        """Close *target_id* ONLY if it is swarm-owned and not a protected user tab."""
+        if target_id in backend.protected_user_target_ids:
+            logger.warning("Skipping close on protected user tab %s", target_id)
+            return
+        if target_id not in self._swarm_owned_targets:
+            return
+        await backend.close_swarm_tab(target_id)
+        self._swarm_owned_targets.discard(target_id)
+
+    def _compute_backoff(self, attempt: int) -> float:
+        raw = min(self.backoff_ceiling_s, self.base_backoff_s * (2**attempt))
+        jitter = raw * self.jitter_ratio * self._rng.random()
+        return raw + jitter
+
+    async def execute_with_recovery(
+        self,
+        backend: BrowserFarmBackend,
+        job: TabJob,
+    ) -> tuple[TabFetchOutcome, int]:
+        """Execute *job* with automatic CDP crash-reconnect for idempotent jobs."""
+        reconnects = 0
+        for attempt in range(self.max_reconnect_attempts + 1):
+            try:
+                outcome = await backend.execute_tab(job)
+                self.register_swarm_target(
+                    outcome.target_id,
+                    protected_user_targets=backend.protected_user_target_ids,
+                )
+                return outcome, reconnects
+            except Exception as exc:
+                if (
+                    not job.idempotent
+                    or not self.is_reconnectable_error(exc)
+                    or attempt >= self.max_reconnect_attempts
+                ):
+                    raise
+                delay = self._compute_backoff(attempt)
+                await asyncio.sleep(delay)
+                async with self._reconnect_lock:
+                    await backend.reconnect()
+                    self.total_reconnects += 1
+                reconnects += 1
+        raise BridgeError(f"Exhausted reconnect attempts for job {job.job_id}")
+
+
+class LoopbackHTTPFarmBackend:
+    """Deterministic real-network loopback HTTP backend for E2E farm tests and CLI smoke."""
+
+    def __init__(
+        self,
+        *,
+        timeout_s: float = 10.0,
+        protected_user_target_ids: frozenset[str] = frozenset(),
+        fault_injector: Callable[[TabJob, int], BaseException | None] | None = None,
+    ) -> None:
+        self._timeout_s = float(timeout_s)
+        self._protected_user_target_ids = frozenset(protected_user_target_ids)
+        self._fault_injector = fault_injector
+        self._attempts: dict[str, int] = {}
+        self.reconnect_calls: int = 0
+        self.closed_swarm_targets: list[str] = []
+
+    @property
+    def protected_user_target_ids(self) -> frozenset[str]:
+        return self._protected_user_target_ids
+
+    async def reconnect(self) -> None:
+        self.reconnect_calls += 1
+
+    async def close_swarm_tab(self, target_id: str) -> None:
+        if target_id in self._protected_user_target_ids:
+            raise BridgeError(f"Attempted to close protected user tab {target_id!r}")
+        self.closed_swarm_targets.append(target_id)
+
+    def _sync_fetch(self, url: str) -> tuple[int, str, dict[str, str]]:
+        req = urllib.request.Request(url, headers={"User-Agent": "Fractalpus-BrowserFarmV2/1.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=self._timeout_s) as resp:
+                status = int(resp.status)
+                raw_body = resp.read().decode("utf-8", errors="replace")
+                headers = {k.lower(): v for k, v in resp.headers.items()}
+                return status, raw_body, headers
+        except urllib.error.HTTPError as err:
+            raw_body = ""
+            try:
+                raw_body = err.read().decode("utf-8", errors="replace")
+            except Exception:
+                raw_body = ""
+            headers = {k.lower(): v for k, v in err.headers.items()} if err.headers else {}
+            return int(err.code), raw_body, headers
+
+    async def execute_tab(self, job: TabJob) -> TabFetchOutcome:
+        attempt = self._attempts.get(job.job_id, 0)
+        self._attempts[job.job_id] = attempt + 1
+        if self._fault_injector is not None:
+            injected = self._fault_injector(job, attempt)
+            if injected is not None:
+                raise injected
+
+        status, body, headers = await asyncio.to_thread(self._sync_fetch, job.url)
+        match = _TITLE_RE.search(body)
+        title = html.unescape(match.group(1)).strip() if match else ""
+        target_id = f"swarm-tab-{job.job_id}-{attempt}"
+        return TabFetchOutcome(
+            target_id=target_id,
+            http_status=status,
+            title=title,
+            body=body,
+            headers=headers,
+        )
+
+
+class RealBrowserBridgeBackend:
+    """Real Chrome/Edge CDP backend composing ``acquire_real_browser``."""
+
+    def __init__(
+        self,
+        *,
+        mode: str = "attach_user",
+        cdp_url: str | None = None,
+        profile_dir: str | None = None,
+        tab_group_name: str = DEFAULT_SWARM_TAB_GROUP_NAME,
+        tab_group_color: str = DEFAULT_SWARM_TAB_GROUP_COLOR,
+        timeout_s: float = 15.0,
+    ) -> None:
+        self._mode = mode
+        self._cdp_url = cdp_url
+        self._profile_dir = profile_dir
+        self._tab_group_name = tab_group_name
+        self._tab_group_color = tab_group_color
+        self._timeout_s = float(timeout_s)
+        self._session: Any = None
+        self._handles: dict[str, SwarmTabHandle] = {}
+
+    @property
+    def protected_user_target_ids(self) -> frozenset[str]:
+        if self._session is not None and hasattr(self._session, "initial_user_target_ids"):
+            return frozenset(self._session.initial_user_target_ids)
+        return frozenset()
+
+    def _ensure_session(self) -> Any:
+        if self._session is not None:
+            return self._session
+        self._session = acquire_real_browser(
+            mode=self._mode,
+            cdp_url=self._cdp_url,
+            profile_dir=self._profile_dir,
+            tab_group_name=self._tab_group_name,
+            tab_group_color=self._tab_group_color,
+        )
+        return self._session
+
+    async def reconnect(self) -> None:
+        self._session = None
+        self._ensure_session()
+
+    async def close_swarm_tab(self, target_id: str) -> None:
+        if target_id in self.protected_user_target_ids:
+            raise BridgeError(f"Refusing to close user-owned tab {target_id!r}")
+        if self._session is not None and hasattr(self._session, "close_swarm_tab"):
+            await self._session.close_swarm_tab(target_id)
+        self._handles.pop(target_id, None)
+
+    async def execute_tab(self, job: TabJob) -> TabFetchOutcome:
+        session = self._ensure_session()
+        handle = await session.open_swarm_tab(
+            url=job.url,
+            background=True,
+            timeout=self._timeout_s,
+        )
+        self._handles[handle.target_id] = handle
+        channel = session.channel
+        title = ""
+        body = ""
+        if channel is not None:
+            eval_resp = await channel.send_command(
+                handle.session_id,
+                "Runtime.evaluate",
+                {
+                    "expression": "JSON.stringify({title: document.title || '', text: (document.body && document.body.innerText) ? document.body.innerText.slice(0, 4000) : ''})",
+                    "returnByValue": True,
+                },
+                timeout=self._timeout_s,
+            )
+            raw_val = (
+                (eval_resp or {})
+                .get("result", {})
+                .get("result", {})
+                .get("value", "")
+            )
+            if isinstance(raw_val, str) and raw_val:
+                import json
+
+                try:
+                    parsed = json.loads(raw_val)
+                    title = str(parsed.get("title", ""))
+                    body = str(parsed.get("text", ""))
+                except Exception:
+                    body = raw_val
+        return TabFetchOutcome(
+            target_id=handle.target_id,
+            http_status=200,
+            title=title,
+            body=body,
+            headers={},
+        )
+
+
+class HyperParallelBrowserFarmV2:
+    """Hyper-parallel 32+ tab concurrent research & E2E executor."""
+
+    def __init__(
+        self,
+        backend: BrowserFarmBackend,
+        *,
+        governor: DynamicFarmGovernor | None = None,
+        supervisor: CDPReconnectSupervisor | None = None,
+        handoff_state: TabHandoffState | None = None,
+        max_429_retries_per_job: int = 5,
+        excerpt_chars: int = 512,
+    ) -> None:
+        self.backend = backend
+        self.governor = governor if governor is not None else DynamicFarmGovernor()
+        self.supervisor = supervisor if supervisor is not None else CDPReconnectSupervisor()
+        self.handoff_state = handoff_state if handoff_state is not None else TabHandoffState()
+        self.max_429_retries_per_job = max(0, int(max_429_retries_per_job))
+        self.excerpt_chars = max(64, int(excerpt_chars))
+
+    async def run_batch(self, jobs: Sequence[TabJob]) -> BrowserFarmRunReport:
+        """Execute all *jobs* concurrently under dynamic RAM/CPU/429 backpressure."""
+        run_id = f"farm-v2-{uuid.uuid4().hex[:12]}"
+        started_mono = time.monotonic()
+
+        active_count = 0
+        peak_concurrency = 0
+        slot_cond = asyncio.Condition()
+        results: list[TabExecutionResult | None] = [None] * len(jobs)
+
+        async def _acquire_global_slot() -> None:
+            nonlocal active_count, peak_concurrency
+            async with slot_cond:
+                while True:
+                    admissible, _ = self.governor.compute_admissible_concurrency()
+                    if active_count < admissible:
+                        active_count += 1
+                        if active_count > peak_concurrency:
+                            peak_concurrency = active_count
+                        return
+                    try:
+                        await asyncio.wait_for(slot_cond.wait(), timeout=0.05)
+                    except asyncio.TimeoutError:
+                        continue
+
+        async def _release_global_slot() -> None:
+            nonlocal active_count
+            async with slot_cond:
+                active_count = max(0, active_count - 1)
+                slot_cond.notify_all()
+
+        async def _run_one(idx: int, job: TabJob) -> None:
+            job_start = time.monotonic()
+            origin = _origin_of(job.url)
+            tab_id = f"tab-{job.job_id}"
+
+            # 1. Pre-flight TierPolicy check (fail-closed Tier-B isolation).
+            decision = self.handoff_state.evaluate_job(
+                job.action,
+                job.url,
+                context=job.context,
+            )
+            if not decision.allowed or decision.requires_human_handoff:
+                event = self.handoff_state.pause_tab(
+                    tab_id=tab_id,
+                    job_id=job.job_id,
+                    url=job.url,
+                    reason=decision.reason,
+                    rule_id=decision.rule_id,
+                    handoff_hint=decision.handoff_hint
+                    or "Complete Tier-B confirmation in the visible tab.",
+                )
+                results[idx] = TabExecutionResult(
+                    job_id=job.job_id,
+                    url=job.url,
+                    status=TAB_STATUS_PAUSED_FOR_HUMAN_HANDOFF,
+                    latency_ms=(time.monotonic() - job_start) * 1000.0,
+                    handoff_event=event,
+                    target_id=tab_id,
+                )
+                return
+
+            await _acquire_global_slot()
+            reconnects = 0
+            backoffs_429 = 0
+            target_id: str | None = None
+            try:
+                for retry_429 in range(self.max_429_retries_per_job + 1):
+                    await self.governor.acquire_origin_slot(origin)
+                    try:
+                        outcome, step_reconnects = await self.supervisor.execute_with_recovery(
+                            self.backend,
+                            job,
+                        )
+                        reconnects += step_reconnects
+                        target_id = outcome.target_id
+                    finally:
+                        await self.governor.release_origin_slot(origin)
+
+                    if outcome.http_status == 429:
+                        backoffs_429 += 1
+                        retry_after = outcome.headers.get("retry-after")
+                        await self.governor.record_429(
+                            origin,
+                            retry_after=retry_after,
+                            current_in_flight=active_count,
+                        )
+                        if retry_429 < self.max_429_retries_per_job:
+                            continue
+                        results[idx] = TabExecutionResult(
+                            job_id=job.job_id,
+                            url=job.url,
+                            status=TAB_STATUS_FAILED,
+                            http_status=429,
+                            latency_ms=(time.monotonic() - job_start) * 1000.0,
+                            reconnect_count=reconnects,
+                            backoff_429_count=backoffs_429,
+                            error="Exhausted HTTP 429 retries",
+                            target_id=target_id,
+                        )
+                        return
+
+                    # Detect post-navigation CAPTCHA / MFA / login walls.
+                    challenge = self.handoff_state.detect_challenge_in_response(
+                        url=job.url,
+                        http_status=outcome.http_status,
+                        body=outcome.body,
+                        headers=outcome.headers,
+                    )
+                    if challenge is not None:
+                        reason, rule_id = challenge
+                        event = self.handoff_state.pause_tab(
+                            tab_id=target_id or tab_id,
+                            job_id=job.job_id,
+                            url=job.url,
+                            reason=reason,
+                            rule_id=rule_id,
+                        )
+                        results[idx] = TabExecutionResult(
+                            job_id=job.job_id,
+                            url=job.url,
+                            status=TAB_STATUS_PAUSED_FOR_HUMAN_HANDOFF,
+                            http_status=outcome.http_status,
+                            title=outcome.title,
+                            latency_ms=(time.monotonic() - job_start) * 1000.0,
+                            reconnect_count=reconnects,
+                            backoff_429_count=backoffs_429,
+                            handoff_event=event,
+                            target_id=target_id,
+                        )
+                        return
+
+                    await self.governor.record_success(origin)
+                    excerpt = fence_untrusted_web_content(
+                        outcome.body[: self.excerpt_chars],
+                        source_url=job.url,
+                    )
+                    results[idx] = TabExecutionResult(
+                        job_id=job.job_id,
+                        url=job.url,
+                        status=TAB_STATUS_COMPLETED,
+                        http_status=outcome.http_status,
+                        title=outcome.title,
+                        content_excerpt=excerpt,
+                        latency_ms=(time.monotonic() - job_start) * 1000.0,
+                        reconnect_count=reconnects,
+                        backoff_429_count=backoffs_429,
+                        target_id=target_id,
+                    )
+                    return
+            except Exception as exc:
+                results[idx] = TabExecutionResult(
+                    job_id=job.job_id,
+                    url=job.url,
+                    status=TAB_STATUS_FAILED,
+                    latency_ms=(time.monotonic() - job_start) * 1000.0,
+                    reconnect_count=reconnects,
+                    backoff_429_count=backoffs_429,
+                    error=f"{type(exc).__name__}: {exc}",
+                    target_id=target_id,
+                )
+            finally:
+                if target_id is not None:
+                    try:
+                        await self.supervisor.safe_close_swarm_tab(self.backend, target_id)
+                    except Exception as close_exc:
+                        logger.debug("Ignoring close error for %s: %s", target_id, close_exc)
+                await _release_global_slot()
+
+        await asyncio.gather(*(_run_one(i, job) for i, job in enumerate(jobs)))
+
+        final_results = [r for r in results if r is not None]
+        completed_count = sum(1 for r in final_results if r.status == TAB_STATUS_COMPLETED)
+        paused_count = sum(
+            1 for r in final_results if r.status == TAB_STATUS_PAUSED_FOR_HUMAN_HANDOFF
+        )
+        failed_count = sum(1 for r in final_results if r.status == TAB_STATUS_FAILED)
+        elapsed_ms = (time.monotonic() - started_mono) * 1000.0
+
+        return BrowserFarmRunReport(
+            run_id=run_id,
+            total_jobs=len(jobs),
+            completed_count=completed_count,
+            paused_handoff_count=paused_count,
+            failed_count=failed_count,
+            peak_concurrency=peak_concurrency,
+            total_reconnects=self.supervisor.total_reconnects,
+            total_429_backoffs=self.governor.total_429_backoffs,
+            min_free_ram_gb_observed=self.governor.min_free_ram_gb_observed,
+            admissible_concurrency_samples=self.governor.admissible_samples,
+            elapsed_ms=elapsed_ms,
+            results=final_results,
+            handoff_events=self.handoff_state.list_events(),
+        )

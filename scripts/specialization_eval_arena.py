@@ -1670,6 +1670,10 @@ def evaluate_live_store_health(store_dir: Path) -> dict[str, Any]:
         issues.append(
             f"{len(squads_overlap_errors)} squad glob overlap error(s) detected"
         )
+    if outcomes_total >= 10 and overlays_active == 0:
+        issues.append(
+            f"Store has {outcomes_total} outcomes but 0 active overlays (stale/inactive store)"
+        )
 
     passed = (
         not issues

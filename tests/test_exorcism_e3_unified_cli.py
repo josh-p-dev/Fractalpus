@@ -82,7 +82,9 @@ def _extract_listed_primary_verbs(help_text: str) -> list[str]:
 
 def test_default_help_is_clean_grouped_and_bounded() -> None:
     import fractalpus.cli as fcli
-    import scripts.fractalpus_cli as scli
+    from fractalpus._paths import load_plugin_script
+
+    scli = load_plugin_script("fractalpus_cli")
 
     proc = _run_cli("--help")
     assert proc.returncode == 0, proc.stderr

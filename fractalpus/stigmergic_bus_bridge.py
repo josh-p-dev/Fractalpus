@@ -3,22 +3,29 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from dataclasses import dataclass
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import random
+import re
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Literal, Mapping, Sequence
+import uuid
 
 from fractalpus import storage_io
 from fractalpus.budget.ledger import InsufficientBudgetError
 from fractalpus.pheromones import (
     PheromoneBlackboard,
+    PheromoneEntry,
     PheromoneSignal,
+    sanitize_public_text,
 )
 from fractalpus.smartscripts._primitives import (
     CompiledFSMWorkflow,
@@ -39,12 +46,127 @@ __all__ = [
     "BridgeLaunchResult",
     "CalibratedBenchmarkConfig",
     "CalibratedMegaMReport",
+    "ChoreographyArtifact",
+    "ChoreographyWakeEvent",
     "StigmergicBusBridge",
     "main",
     "run_calibrated_mega_m_benchmark",
 ]
 
 _DEFAULT_FREEDOM_THRESHOLD = 0.35
+_SAFE_RUN_ID_CHARS_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+@dataclass(frozen=True)
+class ChoreographyArtifact:
+    """Verified JSON-serializable artifact shared across choreography lanes."""
+
+    artifact_id: str
+    run_id: str
+    topic: str
+    source_lane: str
+    source_surface: str
+    target_lanes: tuple[str, ...]
+    payload: dict[str, Any]
+    content_sha256: str
+    verified: bool
+    fencing_token: int
+    created_at: float
+    ttl_s: float | None = 300.0
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this artifact to a JSON-compatible dictionary."""
+        return {
+            "artifact_id": self.artifact_id,
+            "run_id": self.run_id,
+            "topic": self.topic,
+            "source_lane": self.source_lane,
+            "source_surface": self.source_surface,
+            "target_lanes": list(self.target_lanes),
+            "payload": dict(self.payload),
+            "content_sha256": self.content_sha256,
+            "verified": bool(self.verified),
+            "fencing_token": int(self.fencing_token),
+            "created_at": float(self.created_at),
+            "ttl_s": float(self.ttl_s) if self.ttl_s is not None else None,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ChoreographyArtifact:
+        """Reconstruct a ChoreographyArtifact from a serialized mapping."""
+        raw_targets = data.get("target_lanes", ())
+        if isinstance(raw_targets, (list, tuple, set, frozenset)):
+            target_lanes = tuple(str(item) for item in raw_targets)
+        else:
+            target_lanes = ()
+        raw_payload = data.get("payload", {})
+        payload = dict(raw_payload) if isinstance(raw_payload, Mapping) else {}
+        ttl_raw = data.get("ttl_s", 300.0)
+        ttl_s = float(ttl_raw) if ttl_raw is not None else None
+        return cls(
+            artifact_id=str(data["artifact_id"]),
+            run_id=str(data["run_id"]),
+            topic=str(data["topic"]),
+            source_lane=str(data["source_lane"]),
+            source_surface=str(data.get("source_surface", "browser_tab_group")),
+            target_lanes=target_lanes,
+            payload=payload,
+            content_sha256=str(data["content_sha256"]),
+            verified=bool(data.get("verified", True)),
+            fencing_token=int(data.get("fencing_token", 0)),
+            created_at=float(data["created_at"]),
+            ttl_s=ttl_s,
+        )
+
+
+@dataclass(frozen=True)
+class ChoreographyWakeEvent:
+    """Zero-polling wake notification delivered to a subscribed choreography lane."""
+
+    event_id: str
+    run_id: str
+    topic: str
+    artifact: ChoreographyArtifact | None
+    pheromone_kind: str
+    target_lane: str
+    reason: str
+    woke_at: float
+    llm_tokens_used: int = 0
+
+
+def _validate_non_empty_public_str(value: str, field_name: str) -> str:
+    """Ensure ``value`` is a non-empty string and passes strict leakage checks."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field_name} must be a non-empty string")
+    return sanitize_public_text(value.strip(), strict=True)
+
+
+def _validate_choreography_payload(value: Any) -> Any:
+    """Recursively validate keys/values via strict public text sanitization."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return sanitize_public_text(value, strict=True)
+    if isinstance(value, Mapping):
+        clean: dict[str, Any] = {}
+        for k, v in value.items():
+            key_str = k if isinstance(k, str) else str(k)
+            safe_key = sanitize_public_text(key_str, strict=True)
+            clean[safe_key] = _validate_choreography_payload(v)
+        return clean
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_validate_choreography_payload(item) for item in value]
+    return sanitize_public_text(str(value), strict=True)
+
+
+def _safe_run_filename(run_id: str) -> str:
+    """Sanitize ``run_id`` into a single path-safe filename stem."""
+    cleaned = _SAFE_RUN_ID_CHARS_RE.sub("_", run_id)
+    cleaned = cleaned.replace("..", "_").strip("._-")
+    if not cleaned:
+        digest = hashlib.sha256(run_id.encode("utf-8")).hexdigest()[:16]
+        return f"run-{digest}"
+    return cleaned
 
 
 @dataclass
@@ -98,6 +220,11 @@ class StigmergicBusBridge:
         self.use_jev = bool(use_jev)
         self.telemetry_path = Path(telemetry_path) if telemetry_path is not None else None
         self.blackboard = PheromoneBlackboard(self.ops_dir / "pheromones", repo_id=self.repo_id)
+        self._choreo_lock = threading.RLock()
+        self._choreo_cond = threading.Condition(self._choreo_lock)
+        self._subscriptions: dict[str, dict[str, Any]] = {}
+        self._lane_queues: dict[str, deque[ChoreographyWakeEvent]] = {}
+        self._choreo_artifacts_dir = self.ops_dir / "choreography_artifacts"
 
     def _load_bandit_fail_open(self, state_path: Path) -> LinUCBBandit:
         try:
@@ -302,6 +429,356 @@ class StigmergicBusBridge:
         )
         return reward
 
+    def _choreo_artifact_path(self, safe_run_id: str) -> Path:
+        base_dir = self._choreo_artifacts_dir.resolve()
+        candidate = (base_dir / f"{_safe_run_filename(safe_run_id)}.jsonl").resolve()
+        if candidate.parent != base_dir:
+            raise ValueError(f"Invalid choreography run_id path: {safe_run_id!r}")
+        return candidate
+
+    def _dispatch_choreography_event(
+        self,
+        *,
+        safe_run_id: str,
+        safe_topic: str,
+        safe_source_lane: str,
+        explicit_targets: tuple[str, ...],
+        artifact: ChoreographyArtifact | None,
+        pheromone_kind: str,
+        reason: str,
+    ) -> None:
+        woke_ts = time.time()
+        callbacks_to_invoke: list[
+            tuple[str, Callable[[ChoreographyWakeEvent], None], ChoreographyWakeEvent]
+        ] = []
+        with self._choreo_cond:
+            matched_lanes: dict[str, None] = {lane: None for lane in explicit_targets}
+            explicit_set = set(explicit_targets)
+            matching_subs: list[tuple[str, dict[str, Any]]] = []
+            for sub_id, sub in self._subscriptions.items():
+                sub_run_id = sub["run_id"]
+                if sub_run_id is not None and sub_run_id != safe_run_id:
+                    continue
+                sub_topics = sub["topics"]
+                if safe_topic not in sub_topics and "*" not in sub_topics:
+                    continue
+                sub_lane = sub["lane_id"]
+                if sub_lane == safe_source_lane and sub_lane not in explicit_set:
+                    continue
+                matched_lanes[sub_lane] = None
+                matching_subs.append((sub_id, sub))
+
+            events_by_lane: dict[str, ChoreographyWakeEvent] = {}
+            for lane in matched_lanes:
+                wake_event = ChoreographyWakeEvent(
+                    event_id=f"wake-{uuid.uuid4().hex[:12]}",
+                    run_id=safe_run_id,
+                    topic=safe_topic,
+                    artifact=artifact,
+                    pheromone_kind=pheromone_kind,
+                    target_lane=lane,
+                    reason=reason,
+                    woke_at=woke_ts,
+                    llm_tokens_used=0,
+                )
+                events_by_lane[lane] = wake_event
+                self._lane_queues.setdefault(lane, deque()).append(wake_event)
+
+            for sub_id, sub in matching_subs:
+                cb = sub["callback"]
+                if cb is not None:
+                    callbacks_to_invoke.append((sub_id, cb, events_by_lane[sub["lane_id"]]))
+
+            self._choreo_cond.notify_all()
+
+        for sub_id, cb, wake_event in callbacks_to_invoke:
+            try:
+                cb(wake_event)
+            except Exception as exc:
+                self._append_telemetry(
+                    {
+                        "ts": time.time(),
+                        "event": "choreography_callback_error",
+                        "repo_id": self.repo_id,
+                        "run_id": safe_run_id,
+                        "topic": safe_topic,
+                        "subscription_id": sub_id,
+                        "target_lane": wake_event.target_lane,
+                        "error_type": type(exc).__name__,
+                        "error": str(exc),
+                    }
+                )
+
+    def subscribe_lane(
+        self,
+        lane_id: str,
+        topics: Sequence[str],
+        *,
+        callback: Callable[[ChoreographyWakeEvent], None] | None = None,
+        run_id: str | None = None,
+    ) -> str:
+        """Subscribe ``lane_id`` to exact topics or wildcard ``'*'``."""
+        safe_lane_id = _validate_non_empty_public_str(lane_id, "lane_id")
+        if not topics:
+            raise ValueError("topics must contain at least one topic")
+        safe_topics = frozenset(
+            _validate_non_empty_public_str(topic, "topic") for topic in topics
+        )
+        safe_run_id = (
+            _validate_non_empty_public_str(run_id, "run_id") if run_id is not None else None
+        )
+        sub_id = f"sub-{uuid.uuid4().hex[:12]}"
+        with self._choreo_cond:
+            self._subscriptions[sub_id] = {
+                "lane_id": safe_lane_id,
+                "topics": safe_topics,
+                "callback": callback,
+                "run_id": safe_run_id,
+            }
+            self._lane_queues.setdefault(safe_lane_id, deque())
+        return sub_id
+
+    def unsubscribe_lane(self, subscription_id: str) -> bool:
+        """Remove a lane subscription; return True if it existed."""
+        with self._choreo_cond:
+            return self._subscriptions.pop(subscription_id, None) is not None
+
+    def publish_choreography_artifact(
+        self,
+        run_id: str,
+        topic: str,
+        payload: Mapping[str, Any],
+        *,
+        source_lane: str,
+        source_surface: str = "browser_tab_group",
+        target_lanes: Sequence[str] = (),
+        verified: bool = True,
+        fencing_token: int = 0,
+        strength: float = 1.0,
+        ttl_s: float | None = 300.0,
+    ) -> ChoreographyArtifact:
+        """Validate, persist, deposit pheromone, and notify subscribed lanes."""
+        safe_run_id = _validate_non_empty_public_str(run_id, "run_id")
+        safe_topic = _validate_non_empty_public_str(topic, "topic")
+        safe_source_lane = _validate_non_empty_public_str(source_lane, "source_lane")
+        safe_source_surface = _validate_non_empty_public_str(source_surface, "source_surface")
+        safe_targets = tuple(
+            dict.fromkeys(
+                _validate_non_empty_public_str(lane, "target_lane") for lane in target_lanes
+            )
+        )
+        if not isinstance(payload, Mapping):
+            raise TypeError(f"payload must be a Mapping, got {type(payload).__name__}")
+        clean_payload = _validate_choreography_payload(payload)
+        canonical_bytes = json.dumps(
+            clean_payload,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        content_sha256 = hashlib.sha256(canonical_bytes).hexdigest()
+        artifact = ChoreographyArtifact(
+            artifact_id=f"art-{uuid.uuid4().hex[:12]}",
+            run_id=safe_run_id,
+            topic=safe_topic,
+            source_lane=safe_source_lane,
+            source_surface=safe_source_surface,
+            target_lanes=safe_targets,
+            payload=clean_payload,
+            content_sha256=content_sha256,
+            verified=bool(verified),
+            fencing_token=int(fencing_token),
+            created_at=time.time(),
+            ttl_s=float(ttl_s) if ttl_s is not None else None,
+        )
+
+        artifact_path = self._choreo_artifact_path(safe_run_id)
+        try:
+            storage_io.locked_append_jsonl(artifact_path, artifact.to_dict())
+        except (InsufficientBudgetError, LeakageError):
+            raise
+        except (OSError, TimeoutError) as exc:
+            sys.stderr.write(f"[stigmergic_bus_bridge] artifact persist failed: {exc}\n")
+
+        try:
+            self.blackboard.deposit(
+                f"choreo:{safe_run_id}:{safe_topic}",
+                float(strength),
+                kind="attract",
+                agent_id=safe_source_lane,
+                reason=f"artifact:{artifact.artifact_id}",
+                ttl_s=ttl_s,
+            )
+        except (InsufficientBudgetError, LeakageError):
+            raise
+        except (OSError, TimeoutError, json.JSONDecodeError) as exc:
+            sys.stderr.write(f"[stigmergic_bus_bridge] attract pheromone failed: {exc}\n")
+
+        self._dispatch_choreography_event(
+            safe_run_id=safe_run_id,
+            safe_topic=safe_topic,
+            safe_source_lane=safe_source_lane,
+            explicit_targets=safe_targets,
+            artifact=artifact,
+            pheromone_kind="attract",
+            reason=f"artifact:{artifact.artifact_id}",
+        )
+
+        self._append_telemetry(
+            {
+                "ts": time.time(),
+                "event": "choreography_artifact_published",
+                "repo_id": self.repo_id,
+                "run_id": safe_run_id,
+                "topic": safe_topic,
+                "artifact_id": artifact.artifact_id,
+                "source_lane": safe_source_lane,
+                "source_surface": safe_source_surface,
+                "target_lanes": list(safe_targets),
+                "content_sha256": content_sha256,
+                "verified": artifact.verified,
+                "fencing_token": artifact.fencing_token,
+            }
+        )
+        return artifact
+
+    def wait_for_lane_wakeup(
+        self,
+        lane_id: str,
+        *,
+        topic: str | None = None,
+        run_id: str | None = None,
+        timeout_s: float = 5.0,
+    ) -> ChoreographyWakeEvent | None:
+        """Block on a condition variable until a matching wake event arrives or times out."""
+        safe_lane_id = _validate_non_empty_public_str(lane_id, "lane_id")
+        safe_topic = (
+            _validate_non_empty_public_str(topic, "topic") if topic is not None else None
+        )
+        safe_run_id = (
+            _validate_non_empty_public_str(run_id, "run_id") if run_id is not None else None
+        )
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        with self._choreo_cond:
+            queue = self._lane_queues.setdefault(safe_lane_id, deque())
+            while True:
+                for idx, event in enumerate(queue):
+                    if safe_topic is not None and event.topic != safe_topic:
+                        continue
+                    if safe_run_id is not None and event.run_id != safe_run_id:
+                        continue
+                    del queue[idx]
+                    return event
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return None
+                self._choreo_cond.wait(timeout=remaining)
+
+    def deposit_choreography_hazard(
+        self,
+        run_id: str,
+        topic: str,
+        *,
+        source_lane: str,
+        reason: str,
+        strength: float = 1.0,
+        target_lanes: Sequence[str] = (),
+        requires_human_handoff: bool = False,
+    ) -> PheromoneEntry:
+        """Deposit a repel pheromone and notify matching lanes without polling."""
+        safe_run_id = _validate_non_empty_public_str(run_id, "run_id")
+        safe_topic = _validate_non_empty_public_str(topic, "topic")
+        safe_source_lane = _validate_non_empty_public_str(source_lane, "source_lane")
+        safe_reason = _validate_non_empty_public_str(reason, "reason")
+        safe_targets = tuple(
+            dict.fromkeys(
+                _validate_non_empty_public_str(lane, "target_lane") for lane in target_lanes
+            )
+        )
+        effective_reason = (
+            f"[HUMAN_HANDOFF] {safe_reason}" if requires_human_handoff else safe_reason
+        )
+        entry = self.blackboard.deposit_repulsion(
+            f"choreo:{safe_run_id}:{safe_topic}",
+            float(strength),
+            reason=effective_reason,
+            agent_id=safe_source_lane,
+        )
+        self._dispatch_choreography_event(
+            safe_run_id=safe_run_id,
+            safe_topic=safe_topic,
+            safe_source_lane=safe_source_lane,
+            explicit_targets=safe_targets,
+            artifact=None,
+            pheromone_kind="repel",
+            reason=effective_reason,
+        )
+        self._append_telemetry(
+            {
+                "ts": time.time(),
+                "event": "choreography_hazard_deposited",
+                "repo_id": self.repo_id,
+                "run_id": safe_run_id,
+                "topic": safe_topic,
+                "source_lane": safe_source_lane,
+                "reason": effective_reason,
+                "strength": float(strength),
+                "target_lanes": list(safe_targets),
+                "requires_human_handoff": bool(requires_human_handoff),
+            }
+        )
+        return entry
+
+    def list_choreography_artifacts(
+        self,
+        run_id: str,
+        *,
+        topic: str | None = None,
+        verified_only: bool = False,
+    ) -> list[ChoreographyArtifact]:
+        """Read persisted choreography artifacts for ``run_id`` with optional filters."""
+        safe_run_id = _validate_non_empty_public_str(run_id, "run_id")
+        safe_topic = (
+            _validate_non_empty_public_str(topic, "topic") if topic is not None else None
+        )
+        artifact_path = self._choreo_artifact_path(safe_run_id)
+        try:
+            records = storage_io.locked_read_jsonl(artifact_path)
+        except (InsufficientBudgetError, LeakageError):
+            raise
+        except (OSError, TimeoutError):
+            return []
+        artifacts: list[ChoreographyArtifact] = []
+        for rec in records:
+            try:
+                art = ChoreographyArtifact.from_dict(rec)
+            except (KeyError, TypeError, ValueError):
+                continue
+            if safe_topic is not None and art.topic != safe_topic:
+                continue
+            if verified_only and not art.verified:
+                continue
+            artifacts.append(art)
+        return artifacts
+
+    def create_swarm_choreographer(
+        self,
+        pool_scheduler: Any,
+        element_store: Any,
+        *,
+        max_workers: int = 16,
+        isolate_lane_failures: bool = True,
+    ) -> Any:
+        """Instantiate a live SwarmChoreographer wired to this bridge."""
+        from fractalpus.cul.swarm_choreographer import SwarmChoreographer
+
+        return SwarmChoreographer(
+            pool_scheduler=pool_scheduler,
+            element_store=element_store,
+            bus_bridge=self,
+            max_workers=max_workers,
+            isolate_lane_failures=isolate_lane_failures,
+        )
+
 
 def _run_self_test() -> int:
     """Run deterministic self-tests for StigmergicBusBridge."""
@@ -393,6 +870,121 @@ def _run_self_test() -> int:
             pass
         finally:
             bridge.blackboard.sense = orig_sense  # type: ignore[method-assign]
+
+        # 6. Choreography artifact bus (subscribe, zero-polling wakeup, list, hazard, unsubscribe, leakage)
+        callback_events: list[ChoreographyWakeEvent] = []
+        sub_ide = bridge.subscribe_lane(
+            "ide_lane",
+            ["research_ready"],
+            callback=lambda ev: callback_events.append(ev),
+            run_id="run-selftest-1",
+        )
+        sub_wild = bridge.subscribe_lane(
+            "audit_lane",
+            ["*"],
+            callback=lambda _ev: (_ for _ in ()).throw(RuntimeError("listener boom")),
+        )
+        received: list[ChoreographyWakeEvent | None] = []
+
+        def _waiter() -> None:
+            received.append(
+                bridge.wait_for_lane_wakeup(
+                    "ide_lane",
+                    topic="research_ready",
+                    run_id="run-selftest-1",
+                    timeout_s=2.0,
+                )
+            )
+
+        wait_thread = threading.Thread(target=_waiter)
+        wait_thread.start()
+        time.sleep(0.02)
+
+        published = bridge.publish_choreography_artifact(
+            "run-selftest-1",
+            "research_ready",
+            {"summary": "verified", "items": [1, 2, 3]},
+            source_lane="browser_lane",
+            source_surface="browser_tab_group",
+            fencing_token=7,
+            ttl_s=120.0,
+        )
+        wait_thread.join(timeout=2.0)
+        assert not wait_thread.is_alive()
+        assert len(received) == 1 and received[0] is not None
+        assert received[0].pheromone_kind == "attract"
+        assert received[0].llm_tokens_used == 0
+        assert received[0].artifact is not None
+        assert received[0].artifact.content_sha256 == published.content_sha256
+        assert len(callback_events) == 1
+
+        # Verify persistence and filters
+        bridge.publish_choreography_artifact(
+            "run-selftest-1",
+            "draft_note",
+            {"note": "unverified"},
+            source_lane="browser_lane",
+            verified=False,
+        )
+        all_arts = bridge.list_choreography_artifacts("run-selftest-1")
+        assert len(all_arts) == 2
+        verified_arts = bridge.list_choreography_artifacts(
+            "run-selftest-1", topic="research_ready", verified_only=True
+        )
+        assert len(verified_arts) == 1
+        assert verified_arts[0].artifact_id == published.artifact_id
+
+        # Non-matching event ordering preserved during filtered wakeup
+        hazard_entry = bridge.deposit_choreography_hazard(
+            "run-selftest-1",
+            "research_ready",
+            source_lane="ide_lane",
+            reason="dialog blocked",
+            strength=1.5,
+            target_lanes=("browser_lane",),
+            requires_human_handoff=True,
+        )
+        assert hazard_entry.kind == "repel"
+        assert "[HUMAN_HANDOFF]" in hazard_entry.reason
+        hz_ev = bridge.wait_for_lane_wakeup(
+            "browser_lane", topic="research_ready", run_id="run-selftest-1", timeout_s=1.0
+        )
+        assert hz_ev is not None and hz_ev.pheromone_kind == "repel" and hz_ev.artifact is None
+        assert bridge.wait_for_lane_wakeup("browser_lane", timeout_s=0.02) is None
+
+        # Unsubscribe
+        assert bridge.unsubscribe_lane(sub_ide) is True
+        assert bridge.unsubscribe_lane(sub_ide) is False
+        assert bridge.unsubscribe_lane(sub_wild) is True
+
+        # Fail-closed leakage checks for secret token and machine-local user path
+        synth_secret = "sk" + "-secret-1234567890abcdef"
+        synth_win_path = "C:" + "\\Users\\" + "sample_user\\secret.txt"
+        try:
+            bridge.publish_choreography_artifact(
+                "run-selftest-leak",
+                "bad",
+                {"token": synth_secret},
+                source_lane="browser_lane",
+            )
+            raise AssertionError("Expected LeakageError for secret in payload")
+        except LeakageError:
+            pass
+        try:
+            bridge.publish_choreography_artifact(
+                "run-selftest-leak",
+                "bad",
+                {"nested": [synth_win_path]},
+                source_lane="browser_lane",
+            )
+            raise AssertionError("Expected LeakageError for local path in payload")
+        except LeakageError:
+            pass
+        try:
+            bridge.subscribe_lane(synth_win_path, ["topic_a"])
+            raise AssertionError("Expected LeakageError for local path in lane_id")
+        except LeakageError:
+            pass
 
     return 0
 

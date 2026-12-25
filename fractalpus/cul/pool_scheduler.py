@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 import random
@@ -17,6 +19,7 @@ from fractalpus.cul.errors import (
     BudgetExhaustedError,
     CulError,
     KillSwitchError,
+    PermissionDeniedError,
     TerminalUIError,
     is_terminal_error,
 )
@@ -25,6 +28,15 @@ T = TypeVar("T")
 
 _VALID_TIERS = (0, 1, 2, 3)
 _MAX_TX_RETRIES = 8
+
+SURFACE_DESKTOP_HDESK = "desktop_hdesk"
+SURFACE_DESKTOP_WATCHABLE_VD = "desktop_watchable_vd"
+SURFACE_BROWSER_TAB_GROUP = "browser_tab_group"
+VALID_SURFACE_KINDS: tuple[str, ...] = (
+    SURFACE_DESKTOP_HDESK,
+    SURFACE_DESKTOP_WATCHABLE_VD,
+    SURFACE_BROWSER_TAB_GROUP,
+)
 
 
 @dataclass(frozen=True)
@@ -35,6 +47,36 @@ class TierLease:
     worker_id: str
     app_origin: str
     tier: int
+    fencing_token: int
+    acquired_at: float
+    expires_at: float
+
+
+@dataclass(frozen=True)
+class SurfaceSlotLease:
+    """Immutable surface-slot lease carrying isolation metadata and fencing token."""
+
+    lease_id: str
+    worker_id: str
+    app_origin: str
+    surface_kind: str
+    surface_id: str
+    fencing_token: int
+    acquired_at: float
+    expires_at: float
+    focus_isolated: bool
+    watchable_vd_id: str | None = None
+    tab_group_id: str | None = None
+    metadata: tuple[tuple[str, Any], ...] = ()
+
+
+@dataclass(frozen=True)
+class ClipboardLease:
+    """Immutable exclusive clipboard lease carrying a monotonic fencing token."""
+
+    lease_id: str
+    worker_id: str
+    surface_id: str
     fencing_token: int
     acquired_at: float
     expires_at: float
@@ -53,6 +95,10 @@ class PoolScheduler:
         circuit_breaker_threshold: int = 5,
         circuit_breaker_cooldown_sec: float = 30.0,
         kill_switch: Callable[[], bool] | None = None,
+        desktop_hdesk_slots: int = 16,
+        desktop_watchable_vd_slots: int = 8,
+        browser_tab_group_slots: int = 32,
+        clipboard_slots: int = 1,
     ) -> None:
         if tier0_2_slots < 100:
             raise ValueError(f"tier0_2_slots must be >= 100, got {tier0_2_slots}")
@@ -72,6 +118,27 @@ class PoolScheduler:
             raise ValueError(
                 "circuit_breaker_cooldown_sec must be >= 0.0, "
                 f"got {circuit_breaker_cooldown_sec}"
+            )
+        if isinstance(desktop_hdesk_slots, bool) or desktop_hdesk_slots < 1:
+            raise ValueError(
+                f"desktop_hdesk_slots must be >= 1, got {desktop_hdesk_slots!r}"
+            )
+        if (
+            isinstance(desktop_watchable_vd_slots, bool)
+            or desktop_watchable_vd_slots < 1
+        ):
+            raise ValueError(
+                "desktop_watchable_vd_slots must be >= 1, "
+                f"got {desktop_watchable_vd_slots!r}"
+            )
+        if isinstance(browser_tab_group_slots, bool) or browser_tab_group_slots < 1:
+            raise ValueError(
+                "browser_tab_group_slots must be >= 1, "
+                f"got {browser_tab_group_slots!r}"
+            )
+        if isinstance(clipboard_slots, bool) or clipboard_slots != 1:
+            raise ValueError(
+                f"clipboard_slots must be strictly 1, got {clipboard_slots!r}"
             )
 
         self._db_path = str(db_path)
@@ -104,6 +171,44 @@ class PoolScheduler:
         self._paid_budget_usd = float(paid_budget_usd)
         self._paid_spent_usd = 0.0
         self._paid_reserved_usd = 0.0
+
+        self._surface_capacity: dict[str, int] = {
+            SURFACE_DESKTOP_HDESK: int(desktop_hdesk_slots),
+            SURFACE_DESKTOP_WATCHABLE_VD: int(desktop_watchable_vd_slots),
+            SURFACE_BROWSER_TAB_GROUP: int(browser_tab_group_slots),
+        }
+        self._clipboard_slots = int(clipboard_slots)
+
+        self._surface_lock = threading.Lock()
+        self._surface_cond = threading.Condition(self._surface_lock)
+        self._surface_in_use: dict[str, int] = {
+            kind: 0 for kind in VALID_SURFACE_KINDS
+        }
+        self._active_surface_leases: dict[str, SurfaceSlotLease] = {}
+        self._active_surface_by_key: dict[str, SurfaceSlotLease] = {}
+        self._reserved_surface_keys: set[str] = set()
+        self._next_surface_ticket = 0
+        self._surface_kind_waiters: dict[str, deque[tuple[int, str]]] = {
+            kind: deque() for kind in VALID_SURFACE_KINDS
+        }
+        self._surface_key_waiters: dict[str, deque[int]] = {}
+        self._surface_leases_issued = 0
+        self._peak_surface_concurrency = 0
+        self._focus_collision_rejections = 0
+        self._surface_contention_timeouts = 0
+        self._fair_queue_grants = 0
+        self._fair_queue_wait_ms_max = 0.0
+        self._fair_queue_wait_ms_total = 0.0
+        self._watchable_vd_status: dict[str, dict[str, Any]] = {}
+
+        self._clipboard_lock = threading.Lock()
+        self._clipboard_cond = threading.Condition(self._clipboard_lock)
+        self._active_clipboard_lease: ClipboardLease | None = None
+        self._clipboard_reserved = False
+        self._clipboard_waiters: deque[int] = deque()
+        self._next_clipboard_ticket = 0
+        self._clipboard_leases_issued = 0
+        self._clipboard_collision_rejections = 0
 
         self._local = threading.local()
         self._conns_lock = threading.Lock()
@@ -232,6 +337,30 @@ class PoolScheduler:
                 ON pool_leases(app_origin, tier, released, expires_at)
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS surface_leases (
+                    lease_id TEXT PRIMARY KEY,
+                    worker_id TEXT NOT NULL,
+                    app_origin TEXT NOT NULL,
+                    surface_kind TEXT NOT NULL,
+                    surface_id TEXT NOT NULL,
+                    fencing_token INTEGER NOT NULL UNIQUE,
+                    acquired_at REAL NOT NULL,
+                    expires_at REAL NOT NULL,
+                    focus_isolated INTEGER NOT NULL DEFAULT 1,
+                    watchable_vd_id TEXT,
+                    tab_group_id TEXT,
+                    released INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_surface_leases_active
+                ON surface_leases(surface_kind, surface_id, released, expires_at)
+                """
+            )
 
         self._run_write_tx(_create)
 
@@ -317,6 +446,602 @@ class PoolScheduler:
             )
 
         self._run_write_tx(_release)
+
+    @staticmethod
+    def _normalize_surface_key(surface_kind: str, surface_id: str) -> tuple[str, str]:
+        """Normalize a surface identifier for exclusivity enforcement."""
+        stripped = surface_id.strip()
+        if surface_kind == SURFACE_DESKTOP_HDESK:
+            norm_id = stripped.lower().removeprefix("hdesk://")
+            return (SURFACE_DESKTOP_HDESK, norm_id)
+        return (surface_kind, stripped)
+
+    def _allocate_fencing_token(self) -> int:
+        def _bump(conn: sqlite3.Connection) -> int:
+            conn.execute(
+                "UPDATE pool_meta SET value = value + 1 "
+                "WHERE key = 'next_fencing_token'"
+            )
+            row = conn.execute(
+                "SELECT value FROM pool_meta WHERE key = 'next_fencing_token'"
+            ).fetchone()
+            return int(row[0])
+
+        return self._run_write_tx(_bump)
+
+    def _mark_surface_leases_released_best_effort(
+        self, pairs: list[tuple[str, int]]
+    ) -> None:
+        if not pairs or self._closed:
+            return
+
+        def _mark(conn: sqlite3.Connection) -> None:
+            conn.executemany(
+                "UPDATE surface_leases SET released = 1 "
+                "WHERE lease_id = ? AND fencing_token = ?",
+                pairs,
+            )
+
+        try:
+            self._run_write_tx(_mark)
+        except (CulError, sqlite3.Error):
+            pass
+
+    def _reclaim_expired_surface_leases_locked(
+        self, now: float
+    ) -> list[tuple[str, int]]:
+        expired: list[SurfaceSlotLease] = [
+            lease
+            for lease in self._active_surface_leases.values()
+            if lease.expires_at <= now
+        ]
+        reclaimed: list[tuple[str, int]] = []
+        for lease in expired:
+            self._active_surface_leases.pop(lease.lease_id, None)
+            _, excl_key = self._normalize_surface_key(
+                lease.surface_kind, lease.surface_id
+            )
+            current = self._active_surface_by_key.get(excl_key)
+            if (
+                current is not None
+                and current.lease_id == lease.lease_id
+                and current.fencing_token == lease.fencing_token
+            ):
+                self._active_surface_by_key.pop(excl_key, None)
+            self._surface_in_use[lease.surface_kind] = max(
+                0, self._surface_in_use[lease.surface_kind] - 1
+            )
+            if (
+                lease.surface_kind == SURFACE_DESKTOP_WATCHABLE_VD
+                and lease.watchable_vd_id
+            ):
+                vd_entry = self._watchable_vd_status.get(lease.watchable_vd_id)
+                if vd_entry is not None and vd_entry.get("lease_id") == lease.lease_id:
+                    vd_entry["status"] = "IDLE"
+                    vd_entry["updated_at"] = now
+            reclaimed.append((lease.lease_id, lease.fencing_token))
+        return reclaimed
+
+    def _is_key_free_locked(self, excl_key: str) -> bool:
+        return (
+            excl_key not in self._active_surface_by_key
+            and excl_key not in self._reserved_surface_keys
+        )
+
+    def _is_surface_waiter_eligible_locked(
+        self, surface_kind: str, excl_key: str, ticket: int
+    ) -> bool:
+        if not self._is_key_free_locked(excl_key):
+            return False
+        if self._surface_in_use[surface_kind] >= self._surface_capacity[surface_kind]:
+            return False
+        key_q = self._surface_key_waiters.get(excl_key)
+        if not key_q or key_q[0] != ticket:
+            return False
+        for other_ticket, other_key in self._surface_kind_waiters[surface_kind]:
+            if other_ticket >= ticket:
+                break
+            other_key_q = self._surface_key_waiters.get(other_key)
+            if (
+                self._is_key_free_locked(other_key)
+                and other_key_q
+                and other_key_q[0] == other_ticket
+            ):
+                return False
+        return True
+
+    def _remove_surface_waiter_locked(
+        self, surface_kind: str, excl_key: str, ticket: int
+    ) -> None:
+        kind_q = self._surface_kind_waiters[surface_kind]
+        try:
+            kind_q.remove((ticket, excl_key))
+        except ValueError:
+            pass
+        key_q = self._surface_key_waiters.get(excl_key)
+        if key_q is not None:
+            try:
+                key_q.remove(ticket)
+            except ValueError:
+                pass
+            if not key_q:
+                self._surface_key_waiters.pop(excl_key, None)
+
+    def acquire_surface_lease(
+        self,
+        worker_id: str,
+        app_origin: str,
+        surface_kind: str,
+        surface_id: str,
+        *,
+        lease_ttl_sec: float = 30.0,
+        wait_timeout_sec: float = 5.0,
+        allow_foreground_steal: bool = False,
+        watchable_vd_id: str | None = None,
+        tab_group_id: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> SurfaceSlotLease:
+        """Acquire an isolated multi-surface slot lease with FIFO fairness and fencing."""
+        if self._closed:
+            raise CulError("PoolScheduler is closed", code="SCHEDULER_CLOSED")
+        self._check_kill_switch()
+        if surface_kind not in VALID_SURFACE_KINDS:
+            raise ValueError(
+                f"surface_kind must be one of {VALID_SURFACE_KINDS}, "
+                f"got {surface_kind!r}"
+            )
+        if not isinstance(worker_id, str) or not worker_id.strip():
+            raise ValueError("worker_id must be a non-empty string")
+        if not isinstance(surface_id, str) or not surface_id.strip():
+            raise ValueError("surface_id must be a non-empty string")
+        if isinstance(lease_ttl_sec, bool) or lease_ttl_sec <= 0.0:
+            raise ValueError(f"lease_ttl_sec must be > 0, got {lease_ttl_sec}")
+        if isinstance(wait_timeout_sec, bool) or wait_timeout_sec < 0.0:
+            raise ValueError(
+                f"wait_timeout_sec must be >= 0, got {wait_timeout_sec}"
+            )
+
+        worker_id_clean = worker_id.strip()
+        surface_id_clean = surface_id.strip()
+
+        if allow_foreground_steal:
+            with self._surface_lock:
+                self._focus_collision_rejections += 1
+            raise PermissionDeniedError(
+                "Foreground focus steal is forbidden on isolated multi-surface slots",
+                code="FOCUS_COLLISION_FORBIDDEN",
+                details={
+                    "worker_id": worker_id_clean,
+                    "app_origin": app_origin,
+                    "surface_kind": surface_kind,
+                    "surface_id": surface_id_clean,
+                },
+            )
+
+        resolved_vd_id = watchable_vd_id
+        if surface_kind == SURFACE_DESKTOP_WATCHABLE_VD and not resolved_vd_id:
+            resolved_vd_id = surface_id_clean
+
+        metadata_tuple: tuple[tuple[str, Any], ...] = (
+            tuple((str(k), v) for k, v in metadata.items())
+            if metadata is not None
+            else ()
+        )
+
+        _, excl_key = self._normalize_surface_key(surface_kind, surface_id_clean)
+        wait_start = time.monotonic()
+        deadline = wait_start + float(wait_timeout_sec)
+
+        with self._surface_cond:
+            self._next_surface_ticket += 1
+            ticket = self._next_surface_ticket
+            self._surface_kind_waiters[surface_kind].append((ticket, excl_key))
+            key_q = self._surface_key_waiters.get(excl_key)
+            if key_q is None:
+                key_q = deque()
+                self._surface_key_waiters[excl_key] = key_q
+            key_q.append(ticket)
+
+            try:
+                while True:
+                    now = time.time()
+                    reclaimed = self._reclaim_expired_surface_leases_locked(now)
+                    if reclaimed:
+                        self._surface_cond.notify_all()
+                    if self._closed:
+                        raise CulError(
+                            "PoolScheduler is closed", code="SCHEDULER_CLOSED"
+                        )
+                    self._check_kill_switch()
+
+                    if self._is_surface_waiter_eligible_locked(
+                        surface_kind, excl_key, ticket
+                    ):
+                        self._remove_surface_waiter_locked(
+                            surface_kind, excl_key, ticket
+                        )
+                        self._surface_in_use[surface_kind] += 1
+                        total_in_use = sum(self._surface_in_use.values())
+                        if total_in_use > self._peak_surface_concurrency:
+                            self._peak_surface_concurrency = total_in_use
+                        self._reserved_surface_keys.add(excl_key)
+                        break
+
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        self._surface_contention_timeouts += 1
+                        raise CulError(
+                            "Surface slot contention timeout",
+                            code="SURFACE_SLOT_CONTENTION",
+                            details={
+                                "worker_id": worker_id_clean,
+                                "app_origin": app_origin,
+                                "surface_kind": surface_kind,
+                                "surface_id": surface_id_clean,
+                                "wait_timeout_sec": float(wait_timeout_sec),
+                            },
+                        )
+
+                    earliest_expiry: float | None = None
+                    holder = self._active_surface_by_key.get(excl_key)
+                    if holder is not None:
+                        earliest_expiry = holder.expires_at
+                    if (
+                        self._surface_in_use[surface_kind]
+                        >= self._surface_capacity[surface_kind]
+                    ):
+                        for lease_obj in self._active_surface_leases.values():
+                            if lease_obj.surface_kind == surface_kind and (
+                                earliest_expiry is None
+                                or lease_obj.expires_at < earliest_expiry
+                            ):
+                                earliest_expiry = lease_obj.expires_at
+
+                    wait_for = remaining
+                    if earliest_expiry is not None:
+                        wait_for = min(
+                            remaining, max(0.001, earliest_expiry - now)
+                        )
+                    self._surface_cond.wait(timeout=wait_for)
+            except BaseException:
+                self._remove_surface_waiter_locked(surface_kind, excl_key, ticket)
+                self._surface_cond.notify_all()
+                raise
+
+        waited_ms = max(0.0, (time.monotonic() - wait_start) * 1000.0)
+        acquired_at = time.time()
+        expires_at = acquired_at + float(lease_ttl_sec)
+        lease_id = uuid.uuid4().hex
+
+        def _insert(conn: sqlite3.Connection) -> int:
+            conn.execute(
+                "UPDATE surface_leases SET released = 1 "
+                "WHERE released = 0 AND expires_at <= ?",
+                (acquired_at,),
+            )
+            conn.execute(
+                "UPDATE pool_meta SET value = value + 1 "
+                "WHERE key = 'next_fencing_token'"
+            )
+            row = conn.execute(
+                "SELECT value FROM pool_meta WHERE key = 'next_fencing_token'"
+            ).fetchone()
+            token = int(row[0])
+            conn.execute(
+                """
+                INSERT INTO surface_leases(
+                    lease_id, worker_id, app_origin, surface_kind, surface_id,
+                    fencing_token, acquired_at, expires_at, focus_isolated,
+                    watchable_vd_id, tab_group_id, released
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)
+                """,
+                (
+                    lease_id,
+                    worker_id_clean,
+                    app_origin,
+                    surface_kind,
+                    surface_id_clean,
+                    token,
+                    acquired_at,
+                    expires_at,
+                    resolved_vd_id,
+                    tab_group_id,
+                ),
+            )
+            return token
+
+        try:
+            fencing_token = self._run_write_tx(_insert)
+        except BaseException:
+            with self._surface_cond:
+                self._surface_in_use[surface_kind] = max(
+                    0, self._surface_in_use[surface_kind] - 1
+                )
+                self._reserved_surface_keys.discard(excl_key)
+                self._surface_cond.notify_all()
+            raise
+
+        with self._stats_lock:
+            if fencing_token > self._last_fencing_token:
+                self._last_fencing_token = fencing_token
+
+        lease = SurfaceSlotLease(
+            lease_id=lease_id,
+            worker_id=worker_id_clean,
+            app_origin=app_origin,
+            surface_kind=surface_kind,
+            surface_id=surface_id_clean,
+            fencing_token=fencing_token,
+            acquired_at=acquired_at,
+            expires_at=expires_at,
+            focus_isolated=True,
+            watchable_vd_id=resolved_vd_id,
+            tab_group_id=tab_group_id,
+            metadata=metadata_tuple,
+        )
+
+        with self._surface_cond:
+            self._reserved_surface_keys.discard(excl_key)
+            self._active_surface_leases[lease_id] = lease
+            self._active_surface_by_key[excl_key] = lease
+            self._surface_leases_issued += 1
+            self._fair_queue_grants += 1
+            self._fair_queue_wait_ms_total += waited_ms
+            if waited_ms > self._fair_queue_wait_ms_max:
+                self._fair_queue_wait_ms_max = waited_ms
+            if surface_kind == SURFACE_DESKTOP_WATCHABLE_VD and resolved_vd_id:
+                self._watchable_vd_status[resolved_vd_id] = {
+                    "vd_id": resolved_vd_id,
+                    "worker_id": worker_id_clean,
+                    "app_origin": app_origin,
+                    "surface_id": surface_id_clean,
+                    "lease_id": lease_id,
+                    "fencing_token": fencing_token,
+                    "status": "ACTIVE",
+                    "focus_stolen": False,
+                    "updated_at": acquired_at,
+                }
+            self._surface_cond.notify_all()
+
+        return lease
+
+    def release_surface_lease(self, lease: SurfaceSlotLease) -> bool:
+        """Release an active surface lease if lease_id and fencing_token match."""
+        now = time.time()
+        with self._surface_cond:
+            reclaimed = self._reclaim_expired_surface_leases_locked(now)
+            active = self._active_surface_leases.get(lease.lease_id)
+            if active is None or active.fencing_token != lease.fencing_token:
+                if reclaimed:
+                    self._surface_cond.notify_all()
+                released = False
+            else:
+                self._active_surface_leases.pop(lease.lease_id, None)
+                _, excl_key = self._normalize_surface_key(
+                    active.surface_kind, active.surface_id
+                )
+                current_holder = self._active_surface_by_key.get(excl_key)
+                if (
+                    current_holder is not None
+                    and current_holder.lease_id == active.lease_id
+                    and current_holder.fencing_token == active.fencing_token
+                ):
+                    self._active_surface_by_key.pop(excl_key, None)
+                self._surface_in_use[active.surface_kind] = max(
+                    0, self._surface_in_use[active.surface_kind] - 1
+                )
+                if (
+                    active.surface_kind == SURFACE_DESKTOP_WATCHABLE_VD
+                    and active.watchable_vd_id
+                ):
+                    vd_entry = self._watchable_vd_status.get(active.watchable_vd_id)
+                    if (
+                        vd_entry is not None
+                        and vd_entry.get("lease_id") == active.lease_id
+                    ):
+                        vd_entry["status"] = "IDLE"
+                        vd_entry["updated_at"] = now
+                self._surface_cond.notify_all()
+                released = True
+
+        if reclaimed:
+            self._mark_surface_leases_released_best_effort(reclaimed)
+        if released and not self._closed:
+            self._mark_surface_leases_released_best_effort(
+                [(lease.lease_id, lease.fencing_token)]
+            )
+        return released
+
+    def validate_surface_lease(self, lease: SurfaceSlotLease) -> bool:
+        """Return True if *lease* is active and matches its fencing token and surface."""
+        now = time.time()
+        with self._surface_cond:
+            reclaimed = self._reclaim_expired_surface_leases_locked(now)
+            if reclaimed:
+                self._surface_cond.notify_all()
+            active = self._active_surface_leases.get(lease.lease_id)
+            is_valid = bool(
+                active is not None
+                and active.fencing_token == lease.fencing_token
+                and active.surface_id == lease.surface_id
+                and active.expires_at > now
+            )
+        if reclaimed:
+            self._mark_surface_leases_released_best_effort(reclaimed)
+        return is_valid
+
+    def _reclaim_expired_clipboard_lease_locked(self, now: float) -> bool:
+        active = self._active_clipboard_lease
+        if active is not None and active.expires_at <= now:
+            self._active_clipboard_lease = None
+            return True
+        return False
+
+    def _remove_clipboard_waiter_locked(self, ticket: int) -> None:
+        try:
+            self._clipboard_waiters.remove(ticket)
+        except ValueError:
+            pass
+
+    def acquire_clipboard_lease(
+        self,
+        worker_id: str,
+        surface_id: str,
+        *,
+        lease_ttl_sec: float = 5.0,
+        wait_timeout_sec: float = 5.0,
+    ) -> ClipboardLease:
+        """Acquire the strictly exclusive global clipboard lease via FIFO queueing."""
+        if self._closed:
+            raise CulError("PoolScheduler is closed", code="SCHEDULER_CLOSED")
+        self._check_kill_switch()
+        if not isinstance(worker_id, str) or not worker_id.strip():
+            raise ValueError("worker_id must be a non-empty string")
+        if not isinstance(surface_id, str) or not surface_id.strip():
+            raise ValueError("surface_id must be a non-empty string")
+        if isinstance(lease_ttl_sec, bool) or lease_ttl_sec <= 0.0:
+            raise ValueError(f"lease_ttl_sec must be > 0, got {lease_ttl_sec}")
+        if isinstance(wait_timeout_sec, bool) or wait_timeout_sec < 0.0:
+            raise ValueError(
+                f"wait_timeout_sec must be >= 0, got {wait_timeout_sec}"
+            )
+
+        worker_id_clean = worker_id.strip()
+        surface_id_clean = surface_id.strip()
+        deadline = time.monotonic() + float(wait_timeout_sec)
+
+        with self._clipboard_cond:
+            self._next_clipboard_ticket += 1
+            ticket = self._next_clipboard_ticket
+            self._clipboard_waiters.append(ticket)
+            try:
+                while True:
+                    now = time.time()
+                    if self._reclaim_expired_clipboard_lease_locked(now):
+                        self._clipboard_cond.notify_all()
+                    if self._closed:
+                        raise CulError(
+                            "PoolScheduler is closed", code="SCHEDULER_CLOSED"
+                        )
+                    self._check_kill_switch()
+
+                    if (
+                        self._active_clipboard_lease is None
+                        and not self._clipboard_reserved
+                        and self._clipboard_waiters
+                        and self._clipboard_waiters[0] == ticket
+                    ):
+                        self._clipboard_waiters.popleft()
+                        self._clipboard_reserved = True
+                        break
+
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        raise CulError(
+                            "Exclusive clipboard lease contention timeout",
+                            code="CLIPBOARD_CONTENTION",
+                            details={
+                                "worker_id": worker_id_clean,
+                                "surface_id": surface_id_clean,
+                                "wait_timeout_sec": float(wait_timeout_sec),
+                            },
+                        )
+
+                    wait_for = remaining
+                    active = self._active_clipboard_lease
+                    if active is not None:
+                        wait_for = min(
+                            remaining, max(0.001, active.expires_at - now)
+                        )
+                    self._clipboard_cond.wait(timeout=wait_for)
+            except BaseException:
+                self._remove_clipboard_waiter_locked(ticket)
+                self._clipboard_cond.notify_all()
+                raise
+
+        acquired_at = time.time()
+        expires_at = acquired_at + float(lease_ttl_sec)
+        lease_id = uuid.uuid4().hex
+        try:
+            fencing_token = self._allocate_fencing_token()
+        except BaseException:
+            with self._clipboard_cond:
+                self._clipboard_reserved = False
+                self._clipboard_cond.notify_all()
+            raise
+
+        with self._stats_lock:
+            if fencing_token > self._last_fencing_token:
+                self._last_fencing_token = fencing_token
+
+        lease = ClipboardLease(
+            lease_id=lease_id,
+            worker_id=worker_id_clean,
+            surface_id=surface_id_clean,
+            fencing_token=fencing_token,
+            acquired_at=acquired_at,
+            expires_at=expires_at,
+        )
+
+        with self._clipboard_cond:
+            if self._active_clipboard_lease is not None:
+                self._clipboard_collision_rejections += 1
+                self._clipboard_reserved = False
+                self._clipboard_cond.notify_all()
+                raise CulError(
+                    "Clipboard collision detected",
+                    code="CLIPBOARD_COLLISION",
+                    details={
+                        "worker_id": worker_id_clean,
+                        "surface_id": surface_id_clean,
+                        "active_lease_id": self._active_clipboard_lease.lease_id,
+                    },
+                )
+            self._clipboard_reserved = False
+            self._active_clipboard_lease = lease
+            self._clipboard_leases_issued += 1
+            self._clipboard_cond.notify_all()
+
+        return lease
+
+    def release_clipboard_lease(self, lease: ClipboardLease) -> bool:
+        """Release the active clipboard lease if lease_id and fencing_token match."""
+        now = time.time()
+        with self._clipboard_cond:
+            reclaimed = self._reclaim_expired_clipboard_lease_locked(now)
+            active = self._active_clipboard_lease
+            if (
+                active is None
+                or active.lease_id != lease.lease_id
+                or active.fencing_token != lease.fencing_token
+            ):
+                if reclaimed:
+                    self._clipboard_cond.notify_all()
+                return False
+            self._active_clipboard_lease = None
+            self._clipboard_cond.notify_all()
+            return True
+
+    @contextmanager
+    def clipboard_lease(
+        self,
+        worker_id: str,
+        surface_id: str,
+        *,
+        lease_ttl_sec: float = 5.0,
+        wait_timeout_sec: float = 5.0,
+    ) -> Iterator[ClipboardLease]:
+        """Context manager holding the exclusive global clipboard lease."""
+        lease = self.acquire_clipboard_lease(
+            worker_id,
+            surface_id,
+            lease_ttl_sec=lease_ttl_sec,
+            wait_timeout_sec=wait_timeout_sec,
+        )
+        try:
+            yield lease
+        finally:
+            self.release_clipboard_lease(lease)
 
     def _get_cb_entry(self, app_origin: str) -> dict[str, Any]:
         entry = self._circuit_breakers.get(app_origin)
@@ -555,6 +1280,33 @@ class PoolScheduler:
     def stats(self) -> dict[str, Any]:
         """Return a snapshot of scheduler pool, lease, budget, and circuit metrics."""
         active_leases = self._count_active_leases()
+        now = time.time()
+        with self._surface_cond:
+            reclaimed_surfaces = self._reclaim_expired_surface_leases_locked(now)
+            if reclaimed_surfaces:
+                self._surface_cond.notify_all()
+            surface_capacity = dict(self._surface_capacity)
+            surface_in_use = dict(self._surface_in_use)
+            surface_leases_issued = self._surface_leases_issued
+            peak_surface_concurrency = self._peak_surface_concurrency
+            focus_collision_rejections = self._focus_collision_rejections
+            surface_contention_timeouts = self._surface_contention_timeouts
+            fair_queue_grants = self._fair_queue_grants
+            fair_queue_wait_ms_max = self._fair_queue_wait_ms_max
+            watchable_vd_status = {
+                vd_id: dict(entry)
+                for vd_id, entry in self._watchable_vd_status.items()
+            }
+        if reclaimed_surfaces:
+            self._mark_surface_leases_released_best_effort(reclaimed_surfaces)
+
+        with self._clipboard_cond:
+            if self._reclaim_expired_clipboard_lease_locked(now):
+                self._clipboard_cond.notify_all()
+            clipboard_in_use = 1 if self._active_clipboard_lease is not None else 0
+            clipboard_leases_issued = self._clipboard_leases_issued
+            clipboard_collision_rejections = self._clipboard_collision_rejections
+
         with self._stats_lock:
             tier0_2_in_use = self._tier0_2_in_use
             tier3_in_use = self._tier3_in_use
@@ -588,6 +1340,18 @@ class PoolScheduler:
             "circuit_states": circuit_states,
             "total_executions": total_executions,
             "terminal_errors": terminal_errors,
+            "surface_capacity": surface_capacity,
+            "surface_in_use": surface_in_use,
+            "surface_leases_issued": surface_leases_issued,
+            "peak_surface_concurrency": peak_surface_concurrency,
+            "clipboard_in_use": clipboard_in_use,
+            "clipboard_leases_issued": clipboard_leases_issued,
+            "focus_collision_rejections": focus_collision_rejections,
+            "clipboard_collision_rejections": clipboard_collision_rejections,
+            "surface_contention_timeouts": surface_contention_timeouts,
+            "fair_queue_grants": fair_queue_grants,
+            "fair_queue_wait_ms_max": fair_queue_wait_ms_max,
+            "watchable_vd_status": watchable_vd_status,
         }
 
     def close(self) -> None:
@@ -599,6 +1363,10 @@ class PoolScheduler:
             conns = list(self._conns)
             self._conns.clear()
             self._memory_conn = None
+        with self._surface_cond:
+            self._surface_cond.notify_all()
+        with self._clipboard_cond:
+            self._clipboard_cond.notify_all()
         if hasattr(self._local, "conn"):
             delattr(self._local, "conn")
         for conn in conns:
@@ -608,4 +1376,13 @@ class PoolScheduler:
                 pass
 
 
-__all__ = ["TierLease", "PoolScheduler"]
+__all__ = [
+    "SURFACE_DESKTOP_HDESK",
+    "SURFACE_DESKTOP_WATCHABLE_VD",
+    "SURFACE_BROWSER_TAB_GROUP",
+    "VALID_SURFACE_KINDS",
+    "TierLease",
+    "SurfaceSlotLease",
+    "ClipboardLease",
+    "PoolScheduler",
+]

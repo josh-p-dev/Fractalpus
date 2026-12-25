@@ -55,6 +55,7 @@ CHECK_IDS: tuple[str, ...] = (
 
 _DEBRIS_RE = re.compile(r"^(?:~+ractalpus-.*\.dist-info|~-fractalpus-.*)$", re.IGNORECASE)
 _PYPROJECT_VER_RE = re.compile(r'(?m)^\s*version\s*=\s*["\']([^"\']+)["\']')
+_PYPROJECT_NAME_RE = re.compile(r'(?m)^\s*name\s*=\s*["\']([^"\']+)["\']')
 _HOOK_SCRIPT_RE = re.compile(r"hooks[\\/]+([A-Za-z0-9_.-]+\.py)")
 # Intentionally unregistered in hooks.json because hooks/post_tool_use.py invokes them directly (AG-W1 / NC-W1).
 _DELEGATED_HOOK_SCRIPTS: frozenset[str] = frozenset({"tool_output_spooled_filter.py"})
@@ -633,9 +634,12 @@ def _detect_repo_version(repo_root: Path) -> tuple[str | None, str | None]:
     pyproject = repo_root / "pyproject.toml"
     if pyproject.is_file():
         try:
-            m = _PYPROJECT_VER_RE.search(pyproject.read_text(encoding="utf-8"))
-            if m:
-                return m.group(1).strip(), "pyproject.toml"
+            text = pyproject.read_text(encoding="utf-8")
+            name_m = _PYPROJECT_NAME_RE.search(text)
+            if name_m is not None and name_m.group(1).strip().lower() == "fractalpus":
+                m = _PYPROJECT_VER_RE.search(text)
+                if m:
+                    return m.group(1).strip(), "pyproject.toml"
         except OSError:
             pass
     for rel in (".claude-plugin/plugin.json", ".codex-plugin/plugin.json", "plugin.json"):

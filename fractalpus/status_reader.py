@@ -698,7 +698,7 @@ def format_dad(view: dict[str, Any]) -> str:
     title = _clean_text(mission.get("title") or "Fractalpus")
     m_state = _clean_text(mission.get("state") or "unknown").upper()
     if m_state == "MISSING":
-        lines.append(f"[STUCK] Mission: missing | Fix: fractalpus init")
+        lines.append("[STUCK] Mission: missing | Fix: fractalpus init")
     else:
         lines.append(f"[OK] Mission: {title} ({m_state})")
 

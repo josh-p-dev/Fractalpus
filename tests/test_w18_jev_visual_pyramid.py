@@ -23,7 +23,6 @@ from fractalpus.cul import (
     JevVisualPyramid,
     VisionSearchBudget,
     VisualMatch,
-    VisualPyramidResult,
     make_jev_vision_handler,
 )
 from fractalpus.cul.errors import BudgetExhaustedError, KillSwitchError

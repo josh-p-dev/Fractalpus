@@ -19,8 +19,8 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-import fractalpus.jev_adapter as ja
-import fractalpus.jev_receipts as jr
+import fractalpus.jev_adapter as ja  # noqa: E402
+import fractalpus.jev_receipts as jr  # noqa: E402
 
 EXPECTED_RECEIPTS_PUBLIC_SYMBOLS: tuple[str, ...] = (
     "DEFAULT_RECEIPT_LEDGER_PATH",

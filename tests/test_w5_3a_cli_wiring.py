@@ -14,7 +14,7 @@ CLI_PATH = REPO_ROOT / "scripts" / "fractalpus_cli.py"
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts import fractalpus_cli
+from scripts import fractalpus_cli  # noqa: E402
 
 
 def _run_cli(

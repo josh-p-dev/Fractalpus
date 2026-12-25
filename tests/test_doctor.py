@@ -370,6 +370,21 @@ def test_parity_ops_lock_json_malformed_and_fix(tmp_path: Path) -> None:
     assert saved["installed_version"] == "3.4.0"
 
 
+def test_parity_ops_lock_json_ignores_third_party_consumer_pyproject(tmp_path: Path) -> None:
+    """Third-party Python repos have their own pyproject.toml version (e.g. 0.1.0);
+    parity.ops_lock_json must NOT falsely flag Fractalpus installed_version as drift."""
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "consumer-app"\nversion = "0.1.0"\n', encoding="utf-8")
+    ops = tmp_path / ".ops"
+    ops.mkdir()
+    (ops / "fractalpus.lock.json").write_text(
+        json.dumps({"schema_version": "1.0", "installed_version": "3.1.0"}),
+        encoding="utf-8",
+    )
+    chk = doctor.run_doctor(tmp_path, check="parity.ops_lock_json")["checks"][0]
+    assert chk["status"] == "ok"
+    assert chk["evidence"]["expected_version"] is None
+
+
 def test_verify_live_and_cli_outputs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

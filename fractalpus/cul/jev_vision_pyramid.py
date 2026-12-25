@@ -593,19 +593,19 @@ def project_bbox_to_full_frame(
 
     t = max(0.0, min(1.0, float(top)))
     b = max(0.0, min(1.0, float(bottom)))
-    l = max(0.0, min(1.0, float(left)))
+    lft = max(0.0, min(1.0, float(left)))
     r = max(0.0, min(1.0, float(right)))
     if b < t:
         t, b = b, t
-    if r < l:
-        l, r = r, l
+    if r < lft:
+        lft, r = r, lft
 
     min_x = max(0, tx) if padded_size is not None else 0
     min_y = max(0, ty) if padded_size is not None else 0
     max_x = min(fw, tx + tw) if padded_size is not None else fw
     max_y = min(fh, ty + th) if padded_size is not None else fh
 
-    x0 = max(min_x, min(max_x - 1, int(round(tx + l * scale_w))))
+    x0 = max(min_x, min(max_x - 1, int(round(tx + lft * scale_w))))
     y0 = max(min_y, min(max_y - 1, int(round(ty + t * scale_h))))
     x1 = max(x0 + 1, min(max_x, int(round(tx + r * scale_w))))
     y1 = max(y0 + 1, min(max_y, int(round(ty + b * scale_h))))

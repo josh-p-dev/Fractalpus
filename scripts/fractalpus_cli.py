@@ -7021,32 +7021,9 @@ def cmd_cul_index(args: argparse.Namespace) -> int:
     ctx = _cul_load_context(args)
     as_json = bool(ctx.get("as_json", False))
     try:
-        from fractalpus.cul.errors import BlockedOriginError, CulError, KillSwitchError, TerminalUIError
         raise RuntimeError("Legacy element index engine was removed in v3; use `fractalpus.cul.element_store`.")
     except Exception as exc:
         return _cul_emit_error("index", exc, as_json)
-
-    try:
-        result = run_element_index(
-            args.source,
-            args.query,
-            db_path=args.db if args.db else DEFAULT_ELEMENT_STORE_DB,
-            limit=int(args.limit),
-            kill_switch_path=ctx["kill_switch_path"],
-        )
-    except (BlockedOriginError, KillSwitchError, TerminalUIError, CulError, Exception) as exc:
-        return _cul_emit_error("index", exc, as_json)
-
-    if as_json:
-        print(json.dumps(result, indent=2, sort_keys=True))
-    else:
-        hits = result.get("hits") if isinstance(result.get("hits"), list) else []
-        print(
-            f"index source={args.source} query={args.query!r} "
-            f"ok={bool(result.get('ok', True))} hits={len(hits)} "
-            f"p99_ms={result.get('p99_latency_ms', result.get('element_store_p99_ms', '?'))}"
-        )
-    return 0 if bool(result.get("ok", True)) else 1
 
 
 def cmd_cul_pool(args: argparse.Namespace) -> int:
@@ -7063,30 +7040,9 @@ def cmd_cul_pool(args: argparse.Namespace) -> int:
         return _cul_emit_error("pool", exc, as_json)
 
     try:
-        from fractalpus.cul.errors import BlockedOriginError, CulError, KillSwitchError, TerminalUIError
         raise RuntimeError("Legacy pool batch runner was removed in v3; use `fractalpus.cul_pool`.")
     except Exception as exc:
         return _cul_emit_error("pool", exc, as_json)
-
-    try:
-        result = run_cul_pool_batch(
-            workers=int(args.workers),
-            tasks=tasks,
-            db_path=args.db,
-            kill_switch_path=ctx["kill_switch_path"],
-        )
-    except (BlockedOriginError, KillSwitchError, TerminalUIError, CulError, Exception) as exc:
-        return _cul_emit_error("pool", exc, as_json)
-
-    if as_json:
-        print(json.dumps(result, indent=2, sort_keys=True))
-    else:
-        print(
-            f"pool workers={args.workers} tasks={len(tasks)} "
-            f"ok={bool(result.get('ok'))} "
-            f"completed={result.get('tasks_succeeded', '?')} failed={result.get('tasks_failed', '?')}"
-        )
-    return 0 if bool(result.get("ok")) else 1
 
 
 def cmd_cul_dispatch(args: argparse.Namespace) -> int:
@@ -7157,20 +7113,6 @@ def cmd_cul_hunt(args: argparse.Namespace) -> int:
         raise RuntimeError("Legacy visual hunt engine was removed in v3; use `fractalpus cul validate-trace`.")
     except Exception as exc:
         return _cul_emit_error("hunt", exc, as_json)
-
-    payload = receipt.to_dict()
-    if as_json:
-        print(json.dumps(payload, indent=2, sort_keys=True))
-    else:
-        print(
-            f"hunt url={receipt.url or 'fixture'} verdict={receipt.verdict} "
-            f"defects={receipt.defects_total} auto_fixed={receipt.auto_fixed_count} "
-            f"precision={receipt.precision_estimate} "
-            f"anti_cheat_ok={receipt.anti_cheat_ok} "
-            f"blocked={receipt.blocked_mutations_count} "
-            f"unblocked={receipt.unblocked_mutations_count}"
-        )
-    return 0 if receipt.verdict == "PASS" else 1
 
 
 def cmd_cul_counterfactual(args: argparse.Namespace) -> int:

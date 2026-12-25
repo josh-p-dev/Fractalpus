@@ -924,8 +924,73 @@ def _load_sync_living_docs_module() -> Any:
     )
 
 
+def _discover_cli_cell_subcommands_ast(repo_root: Path) -> set[str]:
+    """Dynamically scan ``fractalpus/commands/cli_cells/*.py`` for CLI subcommands via AST."""
+    commands: set[str] = set()
+    cell_dir = repo_root / "fractalpus" / "commands" / "cli_cells"
+    if not cell_dir.is_dir():
+        return commands
+    for cell_file in sorted(cell_dir.glob("*.py")):
+        if cell_file.name.startswith("_"):
+            continue
+        try:
+            cell_tree = ast.parse(
+                cell_file.read_text(encoding="utf-8"),
+                filename=str(cell_file),
+            )
+        except (OSError, UnicodeDecodeError, SyntaxError):
+            continue
+        for top_node in cell_tree.body:
+            if isinstance(top_node, ast.FunctionDef) and top_node.name == "register_parser":
+                if not top_node.args.args:
+                    continue
+                sub_param = top_node.args.args[0].arg
+                for sub_node in ast.walk(top_node):
+                    if (
+                        isinstance(sub_node, ast.Call)
+                        and isinstance(sub_node.func, ast.Attribute)
+                        and sub_node.func.attr == "add_parser"
+                        and isinstance(sub_node.func.value, ast.Name)
+                        and sub_node.func.value.id == sub_param
+                        and sub_node.args
+                    ):
+                        first_arg = sub_node.args[0]
+                        if isinstance(first_arg, ast.Constant) and isinstance(first_arg.value, str):
+                            cmd = first_arg.value
+                            if cmd and not cmd.startswith("_"):
+                                commands.add(cmd)
+        for sub_node in ast.walk(cell_tree):
+            if isinstance(sub_node, ast.Call):
+                func = sub_node.func
+                func_name = (
+                    func.id
+                    if isinstance(func, ast.Name)
+                    else (func.attr if isinstance(func, ast.Attribute) else "")
+                )
+                if func_name in ("CommandSpec", "register_cli_cell", "register_command"):
+                    cmd_val: str | None = None
+                    if (
+                        sub_node.args
+                        and isinstance(sub_node.args[0], ast.Constant)
+                        and isinstance(sub_node.args[0].value, str)
+                    ):
+                        cmd_val = sub_node.args[0].value
+                    else:
+                        for kw in sub_node.keywords:
+                            if (
+                                kw.arg == "name"
+                                and isinstance(kw.value, ast.Constant)
+                                and isinstance(kw.value.value, str)
+                            ):
+                                cmd_val = kw.value.value
+                                break
+                    if cmd_val and not cmd_val.startswith("_"):
+                        commands.add(cmd_val)
+    return commands
+
+
 def _discover_cli_subcommands(repo_root: Path) -> tuple[list[str], str | None]:
-    """Discover top-level CLI subcommands via ``sync_living_docs.discover_top_level_cli_commands``."""
+    """Discover top-level CLI subcommands via ``sync_living_docs`` plus ``cli_cells``."""
     cli_path = repo_root / "scripts" / "fractalpus_cli.py"
     if not cli_path.is_file():
         return [], f"Missing {cli_path.name}."
@@ -940,9 +1005,10 @@ def _discover_cli_subcommands(repo_root: Path) -> tuple[list[str], str | None]:
         commands = discover_fn(repo_root)
     except Exception as exc:
         return [], f"Failed to discover CLI subcommands from {cli_path.name}: {exc}"
+    all_commands = set(commands) | _discover_cli_cell_subcommands_ast(repo_root)
     cleaned = sorted({
         cmd
-        for cmd in commands
+        for cmd in all_commands
         if isinstance(cmd, str) and cmd and not cmd.startswith("_")
     })
     if not cleaned:
@@ -954,7 +1020,7 @@ def _extract_cli_subcommands_ast(cli_path: Path) -> tuple[list[str], str | None]
     """Compatibility wrapper delegating CLI discovery to ``sync_living_docs``."""
     if not cli_path.is_file():
         return [], f"Missing {cli_path.name}."
-    return _discover_cli_subcommands(cli_path.parent.parent)
+    return _discover_cli_subcommands(cli_path.resolve().parent.parent)
 
 
 def _extract_tuple_constant_ast(py_path: Path, name: str) -> tuple[list[str] | None, str | None]:

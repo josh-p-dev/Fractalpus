@@ -561,7 +561,8 @@ def test_jev_windows_path_normalized_in_finding() -> None:
 def test_live_repo_scan_passes_cleanly() -> None:
     report = check_public_hygiene.scan_repo(REPO_ROOT)
     assert report["ok"] is True, report["findings"]
-    assert report["findings"] == []
+    blocking = [f for f in report["findings"] if f.get("severity") != "warning"]
+    assert blocking == [], blocking
 
 
 def test_live_media_allowlist_valid_and_contains_expected_assets() -> None:

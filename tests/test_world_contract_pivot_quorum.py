@@ -836,6 +836,43 @@ def test_policy_gate_path_authorization_and_context_non_bypass(tmp_path: Path) -
     assert gate.check_path(123).allowed is False  # type: ignore[arg-type]
 
 
+def test_policy_gate_relative_denied_pattern_ignores_ancestor_root_prefix(
+    tmp_path: Path,
+) -> None:
+    """Relative denied patterns (e.g. private/*) must not match ancestor dirs like macOS /private/var."""
+    allowed_root = tmp_path / "private" / "var" / "repo"
+    allowed_root.mkdir(parents=True)
+
+    safe_file = allowed_root / "src" / "app.py"
+    safe_file.parent.mkdir(parents=True)
+    safe_file.write_text("print('ok')\n", encoding="utf-8")
+
+    denied_direct = allowed_root / "private" / "key.txt"
+    denied_direct.parent.mkdir(parents=True)
+    denied_direct.write_text("secret", encoding="utf-8")
+
+    denied_nested = allowed_root / "nested" / "private" / "key.txt"
+    denied_nested.parent.mkdir(parents=True)
+    denied_nested.write_text("secret", encoding="utf-8")
+
+    abs_blocked_dir = allowed_root / "blocked"
+    abs_blocked_dir.mkdir(parents=True)
+    abs_blocked_file = abs_blocked_dir / "file.txt"
+    abs_blocked_file.write_text("secret", encoding="utf-8")
+
+    abs_pattern = f"{allowed_root.resolve().as_posix()}/blocked/*"
+    gate = PolicyGate(
+        allowed_roots=[allowed_root],
+        allowed_commands={"pytest", "python"},
+        denied_patterns=("private/*", abs_pattern),
+    )
+
+    assert gate.check_path(safe_file).allowed is True
+    assert gate.check_path(denied_direct).allowed is False
+    assert gate.check_path(denied_nested).allowed is False
+    assert gate.check_path(abs_blocked_file).allowed is False
+
+
 @pytest.mark.parametrize(
     "shell_argv",
     [
@@ -940,19 +977,30 @@ def test_integrity_check_flags_stubs_todos_and_syntax_errors(
 
 
 @pytest.mark.parametrize(
-    "valid_ts",
+    ("valid_ts", "expected_microsecond"),
     [
-        "2026-12-20T10:21:25Z",
-        "2026-12-20T10:21:25.123456Z",
-        "2026-12-20T10:21:25+00:00",
-        "2026-12-20T10:21:25.5+00:00",
-        "2026-12-20T10:21:25-00:00",
+        ("2026-12-20T10:21:25Z", 0),
+        ("2026-12-20T10:21:25.5Z", 500000),
+        ("2026-12-20T10:21:25.12Z", 120000),
+        ("2026-12-20T10:21:25.123Z", 123000),
+        ("2026-12-20T10:21:25.1234Z", 123400),
+        ("2026-12-20T10:21:25.12345Z", 123450),
+        ("2026-12-20T10:21:25.123456Z", 123456),
+        ("2026-12-20T10:21:25+00:00", 0),
+        ("2026-12-20T10:21:25.5+00:00", 500000),
+        ("2026-12-20T10:21:25.12+00:00", 120000),
+        ("2026-12-20T10:21:25.1234+00:00", 123400),
+        ("2026-12-20T10:21:25.123456+00:00", 123456),
+        ("2026-12-20T10:21:25-00:00", 0),
     ],
 )
-def test_integrity_check_accepts_strict_utc_timestamps(valid_ts: str) -> None:
+def test_integrity_check_accepts_strict_utc_timestamps(
+    valid_ts: str, expected_microsecond: int
+) -> None:
     parsed = IntegrityCheck.parse_utc_timestamp(valid_ts)
     assert parsed.tzinfo is timezone.utc
     assert isinstance(parsed, datetime)
+    assert parsed.microsecond == expected_microsecond
     assert parse_utc_timestamp(valid_ts) == parsed
     assert IntegrityCheck.validate_utc_timestamp(valid_ts) is True
     assert validate_utc_timestamp(valid_ts) is True

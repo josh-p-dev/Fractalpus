@@ -7,6 +7,8 @@ Pure Python stdlib. Security guarantees:
 """
 from __future__ import annotations
 
+import copy
+import importlib
 import importlib.util
 import json
 import os
@@ -14,28 +16,89 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
 from collections import deque
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-try:
-    from scripts import config_loader as _config_loader
-except ImportError:
-    _config_loader = None  # type: ignore[assignment]
 
-try:
-    from scripts.peer_reviewer import detect_peer_reviewers
-except ImportError:
-    detect_peer_reviewers = None  # type: ignore[assignment]
+def _load_optional_script(module_name: str) -> Any | None:
+    """Load an optional plugin helper without bare ``from scripts`` imports or ``sys.path`` mutations."""
+    for mod_key in (f"scripts.{module_name}", module_name):
+        existing = sys.modules.get(mod_key)
+        if existing is not None:
+            return existing
+    try:
+        return importlib.import_module(f"scripts.{module_name}")
+    except ImportError:
+        pass
+    candidates: list[Path] = []
+    try:
+        from fractalpus._paths import get_scripts_dir
 
-try:
-    from scripts.config_loader import resolve_peer_reviewers_config
-except ImportError:
-    resolve_peer_reviewers_config = None  # type: ignore[assignment]
+        candidates.append((get_scripts_dir() / f"{module_name}.py").resolve())
+    except Exception:
+        pass
+    local_candidate = (
+        Path(__file__).resolve().parent.parent / "scripts" / f"{module_name}.py"
+    ).resolve()
+    if local_candidate not in candidates:
+        candidates.append(local_candidate)
+    reg_name = f"_fractalpus_opt_{module_name}"
+    existing = sys.modules.get(reg_name)
+    if existing is not None:
+        return existing
+    for script_path in candidates:
+        if not script_path.is_file():
+            continue
+        spec = importlib.util.spec_from_file_location(reg_name, str(script_path))
+        if spec is None or spec.loader is None:
+            continue
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[reg_name] = mod
+        try:
+            spec.loader.exec_module(mod)
+            return mod
+        except Exception:
+            sys.modules.pop(reg_name, None)
+            continue
+    return None
+
+
+_config_loader = _load_optional_script("config_loader")
+if _config_loader is None:
+    try:
+        from fractalpus import config_loader as _config_loader  # type: ignore[no-redef]
+    except ImportError:
+        _config_loader = None  # type: ignore[assignment]
+
+_peer_reviewer_mod = _load_optional_script("peer_reviewer")
+detect_peer_reviewers = (
+    getattr(_peer_reviewer_mod, "detect_peer_reviewers", None)
+    if _peer_reviewer_mod is not None
+    else None
+)
+resolve_peer_reviewers_config = (
+    getattr(_config_loader, "resolve_peer_reviewers_config", None)
+    if _config_loader is not None
+    else None
+)
+
+DEFAULT_BANNED_MODEL_SUBSTRINGS: tuple[str, ...] = (
+    "claude",
+    "anthropic",
+    "opus",
+    "sonnet",
+    "haiku",
+    "flash_lite",
+    "flash-lite",
+    "hydrogen",
+)
 
 BRIDGE_START = "<!-- FRACTALPUS:BRIDGE:START -->"
 BRIDGE_END = "<!-- FRACTALPUS:BRIDGE:END -->"
@@ -300,6 +363,238 @@ def _read_effective_ops_config(repo_root: Path) -> dict[str, Any]:
             return _deep_merge_dicts(primary_cfg, resolved_cfg)
         return resolved_cfg or primary_cfg
     return resolved_cfg
+
+
+def _get_plugin_config_path() -> Path:
+    try:
+        from fractalpus._paths import get_plugin_root
+
+        return get_plugin_root() / "fractalpus.config.json"
+    except Exception:
+        return Path(__file__).resolve().parent.parent / "fractalpus.config.json"
+
+
+def _extract_str_list(raw: Any) -> list[str]:
+    if not isinstance(raw, (list, tuple, set)):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        cleaned = item.strip().lower()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+    return out
+
+
+def _apply_banned_policy_layer(
+    subs: list[str] | None,
+    global_allow: set[str],
+    provider_allow: dict[str, set[str]],
+    layer: Any,
+) -> list[str] | None:
+    if layer is None:
+        return subs
+    if isinstance(layer, (list, tuple)):
+        extra = _extract_str_list(layer)
+        base = list(DEFAULT_BANNED_MODEL_SUBSTRINGS) if subs is None else list(subs)
+        for item in extra:
+            if item not in base:
+                base.append(item)
+        return base
+    if not isinstance(layer, dict):
+        return subs
+
+    raw_mode = layer.get("mode", "merge")
+    mode = str(raw_mode).strip().lower() if isinstance(raw_mode, str) else "merge"
+    if mode not in ("merge", "replace"):
+        mode = "merge"
+
+    if mode == "replace":
+        raw_univ = layer.get("universal_substrings")
+        cur: list[str] | None = (
+            _extract_str_list(raw_univ) if isinstance(raw_univ, (list, tuple, set)) else []
+        )
+        global_allow.clear()
+        provider_allow.clear()
+    else:
+        cur = list(subs) if subs is not None else None
+        raw_univ = layer.get("universal_substrings")
+        if isinstance(raw_univ, (list, tuple, set)):
+            if cur is None:
+                cur = list(DEFAULT_BANNED_MODEL_SUBSTRINGS)
+            for item in _extract_str_list(raw_univ):
+                if item not in cur:
+                    cur.append(item)
+
+    raw_allow = layer.get("allow_overrides")
+    if isinstance(raw_allow, (list, tuple, set)):
+        global_allow.update(_extract_str_list(raw_allow))
+    elif isinstance(raw_allow, dict):
+        for k, v in raw_allow.items():
+            key = str(k).strip().lower()
+            if not key:
+                continue
+            vals = _extract_str_list(v)
+            if key == "*":
+                global_allow.update(vals)
+            else:
+                provider_allow.setdefault(key, set()).update(vals)
+
+    unban = set(_extract_str_list(layer.get("unban_substrings")))
+    if unban:
+        base_for_unban = list(DEFAULT_BANNED_MODEL_SUBSTRINGS) if cur is None else cur
+        cur = [item for item in base_for_unban if item not in unban]
+
+    return cur
+
+
+def _resolve_effective_banned_policy(
+    repo_root: Path | str | None = None,
+    banned_models: Sequence[str] | dict[str, Any] | None = None,
+) -> tuple[tuple[str, ...], frozenset[str], dict[str, frozenset[str]]]:
+    subs: list[str] | None = None
+    global_allow: set[str] = set()
+    provider_allow: dict[str, set[str]] = {}
+
+    if isinstance(banned_models, (list, tuple)) and not isinstance(banned_models, (str, bytes)):
+        return tuple(_extract_str_list(banned_models)), frozenset(), {}
+
+    if isinstance(banned_models, dict):
+        raw_mode = banned_models.get("mode")
+        mode = str(raw_mode).strip().lower() if isinstance(raw_mode, str) else None
+        has_explicit_univ = (
+            "universal_substrings" in banned_models
+            and banned_models.get("universal_substrings") is not None
+        )
+        if has_explicit_univ and mode != "merge":
+            subs = _extract_str_list(banned_models.get("universal_substrings"))
+            layer_for_rest = {k: v for k, v in banned_models.items() if k != "universal_substrings"}
+            layer_for_rest["mode"] = "merge"
+            subs = _apply_banned_policy_layer(subs, global_allow, provider_allow, layer_for_rest)
+            return (
+                tuple(subs) if subs is not None else DEFAULT_BANNED_MODEL_SUBSTRINGS,
+                frozenset(global_allow),
+                {k: frozenset(v) for k, v in provider_allow.items()},
+            )
+
+    plugin_cfg_path = _get_plugin_config_path()
+    plugin_cfg = _read_json_safe(plugin_cfg_path)
+    if "banned_models" in plugin_cfg:
+        bm = plugin_cfg.get("banned_models")
+        if isinstance(bm, dict) and isinstance(bm.get("universal_substrings"), (list, tuple, set)):
+            subs = _extract_str_list(bm.get("universal_substrings"))
+            subs = _apply_banned_policy_layer(
+                subs,
+                global_allow,
+                provider_allow,
+                {k: v for k, v in bm.items() if k != "universal_substrings"},
+            )
+        elif isinstance(bm, (list, tuple)):
+            subs = _extract_str_list(bm)
+
+    if repo_root is not None:
+        norm_root = _normalize_git_repo_root(Path(repo_root).expanduser().resolve())
+        repo_cfg_path = norm_root / "fractalpus.config.json"
+        if repo_cfg_path != plugin_cfg_path and repo_cfg_path.is_file():
+            repo_cfg = _read_json_safe(repo_cfg_path)
+            if "banned_models" in repo_cfg:
+                subs = _apply_banned_policy_layer(
+                    subs, global_allow, provider_allow, repo_cfg.get("banned_models")
+                )
+        ops_cfg = _read_effective_ops_config(norm_root)
+        if "banned_models" in ops_cfg:
+            subs = _apply_banned_policy_layer(
+                subs, global_allow, provider_allow, ops_cfg.get("banned_models")
+            )
+
+    if isinstance(banned_models, dict):
+        subs = _apply_banned_policy_layer(subs, global_allow, provider_allow, banned_models)
+
+    effective_subs = tuple(subs) if subs is not None else DEFAULT_BANNED_MODEL_SUBSTRINGS
+    return (
+        effective_subs,
+        frozenset(global_allow),
+        {k: frozenset(v) for k, v in provider_allow.items()},
+    )
+
+
+def _resolve_effective_banned_model_substrings(
+    repo_root: Path | None = None,
+    banned_models: Sequence[str] | dict[str, Any] | None = None,
+) -> tuple[str, ...]:
+    """Resolve effective banned model substrings from repo/plugin config or defaults."""
+    subs, _global_allow, _provider_allow = _resolve_effective_banned_policy(
+        repo_root=repo_root,
+        banned_models=banned_models,
+    )
+    return subs
+
+
+def _sanitize_provider_entry(
+    prov_name: str,
+    prov: dict[str, Any],
+    banned_subs: tuple[str, ...],
+    global_allow: frozenset[str],
+    provider_allow: dict[str, frozenset[str]],
+) -> None:
+    if bool(prov.get("enabled")):
+        return
+    raw_model = prov.get("default_model")
+    if not isinstance(raw_model, str):
+        return
+    model_low = raw_model.strip().lower()
+    if not model_low or model_low in global_allow:
+        return
+    norm_key = prov_name.strip().lower()
+    for alias in (norm_key, norm_key.replace("-", "_"), norm_key.replace("_", "-")):
+        if model_low in provider_allow.get(alias, frozenset()):
+            return
+    if any(sub in model_low for sub in banned_subs):
+        prov["default_model"] = None
+        prov["default_model_scrubbed"] = True
+
+
+def sanitize_peer_reviewers_metadata(
+    peer_reviewers: dict[str, Any],
+    *,
+    repo_root: Path | str | None = None,
+    banned_models: Sequence[str] | dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Deep-copy peer reviewer metadata and scrub banned ``default_model`` values on disabled providers.
+
+    Handles both summary dicts (with ``providers`` and/or top-level provider dicts)
+    and bare provider maps. Explicitly ``enabled: True`` opt-in providers are untouched.
+    """
+    out = copy.deepcopy(peer_reviewers)
+    if not isinstance(out, dict):
+        return out
+    banned_subs, global_allow, provider_allow = _resolve_effective_banned_policy(
+        repo_root=repo_root,
+        banned_models=banned_models,
+    )
+    if not banned_subs:
+        return out
+    providers_map = out.get("providers")
+    if isinstance(providers_map, dict):
+        for prov_name, prov_info in providers_map.items():
+            if isinstance(prov_info, dict):
+                _sanitize_provider_entry(
+                    str(prov_name), prov_info, banned_subs, global_allow, provider_allow
+                )
+    for key, val in out.items():
+        if key == "providers" or not isinstance(val, dict):
+            continue
+        if "enabled" in val or "default_model" in val:
+            _sanitize_provider_entry(
+                str(key), val, banned_subs, global_allow, provider_allow
+            )
+    return out
+
+
+scrub_banned_models_from_peer_reviewers = sanitize_peer_reviewers_metadata
 
 
 def resolve_repo_config_version(repo_root: Path) -> dict[str, str]:
@@ -1028,12 +1323,34 @@ def _read_ledger_summary_fast(ledger_path: Path) -> dict[str, int]:
     return summary
 
 
+_HEAD_TEXT_CACHE: dict[str, tuple[int, int, int, str]] = {}
+
+
 def _read_head_text(path: Path, max_bytes: int = 512) -> str:
     try:
-        with path.open("rb") as fh:
-            return fh.read(max_bytes).decode("utf-8", errors="ignore")
+        st = path.stat()
     except OSError:
         return ""
+    if not stat.S_ISREG(st.st_mode):
+        return ""
+    key = str(path)
+    cached = _HEAD_TEXT_CACHE.get(key)
+    if (
+        cached is not None
+        and cached[0] == st.st_mtime_ns
+        and cached[1] == st.st_size
+        and cached[2] == max_bytes
+    ):
+        return cached[3]
+    try:
+        with path.open("rb") as fh:
+            text = fh.read(max_bytes).decode("utf-8", errors="ignore")
+    except OSError:
+        return ""
+    if len(_HEAD_TEXT_CACHE) >= 256:
+        _HEAD_TEXT_CACHE.clear()
+    _HEAD_TEXT_CACHE[key] = (st.st_mtime_ns, st.st_size, max_bytes, text)
+    return text
 
 
 def _score_capability(
@@ -1172,9 +1489,16 @@ def build_action_time_capability_index(
     primary_ops_dir = (primary_root / ".ops") if primary_root is not None else None
 
     # 1. Scan .ops/smartscripts/ (worktree-local overrides primary)
+    is_worktree_env = primary_root is not None or bool(os.environ.get("GIT_DIR")) or (root / ".git").is_file()
+
+    def _ops_dir_for(filename: str) -> Path:
+        if not is_worktree_env:
+            return local_ops_dir
+        return _resolve_ops_dir(root, filename=filename)
+
     smartscripts: list[dict[str, Any]] = []
     smartscripts_meta: dict[str, str] = {}
-    smartscripts_dir = _resolve_ops_dir(root, filename="smartscripts") / "smartscripts"
+    smartscripts_dir = _ops_dir_for("smartscripts") / "smartscripts"
     if smartscripts_dir.is_dir():
         for entry in sorted(smartscripts_dir.iterdir(), key=lambda p: p.name):
             if not entry.is_dir() or entry.name.startswith("."):
@@ -1220,7 +1544,7 @@ def build_action_time_capability_index(
     cfg_paths: list[Path] = [root / "fractalpus.config.json"]
     if primary_ops_dir is not None and primary_ops_dir != local_ops_dir:
         cfg_paths.append(primary_ops_dir / "fractalpus.json")
-    resolved_cfg_path = _resolve_ops_dir(root, filename="fractalpus.json") / "fractalpus.json"
+    resolved_cfg_path = _ops_dir_for("fractalpus.json") / "fractalpus.json"
     if resolved_cfg_path not in cfg_paths:
         cfg_paths.append(resolved_cfg_path)
     local_cfg_path = local_ops_dir / "fractalpus.json"
@@ -1242,7 +1566,7 @@ def build_action_time_capability_index(
                 capabilities[str(k)] = v
 
     # 3. Summarize .ops/capability_ledger.jsonl (tail-bounded + mtime/size cached)
-    ledger_ops_dir = _resolve_ops_dir(root, filename="capability_ledger.jsonl")
+    ledger_ops_dir = _ops_dir_for("capability_ledger.jsonl")
     ledger_summary = _read_ledger_summary_fast(ledger_ops_dir / "capability_ledger.jsonl")
 
     # 3b. Resolve peer_reviewers config & availability (opt-in auto-leverage)
@@ -1278,6 +1602,9 @@ def build_action_time_capability_index(
                     else:
                         peer_cfg[k] = v
 
+    if peer_cfg:
+        peer_cfg = sanitize_peer_reviewers_metadata(peer_cfg, repo_root=root)
+
     any_peer_enabled = bool(
         peer_cfg.get("auto_leverage_when_enabled", False)
         and any(
@@ -1290,7 +1617,7 @@ def build_action_time_capability_index(
         try:
             det = detect_peer_reviewers(cwd=root)
             if isinstance(det, dict):
-                peer_detected = det
+                peer_detected = sanitize_peer_reviewers_metadata(det, repo_root=root)
         except Exception:
             peer_detected = {}
 
@@ -1360,7 +1687,7 @@ def build_action_time_capability_index(
                     candidates.append(
                         _score_capability(entry.name, "skill", "available", head, ctx_tokens, ctx_blob)
                     )
-        ops_roles_dir = _resolve_ops_dir(root, filename="roles") / "roles"
+        ops_roles_dir = _ops_dir_for("roles") / "roles"
         for roles_dir in (root / "pcp" / "roles", ops_roles_dir):
             if roles_dir.is_dir():
                 for entry in roles_dir.iterdir():

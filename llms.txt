@@ -76,6 +76,7 @@ Aliases: `fractalpus init-org` -> `fractalpus init`, `fractalpus worktrees` -> `
 - `fractalpus discover` — capability discovery and cross-harness bridge export/drift check.
 - `fractalpus jev` (`receipts|calibrate`) | `fractalpus watch` — Jeverage hosted `jev-1.16.0` API (`https://api.typesafe.ai`, optional with deterministic offline parity) receipts, calibration, and standing watches.
 - `fractalpus cul` — fail-closed Computer Use Layer (`status`, `topology`, `web-rag`, `scout`, `multitab`, `probe`, `defect`, `visual-gate`, `cdp`, `modality`, `validate-trace`, `find`, `replay`, `auth`, `kill-switch`).
+- `fractalpus hands` — Ghost Hands universal OS Desktop Apps/GUIs (Isolated HDESKs, Virtual Desktops 2..N, Co-Pilot — FIRST/EQUAL) + Parallel Real Browsers; Tier-A auto / Tier-B human-gated (`status`, `desktop`, `act`, `windows`, `capture`, `browse`, `attach`, `policy`).
 - `fractalpus topology` | `fractalpus route` (`recommend|ledger|budget`) | `fractalpus race` | `fractalpus specialization` (`select|propose|eval|scorecard`) — adaptive routing, races, and scorecards.
 - `fractalpus autocurriculum` | `fractalpus jit` | `fractalpus profile` | `fractalpus quorum` | `fractalpus contribute` | `fractalpus wire` (`protocol|bridge`).
 

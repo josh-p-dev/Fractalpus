@@ -53,7 +53,7 @@ _SHELL_EXECUTABLES = frozenset(
 _SHELL_METACHAR_TOKENS = ("&&", "||", "$(", ";", "|", "`", "\n", "\r")
 _TODO_RE = re.compile(r"\b(TODO|FIXME)\s*:", re.IGNORECASE)
 _UTC_ISO_RE = re.compile(
-    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]00:00)\Z"
+    r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?(Z|[+-]00:00)\Z"
 )
 _TYPING_MODULES = frozenset({"typing", "typing_extensions"})
 _ABC_MODULES = frozenset({"abc"})
@@ -501,17 +501,27 @@ class PolicyGate:
         for pat in self._denied_patterns:
             pat_norm = pat.replace("\\", "/").lower()
             if "/" in pat_norm:
-                matched = (
-                    fnmatch.fnmatchcase(rel_posix, pat_norm)
-                    or fnmatch.fnmatchcase(full_posix, pat_norm)
-                    or fnmatch.fnmatchcase(rel_posix, f"*/{pat_norm}")
-                    or fnmatch.fnmatchcase(full_posix, f"*/{pat_norm}")
-                    or rel_posix == pat_norm
-                    or rel_posix.endswith(f"/{pat_norm}")
-                    or rel_posix.startswith(f"{pat_norm}/")
-                    or f"/{pat_norm}/" in rel_posix
-                    or f"/{pat_norm}/" in full_posix
+                is_abs_pattern = pat_norm.startswith("/") or (
+                    len(pat_norm) >= 3
+                    and pat_norm[0].isalpha()
+                    and pat_norm[1:3] == ":/"
                 )
+                if is_abs_pattern:
+                    matched = (
+                        fnmatch.fnmatchcase(full_posix, pat_norm)
+                        or full_posix == pat_norm
+                        or full_posix.startswith(f"{pat_norm}/")
+                    )
+                else:
+                    matched = (
+                        fnmatch.fnmatchcase(rel_posix, pat_norm)
+                        or fnmatch.fnmatchcase(rel_posix, f"*/{pat_norm}")
+                        or fnmatch.fnmatchcase(f"/{rel_posix}", pat_norm)
+                        or rel_posix == pat_norm
+                        or rel_posix.endswith(f"/{pat_norm}")
+                        or rel_posix.startswith(f"{pat_norm}/")
+                        or f"/{pat_norm}/" in rel_posix
+                    )
             else:
                 matched = fnmatch.fnmatchcase(basename, pat_norm) or any(
                     fnmatch.fnmatchcase(part, pat_norm) for part in parts
@@ -782,9 +792,16 @@ class IntegrityCheck:
         Rejects naive timestamps, non-UTC offsets, date-only strings, space
         separators, and surrounding whitespace.
         """
-        if not isinstance(timestamp, str) or not _UTC_ISO_RE.match(timestamp):
+        if not isinstance(timestamp, str):
             raise ValueError(f"Invalid strict ISO-8601 UTC timestamp: {timestamp!r}")
-        normalized = timestamp[:-1] + "+00:00" if timestamp.endswith("Z") else timestamp
+        match = _UTC_ISO_RE.match(timestamp)
+        if match is None:
+            raise ValueError(f"Invalid strict ISO-8601 UTC timestamp: {timestamp!r}")
+        base_dt, frac, tz_part = match.groups()
+        # Python 3.10 datetime.fromisoformat only accepts 0, 3, or 6 fractional digits.
+        frac_norm = f".{frac.ljust(6, '0')}" if frac is not None else ""
+        tz_norm = "+00:00" if tz_part == "Z" else tz_part
+        normalized = f"{base_dt}{frac_norm}{tz_norm}"
         dt = datetime.fromisoformat(normalized)
         if dt.tzinfo is None or dt.utcoffset() != timedelta(0):
             raise ValueError(f"Timestamp is not UTC: {timestamp!r}")

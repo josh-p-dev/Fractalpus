@@ -642,7 +642,9 @@ class TestDoneAuditCalibration(_IsolatedEnvTestCase):
         self.assertEqual(decision.status, "ok")
         self.assertEqual(len(seen_bodies), 2)
         self.assertIsInstance(seen_bodies[1]["questions"], dict)
-        self.assertEqual(seen_bodies[1]["questions"]["route"]["criteria"], ["escalate", "local"])
+        criteria = seen_bodies[1]["questions"]["route"]["criteria"]
+        self.assertEqual(criteria, {"escalate": "escalate", "local": "local"})
+        self.assertEqual(list(criteria.keys()), ["escalate", "local"])
 
 
 class TestSyntheticCanaryZeroLeak(_IsolatedEnvTestCase):

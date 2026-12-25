@@ -26,7 +26,7 @@ def _make_spec(watch_id: str = "w-contract", principal: str = "agent-a") -> jev_
         scope="repo:fractalpus",
         evidence_source="local://events",
         question_pack=[{"id": "q1", "text": "Is ready?"}],
-        model="gemini-helium-low",
+        model="model-alpha",
         rubric_version="v1",
         expires_utc="2099-01-01T00:00:00Z",
         budget=jev_watch.WatchBudget(
@@ -162,7 +162,7 @@ def test_cli_contract_errors_and_utf8_bom_register(tmp_path: Path, capsys: pytes
         "scope": "repo:fractalpus",
         "evidence_source": "local://events",
         "question_pack": [{"id": "q1", "text": "ok?"}],
-        "model": "gemini-helium-low",
+        "model": "model-alpha",
         "rubric_version": "v1",
         "expires_utc": "2099-01-01T00:00:00Z",
         "budget": {

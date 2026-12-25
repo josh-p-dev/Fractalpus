@@ -352,8 +352,10 @@ def test_default_topology_config_presets_and_pcp_headers(tmp_path: Path) -> None
     assert tv["MAX_WORKERS_PER_L2"] == "unlimited"
     assert tv["MAX_PARALLEL_L3_PER_L2"] == "unlimited"
     assert tv["MAX_SUBAGENTS_PER_L3"] == "unlimited"
-    assert tv["MODEL_L3"] == "gemini-helium-medium"
-    assert tv["MODEL_L3_SUBAGENT"] == "gemini-helium-low"
+    assert isinstance(tv["MODEL_L3"], str) and tv["MODEL_L3"].strip()
+    assert isinstance(tv["MODEL_L3_SUBAGENT"], str) and tv["MODEL_L3_SUBAGENT"].strip()
+    assert config_loader.is_model_banned(tv["MODEL_L3"], allow_l0=False, cwd=empty)[0] is False
+    assert config_loader.is_model_banned(tv["MODEL_L3_SUBAGENT"], allow_l0=False, cwd=empty)[0] is False
 
     for lvl, needle in (
         ("l0.md", "fractalpus bus launch-one --level L1"),
@@ -706,8 +708,10 @@ def test_l3_config_schema_presets_and_loader_parity(tmp_path: Path, monkeypatch:
     # 1. _FALLBACK_DEFAULTS stays in lockstep with fractalpus.config.json for L3 keys
     plugin_cfg = json.loads((REPO_ROOT / "fractalpus.config.json").read_text(encoding="utf-8"))
     fb = config_loader._FALLBACK_DEFAULTS
-    assert plugin_cfg["models"]["l3"] == "gemini-helium-medium"
-    assert plugin_cfg["models"]["l3_subagent"] == "gemini-helium-low"
+    assert isinstance(plugin_cfg["models"]["l3"], str) and plugin_cfg["models"]["l3"].strip()
+    assert isinstance(plugin_cfg["models"]["l3_subagent"], str) and plugin_cfg["models"]["l3_subagent"].strip()
+    assert fb["models"]["l3"] == plugin_cfg["models"]["l3"]
+    assert fb["models"]["l3_subagent"] == plugin_cfg["models"]["l3_subagent"]
     assert fb["github"]["labels"]["level"] == plugin_cfg["github"]["labels"]["level"] == [
         "level:l0",
         "level:l1",
@@ -741,15 +745,12 @@ def test_l3_config_schema_presets_and_loader_parity(tmp_path: Path, monkeypatch:
     assert topo_schema["properties"]["l2_enforce_mode"]["enum"] == ["off", "nudge", "strict"]
 
     # 3. All 3 presets carry valid, allowed, unbanned L3 models & chief_of_staff levels
-    expected_preset_models = {
-        "preset-balanced.json": ("gemini-helium-medium", "gemini-helium-medium"),
-        "preset-budget-fast.json": ("gemini-helium-medium", "gemini-helium-medium"),
-        "preset-frontier-heavy.json": ("gemini-helium-high", "gemini-helium-medium"),
-    }
-    for preset_name, (exp_l3, exp_l3_sub) in expected_preset_models.items():
+    for preset_name in ("preset-balanced.json", "preset-budget-fast.json", "preset-frontier-heavy.json"):
         pdata = json.loads((REPO_ROOT / "examples" / preset_name).read_text(encoding="utf-8"))
-        assert pdata["models"]["l3"] == exp_l3, preset_name
-        assert pdata["models"]["l3_subagent"] == exp_l3_sub, preset_name
+        exp_l3 = pdata["models"]["l3"]
+        exp_l3_sub = pdata["models"]["l3_subagent"]
+        assert isinstance(exp_l3, str) and exp_l3.strip(), preset_name
+        assert isinstance(exp_l3_sub, str) and exp_l3_sub.strip(), preset_name
         allowed_child = set(pdata["models"]["allowed_child_models"])
         assert exp_l3 in allowed_child, preset_name
         assert exp_l3_sub in allowed_child, preset_name
@@ -764,17 +765,17 @@ def test_l3_config_schema_presets_and_loader_parity(tmp_path: Path, monkeypatch:
         assert config_loader._normalize_tier_key(raw_key) == "l3_subagent", raw_key
 
     # 5. Env overrides for FRACTALPUS_MODEL_L3 and FRACTALPUS_MODEL_L3_SUBAGENT
-    monkeypatch.setenv("FRACTALPUS_MODEL_L3", "gemini-helium-low")
-    monkeypatch.setenv("FRACTALPUS_MODEL_L3_SUBAGENT", "gemini-4-neon-low")
+    monkeypatch.setenv("FRACTALPUS_MODEL_L3", "synth-l3-env")
+    monkeypatch.setenv("FRACTALPUS_MODEL_L3_SUBAGENT", "synth-l3-sub-env")
     loaded = config_loader.load_config(cwd=empty, plugin_root=REPO_ROOT)
-    assert loaded["models"]["l3"] == "gemini-helium-low"
-    assert loaded["models"]["l3_subagent"] == "gemini-4-neon-low"
-    assert config_loader.resolve_model("level-3", cfg=loaded) == "gemini-helium-low"
-    assert config_loader.resolve_model("l3-subagent", cfg=loaded) == "gemini-4-neon-low"
+    assert loaded["models"]["l3"] == "synth-l3-env"
+    assert loaded["models"]["l3_subagent"] == "synth-l3-sub-env"
+    assert config_loader.resolve_model("level-3", cfg=loaded) == "synth-l3-env"
+    assert config_loader.resolve_model("l3-subagent", cfg=loaded) == "synth-l3-sub-env"
 
     tv = config_loader.template_vars(cwd=empty, cfg=loaded)
-    assert tv["MODEL_L3"] == "gemini-helium-low"
-    assert tv["MODEL_L3_SUBAGENT"] == "gemini-4-neon-low"
+    assert tv["MODEL_L3"] == "synth-l3-env"
+    assert tv["MODEL_L3_SUBAGENT"] == "synth-l3-sub-env"
     assert tv["MAX_PARALLEL_L3_PER_L2"] == "unlimited"
     assert tv["MAX_SUBAGENTS_PER_L3"] == "unlimited"
 

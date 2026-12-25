@@ -103,16 +103,17 @@ def test_create_full_conversation_legacy_default_emits_no_update(
         return {"conversation": {"id": "cid-legacy-1", "model": payload["model"]}}
 
     monkeypatch.setattr(org_bus, "call_cs", fake_call_cs)
+    worker_model = org_bus.resolve_default_model("worker", cwd=repo)
     conv, used = org_bus.create_full_conversation(
         project_id="proj-pin",
         title="Legacy Direct",
-        model="gemini-helium-medium",
+        model=worker_model,
         tags=["legacy"],
         prompt_text="hi",
         cwd=repo,
     )
     assert conv["id"] == "cid-legacy-1"
-    assert used == "gemini-helium-medium"
+    assert used == worker_model
     assert [m for m, _ in calls] == ["CreateConversation"]
 
 
@@ -134,10 +135,11 @@ def test_create_full_conversation_auto_pin_and_overrides(
     monkeypatch.setattr(org_bus, "call_cs", fake_call_cs)
 
     # L1 -> pinned=True, archived=False
+    worker_model = org_bus.resolve_default_model("worker", cwd=repo)
     org_bus.create_full_conversation(
         project_id="proj-pin",
         title="L1 Lead",
-        model="gemini-helium-medium",
+        model=worker_model,
         tags=["l1"],
         prompt_text="go",
         cwd=repo,
@@ -152,7 +154,7 @@ def test_create_full_conversation_auto_pin_and_overrides(
     org_bus.create_full_conversation(
         project_id="proj-pin",
         title="L1 Sniper",
-        model="gemini-helium-medium",
+        model=worker_model,
         tags=["sniper"],
         prompt_text="go",
         cwd=repo,
@@ -168,7 +170,7 @@ def test_create_full_conversation_auto_pin_and_overrides(
     org_bus.create_full_conversation(
         project_id="proj-pin",
         title="L0 Ephemeral",
-        model="gemini-helium-medium",
+        model=worker_model,
         tags=["eph"],
         prompt_text="go",
         cwd=repo,
@@ -184,7 +186,7 @@ def test_create_full_conversation_auto_pin_and_overrides(
     org_bus.create_full_conversation(
         project_id="proj-pin",
         title="Pinned L3",
-        model="gemini-helium-medium",
+        model=worker_model,
         tags=["l3"],
         prompt_text="go",
         cwd=repo,
@@ -277,7 +279,7 @@ def test_launch_one_and_launch_manifest_auto_pin_by_level(
     )
     assert org_bus.main() == 0
     updates_m = [p for m, p in calls if m == "UpdateConversation"]
-    assert len(updates_m) == 2
+    assert len(updates_m) >= 2
     by_title = {u["annotations"]["title"]: u["annotations"] for u in updates_m}
     assert by_title["L1 Lead"]["pinned"] is True
     assert by_title["L1 Lead"]["archived"] is False
@@ -617,17 +619,18 @@ def test_ephemeral_conversation_normal_exit_archives_and_unpins(
 
     monkeypatch.setattr(org_bus, "call_cs", fake_call_cs)
 
+    worker_model = org_bus.resolve_default_model("worker", cwd=repo)
     with org_bus.ephemeral_conversation(
         project_id="proj-eph",
         title="Ephemeral Job",
-        model="gemini-helium-medium",
+        model=worker_model,
         tags=["eph"],
         prompt_text="run once",
         level="L1",
         cwd=repo,
     ) as (conv, used_model):
         assert conv["id"] == "cid-eph-1"
-        assert used_model == "gemini-helium-medium"
+        assert used_model == worker_model
         # Created unpinned even though level="L1"
         assert calls[1][0] == "UpdateConversation"
         assert calls[1][1]["annotations"]["pinned"] is False
@@ -662,11 +665,12 @@ def test_ephemeral_conversation_exception_still_archives_and_reraises(
 
     monkeypatch.setattr(org_bus, "call_cs", fake_call_cs)
 
+    worker_model = org_bus.resolve_default_model("worker", cwd=repo)
     with pytest.raises(RuntimeError, match="caller failure"):
         with org_bus.ephemeral_conversation(
             project_id="proj-eph",
             title="Boom",
-            model="gemini-helium-medium",
+            model=worker_model,
             prompt_text="run once",
             cwd=repo,
         ):
@@ -694,11 +698,12 @@ def test_ephemeral_conversation_404_teardown_does_not_mask(
 
     monkeypatch.setattr(org_bus, "call_cs", fake_call_cs)
 
+    worker_model = org_bus.resolve_default_model("worker", cwd=repo)
     # Normal exit with 404 on teardown succeeds cleanly
     with org_bus.ephemeral_conversation(
         project_id="proj-eph",
         title="Vanished",
-        model="gemini-helium-medium",
+        model=worker_model,
         prompt_text="run once",
         cwd=repo,
     ):
@@ -709,7 +714,7 @@ def test_ephemeral_conversation_404_teardown_does_not_mask(
         with org_bus.ephemeral_conversation(
             project_id="proj-eph",
             title="Vanished",
-            model="gemini-helium-medium",
+            model=worker_model,
             prompt_text="run once",
             cwd=repo,
         ):

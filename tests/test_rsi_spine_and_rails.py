@@ -163,9 +163,7 @@ class TestRsiIO:
         assert append_jsonl_locked(log_path, {"k": "v3"}, idempotency_key="dup-2") is True
 
         rows = read_jsonl_safe(log_path)
-        assert len(rows) == 2
-        assert rows[0]["k"] == "v1"
-        assert rows[1]["k"] == "v3"
+        assert [r["k"] for r in rows] == ["v1", "v3"]
 
         with pytest.raises(ValueError):
             append_jsonl_locked(log_path, {"blob": "x" * 2048}, max_line_bytes=128)
@@ -262,7 +260,7 @@ class TestRsiEvents:
         emit_event(ops_dir, "rsi.beta", source="s2", payload={"n": 3}, idempotency_key="k2")
 
         all_events = read_events(ops_dir)
-        assert len(all_events) == 2
+        assert [e["idempotency_key"] for e in all_events] == ["k1", "k2"]
         alpha = read_events(ops_dir, event_filter="rsi.alpha")
         assert len(alpha) == 1
         assert alpha[0]["payload"]["n"] == 1
@@ -577,7 +575,7 @@ class TestLineageAndEvolveEngine:
         record_lineage_entry(ops_dir, {"mutation_id": "m-2", "parent_id": "m-1", "delta": 0.2})
 
         all_entries = read_lineage(ops_dir)
-        assert len(all_entries) == 2
+        assert {e["mutation_id"] for e in all_entries} == {"m-1", "m-2"}
         filtered = read_lineage(ops_dir, mutation_id="m-2")
         assert len(filtered) == 1
         assert filtered[0]["parent_id"] == "m-1"

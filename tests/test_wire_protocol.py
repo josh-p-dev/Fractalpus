@@ -19,6 +19,7 @@ Covers every contract in plan.md (§1–§11):
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import time
@@ -164,7 +165,7 @@ class TestLexiconAndRegistry:
         lex = default_lexicon_v1()
         lex.validate()
         assert lex.version == 1
-        assert len(lex.sha256) == 64
+        assert re.fullmatch(r"[0-9a-f]{64}", lex.sha256)
         assert lex.short_hash == lex.sha256[:8]
         assert lex.sha256 == _canonical_sha256(lex)
         # All built-in macros must obey the BPE backfire guard.
@@ -261,7 +262,7 @@ class TestLexiconAndRegistry:
         assert reg.get(1).sha256 == v1.sha256
         assert "$RV" not in reg.get(1).macros
         assert "$RV" in reg.get(2).macros
-        assert len(reg.list_versions()) == 2
+        assert len(reg.list_versions()) == len({v1.version, v2.version})
 
         # Old v1 frame MUST still decode cleanly via registry.
         decoded = decode_frame(frame_v1, registry=reg)
@@ -398,7 +399,7 @@ class TestFWP1TTelegraphic:
         wire = encode_telegraphic("FINDING", clauses, lexicon=lex, concept_registry=concepts)
         decoded = decode_telegraphic(wire, registry=reg, concept_registry=concepts)
         assert isinstance(decoded.payload["clauses"], list)
-        assert len(decoded.payload["clauses"]) == 2
+        assert len(decoded.payload["clauses"]) == len(clauses)
         assert "falsified" in decoded.payload["english"].lower()
 
     def test_telegraphic_rejects_unregistered_macro_and_concept(self) -> None:
@@ -713,7 +714,7 @@ class TestEvidenceGraphFWP3:
         assert isinstance(node2, EvidenceNode)
         assert node2.version == node1.version + 1
         assert node2.state["ci"] == "GREEN"
-        assert len(node2.state_sha256) == 64
+        assert re.fullmatch(r"[0-9a-f]{64}", node2.state_sha256)
 
         wire = encode_delta_ref("DONE", "422", graph)
         assert wire.startswith("!FWP3|DONE @422 Δ")

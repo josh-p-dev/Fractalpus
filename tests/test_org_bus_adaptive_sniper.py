@@ -153,7 +153,7 @@ def _make_batch_args(
 
 def _patch_launch_side_effects(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(org_bus, "resolve_project_id", lambda explicit="", **kw: explicit or "test-proj")
-    monkeypatch.setattr(org_bus, "route_model_for_role", lambda *a, **kw: "gemini-helium-medium")
+    monkeypatch.setattr(org_bus, "route_model_for_role", lambda *a, **kw: "model-synth-l2")
     monkeypatch.setattr(org_bus, "_enforce_gh_issue_binding", lambda **kw: None)
     monkeypatch.setattr(org_bus, "_enforce_peer_swarm_fairness", lambda **kw: None)
     monkeypatch.setattr(org_bus, "format_scars_for_launch", lambda *a, **kw: "")
@@ -252,7 +252,7 @@ def test_custom_cap_4_enforced_across_all_four_paths(
     monkeypatch.setattr(
         org_bus,
         "create_full_conversation",
-        lambda **kw: ({"id": "cid-sniper-4", "state": {"runState": "RUNNING"}}, "gemini-helium-medium"),
+        lambda **kw: ({"id": "cid-sniper-4", "state": {"runState": "RUNNING"}}, "model-synth-l2"),
     )
 
     args_ok = _make_launch_one_args(tmp_path, slot="sniper-4-ok", sniper=True, sniper_files=files_4)
@@ -427,7 +427,7 @@ def _run_launch_one_warning_check(
     args = _make_launch_one_args(tmp_path, owned_globs=owned_globs, level="L2")
     with (
         patch.object(org_bus, "resolve_project_id", return_value="test-proj"),
-        patch.object(org_bus, "create_full_conversation", return_value=({"id": "cid-l2-warn"}, "gemini-helium-medium")),
+        patch.object(org_bus, "create_full_conversation", return_value=({"id": "cid-l2-warn"}, "model-synth-l2")),
         patch.object(org_bus, "_patch_written_shift_cards"),
     ):
         rc = org_bus.cmd_launch_one(args)

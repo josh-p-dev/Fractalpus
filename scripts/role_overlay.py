@@ -1152,11 +1152,16 @@ class OverlayRegistry:
         return len(active_ids)
 
     def _check_active_cap(self, state: dict[str, Any], overlay_id: str) -> None:
+        raw_cap = state.get("max_active_emergent_overlays")
+        if isinstance(raw_cap, int) and not isinstance(raw_cap, bool) and raw_cap > 0:
+            cap = raw_cap
+        else:
+            cap = MAX_ACTIVE_EMERGENT_OVERLAYS
         active_count = self._count_active_excluding(state, overlay_id)
-        if active_count >= MAX_ACTIVE_EMERGENT_OVERLAYS:
+        if active_count >= cap:
             raise OverlayValidationError(
                 f"Cannot activate {overlay_id!r}: active emergent overlay cap reached "
-                f"({active_count}/{MAX_ACTIVE_EMERGENT_OVERLAYS})"
+                f"({active_count}/{cap})"
             )
 
     def _upsert_entry_unlocked(
@@ -1696,11 +1701,14 @@ def synthesize_candidate_overlay(
     ver_token = _sanitize_token_id(ver_clean, "1_0")
     proposal_id = f"prop_{overlay_id}_v{ver_token}"[:64]
 
-    failures_str = (
-        ", ".join(cluster.recurring_failure_modes)
-        if cluster.recurring_failure_modes
-        else "unspecified_rework"
-    )
+    if cluster.recurring_failure_modes:
+        failure_clause = (
+            f"Prevent recurring failure modes: {', '.join(cluster.recurring_failure_modes)}."
+        )
+    else:
+        failure_clause = (
+            f"Focus on {cluster.base_role_affinity} scope hygiene and deterministic checks."
+        )
     successes_str = (
         ", ".join(cluster.successful_patterns)
         if cluster.successful_patterns
@@ -1714,7 +1722,7 @@ def synthesize_candidate_overlay(
 
     raw_instructions = (
         f"Specialist guidance for task family '{cluster.task_family}'. "
-        f"Prevent recurring failure modes: {failures_str}. "
+        f"{failure_clause} "
         f"Apply verified successful patterns: {successes_str}. "
         f"Verify targeted checks and edge cases before handoff. "
         f"Do not apply outside scope: {bounds_str}."

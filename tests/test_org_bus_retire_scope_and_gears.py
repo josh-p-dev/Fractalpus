@@ -290,23 +290,21 @@ class TestRouteModelLiveDispatchPolicy:
         cfg_dir = tmp_path / ".ops"
         cfg_dir.mkdir(parents=True, exist_ok=True)
         (cfg_dir / "fractalpus.json").write_text(
-            json.dumps({"models": {"role_overrides": {"skeptic": "gemini-helium-medium"}}}),
+            json.dumps({"models": {"role_overrides": {"skeptic": "model-synth-override"}}}),
             encoding="utf-8",
         )
         monkeypatch.setattr(org_bus, "validate_child_model", lambda model, allow_l0=False, cwd=None: model)
 
         ov_model = org_bus.route_model_for_role("l2", "skeptic", cwd=tmp_path)
-        assert isinstance(ov_model, str)
-        assert "helium-medium" in ov_model
+        assert ov_model == "model-synth-override"
 
         exp_model = org_bus.route_model_for_role(
             "l2",
             "skeptic",
-            explicit="gemini-helium-low",
+            explicit="model-synth-explicit",
             cwd=tmp_path,
         )
-        assert isinstance(exp_model, str)
-        assert "helium-low" in exp_model
+        assert exp_model == "model-synth-explicit"
 
 
 def test_selection_receipt_v1_import_smoke() -> None:

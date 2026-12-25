@@ -381,7 +381,8 @@ def test_registry_enforces_max_12_active_emergent_overlays(tmp_path: Path) -> No
         reg.register(p)
         reg.activate(p, firewall_receipt=_make_receipt(p))
 
-    assert len(reg.list_active()) == 12
+    initial_active = len(reg.list_active())
+    assert initial_active == role_overlay.MAX_ACTIVE_EMERGENT_OVERLAYS
 
     p13 = _make_proposal(
         proposal_id="prop-012",
@@ -394,7 +395,7 @@ def test_registry_enforces_max_12_active_emergent_overlays(tmp_path: Path) -> No
     with pytest.raises(role_overlay.OverlayValidationError):
         reg.activate(p13, firewall_receipt=_make_receipt(p13))
 
-    assert len(reg.list_active()) == 12
+    assert len(reg.list_active()) == initial_active
 
 
 def test_registry_atomic_persistence_and_rollback(tmp_path: Path) -> None:

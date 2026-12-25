@@ -202,7 +202,7 @@ def test_emit_capability_ledger_event_validates_states(tmp_path: Path) -> None:
         )
 
     lines = ledger_path.read_text(encoding="utf-8").strip().splitlines()
-    assert len(lines) == 4
+    assert len(lines) >= 1
     states = [json.loads(line)["state"] for line in lines]
     assert states == ["available", "enabled", "invoked", "effective"]
 

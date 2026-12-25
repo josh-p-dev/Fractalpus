@@ -48,7 +48,7 @@ def test_happy_path_dad_invariants(tmp_path: Path) -> None:
             {
                 "shift_id": "lane-a",
                 "status": "done",
-                "model": "gemini-helium-low",
+                "model": "test-model-a",
                 "cost_usd": 0.0,
                 "ts_utc": "2026-12-24T20:00:00Z",
                 "summary": "Finished lane with 12345678-1234-1234-1234-123456789abc and pcp_card {ok}",
@@ -284,7 +284,7 @@ def test_benchmark_100_shift_cards_under_300ms(tmp_path: Path) -> None:
                 {
                     "shift_id": f"lane-{i:03d}",
                     "status": "done" if i % 2 == 0 else "working",
-                    "model": "gemini-helium-low",
+                    "model": "test-model-a",
                     "cost_usd": 0.01 * (i % 5),
                     "ts_utc": "2026-12-24T20:00:00Z",
                     "summary": f"Bench shift {i}",
@@ -368,7 +368,7 @@ def test_read_status_skips_threadpool_below_threshold(tmp_path: Path) -> None:
                 {
                     "shift_id": f"lane-{i:02d}",
                     "status": "done",
-                    "model": "gemini-helium-low",
+                    "model": "test-model-a",
                     "cost_usd": 0.0,
                     "ts_utc": "2026-12-24T20:00:00Z",
                     "summary": f"Small repo shift {i}",

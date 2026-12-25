@@ -28,19 +28,19 @@ def _clean_config() -> dict[str, Any]:
     cfg = copy.deepcopy(_FALLBACK_DEFAULTS)
     # Ensure a clean baseline without any banned models
     cfg["models"] = {
-        "l0": "gemini-4-neon-high",
-        "l1": "gemini-helium-high",
-        "l2": "gemini-helium-medium",
-        "l3": "gemini-helium-medium",
-        "l3_subagent": "gemini-helium-low",
-        "worker": "gemini-helium-low",
-        "subagent": "gemini-helium-low",
-        "peer_sniper": "gpt-6.3-astra",
+        "l0": "synth-l0-high",
+        "l1": "synth-worker-high",
+        "l2": "synth-worker-medium",
+        "l3": "synth-worker-medium",
+        "l3_subagent": "synth-worker-low",
+        "worker": "synth-worker-low",
+        "subagent": "synth-worker-low",
+        "peer_sniper": "synth-sniper-1",
         "role_overrides": {},
     }
     cfg["banned_models"] = {
         "universal_substrings": ["flash_lite", "claude", "opus"],
-        "child_only_substrings": ["neon-high"],
+        "child_only_substrings": ["synth-l0-high"],
         "unban_substrings": [],
         "child_only_unban_substrings": [],
         "allow_overrides": {},
@@ -48,10 +48,10 @@ def _clean_config() -> dict[str, Any]:
     cfg["gears"] = {
         "eco": {
             "models": {
-                "l0": "gemini-4-neon-high",
-                "l1": "gemini-helium-medium",
-                "l2": "gemini-helium-low",
-                "worker": "gemini-helium-low",
+                "l0": "synth-l0-high",
+                "l1": "synth-worker-medium",
+                "l2": "synth-worker-low",
+                "worker": "synth-worker-low",
             }
         }
     }
@@ -109,14 +109,14 @@ def test_universal_ban_hits() -> None:
 def test_child_only_ban_hits_and_l0_allowed() -> None:
     # Allowed in l0
     cfg = _clean_config()
-    cfg["models"]["l0"] = "gemini-4-neon-high"
+    cfg["models"]["l0"] = "synth-l0-high"
     res = validate_effective_config(cfg)
     assert res["ok"] is True
 
     # Hit in l1, l2, worker
     for tier in ("l1", "l2", "worker"):
         cfg_bad = _clean_config()
-        cfg_bad["models"][tier] = "gemini-4-neon-high"
+        cfg_bad["models"][tier] = "synth-l0-high"
         res_bad = validate_effective_config(cfg_bad)
         assert res_bad["ok"] is False
         assert any(c["path"] == f"models.{tier}" for c in res_bad["contradictions"])
@@ -132,8 +132,8 @@ def test_unban_and_allow_overrides_exemptions() -> None:
 
     # child_only_unban_substrings exempts child-only ban
     cfg_child_unban = _clean_config()
-    cfg_child_unban["models"]["l1"] = "gemini-4-neon-high"
-    cfg_child_unban["banned_models"]["child_only_unban_substrings"] = ["gemini-4-neon-high"]
+    cfg_child_unban["models"]["l1"] = "synth-l0-high"
+    cfg_child_unban["banned_models"]["child_only_unban_substrings"] = ["synth-l0-high"]
     res_child_unban = validate_effective_config(cfg_child_unban)
     assert res_child_unban["ok"] is True
 
@@ -224,7 +224,7 @@ def test_operational_caps_defaults_merging_and_bounds() -> None:
 def test_universal_ban_in_gear_model_list() -> None:
     for banned in ("claude-sonnet-4", "flash_lite"):
         cfg = _clean_config()
-        cfg["gears"]["eco"]["models"]["worker"] = ["gemini-helium-low", banned]
+        cfg["gears"]["eco"]["models"]["worker"] = ["synth-worker-low", banned]
         res = validate_effective_config(cfg)
         assert res["ok"] is False
         assert any("gears.eco.models.worker" in c["path"] for c in res["contradictions"])
@@ -233,15 +233,15 @@ def test_universal_ban_in_gear_model_list() -> None:
 def test_child_only_ban_in_gear_model_lists_and_l0_allowed() -> None:
     def _cfg_with_high_gear() -> dict[str, Any]:
         cfg = _clean_config()
-        cfg["banned_models"]["child_only_substrings"] = ["neon-xhigh", "carbon"]
+        cfg["banned_models"]["child_only_substrings"] = ["synth-l0-xhigh", "carbon"]
         cfg["gears"]["high"] = {
             "models": {
-                "l0": ["gemini-4-neon-xhigh"],
-                "l1": ["gemini-helium-high"],
-                "l2": ["gemini-helium-medium"],
-                "l3": ["gemini-helium-low"],
-                "worker": ["gemini-helium-low"],
-                "native_verifier": ["gemini-helium-low"],
+                "l0": ["synth-l0-xhigh"],
+                "l1": ["synth-worker-high"],
+                "l2": ["synth-worker-medium"],
+                "l3": ["synth-worker-low"],
+                "worker": ["synth-worker-low"],
+                "native_verifier": ["synth-worker-low"],
             }
         }
         return cfg
@@ -253,9 +253,9 @@ def test_child_only_ban_in_gear_model_lists_and_l0_allowed() -> None:
 
     # Denied in l2, l3, native_verifier lists
     for tier in ("l2", "l3", "native_verifier"):
-        for banned in ("gemini-4-neon-xhigh", "carbon"):
+        for banned in ("synth-l0-xhigh", "carbon"):
             cfg_bad = _cfg_with_high_gear()
-            cfg_bad["gears"]["high"]["models"][tier] = ["gemini-helium-low", banned]
+            cfg_bad["gears"]["high"]["models"][tier] = ["synth-worker-low", banned]
             res_bad = validate_effective_config(cfg_bad)
             assert res_bad["ok"] is False
             assert any(f"gears.high.models.{tier}" in c["path"] for c in res_bad["contradictions"])
@@ -270,7 +270,7 @@ def test_unexpected_gear_tier_key_with_banned_model_list_fails() -> None:
 
 
 def test_nested_list_and_tuple_in_gear_model_fails() -> None:
-    for nested in ([["gemini-helium-low", "claude-sonnet-4"]], (("gemini-helium-low", "flash_lite"),)):
+    for nested in ([["synth-worker-low", "claude-sonnet-4"]], (("synth-worker-low", "flash_lite"),)):
         cfg = _clean_config()
         cfg["gears"]["eco"]["models"]["worker"] = nested
         res = validate_effective_config(cfg)

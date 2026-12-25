@@ -1155,9 +1155,22 @@ def _status_from_receipts(
     return "unavailable", age_h
 
 
+def _is_proposed_record(row: Mapping[str, Any]) -> bool:
+    state = str(row.get("state") or "").strip().lower()
+    if state:
+        return state == "proposed"
+    status = str(row.get("status") or "").strip().lower()
+    return status == "proposed"
+
+
 def _is_active_overlay(row: Mapping[str, Any]) -> bool:
+    state = str(row.get("state") or "").strip().lower()
+    if state:
+        return state == "active"
+    if row.get("auto_activated") is False:
+        return False
     status = str(row.get("status", "active")).strip().lower()
-    if status in {"retired", "inactive", "archived", "deleted", "rejected"}:
+    if status in {"retired", "inactive", "archived", "deleted", "rejected", "disabled", "proposed"}:
         return False
     if row.get("active") is False or row.get("retired") is True:
         return False
@@ -1165,8 +1178,13 @@ def _is_active_overlay(row: Mapping[str, Any]) -> bool:
 
 
 def _is_active_squad(row: Mapping[str, Any]) -> bool:
+    state = str(row.get("state") or "").strip().lower()
+    if state:
+        return state == "active"
+    if row.get("auto_activated") is False:
+        return False
     status = str(row.get("status", "active")).strip().lower()
-    if status in {"retired", "inactive", "archived", "deleted"}:
+    if status in {"retired", "inactive", "archived", "deleted", "rejected", "disabled", "proposed"}:
         return False
     if row.get("active") is False or row.get("retired") is True:
         return False
@@ -1185,6 +1203,8 @@ def _read_specialization_snapshot(
 
     active_overlays = [r for r in overlays if _is_active_overlay(r)]
     active_squads = [r for r in squads if _is_active_squad(r)]
+    proposed_overlays_count = sum(1 for r in overlays if _is_proposed_record(r))
+    proposed_squads_count = sum(1 for r in squads if _is_proposed_record(r))
 
     injected_count = 0
     latest_dt: datetime | None = None
@@ -1213,9 +1233,11 @@ def _read_specialization_snapshot(
         "role_outcomes_count": len(role_outcomes),
         "overlays_total_count": len(overlays),
         "active_overlays_count": len(active_overlays),
+        "proposed_overlays_count": proposed_overlays_count,
         "active_overlays": active_overlays,
         "squads_total_count": len(squads),
         "active_squads_count": len(active_squads),
+        "proposed_squads_count": proposed_squads_count,
         "active_squads": active_squads,
         "selection_receipts_count": len(sel_receipts),
         "injected_overlay_receipts_count": injected_count,
@@ -2703,11 +2725,17 @@ _DOMAIN_BLUEPRINTS: dict[str, dict[str, Any]] = {
 }
 
 
+def _keyword_matches(kw: str, task_lower: str) -> bool:
+    if kw == "train":
+        return bool(re.search(r"(?<!merge[-_ ])(?<![a-z0-9])train(?![a-z0-9])", task_lower))
+    return bool(re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", task_lower))
+
+
 def _detect_domain(repo_stacks: Sequence[str], task_lower: str) -> str:
     # Task text gets first priority so a media task inside a Python repo picks media_video.
     for domain in ("media_video", "game_graphics", "web_ui", "rust", "ml_data", "go", "node_ts", "python"):
         kws = _DOMAIN_BLUEPRINTS[domain]["keywords"]
-        if any(kw in task_lower for kw in kws):
+        if any(_keyword_matches(kw, task_lower) for kw in kws):
             return domain
     for domain in ("media_video", "game_graphics", "web_ui", "rust", "ml_data", "go", "node_ts", "python"):
         if domain in repo_stacks:
@@ -2729,39 +2757,72 @@ def _recommend_squad(
         best_sq: Mapping[str, Any] | None = None
         best_rank = -1
         for sq in active_squads:
-            sq_domain = str(sq.get("domain") or sq.get("task_family") or "").lower()
+            sq_candidates: list[str] = []
+            for key in ("domain", "domain_signature", "task_family"):
+                val = str(sq.get(key) or "").strip().lower()
+                if val:
+                    sq_candidates.append(val)
+            raw_tfs = sq.get("task_families")
+            if isinstance(raw_tfs, (list, tuple)):
+                for tf in raw_tfs:
+                    val = str(tf or "").strip().lower()
+                    if val:
+                        sq_candidates.append(val)
             rank = 0
-            if sq_domain and (sq_domain == domain or sq_domain in task_lower):
+            if any(c == domain or c in task_lower for c in sq_candidates):
                 rank += 10
             if sq.get("verified_pass") is True:
                 rank += 2
+            else:
+                pass_rate = sq.get("squad_pass_rate")
+                if isinstance(pass_rate, (int, float)) and not isinstance(pass_rate, bool):
+                    rank += int(pass_rate * 2)
             score_val = sq.get("score")
-            if isinstance(score_val, (int, float)):
+            if not isinstance(score_val, (int, float)) or isinstance(score_val, bool):
+                score_val = sq.get("causal_synergy_score")
+            if isinstance(score_val, (int, float)) and not isinstance(score_val, bool):
                 rank += int(score_val * 5)
             if rank > best_rank:
                 best_rank = rank
                 best_sq = sq
         if best_sq is not None:
             roles_raw = best_sq.get("roles") or best_sq.get("members") or ("architect", "builder", "verifier")
-            roles_t = (
-                tuple(str(r) for r in roles_raw if str(r).strip())
-                if isinstance(roles_raw, (list, tuple))
-                else ("architect", "builder", "verifier")
-            )
+            parsed_roles: list[str] = []
+            parsed_role_oids: list[str] = []
+            if isinstance(roles_raw, (list, tuple)):
+                for r in roles_raw:
+                    if isinstance(r, Mapping):
+                        role_name = str(r.get("base_role") or r.get("role_id") or r.get("role") or "").strip()
+                        if role_name:
+                            parsed_roles.append(role_name)
+                        role_oid = str(r.get("overlay_id") or "").strip()
+                        if role_oid and role_oid not in parsed_role_oids:
+                            parsed_role_oids.append(role_oid)
+                    else:
+                        role_name = str(r).strip()
+                        if role_name:
+                            parsed_roles.append(role_name)
+            roles_t = tuple(parsed_roles) if parsed_roles else ("architect", "builder", "verifier")
             oids_raw = best_sq.get("overlay_ids") or ()
             oids_t = (
-                tuple(str(o) for o in oids_raw if str(o).strip())
+                tuple(str(o).strip() for o in oids_raw if str(o).strip())
                 if isinstance(oids_raw, (list, tuple))
                 else ()
             )
+            if not oids_t and parsed_role_oids:
+                oids_t = tuple(parsed_role_oids)
             return SquadRecommendation(
                 squad_id=str(best_sq.get("squad_id") or best_sq.get("id") or "persisted-squad"),
                 name=str(best_sq.get("name") or best_sq.get("title") or "Persisted Specialist Squad"),
                 origin="persisted_squad",
-                domain=str(best_sq.get("domain") or domain),
+                domain=str(best_sq.get("domain") or best_sq.get("domain_signature") or domain),
                 roles=roles_t or ("architect", "builder", "verifier"),
                 overlay_ids=oids_t,
-                rationale=str(best_sq.get("rationale") or "Selected from persisted active squads in <repo>/.ops/specialization/squads.jsonl."),
+                rationale=str(
+                    best_sq.get("rationale")
+                    or best_sq.get("reason")
+                    or "Selected from persisted active squads in <repo>/.ops/specialization/squads.jsonl."
+                ),
                 activation_hint="fractalpus status",
             )
 
@@ -2769,9 +2830,9 @@ def _recommend_squad(
     if active_overlays:
         roles_seen: list[str] = []
         oids_seen: list[str] = []
-        for ov in active_overlays[:4]:
+        for ov in active_overlays:
             oid = str(ov.get("overlay_id") or ov.get("id") or "").strip()
-            role = str(ov.get("role_id") or ov.get("role") or "").strip()
+            role = str(ov.get("base_role_affinity") or ov.get("role_id") or ov.get("role") or "").strip()
             if oid and oid not in oids_seen:
                 oids_seen.append(oid)
             if role and role not in roles_seen:

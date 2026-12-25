@@ -214,7 +214,9 @@ def test_orphan_reaper_integration_preserves_l0_l1(tmp_path: Path, monkeypatch: 
         def _apply_conversation_pin(cid: str, *, pinned: bool, archived: bool) -> None:
             pinned_calls.append((cid, pinned, archived))
 
-    monkeypatch.setattr("fractalpus.bus.reap_orphans.resolve_org_bus", lambda _mod=None: _FakeOrgBus())
+    import fractalpus.bus.reap_orphans as _reap_orphans
+
+    monkeypatch.setattr(_reap_orphans, "resolve_org_bus", lambda _mod=None: _FakeOrgBus())
 
     sup = AutopilotDaemonSupervisor(repo_dir=tmp_path, shifts_dir=shifts_dir)
     receipt = sup._dispatch_subsystem("orphan_reaper", dry_run=False, now_ts=time.time(), force=True)

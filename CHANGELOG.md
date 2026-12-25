@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.9.1] - 2026-12-25
+
+Patch release **Fractalpus v3.9.1** (append-only immutable SemVer patch release completing Epic `#2209` on top of `v3.9.0` `7ef3a39`; immutable tag `v3.9.0` was never rewritten).
+
+### Fixed
+- **Dogfood Self-Heal & Live Crucible Hardening (`PR #2291` / `#2283`, `2f569d5`):** Waiting-parent Heartbeat fix, mid-session urgent inbox drain, and live Crucible fixes.
+- **Flagship Docs Elegance & 0-Drift Parity (`PR #2304` / `#2286`, `#2287`, `#2288`, `697b725`):** Flagship `README.md`, refreshed `docs/AGENT-SETUP.md`, onboarding interview, architecture/roadmap docs, `llms.txt` (`fractalpus config` & `fractalpus stack-profile`, `smartscripts_count=0`), and `18/18` skills audited.
+- **Installed-Wheel `_plugin_root` Scripts Resolution:** Updated `fractalpus/bus_cells/_deps.py`, `fractalpus/vitals/common.py`, `fractalpus/graveyard_cells/_constants.py`, and `fractalpus/rsi_propose_cells/_common.py` to resolve `scripts/` via `fractalpus._paths.get_plugin_root()` (with `_plugin_root/scripts` fallback) while preserving `FRACTALPUS_PKG_DIR` as the `fractalpus` package directory, unblocking isolated-venv `fractalpus bus --help`, `fractalpus board --help`, and `fractalpus doctor --json`, plus real-filesystem regression test `tests/test_wheel_plugin_root_scripts.py`.
+
 ## [3.9.0] - 2026-12-25
 
 Minor release **Fractalpus v3.9.0** ("The Awakened & Exorcised Organism", Epic `#2209`, 21 PRs merged since `v3.8.2` `c822507`).

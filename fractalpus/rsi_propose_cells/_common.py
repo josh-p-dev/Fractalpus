@@ -38,7 +38,24 @@ def _facade_attr(name: str, default: Any) -> Any:
     return getattr(mod, name, default) if mod is not None else default
 
 
-_SCRIPTS_DIR = Path(__file__).resolve().parents[2] / "scripts"
+def _resolve_scripts_dir() -> Path:
+    """Resolve bundled/checkout scripts dir cleanly in both checkouts and wheels."""
+    try:
+        from fractalpus._paths import get_plugin_root
+
+        root = get_plugin_root()
+        if (root / "scripts").is_dir():
+            return root / "scripts"
+    except Exception:
+        pass
+    pkg_dir = Path(__file__).resolve().parents[1]
+    bundled = pkg_dir / "_plugin_root" / "scripts"
+    if bundled.is_dir():
+        return bundled
+    return pkg_dir.parent / "scripts"
+
+
+_SCRIPTS_DIR = _resolve_scripts_dir()
 _sl_path = _SCRIPTS_DIR / "_sibling_loader.py"
 _sl_spec = _ilu.spec_from_file_location("_sibling_loader", _sl_path)
 assert _sl_spec is not None and _sl_spec.loader is not None
@@ -63,7 +80,7 @@ def _load_immutable_rails() -> Any:
             raise ModuleNotFoundError(f"No module named '{full_name}'")
         return existing
 
-    pkg_dir = Path(__file__).resolve().parents[2] / "fractalpus"
+    pkg_dir = Path(__file__).resolve().parents[1]
     rsi_dir = pkg_dir / "rsi"
     rails_path = rsi_dir / "immutable_rails.py"
     if rails_path.is_file():

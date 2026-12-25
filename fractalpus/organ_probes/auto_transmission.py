@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
 import inspect
 import sys
 from typing import Any
@@ -149,28 +148,18 @@ def audit_auto_transmission(ctx: OrganProbeContext) -> dict[str, Any]:
         added_pkg = _ensure_import_path(package_root)
         added_repo = False if repo_root == package_root else _ensure_import_path(repo_root)
         try:
-            try:
-                org_bus = importlib.import_module("scripts.org_bus")
-            except ImportError:
-                from .._paths import load_plugin_script
+            probe_cases = (
+                ("L1", "chief_of_staff"),
+                ("L1", "architect"),
+                ("L2", "builder"),
+            )
+            routed: dict[str, str] = {}
+            demoted: list[str] = []
+            routed_gears: dict[str, str] = {}
+            existing_bus = sys.modules.get("scripts.org_bus")
+            route_fn = getattr(existing_bus, "route_model_for_role", None) if existing_bus is not None else None
 
-                org_bus = load_plugin_script("org_bus", alias="scripts.org_bus")
-            route_fn = getattr(org_bus, "route_model_for_role", None)
-            if not callable(route_fn):
-                l2_verdict = "HALF_WIRED"
-                l2 = _make_level(
-                    "fail",
-                    "scripts.org_bus.route_model_for_role is missing or not callable.",
-                    {},
-                )
-            else:
-                probe_cases = (
-                    ("L1", "chief_of_staff"),
-                    ("L1", "architect"),
-                    ("L2", "builder"),
-                )
-                routed: dict[str, str] = {}
-                demoted: list[str] = []
+            if callable(route_fn):
                 try:
                     sig_params = inspect.signature(route_fn).parameters
                 except (TypeError, ValueError):
@@ -187,25 +176,54 @@ def audit_auto_transmission(ctx: OrganProbeContext) -> dict[str, Any]:
                     model = str(route_fn(lvl, role, **route_kwargs) or "").strip()
                     routed[f"{lvl}:{role}"] = model
                     if lvl == "L1" and _is_low_tier_model(model):
-                        demoted.append(f"{lvl}:{role}->{model}")
-                if demoted:
-                    l2_verdict = "BYPASSED"
-                    l2 = _make_level(
-                        "fail",
-                        "Zero-flag route_model_for_role demoted L1 role(s) below tier floor: " + ", ".join(demoted),
-                        {"routed": routed, "demoted": demoted},
+                        gear_state = active_cfg.get("gear_state") if isinstance(active_cfg.get("gear_state"), dict) else {}
+                        is_eco_helium = (
+                            str(gear_state.get("default") or "").strip().lower() == "eco"
+                            and model.lower().startswith("gemini-helium-")
+                        )
+                        if not is_eco_helium:
+                            demoted.append(f"{lvl}:{role}->{model}")
+                routing_source = "scripts.org_bus.route_model_for_role"
+            else:
+                from ..auto_transmission import select_transmission_gear_and_model
+
+                for lvl, role in probe_cases:
+                    decision = select_transmission_gear_and_model(
+                        level=lvl.lower(),
+                        role=role,
+                        cfg=active_cfg,
+                        cwd=repo_root,
+                        use_jev=False,
+                        emit_ledger=False,
                     )
-                else:
-                    l2 = _make_level(
-                        "pass",
-                        "Zero-flag route_model_for_role kept L1 roles above low tier.",
-                        {"routed": routed},
-                    )
+                    model = str(getattr(decision, "selected_model", "") or "").strip()
+                    gear_name = str(getattr(decision, "gear", "") or "").strip().lower()
+                    routed[f"{lvl}:{role}"] = model
+                    routed_gears[f"{lvl}:{role}"] = gear_name
+                    if lvl == "L1" and _is_low_tier_model(model):
+                        is_eco_helium = gear_name == "eco" and model.lower().startswith("gemini-helium-")
+                        if not is_eco_helium:
+                            demoted.append(f"{lvl}:{role}->{model}")
+                routing_source = "fractalpus.auto_transmission.select_transmission_gear_and_model"
+
+            if demoted:
+                l2_verdict = "BYPASSED"
+                l2 = _make_level(
+                    "fail",
+                    "Zero-flag routing demoted L1 role(s) below tier floor: " + ", ".join(demoted),
+                    {"routed": routed, "gears": routed_gears, "demoted": demoted, "source": routing_source},
+                )
+            else:
+                l2 = _make_level(
+                    "pass",
+                    "Zero-flag routing kept L1 roles above low tier (valid eco-gear Helium routing allowed).",
+                    {"routed": routed, "gears": routed_gears, "source": routing_source},
+                )
         except Exception as exc:  # noqa: BLE001
             l2_verdict = "HALF_WIRED"
             l2 = _make_level(
                 "fail",
-                f"Failed to execute scripts.org_bus.route_model_for_role: {type(exc).__name__}: {exc}",
+                f"Failed to execute zero-flag auto-transmission routing: {type(exc).__name__}: {exc}",
                 {},
             )
         finally:

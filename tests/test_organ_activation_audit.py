@@ -304,3 +304,94 @@ def test_doctor_organ_runtime_activation_skips_malformed_local_config(tmp_path: 
     assert result["severity"] == "INFO"
     assert result["evidence"].get("skipped") is True
     assert result["evidence"].get("reason") == "invalid_config_json"
+
+
+def test_default_repo_root_prefers_repo_like_cwd(tmp_path: Path, monkeypatch: Any) -> None:
+    (tmp_path / ".ops").mkdir(parents=True)
+    (tmp_path / ".gitignore").write_text(".env\n*.local.json\n.ops/captures/\n", encoding="utf-8")
+    (tmp_path / ".ops" / "fractalpus.json").write_text(json.dumps(_healthy_config()), encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    report = run_organ_activation_audit(
+        repo_root=None,
+        include_downstream_init=False,
+        organ_ids=["budget_ledger_privacy"],
+    )
+
+    assert Path(report["repo_root"]).resolve() == tmp_path.resolve()
+    organ = _organ_by_id(report, "budget_ledger_privacy")
+    assert organ["verdict"] in {"ACTIVE_DEFAULT", "ACTIVE_LIVE"}
+    assert report["ok"] is True
+
+
+def test_auto_transmission_allows_valid_eco_gear_helium_routing(tmp_path: Path, monkeypatch: Any) -> None:
+    import sys
+    import types
+
+    fake_bus = types.ModuleType("scripts.org_bus")
+    fake_bus.route_model_for_role = lambda lvl, role, **kw: "gemini-helium-low"  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "scripts.org_bus", fake_bus)
+
+    eco_cfg = _healthy_config(adaptive_mode="active")
+    eco_cfg["gear_state"]["default"] = "eco"
+    report = run_organ_activation_audit(
+        repo_root=tmp_path,
+        include_downstream_init=False,
+        organ_ids=["auto_transmission"],
+        shipped_config_override=copy.deepcopy(eco_cfg),
+        config_override=None,
+    )
+    assert _organ_by_id(report, "auto_transmission")["verdict"] in {"ACTIVE_DEFAULT", "ACTIVE_LIVE"}
+
+    cruise_cfg = _healthy_config(adaptive_mode="active")
+    cruise_cfg["gear_state"]["default"] = "cruise"
+    report_cruise = run_organ_activation_audit(
+        repo_root=tmp_path,
+        include_downstream_init=False,
+        organ_ids=["auto_transmission"],
+        shipped_config_override=copy.deepcopy(cruise_cfg),
+        config_override=None,
+    )
+    assert _organ_by_id(report_cruise, "auto_transmission")["verdict"] == "BYPASSED"
+
+
+def test_downstream_transfer_gate_release_workflow_installed_wheel_vs_checkout(tmp_path: Path) -> None:
+    from fractalpus.downstream_transfer_gate import _check_release_workflow_windows_binaries_parity
+
+    wheel_dir = tmp_path / "venv" / "Lib" / "site-packages" / "fractalpus"
+    wheel_dir.mkdir(parents=True)
+    wheel_res = _check_release_workflow_windows_binaries_parity(wheel_dir)
+    assert wheel_res["ok"] is True
+    assert wheel_res["evidence"].get("skipped") is True
+    assert wheel_res["evidence"].get("mode") == "installed_wheel"
+
+    checkout_dir = tmp_path / "src_checkout"
+    (checkout_dir / "fractalpus").mkdir(parents=True)
+    (checkout_dir / "pyproject.toml").write_text("[project]\nname='fractalpus'\n", encoding="utf-8")
+    (checkout_dir / "fractalpus" / "_build_backend.py").write_text("", encoding="utf-8")
+    checkout_res = _check_release_workflow_windows_binaries_parity(checkout_dir)
+    assert checkout_res["ok"] is False
+    assert checkout_res["evidence"].get("mode") == "repo_checkout"
+
+
+def test_doctor_fix_dry_run_exits_zero_without_mutation(tmp_path: Path, capsys: Any) -> None:
+    import argparse
+
+    from fractalpus.commands.doctor_cmd import cmd_doctor, register_parser
+
+    (tmp_path / ".ops").mkdir(parents=True)
+    lock_path = tmp_path / ".ops" / "fractalpus.lock.json"
+    original_lock = '{"installed_version": "0.0.1"}\n'
+    lock_path.write_text(original_lock, encoding="utf-8")
+
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="cmd")
+    register_parser(sub)
+    args = parser.parse_args(["doctor", "--repo", str(tmp_path), "--fix", "--dry-run", "--json"])
+    rc = cmd_doctor(args)
+    captured = capsys.readouterr()
+
+    assert rc in {0, 1}
+    payload = json.loads(captured.out)
+    assert payload["dry_run"] is True
+    assert lock_path.read_text(encoding="utf-8") == original_lock

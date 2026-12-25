@@ -1,0 +1,39 @@
+"""Universal <3s Stack-Aware Auto-Profiler for Fractalpus.
+
+Provides a pure-stdlib, self-registering cellular adapter registry and
+single-pass repository profiler that synthesizes stack detections,
+build/test/verify commands, disjoint risk globs, Amdahl monolith hotspots,
+and brownfield rule-bloat signals.
+"""
+
+from __future__ import annotations
+
+from fractalpus.stack_profiler.adapters import (
+    RepoSnapshot,
+    StackAdapter,
+    StackDetection,
+    discover_adapters,
+    get_registered_adapters,
+    register_stack_adapter,
+    unregister_stack_adapter,
+)
+from fractalpus.stack_profiler.detector import (
+    DEFAULT_SKIP_DIRS,
+    StackProfileReport,
+    build_repo_snapshot,
+    profile_repo,
+)
+
+__all__ = [
+    "DEFAULT_SKIP_DIRS",
+    "RepoSnapshot",
+    "StackAdapter",
+    "StackDetection",
+    "StackProfileReport",
+    "build_repo_snapshot",
+    "discover_adapters",
+    "get_registered_adapters",
+    "profile_repo",
+    "register_stack_adapter",
+    "unregister_stack_adapter",
+]

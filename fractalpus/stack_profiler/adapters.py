@@ -1,0 +1,483 @@
+"""Self-registering cellular stack adapter registry.
+
+Any language, runtime, framework, or engine stack can drop in as a
+self-registering cell using ``@register_stack_adapter`` without editing
+the detector.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Protocol, runtime_checkable
+
+
+@dataclass(frozen=True)
+class RepoSnapshot:
+    """Immutable single-pass view of a repository for zero-rewalk adapter inspection."""
+
+    repo_root: Path
+    rel_files: tuple[str, ...]
+    top_dirs: tuple[str, ...]
+    ext_counts: dict[str, int] = field(default_factory=dict)
+    manifest_cache: dict[str, str] = field(default_factory=dict)
+
+    def has_file(self, rel_path: str) -> bool:
+        normalized = rel_path.replace("\\", "/").lstrip("./")
+        return normalized in self._file_set()
+
+    def _file_set(self) -> frozenset[str]:
+        cached = getattr(self, "_cached_file_set", None)
+        if cached is None:
+            cached = frozenset(self.rel_files)
+            object.__setattr__(self, "_cached_file_set", cached)
+        return cached
+
+    def find_files_named(self, filename: str) -> list[str]:
+        target = filename.lower()
+        return [
+            p for p in self.rel_files
+            if p.rsplit("/", 1)[-1].lower() == target
+        ]
+
+    def files_matching_ext(self, ext: str) -> list[str]:
+        norm = ext.lower() if ext.startswith(".") else f".{ext.lower()}"
+        return [p for p in self.rel_files if p.lower().endswith(norm)]
+
+    def read_manifest(self, rel_path: str, max_bytes: int = 65536) -> str:
+        normalized = rel_path.replace("\\", "/").lstrip("./")
+        if normalized in self.manifest_cache:
+            return self.manifest_cache[normalized]
+        full = self.repo_root / normalized
+        if not full.is_file():
+            return ""
+        try:
+            with full.open("rb") as fh:
+                raw = fh.read(max_bytes)
+            text = raw.decode("utf-8", errors="replace")
+        except OSError:
+            text = ""
+        self.manifest_cache[normalized] = text
+        return text
+
+
+@dataclass
+class StackDetection:
+    """Structured detection result emitted by a single stack adapter cell."""
+
+    stack_id: str
+    display_name: str
+    confidence: float
+    evidence_files: list[str] = field(default_factory=list)
+    build_commands: list[str] = field(default_factory=list)
+    test_commands: list[str] = field(default_factory=list)
+    verify_commands: list[str] = field(default_factory=list)
+    lint_commands: list[str] = field(default_factory=list)
+    risk_globs: list[str] = field(default_factory=list)
+    owned_globs: list[str] = field(default_factory=list)
+    domain_cartridges: list[str] = field(default_factory=list)
+    smartscripts: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@runtime_checkable
+class StackAdapter(Protocol):
+    """Protocol implemented by every self-registering stack adapter cell."""
+
+    stack_id: str
+    display_name: str
+    priority: int
+
+    def detect(self, snapshot: RepoSnapshot) -> StackDetection | None: ...
+
+
+@dataclass(frozen=True)
+class FunctionStackAdapter:
+    """Adapter wrapper created by ``@register_stack_adapter``."""
+
+    stack_id: str
+    display_name: str
+    detector_fn: Callable[[RepoSnapshot], StackDetection | None]
+    priority: int = 100
+
+    def detect(self, snapshot: RepoSnapshot) -> StackDetection | None:
+        return self.detector_fn(snapshot)
+
+
+_ADAPTER_REGISTRY: dict[str, StackAdapter] = {}
+
+
+def register_stack_adapter(
+    stack_id: str,
+    *,
+    display_name: str = "",
+    priority: int = 100,
+) -> Callable[[Callable[[RepoSnapshot], StackDetection | None]], Callable[[RepoSnapshot], StackDetection | None]]:
+    """Decorator to self-register a stack adapter cell into the global registry."""
+
+    def _decorator(
+        fn: Callable[[RepoSnapshot], StackDetection | None],
+    ) -> Callable[[RepoSnapshot], StackDetection | None]:
+        adapter = FunctionStackAdapter(
+            stack_id=stack_id,
+            display_name=display_name or stack_id,
+            detector_fn=fn,
+            priority=priority,
+        )
+        _ADAPTER_REGISTRY[stack_id] = adapter
+        setattr(fn, "__stack_adapter__", adapter)
+        return fn
+
+    return _decorator
+
+
+def unregister_stack_adapter(stack_id: str) -> bool:
+    """Remove a registered stack adapter by ``stack_id`` (useful for tests/plugins)."""
+    return _ADAPTER_REGISTRY.pop(stack_id, None) is not None
+
+
+def get_registered_adapters() -> list[StackAdapter]:
+    """Return all registered stack adapters sorted deterministically by (priority, stack_id)."""
+    return sorted(_ADAPTER_REGISTRY.values(), key=lambda a: (a.priority, a.stack_id))
+
+
+def discover_adapters() -> list[StackAdapter]:
+    """Return all discovered stack adapter cells (idempotent)."""
+    return get_registered_adapters()
+
+
+# ---------------------------------------------------------------------------
+# Helpers for package manager & manifest inspection
+# ---------------------------------------------------------------------------
+
+
+def _detect_js_pm(snapshot: RepoSnapshot) -> str:
+    if snapshot.has_file("pnpm-lock.yaml"):
+        return "pnpm"
+    if snapshot.has_file("bun.lockb") or snapshot.has_file("bun.lock"):
+        return "bun"
+    if snapshot.has_file("yarn.lock"):
+        return "yarn"
+    return "npm"
+
+
+def _parse_package_json(snapshot: RepoSnapshot, rel_path: str = "package.json") -> dict[str, Any]:
+    raw = snapshot.read_manifest(rel_path)
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+# ---------------------------------------------------------------------------
+# Built-in Self-Registered Cellular Adapters (9 Target Stacks)
+# ---------------------------------------------------------------------------
+
+
+@register_stack_adapter("python", display_name="Python", priority=10)
+def _detect_python(snapshot: RepoSnapshot) -> StackDetection | None:
+    manifests = (
+        snapshot.find_files_named("pyproject.toml")
+        + snapshot.find_files_named("setup.py")
+        + snapshot.find_files_named("requirements.txt")
+    )
+    py_count = snapshot.ext_counts.get(".py", 0)
+    if not manifests and py_count == 0:
+        return None
+
+    evidence = list(dict.fromkeys(manifests[:5]))
+    if not evidence:
+        evidence = snapshot.files_matching_ext(".py")[:3]
+
+    pyproject_text = snapshot.read_manifest("pyproject.toml") if snapshot.has_file("pyproject.toml") else ""
+    has_ruff = "ruff" in pyproject_text or snapshot.has_file("ruff.toml") or snapshot.has_file(".ruff.toml")
+    has_mypy = "mypy" in pyproject_text
+    has_uv = snapshot.has_file("uv.lock")
+
+    build_cmds = ["uv sync"] if has_uv else (["python -m pip install -e ."] if snapshot.has_file("pyproject.toml") else ["python -m py_compile"])
+    test_cmds = ["pytest -q"]
+    lint_cmds = ["ruff check ."] if has_ruff else ["python -m compileall -q ."]
+    verify_cmds = list(dict.fromkeys(test_cmds + (["mypy ."] if has_mypy else []) + lint_cmds))
+
+    confidence = 0.95 if manifests else (0.75 if py_count >= 2 else 0.55)
+    return StackDetection(
+        stack_id="python",
+        display_name="Python",
+        confidence=confidence,
+        evidence_files=evidence,
+        build_commands=build_cmds,
+        test_commands=test_cmds,
+        verify_commands=verify_cmds,
+        lint_commands=lint_cmds,
+        risk_globs=["pyproject.toml", "setup.py", "requirements*.txt", "uv.lock", "poetry.lock"],
+        owned_globs=["**/*.py", "tests/**/*.py"],
+        domain_cartridges=["python-backend", "pytest-quality"],
+        smartscripts=["py-test-smoke", "py-lint-check"],
+    )
+
+
+@register_stack_adapter("nextjs", display_name="Next.js", priority=15)
+def _detect_nextjs(snapshot: RepoSnapshot) -> StackDetection | None:
+    next_configs = (
+        snapshot.find_files_named("next.config.js")
+        + snapshot.find_files_named("next.config.mjs")
+        + snapshot.find_files_named("next.config.ts")
+        + snapshot.find_files_named("next.config.cjs")
+    )
+    pkg_files = snapshot.find_files_named("package.json")
+    has_next_dep = False
+    matched_pkg: str | None = None
+    for pkg_path in pkg_files[:5]:
+        pkg = _parse_package_json(snapshot, pkg_path)
+        deps = {**pkg.get("dependencies", {}), **pkg.get("devDependencies", {})}
+        if "next" in deps:
+            has_next_dep = True
+            matched_pkg = pkg_path
+            break
+
+    if not next_configs and not has_next_dep:
+        return None
+
+    evidence = list(dict.fromkeys(next_configs[:3] + ([matched_pkg] if matched_pkg else [])))
+    pm = _detect_js_pm(snapshot)
+    run_prefix = f"{pm} run" if pm == "npm" else pm
+
+    return StackDetection(
+        stack_id="nextjs",
+        display_name="Next.js",
+        confidence=0.96 if (next_configs and has_next_dep) else 0.85,
+        evidence_files=evidence,
+        build_commands=[f"{run_prefix} build"],
+        test_commands=[f"{run_prefix} test"],
+        verify_commands=[f"{run_prefix} build", f"{run_prefix} lint"],
+        lint_commands=[f"{run_prefix} lint"],
+        risk_globs=["next.config.*", "package.json", "app/layout.*", "pages/_app.*"],
+        owned_globs=["app/**/*", "pages/**/*", "components/**/*", "src/**/*"],
+        domain_cartridges=["nextjs-web", "frontend-perf"],
+        smartscripts=["nextjs-build-verify", "web-vitals-check"],
+    )
+
+
+@register_stack_adapter("typescript", display_name="TypeScript / JavaScript", priority=20)
+def _detect_typescript(snapshot: RepoSnapshot) -> StackDetection | None:
+    tsconfigs = snapshot.find_files_named("tsconfig.json")
+    pkg_files = snapshot.find_files_named("package.json")
+    ts_count = snapshot.ext_counts.get(".ts", 0) + snapshot.ext_counts.get(".tsx", 0)
+    js_count = snapshot.ext_counts.get(".js", 0) + snapshot.ext_counts.get(".jsx", 0) + snapshot.ext_counts.get(".mjs", 0)
+
+    if not tsconfigs and not pkg_files and (ts_count + js_count) == 0:
+        return None
+
+    evidence = list(dict.fromkeys(tsconfigs[:3] + pkg_files[:3]))
+    if not evidence:
+        evidence = (snapshot.files_matching_ext(".ts") + snapshot.files_matching_ext(".js"))[:3]
+
+    pm = _detect_js_pm(snapshot)
+    run_prefix = f"{pm} run" if pm == "npm" else pm
+    pkg = _parse_package_json(snapshot, pkg_files[0]) if pkg_files else {}
+    scripts = pkg.get("scripts", {}) if isinstance(pkg.get("scripts"), dict) else {}
+
+    build_cmds = [f"{run_prefix} build"] if "build" in scripts else (["npx tsc --noEmit"] if tsconfigs else [])
+    test_cmds = [f"{run_prefix} test"] if "test" in scripts else [f"{pm} test"]
+    lint_cmds = [f"{run_prefix} lint"] if "lint" in scripts else (["npx tsc --noEmit"] if tsconfigs else [])
+    verify_cmds = list(dict.fromkeys((["npx tsc --noEmit"] if tsconfigs else []) + test_cmds + lint_cmds))
+
+    confidence = 0.95 if (tsconfigs or pkg_files) else 0.65
+    return StackDetection(
+        stack_id="typescript",
+        display_name="TypeScript / JavaScript",
+        confidence=confidence,
+        evidence_files=evidence,
+        build_commands=build_cmds or [f"{run_prefix} build"],
+        test_commands=test_cmds,
+        verify_commands=verify_cmds,
+        lint_commands=lint_cmds,
+        risk_globs=["package.json", "tsconfig.json", "pnpm-lock.yaml", "package-lock.json", "yarn.lock", "bun.lockb"],
+        owned_globs=["src/**/*.ts", "src/**/*.tsx", "src/**/*.js", "tests/**/*.ts"],
+        domain_cartridges=["ts-node", "frontend-web"],
+        smartscripts=["ts-typecheck", "js-test-suite"],
+    )
+
+
+@register_stack_adapter("rust", display_name="Rust", priority=25)
+def _detect_rust(snapshot: RepoSnapshot) -> StackDetection | None:
+    cargos = snapshot.find_files_named("Cargo.toml")
+    rs_count = snapshot.ext_counts.get(".rs", 0)
+    if not cargos and rs_count == 0:
+        return None
+
+    evidence = list(dict.fromkeys(cargos[:5])) or snapshot.files_matching_ext(".rs")[:3]
+    return StackDetection(
+        stack_id="rust",
+        display_name="Rust",
+        confidence=0.97 if cargos else 0.7,
+        evidence_files=evidence,
+        build_commands=["cargo build"],
+        test_commands=["cargo test"],
+        verify_commands=["cargo check", "cargo test", "cargo clippy --all-targets"],
+        lint_commands=["cargo clippy --all-targets", "cargo fmt --check"],
+        risk_globs=["Cargo.toml", "Cargo.lock", "**/Cargo.toml", "build.rs"],
+        owned_globs=["src/**/*.rs", "**/src/**/*.rs", "tests/**/*.rs"],
+        domain_cartridges=["rust-systems", "cargo-workspace"],
+        smartscripts=["cargo-verify", "cargo-clippy-gate"],
+    )
+
+
+@register_stack_adapter("go", display_name="Go", priority=30)
+def _detect_go(snapshot: RepoSnapshot) -> StackDetection | None:
+    gomods = snapshot.find_files_named("go.mod")
+    go_count = snapshot.ext_counts.get(".go", 0)
+    if not gomods and go_count == 0:
+        return None
+
+    evidence = list(dict.fromkeys(gomods[:5])) or snapshot.files_matching_ext(".go")[:3]
+    return StackDetection(
+        stack_id="go",
+        display_name="Go",
+        confidence=0.97 if gomods else 0.7,
+        evidence_files=evidence,
+        build_commands=["go build ./..."],
+        test_commands=["go test ./..."],
+        verify_commands=["go vet ./...", "go test -race ./..."],
+        lint_commands=["go vet ./..."],
+        risk_globs=["go.mod", "go.sum", "**/go.mod"],
+        owned_globs=["**/*.go", "cmd/**/*.go", "internal/**/*.go"],
+        domain_cartridges=["go-services"],
+        smartscripts=["go-test-race", "go-vet-gate"],
+    )
+
+
+@register_stack_adapter("cpp_cmake", display_name="C++ / CMake", priority=35)
+def _detect_cpp_cmake(snapshot: RepoSnapshot) -> StackDetection | None:
+    cmakes = snapshot.find_files_named("CMakeLists.txt")
+    mesons = snapshot.find_files_named("meson.build")
+    cpp_count = (
+        snapshot.ext_counts.get(".cpp", 0)
+        + snapshot.ext_counts.get(".hpp", 0)
+        + snapshot.ext_counts.get(".cc", 0)
+        + snapshot.ext_counts.get(".cxx", 0)
+    )
+    if not cmakes and not mesons and cpp_count == 0:
+        return None
+
+    evidence = list(dict.fromkeys(cmakes[:3] + mesons[:3]))
+    if not evidence:
+        evidence = (snapshot.files_matching_ext(".cpp") + snapshot.files_matching_ext(".hpp"))[:3]
+
+    if mesons and not cmakes:
+        build_cmds = ["meson setup builddir", "meson compile -C builddir"]
+        test_cmds = ["meson test -C builddir"]
+    else:
+        build_cmds = ["cmake -S . -B build", "cmake --build build"]
+        test_cmds = ["ctest --test-dir build --output-on-failure"]
+
+    return StackDetection(
+        stack_id="cpp_cmake",
+        display_name="C++ / CMake",
+        confidence=0.95 if (cmakes or mesons) else 0.65,
+        evidence_files=evidence,
+        build_commands=build_cmds,
+        test_commands=test_cmds,
+        verify_commands=build_cmds + test_cmds,
+        lint_commands=["clang-tidy -p build"],
+        risk_globs=["CMakeLists.txt", "**/CMakeLists.txt", "meson.build", "CMakePresets.json"],
+        owned_globs=["src/**/*.cpp", "include/**/*.hpp", "tests/**/*.cpp"],
+        domain_cartridges=["cpp-native", "cmake-build"],
+        smartscripts=["cmake-build-test"],
+    )
+
+
+@register_stack_adapter("unity", display_name="Unity", priority=40)
+def _detect_unity(snapshot: RepoSnapshot) -> StackDetection | None:
+    project_versions = [p for p in snapshot.rel_files if p.endswith("ProjectSettings/ProjectVersion.txt")]
+    packages_manifests = [p for p in snapshot.rel_files if p.endswith("Packages/manifest.json")]
+    has_assets_dir = "Assets" in snapshot.top_dirs or any(p.startswith("Assets/") for p in snapshot.rel_files)
+
+    if not project_versions and not (has_assets_dir and packages_manifests):
+        return None
+
+    evidence = list(dict.fromkeys(project_versions[:2] + packages_manifests[:2]))
+    return StackDetection(
+        stack_id="unity",
+        display_name="Unity",
+        confidence=0.98 if project_versions else 0.85,
+        evidence_files=evidence,
+        build_commands=["unity -batchmode -quit -projectPath . -executeMethod BuildScript.PerformBuild"],
+        test_commands=["unity -batchmode -runTests -projectPath . -testPlatform EditMode"],
+        verify_commands=["unity -batchmode -runTests -projectPath . -testPlatform EditMode"],
+        lint_commands=["dotnet format --verify-no-changes"],
+        risk_globs=["ProjectSettings/**/*", "Packages/manifest.json", "Packages/packages-lock.json"],
+        owned_globs=["Assets/Scripts/**/*.cs", "Assets/Tests/**/*.cs"],
+        domain_cartridges=["unity-game", "csharp-dotnet"],
+        smartscripts=["unity-editmode-tests"],
+    )
+
+
+@register_stack_adapter("blender", display_name="Blender", priority=45)
+def _detect_blender(snapshot: RepoSnapshot) -> StackDetection | None:
+    blend_files = snapshot.files_matching_ext(".blend")
+    blender_manifests = snapshot.find_files_named("blender_manifest.toml")
+    bl_info_files: list[str] = []
+
+    if not blend_files and not blender_manifests:
+        # Lightweight check for bl_info in top-level or __init__.py scripts
+        candidate_py = [
+            p for p in snapshot.rel_files
+            if p.endswith("__init__.py") or "/" not in p and p.endswith(".py")
+        ]
+        for py_path in candidate_py[:10]:
+            text = snapshot.read_manifest(py_path, max_bytes=8192)
+            if "bl_info" in text and "bpy" in text:
+                bl_info_files.append(py_path)
+                break
+
+    if not blend_files and not blender_manifests and not bl_info_files:
+        return None
+
+    evidence = list(dict.fromkeys(blender_manifests[:3] + bl_info_files[:3] + blend_files[:3]))
+    return StackDetection(
+        stack_id="blender",
+        display_name="Blender",
+        confidence=0.96 if (blender_manifests or bl_info_files) else 0.85,
+        evidence_files=evidence,
+        build_commands=["blender --command extension build"],
+        test_commands=["blender --background --python-exit-code 1 --python tests/run_blender_tests.py"],
+        verify_commands=["blender --background --python-exit-code 1 --python-expr \"import bpy\""],
+        lint_commands=["ruff check ."],
+        risk_globs=["blender_manifest.toml", "**/*.blend", "__init__.py"],
+        owned_globs=["**/*.py", "assets/**/*.blend"],
+        domain_cartridges=["blender-addon", "3d-pipeline"],
+        smartscripts=["blender-headless-verify"],
+    )
+
+
+@register_stack_adapter("cloudflare_workers", display_name="Cloudflare Workers", priority=50)
+def _detect_cloudflare_workers(snapshot: RepoSnapshot) -> StackDetection | None:
+    wranglers = (
+        snapshot.find_files_named("wrangler.toml")
+        + snapshot.find_files_named("wrangler.json")
+        + snapshot.find_files_named("wrangler.jsonc")
+    )
+    if not wranglers:
+        return None
+
+    return StackDetection(
+        stack_id="cloudflare_workers",
+        display_name="Cloudflare Workers",
+        confidence=0.98,
+        evidence_files=wranglers[:5],
+        build_commands=["npx wrangler deploy --dry-run"],
+        test_commands=["npx vitest run"],
+        verify_commands=["npx wrangler deploy --dry-run", "npx wrangler types"],
+        lint_commands=["npx tsc --noEmit"],
+        risk_globs=["wrangler.toml", "wrangler.json", "wrangler.jsonc", "**/wrangler.*"],
+        owned_globs=["src/**/*.ts", "workers/**/*.ts"],
+        domain_cartridges=["cloudflare-workers", "edge-runtime"],
+        smartscripts=["wrangler-dry-run", "workers-smoke"],
+    )

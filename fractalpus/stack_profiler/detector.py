@@ -1,0 +1,338 @@
+"""Universal <3s single-pass repository detector and health profiler.
+
+Uses a single-pass ``os.walk`` with vendor/build directory pruning (zero
+invented concurrency/file hard caps), runs all self-registered cellular stack
+adapters against the shared ``RepoSnapshot``, and computes lightweight
+Amdahl monolith hotspots and brownfield rule-bloat signals.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from fractalpus.stack_profiler.adapters import (
+    RepoSnapshot,
+    StackDetection,
+    discover_adapters,
+)
+
+DEFAULT_SKIP_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        "node_modules",
+        ".venv",
+        "venv",
+        "env",
+        "target",
+        "dist",
+        "build",
+        "Library",
+        "Temp",
+        "Logs",
+        "obj",
+        "__pycache__",
+        ".next",
+        ".nuxt",
+        ".svelte-kit",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".tox",
+        ".eggs",
+        ".ops",
+    }
+)
+
+_SOURCE_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".py",
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".rs",
+        ".go",
+        ".cpp",
+        ".hpp",
+        ".cc",
+        ".cxx",
+        ".c",
+        ".h",
+        ".cs",
+        ".zig",
+        ".ex",
+        ".exs",
+    }
+)
+
+_BROWNFIELD_RULE_FILES: frozenset[str] = frozenset(
+    {
+        ".cursorrules",
+        "claude.md",
+        ".github/copilot-instructions.md",
+        ".windsurfrules",
+        ".clinerules",
+    }
+)
+
+_BROWNFIELD_LINE_THRESHOLD = 200
+_BROWNFIELD_BYTE_THRESHOLD = 12_288
+
+
+@dataclass
+class StackProfileReport:
+    """Complete init-ready profile of a repository."""
+
+    repo_root: str
+    elapsed_ms: float
+    total_files_scanned: int
+    stacks: list[StackDetection] = field(default_factory=list)
+    hotspots: list[dict[str, Any]] = field(default_factory=list)
+    brownfield_signals: list[dict[str, Any]] = field(default_factory=list)
+    recommended_commands: dict[str, list[str]] = field(default_factory=dict)
+    disjoint_risk_globs: list[str] = field(default_factory=list)
+    suggested_owned_globs: list[str] = field(default_factory=list)
+    domain_cartridges: list[str] = field(default_factory=list)
+    smartscripts: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "repo_root": self.repo_root,
+            "elapsed_ms": round(self.elapsed_ms, 2),
+            "total_files_scanned": self.total_files_scanned,
+            "stacks": [s.to_dict() for s in self.stacks],
+            "hotspots": list(self.hotspots),
+            "brownfield_signals": list(self.brownfield_signals),
+            "recommended_commands": {k: list(v) for k, v in self.recommended_commands.items()},
+            "disjoint_risk_globs": list(self.disjoint_risk_globs),
+            "suggested_owned_globs": list(self.suggested_owned_globs),
+            "domain_cartridges": list(self.domain_cartridges),
+            "smartscripts": list(self.smartscripts),
+        }
+
+    def to_init_overlay(self) -> dict[str, Any]:
+        """Return a ready-to-merge ``.ops/fractalpus.json`` stack/commands/risk overlay."""
+        return {
+            "stack_profile": {
+                "detected_stacks": [s.stack_id for s in self.stacks],
+                "elapsed_ms": round(self.elapsed_ms, 2),
+                "commands": {k: list(v) for k, v in self.recommended_commands.items()},
+                "risk_globs": list(self.disjoint_risk_globs),
+                "suggested_owned_globs": list(self.suggested_owned_globs),
+                "domain_cartridges": list(self.domain_cartridges),
+                "smartscripts": list(self.smartscripts),
+                "suggest_exorcise": bool(self.brownfield_signals),
+            }
+        }
+
+    def to_markdown(self) -> str:
+        lines: list[str] = [
+            f"# Stack Profile: `{self.repo_root}`",
+            "",
+            f"- **Scan time:** `{self.elapsed_ms:.1f} ms` ({self.total_files_scanned} files)",
+            f"- **Detected stacks:** {', '.join(s.display_name for s in self.stacks) or 'None'}",
+            "",
+        ]
+        if self.stacks:
+            lines.append("## Detected Stacks")
+            for s in self.stacks:
+                ev = ", ".join(f"`{e}`" for e in s.evidence_files[:3])
+                lines.append(f"- **{s.display_name}** (`{s.stack_id}`, confidence `{s.confidence:.2f}`): {ev}")
+            lines.append("")
+        if self.recommended_commands:
+            lines.append("## Recommended Commands")
+            for kind in ("build", "test", "verify", "lint"):
+                cmds = self.recommended_commands.get(kind, [])
+                if cmds:
+                    lines.append(f"- **{kind}:** " + " ; ".join(f"`{c}`" for c in cmds))
+            lines.append("")
+        if self.hotspots:
+            lines.append("## Amdahl Monolith Hotspots")
+            for h in self.hotspots:
+                lines.append(f"- `{h['path']}` ({h['loc']} LOC) — {h['risk_reason']}")
+            lines.append("")
+        if self.brownfield_signals:
+            lines.append("## Brownfield Rule-Bloat Signals")
+            for b in self.brownfield_signals:
+                lines.append(
+                    f"- `{b['path']}` ({b['lines']} lines, {b['bytes']} bytes) — {b['recommendation']}"
+                )
+            lines.append("")
+        return "\n".join(lines).rstrip() + "\n"
+
+
+def build_repo_snapshot(
+    repo_root: str | Path,
+    *,
+    skip_dirs: frozenset[str] = DEFAULT_SKIP_DIRS,
+) -> tuple[RepoSnapshot, list[tuple[str, int]]]:
+    """Single-pass filesystem walk returning a ``RepoSnapshot`` and source-file size tuples."""
+    root = Path(repo_root).resolve()
+    rel_files: list[str] = []
+    top_dirs: list[str] = []
+    ext_counts: dict[str, int] = {}
+    source_sizes: list[tuple[str, int]] = []
+
+    for dirpath, dirnames, filenames in os.walk(root):
+        rel_dir = os.path.relpath(dirpath, root)
+        is_top = rel_dir == "."
+
+        # Prune heavy vendor/build directories in-place
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if d not in skip_dirs and not d.endswith(".egg-info")
+        )
+        if is_top:
+            top_dirs = list(dirnames)
+
+        prefix = "" if is_top else rel_dir.replace("\\", "/") + "/"
+        for fname in sorted(filenames):
+            rel_path = f"{prefix}{fname}"
+            rel_files.append(rel_path)
+
+            _, ext = os.path.splitext(fname)
+            ext_lower = ext.lower()
+            if ext_lower:
+                ext_counts[ext_lower] = ext_counts.get(ext_lower, 0) + 1
+                if ext_lower in _SOURCE_EXTENSIONS:
+                    try:
+                        size = os.path.getsize(os.path.join(dirpath, fname))
+                        source_sizes.append((rel_path, size))
+                    except OSError:
+                        pass
+
+    snapshot = RepoSnapshot(
+        repo_root=root,
+        rel_files=tuple(rel_files),
+        top_dirs=tuple(top_dirs),
+        ext_counts=ext_counts,
+    )
+    return snapshot, source_sizes
+
+
+def _compute_hotspots(
+    repo_root: Path,
+    source_sizes: list[tuple[str, int]],
+    top_n: int = 5,
+) -> list[dict[str, Any]]:
+    """Identify largest source files by LOC using fast byte-newline counting on top candidates."""
+    if not source_sizes:
+        return []
+    # Only read the largest source files by byte size to keep profiling <3s
+    candidates = sorted(source_sizes, key=lambda item: item[1], reverse=True)[: top_n * 2]
+    scored: list[dict[str, Any]] = []
+    for rel_path, size_bytes in candidates:
+        full = repo_root / rel_path
+        try:
+            data = full.read_bytes()
+            loc = data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
+        except OSError:
+            continue
+        if loc >= 300:
+            scored.append(
+                {
+                    "path": rel_path,
+                    "loc": loc,
+                    "bytes": size_bytes,
+                    "risk_reason": "monolith_god_file" if loc >= 800 else "high_contention_surface",
+                }
+            )
+    scored.sort(key=lambda item: item["loc"], reverse=True)
+    return scored[:top_n]
+
+
+def _detect_brownfield_signals(snapshot: RepoSnapshot) -> list[dict[str, Any]]:
+    """Detect oversized AI/editor rule files indicating brownfield trauma."""
+    signals: list[dict[str, Any]] = []
+    for rel_path in snapshot.rel_files:
+        norm = rel_path.lower()
+        if norm in _BROWNFIELD_RULE_FILES or norm.rsplit("/", 1)[-1] in _BROWNFIELD_RULE_FILES:
+            full = snapshot.repo_root / rel_path
+            try:
+                data = full.read_bytes()
+            except OSError:
+                continue
+            byte_len = len(data)
+            line_count = data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
+            if line_count >= _BROWNFIELD_LINE_THRESHOLD or byte_len >= _BROWNFIELD_BYTE_THRESHOLD:
+                signals.append(
+                    {
+                        "path": rel_path,
+                        "lines": line_count,
+                        "bytes": byte_len,
+                        "signal": "rule_bloat",
+                        "recommendation": "Run /exorcise to compost oversized rule bloat into lean invariants.",
+                    }
+                )
+    return signals
+
+
+def _dedupe_preserve(items: list[str]) -> list[str]:
+    return list(dict.fromkeys(items))
+
+
+def profile_repo(
+    repo_root: str | Path,
+    *,
+    skip_dirs: frozenset[str] = DEFAULT_SKIP_DIRS,
+) -> StackProfileReport:
+    """Profile a repository in a single pass and return an init-ready ``StackProfileReport``."""
+    t0 = time.perf_counter()
+    root = Path(repo_root).resolve()
+
+    snapshot, source_sizes = build_repo_snapshot(root, skip_dirs=skip_dirs)
+
+    detections: list[StackDetection] = []
+    for adapter in discover_adapters():
+        result = adapter.detect(snapshot)
+        if result is not None:
+            detections.append(result)
+
+    hotspots = _compute_hotspots(root, source_sizes)
+    brownfield_signals = _detect_brownfield_signals(snapshot)
+
+    build_cmds: list[str] = []
+    test_cmds: list[str] = []
+    verify_cmds: list[str] = []
+    lint_cmds: list[str] = []
+    risk_globs: list[str] = []
+    owned_globs: list[str] = []
+    cartridges: list[str] = []
+    smartscripts: list[str] = []
+
+    for det in detections:
+        build_cmds.extend(det.build_commands)
+        test_cmds.extend(det.test_commands)
+        verify_cmds.extend(det.verify_commands)
+        lint_cmds.extend(det.lint_commands)
+        risk_globs.extend(det.risk_globs)
+        owned_globs.extend(det.owned_globs)
+        cartridges.extend(det.domain_cartridges)
+        smartscripts.extend(det.smartscripts)
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    return StackProfileReport(
+        repo_root=str(root),
+        elapsed_ms=elapsed_ms,
+        total_files_scanned=len(snapshot.rel_files),
+        stacks=detections,
+        hotspots=hotspots,
+        brownfield_signals=brownfield_signals,
+        recommended_commands={
+            "build": _dedupe_preserve(build_cmds),
+            "test": _dedupe_preserve(test_cmds),
+            "verify": _dedupe_preserve(verify_cmds),
+            "lint": _dedupe_preserve(lint_cmds),
+        },
+        disjoint_risk_globs=_dedupe_preserve(risk_globs),
+        suggested_owned_globs=_dedupe_preserve(owned_globs),
+        domain_cartridges=_dedupe_preserve(cartridges),
+        smartscripts=_dedupe_preserve(smartscripts),
+    )

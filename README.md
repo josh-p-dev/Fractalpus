@@ -7,24 +7,25 @@
 <h2 align="center">One Chat Becomes a Self-Verifying, Parallel Engineering Org</h2>
 
 <p align="center">
-  <strong>Disjoint parallel arms. Lossless <code>/pcp</code> shift relays. 32/32 immutable safety rails. <code>$0</code>-first visual QA.</strong><br/>
+  <strong>Disjoint parallel arms. Lossless <code>/pcp</code> shift relays. 32/32 immutable safety rails. $0-first visual QA.</strong><br/>
   Pure Python 3.10+ stdlib &middot; Zero runtime dependencies &middot; One config file &middot; Live in 60 seconds.
 </p>
 
 <p align="center">
-  <a href="#license"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-8b5cf6?style=flat-square&amp;labelColor=0f172a" /></a>
-  <img alt="Version: 3.1.0" src="https://img.shields.io/badge/version-3.1.0-a855f7?style=flat-square&amp;labelColor=0f172a" />
-  <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-22d3ee?style=flat-square&amp;labelColor=0f172a" />
-  <img alt="Dependencies: zero" src="https://img.shields.io/badge/dependencies-zero-34d399?style=flat-square&amp;labelColor=0f172a" />
-  <a href="llms.txt"><img alt="Agent-Native: llms.txt" src="https://img.shields.io/badge/agent--native-llms.txt-c084fc?style=flat-square&amp;labelColor=0f172a" /></a>
+  <a href="#license"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-6d28d9?style=flat-square&amp;labelColor=0f172a" /></a>
+  <img alt="Version: 3.1.0" src="https://img.shields.io/badge/version-3.1.0-7e22ce?style=flat-square&amp;labelColor=0f172a" />
+  <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-0e7490?style=flat-square&amp;labelColor=0f172a" />
+  <img alt="Dependencies: zero" src="https://img.shields.io/badge/dependencies-zero-047857?style=flat-square&amp;labelColor=0f172a" />
+  <a href="llms.txt"><img alt="Agent-Native: llms.txt" src="https://img.shields.io/badge/agent--native-llms.txt-6b21a8?style=flat-square&amp;labelColor=0f172a" /></a>
 </p>
 
 <p align="center">
-  <a href="#why-fractalpus"><strong>Why Fractalpus</strong></a> &middot; <a href="#built--verified-by-fractalpus-itself"><strong>Meta-Proof</strong></a> &middot; <a href="#60-second-quickstart"><strong>Quickstart</strong></a> &middot; <a href="#whats-new-in-v3x"><strong>What's New</strong></a> &middot; <a href="#the-living-organism-architecture"><strong>Architecture</strong></a> &middot; <a href="#brutal-scientific-honesty--prior-art-pyramid"><strong>Honesty</strong></a> &middot; <a href="#defaults-peer-reviewers--upgrading"><strong>Defaults</strong></a> &middot; <a href="#reference-vault"><strong>CLI &amp; Skills</strong></a> &middot; <a href="#contributing--join-the-builders">Contribute</a>
+  <a href="#why-fractalpus"><strong>Why</strong></a> &middot; <a href="#built--verified-by-fractalpus-itself"><strong>Meta-Proof</strong></a> &middot; <a href="#60-second-quickstart"><strong>Quickstart</strong></a> &middot; <a href="#whats-new-in-v3x"><strong>What's New</strong></a> &middot; <a href="#the-living-organism-architecture"><strong>Architecture</strong></a> &middot; <a href="#brutal-scientific-honesty--prior-art-pyramid"><strong>Honesty</strong></a> &middot; <a href="#defaults-peer-reviewers--upgrading"><strong>Defaults</strong></a> &middot; <a href="#reference-vault"><strong>CLI &amp; Skills</strong></a> &middot; <a href="#contributing--join-the-builders"><strong>Contribute</strong></a>
 </p>
 
 ```bash
-pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v3.1.0/fractalpus-3.1.0-py3-none-any.whl
+pip install \
+  https://github.com/josh-p-dev/Fractalpus/releases/download/v3.1.0/fractalpus-3.1.0-py3-none-any.whl
 fractalpus install --mode copy
 fractalpus init --auto
 fractalpus v3-status
@@ -45,8 +46,8 @@ Single-thread AI chat feels fast for twenty minutes — then context rots, edits
 | **One slow sequential loop** editing one file at a time. | **Strictly disjoint parallel arms** — `L0 → L1 → L2 → L3 → /swarm` fans out behind mechanical `owned_globs` locks, while `<=10`-file fixes take the 1-hop sniper fast path. |
 | **Frontier quota wasted on typos** and routine diffs. | **Adaptive model gearing & unlimited fan-out** — shift across `eco`, `cruise`, `high`, and `overdrive` gears with physics-bounded concurrency (CoDel + AIMD + USL). |
 | **Hallucinated symbols & silent regressions** slip onto `main`. | **32/32 immutable rails & real GitHub PRs** — AST-backed `exit 3` rails, `scripts/symbol_guard.py`, `borax_stub_audit.py --strict`, and independent read-only verifiers gate every merge. |
-| **Blind to UI bugs or burning vision tokens** on every frame. | **`$0`-first MAX CUL visual QA** — native Rust DXGI `cul_cli.exe` (`8` Windows backends) plus Playwright/CDP browser QA run local Tier `0 → 1 → 2` perception before paid fallback, behind a fail-closed kill-switch. |
-| **Repeats the same mistakes** across every fresh session. | **Bi-temporal Causal Graveyard v2 & SmartScripts JIT** — receipt-verified scars (`NC-RSI-1`) block repeat failures while `$0`-token compiled SmartScripts heal on drift (`NC-RSI-2`). |
+| **Blind to UI bugs or burning vision tokens** on every frame. | **$0-first MAX CUL visual QA** — native Rust DXGI `cul_cli.exe` (`8` Windows backends) plus Playwright/CDP browser QA run local Tier `0 → 1 → 2` perception before paid fallback, behind a fail-closed kill-switch. |
+| **Repeats the same mistakes** across every fresh session. | **Bi-temporal Causal Graveyard v2 & SmartScripts JIT** — receipt-verified scars (<code>NC&#8209;RSI&#8209;1</code>) block repeat failures while $0-token compiled SmartScripts heal on drift (<code>NC&#8209;RSI&#8209;2</code>). |
 | **Heavy LLM calls for trivial routing** and triage. | **Live Jev System-1 acceleration** — sub-200ms `jev-1.16.0` text and `512×512` vision pyramid with hash-chained SHA-256 inference receipts (`matches_raw_bytes=true`). |
 
 ### How It Works in 30 Seconds
@@ -70,14 +71,14 @@ The medium is the message. Fractalpus built, audited, released, and self-upgrade
 | Proof Surface | Verified Evidence | Honesty Tier |
 | :--- | :--- | :---: |
 | **Self-Built `v3.0.0` + `v3.1.0` Releases** | **`v3.0.0`:** `17` PRs (`#1513`–`#1563`), `540` files, `+112,837 / -58,941`, net prod Python modules **`205 → 178` (`-27` Borax purge)** while test suites grew **`386 → 413` (`+27`)**. **`v3.1.0` Wave 4:** `5` PRs (`#1596`, `#1592`, `#1594`, `#1599`, `#1636`), `45` files, `+6,637 / -243` (`cf9d928..917d9c4`). | `LIVE_VERIFIED` |
-| **Fast Delta Gate & Clean-Room Release** | `v3.1.0` Fast Delta Gate (`917d9c4`): **`14/14` PASS in `64.57s`** (`check_public_hygiene`: `1,014` files, `0` findings, `doc_sync_ok=true`; `5/5` regression NCs PASS; `487 + 95` targeted Wave 4 `pytest` passes) &middot; `clean_room_acceptance --strict-release-gate --live`: **`36.49s`** (`gate_passed=true`, `pip_dir_pollution=false`) &middot; `51s` `release.yml` publish & `23s` host `fractalpus upgrade --from-github --latest` (`12/12` hooks SHA-256 synced, `v3.0.0` host receipt `cf9d928`). | `LIVE_VERIFIED` |
-| **Zero-Stub, Zero-Theater & Immutable Rails** | **`99/99 WIRED_LIVE`** (`borax_stub_audit.py --strict`, `0` dead shelfware, `0` alarms, `LIVE_VERIFIED`) &middot; **`0` AST anti-theater findings** (`219` files, `LIVE_VERIFIED`) &middot; **`32/32` AST-backed `immutable_rails`** (`python -B -m fractalpus.rsi.immutable_rails --self-check`, `exit 3`, `UNIT_VERIFIED`). | `LIVE_VERIFIED` *(rails: `UNIT_VERIFIED`)* |
-| **Live Cryptographic Runtime Probes (`v3.1.0`)** | `fractalpus status`: **`192.23ms`** (`~3.3×` faster vs `641.73ms` pre-`#1636`; `259.64ms` warm script CLI vs `267.08ms` in `v3.0.0`) &middot; `capabilities --verify-live`: **`949.53ms` warm** (`447.2ms` internal probes, `16 LIVE_VERIFIED`, `0 FAILED`; `743.18ms` / `23/23` on installed `v3.0.0`) &middot; Live `jev-1.16.0`: text **`152.44ms`** / `512×512` vision **`156.28ms`** (`matches_raw_bytes=true` SHA-256) &middot; Live Rust DXGI `cul_cli.exe`: **`16.68ms`** (`windows_live=true`, `8` backends). | `LIVE_VERIFIED` |
+| **Fast Delta Gate & Clean-Room Release** | `v3.1.0` Fast Delta Gate (`917d9c4`): **`14/14` PASS in `64.57s`** (`check_public_hygiene`: `1,014` files, `0` findings, `doc_sync_ok=true`; `5/5` regression NCs PASS; `487 + 95` targeted Wave 4 `pytest` passes)<br/>`clean_room_acceptance --strict-release-gate --live`: **`36.49s`** (`gate_passed=true`, `pip_dir_pollution=false`)<br/>`51s` `release.yml` publish & `23s` host `fractalpus upgrade --from-github --latest` (`12/12` hooks SHA-256 synced, `v3.0.0` host receipt `cf9d928`). | `LIVE_VERIFIED` |
+| **Zero-Stub, Zero-Theater & Immutable Rails** | **`99/99 WIRED_LIVE`** (`borax_stub_audit.py --strict`, `0` dead shelfware, `0` alarms, `LIVE_VERIFIED`)<br/>**`0` AST anti-theater findings** (`219` files, `LIVE_VERIFIED`)<br/>**`32/32` AST-backed `immutable_rails`** (`python -B -m fractalpus.rsi.immutable_rails --self-check`, `exit 3`, `UNIT_VERIFIED`). | `LIVE_VERIFIED` *(rails: `UNIT_VERIFIED`)* |
+| **Live Cryptographic Runtime Probes (`v3.1.0`)** | `fractalpus status`: **`192.23ms`** (`~3.3×` faster vs `641.73ms` pre-`#1636`; `259.64ms` warm script CLI vs `267.08ms` in `v3.0.0`)<br/>`capabilities --verify-live`: **`949.53ms` warm** (`447.2ms` internal probes, `16 LIVE_VERIFIED`, `0 FAILED`; `743.18ms` / `23/23` on installed `v3.0.0`)<br/>Live `jev-1.16.0`: text **`152.44ms`** / `512×512` vision **`156.28ms`** (`matches_raw_bytes=true` SHA-256)<br/>Live Rust DXGI `cul_cli.exe`: **`16.68ms`** (`windows_live=true`, `8` backends). | `LIVE_VERIFIED` |
 | **Self-Caught Live Dogfood Brakes** | Dogfooding publicly filed `v3-doctor` defect **`#1602`** AND halted the initial Wave 4 `v3.1.0` RC at **`13/14`** (`BLOCKED_STATUS_SLA`, **`#1625`**) — triggering **`#1636`** (`917d9c4`), cutting `status` **`~3.3×`** to `192.23ms`, and flipping the gate **`14/14` GREEN**. | `NEGATIVE` *(brakes working)* |
-| **11-SVG Visual Suite & Pre-Merge README QA** | **`11/11` SVGs** (`#1610` / PR `#1646`): **`11/11` `VisualPrGate` PASS** at `$0.00`, **`139/139` `pytest`**, Playwright Dark/Light SVG QA mean **`9.59/10`**, `0 P0/P1` stale findings (`LIVE_VERIFIED`). Full rendered `README.md` Dark (`#0d1117`) & Light (`#ffffff`) visual critique runs as the final pre-merge gate (`PRE_MERGE_GATE`). | `LIVE_VERIFIED` *(SVG suite)* / `PRE_MERGE_GATE` *(full README)* |
+| **11-SVG Visual Suite & Rendered README QA** | **11/11 SVGs** (`#1610` / PR `#1646`): `11/11` `VisualPrGate` PASS at `$0.00`, `139/139` `pytest`, Playwright Dark/Light SVG QA mean `9.59/10`<br/>**Full Rendered `README.md` QA (`#1639`):** Headless Chromium Dark (`#0d1117`) & Light (`#ffffff`) at `1280px` & `820px` — `15/15` local assets, `17/17` anchors, `244/244` relative links, `0` table overflows, `298/298` `pytest` across 13 suites, `0` P0/P1 in-scope defects | `LIVE_VERIFIED` |
 
 > [!IMPORTANT]
-> **Honesty Ladder Discipline:** `UNIT_VERIFIED` != `LIVE_VERIFIED`, and `PRE_MERGE_GATE` != already shipped. Inconclusive trials, ceiling effects, and negative live runs are published openly in [Brutal Scientific Honesty & Prior-Art Pyramid](#brutal-scientific-honesty--prior-art-pyramid).
+> **Honesty Ladder Discipline:** `UNIT_VERIFIED` != `LIVE_VERIFIED`, and unverified claims never ship. Inconclusive trials, ceiling effects, and negative live runs are published openly in [Brutal Scientific Honesty & Prior-Art Pyramid](#brutal-scientific-honesty--prior-art-pyramid).
 
 ---
 
@@ -132,7 +133,13 @@ fractalpus upgrade --all-repos
 
 Prefer pinned releases? Run `fractalpus upgrade --from-github --latest` to pull the newest verified GitHub Release wheel.
 
-> **Local editable contributors:** `git clone https://github.com/josh-p-dev/Fractalpus.git && cd Fractalpus && pip install -e . && fractalpus install`
+> **Local editable contributors:**
+>
+> ```bash
+> git clone https://github.com/josh-p-dev/Fractalpus.git && cd Fractalpus
+> pip install -e .
+> fractalpus install
+> ```
 
 ---
 
@@ -156,7 +163,7 @@ SemVer-major foundation (`17` merged PRs `#1513`–`#1563`, `540` files, `+112,8
 
 | Organ / Shift | What Shipped in `v3.0.0` |
 | :--- | :--- |
-| **Living RSI Organism** | Bi-temporal Causal Graveyard v2 (`scripts/graveyard_graph.py`, `NC-RSI-1` fail-closed SHA verification `exit 2`), `$0`-token SmartScripts JIT v3.0 (`fractalpus/smartscripts/`, commit-point OSR deopt & `NC-RSI-2`), GEPA / AutoPR reflection, and `32/32` AST-backed `fractalpus/rsi/immutable_rails.py` (`exit 3`). |
+| **Living RSI Organism** | Bi-temporal Causal Graveyard v2 (`scripts/graveyard_graph.py`, `NC-RSI-1` fail-closed SHA verification `exit 2`), $0-token SmartScripts JIT v3.0 (`fractalpus/smartscripts/`, commit-point OSR deopt & `NC-RSI-2`), GEPA / AutoPR reflection, and `32/32` AST-backed `fractalpus/rsi/immutable_rails.py` (`exit 3`). |
 | **MAX CUL + Full Jeverage** | Native Rust DXGI `cul_cli.exe` (`crates/fractalpus-cul/`, `windows_live=true`), 5-stage `VisualPrGate` + Playwright/CDP browser QA with SSRF `exit 2`, hash-chained `.ops/jev_receipts.jsonl` (`matches_raw_bytes=true`), `512×512` vision auto-padding (`fractalpus/cul/jev_vision_pyramid.py`), conformal calibration, and streaming `TrainGraph`. |
 | **Collective IQ Singularity** | `RoleBoundaryFirewall`, `SelectionReceiptV1`, CoDel + AIMD + USL adaptive gears (`scripts/gear_shifting.py`), digest-verified `ShiftCapsuleV1`, unified `S*` speculative races, δ-CRDT blackboard, and single-writer `org_bus` + `<2s` parallel `bus status`. |
 | **SemVer-Major Borax Purge** | Deleted the unused localhost UI (`-5,458 LOC`), purged `20` legacy shims and `13` `test_only` scripts, cut prod Python modules **`205 → 178` (`-27`)** while growing tests **`386 → 413` (`+27`)**, restoring **`99/99 WIRED_LIVE`** and **`0` anti-theater findings**. |
@@ -168,7 +175,7 @@ SemVer-major foundation (`17` merged PRs `#1513`–`#1563`, `540` files, `+112,8
 
 ## The Living Organism Architecture
 
-*Single-thread coding agents collapse under context rot, silent regression drift, and unverified self-edits. Fractalpus decomposes autonomous engineering into five bounded, fail-closed organs wired across **12 SHA-256-synced hooks** (`hooks/`), a **zero-dependency Python control plane** (`fractalpus/`, `scripts/`), and a **native Rust DXGI desktop/browser runtime** (`crates/fractalpus-cul/`).*
+*Single-thread coding agents collapse under context rot, silent regression drift, and unverified self-edits. Fractalpus decomposes autonomous engineering into five bounded, fail-closed organs wired across **12 SHA-256-synced hook modules** (9 `hooks.json` event entrypoints + 3 shared helpers/filters), a **zero-dependency Python control plane** (`fractalpus/`, `scripts/`), and a **native Rust DXGI desktop/browser runtime** (`crates/fractalpus-cul/`).*
 
 <p align="center">
   <img src="assets/fractalpus-v3-living-organism.svg" alt="Fractalpus v3 — 5-Organ Living Organism Architecture connecting the Central Mantle hub to RSI, MAX CUL, Full Jeverage, Collective IQ, and Honesty Shield" width="100%" />
@@ -176,11 +183,11 @@ SemVer-major foundation (`17` merged PRs `#1513`–`#1563`, `540` files, `+112,8
 
 | Organ | Biological Analogue | Mechanical Guarantee | Jump |
 | :--- | :--- | :--- | :--- |
-| **1. Nervous System** | Distributed arm ganglia | Depth-capped `L0 → L1 → L2 → Mode A L3 → /swarm` fan-out, hard `L4+` ceiling, `5×9` DRY `/pcp` matrix, lossless `CHECKPOINT #1 → #2+` relay | [Organ 1](#1-adaptive-4-tier-fractal-topology--lossless-pcp-shift-relay) |
-| **2. Immune & Evolutionary Core** | Adaptive memory + hard reflexes | Bi-temporal Causal Graveyard v2 (`NC-RSI-1`), `$0`-token SmartScripts JIT v3.0 (`NC-RSI-2`), GEPA reflection, `32/32` AST-backed `immutable_rails` (`exit 3`) | [Organ 2](#2-living-rsi-organism--3232-immutable-safety-rails) |
-| **3. Eyes & Hands (`MAX CUL`)** | Chromatic sight + dexterous suckers | Rust DXGI `cul_cli.exe` (`windows_live=true`), 4-tier `VisualPrGate` + Playwright/CDP QA, `fractalpus cul web-rag`, SSRF `exit 2`, atomic kill-switch | [Organ 3](#3-max-cul-computer-use-layer) |
-| **4. System-1 Reflex Arc (`Full Jeverage`)** | Sub-200ms visual/tactile interneurons | `jev-1.16.0` text + `512×512` vision pyramid, hash-chained raw-byte SHA-256 receipts (`matches_raw_bytes=true`), online ACI/CRC, `jev_watch`, streaming `TrainGraph` | [Organ 4](#4-full-jeverage-system-1--system-2-cognitive-routing) |
-| **5. Collective Cortex** | Swarm homeostasis | CoDel + AIMD + USL adaptive gearing, δ-CRDT blackboard & pheromones, `RoleBoundaryFirewall`, unified `S*` races, SQLite-WAL `BudgetLedger`, opt-in 1-pass peer review | [Organ 5](#5-collective-iq-model-gearing--cross-family-peer-review) |
+| **1. Nervous System** | Distributed arm ganglia | Depth-capped `L0 → L1 → L2 → Mode A L3 → /swarm` fan-out, hard `L4+` ceiling, `5×9` DRY `/pcp` matrix, lossless `CHECKPOINT #1 → #2+` relay | [Organ&nbsp;1](#1-adaptive-4-tier-fractal-topology--lossless-pcp-shift-relay) |
+| **2. Immune & Evolutionary Core** | Adaptive memory + hard reflexes | Bi-temporal Causal Graveyard v2 (`NC-RSI-1`), $0-token SmartScripts JIT v3.0 (`NC-RSI-2`), GEPA reflection, `32/32` AST-backed `immutable_rails` (`exit 3`) | [Organ&nbsp;2](#2-living-rsi-organism--3232-immutable-safety-rails) |
+| **3. Eyes & Hands (`MAX CUL`)** | Chromatic sight + dexterous suckers | Rust DXGI `cul_cli.exe` (`windows_live=true`), 4-tier `VisualPrGate` + Playwright/CDP QA, `fractalpus cul web-rag`, SSRF `exit 2`, atomic kill-switch | [Organ&nbsp;3](#3-max-cul-computer-use-layer) |
+| **4. System-1 Reflex Arc (`Full Jeverage`)** | Sub-200ms visual/tactile interneurons | `jev-1.16.0` text + `512×512` vision pyramid, hash-chained raw-byte SHA-256 receipts (`matches_raw_bytes=true`), online ACI/CRC, `jev_watch`, streaming `TrainGraph` | [Organ&nbsp;4](#4-full-jeverage-system-1--system-2-cognitive-routing) |
+| **5. Collective Cortex** | Swarm homeostasis | CoDel + AIMD + USL adaptive gearing, δ-CRDT blackboard & pheromones, `RoleBoundaryFirewall`, unified `S*` races, SQLite-WAL `BudgetLedger`, opt-in 1-pass peer review | [Organ&nbsp;5](#5-collective-iq-model-gearing--cross-family-peer-review) |
 
 ---
 
@@ -194,17 +201,15 @@ Two-thirds of a biological octopus's compute lives in its arms, not its head. `h
 
 | Tier | GitHub Label | Fan-Out Law (`topology.fanout_law`) | Direct Code Edits | Role & Execution Scope |
 | :--- | :--- | :--- | :---: | :--- |
-| **`L0`** | `level:l0` | `org_bus:L1` | Forbidden | Central mantle: portfolio strategy, ground-truth checks, wave sign-off, and cross-shift coordination. |
-| **`L1`** | `level:l1` | `org_bus:L2` | Forbidden | Domain lead owning a coherent workstream; supports direct `chief_of_staff` merge/tag/release/upgrade/hook-sync ops (`direct_l1_cos_ops: true`). |
-| **`L2`** | `level:l2` | `org_bus:L3` | **Blocked (`0`)** | Feature coordinator: under strict mode (`l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`), **L2 ONLY** delegates execution to Top-Level Mode A **L3** leads. |
+| **`L0`** | `level:L0` | `org_bus:L1` | Forbidden | Central mantle: portfolio strategy, ground-truth checks, wave sign-off, and cross-shift coordination. |
+| **`L1`** | `level:L1` | `org_bus:L2` | Forbidden | Domain lead owning a coherent workstream; supports direct `chief_of_staff` merge/tag/release/upgrade/hook-sync ops (`direct_l1_cos_ops: true`). |
+| **`L2`** | `level:L2` | `org_bus:L3` | **Blocked (`0`)** | Feature coordinator: under strict mode (`l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`), **L2 ONLY** delegates execution to Top-Level Mode A **L3** leads. |
 | **`L3`** | `level:L3` | `swarm:subagent` | Delegated | Mode A execution lead owning a scoped branch/shift, dispatching atomic `/swarm` workers on disjoint `owned_globs`, and commissioning read-only verification. |
 | **`L4+`** | *(blocked)* | **Hard-blocked** | **Blocked** | Rejected by `MAX_ORG_DEPTH = 3` (`fractalpus/bus_contract.py`) and `_detect_forbidden_depth_launch()` (`hooks/fractal_topology_guard.py`). |
 
 - **Adaptive Fast Paths (`v3.1.0`):** Focused fixes up to `adaptive_topology.sniper_max_files: 10` files route via 1-hop `fractalpus bus launch-sniper`, while multi-subsystem waves (`>10` files) keep strict 4-tier isolation. High-risk governance files (`hooks/**`, `scripts/org_bus.py`, `scripts/pcp_engine.py`, `scripts/config_loader.py`, `fractalpus.config.json`) stay gated behind full review.
 - **Direct `L1` Ops (`direct_l1_cos_ops: true`):** Allows `L1` `chief_of_staff` lanes to execute PR merges, tags, releases, upgrades, and hook syncs directly without hollow middle-management hops.
 - **Single-Writer Bus & Lossless `/pcp` Recovery:** `fractalpus/bus_io.py` (`file_lock`, `atomic_write_json`) prevents registry corruption and `fractalpus/bus_parallel.py` runs parallel status probes in `<2s`. On `CHECKPOINT #1`, `hooks/pcp_recovery_hook.py` restores the compiled Post-Compaction Prompt (`max_pcp_chars: 8192`) from `scripts/pcp_engine.py` (`scan_transcript_checkpoints()`). At `CHECKPOINT #2+` or `shift_budgets` YELLOW/RED thresholds (`150/240` turns default; `300/450` at `L0`), `hooks/shift_staleness_guard.py` drains non-handoff calls so Shift `N` seals `SHIFT_HANDOFF.{md,json}` cleanly for Shift `N+1`.
-
-Evolved from `v2.8.0`'s `5×8` (`40`-pair) PCP matrix to `5×9` (`45`-pair) with `mutation_verifier`.
 
 <details>
 <summary><strong>Diagram Drawer:</strong> Lossless Shift Relay &amp; <code>/pcp</code> Compaction Recovery</summary>
@@ -232,7 +237,7 @@ DETECTED -> DECIDED -> ENFORCED -> TRANSFERRED -> REPLICATED -> ACCELERATED
 | Subsystem | Verified Entry Points | Mechanical Guarantee |
 | :--- | :--- | :--- |
 | **Bi-Temporal Causal Graveyard v2** | [`scripts/graveyard_graph.py`](scripts/graveyard_graph.py), [`fractalpus/blackboard_g1.py`](fractalpus/blackboard_g1.py) | Tracks `valid_from`, `invalid_at`, and `superseded_by` on every scar. Fail-closed **`NC-RSI-1`** rejects `receipt_verified` scars lacking a verifiable SHA-256 `falsifying_receipt` (`exit 2`). |
-| **Self-Healing `$0`-Token SmartScripts JIT v3.0** | `fractalpus/smartscripts/` (`_primitives.py`, `compiler.py`, `runtime.py`, `healer.py`, `graduation.py`) | Compiles recurring verified trajectories into `$0`-token deterministic scripts. **Commit-point OSR deopt** refuses unsafe replay past side effects; **`NC-RSI-2`** rejects `synthetic_test` provenance at compilation and graduation. |
+| **Self-Healing $0-Token SmartScripts JIT v3.0** | `fractalpus/smartscripts/` (`_primitives.py`, `compiler.py`, `runtime.py`, `healer.py`, `graduation.py`) | Compiles recurring verified trajectories into $0-token deterministic scripts. **Commit-point OSR deopt** refuses unsafe replay past side effects; **`NC-RSI-2`** rejects `synthetic_test` provenance at compilation and graduation. |
 | **GEPA Reflective Evolution & AutoPR** | [`fractalpus/rsi/reflective_mutator.py`](fractalpus/rsi/reflective_mutator.py), [`fractalpus/rsi/autopr.py`](fractalpus/rsi/autopr.py), [`fractalpus/rsi/experiment.py`](fractalpus/rsi/experiment.py) | Evolves PCP/policy diffs on a budget-feasible Pareto frontier (`gepa_reflect`, `gepa_merge`) under anytime-valid e-process gating (`BettingEProcess`, `StoppedEBHController`). |
 | **AST-Backed Immutable Safety Rails (`exit 3`)** | [`fractalpus/rsi/immutable_rails.py`](fractalpus/rsi/immutable_rails.py) | Hard-blocks (`exit 3`) guard/rail edits (`NC-RAIL-01`), AST monkeypatch/`setattr`/`sys.modules` bypasses (`NC-RAIL-02`), kill-flag env vars (`NC-RAIL-03`), overlay weakening (`NC-RAIL-04`), and test skips/`xfail`/stubs (`NC-RAIL-05`). |
 
@@ -275,16 +280,16 @@ MAX CUL pairs a native **Rust DXGI Windows runtime** (`crates/fractalpus-cul/`) 
 
 ### 4. Full Jeverage (System-1 / System-2 Cognitive Routing)
 
-Frontier coding models are **System-2** reasoners — vital for multi-file design, wasteful for binary gates, log triage, and pixel screening. Full Jeverage routes fast checks to **`jev-1.16.0`**, a sub-200ms **System-1** engine with pure-stdlib fallbacks and cryptographic HTTP receipts ([`docs/JEV_LIVE_INTEGRATION.md`](docs/JEV_LIVE_INTEGRATION.md)).
+Frontier coding models are **System-2** reasoners — vital for multi-file design, wasteful for binary gates, log triage, and pixel screening. Full Jeverage routes fast checks to **`jev-1.16.0`**, a sub-200ms **System-1** engine with pure-stdlib fallbacks and cryptographic HTTP receipts ([`docs/JEV_LIVE_INTEGRATION.md`](docs/JEV_LIVE_INTEGRATION.md), [`docs/JEV-SETUP.md`](docs/JEV-SETUP.md)).
 
 | Subsystem | Verified Entry Points | Contract & Guarantee | Live Baseline |
 | :--- | :--- | :--- | :--- |
-| **System-1 Text Router** | [`scripts/jev_adapter.py`](scripts/jev_adapter.py), [`scripts/jev_gates.py`](scripts/jev_gates.py), [`hooks/tool_output_spooled_filter.py`](hooks/tool_output_spooled_filter.py) | `noul`/`choice`/`score` packs with rotation checks and explicit truncation cues (zero silent needle drops). | **`152.44 ms`** (`v3.1.0`) / `157.21 ms` (`v3.0.0`) |
-| **`512×512` Vision Pyramid** | [`fractalpus/cul/jev_vision_pyramid.py`](fractalpus/cul/jev_vision_pyramid.py) | Pure-stdlib PNG engine; auto-pads crops to `512×512` with inverse coordinate projection, IoU NMS (`0.50`), absent-target abstention, and Tier-0 `ElementStore` write-back. | **`156.28 ms`** (`v3.1.0`) / `144.42 ms` (`v3.0.0`); `0.9241` IoU, `542×` cache speedup |
-| **Hash-Chained Raw-Byte Receipts** | [`scripts/jev_receipts.py`](scripts/jev_receipts.py) | Append-only `.ops/jev_receipts.jsonl` (`SCHEMA_VERSION = "3.0.0"`, UUIDv7); blocks raw prompts/images/secrets and hashes exact raw HTTP bytes into `response_sha256`. | **`matches_raw_bytes=true`** |
-| **Online ACI/CRC Calibration** | [`fractalpus/conformal_gate.py`](fractalpus/conformal_gate.py), [`fractalpus/evolve_calibration.py`](fractalpus/evolve_calibration.py) | Per-risk-tier Adaptive Conformal Inference & Conformal Risk Control (`alpha_target=0.10`, `window_size=200`); fails closed on `cold_start` or degraded `jev_status`. | Fail-closed cold start + 10-bin ECE/Brier |
-| **Zero-Token `jev_watch`** | [`scripts/jev_watch.py`](scripts/jev_watch.py) | *"`epoll` for meaning"* — polls evidence sources under strict budgets and wakes sleeping coordinators over `org_bus` with ACK telemetry. | `0` LLM tokens while idle |
-| **Streaming `TrainGraph`** | [`fractalpus/train_autopilot.py`](fractalpus/train_autopilot.py), [`scripts/merge_train.py`](scripts/merge_train.py) | Union-Find PR overlap graph with CAS auto-rebase, automatic pairwise `gate_p0` behavioral crosschecks, and allowlisted fallback codes. | Streaming state machine |
+| **System-1 Text Router** | [`jev_adapter.py`](scripts/jev_adapter.py), [`jev_gates.py`](scripts/jev_gates.py), [`spooled_filter.py`](hooks/tool_output_spooled_filter.py) | `noul`/`choice`/`score` packs with rotation checks and explicit truncation cues (zero silent needle drops). | **`152.44 ms`** (`v3.1.0`) / `157.21 ms` (`v3.0.0`) |
+| **`512×512` Vision Pyramid** | [`jev_vision_pyramid.py`](fractalpus/cul/jev_vision_pyramid.py) | Pure-stdlib PNG engine; auto-pads crops to `512×512` with inverse coordinate projection, IoU NMS (`0.50`), absent-target abstention, and Tier-0 `ElementStore` write-back. | **`156.28 ms`** (`v3.1.0`) / `144.42 ms` (`v3.0.0`); `0.9241` IoU, `542×` cache speedup |
+| **Hash-Chained Raw-Byte Receipts** | [`jev_receipts.py`](scripts/jev_receipts.py) | Append-only `.ops/jev_receipts.jsonl` (`SCHEMA_VERSION = "3.0.0"`, UUIDv7); blocks raw prompts/images/secrets and hashes exact raw HTTP bytes into `response_sha256`. | **`matches_raw_bytes=true`** |
+| **Online ACI/CRC Calibration** | [`conformal_gate.py`](fractalpus/conformal_gate.py), [`evolve_calibration.py`](fractalpus/evolve_calibration.py) | Per-risk-tier Adaptive Conformal Inference & Conformal Risk Control (`alpha_target=0.10`, `window_size=200`); fails closed on `cold_start` or degraded `jev_status`. | Fail-closed cold start + 10-bin ECE/Brier |
+| **Zero-Token `jev_watch`** | [`jev_watch.py`](scripts/jev_watch.py) | *"`epoll` for meaning"* — polls evidence sources under strict budgets and wakes sleeping coordinators over `org_bus` with ACK telemetry. | `0` LLM tokens while idle |
+| **Streaming `TrainGraph`** | [`train_autopilot.py`](fractalpus/train_autopilot.py), [`merge_train.py`](scripts/merge_train.py) | Union-Find PR overlap graph with CAS auto-rebase, automatic pairwise `gate_p0` behavioral crosschecks, and allowlisted fallback codes. | Streaming state machine |
 
 <details>
 <summary><strong>Diagram Drawer:</strong> Cross-Harness Triad &amp; 1-Pass Peer Sniper Cap</summary>
@@ -330,23 +335,23 @@ Unconstrained parallelism degrades into queue blowup, sycophantic debate, and ru
 
 ### Live-Verified `v3.1.0` / `v3.0.0` Engineering Scoreboard
 
-Every figure below is bound to a concrete command receipt on `v3.1.0` (`917d9c4`) or `v3.0.0` (`cf9d928` / `fbcf34e`). Full release-by-release ledger: [`CHANGELOG.md`](CHANGELOG.md).
+Every figure below maps to a concrete receipt on `v3.1.0` (`917d9c4`) or `v3.0.0` (`cf9d928` / `fbcf34e`). Script commands run with `python -B` from repo root. Full ledger: [`CHANGELOG.md`](CHANGELOG.md).
 
-| Gate / Telemetry Metric | `v3.1.0` (`917d9c4`) | `v3.0.0` (`cf9d928` / `fbcf34e`) | Honesty Tier | Verification Command |
-| :--- | :--- | :--- | :---: | :--- |
-| **Borax Stub Audit (`--strict`)** | **`99/99 WIRED_LIVE`**, `0` dead shelfware, `0` alarms | `99/99 WIRED_LIVE`, `0` alarms | `LIVE_VERIFIED` | `python -B scripts/borax_stub_audit.py --strict` |
-| **Anti-Theater Guard (`--strict`)** | **`0` findings** (`219` files scanned) | `0` findings | `LIVE_VERIFIED` | `python -B scripts/anti_theater_guard.py --strict` |
-| **Public Hygiene & Doc Sync** | **`1,014` files**, `0` findings, `doc_sync_ok=true` | `1,008` files, `0` findings | `LIVE_VERIFIED` | `python -B scripts/check_public_hygiene.py --repo . --json` |
-| **Immutable Safety Rails (`exit 3`)** | **`32/32` PASS** | `32/32` PASS (`153.94 ms`) | `UNIT_VERIFIED` | `python -B -m fractalpus.rsi.immutable_rails --self-check` |
-| **Targeted Delta Gate** | **`14/14` PASS** in `64.57 s` *(after `#1636`; pre-fix `a2bf0e8` halted honestly at `13/14` on `BLOCKED_STATUS_SLA`)* | `14/14` PASS in `60.65 s` (`25/25` `MAG-01` NCs) | `LIVE_VERIFIED` | Delta gate (`917d9c4` / `fbcf34e`) |
-| **`fractalpus status` Latency** | **`192.23 ms`** module (`259.64 ms` warm CLI; **`~3.3×` faster** than `641.73 ms` pre-`#1636`) | `183.43 ms` installed host / `267.08 ms` gate | `LIVE_VERIFIED` | `python -B -m fractalpus status` |
-| **`capabilities --verify-live`** | **`949.53 ms` warm** (`447.2 ms` internal, `16 LIVE_VERIFIED`, `0 FAILED`) | `743.18 ms` installed (`23/23` probes, `26.3×` vs `19.52 s` baseline) | `LIVE_VERIFIED` | `fractalpus capabilities --verify-live --json` |
-| **Live Jev (`jev-1.16.0`)** | **`152.44 ms`** text · **`156.28 ms`** `512×512` vision (`matches_raw_bytes=true`) | `157.21 ms` text · `144.42 ms` vision (`matches_raw_bytes=true`) | `LIVE_VERIFIED` | `fractalpus jev receipts verify` |
-| **Live Rust DXGI `cul_cli.exe`** | **`16.68 ms`** (`windows_live=true`, `8` backends) | `10.74 ms` (`windows_live=true`, `8` backends) | `LIVE_VERIFIED` | `cul_cli.exe status --json` |
-| **Clean-Room Release Gate** | **`36.49 s`**, `gate_passed=true`, `pip_dir_pollution=false` | `31.78 s`, `gate_passed=true`, `pip_dir_pollution=false` | `INTEGRATION_VERIFIED` | `python -B scripts/clean_room_acceptance.py --strict-release-gate --live` |
-| **ReDoS-Hardened Hook Extractor** | Retained (`15.20 ms` on 60 KB payload) | `15.20 ms` down from `53,411.7 ms` (**`3,514×` faster**) | `INTEGRATION_VERIFIED` | `pytest tests/test_hook_contract_parity.py -k no_redos` |
-| **`memory_rollup` Compaction** | **`>120×` speedup** (`>30 s → 0.25 s`, PR `#1594`) | `>30 s` baseline | `INTEGRATION_VERIFIED` | `pytest tests/test_overlays_rollups_blind_review.py -q` |
-| **Release Publish & Self-Upgrade** | `release.yml` SHA-reuse fast gate (`#1594`) + `487 + 95` Wave 4 tests PASS | `51 s` publish (`4.34 MB` wheel) · `23 s` host upgrade | `LIVE_VERIFIED` | `fractalpus upgrade --from-github --latest --repo .` |
+| Gate / Telemetry Metric | `v3.1.0` (`917d9c4`) vs `v3.0.0` | Tier | Verification Command |
+| :--- | :--- | :---: | :--- |
+| **Borax Stub Audit (`--strict`)** | **`99/99 WIRED_LIVE`**, `0` dead shelfware, `0` alarms<br/>*(`v3.0.0`: `99/99 WIRED_LIVE`, `0` alarms)* | `LIVE_VERIFIED` | [`borax_stub_audit.py`](scripts/borax_stub_audit.py) `--strict` |
+| **Anti-Theater Guard (`--strict`)** | **`0` findings** (`219` files scanned)<br/>*(`v3.0.0`: `0` findings)* | `LIVE_VERIFIED` | [`anti_theater_guard.py`](scripts/anti_theater_guard.py) `--strict` |
+| **Public Hygiene & Doc Sync** | **`1,014` files**, `0` findings, `doc_sync_ok=true`<br/>*(`v3.0.0`: `1,008` files, `0` findings)* | `LIVE_VERIFIED` | [`check_public_hygiene.py`](scripts/check_public_hygiene.py) `--json` |
+| **Immutable Safety Rails (`exit 3`)** | **`32/32` PASS**<br/>*(`v3.0.0`: `32/32` PASS, `153.94 ms`)* | `UNIT_VERIFIED` | [`immutable_rails.py`](fractalpus/rsi/immutable_rails.py) `--self-check` |
+| **Targeted Delta Gate** | **`14/14` PASS** in `64.57 s` *(after `#1636`; pre-fix `a2bf0e8` halted honestly at `13/14` on `BLOCKED_STATUS_SLA`)*<br/>*(`v3.0.0`: `14/14` PASS in `60.65 s`, `25/25` `MAG-01` NCs)* | `LIVE_VERIFIED` | Delta gate (`917d9c4` / `fbcf34e`) |
+| **`fractalpus status` Latency** | **`192.23 ms`** module (`259.64 ms` warm CLI; **`~3.3×` faster** than `641.73 ms` pre-`#1636`)<br/>*(`v3.0.0`: `183.43 ms` installed host / `267.08 ms` gate)* | `LIVE_VERIFIED` | `python -B -m fractalpus status` |
+| **`capabilities --verify-live`** | **`949.53 ms` warm** (`447.2 ms` internal, `16 LIVE_VERIFIED`, `0 FAILED`)<br/>*(`v3.0.0`: `743.18 ms` installed, `23/23` probes, `26.3×` vs `19.52 s` baseline)* | `LIVE_VERIFIED` | `fractalpus capabilities --verify-live` |
+| **Live Jev (`jev-1.16.0`)** | **`152.44 ms`** text · **`156.28 ms`** `512×512` vision (`matches_raw_bytes=true`)<br/>*(`v3.0.0`: `157.21 ms` text · `144.42 ms` vision, `matches_raw_bytes=true`)* | `LIVE_VERIFIED` | `fractalpus jev receipts verify` |
+| **Live Rust DXGI `cul_cli.exe`** | **`16.68 ms`** (`windows_live=true`, `8` backends)<br/>*(`v3.0.0`: `10.74 ms`, `windows_live=true`, `8` backends)* | `LIVE_VERIFIED` | `cul_cli.exe status --json` |
+| **Clean-Room Release Gate** | **`36.49 s`**, `gate_passed=true`, `pip_dir_pollution=false`<br/>*(`v3.0.0`: `31.78 s`, `gate_passed=true`, `pip_dir_pollution=false`)* | `INTEGRATION_VERIFIED` | [`clean_room_acceptance.py`](scripts/clean_room_acceptance.py) `--live` |
+| **ReDoS-Hardened Hook Extractor** | **Retained** (`15.20 ms` on 60 KB payload)<br/>*(`v3.0.0`: `15.20 ms` down from `53,411.7 ms`, **`3,514×` faster**)* | `INTEGRATION_VERIFIED` | `pytest -k no_redos` |
+| **`memory_rollup` Compaction** | **`>120×` speedup** (`>30 s → 0.25 s`, PR `#1594`)<br/>*(`v3.0.0`: `>30 s` baseline)* | `INTEGRATION_VERIFIED` | `pytest` [`overlays_rollups`](tests/test_overlays_rollups_blind_review.py) |
+| **Release Publish & Self-Upgrade** | **`release.yml` SHA-reuse fast gate (`#1594`)** + `487 + 95` Wave 4 tests PASS<br/>*(`v3.0.0`: `51 s` publish, `4.34 MB` wheel · `23 s` host upgrade)* | `LIVE_VERIFIED` | `fractalpus upgrade --from-github --latest` |
 
 ---
 
@@ -360,13 +365,14 @@ PROPOSED -> IMPLEMENTED -> UNIT_VERIFIED -> INTEGRATION_VERIFIED -> LIVE_VERIFIE
 
 <p align="center">
   <img src="assets/grand-experiment-honesty-ladder-animated.svg" alt="The 14 Persistent Mega-Epics (A-N) and Brutal Honesty Ladder branching into Causal Graveyard v2 and negative_ledger.jsonl" width="100%" />
+  <br/><sub><em>Visual overview of the 14 Mega-Epics (A–N) and falsification ledger; exact per-trial statistical tiers at <code>HEAD</code> (including <code>K-3</code> 1st-order lift, <code>J-4</code> ceiling effect, and <code>UNIT_VERIFIED</code> vs. <code>LIVE_VERIFIED</code> bounds) govern in the table below and the <a href="#reference-vault">32-Trial Ledger</a>.</em></sub>
 </p>
 
 | Track | Experiment | Receipt & Exact Statistical Outcome | Honest Verdict |
 | :--- | :--- | :--- | :---: |
-| **`J-3 → J-4 → J-5`** | Active Executable Tablets | **`J-3`** failed live at **`1/24 (4.17%)`**, exposing `6/12` auto-probe budget cannibalization. **`J-4`** (`72/72` blind trials) **verified the mechanism cure** (`6/12 → 2/12` C6, `0/12` C7; mean agent probes `2.0 → 4.13..5.46`), **but accuracy was `INCONCLUSIVE`** due to a ceiling effect (`B0` control also hit `24/24`, McNemar `p=1.0`). Follow-up **`J-5`** stayed flat (`18/24` vs `17/24`, `p=1.0`). | `J-3`: **`NEGATIVE`** · `J-4`: cure verified, lift **`INCONCLUSIVE`** · `J-5`: **`INCONCLUSIVE`** |
-| **`C-3` vs `C-5R`** | FractalWire 4-Gen Protocol | Offline deterministic **`C-3`** (`live_llm_mode=false`) measured **`+90.4%`** primed (`+76.42%` post-hoc), while Gen-2 `C1`/`C2` went negative under retry tax (`-4.49%` / `-12.9%`). After fixing 7 Astra Pass-1 findings, live 3-arm **`C-5R`** (`60` blinded trials) dropped to **`+13.28%`** (`0/300` zero-token eliminated, `p=1.0`). | `C-3`: **`UNIT_VERIFIED`** (`C1`/`C2` **`NEGATIVE`**) · `C-5R`: **`INCONCLUSIVE`** |
-| **`L-3` vs `L-4`** | Calibrated Topology Arena | Small-`n` directional **`L-3`** (`n=8`, `8/8`, `0.84×` tokens, `p=0.1250`) was **contradicted by powered `L-4`** (`n=24/arm`), where `fractalpus_4tier` fell to **`9/24 (37.5%)`** at **`1.506×` tokens** (`coordination_tax_dominated`) — directly motivating `v3.1.0` Adaptive Topology (`<=10`-file 1-hop snipers). | `L-3`: **Directional** · `L-4`: **`NEGATIVE`** *(drove `v3.1.0` redesign)* |
+| **`J-3`<br/>&rarr; `J-4`<br/>&rarr; `J-5`** | Active Executable Tablets | **`J-3`** failed live at **`1/24 (4.17%)`**, exposing `6/12` auto-probe budget cannibalization. **`J-4`** (`72/72` blind trials) **verified the mechanism cure** (`6/12 → 2/12` C6, `0/12` C7; mean agent probes `2.0 → 4.13..5.46`), **but accuracy was `INCONCLUSIVE`** due to a ceiling effect (`B0` control also hit `24/24`, McNemar `p=1.0`). Follow-up **`J-5`** stayed flat (`18/24` vs `17/24`, `p=1.0`). | `J-3`: **`NEGATIVE`** · `J-4`: cure verified, lift **`INCONCLUSIVE`** · `J-5`: **`INCONCLUSIVE`** |
+| **`C-3`<br/>vs `C-5R`** | FractalWire 4-Gen Protocol | Offline deterministic **`C-3`** (`live_llm_mode=false`) measured **`+90.4%`** primed (`+76.42%` post-hoc), while Gen-2 `C1`/`C2` went negative under retry tax (`-4.49%` / `-12.9%`). After fixing 7 Astra Pass-1 findings, live 3-arm **`C-5R`** (`60` blinded trials) dropped to **`+13.28%`** (`0/300` zero-token eliminated, `p=1.0`). | `C-3`: **`UNIT_VERIFIED`** (`C1`/`C2` **`NEGATIVE`**) · `C-5R`: **`INCONCLUSIVE`** |
+| **`L-3`<br/>vs `L-4`** | Calibrated Topology Arena | Small-`n` directional **`L-3`** (`n=8`, `8/8`, `0.84×` tokens, `p=0.1250`) was **contradicted by powered `L-4`** (`n=24/arm`), where `fractalpus_4tier` fell to **`9/24 (37.5%)`** at **`1.506×` tokens** (`coordination_tax_dominated`) — directly motivating `v3.1.0` Adaptive Topology (`<=10`-file 1-hop snipers). | `L-3`: **Directional** · `L-4`: **`NEGATIVE`** *(drove `v3.1.0` redesign)* |
 | **`K-3` (1st vs 2nd)** | Recursive Solver Synthesis | Held-out (`n=20`): **1st-order** lift **`+22.20%`** (`gen_1`) / **`+22.35%`** (`gen_2`, BH **`q=3.18e-6`**, `20/20` beating oracle). **2nd-order** (`gen_2 − gen_1`) was **`+0.15%`** (**`q=0.946`**) at **`1.92×`** char-estimated tokens (`341k` vs `178k`). | 1st-order: **`MEASURED_BENEFIT`** · 2nd-order: **`INCONCLUSIVE`** |
 | **`W22-D`** | `CoevolutionForge` Dual-Pop | **`17/30` (`56.7%`) vs `26/30` (`86.7%`)** static baseline (wins `0`, losses `9`, exact McNemar **`p=0.0039`**, halted for `killed_verifier_collapse` — verifier collapse detected across 4 generations). | **`REJECTED`** |
 | **`W22-A`** | Hierarchical CEGIS | **`36.11%` vs `16.67%`** Flat CEGIS (`n=36`, wins/losses/ties `8/1/27`, exact McNemar **`p=0.0391`**, deterministic bench, zero overlap/tamper). | **`UNIT_VERIFIED`** *(confirmed bench)* |
@@ -416,10 +422,10 @@ Override any field per repo in `.ops/fractalpus.json`, machine-locally in `.ops/
 
 | Gear | `fanout_cap` | `max_escalation_pct` | `intelligence_range` | Model Buckets (`l0` / `l1` / `l2` / `l3` / `worker` / `native_verifier`) |
 | :--- | ---: | ---: | :--- | :--- |
-| **`eco`** *(default)* | `3` | `5%` | `["low", "medium"]` | `neon-high` / `helium-high` / `helium-medium` / `helium-low` / `helium-low` / `helium-medium` |
-| **`cruise`** | `5` | `15%` | `["low", "medium"]` | `neon-high` / `helium-high` / `helium-medium` / `helium-medium` / `helium-low` / `helium-high` |
-| **`high`** | `8` | `35%` | `["medium", "high"]` | `neon-xhigh` / `neon-high` / `helium-high` / `helium-medium` / `helium-medium` / `neon-high` |
-| **`overdrive`** *(opt-in)* | `10` | `100%` | `["high", "high"]` | `neon-xhigh` / `neon-high` / `neon-high` / `helium-high` / `helium-medium` / `neon-high` |
+| **`eco`** *(default)* | `3` | `5%` | `["low", "medium"]` | <code>neon&#8209;high</code> / <code>helium&#8209;high</code> / <code>helium&#8209;medium</code> / <code>helium&#8209;low</code> / <code>helium&#8209;low</code> / <code>helium&#8209;medium</code> |
+| **`cruise`** | `5` | `15%` | `["low", "medium"]` | <code>neon&#8209;high</code> / <code>helium&#8209;high</code> / <code>helium&#8209;medium</code> / <code>helium&#8209;medium</code> / <code>helium&#8209;low</code> / <code>helium&#8209;high</code> |
+| **`high`** | `8` | `35%` | `["medium", "high"]` | <code>neon&#8209;xhigh</code> / <code>neon&#8209;high</code> / <code>helium&#8209;high</code> / <code>helium&#8209;medium</code> / <code>helium&#8209;medium</code> / <code>neon&#8209;high</code> |
+| **`overdrive`** *(opt-in)* | `10` | `100%` | `["high", "high"]` | <code>neon&#8209;xhigh</code> / <code>neon&#8209;high</code> / <code>neon&#8209;high</code> / <code>helium&#8209;high</code> / <code>helium&#8209;medium</code> / <code>neon&#8209;high</code> |
 
 *(Short IDs expand to `gemini-4-neon-*` and `gemini-helium-*`; escalation targets `peer_sniper: ["gpt-6.3-astra"]`, `peer_sniper_enabled: false` by default.)*
 
@@ -472,9 +478,9 @@ fractalpus upgrade --latest
 Fractalpus grew from two `@joshpdev` founder insights — **¿Por Qué No Los Dos?** (May 22) and **Octopus fractalis agenticus** (Aug 28). Read the full origin story in [`docs/ORIGIN_AND_PHILOSOPHY.md`](docs/ORIGIN_AND_PHILOSOPHY.md).
 
 <p align="center">
-  <img src="assets/lore/por-que-no-los-dos-may22.jpg" alt="May 22 origin lore post — ¿Por Qué No Los Dos? comparing one 150 IQ coder vs 10x 130 IQ coders" width="46%" />
+  <img src="assets/lore/por-que-no-los-dos-may22.jpg" alt="May 22 origin lore post — ¿Por Qué No Los Dos? comparing one 150 IQ coder vs 10x 130 IQ coders" width="46.3%" />
   &nbsp;&nbsp;
-  <img src="assets/lore/fractalpus-octopus-fractalis-agenticus-aug28.jpg" alt="Aug 28 origin lore post — FRACTALPUS (Octopus fractalis agenticus) noting 2/3 of bio-octopus compute lives in their arms" width="46%" />
+  <img src="assets/lore/fractalpus-octopus-fractalis-agenticus-aug28.jpg" alt="Aug 28 origin lore post — FRACTALPUS (Octopus fractalis agenticus) noting 2/3 of bio-octopus compute lives in their arms" width="45.7%" />
 </p>
 
 ### Core Engineering Laws & RSI Ethos
@@ -699,38 +705,38 @@ Keep `.ops/fractalpus.json` portable for public repos (set `github.repo` or let 
 
 | ID | Wave | Status | Scope & Receipt Summary | Report |
 | :--- | :--- | :---: | :--- | :--- |
-| **M-1** | Wave 15/16 | `UNIT_VERIFIED` | Cognitive profiler (`.ops/cognitive_traces.jsonl`) & Trace-JIT stack-descent (`min_count=5`, `min_pass_rate=0.95`). | [`cognitive_profiler_trace_jit.md`](docs/cognitive_profiler_trace_jit.md) |
-| **F-2** | Wave 16 | `UNIT_VERIFIED` | Shadow evolution & `SymmetricEProcess` firewall (`alpha=0.05`, `p1=0.75`, `threshold=40.0`, `MAX_PATCH_BYTES=8192`). | [`shadow_evolution_f2.md`](docs/shadow_evolution_f2.md) |
-| **E-2** | Wave 16 | `UNIT_VERIFIED` | Zero-trust Federated Swarm Protocol (SHA-256 content-addressed tablets, hygiene gates, trust tiers). | [`federated_swarm_protocol_e2.md`](docs/federated_swarm_protocol_e2.md) |
-| **B-2** | Wave 16 | `UNIT_VERIFIED` | Multi-agent isolated CUL pool (`max_concurrency=256` CDP/vdisp, `1` desktop, atomic kill-switch; `SIM_ONLY`). | [`cul_multi_agent_pool_b2.md`](docs/cul_multi_agent_pool_b2.md) |
-| **G-1** | Wave 16 | `UNIT_VERIFIED` | `StigmergicBlackboard` (`799` char budget), bi-temporal `CausalGraveyard` (`quarantine_threshold=20.0`), `PeerReputationLedger`. | [`blackboard_collective_iq.md`](docs/blackboard_collective_iq.md) |
-| **G-2** | Wave 16 | `UNIT_VERIFIED` | Modality router & WAL skill compiler deterministic paired replay (`SIM_ONLY`, `n=20`): `28,000ms -> 30ms`, `s1_hit_rate=1.0`. | [`modality_router_skill_compiler_g2.md`](docs/modality_router_skill_compiler_g2.md) |
-| **L-1** | Wave 16 | `UNIT_VERIFIED` | Topology Arena (`5` topologies / `6` arms, matched `24000` tok / `120.0s` / `40` tools); synthetic suite only. | [`topology_arena_l1.md`](docs/topology_arena_l1.md) |
-| **I-1** | Wave 16 | `UNIT_VERIFIED` | BOED active-inference scientist (Lindley EIG / Box-Hill KL / Pearl `do()`), calibrator `sens>=0.90`, `spec>=0.90`. | [`boed_scientist_i1.md`](docs/boed_scientist_i1.md) |
-| **H-1** | Wave 16 | `UNIT_VERIFIED` | Domain-agnostic Mechanism Index (`5` mechanisms, `BijectiveObfuscator` `lexical_overlap==0.0`, `StaticMethodCompiler`). | [`mechanism_index_h1.md`](docs/mechanism_index_h1.md) |
-| **K-1** | Wave 16 | `UNIT_VERIFIED` | Second-order recursion 4-arm matrix (`-B -I` subprocess oracle, `5x5` MAP-Elites, `FDR q=0.05`). | [`second_order_recursion_k1.md`](docs/second_order_recursion_k1.md) |
-| **A-3** | Wave 17 | `LIVE_VERIFIED` | Live self-hosting dogfood loop (`6/6` stages ok, `1.093ms` fail-open hook, `2,800` modeled tokens saved, `mcnemar p=0.000488`). | [`self_host_dogfood_loop.md`](docs/self_host_dogfood_loop.md) |
-| **J-3** | Wave 17 | `NEGATIVE` | Active Executable Tablets (`C5` + BOED EIG) live trial: `1/24` (`4.17%`); exposed Double Premature Closure & `6/12` auto-probe cannibalization. | [`active_executable_tablets_j3.md`](docs/active_executable_tablets_j3.md) |
-| **C-3** | Wave 17 | `UNIT_VERIFIED` | 4-gen FractalWire deterministic offline benchmark (`live_llm_mode=false`, `16` msgs): Gen 3/4 `+90.4%` primed (`+76.42%` post-hoc w/ retry) vs JSON `+31.3%`; Gen-2 net-negative. | [`fractalwire_agent_comms.md`](docs/fractalwire_agent_comms.md) |
-| **C-5** | Wave 18 | `UNIT_VERIFIED` | Astra-hardened Gen-3/4 FractalWire shadow fleet bridge (`7` P1s fixed, `96` tests passed); pre-fix live pilot superseded by `C-5R`. | [`fractalwire_live_eval.md`](docs/fractalwire_live_eval.md) |
-| **H-3** | Wave 18 | `INCONCLUSIVE` | Canonical tuple AST schema cured H-2 compiler/schema confounder (`0/20 -> 16/16`), but `0/16` live transfer due to compositional gap. | [`epic_h3_canonical_ast.md`](docs/experiments/epic_h3_canonical_ast.md) |
-| **J-4** | Wave 18 | `INCONCLUSIVE` | Surgical canary (`C6 <=2` probes) & procedural (`C7`) verified the mechanism cure (`6/12 -> 2/12` C6, `0/12` C7; agent probes `2.0 -> 4.13..5.46`), but accuracy was inconclusive due to a `24/24` ceiling across all arms (`B0` also `24/24`, `p=1.0`). | [`epic_j4_surgical_canary_procedural.md`](docs/experiments/epic_j4_surgical_canary_procedural.md) |
-| **K-3** | Wave 18 | `INCONCLUSIVE` | Blind-graded non-ceiling recursion: 1st-order lift confirmed (`+22.20%` `gen_1` / `+22.35%` `gen_2`, `q=3.18e-6`); 2nd-order lift inconclusive (`+0.15%`, `q=0.946`) at `1.92x` tokens. | [`epic_k3_non_ceiling_recursion.md`](docs/experiments/epic_k3_non_ceiling_recursion.md) |
-| **L-3** | Wave 18 | `INCONCLUSIVE` | Calibrated R3 (`n=8`, `40` trials): `fractalpus_4tier` `8/8` (`0.84x` tok, `13.88s`) vs single-agent `4/8` (`48.62s`); directional `p=0.1250` (underpowered). | [`epic_l3_calibrated_topology_arena.md`](docs/experiments/epic_l3_calibrated_topology_arena.md) |
-| **L-4** | Wave 19D | `NEGATIVE` | Powered R3 (`n=24/arm`, `120` trials): contradicted `L-3` — `fractalpus_4tier` fell to `9/24` (`37.5%`, `1.506x` tok, `coordination_tax_dominated`), directly motivating Wave 4 Adaptive Topology (`<=10`-file 1-hop snipers). | [`wave19_grand_experiment_power.md`](docs/experiments/wave19_grand_experiment_power.md) |
-| **J-5** | Wave 19D | `INCONCLUSIVE` | Tight-budget (`budget=5`, `n=24`) surgical canary: `C6` `18/24` (`75.0%`) vs `B0` `17/24` (`70.8%`, `p=1.0`) vs `C7` `16/24` (`66.7%`). | [`wave19_grand_experiment_power.md`](docs/experiments/wave19_grand_experiment_power.md) |
-| **C-5R** | Wave 19D | `INCONCLUSIVE` | Post-Astra live 3-arm FractalWire re-run (`n=20`, `60` blinded trials): `+13.28%` E2E token cut, `20/20` accuracy (`0/300` zero-token eliminated, `p=1.0`); below `+40.0%` gate. | [`wave19_grand_experiment_power.md`](docs/experiments/wave19_grand_experiment_power.md) |
-| **H-4/J-6** | Wave 20D | `INCONCLUSIVE` | CEGIS/SyGuS invention synthesis & hash-pinned capsule transfer (`30` worlds): `14/30` (`0.467`) vs `13/30` (`0.433`) baselines. | [`wave20_h4_j6_cegis_capsules.md`](docs/experiments/wave20_h4_j6_cegis_capsules.md) |
-| **L-5** | Wave 20A | `INCONCLUSIVE` | Heterogeneous tiering & adaptive router (`n=24`, `4` strata): `flat_peer_guild` `+0.2083` (`p=0.1797`), 4-tier `-0.0417` (`p=1.0`). | [`wave20_l5_heterogeneous_topology.md`](docs/experiments/wave20_l5_heterogeneous_topology.md) |
-| **W21-A** | Wave 21A | `UNIT_VERIFIED` | Causal OPE (SCM + DR-OPE, `250` synthetic + `154` mined traces): `do(adaptive_router)` `+0.396` DR CI `[0.318, 0.494]`; watchdog inconclusive. | [`wave21_causal_ope.md`](docs/experiments/wave21_causal_ope.md) |
-| **W21-B** | Wave 21B | `INCONCLUSIVE` | Proof-gated neuro-symbolic capsules (`30` worlds): `4/4` adversarial rejection; `13/30` gated vs `14/30` ungated vs `13/30` baseline. | [`wave21_proof_gated_capsules.md`](docs/experiments/wave21_proof_gated_capsules.md) |
-| **W21-C** | Wave 21C | `INCONCLUSIVE` | Absolute Zero (AZR) self-play autocurriculum (`n=30`): all `3` arms tied at `26/30` (`0.8667`, `p=1.0`). | [`wave21_azr_autocurriculum.md`](docs/experiments/wave21_azr_autocurriculum.md) |
-| **W21-D** | Wave 21D | `UNIT_VERIFIED` | Stigmergic zero-token workflow compiler (`SKILL-DISCO` + `F`-gate): routine `F=0.0` vs creative `F=0.9431` (simulated provenance). | [`wave21_stigmergy_compiler.md`](docs/experiments/wave21_stigmergy_compiler.md) |
-| **W22-A** | Wave 22A | `UNIT_VERIFIED` | Hierarchical CEGIS vs Flat CEGIS (`n=36` held-out, AST depths 5&ndash;8): `36.11%` vs `16.67%` (`McNemar p=0.0391`, deterministic bench). | [`wave22_hierarchical_cegis.md`](docs/experiments/wave22_hierarchical_cegis.md) |
-| **W22-B** | Wave 22B | `UNIT_VERIFIED` | `AnytimeScientist` sequential e-process & se-BH FDR (`1000` null streams): PASS (`e_value=23.4702`, `cs_low=0.01288`, offline). | [`wave22_anytime_scientist.md`](docs/experiments/wave22_anytime_scientist.md) |
-| **W22-C** | Wave 22C | `INCONCLUSIVE` | `StigmergicBusBridge` Pareto economics (`n=24`, `4` strata): `INCONCLUSIVE_CALIBRATION_OUT_OF_BAND` on live bridge. | [`wave22_stigmergic_economics.md`](docs/experiments/wave22_stigmergic_economics.md) |
-| **W22-D** | Wave 22D | `NEGATIVE` | `CoevolutionForge` dual-population solver + verifier (`N=30`): **REJECTED** (`17/30` vs `26/30` baseline, `p=0.0039`, halted for `killed_verifier_collapse`). | [`wave22_coevolution_forge.md`](docs/experiments/wave22_coevolution_forge.md) |
-| **#1397** | Addendum III | `UNIT_VERIFIED` | Equal-budget structural capability comparison (`v2.12.0` vs HEAD): `+1.0` structural delta (`0/5 -> 5/5` Wave II modules in `159–262ms`, synthetic diagnostics). | [`RESEARCH_GRAND_EXPERIMENT_1397.md`](docs/RESEARCH_GRAND_EXPERIMENT_1397.md) |
+| **M-1** | Wave 15/16 | `UNIT_VERIFIED` | Cognitive profiler (`.ops/cognitive_traces.jsonl`) & Trace-JIT stack-descent (`min_count=5`, `min_pass_rate=0.95`). | [M-1](docs/cognitive_profiler_trace_jit.md) |
+| **F-2** | Wave 16 | `UNIT_VERIFIED` | Shadow evolution & `SymmetricEProcess` firewall (`alpha=0.05`, `p1=0.75`, `threshold=40.0`, `MAX_PATCH_BYTES=8192`). | [F-2](docs/shadow_evolution_f2.md) |
+| **E-2** | Wave 16 | `UNIT_VERIFIED` | Zero-trust Federated Swarm Protocol (SHA-256 content-addressed tablets, hygiene gates, trust tiers). | [E-2](docs/federated_swarm_protocol_e2.md) |
+| **B-2** | Wave 16 | `UNIT_VERIFIED` | Multi-agent isolated CUL pool (`max_concurrency=256` CDP/vdisp, `1` desktop, atomic kill-switch; `SIM_ONLY`). | [B-2](docs/cul_multi_agent_pool_b2.md) |
+| **G-1** | Wave 16 | `UNIT_VERIFIED` | `StigmergicBlackboard` (`799` char budget), bi-temporal `CausalGraveyard` (`quarantine_threshold=20.0`), `PeerReputationLedger`. | [G-1](docs/blackboard_collective_iq.md) |
+| **G-2** | Wave 16 | `UNIT_VERIFIED` | Modality router & WAL skill compiler deterministic paired replay (`SIM_ONLY`, `n=20`): `28,000ms -> 30ms`, `s1_hit_rate=1.0`. | [G-2](docs/modality_router_skill_compiler_g2.md) |
+| **L-1** | Wave 16 | `UNIT_VERIFIED` | Topology Arena (`5` topologies / `6` arms, matched `24000` tok / `120.0s` / `40` tools); synthetic suite only. | [L-1](docs/topology_arena_l1.md) |
+| **I-1** | Wave 16 | `UNIT_VERIFIED` | BOED active-inference scientist (Lindley EIG / Box-Hill KL / Pearl `do()`), calibrator `sens>=0.90`, `spec>=0.90`. | [I-1](docs/boed_scientist_i1.md) |
+| **H-1** | Wave 16 | `UNIT_VERIFIED` | Domain-agnostic Mechanism Index (`5` mechanisms, `BijectiveObfuscator` `lexical_overlap==0.0`, `StaticMethodCompiler`). | [H-1](docs/mechanism_index_h1.md) |
+| **K-1** | Wave 16 | `UNIT_VERIFIED` | Second-order recursion 4-arm matrix (`-B -I` subprocess oracle, `5x5` MAP-Elites, `FDR q=0.05`). | [K-1](docs/second_order_recursion_k1.md) |
+| **A-3** | Wave 17 | `LIVE_VERIFIED` | Live self-hosting dogfood loop (`6/6` stages ok, `1.093ms` fail-open hook, `2,800` modeled tokens saved, `mcnemar p=0.000488`). | [A-3](docs/self_host_dogfood_loop.md) |
+| **J-3** | Wave 17 | `NEGATIVE` | Active Executable Tablets (`C5` + BOED EIG) live trial: `1/24` (`4.17%`); exposed Double Premature Closure & `6/12` auto-probe cannibalization. | [J-3](docs/active_executable_tablets_j3.md) |
+| **C-3** | Wave 17 | `UNIT_VERIFIED` | 4-gen FractalWire deterministic offline benchmark (`live_llm_mode=false`, `16` msgs): Gen 3/4 `+90.4%` primed (`+76.42%` post-hoc w/ retry) vs JSON `+31.3%`; Gen-2 net-negative. | [C-3](docs/fractalwire_agent_comms.md) |
+| **C-5** | Wave 18 | `UNIT_VERIFIED` | Astra-hardened Gen-3/4 FractalWire shadow fleet bridge (`7` P1s fixed, `96` tests passed); pre-fix live pilot superseded by `C-5R`. | [C-5](docs/fractalwire_live_eval.md) |
+| **H-3** | Wave 18 | `INCONCLUSIVE` | Canonical tuple AST schema cured H-2 compiler/schema confounder (`0/20 -> 16/16`), but `0/16` live transfer due to compositional gap. | [H-3](docs/experiments/epic_h3_canonical_ast.md) |
+| **J-4** | Wave 18 | `INCONCLUSIVE` | Surgical canary (`C6 <=2` probes) & procedural (`C7`) verified the mechanism cure (`6/12 -> 2/12` C6, `0/12` C7; agent probes `2.0 -> 4.13..5.46`), but accuracy was inconclusive due to a `24/24` ceiling across all arms (`B0` also `24/24`, `p=1.0`). | [J-4](docs/experiments/epic_j4_surgical_canary_procedural.md) |
+| **K-3** | Wave 18 | `INCONCLUSIVE` | Blind-graded non-ceiling recursion: 1st-order lift confirmed (`+22.20%` `gen_1` / `+22.35%` `gen_2`, `q=3.18e-6`); 2nd-order lift inconclusive (`+0.15%`, `q=0.946`) at `1.92x` tokens. | [K-3](docs/experiments/epic_k3_non_ceiling_recursion.md) |
+| **L-3** | Wave 18 | `INCONCLUSIVE` | Calibrated R3 (`n=8`, `40` trials): `fractalpus_4tier` `8/8` (`0.84x` tok, `13.88s`) vs single-agent `4/8` (`48.62s`); directional `p=0.1250` (underpowered). | [L-3](docs/experiments/epic_l3_calibrated_topology_arena.md) |
+| **L-4** | Wave 19D | `NEGATIVE` | Powered R3 (`n=24/arm`, `120` trials): contradicted `L-3` — `fractalpus_4tier` fell to `9/24` (`37.5%`, `1.506x` tok, `coordination_tax_dominated`), directly motivating Wave 4 Adaptive Topology (`<=10`-file 1-hop snipers). | [L-4](docs/experiments/wave19_grand_experiment_power.md) |
+| **J-5** | Wave 19D | `INCONCLUSIVE` | Tight-budget (`budget=5`, `n=24`) surgical canary: `C6` `18/24` (`75.0%`) vs `B0` `17/24` (`70.8%`, `p=1.0`) vs `C7` `16/24` (`66.7%`). | [J-5](docs/experiments/wave19_grand_experiment_power.md) |
+| **C-5R** | Wave 19D | `INCONCLUSIVE` | Post-Astra live 3-arm FractalWire re-run (`n=20`, `60` blinded trials): `+13.28%` E2E token cut, `20/20` accuracy (`0/300` zero-token eliminated, `p=1.0`); below `+40.0%` gate. | [C-5R](docs/experiments/wave19_grand_experiment_power.md) |
+| **H-4/J-6** | Wave 20D | `INCONCLUSIVE` | CEGIS/SyGuS invention synthesis & hash-pinned capsule transfer (`30` worlds): `14/30` (`0.467`) vs `13/30` (`0.433`) baselines. | [H-4/J-6](docs/experiments/wave20_h4_j6_cegis_capsules.md) |
+| **L-5** | Wave 20A | `INCONCLUSIVE` | Heterogeneous tiering & adaptive router (`n=24`, `4` strata): `flat_peer_guild` `+0.2083` (`p=0.1797`), 4-tier `-0.0417` (`p=1.0`). | [L-5](docs/experiments/wave20_l5_heterogeneous_topology.md) |
+| **W21-A** | Wave 21A | `UNIT_VERIFIED` | Causal OPE (SCM + DR-OPE, `250` synthetic + `154` mined traces): `do(adaptive_router)` `+0.396` DR CI `[0.318, 0.494]`; watchdog inconclusive. | [W21-A](docs/experiments/wave21_causal_ope.md) |
+| **W21-B** | Wave 21B | `INCONCLUSIVE` | Proof-gated neuro-symbolic capsules (`30` worlds): `4/4` adversarial rejection; `13/30` gated vs `14/30` ungated vs `13/30` baseline. | [W21-B](docs/experiments/wave21_proof_gated_capsules.md) |
+| **W21-C** | Wave 21C | `INCONCLUSIVE` | Absolute Zero (AZR) self-play autocurriculum (`n=30`): all `3` arms tied at `26/30` (`0.8667`, `p=1.0`). | [W21-C](docs/experiments/wave21_azr_autocurriculum.md) |
+| **W21-D** | Wave 21D | `UNIT_VERIFIED` | Stigmergic zero-token workflow compiler (`SKILL-DISCO` + `F`-gate): routine `F=0.0` vs creative `F=0.9431` (simulated provenance). | [W21-D](docs/experiments/wave21_stigmergy_compiler.md) |
+| **W22-A** | Wave 22A | `UNIT_VERIFIED` | Hierarchical CEGIS vs Flat CEGIS (`n=36` held-out, AST depths 5&ndash;8): `36.11%` vs `16.67%` (`McNemar p=0.0391`, deterministic bench). | [W22-A](docs/experiments/wave22_hierarchical_cegis.md) |
+| **W22-B** | Wave 22B | `UNIT_VERIFIED` | `AnytimeScientist` sequential e-process & se-BH FDR (`1000` null streams): PASS (`e_value=23.4702`, `cs_low=0.01288`, offline). | [W22-B](docs/experiments/wave22_anytime_scientist.md) |
+| **W22-C** | Wave 22C | `INCONCLUSIVE` | `StigmergicBusBridge` Pareto economics (`n=24`, `4` strata): `INCONCLUSIVE_CALIBRATION_OUT_OF_BAND` on live bridge. | [W22-C](docs/experiments/wave22_stigmergic_economics.md) |
+| **W22-D** | Wave 22D | `NEGATIVE` | `CoevolutionForge` dual-population solver + verifier (`N=30`): **REJECTED** (`17/30` vs `26/30` baseline, `p=0.0039`, halted for `killed_verifier_collapse`). | [W22-D](docs/experiments/wave22_coevolution_forge.md) |
+| **#1397** | Addendum III | `UNIT_VERIFIED` | Equal-budget structural capability comparison (`v2.12.0` vs HEAD): `+1.0` structural delta (`0/5 -> 5/5` Wave II modules in `159–262ms`, synthetic diagnostics). | [#1397](docs/RESEARCH_GRAND_EXPERIMENT_1397.md) |
 
 #### The 14 Persistent Mega-Epics (`A–N`)
 

@@ -46,6 +46,19 @@ def _is_card_inactive(data: dict[str, Any]) -> bool:
     if str(data.get("title") or "").strip().startswith("[SHIFT-ENDED]"):
         return True
     return False
+
+
+def _is_standing_by_or_cos(card: dict[str, Any]) -> bool:
+    """Return True if a shift card is a standing-by coordinator or chief_of_staff."""
+    role = str(card.get("role") or "").strip().lower()
+    if role in {"chief_of_staff", "cos"}:
+        return True
+    if bool(card.get("standing_by")):
+        return True
+    status = str(card.get("status") or "").strip().lower()
+    if status in {"standing_by", "standby"}:
+        return True
+    return False
 IDLE_STATE_VALUES: frozenset[str] = frozenset({"IDLE", "RUN_STATE_IDLE"})
 CANCELLATION_MARKERS: tuple[tuple[str, str], ...] = (
     ("PLANNER_RESPONSE: CANCELED", "planner_response_canceled"),
@@ -569,16 +582,77 @@ class HeartbeatSupervisorDaemon:
         actions: list[dict[str, Any]] = []
         skipped_stale_history: int = 0
 
+        # Precompute parent->children adjacency and per-card telemetry for descendant liveness.
+        children_by_parent: dict[str, list[str]] = {}
+        card_meta: dict[str, dict[str, Any]] = {}
+        proc_check_cache: dict[str, bool] = {}
+
+        def _has_active_proc(target_cid: str) -> bool:
+            if target_cid not in proc_check_cache:
+                wt = card_meta[target_cid]["worktree"]
+                proc_check_cache[target_cid] = bool(self.active_process_checker(wt))  # type: ignore[misc]
+            return proc_check_cache[target_cid]
+
         for card in cards:
             cid = card["cid"]
+            parent_cid = str(
+                card.get("parent_cid") or card.get("parent_conversation_id") or ""
+            ).strip()
+            if parent_cid and parent_cid != cid:
+                children_by_parent.setdefault(parent_cid, []).append(cid)
             worktree = card.get("worktree") or card.get("worktree_path")
-            issue = card.get("issue") or card.get("github_issue")
             transcript_path = self._resolve_transcript_path(cid, card)
             age, source_path = self._transcript_silence_age(cid, Path(card["_card_path"]), card)
+            signal = _inspect_lane_transcript(card, transcript_path)
+            card_meta[cid] = {
+                "card": card,
+                "worktree": worktree,
+                "age": age,
+                "source_path": source_path,
+                "signal": signal,
+            }
+
+        def _is_descendant_live(target_cid: str) -> bool:
+            meta = card_meta.get(target_cid)
+            if meta is None:
+                return False
+            sig = meta["signal"]
+            if sig["canceled"]:
+                return False
+            child_age = meta["age"]
+            if child_age < self.nudge_sec:
+                return True
+            if child_age < self.rescue_sec and not sig["idle_silent"]:
+                return True
+            return _has_active_proc(target_cid)
+
+        def _find_live_descendants(root_cid: str) -> list[str]:
+            live: list[str] = []
+            visited: set[str] = {root_cid}
+            queue: list[str] = list(children_by_parent.get(root_cid, ()))
+            while queue:
+                desc_cid = queue.pop(0)
+                if desc_cid in visited:
+                    continue
+                visited.add(desc_cid)
+                if _is_descendant_live(desc_cid):
+                    live.append(desc_cid)
+                for nxt in children_by_parent.get(desc_cid, ()):
+                    if nxt not in visited:
+                        queue.append(nxt)
+            return sorted(live)
+
+        for card in cards:
+            cid = card["cid"]
+            meta = card_meta[cid]
+            worktree = meta["worktree"]
+            issue = card.get("issue") or card.get("github_issue")
+            age = meta["age"]
+            source_path = meta["source_path"]
             if self.max_watch_age_sec > 0 and age > self.max_watch_age_sec:
                 skipped_stale_history += 1
                 continue
-            signal = _inspect_lane_transcript(card, transcript_path)
+            signal = meta["signal"]
             lane_state = lanes.setdefault(cid, {})
 
             if age < self.nudge_sec:
@@ -587,7 +661,36 @@ class HeartbeatSupervisorDaemon:
                     lane_state.pop("nudged_at", None)
                 continue
 
-            if self.active_process_checker(worktree):
+            if _is_standing_by_or_cos(card):
+                if lane_state.get("nudged_at"):
+                    lane_state.pop("nudged_at", None)
+                event = {
+                    "action": "skip_standing_by",
+                    "status": "standing_by",
+                    "cid": cid,
+                    "role": card.get("role"),
+                    "silence_age_sec": round(age, 1),
+                }
+                self._emit(event)
+                actions.append(event)
+                continue
+
+            active_descendants = _find_live_descendants(cid)
+            if active_descendants:
+                if lane_state.get("nudged_at"):
+                    lane_state.pop("nudged_at", None)
+                event = {
+                    "action": "skip_waiting_on_active_child",
+                    "status": "waiting_on_active_child",
+                    "cid": cid,
+                    "silence_age_sec": round(age, 1),
+                    "active_child_cids": active_descendants,
+                }
+                self._emit(event)
+                actions.append(event)
+                continue
+
+            if _has_active_proc(cid):
                 event = {
                     "action": "skip_active_subprocess",
                     "cid": cid,

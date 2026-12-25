@@ -78,6 +78,8 @@ def _run_cli(*args: str, env_extra: dict[str, str] | None = None, cwd: Path | No
     env = dict(os.environ)
     env["FRACTALPUS_ROOT"] = str(REPO_ROOT)
     env["PLUGIN_ROOT"] = str(REPO_ROOT)
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = str(REPO_ROOT) + (os.pathsep + existing_pp if existing_pp else "")
     if env_extra:
         env.update(env_extra)
     return subprocess.run(

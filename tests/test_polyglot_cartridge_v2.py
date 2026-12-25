@@ -405,7 +405,12 @@ class TestCmdDoctorPolyglotAndAccelerators:
         _run_cmd_init(repo, auto=True)
         capsys.readouterr()
 
-        monkeypatch.setattr(fractalpus_cli.shutil, "which", lambda _name: None)
+        orig_which = fractalpus_cli.shutil.which
+        monkeypatch.setattr(
+            fractalpus_cli.shutil,
+            "which",
+            lambda _name: orig_which(_name) if _name == "git" else None,
+        )
         rc, data, _raw = self._run_doctor_json(repo, capsys)
 
         assert rc == 0
@@ -432,7 +437,12 @@ class TestCmdDoctorPolyglotAndAccelerators:
 
         for env_key in ("JEV_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY"):
             monkeypatch.delenv(env_key, raising=False)
-        monkeypatch.setattr(fractalpus_cli.shutil, "which", lambda _name: None)
+        orig_which = fractalpus_cli.shutil.which
+        monkeypatch.setattr(
+            fractalpus_cli.shutil,
+            "which",
+            lambda _name: orig_which(_name) if _name == "git" else None,
+        )
         orig_load = fractalpus_cli._load_script_module
 
         def _fake_load(name: str, *args: Any, **kwargs: Any) -> Any:
@@ -466,10 +476,15 @@ class TestCmdDoctorPolyglotAndAccelerators:
 
         fake_secret = "jev-dummy-sentinel-value-987654"
         monkeypatch.setenv("JEV_API_KEY", fake_secret)
+        orig_which = fractalpus_cli.shutil.which
         monkeypatch.setattr(
             fractalpus_cli.shutil,
             "which",
-            lambda name: f"/fake/bin/{name}" if name in {"codex", "astra"} else None,
+            lambda name: (
+                orig_which(name)
+                if name == "git"
+                else (f"/fake/bin/{name}" if name in {"codex", "astra"} else None)
+            ),
         )
 
         rc, data, raw = self._run_doctor_json(repo, capsys)

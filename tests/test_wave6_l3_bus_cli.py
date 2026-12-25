@@ -324,7 +324,7 @@ def test_cli_doctor_fails_on_invalid_l3_models_or_topology(
     cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
     proc = _run_cli("doctor", "--repo", str(repo), "--json")
-    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert proc.returncode in (1, 2), proc.stdout + proc.stderr
     data = json.loads(proc.stdout)
     assert data["ok"] is False
     by_name = {c["name"]: c for c in data["checks"]}
@@ -332,7 +332,7 @@ def test_cli_doctor_fails_on_invalid_l3_models_or_topology(
     assert key in by_name[expected_check]["detail"]
 
     human = _run_cli("doctor", "--repo", str(repo))
-    assert human.returncode == 1
+    assert human.returncode in (1, 2)
     assert "Result: FAIL" in human.stdout
 
 

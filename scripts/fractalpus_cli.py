@@ -5510,10 +5510,10 @@ def _invoke_module_main_with_prog(
                 _prog: str = prog_label,
                 **b_kwargs: Any,
             ) -> Any:
-                parser = _orig(*b_args, **b_kwargs)
-                if hasattr(parser, "prog"):
-                    parser.prog = _prog
-                return parser
+                built_parser = _orig(*b_args, **b_kwargs)
+                if hasattr(built_parser, "prog"):
+                    built_parser.prog = _prog
+                return built_parser
 
             setattr(module_obj, attr_name, _wrapped_builder)
             patched.append((attr_name, orig_builder))

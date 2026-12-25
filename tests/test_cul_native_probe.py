@@ -114,7 +114,7 @@ class TestResolveCulCliBinary:
         monkeypatch.setenv("LOCALAPPDATA", str(local_root))
 
         with (
-            patch("fractalpus.cul.native_probe.os.name", "nt"),
+            patch("fractalpus.cul.native_probe._is_windows", return_value=True),
             patch(
                 "fractalpus.cul.native_probe.shutil.which",
                 side_effect=lambda name: str(which_bin) if name == "cul_cli" else None,
@@ -159,7 +159,7 @@ class TestResolveCulCliBinary:
             return str(which_exe) if name == "cul_cli.exe" else None
 
         with (
-            patch("fractalpus.cul.native_probe.os.name", "nt"),
+            patch("fractalpus.cul.native_probe._is_windows", return_value=True),
             patch("fractalpus.cul.native_probe.shutil.which", side_effect=fake_which_win),
         ):
             assert resolve_cul_cli_binary(repo_root=external_cwd) == which_exe

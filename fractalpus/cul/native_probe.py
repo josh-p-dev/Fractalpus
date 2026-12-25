@@ -175,6 +175,10 @@ def mint_and_verify_wave_tablets(
     }
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 def resolve_cul_cli_binary(
     cul_bin_path: str | Path | None = None,
     *,
@@ -202,7 +206,7 @@ def resolve_cul_cli_binary(
             if candidate.is_file():
                 return candidate
 
-    exe_names = ("cul_cli.exe", "cul_cli") if os.name == "nt" else ("cul_cli", "cul_cli.exe")
+    exe_names = ("cul_cli.exe", "cul_cli") if _is_windows() else ("cul_cli", "cul_cli.exe")
     if repo_root is not None:
         root: Path | None = Path(repo_root).expanduser()
     else:
@@ -224,7 +228,7 @@ def resolve_cul_cli_binary(
             if candidate.is_file():
                 return candidate
 
-    which_names = ("cul_cli", "cul_cli.exe") if os.name == "nt" else ("cul_cli",)
+    which_names = ("cul_cli", "cul_cli.exe") if _is_windows() else ("cul_cli",)
     for name in which_names:
         which_path = shutil.which(name)
         if which_path:

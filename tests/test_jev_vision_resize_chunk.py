@@ -23,7 +23,9 @@ from typing import Any
 from unittest import mock
 from urllib import error as urllib_error
 
-from PIL import Image
+import pytest
+
+Image = pytest.importorskip("PIL.Image")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "scripts"

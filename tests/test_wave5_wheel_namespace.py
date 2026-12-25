@@ -402,6 +402,9 @@ def test_upgrade_from_github_dry_run_no_mutations(
 ) -> None:
     repo_dir, plugins_dir = _seed_repo(tmp_path)
     capsys.readouterr()
+    init_lock = repo_dir / ".ops" / "fractalpus.lock.json"
+    if init_lock.exists():
+        init_lock.unlink()
     pip_calls: list[str] = []
 
     monkeypatch.setattr(
@@ -443,6 +446,9 @@ def test_upgrade_from_github_live_writes_lockfile_and_passes_doctor(
 ) -> None:
     repo_dir, plugins_dir = _seed_repo(tmp_path)
     capsys.readouterr()
+    init_lock = repo_dir / ".ops" / "fractalpus.lock.json"
+    if init_lock.exists():
+        init_lock.unlink()
     pip_calls: list[str] = []
 
     monkeypatch.setattr(

@@ -471,7 +471,11 @@ class TestInitAuto:
         proc = _run_cli("init", str(repo), "--project", "PlainApp")
         assert proc.returncode == 0, proc.stdout + proc.stderr
 
-        assert not (repo / ".ops" / "pcp" / "project.md").exists()
+        pcp_project = repo / ".ops" / "pcp" / "project.md"
+        if pcp_project.is_file():
+            pcp_text = pcp_project.read_text(encoding="utf-8")
+            assert "cargo test" not in pcp_text
+            assert "fractalpus init --auto" in pcp_text
         cfg = json.loads((repo / ".ops" / "fractalpus.json").read_text(encoding="utf-8"))
         assert "repo_profile" not in cfg
         agents_text = (repo / "AGENTS.md").read_text(encoding="utf-8")

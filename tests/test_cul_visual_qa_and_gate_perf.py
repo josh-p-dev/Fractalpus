@@ -36,6 +36,24 @@ from fractalpus.cul.visual_pr_gate import (
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
+
+def _detect_playwright_chromium() -> bool:
+    try:
+        from playwright.sync_api import sync_playwright  # type: ignore[import-not-found]
+
+        with sync_playwright() as p:
+            exe = p.chromium.executable_path
+            return bool(exe and Path(exe).is_file())
+    except Exception:
+        return False
+
+
+_HAS_PLAYWRIGHT = _detect_playwright_chromium()
+_SKIP_NO_PLAYWRIGHT = pytest.mark.skipif(
+    not _HAS_PLAYWRIGHT,
+    reason="Playwright Chromium is not installed in this environment",
+)
+
 _INLINE_SVG_DATA_URI = (
     "data:image/svg+xml,"
     "%3Csvg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='0 0 64 64'%3E"
@@ -312,6 +330,7 @@ def test_run_cli_visual_qa_blocks_external_and_disallowed_schemes(
         run_cli_visual_qa(target=blocked_target, vision_mode="dom-only")
 
 
+@_SKIP_NO_PLAYWRIGHT
 def test_run_cli_visual_qa_playwright_detects_seeded_defects(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -357,6 +376,7 @@ def test_run_cli_visual_qa_playwright_detects_seeded_defects(
     assert {"horizontal_overflow", "element_occlusion", "broken_image"}.issubset(defect_kinds)
 
 
+@_SKIP_NO_PLAYWRIGHT
 def test_run_cli_visual_qa_playwright_clean_page_passes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -385,6 +405,7 @@ def test_run_cli_visual_qa_playwright_clean_page_passes(
     assert res["vision_audit"]["skipped"] is True
 
 
+@_SKIP_NO_PLAYWRIGHT
 def test_run_cli_visual_qa_file_uri_succeeds(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -404,6 +425,7 @@ def test_run_cli_visual_qa_file_uri_succeeds(
     assert res["elements_indexed"] >= 1
 
 
+@_SKIP_NO_PLAYWRIGHT
 def test_run_cli_visual_qa_jev_pyramid_offline_degrades_gracefully(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -432,6 +454,7 @@ def test_run_cli_visual_qa_jev_pyramid_offline_degrades_gracefully(
     assert {"horizontal_overflow", "element_occlusion", "broken_image"}.issubset(defect_kinds)
 
 
+@_SKIP_NO_PLAYWRIGHT
 def test_run_cli_visual_qa_jev_pyramid_appends_vision_defects(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -483,6 +506,7 @@ def test_run_cli_visual_qa_jev_pyramid_appends_vision_defects(
     assert res["ok"] is False
 
 
+@_SKIP_NO_PLAYWRIGHT
 def test_run_cli_visual_qa_loopback_http_server(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -688,7 +712,8 @@ def test_visual_pr_gate_1280x720_one_tile_mutated_perf() -> None:
 
     assert receipt.verdict in ("FAIL", "WARN")
     assert len(receipt.mutated_tiles) >= 1
-    assert elapsed_ms < 500.0, f"1-tile mutated 1280x720 too slow: {elapsed_ms:.1f}ms"
+    if visual_pr_gate._np is not None or visual_pr_gate._PILImage is not None:
+        assert elapsed_ms < 500.0, f"1-tile mutated 1280x720 too slow: {elapsed_ms:.1f}ms"
 
 
 def test_visual_pr_gate_1280x720_six_tiles_mutated_perf() -> None:
@@ -708,12 +733,15 @@ def test_visual_pr_gate_1280x720_six_tiles_mutated_perf() -> None:
 
     assert receipt.verdict in ("FAIL", "WARN")
     assert len(receipt.mutated_tiles) >= 6
-    assert elapsed_ms < 500.0, f"6-tile mutated 1280x720 too slow: {elapsed_ms:.1f}ms"
+    if visual_pr_gate._np is not None or visual_pr_gate._PILImage is not None:
+        assert elapsed_ms < 500.0, f"6-tile mutated 1280x720 too slow: {elapsed_ms:.1f}ms"
 
 
 def test_visual_pr_gate_numpy_pillow_stdlib_parity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    pytest.importorskip("numpy")
+    pytest.importorskip("PIL")
     assert visual_pr_gate._np is not None, "Expected NumPy to be installed for parity check"
     assert visual_pr_gate._PILImage is not None, "Expected Pillow to be installed for parity check"
 
@@ -794,6 +822,7 @@ def test_visual_pr_gate_numpy_pillow_stdlib_parity(
 def test_visual_pr_gate_pillow_fallback_1280x720_speed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    pytest.importorskip("PIL")
     assert visual_pr_gate._PILImage is not None
     w, h = 1280, 720
     base = _make_rgb_canvas(w, h, (24, 30, 44))
@@ -816,6 +845,8 @@ def test_visual_pr_gate_pillow_fallback_1280x720_speed(
 
 
 def test_visual_pr_gate_thin_stroke_shift_no_aliasing() -> None:
+    pytest.importorskip("numpy")
+    pytest.importorskip("PIL")
     assert visual_pr_gate._np is not None, "Expected NumPy to be installed"
     assert visual_pr_gate._PILImage is not None, "Expected Pillow to be installed"
 

@@ -1,0 +1,738 @@
+"""Cellular domain-verb router for the unified ~15-verb living Fractalpus CLI.
+
+Consolidates ~85+ flat top-level commands behind 15 clean, grouped primary
+domain verbs while preserving 100% backward compatibility via hidden legacy
+aliases and dynamic command/cell discovery.
+
+Public Metadata API (consumed by ``scripts/sync_living_docs.py`` & tests):
+    - ``get_primary_cli_domains() -> list[dict[str, Any]]``
+    - ``get_all_cli_commands() -> list[dict[str, Any]]``
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import os
+import sys
+from typing import Any
+
+from fractalpus.commands import CommandSpec
+
+DEPRECATION_HINTS_ENV = "FRACTALPUS_CLI_DEPRECATION_HINTS"
+
+_GROUP_ORDER: tuple[str, ...] = (
+    "Core Workflow",
+    "Actuation, Memory & Autonomy",
+    "Configuration, Evaluation & Surgery",
+)
+
+# Native flags on ``autopilot merge-train`` that belong to MergeTrainDaemonV2
+# (``fractalpus/commands/autopilot_cmd.py``) rather than ``scripts/merge_train.py``.
+_AUTOPILOT_NATIVE_MERGE_TRAIN_FLAGS: frozenset[str] = frozenset(
+    {"--once", "--daemon", "--interval", "--max-cycles"}
+)
+
+
+@dataclass(frozen=True)
+class DomainSpec:
+    """Declarative specification for one primary top-level CLI domain verb."""
+
+    name: str
+    group: str
+    summary: str
+    # Canonical nested subcommand name -> target underlying command name
+    nested_routes: tuple[tuple[str, str], ...] = ()
+    # Additional legacy top-level aliases (if different from nested targets)
+    extra_legacy_aliases: tuple[str, ...] = ()
+    # Native subcommands owned directly by the primary verb's own parser
+    native_subcommands: tuple[str, ...] = ()
+
+
+PRIMARY_DOMAINS: tuple[DomainSpec, ...] = (
+    # --- Core Workflow ---
+    DomainSpec(
+        name="init",
+        group="Core Workflow",
+        summary="Stack-aware onboarding, install & fleet setup",
+        nested_routes=(
+            ("onboard", "onboard"),
+            ("stack-profile", "stack-profile"),
+            ("install", "install"),
+            ("fleet", "fleet"),
+            ("init-org", "init"),
+        ),
+        extra_legacy_aliases=("init-org",),
+    ),
+    DomainSpec(
+        name="status",
+        group="Core Workflow",
+        summary="Live organism status, agent tree, metrics & spend profile",
+        nested_routes=(
+            ("v3-status", "v3-status"),
+            ("top", "top"),
+            ("metrics", "metrics"),
+            ("profile", "profile"),
+        ),
+    ),
+    DomainSpec(
+        name="doctor",
+        group="Core Workflow",
+        summary="Health diagnostics, vitals, capabilities, live probes & security shield",
+        nested_routes=(
+            ("v3-doctor", "v3-doctor"),
+            ("vitals", "vitals"),
+            ("capabilities", "capabilities"),
+            ("live-probes", "live-probes"),
+            ("discover", "discover"),
+            ("oss-shield", "oss-shield"),
+            ("dogfood", "dogfood"),
+        ),
+    ),
+    DomainSpec(
+        name="bus",
+        group="Core Workflow",
+        summary="Multi-level conversation bus, auction scheduler & VoI scout planner",
+        nested_routes=(
+            ("auction", "auction"),
+            ("voi-plan", "voi-plan"),
+            ("race", "race"),
+            ("wire", "wire"),
+            ("quorum", "quorum"),
+        ),
+    ),
+    DomainSpec(
+        name="board",
+        group="Core Workflow",
+        summary="GitHub Epics/Sub-Issues & multi-human co-swarm",
+        nested_routes=(
+            ("team", "team"),
+            ("contribute", "contribute"),
+        ),
+    ),
+    DomainSpec(
+        name="ship",
+        group="Core Workflow",
+        summary="Ship PRs, merge train, local CI, triage, crosscheck, peer-review & worktrees",
+        nested_routes=(
+            ("train", "train"),
+            ("ci", "ci"),
+            ("ci-local", "ci-local"),
+            ("ci-triage", "ci-triage"),
+            ("crosscheck", "crosscheck"),
+            ("peer-review", "peer-review"),
+            ("worktree", "worktree"),
+            ("worktrees", "worktrees"),
+        ),
+    ),
+    # --- Actuation, Memory & Autonomy ---
+    DomainSpec(
+        name="hands",
+        group="Actuation, Memory & Autonomy",
+        summary="Universal Ghost Hands desktop + parallel browser actuation & visual grounding",
+        native_subcommands=(
+            "status",
+            "desktop",
+            "act",
+            "windows",
+            "capture",
+            "browse",
+            "attach",
+            "policy",
+        ),
+        nested_routes=(
+            ("cul", "cul"),
+            ("browser-farm", "gh-browser-farm"),
+            ("gh-browser-farm", "gh-browser-farm"),
+            ("cerebellum", "gh-cerebellum"),
+            ("gh-cerebellum", "gh-cerebellum"),
+            ("gauntlet", "gh-gauntlet"),
+            ("gh-gauntlet", "gh-gauntlet"),
+            ("screenspot", "gh-screenspot"),
+            ("gh-screenspot", "gh-screenspot"),
+            ("som-zoom", "gh-som-zoom"),
+            ("gh-som-zoom", "gh-som-zoom"),
+            ("research-swarm", "research-swarm"),
+        ),
+    ),
+    DomainSpec(
+        name="memory",
+        group="Actuation, Memory & Autonomy",
+        summary="Bi-temporal provenance memory, graveyard, scars, blackboard, stigmergy, tablets, capsules & Merkle ledger",
+        native_subcommands=("query",),
+        nested_routes=(
+            ("graveyard", "graveyard"),
+            ("scar", "scar"),
+            ("blackboard", "blackboard"),
+            ("pheromones", "pheromones"),
+            ("stigmergy", "stigmergy"),
+            ("stigmergic-board", "stigmergic-board"),
+            ("tablets", "tablets"),
+            ("capsule", "capsule"),
+            ("capsules", "capsules"),
+            ("merkle", "merkle"),
+            ("causal-replay", "causal-replay"),
+            ("proof-verify", "proof-verify"),
+        ),
+    ),
+    DomainSpec(
+        name="evolve",
+        group="Actuation, Memory & Autonomy",
+        summary="Governed self-evolution, RSI, autophagy, SmartScripts, cartridges, elegance & portals",
+        native_subcommands=("propose", "shadow-run", "prune", "status"),
+        nested_routes=(
+            ("rsi", "rsi"),
+            ("shadow-rsi", "shadow-rsi"),
+            ("evo-daemon", "evo-daemon"),
+            ("autophagy-bot", "autophagy-bot"),
+            ("smartscripts", "smartscripts"),
+            ("script", "script"),
+            ("jit", "jit"),
+            ("specialization", "specialization"),
+            ("cartridge", "cartridge"),
+            ("cartridges", "cartridges"),
+            ("neuro-pbt", "neuro-pbt"),
+            ("elegance", "elegance"),
+            ("portals", "portals"),
+        ),
+    ),
+    DomainSpec(
+        name="autopilot",
+        group="Actuation, Memory & Autonomy",
+        summary="Background merge-train, heartbeat supervisor, watch & MCP server",
+        native_subcommands=("release-cut",),
+        nested_routes=(
+            ("supervisor-daemon", "supervisor-daemon"),
+            ("merge-train", "train"),
+            ("watch", "watch"),
+            ("mcp", "mcp"),
+        ),
+    ),
+    # --- Configuration, Evaluation & Surgery ---
+    DomainSpec(
+        name="config",
+        group="Configuration, Evaluation & Surgery",
+        summary="Model tiers, transmission gears, presets, routing, topology & Jev calibration",
+        nested_routes=(
+            ("models", "models"),
+            ("gear", "gear"),
+            ("preset", "preset"),
+            ("route", "route"),
+            ("topology", "topology"),
+            ("jev", "jev"),
+        ),
+    ),
+    DomainSpec(
+        name="eval",
+        group="Configuration, Evaluation & Surgery",
+        summary="Frontier Arena, benchmarks, experiment scientist, leaderboard, BoN-MAV & autocurriculum",
+        nested_routes=(
+            ("benchmark", "benchmark"),
+            ("experiment-scientist", "experiment-scientist"),
+            ("leaderboard", "leaderboard"),
+            ("bon-mav", "bon-mav"),
+            ("autocurriculum", "autocurriculum"),
+        ),
+    ),
+    DomainSpec(
+        name="architect",
+        group="Configuration, Evaluation & Surgery",
+        summary="Polyglot contention radar, AST conflict cones & strangler refactoring",
+    ),
+    DomainSpec(
+        name="exorcise",
+        group="Configuration, Evaluation & Surgery",
+        summary="AI-native brownfield repo exorcism engine",
+    ),
+    DomainSpec(
+        name="upgrade",
+        group="Configuration, Evaluation & Surgery",
+        summary="Upgrade installed wheel/plugin & migrate .ops/ + AGENTS.md",
+    ),
+)
+
+PRIMARY_DOMAIN_MAP: dict[str, DomainSpec] = {d.name: d for d in PRIMARY_DOMAINS}
+PRIMARY_DOMAIN_NAMES: frozenset[str] = frozenset(PRIMARY_DOMAIN_MAP.keys())
+
+# Descriptions for ``fractalpus config`` subcommands (shown in ``config --help``)
+_CONFIG_SUBCOMMAND_HELP: dict[str, str] = {
+    "models": "Inspect or update configured model tiers and banned models.",
+    "gear": "Inspect or set automatic transmission gears (eco/cruise/high/overdrive).",
+    "preset": "List or apply built-in Fractalpus configuration presets.",
+    "route": "Adaptive routing economy, budget ledger, and feature extraction.",
+    "topology": "Inspect or route multi-level topology settings.",
+    "jev": "Jev calibration, probes, receipts, and conformal gate commands.",
+}
+
+
+def _build_lookup_tables() -> tuple[
+    dict[tuple[str, str], str],
+    dict[str, tuple[str, str]],
+]:
+    """Derive nested-route and legacy-to-canonical lookup tables dynamically."""
+    nested_map: dict[tuple[str, str], str] = {}
+    legacy_map: dict[str, tuple[str, str]] = {}
+
+    for domain in PRIMARY_DOMAINS:
+        for nested_name, target_cmd in domain.nested_routes:
+            nested_map[(domain.name, nested_name)] = target_cmd
+            if target_cmd not in PRIMARY_DOMAIN_NAMES and target_cmd not in legacy_map:
+                # Prefer the shortest/cleanest nested name (e.g. ``gauntlet`` over ``gh-gauntlet``)
+                legacy_map[target_cmd] = (domain.name, nested_name)
+        for extra in domain.extra_legacy_aliases:
+            if extra not in PRIMARY_DOMAIN_NAMES and extra not in legacy_map:
+                legacy_map[extra] = (domain.name, "")
+
+    return nested_map, legacy_map
+
+
+_NESTED_ROUTE_MAP, _LEGACY_TO_CANONICAL = _build_lookup_tables()
+
+
+def is_root_help_request(argv: list[str]) -> tuple[bool, bool]:
+    """Return ``(is_root_help, show_all)`` for top-level help invocations.
+
+    Recognizes ``-h`` / ``--help`` and ``--help --all`` / ``--all --help``
+    (and ``-h --all`` / ``--all -h``) at the root level only.
+    """
+    if not argv:
+        return (False, False)
+    tokens = set(argv)
+    if not tokens.issubset({"-h", "--help", "--all"}):
+        return (False, False)
+    if "-h" in tokens or "--help" in tokens:
+        return (True, "--all" in tokens)
+    return (False, False)
+
+
+def resolve_domain_argv(raw_argv: list[str]) -> tuple[list[str], str | None]:
+    """Resolve nested domain invocations and identify legacy top-level aliases.
+
+    Returns ``(resolved_argv, legacy_hint)`` where:
+    - ``resolved_argv`` is the argv to execute (rewritten when a nested domain
+      subcommand like ``fractalpus hands gauntlet ...`` was used).
+    - ``legacy_hint`` is a formatted deprecation hint string ONLY when a legacy
+      top-level alias was invoked directly (e.g. ``fractalpus v3-status``),
+      otherwise ``None``.
+    """
+    if not raw_argv:
+        return ([], None)
+
+    head = raw_argv[0]
+
+    # 1. Nested domain invocation: ``fractalpus <domain> <nested_subcmd> ...``
+    if head in PRIMARY_DOMAIN_NAMES and len(raw_argv) >= 2:
+        subcmd = raw_argv[1]
+        if not subcmd.startswith("-"):
+            # Special preservation for native ``autopilot merge-train`` flags
+            if head == "autopilot" and subcmd == "merge-train":
+                rest_flags = {tok.split("=", 1)[0] for tok in raw_argv[2:]}
+                if rest_flags & _AUTOPILOT_NATIVE_MERGE_TRAIN_FLAGS:
+                    return (list(raw_argv), None)
+
+            target = _NESTED_ROUTE_MAP.get((head, subcmd))
+            if target is not None:
+                return ([target, *raw_argv[2:]], None)
+
+    # 2. Legacy top-level alias invocation: ``fractalpus <legacy_cmd> ...``
+    if head in _LEGACY_TO_CANONICAL:
+        domain_name, nested_name = _LEGACY_TO_CANONICAL[head]
+        preferred = f"fractalpus {domain_name} {nested_name}".strip() if nested_name else f"fractalpus {domain_name}"
+        hint = f"[fractalpus] deprecated alias: 'fractalpus {head}' -> use '{preferred}'"
+        return (list(raw_argv), hint)
+
+    return (list(raw_argv), None)
+
+
+def maybe_emit_deprecation_hint(hint: str | None) -> None:
+    """Emit a single stderr-only deprecation hint when explicitly opted in."""
+    if not hint:
+        return
+    if os.environ.get(DEPRECATION_HINTS_ENV, "").strip() == "1":
+        print(hint, file=sys.stderr)
+
+
+def dispatch_stack_profile(forwarded: list[str]) -> int:
+    """Dispatch ``fractalpus init stack-profile`` / ``stack-profile`` to ``scripts/repo_profiler.py``."""
+    from fractalpus.commands.cli_cells._shared import _load_script_module, _normalize_exit_code
+
+    mod = _load_script_module("repo_profiler")
+    main_fn = getattr(mod, "main", None) if mod is not None else None
+    if not callable(main_fn):
+        print("error: scripts/repo_profiler.py is unavailable", file=sys.stderr)
+        return 1
+    prev_argv = sys.argv
+    sys.argv = ["fractalpus init stack-profile", *forwarded]
+    try:
+        return _normalize_exit_code(main_fn(forwarded))
+    except SystemExit as exc:
+        return _normalize_exit_code(exc.code)
+    finally:
+        sys.argv = prev_argv
+
+
+def format_config_help() -> str:
+    """Render clean help output for ``fractalpus config``."""
+    lines = [
+        "usage: fractalpus config <subcommand> [options]",
+        "",
+        "Model tiers, transmission gears, presets, routing, topology & Jev calibration.",
+        "",
+        "subcommands:",
+    ]
+    for sub_name, desc in _CONFIG_SUBCOMMAND_HELP.items():
+        lines.append(f"  {sub_name:14s}{desc}")
+    lines.append("")
+    lines.append("Run 'fractalpus config <subcommand> --help' for subcommand options.")
+    return "\n".join(lines)
+
+
+def cmd_config(args: argparse.Namespace) -> int:
+    """Handler for ``fractalpus config`` when invoked without a subcommand."""
+    print(format_config_help())
+    return 0
+
+
+def register_config_parser(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> argparse.ArgumentParser:
+    """Register the primary ``config`` domain verb."""
+    p_cfg = subparsers.add_parser(
+        "config",
+        help="Model tiers, transmission gears, presets, routing, topology & Jev calibration.",
+        description="Model tiers, transmission gears, presets, routing, topology & Jev calibration.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="\n".join(
+            [
+                "subcommands:",
+                *(f"  {name:14s}{desc}" for name, desc in _CONFIG_SUBCOMMAND_HELP.items()),
+                "",
+                "Run 'fractalpus config <subcommand> --help' for subcommand options.",
+            ]
+        ),
+    )
+    p_cfg.set_defaults(func=cmd_config)
+    return p_cfg
+
+
+COMMAND_SPEC = CommandSpec(
+    name="config",
+    help="Model tiers, transmission gears, presets, routing, topology & Jev calibration.",
+    register_parser=register_config_parser,
+    handler=cmd_config,
+    group="config",
+    priority=15,
+)
+
+
+def _discover_live_parser_help() -> dict[str, str]:
+    """Dynamically collect command help strings from live discovered commands & cells."""
+    help_by_cmd: dict[str, str] = {}
+
+    # 1. CommandSpec registry (fractalpus/commands/*.py)
+    try:
+        from fractalpus.commands import get_command_registry
+
+        for name, spec in get_command_registry().items():
+            if spec.help:
+                help_by_cmd[name] = spec.help
+            for alias in spec.aliases:
+                help_by_cmd.setdefault(alias, spec.help)
+    except Exception:
+        pass
+
+    # 2. Live parser actions from scripts/fractalpus_cli.py + fractalpus/cli.py
+    try:
+        import fractalpus.cli as fcli
+
+        parser = fcli.build_parser()
+        for action in parser._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                for choice_action in getattr(action, "_choices_actions", []):
+                    dest = getattr(choice_action, "dest", "")
+                    h = getattr(choice_action, "help", "")
+                    if dest and isinstance(h, str) and h and h != argparse.SUPPRESS:
+                        help_by_cmd.setdefault(dest, h)
+                for choice_name, sub_p in (action.choices or {}).items():
+                    if choice_name not in help_by_cmd:
+                        desc = getattr(sub_p, "description", "") or ""
+                        help_by_cmd[choice_name] = desc.strip().splitlines()[0] if desc.strip() else ""
+    except Exception:
+        pass
+
+    # 3. Built-in fast-path verbs in fractalpus/cli.py
+    help_by_cmd.setdefault("evolve", PRIMARY_DOMAIN_MAP["evolve"].summary)
+    help_by_cmd.setdefault("hands", PRIMARY_DOMAIN_MAP["hands"].summary)
+    help_by_cmd.setdefault("portals", "Think With Portals: live organ graph, dormancy detector & combo synthesizer.")
+    help_by_cmd.setdefault("research-swarm", "Run a parallel Ghost Hands browser research swarm.")
+    help_by_cmd.setdefault("elegance", "Run AST elegance gate checks.")
+    help_by_cmd.setdefault("capsules", "List shift capsules in the local capsule archive.")
+    help_by_cmd.setdefault("stack-profile", "Profile repository languages, frameworks, and test/build commands.")
+    help_by_cmd.setdefault("init-org", "Legacy alias for 'fractalpus init'.")
+
+    return help_by_cmd
+
+
+def get_primary_cli_domains() -> list[dict[str, Any]]:
+    """Return structured metadata for the primary top-level CLI domain verbs."""
+    result: list[dict[str, Any]] = []
+    for domain in PRIMARY_DOMAINS:
+        canonical_subs: list[str] = []
+        seen_subs: set[str] = set()
+        for native in domain.native_subcommands:
+            if native not in seen_subs:
+                canonical_subs.append(native)
+                seen_subs.add(native)
+        for nested_name, _target in domain.nested_routes:
+            if nested_name not in seen_subs:
+                canonical_subs.append(nested_name)
+                seen_subs.add(nested_name)
+
+        legacy_aliases: list[str] = []
+        seen_legacy: set[str] = set()
+        for _nested_name, target_cmd in domain.nested_routes:
+            if target_cmd not in PRIMARY_DOMAIN_NAMES and target_cmd not in seen_legacy:
+                legacy_aliases.append(target_cmd)
+                seen_legacy.add(target_cmd)
+        for extra in domain.extra_legacy_aliases:
+            if extra not in PRIMARY_DOMAIN_NAMES and extra not in seen_legacy:
+                legacy_aliases.append(extra)
+                seen_legacy.add(extra)
+
+        result.append(
+            {
+                "name": domain.name,
+                "group": domain.group,
+                "summary": domain.summary,
+                "subcommands": canonical_subs,
+                "legacy_aliases": legacy_aliases,
+            }
+        )
+    return result
+
+
+def get_all_cli_commands() -> list[dict[str, Any]]:
+    """Return full CLI command catalog, dynamically merged with live discovered cells."""
+    live_help = _discover_live_parser_help()
+    entries: dict[str, dict[str, Any]] = {}
+
+    # 1. Primary domains
+    for domain in PRIMARY_DOMAINS:
+        entries[domain.name] = {
+            "name": domain.name,
+            "domain": domain.name,
+            "primary": True,
+            "hidden": False,
+            "help": domain.summary,
+            "preferred": f"fractalpus {domain.name}",
+            "aliases": [],
+        }
+
+    # 2. Mapped legacy/nested commands
+    for domain in PRIMARY_DOMAINS:
+        target_to_nested: dict[str, list[str]] = {}
+        for nested_name, target_cmd in domain.nested_routes:
+            if target_cmd in PRIMARY_DOMAIN_NAMES:
+                continue
+            target_to_nested.setdefault(target_cmd, []).append(nested_name)
+
+        for target_cmd, nested_names in target_to_nested.items():
+            if target_cmd in entries:
+                continue
+            primary_nested = nested_names[0]
+            extra_aliases = [n for n in nested_names[1:] if n != target_cmd]
+            entries[target_cmd] = {
+                "name": target_cmd,
+                "domain": domain.name,
+                "primary": False,
+                "hidden": True,
+                "help": live_help.get(target_cmd, f"Nested under 'fractalpus {domain.name}'."),
+                "preferred": f"fractalpus {domain.name} {primary_nested}",
+                "aliases": extra_aliases,
+            }
+
+        for extra in domain.extra_legacy_aliases:
+            if extra in entries:
+                continue
+            entries[extra] = {
+                "name": extra,
+                "domain": domain.name,
+                "primary": False,
+                "hidden": True,
+                "help": live_help.get(extra, f"Legacy alias for 'fractalpus {domain.name}'."),
+                "preferred": f"fractalpus {domain.name}",
+                "aliases": [],
+            }
+
+    # 3. Dynamically discovered future drop-in commands/cells (never orphaned!)
+    for cmd_name, help_text in sorted(live_help.items()):
+        if cmd_name in entries:
+            continue
+        entries[cmd_name] = {
+            "name": cmd_name,
+            "domain": "extensions",
+            "primary": False,
+            "hidden": True,
+            "help": help_text or "Dynamically discovered CLI command cell.",
+            "preferred": f"fractalpus {cmd_name}",
+            "aliases": [],
+        }
+
+    # Stable ordering: primary domains in canonical order first, then hidden sorted by (domain, name)
+    ordered: list[dict[str, Any]] = []
+    for domain in PRIMARY_DOMAINS:
+        ordered.append(entries[domain.name])
+    hidden_entries = [e for e in entries.values() if not e["primary"]]
+    hidden_entries.sort(key=lambda e: (e["domain"], e["name"]))
+    ordered.extend(hidden_entries)
+    return ordered
+
+
+def format_root_help(*, show_all: bool = False) -> str:
+    """Render the unified living CLI root help (default <=15 verbs, or full catalog with ``--all``)."""
+    lines: list[str] = [
+        "usage: fractalpus [-h] [-V] <command> ...",
+        "",
+        "Fractalpus — Universal multi-level agent org OS & living CLI.",
+        "",
+    ]
+
+    for group_name in _GROUP_ORDER:
+        group_domains = [d for d in PRIMARY_DOMAINS if d.group == group_name]
+        if not group_domains:
+            continue
+        lines.append(f"{group_name}:")
+        for domain in group_domains:
+            lines.append(f"  {domain.name:14s}{domain.summary}")
+        lines.append("")
+
+    lines.extend(
+        [
+            "options:",
+            "  -h, --help    show this help message and exit",
+            "  -V, --version show program's version number and exit",
+            "  --all         with --help, list all nested and backward-compatible legacy commands",
+            "",
+        ]
+    )
+
+    if not show_all:
+        lines.append("Run 'fractalpus --help --all' to inspect all legacy and nested commands.")
+        return "\n".join(lines) + "\n"
+
+    all_cmds = get_all_cli_commands()
+    hidden = [c for c in all_cmds if c["hidden"]]
+    lines.append("All Nested & Backward-Compatible Legacy Commands:")
+    for item in hidden:
+        lines.append(f"  {item['name']:24s}-> {item['preferred']}")
+    lines.append("")
+    lines.append(
+        "Tip: Set FRACTALPUS_CLI_DEPRECATION_HINTS=1 to print stderr migration hints when invoking legacy aliases."
+    )
+    return "\n".join(lines) + "\n"
+
+
+def _build_domain_epilog(domain: DomainSpec) -> str:
+    """Build a concise epilog listing nested subcommands for ``fractalpus <domain> --help``."""
+    if not domain.nested_routes:
+        return ""
+    seen: set[str] = set()
+    items: list[str] = []
+    for nested_name, target_cmd in domain.nested_routes:
+        if target_cmd in seen:
+            continue
+        seen.add(target_cmd)
+        if nested_name == target_cmd:
+            items.append(nested_name)
+        else:
+            items.append(f"{nested_name} ({target_cmd})")
+    if not items:
+        return ""
+    return (
+        f"nested '{domain.name}' subcommands:\n"
+        f"  {', '.join(items)}\n"
+        f"Run 'fractalpus {domain.name} <subcommand> --help' for details."
+    )
+
+
+def enrich_domain_subparsers(parser: argparse.ArgumentParser) -> None:
+    """Attach domain epilogs and ``doctor --all`` flag without breaking existing parsers."""
+    subparsers_action: argparse._SubParsersAction[Any] | None = None
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            subparsers_action = action
+            break
+    if subparsers_action is None:
+        return
+
+    choices = subparsers_action.choices or {}
+
+    # Ensure ``fractalpus doctor --all`` is accepted gracefully
+    doctor_parser = choices.get("doctor")
+    if isinstance(doctor_parser, argparse.ArgumentParser):
+        existing_opts = {
+            opt
+            for act in doctor_parser._actions
+            for opt in getattr(act, "option_strings", ())
+        }
+        if "--all" not in existing_opts:
+            doctor_parser.add_argument(
+                "--all",
+                action="store_true",
+                help="Run all diagnostic checks including extended health probes.",
+            )
+
+    # Add discoverable nested-subcommand epilogs to primary domain parsers
+    for domain in PRIMARY_DOMAINS:
+        if domain.name == "config":
+            continue
+        sub_p = choices.get(domain.name)
+        if not isinstance(sub_p, argparse.ArgumentParser):
+            continue
+        epilog = _build_domain_epilog(domain)
+        if not epilog:
+            continue
+        if not sub_p.epilog:
+            sub_p.epilog = epilog
+            sub_p.formatter_class = argparse.RawDescriptionHelpFormatter
+        elif f"nested '{domain.name}' subcommands:" not in sub_p.epilog:
+            sub_p.epilog = f"{sub_p.epilog}\n\n{epilog}"
+            sub_p.formatter_class = argparse.RawDescriptionHelpFormatter
+
+
+class UnifiedHelpArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser subclass whose root ``format_help()`` renders the unified ~15-verb CLI.
+
+    Subparsers created via ``add_subparsers()`` inherit this class by default,
+    so only the root parser instance (marked with ``_is_root_parser = True``)
+    renders the unified root help; subparsers delegate to ``super().format_help()``.
+    """
+
+    _is_root_parser: bool = False
+
+    def format_help(self) -> str:
+        if self._is_root_parser:
+            return format_root_help(show_all=False)
+        return super().format_help()
+
+
+__all__ = [
+    "COMMAND_SPEC",
+    "DEPRECATION_HINTS_ENV",
+    "DomainSpec",
+    "PRIMARY_DOMAINS",
+    "PRIMARY_DOMAIN_MAP",
+    "PRIMARY_DOMAIN_NAMES",
+    "UnifiedHelpArgumentParser",
+    "cmd_config",
+    "dispatch_stack_profile",
+    "enrich_domain_subparsers",
+    "format_config_help",
+    "format_root_help",
+    "get_all_cli_commands",
+    "get_primary_cli_domains",
+    "is_root_help_request",
+    "maybe_emit_deprecation_hint",
+    "register_config_parser",
+    "resolve_domain_argv",
+]

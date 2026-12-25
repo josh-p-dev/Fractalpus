@@ -33,7 +33,11 @@ from fractalpus.rsi.immutable_rails import (
     check_diff_immutable,
     check_path_immutable,
 )
-from fractalpus.smartscripts.jev_s1_adapter import ask_s1_pack
+from fractalpus.smartscripts.jev_s1_adapter import (
+    HOSTED_JEV_PRICING_BASIS,
+    JevS1Decision,
+    ask_s1_pack,
+)
 
 __all__ = [
     "OPS_SMARTSCRIPT_IDS",
@@ -410,18 +414,16 @@ def run_merge_train_autopilot(
             )
             continue
 
-        merge_argv = _with_repo_flag(
-            [
-                "gh",
-                "pr",
-                "merge",
-                str(pr_num),
-                "--squash",
-                "--match-head-commit",
-                head_sha,
-            ],
-            repo_slug,
-        )
+        merge_cmd = [
+            "gh",
+            "pr",
+            "merge",
+            str(pr_num),
+            "--squash",
+        ]
+        if head_sha:
+            merge_cmd.extend(["--match-head-commit", head_sha])
+        merge_argv = _with_repo_flag(merge_cmd, repo_slug)
         _assert_no_delete_branch(merge_argv)
 
         linked_issues = _extract_linked_issues(pr)
@@ -561,29 +563,105 @@ def _deterministic_classify(snippet: str, files: Sequence[str]) -> str:
     return "needs_owner_review"
 
 
+def _make_jev_receipt(
+    *,
+    call_id: str | None = None,
+    answered_model: str | None = None,
+    latency_ms: float | None = None,
+    input_tokens: int | None = None,
+    output_tokens: int | None = None,
+    estimated_cost_usd: float | None = None,
+    status: str = "error",
+    error_reason: str | None = None,
+) -> dict[str, Any]:
+    """Build a structured receipt for hosted ``jev-1.16.0`` invocations."""
+    return {
+        "call_id": str(call_id) if call_id is not None else None,
+        "answered_model": str(answered_model) if answered_model is not None else None,
+        "latency_ms": (
+            float(latency_ms)
+            if isinstance(latency_ms, (int, float)) and not isinstance(latency_ms, bool)
+            else None
+        ),
+        "input_tokens": (
+            int(input_tokens)
+            if isinstance(input_tokens, int) and not isinstance(input_tokens, bool)
+            else None
+        ),
+        "output_tokens": (
+            int(output_tokens)
+            if isinstance(output_tokens, int) and not isinstance(output_tokens, bool)
+            else None
+        ),
+        "estimated_cost_usd": (
+            float(estimated_cost_usd)
+            if isinstance(estimated_cost_usd, (int, float))
+            and not isinstance(estimated_cost_usd, bool)
+            else None
+        ),
+        "pricing_basis": HOSTED_JEV_PRICING_BASIS,
+        "status": status,
+        "error_reason": error_reason,
+    }
+
+
+def _extract_triage_choice(payload: Any) -> str | None:
+    """Extract a valid triage class string from a Jev answer payload."""
+    if isinstance(payload, str) and payload in _TRIAGE_CLASSES:
+        return payload
+    if isinstance(payload, Mapping):
+        answers = payload.get("answers") or payload.get("results") or payload
+        if isinstance(answers, Mapping):
+            raw = answers.get("ci_triage_class")
+            if isinstance(raw, Mapping):
+                raw = raw.get("choice") or raw.get("value") or raw.get("answer")
+            if isinstance(raw, str) and raw in _TRIAGE_CLASSES:
+                return raw
+    return None
+
+
 def _classify_with_jev(
     snippet: str,
     files: Sequence[str],
     *,
     use_jev: bool,
     jev_fn: Callable[..., Any] | None,
-) -> tuple[str, bool, bool]:
+) -> tuple[str, bool, bool, dict[str, Any]]:
     """Classify failing CI snippet via hosted ``jev-1.16.0`` or deterministic fallback.
 
-    Returns ``(classification, jev_used, jev_fallback_used)``.
+    Returns ``(classification, jev_used, jev_fallback_used, jev_receipt)``.
     """
     if not use_jev:
-        return _deterministic_classify(snippet, files), False, True
+        return (
+            _deterministic_classify(snippet, files),
+            False,
+            True,
+            _make_jev_receipt(status="disabled", error_reason="jev_disabled"),
+        )
 
     fn = jev_fn or ask_s1_pack
     questions = [
         {
             "id": "ci_triage_class",
             "type": "choice",
-            "question": (
-                "Classify this CI failure snippet for automated triage."
-            ),
-            "choices": list(_TRIAGE_CLASSES),
+            "instructions": "Classify this CI failure snippet for automated triage.",
+            "criteria": {
+                "trivial_single_file_fix": (
+                    "A localized syntax, import, typo, or single-file assertion failure "
+                    "fixable with a small targeted patch."
+                ),
+                "real_code_bug": (
+                    "A genuine logic, contract, or multi-file runtime bug requiring deeper debugging."
+                ),
+                "flake_infra": (
+                    "A transient timeout, network reset, rate limit, HTTP 502/503, "
+                    "or CI runner infrastructure flake."
+                ),
+                "needs_owner_review": (
+                    "A security, secret, immutable-rail, permission, architectural, "
+                    "or ambiguous failure requiring human/owner review."
+                ),
+            },
         }
     ]
     context = {
@@ -591,23 +669,84 @@ def _classify_with_jev(
         "files": list(files),
     }
     try:
-        resp = fn(questions=questions, context=context)
-        choice: str | None = None
+        try:
+            resp = fn(
+                state=context,
+                questions=questions,
+                caller_scope="fractalpus.smartscripts.ci_triage",
+            )
+        except TypeError:
+            if jev_fn is None:
+                raise
+            resp = fn(questions=questions, context=context)
+
+        if isinstance(resp, JevS1Decision):
+            status = str(resp.status or "unknown")
+            choice = (
+                _extract_triage_choice(resp.answer)
+                if status == "ok"
+                else None
+            )
+            error_reason: str | None = None
+            if choice is None:
+                error_reason = (
+                    resp.skipped_reason
+                    or f"unparseable_jev_status:{status}"
+                )
+            receipt = _make_jev_receipt(
+                call_id=resp.call_id,
+                answered_model=resp.answered_model,
+                latency_ms=resp.latency_ms,
+                input_tokens=resp.input_tokens,
+                output_tokens=resp.output_tokens,
+                estimated_cost_usd=resp.estimated_cost_usd,
+                status=status,
+                error_reason=error_reason,
+            )
+            if choice is not None:
+                return choice, True, False, receipt
+            return _deterministic_classify(snippet, files), False, True, receipt
+
         if isinstance(resp, str) and resp in _TRIAGE_CLASSES:
-            choice = resp
-        elif isinstance(resp, Mapping):
-            answers = resp.get("answers") or resp.get("results") or resp
-            if isinstance(answers, Mapping):
-                raw = answers.get("ci_triage_class")
-                if isinstance(raw, Mapping):
-                    raw = raw.get("value") or raw.get("choice") or raw.get("answer")
-                if isinstance(raw, str) and raw in _TRIAGE_CLASSES:
-                    choice = raw
-        if choice is not None:
-            return choice, True, False
-    except Exception:
-        pass
-    return _deterministic_classify(snippet, files), False, True
+            receipt = _make_jev_receipt(status="ok", error_reason=None)
+            return resp, True, False, receipt
+
+        if isinstance(resp, Mapping):
+            status = str(resp.get("status", "ok"))
+            choice = _extract_triage_choice(resp) if status == "ok" else None
+            error_reason = None
+            if choice is None:
+                raw_err = resp.get("skipped_reason") or resp.get("error")
+                error_reason = (
+                    str(raw_err)
+                    if raw_err is not None
+                    else f"unparseable_jev_status:{status}"
+                )
+            receipt = _make_jev_receipt(
+                call_id=resp.get("call_id"),
+                answered_model=resp.get("answered_model") or resp.get("model"),
+                latency_ms=resp.get("latency_ms"),
+                input_tokens=resp.get("input_tokens"),
+                output_tokens=resp.get("output_tokens"),
+                estimated_cost_usd=resp.get("estimated_cost_usd"),
+                status=status,
+                error_reason=error_reason,
+            )
+            if choice is not None:
+                return choice, True, False, receipt
+            return _deterministic_classify(snippet, files), False, True, receipt
+
+        receipt = _make_jev_receipt(
+            status="error",
+            error_reason=f"unparseable_jev_response:{type(resp).__name__}",
+        )
+        return _deterministic_classify(snippet, files), False, True, receipt
+    except Exception as exc:
+        receipt = _make_jev_receipt(
+            status="error",
+            error_reason=f"{type(exc).__name__}: {exc}",
+        )
+        return _deterministic_classify(snippet, files), False, True, receipt
 
 
 def run_ci_triage_sniper(
@@ -631,6 +770,8 @@ def run_ci_triage_sniper(
         "triaged": [],
         "jev_used": False,
         "jev_fallback_used": False,
+        "jev_receipts": [],
+        "total_jev_cost_usd": 0.0,
         "errors": [],
     }
 
@@ -719,7 +860,7 @@ def run_ci_triage_sniper(
             + ", ".join(str(c.get("name") or "check") for c in failing_checks)
         )
 
-        classification, used_jev, used_fallback = _classify_with_jev(
+        classification, used_jev, used_fallback, jev_receipt = _classify_with_jev(
             combined_snippet,
             files,
             use_jev=use_jev,
@@ -738,6 +879,7 @@ def run_ci_triage_sniper(
             "classification": classification,
             "jev_used": used_jev,
             "jev_fallback_used": used_fallback,
+            "jev_receipt": jev_receipt,
         }
 
         if classification == "trivial_single_file_fix":
@@ -772,21 +914,30 @@ def run_ci_triage_sniper(
         return entry, used_jev, used_fallback, pr_errors, pr_in_progress
 
     if len(failing_prs) > 1:
-        max_workers = min(len(failing_prs), 8)
+        max_workers = len(failing_prs)
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             triage_outcomes = list(executor.map(_triage_one_pr, failing_prs))
     else:
         triage_outcomes = [_triage_one_pr(item) for item in failing_prs]
 
     in_progress_notes: list[str] = []
+    total_jev_cost = 0.0
     for entry, used_jev, used_fallback, pr_errors, pr_in_progress in triage_outcomes:
         if used_jev:
             result["jev_used"] = True
         if used_fallback:
             result["jev_fallback_used"] = True
+        receipt = entry.get("jev_receipt")
+        if isinstance(receipt, Mapping):
+            result["jev_receipts"].append(receipt)
+            cost = receipt.get("estimated_cost_usd")
+            if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+                total_jev_cost += float(cost)
         result["errors"].extend(pr_errors)
         in_progress_notes.extend(pr_in_progress)
         result["triaged"].append(entry)
+
+    result["total_jev_cost_usd"] = round(total_jev_cost, 8) if total_jev_cost else 0.0
 
     if in_progress_notes:
         result["in_progress_skipped"] = in_progress_notes
@@ -821,6 +972,38 @@ def _parse_worktree_porcelain(text: str) -> list[dict[str, str]]:
     return worktrees
 
 
+def _resolve_shifts_dir(repo_root: Path, shifts_dir: Path | str | None) -> Path:
+    """Resolve the shifts directory from explicit arg, config, or default."""
+    if shifts_dir is not None:
+        return Path(shifts_dir)
+    config_path = repo_root / ".ops" / "fractalpus.json"
+    if config_path.is_file():
+        try:
+            data = json.loads(config_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            data = {}
+        if isinstance(data, Mapping):
+            paths_cfg = data.get("paths")
+            if isinstance(paths_cfg, Mapping):
+                raw_dir = paths_cfg.get("shifts_dir")
+                if isinstance(raw_dir, str) and raw_dir.strip():
+                    candidate = Path(raw_dir.strip())
+                    if candidate.is_absolute():
+                        return candidate
+                    return repo_root / candidate
+    return repo_root / ".ops" / "shifts"
+
+
+def _has_epic_label(issue: Mapping[str, Any]) -> bool:
+    """Return True if an issue carries the ``type:epic`` label."""
+    labels = issue.get("labels") or []
+    for label in labels:
+        name = label.get("name") if isinstance(label, Mapping) else label
+        if isinstance(name, str) and name.strip().lower() == "type:epic":
+            return True
+    return False
+
+
 def run_shift_hygiene_reaper(
     *,
     repo_root: Path | str,
@@ -832,7 +1015,7 @@ def run_shift_hygiene_reaper(
     t0 = time.monotonic()
     root = Path(repo_root)
     repo_slug = resolve_repo_slug(root)
-    shifts_path = Path(shifts_dir) if shifts_dir is not None else root / ".ops" / "shifts"
+    shifts_path = _resolve_shifts_dir(root, shifts_dir)
 
     result: dict[str, Any] = {
         "mode": "apply" if apply else "dry_run",
@@ -849,15 +1032,47 @@ def run_shift_hygiene_reaper(
         "errors": [],
     }
 
-    # 1. Worktree hygiene
-    wt_rc, wt_out, wt_err = _call_runner(
-        runner, ["git", "-C", str(root), "worktree", "list", "--porcelain"], cwd=root
+    closed_epics_argv = _with_repo_flag(
+        [
+            "gh",
+            "issue",
+            "list",
+            "--state",
+            "closed",
+            "--label",
+            "type:epic",
+            "--json",
+            "number,title",
+        ],
+        repo_slug,
     )
-    if wt_rc != 0:
-        result["errors"].append(
-            f"git worktree list failed (rc={wt_rc}): {wt_err.strip()}"
+    open_issues_argv = _with_repo_flag(
+        [
+            "gh",
+            "issue",
+            "list",
+            "--state",
+            "open",
+            "--json",
+            "number,title,labels,body",
+        ],
+        repo_slug,
+    )
+
+    def _fetch_worktree_plan() -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+        skipped: list[dict[str, Any]] = []
+        to_reap: list[dict[str, Any]] = []
+        wt_errors: list[str] = []
+
+        wt_rc, wt_out, wt_err = _call_runner(
+            runner, ["git", "-C", str(root), "worktree", "list", "--porcelain"], cwd=root
         )
-    else:
+        if wt_rc != 0:
+            wt_errors.append(
+                f"git worktree list failed (rc={wt_rc}): {wt_err.strip()}"
+            )
+            return skipped, to_reap, wt_errors
+
         worktrees = _parse_worktree_porcelain(wt_out)
         root_resolved = root.resolve()
         candidates: list[tuple[str, str]] = []
@@ -873,13 +1088,13 @@ def run_shift_hygiene_reaper(
                 is_root = wt_path == root
 
             if idx == 0 or is_root:
-                result["skipped_worktrees"].append(
+                skipped.append(
                     {"path": wt_path_str, "branch": branch, "reason": "primary_worktree"}
                 )
                 continue
 
             if not branch:
-                result["skipped_worktrees"].append(
+                skipped.append(
                     {"path": wt_path_str, "branch": "", "reason": "detached_head"}
                 )
                 continue
@@ -944,7 +1159,7 @@ def run_shift_hygiene_reaper(
             return {"action": "reap", "path": wt_path_str, "branch": branch}
 
         if len(candidates) > 1:
-            max_workers = min(len(candidates), 12)
+            max_workers = len(candidates)
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
                 wt_outcomes = list(executor.map(_inspect_worktree, candidates))
         else:
@@ -952,29 +1167,48 @@ def run_shift_hygiene_reaper(
 
         for outcome in wt_outcomes:
             if outcome["action"] == "skip":
-                result["skipped_worktrees"].append(outcome["entry"])
-                continue
-            wt_path_str = outcome["path"]
-            branch = outcome["branch"]
-            if not apply:
-                result["would_remove_worktrees"].append(
-                    {"path": wt_path_str, "branch": branch}
-                )
-                continue
-
-            rm_rc, _, rm_err = _call_runner(
-                runner,
-                ["git", "-C", str(root), "worktree", "remove", wt_path_str],
-                cwd=root,
-            )
-            if rm_rc == 0:
-                result["removed_worktrees"].append(
-                    {"path": wt_path_str, "branch": branch}
-                )
+                skipped.append(outcome["entry"])
             else:
-                result["errors"].append(
-                    f"git worktree remove {wt_path_str} failed (rc={rm_rc}): {rm_err.strip()}"
+                to_reap.append(
+                    {"path": outcome["path"], "branch": outcome["branch"]}
                 )
+
+        return skipped, to_reap, wt_errors
+
+    # Parallelize independent read-only fetches (worktree inspection, closed epics, open issues).
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        wt_future = executor.submit(_fetch_worktree_plan)
+        ep_future = executor.submit(_call_runner, runner, closed_epics_argv, cwd=root)
+        op_future = executor.submit(_call_runner, runner, open_issues_argv, cwd=root)
+        skipped_wt, reap_wt, wt_errors = wt_future.result()
+        ep_rc, ep_out, _ = ep_future.result()
+        op_rc, op_out, _ = op_future.result()
+
+    # 1. Worktree hygiene (apply deterministically on main thread)
+    result["skipped_worktrees"].extend(skipped_wt)
+    result["errors"].extend(wt_errors)
+    for target in reap_wt:
+        wt_path_str = target["path"]
+        branch = target["branch"]
+        if not apply:
+            result["would_remove_worktrees"].append(
+                {"path": wt_path_str, "branch": branch}
+            )
+            continue
+
+        rm_rc, _, rm_err = _call_runner(
+            runner,
+            ["git", "-C", str(root), "worktree", "remove", wt_path_str],
+            cwd=root,
+        )
+        if rm_rc == 0:
+            result["removed_worktrees"].append(
+                {"path": wt_path_str, "branch": branch}
+            )
+        else:
+            result["errors"].append(
+                f"git worktree remove {wt_path_str} failed (rc={rm_rc}): {rm_err.strip()}"
+            )
 
     # 2. Shift card hygiene
     if shifts_path.is_dir():
@@ -989,11 +1223,16 @@ def run_shift_hygiene_reaper(
                 continue
 
             level = str(card.get("level") or "").upper()
+            tier = str(card.get("tier") or "").upper()
             status = str(card.get("status") or "").lower()
-            pinned = card.get("pinned") is True
+            annotations = card.get("annotations")
+            pinned = card.get("pinned") is True or (
+                isinstance(annotations, Mapping) and annotations.get("pinned") is True
+            )
 
             if pinned or (
-                level in _PROTECTED_ACTIVE_LEVELS and status in _ACTIVE_STATUSES
+                (level in _PROTECTED_ACTIVE_LEVELS or tier in _PROTECTED_ACTIVE_LEVELS)
+                and status in _ACTIVE_STATUSES
             ):
                 result["protected_active_cards"].append(str(card_path))
                 continue
@@ -1013,34 +1252,6 @@ def run_shift_hygiene_reaper(
                         )
 
     # 3. Best-effort stale issue scan referencing closed epics
-    closed_epics_argv = _with_repo_flag(
-        [
-            "gh",
-            "issue",
-            "list",
-            "--state",
-            "closed",
-            "--label",
-            "type:epic",
-            "--json",
-            "number,title",
-        ],
-        repo_slug,
-    )
-    open_issues_argv = _with_repo_flag(
-        [
-            "gh",
-            "issue",
-            "list",
-            "--state",
-            "open",
-            "--json",
-            "number,title,labels,body",
-        ],
-        repo_slug,
-    )
-    ep_rc, ep_out, _ = _call_runner(runner, closed_epics_argv, cwd=root)
-    op_rc, op_out, _ = _call_runner(runner, open_issues_argv, cwd=root)
     if ep_rc == 0 and op_rc == 0:
         try:
             closed_epics = _parse_json_output(ep_out) or []
@@ -1053,6 +1264,8 @@ def run_shift_hygiene_reaper(
             if closed_epic_nums:
                 for issue in open_issues:
                     if not isinstance(issue, Mapping):
+                        continue
+                    if _has_epic_label(issue):
                         continue
                     body = str(issue.get("body") or "")
                     refs = {

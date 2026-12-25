@@ -23,6 +23,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+try:
+    from fractalpus import disk_guard as _disk_guard
+except Exception:
+    try:
+        from . import disk_guard as _disk_guard  # type: ignore[no-redef]
+    except Exception:
+        try:
+            import disk_guard as _disk_guard  # type: ignore[import-not-found,no-redef]
+        except Exception:
+            _disk_guard = None  # type: ignore[assignment]
+
 SCHEMA_VERSION = "1.0"
 DEFAULT_STALE_HOURS = 24.0
 DEFAULT_COOLDOWN_MINUTES = 60
@@ -1176,11 +1187,165 @@ def gc_worktrees(
             _release_lock(lock_path)
 
 
+def _dir_size_bytes_no_symlink(root: Path) -> int:
+    total = 0
+    if not root.exists() or _is_reparse_or_symlink(root):
+        return 0
+    if root.is_file():
+        try:
+            return root.stat(follow_symlinks=False).st_size
+        except OSError:
+            return 0
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    try:
+                        if _is_reparse_or_symlink(entry.path):
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total
+
+
+def assess_worktree_disk_pressure(
+    repo: str | Path | None = None,
+    *,
+    worktree_root: str | Path | None = None,
+    ops_root: str | Path | None = None,
+    warn_gb: float | None = None,
+    block_gb: float | None = None,
+) -> dict[str, Any]:
+    """Assess disk pressure, per-worktree Cargo target bloat, and dry-run ops bloat."""
+    repo_path = Path(repo).resolve() if repo is not None else Path.cwd().resolve()
+    wt_root_path = Path(worktree_root).resolve() if worktree_root is not None else None
+
+    disk_status: dict[str, Any] = {}
+    recommended_cargo_target_dir: dict[str, Any] | None = None
+    if _disk_guard is not None:
+        repo_check = _disk_guard.check_disk_space(repo_path, warn_gb=warn_gb, block_gb=block_gb)
+        disk_status["repo"] = repo_check
+        recommended_cargo_target_dir = repo_check.get("recommended_cargo_target_dir")
+        if recommended_cargo_target_dir is None:
+            recommended_cargo_target_dir = _disk_guard.resolve_shared_cargo_target_dir()
+        if wt_root_path is not None and _norm_path(wt_root_path) != _norm_path(repo_path):
+            disk_status["worktree_root"] = _disk_guard.check_disk_space(
+                wt_root_path, warn_gb=warn_gb, block_gb=block_gb
+            )
+
+    wt_dirs: list[Path] = []
+    seen_wt: set[str] = set()
+
+    def _add_wt(p: Path) -> None:
+        if not p.exists() or not p.is_dir() or _is_reparse_or_symlink(p):
+            return
+        norm = _norm_path(p)
+        if norm in seen_wt:
+            return
+        seen_wt.add(norm)
+        wt_dirs.append(p)
+
+    list_proc = _run_git(["worktree", "list", "--porcelain"], cwd=repo_path)
+    if list_proc.returncode == 0:
+        for rec in _parse_worktree_porcelain(list_proc.stdout):
+            raw_p = str(rec.get("path") or "").strip()
+            if not raw_p:
+                continue
+            cand = Path(raw_p)
+            if wt_root_path is not None and not _is_under_root(cand, wt_root_path):
+                continue
+            _add_wt(cand)
+    if wt_root_path is not None and wt_root_path.is_dir() and not _is_reparse_or_symlink(wt_root_path):
+        try:
+            for child in sorted(wt_root_path.iterdir()):
+                _add_wt(child)
+        except OSError:
+            pass
+
+    cargo_targets: list[dict[str, Any]] = []
+    seen_targets: set[str] = set()
+    total_cargo_target_bytes = 0
+
+    def _inspect_target(wt_dir: Path, target_dir: Path) -> None:
+        nonlocal total_cargo_target_bytes
+        if not target_dir.exists() or not target_dir.is_dir() or _is_reparse_or_symlink(target_dir):
+            return
+        norm_t = _norm_path(target_dir)
+        if norm_t in seen_targets:
+            return
+        seen_targets.add(norm_t)
+        size_b = _dir_size_bytes_no_symlink(target_dir)
+        total_cargo_target_bytes += size_b
+        cargo_targets.append(
+            {
+                "worktree": os.fspath(wt_dir),
+                "target_path": os.fspath(target_dir),
+                "size_bytes": size_b,
+                "size_gb": round(size_b / (1024**3), 4),
+            }
+        )
+
+    for wt_dir in wt_dirs:
+        _inspect_target(wt_dir, wt_dir / "target")
+        crates_dir = wt_dir / "crates"
+        if crates_dir.is_dir() and not _is_reparse_or_symlink(crates_dir):
+            try:
+                for crate_child in sorted(crates_dir.iterdir()):
+                    if crate_child.is_dir() and not _is_reparse_or_symlink(crate_child):
+                        _inspect_target(wt_dir, crate_child / "target")
+            except OSError:
+                continue
+
+    resolved_ops_root: Path | None = (
+        Path(ops_root).resolve()
+        if ops_root is not None
+        else (repo_path.parent / f"{repo_path.name}-ops")
+    )
+    ops_bloat_summary: dict[str, Any] | None = None
+    if _disk_guard is not None and resolved_ops_root is not None and resolved_ops_root.is_dir():
+        ops_bloat_summary = _disk_guard.audit_and_reap_ops(
+            resolved_ops_root,
+            apply=False,
+            worktree_root=wt_root_path,
+            repo_root=repo_path,
+        )
+
+    ok = all(
+        bool(info.get("ok", True))
+        for info in disk_status.values()
+        if isinstance(info, dict)
+    )
+    if isinstance(ops_bloat_summary, dict) and not ops_bloat_summary.get("ok", True):
+        ok = False
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "ok": ok,
+        "repo": os.fspath(repo_path),
+        "disk_status": disk_status,
+        "recommended_cargo_target_dir": recommended_cargo_target_dir,
+        "cargo_targets": cargo_targets,
+        "total_cargo_target_bytes": total_cargo_target_bytes,
+        "total_cargo_target_gb": round(total_cargo_target_bytes / (1024**3), 4),
+        "ops_bloat_summary": ops_bloat_summary,
+        "timestamp_utc": _utc_now_iso(),
+    }
+
+
 worktree_gc = gc_worktrees
 
 
 __all__ = [
     "SCHEMA_VERSION",
+    "assess_worktree_disk_pressure",
     "format_summary",
     "gc_worktrees",
     "main",
@@ -1215,12 +1380,40 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--json", action="store_true", default=False)
     parser.add_argument("--skip-pid-probe", action="store_true", default=False)
     parser.add_argument("--fail-on-lock", action="store_true", default=False)
+    parser.add_argument("--disk-pressure", action="store_true", default=False)
+    parser.add_argument("--ops-root", default=None)
+    parser.add_argument("--disk-warn-gb", type=float, default=None)
+    parser.add_argument("--disk-block-gb", type=float, default=None)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+
+    if args.disk_pressure:
+        pressure = assess_worktree_disk_pressure(
+            repo=args.repo,
+            worktree_root=args.worktree_root,
+            ops_root=args.ops_root,
+            warn_gb=args.disk_warn_gb,
+            block_gb=args.disk_block_gb,
+        )
+        if args.json:
+            print(json.dumps(pressure, indent=2, sort_keys=True))
+        else:
+            rec = pressure.get("recommended_cargo_target_dir")
+            rec_path = rec.get("path", "") if isinstance(rec, dict) else (rec or "")
+            repo_ds = (pressure.get("disk_status") or {}).get("repo") or {}
+            free_gb = repo_ds.get("free_gb")
+            status = repo_ds.get("status", "unknown")
+            print(
+                f"[DISK-PRESSURE] ok={pressure.get('ok')} status={status} "
+                f"free_gb={free_gb} cargo_targets={len(pressure.get('cargo_targets') or [])} "
+                f"cargo_target_gb={pressure.get('total_cargo_target_gb')} "
+                f"recommended_cargo_target_dir={rec_path}"
+            )
+        return EXIT_OK if pressure.get("ok") else EXIT_ERROR
 
     if args.stale_hours < 0:
         print("error: --stale-hours must be >= 0", file=sys.stderr)

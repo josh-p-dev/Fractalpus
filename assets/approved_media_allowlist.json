@@ -1,0 +1,33 @@
+{
+  "schema_version": "1.0",
+  "allowed_kinds": [
+    "synthetic_artwork",
+    "brand_diagram"
+  ],
+  "entries": [
+    {
+      "path": "assets/fractalpus-hero.jpg",
+      "kind": "synthetic_artwork",
+      "approved_by": "Fractalpus maintainers (W7-Immune #1754)",
+      "reason": "Public repository hero artwork (synthetic, non-capture)."
+    },
+    {
+      "path": "assets/lore/fractalpus-octopus-fractalis-agenticus-aug28.jpg",
+      "kind": "synthetic_artwork",
+      "approved_by": "Fractalpus maintainers (W7-Immune #1754)",
+      "reason": "Public lore synthetic artwork (non-capture)."
+    },
+    {
+      "path": "assets/lore/por-que-no-los-dos-may22.jpg",
+      "kind": "synthetic_artwork",
+      "approved_by": "Fractalpus maintainers (W7-Immune #1754)",
+      "reason": "Public lore synthetic artwork (non-capture)."
+    },
+    {
+      "path": "assets/ghost-in-the-shell-swarm-hands.jpg",
+      "kind": "synthetic_artwork",
+      "approved_by": "Fractalpus maintainers (W7-Immune #1754, GH-3 PR #1700)",
+      "reason": "Pre-approved synthetic swarm artwork pending merge from PR #1700 (non-capture)."
+    }
+  ]
+}

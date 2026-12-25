@@ -102,6 +102,9 @@ _BINARY_EXTENSIONS: frozenset[str] = frozenset({
     ".mp3",
     ".mp4",
     ".mov",
+    ".mkv",
+    ".avi",
+    ".webm",
     ".wav",
 })
 
@@ -1507,14 +1510,328 @@ def _check_orphaned_test_deletions(repo_root: Path) -> list[dict[str, Any]]:
     return findings
 
 
+_MEDIA_EXTENSIONS: frozenset[str] = frozenset({
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".bmp",
+    ".tiff",
+    ".mp4",
+    ".mov",
+    ".mkv",
+    ".avi",
+    ".webm",
+})
+_MEDIA_ALLOWLIST_REL_PATH = "assets/approved_media_allowlist.json"
+_MEDIA_ALLOWLIST_SCHEMA_VERSION = "1.0"
+_ALLOWED_MEDIA_KINDS: frozenset[str] = frozenset({
+    "synthetic_artwork",
+    "brand_diagram",
+})
+_FORBIDDEN_CAPTURE_PATTERNS: tuple[str, ...] = (
+    "screenshot",
+    "screen_capture",
+    "desktop_capture",
+)
+
+_JEV_HONESTY_SELF_EXEMPT_PATHS: frozenset[str] = frozenset({
+    "scripts/check_public_hygiene.py",
+    "tests/test_truth_privacy_hygiene_gate.py",
+    "tests/test_w6_crucible_v310_fixes.py",
+})
+# Reason: pre-v3.0 Wave-24B historical archive outside W7-Immune owned globs; Expiry: remove once W24B doc/roadmap is archived or rewritten
+_JEV_HONESTY_LEGACY_EXEMPT_PATHS: frozenset[str] = frozenset({
+    "docs/W24B_ROUTING_ECONOMY.md",
+    "docs/ROADMAP.md",
+})
+_JEV_NEGATION_RE = re.compile(
+    r"\b(?:"
+    r"never|not|don['’]t|do\s+not|cannot|can['’]t|avoid|"
+    r"forbid|forbidden|ban|banned|block|blocked|reject|"
+    r"prohibit|prohibited|disallow|dishonest|false|wrong|myth"
+    r")\b",
+    re.IGNORECASE,
+)
+_JEV_DISHONEST_CLAIM_RE = re.compile(
+    r"(?:"
+    r"`?\$0`?(?:[-\s]+cost)?(?:\s+local)?\s+jev\b"
+    r"|\bzero[-\s]+cost(?:\s+local)?\s+jev\b"
+    r"|\bfree\s+local\s+jev\b"
+    r"|\bruns?\s+jev\s+locally\b"
+    r"|\blocal\s+jev\b(?!\s+(?:config|cache|key|token|file|path|env|module|adapter|fallback|stub|mock)\b)"
+    r"|\boffline\s+jev\b(?!\s+(?:fallback|heuristic|heuristics|mode|stub|mock|cache)\b)"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _privacy_media_finding(rule: str, rel_path: str, message: str, match: str | None = None) -> dict[str, Any]:
+    return {
+        "kind": "privacy_media",
+        "rule": rule,
+        "path": rel_path,
+        "line": None,
+        "column": None,
+        "match": match,
+        "message": message,
+    }
+
+
+def _has_forbidden_capture_name(rel_path: str) -> bool:
+    """Return True if basename or any path segment contains a forbidden raw capture pattern."""
+    norm = rel_path.replace("\\", "/")
+    for part in norm.split("/"):
+        lower_part = part.lower()
+        if any(pat in lower_part for pat in _FORBIDDEN_CAPTURE_PATTERNS):
+            return True
+    return False
+
+
+def _is_capture_fixture_exempt(rel_path: str) -> bool:
+    """Return True for explicit test fixtures or Python test modules."""
+    norm = rel_path.replace("\\", "/")
+    if norm.startswith("tests/fixtures/"):
+        return True
+    if norm.startswith("tests/") and Path(norm).name.startswith("test_") and norm.endswith(".py"):
+        return True
+    return False
+
+
+def _validate_media_allowlist_path(raw_path: Any) -> tuple[str | None, str | None]:
+    """Validate and return a normalized relative POSIX allowlist entry path."""
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None, "path must be a non-empty string."
+    if raw_path != raw_path.strip():
+        return None, f"path {raw_path!r} must not have leading or trailing whitespace."
+    if "\\" in raw_path:
+        return None, f"path {raw_path!r} must use POSIX '/' separators (no backslashes)."
+    if raw_path.startswith("/"):
+        return None, f"path {raw_path!r} must be relative (no leading '/')."
+    if re.match(r"^[A-Za-z]:", raw_path):
+        return None, f"path {raw_path!r} must be relative (no drive prefix)."
+    parts = raw_path.split("/")
+    if any(part == "" for part in parts):
+        return None, f"path {raw_path!r} must not contain empty path segments."
+    if any(part == ".." for part in parts):
+        return None, f"path {raw_path!r} must not contain '..' traversal segments."
+    if any(part == "." for part in parts):
+        return None, f"path {raw_path!r} must not contain '.' segments."
+    if _has_forbidden_capture_name(raw_path):
+        return None, f"path {raw_path!r} matches a forbidden raw capture filename pattern."
+    return raw_path, None
+
+
+def _load_and_validate_media_allowlist(
+    allowlist_path: Path,
+) -> tuple[set[str], list[dict[str, Any]]]:
+    """Parse and strictly validate assets/approved_media_allowlist.json."""
+    findings: list[dict[str, Any]] = []
+    valid_paths: set[str] = set()
+    try:
+        data = json.loads(allowlist_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        findings.append(_privacy_media_finding(
+            "invalid_media_allowlist",
+            _MEDIA_ALLOWLIST_REL_PATH,
+            f"Failed to parse {_MEDIA_ALLOWLIST_REL_PATH}: {exc}",
+        ))
+        return valid_paths, findings
+
+    if not isinstance(data, dict):
+        findings.append(_privacy_media_finding(
+            "invalid_media_allowlist",
+            _MEDIA_ALLOWLIST_REL_PATH,
+            f"{_MEDIA_ALLOWLIST_REL_PATH} top-level value must be a JSON object.",
+        ))
+        return valid_paths, findings
+
+    schema_version = data.get("schema_version")
+    if type(schema_version) is not str or schema_version != _MEDIA_ALLOWLIST_SCHEMA_VERSION:
+        findings.append(_privacy_media_finding(
+            "invalid_media_allowlist",
+            _MEDIA_ALLOWLIST_REL_PATH,
+            f"schema_version must be {_MEDIA_ALLOWLIST_SCHEMA_VERSION!r}, got {schema_version!r}.",
+        ))
+
+    declared_allowed_kinds: set[str] = set()
+    raw_allowed_kinds = data.get("allowed_kinds")
+    if not isinstance(raw_allowed_kinds, list) or not raw_allowed_kinds:
+        findings.append(_privacy_media_finding(
+            "invalid_media_allowlist",
+            _MEDIA_ALLOWLIST_REL_PATH,
+            "allowed_kinds must be a non-empty list of strings.",
+        ))
+    else:
+        for idx, item in enumerate(raw_allowed_kinds):
+            if type(item) is not str or item not in _ALLOWED_MEDIA_KINDS:
+                findings.append(_privacy_media_finding(
+                    "invalid_media_allowlist",
+                    _MEDIA_ALLOWLIST_REL_PATH,
+                    f"allowed_kinds[{idx}] invalid value {item!r}; allowed: {sorted(_ALLOWED_MEDIA_KINDS)}.",
+                ))
+            else:
+                declared_allowed_kinds.add(item)
+
+    entries = data.get("entries")
+    if not isinstance(entries, list):
+        findings.append(_privacy_media_finding(
+            "invalid_media_allowlist",
+            _MEDIA_ALLOWLIST_REL_PATH,
+            "entries must be a JSON list.",
+        ))
+        return valid_paths, findings
+
+    seen_paths: set[str] = set()
+    for idx, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            findings.append(_privacy_media_finding(
+                "invalid_media_allowlist",
+                _MEDIA_ALLOWLIST_REL_PATH,
+                f"entries[{idx}] must be a JSON object.",
+            ))
+            continue
+
+        entry_errors: list[str] = []
+        norm_path, path_err = _validate_media_allowlist_path(entry.get("path"))
+        if path_err is not None:
+            entry_errors.append(path_err)
+        elif norm_path in seen_paths:
+            entry_errors.append(f"duplicate path {norm_path!r}.")
+
+        kind = entry.get("kind")
+        if type(kind) is not str or not kind.strip():
+            entry_errors.append("kind must be a non-empty string.")
+        elif kind != kind.strip():
+            entry_errors.append(f"kind {kind!r} must not have leading or trailing whitespace.")
+        elif kind not in _ALLOWED_MEDIA_KINDS:
+            entry_errors.append(f"kind {kind!r} is not in allowed kinds {sorted(_ALLOWED_MEDIA_KINDS)}.")
+        elif declared_allowed_kinds and kind not in declared_allowed_kinds:
+            entry_errors.append(f"kind {kind!r} is not declared in allowed_kinds {sorted(declared_allowed_kinds)}.")
+
+        approved_by = entry.get("approved_by")
+        if type(approved_by) is not str or not approved_by.strip():
+            entry_errors.append("approved_by must be a non-empty string.")
+
+        reason = entry.get("reason")
+        if type(reason) is not str or not reason.strip():
+            entry_errors.append("reason must be a non-empty string.")
+
+        if entry_errors:
+            findings.append(_privacy_media_finding(
+                "invalid_media_allowlist",
+                _MEDIA_ALLOWLIST_REL_PATH,
+                f"entries[{idx}] invalid: {'; '.join(entry_errors)}",
+                match=norm_path if norm_path is not None else None,
+            ))
+            continue
+
+        assert norm_path is not None
+        seen_paths.add(norm_path)
+        valid_paths.add(norm_path)
+
+    return valid_paths, findings
+
+
+def check_media_privacy_gate(
+    repo_root: Path,
+    discovered_files: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Enforce raw capture filename blocking and approved media allowlist invariants."""
+    root = Path(repo_root).resolve()
+    raw_files = _discover_repo_files(root) if discovered_files is None else discovered_files
+    norm_files = sorted({p.replace("\\", "/") for p in raw_files})
+    findings: list[dict[str, Any]] = []
+
+    # 1. Raw capture filename blocking is always enforced (even in non-git temp dirs).
+    for norm_path in norm_files:
+        if _has_forbidden_capture_name(norm_path) and not _is_capture_fixture_exempt(norm_path):
+            findings.append(_privacy_media_finding(
+                "forbidden_capture_filename",
+                norm_path,
+                f"Forbidden raw capture filename '{norm_path}' outside tests/fixtures/** or tests/test_*.py.",
+                match=norm_path,
+            ))
+
+    # 2. Allowlist enforcement applies in git repos or whenever an allowlist file exists.
+    allowlist_path = root / _MEDIA_ALLOWLIST_REL_PATH
+    allowlist_active = (root / ".git").exists() or allowlist_path.is_file()
+    if not allowlist_active:
+        return findings
+
+    media_files = [
+        norm_path
+        for norm_path in norm_files
+        if Path(norm_path.lower()).suffix in _MEDIA_EXTENSIONS
+    ]
+
+    if not allowlist_path.is_file():
+        if media_files:
+            findings.append(_privacy_media_finding(
+                "missing_media_allowlist",
+                _MEDIA_ALLOWLIST_REL_PATH,
+                f"Missing {_MEDIA_ALLOWLIST_REL_PATH} while media files are present ({len(media_files)} found).",
+                match=media_files[0],
+            ))
+        return findings
+
+    valid_allowlist_paths, allowlist_findings = _load_and_validate_media_allowlist(allowlist_path)
+    findings.extend(allowlist_findings)
+
+    for norm_path in media_files:
+        if norm_path not in valid_allowlist_paths:
+            findings.append(_privacy_media_finding(
+                "unallowlisted_media_asset",
+                norm_path,
+                f"Media asset '{norm_path}' is not listed as a valid entry in {_MEDIA_ALLOWLIST_REL_PATH}.",
+                match=norm_path,
+            ))
+
+    return findings
+
+
+def scan_jev_honesty_text(rel_path: str, text: str) -> list[dict[str, Any]]:
+    """Flag dishonest claims describing hosted Jev API as local, $0, zero-cost, free-local, or offline."""
+    norm_path = rel_path.replace("\\", "/")
+    if (
+        norm_path.startswith("tests/")
+        or norm_path in _JEV_HONESTY_SELF_EXEMPT_PATHS
+        or norm_path in _JEV_HONESTY_LEGACY_EXEMPT_PATHS
+    ):
+        return []
+
+    findings: list[dict[str, Any]] = []
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        if _JEV_NEGATION_RE.search(line):
+            continue
+        for match in _JEV_DISHONEST_CLAIM_RE.finditer(line):
+            findings.append({
+                "kind": "jev_honesty",
+                "rule": "dishonest_jev_claim",
+                "path": norm_path,
+                "line": line_no,
+                "column": match.start() + 1,
+                "match": match.group(0),
+                "message": (
+                    "Dishonest claim describing hosted Jev API (jev-1.16.0 @ "
+                    "https://api.typesafe.ai/v1/systemone) as local, $0, zero-cost, free-local, or offline."
+                ),
+            })
+    return findings
+
+
 def scan_repo(repo_root: Path) -> dict[str, Any]:
     """Run tracked-file hygiene scanning, version/schema parity, and doc-sync checks on repo_root."""
     root = Path(repo_root).resolve()
     findings: list[dict[str, Any]] = []
     files_scanned = 0
     denylist_patterns = _load_private_denylist()
+    discovered_files = _discover_repo_files(root)
 
-    for rel_path in _discover_repo_files(root):
+    findings.extend(check_media_privacy_gate(root, discovered_files))
+
+    for rel_path in discovered_files:
         findings.extend(_check_web_cockpit_ui_bloat(rel_path))
         findings.extend(_scan_filename_for_denylist(rel_path, denylist_patterns))
         if _is_known_binary_path(rel_path):
@@ -1527,6 +1844,7 @@ def scan_repo(repo_root: Path) -> dict[str, Any]:
             continue
         files_scanned += 1
         findings.extend(scan_file_text(rel_path, text))
+        findings.extend(scan_jev_honesty_text(rel_path, text))
         findings.extend(_scan_text_for_denylist(rel_path, text, denylist_patterns))
 
     findings.extend(_check_orphaned_test_deletions(root))

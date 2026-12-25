@@ -1,8 +1,8 @@
 # Rotation Resilience
 
 **Issue:** `#1377` / **Epic:** `#318` (Addendum II §I.2)
-**Implementation:** [`scripts/rotation_resilience.py`](../scripts/rotation_resilience.py)
-**Tests:** [`tests/test_rotation_resilience.py`](../tests/test_rotation_resilience.py)
+**Implementation:** [`benchmarks/rotation_resilience.py`](../benchmarks/rotation_resilience.py)
+**Tests:** `tests/test_rotation_resilience.py` (test file is no longer present at that path)
 
 ## Purpose
 
@@ -54,17 +54,30 @@ Retiring `old_cid` is blocked unless every guard passes:
 | `smoke_verified` | Confirm all guards still hold and advance to `retire_allowed`. |
 | `retire_allowed` | Allow single retire of `old_cid`; block any subsequent double-retire attempt. |
 
+## Active Shift-Budget Defaults (`v3.6.0` / Rev-32)
+
+Configured in `fractalpus.config.json` under `shift_budgets`:
+
+| Scope | Yellow Turns | Red Turns | Notes |
+| --- | --- | --- | --- |
+| `L0` (`shift_budgets.by_level.L0`) | `50` | `60` | Top-level coordinator shift budget |
+| Sub-L0 (`L1`, `L2`, `L3`) & default | `15` | `20` | `shift_budgets.yellow_turns` / `red_turns` and `by_level.{L1,L2,L3}` |
+
+Compaction thresholds:
+- `pcp_rotation_compactions`: `1`
+- `red_compactions`: `2`
+
 ## CLI Usage
 
 ```bash
 # Show available subcommands and options
-python scripts/rotation_resilience.py --help
+python benchmarks/rotation_resilience.py --help
 
 # Verify a rotation journal and retire guards
-python scripts/rotation_resilience.py verify --journal <path-to-journal.json> --old-cid <cid>
+python benchmarks/rotation_resilience.py verify --journal <path-to-journal.json> --old-cid <cid>
 
 # Inspect and recover an interrupted rotation journal
-python scripts/rotation_resilience.py recover --journal <path-to-journal.json> --old-cid <cid>
+python benchmarks/rotation_resilience.py recover --journal <path-to-journal.json> --old-cid <cid>
 ```
 
 ## Running Tests

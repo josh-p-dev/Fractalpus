@@ -1,6 +1,8 @@
-# Jev Live Integration
+# Jev Live Integration (`v3.6.0`)
 
 Concise reference for the live Jev System-1 seams, maturity ladder, and planted-needle compression ablation.
+
+> **Hosted-Jev Honesty:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`), strictly optional with deterministic offline parity. Only local deterministic tiers (UIA/DXGI/DOM/SmartScripts) run at `$0` local.
 
 ## Wired Live Seams
 

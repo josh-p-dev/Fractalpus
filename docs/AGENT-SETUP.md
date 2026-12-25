@@ -289,8 +289,10 @@ Key nested v3 surfaces:
 | `fractalpus smartscripts` | `[args...]` | SmartScript catalog and lifecycle |
 | `fractalpus specialization` | `[select\|propose\|eval\|scorecard]` | Agent specialization selection & scorecards |
 | `fractalpus stigmergy` | `[args...]` | Stigmergic coordination compiler |
-| `fractalpus v3-doctor` | `[--json]` | v3.3.0 health and readiness diagnostics |
-| `fractalpus v3-status` | `[--json]` | v3.3.0 concise status summary |
+| `fractalpus architect` | `[args...]` | Generate architecture & Amdahl contention analysis for repositories and waves |
+| `fractalpus exorcise` | `[args...]` | AI-native 5-phase brownfield repository exorcism council |
+| `fractalpus v3-doctor` | `[--json]` | `v3.6.0` health and readiness diagnostics |
+| `fractalpus v3-status` | `[--json]` | `v3.6.0` concise status summary |
 
 > **Merge-train crosscheck:** `fractalpus train run --branches feature-a feature-b --crosscheck [--crosscheck-policy {advisory,gate,gate_p0}] [--crosscheck-cmd <cmd>]` runs the 4-variant behavioral crosscheck during train execution (`--branches` is required; defaults to enabled with `gate_p0` for 2+ branches, `advisory` otherwise) and attaches `crosscheck_result` to the receipt (see [`docs/wave11_cli.md`](wave11_cli.md)).
 
@@ -373,7 +375,7 @@ fractalpus board close --repo owner/name --issue <M> --comment "Merged in #<PR> 
 
 ---
 
-## 5. Strict 4-Tier Topology, 5×9 PCP Matrix & 17 Bundled Skills
+## 5. Strict 4-Tier Topology, 5×9 PCP Matrix & 18 Bundled Skills
 
 Fractalpus `v3.6.0` enforces the **strict 4-tier architecture** (`l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`):
 
@@ -391,9 +393,9 @@ L0 (org_bus:L1) -> L1 (org_bus:L2) -> L2 (org_bus:L3) -> Top-Level Mode A L3 -> 
 - **5 PCP Levels:** `l0`, `l1`, `l2`, `l3`, `worker`
 - **9 PCP Roles:** `architect`, `builder`, `chief_of_staff`, `coordinator`, `integrator`, `mutation_verifier`, `researcher`, `skeptic`, `verifier`
 
-### 17 Bundled Skills (`skills/*/SKILL.md`)
+### 18 Bundled Skills (`skills/*/SKILL.md`)
 
-- **Core Orchestration & Tiers:** `init-org`, `upgrade`, `l0`, `l1`, `l2`, `l3`, `chief-of-staff`, `/ops-delegate`
+- **Core Orchestration & Tiers:** `init-org`, `upgrade`, `l0`, `l1`, `l2`, `l3`, `chief-of-staff`, `ops-delegate`
 - **Planning, Board & Recovery:** `research-plan`, `gh-board`, `pcp`, `shift-handoff`, `rsi-loop`
 - **Computer Use & Adversarial QA:** `cul`, `astra-sniper`, `borax-party`, `exorcise`, `peer-reviewer`
 
@@ -427,9 +429,9 @@ All fields are validated by [`../fractalpus.config.schema.json`](../fractalpus.c
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `l0` | `string` | `"gemini-4-neon-high"` | Executive coordinator model (**Central Mantle**) |
-| `l1` | `string` | `"gemini-4-neon-medium"` | Domain lead / shift lead model (**Primary Arms**; or `gemini-4-neon-high`) |
+| `l1` | `string` | `"gemini-helium-high"` | Domain lead / shift lead model (**Primary Arms**; or `gemini-4-neon-high`) |
 | `l2` | `string` | `"gemini-helium-medium"` | Coordination & execution lead model (**Sub-Branches**; geared `high -> low`) |
-| `l3` | `string` | `"gemini-helium-low"` | Mode A scoped `L3` execution & verification lead model (geared `high -> low`) |
+| `l3` | `string` | `"gemini-helium-medium"` | Mode A scoped `L3` execution & verification lead model (geared `high -> low`) |
 | `l3_subagent` | `string` | `"gemini-helium-low"` | Default atomic subagent model spawned by `L3` (`L4` leaf) |
 | `worker` | `string` | `"gemini-helium-low"` | Default leaf `/swarm` worker model (`L4` leaf) |
 | `subagent` | `string` | `"gemini-helium-low"` | Default leaf subagent model (`L4` leaf) |
@@ -471,18 +473,18 @@ Controls the strict 4-tier fan-out contract enforced by `hooks/fractal_topology_
 
 | Key | Default | Description |
 | :--- | :--- | :--- |
-| `yellow_steps` / `red_steps` | `160` / `280` | Trajectory step rubric thresholds |
-| `yellow_turns` / `red_turns` | `150` / `240` | Real model turn count thresholds (lower-tier flat default) |
-| `yellow_context_pct` / `red_context_pct` | `0.65` / `0.85` | Context utilization fraction thresholds |
+| `yellow_steps` / `red_steps` | `75` / `100` | Trajectory step rubric thresholds (Rev-32) |
+| `yellow_turns` / `red_turns` | `15` / `20` | Real model turn count thresholds (L1/L2/L3 default) |
+| `yellow_context_pct` / `red_context_pct` | `0.25` / `0.4` | Context utilization fraction thresholds |
 | `context_window_tokens` | `1000000` | Denominator for context utilization calculation |
-| `yellow_age_hours` / `red_age_hours` | `4.0` / `8.0` | Shift wall-clock age thresholds |
-| `yellow_transcript_mb` / `red_transcript_mb` | `4.0` / `10.0` | Transcript size thresholds |
-| `pcp_rotation_compactions` | `2` | Compaction count triggering `[SHIFT_ROTATION_TRIGGER]` |
-| `red_compactions` | `4` | Hard red compaction ceiling |
+| `yellow_age_hours` / `red_age_hours` | `1.0` / `2.0` | Shift wall-clock age thresholds |
+| `yellow_transcript_mb` / `red_transcript_mb` | `1.0` / `2.5` | Transcript size thresholds |
+| `pcp_rotation_compactions` | `1` | Compaction count triggering `[SHIFT_ROTATION_TRIGGER]` |
+| `red_compactions` | `2` | Hard red compaction ceiling |
 | `max_pcp_chars` | `8192` | Budget for compiled `/pcp` overlay |
 | `max_single_pin_chars` / `max_pins_block_chars` | `400` / `1600` | Caps for pinned breadcrumbs |
 | `max_current_chars` | `4096` | Cap for `.ops/CURRENT.md` injected on `SessionStart` |
-| `by_level` | `{"L0": {"yellow_turns": 300, "red_turns": 450}}` | Optional per-tier overrides keyed case-insensitively by `L0`, `L1`, `L2`, `L3`, or `worker` |
+| `by_level` | `{"L0": {"yellow_turns": 50, "red_turns": 60}, "L1": {"yellow_turns": 15, "red_turns": 20}, "L2": {"yellow_turns": 15, "red_turns": 20}, "L3": {"yellow_turns": 15, "red_turns": 20}}` | Optional per-tier overrides keyed case-insensitively by `L0`, `L1`, `L2`, `L3`, or `worker` |
 
 ### `github`
 
@@ -547,22 +549,45 @@ All six configuration sections below are schema-validated in `fractalpus.config.
 
 | Key | Type | Default |
 | :--- | :--- | :--- |
-| `mode` | `string` | `"shadow"` |
+| `mode` | `string` | `"active"` |
 | `ledger_path` | `string` | `".ops/routing_ledger.jsonl"` |
 | `high_risk_threshold` | `number` | `0.7` |
 | `min_samples_for_rec` | `integer` | `5` |
 
-#### `cul`
+#### `gear_state` (Auto-Transmission Gearing)
+
+| Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `auto_transmission` | `boolean` | `true` | Automatically shifts between `eco`, `cruise`, `high`, and `overdrive` (with Hosted `jev-1.16.0` System-1 routing when enabled) |
+| `default` | `string` | `"cruise"` | Starting gear for new waves |
+| `min_gear` | `string` | `"eco"` | Minimum allowed gear |
+| `max_gear` | `string` | `"overdrive"` | Maximum allowed gear |
+| `scopes` | `object` | `{}` | Optional per-epic/slot/path overrides (`fanout_cap: null` across all 4 gears) |
+
+#### `cul` (Ghost Hands — Zero-Rust Binary Install)
+
+Ghost Hands (`cul_cli.exe` / native binary) downloads automatically as a prebuilt zero-Rust binary during `fractalpus upgrade --from-github`; no local Rust toolchain is required. Real desktop/browser captures stay strictly local/private outside git (`.ops/`, `.ops/captures/`).
 
 | Key | Type | Default |
 | :--- | :--- | :--- |
-| `enabled` | `boolean` | `false` |
+| `enabled` | `boolean` | `true` |
 | `kill_switch_path` | `string` | `".ops/cul_kill_switch"` |
 | `max_lease_ttl_sec` | `integer` | `120` |
 | `allowed_tiers` | `string[]` | `["L0", "L1", "L2", "L3"]` |
 | `hwnd_allowlist` | `string[]` | `[]` |
 | `process_allowlist` | `string[]` | `[]` |
 | `outcomes_log_path` | `string` | `".ops/cul_outcomes.jsonl"` |
+
+#### `jev` (Hosted System-1 Reflex API)
+
+`jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity).
+
+| Key | Type | Default |
+| :--- | :--- | :--- |
+| `enabled` | `boolean` | `true` |
+| `model` | `string` | `"jev-1.16.0"` |
+| `live_hooks.route_model` | `boolean` | `true` |
+| `live_hooks.done_audit` | `boolean` | `true` |
 
 ### `paths`, `interactive_defaults`, `safety_rails`
 
@@ -604,9 +629,9 @@ fractalpus preset budget-fast --repo /path/to/your-repo
 # Update specific tiers and/or bans atomically
 fractalpus models set \
   --l0 gemini-4-neon-high \
-  --l1 gemini-4-neon-medium \
+  --l1 gemini-helium-high \
   --l2 gemini-helium-medium \
-  --l3 gemini-helium-low \
+  --l3 gemini-helium-medium \
   --l3-subagent gemini-helium-low \
   --worker gemini-helium-low \
   --ban legacy-model

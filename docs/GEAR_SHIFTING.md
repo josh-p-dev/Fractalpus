@@ -1,16 +1,34 @@
-# Automatic Transmission Gear Shifting (`fractalpus gear`)
+# Automatic Transmission Gear Shifting (`fractalpus gear`, `v3.6.0`)
 
 Wave 8.5 / Epic E / Sub-Issue `#181` introduces **automatic transmission gear shifting** so the human operator (or an autonomous agent within bounds) can tune model-tier buckets org-wide or per scope.
 
+Canonical `v3.6.0` defaults in `fractalpus.config.json`:
+- **`gear_state.auto_transmission`:** `true`
+- **`gear_state.default`:** `"cruise"` (`min_gear: "eco"`, `max_gear: "overdrive"`)
+- **`fanout_cap`:** `null` across **all 4 gears** (`eco`, `cruise`, `high`, `overdrive`)
+- **Models:** `l0: gemini-4-neon-high`, `l1: gemini-helium-high`, `l2/l3: gemini-helium-medium`, `worker/subagent/l3_subagent: gemini-helium-low`, `peer_sniper: gpt-6.3-astra` (`peer_sniper_enabled: false`)
+
 ## 1. Gear Ladder (`gears` in `fractalpus.config.json` / `.ops/fractalpus.json`)
 
-| Gear | Purpose | Default `intelligence_range` | `max_escalation_pct` |
-|------|---------|------------------------------|----------------------|
-| `eco` | Quota-stretch default; escalate only critical hooks/secrets/contracts | `["low", "medium"]` | `5` |
-| `cruise` | Balanced default with auto-shift on elevated risk or repeated failures | `["low", "medium"]` | `15` |
-| `high` | High-velocity complex work with upper buckets on L1/L2 | `["medium", "high"]` | `35` |
-| `overdrive` | Max capability within `banned_models` (explicit human opt-in) | `["high", "high"]` | `100` |
-| `full-effort` *(custom)* | Wave 11 full-effort envelope (defined via user/repo `gears`, default `rank: 50`) | `["low", "high"]` | `100` |
+| Gear | Purpose | `fanout_cap` | Default `intelligence_range` | `max_escalation_pct` |
+|------|---------|--------------|------------------------------|----------------------|
+| `eco` | Quota-stretch tier; escalate only critical hooks/secrets/contracts | `null` | `["low", "medium"]` | `5` |
+| `cruise` *(default)* | Balanced default with auto-shift on elevated risk or repeated failures | `null` | `["low", "medium"]` | `15` |
+| `high` | High-velocity complex work with upper buckets on L1/L2 | `null` | `["medium", "high"]` | `35` |
+| `overdrive` | Max capability within `banned_models` (explicit human opt-in) | `null` | `["high", "high"]` | `100` |
+| `full-effort` *(custom)* | Wave 11 full-effort envelope (defined via user/repo `gears`, default `rank: 50`) | `null` | `["low", "high"]` | `100` |
+
+### Rev-32 Shift Budgets (`shift_budgets` in `fractalpus.config.json`)
+
+| Threshold | Yellow | Red |
+|-----------|--------|-----|
+| Steps | `75` | `100` |
+| Turns (L1/L2/L3) | `15` | `20` |
+| Turns (`by_level.L0`) | `50` | `60` |
+| Context % | `0.25` (25%) | `0.4` (40%) |
+| Age (hours) | `1.0` | `2.0` |
+| Transcript (MB) | `1.0` | `2.5` |
+| Compactions (`pcp_rotation_compactions` / `red_compactions`) | `1` | `2` |
 
 Custom user/repo gears can be defined alongside the built-in ladder with explicit `rank` values (`eco: 10`, `cruise: 20`, `high: 30`, `overdrive: 40`, custom default `50`) or ordered via `gear_order`. See [MODEL_GEARING_CONFIG.md](./MODEL_GEARING_CONFIG.md) for the full 7-layer config precedence, custom gear slug rules, and the canonical `full-effort` JSON example.
 

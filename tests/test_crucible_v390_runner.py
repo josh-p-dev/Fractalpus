@@ -55,8 +55,6 @@ def test_axis_a_non_dry_run_exercises_real_mutator_auditor_and_harness(
     import benchmarks.polyglot_crucibles as pc
     import fractalpus.arena.singularity_arena as sa
 
-    monkeypatch.setattr(runner, "_git_ref_exists", lambda _repo, _ref: True)
-
     def _fake_materialize(_repo: Path, ref: str, dest: Path) -> tuple[Path, str]:
         dest.mkdir(parents=True, exist_ok=True)
         return dest, f"sha-{ref}"

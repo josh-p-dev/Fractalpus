@@ -19,6 +19,7 @@ from fractalpus.cul.desktop_matrix import (
     InputActionKind,
     InputActionSpec,
     detect_desktop_capabilities,
+    normalize_desktop_tier,
 )
 from fractalpus.cul.errors import (
     BlockedOriginError,
@@ -27,8 +28,8 @@ from fractalpus.cul.errors import (
     BridgeFrameSizeError,
 )
 
-MAX_MSG_BYTES = 1024 * 1024  # 1 MiB
-DEFAULT_MAX_PENDING = 32
+MAX_MSG_BYTES = 1024 * 1024  # Reason: Chromium Native Messaging 1 MiB host->extension wire-protocol limit; Expiry: review if Chrome protocol limit changes
+DEFAULT_MAX_PENDING: int | None = None
 FRAME_HEADER_STRUCT = struct.Struct("<I")
 
 _DESKTOP_MATRIX_ALLOWED_OPS: frozenset[str] = frozenset(
@@ -45,6 +46,7 @@ _DESKTOP_MATRIX_ALLOWED_OPS: frozenset[str] = frozenset(
         "desktop_capture",
         "probe_desktop_uia",
         "desktop_uia_probe",
+        "probe_desktop_uia_with_metadata",
         "close_desktop",
         "desktop_close",
         "run_isolated_proof",
@@ -213,15 +215,17 @@ class NativeBridge:
         *,
         allowed_origins: Iterable[str],
         max_msg_bytes: int = MAX_MSG_BYTES,
-        max_pending: int = DEFAULT_MAX_PENDING,
+        max_pending: int | None = DEFAULT_MAX_PENDING,
         transport_handler: Callable[[bytes], bytes] | None = None,
         stdin_stream: BinaryIO | None = None,
         stdout_stream: BinaryIO | None = None,
     ) -> None:
         if max_msg_bytes <= 0:
             raise ValueError("max_msg_bytes must be > 0")
-        if max_pending < 1:
-            raise ValueError("max_pending must be >= 1")
+        if max_pending is not None and (
+            isinstance(max_pending, bool) or not isinstance(max_pending, int) or max_pending < 1
+        ):
+            raise ValueError("max_pending must be >= 1 or None")
 
         self._allowed_origins: frozenset[str] = frozenset(
             normalize_origin(origin) for origin in allowed_origins
@@ -282,7 +286,7 @@ class NativeBridge:
 
     def _acquire_slot(self) -> None:
         with self._pending_lock:
-            if self._pending >= self.max_pending:
+            if self.max_pending is not None and self._pending >= self.max_pending:
                 raise BridgeBackpressureError(
                     f"Bridge pending limit reached ({self._pending}/{self.max_pending})",
                     details={"pending": self._pending, "max_pending": self.max_pending},
@@ -357,6 +361,14 @@ class NativeBridge:
             return matrix.capture_desktop_window(**params).to_dict()
         if op in ("probe_desktop_uia", "desktop_uia_probe"):
             return {"elements": [e.to_dict() for e in matrix.probe_desktop_uia(**params)]}
+        if op == "probe_desktop_uia_with_metadata":
+            result = matrix.probe_desktop_uia_with_metadata(**params)
+            if isinstance(result, dict) and isinstance(result.get("elements"), list):
+                result = dict(result)
+                result["elements"] = [
+                    e.to_dict() if hasattr(e, "to_dict") else e for e in result["elements"]
+                ]
+            return result
         if op in ("close_desktop", "desktop_close"):
             return matrix.close_desktop(**params)
         if op == "run_isolated_proof":
@@ -377,7 +389,10 @@ class NativeBridge:
                 if isinstance(raw_spec, InputActionSpec):
                     spec = raw_spec
                 elif isinstance(raw_spec, dict):
-                    spec = InputActionSpec.from_dict(raw_spec)
+                    spec_dict = dict(raw_spec)
+                    if "tier" in spec_dict:
+                        spec_dict["tier"] = normalize_desktop_tier(spec_dict["tier"])
+                    spec = InputActionSpec.from_dict(spec_dict)
                 else:
                     raise BridgeError(
                         "dispatch_input 'spec' must be an InputActionSpec or dict",
@@ -387,6 +402,8 @@ class NativeBridge:
                 spec_payload = {
                     key: value for key, value in params.items() if key != "arm_foreground_copilot"
                 }
+                if "tier" in spec_payload:
+                    spec_payload["tier"] = normalize_desktop_tier(spec_payload["tier"])
                 spec = InputActionSpec.from_dict(spec_payload)
             return matrix.dispatch_input(spec, arm_foreground_copilot=arm_raw).to_dict()
         raise BridgeError(
@@ -458,4 +475,5 @@ __all__ = [
     "InputActionKind",
     "InputActionSpec",
     "detect_desktop_capabilities",
+    "normalize_desktop_tier",
 ]

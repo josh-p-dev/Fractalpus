@@ -479,6 +479,8 @@ def test_find_cul_binary_precedence_and_fallbacks(
     lad_cli = _touch(local_app_data / "fractalpus" / "bin" / "cul_cli.exe")
     _touch(which_bin)
 
+    monkeypatch.delenv("CARGO_TARGET_DIR", raising=False)
+    monkeypatch.delenv("FRACTALPUS_CUL_BIN", raising=False)
     monkeypatch.setenv("FRACTALPUS_CUL_CLI_PATH", str(env_cli))
     monkeypatch.setenv("FRACTALPUS_CULD_PATH", str(env_culd))
     monkeypatch.setenv("LOCALAPPDATA", str(local_app_data))

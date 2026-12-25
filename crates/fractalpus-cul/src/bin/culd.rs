@@ -22,7 +22,7 @@
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Condvar, Mutex, RwLock};
 use std::thread;
@@ -36,18 +36,22 @@ use fractalpus_cul::platform::input_boundary::{
 };
 use fractalpus_cul::platform::window_message::{
     encode_action, pack_client_coords, pack_key_lparam, EncodedWindowMessage, WindowMessageAction,
-    MK_LBUTTON, MK_MBUTTON, MK_RBUTTON, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    MK_LBUTTON, MK_MBUTTON, MK_RBUTTON, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
+#[cfg(all(windows, feature = "windows_live"))]
+use fractalpus_cul::platform::dxgi_win::count_non_black_rgb_pixels;
 #[cfg(all(windows, feature = "windows_live"))]
 use fractalpus_cul::platform::input_win::{WinInputAction, WinInputLease, WinSendInputAdapter};
 #[cfg(all(windows, feature = "windows_live"))]
 use fractalpus_cul::platform::interrupt_win::{WinHumanInterruptSource, WinInterruptConfig};
 #[cfg(all(windows, feature = "windows_live"))]
+use fractalpus_cul::platform::uia_win::{run_uia_op_bounded, WinUiaBackend};
+#[cfg(all(windows, feature = "windows_live"))]
 use fractalpus_cul::platform::virtual_desktop_win::{
-    enum_active_desktop_windows, probe_desktop_matrix_capabilities, unavailable_watchable_info,
-    ForegroundCopilotController, SpawnedDesktopProcess, WatchableVirtualDesktopManager,
-    WinVirtualDesktop,
+    deliver_key_chord_to_hwnd, enum_active_desktop_windows_with_allowed_pids,
+    probe_desktop_matrix_capabilities, unavailable_watchable_info, ForegroundCopilotController,
+    SpawnedDesktopProcess, WatchableVirtualDesktopManager, WinVirtualDesktop,
 };
 use fractalpus_cul::seat::multi_surface::MultiSurfaceArbiter;
 use fractalpus_cul::world_state::virtual_desktop::{
@@ -74,8 +78,229 @@ const WM_CHAR: u32 = 0x0102;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WATCH_SHORTCUT_FORWARD: &str = "Win+Ctrl+Right";
 const WATCH_SHORTCUT_BACK: &str = "Win+Ctrl+Left";
-const DEFAULT_UIA_MAX_ELEMENTS: usize = 64;
 const DEFAULT_DRAG_STEPS: u16 = 10;
+const DEFAULT_UIA_TIMEOUT_MS: u64 = 1_500;
+const DEFAULT_CAPTURE_ROOT: &str = "D:/Fractalpus-ops";
+const CAPTURE_TEST_ROOT_ENV: &str = "FRACTALPUS_CUL_TEST_CAPTURE_ROOT";
+#[cfg(all(windows, feature = "windows_live"))]
+const LIVE_CAPTURE_IDLE_TTL: Duration = Duration::from_secs(60);
+
+#[cfg(any(test, all(windows, feature = "windows_live")))]
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+#[cfg(any(test, all(windows, feature = "windows_live")))]
+fn adler32(data: &[u8]) -> u32 {
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    for &b in data {
+        s1 = (s1 + u32::from(b)) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    (s2 << 16) | s1
+}
+
+#[cfg(any(test, all(windows, feature = "windows_live")))]
+fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    let mut crc_input = Vec::with_capacity(4 + data.len());
+    crc_input.extend_from_slice(chunk_type);
+    crc_input.extend_from_slice(data);
+    out.extend_from_slice(&crc32_ieee(&crc_input).to_be_bytes());
+}
+
+#[cfg(any(test, all(windows, feature = "windows_live")))]
+fn write_bgra_png(path: &Path, width: u32, height: u32, bgra: &[u8]) -> Result<(), String> {
+    let row_bytes = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| "capture_png_overflow".to_string())?;
+    let expected = row_bytes
+        .checked_mul(height as usize)
+        .ok_or_else(|| "capture_png_overflow".to_string())?;
+    if bgra.len() < expected || width == 0 || height == 0 {
+        return Err("capture_png_invalid_buffer".to_string());
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("capture_png_mkdir_failed:{e}"))?;
+        }
+    }
+
+    // Raw PNG scanlines: 1 filter byte (0) + width * 4 RGBA bytes per row.
+    let stride = 1 + row_bytes;
+    let mut raw = Vec::with_capacity(stride * (height as usize));
+    for y in 0..(height as usize) {
+        raw.push(0u8); // Filter type: None
+        let row_start = y * row_bytes;
+        for x in 0..(width as usize) {
+            let idx = row_start + x * 4;
+            let b = bgra[idx];
+            let g = bgra[idx + 1];
+            let r = bgra[idx + 2];
+            let a = bgra[idx + 3];
+            raw.push(r);
+            raw.push(g);
+            raw.push(b);
+            raw.push(a);
+        }
+    }
+
+    // Valid zlib stream using uncompressed (stored) DEFLATE blocks.
+    let mut zlib = Vec::with_capacity(raw.len() + 6 + (raw.len() / 65535 + 1) * 5);
+    zlib.push(0x78); // CMF: deflate, 32K window
+    zlib.push(0x01); // FLG: no preset dict, fastest
+    let mut offset = 0usize;
+    let max_block = 65535usize;
+    while offset < raw.len() {
+        let end = (offset + max_block).min(raw.len());
+        let is_last = end == raw.len();
+        let len = (end - offset) as u16;
+        let nlen = !len;
+        zlib.push(u8::from(is_last));
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&nlen.to_le_bytes());
+        zlib.extend_from_slice(&raw[offset..end]);
+        offset = end;
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 64);
+    png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.push(8); // bit depth
+    ihdr.push(6); // color type: RGBA
+    ihdr.push(0); // compression
+    ihdr.push(0); // filter
+    ihdr.push(0); // interlace
+    write_png_chunk(&mut png, b"IHDR", &ihdr);
+    write_png_chunk(&mut png, b"IDAT", &zlib);
+    write_png_chunk(&mut png, b"IEND", &[]);
+
+    std::fs::write(path, &png).map_err(|e| format!("capture_png_write_failed:{e}"))
+}
+
+fn is_reparse_or_symlink(path: &Path) -> Result<bool, String> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("capture_path_metadata_failed:{e}")),
+    };
+    if meta.file_type().is_symlink() {
+        return Ok(true);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn normalize_path_for_prefix(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    let stripped = s.strip_prefix("//?/").unwrap_or(&s);
+    if cfg!(windows) {
+        stripped.to_ascii_lowercase()
+    } else {
+        stripped.to_string()
+    }
+}
+
+fn path_is_within_root(candidate: &Path, root: &Path) -> bool {
+    let cand = normalize_path_for_prefix(candidate);
+    let root_s = normalize_path_for_prefix(root);
+    let root_trimmed = root_s.trim_end_matches('/');
+    if cand == root_trimmed {
+        return true;
+    }
+    let prefix = format!("{root_trimmed}/");
+    cand.starts_with(&prefix)
+}
+
+fn validate_capture_output_png_path(raw: &str) -> Result<PathBuf, String> {
+    if raw.trim().is_empty() || raw.contains('\0') {
+        return Err("capture_path_outside_allowed_root:empty_or_nul".to_string());
+    }
+    if raw.starts_with(r"\\") || raw.starts_with("//") {
+        return Err("capture_path_outside_allowed_root:unc_blocked".to_string());
+    }
+    let candidate = Path::new(raw);
+    for comp in candidate.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err("capture_path_traversal_blocked".to_string());
+        }
+    }
+
+    let allowed_root_raw = std::env::var(CAPTURE_TEST_ROOT_ENV)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_CAPTURE_ROOT.to_string());
+    let allowed_root_path = PathBuf::from(&allowed_root_raw);
+    let canonical_root = std::fs::canonicalize(&allowed_root_path).unwrap_or(allowed_root_path);
+
+    let full_candidate = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        return Err("capture_path_outside_allowed_root:relative_blocked".to_string());
+    };
+
+    // Walk existing ancestors up to (and checking) the target for symlinks/reparse points.
+    let mut existing_ancestor = full_candidate.clone();
+    let mut missing_suffix: Vec<std::ffi::OsString> = Vec::new();
+    while !existing_ancestor.exists() && !is_reparse_or_symlink(&existing_ancestor)? {
+        if let Some(name) = existing_ancestor.file_name() {
+            missing_suffix.push(name.to_os_string());
+        }
+        if !existing_ancestor.pop() {
+            return Err("capture_path_outside_allowed_root:no_existing_ancestor".to_string());
+        }
+    }
+
+    let mut check = existing_ancestor.clone();
+    loop {
+        if is_reparse_or_symlink(&check)? {
+            return Err("capture_path_symlink_blocked".to_string());
+        }
+        if !path_is_within_root(&check, &canonical_root) {
+            break;
+        }
+        if !check.pop() {
+            break;
+        }
+    }
+
+    let canonical_ancestor = std::fs::canonicalize(&existing_ancestor)
+        .map_err(|e| format!("capture_path_outside_allowed_root:{e}"))?;
+    let mut resolved = canonical_ancestor;
+    for part in missing_suffix.into_iter().rev() {
+        resolved.push(part);
+    }
+
+    if !path_is_within_root(&resolved, &canonical_root) {
+        return Err("capture_path_outside_allowed_root".to_string());
+    }
+    Ok(resolved)
+}
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -87,15 +312,17 @@ fn now_ms() -> u64 {
 #[cfg(all(windows, feature = "windows_live"))]
 struct LiveDesktopInner {
     desktop: WinVirtualDesktop,
-    processes: Vec<SpawnedDesktopProcess>,
+    processes: Mutex<Vec<SpawnedDesktopProcess>>,
 }
 
-// SAFETY: `LiveDesktopInner` is stored strictly inside `Mutex<HashMap<String, ManagedDesktopEntry>>`
-// on `DaemonState`, so all access is serialized by the mutex. `HDESK`, process, and Job Object
-// handles are process-global Win32 kernel objects safe to transfer and close across threads when
-// externally synchronized.
+// SAFETY: `LiveDesktopInner` is shared via `Arc<LiveDesktopInner>` so callers can drop the
+// global `managed_desktops` mutex before running blocking Win32/COM/UIA operations.
+// `processes` is guarded by its own `Mutex`, and `HDESK`, process, and Job Object handles are
+// process-global Win32 kernel objects safe to access across threads when synchronized.
 #[cfg(all(windows, feature = "windows_live"))]
 unsafe impl Send for LiveDesktopInner {}
+#[cfg(all(windows, feature = "windows_live"))]
+unsafe impl Sync for LiveDesktopInner {}
 
 struct DryRunDesktopState {
     next_pid: u32,
@@ -116,7 +343,7 @@ struct ManagedDesktopEntry {
     expires_at_ms: u64,
     dry_run: bool,
     #[cfg(all(windows, feature = "windows_live"))]
-    live: Option<LiveDesktopInner>,
+    live: Option<Arc<LiveDesktopInner>>,
     dry_state: Option<DryRunDesktopState>,
 }
 
@@ -128,8 +355,9 @@ impl ManagedDesktopEntry {
     fn terminate_all_processes(&mut self) -> Vec<u32> {
         let mut terminated = Vec::new();
         #[cfg(all(windows, feature = "windows_live"))]
-        if let Some(ref mut live) = self.live {
-            for mut proc in live.processes.drain(..) {
+        if let Some(ref live) = self.live {
+            let mut procs = live.processes.lock().unwrap_or_else(|p| p.into_inner());
+            for mut proc in procs.drain(..) {
                 let pid = proc.pid();
                 let _ = proc.terminate();
                 terminated.push(pid);
@@ -287,38 +515,10 @@ fn encode_universal_to_window_messages(action: &UniversalInputAction) -> Vec<Enc
             }]
         }
         UniversalInputAction::KeyChord { modifiers, vk } => {
-            let mut dedup = Vec::with_capacity(modifiers.len());
-            for &m in modifiers {
-                if m != 0 && m != *vk && !dedup.contains(&m) {
-                    dedup.push(m);
-                }
-            }
-            let mut msgs = Vec::with_capacity(dedup.len() * 2 + 2);
-            for &m in &dedup {
-                msgs.push(EncodedWindowMessage {
-                    msg: WM_KEYDOWN,
-                    wparam: m as usize,
-                    lparam: pack_key_lparam(1, 0, false, false, false),
-                });
-            }
-            msgs.push(EncodedWindowMessage {
-                msg: WM_KEYDOWN,
-                wparam: *vk as usize,
-                lparam: pack_key_lparam(1, 0, false, false, false),
-            });
-            msgs.push(EncodedWindowMessage {
-                msg: WM_KEYUP,
-                wparam: *vk as usize,
-                lparam: pack_key_lparam(1, 0, false, true, true),
-            });
-            for &m in dedup.iter().rev() {
-                msgs.push(EncodedWindowMessage {
-                    msg: WM_KEYUP,
-                    wparam: m as usize,
-                    lparam: pack_key_lparam(1, 0, false, true, true),
-                });
-            }
-            msgs
+            encode_action(&WindowMessageAction::KeyChord {
+                modifiers: modifiers.clone(),
+                vk: *vk,
+            })
         }
         UniversalInputAction::TypeUnicode { text } => {
             let lparam = pack_key_lparam(1, 0, false, false, false);
@@ -704,7 +904,54 @@ impl ActionChannelBackend for CuldActionBackend {
                 req.action
             ));
         }
-        Err("uia_invoke_live_unavailable".to_string())
+
+        #[cfg(all(windows, feature = "windows_live"))]
+        {
+            use fractalpus_cul::world_state::KillSwitch;
+
+            if self.kill_switch.is_engaged() {
+                return Err("kill_switch_engaged".to_string());
+            }
+            let sid = SurfaceId(req.surface_id);
+            if !self.allowlist.is_allowed(sid) {
+                return Err(format!("surface_not_allowed:{}", req.surface_id));
+            }
+            if req.surface_id == 0 {
+                return Err("invalid_hwnd".to_string());
+            }
+            let hwnd = req.surface_id as isize;
+            let action = req.action.clone();
+            let lower = action.to_ascii_lowercase();
+            let result_msg = run_uia_op_bounded(DEFAULT_UIA_TIMEOUT_MS, move || {
+                let backend = WinUiaBackend::new()?;
+                if let Some(val) = lower
+                    .strip_prefix("set_value:")
+                    .or_else(|| lower.strip_prefix("value:"))
+                {
+                    let orig_val = action
+                        .split_once(':')
+                        .map(|(_, v)| v)
+                        .unwrap_or(val);
+                    backend.set_value_target(hwnd, orig_val, None, None)?;
+                    Ok(format!("dispatched {action} via UiaValuePattern"))
+                } else if lower == "toggle" {
+                    backend.toggle_target(hwnd, None, None)?;
+                    Ok("dispatched toggle via UiaTogglePattern".to_string())
+                } else {
+                    backend.invoke_target(hwnd, None, None)?;
+                    Ok(format!("dispatched {action} via UiaInvokePattern"))
+                }
+            })
+            .map_err(|e| format!("uia_invoke_failed:{e}"))?;
+            self.uia_invoke_ops.fetch_add(1, Ordering::Relaxed);
+            self.last_surface_id.store(req.surface_id, Ordering::Relaxed);
+            Ok(result_msg)
+        }
+
+        #[cfg(not(all(windows, feature = "windows_live")))]
+        {
+            Err("windows_live_not_enabled".to_string())
+        }
     }
 }
 
@@ -788,6 +1035,7 @@ impl LockedWorldState {
 struct LiveCaptureEntry {
     source: fractalpus_cul::platform::WinDxgiDuplicationSource,
     tile_index: DirtyTileIndex,
+    last_used: Instant,
 }
 
 // SAFETY: `LiveCaptureEntry` is stored strictly inside `Mutex<HashMap<u64, LiveCaptureEntry>>`
@@ -828,6 +1076,8 @@ pub struct DaemonState {
     pub router_backend: Arc<CuldActionBackend>,
     router: ActionChannelRouter<SharedActionBackend>,
     kill_switch_path: RwLock<Option<PathBuf>>,
+    #[cfg(all(windows, feature = "windows_live"))]
+    session_interrupt_source: Mutex<WinHumanInterruptSource>,
     managed_desktops: Mutex<HashMap<String, ManagedDesktopEntry>>,
     #[cfg(all(windows, feature = "windows_live"))]
     live_captures: Mutex<HashMap<u64, LiveCaptureEntry>>,
@@ -839,6 +1089,14 @@ pub struct DaemonState {
 
 impl Drop for DaemonState {
     fn drop(&mut self) {
+        #[cfg(all(windows, feature = "windows_live"))]
+        {
+            let mut captures = self
+                .live_captures
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            captures.clear();
+        }
         let _ = self.cleanup_managed_desktops();
     }
 }
@@ -881,6 +1139,12 @@ impl DaemonState {
             router_backend,
             router,
             kill_switch_path: RwLock::new(None),
+            #[cfg(all(windows, feature = "windows_live"))]
+            session_interrupt_source: Mutex::new(WinHumanInterruptSource::new(WinInterruptConfig {
+                kill_switch_path: None,
+                env_kill_var: None,
+                monitor_last_input: true,
+            })),
             managed_desktops: Mutex::new(HashMap::new()),
             #[cfg(all(windows, feature = "windows_live"))]
             live_captures: Mutex::new(HashMap::new()),
@@ -894,8 +1158,44 @@ impl DaemonState {
     /// Configure an explicit filesystem kill-switch path checked before mutating desktop/input ops.
     pub fn set_kill_switch_path(&self, path: Option<PathBuf>) {
         if let Ok(mut guard) = self.kill_switch_path.write() {
-            *guard = path;
+            *guard = path.clone();
         }
+        #[cfg(all(windows, feature = "windows_live"))]
+        {
+            let mut src = self
+                .session_interrupt_source
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            *src = WinHumanInterruptSource::new(WinInterruptConfig {
+                kill_switch_path: path,
+                env_kill_var: None,
+                monitor_last_input: true,
+            });
+        }
+    }
+
+    #[cfg(all(windows, feature = "windows_live"))]
+    fn evict_stale_live_captures(&self) {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+        let mut captures = self
+            .live_captures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        captures.retain(|&hwnd_u64, entry| {
+            let hwnd = HWND(hwnd_u64 as usize as *mut core::ffi::c_void);
+            let alive = unsafe { IsWindow(hwnd).as_bool() };
+            alive && entry.last_used.elapsed() <= LIVE_CAPTURE_IDLE_TTL
+        });
+    }
+
+    #[cfg(all(windows, feature = "windows_live"))]
+    fn clear_live_captures(&self) {
+        let mut captures = self
+            .live_captures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        captures.clear();
     }
 
     fn resolve_kill_switch_path(&self) -> Option<PathBuf> {
@@ -923,6 +1223,8 @@ impl DaemonState {
 
     /// Terminate all managed desktop child processes and close all owned `HDESK` handles.
     pub fn cleanup_managed_desktops(&self) -> Vec<(String, Vec<u32>)> {
+        #[cfg(all(windows, feature = "windows_live"))]
+        self.clear_live_captures();
         let entries: Vec<(String, ManagedDesktopEntry)> = {
             let mut guard = self
                 .managed_desktops
@@ -1025,10 +1327,10 @@ impl DaemonState {
                     ttl_ms,
                     expires_at_ms,
                     dry_run: false,
-                    live: Some(LiveDesktopInner {
+                    live: Some(Arc::new(LiveDesktopInner {
                         desktop,
-                        processes: Vec::new(),
-                    }),
+                        processes: Mutex::new(Vec::new()),
+                    })),
                     dry_state: None,
                 }
             }
@@ -1066,6 +1368,68 @@ impl DaemonState {
         }
         #[cfg(not(all(windows, feature = "windows_live")))]
         let _ = (&args, &working_dir, wait_for_window_ms);
+
+        #[cfg(all(windows, feature = "windows_live"))]
+        let live_arc = {
+            let guard = self
+                .managed_desktops
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let entry = guard
+                .get(desktop_name)
+                .ok_or_else(|| "desktop_not_found".to_string())?;
+            if entry.is_expired(now_ms()) {
+                return Err("desktop_lease_expired".to_string());
+            }
+            if !entry.dry_run {
+                let live = entry
+                    .live
+                    .as_ref()
+                    .ok_or_else(|| "desktop_state_corrupt".to_string())?;
+                Some(Arc::clone(live))
+            } else {
+                None
+            }
+        };
+
+        #[cfg(all(windows, feature = "windows_live"))]
+        if let Some(live) = live_arc {
+            let mut spec = SpawnAppSpec::new(executable)
+                .with_args(args)
+                .with_wait_for_window_ms(wait_for_window_ms);
+            if let Some(dir) = working_dir {
+                spec = spec.with_working_dir(dir);
+            }
+            let proc = live
+                .desktop
+                .spawn_process(&spec)
+                .map_err(|e| format!("desktop_spawn_failed:{e}"))?;
+            let pid = proc.pid();
+            // Push BEFORE waiting so a window timeout never leaks the spawned child process,
+            // without holding the global `managed_desktops` lock.
+            {
+                let mut procs = live.processes.lock().unwrap_or_else(|p| p.into_inner());
+                procs.push(proc);
+            }
+            let win = live
+                .desktop
+                .wait_for_desktop_window(pid, spec.wait_for_window_ms)
+                .map_err(|e| format!("desktop_window_wait_failed:{e}"))?;
+            let window_count = live
+                .desktop
+                .enum_windows()
+                .map(|ws| ws.len())
+                .unwrap_or(1);
+            return Ok(json!({
+                "desktop_name": desktop_name,
+                "pid": pid,
+                "hwnd": win.hwnd,
+                "window_title": win.title,
+                "window_class": win.class_name,
+                "window_count": window_count,
+                "dry_run": false,
+            }));
+        }
 
         let mut guard = self
             .managed_desktops
@@ -1110,91 +1474,100 @@ impl DaemonState {
             }));
         }
 
-        #[cfg(all(windows, feature = "windows_live"))]
-        {
-            let mut spec = SpawnAppSpec::new(executable)
-                .with_args(args)
-                .with_wait_for_window_ms(wait_for_window_ms);
-            if let Some(dir) = working_dir {
-                spec = spec.with_working_dir(dir);
-            }
-            let live = entry
-                .live
-                .as_mut()
-                .ok_or_else(|| "desktop_state_corrupt".to_string())?;
-            let proc = live
-                .desktop
-                .spawn_process(&spec)
-                .map_err(|e| format!("desktop_spawn_failed:{e}"))?;
-            let pid = proc.pid();
-            // Push BEFORE waiting so a window timeout never leaks the spawned child process.
-            live.processes.push(proc);
-            let win = live
-                .desktop
-                .wait_for_desktop_window(pid, spec.wait_for_window_ms)
-                .map_err(|e| format!("desktop_window_wait_failed:{e}"))?;
-            let window_count = live
-                .desktop
-                .enum_windows()
-                .map(|ws| ws.len())
-                .unwrap_or(1);
-            Ok(json!({
-                "desktop_name": desktop_name,
-                "pid": pid,
-                "hwnd": win.hwnd,
-                "window_title": win.title,
-                "window_class": win.class_name,
-                "window_count": window_count,
-                "dry_run": false,
-            }))
-        }
-
-        #[cfg(not(all(windows, feature = "windows_live")))]
-        {
-            Err("windows_live_not_enabled".to_string())
-        }
+        Err("windows_live_not_enabled".to_string())
     }
 
     fn desktop_windows_inner(&self, desktop_name: &str) -> Result<Value, String> {
         if desktop_name.trim().is_empty() {
             return Err("bad_args".to_string());
         }
+        #[cfg(all(windows, feature = "windows_live"))]
+        let live_arc = {
+            let guard = self
+                .managed_desktops
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let entry = guard
+                .get(desktop_name)
+                .ok_or_else(|| "desktop_not_found".to_string())?;
+            if entry.is_expired(now_ms()) {
+                return Err("desktop_lease_expired".to_string());
+            }
+            if entry.dry_run {
+                let windows = entry
+                    .dry_state
+                    .as_ref()
+                    .map(|d| d.windows.clone())
+                    .unwrap_or_default();
+                return Ok(json!({
+                    "desktop_name": desktop_name,
+                    "windows": windows,
+                }));
+            }
+            let live = entry
+                .live
+                .as_ref()
+                .ok_or_else(|| "desktop_state_corrupt".to_string())?;
+            Arc::clone(live)
+        };
+        #[cfg(all(windows, feature = "windows_live"))]
+        {
+            let windows = live_arc
+                .desktop
+                .enum_windows()
+                .map_err(|e| format!("desktop_windows_failed:{e}"))?;
+            Ok(json!({
+                "desktop_name": desktop_name,
+                "windows": windows,
+            }))
+        }
+        #[cfg(not(all(windows, feature = "windows_live")))]
+        {
+            let guard = self
+                .managed_desktops
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let entry = guard
+                .get(desktop_name)
+                .ok_or_else(|| "desktop_not_found".to_string())?;
+            if entry.is_expired(now_ms()) {
+                return Err("desktop_lease_expired".to_string());
+            }
+            if entry.dry_run {
+                let windows = entry
+                    .dry_state
+                    .as_ref()
+                    .map(|d| d.windows.clone())
+                    .unwrap_or_default();
+                return Ok(json!({
+                    "desktop_name": desktop_name,
+                    "windows": windows,
+                }));
+            }
+            Err("windows_live_not_enabled".to_string())
+        }
+    }
+
+    #[cfg(all(windows, feature = "windows_live"))]
+    fn collect_allowed_sandbox_pids(&self) -> Vec<u32> {
         let guard = self
             .managed_desktops
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let entry = guard
-            .get(desktop_name)
-            .ok_or_else(|| "desktop_not_found".to_string())?;
-        if entry.is_expired(now_ms()) {
-            return Err("desktop_lease_expired".to_string());
-        }
-        let windows = if entry.dry_run {
-            entry
-                .dry_state
-                .as_ref()
-                .map(|d| d.windows.clone())
-                .unwrap_or_default()
-        } else {
+        let mut allowed = Vec::new();
+        for entry in guard.values() {
+            if let Some(ref dry) = entry.dry_state {
+                allowed.extend(dry.pids.iter().copied());
+            }
             #[cfg(all(windows, feature = "windows_live"))]
-            {
-                let live = entry
-                    .live
-                    .as_ref()
-                    .ok_or_else(|| "desktop_state_corrupt".to_string())?;
-                live.desktop
-                    .enum_windows()
-                    .map_err(|e| format!("desktop_windows_failed:{e}"))?
+            if let Some(ref live) = entry.live {
+                let procs = live.processes.lock().unwrap_or_else(|p| p.into_inner());
+                for p in procs.iter() {
+                    allowed.push(p.pid());
+                }
             }
-            #[cfg(not(all(windows, feature = "windows_live")))]
-            {
-                return Err("windows_live_not_enabled".to_string());
-            }
-        };
-        Ok(json!({
-            "desktop_name": desktop_name,
-            "windows": windows,
-        }))
+        }
+        allowed
     }
 
     fn active_windows_inner(
@@ -1209,8 +1582,10 @@ impl DaemonState {
         }
         #[cfg(all(windows, feature = "windows_live"))]
         {
-            let windows = enum_active_desktop_windows(title_contains, pid)
-                .map_err(|e| format!("active_windows_failed:{e}"))?;
+            let allowed_pids = self.collect_allowed_sandbox_pids();
+            let windows =
+                enum_active_desktop_windows_with_allowed_pids(title_contains, pid, &allowed_pids)
+                    .map_err(|e| format!("active_windows_failed:{e}"))?;
             Ok(json!({ "windows": windows }))
         }
         #[cfg(not(all(windows, feature = "windows_live")))]
@@ -1223,43 +1598,118 @@ impl DaemonState {
         &self,
         desktop_name: &str,
         hwnd: u64,
-    ) -> Result<DesktopCaptureSummary, String> {
+        output_png_path: Option<&str>,
+    ) -> Result<Value, String> {
         if desktop_name.trim().is_empty() || hwnd == 0 {
             return Err("bad_args".to_string());
         }
-        let guard = self
-            .managed_desktops
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let entry = guard
-            .get(desktop_name)
-            .ok_or_else(|| "desktop_not_found".to_string())?;
-        if entry.is_expired(now_ms()) {
-            return Err("desktop_lease_expired".to_string());
-        }
-        if entry.dry_run {
-            return Ok(DesktopCaptureSummary {
-                hwnd,
-                width: 0,
-                height: 0,
-                pixel_hash: "0x0000000000000000".to_string(),
-                byte_len: 0,
-                backend: "dry_run".to_string(),
-                non_zero_pixels: 0,
-            });
-        }
+        let validated_png_path = match output_png_path {
+            Some(raw) => Some(validate_capture_output_png_path(raw)?),
+            None => None,
+        };
+
         #[cfg(all(windows, feature = "windows_live"))]
-        {
+        let live_arc = {
+            let guard = self
+                .managed_desktops
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let entry = guard
+                .get(desktop_name)
+                .ok_or_else(|| "desktop_not_found".to_string())?;
+            if entry.is_expired(now_ms()) {
+                return Err("desktop_lease_expired".to_string());
+            }
+            if entry.dry_run {
+                let summary = DesktopCaptureSummary {
+                    hwnd,
+                    width: 0,
+                    height: 0,
+                    pixel_hash: "0x0000000000000000".to_string(),
+                    byte_len: 0,
+                    backend: "dry_run".to_string(),
+                    non_zero_pixels: 0,
+                };
+                let mut val = serde_json::to_value(&summary)
+                    .map_err(|e| format!("serialize_failed:{e}"))?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("non_black_rgb_pixels".to_string(), json!(0));
+                    if let Some(ref p) = validated_png_path {
+                        obj.insert(
+                            "output_png_path".to_string(),
+                            json!(p.to_string_lossy().into_owned()),
+                        );
+                    }
+                }
+                return Ok(val);
+            }
             let live = entry
                 .live
                 .as_ref()
                 .ok_or_else(|| "desktop_state_corrupt".to_string())?;
-            live.desktop
-                .capture_window(hwnd)
-                .map_err(|e| format!("desktop_capture_failed:{e}"))
+            Arc::clone(live)
+        };
+
+        #[cfg(all(windows, feature = "windows_live"))]
+        {
+            let (summary, bgra) = live_arc
+                .desktop
+                .capture_window_bgra(hwnd)
+                .map_err(|e| format!("desktop_capture_failed:{e}"))?;
+            let non_black_rgb = count_non_black_rgb_pixels(&bgra);
+            if non_black_rgb == 0 {
+                return Err("opaque_black_capture_frame".to_string());
+            }
+            let mut val =
+                serde_json::to_value(&summary).map_err(|e| format!("serialize_failed:{e}"))?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("non_black_rgb_pixels".to_string(), json!(non_black_rgb));
+                if let Some(ref p) = validated_png_path {
+                    write_bgra_png(p, summary.width, summary.height, &bgra)?;
+                    obj.insert(
+                        "output_png_path".to_string(),
+                        json!(p.to_string_lossy().into_owned()),
+                    );
+                }
+            }
+            Ok(val)
         }
+
         #[cfg(not(all(windows, feature = "windows_live")))]
         {
+            let guard = self
+                .managed_desktops
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let entry = guard
+                .get(desktop_name)
+                .ok_or_else(|| "desktop_not_found".to_string())?;
+            if entry.is_expired(now_ms()) {
+                return Err("desktop_lease_expired".to_string());
+            }
+            if entry.dry_run {
+                let summary = DesktopCaptureSummary {
+                    hwnd,
+                    width: 0,
+                    height: 0,
+                    pixel_hash: "0x0000000000000000".to_string(),
+                    byte_len: 0,
+                    backend: "dry_run".to_string(),
+                    non_zero_pixels: 0,
+                };
+                let mut val = serde_json::to_value(&summary)
+                    .map_err(|e| format!("serialize_failed:{e}"))?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("non_black_rgb_pixels".to_string(), json!(0));
+                    if let Some(ref p) = validated_png_path {
+                        obj.insert(
+                            "output_png_path".to_string(),
+                            json!(p.to_string_lossy().into_owned()),
+                        );
+                    }
+                }
+                return Ok(val);
+            }
             Err("windows_live_not_enabled".to_string())
         }
     }
@@ -1269,43 +1719,217 @@ impl DaemonState {
         desktop_name: &str,
         hwnd: u64,
         max_elements: usize,
+        timeout_ms: u64,
     ) -> Result<Value, String> {
         if desktop_name.trim().is_empty() || hwnd == 0 {
             return Err("bad_args".to_string());
         }
-        let guard = self
-            .managed_desktops
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let entry = guard
-            .get(desktop_name)
-            .ok_or_else(|| "desktop_not_found".to_string())?;
-        if entry.is_expired(now_ms()) {
-            return Err("desktop_lease_expired".to_string());
+        #[cfg(all(windows, feature = "windows_live"))]
+        let live_arc = {
+            let guard = self
+                .managed_desktops
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let entry = guard
+                .get(desktop_name)
+                .ok_or_else(|| "desktop_not_found".to_string())?;
+            if entry.is_expired(now_ms()) {
+                return Err("desktop_lease_expired".to_string());
+            }
+            if max_elements == 0 || entry.dry_run {
+                return Ok(json!({
+                    "desktop_name": desktop_name,
+                    "hwnd": hwnd,
+                    "elements": Vec::<UiaElementSummary>::new(),
+                    "uia_fallback_used": false,
+                    "uia_fallback_reason": Value::Null,
+                    "uia_timeout_ms": timeout_ms,
+                }));
+            }
+            let live = entry
+                .live
+                .as_ref()
+                .ok_or_else(|| "desktop_state_corrupt".to_string())?;
+            Arc::clone(live)
+        };
+        #[cfg(all(windows, feature = "windows_live"))]
+        {
+            let outcome = live_arc
+                .desktop
+                .probe_uia_with_metadata(hwnd, max_elements, timeout_ms)
+                .map_err(|e| format!("desktop_uia_probe_failed:{e}"))?;
+            Ok(json!({
+                "desktop_name": desktop_name,
+                "hwnd": hwnd,
+                "elements": outcome.elements,
+                "uia_fallback_used": outcome.uia_fallback_used,
+                "uia_fallback_reason": outcome.uia_fallback_reason,
+                "uia_timeout_ms": outcome.uia_timeout_ms,
+            }))
         }
-        let elements: Vec<UiaElementSummary> = if max_elements == 0 || entry.dry_run {
-            Vec::new()
+        #[cfg(not(all(windows, feature = "windows_live")))]
+        {
+            let guard = self
+                .managed_desktops
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let entry = guard
+                .get(desktop_name)
+                .ok_or_else(|| "desktop_not_found".to_string())?;
+            if entry.is_expired(now_ms()) {
+                return Err("desktop_lease_expired".to_string());
+            }
+            if max_elements == 0 || entry.dry_run {
+                return Ok(json!({
+                    "desktop_name": desktop_name,
+                    "hwnd": hwnd,
+                    "elements": Vec::<UiaElementSummary>::new(),
+                    "uia_fallback_used": false,
+                    "uia_fallback_reason": Value::Null,
+                    "uia_timeout_ms": timeout_ms,
+                }));
+            }
+            Err("windows_live_not_enabled".to_string())
+        }
+    }
+
+    fn desktop_uia_op_inner(&self, op: &str, params: &Value) -> Result<Value, String> {
+        if self.is_kill_switch_engaged() {
+            return Err("kill_switch_engaged".to_string());
+        }
+        let hwnd = params
+            .get("hwnd")
+            .and_then(|v| v.as_u64())
+            .filter(|&h| h != 0)
+            .ok_or_else(|| "invalid_hwnd".to_string())?;
+        let desktop_name = params
+            .get("desktop_name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(ToOwned::to_owned);
+        let _name = params
+            .get("name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let _automation_id = params
+            .get("automation_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let _value = if op == "uia_set_value" {
+            Some(
+                params
+                    .get("value")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "bad_args".to_string())?
+                    .to_owned(),
+            )
         } else {
-            #[cfg(all(windows, feature = "windows_live"))]
-            {
+            None
+        };
+        let timeout_ms = params
+            .get("timeout_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(DEFAULT_UIA_TIMEOUT_MS);
+
+        if self.dry_run {
+            if let Some(ref dname) = desktop_name {
+                let guard = self
+                    .managed_desktops
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                let entry = guard
+                    .get(dname)
+                    .ok_or_else(|| "desktop_not_found".to_string())?;
+                if entry.is_expired(now_ms()) {
+                    return Err("desktop_lease_expired".to_string());
+                }
+            }
+            return Ok(json!({
+                "ok": true,
+                "op": op,
+                "hwnd": hwnd,
+                "desktop_name": desktop_name,
+                "timeout_ms": timeout_ms,
+                "dry_run": true,
+            }));
+        }
+
+        #[cfg(all(windows, feature = "windows_live"))]
+        {
+            let live_opt = if let Some(ref dname) = desktop_name {
+                let guard = self
+                    .managed_desktops
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                let entry = guard
+                    .get(dname)
+                    .ok_or_else(|| "desktop_not_found".to_string())?;
+                if entry.is_expired(now_ms()) {
+                    return Err("desktop_lease_expired".to_string());
+                }
                 let live = entry
                     .live
                     .as_ref()
                     .ok_or_else(|| "desktop_state_corrupt".to_string())?;
-                live.desktop
-                    .probe_uia(hwnd, max_elements)
-                    .map_err(|e| format!("desktop_uia_probe_failed:{e}"))?
-            }
-            #[cfg(not(all(windows, feature = "windows_live")))]
-            {
-                return Err("windows_live_not_enabled".to_string());
-            }
-        };
-        Ok(json!({
-            "desktop_name": desktop_name,
-            "hwnd": hwnd,
-            "elements": elements,
-        }))
+                Some(Arc::clone(live))
+            } else {
+                None
+            };
+
+            let op_owned = op.to_string();
+            let exec = move || {
+                let _guard = match live_opt {
+                    Some(ref live) => Some(live.desktop.attach_current_thread()?),
+                    None => None,
+                };
+                let backend = WinUiaBackend::new()?;
+                let hwnd_isize = hwnd as isize;
+                match op_owned.as_str() {
+                    "uia_invoke" => backend.invoke_target(
+                        hwnd_isize,
+                        _automation_id.as_deref(),
+                        _name.as_deref(),
+                    ),
+                    "uia_set_value" => backend.set_value_target(
+                        hwnd_isize,
+                        _value.as_deref().unwrap_or(""),
+                        _automation_id.as_deref(),
+                        _name.as_deref(),
+                    ),
+                    "uia_toggle" => backend.toggle_target(
+                        hwnd_isize,
+                        _automation_id.as_deref(),
+                        _name.as_deref(),
+                    ),
+                    _ => Err(fractalpus_cul::platform::PlatformError::PermissionDenied(
+                        "unsupported_uia_op",
+                    )),
+                }
+            };
+            run_uia_op_bounded(timeout_ms, exec)
+                .map_err(|e| format!("{op}_failed:{e}"))?;
+            self.router_backend
+                .uia_invoke_ops
+                .fetch_add(1, Ordering::Relaxed);
+            self.router_backend
+                .last_surface_id
+                .store(hwnd, Ordering::Relaxed);
+            Ok(json!({
+                "ok": true,
+                "op": op,
+                "hwnd": hwnd,
+                "desktop_name": desktop_name,
+                "timeout_ms": timeout_ms,
+                "dry_run": false,
+            }))
+        }
+
+        #[cfg(not(all(windows, feature = "windows_live")))]
+        {
+            Err("windows_live_not_enabled".to_string())
+        }
     }
 
     fn desktop_close_inner(&self, desktop_name: &str) -> Result<Value, String> {
@@ -1323,6 +1947,8 @@ impl DaemonState {
         };
         let terminated_pids = entry.terminate_all_processes();
         drop(entry);
+        #[cfg(all(windows, feature = "windows_live"))]
+        self.evict_stale_live_captures();
         Ok(json!({
             "desktop_name": desktop_name,
             "closed": true,
@@ -1484,31 +2110,7 @@ impl DaemonState {
             match mode {
                 "isolated_desktop" => {
                     let dname = desktop_name.ok_or_else(|| "missing_desktop_name".to_string())?;
-                    let guard = self
-                        .managed_desktops
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner());
-                    let entry = guard
-                        .get(dname)
-                        .ok_or_else(|| "desktop_not_found".to_string())?;
-                    if entry.is_expired(now_ms()) {
-                        return Err("desktop_lease_expired".to_string());
-                    }
-                    let live = entry
-                        .live
-                        .as_ref()
-                        .ok_or_else(|| "desktop_state_corrupt".to_string())?;
-                    for msg in &encoded {
-                        if self.is_kill_switch_engaged() {
-                            return Err("kill_switch_engaged".to_string());
-                        }
-                        live.desktop
-                            .post_window_message(hwnd_u64, msg.msg, msg.wparam, msg.lparam)
-                            .map_err(|e| format!("isolated_post_message_failed:{e}"))?;
-                    }
-                }
-                "window_message" => {
-                    if let Some(dname) = desktop_name {
+                    let live = {
                         let guard = self
                             .managed_desktops
                             .lock()
@@ -1519,18 +2121,78 @@ impl DaemonState {
                         if entry.is_expired(now_ms()) {
                             return Err("desktop_lease_expired".to_string());
                         }
-                        let live = entry
-                            .live
-                            .as_ref()
-                            .ok_or_else(|| "desktop_state_corrupt".to_string())?;
+                        Arc::clone(
+                            entry
+                                .live
+                                .as_ref()
+                                .ok_or_else(|| "desktop_state_corrupt".to_string())?,
+                        )
+                    };
+                    if let UniversalInputAction::KeyChord { ref modifiers, vk } = universal_action {
+                        if self.is_kill_switch_engaged() {
+                            return Err("kill_switch_engaged".to_string());
+                        }
+                        live.desktop
+                            .deliver_key_chord(hwnd_u64, modifiers, vk)
+                            .map_err(|e| format!("isolated_key_chord_failed:{e}"))?;
+                    } else {
                         for msg in &encoded {
                             if self.is_kill_switch_engaged() {
                                 return Err("kill_switch_engaged".to_string());
                             }
                             live.desktop
                                 .post_window_message(hwnd_u64, msg.msg, msg.wparam, msg.lparam)
-                                .map_err(|e| format!("window_message_failed:{e}"))?;
+                                .map_err(|e| format!("isolated_post_message_failed:{e}"))?;
                         }
+                    }
+                }
+                "window_message" => {
+                    if let Some(dname) = desktop_name {
+                        let live = {
+                            let guard = self
+                                .managed_desktops
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner());
+                            let entry = guard
+                                .get(dname)
+                                .ok_or_else(|| "desktop_not_found".to_string())?;
+                            if entry.is_expired(now_ms()) {
+                                return Err("desktop_lease_expired".to_string());
+                            }
+                            Arc::clone(
+                                entry
+                                    .live
+                                    .as_ref()
+                                    .ok_or_else(|| "desktop_state_corrupt".to_string())?,
+                            )
+                        };
+                        if let UniversalInputAction::KeyChord { ref modifiers, vk } =
+                            universal_action
+                        {
+                            if self.is_kill_switch_engaged() {
+                                return Err("kill_switch_engaged".to_string());
+                            }
+                            live.desktop
+                                .deliver_key_chord(hwnd_u64, modifiers, vk)
+                                .map_err(|e| format!("window_message_key_chord_failed:{e}"))?;
+                        } else {
+                            for msg in &encoded {
+                                if self.is_kill_switch_engaged() {
+                                    return Err("kill_switch_engaged".to_string());
+                                }
+                                live.desktop
+                                    .post_window_message(hwnd_u64, msg.msg, msg.wparam, msg.lparam)
+                                    .map_err(|e| format!("window_message_failed:{e}"))?;
+                            }
+                        }
+                    } else if let UniversalInputAction::KeyChord { ref modifiers, vk } =
+                        universal_action
+                    {
+                        if self.is_kill_switch_engaged() {
+                            return Err("kill_switch_engaged".to_string());
+                        }
+                        deliver_key_chord_to_hwnd(hwnd_u64, modifiers, vk)
+                            .map_err(|e| format!("window_message_key_chord_failed:{e}"))?;
                     } else {
                         use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
                         use windows::Win32::UI::WindowsAndMessaging::{IsWindow, PostMessageW};
@@ -1555,12 +2217,11 @@ impl DaemonState {
                     }
                 }
                 "foreground_copilot" => {
-                    let interrupt_cfg = WinInterruptConfig {
-                        kill_switch_path: self.resolve_kill_switch_path(),
-                        env_kill_var: None,
-                        monitor_last_input: true,
-                    };
-                    let interrupt_src = WinHumanInterruptSource::new(interrupt_cfg);
+                    let interrupt_src = self
+                        .session_interrupt_source
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
                     let mut copilot =
                         ForegroundCopilotController::new(hwnd_u64, true, interrupt_src.clone());
                     copilot.check_ready().map_err(|e| format!("copilot_blocked:{e}"))?;
@@ -1697,6 +2358,7 @@ impl DaemonState {
         {
             use fractalpus_cul::platform::WinDxgiDuplicationSource;
 
+            self.evict_stale_live_captures();
             let tile_size = {
                 let guard = self.locked_ws.lock().unwrap_or_else(|p| p.into_inner());
                 guard.world.tile_size()
@@ -1706,7 +2368,10 @@ impl DaemonState {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             let entry = match captures.get_mut(&hwnd) {
-                Some(e) => e,
+                Some(e) => {
+                    e.last_used = Instant::now();
+                    e
+                }
                 None => {
                     let source = WinDxgiDuplicationSource::new_for_hwnd(
                         format!("hwnd:{hwnd}"),
@@ -1716,14 +2381,24 @@ impl DaemonState {
                     .map_err(|_| "invalid_hwnd".to_string())?;
                     let tile_index = DirtyTileIndex::new(tile_size)
                         .map_err(|e| format!("dirty_tile_init_failed:{e:?}"))?;
-                    captures.insert(hwnd, LiveCaptureEntry { source, tile_index });
+                    captures.insert(
+                        hwnd,
+                        LiveCaptureEntry {
+                            source,
+                            tile_index,
+                            last_used: Instant::now(),
+                        },
+                    );
                     captures.get_mut(&hwnd).expect("inserted capture entry")
                 }
             };
-            let pf = entry
-                .source
-                .capture_pixels()
-                .map_err(|e| format!("capture_failed:{e}"))?;
+            let pf = match entry.source.capture_pixels() {
+                Ok(pf) => pf,
+                Err(e) => {
+                    captures.remove(&hwnd);
+                    return Err(format!("capture_failed:{e}"));
+                }
+            };
             let backend = pf.backend.as_str();
             let dirty_rect_count = pf.dirty_rects.len();
             let width = pf.frame.width;
@@ -1774,6 +2449,7 @@ impl DaemonState {
             use fractalpus_cul::perception::snapshot::{SurfaceSnapshot, Transform2D};
             use fractalpus_cul::platform::WinDxgiDuplicationSource;
 
+            self.evict_stale_live_captures();
             let tile_size = {
                 let guard = self.locked_ws.lock().unwrap_or_else(|p| p.into_inner());
                 guard.world.tile_size()
@@ -1783,7 +2459,10 @@ impl DaemonState {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             let entry = match captures.get_mut(&hwnd) {
-                Some(e) => e,
+                Some(e) => {
+                    e.last_used = Instant::now();
+                    e
+                }
                 None => {
                     let source = WinDxgiDuplicationSource::new_for_hwnd(
                         format!("hwnd:{hwnd}"),
@@ -1793,14 +2472,24 @@ impl DaemonState {
                     .map_err(|_| "invalid_hwnd".to_string())?;
                     let tile_index = DirtyTileIndex::new(tile_size)
                         .map_err(|e| format!("dirty_tile_init_failed:{e:?}"))?;
-                    captures.insert(hwnd, LiveCaptureEntry { source, tile_index });
+                    captures.insert(
+                        hwnd,
+                        LiveCaptureEntry {
+                            source,
+                            tile_index,
+                            last_used: Instant::now(),
+                        },
+                    );
                     captures.get_mut(&hwnd).expect("inserted capture entry")
                 }
             };
-            let pf = entry
-                .source
-                .capture_pixels()
-                .map_err(|e| format!("capture_failed:{e}"))?;
+            let pf = match entry.source.capture_pixels() {
+                Ok(pf) => pf,
+                Err(e) => {
+                    captures.remove(&hwnd);
+                    return Err(format!("capture_failed:{e}"));
+                }
+            };
             let snapshot = SurfaceSnapshot {
                 session_id: 1,
                 permitted_scope: format!("window:{hwnd}"),
@@ -2248,11 +2937,11 @@ impl DaemonState {
                     (Some(d), Some(h)) => (d, h),
                     _ => return Self::json_err(&id, "bad_args"),
                 };
-                match self.desktop_capture_inner(desktop_name, hwnd) {
-                    Ok(summary) => match serde_json::to_value(summary) {
-                        Ok(val) => Self::json_ok(&id, val),
-                        Err(e) => Self::json_err(&id, &format!("serialize_failed:{e}")),
-                    },
+                let output_png_path = params
+                    .get("output_png_path")
+                    .and_then(|v| v.as_str());
+                match self.desktop_capture_inner(desktop_name, hwnd, output_png_path) {
+                    Ok(val) => Self::json_ok(&id, val),
                     Err(err) => Self::json_err(&id, &err),
                 }
             }
@@ -2265,13 +2954,23 @@ impl DaemonState {
                     _ => return Self::json_err(&id, "bad_args"),
                 };
                 let max_elements = match params.get("max_elements") {
-                    None | Some(Value::Null) => DEFAULT_UIA_MAX_ELEMENTS,
+                    None | Some(Value::Null) => usize::MAX,
                     Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
                         Some(m) => m,
                         None => return Self::json_err(&id, "bad_args"),
                     },
                 };
-                match self.desktop_uia_probe_inner(desktop_name, hwnd, max_elements) {
+                let timeout_ms = params
+                    .get("timeout_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(DEFAULT_UIA_TIMEOUT_MS);
+                match self.desktop_uia_probe_inner(desktop_name, hwnd, max_elements, timeout_ms) {
+                    Ok(val) => Self::json_ok(&id, val),
+                    Err(err) => Self::json_err(&id, &err),
+                }
+            }
+            "uia_invoke" | "uia_set_value" | "uia_toggle" => {
+                match self.desktop_uia_op_inner(op, params) {
                     Ok(val) => Self::json_ok(&id, val),
                     Err(err) => Self::json_err(&id, &err),
                 }
@@ -3111,9 +3810,31 @@ fn main() {
                 eprintln!("error: --ws-iters requires a positive integer");
                 std::process::exit(2);
             }
+            "--version" | "-V" => {
+                let want_json = args.iter().any(|a| a == "--json");
+                let windows_live = cfg!(all(windows, feature = "windows_live"));
+                if want_json {
+                    println!(
+                        "{}",
+                        json!({
+                            "binary": "culd",
+                            "version": "0.1.0",
+                            "windows_live": windows_live,
+                            "rpc_version": IPC_VERSION,
+                        })
+                    );
+                } else {
+                    println!("culd 0.1.0 (windows_live={windows_live}; rpc=v{IPC_VERSION})");
+                }
+                return;
+            }
+            "--json" if args.iter().any(|a| a == "--version" || a == "-V") => {
+                i += 1;
+                continue;
+            }
             "--help" | "-h" => {
                 println!(
-                    "Usage: culd [--bind <addr>] [--pipe \\\\.\\pipe\\<name>] [--kill-switch-path <path>] [--dry-run] [--bench [N]] [--ws-bench [--ws-writers N] [--ws-readers N] [--ws-iters N]]"
+                    "Usage: culd [--version|-V [--json]] [--bind <addr>] [--pipe \\\\.\\pipe\\<name>] [--kill-switch-path <path>] [--dry-run] [--bench [N]] [--ws-bench [--ws-writers N] [--ws-readers N] [--ws-iters N]]"
                 );
                 return;
             }
@@ -3195,6 +3916,9 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fractalpus_cul::platform::window_message::{
+        WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    };
 
     fn send_cmd(writer: &mut TcpStream, reader: &mut BufReader<TcpStream>, cmd: &str) -> String {
         writeln!(writer, "{cmd}").expect("write cmd");
@@ -3890,5 +4614,127 @@ mod tests {
         assert_eq!(uni.len(), 3);
         assert!(uni.iter().all(|m| m.msg == WM_CHAR));
         assert_eq!(uni[0].wparam, b'A' as usize);
+
+        // Alt+F4 must use WM_SYSKEYDOWN / WM_SYSKEYUP via WindowMessageAction::KeyChord
+        let alt_f4 = encode_universal_to_window_messages(&UniversalInputAction::KeyChord {
+            modifiers: vec![0x12], // VK_MENU (Alt)
+            vk: 0x73,              // VK_F4
+        });
+        assert_eq!(alt_f4.len(), 4);
+        assert_eq!(alt_f4[0].msg, WM_SYSKEYDOWN);
+        assert_eq!(alt_f4[1].msg, WM_SYSKEYDOWN);
+        assert_eq!(alt_f4[2].msg, WM_SYSKEYUP);
+        assert_eq!(alt_f4[3].msg, WM_SYSKEYUP);
+    }
+
+    #[test]
+    fn uia_v1_rpcs_and_probe_metadata_dry_run() {
+        let state = DaemonState::new_dry_run(DEFAULT_TILE_SIZE);
+        let created = call_json_state(
+            &state,
+            json!({"v": 1, "id": "dc", "op": "desktop_create", "params": {"lease_id": "uia1", "reason": "test", "ttl_ms": 60000}}),
+        );
+        assert_eq!(created["ok"], true);
+        let dname = created["result"]["desktop_name"].as_str().unwrap().to_string();
+
+        // desktop_uia_probe returns timeout/fallback metadata
+        let probe = call_json_state(
+            &state,
+            json!({"v": 1, "id": "up", "op": "desktop_uia_probe", "params": {"desktop_name": dname, "hwnd": 101}}),
+        );
+        assert_eq!(probe["ok"], true);
+        assert_eq!(probe["result"]["uia_fallback_used"], false);
+        assert!(probe["result"]["uia_fallback_reason"].is_null());
+        assert_eq!(probe["result"]["uia_timeout_ms"], DEFAULT_UIA_TIMEOUT_MS);
+
+        // uia_invoke, uia_set_value, uia_toggle dry-run
+        let inv = call_json_state(
+            &state,
+            json!({"v": 1, "id": "ui", "op": "uia_invoke", "params": {"hwnd": 101, "desktop_name": dname, "name": "OK"}}),
+        );
+        assert_eq!(inv["ok"], true);
+        assert_eq!(inv["result"]["op"], "uia_invoke");
+        assert_eq!(inv["result"]["dry_run"], true);
+
+        let missing_val = call_json_state(
+            &state,
+            json!({"v": 1, "id": "usv0", "op": "uia_set_value", "params": {"hwnd": 101}}),
+        );
+        assert_eq!(missing_val["ok"], false);
+        assert_eq!(missing_val["error"], "bad_args");
+
+        let sv = call_json_state(
+            &state,
+            json!({"v": 1, "id": "usv", "op": "uia_set_value", "params": {"hwnd": 101, "value": "hello", "timeout_ms": 2000}}),
+        );
+        assert_eq!(sv["ok"], true);
+        assert_eq!(sv["result"]["timeout_ms"], 2000);
+
+        let tog = call_json_state(
+            &state,
+            json!({"v": 1, "id": "ut", "op": "uia_toggle", "params": {"hwnd": 101, "automation_id": "chk1"}}),
+        );
+        assert_eq!(tog["ok"], true);
+        assert_eq!(tog["result"]["op"], "uia_toggle");
+
+        // Kill switch blocks all uia_* ops
+        state.router_backend.kill_switch.engage();
+        for op in ["uia_invoke", "uia_set_value", "uia_toggle"] {
+            let blocked = call_json_state(
+                &state,
+                json!({"v": 1, "id": op, "op": op, "params": {"hwnd": 101, "value": "x"}}),
+            );
+            assert_eq!(blocked["ok"], false);
+            assert_eq!(blocked["error"], "kill_switch_engaged");
+        }
+    }
+
+    #[test]
+    fn png_writer_and_capture_path_containment() {
+        let base = std::env::temp_dir().join(format!("fractalpus_culd_png_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("create test root");
+
+        // Write a 2x2 BGRA image and verify PNG signature + IHDR + IEND
+        let bgra: [u8; 16] = [
+            255, 0, 0, 255, // blue
+            0, 255, 0, 255, // green
+            0, 0, 255, 255, // red
+            255, 255, 255, 255, // white
+        ];
+        let png_path = base.join("sample.png");
+        write_bgra_png(&png_path, 2, 2, &bgra).expect("write_bgra_png");
+        let bytes = std::fs::read(&png_path).expect("read png");
+        assert_eq!(&bytes[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        assert_eq!(&bytes[12..16], b"IHDR");
+        assert!(bytes.windows(4).any(|w| w == b"IDAT"));
+        assert_eq!(&bytes[bytes.len() - 8..bytes.len() - 4], b"IEND");
+
+        // Validate containment rejections
+        let prev = std::env::var(CAPTURE_TEST_ROOT_ENV).ok();
+        std::env::set_var(CAPTURE_TEST_ROOT_ENV, &base);
+
+        let inside = base.join("nested").join("cap.png");
+        assert!(validate_capture_output_png_path(&inside.to_string_lossy()).is_ok());
+
+        let trav = format!("{}/../escape.png", base.to_string_lossy());
+        assert!(validate_capture_output_png_path(&trav)
+            .unwrap_err()
+            .contains("capture_path_traversal_blocked"));
+
+        assert!(validate_capture_output_png_path(r"\\server\share\cap.png")
+            .unwrap_err()
+            .contains("capture_path_outside_allowed_root"));
+
+        let outside = std::env::temp_dir().join("outside_cap.png");
+        assert!(validate_capture_output_png_path(&outside.to_string_lossy())
+            .unwrap_err()
+            .contains("capture_path_outside_allowed_root"));
+
+        match prev {
+            Some(v) => std::env::set_var(CAPTURE_TEST_ROOT_ENV, v),
+            None => std::env::remove_var(CAPTURE_TEST_ROOT_ENV),
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -762,4 +762,131 @@ mod windows_live {
         assert!(caps.tier1_isolated_hdesk);
         assert!(caps.tier3_foreground_copilot);
     }
+
+    #[test]
+    fn msix_windowsapps_path_guard() {
+        use fractalpus_cul::platform::virtual_desktop_win::is_msix_windowsapps_path;
+
+        assert!(is_msix_windowsapps_path(
+            r"C:\Program Files\WindowsApps\Microsoft.WindowsNotepad_1.0\Notepad\Notepad.exe"
+        ));
+        assert!(is_msix_windowsapps_path(
+            "C:/Program Files/windowsapps/pkg/app.exe"
+        ));
+        assert!(!is_msix_windowsapps_path(r"C:\Windows\System32\notepad.exe"));
+        assert!(!is_msix_windowsapps_path(r"C:\Windows\System32\charmap.exe"));
+
+        let seq = CLASS_SEQ.fetch_add(1, Ordering::Relaxed);
+        let lease_id = format!("matrix_msix_{}_{}", std::process::id(), seq);
+        let desktop_name =
+            format_isolated_desktop_name(&lease_id).expect("format_isolated_desktop_name failed");
+        let lease =
+            DesktopLeasePolicy::new("msix windowsapps guard", now_ms(), 60_000)
+                .expect("DesktopLeasePolicy failed");
+        let desktop = WinVirtualDesktop::create_isolated(&desktop_name, lease)
+            .expect("create_isolated failed");
+
+        let spec = SpawnAppSpec::new(
+            r"C:\Program Files\WindowsApps\Fake.App_1.0\app.exe",
+        );
+        let err = desktop
+            .spawn_process(&spec)
+            .expect_err("expected WindowsApps path to be rejected");
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("msix_windowsapps_escape_blocked"),
+            "expected msix_windowsapps_escape_blocked error, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn opaque_black_rgb_pixel_check() {
+        use fractalpus_cul::platform::dxgi_win::count_non_black_rgb_pixels;
+
+        assert_eq!(count_non_black_rgb_pixels(&[0, 0, 0, 255]), 0);
+        assert_eq!(count_non_black_rgb_pixels(&[0, 0, 0, 255, 0, 0, 0, 255]), 0);
+        assert_eq!(count_non_black_rgb_pixels(&[10, 0, 0, 255]), 1);
+    }
+
+    #[test]
+    fn desktop1_title_redaction_preserves_allowed_pids() {
+        use fractalpus_cul::platform::virtual_desktop_win::{
+            redact_external_window_titles, REDACTED_EXTERNAL_WINDOW_TITLE,
+        };
+        use fractalpus_cul::world_state::virtual_desktop::{DesktopWindowInfo, ScreenBounds};
+
+        let self_pid = std::process::id();
+        let allowed_pid = self_pid.wrapping_add(101);
+        let external_pid = self_pid.wrapping_add(202);
+
+        let sample = vec![
+            DesktopWindowInfo {
+                hwnd: 1,
+                pid: self_pid,
+                title: "self title".to_string(),
+                class_name: "cls".to_string(),
+                visible: true,
+                bounds: ScreenBounds::new(0, 0, 100, 100),
+            },
+            DesktopWindowInfo {
+                hwnd: 2,
+                pid: allowed_pid,
+                title: "allowed title".to_string(),
+                class_name: "cls".to_string(),
+                visible: true,
+                bounds: ScreenBounds::new(0, 0, 100, 100),
+            },
+            DesktopWindowInfo {
+                hwnd: 3,
+                pid: external_pid,
+                title: "secret external title".to_string(),
+                class_name: "cls".to_string(),
+                visible: true,
+                bounds: ScreenBounds::new(0, 0, 100, 100),
+            },
+        ];
+
+        let out = redact_external_window_titles(sample, &[allowed_pid]);
+        assert_eq!(out[0].title, "self title");
+        assert_eq!(out[1].title, "allowed title");
+        assert_eq!(out[2].title, REDACTED_EXTERNAL_WINDOW_TITLE);
+    }
+
+    #[test]
+    fn uia_probe_with_metadata_smoke() {
+        use fractalpus_cul::platform::virtual_desktop_win::{
+            UiaProbeOutcome, UIA_PROBE_TIMEOUT_MS,
+        };
+
+        let seq = CLASS_SEQ.fetch_add(1, Ordering::Relaxed);
+        let lease_id = format!("matrix_uia_meta_{}_{}", std::process::id(), seq);
+        let desktop_name =
+            format_isolated_desktop_name(&lease_id).expect("format_isolated_desktop_name failed");
+        let lease =
+            DesktopLeasePolicy::new("uia probe with metadata smoke", now_ms(), 60_000)
+                .expect("DesktopLeasePolicy failed");
+        let desktop = WinVirtualDesktop::create_isolated(&desktop_name, lease)
+            .expect("create_isolated failed");
+
+        let charmap = r"C:\Windows\System32\charmap.exe";
+        let notepad = r"C:\Windows\System32\notepad.exe";
+        let app_path = if Path::new(charmap).exists() {
+            charmap
+        } else {
+            notepad
+        };
+
+        let spec = SpawnAppSpec::new(app_path).with_wait_for_window_ms(10_000);
+        let mut proc = desktop.spawn_process(&spec).expect("spawn_process failed");
+        let win = desktop
+            .wait_for_desktop_window(proc.pid(), 10_000)
+            .expect("wait_for_desktop_window failed");
+
+        let outcome: UiaProbeOutcome = desktop
+            .probe_uia_with_metadata(win.hwnd, 32, UIA_PROBE_TIMEOUT_MS)
+            .expect("probe_uia_with_metadata failed");
+        let _ = &outcome;
+
+        proc.terminate().unwrap();
+    }
 }

@@ -29,6 +29,7 @@ import time
 from typing import Any
 
 from fractalpus.arena.singularity_arena import (
+    EXIT_REGRESSION,
     ReleaseRunReceipt,
     compare_release_receipts,
 )
@@ -58,9 +59,16 @@ _INACTIVE_SCAR_STATES: frozenset[str] = frozenset(
 )
 _GLOB_META_CHARS = frozenset("*?[")
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
+_ROLE_ID_RE = re.compile(r"^[a-z0-9_]+$")
 _REPO_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_:/\\])"
     r"((?:fractalpus|scripts|tests|docs|hooks|pcp|benchmarks|assets)/[A-Za-z0-9_.*?-]+(?:/[A-Za-z0-9_.*?-]+)*)"
+)
+_FRICTION_KEYWORD_GLOBS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("fractalpus bus", "org_bus"), "scripts/org_bus.py"),
+    (("pytest", "unittest"), "tests/**"),
+    (("gh ",), "scripts/gh_board.py"),
+    (("sleep_consolidation", "consolidation"), "fractalpus/consolidation/**"),
 )
 _DOMAIN_DEFAULT_GLOBS: dict[int, tuple[str, ...]] = {
     1: ("fractalpus/cli.py", "scripts/fractalpus_cli.py"),
@@ -544,6 +552,68 @@ def partition_disjoint_lanes(
 # ---------------------------------------------------------------------------
 
 
+def _glob_matches_repo(pattern: str, repo_path: Path) -> bool:
+    """Return True iff at least one real file or directory in ``repo_path`` matches ``pattern``."""
+    norm = normalize_glob(pattern)
+    if not norm or not repo_path.is_dir():
+        return False
+    if norm.startswith("/") or any(seg == ".." for seg in norm.split("/")):
+        return False
+    if norm == "**":
+        try:
+            next(repo_path.iterdir())
+            return True
+        except (StopIteration, OSError):
+            return False
+    if not _has_glob_meta(norm):
+        return (repo_path / norm).exists()
+    if norm.endswith("/**") and not _has_glob_meta(norm[:-3]):
+        base_dir = repo_path / norm[:-3]
+        if not base_dir.is_dir():
+            return False
+        try:
+            next(base_dir.iterdir())
+            return True
+        except (StopIteration, OSError):
+            return False
+    try:
+        for _ in repo_path.glob(norm):
+            return True
+    except (OSError, ValueError):
+        return False
+    return False
+
+
+def _ground_extracted_paths(
+    paths: Sequence[str],
+    repo_path: Path | None,
+) -> list[str]:
+    """Keep extracted repo paths; when ``repo_path`` is set, ground to existing paths or parent dirs."""
+    grounded: list[str] = []
+    seen: set[str] = set()
+    for raw in paths:
+        norm = normalize_glob(raw)
+        if not norm:
+            continue
+        if repo_path is None:
+            if norm not in seen:
+                seen.add(norm)
+                grounded.append(norm)
+            continue
+        if _glob_matches_repo(norm, repo_path):
+            if norm not in seen:
+                seen.add(norm)
+                grounded.append(norm)
+            continue
+        parts = norm.split("/")
+        if len(parts) >= 2 and not _has_glob_meta(norm):
+            parent_glob = f"{'/'.join(parts[:-1])}/**"
+            if _glob_matches_repo(parent_glob, repo_path) and parent_glob not in seen:
+                seen.add(parent_glob)
+                grounded.append(parent_glob)
+    return grounded
+
+
 def _extract_repo_paths(text: str) -> list[str]:
     if not text:
         return []
@@ -557,7 +627,11 @@ def _extract_repo_paths(text: str) -> list[str]:
     return found
 
 
-def _collect_arena_gaps(ops_path: Path) -> list[dict[str, Any]]:
+def _collect_arena_gaps(
+    ops_path: Path,
+    *,
+    repo_path: Path | None = None,
+) -> list[dict[str, Any]]:
     """Inspect arena trajectory/receipt files under ``ops_dir`` for open failures."""
     candidate_files: list[Path] = []
     arena_dir = ops_path / "arena"
@@ -586,8 +660,15 @@ def _collect_arena_gaps(ops_path: Path) -> list[dict[str, Any]]:
             return
         seen_gap_ids.add(gap_id)
         norm_globs = [normalize_glob(g) for g in owned_globs if normalize_glob(g)]
+        if repo_path is not None:
+            norm_globs = _ground_extracted_paths(norm_globs, repo_path)
         if not norm_globs:
-            norm_globs = list(_DOMAIN_DEFAULT_GLOBS.get(domain or 2, ("fractalpus/arena/**",)))
+            defaults = list(_DOMAIN_DEFAULT_GLOBS.get(domain or 2, ("fractalpus/arena/**",)))
+            norm_globs = (
+                [g for g in defaults if _glob_matches_repo(g, repo_path)]
+                if repo_path is not None
+                else defaults
+            )
         gaps.append(
             {
                 "gap_id": gap_id,
@@ -684,21 +765,31 @@ def _collect_arena_gaps(ops_path: Path) -> list[dict[str, Any]]:
     return gaps[:20]
 
 
-def _infer_friction_globs(signature: str, skeleton: str, fingerprint: str) -> list[str]:
+def _infer_friction_globs(
+    signature: str,
+    skeleton: str,
+    fingerprint: str,
+    *,
+    repo_path: Path | None = None,
+) -> list[str]:
+    del fingerprint  # Never fabricate non-existent ops/friction/* paths from fingerprints.
     extracted = _extract_repo_paths(f"{signature} {skeleton}")
-    if extracted:
-        return extracted
+    grounded = _ground_extracted_paths(extracted, repo_path)
+    if grounded:
+        return grounded
     combined = f"{signature} {skeleton}".lower()
-    if "fractalpus bus" in combined or "org_bus" in combined:
-        return [f"ops/friction/bus/{_slugify(fingerprint, 12)}.md"]
-    if "pytest" in combined or "unittest" in combined:
-        return [f"ops/friction/tests/{_slugify(fingerprint, 12)}.md"]
-    if "gh " in combined:
-        return [f"ops/friction/github/{_slugify(fingerprint, 12)}.md"]
-    return [f"ops/friction/general/{_slugify(fingerprint, 12)}.md"]
+    for keywords, candidate in _FRICTION_KEYWORD_GLOBS:
+        if any(kw in combined for kw in keywords):
+            if repo_path is not None and _glob_matches_repo(candidate, repo_path):
+                return [candidate]
+    return []
 
 
-def _collect_open_friction_specs(ops_path: Path) -> list[dict[str, Any]]:
+def _collect_open_friction_specs(
+    ops_path: Path,
+    *,
+    repo_path: Path | None = None,
+) -> list[dict[str, Any]]:
     """Collect open friction candidates and Friction-to-PR specs from ``ops_dir/runtime``."""
     specs: list[dict[str, Any]] = []
     runtime_dir = ops_path / "runtime"
@@ -718,10 +809,13 @@ def _collect_open_friction_specs(ops_path: Path) -> list[dict[str, Any]]:
             if isinstance(target_files, str):
                 target_files = [target_files]
             globs = [normalize_glob(str(p)) for p in target_files if normalize_glob(str(p))]
+            if repo_path is not None and globs:
+                globs = _ground_extracted_paths(globs, repo_path)
             if not globs:
-                globs = _extract_repo_paths(str(data.get("title") or data.get("summary") or ""))
-            if not globs:
-                globs = [f"ops/friction/specs/{_slugify(spec_id, 16)}.md"]
+                extracted = _extract_repo_paths(
+                    f"{data.get('title') or ''} {data.get('summary') or ''}"
+                )
+                globs = _ground_extracted_paths(extracted, repo_path)
             specs.append(
                 {
                     "spec_id": spec_id,
@@ -758,7 +852,7 @@ def _collect_open_friction_specs(ops_path: Path) -> list[dict[str, Any]]:
             sig = str(row.get("signature") or row.get("tool_name") or "unknown").strip()
             skel = str(row.get("command_skeleton") or row.get("command") or "").strip()
             sev = "P1" if count >= 3 else "P2"
-            globs = _infer_friction_globs(sig, skel, fp)
+            globs = _infer_friction_globs(sig, skel, fp, repo_path=repo_path)
             specs.append(
                 {
                     "spec_id": f"friction-{_slugify(fp, 16)}",
@@ -886,11 +980,14 @@ def generate_next_wave_plan(
     dry_run: bool = True,
     max_lanes: int = 12,
 ) -> dict[str, Any]:
-    """Synthesize a strictly disjoint, SHA-256-sealed ``next_wave_plan.json`` payload."""
-    del shift_report, repo_root  # Reserved for caller parity; reads strictly from ops_dir.
+    """Synthesize a strictly disjoint, repo-grounded, SHA-256-sealed ``next_wave_plan.json``."""
+    del shift_report  # Reserved for caller parity.
     ops_path = Path(ops_dir)
-    arena_gaps = _collect_arena_gaps(ops_path)
-    open_friction_specs = _collect_open_friction_specs(ops_path)
+    repo_path_raw = Path(repo_root) if repo_root is not None else None
+    repo_path = repo_path_raw if (repo_path_raw is not None and repo_path_raw.is_dir()) else None
+
+    arena_gaps = _collect_arena_gaps(ops_path, repo_path=repo_path)
+    open_friction_specs = _collect_open_friction_specs(ops_path, repo_path=repo_path)
     top_scars = _collect_top_scars(ops_path, graveyard_report)
     underperforming_slices = _collect_underperforming_slices(overlay_report)
 
@@ -929,8 +1026,8 @@ def generate_next_wave_plan(
 
     for scar in top_scars:
         globs = list(scar.get("owned_globs") or [])
-        if not globs:
-            globs = [f"ops/scars/{_slugify(str(scar['scar_id']), 20)}.md"]
+        if repo_path is not None and globs:
+            globs = _ground_extracted_paths(globs, repo_path)
         candidate_lanes.append(
             {
                 "lane_id": f"lane-scar-{_slugify(str(scar['scar_id']), 24)}",
@@ -947,24 +1044,71 @@ def generate_next_wave_plan(
         role_id = str(sl["role_id"])
         task_family = str(sl["task_family"])
         slug = f"{_slugify(role_id, 12)}-{_slugify(task_family, 14)}"
+        role_globs: list[str] = []
+        if _ROLE_ID_RE.fullmatch(role_id):
+            role_glob = f"pcp/roles/{role_id}.md"
+            if repo_path is None or _glob_matches_repo(role_glob, repo_path):
+                role_globs = [role_glob]
         candidate_lanes.append(
             {
                 "lane_id": f"lane-slice-{slug}",
                 "title": f"Improve {role_id}/{task_family} slice"[:120],
                 "source_kind": "role_slice",
                 "priority": "P1" if float(sl["severity_score"]) >= 1.0 else "P2",
-                "owned_globs": [f"pcp/overlays/{_slugify(role_id, 16)}_{_slugify(task_family, 16)}.md"],
+                "owned_globs": role_globs,
                 "rationale": "; ".join(sl.get("reasons") or ["Underperforming telemetry slice."]),
                 "recommended_role": _safe_recommended_role(role_id, default="researcher"),
             }
         )
 
-    proposed_lanes = partition_disjoint_lanes(candidate_lanes, max_lanes=max_lanes)
-    disjoint_ok, conflicts = verify_lanes_disjoint(proposed_lanes)
-    if not disjoint_ok:
-        raise RuntimeError(
-            f"Generated next_wave_plan failed disjointness check: {conflicts}"
+    ungrounded_candidates: list[dict[str, Any]] = []
+    if repo_path is not None:
+        grounded_candidates: list[dict[str, Any]] = []
+        for lane in candidate_lanes:
+            norm_globs = [
+                normalize_glob(str(g))
+                for g in (lane.get("owned_globs") or [])
+                if normalize_glob(str(g))
+            ]
+            ungrounded_globs = [g for g in norm_globs if not _glob_matches_repo(g, repo_path)]
+            is_grounded = bool(norm_globs) and len(ungrounded_globs) == 0
+            annotated = dict(lane)
+            annotated["owned_globs"] = norm_globs
+            annotated["globs_grounded"] = is_grounded
+            annotated["ungrounded_globs"] = ungrounded_globs
+            if is_grounded:
+                grounded_candidates.append(annotated)
+            else:
+                ungrounded_candidates.append(annotated)
+        proposed_lanes = partition_disjoint_lanes(grounded_candidates, max_lanes=max_lanes)
+        disjoint_ok, conflicts = verify_lanes_disjoint(proposed_lanes)
+        if not disjoint_ok:
+            raise RuntimeError(
+                f"Generated next_wave_plan failed disjointness check: {conflicts}"
+            )
+        any_proposed_ungrounded = any(
+            not bool(lane.get("globs_grounded", False)) for lane in proposed_lanes
         )
+        ungrounded_lane_count = len(ungrounded_candidates)
+        if any_proposed_ungrounded:
+            globs_grounded: bool | None = False
+            disjoint_verified = False
+        elif not proposed_lanes and ungrounded_lane_count > 0:
+            globs_grounded = False
+            disjoint_verified = True
+        else:
+            globs_grounded = True
+            disjoint_verified = True
+    else:
+        proposed_lanes = partition_disjoint_lanes(candidate_lanes, max_lanes=max_lanes)
+        disjoint_ok, conflicts = verify_lanes_disjoint(proposed_lanes)
+        if not disjoint_ok:
+            raise RuntimeError(
+                f"Generated next_wave_plan failed disjointness check: {conflicts}"
+            )
+        globs_grounded = None
+        ungrounded_lane_count = 0
+        disjoint_verified = True
 
     plan: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -975,7 +1119,10 @@ def generate_next_wave_plan(
         "top_scars": top_scars,
         "underperforming_role_slices": underperforming_slices,
         "proposed_lanes": proposed_lanes,
-        "disjoint_verified": True,
+        "globs_grounded": globs_grounded,
+        "ungrounded_lane_count": ungrounded_lane_count,
+        "ungrounded_candidates": ungrounded_candidates,
+        "disjoint_verified": disjoint_verified,
     }
     plan["plan_sha256"] = _sha256_canonical(plan)
     return plan
@@ -986,14 +1133,60 @@ def generate_next_wave_plan(
 # ---------------------------------------------------------------------------
 
 
+def _is_valid_arena_receipt(parsed: Any) -> bool:
+    return (
+        isinstance(parsed, dict)
+        and "domains" in parsed
+        and "aggregate_pass_rate" in parsed
+    )
+
+
 def _load_latest_arena_baseline(ops_path: Path) -> ReleaseRunReceipt | dict[str, Any] | None:
     arena_dir = ops_path / "arena"
     if not arena_dir.is_dir():
         return None
     for path in sorted(arena_dir.glob("*.json"), reverse=True):
         parsed = _read_json_safe(path)
-        if isinstance(parsed, dict) and "domains" in parsed and "aggregate_pass_rate" in parsed:
+        if _is_valid_arena_receipt(parsed):
             return parsed
+    return None
+
+
+def _load_candidate_arena_receipt(
+    ops_path: Path,
+    proposal: OverlayProposal,
+) -> dict[str, Any] | None:
+    """Locate a real candidate arena receipt matching this exact proposal."""
+    candidates_dir = ops_path / "arena" / "candidates"
+    if not candidates_dir.is_dir():
+        return None
+    expected_id = str(getattr(proposal, "overlay_id", "") or "").strip()
+    expected_sha = str(getattr(proposal, "instructions_sha256", "") or "").strip().lower()
+    if not expected_id or not expected_sha:
+        return None
+
+    preferred = candidates_dir / f"{expected_id}_{expected_sha[:12]}.json"
+    if preferred.is_file():
+        parsed = _read_json_safe(preferred)
+        if _is_valid_arena_receipt(parsed):
+            rec_id = parsed.get("overlay_id")
+            rec_sha = parsed.get("instructions_sha256")
+            if (rec_id is None or str(rec_id).strip() == expected_id) and (
+                rec_sha is None or str(rec_sha).strip().lower() == expected_sha
+            ):
+                return parsed
+
+    for path in sorted(candidates_dir.glob("*.json"), reverse=True):
+        if path == preferred:
+            continue
+        parsed = _read_json_safe(path)
+        if not _is_valid_arena_receipt(parsed):
+            continue
+        rec_id = str(parsed.get("overlay_id") or "").strip()
+        rec_sha = str(parsed.get("instructions_sha256") or "").strip().lower()
+        if rec_id == expected_id and rec_sha == expected_sha:
+            return parsed
+
     return None
 
 
@@ -1017,21 +1210,37 @@ def _build_arena_evaluator(
 
     if arena_mode == "full":
         baseline = _load_latest_arena_baseline(ops_path)
-        if baseline is not None:
 
-            def _full_baseline_eval(_proposal: OverlayProposal) -> Mapping[str, Any]:
-                comparison = compare_release_receipts(baseline, baseline)
+        def _full_eval(proposal: OverlayProposal) -> Mapping[str, Any]:
+            candidate = _load_candidate_arena_receipt(ops_path, proposal)
+            if baseline is not None and candidate is not None:
+                comparison = compare_release_receipts(baseline, candidate)
                 b_rate = float(baseline.get("aggregate_pass_rate", 0.0))
+                c_rate = float(candidate.get("aggregate_pass_rate", 0.0))
                 return {
                     "baseline_pass_rate": b_rate,
-                    "candidate_pass_rate": b_rate,
+                    "candidate_pass_rate": c_rate,
                     "regressed": bool(comparison.regressed),
                     "exit_code": int(comparison.exit_code),
-                    "evidence_class": "arena_baseline_receipt_verified",
+                    "evidence_class": "arena_candidate_receipt_verified",
                 }
+            return {
+                "baseline_pass_rate": (
+                    float(baseline.get("aggregate_pass_rate", 0.0))
+                    if isinstance(baseline, Mapping)
+                    else 0.0
+                ),
+                "candidate_pass_rate": 0.0,
+                "regressed": True,
+                "exit_code": EXIT_REGRESSION,
+                "evidence_class": "unverified_no_candidate_eval",
+                "reason": (
+                    "full_arena_unverified_no_candidate_eval: candidate proposal "
+                    "was not evaluated against baseline in holdout arena"
+                ),
+            }
 
-            return _full_baseline_eval
-        return None
+        return _full_eval
 
     # Default "fast": delegate to overlay_evolver's built-in singularity_arena holdout check.
     return None

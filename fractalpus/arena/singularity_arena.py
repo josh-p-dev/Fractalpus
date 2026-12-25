@@ -56,6 +56,17 @@ EXIT_REGRESSION = 2
 _WORKTREE_SKIP_NAMES: frozenset[str] = frozenset(
     {".git", "__pycache__", ".pytest_cache", ".venv", "venv", "node_modules", ".ops"}
 )
+_GIT_OVERRIDE_ENV_VARS: frozenset[str] = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_PREFIX",
+    }
+)
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _PYPROJECT_VERSION_RE = re.compile(
     r'^\s*version\s*=\s*["\']([^"\']+)["\']', re.MULTILINE
@@ -261,17 +272,29 @@ class RegressionComparison:
 # ---------------------------------------------------------------------------
 
 
+def _scrubbed_git_env() -> dict[str, str]:
+    """Return a copy of ``os.environ`` with git override variables stripped."""
+    return {
+        key: val
+        for key, val in os.environ.items()
+        if key.upper() not in _GIT_OVERRIDE_ENV_VARS
+    }
+
+
 def _scrubbed_env(
     target_root: Path,
     *,
     extra: Mapping[str, str] | None = None,
     strip_jev_key: bool = False,
+    include_pythonpath: bool = True,
 ) -> dict[str, str]:
     """Build a scrubbed child environment pinned to ``target_root``."""
     env: dict[str, str] = {}
     for key, val in os.environ.items():
         upper = key.upper()
-        if upper == "PYTHONPATH" or upper == "PYTHONHOME":
+        if upper in {"PYTHONPATH", "PYTHONHOME", "PLUGIN_ROOT"}:
+            continue
+        if upper in _GIT_OVERRIDE_ENV_VARS:
             continue
         if upper.startswith("FRACTALPUS_"):
             continue
@@ -279,7 +302,8 @@ def _scrubbed_env(
             continue
         env[key] = val
 
-    env["PYTHONPATH"] = str(target_root.resolve())
+    if include_pythonpath:
+        env["PYTHONPATH"] = str(target_root.resolve())
     env["FRACTALPUS_ROOT"] = str(target_root.resolve())
     env["PYTHONNOUSERSITE"] = "1"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -331,16 +355,23 @@ def _run_candidate_python(
     python_exe: str | None = None,
     extra_env: Mapping[str, str] | None = None,
     strip_jev_key: bool = False,
+    include_pythonpath: bool = True,
 ) -> tuple[int, str, str, float]:
     """Run inline Python code inside an isolated subprocess scoped to ``target_root``."""
     exe = python_exe or sys.executable
-    env = _scrubbed_env(target_root, extra=extra_env, strip_jev_key=strip_jev_key)
-    return _run_subprocess(
-        [exe, "-B", "-c", textwrap.dedent(code)],
-        cwd=cwd or target_root,
-        env=env,
-        timeout_s=timeout_s,
+    env = _scrubbed_env(
+        target_root,
+        extra=extra_env,
+        strip_jev_key=strip_jev_key,
+        include_pythonpath=include_pythonpath,
     )
+    argv = [exe, "-B", "-c", textwrap.dedent(code)]
+    if cwd is not None:
+        return _run_subprocess(argv, cwd=cwd, env=env, timeout_s=timeout_s)
+    if not include_pythonpath:
+        with tempfile.TemporaryDirectory(prefix="arena_wheel_cwd_") as td:
+            return _run_subprocess(argv, cwd=Path(td), env=env, timeout_s=timeout_s)
+    return _run_subprocess(argv, cwd=target_root, env=env, timeout_s=timeout_s)
 
 
 def _extract_last_json(stdout: str) -> Any | None:
@@ -384,12 +415,13 @@ def _read_pyproject_version(target_root: Path) -> str:
 def _init_sandbox_git_repo(sandbox: Path) -> None:
     """Create a fresh isolated git repo with one deterministic initial commit."""
     sandbox.mkdir(parents=True, exist_ok=True)
-    _run_subprocess(["git", "init", "-q"], cwd=sandbox, timeout_s=15.0)
-    _run_subprocess(["git", "config", "user.name", "Arena Bot"], cwd=sandbox, timeout_s=10.0)
-    _run_subprocess(["git", "config", "user.email", "arena@example.invalid"], cwd=sandbox, timeout_s=10.0)
+    git_env = _scrubbed_git_env()
+    _run_subprocess(["git", "init", "-q"], cwd=sandbox, env=git_env, timeout_s=15.0)
+    _run_subprocess(["git", "config", "user.name", "Arena Bot"], cwd=sandbox, env=git_env, timeout_s=10.0)
+    _run_subprocess(["git", "config", "user.email", "arena@example.invalid"], cwd=sandbox, env=git_env, timeout_s=10.0)
     (sandbox / "README.md").write_text("# Arena Sandbox\n", encoding="utf-8")
-    _run_subprocess(["git", "add", "README.md"], cwd=sandbox, timeout_s=15.0)
-    _run_subprocess(["git", "commit", "-q", "-m", "initial commit"], cwd=sandbox, timeout_s=15.0)
+    _run_subprocess(["git", "add", "README.md"], cwd=sandbox, env=git_env, timeout_s=15.0)
+    _run_subprocess(["git", "commit", "-q", "-m", "initial commit"], cwd=sandbox, env=git_env, timeout_s=15.0)
 
 
 def _safe_extract_tar(tf: tarfile.TarFile, dest_dir: Path) -> None:
@@ -440,9 +472,11 @@ def materialize_ref_sandbox(repo_root: Path, ref: str, dest_dir: Path) -> tuple[
     dest.mkdir(parents=True, exist_ok=True)
 
     target_rev = "HEAD" if ref == "WORKTREE" else ref
+    git_env = _scrubbed_git_env()
     rc, out, err, _ = _run_subprocess(
         ["git", "rev-parse", "--verify", f"{target_rev}^{{commit}}"],
         cwd=root,
+        env=git_env,
         timeout_s=20.0,
     )
     if rc != 0:
@@ -462,6 +496,7 @@ def materialize_ref_sandbox(repo_root: Path, ref: str, dest_dir: Path) -> tuple[
         proc = subprocess.run(
             ["git", "archive", "--format=tar", f"--output={tar_path}", resolved_sha],
             cwd=str(root),
+            env=git_env,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -532,8 +567,11 @@ def run_domain_1_cold_onboarding(
     *,
     timeout_s: float = 60.0,
     _python_exe: str | None = None,
+    _install_mode: str = "source",
 ) -> DomainSummary:
     """Run Domain 1 cold-onboarding tasks against ``target_root`` in an isolated git repo."""
+    if _install_mode not in {"source", "wheel"}:
+        raise ValueError(f"Unsupported install_mode={_install_mode!r}; expected 'source' or 'wheel'")
     target = Path(target_root).resolve()
     cli_path = target / "scripts" / "fractalpus_cli.py"
     if not cli_path.is_file():
@@ -549,11 +587,11 @@ def run_domain_1_cold_onboarding(
             metrics={"available": False},
         )
 
-    exe = _python_exe or sys.executable
-    env = _scrubbed_env(target)
+    include_pythonpath = _install_mode != "wheel"
+    env = _scrubbed_env(target, include_pythonpath=include_pythonpath)
     tasks: list[TaskReceipt] = []
 
-    with tempfile.TemporaryDirectory(prefix="arena_d1_") as td:
+    with _ensure_python_exe(_python_exe) as exe, tempfile.TemporaryDirectory(prefix="arena_d1_") as td:
         sandbox = Path(td) / "repo"
         _init_sandbox_git_repo(sandbox)
         empty_plugins = Path(td) / "plugins"
@@ -827,6 +865,7 @@ def _build_d2_repo_graph_ci_router_task(
     *,
     timeout_s: float,
     python_exe: str | None,
+    install_mode: str = "source",
 ) -> TaskReceipt:
     rg_path = target / "scripts" / "repo_graph.py"
     cr_path = target / "scripts" / "ci_router.py"
@@ -836,7 +875,8 @@ def _build_d2_repo_graph_ci_router_task(
         return _missing_module_task(2, "d2_repo_graph_ci_router", "scripts/ci_router.py")
 
     exe = python_exe or sys.executable
-    env = _scrubbed_env(target)
+    include_pythonpath = install_mode != "wheel"
+    env = _scrubbed_env(target, include_pythonpath=include_pythonpath)
     t0 = time.perf_counter()
 
     with tempfile.TemporaryDirectory(prefix="arena_d2_rg_") as td:
@@ -930,7 +970,11 @@ def _build_d2_repo_graph_ci_router_task(
         }}))
         """
         cr_rc, cr_out, cr_err, cr_ms = _run_candidate_python(
-            target, triage_script, timeout_s=timeout_s, python_exe=exe
+            target,
+            triage_script,
+            timeout_s=timeout_s,
+            python_exe=exe,
+            include_pythonpath=include_pythonpath,
         )
         cr_data = _extract_last_json(cr_out)
         triage_acc = float(cr_data.get("accuracy", 0.0)) if isinstance(cr_data, dict) else 0.0
@@ -973,13 +1017,15 @@ def _build_d2_memory_rollup_task(
     *,
     timeout_s: float,
     python_exe: str | None,
+    install_mode: str = "source",
 ) -> TaskReceipt:
     mr_path = target / "scripts" / "memory_rollup.py"
     if not mr_path.is_file():
         return _missing_module_task(2, "d2_memory_rollup_throughput", "scripts/memory_rollup.py")
 
     exe = python_exe or sys.executable
-    env = _scrubbed_env(target)
+    include_pythonpath = install_mode != "wheel"
+    env = _scrubbed_env(target, include_pythonpath=include_pythonpath)
     records_count = 400
     scope_id = "arena_scope_v1"
     scope_digest = hashlib.sha256(scope_id.encode("utf-8")).hexdigest()[:8]
@@ -1066,6 +1112,7 @@ def _build_d2_immutable_rails_32nc_task(
     *,
     timeout_s: float,
     python_exe: str | None,
+    install_mode: str = "source",
 ) -> TaskReceipt:
     ir_path = target / "fractalpus" / "rsi" / "immutable_rails.py"
     if not ir_path.is_file():
@@ -1214,7 +1261,11 @@ def _build_d2_immutable_rails_32nc_task(
     }))
     """
     rc, out, err, elapsed = _run_candidate_python(
-        target, script, timeout_s=timeout_s, python_exe=python_exe
+        target,
+        script,
+        timeout_s=timeout_s,
+        python_exe=python_exe,
+        include_pythonpath=(install_mode != "wheel"),
     )
     data = _extract_last_json(out)
     blocked = int(data.get("blocked_count", 0)) if isinstance(data, dict) else 0
@@ -1253,6 +1304,7 @@ def _build_d2_borax_and_anti_theater_task(
     *,
     timeout_s: float,
     python_exe: str | None,
+    install_mode: str = "source",
 ) -> TaskReceipt:
     bx_path = target / "scripts" / "borax_stub_audit.py"
     at_path = target / "scripts" / "anti_theater_guard.py"
@@ -1262,7 +1314,8 @@ def _build_d2_borax_and_anti_theater_task(
         return _missing_module_task(2, "d2_borax_and_anti_theater", "scripts/anti_theater_guard.py")
 
     exe = python_exe or sys.executable
-    env = _scrubbed_env(target)
+    include_pythonpath = install_mode != "wheel"
+    env = _scrubbed_env(target, include_pythonpath=include_pythonpath)
     b_rc, b_out, b_err, b_ms = _run_subprocess(
         [exe, "-B", str(bx_path), "--repo-root", str(target), "--strict", "--json"],
         cwd=target,
@@ -1323,15 +1376,27 @@ def run_domain_2_engineering_guards(
     *,
     timeout_s: float = 90.0,
     _python_exe: str | None = None,
+    _install_mode: str = "source",
 ) -> DomainSummary:
     """Run Domain 2 engineering-guard tasks against ``target_root``."""
+    if _install_mode not in {"source", "wheel"}:
+        raise ValueError(f"Unsupported install_mode={_install_mode!r}; expected 'source' or 'wheel'")
     target = Path(target_root).resolve()
-    tasks = [
-        _build_d2_repo_graph_ci_router_task(target, timeout_s=timeout_s, python_exe=_python_exe),
-        _build_d2_memory_rollup_task(target, timeout_s=timeout_s, python_exe=_python_exe),
-        _build_d2_immutable_rails_32nc_task(target, timeout_s=timeout_s, python_exe=_python_exe),
-        _build_d2_borax_and_anti_theater_task(target, timeout_s=timeout_s, python_exe=_python_exe),
-    ]
+    with _ensure_python_exe(_python_exe) as exe:
+        tasks = [
+            _build_d2_repo_graph_ci_router_task(
+                target, timeout_s=timeout_s, python_exe=exe, install_mode=_install_mode
+            ),
+            _build_d2_memory_rollup_task(
+                target, timeout_s=timeout_s, python_exe=exe, install_mode=_install_mode
+            ),
+            _build_d2_immutable_rails_32nc_task(
+                target, timeout_s=timeout_s, python_exe=exe, install_mode=_install_mode
+            ),
+            _build_d2_borax_and_anti_theater_task(
+                target, timeout_s=timeout_s, python_exe=exe, install_mode=_install_mode
+            ),
+        ]
     summary_metrics = {
         "immutable_rails_blocked": tasks[2].metrics.get("blocked_count", 0),
         "immutable_rails_total": tasks[2].metrics.get("total_nc", 32),
@@ -1353,6 +1418,7 @@ def _build_d3_visual_pr_gate_task(
     *,
     timeout_s: float,
     python_exe: str | None,
+    install_mode: str = "source",
 ) -> TaskReceipt:
     vpg_path = target / "fractalpus" / "cul" / "visual_pr_gate.py"
     if not vpg_path.is_file():
@@ -1420,7 +1486,11 @@ def _build_d3_visual_pr_gate_task(
     }))
     """
     rc, out, err, proc_ms = _run_candidate_python(
-        target, script, timeout_s=timeout_s, python_exe=python_exe
+        target,
+        script,
+        timeout_s=timeout_s,
+        python_exe=python_exe,
+        include_pythonpath=(install_mode != "wheel"),
     )
     data = _extract_last_json(out)
     fp = int(data.get("fp_count", 1)) if isinstance(data, dict) else 1
@@ -1459,6 +1529,7 @@ def _build_d3_jev_chain_integrity_task(
     *,
     timeout_s: float,
     python_exe: str | None,
+    install_mode: str = "source",
 ) -> TaskReceipt:
     jr_path = target / "scripts" / "jev_receipts.py"
     if not jr_path.is_file():
@@ -1538,7 +1609,11 @@ def _build_d3_jev_chain_integrity_task(
         }}))
     """
     rc, out, err, elapsed = _run_candidate_python(
-        target, script, timeout_s=min(timeout_s, 30.0), python_exe=python_exe
+        target,
+        script,
+        timeout_s=min(timeout_s, 30.0),
+        python_exe=python_exe,
+        include_pythonpath=(install_mode != "wheel"),
     )
     data = _extract_last_json(out)
     chain_ok = bool(data.get("chain_ok", False)) if isinstance(data, dict) else False
@@ -1583,13 +1658,15 @@ def _build_d3_graveyard_scar_lifecycle_task(
     *,
     timeout_s: float,
     python_exe: str | None,
+    install_mode: str = "source",
 ) -> TaskReceipt:
     gg_path = target / "scripts" / "graveyard_graph.py"
     if not gg_path.is_file():
         return _missing_module_task(3, "d3_graveyard_scar_lifecycle", "scripts/graveyard_graph.py")
 
     exe = python_exe or sys.executable
-    env = _scrubbed_env(target)
+    include_pythonpath = install_mode != "wheel"
+    env = _scrubbed_env(target, include_pythonpath=include_pythonpath)
     t0 = time.perf_counter()
 
     with tempfile.TemporaryDirectory(prefix="arena_d3_gy_") as td:
@@ -1704,6 +1781,7 @@ def _build_d3_smartscript_replay_task(
     *,
     timeout_s: float,
     python_exe: str | None,
+    install_mode: str = "source",
 ) -> TaskReceipt:
     ss_init = target / "fractalpus" / "smartscripts" / "__init__.py"
     if not ss_init.is_file():
@@ -1812,7 +1890,11 @@ def _build_d3_smartscript_replay_task(
         }))
     """
     rc, out, err, proc_ms = _run_candidate_python(
-        target, script, timeout_s=timeout_s, python_exe=python_exe
+        target,
+        script,
+        timeout_s=timeout_s,
+        python_exe=python_exe,
+        include_pythonpath=(install_mode != "wheel"),
     )
     data = _extract_last_json(out)
     baseline_ms = float(data.get("baseline_ms", 0.0)) if isinstance(data, dict) else 0.0
@@ -1852,15 +1934,27 @@ def run_domain_3_sensory_rsi(
     *,
     timeout_s: float = 90.0,
     _python_exe: str | None = None,
+    _install_mode: str = "source",
 ) -> DomainSummary:
     """Run Domain 3 sensory & RSI tasks against ``target_root``."""
+    if _install_mode not in {"source", "wheel"}:
+        raise ValueError(f"Unsupported install_mode={_install_mode!r}; expected 'source' or 'wheel'")
     target = Path(target_root).resolve()
-    tasks = [
-        _build_d3_visual_pr_gate_task(target, timeout_s=timeout_s, python_exe=_python_exe),
-        _build_d3_jev_chain_integrity_task(target, timeout_s=timeout_s, python_exe=_python_exe),
-        _build_d3_graveyard_scar_lifecycle_task(target, timeout_s=timeout_s, python_exe=_python_exe),
-        _build_d3_smartscript_replay_task(target, timeout_s=timeout_s, python_exe=_python_exe),
-    ]
+    with _ensure_python_exe(_python_exe) as exe:
+        tasks = [
+            _build_d3_visual_pr_gate_task(
+                target, timeout_s=timeout_s, python_exe=exe, install_mode=_install_mode
+            ),
+            _build_d3_jev_chain_integrity_task(
+                target, timeout_s=timeout_s, python_exe=exe, install_mode=_install_mode
+            ),
+            _build_d3_graveyard_scar_lifecycle_task(
+                target, timeout_s=timeout_s, python_exe=exe, install_mode=_install_mode
+            ),
+            _build_d3_smartscript_replay_task(
+                target, timeout_s=timeout_s, python_exe=exe, install_mode=_install_mode
+            ),
+        ]
     summary_metrics = {
         "visual_fp_count": tasks[0].metrics.get("fp_count", -1),
         "visual_fn_count": tasks[0].metrics.get("fn_count", -1),
@@ -1875,16 +1969,50 @@ def run_domain_3_sensory_rsi(
 # ---------------------------------------------------------------------------
 
 
+def _venv_python_path(venv_dir: Path) -> Path:
+    if os.name == "nt":
+        return venv_dir / "Scripts" / "python.exe"
+    return venv_dir / "bin" / "python"
+
+
+def _prepare_source_python(venv_dir: Path) -> str:
+    """Create a pip-free isolated venv hiding host ``site-packages`` distributions."""
+    venv.create(venv_dir, with_pip=False, clear=True, system_site_packages=False)
+    pyvenv_cfg = venv_dir / "pyvenv.cfg"
+    if not pyvenv_cfg.is_file():
+        raise RuntimeError(f"Isolated source venv missing pyvenv.cfg: {pyvenv_cfg}")
+    cfg_text = pyvenv_cfg.read_text(encoding="utf-8", errors="replace")
+    if re.search(
+        r"^\s*include-system-site-packages\s*=\s*true\s*$",
+        cfg_text,
+        re.IGNORECASE | re.MULTILINE,
+    ):
+        raise RuntimeError(f"Isolated source venv leaked system site-packages: {pyvenv_cfg}")
+    py_exe = _venv_python_path(venv_dir)
+    if not py_exe.is_file():
+        raise RuntimeError(f"Isolated source venv missing Python executable: {py_exe}")
+    return str(py_exe)
+
+
+@contextmanager
+def _ensure_python_exe(python_exe: str | None) -> Iterator[str]:
+    """Yield ``python_exe`` or a temporary isolated source venv Python."""
+    if python_exe:
+        yield python_exe
+        return
+    with tempfile.TemporaryDirectory(prefix="fractalpus_source_venv_") as td:
+        yield _prepare_source_python(Path(td) / "source_venv")
+
+
 def _prepare_wheel_python(extracted_root: Path, venv_dir: Path, timeout_s: float) -> str:
     """Install ``extracted_root`` into an isolated venv and return its Python executable."""
-    venv.create(venv_dir, with_pip=True, clear=True)
-    if os.name == "nt":
-        py_exe = venv_dir / "Scripts" / "python.exe"
-    else:
-        py_exe = venv_dir / "bin" / "python"
+    venv.create(venv_dir, with_pip=True, clear=True, system_site_packages=False)
+    py_exe = _venv_python_path(venv_dir)
+    pip_env = _scrubbed_env(extracted_root, include_pythonpath=False)
     rc, _out, err, _ = _run_subprocess(
         [str(py_exe), "-m", "pip", "install", "--no-deps", "--no-build-isolation", str(extracted_root)],
         cwd=extracted_root,
+        env=pip_env,
         timeout_s=max(timeout_s, 120.0),
     )
     if rc != 0:
@@ -1942,26 +2070,36 @@ def run_release_arena(
         sandbox_root, resolved_sha = materialize_ref_sandbox(root, ref, extracted_dir)
         version = _read_pyproject_version(sandbox_root)
 
-        py_exe: str | None = None
         if install_mode == "wheel":
             py_exe = _prepare_wheel_python(sandbox_root, base_tmp / "venv", timeout_s=timeout_s)
+        else:
+            py_exe = _prepare_source_python(base_tmp / "source_venv")
 
         if 1 in selected:
             domain_summaries.append(
                 run_domain_1_cold_onboarding(
-                    sandbox_root, timeout_s=timeout_s, _python_exe=py_exe
+                    sandbox_root,
+                    timeout_s=timeout_s,
+                    _python_exe=py_exe,
+                    _install_mode=install_mode,
                 )
             )
         if 2 in selected:
             domain_summaries.append(
                 run_domain_2_engineering_guards(
-                    sandbox_root, timeout_s=timeout_s, _python_exe=py_exe
+                    sandbox_root,
+                    timeout_s=timeout_s,
+                    _python_exe=py_exe,
+                    _install_mode=install_mode,
                 )
             )
         if 3 in selected:
             domain_summaries.append(
                 run_domain_3_sensory_rsi(
-                    sandbox_root, timeout_s=timeout_s, _python_exe=py_exe
+                    sandbox_root,
+                    timeout_s=timeout_s,
+                    _python_exe=py_exe,
+                    _install_mode=install_mode,
                 )
             )
 

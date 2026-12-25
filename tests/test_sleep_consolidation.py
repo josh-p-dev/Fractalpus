@@ -54,7 +54,9 @@ from fractalpus.consolidation.overlay_evolver import (
 from fractalpus.consolidation.reflex_harvester import (
     DEFAULT_SCAR_TTL_DAYS,
     DEFAULT_SCAR_TTL_WAVES,
+    PROVENANCE_DRY_RUN_PREVIEW,
     PROVENANCE_LIVE,
+    PROVENANCE_SHADOW_DRY_RUN,
     SCHEMA_VERSION as RH_SCHEMA_VERSION,
     CompiledSmartScriptCandidate,
     GraveyardHarvestReport,
@@ -392,6 +394,8 @@ def test_public_constants_and_dataclasses() -> None:
     assert DEFAULT_SCAR_TTL_DAYS == 14
     assert DEFAULT_SCAR_TTL_WAVES == 3
     assert PROVENANCE_LIVE == "live_execution"
+    assert PROVENANCE_DRY_RUN_PREVIEW == "dry_run_preview"
+    assert PROVENANCE_SHADOW_DRY_RUN == "shadow_dry_run"
 
     for cls in (
         HarvestedScar,
@@ -1038,18 +1042,44 @@ def test_trace_compiler_canonical_and_general_workflow_synthesis(tmp_path: Path)
     assert any(sid not in {"hygiene-preflight", "worktree-cleanup"} for sid in skill_ids)
 
 
-def test_provenance_live_lf_hashes_and_shadow_parity_pass(tmp_path: Path) -> None:
+def test_provenance_live_lf_hashes_and_shadow_parity_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     ops_dir = tmp_path / ".ops"
     ops_dir.mkdir()
     traces_file = _rh_build_hygiene_traces(ops_dir / "cognitive_traces.jsonl", sessions=3)
 
-    report = compile_traces_to_smartscripts(
+    real_run = subprocess.run
+
+    def _forbid_subprocess(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError(f"subprocess.run must not be called during dry_run: {args!r}")
+
+    monkeypatch.setattr(subprocess, "run", _forbid_subprocess)
+    dry_report = compile_traces_to_smartscripts(
         ops_dir, repo_root=tmp_path, traces_path=traces_file, dry_run=True
     )
-    assert report.candidates_compiled >= 1
-    assert report.candidates_shadow_verified == report.candidates_compiled
-    for cand in report.candidates:
-        assert cand["provenance"] == PROVENANCE_LIVE
+    assert dry_report.candidates_compiled >= 1
+    assert dry_report.candidates_shadow_verified == 0
+    for cand in dry_report.candidates:
+        assert cand["provenance"] == PROVENANCE_DRY_RUN_PREVIEW
+        assert cand["shadow_verified"] is False
+        assert _HEX64_RE.match(cand["script_sha256"])
+        assert _HEX64_RE.match(cand["manifest_sha256"])
+        if "script_source" in cand and isinstance(cand["script_source"], str):
+            assert "\r\n" not in cand["script_source"]
+
+    monkeypatch.setattr(subprocess, "run", real_run)
+    live_report = compile_traces_to_smartscripts(
+        ops_dir,
+        repo_root=tmp_path,
+        traces_path=traces_file,
+        smartscripts_dir=ops_dir / "smartscripts",
+        dry_run=False,
+    )
+    assert live_report.candidates_compiled >= 1
+    assert live_report.candidates_shadow_verified == live_report.candidates_compiled
+    for cand in live_report.candidates:
+        assert cand["provenance"] == PROVENANCE_SHADOW_DRY_RUN
         assert cand["shadow_verified"] is True
         assert _HEX64_RE.match(cand["script_sha256"])
         assert _HEX64_RE.match(cand["manifest_sha256"])
@@ -1068,6 +1098,7 @@ def test_shadow_parity_gate_rejects_failing_or_nondeterministic_candidate(
     ops_dir.mkdir()
     traces_file = _rh_build_hygiene_traces(ops_dir / "cognitive_traces.jsonl", sessions=3)
 
+    dry_calls = 0
     call_count = 0
     real_run = subprocess.run
 
@@ -1083,11 +1114,27 @@ def test_shadow_parity_gate_rejects_failing_or_nondeterministic_candidate(
             return subprocess.CompletedProcess(cmd, returncode=0, stdout="not-json", stderr="")
         return real_run(cmd, *args, **kwargs)
 
-    monkeypatch.setattr(subprocess, "run", _fake_run)
+    def _count_dry_run_calls(*args: Any, **kwargs: Any) -> Any:
+        nonlocal dry_calls
+        dry_calls += 1
+        raise AssertionError("dry_run=True must not invoke subprocess.run")
 
-    report = compile_traces_to_smartscripts(
+    monkeypatch.setattr(subprocess, "run", _count_dry_run_calls)
+    dry_report = compile_traces_to_smartscripts(
         ops_dir, repo_root=tmp_path, traces_path=traces_file, dry_run=True
     )
+    assert dry_calls == 0
+    assert dry_report.candidates_shadow_verified == 0
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    report = compile_traces_to_smartscripts(
+        ops_dir,
+        repo_root=tmp_path,
+        traces_path=traces_file,
+        smartscripts_dir=ops_dir / "smartscripts",
+        dry_run=False,
+    )
+    assert call_count >= 1
     assert report.candidates_shadow_verified == 0
     assert report.candidates_rejected >= 1
     assert report.rejected_reasons
@@ -1146,7 +1193,7 @@ def test_materialize_smartscripts_store_integrity_and_preserves_pre_pr_verify(
         manifest, manifest_path, script_path = store.load_manifest(skill_id)
         loaded = SmartScriptManifest.load(manifest_path)
         assert loaded.verify_integrity(script_path) == (True, "ok")
-        assert loaded.provenance == PROVENANCE_LIVE
+        assert loaded.provenance == PROVENANCE_SHADOW_DRY_RUN
 
         raw_script = script_path.read_bytes()
         assert b"\r\n" not in raw_script
@@ -2537,12 +2584,18 @@ def test_generate_next_wave_plan_combines_sources_and_resolves_overlaps(
         "top_scars",
         "underperforming_role_slices",
         "proposed_lanes",
+        "globs_grounded",
+        "ungrounded_lane_count",
+        "ungrounded_candidates",
         "disjoint_verified",
         "plan_sha256",
     ):
         assert key in plan
 
     assert plan["dry_run"] is True
+    assert plan["globs_grounded"] is None
+    assert plan["ungrounded_lane_count"] == 0
+    assert plan["ungrounded_candidates"] == []
     assert len(plan["arena_gaps"]) >= 2
     spec_ids = {s["spec_id"] for s in plan["open_friction_specs"]}
     assert "spec-overlap" in spec_ids
@@ -2566,12 +2619,105 @@ def test_generate_next_wave_plan_combines_sources_and_resolves_overlaps(
     for lane in lanes:
         assert required_lane_keys.issubset(set(lane.keys()))
         assert len(lane["owned_globs"]) >= 1
+        for glob_pat in lane["owned_globs"]:
+            assert not glob_pat.startswith("ops/friction/")
+            assert not glob_pat.startswith("pcp/overlays/")
+
+    slice_lanes = [lane for lane in lanes if lane["source_kind"] == "role_slice"]
+    assert slice_lanes and slice_lanes[0]["owned_globs"] == ["pcp/roles/builder.md"]
 
     assert plan["disjoint_verified"] is True
     ok, conflicts = verify_lanes_disjoint(lanes)
     assert ok is True, f"Unexpected glob conflicts: {conflicts}"
     assert _HEX64_RE.match(plan["plan_sha256"])
     assert plan["plan_sha256"] == _se_canonical_sha256(plan, "plan_sha256")
+
+
+def test_generate_next_wave_plan_grounds_paths_with_repo_root(
+    tmp_path: Path,
+) -> None:
+    from fractalpus.consolidation.sleep_engine import generate_next_wave_plan
+
+    ops_dir = tmp_path / ".ops"
+    _write_jsonl(
+        ops_dir / "runtime" / "friction_candidates.jsonl",
+        [
+            {
+                "signature": "run_command:pytest",
+                "command_skeleton": "pytest -q tests/test_missing_xyz.py",
+                "status": "open",
+            },
+            {
+                "signature": "run_command:bus",
+                "command_skeleton": "fractalpus bus status",
+                "status": "open",
+            },
+            {
+                "signature": "run_command:rumor",
+                "command_skeleton": "echo totally_ungrounded",
+                "status": "open",
+            },
+        ],
+    )
+    _se_write_json(
+        ops_dir / "runtime" / "friction_specs" / "spec_fake_path.json",
+        {
+            "spec_id": "spec-fake-path",
+            "title": "Nonexistent target",
+            "status": "open",
+            "severity": "P1",
+            "owned_globs": ["docs/nonexistent_dir_xyz/fake.md"],
+        },
+    )
+    overlay_report = {
+        "slices_mined": [
+            {
+                "role_id": "builder",
+                "task_family": "testing",
+                "n_attempts": 5,
+                "severity_score": 1.3,
+                "reasons": ["first_pass_merge_rate<0.85"],
+            }
+        ]
+    }
+
+    plan = generate_next_wave_plan(
+        ops_dir,
+        overlay_report=overlay_report,
+        repo_root=REPO_ROOT,
+        dry_run=True,
+    )
+    assert plan["globs_grounded"] is True
+    assert plan["disjoint_verified"] is True
+    assert plan["ungrounded_lane_count"] >= 2
+
+    proposed_globs = [g for lane in plan["proposed_lanes"] for g in lane["owned_globs"]]
+    assert "pcp/roles/builder.md" in proposed_globs
+    assert "tests/**" in proposed_globs
+    assert "scripts/org_bus.py" in proposed_globs
+    for g in proposed_globs:
+        assert not g.startswith("ops/friction/")
+        assert not g.startswith("pcp/overlays/")
+        assert "nonexistent_dir_xyz" not in g
+    for lane in plan["proposed_lanes"]:
+        assert lane["globs_grounded"] is True
+        assert lane["ungrounded_globs"] == []
+
+    ungrounded_ids = {c["lane_id"] for c in plan["ungrounded_candidates"]}
+    assert "lane-spec-fake-path" in ungrounded_ids
+    for c in plan["ungrounded_candidates"]:
+        assert c["globs_grounded"] is False
+
+    # Ungrounded-only starvation marks top-level globs_grounded=False.
+    starved_ops = tmp_path / ".ops_starved"
+    _write_jsonl(
+        starved_ops / "runtime" / "friction_candidates.jsonl",
+        [{"signature": "run_command:noop", "command_skeleton": "echo noop", "status": "open"}],
+    )
+    starved_plan = generate_next_wave_plan(starved_ops, repo_root=REPO_ROOT, dry_run=True)
+    assert starved_plan["proposed_lanes"] == []
+    assert starved_plan["ungrounded_lane_count"] == 1
+    assert starved_plan["globs_grounded"] is False
 
 
 def test_sleep_engine_invalid_arena_mode_raises(tmp_path: Path) -> None:
@@ -2778,7 +2924,10 @@ def test_sleep_engine_apply_negative_ledger_and_full_arena_mode(
 ) -> None:
     from fractalpus.consolidation.sleep_engine import run_sleep_consolidation
 
-    ops_dir, shifts_dir, _a1, _a2, _reg = _se_seed_realistic_env(tmp_path)
+    # (a) Fail closed when no candidate arena receipt exists for the proposal in full mode.
+    ops_unverified, shifts_unverified, _a1, _a2, _reg = _se_seed_realistic_env(
+        tmp_path / "no_cand"
+    )
     valid_prop = _oe_make_proposal(
         proposal_id="prop-full-valid",
         overlay_id="builder_full_valid_v1",
@@ -2794,6 +2943,74 @@ def test_sleep_engine_apply_negative_ledger_and_full_arena_mode(
         instructions=rail_instructions,
     )
 
+    unverified_receipt = run_sleep_consolidation(
+        ops_unverified,
+        shifts_unverified,
+        repo_root=REPO_ROOT,
+        dry_run=False,
+        arena_mode="full",
+        extra_proposals=[valid_prop, rail_prop],
+    )
+    assert unverified_receipt["arena_mode"] == "full"
+    assert unverified_receipt["all_gates_ok"] is True
+
+    evals_unverified = {
+        ev["overlay_id"]: ev for ev in unverified_receipt["overlays"]["evaluations"]
+    }
+    assert evals_unverified["builder_full_valid_v1"]["approved"] is False
+    assert evals_unverified["builder_full_valid_v1"]["arena_regressed"] is True
+    assert evals_unverified["builder_full_valid_v1"]["exit_code"] == EXIT_REGRESSION
+    assert (
+        evals_unverified["builder_full_valid_v1"]["evidence_class"]
+        == "unverified_no_candidate_eval"
+    )
+
+    overlays_unverified = _read_jsonl(
+        ops_unverified / "specialization" / "overlays.jsonl"
+    )
+    assert not any(r["overlay_id"] == "builder_full_valid_v1" for r in overlays_unverified)
+
+    neg_unverified = _read_jsonl(ops_unverified / "negative_ledger.jsonl")
+    assert any(
+        r["overlay_id"] == "builder_full_valid_v1"
+        and r["arena_regressed"] is True
+        and r["exit_code"] == EXIT_REGRESSION
+        and "unverified_no_candidate_eval" in r["rejection_reason"]
+        for r in neg_unverified
+    )
+    assert any(
+        r["overlay_id"] == "builder_full_rail_bad_v1" and r["exit_code"] == 3
+        for r in neg_unverified
+    )
+
+    # (b) Genuine promotion when a matching non-regressing candidate receipt exists.
+    ops_dir, shifts_dir, _b1, _b2, _breg = _se_seed_realistic_env(tmp_path / "with_cand")
+    cand_filename = f"{valid_prop.overlay_id}_{valid_prop.instructions_sha256[:12]}.json"
+    _se_write_json(
+        ops_dir / "arena" / "candidates" / cand_filename,
+        {
+            "schema_version": "1.0",
+            "ref": f"candidate:{valid_prop.overlay_id}",
+            "resolved_sha": "2" * 40,
+            "overlay_id": valid_prop.overlay_id,
+            "instructions_sha256": valid_prop.instructions_sha256,
+            "aggregate_pass_rate": 0.5,
+            "critical_checks_ok": True,
+            "domains": [
+                {
+                    "domain": 2,
+                    "tasks_total": 2,
+                    "tasks_passed": 1,
+                    "pass_rate": 0.5,
+                    "tasks": [
+                        {"task_id": "ok-task", "passed": True},
+                        {"task_id": "rsi-gap-task", "passed": False},
+                    ],
+                }
+            ],
+        },
+    )
+
     receipt = run_sleep_consolidation(
         ops_dir,
         shifts_dir,
@@ -2804,6 +3021,13 @@ def test_sleep_engine_apply_negative_ledger_and_full_arena_mode(
     )
     assert receipt["arena_mode"] == "full"
     assert receipt["all_gates_ok"] is True
+
+    evals_verified = {ev["overlay_id"]: ev for ev in receipt["overlays"]["evaluations"]}
+    assert evals_verified["builder_full_valid_v1"]["approved"] is True
+    assert (
+        evals_verified["builder_full_valid_v1"]["evidence_class"]
+        == "arena_candidate_receipt_verified"
+    )
 
     overlays_rows = _read_jsonl(ops_dir / "specialization" / "overlays.jsonl")
     assert any(r["overlay_id"] == "builder_full_valid_v1" for r in overlays_rows)

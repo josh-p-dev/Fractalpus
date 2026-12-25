@@ -799,6 +799,13 @@ _PACKAGING_METADATA_FILES = {
     "plugin.json",
     "CHANGELOG.md",
 }
+ALWAYS_ON_INVARIANT_TESTS: tuple[str, ...] = (
+    "tests/test_no_sys_path_mutations.py",
+    "tests/test_packaging_and_hygiene.py",
+    "tests/test_hook_contract_parity.py",
+    "tests/test_ops_config_override_isolation.py",
+    "tests/test_release_parity_workflow.py",
+)
 _PACKAGING_METADATA_TESTS = (
     "tests/test_packaging_and_hygiene.py",
     "tests/test_wave4_onboarding_hygiene.py",
@@ -1822,6 +1829,10 @@ def select_impacted_tests(
     rationale = str(inc_result.get("rationale") or "")
 
     targets: set[str] = set(selected_tests) | set(fast_targets)
+    if changed_py:
+        for invariant_test in ALWAYS_ON_INVARIANT_TESTS:
+            if (root / invariant_test).is_file():
+                targets.add(invariant_test)
     showcase_test = root / "tests" / "test_svg_readme_showcase.py"
     for path_str in remaining_files:
         if path_str.endswith(".svg") and showcase_test.is_file():

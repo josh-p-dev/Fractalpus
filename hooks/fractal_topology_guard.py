@@ -2275,9 +2275,9 @@ _GIT_GLOBAL_OPTS = (
 )
 
 _COS_OPS_CMD_RE = re.compile(
-    rf"^(?:\$[A-Za-z_][A-Za-z0-9_]*\s*=|"
-    rf"(?:set-location|cd|pushd|popd|rg|pytest|ls|dir|cat|type|head|tail|pwd|whoami|echo|write-output|write-host|"
-    rf"select-string|get-content|get-childitem|get-item|test-path|measure-object)(?:\s|$)|"
+    rf"^(?:(?:set-location|cd|pushd|popd|rg|pytest|ls|dir|cat|type|head|tail|pwd|whoami|echo|write-output|write-host|"
+    rf"select-string|select-object|sort-object|format-table|format-list|convertfrom-json|convertto-json|out-string|"
+    rf"get-content|get-childitem|get-item|test-path|measure-object)(?:\s|$)|"
     rf"gh\s+(?:pr\s+(?:merge|view|checks|list)|issue|run|release)(?:\s|$)|"
     rf"git\s+{_GIT_GLOBAL_OPTS}(?:pull(?:\s+[^;&|]+)?\s+--ff-only|pull\s+--ff-only|tag|worktree\s+(?:remove|prune)|branch\s+-D|status|log|diff|show|add|commit|push)(?:\s|$)|"
     rf"{_COS_FP_BIN}\s+{_COS_FRACTALPUS_SUBCMDS}(?:\s|$)|"
@@ -2299,10 +2299,50 @@ _GIT_PUSH_ORIGIN_TAG_RE = re.compile(
     rf"(?:(?:refs/tags/)?v[^\s:;&|]+|(?:refs/heads/)?(?:release/[^\s:;&|]+|chore/release-[^\s:;&|]+))\s*$",
     re.IGNORECASE,
 )
+_GIT_PUSH_DELETE_BRANCH = r"(?!-)(?!.*\.\.)(?!.*(?:/\.|\.$|\.lock$))[A-Za-z0-9._/-]+"
+_GIT_PUSH_ORIGIN_DELETE_RE = re.compile(
+    rf"^\s*git\s+{_GIT_GLOBAL_OPTS}push\s+"
+    rf"(?:origin\s+(?:--delete|-d)|(?:--delete|-d)\s+origin)\s+"
+    rf"(?P<del_branch>{_GIT_PUSH_DELETE_BRANCH})\s*$",
+    re.IGNORECASE,
+)
 _GIT_PUSH_FORBIDDEN_RE = re.compile(
     r"(?:--force(?:-with-lease|-if-includes)?|(?:^|\s)-[a-zA-Z]*f[a-zA-Z]*\b|\b(?:main|master)\b|:)",
     re.IGNORECASE,
 )
+_PROTECTED_BRANCH_NAMES: frozenset[str] = frozenset({"main", "master", "head"})
+
+_COS_MAX_WRAPPER_DEPTH = 6
+_COS_ASSIGN_RE = re.compile(r"^\s*\$[A-Za-z_][A-Za-z0-9_]*\s*=(?!=)(?P<rhs>.*)$", re.DOTALL)
+_COS_FOREACH_RE = re.compile(r"^foreach-object(?=\s|\{|$)", re.IGNORECASE)
+_COS_WHERE_RE = re.compile(r"^where-object(?=\s|\{|$)", re.IGNORECASE)
+_COS_IF_KW_RE = re.compile(r"^(?:if|elseif)(?=\s|\()", re.IGNORECASE)
+_COS_ELSE_KW_RE = re.compile(r"^else(?=\s|\{|$)", re.IGNORECASE)
+_COS_UNSAFE_CMD_WORD_RE = re.compile(
+    r"(?<![A-Za-z0-9_./\\-])"
+    r"(?:invoke-expression|iex|set-content|add-content|out-file|new-item|remove-item|"
+    r"clear-content|copy-item|move-item|rename-item|set-item|tee-object)"
+    r"(?![A-Za-z0-9_./\\-])",
+    re.IGNORECASE,
+)
+_COS_PS_VAR_ATOM_RE = re.compile(
+    r"^\$(?:\?|\$|\^|env:[A-Za-z_][A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_]*)"
+    r"(?:\.[A-Za-z_][A-Za-z0-9_]*)*$",
+    re.IGNORECASE,
+)
+_COS_NUM_ATOM_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+_COS_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
+_COS_COMP_OPS: frozenset[str] = frozenset({
+    "-eq", "-ne", "-gt", "-lt", "-ge", "-le",
+    "-ceq", "-cne", "-cgt", "-clt", "-cge", "-cle",
+    "-ieq", "-ine", "-igt", "-ilt", "-ige", "-ile",
+    "-like", "-notlike", "-clike", "-cnotlike", "-ilike", "-inotlike",
+    "-match", "-notmatch", "-cmatch", "-cnotmatch", "-imatch", "-inotmatch",
+    "-in", "-notin", "-contains", "-notcontains",
+    "-cin", "-cnotin", "-ccontains", "-cnotcontains",
+    "-iin", "-inotin", "-icontains", "-inotcontains",
+})
+_COS_LOGIC_OPS: frozenset[str] = frozenset({"-and", "-or", "-xor"})
 
 
 def _strip_quoted_msg_args(cmd_text: str) -> str:
@@ -2319,27 +2359,775 @@ def _strip_quoted_msg_args(cmd_text: str) -> str:
     return _QUOTED_MSG_ARG_RE.sub(_repl, cmd_text)
 
 
-def _is_exempt_cos_ops_cmd(cmd_text: str) -> bool:
+def _has_cos_unsafe_syntax(text: str) -> bool:
+    """Return True if `text` contains `$(...)` subshells, unquoted redirects, or unsafe cmdlets."""
+    if not text:
+        return False
+    n = len(text)
+    i = 0
+    in_single = False
+    in_double = False
+    unquoted: list[str] = []
+    while i < n:
+        ch = text[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "`" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "\\" and i + 1 < n and text[i + 1] in ('"', "\\"):
+                i += 2
+                continue
+            if ch == "$" and i + 1 < n and text[i + 1] == "(":
+                return True
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "`" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "\\" and i + 1 < n and text[i + 1] in ("'", '"', "\\", "`"):
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and text[i + 1] == "(":
+            return True
+        if ch == ">":
+            return True
+        if ch == "'":
+            in_single = True
+            unquoted.append(" ")
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            unquoted.append(" ")
+            i += 1
+            continue
+        unquoted.append(ch)
+        i += 1
+    return _COS_UNSAFE_CMD_WORD_RE.search("".join(unquoted)) is not None
+
+
+def _split_cos_segments(text: str) -> list[str] | None:
+    """Split command text at depth-0 `;`, `|`, `||`, `&&`, and newlines.
+
+    Respects quotes, escapes, PowerShell comments, and keeps `(...)` / `{...}`
+    balanced and intact. Returns `None` on unbalanced quotes, parens, or braces.
+    """
+    segments: list[str] = []
+    buf: list[str] = []
+    n = len(text)
+    i = 0
+    in_single = False
+    in_double = False
+    paren_depth = 0
+    brace_depth = 0
+
+    def _flush() -> None:
+        seg = "".join(buf).strip()
+        if seg:
+            segments.append(seg)
+        buf.clear()
+
+    while i < n:
+        ch = text[i]
+        if in_single:
+            buf.append(ch)
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    buf.append("'")
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch in ("`", "\\") and i + 1 < n:
+                buf.append(ch)
+                buf.append(text[i + 1])
+                i += 2
+                continue
+            buf.append(ch)
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "`" and i + 1 < n:
+            buf.append(ch)
+            buf.append(text[i + 1])
+            i += 2
+            continue
+        if ch == "\\" and i + 1 < n and text[i + 1] in ("'", '"', ";", "|", "&", "\\", "(", ")", "{", "}", "\n"):
+            buf.append(ch)
+            buf.append(text[i + 1])
+            i += 2
+            continue
+        if ch == "#" and (i == 0 or text[i - 1].isspace() or text[i - 1] in ";|(&{"):
+            while i < n and text[i] not in ("\r", "\n"):
+                i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "(":
+            paren_depth += 1
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == ")":
+            paren_depth -= 1
+            if paren_depth < 0:
+                return None
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "{":
+            brace_depth += 1
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "}":
+            brace_depth -= 1
+            if brace_depth < 0:
+                return None
+            buf.append(ch)
+            i += 1
+            continue
+        if paren_depth == 0 and brace_depth == 0:
+            if ch == "\r":
+                _flush()
+                i += 2 if i + 1 < n and text[i + 1] == "\n" else 1
+                continue
+            if ch in ("\n", ";"):
+                _flush()
+                i += 1
+                continue
+            if ch == "|":
+                _flush()
+                i += 2 if i + 1 < n and text[i + 1] == "|" else 1
+                continue
+            if ch == "&" and i + 1 < n and text[i + 1] == "&":
+                _flush()
+                i += 2
+                continue
+        buf.append(ch)
+        i += 1
+
+    if in_single or in_double or paren_depth != 0 or brace_depth != 0:
+        return None
+    _flush()
+    return segments
+
+
+def _extract_balanced_block(text: str, start: int, open_ch: str, close_ch: str) -> tuple[str, int] | None:
+    """Extract balanced `(inner)` or `{inner}` starting at `start`, returning `(inner, next_idx)`."""
+    n = len(text)
+    if start >= n or text[start] != open_ch:
+        return None
+    depth = 0
+    in_single = False
+    in_double = False
+    i = start
+    while i < n:
+        ch = text[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch in ("`", "\\") and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "`" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "\\" and i + 1 < n and text[i + 1] in ("'", '"', "\\", open_ch, close_ch):
+            i += 2
+            continue
+        if ch == "#" and (i == 0 or text[i - 1].isspace() or text[i - 1] in ";|(&{"):
+            while i < n and text[i] not in ("\r", "\n"):
+                i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return text[start + 1 : i], i + 1
+        i += 1
+    return None
+
+
+def _split_top_level_by_char(text: str, sep: str) -> list[str] | None:
+    """Split `text` on `sep` at quote/paren/brace depth 0, or None on imbalance."""
+    parts: list[str] = []
+    buf: list[str] = []
+    n = len(text)
+    i = 0
+    in_single = False
+    in_double = False
+    paren_depth = 0
+    brace_depth = 0
+    while i < n:
+        ch = text[i]
+        if in_single:
+            buf.append(ch)
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    buf.append("'")
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch in ("`", "\\") and i + 1 < n:
+                buf.append(ch)
+                buf.append(text[i + 1])
+                i += 2
+                continue
+            buf.append(ch)
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "`" and i + 1 < n:
+            buf.append(ch)
+            buf.append(text[i + 1])
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        elif ch == "(":
+            paren_depth += 1
+        elif ch == ")":
+            paren_depth -= 1
+            if paren_depth < 0:
+                return None
+        elif ch == "{":
+            brace_depth += 1
+        elif ch == "}":
+            brace_depth -= 1
+            if brace_depth < 0:
+                return None
+        elif ch == sep and paren_depth == 0 and brace_depth == 0:
+            parts.append("".join(buf).strip())
+            buf.clear()
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if in_single or in_double or paren_depth != 0 or brace_depth != 0:
+        return None
+    parts.append("".join(buf).strip())
+    return parts
+
+
+def _split_top_level_logic_ops(expr: str) -> list[str] | None:
+    """Split a PowerShell condition expression on top-level `-and`/`-or`/`-xor`."""
+    parts: list[str] = []
+    buf: list[str] = []
+    n = len(expr)
+    i = 0
+    in_single = False
+    in_double = False
+    paren_depth = 0
+    brace_depth = 0
+    while i < n:
+        ch = expr[i]
+        if in_single:
+            buf.append(ch)
+            if ch == "'":
+                if i + 1 < n and expr[i + 1] == "'":
+                    buf.append("'")
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch in ("`", "\\") and i + 1 < n:
+                buf.append(ch)
+                buf.append(expr[i + 1])
+                i += 2
+                continue
+            buf.append(ch)
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "`" and i + 1 < n:
+            buf.append(ch)
+            buf.append(expr[i + 1])
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        elif ch == "(":
+            paren_depth += 1
+        elif ch == ")":
+            paren_depth -= 1
+            if paren_depth < 0:
+                return None
+        elif ch == "{":
+            brace_depth += 1
+        elif ch == "}":
+            brace_depth -= 1
+            if brace_depth < 0:
+                return None
+        elif ch == "-" and paren_depth == 0 and brace_depth == 0:
+            prev_ok = i == 0 or expr[i - 1].isspace() or expr[i - 1] == ")"
+            if prev_ok:
+                m = re.match(r"^-(?:and|or|xor)(?=\s|\(|$)", expr[i:], re.IGNORECASE)
+                if m:
+                    parts.append("".join(buf).strip())
+                    buf.clear()
+                    i += m.end()
+                    continue
+        buf.append(ch)
+        i += 1
+    if in_single or in_double or paren_depth != 0 or brace_depth != 0:
+        return None
+    parts.append("".join(buf).strip())
+    return parts
+
+
+def _is_safe_ps_quoted_literal(tok: str) -> bool:
+    """Return True if `tok` is a single balanced quoted string literal without `$(` subshells."""
+    if len(tok) < 2:
+        return False
+    quote = tok[0]
+    if quote == "'":
+        if tok[-1] != "'":
+            return False
+        i = 1
+        while i < len(tok) - 1:
+            if tok[i] == "'":
+                if i + 1 < len(tok) - 1 and tok[i + 1] == "'":
+                    i += 2
+                    continue
+                return False
+            i += 1
+        return True
+    if quote == '"':
+        if tok[-1] != '"':
+            return False
+        i = 1
+        while i < len(tok) - 1:
+            if tok[i] in ("`", "\\") and i + 1 < len(tok) - 1:
+                i += 2
+                continue
+            if tok[i] == "$" and i + 1 < len(tok) and tok[i + 1] == "(":
+                return False
+            if tok[i] == '"':
+                return False
+            i += 1
+        return True
+    return False
+
+
+def _is_safe_ps_atom(tok: str, depth: int) -> bool:
+    """Return True if `tok` is a safe PowerShell value atom (var, literal, array, or safe sub-expr)."""
+    if depth > _COS_MAX_WRAPPER_DEPTH:
+        return False
+    s = tok.strip()
+    if not s:
+        return False
+    if _COS_PS_VAR_ATOM_RE.match(s) or _COS_NUM_ATOM_RE.match(s):
+        return True
+    if _is_safe_ps_quoted_literal(s):
+        return True
+    if s.startswith("@("):
+        blk = _extract_balanced_block(s, 1, "(", ")")
+        if blk is None or s[blk[1] :].strip():
+            return False
+        inner = blk[0].strip()
+        if not inner:
+            return True
+        items = _split_top_level_by_char(inner, ",")
+        if items is None:
+            return False
+        return all(_is_safe_ps_atom(item, depth + 1) for item in items if item)
+    if s.startswith("("):
+        blk = _extract_balanced_block(s, 0, "(", ")")
+        if blk is not None and not s[blk[1] :].strip():
+            return _is_safe_cos_condition(blk[0], depth + 1)
+    return False
+
+
+def _tokenize_ps_expr(expr: str) -> list[str] | None:
+    """Tokenize a simple PowerShell expression keeping quotes, `(...)`, and `@(...)` grouped."""
+    tokens: list[str] = []
+    n = len(expr)
+    i = 0
+    while i < n:
+        while i < n and expr[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        start = i
+        ch = expr[i]
+        if ch == "'":
+            i += 1
+            while i < n:
+                if expr[i] == "'":
+                    if i + 1 < n and expr[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            else:
+                return None
+            tokens.append(expr[start:i])
+            continue
+        if ch == '"':
+            i += 1
+            while i < n:
+                if expr[i] in ("`", "\\") and i + 1 < n:
+                    i += 2
+                    continue
+                if expr[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            else:
+                return None
+            tokens.append(expr[start:i])
+            continue
+        if ch == "@" and i + 1 < n and expr[i + 1] == "(":
+            blk = _extract_balanced_block(expr, i + 1, "(", ")")
+            if blk is None:
+                return None
+            tokens.append(expr[start : blk[1]])
+            i = blk[1]
+            continue
+        if ch == "(":
+            blk = _extract_balanced_block(expr, i, "(", ")")
+            if blk is None:
+                return None
+            tokens.append(expr[start : blk[1]])
+            i = blk[1]
+            continue
+        if ch in ("{", "}", ";", "|"):
+            return None
+        while i < n and not expr[i].isspace() and expr[i] not in ("(", ")", "{", "}", ";", "|", "'", '"'):
+            i += 1
+        tokens.append(expr[start:i])
+    return tokens
+
+
+def _is_safe_cos_condition(expr: str, depth: int) -> bool:
+    """Validate a PowerShell `if`/`elseif`/`Where-Object` condition expression fail-closed."""
+    if depth > _COS_MAX_WRAPPER_DEPTH:
+        return False
+    s = expr.strip()
+    if not s or _has_cos_unsafe_syntax(s):
+        return False
+    # Reject top-level command separators inside conditions.
+    top_parts = _split_cos_segments(s)
+    if top_parts is None or len(top_parts) != 1:
+        return False
+    logic_parts = _split_top_level_logic_ops(s)
+    if logic_parts is None:
+        return False
+    if len(logic_parts) > 1:
+        if any(not p for p in logic_parts):
+            return False
+        return all(_is_safe_cos_condition(p, depth + 1) for p in logic_parts)
+
+    m_not = re.match(r"^(?:-not(?=\s|\()|!)\s*(.+)$", s, re.IGNORECASE | re.DOTALL)
+    if m_not:
+        return _is_safe_cos_condition(m_not.group(1), depth + 1)
+
+    if s.startswith("("):
+        blk = _extract_balanced_block(s, 0, "(", ")")
+        if blk is not None and not s[blk[1] :].strip():
+            return _is_safe_cos_condition(blk[0], depth + 1)
+
+    tokens = _tokenize_ps_expr(s)
+    if tokens:
+        if len(tokens) == 1 and _is_safe_ps_atom(tokens[0], depth + 1):
+            return True
+        if (
+            len(tokens) == 3
+            and _is_safe_ps_atom(tokens[0], depth + 1)
+            and tokens[1].lower() in _COS_COMP_OPS
+            and _is_safe_ps_atom(tokens[2], depth + 1)
+        ):
+            return True
+
+    # Fallback: allow a single non-assignment exempt CoS command (e.g. `Test-Path $wt`).
+    if _COS_ASSIGN_RE.match(s):
+        return False
+    if any(ch in s for ch in ("{", "}")):
+        return False
+    return _is_exempt_cos_ops_cmd(s, _depth=depth + 1)
+
+
+def _is_safe_cos_assignment_rhs(rhs: str, depth: int) -> bool:
+    """Validate the right-hand side of a PowerShell `$var = <rhs>` statement."""
+    if depth > _COS_MAX_WRAPPER_DEPTH:
+        return False
+    s = rhs.strip()
+    if not s or _has_cos_unsafe_syntax(s):
+        return False
+    if _is_safe_ps_atom(s, depth + 1):
+        return True
+    if _COS_ASSIGN_RE.match(s):
+        return False
+    if s.startswith("("):
+        blk = _extract_balanced_block(s, 0, "(", ")")
+        if blk is not None and not s[blk[1] :].strip():
+            inner = blk[0].strip()
+            return _is_safe_cos_assignment_rhs(inner, depth + 1) or _is_exempt_cos_ops_cmd(
+                inner, _depth=depth + 1
+            )
+    return _is_exempt_cos_ops_cmd(s, _depth=depth + 1)
+
+
+def _is_safe_where_object(seg: str, depth: int) -> bool:
+    """Validate `Where-Object` in both scriptblock and property-comparison forms."""
+    if depth > _COS_MAX_WRAPPER_DEPTH:
+        return False
+    m = _COS_WHERE_RE.match(seg)
+    if not m:
+        return False
+    rest = seg[m.end() :].strip()
+    if not rest:
+        return False
+    m_fs = re.match(r"^-filterscript(?:\s+|$)", rest, re.IGNORECASE)
+    if m_fs:
+        rest = rest[m_fs.end() :].strip()
+    if rest.startswith("{"):
+        blk = _extract_balanced_block(rest, 0, "{", "}")
+        if blk is None or rest[blk[1] :].strip():
+            return False
+        body = blk[0].strip()
+        if not body:
+            return False
+        return _is_safe_cos_condition(body, depth + 1) or _is_exempt_cos_ops_cmd(body, _depth=depth + 1)
+    if _has_cos_unsafe_syntax(rest) or any(ch in rest for ch in ("{", "}")):
+        return False
+    tokens = _tokenize_ps_expr(rest)
+    if not tokens:
+        return False
+    idx = 0
+    if tokens[idx].lower() == "-property":
+        idx += 1
+        if idx >= len(tokens):
+            return False
+    prop_tok = tokens[idx]
+    if not _COS_IDENT_RE.match(prop_tok):
+        return False
+    remaining = tokens[idx + 1 :]
+    if not remaining:
+        return True
+    if len(remaining) == 2 and remaining[0].lower() in _COS_COMP_OPS and _is_safe_ps_atom(remaining[1], depth + 1):
+        return True
+    return False
+
+
+def _is_safe_foreach_object(seg: str, depth: int) -> bool:
+    """Validate `ForEach-Object` by recursively validating every `{ ... }` scriptblock."""
+    if depth > _COS_MAX_WRAPPER_DEPTH:
+        return False
+    m = _COS_FOREACH_RE.match(seg)
+    if not m:
+        return False
+    rest = seg[m.end() :].strip()
+    if not rest:
+        return False
+    blocks: list[str] = []
+    pos = 0
+    n = len(rest)
+    saw_member = False
+    while pos < n:
+        while pos < n and rest[pos].isspace():
+            pos += 1
+        if pos >= n:
+            break
+        m_flag = re.match(r"^-(?:begin|process|end)(?=\s|\{)", rest[pos:], re.IGNORECASE)
+        if m_flag:
+            pos += m_flag.end()
+            while pos < n and rest[pos].isspace():
+                pos += 1
+            blk = _extract_balanced_block(rest, pos, "{", "}")
+            if blk is None:
+                return False
+            blocks.append(blk[0])
+            pos = blk[1]
+            continue
+        m_mem = re.match(r"^-membername\s+([A-Za-z_][A-Za-z0-9_]*)\b", rest[pos:], re.IGNORECASE)
+        if m_mem and not blocks:
+            saw_member = True
+            pos += m_mem.end()
+            continue
+        if rest[pos] == "{":
+            blk = _extract_balanced_block(rest, pos, "{", "}")
+            if blk is None:
+                return False
+            blocks.append(blk[0])
+            pos = blk[1]
+            continue
+        return False
+    if saw_member and not blocks:
+        return True
+    if not blocks:
+        return False
+    return all(_is_exempt_cos_ops_cmd(b, _depth=depth + 1) for b in blocks)
+
+
+def _is_safe_if_chain(seg: str, depth: int) -> bool:
+    """Validate `if (...) { ... } [elseif (...) { ... }]* [else { ... }]` (and standalone clauses)."""
+    if depth > _COS_MAX_WRAPPER_DEPTH:
+        return False
+    pos = 0
+    n = len(seg)
+    clauses = 0
+    saw_else = False
+    while pos < n:
+        while pos < n and seg[pos].isspace():
+            pos += 1
+        if pos >= n:
+            break
+        rem = seg[pos:]
+        m_if = _COS_IF_KW_RE.match(rem)
+        if m_if and not saw_else:
+            kw = m_if.group(0).lower()
+            if kw == "if" and clauses > 0:
+                return False
+            pos += m_if.end()
+            while pos < n and seg[pos].isspace():
+                pos += 1
+            cond_blk = _extract_balanced_block(seg, pos, "(", ")")
+            if cond_blk is None:
+                return False
+            cond_expr, pos = cond_blk
+            while pos < n and seg[pos].isspace():
+                pos += 1
+            body_blk = _extract_balanced_block(seg, pos, "{", "}")
+            if body_blk is None:
+                return False
+            body_text, pos = body_blk
+            if not _is_safe_cos_condition(cond_expr, depth + 1):
+                return False
+            if not _is_exempt_cos_ops_cmd(body_text, _depth=depth + 1):
+                return False
+            clauses += 1
+            continue
+        m_else = _COS_ELSE_KW_RE.match(rem)
+        if m_else and not saw_else:
+            pos += m_else.end()
+            while pos < n and seg[pos].isspace():
+                pos += 1
+            body_blk = _extract_balanced_block(seg, pos, "{", "}")
+            if body_blk is None:
+                return False
+            body_text, pos = body_blk
+            if not _is_exempt_cos_ops_cmd(body_text, _depth=depth + 1):
+                return False
+            clauses += 1
+            saw_else = True
+            continue
+        return False
+    return clauses > 0
+
+
+def _is_safe_cos_git_push(scrubbed_seg: str, m_push: re.Match[str]) -> bool:
+    """Allow safe tag/release pushes and non-protected branch deletes only."""
+    m_del = _GIT_PUSH_ORIGIN_DELETE_RE.match(scrubbed_seg)
+    if m_del:
+        raw_branch = m_del.group("del_branch")
+        low_branch = raw_branch.lower()
+        if low_branch.startswith("refs/"):
+            if not low_branch.startswith("refs/heads/"):
+                return False
+            norm_branch = raw_branch[len("refs/heads/") :]
+        else:
+            norm_branch = raw_branch
+        if not norm_branch or norm_branch.startswith("/") or norm_branch.endswith("/"):
+            return False
+        if norm_branch.lower() in _PROTECTED_BRANCH_NAMES:
+            return False
+        return True
+    push_args = m_push.group("args") or ""
+    if _GIT_PUSH_FORBIDDEN_RE.search(push_args):
+        return False
+    return _GIT_PUSH_ORIGIN_TAG_RE.search(scrubbed_seg) is not None
+
+
+def _is_exempt_cos_ops_cmd(cmd_text: str, *, _depth: int = 0) -> bool:
     """Return True if every command segment is a read-only/git/gh/board/bus/borax/worktree ops command."""
+    if _depth > _COS_MAX_WRAPPER_DEPTH:
+        return False
     if not cmd_text or not cmd_text.strip():
         return False
     norm_cmd = _normalize_line_continuations(cmd_text)
-    segments: list[str] = []
-    for raw_seg in _split_segments(norm_cmd):
-        stripped = _strip_unquoted_shell_comment(raw_seg.strip()).strip()
-        if stripped:
-            segments.append(stripped)
+    segments = _split_cos_segments(norm_cmd)
     if not segments:
         return False
     for seg in segments:
+        if _COS_FOREACH_RE.match(seg):
+            if not _is_safe_foreach_object(seg, _depth):
+                return False
+            continue
+        if _COS_WHERE_RE.match(seg):
+            if not _is_safe_where_object(seg, _depth):
+                return False
+            continue
+        if _COS_IF_KW_RE.match(seg) or _COS_ELSE_KW_RE.match(seg):
+            if not _is_safe_if_chain(seg, _depth):
+                return False
+            continue
+        m_assign = _COS_ASSIGN_RE.match(seg)
+        if m_assign:
+            if not _is_safe_cos_assignment_rhs(m_assign.group("rhs"), _depth):
+                return False
+            continue
+        if _has_cos_unsafe_syntax(seg):
+            return False
         if _COS_OPS_CMD_RE.search(seg) is None:
             return False
         scrubbed_seg = _strip_quoted_msg_args(seg)
         m_push = _GIT_PUSH_RE.search(scrubbed_seg)
-        if m_push:
-            push_args = m_push.group("args") or ""
-            if _GIT_PUSH_FORBIDDEN_RE.search(push_args) or _GIT_PUSH_ORIGIN_TAG_RE.search(scrubbed_seg) is None:
-                return False
+        if m_push and not _is_safe_cos_git_push(scrubbed_seg, m_push):
+            return False
     return True
 
 

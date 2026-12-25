@@ -1197,6 +1197,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             friction_to_pr = _load_arena_module("friction_to_pr")
 
         return int(friction_to_pr.main(effective_argv[1:]))
+    if effective_argv and effective_argv[0] in ("sleep-consolidation", "shift-compactor"):
+        if effective_argv[0] == "sleep-consolidation":
+            from fractalpus.consolidation import sleep_engine
+
+            return int(sleep_engine.main(effective_argv[1:]))
+        from fractalpus.consolidation import shift_compactor
+
+        return int(shift_compactor.main(effective_argv[1:]))
     args = _parse_args(argv)
     try:
         if args.self_test or args.mode == "self-test":

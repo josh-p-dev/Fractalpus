@@ -394,6 +394,121 @@ def _is_allowed_handoff_file(file_path: str) -> bool:
     return False
 
 
+_PYTHON_EXE_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?|py)(?:\.exe)?$", re.IGNORECASE)
+_PY_VERSION_FLAG_RE = re.compile(r"^-3(?:\.\d+)*(?:-\d+)?$")
+_PYTHON_SAFE_FLAG_RE = re.compile(r"^-[BusSEIOqv]+$")
+
+
+def _basename_lower(path_text: str) -> str:
+    """Return lower-cased filename basename splitting on both '/' and '\\'."""
+    cleaned = path_text.strip()
+    if not cleaned:
+        return ""
+    return re.split(r"[/\\]", cleaned)[-1].lower()
+
+
+_LAUNCH_ONE_BOOL_FLAGS = frozenset({
+    "--dry-run",
+    "--auto-role-layer",
+    "--no-auto-role-layer",
+    "--pin",
+    "--no-pin",
+    "--sniper",
+    "--allow-dirty",
+    "--json",
+    "--quiet",
+    "--verbose",
+    "--help",
+    "-h",
+})
+
+
+def _extract_fractalpus_launch_one_args(segment: str) -> list[tuple[str, str]] | None:
+    """Return `(raw, unquoted)` args after `fractalpus bus launch-one`, or None if segment is not one."""
+    tokens, ok = _shell_split.tokenize_shell_segment(segment)
+    if not ok or not tokens:
+        return None
+    pairs = [(tok, _shell_split.strip_shell_quotes(tok)) for tok in tokens]
+    exe_base = _basename_lower(pairs[0][1])
+
+    cli_args: list[tuple[str, str]] | None = None
+    if exe_base in ("fractalpus", "fractalpus.exe"):
+        cli_args = pairs[1:]
+    elif _PYTHON_EXE_RE.match(exe_base):
+        idx = 1
+        if exe_base in ("py", "py.exe") and idx < len(pairs) and _PY_VERSION_FLAG_RE.match(pairs[idx][1]):
+            idx += 1
+        while idx < len(pairs) and _PYTHON_SAFE_FLAG_RE.match(pairs[idx][1]):
+            idx += 1
+        if (
+            idx + 1 < len(pairs)
+            and pairs[idx][0] == "-m"
+            and pairs[idx + 1][1].lower() in ("fractalpus", "fractalpus.cli")
+        ):
+            cli_args = pairs[idx + 2 :]
+
+    if (
+        cli_args is None
+        or len(cli_args) < 2
+        or cli_args[0][1].lower() != "bus"
+        or cli_args[1][1].lower() != "launch-one"
+    ):
+        return None
+    return cli_args[2:]
+
+
+def _is_valid_launch_one_rotation_args(args: list[tuple[str, str]]) -> bool:
+    """Allow RED-zone launch-one only with valid rotation flag(s) and zero non-handoff `--brief-file`s."""
+    has_valid_handoff_flag = False
+    brief_files: list[str] = []
+    i = 0
+    n = len(args)
+    while i < n:
+        raw_tok, _unquoted_tok = args[i]
+        if raw_tok == "--":
+            break
+        # Quoted tokens are always values, never option flags (blocks `--title "--handoff-file=x"`).
+        if raw_tok.startswith(('"', "'")):
+            i += 1
+            continue
+        if "=" in raw_tok:
+            raw_flag, raw_value = raw_tok.split("=", 1)
+            val = _shell_split.strip_shell_quotes(raw_value).strip()
+            if raw_flag in ("--handoff-file", "--retire-old-cid"):
+                if val and not val.startswith("-"):
+                    has_valid_handoff_flag = True
+            elif raw_flag == "--brief-file":
+                brief_files.append(val)
+            i += 1
+            continue
+        if raw_tok in ("--handoff-file", "--retire-old-cid"):
+            if i + 1 < n:
+                val = args[i + 1][1].strip()
+                if val and not val.startswith("-"):
+                    has_valid_handoff_flag = True
+            i += 2
+            continue
+        if raw_tok == "--brief-file":
+            if i + 1 < n:
+                brief_files.append(args[i + 1][1].strip())
+            else:
+                brief_files.append("")
+            i += 2
+            continue
+        if raw_tok in _LAUNCH_ONE_BOOL_FLAGS:
+            i += 1
+            continue
+        if raw_tok.startswith("-"):
+            # Consume value belonging to any other option flag (blocks `--title --handoff-file foo.md`).
+            i += 2
+            continue
+        i += 1
+
+    if brief_files and any(_basename_lower(b) != "shift_handoff.md" for b in brief_files):
+        return False
+    return has_valid_handoff_flag or bool(brief_files)
+
+
 def _is_allowed_command_segment(segment: str) -> bool:
     """Validate a single command segment against safe inspection/rotation allowlist."""
     seg = segment.strip()
@@ -420,11 +535,10 @@ def _is_allowed_command_segment(segment: str) -> bool:
     if re.match(r"^(?:python3?\s+(?:\S+[/\\])?)?fractalpus(?:\.exe)?\s+bus\s+(status|watch|inbox|rotate|rotate-shift|retire|rebind|validate|done|send)(?:\s+.*)?$", seg, re.IGNORECASE):
         return True
 
-    # 6. fractalpus bus launch-one (must specify --handoff-file or --retire-old-cid)
-    if re.match(r"^(?:python3?\s+(?:\S+[/\\])?)?fractalpus(?:\.exe)?\s+bus\s+launch-one\b", seg, re.IGNORECASE):
-        if "--handoff-file" in seg or "--retire-old-cid" in seg:
-            return True
-        return False
+    # 6. fractalpus bus launch-one (must specify --handoff-file, --retire-old-cid, or --brief-file <SHIFT_HANDOFF.md>)
+    launch_args = _extract_fractalpus_launch_one_args(seg)
+    if launch_args is not None:
+        return _is_valid_launch_one_rotation_args(launch_args)
 
     return False
 
@@ -586,7 +700,9 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
         "Non-handoff product edits, new feature waves, and arbitrary commands are hard-blocked. "
         "Allowed operations: inspect files (read_file), monitor tasks (manage_task list/status), "
         "drain swarm (swarm status/kill), write handoff continuity files (.ops/shifts/*/SHIFT_HANDOFF.*, "
-        ".ops/CURRENT.md), and run safe inspection/rotation commands (git status/diff, fractalpus bus rotate/launch-one)."
+        ".ops/CURRENT.md), and run safe inspection/rotation commands (git status/diff, "
+        "fractalpus bus rotate, or fractalpus bus launch-one with --handoff-file, --retire-old-cid, "
+        "or --brief-file <path-to-SHIFT_HANDOFF.md>)."
     )
     return _hook_envelope.format_hook_response(
         decision="deny",

@@ -29,6 +29,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import hashlib
+import importlib
 import importlib.util
 import json
 import os
@@ -68,6 +69,61 @@ except ImportError:
         base_dir=Path(__file__).resolve().parents[1] / "fractalpus",
         cache_name="fractalpus.storage_io",
     )
+
+try:
+    from fractalpus.frontier import patch_tournament as _frontier_patch_tournament  # noqa: E402
+except ImportError:
+    _pt_dir = Path(__file__).resolve().parents[1] / "fractalpus" / "frontier"
+    if (_pt_dir / "patch_tournament.py").is_file():
+        _frontier_patch_tournament = _load_sibling_module(  # type: ignore[assignment]
+            "patch_tournament",
+            base_dir=_pt_dir,
+            cache_name="fractalpus.frontier.patch_tournament",
+        )
+    else:
+        _frontier_patch_tournament = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.frontier import wave_planner as _frontier_wave_planner  # noqa: E402
+except ImportError:
+    _frontier_wave_planner = None  # type: ignore[assignment]
+
+
+def _load_frontier_tournament_cli() -> Any:
+    try:
+        return importlib.import_module("scripts.frontier_tournament")
+    except ImportError:
+        return _load_sibling_module(
+            "frontier_tournament",
+            cache_name="scripts.frontier_tournament",
+        )
+
+
+def run_frontier_plan(*args: Any, **kwargs: Any) -> Any:
+    """Facade forwarding to ``fractalpus.frontier.wave_planner.plan_wave``."""
+    wp = _frontier_wave_planner
+    if wp is None:
+        try:
+            wp = importlib.import_module("fractalpus.frontier.wave_planner")
+        except ImportError as exc:
+            raise RuntimeError("fractalpus.frontier.wave_planner is unavailable") from exc
+    return wp.plan_wave(*args, **kwargs)
+
+
+def run_frontier_patch_tournament(*args: Any, **kwargs: Any) -> Any:
+    """Facade forwarding to ``fractalpus.frontier.patch_tournament.run_patch_tournament``."""
+    pt = _frontier_patch_tournament
+    if pt is None:
+        try:
+            pt = importlib.import_module("fractalpus.frontier.patch_tournament")
+        except ImportError as exc:
+            raise RuntimeError("fractalpus.frontier.patch_tournament is unavailable") from exc
+    return pt.run_patch_tournament(*args, **kwargs)
+
+
+def dispatch_frontier_cli(argv: Sequence[str]) -> int:
+    """Dispatch ``frontier`` subcommands to ``scripts/frontier_tournament.py``."""
+    return int(_load_frontier_tournament_cli().main(list(argv)))
 
 TAIL_CHARS = 2000
 
@@ -1996,8 +2052,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    arg_list = list(sys.argv[1:] if argv is None else argv)
+    if arg_list and arg_list[0] == "frontier":
+        return dispatch_frontier_cli(arg_list[1:])
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(arg_list)
 
     try:
         if args.manifest:

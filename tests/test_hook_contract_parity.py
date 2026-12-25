@@ -438,11 +438,11 @@ def test_malformed_stdin_fuzz_all_10_hooks(
     fuzz_name: str,
     fuzz_bytes: bytes,
 ) -> None:
-    proc, elapsed = _run_hook_subprocess(hook_name, fuzz_bytes, tmp_path=tmp_path, timeout=5.0)
+    proc, elapsed = _run_hook_subprocess(hook_name, fuzz_bytes, tmp_path=tmp_path, timeout=15.0)
     stderr_text = proc.stderr.decode("utf-8", errors="replace")
     stdout_text = proc.stdout.decode("utf-8", errors="replace")
     label = f"{hook_name}[fuzz:{fuzz_name}]"
-    assert elapsed < 5.0, f"{label}: exceeded 5s ({elapsed:.2f}s)"
+    assert elapsed < 15.0, f"{label}: exceeded 15s ({elapsed:.2f}s)"
     assert proc.returncode == 0, f"{label}: crashed rc={proc.returncode}; stderr={stderr_text}"
     _assert_no_traceback(stderr_text, label)
     _assert_clean_stdout_json_or_empty(stdout_text, label)

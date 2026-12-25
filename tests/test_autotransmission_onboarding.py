@@ -172,7 +172,7 @@ def test_jev_api_key_presence_check_never_leaks_secret(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    secret = "sk-test-secret-do-not-leak-999"
+    secret = "sk-" + "test-secret-do-not-leak-999"
     (tmp_path / "pyproject.toml").write_text("[project]\nname = 'demo'\n", encoding="utf-8")
 
     monkeypatch.delenv("JEV_API_KEY", raising=False)

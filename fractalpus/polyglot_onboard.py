@@ -137,23 +137,23 @@ DEFAULT_GEARS_CONFIG: dict[str, dict[str, Any]] = {
 }
 
 DEFAULT_SHIFT_BUDGETS_CONFIG: dict[str, Any] = {
-    "yellow_steps": 150,
-    "red_steps": 200,
-    "yellow_turns": 30,
-    "red_turns": 40,
-    "yellow_context_pct": 0.35,
-    "red_context_pct": 0.5,
-    "yellow_age_hours": 2.0,
-    "red_age_hours": 4.0,
-    "yellow_transcript_mb": 2.0,
-    "red_transcript_mb": 5.0,
+    "yellow_steps": 75,
+    "red_steps": 100,
+    "yellow_turns": 15,
+    "red_turns": 20,
+    "yellow_context_pct": 0.25,
+    "red_context_pct": 0.4,
+    "yellow_age_hours": 1.0,
+    "red_age_hours": 2.0,
+    "yellow_transcript_mb": 1.0,
+    "red_transcript_mb": 2.5,
     "pcp_rotation_compactions": 1,
     "red_compactions": 2,
     "by_level": {
         "L0": {"yellow_turns": 50, "red_turns": 60},
-        "L1": {"yellow_turns": 30, "red_turns": 40},
-        "L2": {"yellow_turns": 30, "red_turns": 40},
-        "L3": {"yellow_turns": 30, "red_turns": 40},
+        "L1": {"yellow_turns": 15, "red_turns": 20},
+        "L2": {"yellow_turns": 15, "red_turns": 20},
+        "L3": {"yellow_turns": 15, "red_turns": 20},
     },
 }
 

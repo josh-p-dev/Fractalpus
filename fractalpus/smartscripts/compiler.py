@@ -10,6 +10,7 @@ import ast
 import copy
 import hashlib
 import json
+import logging
 import os
 import pprint
 import re
@@ -52,6 +53,8 @@ _UNHEALTHY_STATES: frozenset[str] = frozenset(
 _VERSION_MANIFEST_RE = re.compile(r"^v(\d+)\.manifest\.json$")
 _VERSION_PLAYBOOK_RE = re.compile(r"^v(\d+)\.playbook\.json$")
 _TAG_SPLIT_RE = re.compile(r"[-_.\s]+")
+_LEADING_DIGITS_RE = re.compile(r"^\d+")
+logger = logging.getLogger(__name__)
 _DEFAULT_DEOPT_POLICY: dict[str, Any] = {
     "degrade_after": 1,
     "max_consecutive_failures": 3,
@@ -126,6 +129,21 @@ def _sha256_hex(text: str) -> str:
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _parse_version_tuple(raw: Any) -> tuple[int, ...]:
+    """Parse a dot-separated version string into a tuple of ints for comparison."""
+    text = str(raw).strip()
+    if not text:
+        return (0,)
+    parts: list[int] = []
+    for segment in text.split("."):
+        match = _LEADING_DIGITS_RE.match(segment.strip())
+        if match:
+            parts.append(int(match.group(0)))
+        else:
+            break
+    return tuple(parts) if parts else (0,)
 
 
 # ---------------------------------------------------------------------------
@@ -250,7 +268,7 @@ class SmartScriptManifest:
             "script_filename": self.script_filename,
             "script_sha256": self.script_sha256,
         }
-        if str(self.manifest_schema_version) >= "2.1" and str(self.schema_version) >= "2.1":
+        if _parse_version_tuple(self.manifest_schema_version) >= (2, 1) and _parse_version_tuple(self.schema_version) >= (2, 1):
             content["manifest_schema_version"] = str(self.manifest_schema_version)
             content["compiler_abi"] = str(self.compiler_abi)
             content["fractalpus_version_compat"] = str(self.fractalpus_version_compat)
@@ -798,8 +816,8 @@ def _write_version_artifacts(
             for v in active_data.get("versions", []):
                 if isinstance(v, int):
                     used_versions.add(v)
-        except Exception:
-            pass
+        except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+            logger.warning("Failed to read active.json at %s: %s", active_file, exc)
     if manifest.version in used_versions:
         manifest.version = max(used_versions) + 1
     script_filename = f"v{manifest.version}_script.py"
@@ -822,8 +840,8 @@ def _write_version_artifacts(
     )
     try:
         refresh_capability_index(out_dir)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Failed to refresh capability index at %s: %s", out_dir, exc)
     return script_path, manifest_path
 
 

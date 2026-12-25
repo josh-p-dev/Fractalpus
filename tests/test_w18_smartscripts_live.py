@@ -642,7 +642,9 @@ def test_cli_smoke_end_to_end(tmp_path: Path) -> None:
     # list
     res = _run_cli("list", "--store-dir", str(store_dir), "--json")
     assert res.returncode == 0, res.stderr
-    skills = json.loads(res.stdout)
+    listed = json.loads(res.stdout)
+    assert listed.get("schema") == "fractalpus.ss.v1"
+    skills = listed["data"]
     assert any(s["skill_id"] == skill_id for s in skills)
 
     # inspect

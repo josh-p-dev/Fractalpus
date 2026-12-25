@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from . import register_organ_probe
 from ._common import (
     OrganProbeContext,
+    _code_root,
     _find_repo_file,
     _has_nonempty_match,
     _l3_level_from_shared,
@@ -14,6 +16,18 @@ from ._common import (
     _rollup_organ,
     _syntax_check_file,
 )
+
+
+def _find_bus_cells_dir(repo_root: Path, package_root: Path, bus_path: Path | None) -> Path | None:
+    """Resolve the ``fractalpus/bus_cells`` directory aligned with ``bus_path`` (if found)."""
+    if bus_path is not None:
+        sibling = bus_path.parent.parent / "fractalpus" / "bus_cells"
+        return sibling if sibling.is_dir() else None
+    for root in (repo_root, package_root, _code_root()):
+        candidate = root / "fractalpus" / "bus_cells"
+        if candidate.is_dir():
+            return candidate
+    return None
 
 
 @register_organ_probe(
@@ -32,6 +46,7 @@ def audit_specialization_overlays(ctx: OrganProbeContext) -> dict[str, Any]:
 
     sel_path = _find_repo_file(repo_root, package_root, "fractalpus/specialization_selector.py")
     bus_path = _find_repo_file(repo_root, package_root, "scripts/org_bus.py")
+    bus_cells_dir = _find_bus_cells_dir(repo_root, package_root, bus_path)
 
     if sel_path is None:
         l1 = _make_level("fail", "Missing fractalpus/specialization_selector.py.", {})
@@ -41,35 +56,60 @@ def audit_specialization_overlays(ctx: OrganProbeContext) -> dict[str, Any]:
         l1_verdict = None
 
     l2_verdict: str | None = None
-    if sel_path is None or bus_path is None:
+    if sel_path is None or (bus_path is None and bus_cells_dir is None):
         l2_verdict = "HALF_WIRED"
-        l2 = _make_level("fail", "Missing specialization_selector.py or scripts/org_bus.py.", {})
+        l2 = _make_level(
+            "fail",
+            "Missing specialization_selector.py or scripts/org_bus.py (and fractalpus/bus_cells/).",
+            {},
+        )
     else:
         ok, err = _syntax_check_file(sel_path)
         if not ok:
             l2_verdict = "HALF_WIRED"
             l2 = _make_level("fail", f"specialization_selector.py syntax error: {err}", {})
         else:
-            try:
-                bus_text = bus_path.read_text(encoding="utf-8", errors="replace")
-            except OSError as exc:
-                bus_text = ""
+            scan_targets: list[tuple[str, Path]] = []
+            if bus_path is not None:
+                scan_targets.append(("scripts/org_bus.py", bus_path))
+            if bus_cells_dir is not None:
+                for cell_path in sorted(bus_cells_dir.glob("*.py")):
+                    scan_targets.append((f"fractalpus/bus_cells/{cell_path.name}", cell_path))
+
+            referenced_files: list[str] = []
+            read_errors: list[str] = []
+            for label, target_path in scan_targets:
+                try:
+                    text = target_path.read_text(encoding="utf-8", errors="replace")
+                except OSError as exc:
+                    read_errors.append(f"{label}: {exc}")
+                    continue
+                if "specialization_selector" in text:
+                    referenced_files.append(label)
+
+            if referenced_files:
+                l2 = _make_level(
+                    "pass",
+                    f"specialization_selector.py compiles and is wired into {', '.join(referenced_files)}.",
+                    {
+                        "referenced_in_org_bus": True,
+                        "referenced_files": referenced_files,
+                    },
+                )
+            elif read_errors:
                 l2_verdict = "HALF_WIRED"
-                l2 = _make_level("fail", f"Could not read scripts/org_bus.py: {exc}", {})
+                l2 = _make_level(
+                    "fail",
+                    f"Could not read org_bus / bus_cells source(s): {'; '.join(read_errors)}",
+                    {"referenced_in_org_bus": False, "referenced_files": []},
+                )
             else:
-                if "specialization_selector" in bus_text:
-                    l2 = _make_level(
-                        "pass",
-                        "specialization_selector.py compiles and is wired into scripts/org_bus.py.",
-                        {"referenced_in_org_bus": True},
-                    )
-                else:
-                    l2_verdict = "HALF_WIRED"
-                    l2 = _make_level(
-                        "fail",
-                        "specialization_selector is not referenced in scripts/org_bus.py default launch path.",
-                        {"referenced_in_org_bus": False},
-                    )
+                l2_verdict = "HALF_WIRED"
+                l2 = _make_level(
+                    "fail",
+                    "specialization_selector is not referenced in scripts/org_bus.py or fractalpus/bus_cells/*.py default launch path.",
+                    {"referenced_in_org_bus": False, "referenced_files": []},
+                )
 
     l3 = _l3_level_from_shared(init_res)
     spec_hits = _has_nonempty_match(repo_root / ".ops" / "specialization", "*.jsonl")

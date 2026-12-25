@@ -24,12 +24,17 @@ Works on any polyglot repo (Python, JS/TS, Rust, Go) regardless of doc length �
 
 ### Phase 1 — Harvest Ground Truth (Programs)
 ```bash
-python -B -m fractalpus.exorcist --repo . --harvest --json-out .ops/exorcism/evidence_packet.json
+python -B -m fractalpus.exorcist --repo . --harvest --json-out .ops/exorcism/evidence_packet.json --council-manifest-out .ops/exorcism/council_manifest.json
 ```
-*(Console script alias: `python -B -m fractalpus.cli exorcise --harvest ...`.)* Optional flags: `--max-files N` (default: unbounded, recorded via `file_scan_truncated` + `max_files` in `stats`), `--max-doc-chars N` (default `200000`). Captures all instruction/vision/architecture/prompt docs regardless of size (including `pcp/**/*.md`, `skills/**/SKILL.md`, and `CLAUDE.md`), Git archaeology (earliest commits, `README.md` diff, abandoned branches, `TODO`/`FIXME`), neutral AST facts (hollow stubs, `NotImplementedError`, empty bodies, hardcoded numeric constants, silent `except`, stub-like return dicts, test mock-to-assert ratios, unreferenced modules), and `council_review_packets`. Never fabricates a score (`exorcism_score: null`).
+*(Console script alias: `python -B -m fractalpus.cli exorcise --harvest ...`.)* Optional flags: `--max-files N` (default: unbounded, recorded via `file_scan_truncated` + `max_files` in `stats`), `--max-doc-chars N` (default `200000`), and council manifest options `--council-briefs-dir PATH`, `--parent-cid CID`, `--council-level LEVEL`, `--council-no-gh-issue`. Captures all instruction/vision/architecture/prompt docs regardless of size (including `pcp/**/*.md`, `skills/**/SKILL.md`, and `CLAUDE.md`), Git archaeology (earliest commits, `README.md` diff, abandoned branches, `TODO`/`FIXME`), neutral AST facts (hollow stubs, `NotImplementedError`, empty bodies, hardcoded numeric constants, silent `except`, stub-like return dicts, test mock-to-assert ratios, unreferenced modules), and `council_review_packets`. Never fabricates a score (`exorcism_score: null`).
 
 ### Phase 2 — Parallel AI Exorcism Council (Intelligence — `#unlimited`)
-Fan out 4 disjoint investigators over `council_review_packets`:
+Launch all 4 disjoint Council investigators over `council_review_packets` as **real Fractalpus bus conversations** (native `invoke_subagent`, including `TypeName="research"`, is **BANNED** at L0/L1/L2 — coordinators may call `invoke_subagent` only for tool-native `browser`/`image-generator`; research subagents are L3 leaf-only):
+```bash
+fractalpus bus launch --manifest .ops/exorcism/council_manifest.json --parent-cid <CID>
+fractalpus bus watch --manifest .ops/exorcism/council_manifest.json
+fractalpus bus retire --manifest .ops/exorcism/council_manifest.json --archive
+```
 1. **`rule_archaeologist`:** Reads every instruction/prompt/architecture doc (even 3-line files) to split Bucket A invariants from Bucket B laundered hedges, unreasoned bans, and defensive minimalism.
 2. **`vision_detective`:** Diffs earliest commits, original `README.md`/specs, and abandoned branches vs. current code to expose shrinkage (`intent_erosion_summary`).
 3. **`theater_surgeon`:** Audits hollow bodies, hardcoded caps (`HARD_CAP_*`, `MAX_WORKERS = 2`), silent-clamping patterns (`clamp_*`, `min(requested, CAP)`), mock prod handlers, unreferenced modules, and mock-only tests.

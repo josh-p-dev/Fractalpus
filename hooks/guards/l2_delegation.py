@@ -49,14 +49,18 @@ def check_invoke_subagent_allowlist(ctx: GuardContext) -> dict[str, Any] | None:
         is_l2_sniper_sub = level == "L2" and _resolve_is_sniper(ctx.payload, ctx.ws_root)
         if level in ("L0", "L1") or (level == "L2" and not is_l2_sniper_sub):
             sub_type = _extract_subagent_type(ctx.args)
-            if sub_type and (sub_type == "self" or sub_type not in _ALLOWED_COORDINATOR_SUBAGENT_TYPES):
+            if sub_type not in _ALLOWED_COORDINATOR_SUBAGENT_TYPES:
                 next_lvl = _target_level_for(level, ctx.topo)
                 allowlist_str = ", ".join(sorted(_ALLOWED_COORDINATOR_SUBAGENT_TYPES))
+                shown_type = sub_type or "<omitted>"
                 return _deny_with_lease_escalation(
                     f"[FRACTAL-TOPOLOGY GUARD] HARD BLOCK: {level} must not call "
-                    f'`invoke_subagent(TypeName="{sub_type}")`. '
-                    f"Allowed coordinator subagent types: {allowlist_str}. "
-                    f"Delegate implementation via `fractalpus bus launch-one --level {next_lvl} ...`.",
+                    f'`invoke_subagent(TypeName="{shown_type}")`. '
+                    f"Allowed coordinator subagent types: {allowlist_str} "
+                    "(research/custom subagents are L3 leaf-only). "
+                    "For multi-investigator fan-out (e.g. `/exorcise` Phase 2 or `/research-plan`), use "
+                    "`fractalpus bus launch --manifest <manifest.json>`, or for a single scout use "
+                    f"`fractalpus bus launch-one --level {next_lvl} --role researcher ...`.",
                     ctx.harness,
                     ws_root=ctx.ws_root,
                     payload=ctx.payload,

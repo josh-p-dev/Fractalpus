@@ -4,12 +4,10 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
-import ntpath
-import posixpath
 import re
 import sys
 from pathlib import Path
-from typing import Any, Callable, TypeVar
+from typing import Any, TypeVar
 
 
 _HOOKS_DIR = Path(__file__).resolve().parent.parent
@@ -110,7 +108,6 @@ _SUBAGENT_TYPE_KEYS_LOWER: frozenset[str] = frozenset({
 
 
 _ALLOWED_COORDINATOR_SUBAGENT_TYPES: frozenset[str] = frozenset({
-    "research",
     "browser",
     "image-generator",
 })

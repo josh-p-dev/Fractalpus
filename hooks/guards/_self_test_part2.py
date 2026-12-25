@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -139,7 +137,7 @@ def run_part2(ftg: Any, *, td: str, repo: Path, cwd: str) -> None:
         "cwd": cwd,
         "level": "L2",
         "artifactDirectoryPath": str(strict_art),
-        "toolCall": {"name": "invoke_subagent", "args": {"Role": "l3-impl"}},
+        "toolCall": {"name": "invoke_subagent", "args": {"Role": "l3-impl", "TypeName": "browser"}},
     }) == {"decision": "allow"}
     assert ftg.handle_payload({
         "cwd": cwd,
@@ -173,7 +171,7 @@ def run_part2(ftg: Any, *, td: str, repo: Path, cwd: str) -> None:
         "cwd": cwd,
         "level": "L2",
         "artifactDirectoryPath": str(soft0_art),
-        "toolCall": {"name": "invoke_subagent", "args": {"Role": "l3-impl"}},
+        "toolCall": {"name": "invoke_subagent", "args": {"Role": "l3-impl", "TypeName": "browser"}},
     })
     soft0_sniper_ok = ftg.handle_payload({
         "cwd": cwd,

@@ -20,6 +20,7 @@ import argparse
 import ast
 import hashlib
 import importlib
+import inspect
 import itertools
 import json
 import os
@@ -3589,6 +3590,101 @@ def _format_queue_status(
     return "\n".join(lines)
 
 
+def _extract_pr_numbers(items: Any) -> list[int | str]:
+    """Extract PR numbers from a sequence of friction-signal dicts or raw identifiers."""
+    if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
+        return []
+    nums: list[int | str] = []
+    for item in items:
+        if isinstance(item, dict):
+            num = item.get("pr_number", item.get("pr", item.get("number")))
+            if num is not None:
+                nums.append(num)
+        elif item is not None:
+            nums.append(item)
+    return nums
+
+
+def _format_friction_summary_line(signals: Any) -> str:
+    """Format a concise summary line for red_pr_stalled and green_pr_starved signals."""
+    red_items = signals.get("red_pr_stalled") if isinstance(signals, dict) else []
+    green_items = signals.get("green_pr_starved") if isinstance(signals, dict) else []
+    red_list = red_items if isinstance(red_items, list) else []
+    green_list = green_items if isinstance(green_items, list) else []
+    red_nums = _extract_pr_numbers(red_list)
+    green_nums = _extract_pr_numbers(green_list)
+    red_str = ",".join(f"#{n}" for n in red_nums) if red_nums else "none"
+    green_str = ",".join(f"#{n}" for n in green_nums) if green_nums else "none"
+    return (
+        f"friction_radar: red_pr_stalled={len(red_list)} ({red_str}) "
+        f"green_pr_starved={len(green_list)} ({green_str})"
+    )
+
+
+def _load_prs_json(path_str: str) -> list[dict[str, Any]]:
+    """Load PR records from a JSON file containing a list or {\"prs\": [...]} dict."""
+    raw = json.loads(Path(path_str).read_text(encoding="utf-8"))
+    if isinstance(raw, list):
+        return raw
+    if isinstance(raw, dict) and isinstance(raw.get("prs"), list):
+        return raw["prs"]
+    raise ValueError(f"--prs-json must contain a JSON list or {{\"prs\": [...]}} dict: {path_str}")
+
+
+_NON_FRICTION_COUNT_KEYS: frozenset[str] = frozenset({
+    "emitted_alerts",
+    "suppressed_alerts",
+    "total",
+    "alerts_emitted",
+})
+
+
+def _count_friction_alerts(result: Any) -> int:
+    """Count total friction alerts from a friction-radar result dictionary."""
+    if not isinstance(result, dict):
+        return 0
+    alerts = result.get("alerts")
+    if isinstance(alerts, list):
+        return len(alerts)
+    alarms = result.get("alarms")
+    if isinstance(alarms, list):
+        return len(alarms)
+    counts = result.get("counts")
+    if isinstance(counts, dict):
+        total = 0
+        for key, val in counts.items():
+            if key in _NON_FRICTION_COUNT_KEYS:
+                continue
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                total += int(val)
+        return total
+    red = result.get("red_pr_stalled")
+    green = result.get("green_pr_starved")
+    return (len(red) if isinstance(red, list) else 0) + (len(green) if isinstance(green, list) else 0)
+
+
+def _format_friction_radar_human(result: Any, total: int) -> str:
+    """Format concise human-readable summary lines for friction-radar output."""
+    if not isinstance(result, dict):
+        return f"friction_radar: alerts={total}"
+    lines = [f"friction_radar: alerts={total}"]
+    if isinstance(result.get("red_pr_stalled"), list) or isinstance(result.get("green_pr_starved"), list):
+        lines.append(_format_friction_summary_line(result))
+    elif isinstance(result.get("counts"), dict):
+        parts = " ".join(f"{k}={v}" for k, v in sorted(result["counts"].items()))
+        if parts:
+            lines.append(f"  counts: {parts}")
+    alerts = result.get("alerts")
+    if isinstance(alerts, list):
+        for alert in alerts:
+            if isinstance(alert, dict):
+                fc = alert.get("friction_class") or alert.get("kind") or "ALERT"
+                pr_num = alert.get("pr_number", alert.get("pr"))
+                target = f" pr=#{pr_num}" if pr_num is not None else ""
+                lines.append(f"  - {fc}{target}")
+    return "\n".join(lines)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="merge_train.py",
@@ -3621,6 +3717,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--pr", type=int, action="append", dest="prs", help="Explicit PR number(s) to inspect.")
     p_status.add_argument("--branch-prefix", default=None, help="Filter open PRs by head branch prefix.")
     p_status.add_argument("--ready-only", action="store_true", help="Show only CI-green mergeable PRs.")
+    p_status.add_argument("--friction-radar", action="store_true", help="Include friction radar signals for stalled/starved PRs.")
+    p_status.add_argument("--ops-dir", default=None, help="Optional .ops directory for merge-starvation blocker detection.")
     p_status.add_argument("--json", action="store_true", help="Print JSON list of queue entries to stdout.")
 
     p_auto = sub.add_parser("autopilot", help="Run PR autopilot state machine.")
@@ -3632,6 +3730,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto.add_argument("--once", action="store_true", help="Run a single evaluation cycle and exit.")
     p_auto.add_argument("--execute", action="store_true", help="Execute live merges (default is dry-run).")
     p_auto.add_argument("--require-receipt", action="append", dest="receipts", help="Required receipt name(s) in PR body/metadata.")
+    p_auto.add_argument("--friction-radar", action="store_true", help="Evaluate and emit PR friction radar signals each cycle.")
+    p_auto.add_argument("--ops-dir", default=None, help="Optional .ops directory for merge-starvation blocker detection.")
+
+    p_fr = sub.add_parser("friction-radar", help="Run friction radar over open PRs and ops state.")
+    p_fr.add_argument("--repo", default=None, help="GitHub repository (owner/name).")
+    p_fr.add_argument("--repo-root", default=".", help="Target git repository root (default: .).")
+    p_fr.add_argument("--ops-dir", default=None, help="Optional .ops directory path.")
+    p_fr.add_argument("--prs-json", default=None, help="Optional JSON file containing PR list or {\"prs\": [...]} dict.")
+    p_fr.add_argument("--emit-alerts", action="store_true", help="Persist detected friction alerts to ops state.")
+    p_fr.add_argument("--dry-run", action="store_true", help="Run without writing alerts and always exit 0.")
+    p_fr.add_argument("--fail-on-friction", action="store_true", help="Exit 1 when friction alerts are detected (unless --dry-run).")
+    p_fr.add_argument("--json", action="store_true", help="Print JSON result to stdout.")
 
     p_diag = sub.add_parser("diagnose-pr", help="Diagnose failed CI checks on a PR.")
     p_diag.add_argument("--pr", type=int, required=True, help="PR number to diagnose.")
@@ -3753,12 +3863,22 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "status":
         ta = _load_train_autopilot()
-        engine = ta.AutopilotEngine(
-            repo=args.repo,
-            pr_numbers=args.prs,
-            branch_prefix=args.branch_prefix,
-            dry_run=True,
-        )
+        if args.friction_radar:
+            engine = ta.AutopilotEngine(
+                repo=args.repo,
+                pr_numbers=args.prs,
+                branch_prefix=args.branch_prefix,
+                dry_run=True,
+                friction_radar=True,
+                ops_dir=args.ops_dir,
+            )
+        else:
+            engine = ta.AutopilotEngine(
+                repo=args.repo,
+                pr_numbers=args.prs,
+                branch_prefix=args.branch_prefix,
+                dry_run=True,
+            )
         prs = engine.fetch_candidate_prs()
         overlaps = engine.compute_overlap_matrix(prs)
         entries = [
@@ -3769,7 +3889,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             for pr in prs
         ]
         filtered = filter_queue_entries(entries, ready_only=args.ready_only)
-        if args.json:
+        if args.friction_radar:
+            signals = ta.evaluate_pr_friction_signals(prs, ops_dir=args.ops_dir)
+            if args.json:
+                print(
+                    json.dumps({"entries": filtered, "friction_radar": signals}, indent=2),
+                    flush=True,
+                )
+            else:
+                print(_format_queue_status(entries, ready_only=args.ready_only), flush=True)
+                print(_format_friction_summary_line(signals), flush=True)
+        elif args.json:
             print(json.dumps(filtered, indent=2), flush=True)
         else:
             print(_format_queue_status(entries, ready_only=args.ready_only), flush=True)
@@ -3777,18 +3907,77 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "autopilot":
         ta = _load_train_autopilot()
-        engine = ta.AutopilotEngine(
-            repo=args.repo,
-            pr_numbers=args.prs,
-            branch_prefix=args.branch_prefix,
-            required_receipts=args.receipts,
-            dry_run=not args.execute,
-            interval=args.interval,
-            max_cycles=args.max_cycles,
-        )
+        engine_kwargs: dict[str, Any] = {
+            "repo": args.repo,
+            "pr_numbers": args.prs,
+            "branch_prefix": args.branch_prefix,
+            "required_receipts": args.receipts,
+            "dry_run": not args.execute,
+            "interval": args.interval,
+            "max_cycles": args.max_cycles,
+        }
+        if args.friction_radar:
+            engine_kwargs["friction_radar"] = True
+            if args.ops_dir is not None:
+                engine_kwargs["ops_dir"] = args.ops_dir
+        engine = ta.AutopilotEngine(**engine_kwargs)
         events = engine.run(once=args.once)
         print(json.dumps(events, indent=2), flush=True)
         return 0
+
+    if args.command == "friction-radar":
+        try:
+            ov = _load_sibling_module("org_vitals", base_dir=Path(__file__).resolve().parent)
+        except Exception:
+            ov = None
+        run_fn = getattr(ov, "run_friction_radar", None) if ov is not None else None
+        if callable(run_fn):
+            prs_data = _load_prs_json(args.prs_json) if args.prs_json is not None else None
+            candidate_kwargs: dict[str, Any] = {
+                "repo": args.repo,
+                "repo_root": args.repo_root,
+                "ops_dir": args.ops_dir,
+                "emit_alerts": bool(args.emit_alerts and not args.dry_run),
+                "dry_run": args.dry_run,
+                "fetch_live_prs": (prs_data is None),
+            }
+            if prs_data is not None:
+                candidate_kwargs["prs"] = prs_data
+            sig = inspect.signature(run_fn)
+            params = sig.parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            call_kwargs = {
+                k: v
+                for k, v in candidate_kwargs.items()
+                if has_var_kw or (k in params and params[k].kind != inspect.Parameter.POSITIONAL_ONLY)
+            }
+            result = run_fn(**call_kwargs)
+            total = _count_friction_alerts(result)
+            if args.json:
+                print(json.dumps(result, indent=2), flush=True)
+            else:
+                print(_format_friction_radar_human(result, total), flush=True)
+            if args.fail_on_friction and not args.dry_run and total > 0:
+                return 1
+            return 0
+        fwd_argv: list[str] = []
+        if args.repo is not None:
+            fwd_argv.extend(["--repo", str(args.repo)])
+        if args.repo_root is not None:
+            fwd_argv.extend(["--repo-root", str(args.repo_root)])
+        if args.ops_dir is not None:
+            fwd_argv.extend(["--ops-dir", str(args.ops_dir)])
+        if args.prs_json is not None:
+            fwd_argv.extend(["--prs-json", str(args.prs_json)])
+        if args.emit_alerts:
+            fwd_argv.append("--emit-alerts")
+        if args.dry_run:
+            fwd_argv.append("--dry-run")
+        if args.fail_on_friction:
+            fwd_argv.append("--fail-on-friction")
+        if args.json:
+            fwd_argv.append("--json")
+        return int(_load_train_autopilot().run_friction_radar_cli(fwd_argv))
 
     if args.command == "diagnose-pr":
         ta = _load_train_autopilot()

@@ -1,10 +1,14 @@
-# Fractalpus Architecture (`v3.0.0`)
+# Fractalpus Architecture (`v3.3.0`)
 
 Fractalpus is a local-first organizational operating system for multi-agent engineering. It separates durable repository-level governance from runtime harnesses so teams can scale from a single focused shift to a coordinated swarm with deterministic gates, mutable model gearing, zero-trust knowledge exchange, and authorized, replayable computer-use automation.
 
 For the motivation and design principles behind this model, see [ORIGIN_AND_PHILOSOPHY.md](ORIGIN_AND_PHILOSOPHY.md).
 
 ![Fractalpus Topology](../assets/fractal-topology-animated.svg)
+
+<!-- FRACTALPUS:AUTOGEN:START -->
+> **Synced Snapshot (`v3.3.0`):** Living Organism (`v3.0–v3.3` Sleep Consolidation, RepoGraph Co-Change Disjoint Wave Planner, Box-A/Box-Z Speculative Patch Tournament, Living RSI & hash-sealed holdout receipts) + **MAX CUL v3** (Auto-CUL Visual PR Gate, Windows Rust DXGI `cul_cli.exe`, Playwright Visual QA, offline replay lab) + **Hosted `jev-1.16.0` API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity) vs **`$0` local deterministic tiers** (UIA/DXGI/DOM/SmartScripts) + **Unlimited Fractal Topology** (`#unlimited` / `null` default caps across all tiers, `sniper_max_files: 10`, `59` top-level CLI commands, `9` core PCP roles, `18` bundled skills, `64` scripts). Deterministically synced via `python -B scripts/sync_living_docs.py --write`.
+<!-- FRACTALPUS:AUTOGEN:END -->
 
 ---
 
@@ -18,11 +22,12 @@ flowchart TD
     L1 --> L2["L2: Feature Coordinator<br/>(unpinned, zero /swarm workers,<br/>l2_enforce_mode: strict)"]
     L2 --> L3["L3: Mode A Scoped Shift Executor<br/>(unpinned, hard L4 ceiling)"]
     L3 --> W["Atomic Subagents &amp; /swarm Workers<br/>(disjoint file ownership)"]
-    L0 -. "1-hop hotfix (&lt; 4 files)" .-> S["Sniper Fast Path<br/>(auto-archived on push)"]
+    L0 -. "1-hop hotfix (&lt;= 10 files)" .-> S["Sniper Fast Path<br/>(auto-archived on push)"]
 ```
 
 - **Zero native `/swarm` workers at `L0`–`L2`:** Under default `l2_enforce_mode: "strict"` and `l2_direct_edit_soft_limit: 0`, `L0`, `L1`, and `L2` delegate exclusively via `fractalpus bus launch-one` and never edit product code or spawn native `/swarm` workers directly. Only Mode A `L3` spawns atomic `/swarm` workers and leaf subagents for disjoint slices.
-- **1-hop sniper fast path (`< 4` files):** Deterministic CI/test fixups affecting fewer than 4 files use `fractalpus bus launch-sniper` (single boot, auto-archived immediately on push) instead of multi-tier `L2 -> L3 -> worker` chains.
+- **Unlimited parallelism (`#unlimited` / `null` default):** All orchestration tier caps (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`) default to `null` (unlimited) — zero arbitrary slot caps; concurrency is bounded only by strictly disjoint file ownership and host resources.
+- **1-hop sniper fast path (`<= 10` files):** Deterministic CI/test fixups affecting up to 10 files (`adaptive_topology.sniper_max_files: 10`) use `fractalpus bus launch-sniper` (single boot, auto-archived immediately on push) instead of multi-tier `L2 -> L3 -> worker` chains.
 - **Hard `L4` ceiling:** `L3` is the deepest orchestration tier (`MAX_ORG_DEPTH = 3`); `L4` conversations are never launched.
 - **Sidebar pinning & recursive auto-archive hygiene:** Only active `L0` and `L1` conversations are pinned. Every completion, retirement, or shift rotation recursively unpins and archives the conversation and all descendant `L2`/`L3`/sniper chats.
 - **Disjoint ownership & shift-relay continuity:** Parallel authors never share a file. Long-running work rotates cleanly across bounded shifts rather than drifting inside a bloated context window.
@@ -46,7 +51,7 @@ Fractalpus coordinates up to three complementary runtimes inside one governed wo
 
 1. **Primary Orchestration & Execution Swarm:** Runs the `L0 -> L1 -> L2 -> L3` hierarchy, parallel disjoint workers, and board-based coordination.
 2. **Peer Sniper Challenger (Strictly Opt-In, Default `peer_sniper_enabled: false`, 1-Pass Cap):** Isolated cross-harness auditor invoked only when explicitly opted in for forensic audits, diff reviews, and adversarial cross-checks (`max_passes_per_pr = 1`, `peer_reviewers.codex.enabled: false`, `peer_reviewers.claude_code.enabled: false` by default). Zero silent external API calls occur.
-3. **System-1 Hot-Loop (Optional):** Low-latency local/sidecar gatekeeper for fast classification, guardrails, and watch loops before expensive reasoning tiers engage.
+3. **System-1 Hot-Loop (Optional):** Low-latency hosted `jev-1.16.0` API triage (`https://api.typesafe.ai`, strictly optional with deterministic offline parity) & deterministic offline guardrails for fast classification and watch loops before expensive reasoning tiers engage. Only local deterministic tiers (UIA/DXGI/DOM/SmartScripts) run at `$0` local.
 
 ![Cross-Harness Triad](../assets/cross-harness-triad-animated.svg)
 
@@ -107,7 +112,7 @@ All core governance, budget, code-graph, and memory primitives run on **pure Pyt
 
 ## 4. Living RSI, Adaptive Anomaly Detection & CLI Observability
 
-In `v3.0.0`, Fractalpus provides **pure CLI / local-file observability and Living RSI** (`fractalpus/rsi/`) with zero HTTP dashboard server or browser daemon required:
+In `v3.3.0`, Fractalpus provides **pure CLI / local-file observability and Living RSI** (`fractalpus/rsi/`) with zero HTTP dashboard server or browser daemon required:
 
 - **Dad-Mode CLI Surfaces (`scripts/fractalpus_cli.py`, `fractalpus/live_probes.py`):**
   - `fractalpus status` — inspects plugin version, install mode/target, repo schema, and legacy conflicts.

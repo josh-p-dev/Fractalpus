@@ -890,3 +890,253 @@ def test_cli_live_read_only_smoke() -> None:
         assert not (live_shifts / "archive").exists()
     if watches_bytes_before is not None:
         assert watches_path.read_bytes() == watches_bytes_before
+
+
+# ---------------------------------------------------------------------------
+# 7. Wave 7 Crucible Cure Regressions (#1726, #1728.1, #1730.4)
+# ---------------------------------------------------------------------------
+
+
+def test_read_budget_ledger_wal_no_sidecars_created(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WAL-mode DBs never create -wal/-shm sidecars in ops_dir, with or without active -wal."""
+    # Case A: WAL-mode DB closed cleanly with zero -wal/-shm sidecars present.
+    ops_clean = tmp_path / "ops_clean"
+    ops_clean.mkdir()
+    db_clean = ops_clean / "budget_ledger.db"
+    _create_budget_ledger(db_clean)
+    conn = sqlite3.connect(str(db_clean))
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn.commit()
+    finally:
+        conn.close()
+    for suffix in ("-wal", "-shm"):
+        sidecar = ops_clean / f"budget_ledger.db{suffix}"
+        if sidecar.exists():
+            sidecar.unlink()
+
+    uris_seen: list[str] = []
+    real_connect = sqlite3.connect
+
+    def _spy_connect(database: str, *args: Any, **kwargs: Any) -> sqlite3.Connection:
+        uris_seen.append(str(database))
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", _spy_connect)
+
+    receipt_clean = sc.compute_cost_efficiency_receipt(ops_clean)
+    assert len(uris_seen) == 1
+    assert "mode=ro&immutable=1" in uris_seen[0]
+    assert receipt_clean["budget_ledger"]["reservations"]["total"] == 4
+    assert not (ops_clean / "budget_ledger.db-wal").exists()
+    assert not (ops_clean / "budget_ledger.db-shm").exists()
+
+    # Case B: WAL-mode DB with active non-empty -wal (and NO -shm in ops_dir).
+    ops_wal_src = tmp_path / "ops_wal_src"
+    ops_wal_src.mkdir()
+    db_wal_src = ops_wal_src / "budget_ledger.db"
+    _create_budget_ledger(db_wal_src)
+    writer = sqlite3.connect(str(db_wal_src))
+    try:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute(
+            """
+            INSERT INTO reservations (
+                reservation_id, agent_id, scope_key, window_id,
+                estimated_usd, actual_usd, state,
+                lease_ttl_s, created_at, expires_at, committed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("r5", "a5", "wave6", "w2", "3.00", "2.50", "COMMITTED", 60.0, 104.0, 164.0, 140.0),
+        )
+        writer.commit()
+        src_wal = ops_wal_src / "budget_ledger.db-wal"
+        assert src_wal.is_file() and src_wal.stat().st_size > 0
+
+        # Snapshot db + non-empty -wal WITHOUT -shm to prove ops_dir receives zero new sidecars.
+        ops_wal = tmp_path / "ops_wal_ro"
+        ops_wal.mkdir()
+        (ops_wal / "budget_ledger.db").write_bytes(db_wal_src.read_bytes())
+        (ops_wal / "budget_ledger.db-wal").write_bytes(src_wal.read_bytes())
+    finally:
+        writer.close()
+
+    before_files = {p.name for p in ops_wal.iterdir()}
+    assert "budget_ledger.db-shm" not in before_files
+
+    uris_seen.clear()
+    receipt_wal = sc.compute_cost_efficiency_receipt(ops_wal)
+    after_files = {p.name for p in ops_wal.iterdir()}
+
+    assert after_files == before_files
+    assert "budget_ledger.db-shm" not in after_files
+    assert len(uris_seen) == 1
+    assert "mode=ro" in uris_seen[0]
+    assert "immutable=1" not in uris_seen[0]
+    assert str(ops_wal.resolve().as_posix()) not in uris_seen[0]
+    assert receipt_wal["budget_ledger"]["reservations"]["total"] == 5
+    assert receipt_wal["budget_ledger"]["reservations"]["total_actual_usd"] == pytest.approx(3.90)
+
+
+def test_compact_retired_shifts_orphan_locks_and_subdirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Orphan .lock reporting/cleanup, subdir counting, grace window, and active preservation."""
+    shifts_dir = tmp_path / "shifts"
+    shifts_dir.mkdir()
+    (shifts_dir / "archive").mkdir()
+    (shifts_dir / "nested_a").mkdir()
+    (shifts_dir / "nested_b").mkdir()
+
+    # Active card + its lock (MUST be preserved)
+    _write_json(shifts_dir / "cid-active.json", _active_live_schema_card("cid-active"))
+    active_lock = shifts_dir / "cid-active.json.lock"
+    active_lock.write_text("active", encoding="utf-8")
+
+    # Retired card + its lock (eligible orphan once retired card is compacted)
+    _write_json(
+        shifts_dir / "cid-ret.json",
+        {"conversation_id": "cid-ret", "retired": True, "retired_utc": "2026-12-20T00:00:00Z"},
+    )
+    ret_lock = shifts_dir / "cid-ret.json.lock"
+    ret_lock.write_text("retired", encoding="utf-8")
+
+    # Fresh missing-target lock (within grace window -> preserved)
+    fresh_orphan = shifts_dir / "cid-fresh.json.lock"
+    fresh_orphan.write_text("fresh", encoding="utf-8")
+
+    # Old missing-target locks (54 old orphans + 1 retired lock = 55 total -> capped sample of 50)
+    old_mtime = datetime.now(timezone.utc).timestamp() - 7200.0
+    busy_orphan = shifts_dir / "cid-busy.json.lock"
+    busy_orphan.write_text("busy", encoding="utf-8")
+    os.utime(busy_orphan, (old_mtime, old_mtime))
+
+    old_orphans: list[Path] = [busy_orphan]
+    for idx in range(53):
+        p = shifts_dir / f"cid-old-{idx:02d}.json.lock"
+        p.write_text("old", encoding="utf-8")
+        os.utime(p, (old_mtime, old_mtime))
+        old_orphans.append(p)
+
+    # Dry-run: zero mutations, accurate counts, capped sample
+    dry_res = sc.compact_retired_shifts(shifts_dir, dry_run=True, lock_grace_seconds=3600.0)
+    assert dry_res["subdirs_count"] == 2
+    assert dry_res["lock_files_scanned"] == 57
+    assert dry_res["orphan_lock_files_count"] == 55
+    assert len(dry_res["orphan_locks_planned"]) == 50
+    assert dry_res["orphan_locks_removed"] == 0
+    assert dry_res["orphan_locks_skipped_busy"] == 0
+    assert ret_lock.exists()
+    assert active_lock.exists()
+    assert fresh_orphan.exists()
+    assert busy_orphan.exists()
+
+    # Apply: simulate busy lock raising PermissionError on unlink
+    real_unlink = Path.unlink
+
+    def _patched_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self == busy_orphan:
+            raise PermissionError("locked by another process")
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", _patched_unlink)
+
+    apply_res = sc.compact_retired_shifts(shifts_dir, dry_run=False, lock_grace_seconds=3600.0)
+    assert apply_res["subdirs_count"] == 2
+    assert apply_res["lock_files_scanned"] == 57
+    assert apply_res["orphan_lock_files_count"] == 55
+    assert apply_res["orphan_locks_removed"] == 54
+    assert apply_res["orphan_locks_skipped_busy"] == 1
+    assert active_lock.exists()
+    assert fresh_orphan.exists()
+    assert busy_orphan.exists()
+    assert not ret_lock.exists()
+    assert not (shifts_dir / "cid-ret.json").exists()
+
+
+def test_atomic_write_json_retries_transient_permission_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_atomic_write_json retries transient PermissionError with backoff and unique tmp names."""
+    target = tmp_path / "payload.json"
+    attempts: list[Path] = []
+    sleeps: list[float] = []
+    real_replace = os.replace
+
+    def _flaky_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        src_path = Path(src)
+        attempts.append(src_path)
+        if len(attempts) < 3:
+            raise PermissionError("transient AV lock")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _flaky_replace)
+    monkeypatch.setattr(sc.time, "sleep", lambda secs: sleeps.append(secs))
+
+    sc._atomic_write_json(target, {"ok": True})
+    assert len(attempts) == 3
+    assert sleeps == [0.01, 0.02]
+    assert json.loads(target.read_text(encoding="utf-8")) == {"ok": True}
+    # Unique tmp filename includes target name, pid, and 8-hex uuid token
+    parts = attempts[0].name.split(".")
+    assert parts[-1] == "tmp"
+    assert len(parts[-2]) == 8
+    int(parts[-2], 16)
+    assert parts[-3] == str(os.getpid())
+
+    # Exhaust all 6 attempts -> raises PermissionError and cleans up temp file
+    attempts.clear()
+    sleeps.clear()
+
+    def _always_fail(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        attempts.append(Path(src))
+        raise PermissionError("persistent lock")
+
+    monkeypatch.setattr(os, "replace", _always_fail)
+    with pytest.raises(PermissionError):
+        sc._atomic_write_json(target, {"ok": False})
+    assert len(attempts) == 6
+    assert sleeps == [0.01, 0.02, 0.04, 0.08, 0.16]
+    assert not attempts[-1].exists()
+    assert json.loads(target.read_text(encoding="utf-8")) == {"ok": True}
+
+
+def test_wrapper_scripts_beat_stale_site_packages_module(tmp_path: Path) -> None:
+    """scripts/{shift_compactor,sleep_consolidation}.py replace stale fractalpus in sys.modules."""
+    for script_name, expected_submod in (
+        ("shift_compactor.py", "fractalpus.consolidation.shift_compactor"),
+        ("sleep_consolidation.py", "fractalpus.consolidation.sleep_engine"),
+    ):
+        script_path = REPO_ROOT / "scripts" / script_name
+        probe = (
+            "import importlib.util, sys, types\n"
+            f"fake_file = {str(tmp_path / 'fake_pkg' / '__init__.py')!r}\n"
+            "stale = types.ModuleType('fractalpus')\n"
+            "stale.__file__ = fake_file\n"
+            "stale.__path__ = [fake_file.rsplit('/', 1)[0]]\n"
+            "sys.modules['fractalpus'] = stale\n"
+            f"spec = importlib.util.spec_from_file_location('wrapper_probe', {str(script_path)!r})\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(mod)\n"
+            "loaded_pkg = sys.modules['fractalpus']\n"
+            f"loaded_sub = sys.modules[{expected_submod!r}]\n"
+            "assert loaded_pkg is not stale\n"
+            f"assert {str((REPO_ROOT / 'fractalpus').resolve()).lower()!r} in loaded_pkg.__file__.lower()\n"
+            f"assert {str((REPO_ROOT / 'fractalpus' / 'consolidation').resolve()).lower()!r} in loaded_sub.__file__.lower()\n"
+            "print('OK', loaded_sub.__file__)\n"
+        )
+        env = dict(os.environ)
+        env["PYTHONPATH"] = ""
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", probe],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        assert proc.returncode == 0, f"{script_name} failed:\nSTDOUT={proc.stdout}\nSTDERR={proc.stderr}"
+        assert proc.stdout.startswith("OK ")

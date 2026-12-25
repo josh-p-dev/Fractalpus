@@ -1006,3 +1006,20 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
         print(f"{entry.candidate_id} (gen={entry.generation}, fitness={entry.fitness:.4f})")
     return 0
 
+
+__all__ = [
+    "BehavioralDescriptor",
+    "CellCoord",
+    "CoverageMetrics",
+    "DEFAULT_ARCHIVE_PATH",
+    "DESCRIPTOR_AXES",
+    "DisplacementEvent",
+    "EliteEntry",
+    "InsertResult",
+    "MapElitesArchive",
+    "SCHEMA_VERSION",
+    "VALID_SAMPLING_STRATEGIES",
+    "build_cli_parser",
+    "run_cli",
+]
+

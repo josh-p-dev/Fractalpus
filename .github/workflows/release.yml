@@ -471,8 +471,14 @@ jobs:
                   env=env,
                   capture_output=True,
                   text=True,
-                  check=True,
               )
+              if doc_proc.returncode != 0:
+                  print(f"ERROR: isolated-venv doctor exited {doc_proc.returncode}")
+                  if doc_proc.stdout:
+                      print("--- doctor stdout ---\n" + doc_proc.stdout)
+                  if doc_proc.stderr:
+                      print("--- doctor stderr ---\n" + doc_proc.stderr)
+                  raise SystemExit(doc_proc.returncode)
               report = json.loads(doc_proc.stdout)
               assert report.get("ok") is True, f"doctor failed: {report}"
               statuses = {c["name"]: c["status"] for c in report.get("checks", [])}

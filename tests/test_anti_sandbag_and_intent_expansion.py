@@ -225,7 +225,9 @@ def test_pillar2_ast_hard_cap_tdd_theater_and_cli_e2e(tmp_path: Path) -> None:
     }
     assert asa.extract_hard_cap_ast_evidence(_CLEAN_PROTOCOL_PYTHON_SNIPPET, path="proto.py") == []
     assert asa.extract_hard_cap_ast_evidence("def broken(:\n", path="bad.py") == []
-    assert any("HARD_CAP_TABS" in f.evidence for f in asa.scan_python_for_hard_cap_slop(REPO_ROOT, target_paths=[REPO_ROOT / "scripts" / "cul_research_scout.py"]))
+    tmp_scout = tmp_path / "scout.py"
+    tmp_scout.write_text(_PR_1837_HARD_CAP_SNIPPET, encoding="utf-8")
+    assert any("HARD_CAP_TABS" in f.evidence for f in asa.scan_python_for_hard_cap_slop(tmp_path, target_paths=[tmp_scout]))
 
     theater_ev = asa.extract_tdd_theater_ast_evidence(_TDD_THEATER_SNIPPET, path="test_bad.py")
     assert theater_ev and all(e["detector"] == asa.DETECTOR_TDD_THEATER for e in theater_ev)

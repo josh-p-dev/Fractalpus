@@ -4,6 +4,20 @@ Provides append-only JSONL episode logging, O(1) cursor-based incremental
 compaction with daily/weekly buckets and deterministic byte caps, and
 strictly scope-isolated, budget-enforced recall.
 
+Key contracts:
+- Byte cap ceiling: ``MAX_ROLLUP_BYTES = 20 * 1024`` (20480 bytes). Valid
+  ``max_rollup_bytes`` values for compaction are integers in ``[2, 20480]``
+  (the minimum valid JSON object ``{}`` is 2 bytes).
+- Episode schema projection: ``append_episode`` persists only canonical keys
+  (``scope_id``, ``timestamp``, ``summary`` projected from
+  ``summary``/``text``/``content``, and ``tags``); arbitrary extra/custom
+  episode keys (e.g., ``seq``, metadata blobs) are intentionally projected
+  out to keep rollups compact and deterministic.
+- Tiny-cap shedding: ``_enforce_max_bytes`` enforces any integer cap >= 2 via
+  progressive shedding (entries -> summaries -> daily/weekly -> metadata ->
+  unknown keys -> ``byte_offset`` -> UTF-8 codepoint-safe ``scope_id`` prefix
+  -> ``b"{}"`` floor).
+
 CLI subcommands: ``compact``, ``recall``, and ``status`` (all support
 ``--summary`` for compact single-line output).
 """
@@ -278,7 +292,41 @@ def _trim_buckets(buckets: dict[str, Any], retain: int) -> dict[str, Any]:
 
 
 def _enforce_max_bytes(rollup: dict[str, Any], max_rollup_bytes: int) -> bytes:
-    """Deterministically shrink ``rollup`` until its UTF-8 JSON <= ``max_rollup_bytes``."""
+    """Deterministically shrink ``rollup`` until its UTF-8 JSON <= ``max_rollup_bytes``.
+
+    Parameters:
+    - ``max_rollup_bytes``: integer >= 2 (``bool`` rejected). The minimum valid
+      JSON object ``b"{}"`` is 2 bytes; hard ceiling for compaction callers is
+      ``MAX_ROLLUP_BYTES = 20 * 1024`` (20480 bytes).
+
+    Progressive shedding order:
+    - Stage 1: drop oldest ``entries`` via monotonic binary search.
+    - Stage 2: halve longest ``summary`` strings via a max-heap.
+    - Stage 3: drop oldest ``daily`` / ``weekly`` buckets via binary search.
+    - Stage 4: strip ``tags`` and bucket ``first_ts``/``last_ts``, then drop
+      ``entries``, ``daily``, and ``weekly``.
+    - Stage 5 (tiny-cap progressive metadata shedding):
+      1. Drop extra/unknown keys other than ``scope_id`` and ``byte_offset``.
+      2. Drop ``byte_offset`` (keeping ``scope_id``).
+      3. If ``scope_id`` is a ``str`` and ``{"scope_id":""}`` fits, binary-search
+         the longest valid Unicode codepoint prefix (slicing ``str``, never raw
+         UTF-8 bytes so multi-byte CJK/emoji are never split mid-codepoint);
+         otherwise drop ``scope_id``. Non-string ``scope_id`` is dropped.
+      4. Final fail-safe: clear ``rollup`` and emit ``b"{}"`` (2-byte floor).
+
+    Guarantees for every ``max_rollup_bytes >= 2``: returned bytes are valid
+    UTF-8, valid JSON object bytes with ``len(out) <= max_rollup_bytes`` and
+    ``out == _serialize_compact(rollup)``.
+    """
+    if (
+        isinstance(max_rollup_bytes, bool)
+        or not isinstance(max_rollup_bytes, int)
+        or max_rollup_bytes < 2
+    ):
+        raise ValueError(
+            "max_rollup_bytes must be an int >= 2 (minimum valid JSON object '{}' is 2 bytes)"
+        )
+
     payload = _serialize_compact(rollup)
     if len(payload) <= max_rollup_bytes:
         return payload
@@ -399,11 +447,59 @@ def _enforce_max_bytes(rollup: dict[str, Any], max_rollup_bytes: int) -> bytes:
     if len(payload) <= max_rollup_bytes:
         return payload
 
-    # Final fallback for extremely small byte caps (always preserve scope_id).
+    # Final fallback for extremely small byte caps (always preserve scope_id when possible).
     for key in ("entries", "daily", "weekly"):
         if len(payload) <= max_rollup_bytes:
             return payload
         rollup.pop(key, None)
+        payload = _serialize_compact(rollup)
+
+    # Stage 5: progressive metadata shedding for tiny byte caps.
+    extra_keys = [k for k in rollup if k not in ("scope_id", "byte_offset")]
+    if extra_keys:
+        for key in extra_keys:
+            rollup.pop(key, None)
+        payload = _serialize_compact(rollup)
+        if len(payload) <= max_rollup_bytes:
+            return payload
+
+    if "byte_offset" in rollup:
+        rollup.pop("byte_offset", None)
+        payload = _serialize_compact(rollup)
+        if len(payload) <= max_rollup_bytes:
+            return payload
+
+    if "scope_id" in rollup:
+        orig_scope = rollup["scope_id"]
+        if isinstance(orig_scope, str):
+            rollup["scope_id"] = ""
+            empty_scope_payload = _serialize_compact(rollup)
+            if len(empty_scope_payload) <= max_rollup_bytes:
+                lo = 1
+                hi = len(orig_scope)
+                best = 0
+                best_payload = empty_scope_payload
+                while lo <= hi:
+                    mid = (lo + hi) // 2
+                    rollup["scope_id"] = orig_scope[:mid]
+                    candidate = _serialize_compact(rollup)
+                    if len(candidate) <= max_rollup_bytes:
+                        best = mid
+                        best_payload = candidate
+                        lo = mid + 1
+                    else:
+                        hi = mid - 1
+                rollup["scope_id"] = orig_scope[:best]
+                return best_payload
+            rollup.pop("scope_id", None)
+        else:
+            rollup.pop("scope_id", None)
+        payload = _serialize_compact(rollup)
+        if len(payload) <= max_rollup_bytes:
+            return payload
+
+    if len(payload) > max_rollup_bytes:
+        rollup.clear()
         payload = _serialize_compact(rollup)
 
     return payload
@@ -420,7 +516,14 @@ def append_episode(
     *,
     base_dir: str | Path = ".ops/memory_rollups",
 ) -> dict[str, Any]:
-    """Append a normalized episode record to ``<base_dir>/<scope_id>__<sha256[:8]>/episodes.jsonl``."""
+    """Append a normalized episode record to ``<base_dir>/<scope_id>__<sha256[:8]>/episodes.jsonl``.
+
+    Schema key projection: only canonical keys (``scope_id``, ``timestamp``,
+    ``summary`` [projected from ``summary``/``text``/``content``], and ``tags``)
+    are persisted. Arbitrary extra/custom episode keys (e.g., ``seq``, metadata
+    blobs) are intentionally projected out to keep rollups compact and
+    deterministic.
+    """
     safe_scope = _validate_scope_id(scope_id)
     if not isinstance(episode, dict):
         raise TypeError("episode must be a dict")
@@ -447,7 +550,13 @@ def compact_incremental(
     weekly_retain: int = DEFAULT_WEEKLY_RETAIN,
     max_rollup_bytes: int = MAX_ROLLUP_BYTES,
 ) -> dict[str, Any]:
-    """Incrementally compact new complete JSONL lines using a byte-offset cursor."""
+    """Incrementally compact new complete JSONL lines using a byte-offset cursor.
+
+    Enforces ``MAX_ROLLUP_BYTES = 20 * 1024`` (20480 bytes) as a hard ceiling;
+    ``max_rollup_bytes`` must be an integer in ``[2, 20480]`` (``bool``
+    rejected). For tiny caps, ``_enforce_max_bytes`` applies Stage 5
+    progressive metadata shedding down to the ``b"{}"`` 2-byte floor.
+    """
     safe_scope = _validate_scope_id(scope_id)
     if (
         isinstance(daily_retain, bool)
@@ -466,10 +575,10 @@ def compact_incremental(
     if (
         isinstance(max_rollup_bytes, bool)
         or not isinstance(max_rollup_bytes, int)
-        or max_rollup_bytes <= 0
+        or max_rollup_bytes < 2
         or max_rollup_bytes > MAX_ROLLUP_BYTES
     ):
-        raise ValueError(f"max_rollup_bytes must be an int in [1, {MAX_ROLLUP_BYTES}]")
+        raise ValueError(f"max_rollup_bytes must be an int in [2, {MAX_ROLLUP_BYTES}]")
 
     _, episodes_path, cursor_path, rollup_path = _scope_paths(safe_scope, base_dir)
 

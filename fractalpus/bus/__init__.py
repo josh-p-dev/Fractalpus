@@ -117,11 +117,16 @@ def resolve_org_bus(org_bus_mod: Any = None) -> Any:
 
     for key in ("scripts.org_bus", "org_bus"):
         mod = sys.modules.get(key)
-        if mod is not None:
+        if mod is not None and (_ORG_BUS_MODULE is None or mod is not _ORG_BUS_MODULE):
             return mod
 
     if _ORG_BUS_MODULE is not None:
         return _ORG_BUS_MODULE
+
+    for key in ("scripts.org_bus", "org_bus"):
+        mod = sys.modules.get(key)
+        if mod is not None:
+            return mod
 
     main_mod = sys.modules.get("__main__")
     if main_mod is not None:

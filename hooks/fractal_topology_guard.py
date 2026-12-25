@@ -2337,7 +2337,7 @@ _COS_OPS_CMD_RE = re.compile(
     rf"select-string|select-object|sort-object|format-table|format-list|convertfrom-json|convertto-json|out-string|"
     rf"get-content|get-childitem|get-item|test-path|measure-object)(?:\s|$)|"
     rf"gh\s+(?:pr\s+(?:merge|view|checks|list)|issue|run|release)(?:\s|$)|"
-    rf"git\s+{_GIT_GLOBAL_OPTS}(?:pull(?:\s+[^;&|]+)?\s+--ff-only|pull\s+--ff-only|tag|worktree\s+(?:remove|prune)|branch\s+-D|status|log|diff|show|add|commit|push)(?:\s|$)|"
+    rf"git\s+{_GIT_GLOBAL_OPTS}(?:pull(?:\s+[^;&|]+)?\s+--ff-only|pull\s+--ff-only|tag|worktree\s+(?:remove|prune|list)|branch\s+-D|status|log|diff|show|rev-parse|add|commit|push)(?:\s|$)|"
     rf"{_COS_FP_BIN}\s+{_COS_FRACTALPUS_SUBCMDS}(?:\s|$)|"
     rf"{_COS_PY_BIN}\s+{_COS_PY_OPTS}(?:"
     rf"-m\s+(?:pytest|scripts\.org_bus|fractalpus\.rsi\.immutable_rails|fractalpus(?:\.cli)?\s+{_COS_FRACTALPUS_SUBCMDS})"
@@ -2457,6 +2457,16 @@ def _has_cos_unsafe_syntax(text: str) -> bool:
             continue
         if ch == "$" and i + 1 < n and text[i + 1] == "(":
             return True
+        if (
+            ch == "2"
+            and i + 3 < n
+            and text[i : i + 4] == "2>&1"
+            and (i == 0 or not text[i - 1].isalnum())
+            and (i + 4 == n or text[i + 4] in " \t\r\n;|&)")
+        ):
+            unquoted.append(" ")
+            i += 4
+            continue
         if ch == ">":
             return True
         if ch == "'":
@@ -4362,6 +4372,8 @@ _L1_EXECUTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("git commit", re.compile(rf"\bgit\s+{_GIT_GLOBAL_OPTS}commit\b", re.IGNORECASE)),
     ("git push", _GIT_PUSH_RE),
     ("gh pr merge", re.compile(r"\bgh\s+pr\s+merge\b", re.IGNORECASE)),
+    ("gh run rerun", re.compile(r"\bgh\s+run\s+rerun\b", re.IGNORECASE)),
+    ("gh issue close", re.compile(r"\bgh\s+issue\s+close\b", re.IGNORECASE)),
     ("merge_train.py / fractalpus train", re.compile(r"(?:\bmerge_train\.py\b|\bfractalpus\s+train\b)", re.IGNORECASE)),
     ("invoke_astra_portable.py", re.compile(r"\binvoke_astra_portable\.py\b", re.IGNORECASE)),
     ("polling loop", re.compile(r"\b(?:while|for|foreach)\b[\s\S]*?\b(?:sleep|Start-Sleep)\b", re.IGNORECASE)),
@@ -4948,6 +4960,15 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
             if anti_serial_msg:
                 return _advisory_response(
                     anti_serial_msg,
+                    harness,
+                    event_type=_hook_envelope.EventType.PRE_TOOL_USE,
+                )
+
+            if _IMPULSE_GH_PR_CREATE_RE.search(cmd_text):
+                return _advisory_response(
+                    "[PRE-PR ZERO-RED-X] Run `python scripts/check_public_hygiene.py`, "
+                    "`python scripts/borax_stub_audit.py --strict`, and scoped pytest locally "
+                    "before opening a PR.",
                     harness,
                     event_type=_hook_envelope.EventType.PRE_TOOL_USE,
                 )

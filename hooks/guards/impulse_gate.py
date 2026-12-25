@@ -1,128 +1,23 @@
-"""PreToolUse impulse gate and fail-closed pre-PR gate checks."""
+"""PreToolUse fail-closed pre-PR gate checks (impulse keyword-whispering removed)."""
 
 from __future__ import annotations
 
-import json
-import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
 from . import GuardContext, register_guard
-from ._context import (
-    _SCRIPTS_DIR,
-    _extract_command_text,
-    _extract_written_text,
-    _hook_envelope,
-    _is_command_tool,
-)
-from ._responses import _advisory_response
 from .lease_escalation import _deny_with_lease_escalation
-
-
-_IMPULSE_EDIT_TOOLS: frozenset[str] = frozenset({
-    "edit_file",
-    "write_file",
-    "replace_file_content",
-    "multi_replace_file_content",
-    "write_to_file",
-    "Edit",
-    "Write",
-    "MultiEdit",
-    "NotebookEdit",
-    "apply_patch",
-})
 
 
 _IMPULSE_GH_PR_CREATE_RE = re.compile(r"\bgh\s+pr\s+create\b", re.IGNORECASE)
 
 
-_IMPULSE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("time.sleep()", re.compile(r"\btime\.sleep\s*\(")),
-    ("asyncio.sleep()", re.compile(r"\basyncio\.sleep\s*\(")),
-    ("retry logic", re.compile(r"\b(?:retry_count|max_retries)\b|@retry\b")),
-    ("fallback", re.compile(r"fallback", re.IGNORECASE)),
-    ("workaround", re.compile(r"workaround", re.IGNORECASE)),
-    ("band-aid", re.compile(r"band[-_\s]?aid", re.IGNORECASE)),
-    ("feature flag disabled", re.compile(r"FEATURE_FLAG[^\n]*False")),
-    ("enabled=False", re.compile(r"enabled\s*=\s*False\b")),
-    ("broad exception swallow", re.compile(r"except\s+Exception\s*:\s*pass\b")),
-)
-
-
-_IMPULSE_STATE: dict[str, dict[str, int]] = {}
-
-
 def reset_impulse_gate_state(session_id: str | None = None) -> None:
-    """Clear in-memory impulse-gate escalation counts (all sessions or one session)."""
-    if session_id is None:
-        _IMPULSE_STATE.clear()
-    else:
-        _IMPULSE_STATE.pop(str(session_id), None)
-
-
-def _format_impulse_gate(reason: str, *, escalation_level: str = "whisper", count: int = 1) -> str:
-    """Format helpful-peer coaching message for whisper -> yell -> block escalation."""
-    next_action = (
-        "Run the failing command or read the exact primary source, fix the root cause, "
-        "and verify with a targeted test instead of adding a workaround."
-    )
-    if escalation_level == "block":
-        return (
-            f"[IMPULSE-GATE — CURE THE SOURCE] [BLOCK ({count}x)] Trigger: {reason}\n"
-            f"1) Original end-user outcome? Failure family: band-aid/silent-swallow masking real defects.\n"
-            f"2) Why it matters: repeated stubs hide upstream failures and compound rework.\n"
-            f"3) Does this diff cure the source or mask it? Next action: {next_action}"
-        )
-    if escalation_level == "yell":
-        return (
-            f"[IMPULSE-GATE — CURE THE SOURCE] [YELL ({count}x)] Trigger: {reason}\n"
-            f"1) Original end-user outcome? Failure family: band-aid/workaround instead of root cure.\n"
-            f"2) Why it matters: a third hit triggers a hard block.\n"
-            f"3) Does this diff cure the source or mask it? Next action: {next_action}"
-        )
-    return (
-        f"[IMPULSE-GATE — CURE THE SOURCE] [WHISPER ({count}x)] Trigger: {reason}\n"
-        f"1) Original end-user outcome? Prevents band-aid/silent-failure regressions.\n"
-        f"2) Why it matters: fix the upstream cause or confirm why this is intentional.\n"
-        f"3) Does this diff cure the source or mask it? Next action: {next_action}"
-    )
-
-
-def _record_impulse_hit(session_id: str, signature: str, state_path: Path | None = None) -> tuple[int, str]:
-    """Increment per-session/per-signature impulse counter and return (count, escalation_level)."""
-    sid = str(session_id or "default")
-    sig = str(signature or "unknown")
-    bucket: dict[str, int]
-    if state_path is not None:
-        data: dict[str, dict[str, int]] = {}
-        try:
-            if state_path.is_file():
-                loaded = json.loads(state_path.read_text(encoding="utf-8-sig"))
-                if isinstance(loaded, dict):
-                    data = loaded
-        except Exception:
-            data = {}
-        bucket = dict(data.get(sid) or {})
-        count = int(bucket.get(sig) or 0) + 1
-        bucket[sig] = count
-        data[sid] = bucket
-        try:
-            state_path.parent.mkdir(parents=True, exist_ok=True)
-            state_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        except OSError:
-            pass
-    else:
-        bucket = _IMPULSE_STATE.setdefault(sid, {})
-        count = int(bucket.get(sig) or 0) + 1
-        bucket[sig] = count
-
-    if count >= 3:
-        return count, "block"
-    if count == 2:
-        return count, "yell"
-    return count, "whisper"
+    """Deprecated no-op stub retained for backward-compatible callers."""
+    return None
 
 
 def impulse_gate_decision(
@@ -132,35 +27,19 @@ def impulse_gate_decision(
     session_id: str | None = None,
     state_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Evaluate stateful whisper -> yell -> block impulse gate for a tool call."""
-    if not isinstance(tool_input, dict):
-        return {"level": "allow", "signature": "", "count": 0, "message": "", "block": False}
-    norm = str(tool_name or "").strip()
-    matched_reason = ""
-    if _is_command_tool(norm):
-        cmd_text = _extract_command_text(tool_input)
-        if cmd_text and _IMPULSE_GH_PR_CREATE_RE.search(cmd_text):
-            matched_reason = "gh pr create"
-    elif norm in _IMPULSE_EDIT_TOOLS:
-        written = _extract_written_text(norm, tool_input)
-        if written:
-            for label, pat in _IMPULSE_PATTERNS:
-                if pat.search(written):
-                    matched_reason = label
-                    break
-    if not matched_reason:
-        return {"level": "allow", "signature": "", "count": 0, "message": "", "block": False}
+    """Deprecated no-op stub retained for backward-compatible callers."""
+    return {"level": "allow", "signature": "", "count": 0, "message": "", "block": False}
 
-    sid = session_id if session_id is not None else "default"
-    count, esc_level = _record_impulse_hit(sid, matched_reason, state_path=state_path)
-    msg = _format_impulse_gate(matched_reason, escalation_level=esc_level, count=count)
-    return {
-        "level": esc_level,
-        "signature": matched_reason,
-        "count": count,
-        "message": msg,
-        "block": esc_level == "block",
-    }
+
+def evaluate_impulse_gate(
+    tool_name: str,
+    tool_input: dict[str, Any],
+    *,
+    session_id: str | None = None,
+    state_path: Path | None = None,
+) -> str:
+    """Deprecated no-op stub retained for backward-compatible callers."""
+    return ""
 
 
 def _run_fail_closed_pre_pr_gate(ws_root: Path | None) -> str | None:
@@ -168,16 +47,13 @@ def _run_fail_closed_pre_pr_gate(ws_root: Path | None) -> str | None:
 
     Returns a HARD BLOCK message if changed files fail ``anti_theater_guard`` or
     ``check_public_hygiene``. Returns ``None`` when ``ws_root`` is not a git repo,
-    has no changed files, or passes all diff-scoped checks (letting execution
-    continue to ``evaluate_impulse_gate``).
+    has no changed files, or passes all diff-scoped checks.
     """
     if ws_root is None:
         return None
     root = Path(ws_root)
     if not (root / ".git").exists():
         return None
-
-    import subprocess
 
     changed: set[str] = set()
     for git_args in (
@@ -269,23 +145,6 @@ def _run_fail_closed_pre_pr_gate(ws_root: Path | None) -> str | None:
     )
 
 
-def evaluate_impulse_gate(
-    tool_name: str,
-    tool_input: dict[str, Any],
-    *,
-    session_id: str | None = None,
-    state_path: Path | None = None,
-) -> str:
-    """Return stateful whisper -> yell -> block coaching message when an impulse pattern fires."""
-    decision = impulse_gate_decision(
-        tool_name,
-        tool_input,
-        session_id=session_id,
-        state_path=state_path,
-    )
-    return str(decision.get("message") or "")
-
-
 @register_guard(priority=55, phases=("PreToolUse",))
 def check_pre_pr_gate(ctx: GuardContext) -> dict[str, Any] | None:
     if ctx.is_cmd and _IMPULSE_GH_PR_CREATE_RE.search(ctx.cmd_text):
@@ -300,16 +159,4 @@ def check_pre_pr_gate(ctx: GuardContext) -> dict[str, Any] | None:
                 active_leases=ctx.active_leases,
                 lease_error=ctx.lease_error,
             )
-    return None
-
-
-@register_guard(priority=80, phases=("PreToolUse",))
-def check_impulse_gate(ctx: GuardContext) -> dict[str, Any] | None:
-    impulse_msg = evaluate_impulse_gate(ctx.tool_name or "", ctx.args)
-    if impulse_msg:
-        return _advisory_response(
-            impulse_msg,
-            ctx.harness,
-            event_type=_hook_envelope.EventType.PRE_TOOL_USE,
-        )
     return None

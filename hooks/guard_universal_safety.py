@@ -118,12 +118,38 @@ _RAW_INPUT_INJECTION_RE = re.compile(
     re.IGNORECASE,
 )
 _WORKTREE_TARGET_RE = re.compile(r"(?:worktree|_wt\b)", re.IGNORECASE)
-_DESTRUCTIVE_OR_WRAPPER_HINT_RE = re.compile(
-    r"\b(?:git|rm|remove-item|ri|rd|rmdir|del|erase|pkill|killall|taskkill|stop-process|"
-    r"robocopy|powershell|pwsh|cmd|bash|sh|iex|invoke-expression|cul_cli|fractalpus|"
-    r"sendinput|mouse_event|keybd_event|\.env)\b",
+_DESTRUCTIVE_OR_WRAPPER_CMDS = frozenset({
+    "git",
+    "rm",
+    "remove-item",
+    "ri",
+    "rd",
+    "rmdir",
+    "del",
+    "erase",
+    "pkill",
+    "killall",
+    "taskkill",
+    "stop-process",
+    "robocopy",
+    "powershell",
+    "pwsh",
+    "cmd",
+    "bash",
+    "sh",
+    "iex",
+    "invoke-expression",
+    "cul_cli",
+    "fractalpus",
+})
+_ENV_FILE_REF_RE = re.compile(
+    r"(?:^|[\\/\s'\"=])\.env(?:\.[^\\/\s'\"]*)?(?=$|[\s'\";|&(){}])",
     re.IGNORECASE,
 )
+_FALLBACK_FORBIDDEN_PATTERNS: list[re.Pattern[str]] = [
+    _ENV_FILE_REF_RE,
+    re.compile(r"(?:^|[\\/\s'\"=])(?:id_rsa|id_ed25519)(?=$|[\s'\";|&(){}])", re.IGNORECASE),
+]
 _PS_ENCODED_FLAGS = frozenset({
     "-e",
     "-ec",
@@ -224,8 +250,23 @@ _ROBOCOPY_DENY_REASON = (
 )
 
 
+def _log_degraded(context: str, exc: BaseException) -> None:
+    """Emit a single-line redacted stderr diagnostic without Python tracebacks."""
+    try:
+        detail = _hook_envelope.redact_secret_text(f"{type(exc).__name__}: {exc}", max_len=200)
+        detail = " ".join(detail.splitlines()).strip()
+        sys.stderr.write(f"[guard_universal_safety:degraded:{context}] {detail}\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
 def _load_project_forbidden_patterns(cwd: str | None) -> list[re.Pattern[str]]:
-    return config_loader.resolve_forbidden_patterns(cwd)
+    try:
+        return config_loader.resolve_forbidden_patterns(cwd)
+    except Exception as exc:
+        _log_degraded("forbidden_patterns", exc)
+        return list(_FALLBACK_FORBIDDEN_PATTERNS)
 
 
 def _check_staged_commit_hygiene(repo_dir: str, max_blob_bytes: int = _MAX_BLOB_BYTES) -> str | None:
@@ -277,8 +318,9 @@ def _check_staged_commit_hygiene(repo_dir: str, max_blob_bytes: int = _MAX_BLOB_
             for line in diff.stdout.splitlines():
                 if line.startswith("+") and not line.startswith("+++") and _SECRET_RE.search(line):
                     return "Staged diff matches a secret/private-key pattern. Remove credentials before committing."
-    except Exception:
-        return None
+    except Exception as exc:
+        _log_degraded("staged_commit_hygiene", exc)
+        return f"Blocked (fail-closed): staged commit hygiene check failed ({type(exc).__name__})."
     return None
 
 
@@ -311,8 +353,9 @@ def _check_merged_branch_push(repo_dir: str, push_args: str) -> str | None:
             )
             if anc.returncode == 0:
                 return f"Branch '{branch}' is already merged into {base_ref}. Cut a fresh branch instead."
-    except Exception:
-        return None
+    except Exception as exc:
+        _log_degraded("merged_branch_push", exc)
+        return f"Blocked (fail-closed): merged-branch push verification failed ({type(exc).__name__})."
     return None
 
 
@@ -553,7 +596,8 @@ def _resolve_kill_switch_path(
                 configured = cul_cfg.get("kill_switch_path")
                 if isinstance(configured, str) and configured.strip():
                     raw_path = configured.strip()
-        except Exception:
+        except Exception as exc:
+            _log_degraded("kill_switch_path", exc)
             raw_path = _DEFAULT_CUL_KILL_SWITCH_PATH
     ks_path = Path(raw_path)
     if not ks_path.is_absolute():
@@ -804,8 +848,9 @@ def _check_pre_pr_receipt_guard(text: str, cwd: str | None, rails: dict[str, Any
                 timeout=2,
                 check=False,
             )
-        except Exception:
-            return None
+        except Exception as exc:
+            _log_degraded("pre_pr_receipt_guard", exc)
+            return f"Blocked (fail-closed): Pre-PR receipt verification failed ({type(exc).__name__})."
 
         if head_proc.returncode != 0:
             return None
@@ -833,6 +878,44 @@ def _check_pre_pr_receipt_guard(text: str, cwd: str | None, rails: dict[str, Any
             )
 
     return None
+
+
+def _has_destructive_or_wrapper_hint(seg: str, tokens: list[str]) -> bool:
+    """Return True if a malformed segment has a destructive/wrapper command head,
+    raw input injection, or explicit `.env` file reference.
+    """
+    if _RAW_INPUT_INJECTION_RE.search(seg):
+        return True
+    if _ENV_FILE_REF_RE.search(seg):
+        return True
+
+    rem = _skip_leading_env_assignments(tokens)
+    candidate_heads: list[str] = []
+    if rem:
+        candidate_heads.append(rem[0])
+        if rem[0] == "&" and len(rem) > 1:
+            candidate_heads.append(rem[1])
+    for idx, tok in enumerate(rem[:-1]):
+        if tok == "&":
+            candidate_heads.append(rem[idx + 1])
+
+    stripped = seg.lstrip()
+    if stripped:
+        if stripped.startswith("&"):
+            stripped = stripped[1:].lstrip()
+        first_raw = stripped.split(None, 1)[0]
+        if first_raw:
+            candidate_heads.append(first_raw)
+
+    for raw_head in candidate_heads:
+        cleaned = _strip_outer_quotes(raw_head).strip("'\"")
+        head = _cmd_basename(cleaned)
+        if head in _DESTRUCTIVE_OR_WRAPPER_CMDS:
+            return True
+        if "(" in head and head.split("(", 1)[0] in _DESTRUCTIVE_OR_WRAPPER_CMDS:
+            return True
+
+    return False
 
 
 def _evaluate_single_command(
@@ -893,8 +976,8 @@ def _evaluate_single_command(
 
     # Fail closed on unmatched quotes in destructive/wrapper segments.
     for seg in segments:
-        _tokens, ok = _shell_split.tokenize_shell_segment(seg)
-        if not ok and _DESTRUCTIVE_OR_WRAPPER_HINT_RE.search(seg):
+        seg_tokens, ok = _shell_split.tokenize_shell_segment(seg)
+        if not ok and _has_destructive_or_wrapper_hint(seg, seg_tokens):
             if rails.get("block_rm_rf_worktree", True) and _RM_RF_WORKTREE_RE.search(seg):
                 return {"decision": "deny", "reason": "Blocked: never recursively delete a git worktree; use `git worktree remove`."}
             if rails.get("block_rm_rf_root", True) and _RM_RF_ROOT_HOME_RE.search(seg):
@@ -940,7 +1023,12 @@ def evaluate_command(cmd: str, cwd: str | None = None) -> dict[str, str]:
     if not raw_text or _SELF_TEST_RE.match(raw_text):
         return {"decision": "allow"}
 
-    cfg = config_loader.load_config(cwd)
+    try:
+        loaded_cfg = config_loader.load_config(cwd)
+        cfg = loaded_cfg if isinstance(loaded_cfg, dict) else {}
+    except Exception as exc:
+        _log_degraded("load_config", exc)
+        cfg = {}
     sr = cfg.get("safety_rails")
     rails = sr if isinstance(sr, dict) else {}
     forbidden_patterns = _load_project_forbidden_patterns(cwd)
@@ -1125,6 +1213,17 @@ def _run_self_test() -> int:
         (r"robocopy C:\src C:\dst /PURGE /xj", "allow", None),
         (r"robocopy C:\src C:\dst /E", "allow", None),
         (r'echo "robocopy C:\src C:\dst /MIR"', "allow", None),
+        # Windows PowerShell trailing-backslash paths & here-strings (sk_07)
+        (r'Get-ChildItem "D:\Fractalpus\"', "allow", None),
+        (r'if (Test-Path "D:\Fractalpus\") { Get-ChildItem }', "allow", None),
+        (r'Copy-Item "C:\temp\" "\\server\share\"', "allow", None),
+        ("@'\nimport sys\nprint('hi')\n'@ | python -B -", "allow", None),
+        ('@"\nhello; world | pipe\n"@ | python -B -', "allow", None),
+        ("@'\ngit push --force origin main\n'@ | iex", "deny", None),
+        (r'Select-String "git" "D:\Fractalpus\README.md"', "allow", None),
+        (r'rm -rf "D:\Fractalpus', "deny", None),
+        ('rm -rf /tmp/my_worktree"', "deny", None),
+        ('powershell -Command "git push --force', "deny", None),
     ]
 
     with tempfile.TemporaryDirectory() as tmp_inactive:
@@ -1391,11 +1490,47 @@ def _run_self_test() -> int:
     return 0
 
 
+def _read_stdin_payload() -> tuple[dict[str, Any] | None, Exception | None]:
+    """Read raw stdin and parse JSON, distinguishing empty/`{}` from malformed JSON."""
+    stream = getattr(sys, "stdin", None)
+    if stream is None:
+        return ({}, None)
+    buf = getattr(stream, "buffer", None)
+    if buf is not None:
+        raw_bytes = buf.read()
+        if not raw_bytes:
+            return ({}, None)
+        raw_text = raw_bytes.decode("utf-8-sig", errors="replace")
+    else:
+        raw_text = stream.read()
+    cleaned = raw_text.lstrip("\ufeff").strip()
+    if not cleaned:
+        return ({}, None)
+    try:
+        parsed = json.loads(cleaned)
+    except Exception as exc:
+        return (None, exc)
+    if not isinstance(parsed, dict):
+        return (None, ValueError(f"Expected JSON object, got {type(parsed).__name__}"))
+    return (parsed, None)
+
+
 def main() -> None:
     if len(sys.argv) == 2 and sys.argv[1] == "--self-test":
         raise SystemExit(_run_self_test())
     try:
-        payload = _hook_envelope.read_stdin_json(default=None)
+        payload, parse_err = _read_stdin_payload()
+        if parse_err is not None:
+            _log_degraded("stdin_json", parse_err)
+            _hook_envelope.emit_response(
+                _hook_envelope.format_hook_response(
+                    decision="deny",
+                    reason="Blocked (fail-closed): malformed hook JSON payload.",
+                    harness=_hook_envelope.Harness.ANTIGRAVITY,
+                    event_type=_hook_envelope.EventType.PRE_TOOL_USE,
+                )
+            )
+            return
         if not isinstance(payload, dict) or not payload:
             _hook_envelope.emit_response({})
             return
@@ -1408,8 +1543,16 @@ def main() -> None:
             event_type=_hook_envelope.EventType.PRE_TOOL_USE,
         )
         _hook_envelope.emit_response(resp)
-    except Exception:
-        _hook_envelope.emit_response({})
+    except Exception as exc:
+        _log_degraded("main", exc)
+        _hook_envelope.emit_response(
+            _hook_envelope.format_hook_response(
+                decision="deny",
+                reason=f"Blocked (fail-closed): safety hook error ({type(exc).__name__}).",
+                harness=_hook_envelope.Harness.ANTIGRAVITY,
+                event_type=_hook_envelope.EventType.PRE_TOOL_USE,
+            )
+        )
 
 
 if __name__ == "__main__":

@@ -1,12 +1,12 @@
-"""Pure offline, deterministic contract-parity test suite for all 10 Fractalpus hooks.
+"""Pure offline, deterministic contract-parity test suite for all Fractalpus hooks.
 
 Covers:
-1. Hook bijection (hooks/*.py vs hooks.json + explicit post_tool_use delegation; no _*.py registered; get_hook_path rejects _*).
+1. Dynamic hook discovery & dispatcher parity (hooks/*.py vs list_hooks() vs hooks.json; no _*.py registered; at most 1 Python command per (event, matcher); get_hook_path rejects _*).
 2. Zero duplicate dispatch (NC-W1: tool_output_spooled_filter.py single dispatch only via post_tool_use.py).
-3. templates/codex_hooks.json static 10-hook schema parity (zero || python3, zero codex_dispatch.py, explicit --event pre/post on symbol_guard_hook.py).
+3. templates/codex_hooks.json static schema parity (zero || python3, zero codex_dispatch.py, explicit --event pre/post on symbol_guard_hook.py).
 4. templates/codex_run_hook.py runs cleanly on benign synthetic payloads without codex_dispatch.py.
-5. No-PYTHONPATH subprocess smoke tests for all 10 hooks with Antigravity and Codex envelopes (<15s, no tracebacks, valid JSON or empty stdout).
-6. Malformed stdin / UTF-8 BOM / args: null fuzz across all 10 hooks.
+5. No-PYTHONPATH subprocess smoke tests for all discovered non-private hooks with Antigravity and Codex envelopes (<15s, no tracebacks, valid JSON or empty stdout).
+6. Malformed stdin / UTF-8 BOM / args: null fuzz across all discovered non-private hooks.
 7. NC-W1..W3 contract regressions (permissionDecisionReason + hookEventName, wire_lexicon_guard deny + exit 0, post_tool_use toolCall DONE.json wake-up).
 8. NC-RAIL-01..05 safety & topology rails (.env read/edit/write, PowerShell bypasses, L4 launch variants, 3 dogfood false positives).
 """
@@ -27,28 +27,37 @@ from typing import Any
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 HOOKS_DIR = REPO_ROOT / "hooks"
 HOOKS_JSON_PATH = REPO_ROOT / "hooks.json"
 CODEX_HOOKS_JSON_PATH = REPO_ROOT / "templates" / "codex_hooks.json"
 CODEX_RUN_HOOK_PATH = REPO_ROOT / "templates" / "codex_run_hook.py"
 
-EXPECTED_NON_PRIVATE_HOOKS: frozenset[str] = frozenset(
+DISPATCHER_HOOKS: frozenset[str] = frozenset(
     {
-        "dogfood_telemetry_hook.py",
-        "fractal_topology_guard.py",
-        "guard_universal_safety.py",
-        "pcp_recovery_hook.py",
-        "post_tool_use.py",
-        "session_start.py",
-        "shift_staleness_guard.py",
-        "symbol_guard_hook.py",
+        "pre_invocation_dispatcher.py",
+        "pre_tool_use_dispatcher.py",
+        "post_tool_use_dispatcher.py",
+    }
+)
+REQUIRED_HOOKS_JSON_SCRIPTS: frozenset[str] = frozenset({"session_start.py"}) | DISPATCHER_HOOKS
+DELEGATED_HOOKS: frozenset[str] = frozenset({"tool_output_spooled_filter.py"})
+DISALLOWED_STANDALONE_HOOKS: frozenset[str] = frozenset(
+    {
         "tool_output_spooled_filter.py",
         "wire_lexicon_guard.py",
     }
 )
 
-DELEGATED_HOOKS: frozenset[str] = frozenset({"tool_output_spooled_filter.py"})
-DIRECT_HOOKS: frozenset[str] = EXPECTED_NON_PRIVATE_HOOKS - DELEGATED_HOOKS
+
+def _discover_non_private_hooks() -> list[str]:
+    """Dynamically discover all non-private hooks/*.py files on disk."""
+    return sorted(
+        p.name
+        for p in HOOKS_DIR.iterdir()
+        if p.is_file() and p.suffix == ".py" and not p.name.startswith("_")
+    )
 
 _HOOK_CMD_RE = re.compile(r"hooks/([A-Za-z0-9_.-]+\.py)")
 _CODEX_RUN_HOOK_RE = re.compile(r"['\"]([A-Za-z0-9_.-]+\.py)['\"]")
@@ -156,47 +165,73 @@ def _assert_no_traceback(stderr_text: str, label: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 1. Bijection & helper rejection
+# 1. Dynamic discovery, dispatcher parity & helper rejection
 # ---------------------------------------------------------------------------
 
 
-def test_hooks_on_disk_match_expected_10() -> None:
-    disk_hooks = {
-        p.name
-        for p in HOOKS_DIR.iterdir()
-        if p.is_file() and p.suffix == ".py" and not p.name.startswith("_")
-    }
-    assert disk_hooks == EXPECTED_NON_PRIVATE_HOOKS, (
-        f"Unexpected hooks set.\n"
-        f"  missing={sorted(EXPECTED_NON_PRIVATE_HOOKS - disk_hooks)}\n"
-        f"  extra={sorted(disk_hooks - EXPECTED_NON_PRIVATE_HOOKS)}"
+def test_hooks_on_disk_match_list_hooks_dynamically() -> None:
+    from fractalpus.hooks import list_hooks
+
+    disk_hooks = set(_discover_non_private_hooks())
+    assert disk_hooks, "No non-private hooks/*.py files found on disk"
+    assert REQUIRED_HOOKS_JSON_SCRIPTS.issubset(disk_hooks), (
+        f"Missing required hooks on disk: {sorted(REQUIRED_HOOKS_JSON_SCRIPTS - disk_hooks)}"
+    )
+    listed = set(list_hooks())
+    assert listed == disk_hooks, (
+        f"list_hooks() diverged from non-private hooks/*.py on disk.\n"
+        f"  missing_from_list={sorted(disk_hooks - listed)}\n"
+        f"  extra_in_list={sorted(listed - disk_hooks)}"
     )
 
 
-def test_hooks_json_bijection_and_no_private_helpers() -> None:
+def test_hooks_json_dispatcher_parity_and_no_private_helpers() -> None:
+    disk_hooks = set(_discover_non_private_hooks())
     data = json.loads(HOOKS_JSON_PATH.read_text(encoding="utf-8"))
     entries = _iter_repo_hooks_json_entries(data)
+    assert entries, "hooks.json has no enabled hook entries"
+
     registered: set[str] = set()
-    for _event, _matcher, cmd in entries:
+    event_scripts: dict[str, set[str]] = {}
+    commands_per_event_matcher: dict[tuple[str, str], list[str]] = {}
+    for event, matcher, cmd in entries:
         matches = _HOOK_CMD_RE.findall(cmd.replace("\\", "/"))
         assert matches, f"hooks.json command does not reference a hooks/*.py file: {cmd!r}"
+        commands_per_event_matcher.setdefault((event, matcher), []).append(cmd)
         for name in matches:
             assert not name.startswith("_"), f"Private helper {name!r} must NOT be registered in hooks.json"
+            assert name in disk_hooks, f"hooks.json references non-existent hook {name!r}"
             registered.add(name)
+            event_scripts.setdefault(event, set()).add(name)
 
-    assert registered == DIRECT_HOOKS, (
-        f"hooks.json registered set mismatch.\n"
-        f"  missing={sorted(DIRECT_HOOKS - registered)}\n"
-        f"  extra={sorted(registered - DIRECT_HOOKS)}"
+    multi_cmd = {k: v for k, v in commands_per_event_matcher.items() if len(v) > 1}
+    assert not multi_cmd, f"hooks.json must register at most 1 Python command per (event, matcher): {multi_cmd}"
+
+    assert "session_start.py" in event_scripts.get("SessionStart", set()), (
+        f"hooks.json SessionStart must register session_start.py; got {event_scripts.get('SessionStart')}"
     )
-    assert "tool_output_spooled_filter.py" not in registered
+    assert "pre_invocation_dispatcher.py" in event_scripts.get("PreInvocation", set()), (
+        f"hooks.json PreInvocation must register pre_invocation_dispatcher.py; got {event_scripts.get('PreInvocation')}"
+    )
+    assert "pre_tool_use_dispatcher.py" in event_scripts.get("PreToolUse", set()), (
+        f"hooks.json PreToolUse must register pre_tool_use_dispatcher.py; got {event_scripts.get('PreToolUse')}"
+    )
+    assert "post_tool_use_dispatcher.py" in event_scripts.get("PostToolUse", set()), (
+        f"hooks.json PostToolUse must register post_tool_use_dispatcher.py; got {event_scripts.get('PostToolUse')}"
+    )
+    assert REQUIRED_HOOKS_JSON_SCRIPTS.issubset(registered), (
+        f"hooks.json missing required scripts: {sorted(REQUIRED_HOOKS_JSON_SCRIPTS - registered)}"
+    )
+    for forbidden in sorted(DISALLOWED_STANDALONE_HOOKS):
+        assert forbidden not in registered, f"{forbidden} must NOT be registered standalone in hooks.json"
 
 
 def test_get_hook_path_rejects_underscore_helpers() -> None:
     from fractalpus.hooks import get_hook_path, list_hooks
 
+    disk_hooks = set(_discover_non_private_hooks())
     listed = set(list_hooks())
-    assert listed == EXPECTED_NON_PRIVATE_HOOKS
+    assert listed == disk_hooks
     assert all(not name.startswith("_") for name in listed)
 
     for bad in ("_hook_envelope", "_hook_envelope.py", "_shell_split", "_shell_split.py", ".hidden", "../x.py"):
@@ -234,7 +269,7 @@ def test_nc_w1_single_dispatch_for_tool_output_spooled_filter() -> None:
 
     # Confirm no OTHER hook references tool_output_spooled_filter.py via code.
     other_callers: list[str] = []
-    for hook_name in EXPECTED_NON_PRIVATE_HOOKS - {"post_tool_use.py", "tool_output_spooled_filter.py"}:
+    for hook_name in set(_discover_non_private_hooks()) - {"post_tool_use.py", "tool_output_spooled_filter.py"}:
         src = (HOOKS_DIR / hook_name).read_text(encoding="utf-8")
         if "tool_output_spooled_filter" in src:
             other_callers.append(hook_name)
@@ -295,10 +330,11 @@ def test_codex_hooks_json_static_schema_parity() -> None:
                     )
                     symbol_events["post"] = cmd
 
-    assert registered == DIRECT_HOOKS, (
+    expected_codex_hooks = set(_discover_non_private_hooks()) - DISPATCHER_HOOKS - DELEGATED_HOOKS
+    assert registered == expected_codex_hooks, (
         f"codex_hooks.json registered set mismatch.\n"
-        f"  missing={sorted(DIRECT_HOOKS - registered)}\n"
-        f"  extra={sorted(registered - DIRECT_HOOKS)}"
+        f"  missing={sorted(expected_codex_hooks - registered)}\n"
+        f"  extra={sorted(registered - expected_codex_hooks)}"
     )
     assert {"pre", "post"}.issubset(symbol_events), (
         f"codex_hooks.json must wire symbol_guard_hook.py with both --event pre and --event post: {symbol_events}"
@@ -368,16 +404,16 @@ def test_codex_run_hook_fails_closed_on_missing_guard_hook(tmp_path: Path) -> No
 
 
 # ---------------------------------------------------------------------------
-# 5. No-PYTHONPATH subprocess smoke test across ALL 10 hooks
+# 5. No-PYTHONPATH subprocess smoke test across ALL discovered hooks
 # ---------------------------------------------------------------------------
 
 
-_ALL_HOOKS_SORTED = sorted(EXPECTED_NON_PRIVATE_HOOKS)
+_ALL_HOOKS_SORTED = _discover_non_private_hooks()
 
 
 @pytest.mark.parametrize("hook_name", _ALL_HOOKS_SORTED)
 @pytest.mark.parametrize("envelope_kind", ["antigravity", "codex"])
-def test_no_pythonpath_subprocess_smoke_all_10_hooks(
+def test_no_pythonpath_subprocess_smoke_all_hooks(
     tmp_path: Path,
     hook_name: str,
     envelope_kind: str,
@@ -392,7 +428,11 @@ def test_no_pythonpath_subprocess_smoke_all_10_hooks(
         }
     else:
         payload = {
-            "hook_event_name": "PostToolUse" if hook_name in ("post_tool_use.py", "tool_output_spooled_filter.py") else "PreToolUse",
+            "hook_event_name": (
+                "PostToolUse"
+                if hook_name in ("post_tool_use.py", "post_tool_use_dispatcher.py", "tool_output_spooled_filter.py")
+                else "PreToolUse"
+            ),
             "session_id": "sess-parity-smoke-1",
             "cwd": str(tmp_path),
             "tool_name": "Bash",
@@ -503,7 +543,7 @@ def test_fractal_topology_guard_lazy_import_and_fail_closed_smoke(tmp_path: Path
 
 
 # ---------------------------------------------------------------------------
-# 6. Malformed stdin / UTF-8 BOM / args: null fuzz across ALL 10 hooks
+# 6. Malformed stdin / UTF-8 BOM / args: null fuzz across ALL discovered hooks
 # ---------------------------------------------------------------------------
 
 
@@ -517,7 +557,7 @@ _FUZZ_INPUTS: list[tuple[str, bytes]] = [
 
 @pytest.mark.parametrize("hook_name", _ALL_HOOKS_SORTED)
 @pytest.mark.parametrize("fuzz_name,fuzz_bytes", _FUZZ_INPUTS)
-def test_malformed_stdin_fuzz_all_10_hooks(
+def test_malformed_stdin_fuzz_all_hooks(
     tmp_path: Path,
     hook_name: str,
     fuzz_name: str,

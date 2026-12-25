@@ -9,7 +9,17 @@
       }
     ]
   },
-  "fractalpus-universal-safety": {
+  "fractalpus-pre-invocation": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python ./hooks/pre_invocation_dispatcher.py",
+        "timeout": 5
+      }
+    ]
+  },
+  "fractalpus-pre-tool-use": {
     "enabled": true,
     "PreToolUse": [
       {
@@ -17,7 +27,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python ./hooks/guard_universal_safety.py",
+            "command": "python ./hooks/pre_tool_use_dispatcher.py",
             "timeout": 5
           }
         ]
@@ -27,7 +37,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python ./hooks/guard_universal_safety.py",
+            "command": "python ./hooks/pre_tool_use_dispatcher.py",
             "timeout": 5
           }
         ]
@@ -37,7 +47,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python ./hooks/guard_universal_safety.py",
+            "command": "python ./hooks/pre_tool_use_dispatcher.py",
             "timeout": 5
           }
         ]
@@ -47,7 +57,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python ./hooks/guard_universal_safety.py",
+            "command": "python ./hooks/pre_tool_use_dispatcher.py",
             "timeout": 5
           }
         ]
@@ -57,7 +67,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python ./hooks/guard_universal_safety.py",
+            "command": "python ./hooks/pre_tool_use_dispatcher.py",
             "timeout": 5
           }
         ]
@@ -67,7 +77,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python ./hooks/guard_universal_safety.py",
+            "command": "python ./hooks/pre_tool_use_dispatcher.py",
             "timeout": 5
           }
         ]
@@ -77,109 +87,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python ./hooks/guard_universal_safety.py",
-            "timeout": 5
-          }
-        ]
-      }
-    ]
-  },
-  "fractalpus-pcp-recovery": {
-    "enabled": true,
-    "PreInvocation": [
-      {
-        "type": "command",
-        "command": "python ./hooks/pcp_recovery_hook.py",
-        "timeout": 5
-      }
-    ]
-  },
-  "fractalpus-shift-staleness": {
-    "enabled": true,
-    "PreInvocation": [
-      {
-        "type": "command",
-        "command": "python ./hooks/shift_staleness_guard.py",
-        "timeout": 5
-      }
-    ],
-    "PreToolUse": [
-      {
-        "matcher": "edit_file",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/shift_staleness_guard.py",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "write_file",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/shift_staleness_guard.py",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "replace_file_content",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/shift_staleness_guard.py",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "multi_replace_file_content",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/shift_staleness_guard.py",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "write_to_file",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/shift_staleness_guard.py",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "swarm",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/shift_staleness_guard.py",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "run_command",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/shift_staleness_guard.py",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "invoke_subagent",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/shift_staleness_guard.py",
+            "command": "python ./hooks/pre_tool_use_dispatcher.py",
             "timeout": 5
           }
         ]
@@ -189,89 +97,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python ./hooks/shift_staleness_guard.py",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "send_message",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/shift_staleness_guard.py",
-            "timeout": 5
-          }
-        ]
-      }
-    ]
-  },
-  "fractalpus-topology-guard": {
-    "enabled": true,
-    "PreInvocation": [
-      {
-        "type": "command",
-        "command": "python ./hooks/fractal_topology_guard.py",
-        "timeout": 5
-      }
-    ],
-    "PreToolUse": [
-      {
-        "matcher": "schedule",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/fractal_topology_guard.py",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "edit_file",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/fractal_topology_guard.py",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "write_file",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/fractal_topology_guard.py",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "replace_file_content",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/fractal_topology_guard.py",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "multi_replace_file_content",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/fractal_topology_guard.py",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "write_to_file",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/fractal_topology_guard.py",
+            "command": "python ./hooks/pre_tool_use_dispatcher.py",
             "timeout": 5
           }
         ]
@@ -281,17 +107,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python ./hooks/fractal_topology_guard.py",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "run_command",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/fractal_topology_guard.py",
+            "command": "python ./hooks/pre_tool_use_dispatcher.py",
             "timeout": 5
           }
         ]
@@ -301,14 +117,14 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python ./hooks/fractal_topology_guard.py",
+            "command": "python ./hooks/pre_tool_use_dispatcher.py",
             "timeout": 5
           }
         ]
       }
     ]
   },
-  "fractalpus-post-tool-use-done": {
+  "fractalpus-post-tool-use": {
     "enabled": true,
     "PostToolUse": [
       {
@@ -316,7 +132,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python ./hooks/post_tool_use.py",
+            "command": "python ./hooks/post_tool_use_dispatcher.py",
             "timeout": 10
           }
         ]
@@ -326,7 +142,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python ./hooks/post_tool_use.py",
+            "command": "python ./hooks/post_tool_use_dispatcher.py",
             "timeout": 10
           }
         ]
@@ -336,7 +152,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python ./hooks/post_tool_use.py",
+            "command": "python ./hooks/post_tool_use_dispatcher.py",
             "timeout": 10
           }
         ]
@@ -346,7 +162,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python ./hooks/post_tool_use.py",
+            "command": "python ./hooks/post_tool_use_dispatcher.py",
             "timeout": 10
           }
         ]
@@ -356,7 +172,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python ./hooks/post_tool_use.py",
+            "command": "python ./hooks/post_tool_use_dispatcher.py",
             "timeout": 10
           }
         ]
@@ -366,260 +182,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python ./hooks/post_tool_use.py",
+            "command": "python ./hooks/post_tool_use_dispatcher.py",
             "timeout": 10
-          }
-        ]
-      }
-    ]
-  },
-  "fractalpus-symbol-guard": {
-    "enabled": true,
-    "PreToolUse": [
-      {
-        "matcher": "edit_file",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/symbol_guard_hook.py --event pre",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "write_file",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/symbol_guard_hook.py --event pre",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "replace_file_content",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/symbol_guard_hook.py --event pre",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "multi_replace_file_content",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/symbol_guard_hook.py --event pre",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "write_to_file",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/symbol_guard_hook.py --event pre",
-            "timeout": 5
-          }
-        ]
-      }
-    ],
-    "PostToolUse": [
-      {
-        "matcher": "edit_file",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/symbol_guard_hook.py --event post",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "write_file",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/symbol_guard_hook.py --event post",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "replace_file_content",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/symbol_guard_hook.py --event post",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "multi_replace_file_content",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/symbol_guard_hook.py --event post",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "write_to_file",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/symbol_guard_hook.py --event post",
-            "timeout": 5
-          }
-        ]
-      }
-    ]
-  },
-  "fractalpus-dogfood-telemetry": {
-    "enabled": true,
-    "PostToolUse": [
-      {
-        "matcher": "edit_file",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/dogfood_telemetry_hook.py",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "write_file",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/dogfood_telemetry_hook.py",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "write_to_file",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/dogfood_telemetry_hook.py",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "replace_file_content",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/dogfood_telemetry_hook.py",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "multi_replace_file_content",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/dogfood_telemetry_hook.py",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "run_command",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/dogfood_telemetry_hook.py",
-            "timeout": 5
-          }
-        ]
-      }
-    ]
-  },
-  "fractalpus-dogfood-telemetry-pre": {
-    "enabled": true,
-    "PreToolUse": [
-      {
-        "matcher": "run_command",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/dogfood_telemetry_hook.py --event pre",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "edit_file",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/dogfood_telemetry_hook.py --event pre",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "write_file",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/dogfood_telemetry_hook.py --event pre",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "write_to_file",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/dogfood_telemetry_hook.py --event pre",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "replace_file_content",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/dogfood_telemetry_hook.py --event pre",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "multi_replace_file_content",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/dogfood_telemetry_hook.py --event pre",
-            "timeout": 5
-          }
-        ]
-      }
-    ]
-  },
-  "fractalpus-wire-lexicon-guard": {
-    "enabled": true,
-    "PreToolUse": [
-      {
-        "matcher": "send_message",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/wire_lexicon_guard.py",
-            "timeout": 5
           }
         ]
       }

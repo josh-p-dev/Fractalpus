@@ -1,0 +1,257 @@
+"""Single-process PreInvocation hook dispatcher.
+
+Pure Python 3.10+ stdlib only, zero PYTHONPATH required, LF line endings.
+Reads stdin once and runs all 3 PreInvocation hooks in deterministic order:
+  1. pcp_recovery_hook.handle_pre_invocation(payload)
+  2. shift_staleness_guard.handle_pre_invocation(payload)
+  3. fractal_topology_guard.handle_payload(payload)
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import types
+from typing import Any
+
+_HOOKS_DIR = Path(__file__).resolve().parent
+_MODULE_CACHE: dict[str, Any] = {}
+
+
+def _ensure_hooks_package() -> None:
+    if "hooks" not in sys.modules:
+        hooks_pkg = types.ModuleType("hooks")
+        hooks_pkg.__path__ = [str(_HOOKS_DIR)]  # type: ignore[attr-defined]
+        hooks_pkg.__package__ = "hooks"
+        sys.modules["hooks"] = hooks_pkg
+
+
+def _load_sibling_module(name: str) -> Any:
+    """Lazy-load a sibling module from `hooks/` without mutating `sys.path`."""
+    cached = _MODULE_CACHE.get(name)
+    if cached is not None:
+        return cached
+    _ensure_hooks_package()
+    module_path = _HOOKS_DIR / f"{name}.py"
+    cache_key = f"hooks.{name}"
+    existing = sys.modules.get(cache_key)
+    if existing is not None and getattr(existing, "__file__", None):
+        try:
+            if Path(existing.__file__).resolve() == module_path.resolve():
+                _MODULE_CACHE[name] = existing
+                return existing
+        except OSError:
+            pass
+    spec = importlib.util.spec_from_file_location(cache_key, str(module_path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load sibling hook module {name!r} from {module_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[cache_key] = module
+    setattr(sys.modules["hooks"], name, module)
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(cache_key, None)
+        raise
+    _MODULE_CACHE[name] = module
+    return module
+
+
+def _get_envelope() -> Any:
+    return _load_sibling_module("_hook_envelope")
+
+
+def _redact_single_line(text: str, max_len: int = 220) -> str:
+    try:
+        env = _get_envelope()
+        redacted = str(env.redact_secret_text(text, max_len=max_len))
+    except Exception:
+        redacted = str(text)[:max_len]
+    return " ".join(redacted.splitlines()).strip()
+
+
+def _log_stderr(prefix: str, detail: str) -> None:
+    try:
+        sys.stderr.write(f"[pre_invocation_dispatcher] {prefix}: {_redact_single_line(detail)}\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
+def _is_deny_response(resp: Any) -> bool:
+    if not isinstance(resp, dict):
+        return False
+    if str(resp.get("decision") or "").strip().lower() == "deny":
+        return True
+    hso = resp.get("hookSpecificOutput")
+    if isinstance(hso, dict):
+        if str(hso.get("permissionDecision") or "").strip().lower() == "deny":
+            return True
+        if str(hso.get("decision") or "").strip().lower() == "deny":
+            return True
+    return False
+
+
+def _collect_pre_invocation_output(
+    resp: Any,
+    inject_steps: list[Any],
+    system_messages: list[str],
+    additional_contexts: list[str],
+    termination_behavior: list[str],
+) -> None:
+    if not isinstance(resp, dict) or not resp:
+        return
+    steps = resp.get("injectSteps")
+    if isinstance(steps, list):
+        for step in steps:
+            if step and step not in inject_steps:
+                inject_steps.append(step)
+    tb = resp.get("terminationBehavior")
+    if isinstance(tb, str) and tb.strip() and not termination_behavior:
+        termination_behavior.append(tb.strip())
+    sm = resp.get("systemMessage")
+    if isinstance(sm, str) and sm.strip() and sm.strip() not in system_messages:
+        system_messages.append(sm.strip())
+    ac = resp.get("additionalContext")
+    if isinstance(ac, str) and ac.strip() and ac.strip() not in additional_contexts:
+        additional_contexts.append(ac.strip())
+    hso = resp.get("hookSpecificOutput")
+    if isinstance(hso, dict):
+        hac = hso.get("additionalContext")
+        if isinstance(hac, str) and hac.strip() and hac.strip() not in additional_contexts:
+            additional_contexts.append(hac.strip())
+
+
+def dispatch_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
+    """Dispatch a parsed PreInvocation payload through all 3 hooks in deterministic order."""
+    env = _get_envelope()
+    if not isinstance(payload, dict) or not payload:
+        return {}
+
+    harness = env.detect_harness(payload)
+    is_codex_or_claude = harness in (env.Harness.CODEX, env.Harness.CLAUDE_CODE)
+
+    inject_steps: list[Any] = []
+    system_messages: list[str] = []
+    additional_contexts: list[str] = []
+    termination_behavior: list[str] = []
+
+    # 1. pcp_recovery_hook
+    try:
+        pcp_mod = _load_sibling_module("pcp_recovery_hook")
+        pcp_res = pcp_mod.handle_pre_invocation(payload)
+        if _is_deny_response(pcp_res):
+            return pcp_res
+        _collect_pre_invocation_output(
+            pcp_res, inject_steps, system_messages, additional_contexts, termination_behavior
+        )
+    except Exception as exc:
+        _log_stderr("pcp_recovery_hook degraded", f"{type(exc).__name__}: {exc}")
+
+    # 2. shift_staleness_guard
+    try:
+        stale_mod = _load_sibling_module("shift_staleness_guard")
+        stale_res = stale_mod.handle_pre_invocation(payload)
+        if _is_deny_response(stale_res):
+            return stale_res
+        _collect_pre_invocation_output(
+            stale_res, inject_steps, system_messages, additional_contexts, termination_behavior
+        )
+    except Exception as exc:
+        _log_stderr("shift_staleness_guard degraded", f"{type(exc).__name__}: {exc}")
+
+    # 3. fractal_topology_guard (PreInvocation phase)
+    try:
+        topo_mod = _load_sibling_module("fractal_topology_guard")
+        topo_res = topo_mod.handle_payload(payload)
+        if _is_deny_response(topo_res):
+            return topo_res
+        _collect_pre_invocation_output(
+            topo_res, inject_steps, system_messages, additional_contexts, termination_behavior
+        )
+    except Exception as exc:
+        _log_stderr("fractal_topology_guard degraded", f"{type(exc).__name__}: {exc}")
+
+    if not inject_steps and not system_messages and not additional_contexts:
+        return {}
+
+    merged_sm = "\n\n".join(system_messages)
+    merged_ac = "\n\n".join(additional_contexts)
+
+    if is_codex_or_claude:
+        # Extract any Antigravity-style injectSteps text into combined context if needed
+        extra_texts: list[str] = []
+        for step in inject_steps:
+            if isinstance(step, dict):
+                sm_obj = step.get("systemMessage")
+                if isinstance(sm_obj, dict):
+                    txt = sm_obj.get("systemMessage")
+                    if isinstance(txt, str) and txt.strip() and txt.strip() not in extra_texts:
+                        extra_texts.append(txt.strip())
+        combined_ac_parts = [p for p in (*extra_texts, merged_ac) if p]
+        combined_ac = "\n\n".join(dict.fromkeys(combined_ac_parts))
+        combined_sm = merged_sm or combined_ac
+        resp: dict[str, Any] = {
+            "hookSpecificOutput": {
+                "hookEventName": env.EventType.PRE_INVOCATION.value,
+                "additionalContext": combined_ac,
+            },
+        }
+        if combined_sm:
+            resp["systemMessage"] = combined_sm
+        if combined_ac:
+            resp["additionalContext"] = combined_ac
+        return resp
+
+    resp = {}
+    if inject_steps:
+        resp["injectSteps"] = inject_steps
+        resp["terminationBehavior"] = termination_behavior[0] if termination_behavior else ""
+    if merged_sm:
+        resp["systemMessage"] = merged_sm
+    if merged_ac:
+        resp["additionalContext"] = merged_ac
+    return resp
+
+
+def _read_stdin_raw() -> str:
+    stream = getattr(sys, "stdin", None)
+    if stream is None:
+        return ""
+    buf = getattr(stream, "buffer", None)
+    if buf is not None:
+        raw_bytes = buf.read()
+        if not raw_bytes:
+            return ""
+        return raw_bytes.decode("utf-8-sig", errors="replace")
+    return stream.read().lstrip("\ufeff")
+
+
+def main() -> int:
+    env = _get_envelope()
+    try:
+        raw = _read_stdin_raw()
+        cleaned = raw.strip()
+        if not cleaned:
+            env.emit_response({})
+            return 0
+        try:
+            parsed = json.loads(cleaned)
+        except (json.JSONDecodeError, ValueError) as exc:
+            _log_stderr("invalid stdin JSON", f"{type(exc).__name__}: {exc}")
+            env.emit_response({})
+            return 0
+        if not isinstance(parsed, dict) or not parsed:
+            env.emit_response({})
+            return 0
+        env.emit_response(dispatch_pre_invocation(parsed))
+        return 0
+    except Exception as exc:
+        _log_stderr("unhandled dispatcher exception", f"{type(exc).__name__}: {exc}")
+        env.emit_response({})
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

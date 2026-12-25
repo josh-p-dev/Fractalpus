@@ -27,8 +27,14 @@ def _build_parser(prog: str | None = None) -> argparse.ArgumentParser:
         help="Scan a repository for hot contention files.",
     )
     scan_parser.add_argument(
+        "target",
+        nargs="?",
+        default=None,
+        help="Optional path to the repository to scan (defaults to --repo or .).",
+    )
+    scan_parser.add_argument(
         "--repo",
-        default=".",
+        default=None,
         help="Path to the repository (default: .).",
     )
     scan_parser.add_argument(
@@ -175,8 +181,9 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
 
     try:
         if args.command == "scan":
+            repo_path = args.repo if args.repo is not None else (args.target or ".")
             result = scan_contention(
-                repo_path=args.repo,
+                repo_path=repo_path,
                 top_n=args.top_n,
                 max_commits=args.max_commits,
                 exclude_tests=not args.include_tests,

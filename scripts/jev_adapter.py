@@ -65,8 +65,42 @@ compute_image_digest = _receipts_mod.compute_image_digest
 redact_error_summary = _receipts_mod.redact_error_summary
 append_receipt = _receipts_mod.append_receipt
 
+def _extract_jev_model_from_config_module(cfg_mod: Any) -> str | None:
+    slug = getattr(cfg_mod, "MODEL_SLUG_JEV_1_16_0", None)
+    if isinstance(slug, str) and slug.strip():
+        return slug.strip()
+    fallbacks = getattr(cfg_mod, "_FALLBACK_DEFAULTS", None)
+    if isinstance(fallbacks, Mapping):
+        jev_cfg = fallbacks.get("jev")
+        if isinstance(jev_cfg, Mapping):
+            model = jev_cfg.get("model")
+            if isinstance(model, str) and model.strip():
+                return model.strip()
+    return None
+
+
+def _load_default_jev_model() -> str:
+    """Resolve the canonical Jev model slug from `config_loader` without CWD disk I/O."""
+    try:
+        cfg_mod = _load_sibling_module("config_loader", base_dir=Path(__file__).resolve().parent)
+        resolved = _extract_jev_model_from_config_module(cfg_mod)
+        if resolved:
+            return resolved
+    except Exception:
+        pass
+    try:
+        from fractalpus import config_loader as _pkg_cfg_mod  # type: ignore[import-not-found]
+
+        resolved = _extract_jev_model_from_config_module(_pkg_cfg_mod)
+        if resolved:
+            return resolved
+    except Exception:
+        pass
+    return "jev-1.16.0"
+
+
 DEFAULT_BASE_URL = "https://api.typesafe.ai"
-DEFAULT_MODEL = "jev-1.16.0"
+DEFAULT_MODEL = _load_default_jev_model()
 MAX_NESTING_DEPTH = 64
 MAX_BODY_BYTES = 32 * 1024 * 1024
 

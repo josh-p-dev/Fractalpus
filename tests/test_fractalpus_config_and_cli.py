@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -1149,6 +1150,31 @@ def test_init_seeds_cul_capture_gitignore_patterns(tmp_path: Path) -> None:
     assert ".ops/captures/" in gi_lines
     assert "*.cul-capture.png" in gi_lines
     assert "*.cul-capture.mp4" in gi_lines
+
+
+@pytest.mark.parametrize("extra_args", ([], ["--auto"]))
+def test_cli_init_emits_amdahl_contention_scan(
+    tmp_path: Path,
+    extra_args: list[str],
+) -> None:
+    repo = tmp_path / ("polyglot_auto" if extra_args else "polyglot_plain")
+    (repo / "app").mkdir(parents=True)
+    (repo / "app" / "worker.py").write_text(
+        "def run_task(x: int) -> int:\n    return x + 1\n",
+        encoding="utf-8",
+    )
+    (repo / "app" / "client.ts").write_text(
+        "export function fetchData(id: string): string { return id; }\n",
+        encoding="utf-8",
+    )
+    started = time.perf_counter()
+    proc = _run_cli("init", str(repo), *extra_args)
+    elapsed = time.perf_counter() - started
+    assert proc.returncode == 0, proc.stderr
+    assert elapsed < 5.0, f"init took {elapsed:.2f}s (expected < 5s)"
+    assert "[Amdahl Contention Scan]" in proc.stdout
+    assert "Parallelism:" in proc.stdout
+    assert "fractalpus architect plan" in proc.stdout
 
 
 def test_cul_check_frames_and_compare_missing_file_structured_json(

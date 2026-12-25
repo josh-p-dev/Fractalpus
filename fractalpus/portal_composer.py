@@ -3411,7 +3411,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             organ_graph=graph,
             evaluator=evaluator,
             ops_dir=args.ops_dir,
-            max_combos=min(3, max(1, int(args.max_combos))),
+            max_combos=max(1, int(args.max_combos)),
             max_chars=args.max_chars,
         )
         if args.as_json:

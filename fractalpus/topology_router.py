@@ -42,11 +42,15 @@ DEFAULT_STATE_REL_PATH = Path(".ops") / "topology_bandit_state.json"
 
 FEATURE_DIM = 5  # 4 normalized features + 1 bias term
 
+from fractalpus.budget.ledger import (
+    HOSTED_JEV_PRICING_BASIS,
+    TYPESAFE_STD_2027_INPUT_USD_PER_1M,
+    TYPESAFE_STD_2027_OUTPUT_USD_PER_1M,
+    estimate_hosted_jev_cost_usd,
+)
+
 # Honest hosted-Jev baseline constants (distinct from $0 offline deterministic heuristics in fractalpus.jev_features)
 HOSTED_JEV_MODEL_ID = "jev-1.16.0"
-HOSTED_JEV_PRICING_BASIS = "typesafe_std_2027_0.042_per_1M_in_0_out"
-TYPESAFE_STD_2027_INPUT_USD_PER_1M = 0.042
-TYPESAFE_STD_2027_OUTPUT_USD_PER_1M = 0.0
 HOSTED_JEV_LATENCY_BASELINE_MS = {
     "text_p50_ms": 134.5,
     "text_p95_ms": 220.7,

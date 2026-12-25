@@ -423,18 +423,17 @@ _LAUNCH_ONE_BOOL_FLAGS = frozenset({
 })
 
 
-def _extract_fractalpus_launch_one_args(segment: str) -> list[tuple[str, str]] | None:
-    """Return `(raw, unquoted)` args after `fractalpus bus launch-one`, or None if segment is not one."""
+def _extract_fractalpus_cli_args(segment: str) -> list[tuple[str, str]] | None:
+    """Return `(raw, unquoted)` args after `fractalpus` / `python -m fractalpus`, or None."""
     tokens, ok = _shell_split.tokenize_shell_segment(segment)
     if not ok or not tokens:
         return None
     pairs = [(tok, _shell_split.strip_shell_quotes(tok)) for tok in tokens]
     exe_base = _basename_lower(pairs[0][1])
 
-    cli_args: list[tuple[str, str]] | None = None
     if exe_base in ("fractalpus", "fractalpus.exe"):
-        cli_args = pairs[1:]
-    elif _PYTHON_EXE_RE.match(exe_base):
+        return pairs[1:]
+    if _PYTHON_EXE_RE.match(exe_base):
         idx = 1
         if exe_base in ("py", "py.exe") and idx < len(pairs) and _PY_VERSION_FLAG_RE.match(pairs[idx][1]):
             idx += 1
@@ -445,8 +444,13 @@ def _extract_fractalpus_launch_one_args(segment: str) -> list[tuple[str, str]] |
             and pairs[idx][0] == "-m"
             and pairs[idx + 1][1].lower() in ("fractalpus", "fractalpus.cli")
         ):
-            cli_args = pairs[idx + 2 :]
+            return pairs[idx + 2 :]
+    return None
 
+
+def _extract_fractalpus_launch_one_args(segment: str) -> list[tuple[str, str]] | None:
+    """Return `(raw, unquoted)` args after `fractalpus bus launch-one`, or None if segment is not one."""
+    cli_args = _extract_fractalpus_cli_args(segment)
     if (
         cli_args is None
         or len(cli_args) < 2
@@ -527,7 +531,7 @@ def _is_allowed_command_segment(segment: str) -> bool:
     if re.match(r"^gh(?:\.exe)?\s+issue\s+(list|view|comment)(?:\s+.*)?$", seg, re.IGNORECASE):
         return True
 
-    # 4. fractalpus board comment, transition
+    # 4. fractalpus board comment, transition (direct or via `python -m fractalpus`)
     if re.match(r"^(?:python3?\s+(?:\S+[/\\])?)?fractalpus(?:\.exe)?\s+board\s+(comment|transition)(?:\s+.*)?$", seg, re.IGNORECASE):
         return True
 
@@ -535,10 +539,28 @@ def _is_allowed_command_segment(segment: str) -> bool:
     if re.match(r"^(?:python3?\s+(?:\S+[/\\])?)?fractalpus(?:\.exe)?\s+bus\s+(status|watch|inbox|rotate|rotate-shift|retire|rebind|validate|done|send)(?:\s+.*)?$", seg, re.IGNORECASE):
         return True
 
-    # 6. fractalpus bus launch-one (must specify --handoff-file, --retire-old-cid, or --brief-file <SHIFT_HANDOFF.md>)
-    launch_args = _extract_fractalpus_launch_one_args(seg)
-    if launch_args is not None:
-        return _is_valid_launch_one_rotation_args(launch_args)
+    cli_args = _extract_fractalpus_cli_args(seg)
+    if cli_args is not None and len(cli_args) >= 2:
+        subcmd = cli_args[0][1].lower()
+        verb = cli_args[1][1].lower()
+        if subcmd == "board" and verb in ("comment", "transition"):
+            return True
+        if subcmd == "bus" and verb in (
+            "status",
+            "watch",
+            "inbox",
+            "rotate",
+            "rotate-shift",
+            "retire",
+            "rebind",
+            "validate",
+            "done",
+            "send",
+        ):
+            return True
+        # 6. fractalpus bus launch-one (must specify --handoff-file, --retire-old-cid, or --brief-file <SHIFT_HANDOFF.md>)
+        if subcmd == "bus" and verb == "launch-one":
+            return _is_valid_launch_one_rotation_args(cli_args[2:])
 
     return False
 
@@ -651,19 +673,29 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
     if tool_name_lower == "read_file":
         return {}
 
-    # 2. manage_task list / status
+    # 2. send_message (unconditionally allowed at RED so children can notify parents/merge-train)
+    if tool_name_lower == "send_message":
+        return {}
+
+    # 3. manage_task list / status
     if tool_name_lower == "manage_task":
         action = str(tool_args.get("Action") or tool_args.get("action") or "").strip().lower()
         if action in ("list", "status"):
             return {}
 
-    # 3. swarm status / kill
+    # 4. manage_subagents list
+    if tool_name_lower == "manage_subagents":
+        action = str(tool_args.get("Action") or tool_args.get("action") or "").strip().lower()
+        if action == "list":
+            return {}
+
+    # 5. swarm status / kill
     if tool_name_lower == "swarm":
         action = str(tool_args.get("action") or tool_args.get("Action") or "").strip().lower()
         if action in ("status", "kill"):
             return {}
 
-    # 4. File mutating tools (allowed strictly on handoff/continuity files)
+    # 6. File mutating tools (allowed strictly on handoff/continuity files)
     if tool_name_lower in (
         "edit_file",
         "write_file",
@@ -682,7 +714,7 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
         if _is_allowed_handoff_file(str(target_path)):
             return {}
 
-    # 5. Safe command execution
+    # 7. Safe command execution
     if tool_name_lower in ("run_command", "bash", "execute_command"):
         cmd = (
             tool_args.get("CommandLine")
@@ -698,7 +730,8 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
         f"[FRACTALPUS SHIFT-STALENESS WATCHDOG: RED — SHIFT ROTATION REQUIRED]\n"
         f"Tool {tool_name!r} blocked: your shift has reached RED staleness ({', '.join(reasons)}).\n"
         "Non-handoff product edits, new feature waves, and arbitrary commands are hard-blocked. "
-        "Allowed operations: inspect files (read_file), monitor tasks (manage_task list/status), "
+        "Allowed operations: inspect files (read_file), send handoff/completion notifications "
+        "(send_message), monitor tasks/subagents (manage_task list/status, manage_subagents list), "
         "drain swarm (swarm status/kill), write handoff continuity files (.ops/shifts/*/SHIFT_HANDOFF.*, "
         ".ops/CURRENT.md), and run safe inspection/rotation commands (git status/diff, "
         "fractalpus bus rotate, or fractalpus bus launch-one with --handoff-file, --retire-old-cid, "

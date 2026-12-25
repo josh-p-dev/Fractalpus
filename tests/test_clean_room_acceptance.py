@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import ast
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -22,6 +24,12 @@ REQUIRED_REPORT_KEYS = {
     "wake_liveness",
     "jev_calls_count",
     "tool_bytes_spooled",
+    "skipped_count",
+    "venv_site_packages_only",
+    "env_scrubbed",
+    "pip_cache_isolated",
+    "plugins_dir_isolated",
+    "utf8_no_bom",
     "overall_pass",
     "exit_code",
 }
@@ -115,13 +123,36 @@ def test_positive_vs_negative_deliverable_fixtures():
         assert res.returncode == 0, res.stdout + res.stderr
 
 
-def test_report_schema_and_strict_release_gate_mocked(tmp_path: Path):
-    mod = _load_harness()
-    fake_wheel = tmp_path / "fractalpus-0.0.0-py3-none-any.whl"
-    fake_wheel.write_bytes(b"fake-wheel")
+def _make_fake_run(
+    mod,
+    *,
+    capabilities_ok: bool = True,
+    stale_checkout: bool = False,
+    jev_ok: bool = True,
+    bus_validate_ok: bool = True,
+    spool_ok: bool = True,
+    smartscript_ok: bool = True,
+    wake_ok: bool = True,
+    bus_status_ok: bool = True,
+    upgrade_rc: int = 0,
+    upgrade_doctor_rc: int = 0,
+    upgrade_pre_drift: bool = True,
+    site_packages_isolated: bool = True,
+    nat_init_rc: int = 0,
+    nat_cap_rc: int = 0,
+):
+    state = {
+        "upgrade_cap_calls": 0,
+        "upgrade_doc_calls": 0,
+        "upgrade_lock_seen": None,
+    }
 
     def fake_run(cmd, *, cwd=None, env=None, timeout=120, temp_root=None):
         cmd_str = " ".join(str(c) for c in cmd)
+        cwd_str = str(cwd) if cwd is not None else ""
+        is_upgrade = ("upgrade_case" in cmd_str) or ("upgrade_case" in cwd_str)
+        is_nat = ("naturalistic_repo" in cmd_str) or ("naturalistic_repo" in cwd_str)
+
         if "-m venv" in cmd_str:
             venv_dir = Path(cmd[-1])
             py = mod._venv_python(venv_dir)
@@ -132,20 +163,115 @@ def test_report_schema_and_strict_release_gate_mocked(tmp_path: Path):
             return subprocess.CompletedProcess(cmd, 0, b"", b"")
         if "pip install" in cmd_str:
             return subprocess.CompletedProcess(cmd, 0, b"installed", b"")
-        if "import fractalpus" in cmd_str:
-            return subprocess.CompletedProcess(cmd, 0, b"0.0.0-test\n", b"")
-        if "os.path.dirname(fractalpus.__file__)" in cmd_str:
-            return subprocess.CompletedProcess(cmd, 0, str(REPO_ROOT / "fractalpus").encode("utf-8"), b"")
-        if "doctor --json --out" in cmd_str:
-            out_idx = cmd.index("--out") + 1
-            Path(cmd[out_idx]).write_text('{"status": "ok"}', encoding="utf-8")
-            return subprocess.CompletedProcess(cmd, 0, b"{}", b"")
-        if "capabilities --json --out" in cmd_str:
-            return subprocess.CompletedProcess(cmd, 1, b"", b"missing capability")
+        if "importlib.metadata" in cmd_str:
+            return subprocess.CompletedProcess(cmd, 0, b"2.15.0\n", b"")
+        if "-I" in [str(c) for c in cmd] and "fractalpus.__file__" in cmd_str:
+            if site_packages_isolated:
+                venv_dir = Path(cmd[0]).parent.parent
+                fake_init = venv_dir / "Lib" / "site-packages" / "fractalpus" / "__init__.py"
+                return subprocess.CompletedProcess(cmd, 0, str(fake_init.resolve()).encode("utf-8"), b"")
+            return subprocess.CompletedProcess(cmd, 0, str((REPO_ROOT / "fractalpus" / "__init__.py").resolve()).encode("utf-8"), b"")
+        if "sys.prefix" in cmd_str:
+            return subprocess.CompletedProcess(cmd, 0, str(REPO_ROOT).encode("utf-8"), b"")
+        if len(cmd) > 1 and str(cmd[1]) == "upgrade":
+            repo_idx = cmd.index("--repo") + 1
+            lock_path = Path(cmd[repo_idx]) / ".ops" / "fractalpus.lock.json"
+            if lock_path.is_file():
+                state["upgrade_lock_seen"] = json.loads(lock_path.read_text(encoding="utf-8"))
+            return subprocess.CompletedProcess(cmd, upgrade_rc, b"{}", b"" if upgrade_rc == 0 else b"upgrade failed")
+        if "doctor" in cmd_str and "--json" in cmd_str:
+            if is_upgrade:
+                state["upgrade_doc_calls"] += 1
+                if state["upgrade_doc_calls"] == 1:
+                    status = "WARN" if upgrade_pre_drift else "PASS"
+                    payload = {"checks": [{"name": "config_lock_sync", "status": status}]}
+                    rc = 0
+                else:
+                    payload = {"checks": [{"name": "config_lock_sync", "status": "PASS"}]}
+                    rc = upgrade_doctor_rc
+            else:
+                payload = {"status": "ok"}
+                rc = 0
+            if "--out" in cmd:
+                out_idx = cmd.index("--out") + 1
+                Path(cmd[out_idx]).write_text(json.dumps(payload), encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, rc, json.dumps(payload).encode("utf-8"), b"")
+        if "capabilities" in cmd_str and "--json" in cmd_str:
+            if is_nat:
+                payload = {"capabilities": [], "stale_checkout_detected": False}
+                if "--out" in cmd:
+                    out_idx = cmd.index("--out") + 1
+                    Path(cmd[out_idx]).write_text(json.dumps(payload), encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, nat_cap_rc, json.dumps(payload).encode("utf-8"), b"" if nat_cap_rc == 0 else b"cap failed")
+            if is_upgrade:
+                state["upgrade_cap_calls"] += 1
+                if state["upgrade_cap_calls"] == 1:
+                    payload = {"capabilities": [], "stale_checkout_detected": upgrade_pre_drift}
+                else:
+                    payload = {"capabilities": [], "stale_checkout_detected": False}
+                if "--out" in cmd:
+                    out_idx = cmd.index("--out") + 1
+                    Path(cmd[out_idx]).write_text(json.dumps(payload), encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(payload).encode("utf-8"), b"")
+            if not capabilities_ok:
+                return subprocess.CompletedProcess(cmd, 1, b"", b"missing capability")
+            payload = {"capabilities": [], "stale_checkout_detected": stale_checkout}
+            if "--out" in cmd:
+                out_idx = cmd.index("--out") + 1
+                Path(cmd[out_idx]).write_text(json.dumps(payload), encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(payload).encode("utf-8"), b"")
+        if "init" in cmd_str and is_nat:
+            return subprocess.CompletedProcess(cmd, nat_init_rc, b"{}", b"" if nat_init_rc == 0 else b"init failed")
+        if "jev_gates.audit_done_receipt" in cmd_str:
+            if not jev_ok:
+                return subprocess.CompletedProcess(cmd, 1, b"", b"jev_gates missing")
+            payload = {
+                "pos": {
+                    "claims_match_receipts": True,
+                    "missing_deliverables": [],
+                    "reasons": [],
+                },
+                "neg": {
+                    "claims_match_receipts": False,
+                    "missing_deliverables": ["src/missing.py"],
+                    "reasons": ["missing_deliverables", "claims_mismatch"],
+                },
+            }
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(payload).encode("utf-8"), b"")
+        if "bus" in [str(c) for c in cmd] and "validate" in [str(c) for c in cmd]:
+            file_arg = ""
+            if "--file" in cmd:
+                file_arg = str(cmd[cmd.index("--file") + 1])
+            if "bus_validate_valid" in file_arg:
+                return subprocess.CompletedProcess(cmd, 0 if bus_validate_ok else 1, b"{}", b"")
+            if "bus_validate_invalid" in file_arg:
+                return subprocess.CompletedProcess(cmd, 1 if bus_validate_ok else 0, b"{}", b"")
+            return subprocess.CompletedProcess(cmd, 0 if bus_validate_ok else 1, b"{}", b"")
+        if "bus" in [str(c) for c in cmd] and "watch" in [str(c) for c in cmd]:
+            return subprocess.CompletedProcess(cmd, 0 if wake_ok else 1, b"{}", b"" if wake_ok else b"watch timeout")
+        if "bus" in [str(c) for c in cmd] and "status" in [str(c) for c in cmd]:
+            return subprocess.CompletedProcess(cmd, 0 if bus_status_ok else 1, b"{}", b"" if bus_status_ok else b"status error")
+        if "filter_tool_output" in cmd_str:
+            if not spool_ok:
+                return subprocess.CompletedProcess(cmd, 1, b"", b"spool filter missing")
+            return subprocess.CompletedProcess(cmd, 0, b'{"action": "passthrough", "bytes_saved_verified": 0, "jev_calls": 0}', b"")
+        if "SmartScriptCompiler" in cmd_str:
+            if not smartscript_ok:
+                return subprocess.CompletedProcess(cmd, 1, b"", b"smartscript missing")
+            return subprocess.CompletedProcess(cmd, 0, b'{"compiler_ready": true, "index_type": "dict"}', b"")
         return subprocess.CompletedProcess(cmd, 0, b"{}", b"")
 
+    fake_run.state = state
+    return fake_run
+
+
+def test_report_schema_and_strict_release_gate_mocked(tmp_path: Path):
+    mod = _load_harness()
+    fake_wheel = tmp_path / "fractalpus-0.0.0-py3-none-any.whl"
+    fake_wheel.write_bytes(b"fake-wheel")
+
     out_graceful = tmp_path / "report_graceful.json"
-    with patch.object(mod, "_run", side_effect=fake_run):
+    with patch.object(mod, "_run", side_effect=_make_fake_run(mod, capabilities_ok=False)):
         rc_graceful = mod.main(["--wheel", str(fake_wheel), "--out", str(out_graceful)])
 
     raw_graceful = out_graceful.read_bytes()
@@ -155,7 +281,7 @@ def test_report_schema_and_strict_release_gate_mocked(tmp_path: Path):
     assert report_graceful["exit_code"] == rc_graceful
 
     out_strict = tmp_path / "report_strict.json"
-    with patch.object(mod, "_run", side_effect=fake_run):
+    with patch.object(mod, "_run", side_effect=_make_fake_run(mod, capabilities_ok=False)):
         rc_strict = mod.main(["--wheel", str(fake_wheel), "--out", str(out_strict), "--strict-release-gate"])
 
     raw_strict = out_strict.read_bytes()
@@ -184,48 +310,6 @@ def test_tool_output_spooled_filter_gate():
     )
     assert res.get("jev_calls", 0) == 0
     assert res.get("bytes_saved_verified", 0) == 0
-
-
-def _make_fake_run(mod, *, capabilities_ok: bool = True, jev_ok: bool = True, spool_ok: bool = True, smartscript_ok: bool = True):
-    def fake_run(cmd, *, cwd=None, env=None, timeout=120, temp_root=None):
-        cmd_str = " ".join(str(c) for c in cmd)
-        if "-m venv" in cmd_str:
-            venv_dir = Path(cmd[-1])
-            py = mod._venv_python(venv_dir)
-            py.parent.mkdir(parents=True, exist_ok=True)
-            py.write_text("", encoding="utf-8")
-            fp = mod._venv_fractalpus(venv_dir)
-            fp.write_text("", encoding="utf-8")
-            return subprocess.CompletedProcess(cmd, 0, b"", b"")
-        if "pip install" in cmd_str:
-            return subprocess.CompletedProcess(cmd, 0, b"installed", b"")
-        if "importlib.metadata" in cmd_str:
-            return subprocess.CompletedProcess(cmd, 0, b"2.15.0\n", b"")
-        if "sys.prefix" in cmd_str:
-            return subprocess.CompletedProcess(cmd, 0, str(REPO_ROOT).encode("utf-8"), b"")
-        if "capabilities --json --out" in cmd_str:
-            if not capabilities_ok:
-                return subprocess.CompletedProcess(cmd, 1, b"", b"missing capability")
-            out_idx = cmd.index("--out") + 1
-            Path(cmd[out_idx]).write_text('{"capabilities": []}', encoding="utf-8")
-            return subprocess.CompletedProcess(cmd, 0, b"{}", b"")
-        if "jev_gates.audit_done_receipt" in cmd_str:
-            if not jev_ok:
-                return subprocess.CompletedProcess(cmd, 1, b"", b"jev_gates missing")
-            if "positive_passed" in cmd_str:
-                return subprocess.CompletedProcess(cmd, 0, b'{"positive_passed": true, "negative_rejected": true}', b"")
-            return subprocess.CompletedProcess(cmd, 0, b'{"pos": {"ok": true}, "neg": {"ok": false}}', b"")
-        if "filter_tool_output" in cmd_str:
-            if not spool_ok:
-                return subprocess.CompletedProcess(cmd, 1, b"", b"spool filter missing")
-            return subprocess.CompletedProcess(cmd, 0, b'{"action": "passthrough", "bytes_saved_verified": 0, "jev_calls": 0}', b"")
-        if "SmartScriptCompiler" in cmd_str:
-            if not smartscript_ok:
-                return subprocess.CompletedProcess(cmd, 1, b"", b"smartscript missing")
-            return subprocess.CompletedProcess(cmd, 0, b'{"compiler_ready": true, "index_type": "dict"}', b"")
-        return subprocess.CompletedProcess(cmd, 0, b"{}", b"")
-
-    return fake_run
 
 
 def test_mode_cli_flags_and_baseline_json(tmp_path: Path):
@@ -304,30 +388,236 @@ def test_strict_release_gate_fails_on_skip_and_passes_when_all_live(tmp_path: Pa
     with patch.object(mod, "_run", side_effect=_make_fake_run(mod)):
         rc_no_live = mod.main(["--wheel", str(fake_wheel), "--strict-release-gate", "--out", str(out_no_live)])
     rep_no_live = json.loads(out_no_live.read_text(encoding="utf-8"))
-    assert rc_no_live != 0
+    assert rc_no_live == 1
     assert rep_no_live["gate_passed"] is False
     assert rep_no_live["overall_pass"] is False
-    assert rep_no_live["exit_code"] != 0
+    assert rep_no_live["exit_code"] == 1
 
-    # 2. --strict-release-gate with --live, but a fault check fails/skips -> MUST fail
-    out_cap_fail = tmp_path / "strict_cap_fail.json"
-    with patch.object(mod, "_run", side_effect=_make_fake_run(mod, capabilities_ok=False)):
-        rc_cap_fail = mod.main(["--wheel", str(fake_wheel), "--live", "--strict-release-gate", "--out", str(out_cap_fail)])
-    rep_cap_fail = json.loads(out_cap_fail.read_text(encoding="utf-8"))
-    assert rc_cap_fail != 0
-    assert rep_cap_fail["gate_passed"] is False
-    assert rep_cap_fail["overall_pass"] is False
-    assert rep_cap_fail["exit_code"] != 0
+    # 2. --strict-release-gate --live --mode mechanistic fails when any check fails
+    for label, kwargs in [
+        ("cap_fail", {"capabilities_ok": False}),
+        ("wake_fail", {"wake_ok": False}),
+        ("bus_validate_fail", {"bus_validate_ok": False}),
+        ("jev_fail", {"jev_ok": False}),
+    ]:
+        out_fail = tmp_path / f"strict_{label}.json"
+        with patch.object(mod, "_run", side_effect=_make_fake_run(mod, **kwargs)):
+            rc_fail = mod.main(
+                ["--wheel", str(fake_wheel), "--live", "--mode", "mechanistic", "--strict-release-gate", "--out", str(out_fail)]
+            )
+        rep_fail = json.loads(out_fail.read_text(encoding="utf-8"))
+        assert rc_fail != 0, label
+        assert rep_fail["gate_passed"] is False, label
+        assert rep_fail["overall_pass"] is False, label
+        assert rep_fail["exit_code"] != 0, label
 
-    # 3. --strict-release-gate with --live and all checks passing -> MUST pass
-    out_all_ok = tmp_path / "strict_all_ok.json"
+    # 3. --strict-release-gate --live --mode mechanistic passes when all mechanistic + wake checks pass
+    out_mech_ok = tmp_path / "strict_mech_ok.json"
     with patch.object(mod, "_run", side_effect=_make_fake_run(mod)):
-        rc_all_ok = mod.main(["--wheel", str(fake_wheel), "--live", "--strict-release-gate", "--out", str(out_all_ok)])
-    rep_all_ok = json.loads(out_all_ok.read_text(encoding="utf-8"))
-    assert rc_all_ok == 0
-    assert rep_all_ok["gate_passed"] is True
-    assert rep_all_ok["overall_pass"] is True
-    assert rep_all_ok["exit_code"] == 0
+        rc_mech_ok = mod.main(
+            ["--wheel", str(fake_wheel), "--live", "--mode", "mechanistic", "--strict-release-gate", "--out", str(out_mech_ok)]
+        )
+    rep_mech_ok = json.loads(out_mech_ok.read_text(encoding="utf-8"))
+    assert rc_mech_ok == 0
+    assert rep_mech_ok["gate_passed"] is True
+    assert rep_mech_ok["overall_pass"] is True
+    assert rep_mech_ok["exit_code"] == 0
+
+    # 4. --strict-release-gate --live --mode both passes when bootstrap + mechanistic + live pass
+    # while honestly keeping naturalistic status="unverified" and objective_executed=False
+    out_both = tmp_path / "strict_both.json"
+    with patch.object(mod, "_run", side_effect=_make_fake_run(mod)):
+        rc_both = mod.main(
+            ["--wheel", str(fake_wheel), "--live", "--mode", "both", "--strict-release-gate", "--out", str(out_both)]
+        )
+    rep_both = json.loads(out_both.read_text(encoding="utf-8"))
+    assert rc_both == 0
+    assert rep_both["gate_passed"] is True
+    assert rep_both["overall_pass"] is True
+    assert rep_both["naturalistic_results"]["status"] == "unverified"
+    assert rep_both["naturalistic_results"]["objective_executed"] is False
+    assert rep_both["naturalistic_results"]["bootstrap_verified"] is True
+
+    # 5. --strict-release-gate --live --mode both fails closed when naturalistic bootstrap fails
+    out_both_fail = tmp_path / "strict_both_nat_fail.json"
+    with patch.object(mod, "_run", side_effect=_make_fake_run(mod, nat_cap_rc=1)):
+        rc_both_fail = mod.main(
+            ["--wheel", str(fake_wheel), "--live", "--mode", "both", "--strict-release-gate", "--out", str(out_both_fail)]
+        )
+    rep_both_fail = json.loads(out_both_fail.read_text(encoding="utf-8"))
+    assert rc_both_fail == 1
+    assert rep_both_fail["gate_passed"] is False
+    assert rep_both_fail["overall_pass"] is False
+    assert rep_both_fail["naturalistic_results"]["status"] == "failed"
+
+    # 6. --strict-release-gate --live --mode naturalistic still fails closed when unverified
+    out_nat = tmp_path / "strict_nat_unverified.json"
+    with patch.object(mod, "_run", side_effect=_make_fake_run(mod)):
+        rc_nat = mod.main(
+            ["--wheel", str(fake_wheel), "--live", "--mode", "naturalistic", "--strict-release-gate", "--out", str(out_nat)]
+        )
+    rep_nat = json.loads(out_nat.read_text(encoding="utf-8"))
+    assert rc_nat == 1
+    assert rep_nat["gate_passed"] is False
+    assert rep_nat["overall_pass"] is False
+    assert rep_nat["naturalistic_results"]["status"] == "unverified"
+
+    # 7. NC-P5-03 broken wheel under --strict-release-gate --live fails cleanly
+    broken_wheel = tmp_path / "fractalpus-0.0.0-broken.whl"
+    broken_wheel.write_bytes(b"not-a-valid-wheel")
+    def _fail_pip_run(cmd, *, cwd=None, env=None, timeout=120, temp_root=None):
+        cmd_str = " ".join(str(c) for c in cmd)
+        if "pip install" in cmd_str:
+            return subprocess.CompletedProcess(cmd, 1, b"", b"ERROR: Invalid wheel")
+        return _make_fake_run(mod)(cmd, cwd=cwd, env=env, timeout=timeout, temp_root=temp_root)
+    with patch.object(mod, "_run", side_effect=_fail_pip_run):
+        with pytest.raises(RuntimeError, match="pip install failed"):
+            mod.main(["--wheel", str(broken_wheel), "--live", "--strict-release-gate"])
+
+
+def test_capabilities_cli_probe_detects_stale_checkout(tmp_path: Path):
+    mod = _load_harness()
+    fake_wheel = tmp_path / "fractalpus-2.15.0-py3-none-any.whl"
+    fake_wheel.write_bytes(b"fake-wheel")
+
+    out_ok = tmp_path / "cap_ok.json"
+    with patch.object(mod, "_run", side_effect=_make_fake_run(mod, stale_checkout=False)):
+        rc_ok = mod.main(["--wheel", str(fake_wheel), "--live", "--mode", "mechanistic", "--strict-release-gate", "--out", str(out_ok)])
+    rep_ok = json.loads(out_ok.read_text(encoding="utf-8"))
+    cap_ok = next(r for r in rep_ok["fault_injection_results"] if r["name"] == "capabilities_cli_probe")
+    assert rc_ok == 0
+    assert cap_ok["status"] == "passed"
+
+    out_stale = tmp_path / "cap_stale.json"
+    with patch.object(mod, "_run", side_effect=_make_fake_run(mod, stale_checkout=True)):
+        rc_stale = mod.main(["--wheel", str(fake_wheel), "--live", "--mode", "mechanistic", "--strict-release-gate", "--out", str(out_stale)])
+    rep_stale = json.loads(out_stale.read_text(encoding="utf-8"))
+    cap_stale = next(r for r in rep_stale["fault_injection_results"] if r["name"] == "capabilities_cli_probe")
+    assert rc_stale != 0
+    assert cap_stale["status"] == "failed"
+    assert rep_stale["gate_passed"] is False
+
+
+def test_upgrade_case_drift_and_failure_modes(tmp_path: Path):
+    mod = _load_harness()
+    fake_wheel = tmp_path / "fractalpus-2.15.0-py3-none-any.whl"
+    fake_wheel.write_bytes(b"fake-wheel")
+
+    # Happy path verifies installed_version="2.14.0" and schema_version="1.0" lock seeding
+    runner_ok = _make_fake_run(mod, upgrade_rc=0, upgrade_doctor_rc=0, upgrade_pre_drift=True)
+    out_ok = tmp_path / "upg_ok.json"
+    with patch.object(mod, "_run", side_effect=runner_ok):
+        rc_ok = mod.main(["--wheel", str(fake_wheel), "--live", "--mode", "mechanistic", "--out", str(out_ok)])
+    rep_ok = json.loads(out_ok.read_text(encoding="utf-8"))
+    upg_ok = next(r for r in rep_ok["fault_injection_results"] if r["name"] == "upgrade_case_detection")
+    assert rc_ok == 0
+    assert upg_ok["status"] == "passed"
+    assert runner_ok.state["upgrade_lock_seen"] is not None
+    assert runner_ok.state["upgrade_lock_seen"]["installed_version"] == "2.14.0"
+    assert runner_ok.state["upgrade_lock_seen"]["schema_version"] == "1.0"
+
+    # Failure modes
+    for label, kwargs in [
+        ("upgrade_rc_nonzero", {"upgrade_rc": 1}),
+        ("doctor_rc_nonzero", {"upgrade_doctor_rc": 1}),
+        ("missing_pre_drift", {"upgrade_pre_drift": False}),
+    ]:
+        out_fail = tmp_path / f"upg_{label}.json"
+        with patch.object(mod, "_run", side_effect=_make_fake_run(mod, **kwargs)):
+            rc_fail = mod.main(
+                ["--wheel", str(fake_wheel), "--live", "--mode", "mechanistic", "--strict-release-gate", "--out", str(out_fail)]
+            )
+        rep_fail = json.loads(out_fail.read_text(encoding="utf-8"))
+        upg_fail = next(r for r in rep_fail["fault_injection_results"] if r["name"] == "upgrade_case_detection")
+        assert rc_fail != 0, label
+        assert upg_fail["status"] == "failed", label
+
+
+def test_wake_liveness_probe_pass_and_fail(tmp_path: Path):
+    mod = _load_harness()
+    fp_cli = tmp_path / "fractalpus.exe"
+    fp_cli.write_text("", encoding="utf-8")
+
+    with patch.object(mod, "_run", side_effect=_make_fake_run(mod, wake_ok=True, bus_status_ok=True)):
+        res_ok = mod._run_wake_liveness_probe(fp_cli, temp_root=tmp_path / "wake_ok")
+    assert res_ok["status"] == "passed"
+    assert res_ok["live"] is True
+    assert res_ok["method"] == "bus_watch_done_sentinel"
+    assert res_ok["bus_status_rc"] == 0
+    assert res_ok["watch_rc"] == 0
+    assert res_ok["done_written"] is True
+    assert isinstance(res_ok["elapsed_sec"], float)
+
+    with patch.object(mod, "_run", side_effect=_make_fake_run(mod, wake_ok=False, bus_status_ok=True)):
+        res_fail = mod._run_wake_liveness_probe(fp_cli, temp_root=tmp_path / "wake_fail")
+    assert res_fail["status"] == "failed"
+    assert res_fail["live"] is False
+    assert res_fail["bus_status_rc"] == 0
+    assert res_fail["watch_rc"] != 0
+
+
+def test_naturalistic_live_mode_honest_unverified_and_failed(tmp_path: Path):
+    mod = _load_harness()
+    fp_cli = tmp_path / "fractalpus.exe"
+    fp_cli.write_text("", encoding="utf-8")
+    venv_py = tmp_path / "python.exe"
+    venv_py.write_text("", encoding="utf-8")
+
+    with patch.object(mod, "_run", side_effect=_make_fake_run(mod, nat_init_rc=0, nat_cap_rc=0)):
+        res_unv = mod.run_naturalistic_acceptance(
+            temp_root=tmp_path / "nat_ok",
+            wheel_version="2.15.0",
+            live=True,
+            fp_cli=fp_cli,
+            venv_py=venv_py,
+        )
+    assert res_unv["status"] == "unverified"
+    assert res_unv["telemetry"]["completion_rate"] == 0.0
+    assert res_unv["bootstrap_verified"] is True
+    assert res_unv["objective_executed"] is False
+
+    for label, init_rc, cap_rc in [("init_fail", 1, 0), ("cap_fail", 0, 1)]:
+        with patch.object(mod, "_run", side_effect=_make_fake_run(mod, nat_init_rc=init_rc, nat_cap_rc=cap_rc)):
+            res_fail = mod.run_naturalistic_acceptance(
+                temp_root=tmp_path / f"nat_{label}",
+                wheel_version="2.15.0",
+                live=True,
+                fp_cli=fp_cli,
+                venv_py=venv_py,
+            )
+        assert res_fail["status"] == "failed", label
+        assert res_fail["telemetry"]["completion_rate"] == 0.0, label
+        assert res_fail["bootstrap_verified"] is False, label
+        assert res_fail["objective_executed"] is False, label
+
+
+def test_report_schema_isolation_fields_and_skipped_count(tmp_path: Path):
+    mod = _load_harness()
+    fake_wheel = tmp_path / "fractalpus-2.15.0-py3-none-any.whl"
+    fake_wheel.write_bytes(b"fake-wheel")
+
+    out_iso = tmp_path / "rep_iso.json"
+    with patch.object(mod, "_run", side_effect=_make_fake_run(mod, site_packages_isolated=True)):
+        mod.main(["--wheel", str(fake_wheel), "--mode", "mechanistic", "--out", str(out_iso)])
+    rep_iso = json.loads(out_iso.read_text(encoding="utf-8"))
+    assert REQUIRED_REPORT_KEYS.issubset(rep_iso.keys())
+    assert rep_iso["venv_site_packages_only"] is True
+    assert rep_iso["env_scrubbed"] is True
+    assert rep_iso["pip_cache_isolated"] is True
+    assert rep_iso["plugins_dir_isolated"] is True
+    assert rep_iso["utf8_no_bom"] is True
+    expected_skipped = sum(
+        1
+        for r in (rep_iso["fault_injection_results"] + rep_iso["live_results"])
+        if str(r.get("status", "")).startswith("skipped")
+    )
+    assert rep_iso["skipped_count"] == expected_skipped
+
+    out_leak = tmp_path / "rep_leak.json"
+    with patch.object(mod, "_run", side_effect=_make_fake_run(mod, site_packages_isolated=False)):
+        mod.main(["--wheel", str(fake_wheel), "--mode", "mechanistic", "--out", str(out_leak)])
+    rep_leak = json.loads(out_leak.read_text(encoding="utf-8"))
+    assert rep_leak["venv_site_packages_only"] is False
 
 
 def test_negative_deliverable_rejection_jev_gates(tmp_path: Path):
@@ -339,26 +629,44 @@ def test_negative_deliverable_rejection_jev_gates(tmp_path: Path):
     present_file = tmp_path / "deliverable.py"
     present_file.write_text("VALUE = 1\n", encoding="utf-8")
     missing_file = tmp_path / "missing_deliverable.py"
+    ledger_path = str(tmp_path / "ledger.jsonl")
 
     pos_receipt = {
-        "status": "done",
-        "deliverables": [str(present_file)],
-        "tests_passed": True,
-        "verified_files": [str(present_file)],
+        "status": "completed",
+        "deliverable_path": str(present_file),
+        "pytest_exit_code": 0,
+        "tests_passed": 1,
+        "tests_failed": 0,
+        "expected_deliverables": ["deliverable.py"],
     }
     neg_receipt = {
-        "status": "done",
-        "deliverables": [str(missing_file)],
-        "tests_passed": True,
-        "verified_files": [],
+        "status": "completed",
+        "deliverable_path": str(missing_file),
+        "tests_passed": 1,
+        "tests_failed": 0,
+        "expected_deliverables": ["missing_deliverable.py"],
     }
 
-    r_pos = jev_gates.audit_done_receipt(pos_receipt, live=False)
-    r_neg = jev_gates.audit_done_receipt(neg_receipt, live=False)
+    r_pos = jev_gates.audit_done_receipt(
+        pos_receipt,
+        expected_deliverables=["deliverable.py"],
+        repo_root=str(tmp_path),
+        live=False,
+        ledger_path=ledger_path,
+    )
+    r_neg = jev_gates.audit_done_receipt(
+        neg_receipt,
+        expected_deliverables=["missing_deliverable.py"],
+        repo_root=str(tmp_path),
+        live=False,
+        ledger_path=ledger_path,
+    )
     assert isinstance(r_pos, dict)
     assert isinstance(r_neg, dict)
-    assert r_neg.get("ok", False) is False
-    assert r_neg.get("claims_match_receipts", False) is False
+    assert r_pos.get("claims_match_receipts") is True
+    assert not r_pos.get("missing_deliverables")
+    assert r_neg.get("claims_match_receipts") is False
+    assert bool(r_neg.get("reasons"))
 
 
 def test_naturalistic_acceptance_and_comparative_telemetry_schema(tmp_path: Path):
@@ -448,13 +756,42 @@ def test_scrubbed_env_strips_secrets_and_redirects_home(tmp_path: Path, monkeypa
     assert clean["PYTHONUTF8"] == "1"
     assert clean["HOME"] == str(tmp_path / "home")
     assert clean["USERPROFILE"] == str(tmp_path / "home")
+    assert clean["PIP_CACHE_DIR"] == str(tmp_path / "pip_cache")
+    assert clean["PIP_DISABLE_PIP_VERSION_CHECK"] == "1"
+
+
+def test_all_run_calls_pass_temp_root_ast():
+    source = SCRIPT_PATH.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(SCRIPT_PATH))
+    missing: list[int] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_run":
+            kw_args = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+            if "temp_root" not in kw_args:
+                missing.append(node.lineno)
+            elif isinstance(kw_args["temp_root"], ast.Constant) and kw_args["temp_root"].value is None:
+                missing.append(node.lineno)
+    assert missing == [], f"_run() calls missing temp_root= at lines: {missing}"
+
+
+def test_run_missing_executable_returns_127(tmp_path: Path):
+    mod = _load_harness()
+    res = mod._run([str(tmp_path / "nonexistent_exe.exe")], temp_root=tmp_path)
+    assert res.returncode == 127
+    assert b"executable_not_found" in res.stderr
 
 
 def test_hardening_invariants_source_check():
     source = SCRIPT_PATH.read_text(encoding="utf-8")
     assert "--plugins-dir" in source
     assert "fractalpus.lock.json" in source
+    assert "installed_version" in source
+    assert "--no-cache-dir" in source
+    assert "PIP_CACHE_DIR" in source
     assert '"bus", "--help"' not in source
     assert '"bus", "status"' in source
-
-
+    assert '"bus", "validate"' in source
+    assert re.search(r'"bus"\s*,\s*"watch"', source)
+    assert "--verify-live" in source
+    assert '.get("ok",' not in source
+    assert ".get('ok'," not in source

@@ -414,3 +414,36 @@ def test_verify_live_and_cli_outputs(
     assert code_hum == 0
     out_hum = capsys.readouterr().out
     assert "[OK] ops.state_files:" in out_hum
+
+
+def test_plugin_legacy_conflicts_detects_corrupt_and_non_dict_manifests(tmp_path: Path) -> None:
+    repo = _make_healthy_repo(tmp_path / "repo")
+    plugins_dir = tmp_path / "plugins"
+    corrupt_dir = plugins_dir / "fractalpus_corrupt"
+    corrupt_dir.mkdir(parents=True)
+    bad_manifest = corrupt_dir / "plugin.json"
+    bad_manifest.write_text("{bad json", encoding="utf-8")
+
+    # Dot-prefixed staging dir should be skipped
+    staging_dir = plugins_dir / ".staging_tmp"
+    staging_dir.mkdir(parents=True)
+    (staging_dir / "plugin.json").write_text("{ignored", encoding="utf-8")
+
+    r_bad = doctor.run_doctor(repo, check="plugin.legacy_conflicts", plugins_dir=plugins_dir)
+    chk_bad = r_bad["checks"][0]
+    assert chk_bad["status"] == "warn"
+    assert str(bad_manifest) in chk_bad["symptom"]
+    assert any(item["path"] == str(bad_manifest) for item in chk_bad["evidence"]["corrupt_plugins"])
+
+    # --fix must NOT auto-delete corrupt plugin manifests
+    r_fix = doctor.run_doctor(repo, check="plugin.legacy_conflicts", plugins_dir=plugins_dir, fix=True, yes=True)
+    assert r_fix["checks"][0]["status"] == "warn"
+    assert bad_manifest.exists()
+
+    # Non-dict JSON root (e.g. []) should also warn
+    bad_manifest.write_text("[]", encoding="utf-8")
+    r_list = doctor.run_doctor(repo, check="plugin.legacy_conflicts", plugins_dir=plugins_dir)
+    chk_list = r_list["checks"][0]
+    assert chk_list["status"] == "warn"
+    assert str(bad_manifest) in chk_list["symptom"]
+    assert any("list" in item["error"] for item in chk_list["evidence"]["corrupt_plugins"])

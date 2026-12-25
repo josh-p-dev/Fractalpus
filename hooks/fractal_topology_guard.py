@@ -2744,7 +2744,7 @@ def build_guard_message(
             f"Launch an independent {next_level} conversation instead:\n"
             f"  {cmd}\n"
             f"Non-`add` swarm actions (status, kill, model, models, title) remain allowed. "
-            f"L2 owns intra-L2 `/swarm` worker boards.\n"
+            f"L3 owns intra-L3 `/swarm` worker boards.\n"
             f"{gh_plan}\n"
             f"{why}"
         )

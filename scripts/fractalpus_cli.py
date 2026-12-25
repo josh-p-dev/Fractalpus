@@ -25,8 +25,6 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
-import hashlib
-import hmac
 import importlib
 import importlib.util
 import json
@@ -39,9 +37,6 @@ import sys
 import tempfile
 import time
 import types
-import urllib.error
-import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -1742,8 +1737,71 @@ def _filter_legacy_plugins(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+_PLUGIN_MANIFEST_RELPATHS: tuple[tuple[str, ...], ...] = (
+    ("plugin.json",),
+    (".claude-plugin", "plugin.json"),
+    (".codex-plugin", "plugin.json"),
+)
+
+
+def _detect_corrupt_plugins(plugins_dir: Path) -> list[dict[str, Any]]:
+    """Detect sibling plugins with unreadable, malformed, or non-dict plugin.json manifests."""
+    found: list[dict[str, Any]] = []
+    if not plugins_dir.is_dir():
+        return found
+    for entry in sorted(plugins_dir.iterdir(), key=lambda p: p.name.lower()):
+        if entry.name.lower() == "fractalpus" or _is_temp_plugin_dir(entry.name):
+            continue
+        if not (entry.is_dir() or entry.is_symlink() or _is_junction(entry)):
+            continue
+        for rel_parts in _PLUGIN_MANIFEST_RELPATHS:
+            manifest_path = entry.joinpath(*rel_parts)
+            if not (manifest_path.is_file() or manifest_path.is_symlink()):
+                continue
+            try:
+                raw = manifest_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                found.append({
+                    "name": entry.name,
+                    "path": str(entry),
+                    "manifest_path": str(manifest_path),
+                    "plugin_name": None,
+                    "version": None,
+                    "install_mode": _detect_install_mode(entry),
+                    "reason": f"unreadable plugin.json ({manifest_path}): {exc}",
+                    "corrupt": True,
+                })
+                continue
+            try:
+                data = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                found.append({
+                    "name": entry.name,
+                    "path": str(entry),
+                    "manifest_path": str(manifest_path),
+                    "plugin_name": None,
+                    "version": None,
+                    "install_mode": _detect_install_mode(entry),
+                    "reason": f"malformed JSON in {manifest_path}: {exc}",
+                    "corrupt": True,
+                })
+                continue
+            if not isinstance(data, dict):
+                found.append({
+                    "name": entry.name,
+                    "path": str(entry),
+                    "manifest_path": str(manifest_path),
+                    "plugin_name": None,
+                    "version": None,
+                    "install_mode": _detect_install_mode(entry),
+                    "reason": f"invalid plugin.json root (expected object, got {type(data).__name__}) in {manifest_path}",
+                    "corrupt": True,
+                })
+    return found
+
+
 def _detect_legacy_plugins(plugins_dir: Path) -> list[dict[str, Any]]:
-    """Detect conflicting or legacy sibling plugins (e.g. megaultraswarm or duplicate fractalpus)."""
+    """Detect conflicting, legacy, or corrupt sibling plugins (e.g. megaultraswarm or duplicate fractalpus)."""
     found: list[dict[str, Any]] = []
     if not plugins_dir.is_dir():
         return found
@@ -1774,6 +1832,7 @@ def _detect_legacy_plugins(plugins_dir: Path) -> list[dict[str, Any]]:
                 "install_mode": _detect_install_mode(entry),
                 "reason": "; ".join(reasons),
             })
+    found.extend(_detect_corrupt_plugins(plugins_dir))
     return found
 
 
@@ -2054,6 +2113,10 @@ def _format_win_pip_lock_hint(detail: str) -> str:
 
 def _resolve_github_ref(repo_slug: str, ref: str, *, timeout: int = 10) -> dict[str, Any]:
     """Resolve a GitHub branch, tag, or commit SHA via GitHub API with git ls-remote fallback."""
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+
     repo_clean = repo_slug.strip()
     ref_clean = ref.strip()
     if not repo_clean or not ref_clean:
@@ -2387,6 +2450,12 @@ def _resolve_verified_release_wheel_spec(
     timeout: int = 15,
 ) -> dict[str, Any]:
     """Resolve a GitHub release tag to a SHA256-verified wheel spec, or fall back to git+https."""
+    import hashlib
+    import hmac
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+
     fallback: dict[str, Any] = {
         "ok": True,
         "package_spec": f"fractalpus @ git+https://github.com/{repo_slug}.git@{ref}",
@@ -3056,6 +3125,8 @@ _LATEST_RELEASE_API_URL = "https://api.github.com/repos/josh-p-dev/Fractalpus/re
 
 def _fetch_latest_github_release(api_url: str = _LATEST_RELEASE_API_URL, timeout: float = 10.0) -> dict[str, Any]:
     """Fetch latest GitHub release metadata (mockable for offline tests)."""
+    import urllib.request
+
     req = urllib.request.Request(
         api_url,
         headers={"Accept": "application/vnd.github+json", "User-Agent": "fractalpus-cli"},
@@ -4103,7 +4174,7 @@ def _run_doctor_checks(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
             f"only {present_path} exists ({missing_path} missing); run 'fractalpus upgrade --repo \"{repo_dir}\"' to sync",
         )
 
-    # 2c. Duplicate / legacy plugin detection (WARN only during cutover)
+    # 2c. Duplicate / legacy / corrupt plugin detection (WARN only during cutover)
     migrations_mod = _try_load_migrations_module()
     if migrations_mod is not None and callable(getattr(migrations_mod, "detect_legacy_plugins", None)):
         plugin_conflicts = _filter_legacy_plugins(
@@ -4111,14 +4182,29 @@ def _run_doctor_checks(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
         )
     else:
         plugin_conflicts = _detect_legacy_plugins(plugins_dir)
+    corrupt_plugins = _detect_corrupt_plugins(plugins_dir)
+    seen_conflict_keys = {
+        (str(item.get("path") or ""), str(item.get("manifest_path") or ""))
+        for item in plugin_conflicts
+        if isinstance(item, dict)
+    }
+    for citem in corrupt_plugins:
+        key = (str(citem.get("path") or ""), str(citem.get("manifest_path") or ""))
+        if key not in seen_conflict_keys:
+            plugin_conflicts.append(citem)
+            seen_conflict_keys.add(key)
     if plugin_conflicts:
-        listed = ", ".join(
-            f"{item.get('name')} ({item.get('path')})" for item in plugin_conflicts
-        )
+        parts: list[str] = []
+        for item in plugin_conflicts:
+            if item.get("corrupt") and item.get("manifest_path"):
+                parts.append(f"{item.get('name')} ({item.get('manifest_path')}: {item.get('reason')})")
+            else:
+                parts.append(f"{item.get('name')} ({item.get('path')})")
+        listed = ", ".join(parts)
         add_check(
             "plugin_conflicts",
             "WARN",
-            f"conflicting/legacy plugin(s) detected: {listed}; "
+            f"conflicting/legacy/corrupt plugin(s) detected: {listed}; "
             "run 'fractalpus upgrade --migrate-legacy' or follow manual cutover steps",
         )
     else:
@@ -4841,14 +4927,50 @@ def _collect_capabilities(repo_dir: Path, plugin_root: Path) -> dict[str, Any]:
         "worktree_gc": ("worktree_gc.py",),
         "peer_reviewers": ("peer_reviewer.py",),
     }
+    # Merge plugin defaults with repo .ops/fractalpus.json safely to derive real enabled state.
+    merged_cfg: dict[str, Any] = {}
+    try:
+        base_cfg = _load_base_config(plugin_root)
+        if isinstance(base_cfg, dict):
+            merged_cfg = _deep_merge(base_cfg, eff_cfg) if isinstance(eff_cfg, dict) else dict(base_cfg)
+    except Exception:
+        merged_cfg = dict(eff_cfg) if isinstance(eff_cfg, dict) else {}
+
+    def _subsystem_enabled(name: str, avail: bool) -> tuple[bool, str]:
+        if not avail:
+            return False, "script not found"
+        # Check explicit subsystem config overrides in merged repo+plugin config.
+        sub_map = merged_cfg.get("subsystems")
+        if isinstance(sub_map, dict) and name in sub_map:
+            entry = sub_map[name]
+            if isinstance(entry, bool):
+                return entry, "module present" if entry else "disabled in config"
+            if isinstance(entry, dict) and "enabled" in entry:
+                en = bool(entry["enabled"])
+                return en, "module present" if en else "disabled in config"
+        section = merged_cfg.get(name)
+        if isinstance(section, dict) and "enabled" in section:
+            en = bool(section["enabled"])
+            return en, "module present" if en else "disabled in config"
+        features = merged_cfg.get("features")
+        if isinstance(features, dict) and name in features:
+            fval = features[name]
+            if isinstance(fval, bool):
+                return fval, "module present" if fval else "disabled in config"
+            if isinstance(fval, dict) and "enabled" in fval:
+                en = bool(fval["enabled"])
+                return en, "module present" if en else "disabled in config"
+        return True, "module present"
+
     subsystems: dict[str, dict[str, Any]] = {}
     for name, candidates in subsystem_specs.items():
         avail = _probe_subsystem(candidates)
+        enabled, reason = _subsystem_enabled(name, avail)
         subsystems[name] = {
             "available": avail,
-            "enabled": avail,
+            "enabled": enabled,
             "host_supported": True,
-            "reason": "module present" if avail else "script not found",
+            "reason": reason,
         }
 
     peer_reviewers_summary: dict[str, Any] = {
@@ -4926,9 +5048,30 @@ def cmd_capabilities(args: argparse.Namespace) -> int:
     plugin_root = find_plugin_root()
     payload = _collect_capabilities(repo_dir, plugin_root)
     payload["capability_discovery"] = probe_environment(repo_dir)
+    exit_code = 0
+    if payload.get("stale_checkout_detected"):
+        exit_code = 1
+
+    has_probe_failure = False
+    lp_ok = True
     if getattr(args, "verify_live", False):
         _lp_mod = _import_fractalpus_module("live_probes")
-        payload["live_probes"] = _lp_mod.run_live_probes(repo_root=repo_dir)
+        lp = _lp_mod.run_live_probes(repo_root=repo_dir)
+        payload["live_probes"] = lp
+        summary = (lp.get("summary") if isinstance(lp, dict) else None) or {}
+        probes = (lp.get("probes") if isinstance(lp, dict) else None) or []
+        has_probe_failure = (
+            int(summary.get("FAILED", 0) or 0) > 0
+            or int(summary.get("TIMED_OUT", 0) or 0) > 0
+            or any(
+                isinstance(p, dict) and p.get("status") in ("FAILED", "TIMED_OUT")
+                for p in probes
+            )
+        )
+        lp_ok = bool(lp.get("ok")) if isinstance(lp, dict) and "ok" in lp else (not has_probe_failure)
+        if has_probe_failure:
+            exit_code = 1
+
     out_path = getattr(args, "out", None)
     if getattr(args, "json", False):
         _emit_output(payload, out_path)
@@ -4942,10 +5085,9 @@ def cmd_capabilities(args: argparse.Namespace) -> int:
         for sname, sinfo in payload["subsystems"].items():
             lines.append(f"  {sname:16s} available={sinfo['available']} enabled={sinfo['enabled']} ({sinfo['reason']})")
         if "live_probes" in payload:
-            lp = payload["live_probes"]
-            lines.append(f"Live probes: ok={lp.get('ok', False)}")
+            lines.append(f"Live probes: ok={lp_ok}")
         _emit_output("\n".join(lines), out_path)
-    return 0
+    return exit_code
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -9158,6 +9300,19 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_cul_multitab(argparse.Namespace(cul_extra_args=raw_argv[2:]))
     if raw_argv and raw_argv[0] == "rsi":
         return cmd_rsi(argparse.Namespace(rsi_args=raw_argv[1:]))
+    if raw_argv and raw_argv[0] == "status" and "-h" not in raw_argv[1:] and "--help" not in raw_argv[1:]:
+        p_fast = argparse.ArgumentParser(prog="fractalpus status", add_help=False)
+        p_fast.add_argument("--repo", default=None)
+        p_fast.add_argument("--plugins-dir", default=None)
+        p_fast.add_argument("--json", action="store_true")
+        return int(cmd_status(p_fast.parse_args(raw_argv[1:])))
+    if raw_argv and raw_argv[0] == "capabilities" and "-h" not in raw_argv[1:] and "--help" not in raw_argv[1:]:
+        p_fast = argparse.ArgumentParser(prog="fractalpus capabilities", add_help=False)
+        p_fast.add_argument("--repo", default=".")
+        p_fast.add_argument("--verify-live", dest="verify_live", action="store_true")
+        p_fast.add_argument("--json", action="store_true")
+        p_fast.add_argument("--out", default="")
+        return int(cmd_capabilities(p_fast.parse_args(raw_argv[1:])))
     parser = build_parser()
     args = parser.parse_args(raw_argv)
     return int(args.func(args))

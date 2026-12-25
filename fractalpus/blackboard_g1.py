@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import hashlib
 import json
 import math
@@ -96,6 +97,10 @@ def _read_json(path: Path) -> dict[str, Any]:
 
 def _canonical_tie_key(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), default=repr)
+
+
+def _epoch_to_utc_iso(ts: float) -> str:
+    return datetime.fromtimestamp(float(ts), tz=timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 # ---------------------------------------------------------------------------
@@ -892,6 +897,11 @@ class CausalScar:
     status: str = "active"
     true_prevent_count: int = 0
     false_alarm_count: int = 0
+    t_valid: str | None = None
+    t_invalid: str | None = None
+    t_tx_ingested: str | None = None
+    superseded_by: str | None = None
+    parent_record_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.scar_id, "scar_id")
@@ -912,6 +922,22 @@ class CausalScar:
         _require_non_negative_int(self.false_alarm_count, "false_alarm_count")
         self.caused_by = tuple(self.caused_by)
         self.scope_tags = tuple(self.scope_tags)
+        if self.t_valid is None:
+            self.t_valid = _epoch_to_utc_iso(valid_at)
+        if self.t_invalid is None and self.invalid_at is not None:
+            self.t_invalid = _epoch_to_utc_iso(self.invalid_at)
+        if self.t_tx_ingested is None:
+            self.t_tx_ingested = self.t_valid
+        merged_parents: list[str] = []
+        for pid in self.parent_record_ids:
+            if pid and pid not in merged_parents:
+                merged_parents.append(str(pid))
+        if self.parent_scar_id and self.parent_scar_id not in merged_parents:
+            merged_parents.append(self.parent_scar_id)
+        for cid in self.caused_by:
+            if cid and cid not in merged_parents:
+                merged_parents.append(str(cid))
+        self.parent_record_ids = tuple(merged_parents)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -928,6 +954,11 @@ class CausalScar:
             "status": self.status,
             "true_prevent_count": int(self.true_prevent_count),
             "false_alarm_count": int(self.false_alarm_count),
+            "t_valid": self.t_valid,
+            "t_invalid": self.t_invalid,
+            "t_tx_ingested": self.t_tx_ingested,
+            "superseded_by": self.superseded_by,
+            "parent_record_ids": list(self.parent_record_ids),
         }
 
     @classmethod
@@ -946,6 +977,11 @@ class CausalScar:
             status=data.get("status", "active"),
             true_prevent_count=data.get("true_prevent_count", 0),
             false_alarm_count=data.get("false_alarm_count", 0),
+            t_valid=data.get("t_valid"),
+            t_invalid=data.get("t_invalid"),
+            t_tx_ingested=data.get("t_tx_ingested"),
+            superseded_by=data.get("superseded_by"),
+            parent_record_ids=tuple(data.get("parent_record_ids", ())),
         )
 
 
@@ -1044,7 +1080,13 @@ class CausalGraveyard:
             atomic_write_json(self.path, self._build_payload())
         return scar
 
-    def invalidate_scar(self, scar_id: str, invalid_at: float) -> CausalScar:
+    def invalidate_scar(
+        self,
+        scar_id: str,
+        invalid_at: float,
+        *,
+        superseded_by: str | None = None,
+    ) -> CausalScar:
         inv_ts = _require_finite_float(invalid_at, "invalid_at")
 
         def _apply() -> CausalScar:
@@ -1056,6 +1098,9 @@ class CausalGraveyard:
                     f"invalid_at ({inv_ts}) must be >= valid_at ({scar.valid_at})"
                 )
             scar.invalid_at = inv_ts
+            scar.t_invalid = _epoch_to_utc_iso(inv_ts)
+            if superseded_by is not None:
+                scar.superseded_by = superseded_by
             scar.status = "invalidated"
             return scar
 

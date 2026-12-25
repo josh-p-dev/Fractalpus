@@ -223,7 +223,7 @@ except ImportError:
     pass
 
 try:
-    from . import dag as _dag  # noqa: F401
+    from fractalpus.smartscripts import dag as _dag  # noqa: F401
     for _sym in getattr(_dag, "__all__", ()):
         if _sym not in globals():
             globals()[_sym] = getattr(_dag, _sym)

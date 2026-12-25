@@ -257,3 +257,21 @@ try:
             __all__.append(_sym)
 except ImportError:
     pass
+
+try:
+    from fractalpus.smartscripts import subplaybook as _subplaybook  # noqa: F401
+    for _sym in getattr(_subplaybook, "__all__", ()):
+        if _sym not in globals():
+            globals()[_sym] = getattr(_subplaybook, _sym)
+            __all__.append(_sym)
+except ImportError:
+    pass
+
+try:
+    from fractalpus.smartscripts import dag_executor as _dag_executor  # noqa: F401
+    for _sym in getattr(_dag_executor, "__all__", ()):
+        if _sym not in globals():
+            globals()[_sym] = getattr(_dag_executor, _sym)
+            __all__.append(_sym)
+except ImportError:
+    pass

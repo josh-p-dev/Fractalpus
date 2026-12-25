@@ -31,10 +31,15 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from fractalpus.cul.errors import BudgetExhaustedError, KillSwitchError
+from fractalpus.budget.ledger import (
+    TYPESAFE_STD_2027_INPUT_USD_PER_1M,
+    TYPESAFE_STD_2027_OUTPUT_USD_PER_1M,
+    estimate_hosted_jev_cost_usd,
+)
 
 MAX_BODY_BYTES: int = 32 * 1024 * 1024
-DEFAULT_INPUT_USD_PER_MTOK: float = 0.042
-DEFAULT_OUTPUT_USD_PER_MTOK: float = 0.0
+DEFAULT_INPUT_USD_PER_MTOK: float = TYPESAFE_STD_2027_INPUT_USD_PER_1M
+DEFAULT_OUTPUT_USD_PER_MTOK: float = TYPESAFE_STD_2027_OUTPUT_USD_PER_1M
 ALLOWED_CAPTURE_PROVENANCES: frozenset[str] = frozenset(
     {"isolated_hdesk_hwnd", "sandbox_browser_tab", "repo_static_asset"}
 )
@@ -738,10 +743,7 @@ def _estimate_cost_usd(
         else None
     )
     if in_tok is not None or out_tok is not None:
-        return (
-            (in_tok or 0) * DEFAULT_INPUT_USD_PER_MTOK
-            + (out_tok or 0) * DEFAULT_OUTPUT_USD_PER_MTOK
-        ) / 1_000_000.0
+        return estimate_hosted_jev_cost_usd(in_tok, out_tok)
 
     if fallback_per_req is not None:
         return float(fallback_per_req)

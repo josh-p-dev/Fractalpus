@@ -1580,7 +1580,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         if ln.strip() and not ln.strip().startswith("#")
     }
     gi_additions: list[str] = []
-    for required_pat in (".env", "*.local.json"):
+    for required_pat in (".env", "*.local.json", "*.cul-capture.png", "*.cul-capture.mp4"):
         if required_pat not in gi_entries and required_pat not in existing_gi:
             gi_additions.append(required_pat)
     if ".ops/" not in existing_gi and ".ops/captures/" not in existing_gi:
@@ -9357,17 +9357,47 @@ def cmd_cul_review_ux(args: argparse.Namespace) -> int:
     return 0
 
 
+def _emit_cul_frame_io_error(
+    args: argparse.Namespace,
+    cmd_name: str,
+    path: str | Path,
+    exc: OSError,
+) -> int:
+    err_path = str(getattr(exc, "filename", None) or path)
+    payload: dict[str, Any] = {
+        "ok": False,
+        "error": str(exc),
+        "path": err_path,
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(payload, indent=2, default=str))
+    else:
+        print(f"cul {cmd_name} error: {payload['error']} ({err_path})", file=sys.stderr)
+    return 1
+
+
 def cmd_cul_check_frames(args: argparse.Namespace) -> int:
     jvp_mod = _import_fractalpus_module("cul.jev_vision_pyramid")
     prev_path = getattr(args, "prev", None)
     curr_path = getattr(args, "curr", None)
     threshold = int(getattr(args, "threshold", 4))
     if prev_path and curr_path:
-        short_circuit, reason, meta = jvp_mod.should_short_circuit_frames(
-            Path(prev_path),
-            Path(curr_path),
-            dhash_max_hamming=threshold,
-        )
+        for candidate in (prev_path, curr_path):
+            if not Path(candidate).is_file():
+                return _emit_cul_frame_io_error(
+                    args,
+                    "check-frames",
+                    candidate,
+                    FileNotFoundError(2, "No such file or directory", str(candidate)),
+                )
+        try:
+            short_circuit, reason, meta = jvp_mod.should_short_circuit_frames(
+                Path(prev_path),
+                Path(curr_path),
+                dhash_max_hamming=threshold,
+            )
+        except OSError as exc:
+            return _emit_cul_frame_io_error(args, "check-frames", prev_path, exc)
         payload: dict[str, Any] = {
             "ok": True,
             "short_circuit": short_circuit,
@@ -9393,14 +9423,25 @@ def cmd_cul_compare(args: argparse.Namespace) -> int:
     frame_b = getattr(args, "frame_b", None)
     threshold = int(getattr(args, "threshold", 4))
     if frame_a and frame_b:
-        dhash_a = jvp_mod.compute_dhash_64(Path(frame_a))
-        dhash_b = jvp_mod.compute_dhash_64(Path(frame_b))
-        hamming = jvp_mod.dhash_hamming_distance(dhash_a, dhash_b)
-        short_circuit, reason, _meta = jvp_mod.should_short_circuit_frames(
-            Path(frame_a),
-            Path(frame_b),
-            dhash_max_hamming=threshold,
-        )
+        for candidate in (frame_a, frame_b):
+            if not Path(candidate).is_file():
+                return _emit_cul_frame_io_error(
+                    args,
+                    "compare",
+                    candidate,
+                    FileNotFoundError(2, "No such file or directory", str(candidate)),
+                )
+        try:
+            dhash_a = jvp_mod.compute_dhash_64(Path(frame_a))
+            dhash_b = jvp_mod.compute_dhash_64(Path(frame_b))
+            hamming = jvp_mod.dhash_hamming_distance(dhash_a, dhash_b)
+            short_circuit, reason, _meta = jvp_mod.should_short_circuit_frames(
+                Path(frame_a),
+                Path(frame_b),
+                dhash_max_hamming=threshold,
+            )
+        except OSError as exc:
+            return _emit_cul_frame_io_error(args, "compare", frame_a, exc)
         payload: dict[str, Any] = {
             "ok": True,
             "frame_a": str(frame_a),

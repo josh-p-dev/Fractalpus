@@ -20,17 +20,20 @@ from __future__ import annotations
 
 import argparse
 import ast
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import datetime
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 from typing import Any
+import urllib.error
+import urllib.request
 
 SCHEMA_VERSION = "1.0"
 
@@ -2089,6 +2092,179 @@ _CELLULAR_HANDLER_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 _CELLULAR_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
+JEV_DEFAULT_MODEL = "jev-1.16.0"
+JEV_DEFAULT_BASE_URL = "https://api.typesafe.ai"
+ANTI_FOSSILIZATION_AXES: tuple[str, ...] = (
+    "hardcoded_or_duplicated_ssot",
+    "brittle_cement_tests",
+    "central_switchboard_monolith",
+)
+_ANTI_FOSSILIZATION_QUESTIONS: dict[str, str] = {
+    "hardcoded_or_duplicated_ssot": (
+        "Does this diff hardcode or duplicate values that should be derived dynamically or imported from SSOT?"
+    ),
+    "brittle_cement_tests": (
+        "Does this diff add brittle change-detector / cement tests that resist evolution?"
+    ),
+    "central_switchboard_monolith": (
+        "Does this diff grow a central switchboard monolith instead of a self-registering cellular design?"
+    ),
+}
+_ANTI_FOSSILIZATION_FLAG_THRESHOLD = 0.70
+
+
+def _fallback_jev_result(
+    *,
+    model: str,
+    jev_invoked: bool,
+    jev_status: str,
+    fallback_reason: str,
+) -> dict[str, Any]:
+    return {
+        "evaluation_source": EVALUATION_SOURCE,
+        "jev_invoked": jev_invoked,
+        "jev_status": jev_status,
+        "model": model,
+        "scores": {},
+        "flagged_axes": [],
+        "flagged": False,
+        "fallback_reason": fallback_reason,
+    }
+
+
+def _parse_jev_scores(raw: Mapping[str, Any]) -> dict[str, float]:
+    candidate: Any = None
+    for key in ("scores", "answers", "verdicts"):
+        value = raw.get(key)
+        if isinstance(value, Mapping):
+            candidate = value
+            break
+    if not isinstance(candidate, Mapping):
+        return {}
+    scores: dict[str, float] = {}
+    for axis in ANTI_FOSSILIZATION_AXES:
+        val = candidate.get(axis)
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            continue
+        fval = float(val)
+        if math.isfinite(fval) and 0.0 <= fval <= 1.0:
+            scores[axis] = fval
+    return scores
+
+
+def judge_anti_fossilization_diff(
+    diff_text: str,
+    *,
+    diff_base: str = "origin/main",
+    model: str = JEV_DEFAULT_MODEL,
+    base_url: str | None = None,
+    live_jev: bool = True,
+    jev_transport: Callable[[dict[str, Any]], Mapping[str, Any]] | None = None,
+    timeout_s: float = 5.0,
+) -> dict[str, Any]:
+    """Evaluate a unified diff via hosted ``jev-1.16.0`` for anti-fossilization taste axes."""
+    if not live_jev:
+        return _fallback_jev_result(
+            model=model,
+            jev_invoked=False,
+            jev_status="disabled",
+            fallback_reason="live_jev=False",
+        )
+
+    payload: dict[str, Any] = {
+        "model": model,
+        "state": {
+            "diff_base": diff_base,
+            "diff": diff_text[:12000],
+        },
+        "questions": [
+            {"id": axis, "question": _ANTI_FOSSILIZATION_QUESTIONS[axis]}
+            for axis in ANTI_FOSSILIZATION_AXES
+        ],
+    }
+
+    raw: Mapping[str, Any]
+    if jev_transport is not None:
+        try:
+            response = jev_transport(payload)
+            if not isinstance(response, Mapping):
+                raise ValueError(f"Expected mapping from jev_transport, got {type(response).__name__}")
+            raw = response
+        except Exception as exc:
+            return _fallback_jev_result(
+                model=model,
+                jev_invoked=True,
+                jev_status="error",
+                fallback_reason=str(exc),
+            )
+    else:
+        api_key = os.environ.get("JEV_API_KEY", "").strip()
+        if not api_key:
+            return _fallback_jev_result(
+                model=model,
+                jev_invoked=False,
+                jev_status="unavailable",
+                fallback_reason="JEV_API_KEY not set",
+            )
+        eff_base_url = (
+            base_url
+            or os.environ.get("JEV_API_URL")
+            or os.environ.get("JEV_BASE_URL")
+            or JEV_DEFAULT_BASE_URL
+        )
+        endpoint = f"{eff_base_url.rstrip('/')}/v1/systemone"
+        body = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            endpoint,
+            data=body,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                decoded = json.loads(resp.read().decode("utf-8"))
+            if not isinstance(decoded, Mapping):
+                raise ValueError(f"Expected JSON object from hosted Jev, got {type(decoded).__name__}")
+            raw = decoded
+        except (OSError, ValueError, urllib.error.URLError, json.JSONDecodeError) as exc:
+            return _fallback_jev_result(
+                model=model,
+                jev_invoked=True,
+                jev_status="error",
+                fallback_reason=str(exc),
+            )
+
+    scores = _parse_jev_scores(raw)
+    flagged_axes = [
+        axis for axis in ANTI_FOSSILIZATION_AXES
+        if scores.get(axis, 0.0) >= _ANTI_FOSSILIZATION_FLAG_THRESHOLD
+    ]
+    return {
+        "evaluation_source": "hosted_jev",
+        "jev_invoked": True,
+        "jev_status": "ok",
+        "model": str(raw.get("model", model)),
+        "scores": scores,
+        "flagged_axes": flagged_axes,
+        "flagged": bool(flagged_axes),
+        "fallback_reason": None,
+    }
+
+
+def _append_graveyard_antibody(graveyard_path: Path, record: Mapping[str, Any]) -> bool:
+    """Append a single JSONL anti-fossilization antibody record to ``graveyard_path``."""
+    try:
+        graveyard_path.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(record, sort_keys=True) + "\n"
+        with graveyard_path.open("a", encoding="utf-8") as fh:
+            fh.write(line)
+        return True
+    except OSError:
+        return False
+
 
 def _skipped_cellular_taste(diff_base: str | None = None) -> dict[str, Any]:
     return {
@@ -2190,6 +2366,11 @@ def audit_cellular_taste_diff(
     *,
     diff_base: str = "origin/main",
     target_paths: Sequence[Path | str] | None = None,
+    live_jev: bool = True,
+    jev_transport: Callable[[dict[str, Any]], Mapping[str, Any]] | None = None,
+    graveyard_path: Path | str | None = None,
+    record_graveyard: bool = False,
+    strict: bool = False,
 ) -> dict[str, Any]:
     """Advisory Amdahl / Cellular-Taste PR Physics Check on modified files vs diff_base."""
     root = Path(repo_root).resolve()
@@ -2235,6 +2416,7 @@ def audit_cellular_taste_diff(
 
     findings: list[dict[str, Any]] = []
     by_severity: dict[str, int] = {"P0": 0, "P1": 0, "P2": 0}
+    diff_text = ""
 
     if modified_paths:
         diff_cmd = ["git", "diff", "-U0", f"{diff_base}...HEAD", "--", *modified_paths]
@@ -2252,7 +2434,8 @@ def audit_cellular_taste_diff(
             err = (diff_proc.stderr or diff_proc.stdout or "git diff -U0 failed").strip()
             return _cellular_taste_error(root, diff_base, f"git diff -U0 failed for '{diff_base}': {err}")
 
-        diff_map = _parse_cellular_diff(diff_proc.stdout)
+        diff_text = diff_proc.stdout
+        diff_map = _parse_cellular_diff(diff_text)
         for posix_path in modified_paths:
             entry = diff_map.get(posix_path)
             if not entry:
@@ -2319,14 +2502,63 @@ def audit_cellular_taste_diff(
                 })
                 by_severity["P2"] += 1
 
+    if not modified_paths and jev_transport is None:
+        anti_fossilization_judge = _fallback_jev_result(
+            model=JEV_DEFAULT_MODEL,
+            jev_invoked=False,
+            jev_status="skipped",
+            fallback_reason="empty_diff",
+        )
+    else:
+        anti_fossilization_judge = judge_anti_fossilization_diff(
+            diff_text,
+            diff_base=diff_base,
+            live_jev=live_jev,
+            jev_transport=jev_transport,
+        )
+
+    graveyard_recorded = False
+    if record_graveyard and (findings or anti_fossilization_judge.get("flagged")):
+        target_graveyard: Path | None = None
+        if graveyard_path is not None:
+            target_graveyard = Path(graveyard_path)
+        elif (root / ".ops").is_dir():
+            target_graveyard = root / ".ops" / "graveyard.jsonl"
+        if target_graveyard is not None:
+            antibody_record: dict[str, Any] = {
+                "schema_version": SCHEMA_VERSION,
+                "record_type": "anti_fossilization_antibody",
+                "detector": DETECTOR_CELLULAR_TASTE_BLOAT,
+                "diff_base": diff_base,
+                "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "findings_count": len(findings),
+                "paths": [f["path"] for f in findings],
+                "flagged_axes": anti_fossilization_judge.get("flagged_axes", []),
+                "scores": anti_fossilization_judge.get("scores", {}),
+                "evaluation_source": anti_fossilization_judge["evaluation_source"],
+            }
+            graveyard_recorded = _append_graveyard_antibody(target_graveyard, antibody_record)
+
+    strict_block = bool(
+        strict
+        and anti_fossilization_judge.get("evaluation_source") == "hosted_jev"
+        and anti_fossilization_judge.get("flagged") is True
+    )
+    passed = not strict_block
+    exit_code = 1 if strict_block else 0
+
     return {
         "schema_version": SCHEMA_VERSION,
         "detector": DETECTOR_CELLULAR_TASTE_BLOAT,
         "repo_root": str(root),
         "checked": True,
-        "passed": True,
+        "passed": passed,
+        "strict": bool(strict),
         "diff_base": diff_base,
-        "exit_code": 0,
+        "exit_code": exit_code,
+        "evaluation_source": anti_fossilization_judge["evaluation_source"],
+        "anti_fossilization_judge": anti_fossilization_judge,
+        "graveyard_recorded": bool(graveyard_recorded),
         "findings": findings,
         "summary": {
             "total_findings": len(findings),
@@ -3431,6 +3663,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.repo,
             diff_base=args.diff_base or "origin/main",
             target_paths=args.targets,
+            strict=args.strict,
         )
         if args.json:
             print(json.dumps(result, indent=2))

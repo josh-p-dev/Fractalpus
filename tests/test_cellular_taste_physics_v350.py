@@ -13,6 +13,7 @@ from fractalpus.anti_sandbag_auditor import (
     audit_cellular_taste_diff,
     audit_repo,
     extract_tdd_slop_guard_evidence,
+    judge_anti_fossilization_diff,
 )
 
 WORKTREE_ROOT = Path(__file__).resolve().parents[1]
@@ -298,3 +299,103 @@ def test_cement_wave_snapshot_filename_bad_and_clean() -> None:
         minimal_src, path="tests/test_cellular_taste_physics.py"
     )
     assert not any(f.get("kind") == "wave_snapshot_filename" for f in clean_findings)
+
+
+def test_hosted_jev_anti_fossilization_judge_and_graveyard_append(tmp_path: Path) -> None:
+    base_src = _make_godfile_source(720)
+    repo = _init_repo_with_main(tmp_path, {"pkg/monolith.py": base_src})
+
+    extra_lines = [f"VALUE_{idx} = {idx} * 2" for idx in range(95)]
+    _create_feature_commit(repo, {"pkg/monolith.py": base_src + "\n" + "\n".join(extra_lines) + "\n"})
+
+    def fake_transport(payload: dict[str, object]) -> dict[str, object]:
+        return {
+            "model": "jev-1.16.0",
+            "scores": {
+                "hardcoded_or_duplicated_ssot": 0.88,
+                "brittle_cement_tests": 0.82,
+                "central_switchboard_monolith": 0.25,
+            },
+        }
+
+    graveyard_path = tmp_path / "graveyard.jsonl"
+    result = audit_cellular_taste_diff(
+        repo,
+        diff_base="main",
+        live_jev=True,
+        jev_transport=fake_transport,
+        graveyard_path=graveyard_path,
+        record_graveyard=True,
+    )
+
+    judge = result["anti_fossilization_judge"]
+    assert judge["evaluation_source"] == "hosted_jev"
+    assert judge["jev_invoked"] is True
+    assert judge["jev_status"] == "ok"
+    assert "hardcoded_or_duplicated_ssot" in judge["flagged_axes"]
+    assert "brittle_cement_tests" in judge["flagged_axes"]
+    assert "central_switchboard_monolith" not in judge["flagged_axes"]
+    assert result["graveyard_recorded"] is True
+    assert graveyard_path.exists()
+    lines = [line for line in graveyard_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(lines) >= 1
+    entry = json.loads(lines[-1])
+    assert entry["record_type"] == "anti_fossilization_antibody"
+    assert entry["flagged_axes"] == judge["flagged_axes"]
+
+
+def test_hosted_jev_offline_fallback_without_key_and_on_transport_error(monkeypatch) -> None:
+    monkeypatch.delenv("JEV_API_KEY", raising=False)
+    diff_text = "diff --git a/foo.py b/foo.py\n+x = 1\n"
+
+    no_key_result = judge_anti_fossilization_diff(diff_text, live_jev=True)
+    assert no_key_result["evaluation_source"] == "deterministic_offline_fallback"
+    assert no_key_result["jev_invoked"] is False
+    assert no_key_result["jev_status"] == "unavailable"
+
+    def boom_transport(payload: dict[str, object]) -> dict[str, object]:
+        raise RuntimeError("network down")
+
+    err_result = judge_anti_fossilization_diff(diff_text, live_jev=True, jev_transport=boom_transport)
+    assert err_result["evaluation_source"] == "deterministic_offline_fallback"
+    assert err_result["jev_status"] == "error"
+    assert "network down" in err_result["fallback_reason"]
+
+
+def test_strict_mode_blocks_only_flagged_hosted_jev(tmp_path: Path) -> None:
+    repo = _init_repo_with_main(tmp_path, {"pkg/app.py": "x = 1\n"})
+    _create_feature_commit(repo, {"pkg/app.py": "x = 1\ny = 2\n"})
+
+    def flagged_transport(payload: dict[str, object]) -> dict[str, object]:
+        return {
+            "model": "jev-1.16.0",
+            "scores": {
+                "hardcoded_or_duplicated_ssot": 0.91,
+                "brittle_cement_tests": 0.15,
+                "central_switchboard_monolith": 0.10,
+            },
+        }
+
+    advisory = audit_cellular_taste_diff(
+        repo,
+        diff_base="main",
+        live_jev=True,
+        jev_transport=flagged_transport,
+        strict=False,
+    )
+    assert advisory["anti_fossilization_judge"]["evaluation_source"] == "hosted_jev"
+    assert advisory["anti_fossilization_judge"]["flagged"] is True
+    assert advisory["passed"] is True
+    assert advisory["exit_code"] == 0
+
+    blocked = audit_cellular_taste_diff(
+        repo,
+        diff_base="main",
+        live_jev=True,
+        jev_transport=flagged_transport,
+        strict=True,
+    )
+    assert blocked["anti_fossilization_judge"]["evaluation_source"] == "hosted_jev"
+    assert blocked["anti_fossilization_judge"]["flagged"] is True
+    assert blocked["passed"] is False
+    assert blocked["exit_code"] == 1

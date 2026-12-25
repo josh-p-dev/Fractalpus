@@ -17,9 +17,28 @@
     "l2": "{{MODEL_L2}}",
     "worker": "{{MODEL_WORKER}}"
   },
+  "parallelism": {
+    "mode": "unlimited",
+    "recommended": "unlimited",
+    "max_parallel_l1": null,
+    "max_parallel_l2_per_l1": null,
+    "max_parallel_l3_per_l2": null,
+    "max_subagents_per_l3": null,
+    "max_workers_per_l2": null,
+    "default_max_l2_per_l1": null
+  },
+  "ghost_hands": {
+    "enabled": true,
+    "tier_a_autonomous": true,
+    "tier_b_require_human_confirm": true,
+    "hard_privacy_rail": true
+  },
   "active_fronts": [],
   "constraints": [
     "Respect model bans and tier routing in .ops/fractalpus.json",
+    "Unbounded #unlimited effective parallelism across all tiers by default (bounded only by strict disjoint file ownership and causal independence; no arbitrary slot caps unless explicitly configured by the user)",
+    "Hard Privacy Rail: all real desktop/browser Ghost Hands captures stay strictly local outside git (.ops/, .ops/captures/, *.cul-capture.png, *.cul-capture.mp4 gitignored); never commit or publish raw captures",
+    "Hosted-Jev Honesty: Jev Vision and System-1 triage call the hosted jev-1.16.0 API with verifiable receipts",
     "Keep PRs small, tested, and independently reviewed before merge",
     "Never commit secrets or machine-local paths"
   ]

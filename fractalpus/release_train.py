@@ -20,6 +20,15 @@ import time
 from typing import Any
 import zipfile
 
+from fractalpus.cul.binary_installer import (
+    DEFAULT_GITHUB_REPO,
+    EXPECTED_WINDOWS_BINARIES,
+    WINDOWS_BUNDLE_ASSET,
+    WINDOWS_STANDALONE_ASSETS,
+    resolve_release_asset_urls,
+    verify_installed_binaries,
+    verify_release_binary_manifest,
+)
 from fractalpus.train_autopilot import CommandResult, CommandRunner, _default_runner
 
 SEMVER_RE = re.compile(r"^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$")
@@ -478,6 +487,7 @@ class ReleaseTrainController:
                 f"Package build failed: {build_res.stderr.strip() or build_res.stdout.strip()}"
             )
 
+        binary_asset_names = {WINDOWS_BUNDLE_ASSET, *WINDOWS_STANDALONE_ASSETS}
         artifact_paths = sorted(
             [
                 p
@@ -486,6 +496,7 @@ class ReleaseTrainController:
                 and (
                     (p.name.startswith(f"fractalpus-{version}-") and p.suffix == ".whl")
                     or p.name == f"fractalpus-{version}.tar.gz"
+                    or p.name in binary_asset_names
                 )
             ],
             key=lambda p: p.name,
@@ -510,6 +521,9 @@ class ReleaseTrainController:
         sha_file = self.dist_dir / "SHA256SUMS.txt"
         _atomic_write_text(sha_file, "\n".join(sha_lines) + "\n")
         self.sha256sums_path = str(sha_file)
+        binary_assets_receipt = verify_release_binary_manifest(
+            self.dist_dir, required=False
+        )
 
         borax_script = root / "scripts" / "borax_stub_audit.py"
         if borax_script.exists():
@@ -573,6 +587,7 @@ class ReleaseTrainController:
                     "canary_passed": False,
                     "borax": borax_receipt,
                     "markdown_fences": fence_checks,
+                    "binary_assets": binary_assets_receipt,
                 },
             },
         }
@@ -693,6 +708,12 @@ class ReleaseTrainController:
         finally:
             shutil.rmtree(venv_dir, ignore_errors=True)
             shutil.rmtree(empty_cwd, ignore_errors=True)
+
+    def verify_downstream_transfer(self) -> dict[str, Any]:
+        """Run the clean-repo downstream transferability gate against active root."""
+        from fractalpus.downstream_transfer_gate import run_downstream_transfer_gate
+
+        return run_downstream_transfer_gate(self._active_root())
 
     def _verify_publish_gates(self) -> None:
         """Fail-closed verification of SHA256SUMS.txt, provenance, and canary gate."""
@@ -1244,6 +1265,28 @@ def compute_unreleased_user_facing_age(
     }
 
 
+def inspect_release_binary_assets(
+    dist_dir: Path | str,
+    *,
+    version: str | None = None,
+    repo: str = DEFAULT_GITHUB_REPO,
+    install_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Inspect release binary assets in ``dist_dir``, local install state, and URLs."""
+    return {
+        "dist_dir": str(Path(dist_dir).resolve()),
+        "manifest": verify_release_binary_manifest(dist_dir, required=False),
+        "installed": verify_installed_binaries(install_dir),
+        "expected_assets": [WINDOWS_BUNDLE_ASSET, *WINDOWS_STANDALONE_ASSETS],
+        "expected_binaries": list(EXPECTED_WINDOWS_BINARIES),
+        "release_urls": (
+            resolve_release_asset_urls(version=version, repo=repo)
+            if version is not None
+            else None
+        ),
+    }
+
+
 def compute_wheel_artifact_identity(
     *,
     wheel_dir: Path | str | None = None,
@@ -1484,6 +1527,19 @@ def collect_release_train_status(
             f"Wheel artifact SHA-256 mismatch: expected {wheel_identity['public_wheel_sha256']}, "
             f"found {len(wheel_identity['internal_wheels'])} wheel(s)."
         )
+    if wheel_dir is not None:
+        binary_assets = verify_release_binary_manifest(wheel_dir, required=False)
+        if binary_assets["present"] and not binary_assets["ok"]:
+            for err in binary_assets.get("errors") or [
+                "Binary asset manifest verification failed."
+            ]:
+                extra_blockers.append(f"Binary asset verification failed: {err}")
+    else:
+        binary_assets = {
+            "present": False,
+            "expected_assets": [WINDOWS_BUNDLE_ASSET, *WINDOWS_STANDALONE_ASSETS],
+            "expected_binaries": list(EXPECTED_WINDOWS_BINARIES),
+        }
 
     try:
         from fractalpus.rsi.immutable_rails import (
@@ -1581,6 +1637,7 @@ def collect_release_train_status(
         "unreleased_user_facing_age": user_facing_age,
         "readiness_and_blockers": readiness,
         "artifact_identity": identity,
+        "binary_assets": binary_assets,
         "commits_since_tag_count": len(commits),
     }
     if target_version is not None:

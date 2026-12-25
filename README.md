@@ -144,7 +144,7 @@ Wave 4 dogfooding & hardening release (`5` merged PRs, `cf9d928..917d9c4`, `45` 
 
 | PR | Commit | What Changed |
 | :---: | :---: | :--- |
-| **`#1596`** | `8cec55e` | **Adaptive Topology:** Direct `L1 chief_of_staff` merge/tag/release/upgrade/hook-sync ops + widened `<=10`-file 1-hop snipers (`topology.sniper_max_files`) while keeping strict 4-tier for `>10`-file waves. |
+| **`#1596`** | `8cec55e` | **Adaptive Topology:** Direct `L1 chief_of_staff` merge/tag/release/upgrade/hook-sync ops + widened `<=10`-file 1-hop snipers (`adaptive_topology.sniper_max_files`) while keeping strict 4-tier for `>10`-file waves. |
 | **`#1592`** | `936572e` | **Worktree Hygiene & CLI Ergonomics:** Pure-Python linked-worktree `.ops/` inheritance (`resolve_primary_repo_root`), `ci_router` test isolation, harmonized `fractalpus bus` flags (`--registry-out`, `--repo-root`), and `fractalpus board pr-closes`. |
 | **`#1594`** | `627caa5` | **Fast CI & `<3m` Release Pipeline:** `120×` `memory_rollup` speedup, `.ops/fractalpus.json` test override isolation guard, and `release.yml` CI Fast-gate SHA reuse. |
 | **`#1599`** | `a2bf0e8` | **Live RSI, SmartScripts & `AGENTS.md` Lockstep:** Live dogfood fixes across `reflective_mutator`, `retire`, `telemetry_miner`, and `smartscripts` miner/recorder/compiler, plus byte-exact `templates/AGENTS.project.md.tmpl` / `scripts/migrations.py` lockstep. |

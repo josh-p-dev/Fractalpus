@@ -565,3 +565,55 @@ def test_singularity_arena_module_entrypoint_executes_cli() -> None:
     )
     assert proc.returncode == 0
     assert "--frontier" in proc.stdout
+
+
+def test_axis_3_ssot_pricing_clean_on_live_repo() -> None:
+    scan = ft._scan_anti_fossilization_signals(REPO_ROOT)
+    assert scan["dup_pricing_count"] == 0, f"Duplicate SSOT pricing constants: {scan['dup_pricing_files']}"
+    assert scan["dup_pricing_files"] == []
+
+
+def test_axis_1_cli_resolution_wheel_layouts_and_module_fallback(tmp_path: Path) -> None:
+    # 1. Source checkout layout (scripts/fractalpus_cli.py)
+    src_root = tmp_path / "src_repo"
+    (src_root / "scripts").mkdir(parents=True)
+    (src_root / "scripts" / "fractalpus_cli.py").write_text("", encoding="utf-8")
+    cmd, py_root, label = ft._resolve_cli_invocation(src_root)
+    assert label == "scripts"
+    assert cmd is not None and cmd[-1].endswith("fractalpus_cli.py")
+    assert py_root == src_root.resolve()
+
+    # 2. Installed wheel site-packages layout (fractalpus/_plugin_root/scripts/fractalpus_cli.py)
+    sp_root = tmp_path / "site_packages"
+    sp_cli = sp_root / "fractalpus" / "_plugin_root" / "scripts" / "fractalpus_cli.py"
+    sp_cli.parent.mkdir(parents=True)
+    sp_cli.write_text("", encoding="utf-8")
+    (sp_root / "fractalpus" / "__init__.py").write_text("", encoding="utf-8")
+    cmd, py_root, label = ft._resolve_cli_invocation(sp_root)
+    assert label == "site_packages_plugin_root"
+    assert cmd is not None and Path(cmd[-1]) == sp_cli.resolve()
+    assert py_root == sp_root.resolve()
+
+    # 3. Installed wheel package root (site-packages/fractalpus/_plugin_root/scripts/fractalpus_cli.py)
+    pkg_root = sp_root / "fractalpus"
+    cmd, py_root, label = ft._resolve_cli_invocation(pkg_root)
+    assert label == "pkg_plugin_root"
+    assert cmd is not None and Path(cmd[-1]) == sp_cli.resolve()
+    assert py_root == sp_root.resolve()
+
+    # 4. Module fallback when only fractalpus/__main__.py is present
+    mod_sp = tmp_path / "mod_site_packages"
+    (mod_sp / "fractalpus").mkdir(parents=True)
+    (mod_sp / "fractalpus" / "__init__.py").write_text("", encoding="utf-8")
+    (mod_sp / "fractalpus" / "__main__.py").write_text("", encoding="utf-8")
+    cmd, py_root, label = ft._resolve_cli_invocation(mod_sp)
+    assert label == "module_site_packages"
+    assert cmd == [sys.executable, "-B", "-m", "fractalpus"]
+    assert py_root == mod_sp.resolve()
+
+    # 5. Missing CLI layout fails closed
+    empty_root = tmp_path / "empty"
+    empty_root.mkdir()
+    cmd, _, label = ft._resolve_cli_invocation(empty_root)
+    assert cmd is None
+    assert label == "missing"

@@ -246,13 +246,21 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
         remediation="Check hooks/tool_output_spooled_filter.py handling >16 KB command output.",
         target="hooks/tool_output_spooled_filter.py",
     ),
+    ProbeSpec(
+        id="organ.runtime_activation",
+        expected_level="LIVE_VERIFIED",
+        budget_ms=150,
+        failure_code="ORGAN_ACTIVATION_FAILED",
+        remediation="Run `python -m fractalpus.organ_activation_audit` and fix any SHADOW_ONLY, FLAG_GATED, BYPASSED, or HALF_WIRED organ.",
+        target="fractalpus/organ_activation_audit.py",
+    ),
 )
 
 _PROBE_MAP: dict[str, ProbeSpec] = {spec.id: spec for spec in PROBE_SPECS}
 
 # Platform-calibrated per-probe budgets (ms) for Windows hosts (conda/NTFS cold
 # subprocess startup + large stdlib/package imports). Nominal POSIX spec.budget_ms
-# values in PROBE_SPECS remain untouched and sum to 1770ms.
+# values in PROBE_SPECS remain untouched and sum to 1920ms.
 WINDOWS_BUDGET_MS: dict[str, int] = {
     "core.bus_contract": 360,
     "core.bus_roundtrip": 1950,
@@ -277,6 +285,7 @@ WINDOWS_BUDGET_MS: dict[str, int] = {
     "hook.dogfood_telemetry": 1450,
     "hook.wire_lexicon": 1320,
     "hook.spool_filter": 1750,
+    "organ.runtime_activation": 900,
 }
 
 
@@ -549,6 +558,53 @@ def _probe_core_capability_discovery(repo_root: Path, temp_dir: Path, env: dict[
     if idx is None:
         return "FAILED", "CAPABILITY_INDEX_NONE", "build_action_time_capability_index returned None."
     return "UNIT_VERIFIED", "", ""
+
+
+def _probe_organ_runtime_activation(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
+    _ = temp_dir, env, timeout_s
+    try:
+        from fractalpus import organ_activation_audit  # type: ignore[import-not-found]
+    except ImportError:
+        return (
+            "UNAVAILABLE",
+            "ORGAN_ACTIVATION_UNAVAILABLE",
+            "fractalpus/organ_activation_audit.py is not yet installed or importable.",
+        )
+    fn = getattr(organ_activation_audit, "run_organ_activation_audit", None)
+    if fn is None:
+        return (
+            "UNAVAILABLE",
+            "ORGAN_ACTIVATION_ENTRYPOINT_MISSING",
+            "run_organ_activation_audit entrypoint not found in fractalpus.organ_activation_audit.",
+        )
+    report = fn(repo_root=repo_root, include_downstream_init=False)
+    if not isinstance(report, dict):
+        return (
+            "FAILED",
+            "ORGAN_ACTIVATION_FAILED",
+            "run_organ_activation_audit returned a non-dict report.",
+        )
+    failing_verdicts = getattr(
+        organ_activation_audit,
+        "FAILING_VERDICTS",
+        frozenset({"SHADOW_ONLY", "FLAG_GATED", "BYPASSED", "HALF_WIRED"}),
+    )
+    failing_organs: list[str] = [
+        str(oid) for oid in (report.get("failing_organs") or []) if oid
+    ]
+    for org in report.get("organs") or []:
+        if isinstance(org, dict) and org.get("verdict") in failing_verdicts:
+            oid = str(org.get("id") or "")
+            if oid and oid not in failing_organs:
+                failing_organs.append(oid)
+    if failing_organs or not report.get("ok", False):
+        failing_label = ", ".join(failing_organs) if failing_organs else "unknown"
+        return (
+            "FAILED",
+            "ORGAN_ACTIVATION_FAILED",
+            f"Failing organ runtime activation: {failing_label}. Run `python -m fractalpus.organ_activation_audit`.",
+        )
+    return "LIVE_VERIFIED", "", ""
 
 
 def _probe_jev_adapter_offline(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
@@ -921,6 +977,7 @@ _PROBE_RUNNERS: dict[str, Callable[[Path, Path, dict[str, str], float], tuple[st
             "cwd": str(d),
         },
     ),
+    "organ.runtime_activation": _probe_organ_runtime_activation,
 }
 
 
@@ -1034,6 +1091,7 @@ def run_live_probes(
         "hook.shift_staleness": 8,
         "hook.post_tool_use": 9,
         "hook.symbol_guard": 10,
+        "organ.runtime_activation": 11,
     }
     dispatch_order = sorted(
         selected,

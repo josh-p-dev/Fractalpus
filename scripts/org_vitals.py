@@ -217,6 +217,14 @@ ALARM_REMEDIATION_HINTS: dict[str, str] = {
     "BORAX_P0_STUB_DETECTED": (
         "Replace placeholder stubs in production code with real implementations or explicit errors."
     ),
+    "ORGAN_ACTIVATION_FAILED": (
+        "Run `python -m fractalpus.organ_activation_audit --strict --json` to inspect failing "
+        "organs (SHADOW_ONLY/FLAG_GATED/BYPASSED/HALF_WIRED) and restore active default wiring."
+    ),
+    "ORGAN_DORMANT": (
+        "Exercise the dormant organ through its default live path or inspect `.ops/` receipts "
+        "to confirm recent runtime execution."
+    ),
     "REGISTRY_WORKTREE_HYGIENE": (
         "Prune stale registry entries and remove orphaned worktrees with `git worktree remove`."
     ),
@@ -3099,6 +3107,142 @@ def _derive_health_state(
     return "no_opportunity"
 
 
+def _check_organ_activation(root: Path) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    """Run runtime organ-activation audit and return (check_dict, alarms)."""
+    if (
+        not (root / "fractalpus.config.json").is_file()
+        and not (root / ".ops" / "fractalpus.json").is_file()
+    ):
+        return (
+            {
+                "status": "skipped",
+                "ok": None,
+                "reason": "fractalpus.config.json not present",
+                "summary": {},
+                "failing_organs": [],
+                "dormant_organs": [],
+            },
+            [],
+        )
+
+    organ_activation_audit: Any | None = None
+    try:
+        from fractalpus import organ_activation_audit as _mod
+
+        organ_activation_audit = _mod
+    except ImportError:
+        organ_activation_audit = _load_sibling_loader().try_load_sibling_module(
+            "organ_activation_audit",
+            base_dir=Path(__file__).resolve().parent.parent / "fractalpus",
+            cache_name="fractalpus.organ_activation_audit",
+        )
+
+    if organ_activation_audit is None:
+        return (
+            {
+                "status": "unavailable",
+                "ok": None,
+                "error": "fractalpus.organ_activation_audit unavailable",
+                "summary": {},
+                "failing_organs": [],
+                "dormant_organs": [],
+            },
+            [],
+        )
+
+    try:
+        report = organ_activation_audit.run_organ_activation_audit(
+            repo_root=root,
+            include_downstream_init=False,
+        )
+    except Exception as exc:
+        return (
+            {
+                "status": "error",
+                "ok": None,
+                "error": f"{type(exc).__name__}: {exc}",
+                "summary": {},
+                "failing_organs": [],
+                "dormant_organs": [],
+            },
+            [],
+        )
+
+    failing_verdicts = getattr(
+        organ_activation_audit,
+        "FAILING_VERDICTS",
+        frozenset({"SHADOW_ONLY", "FLAG_GATED", "BYPASSED", "HALF_WIRED"}),
+    )
+    failing_organs: list[str] = []
+    dormant_organs: list[str] = []
+    alarms: list[dict[str, str]] = []
+
+    raw_organs = report.get("organs")
+    if isinstance(raw_organs, Sequence) and not isinstance(raw_organs, (str, bytes)):
+        for organ in raw_organs:
+            if not isinstance(organ, Mapping):
+                continue
+            organ_id = str(organ.get("id") or "unknown").strip()
+            verdict = str(organ.get("verdict") or "").strip().upper()
+            reason = str(organ.get("reason") or "").strip()
+            suffix = f": {reason}" if reason else ""
+            if verdict in failing_verdicts:
+                failing_organs.append(organ_id)
+                alarms.append(
+                    {
+                        "code": "ORGAN_ACTIVATION_FAILED",
+                        "severity": "alarm",
+                        "detail": f"Organ '{organ_id}' verdict={verdict}{suffix}",
+                    }
+                )
+            elif verdict == "DORMANT":
+                dormant_organs.append(organ_id)
+                alarms.append(
+                    {
+                        "code": "ORGAN_DORMANT",
+                        "severity": "warning",
+                        "detail": f"Organ '{organ_id}' verdict=DORMANT{suffix}",
+                    }
+                )
+
+    raw_failing = report.get("failing_organs")
+    if isinstance(raw_failing, Sequence) and not isinstance(raw_failing, (str, bytes)):
+        for item in raw_failing:
+            organ_id = str(item or "").strip()
+            if not organ_id or organ_id in failing_organs:
+                continue
+            failing_organs.append(organ_id)
+            alarms.append(
+                {
+                    "code": "ORGAN_ACTIVATION_FAILED",
+                    "severity": "alarm",
+                    "detail": f"Organ '{organ_id}' failed runtime activation audit",
+                }
+            )
+
+    has_failing_alarm = any(a.get("code") == "ORGAN_ACTIVATION_FAILED" for a in alarms)
+    if not report.get("ok", True) and not has_failing_alarm:
+        alarms.append(
+            {
+                "code": "ORGAN_ACTIVATION_FAILED",
+                "severity": "alarm",
+                "detail": "Organ runtime activation audit reported ok=False",
+            }
+        )
+        has_failing_alarm = True
+
+    summary = dict(report.get("summary") or {}) if isinstance(report.get("summary"), Mapping) else {}
+    status = "alarm" if (failing_organs or has_failing_alarm) else ("warning" if dormant_organs else "ok")
+    check: dict[str, Any] = {
+        "status": status,
+        "ok": False if (failing_organs or has_failing_alarm) else bool(report.get("ok", True)),
+        "summary": summary,
+        "failing_organs": failing_organs,
+        "dormant_organs": dormant_organs,
+    }
+    return check, alarms
+
+
 def _check_borax_stub_audit(root: Path) -> tuple[dict[str, Any], list[dict[str, str]]]:
     """Run Borax anti-stub and wiring audit and return (check_dict, alarms)."""
     _borax_stub_audit = _import_sibling_script("borax_stub_audit")
@@ -4967,6 +5111,9 @@ def run_vitals(
     borax_stub_audit_check, borax_stub_alarms = _check_borax_stub_audit(root)
     alarms.extend(borax_stub_alarms)
 
+    organ_activation_check, organ_activation_alarms = _check_organ_activation(root)
+    alarms.extend(organ_activation_alarms)
+
     hygiene_check = check_registry_worktree_hygiene(
         root,
         fast_local_only=fast_local_only,
@@ -5071,6 +5218,7 @@ def run_vitals(
             "plugin_version_drift": plugin_version_check,
             "compounding_hooks_unwired": compounding_hooks_check,
             "borax_stub_audit": borax_stub_audit_check,
+            "organ_activation": organ_activation_check,
             "registry_worktree_hygiene": hygiene_check,
             "astra_coverage": {
                 "status": "disabled",
@@ -5081,6 +5229,7 @@ def run_vitals(
         },
         "jev_calibration": jev_calibration_check,
         "borax_stub_audit": borax_stub_audit_check,
+        "organ_activation": organ_activation_check,
         "cul": cul_check,
         "cul_outcomes_count": cul_check["cul_outcomes_count"],
         "cul_task_success_rate": cul_check["cul_task_success_rate"],

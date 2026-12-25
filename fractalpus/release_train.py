@@ -550,6 +550,37 @@ class ReleaseTrainController:
         else:
             borax_receipt = {"ran": False, "reason": "scripts/borax_stub_audit.py not present"}
 
+        organ_audit_script = root / "fractalpus" / "organ_activation_audit.py"
+        if organ_audit_script.exists():
+            try:
+                from fractalpus import organ_activation_audit as _organ_audit
+            except ImportError as exc:
+                raise RuntimeError(
+                    f"Organ activation audit module present at {organ_audit_script} "
+                    f"but failed to import: {exc}"
+                ) from exc
+            organ_res = _organ_audit.run_organ_activation_audit(
+                root,
+                strict=True,
+                include_downstream_init=True,
+            )
+            if not organ_res.get("ok"):
+                raise RuntimeError(
+                    f"Organ activation audit gate failed: "
+                    f"failing_organs={organ_res.get('failing_organs')}"
+                )
+            organ_activation_receipt: dict[str, Any] = {
+                "ran": True,
+                "ok": True,
+                "summary": organ_res.get("summary"),
+                "failing_organs": organ_res.get("failing_organs", []),
+            }
+        else:
+            organ_activation_receipt = {
+                "ran": False,
+                "reason": "fractalpus/organ_activation_audit.py not present",
+            }
+
         fence_checks = {
             "README.md": _check_markdown_fences(root / "README.md"),
             "CHANGELOG.md": _check_markdown_fences(root / "CHANGELOG.md"),
@@ -586,6 +617,7 @@ class ReleaseTrainController:
                     "zero_runtime_dependencies": True,
                     "canary_passed": False,
                     "borax": borax_receipt,
+                    "organ_activation": organ_activation_receipt,
                     "markdown_fences": fence_checks,
                     "binary_assets": binary_assets_receipt,
                 },

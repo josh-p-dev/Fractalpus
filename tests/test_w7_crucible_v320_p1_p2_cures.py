@@ -1527,8 +1527,8 @@ def test_w7_2b_clean_pythonpath_subprocess_rsi_and_jev_dry_run(tmp_path: Path) -
 
 
 def test_w7_1736_probe_specs_nominal_budget_sum_preserved() -> None:
-    assert len(live_probes.PROBE_SPECS) == 23
-    assert sum(spec.budget_ms for spec in live_probes.PROBE_SPECS) == 1770
+    assert len(live_probes.PROBE_SPECS) == 24
+    assert sum(spec.budget_ms for spec in live_probes.PROBE_SPECS) == 1920
 
 
 def test_w7_1736_effective_budget_ms_posix_and_windows() -> None:

@@ -898,5 +898,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
+__all__ = [
+    "PLAN_SCHEMA_VERSION",
+    "ACTIVE_NODE_KINDS",
+    "OPTIONAL_NODE_KINDS",
+    "ALL_NODE_KINDS",
+    "ALLOWED_JEV_WIRE_TYPES",
+    "G8_VERDICT_PRECEDENCE",
+    "G8_VERDICT_ORDER",
+    "DagValidationError",
+    "G8ReducerResult",
+    "DagNode",
+    "DagPlan",
+    "LiftAdapter",
+    "canonical_json_dumps",
+    "canonical_hash",
+    "reduce_g8_verdicts",
+    "resolve_adaptive_concurrency",
+    "load_gear_shifting_module",
+    "build_ordinal_fit_views",
+    "resolve_escalate_s2_route",
+    "compile_dag",
+    "register_lift_adapter",
+    "get_lift_adapter",
+    "list_lift_adapters",
+    "lift_plan",
+]
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

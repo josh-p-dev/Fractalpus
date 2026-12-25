@@ -1,6 +1,6 @@
 # Heterarchy Decision-Lease Topology (`--topology heterarchy`)
 
-Addendum V (Epic #1227) introduces a pure-stdlib, `PYTHONPATH=""`-safe decision-lease engine in [`scripts/heterarchy_lease.py`](../scripts/heterarchy_lease.py). Instead of a permanent global hierarchy, authority is represented as a **non-transitive overlapping graph** where peers lead different domains simultaneously, and cross-domain disagreements are settled via temporary **`DecisionLease`** context managers that automatically dissolve on `__exit__`.
+Addendum V (Epic #1227) introduces a pure-stdlib, `PYTHONPATH=""`-safe decision-lease engine in `scripts/heterarchy_lease.py` (historical/removed module reference). Instead of a permanent global hierarchy, authority is represented as a **non-transitive overlapping graph** where peers lead different domains simultaneously, and cross-domain disagreements are settled via temporary **`DecisionLease`** context managers that automatically dissolve on `__exit__`.
 
 ## Core Concepts
 

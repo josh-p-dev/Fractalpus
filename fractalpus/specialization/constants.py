@@ -6,40 +6,14 @@ from pathlib import Path
 import re
 from typing import Any
 
-try:  # pragma: no cover - SSOT hosted jev-1.16.0 pricing import
-    from fractalpus.budget.ledger import (
-        HOSTED_JEV_ENDPOINT,
-        HOSTED_JEV_MODEL_ID,
-        HOSTED_JEV_PRICING_BASIS,
-        TYPESAFE_STD_2027_INPUT_USD_PER_1M,
-        TYPESAFE_STD_2027_OUTPUT_USD_PER_1M,
-        estimate_hosted_jev_cost_usd,
-    )
-except ImportError:
-    HOSTED_JEV_MODEL_ID = "jev-1.16.0"
-    HOSTED_JEV_ENDPOINT = "https://api.typesafe.ai/v1/systemone"
-    HOSTED_JEV_PRICING_BASIS = "typesafe_std_2027_0.042_per_1M_in_0_out"
-    TYPESAFE_STD_2027_INPUT_USD_PER_1M = 0.042
-    TYPESAFE_STD_2027_OUTPUT_USD_PER_1M = 0.0
-
-    def estimate_hosted_jev_cost_usd(  # type: ignore[misc]
-        input_tokens: int | None,
-        output_tokens: int | None = 0,
-        *,
-        cache_hit: bool = False,
-    ) -> float | None:
-        """Fallback estimate for hosted jev-1.16.0 cost under TypeSafe Std 2027 pricing."""
-        if cache_hit:
-            return 0.0
-        if input_tokens is None and output_tokens is None:
-            return None
-        in_tok = max(0, int(input_tokens or 0))
-        out_tok = max(0, int(output_tokens or 0))
-        return round(
-            in_tok * (TYPESAFE_STD_2027_INPUT_USD_PER_1M / 1_000_000)
-            + out_tok * (TYPESAFE_STD_2027_OUTPUT_USD_PER_1M / 1_000_000),
-            10,
-        )
+from fractalpus.budget.ledger import (
+    HOSTED_JEV_ENDPOINT,
+    HOSTED_JEV_MODEL_ID,
+    HOSTED_JEV_PRICING_BASIS,
+    TYPESAFE_STD_2027_INPUT_USD_PER_1M,
+    TYPESAFE_STD_2027_OUTPUT_USD_PER_1M,
+    estimate_hosted_jev_cost_usd,
+)
 
 
 # ---------------------------------------------------------------------------

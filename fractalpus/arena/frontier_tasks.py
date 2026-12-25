@@ -286,6 +286,48 @@ def _run_bugfix_fixture(sandbox: Path, timeout_s: float) -> dict[str, Any]:
     }
 
 
+def _pythonpath_root_for(root: Path) -> Path:
+    """Return the directory to place on PYTHONPATH so ``import fractalpus`` resolves from ``root``."""
+    resolved = root.resolve()
+    if (
+        resolved.name == "fractalpus"
+        and (resolved / "__init__.py").is_file()
+        and not (resolved / "fractalpus" / "__init__.py").is_file()
+    ):
+        return resolved.parent
+    return resolved
+
+
+def _resolve_cli_invocation(root: Path) -> tuple[list[str] | None, Path, str]:
+    """Resolve CLI command prefix and PYTHONPATH root for source checkouts and installed wheels."""
+    resolved = root.resolve()
+    py_root = _pythonpath_root_for(resolved)
+
+    source_cli = resolved / "scripts" / "fractalpus_cli.py"
+    if source_cli.is_file():
+        return [sys.executable, "-B", str(source_cli)], py_root, "scripts"
+
+    site_plugin_cli = resolved / "fractalpus" / "_plugin_root" / "scripts" / "fractalpus_cli.py"
+    if site_plugin_cli.is_file():
+        return [sys.executable, "-B", str(site_plugin_cli)], py_root, "site_packages_plugin_root"
+
+    pkg_plugin_cli = resolved / "_plugin_root" / "scripts" / "fractalpus_cli.py"
+    if pkg_plugin_cli.is_file():
+        return [sys.executable, "-B", str(pkg_plugin_cli)], py_root, "pkg_plugin_root"
+
+    if (resolved / "fractalpus" / "__main__.py").is_file():
+        return [sys.executable, "-B", "-m", "fractalpus"], py_root, "module_site_packages"
+
+    if (
+        resolved.name == "fractalpus"
+        and (resolved / "__init__.py").is_file()
+        and (resolved / "__main__.py").is_file()
+    ):
+        return [sys.executable, "-B", "-m", "fractalpus"], py_root, "module_pkg_root"
+
+    return None, py_root, "missing"
+
+
 def run_axis_1_polyglot_swe(
     target_root: Path | str,
     *,
@@ -293,14 +335,14 @@ def run_axis_1_polyglot_swe(
 ) -> FrontierAxisResult:
     """Axis 1: Sandbox CLI lifecycle, bug-fix fixture, and SSOT cost check."""
     root = Path(target_root).resolve()
-    cli_path = root / "scripts" / "fractalpus_cli.py"
+    cli_cmd, py_root, cli_source = _resolve_cli_invocation(root)
     t0 = time.perf_counter()
 
     # Deterministic token estimate for a small SWE eval run via SSOT pricing.
     cost_val = estimate_hosted_jev_cost_usd(2500, 0)
     cost_usd = 0.0 if cost_val is None else float(cost_val)
 
-    if not cli_path.is_file():
+    if cli_cmd is None:
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return FrontierAxisResult(
             axis_id=1,
@@ -310,8 +352,13 @@ def run_axis_1_polyglot_swe(
             latency_ms=elapsed_ms,
             cost_usd=cost_usd,
             critical_ok=False,
-            metrics={"cli_exists": False},
-            details={"error": f"Missing CLI entrypoint: {_scrub_path_for_receipt(cli_path)}"},
+            metrics={"cli_exists": False, "cli_source": cli_source},
+            details={
+                "error": (
+                    "Missing CLI entrypoint under "
+                    f"{_scrub_path_for_receipt(root)}"
+                )
+            },
         )
 
     cli_results: dict[str, dict[str, Any]] = {}
@@ -326,10 +373,10 @@ def run_axis_1_polyglot_swe(
             ("exorcise", ["exorcise", "--repo", str(sandbox), "--harvest", "--json"]),
         ):
             rc, out, err, ms = _run_subprocess(
-                [sys.executable, "-B", str(cli_path), *args],
+                [*cli_cmd, *args],
                 cwd=sandbox,
                 timeout_s=sub_timeout,
-                target_root=root,
+                target_root=py_root,
             )
             cli_results[name] = {
                 "exit_code": rc,
@@ -368,6 +415,7 @@ def run_axis_1_polyglot_swe(
         critical_ok=critical_ok,
         metrics={
             "cli_exists": True,
+            "cli_source": cli_source,
             "cli_pass_count": cli_pass_count,
             "cli_total": len(cli_results),
             "cli_ratio": round(cli_ratio, 4),
@@ -807,7 +855,7 @@ def run_axis_3_anti_fossilization(
         [sys.executable, "-B", "-c", audit_probe, str(root)],
         cwd=root,
         timeout_s=max(5.0, min(timeout_s, 30.0)),
-        target_root=root,
+        target_root=_pythonpath_root_for(root),
     )
     if rc == 0 and out.strip():
         try:

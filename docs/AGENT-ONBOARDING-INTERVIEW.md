@@ -26,18 +26,18 @@ Present a brief summary of what Phase 0 detected, then offer **3 clear paths**:
 - **B) Customize Setup** *(walk through the 4 decisions below)*
 - **C) Explore Capabilities** *(point to [`CAPABILITIES-AND-ROADMAP.md`](CAPABILITIES-AND-ROADMAP.md) and [`../fractalpus.config.json`](../fractalpus.config.json) before committing)*
 
-### Decision 1: Model Tiering & Budget Philosophy
-Interview the user about their preferred **gearing ratio & budget**, and explain clearly why **atomized fast/low-cost workers** (`gemini-helium-low`) paired with **Neon/Helium coordinators** deliver massive uplift over burning frontier models everywhere. Recommend the **Neon + Helium cascade** (`balanced` preset) as the default sweet spot:
+### Decision 1: Model Tiering & Auto-Transmission Gearing (`v3.6.0`)
+Interview the user about their preferred **gearing ratio & budget**, and explain clearly why **atomized fast/low-cost workers** (`gemini-helium-low`) paired with **Neon/Helium coordinators** deliver massive uplift over burning frontier models everywhere. In `v3.6.0`, **Auto-Transmission** (`gear_state.auto_transmission: true`, default `"cruise"`, range `"eco"`..`"overdrive"`, `fanout_cap: null` across all 4 gears) and **`#unlimited` parallelism** (`topology.max_parallel_*: null`) are ON by default. Recommend the **Neon + Helium cascade** (`balanced` preset) as the default sweet spot:
 - `L0=gemini-4-neon-high`
-- `L1=gemini-4-neon-medium` (or `high`)
-- `L2=gemini-helium-medium` (geared `high -> low`)
-- `L3=gemini-helium-low` (geared `high -> low`)
-- `L4/workers=gemini-helium-low`
+- `L1=gemini-helium-high`
+- `L2=gemini-helium-medium`
+- `L3=gemini-helium-medium`
+- `L3 subagent / worker / subagent=gemini-helium-low`
 
 Offer these options:
-- **Balanced — Neon + Helium Cascade (Recommended):** `L0=gemini-4-neon-high`, `L1=gemini-4-neon-medium` (or `high`), `L2=gemini-helium-medium` (`high -> low`), `L3=gemini-helium-low` (`high -> low`), `L4/workers=gemini-helium-low` (`balanced` preset).
-- **High-Throughput / Value:** Maximum worker parallelism at minimal token cost (`budget-fast` preset).
-- **Frontier Research:** Frontier-heavy reasoning for complex architecture/research (`frontier-heavy` preset).
+- **Balanced — Neon + Helium Cascade (Recommended):** `L0=gemini-4-neon-high`, `L1=gemini-helium-high`, `L2=gemini-helium-medium`, `L3=gemini-helium-medium`, `L4/workers=gemini-helium-low` (`balanced` preset, Auto-Transmission `cruise`).
+- **High-Throughput / Value:** Maximum worker parallelism at minimal token cost (`budget-fast` preset, Auto-Transmission `eco`).
+- **Frontier Research:** Frontier-heavy reasoning for complex architecture/research (`frontier-heavy` preset, Auto-Transmission `high`/`overdrive`).
 - **Custom:** User-specified tier slugs and gearing ratio in `.ops/fractalpus.json` (see [`AGENT-SETUP.md`](AGENT-SETUP.md)).
 
 ### Decision 2: Cross-Family Second-Opinion Peer Review (Optional)
@@ -45,8 +45,8 @@ If Phase 0 detected `claude` or `codex` CLIs (or the user has those subscription
 - 1-pass cap, minimal usage, and multiplies fast Antigravity models with an independent second opinion.
 - Link to [`PEER-REVIEWERS.md`](PEER-REVIEWERS.md) for setup and configuration.
 
-### Decision 3: Jev System-1 Reflex Engine (Optional)
-- Optional fast-path perception/reflex engine for zero-token or low-latency routing.
+### Decision 3: Hosted Jev System-1 Reflex Engine (Optional)
+- `jev-1.16.0` is an optional **hosted HTTPS API** (`https://api.typesafe.ai`, with deterministic offline parity when unset) used for fast-path routing, PR triage, and Auto-Transmission telemetry.
 - Link to [`JEV-SETUP.md`](JEV-SETUP.md) for installation and wiring.
 
 ### Decision 4: Edge Cases & Repo Hygiene

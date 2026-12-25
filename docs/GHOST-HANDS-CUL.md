@@ -184,7 +184,24 @@ For rare workflows that *must* operate on an already-open Desktop 1 window (for 
 - Monitored continuously by `WinHumanInterruptSource` (`GetLastInputInfo` + kill-switch check in `crates/fractalpus-cul/src/platform/interrupt_win.rs`).
 - **Any physical mouse move or keypress** immediately revokes the lease generation, disarms input actuation, and returns `HumanPreempted`.
 
-### Build the Native Windows Engine & Run Verified CLI Checks
+### Prebuilt Zero-Rust Windows Release Assets (`fractalpus/cul/binary_installer.py`)
+
+In `v3.6.0`, Windows operators do **not** need a local Rust toolchain to run Ghost Hands. `fractalpus/cul/binary_installer.py` is a pure-stdlib fail-closed installer that:
+
+- Fetches prebuilt `cul_cli.exe` and `culd.exe` release assets strictly from allowlisted GitHub HTTPS endpoints.
+- Verifies SHA-256 checksums **before** opening any archive, rejecting unsafe paths and zip bombs.
+- Commits installations atomically via sibling temp files and `os.replace`.
+
+### Multi-App Choreographer & Procedural Cerebellum (`v3.5.0`–`v3.6.0`)
+
+- **Multi-App Choreographer (`fractalpus/cul/choreographer.py` + `fractalpus/cul/swarm_choreographer.py`):** Coordinates parallel desktop and browser swarm workflows using `ChoreographyGraph` DAG validation, live headroom probing (`pool_scheduler.py`), and Tier A/B fail-closed policy enforcement — with zero static concurrency caps and zero WinSta0 clipboard touch.
+- **Procedural Cerebellum (`fractalpus/smartscripts/trajectory_cerebellum.py` + `cerebellum_compiler.py`):** Compiles verified `ActionTrajectory` runs into deterministic local SmartScripts (`$0` local replay), escalating only on drift to optional **hosted `jev-1.16.0` API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity) visual healing.
+
+### Hard Privacy Rail
+
+> **Hard Privacy Rail:** Real desktop and browser captures stay **strictly local/private outside git** (`.ops/`, `.ops/captures/`, `*.cul-capture.png`, `*.cul-capture.mp4` are excluded via `.gitignore`). Never commit real PC screenshots/video or post them externally; the public repository contains approved synthetic artwork and SVGs only.
+
+### Build from Source (Contributors Only — Optional)
 
 ```powershell
 # Compile live Win32/DXGI/UIA binaries (Windows host with Rust toolchain)

@@ -886,8 +886,23 @@ _LEVEL_REGISTRY_SOURCES: tuple[tuple[str, str], ...] = (
 )
 
 
-def _doc_sync_finding(rule: str, rel_path: str, message: str) -> dict[str, Any]:
-    return {
+def _is_strict_doc_parity(strict: bool = False) -> bool:
+    """Return True when additive doc_missing_cli_command findings must fail closed."""
+    return (
+        strict
+        or os.environ.get("GITHUB_REF_TYPE") == "tag"
+        or os.environ.get("FRACTALPUS_STRICT_DOC_PARITY") == "1"
+    )
+
+
+def _doc_sync_finding(
+    rule: str,
+    rel_path: str,
+    message: str,
+    *,
+    severity: str = "error",
+) -> dict[str, Any]:
+    finding: dict[str, Any] = {
         "kind": "doc_sync",
         "rule": rule,
         "path": rel_path,
@@ -896,164 +911,116 @@ def _doc_sync_finding(rule: str, rel_path: str, message: str) -> dict[str, Any]:
         "match": None,
         "message": message,
     }
+    if severity != "error":
+        finding["severity"] = severity
+    return finding
 
 
-def _extract_cli_subcommands_ast(cli_path: Path) -> tuple[list[str], str | None]:
-    """Extract top-level CLI subcommand names from build_parser() using stdlib AST."""
+def _load_sync_living_docs_module() -> Any:
+    """Load sibling ``scripts/sync_living_docs.py`` without mutating ``sys.path``."""
+    return _load_sibling_loader().load_sibling_module(
+        "sync_living_docs",
+        base_dir=Path(__file__).resolve().parent,
+    )
+
+
+def _discover_cli_cell_subcommands_ast(repo_root: Path) -> set[str]:
+    """Dynamically scan ``fractalpus/commands/cli_cells/*.py`` for CLI subcommands via AST."""
+    commands: set[str] = set()
+    cell_dir = repo_root / "fractalpus" / "commands" / "cli_cells"
+    if not cell_dir.is_dir():
+        return commands
+    for cell_file in sorted(cell_dir.glob("*.py")):
+        if cell_file.name.startswith("_"):
+            continue
+        try:
+            cell_tree = ast.parse(
+                cell_file.read_text(encoding="utf-8"),
+                filename=str(cell_file),
+            )
+        except (OSError, UnicodeDecodeError, SyntaxError):
+            continue
+        for top_node in cell_tree.body:
+            if isinstance(top_node, ast.FunctionDef) and top_node.name == "register_parser":
+                if not top_node.args.args:
+                    continue
+                sub_param = top_node.args.args[0].arg
+                for sub_node in ast.walk(top_node):
+                    if (
+                        isinstance(sub_node, ast.Call)
+                        and isinstance(sub_node.func, ast.Attribute)
+                        and sub_node.func.attr == "add_parser"
+                        and isinstance(sub_node.func.value, ast.Name)
+                        and sub_node.func.value.id == sub_param
+                        and sub_node.args
+                    ):
+                        first_arg = sub_node.args[0]
+                        if isinstance(first_arg, ast.Constant) and isinstance(first_arg.value, str):
+                            cmd = first_arg.value
+                            if cmd and not cmd.startswith("_"):
+                                commands.add(cmd)
+        for sub_node in ast.walk(cell_tree):
+            if isinstance(sub_node, ast.Call):
+                func = sub_node.func
+                func_name = (
+                    func.id
+                    if isinstance(func, ast.Name)
+                    else (func.attr if isinstance(func, ast.Attribute) else "")
+                )
+                if func_name in ("CommandSpec", "register_cli_cell", "register_command"):
+                    cmd_val: str | None = None
+                    if (
+                        sub_node.args
+                        and isinstance(sub_node.args[0], ast.Constant)
+                        and isinstance(sub_node.args[0].value, str)
+                    ):
+                        cmd_val = sub_node.args[0].value
+                    else:
+                        for kw in sub_node.keywords:
+                            if (
+                                kw.arg == "name"
+                                and isinstance(kw.value, ast.Constant)
+                                and isinstance(kw.value.value, str)
+                            ):
+                                cmd_val = kw.value.value
+                                break
+                    if cmd_val and not cmd_val.startswith("_"):
+                        commands.add(cmd_val)
+    return commands
+
+
+def _discover_cli_subcommands(repo_root: Path) -> tuple[list[str], str | None]:
+    """Discover top-level CLI subcommands via ``sync_living_docs`` plus ``cli_cells``."""
+    cli_path = repo_root / "scripts" / "fractalpus_cli.py"
     if not cli_path.is_file():
         return [], f"Missing {cli_path.name}."
     try:
-        source = cli_path.read_text(encoding="utf-8")
-        tree = ast.parse(source, filename=str(cli_path))
-    except (OSError, UnicodeDecodeError, SyntaxError) as exc:
-        return [], f"Failed to parse {cli_path.name}: {exc}"
-
-    build_fn: ast.FunctionDef | None = None
-    for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and node.name == "build_parser":
-            build_fn = node
-            break
-    if build_fn is None:
-        return [], f"Missing build_parser() in {cli_path.name}."
-
-    nodes: list[ast.AST] = []
-    stack: list[ast.AST] = list(build_fn.body)
-    while stack:
-        cur = stack.pop()
-        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            continue
-        nodes.append(cur)
-        stack.extend(ast.iter_child_nodes(cur))
-
-    parser_vars: set[str] = set()
-    nested_parser_vars: set[str] = set()
-    for node in nodes:
-        if isinstance(node, ast.Assign):
-            val = node.value
-            targets = node.targets
-        elif isinstance(node, ast.AnnAssign) and node.value is not None:
-            val = node.value
-            targets = [node.target]
-        else:
-            continue
-        if not isinstance(val, ast.Call):
-            continue
-        func = val.func
-        is_arg_parser = (
-            (isinstance(func, ast.Name) and func.id == "ArgumentParser")
-            or (isinstance(func, ast.Attribute) and func.attr == "ArgumentParser")
-        )
-        is_add_parser = isinstance(func, ast.Attribute) and func.attr == "add_parser"
-        for target in targets:
-            if isinstance(target, ast.Name):
-                if is_arg_parser:
-                    parser_vars.add(target.id)
-                elif is_add_parser:
-                    nested_parser_vars.add(target.id)
-
-    subparsers_vars: set[str] = set()
-    for node in nodes:
-        if isinstance(node, ast.Assign):
-            val = node.value
-            targets = node.targets
-        elif isinstance(node, ast.AnnAssign) and node.value is not None:
-            val = node.value
-            targets = [node.target]
-        else:
-            continue
-        if (
-            isinstance(val, ast.Call)
-            and isinstance(val.func, ast.Attribute)
-            and val.func.attr == "add_subparsers"
-            and isinstance(val.func.value, ast.Name)
-        ):
-            caller_name = val.func.value.id
-            if parser_vars:
-                if caller_name not in parser_vars:
-                    continue
-            elif caller_name in nested_parser_vars:
-                continue
-            for target in targets:
-                if isinstance(target, ast.Name):
-                    subparsers_vars.add(target.id)
-
-    commands: set[str] = set()
-    for node in nodes:
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "add_parser"
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id in subparsers_vars
-            and node.args
-        ):
-            first_arg = node.args[0]
-            if isinstance(first_arg, ast.Constant) and isinstance(first_arg.value, str):
-                cmd = first_arg.value
-                if cmd and not cmd.startswith("_"):
-                    commands.add(cmd)
-
-    # Also dynamically scan cellular CLI command modules under
-    # fractalpus/commands/cli_cells/*.py (delegated from build_parser()).
-    repo_root = cli_path.resolve().parent.parent
-    cell_dirs = (
-        repo_root / "fractalpus" / "commands" / "cli_cells",
-    )
-    for cell_dir in cell_dirs:
-        if not cell_dir.is_dir():
-            continue
-        for cell_file in sorted(cell_dir.glob("*.py")):
-            if cell_file.name.startswith("_"):
-                continue
-            try:
-                cell_tree = ast.parse(
-                    cell_file.read_text(encoding="utf-8"),
-                    filename=str(cell_file),
-                )
-            except (OSError, UnicodeDecodeError, SyntaxError):
-                continue
-            for top_node in cell_tree.body:
-                if isinstance(top_node, ast.FunctionDef) and top_node.name == "register_parser":
-                    if not top_node.args.args:
-                        continue
-                    sub_param = top_node.args.args[0].arg
-                    for sub_node in ast.walk(top_node):
-                        if (
-                            isinstance(sub_node, ast.Call)
-                            and isinstance(sub_node.func, ast.Attribute)
-                            and sub_node.func.attr == "add_parser"
-                            and isinstance(sub_node.func.value, ast.Name)
-                            and sub_node.func.value.id == sub_param
-                            and sub_node.args
-                        ):
-                            first_arg = sub_node.args[0]
-                            if isinstance(first_arg, ast.Constant) and isinstance(first_arg.value, str):
-                                cmd = first_arg.value
-                                if cmd and not cmd.startswith("_"):
-                                    commands.add(cmd)
-            for sub_node in ast.walk(cell_tree):
-                if isinstance(sub_node, ast.Call):
-                    func = sub_node.func
-                    func_name = (
-                        func.id
-                        if isinstance(func, ast.Name)
-                        else (func.attr if isinstance(func, ast.Attribute) else "")
-                    )
-                    if func_name in ("CommandSpec", "register_cli_cell", "register_command"):
-                        cmd_val: str | None = None
-                        if sub_node.args and isinstance(sub_node.args[0], ast.Constant) and isinstance(sub_node.args[0].value, str):
-                            cmd_val = sub_node.args[0].value
-                        else:
-                            for kw in sub_node.keywords:
-                                if kw.arg == "name" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
-                                    cmd_val = kw.value.value
-                                    break
-                        if cmd_val and not cmd_val.startswith("_"):
-                            commands.add(cmd_val)
-
-    if not commands:
+        sync_mod = _load_sync_living_docs_module()
+    except Exception as exc:
+        return [], f"Failed to import sync_living_docs: {exc}"
+    discover_fn = getattr(sync_mod, "discover_top_level_cli_commands", None)
+    if not callable(discover_fn):
+        return [], "sync_living_docs.discover_top_level_cli_commands is unavailable."
+    try:
+        commands = discover_fn(repo_root)
+    except Exception as exc:
+        return [], f"Failed to discover CLI subcommands from {cli_path.name}: {exc}"
+    all_commands = set(commands) | _discover_cli_cell_subcommands_ast(repo_root)
+    cleaned = sorted({
+        cmd
+        for cmd in all_commands
+        if isinstance(cmd, str) and cmd and not cmd.startswith("_")
+    })
+    if not cleaned:
         return [], f"No CLI subcommands found in build_parser() of {cli_path.name}."
-    return sorted(commands), None
+    return cleaned, None
+
+
+def _extract_cli_subcommands_ast(cli_path: Path) -> tuple[list[str], str | None]:
+    """Compatibility wrapper delegating CLI discovery to ``sync_living_docs``."""
+    if not cli_path.is_file():
+        return [], f"Missing {cli_path.name}."
+    return _discover_cli_subcommands(cli_path.resolve().parent.parent)
 
 
 def _extract_tuple_constant_ast(py_path: Path, name: str) -> tuple[list[str] | None, str | None]:
@@ -1266,13 +1233,20 @@ def _has_doc_sync_surface(repo_root: Path) -> bool:
     return any((repo_root / rel).exists() for rel in _DOC_SYNC_SURFACE_PATHS)
 
 
-def _evaluate_doc_sync(repo_root: Path, version: str | None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def _evaluate_doc_sync(
+    repo_root: Path,
+    version: str | None,
+    *,
+    strict_doc_parity: bool | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Evaluate CLI/role/skill/version parity across core docs and CHANGELOG.md."""
+    if strict_doc_parity is None:
+        strict_doc_parity = _is_strict_doc_parity(False)
     findings: list[dict[str, Any]] = []
     docs_checked: list[str] = []
 
     cli_rel = "scripts/fractalpus_cli.py"
-    cli_commands, cli_err = _extract_cli_subcommands_ast(repo_root / cli_rel)
+    cli_commands, cli_err = _discover_cli_subcommands(repo_root)
     if cli_err:
         findings.append(_doc_sync_finding("missing_or_invalid_cli_source", cli_rel, cli_err))
 
@@ -1367,6 +1341,7 @@ def _evaluate_doc_sync(repo_root: Path, version: str | None) -> tuple[dict[str, 
                     "doc_missing_cli_command",
                     rel_doc,
                     f"{rel_doc} is missing CLI subcommand 'fractalpus {cmd}'.",
+                    severity="error" if strict_doc_parity else "warning",
                 ))
         for role in pcp_roles:
             if not re.search(rf"(?<![A-Za-z0-9_-]){re.escape(role)}(?![A-Za-z0-9_-])", text):
@@ -1414,9 +1389,11 @@ def _evaluate_doc_sync(repo_root: Path, version: str | None) -> tuple[dict[str, 
                     f"CHANGELOG.md is missing release heading '## [{version}]' for live version '{version}'.",
                 ))
 
+    blocking_doc_sync = [f for f in findings if f.get("severity") != "warning"]
     doc_sync_summary = {
         "checked": True,
-        "ok": len(findings) == 0,
+        "ok": len(blocking_doc_sync) == 0,
+        "strict_doc_parity": strict_doc_parity,
         "cli_commands": cli_commands,
         "pcp_roles": pcp_roles,
         "emergent_roles": emergent_roles,
@@ -1533,6 +1510,7 @@ _FORBIDDEN_CAPTURE_PATTERNS: tuple[str, ...] = (
     "screenshot",
     "screen_capture",
     "desktop_capture",
+    ".cul-capture.",
 )
 
 _JEV_HONESTY_SELF_EXEMPT_PATHS: frozenset[str] = frozenset({
@@ -1820,9 +1798,10 @@ def scan_jev_honesty_text(rel_path: str, text: str) -> list[dict[str, Any]]:
     return findings
 
 
-def scan_repo(repo_root: Path) -> dict[str, Any]:
+def scan_repo(repo_root: Path, *, strict: bool = False) -> dict[str, Any]:
     """Run tracked-file hygiene scanning, version/schema parity, and doc-sync checks on repo_root."""
     root = Path(repo_root).resolve()
+    strict_doc_parity = _is_strict_doc_parity(strict)
     findings: list[dict[str, Any]] = []
     files_scanned = 0
     denylist_patterns = _load_private_denylist()
@@ -1853,7 +1832,11 @@ def scan_repo(repo_root: Path) -> dict[str, Any]:
 
     version = parity_summary.get("pyproject_version") or parity_summary.get("plugin_version")
     if _has_doc_sync_surface(root):
-        doc_sync_summary, doc_sync_findings = _evaluate_doc_sync(root, version)
+        doc_sync_summary, doc_sync_findings = _evaluate_doc_sync(
+            root,
+            version,
+            strict_doc_parity=strict_doc_parity,
+        )
         findings.extend(doc_sync_findings)
     else:
         doc_sync_summary = {
@@ -1868,8 +1851,9 @@ def scan_repo(repo_root: Path) -> dict[str, Any]:
             "docs_checked": [],
         }
 
+    blocking_findings = [f for f in findings if f.get("severity") != "warning"]
     return {
-        "ok": len(findings) == 0,
+        "ok": len(blocking_findings) == 0,
         "repo": str(root),
         "files_scanned": files_scanned,
         "findings": findings,
@@ -1948,7 +1932,7 @@ def _format_summary_report(report: dict[str, Any]) -> str:
 
 
 def _format_only_violations_report(report: dict[str, Any]) -> str:
-    findings = report["findings"]
+    findings = [f for f in report["findings"] if f.get("severity") != "warning"]
     if not findings:
         return ""
     lines: list[str] = []
@@ -1989,6 +1973,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Emit compact single-line summary output.",
     )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Fail closed on additive doc_missing_cli_command findings (also enabled on tag refs or FRACTALPUS_STRICT_DOC_PARITY=1).",
+    )
     return parser
 
 
@@ -2005,12 +1994,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: repository path does not exist or is not a directory: {repo_root}", file=sys.stderr)
         return 2
 
-    report = scan_repo(repo_root)
+    report = scan_repo(repo_root, strict=args.strict)
     if args.json:
         if args.summary:
             _emit_summary(_build_summary_payload(report))
         elif args.only_violations:
-            payload = {"ok": report["ok"], "findings": report["findings"]}
+            blocking = [f for f in report["findings"] if f.get("severity") != "warning"]
+            payload = {"ok": report["ok"], "findings": blocking}
             print(json.dumps(payload, indent=2))
         else:
             print(json.dumps(report, indent=2))

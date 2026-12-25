@@ -319,6 +319,15 @@ def _extract_command_cell_subcommands_ast(commands_dir: Path) -> list[str]:
     return sorted(commands)
 
 
+def discover_top_level_cli_commands(repo_root: Path) -> list[str]:
+    """Discover sorted unique non-alias top-level CLI commands via stdlib AST."""
+    root = Path(repo_root).resolve()
+    return sorted(
+        set(_extract_cli_subcommands_ast(root / "scripts" / "fractalpus_cli.py"))
+        | set(_extract_command_cell_subcommands_ast(root / "fractalpus" / "commands"))
+    )
+
+
 def _detect_cli_count_from_docs(repo_root: Path) -> int | None:
     for rel in ("docs/AGENT-SETUP.md", "llms.txt"):
         doc_path = repo_root / rel
@@ -409,11 +418,27 @@ def _collect_script_count(repo_root: Path) -> int:
     return count if count > 0 else DEFAULT_SCRIPT_COUNT
 
 
+def _collect_fractalpus_py_modules_count(repo_root: Path) -> int:
+    pkg_dir = repo_root / "fractalpus"
+    if not pkg_dir.is_dir():
+        return 0
+    return sum(
+        1
+        for path in pkg_dir.rglob("*.py")
+        if path.is_file() and "__pycache__" not in path.parts
+    )
+
+
 def _read_config_defaults(repo_root: Path) -> dict[str, Any]:
     """Read live config defaults from fractalpus.config.json (offline, stdlib-only)."""
     defaults: dict[str, Any] = {
         "gear_default": "cruise",
+        "gear_auto_transmission": True,
         "pcp_rotation_compactions": 1,
+        "shift_l0_yellow_turns": 50,
+        "shift_l0_red_turns": 60,
+        "shift_sub_l0_yellow_turns": 15,
+        "shift_sub_l0_red_turns": 20,
     }
     cfg_path = repo_root / "fractalpus.config.json"
     if not cfg_path.is_file():
@@ -429,11 +454,40 @@ def _read_config_defaults(repo_root: Path) -> dict[str, Any]:
         raw_gear = gear_state.get("default")
         if isinstance(raw_gear, str) and raw_gear.strip():
             defaults["gear_default"] = raw_gear.strip()
+        raw_auto = gear_state.get("auto_transmission")
+        if isinstance(raw_auto, bool):
+            defaults["gear_auto_transmission"] = raw_auto
     shift_budgets = data.get("shift_budgets")
     if isinstance(shift_budgets, dict):
         raw_comp = shift_budgets.get("pcp_rotation_compactions")
-        if isinstance(raw_comp, int) and raw_comp >= 0:
+        if isinstance(raw_comp, int) and not isinstance(raw_comp, bool) and raw_comp >= 0:
             defaults["pcp_rotation_compactions"] = raw_comp
+        base_yellow = shift_budgets.get("yellow_turns")
+        base_red = shift_budgets.get("red_turns")
+        if isinstance(base_yellow, int) and not isinstance(base_yellow, bool) and base_yellow > 0:
+            defaults["shift_sub_l0_yellow_turns"] = base_yellow
+        if isinstance(base_red, int) and not isinstance(base_red, bool) and base_red > 0:
+            defaults["shift_sub_l0_red_turns"] = base_red
+        by_level = shift_budgets.get("by_level")
+        if isinstance(by_level, dict):
+            l0_cfg = by_level.get("L0")
+            if isinstance(l0_cfg, dict):
+                ly = l0_cfg.get("yellow_turns")
+                lr = l0_cfg.get("red_turns")
+                if isinstance(ly, int) and not isinstance(ly, bool) and ly > 0:
+                    defaults["shift_l0_yellow_turns"] = ly
+                if isinstance(lr, int) and not isinstance(lr, bool) and lr > 0:
+                    defaults["shift_l0_red_turns"] = lr
+            for sub_key in ("L1", "L2", "L3"):
+                sub_cfg = by_level.get(sub_key)
+                if isinstance(sub_cfg, dict):
+                    sy = sub_cfg.get("yellow_turns")
+                    sr = sub_cfg.get("red_turns")
+                    if isinstance(sy, int) and not isinstance(sy, bool) and sy > 0:
+                        defaults["shift_sub_l0_yellow_turns"] = sy
+                    if isinstance(sr, int) and not isinstance(sr, bool) and sr > 0:
+                        defaults["shift_sub_l0_red_turns"] = sr
+                    break
     return defaults
 
 
@@ -606,73 +660,54 @@ def _collect_capability_index(repo_root: Path) -> dict[str, int]:
 
 
 def _fallback_roadmap_block(version: str, repo: str, facts: dict[str, Any]) -> str:
-    """Deterministic zero-network fallback roadmap block for minimal temp fixtures."""
+    """Authoritative deterministic zero-network roadmap block."""
     ver = _normalize_version(version)
     ver_tuple = _parse_version_tuple(ver)
     cli_count = int(facts.get("cli_count", DEFAULT_CLI_COUNT))
     role_count = int(facts.get("role_count", DEFAULT_ROLE_COUNT))
     skill_count = int(facts.get("skill_count", DEFAULT_SKILL_COUNT))
 
-    def _state_for(target: tuple[int, int, int]) -> str:
+    def _state_for(target: tuple[int, int, int], *, in_progress_when_future: bool = False) -> str:
         if target == ver_tuple:
             return "**Shipped (Current)**"
         if target < ver_tuple:
             return "Shipped"
-        return "Planned"
+        return "In Progress" if in_progress_when_future else "Planned"
 
-    current_label = (
-        f"Sleep Consolidation & Living Brain Engine, RepoGraph Co-Change Disjoint Wave Planner, "
-        f"Box-A/Box-Z Speculative Patch Tournament, Auto-CUL Visual PR Gate, "
-        f"`{cli_count}` CLI commands, `{role_count}` PCP roles, `{skill_count}` skills."
-    )
     rows = [
-        (
-            f"**`v{ver}`**" if ver_tuple >= (3, 3, 0) and ver != "3.3.0" else "**`v3.3.0`**",
-            "Living Organism & MAX CUL v3",
-            _state_for((3, 3, 0)) if ver == "3.3.0" else ("Shipped" if ver_tuple > (3, 3, 0) else _state_for((3, 3, 0))),
-            current_label,
-        ),
         (
             "**`v3.4.0`**",
             "Project Ghost Hands (MAX CUL v4)",
             _state_for((3, 4, 0)),
-            "3-tier Windows HDESK + Watchable Virtual Desktops + Dual-Mode Real Chrome/Edge Swarm Bridge + Hard Privacy Rail.",
+            "3-tier Windows HDESK + Watchable Virtual Desktops + Dual-Mode Real Chrome/Edge Swarm Bridge + Hard Privacy Rail, Hosted `jev-1.16.0` Auto-Transmission Default-ON, Runtime Organ-Activation Audit, `/exorcise`, Anti-TDD-Slop 1-Shard CI.",
         ),
         (
             "**`v3.5.0`**",
-            "Procedural Cerebellum",
+            "2027 Swarm-Native Cellular Architecture",
             _state_for((3, 5, 0)),
-            "Trajectory compilation to `<50ms` `$0` local SmartScripts paired with a hosted-Jev Vision (`https://api.typesafe.ai`, `jev-1.16.0`) drift self-healer.",
+            "`fractalpus architect`, Rev 37/38 Autonomic Anti-Fossilization & Layer-4 Sleep Autophagy, SmartScripts v2 Hybrid DAG, Multi-App Ghost Hands Choreographer + 3-Axis Frontier Eval Arena.",
         ),
         (
             "**`v3.6.0`**",
-            "Multi-App Swarm Choreography",
+            "Self-Dogfooded Cellular Monolith Surgery",
             _state_for((3, 6, 0)),
-            "Coordinated multi-application workflows and Cross-Desktop Stigmergic State Bus across isolated virtual desktops.",
+            "Cellular Monolith Surgery (`-12,089+` LOC across `specialization_selector.py`, `fractalpus_cli.py`, `org_bus.py`), Procedural Cerebellum Auto-Compiler, Live Emergent Cracked Squads + Hosted Jev Scorer, `fractalpus architect` CLI + `init` Amdahl Scan, `v3.5.0` Crucible/Arena/Public-Audit Cures.",
         ),
         (
-            "**`v3.7.0+`**",
-            "Multi-Domain Holdout Arena Self-Evolution",
-            "Planned" if ver_tuple < (3, 7, 0) else "**Shipped (Current)**",
-            "Continuous multi-domain holdout benchmarking (`SingularityArena`) and hash-sealed autonomous policy evolution.",
+            "**`v3.7.0`**",
+            "Box A+Z Frontier Singularity",
+            _state_for((3, 7, 0), in_progress_when_future=True),
+            "`research_swarm` Main-Content Extractor & Bi-Temporal Prior-Art Pyramid, Non-Ceiling Self-Evolving Pareto Archive Loop (GEPA + Darwin Gödel Machine + AlphaEvolve), Ghost Hands 3-Tier Visual Grounding Cascade + Live E2E Cerebellum, Wave 11 Monolith Surgery (`org_bus_supervisor.py` & `org_vitals.py`, `-12,197` LOC).",
         ),
     ]
-    if ver_tuple > (3, 3, 0) and ver_tuple not in {(3, 4, 0), (3, 5, 0), (3, 6, 0), (3, 7, 0)}:
-        rows.insert(
-            0,
+    if ver_tuple not in {(3, 4, 0), (3, 5, 0), (3, 6, 0), (3, 7, 0)} and ver_tuple > (3, 4, 0):
+        rows.append(
             (
                 f"**`v{ver}`**",
                 "Current Release Baseline",
                 "**Shipped (Current)**",
                 f"Active `v{ver}` baseline (`{cli_count}` CLI commands, `{role_count}` PCP roles, `{skill_count}` skills).",
-            ),
-        )
-    elif ver_tuple > (3, 3, 0) and ver != "3.3.0":
-        rows[0] = (
-            "**`v3.3.0`**",
-            "Living Organism & MAX CUL v3",
-            "Shipped",
-            current_label,
+            )
         )
 
     lines = [
@@ -690,13 +725,11 @@ def _fallback_roadmap_block(version: str, repo: str, facts: dict[str, Any]) -> s
         "",
         "```mermaid",
         "flowchart LR",
-        f'    CUR["v{ver}: Current Baseline ({repo})"]',
-        '    V340["v3.4.0: Project Ghost Hands (MAX CUL v4 and Hard Privacy Rail)"]',
-        '    V350["v3.5.0: Procedural Cerebellum (SmartScripts and Hosted-Jev Drift Healer)"]',
-        '    V360["v3.6.0: Multi-App Swarm Choreography and Stigmergic State Bus"]',
-        '    V370["v3.7.0+: Multi-Domain Holdout Arena Self-Evolution"]',
+        f'    V340["v3.4.0: Project Ghost Hands (MAX CUL v4 and Auto-Transmission) - {repo}"]',
+        '    V350["v3.5.0: Swarm-Native Cellular Architecture and SmartScripts v2"]',
+        '    V360["v3.6.0: Cellular Monolith Surgery and Procedural Cerebellum"]',
+        '    V370["v3.7.0: Box A+Z Frontier Singularity and Wave 11 Surgery"]',
         "",
-        "    CUR --> V340",
         "    V340 --> V350",
         "    V350 --> V360",
         "    V360 --> V370",
@@ -705,7 +738,7 @@ def _fallback_roadmap_block(version: str, repo: str, facts: dict[str, Any]) -> s
         "## Active Strategic Epics & Offline Provenance",
         "",
         "- **Unlimited Parallelism (`#unlimited` / `null` default):** Zero arbitrary slot caps across all orchestration tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`); bounded only by disjoint ownership and host resources, plus `adaptive_topology.sniper_max_files: 10`.",
-        "- **Hosted `jev-1.16.0` API vs `$0` Local Deterministic Tiers:** `jev-1.16.0` runs via the hosted HTTPS API (`https://api.typesafe.ai`, strictly optional with deterministic offline parity). Only local deterministic tiers (UIA, DXGI, DOM, SmartScripts) execute at `$0` local.",
+        "- **Hosted `jev-1.16.0` API vs `$0` Local Deterministic Tiers:** `jev-1.16.0` runs via the hosted HTTPS API (`https://api.typesafe.ai`, auto-transmission default-ON with deterministic offline parity). Only local deterministic tiers (UIA, DXGI, DOM, SmartScripts) execute at `$0` local.",
         "- **Hard Privacy Rail (Project Ghost Hands / `v3.4.0+`):** Real desktop and browser captures stay strictly local and private; the public repository contains approved synthetic artwork and sanitized SVGs only.",
         f"- **Offline Deterministic CI Parity (`{repo}`):** Synced offline with zero network calls via `{REMEDIATION_COMMAND}`.",
     ])
@@ -741,10 +774,7 @@ def collect_canonical_facts(
     if not _SEMVER_RE.match(version):
         raise ValueError(f"Invalid SemVer version: {version!r}")
 
-    cli_commands = sorted(
-        set(_extract_cli_subcommands_ast(root / "scripts" / "fractalpus_cli.py"))
-        | set(_extract_command_cell_subcommands_ast(root / "fractalpus" / "commands"))
-    )
+    cli_commands = discover_top_level_cli_commands(root)
     if cli_commands:
         cli_count = len(cli_commands)
     else:
@@ -755,6 +785,7 @@ def collect_canonical_facts(
     levels, level_count = _collect_levels(root)
     skills, skill_count = _collect_skills(root)
     script_count = _collect_script_count(root)
+    fractalpus_py_modules_count = _collect_fractalpus_py_modules_count(root)
     changelog_version, changelog_highlights = _parse_changelog_highlights(root, version)
     capability_index = _collect_capability_index(root)
     repo = _read_repo_slug(root)
@@ -771,30 +802,21 @@ def collect_canonical_facts(
         "skills": skills,
         "skill_count": skill_count,
         "script_count": script_count,
+        "fractalpus_py_modules_count": fractalpus_py_modules_count,
         "changelog_version": changelog_version,
         "changelog_highlights": changelog_highlights,
         "capability_index": capability_index,
         "repo": repo,
         "gear_default": config_defaults["gear_default"],
+        "gear_auto_transmission": config_defaults["gear_auto_transmission"],
         "pcp_rotation_compactions": config_defaults["pcp_rotation_compactions"],
+        "shift_l0_yellow_turns": config_defaults["shift_l0_yellow_turns"],
+        "shift_l0_red_turns": config_defaults["shift_l0_red_turns"],
+        "shift_sub_l0_yellow_turns": config_defaults["shift_sub_l0_yellow_turns"],
+        "shift_sub_l0_red_turns": config_defaults["shift_sub_l0_red_turns"],
     }
 
-    roadmap_block: str | None = None
-    roadmap_mod = _load_fractalpus_submodule(root, "roadmap_sync")
-    if roadmap_mod is not None:
-        renderer = getattr(roadmap_mod, "render_living_roadmap_block", None)
-        if callable(renderer):
-            try:
-                rendered = renderer(version=version, repo=repo, repo_root=root)
-                if isinstance(rendered, str) and rendered.strip():
-                    roadmap_block = _normalize_newlines(rendered)
-                    if not roadmap_block.endswith("\n"):
-                        roadmap_block += "\n"
-            except Exception:
-                roadmap_block = None
-    if roadmap_block is None:
-        roadmap_block = _fallback_roadmap_block(version, repo, facts)
-    facts["roadmap_block"] = roadmap_block
+    facts["roadmap_block"] = _fallback_roadmap_block(version, repo, facts)
     return facts
 
 
@@ -806,28 +828,37 @@ def _render_capabilities_and_roadmap(facts: dict[str, Any]) -> str:
     level_count = facts["level_count"]
     skill_count = facts["skill_count"]
     script_count = facts["script_count"]
+    l0_y = facts.get("shift_l0_yellow_turns", 50)
+    l0_r = facts.get("shift_l0_red_turns", 60)
+    sub_y = facts.get("shift_sub_l0_yellow_turns", 15)
+    sub_r = facts.get("shift_sub_l0_red_turns", 20)
+    auto_tx = "default-ON" if facts.get("gear_auto_transmission", True) else "default-OFF"
     lines = [
         f"## Live Today (v{ver})",
         "",
         "| Capability | What It Does & Why It's Powerful | Just Tell Your Agent... | Exact Command |",
         "| :--- | :--- | :--- | :--- |",
     ]
+    if ver_tuple >= (3, 6, 0):
+        lines.append(
+            "| **Cellular Monolith Surgery, Procedural Cerebellum Auto-Compiler & Live Emergent Cracked Squads (`v3.6.0+`)** | Self-dogfooded Cellular Monolith Surgery (`-12,089+` LOC across `specialization_selector.py`, `fractalpus_cli.py`, `org_bus.py`), Procedural Cerebellum Auto-Compiler, Live Emergent Cracked Squads + Hosted Jev Scorer, `fractalpus architect` CLI + `init` Amdahl Scan, `fractalpus exorcise`, and `v3.5.0` Crucible/Arena/Public-Audit Cures. | *\"Run the cellular Amdahl scan or exorcise stale workspace drift.\"* | `fractalpus architect` / `fractalpus exorcise` |"
+        )
     if ver_tuple >= (3, 5, 0):
         lines.append(
-            "| **Cellular Kernel, Anti-Fossilization, SmartScripts v2 & Layer-4 Sleep Autophagy (`v3.5.0+`)** | Self-registering cellular CLI/bus/organ-probe kernel, Polyglot `fractalpus architect` Amdahl Contention Radar, SmartScript v2 Hybrid DAG Executor, Layer-4 Sleep Autophagy & Entropy Reaper, and 3-Axis Non-Ceiling Frontier Eval Arena. | *\"Run the cellular architecture audit or SmartScripts v2 DAG pipeline.\"* | `fractalpus architect` / `fractalpus script list` |"
+            "| **Cellular Kernel, Anti-Fossilization, SmartScripts v2 & 3-Axis Frontier Eval Arena (`v3.5.0+`)** | Self-registering cellular CLI/bus/organ-probe kernel, Polyglot `fractalpus architect` Amdahl Contention Radar, SmartScript v2 Hybrid DAG Executor, Layer-4 Sleep Autophagy & Entropy Reaper, and 3-Axis Non-Ceiling Frontier Eval Arena. | *\"Run the cellular architecture audit or SmartScripts v2 DAG pipeline.\"* | `fractalpus architect` / `fractalpus script list` |"
         )
     if ver_tuple >= (3, 4, 0):
         lines.append(
-            "| **Project Ghost Hands (MAX CUL v4, `v3.4.0+`)** | 3-tier Windows HDESK + Watchable Virtual Desktops + Dual-Mode Real Chrome/Edge Swarm Bridge + Autonomic Tier A/B policy + **Hard Privacy Rail** (private local captures only; public repo contains approved synthetic artwork/SVGs only). | *\"Drive desktop apps or parallel browsers with Ghost Hands under Tier A/B safety rails.\"* | `fractalpus hands status` / `fractalpus cul status` |"
+            "| **Project Ghost Hands (MAX CUL v4, `v3.4.0+`)** | 3-tier Windows HDESK + Watchable Virtual Desktops + Dual-Mode Real Chrome/Edge Swarm Bridge + zero-Rust Windows binaries + Autonomic Tier A/B policy + **Hard Privacy Rail** (private local captures only; public repo contains approved synthetic artwork/SVGs only). | *\"Drive desktop apps or parallel browsers with Ghost Hands under Tier A/B safety rails.\"* | `fractalpus hands status` / `fractalpus cul status` |"
         )
     lines.extend([
         "| **Sleep Consolidation & Living Brain Engine (`v3.0–v3.3`)** | Auto-graveyard antibody injection, cognitive-trace to `$0` local SmartScript mining, GEPA evolving specialization overlays, watch/shift compaction, and post-release sleep consolidation. | *\"Run sleep consolidation and inspect recent graveyard antibodies.\"* | `fractalpus rsi cycle` / `fractalpus script list` |",
         "| **RepoGraph Co-Change Disjoint Wave Planner & Box-A/Box-Z Tournament** | Incremental AST + co-change wave planner (`464ms`, `0` file overlaps) paired with Box-A/Box-Z speculative patch tournaments (`6.43x` speedup) for safe parallel execution. | *\"Plan disjoint parallel waves from the RepoGraph co-change index.\"* | `fractalpus status` / `fractalpus capabilities --json` |",
-        "| **Auto-CUL Visual PR Gate & MAX CUL v3 Offline Replay Lab** | Deterministic-first UI automation (`fractalpus/cul/`: `jev_vision_pyramid.py`, `visual_pr_gate.py`, `ab_diff_runner.py`, `counterfactual_harness.py`, `cdp_channel.py`), Windows Rust DXGI `cul_cli.exe`, Playwright visual QA, and offline static `docs/cul/Fractalpus-CUL-Lab.html`. | *\"Run the CUL visual QA gate or offline replay validator.\"* | `fractalpus cul visual-qa` / `node docs/cul/check.mjs --self-test` |",
-        "| **Hosted `jev-1.16.0` API Triage + `$0` Local Deterministic Tiers** | Hosted HTTPS API (`https://api.typesafe.ai`, model `jev-1.16.0`, strictly optional via `JEV_API_KEY` with deterministic offline parity) for sub-200ms triage and vision; only local deterministic tiers (UIA/DXGI/DOM/SmartScripts) run at `$0` local. See [JEV-SETUP.md](./JEV-SETUP.md). | *\"Check hosted Jev API configuration or run deterministic offline parity.\"* | `fractalpus jev calibrate` / `fractalpus doctor --json` |",
+        "| **Auto-CUL Visual PR Gate & MAX CUL v4 Offline Replay Lab** | Deterministic-first UI automation (`fractalpus/cul/`: `jev_vision_pyramid.py`, `visual_pr_gate.py`, `ab_diff_runner.py`, `counterfactual_harness.py`, `cdp_channel.py`), zero-Rust Windows binaries, Playwright visual QA, and offline static `docs/cul/Fractalpus-CUL-Lab.html`. | *\"Run the CUL visual QA gate or offline replay validator.\"* | `fractalpus cul visual-qa` / `node docs/cul/check.mjs --self-test` |",
+        f"| **Hosted `jev-1.16.0` Auto-Transmission ({auto_tx}) + `$0` Local Deterministic Tiers** | Hosted HTTPS API (`https://api.typesafe.ai`, model `jev-1.16.0`, `gear_state.auto_transmission` {auto_tx}, with deterministic offline parity) for sub-200ms triage and vision; only local deterministic tiers (UIA/DXGI/DOM/SmartScripts) run at `$0` local. See [JEV-SETUP.md](./JEV-SETUP.md). | *\"Check hosted Jev API configuration or run deterministic offline parity.\"* | `fractalpus jev calibrate` / `fractalpus doctor --json` |",
         "| **Unlimited Parallelism (`#unlimited` / `null` Default)** | Zero arbitrary slot caps across all orchestration tiers (`max_parallel_l1: null`, `max_parallel_l2_per_l1: null`, `max_workers_per_l2: null`, `max_parallel_l3_per_l2: null`, `max_subagents_per_l3: null`). Bounded only by disjoint file ownership and host resources. | *\"Fan out all disjoint specialist slices without artificial slot caps.\"* | `fractalpus capabilities --json` |",
         "| **Strict 4-Tier Parallel Specialists & `<=10`-File Sniper Fast Path** | Hierarchical **L0 -> L1 -> L2 -> Mode A L3 -> Native `/swarm`** orchestration with strictly disjoint file ownership and isolated git worktrees, plus a 1-hop sniper fast path for focused fixes (`adaptive_topology.sniper_max_files: 10`). | *\"Spin up specialist workers on disjoint files, or use a 1-hop sniper for `<=10` files.\"* | `fractalpus dispatch --help` / `fractalpus bus launch-sniper` |",
-        f"| **Automatic Context & Shift Rotation (`{level_count}x{role_count}` DRY PCP)** | Tracks token/turn budgets (`shift_budgets`), rotates stale shifts losslessly via `SHIFT_HANDOFF.md`/`.json`, and renders canonical Post-Compaction Prompts (**PCP `{level_count}x{role_count}`** matrix: {level_count} levels x {role_count} roles). | *\"Check shift budgets and rotate to a fresh shift with a lossless handoff.\"* | `fractalpus pcp render` |",
+        f"| **Automatic Context & Rev-32 Shift Rotation (`{level_count}x{role_count}` DRY PCP)** | Tracks token/turn budgets (`{sub_y}/{sub_r}` turns sub-L0, `{l0_y}/{l0_r}` turns L0), rotates stale shifts losslessly via `SHIFT_HANDOFF.md`/`.json`, and renders canonical Post-Compaction Prompts (**PCP `{level_count}x{role_count}`** matrix: {level_count} levels x {role_count} roles). | *\"Check shift budgets and rotate to a fresh shift with a lossless handoff.\"* | `fractalpus pcp render` |",
         "| **Living RSI & Hash-Sealed Receipts** | Closed-loop self-improvement (`fractalpus/rsi/`: `daemon.py`, `loop.py`, `autopr.py`, `immutable_rails.py`, `anomaly_and_synthesis.py`) with SHA-256 / HMAC-sealed holdout receipts (`fractalpus/holdout_gate.py`) and `SingularityArena` regression gating. | *\"Check RSI status and verify hash-sealed holdout receipts.\"* | `fractalpus rsi status` / `fractalpus doctor --json` |",
         "| **GitHub Issues & Project v2 Coordination** | Syncs Epics, native Sub-Issues, `level:L0..L3` labels, PR-closing links, and GitHub Project v2 status columns directly from the CLI. | *\"Sync this epic and its sub-issues with the GitHub Project board.\"* | `fractalpus board sync` / `fractalpus project-sync` |",
         "| **Cross-Family Peer Review (Strictly Opt-In)** | External `peer_sniper`, **Codex**, and **Claude Code** reviewers are disabled by default (`models.peer_sniper_enabled: false`, `peer_reviewers.codex.enabled: false`, `peer_reviewers.claude_code.enabled: false`) — zero silent external API calls. See [PEER-REVIEWERS.md](./PEER-REVIEWERS.md). | *\"Only if explicitly opted in, run a cross-family peer review on this PR diff.\"* | `fractalpus review --cross-family` |",
@@ -843,19 +874,19 @@ def _render_capabilities_and_roadmap(facts: dict[str, Any]) -> str:
     planned_milestones: list[tuple[tuple[int, int, int], str]] = [
         (
             (3, 4, 0),
-            "- **`v3.4.0` — Project Ghost Hands (MAX CUL v4)**: 3-tier Windows HDESK + Watchable Virtual Desktops + Dual-Mode Real Chrome/Edge Swarm Bridge + **Hard Privacy Rail** (private local captures only; public repo contains approved synthetic artwork/SVGs only).",
+            "- **`v3.4.0` — Project Ghost Hands (MAX CUL v4)**: 3-tier Windows HDESK + Watchable Virtual Desktops + Dual-Mode Real Chrome/Edge Swarm Bridge + Hard Privacy Rail, Hosted `jev-1.16.0` Auto-Transmission Default-ON, Runtime Organ-Activation Audit, `/exorcise`, Anti-TDD-Slop 1-Shard CI.",
         ),
         (
             (3, 5, 0),
-            "- **`v3.5.0` — Procedural Cerebellum**: Trajectory compilation to `<50ms` `$0` local SmartScripts paired with a hosted-Jev Vision (`https://api.typesafe.ai`, `jev-1.16.0`) drift self-healer.",
+            "- **`v3.5.0` — 2027 Swarm-Native Cellular Architecture**: `fractalpus architect`, Rev 37/38 Autonomic Anti-Fossilization & Layer-4 Sleep Autophagy, SmartScripts v2 Hybrid DAG, Multi-App Ghost Hands Choreographer + 3-Axis Frontier Eval Arena.",
         ),
         (
             (3, 6, 0),
-            "- **`v3.6.0` — Multi-App Swarm Choreography**: Coordinated multi-application workflows and a Cross-Desktop Stigmergic State Bus.",
+            "- **`v3.6.0` — Self-Dogfooded Cellular Monolith Surgery**: `-12,089+` LOC across `specialization_selector.py`, `fractalpus_cli.py`, `org_bus.py`, Procedural Cerebellum Auto-Compiler, Live Emergent Cracked Squads + Hosted Jev Scorer, `fractalpus architect` CLI + `init` Amdahl Scan, `v3.5.0` Crucible/Arena/Public-Audit Cures.",
         ),
         (
             (3, 7, 0),
-            "- **`v3.7.0+` — Multi-Domain Holdout Arena Self-Evolution**: Continuous cross-domain holdout benchmarking and hash-sealed autonomous policy evolution.",
+            "- **`v3.7.0` — Box A+Z Frontier Singularity**: `research_swarm` Main-Content Extractor & Bi-Temporal Prior-Art Pyramid, Non-Ceiling Self-Evolving Pareto Archive Loop (GEPA + Darwin Gödel Machine + AlphaEvolve), Ghost Hands 3-Tier Visual Grounding Cascade + Live E2E Cerebellum, Wave 11 Monolith Surgery (`org_bus_supervisor.py` & `org_vitals.py`, `-12,197` LOC).",
         ),
     ]
     emitted_planned = [bullet for target_ver, bullet in planned_milestones if target_ver > ver_tuple]
@@ -876,15 +907,52 @@ def _render_architecture_runtime_snapshot(facts: dict[str, Any]) -> str:
     role_count = facts["role_count"]
     skill_count = facts["skill_count"]
     script_count = facts["script_count"]
+    py_mods = facts.get("fractalpus_py_modules_count", 0)
+    l0_y = facts.get("shift_l0_yellow_turns", 50)
+    l0_r = facts.get("shift_l0_red_turns", 60)
+    sub_y = facts.get("shift_sub_l0_yellow_turns", 15)
+    sub_r = facts.get("shift_sub_l0_red_turns", 20)
+    auto_tx = "default-ON" if facts.get("gear_auto_transmission", True) else "default-OFF"
     return (
-        f"> **Synced Snapshot (`v{ver}`):** Living Organism (`v3.0–v3.3` Sleep Consolidation, RepoGraph Co-Change Disjoint Wave Planner, "
-        f"Box-A/Box-Z Speculative Patch Tournament, Living RSI & hash-sealed holdout receipts) + **MAX CUL v3** (Auto-CUL Visual PR Gate, "
-        f"Windows Rust DXGI `cul_cli.exe`, Playwright Visual QA, offline replay lab) + **Hosted `jev-1.16.0` API** "
-        f"(`https://api.typesafe.ai`, strictly optional with deterministic offline parity) vs **`$0` local deterministic tiers** "
-        f"(UIA/DXGI/DOM/SmartScripts) + **Unlimited Fractal Topology** (`#unlimited` / `null` default caps across all tiers, "
+        f"> **Synced Snapshot (`v{ver}`):** Self-Dogfooded Cellular Monolith Surgery (`-12,089+` LOC), Procedural Cerebellum Auto-Compiler, "
+        f"Live Emergent Cracked Squads + Hosted Jev Scorer, `fractalpus architect` + `init` Amdahl Scan, `fractalpus exorcise`, and "
+        f"3-Axis Non-Ceiling Frontier Eval Arena + **Project Ghost Hands (`MAX CUL v4`)** (zero-Rust Windows binaries, Auto-CUL Visual PR Gate, "
+        f"Playwright Visual QA, offline replay lab) + **Hosted `jev-1.16.0` Auto-Transmission** (`https://api.typesafe.ai`, {auto_tx}, "
+        f"deterministic offline parity) vs **`$0` local deterministic tiers** (UIA/DXGI/DOM/SmartScripts) + **Rev-32 Shift Budgets** "
+        f"(`{sub_y}/{sub_r}` turns sub-L0, `{l0_y}/{l0_r}` turns L0) + **Unlimited Fractal Topology** (`#unlimited` / `null` default caps across all tiers, "
         f"`sniper_max_files: 10`, `{cli_count}` top-level CLI commands, `{role_count}` core PCP roles, `{skill_count}` bundled skills, "
-        f"`{script_count}` scripts). Deterministically synced via `{REMEDIATION_COMMAND}`."
+        f"`{script_count}` scripts, `{py_mods}` `fractalpus/` Python modules). Deterministically synced via `{REMEDIATION_COMMAND}`."
     )
+
+
+def _render_readme_live_metrics(facts: dict[str, Any]) -> str:
+    ver = facts["version"]
+    cli_count = facts["cli_count"]
+    skill_count = facts["skill_count"]
+    level_count = facts["level_count"]
+    role_count = facts["role_count"]
+    script_count = facts["script_count"]
+    py_mods = facts.get("fractalpus_py_modules_count", 0)
+    l0_y = facts.get("shift_l0_yellow_turns", 50)
+    l0_r = facts.get("shift_l0_red_turns", 60)
+    sub_y = facts.get("shift_sub_l0_yellow_turns", 15)
+    sub_r = facts.get("shift_sub_l0_red_turns", 20)
+    gear_default = facts.get("gear_default", "cruise")
+    auto_tx = "true" if facts.get("gear_auto_transmission", True) else "false"
+    lines = [
+        "| Metric | Live Value | Source |",
+        "| :--- | :--- | :--- |",
+        f"| **Version** | `v{ver}` | `pyproject.toml` |",
+        f"| **Top-Level CLI Commands** | `{cli_count}` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |",
+        f"| **Bundled Skills** | `{skill_count}` | `skills/*/SKILL.md` |",
+        f"| **PCP Matrix** | `{level_count} × {role_count}` (`{level_count}` levels × `{role_count}` core roles) | `pcp/levels/` × `pcp/roles/` |",
+        f"| **Live Scripts** | `{script_count}` | `scripts/*.py` |",
+        f"| **Core Python Modules** | `{py_mods}` | `fractalpus/**/*.py` |",
+        f"| **Shift Budgets (Turns)** | L0 `{l0_y}/{l0_r}` · L1–L3 `{sub_y}/{sub_r}` | `fractalpus.config.json` (`shift_budgets`) |",
+        f"| **Gear & Auto-Transmission** | `{gear_default}` (`auto_transmission: {auto_tx}`) | `fractalpus.config.json` (`gear_state`) |",
+        "| **Parallelism Default** | `#unlimited` (`null` caps across all tiers) | `fractalpus.config.json` (`topology`) |",
+    ]
+    return "\n".join(lines)
 
 
 def _render_roadmap_milestones(facts: dict[str, Any]) -> str:
@@ -951,6 +1019,7 @@ _GENERATORS = {
     "roadmap_milestones": _render_roadmap_milestones,
     "agent_setup_live_summary": _render_agent_setup_live_summary,
     "llms_live_snapshot": _render_llms_live_snapshot,
+    "readme_live_metrics": _render_readme_live_metrics,
 }
 
 
@@ -1014,7 +1083,24 @@ def _load_truth_patterns(manifest: dict[str, Any]) -> list[tuple[str, re.Pattern
     return specs
 
 
+def load_truth_invariant_patterns(
+    repo_root: Path | None = None,
+) -> list[tuple[str, re.Pattern[str], str]]:
+    """Load compiled truth-invariant forbidden-phrase patterns from the manifest SSOT."""
+    root = Path(repo_root).resolve() if repo_root is not None else _default_repo_root()
+    try:
+        manifest = load_manifest(root)
+    except Exception:
+        manifest = {}
+    return _load_truth_patterns(manifest)
+
+
 _LLMS_DYNAMIC_SYNC_SPECS: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    (
+        "llms.top_level_cli_heading",
+        re.compile(r"(?m)^## \d+ Top-Level CLI Commands \(scripts/fractalpus_cli\.py\)$"),
+        "## {cli_count} Top-Level CLI Commands (scripts/fractalpus_cli.py)",
+    ),
     (
         "llms.bundled_skills_heading",
         re.compile(r"(?m)^## \d+ Bundled Skills \(`skills/\*/SKILL\.md`\)$"),
@@ -1052,6 +1138,7 @@ def _apply_doc_rewrites(
         "role_count": facts["role_count"],
         "skill_count": facts["skill_count"],
         "script_count": facts["script_count"],
+        "fractalpus_py_modules_count": facts.get("fractalpus_py_modules_count", 0),
         "level_count": facts["level_count"],
         "gear_default": facts.get("gear_default", "cruise"),
         "pcp_rotation_compactions": facts.get("pcp_rotation_compactions", 1),
@@ -1141,6 +1228,7 @@ def _check_doc_content(
         "role_count": facts["role_count"],
         "skill_count": facts["skill_count"],
         "script_count": facts["script_count"],
+        "fractalpus_py_modules_count": facts.get("fractalpus_py_modules_count", 0),
         "level_count": facts["level_count"],
         "gear_default": facts.get("gear_default", "cruise"),
         "pcp_rotation_compactions": facts.get("pcp_rotation_compactions", 1),

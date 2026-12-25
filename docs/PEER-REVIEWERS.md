@@ -1,6 +1,12 @@
-# Cross-Family Peer Reviewers
+# Cross-Family Peer Reviewers (`v3.6.0`)
 
-**Run fast, inexpensive subscription models for high-throughput Fractalpus orchestration — and programmatically consult external expert models (e.g., Claude Opus / Astra via Claude Code or ChatGPT Codex CLI) at key architectural, PR review, security/concurrency, and root-cause forensics boundaries.**
+**Run fast Helium/Neon models for high-throughput Fractalpus orchestration — and optionally consult external expert models (canonical `models.peer_sniper: "gpt-6.3-astra"`, opt-in via `models.peer_sniper_enabled: true`) at key architectural, PR review, security/concurrency, and root-cause forensics boundaries.**
+
+> **Canonical `v3.6.0` Default Policy (Strictly Opt-In):**
+> - `models.peer_sniper`: `"gpt-6.3-astra"`
+> - `models.peer_sniper_enabled`: `false` (disabled by default; zero silent external API calls)
+> - `peer_reviewers.codex.enabled`: `false` · `peer_reviewers.claude_code.enabled`: `false`
+> - **Orchestration Ban Separation:** Substrings `flash_lite`, `flash-lite`, `claude`, `anthropic`, `opus`, `sonnet`, `haiku`, and `hydrogen` are in `banned_models.universal_substrings` and are **never** used or recommended as active/default internal orchestration tiers.
 
 ---
 

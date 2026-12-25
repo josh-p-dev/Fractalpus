@@ -1,6 +1,6 @@
 # Fractalpus Frontier Research & Architecture Blueprint (2024–2026)
 
-> **Status:** Wave 18 (`v1.10.0`, "The Zero-Stub Singularity") living synthesis — preserving Wave 1–7 foundational literature (129-shift forensics) and adding Wave 16–18 harness specifications, `C-3` (`FractalWire`), `G-2`, Wave 2 dogfood empirical receipts, and Wave 18 2nd-Gen Grand Experiment verdicts.  
+> **Status:** Historical Wave 18 (`v1.10.0`, "The Zero-Stub Singularity") research synthesis preserved on the **`v3.6.0`** baseline (`62` top-level CLI commands, `18` bundled skills, `5` levels × `9` core roles, `gear_state.default: "cruise"` with `auto_transmission: true`, `#unlimited` `topology.max_parallel_*` / `fanout_cap: null`, `adaptive_routing.mode: "active"`, `cul.enabled: true`, and optional hosted `jev-1.16.0` API) — preserving Wave 1–7 foundational literature (129-shift forensics) and Wave 16–18 harness specifications, `C-3` (`FractalWire`), `G-2`, Wave 2 dogfood empirical receipts, and Wave 18 2nd-Gen Grand Experiment verdicts.  
 > **Honesty Rung:** Every claim is badged explicitly (`MEASURED_BENEFIT`, `UNIT_VERIFIED`, `SIM_ONLY`, `NEGATIVE`, `INCONCLUSIVE`, `HYPOTHESIS`, `PLANNED`). Deterministic offline evaluators and modeled token savings are **never** conflated with active live-LLM production runs.  
 > **Companion Specs:** [`../rules/AGENTS.md`](../rules/AGENTS.md) · [`../skills/research-plan/SKILL.md`](../skills/research-plan/SKILL.md) · [`../skills/rsi-loop/SKILL.md`](../skills/rsi-loop/SKILL.md) · [`./AGENT-SETUP.md`](./AGENT-SETUP.md) · [`./ARCHITECTURE.md`](./ARCHITECTURE.md)
 
@@ -132,6 +132,8 @@ flowchart LR
 | **Metacognitive Prompting** (NAACL 2024) | 5-stage bias check | Beats CoT (10 NLU) | Costly every turn | Trigger at impulse points only. |
 | **Sycophancy / Goodhart** ([`arXiv:2310.13548`](https://arxiv.org/abs/2310.13548); [`arXiv:2210.10760`](https://arxiv.org/abs/2210.10760)) | Agreeableness; proxy collapse | Best-of-N proxy crash | Unanchored consensus | Kill-gates, human outcomes, dissent. |
 | **Constitutional AI / LLMLingua** ([`arXiv:2212.08073`](https://arxiv.org/abs/2212.08073); [`arXiv:2310.05736`](https://arxiv.org/abs/2310.05736)) | Terse rules; entropy retention | Up to 20× prose comp. | Rule bloat (`IFScale`) | Edge-anchored `pcp/base.md` + `AGENTS.md`. |
+
+*Note:* External vendor names above (`Anthropic Harnesses`, `NeMo / Claude Hooks`) are cited strictly as historical 2024–2026 systems literature, not recommended Fractalpus model tiers (`banned_models.universal_substrings` excludes them).
 
 ---
 

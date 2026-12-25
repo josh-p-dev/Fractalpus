@@ -93,7 +93,7 @@ Every claim in Fractalpus follows the **Honesty Ladder** (*Intended* != *Impleme
 | **Bundled Skills** | `18` | `skills/*/SKILL.md` |
 | **PCP Matrix** | `5 × 9` (`5` levels × `9` core roles) | `pcp/levels/` × `pcp/roles/` |
 | **Live Scripts** | `65` | `scripts/*.py` |
-| **Core Python Modules** | `433` | `fractalpus/**/*.py` |
+| **Core Python Modules** | `440` | `fractalpus/**/*.py` |
 | **Registered Organ Probes** | `10` (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`) | `fractalpus/organ_probes/` |
 | **Model Defaults (Rev 40)** | L0 `gemini-4-neon-xhigh` · L1 `gemini-4-neon-high` · L2 `gemini-4-neon-medium` · L3 `gemini-helium-high` · Worker `gemini-helium-medium` | `fractalpus.config.json` (`models`) |
 | **Shift Budgets (Turns)** | L0 `50/60` · L1–L3 `15/20` | `fractalpus.config.json` (`shift_budgets`) |

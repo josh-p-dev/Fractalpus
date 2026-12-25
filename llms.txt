@@ -45,6 +45,8 @@ Aliases: `fractalpus init-org` -> `fractalpus init`, `fractalpus worktrees` -> `
 - `fractalpus upgrade` — refresh wheel/plugin/lockfile across repos (`upgrade --all-repos`, 14 flags above).
 - `fractalpus fleet` — register/manage multi-repo fleets (`add`, `list`, `remove`).
 - `fractalpus models` — configure tiers & bans (`set --l0 --l1 --l2 --l3 --l3-subagent --worker --ban`, `show`).
+- `fractalpus config` — unified config domain verb (`models`, `gear`, `preset`, `route`, `topology`, `jev`).
+- `fractalpus stack-profile` — auto-profile repository languages, frameworks, tools, and commands (also `fractalpus init stack-profile`; `--repo`, `--max-depth`, `--json`, `--summary`, `--pre-pr-plan`).
 - `fractalpus preset` — list/apply `balanced`, `frontier-heavy`, `budget-fast`.
 - `fractalpus gear` — CoDel+AIMD+USL gear control (`show|set eco|cruise|high|overdrive`, default `cruise`).
 - `fractalpus board` — GitHub Epics/Sub-Issues (`bootstrap`, `create`, `link`, `transition`, `comment`, `close`, `board`, `audit`, `apply-plan`, `pr-closes`).
@@ -101,7 +103,7 @@ Evolved from v2.8.0's 5x8 (40-pair) PCP matrix to 5x9 (45-pair) with mutation_ve
 - **Rev 40 QualityMaxx Model Defaults:** L0 `gemini-4-neon-xhigh` · L1 `gemini-4-neon-high` · L2 `gemini-4-neon-medium` · L3 `gemini-helium-high` · Worker `gemini-helium-medium` (`gear_default=cruise`).
 - **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`), plus `topology.sniper_max_files: 20`.
 - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
-- **Capability Index (`fractalpus.capability_discovery`):** `smartscripts_count=0`, `enabled_capabilities_count=0` (verify live receipts via `fractalpus capabilities --verify-live`).
+- **Capability Index (`fractalpus.capability_discovery`):** `smartscripts_count=1`, `enabled_capabilities_count=0` (verify live receipts via `fractalpus capabilities --verify-live`).
 - **`v3.8.2` Highlights (`CHANGELOG.md`):** **Topology Guard — Ban L0/L1/L2 `research` Subagents (`#2220`, `#2222`):** Hard-banned `invoke_subagent(research)` from L0/L1/L2 in… · **Exorcist Bus Manifest Emission & Dogfood Harvest Fixes (`#2220`, `#2222`):** Auto-emitted ready-to-launch `fractalpus bus` council… · **`bus_cells` Concurrent Lazy-Loading Race (`#2220`, `#2222`):** Fixed `fractalpus/bus_cells` concurrent lazy-cell loading race (`call_cs`…
 - **Release History:** Older release notes live in [`CHANGELOG.md`](CHANGELOG.md).
 <!-- FRACTALPUS:AUTOGEN:END -->

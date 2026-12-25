@@ -164,6 +164,8 @@ Key nested v3 surfaces:
 | `fractalpus jit` | `[--trials <n>] [--json]` | Run Trace JIT stack-descent ablation and guard checks |
 | `fractalpus metrics` | `[--ops-dir <dir>] [--json \| --markdown] [--out <path>]` | Aggregate empirical cross-wave RSI & depth telemetry (Swarm RSI reporting) |
 | `fractalpus models` | `set`, `show` | View merged effective model config/overrides or atomically update tier slugs and bans |
+| `fractalpus config` | `models`, `gear`, `preset`, `route`, `topology`, `jev` | Unified config domain verb for model tiers, transmission gears, presets, routing, topology, and Jev calibration |
+| `fractalpus stack-profile` | `[--repo <dir>] [--max-depth <n>] [--json] [--summary] [--pre-pr-plan]` | Auto-profile repository languages, frameworks, tools, and commands (also `fractalpus init stack-profile`) |
 | `fractalpus onboard` | `[--repo <dir>] [options]` | Guided `<30s` cold onboarding and repository readiness workflow |
 | `fractalpus oss-shield` | `[--repo <dir>] [--json] [options]` | Run OSS hygiene and zero-leakage shield checks |
 | `fractalpus peer-review` | `enable\|disable\|status\|run [--harness claude-code\|codex] [--pr <num>] [--json]` | Run unified cross-harness PR peer reviews (`scripts/peer_reviewer.py`) |

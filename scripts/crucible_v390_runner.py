@@ -34,6 +34,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -62,7 +63,7 @@ SPECULATIVE_MODULES: tuple[tuple[str, str], ...] = (
     ("pareto_radar", "fractalpus.vitals.pareto_radar"),
     ("elegance_gate", "fractalpus.elegance_gate"),
     ("invention_synthesizer", "fractalpus.invention_synthesizer"),
-    ("hierarchical_cegis", "fractalpus.hierarchical_cegis"),
+    # hierarchical_cegis was Borax-composted in C2 (#2267).
     ("conformal_gate", "fractalpus.conformal_gate"),
 )
 
@@ -220,6 +221,56 @@ def _git_ref_exists(repo_root: Path, ref: str) -> bool:
         return False
 
 
+def _read_pyproject_version(repo_root: Path) -> str | None:
+    pyproject = repo_root / "pyproject.toml"
+    if not pyproject.is_file():
+        return None
+    try:
+        raw = pyproject.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    try:
+        import tomllib  # type: ignore[import-not-found]
+
+        version = (tomllib.loads(raw).get("project") or {}).get("version")
+        if isinstance(version, str) and version.strip():
+            return version.strip()
+    except Exception:
+        pass
+    in_project = False
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_project = stripped == "[project]"
+        elif in_project:
+            match = re.match(r'^version\s*=\s*["\']([^"\']+)["\']\s*$', stripped)
+            if match:
+                return match.group(1).strip()
+    return None
+
+
+def _safe_parse_semver(
+    tag: str,
+    repo_root: Path,
+    parse_semver_fn: Any | None = None,
+) -> tuple[tuple[int, int, int, int, str], str]:
+    """Parse a SemVer tag, resolving non-SemVer refs like HEAD via pyproject.toml."""
+    if parse_semver_fn is None:
+        sl = importlib.import_module("fractalpus.arena_v2.signed_leaderboard")
+        parse_semver_fn = sl.parse_semver
+    raw = str(tag).strip()
+    try:
+        return parse_semver_fn(raw), "tag"
+    except ValueError:
+        py_ver = _read_pyproject_version(repo_root)
+        if py_ver:
+            try:
+                return parse_semver_fn(py_ver), "pyproject.toml"
+            except ValueError:
+                pass
+        return (0, 0, 0, 0, raw or "unknown"), "fallback"
+
+
 def _scrubbed_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
     env = dict(os.environ)
     env["PYTHONPATH"] = ""
@@ -318,18 +369,30 @@ def run_axis_a(
             cand_dir, cand_sha = sa.materialize_ref_sandbox(repo_root, candidate_tag, tmp_path / "candidate")
             seed_base = pm.derive_release_seed(baseline_tag)
             seed_cand = pm.derive_release_seed(candidate_tag)
-            inst_bug = pm.generate_bug_topology(seed=seed_cand, index=0)
-            inst_dom = pm.generate_dom_layout(seed=seed_cand, index=0)
-            inst_mono = pm.generate_monolith_graph(seed=seed_cand, index=0)
-            inst_rule = pm.generate_rule_slop_trap(seed=seed_cand, index=0)
+            base_instances = [
+                pm.generate_bug_topology(baseline_tag, task_index=0),
+                pm.generate_dom_layout(baseline_tag, task_index=0),
+                pm.generate_monolith_graph(baseline_tag, task_index=0),
+                pm.generate_rule_slop_trap(baseline_tag, task_index=0),
+            ]
+            cand_instances = [
+                pm.generate_bug_topology(candidate_tag, task_index=0),
+                pm.generate_dom_layout(candidate_tag, task_index=0),
+                pm.generate_monolith_graph(candidate_tag, task_index=0),
+                pm.generate_rule_slop_trap(candidate_tag, task_index=0),
+            ]
             auditor = pm.ContaminationAuditor()
-            overlap_report = auditor.audit_instances([inst_bug, inst_dom, inst_mono, inst_rule])
+            overlap_report = auditor.measure_overlap(base_instances, cand_instances)
 
-            harness = pc.PolyglotCrucibleHarness(seed=seed_cand)
-            poly_report = harness.run_all()
+            harness = pc.PolyglotCrucibleHarness()
+            poly_report = harness.run(
+                seed=seed_cand,
+                work_dir=tmp_path / "polyglot",
+                ecosystems=pc.ECOSYSTEM_NAMES,
+            )
             gate = ev.MultiMetricEValueGateV2(axes=ev.default_canonical_axes())
-            base_ver = sl.parse_semver(baseline_tag)
-            cand_ver = sl.parse_semver(candidate_tag)
+            base_ver, base_ver_src = _safe_parse_semver(baseline_tag, repo_root, sl.parse_semver)
+            cand_ver, cand_ver_src = _safe_parse_semver(candidate_tag, repo_root, sl.parse_semver)
 
             details["execution"] = {
                 "baseline_commit": base_sha,
@@ -337,10 +400,15 @@ def run_axis_a(
                 "baseline_sandbox": str(base_dir),
                 "candidate_sandbox": str(cand_dir),
                 "baseline_semver": list(base_ver),
+                "baseline_semver_source": base_ver_src,
                 "candidate_semver": list(cand_ver),
+                "candidate_semver_source": cand_ver_src,
                 "baseline_seed": seed_base,
                 "candidate_seed": seed_cand,
-                "contamination_passed": bool(getattr(overlap_report, "passed", True)),
+                "contamination_passed": bool(overlap_report.novel),
+                "overlap_max_jaccard": overlap_report.max_jaccard,
+                "overlap_mean_jaccard": overlap_report.mean_jaccard,
+                "overlap_compared_pairs": overlap_report.compared_pairs,
                 "ecosystems": list(pc.ECOSYSTEM_NAMES),
                 "polyglot_report": poly_report.to_dict() if hasattr(poly_report, "to_dict") else repr(poly_report),
                 "evalue_gate_axes": list(gate.axes.keys()) if hasattr(gate, "axes") else [],
@@ -569,7 +637,9 @@ def run_axis_c(
         with tempfile.TemporaryDirectory(prefix="crucible_axis_c_", dir=str(axis_dir)) as tmp:
             tmp_path = Path(tmp)
             venv_dir = tmp_path / "venv"
+            wheel_dir = tmp_path / "wheels"
             consumer_dir = tmp_path / "consumer"
+            wheel_dir.mkdir(parents=True, exist_ok=True)
             consumer_dir.mkdir(parents=True, exist_ok=True)
 
             venv.EnvBuilder(with_pip=True, clear=True).create(venv_dir)
@@ -578,43 +648,92 @@ def run_axis_c(
             )
             env = _scrubbed_env()
 
-            install = subprocess.run(
-                [venv_python, "-m", "pip", "install", "--no-build-isolation", str(repo_root)],
+            wheel_build = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "pip",
+                    "wheel",
+                    "--no-build-isolation",
+                    "--no-deps",
+                    "--wheel-dir",
+                    str(wheel_dir),
+                    str(repo_root),
+                ],
                 capture_output=True,
                 text=True,
                 env=env,
                 timeout=300,
                 check=False,
             )
-            step_results["pip_install"] = {
-                "exit_code": install.returncode,
-                "ok": install.returncode == 0,
+            built_wheels = sorted(wheel_dir.glob("*.whl"))
+            wheel_ok = wheel_build.returncode == 0 and bool(built_wheels)
+            step_results["wheel_build"] = {
+                "exit_code": wheel_build.returncode,
+                "ok": wheel_ok,
+                "stderr_excerpt": wheel_build.stderr[:400],
             }
 
-            if install.returncode == 0:
-                for label, cmd in (
-                    ("init", [venv_python, "-m", "fractalpus", "init", "--non-interactive"]),
-                    ("exorcise", [venv_python, "-m", "fractalpus", "exorcise"]),
-                    ("architect_apply", [venv_python, "-m", "fractalpus", "architect", "apply"]),
-                ):
-                    proc = subprocess.run(
-                        cmd,
-                        cwd=str(consumer_dir),
-                        capture_output=True,
-                        text=True,
-                        env=env,
-                        timeout=120,
-                        check=False,
-                    )
-                    step_results[label] = {
-                        "exit_code": proc.returncode,
-                        "ok": proc.returncode == 0,
-                        "stderr_excerpt": proc.stderr[:300],
-                    }
-                step_results["mcp_stdio_probe"] = _probe_mcp_stdio(venv_python)
+            if not wheel_ok:
+                step_results["pip_install"] = {
+                    "exit_code": wheel_build.returncode if wheel_build.returncode != 0 else 1,
+                    "ok": False,
+                    "stderr_excerpt": wheel_build.stderr[:400] or "No wheel artifact produced",
+                }
+                status = "FAILED"
+            else:
+                whl_path = built_wheels[0]
+                install = subprocess.run(
+                    [
+                        venv_python,
+                        "-m",
+                        "pip",
+                        "install",
+                        "--no-deps",
+                        "--no-index",
+                        "--find-links",
+                        str(wheel_dir),
+                        str(whl_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=300,
+                    check=False,
+                )
+                step_results["pip_install"] = {
+                    "exit_code": install.returncode,
+                    "ok": install.returncode == 0,
+                    "wheel": whl_path.name,
+                    "stderr_excerpt": install.stderr[:400],
+                }
+
+                if install.returncode == 0:
+                    for label, cmd in (
+                        ("init", [venv_python, "-m", "fractalpus", "init", "--non-interactive"]),
+                        ("exorcise", [venv_python, "-m", "fractalpus", "exorcise"]),
+                        ("architect_apply", [venv_python, "-m", "fractalpus", "architect", "apply"]),
+                    ):
+                        proc = subprocess.run(
+                            cmd,
+                            cwd=str(consumer_dir),
+                            capture_output=True,
+                            text=True,
+                            env=env,
+                            timeout=120,
+                            check=False,
+                        )
+                        step_results[label] = {
+                            "exit_code": proc.returncode,
+                            "ok": proc.returncode == 0,
+                            "stderr_excerpt": proc.stderr[:300],
+                        }
+                    step_results["mcp_stdio_probe"] = _probe_mcp_stdio(venv_python)
+                    status = "EXECUTED"
+                else:
+                    status = "FAILED"
 
         details["execution"] = step_results
-        status = "EXECUTED"
 
     receipt = _sign_receipt(
         {
@@ -690,9 +809,14 @@ def run_axis_d(
             execution["gauntlet"] = {"status": "MODULE_UNAVAILABLE"}
 
         if bus_probe["importable"]:
+            axis_dir.mkdir(parents=True, exist_ok=True)
             lbs = importlib.import_module("fractalpus.chaos.live_bus_fault_suite")
             suite = lbs.BusChaosSuite()
-            bus_report = suite.run_all() if hasattr(suite, "run_all") else suite.run()
+            bus_report = (
+                suite.run_all(sandbox_dir=axis_dir / "bus_chaos_sandbox")
+                if hasattr(suite, "run_all")
+                else suite.run()
+            )
             execution["bus_chaos_suite"] = (
                 bus_report.to_dict() if hasattr(bus_report, "to_dict") else repr(bus_report)
             )

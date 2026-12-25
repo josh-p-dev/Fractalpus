@@ -464,8 +464,6 @@ def test_ops_autopilot_cycle_and_cli_json(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from fractalpus.smartscripts import ops_pack
-
     repo = _init_git_repo(
         tmp_path / "auto_repo",
         remote_url="https://github.com/org/repo.git",
@@ -481,14 +479,18 @@ def test_ops_autopilot_cycle_and_cli_json(
     assert report["dry_run"] is True
     assert report["mode"] == "all"
 
-    real_runner = ops_pack._default_runner
+    real_run = subprocess.run
 
-    def _cli_runner(argv: list[str], **kwargs: Any) -> tuple[int, str, str]:
-        if argv and argv[0] == "gh":
-            return 0, "[]", ""
-        return real_runner(argv, **kwargs)
+    def _cli_subprocess_run(
+        args: Any, *posargs: Any, **kwargs: Any
+    ) -> subprocess.CompletedProcess[Any]:
+        if isinstance(args, (list, tuple)) and args and args[0] == "gh":
+            return subprocess.CompletedProcess(
+                args=list(args), returncode=0, stdout="[]", stderr=""
+            )
+        return real_run(args, *posargs, **kwargs)
 
-    monkeypatch.setattr(ops_pack, "_default_runner", _cli_runner)
+    monkeypatch.setattr(subprocess, "run", _cli_subprocess_run)
     exit_code = ops_autopilot.main(
         ["--mode", "all", "--repo-root", str(repo), "--json", "--no-jev"]
     )

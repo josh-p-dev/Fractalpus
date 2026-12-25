@@ -44,13 +44,17 @@ except ImportError:
         _try_load_sibling_module = _sl_mod.try_load_sibling_module
 
 try:
-    from fractalpus.polyglot_onboard import preview_onboarding as _preview_onboarding
-except ModuleNotFoundError:  # pragma: no cover - direct script invocation fallback
+    from fractalpus.polyglot_onboard import (
+        detect_python_test_command as _detect_python_test_command,
+        preview_onboarding as _preview_onboarding,
+    )
+except ImportError:  # pragma: no cover - direct script invocation or stale wheel fallback
     _po_mod = _load_sibling_module(
         "polyglot_onboard",
         base_dir=Path(__file__).resolve().parent.parent / "fractalpus",
-        cache_name="fractalpus.polyglot_onboard",
+        cache_name="_fractalpus_local_polyglot_onboard",
     )
+    _detect_python_test_command = _po_mod.detect_python_test_command
     _preview_onboarding = _po_mod.preview_onboarding
 
 try:
@@ -1190,7 +1194,11 @@ def profile_repo(repo_root: str | Path, *, max_depth: int = 3) -> dict[str, Any]
         if has_pytest:
             cmds_test.add(f"{py_prefix}pytest")
         elif has_py_tests:
-            cmds_test.add("python -m unittest discover")
+            detected_py_test = _detect_python_test_command(root, root)
+            if detected_py_test == "python -m pytest":
+                cmds_test.add(f"{py_prefix}python -m pytest")
+            else:
+                cmds_test.add(detected_py_test)
 
         if (
             "ruff" in py_deps

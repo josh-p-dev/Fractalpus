@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shutil
+from collections import deque
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 SKIP_DIRS: frozenset[str] = frozenset(
     {
@@ -63,6 +66,138 @@ def _safe_read_json(path: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+_PYTEST_IMPORT_RE = re.compile(
+    r"^\s*(?:import\s+pytest\b|from\s+pytest\b)",
+    re.MULTILINE,
+)
+
+
+def _is_python_test_filename(name: str) -> bool:
+    return name.endswith(".py") and (
+        name.startswith("test_") or name.endswith("_test.py")
+    )
+
+
+def _scan_python_tests(
+    directory: Path,
+    *,
+    max_depth: int = 3,
+    max_entries: int = 200,
+) -> tuple[bool, bool]:
+    """Return ``(has_python_tests, imports_pytest)`` for *directory* (bounded scan)."""
+    has_tests = False
+    imports_pytest = False
+    visited = 0
+
+    try:
+        with os.scandir(directory) as it:
+            for entry in it:
+                visited += 1
+                if visited > max_entries:
+                    return has_tests, imports_pytest
+                name = entry.name
+                try:
+                    if entry.is_file(follow_symlinks=False) and _is_python_test_filename(name):
+                        has_tests = True
+                        if _PYTEST_IMPORT_RE.search(_safe_read_text(Path(entry.path))[:8192]):
+                            return True, True
+                except OSError:
+                    continue
+    except OSError:
+        pass
+
+    tests_dir = directory / "tests"
+    if not tests_dir.is_dir():
+        return has_tests, imports_pytest
+
+    queue: deque[tuple[Path, int]] = deque([(tests_dir, 0)])
+    while queue and visited < max_entries:
+        current, depth = queue.popleft()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    visited += 1
+                    if visited > max_entries:
+                        return has_tests, imports_pytest
+                    name = entry.name
+                    try:
+                        if entry.is_file(follow_symlinks=False) and name.endswith(".py"):
+                            if _is_python_test_filename(name) or name == "conftest.py":
+                                has_tests = True
+                            elif name != "__init__.py":
+                                has_tests = True
+                            if _PYTEST_IMPORT_RE.search(_safe_read_text(Path(entry.path))[:8192]):
+                                return True, True
+                        elif depth < max_depth and name not in SKIP_DIRS:
+                            if entry.is_dir(follow_symlinks=False):
+                                queue.append((Path(entry.path), depth + 1))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+    return has_tests, imports_pytest
+
+
+def _python_manifests_mention_pytest(directory: Path) -> bool:
+    """Return True if any Python manifest/requirements file mentions pytest."""
+    candidates: list[Path] = [
+        directory / "pyproject.toml",
+        directory / "setup.cfg",
+        directory / "setup.py",
+    ]
+    try:
+        candidates.extend(sorted(p for p in directory.glob("requirements*.txt") if p.is_file()))
+    except OSError:
+        pass
+    for path in candidates:
+        if path.is_file() and "pytest" in _safe_read_text(path).lower():
+            return True
+    return False
+
+
+def detect_python_test_command(
+    directory: Path,
+    repo_path: Path | None = None,
+    *,
+    which_fn: Callable[[str], str | None] = shutil.which,
+) -> str:
+    """Detect the preferred Python test command for *directory*.
+
+    Prefers ``"python -m pytest"`` over ``"python -m unittest discover"`` when:
+    1. ``"pytest"`` appears in ``pyproject.toml``, ``requirements*.txt``,
+       ``setup.cfg``, or ``setup.py``.
+    2. ``pytest.ini``, ``conftest.py``, or ``tests/conftest.py`` exists in
+       *directory* (or *repo_path*).
+    3. Any Python test file under ``tests/`` or root ``test_*.py`` / ``*_test.py``
+       (bounded scan) imports ``pytest``.
+    4. ``which_fn("pytest")`` is truthy AND Python test files exist.
+    """
+    base = Path(directory)
+    if _python_manifests_mention_pytest(base):
+        return "python -m pytest"
+
+    marker_roots: list[Path] = [base]
+    if repo_path is not None:
+        rp = Path(repo_path)
+        if rp != base:
+            marker_roots.append(rp)
+    for root in marker_roots:
+        if (
+            (root / "pytest.ini").is_file()
+            or (root / "conftest.py").is_file()
+            or (root / "tests" / "conftest.py").is_file()
+        ):
+            return "python -m pytest"
+
+    has_tests, imports_pytest = _scan_python_tests(base)
+    if imports_pytest:
+        return "python -m pytest"
+    if has_tests and which_fn("pytest"):
+        return "python -m pytest"
+    return "python -m unittest discover"
+
+
 def _detect_python_stack(directory: Path, repo_path: Path) -> dict[str, Any] | None:
     """Detect a Python stack in *directory* if any Python manifest exists."""
     manifest_name: str | None = None
@@ -84,8 +219,7 @@ def _detect_python_stack(directory: Path, repo_path: Path) -> dict[str, Any] | N
     else:
         pkg_manager = "pip"
 
-    has_pytest = "pytest" in combined or (directory / "pytest.ini").is_file()
-    test_cmd = "pytest" if has_pytest else "python -m unittest"
+    test_cmd = detect_python_test_command(directory, repo_path)
 
     if "ruff" in combined or (directory / "ruff.toml").is_file():
         lint_cmd = "ruff check ."

@@ -4928,9 +4928,27 @@ def _collect_capabilities(repo_dir: Path, plugin_root: Path) -> dict[str, Any]:
         wheel_ver = ""
     plugin_ver = get_plugin_version(plugin_root)
 
-    ops_dir = repo_dir / ".ops"
-    cfg_path = ops_dir / "fractalpus.json"
-    lock_path = ops_dir / "fractalpus.lock.json"
+    cfg_ops_dir = repo_dir / ".ops"
+    lock_ops_dir = repo_dir / ".ops"
+    primary_ops_dir: Path | None = None
+    used_ops_resolver = False
+    try:
+        cl_mod = _load_script_module("config_loader", plugin_root=plugin_root)
+        resolve_ops_fn = getattr(cl_mod, "resolve_ops_root", None) if cl_mod is not None else None
+        if callable(resolve_ops_fn):
+            cfg_ops_dir = Path(resolve_ops_fn(repo_dir, filename="fractalpus.json"))
+            lock_ops_dir = Path(resolve_ops_fn(repo_dir, filename="fractalpus.lock.json"))
+            used_ops_resolver = True
+        resolve_primary_fn = getattr(cl_mod, "resolve_primary_repo_root", None) if cl_mod is not None else None
+        if callable(resolve_primary_fn):
+            primary_root = resolve_primary_fn(repo_dir)
+            if primary_root is not None:
+                primary_ops_dir = Path(primary_root) / ".ops"
+    except Exception:
+        pass
+
+    cfg_path = cfg_ops_dir / "fractalpus.json"
+    lock_path = lock_ops_dir / "fractalpus.lock.json"
     schema_ver = ""
     lock_ver = ""
     lock_schema_ver = ""
@@ -4938,14 +4956,39 @@ def _collect_capabilities(repo_dir: Path, plugin_root: Path) -> dict[str, Any]:
     if cfg_path.is_file():
         try:
             eff_cfg = _read_json(cfg_path)
+            if (
+                primary_ops_dir is not None
+                and cfg_ops_dir != primary_ops_dir
+                and (primary_ops_dir / "fractalpus.json").is_file()
+            ):
+                primary_cfg = _read_json(primary_ops_dir / "fractalpus.json")
+                if isinstance(primary_cfg, dict) and isinstance(eff_cfg, dict):
+                    eff_cfg = _deep_merge(primary_cfg, eff_cfg)
             schema_ver = str(eff_cfg.get("schema_version") or "").strip()
         except Exception:
             eff_cfg = {}
     if lock_path.is_file():
         try:
             ldata = _read_json(lock_path)
-            lock_ver = str(ldata.get("installed_version") or "").strip()
+            lock_ver = str(
+                ldata.get("installed_version")
+                or ldata.get("lock_version")
+                or ldata.get("version")
+                or ""
+            ).strip()
             lock_schema_ver = str(ldata.get("schema_version") or "").strip()
+        except Exception:
+            pass
+    if not used_ops_resolver and not schema_ver and not lock_ver and not lock_schema_ver:
+        try:
+            cd_mod = _import_fractalpus_module("capability_discovery")
+            resolve_rcv = getattr(cd_mod, "resolve_repo_config_version", None)
+            if callable(resolve_rcv):
+                rcv = resolve_rcv(repo_dir)
+                if isinstance(rcv, dict):
+                    schema_ver = str(rcv.get("schema_version") or "").strip()
+                    lock_ver = str(rcv.get("lock_version") or "").strip()
+                    lock_schema_ver = str(rcv.get("lock_schema_version") or "").strip()
         except Exception:
             pass
 
@@ -4964,17 +5007,21 @@ def _collect_capabilities(repo_dir: Path, plugin_root: Path) -> dict[str, Any]:
     def _probe_subsystem(candidates: tuple[str, ...]) -> bool:
         import importlib.util as _ilu
 
-        search_dirs = [plugin_root / "scripts", plugin_root / "hooks"]
+        search_dirs = [plugin_root / "scripts", plugin_root / "hooks", plugin_root / "fractalpus"]
         fallback_root = Path(__file__).resolve().parent.parent
         if fallback_root != plugin_root:
-            search_dirs.extend([fallback_root / "scripts", fallback_root / "hooks"])
+            search_dirs.extend([fallback_root / "scripts", fallback_root / "hooks", fallback_root / "fractalpus"])
         for sdir in search_dirs:
             if any((sdir / c).is_file() for c in candidates):
                 return True
         for c in candidates:
             stem = Path(c).stem
-            if _ilu.find_spec(f"fractalpus.{stem}") is not None or _ilu.find_spec(stem) is not None:
-                return True
+            for mod_name in (f"fractalpus.{stem}", stem):
+                try:
+                    if _ilu.find_spec(mod_name) is not None:
+                        return True
+                except (ImportError, ModuleNotFoundError, ValueError):
+                    continue
         return False
 
     subsystem_specs = {
@@ -4985,7 +5032,7 @@ def _collect_capabilities(repo_dir: Path, plugin_root: Path) -> dict[str, Any]:
         "smartscripts": ("smart_scripts.py", "smartscripts.py"),
         "jev_gates": ("jev_gates.py",),
         "topology_guard": ("topology_guard.py", "fractal_topology_guard.py"),
-        "worktree_gc": ("worktree_gc.py",),
+        "worktree_gc": ("worktree_ops.py", "worktree_gc.py"),
         "peer_reviewers": ("peer_reviewer.py",),
     }
     # Merge plugin defaults with repo .ops/fractalpus.json safely to derive real enabled state.

@@ -474,6 +474,62 @@ def build_compounding_heartbeat() -> str:
     return _COMPOUNDING_HEARTBEAT
 
 
+_AUTONOMIC_BOOTSTRAP_MOD: Any = None
+
+
+def _load_autonomic_bootstrap() -> Any:
+    """Load `fractalpus.cul.autonomic_bootstrap` without mutating `sys.path`."""
+    global _AUTONOMIC_BOOTSTRAP_MOD
+    if _AUTONOMIC_BOOTSTRAP_MOD is not None:
+        return _AUTONOMIC_BOOTSTRAP_MOD
+    try:
+        from fractalpus.cul import autonomic_bootstrap as _mod
+
+        _AUTONOMIC_BOOTSTRAP_MOD = _mod
+        return _mod
+    except Exception:  # noqa: BLE001
+        pass
+
+    mod_name = "_gh4_autonomic_bootstrap"
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        _AUTONOMIC_BOOTSTRAP_MOD = existing
+        return existing
+
+    mod_path = Path(__file__).resolve().parent.parent / "fractalpus" / "cul" / "autonomic_bootstrap.py"
+    if not mod_path.is_file():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location(mod_name, mod_path)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except Exception:
+            sys.modules.pop(mod_name, None)
+            return None
+        _AUTONOMIC_BOOTSTRAP_MOD = mod
+        return mod
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def build_ghost_hands_readiness_hint(ws_root: Path | None) -> str:
+    """Return compact Ghost Hands readiness hint (<15ms, cached, no socket probe) or empty string."""
+    if ws_root is None:
+        return ""
+    mod = _load_autonomic_bootstrap()
+    if mod is None:
+        return ""
+    try:
+        res = mod.format_ghost_hands_hint(ws_root, use_cache=True, probe_cdp_socket=False)
+    except Exception:  # noqa: BLE001
+        return ""
+    return str(res or "").strip()
+
+
 def _parse_semver(raw: Any) -> tuple[int, int, int, tuple[str, ...]] | None:
     """Parse strict SemVer 2.0.0 `MAJOR.MINOR.PATCH[-PRERELEASE][+BUILD]`; ignore build metadata."""
     if not isinstance(raw, str):
@@ -1786,6 +1842,9 @@ def _build_session_injection_with_pending(
         header_bits.append(portfolio_digest)
     header_bits.append(_AUTONOMIC_REFLEX)
     header_bits.append(compounding_heartbeat)
+    ghost_hands_hint = build_ghost_hands_readiness_hint(ws_root)
+    if ghost_hands_hint:
+        header_bits.append(ghost_hands_hint)
 
     current_path, board_status = pcp_engine.resolve_validated_board_path(ws_root)
     if board_status == "board_path_escapes_workspace":
@@ -2618,6 +2677,41 @@ def _run_self_test() -> int:
             assert json.loads((inst_dir / "plugin.json").read_text(encoding="utf-8"))["version"] == "1.9.0"
             assert list(inst_dir.rglob("*.tmp")) == []
             assert not lock_file.exists()
+
+            # 11. Ghost Hands readiness hint (<15ms, kill-switch & opt-out env guard)
+            if _load_autonomic_bootstrap() is not None:
+                orig_disable_gh = os.environ.get("FRACTALPUS_DISABLE_GHOST_HANDS_HINT")
+                kill_switch = ops / "cul_kill_switch"
+                try:
+                    os.environ.pop("FRACTALPUS_DISABLE_GHOST_HANDS_HINT", None)
+                    if kill_switch.exists():
+                        kill_switch.unlink()
+                    t_gh0 = time.perf_counter()
+                    gh_hint = build_ghost_hands_readiness_hint(root)
+                    gh_ms = (time.perf_counter() - t_gh0) * 1000.0
+                    assert "[GHOST HANDS READY]" in gh_hint, gh_hint
+                    assert gh_ms < 15.0, f"Ghost Hands hint took {gh_ms:.2f}ms (>= 15ms)"
+
+                    r_gh_ready = build_session_injection({"cwd": str(root)})
+                    msg_gh_ready = r_gh_ready["injectSteps"][0]["systemMessage"]["systemMessage"]
+                    assert "[GHOST HANDS READY]" in msg_gh_ready, msg_gh_ready
+
+                    kill_switch.write_text("paused\n", encoding="utf-8")
+                    gh_paused = build_ghost_hands_readiness_hint(root)
+                    assert "[GHOST HANDS PAUSED]" in gh_paused, gh_paused
+                    kill_switch.unlink()
+                    gh_resumed = build_ghost_hands_readiness_hint(root)
+                    assert "[GHOST HANDS READY]" in gh_resumed, gh_resumed
+
+                    os.environ["FRACTALPUS_DISABLE_GHOST_HANDS_HINT"] = "1"
+                    assert build_ghost_hands_readiness_hint(root) == ""
+                finally:
+                    if kill_switch.exists():
+                        kill_switch.unlink()
+                    if orig_disable_gh is None:
+                        os.environ.pop("FRACTALPUS_DISABLE_GHOST_HANDS_HINT", None)
+                    else:
+                        os.environ["FRACTALPUS_DISABLE_GHOST_HANDS_HINT"] = orig_disable_gh
     finally:
         if orig_no_sync is None:
             os.environ.pop("FRACTALPUS_NO_AUTO_PLUGIN_SYNC", None)

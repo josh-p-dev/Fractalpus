@@ -38,6 +38,7 @@ _HOOKS_DIR = Path(__file__).resolve().parent
 _SCRIPTS_DIR = _HOOKS_DIR.parent / "scripts"
 _HOOK_ENVELOPE_MOD: Any = None
 _PCP_ENGINE_MOD: Any = None
+_AUTONOMIC_BOOTSTRAP_MOD: Any = None
 
 
 def _get_hook_envelope() -> Any:
@@ -100,6 +101,60 @@ def _get_pcp_engine() -> Any:
         return _PCP_ENGINE_MOD
     _PCP_ENGINE_MOD = _load_script_module("pcp_engine")
     return _PCP_ENGINE_MOD
+
+
+def _load_autonomic_bootstrap() -> Any:
+    """Lazy-load `fractalpus.cul.autonomic_bootstrap` without mutating `sys.path`."""
+    global _AUTONOMIC_BOOTSTRAP_MOD
+    if _AUTONOMIC_BOOTSTRAP_MOD is not None:
+        return _AUTONOMIC_BOOTSTRAP_MOD
+    try:
+        from fractalpus.cul import autonomic_bootstrap as _mod
+
+        _AUTONOMIC_BOOTSTRAP_MOD = _mod
+        return _mod
+    except Exception:
+        pass
+    mod_name = "_gh4_autonomic_bootstrap"
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        _AUTONOMIC_BOOTSTRAP_MOD = existing
+        return existing
+    mod_path = Path(__file__).resolve().parent.parent / "fractalpus" / "cul" / "autonomic_bootstrap.py"
+    if not mod_path.is_file():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location(mod_name, mod_path)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except Exception:
+            sys.modules.pop(mod_name, None)
+            return None
+        _AUTONOMIC_BOOTSTRAP_MOD = mod
+        return mod
+    except Exception:
+        return None
+
+
+def build_ghost_hands_readiness_hint(ws_root: Path | None) -> str:
+    """Return a compact `<15ms` Ghost Hands readiness hint for `ws_root`, or `""`."""
+    if ws_root is None:
+        return ""
+    mod = _load_autonomic_bootstrap()
+    if mod is None:
+        return ""
+    fmt_fn = getattr(mod, "format_ghost_hands_hint", None)
+    if not callable(fmt_fn):
+        return ""
+    try:
+        res = fmt_fn(ws_root, use_cache=True, probe_cdp_socket=False)
+    except Exception:
+        return ""
+    return str(res or "").strip()
 
 
 def _redact_diag(text: str, max_len: int = 240) -> str:
@@ -1890,10 +1945,13 @@ def _handle_pre_invocation_pcp(payload: dict[str, Any]) -> dict[str, Any]:
             if ws_root is not None
             else ""
         )
+        ghost_hands_hint = build_ghost_hands_readiness_hint(ws_root)
         task_ctx = str(card.get("slot") or card.get("role") or conv_id) if isinstance(card, dict) else conv_id
         cap_hints = _build_and_record_capability_hints(ws_root, conv_id, newest_id, task_ctx, state)
         trail = format_compaction_trail(state, max_chars=_MAX_COMPACTION_TRAIL_CHARS)
-        anchor_block = "\n\n".join(part for part in (portfolio_anchor, cap_hints, trail) if part)
+        anchor_block = "\n\n".join(
+            part for part in (portfolio_anchor, ghost_hands_hint, cap_hints, trail) if part
+        )
         final_text = _append_compaction_trail(rendered["text"], anchor_block, max_pcp_chars)
 
         if telemetry_changed or uninjected:
@@ -2090,6 +2148,82 @@ def _run_self_test() -> int:
         assert st_reset["touched_files"] == []
         assert st_reset["recent_failures"] == []
         assert st_reset["pending_commands"] == []
+
+        # 9. Ghost Hands readiness hint injection (guarded when autonomic_bootstrap.py is present)
+        if _load_autonomic_bootstrap() is not None:
+            saved_disable = os.environ.get("FRACTALPUS_DISABLE_GHOST_HANDS_HINT")
+            kill_switch_path = root / ".ops" / "cul_kill_switch"
+            try:
+                os.environ.pop("FRACTALPUS_DISABLE_GHOST_HANDS_HINT", None)
+                kill_switch_path.unlink(missing_ok=True)
+                tr_gh = Path(td) / "transcript_gh.jsonl"
+                cid_gh = "conv-pcp-gh-1"
+                art_gh = Path(td) / "art_gh"
+                pe.mint_shift_card(
+                    conversation_id=cid_gh,
+                    level="L2",
+                    role="builder",
+                    slot="l2_gh_test",
+                    parent_conversation_id="conv-l1",
+                    workspace_root=root,
+                    custom_pins=["Verify Ghost Hands hint"],
+                    strict_index=True,
+                )
+                tr_gh.write_text(
+                    json.dumps({"step_index": 1, "source": "USER", "type": "USER_INPUT", "content": "ping"}) + "\n",
+                    encoding="utf-8",
+                )
+                gh_payload = {
+                    "conversationId": cid_gh,
+                    "transcriptPath": str(tr_gh),
+                    "artifactDirectoryPath": str(art_gh),
+                    "cwd": str(root),
+                    "invocationNum": 0,
+                    "initialNumSteps": 2,
+                }
+                # Normal non-checkpoint call still returns {} (zero Ghost Hands hint leak)
+                assert handle_pre_invocation(gh_payload) == {}
+
+                # Checkpoint recovery injects [GHOST HANDS READY] and stays <= MAX_PCP_CHARS
+                with tr_gh.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({
+                        "step_index": 10, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE", "content": "gh-ready",
+                    }) + "\n")
+                r_gh_ready = handle_pre_invocation(dict(gh_payload, initialNumSteps=11))
+                msg_gh_ready = r_gh_ready["injectSteps"][0]["systemMessage"]["systemMessage"]
+                assert len(msg_gh_ready) <= max_pcp, f"Exceeded MAX_PCP_CHARS: {len(msg_gh_ready)} > {max_pcp}"
+                assert "[GHOST HANDS READY]" in msg_gh_ready, msg_gh_ready
+
+                # With kill switch present, checkpoint recovery injects [GHOST HANDS PAUSED]
+                kill_switch_path.write_text("paused\n", encoding="utf-8")
+                with tr_gh.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({
+                        "step_index": 20, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE", "content": "gh-paused",
+                    }) + "\n")
+                r_gh_paused = handle_pre_invocation(dict(gh_payload, initialNumSteps=21))
+                msg_gh_paused = r_gh_paused["injectSteps"][0]["systemMessage"]["systemMessage"]
+                assert len(msg_gh_paused) <= max_pcp, f"Exceeded MAX_PCP_CHARS: {len(msg_gh_paused)} > {max_pcp}"
+                assert "[GHOST HANDS PAUSED]" in msg_gh_paused, msg_gh_paused
+                kill_switch_path.unlink(missing_ok=True)
+
+                # FRACTALPUS_DISABLE_GHOST_HANDS_HINT=1 suppresses the hint
+                os.environ["FRACTALPUS_DISABLE_GHOST_HANDS_HINT"] = "1"
+                with tr_gh.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({
+                        "step_index": 30, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE", "content": "gh-disabled",
+                    }) + "\n")
+                r_gh_disabled = handle_pre_invocation(dict(gh_payload, initialNumSteps=31))
+                msg_gh_disabled = r_gh_disabled["injectSteps"][0]["systemMessage"]["systemMessage"]
+                assert len(msg_gh_disabled) <= max_pcp, f"Exceeded MAX_PCP_CHARS: {len(msg_gh_disabled)} > {max_pcp}"
+                assert "[GHOST HANDS READY]" not in msg_gh_disabled, msg_gh_disabled
+                assert "[GHOST HANDS PAUSED]" not in msg_gh_disabled, msg_gh_disabled
+            finally:
+                kill_switch_path.unlink(missing_ok=True)
+                if saved_disable is None:
+                    os.environ.pop("FRACTALPUS_DISABLE_GHOST_HANDS_HINT", None)
+                else:
+                    os.environ["FRACTALPUS_DISABLE_GHOST_HANDS_HINT"] = saved_disable
+            print("PASS: Ghost Hands readiness hint self-test verified (no-leak, READY, PAUSED, disabled).")
 
     print(f"PASS: all 8 pcp_recovery_hook checks verified (in-process fast-path={dt_ms:.2f} ms, RUNNING ignored, mid-turn CP#1, debounce, CP#2 rotation, transcript-replace reset, compaction trail buffers & caps).")
     return 0

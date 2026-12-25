@@ -613,6 +613,7 @@ Common high-signal invocations: `fractalpus init --auto` · `fractalpus upgrade 
 | Command | Key Subcommands / Flags | Purpose |
 | :--- | :--- | :--- |
 | `fractalpus cul` | `status`, `topology`, `operator`, `capture`, `probe`, `find`, `replay`, `auth`, `kill-switch`, `web-rag`, `scout`, `multitab`, `defect`, `visual-gate`, `cdp`, `modality`, `validate-trace` | Desktop/window CUL operator, capture, probe, topology, replay, auth, kill-switch, and v3 QA ([`skills/cul/SKILL.md`](skills/cul/SKILL.md)) |
+| `fractalpus hands` | `status`, `desktop`, `act`, `windows`, `capture`, `browse`, `attach`, `policy` | Universal OS Desktop Apps/GUIs (Isolated HDESKs, Virtual Desktops 2..N, Co-Pilot — FIRST/EQUAL) + Parallel Real Browsers; Tier-A auto / Tier-B human-gated |
 | `fractalpus jev` | `receipts`, `calibrate` | Jev calibration, hash-chained receipts, and conformal gate commands ([`docs/JEV_HOT_LOOP.md`](docs/JEV_HOT_LOOP.md)) |
 | `fractalpus watch` | `<subcmd>` | Forward to `jev_watch` (standing evidence watch & idempotent wake) |
 

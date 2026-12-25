@@ -373,31 +373,32 @@ def test_synthesize_all_sources_beyond_16_without_truncation(
 def test_auto_mode_falls_back_to_http_when_browser_returns_zero_ok(
     local_server, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import types
     import fractalpus.research_swarm as rs
+    from fractalpus.cul.web_swarm import WebSwarmOrchestrator
 
     base_url, _ = local_server
     urls = [f"{base_url}/normal", f"{base_url}/slow/1"]
     out_dir = tmp_path / "auto_fallback"
 
-    async def _empty_browser_swarm(*args, **kwargs):
-        return (
-            [
-                {
-                    "url": urls[0],
-                    "status": STATUS_ERROR,
-                    "status_code": None,
-                    "title": "",
-                    "excerpt": "",
-                    "fenced_excerpt": "",
-                    "error": "chrome_unavailable",
-                    "handoff": None,
-                    "attempts": 1,
-                }
+    async def _empty_research_async(self, *args, **kwargs):
+        return types.SimpleNamespace(
+            results=[
+                types.SimpleNamespace(
+                    url=urls[0],
+                    status=STATUS_ERROR,
+                    status_code=None,
+                    title="",
+                    extracted_text="",
+                    error="chrome_unavailable",
+                    handoff=None,
+                    attempts=1,
+                )
             ],
-            [],
+            captures_written=False,
         )
 
-    monkeypatch.setattr(rs, "_run_browser_swarm", _empty_browser_swarm)
+    monkeypatch.setattr(WebSwarmOrchestrator, "research_async", _empty_research_async)
 
     receipt = rs.run_research_swarm(
         topic="auto mode fallback",

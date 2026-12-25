@@ -13,10 +13,14 @@ Covers:
 3. Windows CRLF SmartScripts SHA-256 integrity (#1676) in both primary repo and linked worktree,
    plus tamper detection returning ``sha256_mismatch``.
 4. Live cost telemetry in ``status_reader``:
-   - Empty repo -> ``total_usd is None``, Dad-mode says ``no spend recorded`` & ``unmeasured``, no ``$0.00``.
-   - Local Jev + SmartScript receipts -> exact counts, singular/plural, omitting zero terms.
-   - Populated ``budget_ledger.db`` (``window_spend`` + ``reservations``) -> no double-counting,
-     zero ``-wal``/``-shm`` files created.
+   - Empty repo -> ``total_usd is None``, ``total_cost_usd == 0.0``, Dad-mode says
+     ``no spend recorded`` & ``unmeasured``, no ``$0.00``.
+   - Hosted Jev API ``cost_usd_est`` summation (sub-cent ``0.0042``, ultra-small
+     ``4.4e-07 + 8.64e-06``, cached ``0.0``) + ``$0`` SmartScript receipts -> truthful
+     ``Jev API`` and ``$0 SmartScript(s)`` labels, never ``local Jev`` or ``$0 Jev``.
+   - Populated ``budget_ledger.db`` (``window_spend`` + ``reservations``) + hosted Jev API
+     spend -> sums accurately into ``total_cost_usd``, no double-counting, zero
+     ``-wal``/``-shm`` files created.
    - Untouched initialized ``budget_ledger.db`` with ``('org_bus', 'global', '0')`` -> no false spend.
    - Corrupt ``budget_ledger.db``, ``jev_receipts.jsonl``, ``exec_receipts.jsonl`` -> graceful fallback.
 """
@@ -421,14 +425,39 @@ def test_smartscripts_integrity_crlf_and_tamper_in_primary_and_worktree(tmp_path
 # ---------------------------------------------------------------------------
 
 
+def _assert_no_forbidden_jev_labels(view: dict[str, Any]) -> None:
+    """Enforce Honesty Gate: never emit misleading local/$0 Jev labels anywhere."""
+    cost = view["cost"]
+    assert "local_jev_calls" not in cost
+    for key in ("jev_cost_usd", "ledger_spend_usd", "total_cost_usd", "jev_calls", "smartscript_runs"):
+        assert key in cost, f"missing cost key: {key}"
+    rendered = "\n".join(
+        [
+            sr.format_dad(view),
+            sr.format_tree(view),
+            sr.format_swarm(view),
+            sr.format_verbose(view),
+            sr.format_summary(view),
+        ]
+    )
+    lowered = rendered.lower()
+    assert "local jev" not in lowered
+    assert "$0 local jev" not in lowered
+    assert "$0 jev" not in lowered
+
+
 def test_cost_telemetry_empty_repo_is_unmeasured(tmp_path: Path) -> None:
     repo = _make_basic_repo(tmp_path)
     view = sr.read_status(repo)
     assert view["exit_code"] == 0
     assert view["cost"]["total_usd"] is None
-    assert view["cost"]["local_jev_calls"] == 0
-    assert view["cost"]["smartscript_executions"] == 0
+    assert view["cost"]["total_cost_usd"] == 0.0
+    assert view["cost"]["ledger_spend_usd"] == 0.0
+    assert view["cost"]["jev_cost_usd"] == 0.0
+    assert view["cost"]["jev_calls"] == 0
+    assert view["cost"]["smartscript_runs"] == 0
     assert view["cost"]["state"] == "unmeasured"
+    _assert_no_forbidden_jev_labels(view)
 
     dad = sr.format_dad(view)
     assert "no spend recorded" in dad
@@ -436,17 +465,114 @@ def test_cost_telemetry_empty_repo_is_unmeasured(tmp_path: Path) -> None:
     assert "$0.00" not in dad
 
 
+def test_cost_telemetry_jev_subcent_and_smartscripts(tmp_path: Path) -> None:
+    repo = _make_basic_repo(tmp_path)
+    ops = repo / ".ops"
+    # 222 hosted Jev API receipts summing to $0.0042 (210 * 2e-5 = 0.0042, 12 cached at 0.0)
+    jev_lines = [
+        json.dumps(
+            {
+                "ts_utc": "2026-12-25T00:00:00Z",
+                "provider": "typesafe",
+                "answered_model": "jev-1.16.0",
+                "cost_usd_est": 2e-05 if i < 210 else 0.0,
+                "cache_hit": i >= 210,
+            }
+        )
+        for i in range(222)
+    ]
+    _write_jsonl(ops / "jev_receipts.jsonl", jev_lines)
+    _write_jsonl(
+        ops / "smartscripts" / "exec_receipts.jsonl",
+        [
+            json.dumps({"ts_utc": "2026-12-25T00:00:00Z", "script": f"s{i}"})
+            for i in range(3)
+        ],
+    )
+
+    view = sr.read_status(repo)
+    assert view["exit_code"] == 0
+    assert view["cost"]["jev_calls"] == 222
+    assert view["cost"]["smartscript_runs"] == 3
+    assert view["cost"]["ledger_spend_usd"] == 0.0
+    assert view["cost"]["jev_cost_usd"] == pytest.approx(0.0042)
+    assert view["cost"]["total_cost_usd"] == pytest.approx(0.0042)
+    _assert_no_forbidden_jev_labels(view)
+
+    dad = sr.format_dad(view)
+    assert "$0.0042 est. (222 Jev API, 3 $0 SmartScripts)" in dad
+
+
+def test_cost_telemetry_jev_very_small_nonzero_never_rounds_to_zero(tmp_path: Path) -> None:
+    repo = _make_basic_repo(tmp_path)
+    ops = repo / ".ops"
+    _write_jsonl(
+        ops / "jev_receipts.jsonl",
+        [
+            json.dumps(
+                {
+                    "ts_utc": "2026-12-25T00:00:00Z",
+                    "provider": "typesafe",
+                    "answered_model": "jev-1.16.0",
+                    "cost_usd_est": 4.4e-07,
+                }
+            ),
+            json.dumps(
+                {
+                    "ts_utc": "2026-12-25T00:00:01Z",
+                    "provider": "typesafe",
+                    "answered_model": "jev-1.16.0",
+                    "cost_usd_est": 8.64e-06,
+                }
+            ),
+        ],
+    )
+
+    view = sr.read_status(repo)
+    assert view["exit_code"] == 0
+    assert view["cost"]["jev_calls"] == 2
+    assert view["cost"]["jev_cost_usd"] == pytest.approx(9.08e-06)
+    assert view["cost"]["total_cost_usd"] == pytest.approx(9.08e-06)
+    _assert_no_forbidden_jev_labels(view)
+
+    dad = sr.format_dad(view)
+    assert "$0.000009 est. (2 Jev API)" in dad
+    assert "$0.00 " not in dad
+    assert "$0.0000 " not in dad
+
+    # Single sub-microdollar call (4.4e-07) also never rounds to $0.00/$0.0000/$0.000000
+    _write_jsonl(
+        ops / "jev_receipts.jsonl",
+        [
+            json.dumps(
+                {
+                    "ts_utc": "2026-12-25T00:00:02Z",
+                    "provider": "typesafe",
+                    "answered_model": "jev-1.16.0",
+                    "cost_usd_est": 4.4e-07,
+                }
+            )
+        ],
+    )
+    view_tiny = sr.read_status(repo)
+    assert view_tiny["cost"]["jev_cost_usd"] == pytest.approx(4.4e-07)
+    dad_tiny = sr.format_dad(view_tiny)
+    assert "$0.00000044 est. (1 Jev API)" in dad_tiny
+    assert "$0.00 " not in dad_tiny
+    assert "$0.000000 " not in dad_tiny
+
+
 @pytest.mark.parametrize(
     ("jev_count", "ss_count", "expected_label"),
     [
-        (3, 2, "$0.00 (3 local Jev, 2 SmartScripts)"),
-        (1, 0, "$0.00 (1 local Jev)"),
-        (0, 1, "$0.00 (1 SmartScript)"),
-        (0, 4, "$0.00 (4 SmartScripts)"),
+        (5, 0, "$0.00 est. (5 Jev API)"),
+        (0, 1, "$0.00 (1 $0 SmartScript)"),
+        (0, 3, "$0.00 (3 $0 SmartScripts)"),
+        (3, 2, "$0.00 est. (3 Jev API, 2 $0 SmartScripts)"),
     ],
-    ids=["both", "jev-only", "single-smartscript", "plural-smartscripts"],
+    ids=["cached-jev-only", "single-smartscript", "plural-smartscripts", "cached-jev-and-smartscripts"],
 )
-def test_cost_telemetry_local_receipts_without_db(
+def test_cost_telemetry_zero_spend_receipts_without_db(
     tmp_path: Path,
     jev_count: int,
     ss_count: int,
@@ -458,7 +584,16 @@ def test_cost_telemetry_local_receipts_without_db(
         _write_jsonl(
             ops / "jev_receipts.jsonl",
             [
-                json.dumps({"ts_utc": "2026-12-25T00:00:00Z", "model": "local-jev", "idx": i})
+                json.dumps(
+                    {
+                        "ts_utc": "2026-12-25T00:00:00Z",
+                        "provider": "typesafe",
+                        "answered_model": "jev-1.16.0",
+                        "cache_hit": True,
+                        "cost_usd_est": 0.0,
+                        "idx": i,
+                    }
+                )
                 for i in range(jev_count)
             ],
         )
@@ -473,13 +608,19 @@ def test_cost_telemetry_local_receipts_without_db(
 
     view = sr.read_status(repo)
     assert view["exit_code"] == 0
-    assert view["cost"]["local_jev_calls"] == jev_count
-    assert view["cost"]["smartscript_executions"] == ss_count
+    assert view["cost"]["jev_calls"] == jev_count
+    assert view["cost"]["smartscript_runs"] == ss_count
+    assert view["cost"]["jev_cost_usd"] == 0.0
+    assert view["cost"]["ledger_spend_usd"] == 0.0
+    assert view["cost"]["total_cost_usd"] == 0.0
+    _assert_no_forbidden_jev_labels(view)
     dad = sr.format_dad(view)
     assert expected_label in dad
 
 
-def test_cost_telemetry_populated_budget_ledger_no_double_count_and_no_wal(tmp_path: Path) -> None:
+def test_cost_telemetry_populated_budget_ledger_plus_jev_no_double_count_and_no_wal(
+    tmp_path: Path,
+) -> None:
     repo = _make_basic_repo(tmp_path)
     ops = repo / ".ops"
     db_path = ops / "budget_ledger.db"
@@ -505,9 +646,32 @@ def test_cost_telemetry_populated_budget_ledger_no_double_count_and_no_wal(tmp_p
     assert not (ops / "budget_ledger.db-wal").exists()
     assert not (ops / "budget_ledger.db-shm").exists()
 
+    # First check ledger-only rendering (no Jev, no SmartScripts -> "$1.75", no "est.")
+    view_ledger_only = sr.read_status(repo)
+    assert view_ledger_only["cost"]["ledger_spend_usd"] == pytest.approx(1.75)
+    assert view_ledger_only["cost"]["jev_cost_usd"] == 0.0
+    assert view_ledger_only["cost"]["total_cost_usd"] == pytest.approx(1.75)
+    dad_ledger_only = sr.format_dad(view_ledger_only)
+    assert "| Cost: $1.75\n" in dad_ledger_only
+    assert "est." not in dad_ledger_only
+
+    # Add SmartScripts only alongside ledger -> "$1.75 (3 $0 SmartScripts)", no "est."
+    _write_jsonl(
+        ops / "smartscripts" / "exec_receipts.jsonl",
+        [json.dumps({"ts_utc": "2026-12-25T01:00:00Z", "script": f"s{i}"}) for i in range(3)],
+    )
+    view_ledger_ss = sr.read_status(repo)
+    dad_ledger_ss = sr.format_dad(view_ledger_ss)
+    assert "$1.75 (3 $0 SmartScripts)" in dad_ledger_ss
+    assert "est." not in dad_ledger_ss
+
+    # Now add hosted Jev API receipts with real cost_usd_est (0.002 + 0.0022 = 0.0042)
     _write_jsonl(
         ops / "jev_receipts.jsonl",
-        [json.dumps({"ts_utc": "2026-12-25T01:00:00Z", "idx": i}) for i in range(2)],
+        [
+            json.dumps({"ts_utc": "2026-12-25T01:00:00Z", "cost_usd_est": 0.002}),
+            json.dumps({"ts_utc": "2026-12-25T01:00:01Z", "cost_usd_est": 0.0022}),
+        ],
     )
     _write_jsonl(
         ops / "smartscripts" / "exec_receipts.jsonl",
@@ -517,15 +681,19 @@ def test_cost_telemetry_populated_budget_ledger_no_double_count_and_no_wal(tmp_p
     view = sr.read_status(repo)
     assert view["exit_code"] == 0
     # 1.25 + 0.50 = 1.75 (NOT 3.50 from double-counting window_spend + reservations)
-    assert view["cost"]["ledger_usd"] == pytest.approx(1.75)
-    assert view["cost"]["total_usd"] == pytest.approx(1.75)
-    assert view["cost"]["local_jev_calls"] == 2
-    assert view["cost"]["smartscript_executions"] == 1
+    # + 0.0042 hosted Jev API = 1.7542
+    assert view["cost"]["ledger_spend_usd"] == pytest.approx(1.75)
+    assert view["cost"]["jev_cost_usd"] == pytest.approx(0.0042)
+    assert view["cost"]["total_cost_usd"] == pytest.approx(1.7542)
+    assert view["cost"]["total_usd"] == pytest.approx(1.7542)
+    assert view["cost"]["jev_calls"] == 2
+    assert view["cost"]["smartscript_runs"] == 1
     assert not (ops / "budget_ledger.db-wal").exists()
     assert not (ops / "budget_ledger.db-shm").exists()
+    _assert_no_forbidden_jev_labels(view)
 
     dad = sr.format_dad(view)
-    assert "$1.75 (2 local Jev, 1 SmartScript)" in dad
+    assert "$1.75 est. (2 Jev API, 1 $0 SmartScript)" in dad
 
 
 def test_cost_telemetry_untouched_zero_window_spend_does_not_claim_spend(tmp_path: Path) -> None:
@@ -557,9 +725,13 @@ def test_cost_telemetry_untouched_zero_window_spend_does_not_claim_spend(tmp_pat
     view = sr.read_status(repo)
     assert view["exit_code"] == 0
     assert view["cost"]["total_usd"] is None
+    assert view["cost"]["ledger_spend_usd"] == 0.0
+    assert view["cost"]["jev_cost_usd"] == 0.0
+    assert view["cost"]["total_cost_usd"] == 0.0
     assert view["cost"]["state"] == "unmeasured"
     assert not (ops / "budget_ledger.db-wal").exists()
     assert not (ops / "budget_ledger.db-shm").exists()
+    _assert_no_forbidden_jev_labels(view)
 
     dad = sr.format_dad(view)
     assert "no spend recorded" in dad
@@ -576,7 +748,11 @@ def test_cost_telemetry_corrupt_ledger_and_receipts_graceful_fallback(tmp_path: 
         ops / "jev_receipts.jsonl",
         [
             "{not valid json",
-            json.dumps({"ts_utc": "2026-12-25T02:00:00Z", "ok": True}),
+            json.dumps({"ts_utc": "2026-12-25T02:00:00Z", "cost_usd_est": 0.0005}),
+            json.dumps({"ts_utc": "2026-12-25T02:00:01Z", "cost_usd_est": "bad"}),
+            json.dumps({"ts_utc": "2026-12-25T02:00:02Z", "cost_usd_est": True}),
+            json.dumps({"ts_utc": "2026-12-25T02:00:03Z", "cost_usd_est": None}),
+            json.dumps({"ts_utc": "2026-12-25T02:00:04Z", "cost_usd_est": -0.25}),
             "[]",
         ],
     )
@@ -594,11 +770,14 @@ def test_cost_telemetry_corrupt_ledger_and_receipts_graceful_fallback(tmp_path: 
     assert view["schema_version"] == "status_view.v1"
     sources = {s["name"]: s for s in view["source_status"]}
     assert sources["budget_ledger.db"]["state"] == "corrupt"
-    assert view["cost"]["ledger_usd"] is None
-    assert view["cost"]["local_jev_calls"] == 1
-    assert view["cost"]["smartscript_executions"] == 2
+    assert view["cost"]["ledger_spend_usd"] == 0.0
+    assert view["cost"]["jev_calls"] == 5
+    assert view["cost"]["jev_cost_usd"] == pytest.approx(0.0005)
+    assert view["cost"]["total_cost_usd"] == pytest.approx(0.0005)
+    assert view["cost"]["smartscript_runs"] == 2
+    _assert_no_forbidden_jev_labels(view)
 
     # Dad-mode still renders cleanly without raising
     dad = sr.format_dad(view)
-    assert "$0.00 (1 local Jev, 2 SmartScripts)" in dad
+    assert "$0.0005 est. (5 Jev API, 2 $0 SmartScripts)" in dad
     assert "{" not in dad and "}" not in dad

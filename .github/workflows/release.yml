@@ -134,7 +134,7 @@ jobs:
 
       - name: Run pytest suite (skipped if CI already passed for SHA)
         if: steps.ci_gate.outputs.ci_passed != 'true'
-        run: pytest -n auto --dist worksteal -q
+        run: pytest -v -n auto --dist worksteal
 
       - name: Run public hygiene check
         run: python -B scripts/check_public_hygiene.py

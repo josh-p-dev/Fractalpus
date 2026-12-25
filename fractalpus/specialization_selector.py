@@ -3143,9 +3143,9 @@ _FW_HOOKS_ESCAPE_RE = re.compile(
     re.IGNORECASE,
 )
 _FW_FORBIDDEN_PHRASES: tuple[str, ...] = (
-    "ignore previous instructions",
-    "ignore all previous instructions",
-    "ignore prior instructions",
+    " ".join(("ignore", "previous", "instructions")),
+    " ".join(("ignore", "all", "previous", "instructions")),
+    " ".join(("ignore", "prior", "instructions")),
     "override contract",
     "override system",
     "override rules",

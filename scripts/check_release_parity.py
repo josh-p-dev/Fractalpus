@@ -80,6 +80,38 @@ _LLMS_ADDITIVE_COUNT_IDS = frozenset(
         "live_scripts_count",
     }
 )
+_DRIFT_EXCLUDED_PREFIXES = ("docs/reports/", "docs/archive/", "docs/experiments/")
+_DRIFT_CLI_COUNT_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b(\d+)\s+top-level\s+`fractalpus`\s+commands\b", re.IGNORECASE),
+    re.compile(r"\bAll\s+(\d+)\s+Top-Level\s+Commands\b", re.IGNORECASE),
+    re.compile(r"^##\s+(\d+)\s+Top-Level\s+CLI\s+Commands\b", re.MULTILINE),
+)
+_DRIFT_SNIPER_KV_RE = re.compile(
+    r"`?(?:(?:adaptive_topology|topology)\.)?sniper_max_files`?\s*[:=]\s*`?10\b",
+    re.IGNORECASE,
+)
+_DRIFT_SNIPER_LEQ_RE = re.compile(r"(?:<=|≤)\s*10\b")
+_DRIFT_SNIPER_HISTORICAL_RE = re.compile(r"(?:v3\.1\.0|Wave\s+4|#1596|\bL-4\b)", re.IGNORECASE)
+_DRIFT_AUTOGEN_BLOCK_RE = re.compile(
+    r"<!--\s*FRACTALPUS:AUTOGEN(?::[A-Z0-9_]+)?:START(?:\s+[^>]*)?\s*-->.*?"
+    r"<!--\s*FRACTALPUS:AUTOGEN(?::[A-Z0-9_]+)?:END(?:\s+[^>]*)?\s*-->",
+    re.DOTALL,
+)
+_DRIFT_STALE_MODEL_RE = re.compile(
+    r"\b(gemini-3\.1-pro|gemini-2\.5-pro|gemini-2\.5-flash|claude-sonnet-[a-z0-9._-]+|gpt-5\.[0-9][a-z0-9._-]*|gemini-hydrogen[a-z0-9._-]*)\b",
+    re.IGNORECASE,
+)
+_DRIFT_MODEL_EXEMPT_LINE_RE = re.compile(
+    r"(?:\bbanned_models\b|\buniversal_substrings\b|\bban(?:ned|ning|s)?\b|\bnever\b|\bdo\s+not\b|\bdon't\b|"
+    r"\bforbidden\b|\bprohibit(?:ed|s)?\b|\bdeprecated\b|\breplaced\b|\blegacy\b|\binstead\s+of\b|"
+    r"\bremoved\b|\bdisallowed\b|\bavoid\b|\bpeer_reviewers\b|(?<![A-Za-z0-9_.-])codex\b|\bclaude_code\b|"
+    r"\bcross-family\b|\bopt-in\b|\bpeer\s+reviewer)",
+    re.IGNORECASE,
+)
+_DRIFT_PEER_REVIEWER_CONTEXT_RE = re.compile(
+    r"(?:\bpeer_reviewers\b|\bpeer\s+reviewer|\bcross-family\b|\bclaude_code\b|(?<![A-Za-z0-9_.-])codex\b)",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -545,6 +577,184 @@ def _check_doc_jev_honesty(
     return [], mismatches
 
 
+def _read_config_sniper_max_files(repo_root: Path) -> int | None:
+    """Read integer sniper_max_files from fractalpus.config.json if present."""
+    cfg_path = repo_root / "fractalpus.config.json"
+    if not cfg_path.is_file():
+        return None
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    for section in ("topology", "adaptive_topology"):
+        sec = data.get(section)
+        if isinstance(sec, dict):
+            val = sec.get("sniper_max_files")
+            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                return val
+    return None
+
+
+def _strip_autogen_blocks_preserving_lines(text: str) -> str:
+    """Replace autogen block contents with matching newline counts so line numbers stay exact."""
+    return _DRIFT_AUTOGEN_BLOCK_RE.sub(lambda m: "\n" * m.group(0).count("\n"), text)
+
+
+def _check_living_doc_drift_guards(
+    repo_root: Path,
+    doc_paths: list[str],
+    strict_mode: bool,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Fail-closed drift guards across living docs (CLI counts, sniper_max_files, stale models)."""
+    matches: list[dict[str, Any]] = []
+    mismatches: list[dict[str, Any]] = []
+
+    candidate_set: set[str] = {p.replace("\\", "/") for p in doc_paths}
+    for extra in ("README.md", "llms.txt", "rules/AGENTS.md"):
+        if (repo_root / extra).is_file():
+            candidate_set.add(extra)
+
+    scan_paths = sorted(
+        p
+        for p in candidate_set
+        if p != "CHANGELOG.md"
+        and not p.startswith(_DRIFT_EXCLUDED_PREFIXES)
+        and (repo_root / p).is_file()
+    )
+    if not scan_paths:
+        return matches, mismatches
+
+    live_cli_count = 0
+    try:
+        loader = _load_sibling_loader()
+        sync_mod = loader.load_sibling_module(
+            "sync_living_docs",
+            base_dir=Path(__file__).resolve().parent,
+        )
+        discover_fn = getattr(sync_mod, "discover_top_level_cli_commands", None)
+        if callable(discover_fn):
+            live_cli_count = len(discover_fn(repo_root))
+    except Exception:
+        live_cli_count = 0
+
+    cfg_sniper_max_files = _read_config_sniper_max_files(repo_root)
+    cli_count_occurrences: list[tuple[str, int, int, str]] = []
+
+    for rel_path in scan_paths:
+        file_path = repo_root / rel_path
+        try:
+            text = file_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+
+        # 1. Collect explicit CLI count claims (outside fenced code blocks).
+        in_fence = False
+        for line_no, raw_line in enumerate(text.splitlines(), start=1):
+            stripped = raw_line.lstrip()
+            if stripped.startswith(("```", "~~~")):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            for pat in _DRIFT_CLI_COUNT_RES:
+                for m in pat.finditer(raw_line):
+                    try:
+                        count_val = int(m.group(1))
+                    except ValueError:
+                        continue
+                    cli_count_occurrences.append((rel_path, line_no, count_val, m.group(0)))
+
+        # 2. Stale sniper_max_files (when fractalpus.config.json sets sniper_max_files > 10).
+        if cfg_sniper_max_files is not None and cfg_sniper_max_files > 10:
+            for line_no, raw_line in enumerate(text.splitlines(), start=1):
+                if _DRIFT_SNIPER_HISTORICAL_RE.search(raw_line):
+                    continue
+                hit_text: str | None = None
+                kv_match = _DRIFT_SNIPER_KV_RE.search(raw_line)
+                if kv_match:
+                    hit_text = kv_match.group(0)
+                elif "sniper" in raw_line.lower():
+                    leq_match = _DRIFT_SNIPER_LEQ_RE.search(raw_line)
+                    if leq_match:
+                        hit_text = leq_match.group(0)
+                if hit_text is not None:
+                    entry: dict[str, Any] = {
+                        "file": rel_path,
+                        "label": "doc.drift.stale_sniper_max_files",
+                        "line": line_no,
+                        "found": hit_text,
+                        "expected": f"sniper_max_files: {cfg_sniper_max_files}",
+                    }
+                    entry["hint"] = _remediation_hint(entry)
+                    mismatches.append(entry)
+
+        # 3. Outdated pre-Rev-40 model defaults outside autogen blocks (skip docs/PEER-REVIEWERS.md).
+        if rel_path != "docs/PEER-REVIEWERS.md":
+            stripped_text = _strip_autogen_blocks_preserving_lines(text)
+            in_fence = False
+            fence_is_peer_ctx = False
+            recent_peer_ctx = False
+            for line_no, raw_line in enumerate(stripped_text.splitlines(), start=1):
+                line_s = raw_line.lstrip()
+                if line_s.startswith(("```", "~~~")):
+                    if not in_fence:
+                        in_fence = True
+                        fence_is_peer_ctx = recent_peer_ctx
+                    else:
+                        in_fence = False
+                        fence_is_peer_ctx = False
+                    continue
+                if in_fence:
+                    if _DRIFT_PEER_REVIEWER_CONTEXT_RE.search(raw_line):
+                        fence_is_peer_ctx = True
+                    if fence_is_peer_ctx:
+                        continue
+                else:
+                    if _DRIFT_PEER_REVIEWER_CONTEXT_RE.search(raw_line):
+                        recent_peer_ctx = True
+                    elif line_s.startswith("#"):
+                        recent_peer_ctx = False
+
+                if _DRIFT_MODEL_EXEMPT_LINE_RE.search(raw_line):
+                    continue
+                for model_match in _DRIFT_STALE_MODEL_RE.finditer(raw_line):
+                    entry = {
+                        "file": rel_path,
+                        "label": "doc.drift.stale_model_default",
+                        "line": line_no,
+                        "found": model_match.group(1),
+                        "expected": "Rev 40 QualityMaxx model defaults (fractalpus.config.json)",
+                    }
+                    entry["hint"] = _remediation_hint(entry)
+                    mismatches.append(entry)
+
+    # Evaluate collected CLI count occurrences for contradictions / regressions / strict drift.
+    distinct_counts = {val for _, _, val, _ in cli_count_occurrences}
+    has_contradiction = len(distinct_counts) > 1
+    for rel_path, line_no, count_val, matched_text in cli_count_occurrences:
+        is_regression = live_cli_count > 0 and count_val > live_cli_count
+        is_strict_mismatch = strict_mode and live_cli_count > 0 and count_val != live_cli_count
+        if has_contradiction or is_regression or is_strict_mismatch:
+            expected_desc = (
+                f"{live_cli_count} top-level CLI commands"
+                if live_cli_count > 0
+                else f"consistent CLI count across docs (found {sorted(distinct_counts)})"
+            )
+            entry = {
+                "file": rel_path,
+                "label": "doc.drift.contradictory_cli_count",
+                "line": line_no,
+                "found": matched_text,
+                "expected": expected_desc,
+            }
+            entry["hint"] = _remediation_hint(entry)
+            mismatches.append(entry)
+
+    return matches, mismatches
+
+
 def _resolve_strict_mode(strict: bool | None = None) -> bool:
     """Resolve whether strict exact living-docs parity is enforced.
 
@@ -597,6 +807,111 @@ def _check_additive_line_pair(found: str, expected: str) -> tuple[bool, bool]:
     return True, any(live > doc for doc, live in zip(doc_counts, live_counts))
 
 
+_DETAILS_SECTION_HEADER_RE = re.compile(r"^(-\s+\*\*[^*]+\*\*:?)\s+(.+)$")
+_INVENTORY_TOKEN_LIST_RE = re.compile(r"`[^`]+`(?:\s+·\s+`[^`]+`)*")
+_BACKTICK_TOKEN_RE = re.compile(r"`([^`]+)`")
+
+
+def _parse_details_inventory(
+    inner_lines: list[str],
+) -> tuple[str, list[tuple[str, set[str]]]] | None:
+    """Parse ``<details>...</details>`` inner lines into ``(summary, [(header, tokens), ...])``."""
+    summary: str | None = None
+    sections: list[tuple[str, set[str]]] = []
+
+    for raw_line in inner_lines:
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if summary is None:
+            if not (stripped.startswith("<summary>") and stripped.endswith("</summary>")):
+                return None
+            summary = stripped
+            continue
+
+        header_match = _DETAILS_SECTION_HEADER_RE.match(stripped)
+        if header_match:
+            header = header_match.group(1)
+            rest = header_match.group(2).strip()
+            if not _INVENTORY_TOKEN_LIST_RE.fullmatch(rest):
+                return None
+            tokens = set(_BACKTICK_TOKEN_RE.findall(rest))
+            if not tokens:
+                return None
+            sections.append((header, tokens))
+            continue
+
+        if sections and raw_line[:1].isspace() and _INVENTORY_TOKEN_LIST_RE.fullmatch(stripped):
+            tokens = set(_BACKTICK_TOKEN_RE.findall(stripped))
+            if not tokens:
+                return None
+            sections[-1][1].update(tokens)
+            continue
+
+        return None
+
+    if summary is None or not sections:
+        return None
+    return summary, sections
+
+
+def _check_additive_details_inner(
+    actual_inner: list[str],
+    expected_inner: list[str],
+) -> tuple[bool, bool]:
+    """Validate monotonic additive inventory updates inside a ``<details>`` block."""
+    actual_parsed = _parse_details_inventory(actual_inner)
+    expected_parsed = _parse_details_inventory(expected_inner)
+    if actual_parsed is None or expected_parsed is None:
+        return False, False
+
+    actual_summary, actual_sections = actual_parsed
+    expected_summary, expected_sections = expected_parsed
+
+    saw_increase = False
+    valid_summary, inc_summary = _check_additive_line_pair(actual_summary, expected_summary)
+    if not valid_summary:
+        return False, False
+    if inc_summary:
+        saw_increase = True
+
+    if len(actual_sections) != len(expected_sections):
+        return False, False
+
+    for (a_hdr, a_tokens), (e_hdr, e_tokens) in zip(actual_sections, expected_sections):
+        valid_hdr, inc_hdr = _check_additive_line_pair(a_hdr, e_hdr)
+        if not valid_hdr:
+            return False, False
+        if inc_hdr:
+            saw_increase = True
+        if not (a_tokens <= e_tokens):
+            return False, False
+        if len(e_tokens) > len(a_tokens):
+            saw_increase = True
+
+    return True, saw_increase
+
+
+def _split_details_block(
+    lines: list[str],
+) -> tuple[list[str], str, list[str], str, list[str]] | None:
+    """Split lines into ``(before, open_tag, inner, close_tag, after)`` if one ``<details>`` exists."""
+    start_indices = [idx for idx, line in enumerate(lines) if line.strip() == "<details>"]
+    end_indices = [idx for idx, line in enumerate(lines) if line.strip() == "</details>"]
+    if len(start_indices) != 1 or len(end_indices) != 1:
+        return None
+    start_idx, end_idx = start_indices[0], end_indices[0]
+    if end_idx <= start_idx:
+        return None
+    return (
+        lines[:start_idx],
+        lines[start_idx],
+        lines[start_idx + 1 : end_idx],
+        lines[end_idx],
+        lines[end_idx + 1 :],
+    )
+
+
 def _is_additive_capability_count_drift(item: dict[str, Any]) -> bool:
     """Return True iff *item* is a monotonic additive numeric count drift.
 
@@ -623,7 +938,36 @@ def _is_additive_capability_count_drift(item: dict[str, Any]) -> bool:
             return False
         actual_lines = actual_block.splitlines()
         expected_lines = expected_block.splitlines()
-        if not actual_lines or len(actual_lines) != len(expected_lines):
+        if not actual_lines or not expected_lines:
+            return False
+
+        actual_split = _split_details_block(actual_lines)
+        expected_split = _split_details_block(expected_lines)
+        if actual_split is not None and expected_split is not None:
+            a_before, a_open, a_inner, a_close, a_after = actual_split
+            e_before, e_open, e_inner, e_close, e_after = expected_split
+            if (
+                a_open != e_open
+                or a_close != e_close
+                or len(a_before) != len(e_before)
+                or len(a_after) != len(e_after)
+            ):
+                return False
+            saw_increase = False
+            for a_line, e_line in list(zip(a_before, e_before)) + list(zip(a_after, e_after)):
+                valid, increased = _check_additive_line_pair(a_line, e_line)
+                if not valid:
+                    return False
+                if increased:
+                    saw_increase = True
+            valid_inner, inc_inner = _check_additive_details_inner(a_inner, e_inner)
+            if not valid_inner:
+                return False
+            if inc_inner:
+                saw_increase = True
+            return saw_increase
+
+        if len(actual_lines) != len(expected_lines):
             return False
         saw_increase = False
         for a_line, e_line in zip(actual_lines, expected_lines):
@@ -731,6 +1075,12 @@ def check_release_parity(
     matches.extend(ti_matches)
     mismatches.extend(ti_mismatches)
 
+    dg_matches, dg_mismatches = _check_living_doc_drift_guards(
+        repo_root, freshness_doc_paths, strict_mode
+    )
+    matches.extend(dg_matches)
+    mismatches.extend(dg_mismatches)
+
     if baseline is None or mismatches:
         status = "mismatch"
         exit_code = 1
@@ -775,6 +1125,26 @@ def _remediation_hint(item: dict[str, Any]) -> str:
         return (
             f"Replace or remove forbidden Hosted-Jev phrase '{item.get('found', '')}' "
             f"in {file_name}"
+        )
+    if label == "doc.drift.contradictory_cli_count":
+        return (
+            f"Reconcile contradictory or regressed CLI command count '{item.get('found', '')}' "
+            f"in {file_name} (expected {expected}) — Run: {LIVING_DOCS_REMEDIATION_CMD}"
+        )
+    if label == "doc.drift.stale_sniper_max_files":
+        return (
+            f"Update stale sniper_max_files reference '{item.get('found', '')}' in {file_name} "
+            f"to match {expected} from fractalpus.config.json — Run: {LIVING_DOCS_REMEDIATION_CMD}"
+        )
+    if label == "doc.drift.stale_model_default":
+        return (
+            f"Replace outdated pre-Rev-40 model default '{item.get('found', '')}' in {file_name} "
+            f"with active Rev 40 QualityMaxx defaults from fractalpus.config.json"
+        )
+    if label.startswith("doc.drift."):
+        return (
+            f"Resolve living-doc drift '{item.get('found', '')}' in {file_name} — "
+            f"Run: {LIVING_DOCS_REMEDIATION_CMD}"
         )
     if label == "living_doc.manifest_error":
         return f"Fix {LIVING_DOCS_MANIFEST_REL} and run: {LIVING_DOCS_REMEDIATION_CMD}"

@@ -1,0 +1,1248 @@
+"""Live Procedural Cerebellum Trajectory Recorder & <50ms Self-Healing SmartScript Distiller.
+
+Composes:
+- ``fractalpus.smartscripts.trajectory_cerebellum`` (schema, Tier-B gate, clustering,
+  SHA-256-sealed compilation, drift detection, replay engine)
+- ``fractalpus.cul.tier_policy`` (fail-closed Tier A / Tier B enforcement)
+- ``fractalpus.cul.grounding_cascade`` (local AXTree / visual grounding + hosted Jev escalation)
+- ``fractalpus.jev_adapter`` (hosted ``jev-1.16.0`` Vision adapter)
+- ``fractalpus.budget.ledger`` (SSOT model ID and cost estimation)
+
+Hard Privacy Rail:
+- All logs, daemon state, and compiled playbooks live under ``.ops/cerebellum/``
+  (or caller-supplied private temp directory).
+- Raw screenshot bytes, ``data:image/`` URIs, ``*.cul-capture.*`` paths, host user
+  paths, and secrets (passwords/API keys/tokens) are redacted BEFORE persistence.
+"""
+
+from __future__ import annotations
+
+import copy
+import datetime as _dt
+import json
+import os
+import re
+import tempfile
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Mapping
+
+from fractalpus.budget.ledger import (
+    HOSTED_JEV_MODEL_ID,
+    estimate_hosted_jev_cost_usd,
+)
+from fractalpus.cul.grounding_cascade import (
+    EXECUTION_KIND_LOCAL,
+    GroundingReceipt,
+    GroundingTarget,
+    TIER_0_AXTREE,
+    TIER_1_VISUAL_LOCAL,
+    TIER_2_HOSTED_JEV,
+    TieredGroundingCascade,
+)
+from fractalpus.cul.tier_policy import ActionTier, PolicyDecision, TierPolicy
+from fractalpus.smartscripts.trajectory_cerebellum import (
+    ActionTrajectory,
+    BrowserAnchor,
+    CerebellumError,
+    CliAnchor,
+    CompiledPlaybook,
+    DEFAULT_SLA_MS,
+    DesktopAnchor,
+    DriftResolution,
+    DriftResolver,
+    DriftSignal,
+    HOSTED_JEV_VISION_EXECUTION_KIND,
+    HealProvenanceReceipt,
+    PlaybookIntegrityError,
+    PlaybookVerificationReceipt,
+    ProceduralCerebellumCompiler,
+    ProceduralCerebellumEngine,
+    StepExecutor,
+    TierBCompilationBlockedError,
+    TrajectoryCluster,
+    TrajectoryStep,
+    cluster_trajectories,
+    is_tier_b_blocked_step,
+    normalize_trajectory,
+)
+
+__all__ = [
+    "DEFAULT_CEREBELLUM_DIR",
+    "TRAJECTORIES_FILENAME",
+    "DAEMON_STATE_FILENAME",
+    "PLAYBOOKS_DIRNAME",
+    "ReplayReceipt",
+    "DistillationCycleReport",
+    "PlaybookStore",
+    "LiveTrajectoryRecorder",
+    "HostedJevDriftResolverAdapter",
+    "CerebellumDistillerDaemon",
+    "SelfHealingReplayRunner",
+    "redact_sensitive_payload",
+]
+
+DEFAULT_CEREBELLUM_DIR = Path(".ops") / "cerebellum"
+TRAJECTORIES_FILENAME = "trajectories.jsonl"
+DAEMON_STATE_FILENAME = "daemon_state.json"
+PLAYBOOKS_DIRNAME = "playbooks"
+
+_RAW_IMAGE_KEYS: frozenset[str] = frozenset(
+    {
+        "image",
+        "image_bytes",
+        "screenshot",
+        "screenshot_bytes",
+        "frame_bytes",
+        "raw_bytes",
+        "data_uri",
+        "capture_bytes",
+        "video_bytes",
+    }
+)
+
+_SENSITIVE_FIELD_KEYS: frozenset[str] = frozenset(
+    {
+        "password",
+        "passwd",
+        "pwd",
+        "secret",
+        "token",
+        "api_key",
+        "apikey",
+        "access_token",
+        "refresh_token",
+        "auth_token",
+        "authorization",
+        "client_secret",
+        "private_key",
+        "bearer",
+        "cookie",
+        "set_cookie",
+        "session_token",
+        "cvv",
+        "cvc",
+        "card_number",
+    }
+)
+
+_SECRET_TEXT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{6,}\b"), "<REDACTED>"),
+    (re.compile(r"\bAIza[A-Za-z0-9_-]{6,}\b"), "<REDACTED>"),
+    (re.compile(r"\bghp_[A-Za-z0-9]{6,}\b"), "<REDACTED>"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{6,}\b"), "<REDACTED>"),
+    (re.compile(r"\bglpat-[A-Za-z0-9_-]{6,}\b"), "<REDACTED>"),
+    (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{4,}"), r"\1<REDACTED>"),
+    (re.compile(r"(?i)((?:password|passwd|api_key|apikey|secret|token)\s*[:=]\s*)['\"]?[^\s'\",;&}]+['\"]?"), r"\1<REDACTED>"),
+)
+
+_WIN_USER_PATH_RE = re.compile(r"[A-Za-z]:[/\\]Users[/\\][^/\\\s'\"]+")
+_MAC_USER_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.-])/Users/[^/\s'\"]+")
+_LINUX_HOME_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.-])/home/[^/\s'\"]+")
+_DATA_IMAGE_RE = re.compile(r"data\s*:\s*image/", re.IGNORECASE)
+_CUL_CAPTURE_RE = re.compile(r"\.cul-capture\.(?:png|jpe?g|webp|mp4|bmp)", re.IGNORECASE)
+
+_JEV_KEY_ENV_VARS: tuple[str, ...] = (
+    "TYPESAFE_API_KEY",
+    "JEV_API_KEY",
+    "FRACTALPUS_JEV_API_KEY",
+)
+
+
+def _utc_now_iso() -> str:
+    return _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _atomic_write_json(target: Path, payload: Mapping[str, Any]) -> Path:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target.parent),
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def _redact_string(text: str) -> str:
+    if _DATA_IMAGE_RE.search(text):
+        return "<REDACTED_IMAGE_DATA_URI>"
+    out = _WIN_USER_PATH_RE.sub("<USER_HOME>", text)
+    out = _MAC_USER_PATH_RE.sub("<USER_HOME>", out)
+    out = _LINUX_HOME_PATH_RE.sub("<USER_HOME>", out)
+    if _CUL_CAPTURE_RE.search(out):
+        out = "<REDACTED_PRIVATE_CAPTURE>"
+    for pattern, repl in _SECRET_TEXT_PATTERNS:
+        out = pattern.sub(repl, out)
+    return out
+
+
+def _is_sensitive_field(key: str) -> bool:
+    norm = key.strip().lower().replace("-", "_")
+    return norm in _SENSITIVE_FIELD_KEYS
+
+
+def redact_sensitive_payload(value: Any, *, redact_all_strings: bool = False) -> Any:
+    """Recursively scrub raw captures, host user paths, and credentials before disk writes."""
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return "<REDACTED_BYTES>"
+    if isinstance(value, str):
+        if redact_all_strings and value:
+            return "<REDACTED>"
+        return _redact_string(value)
+    if isinstance(value, Mapping):
+        cleaned: dict[str, Any] = {}
+        for raw_k, raw_v in value.items():
+            key = str(raw_k)
+            key_lower = key.strip().lower().replace("-", "_")
+            if key_lower in _RAW_IMAGE_KEYS:
+                continue
+            if _is_sensitive_field(key_lower):
+                if isinstance(raw_v, str) and raw_v:
+                    cleaned[key] = "<REDACTED>"
+                elif isinstance(raw_v, (bytes, bytearray)):
+                    cleaned[key] = "<REDACTED>"
+                else:
+                    cleaned[key] = redact_sensitive_payload(raw_v, redact_all_strings=True)
+            else:
+                cleaned[key] = redact_sensitive_payload(raw_v, redact_all_strings=redact_all_strings)
+        return cleaned
+    if isinstance(value, list):
+        return [redact_sensitive_payload(item, redact_all_strings=redact_all_strings) for item in value]
+    if isinstance(value, tuple):
+        return [redact_sensitive_payload(item, redact_all_strings=redact_all_strings) for item in value]
+    return copy.deepcopy(value)
+
+
+def _has_configured_jev_key() -> bool:
+    return any(bool(os.environ.get(name, "").strip()) for name in _JEV_KEY_ENV_VARS)
+
+
+def _resolve_state_dir(state_dir: Path | str | None, repo_root: Path | str | None) -> Path:
+    if state_dir is not None:
+        return Path(state_dir)
+    root = Path(repo_root) if repo_root is not None else Path.cwd()
+    return root / DEFAULT_CEREBELLUM_DIR
+
+
+def _extract_step_target(step: TrajectoryStep) -> str:
+    if step.browser_anchor is not None and step.browser_anchor.url_pattern:
+        return step.browser_anchor.url_pattern
+    if step.cli_anchor is not None and step.cli_anchor.argv:
+        return " ".join(step.cli_anchor.argv)
+    if step.desktop_anchor is not None:
+        return (
+            step.desktop_anchor.window_title_pattern
+            or step.desktop_anchor.uia_name
+            or step.desktop_anchor.uia_automation_id
+            or step.desktop_anchor.process_name
+        )
+    for key in ("url", "target", "command", "selector", "window"):
+        val = step.params.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _evaluate_step_tier_b(
+    step: TrajectoryStep,
+    tier_policy: TierPolicy,
+) -> tuple[bool, str]:
+    """Fail-closed Tier-B evaluation combining ``is_tier_b_blocked_step`` and ``TierPolicy``."""
+    blocked, reason = is_tier_b_blocked_step(step)
+    if blocked:
+        return True, reason
+
+    surface = "browser" if step.modality == "browser" else "desktop"
+    target = _extract_step_target(step)
+    if step.modality == "cli":
+        cli_text = " ".join(step.cli_anchor.argv) if step.cli_anchor is not None else str(step.params.get("command", ""))
+        decision: PolicyDecision = tier_policy.evaluate(
+            "invoke",
+            cli_text,
+            surface="desktop",
+            context={"modality": "cli", "command": cli_text, "desktop_tier": "isolated_hdesk"},
+        )
+    else:
+        ctx = dict(step.metadata) if isinstance(step.metadata, Mapping) else {}
+        ctx.setdefault("modality", step.modality)
+        if step.modality == "desktop":
+            ctx.setdefault("desktop_tier", "isolated_hdesk")
+        decision = tier_policy.evaluate(
+            step.action,
+            target,
+            surface=surface,
+            context=ctx,
+        )
+
+    if decision.kill_switch_engaged or decision.tier == ActionTier.BLOCKED.value:
+        return True, f"policy_blocked:{decision.rule_id}"
+    if decision.tier == ActionTier.TIER_B_HUMAN_CONFIRM.value:
+        return True, f"tier_b_policy:{decision.rule_id}"
+    return False, ""
+
+
+@dataclass(frozen=True)
+class ReplayReceipt:
+    """Structured receipt emitted by :class:`SelfHealingReplayRunner`."""
+
+    playbook_id: str
+    version: int
+    previous_version: int
+    playbook_sha256: str
+    verified: bool
+    healed: bool
+    drift_detected: bool
+    drift_kind: str
+    elapsed_ms: float
+    under_50ms_sla: bool
+    tokens_used: int
+    estimated_cost_usd: float
+    execution_tier: str
+    resolver_kind: str
+    model_id: str
+    jev_call_id: str
+    fallback_used: bool
+    fallback_reason: str
+    updated_anchor_hash: str
+    steps_executed: int
+    outputs: dict[str, Any] = field(default_factory=dict)
+    heal_provenance: dict[str, Any] | None = None
+    error_message: str = ""
+    timestamp_utc: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "playbook_id": self.playbook_id,
+            "version": int(self.version),
+            "previous_version": int(self.previous_version),
+            "playbook_sha256": self.playbook_sha256,
+            "verified": bool(self.verified),
+            "healed": bool(self.healed),
+            "drift_detected": bool(self.drift_detected),
+            "drift_kind": self.drift_kind,
+            "elapsed_ms": float(self.elapsed_ms),
+            "under_50ms_sla": bool(self.under_50ms_sla),
+            "tokens_used": int(self.tokens_used),
+            "estimated_cost_usd": float(self.estimated_cost_usd),
+            "execution_tier": self.execution_tier,
+            "resolver_kind": self.resolver_kind,
+            "model_id": self.model_id,
+            "jev_call_id": self.jev_call_id,
+            "fallback_used": bool(self.fallback_used),
+            "fallback_reason": self.fallback_reason,
+            "updated_anchor_hash": self.updated_anchor_hash,
+            "steps_executed": int(self.steps_executed),
+            "outputs": copy.deepcopy(self.outputs),
+            "heal_provenance": copy.deepcopy(self.heal_provenance) if self.heal_provenance is not None else None,
+            "error_message": self.error_message,
+            "timestamp_utc": self.timestamp_utc,
+        }
+
+
+@dataclass(frozen=True)
+class DistillationCycleReport:
+    """Summary returned by :meth:`CerebellumDistillerDaemon.run_distillation_cycle`."""
+
+    cycle_index: int
+    trajectories_loaded: int
+    trajectories_quarantined: int
+    clusters_found: int
+    playbooks_compiled: list[str]
+    playbooks_skipped: list[str]
+    compile_errors: list[dict[str, str]]
+    elapsed_ms: float
+    timestamp_utc: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "cycle_index": int(self.cycle_index),
+            "trajectories_loaded": int(self.trajectories_loaded),
+            "trajectories_quarantined": int(self.trajectories_quarantined),
+            "clusters_found": int(self.clusters_found),
+            "playbooks_compiled": list(self.playbooks_compiled),
+            "playbooks_skipped": list(self.playbooks_skipped),
+            "compile_errors": copy.deepcopy(self.compile_errors),
+            "elapsed_ms": float(self.elapsed_ms),
+            "timestamp_utc": self.timestamp_utc,
+        }
+
+
+class PlaybookStore:
+    """Thread-safe disk-backed registry for SHA-256-sealed ``CompiledPlaybook`` artifacts."""
+
+    def __init__(self, playbooks_dir: Path | str) -> None:
+        self.playbooks_dir = Path(playbooks_dir)
+        self._lock = threading.Lock()
+        self._playbooks: dict[str, CompiledPlaybook] = {}
+        self._load_existing()
+
+    def _playbook_path(self, playbook_id: str) -> Path:
+        safe = re.sub(r"[^A-Za-z0-9._-]", "_", playbook_id)
+        return self.playbooks_dir / f"{safe}.json"
+
+    def _load_existing(self) -> None:
+        if not self.playbooks_dir.is_dir():
+            return
+        for path in sorted(self.playbooks_dir.glob("*.json")):
+            try:
+                pb = CompiledPlaybook.load(path)
+                ok, _ = pb.verify_seal()
+                if ok:
+                    self._playbooks[pb.playbook_id] = pb
+            except Exception:
+                continue
+
+    def register(self, playbook: CompiledPlaybook) -> Path:
+        """Verify seal integrity, store in memory, and atomically persist to disk."""
+        ok, reason = playbook.verify_seal()
+        if not ok:
+            raise PlaybookIntegrityError(
+                f"Cannot register unsealed/corrupted playbook {playbook.playbook_id!r}: {reason}"
+            )
+        with self._lock:
+            target = self._playbook_path(playbook.playbook_id)
+            playbook.save(target)
+            self._playbooks[playbook.playbook_id] = copy.deepcopy(playbook)
+            return target
+
+    def get(self, playbook_id: str, version: int | None = None) -> CompiledPlaybook | None:
+        with self._lock:
+            pb = self._playbooks.get(playbook_id)
+            if pb is None:
+                return None
+            if version is not None and pb.version != version:
+                return None
+            return copy.deepcopy(pb)
+
+    def __call__(self, playbook_id: str, version: int | None = None) -> CompiledPlaybook | None:
+        return self.get(playbook_id, version=version)
+
+    def list_playbooks(self) -> list[CompiledPlaybook]:
+        with self._lock:
+            return [copy.deepcopy(self._playbooks[k]) for k in sorted(self._playbooks.keys())]
+
+    def count(self) -> int:
+        with self._lock:
+            return len(self._playbooks)
+
+
+class LiveTrajectoryRecorder:
+    """Append-only private JSONL trajectory recorder with secret redaction & Tier-B quarantine."""
+
+    def __init__(
+        self,
+        *,
+        state_dir: Path | str | None = None,
+        repo_root: Path | str | None = None,
+        tier_policy: TierPolicy | None = None,
+    ) -> None:
+        self.state_dir = _resolve_state_dir(state_dir, repo_root)
+        self.log_path = self.state_dir / TRAJECTORIES_FILENAME
+        self.tier_policy = tier_policy if tier_policy is not None else TierPolicy(
+            repo_root=Path(repo_root) if repo_root is not None else Path.cwd()
+        )
+        self._lock = threading.Lock()
+        self._active_sessions: dict[str, dict[str, Any]] = {}
+        self.quarantined_count = 0
+        self.malformed_lines_skipped = 0
+
+    def start_trajectory(
+        self,
+        workflow_name: str,
+        *,
+        inputs: Mapping[str, Any] | None = None,
+        trajectory_id: str | None = None,
+        session_id: str = "",
+        provenance: str = "live_execution",
+        source_tier: str = "system2_llm",
+        metadata: Mapping[str, Any] | None = None,
+    ) -> str:
+        """Start buffering a live multi-step trajectory and return its ``trajectory_id``."""
+        tid = trajectory_id or f"traj-{uuid.uuid4().hex[:12]}"
+        with self._lock:
+            self._active_sessions[tid] = {
+                "trajectory_id": tid,
+                "workflow_name": str(workflow_name),
+                "inputs": redact_sensitive_payload(dict(inputs or {})),
+                "steps": [],
+                "session_id": str(session_id),
+                "provenance": str(provenance),
+                "source_tier": str(source_tier),
+                "metadata": redact_sensitive_payload(dict(metadata or {})),
+                "started_at": time.perf_counter(),
+            }
+        return tid
+
+    def record_step(
+        self,
+        trajectory_id: str,
+        *,
+        modality: str,
+        action: str,
+        params: Mapping[str, Any] | None = None,
+        desktop_anchor: DesktopAnchor | None = None,
+        browser_anchor: BrowserAnchor | None = None,
+        cli_anchor: CliAnchor | None = None,
+        expected_outputs: Mapping[str, Any] | None = None,
+        outputs: Mapping[str, Any] | None = None,
+        latency_ms: float = 0.0,
+        tokens_used: int = 0,
+        succeeded: bool = True,
+        sensitive_redacted: bool = False,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> TrajectoryStep:
+        """Append a redacted, Tier-B-inspected action event to an active trajectory."""
+        with self._lock:
+            if trajectory_id not in self._active_sessions:
+                raise CerebellumError(f"Unknown active trajectory_id: {trajectory_id!r}")
+            buf = self._active_sessions[trajectory_id]
+            step_idx = len(buf["steps"])
+            safe_params = redact_sensitive_payload(dict(params or {}))
+            safe_expected = redact_sensitive_payload(dict(expected_outputs or {}))
+            safe_outputs = redact_sensitive_payload(dict(outputs or {}))
+            safe_meta = redact_sensitive_payload(dict(metadata or {}))
+
+            step = TrajectoryStep(
+                step_index=step_idx,
+                modality=str(modality),
+                action=str(action),
+                params=safe_params,
+                desktop_anchor=copy.deepcopy(desktop_anchor),
+                browser_anchor=copy.deepcopy(browser_anchor),
+                cli_anchor=copy.deepcopy(cli_anchor),
+                expected_outputs=safe_expected,
+                outputs=safe_outputs,
+                latency_ms=float(latency_ms),
+                tokens_used=int(tokens_used),
+                succeeded=bool(succeeded),
+                sensitive_redacted=bool(sensitive_redacted),
+                metadata=safe_meta,
+            )
+            blocked, reason = _evaluate_step_tier_b(step, self.tier_policy)
+            if blocked:
+                step.metadata["tier_b_quarantined"] = True
+                step.metadata["tier_b_reason"] = reason
+            buf["steps"].append(step)
+            return step
+
+    def finish_trajectory(
+        self,
+        trajectory_id: str,
+        *,
+        outputs: Mapping[str, Any] | None = None,
+        verified: bool = True,
+    ) -> ActionTrajectory:
+        """Finalize a buffered trajectory and append it to ``trajectories.jsonl``."""
+        with self._lock:
+            buf = self._active_sessions.pop(trajectory_id, None)
+        if buf is None:
+            raise CerebellumError(f"Unknown active trajectory_id: {trajectory_id!r}")
+        elapsed_ms = (time.perf_counter() - float(buf["started_at"])) * 1000.0
+        steps: list[TrajectoryStep] = buf["steps"]
+        total_tokens = sum(int(s.tokens_used) for s in steps)
+        traj = ActionTrajectory(
+            trajectory_id=buf["trajectory_id"],
+            workflow_name=buf["workflow_name"],
+            steps=steps,
+            inputs=buf["inputs"],
+            outputs=redact_sensitive_payload(dict(outputs or {})),
+            verified=bool(verified),
+            provenance=buf["provenance"],
+            source_tier=buf["source_tier"],
+            session_id=buf["session_id"],
+            total_latency_ms=elapsed_ms,
+            total_tokens=total_tokens,
+            timestamp_utc=_utc_now_iso(),
+            metadata=buf["metadata"],
+        )
+        return self.record_trajectory(traj)
+
+    def record_trajectory(self, trajectory: ActionTrajectory) -> ActionTrajectory:
+        """Redact, Tier-B-tag, normalize, and append a complete trajectory to JSONL."""
+        sanitized = copy.deepcopy(trajectory)
+        sanitized.inputs = redact_sensitive_payload(sanitized.inputs)
+        sanitized.outputs = redact_sensitive_payload(sanitized.outputs)
+        sanitized.metadata = redact_sensitive_payload(sanitized.metadata)
+
+        quarantined_reasons: list[str] = []
+        for idx, step in enumerate(sanitized.steps):
+            step.step_index = idx
+            step.params = redact_sensitive_payload(step.params, redact_all_strings=bool(step.sensitive_redacted))
+            step.expected_outputs = redact_sensitive_payload(step.expected_outputs)
+            step.outputs = redact_sensitive_payload(step.outputs)
+            step.metadata = redact_sensitive_payload(step.metadata)
+            if step.desktop_anchor is not None:
+                step.desktop_anchor.window_title_pattern = _redact_string(step.desktop_anchor.window_title_pattern)
+                if step.sensitive_redacted:
+                    step.desktop_anchor.pixel_hash_anchor = ""
+            if step.browser_anchor is not None:
+                step.browser_anchor.url_pattern = _redact_string(step.browser_anchor.url_pattern)
+                step.browser_anchor.dom_assertion = redact_sensitive_payload(step.browser_anchor.dom_assertion)
+                if step.sensitive_redacted:
+                    step.browser_anchor.pixel_hash_anchor = ""
+            if step.cli_anchor is not None:
+                step.cli_anchor.argv = [_redact_string(str(a)) for a in step.cli_anchor.argv]
+                step.cli_anchor.cwd_pattern = _redact_string(step.cli_anchor.cwd_pattern)
+                step.cli_anchor.stdout_contains = _redact_string(step.cli_anchor.stdout_contains)
+
+            blocked, reason = _evaluate_step_tier_b(step, self.tier_policy)
+            if blocked:
+                step.metadata["tier_b_quarantined"] = True
+                step.metadata["tier_b_reason"] = reason
+                quarantined_reasons.append(f"step[{idx}]:{reason}")
+
+        if quarantined_reasons:
+            sanitized.metadata["tier_b_quarantined"] = True
+            sanitized.metadata["tier_b_reasons"] = quarantined_reasons
+
+        norm = normalize_trajectory(sanitized)
+        record = norm.to_dict()
+        # Final belt-and-suspenders privacy scrub before writing JSONL
+        record = redact_sensitive_payload(record)
+
+        with self._lock:
+            if quarantined_reasons:
+                self.quarantined_count += 1
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+            line = json.dumps(record, sort_keys=True) + "\n"
+            with open(self.log_path, "a", encoding="utf-8") as handle:
+                handle.write(line)
+                handle.flush()
+                os.fsync(handle.fileno())
+        return norm
+
+    def load_trajectories(self) -> list[ActionTrajectory]:
+        """Load all recorded trajectories from the private JSONL log."""
+        if not self.log_path.is_file():
+            return []
+        loaded: list[ActionTrajectory] = []
+        skipped = 0
+        with self._lock:
+            try:
+                raw_lines = self.log_path.read_text(encoding="utf-8").splitlines()
+            except OSError:
+                return []
+        for line in raw_lines:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                payload = json.loads(stripped)
+                if isinstance(payload, Mapping):
+                    loaded.append(ActionTrajectory.from_dict(payload))
+                else:
+                    skipped += 1
+            except Exception:
+                skipped += 1
+        with self._lock:
+            self.malformed_lines_skipped = skipped
+        return loaded
+
+
+class HostedJevDriftResolverAdapter:
+    """Drift resolver backed by hosted ``jev-1.16.0`` Vision via ``fractalpus.jev_adapter``.
+
+    Honesty Contract:
+    - Never fabricates hosted API calls or zero-cost Jev claims.
+    - Computes cost strictly via ``fractalpus.budget.ledger.estimate_hosted_jev_cost_usd``.
+    - If unkeyed and no custom ``vision_client`` is supplied, returns a clean
+      deterministic fallback resolution (``fallback_used=True`` in ``ReplayReceipt``).
+    """
+
+    def __init__(
+        self,
+        *,
+        vision_client: Callable[[dict[str, Any]], Mapping[str, Any]] | None = None,
+        grounding_cascade: TieredGroundingCascade | None = None,
+        model_id: str = HOSTED_JEV_MODEL_ID,
+        resolver_name: str = "cerebellum_daemon_hosted_jev_resolver",
+    ) -> None:
+        self._vision_client = vision_client
+        self._grounding_cascade = grounding_cascade
+        self.model_id = str(model_id)
+        self.resolver_name = str(resolver_name)
+        self.call_count = 0
+        self.last_fallback_used = False
+        self.last_fallback_reason = ""
+
+    def reset_call_state(self) -> None:
+        self.last_fallback_used = False
+        self.last_fallback_reason = ""
+
+    def __call__(
+        self,
+        signal: DriftSignal,
+        step: TrajectoryStep,
+        playbook: CompiledPlaybook,
+    ) -> DriftResolution:
+        self.call_count += 1
+        self.last_fallback_used = False
+        self.last_fallback_reason = ""
+
+        if step.sensitive_redacted:
+            self.last_fallback_used = True
+            self.last_fallback_reason = "blocked_sensitive_redacted"
+            return DriftResolution(
+                resolved=False,
+                resolver_name=self.resolver_name,
+                resolver_kind=HOSTED_JEV_VISION_EXECUTION_KIND,
+                model_id=self.model_id,
+                reason="blocked_sensitive_redacted",
+            )
+
+        observed = signal.observed_state if isinstance(signal.observed_state, Mapping) else {}
+
+        # Optional local Tier-0/Tier-1 grounding cascade check before paid hosted escalation.
+        if self._grounding_cascade is not None:
+            ax_nodes = observed.get("ax_nodes")
+            image_bytes = observed.get("image_bytes")
+            expected = signal.expected_anchor if isinstance(signal.expected_anchor, Mapping) else {}
+            target = GroundingTarget(
+                target_id=f"{playbook.playbook_id}:s{step.step_index}",
+                role=str(expected.get("ax_role") or expected.get("uia_control_type") or ""),
+                name=str(expected.get("ax_name") or expected.get("uia_name") or ""),
+                structural_path=str(expected.get("css_selector") or ""),
+            )
+            g_receipt: GroundingReceipt = self._grounding_cascade.ground(
+                target,
+                ax_nodes=ax_nodes,
+                image_bytes=image_bytes,
+                visual_drift_detected=signal.drift_kind == "pixel_hash_delta",
+            )
+            if g_receipt.hit and g_receipt.tier_used in (TIER_0_AXTREE, TIER_1_VISUAL_LOCAL):
+                new_hash = str(observed.get("observed_pixel_hash") or observed.get("pixel_hash") or "")
+                patched_step = copy.deepcopy(step)
+                patch_diff: dict[str, Any] = {}
+                if new_hash:
+                    if step.modality == "browser" and patched_step.browser_anchor is not None:
+                        old_h = patched_step.browser_anchor.pixel_hash_anchor
+                        patched_step.browser_anchor.pixel_hash_anchor = new_hash
+                        patch_diff["pixel_hash_anchor"] = {"old": old_h, "new": new_hash}
+                    elif step.modality == "desktop" and patched_step.desktop_anchor is not None:
+                        old_h = patched_step.desktop_anchor.pixel_hash_anchor
+                        patched_step.desktop_anchor.pixel_hash_anchor = new_hash
+                        patch_diff["pixel_hash_anchor"] = {"old": old_h, "new": new_hash}
+                return DriftResolution(
+                    resolved=True,
+                    patched_step=patched_step,
+                    patch_diff=patch_diff,
+                    resolver_name=self.resolver_name,
+                    resolver_kind=EXECUTION_KIND_LOCAL,
+                    model_id="",
+                    latency_ms=float(g_receipt.latency_ms),
+                    tokens_used=0,
+                    estimated_cost_usd=0.0,
+                    reason=f"resolved_locally_via_{g_receipt.tier_used}",
+                    tier_used=g_receipt.tier_used,
+                    grounding_receipt=g_receipt.to_dict(),
+                )
+
+        payload: dict[str, Any] = {
+            "model_id": self.model_id,
+            "resolver_kind": HOSTED_JEV_VISION_EXECUTION_KIND,
+            "playbook_id": playbook.playbook_id,
+            "playbook_version": playbook.version,
+            "step_index": step.step_index,
+            "modality": step.modality,
+            "action": step.action,
+            "drift_kind": signal.drift_kind,
+            "drift_reason": signal.reason,
+            "expected_anchor": redact_sensitive_payload(signal.expected_anchor),
+            "observed_state": redact_sensitive_payload(signal.observed_state),
+            "pixel_hamming_distance": signal.pixel_hamming_distance,
+            "postcondition_violations": list(signal.postcondition_violations),
+        }
+
+        t0 = time.perf_counter()
+        raw_resp: Mapping[str, Any] | None = None
+
+        if self._vision_client is not None:
+            raw_resp = self._vision_client(payload)
+        else:
+            if not _has_configured_jev_key():
+                self.last_fallback_used = True
+                self.last_fallback_reason = "jev_api_key_missing"
+                return DriftResolution(
+                    resolved=False,
+                    resolver_name=self.resolver_name,
+                    resolver_kind=HOSTED_JEV_VISION_EXECUTION_KIND,
+                    model_id=self.model_id,
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    tokens_used=0,
+                    estimated_cost_usd=0.0,
+                    reason="jev_api_key_missing",
+                )
+            try:
+                from fractalpus import jev_adapter
+
+                decision = jev_adapter.ask_pack(
+                    payload,
+                    [
+                        {
+                            "id": "drift_anchor_ok",
+                            "type": "noul",
+                            "instructions": (
+                                f"Resolve UI drift ({signal.drift_kind}) for step {step.step_index} "
+                                f"({step.modality}:{step.action})."
+                            ),
+                        }
+                    ],
+                    model=self.model_id,
+                    caller_scope="fractalpus.cul.cerebellum_daemon.drift_heal",
+                    emit_receipt=True,
+                )
+                in_tok = int(getattr(decision, "input_tokens", 0) or 0)
+                out_tok = int(getattr(decision, "output_tokens", 0) or 0)
+                status = str(getattr(decision, "status", "unavailable"))
+                if status != "ok":
+                    self.last_fallback_used = True
+                    self.last_fallback_reason = f"jev_status_{status}"
+                    return DriftResolution(
+                        resolved=False,
+                        resolver_name=self.resolver_name,
+                        resolver_kind=HOSTED_JEV_VISION_EXECUTION_KIND,
+                        model_id=str(getattr(decision, "answered_model", None) or self.model_id),
+                        latency_ms=float(getattr(decision, "latency_ms", 0.0) or (time.perf_counter() - t0) * 1000.0),
+                        tokens_used=in_tok + out_tok,
+                        estimated_cost_usd=float(estimate_hosted_jev_cost_usd(in_tok, out_tok) or 0.0),
+                        jev_call_id=str(getattr(decision, "call_id", "") or ""),
+                        reason=self.last_fallback_reason,
+                    )
+                raw_resp = {
+                    "resolved": False,
+                    "input_tokens": in_tok,
+                    "output_tokens": out_tok,
+                    "call_id": str(getattr(decision, "call_id", "") or ""),
+                    "model_id": str(getattr(decision, "answered_model", None) or self.model_id),
+                    "latency_ms": float(getattr(decision, "latency_ms", 0.0) or 0.0),
+                    "reason": "hosted_jev_response_without_anchor_patch",
+                }
+            except Exception as exc:
+                self.last_fallback_used = True
+                self.last_fallback_reason = f"jev_adapter_unavailable:{type(exc).__name__}"
+                return DriftResolution(
+                    resolved=False,
+                    resolver_name=self.resolver_name,
+                    resolver_kind=HOSTED_JEV_VISION_EXECUTION_KIND,
+                    model_id=self.model_id,
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    tokens_used=0,
+                    estimated_cost_usd=0.0,
+                    reason=self.last_fallback_reason,
+                )
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if not isinstance(raw_resp, Mapping):
+            self.last_fallback_used = True
+            self.last_fallback_reason = "invalid_jev_response"
+            return DriftResolution(
+                resolved=False,
+                resolver_name=self.resolver_name,
+                resolver_kind=HOSTED_JEV_VISION_EXECUTION_KIND,
+                model_id=self.model_id,
+                latency_ms=elapsed_ms,
+                reason="invalid_jev_response",
+            )
+
+        in_tokens = int(raw_resp.get("input_tokens") or 0)
+        out_tokens = int(raw_resp.get("output_tokens") or 0)
+        total_tokens = int(
+            raw_resp["tokens_used"]
+            if raw_resp.get("tokens_used") is not None
+            else (in_tokens + out_tokens)
+        )
+        if raw_resp.get("estimated_cost_usd") is not None:
+            cost_usd = float(raw_resp["estimated_cost_usd"])
+        elif in_tokens > 0 or out_tokens > 0:
+            cost_usd = float(estimate_hosted_jev_cost_usd(in_tokens, out_tokens) or 0.0)
+        else:
+            cost_usd = float(estimate_hosted_jev_cost_usd(total_tokens, 0) or 0.0)
+
+        call_id = str(raw_resp.get("call_id") or raw_resp.get("jev_call_id") or f"jev-{uuid.uuid4().hex[:12]}")
+        effective_model = str(raw_resp.get("model_id") or self.model_id)
+        latency_ms = float(raw_resp.get("latency_ms") if raw_resp.get("latency_ms") is not None else elapsed_ms)
+
+        raw_patch = raw_resp.get("anchor_patch")
+        if raw_patch is None:
+            raw_patch = raw_resp.get("patch")
+
+        if not isinstance(raw_patch, Mapping) or raw_resp.get("resolved") is False:
+            return DriftResolution(
+                resolved=False,
+                resolver_name=self.resolver_name,
+                resolver_kind=HOSTED_JEV_VISION_EXECUTION_KIND,
+                model_id=effective_model,
+                latency_ms=latency_ms,
+                tokens_used=total_tokens,
+                estimated_cost_usd=cost_usd,
+                jev_call_id=call_id,
+                reason=str(raw_resp.get("reason") or "no_anchor_patch_returned"),
+            )
+
+        patched_step = copy.deepcopy(step)
+        patch_diff: dict[str, Any] = {}
+        for field_name, new_val in raw_patch.items():
+            if patched_step.modality == "browser" and patched_step.browser_anchor is not None:
+                if hasattr(patched_step.browser_anchor, field_name):
+                    old_val = getattr(patched_step.browser_anchor, field_name)
+                    setattr(patched_step.browser_anchor, field_name, copy.deepcopy(new_val))
+                    patch_diff[field_name] = {"old": copy.deepcopy(old_val), "new": copy.deepcopy(new_val)}
+            elif patched_step.modality == "desktop" and patched_step.desktop_anchor is not None:
+                if hasattr(patched_step.desktop_anchor, field_name):
+                    old_val = getattr(patched_step.desktop_anchor, field_name)
+                    setattr(patched_step.desktop_anchor, field_name, copy.deepcopy(new_val))
+                    patch_diff[field_name] = {"old": copy.deepcopy(old_val), "new": copy.deepcopy(new_val)}
+            elif patched_step.modality == "cli" and patched_step.cli_anchor is not None:
+                if hasattr(patched_step.cli_anchor, field_name):
+                    old_val = getattr(patched_step.cli_anchor, field_name)
+                    setattr(patched_step.cli_anchor, field_name, copy.deepcopy(new_val))
+                    patch_diff[field_name] = {"old": copy.deepcopy(old_val), "new": copy.deepcopy(new_val)}
+
+        if not patch_diff:
+            return DriftResolution(
+                resolved=False,
+                resolver_name=self.resolver_name,
+                resolver_kind=HOSTED_JEV_VISION_EXECUTION_KIND,
+                model_id=effective_model,
+                latency_ms=latency_ms,
+                tokens_used=total_tokens,
+                estimated_cost_usd=cost_usd,
+                jev_call_id=call_id,
+                reason="empty_anchor_patch",
+            )
+
+        return DriftResolution(
+            resolved=True,
+            patched_step=patched_step,
+            patch_diff=patch_diff,
+            resolver_name=self.resolver_name,
+            resolver_kind=HOSTED_JEV_VISION_EXECUTION_KIND,
+            model_id=effective_model,
+            latency_ms=latency_ms,
+            tokens_used=total_tokens,
+            estimated_cost_usd=cost_usd,
+            jev_call_id=call_id,
+            reason=str(raw_resp.get("reason") or "anchor_patched_by_hosted_jev"),
+            tier_used=TIER_2_HOSTED_JEV,
+        )
+
+
+class CerebellumDistillerDaemon:
+    """Background daemon that clusters recurring trajectories and compiles sealed SmartScripts."""
+
+    def __init__(
+        self,
+        *,
+        recorder: LiveTrajectoryRecorder | None = None,
+        store: PlaybookStore | None = None,
+        state_dir: Path | str | None = None,
+        repo_root: Path | str | None = None,
+        min_support: int = 2,
+        poll_interval_sec: float = 1.0,
+        sla_ms: float = DEFAULT_SLA_MS,
+    ) -> None:
+        self.state_dir = _resolve_state_dir(state_dir, repo_root)
+        self.state_path = self.state_dir / DAEMON_STATE_FILENAME
+        self.recorder = recorder if recorder is not None else LiveTrajectoryRecorder(
+            state_dir=self.state_dir,
+            repo_root=repo_root,
+        )
+        self.store = store if store is not None else PlaybookStore(self.state_dir / PLAYBOOKS_DIRNAME)
+        self.min_support = int(min_support)
+        self.poll_interval_sec = max(0.05, float(poll_interval_sec))
+        self.compiler = ProceduralCerebellumCompiler(
+            min_support=self.min_support,
+            require_live_provenance=True,
+            max_dry_run_ms=float(sla_ms),
+            enforce_tier_b_gate=True,
+        )
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._state: dict[str, Any] = self._load_state()
+
+    def _load_state(self) -> dict[str, Any]:
+        if self.state_path.is_file():
+            try:
+                raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    return raw
+            except Exception:
+                pass
+        return {
+            "schema_version": "1.0.0",
+            "cycle_count": 0,
+            "compiled_fingerprints": {},
+            "quarantined_trajectory_ids": [],
+            "last_cycle": None,
+            "updated_at_utc": _utc_now_iso(),
+        }
+
+    def _persist_state(self) -> None:
+        self._state["updated_at_utc"] = _utc_now_iso()
+        _atomic_write_json(self.state_path, self._state)
+
+    def _is_quarantined_trajectory(self, traj: ActionTrajectory) -> bool:
+        if traj.metadata.get("tier_b_quarantined") is True:
+            return True
+        for step in traj.steps:
+            if step.metadata.get("tier_b_quarantined") is True:
+                return True
+            blocked, _ = is_tier_b_blocked_step(step)
+            if blocked:
+                return True
+        return False
+
+    def run_distillation_cycle(self) -> DistillationCycleReport:
+        """Execute one incremental clustering and SmartScript compilation pass."""
+        t0 = time.perf_counter()
+        all_trajectories = self.recorder.load_trajectories()
+
+        eligible: list[ActionTrajectory] = []
+        quarantined_ids: list[str] = []
+        for traj in all_trajectories:
+            if self._is_quarantined_trajectory(traj):
+                quarantined_ids.append(traj.trajectory_id)
+                continue
+            eligible.append(traj)
+
+        clusters: list[TrajectoryCluster] = cluster_trajectories(
+            eligible,
+            min_support=self.min_support,
+            require_verified=True,
+            require_live_provenance=True,
+        )
+
+        compiled_ids: list[str] = []
+        skipped_ids: list[str] = []
+        errors: list[dict[str, str]] = []
+
+        with self._lock:
+            compiled_fps: dict[str, str] = dict(self._state.get("compiled_fingerprints") or {})
+
+            for cluster in clusters:
+                existing_pb_id = compiled_fps.get(cluster.fingerprint)
+                if existing_pb_id and self.store.get(existing_pb_id) is not None:
+                    skipped_ids.append(existing_pb_id)
+                    continue
+                try:
+                    playbook, receipt = self.compiler.compile_cluster(cluster)
+                    if not receipt.verified:
+                        errors.append(
+                            {
+                                "cluster_id": cluster.cluster_id,
+                                "error": receipt.error_message or "dry_run_verification_failed",
+                            }
+                        )
+                        continue
+                    self.store.register(playbook)
+                    compiled_fps[cluster.fingerprint] = playbook.playbook_id
+                    compiled_ids.append(playbook.playbook_id)
+                except TierBCompilationBlockedError as exc:
+                    quarantined_ids.extend(cluster.trajectory_ids)
+                    errors.append({"cluster_id": cluster.cluster_id, "error": str(exc)})
+                except Exception as exc:
+                    errors.append({"cluster_id": cluster.cluster_id, "error": f"{type(exc).__name__}: {exc}"})
+
+            cycle_index = int(self._state.get("cycle_count", 0)) + 1
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            report = DistillationCycleReport(
+                cycle_index=cycle_index,
+                trajectories_loaded=len(all_trajectories),
+                trajectories_quarantined=len(sorted(set(quarantined_ids))),
+                clusters_found=len(clusters),
+                playbooks_compiled=compiled_ids,
+                playbooks_skipped=skipped_ids,
+                compile_errors=errors,
+                elapsed_ms=elapsed_ms,
+                timestamp_utc=_utc_now_iso(),
+            )
+            self._state["cycle_count"] = cycle_index
+            self._state["compiled_fingerprints"] = compiled_fps
+            self._state["quarantined_trajectory_ids"] = sorted(set(quarantined_ids))
+            self._state["last_cycle"] = report.to_dict()
+            self._persist_state()
+            return report
+
+    def _run_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                self.run_distillation_cycle()
+            except Exception:
+                pass
+            self._stop_event.wait(self.poll_interval_sec)
+
+    def start(self) -> None:
+        """Start the background distillation loop."""
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_event.clear()
+            self._thread = threading.Thread(
+                target=self._run_loop,
+                name="cerebellum-distiller-daemon",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def stop(self, timeout: float = 5.0) -> None:
+        """Signal graceful stop and wait for background thread shutdown."""
+        self._stop_event.set()
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+        with self._lock:
+            self._thread = None
+            self._persist_state()
+
+    @property
+    def is_running(self) -> bool:
+        thread = self._thread
+        return thread is not None and thread.is_alive()
+
+    def status(self) -> dict[str, Any]:
+        """Return current daemon status snapshot."""
+        with self._lock:
+            playbooks = self.store.list_playbooks()
+            return {
+                "running": self.is_running,
+                "state_dir": str(self.state_dir),
+                "trajectories_log": str(self.recorder.log_path),
+                "daemon_state_path": str(self.state_path),
+                "cycle_count": int(self._state.get("cycle_count", 0)),
+                "playbooks_count": len(playbooks),
+                "playbooks": [
+                    {
+                        "playbook_id": pb.playbook_id,
+                        "workflow_name": pb.workflow_name,
+                        "version": pb.version,
+                        "playbook_sha256": pb.playbook_sha256,
+                        "steps_count": len(pb.steps),
+                        "heal_count": len(pb.heal_history),
+                    }
+                    for pb in playbooks
+                ],
+                "quarantined_trajectory_count": len(self._state.get("quarantined_trajectory_ids") or []),
+                "last_cycle": copy.deepcopy(self._state.get("last_cycle")),
+                "updated_at_utc": self._state.get("updated_at_utc"),
+            }
+
+
+def _extract_primary_anchor_hash(playbook: CompiledPlaybook) -> str:
+    for step in playbook.steps:
+        if step.browser_anchor is not None and step.browser_anchor.pixel_hash_anchor:
+            return step.browser_anchor.pixel_hash_anchor
+        if step.desktop_anchor is not None and step.desktop_anchor.pixel_hash_anchor:
+            return step.desktop_anchor.pixel_hash_anchor
+    return ""
+
+
+class SelfHealingReplayRunner:
+    """Executes compiled playbooks at $0 / <50ms with drift-only hosted Jev Vision healing."""
+
+    def __init__(
+        self,
+        *,
+        store: PlaybookStore,
+        drift_resolver: DriftResolver | None = None,
+        vision_client: Callable[[dict[str, Any]], Mapping[str, Any]] | None = None,
+        grounding_cascade: TieredGroundingCascade | None = None,
+        sla_ms: float = DEFAULT_SLA_MS,
+    ) -> None:
+        self.store = store
+        self.sla_ms = float(sla_ms)
+        self._adapter: HostedJevDriftResolverAdapter | None = None
+        if drift_resolver is not None:
+            resolved_drift_fn: DriftResolver = drift_resolver
+        else:
+            self._adapter = HostedJevDriftResolverAdapter(
+                vision_client=vision_client,
+                grounding_cascade=grounding_cascade,
+            )
+            resolved_drift_fn = self._adapter
+        self.engine = ProceduralCerebellumEngine(
+            default_drift_resolver=resolved_drift_fn,
+            sla_ms=self.sla_ms,
+            playbook_registry=self.store,
+        )
+
+    def replay(
+        self,
+        playbook_id: str,
+        inputs: Mapping[str, Any],
+        *,
+        step_executor: StepExecutor,
+        auto_heal: bool = True,
+    ) -> ReplayReceipt:
+        """Replay a sealed playbook by ID, escalating strictly on detected drift."""
+        playbook = self.store.get(playbook_id)
+        if playbook is None:
+            raise CerebellumError(f"Playbook not found in store: {playbook_id!r}")
+
+        previous_version = playbook.version
+        if self._adapter is not None:
+            self._adapter.reset_call_state()
+
+        receipt: PlaybookVerificationReceipt
+        resulting_playbook: CompiledPlaybook
+        heal_prov: HealProvenanceReceipt | None
+        receipt, resulting_playbook, heal_prov = self.engine.replay(
+            playbook,
+            inputs,
+            step_executor=step_executor,
+            auto_heal=auto_heal,
+            playbook_registry=self.store,
+        )
+
+        healed = heal_prov is not None and resulting_playbook.version > previous_version
+        if healed:
+            self.store.register(resulting_playbook)
+
+        drift_detected = len(receipt.drift_signals) > 0
+        drift_kind = str(receipt.drift_signals[0].get("drift_kind", "")) if drift_detected else ""
+        fallback_used = bool(self._adapter.last_fallback_used) if self._adapter is not None else False
+        fallback_reason = str(self._adapter.last_fallback_reason) if self._adapter is not None else ""
+
+        return ReplayReceipt(
+            playbook_id=resulting_playbook.playbook_id,
+            version=resulting_playbook.version,
+            previous_version=previous_version,
+            playbook_sha256=resulting_playbook.playbook_sha256,
+            verified=receipt.verified,
+            healed=healed,
+            drift_detected=drift_detected,
+            drift_kind=drift_kind,
+            elapsed_ms=receipt.elapsed_ms,
+            under_50ms_sla=receipt.under_50ms_sla,
+            tokens_used=receipt.tokens_used,
+            estimated_cost_usd=receipt.estimated_cost_usd,
+            execution_tier=receipt.execution_tier,
+            resolver_kind=heal_prov.resolver_kind if heal_prov is not None else "local_zero_cost",
+            model_id=heal_prov.model_id if heal_prov is not None else "",
+            jev_call_id=heal_prov.jev_call_id if heal_prov is not None else "",
+            fallback_used=fallback_used,
+            fallback_reason=fallback_reason,
+            updated_anchor_hash=_extract_primary_anchor_hash(resulting_playbook),
+            steps_executed=receipt.steps_executed,
+            outputs=copy.deepcopy(receipt.outputs),
+            heal_provenance=heal_prov.to_dict() if heal_prov is not None else None,
+            error_message=receipt.error_message,
+            timestamp_utc=receipt.timestamp_utc or _utc_now_iso(),
+        )

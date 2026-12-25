@@ -29,6 +29,7 @@ __all__ = [
     "VALID_DEFECT_CLASSES",
     "VALID_SEVERITIES",
     "VALID_ORACLE_STATUSES",
+    "VALID_RECEIPT_KINDS",
     "DefectTicket",
     "validate_defect_ticket",
     "build_defect_ticket",
@@ -58,6 +59,8 @@ VALID_DEFECT_CLASSES = frozenset(
 VALID_SEVERITIES = frozenset({"P0", "P1", "P2", "P3"})
 
 VALID_ORACLE_STATUSES = frozenset({"FIXED", "REGRESSED", "UNRESOLVED"})
+
+VALID_RECEIPT_KINDS = frozenset({"jev_hosted", "local_deterministic"})
 
 _SEVERITY_RANK = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
 
@@ -126,6 +129,7 @@ class DefectTicket:
     schema_version: str = SCHEMA_VERSION
     before_receipt_call_id: str | None = None
     oracle_status: str | None = None
+    receipt_kind: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -141,6 +145,7 @@ class DefectTicket:
             "image_sha256": self.image_sha256,
             "before_receipt_call_id": self.before_receipt_call_id,
             "oracle_status": self.oracle_status,
+            "receipt_kind": self.receipt_kind,
         }
 
     @classmethod
@@ -167,6 +172,7 @@ class DefectTicket:
             schema_version=str(data.get("schema_version", SCHEMA_VERSION)),
             before_receipt_call_id=data.get("before_receipt_call_id"),
             oracle_status=data.get("oracle_status"),
+            receipt_kind=data.get("receipt_kind"),
         )
 
 
@@ -197,6 +203,10 @@ def validate_defect_ticket(
     oracle_status = data.get("oracle_status")
     if oracle_status is not None and oracle_status not in VALID_ORACLE_STATUSES:
         errors.append(f"invalid oracle_status: {oracle_status!r}")
+
+    receipt_kind = data.get("receipt_kind")
+    if receipt_kind is not None and receipt_kind not in VALID_RECEIPT_KINDS:
+        errors.append(f"invalid receipt_kind: {receipt_kind!r}")
 
     bbox = data.get("bbox_px")
     if not isinstance(bbox, Mapping):
@@ -248,6 +258,7 @@ def build_defect_ticket(
     image_sha256: str,
     before_receipt_call_id: str | None = None,
     oracle_status: str | None = None,
+    receipt_kind: str | None = None,
     require_receipt: bool = True,
 ) -> DefectTicket:
     """Construct and validate a ``DefectTicket`` instance."""
@@ -264,6 +275,7 @@ def build_defect_ticket(
         schema_version=SCHEMA_VERSION,
         before_receipt_call_id=before_receipt_call_id,
         oracle_status=oracle_status,
+        receipt_kind=receipt_kind,
     )
     errors = validate_defect_ticket(ticket, require_receipt=require_receipt)
     if errors:
@@ -1031,6 +1043,7 @@ def detect_all_defect_classes(
     elements: Sequence[Mapping[str, Any]] = (),
     image_sha256: str = "",
     jev_receipt_call_id: str | None = None,
+    receipt_kind: str | None = None,
     require_receipt: bool = True,
 ) -> list[DefectTicket]:
     """Run all applicable deterministic detectors and return validated ``DefectTicket`` objects.
@@ -1067,6 +1080,7 @@ def detect_all_defect_classes(
             suggested_fix_hint=str(f.get("fix_hint", "Inspect and fix visual defect.")),
             jev_receipt_call_id=jev_receipt_call_id,
             image_sha256=image_sha256,
+            receipt_kind=receipt_kind,
             require_receipt=require_receipt,
         )
         tickets.append(ticket)

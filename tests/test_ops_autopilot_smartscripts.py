@@ -841,3 +841,35 @@ def test_ops_autopilot_dry_run_all_runs_steps_concurrently(
     assert set(entered) == {"merge-train", "ci-triage", "hygiene-reap"}
     assert report["within_5s_budget"] is True
     assert report["errors"] == []
+
+
+def test_shift_hygiene_protects_omitted_status_bus_cards_and_archives_retired_flag(
+    tmp_path: Path,
+) -> None:
+    repo = _init_git_repo(tmp_path / "bus_cards_repo")
+    shifts_dir = repo / ".ops" / "shifts"
+
+    l0_bus = _write_shift_card(
+        shifts_dir, "l0_bus.json", {"id": "l0-bus", "level": "L0"}
+    )
+    l1_bus = _write_shift_card(
+        shifts_dir, "l1_bus.json", {"id": "l1-bus", "level": "L1"}
+    )
+    l3_retired = _write_shift_card(
+        shifts_dir, "l3_retired.json", {"id": "l3-ret", "level": "L3", "retired": True}
+    )
+
+    dry = run_shift_hygiene_reaper(repo_root=repo, shifts_dir=shifts_dir, apply=False)
+    assert str(l0_bus) in dry["protected_active_cards"]
+    assert str(l1_bus) in dry["protected_active_cards"]
+    assert str(l0_bus) not in dry["would_archive_cards"]
+    assert str(l1_bus) not in dry["would_archive_cards"]
+    assert str(l3_retired) in dry["would_archive_cards"]
+
+    applied = run_shift_hygiene_reaper(repo_root=repo, shifts_dir=shifts_dir, apply=True)
+    assert str(l0_bus) in applied["protected_active_cards"]
+    assert str(l1_bus) in applied["protected_active_cards"]
+    assert l0_bus.exists()
+    assert l1_bus.exists()
+    assert not l3_retired.exists()
+    assert (shifts_dir / "archive" / "l3_retired.json").exists()

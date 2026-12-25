@@ -1225,6 +1225,10 @@ def run_shift_hygiene_reaper(
             level = str(card.get("level") or "").upper()
             tier = str(card.get("tier") or "").upper()
             status = str(card.get("status") or "").lower()
+            is_retired = card.get("retired") is True
+            is_active_bus_card = (not is_retired) and (
+                status in _ACTIVE_STATUSES or status == ""
+            )
             annotations = card.get("annotations")
             pinned = card.get("pinned") is True or (
                 isinstance(annotations, Mapping) and annotations.get("pinned") is True
@@ -1232,12 +1236,12 @@ def run_shift_hygiene_reaper(
 
             if pinned or (
                 (level in _PROTECTED_ACTIVE_LEVELS or tier in _PROTECTED_ACTIVE_LEVELS)
-                and status in _ACTIVE_STATUSES
+                and is_active_bus_card
             ):
                 result["protected_active_cards"].append(str(card_path))
                 continue
 
-            if status in _ARCHIVABLE_STATUSES:
+            if status in _ARCHIVABLE_STATUSES or is_retired:
                 if not apply:
                     result["would_archive_cards"].append(str(card_path))
                 else:

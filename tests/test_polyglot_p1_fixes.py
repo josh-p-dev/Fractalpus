@@ -166,7 +166,8 @@ def test_fric04_ci_router_loads_high_risk_globs_from_repo_config(tmp_path: Path)
         repo,
         ["crates/telemetry-core/Cargo.toml", "packages/shared-contracts/package.json"],
     )
-    assert result["full_matrix_required"] is True
+    assert result["full_matrix_required"] is False
+    assert result["shard_count"] == 1
     assert result["high_risk_matches"] == [
         "crates/telemetry-core/Cargo.toml",
         "packages/shared-contracts/package.json",
@@ -188,18 +189,21 @@ def test_fric04_ci_router_matches_bare_basename_and_preserves_legacy_high_risk(t
 
     # Bare basename globs match nested manifests.
     r_nested = ci_router.select_impacted_tests(repo, ["crates/telemetry-core/Cargo.toml"])
-    assert r_nested["full_matrix_required"] is True
+    assert r_nested["full_matrix_required"] is False
+    assert r_nested["shard_count"] == 1
     assert r_nested["high_risk_matches"] == ["crates/telemetry-core/Cargo.toml"]
 
     # Legacy Fractalpus high-risk paths stay protected even when repo config defines custom globs.
     r_legacy = ci_router.select_impacted_tests(repo, ["scripts/org_bus.py"])
-    assert r_legacy["full_matrix_required"] is True
+    assert r_legacy["full_matrix_required"] is False
+    assert r_legacy["shard_count"] == 1
     assert r_legacy["high_risk_matches"] == ["scripts/org_bus.py"]
 
     # Local config override replaces merge_train.high_risk_globs cleanly.
     _write_ops_config(repo, profile, high_risk_globs=["**/*.proto"], filename="fractalpus.local.json")
     r_override = ci_router.select_impacted_tests(repo, ["api/v1/events.proto"])
-    assert r_override["full_matrix_required"] is True
+    assert r_override["full_matrix_required"] is False
+    assert r_override["shard_count"] == 1
     assert r_override["high_risk_matches"] == ["api/v1/events.proto"]
 
 
@@ -271,7 +275,9 @@ def test_fric04_python_only_and_unmatched_non_code_unchanged() -> None:
     assert "tests/test_ci_router.py" in py_res["pytest_targets"]
 
     notes_res = ci_router.select_impacted_tests(ROOT, ["some_unmatched_dir/notes.txt"])
-    # Fail-closed incremental_ci fallback for unmapped non-Python assets.
-    assert notes_res["full_matrix_required"] is True
-    assert notes_res["pytest_targets"] == ["tests"]
+    # Unmapped non-Python assets stay 1-shard ast_scoped with Core Safety Pack.
+    assert notes_res["ci_path"] == "ast_scoped"
+    assert notes_res["full_matrix_required"] is False
+    assert notes_res["shard_count"] == 1
+    assert "tests/test_no_sys_path_mutations.py" in notes_res["pytest_targets"]
     assert notes_res["polyglot_commands"] == []

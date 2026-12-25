@@ -29,7 +29,7 @@ Read-only on source code; write only in `<output_dir>`/`<ops_dir>`.
 3. **Board (`fractalpus board`):** `board`, `create`, `link`, `transition`, `comment`, `close`, `apply-plan` with PR/SHA receipts (L3 inherits parent issues).
 4. **Fleet (`fractalpus bus`):** `status --manifest <p> --tree`, `rebind --manifest <p> --parent-cid <CID>`, `audit-worktrees`, `retire --conversation-id <CID> --archive`.
 5. **Git:** `git status -sb`, `git worktree list`, `git rev-parse HEAD` under `paths.worktree_root`.
-6. **Briefs:** Disjoint briefs from `plan.md` + `issues_spec.md` (`--owned-glob`, test locks, `DONE.json`).
+6. **Briefs:** Disjoint briefs from `plan.md` + `issues_spec.md` (`--owned-glob`, E2E oracle cmds, `DONE.json`).
 7. **PR Prep:** `Closes #<M>`, `git diff --name-only`, SHAs, exit codes, open tensions.
 8. **Active Wave Watch:** When assigned to watch a wave, MUST actively run `scripts/ci_router.py` (or a `60-90s` `schedule` watch loop) until `open_prs == 0`; never yield silently with "standing by" or "ready to route".
 9. **Zero-Unwatched-Wait Law:** NEVER end a turn waiting on delegated agents without arming either `fractalpus bus watch` OR `schedule(DurationSeconds=300..600, TimerCondition="any")`, and NEVER hand-type your own UUID.

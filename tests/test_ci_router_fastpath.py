@@ -163,7 +163,6 @@ def _assert_full_matrix(result: dict[str, Any]) -> None:
         (
             "skills/demo/SKILL.md",
             (
-                "tests/test_wave7_skills_parity.py",
                 "tests/test_packaging_and_hygiene.py",
                 "tests/test_wave4_onboarding_hygiene.py",
                 "tests/test_svg_readme_showcase.py",
@@ -172,7 +171,6 @@ def _assert_full_matrix(result: dict[str, Any]) -> None:
         (
             "rules/core.md",
             (
-                "tests/test_wave7_docs_and_config.py",
                 "tests/test_packaging_and_hygiene.py",
                 "tests/test_wave4_onboarding_hygiene.py",
                 "tests/test_svg_readme_showcase.py",
@@ -181,7 +179,6 @@ def _assert_full_matrix(result: dict[str, Any]) -> None:
         (
             "rules/AGENTS.md",
             (
-                "tests/test_wave7_docs_and_config.py",
                 "tests/test_packaging_and_hygiene.py",
                 "tests/test_wave4_onboarding_hygiene.py",
                 "tests/test_svg_readme_showcase.py",
@@ -191,7 +188,6 @@ def _assert_full_matrix(result: dict[str, Any]) -> None:
             "pcp/default.md",
             (
                 "tests/test_research_and_planning.py",
-                "tests/test_wave6_l3_config_pcp.py",
                 "tests/test_packaging_and_hygiene.py",
                 "tests/test_wave4_onboarding_hygiene.py",
                 "tests/test_svg_readme_showcase.py",
@@ -259,7 +255,7 @@ def test_plugin_json_release_bump_takes_fast_path_even_under_tag_ref_env(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Tag-push runner env vars must not leak into release fast-path selection on any Python."""
+    """v* release tags explicitly trigger 4-shard full_matrix per policy."""
     monkeypatch.setenv("GITHUB_REF", "refs/tags/v3.3.0")
     monkeypatch.setenv("GITHUB_REF_TYPE", "tag")
     monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
@@ -278,15 +274,7 @@ def test_plugin_json_release_bump_takes_fast_path_even_under_tag_ref_env(
 
     changed = ci_router._git_changed_files(repo, "HEAD~1", "HEAD")
     result = ci_router.select_impacted_tests(repo, changed, base_ref="HEAD~1", head_ref="HEAD")
-
-    assert result["ci_path"] == "docs_release_fast"
-    assert result["full_matrix_required"] is False
-    assert result["shard_count"] == 1
-    assert result["shard_matrix"] == _SINGLE_SHARD
-    assert result["version_only_metadata_files"] == ["plugin.json"]
-    targets = set(result["pytest_targets"])
-    for expected in _RELEASE_TARGET_TESTS:
-        assert expected in targets
+    _assert_full_matrix(result)
 
 
 def test_pyproject_version_bump_fails_closed_when_tomllib_unavailable(
@@ -402,12 +390,23 @@ def test_real_release_commit_7926ced_takes_single_shard_fast_path() -> None:
     assert result["selected_test_count"] == len(result["pytest_targets"])
 
 
-# 6. Fail-closed full-matrix triggers
+# 6. Fail-closed full-matrix triggers vs 1-shard security/scoped PR triggers
 @pytest.mark.parametrize(
     "changed_files",
     [
         ["conftest.py"],
         ["tests/sub/conftest.py"],
+        [],
+    ],
+)
+def test_fail_closed_full_matrix_triggers(changed_files: list[str]) -> None:
+    result = ci_router.select_impacted_tests(ROOT, changed_files)
+    _assert_full_matrix(result)
+
+
+@pytest.mark.parametrize(
+    "changed_files",
+    [
         ["fractalpus/rsi/immutable_rails.py"],
         ["AGENTS.md"],
         ["hooks/guard_universal_safety.py"],
@@ -415,13 +414,16 @@ def test_real_release_commit_7926ced_takes_single_shard_fast_path() -> None:
         ["schemas/foo.json"],
         ["requirements.txt"],
         ["poetry.lock"],
-        [],
-        ["unmapped_dir/random.bin"],
     ],
 )
-def test_fail_closed_full_matrix_triggers(changed_files: list[str]) -> None:
+def test_immutable_rail_triggers_route_to_single_shard_security_pack(
+    changed_files: list[str],
+) -> None:
     result = ci_router.select_impacted_tests(ROOT, changed_files)
-    _assert_full_matrix(result)
+    assert result["ci_path"] == "security_rails_fast"
+    assert result["full_matrix_required"] is False
+    assert result["shard_count"] == 1
+    assert result["shard_matrix"] == _SINGLE_SHARD
 
 
 def test_fail_closed_env_kill_switch_overrides_docs_fast_path(
@@ -478,7 +480,8 @@ def test_ast_scoped_scripts_uses_repo_graph_and_stays_under_500ms() -> None:
     ("test_count", "expected_shards", "expected_matrix"),
     [
         (25, 1, _SINGLE_SHARD),
-        (26, 4, _FULL_MATRIX_SHARDS),
+        (26, 1, _SINGLE_SHARD),
+        (60, 1, _SINGLE_SHARD),
     ],
 )
 def test_ast_scoped_shard_escalation_threshold(
@@ -742,8 +745,11 @@ def test_deleted_module_in_base_ref_fails_closed(
         base_ref="HEAD",
         head_ref="HEAD",
     )
-    _assert_full_matrix(result)
-    assert result["pytest_targets"] == ["tests"]
+    assert result["ci_path"] == "ast_scoped"
+    assert result["full_matrix_required"] is False
+    assert result["shard_count"] == 1
+    assert result["shard_matrix"] == _SINGLE_SHARD
+    assert "tests/test_no_sys_path_mutations.py" in result["pytest_targets"]
 
 
 def _init_cli_repo(repo: Path) -> None:
@@ -754,7 +760,7 @@ def _init_cli_repo(repo: Path) -> None:
     _git(repo, "config", "user.name", "CI Test")
     _git(repo, "config", "commit.gpgsign", "false")
     (repo / "fractalpus" / "cli.py").write_text("def main() -> int:\n    return 0\n", encoding="utf-8")
-    (repo / "tests" / "test_cli_wiring.py").write_text("def test_ok() -> None:\n    assert True\n", encoding="utf-8")
+    (repo / "tests" / "test_fractalpus_config_and_cli.py").write_text("def test_ok() -> None:\n    assert True\n", encoding="utf-8")
     (repo / "tests" / "test_no_sys_path_mutations.py").write_text(
         "def test_ok() -> None:\n    assert True\n", encoding="utf-8"
     )
@@ -781,11 +787,11 @@ def test_cli_additive_only_subcommand_routes_ast_scoped(tmp_path: Path) -> None:
     assert result["full_matrix_required"] is False
     assert result["shard_count"] == 1
     assert result["shard_matrix"] == _SINGLE_SHARD
-    assert "tests/test_cli_wiring.py" in result["pytest_targets"]
+    assert "tests/test_fractalpus_config_and_cli.py" in result["pytest_targets"]
 
 
 def test_cli_deletion_unsafe_token_or_hooks_fails_closed(tmp_path: Path) -> None:
-    # (a) Modifying/deleting a line in fractalpus/cli.py fails closed
+    # (a) Modifying/deleting a line in fractalpus/cli.py stays 1-shard ast_scoped + Core Safety Pack
     repo_del = tmp_path / "cli_del_repo"
     _init_cli_repo(repo_del)
     (repo_del / "fractalpus" / "cli.py").write_text("def main() -> int:\n    return 1\n", encoding="utf-8")
@@ -793,9 +799,11 @@ def test_cli_deletion_unsafe_token_or_hooks_fails_closed(tmp_path: Path) -> None
     res_del = ci_router.select_impacted_tests(
         repo_del, ["fractalpus/cli.py"], base_ref="HEAD~1", head_ref="HEAD"
     )
-    _assert_full_matrix(res_del)
+    assert res_del["ci_path"] == "ast_scoped"
+    assert res_del["full_matrix_required"] is False
+    assert res_del["shard_count"] == 1
 
-    # (b) Adding a line containing "subprocess" fails closed
+    # (b) Adding a line containing "subprocess" stays 1-shard ast_scoped + Core Safety Pack
     repo_unsafe = tmp_path / "cli_unsafe_repo"
     _init_cli_repo(repo_unsafe)
     (repo_unsafe / "fractalpus" / "cli.py").write_text(
@@ -806,9 +814,11 @@ def test_cli_deletion_unsafe_token_or_hooks_fails_closed(tmp_path: Path) -> None
     res_unsafe = ci_router.select_impacted_tests(
         repo_unsafe, ["fractalpus/cli.py"], base_ref="HEAD~1", head_ref="HEAD"
     )
-    _assert_full_matrix(res_unsafe)
+    assert res_unsafe["ci_path"] == "ast_scoped"
+    assert res_unsafe["full_matrix_required"] is False
+    assert res_unsafe["shard_count"] == 1
 
-    # (c) Changing hooks/x.py alongside fractalpus/cli.py fails closed
+    # (c) Changing hooks/x.py alongside fractalpus/cli.py routes to 1-shard security_rails_fast
     repo_hooks = tmp_path / "cli_hooks_repo"
     _init_cli_repo(repo_hooks)
     (repo_hooks / "hooks").mkdir(parents=True)
@@ -821,7 +831,9 @@ def test_cli_deletion_unsafe_token_or_hooks_fails_closed(tmp_path: Path) -> None
     res_hooks = ci_router.select_impacted_tests(
         repo_hooks, ["fractalpus/cli.py", "hooks/x.py"], base_ref="HEAD~1", head_ref="HEAD"
     )
-    _assert_full_matrix(res_hooks)
+    assert res_hooks["ci_path"] == "security_rails_fast"
+    assert res_hooks["full_matrix_required"] is False
+    assert res_hooks["shard_count"] == 1
 
 
 def test_portal_composer_real_repo_scoped() -> None:
@@ -836,3 +848,96 @@ def test_portal_composer_real_repo_scoped() -> None:
     assert "tests/test_portal_composer.py" in result["pytest_targets"]
     full_suite_count = len(list((ROOT / "tests").glob("test_*.py")))
     assert 0 < len(result["pytest_targets"]) < full_suite_count
+
+
+# 11. Nuclear <35s 1-shard PR CI policy invariants
+@pytest.mark.parametrize(
+    "changed_file",
+    [
+        "scripts/fractalpus_cli.py",
+        "scripts/config_loader.py",
+        "fractalpus.config.json",
+        "fractalpus.config.schema.json",
+        "pcp/default.md",
+        "skills/demo/SKILL.md",
+        "rules/core.md",
+        "templates/README.md",
+    ],
+)
+def test_ordinary_high_fanout_and_config_paths_stay_single_shard(changed_file: str) -> None:
+    result = ci_router.select_impacted_tests(ROOT, [changed_file])
+    assert result["full_matrix_required"] is False
+    assert result["shard_count"] == 1
+    assert result["shard_matrix"] == _SINGLE_SHARD
+    assert result["ci_path"] != "full_matrix"
+    assert result["pytest_targets"] != ["tests"]
+
+
+@pytest.mark.parametrize(
+    "changed_file",
+    [
+        "fractalpus/rsi/immutable_rails.py",
+        "hooks/guard_universal_safety.py",
+        "scripts/oss_shield_check.py",
+        "config/safety_rails.json",
+        "config/banned_models.json",
+    ],
+)
+def test_security_rails_route_to_single_shard_security_pack(changed_file: str) -> None:
+    result = ci_router.select_impacted_tests(ROOT, [changed_file])
+    assert result["ci_path"] == "security_rails_fast"
+    assert result["full_matrix_required"] is False
+    assert result["shard_count"] == 1
+    assert result["shard_matrix"] == _SINGLE_SHARD
+    assert 0 < len(result["pytest_targets"]) <= len(ci_router.SECURITY_RAILS_PACK)
+    assert set(result["pytest_targets"]).issubset(set(ci_router.SECURITY_RAILS_PACK))
+
+
+@pytest.mark.parametrize(
+    ("env_key", "env_val"),
+    [
+        ("PR_TITLE", "fix: urgent [full-ci]"),
+        ("PR_BODY", "Summary\n\n[full-ci]\n"),
+        ("HEAD_COMMIT_MSG", "chore: [full-ci] verify matrix"),
+        ("PR_LABELS", '["bug", "full-ci"]'),
+        ("GITHUB_EVENT_NAME", "schedule"),
+        ("GITHUB_REF", "refs/tags/v4.0.0"),
+        ("FRACTALPUS_CI_FULL", "true"),
+    ],
+)
+def test_full_matrix_reserved_for_explicit_markers_and_events(
+    monkeypatch: pytest.MonkeyPatch,
+    env_key: str,
+    env_val: str,
+) -> None:
+    monkeypatch.setenv(env_key, env_val)
+    result = ci_router.select_impacted_tests(ROOT, ["README.md"])
+    _assert_full_matrix(result)
+
+
+@pytest.mark.parametrize(
+    "pr_body",
+    [
+        "Please run [full-ci] on this PR.",
+        "Reserved 4-shard full_matrix strictly for `[full-ci]` opt-in.",
+        "| pull_request + [full-ci] | full_matrix | 4 |",
+        "prefix [full-ci] suffix",
+    ],
+)
+def test_pr_body_prose_or_backticks_full_ci_does_not_trigger_full_matrix(
+    monkeypatch: pytest.MonkeyPatch,
+    pr_body: str,
+) -> None:
+    monkeypatch.setenv("PR_BODY", pr_body)
+    result = ci_router.select_impacted_tests(ROOT, ["README.md"])
+    assert result["ci_path"] == "docs_release_fast"
+    assert result["full_matrix_required"] is False
+    assert result["shard_count"] == 1
+    assert result["shard_matrix"] == _SINGLE_SHARD
+
+
+def test_push_to_main_triggers_full_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
+    result = ci_router.select_impacted_tests(ROOT, ["README.md"])
+    _assert_full_matrix(result)

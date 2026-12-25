@@ -1583,7 +1583,7 @@ def draft_repro_test(
     *,
     overwrite: bool = True,
 ) -> dict[str, Any]:
-    """Synthesize a runnable, zero-skip pytest regression test for *scar_id*.
+    """Synthesize a lean behavioral repro check from .ops/graveyard.jsonl (no regex-compile tautologies or snapshot pins).
 
     Reads ``<repo_root>/.ops/graveyard.jsonl``, folds v2.0 events (and handles
     v1.0 records with ``id`` instead of ``scar_id``), and writes
@@ -1686,7 +1686,7 @@ def draft_repro_test(
 def _draft_repro_cli(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="scar_harvester draft-repro",
-        description="Synthesize a runnable zero-skip pytest regression test from .ops/graveyard.jsonl.",
+        description="Synthesize a lean behavioral repro check from .ops/graveyard.jsonl (no regex-compile tautologies or snapshot pins).",
         allow_abbrev=False,
     )
     parser.add_argument("--repo-root", required=True, help="Repository root containing .ops/graveyard.jsonl.")

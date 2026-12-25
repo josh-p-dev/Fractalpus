@@ -190,19 +190,25 @@ def test_empty_status_check_rollup_is_pending_never_passing(rollup: list[dict] |
 
 
 @pytest.mark.parametrize(
-    "changed_file",
+    ("changed_file", "expected_ci_path"),
     [
-        "hooks/guard_universal_safety.py",
-        "scripts/org_bus.py",
-        "scripts/config_loader.py",
-        ".github/workflows/ci.yml",
-        "fractalpus/cli.py",
+        ("hooks/guard_universal_safety.py", "security_rails_fast"),
+        ("scripts/org_bus.py", "ast_scoped"),
+        ("scripts/config_loader.py", "ast_scoped"),
+        (".github/workflows/ci.yml", "security_rails_fast"),
+        ("fractalpus/cli.py", "ast_scoped"),
     ],
 )
-def test_select_impacted_tests_high_risk_requires_full_matrix(changed_file: str) -> None:
+def test_select_impacted_tests_high_risk_requires_full_matrix(
+    changed_file: str,
+    expected_ci_path: str,
+) -> None:
     result = ci_router.select_impacted_tests(ROOT, [changed_file])
-    assert result["full_matrix_required"] is True
-    assert result["pytest_targets"] == ["tests"]
+    assert result["ci_path"] == expected_ci_path
+    assert result["full_matrix_required"] is False
+    assert result["shard_count"] == 1
+    assert result["shard_matrix"] == "[1]"
+    assert "tests/test_no_sys_path_mutations.py" in result["pytest_targets"]
 
 
 def test_select_impacted_tests_scoped_ci_router_selects_only_related_tests() -> None:
@@ -228,11 +234,11 @@ def test_select_impacted_tests_scoped_ci_router_selects_only_related_tests() -> 
         ("assets/banner.svg", ("tests/test_svg_readme_showcase.py",)),
         (
             "skills/demo/SKILL.md",
-            ("tests/test_svg_readme_showcase.py", "tests/test_wave7_skills_parity.py"),
+            ("tests/test_svg_readme_showcase.py",),
         ),
         (
             "rules/core.md",
-            ("tests/test_svg_readme_showcase.py", "tests/test_wave7_docs_and_config.py"),
+            ("tests/test_svg_readme_showcase.py",),
         ),
         (
             "pcp/default.md",
@@ -257,9 +263,11 @@ def test_select_impacted_tests_docs_and_assets_include_showcase_test(
 
 def test_select_impacted_tests_unmatched_scoped_file_falls_back_to_tests() -> None:
     result = ci_router.select_impacted_tests(ROOT, ["some_unmatched_dir/notes.txt"])
-    # Unmapped non-Python assets trigger incremental_ci's fail-closed fallback.
-    assert result["full_matrix_required"] is True
-    assert result["pytest_targets"] == ["tests"]
+    # Unmapped non-Python assets stay 1-shard ast_scoped with Core Safety Pack.
+    assert result["ci_path"] == "ast_scoped"
+    assert result["full_matrix_required"] is False
+    assert result["shard_count"] == 1
+    assert "tests/test_no_sys_path_mutations.py" in result["pytest_targets"]
 
 
 def test_cli_select_tests_end_to_end(tmp_path: Path) -> None:

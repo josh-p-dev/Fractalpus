@@ -101,7 +101,7 @@ Evolved from v2.8.0's 5x8 (40-pair) PCP matrix to 5x9 (45-pair) with mutation_ve
 - **Rev 40 QualityMaxx Model Defaults:** L0 `gemini-4-neon-xhigh` · L1 `gemini-4-neon-high` · L2 `gemini-4-neon-medium` · L3 `gemini-helium-high` · Worker `gemini-helium-medium` (`gear_default=cruise`).
 - **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`), plus `topology.sniper_max_files: 20`.
 - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
-- **Capability Index (`fractalpus.capability_discovery`):** `smartscripts_count=1`, `enabled_capabilities_count=0` (verify live receipts via `fractalpus capabilities --verify-live`).
+- **Capability Index (`fractalpus.capability_discovery`):** `smartscripts_count=0`, `enabled_capabilities_count=0` (verify live receipts via `fractalpus capabilities --verify-live`).
 - **`v3.9.0` Highlights (`CHANGELOG.md`):** **Awakening Spine (A1–A4 + W1) (`#2272`, `#2273`, `#2265`, `#2271`, `#2282`):** Wired all runtime organs LIVE into the default lifecycle… · **5 Awakening Force-Multipliers (FM-1..FM-5) (`#2256`, `#2268`, `#2255`, `#2252`, `#2253`):** Shipped Proof-Carrying… · **Self-Exorcism & Push-First Comms v2 (E1–E7 + C1–C2 + Fixes) (`#2278`, `#2274`, `#2269`, `#2270`, `#2275`, `#2279`, `#2276`, `#2266`…
 - **Release History:** Older release notes live in [`CHANGELOG.md`](CHANGELOG.md).
 <!-- FRACTALPUS:AUTOGEN:END -->

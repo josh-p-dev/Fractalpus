@@ -59,6 +59,8 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.sha }}
           INPUT_FULL: ${{ inputs.full_matrix }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           emit_defaults() {
             {
@@ -170,7 +172,8 @@ jobs:
             "$LOG_DIR/static-anti-theater.log" \
             "$LOG_DIR/static-parity-and-selftests.log" \
             "$LOG_DIR/static-invariants.log" \
-            "$LOG_DIR/static-wheel-smoke.log"
+            "$LOG_DIR/static-wheel-smoke.log" \
+            "$LOG_DIR/static-tdd-slop-guard.log"
 
           python -B scripts/check_public_hygiene.py >"$LOG_DIR/static-hygiene.log" 2>&1 &
           PID_HYGIENE=$!
@@ -190,12 +193,20 @@ jobs:
           python -B scripts/wheel_smoke_gate.py --json >"$LOG_DIR/static-wheel-smoke.log" 2>&1 &
           PID_WHEEL_SMOKE=$!
 
+          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && [ -n "${GITHUB_BASE_REF:-}" ]; then
+            python -B -m fractalpus.anti_sandbag_auditor --tdd-slop-guard --strict --json --diff-base "origin/${GITHUB_BASE_REF}" >"$LOG_DIR/static-tdd-slop-guard.log" 2>&1 &
+          else
+            python -B -m fractalpus.anti_sandbag_auditor --tdd-slop-guard --strict --json >"$LOG_DIR/static-tdd-slop-guard.log" 2>&1 &
+          fi
+          PID_TDD_SLOP=$!
+
           if wait "$PID_HYGIENE"; then RC_HYGIENE=0; else RC_HYGIENE=$?; fi
           if wait "$PID_BORAX"; then RC_BORAX=0; else RC_BORAX=$?; fi
           if wait "$PID_ANTI_THEATER"; then RC_ANTI_THEATER=0; else RC_ANTI_THEATER=$?; fi
           if wait "$PID_PARITY"; then RC_PARITY=0; else RC_PARITY=$?; fi
           if wait "$PID_INVARIANTS"; then RC_INVARIANTS=0; else RC_INVARIANTS=$?; fi
           if wait "$PID_WHEEL_SMOKE"; then RC_WHEEL_SMOKE=0; else RC_WHEEL_SMOKE=$?; fi
+          if wait "$PID_TDD_SLOP"; then RC_TDD_SLOP=0; else RC_TDD_SLOP=$?; fi
 
           FAILED=0
           for entry in \
@@ -204,7 +215,8 @@ jobs:
             "anti-theater:$RC_ANTI_THEATER:$LOG_DIR/static-anti-theater.log" \
             "parity-and-selftests:$RC_PARITY:$LOG_DIR/static-parity-and-selftests.log" \
             "invariants:$RC_INVARIANTS:$LOG_DIR/static-invariants.log" \
-            "wheel-smoke:$RC_WHEEL_SMOKE:$LOG_DIR/static-wheel-smoke.log"; do
+            "wheel-smoke:$RC_WHEEL_SMOKE:$LOG_DIR/static-wheel-smoke.log" \
+            "tdd-slop-guard:$RC_TDD_SLOP:$LOG_DIR/static-tdd-slop-guard.log"; do
             LANE="${entry%%:*}"
             REST="${entry#*:}"
             RC="${REST%%:*}"

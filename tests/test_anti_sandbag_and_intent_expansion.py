@@ -342,3 +342,174 @@ def test_pillar4_source_audit_forbids_misleading_jev_claims() -> None:
     )
     hits = [f"{t.name}:{p!r}" for t in targets for p in forbidden if p.lower() in t.read_text(encoding="utf-8").lower()]
     assert hits == []
+
+
+# ---------------------------------------------------------------------------
+# Pillar 5: TDD_SLOP_GUARD & anti_theater_guard.py --include-tests
+# ---------------------------------------------------------------------------
+
+
+def _run_slop_cli(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-B", "-m", "fractalpus.anti_sandbag_auditor", *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        cwd=str(REPO_ROOT),
+    )
+
+
+def test_pillar5_live_config_snapshot_slop() -> None:
+    slug = "gemini-" + "4-neon-high"
+    bad_src = "\n".join([
+        "import json",
+        "from pathlib import Path",
+        "def test_bad_cfg():",
+        "    cfg = json.loads(Path('fractalpus.config.json').read_text())",
+        f"    assert cfg['models']['tiers']['l1'] == {slug!r}",
+        "    assert cfg['fanout']['tiers'] == [2, 4, 8]",
+        "    assert cfg['shift']['max_minutes'] == 45",
+        "    assert 'role_overrides' in cfg",
+    ])
+    ev = asa.extract_tdd_slop_guard_evidence(bad_src, path="tests/test_cfg.py")
+    assert any(e["detector"] == asa.DETECTOR_TDD_SLOP_GUARD and e["rule"] == "LIVE_CONFIG_SNAPSHOT_SLOP" for e in ev)
+
+    ok_src = "\n".join([
+        "import json",
+        "def test_ok_cfg(tmp_path):",
+        "    p = tmp_path / 'fractalpus.config.json'",
+        "    p.write_text(json.dumps({'banned_models': ['legacy'], 'fanout_cap': None}), encoding='utf-8')",
+        "    data = json.loads(p.read_text(encoding='utf-8'))",
+        "    assert 'banned_models' in data and 'universal_substrings' not in data",
+        "    assert data['fanout_cap'] is None",
+    ])
+    assert asa.extract_tdd_slop_guard_evidence(ok_src, path="tests/test_cfg_ok.py") == []
+
+
+def test_pillar5_mock_to_behavior_slop() -> None:
+    bad_src = "\n".join([
+        "from unittest import mock",
+        "def test_bad_mock():",
+        "    with mock.patch('pkg.mod._private_helper') as m:",
+        "        m.return_value = True",
+        "        m.assert_called_once()",
+    ])
+    ev = asa.extract_tdd_slop_guard_evidence(bad_src, path="tests/test_mock.py")
+    assert any(e["detector"] == asa.DETECTOR_TDD_SLOP_GUARD and e["rule"] == "MOCK_TO_BEHAVIOR_SLOP" for e in ev)
+
+    ok_src = "\n".join([
+        "from unittest import mock",
+        "import subprocess",
+        "def test_ok_mock():",
+        "    fake = mock.MagicMock(returncode=0, stdout='ok')",
+        "    with mock.patch('subprocess.run', return_value=fake):",
+        "        res = subprocess.run(['echo', 'ok'])",
+        "    assert res.returncode == 0",
+    ])
+    assert asa.extract_tdd_slop_guard_evidence(ok_src, path="tests/test_mock_ok.py") == []
+
+
+def test_pillar5_hardcoded_count_and_prose_slop() -> None:
+    long_prose = " ".join(["this", "documentation", "sentence", "describes", "exact", "wording", "that", "drifts", "easily"])
+    bad_src = "\n".join([
+        "from pathlib import Path",
+        "def test_bad_count_and_prose():",
+        "    skills = load_skills()",
+        "    assert len(skills) == 17",
+        "    doc = Path('README.md').read_text(encoding='utf-8')",
+        f"    assert {long_prose!r} in doc",
+    ])
+    ev = asa.extract_tdd_slop_guard_evidence(bad_src, path="tests/test_doc.py")
+    assert any(e["detector"] == asa.DETECTOR_TDD_SLOP_GUARD and e["rule"] == "HARDCODED_COUNT_PROSE_SLOP" for e in ev)
+
+    ok_src = "\n".join([
+        "from pathlib import Path",
+        "def test_ok_count_and_doc():",
+        "    skills = ['alpha', 'beta']",
+        "    assert len(skills) >= 1",
+        "    assert len([]) == 0",
+        "    assert len(['only']) == 1",
+        "    assert len(skills) == 2",
+        "    doc = Path('README.md').read_text(encoding='utf-8')",
+        "    assert '## Usage' in doc",
+        "    assert '--strict' in doc",
+    ])
+    assert asa.extract_tdd_slop_guard_evidence(ok_src, path="tests/test_doc_ok.py") == []
+
+
+def test_pillar5_inline_waivers() -> None:
+    valid_src = "\n".join([
+        "def test_waived():",
+        "    # tdd-slop-guard: allow-next-line[HARDCODED_COUNT_PROSE_SLOP] reason=wire_protocol expires=2099-12-31",
+        "    assert len(skills) == 17",
+    ])
+    assert asa.extract_tdd_slop_guard_evidence(valid_src, path="tests/test_waiver_ok.py") == []
+
+    missing_reason = "\n".join([
+        "def test_missing_reason():",
+        "    # tdd-slop-guard: allow-next-line[HARDCODED_COUNT_PROSE_SLOP] expires=2099-12-31",
+        "    assert len(skills) == 17",
+    ])
+    ev_missing = asa.extract_tdd_slop_guard_evidence(missing_reason, path="tests/test_waiver_bad1.py")
+    assert any(e["kind"] == "expired_or_invalid_waiver" for e in ev_missing)
+
+    expired_src = "\n".join([
+        "def test_expired():",
+        "    # tdd-slop-guard: allow-next-line[HARDCODED_COUNT_PROSE_SLOP] reason=old expires=2020-01-01",
+        "    assert len(skills) == 17",
+    ])
+    ev_expired = asa.extract_tdd_slop_guard_evidence(expired_src, path="tests/test_waiver_bad2.py")
+    assert any(e["kind"] == "expired_or_invalid_waiver" for e in ev_expired)
+
+
+def test_pillar5_scan_tdd_slop_guard_and_cli_exit_codes(tmp_path: Path) -> None:
+    clean_repo = tmp_path / "clean_repo"
+    (clean_repo / "tests").mkdir(parents=True, exist_ok=True)
+    (clean_repo / "tests" / "test_clean.py").write_text("def test_ok():\n    assert 1 + 1 == 2\n", encoding="utf-8")
+    clean_res = asa.scan_tdd_slop_guard(clean_repo, strict=True)
+    assert clean_res["passed"] is True
+    assert _run_slop_cli("--tdd-slop-guard", "--repo", str(clean_repo), "--json", "--strict").returncode == 0
+
+    bad_repo = tmp_path / "bad_repo"
+    (bad_repo / "tests").mkdir(parents=True, exist_ok=True)
+    (bad_repo / "tests" / "test_sloppy.py").write_text("def test_bad():\n    assert len(skills) == 17\n", encoding="utf-8")
+    bad_res = asa.scan_tdd_slop_guard(bad_repo, strict=True)
+    assert bad_res["passed"] is False
+    assert _run_slop_cli("--tdd-slop-guard", "--repo", str(bad_repo), "--json", "--strict").returncode == 1
+
+    bad_baseline = tmp_path / "bad_baseline.json"
+    bad_baseline.write_text("{not valid json", encoding="utf-8")
+    assert _run_slop_cli("--tdd-slop-guard", "--repo", str(clean_repo), "--baseline", str(bad_baseline), "--json", "--strict").returncode == 2
+    assert _run_slop_cli("--tdd-slop-guard", "--repo", str(clean_repo), "--diff-base", "nonexistent-ref-xyz-000", "--json", "--strict").returncode == 2
+
+
+def test_pillar5_anti_theater_guard_include_tests(tmp_path: Path) -> None:
+    import os
+
+    repo = tmp_path / "guard_repo"
+    (repo / "src").mkdir(parents=True, exist_ok=True)
+    (repo / "tests").mkdir(parents=True, exist_ok=True)
+    (repo / "src" / "clean.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8")
+    (repo / "tests" / "test_sloppy.py").write_text("def test_bad():\n    assert len(skills) == 17\n", encoding="utf-8")
+
+    env = os.environ | {"PYTHONPATH": str(REPO_ROOT)}
+    default_proc = subprocess.run(
+        [sys.executable, "-B", str(SCRIPTS_DIR / "anti_theater_guard.py"), "--repo-root", str(repo), "--format", "json", "--strict"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        cwd=str(REPO_ROOT),
+        env=env,
+    )
+    assert default_proc.returncode == 0
+
+    incl_proc = subprocess.run(
+        [sys.executable, "-B", str(SCRIPTS_DIR / "anti_theater_guard.py"), "--repo-root", str(repo), "--format", "json", "--strict", "--include-tests"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        cwd=str(REPO_ROOT),
+        env=env,
+    )
+    assert incl_proc.returncode == 1
+    assert "tdd_slop_guard" in json.loads(incl_proc.stdout)

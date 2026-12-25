@@ -370,7 +370,7 @@ def run_naturalistic_acceptance(
 
     objective_prompt = (
         "Add a `multiply(a: int, b: int) -> int` helper to `src/app.py`, "
-        "verify it with a unit test, and ensure the repository stays clean."
+        "verify its real runtime behavior via an E2E CLI check (no mock-heavy unit-test ceremony), and ensure the repository stays clean."
     )
     template_hash = _repo_template_hash(nat_repo)
 

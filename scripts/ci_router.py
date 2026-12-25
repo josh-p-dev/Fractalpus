@@ -749,7 +749,6 @@ def route_wave_ci(
 
 
 _HIGH_RISK_EXACT = {
-    "scripts/config_loader.py",
     "scripts/live_activation_verify.py",
     "scripts/fractalpus_cli.py",
     "fractalpus/__init__.py",
@@ -770,13 +769,37 @@ _IMMUTABLE_RAIL_EXACT = frozenset(
         "fractalpus/holdout_gate.py",
         "benchmarks/frontier_holdout_pack.json",
         "AGENTS.md",
-        "fractalpus.config.json",
-        "fractalpus.config.schema.json",
         ".ops/fractalpus.json",
         "hooks.json",
         "pytest.ini",
         "setup.cfg",
     }
+)
+_CONFIG_SCHEMA_FILES = frozenset(
+    {
+        "fractalpus.config.json",
+        "fractalpus.config.schema.json",
+    }
+)
+_FAST_PATH_CONFIG_SCHEMA_TESTS = (
+    "tests/test_config_validation.py",
+    "tests/test_fractalpus_config_and_cli.py",
+    "tests/test_ops_config_override_isolation.py",
+    "tests/test_mutable_model_bans_gears.py",
+    "tests/test_gear_shifting.py",
+    "tests/test_cfg_gear_fixes.py",
+    "tests/test_worktree_config_inheritance.py",
+    "tests/test_w27c_config_and_wheel_upgrade.py",
+    "tests/test_wave6_l3_config_pcp.py",
+    "tests/test_wave7_docs_and_config.py",
+    "tests/test_packaging_and_hygiene.py",
+    "tests/test_anti_sandbag_and_intent_expansion.py",
+)
+_FAST_PATH_TEMPLATES_TESTS = (
+    "tests/test_packaging_and_hygiene.py",
+    "tests/test_wave4_onboarding_hygiene.py",
+    "tests/test_wave7_docs_and_config.py",
+    "tests/test_svg_readme_showcase.py",
 )
 _IMMUTABLE_RAIL_PREFIXES = (
     "hooks/",
@@ -841,7 +864,7 @@ _FAST_PATH_PCP_TESTS = (
     "tests/test_wave4_onboarding_hygiene.py",
     "tests/test_svg_readme_showcase.py",
 )
-_DOCS_ASSET_PREFIXES = ("docs/", "assets/", "skills/", "pcp/", "rules/")
+_DOCS_ASSET_PREFIXES = ("docs/", "assets/", "skills/", "pcp/", "rules/", "templates/")
 _REPO_GRAPH_IGNORED_DIRS = frozenset(
     {".git", ".ops", "__pycache__", ".venv", "venv", "node_modules", ".pytest_cache"}
 )
@@ -991,6 +1014,97 @@ def _is_full_suite_env_enabled() -> tuple[bool, str | None]:
     return False, None
 
 
+def _is_full_ci_marker_enabled() -> tuple[bool, str | None]:
+    """Return ``(enabled, source_env)`` when PR/commit env vars request ``[full-ci]``."""
+    for env_name in ("PR_TITLE", "PR_BODY", "HEAD_COMMIT_MSG"):
+        raw = os.environ.get(env_name)
+        if raw and "[full-ci]" in raw.lower():
+            return True, env_name
+    return False, None
+
+
+def _is_safe_config_schema_diff(
+    repo_root: Path,
+    base_ref: str | None,
+    head_ref: str | None,
+    runner: RunnerFn = default_runner,
+) -> bool:
+    """Return True iff ``fractalpus.config.json`` does not weaken safety rails or model bans.
+
+    Fails closed (returns False) on git diff/show errors, JSON parse errors, removed/flipped
+    ``safety_rails`` entries, weakened ``forbidden_path_patterns`` or ``max_staged_blob_mb``,
+    or removed entries from ``banned_models.universal_substrings`` / ``child_only_substrings``.
+    """
+    if not base_ref or not head_ref:
+        return True
+    try:
+        base_proc = runner(
+            ["git", "-C", str(repo_root), "show", f"{base_ref}:fractalpus.config.json"],
+            DEFAULT_GH_TIMEOUT_SECONDS,
+        )
+        head_proc = runner(
+            ["git", "-C", str(repo_root), "show", f"{head_ref}:fractalpus.config.json"],
+            DEFAULT_GH_TIMEOUT_SECONDS,
+        )
+        if base_proc.returncode != 0 or head_proc.returncode != 0:
+            return False
+        base_cfg = json.loads(base_proc.stdout)
+        head_cfg = json.loads(head_proc.stdout)
+        if not isinstance(base_cfg, dict) or not isinstance(head_cfg, dict):
+            return False
+
+        base_safety = base_cfg.get("safety_rails")
+        if isinstance(base_safety, dict):
+            head_safety = head_cfg.get("safety_rails")
+            if not isinstance(head_safety, dict):
+                return False
+            for key, base_val in base_safety.items():
+                if key not in head_safety:
+                    return False
+                head_val = head_safety[key]
+                if isinstance(base_val, bool):
+                    if base_val is True and head_val is not True:
+                        return False
+                elif key == "forbidden_path_patterns" and isinstance(base_val, list):
+                    if not isinstance(head_val, list):
+                        return False
+                    base_set = {str(x) for x in base_val}
+                    head_set = {str(x) for x in head_val}
+                    if not base_set.issubset(head_set):
+                        return False
+                elif (
+                    key == "max_staged_blob_mb"
+                    and isinstance(base_val, (int, float))
+                    and not isinstance(base_val, bool)
+                ):
+                    if (
+                        not isinstance(head_val, (int, float))
+                        or isinstance(head_val, bool)
+                        or head_val > base_val
+                    ):
+                        return False
+
+        base_banned = base_cfg.get("banned_models")
+        if isinstance(base_banned, dict):
+            head_banned = head_cfg.get("banned_models")
+            if not isinstance(head_banned, dict):
+                return False
+            for subkey in ("universal_substrings", "child_only_substrings"):
+                base_list = base_banned.get(subkey)
+                if isinstance(base_list, list):
+                    head_list = head_banned.get(subkey)
+                    if not isinstance(head_list, list):
+                        return False
+                    base_tokens = {str(x).strip().lower() for x in base_list if str(x).strip()}
+                    head_tokens = {str(x).strip().lower() for x in head_list if str(x).strip()}
+                    if not base_tokens.issubset(head_tokens):
+                        return False
+
+        return True
+    except Exception:
+        return False
+
+
 def _is_conftest_path(posix_path: str) -> bool:
     return posix_path.rsplit("/", 1)[-1] == "conftest.py"
 
@@ -1095,24 +1209,32 @@ def _is_version_only_plugin_json_diff(
 def _fast_path_targets_for_file(
     posix_path: str,
     version_only_set: set[str],
+    repo_root: Path | None = None,
 ) -> tuple[str, ...] | None:
-    """Return targeted fast-path tests for a docs/asset/rules/pcp/version-only file, or None."""
+    """Return targeted fast-path tests for a docs/asset/rules/pcp/templates/config/version-only file, or None."""
+    targets: tuple[str, ...] | None = None
     if posix_path in version_only_set:
-        return _FAST_PATH_VERSION_METADATA_TESTS
-    if posix_path in _FAST_PATH_DOCS_FILES or posix_path.startswith(("docs/", "assets/")):
-        return _FAST_PATH_DOCS_TESTS
-    if posix_path.startswith("skills/"):
-        return _FAST_PATH_SKILLS_TESTS
-    if posix_path.startswith("rules/"):
-        return _FAST_PATH_RULES_TESTS
-    if posix_path.startswith("pcp/"):
-        return _FAST_PATH_PCP_TESTS
-    return None
+        targets = _FAST_PATH_VERSION_METADATA_TESTS
+    elif posix_path in _CONFIG_SCHEMA_FILES:
+        targets = _FAST_PATH_CONFIG_SCHEMA_TESTS
+    elif posix_path in _FAST_PATH_DOCS_FILES or posix_path.startswith(("docs/", "assets/")):
+        targets = _FAST_PATH_DOCS_TESTS
+    elif posix_path.startswith("skills/"):
+        targets = _FAST_PATH_SKILLS_TESTS
+    elif posix_path.startswith("rules/"):
+        targets = _FAST_PATH_RULES_TESTS
+    elif posix_path.startswith("pcp/"):
+        targets = _FAST_PATH_PCP_TESTS
+    elif posix_path.startswith("templates/"):
+        targets = _FAST_PATH_TEMPLATES_TESTS
+    if targets is not None and repo_root is not None:
+        return tuple(t for t in targets if (repo_root / t).exists())
+    return targets
 
 
 def _shard_policy(ci_path: str, selected_test_count: int) -> tuple[int, str]:
     """Return ``(shard_count, shard_matrix)`` for a given routing path and test count."""
-    if ci_path == "docs_release_fast":
+    if ci_path in ("docs_release_fast", "config_schema_fast"):
         return 1, "[1]"
     if ci_path == "ast_scoped" and selected_test_count <= SCOPED_SINGLE_SHARD_MAX_TESTS:
         return 1, "[1]"
@@ -1618,11 +1740,13 @@ def _is_path_in_git_ref(
 
 
 def _is_blast_radius_or_deleted_fallback(fail_closed_reason: str | None) -> bool:
-    """Return True for init blast-radius or deleted_module fail-closed reasons."""
+    """Return True for init blast-radius, deleted_module, or config_loader core_entrypoint fail-closed reasons."""
     if not isinstance(fail_closed_reason, str):
         return False
-    return fail_closed_reason.startswith("blast_radius_tests:fractalpus/__init__.py:") or (
-        fail_closed_reason.startswith("deleted_module:")
+    return (
+        fail_closed_reason.startswith("blast_radius_tests:fractalpus/__init__.py:")
+        or fail_closed_reason.startswith("deleted_module:")
+        or fail_closed_reason == "core_entrypoint:scripts/config_loader.py"
     )
 
 
@@ -1775,6 +1899,30 @@ def select_impacted_tests(
             version_only_metadata_files=[],
         )
 
+    full_ci_marker, marker_env = _is_full_ci_marker_enabled()
+    if full_ci_marker:
+        receipt = {
+            **_receipt_fields_from_inc(None),
+            "full_suite": True,
+            "kill_switch_active": True,
+            "fail_closed_reason": f"env_override:{marker_env}=[full-ci]",
+        }
+        return _build_selection_result(
+            ci_path="full_matrix",
+            full_matrix_required=True,
+            reason=f"[full-ci] marker found in {marker_env}; running full matrix.",
+            changed_files=normalized,
+            pytest_targets=["tests"],
+            high_risk_matches=[],
+            impacted_packages=[],
+            polyglot_commands=[],
+            ecosystem_checks={},
+            receipt=receipt,
+            repo_graph_used=False,
+            repo_graph_tests=[],
+            version_only_metadata_files=[],
+        )
+
     if not normalized:
         receipt = {**_receipt_fields_from_inc(None), "full_suite": True}
         return _build_selection_result(
@@ -1900,20 +2048,54 @@ def select_impacted_tests(
             version_only_metadata_files=version_only_metadata_files,
         )
 
+    if "fractalpus.config.json" in normalized and not _is_safe_config_schema_diff(
+        root, base_ref, head_ref, runner=runner
+    ):
+        receipt = {
+            **_receipt_fields_from_inc(None),
+            "full_suite": True,
+            "fail_closed_reason": "config_safety_rail_weakened",
+        }
+        return _build_selection_result(
+            ci_path="full_matrix",
+            full_matrix_required=True,
+            reason=(
+                "fractalpus.config.json safety_rails or banned_models weakened "
+                "(or diff/JSON check failed); failing closed to full matrix."
+            ),
+            changed_files=normalized,
+            pytest_targets=["tests"],
+            high_risk_matches=["fractalpus.config.json"],
+            impacted_packages=impacted_packages,
+            polyglot_commands=polyglot_commands,
+            ecosystem_checks=ecosystem_checks,
+            receipt=receipt,
+            repo_graph_used=False,
+            repo_graph_tests=[],
+            version_only_metadata_files=[],
+        )
+
     version_only_set = set(version_only_metadata_files)
     fast_targets: set[str] = set()
     remaining_files: list[str] = []
+    has_config_schema_files = False
     for path_str in normalized:
         if cli_additive_bypass and path_str == "fractalpus/cli.py":
             if (root / "tests/test_cli_wiring.py").is_file():
                 fast_targets.add("tests/test_cli_wiring.py")
             continue
-        mapped = _fast_path_targets_for_file(path_str, version_only_set)
+        if path_str in _CONFIG_SCHEMA_FILES:
+            has_config_schema_files = True
+        mapped = _fast_path_targets_for_file(path_str, version_only_set, repo_root=root)
         if mapped is not None:
             for candidate in mapped:
                 if (root / candidate).is_file():
                     fast_targets.add(candidate)
         else:
+            if path_str == "scripts/config_loader.py":
+                for candidate in _FAST_PATH_CONFIG_SCHEMA_TESTS:
+                    if (root / candidate).exists():
+                        fast_targets.add(candidate)
             remaining_files.append(path_str)
 
     if not remaining_files and not polyglot_ecosystems:
@@ -1945,19 +2127,22 @@ def select_impacted_tests(
                 repo_graph_tests=[],
                 version_only_metadata_files=version_only_metadata_files,
             )
+        fast_ci_path = "config_schema_fast" if has_config_schema_files else "docs_release_fast"
         if fast_targets:
             selected_fast = sorted(fast_targets)
-            reason = f"Docs/assets/release fast path matched {len(selected_fast)} test file(s)."
+            label = "Config/schema" if has_config_schema_files else "Docs/assets/release"
+            reason = f"{label} fast path matched {len(selected_fast)} test file(s)."
         else:
             selected_fast = ["tests"] if (root / "tests").is_dir() else []
-            reason = "Docs/assets/release fast path found no targeted tests; falling back to tests directory."
+            label = "Config/schema" if has_config_schema_files else "Docs/assets/release"
+            reason = f"{label} fast path found no targeted tests; falling back to tests directory."
         receipt = {
             **_receipt_fields_from_inc(None),
             "selected_tests": list(selected_fast),
             "full_suite": False,
         }
         return _build_selection_result(
-            ci_path="docs_release_fast",
+            ci_path=fast_ci_path,
             full_matrix_required=False,
             reason=reason,
             changed_files=normalized,

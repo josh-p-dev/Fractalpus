@@ -1231,7 +1231,7 @@ _ARM_BRIEF_SPECS: dict[str, dict[str, str]] = {
             "- Avoid unrelated refactoring or speculative abstractions.\n"
             "- Respect all immutable safety rails and Elegance Gate limits."
         ),
-        "scope": "Target file(s) implicated by the repro plus a focused regression test.",
+        "scope": "Target file(s) implicated by the repro plus a lean behavioral repro check (no mocks or change-detectors).",
         "acceptance": (
             "- Observed repro command(s) exit `0`.\n"
             "- Full targeted test suite exits `0`.\n"
@@ -1249,7 +1249,7 @@ _ARM_BRIEF_SPECS: dict[str, dict[str, str]] = {
             "- Stay competitive within the scorecard tie band against Box A.\n"
             "- Respect all immutable safety rails and Elegance Gate limits."
         ),
-        "scope": "Target module, shared contract/invariant boundary, and class-level regression tests.",
+        "scope": "Target module, shared contract/invariant boundary, and class-level E2E/invariant checks.",
         "acceptance": (
             "- Observed repro command(s) and class-level edge cases exit `0`.\n"
             "- Eliminates systemic root cause rather than patching a single symptom.\n"

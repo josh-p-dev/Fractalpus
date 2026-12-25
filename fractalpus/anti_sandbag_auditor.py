@@ -22,10 +22,13 @@ import argparse
 import ast
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import datetime
+import hashlib
 import json
 import math
 from pathlib import Path
 import re
+import subprocess
 import sys
 from typing import Any
 
@@ -37,6 +40,7 @@ DETECTOR_LEARNED_HELPLESSNESS_DEFER = "LEARNED_HELPLESSNESS_DEFER"
 DETECTOR_INTENT_FLATTENING_CHECK = "INTENT_FLATTENING_CHECK"
 DETECTOR_INTENT_META_SUBSTITUTION = "INTENT_META_SUBSTITUTION"
 DETECTOR_TDD_THEATER = "TDD_THEATER"
+DETECTOR_TDD_SLOP_GUARD = "TDD_SLOP_GUARD"
 
 ALL_DETECTORS: tuple[str, ...] = (
     DETECTOR_INVENTED_PARALLEL_CAP,
@@ -44,6 +48,7 @@ ALL_DETECTORS: tuple[str, ...] = (
     DETECTOR_INTENT_FLATTENING_CHECK,
     DETECTOR_INTENT_META_SUBSTITUTION,
     DETECTOR_TDD_THEATER,
+    DETECTOR_TDD_SLOP_GUARD,
 )
 
 EVALUATION_SOURCE = "deterministic_offline_fallback"
@@ -885,10 +890,46 @@ def extract_hard_cap_ast_evidence(
             "check_kind": CHECK_KIND,
         })
 
+    def _func_has_static_upper_clamp(func_node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+        for sub in ast.walk(func_node):
+            if (
+                isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Name)
+                and sub.func.id == "min"
+                and len(sub.args) >= 2
+                and not any(_contains_len_call(arg) for arg in sub.args)
+                and not any(_arg_has_excluded_non_concurrency_name(arg) for arg in sub.args)
+            ):
+                cap_indices: list[int] = []
+                for idx, arg in enumerate(sub.args):
+                    is_cap_name = (
+                        isinstance(arg, ast.Name) and _is_hard_cap_symbol_name(arg.id)
+                    ) or (
+                        isinstance(arg, ast.Attribute) and _is_hard_cap_symbol_name(arg.attr)
+                    )
+                    if is_cap_name or (_positive_finite_number(arg) is not None):
+                        cap_indices.append(idx)
+                for cap_idx in cap_indices:
+                    if any(
+                        other_idx != cap_idx and _is_caller_limit_arg(other_arg)
+                        for other_idx, other_arg in enumerate(sub.args)
+                    ):
+                        return True
+            elif isinstance(sub, ast.If) and isinstance(sub.test, ast.Compare):
+                for op, comp in zip(sub.test.ops, sub.test.comparators):
+                    if isinstance(op, (ast.Gt, ast.GtE)):
+                        if _positive_finite_number(comp) is not None or (
+                            isinstance(comp, ast.Name) and _is_hard_cap_symbol_name(comp.id)
+                        ) or (
+                            isinstance(comp, ast.Attribute) and _is_hard_cap_symbol_name(comp.attr)
+                        ):
+                            return True
+        return False
+
     def _visit(node: ast.AST, *, in_clamp_func: bool) -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             is_clamp = _is_clamp_concurrency_func_name(node.name)
-            if is_clamp:
+            if is_clamp and _func_has_static_upper_clamp(node):
                 _emit("clamp_concurrency_function", node.name, None, node)
             for child in ast.iter_child_nodes(node):
                 _visit(child, in_clamp_func=is_clamp)
@@ -960,6 +1001,16 @@ _TDD_THEATER_INVENTORY_TOKENS: frozenset[str] = frozenset({
     "rglob",
     "iterdir",
     "listdir",
+    "checks",
+    "rules",
+    "hooks",
+    "detectors",
+    "tests",
+    "workflows",
+    "gears",
+    "templates",
+    "schemas",
+    "subcommands",
 })
 
 
@@ -2027,7 +2078,7 @@ def audit_repo(
     pcp_only: bool = False,
     target_paths: Sequence[Path | str] | None = None,
     strict: bool = False,
-    scan_python: bool = False,
+    scan_python: bool = True,
 ) -> dict[str, Any]:
     """Run anti-sandbagging, learned-helplessness, and PCP contract audits on a repo."""
     root = Path(repo_root).resolve()
@@ -2035,6 +2086,7 @@ def audit_repo(
     collected: list[dict[str, Any]] = []
     ast_hard_cap_evidence: list[dict[str, Any]] = []
     ast_tdd_theater_evidence: list[dict[str, Any]] = []
+    skipped_checks: list[str] = []
 
     pcp_contracts: dict[str, Any] | None = None
     pcp_ok = True
@@ -2055,12 +2107,17 @@ def audit_repo(
         explicit_python_targets = bool(target_paths) and bool(
             _collect_python_target_files(root, target_paths)
         )
-        ast_hard_cap_evidence = _collect_python_ast_evidence(root, target_paths=target_paths)
         if scan_python or explicit_python_targets:
+            ast_hard_cap_evidence = _collect_python_ast_evidence(root, target_paths=target_paths)
             if unlimited:
                 collected.extend(_evidence_to_finding(ev).to_dict() for ev in ast_hard_cap_evidence)
-            ast_tdd_theater_evidence = _collect_python_tdd_theater_evidence(root, target_paths=target_paths)
-            collected.extend(_tdd_theater_evidence_to_finding(ev).to_dict() for ev in ast_tdd_theater_evidence)
+            if explicit_python_targets:
+                ast_tdd_theater_evidence = _collect_python_tdd_theater_evidence(root, target_paths=target_paths)
+                collected.extend(_tdd_theater_evidence_to_finding(ev).to_dict() for ev in ast_tdd_theater_evidence)
+            else:
+                skipped_checks.append("ast_tdd_theater_evidence")
+        else:
+            skipped_checks.extend(["ast_hard_cap_evidence", "ast_tdd_theater_evidence"])
 
     findings = _dedupe_findings(collected)
     by_severity: dict[str, int] = {"P0": 0, "P1": 0, "P2": 0}
@@ -2084,6 +2141,7 @@ def audit_repo(
         "evaluation_source": EVALUATION_SOURCE,
         "check_kind": CHECK_KIND,
         "pcp_contracts": pcp_contracts,
+        "skipped_checks": skipped_checks,
         "ast_hard_cap_evidence": ast_hard_cap_evidence,
         "ast_tdd_theater_evidence": ast_tdd_theater_evidence,
         "findings": findings,
@@ -2092,6 +2150,761 @@ def audit_repo(
             "by_severity": by_severity,
             "by_detector": by_detector,
         },
+    }
+
+
+_SLOP_RULE_LIVE_CONFIG = "LIVE_CONFIG_SNAPSHOT_SLOP"
+_SLOP_RULE_MOCK_BEHAVIOR = "MOCK_TO_BEHAVIOR_SLOP"
+_SLOP_RULE_COUNT_PROSE = "HARDCODED_COUNT_PROSE_SLOP"
+
+_SLOP_MODEL_SLUG_RE = re.compile(
+    r"^(?:gemini-(?:helium|4-neon|neon|carbon)-(?:low|medium|high|xhigh)|gpt-\d+\.\d+-astra)$"
+)
+_SLOP_WAIVER_RE = re.compile(
+    r"^\s*#\s*tdd-slop-guard:\s*allow-next-line(?:\[([A-Za-z0-9_]+)\])?(.*)$"
+)
+_SLOP_REASON_RE = re.compile(r"\breason=([^\s]+(?:\s+(?!expires=)[^\s]+)*)")
+_SLOP_EXPIRES_RE = re.compile(r"\bexpires=(\d{4}-\d{2}-\d{2})\b")
+_SLOP_SHIFT_BUDGET_KEYS: frozenset[str] = frozenset({
+    "shift_budgets",
+    "yellow_turns",
+    "red_turns",
+    "yellow_steps",
+    "red_steps",
+})
+_SLOP_SAFETY_RAIL_TOKENS: frozenset[str] = frozenset({
+    "banned_models",
+    "universal_substrings",
+    "child_only_substrings",
+    "is_topology_unlimited",
+    "fanout_cap",
+})
+_SLOP_EXTERNAL_IO_TARGETS: tuple[str, ...] = (
+    "subprocess.run",
+    "subprocess.Popen",
+    "urllib.request",
+    "http.client",
+    "socket",
+    "time.sleep",
+    "os.environ",
+    "shutil.which",
+    "sys.platform",
+)
+_SLOP_MOCK_ASSERT_ATTRS: frozenset[str] = frozenset({
+    "assert_called",
+    "assert_called_once",
+    "assert_called_with",
+    "assert_called_once_with",
+    "assert_any_call",
+    "assert_has_calls",
+    "assert_not_called",
+})
+_SLOP_MOCK_STATE_ATTRS: frozenset[str] = frozenset({
+    "call_count",
+    "call_args",
+    "call_args_list",
+    "called",
+})
+_SLOP_DOC_PATH_RE = re.compile(
+    r"(?:^|/)(?:README\.md|CHANGELOG\.md|llms\.txt|docs/[^/]+\.md|skills/[^/]+/SKILL\.md|pcp/.+\.md)$"
+)
+_SLOP_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+_SLOP_PCP_REGEXES: tuple[re.Pattern[str], ...] = tuple(
+    pat for _, checks in _PCP_CONTRACT_REQUIREMENTS for _, pat in checks
+)
+
+
+def _slop_fingerprint(rule: str, kind: str, path: str, symbol: str) -> str:
+    return hashlib.sha256(f"{rule}|{kind}|{path}|{symbol}".encode("utf-8")).hexdigest()[:16]
+
+
+def _build_slop_finding(
+    *,
+    rule: str,
+    kind: str,
+    severity: str,
+    path: str,
+    line: int,
+    col: int,
+    symbol: str,
+    evidence: str,
+    message: str,
+    remediation: str,
+) -> dict[str, Any]:
+    return {
+        "detector": DETECTOR_TDD_SLOP_GUARD,
+        "rule": rule,
+        "kind": kind,
+        "severity": severity,
+        "path": path,
+        "line": int(line),
+        "col": int(col),
+        "symbol": symbol,
+        "fingerprint": _slop_fingerprint(rule, kind, path, symbol),
+        "evidence": evidence,
+        "message": message,
+        "remediation": remediation,
+    }
+
+
+def _parse_slop_waivers(
+    lines: Sequence[str],
+    *,
+    path: str,
+    today: datetime.date,
+) -> tuple[dict[int, set[str]], list[dict[str, Any]]]:
+    """Parse inline ``# tdd-slop-guard: allow-next-line[RULE] reason=... expires=YYYY-MM-DD`` waivers."""
+    valid_waivers: dict[int, set[str]] = {}
+    invalid_findings: list[dict[str, Any]] = []
+    for line_no, line in enumerate(lines, start=1):
+        match = _SLOP_WAIVER_RE.match(line)
+        if not match:
+            continue
+        rule = (match.group(1) or "").strip()
+        tail = match.group(2) or ""
+        reason_match = _SLOP_REASON_RE.search(tail)
+        reason = reason_match.group(1).strip() if reason_match else ""
+        expires_match = _SLOP_EXPIRES_RE.search(tail)
+        expires_str = expires_match.group(1) if expires_match else ""
+        expires_date: datetime.date | None = None
+        if expires_str:
+            try:
+                expires_date = datetime.date.fromisoformat(expires_str)
+            except ValueError:
+                expires_date = None
+
+        error_reason = ""
+        if not rule:
+            error_reason = "missing [RULE]"
+        elif not reason:
+            error_reason = "missing or empty reason="
+        elif expires_date is None:
+            error_reason = "missing or malformed expires=YYYY-MM-DD"
+        elif expires_date < today:
+            error_reason = f"expired on {expires_date.isoformat()}"
+
+        if error_reason:
+            eff_rule = rule or "WAIVER"
+            invalid_findings.append(
+                _build_slop_finding(
+                    rule=eff_rule,
+                    kind="expired_or_invalid_waiver",
+                    severity="P1",
+                    path=path,
+                    line=line_no,
+                    col=0,
+                    symbol=f"waiver:{eff_rule}",
+                    evidence=line.strip(),
+                    message=f"Invalid or expired tdd-slop-guard waiver ({error_reason}).",
+                    remediation=(
+                        "Fix the waiver with a valid [RULE], non-empty reason=..., and "
+                        "future ISO expires=YYYY-MM-DD date, or remove the waiver and fix the test."
+                    ),
+                )
+            )
+        else:
+            valid_waivers.setdefault(line_no + 1, set()).add(rule)
+    return valid_waivers, invalid_findings
+
+
+def _is_safety_rail_node(node: ast.AST) -> bool:
+    text = _safe_unparse(node, "")
+    if any(tok in text for tok in _SLOP_SAFETY_RAIL_TOKENS):
+        return True
+    if "max_parallel_" in text:
+        return True
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "isinstance":
+        return True
+    return False
+
+
+def _node_references_any(node: ast.AST, keys: frozenset[str]) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Constant) and isinstance(sub.value, str) and sub.value in keys:
+            return True
+        if isinstance(sub, ast.Name) and sub.id in keys:
+            return True
+        if isinstance(sub, ast.Attribute) and sub.attr in keys:
+            return True
+    return False
+
+
+def _is_int_sequence_literal(node: ast.AST) -> bool:
+    if not isinstance(node, (ast.List, ast.Tuple)) or len(node.elts) < 3:
+        return False
+    return all(
+        isinstance(elt, ast.Constant)
+        and isinstance(elt.value, int)
+        and not isinstance(elt.value, bool)
+        for elt in node.elts
+    )
+
+
+def _is_int_constant(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, int)
+        and not isinstance(node.value, bool)
+    )
+
+
+def _is_external_io_target(target: str) -> bool:
+    return any(target == prefix or target.startswith(prefix + ".") for prefix in _SLOP_EXTERNAL_IO_TARGETS)
+
+
+def _collect_local_literal_containers(func_node: ast.AST) -> set[str]:
+    names: set[str] = set()
+    for node in ast.walk(func_node):
+        if isinstance(node, ast.Assign) and isinstance(node.value, (ast.List, ast.Tuple, ast.Set, ast.Dict)):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name):
+                    names.add(tgt.id)
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.value, (ast.List, ast.Tuple, ast.Set, ast.Dict))
+            and isinstance(node.target, ast.Name)
+        ):
+            names.add(node.target.id)
+    return names
+
+
+def _collect_local_mock_vars(func_node: ast.AST) -> set[str]:
+    names: set[str] = set()
+    for node in ast.walk(func_node):
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+            dotted = _dotted_call_name(node.value.func)
+            if dotted in ("Mock", "MagicMock", "mock.Mock", "mock.MagicMock") or dotted.endswith((".Mock", ".MagicMock")):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        names.add(tgt.id)
+        elif isinstance(node, ast.With):
+            for item in node.items:
+                if isinstance(item.context_expr, ast.Call):
+                    dotted = _dotted_call_name(item.context_expr.func)
+                    if dotted in ("patch", "mock.patch", "patch.object", "mock.patch.object") or dotted.endswith((".patch", ".patch.object")):
+                        if isinstance(item.optional_vars, ast.Name):
+                            names.add(item.optional_vars.id)
+    return names
+
+
+def _is_synthetic_config_fixture(func_node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    arg_names = {arg.arg for arg in func_node.args.args + func_node.args.kwonlyargs}
+    if arg_names & {"tmp_path", "tmp_dir", "monkeypatch"}:
+        return True
+    for node in ast.walk(func_node):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "write_text"
+            and node.args
+        ):
+            arg0 = node.args[0]
+            if isinstance(arg0, ast.Call) and _dotted_call_name(arg0.func) == "json.dumps":
+                return True
+    return False
+
+
+def _scope_references_live_config(node: ast.AST) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Constant) and isinstance(sub.value, str) and "fractalpus.config.json" in sub.value:
+            return True
+    return False
+
+
+def _func_reads_doc_file(func_node: ast.AST) -> bool:
+    for node in ast.walk(func_node):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "read_text":
+            owner_text = _safe_unparse(node.func.value, "")
+            for pat_match in re.finditer(r"[\"']([^\"']+)[\"']", owner_text):
+                if _SLOP_DOC_PATH_RE.search(pat_match.group(1).replace("\\", "/")):
+                    return True
+    return False
+
+
+def _is_brittle_prose_string(value: str) -> bool:
+    stripped = value.strip()
+    if len(stripped) < 40 or len(stripped.split()) < 6:
+        return False
+    if stripped.startswith("# ") or stripped.startswith("## "):
+        return False
+    if any(tok in stripped for tok in ("--", "=", "::", "def ")):
+        return False
+    if any(pat.search(stripped) for pat in _SLOP_PCP_REGEXES):
+        return False
+    return True
+
+
+def _extract_patch_target(node: ast.Call, dotted: str) -> tuple[str | None, bool]:
+    """Return ``(target_string, is_private_non_dunder)`` for a patch/setattr call."""
+    is_patch = dotted in ("patch", "mock.patch") or dotted.endswith(".mock.patch")
+    is_patch_obj = dotted in ("patch.object", "mock.patch.object", "monkeypatch.setattr") or dotted.endswith(".mock.patch.object")
+    if is_patch and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+        target_str = node.args[0].value
+        return target_str, any(_is_private_non_dunder(seg) for seg in target_str.split("."))
+    if is_patch_obj:
+        if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str):
+            attr_name = node.args[1].value
+            arg0 = node.args[0]
+            symbol = f"{_safe_unparse(arg0)}.{attr_name}" if isinstance(arg0, (ast.Name, ast.Attribute)) else attr_name
+            return symbol, _is_private_non_dunder(attr_name)
+        if dotted == "monkeypatch.setattr" and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+            target_str = node.args[0].value
+            return target_str, any(_is_private_non_dunder(seg) for seg in target_str.split("."))
+    return None, False
+
+
+def extract_tdd_slop_guard_evidence(
+    source: str,
+    *,
+    path: str = "<memory>",
+    waiver_tokens: frozenset[str] = frozenset(),
+) -> list[dict[str, Any]]:
+    """Extract fail-closed AST ``TDD_SLOP_GUARD`` findings from Python test source."""
+    _ = waiver_tokens
+    if not isinstance(source, str) or not source.strip():
+        return []
+    tree = ast.parse(source)
+    lines = source.splitlines()
+    today = datetime.date.today()
+    valid_waivers, invalid_waiver_findings = _parse_slop_waivers(lines, path=path, today=today)
+
+    def _snippet(line_no: int) -> str:
+        return lines[line_no - 1].strip() if 1 <= line_no <= len(lines) else ""
+
+    raw_findings: list[dict[str, Any]] = []
+
+    def _emit(
+        rule: str,
+        kind: str,
+        node: ast.AST,
+        symbol: str,
+        message: str,
+        remediation: str,
+        severity: str = "P1",
+    ) -> None:
+        line_no = int(getattr(node, "lineno", 1))
+        col_no = int(getattr(node, "col_offset", 0))
+        if rule in valid_waivers.get(line_no, set()):
+            return
+        raw_findings.append(
+            _build_slop_finding(
+                rule=rule,
+                kind=kind,
+                severity=severity,
+                path=path,
+                line=line_no,
+                col=col_no,
+                symbol=symbol,
+                evidence=_snippet(line_no) or symbol,
+                message=message,
+                remediation=remediation,
+            )
+        )
+
+    def _check_live_config_node(node: ast.AST) -> None:
+        if _is_safety_rail_node(node):
+            return
+        if isinstance(node, ast.Assert):
+            test = node.test
+            if isinstance(test, ast.Compare) and len(test.ops) == 1 and len(test.comparators) == 1:
+                op = test.ops[0]
+                left, right = test.left, test.comparators[0]
+                if isinstance(op, (ast.Eq, ast.In)):
+                    for side in (left, right):
+                        if isinstance(side, ast.Constant) and isinstance(side.value, str) and _SLOP_MODEL_SLUG_RE.match(side.value):
+                            _emit(
+                                _SLOP_RULE_LIVE_CONFIG,
+                                "hardcoded_model_slug",
+                                node,
+                                side.value,
+                                f"Live config assertion pins concrete model slug '{side.value}'.",
+                                "Assert schema/contract invariants or use a synthetic config fixture instead of pinning live model slugs.",
+                            )
+                            return
+                if isinstance(op, ast.Eq):
+                    if _is_int_sequence_literal(right) or _is_int_sequence_literal(left):
+                        seq_node = right if _is_int_sequence_literal(right) else left
+                        _emit(
+                            _SLOP_RULE_LIVE_CONFIG,
+                            "hardcoded_fanout_list",
+                            node,
+                            _safe_unparse(seq_node),
+                            "Live config assertion pins concrete fanout integer list/tuple.",
+                            "Assert structural properties (e.g. non-empty, monotonic, valid bounds) rather than live config fanout snapshots.",
+                        )
+                        return
+                    if (_node_references_any(left, _SLOP_SHIFT_BUDGET_KEYS) and _is_int_constant(right)) or (
+                        _node_references_any(right, _SLOP_SHIFT_BUDGET_KEYS) and _is_int_constant(left)
+                    ):
+                        _emit(
+                            _SLOP_RULE_LIVE_CONFIG,
+                            "hardcoded_shift_budget_number",
+                            node,
+                            _safe_unparse(test),
+                            "Live config assertion pins concrete shift budget threshold number.",
+                            "Assert ordering/type invariants (e.g. yellow < red, positive ints) rather than live shift budget numbers.",
+                        )
+                        return
+                if isinstance(op, ast.In):
+                    if isinstance(left, ast.Constant) and isinstance(left.value, str) and _node_references_any(right, frozenset({"role_overrides"})):
+                        _emit(
+                            _SLOP_RULE_LIVE_CONFIG,
+                            "hardcoded_role_override_key",
+                            node,
+                            left.value,
+                            f"Live config assertion pins concrete role_overrides key '{left.value}'.",
+                            "Assert role_overrides schema/lookup behavior on a synthetic fixture instead of pinning live role keys.",
+                        )
+                        return
+        elif isinstance(node, ast.Call):
+            attr = node.func.attr if isinstance(node.func, ast.Attribute) else (node.func.id if isinstance(node.func, ast.Name) else "")
+            if attr in ("assertEqual", "assertIn") and len(node.args) >= 2:
+                a0, a1 = node.args[0], node.args[1]
+                for side in (a0, a1):
+                    if isinstance(side, ast.Constant) and isinstance(side.value, str) and _SLOP_MODEL_SLUG_RE.match(side.value):
+                        _emit(
+                            _SLOP_RULE_LIVE_CONFIG,
+                            "hardcoded_model_slug",
+                            node,
+                            side.value,
+                            f"Live config assertion pins concrete model slug '{side.value}'.",
+                            "Assert schema/contract invariants or use a synthetic config fixture instead of pinning live model slugs.",
+                        )
+                        return
+                if attr == "assertEqual":
+                    if _is_int_sequence_literal(a0) or _is_int_sequence_literal(a1):
+                        seq_node = a1 if _is_int_sequence_literal(a1) else a0
+                        _emit(
+                            _SLOP_RULE_LIVE_CONFIG,
+                            "hardcoded_fanout_list",
+                            node,
+                            _safe_unparse(seq_node),
+                            "Live config assertion pins concrete fanout integer list/tuple.",
+                            "Assert structural properties rather than live config fanout snapshots.",
+                        )
+                        return
+                    if (_node_references_any(a0, _SLOP_SHIFT_BUDGET_KEYS) and _is_int_constant(a1)) or (
+                        _node_references_any(a1, _SLOP_SHIFT_BUDGET_KEYS) and _is_int_constant(a0)
+                    ):
+                        _emit(
+                            _SLOP_RULE_LIVE_CONFIG,
+                            "hardcoded_shift_budget_number",
+                            node,
+                            _safe_unparse(node),
+                            "Live config assertion pins concrete shift budget threshold number.",
+                            "Assert ordering/type invariants rather than live shift budget numbers.",
+                        )
+                        return
+                if attr == "assertIn" and isinstance(a0, ast.Constant) and isinstance(a0.value, str) and _node_references_any(a1, frozenset({"role_overrides"})):
+                    _emit(
+                        _SLOP_RULE_LIVE_CONFIG,
+                        "hardcoded_role_override_key",
+                        node,
+                        a0.value,
+                        f"Live config assertion pins concrete role_overrides key '{a0.value}'.",
+                        "Assert role_overrides schema/lookup behavior on a synthetic fixture instead of pinning live role keys.",
+                    )
+
+    module_has_live_config = any(
+        isinstance(stmt, (ast.Assign, ast.AnnAssign)) and _scope_references_live_config(stmt)
+        for stmt in tree.body
+    )
+
+    def _check_function(func_node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        is_test_fn = func_node.name.startswith("test_")
+        check_live_cfg = (module_has_live_config or _scope_references_live_config(func_node)) and not _is_synthetic_config_fixture(func_node)
+        local_literals = _collect_local_literal_containers(func_node)
+        mock_vars = _collect_local_mock_vars(func_node)
+        reads_doc = is_test_fn and _func_reads_doc_file(func_node)
+
+        mock_patches = 0
+        mock_asserts = 0
+        real_asserts = 0
+
+        for node in ast.walk(func_node):
+            if check_live_cfg and isinstance(node, (ast.Assert, ast.Call)):
+                _check_live_config_node(node)
+
+            # Rule 3a: hardcoded_count_assertion
+            if isinstance(node, ast.Assert) and isinstance(node.test, ast.Compare):
+                cmp = node.test
+                if len(cmp.ops) == 1 and isinstance(cmp.ops[0], ast.Eq) and len(cmp.comparators) == 1:
+                    len_arg = _is_len_call(cmp.left)
+                    int_val = _is_positive_int_literal(cmp.comparators[0])
+                    if len_arg is None or int_val is None:
+                        len_arg = _is_len_call(cmp.comparators[0])
+                        int_val = _is_positive_int_literal(cmp.left)
+                    if len_arg is not None and int_val is not None:
+                        is_local_lit = isinstance(len_arg, ast.Name) and len_arg.id in local_literals
+                        if not is_local_lit and (int_val >= 5 or (int_val >= 2 and _expr_references_inventory(len_arg))):
+                            _emit(
+                                _SLOP_RULE_COUNT_PROSE,
+                                "hardcoded_count_assertion",
+                                node,
+                                f"len({_safe_unparse(len_arg)}) == {int_val}",
+                                f"Hardcoded count assertion len({_safe_unparse(len_arg)}) == {int_val} is brittle.",
+                                "Assert >=/<= invariants, membership, or exact behavior on a synthetic fixture.",
+                            )
+                # Rule 3b: brittle_prose_substring_assert
+                if reads_doc and len(cmp.ops) == 1 and isinstance(cmp.ops[0], (ast.In, ast.Eq)) and len(cmp.comparators) == 1:
+                    if isinstance(cmp.left, ast.Constant) and isinstance(cmp.left.value, str) and _is_brittle_prose_string(cmp.left.value):
+                        _emit(
+                            _SLOP_RULE_COUNT_PROSE,
+                            "brittle_prose_substring_assert",
+                            node,
+                            cmp.left.value[:60],
+                            "Brittle exact prose substring assertion against documentation file.",
+                            "Assert structural headers, CLI flags, JSON keys, or contract regex invariants instead of exact prose.",
+                        )
+
+            elif isinstance(node, ast.Call):
+                dotted = _dotted_call_name(node.func)
+                attr = node.func.attr if isinstance(node.func, ast.Attribute) else (node.func.id if isinstance(node.func, ast.Name) else "")
+
+                if attr == "assertEqual" and len(node.args) >= 2:
+                    len_arg = _is_len_call(node.args[0])
+                    int_val = _is_positive_int_literal(node.args[1])
+                    if len_arg is None or int_val is None:
+                        len_arg = _is_len_call(node.args[1])
+                        int_val = _is_positive_int_literal(node.args[0])
+                    if len_arg is not None and int_val is not None:
+                        is_local_lit = isinstance(len_arg, ast.Name) and len_arg.id in local_literals
+                        if not is_local_lit and (int_val >= 5 or (int_val >= 2 and _expr_references_inventory(len_arg))):
+                            _emit(
+                                _SLOP_RULE_COUNT_PROSE,
+                                "hardcoded_count_assertion",
+                                node,
+                                f"len({_safe_unparse(len_arg)}) == {int_val}",
+                                f"Hardcoded count assertion len({_safe_unparse(len_arg)}) == {int_val} is brittle.",
+                                "Assert >=/<= invariants, membership, or exact behavior on a synthetic fixture.",
+                            )
+                if reads_doc and attr in ("assertIn", "assertEqual") and node.args:
+                    if isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str) and _is_brittle_prose_string(node.args[0].value):
+                        _emit(
+                            _SLOP_RULE_COUNT_PROSE,
+                            "brittle_prose_substring_assert",
+                            node,
+                            node.args[0].value[:60],
+                            "Brittle exact prose substring assertion against documentation file.",
+                            "Assert structural headers, CLI flags, JSON keys, or contract regex invariants instead of exact prose.",
+                        )
+
+                # Rule 2a: private_helper_mock_ceremony
+                target_str, is_private = _extract_patch_target(node, dotted)
+                if target_str is not None and is_private and not _is_external_io_target(target_str):
+                    _emit(
+                        _SLOP_RULE_MOCK_BEHAVIOR,
+                        "private_helper_mock_ceremony",
+                        node,
+                        target_str,
+                        f"Patching private helper '{target_str}' couples test to internal implementation.",
+                        "Test public behavior or inject a real/external boundary fake instead of patching private helpers.",
+                    )
+
+                # Track mock metrics for Rule 2b
+                if is_test_fn:
+                    if (
+                        dotted in ("patch", "mock.patch", "patch.object", "mock.patch.object", "monkeypatch.setattr", "MagicMock", "Mock")
+                        or dotted.endswith((".patch", ".patch.object", ".MagicMock", ".Mock"))
+                    ):
+                        if target_str is None or not _is_external_io_target(target_str):
+                            mock_patches += 1
+                    if isinstance(node.func, ast.Attribute) and node.func.attr in _SLOP_MOCK_ASSERT_ATTRS:
+                        mock_asserts += 1
+                    elif isinstance(node.func, ast.Attribute) and node.func.attr.startswith("assert"):
+                        refs_mock = any(
+                            (isinstance(sub, ast.Name) and sub.id in mock_vars)
+                            or (isinstance(sub, ast.Attribute) and sub.attr in _SLOP_MOCK_STATE_ATTRS)
+                            for sub in ast.walk(node)
+                        )
+                        if not refs_mock:
+                            real_asserts += 1
+
+            if is_test_fn and isinstance(node, ast.Assert):
+                refs_mock = any(
+                    (isinstance(sub, ast.Name) and sub.id in mock_vars)
+                    or (isinstance(sub, ast.Attribute) and sub.attr in _SLOP_MOCK_STATE_ATTRS)
+                    for sub in ast.walk(node.test)
+                )
+                if not refs_mock:
+                    real_asserts += 1
+
+        # Rule 2b: mock_only_assertion_ceremony
+        if is_test_fn and (
+            (mock_asserts >= 1 and real_asserts == 0)
+            or (mock_patches >= 3 and mock_asserts >= 2 and mock_asserts > real_asserts)
+        ):
+            _emit(
+                _SLOP_RULE_MOCK_BEHAVIOR,
+                "mock_only_assertion_ceremony",
+                func_node,
+                func_node.name,
+                f"Test '{func_node.name}' relies on mock call assertions (mock_patches={mock_patches}, mock_asserts={mock_asserts}, real_asserts={real_asserts}).",
+                "Assert observable return values, state changes, or real I/O outputs instead of only mock interactions.",
+            )
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            _check_function(node)
+
+    all_findings = invalid_waiver_findings + raw_findings
+    all_findings.sort(key=lambda item: (item["line"], item["col"], item["rule"], item["kind"], item["symbol"]))
+    return all_findings
+
+
+def _parse_unified_diff_lines(diff_text: str) -> dict[str, set[int]]:
+    added_lines: dict[str, set[int]] = {}
+    current_path: str | None = None
+    for line in diff_text.splitlines():
+        if line.startswith("+++ b/"):
+            current_path = line[6:].strip()
+            added_lines.setdefault(current_path, set())
+        elif line.startswith("@@ ") and current_path is not None:
+            match = _SLOP_HUNK_RE.match(line)
+            if not match:
+                continue
+            start = int(match.group(1))
+            count = int(match.group(2)) if match.group(2) is not None else 1
+            if count > 0:
+                added_lines[current_path].update(range(start, start + count))
+    return added_lines
+
+
+def _load_slop_baseline(baseline_path: Path) -> set[str]:
+    data = json.loads(baseline_path.read_text(encoding="utf-8"))
+    if isinstance(data, list) and all(isinstance(item, str) for item in data):
+        return set(data)
+    if isinstance(data, dict):
+        fps = data.get("fingerprints")
+        if isinstance(fps, list) and all(isinstance(item, str) for item in fps):
+            return set(fps)
+    raise ValueError("Baseline JSON must be a list of fingerprint strings or {'fingerprints': [...]}.")
+
+
+def _slop_summary(findings: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    by_severity: dict[str, int] = {"P0": 0, "P1": 0, "P2": 0}
+    by_rule: dict[str, int] = {}
+    by_kind: dict[str, int] = {}
+    for item in findings:
+        sev = str(item.get("severity", "P1"))
+        by_severity[sev] = by_severity.get(sev, 0) + 1
+        rule = str(item.get("rule", ""))
+        by_rule[rule] = by_rule.get(rule, 0) + 1
+        kind = str(item.get("kind", ""))
+        by_kind[kind] = by_kind.get(kind, 0) + 1
+    return {
+        "total_findings": len(findings),
+        "by_severity": by_severity,
+        "by_rule": by_rule,
+        "by_kind": by_kind,
+    }
+
+
+def scan_tdd_slop_guard(
+    repo_root: Path | str,
+    *,
+    target_paths: Sequence[Path | str] | None = None,
+    diff_base: str | None = None,
+    baseline_path: Path | str | None = None,
+    strict: bool = True,
+) -> dict[str, Any]:
+    """Run the fail-closed AST ``TDD_SLOP_GUARD`` scanner over test files."""
+    root = Path(repo_root).resolve()
+    baseline_str = str(baseline_path) if baseline_path is not None else None
+
+    def _error_result(message: str) -> dict[str, Any]:
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "detector": DETECTOR_TDD_SLOP_GUARD,
+            "repo_root": str(root),
+            "passed": False,
+            "strict": strict,
+            "diff_base": diff_base,
+            "baseline_path": baseline_str,
+            "scanned_files": 0,
+            "findings": [],
+            "parse_errors": [],
+            "exit_code": 2,
+            "error": message,
+            "summary": _slop_summary([]),
+        }
+
+    suppressed_fps: set[str] = set()
+    if baseline_path is not None:
+        bp = Path(baseline_path)
+        if not bp.is_absolute():
+            bp = root / bp
+        try:
+            suppressed_fps = _load_slop_baseline(bp)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            return _error_result(f"Failed to load baseline '{baseline_path}': {exc}")
+
+    diff_lines_by_path: dict[str, set[int]] | None = None
+    if diff_base is not None:
+        diff_scope = [str(p) for p in target_paths] if target_paths else ["tests/"]
+        cmd = ["git", "diff", "-U0", f"{diff_base}...HEAD", "--", *diff_scope]
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError as exc:
+            return _error_result(f"Failed to run git diff for diff_base '{diff_base}': {exc}")
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "git diff failed").strip()
+            return _error_result(f"Unable to resolve diff_base '{diff_base}': {err}")
+        diff_lines_by_path = _parse_unified_diff_lines(proc.stdout)
+
+    if diff_lines_by_path is not None:
+        files = [
+            root / rel
+            for rel in sorted(diff_lines_by_path)
+            if rel.endswith(".py") and (root / rel).is_file()
+        ]
+    else:
+        effective_targets: Sequence[Path | str] = target_paths if target_paths is not None else [root / "tests"]
+        files = _collect_python_target_files(root, effective_targets)
+
+    findings: list[dict[str, Any]] = []
+    parse_errors: list[dict[str, Any]] = []
+
+    for file_path in files:
+        rel = _display_path(file_path, root)
+        text = _read_text_safe(file_path)
+        if text is None:
+            continue
+        try:
+            file_findings = extract_tdd_slop_guard_evidence(text, path=rel)
+        except (SyntaxError, ValueError) as exc:
+            parse_errors.append({"path": rel, "error": str(exc)})
+            continue
+        if diff_lines_by_path is not None:
+            allowed_lines = diff_lines_by_path.get(rel, set())
+            file_findings = [f for f in file_findings if f["line"] in allowed_lines]
+        if suppressed_fps:
+            file_findings = [f for f in file_findings if f["fingerprint"] not in suppressed_fps]
+        findings.extend(file_findings)
+
+    has_blocking = bool(findings) or (strict and bool(parse_errors))
+    passed = not has_blocking
+    exit_code = 0 if passed else 1
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "detector": DETECTOR_TDD_SLOP_GUARD,
+        "repo_root": str(root),
+        "passed": passed,
+        "strict": strict,
+        "diff_base": diff_base,
+        "baseline_path": baseline_str,
+        "scanned_files": len(files),
+        "findings": findings,
+        "parse_errors": parse_errors,
+        "exit_code": exit_code,
+        "summary": _slop_summary(findings),
     }
 
 
@@ -2107,7 +2920,32 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--scan-python",
         action="store_true",
-        help="Include AST hard-cap slop findings from Python source files as blocking findings.",
+        default=True,
+        dest="scan_python",
+        help="Include AST hard-cap slop findings from Python source files as blocking findings (default: enabled).",
+    )
+    parser.add_argument(
+        "--no-scan-python",
+        action="store_false",
+        dest="scan_python",
+        help="Skip AST hard-cap and TDD theater scans on Python source files (recorded in skipped_checks).",
+    )
+    parser.add_argument(
+        "--tdd-slop-guard",
+        action="store_true",
+        help="Run the fail-closed AST TDD_SLOP_GUARD scanner on test files.",
+    )
+    parser.add_argument(
+        "--diff-base",
+        default=None,
+        metavar="REF",
+        help="For --tdd-slop-guard, only scan added/modified lines vs git REF...HEAD.",
+    )
+    parser.add_argument(
+        "--baseline",
+        default=None,
+        metavar="PATH",
+        help="For --tdd-slop-guard, JSON file of suppressed fingerprints.",
     )
     parser.add_argument(
         "--target",
@@ -2123,6 +2961,31 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    if args.tdd_slop_guard:
+        result = scan_tdd_slop_guard(
+            args.repo,
+            target_paths=args.targets,
+            diff_base=args.diff_base,
+            baseline_path=args.baseline,
+            strict=True if args.strict else True,
+        )
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            status = "PASS" if result["passed"] else "FAIL"
+            summary = result["summary"]
+            print(
+                f"[tdd_slop_guard] {status} | scanned={result['scanned_files']} "
+                f"| findings={summary['total_findings']} | parse_errors={len(result['parse_errors'])}"
+            )
+            if result.get("error"):
+                print(f"  ERROR: {result['error']}")
+            for item in result["findings"]:
+                print(
+                    f"  [{item['severity']}] {item['rule']}:{item['kind']} "
+                    f"{item['path']}:{item['line']} [{item['fingerprint']}] -> {item['evidence']!r}"
+                )
+        return int(result["exit_code"])
     result = audit_repo(
         args.repo,
         pcp_only=args.pcp_only,

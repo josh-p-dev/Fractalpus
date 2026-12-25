@@ -17,6 +17,10 @@ import time
 from typing import Any
 import uuid
 
+from fractalpus.budget.ledger import (
+    HOSTED_JEV_MODEL_ID,
+    estimate_hosted_jev_cost_usd,
+)
 from fractalpus.cul.element_store import (
     ElementRecord,
     ElementStore,
@@ -24,6 +28,11 @@ from fractalpus.cul.element_store import (
     compute_semantic_fingerprint,
 )
 from fractalpus.cul.errors import CulError, KillSwitchError, TerminalUIError
+from fractalpus.cul.jev_vision_pyramid import (
+    compute_dhash_64,
+    dhash_hamming_distance,
+    redact_png_regions,
+)
 from fractalpus.cul.pool_scheduler import (
     ClipboardLease,
     PoolScheduler,
@@ -44,8 +53,12 @@ __all__ = [
     "ChoreographyCycleError",
     "ChoreographyTimeoutError",
     "ChoreographyCollisionError",
+    "VisualAssertionError",
     "IrreversibleActionError",
     "ReversibilityClass",
+    "VisualAssertionSpec",
+    "VisualAssertionReceipt",
+    "RollbackReceipt",
     "SurfaceSpec",
     "CheckpointSnapshot",
     "WatchableVDTelemetry",
@@ -82,6 +95,12 @@ class ChoreographyCollisionError(ChoreographyError):
     code: str = "choreography_collision"
 
 
+class VisualAssertionError(ChoreographyError):
+    """Raised when a visual pre- or post-condition assertion fails."""
+
+    code: str = "visual_assertion_failed"
+
+
 class IrreversibleActionError(TerminalUIError):
     """Raised when an irreversible external action is attempted without explicit opt-in."""
 
@@ -95,6 +114,91 @@ class ReversibilityClass(str, Enum):
     REVERSIBLE_LOCAL_UI = "reversible_local_ui"
     COMPENSATABLE_LOCAL_FS = "compensatable_local_fs"
     IRREVERSIBLE_EXTERNAL = "irreversible_external"
+
+
+@dataclass(frozen=True)
+class VisualAssertionSpec:
+    """Declarative visual pre/post-condition assertion for a ChoreographyNode.
+
+    Supports ``$0`` local 64-bit dHash distance bounds, forbidden modal/dialog
+    signature matching, and optional hosted Jev ``noul`` checks with ``#000000``
+    region redaction before egress and deterministic fallback when unkeyed.
+    """
+
+    expected_dhash: str | None = None
+    max_dhash_distance: int | None = None
+    min_dhash_distance: int | None = None
+    forbidden_dhashes: tuple[str, ...] = ()
+    forbidden_max_distance: int = 6
+    capture_frame: Callable[[ChoreographyContext], bytes | None] | None = None
+    sensitive_regions: tuple[tuple[int, int, int, int], ...] = ()
+    jev_noul_prompt: str | None = None
+    jev_noul_min_score: float = 0.70
+    jev_fail_closed: bool = False
+    jev_model: str = HOSTED_JEV_MODEL_ID
+    capture_provenance: str = "isolated_hdesk_hwnd"
+    require_frame: bool = False
+    label: str = ""
+
+    def __post_init__(self) -> None:
+        if self.capture_frame is not None and not callable(self.capture_frame):
+            raise TypeError("capture_frame must be callable or None")
+        if self.forbidden_max_distance < 0 or self.forbidden_max_distance > 64:
+            raise ValueError(
+                f"forbidden_max_distance must be in [0, 64], got {self.forbidden_max_distance!r}"
+            )
+        if self.max_dhash_distance is not None and not (0 <= self.max_dhash_distance <= 64):
+            raise ValueError(
+                f"max_dhash_distance must be in [0, 64], got {self.max_dhash_distance!r}"
+            )
+        if self.min_dhash_distance is not None and not (0 <= self.min_dhash_distance <= 64):
+            raise ValueError(
+                f"min_dhash_distance must be in [0, 64], got {self.min_dhash_distance!r}"
+            )
+        if not (0.0 <= float(self.jev_noul_min_score) <= 1.0):
+            raise ValueError(
+                f"jev_noul_min_score must be in [0.0, 1.0], got {self.jev_noul_min_score!r}"
+            )
+
+
+@dataclass(frozen=True)
+class VisualAssertionReceipt:
+    """Structured receipt emitted for every visual pre/post-condition check."""
+
+    node_id: str
+    lane_id: str
+    phase: str  # "pre" | "post"
+    passed: bool
+    check_mode: str  # "local_dhash" | "forbidden_signature" | "jev_noul" | "jev_fallback" | "skipped_no_frame"
+    failure_reason: str | None = None
+    frame_sha256: str | None = None
+    observed_dhash: str | None = None
+    expected_dhash: str | None = None
+    dhash_distance: int | None = None
+    matched_forbidden_dhash: str | None = None
+    redacted_region_count: int = 0
+    jev_call_id: str | None = None
+    jev_status: str | None = None
+    jev_noul_score: float | None = None
+    estimated_cost_usd: float | None = None
+    duration_ms: float = 0.0
+    abort_latency_ms: float | None = None
+    label: str = ""
+
+
+@dataclass(frozen=True)
+class RollbackReceipt:
+    """Structured receipt emitted for each CheckpointSnapshot rollback attempt."""
+
+    node_id: str
+    lane_id: str
+    checkpoint_id: str
+    status: str  # "ROLLED_BACK" | "ROLLBACK_FAILED"
+    rollback_registered: bool
+    reason: str
+    error_type: str | None = None
+    duration_ms: float = 0.0
+    completed_at: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -174,6 +278,8 @@ class ChoreographyNode:
     element_role_tag: str = ""
     element_attrs: str = ""
     element_visible_text: str = ""
+    pre_visual_assertion: VisualAssertionSpec | None = None
+    post_visual_assertion: VisualAssertionSpec | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.node_id, str) or not self.node_id.strip():
@@ -355,6 +461,8 @@ class ChoreographyRunReport:
     semantic_element_reuses: int
     handoff_events_delivered: int
     honesty_label: str = "unit_verified"
+    visual_assertion_receipts: tuple[VisualAssertionReceipt, ...] = ()
+    rollback_receipts: tuple[RollbackReceipt, ...] = ()
 
 
 @dataclass
@@ -390,6 +498,9 @@ class _RunState:
     node_results: dict[str, NodeExecutionResult] = field(default_factory=dict)
     abort_event: threading.Event = field(default_factory=threading.Event)
     kill_switch_exc: KillSwitchError | None = None
+    visual_assertion_failed: bool = False
+    visual_assertion_receipts: list[VisualAssertionReceipt] = field(default_factory=list)
+    rollback_receipts: list[RollbackReceipt] = field(default_factory=list)
 
 
 def _normalize_surface_key(surface_kind: str, surface_id: str) -> str:
@@ -710,6 +821,8 @@ class SwarmChoreographer:
         max_workers: int | None = None,
         isolate_lane_failures: bool = True,
         honesty_label: str = "unit_verified",
+        frame_provider: Callable[[ChoreographyContext], bytes | None] | None = None,
+        jev_ask_pack: Callable[..., Any] | None = None,
     ) -> None:
         if max_workers is not None and (
             isinstance(max_workers, bool)
@@ -719,6 +832,10 @@ class SwarmChoreographer:
             raise ValueError(
                 f"max_workers must be None or >= 1, got {max_workers!r}"
             )
+        if frame_provider is not None and not callable(frame_provider):
+            raise TypeError("frame_provider must be callable or None")
+        if jev_ask_pack is not None and not callable(jev_ask_pack):
+            raise TypeError("jev_ask_pack must be callable or None")
         self._pool_scheduler = pool_scheduler
         self._element_store = element_store
         self._bus_bridge = bus_bridge
@@ -727,6 +844,369 @@ class SwarmChoreographer:
         )
         self._isolate_lane_failures = bool(isolate_lane_failures)
         self._honesty_label = str(honesty_label)
+        self._frame_provider = frame_provider
+        self._jev_ask_pack = jev_ask_pack
+
+    @staticmethod
+    def _extract_noul_score(answer: Any, question_id: str = "visual_ok") -> float | None:
+        if isinstance(answer, bool):
+            return 1.0 if answer else 0.0
+        if isinstance(answer, (int, float)):
+            return float(answer)
+        if isinstance(answer, Mapping):
+            raw = answer.get(question_id)
+            if raw is None and len(answer) == 1:
+                raw = next(iter(answer.values()))
+            if isinstance(raw, bool):
+                return 1.0 if raw else 0.0
+            if isinstance(raw, (int, float)):
+                return float(raw)
+            if isinstance(raw, Mapping):
+                for key in ("noul", "score", "probability", "value"):
+                    val = raw.get(key)
+                    if isinstance(val, (int, float)) and not isinstance(val, bool):
+                        return float(val)
+        return None
+
+    def _fail_visual_assertion(
+        self,
+        run_state: _RunState,
+        receipt: VisualAssertionReceipt,
+        detect_start_mono: float,
+    ) -> VisualAssertionError:
+        """Trip run abort_event immediately and raise VisualAssertionError."""
+        run_state.abort_event.set()
+        abort_ms = (time.monotonic() - detect_start_mono) * 1000.0
+        with run_state.lock:
+            run_state.visual_assertion_failed = True
+        final_receipt = replace(
+            receipt,
+            passed=False,
+            abort_latency_ms=abort_ms,
+        )
+        with run_state.lock:
+            run_state.visual_assertion_receipts.append(final_receipt)
+        return VisualAssertionError(
+            f"Visual {receipt.phase}-assertion failed for node {receipt.node_id!r}: "
+            f"{receipt.failure_reason}",
+            details={
+                "node_id": receipt.node_id,
+                "lane_id": receipt.lane_id,
+                "phase": receipt.phase,
+                "check_mode": receipt.check_mode,
+                "failure_reason": receipt.failure_reason,
+                "observed_dhash": receipt.observed_dhash,
+                "expected_dhash": receipt.expected_dhash,
+                "dhash_distance": receipt.dhash_distance,
+                "matched_forbidden_dhash": receipt.matched_forbidden_dhash,
+                "abort_latency_ms": abort_ms,
+                "jev_call_id": receipt.jev_call_id,
+                "jev_status": receipt.jev_status,
+            },
+        )
+
+    def _evaluate_visual_assertion(
+        self,
+        *,
+        run_state: _RunState,
+        node: ChoreographyNode,
+        ctx: ChoreographyContext,
+        spec: VisualAssertionSpec,
+        phase: str,
+    ) -> VisualAssertionReceipt:
+        """Evaluate a visual pre- or post-condition assertion fail-fast."""
+        start_mono = time.monotonic()
+        capture_fn = spec.capture_frame or self._frame_provider
+        frame_bytes = capture_fn(ctx) if capture_fn is not None else None
+
+        if not frame_bytes:
+            elapsed = (time.monotonic() - start_mono) * 1000.0
+            receipt = VisualAssertionReceipt(
+                node_id=node.node_id,
+                lane_id=node.lane_id,
+                phase=phase,
+                passed=not spec.require_frame,
+                check_mode="skipped_no_frame",
+                failure_reason="missing_frame" if spec.require_frame else None,
+                duration_ms=elapsed,
+                label=spec.label,
+            )
+            if spec.require_frame:
+                raise self._fail_visual_assertion(run_state, receipt, start_mono)
+            with run_state.lock:
+                run_state.visual_assertion_receipts.append(receipt)
+            return receipt
+
+        frame_sha256 = hashlib.sha256(frame_bytes).hexdigest()
+        try:
+            observed_dhash = compute_dhash_64(frame_bytes)
+        except (ValueError, OSError) as exc:
+            elapsed = (time.monotonic() - start_mono) * 1000.0
+            receipt = VisualAssertionReceipt(
+                node_id=node.node_id,
+                lane_id=node.lane_id,
+                phase=phase,
+                passed=False,
+                check_mode="local_dhash",
+                failure_reason=f"invalid_frame_png:{type(exc).__name__}",
+                frame_sha256=frame_sha256,
+                duration_ms=elapsed,
+                label=spec.label,
+            )
+            raise self._fail_visual_assertion(run_state, receipt, start_mono) from exc
+
+        # 1. Forbidden modal/dialog signature check ($0 local)
+        for forbidden_sig in spec.forbidden_dhashes:
+            dist = dhash_hamming_distance(observed_dhash, forbidden_sig)
+            if dist <= spec.forbidden_max_distance:
+                elapsed = (time.monotonic() - start_mono) * 1000.0
+                receipt = VisualAssertionReceipt(
+                    node_id=node.node_id,
+                    lane_id=node.lane_id,
+                    phase=phase,
+                    passed=False,
+                    check_mode="forbidden_signature",
+                    failure_reason=(
+                        f"forbidden_signature_matched:distance={dist}"
+                        f"<={spec.forbidden_max_distance}"
+                    ),
+                    frame_sha256=frame_sha256,
+                    observed_dhash=observed_dhash,
+                    expected_dhash=spec.expected_dhash,
+                    dhash_distance=dist,
+                    matched_forbidden_dhash=forbidden_sig,
+                    duration_ms=elapsed,
+                    label=spec.label,
+                )
+                raise self._fail_visual_assertion(run_state, receipt, start_mono)
+
+        # 2. Expected dHash distance bounds ($0 local)
+        expected_distance: int | None = None
+        if spec.expected_dhash is not None:
+            expected_distance = dhash_hamming_distance(
+                observed_dhash, spec.expected_dhash
+            )
+            if (
+                spec.max_dhash_distance is not None
+                and expected_distance > spec.max_dhash_distance
+            ):
+                elapsed = (time.monotonic() - start_mono) * 1000.0
+                receipt = VisualAssertionReceipt(
+                    node_id=node.node_id,
+                    lane_id=node.lane_id,
+                    phase=phase,
+                    passed=False,
+                    check_mode="local_dhash",
+                    failure_reason=(
+                        f"dhash_distance_exceeded:{expected_distance}"
+                        f">{spec.max_dhash_distance}"
+                    ),
+                    frame_sha256=frame_sha256,
+                    observed_dhash=observed_dhash,
+                    expected_dhash=spec.expected_dhash,
+                    dhash_distance=expected_distance,
+                    duration_ms=elapsed,
+                    label=spec.label,
+                )
+                raise self._fail_visual_assertion(run_state, receipt, start_mono)
+            if (
+                spec.min_dhash_distance is not None
+                and expected_distance < spec.min_dhash_distance
+            ):
+                elapsed = (time.monotonic() - start_mono) * 1000.0
+                receipt = VisualAssertionReceipt(
+                    node_id=node.node_id,
+                    lane_id=node.lane_id,
+                    phase=phase,
+                    passed=False,
+                    check_mode="local_dhash",
+                    failure_reason=(
+                        f"dhash_distance_below_min:{expected_distance}"
+                        f"<{spec.min_dhash_distance}"
+                    ),
+                    frame_sha256=frame_sha256,
+                    observed_dhash=observed_dhash,
+                    expected_dhash=spec.expected_dhash,
+                    dhash_distance=expected_distance,
+                    duration_ms=elapsed,
+                    label=spec.label,
+                )
+                raise self._fail_visual_assertion(run_state, receipt, start_mono)
+
+        # 3. Optional hosted Jev noul check (redact #000000 before egress)
+        if spec.jev_noul_prompt:
+            redacted_bytes, redacted_count = redact_png_regions(
+                frame_bytes,
+                spec.sensitive_regions,
+                fill_rgb=(0, 0, 0),
+            )
+            ask_pack_fn = self._jev_ask_pack
+            if ask_pack_fn is None:
+                from fractalpus.jev_adapter import ask_pack as _default_ask_pack
+
+                ask_pack_fn = _default_ask_pack
+
+            try:
+                decision = ask_pack_fn(
+                    {
+                        "task": "swarm_choreographer_visual_assertion",
+                        "node_id": node.node_id,
+                        "lane_id": node.lane_id,
+                        "phase": phase,
+                    },
+                    [
+                        {
+                            "id": "visual_ok",
+                            "type": "noul",
+                            "instructions": spec.jev_noul_prompt,
+                        }
+                    ],
+                    model=spec.jev_model,
+                    assets={"frame.png": redacted_bytes},
+                    enable_images=True,
+                    capture_provenance=spec.capture_provenance,
+                    caller_scope="fractalpus.cul.swarm_choreographer.visual_assert",
+                )
+                jev_status = str(getattr(decision, "status", "unknown"))
+                jev_call_id = getattr(decision, "call_id", None)
+                input_tokens = getattr(decision, "input_tokens", None)
+                output_tokens = getattr(decision, "output_tokens", 0)
+                est_cost = estimate_hosted_jev_cost_usd(input_tokens, output_tokens)
+                if jev_status == "ok":
+                    score = self._extract_noul_score(
+                        getattr(decision, "answer", None),
+                        "visual_ok",
+                    )
+                    if score is None or score < spec.jev_noul_min_score:
+                        elapsed = (time.monotonic() - start_mono) * 1000.0
+                        receipt = VisualAssertionReceipt(
+                            node_id=node.node_id,
+                            lane_id=node.lane_id,
+                            phase=phase,
+                            passed=False,
+                            check_mode="jev_noul",
+                            failure_reason=(
+                                f"jev_noul_below_threshold:{score}"
+                                f"<{spec.jev_noul_min_score}"
+                            ),
+                            frame_sha256=frame_sha256,
+                            observed_dhash=observed_dhash,
+                            expected_dhash=spec.expected_dhash,
+                            dhash_distance=expected_distance,
+                            redacted_region_count=redacted_count,
+                            jev_call_id=jev_call_id,
+                            jev_status=jev_status,
+                            jev_noul_score=score,
+                            estimated_cost_usd=est_cost,
+                            duration_ms=elapsed,
+                            label=spec.label,
+                        )
+                        raise self._fail_visual_assertion(
+                            run_state, receipt, start_mono
+                        )
+                    elapsed = (time.monotonic() - start_mono) * 1000.0
+                    receipt = VisualAssertionReceipt(
+                        node_id=node.node_id,
+                        lane_id=node.lane_id,
+                        phase=phase,
+                        passed=True,
+                        check_mode="jev_noul",
+                        frame_sha256=frame_sha256,
+                        observed_dhash=observed_dhash,
+                        expected_dhash=spec.expected_dhash,
+                        dhash_distance=expected_distance,
+                        redacted_region_count=redacted_count,
+                        jev_call_id=jev_call_id,
+                        jev_status=jev_status,
+                        jev_noul_score=score,
+                        estimated_cost_usd=est_cost,
+                        duration_ms=elapsed,
+                        label=spec.label,
+                    )
+                    with run_state.lock:
+                        run_state.visual_assertion_receipts.append(receipt)
+                    return receipt
+
+                # Unkeyed / non-ok status -> deterministic fallback
+                elapsed = (time.monotonic() - start_mono) * 1000.0
+                passed_fallback = not spec.jev_fail_closed
+                receipt = VisualAssertionReceipt(
+                    node_id=node.node_id,
+                    lane_id=node.lane_id,
+                    phase=phase,
+                    passed=passed_fallback,
+                    check_mode="jev_fallback",
+                    failure_reason=(
+                        f"jev_unavailable:{jev_status}"
+                        if not passed_fallback
+                        else None
+                    ),
+                    frame_sha256=frame_sha256,
+                    observed_dhash=observed_dhash,
+                    expected_dhash=spec.expected_dhash,
+                    dhash_distance=expected_distance,
+                    redacted_region_count=redacted_count,
+                    jev_call_id=jev_call_id,
+                    jev_status=jev_status,
+                    estimated_cost_usd=est_cost,
+                    duration_ms=elapsed,
+                    label=spec.label,
+                )
+                if not passed_fallback:
+                    raise self._fail_visual_assertion(run_state, receipt, start_mono)
+                with run_state.lock:
+                    run_state.visual_assertion_receipts.append(receipt)
+                return receipt
+            except VisualAssertionError:
+                raise
+            except Exception as exc:
+                elapsed = (time.monotonic() - start_mono) * 1000.0
+                passed_fallback = not spec.jev_fail_closed
+                receipt = VisualAssertionReceipt(
+                    node_id=node.node_id,
+                    lane_id=node.lane_id,
+                    phase=phase,
+                    passed=passed_fallback,
+                    check_mode="jev_fallback",
+                    failure_reason=(
+                        f"jev_error:{type(exc).__name__}"
+                        if not passed_fallback
+                        else None
+                    ),
+                    frame_sha256=frame_sha256,
+                    observed_dhash=observed_dhash,
+                    expected_dhash=spec.expected_dhash,
+                    dhash_distance=expected_distance,
+                    redacted_region_count=redacted_count,
+                    jev_status="unavailable",
+                    duration_ms=elapsed,
+                    label=spec.label,
+                )
+                if not passed_fallback:
+                    raise self._fail_visual_assertion(
+                        run_state, receipt, start_mono
+                    ) from exc
+                with run_state.lock:
+                    run_state.visual_assertion_receipts.append(receipt)
+                return receipt
+
+        elapsed = (time.monotonic() - start_mono) * 1000.0
+        receipt = VisualAssertionReceipt(
+            node_id=node.node_id,
+            lane_id=node.lane_id,
+            phase=phase,
+            passed=True,
+            check_mode="local_dhash",
+            frame_sha256=frame_sha256,
+            observed_dhash=observed_dhash,
+            expected_dhash=spec.expected_dhash,
+            dhash_distance=expected_distance,
+            duration_ms=elapsed,
+            label=spec.label,
+        )
+        with run_state.lock:
+            run_state.visual_assertion_receipts.append(receipt)
+        return receipt
 
     def _unwind_checkpoint(
         self,
@@ -746,15 +1226,30 @@ class SwarmChoreographer:
             state_copy = dict(run_state.checkpoint_state_maps.get(checkpoint_id, {}))
             snapshot_for_hook = replace(snapshot, state_snapshot=state_copy)
 
+        rb_start = time.monotonic()
         rollback_failed = False
+        rollback_error_type: str | None = None
         if node.rollback is not None:
             try:
                 node.rollback(snapshot_for_hook, exc)
-            except Exception:
+            except Exception as rb_exc:
                 rollback_failed = True
+                rollback_error_type = type(rb_exc).__name__
 
         new_status = "ROLLBACK_FAILED" if rollback_failed else "ROLLED_BACK"
         now = time.time()
+        rb_duration_ms = (time.monotonic() - rb_start) * 1000.0
+        rb_receipt = RollbackReceipt(
+            node_id=node.node_id,
+            lane_id=node.lane_id,
+            checkpoint_id=checkpoint_id,
+            status=new_status,
+            rollback_registered=node.rollback is not None,
+            reason=f"{type(exc).__name__}: {exc}" if exc is not None else "rollback",
+            error_type=rollback_error_type,
+            duration_ms=rb_duration_ms,
+            completed_at=now,
+        )
         with run_state.lock:
             updated_cp = replace(
                 run_state.checkpoints_by_id[checkpoint_id],
@@ -762,6 +1257,7 @@ class SwarmChoreographer:
                 status=new_status,
             )
             run_state.checkpoints_by_id[checkpoint_id] = updated_cp
+            run_state.rollback_receipts.append(rb_receipt)
             if checkpoint_id in run_state.uncommitted_order:
                 run_state.uncommitted_order.remove(checkpoint_id)
             lane_stack = run_state.lane_uncommitted.get(node.lane_id)
@@ -1082,6 +1578,15 @@ class SwarmChoreographer:
                 run_state=run_state,
             )
 
+            if node.pre_visual_assertion is not None:
+                self._evaluate_visual_assertion(
+                    run_state=run_state,
+                    node=node,
+                    ctx=ctx,
+                    spec=node.pre_visual_assertion,
+                    phase="pre",
+                )
+
             remaining_action = deadline - time.monotonic()
             if remaining_action <= 0.0:
                 raise ChoreographyTimeoutError(
@@ -1116,6 +1621,15 @@ class SwarmChoreographer:
                 )
             if exc_box:
                 raise exc_box[0]
+
+            if node.post_visual_assertion is not None:
+                self._evaluate_visual_assertion(
+                    run_state=run_state,
+                    node=node,
+                    ctx=ctx,
+                    spec=node.post_visual_assertion,
+                    phase="post",
+                )
 
             output = output_box[0] if output_box else None
             if (
@@ -1184,6 +1698,66 @@ class SwarmChoreographer:
                 fencing_token=fencing_token,
                 checkpoint_id=checkpoint_id,
                 rolled_back=bool(checkpoint_id),
+                duration_ms=(time.monotonic() - start_mono) * 1000.0,
+            )
+        except VisualAssertionError as exc:
+            run_state.abort_event.set()
+            with run_state.lock:
+                run_state.visual_assertion_failed = True
+            self._unwind_all_lifo(
+                run_state,
+                exc,
+                only_completed_results=False,
+            )
+            with run_state.lock:
+                cp_after = (
+                    run_state.checkpoints_by_id.get(checkpoint_id)
+                    if checkpoint_id
+                    else None
+                )
+                rolled_back_self = bool(
+                    cp_after is not None and cp_after.status == "ROLLED_BACK"
+                )
+                vd_entry = run_state.watchable_vd_by_node.get(node.node_id)
+                if vd_entry is not None:
+                    target_vd_status = "ROLLED_BACK" if rolled_back_self else "FAILED"
+                    if vd_entry.status != target_vd_status:
+                        updated_vd = replace(
+                            vd_entry,
+                            status=target_vd_status,
+                            updated_at=time.time(),
+                        )
+                        run_state.watchable_vd_by_node[node.node_id] = updated_vd
+                        run_state.watchable_vd_events.append(updated_vd)
+
+            hazard_topic = node.produces_topic or f"node.{node.node_id}"
+            safe_reason = f"visual_assertion_failed:{node.node_id}"
+            try:
+                self._bus_bridge.deposit_choreography_hazard(
+                    run_state.run_id,
+                    hazard_topic,
+                    source_lane=node.lane_id,
+                    reason=safe_reason,
+                    target_lanes=node.target_lanes,
+                )
+            except (OSError, TimeoutError):
+                pass
+
+            return NodeExecutionResult(
+                node_id=node.node_id,
+                lane_id=node.lane_id,
+                surface_kind=node.surface.surface_kind,
+                surface_id=(
+                    surface_lease.surface_id
+                    if surface_lease is not None
+                    else node.surface.surface_id
+                ),
+                status="ROLLED_BACK" if rolled_back_self else "FAILED",
+                error_type=type(exc).__name__,
+                error_message=str(exc),
+                fencing_token=fencing_token,
+                checkpoint_id=checkpoint_id,
+                rolled_back=rolled_back_self,
                 duration_ms=(time.monotonic() - start_mono) * 1000.0,
             )
         except BaseException as exc:
@@ -1408,7 +1982,9 @@ class SwarmChoreographer:
                 )
                 raise run_state.kill_switch_exc
 
-            if failed_node_ids and atomic_all_or_nothing:
+            if failed_node_ids and (
+                atomic_all_or_nothing or run_state.visual_assertion_failed
+            ):
                 first_exc = ChoreographyError(
                     f"Atomic choreography aborted due to failures: {sorted(failed_node_ids)}",
                     code="atomic_rollback",
@@ -1462,7 +2038,7 @@ class SwarmChoreographer:
                 if not failed_node_ids:
                     run_status = "COMMITTED"
                     isolated_siblings: tuple[str, ...] = ()
-                elif atomic_all_or_nothing or (
+                elif atomic_all_or_nothing or run_state.visual_assertion_failed or (
                     rolled_back_nodes and not completed_nodes
                 ):
                     run_status = "ROLLED_BACK"
@@ -1490,6 +2066,10 @@ class SwarmChoreographer:
                     semantic_element_reuses=run_state.semantic_element_reuses,
                     handoff_events_delivered=run_state.handoff_events_delivered,
                     honesty_label=self._honesty_label,
+                    visual_assertion_receipts=tuple(
+                        run_state.visual_assertion_receipts
+                    ),
+                    rollback_receipts=tuple(run_state.rollback_receipts),
                 )
         finally:
             for sub_id in subscription_ids:

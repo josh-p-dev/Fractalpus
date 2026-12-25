@@ -266,7 +266,12 @@ def test_organ_audit_real_zero_flag_l2_runtime_smokes_for_cul_and_budget() -> No
 def test_pr_verify_gate_discovery_fast_exit_clean_visual_and_immutable_rail_block(
     tmp_path: Path,
 ) -> None:
-    sys.modules.pop("hooks.guards.pr_verify_gate", None)
+    for mod_key in [
+        k
+        for k in list(sys.modules)
+        if k.startswith("hooks.guards.") and not k.rsplit(".", 1)[-1].startswith("_")
+    ]:
+        sys.modules.pop(mod_key, None)
     guards = discover_guards(force=True)
     guard_names = [g.name for g in guards]
     assert any("pr_verify_gate" in name for name in guard_names)

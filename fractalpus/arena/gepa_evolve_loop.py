@@ -101,53 +101,20 @@ def _build_default_baseline_receipt(target_root: str = ".") -> FrontierSuiteRece
     """Create a deterministic reference FrontierSuiteReceipt for dry-run loops."""
     base_cost = estimate_hosted_jev_cost_usd(1000, 0)
     axis1_cost = 0.0 if base_cost is None else float(base_cost)
+    specs = ((1, 0.72, 120.0, axis1_cost), (2, 0.74, 80.0, 0.0), (3, 0.70, 100.0, 0.0))
     axes = [
         FrontierAxisResult(
-            axis_id=1,
-            axis_name=_AXIS_NAMES[1],
-            passed=True,
-            score=0.72,
-            latency_ms=120.0,
-            cost_usd=axis1_cost,
-            critical_ok=True,
-            metrics={"synthetic_baseline": True},
-        ),
-        FrontierAxisResult(
-            axis_id=2,
-            axis_name=_AXIS_NAMES[2],
-            passed=True,
-            score=0.74,
-            latency_ms=80.0,
-            cost_usd=0.0,
-            critical_ok=True,
-            metrics={"synthetic_baseline": True},
-        ),
-        FrontierAxisResult(
-            axis_id=3,
-            axis_name=_AXIS_NAMES[3],
-            passed=True,
-            score=0.70,
-            latency_ms=100.0,
-            cost_usd=0.0,
-            critical_ok=True,
-            metrics={"synthetic_baseline": True},
-        ),
+            axis_id=aid, axis_name=_AXIS_NAMES[aid], passed=True, score=score,
+            latency_ms=lat, cost_usd=cost, critical_ok=True, metrics={"synthetic_baseline": True},
+        )
+        for aid, score, lat, cost in specs
     ]
     total_latency = sum(a.latency_ms for a in axes)
     total_cost = sum(a.cost_usd for a in axes)
     return FrontierSuiteReceipt(
-        schema_version=FRONTIER_SCHEMA_VERSION,
-        target_root=target_root,
-        evaluated_utc=utc_now_iso(),
-        axes=axes,
-        composite_pareto_score=_compute_composite(
-            [a.score for a in axes],
-            total_latency,
-            total_cost,
-        ),
-        all_critical_ok=True,
-        total_latency_ms=total_latency,
-        total_cost_usd=total_cost,
+        schema_version=FRONTIER_SCHEMA_VERSION, target_root=target_root, evaluated_utc=utc_now_iso(),
+        axes=axes, composite_pareto_score=_compute_composite([a.score for a in axes], total_latency, total_cost),
+        all_critical_ok=True, total_latency_ms=total_latency, total_cost_usd=total_cost,
     )
 
 
@@ -391,6 +358,11 @@ class GenerationOutcome:
     firewall_violations: tuple[str, ...]
     metrics: dict[str, Any] | None
     rationale: str
+    jev_model: str | None = None
+    jev_status: str | None = None
+    jev_input_tokens: int | None = None
+    jev_output_tokens: int | None = None
+    jev_fallback_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize generation outcome to a JSON-compatible dictionary."""
@@ -406,6 +378,11 @@ class GenerationOutcome:
             "e_value": self.e_value,
             "jev_evidence_class": self.jev_evidence_class,
             "jev_call_id": self.jev_call_id,
+            "jev_model": self.jev_model,
+            "jev_status": self.jev_status,
+            "jev_input_tokens": self.jev_input_tokens,
+            "jev_output_tokens": self.jev_output_tokens,
+            "jev_fallback_reason": self.jev_fallback_reason,
             "est_cost_usd": self.est_cost_usd,
             "firewall_violations": list(self.firewall_violations),
             "metrics": dict(self.metrics) if self.metrics is not None else None,
@@ -544,183 +521,77 @@ def run_gepa_evolve_loop(config: GepaEvolveConfig) -> EvolveLoopReport:
         gen_cost = float(refl.est_cost_usd) if refl.est_cost_usd is not None else 0.0
         total_est_cost_usd += max(0.0, gen_cost)
 
+        def _make_outcome(
+            verdict_str: str, *, evaluated: bool, e_value: float | None = None,
+            metrics_dict: dict[str, Any] | None = None,
+        ) -> GenerationOutcome:
+            return GenerationOutcome(
+                generation=gen, candidate_id=proposal.proposal_id, parent_id=parent_id,
+                target_path=proposal.target_path, artifact_kind=proposal.artifact_kind,
+                patch_sha256=proposal.patch_sha256, verdict=verdict_str, evaluated=evaluated,
+                e_value=e_value, jev_evidence_class=refl.evidence_class, jev_call_id=refl.call_id,
+                est_cost_usd=round(gen_cost, 10), firewall_violations=fw.violations,
+                metrics=metrics_dict, rationale=proposal.rationale,
+                jev_model=refl.model, jev_status=refl.status,
+                jev_input_tokens=refl.input_tokens, jev_output_tokens=refl.output_tokens,
+                jev_fallback_reason=refl.fallback_reason,
+            )
+
         non_dup_block = (
-            fw.rail_blocked
-            or fw.privacy_blocked
-            or fw.eval_harness_blocked
-            or fw.anti_theater_blocked
-            or fw.char_budget_exceeded
+            fw.rail_blocked or fw.privacy_blocked or fw.eval_harness_blocked
+            or fw.anti_theater_blocked or fw.char_budget_exceeded
         )
         if non_dup_block or (not fw.allowed and not fw.duplicate_rejected):
             rail_blocked_count += 1
-            outcomes.append(
-                GenerationOutcome(
-                    generation=gen,
-                    candidate_id=proposal.proposal_id,
-                    parent_id=parent_id,
-                    target_path=proposal.target_path,
-                    artifact_kind=proposal.artifact_kind,
-                    patch_sha256=proposal.patch_sha256,
-                    verdict="IMMUTABLE_RAIL_BLOCK",
-                    evaluated=False,
-                    e_value=None,
-                    jev_evidence_class=refl.evidence_class,
-                    jev_call_id=refl.call_id,
-                    est_cost_usd=round(gen_cost, 10),
-                    firewall_violations=fw.violations,
-                    metrics=None,
-                    rationale=proposal.rationale,
-                )
-            )
+            outcomes.append(_make_outcome("IMMUTABLE_RAIL_BLOCK", evaluated=False))
             continue
 
         if fw.duplicate_rejected or proposal.patch_sha256 in rejected_hashes:
             duplicate_skipped_count += 1
-            outcomes.append(
-                GenerationOutcome(
-                    generation=gen,
-                    candidate_id=proposal.proposal_id,
-                    parent_id=parent_id,
-                    target_path=proposal.target_path,
-                    artifact_kind=proposal.artifact_kind,
-                    patch_sha256=proposal.patch_sha256,
-                    verdict="DUPLICATE_SKIPPED",
-                    evaluated=False,
-                    e_value=None,
-                    jev_evidence_class=refl.evidence_class,
-                    jev_call_id=refl.call_id,
-                    est_cost_usd=round(gen_cost, 10),
-                    firewall_violations=fw.violations,
-                    metrics=None,
-                    rationale=proposal.rationale,
-                )
-            )
+            outcomes.append(_make_outcome("DUPLICATE_SKIPPED", evaluated=False))
             continue
 
         cand_receipt = evaluate_candidate_on_holdout(
-            proposal,
-            generation=gen,
-            base_receipt=baseline_receipt,
-            evaluator=config.evaluator,
-            repo_root=repo_root,
+            proposal, generation=gen, base_receipt=baseline_receipt,
+            evaluator=config.evaluator, repo_root=repo_root,
         )
-        comparison = compare_frontier_receipts(
-            baseline_receipt,
-            cand_receipt,
-            alpha=config.alpha,
-        )
+        comparison = compare_frontier_receipts(baseline_receipt, cand_receipt, alpha=config.alpha)
         verdict = str(comparison["verdict"])
         raw_e_value = comparison.get("e_value")
         e_value = None if raw_e_value is None else float(raw_e_value)
-
-        pareto_metrics = receipt_to_pareto_metrics(
-            cand_receipt,
-            char_budget_delta=proposal.char_budget_delta,
-        )
+        pareto_metrics = receipt_to_pareto_metrics(cand_receipt, char_budget_delta=proposal.char_budget_delta)
+        node_meta = {"e_value": e_value, "verdict": verdict, "receipt_sha256": cand_receipt.receipt_sha256}
 
         if verdict == "AUTO_REVERT":
             auto_reverted_count += 1
             record_negative_ledger_entry(
-                negative_ledger_path,
-                patch_sha256=proposal.patch_sha256,
-                target_path=proposal.target_path,
+                negative_ledger_path, patch_sha256=proposal.patch_sha256, target_path=proposal.target_path,
                 reason=f"AUTO_REVERT e_value={e_value} regressions={comparison.get('critical_regressions', [])}",
-                verdict=verdict,
-                e_value=e_value,
-                candidate_id=proposal.proposal_id,
-                metadata={
-                    "generation": gen,
-                    "axis_deltas": comparison.get("axis_deltas", {}),
-                    "receipt_sha256": cand_receipt.receipt_sha256,
-                },
+                verdict=verdict, e_value=e_value, candidate_id=proposal.proposal_id,
+                metadata={"generation": gen, "axis_deltas": comparison.get("axis_deltas", {}), "receipt_sha256": cand_receipt.receipt_sha256},
             )
             rejected_hashes.add(proposal.patch_sha256)
-            failed_diagnostics.append(
-                {
-                    "generation": gen,
-                    "candidate_id": proposal.proposal_id,
-                    "target_path": proposal.target_path,
-                    "verdict": verdict,
-                    "e_value": e_value,
-                    "critical_regressions": comparison.get("critical_regressions", []),
-                    "axis_deltas": comparison.get("axis_deltas", {}),
-                }
-            )
-            archive.add_node(
-                candidate_id=proposal.proposal_id,
-                parent_id=parent_id,
-                artifact_kind=proposal.artifact_kind,
-                target_path=proposal.target_path,
-                patch_sha256=proposal.patch_sha256,
-                metrics=pareto_metrics,
-                status="auto_reverted",
-                jev_call_id=refl.call_id,
-                rationale=proposal.rationale,
-                generation=gen,
-                metadata={
-                    "e_value": e_value,
-                    "verdict": verdict,
-                    "receipt_sha256": cand_receipt.receipt_sha256,
-                },
-            )
+            failed_diagnostics.append({
+                "generation": gen, "candidate_id": proposal.proposal_id, "target_path": proposal.target_path,
+                "verdict": verdict, "e_value": e_value,
+                "critical_regressions": comparison.get("critical_regressions", []),
+                "axis_deltas": comparison.get("axis_deltas", {}),
+            })
+            node_status = "auto_reverted"
         elif verdict == "PROMOTE":
             promoted_count += 1
             baseline_receipt = cand_receipt
-            archive.add_node(
-                candidate_id=proposal.proposal_id,
-                parent_id=parent_id,
-                artifact_kind=proposal.artifact_kind,
-                target_path=proposal.target_path,
-                patch_sha256=proposal.patch_sha256,
-                metrics=pareto_metrics,
-                status="promoted",
-                jev_call_id=refl.call_id,
-                rationale=proposal.rationale,
-                generation=gen,
-                metadata={
-                    "e_value": e_value,
-                    "verdict": verdict,
-                    "receipt_sha256": cand_receipt.receipt_sha256,
-                },
-            )
+            node_status = "promoted"
         else:
-            archive.add_node(
-                candidate_id=proposal.proposal_id,
-                parent_id=parent_id,
-                artifact_kind=proposal.artifact_kind,
-                target_path=proposal.target_path,
-                patch_sha256=proposal.patch_sha256,
-                metrics=pareto_metrics,
-                status="archived_frontier",
-                jev_call_id=refl.call_id,
-                rationale=proposal.rationale,
-                generation=gen,
-                metadata={
-                    "e_value": e_value,
-                    "verdict": verdict,
-                    "receipt_sha256": cand_receipt.receipt_sha256,
-                },
-            )
+            node_status = "archived_frontier"
 
-        outcomes.append(
-            GenerationOutcome(
-                generation=gen,
-                candidate_id=proposal.proposal_id,
-                parent_id=parent_id,
-                target_path=proposal.target_path,
-                artifact_kind=proposal.artifact_kind,
-                patch_sha256=proposal.patch_sha256,
-                verdict=verdict,
-                evaluated=True,
-                e_value=e_value,
-                jev_evidence_class=refl.evidence_class,
-                jev_call_id=refl.call_id,
-                est_cost_usd=round(gen_cost, 10),
-                firewall_violations=fw.violations,
-                metrics=pareto_metrics.to_dict(),
-                rationale=proposal.rationale,
-            )
+        archive.add_node(
+            candidate_id=proposal.proposal_id, parent_id=parent_id, artifact_kind=proposal.artifact_kind,
+            target_path=proposal.target_path, patch_sha256=proposal.patch_sha256, metrics=pareto_metrics,
+            status=node_status, jev_call_id=refl.call_id, rationale=proposal.rationale,
+            generation=gen, metadata=node_meta,
         )
+        outcomes.append(_make_outcome(verdict, evaluated=True, e_value=e_value, metrics_dict=pareto_metrics.to_dict()))
 
     if config.dominated_ttl_seconds is not None:
         archive.prune_stale_dominated(
@@ -810,21 +681,28 @@ def run_live_falsification_battery(
     )
     o_jev = report_jev.outcomes[0] if report_jev.outcomes else None
     if o_jev is None:
-        jev_ok = False
-        jev_mode = "missing_outcome"
-    elif o_jev.jev_evidence_class == "live_external_receipt":
-        jev_ok = bool(o_jev.jev_call_id) and o_jev.est_cost_usd is not None
-        jev_mode = "live_external_receipt"
-    elif o_jev.jev_evidence_class == "deterministic_fallback":
-        jev_ok = True
-        jev_mode = "deterministic_fallback"
+        jev_ok, jev_mode = False, "missing_outcome"
     else:
-        jev_ok = False
-        jev_mode = f"unexpected:{o_jev.jev_evidence_class}"
+        fb = str(o_jev.jev_fallback_reason or "")
+        client_err = o_jev.jev_status == "invalid" or fb.startswith("http_4")
+        if client_err:
+            jev_ok, jev_mode = False, "client_schema_error"
+        elif o_jev.jev_evidence_class == "live_external_receipt":
+            jev_ok = bool(o_jev.jev_call_id) and o_jev.est_cost_usd is not None
+            jev_mode = "live_external_receipt"
+        elif o_jev.jev_evidence_class == "deterministic_fallback":
+            jev_ok, jev_mode = True, "deterministic_fallback"
+        else:
+            jev_ok, jev_mode = False, f"unexpected:{o_jev.jev_evidence_class}"
     checks["jev_receipt"] = {
         "passed": jev_ok,
         "evidence_class": jev_mode,
         "call_id": o_jev.jev_call_id if o_jev else None,
+        "model": o_jev.jev_model if o_jev else None,
+        "status": o_jev.jev_status if o_jev else None,
+        "input_tokens": o_jev.jev_input_tokens if o_jev else None,
+        "output_tokens": o_jev.jev_output_tokens if o_jev else None,
+        "fallback_reason": o_jev.jev_fallback_reason if o_jev else None,
         "est_cost_usd": o_jev.est_cost_usd if o_jev else None,
     }
 
@@ -994,53 +872,15 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         prog="gepa_evolve_loop",
         description="GEPA Reflective Pareto Archive Evolution Loop (W11.3).",
     )
-    parser.add_argument(
-        "--work-dir",
-        default=".ops/gepa_evolve",
-        help="Directory for pareto_archive.jsonl and negative_ledger.jsonl.",
-    )
-    parser.add_argument(
-        "--repo-root",
-        default=".",
-        help="Repository root for trace harvesting and rail checks.",
-    )
-    parser.add_argument(
-        "--generations",
-        type=int,
-        default=3,
-        help="Number of evolution generations to run.",
-    )
-    parser.add_argument(
-        "--alpha",
-        type=float,
-        default=0.05,
-        help="Significance level alpha for sequential e-value auto-revert gate.",
-    )
-    parser.add_argument(
-        "--live-jev",
-        action="store_true",
-        help="Enable live hosted jev-1.16.0 reflection calls.",
-    )
-    parser.add_argument(
-        "--no-jev",
-        action="store_true",
-        help="Force deterministic offline reflection fallback.",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Run dry-run loop without live Jev API calls.",
-    )
-    parser.add_argument(
-        "--falsify",
-        action="store_true",
-        help="Run the 4-check live falsification battery.",
-    )
-    parser.add_argument(
-        "--json",
-        action="store_true",
-        help="Emit machine-readable JSON output.",
-    )
+    parser.add_argument("--work-dir", default=".ops/gepa_evolve", help="Directory for archive and ledger JSONL.")
+    parser.add_argument("--repo-root", default=".", help="Repository root for trace harvesting and rail checks.")
+    parser.add_argument("--generations", type=int, default=3, help="Number of evolution generations to run.")
+    parser.add_argument("--alpha", type=float, default=0.05, help="Significance level for sequential e-value gate.")
+    parser.add_argument("--live-jev", action="store_true", help="Enable live hosted jev-1.16.0 reflection calls.")
+    parser.add_argument("--no-jev", action="store_true", help="Force deterministic offline reflection fallback.")
+    parser.add_argument("--dry-run", action="store_true", help="Run dry-run loop without live Jev API calls.")
+    parser.add_argument("--falsify", action="store_true", help="Run the 4-check live falsification battery.")
+    parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
     return parser
 
 

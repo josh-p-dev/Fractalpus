@@ -44,10 +44,12 @@ from fractalpus.frontier.wave_planner import (
     plan_pareto_evolution_wave as wp_plan_pareto_evolution_wave,
 )
 from fractalpus.rsi._io import sha256_bytes
+import fractalpus.rsi.pareto_evolver as pareto_evolver
 from fractalpus.rsi.pareto_evolver import (
     enforce_mutation_firewall,
     harvest_execution_traces,
     propose_reflective_mutation,
+    reflect_with_jev,
 )
 
 
@@ -438,6 +440,54 @@ class TestParetoEvolver:
         assert proposal.firewall.allowed is True
         assert proposal.after_text != before_text
 
+    def test_reflect_with_jev_uses_criteria_schema_and_parses_nested_answer(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from types import SimpleNamespace
+
+        captured: dict[str, object] = {}
+
+        def _fake_ask_pack(state, questions, **kwargs):
+            captured["questions"] = questions
+            return SimpleNamespace(
+                call_id="jev-test-123",
+                status="ok",
+                answered_model="jev-1.16.0",
+                requested_model="jev-1.16.0",
+                input_tokens=42,
+                output_tokens=11,
+                latency_ms=12.5,
+                fallback_reason=None,
+                answer={
+                    "answers": {
+                        "recommended_axis": {"choice": "latency"},
+                        "recommended_action": {"choice": "prune_redundancy"},
+                    }
+                },
+            )
+
+        monkeypatch.setattr(pareto_evolver, "ask_pack", _fake_ask_pack)
+        bundle = harvest_execution_traces(tmp_path)
+        res = reflect_with_jev(bundle, target_path="pcp/roles/builder.md", live_jev=True)
+
+        questions = captured["questions"]
+        assert isinstance(questions, list) and len(questions) == 2
+        for q in questions:
+            assert q["type"] == "choice"
+            assert isinstance(q["criteria"], dict) and q["criteria"]
+            assert "choices" not in q
+
+        assert res.evidence_class == "live_external_receipt"
+        assert res.call_id == "jev-test-123"
+        assert res.model == "jev-1.16.0"
+        assert res.status == "ok"
+        assert res.input_tokens == 42
+        assert res.output_tokens == 11
+        assert res.fallback_reason is None
+        assert res.est_cost_usd is not None and res.est_cost_usd > 0
+        assert res.recommended_axis == "latency"
+        assert res.recommended_action == "prune_redundancy"
+
 
 # ---------------------------------------------------------------------------
 # 3. GEPA Evolve Loop & Falsification Battery
@@ -498,6 +548,47 @@ class TestGepaEvolveLoop:
         for info in rail_check["targets"].values():
             assert info["verdict"] == "IMMUTABLE_RAIL_BLOCK"
             assert info["evaluated"] is False
+
+    @pytest.mark.parametrize(
+        ("status", "fallback_reason"),
+        [
+            ("invalid", "schema_mismatch"),
+            ("fallback", "http_422: unprocessable entity"),
+            ("error", "http_400: bad request"),
+        ],
+    )
+    def test_falsification_fails_closed_on_client_schema_error(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        status: str,
+        fallback_reason: str,
+    ) -> None:
+        from types import SimpleNamespace
+
+        def _failing_ask_pack(state, questions, **kwargs):
+            return SimpleNamespace(
+                call_id=None,
+                status=status,
+                answered_model=None,
+                requested_model="jev-1.16.0",
+                input_tokens=0,
+                output_tokens=0,
+                latency_ms=5.0,
+                fallback_reason=fallback_reason,
+                answer=None,
+            )
+
+        monkeypatch.setattr(pareto_evolver, "ask_pack", _failing_ask_pack)
+        result = run_live_falsification_battery(tmp_path, live_jev=True)
+        jev_check = result["checks"]["jev_receipt"]
+        assert result["all_passed"] is False
+        assert jev_check["passed"] is False
+        assert jev_check["model"] == "jev-1.16.0"
+        assert jev_check["status"] == status
+        assert jev_check["input_tokens"] == 0
+        assert jev_check["output_tokens"] == 0
+        assert jev_check["fallback_reason"] == fallback_reason
 
 
 # ---------------------------------------------------------------------------

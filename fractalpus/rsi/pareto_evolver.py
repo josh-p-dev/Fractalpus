@@ -48,13 +48,19 @@ _EVAL_HARNESS_EXACT: frozenset[str] = frozenset(
         "fractalpus/arena/frontier_tasks.py",
     }
 )
-_REFLECTION_AXES: tuple[str, ...] = (
-    "accuracy",
-    "latency",
-    "token_efficiency",
-    "reliability",
-    "clarity",
-)
+_REFLECTION_AXIS_CRITERIA: dict[str, str] = {
+    "accuracy": "Prioritize correctness and eliminating holdout or verification failures.",
+    "latency": "Reduce execution time, round trips, or step overhead.",
+    "token_efficiency": "Keep prompts and actions concise to minimize token usage per step.",
+    "reliability": "Improve determinism, safety, and avoidance of graveyard regressions.",
+    "clarity": "Make directives clearer, more concrete, and easier to follow.",
+}
+_REFLECTION_ACTION_CRITERIA: dict[str, str] = {
+    "tighten_constraints": "Tighten acceptance checks, boundaries, or guardrails.",
+    "clarify_instructions": "Rephrase ambiguous directives into concrete actionable steps.",
+    "prune_redundancy": "Remove duplicate or noisy wording without losing invariants.",
+    "avoid_graveyard_pattern": "Explicitly steer away from previously rejected mutation patterns.",
+}
 
 
 def _normalize_rel_path(target_path: str) -> str:
@@ -115,6 +121,8 @@ def _extract_answer_text(answer: Any, key: str) -> str | None:
     if not isinstance(answer, Mapping):
         return None
     raw = answer.get(key)
+    if raw is None and isinstance(answer.get("answers"), Mapping):
+        raw = answer["answers"].get(key)
     if isinstance(raw, str) and raw.strip():
         return raw.strip()
     if isinstance(raw, Mapping):
@@ -361,7 +369,7 @@ def reflect_with_jev(
         {
             "id": "recommended_axis",
             "type": "choice",
-            "choices": list(_REFLECTION_AXES),
+            "criteria": dict(_REFLECTION_AXIS_CRITERIA),
             "instructions": (
                 "Select the highest-leverage optimization axis for the next mutation "
                 "based on the execution traces and failure diagnostics."
@@ -370,12 +378,7 @@ def reflect_with_jev(
         {
             "id": "recommended_action",
             "type": "choice",
-            "choices": [
-                "tighten_constraints",
-                "clarify_instructions",
-                "prune_redundancy",
-                "avoid_graveyard_pattern",
-            ],
+            "criteria": dict(_REFLECTION_ACTION_CRITERIA),
             "instructions": "Select the most appropriate minimal mutation action.",
         },
     ]

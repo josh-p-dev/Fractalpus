@@ -104,6 +104,11 @@ except Exception:
     _BridgeLeakageError = None  # type: ignore[assignment]
 
 try:
+    from fractalpus.auto_transmission import select_transmission_gear_and_model
+except Exception:
+    select_transmission_gear_and_model = None  # type: ignore[assignment]
+
+try:
     from fractalpus import disk_guard as _disk_guard
 except Exception:
     try:
@@ -3153,6 +3158,11 @@ def route_model_for_role(
     error_ratio: float | None = None,
     usl_alpha: float | None = None,
     usl_beta: float | None = None,
+    title: str = "",
+    brief_text: str = "",
+    owned_globs: list[str] | None = None,
+    retry_count: int = 0,
+    use_jev: bool = True,
 ) -> str:
     """Select the cheapest policy-compliant model for (level, role, tags).
 
@@ -3173,9 +3183,14 @@ def route_model_for_role(
     role_overrides = models_cfg.get("role_overrides") if isinstance(models_cfg.get("role_overrides"), dict) else {}
     norm_overrides = {normalize_composable_role(k): str(v or "").strip() for k, v in role_overrides.items() if str(v or "").strip()}
 
+    explicit_stripped = explicit.strip()
+    is_explicit_pin = bool(explicit_stripped) and explicit_stripped.lower() != "auto"
+    if is_explicit_pin and isinstance(_LAST_DISPATCH_POLICY, dict):
+        _LAST_DISPATCH_POLICY.pop("auto_transmission", None)
+
     # Optional fail-open gear & queue telemetry resolution (does not override explicit model or role_overrides).
     gear_info: dict[str, Any] | None = None
-    if resolve_gear is not None and not explicit.strip():
+    if resolve_gear is not None and not is_explicit_pin:
         try:
             gear_info = resolve_gear(
                 cfg=cfg,
@@ -3237,7 +3252,7 @@ def route_model_for_role(
     economy_model = ""
     if (
         RoutingEconomy is not None
-        and not explicit.strip()
+        and not is_explicit_pin
         and norm_role not in norm_overrides
         and norm_lvl != "l0"
         and routing_state_path is not None
@@ -3259,9 +3274,49 @@ def route_model_for_role(
             except Exception:
                 economy_model = ""
 
+    auto_tx_model = ""
+    if (
+        not is_explicit_pin
+        and bool((cfg.get("gear_state") if isinstance(cfg.get("gear_state"), dict) else {}).get("auto_transmission", True))
+        and norm_role not in norm_overrides
+        and select_transmission_gear_and_model is not None
+    ):
+        try:
+            tx_decision = select_transmission_gear_and_model(
+                level=norm_lvl,
+                role=norm_role,
+                title=title,
+                brief_text=brief_text,
+                owned_globs=owned_globs,
+                retry_count=retry_count,
+                cfg=cfg,
+                cwd=cwd,
+                use_jev=use_jev,
+                explicit_model="",
+                requested_gear=requested_gear,
+                slot=slot,
+                epic=epic,
+            )
+            tx_dict = (
+                tx_decision.to_dict()
+                if hasattr(tx_decision, "to_dict")
+                else (dict(tx_decision) if isinstance(tx_decision, dict) else {})
+            )
+            cand_at = str(tx_dict.get("selected_model") or "").strip()
+            if cand_at:
+                resolved_at = config_loader.resolve_model_alias(cand_at, cfg)
+                validate_child_model(resolved_at, allow_l0=allow_l0, cwd=cwd)
+                auto_tx_model = resolved_at
+                tx_dict["selected_model"] = resolved_at
+                if not isinstance(_LAST_DISPATCH_POLICY, dict):
+                    _LAST_DISPATCH_POLICY = {}
+                _LAST_DISPATCH_POLICY = {**_LAST_DISPATCH_POLICY, "auto_transmission": tx_dict}
+        except Exception:
+            auto_tx_model = ""
+
     gear_model = ""
     if (
-        not explicit.strip()
+        not is_explicit_pin
         and norm_role not in norm_overrides
         and not economy_model
         and requested_gear
@@ -3283,8 +3338,8 @@ def route_model_for_role(
             except Exception:
                 gear_model = ""
 
-    if explicit.strip():
-        model = config_loader.resolve_model_alias(explicit.strip(), cfg)
+    if is_explicit_pin:
+        model = config_loader.resolve_model_alias(explicit_stripped, cfg)
     elif norm_role in norm_overrides:
         raw_ov = norm_overrides[norm_role]
         if raw_ov.lower() in ("l0", "l1", "l2", "l3", "l3_subagent", "worker", "subagent"):
@@ -3293,6 +3348,8 @@ def route_model_for_role(
             model = config_loader.resolve_model_alias(raw_ov, cfg)
     elif economy_model:
         model = economy_model
+    elif auto_tx_model:
+        model = auto_tx_model
     elif gear_model:
         model = gear_model
     elif norm_lvl == "l0":
@@ -4374,11 +4431,22 @@ def cmd_launch(args: argparse.Namespace) -> int:
                 explicit=str(entry.get("model") or ""),
                 tags=tags,
                 cwd=resolved_cwd,
+                title=str(entry.get("title") or ""),
+                brief_text=brief_text,
+                owned_globs=list(entry.get("owned_globs") or []),
+                slot=slot_name,
+                epic=epic_val,
             )
             entry["model"] = resolved_model
             dispatch_policy = get_last_dispatch_policy()
             if dispatch_policy:
                 entry["dispatch_policy"] = dispatch_policy
+                at_info = dispatch_policy.get("auto_transmission")
+                if isinstance(at_info, dict):
+                    print(
+                        f"[auto-transmission] gear={at_info.get('gear')} model={at_info.get('selected_model')} via {at_info.get('source')}",
+                        file=sys.stderr,
+                    )
                 rec_c = dispatch_policy.get("recommended_concurrency")
                 if dispatch_policy.get("codel_drop") or (isinstance(rec_c, int) and rec_c >= 1):
                     entry["effective_concurrency_cap"] = int(rec_c) if isinstance(rec_c, int) and rec_c >= 1 else 1
@@ -5086,7 +5154,18 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
         explicit=args.model,
         tags=tags,
         cwd=resolved_cwd,
+        title=str(getattr(args, "title", "") or ""),
+        brief_text=brief_text,
+        owned_globs=list(getattr(args, "owned_glob", None) or []),
+        slot=args.slot,
+        epic=epic_val,
     )
+    at_info = (get_last_dispatch_policy() or {}).get("auto_transmission")
+    if isinstance(at_info, dict):
+        print(
+            f"[auto-transmission] gear={at_info.get('gear')} model={at_info.get('selected_model')} via {at_info.get('source')}",
+            file=sys.stderr,
+        )
     _enforce_gh_issue_binding(
         slot=args.slot,
         level=pcp_level,

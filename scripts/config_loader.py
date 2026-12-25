@@ -117,12 +117,7 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
         ],
         "allowed_peer_sniper_models": ["gpt-6.3-astra"],
         "aliases": {},
-        "role_overrides": {
-            "chief_of_staff": "worker",
-            "researcher": "worker",
-            "skeptic": "worker",
-            "verifier": "worker",
-        },
+        "role_overrides": {},
     },
     "banned_models": {
         "mode": "merge",

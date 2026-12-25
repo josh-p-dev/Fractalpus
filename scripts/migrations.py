@@ -77,6 +77,10 @@ CANONICAL_CONFIG_SECTIONS: tuple[str, ...] = (
     "org_name",
     "models",
     "banned_models",
+    "adaptive_routing",
+    "gear_state",
+    "jev",
+    "gears",
     "shift_budgets",
     "paths",
     "interactive_defaults",
@@ -85,6 +89,103 @@ CANONICAL_CONFIG_SECTIONS: tuple[str, ...] = (
     "topology",
     "antigravity_project_id",
 )
+
+_DEFAULT_ADAPTIVE_ROUTING: dict[str, Any] = {
+    "mode": "active",
+    "ledger_path": ".ops/routing_ledger.jsonl",
+    "high_risk_threshold": 0.7,
+    "min_samples_for_rec": 5,
+}
+
+_DEFAULT_GEAR_STATE: dict[str, Any] = {
+    "auto_transmission": True,
+    "default": "cruise",
+    "min_gear": "eco",
+    "max_gear": "overdrive",
+    "scopes": {},
+}
+
+_DEFAULT_JEV: dict[str, Any] = {
+    "enabled": True,
+    "model": "jev-1.16.0",
+    "live_hooks": {
+        "route_model": True,
+        "done_audit": True,
+    },
+}
+
+_DEFAULT_GEARS: dict[str, dict[str, Any]] = {
+    "eco": {
+        "fanout_cap": None,
+        "l0": ["gemini-4-neon-high"],
+        "l1": ["gemini-helium-medium"],
+        "l2": ["gemini-helium-low"],
+        "l3": ["gemini-helium-low"],
+        "worker": ["gemini-helium-low"],
+        "peer_sniper": ["gpt-6.3-astra"],
+    },
+    "cruise": {
+        "fanout_cap": None,
+        "l0": ["gemini-4-neon-high"],
+        "l1": ["gemini-helium-high", "gemini-helium-medium"],
+        "l2": ["gemini-helium-medium", "gemini-helium-low"],
+        "l3": ["gemini-helium-low", "gemini-helium-medium"],
+        "worker": ["gemini-helium-low"],
+        "peer_sniper": ["gpt-6.3-astra"],
+    },
+    "high": {
+        "fanout_cap": None,
+        "l0": ["gemini-4-neon-high"],
+        "l1": ["gemini-4-neon-high", "gemini-helium-high"],
+        "l2": ["gemini-4-neon-low", "gemini-helium-medium"],
+        "l3": ["gemini-helium-medium"],
+        "worker": ["gemini-helium-low"],
+        "peer_sniper": ["gpt-6.3-astra"],
+    },
+    "overdrive": {
+        "fanout_cap": None,
+        "l0": ["gemini-4-neon-high"],
+        "l1": ["gemini-4-neon-high"],
+        "l2": ["gemini-4-neon-low"],
+        "l3": ["gemini-helium-medium"],
+        "worker": ["gemini-helium-low"],
+        "peer_sniper": ["gpt-6.3-astra"],
+    },
+}
+
+_LEGACY_FANOUT_CAPS: dict[str, int] = {
+    "eco": 3,
+    "cruise": 5,
+    "high": 8,
+    "overdrive": 10,
+}
+
+_LEGACY_SHIFT_BUDGET_REPLACEMENTS: dict[str, tuple[int | float, int | float]] = {
+    "yellow_steps": (160, 75),
+    "red_steps": (280, 100),
+    "yellow_turns": (150, 15),
+    "red_turns": (240, 20),
+    "yellow_context_pct": (0.65, 0.25),
+    "red_context_pct": (0.85, 0.4),
+    "yellow_age_hours": (4.0, 1.0),
+    "red_age_hours": (8.0, 2.0),
+    "yellow_transcript_mb": (4.0, 1.0),
+    "red_transcript_mb": (10.0, 2.5),
+    "pcp_rotation_compactions": (2, 1),
+    "red_compactions": (4, 2),
+}
+
+_REV32_BY_LEVEL_DEFAULTS: dict[str, dict[str, int]] = {
+    "L0": {"yellow_turns": 50, "red_turns": 60},
+    "L1": {"yellow_turns": 15, "red_turns": 20},
+    "L2": {"yellow_turns": 15, "red_turns": 20},
+    "L3": {"yellow_turns": 15, "red_turns": 20},
+}
+
+_LEGACY_L0_TURNS: dict[str, tuple[int, int]] = {
+    "yellow_turns": (300, 50),
+    "red_turns": (450, 60),
+}
 
 # Flat v1.0 legacy keys mapped into nested sections by `config_loader._normalize_legacy_keys()`.
 _LEGACY_FLAT_KEY_MAP: dict[str, str] = {
@@ -181,7 +282,17 @@ def _load_plugin_defaults(plugin_root: Path) -> dict[str, Any]:
     base = copy.deepcopy(config_loader._FALLBACK_DEFAULTS)
     if raw:
         normalized = config_loader._normalize_legacy_keys(raw)
-        return config_loader._deep_merge(base, normalized)
+        merged = config_loader._deep_merge(base, normalized)
+        raw_models = normalized.get("models")
+        if (
+            isinstance(raw_models, dict)
+            and "role_overrides" in raw_models
+            and isinstance(raw_models["role_overrides"], dict)
+        ):
+            merged.setdefault("models", {})["role_overrides"] = copy.deepcopy(
+                raw_models["role_overrides"]
+            )
+        return merged
     return base
 
 
@@ -392,6 +503,69 @@ def _migrate_repo_config_impl(
     if backfill_changes:
         changes.extend(backfill_changes)
         config_needs_write = True
+
+    # Ensure Automatic Transmission sections/keys exist without clobbering user overrides.
+    auto_tx_defaults: dict[str, Any] = {
+        "adaptive_routing": _DEFAULT_ADAPTIVE_ROUTING,
+        "gear_state": _DEFAULT_GEAR_STATE,
+        "jev": _DEFAULT_JEV,
+        "gears": _DEFAULT_GEARS,
+        "models": {"role_overrides": {}},
+    }
+    working, auto_tx_changes = _additive_deep_merge(working, auto_tx_defaults, tag="added")
+    if auto_tx_changes:
+        changes.extend(auto_tx_changes)
+        config_needs_write = True
+
+    # Replace untouched legacy gear fanout_cap defaults with None (preserve custom numeric caps).
+    gears_obj = working.get("gears")
+    if isinstance(gears_obj, dict):
+        for gear_name, legacy_cap in _LEGACY_FANOUT_CAPS.items():
+            gear_cfg = gears_obj.get(gear_name)
+            if isinstance(gear_cfg, dict) and gear_cfg.get("fanout_cap") == legacy_cap:
+                gear_cfg["fanout_cap"] = None
+                changes.append(f"updated:gears.{gear_name}.fanout_cap:{legacy_cap}->null")
+                config_needs_write = True
+
+    # Apply Rev 32 halved shift_budgets: fill missing keys or replace untouched legacy defaults.
+    sb_obj = working.get("shift_budgets")
+    if not isinstance(sb_obj, dict):
+        sb_obj = {}
+        working["shift_budgets"] = sb_obj
+    for key, (old_val, new_val) in _LEGACY_SHIFT_BUDGET_REPLACEMENTS.items():
+        if key not in sb_obj:
+            sb_obj[key] = new_val
+            changes.append(f"added:shift_budgets.{key}")
+            config_needs_write = True
+        elif sb_obj[key] == old_val:
+            sb_obj[key] = new_val
+            changes.append(f"updated:shift_budgets.{key}:{old_val}->{new_val}")
+            config_needs_write = True
+
+    by_level = sb_obj.get("by_level")
+    if not isinstance(by_level, dict):
+        by_level = {}
+        sb_obj["by_level"] = by_level
+    l0_cfg = by_level.get("L0")
+    if not isinstance(l0_cfg, dict):
+        by_level["L0"] = dict(_REV32_BY_LEVEL_DEFAULTS["L0"])
+        changes.append("added:shift_budgets.by_level.L0")
+        config_needs_write = True
+    else:
+        for turn_key, (old_val, new_val) in _LEGACY_L0_TURNS.items():
+            if turn_key not in l0_cfg:
+                l0_cfg[turn_key] = new_val
+                changes.append(f"added:shift_budgets.by_level.L0.{turn_key}")
+                config_needs_write = True
+            elif l0_cfg[turn_key] == old_val:
+                l0_cfg[turn_key] = new_val
+                changes.append(f"updated:shift_budgets.by_level.L0.{turn_key}:{old_val}->{new_val}")
+                config_needs_write = True
+    for lvl in ("L1", "L2", "L3"):
+        if lvl not in by_level:
+            by_level[lvl] = dict(_REV32_BY_LEVEL_DEFAULTS[lvl])
+            changes.append(f"added:shift_budgets.by_level.{lvl}")
+            config_needs_write = True
 
     # Double-check against original modern file text for exact idempotency.
     if modern_exists and config_needs_write:

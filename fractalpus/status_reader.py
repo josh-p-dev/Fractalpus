@@ -26,6 +26,7 @@ MAX_SUMMARY_BYTES = 2047
 MIN_INTERVAL_SECONDS = 0.5
 DEFAULT_INTERVAL_SECONDS = 2.0
 PERMISSION_RETRY_DELAY_S = 0.025  # 25ms
+THREADPOOL_MIN_FILES = 64
 
 JSONL_STREAMS = (
     "routing_ledger.jsonl",
@@ -469,7 +470,7 @@ def read_status(
     jsonl_results: list[tuple[list[dict[str, Any]], int, str, str | None]] = []
     stream_paths = [ops_path / stream_name for stream_name in JSONL_STREAMS] if include_telemetry else []
 
-    if len(shift_files) + len(stream_paths) >= 4:
+    if len(shift_files) + len(stream_paths) >= THREADPOOL_MIN_FILES:
         import concurrent.futures
 
         max_workers = min(16, len(shift_files) + len(stream_paths))

@@ -6,6 +6,8 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -294,3 +296,93 @@ def test_benchmark_100_shift_cards_under_300ms(tmp_path: Path) -> None:
     assert view["exit_code"] == 0
     assert view["progress"]["total"] == 100
     assert view["read_ms"] < 300.0, f"Cold read too slow: {view['read_ms']}ms"
+
+
+def test_cli_dunder_getattr_does_not_eagerly_load_fractalpus_cli(tmp_path: Path) -> None:
+    import fractalpus.cli as cli_mod
+
+    with patch.object(
+        cli_mod,
+        "_get_cli_mod",
+        side_effect=AssertionError("dunder getattr must not eagerly load fractalpus_cli"),
+    ):
+        with pytest.raises(AttributeError):
+            getattr(cli_mod, "__path__")
+
+    repo = _make_repo(tmp_path)
+    repo_root = Path(__file__).resolve().parents[1]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(repo_root)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+    probe = "\n".join(
+        [
+            "import sys",
+            "import fractalpus.cli as c",
+            "from fractalpus.cli import main",
+            "assert c._cli_mod_cache is None, 'from-import eagerly loaded fractalpus_cli'",
+            "try:",
+            "    getattr(c, '__path__')",
+            "except AttributeError:",
+            "    pass",
+            "else:",
+            "    raise AssertionError('expected AttributeError for __path__')",
+            "assert c._cli_mod_cache is None, 'dunder getattr eagerly loaded fractalpus_cli'",
+            "rc = main(['status', '--repo', sys.argv[1]])",
+            "assert rc == 0, f'unexpected rc={rc}'",
+            "assert c._cli_mod_cache is None, 'status fast path eagerly loaded fractalpus_cli'",
+        ]
+    )
+    res_probe = subprocess.run(
+        [sys.executable, "-B", "-c", probe, str(repo)],
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_probe.returncode == 0, f"stdout={res_probe.stdout}\nstderr={res_probe.stderr}"
+
+    res_mod = subprocess.run(
+        [sys.executable, "-B", "-m", "fractalpus", "status", "--repo", str(repo)],
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_mod.returncode == 0, f"stdout={res_mod.stdout}\nstderr={res_mod.stderr}"
+
+
+def test_read_status_skips_threadpool_below_threshold(tmp_path: Path) -> None:
+    import concurrent.futures
+
+    repo = _make_repo(tmp_path)
+    shifts = repo / ".ops" / "shifts"
+    shifts.mkdir(parents=True)
+    count = 10
+    assert count + len(sr.JSONL_STREAMS) < sr.THREADPOOL_MIN_FILES
+    for i in range(count):
+        (shifts / f"shift_{i:02d}.json").write_text(
+            json.dumps(
+                {
+                    "shift_id": f"lane-{i:02d}",
+                    "status": "done",
+                    "model": "gemini-helium-low",
+                    "cost_usd": 0.0,
+                    "ts_utc": "2026-12-24T20:00:00Z",
+                    "summary": f"Small repo shift {i}",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    with patch.object(
+        concurrent.futures,
+        "ThreadPoolExecutor",
+        side_effect=AssertionError("should not spawn threadpool below threshold"),
+    ):
+        view = sr.read_status(repo)
+
+    assert view["exit_code"] == 0
+    assert view["progress"]["total"] == count

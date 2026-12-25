@@ -2244,6 +2244,102 @@ def _build_manifest_for_workflow(
     return manifest, script_source
 
 
+def _is_safe_cached_label(label: str, cache: dict[str, bool]) -> bool:
+    cached = cache.get(label)
+    if cached is None:
+        cached = not bool(_check_step_safety_text(label))
+        cache[label] = cached
+    return cached
+
+
+def _match_single_session_skeletons(
+    toks: Sequence[str],
+    skels: Sequence[str],
+    skel_groups: Sequence[Sequence[str]],
+    excludes: Sequence[str],
+    skel_safe_cache: dict[str, bool],
+) -> tuple[str, ...] | None:
+    g0_hit: str | None = None
+    g1_hit: str | None = None
+    matched_seq: list[str] = []
+    has_g1 = len(skel_groups) > 1
+    for tok, skel in zip(toks, skels):
+        if not skel or (excludes and any(ex in skel for ex in excludes)):
+            continue
+        in_g0 = any(kw in skel for kw in skel_groups[0])
+        in_g1 = has_g1 and any(kw in skel for kw in skel_groups[1])
+        if not in_g0 and not in_g1:
+            continue
+        if not _is_safe_cached_label(tok, skel_safe_cache) or not _is_safe_cached_label(
+            skel, skel_safe_cache
+        ):
+            return None
+        if in_g0 and g0_hit is None:
+            g0_hit = skel
+            matched_seq.append(skel)
+            continue
+        if in_g1 and (g1_hit is None or skel != g0_hit):
+            if g1_hit is None:
+                g1_hit = skel
+            if skel not in matched_seq:
+                matched_seq.append(skel)
+            continue
+        if len(matched_seq) < _MAX_MOTIF_LEN and skel not in matched_seq:
+            matched_seq.append(skel)
+    if g0_hit is not None and g1_hit is not None and len(set(matched_seq)) >= 2:
+        return tuple(matched_seq[:_MAX_MOTIF_LEN])
+    return None
+
+
+def _match_spec_by_skeletons(
+    spec: dict[str, Any],
+    sessions: Sequence[Sequence[str]],
+    session_skels: Sequence[Sequence[str]],
+    min_occurrences: int,
+    skel_safe_cache: dict[str, bool],
+) -> tuple[tuple[str, ...] | None, int]:
+    skel_groups = spec.get("skeleton_groups", ())
+    if not (skel_groups and sessions and session_skels):
+        return None, 0
+    excludes = spec.get("exclude_skeleton_substrings", ())
+    sess_count = 0
+    sample_motif: tuple[str, ...] | None = None
+    for toks, skels in zip(sessions, session_skels):
+        seq = _match_single_session_skeletons(
+            toks, skels, skel_groups, excludes, skel_safe_cache
+        )
+        if seq is None:
+            continue
+        sess_count += 1
+        if sample_motif is None:
+            sample_motif = seq
+    if sess_count >= min_occurrences and sample_motif is not None:
+        return sample_motif, sess_count
+    return None, 0
+
+
+def _match_spec_by_motifs(
+    spec: dict[str, Any],
+    motif_counts: Counter[tuple[str, ...]],
+    min_occurrences: int,
+    best_motif: tuple[str, ...] | None,
+    best_count: int,
+) -> tuple[tuple[str, ...] | None, int]:
+    groups = spec["match_groups"]
+    keywords = spec.get("keywords", ())
+    for motif, count in motif_counts.items():
+        if count < min_occurrences or count <= best_count or len(set(motif)) < 2:
+            continue
+        motif_set = set(motif)
+        if not all(bool(motif_set & g) for g in groups):
+            continue
+        if keywords and not any(kw in tok for kw in keywords for tok in motif):
+            continue
+        best_count = count
+        best_motif = motif
+    return best_motif, best_count
+
+
 def _match_canonical_workflows(
     motif_counts: Counter[tuple[str, ...]],
     min_occurrences: int,
@@ -2255,84 +2351,19 @@ def _match_canonical_workflows(
     # Cache safety checks across unique skeleton strings encountered in sessions.
     skel_safe_cache: dict[str, bool] = {}
 
-    def _is_safe_label(label: str) -> bool:
-        cached = skel_safe_cache.get(label)
-        if cached is None:
-            cached = not bool(_check_step_safety_text(label))
-            skel_safe_cache[label] = cached
-        return cached
-
     for spec in _CANONICAL_WORKFLOWS:
-        sid = str(spec["skill_id"])
-        if sid in _BUILTIN_FLEET_SKILL_IDS:
+        if str(spec["skill_id"]) in _BUILTIN_FLEET_SKILL_IDS:
             continue
-        groups = spec["match_groups"]
-        skel_groups = spec.get("skeleton_groups", ())
-        excludes = spec.get("exclude_skeleton_substrings", ())
-        keywords = spec.get("keywords", ())
-        best_motif: tuple[str, ...] | None = None
-        best_count = 0
-
         # 1. Match via command_skeleton + token across sessions so collapsed signatures
         #    like ("run_command:git", "run_command:git") still recognize canonical workflows.
-        if skel_groups and sessions and session_skels:
-            sess_count = 0
-            sample_motif: tuple[str, ...] | None = None
-            for toks, skels in zip(sessions, session_skels):
-                g0_hit: str | None = None
-                g1_hit: str | None = None
-                matched_seq: list[str] = []
-                unsafe_hit = False
-                for tok, skel in zip(toks, skels):
-                    if not skel:
-                        continue
-                    if excludes and any(ex in skel for ex in excludes):
-                        continue
-                    in_g0 = any(kw in skel for kw in skel_groups[0])
-                    in_g1 = len(skel_groups) > 1 and any(kw in skel for kw in skel_groups[1])
-                    if not in_g0 and not in_g1:
-                        continue
-                    if not _is_safe_label(tok) or not _is_safe_label(skel):
-                        unsafe_hit = True
-                        break
-                    if in_g0 and g0_hit is None:
-                        g0_hit = skel
-                        matched_seq.append(skel)
-                    elif in_g1 and (g1_hit is None or skel != g0_hit):
-                        if g1_hit is None:
-                            g1_hit = skel
-                        if skel not in matched_seq:
-                            matched_seq.append(skel)
-                    elif len(matched_seq) < _MAX_MOTIF_LEN and skel not in matched_seq:
-                        matched_seq.append(skel)
-                if unsafe_hit:
-                    continue
-                if g0_hit is not None and g1_hit is not None and len(set(matched_seq)) >= 2:
-                    sess_count += 1
-                    if sample_motif is None:
-                        sample_motif = tuple(matched_seq[:_MAX_MOTIF_LEN])
-            if sess_count >= min_occurrences and sample_motif is not None:
-                best_count = sess_count
-                best_motif = sample_motif
-
+        best_motif, best_count = _match_spec_by_skeletons(
+            spec, sessions, session_skels, min_occurrences, skel_safe_cache
+        )
         # 2. Fallback/comparison: match on discovered safe token motifs (handles v1.0 traces
         #    with signature-only entries lacking command_skeleton).
-        for motif, count in motif_counts.items():
-            if count < min_occurrences:
-                continue
-            if len(set(motif)) < 2:
-                continue
-            motif_set = set(motif)
-            if not all(bool(motif_set & g) for g in groups):
-                continue
-            if keywords and not any(
-                kw in tok for kw in keywords for tok in motif
-            ):
-                continue
-            if count > best_count:
-                best_count = count
-                best_motif = motif
-
+        best_motif, best_count = _match_spec_by_motifs(
+            spec, motif_counts, min_occurrences, best_motif, best_count
+        )
         if best_motif is not None:
             matched.append((spec, best_motif, best_count))
     return matched

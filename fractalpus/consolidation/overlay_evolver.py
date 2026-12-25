@@ -663,6 +663,451 @@ def _row_epoch(row: Mapping[str, Any]) -> float | None:
     return None
 
 
+@dataclass
+class _SliceTelemetryIndex:
+    outcomes_by_slice: dict[tuple[str, str], list[dict[str, Any]]]
+    convs_by_slice: dict[tuple[str, str], set[str]]
+    slices_by_conv: dict[str, set[tuple[str, str]]]
+    outcome_events: list[tuple[float, tuple[str, str]]]
+    outcome_epochs: list[float]
+    scorecards_by_slice: dict[tuple[str, str], dict[str, Any]]
+    all_slice_keys: set[tuple[str, str]]
+    slices_by_role: dict[str, set[tuple[str, str]]]
+    role_patterns: list[tuple[str, re.Pattern[str]]]
+
+
+@dataclass
+class _JevLedgerStats:
+    routing_counts: dict[tuple[str, str], int] = field(default_factory=lambda: defaultdict(int))
+    routing_jev_total: dict[tuple[str, str], int] = field(default_factory=lambda: defaultdict(int))
+    routing_jev_fallbacks: dict[tuple[str, str], int] = field(
+        default_factory=lambda: defaultdict(int)
+    )
+    jev_counts: dict[tuple[str, str], int] = field(default_factory=lambda: defaultdict(int))
+    jev_fallbacks: dict[tuple[str, str], int] = field(default_factory=lambda: defaultdict(int))
+    slice_has_primary_jev: set[tuple[str, str]] = field(default_factory=set)
+    routing_jev_total_all: int = 0
+    routing_jev_linked: int = 0
+    routing_jev_unlinked: int = 0
+    routing_jev_fallbacks_all: int = 0
+    jev_receipts_total_all: int = 0
+    jev_receipts_linked: int = 0
+    jev_receipts_unlinked: int = 0
+    jev_receipts_fallbacks_all: int = 0
+
+
+@dataclass
+class _SliceBaseMetrics:
+    n_attempts: int
+    n_verified: int
+    first_pass_merge_rate: float
+    ci_pass_rate: float
+    mean_rework_cycles: float
+    brier_score: float
+    ece_10bin: float
+
+
+def _slice_key(row: Mapping[str, Any]) -> tuple[str, str] | None:
+    role_id = str(row.get("role_id") or "").strip()
+    task_family = str(row.get("task_family") or "").strip()
+    if not role_id or not task_family:
+        return None
+    return (role_id, task_family)
+
+
+def _stream_role_outcomes(
+    outcomes_path: Path,
+) -> tuple[
+    dict[tuple[str, str], list[dict[str, Any]]],
+    dict[tuple[str, str], set[str]],
+    dict[str, set[tuple[str, str]]],
+    list[tuple[float, tuple[str, str]]],
+]:
+    outcomes_by_slice: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    convs_by_slice: dict[tuple[str, str], set[str]] = defaultdict(set)
+    slices_by_conv: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    outcome_events: list[tuple[float, tuple[str, str]]] = []
+    for row in _iter_jsonl_safe(outcomes_path):
+        key = _slice_key(row)
+        if key is None:
+            continue
+        outcomes_by_slice[key].append(row)
+        conv_id = str(row.get("conversation_id") or "").strip()
+        if conv_id:
+            convs_by_slice[key].add(conv_id)
+            slices_by_conv[conv_id].add(key)
+        ep = _parse_iso_epoch(row.get("recorded_utc") or row.get("ts_utc"))
+        if ep is not None:
+            outcome_events.append((ep, key))
+    return outcomes_by_slice, convs_by_slice, slices_by_conv, outcome_events
+
+
+def _stream_role_scorecards(
+    scorecards_path: Path,
+) -> dict[tuple[str, str], dict[str, Any]]:
+    scorecards_by_slice: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in _iter_jsonl_safe(scorecards_path):
+        key = _slice_key(row)
+        if key is None:
+            continue
+        prev = scorecards_by_slice.get(key)
+        if prev is None:
+            scorecards_by_slice[key] = row
+            continue
+        prev_n = _as_int(prev.get("n_attempts"), 0)
+        cur_n = _as_int(row.get("n_attempts"), 0)
+        prev_ts = str(prev.get("updated_utc") or "")
+        cur_ts = str(row.get("updated_utc") or "")
+        if cur_n > prev_n or (cur_n == prev_n and cur_ts >= prev_ts):
+            scorecards_by_slice[key] = row
+    return scorecards_by_slice
+
+
+def _build_slice_telemetry_index(
+    outcomes_path: Path,
+    scorecards_path: Path,
+) -> _SliceTelemetryIndex:
+    outcomes_by_slice, convs_by_slice, slices_by_conv, outcome_events = _stream_role_outcomes(
+        outcomes_path
+    )
+    scorecards_by_slice = _stream_role_scorecards(scorecards_path)
+    all_slice_keys: set[tuple[str, str]] = set(outcomes_by_slice.keys()) | set(
+        scorecards_by_slice.keys()
+    )
+    slices_by_role: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    for role_id, task_family in all_slice_keys:
+        slices_by_role[role_id].add((role_id, task_family))
+    role_patterns: list[tuple[str, re.Pattern[str]]] = [
+        (
+            role_id,
+            re.compile(rf"(?:^|[^a-z0-9])({re.escape(role_id.lower())})(?:$|[^a-z0-9])"),
+        )
+        for role_id in sorted(slices_by_role.keys(), key=len, reverse=True)
+    ]
+    outcome_events.sort(key=lambda item: item[0])
+    outcome_epochs = [item[0] for item in outcome_events]
+    return _SliceTelemetryIndex(
+        outcomes_by_slice=outcomes_by_slice,
+        convs_by_slice=convs_by_slice,
+        slices_by_conv=slices_by_conv,
+        outcome_events=outcome_events,
+        outcome_epochs=outcome_epochs,
+        scorecards_by_slice=scorecards_by_slice,
+        all_slice_keys=all_slice_keys,
+        slices_by_role=slices_by_role,
+        role_patterns=role_patterns,
+    )
+
+
+def _nearest_slices_by_time(
+    epoch: float,
+    outcome_events: Sequence[tuple[float, tuple[str, str]]],
+    outcome_epochs: Sequence[float],
+    allowed_slices: set[tuple[str, str]] | None = None,
+) -> set[tuple[str, str]]:
+    if not outcome_epochs:
+        return set()
+    low = bisect_left(outcome_epochs, epoch - _JEV_TIME_WINDOW_SECONDS)
+    high = bisect_left(outcome_epochs, epoch + _JEV_TIME_WINDOW_SECONDS + 1e-6)
+    best_delta: float | None = None
+    candidates: list[tuple[float, tuple[str, str]]] = []
+    for idx in range(low, min(high, len(outcome_events))):
+        ev_ep, slice_key = outcome_events[idx]
+        if allowed_slices is not None and slice_key not in allowed_slices:
+            continue
+        delta = abs(ev_ep - epoch)
+        if delta > _JEV_TIME_WINDOW_SECONDS:
+            continue
+        candidates.append((delta, slice_key))
+        if best_delta is None or delta < best_delta:
+            best_delta = delta
+    if best_delta is None:
+        return set()
+    return {slice_key for delta, slice_key in candidates if delta <= best_delta + 1.0}
+
+
+def _collect_hint_roles(
+    row: Mapping[str, Any],
+    role_patterns: Sequence[tuple[str, re.Pattern[str]]],
+) -> set[str]:
+    hint_sources: list[Any] = [
+        row.get("role"),
+        row.get("tier"),
+        row.get("slot"),
+        row.get("caller_scope"),
+        row.get("file"),
+    ]
+    result = row.get("result")
+    if isinstance(result, Mapping):
+        hint_sources.extend(
+            [
+                result.get("role"),
+                result.get("tier"),
+                result.get("slot"),
+                result.get("gate"),
+            ]
+        )
+    hint_roles: set[str] = set()
+    for src in hint_sources:
+        if isinstance(src, str) and src.strip():
+            hint_roles.update(_extract_role_hints_from_text(src, role_patterns))
+    return hint_roles
+
+
+def _resolve_telemetry_targets(
+    row: Mapping[str, Any],
+    index: _SliceTelemetryIndex,
+) -> tuple[set[tuple[str, str]], str]:
+    targets: set[tuple[str, str]] = set()
+    conv_id = str(row.get("conversation_id") or "").strip()
+    if conv_id and conv_id in index.slices_by_conv:
+        targets.update(index.slices_by_conv[conv_id])
+    key = _slice_key(row)
+    if key is not None:
+        targets.add(key)
+    if targets:
+        return targets, "primary"
+    if not index.all_slice_keys:
+        return set(), "unlinked"
+
+    row_ep = _row_epoch(row)
+    hint_roles = _collect_hint_roles(row, index.role_patterns)
+    if hint_roles:
+        role_slices: set[tuple[str, str]] = set()
+        for matched_role in hint_roles:
+            role_slices.update(index.slices_by_role.get(matched_role, ()))
+        if row_ep is not None and role_slices:
+            timed_role_slices = _nearest_slices_by_time(
+                row_ep, index.outcome_events, index.outcome_epochs, allowed_slices=role_slices
+            )
+            if timed_role_slices:
+                return timed_role_slices, "fallback"
+        if role_slices:
+            return role_slices, "fallback"
+
+    if row_ep is not None:
+        timed = _nearest_slices_by_time(row_ep, index.outcome_events, index.outcome_epochs)
+        if timed:
+            return timed, "fallback"
+    return set(), "unlinked"
+
+
+def _stream_routing_ledger(
+    routing_path: Path,
+    index: _SliceTelemetryIndex,
+    stats: _JevLedgerStats,
+) -> None:
+    for row in _iter_jsonl_safe(routing_path):
+        is_jev_ev, is_fb = _is_routing_jev_signal(row)
+        targets, join_kind = _resolve_telemetry_targets(row, index)
+        if is_jev_ev:
+            stats.routing_jev_total_all += 1
+            stats.routing_jev_fallbacks_all += int(is_fb)
+            if targets:
+                stats.routing_jev_linked += 1
+            else:
+                stats.routing_jev_unlinked += 1
+        if not targets:
+            continue
+        for key in targets:
+            stats.routing_counts[key] += 1
+            if not is_jev_ev:
+                continue
+            stats.routing_jev_total[key] += 1
+            if join_kind == "primary":
+                stats.slice_has_primary_jev.add(key)
+            if is_fb:
+                stats.routing_jev_fallbacks[key] += 1
+
+
+def _stream_jev_receipts(
+    jev_path: Path,
+    index: _SliceTelemetryIndex,
+    stats: _JevLedgerStats,
+) -> None:
+    for row in _iter_jsonl_safe(jev_path):
+        is_fb = _is_jev_receipt_fallback(row)
+        targets, join_kind = _resolve_telemetry_targets(row, index)
+        stats.jev_receipts_total_all += 1
+        stats.jev_receipts_fallbacks_all += int(is_fb)
+        if not targets:
+            stats.jev_receipts_unlinked += 1
+            continue
+        stats.jev_receipts_linked += 1
+        for key in targets:
+            stats.jev_counts[key] += 1
+            if join_kind == "primary":
+                stats.slice_has_primary_jev.add(key)
+            if is_fb:
+                stats.jev_fallbacks[key] += 1
+
+
+def _build_jev_diagnostics(stats: _JevLedgerStats) -> tuple[dict[str, Any], int]:
+    global_jev_signals = stats.jev_receipts_total_all + stats.routing_jev_total_all
+    global_jev_fallbacks = stats.jev_receipts_fallbacks_all + stats.routing_jev_fallbacks_all
+    global_jev_fallback_rate = (
+        round(_clamp(global_jev_fallbacks / global_jev_signals), 6)
+        if global_jev_signals > 0
+        else 0.0
+    )
+    jev_join_coverage_pct = (
+        round(100.0 * stats.jev_receipts_linked / stats.jev_receipts_total_all, 2)
+        if stats.jev_receipts_total_all > 0
+        else 0.0
+    )
+    routing_jev_join_coverage_pct = (
+        round(100.0 * stats.routing_jev_linked / stats.routing_jev_total_all, 2)
+        if stats.routing_jev_total_all > 0
+        else 0.0
+    )
+    diagnostics: dict[str, Any] = {
+        "jev_receipts_total": stats.jev_receipts_total_all,
+        "jev_receipts_linked": stats.jev_receipts_linked,
+        "jev_unlinked_receipts_count": stats.jev_receipts_unlinked,
+        "jev_join_coverage_pct": jev_join_coverage_pct,
+        "routing_jev_total": stats.routing_jev_total_all,
+        "routing_jev_linked": stats.routing_jev_linked,
+        "routing_jev_unlinked_count": stats.routing_jev_unlinked,
+        "routing_jev_join_coverage_pct": routing_jev_join_coverage_pct,
+        "global_jev_fallback_rate": global_jev_fallback_rate,
+    }
+    return diagnostics, global_jev_signals
+
+
+def _compute_slice_base_metrics(
+    sc: dict[str, Any] | None,
+    outs: Sequence[dict[str, Any]],
+) -> _SliceBaseMetrics | None:
+    if sc is not None:
+        n_attempts = _as_int(sc.get("n_attempts"), len(outs))
+        n_verified = _as_int(sc.get("n_verified"), 0)
+        if n_attempts <= 0 and outs:
+            n_attempts = len(outs)
+            n_verified = sum(1 for r in outs if bool(r.get("verified_pass", False)))
+        return _SliceBaseMetrics(
+            n_attempts=n_attempts,
+            n_verified=n_verified,
+            first_pass_merge_rate=_clamp(_as_float(sc.get("first_pass_merge_rate"), 0.0)),
+            ci_pass_rate=_clamp(_as_float(sc.get("ci_pass_rate"), 0.0)),
+            mean_rework_cycles=max(0.0, _as_float(sc.get("mean_rework_cycles"), 0.0)),
+            brier_score=_clamp(_as_float(sc.get("brier_score"), 0.0)),
+            ece_10bin=_clamp(_as_float(sc.get("ece_10bin"), 0.0)),
+        )
+    n_attempts = len(outs)
+    if n_attempts <= 0:
+        return None
+    pairs = [
+        (
+            _clamp(_as_float(r.get("predicted_confidence"), 0.5)),
+            bool(r.get("verified_pass", False)),
+        )
+        for r in outs
+    ]
+    return _SliceBaseMetrics(
+        n_attempts=n_attempts,
+        n_verified=sum(1 for r in outs if bool(r.get("verified_pass", False))),
+        first_pass_merge_rate=sum(1 for r in outs if bool(r.get("first_pass_merge", False)))
+        / n_attempts,
+        ci_pass_rate=sum(1 for r in outs if bool(r.get("ci_passed", False))) / n_attempts,
+        mean_rework_cycles=sum(max(0.0, _as_float(r.get("rework_cycles"), 0.0)) for r in outs)
+        / n_attempts,
+        brier_score=_compute_brier(pairs),
+        ece_10bin=_compute_ece_10bin(pairs),
+    )
+
+
+def _detect_calibration_status(
+    outs: Sequence[dict[str, Any]],
+    brier_score: float,
+    ece_10bin: float,
+) -> str:
+    if len(outs) >= 2:
+        confs = [_clamp(_as_float(r.get("predicted_confidence"), 0.5)) for r in outs]
+        if (max(confs) - min(confs)) < 1e-9 and abs(confs[0] - 0.5) < 1e-6:
+            return "uncalibrated_constant_prior"
+    elif not outs and abs(brier_score - 0.25) < 1e-6 and abs(ece_10bin - 0.5) < 1e-6:
+        return "uncalibrated_constant_prior"
+    return "calibrated"
+
+
+def _evaluate_slice_reasons(
+    base: _SliceBaseMetrics,
+    calibration_status: str,
+    jev_fallback_rate: float,
+) -> tuple[list[str], float]:
+    reasons: list[str] = []
+    raw_severity = 0.0
+    if base.first_pass_merge_rate < 0.85:
+        reasons.append(f"first_pass_merge_rate={base.first_pass_merge_rate:.3f}<0.85")
+        raw_severity += (0.85 - base.first_pass_merge_rate) / 0.85
+    if base.ci_pass_rate < 0.90:
+        reasons.append(f"ci_pass_rate={base.ci_pass_rate:.3f}<0.90")
+        raw_severity += (0.90 - base.ci_pass_rate) / 0.90
+    if base.mean_rework_cycles > 0.5:
+        reasons.append(f"mean_rework_cycles={base.mean_rework_cycles:.3f}>0.50")
+        raw_severity += min(2.0, (base.mean_rework_cycles - 0.5) / 0.5)
+    if calibration_status != "uncalibrated_constant_prior":
+        if base.brier_score > 0.20:
+            reasons.append(f"brier_score={base.brier_score:.3f}>0.20")
+            raw_severity += (base.brier_score - 0.20) / 0.20
+        if base.ece_10bin > 0.15:
+            reasons.append(f"ece_10bin={base.ece_10bin:.3f}>0.15")
+            raw_severity += (base.ece_10bin - 0.15) / 0.15
+    if jev_fallback_rate > 0.25:
+        reasons.append(f"jev_fallback_rate={jev_fallback_rate:.3f}>0.25")
+        raw_severity += (jev_fallback_rate - 0.25) / 0.25
+    return reasons, raw_severity
+
+
+def _build_flagged_slice_metrics(
+    key: tuple[str, str],
+    index: _SliceTelemetryIndex,
+    stats: _JevLedgerStats,
+    global_jev_signals: int,
+    min_attempts: int,
+) -> RoleSliceMetrics | None:
+    role_id, task_family = key
+    outs = index.outcomes_by_slice.get(key, [])
+    base = _compute_slice_base_metrics(index.scorecards_by_slice.get(key), outs)
+    if base is None or base.n_attempts < min_attempts:
+        return None
+    calibration_status = _detect_calibration_status(outs, base.brier_score, base.ece_10bin)
+    total_jev_signals = stats.jev_counts[key] + stats.routing_jev_total[key]
+    total_jev_fallbacks = stats.jev_fallbacks[key] + stats.routing_jev_fallbacks[key]
+    jev_fallback_rate = (
+        _clamp(total_jev_fallbacks / total_jev_signals) if total_jev_signals > 0 else 0.0
+    )
+    if total_jev_signals > 0:
+        jev_join_status = "linked" if key in stats.slice_has_primary_jev else "fallback_linked"
+    elif global_jev_signals > 0:
+        jev_join_status = "unlinked_zero_join"
+    else:
+        jev_join_status = "no_jev_telemetry"
+    reasons, raw_severity = _evaluate_slice_reasons(base, calibration_status, jev_fallback_rate)
+    if not reasons:
+        return None
+    severity = raw_severity * math.log1p(base.n_attempts)
+    return RoleSliceMetrics(
+        role_id=role_id,
+        task_family=task_family,
+        n_attempts=base.n_attempts,
+        n_verified=base.n_verified,
+        first_pass_merge_rate=round(base.first_pass_merge_rate, 6),
+        ci_pass_rate=round(base.ci_pass_rate, 6),
+        mean_rework_cycles=round(base.mean_rework_cycles, 6),
+        brier_score=round(base.brier_score, 6),
+        ece_10bin=round(base.ece_10bin, 6),
+        jev_fallback_rate=round(jev_fallback_rate, 6),
+        routing_events_count=stats.routing_counts[key],
+        jev_receipts_count=stats.jev_counts[key],
+        reasons=reasons,
+        severity_score=round(severity, 6),
+        conversation_ids=sorted(index.convs_by_slice[key]),
+        calibration_status=calibration_status,
+        jev_join_status=jev_join_status,
+    )
+
+
 def mine_underperforming_slices_with_diagnostics(
     ops_dir: Path | str,
     *,
@@ -681,352 +1126,20 @@ def mine_underperforming_slices_with_diagnostics(
     """
     ops_path = Path(ops_dir)
     spec_dir = ops_path / "specialization"
-    outcomes_path = spec_dir / "role_outcomes.jsonl"
-    scorecards_path = spec_dir / "role_scorecards.jsonl"
-    routing_path = ops_path / "routing_ledger.jsonl"
-    jev_path = ops_path / "jev_receipts.jsonl"
-
-    outcomes_by_slice: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
-    convs_by_slice: dict[tuple[str, str], set[str]] = defaultdict(set)
-    slices_by_conv: dict[str, set[tuple[str, str]]] = defaultdict(set)
-    outcome_events: list[tuple[float, tuple[str, str]]] = []
-
-    # 1. Stream role_outcomes.jsonl
-    for row in _iter_jsonl_safe(outcomes_path):
-        role_id = str(row.get("role_id") or "").strip()
-        task_family = str(row.get("task_family") or "").strip()
-        if not role_id or not task_family:
-            continue
-        key = (role_id, task_family)
-        outcomes_by_slice[key].append(row)
-        conv_id = str(row.get("conversation_id") or "").strip()
-        if conv_id:
-            convs_by_slice[key].add(conv_id)
-            slices_by_conv[conv_id].add(key)
-        ep = _parse_iso_epoch(row.get("recorded_utc") or row.get("ts_utc"))
-        if ep is not None:
-            outcome_events.append((ep, key))
-
-    # 2. Stream role_scorecards.jsonl (keep higher n_attempts; tie-break latest updated_utc)
-    scorecards_by_slice: dict[tuple[str, str], dict[str, Any]] = {}
-    for row in _iter_jsonl_safe(scorecards_path):
-        role_id = str(row.get("role_id") or "").strip()
-        task_family = str(row.get("task_family") or "").strip()
-        if not role_id or not task_family:
-            continue
-        key = (role_id, task_family)
-        prev = scorecards_by_slice.get(key)
-        if prev is None:
-            scorecards_by_slice[key] = row
-        else:
-            prev_n = _as_int(prev.get("n_attempts"), 0)
-            cur_n = _as_int(row.get("n_attempts"), 0)
-            prev_ts = str(prev.get("updated_utc") or "")
-            cur_ts = str(row.get("updated_utc") or "")
-            if cur_n > prev_n or (cur_n == prev_n and cur_ts >= prev_ts):
-                scorecards_by_slice[key] = row
-
-    all_slice_keys: set[tuple[str, str]] = set(outcomes_by_slice.keys()) | set(
-        scorecards_by_slice.keys()
+    index = _build_slice_telemetry_index(
+        spec_dir / "role_outcomes.jsonl",
+        spec_dir / "role_scorecards.jsonl",
     )
-
-    slices_by_role: dict[str, set[tuple[str, str]]] = defaultdict(set)
-    for role_id, task_family in all_slice_keys:
-        slices_by_role[role_id].add((role_id, task_family))
-    role_patterns: list[tuple[str, re.Pattern[str]]] = [
-        (
-            role_id,
-            re.compile(rf"(?:^|[^a-z0-9])({re.escape(role_id.lower())})(?:$|[^a-z0-9])"),
-        )
-        for role_id in sorted(slices_by_role.keys(), key=len, reverse=True)
-    ]
-
-    outcome_events.sort(key=lambda item: item[0])
-    outcome_epochs: list[float] = [item[0] for item in outcome_events]
-
-    def _nearest_slices_by_time(
-        epoch: float,
-        *,
-        allowed_slices: set[tuple[str, str]] | None = None,
-    ) -> set[tuple[str, str]]:
-        if not outcome_epochs:
-            return set()
-        low = bisect_left(outcome_epochs, epoch - _JEV_TIME_WINDOW_SECONDS)
-        high = bisect_left(outcome_epochs, epoch + _JEV_TIME_WINDOW_SECONDS + 1e-6)
-        best_delta: float | None = None
-        candidates: list[tuple[float, tuple[str, str]]] = []
-        for idx in range(low, min(high, len(outcome_events))):
-            ev_ep, slice_key = outcome_events[idx]
-            if allowed_slices is not None and slice_key not in allowed_slices:
-                continue
-            delta = abs(ev_ep - epoch)
-            if delta > _JEV_TIME_WINDOW_SECONDS:
-                continue
-            candidates.append((delta, slice_key))
-            if best_delta is None or delta < best_delta:
-                best_delta = delta
-        if best_delta is None:
-            return set()
-        return {slice_key for delta, slice_key in candidates if delta <= best_delta + 1.0}
-
-    def _resolve_targets(row: Mapping[str, Any]) -> tuple[set[tuple[str, str]], str]:
-        targets: set[tuple[str, str]] = set()
-        conv_id = str(row.get("conversation_id") or "").strip()
-        if conv_id and conv_id in slices_by_conv:
-            targets.update(slices_by_conv[conv_id])
-        role_id = str(row.get("role_id") or "").strip()
-        task_family = str(row.get("task_family") or "").strip()
-        if role_id and task_family:
-            targets.add((role_id, task_family))
-        if targets:
-            return targets, "primary"
-
-        if not all_slice_keys:
-            return set(), "unlinked"
-
-        # Fallback 1: inspect role/tier/slot/caller_scope/file hint fields
-        hint_roles: set[str] = set()
-        hint_sources: list[Any] = [
-            row.get("role"),
-            row.get("tier"),
-            row.get("slot"),
-            row.get("caller_scope"),
-            row.get("file"),
-        ]
-        result = row.get("result")
-        if isinstance(result, Mapping):
-            hint_sources.extend(
-                [
-                    result.get("role"),
-                    result.get("tier"),
-                    result.get("slot"),
-                    result.get("gate"),
-                ]
-            )
-        for src in hint_sources:
-            if isinstance(src, str) and src.strip():
-                hint_roles.update(_extract_role_hints_from_text(src, role_patterns))
-
-        row_ep = _row_epoch(row)
-        if hint_roles:
-            role_slices: set[tuple[str, str]] = set()
-            for matched_role in hint_roles:
-                role_slices.update(slices_by_role.get(matched_role, ()))
-            if row_ep is not None and role_slices:
-                timed_role_slices = _nearest_slices_by_time(row_ep, allowed_slices=role_slices)
-                if timed_role_slices:
-                    return timed_role_slices, "fallback"
-            if role_slices:
-                return role_slices, "fallback"
-
-        # Fallback 2: timestamp proximity (+/-300s against recorded_utc of outcomes)
-        if row_ep is not None:
-            timed = _nearest_slices_by_time(row_ep)
-            if timed:
-                return timed, "fallback"
-
-        return set(), "unlinked"
-
-    routing_counts: dict[tuple[str, str], int] = defaultdict(int)
-    routing_jev_total: dict[tuple[str, str], int] = defaultdict(int)
-    routing_jev_fallbacks: dict[tuple[str, str], int] = defaultdict(int)
-    jev_counts: dict[tuple[str, str], int] = defaultdict(int)
-    jev_fallbacks: dict[tuple[str, str], int] = defaultdict(int)
-    slice_has_primary_jev: set[tuple[str, str]] = set()
-
-    routing_jev_total_all = 0
-    routing_jev_linked = 0
-    routing_jev_unlinked = 0
-    routing_jev_fallbacks_all = 0
-
-    jev_receipts_total_all = 0
-    jev_receipts_linked = 0
-    jev_receipts_unlinked = 0
-    jev_receipts_fallbacks_all = 0
-
-    # 3. Stream routing_ledger.jsonl
-    for row in _iter_jsonl_safe(routing_path):
-        is_jev_ev, is_fb = _is_routing_jev_signal(row)
-        targets, join_kind = _resolve_targets(row)
-        if is_jev_ev:
-            routing_jev_total_all += 1
-            if is_fb:
-                routing_jev_fallbacks_all += 1
-            if targets:
-                routing_jev_linked += 1
-            else:
-                routing_jev_unlinked += 1
-        if not targets:
-            continue
-        for key in targets:
-            routing_counts[key] += 1
-            if is_jev_ev:
-                routing_jev_total[key] += 1
-                if join_kind == "primary":
-                    slice_has_primary_jev.add(key)
-                if is_fb:
-                    routing_jev_fallbacks[key] += 1
-
-    # 4. Stream jev_receipts.jsonl
-    for row in _iter_jsonl_safe(jev_path):
-        is_fb = _is_jev_receipt_fallback(row)
-        targets, join_kind = _resolve_targets(row)
-        jev_receipts_total_all += 1
-        if is_fb:
-            jev_receipts_fallbacks_all += 1
-        if targets:
-            jev_receipts_linked += 1
-        else:
-            jev_receipts_unlinked += 1
-            continue
-        for key in targets:
-            jev_counts[key] += 1
-            if join_kind == "primary":
-                slice_has_primary_jev.add(key)
-            if is_fb:
-                jev_fallbacks[key] += 1
-
-    global_jev_signals = jev_receipts_total_all + routing_jev_total_all
-    global_jev_fallbacks = jev_receipts_fallbacks_all + routing_jev_fallbacks_all
-    global_jev_fallback_rate = (
-        round(_clamp(global_jev_fallbacks / global_jev_signals), 6)
-        if global_jev_signals > 0
-        else 0.0
-    )
-    jev_join_coverage_pct = (
-        round(100.0 * jev_receipts_linked / jev_receipts_total_all, 2)
-        if jev_receipts_total_all > 0
-        else 0.0
-    )
-    routing_jev_join_coverage_pct = (
-        round(100.0 * routing_jev_linked / routing_jev_total_all, 2)
-        if routing_jev_total_all > 0
-        else 0.0
-    )
-    diagnostics: dict[str, Any] = {
-        "jev_receipts_total": jev_receipts_total_all,
-        "jev_receipts_linked": jev_receipts_linked,
-        "jev_unlinked_receipts_count": jev_receipts_unlinked,
-        "jev_join_coverage_pct": jev_join_coverage_pct,
-        "routing_jev_total": routing_jev_total_all,
-        "routing_jev_linked": routing_jev_linked,
-        "routing_jev_unlinked_count": routing_jev_unlinked,
-        "routing_jev_join_coverage_pct": routing_jev_join_coverage_pct,
-        "global_jev_fallback_rate": global_jev_fallback_rate,
-    }
+    stats = _JevLedgerStats()
+    _stream_routing_ledger(ops_path / "routing_ledger.jsonl", index, stats)
+    _stream_jev_receipts(ops_path / "jev_receipts.jsonl", index, stats)
+    diagnostics, global_jev_signals = _build_jev_diagnostics(stats)
 
     flagged: list[RoleSliceMetrics] = []
-    for role_id, task_family in sorted(all_slice_keys):
-        key = (role_id, task_family)
-        sc = scorecards_by_slice.get(key)
-        outs = outcomes_by_slice.get(key, [])
-
-        if sc is not None:
-            n_attempts = _as_int(sc.get("n_attempts"), len(outs))
-            n_verified = _as_int(sc.get("n_verified"), 0)
-            if n_attempts <= 0 and outs:
-                n_attempts = len(outs)
-                n_verified = sum(1 for r in outs if bool(r.get("verified_pass", False)))
-            first_pass_merge_rate = _clamp(_as_float(sc.get("first_pass_merge_rate"), 0.0))
-            ci_pass_rate = _clamp(_as_float(sc.get("ci_pass_rate"), 0.0))
-            mean_rework_cycles = max(0.0, _as_float(sc.get("mean_rework_cycles"), 0.0))
-            brier_score = _clamp(_as_float(sc.get("brier_score"), 0.0))
-            ece_10bin = _clamp(_as_float(sc.get("ece_10bin"), 0.0))
-        else:
-            n_attempts = len(outs)
-            if n_attempts <= 0:
-                continue
-            n_verified = sum(1 for r in outs if bool(r.get("verified_pass", False)))
-            first_pass_merge_rate = (
-                sum(1 for r in outs if bool(r.get("first_pass_merge", False))) / n_attempts
-            )
-            ci_pass_rate = sum(1 for r in outs if bool(r.get("ci_passed", False))) / n_attempts
-            mean_rework_cycles = (
-                sum(max(0.0, _as_float(r.get("rework_cycles"), 0.0)) for r in outs) / n_attempts
-            )
-            pairs = [
-                (
-                    _clamp(_as_float(r.get("predicted_confidence"), 0.5)),
-                    bool(r.get("verified_pass", False)),
-                )
-                for r in outs
-            ]
-            brier_score = _compute_brier(pairs)
-            ece_10bin = _compute_ece_10bin(pairs)
-
-        if n_attempts < min_attempts:
-            continue
-
-        # Detect degenerate constant-0.5 confidence priors so synthetic Brier/ECE do not spam.
-        calibration_status = "calibrated"
-        if len(outs) >= 2:
-            confs = [_clamp(_as_float(r.get("predicted_confidence"), 0.5)) for r in outs]
-            if (max(confs) - min(confs)) < 1e-9 and abs(confs[0] - 0.5) < 1e-6:
-                calibration_status = "uncalibrated_constant_prior"
-        elif not outs and abs(brier_score - 0.25) < 1e-6 and abs(ece_10bin - 0.5) < 1e-6:
-            calibration_status = "uncalibrated_constant_prior"
-
-        total_jev_signals = jev_counts[key] + routing_jev_total[key]
-        total_jev_fallbacks = jev_fallbacks[key] + routing_jev_fallbacks[key]
-        jev_fallback_rate = (
-            _clamp(total_jev_fallbacks / total_jev_signals) if total_jev_signals > 0 else 0.0
-        )
-        if total_jev_signals > 0:
-            jev_join_status = "linked" if key in slice_has_primary_jev else "fallback_linked"
-        elif global_jev_signals > 0:
-            jev_join_status = "unlinked_zero_join"
-        else:
-            jev_join_status = "no_jev_telemetry"
-
-        reasons: list[str] = []
-        raw_severity = 0.0
-
-        if first_pass_merge_rate < 0.85:
-            reasons.append(f"first_pass_merge_rate={first_pass_merge_rate:.3f}<0.85")
-            raw_severity += (0.85 - first_pass_merge_rate) / 0.85
-        if ci_pass_rate < 0.90:
-            reasons.append(f"ci_pass_rate={ci_pass_rate:.3f}<0.90")
-            raw_severity += (0.90 - ci_pass_rate) / 0.90
-        if mean_rework_cycles > 0.5:
-            reasons.append(f"mean_rework_cycles={mean_rework_cycles:.3f}>0.50")
-            raw_severity += min(2.0, (mean_rework_cycles - 0.5) / 0.5)
-        if calibration_status != "uncalibrated_constant_prior":
-            if brier_score > 0.20:
-                reasons.append(f"brier_score={brier_score:.3f}>0.20")
-                raw_severity += (brier_score - 0.20) / 0.20
-            if ece_10bin > 0.15:
-                reasons.append(f"ece_10bin={ece_10bin:.3f}>0.15")
-                raw_severity += (ece_10bin - 0.15) / 0.15
-        if jev_fallback_rate > 0.25:
-            reasons.append(f"jev_fallback_rate={jev_fallback_rate:.3f}>0.25")
-            raw_severity += (jev_fallback_rate - 0.25) / 0.25
-
-        if not reasons:
-            continue
-
-        severity = raw_severity * math.log1p(n_attempts)
-
-        flagged.append(
-            RoleSliceMetrics(
-                role_id=role_id,
-                task_family=task_family,
-                n_attempts=n_attempts,
-                n_verified=n_verified,
-                first_pass_merge_rate=round(first_pass_merge_rate, 6),
-                ci_pass_rate=round(ci_pass_rate, 6),
-                mean_rework_cycles=round(mean_rework_cycles, 6),
-                brier_score=round(brier_score, 6),
-                ece_10bin=round(ece_10bin, 6),
-                jev_fallback_rate=round(jev_fallback_rate, 6),
-                routing_events_count=routing_counts[key],
-                jev_receipts_count=jev_counts[key],
-                reasons=reasons,
-                severity_score=round(severity, 6),
-                conversation_ids=sorted(convs_by_slice[key]),
-                calibration_status=calibration_status,
-                jev_join_status=jev_join_status,
-            )
-        )
+    for key in sorted(index.all_slice_keys):
+        metrics = _build_flagged_slice_metrics(key, index, stats, global_jev_signals, min_attempts)
+        if metrics is not None:
+            flagged.append(metrics)
 
     flagged.sort(key=lambda m: (-m.severity_score, -m.n_attempts, m.role_id, m.task_family))
     return flagged, diagnostics

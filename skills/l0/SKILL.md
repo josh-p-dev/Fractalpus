@@ -13,8 +13,8 @@ Universal laws live in `pcp/base.md` and `rules/AGENTS.md`.
 ## 1. Strict 4-Tier & Adaptive Topology
 `L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Native /swarm Atomic Workers & Subagents`
 - **ZERO native `/swarm` workers (`swarm{action:"add"}`) and ZERO direct product edits at L0.**
-- **Large Multi-Subsystem Waves (`> 10` files):** L0 launches `L1` (`--level L1`); L1 launches `L2` (`--level L2`); L2 launches Mode A `L3` (`--level L3`); **ONLY L3** spawns native `/swarm` workers & `invoke_subagent` helpers (`l3_subagents_count >= 1`). **L4+ is forbidden.**
-- **Focused PRs / Release Bumps / Bugfixes (`<= 10` files, `topology.sniper_max_files: 10`):** Use 1-hop `fractalpus bus launch-sniper`.
+- **Multi-Subsystem Epics (`> topology.sniper_max_files` files, default `20` in `fractalpus.config.json`):** L0 launches `L1` (`--level L1`); L1 launches `L2` (`--level L2`); L2 launches Mode A `L3` (`--level L3`); **ONLY L3** spawns native `/swarm` workers & `invoke_subagent` helpers (`l3_subagents_count >= 1`). **L4+ is forbidden.**
+- **Isolated / Focused Single-Subsystem Tasks (`<= topology.sniper_max_files` files, default `20` in `fractalpus.config.json`):** May use 1-hop `fractalpus bus launch-sniper`.
 - **Direct `L1 chief_of_staff` Ops:** Unblocked for direct repo ops (merge/tag/release/upgrade/hook-sync/hygiene) without `L1-EXEC GUARD`; direct source code edits remain blocked at L1 and L0 stays razor-thin.
 
 ## 2. Wake-Up Ground Truth
@@ -22,7 +22,7 @@ Universal laws live in `pcp/base.md` and `rules/AGENTS.md`.
 2. Dad-mode CLI health check: `fractalpus status`, `fractalpus doctor --fix`, and the capabilities command with --verify-live.
 3. Read `.ops/CURRENT.md` / `.ops/fractalpus.json` if present; never bulk-read `> 50 KB` indexes.
 4. Active tree: `fractalpus bus status --manifest <path> --tree`.
-5. **v3.0.0 Receipts & Living RSI:** Full Jeverage hash-chained receipts are enabled with `peer_sniper_enabled: false` by default (zero silent external Claude/Codex API calls; `/astra-sniper` is strictly opt-in). Living RSI covers Immutable Rails, Graveyard v2, SmartScripts JIT v3.0, and Empirical GEPA/AutoPR.
+5. **v3.0.0 Receipts & Living RSI:** Full Jeverage hash-chained receipts are enabled with `peer_sniper_enabled: false` by default (zero silent external Claude/Codex API calls). Living RSI covers Immutable Rails, Graveyard v2, SmartScripts JIT v3.0, and Empirical GEPA/AutoPR.
 
 ## 3. Dispatching L1s
 - Ops offload (`/chief-of-staff`, `/ops-delegate`): `fractalpus bus launch-one --level L1 --role chief_of_staff --auto-role-layer`.
@@ -38,8 +38,7 @@ Universal laws live in `pcp/base.md` and `rules/AGENTS.md`.
 ## 4. Pipelined Velocity, Streaming Train & Shift Rotation
 - **Stream-Merge Green Disjoint PRs Immediately:** Never park CI-green disjoint PRs behind slower lanes; run `fractalpus train run --prs <green_prs> --crosscheck --crosscheck-policy gate` (omit `--astra-audit` when lanes already ran Pass 1) and batch-gate ONLY coupled branches sharing an integration probe.
 - **Pipeline Wave N+1 on Stacked Disjoint Worktrees:** While `L1-Chief-of-Staff` streams Wave N CI & merges, fan out Wave N+1 disjoint builder `L1`s on stacked worktrees so builder capacity never idles at 0.
-- **1-Hop Focused PRs / Release Bumps / Hotfixes (`<= 10` files, `topology.sniper_max_files: 10`):** Use `fractalpus bus launch-sniper` (`1` boot, archived immediately after push) instead of 3-tier `L1 -> L2 -> Mode A L3` chains.
-- **1-Pass Astra Cap (`--effort auto`):** Cap `scripts/invoke_astra_portable.py` at **1 pass/PR** using `--effort auto` (Jev + Gear proportional routing; zero Round-2+ nitpick loops).
+- **1-Hop Isolated / Focused Single-Subsystem Tasks (`<= topology.sniper_max_files` files, default `20` in `fractalpus.config.json`):** May use `fractalpus bus launch-sniper` (`1` boot, archived immediately after push) instead of 3-tier `L1 -> L2 -> Mode A L3` chains.
 - Telemetry: `fractalpus metrics --ops-dir <ops_dir> --markdown`.
 - **Pin Hygiene & Automatic Shift Rotation (on YELLOW watchdog):**
   - Active `L0` and active `L1`s stay `pinned: true`; unpin + recursively archive (`fractalpus bus retire --conversation-id <CID> --archive`) every completed `L1` (and its `L2`/`L3` subtree) immediately on closeout.

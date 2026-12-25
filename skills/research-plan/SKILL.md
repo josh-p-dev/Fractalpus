@@ -7,12 +7,13 @@ description: >-
 
 # `/research-plan` — 2-Phase Scout to Plan
 
-Freeze a disjoint, falsifiable contract on `plan.md` before repo edits, backed by **Living RSI** (Immutable Rails, Graveyard v2, SmartScripts JIT, Empirical GEPA/AutoPR) and full **Jeverage hash-chained receipts** (`peer_sniper_enabled: false` default — zero silent external Claude/Codex API calls; `/astra-sniper` strictly opt-in). Canonical rules: `pcp/base.md`, `rules/AGENTS.md`.
+Freeze a disjoint, falsifiable contract on `plan.md` before repo edits, backed by **Living RSI** (Immutable Rails, Graveyard v2, SmartScripts JIT, Empirical GEPA/AutoPR) and full **Jeverage hash-chained receipts** (`peer_sniper_enabled: false` default — zero silent external Claude/Codex API calls; external peer reviewers are strictly opt-in). Canonical rules: `pcp/base.md`, `rules/AGENTS.md`.
 Preflight via dad-mode CLI: `fractalpus status`, `fractalpus doctor --fix`, and the capabilities command with --verify-live.
 
 ## 1. When to Run
-- **Full 2-Phase:** Multi-file epics or `>= 2` parallel builders on disjoint files.
-- **Escape hatch (`< 3` coupled files / 1 loop):** One sniper (`fractalpus bus launch-sniper`).
+- **Unified Threshold (`topology.sniper_max_files`, default `20` in `fractalpus.config.json`):**
+  - **Focused / single-subsystem (`<= topology.sniper_max_files` files):** May use `fractalpus bus launch-sniper`.
+  - **Multi-subsystem epics or `> topology.sniper_max_files` files:** Use strict 4-tier `L0 -> L1 -> L2 -> Mode A L3 -> /swarm`.
 
 ## 2. Phase 1 — Read-Only Scouts (`<ops_dir>`, zero repo edits)
 **Bus-Only Fan-Out at L0/L1/L2:** Phase 1 scouts at L0/L1/L2 **MUST** launch as real Fractalpus bus conversations via `fractalpus bus launch --manifest <manifest.json>` — **NEVER** native `invoke_subagent(TypeName="research")` (L3 leaf-only; coordinators may call `invoke_subagent` only for tool-native `browser`/`image-generator`).

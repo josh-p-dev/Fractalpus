@@ -11,8 +11,8 @@ Role: `pcp/roles/chief_of_staff.md` (`allow_at_levels`: `["L0","L1","L2","L3"]`)
 
 ## 1. Adaptive 4-Tier Invocation
 `L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Native /swarm Atomic Workers & Subagents`.
-- **Large Multi-Subsystem Waves (`> 10` files):** Keep strict 4-tier routing with zero native `/swarm` workers at L0/L1/L2 and hard `L4+` ceiling.
-- **Focused PRs / Release Bumps / Bugfixes (`<= 10` files, `topology.sniper_max_files: 10`):** Use 1-hop `fractalpus bus launch-sniper`.
+- **Multi-Subsystem Epics (`> topology.sniper_max_files` files, default `20` in `fractalpus.config.json`):** Keep strict 4-tier routing with zero native `/swarm` workers at L0/L1/L2 and hard `L4+` ceiling.
+- **Isolated / Focused Single-Subsystem Tasks (`<= topology.sniper_max_files` files, default `20` in `fractalpus.config.json`):** May use 1-hop `fractalpus bus launch-sniper`.
 - **L0:** `fractalpus bus launch-one --level L1 --role chief_of_staff --auto-role-layer` (no native `/swarm` workers).
 - **L1:** `fractalpus bus launch-one --level L2 --role chief_of_staff --auto-role-layer` (no native `/swarm` workers).
 - **L2:** `fractalpus bus launch-one --level L3 --role chief_of_staff --auto-role-layer --epic <N> --parent-issue <M>` (`level:l3`).
@@ -32,7 +32,7 @@ Read-only on source code; write only in `<output_dir>`/`<ops_dir>`.
 6. **Briefs:** Disjoint briefs from `plan.md` + `issues_spec.md` (`--owned-glob`, E2E oracle cmds, `DONE.json`).
 7. **PR Prep:** `Closes #<M>`, `git diff --name-only`, SHAs, exit codes, open tensions.
 8. **Active Wave Watch:** When assigned to watch a wave, MUST actively run `scripts/ci_router.py` (or a `60-90s` `schedule` watch loop) until `open_prs == 0`; never yield silently with "standing by" or "ready to route".
-9. **Zero-Unwatched-Wait Law:** NEVER end a turn waiting on delegated agents without arming either `fractalpus bus watch` OR `schedule(DurationSeconds=300..600, TimerCondition="any")`, and NEVER hand-type your own UUID.
+9. **Zero-Unwatched-Wait Law:** Wait on bus children ONLY via `fractalpus bus watch --parent-cid <cid> --shifts-dir <dir> --wake-mode any` (`WaitMsBeforeAsync=500`), which wakes in ~2s; NEVER use `schedule(DurationSeconds=...)` (with or without `TimerCondition`) to wait on bus children or `DONE.json` (blocked by `hooks/guards/schedule_guard.py`), and NEVER hand-type your own UUID.
 
 ## 4. Receipt & Closeout
 ```markdown

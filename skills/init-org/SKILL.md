@@ -14,7 +14,7 @@ Wire any repo into Fractalpus without duplicating plugin prose (`pcp/base.md`, `
 ```bash
 fractalpus init .
 fractalpus preset balanced
-fractalpus models set --l0 gemini-4-neon-high --l1 gemini-4-neon-medium --l2 gemini-helium-high --l3 gemini-helium-medium --l3-subagent gemini-helium-low --worker gemini-helium-medium
+fractalpus models set --l0 <model> --l1 <model> --l2 <model> --l3 <model> --l3-subagent <model> --worker <model>  # defaults in fractalpus.config.json
 ```
 
 ## Polyglot & Interactive Onboarding CLI
@@ -130,7 +130,7 @@ Never silently delete existing `AGENTS.md` safety rules; migrate and verify cove
 3. **`.ops/MISSION.json`, `.ops/CURRENT.md`, `.ops/pcp/project.md`, `.gitignore`, `.ops/.gitignore`:**
    - `MISSION.json`: `status: "active"`, `scope_repo: "."`, `revision: 1`, `authorized_by: "human"`, `superseded_by: null`.
    - `CURRENT.md` (`<= 80` lines): Goal, Active Fronts, Recent Landings, Blockers, Next Decision.
-   - `pcp/project.md` (`<= 1.5 KB`): Overlay for `/pcp` `5x8` matrix (`l0,l1,l2,l3,worker` x 8 roles).
+   - `pcp/project.md` (`<= 1.5 KB`): Overlay for `/pcp` dynamic matrix (`pcp/levels/*.md` x `pcp/roles/*.md` discovered at runtime).
    - Repo `.gitignore`: Exclude `.ops/`, `.ops/captures/`, `*.cul-capture.png`, `*.cul-capture.mp4`.
    - `.ops/.gitignore`: Ignore `shifts/`, `worktrees/`, and `captures/`.
 4. **`.codex/` bridge:** Copy `templates/codex_run_hook.py` -> `.codex/run_hook.py` and `templates/codex_hooks.json` -> `.codex/hooks.json` (UTF-8 no BOM; no hardcoded usernames).

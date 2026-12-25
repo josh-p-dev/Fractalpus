@@ -17,9 +17,21 @@ Configure enabled peer-review harnesses under `peer_reviewers` in `.ops/fractalp
 ```json
 {
   "peer_reviewers": {
-    "enabled": false,
-    "harnesses": ["claude-code", "codex"],
-    "max_passes_per_pr": 1
+    "max_passes_per_pr": 1,
+    "skip_trivial_under_files": 4,
+    "auto_leverage_when_enabled": true,
+    "codex": {
+      "enabled": false,
+      "cli": "codex",
+      "default_model": "gpt-5.3-codex",
+      "effort": "auto"
+    },
+    "claude_code": {
+      "enabled": false,
+      "cli": "claude",
+      "default_model": "claude-opus-4-6",
+      "effort": "auto"
+    }
   }
 }
 ```
@@ -53,4 +65,3 @@ python -X utf8 "<PLUGIN_ROOT>/scripts/peer_reviewer.py" run --scope pr
 2. **Automatic Skip for Small / Doc-Only Diffs:** Diffs touching **`< 4` files** or **doc-only** changes are automatically skipped (`skip`) to avoid unnecessary latency and token cost.
 3. **Graceful Degradation:** If a configured harness CLI (`claude` or `codex`) is missing, unauthenticated, or times out, `peer_reviewer.py` degrades gracefully (logs a warning/skip receipt) rather than failing the workflow or blocking the PR.
 4. **Prompt Framing:** Frame review prompts as **functional reviews** (correctness, edge cases, state transitions, contract adherence, error handling, and real E2E behavioral verification (flag TDD_THEATER, mock-tautologies, and count/prose change-detectors)).
-5. **Cross-Harness Parity:** For Codex-specific deep forensics, multimodal QA, or isolated `--mode challenger` worktrees, see `/astra-sniper` (`skills/astra-sniper/SKILL.md`).

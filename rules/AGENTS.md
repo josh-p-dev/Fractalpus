@@ -7,7 +7,7 @@ Always-on rules. Config: `fractalpus.config.json` (overrides: `~/.config/fractal
 - **Adaptive Topology (Zero Native `/swarm` Workers at L0/L1/L2):**
   - **L0** spawns **ONLY** `L1`s (`fractalpus bus launch-one --level L1 --role <role>`). **L1** spawns **ONLY** `L2`s (`--level L2`) or runs `chief_of_staff` ops.
   - **L2** spawns Mode A `L3`s (`--level L3 --role <role> --auto-role-layer`; `l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`).
-    - **1-Hop Sniper (`<= 10` files, `topology.sniper_max_files: 10`):** `fractalpus bus launch-sniper` (1 boot, auto-archived on push); `> 10` files: strict 4-tier.
+    - **1-Hop Sniper / Elastic Fast-Lane Builder (`<= 20` files / isolated new packages, `topology.sniper_max_files: 20`):** `fractalpus bus launch-sniper` (1 boot, auto-archived on push); `> 15`-file multi-subsystem epics: strict 4-tier.
   - **ONLY L3** spawns native `/swarm` workers (`workspace:"inherit"`, `models.l3_subagent`/`models.worker`) & leaf helpers (`l3_subagents_count >= 1` in `DONE.json`). **Hard L4+ ceiling.**
 - **Bootstrap-to-Official-L0:** If missing a bus L0 card (`[BOOTSTRAP-TO-OFFICIAL-L0]`), on substantive missions reply `"Got it — spawning an official pinned [L0] to own this mission"`, launch `--level L0`, archive after `[HANDOFF_ACK]`.
 - **Pinning & Auto-Archive:** Pin **ONLY** active `L0`/`L1` (`annotations.pinned=true`); unpin/archive descendants on completion; ephemeral runners in `try/finally`.
@@ -26,7 +26,7 @@ Resolve models via `scripts/config_loader.py` (no hardcoded IDs/`--effort xhigh`
 - **Think With Portals & Descend the Stack:** Recombine live organs (Ghost Hands, specialists, SmartScripts, System-1 APIs, `#unlimited` swarms) for 10x paths. Canonize repeated workflows into composable deterministic+System-1 SmartScripts.
 - **Razor-Thin Coordinators (`< 30` steps/wave), Phase 1 & RSI:**
   - Offload board/PR/worktree/release ops to `chief_of_staff` (`/chief-of-staff`, `/ops-delegate`; `--level L1 --role chief_of_staff`). Direct ops (`gh pr merge`, `git pull --ff-only`, `git tag`, `git push origin v*`, `git worktree remove/prune`, `fractalpus upgrade`, `borax_stub_audit`, `anti_theater_guard`, `check_public_hygiene`) skip `L1-EXEC GUARD`; source edits stay blocked at L1.
-  - `/research-plan` (`plan.md`, Prior-Art + graveyard) before `> 10`-file waves (else `--sniper`).
+  - `/research-plan` (`plan.md`, Prior-Art + graveyard) before `> 15`-file multi-subsystem waves (else `<= 20`-file `--sniper`).
   - `/rsi-loop` (*"Friction is a gift. Reduce, Reuse, Recycle."*) folds friction into MAST-tagged PRs and deletes superseded rules. Wait via `fractalpus bus watch` (`WaitMsBeforeAsync=500`) or `swarm_wait`.
   - **Pipelined Parallelism:** Stream-merge green disjoint PRs (`fractalpus train run --prs <green_subset>`); pipeline next-wave `L1`s on stacked worktrees.
 - **Work Efficiently:** Batch reads/searches/edits; chain shell steps (`&&`/`;` POSIX/`pwsh`, `;`+`$LASTEXITCODE` PS 5.1); fix all errors before re-running.

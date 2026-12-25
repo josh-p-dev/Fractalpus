@@ -9318,5 +9318,28 @@ def main(argv: list[str] | None = None) -> int:
     return int(args.func(args))
 
 
+def __getattr__(name: str) -> Any:
+    """PEP 562 lazy module attributes so callers/tests can access cli.urllib without eager import cost."""
+    if name == "urllib":
+        import urllib
+        import urllib.error
+        import urllib.parse
+        import urllib.request
+
+        globals()["urllib"] = urllib
+        return urllib
+    if name == "hashlib":
+        import hashlib
+
+        globals()["hashlib"] = hashlib
+        return hashlib
+    if name == "hmac":
+        import hmac
+
+        globals()["hmac"] = hmac
+        return hmac
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

@@ -700,11 +700,19 @@ def dedup_done_audit_receipts(records: Sequence[Mapping[str, Any]]) -> list[dict
     return result
 
 
+_REAL_PATH_HOME = Path.home
+
+
 def _resolve_home_dir() -> Path:
-    """Resolve user home honoring ``HOME`` then ``Path.home()`` (which honors ``USERPROFILE`` and pytest monkeypatches)."""
+    """Resolve user home, honoring monkeypatched Path.home(), then HOME, then USERPROFILE."""
+    if getattr(Path.home, "__func__", None) is not getattr(_REAL_PATH_HOME, "__func__", None):
+        return Path.home()
     home_env = os.environ.get("HOME", "").strip()
     if home_env:
         return Path(home_env).expanduser()
+    userprofile_env = os.environ.get("USERPROFILE", "").strip()
+    if userprofile_env:
+        return Path(userprofile_env).expanduser()
     return Path.home()
 
 

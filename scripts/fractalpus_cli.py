@@ -40,11 +40,6 @@ import types
 from pathlib import Path
 from typing import Any
 
-# Ensure direct `python scripts/fractalpus_cli.py` resolves the repo-local package first.
-_REPO_ROOT_FOR_PATH = str(Path(__file__).resolve().parent.parent)
-if _REPO_ROOT_FOR_PATH not in sys.path:
-    sys.path.insert(0, _REPO_ROOT_FOR_PATH)
-
 # Default fallback config used only if fractalpus.config.json is absent.
 _FALLBACK_DEFAULT_CONFIG: dict[str, Any] = {
     "schema_version": "1.0",

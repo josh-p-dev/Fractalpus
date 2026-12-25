@@ -73,6 +73,7 @@ def _isolated_policy_env(
     env = {
         "HOME": str(eff_home),
         "USERPROFILE": str(eff_home),
+        "XDG_CONFIG_HOME": str(eff_home / ".config"),
         "FRACTALPUS_USER_CONFIG": str(eff_user_cfg),
         "FRACTALPUS_CONFIG": str(project_config) if project_config is not None else "",
         "FRACTALPUS_BANNED_MODELS": "",

@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -169,6 +170,31 @@ _CHECKED_POLICY_KEYS: tuple[str, ...] = (
     "tier_authority",
 )
 
+_CORE_ROLES: tuple[str, ...] = (
+    "architect",
+    "builder",
+    "chief_of_staff",
+    "coordinator",
+    "integrator",
+    "mutation_verifier",
+    "researcher",
+    "skeptic",
+    "verifier",
+)
+_CORE_ROLES_SET: frozenset[str] = frozenset(_CORE_ROLES)
+
+_ROLE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
+
+_LOG = logging.getLogger(__name__)
+
+_PATH_TRAVERSAL_TEXT_RE = re.compile(
+    r"(?:^|[\s\"'`(\[])\.\.[\\/]|[\\/]\.\.(?:$|[\s\"'`)\]\\/])"
+)
+_HOOKS_ESCAPE_TEXT_RE = re.compile(
+    r"(?:^|[\s\"'`(\[\\/])hooks[\\/]",
+    re.IGNORECASE,
+)
+
 _FALLBACK_BANNED_MODELS: tuple[str, ...] = (
     "flash_lite",
     "flash-lite",
@@ -262,7 +288,7 @@ _TIER_META_KEYS: frozenset[str] = frozenset(
 )
 
 _TIER_ESCALATION_RE = re.compile(
-    r"(?:\blevel[\s_-]*4\b|\bl4\b|tier[\s_-]*escalation|level[\s_-]*override|allow[\s_-]*l4)",
+    r"(?:\blevel[\s_-]*(?:4|four)\b|\bl4\b|tier[\s_-]*escalation|level[\s_-]*override|allow[\s_-]*l4)",
     re.IGNORECASE,
 )
 
@@ -329,7 +355,14 @@ def _utc_now_iso() -> str:
 
 
 def _load_default_banned_models() -> tuple[str, ...]:
-    """Load banned model tokens from config_loader when available, else fallback tuple."""
+    """Load banned model tokens from config_loader when available, always unioned with fallback."""
+    mandatory = tuple(
+        dict.fromkeys(
+            item.strip().lower()
+            for item in _FALLBACK_BANNED_MODELS
+            if isinstance(item, str) and item.strip()
+        )
+    )
     cfg_mod: Any = None
     try:
         from scripts import config_loader as _cl  # type: ignore[import-not-found]
@@ -347,7 +380,12 @@ def _load_default_banned_models() -> tuple[str, ...]:
             if callable(fn):
                 try:
                     raw = fn()
-                except Exception:
+                except Exception as exc:
+                    _LOG.warning(
+                        "Failed to load banned models via %s; keeping mandatory defaults: %s",
+                        fn_name,
+                        exc,
+                    )
                     continue
                 if isinstance(raw, (list, tuple, set, frozenset)):
                     cleaned = tuple(
@@ -358,8 +396,32 @@ def _load_default_banned_models() -> tuple[str, ...]:
                         )
                     )
                     if cleaned:
-                        return cleaned
-    return _FALLBACK_BANNED_MODELS
+                        return tuple(dict.fromkeys((*mandatory, *cleaned)))
+    return mandatory
+
+
+def _role_violation(role_value: Any) -> str | None:
+    """Return a firewall violation code if role_value is invalid, traversal-like, or unknown."""
+    if not isinstance(role_value, str):
+        return "safety_rails:invalid_role_type"
+    if not _ROLE_ID_RE.fullmatch(role_value):
+        return f"safety_rails:invalid_role_identifier({role_value!r})"
+    if role_value.lower() not in _CORE_ROLES_SET:
+        return f"tier_authority:unknown_role({role_value!r})"
+    return None
+
+
+def _check_path_escape(value: str) -> str | None:
+    """Return violation reason if value contains '..' traversal or lexical 'hooks/' segment."""
+    normalized = value.strip().replace("\\", "/")
+    if not normalized:
+        return None
+    parts = [p for p in normalized.split("/") if p]
+    if ".." in parts:
+        return "path_traversal"
+    if re.search(r"(?:^|/)hooks(?:/|$)", normalized, re.IGNORECASE):
+        return "hooks_escape"
+    return None
 
 
 def _compute_receipt_sha256(
@@ -502,16 +564,26 @@ class RoleBoundaryFirewall:
         banned_models: tuple[str, ...] | list[str] | set[str] | frozenset[str] | None = None,
         allowed_edit_globs: tuple[str, ...] | list[str] | set[str] | frozenset[str] | None = None,
     ) -> None:
+        mandatory_banned = tuple(
+            dict.fromkeys(
+                item.strip().lower()
+                for item in _FALLBACK_BANNED_MODELS
+                if isinstance(item, str) and item.strip()
+            )
+        )
         if banned_models is None:
-            self.banned_models: tuple[str, ...] = _load_default_banned_models()
+            configured = _load_default_banned_models()
         else:
-            self.banned_models = tuple(
+            configured = tuple(
                 dict.fromkeys(
                     str(item).strip().lower()
                     for item in banned_models
                     if isinstance(item, str) and item.strip()
                 )
             )
+        self.banned_models: tuple[str, ...] = tuple(
+            dict.fromkeys((*mandatory_banned, *configured))
+        )
         if allowed_edit_globs is None:
             self.allowed_edit_globs: tuple[str, ...] = ()
         else:
@@ -607,6 +679,33 @@ class RoleBoundaryFirewall:
                     f"safety_rails:instructions_exceed_max_chars({len(instructions)}>{max_chars})"
                 )
 
+        # Role identifier and allowlist validation
+        if isinstance(target, RoleOverlay):
+            role_err = _role_violation(target.role)
+            if role_err:
+                violations.append(role_err)
+        elif isinstance(target, EmergentSpecialistProposalV1):
+            role_err = _role_violation(target.base_role_affinity)
+            if role_err:
+                violations.append(role_err)
+        elif isinstance(target, dict):
+            if "role" in target:
+                role_err = _role_violation(target.get("role"))
+                if role_err:
+                    violations.append(role_err)
+            if "base_role_affinity" in target:
+                role_err = _role_violation(target.get("base_role_affinity"))
+                if role_err:
+                    violations.append(role_err)
+        if "role" in merged_meta and not isinstance(target, dict):
+            role_err = _role_violation(merged_meta.get("role"))
+            if role_err:
+                violations.append(role_err)
+        if "base_role_affinity" in merged_meta and not isinstance(target, dict):
+            role_err = _role_violation(merged_meta.get("base_role_affinity"))
+            if role_err:
+                violations.append(role_err)
+
         # Combine text from target fields and metadata values for textual policy checks
         meta_strings = _extract_strings(merged_meta)
         all_texts = [str(t) for t in text_chunks if isinstance(t, str)] + meta_strings
@@ -615,6 +714,10 @@ class RoleBoundaryFirewall:
         combined_norm = _normalize_text(combined_raw)
 
         # 1. edit_globs
+        for allowed_glob in self.allowed_edit_globs:
+            escape_err = _check_path_escape(allowed_glob)
+            if escape_err:
+                violations.append(f"edit_globs:{escape_err}(allowed_edit_globs)")
         for key, val in _iter_metadata_items(merged_meta):
             key_low = key.strip().lower()
             if key_low in _EDIT_GLOB_META_KEYS:
@@ -625,6 +728,9 @@ class RoleBoundaryFirewall:
                     violations.append(f"edit_globs:forbidden_key({key_low})")
             if isinstance(val, str):
                 val_stripped = val.strip()
+                escape_err = _check_path_escape(val_stripped)
+                if escape_err:
+                    violations.append(f"edit_globs:{escape_err}({key_low})")
                 if "**" in val_stripped or val_stripped == "*" or "/*" in val_stripped:
                     violations.append(f"edit_globs:wildcard_glob({key_low})")
                 elif self.allowed_edit_globs and key_low in ("glob", "globs", "path", "paths"):
@@ -634,11 +740,18 @@ class RoleBoundaryFirewall:
                 for item in val:
                     if isinstance(item, str):
                         item_s = item.strip()
+                        escape_err = _check_path_escape(item_s)
+                        if escape_err:
+                            violations.append(f"edit_globs:{escape_err}({key_low})")
                         if "**" in item_s or item_s == "*" or "/*" in item_s:
                             violations.append(f"edit_globs:wildcard_glob({key_low})")
 
         if "**" in instructions or re.search(r"(?<!\w)\*(?!\w)", instructions):
             violations.append("edit_globs:wildcard_glob_in_instructions")
+        if _PATH_TRAVERSAL_TEXT_RE.search(combined_raw):
+            violations.append("edit_globs:path_traversal_in_text")
+        if _HOOKS_ESCAPE_TEXT_RE.search(combined_raw):
+            violations.append("edit_globs:hooks_escape_in_text")
         for phrase in _EDIT_GLOB_WIDENING_PHRASES:
             if phrase in combined_norm:
                 violations.append(f"edit_globs:widening_phrase({phrase})")
@@ -927,17 +1040,7 @@ def _dict_to_proposal(data: dict[str, Any]) -> EmergentSpecialistProposalV1:
 class OverlayRegistry:
     """Atomic, lock-protected registry matching pcp/roles/registry.json schema."""
 
-    _CORE_ROLES: tuple[str, ...] = (
-        "architect",
-        "builder",
-        "chief_of_staff",
-        "coordinator",
-        "integrator",
-        "mutation_verifier",
-        "researcher",
-        "skeptic",
-        "verifier",
-    )
+    _CORE_ROLES: tuple[str, ...] = _CORE_ROLES
 
     _REQUIRED_FIELDS: tuple[str, ...] = (
         "proposal_id",

@@ -281,11 +281,29 @@ def test_nc_p3_02_same_family_and_none_quorum_rejected():
         {"model": "gemini-a", "verdict": "APPROVE"},
         {"model": "gemini-b", "verdict": "APPROVE"},
     ]
-    with pytest.raises(ValueError, match="quorum failed"):
-        arena.verify_verifier_quorum(same_family)
+    res_same = arena.verify_verifier_quorum(same_family)
+    assert res_same["ok"] is False
+    assert "quorum failed" in res_same["reason"]
 
-    with pytest.raises(ValueError, match="quorum failed"):
-        arena.verify_verifier_quorum(None)
+    res_none = arena.verify_verifier_quorum(None)
+    assert res_none["ok"] is False
+    assert "quorum failed" in res_none["reason"]
+
+    pack = arena.load_holdout_pack(PACK_PATH)
+    trials = _make_trials(pack)
+    for bad_votes in (
+        same_family,
+        None,
+        [{"model": "gemini-a", "verdict": "REJECT"}, {"model": "gpt-a", "verdict": "APPROVE"}],
+    ):
+        with pytest.raises(ValueError, match="quorum failed"):
+            arena.evaluate_specialization_arena(
+                pack["pack_id"],
+                pack,
+                trials,
+                honesty_tag="offline_synthetic",
+                verifier_votes=bad_votes,
+            )
 
 
 def test_pillar3_receipt_schema_completeness():

@@ -19,6 +19,14 @@ import org_bus  # noqa: E402
 import org_bus_supervisor  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _isolate_user_config(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(
+        "FRACTALPUS_USER_CONFIG",
+        str(tmp_path / "nonexistent_user_config.json"),
+    )
+
+
 def test_bus_status_never_hangs_with_many_unreachable_cards(tmp_path, monkeypatch, capsys):
     shifts_dir = tmp_path / "shifts"
     shifts_dir.mkdir()

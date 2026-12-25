@@ -469,6 +469,8 @@ def _record_launch_specialization(
             use_jev=bool(use_jev),
             delivered_prompt_sha256=delivered_prompt_sha256,
         )
+        if SelectionReceiptV1 is not None and not isinstance(receipt, SelectionReceiptV1):
+            return {}
         store.record_selection_receipt(receipt)
         return {
             "selection_receipt_id": str(receipt.receipt_id),
@@ -2830,6 +2832,21 @@ def _map_role_for_pcp_engine(role: str) -> str:
     return _PCP_ENGINE_ROLE_FALLBACKS.get(norm, "coordinator")
 
 
+_CODEL_DETECTORS: dict[str, Any] = {}
+_LAST_DISPATCH_POLICY: dict[str, Any] = {}
+
+
+def get_last_dispatch_policy() -> dict[str, Any]:
+    """Return a deep copy of the last computed CoDel/AIMD/USL dispatch policy."""
+    return copy.deepcopy(_LAST_DISPATCH_POLICY)
+
+
+def reset_dispatch_policy_state() -> None:
+    """Clear persistent CoDel detector and last dispatch policy state."""
+    _CODEL_DETECTORS.clear()
+    _LAST_DISPATCH_POLICY.clear()
+
+
 def route_model_for_role(
     level: str,
     role: str,
@@ -2845,6 +2862,12 @@ def route_model_for_role(
     task_context: dict[str, Any] | None = None,
     sojourn_time_s: float | None = None,
     current_concurrency: int | None = None,
+    now_s: float | None = None,
+    active_children: int | None = None,
+    queue_depth: int | None = None,
+    error_ratio: float | None = None,
+    usl_alpha: float | None = None,
+    usl_beta: float | None = None,
 ) -> str:
     """Select the cheapest policy-compliant model for (level, role, tags).
 
@@ -2856,6 +2879,7 @@ def route_model_for_role(
     `level='l3'` safely with fallback defaults, and always enforces banned-model
     and allowlist rules fail-closed via `validate_child_model`.
     """
+    global _LAST_DISPATCH_POLICY
     norm_lvl = normalize_bus_level(level)
     norm_role = normalize_composable_role(role)
     allow_l0 = norm_lvl == "l0"
@@ -2883,10 +2907,44 @@ def route_model_for_role(
                 and aimd_concurrency_step is not None
                 and usl_n_peak is not None
             ):
-                det = CoDelQueueDetector()
-                drop = bool(det.observe(float(sojourn_time_s))) if hasattr(det, "observe") else False
-                n_pk = usl_n_peak(0.05, 0.01)
-                _ = aimd_concurrency_step(int(current_concurrency or 1), float(sojourn_time_s), n_peak=n_pk, codel_drop=drop)
+                detector_key = str(slot or (f"epic:{epic}" if epic is not None else "") or norm_lvl or "org")
+                det = _CODEL_DETECTORS.get(detector_key)
+                if det is None:
+                    det = CoDelQueueDetector()
+                    _CODEL_DETECTORS[detector_key] = det
+                eff_now_s = float(now_s) if now_s is not None else time.monotonic()
+                sojourn_f = float(sojourn_time_s)
+                drop = bool(det.update(sojourn_f, now_s=eff_now_s))
+
+                ctx = task_context if isinstance(task_context, dict) else {}
+                cur_n = max(1, int(current_concurrency if current_concurrency is not None else (active_children or 1)))
+                q_depth = float(queue_depth if queue_depth is not None else ctx.get("queue_depth", 0) or 0)
+                act_ch = float(active_children if active_children is not None else ctx.get("active_children", cur_n) or cur_n)
+                err_r = float(error_ratio if error_ratio is not None else ctx.get("error_ratio", 0.0) or 0.0)
+                if usl_alpha is not None:
+                    alpha_f = max(0.0, min(0.95, float(usl_alpha)))
+                else:
+                    alpha_f = max(0.0, min(0.95, 0.02 + min(0.4, q_depth * 0.02) + min(0.3, max(0.0, sojourn_f) / 600.0) + min(0.23, max(0.0, err_r) * 0.5)))
+                if usl_beta is not None:
+                    beta_f = max(0.0001, min(1.0, float(usl_beta)))
+                else:
+                    beta_f = max(0.0001, min(1.0, 0.005 + min(0.25, max(0.0, act_ch - 1.0) * 0.005) + min(0.2, max(0.0, err_r) * 0.1)))
+
+                n_pk = usl_n_peak(alpha_f, beta_f)
+                rec_n = aimd_concurrency_step(cur_n, sojourn_f, n_peak=n_pk, codel_drop=drop)
+                _LAST_DISPATCH_POLICY = {
+                    "gear": str(gear_info.get("gear") or "") if isinstance(gear_info, dict) else "",
+                    "gear_models": dict(gear_info.get("models") or {}) if isinstance(gear_info, dict) and isinstance(gear_info.get("models"), dict) else {},
+                    "codel_drop": drop,
+                    "usl_alpha": alpha_f,
+                    "usl_beta": beta_f,
+                    "n_peak": n_pk,
+                    "recommended_concurrency": rec_n,
+                    "current_concurrency": cur_n,
+                    "sojourn_time_s": sojourn_f,
+                    "detector_key": detector_key,
+                    "now_s": eff_now_s,
+                }
         except Exception:
             gear_info = None
 
@@ -2916,6 +2974,30 @@ def route_model_for_role(
             except Exception:
                 economy_model = ""
 
+    gear_model = ""
+    if (
+        not explicit.strip()
+        and norm_role not in norm_overrides
+        and not economy_model
+        and requested_gear
+        and isinstance(gear_info, dict)
+        and isinstance(gear_info.get("models"), dict)
+    ):
+        tier_key = "worker" if norm_lvl == "worker" or norm_role == "chief_of_staff" else norm_lvl
+        raw_gm = gear_info["models"].get(tier_key)
+        cand_gm = ""
+        if isinstance(raw_gm, (list, tuple)) and raw_gm:
+            cand_gm = str(raw_gm[0] or "").strip()
+        elif isinstance(raw_gm, str):
+            cand_gm = raw_gm.strip()
+        if cand_gm:
+            try:
+                resolved_gm = config_loader.resolve_model_alias(cand_gm, cfg)
+                validate_child_model(resolved_gm, allow_l0=allow_l0, cwd=cwd)
+                gear_model = resolved_gm
+            except Exception:
+                gear_model = ""
+
     if explicit.strip():
         model = config_loader.resolve_model_alias(explicit.strip(), cfg)
     elif norm_role in norm_overrides:
@@ -2926,6 +3008,8 @@ def route_model_for_role(
             model = config_loader.resolve_model_alias(raw_ov, cfg)
     elif economy_model:
         model = economy_model
+    elif gear_model:
+        model = gear_model
     elif norm_lvl == "l0":
         model = config_loader.resolve_model("l0", cfg=cfg)
     elif norm_lvl == "l3":
@@ -2943,7 +3027,6 @@ def route_model_for_role(
     else:
         model = resolve_default_model(norm_lvl, cwd=cwd)
 
-    _ = gear_info
     validate_child_model(model, allow_l0=allow_l0, cwd=cwd)
     return model
 
@@ -3826,6 +3909,12 @@ def cmd_launch(args: argparse.Namespace) -> int:
                 cwd=resolved_cwd,
             )
             entry["model"] = resolved_model
+            dispatch_policy = get_last_dispatch_policy()
+            if dispatch_policy:
+                entry["dispatch_policy"] = dispatch_policy
+                rec_c = dispatch_policy.get("recommended_concurrency")
+                if dispatch_policy.get("codel_drop") or (isinstance(rec_c, int) and rec_c >= 1):
+                    entry["effective_concurrency_cap"] = int(rec_c) if isinstance(rec_c, int) and rec_c >= 1 else 1
 
             verified_preflight[slot_name] = {
                 "gh_key": gh_key,
@@ -6084,7 +6173,7 @@ def cmd_retire(args: argparse.Namespace) -> int:
                 return 2
             # Strictly scope --all-completed ONLY to CIDs present in --manifest!
             manifest_cids = {
-                str(e.get("conversation_id") or e.get("cid") or e.get("id") or "").strip()
+                str(e.get("conversation_id") or e.get("cid") or e.get("id") or "").strip().lower()
                 for e in m_entries
                 if isinstance(e, dict)
             }
@@ -6092,7 +6181,8 @@ def cmd_retire(args: argparse.Namespace) -> int:
         selected: list[tuple[str, str]] = []
         seen_sel: set[str] = set()
         for card_cid, card in sorted(cards_map.items()):
-            if manifest_cids is not None and card_cid not in manifest_cids:
+            norm_card_cid = str(card_cid or "").strip().lower()
+            if manifest_cids is not None and (not manifest_cids or norm_card_cid not in manifest_cids):
                 continue
             if card.get("retired") or card.get("active") is False:
                 continue

@@ -229,3 +229,31 @@ def test_audit_changed_elegance_git_error_fails_closed(tmp_path: Path, monkeypat
     assert res_os["p1_count"] >= 1
     rules_os = [f["rule"] for r in res_os["files"] for f in r["findings"]]
     assert "git_error" in rules_os
+
+
+def test_audit_explicit_missing_and_non_utf8_files_fail_closed(tmp_path: Path, capsys) -> None:
+    """DEF-RG-06: missing explicit --files and non-UTF-8 files fail closed even when strict=False."""
+    missing = tmp_path / "nope.py"
+    non_strict_missing = audit_changed_elegance(tmp_path, files=[missing], strict=False)
+    assert non_strict_missing["ok"] is False
+    assert non_strict_missing["p1_count"] == 1
+    assert non_strict_missing["files"][0]["findings"][0]["rule"] == "missing_file"
+
+    exit_missing = main(["--repo", str(tmp_path), "--json", "--files", str(missing)])
+    assert exit_missing == 1
+    payload_missing = json.loads(capsys.readouterr().out)
+    assert payload_missing["ok"] is False
+    assert payload_missing["p1_count"] == 1
+
+    bad_utf8 = tmp_path / "bad_utf8.py"
+    bad_utf8.write_bytes(b"\xff\xfe\x00\x00")
+    non_strict_utf8 = audit_changed_elegance(tmp_path, files=[bad_utf8], strict=False)
+    assert non_strict_utf8["ok"] is False
+    assert non_strict_utf8["p1_count"] == 1
+    assert non_strict_utf8["files"][0]["findings"][0]["rule"] == "read_error"
+
+    exit_utf8 = main(["--repo", str(tmp_path), "--json", "--files", str(bad_utf8)])
+    assert exit_utf8 == 1
+    payload_utf8 = json.loads(capsys.readouterr().out)
+    assert payload_utf8["ok"] is False
+    assert payload_utf8["p1_count"] == 1

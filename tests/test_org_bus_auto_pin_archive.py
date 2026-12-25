@@ -19,6 +19,14 @@ import org_bus  # noqa: E402
 import org_bus_supervisor  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _isolate_user_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(
+        "FRACTALPUS_USER_CONFIG",
+        str(tmp_path / "nonexistent_user_config.json"),
+    )
+
+
 def _clear_org_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for key in (
         "ANTIGRAVITY_PROJECT_ID",

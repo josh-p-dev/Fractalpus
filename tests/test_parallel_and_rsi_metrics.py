@@ -30,6 +30,29 @@ import rsi_metrics  # noqa: E402
 class TestParallelLaunchAndApplyPlan(unittest.TestCase):
     """Issue #24: owned_globs overlap, role routing, sniper, fast-path, apply-plan, watch regression."""
 
+    def setUp(self) -> None:
+        iso_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(iso_tmp.cleanup)
+        iso_root = pathlib.Path(iso_tmp.name)
+        eff_home = iso_root / "home"
+        eff_home.mkdir(parents=True, exist_ok=True)
+        iso_user_cfg = eff_home / ".fractalpus" / "isolated_user_config.json"
+        iso_user_cfg.parent.mkdir(parents=True, exist_ok=True)
+        iso_user_cfg.write_text("{}", encoding="utf-8")
+        iso_env = {
+            "HOME": str(eff_home),
+            "USERPROFILE": str(eff_home),
+            "XDG_CONFIG_HOME": str(eff_home / ".config"),
+            "FRACTALPUS_USER_CONFIG": str(iso_user_cfg),
+            "FRACTALPUS_CONFIG": "",
+            "FRACTALPUS_BANNED_MODELS": "",
+            "FRACTALPUS_BANNED_MODELS_MODE": "",
+            "FRACTALPUS_UNBAN_MODELS": "",
+        }
+        env_patch = mock.patch.dict(os.environ, iso_env, clear=False)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+
     def _write_repo_cfg(self, repo: pathlib.Path, cfg: dict[str, Any]) -> None:
         ops = repo / ".ops"
         ops.mkdir(parents=True, exist_ok=True)

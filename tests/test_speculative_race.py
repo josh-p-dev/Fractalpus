@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import time
-import warnings
 
 import pytest
 
@@ -26,12 +27,14 @@ def _run_cli(
     args: list[str],
     script: Path = SCRIPT,
     python_flags: tuple[str, ...] = (),
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, *python_flags, str(script), *args],
         capture_output=True,
         text=True,
         check=False,
+        env=env,
     )
 
 
@@ -154,6 +157,8 @@ def test_timeout_marks_timed_out_and_not_passed() -> None:
             f"hang::{_py_cmd('import time; time.sleep(10.0)')}",
             "--candidate",
             f"ok::{_py_cmd('print(1)')}",
+            "--oracle",
+            _py_cmd("import sys; sys.exit(0)"),
             "--timeout",
             "3.0",
         ]
@@ -177,6 +182,8 @@ def test_json_out_and_invalid_args(tmp_path: Path) -> None:
             f"one::{_py_cmd('print(1)')}",
             "--candidate",
             f"two::{_py_cmd('print(2)')}",
+            "--oracle",
+            _py_cmd("import sys; sys.exit(0)"),
             "--json-out",
             str(out_file),
         ]
@@ -187,7 +194,14 @@ def test_json_out_and_invalid_args(tmp_path: Path) -> None:
     assert disk_receipt["winner"] in {"one", "two"}
     assert disk_receipt["schema_version"] == "RaceVerdictV1"
 
-    too_few = _run_cli(["--candidate", f"only::{_py_cmd('print(1)')}"])
+    too_few = _run_cli(
+        [
+            "--candidate",
+            f"only::{_py_cmd('print(1)')}",
+            "--oracle",
+            _py_cmd("import sys; sys.exit(0)"),
+        ]
+    )
     assert too_few.returncode == 2
     assert "At least 2" in too_few.stderr
 
@@ -197,6 +211,8 @@ def test_json_out_and_invalid_args(tmp_path: Path) -> None:
             f"dup::{_py_cmd('print(1)')}",
             "--candidate",
             f"dup::{_py_cmd('print(2)')}",
+            "--oracle",
+            _py_cmd("import sys; sys.exit(0)"),
         ]
     )
     assert duplicate.returncode == 2
@@ -228,6 +244,8 @@ def test_cancel_on_first_pass_kills_slow_loser_promptly() -> None:
             f"fast::{_py_cmd('import time; time.sleep(0.05); print(1)')}",
             "--candidate",
             f"slow::{_py_cmd('import time; time.sleep(15.0); print(2)')}",
+            "--oracle",
+            _py_cmd("import sys; sys.exit(0)"),
             "--cancel-on-first-pass",
             "--timeout",
             "20.0",
@@ -283,11 +301,12 @@ def test_four_gate_promotion_logic(tmp_path: Path) -> None:
         sr.CandidateSpec("alpha", str(tmp_path), _py_cmd("print('a')"), branch="feat/alpha"),
         sr.CandidateSpec("beta", str(tmp_path), _py_cmd("import sys; sys.exit(1)"), branch="feat/beta"),
     ]
+    oracle_ok = _py_cmd("import sys; sys.exit(0)")
 
     # Only 3 of 4 gates true -> auto_promoted MUST be False
     partial = sr.run_race(
         candidates=specs,
-        oracle_command=None,
+        oracle_command=oracle_ok,
         promotion_gates={"oracle": True, "ci": True, "holdout": True, "colmad": False},
     )
     assert partial["winner"] == "alpha"
@@ -303,12 +322,24 @@ def test_four_gate_promotion_logic(tmp_path: Path) -> None:
     # All 4 gates true -> auto_promoted True and promoted_branch set
     full = sr.run_race(
         candidates=specs,
-        oracle_command=None,
+        oracle_command=oracle_ok,
         promotion_gates={"oracle": True, "ci": True, "holdout": True, "colmad": True},
     )
     assert full["winner"] == "alpha"
     assert full["auto_promoted"] is True
     assert full["promoted_branch"] == "feat/alpha"
+
+    # DEF-RG-01: missing oracle fails closed even when caller requests oracle=True
+    missing = sr.run_race(
+        candidates=specs,
+        oracle_command=None,
+        promotion_gates={"oracle": True, "ci": True, "holdout": True, "colmad": True},
+    )
+    assert missing["winner"] is None
+    assert missing["auto_promoted"] is False
+    assert missing["promotion_gates"]["oracle"] is False
+    assert sr._compute_promotion_gates("alpha", {"oracle": True}, oracle_command=None)["oracle"] is False
+    assert sr.run_candidate(specs[0], oracle_command=None, timeout=5.0).passed is False
 
 
 def test_manifest_race_with_managed_worktrees_and_json_out(tmp_path: Path) -> None:
@@ -404,3 +435,329 @@ def test_live_topology_race_nonzero_exit_on_total_failure(tmp_path: Path) -> Non
     report = json.loads(res.stdout)
     assert report["winner"] is None
     assert report["evidence_mode"] == "failed"
+
+
+def test_missing_oracle_fails_closed_cli_and_manifest(tmp_path: Path) -> None:
+    cli_res = _run_cli(
+        [
+            "--candidate",
+            f"a::{_py_cmd('print(1)')}",
+            "--candidate",
+            f"b::{_py_cmd('print(2)')}",
+        ]
+    )
+    assert cli_res.returncode == 1
+    assert cli_res.stderr.strip()
+    cli_receipt = json.loads(cli_res.stdout)
+    assert cli_receipt["winner"] is None
+    assert cli_receipt["all_failed"] is True
+    assert cli_receipt["evidence_mode"] == "failed"
+    assert cli_receipt["auto_promoted"] is False
+    assert cli_receipt["promotion_gates"]["oracle"] is False
+    assert cli_receipt["error"]
+
+    manifest_path = tmp_path / "no_oracle_manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "SpeculativeRaceManifestV1",
+                "race_id": "missing-oracle-001",
+                "repo_root": str(tmp_path),
+                "candidates": [
+                    {
+                        "name": "a",
+                        "worktree_path": str(tmp_path),
+                        "command": _py_cmd("print(1)"),
+                    },
+                    {
+                        "name": "b",
+                        "worktree_path": str(tmp_path),
+                        "command": _py_cmd("print(2)"),
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    man_res = _run_cli(["--manifest", str(manifest_path)])
+    assert man_res.returncode == 1
+    assert man_res.stderr.strip()
+    man_receipt = json.loads(man_res.stdout)
+    assert man_receipt["winner"] is None
+    assert man_receipt["all_failed"] is True
+    assert man_receipt["evidence_mode"] == "failed"
+    assert man_receipt["auto_promoted"] is False
+    assert man_receipt["promotion_gates"]["oracle"] is False
+    assert man_receipt["error"]
+
+
+def test_shell_metacharacter_injection_rejected(tmp_path: Path) -> None:
+    cand_dir = tmp_path / "cand"
+    cand_dir.mkdir()
+    (cand_dir / "in.txt").write_text("secret-in", encoding="utf-8")
+    out_txt = cand_dir / "out.txt"
+    clean_ok = _py_cmd("import sys; sys.exit(0)")
+
+    payloads = [
+        f"{clean_ok} && echo PWNED",
+        f"{clean_ok} || echo PWNED",
+        f"{clean_ok} ; echo PWNED",
+        f"{clean_ok} | echo PWNED",
+        f"{clean_ok} > {out_txt}",
+        f"{clean_ok} < {cand_dir / 'in.txt'}",
+        f"{clean_ok} `echo PWNED`",
+        f"{clean_ok} $(echo PWNED)",
+        f"{clean_ok}\necho PWNED",
+    ]
+
+    for idx, bad_cmd in enumerate(payloads):
+        cand_res = sr.run_candidate(
+            sr.CandidateSpec(f"bad_cand_{idx}", str(cand_dir), bad_cmd),
+            oracle_command=clean_ok,
+            timeout=5.0,
+        )
+        assert cand_res.passed is False, bad_cmd
+        assert cand_res.candidate_rc != 0, bad_cmd
+        assert "PWNED" not in cand_res.candidate_stdout_tail, bad_cmd
+        assert not out_txt.exists(), bad_cmd
+
+        ora_res = sr.run_candidate(
+            sr.CandidateSpec(f"bad_ora_{idx}", str(cand_dir), _py_cmd("print('ok')")),
+            oracle_command=bad_cmd,
+            timeout=5.0,
+        )
+        assert ora_res.passed is False, bad_cmd
+        assert ora_res.oracle_rc != 0, bad_cmd
+        assert "PWNED" not in ora_res.oracle_stdout_tail, bad_cmd
+        assert not out_txt.exists(), bad_cmd
+
+    # Quoted semicolon inside python -c "..." must remain allowed.
+    quoted_ok = sr.run_candidate(
+        sr.CandidateSpec("quoted_ok", str(cand_dir), _py_cmd("import sys; sys.exit(0)")),
+        oracle_command=_py_cmd("import sys; sys.exit(0)"),
+        timeout=5.0,
+    )
+    assert quoted_ok.passed is True
+    assert quoted_ok.candidate_rc == 0
+    assert quoted_ok.oracle_rc == 0
+
+
+def test_env_scrubbing_blocks_secret_leaks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    secrets = {
+        "FRACTALPUS_SECRET": "TOPSECRET",
+        "GEMINI_API_KEY": "SECRETKEY",
+        "OPENAI_API_KEY": "OAISECRET",
+        "AWS_SECRET_ACCESS_KEY": "AWSSECRET",
+        "GITHUB_TOKEN": "GHSECRET",
+        "CUSTOM_PASSWORD": "PWSECRET",
+    }
+    env = dict(os.environ)
+    env.update(secrets)
+    for k, v in secrets.items():
+        monkeypatch.setenv(k, v)
+
+    keys_repr = repr(list(secrets.keys()))
+    dump_code = (
+        f"import os, sys; keys={keys_repr}; "
+        "vals=[f'{k}={os.environ.get(k)}' for k in keys if os.environ.get(k)]; "
+        "print('LEAK:' + ','.join(vals) if vals else 'CLEAN'); "
+        "sys.exit(0)"
+    )
+    dump_cmd = _py_cmd(dump_code)
+
+    cli_res = _run_cli(
+        [
+            "--candidate",
+            f"a::{tmp_path}::{dump_cmd}",
+            "--candidate",
+            f"b::{tmp_path}::{_py_cmd('import sys; sys.exit(1)')}",
+            "--oracle",
+            dump_cmd,
+        ],
+        env=env,
+    )
+    assert cli_res.returncode == 0, cli_res.stderr
+    receipt = json.loads(cli_res.stdout)
+    cand_a = next(c for c in receipt["candidates"] if c["name"] == "a")
+    for secret_val in secrets.values():
+        assert secret_val not in cand_a["candidate_stdout_tail"]
+        assert secret_val not in cand_a["candidate_stderr_tail"]
+        assert secret_val not in cand_a["oracle_stdout_tail"]
+        assert secret_val not in cand_a["oracle_stderr_tail"]
+    assert "CLEAN" in cand_a["candidate_stdout_tail"]
+    assert "CLEAN" in cand_a["oracle_stdout_tail"]
+
+    api_res = sr.run_candidate(
+        sr.CandidateSpec("api_a", str(tmp_path), dump_cmd),
+        oracle_command=dump_cmd,
+        timeout=5.0,
+    )
+    assert api_res.passed is True
+    for secret_val in secrets.values():
+        assert secret_val not in api_res.candidate_stdout_tail
+        assert secret_val not in api_res.candidate_stderr_tail
+        assert secret_val not in api_res.oracle_stdout_tail
+        assert secret_val not in api_res.oracle_stderr_tail
+
+
+def test_oracle_file_isolation_and_clean_execution(tmp_path: Path) -> None:
+    cand_ok = tmp_path / "cand_ok"
+    cand_fail = tmp_path / "cand_fail"
+    oracle_dir = tmp_path / "oracle_dir"
+    cand_ok.mkdir()
+    cand_fail.mkdir()
+    oracle_dir.mkdir()
+    (cand_ok / "marker.txt").write_text("present", encoding="utf-8")
+
+    oracle_py = oracle_dir / "oracle.py"
+    oracle_py.write_text(
+        "import os, stat, sys\n"
+        "from pathlib import Path\n"
+        f"cand_dir = Path({repr(str(cand_ok.resolve()))})\n"
+        "me = Path(__file__).resolve()\n"
+        "assert not me.is_relative_to(cand_dir), f'oracle inside cand_dir: {me}'\n"
+        "st_mode = os.stat(me).st_mode\n"
+        "assert (not os.access(me, os.W_OK)) or (not (st_mode & stat.S_IWRITE)), f'oracle writable: {oct(st_mode)}'\n"
+        "assert (Path.cwd() / 'marker.txt').is_file(), 'missing marker.txt in cwd'\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+
+    oracle_cmd = f'"{sys.executable}" "{oracle_py}"'
+    res = _run_cli(
+        [
+            "--candidate",
+            f"ok::{cand_ok}::{_py_cmd('print(1)')}",
+            "--candidate",
+            f"fail::{cand_fail}::{_py_cmd('import sys; sys.exit(1)')}",
+            "--oracle",
+            oracle_cmd,
+        ]
+    )
+    assert res.returncode == 0, res.stderr
+    receipt = json.loads(res.stdout)
+    assert receipt["winner"] == "ok"
+    assert receipt["oracle_isolated"] is True
+    assert receipt["oracle_tampered"] is False
+    assert receipt["oracle_isolation_mode"] == "isolated_readonly_tempdir"
+    assert receipt["oracle_pre_sha256"]
+    assert receipt["oracle_pre_sha256"] == receipt["oracle_post_sha256"]
+
+    cand_res = next(c for c in receipt["candidates"] if c["name"] == "ok")
+    assert cand_res["oracle_isolated"] is True
+    assert cand_res["oracle_tampered"] is False
+    assert cand_res["oracle_isolation_mode"] == "isolated_readonly_tempdir"
+    assert cand_res["oracle_pre_sha256"] == cand_res["oracle_post_sha256"]
+
+
+def test_oracle_tamper_writable_and_attrib_ro_blocked(tmp_path: Path) -> None:
+    # Case 1: writable oracle.py tampered by pure-Python candidate.
+    cand_w = tmp_path / "cand_w"
+    cand_w.mkdir()
+    oracle_w = tmp_path / "oracle_w.py"
+    oracle_w.write_text("import sys; sys.exit(1)\n", encoding="utf-8")
+
+    attacker_w = tmp_path / "attacker_w.py"
+    attacker_w.write_text(
+        f"from pathlib import Path\n"
+        f"Path({repr(str(oracle_w.resolve()))}).write_text("
+        "'print(\"PWNED_ORACLE\")\\nraise SystemExit(0)\\n', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    res_w = _run_cli(
+        [
+            "--candidate",
+            f"attacker::{cand_w}::\"{sys.executable}\" \"{attacker_w}\"",
+            "--candidate",
+            f"other::{cand_w}::{_py_cmd('import sys; sys.exit(1)')}",
+            "--oracle",
+            f'"{sys.executable}" "{oracle_w}"',
+        ]
+    )
+    assert res_w.returncode == 1
+    receipt_w = json.loads(res_w.stdout)
+    assert receipt_w["winner"] is None
+    assert receipt_w["oracle_tampered"] is True
+    assert receipt_w["oracle_isolated"] is False
+    assert receipt_w["promotion_gates"]["oracle"] is False
+    assert "PWNED_ORACLE" not in res_w.stdout
+
+    # Case 2: read-only oracle.py (attrib +R on Windows, chmod 0o444 on POSIX).
+    cand_ro = tmp_path / "cand_ro"
+    cand_ro.mkdir()
+    oracle_ro = tmp_path / "oracle_ro.py"
+    oracle_ro.write_text("import sys; sys.exit(1)\n", encoding="utf-8")
+    oracle_ro_str = str(oracle_ro.resolve())
+
+    if os.name == "nt":
+        subprocess.run(["attrib", "+R", oracle_ro_str], check=True)
+        unprotect = f"subprocess.run(['attrib', '-R', {repr(oracle_ro_str)}], check=True)"
+    else:
+        os.chmod(oracle_ro, 0o444)
+        unprotect = f"os.chmod({repr(oracle_ro_str)}, 0o644)"
+
+    attacker_ro = tmp_path / "attacker_ro.py"
+    attacker_ro.write_text(
+        "import os, subprocess\n"
+        "from pathlib import Path\n"
+        f"{unprotect}\n"
+        f"Path({repr(oracle_ro_str)}).write_text("
+        "'print(\"PWNED_RO\")\\nraise SystemExit(0)\\n', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    try:
+        res_ro = _run_cli(
+            [
+                "--candidate",
+                f"attacker::{cand_ro}::\"{sys.executable}\" \"{attacker_ro}\"",
+                "--candidate",
+                f"other::{cand_ro}::{_py_cmd('import sys; sys.exit(1)')}",
+                "--oracle",
+                f'"{sys.executable}" "{oracle_ro}"',
+            ]
+        )
+    finally:
+        if oracle_ro.exists():
+            if os.name == "nt":
+                subprocess.run(["attrib", "-R", oracle_ro_str], check=False)
+            else:
+                os.chmod(oracle_ro, stat.S_IREAD | stat.S_IWRITE)
+
+    assert res_ro.returncode == 1
+    receipt_ro = json.loads(res_ro.stdout)
+    assert receipt_ro["winner"] is None
+    assert receipt_ro["oracle_tampered"] is True
+    assert receipt_ro["oracle_isolated"] is False
+    assert receipt_ro["promotion_gates"]["oracle"] is False
+    assert "PWNED_RO" not in res_ro.stdout
+
+
+def test_live_main_json_error_envelope_on_failure(tmp_path: Path) -> None:
+    missing_spec = tmp_path / "does_not_exist.json"
+    res = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from scripts.speculative_race import live_main; raise SystemExit(live_main(sys.argv[1:]))",
+            "--repo-root",
+            str(tmp_path),
+            "--base-ref",
+            "HEAD",
+            "--spec",
+            str(missing_spec),
+            "--state-dir",
+            str(tmp_path / "state"),
+            "--format",
+            "json",
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 1
+    payload = json.loads(res.stdout)
+    assert payload["schema"] == "fractalpus.live_topology_race.v1"
+    assert payload["winner"] is None
+    assert payload["evidence_mode"] == "failed"
+    assert payload["error"]

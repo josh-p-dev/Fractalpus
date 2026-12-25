@@ -293,13 +293,11 @@ class SelectionReceiptV1:
     fallback_reason: str = ""
     prompt_version: str = "1.0"
     delivered_prompt_sha256: str = ""
-    boundary_check_passed: bool = True
+    boundary_check_passed: bool = False
     created_utc: str = ""
+    receipt_sha256: str = ""
 
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "rationale", _clamp_rationale(self.rationale))
-
-    def to_dict(self) -> dict[str, Any]:
+    def _payload_dict(self) -> dict[str, Any]:
         return {
             "schema_version": self.schema_version,
             "receipt_id": self.receipt_id,
@@ -326,38 +324,146 @@ class SelectionReceiptV1:
             "created_utc": self.created_utc,
         }
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "rationale", _clamp_rationale(self.rationale))
+        if not self.receipt_sha256:
+            object.__setattr__(
+                self,
+                "receipt_sha256",
+                canonical_json_sha256(self._payload_dict()),
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = self._payload_dict()
+        payload["receipt_sha256"] = self.receipt_sha256
+        return payload
+
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SelectionReceiptV1:
-        raw_candidates = data.get("candidates") or ()
+        if not isinstance(data, Mapping) or not data:
+            raise ValueError("SelectionReceiptV1.from_dict requires a non-empty mapping")
+
+        str_fields = (
+            "schema_version",
+            "receipt_id",
+            "outcome_link_id",
+            "conversation_id",
+            "task_signature",
+            "task_family",
+            "selection_arm",
+            "level",
+            "chosen_role",
+            "native_agent_type",
+            "abstention_reason",
+            "rationale",
+            "scorer_backend",
+            "fallback_reason",
+            "prompt_version",
+            "delivered_prompt_sha256",
+            "created_utc",
+            "receipt_sha256",
+        )
+        bool_fields = ("abstained_to_generalist", "boundary_check_passed")
+        float_fields = ("confidence", "abstain_threshold")
+        seq_fields = ("candidates", "chosen_overlay_ids")
+        required_keys = frozenset(str_fields + bool_fields + float_fields + seq_fields)
+
+        missing = required_keys - data.keys()
+        if missing:
+            raise ValueError(
+                f"SelectionReceiptV1 missing required field(s): {sorted(missing)}"
+            )
+        extra = set(data.keys()) - required_keys
+        if extra:
+            raise ValueError(
+                f"SelectionReceiptV1 contains unknown field(s): {sorted(extra)}"
+            )
+
+        if data["schema_version"] != "1.0":
+            raise ValueError(
+                f"SelectionReceiptV1 unsupported schema_version: {data['schema_version']!r}"
+            )
+
+        for key in str_fields:
+            if not isinstance(data[key], str):
+                raise ValueError(
+                    f"SelectionReceiptV1 field {key!r} must be str, got {type(data[key]).__name__}"
+                )
+        if not data["receipt_sha256"]:
+            raise ValueError("SelectionReceiptV1 field 'receipt_sha256' must be non-empty")
+
+        for key in bool_fields:
+            if not isinstance(data[key], bool):
+                raise ValueError(
+                    f"SelectionReceiptV1 field {key!r} must be bool, got {type(data[key]).__name__}"
+                )
+
+        parsed_floats: dict[str, float] = {}
+        for key in float_fields:
+            val = data[key]
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise ValueError(
+                    f"SelectionReceiptV1 field {key!r} must be finite float, got {type(val).__name__}"
+                )
+            fval = float(val)
+            if not math.isfinite(fval) or fval < 0.0 or fval > 1.0:
+                raise ValueError(
+                    f"SelectionReceiptV1 field {key!r} must be finite in [0.0, 1.0], got {val!r}"
+                )
+            parsed_floats[key] = fval
+
+        raw_overlay_ids = data["chosen_overlay_ids"]
+        if not isinstance(raw_overlay_ids, (list, tuple)) or not all(
+            isinstance(x, str) for x in raw_overlay_ids
+        ):
+            raise ValueError(
+                "SelectionReceiptV1 field 'chosen_overlay_ids' must be a list/tuple of str"
+            )
+
+        raw_candidates = data["candidates"]
+        if not isinstance(raw_candidates, (list, tuple)):
+            raise ValueError(
+                "SelectionReceiptV1 field 'candidates' must be a list/tuple"
+            )
         parsed_candidates = tuple(
             c if isinstance(c, SelectionCandidateV1) else SelectionCandidateV1.from_dict(c)
             for c in raw_candidates
         )
-        return cls(
-            schema_version=str(data.get("schema_version", "1.0")),
-            receipt_id=str(data.get("receipt_id", "")),
-            outcome_link_id=str(data.get("outcome_link_id", "")),
-            conversation_id=str(data.get("conversation_id", "")),
-            task_signature=str(data.get("task_signature", "")),
-            task_family=str(data.get("task_family", "")),
-            selection_arm=str(data.get("selection_arm", "specialist")),
-            level=str(data.get("level", "L3")),
+
+        receipt = cls(
+            schema_version=data["schema_version"],
+            receipt_id=data["receipt_id"],
+            outcome_link_id=data["outcome_link_id"],
+            conversation_id=data["conversation_id"],
+            task_signature=data["task_signature"],
+            task_family=data["task_family"],
+            selection_arm=data["selection_arm"],
+            level=data["level"],
             candidates=parsed_candidates,
-            chosen_role=str(data.get("chosen_role", "")),
-            chosen_overlay_ids=_as_str_tuple(data.get("chosen_overlay_ids")),
-            native_agent_type=str(data.get("native_agent_type", "self")),
-            confidence=_as_float(data.get("confidence"), 0.0),
-            abstain_threshold=_as_float(data.get("abstain_threshold"), DEFAULT_ABSTAIN_THRESHOLD),
-            abstained_to_generalist=bool(data.get("abstained_to_generalist", False)),
-            abstention_reason=str(data.get("abstention_reason", "")),
-            rationale=_clamp_rationale(str(data.get("rationale", ""))),
-            scorer_backend=str(data.get("scorer_backend", "local_fallback")),
-            fallback_reason=str(data.get("fallback_reason", "")),
-            prompt_version=str(data.get("prompt_version", "1.0")),
-            delivered_prompt_sha256=str(data.get("delivered_prompt_sha256", "")),
-            boundary_check_passed=bool(data.get("boundary_check_passed", True)),
-            created_utc=str(data.get("created_utc", "")),
+            chosen_role=data["chosen_role"],
+            chosen_overlay_ids=tuple(raw_overlay_ids),
+            native_agent_type=data["native_agent_type"],
+            confidence=parsed_floats["confidence"],
+            abstain_threshold=parsed_floats["abstain_threshold"],
+            abstained_to_generalist=data["abstained_to_generalist"],
+            abstention_reason=data["abstention_reason"],
+            rationale=_clamp_rationale(data["rationale"]),
+            scorer_backend=data["scorer_backend"],
+            fallback_reason=data["fallback_reason"],
+            prompt_version=data["prompt_version"],
+            delivered_prompt_sha256=data["delivered_prompt_sha256"],
+            boundary_check_passed=data["boundary_check_passed"],
+            created_utc=data["created_utc"],
+            receipt_sha256=data["receipt_sha256"],
         )
+
+        expected_sha = canonical_json_sha256(receipt._payload_dict())
+        if data["receipt_sha256"] != expected_sha:
+            raise ValueError(
+                f"SelectionReceiptV1 receipt_sha256 mismatch: "
+                f"got {data['receipt_sha256']!r}, expected {expected_sha!r}"
+            )
+        return receipt
 
     def canonical_sha256(self) -> str:
         return canonical_json_sha256(self.to_dict())
@@ -1044,7 +1150,7 @@ class SpecializationStore:
         return self.receipts_path
 
     def load_receipts(self) -> list[SelectionReceiptV1]:
-        rows = _locked_read_jsonl(self.receipts_path)
+        rows = _fallback_locked_read_jsonl(self.receipts_path)
         return [SelectionReceiptV1.from_dict(r) for r in rows]
 
     def load_outcomes(self) -> list[RoleOutcomeEventV1]:

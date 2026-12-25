@@ -1152,10 +1152,18 @@ def render_pcp(
             raise role_overlay.OverlayValidationError(
                 f"overlay.instructions exceeds max_chars ({len(ov.instructions) if isinstance(ov.instructions, str) else 'invalid'} > {effective_max_chars})"
             )
+        if not isinstance(ov.role, str) or not role_overlay._ROLE_ID_RE.fullmatch(ov.role):
+            raise role_overlay.OverlayValidationError(
+                f"overlay.role must be a valid identifier: {ov.role!r}"
+            )
+        if ov.role.lower() not in role_overlay._CORE_ROLES_SET:
+            raise role_overlay.OverlayValidationError(
+                f"overlay.role is not an allowed core role: {ov.role!r}"
+            )
         fw_receipt = role_overlay.RoleBoundaryFirewall().enforce(ov)
         overlay_receipt_sha256 = fw_receipt.receipt_sha256
         overlay_text, _ = role_overlay.compose_overlay("", ov)
-        layer_blocks.append((f"overlay:{ov.role.strip()}", overlay_text, 2))
+        layer_blocks.append((f"overlay:{ov.role}", overlay_text, 2))
 
     # Build strictly bounded priority tail: Active Shift Context + Clamped Pins + Rotation Trigger
     ctx_lines = ["## Active Shift Context (Verify On Disk Before Acting)"]

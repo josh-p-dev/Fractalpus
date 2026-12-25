@@ -534,3 +534,44 @@ def test_domain_prefix_clustering_groups_families_disjointly(tmp_path: Path) -> 
     seen: list[str] = [sym for cell in cells for sym in cell["symbols"]]
     assert len(seen) == len(set(seen)), f"Duplicate symbols across cells: {seen}"
     assert set(seen) == set(all_names)
+
+
+def test_single_class_monolith_splits_into_disjoint_method_cells(tmp_path: Path) -> None:
+    repo = tmp_path / "single_class_repo"
+    app = repo / "app"
+    app.mkdir(parents=True)
+
+    lines = ['"""Single large class monolith."""', "", "class MegaService:"]
+    method_names = [
+        "__init__",
+        "load_state",
+        "save_state",
+        "validate_input",
+        "execute_step",
+        "emit_report",
+        "cleanup_temp",
+        "rollback_all",
+    ]
+    for name in method_names:
+        lines.extend([f"    def {name}(self, value):", "        x = value"])
+        # Pad to exceed 200 LOC total across the single class
+        for k in range(25):
+            lines.append(f"        # padding line {k} for {name}")
+        lines.extend(["        return x", ""])
+    (app / "mega_service.py").write_text("\n".join(lines), encoding="utf-8")
+
+    plan = plan_strangler_split("app/mega_service.py", repo_path=repo)
+    assert plan["lines"] >= 200
+    assert plan["safety_checks"]["disjoint_cell_globs"] is True
+
+    cells = plan["cells"]
+    assert len(cells) >= 2, f"Expected >= 2 cells for single-class monolith, got {len(cells)}"
+
+    # Verify disjoint line ranges across cells
+    ranges = sorted((c["start_line"], c["end_line"]) for c in cells)
+    for (s1, e1), (s2, e2) in zip(ranges, ranges[1:]):
+        assert e1 < s2, f"Overlapping cell line ranges: {(s1, e1)} and {(s2, e2)}"
+
+    seen = [sym for cell in cells for sym in cell["symbols"]]
+    assert len(seen) == len(set(seen))
+    assert set(seen) == {f"MegaService.{m}" for m in method_names}

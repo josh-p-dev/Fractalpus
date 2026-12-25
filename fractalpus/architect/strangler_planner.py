@@ -125,6 +125,69 @@ def _extract_regex_symbols(
     return symbols
 
 
+def _extract_class_methods(
+    text: str,
+    class_sym: dict[str, Any],
+    language: str,
+) -> list[dict[str, Any]]:
+    """Extract methods inside a single large class symbol for splitting."""
+    cls_name = class_sym["name"]
+    cls_start = class_sym["start_line"]
+    cls_end = class_sym["end_line"]
+    lines = text.splitlines()
+    total_lines = max(1, len(lines))
+
+    if language == "python":
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            tree = None
+        if tree is not None:
+            for node in tree.body:
+                if isinstance(node, ast.ClassDef) and node.name == cls_name:
+                    methods: list[dict[str, Any]] = []
+                    for item in node.body:
+                        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            m_start = int(getattr(item, "lineno", cls_start))
+                            m_end = int(getattr(item, "end_lineno", m_start))
+                            methods.append(
+                                {
+                                    "name": f"{cls_name}.{item.name}",
+                                    "kind": "method",
+                                    "start_line": m_start,
+                                    "end_line": min(max(m_end, m_start), total_lines),
+                                }
+                            )
+                    return methods
+
+    # Lightweight regex fallback for non-Python or unparseable Python classes.
+    method_re = re.compile(
+        r"^[ \t]+(?:(?:public|private|protected|static|async|pub(?:\([^)]*\))?)\s+)*"
+        r"(?:def|fn|function\*?)?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\("
+    )
+    raw: list[tuple[str, int]] = []
+    for idx in range(cls_start, min(cls_end, total_lines)):
+        line = lines[idx]
+        match = method_re.match(line)
+        if match:
+            name = match.group(1)
+            if name not in ("if", "for", "while", "switch", "match", "return", "catch"):
+                raw.append((name, idx + 1))
+
+    methods = []
+    for i, (name, start) in enumerate(raw):
+        end = raw[i + 1][1] - 1 if i + 1 < len(raw) else min(cls_end, total_lines)
+        methods.append(
+            {
+                "name": f"{cls_name}.{name}",
+                "kind": "method",
+                "start_line": start,
+                "end_line": max(start, end),
+            }
+        )
+    return methods
+
+
 def _extract_symbols(text: str, language: str) -> list[dict[str, Any]]:
     if language == "python":
         return _extract_python_symbols(text)
@@ -388,6 +451,11 @@ def plan_strangler_split(
     text = target_path.read_text(encoding="utf-8", errors="replace")
     total_lines = len(text.splitlines())
     symbols = _extract_symbols(text, language)
+    if len(symbols) == 1 and symbols[0]["kind"] == "class":
+        cls_span = symbols[0]["end_line"] - symbols[0]["start_line"] + 1
+        methods = _extract_class_methods(text, symbols[0], language)
+        if len(methods) >= 6 or (cls_span >= 200 and len(methods) >= 2):
+            symbols = methods
     cell_ext = ext if ext in (".py", ".ts", ".js", ".rs", ".go") else _LANGUAGE_EXT[language]
 
     cells = _group_symbols_into_cells(

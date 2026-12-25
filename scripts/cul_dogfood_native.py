@@ -7,12 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-# Ensure worktree root is importable when invoked as a standalone script
-_REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
-
-from fractalpus.cul.dogfood_native_gui import (  # noqa: E402
+from fractalpus.cul.dogfood_native_gui import (
     DEFAULT_ARTIFACT_ROOT,
     DEFAULT_CODEC,
     DEFAULT_JEV_MAX_COST_USD,

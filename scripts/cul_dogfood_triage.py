@@ -17,28 +17,24 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
-_REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
-
-from fractalpus.cul.defect_board_filer import (  # noqa: E402
+from fractalpus.cul.defect_board_filer import (
     labels_for_severity,
     triage_and_file_defect,
 )
-from fractalpus.cul.defect_emitter import (  # noqa: E402
+from fractalpus.cul.defect_emitter import (
     append_defect_jsonl,
     build_dogfood_defect_record,
     deduplicate_defects,
     load_defects_jsonl,
 )
-from fractalpus.cul.dogfood_redactor import (  # noqa: E402
+from fractalpus.cul.dogfood_redactor import (
     compute_defect_fingerprint,
     sanitize_public_issue_payload,
     scan_for_leaks,
     scrub_text,
     strip_forbidden_keys,
 )
-from fractalpus.cul.dogfood_reporter import summarize_triage_queue  # noqa: E402
+from fractalpus.cul.dogfood_reporter import summarize_triage_queue
 
 SCHEMA_VERSION = "cul.dogfood_triage_receipt.v1"
 DEFAULT_INPUT_ROOT = r"C:\Fractalpus-worktrees\dogfood\v341"

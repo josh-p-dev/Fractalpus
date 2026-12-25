@@ -8,11 +8,6 @@ import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-# Ensure repository root is importable when invoked as a standalone script.
-_REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
-
 from fractalpus.cul.dogfood_browser_swarm import (
     EXIT_CHAOS_BREACH,
     EXIT_DISK_FAIL_CLOSED,

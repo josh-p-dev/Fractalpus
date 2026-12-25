@@ -6109,8 +6109,17 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     _cell_registered_cmds: set[str] = set()
     try:
-        from fractalpus.commands import register_all_commands as _register_cell_commands
-        _cell_registered_cmds = _register_cell_commands(sub)
+        import fractalpus.commands as _cmds_pkg
+        _cell_registered_cmds = _cmds_pkg.register_all_commands(sub)
+        _local_cmds_dir = Path(__file__).resolve().parent.parent / "fractalpus" / "commands"
+        _pkg_cmds_dir = Path(_cmds_pkg.__file__).resolve().parent if getattr(_cmds_pkg, "__file__", None) else None
+        if _local_cmds_dir.is_dir() and _pkg_cmds_dir != _local_cmds_dir.resolve():
+            _local_specs = _cmds_pkg.discover_commands(package_dir=_local_cmds_dir)
+            for _spec in sorted(_local_specs.values(), key=lambda s: (s.priority, s.name)):
+                if _spec.name not in _cell_registered_cmds and _spec.register_parser is not None:
+                    _spec.register_parser(sub)
+                    _cell_registered_cmds.add(_spec.name)
+                    _cell_registered_cmds.update(_spec.aliases)
     except ImportError:
         _cell_registered_cmds = set()
 
@@ -7185,8 +7194,16 @@ def main(argv: list[str] | None = None) -> int:
     return int(args.func(args))
 
 
+_COMPAT_CELL_MODULES = (
+    "fractalpus.commands.cul_cmd",
+    "fractalpus.commands.profile_cmd",
+    "fractalpus.commands.gear_cmd",
+    "fractalpus.commands.architect_cmd",
+)
+
+
 def __getattr__(name: str) -> Any:
-    """PEP 562 lazy module attributes so callers/tests can access cli.urllib without eager import cost."""
+    """PEP 562 lazy module attributes so callers/tests can access cli.urllib and extracted cell exports."""
     if name == "urllib":
         import urllib
         import urllib.error
@@ -7205,24 +7222,6 @@ def __getattr__(name: str) -> Any:
 
         globals()["hmac"] = hmac
         return hmac
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
-
-
-_COMPAT_CELL_MODULES = (
-    "fractalpus.commands.cul_cmd",
-    "fractalpus.commands.profile_cmd",
-    "fractalpus.commands.gear_cmd",
-    "fractalpus.commands.architect_cmd",
-)
-
-
-def __getattr__(name: str) -> Any:
-    import importlib
-
     for mod_name in _COMPAT_CELL_MODULES:
         try:
             mod = importlib.import_module(mod_name)
@@ -7232,3 +7231,7 @@ def __getattr__(name: str) -> Any:
         if exports is not None and name in exports:
             return getattr(mod, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -8,9 +8,13 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
+
+_WIN_DRIVE_RELATIVE_RE = re.compile(r"^[A-Za-z]:(?![\\/])")
+_WIN_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:[\\/]")
 
 _FORBIDDEN_FILENAMES = frozenset(
     {
@@ -121,14 +125,25 @@ def list_tools() -> list[dict[str, Any]]:
     return [_TOOL_REGISTRY[k].to_mcp_dict() for k in sorted(_TOOL_REGISTRY)]
 
 
+def _strip_win_part(part: str, *, is_drive: bool = False) -> str:
+    """Normalize a path component for secret-rail checks (handles trailing dots/spaces & NTFS ADS)."""
+    if is_drive:
+        return part.lower()
+    base = part.split(":", 1)[0]
+    return base.rstrip(". ").lower()
+
+
 def _is_forbidden_secret_path(path: Path) -> bool:
-    name_lower = path.name.lower()
-    if name_lower in _FORBIDDEN_FILENAMES or name_lower.startswith(".env."):
+    drive = path.drive.lower()
+    raw_name = path.name
+    norm_name = _strip_win_part(raw_name, is_drive=False) if raw_name else ""
+    if norm_name in _FORBIDDEN_FILENAMES or norm_name.startswith(".env."):
         return True
-    if path.suffix.lower() in _FORBIDDEN_SUFFIXES:
+    if Path(norm_name).suffix.lower() in _FORBIDDEN_SUFFIXES:
         return True
-    for part in path.parts:
-        if part.lower() in _FORBIDDEN_PATH_PARTS:
+    for idx, part in enumerate(path.parts):
+        is_drive = idx == 0 and bool(drive) and part.lower().startswith(drive)
+        if _strip_win_part(part, is_drive=is_drive) in _FORBIDDEN_PATH_PARTS:
             return True
     return False
 
@@ -153,6 +168,9 @@ def validate_safe_repo_path(
     if "\x00" in raw_str:
         raise MCPToolError("Invalid path: null byte rejected.")
 
+    if _WIN_DRIVE_RELATIVE_RE.match(raw_str):
+        raise MCPToolError(f"Invalid path: drive-relative path rejected '{raw_str}'.")
+
     cand_path = Path(raw_str)
     if not cand_path.is_absolute():
         resolved = (resolved_root / cand_path).resolve()
@@ -163,6 +181,11 @@ def validate_safe_repo_path(
         raise MCPToolError(
             f"Access denied by Hard Privacy Rail: forbidden secret/credential path '{raw_str}'."
         )
+
+    # Reject Windows NTFS Alternate Data Streams (any ':' after optional drive prefix like 'C:\').
+    tail_after_drive = _WIN_DRIVE_PREFIX_RE.sub("", raw_str)
+    if ":" in tail_after_drive:
+        raise MCPToolError(f"Invalid path: alternate data stream rejected '{raw_str}'.")
 
     try:
         resolved.relative_to(resolved_root)
@@ -200,14 +223,14 @@ def call_tool(
     if spec is None:
         raise MCPToolError(f"Unknown MCP tool: '{name}'.")
 
-    args = dict(arguments or {})
-    if not isinstance(args, dict):
+    if arguments is not None and not isinstance(arguments, dict):
         raise MCPToolError("Tool arguments must be a JSON object.")
+    args = dict(arguments or {})
 
     root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
 
     # Validate any path-like arguments before dispatching to the organ.
-    for key in ("path", "target_path", "subpath", "file_path", "store_dir"):
+    for key in ("path", "target_path", "subpath", "file_path", "store_dir", "ops_dir"):
         if key in args and args[key] is not None:
             validate_safe_repo_path(args[key], root, allow_none=False)
 
@@ -504,3 +527,126 @@ def _tool_fractalpus_vitals(args: dict[str, Any], repo_root: Path) -> dict[str, 
         fast_local_only=fast_local_only,
         include_friction_radar=include_friction_radar,
     )
+
+
+@register_mcp_tool(
+    name="fractalpus_memory_query",
+    description="Read-only query over local .ops/ memory, graveyard scars, and decisions.",
+    input_schema={
+        "type": "object",
+        "properties": {
+            "query": {
+                "type": "string",
+                "description": "Free-text query to match against local .ops/ memory, scars, and decisions.",
+                "default": "",
+            },
+            "ops_dir": {
+                "type": "string",
+                "description": "Relative path inside repo_root to the .ops directory (default: .ops).",
+                "default": ".ops",
+            },
+            "max_results": {
+                "type": "integer",
+                "description": "Maximum number of matched entries to return.",
+                "default": 10,
+            },
+            "include_scars": {
+                "type": "boolean",
+                "description": "Include graveyard scar context in the consult output.",
+                "default": True,
+            },
+        },
+        "additionalProperties": False,
+    },
+    read_only=True,
+    tags=("memory", "rsi", "ops"),
+)
+def _tool_fractalpus_memory_query(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
+    ops_rel = args.get("ops_dir", ".ops")
+    ops_path = validate_safe_repo_path(ops_rel, repo_root, allow_none=False)
+    query = str(args.get("query") or "").strip()
+    raw_max = args.get("max_results", 10)
+    if isinstance(raw_max, bool) or not isinstance(raw_max, int) or raw_max < 1:
+        raise MCPToolError("'max_results' must be a positive integer.")
+    include_scars = bool(args.get("include_scars", True))
+
+    empty_consult: dict[str, Any] = {
+        "prompt_block": "",
+        "cache_hit": False,
+        "chars": 0,
+        "sections": {"scars": "", "smartscripts": "", "prior_art": ""},
+    }
+    if not ops_path.exists() or not ops_path.is_dir():
+        return {
+            "query": query,
+            "ops_dir": str(ops_path),
+            "ops_present": False,
+            "consult": empty_consult,
+            "matches": [],
+            "count": 0,
+        }
+
+    consult_result = dict(empty_consult)
+    try:
+        from fractalpus.rsi.consult import consult_context
+
+        consult_result = consult_context(
+            repo_root=repo_root,
+            ops_dir=ops_path,
+            brief_text=query,
+            use_cache=False,
+            include_scars=include_scars,
+        )
+    except Exception:
+        pass
+
+    tokens = [tok.lower() for tok in re.findall(r"[A-Za-z0-9_.\-]{2,}", query)]
+    matches: list[dict[str, Any]] = []
+    allowed_suffixes = {".md", ".json", ".jsonl"}
+    candidates: list[Path] = []
+    try:
+        for child in sorted(ops_path.rglob("*")):
+            if not child.is_file():
+                continue
+            if child.suffix.lower() not in allowed_suffixes:
+                continue
+            if _is_forbidden_secret_path(child):
+                continue
+            try:
+                resolved = validate_safe_repo_path(child, repo_root, allow_none=False)
+            except MCPToolError:
+                continue
+            candidates.append(resolved)
+    except OSError:
+        candidates = []
+
+    for fpath in candidates:
+        if len(matches) >= raw_max:
+            break
+        try:
+            text = fpath.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        rel = str(fpath.relative_to(repo_root))
+        lower_text = text.lower()
+        lower_rel = rel.lower()
+        if tokens and not any(tok in lower_text or tok in lower_rel for tok in tokens):
+            continue
+        snippet = ""
+        if tokens:
+            for line in text.splitlines():
+                if any(tok in line.lower() for tok in tokens):
+                    snippet = line.strip()[:240]
+                    break
+        if not snippet:
+            snippet = text.strip().replace("\n", " ")[:240]
+        matches.append({"path": rel, "snippet": snippet})
+
+    return {
+        "query": query,
+        "ops_dir": str(ops_path),
+        "ops_present": True,
+        "consult": _json_safe(consult_result),
+        "matches": matches,
+        "count": len(matches),
+    }

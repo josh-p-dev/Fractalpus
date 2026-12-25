@@ -1,0 +1,525 @@
+"""Conflict-free importer, composer, and lister for portable Fractalpus domain cartridges."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
+
+from fractalpus.specialization._storage import (
+    _locked_append_jsonl,
+    _locked_read_jsonl,
+    _locked_rewrite_jsonl,
+)
+from fractalpus.specialization.models import SquadBlueprintV1
+from fractalpus.specialization.store import SpecializationStore
+from fractalpus.topology_ledger import canonical_json_sha256
+
+from .packager import scrub_structure
+from .schema import (
+    CARTRIDGE_FILE_SUFFIX,
+    CARTRIDGE_SCHEMA_VERSION,
+    CartridgeImportReport,
+    CartridgeV1,
+    atomic_write_json,
+)
+from .verifier import verify_cartridge
+
+__all__ = [
+    "import_cartridge",
+    "compose_cartridges",
+    "list_cartridges",
+]
+
+_VALID_STRATEGIES: tuple[str, ...] = (
+    "union",
+    "prefer_imported",
+    "prefer_existing",
+    "prefer_higher_score",
+)
+
+_SCORE_KEYS: tuple[str, ...] = (
+    "score",
+    "combined_score",
+    "causal_synergy_score",
+    "squad_pass_rate",
+    "success_rate",
+    "pass_rate",
+    "confidence",
+    "dylan_importance",
+    "wilson_ci_low",
+)
+
+_EVIDENCE_KEYS: tuple[str, ...] = (
+    "evidence_count",
+    "n_attempts",
+    "n_observations",
+    "samples",
+)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _validate_strategy(strategy: str) -> str:
+    norm = str(strategy or "").strip().lower()
+    if norm not in _VALID_STRATEGIES:
+        raise ValueError(
+            f"Unsupported merge strategy {strategy!r}; expected one of {_VALID_STRATEGIES}"
+        )
+    return norm
+
+
+def _fallback_key(rec: Mapping[str, Any]) -> str:
+    return canonical_json_sha256(dict(rec))
+
+
+def _overlay_key(rec: Mapping[str, Any]) -> str:
+    for field in ("overlay_id", "id", "name"):
+        val = rec.get(field)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return _fallback_key(rec)
+
+
+def _squad_key(rec: Mapping[str, Any]) -> str:
+    for field in ("squad_id", "id"):
+        val = rec.get(field)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return _fallback_key(rec)
+
+
+def _smartscript_key(rec: Mapping[str, Any]) -> str:
+    for field in ("template_id", "script_id", "id", "name"):
+        val = rec.get(field)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return _fallback_key(rec)
+
+
+def _probe_key(rec: Mapping[str, Any]) -> str:
+    for field in ("probe_id", "id", "name"):
+        val = rec.get(field)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return _fallback_key(rec)
+
+
+def _extract_score(rec: Mapping[str, Any]) -> tuple[float, float]:
+    score = 0.0
+    for key in _SCORE_KEYS:
+        val = rec.get(key)
+        if not isinstance(val, bool) and isinstance(val, (int, float)):
+            score = float(val)
+            break
+    evidence = 0.0
+    for key in _EVIDENCE_KEYS:
+        val = rec.get(key)
+        if not isinstance(val, bool) and isinstance(val, (int, float)):
+            evidence = float(val)
+            break
+    return (score, evidence)
+
+
+def _merge_records(
+    existing: Sequence[Mapping[str, Any]],
+    incoming: Sequence[Mapping[str, Any]],
+    *,
+    key_fn: Callable[[Mapping[str, Any]], str],
+    strategy: str,
+    stamp_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], int, int, int]:
+    """Merge incoming records into existing records according to strategy."""
+    merged: list[dict[str, Any]] = [dict(r) for r in existing]
+    index_by_key: dict[str, int] = {}
+    for idx, rec in enumerate(merged):
+        index_by_key[key_fn(rec)] = idx
+
+    added = 0
+    updated = 0
+    skipped = 0
+
+    for raw in incoming:
+        rec = dict(raw)
+        if stamp_fn is not None:
+            rec = stamp_fn(rec)
+        key = key_fn(rec)
+        if key not in index_by_key:
+            index_by_key[key] = len(merged)
+            merged.append(rec)
+            added += 1
+            continue
+
+        existing_idx = index_by_key[key]
+        existing_rec = merged[existing_idx]
+        if strategy == "prefer_imported":
+            merged[existing_idx] = rec
+            updated += 1
+        elif strategy == "prefer_higher_score":
+            if _extract_score(rec) > _extract_score(existing_rec):
+                merged[existing_idx] = rec
+                updated += 1
+            else:
+                skipped += 1
+        else:
+            # "union" and "prefer_existing" keep the existing record
+            skipped += 1
+
+    return (merged, added, updated, skipped)
+
+
+def _load_smartscripts_file(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Failed to read existing smartscripts at {path}: {exc}") from exc
+    if isinstance(raw, list):
+        return [dict(item) for item in raw if isinstance(item, Mapping)]
+    if isinstance(raw, Mapping):
+        for list_key in ("templates", "items", "smartscripts"):
+            candidate = raw.get(list_key)
+            if isinstance(candidate, list):
+                return [dict(item) for item in candidate if isinstance(item, Mapping)]
+        return [dict(raw)]
+    return []
+
+
+def _load_cartridge_file(path: Path | str) -> CartridgeV1:
+    p = Path(path)
+    raw = json.loads(p.read_text(encoding="utf-8-sig"))
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"Cartridge at {p} must be a JSON object")
+    return CartridgeV1.from_dict(raw)
+
+
+def _format_violations(violations: Sequence[Any]) -> str:
+    parts: list[str] = []
+    for v in violations:
+        if isinstance(v, Mapping):
+            parts.append(f"{v.get('code')}:{v.get('path')}:{v.get('detail')}")
+        else:
+            parts.append(
+                f"{getattr(v, 'code', '')}:{getattr(v, 'path', '')}:{getattr(v, 'detail', '')}"
+            )
+    return "; ".join(parts)
+
+
+def import_cartridge(
+    bundle_path: Path | str,
+    target_repo_root: Path | str,
+    *,
+    strategy: str = "union",
+    verify_first: bool = True,
+    config: Mapping[str, Any] | None = None,
+) -> CartridgeImportReport:
+    """Import a verified portable domain cartridge into a target repository."""
+    norm_strategy = _validate_strategy(strategy)
+    bpath = Path(bundle_path)
+    target = Path(target_repo_root).resolve()
+
+    if verify_first:
+        result = verify_cartridge(bpath, config=config)
+        if not result.ok:
+            raise ValueError(
+                f"Cartridge verification failed for {bpath}: "
+                f"{_format_violations(result.violations)}"
+            )
+
+    cartridge = _load_cartridge_file(bpath)
+    imported_utc = _utc_now_iso()
+
+    def _stamp(rec: dict[str, Any]) -> dict[str, Any]:
+        stamped = dict(rec)
+        stamped["imported_from_cartridge_sha256"] = cartridge.bundle_sha256
+        stamped["imported_from_cartridge_id"] = cartridge.cartridge_id
+        stamped["imported_utc"] = imported_utc
+        return stamped
+
+    store_dir = target / ".ops" / "specialization"
+    store = SpecializationStore(
+        store_dir,
+        resolve_worktree=False,
+        auto_evolve=False,
+        repo_root=target,
+    )
+
+    # 1. Overlays
+    existing_overlays = store.load_overlays_jsonl()
+    merged_overlays, ov_added, ov_updated, ov_skipped = _merge_records(
+        existing_overlays,
+        cartridge.overlays,
+        key_fn=_overlay_key,
+        strategy=norm_strategy,
+        stamp_fn=_stamp,
+    )
+
+    # 2. Squads (read raw JSONL rows so provenance keys survive round-trips)
+    existing_squads = _locked_read_jsonl(store.squads_path)
+    merged_squads, sq_added, sq_updated, sq_skipped = _merge_records(
+        existing_squads,
+        cartridge.squads,
+        key_fn=_squad_key,
+        strategy=norm_strategy,
+        stamp_fn=_stamp,
+    )
+    # Validate every squad row against SquadBlueprintV1 before writing anything
+    for idx, row in enumerate(merged_squads):
+        try:
+            SquadBlueprintV1.from_dict(row)
+        except Exception as exc:
+            raise ValueError(
+                f"Invalid squad blueprint at index {idx} during import: {exc}"
+            ) from exc
+
+    # 3. Smartscripts
+    smartscripts_path = target / ".ops" / "smartscripts" / "imported_templates.json"
+    existing_scripts = _load_smartscripts_file(smartscripts_path)
+    merged_scripts, ss_added, ss_updated, ss_skipped = _merge_records(
+        existing_scripts,
+        cartridge.smartscripts,
+        key_fn=_smartscript_key,
+        strategy=norm_strategy,
+        stamp_fn=_stamp,
+    )
+
+    # 4. Invariant probes
+    probes_path = store_dir / "probes.jsonl"
+    existing_probes = _locked_read_jsonl(probes_path)
+    merged_probes, pr_added, pr_updated, pr_skipped = _merge_records(
+        existing_probes,
+        cartridge.invariant_probes,
+        key_fn=_probe_key,
+        strategy=norm_strategy,
+        stamp_fn=_stamp,
+    )
+
+    # Persist all targets
+    store.save_overlays_jsonl(merged_overlays)
+    _locked_rewrite_jsonl(store.squads_path, merged_squads)
+    atomic_write_json(
+        smartscripts_path,
+        {
+            "schema_version": CARTRIDGE_SCHEMA_VERSION,
+            "templates": merged_scripts,
+        },
+    )
+    _locked_rewrite_jsonl(probes_path, merged_probes)
+
+    receipt_path = store_dir / "cartridge_imports.jsonl"
+    report = CartridgeImportReport(
+        ok=True,
+        cartridge_id=cartridge.cartridge_id,
+        bundle_sha256=cartridge.bundle_sha256,
+        target_repo_root=str(target),
+        strategy=norm_strategy,
+        overlays_added=ov_added,
+        overlays_updated=ov_updated,
+        overlays_skipped=ov_skipped,
+        squads_added=sq_added,
+        squads_updated=sq_updated,
+        squads_skipped=sq_skipped,
+        smartscripts_added=ss_added,
+        smartscripts_updated=ss_updated,
+        smartscripts_skipped=ss_skipped,
+        probes_added=pr_added,
+        probes_updated=pr_updated,
+        probes_skipped=pr_skipped,
+        receipt_path=str(receipt_path),
+        imported_utc=imported_utc,
+        violations=(),
+    )
+    _locked_append_jsonl(receipt_path, report.to_dict())
+    return report
+
+
+def _union_strs(sequences: Sequence[Sequence[str]]) -> tuple[str, ...]:
+    seen: list[str] = []
+    for seq in sequences:
+        for item in seq:
+            s = str(item).strip()
+            if s and s not in seen:
+                seen.append(s)
+    return tuple(seen)
+
+
+def compose_cartridges(
+    bundle_paths: Sequence[Path | str],
+    output_path: Path | str,
+    *,
+    name: str = "",
+    version: str = "1.0.0",
+    strategy: str = "prefer_higher_score",
+    config: Mapping[str, Any] | None = None,
+) -> CartridgeV1:
+    """Verify and compose multiple portable cartridges into a single signed cartridge."""
+    norm_strategy = _validate_strategy(strategy)
+    paths = [Path(p) for p in bundle_paths]
+    if not paths:
+        raise ValueError("compose_cartridges requires at least one input bundle path")
+
+    # Verify ALL input bundles fail-closed first
+    for p in paths:
+        result = verify_cartridge(p, config=config)
+        if not result.ok:
+            raise ValueError(
+                f"Input cartridge verification failed for {p}: "
+                f"{_format_violations(result.violations)}"
+            )
+
+    cartridges = [_load_cartridge_file(p) for p in paths]
+
+    overlays: list[dict[str, Any]] = []
+    squads: list[dict[str, Any]] = []
+    smartscripts: list[dict[str, Any]] = []
+    probes: list[dict[str, Any]] = []
+
+    for c in cartridges:
+        overlays, _, _, _ = _merge_records(
+            overlays, c.overlays, key_fn=_overlay_key, strategy=norm_strategy
+        )
+        squads, _, _, _ = _merge_records(
+            squads, c.squads, key_fn=_squad_key, strategy=norm_strategy
+        )
+        smartscripts, _, _, _ = _merge_records(
+            smartscripts, c.smartscripts, key_fn=_smartscript_key, strategy=norm_strategy
+        )
+        probes, _, _, _ = _merge_records(
+            probes, c.invariant_probes, key_fn=_probe_key, strategy=norm_strategy
+        )
+
+    source_stack = _union_strs([c.source_stack for c in cartridges])
+    domain_tags = _union_strs([c.domain_tags for c in cartridges])
+    composed_utc = _utc_now_iso()
+
+    raw_name = name.strip() or (
+        "-".join(domain_tags[:3]) if domain_tags else "composed-cartridge"
+    )
+    raw_id = raw_name.lower().replace(" ", "-")
+    raw_provenance: dict[str, Any] = {
+        "parent_cartridge_sha256s": [c.bundle_sha256 for c in cartridges],
+        "parent_cartridge_ids": [c.cartridge_id for c in cartridges],
+        "compose_strategy": norm_strategy,
+        "composed_utc": composed_utc,
+    }
+
+    scrubbed_payload, scrub_report = scrub_structure(
+        {
+            "name": raw_name,
+            "cartridge_id": raw_id,
+            "source_stack": list(source_stack),
+            "domain_tags": list(domain_tags),
+            "overlays": overlays,
+            "squads": squads,
+            "smartscripts": smartscripts,
+            "invariant_probes": probes,
+            "provenance": raw_provenance,
+        }
+    )
+
+    unsigned = CartridgeV1(
+        schema_version=CARTRIDGE_SCHEMA_VERSION,
+        cartridge_id=str(scrubbed_payload["cartridge_id"]),
+        name=str(scrubbed_payload["name"]),
+        version=str(version or "1.0.0"),
+        created_utc=composed_utc,
+        source_stack=tuple(scrubbed_payload["source_stack"]),
+        domain_tags=tuple(scrubbed_payload["domain_tags"]),
+        overlays=tuple(scrubbed_payload["overlays"]),
+        squads=tuple(scrubbed_payload["squads"]),
+        smartscripts=tuple(scrubbed_payload["smartscripts"]),
+        invariant_probes=tuple(scrubbed_payload["invariant_probes"]),
+        privacy_scrub_report=scrub_report,
+        provenance=dict(scrubbed_payload["provenance"]),
+        bundle_sha256="",
+    )
+    bundle_sha = unsigned.compute_bundle_sha256()
+    signed = CartridgeV1(
+        schema_version=unsigned.schema_version,
+        cartridge_id=unsigned.cartridge_id,
+        name=unsigned.name,
+        version=unsigned.version,
+        created_utc=unsigned.created_utc,
+        source_stack=unsigned.source_stack,
+        domain_tags=unsigned.domain_tags,
+        overlays=unsigned.overlays,
+        squads=unsigned.squads,
+        smartscripts=unsigned.smartscripts,
+        invariant_probes=unsigned.invariant_probes,
+        privacy_scrub_report=unsigned.privacy_scrub_report,
+        provenance=unsigned.provenance,
+        bundle_sha256=bundle_sha,
+    )
+
+    out_path = Path(output_path)
+    atomic_write_json(out_path, signed.to_dict())
+
+    self_check = verify_cartridge(out_path, config=config)
+    if not self_check.ok:
+        try:
+            out_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise ValueError(
+            f"Composed cartridge failed self-verification: "
+            f"{_format_violations(self_check.violations)}"
+        )
+
+    return signed
+
+
+def list_cartridges(
+    *,
+    repo_root: Path | str | None = None,
+    search_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """List imported cartridge receipts and discovered cartridge bundle files."""
+    imported: list[dict[str, Any]] = []
+    if repo_root is not None:
+        receipts_path = Path(repo_root) / ".ops" / "specialization" / "cartridge_imports.jsonl"
+        if receipts_path.is_file():
+            imported = _locked_read_jsonl(receipts_path)
+
+    search_roots: list[Path] = []
+    if search_dir is not None:
+        search_roots.append(Path(search_dir))
+    if repo_root is not None:
+        rr = Path(repo_root)
+        if rr not in search_roots:
+            search_roots.append(rr)
+
+    seen_paths: set[str] = set()
+    discovered: list[dict[str, Any]] = []
+    for root in search_roots:
+        if not root.is_dir():
+            continue
+        for match in sorted(root.rglob(f"*{CARTRIDGE_FILE_SUFFIX}")):
+            resolved = str(match.resolve())
+            if resolved in seen_paths:
+                continue
+            seen_paths.add(resolved)
+            entry: dict[str, Any] = {"path": str(match)}
+            try:
+                data = json.loads(match.read_text(encoding="utf-8-sig"))
+                if isinstance(data, Mapping):
+                    entry.update(
+                        {
+                            "schema_version": data.get("schema_version", ""),
+                            "cartridge_id": data.get("cartridge_id", ""),
+                            "name": data.get("name", ""),
+                            "version": data.get("version", ""),
+                            "bundle_sha256": data.get("bundle_sha256", ""),
+                        }
+                    )
+            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                entry["error"] = str(exc)
+            discovered.append(entry)
+
+    return {
+        "imported": imported,
+        "discovered": discovered,
+    }

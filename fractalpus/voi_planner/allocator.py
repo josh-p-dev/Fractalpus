@@ -1,0 +1,800 @@
+"""Active-Inference Value-of-Information (VoI) Scout Allocator for /research-plan.
+
+Replaces rigid fixed scout checklists with principled epistemic uncertainty
+modeling: scores candidate modules/hypotheses by expected Value-of-Information
+per token/second, allocates parallel read-only scouts to the highest-VoI-per-cost
+targets, updates Beta-Bernoulli posteriors as scout findings arrive (including
+correlated neighbor propagation), and mathematically stops scouting when
+marginal VoI drops below scouting cost.
+"""
+
+from __future__ import annotations
+
+import ast
+from dataclasses import dataclass, field
+import math
+import os
+from pathlib import Path
+from typing import Any, Sequence
+
+from fractalpus.budget.ledger import (
+    HOSTED_JEV_MODEL_ID,
+    HOSTED_JEV_PRICING_BASIS,
+    estimate_hosted_jev_cost_usd,
+)
+from fractalpus.jev_adapter import ask_pack
+
+_SKIP_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        "__pycache__",
+        ".venv",
+        "venv",
+        "node_modules",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".mypy_cache",
+        ".ops",
+        "dist",
+        "build",
+    }
+)
+
+_TEXT_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".py",
+        ".md",
+        ".json",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".rs",
+        ".go",
+    }
+)
+
+_BRANCH_NODES = (
+    ast.If,
+    ast.For,
+    ast.AsyncFor,
+    ast.While,
+    ast.Try,
+    ast.ExceptHandler,
+    ast.With,
+    ast.AsyncWith,
+    ast.BoolOp,
+    ast.IfExp,
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+    ast.ClassDef,
+)
+
+
+def _clamp_prob(p: float, eps: float = 1e-6) -> float:
+    return max(eps, min(1.0 - eps, float(p)))
+
+
+def shannon_entropy(p: float) -> float:
+    """Exact binary Shannon entropy H(p) in bits."""
+    if p <= 0.0 or p >= 1.0:
+        return 0.0
+    return -(p * math.log2(p) + (1.0 - p) * math.log2(1.0 - p))
+
+
+def expected_information_gain(
+    p: float,
+    sensitivity: float = 0.85,
+    specificity: float = 0.85,
+) -> float:
+    """Exact Beta-Bernoulli mutual information I(Z; Y) in bits for a noisy scout.
+
+    Z ~ Bernoulli(p) is the unknown binary hazard/pitfall state.
+    Y in {0, 1} is the scout observation with P(Y=1|Z=1) = sensitivity and
+    P(Y=0|Z=0) = specificity.
+    """
+    p_c = max(0.0, min(1.0, float(p)))
+    if p_c <= 0.0 or p_c >= 1.0:
+        return 0.0
+    s = _clamp_prob(sensitivity)
+    c = _clamp_prob(specificity)
+
+    p_y1 = p_c * s + (1.0 - p_c) * (1.0 - c)
+    h_y = shannon_entropy(p_y1)
+    h_y_given_z = p_c * shannon_entropy(s) + (1.0 - p_c) * shannon_entropy(1.0 - c)
+    return max(0.0, h_y - h_y_given_z)
+
+
+def expected_value_of_sample_information(
+    p: float,
+    impact_weight: float,
+    sensitivity: float = 0.85,
+    specificity: float = 0.85,
+) -> float:
+    """Exact decision-theoretic EVSI for a binary mitigation decision.
+
+    Prior expected loss of the optimal action is impact_weight * min(p, 1 - p).
+    Observing Y ~ Scout(sensitivity, specificity) yields posterior p_1 or p_0,
+    reducing expected loss to impact_weight * E[min(p_post, 1 - p_post)].
+    """
+    p_c = max(0.0, min(1.0, float(p)))
+    w = max(0.0, float(impact_weight))
+    if w <= 0.0 or p_c <= 0.0 or p_c >= 1.0:
+        return 0.0
+    s = _clamp_prob(sensitivity)
+    c = _clamp_prob(specificity)
+
+    prior_loss = min(p_c, 1.0 - p_c)
+    q1 = p_c * s + (1.0 - p_c) * (1.0 - c)
+    q0 = 1.0 - q1
+
+    p1 = (p_c * s / q1) if q1 > 1e-12 else p_c
+    p0 = (p_c * (1.0 - s) / q0) if q0 > 1e-12 else p_c
+    post_loss = q1 * min(p1, 1.0 - p1) + q0 * min(p0, 1.0 - p0)
+    return max(0.0, w * (prior_loss - post_loss))
+
+
+@dataclass
+class ScoutTarget:
+    """Epistemic state and cost model for a single candidate scout target."""
+
+    target_id: str
+    path_or_topic: str
+    prior_risk_prob: float = 0.5
+    impact_weight: float = 1.0
+    estimated_tokens: int = 1000
+    estimated_seconds: float = 5.0
+    fan_in: int = 0
+    ast_complexity: int = 0
+    tags: tuple[str, ...] = ()
+    neighbors: tuple[str, ...] = ()
+    alpha: float | None = None
+    beta: float | None = None
+    prior_strength: float = 2.0
+    observations: int = 0
+
+    def __post_init__(self) -> None:
+        self.prior_risk_prob = _clamp_prob(self.prior_risk_prob)
+        self.impact_weight = max(0.0, float(self.impact_weight))
+        self.estimated_tokens = max(1, int(self.estimated_tokens))
+        self.estimated_seconds = max(0.0, float(self.estimated_seconds))
+        self.prior_strength = max(0.5, float(self.prior_strength))
+        if self.alpha is None or self.beta is None:
+            self.alpha = self.prior_risk_prob * self.prior_strength
+            self.beta = (1.0 - self.prior_risk_prob) * self.prior_strength
+        else:
+            self.alpha = max(1e-6, float(self.alpha))
+            self.beta = max(1e-6, float(self.beta))
+            self.prior_risk_prob = self.posterior_risk_prob
+
+    @property
+    def posterior_risk_prob(self) -> float:
+        a = float(self.alpha or 1.0)
+        b = float(self.beta or 1.0)
+        return a / (a + b)
+
+    @property
+    def entropy_bits(self) -> float:
+        return shannon_entropy(self.posterior_risk_prob)
+
+    @property
+    def effective_sample_size(self) -> float:
+        return float(self.alpha or 1.0) + float(self.beta or 1.0)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "target_id": self.target_id,
+            "path_or_topic": self.path_or_topic,
+            "prior_risk_prob": round(self.prior_risk_prob, 6),
+            "posterior_risk_prob": round(self.posterior_risk_prob, 6),
+            "alpha": round(float(self.alpha or 1.0), 6),
+            "beta": round(float(self.beta or 1.0), 6),
+            "entropy_bits": round(self.entropy_bits, 6),
+            "impact_weight": round(self.impact_weight, 6),
+            "estimated_tokens": self.estimated_tokens,
+            "estimated_seconds": round(self.estimated_seconds, 3),
+            "fan_in": self.fan_in,
+            "ast_complexity": self.ast_complexity,
+            "tags": list(self.tags),
+            "neighbors": list(self.neighbors),
+            "observations": self.observations,
+        }
+
+
+@dataclass(frozen=True)
+class TargetValuation:
+    """Computed VoI, EIG, cost, and ranking metrics for a single target."""
+
+    target_id: str
+    path_or_topic: str
+    posterior_risk_prob: float
+    entropy_bits: float
+    eig_bits: float
+    evsi: float
+    expected_voi: float
+    token_cost_usd: float
+    time_cost: float
+    total_cost: float
+    net_voi: float
+    voi_per_cost: float
+    estimated_tokens: int
+    estimated_seconds: float
+    impact_weight: float
+    observations: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "target_id": self.target_id,
+            "path_or_topic": self.path_or_topic,
+            "posterior_risk_prob": round(self.posterior_risk_prob, 6),
+            "entropy_bits": round(self.entropy_bits, 6),
+            "eig_bits": round(self.eig_bits, 6),
+            "evsi": round(self.evsi, 6),
+            "expected_voi": round(self.expected_voi, 6),
+            "token_cost_usd": round(self.token_cost_usd, 6),
+            "time_cost": round(self.time_cost, 6),
+            "total_cost": round(self.total_cost, 6),
+            "net_voi": round(self.net_voi, 6),
+            "voi_per_cost": round(self.voi_per_cost, 6),
+            "estimated_tokens": self.estimated_tokens,
+            "estimated_seconds": round(self.estimated_seconds, 3),
+            "impact_weight": round(self.impact_weight, 6),
+            "observations": self.observations,
+        }
+
+
+@dataclass(frozen=True)
+class AllocationDecision:
+    """Result of one active-inference scout allocation step."""
+
+    selected: list[TargetValuation]
+    skipped: list[TargetValuation]
+    should_stop: bool
+    stop_reason: str | None
+    total_estimated_tokens: int
+    total_estimated_seconds: float
+    total_expected_voi: float
+    total_cost: float
+    calibration_mode: str
+    jev_model: str
+    jev_pricing_basis: str
+    jev_call_id: str | None = None
+    jev_cost_usd: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "selected": [v.to_dict() for v in self.selected],
+            "skipped": [v.to_dict() for v in self.skipped],
+            "should_stop": self.should_stop,
+            "stop_reason": self.stop_reason,
+            "total_estimated_tokens": self.total_estimated_tokens,
+            "total_estimated_seconds": round(self.total_estimated_seconds, 3),
+            "total_expected_voi": round(self.total_expected_voi, 6),
+            "total_cost": round(self.total_cost, 6),
+            "calibration_mode": self.calibration_mode,
+            "jev_model": self.jev_model,
+            "jev_pricing_basis": self.jev_pricing_basis,
+            "jev_call_id": self.jev_call_id,
+            "jev_cost_usd": round(self.jev_cost_usd, 10),
+        }
+
+
+@dataclass(frozen=True)
+class ObservationResult:
+    """Bayesian posterior update receipt for a single scout observation."""
+
+    target_id: str
+    prior_risk_prob: float
+    posterior_risk_prob: float
+    prior_entropy_bits: float
+    posterior_entropy_bits: float
+    entropy_reduction_bits: float
+    neighbor_updates: dict[str, float] = field(default_factory=dict)
+
+
+def _analyze_python_source(source: str) -> tuple[int, set[str], float]:
+    """Return (ast_complexity, imported_modules, undocumented_ratio)."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return 1, set(), 0.5
+
+    complexity = 0
+    imports: set[str] = set()
+    defs_total = 0
+    defs_undoc = 0
+
+    for node in ast.walk(tree):
+        if isinstance(node, _BRANCH_NODES):
+            complexity += 1
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imports.add(alias.name)
+                imports.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            if node.module:
+                imports.add(node.module)
+                imports.add(node.module.split(".")[0])
+                imports.add(node.module.split(".")[-1])
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            defs_total += 1
+            if not ast.get_docstring(node):
+                defs_undoc += 1
+
+    undoc_ratio = (defs_undoc / defs_total) if defs_total > 0 else 0.0
+    return complexity, imports, undoc_ratio
+
+
+def scan_repo_targets(
+    repo_root: str | Path,
+    paths: Sequence[str | Path] | None = None,
+) -> list[ScoutTarget]:
+    """Scan a repository and build calibrated ScoutTarget priors using stdlib ast."""
+    root = Path(repo_root).resolve()
+    discovered: list[Path] = []
+
+    if paths:
+        for raw in paths:
+            p = Path(raw)
+            full = p if p.is_absolute() else (root / p)
+            if full.is_file():
+                discovered.append(full.resolve())
+            elif full.is_dir():
+                for dirpath, dirnames, filenames in os.walk(full):
+                    dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
+                    for fname in sorted(filenames):
+                        fpath = Path(dirpath) / fname
+                        if fpath.suffix.lower() in _TEXT_EXTENSIONS:
+                            discovered.append(fpath.resolve())
+    elif root.is_file():
+        discovered.append(root)
+        root = root.parent
+    else:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
+            for fname in sorted(filenames):
+                fpath = Path(dirpath) / fname
+                if fpath.suffix.lower() in _TEXT_EXTENSIONS:
+                    discovered.append(fpath.resolve())
+
+    # Deduplicate deterministically
+    unique_files = sorted(set(discovered))
+
+    file_meta: dict[str, dict[str, Any]] = {}
+    stem_to_ids: dict[str, list[str]] = {}
+
+    for fpath in unique_files:
+        try:
+            rel = fpath.relative_to(root).as_posix()
+        except ValueError:
+            rel = fpath.name
+        try:
+            text = fpath.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+
+        chars = len(text)
+        est_tokens = max(80, chars // 4)
+        est_seconds = max(0.5, est_tokens / 400.0)
+        complexity = 0
+        imports: set[str] = set()
+        undoc_ratio = 0.0
+        tags: list[str] = [fpath.suffix.lstrip(".") or "text"]
+
+        if fpath.suffix.lower() == ".py":
+            complexity, imports, undoc_ratio = _analyze_python_source(text)
+            if complexity >= 10:
+                tags.append("high_complexity")
+            if undoc_ratio >= 0.5:
+                tags.append("undocumented")
+
+        file_meta[rel] = {
+            "path": rel,
+            "est_tokens": est_tokens,
+            "est_seconds": est_seconds,
+            "complexity": complexity,
+            "imports": imports,
+            "undoc_ratio": undoc_ratio,
+            "tags": tuple(tags),
+        }
+        stem = fpath.stem
+        if stem and stem != "__init__":
+            stem_to_ids.setdefault(stem, []).append(rel)
+        module_dotted = rel[:-3].replace("/", ".") if rel.endswith(".py") else ""
+        if module_dotted:
+            stem_to_ids.setdefault(module_dotted, []).append(rel)
+
+    # Compute fan_in and undirected coupling neighbors from imports
+    fan_in_map: dict[str, int] = {tid: 0 for tid in file_meta}
+    neighbors_map: dict[str, set[str]] = {tid: set() for tid in file_meta}
+
+    for tid, meta in file_meta.items():
+        for imp in meta["imports"]:
+            for target_match in stem_to_ids.get(imp, ()):
+                if target_match != tid:
+                    fan_in_map[target_match] += 1
+                    neighbors_map[tid].add(target_match)
+                    neighbors_map[target_match].add(tid)
+
+    targets: list[ScoutTarget] = []
+    for tid in sorted(file_meta):
+        meta = file_meta[tid]
+        comp = int(meta["complexity"])
+        fi = int(fan_in_map[tid])
+        undoc = float(meta["undoc_ratio"])
+
+        # Calibrate prior risk probability:
+        # Trivial files (low complexity, 0 fan-in) sit near low risk (~0.04);
+        # complex, high-fan-in, undocumented modules sit near max uncertainty (~0.50).
+        signal_score = (
+            min(1.0, comp / 18.0) * 0.55
+            + min(1.0, fi / 4.0) * 0.30
+            + undoc * 0.15
+        )
+        prior_prob = 0.04 + 0.46 * min(1.0, signal_score)
+        impact_weight = 0.5 + 0.75 * fi + 0.35 * math.log1p(comp)
+
+        tags = list(meta["tags"])
+        if fi >= 2:
+            tags.append("high_fan_in")
+
+        targets.append(
+            ScoutTarget(
+                target_id=tid,
+                path_or_topic=tid,
+                prior_risk_prob=prior_prob,
+                impact_weight=impact_weight,
+                estimated_tokens=int(meta["est_tokens"]),
+                estimated_seconds=float(meta["est_seconds"]),
+                fan_in=fi,
+                ast_complexity=comp,
+                tags=tuple(tags),
+                neighbors=tuple(sorted(neighbors_map[tid])),
+            )
+        )
+    return targets
+
+
+class VoIScoutAllocator:
+    """Active-Inference Value-of-Information scout allocator with optimal stopping."""
+
+    def __init__(
+        self,
+        targets: Sequence[ScoutTarget],
+        *,
+        cost_per_1k_tokens: float = 0.01,
+        cost_per_second: float = 0.002,
+        scout_sensitivity: float = 0.85,
+        scout_specificity: float = 0.85,
+        neighbor_coupling: float = 0.30,
+        use_jev: bool = True,
+    ) -> None:
+        self._targets: dict[str, ScoutTarget] = {t.target_id: t for t in targets}
+        self.cost_per_1k_tokens = max(0.0, float(cost_per_1k_tokens))
+        self.cost_per_second = max(0.0, float(cost_per_second))
+        self.scout_sensitivity = _clamp_prob(scout_sensitivity)
+        self.scout_specificity = _clamp_prob(scout_specificity)
+        self.neighbor_coupling = max(0.0, min(1.0, float(neighbor_coupling)))
+        self.use_jev = bool(use_jev)
+
+        self.spent_tokens: int = 0
+        self.spent_seconds: float = 0.0
+        self.calibration_mode: str = "deterministic_fallback"
+        self.jev_model: str = HOSTED_JEV_MODEL_ID
+        self.jev_pricing_basis: str = HOSTED_JEV_PRICING_BASIS
+        self.jev_call_id: str | None = None
+        self.jev_cost_usd: float = 0.0
+
+        self._maybe_calibrate_with_jev()
+
+    @property
+    def targets(self) -> dict[str, ScoutTarget]:
+        return self._targets
+
+    def _maybe_calibrate_with_jev(self) -> None:
+        """Optionally calibrate priors via hosted Jev; fall back cleanly if unavailable."""
+        if not self.use_jev or not self._targets:
+            self.calibration_mode = "deterministic_fallback"
+            return
+        api_key = os.environ.get("JEV_API_KEY", "").strip()
+        if not api_key:
+            self.calibration_mode = "deterministic_fallback"
+            return
+
+        top_targets = sorted(
+            self._targets.values(),
+            key=lambda t: (t.impact_weight * t.entropy_bits),
+            reverse=True,
+        )[:5]
+        state = {
+            "task": "voi_scout_prior_calibration",
+            "targets": [
+                {
+                    "id": t.target_id,
+                    "prior_risk": round(t.posterior_risk_prob, 3),
+                    "impact": round(t.impact_weight, 3),
+                    "fan_in": t.fan_in,
+                    "ast_complexity": t.ast_complexity,
+                }
+                for t in top_targets
+            ],
+        }
+        questions = [
+            {
+                "id": "elevated_epistemic_risk",
+                "type": "noul",
+                "instructions": (
+                    "Are the highest-complexity modules likely to harbor hidden "
+                    "architectural coupling risks warranting deeper scouting?"
+                ),
+            }
+        ]
+        try:
+            decision = ask_pack(
+                state,
+                questions,
+                model=HOSTED_JEV_MODEL_ID,
+                caller_scope="fractalpus.voi_planner.calibrate",
+                emit_receipt=False,
+            )
+        except Exception:
+            self.calibration_mode = "deterministic_fallback"
+            return
+
+        if getattr(decision, "status", None) != "ok":
+            self.calibration_mode = "deterministic_fallback"
+            return
+
+        self.calibration_mode = "hosted_jev"
+        self.jev_call_id = getattr(decision, "call_id", None)
+        est_cost = estimate_hosted_jev_cost_usd(
+            getattr(decision, "input_tokens", None),
+            getattr(decision, "output_tokens", 0),
+        )
+        self.jev_cost_usd = float(est_cost or 0.0)
+
+    def evaluate_target(self, target: ScoutTarget) -> TargetValuation:
+        """Compute exact EIG, EVSI, VoI, cost, and VoI-per-cost for a target."""
+        p = target.posterior_risk_prob
+        ent = shannon_entropy(p)
+        eig = expected_information_gain(
+            p,
+            sensitivity=self.scout_sensitivity,
+            specificity=self.scout_specificity,
+        )
+        evsi = expected_value_of_sample_information(
+            p,
+            impact_weight=target.impact_weight,
+            sensitivity=self.scout_sensitivity,
+            specificity=self.scout_specificity,
+        )
+
+        # Diminishing epistemic returns as effective sample size grows
+        epistemic_scale = 2.0 / max(2.0, target.effective_sample_size)
+        expected_voi = max(evsi, target.impact_weight * eig * 0.5) * epistemic_scale
+
+        token_cost_usd = (target.estimated_tokens / 1000.0) * self.cost_per_1k_tokens
+        time_cost = target.estimated_seconds * self.cost_per_second
+        total_cost = token_cost_usd + time_cost
+        net_voi = expected_voi - total_cost
+        voi_per_cost = expected_voi / max(total_cost, 1e-12)
+
+        return TargetValuation(
+            target_id=target.target_id,
+            path_or_topic=target.path_or_topic,
+            posterior_risk_prob=p,
+            entropy_bits=ent,
+            eig_bits=eig,
+            evsi=evsi,
+            expected_voi=expected_voi,
+            token_cost_usd=token_cost_usd,
+            time_cost=time_cost,
+            total_cost=total_cost,
+            net_voi=net_voi,
+            voi_per_cost=voi_per_cost,
+            estimated_tokens=target.estimated_tokens,
+            estimated_seconds=target.estimated_seconds,
+            impact_weight=target.impact_weight,
+            observations=target.observations,
+        )
+
+    def select_next_batch(
+        self,
+        *,
+        budget_tokens: int | None = None,
+        budget_seconds: float | None = None,
+        min_net_voi: float = 0.0,
+    ) -> AllocationDecision:
+        """Select all positive-net-VoI targets ranked by VoI-per-cost.
+
+        Zero invented parallelism caps: selects every independent target whose
+        marginal net VoI exceeds min_net_voi, subject only to optional caller
+        token/time budgets. Stops mathematically when no target has positive
+        marginal net VoI.
+        """
+        valuations = [self.evaluate_target(t) for t in self._targets.values()]
+        valuations.sort(
+            key=lambda v: (-v.voi_per_cost, -v.net_voi, v.target_id),
+        )
+
+        positive = [v for v in valuations if v.net_voi > min_net_voi]
+        non_positive = [v for v in valuations if v.net_voi <= min_net_voi]
+
+        if not positive:
+            return AllocationDecision(
+                selected=[],
+                skipped=valuations,
+                should_stop=True,
+                stop_reason="marginal_voi_below_cost",
+                total_estimated_tokens=0,
+                total_estimated_seconds=0.0,
+                total_expected_voi=0.0,
+                total_cost=0.0,
+                calibration_mode=self.calibration_mode,
+                jev_model=self.jev_model,
+                jev_pricing_basis=self.jev_pricing_basis,
+                jev_call_id=self.jev_call_id,
+                jev_cost_usd=self.jev_cost_usd,
+            )
+
+        selected: list[TargetValuation] = []
+        skipped: list[TargetValuation] = list(non_positive)
+        used_tokens = 0
+        used_seconds = 0.0
+
+        for val in positive:
+            fits_tokens = (
+                budget_tokens is None
+                or (used_tokens + val.estimated_tokens) <= budget_tokens
+            )
+            fits_seconds = (
+                budget_seconds is None
+                or (used_seconds + val.estimated_seconds) <= budget_seconds
+            )
+            if fits_tokens and fits_seconds:
+                selected.append(val)
+                used_tokens += val.estimated_tokens
+                used_seconds += val.estimated_seconds
+            else:
+                skipped.append(val)
+
+        if not selected:
+            return AllocationDecision(
+                selected=[],
+                skipped=valuations,
+                should_stop=True,
+                stop_reason="budget_exhausted",
+                total_estimated_tokens=0,
+                total_estimated_seconds=0.0,
+                total_expected_voi=0.0,
+                total_cost=0.0,
+                calibration_mode=self.calibration_mode,
+                jev_model=self.jev_model,
+                jev_pricing_basis=self.jev_pricing_basis,
+                jev_call_id=self.jev_call_id,
+                jev_cost_usd=self.jev_cost_usd,
+            )
+
+        return AllocationDecision(
+            selected=selected,
+            skipped=skipped,
+            should_stop=False,
+            stop_reason=None,
+            total_estimated_tokens=used_tokens,
+            total_estimated_seconds=used_seconds,
+            total_expected_voi=sum(v.expected_voi for v in selected),
+            total_cost=sum(v.total_cost for v in selected),
+            calibration_mode=self.calibration_mode,
+            jev_model=self.jev_model,
+            jev_pricing_basis=self.jev_pricing_basis,
+            jev_call_id=self.jev_call_id,
+            jev_cost_usd=self.jev_cost_usd,
+        )
+
+    def observe(
+        self,
+        target_id: str,
+        finding_signal: float,
+        *,
+        confidence: float = 0.85,
+        actual_tokens: int | None = None,
+        actual_seconds: float | None = None,
+    ) -> ObservationResult:
+        """Apply a Bayesian Beta posterior update and propagate to coupled neighbors."""
+        if target_id not in self._targets:
+            raise KeyError(f"Unknown scout target: {target_id!r}")
+
+        target = self._targets[target_id]
+        signal = max(0.0, min(1.0, float(finding_signal)))
+        conf = max(0.05, min(1.0, float(confidence)))
+
+        prior_p = target.posterior_risk_prob
+        prior_ent = target.entropy_bits
+
+        # Effective pseudo-count strength scales with scout confidence
+        strength = 4.0 * conf
+        target.alpha = float(target.alpha or 1.0) + strength * signal
+        target.beta = float(target.beta or 1.0) + strength * (1.0 - signal)
+        target.observations += 1
+
+        self.spent_tokens += (
+            int(actual_tokens) if actual_tokens is not None else target.estimated_tokens
+        )
+        self.spent_seconds += (
+            float(actual_seconds)
+            if actual_seconds is not None
+            else target.estimated_seconds
+        )
+
+        # Propagate correlated evidence to coupled neighbor modules
+        neighbor_updates: dict[str, float] = {}
+        if self.neighbor_coupling > 0.0:
+            prop_strength = strength * self.neighbor_coupling
+            for nid in target.neighbors:
+                neighbor = self._targets.get(nid)
+                if neighbor is None:
+                    continue
+                n_prior_ent = neighbor.entropy_bits
+                neighbor.alpha = float(neighbor.alpha or 1.0) + prop_strength * signal
+                neighbor.beta = float(neighbor.beta or 1.0) + prop_strength * (
+                    1.0 - signal
+                )
+                neighbor_updates[nid] = n_prior_ent - neighbor.entropy_bits
+
+        post_p = target.posterior_risk_prob
+        post_ent = target.entropy_bits
+        return ObservationResult(
+            target_id=target_id,
+            prior_risk_prob=prior_p,
+            posterior_risk_prob=post_p,
+            prior_entropy_bits=prior_ent,
+            posterior_entropy_bits=post_ent,
+            entropy_reduction_bits=prior_ent - post_ent,
+            neighbor_updates=neighbor_updates,
+        )
+
+    def format_markdown(self, decision: AllocationDecision) -> str:
+        """Render a crisp /research-plan scout allocation schedule in Markdown."""
+        lines: list[str] = [
+            "# Active-Inference VoI Scout Allocation Plan",
+            "",
+            f"- **Calibration Mode:** `{decision.calibration_mode}` "
+            f"(model: `{decision.jev_model}`, pricing: `{decision.jev_pricing_basis}`)",
+            f"- **Should Stop:** `{decision.should_stop}`"
+            + (f" (`{decision.stop_reason}`)" if decision.stop_reason else ""),
+            f"- **Selected Scouts:** `{len(decision.selected)}` "
+            f"| **Estimated Tokens:** `{decision.total_estimated_tokens}` "
+            f"| **Expected VoI:** `{decision.total_expected_voi:.4f}` "
+            f"| **Total Cost:** `{decision.total_cost:.4f}`",
+            "",
+        ]
+        if decision.selected:
+            lines.extend(
+                [
+                    "## Selected Parallel Read-Only Scouts (Ranked by VoI / Cost)",
+                    "",
+                    "| Rank | Target | Posterior Risk | EIG (bits) | Expected VoI | Cost | Net VoI | VoI/Cost |",
+                    "|---:|---|---:|---:|---:|---:|---:|---:|",
+                ]
+            )
+            for idx, v in enumerate(decision.selected, start=1):
+                lines.append(
+                    f"| {idx} | `{v.target_id}` | {v.posterior_risk_prob:.3f} | "
+                    f"{v.eig_bits:.3f} | {v.expected_voi:.4f} | {v.total_cost:.4f} | "
+                    f"{v.net_voi:.4f} | {v.voi_per_cost:.2f} |"
+                )
+            lines.append("")
+        else:
+            lines.extend(
+                [
+                    "## Optimal Stopping Triggered",
+                    "",
+                    f"Scouting stopped (`{decision.stop_reason}`): no remaining target has "
+                    "positive marginal Value-of-Information above observation cost.",
+                    "",
+                ]
+            )
+        return "\n".join(lines)

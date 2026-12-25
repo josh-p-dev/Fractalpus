@@ -1,0 +1,851 @@
+"""Live closed-loop GEPA + Darwin Godel Machine (DGM) production evolution daemon.
+
+Composes directly with:
+- ``fractalpus.arena.gepa_evolve_loop``: multi-generation GEPA reflective Pareto loop
+- ``fractalpus.arena.pareto_archive``: persistent 4D Pareto archive & stepping-stone sampling
+- ``fractalpus.arena.frontier_tasks``: 3-axis Frontier Arena receipts & e-value comparison
+- ``fractalpus.rsi.immutable_rails``: fail-closed immutable rails self-check & mutation guard
+- ``fractalpus.rsi.autopr``: Tier-2 allowlist validation for overlay / SmartScript PRs
+- ``fractalpus.jev_adapter``: optional hosted System-1 Jev scoring with deterministic fallback
+- ``fractalpus.budget.ledger``: SSOT hosted-Jev model ID, pricing basis, and cost estimation
+
+Fail-closed by design:
+- Promotions require BOTH sequential anytime-valid ``e_value >= e_value_threshold``
+  (default ``20.0``) AND passing immutable rails verification.
+- Missing or empty ``.ops/cognitive_traces`` and ``.ops/role_outcomes.jsonl`` are handled
+  gracefully with structured telemetry.
+- Reverted candidates are appended to both ``evolution_daemon_ledger.jsonl`` and
+  ``negative_ledger.jsonl`` so reverted patch hashes are never re-proposed.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+import math
+import os
+from pathlib import Path
+import subprocess
+from typing import Any
+import uuid
+
+from fractalpus.arena.frontier_tasks import FrontierSuiteReceipt
+from fractalpus.arena.gepa_evolve_loop import (
+    EvolveLoopReport,
+    GenerationOutcome,
+    GepaEvolveConfig,
+    HoldoutEvaluator,
+    record_negative_ledger_entry,
+    run_gepa_evolve_loop,
+)
+from fractalpus.budget.ledger import (
+    HOSTED_JEV_MODEL_ID,
+    HOSTED_JEV_PRICING_BASIS,
+    estimate_hosted_jev_cost_usd,
+)
+from fractalpus.rsi._io import (
+    append_jsonl_locked,
+    atomic_write_json,
+    read_jsonl_safe,
+    sha256_canonical_json,
+    utc_now_iso,
+)
+from fractalpus.rsi.autopr import is_tier2_allowlisted
+from fractalpus.rsi.immutable_rails import (
+    ImmutableRailViolation,
+    assert_mutation_allowed,
+    run_self_check,
+)
+
+SCHEMA_VERSION = "fractalpus.evolution.gepa_dgm_daemon.v1"
+DEFAULT_E_VALUE_THRESHOLD: float = 20.0
+VALID_VERDICTS: tuple[str, ...] = ("PROMOTE", "REJECT", "DEFER", "AUTO_REVERT")
+
+AutoRevertHook = Callable[["EvolutionLedgerReceipt"], None]
+PrOpener = Callable[["EvolutionLedgerReceipt", Path], str | None]
+
+
+@dataclass(frozen=True)
+class TraceIngestionSummary:
+    """Structured telemetry from ingesting cognitive traces and role outcomes."""
+
+    cognitive_traces_path: str
+    role_outcomes_path: str
+    cognitive_trace_files: int
+    cognitive_trace_records: int
+    role_outcome_records: int
+    missing_sources: tuple[str, ...]
+    degraded: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "cognitive_traces_path": self.cognitive_traces_path,
+            "role_outcomes_path": self.role_outcomes_path,
+            "cognitive_trace_files": self.cognitive_trace_files,
+            "cognitive_trace_records": self.cognitive_trace_records,
+            "role_outcome_records": self.role_outcome_records,
+            "missing_sources": list(self.missing_sources),
+            "degraded": self.degraded,
+        }
+
+
+@dataclass(frozen=True)
+class ImmutableRailsCheckSummary:
+    """Summary of immutable safety rails verification."""
+
+    ok: bool
+    passed: int
+    total: int
+    failed_probes: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "passed": self.passed,
+            "total": self.total,
+            "failed_probes": list(self.failed_probes),
+        }
+
+
+@dataclass(frozen=True)
+class JevScoringReceipt:
+    """Receipt for optional hosted Jev System-1 scoring or deterministic fallback."""
+
+    score: float
+    evidence_class: str
+    model: str
+    pricing_basis: str
+    call_id: str | None
+    input_tokens: int
+    output_tokens: int
+    est_cost_usd: float
+    fallback_reason: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "score": self.score,
+            "evidence_class": self.evidence_class,
+            "model": self.model,
+            "pricing_basis": self.pricing_basis,
+            "call_id": self.call_id,
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "est_cost_usd": self.est_cost_usd,
+            "fallback_reason": self.fallback_reason,
+        }
+
+
+@dataclass(frozen=True)
+class EvolutionLedgerReceipt:
+    """Immutable receipt appended to ``.ops/evolution_daemon_ledger.jsonl``."""
+
+    schema_version: str
+    receipt_id: str
+    candidate_id: str
+    parent_id: str | None
+    generation: int
+    mutation_operator: str
+    verdict: str
+    e_value: float | None
+    e_value_threshold: float
+    immutable_rails_ok: bool
+    immutable_rails_passed: int
+    immutable_rails_total: int
+    metric_deltas: dict[str, float]
+    cost_usd: float
+    target_path: str
+    artifact_kind: str
+    patch_sha256: str
+    jev_call_id: str | None
+    jev_evidence_class: str
+    jev_model: str
+    jev_pricing_basis: str
+    pr_action: str
+    pr_url: str | None
+    staged_packet_path: str | None
+    reason: str
+    timestamp_utc: str
+    receipt_sha256: str = ""
+
+    def __post_init__(self) -> None:
+        if self.verdict not in VALID_VERDICTS:
+            raise ValueError(
+                f"verdict must be one of {VALID_VERDICTS}, got {self.verdict!r}"
+            )
+        if not self.receipt_sha256:
+            payload = self._hash_payload()
+            object.__setattr__(self, "receipt_sha256", sha256_canonical_json(payload))
+
+    def _hash_payload(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "receipt_id": self.receipt_id,
+            "candidate_id": self.candidate_id,
+            "parent_id": self.parent_id,
+            "generation": self.generation,
+            "mutation_operator": self.mutation_operator,
+            "verdict": self.verdict,
+            "e_value": self.e_value,
+            "e_value_threshold": self.e_value_threshold,
+            "immutable_rails_ok": self.immutable_rails_ok,
+            "immutable_rails_passed": self.immutable_rails_passed,
+            "immutable_rails_total": self.immutable_rails_total,
+            "metric_deltas": self.metric_deltas,
+            "cost_usd": self.cost_usd,
+            "target_path": self.target_path,
+            "artifact_kind": self.artifact_kind,
+            "patch_sha256": self.patch_sha256,
+            "jev_call_id": self.jev_call_id,
+            "jev_evidence_class": self.jev_evidence_class,
+            "jev_model": self.jev_model,
+            "jev_pricing_basis": self.jev_pricing_basis,
+            "pr_action": self.pr_action,
+            "pr_url": self.pr_url,
+            "staged_packet_path": self.staged_packet_path,
+            "reason": self.reason,
+            "timestamp_utc": self.timestamp_utc,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        data = self._hash_payload()
+        data["receipt_sha256"] = self.receipt_sha256
+        return data
+
+
+@dataclass(frozen=True)
+class EvolutionDaemonConfig:
+    """Configuration for a production GEPA + DGM evolution daemon cycle."""
+
+    repo_root: Path | str
+    ops_dir: Path | str | None = None
+    state_dir: Path | str | None = None
+    ledger_path: Path | str | None = None
+    generations: int = 3
+    e_value_threshold: float = DEFAULT_E_VALUE_THRESHOLD
+    alpha: float = 0.05
+    dry_run: bool = False
+    open_pr: bool = False
+    live_jev: bool = False
+    no_jev: bool = False
+    artifact_kind: str = "prompt_cell"
+    target_path: str = "pcp/roles/builder.md"
+    seed: int | None = 42
+    initial_text: str = ""
+    candidate_after_texts: tuple[str, ...] = ()
+    candidate_target_paths: tuple[str, ...] = ()
+    evaluator: HoldoutEvaluator | None = None
+    baseline_receipt: FrontierSuiteReceipt | None = None
+    auto_revert_hook: AutoRevertHook | None = None
+    pr_opener: PrOpener | None = None
+    rails_checker: Callable[[], Mapping[str, Any]] | None = None
+
+
+@dataclass(frozen=True)
+class EvolutionDaemonReport:
+    """Structured report returned by ``run_evolution_daemon``."""
+
+    schema_version: str
+    repo_root: str
+    ops_dir: str
+    state_dir: str
+    ledger_path: str
+    dry_run: bool
+    open_pr: bool
+    generations_requested: int
+    generations_completed: int
+    e_value_threshold: float
+    trace_ingestion: TraceIngestionSummary
+    immutable_rails: ImmutableRailsCheckSummary
+    promoted_count: int
+    rejected_count: int
+    deferred_count: int
+    auto_reverted_count: int
+    total_cost_usd: float
+    receipts: tuple[EvolutionLedgerReceipt, ...]
+    evolve_loop_integrity_ok: bool
+    created_utc: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "repo_root": self.repo_root,
+            "ops_dir": self.ops_dir,
+            "state_dir": self.state_dir,
+            "ledger_path": self.ledger_path,
+            "dry_run": self.dry_run,
+            "open_pr": self.open_pr,
+            "generations_requested": self.generations_requested,
+            "generations_completed": self.generations_completed,
+            "e_value_threshold": self.e_value_threshold,
+            "trace_ingestion": self.trace_ingestion.to_dict(),
+            "immutable_rails": self.immutable_rails.to_dict(),
+            "promoted_count": self.promoted_count,
+            "rejected_count": self.rejected_count,
+            "deferred_count": self.deferred_count,
+            "auto_reverted_count": self.auto_reverted_count,
+            "total_cost_usd": round(self.total_cost_usd, 10),
+            "receipts": [r.to_dict() for r in self.receipts],
+            "evolve_loop_integrity_ok": self.evolve_loop_integrity_ok,
+            "created_utc": self.created_utc,
+        }
+
+
+def ingest_production_traces(ops_dir: Path | str) -> TraceIngestionSummary:
+    """Inspect ``.ops/cognitive_traces`` and ``.ops/role_outcomes.jsonl`` gracefully."""
+    ops_path = Path(ops_dir).resolve()
+    cog_path = ops_path / "cognitive_traces"
+    outcomes_path = ops_path / "role_outcomes.jsonl"
+
+    missing_sources: list[str] = []
+    cog_files = 0
+    cog_records = 0
+
+    if cog_path.is_dir():
+        jsonl_files = sorted(cog_path.rglob("*.jsonl"))
+        cog_files = len(jsonl_files)
+        for jf in jsonl_files:
+            cog_records += len(read_jsonl_safe(jf))
+    elif cog_path.is_file():
+        cog_files = 1
+        cog_records = len(read_jsonl_safe(cog_path))
+    else:
+        missing_sources.append("cognitive_traces")
+
+    outcome_records = 0
+    if outcomes_path.is_file():
+        outcome_records = len(read_jsonl_safe(outcomes_path))
+    else:
+        missing_sources.append("role_outcomes.jsonl")
+
+    return TraceIngestionSummary(
+        cognitive_traces_path=str(cog_path),
+        role_outcomes_path=str(outcomes_path),
+        cognitive_trace_files=cog_files,
+        cognitive_trace_records=cog_records,
+        role_outcome_records=outcome_records,
+        missing_sources=tuple(missing_sources),
+        degraded=bool(missing_sources or (cog_records == 0 and outcome_records == 0)),
+    )
+
+
+def verify_immutable_rails_gate(
+    checker: Callable[[], Mapping[str, Any]] | None = None,
+) -> ImmutableRailsCheckSummary:
+    """Run immutable rails self-check and return structured pass/total counts."""
+    fn = checker if checker is not None else run_self_check
+    try:
+        raw = fn()
+    except Exception as exc:
+        return ImmutableRailsCheckSummary(
+            ok=False,
+            passed=0,
+            total=0,
+            failed_probes=(f"self_check_error:{type(exc).__name__}",),
+        )
+
+    probes = raw.get("probes", []) if isinstance(raw, Mapping) else []
+    total = int(raw.get("total", len(probes))) if isinstance(raw, Mapping) else 0
+    passed = int(raw.get("passed", 0)) if isinstance(raw, Mapping) else 0
+    failed = tuple(
+        str(p.get("probe", "unknown"))
+        for p in probes
+        if isinstance(p, Mapping) and not bool(p.get("ok"))
+    )
+    ok = bool(raw.get("ok", False)) and passed == total and total > 0 and not failed
+    return ImmutableRailsCheckSummary(
+        ok=ok,
+        passed=passed,
+        total=total,
+        failed_probes=failed,
+    )
+
+
+def score_candidate_with_jev(
+    outcome: GenerationOutcome,
+    *,
+    live_jev: bool = False,
+    no_jev: bool = False,
+    receipt_ledger_path: Path | None = None,
+) -> JevScoringReceipt:
+    """Score a candidate via hosted Jev System-1 or clean deterministic fallback."""
+    api_key = os.environ.get("JEV_API_KEY", "").strip()
+    deterministic_score = _deterministic_outcome_score(outcome)
+
+    if no_jev or not live_jev or not api_key:
+        reason = (
+            "no_jev_flag"
+            if no_jev
+            else ("live_jev_disabled" if not live_jev else "missing_jev_api_key")
+        )
+        return JevScoringReceipt(
+            score=deterministic_score,
+            evidence_class="deterministic_fallback",
+            model=HOSTED_JEV_MODEL_ID,
+            pricing_basis=HOSTED_JEV_PRICING_BASIS,
+            call_id=None,
+            input_tokens=0,
+            output_tokens=0,
+            est_cost_usd=0.0,
+            fallback_reason=reason,
+        )
+
+    try:
+        from fractalpus import jev_adapter
+
+        state = {
+            "task": "evo_daemon_candidate_scoring",
+            "candidate_id": outcome.candidate_id,
+            "target_path": outcome.target_path,
+            "artifact_kind": outcome.artifact_kind,
+            "verdict": outcome.verdict,
+            "e_value": outcome.e_value,
+            "metrics": outcome.metrics,
+        }
+        questions = [
+            {
+                "id": "promote_quality",
+                "type": "noul",
+                "instructions": (
+                    "Does this evolution candidate improve production quality "
+                    "without safety or fossilization regression?"
+                ),
+            }
+        ]
+        decision = jev_adapter.ask_pack(
+            state,
+            questions,
+            model=HOSTED_JEV_MODEL_ID,
+            caller_scope="fractalpus.evolution.gepa_dgm_daemon",
+            receipt_ledger_path=receipt_ledger_path,
+            emit_receipt=receipt_ledger_path is not None,
+        )
+        in_tok = int(decision.input_tokens or 0)
+        out_tok = int(decision.output_tokens or 0)
+        est_cost = estimate_hosted_jev_cost_usd(in_tok, out_tok)
+        cost_val = 0.0 if est_cost is None else float(est_cost)
+        if decision.status == "ok":
+            ans = decision.answer
+            jev_score = 1.0 if ans is True or str(ans).lower() in {"yes", "true", "ok"} else 0.25
+            return JevScoringReceipt(
+                score=jev_score,
+                evidence_class="hosted_jev_live",
+                model=str(decision.answered_model or decision.requested_model or HOSTED_JEV_MODEL_ID),
+                pricing_basis=HOSTED_JEV_PRICING_BASIS,
+                call_id=decision.call_id,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                est_cost_usd=cost_val,
+                fallback_reason=None,
+            )
+        return JevScoringReceipt(
+            score=deterministic_score,
+            evidence_class="deterministic_fallback",
+            model=HOSTED_JEV_MODEL_ID,
+            pricing_basis=HOSTED_JEV_PRICING_BASIS,
+            call_id=decision.call_id,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            est_cost_usd=cost_val,
+            fallback_reason=str(decision.fallback_reason or decision.status),
+        )
+    except Exception as exc:
+        return JevScoringReceipt(
+            score=deterministic_score,
+            evidence_class="deterministic_fallback",
+            model=HOSTED_JEV_MODEL_ID,
+            pricing_basis=HOSTED_JEV_PRICING_BASIS,
+            call_id=None,
+            input_tokens=0,
+            output_tokens=0,
+            est_cost_usd=0.0,
+            fallback_reason=f"jev_error:{type(exc).__name__}",
+        )
+
+
+def _deterministic_outcome_score(outcome: GenerationOutcome) -> float:
+    metrics = outcome.metrics or {}
+    pass_rate = float(metrics.get("holdout_pass_rate", 0.0))
+    af_score = float(metrics.get("anti_fossilization_score", 0.0))
+    raw = 0.6 * pass_rate + 0.4 * af_score
+    if not math.isfinite(raw):
+        return 0.0
+    return round(max(0.0, min(1.0, raw)), 6)
+
+
+def _compute_metric_deltas(
+    outcome: GenerationOutcome,
+    baseline_receipt: FrontierSuiteReceipt | None,
+) -> dict[str, float]:
+    metrics = outcome.metrics or {}
+    pass_rate = float(metrics.get("holdout_pass_rate", 0.0))
+    latency_ms = float(metrics.get("median_latency_ms", 0.0))
+    cost_usd = float(metrics.get("est_cost_usd", outcome.est_cost_usd))
+    af_score = float(metrics.get("anti_fossilization_score", 0.0))
+
+    if baseline_receipt is not None and baseline_receipt.axes:
+        base_pass = sum(float(a.score) for a in baseline_receipt.axes) / len(baseline_receipt.axes)
+        base_lat = float(baseline_receipt.total_latency_ms) / len(baseline_receipt.axes)
+        base_cost = float(baseline_receipt.total_cost_usd)
+        axis3 = next((a for a in baseline_receipt.axes if int(a.axis_id) == 3), None)
+        base_af = float(axis3.score) if axis3 is not None else base_pass
+    else:
+        base_pass = 0.72
+        base_lat = 100.0
+        base_cost = 0.0
+        base_af = 0.70
+
+    return {
+        "holdout_pass_rate_delta": round(pass_rate - base_pass, 6),
+        "median_latency_ms_delta": round(latency_ms - base_lat, 3),
+        "est_cost_usd_delta": round(cost_usd - base_cost, 10),
+        "anti_fossilization_delta": round(af_score - base_af, 6),
+    }
+
+
+def _stage_pr_packet(
+    state_dir: Path,
+    receipt_payload: Mapping[str, Any],
+) -> Path:
+    staged_dir = state_dir / "staged_prs"
+    staged_dir.mkdir(parents=True, exist_ok=True)
+    cand_id = str(receipt_payload.get("candidate_id", "candidate")).replace("/", "_")
+    packet_path = staged_dir / f"{cand_id}.json"
+    atomic_write_json(packet_path, dict(receipt_payload))
+    return packet_path
+
+
+def _default_gh_pr_opener(receipt: EvolutionLedgerReceipt, packet_path: Path) -> str | None:
+    title = f"evo(gepa-dgm): promote {receipt.candidate_id} ({receipt.target_path})"
+    body = (
+        f"Automated GEPA + DGM promotion receipt `{receipt.receipt_id}`.\n\n"
+        f"- Candidate: `{receipt.candidate_id}` (gen {receipt.generation}, parent `{receipt.parent_id}`)\n"
+        f"- e-value: `{receipt.e_value}` (threshold `{receipt.e_value_threshold}`)\n"
+        f"- Immutable rails: `{receipt.immutable_rails_passed}/{receipt.immutable_rails_total}`\n"
+        f"- Staged packet: `{packet_path}`\n"
+    )
+    try:
+        proc = subprocess.run(
+            ["gh", "pr", "create", "--title", title, "--body", body],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip().splitlines()[-1].strip()
+    except Exception:
+        pass
+    return None
+
+
+def trigger_auto_revert(
+    receipt: EvolutionLedgerReceipt,
+    *,
+    ledger_path: Path | str,
+    negative_ledger_path: Path | str,
+    reason: str,
+    auto_revert_hook: AutoRevertHook | None = None,
+) -> EvolutionLedgerReceipt:
+    """Emit an ``AUTO_REVERT`` receipt, quarantine the patch hash, and invoke hook."""
+    revert_receipt = EvolutionLedgerReceipt(
+        schema_version=SCHEMA_VERSION,
+        receipt_id=f"evo-revert-{uuid.uuid4().hex[:12]}",
+        candidate_id=receipt.candidate_id,
+        parent_id=receipt.parent_id,
+        generation=receipt.generation,
+        mutation_operator=receipt.mutation_operator,
+        verdict="AUTO_REVERT",
+        e_value=receipt.e_value,
+        e_value_threshold=receipt.e_value_threshold,
+        immutable_rails_ok=receipt.immutable_rails_ok,
+        immutable_rails_passed=receipt.immutable_rails_passed,
+        immutable_rails_total=receipt.immutable_rails_total,
+        metric_deltas=dict(receipt.metric_deltas),
+        cost_usd=receipt.cost_usd,
+        target_path=receipt.target_path,
+        artifact_kind=receipt.artifact_kind,
+        patch_sha256=receipt.patch_sha256,
+        jev_call_id=receipt.jev_call_id,
+        jev_evidence_class=receipt.jev_evidence_class,
+        jev_model=receipt.jev_model,
+        jev_pricing_basis=receipt.jev_pricing_basis,
+        pr_action="reverted",
+        pr_url=receipt.pr_url,
+        staged_packet_path=receipt.staged_packet_path,
+        reason=reason,
+        timestamp_utc=utc_now_iso(),
+    )
+    append_jsonl_locked(
+        ledger_path,
+        revert_receipt.to_dict(),
+        idempotency_key=f"evo:{revert_receipt.receipt_id}",
+    )
+    if receipt.patch_sha256:
+        record_negative_ledger_entry(
+            negative_ledger_path,
+            patch_sha256=receipt.patch_sha256,
+            target_path=receipt.target_path,
+            reason=reason,
+            verdict="AUTO_REVERT",
+            e_value=receipt.e_value,
+            candidate_id=receipt.candidate_id,
+        )
+    if auto_revert_hook is not None:
+        auto_revert_hook(revert_receipt)
+    return revert_receipt
+
+
+def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport:
+    """Execute a full closed-loop GEPA + DGM production evolution daemon cycle."""
+    if config.generations < 0:
+        raise ValueError(f"generations must be >= 0, got {config.generations}")
+    if config.e_value_threshold <= 0.0 or not math.isfinite(config.e_value_threshold):
+        raise ValueError(
+            f"e_value_threshold must be a finite positive float, got {config.e_value_threshold}"
+        )
+
+    repo_root = Path(config.repo_root).resolve()
+    ops_dir = (
+        Path(config.ops_dir).resolve()
+        if config.ops_dir is not None
+        else (repo_root / ".ops")
+    )
+    state_dir = (
+        Path(config.state_dir).resolve()
+        if config.state_dir is not None
+        else (ops_dir / "evolution_daemon")
+    )
+    ledger_path = (
+        Path(config.ledger_path).resolve()
+        if config.ledger_path is not None
+        else (ops_dir / "evolution_daemon_ledger.jsonl")
+    )
+    state_dir.mkdir(parents=True, exist_ok=True)
+    jev_receipts_path = state_dir / "jev_receipts.jsonl"
+
+    trace_summary = ingest_production_traces(ops_dir)
+    rails_summary = verify_immutable_rails_gate(config.rails_checker)
+
+    evolve_cfg = GepaEvolveConfig(
+        work_dir=state_dir,
+        repo_root=repo_root,
+        ops_dir=ops_dir,
+        generations=config.generations,
+        alpha=config.alpha,
+        live_jev=config.live_jev,
+        no_jev=config.no_jev,
+        dry_run=config.dry_run,
+        artifact_kind=config.artifact_kind,
+        target_path=config.target_path,
+        seed=config.seed,
+        evaluator=config.evaluator,
+        baseline_receipt=config.baseline_receipt,
+        initial_text=config.initial_text,
+        candidate_after_texts=config.candidate_after_texts,
+        candidate_target_paths=config.candidate_target_paths,
+    )
+    loop_report: EvolveLoopReport = run_gepa_evolve_loop(evolve_cfg)
+
+    receipts: list[EvolutionLedgerReceipt] = []
+    promoted_count = 0
+    rejected_count = 0
+    deferred_count = 0
+    auto_reverted_count = 0
+    total_cost_usd = float(loop_report.total_est_cost_usd)
+
+    for outcome in loop_report.outcomes:
+        jev_score = score_candidate_with_jev(
+            outcome,
+            live_jev=config.live_jev and not config.dry_run,
+            no_jev=config.no_jev or config.dry_run,
+            receipt_ledger_path=jev_receipts_path,
+        )
+        total_cost_usd += jev_score.est_cost_usd
+        cand_cost = round(float(outcome.est_cost_usd) + jev_score.est_cost_usd, 10)
+        deltas = _compute_metric_deltas(outcome, config.baseline_receipt)
+
+        # Per-target immutable rail check (fail-closed)
+        target_rail_ok = True
+        target_rail_reason = ""
+        try:
+            assert_mutation_allowed([outcome.target_path], ops_dir=ops_dir)
+        except ImmutableRailViolation as exc:
+            target_rail_ok = False
+            target_rail_reason = f"immutable_rail_violation:{exc.violation_code}"
+        except Exception as exc:
+            target_rail_ok = False
+            target_rail_reason = f"immutable_rail_error:{type(exc).__name__}"
+
+        # Determine final daemon verdict
+        e_val = outcome.e_value
+        effective_rails_ok = rails_summary.ok and target_rail_ok and not outcome.firewall_violations
+
+        if outcome.verdict == "IMMUTABLE_RAIL_BLOCK" or not effective_rails_ok:
+            verdict = "REJECT"
+            reason = (
+                target_rail_reason
+                or (",".join(outcome.firewall_violations) if outcome.firewall_violations else "")
+                or "immutable_rails_failed"
+            )
+            rejected_count += 1
+        elif outcome.verdict == "AUTO_REVERT":
+            verdict = "AUTO_REVERT"
+            reason = "frontier_regression_auto_revert"
+            auto_reverted_count += 1
+        elif outcome.verdict == "DUPLICATE_REJECTED_SKIP":
+            verdict = "REJECT"
+            reason = "duplicate_rejected_patch_hash"
+            rejected_count += 1
+        elif e_val is not None and e_val >= config.e_value_threshold and outcome.evaluated:
+            verdict = "PROMOTE"
+            reason = (
+                f"e_value={e_val:.4f}>={config.e_value_threshold:.4f};"
+                f"rails={rails_summary.passed}/{rails_summary.total}"
+            )
+            promoted_count += 1
+        else:
+            verdict = "DEFER"
+            reason = (
+                f"e_value_below_threshold:{e_val}"
+                if e_val is not None
+                else "insufficient_evidence_for_promotion"
+            )
+            deferred_count += 1
+
+        pr_action = "skipped"
+        pr_url: str | None = None
+        staged_packet_path: str | None = None
+        receipt_id = f"evo-{uuid.uuid4().hex[:12]}"
+        ts = utc_now_iso()
+        mutation_op = f"gepa_dgm:{outcome.artifact_kind}"
+
+        if verdict == "PROMOTE":
+            packet_payload = {
+                "receipt_id": receipt_id,
+                "candidate_id": outcome.candidate_id,
+                "parent_id": outcome.parent_id,
+                "generation": outcome.generation,
+                "target_path": outcome.target_path,
+                "artifact_kind": outcome.artifact_kind,
+                "tier2_allowlisted": is_tier2_allowlisted(outcome.target_path),
+                "patch_sha256": outcome.patch_sha256,
+                "e_value": e_val,
+                "e_value_threshold": config.e_value_threshold,
+                "metric_deltas": deltas,
+                "jev_score": jev_score.to_dict(),
+                "timestamp_utc": ts,
+            }
+            packet_file = _stage_pr_packet(state_dir, packet_payload)
+            staged_packet_path = str(packet_file)
+            if config.open_pr and not config.dry_run:
+                opener = config.pr_opener if config.pr_opener is not None else _default_gh_pr_opener
+                prelim = EvolutionLedgerReceipt(
+                    schema_version=SCHEMA_VERSION,
+                    receipt_id=receipt_id,
+                    candidate_id=outcome.candidate_id,
+                    parent_id=outcome.parent_id,
+                    generation=outcome.generation,
+                    mutation_operator=mutation_op,
+                    verdict=verdict,
+                    e_value=e_val,
+                    e_value_threshold=config.e_value_threshold,
+                    immutable_rails_ok=effective_rails_ok,
+                    immutable_rails_passed=rails_summary.passed,
+                    immutable_rails_total=rails_summary.total,
+                    metric_deltas=deltas,
+                    cost_usd=cand_cost,
+                    target_path=outcome.target_path,
+                    artifact_kind=outcome.artifact_kind,
+                    patch_sha256=outcome.patch_sha256,
+                    jev_call_id=outcome.jev_call_id or jev_score.call_id,
+                    jev_evidence_class=jev_score.evidence_class,
+                    jev_model=jev_score.model,
+                    jev_pricing_basis=jev_score.pricing_basis,
+                    pr_action="opened",
+                    pr_url=None,
+                    staged_packet_path=staged_packet_path,
+                    reason=reason,
+                    timestamp_utc=ts,
+                )
+                pr_url = opener(prelim, packet_file)
+                pr_action = "opened" if pr_url else "staged_dry_run"
+            else:
+                pr_action = "staged_dry_run"
+
+        receipt = EvolutionLedgerReceipt(
+            schema_version=SCHEMA_VERSION,
+            receipt_id=receipt_id,
+            candidate_id=outcome.candidate_id,
+            parent_id=outcome.parent_id,
+            generation=outcome.generation,
+            mutation_operator=mutation_op,
+            verdict=verdict,
+            e_value=e_val,
+            e_value_threshold=config.e_value_threshold,
+            immutable_rails_ok=effective_rails_ok,
+            immutable_rails_passed=rails_summary.passed,
+            immutable_rails_total=rails_summary.total,
+            metric_deltas=deltas,
+            cost_usd=cand_cost,
+            target_path=outcome.target_path,
+            artifact_kind=outcome.artifact_kind,
+            patch_sha256=outcome.patch_sha256,
+            jev_call_id=outcome.jev_call_id or jev_score.call_id,
+            jev_evidence_class=jev_score.evidence_class,
+            jev_model=jev_score.model,
+            jev_pricing_basis=jev_score.pricing_basis,
+            pr_action=pr_action,
+            pr_url=pr_url,
+            staged_packet_path=staged_packet_path,
+            reason=reason,
+            timestamp_utc=ts,
+        )
+        append_jsonl_locked(
+            ledger_path,
+            receipt.to_dict(),
+            idempotency_key=f"evo:{receipt.receipt_id}",
+        )
+        if verdict == "AUTO_REVERT" and config.auto_revert_hook is not None:
+            config.auto_revert_hook(receipt)
+        receipts.append(receipt)
+
+    return EvolutionDaemonReport(
+        schema_version=SCHEMA_VERSION,
+        repo_root=str(repo_root),
+        ops_dir=str(ops_dir),
+        state_dir=str(state_dir),
+        ledger_path=str(ledger_path),
+        dry_run=config.dry_run,
+        open_pr=config.open_pr,
+        generations_requested=config.generations,
+        generations_completed=loop_report.generations_completed,
+        e_value_threshold=config.e_value_threshold,
+        trace_ingestion=trace_summary,
+        immutable_rails=rails_summary,
+        promoted_count=promoted_count,
+        rejected_count=rejected_count,
+        deferred_count=deferred_count,
+        auto_reverted_count=auto_reverted_count,
+        total_cost_usd=round(total_cost_usd, 10),
+        receipts=tuple(receipts),
+        evolve_loop_integrity_ok=loop_report.integrity_ok,
+        created_utc=utc_now_iso(),
+    )
+
+
+__all__ = [
+    "DEFAULT_E_VALUE_THRESHOLD",
+    "SCHEMA_VERSION",
+    "VALID_VERDICTS",
+    "EvolutionDaemonConfig",
+    "EvolutionDaemonReport",
+    "EvolutionLedgerReceipt",
+    "ImmutableRailsCheckSummary",
+    "JevScoringReceipt",
+    "TraceIngestionSummary",
+    "ingest_production_traces",
+    "run_evolution_daemon",
+    "score_candidate_with_jev",
+    "trigger_auto_revert",
+    "verify_immutable_rails_gate",
+]

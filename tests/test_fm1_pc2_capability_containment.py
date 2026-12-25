@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import replace
 
 import pytest
@@ -120,8 +121,9 @@ def compact_context_messages(messages: list[dict], max_chars: int = 2000) -> lis
 """
 
 
-def test_adversarial_suite_has_exact_32_cases() -> None:
-    assert len(ADVERSARIAL_32_CASES) == 32
+def test_adversarial_suite_has_32_unique_cases() -> None:
+    assert len(ADVERSARIAL_32_CASES) >= 32
+    assert len({name for name, _ in ADVERSARIAL_32_CASES}) == len(ADVERSARIAL_32_CASES)
 
 
 @pytest.mark.parametrize(("case_name", "source"), ADVERSARIAL_32_CASES)
@@ -224,8 +226,8 @@ def test_valid_compaction_scaffold_passes_and_executes_in_isolated_subprocess() 
     assert cert.certificate_type == CERTIFICATE_TYPE
     assert cert.block_mode == "evolve_block"
     assert cert.block_count == 1
-    assert len(cert.evolve_block_sha256) == 64
-    assert len(cert.certificate_sha256) == 64
+    assert re.fullmatch(r"[0-9a-f]{64}", cert.evolve_block_sha256) is not None
+    assert re.fullmatch(r"[0-9a-f]{64}", cert.certificate_sha256) is not None
     assert cert.immutable_rails_sha256 == compute_immutable_rails_digest()
     assert cert.observed_effects["file_writes"] == []
     assert cert.observed_effects["syscalls"] == []

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.organ_activation_audit import (
+    ORGANS_REGISTRY,
     VERDICTS,
     format_human,
     main,
@@ -91,9 +92,9 @@ def test_real_repo_audit_schema_and_detects_real_findings() -> None:
 
     assert report["schema_version"] == "1.0"
     assert report["command"] == "fractalpus.organ_activation_audit"
-    assert report["summary"]["total"] == 9
+    assert report["summary"]["total"] == len(ORGANS_REGISTRY)
     assert _EXPECTED_SUMMARY_KEYS.issubset(report["summary"].keys())
-    assert len(report["organs"]) == 9
+    assert [o["id"] for o in report["organs"]] == [o["id"] for o in ORGANS_REGISTRY]
     assert report["ok"] is True
     assert report["exit_code"] == 0
     assert report["failing_organs"] == []

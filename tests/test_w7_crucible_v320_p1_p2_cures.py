@@ -1527,7 +1527,10 @@ def test_w7_2b_clean_pythonpath_subprocess_rsi_and_jev_dry_run(tmp_path: Path) -
 
 
 def test_w7_1736_probe_specs_nominal_budget_sum_preserved() -> None:
-    assert len(live_probes.PROBE_SPECS) == 24
+    probe_ids = [spec.id for spec in live_probes.PROBE_SPECS]
+    assert probe_ids
+    assert len(probe_ids) == len(set(probe_ids))
+    assert all(spec.budget_ms > 0 for spec in live_probes.PROBE_SPECS)
     assert sum(spec.budget_ms for spec in live_probes.PROBE_SPECS) == 1920
 
 

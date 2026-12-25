@@ -34,6 +34,22 @@ from fractalpus.eval_firewall import SymmetricEProcess
 
 SCHEMA_VERSION = "2.0"
 DEFAULT_ALPHA = 0.05
+
+__all__ = [
+    "AxisSpec",
+    "AxisVerdict",
+    "ConfidenceSequence",
+    "ConfidenceSequenceState",
+    "DEFAULT_ALPHA",
+    "GateDecision",
+    "GateVerdictReceipt",
+    "MultiMetricEValueGateV2",
+    "PairedBettingMartingale",
+    "SCHEMA_VERSION",
+    "default_canonical_axes",
+    "ingest_singularity_pair",
+]
+
 _LOG_EXP_CAP = 700.0
 _ONS_STEP_COEFF = 2.0 / (2.0 - math.log(3.0))
 _BET_CAP_FRACTION = 0.75

@@ -5,7 +5,7 @@ CI providers/workflows, canonical build/test/lint/typecheck commands, primary
 stack summary, and suggested project rules without executing arbitrary repo code.
 
 CLI usage:
-    python -B scripts/repo_profiler.py [--repo PATH] [--json] [--summary]
+    python -B scripts/repo_profiler.py [--repo PATH] [--json] [--summary] [--pre-pr-plan]
 """
 from __future__ import annotations
 
@@ -558,6 +558,91 @@ def detect_github_repo(repo_dir: str | Path) -> str | None:
     if proc.returncode != 0:
         return None
     return parse_github_remote(proc.stdout.strip())
+
+
+_PRE_PR_STAGES: tuple[str, ...] = ("lint", "typecheck", "test", "build")
+_MACHINE_LOCAL_WIN_RE = re.compile(r"[A-Za-z]:(?:\\{1,2}|/)Users(?:\\{1,2}|/)", re.IGNORECASE)
+_MACHINE_LOCAL_POSIX_RE = re.compile(r"(?:^|[\s'\"=])/(?:Users|home)/", re.IGNORECASE)
+_FRACTALPUS_DRIVE_RE = re.compile(r"[A-Za-z]:(?:\\{1,2}|/)fractalpus(?=$|[\\/])", re.IGNORECASE)
+_FRACTALPUS_ORG_BUS_RE = re.compile(r"scripts(?:\\{1,2}|/)org_bus\.py", re.IGNORECASE)
+_FRACTALPUS_INTERNAL_SCRIPTS: tuple[str, ...] = (
+    "borax_stub_audit.py",
+    "anti_theater_guard.py",
+    "check_public_hygiene.py",
+    "oss_shield_check.py",
+)
+
+
+def is_fractalpus_repo(repo_root: str | Path) -> bool:
+    """Return True only when repo_root is the Fractalpus repository itself."""
+    root = Path(repo_root).expanduser().resolve()
+    plugin_json = root / "plugin.json"
+    if not plugin_json.is_file():
+        return False
+    data = _read_json_safe(plugin_json)
+    if not data or str(data.get("name") or "").strip().lower() != "fractalpus":
+        return False
+    return (
+        (root / "fractalpus" / "_build_backend.py").is_file()
+        or (root / "scripts" / "org_bus.py").is_file()
+    )
+
+
+def _is_leaked_command(cmd: str, *, is_self: bool) -> bool:
+    if _MACHINE_LOCAL_WIN_RE.search(cmd) or _MACHINE_LOCAL_POSIX_RE.search(cmd):
+        return True
+    if not is_self:
+        if _FRACTALPUS_DRIVE_RE.search(cmd) or _FRACTALPUS_ORG_BUS_RE.search(cmd):
+            return True
+        lower_cmd = cmd.lower()
+        if any(script in lower_cmd for script in _FRACTALPUS_INTERNAL_SCRIPTS):
+            return True
+    return False
+
+
+def build_pre_pr_verify_plan(
+    profile: dict[str, Any],
+    *,
+    is_self: bool = False,
+) -> dict[str, Any]:
+    """Build a deterministic, stack-adaptive pre-PR verification plan."""
+    raw_cmds = profile.get("commands") if isinstance(profile.get("commands"), dict) else {}
+    raw_pkgs = profile.get("packages") if isinstance(profile.get("packages"), list) else []
+
+    steps: list[dict[str, Any]] = []
+    commands: list[str] = []
+    seen: set[str] = set()
+
+    for stage in _PRE_PR_STAGES:
+        stage_set: set[str] = set()
+        stage_vals = raw_cmds.get(stage)
+        if isinstance(stage_vals, list):
+            for item in stage_vals:
+                if isinstance(item, str):
+                    cmd = item.strip()
+                    if cmd and not _is_leaked_command(cmd, is_self=is_self):
+                        stage_set.add(cmd)
+        pkg_key = f"{stage}_cmd"
+        for pkg in raw_pkgs:
+            if isinstance(pkg, dict):
+                item = pkg.get(pkg_key)
+                if isinstance(item, str):
+                    cmd = item.strip()
+                    if cmd and not _is_leaked_command(cmd, is_self=is_self):
+                        stage_set.add(cmd)
+        for cmd in sorted(stage_set):
+            if cmd not in seen:
+                seen.add(cmd)
+                steps.append({"stage": stage, "command": cmd, "required": True})
+                commands.append(cmd)
+
+    return {
+        "schema_version": "1.0",
+        "is_fractalpus_self": bool(is_self),
+        "primary_stack": str(profile.get("primary_stack") or "Generic"),
+        "steps": steps,
+        "commands": commands,
+    }
 
 
 def _detect_ci(root: Path) -> dict[str, list[str]]:
@@ -1491,6 +1576,16 @@ def profile_repo(repo_root: str | Path, *, max_depth: int = 3) -> dict[str, Any]
         ci=ci,
     )
 
+    is_self = is_fractalpus_repo(root)
+    pre_pr_verify = build_pre_pr_verify_plan(
+        {
+            "primary_stack": primary_stack,
+            "commands": commands,
+            "packages": packages,
+        },
+        is_self=is_self,
+    )
+
     return {
         "repo_root": root.as_posix(),
         "repo_name": root.name,
@@ -1506,6 +1601,8 @@ def profile_repo(repo_root: str | Path, *, max_depth: int = 3) -> dict[str, Any]
         "risk_globs": risk_globs,
         "primary_stack": primary_stack,
         "suggested_rules": suggested_rules,
+        "is_fractalpus_self": is_self,
+        "pre_pr_verify": pre_pr_verify,
         "polyglot_onboarding": _preview_onboarding(root),
     }
 
@@ -1514,6 +1611,20 @@ def compact_profile_summary(profile: dict[str, Any]) -> dict[str, Any]:
     """Return a portable, machine-local-free profile subset for .ops/fractalpus.json."""
     mono = profile.get("monorepo") if isinstance(profile.get("monorepo"), dict) else {}
     cmds = profile.get("commands") if isinstance(profile.get("commands"), dict) else {}
+    raw_pre_pr = profile.get("pre_pr_verify")
+    if isinstance(raw_pre_pr, dict):
+        pre_pr_copy: dict[str, Any] = {
+            "schema_version": str(raw_pre_pr.get("schema_version") or "1.0"),
+            "is_fractalpus_self": bool(raw_pre_pr.get("is_fractalpus_self", False)),
+            "primary_stack": str(raw_pre_pr.get("primary_stack") or profile.get("primary_stack") or "Generic"),
+            "steps": [dict(s) for s in (raw_pre_pr.get("steps") or []) if isinstance(s, dict)],
+            "commands": [str(c) for c in (raw_pre_pr.get("commands") or []) if isinstance(c, str)],
+        }
+    else:
+        pre_pr_copy = build_pre_pr_verify_plan(
+            profile,
+            is_self=bool(profile.get("is_fractalpus_self", False)),
+        )
     return {
         "primary_stack": str(profile.get("primary_stack") or "Generic"),
         "languages": list(profile.get("languages") or []),
@@ -1532,6 +1643,7 @@ def compact_profile_summary(profile: dict[str, Any]) -> dict[str, Any]:
         },
         "packages": [dict(p) for p in (profile.get("packages") or []) if isinstance(p, dict)],
         "risk_globs": list(profile.get("risk_globs") or []),
+        "pre_pr_verify": pre_pr_copy,
     }
 
 
@@ -1568,6 +1680,10 @@ def render_project_pcp_md(profile: dict[str, Any]) -> str:
             lines.append(f"- **{label}:** {formatted}")
         else:
             lines.append(f"- **{label}:** *(none detected)*")
+    pre_pr = profile.get("pre_pr_verify") if isinstance(profile.get("pre_pr_verify"), dict) else {}
+    pre_pr_cmds = [str(c) for c in (pre_pr.get("commands") or []) if isinstance(c, str) and c.strip()]
+    if pre_pr_cmds:
+        lines.append(f"- **Pre-PR Verify:** {' -> '.join(f'`{cmd}`' for cmd in pre_pr_cmds)}")
 
     lines.extend(["", "## Repository Topology & Ops"])
     if monorepo.get("is_monorepo"):
@@ -1614,6 +1730,10 @@ def render_agents_project_rules(profile: dict[str, Any]) -> str:
         items = list(commands.get(key) or [])
         if items:
             lines.append(f"- **{label}:** {', '.join(f'`{cmd}`' for cmd in items)}")
+    pre_pr = profile.get("pre_pr_verify") if isinstance(profile.get("pre_pr_verify"), dict) else {}
+    pre_pr_cmds = [str(c) for c in (pre_pr.get("commands") or []) if isinstance(c, str) and c.strip()]
+    if pre_pr_cmds:
+        lines.append(f"- **Pre-PR Verify:** {' -> '.join(f'`{cmd}`' for cmd in pre_pr_cmds)}")
     for rule in rules:
         # Avoid repeating command bullets verbatim
         if rule.startswith(("Run tests before opening a PR:", "Keep linting green:", "Run typechecking for typed changes:", "Verify build passes cleanly:")):
@@ -1674,6 +1794,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-depth", type=int, default=3, help="Maximum directory scan depth (default: 3).")
     parser.add_argument("--json", action="store_true", help="Emit JSON profile to stdout.")
     parser.add_argument("--summary", action="store_true", help="Emit compact single-line JSON summary of key repo profile stats (<2KB).")
+    parser.add_argument("--pre-pr-plan", action="store_true", help="Emit deterministic stack-adaptive pre-PR verification plan JSON.")
     return parser
 
 
@@ -1685,7 +1806,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: repository path does not exist or is not a directory: {target}", file=sys.stderr)
         return 2
     profile = profile_repo(target, max_depth=args.max_depth)
-    if args.summary:
+    if args.pre_pr_plan:
+        print(json.dumps(profile["pre_pr_verify"], indent=2, ensure_ascii=False))
+    elif args.summary:
         emit_summary(_format_compact_summary(profile))
     elif args.json:
         print(json.dumps(profile, indent=2, ensure_ascii=False))

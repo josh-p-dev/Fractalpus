@@ -8,10 +8,12 @@ cold-repo health without false warnings.
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
 import shutil
+import sys
 from collections import deque
 from pathlib import Path
 from typing import Any, Callable
@@ -31,6 +33,64 @@ SKIP_DIRS: frozenset[str] = frozenset(
         ".tox",
     }
 )
+
+CONCURRENCY_TOPOLOGY_KEYS: tuple[str, ...] = (
+    "max_parallel_l1",
+    "max_parallel_l2_per_l1",
+    "max_parallel_l3_per_l2",
+    "max_subagents_per_l3",
+    "max_workers_per_l2",
+)
+
+DEFAULT_TOPOLOGY_CONCURRENCY: dict[str, int | None] = {
+    key: None for key in CONCURRENCY_TOPOLOGY_KEYS
+}
+
+DEFAULT_PLANNING_CONCURRENCY: dict[str, int | None] = {
+    "default_max_l2_per_l1": None,
+}
+
+_ALL_CONCURRENCY_KEYS: tuple[str, ...] = (
+    *CONCURRENCY_TOPOLOGY_KEYS,
+    "default_max_l2_per_l1",
+)
+
+GHOST_HANDS_GITIGNORE_PATTERNS: tuple[str, ...] = (
+    ".ops/",
+    ".ops/captures/",
+    "*.cul-capture.png",
+    "*.cul-capture.mp4",
+)
+
+DEFAULT_GHOST_HANDS_CONFIG: dict[str, Any] = {
+    "enabled": True,
+    "tier_a_autonomous": True,
+    "tier_b_require_human_confirm": True,
+    "hard_privacy_rail": True,
+    "captures_outside_git": True,
+    "capture_gitignore_patterns": list(GHOST_HANDS_GITIGNORE_PATTERNS),
+}
+
+_GHOST_HANDS_GITIGNORE_HEADER = "# Fractalpus Ghost Hands hard privacy rail"
+
+AGENT_RULE_CONTEXT_PATHS: tuple[str, ...] = (
+    "CLAUDE.md",
+    ".cursorrules",
+    ".windsurfrules",
+    ".cursor/rules",
+    ".clinerules",
+    "GEMINI.md",
+    ".github/copilot-instructions.md",
+)
+
+_BROWNFIELD_IGNORE_NAMES: frozenset[str] = frozenset(
+    {".git", ".ops", "AGENTS.md", ".gitignore"}
+) | SKIP_DIRS
+
+_GIT_OID_RE = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$")
+
+EXORCISE_COMMAND = "python -B -m fractalpus.exorcist"
+EXORCISE_SLASH_COMMAND = "/exorcise"
 
 _PYTHON_MANIFESTS: tuple[str, ...] = (
     "pyproject.toml",
@@ -395,11 +455,395 @@ def _build_disjoint_globs(stacks: list[dict[str, Any]]) -> dict[str, list[str]]:
     return globs
 
 
-def synthesize_ops_config(repo_path: Path) -> dict[str, Any]:
+def _resolve_git_dirs(repo_root: Path) -> tuple[Path, Path] | None:
+    """Return ``(git_dir, common_dir)`` for *repo_root*, handling worktree ``.git`` files."""
+    dot_git = repo_root / ".git"
+    try:
+        if dot_git.is_dir():
+            git_dir = dot_git
+        elif dot_git.is_file():
+            raw = _safe_read_text(dot_git).strip()
+            if not raw.lower().startswith("gitdir:"):
+                return None
+            target = Path(raw[7:].strip())
+            git_dir = target if target.is_absolute() else (repo_root / target).resolve()
+            if not git_dir.is_dir():
+                return None
+        else:
+            return None
+
+        common_dir = git_dir
+        commondir_file = git_dir / "commondir"
+        if commondir_file.is_file():
+            common_raw = _safe_read_text(commondir_file).strip()
+            if common_raw:
+                common_target = Path(common_raw)
+                resolved_common = (
+                    common_target if common_target.is_absolute() else (git_dir / common_target).resolve()
+                )
+                if resolved_common.is_dir():
+                    common_dir = resolved_common
+        return git_dir, common_dir
+    except OSError:
+        return None
+
+
+def _has_packed_ref(git_dirs: tuple[Path, ...], ref_name: str | None = None) -> bool:
+    """Return True if any ``packed-refs`` file contains *ref_name* or any branch head."""
+    for d in git_dirs:
+        packed = d / "packed-refs"
+        if not packed.is_file():
+            continue
+        for line in _safe_read_text(packed).splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or stripped.startswith("^"):
+                continue
+            parts = stripped.split(None, 1)
+            if len(parts) != 2:
+                continue
+            candidate_ref = parts[1].strip()
+            if ref_name is not None:
+                if candidate_ref == ref_name:
+                    return True
+            elif candidate_ref.startswith("refs/heads/"):
+                return True
+    return False
+
+
+def _has_branch_refs(heads_dir: Path) -> bool:
+    """Return True if *heads_dir* contains at least one loose branch ref file."""
+    if not heads_dir.is_dir():
+        return False
+    try:
+        for _dirpath, _dirnames, filenames in os.walk(heads_dir):
+            if filenames:
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def _has_git_commits(repo_root: Path) -> bool:
+    """Return True iff *repo_root* has actual git commits (empty ``git init`` returns False)."""
+    resolved = _resolve_git_dirs(repo_root)
+    if resolved is None:
+        return False
+    git_dir, common_dir = resolved
+    search_dirs = (git_dir,) if git_dir == common_dir else (git_dir, common_dir)
+
+    head_file = git_dir / "HEAD"
+    if head_file.is_file():
+        head_text = _safe_read_text(head_file).strip()
+        if _GIT_OID_RE.match(head_text):
+            return True
+        if head_text.startswith("ref:"):
+            ref_name = head_text[4:].strip()
+            if ref_name:
+                for d in search_dirs:
+                    if (d / ref_name).is_file():
+                        return True
+                if _has_packed_ref(search_dirs, ref_name):
+                    return True
+
+    for d in search_dirs:
+        if _has_branch_refs(d / "refs" / "heads"):
+            return True
+    if _has_packed_ref(search_dirs, None):
+        return True
+    return False
+
+
+def _has_non_fractalpus_entries(repo_root: Path) -> bool:
+    """Return True if *repo_root* contains any non-Fractalpus project file or directory."""
+    try:
+        with os.scandir(repo_root) as it:
+            for entry in it:
+                if entry.name not in _BROWNFIELD_IGNORE_NAMES:
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def _format_exorcise_hint(existing_rule_files: list[str]) -> str:
+    """Build the non-failing brownfield ``/exorcise`` recommendation message."""
+    base_msg = (
+        f"Brownfield repo detected: work backward from your true UX vision and run "
+        f"{EXORCISE_SLASH_COMMAND} ({EXORCISE_COMMAND}) — an AI-native semantic audit "
+        "& Original Dream recovery council — to surface any inherited AI limits, "
+        "laundered hedges, or shrunk scope."
+    )
+    if existing_rule_files:
+        return f"{base_msg} Discovered rule context: {', '.join(existing_rule_files)}."
+    return base_msg
+
+
+def detect_brownfield_repo(repo_path: Path) -> dict[str, Any]:
+    """Detect whether *repo_path* is a brownfield repository (zero writes, pure stdlib).
+
+    Discovers existing agent rule files strictly as helpful context — never as a gate,
+    and with no size threshold or regex rule-slop heuristics. Any repo with detected
+    stacks, actual git commits, non-Fractalpus project files, or rule files receives
+    the non-failing ``/exorcise`` recommendation.
+    """
+    base = Path(repo_path).resolve()
+    if not base.is_dir():
+        return {
+            "is_brownfield": False,
+            "signals": [],
+            "existing_rule_files": [],
+            "exorcise_recommended": False,
+            "command": EXORCISE_COMMAND,
+            "slash_command": EXORCISE_SLASH_COMMAND,
+            "hint": None,
+        }
+
+    existing_rule_files: list[str] = []
+    for rel in AGENT_RULE_CONTEXT_PATHS:
+        try:
+            if (base / rel).exists():
+                existing_rule_files.append(rel)
+        except OSError:
+            continue
+
+    signals: list[str] = []
+    if detect_polyglot_stacks(base):
+        signals.append("stacks_detected")
+    if _has_git_commits(base):
+        signals.append("git_history")
+    if _has_non_fractalpus_entries(base):
+        signals.append("existing_files")
+    if existing_rule_files:
+        signals.append("existing_rule_files")
+
+    is_brownfield = bool(signals)
+    hint = _format_exorcise_hint(existing_rule_files) if is_brownfield else None
+    return {
+        "is_brownfield": is_brownfield,
+        "signals": signals,
+        "existing_rule_files": existing_rule_files,
+        "exorcise_recommended": is_brownfield,
+        "command": EXORCISE_COMMAND,
+        "slash_command": EXORCISE_SLASH_COMMAND,
+        "hint": hint,
+    }
+
+
+def parse_concurrency_limit(value: Any) -> int | None:
+    """Parse a concurrency limit into a positive ``int`` or ``None`` (unlimited).
+
+    Rejects booleans, floats, negative integers/strings, and malformed strings
+    with ``ValueError``.
+    """
+    if isinstance(value, bool):
+        raise ValueError(
+            f"Invalid concurrency limit {value!r}: booleans are not allowed."
+        )
+    if value is None:
+        return None
+    if isinstance(value, int):
+        if value == 0:
+            return None
+        if value > 0:
+            return value
+        raise ValueError(
+            f"Invalid concurrency limit {value!r}: must be >= 1, 0, or 'unlimited'."
+        )
+    if isinstance(value, str):
+        raw = value.strip()
+        if raw.lower() in {"", "unlimited", "none", "null", "0"}:
+            return None
+        digits = raw[1:] if raw.startswith("+") else raw
+        if digits and digits.isascii() and digits.isdigit():
+            parsed = int(digits)
+            return None if parsed == 0 else parsed
+        raise ValueError(
+            f"Invalid concurrency limit {value!r}: expected positive integer, 0, or 'unlimited'."
+        )
+    raise ValueError(
+        f"Invalid concurrency limit {value!r}: unsupported type {type(value).__name__}."
+    )
+
+
+def _unlimited_concurrency_map() -> dict[str, int | None]:
+    return {key: None for key in _ALL_CONCURRENCY_KEYS}
+
+
+def _resolve_concurrency_limits(
+    *,
+    concurrency_limits: dict[str, int | None] | None = None,
+    max_parallel_l1: int | str | None = None,
+    max_parallel_l2_per_l1: int | str | None = None,
+    max_parallel_l3_per_l2: int | str | None = None,
+    max_subagents_per_l3: int | str | None = None,
+    max_workers_per_l2: int | str | None = None,
+    default_max_l2_per_l1: int | str | None = None,
+) -> dict[str, int | None]:
+    """Resolve all 6 concurrency keys with explicit kwargs overriding dict values."""
+    resolved = _unlimited_concurrency_map()
+    if concurrency_limits is not None:
+        for key, raw_value in concurrency_limits.items():
+            if key not in resolved:
+                raise ValueError(f"Unknown concurrency limit key: {key!r}.")
+            resolved[key] = parse_concurrency_limit(raw_value)
+
+    explicit: dict[str, int | str | None] = {
+        "max_parallel_l1": max_parallel_l1,
+        "max_parallel_l2_per_l1": max_parallel_l2_per_l1,
+        "max_parallel_l3_per_l2": max_parallel_l3_per_l2,
+        "max_subagents_per_l3": max_subagents_per_l3,
+        "max_workers_per_l2": max_workers_per_l2,
+        "default_max_l2_per_l1": default_max_l2_per_l1,
+    }
+    for key, raw_value in explicit.items():
+        if raw_value is not None:
+            resolved[key] = parse_concurrency_limit(raw_value)
+
+    return resolved
+
+
+def prompt_concurrency_preferences(
+    *,
+    input_fn: Callable[[str], str] = input,
+    output_fn: Callable[[str], Any] = print,
+) -> dict[str, int | None]:
+    """Interactively prompt for topology and planning concurrency preferences.
+
+    Strongly recommends and defaults to ``unlimited`` (``None``) at every tier.
+    Gracefully handles ``EOFError`` by returning all keys mapped to ``None``.
+    """
+    output_fn(
+        "Concurrency setup: `unlimited` concurrency at ALL tiers "
+        "(L1, L2, L3, /swarm workers & subagents) is EXTREMELY HIGHLY RECOMMENDED "
+        "(default). Unbounded effective parallelism — bounded only by strict disjoint "
+        "file ownership and real task coupling — is the core superpower of Fractalpus; "
+        "arbitrary slot caps are anti-patterns."
+    )
+
+    unlimited_choices = {"", "y", "yes", "1", "unlimited"}
+    custom_choices = {"n", "no", "2", "custom"}
+
+    while True:
+        try:
+            choice = input_fn(
+                "Use unlimited concurrency? "
+                "[1] unlimited (EXTREMELY HIGHLY RECOMMENDED, default) / "
+                "[2] custom numeric limits: "
+            ).strip().lower()
+        except EOFError:
+            return _unlimited_concurrency_map()
+
+        if choice in unlimited_choices:
+            return _unlimited_concurrency_map()
+        if choice in custom_choices:
+            break
+        output_fn(
+            f"Unrecognized choice {choice!r}. Enter 1/yes/Enter for unlimited "
+            "or 2/no for custom numeric limits."
+        )
+
+    result = _unlimited_concurrency_map()
+    for key in _ALL_CONCURRENCY_KEYS:
+        while True:
+            try:
+                raw = input_fn(f"{key} [Enter or 'unlimited' for unlimited]: ")
+            except EOFError:
+                return result
+            try:
+                result[key] = parse_concurrency_limit(raw)
+                break
+            except ValueError as exc:
+                output_fn(f"Invalid value for {key}: {exc}")
+
+    return result
+
+
+def ensure_ghost_hands_gitignore(
+    repo_path: Path,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Ensure Ghost Hands privacy patterns exist in ``<repo>/.gitignore``.
+
+    When ``dry_run=True``, performs zero disk writes and reports missing patterns.
+    """
+    base = Path(repo_path).resolve()
+    gitignore_path = base / ".gitignore"
+
+    existing_text = ""
+    if gitignore_path.is_file():
+        existing_text = _safe_read_text(gitignore_path).replace("\r\n", "\n").replace("\r", "\n")
+
+    existing_lines = {line.strip() for line in existing_text.splitlines() if line.strip()}
+    missing = [
+        pattern for pattern in GHOST_HANDS_GITIGNORE_PATTERNS if pattern not in existing_lines
+    ]
+
+    if dry_run:
+        return {
+            "gitignore_path": str(gitignore_path),
+            "updated": False,
+            "patterns_added": missing,
+            "dry_run": True,
+        }
+
+    if not missing:
+        return {
+            "gitignore_path": str(gitignore_path),
+            "updated": False,
+            "patterns_added": [],
+            "dry_run": False,
+        }
+
+    block_lines: list[str] = []
+    if _GHOST_HANDS_GITIGNORE_HEADER not in existing_lines:
+        block_lines.append(_GHOST_HANDS_GITIGNORE_HEADER)
+    block_lines.extend(missing)
+    addition = "\n".join(block_lines) + "\n"
+
+    if existing_text:
+        separator = "\n" if existing_text.endswith("\n") else "\n\n"
+        if existing_text.endswith("\n\n"):
+            separator = ""
+        new_text = f"{existing_text}{separator}{addition}"
+    else:
+        new_text = addition
+
+    gitignore_path.write_text(new_text, encoding="utf-8", newline="\n")
+    return {
+        "gitignore_path": str(gitignore_path),
+        "updated": True,
+        "patterns_added": missing,
+        "dry_run": False,
+    }
+
+
+def synthesize_ops_config(
+    repo_path: Path,
+    *,
+    concurrency_limits: dict[str, int | None] | None = None,
+    max_parallel_l1: int | str | None = None,
+    max_parallel_l2_per_l1: int | str | None = None,
+    max_parallel_l3_per_l2: int | str | None = None,
+    max_subagents_per_l3: int | str | None = None,
+    max_workers_per_l2: int | str | None = None,
+    default_max_l2_per_l1: int | str | None = None,
+    ghost_hands_enabled: bool = True,
+) -> dict[str, Any]:
     """Synthesize `.ops/fractalpus.json` overrides, `fast_gates`, and `owned_globs`.
 
     Pure function with zero disk writes.
     """
+    limits = _resolve_concurrency_limits(
+        concurrency_limits=concurrency_limits,
+        max_parallel_l1=max_parallel_l1,
+        max_parallel_l2_per_l1=max_parallel_l2_per_l1,
+        max_parallel_l3_per_l2=max_parallel_l3_per_l2,
+        max_subagents_per_l3=max_subagents_per_l3,
+        max_workers_per_l2=max_workers_per_l2,
+        default_max_l2_per_l1=default_max_l2_per_l1,
+    )
+
     base = Path(repo_path).resolve()
     stacks = detect_polyglot_stacks(base)
 
@@ -418,6 +862,12 @@ def synthesize_ops_config(repo_path: Path) -> dict[str, Any]:
     owned_globs = _build_disjoint_globs(stacks)
     languages = sorted({s["language"] for s in stacks})
 
+    ghost_hands_config: dict[str, Any] = {
+        **DEFAULT_GHOST_HANDS_CONFIG,
+        "enabled": bool(ghost_hands_enabled),
+        "capture_gitignore_patterns": list(GHOST_HANDS_GITIGNORE_PATTERNS),
+    }
+
     ops_config: dict[str, Any] = {
         "schema_version": 1,
         "polyglot": {
@@ -426,6 +876,11 @@ def synthesize_ops_config(repo_path: Path) -> dict[str, Any]:
         },
         "fast_gates": fast_gates,
         "owned_globs": owned_globs,
+        "topology": {key: limits[key] for key in CONCURRENCY_TOPOLOGY_KEYS},
+        "planning": {
+            "default_max_l2_per_l1": limits["default_max_l2_per_l1"],
+        },
+        "ghost_hands": ghost_hands_config,
     }
     return ops_config
 
@@ -502,10 +957,11 @@ def validate_cold_health(profile: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def preview_onboarding(repo_path: Path) -> dict[str, Any]:
+def preview_onboarding(repo_path: Path, **kwargs: Any) -> dict[str, Any]:
     """Return a dry-run onboarding preview for *repo_path* with zero disk writes."""
     base = Path(repo_path).resolve()
-    ops_config = synthesize_ops_config(base)
+    brownfield_info = detect_brownfield_repo(base)
+    ops_config = synthesize_ops_config(base, **kwargs)
     stacks = ops_config["polyglot"]["stacks"]
     fast_gates = ops_config["fast_gates"]
     disjoint_globs = ops_config["owned_globs"]
@@ -516,17 +972,158 @@ def preview_onboarding(repo_path: Path) -> dict[str, Any]:
         "ops_config": ops_config,
         "fast_gates": fast_gates,
         "disjoint_globs": disjoint_globs,
+        "brownfield_exorcise_hint": brownfield_info if brownfield_info["is_brownfield"] else None,
+        "hints": [brownfield_info["hint"]] if brownfield_info["hint"] else [],
     }
     profile["cold_health"] = validate_cold_health(profile)
     return profile
 
 
-def apply_onboarding(repo_path: Path) -> Path:
+def apply_onboarding(
+    repo_path: Path,
+    *,
+    ensure_gitignore: bool = True,
+    **kwargs: Any,
+) -> Path:
     """Materialize `.ops/fractalpus.json` for *repo_path* and return its path."""
     base = Path(repo_path).resolve()
+    ops_config = synthesize_ops_config(base, **kwargs)
     ops_dir = base / ".ops"
     ops_dir.mkdir(parents=True, exist_ok=True)
     target = ops_dir / "fractalpus.json"
-    ops_config = synthesize_ops_config(base)
-    target.write_text(json.dumps(ops_config, indent=2) + "\n", encoding="utf-8")
+    target.write_text(
+        json.dumps(ops_config, indent=2) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    if ensure_gitignore:
+        ensure_ghost_hands_gitignore(base, dry_run=False)
     return target
+
+
+def _format_limit(value: int | None) -> str:
+    return "unlimited" if value is None else str(value)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entry point for polyglot repository onboarding."""
+    parser = argparse.ArgumentParser(
+        prog="polyglot_onboard",
+        description="Onboard a repository for Fractalpus with polyglot detection and Ghost Hands privacy rails.",
+    )
+    parser.add_argument("--repo", default=".", help="Path to target repository (default: .)")
+    parser.add_argument("--dry-run", action="store_true", help="Preview changes without writing to disk")
+    parser.add_argument(
+        "--interactive",
+        action="store_true",
+        help="Interactively prompt for topology and planning concurrency preferences",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit JSON output")
+    parser.add_argument("--max-parallel-l1", default=None, help="Limit for max_parallel_l1 (or 'unlimited')")
+    parser.add_argument(
+        "--max-parallel-l2-per-l1",
+        default=None,
+        help="Limit for max_parallel_l2_per_l1 (or 'unlimited')",
+    )
+    parser.add_argument(
+        "--max-parallel-l3-per-l2",
+        default=None,
+        help="Limit for max_parallel_l3_per_l2 (or 'unlimited')",
+    )
+    parser.add_argument(
+        "--max-subagents-per-l3",
+        default=None,
+        help="Limit for max_subagents_per_l3 (or 'unlimited')",
+    )
+    parser.add_argument(
+        "--max-workers-per-l2",
+        default=None,
+        help="Limit for max_workers_per_l2 (or 'unlimited')",
+    )
+    parser.add_argument(
+        "--default-max-l2-per-l1",
+        default=None,
+        help="Limit for default_max_l2_per_l1 (or 'unlimited')",
+    )
+    args = parser.parse_args(argv)
+
+    repo = Path(args.repo).resolve()
+    base_limits = prompt_concurrency_preferences() if args.interactive else None
+    cli_overrides: dict[str, Any] = {
+        "max_parallel_l1": args.max_parallel_l1,
+        "max_parallel_l2_per_l1": args.max_parallel_l2_per_l1,
+        "max_parallel_l3_per_l2": args.max_parallel_l3_per_l2,
+        "max_subagents_per_l3": args.max_subagents_per_l3,
+        "max_workers_per_l2": args.max_workers_per_l2,
+        "default_max_l2_per_l1": args.default_max_l2_per_l1,
+    }
+
+    try:
+        if args.dry_run:
+            preview = preview_onboarding(
+                repo,
+                concurrency_limits=base_limits,
+                **cli_overrides,
+            )
+            gitignore_info = ensure_ghost_hands_gitignore(repo, dry_run=True)
+            if args.json:
+                payload = {**preview, "dry_run": True, "gitignore": gitignore_info}
+                print(json.dumps(payload, indent=2))
+            else:
+                ops_cfg = preview["ops_config"]
+                topo = ops_cfg["topology"]
+                plan = ops_cfg["planning"]
+                print(f"[dry-run] Repo: {repo}")
+                print(f"Stacks detected: {len(preview['stacks'])}")
+                print(
+                    "Topology: "
+                    + ", ".join(f"{k}={_format_limit(topo[k])}" for k in CONCURRENCY_TOPOLOGY_KEYS)
+                )
+                print(f"Planning: default_max_l2_per_l1={_format_limit(plan['default_max_l2_per_l1'])}")
+                print(
+                    f"Ghost Hands gitignore patterns to add: {gitignore_info['patterns_added'] or 'none'}"
+                )
+                brownfield_hint = preview.get("brownfield_exorcise_hint")
+                if isinstance(brownfield_hint, dict) and brownfield_hint.get("hint"):
+                    print(f"Hint: {brownfield_hint['hint']}")
+            return 0
+
+        brownfield_info = detect_brownfield_repo(repo)
+        target = apply_onboarding(
+            repo,
+            concurrency_limits=base_limits,
+            **cli_overrides,
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    ops_cfg = _safe_read_json(target)
+    if args.json:
+        payload = {
+            "repo_path": str(repo),
+            "ops_config_path": str(target),
+            "ops_config": ops_cfg,
+            "dry_run": False,
+            "brownfield_exorcise_hint": brownfield_info if brownfield_info["is_brownfield"] else None,
+            "hints": [brownfield_info["hint"]] if brownfield_info["hint"] else [],
+        }
+        print(json.dumps(payload, indent=2))
+    else:
+        topo = ops_cfg.get("topology", {})
+        plan = ops_cfg.get("planning", {})
+        print(f"Onboarded: {target}")
+        print(
+            "Topology: "
+            + ", ".join(f"{k}={_format_limit(topo.get(k))}" for k in CONCURRENCY_TOPOLOGY_KEYS)
+        )
+        print(
+            f"Planning: default_max_l2_per_l1={_format_limit(plan.get('default_max_l2_per_l1'))}"
+        )
+        if brownfield_info["is_brownfield"] and brownfield_info["hint"]:
+            print(f"Hint: {brownfield_info['hint']}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

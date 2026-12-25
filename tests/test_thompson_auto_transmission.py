@@ -10,6 +10,7 @@ import pytest
 
 from fractalpus import auto_transmission as at
 from fractalpus import gear_shifting as gs
+from fractalpus import jev_adapter
 from fractalpus.budget.ledger import BudgetLedger
 from fractalpus.routing.thompson_bandit import (
     BanditObservation,
@@ -323,10 +324,13 @@ def test_live_transmission_receipt_warm_and_cold_compat(tmp_path: Path, monkeypa
         emit_ledger=True,
     )
     assert cold_det.source == "deterministic_fallback"
+    assert cold_det.bandit_source == "thompson_prior"
+    assert cold_det.routing_engine == "thompson_prior"
     assert cold_det.selected_gear == cold_det.gear
     assert cold_det.context_key is not None
 
-    monkeypatch.setenv("TYPESAFE_API_KEY", "test-key")
+    monkeypatch.setenv("JEV_API_KEY", "test-key")
+    monkeypatch.setattr(jev_adapter, "is_configured", lambda: True)
     opener = _make_jev_opener(
         {
             "id": "jev-call-99",
@@ -383,7 +387,9 @@ def test_live_transmission_receipt_warm_and_cold_compat(tmp_path: Path, monkeypa
         ledger_path=ledger_path,
         emit_ledger=True,
     )
-    assert warm_dec.source == "thompson_empirical"
+    assert warm_dec.source == "deterministic_fallback"
+    assert warm_dec.bandit_source == "thompson_empirical"
+    assert warm_dec.routing_engine == "thompson_empirical"
 
     assert ledger_path.exists()
     entry = json.loads(ledger_path.read_text(encoding="utf-8").strip().splitlines()[-1])
@@ -395,6 +401,8 @@ def test_live_transmission_receipt_warm_and_cold_compat(tmp_path: Path, monkeypa
         "selected_model",
         "jev_call_id",
         "source",
+        "bandit_source",
+        "routing_engine",
     ):
         assert field in entry
 

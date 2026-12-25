@@ -147,6 +147,8 @@ class TransmissionDecision:
     posterior_mean: float | None = None
     sampled_utility: float | None = None
     selected_gear: str = ""
+    bandit_source: str | None = None
+    routing_engine: str | None = None
 
     def __post_init__(self) -> None:
         if not self.selected_gear:
@@ -732,6 +734,8 @@ def select_transmission_gear_and_model(
     context_key: str | None = None
     posterior_mean: float | None = None
     sampled_utility: float | None = None
+    bandit_source: str | None = None
+    routing_engine: str | None = None
 
     pin = str(explicit_model or "").strip()
     if pin and pin.lower() != "auto":
@@ -834,6 +838,12 @@ def select_transmission_gear_and_model(
                 context_key = bandit_sel.context_key
                 posterior_mean = bandit_sel.posterior_mean
                 sampled_utility = bandit_sel.sampled_utility
+                bandit_source = (
+                    "thompson_empirical"
+                    if bandit_sel.has_empirical_evidence
+                    else "thompson_prior"
+                )
+                routing_engine = bandit_source
 
             if bandit_sel is not None and bandit_sel.has_empirical_evidence:
                 raw_gear = str(bandit_sel.selected_gear)
@@ -859,7 +869,7 @@ def select_transmission_gear_and_model(
                         f"post_mean={posterior_mean}) | {jev_rat}"
                     )
                 else:
-                    source = "thompson_empirical"
+                    source = "deterministic_fallback"
                     latency_ms = int((jev_res or {}).get("latency_ms") or 0)
                     jev_reason = str((jev_res or {}).get("reason") or "")
                     rationale = (
@@ -927,6 +937,8 @@ def select_transmission_gear_and_model(
         posterior_mean=posterior_mean,
         sampled_utility=sampled_utility,
         selected_gear=chosen_gear,
+        bandit_source=bandit_source,
+        routing_engine=routing_engine,
     )
 
     ledger_record: dict[str, Any] = {
@@ -939,6 +951,8 @@ def select_transmission_gear_and_model(
         "selected_model": selected_model,
         "tier_range": tier_range,
         "source": source,
+        "bandit_source": bandit_source,
+        "routing_engine": routing_engine,
         "context_key": context_key,
         "posterior_mean": posterior_mean,
         "sampled_utility": sampled_utility,

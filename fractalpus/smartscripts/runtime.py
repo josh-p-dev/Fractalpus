@@ -1230,7 +1230,7 @@ class SmartScriptRuntime:
         execution_id: str | None = None,
         provenance: str | None = None,
         ledger_path: Path | str | None = None,
-        require_live_provenance: bool = False,
+        require_live_provenance: bool = True,
         repo_root: Path | str | None = None,
     ) -> SmartScriptExecutionReceipt:
         """Execute a compiled SmartScript through the full guarded pipeline."""
@@ -1683,9 +1683,40 @@ class SmartScriptRuntime:
                         latency_ms=(time.perf_counter() - t_start) * 1000.0,
                         tokens_used=total_tokens,
                         baseline_tokens_saved=max(0, baseline_tokens - total_tokens),
+                        execution_id=exec_id,
+                        parent_event_id=executed_event_id,
+                        provenance=effective_provenance,
+                        ledger_path=str(target_ledger),
                     )
-                    return self._record_receipt(healed_receipt)
+                    return self._record_receipt(
+                        healed_receipt,
+                        execution_id=exec_id,
+                        parent_event_id=executed_event_id,
+                        provenance=effective_provenance,
+                        ledger_path=target_ledger,
+                    )
 
+            postcond_msg = f"postcondition_failed: {'; '.join(violations)}"
+            health_transition, consecutive_failures, _ = self._update_health_on_failure(
+                manifest.skill_id,
+                manifest.version,
+                postcond_msg,
+                manifest=manifest,
+                manifest_path=manifest_path,
+            )
+            deopt_payload = self._emit_deopt_bailout(
+                skill_id=manifest.skill_id,
+                version=manifest.version,
+                failed_step_index=manifest.steps[-1].step_index if manifest.steps else 0,
+                commit_point_index=commit_point_index,
+                failed_assertion=postcond_msg,
+                stdout_excerpt="",
+                stderr_excerpt="; ".join(violations),
+                health_transition=health_transition,
+                consecutive_failures=consecutive_failures,
+                manifest=manifest,
+                repo_root=repo_root,
+            )
             return self._make_failure_receipt(
                 skill_id=manifest.skill_id,
                 version=manifest.version,
@@ -1696,6 +1727,11 @@ class SmartScriptRuntime:
                 step_outputs=step_outputs,
                 outputs=aggregate_outputs,
                 tokens_used=total_tokens,
+                execution_id=exec_id,
+                parent_event_id=executed_event_id or invoked_event_id,
+                provenance=effective_provenance,
+                ledger_path=target_ledger,
+                deopt_payload=deopt_payload,
             )
 
         # 8. Success receipt
@@ -1719,12 +1755,13 @@ class SmartScriptRuntime:
             latency_ms=(time.perf_counter() - t_start) * 1000.0,
             tokens_used=total_tokens,
             baseline_tokens_saved=max(0, baseline_tokens - total_tokens),
+            provenance=effective_provenance,
         )
         return self._record_receipt(
             receipt,
             execution_id=exec_id,
             parent_event_id=executed_event_id,
-            provenance=provenance,
+            provenance=effective_provenance,
             ledger_path=target_ledger,
         )
 
@@ -1794,6 +1831,8 @@ class SmartScriptRuntime:
         *,
         expected_outputs: dict[str, Any] | None = None,
         ledger_path: Path | str | None = None,
+        provenance: str | None = None,
+        require_live_provenance: bool = True,
     ) -> dict[str, Any]:
         """Run ``skill_id`` deterministically, verify outputs, and record ledger events."""
         target_ledger = Path(ledger_path) if ledger_path is not None else self.ledger_path
@@ -1805,8 +1844,9 @@ class SmartScriptRuntime:
             auto_heal=False,
             dry_run=False,
             execution_id=exec_id,
-            provenance="synthetic_test",
+            provenance=provenance,
             ledger_path=target_ledger,
+            require_live_provenance=require_live_provenance,
         )
         succeeded = bool(receipt.success)
         if expected_outputs is None:
@@ -1818,19 +1858,21 @@ class SmartScriptRuntime:
             )
         verified = succeeded and outputs_match
         if verified:
-            emit_capability_ledger_event(
-                target_ledger,
-                capability_id=skill_id,
-                state="verified",
-                kind="smartscript",
-                execution_id=exec_id,
-                parent_event_id=getattr(self, "_last_effective_event_id", None),
-                provenance="synthetic_test",
-                detail={
+            verified_provenance = receipt.provenance or provenance
+            verified_kwargs: dict[str, Any] = {
+                "capability_id": skill_id,
+                "state": "verified",
+                "kind": "smartscript",
+                "execution_id": exec_id,
+                "parent_event_id": getattr(self, "_last_effective_event_id", None),
+                "detail": {
                     "mode": "deterministic_replay",
                     "receipt_id": receipt.receipt_id,
                 },
-            )
+            }
+            if verified_provenance is not None:
+                verified_kwargs["provenance"] = verified_provenance
+            emit_capability_ledger_event(target_ledger, **verified_kwargs)
         return {
             "skill_id": skill_id,
             "execution_id": exec_id,

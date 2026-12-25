@@ -135,6 +135,28 @@ jobs:
       - name: Run anti-theater guard (strict)
         run: PYTHONPATH="" python -B scripts/anti_theater_guard.py --strict --format json
 
+      - name: Immutable Rails Guard
+        env:
+          HEAD_REF: ${{ github.head_ref || github.ref_name }}
+          BASE_REF: ${{ github.base_ref || 'main' }}
+          PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
+        run: |
+          python -B -m fractalpus.rsi.immutable_rails --self-check --json
+          case "$HEAD_REF" in
+            rsi/*|autopr/*|auto-rsi/*)
+              IS_AUTONOMOUS_RSI=1
+              ;;
+            *)
+              IS_AUTONOMOUS_RSI=0
+              ;;
+          esac
+          if printf '%s' "$PR_LABELS" | grep -q '"autonomous-rsi"'; then
+            IS_AUTONOMOUS_RSI=1
+          fi
+          if [ "$IS_AUTONOMOUS_RSI" = "1" ]; then
+            python -B -m fractalpus.rsi.immutable_rails --repo-root . --git-diff "origin/${BASE_REF}...HEAD" --json
+          fi
+
       - name: Run ci-local incremental & elegance preflight (advisory)
         continue-on-error: true
         timeout-minutes: 3

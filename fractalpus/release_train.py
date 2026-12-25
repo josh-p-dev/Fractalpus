@@ -1485,6 +1485,69 @@ def collect_release_train_status(
             f"found {len(wheel_identity['internal_wheels'])} wheel(s)."
         )
 
+    try:
+        from fractalpus.rsi.immutable_rails import (
+            IMMUTABLE_EXACT_FILES,
+            build_sha256_manifest,
+            verify_sha256_manifest,
+        )
+    except Exception as exc:
+        extra_blockers.append(
+            f"Failed to import fractalpus.rsi.immutable_rails (fail-closed): {exc}"
+        )
+    else:
+        manifest_path = root / ".ops" / "rsi" / "immutable_manifest.json"
+        if manifest_path.exists():
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                extra_blockers.append(
+                    f"Corrupt or unreadable immutable rail manifest at {manifest_path}: {exc}"
+                )
+            else:
+                if not isinstance(manifest, dict):
+                    extra_blockers.append(
+                        f"Invalid immutable rail manifest at {manifest_path}: expected JSON object."
+                    )
+                else:
+                    try:
+                        rails_ok, rails_reasons = verify_sha256_manifest(
+                            root,
+                            manifest,
+                            ops_dir=root / ".ops",
+                        )
+                    except Exception as exc:
+                        extra_blockers.append(
+                            f"Immutable rail manifest verification failed: {exc}"
+                        )
+                    else:
+                        if not rails_ok:
+                            for reason in rails_reasons:
+                                extra_blockers.append(
+                                    f"Immutable rail violation: {reason}"
+                                )
+        elif (
+            (root / "fractalpus" / "rsi" / "immutable_rails.py").exists()
+            or (root / "hooks" / "guard_universal_safety.py").exists()
+        ):
+            missing_files: list[str] = []
+            for rel_path in IMMUTABLE_EXACT_FILES:
+                candidate = root / rel_path
+                if not candidate.is_file():
+                    missing_files.append(rel_path)
+            if missing_files:
+                extra_blockers.append(
+                    "Missing core immutable rail file(s): "
+                    + ", ".join(missing_files)
+                )
+            else:
+                try:
+                    build_sha256_manifest(root)
+                except Exception as exc:
+                    extra_blockers.append(
+                        f"Failed to read core immutable rail files: {exc}"
+                    )
+
     oldest_fix_missing = compute_oldest_verified_fix_missing(commits, now_epoch=now_epoch)
     user_facing_age = compute_unreleased_user_facing_age(commits, now_epoch=now_epoch)
     readiness = compute_readiness_and_blockers(

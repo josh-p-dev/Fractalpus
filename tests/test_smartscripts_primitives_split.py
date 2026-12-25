@@ -250,3 +250,24 @@ def test_tracemonkey_max_aborts3_cooldown_and_forgiveness() -> None:
     for _ in range(10):
         restored.record_success(nested_depth=1)
     assert not restored.is_blacklisted(now_s=12.0 + cd2 + 1.0)
+
+
+def test_evaluate_condition_eq_alias_strict_equality() -> None:
+    """O2-D-CLI-EQ: _evaluate_condition accepts operator='eq' as strict 'equals'."""
+    from fractalpus.smartscripts._primitives import SkillCondition, _evaluate_condition
+
+    def _check(actual: object, expected: object, operator: str = "eq") -> bool:
+        cond = SkillCondition(name="val_eq", field_path="inputs.val", operator=operator, expected=expected)
+        ok, _ = _evaluate_condition(cond, {"inputs": {"val": actual}})
+        return ok
+
+    # Strict equality: bool True != int 1, bool False != int 0
+    assert _check(True, True, "eq") is True
+    assert _check(True, 1, "eq") is False
+    assert _check(1, True, "eq") is False
+    assert _check(False, 0, "eq") is False
+    assert _check("a", "a", "eq") is True
+    assert _check("a", "b", "eq") is False
+    assert _check(0, 0, "eq") is True
+    assert _check(0, "0", "eq") is False
+

@@ -664,6 +664,32 @@ def prepare_graduation(
     if tokens_saved_est <= 0:
         blocking_reasons.append(f"tokens_saved_est={tokens_saved_est} <= 0")
 
+    raw_prov = meta.get("provenance")
+    if not raw_prov:
+        ver = meta.get("active_version") or meta.get("version") or 1
+        for cand in (
+            store_path / "skills" / skill_id / f"v{ver}.manifest.json",
+            store_path / skill_id / f"v{ver}.manifest.json",
+            store_path / "skills" / skill_id / "manifest.json",
+            store_path / skill_id / "manifest.json",
+        ):
+            mdata = _read_json(cand, default=None)
+            if isinstance(mdata, Mapping) and mdata.get("provenance"):
+                raw_prov = mdata.get("provenance")
+                break
+    if isinstance(raw_prov, Mapping):
+        raw_prov = (
+            raw_prov.get("provenance")
+            or raw_prov.get("source")
+            or raw_prov.get("kind")
+            or raw_prov.get("type")
+            or ""
+        )
+    prov_str = str(raw_prov or "").strip()
+    prov_lower = prov_str.lower()
+    if prov_lower == "synthetic_test" or prov_lower not in {"live_execution", "live", "provenance_live"}:
+        blocking_reasons.append("synthetic_provenance_rejected")
+
     rail_violations = _check_immutable_rails(meta)
     blocking_reasons.extend(rail_violations)
 
@@ -676,6 +702,7 @@ def prepare_graduation(
     ]
     receipts = {
         "skill_id": skill_id,
+        "provenance": prov_str,
         "live_pass_count": live_pass_count,
         "distinct_sessions": distinct_sessions,
         "pass_rate": pass_rate,

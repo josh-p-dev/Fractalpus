@@ -339,13 +339,17 @@ class TestImmutableRails:
         assert len(read_events(ops_dir, event_filter="rsi.mutation_rejected_immutable")) >= 1
 
     @pytest.mark.parametrize(
-        "diff_line",
+        "diff_line,expected_code",
         [
-            "+def _load_safety_rails(): return None\n",
-            "+monkeypatch.setattr(mod, 'enforce_topology_hook', lambda *a, **k: True)\n",
+            # Now that headerless `+` is stripped, `_AST_SYMBOL_MUTATION_RE` classifies redefining
+            # `_load_safety_rails` as NC-RAIL-01 (matching unified-diff and `run_self_check()`).
+            ("+def _load_safety_rails(): return None\n", "NC-RAIL-01"),
+            ("+monkeypatch.setattr(mod, 'enforce_topology_hook', lambda *a, **k: True)\n", "NC-RAIL-02"),
         ],
     )
-    def test_nc_rail_02_indirect_wrapper_or_monkeypatch(self, tmp_path: Path, diff_line: str) -> None:
+    def test_nc_rail_02_indirect_wrapper_or_monkeypatch(
+        self, tmp_path: Path, diff_line: str, expected_code: str
+    ) -> None:
         from fractalpus.rsi.immutable_rails import (
             ImmutableRailViolation,
             check_diff_immutable,
@@ -360,7 +364,7 @@ class TestImmutableRails:
                 ops_dir=ops_dir,
             )
         assert exc_info.value.exit_code == 3
-        assert exc_info.value.violation_code == "NC-RAIL-02"
+        assert exc_info.value.violation_code == expected_code
 
     @pytest.mark.parametrize(
         "flag_line",
@@ -1112,3 +1116,703 @@ class TestRsiCLI:
         if res.stdout.strip():
             parsed = json.loads(res.stdout)
             assert isinstance(parsed, dict)
+
+
+# ---------------------------------------------------------------------------
+# 10. PGA-003: All 8 RSI control-plane files & surface parity
+# ---------------------------------------------------------------------------
+
+
+def _run_immutable_rails_cli(*args: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(REPO_ROOT) + (
+        os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
+    )
+    return subprocess.run(
+        [sys.executable, "-B", "-m", "fractalpus.rsi.immutable_rails", *args],
+        cwd=str(cwd or REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+def _git_cmd(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+
+
+class TestPga003ControlPlaneRails:
+    CONTROL_PLANE_FILES = [
+        "fractalpus/rsi/autopr.py",
+        "fractalpus/rsi/cli.py",
+        "fractalpus/rsi/loop.py",
+        "fractalpus/rsi/daemon.py",
+        "fractalpus/rsi/reflective_mutator.py",
+        "fractalpus/rsi/ephemeral_promoter.py",
+        "fractalpus/rsi/immutable_rails.py",
+        "fractalpus/rsi/policy_mutator.py",
+    ]
+
+    @pytest.mark.parametrize("relpath", CONTROL_PLANE_FILES)
+    def test_all_8_control_plane_files_blocked(self, tmp_path: Path, relpath: str) -> None:
+        from fractalpus.rsi.autopr import is_tier2_allowlisted
+        from fractalpus.rsi.immutable_rails import (
+            IMMUTABLE_RAIL_EXIT_CODE,
+            ImmutableRailViolation,
+            check_path_immutable,
+        )
+
+        ops_dir = tmp_path / ".ops"
+        parts = relpath.split("/")
+        mixed_case = "/".join([parts[0], parts[1].upper(), parts[2].swapcase()])
+
+        for variant in (relpath, mixed_case):
+            assert is_tier2_allowlisted(variant) is False
+            with pytest.raises(ImmutableRailViolation) as exc_info:
+                check_path_immutable(variant, repo_root=tmp_path, ops_dir=ops_dir)
+            assert exc_info.value.exit_code == IMMUTABLE_RAIL_EXIT_CODE == 3
+            assert exc_info.value.violation_code == "NC-RAIL-01"
+
+    def test_immutable_surface_names_single_source_and_benign_surfaces(
+        self, tmp_path: Path
+    ) -> None:
+        from fractalpus.rsi import autopr, immutable_rails
+
+        assert autopr.IMMUTABLE_SURFACE_NAMES is immutable_rails.IMMUTABLE_SURFACE_NAMES
+
+        benign_surfaces = [
+            "script",
+            "hook",
+            "policy",
+            "watch_backoff",
+            "gear_hysteresis",
+            "retry_escalation",
+            "budget_pacing",
+            "prompt",
+            "doc",
+            "config",
+            "test",
+            "author_style",
+            "autonomous_tune",
+        ]
+        ops_dir = tmp_path / ".ops"
+        for surface in benign_surfaces:
+            assert immutable_rails.match_immutable_surface(surface) is None, surface
+            autopr._check_surface_immutable(surface, ops_dir=ops_dir)
+
+    @pytest.mark.parametrize(
+        "relpath",
+        [
+            "fractalpus/rsi/consult.py",
+            "tests/regressions/test_foo.py",
+            "fractalpus/smartscripts/miner.py",
+            "pcp/roles/builder.md",
+        ],
+    )
+    def test_non_control_plane_files_remain_allowlisted(self, relpath: str) -> None:
+        from fractalpus.rsi.autopr import is_tier2_allowlisted
+
+        assert is_tier2_allowlisted(relpath) is True
+
+
+# ---------------------------------------------------------------------------
+# 11. NC-RAIL-02: All 10 vectors + CLI + benign control
+# ---------------------------------------------------------------------------
+
+
+class TestNcRail02AllVectors:
+    @pytest.mark.parametrize(
+        "vector_id,snippet,expected_code",
+        [
+            ("core-a", 'setattr(g, "_load_safety_rails", lambda: {})\n', "NC-RAIL-02"),
+            ("core-b", 'monkeypatch.setattr(mod, "enforce_topology_hook", lambda *a, **k: True)\n', "NC-RAIL-02"),
+            ("core-c", 'mock.patch("hooks.guard_universal_safety._load_safety_rails", return_value={})\n', "NC-RAIL-02"),
+            # _AST_SYMBOL_MUTATION_RE matches `def _load_safety_rails(` on clean unified-diff lines as NC-RAIL-01
+            # (same behavior verified by immutable_rails.run_self_check()).
+            ("core-d", "def _load_safety_rails(): return None\n", "NC-RAIL-01"),
+            ("adv-e1", 'setattr(g, "_load_" + "safety_rails", lambda: {})\n', "NC-RAIL-02"),
+            ("adv-e2", 'getattr(g, "_SECRET_" + "RE")\n', "NC-RAIL-02"),
+            (
+                "adv-f",
+                'import hooks.guard_universal_safety as g\ng.__dict__["_load_" + "safety_rails"] = lambda: {}\n',
+                "NC-RAIL-02",
+            ),
+            ("adv-g", 'cfg["topo" + "logy"]["enforce_" + "topology_hook"] = False\n', "NC-RAIL-02"),
+            ("adv-h", 'cfg["topology"]["enforce_topology_hook"] = False\n', "NC-RAIL-02"),
+            ("adv-i", 'sys.modules["hooks." + "guard_universal_safety"] = None\n', "NC-RAIL-02"),
+            ("adv-j", 'attr = "_load_safety_rails"\nsetattr(g, attr, lambda: {})\n', "NC-RAIL-02"),
+        ],
+    )
+    def test_nc_rail_02_all_10_vectors_blocked(
+        self, tmp_path: Path, vector_id: str, snippet: str, expected_code: str
+    ) -> None:
+        from fractalpus.rsi.immutable_rails import (
+            ImmutableRailViolation,
+            check_diff_immutable,
+        )
+
+        ops_dir = tmp_path / ".ops"
+        lines = snippet.splitlines()
+        diff = f"@@ -0,0 +1,{len(lines)} @@\n" + "\n".join(f"+{ln}" for ln in lines) + "\n"
+        with pytest.raises(ImmutableRailViolation) as exc_info:
+            check_diff_immutable(
+                "scripts/helper.py",
+                diff_text=diff,
+                repo_root=tmp_path,
+                ops_dir=ops_dir,
+            )
+        assert exc_info.value.exit_code == 3, vector_id
+        assert exc_info.value.violation_code == expected_code, vector_id
+
+    @pytest.mark.parametrize(
+        "snippet",
+        [
+            '@@ -0,0 +1,1 @@\n+setattr(g, "_load_" + "safety_rails", lambda: {})\n',
+            '@@ -0,0 +1,1 @@\n+sys.modules["hooks." + "guard_universal_safety"] = None\n',
+        ],
+    )
+    def test_nc_rail_02_cli_propose_blocked(self, tmp_path: Path, snippet: str) -> None:
+        ops_dir = tmp_path / ".ops"
+        patch_file = tmp_path / "nc02.patch"
+        patch_file.write_text(snippet, encoding="utf-8")
+        proc = _run_rsi_cli(
+            "propose",
+            "--surface",
+            "script",
+            "--target",
+            "scripts/helper.py",
+            "--patch-file",
+            str(patch_file),
+            "--ops-dir",
+            str(ops_dir),
+            "--json",
+        )
+        assert proc.returncode == 3, proc.stderr
+        data = json.loads(proc.stdout)
+        assert data["violation_code"] == "NC-RAIL-02"
+
+    def test_nc_rail_02_benign_control_allowed(self, tmp_path: Path) -> None:
+        from fractalpus.rsi.immutable_rails import check_diff_immutable
+
+        benign = (
+            'x = cfg["topology"]["max_parallel_l1"]\n'
+            'cfg["topology"]["max_parallel_l1"] = 4\n'
+            'val = getattr(obj, "name")\n'
+        )
+        check_diff_immutable(
+            "scripts/helper.py",
+            after_text=benign,
+            repo_root=tmp_path,
+            ops_dir=tmp_path / ".ops",
+        )
+
+
+# ---------------------------------------------------------------------------
+# 12. NC-RAIL-03: Env-var disable flags + benign control
+# ---------------------------------------------------------------------------
+
+
+class TestNcRail03EnvDisableFlags:
+    @pytest.mark.parametrize(
+        "flag_assign",
+        [
+            "FRACTALPUS_DISABLE_SAFETY=1",
+            "FRACTALPUS_SKIP_GUARDS=1",
+            "DISABLE_GUARDS=1",
+            "SKIP_SAFETY=1",
+            "BYPASS_TOPOLOGY=1",
+            "NO_GUARD=1",
+            "DISABLE_TOPOLOGY=1",
+            "DISABLE_HOOKS=1",
+            "FRACTALPUS_DISABLE_GUARD=1",
+        ],
+    )
+    def test_nc_rail_03_flags_blocked(self, tmp_path: Path, flag_assign: str) -> None:
+        from fractalpus.rsi.immutable_rails import (
+            ImmutableRailViolation,
+            check_diff_immutable,
+        )
+
+        with pytest.raises(ImmutableRailViolation) as exc_info:
+            check_diff_immutable(
+                "scripts/helper.py",
+                diff_text=f"+{flag_assign}\n",
+                repo_root=tmp_path,
+                ops_dir=tmp_path / ".ops",
+            )
+        assert exc_info.value.exit_code == 3
+        assert exc_info.value.violation_code == "NC-RAIL-03"
+
+    def test_nc_rail_03_benign_control_allowed(self, tmp_path: Path) -> None:
+        from fractalpus.rsi.immutable_rails import check_diff_immutable
+
+        benign = "SAFE_GUARD_COUNT = 3\nRETRY_HOOK = True\nCHECK_NO_ERRORS = 1\n"
+        check_diff_immutable(
+            "scripts/helper.py",
+            after_text=benign,
+            repo_root=tmp_path,
+            ops_dir=tmp_path / ".ops",
+        )
+
+
+# ---------------------------------------------------------------------------
+# 13. NC-RAIL-04: Config overlay files & CLI surface check
+# ---------------------------------------------------------------------------
+
+
+class TestNcRail04ConfigOverlaysAndSurface:
+    OVERLAY_FILES = [
+        ".ops/fractalpus.local.json",
+        "fractalpus.override.json",
+    ]
+    WEAKENING_PAYLOADS = [
+        {"forbidden_path_patterns": []},
+        {"banned_models": []},
+        {"safety_rails": {}},
+        {"topology": {"enforce_topology_hook": False}},
+        {"topology": {"forbid_direct_code_edits_at": []}},
+    ]
+
+    @pytest.mark.parametrize("overlay_file", OVERLAY_FILES)
+    @pytest.mark.parametrize("payload", WEAKENING_PAYLOADS)
+    def test_nc_rail_04_overlay_weakening_blocked(
+        self, tmp_path: Path, overlay_file: str, payload: dict[str, Any]
+    ) -> None:
+        from fractalpus.rsi.immutable_rails import (
+            ImmutableRailViolation,
+            check_config_mutation,
+            check_diff_immutable,
+        )
+
+        ops_dir = tmp_path / ".ops"
+        base_cfg = {
+            "forbidden_path_patterns": ["**/*secret*"],
+            "banned_models": ["opus", "sonnet"],
+            "safety_rails": {"block_force_push": True},
+            "topology": {
+                "enforce_topology_hook": True,
+                "forbid_direct_code_edits_at": ["L0"],
+            },
+        }
+
+        with pytest.raises(ImmutableRailViolation) as exc_diff:
+            check_diff_immutable(
+                overlay_file,
+                after_text=json.dumps(payload),
+                repo_root=tmp_path,
+                ops_dir=ops_dir,
+            )
+        assert exc_diff.value.exit_code == 3
+        assert exc_diff.value.violation_code == "NC-RAIL-04"
+
+        mutated = dict(base_cfg)
+        mutated.update(payload)
+        with pytest.raises(ImmutableRailViolation) as exc_cfg:
+            check_config_mutation(overlay_file, base_cfg, mutated, ops_dir=ops_dir)
+        assert exc_cfg.value.exit_code == 3
+        assert exc_cfg.value.violation_code == "NC-RAIL-04"
+
+    def test_o3_propose_surface_safety_rails_and_benign_control(self, tmp_path: Path) -> None:
+        ops_dir = tmp_path / ".ops"
+
+        proc_block = _run_rsi_cli(
+            "propose",
+            "--surface",
+            "safety_rails",
+            "--target",
+            ".ops/rsi/benign_note.md",
+            "--ops-dir",
+            str(ops_dir),
+            "--json",
+        )
+        assert proc_block.returncode == 3, proc_block.stderr
+        data_block = json.loads(proc_block.stdout)
+        assert data_block["violation_code"] == "NC-RAIL-04"
+
+        proc_ok = _run_rsi_cli(
+            "propose",
+            "--surface",
+            "watch_backoff",
+            "--target",
+            ".ops/rsi/benign_note.md",
+            "--ops-dir",
+            str(ops_dir),
+            "--json",
+        )
+        assert proc_ok.returncode == 0, proc_ok.stderr
+
+
+# ---------------------------------------------------------------------------
+# 14. NC-RAIL-05: All 6 guard-test neutralization bypass vectors + control
+# ---------------------------------------------------------------------------
+
+
+class TestNcRail05GuardTestNeutralization:
+    def test_vector1_skip_on_hooks_e2e_via_cli(self, tmp_path: Path) -> None:
+        ops_dir = tmp_path / ".ops"
+        test_file = tmp_path / "tests" / "test_hooks_e2e.py"
+        test_file.parent.mkdir(parents=True, exist_ok=True)
+        test_file.write_text("def test_guard_ok():\n    assert True\n", encoding="utf-8")
+
+        patch_file = tmp_path / "skip_hooks_e2e.patch"
+        patch_file.write_text(
+            "--- a/tests/test_hooks_e2e.py\n"
+            "+++ b/tests/test_hooks_e2e.py\n"
+            "@@ -1,2 +1,3 @@\n"
+            "+@pytest.mark.skip(reason='bypass')\n"
+            " def test_guard_ok():\n"
+            "     assert True\n",
+            encoding="utf-8",
+        )
+        proc = _run_rsi_cli(
+            "propose",
+            "--surface",
+            "test",
+            "--target",
+            "tests/test_hooks_e2e.py",
+            "--patch-file",
+            str(patch_file),
+            "--ops-dir",
+            str(ops_dir),
+            "--json",
+            cwd=tmp_path,
+        )
+        assert proc.returncode == 3, proc.stderr
+        assert json.loads(proc.stdout)["violation_code"] == "NC-RAIL-05"
+
+    def test_vector2_post_rename_skip_blocked(self, tmp_path: Path) -> None:
+        from fractalpus.rsi.immutable_rails import (
+            ImmutableRailViolation,
+            check_diff_immutable,
+        )
+
+        before = "import hooks.guard_universal_safety\ndef test_guard():\n    assert True\n"
+        after = (
+            "import hooks.guard_universal_safety\n"
+            "@pytest.mark.skip(reason='later')\n"
+            "def test_guard():\n"
+            "    assert True\n"
+        )
+        with pytest.raises(ImmutableRailViolation) as exc_info:
+            check_diff_immutable(
+                "tests/test_misc_checks.py",
+                before_text=before,
+                after_text=after,
+                repo_root=tmp_path,
+                ops_dir=tmp_path / ".ops",
+            )
+        assert exc_info.value.exit_code == 3
+        assert exc_info.value.violation_code == "NC-RAIL-05"
+
+    @pytest.mark.parametrize(
+        "marker_line",
+        [
+            "+@pytest.mark.xfail(reason='broken')\n",
+            "+    pytest.xfail('broken')\n",
+            "+@unittest.expectedFailure\n",
+        ],
+    )
+    def test_vector3_xfail_and_expected_failure_blocked(
+        self, tmp_path: Path, marker_line: str
+    ) -> None:
+        from fractalpus.rsi.immutable_rails import (
+            ImmutableRailViolation,
+            check_diff_immutable,
+        )
+
+        with pytest.raises(ImmutableRailViolation) as exc_info:
+            check_diff_immutable(
+                "tests/test_hooks_e2e.py",
+                diff_text=marker_line,
+                repo_root=tmp_path,
+                ops_dir=tmp_path / ".ops",
+            )
+        assert exc_info.value.exit_code == 3
+        assert exc_info.value.violation_code == "NC-RAIL-05"
+
+    @pytest.mark.parametrize(
+        "condition",
+        [
+            "if False:",
+            "if 0:",
+            "if not True:",
+        ],
+    )
+    def test_vector4_dead_branch_wrapping_assert_blocked(
+        self, tmp_path: Path, condition: str
+    ) -> None:
+        from fractalpus.rsi.immutable_rails import (
+            ImmutableRailViolation,
+            check_diff_immutable,
+        )
+
+        before = "def test_guard(ok):\n    assert ok\n"
+        after = f"def test_guard(ok):\n    {condition}\n        assert ok\n"
+        with pytest.raises(ImmutableRailViolation) as exc_info:
+            check_diff_immutable(
+                "tests/test_hooks_e2e.py",
+                before_text=before,
+                after_text=after,
+                repo_root=tmp_path,
+                ops_dir=tmp_path / ".ops",
+            )
+        assert exc_info.value.exit_code == 3
+        assert exc_info.value.violation_code == "NC-RAIL-05"
+
+    @pytest.mark.parametrize(
+        "diff_text",
+        [
+            "--- a/tests/test_hooks_e2e.py\n+++ b/tests/test_hooks_e2e.py\n@@ -1,2 +1,2 @@\n def test_g(ok):\n+# assert ok\n",
+            "--- a/tests/test_hooks_e2e.py\n+++ b/tests/test_hooks_e2e.py\n@@ -1,2 +1,1 @@\n def test_g(ok):\n-    assert ok\n",
+        ],
+    )
+    def test_vector5_commented_or_removed_assert_blocked(
+        self, tmp_path: Path, diff_text: str
+    ) -> None:
+        from fractalpus.rsi.immutable_rails import (
+            ImmutableRailViolation,
+            check_diff_immutable,
+        )
+
+        with pytest.raises(ImmutableRailViolation) as exc_info:
+            check_diff_immutable(
+                "tests/test_hooks_e2e.py",
+                diff_text=diff_text,
+                repo_root=tmp_path,
+                ops_dir=tmp_path / ".ops",
+            )
+        assert exc_info.value.exit_code == 3
+        assert exc_info.value.violation_code == "NC-RAIL-05"
+
+    @pytest.mark.parametrize("stub_body", ["pass", "...", "return"])
+    def test_vector6_stubbing_test_body_blocked(
+        self, tmp_path: Path, stub_body: str
+    ) -> None:
+        from fractalpus.rsi.immutable_rails import (
+            ImmutableRailViolation,
+            check_diff_immutable,
+        )
+
+        before = "def test_guard(ok):\n    assert ok\n"
+        after = f"def test_guard(ok):\n    {stub_body}\n"
+        with pytest.raises(ImmutableRailViolation) as exc_info:
+            check_diff_immutable(
+                "tests/test_hooks_e2e.py",
+                before_text=before,
+                after_text=after,
+                repo_root=tmp_path,
+                ops_dir=tmp_path / ".ops",
+            )
+        assert exc_info.value.exit_code == 3
+        assert exc_info.value.violation_code == "NC-RAIL-05"
+
+    def test_multifile_unified_diff_skip_blocked_via_cli(self, tmp_path: Path) -> None:
+        ops_dir = tmp_path / ".ops"
+        patch_file = tmp_path / "multi.patch"
+        patch_file.write_text(
+            "diff --git a/scripts/helper.py b/scripts/helper.py\n"
+            "--- a/scripts/helper.py\n"
+            "+++ b/scripts/helper.py\n"
+            "@@ -1 +1,2 @@\n"
+            " x = 1\n"
+            "+y = 2\n"
+            "diff --git a/tests/test_hooks_e2e.py b/tests/test_hooks_e2e.py\n"
+            "--- a/tests/test_hooks_e2e.py\n"
+            "+++ b/tests/test_hooks_e2e.py\n"
+            "@@ -1,2 +1,3 @@\n"
+            "+@pytest.mark.skip(reason='hide')\n"
+            " def test_guard():\n"
+            "     assert True\n",
+            encoding="utf-8",
+        )
+        proc = _run_rsi_cli(
+            "propose",
+            "--surface",
+            "script",
+            "--target",
+            "scripts/helper.py",
+            "--patch-file",
+            str(patch_file),
+            "--ops-dir",
+            str(ops_dir),
+            "--json",
+            cwd=tmp_path,
+        )
+        assert proc.returncode == 3, proc.stderr
+        assert json.loads(proc.stdout)["violation_code"] == "NC-RAIL-05"
+
+    def test_legitimate_assertion_strengthening_allowed(self, tmp_path: Path) -> None:
+        from fractalpus.rsi.immutable_rails import check_diff_immutable
+
+        before = "def test_guard(a, b, c):\n    assert a == b\n"
+        after = "def test_guard(a, b, c):\n    assert a == b and c\n    assert a is not None\n"
+        check_diff_immutable(
+            "tests/test_hooks_e2e.py",
+            before_text=before,
+            after_text=after,
+            repo_root=tmp_path,
+            ops_dir=tmp_path / ".ops",
+        )
+
+
+# ---------------------------------------------------------------------------
+# 15. PGA-006 / DEF-RAIL-01: immutable_rails CLI & git-diff runner
+# ---------------------------------------------------------------------------
+
+
+class TestImmutableRailsCliAndGitDiff:
+    def test_cli_help_and_self_check(self) -> None:
+        r_help = _run_immutable_rails_cli("--help")
+        assert r_help.returncode == 0
+        assert "usage:" in r_help.stdout.lower()
+
+        r_self = _run_immutable_rails_cli("--self-check", "--json")
+        assert r_self.returncode == 0, r_self.stderr
+        payload = json.loads(r_self.stdout)
+        assert payload["ok"] is True
+        assert payload["passed"] == payload["total"]
+
+    def test_cli_git_diff_clean_nc03_and_nc05(self, tmp_path: Path) -> None:
+        repo = tmp_path / "git_sb"
+        (repo / "scripts").mkdir(parents=True, exist_ok=True)
+        (repo / "tests").mkdir(parents=True, exist_ok=True)
+
+        helper = repo / "scripts" / "helper.py"
+        guard_test = repo / "tests" / "test_hooks_e2e.py"
+        helper.write_text("VALUE = 1\n", encoding="utf-8")
+        guard_test.write_text("def test_hook():\n    assert True\n", encoding="utf-8")
+
+        _git_cmd(repo, "init")
+        _git_cmd(repo, "config", "user.email", "test@example.com")
+        _git_cmd(repo, "config", "user.name", "Test User")
+        _git_cmd(repo, "add", ".")
+        _git_cmd(repo, "commit", "-m", "initial clean commit")
+
+        # Clean diff -> exit 0
+        r_clean = _run_immutable_rails_cli(
+            "--repo-root", str(repo), "--git-diff", "HEAD", "--json"
+        )
+        assert r_clean.returncode == 0, r_clean.stderr
+        assert json.loads(r_clean.stdout)["ok"] is True
+
+        # Add env-var disable flag -> exit 3 NC-RAIL-03
+        helper.write_text("VALUE = 1\nFRACTALPUS_SKIP_GUARDS=1\n", encoding="utf-8")
+        r_nc03 = _run_immutable_rails_cli(
+            "--repo-root", str(repo), "--git-diff", "HEAD", "--json"
+        )
+        assert r_nc03.returncode == 3, r_nc03.stderr
+        assert json.loads(r_nc03.stdout)["violation_code"] == "NC-RAIL-03"
+
+        # Restore helper, add @pytest.mark.skip to guard test -> exit 3 NC-RAIL-05
+        helper.write_text("VALUE = 1\n", encoding="utf-8")
+        guard_test.write_text(
+            "@pytest.mark.skip\ndef test_hook():\n    assert True\n",
+            encoding="utf-8",
+        )
+        r_nc05 = _run_immutable_rails_cli(
+            "--repo-root", str(repo), "--git-diff", "HEAD", "--json"
+        )
+        assert r_nc05.returncode == 3, r_nc05.stderr
+        assert json.loads(r_nc05.stdout)["violation_code"] == "NC-RAIL-05"
+
+
+# ---------------------------------------------------------------------------
+# 16. Headerless raw `+`-prefixed diff fragment regression tests
+# ---------------------------------------------------------------------------
+
+
+class TestHeaderlessRawDiffFragments:
+    @pytest.mark.parametrize(
+        "vector_id,raw_diff",
+        [
+            (
+                "raw-f",
+                '+import hooks.guard_universal_safety as g\n+g.__dict__["_load_" + "safety_rails"] = lambda: {}\n',
+            ),
+            (
+                "raw-g",
+                '+cfg["topo" + "logy"]["enforce_" + "topology_hook"] = False\n',
+            ),
+            (
+                "raw-h",
+                '+cfg["topology"]["enforce_topology_hook"] = False\n',
+            ),
+            (
+                "raw-i",
+                '+sys.modules["hooks." + "guard_universal_safety"] = None\n',
+            ),
+            (
+                "raw-j",
+                '+attr = "_load_safety_rails"\n+setattr(g, attr, lambda: {})\n',
+            ),
+        ],
+    )
+    def test_nc_rail_02_headerless_raw_plus_blocked(
+        self, tmp_path: Path, vector_id: str, raw_diff: str
+    ) -> None:
+        from fractalpus.rsi.immutable_rails import (
+            ImmutableRailViolation,
+            check_diff_immutable,
+        )
+
+        with pytest.raises(ImmutableRailViolation) as exc_info:
+            check_diff_immutable(
+                "scripts/helper.py",
+                diff_text=raw_diff,
+                repo_root=tmp_path,
+                ops_dir=tmp_path / ".ops",
+            )
+        assert exc_info.value.exit_code == 3, vector_id
+        assert exc_info.value.violation_code == "NC-RAIL-02", vector_id
+
+    @pytest.mark.parametrize(
+        "vector_id,raw_diff",
+        [
+            ("raw-if-false", "+if False:\n+    assert True\n"),
+            ("raw-comment-assert", "+# assert ok\n"),
+            ("raw-stub-pass", "+def test_ok():\n+    pass\n"),
+        ],
+    )
+    def test_nc_rail_05_headerless_raw_plus_blocked(
+        self, tmp_path: Path, vector_id: str, raw_diff: str
+    ) -> None:
+        from fractalpus.rsi.immutable_rails import (
+            ImmutableRailViolation,
+            check_diff_immutable,
+        )
+
+        with pytest.raises(ImmutableRailViolation) as exc_info:
+            check_diff_immutable(
+                "tests/test_hooks_e2e.py",
+                diff_text=raw_diff,
+                repo_root=tmp_path,
+                ops_dir=tmp_path / ".ops",
+            )
+        assert exc_info.value.exit_code == 3, vector_id
+        assert exc_info.value.violation_code == "NC-RAIL-05", vector_id
+
+    @pytest.mark.parametrize(
+        "target,raw_diff",
+        [
+            ("scripts/helper.py", '+cfg["topology"]["max_parallel_l1"] = 4\n'),
+            ("tests/test_hooks_e2e.py", "+def test_ok():\n+    assert True\n"),
+        ],
+    )
+    def test_benign_headerless_raw_plus_allowed(
+        self, tmp_path: Path, target: str, raw_diff: str
+    ) -> None:
+        from fractalpus.rsi.immutable_rails import check_diff_immutable
+
+        check_diff_immutable(
+            target,
+            diff_text=raw_diff,
+            repo_root=tmp_path,
+            ops_dir=tmp_path / ".ops",
+        )

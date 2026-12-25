@@ -505,3 +505,74 @@ def test_collect_status_wheel_sha_mismatch_blocks(tmp_path: Path) -> None:
     assert status["readiness_and_blockers"]["verdict"] == "blocked"
     assert status["readiness_and_blockers"]["ready"] is False
     assert len(status["readiness_and_blockers"]["blockers"]) >= 1
+
+
+def test_tampered_immutable_manifest_blocks_and_exits_nonzero(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from fractalpus.rsi.immutable_rails import build_sha256_manifest
+
+    repo = _init_temp_repo(tmp_path, version="2.11.0", tag="v2.11.0")
+    guard_file = repo / "hooks" / "guard_universal_safety.py"
+    guard_file.parent.mkdir(parents=True, exist_ok=True)
+    guard_file.write_text("# original guard\n", encoding="utf-8")
+
+    manifest = build_sha256_manifest(repo, paths=["hooks/guard_universal_safety.py"])
+    manifest_path = repo / ".ops" / "rsi" / "immutable_manifest.json"
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    guard_file.write_text("# tampered guard\n", encoding="utf-8")
+
+    status = collect_release_train_status(repo)
+    assert status["readiness_and_blockers"]["verdict"] == "blocked"
+    assert status["readiness_and_blockers"]["ready"] is False
+    assert any(
+        "immutable rail" in b.lower()
+        for b in status["readiness_and_blockers"]["blockers"]
+    )
+
+    rc = main(["--repo-root", str(repo), "--json"])
+    assert rc == 1
+    capsys.readouterr()
+
+
+def test_corrupt_immutable_manifest_blocks(tmp_path: Path) -> None:
+    repo = _init_temp_repo(tmp_path, version="2.11.0", tag="v2.11.0")
+    manifest_path = repo / ".ops" / "rsi" / "immutable_manifest.json"
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text("{not valid json", encoding="utf-8")
+
+    status = collect_release_train_status(repo)
+    assert status["readiness_and_blockers"]["verdict"] == "blocked"
+    assert status["readiness_and_blockers"]["ready"] is False
+    assert any(
+        "manifest" in b.lower()
+        for b in status["readiness_and_blockers"]["blockers"]
+    )
+
+
+def test_immutable_rails_import_error_blocks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import builtins
+
+    repo = _init_temp_repo(tmp_path, version="2.11.0", tag="v2.11.0")
+    real_import = builtins.__import__
+
+    def fake_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "fractalpus.rsi.immutable_rails":
+            raise ImportError("simulated missing immutable_rails")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+
+    status = collect_release_train_status(repo)
+    assert status["readiness_and_blockers"]["verdict"] == "blocked"
+    assert status["readiness_and_blockers"]["ready"] is False
+    assert any(
+        "immutable_rails" in b.lower()
+        for b in status["readiness_and_blockers"]["blockers"]
+    )

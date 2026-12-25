@@ -676,13 +676,27 @@ def find_repo_root(cwd: str | Path | None = None) -> Path | None:
 def resolve_primary_repo_root(repo_root: str | Path) -> Path | None:
     """Resolve the primary repository root for a linked git worktree.
 
-    Pure-Python (zero subprocess calls): inspects ``<repo_root>/.git`` when it
-    is a regular file pointing to a worktree gitdir containing a ``commondir``
-    file. Returns ``None`` for normal repos, bare repos, submodules (no
-    ``commondir`` file), self-loops, or any malformed/unreadable metadata.
+    Pure-Python (zero subprocess calls): normalizes ``repo_root`` via
+    ``find_repo_root`` (walking upward to ``.git`` if ``find_repo_root`` stops
+    at a nested directory containing only ``.ops``), then inspects
+    ``<root>/.git`` when it is a regular file pointing to a worktree gitdir
+    containing a ``commondir`` file. Returns ``None`` for normal repos, bare
+    repos, submodules (no ``commondir`` file), self-loops, non-git directories,
+    or any malformed/unreadable metadata.
     """
     try:
-        root_path = Path(repo_root)
+        start_path = Path(repo_root).resolve()
+        if start_path.is_file():
+            start_path = start_path.parent
+        root_path = find_repo_root(start_path)
+        if root_path is None or not (root_path / ".git").exists():
+            root_path = None
+            for anc in (start_path, *start_path.parents):
+                if (anc / ".git").exists():
+                    root_path = anc
+                    break
+        if root_path is None:
+            return None
         dot_git = root_path / ".git"
         if not dot_git.is_file() or dot_git.is_dir():
             return None
@@ -729,6 +743,41 @@ def resolve_primary_repo_root(repo_root: str | Path) -> Path | None:
         return primary_root
     except (OSError, UnicodeError, ValueError):
         return None
+
+
+def resolve_ops_root(cwd: str | Path | None = None, *, filename: str | None = None) -> Path:
+    """Resolve the canonical ``.ops`` directory for a repo or linked git worktree.
+
+    Pure-Python (zero subprocess calls):
+      - When ``filename`` is given, prefer worktree-local override
+        ``<repo_root>/.ops/<filename>``, then primary repo
+        ``<primary_root>/.ops/<filename>``, then ``<primary_root>/.ops`` if it
+        exists, else ``<repo_root>/.ops``.
+      - When ``filename`` is ``None`` (shared append-only state such as
+        ``graveyard.jsonl``), prefer ``<primary_root>/.ops`` if it exists, then
+        ``<repo_root>/.ops`` if it exists, else ``<primary_root or repo_root>/.ops``.
+
+    Respects ``FRACTALPUS_DISABLE_WORKTREE_CONFIG_INHERIT``.
+    """
+    start = Path(cwd).resolve() if cwd is not None else Path.cwd().resolve()
+    repo_root = find_repo_root(start) or start
+    should_inherit = not _is_truthy_env("FRACTALPUS_DISABLE_WORKTREE_CONFIG_INHERIT")
+    primary_root = resolve_primary_repo_root(repo_root) if should_inherit else None
+    repo_ops = repo_root / ".ops"
+    primary_ops = primary_root / ".ops" if primary_root is not None else None
+    if filename is not None and str(filename):
+        if (repo_ops / filename).exists():
+            return repo_ops
+        if primary_ops is not None and (primary_ops / filename).exists():
+            return primary_ops
+        if primary_ops is not None and primary_ops.is_dir():
+            return primary_ops
+        return repo_ops
+    if primary_ops is not None and primary_ops.is_dir():
+        return primary_ops
+    if repo_ops.is_dir():
+        return repo_ops
+    return primary_ops if primary_ops is not None else repo_ops
 
 
 def resolve_local_config_path(repo_root: str | Path) -> Path:

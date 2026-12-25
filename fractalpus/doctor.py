@@ -186,8 +186,47 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _resolve_ops_dir(repo_root: Path, *, filename: str | None = None) -> Path:
+    """Resolve the effective ``.ops/`` directory (worktree-inheritance aware).
+
+    Delegates to ``fractalpus.config_loader.resolve_ops_root`` (then
+    ``scripts.config_loader.resolve_ops_root``), falling back to
+    ``repo_root / ".ops"`` so ``python -I`` / isolated tests never crash.
+    """
+    for mod_name in ("fractalpus.config_loader", "scripts.config_loader"):
+        try:
+            mod = __import__(mod_name, fromlist=["resolve_ops_root"])
+            resolver = getattr(mod, "resolve_ops_root", None)
+            if callable(resolver):
+                resolved = resolver(repo_root, filename=filename)
+                if resolved is not None:
+                    return Path(resolved)
+        except Exception:
+            continue
+    return repo_root / ".ops"
+
+
+def _resolve_primary_repo_root(repo_root: Path) -> Path | None:
+    """Return the primary repo root when ``repo_root`` is a linked worktree."""
+    for mod_name in ("fractalpus.config_loader", "scripts.config_loader"):
+        try:
+            mod = __import__(mod_name, fromlist=["resolve_primary_repo_root"])
+            resolver = getattr(mod, "resolve_primary_repo_root", None)
+            if callable(resolver):
+                primary = resolver(repo_root)
+                return Path(primary) if primary is not None else None
+        except Exception:
+            continue
+    return None
+
+
 def _sha256_text_lf(path: Path) -> str:
     data = path.read_bytes().replace(b"\r\n", b"\n")
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_text_crlf(path: Path) -> str:
+    data = path.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
     return hashlib.sha256(data).hexdigest()
 
 
@@ -389,7 +428,7 @@ def _check_lock_pip_debris(repo_root: Path, ctx: dict[str, Any]) -> dict[str, An
 
 def _check_lease_ops_expired(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
     cid = "lease.ops_expired"
-    leases_dir = repo_root / ".ops" / "leases"
+    leases_dir = _resolve_ops_dir(repo_root) / "leases"
     if not leases_dir.is_dir():
         return _make_check(cid, severity="WARN", status="ok", symptom="No .ops/leases directory present.")
 
@@ -454,7 +493,7 @@ def _check_lease_ops_expired(repo_root: Path, ctx: dict[str, Any]) -> dict[str, 
 
 def _check_lease_heterarchy_audit(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
     cid = "lease.heterarchy_audit"
-    ops_dir = repo_root / ".ops"
+    ops_dir = _resolve_ops_dir(repo_root)
     if not ops_dir.is_dir():
         return _make_check(cid, severity="INFO", status="ok", symptom="No .ops directory to audit.")
 
@@ -655,7 +694,7 @@ def _detect_repo_version(repo_root: Path) -> tuple[str | None, str | None]:
 
 def _check_parity_ops_lock_json(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
     cid = "parity.ops_lock_json"
-    ops_dir = repo_root / ".ops"
+    ops_dir = _resolve_ops_dir(repo_root, filename="fractalpus.lock.json")
     lock_path = ops_dir / "fractalpus.lock.json"
 
     if not ops_dir.is_dir():
@@ -1034,7 +1073,7 @@ def _check_hooks_hash_runtime(repo_root: Path, ctx: dict[str, Any]) -> dict[str,
 
 def _check_shifts_orphaned_cards(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
     cid = "shifts.orphaned_cards"
-    shifts_dir = repo_root / ".ops" / "shifts"
+    shifts_dir = _resolve_ops_dir(repo_root) / "shifts"
     if not shifts_dir.is_dir():
         return _make_check(cid, severity="WARN", status="ok", symptom="No .ops/shifts directory present.")
 
@@ -1164,7 +1203,7 @@ def _check_worktree_stale_merged(repo_root: Path, ctx: dict[str, Any]) -> dict[s
 
 def _check_train_hygiene(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
     cid = "train.hygiene"
-    ops_dir = repo_root / ".ops"
+    ops_dir = _resolve_ops_dir(repo_root)
     found: list[str] = []
     if ops_dir.is_dir():
         for pattern in ("*train*.lock", "*train*.wal"):
@@ -1187,8 +1226,11 @@ def _check_config_schema_valid(repo_root: Path, ctx: dict[str, Any]) -> dict[str
     cid = "config.schema_valid"
     errors: dict[str, str] = {}
     checked: list[str] = []
-    for rel in ("fractalpus.config.json", ".ops/fractalpus.json"):
-        path = repo_root / rel
+    targets = (
+        ("fractalpus.config.json", repo_root / "fractalpus.config.json"),
+        (".ops/fractalpus.json", _resolve_ops_dir(repo_root, filename="fractalpus.json") / "fractalpus.json"),
+    )
+    for rel, path in targets:
         if not path.is_file():
             continue
         checked.append(rel)
@@ -1426,8 +1468,25 @@ def _check_config_banned_models(repo_root: Path, ctx: dict[str, Any]) -> dict[st
     effective_models: dict[str, Any] = {}
     override_layers: list[tuple[str, dict[str, Any]]] = []
 
-    for rel in ("fractalpus.config.json", ".ops/fractalpus.json", ".ops/fractalpus.local.json"):
-        path = repo_root / rel
+    candidates: list[tuple[str, Path]] = [
+        ("fractalpus.config.json", repo_root / "fractalpus.config.json"),
+    ]
+    primary_root = _resolve_primary_repo_root(repo_root)
+    for fname in ("fractalpus.json", "fractalpus.local.json"):
+        rel = f".ops/{fname}"
+        resolved_path = _resolve_ops_dir(repo_root, filename=fname) / fname
+        if primary_root is not None:
+            primary_path = primary_root / ".ops" / fname
+            if primary_path.is_file():
+                try:
+                    same = primary_path.resolve() == resolved_path.resolve()
+                except OSError:
+                    same = primary_path == resolved_path
+                if not same:
+                    candidates.append((rel, primary_path))
+        candidates.append((rel, resolved_path))
+
+    for rel, path in candidates:
         if not path.is_file():
             continue
         data, err = _read_json(path)
@@ -1503,11 +1562,12 @@ def _check_config_banned_models(repo_root: Path, ctx: dict[str, Any]) -> dict[st
 
 def _check_config_local_gitignored(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
     cid = "config.local_gitignored"
-    local_cfg = repo_root / ".ops" / "fractalpus.local.json"
+    local_cfg = _resolve_ops_dir(repo_root, filename="fractalpus.local.json") / "fractalpus.local.json"
     if not local_cfg.is_file():
         return _make_check(cid, severity="WARN", status="ok", symptom="No .ops/fractalpus.local.json present.")
 
-    gitignore = repo_root / ".gitignore"
+    owner_root = local_cfg.parent.parent
+    gitignore = owner_root / ".gitignore"
     entry = ".ops/fractalpus.local.json"
     covered = False
     if gitignore.is_file():
@@ -1529,7 +1589,7 @@ def _check_config_local_gitignored(repo_root: Path, ctx: dict[str, Any]) -> dict
     if not covered:
         try:
             proc = subprocess.run(
-                ["git", "-C", str(repo_root), "check-ignore", "-q", entry],
+                ["git", "-C", str(owner_root), "check-ignore", "-q", entry],
                 capture_output=True,
                 text=True,
                 timeout=3,
@@ -1621,9 +1681,8 @@ def _check_env_path_shim_shadow(repo_root: Path, ctx: dict[str, Any]) -> dict[st
 
 def _check_ops_state_files(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
     cid = "ops.state_files"
-    ops_dir = repo_root / ".ops"
-    mission = ops_dir / "MISSION.json"
-    current = ops_dir / "CURRENT.md"
+    mission = _resolve_ops_dir(repo_root, filename="MISSION.json") / "MISSION.json"
+    current = _resolve_ops_dir(repo_root, filename="CURRENT.md") / "CURRENT.md"
     missing: list[str] = []
     if not mission.is_file():
         missing.append(".ops/MISSION.json")
@@ -1635,14 +1694,15 @@ def _check_ops_state_files(repo_root: Path, ctx: dict[str, Any]) -> dict[str, An
 
     if ctx["apply_fix"]:
         created: list[str] = []
+        ops_dir = _resolve_ops_dir(repo_root)
         ops_dir.mkdir(parents=True, exist_ok=True)
         if not mission.is_file():
             tpl = dict(_MISSION_TEMPLATE)
             tpl["updated_at"] = _utc_now().isoformat().replace("+00:00", "Z")
-            _atomic_write_json(mission, tpl)
+            _atomic_write_json(ops_dir / "MISSION.json", tpl)
             created.append(".ops/MISSION.json")
         if not current.is_file():
-            current.write_text(_CURRENT_TEMPLATE, encoding="utf-8")
+            (ops_dir / "CURRENT.md").write_text(_CURRENT_TEMPLATE, encoding="utf-8")
             created.append(".ops/CURRENT.md")
         return _make_check(
             cid,
@@ -1669,7 +1729,7 @@ def _check_ops_state_files(repo_root: Path, ctx: dict[str, Any]) -> dict[str, An
 
 def _check_smartscripts_integrity(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
     cid = "smartscripts.integrity"
-    ss_dir = repo_root / ".ops" / "smartscripts"
+    ss_dir = _resolve_ops_dir(repo_root) / "smartscripts"
     if not ss_dir.is_dir():
         return _make_check(cid, severity="ERROR", status="ok", symptom="No .ops/smartscripts directory present.")
 
@@ -1694,6 +1754,7 @@ def _check_smartscripts_integrity(repo_root: Path, ctx: dict[str, Any]) -> dict[
                 if (
                     _sha256_file(script_path).lower() != expected_low
                     and _sha256_text_lf(script_path).lower() != expected_low
+                    and _sha256_text_crlf(script_path).lower() != expected_low
                 ):
                     drifted.append(f"{manifest.parent.name}:sha256_mismatch")
 

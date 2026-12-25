@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-labelledby="cul-title cul-desc">
   <title id="cul-title">FRACTALPUS v3 · MAX CUL (fractalpus-cul)</title>
-  <desc id="cul-desc">Animated dual-theme architecture diagram of FRACTALPUS v3 MAX CUL — Agent-Native Computer Use Layer featuring Rust DXGI Capture (17.03x zero-copy Arc&lt;SurfaceSnapshot&gt;), SQLite-WAL FTS5/BM25F ElementStore (p99 0.919ms, 0 SQLITE_BUSY), Framed Stdio NativeBridge (cul_cli.exe 10.74ms / culd, B901 to B902 witness, epoch-1 parity), Tier-Isolated PoolScheduler, CulModalityRouter with Multi-Tab CDP Browser Visual QA and $0 Tier 0 to 1 to 2 to Tier 3 Jev Vision Pyramid, and Hardware Kill-Switch with release_all cleanup.</desc>
+  <desc id="cul-desc">Animated dual-theme architecture diagram of FRACTALPUS v3 MAX CUL — Agent-Native Computer Use Layer featuring Rust DXGI Capture (17.03x zero-copy Arc&lt;SurfaceSnapshot&gt;), SQLite-WAL FTS5/BM25F ElementStore (p99 0.919ms, 0 SQLITE_BUSY), Framed Stdio NativeBridge (cul_cli.exe 10.74ms / culd, B901 to B902 witness, epoch-1 parity), Tier-Isolated PoolScheduler, CulModalityRouter with Multi-Tab CDP Browser Visual QA ($0 local Tier 0 to 1 to 2 checks escalating to hosted Tier 3 Jev Vision API), and Hardware Kill-Switch with release_all cleanup.</desc>
 
   <defs>
     <!-- Dark & Light background gradients -->
@@ -368,7 +368,7 @@
     <text class="badge-text" x="78" y="52">FRACTALPUS v3 · MAX CUL (fractalpus-cul)</text>
 
     <text class="title-main" x="49" y="90">MAX CUL — Agent-Native Computer Use Layer</text>
-    <text class="title-sub" x="49" y="112">Multi-Tab CDP Visual QA · $0 Tier 0→1→2 → Tier 3 Jev Vision · SQLite-WAL · Kill-Switch</text>
+    <text class="title-sub" x="49" y="112">Multi-Tab CDP Visual QA · $0 Tier 0→1→2 → Hosted Tier 3 Jev Vision · SQLite-WAL · Kill-Switch</text>
 
     <!-- Header right telemetry chips -->
     <rect class="chip-violet" x="863" y="40" width="176" height="58" rx="10"/>
@@ -519,10 +519,10 @@
 
     <text class="card-title" x="18" y="60">CulModalityRouter</text>
     <text class="card-body" x="18" y="80">Multi-tab CDP browser visual QA &amp; deterministic</text>
-    <text class="card-body" x="18" y="97">$0 Tier 0→1→2 checks before Tier 3 Jev Vision.</text>
+    <text class="card-body" x="18" y="97">$0 Tier 0→1→2 checks → hosted T3 Jev Vision.</text>
 
     <rect class="card-footer-box" x="18" y="108" width="334" height="26" rx="6"/>
-    <text class="card-mono text-fuchsia" x="28" y="125">$0 T0→T1→T2 → T3 Jev Vision · Multi-tab CDP</text>
+    <text class="card-mono text-fuchsia" x="28" y="125">$0 T0→1→2 · Hosted T3 Jev API · Multi-tab CDP</text>
   </g>
 
   <!-- STAGE 06: Hardware Kill-Switch (Emerald + Rose Fail-Closed badge) -->
@@ -619,6 +619,6 @@
       <rect class="badge-emerald" x="464" y="0" width="134" height="38" rx="9"/>
       <text class="pill-mono text-emerald" x="531" y="23" text-anchor="middle">v3 · rs</text>
     </g>
-    <text class="footer-caption" x="612" y="585">crates/fractalpus-cul · Multi-Tab CDP Visual QA · $0 T0→1→2 → T3 Jev</text>
+    <text class="footer-caption" x="612" y="585">crates/fractalpus-cul · Multi-Tab CDP Visual QA · $0 T0→1→2 → Hosted T3 Jev</text>
   </g>
 </svg>

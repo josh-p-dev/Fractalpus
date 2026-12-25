@@ -1,4 +1,4 @@
-"""Unit tests for scripts/velocity_telemetry.py."""
+"""Unit tests for benchmarks/velocity_telemetry.py."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts import velocity_telemetry as vt  # noqa: E402
+from benchmarks import velocity_telemetry as vt  # noqa: E402
 
 
 def test_empty_and_no_duration_inputs() -> None:

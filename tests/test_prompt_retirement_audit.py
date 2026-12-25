@@ -1,4 +1,4 @@
-"""Unit and integration tests for scripts/prompt_retirement_audit.py."""
+"""Unit and integration tests for benchmarks/prompt_retirement_audit.py."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SCRIPT_PATH = REPO_ROOT / "scripts" / "prompt_retirement_audit.py"
+SCRIPT_PATH = REPO_ROOT / "benchmarks" / "prompt_retirement_audit.py"
 
 EXPECTED_SUMMARY_KEYS = {
     "total_rules_scanned",

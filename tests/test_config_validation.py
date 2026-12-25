@@ -300,8 +300,16 @@ def test_allow_overrides_list_and_dict_forms_accepted() -> None:
     assert res_dict["contradictions"] == []
 
 
-def test_repo_fractalpus_config_contract() -> None:
-    cfg = load_config(REPO_ROOT / "fractalpus.config.json")
+def test_repo_fractalpus_config_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("FRACTALPUS_CONFIG", raising=False)
+    monkeypatch.delenv("FRACTALPUS_USER_CONFIG", raising=False)
+    cfg = load_config(
+        cwd=tmp_path,
+        plugin_root=REPO_ROOT,
+        user_config_path=tmp_path / "missing_user.json",
+    )
     res = validate_effective_config(cfg)
     assert res["ok"] is True
     assert res["errors"] == []

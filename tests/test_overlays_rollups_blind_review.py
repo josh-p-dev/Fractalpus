@@ -17,6 +17,9 @@ import pytest
 _SCRIPTS_DIR = str(Path(__file__).resolve().parents[1] / "scripts")
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
+_BENCHMARKS_DIR = str(Path(__file__).resolve().parents[1] / "benchmarks")
+if _BENCHMARKS_DIR not in sys.path:
+    sys.path.insert(0, _BENCHMARKS_DIR)
 
 from baseline_scorer import BaselineScore, score_against_prior_baseline
 from blind_excerpt import (

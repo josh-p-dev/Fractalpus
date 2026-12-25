@@ -24,7 +24,7 @@ def _load_sibling_loader() -> Any:
     existing = sys.modules.get("_sibling_loader")
     if existing is not None:
         return existing
-    loader_path = Path(__file__).resolve().parent / "_sibling_loader.py"
+    loader_path = Path(__file__).resolve().parent.parent / "scripts" / "_sibling_loader.py"
     spec = _importlib_util.spec_from_file_location("_sibling_loader", loader_path)
     if spec is None or spec.loader is None:
         raise ImportError(f"Unable to load _sibling_loader from {loader_path}")
@@ -39,7 +39,9 @@ def _load_sibling_loader() -> Any:
 
 
 _load_sibling_module = _load_sibling_loader().load_sibling_module
-_se_mod = _load_sibling_module("summary_emitter", base_dir=Path(__file__).resolve().parent)
+_se_mod = _load_sibling_module(
+    "summary_emitter", base_dir=Path(__file__).resolve().parent.parent / "scripts"
+)
 _emitter_format_summary = _se_mod.format_summary
 
 _MAX_SYMLINK_HOPS = 16

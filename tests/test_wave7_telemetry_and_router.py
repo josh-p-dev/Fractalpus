@@ -1642,8 +1642,14 @@ def test_cli_w7f_top_json_schema(
 
 
 def test_cli_w7f_top_budget_pills_and_age_formatting(
-    cli: Any, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    cli: Any,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FRACTALPUS_USER_CONFIG", str(tmp_path / "missing_user.json"))
+    monkeypatch.delenv("FRACTALPUS_CONFIG", raising=False)
     ops = _build_synthetic_ops_tree(tmp_path)
     rc = cli.main(["top", "--ops-dir", str(ops), "--all", "--json"])
     payload = json.loads(capsys.readouterr().out)

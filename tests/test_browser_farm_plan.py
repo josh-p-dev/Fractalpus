@@ -1,4 +1,4 @@
-"""Tests for scripts/browser_farm_plan.py."""
+"""Tests for benchmarks/browser_farm_plan.py."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import sys
 
 import pytest
 
-_MODULE_PATH = Path(__file__).resolve().parent.parent / "scripts" / "browser_farm_plan.py"
+_MODULE_PATH = Path(__file__).resolve().parent.parent / "benchmarks" / "browser_farm_plan.py"
 _SPEC = importlib.util.spec_from_file_location("browser_farm_plan", _MODULE_PATH)
 assert _SPEC and _SPEC.loader
 _MOD = importlib.util.module_from_spec(_SPEC)

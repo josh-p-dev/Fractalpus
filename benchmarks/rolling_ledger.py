@@ -39,7 +39,7 @@ def _load_sibling_loader() -> Any:
         return existing
     import importlib.util as _importlib_util
 
-    loader_path = Path(__file__).resolve().parent / "_sibling_loader.py"
+    loader_path = Path(__file__).resolve().parent.parent / "scripts" / "_sibling_loader.py"
     spec = _importlib_util.spec_from_file_location("_sibling_loader", loader_path)
     if spec is None or spec.loader is None:
         raise ImportError(f"Unable to load _sibling_loader from {loader_path}")
@@ -60,7 +60,7 @@ except ImportError:
         from summary_emitter import emit_summary
     except ImportError:
         _se_mod = _load_sibling_loader().try_load_sibling_module(
-            "summary_emitter", base_dir=Path(__file__).resolve().parent
+            "summary_emitter", base_dir=Path(__file__).resolve().parent.parent / "scripts"
         )
         if _se_mod is not None:
             emit_summary = _se_mod.emit_summary

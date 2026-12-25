@@ -30,7 +30,6 @@ from fractalpus.eval_firewall import (
     run_firewalled_evaluation,
     verify_evaluator_manifest,
 )
-from scripts import rsi_lesson_registry as reg
 
 
 def _make_pinned_env(tmp_path: Path):
@@ -280,14 +279,6 @@ def test_exact_mcnemar_and_bootstrap_ci_sanity() -> None:
     assert ci["n"] == 4
 
 
-def test_registry_symmetric_eprocess_integration() -> None:
-    seq = reg.default_sequential_evidence()
-    reg.update_symmetric_sequential_evidence(seq, wins=8, losses=0)
-    assert seq["wins"] == 8
-    assert seq["promotion_e_value"] > 1.0
-    assert seq["e_value"] < 1.0
-
-
 # ---------------------------------------------------------------------------
 # EXP-F3: LOO + MDL Rule Pruning
 # ---------------------------------------------------------------------------
@@ -304,26 +295,6 @@ def test_exp_f3_loo_mdl_quarantines_bloat_and_keeps_incumbent() -> None:
     assert by_id["incumbent_core"].action == "keep"
     assert by_id["net_negative_rule"].action == "quarantine"
     assert by_id["bloated_neutral_rule"].action == "quarantine"
-
-    registry = {
-        "policy_revision": 1,
-        "lessons": {
-            "incumbent_core": {"status": "active_incumbent", "eval_only_archived": False},
-            "net_negative_rule": {"status": "active_incumbent", "eval_only_archived": False},
-            "bloated_neutral_rule": {"status": "active_incumbent", "eval_only_archived": False},
-        },
-    }
-    reg_decisions = reg.prune_registry_rules_mdl(registry, full_loss=0.20, rule_evals=rules, lambda_tokens=0.001)
-    assert len(reg_decisions) == 3
-    assert registry["lessons"]["incumbent_core"]["status"] == "active_incumbent"
-    assert registry["lessons"]["net_negative_rule"]["status"] == "quarantined"
-    assert registry["lessons"]["bloated_neutral_rule"]["status"] == "quarantined"
-    assert registry["policy_revision"] == 3
-    assert len(registry["history"]) == 2
-    # Idempotent re-prune: no spurious policy_revision bump
-    reg.prune_registry_rules_mdl(registry, full_loss=0.20, rule_evals=rules, lambda_tokens=0.001)
-    assert registry["policy_revision"] == 3
-    assert len(registry["history"]) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -387,45 +358,6 @@ def test_p1_1_identity_consistency_mismatch_rejected() -> None:
     )
     assert res.outcome == "no_change"
     assert res.reason == "candidate_digest_mismatch"
-
-
-def test_p1_2_legacy_evidence_migration_equivalence() -> None:
-    # 4 legacy losses followed by 8 symmetric wins MUST equal 12 symmetric observations
-    legacy = reg.default_sequential_evidence()
-    reg.update_sequential_evidence(legacy, wins=0, losses=4)
-    reg.update_symmetric_sequential_evidence(legacy, wins=8, losses=0)
-
-    sym = reg.default_sequential_evidence()
-    reg.update_symmetric_sequential_evidence(sym, wins=0, losses=4)
-    reg.update_symmetric_sequential_evidence(sym, wins=8, losses=0)
-
-    assert legacy["promotion_e_value"] == pytest.approx(sym["promotion_e_value"], rel=1e-9)
-    assert legacy["promote_ready"] is False
-    assert sym["promote_ready"] is False
-
-
-def test_p1_2_legacy_ambiguous_history_fails_closed() -> None:
-    bad_legacy = reg.default_sequential_evidence()
-    bad_legacy["wins"] = 2
-    bad_legacy["losses"] = 3
-    bad_legacy["log_e_value"] = 9.99  # inconsistent with wins=2, losses=3
-    with pytest.raises(ValueError, match="Ambiguous legacy"):
-        reg.update_symmetric_sequential_evidence(bad_legacy, wins=1, losses=0)
-
-
-def test_p1_4_incumbent_lesson_id_never_quarantined() -> None:
-    rules = [RuleEval(rule_id=reg.INCUMBENT_LESSON_ID, tokens=5000, loss_without_rule=0.0)]
-    registry = {
-        "policy_revision": 1,
-        "lessons": {
-            reg.INCUMBENT_LESSON_ID: {"status": "active_incumbent", "eval_only_archived": False, "verdict_epoch": 1},
-        },
-    }
-    decisions = reg.prune_registry_rules_mdl(registry, full_loss=0.20, rule_evals=rules, lambda_tokens=0.01)
-    assert decisions[0]["action"] == "keep"
-    assert decisions[0]["reason"] == "protected_incumbent"
-    assert registry["lessons"][reg.INCUMBENT_LESSON_ID]["status"] == "active_incumbent"
-    assert registry["policy_revision"] == 1
 
 
 def test_p2_5_extreme_alpha_log_space_readiness() -> None:

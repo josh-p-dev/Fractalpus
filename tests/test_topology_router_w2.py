@@ -15,7 +15,6 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from fractalpus import topology_router as tr  # noqa: E402
-from scripts import race_to_router_ingest as rtri  # noqa: E402
 
 LEGACY_SYMBOLS = (
     "TOPOLOGIES",
@@ -138,70 +137,6 @@ def test_round_trip_and_cli_subcommands(tmp_path: Path) -> None:
     assert eval_proc.returncode == 0, eval_proc.stderr
     eval_payload = json.loads(eval_proc.stdout)
     assert eval_payload["total_races"] == 1
-
-
-def test_race_to_router_ingest_uses_consolidated_router_and_safe_io(
-    tmp_path: Path,
-) -> None:
-    ingest_path = REPO_ROOT / "scripts" / "race_to_router_ingest.py"
-    source = ingest_path.read_text(encoding="utf-8")
-    tree = ast.parse(source, filename=str(ingest_path))
-
-    imported_from_topology_router = False
-    raw_write_opens: list[int] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module == "fractalpus":
-            if any(alias.name == "topology_router" for alias in node.names):
-                imported_from_topology_router = True
-        if isinstance(node, ast.ImportFrom) and node.module == "fractalpus.topology_router":
-            imported_from_topology_router = True
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "open"
-        ):
-            for arg in node.args[1:]:
-                if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-                    if "w" in arg.value or "a" in arg.value:
-                        raw_write_opens.append(node.lineno)
-            for kw in node.keywords:
-                if (
-                    kw.arg == "mode"
-                    and isinstance(kw.value, ast.Constant)
-                    and isinstance(kw.value.value, str)
-                    and ("w" in kw.value.value or "a" in kw.value.value)
-                ):
-                    raw_write_opens.append(node.lineno)
-
-    assert imported_from_topology_router, (
-        "race_to_router_ingest.py must import from fractalpus.topology_router"
-    )
-    assert raw_write_opens == [], (
-        f"race_to_router_ingest.py must not use raw open(..., 'w'/'a'): lines {raw_write_opens}"
-    )
-
-    # Non-live evidence_mode must raise IngestError.
-    race_dir = tmp_path / "sim_race"
-    for topo in tr.TOPOLOGIES:
-        subdir = race_dir / topo
-        subdir.mkdir(parents=True, exist_ok=True)
-        (subdir / "trace.json").write_text(
-            json.dumps(
-                {
-                    "topology": topo,
-                    "elapsed_seconds": 10.0,
-                    "tests_exit_code": 0,
-                    "evidence_mode": "simulated",
-                }
-            ),
-            encoding="utf-8",
-        )
-    with pytest.raises(rtri.IngestError):
-        rtri.ingest_race(
-            race_dir=race_dir,
-            ledger_path=tmp_path / "out.jsonl",
-            features_arg=json.dumps({"files": 1, "shared_contracts": 0, "risk": "low"}),
-        )
 
 
 def test_legacy_script_deleted() -> None:

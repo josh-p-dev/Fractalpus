@@ -613,3 +613,251 @@ def test_live_sdist_and_wheel_build_smoke(tmp_path: Path) -> None:
         assert leaked_sdist == [], leaked_sdist
         assert any(n.endswith("/scripts/fractalpus_cli.py") for n in sdist_names)
         assert any(n.endswith("/fractalpus/cli.py") for n in sdist_names)
+
+
+# ---------------------------------------------------------------------------
+# 4. AG-6.3 Web Cockpit UI Asset Guard (NC-6.4) & NC-6.3 Orphaned Test-Deletion Guard
+# ---------------------------------------------------------------------------
+
+
+def _init_git_repo(repo: Path) -> None:
+    """Initialize an isolated git repo with an initial commit inside tmp_path."""
+    subprocess.run(["git", "init"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.name", "Test User"],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(["git", "add", "-A"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "init"],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+    )
+
+
+def test_ag63_nc63_clean_synthetic_repo_passes(tmp_path: Path) -> None:
+    repo = _copy_manifest_repo(tmp_path / "clean")
+    _init_git_repo(repo)
+
+    proc = _run_hygiene_cli("--repo", str(repo), "--json")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is True
+    assert payload["findings"] == []
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_ag63_web_cockpit_index_html_fails_closed(tmp_path: Path, staged: bool) -> None:
+    repo = _copy_manifest_repo(tmp_path / ("cockpit_staged" if staged else "cockpit_untracked"))
+    _init_git_repo(repo)
+
+    target = repo / "web" / "cockpit" / "index.html"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("<html><body>cockpit</body></html>\n", encoding="utf-8")
+    if staged:
+        subprocess.run(
+            ["git", "add", "web/cockpit/index.html"],
+            cwd=str(repo),
+            check=True,
+            capture_output=True,
+        )
+
+    proc = _run_hygiene_cli("--repo", str(repo), "--json")
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is False
+    assert any(
+        f["kind"] == "web_cockpit_ui_bloat"
+        and f["rule"] == "AG-6.3"
+        and f["path"] == "web/cockpit/index.html"
+        for f in payload["findings"]
+    ), payload["findings"]
+
+
+def test_ag63_fractalpus_cockpit_app_js_fails_closed(tmp_path: Path) -> None:
+    repo = _copy_manifest_repo(tmp_path / "cockpit_js")
+    _init_git_repo(repo)
+
+    target = repo / "fractalpus" / "cockpit" / "app.js"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("console.log('cockpit');\n", encoding="utf-8")
+
+    proc = _run_hygiene_cli("--repo", str(repo), "--json")
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    payload = json.loads(proc.stdout)
+    assert any(
+        f["kind"] == "web_cockpit_ui_bloat"
+        and f["rule"] == "AG-6.3"
+        and f["path"] == "fractalpus/cockpit/app.js"
+        for f in payload["findings"]
+    ), payload["findings"]
+
+
+def test_ag63_ui_dashboard_tsx_fails_closed(tmp_path: Path) -> None:
+    repo = _copy_manifest_repo(tmp_path / "ui_tsx")
+    _init_git_repo(repo)
+
+    target = repo / "ui" / "dashboard.tsx"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("export function Dashboard() { return null; }\n", encoding="utf-8")
+
+    proc = _run_hygiene_cli("--repo", str(repo), "--json")
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    payload = json.loads(proc.stdout)
+    assert any(
+        f["kind"] == "web_cockpit_ui_bloat"
+        and f["rule"] == "AG-6.3"
+        and f["path"] == "ui/dashboard.tsx"
+        for f in payload["findings"]
+    ), payload["findings"]
+
+
+def test_ag63_binary_cockpit_logo_png_fails_closed(tmp_path: Path) -> None:
+    repo = _copy_manifest_repo(tmp_path / "cockpit_png")
+    _init_git_repo(repo)
+
+    target = repo / "web" / "cockpit" / "logo.png"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+
+    proc = _run_hygiene_cli("--repo", str(repo), "--json")
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    payload = json.loads(proc.stdout)
+    assert any(
+        f["kind"] == "web_cockpit_ui_bloat"
+        and f["rule"] == "AG-6.3"
+        and f["path"] == "web/cockpit/logo.png"
+        for f in payload["findings"]
+    ), payload["findings"]
+
+
+def test_ag63_cul_lab_allowlist_is_exact_and_case_sensitive(tmp_path: Path) -> None:
+    # Exact allowlisted path passes.
+    ok_repo = _copy_manifest_repo(tmp_path / "cul_ok")
+    _init_git_repo(ok_repo)
+    allowed = ok_repo / "docs" / "cul" / "Fractalpus-CUL-Lab.html"
+    allowed.parent.mkdir(parents=True, exist_ok=True)
+    allowed.write_text("<html><body>CUL Lab</body></html>\n", encoding="utf-8")
+
+    ok_proc = _run_hygiene_cli("--repo", str(ok_repo), "--json")
+    assert ok_proc.returncode == 0, ok_proc.stdout + ok_proc.stderr
+    ok_payload = json.loads(ok_proc.stdout)
+    assert ok_payload["ok"] is True
+    assert ok_payload["findings"] == []
+
+    # Wrong-case path is NOT allowlisted and fails closed.
+    bad_repo = _copy_manifest_repo(tmp_path / "cul_wrong_case")
+    _init_git_repo(bad_repo)
+    wrong_case = bad_repo / "docs" / "cul" / "fractalpus-cul-lab.html"
+    wrong_case.parent.mkdir(parents=True, exist_ok=True)
+    wrong_case.write_text("<html><body>CUL Lab</body></html>\n", encoding="utf-8")
+
+    bad_proc = _run_hygiene_cli("--repo", str(bad_repo), "--json")
+    assert bad_proc.returncode == 1, bad_proc.stdout + bad_proc.stderr
+    bad_payload = json.loads(bad_proc.stdout)
+    assert any(
+        f["kind"] == "web_cockpit_ui_bloat"
+        and f["rule"] == "AG-6.3"
+        and f["path"] == "docs/cul/fractalpus-cul-lab.html"
+        for f in bad_payload["findings"]
+    ), bad_payload["findings"]
+
+
+@pytest.mark.parametrize(
+    ("prod_rel", "test_rel", "staged"),
+    [
+        ("scripts/foo.py", "tests/test_foo.py", False),
+        ("scripts/foo.py", "tests/test_foo.py", True),
+        ("fractalpus/bar.py", "tests/test_bar.py", False),
+        ("hooks/baz.py", "tests/test_baz.py", True),
+    ],
+)
+def test_nc63_orphaned_test_deletion_fails_closed(
+    tmp_path: Path,
+    prod_rel: str,
+    test_rel: str,
+    staged: bool,
+) -> None:
+    repo = _copy_manifest_repo(tmp_path / "orphan_del")
+    prod_path = repo / prod_rel
+    test_path = repo / test_rel
+    prod_path.parent.mkdir(parents=True, exist_ok=True)
+    test_path.parent.mkdir(parents=True, exist_ok=True)
+    prod_path.write_text("def run() -> int:\n    return 1\n", encoding="utf-8")
+    test_path.write_text("def test_run() -> None:\n    assert True\n", encoding="utf-8")
+    _init_git_repo(repo)
+
+    if staged:
+        subprocess.run(["git", "rm", test_rel], cwd=str(repo), check=True, capture_output=True)
+    else:
+        test_path.unlink()
+
+    proc = _run_hygiene_cli("--repo", str(repo), "--json")
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    payload = json.loads(proc.stdout)
+    assert any(
+        f["kind"] == "orphaned_test_deletion"
+        and f["rule"] == "NC-6.3"
+        and f["path"] == test_rel
+        and f["match"] == prod_rel
+        for f in payload["findings"]
+    ), payload["findings"]
+
+
+@pytest.mark.parametrize("mode", ["both_unstaged", "mixed_staged_prod"])
+def test_nc63_paired_prod_and_test_deletion_passes(tmp_path: Path, mode: str) -> None:
+    repo = _copy_manifest_repo(tmp_path / f"paired_del_{mode}")
+    prod_path = repo / "scripts" / "foo.py"
+    test_path = repo / "tests" / "test_foo.py"
+    prod_path.parent.mkdir(parents=True, exist_ok=True)
+    test_path.parent.mkdir(parents=True, exist_ok=True)
+    prod_path.write_text("def foo() -> int:\n    return 42\n", encoding="utf-8")
+    test_path.write_text("def test_foo() -> None:\n    assert True\n", encoding="utf-8")
+    _init_git_repo(repo)
+
+    if mode == "both_unstaged":
+        prod_path.unlink()
+        test_path.unlink()
+    else:
+        subprocess.run(["git", "rm", "scripts/foo.py"], cwd=str(repo), check=True, capture_output=True)
+        test_path.unlink()
+
+    proc = _run_hygiene_cli("--repo", str(repo), "--json")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is True
+    assert payload["findings"] == []
+
+
+def test_ag63_nc63_non_git_dir_degrades_gracefully(tmp_path: Path) -> None:
+    repo = _copy_manifest_repo(tmp_path / "non_git")
+    assert not (repo / ".git").exists()
+
+    clean_proc = _run_hygiene_cli("--repo", str(repo), "--json")
+    assert clean_proc.returncode == 0, clean_proc.stdout + clean_proc.stderr
+    clean_payload = json.loads(clean_proc.stdout)
+    assert clean_payload["ok"] is True
+    assert clean_payload["findings"] == []
+
+    target = repo / "web" / "cockpit" / "index.html"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("<html><body>cockpit</body></html>\n", encoding="utf-8")
+
+    bloat_proc = _run_hygiene_cli("--repo", str(repo), "--json")
+    assert bloat_proc.returncode == 1, bloat_proc.stdout + bloat_proc.stderr
+    bloat_payload = json.loads(bloat_proc.stdout)
+    assert any(
+        f["kind"] == "web_cockpit_ui_bloat"
+        and f["rule"] == "AG-6.3"
+        and f["path"] == "web/cockpit/index.html"
+        for f in bloat_payload["findings"]
+    ), bloat_payload["findings"]

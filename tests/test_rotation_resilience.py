@@ -1,4 +1,4 @@
-"""Fault-injection and resilience tests for scripts.rotation_resilience."""
+"""Fault-injection and resilience tests for benchmarks.rotation_resilience."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.rotation_resilience import (  # noqa: E402
+from benchmarks.rotation_resilience import (  # noqa: E402
     ROTATION_PHASES,
     RotationError,
     RotationJournal,
@@ -427,7 +427,7 @@ def test_atomic_write_json_no_stray_temp_files(tmp_path: Path):
 
 def _run_cli(*args: str):
     return subprocess.run(
-        [sys.executable, "-m", "scripts.rotation_resilience", *args],
+        [sys.executable, "-m", "benchmarks.rotation_resilience", *args],
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,

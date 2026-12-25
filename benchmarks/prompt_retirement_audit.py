@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import argparse
 import ast
+from bisect import bisect_right
+from collections import Counter
 import datetime as _dt
 import io
 import json
@@ -273,19 +275,26 @@ def _extract_executable_test_lines(path: Path) -> list[tuple[int, str]]:
         return []
 
     docstring_lines: set[int] = set()
-    for node in ast.walk(tree):
+    stack: list[ast.AST] = [tree]
+    while stack:
+        node = stack.pop()
         if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            body = getattr(node, "body", ())
             if (
-                node.body
-                and isinstance(node.body[0], ast.Expr)
-                and isinstance(node.body[0].value, ast.Constant)
-                and isinstance(node.body[0].value.value, str)
+                body
+                and isinstance(body[0], ast.Expr)
+                and isinstance(body[0].value, ast.Constant)
+                and isinstance(body[0].value.value, str)
             ):
-                doc_node = node.body[0]
+                doc_node = body[0]
                 start = getattr(doc_node, "lineno", 0)
                 end = getattr(doc_node, "end_lineno", start)
                 for ln in range(start, end + 1):
                     docstring_lines.add(ln)
+        for attr in ("body", "orelse", "finalbody", "handlers"):
+            children = getattr(node, attr, None)
+            if isinstance(children, list):
+                stack.extend(children)
 
     per_line: dict[int, list[str]] = {}
     try:
@@ -349,13 +358,13 @@ def _build_evidence_index(repo_root: Path) -> list[dict[str, Any]]:
 
 def _select_non_overlapping_matches(
     line_lower: str,
-    terms: list[str],
+    terms_sorted: list[str],
     occupied_spans: list[tuple[int, int]],
 ) -> list[str]:
     """Select terms whose first non-overlapping match does not overlap occupied_spans."""
     selected: list[str] = []
-    # Match longer terms first so e.g. `scripts/ci_router.py` claims its span before `ci_router`.
-    for term in sorted(terms, key=lambda t: (-len(t), t)):
+    # Expect longer terms first so e.g. `scripts/ci_router.py` claims its span before `ci_router`.
+    for term in terms_sorted:
         start = 0
         while True:
             idx = line_lower.find(term, start)
@@ -370,24 +379,79 @@ def _select_non_overlapping_matches(
     return sorted(selected)
 
 
+def _build_term_lookup(
+    evidence_entries: list[dict[str, Any]],
+) -> Any:
+    """Build a memoized exact-substring inverted lookup over evidence entries."""
+    parts = [entry["lower"] for entry in evidence_entries]
+    blob = "\n".join(parts)
+    entry_starts: list[int] = []
+    offset = 0
+    for part in parts:
+        entry_starts.append(offset)
+        offset += len(part) + 1
+    cache: dict[str, frozenset[int]] = {}
+
+    def lookup(term: str) -> frozenset[int]:
+        cached = cache.get(term)
+        if cached is not None:
+            return cached
+        if not blob:
+            cache[term] = frozenset()
+            return cache[term]
+        hits: set[int] = set()
+        pos = blob.find(term)
+        while pos != -1:
+            hits.add(bisect_right(entry_starts, pos) - 1)
+            next_nl = blob.find("\n", pos)
+            if next_nl == -1:
+                break
+            pos = blob.find(term, next_nl + 1)
+        frozen = frozenset(hits)
+        cache[term] = frozen
+        return frozen
+
+    return lookup
+
+
 def _match_rule_to_evidence(
-    rule: dict[str, Any], evidence_entries: list[dict[str, Any]]
+    rule: dict[str, Any],
+    evidence_entries: list[dict[str, Any]],
+    term_lookup: Any | None = None,
 ) -> dict[str, Any] | None:
     anchors, keywords = _extract_anchors_and_keywords(rule["rule_text"])
     if not anchors and len(keywords) < 3:
         return None
 
+    anchors_sorted = sorted(anchors, key=lambda t: (-len(t), t))
+    keywords_sorted = sorted(keywords, key=lambda t: (-len(t), t))
+
+    if term_lookup is not None:
+        candidate_idxs: set[int] = set()
+        for anchor in anchors_sorted:
+            candidate_idxs.update(term_lookup(anchor))
+        if len(keywords_sorted) >= 4:
+            kw_counts: Counter[int] = Counter()
+            for kw in keywords_sorted:
+                kw_counts.update(term_lookup(kw))
+            for idx, cnt in kw_counts.items():
+                if cnt >= 4:
+                    candidate_idxs.add(idx)
+        candidates_iter = (evidence_entries[i] for i in sorted(candidate_idxs))
+    else:
+        candidates_iter = iter(evidence_entries)
+
     best_key: tuple[int, int, int, int, str, int] | None = None
     best_candidate: dict[str, Any] | None = None
 
-    for entry in evidence_entries:
+    for entry in candidates_iter:
         line_lower = entry["lower"]
         occupied_spans: list[tuple[int, int]] = []
         matched_anchors = _select_non_overlapping_matches(
-            line_lower, anchors, occupied_spans
+            line_lower, anchors_sorted, occupied_spans
         )
         matched_keywords = _select_non_overlapping_matches(
-            line_lower, keywords, occupied_spans
+            line_lower, keywords_sorted, occupied_spans
         )
 
         confidence: str | None = None
@@ -450,25 +514,202 @@ def audit_repo(repo_root: Path) -> dict[str, Any]:
     """Audit prompt files in ``repo_root`` for rules backed by existing evidence."""
     root = Path(repo_root).resolve()
     prompt_files = _discover_prompt_files(root)
-    evidence_entries = _build_evidence_index(root)
 
-    per_file_breakdown: dict[str, dict[str, int]] = {}
-    candidates: list[dict[str, Any]] = []
+    file_rules: list[tuple[str, list[dict[str, Any]]]] = []
+    all_anchors: set[str] = set()
+    all_keywords: set[str] = set()
+    rule_terms_cache: list[tuple[list[str], list[str]]] = []
     total_rules_scanned = 0
 
     for prompt_path in prompt_files:
         rel_path = _posix_rel(prompt_path, root)
         rules = _extract_rules(prompt_path, root)
+        file_rules.append((rel_path, rules))
+        for rule in rules:
+            total_rules_scanned += 1
+            anchors, keywords = _extract_anchors_and_keywords(rule["rule_text"])
+            anchors_sorted = sorted(anchors, key=lambda t: (-len(t), t))
+            keywords_sorted = sorted(keywords, key=lambda t: (-len(t), t))
+            all_anchors.update(anchors_sorted)
+            all_keywords.update(keywords_sorted)
+            rule_terms_cache.append((anchors_sorted, keywords_sorted))
+
+    # Build a fast raw-line evidence index first, deferring AST+tokenize for
+    # test files to only those that contain at least one raw-line candidate hit.
+    raw_entries: list[dict[str, Any]] = []
+    test_file_paths: dict[str, Path] = {}
+    for path, ev_type in _discover_evidence_files(root):
+        rel_path = _posix_rel(path, root)
+        if ev_type == "test":
+            test_file_paths[rel_path] = path
+        lines = _safe_read_lines(path)
+        if lines is None:
+            continue
+        for line_no, raw_line in enumerate(lines, start=1):
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            raw_entries.append(
+                {
+                    "path": rel_path,
+                    "line": line_no,
+                    "type": ev_type,
+                    "lower": stripped.lower(),
+                }
+            )
+
+    raw_lookup = _build_term_lookup(raw_entries)
+    exec_lines_cache: dict[str, dict[int, str]] = {}
+
+    def _get_exec_line_map(rel_path: str) -> dict[int, str]:
+        cached = exec_lines_cache.get(rel_path)
+        if cached is not None:
+            return cached
+        path = test_file_paths[rel_path]
+        line_map = {
+            ln: exec_text.strip().lower()
+            for ln, exec_text in _extract_executable_test_lines(path)
+            if exec_text.strip()
+        }
+        exec_lines_cache[rel_path] = line_map
+        return line_map
+
+    per_file_breakdown: dict[str, dict[str, int]] = {}
+    candidates: list[dict[str, Any]] = []
+    rule_idx = 0
+
+    for rel_path, rules in file_rules:
         file_candidates = 0
         file_tokens_saved = 0
 
         for rule in rules:
-            total_rules_scanned += 1
-            candidate = _match_rule_to_evidence(rule, evidence_entries)
-            if candidate is not None:
-                candidates.append(candidate)
+            anchors_sorted, keywords_sorted = rule_terms_cache[rule_idx]
+            rule_idx += 1
+            if not anchors_sorted and len(keywords_sorted) < 3:
+                continue
+
+            anchor_counts: Counter[int] = Counter()
+            for anchor in anchors_sorted:
+                anchor_counts.update(raw_lookup(anchor))
+            kw_counts: Counter[int] = Counter()
+            if keywords_sorted:
+                for kw in keywords_sorted:
+                    kw_counts.update(raw_lookup(kw))
+
+            candidate_idxs: set[int] = set(anchor_counts.keys())
+            if len(keywords_sorted) >= 4:
+                for idx, cnt in kw_counts.items():
+                    if cnt >= 4:
+                        candidate_idxs.add(idx)
+
+            # Rank candidates by optimistic upper-bound score so the best real match
+            # is found first and weaker lines skip AST/tokenize and span selection.
+            scored_candidates: list[tuple[tuple[int, int, int, int], int]] = []
+            for idx in candidate_idxs:
+                entry = raw_entries[idx]
+                max_a = anchor_counts.get(idx, 0)
+                max_k = kw_counts.get(idx, 0)
+                if max_a >= 2 or (max_a == 1 and max_k >= 2):
+                    max_c = 2
+                elif max_a == 1 or max_k >= 4:
+                    max_c = 1
+                else:
+                    continue
+                upper = (max_c, _EVIDENCE_TYPE_RANK[entry["type"]], max_a, max_k)
+                scored_candidates.append((upper, idx))
+            scored_candidates.sort(
+                key=lambda item: (
+                    -item[0][0],
+                    -item[0][1],
+                    -item[0][2],
+                    -item[0][3],
+                    raw_entries[item[1]]["path"],
+                    raw_entries[item[1]]["line"],
+                )
+            )
+
+            best_key: tuple[int, int, int, int] | None = None
+            best_candidate: dict[str, Any] | None = None
+            for upper, idx in scored_candidates:
+                entry = raw_entries[idx]
+                if best_key is not None:
+                    if upper < best_key:
+                        break
+                    if upper == best_key and (entry["path"], entry["line"]) >= (
+                        best_candidate["evidence_path"],  # type: ignore[index]
+                        best_candidate["evidence_line"],  # type: ignore[index]
+                    ):
+                        continue
+
+                if entry["type"] == "test":
+                    exec_map = _get_exec_line_map(entry["path"])
+                    exec_lower = exec_map.get(entry["line"])
+                    if exec_lower is None:
+                        continue
+                    line_lower = exec_lower
+                else:
+                    line_lower = entry["lower"]
+
+                occupied_spans: list[tuple[int, int]] = []
+                matched_anchors = _select_non_overlapping_matches(
+                    line_lower, anchors_sorted, occupied_spans
+                )
+                matched_keywords = _select_non_overlapping_matches(
+                    line_lower, keywords_sorted, occupied_spans
+                )
+
+                confidence: str | None = None
+                if len(matched_anchors) >= 2:
+                    confidence = "high"
+                elif len(matched_anchors) == 1 and len(matched_keywords) >= 2:
+                    confidence = "high"
+                elif len(matched_anchors) == 1:
+                    confidence = "medium"
+                elif len(matched_keywords) >= 4:
+                    confidence = "medium"
+
+                if confidence is None:
+                    continue
+
+                score_key = (
+                    _CONFIDENCE_RANK[confidence],
+                    _EVIDENCE_TYPE_RANK[entry["type"]],
+                    len(matched_anchors),
+                    len(matched_keywords),
+                )
+                if best_key is not None:
+                    if score_key < best_key:
+                        continue
+                    if score_key == best_key and (entry["path"], entry["line"]) >= (
+                        best_candidate["evidence_path"],  # type: ignore[index]
+                        best_candidate["evidence_line"],  # type: ignore[index]
+                    ):
+                        continue
+
+                reason_parts: list[str] = []
+                if matched_anchors:
+                    reason_parts.append(f"anchors: {', '.join(matched_anchors[:4])}")
+                if matched_keywords and len(matched_anchors) < 2:
+                    reason_parts.append(f"keywords: {', '.join(matched_keywords[:4])}")
+                reason = f"Matched {entry['type']} evidence ({'; '.join(reason_parts)})"
+
+                best_key = score_key
+                best_candidate = {
+                    "prompt_file": rule["prompt_file"],
+                    "line_number": rule["line_number"],
+                    "rule_text": rule["rule_text"],
+                    "evidence_path": entry["path"],
+                    "evidence_line": entry["line"],
+                    "evidence_type": entry["type"],
+                    "confidence": confidence,
+                    "reason": reason,
+                    "estimated_tokens_saved": _estimate_tokens(rule["rule_text"]),
+                }
+
+            if best_candidate is not None:
+                candidates.append(best_candidate)
                 file_candidates += 1
-                file_tokens_saved += candidate["estimated_tokens_saved"]
+                file_tokens_saved += best_candidate["estimated_tokens_saved"]
 
         per_file_breakdown[rel_path] = {
             "rules_scanned": len(rules),

@@ -4,7 +4,7 @@
 Reuses existing Fractalpus engines without mutating ``sys.path``:
 - ``fractalpus.experiment_scientist.PreRegisteredHypothesis``
 - ``fractalpus.anytime_scientist.BettingEProcess``
-- ``scripts.velocity_telemetry.summarize_records`` (via ``_sibling_loader``)
+- ``benchmarks.velocity_telemetry.summarize_records`` (via ``_sibling_loader``)
 - ``scripts.astra_scar_harvester._infer_category``, ``SEVERITY_RANK`` (via ``_sibling_loader``)
 """
 
@@ -24,6 +24,7 @@ import sys
 from typing import Any
 
 _THIS_DIR = pathlib.Path(__file__).resolve().parent
+_SCRIPTS_DIR = _THIS_DIR.parent / "scripts"
 
 
 def _import_sibling_loader():
@@ -31,9 +32,9 @@ def _import_sibling_loader():
         from scripts._sibling_loader import load_sibling_module
         return load_sibling_module
     except ImportError:  # pragma: no cover - script-mode import fallback
-        _spec = importlib.util.spec_from_file_location("_sibling_loader", _THIS_DIR / "_sibling_loader.py")
+        _spec = importlib.util.spec_from_file_location("_sibling_loader", _SCRIPTS_DIR / "_sibling_loader.py")
         if _spec is None or _spec.loader is None:
-            raise ImportError(f"Cannot load sibling loader from {_THIS_DIR}")
+            raise ImportError(f"Cannot load sibling loader from {_SCRIPTS_DIR}")
         _mod = importlib.util.module_from_spec(_spec)
         sys.modules.setdefault("_sibling_loader", _mod)
         _spec.loader.exec_module(_mod)
@@ -53,13 +54,13 @@ except ImportError:  # pragma: no cover - optional when package not on path
     BettingEProcess = None  # type: ignore[assignment]
 
 try:
-    _velocity_mod = _load_sibling_module("velocity_telemetry")
+    _velocity_mod = _load_sibling_module("velocity_telemetry", base_dir=_THIS_DIR)
     summarize_records = getattr(_velocity_mod, "summarize_records", None)
 except Exception:  # pragma: no cover - defensive fallback
     summarize_records = None
 
 try:
-    _scar_mod = _load_sibling_module("astra_scar_harvester")
+    _scar_mod = _load_sibling_module("astra_scar_harvester", base_dir=_SCRIPTS_DIR)
     _infer_category = getattr(_scar_mod, "_infer_category", None)
     SEVERITY_RANK = getattr(_scar_mod, "SEVERITY_RANK", {"P0": 0, "P1": 1, "P2": 2})
 except Exception:  # pragma: no cover - defensive fallback
@@ -290,7 +291,7 @@ def generate_hypotheses(observation: dict | list, *, alpha: float = 0.05) -> tup
             if dict_records and summarize_records is not None:
                 try:
                     summary = summarize_records(dict_records)
-                    reused.add("scripts.velocity_telemetry.summarize_records")
+                    reused.add("benchmarks.velocity_telemetry.summarize_records")
                     fail_rate = float(summary.get("ci_fail_rate", 0.0) or 0.0) if isinstance(summary, dict) else 0.0
                     items.append(_make_hypothesis(
                         hypothesis_id="T1",

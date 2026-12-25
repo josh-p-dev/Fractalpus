@@ -1,4 +1,4 @@
-"""Deterministic unit tests for scripts.autonomous_scientist_cli."""
+"""Deterministic unit tests for benchmarks.autonomous_scientist_cli."""
 
 from __future__ import annotations
 
@@ -14,7 +14,10 @@ from typing import Any
 
 import pytest
 
-_CLI_PATH = Path(__file__).resolve().parent.parent / "scripts" / "autonomous_scientist_cli.py"
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+_CLI_PATH = _REPO_ROOT / "benchmarks" / "autonomous_scientist_cli.py"
 _SPEC = importlib.util.spec_from_file_location("autonomous_scientist_cli", _CLI_PATH)
 assert _SPEC is not None and _SPEC.loader is not None
 cli = importlib.util.module_from_spec(_SPEC)

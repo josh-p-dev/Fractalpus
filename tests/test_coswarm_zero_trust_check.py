@@ -1,4 +1,4 @@
-"""Tests for scripts/coswarm_zero_trust_check.py."""
+"""Tests for benchmarks/coswarm_zero_trust_check.py."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SCRIPT_PATH = REPO_ROOT / "scripts" / "coswarm_zero_trust_check.py"
+SCRIPT_PATH = REPO_ROOT / "benchmarks" / "coswarm_zero_trust_check.py"
 
 
 def _load_module() -> Any:

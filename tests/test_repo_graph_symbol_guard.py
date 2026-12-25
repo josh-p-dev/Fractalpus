@@ -17,8 +17,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts import fact_card, repo_graph, symbol_guard
-from scripts.fact_card import (
+from benchmarks import fact_card
+from scripts import repo_graph, symbol_guard
+from benchmarks.fact_card import (
     check_grounding,
     classify_semantic_role as fc_classify_role,
     extract_fact_card,

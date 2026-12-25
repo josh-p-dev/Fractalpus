@@ -56,7 +56,7 @@ AGENT_SETUP_HEADER_RE = re.compile(
     re.MULTILINE,
 )
 CHANGELOG_HEADING_RE = re.compile(
-    rf"^##\s+\[(?P<heading>[^\]]+)\]",
+    r"^##\s+\[(?P<heading>[^\]]+)\]",
     re.MULTILINE,
 )
 
@@ -70,6 +70,9 @@ CHECKED_FILES: tuple[str, ...] = (
 )
 LIVING_DOCS_MANIFEST_REL = "docs/LIVING_DOCS_MANIFEST.json"
 LIVING_DOCS_REMEDIATION_CMD = "python -B scripts/sync_living_docs.py --write"
+ADVISORY_SYNC_PENDING = "ADVISORY_SYNC_PENDING"
+_INT_TOKEN_RE = re.compile(r"\d+")
+_SEMVER_FINDALL_RE = re.compile(SEMVER_RE)
 
 
 @dataclass(frozen=True)
@@ -530,12 +533,72 @@ def _check_doc_jev_honesty(
     return [], mismatches
 
 
+def _resolve_strict_mode(strict: bool | None = None) -> bool:
+    """Resolve whether strict exact living-docs parity is enforced.
+
+    Strict mode is enabled when ``strict=True`` (e.g. ``--strict``),
+    ``FRACTALPUS_STRICT_DOC_PARITY`` is truthy, or ``GITHUB_REF_TYPE == "tag"``
+    (automated tag releases).
+    """
+    if strict is not None:
+        return bool(strict)
+    env_strict = os.environ.get("FRACTALPUS_STRICT_DOC_PARITY", "").strip().lower()
+    if env_strict in {"1", "true", "yes", "on"}:
+        return True
+    return os.environ.get("GITHUB_REF_TYPE", "").strip().lower() == "tag"
+
+
+def _is_additive_capability_count_drift(item: dict[str, Any]) -> bool:
+    """Return True iff *item* is a monotonic additive numeric count drift.
+
+    Feature PRs that add drop-in commands/skills/roles/scripts should not
+    serialize on ``README.md`` / ``docs/ARCHITECTURE.md`` autogen count blocks.
+    Version mismatches, missing/malformed markers, broken links, non-numeric
+    diffs, and capability count regressions (``live < doc``) always return False.
+    """
+    label = str(item.get("label") or "")
+    parts = label.split(".")
+    if len(parts) != 3 or parts[0] != "living_doc" or parts[1] not in {
+        "autogen",
+        "version_replacement",
+    }:
+        return False
+
+    found = item.get("found")
+    expected = item.get("expected")
+    if not isinstance(found, str) or not isinstance(expected, str):
+        return False
+    if not found or not expected or found in {"<missing>", "<EOF>"} or expected in {"<missing>", "<EOF>"}:
+        return False
+
+    # Never relax SemVer version mismatches.
+    if _SEMVER_FINDALL_RE.findall(found) != _SEMVER_FINDALL_RE.findall(expected):
+        return False
+
+    # Non-numeric text must be identical; only integer capability counts may differ.
+    if _INT_TOKEN_RE.sub("\x00", found) != _INT_TOKEN_RE.sub("\x00", expected):
+        return False
+
+    doc_counts = [int(tok) for tok in _INT_TOKEN_RE.findall(found)]
+    live_counts = [int(tok) for tok in _INT_TOKEN_RE.findall(expected)]
+    if not doc_counts or len(doc_counts) != len(live_counts):
+        return False
+
+    # Fail closed on any capability count regression (live < doc).
+    if any(live < doc for doc, live in zip(doc_counts, live_counts)):
+        return False
+
+    return any(live > doc for doc, live in zip(doc_counts, live_counts))
+
+
 def check_release_parity(
     repo_root: Path,
     expected_version: str | None = None,
     strict_exit: bool = False,
+    strict: bool | None = None,
 ) -> dict[str, Any]:
     """Scan release files under *repo_root* and compare versions."""
+    strict_mode = _resolve_strict_mode(strict)
     all_findings: list[VersionFinding] = []
     missing_files: list[str] = []
 
@@ -587,11 +650,11 @@ def check_release_parity(
         mismatches.extend(rl_mismatches)
 
     manifest_scanned_files: set[str] = set()
+    advisories: list[dict[str, Any]] = []
     manifest_path = repo_root / LIVING_DOCS_MANIFEST_REL
     if manifest_path.is_file() or manifest_path.is_symlink():
         ld_matches, ld_mismatches = _check_living_docs_parity(repo_root, baseline)
         matches.extend(ld_matches)
-        mismatches.extend(ld_mismatches)
         for item in ld_matches:
             file_val = str(item.get("file", "")).replace("\\", "/")
             if file_val:
@@ -600,6 +663,12 @@ def check_release_parity(
             file_val = str(item.get("file", "")).replace("\\", "/")
             if file_val:
                 manifest_scanned_files.add(file_val)
+            if not strict_mode and _is_additive_capability_count_drift(item):
+                advisory = dict(item)
+                advisory["code"] = ADVISORY_SYNC_PENDING
+                advisories.append(advisory)
+            else:
+                mismatches.append(item)
 
     ti_matches, ti_mismatches = _check_doc_jev_honesty(
         repo_root, freshness_doc_paths, skip_files=manifest_scanned_files
@@ -619,16 +688,19 @@ def check_release_parity(
     return {
         "status": status,
         "exit_code": exit_code,
+        "strict": strict_mode,
         "expected_version": baseline,
         "summary": {
-            "total_checked": len(matches) + len(mismatches),
+            "total_checked": len(matches) + len(mismatches) + len(advisories),
             "matches": len(matches),
             "mismatches": len(mismatches),
+            "advisories": len(advisories),
             "missing_files": len(missing_files),
             "exit_code": exit_code,
         },
         "matches": matches,
         "mismatches": mismatches,
+        "advisories": advisories,
         "missing_files": missing_files,
     }
 
@@ -702,6 +774,15 @@ def _format_human(result: dict[str, Any], dry_run: bool) -> str:
             )
             hint = item.get("hint") or _remediation_hint(item)
             lines.append(f"    Fix: {hint}")
+    if result.get("advisories"):
+        lines.append(f"Advisories ({len(result['advisories'])}):")
+        for item in result["advisories"]:
+            code = item.get("code", ADVISORY_SYNC_PENDING)
+            lines.append(
+                f"  WARN [{code}] {item['file']}:{item['line']} [{item['label']}] = {item['found']} (live {item['expected']})"
+            )
+            hint = item.get("hint") or _remediation_hint(item)
+            lines.append(f"    Sync later: {hint}")
     if result["missing_files"]:
         lines.append(f"Missing optional files ({len(result['missing_files'])}): {', '.join(result['missing_files'])}")
     lines.append(f"Status: {result['status']}")
@@ -749,6 +830,13 @@ def _format_markdown(result: dict[str, Any], dry_run: bool) -> str:
         for item in result["mismatches"]:
             hint = item.get("hint") or _remediation_hint(item)
             lines.append(f"- `{item['file']}:{item['line']}` — {hint}")
+    if result.get("advisories"):
+        lines.extend(["", f"#### Advisories (`{ADVISORY_SYNC_PENDING}`)"])
+        for item in result["advisories"]:
+            hint = item.get("hint") or _remediation_hint(item)
+            lines.append(
+                f"- `{item['file']}:{item['line']}` [`{item['label']}`] — {hint}"
+            )
     if result["missing_files"]:
         missing = result["missing_files"]
         formatted_missing = ", ".join(f"`{name}`" for name in missing)
@@ -797,6 +885,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Append Markdown parity summary table to PATH (default: GITHUB_STEP_SUMMARY env var; clean no-op if unset/empty).",
     )
     parser.add_argument(
+        "--strict",
+        action="store_true",
+        default=None,
+        help="Enforce 100%% exact living-docs autogen parity (auto-enabled when GITHUB_REF_TYPE=tag or FRACTALPUS_STRICT_DOC_PARITY=1).",
+    )
+    parser.add_argument(
         "--strict-exit",
         action="store_true",
         default=False,
@@ -819,6 +913,7 @@ def main(argv: list[str] | None = None) -> int:
         repo_root,
         expected_version=args.expected_version,
         strict_exit=args.strict_exit,
+        strict=args.strict,
     )
 
     if args.step_summary is not None:

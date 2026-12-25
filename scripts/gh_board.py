@@ -23,6 +23,7 @@ Capabilities:
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import datetime as _dt
 import fnmatch
 from functools import lru_cache
@@ -2652,6 +2653,212 @@ def _enrich_native_parent_links(
     return enriched
 
 
+VALID_CLOSING_KEYWORDS: tuple[str, ...] = ("Closes", "Fixes", "Resolves")
+
+
+def fetch_issue_subissues(
+    repo: str,
+    issue_number: int,
+    *,
+    recursive: bool = True,
+    gql=None,
+    max_pages: int = 20,
+) -> dict[str, Any]:
+    """Fetch an issue and its native sub-issues via paginated GraphQL queries.
+
+    When ``recursive=True`` (default), traverses nested OPEN sub-issues via BFS
+    with cycle and diamond-DAG guards. When ``recursive=False``, returns only
+    direct sub-issues of ``issue_number`` (still fully paginated).
+    """
+    if isinstance(issue_number, bool) or not isinstance(issue_number, int) or issue_number <= 0:
+        raise ValueError(f"issue_number must be a positive integer, got {issue_number!r}")
+    owner, name = _split_repo_owner_name(repo)
+    run_gql = gql or graphql
+    query = """
+query($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $number) {
+      number
+      state
+      title
+      subIssues(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes { number state title }
+      }
+    }
+  }
+}
+""".strip()
+
+    root_num = int(issue_number)
+    root_state = "OPEN"
+    root_title = ""
+    sub_issues: list[dict[str, Any]] = []
+    visited: set[int] = {root_num}
+    seen_subissues: set[int] = {root_num}
+    queue: deque[int] = deque([root_num])
+    page_limit = max(0, int(max_pages))
+
+    while queue:
+        current_num = queue.popleft()
+        is_root = current_num == root_num
+        after: str | None = None
+        for page_idx in range(page_limit):
+            resp = run_gql(
+                query,
+                {
+                    "owner": owner,
+                    "name": name,
+                    "number": int(current_num),
+                    "after": after,
+                },
+            )
+            repo_node = ((resp or {}).get("data") or {}).get("repository") if isinstance(resp, dict) else None
+            issue_node = (repo_node or {}).get("issue") if isinstance(repo_node, dict) else None
+            if not isinstance(issue_node, dict):
+                if is_root and page_idx == 0:
+                    raise RuntimeError(f"Issue #{issue_number} not found in {repo}")
+                break
+            if is_root and page_idx == 0:
+                parsed_root = _parse_positive_int(issue_node.get("number"))
+                root_num = parsed_root if parsed_root is not None else int(issue_number)
+                root_state = str(issue_node.get("state") or "OPEN").strip().upper() or "OPEN"
+                root_title = str(issue_node.get("title") or "")
+            conn = issue_node.get("subIssues")
+            if not isinstance(conn, dict):
+                break
+            for node in conn.get("nodes") or []:
+                if not isinstance(node, dict):
+                    continue
+                num = _parse_positive_int(node.get("number"))
+                if num is None:
+                    continue
+                state_str = str(node.get("state") or "OPEN").strip().upper() or "OPEN"
+                title_str = str(node.get("title") or "")
+                if num not in seen_subissues:
+                    seen_subissues.add(num)
+                    sub_issues.append({
+                        "number": num,
+                        "state": state_str,
+                        "title": title_str,
+                    })
+                if recursive and state_str != "CLOSED" and num not in visited:
+                    visited.add(num)
+                    queue.append(num)
+            page_info = conn.get("pageInfo") or {}
+            if not isinstance(page_info, dict) or not page_info.get("hasNextPage"):
+                break
+            end_cursor = page_info.get("endCursor")
+            if not end_cursor:
+                break
+            after = str(end_cursor)
+
+    return {
+        "repo": repo,
+        "number": root_num,
+        "state": root_state,
+        "title": root_title,
+        "sub_issues": sub_issues,
+    }
+
+
+def format_pr_closes_lines(
+    root_issue: int,
+    sub_issues: list[dict[str, Any]],
+    *,
+    include_closed: bool = False,
+    keyword: str = "Closes",
+    fmt: str = "text",
+    repo: str = "",
+) -> dict[str, Any]:
+    """Format PR closing-keyword references for a root issue and its sub-issues."""
+    if isinstance(root_issue, bool) or not isinstance(root_issue, int) or root_issue <= 0:
+        raise ValueError(f"root_issue must be a positive integer, got {root_issue!r}")
+    keyword_map = {kw.lower(): kw for kw in VALID_CLOSING_KEYWORDS}
+    canonical_keyword = keyword_map.get(str(keyword or "").strip().lower())
+    if canonical_keyword is None:
+        raise ValueError(
+            f"Invalid closing keyword {keyword!r}; expected one of {VALID_CLOSING_KEYWORDS}"
+        )
+    norm_fmt = str(fmt or "").strip().lower()
+    if norm_fmt not in {"text", "markdown", "lines", "json"}:
+        raise ValueError(
+            f"Invalid format {fmt!r}; expected one of ('text', 'markdown', 'lines', 'json')"
+        )
+
+    root_num = int(root_issue)
+    open_sub_issues: list[int] = []
+    closed_sub_issues: list[int] = []
+    seen: set[int] = {root_num}
+    for entry in sub_issues or []:
+        if not isinstance(entry, dict):
+            continue
+        num = _parse_positive_int(entry.get("number"))
+        if num is None or num in seen:
+            continue
+        seen.add(num)
+        state = str(entry.get("state") or "").strip().upper()
+        if state == "CLOSED":
+            closed_sub_issues.append(num)
+        else:
+            open_sub_issues.append(num)
+
+    open_sub_issues.sort()
+    closed_sub_issues.sort()
+    if include_closed:
+        included_children = sorted(open_sub_issues + closed_sub_issues)
+        closed_sub_issues_skipped: list[int] = []
+    else:
+        included_children = list(open_sub_issues)
+        closed_sub_issues_skipped = list(closed_sub_issues)
+
+    all_issues = [root_num, *included_children]
+    lines = [f"{canonical_keyword} #{n}" for n in all_issues]
+    footer = ", ".join(lines)
+    payload: dict[str, Any] = {
+        "repo": repo,
+        "issue": root_num,
+        "issues": all_issues,
+        "open_sub_issues": open_sub_issues,
+        "closed_sub_issues_skipped": closed_sub_issues_skipped,
+        "footer": footer,
+        "lines": lines,
+    }
+    if norm_fmt == "text":
+        rendered = footer
+    elif norm_fmt in ("markdown", "lines"):
+        rendered = "\n".join(lines)
+    else:
+        rendered = json.dumps(payload)
+
+    return {
+        **payload,
+        "keyword": canonical_keyword,
+        "format": norm_fmt,
+        "rendered": rendered,
+    }
+
+
+def cmd_pr_closes(args: argparse.Namespace) -> int:
+    repo = resolve_repo(args.repo)
+    fmt = "json" if getattr(args, "json", False) else getattr(args, "format", "text")
+    tree = fetch_issue_subissues(
+        repo,
+        args.issue,
+        recursive=bool(getattr(args, "recursive", True)),
+    )
+    result = format_pr_closes_lines(
+        args.issue,
+        tree["sub_issues"],
+        include_closed=bool(getattr(args, "include_closed", False)),
+        keyword=getattr(args, "keyword", "Closes"),
+        fmt=fmt,
+        repo=repo,
+    )
+    print(result["rendered"])
+    return 0
+
+
 def _split_repo_owner_name(repo: str) -> tuple[str, str]:
     parts = [p.strip() for p in str(repo or "").split("/")]
     if len(parts) != 2 or not parts[0] or not parts[1]:
@@ -3261,6 +3468,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_re.add_argument("--check", action="store_true")
     p_re.add_argument("--json", action="store_true")
     p_re.set_defaults(func=cmd_roadmap_export)
+
+    p_pc = sub.add_parser("pr-closes", help="Emit PR closing-keyword lines for an issue and its sub-issues")
+    p_pc.add_argument("-R", "--repo", default="")
+    p_pc.add_argument("--issue", type=int, required=True)
+    p_pc.add_argument("--format", choices=["text", "markdown", "json"], default="text")
+    p_pc.add_argument("--json", action="store_true", help="Shorthand for --format json")
+    p_pc.add_argument("--keyword", choices=list(VALID_CLOSING_KEYWORDS), default="Closes")
+    p_pc.add_argument("--include-closed", action="store_true", default=False)
+    p_pc.add_argument("--no-recursive", dest="recursive", action="store_false", default=True)
+    p_pc.set_defaults(func=cmd_pr_closes)
     return ap
 
 
@@ -3757,7 +3974,102 @@ def _run_self_test() -> int:
         strict=True,
     )
     assert p1_only["strict_failed"] is False and p1_only["summary"]["by_severity"]["P1"] == 1
-    print("PASS: portable gh_board self-test verified (Jira label taxonomy including level:L3, bootstrap-labels alias, comment, atomic status transitions including blocked, close cleanup, native addSubIssue mutation, peer-swarm anti-hogging gate, apply-plan label pre-flight, offline board drift audit).")
+
+    # Self-test Section 9: pr-closes parser, fetch_issue_subissues, format_pr_closes_lines.
+    pc_default = parser.parse_args(["pr-closes", "--issue", "100"])
+    assert pc_default.func is cmd_pr_closes and pc_default.issue == 100
+    assert pc_default.format == "text" and pc_default.json is False
+    assert pc_default.keyword == "Closes" and pc_default.include_closed is False and pc_default.recursive is True
+    pc_opts = parser.parse_args([
+        "pr-closes", "-R", "acme/demo", "--issue", "100",
+        "--json", "--keyword", "Fixes", "--include-closed", "--no-recursive",
+    ])
+    assert pc_opts.repo == "acme/demo" and pc_opts.json is True and pc_opts.keyword == "Fixes"
+    assert pc_opts.include_closed is True and pc_opts.recursive is False
+
+    def _mock_pr_closes_gql(query: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
+        num = (variables or {}).get("number")
+        after = (variables or {}).get("after")
+        if num == 100:
+            if after is None:
+                return {"data": {"repository": {"issue": {
+                    "number": 100, "state": "OPEN", "title": "Root Epic",
+                    "subIssues": {
+                        "pageInfo": {"hasNextPage": True, "endCursor": "c1"},
+                        "nodes": [
+                            {"number": 101, "state": "OPEN", "title": "Child A"},
+                            {"number": 102, "state": "CLOSED", "title": "Child B"},
+                        ],
+                    },
+                }}}}
+            return {"data": {"repository": {"issue": {
+                "number": 100, "state": "OPEN", "title": "Root Epic",
+                "subIssues": {
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                    "nodes": [
+                        {"number": 103, "state": "open", "title": "Child C"},
+                    ],
+                },
+            }}}}
+        if num == 101:
+            return {"data": {"repository": {"issue": {
+                "number": 101, "state": "OPEN", "title": "Child A",
+                "subIssues": {
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                    "nodes": [
+                        {"number": 103, "state": "OPEN", "title": "Diamond Child C"},
+                        {"number": 104, "state": "OPEN", "title": "Grandchild D"},
+                        {"number": 100, "state": "OPEN", "title": "Cycle to Root"},
+                    ],
+                },
+            }}}}
+        if num == 102:
+            raise AssertionError("Should not recurse into CLOSED sub-issue #102")
+        if num == 103:
+            return {"data": {"repository": {"issue": None}}}
+        if num == 104:
+            return {"data": {"repository": {"issue": {
+                "number": 104, "state": "OPEN", "title": "Grandchild D",
+                "subIssues": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []},
+            }}}}
+        raise AssertionError(f"Unexpected issue number: {num}")
+
+    tree_rec = fetch_issue_subissues("acme/demo", 100, recursive=True, gql=_mock_pr_closes_gql)
+    assert tree_rec["repo"] == "acme/demo" and tree_rec["number"] == 100
+    assert tree_rec["state"] == "OPEN" and tree_rec["title"] == "Root Epic"
+    assert [s["number"] for s in tree_rec["sub_issues"]] == [101, 102, 103, 104], tree_rec
+    tree_flat = fetch_issue_subissues("acme/demo", 100, recursive=False, gql=_mock_pr_closes_gql)
+    assert [s["number"] for s in tree_flat["sub_issues"]] == [101, 102, 103], tree_flat
+    try:
+        fetch_issue_subissues("acme/demo", 999, gql=lambda q, v=None: {"data": {"repository": {"issue": None}}})
+        raise AssertionError("Expected RuntimeError for missing root issue")
+    except RuntimeError as exc:
+        assert "#999" in str(exc) and "acme/demo" in str(exc)
+    for bad_num in (0, -3, True):
+        try:
+            fetch_issue_subissues("acme/demo", bad_num, gql=_mock_pr_closes_gql)  # type: ignore[arg-type]
+            raise AssertionError(f"Expected ValueError for bad issue_number {bad_num!r}")
+        except ValueError:
+            pass
+
+    fmt_text = format_pr_closes_lines(
+        100,
+        [{"number": 104, "state": "OPEN"}, {"number": 102, "state": "closed"}, {"number": 101}, {"number": 100, "state": "OPEN"}, {"number": 104, "state": "OPEN"}, "bad", {"number": 0}],  # type: ignore[list-item]
+        repo="acme/demo",
+    )
+    assert fmt_text["issues"] == [100, 101, 104]
+    assert fmt_text["open_sub_issues"] == [101, 104]
+    assert fmt_text["closed_sub_issues_skipped"] == [102]
+    assert fmt_text["rendered"] == "Closes #100, Closes #101, Closes #104"
+    fmt_md = format_pr_closes_lines(100, tree_rec["sub_issues"], include_closed=True, keyword="resolves", fmt="markdown", repo="acme/demo")
+    assert fmt_md["keyword"] == "Resolves" and fmt_md["closed_sub_issues_skipped"] == []
+    assert fmt_md["rendered"] == "Resolves #100\nResolves #101\nResolves #102\nResolves #103\nResolves #104"
+    fmt_json = format_pr_closes_lines(100, tree_rec["sub_issues"], keyword="FIXES", fmt="json", repo="acme/demo")
+    parsed_json = json.loads(fmt_json["rendered"])
+    assert parsed_json["issues"] == [100, 101, 103, 104]
+    assert parsed_json["closed_sub_issues_skipped"] == [102]
+    assert parsed_json["lines"] == ["Fixes #100", "Fixes #101", "Fixes #103", "Fixes #104"]
+    print("PASS: portable gh_board self-test verified (Jira label taxonomy including level:L3, bootstrap-labels alias, comment, atomic status transitions including blocked, close cleanup, native addSubIssue mutation, peer-swarm anti-hogging gate, apply-plan label pre-flight, offline board drift audit, pr-closes).")
     return 0
 
 

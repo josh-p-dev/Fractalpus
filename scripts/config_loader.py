@@ -669,6 +669,64 @@ def find_repo_root(cwd: str | Path | None = None) -> Path | None:
     return None
 
 
+def resolve_primary_repo_root(repo_root: str | Path) -> Path | None:
+    """Resolve the primary repository root for a linked git worktree.
+
+    Pure-Python (zero subprocess calls): inspects ``<repo_root>/.git`` when it
+    is a regular file pointing to a worktree gitdir containing a ``commondir``
+    file. Returns ``None`` for normal repos, bare repos, submodules (no
+    ``commondir`` file), self-loops, or any malformed/unreadable metadata.
+    """
+    try:
+        root_path = Path(repo_root)
+        dot_git = root_path / ".git"
+        if not dot_git.is_file() or dot_git.is_dir():
+            return None
+        dot_git_text = dot_git.read_text(encoding="utf-8-sig")
+        raw_gitdir = ""
+        for line in dot_git_text.splitlines():
+            stripped = line.strip()
+            if stripped.lower().startswith("gitdir:"):
+                raw_gitdir = stripped.split(":", 1)[1].strip()
+                break
+        if not raw_gitdir:
+            return None
+        gitdir_arg = (
+            Path(raw_gitdir)
+            if os.name == "nt"
+            else Path(raw_gitdir.replace("\\", "/"))
+        )
+        gitdir_path = (
+            gitdir_arg.resolve()
+            if gitdir_arg.is_absolute()
+            else (root_path / gitdir_arg).resolve()
+        )
+        commondir_file = gitdir_path / "commondir"
+        if not commondir_file.is_file():
+            return None
+        commondir_text = commondir_file.read_text(encoding="utf-8-sig").strip()
+        if not commondir_text:
+            return None
+        commondir_arg = (
+            Path(commondir_text)
+            if os.name == "nt"
+            else Path(commondir_text.replace("\\", "/"))
+        )
+        common_git_dir = (
+            commondir_arg.resolve()
+            if commondir_arg.is_absolute()
+            else (gitdir_path / commondir_arg).resolve()
+        )
+        if not common_git_dir.is_dir() or common_git_dir.name != ".git":
+            return None
+        primary_root = common_git_dir.parent
+        if primary_root == root_path.resolve() or not (primary_root / ".git").is_dir():
+            return None
+        return primary_root
+    except (OSError, UnicodeError, ValueError):
+        return None
+
+
 def resolve_local_config_path(repo_root: str | Path) -> Path:
     """Return the path to a repo's machine-local override file (`.ops/fractalpus.local.json`)."""
     return Path(repo_root) / ".ops" / LOCAL_CONFIG_FILENAME
@@ -880,6 +938,7 @@ def load_config(
     plugin_root: Path | None = None,
     user_config_path: str | Path | None = None,
     explicit_config_path: str | Path | None = None,
+    inherit_worktree_config: bool = True,
 ) -> dict[str, Any]:
     """Load merged Fractalpus config dict."""
     proot = resolve_plugin_root(plugin_root)
@@ -896,18 +955,29 @@ def load_config(
 
     # 3. Committed repo-level config (.ops/ORG_CONFIG.json then .ops/fractalpus.json)
     # 4. Machine-local gitignored repo override (.ops/fractalpus.local.json)
+    #    For linked git worktrees, inherit primary repo's .ops/ configs first so
+    #    worktree-local files override them while missing files are inherited.
     model_lock_active = _is_model_lock_active(cfg)
     repo_root = find_repo_root(cwd) if cwd is not None else find_repo_root()
     if repo_root is not None:
-        ops_dir = repo_root / ".ops"
-        for fname in REPO_CONFIG_FILENAMES:
-            rcfg = _read_json_dict(ops_dir / fname)
-            if rcfg:
-                rcfg_norm = _normalize_legacy_keys(rcfg)
-                rcfg_norm.pop("model_lock", None)
-                if model_lock_active:
-                    rcfg_norm = _strip_locked_model_overrides(rcfg_norm)
-                cfg = _deep_merge(cfg, rcfg_norm)
+        should_inherit = inherit_worktree_config and not _is_truthy_env(
+            "FRACTALPUS_DISABLE_WORKTREE_CONFIG_INHERIT"
+        )
+        primary_root = resolve_primary_repo_root(repo_root) if should_inherit else None
+        repo_roots: list[Path] = []
+        if primary_root is not None:
+            repo_roots.append(primary_root)
+        repo_roots.append(repo_root)
+        for cur_root in repo_roots:
+            ops_dir = cur_root / ".ops"
+            for fname in REPO_CONFIG_FILENAMES:
+                rcfg = _read_json_dict(ops_dir / fname)
+                if rcfg:
+                    rcfg_norm = _normalize_legacy_keys(rcfg)
+                    rcfg_norm.pop("model_lock", None)
+                    if model_lock_active:
+                        rcfg_norm = _strip_locked_model_overrides(rcfg_norm)
+                    cfg = _deep_merge(cfg, rcfg_norm)
 
     # 5. Explicit override JSON ($FRACTALPUS_CONFIG or arg)
     exp = Path(explicit_config_path) if explicit_config_path else (
@@ -2042,6 +2112,7 @@ def collect_config_overrides(
     plugin_root: Path | None = None,
     user_config_path: str | Path | None = None,
     explicit_config_path: str | Path | None = None,
+    inherit_worktree_config: bool = True,
 ) -> list[dict[str, Any]]:
     """Return sorted list of config keys overridden above plugin defaults."""
     proot = resolve_plugin_root(plugin_root)
@@ -2060,18 +2131,27 @@ def collect_config_overrides(
     model_lock_active = _is_model_lock_active(cfg)
     repo_root = find_repo_root(cwd) if cwd is not None else find_repo_root()
     if repo_root is not None:
-        ops_dir = repo_root / ".ops"
-        for fname in REPO_CONFIG_FILENAMES:
-            fpath = ops_dir / fname
-            rcfg = _read_json_dict(fpath)
-            if rcfg:
-                rcfg_norm = _normalize_legacy_keys(rcfg)
-                rcfg_norm.pop("model_lock", None)
-                if model_lock_active:
-                    rcfg_norm = _strip_locked_model_overrides(rcfg_norm)
-                nxt = _deep_merge(cfg, rcfg_norm)
-                _apply_layer_diff(cfg, nxt, f"repo:.ops/{fname}", overrides)
-                cfg = nxt
+        should_inherit = inherit_worktree_config and not _is_truthy_env(
+            "FRACTALPUS_DISABLE_WORKTREE_CONFIG_INHERIT"
+        )
+        primary_root = resolve_primary_repo_root(repo_root) if should_inherit else None
+        layer_roots: list[tuple[str, Path]] = []
+        if primary_root is not None:
+            layer_roots.append(("primary-repo", primary_root))
+        layer_roots.append(("repo", repo_root))
+        for layer_prefix, cur_root in layer_roots:
+            ops_dir = cur_root / ".ops"
+            for fname in REPO_CONFIG_FILENAMES:
+                fpath = ops_dir / fname
+                rcfg = _read_json_dict(fpath)
+                if rcfg:
+                    rcfg_norm = _normalize_legacy_keys(rcfg)
+                    rcfg_norm.pop("model_lock", None)
+                    if model_lock_active:
+                        rcfg_norm = _strip_locked_model_overrides(rcfg_norm)
+                    nxt = _deep_merge(cfg, rcfg_norm)
+                    _apply_layer_diff(cfg, nxt, f"{layer_prefix}:.ops/{fname}", overrides)
+                    cfg = nxt
 
     exp = Path(explicit_config_path) if explicit_config_path else (
         Path(os.environ["FRACTALPUS_CONFIG"]) if os.environ.get("FRACTALPUS_CONFIG", "").strip() else None

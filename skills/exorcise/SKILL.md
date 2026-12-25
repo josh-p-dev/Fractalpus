@@ -26,7 +26,7 @@ Works on any polyglot repo (Python, JS/TS, Rust, Go) regardless of doc length �
 ```bash
 python -B -m fractalpus.exorcist --repo . --harvest --json-out .ops/exorcism/evidence_packet.json
 ```
-*(Alias: `fractalpus exorcise --harvest ...`.)* Captures all instruction/vision/architecture/prompt docs regardless of size, Git archaeology (earliest commits, `README.md` diff, abandoned branches, `TODO`/`FIXME`), neutral AST facts (hollow stubs, `NotImplementedError`, empty bodies, hardcoded numeric constants, silent `except`, stub-like return dicts, test mock-to-assert ratios, unreferenced modules), and `council_review_packets`. Never fabricates a score (`exorcism_score: null`).
+*(Console script alias: `python -B -m fractalpus.cli exorcise --harvest ...`.)* Captures all instruction/vision/architecture/prompt docs regardless of size, Git archaeology (earliest commits, `README.md` diff, abandoned branches, `TODO`/`FIXME`), neutral AST facts (hollow stubs, `NotImplementedError`, empty bodies, hardcoded numeric constants, silent `except`, stub-like return dicts, test mock-to-assert ratios, unreferenced modules), and `council_review_packets`. Never fabricates a score (`exorcism_score: null`).
 
 ### Phase 2 — Parallel AI Exorcism Council (Intelligence — `#unlimited`)
 Fan out 4 disjoint investigators over `council_review_packets`:

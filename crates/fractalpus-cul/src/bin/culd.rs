@@ -22,17 +22,43 @@
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Condvar, Mutex, RwLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
 use fractalpus_cul::perception::dirty_tiles::DirtyTileIndex;
+use fractalpus_cul::platform::input_boundary::{
+    encode_utf16_units, interpolate_drag_points, parse_vk_name, MouseButton, UniversalInputAction,
+};
+use fractalpus_cul::platform::window_message::{
+    encode_action, pack_client_coords, pack_key_lparam, EncodedWindowMessage, WindowMessageAction,
+    MK_LBUTTON, MK_MBUTTON, MK_RBUTTON, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+};
+#[cfg(all(windows, feature = "windows_live"))]
+use fractalpus_cul::platform::input_win::{WinInputAction, WinInputLease, WinSendInputAdapter};
+#[cfg(all(windows, feature = "windows_live"))]
+use fractalpus_cul::platform::interrupt_win::{WinHumanInterruptSource, WinInterruptConfig};
+#[cfg(all(windows, feature = "windows_live"))]
+use fractalpus_cul::platform::virtual_desktop_win::{
+    enum_active_desktop_windows, probe_desktop_matrix_capabilities, unavailable_watchable_info,
+    ForegroundCopilotController, SpawnedDesktopProcess, WatchableVirtualDesktopManager,
+    WinVirtualDesktop,
+};
 use fractalpus_cul::seat::multi_surface::MultiSurfaceArbiter;
+use fractalpus_cul::world_state::virtual_desktop::{
+    format_isolated_desktop_name, DesktopCaptureSummary, DesktopLeasePolicy,
+    DesktopMatrixCapabilities, DesktopTier, DesktopWindowInfo, ScreenBounds,
+    UiaElementSummary, WatchableDesktopInfo, DEFAULT_WAIT_FOR_WINDOW_MS,
+};
+#[cfg(all(windows, feature = "windows_live"))]
+use fractalpus_cul::world_state::virtual_desktop::SpawnAppSpec;
 use fractalpus_cul::world_state::{
-    AtomicKillSwitch, Rect, StaticAllowlist, SurfaceAllowlist, SurfaceId, WorldState,
+    AtomicKillSwitch, KillSwitch, Rect, StaticAllowlist, SurfaceAllowlist, SurfaceId, WorldState,
 };
 use fractalpus_cul::{
     ActionChannelBackend, ActionChannelKind, ActionChannelRouter, ForegroundStealPolicy,
@@ -45,6 +71,454 @@ const DEFAULT_BENCH_ITERS: usize = 10_000;
 const DEFAULT_TILE_SIZE: u32 = 64;
 const BM_CLICK: u32 = 0x00F5;
 const WM_CHAR: u32 = 0x0102;
+const WM_MOUSEMOVE: u32 = 0x0200;
+const WATCH_SHORTCUT_FORWARD: &str = "Win+Ctrl+Right";
+const WATCH_SHORTCUT_BACK: &str = "Win+Ctrl+Left";
+const DEFAULT_UIA_MAX_ELEMENTS: usize = 64;
+const DEFAULT_DRAG_STEPS: u16 = 10;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(all(windows, feature = "windows_live"))]
+struct LiveDesktopInner {
+    desktop: WinVirtualDesktop,
+    processes: Vec<SpawnedDesktopProcess>,
+}
+
+// SAFETY: `LiveDesktopInner` is stored strictly inside `Mutex<HashMap<String, ManagedDesktopEntry>>`
+// on `DaemonState`, so all access is serialized by the mutex. `HDESK`, process, and Job Object
+// handles are process-global Win32 kernel objects safe to transfer and close across threads when
+// externally synchronized.
+#[cfg(all(windows, feature = "windows_live"))]
+unsafe impl Send for LiveDesktopInner {}
+
+struct DryRunDesktopState {
+    next_pid: u32,
+    next_hwnd: u64,
+    pids: Vec<u32>,
+    windows: Vec<DesktopWindowInfo>,
+}
+
+struct ManagedDesktopEntry {
+    #[allow(dead_code)]
+    desktop_name: String,
+    #[allow(dead_code)]
+    lease_id: String,
+    #[allow(dead_code)]
+    reason: String,
+    #[allow(dead_code)]
+    ttl_ms: u64,
+    expires_at_ms: u64,
+    dry_run: bool,
+    #[cfg(all(windows, feature = "windows_live"))]
+    live: Option<LiveDesktopInner>,
+    dry_state: Option<DryRunDesktopState>,
+}
+
+impl ManagedDesktopEntry {
+    fn is_expired(&self, now: u64) -> bool {
+        now >= self.expires_at_ms
+    }
+
+    fn terminate_all_processes(&mut self) -> Vec<u32> {
+        let mut terminated = Vec::new();
+        #[cfg(all(windows, feature = "windows_live"))]
+        if let Some(ref mut live) = self.live {
+            for mut proc in live.processes.drain(..) {
+                let pid = proc.pid();
+                let _ = proc.terminate();
+                terminated.push(pid);
+            }
+        }
+        if let Some(ref mut dry) = self.dry_state {
+            terminated.extend(dry.pids.drain(..));
+            dry.windows.clear();
+        }
+        terminated
+    }
+}
+
+impl Drop for ManagedDesktopEntry {
+    fn drop(&mut self) {
+        let _ = self.terminate_all_processes();
+    }
+}
+
+fn encode_universal_to_window_messages(action: &UniversalInputAction) -> Vec<EncodedWindowMessage> {
+    match action {
+        UniversalInputAction::Move { client_x, client_y } => vec![EncodedWindowMessage {
+            msg: WM_MOUSEMOVE,
+            wparam: 0,
+            lparam: pack_client_coords(*client_x, *client_y),
+        }],
+        UniversalInputAction::LeftClick { client_x, client_y } => {
+            encode_action(&WindowMessageAction::Click {
+                x: *client_x,
+                y: *client_y,
+            })
+        }
+        UniversalInputAction::RightClick { client_x, client_y } => {
+            encode_action(&WindowMessageAction::RightClick {
+                x: *client_x,
+                y: *client_y,
+            })
+        }
+        UniversalInputAction::MiddleClick { client_x, client_y } => {
+            encode_action(&WindowMessageAction::MiddleClick {
+                x: *client_x,
+                y: *client_y,
+            })
+        }
+        UniversalInputAction::DoubleClick { client_x, client_y } => {
+            encode_action(&WindowMessageAction::DoubleClick {
+                x: *client_x,
+                y: *client_y,
+            })
+        }
+        UniversalInputAction::Drag {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+            steps,
+        } => {
+            let points = interpolate_drag_points(*from_x, *from_y, *to_x, *to_y, *steps);
+            let mut msgs = Vec::with_capacity(points.len() + 2);
+            msgs.push(EncodedWindowMessage {
+                msg: WM_MOUSEMOVE,
+                wparam: 0,
+                lparam: pack_client_coords(*from_x, *from_y),
+            });
+            msgs.push(EncodedWindowMessage {
+                msg: WM_LBUTTONDOWN,
+                wparam: MK_LBUTTON,
+                lparam: pack_client_coords(*from_x, *from_y),
+            });
+            for &(px, py) in points.iter().skip(1) {
+                msgs.push(EncodedWindowMessage {
+                    msg: WM_MOUSEMOVE,
+                    wparam: MK_LBUTTON,
+                    lparam: pack_client_coords(px, py),
+                });
+            }
+            msgs.push(EncodedWindowMessage {
+                msg: WM_LBUTTONUP,
+                wparam: 0,
+                lparam: pack_client_coords(*to_x, *to_y),
+            });
+            msgs
+        }
+        UniversalInputAction::WheelScroll {
+            client_x,
+            client_y,
+            delta_x,
+            delta_y,
+        } => {
+            let mut msgs = Vec::with_capacity(2);
+            let lparam = pack_client_coords(*client_x, *client_y);
+            if *delta_y != 0 {
+                let d = (*delta_y).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                msgs.push(EncodedWindowMessage {
+                    msg: WM_MOUSEWHEEL,
+                    wparam: (d as u16 as usize) << 16,
+                    lparam,
+                });
+            }
+            if *delta_x != 0 {
+                let d = (*delta_x).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                msgs.push(EncodedWindowMessage {
+                    msg: WM_MOUSEHWHEEL,
+                    wparam: (d as u16 as usize) << 16,
+                    lparam,
+                });
+            }
+            msgs
+        }
+        UniversalInputAction::KeyPress { vk } => encode_action(&WindowMessageAction::Key {
+            vk: *vk,
+            scan_code: 0,
+            extended: false,
+        }),
+        UniversalInputAction::KeyDown { vk } => encode_action(&WindowMessageAction::KeyDown {
+            vk: *vk,
+            scan_code: 0,
+            extended: false,
+        }),
+        UniversalInputAction::KeyUp { vk } => encode_action(&WindowMessageAction::KeyUp {
+            vk: *vk,
+            scan_code: 0,
+            extended: false,
+        }),
+        UniversalInputAction::MouseDown {
+            button,
+            client_x,
+            client_y,
+        } => {
+            let (msg, wparam) = match button {
+                MouseButton::Left => (WM_LBUTTONDOWN, MK_LBUTTON),
+                MouseButton::Right => (WM_RBUTTONDOWN, MK_RBUTTON),
+                MouseButton::Middle => (WM_MBUTTONDOWN, MK_MBUTTON),
+            };
+            vec![EncodedWindowMessage {
+                msg,
+                wparam,
+                lparam: pack_client_coords(*client_x, *client_y),
+            }]
+        }
+        UniversalInputAction::MouseUp {
+            button,
+            client_x,
+            client_y,
+        } => {
+            let msg = match button {
+                MouseButton::Left => WM_LBUTTONUP,
+                MouseButton::Right => WM_RBUTTONUP,
+                MouseButton::Middle => WM_MBUTTONUP,
+            };
+            vec![EncodedWindowMessage {
+                msg,
+                wparam: 0,
+                lparam: pack_client_coords(*client_x, *client_y),
+            }]
+        }
+        UniversalInputAction::KeyChord { modifiers, vk } => {
+            let mut dedup = Vec::with_capacity(modifiers.len());
+            for &m in modifiers {
+                if m != 0 && m != *vk && !dedup.contains(&m) {
+                    dedup.push(m);
+                }
+            }
+            let mut msgs = Vec::with_capacity(dedup.len() * 2 + 2);
+            for &m in &dedup {
+                msgs.push(EncodedWindowMessage {
+                    msg: WM_KEYDOWN,
+                    wparam: m as usize,
+                    lparam: pack_key_lparam(1, 0, false, false, false),
+                });
+            }
+            msgs.push(EncodedWindowMessage {
+                msg: WM_KEYDOWN,
+                wparam: *vk as usize,
+                lparam: pack_key_lparam(1, 0, false, false, false),
+            });
+            msgs.push(EncodedWindowMessage {
+                msg: WM_KEYUP,
+                wparam: *vk as usize,
+                lparam: pack_key_lparam(1, 0, false, true, true),
+            });
+            for &m in dedup.iter().rev() {
+                msgs.push(EncodedWindowMessage {
+                    msg: WM_KEYUP,
+                    wparam: m as usize,
+                    lparam: pack_key_lparam(1, 0, false, true, true),
+                });
+            }
+            msgs
+        }
+        UniversalInputAction::TypeUnicode { text } => {
+            let lparam = pack_key_lparam(1, 0, false, false, false);
+            encode_utf16_units(text)
+                .into_iter()
+                .map(|unit| EncodedWindowMessage {
+                    msg: WM_CHAR,
+                    wparam: unit as usize,
+                    lparam,
+                })
+                .collect()
+        }
+    }
+}
+
+fn parse_i32_param(params: &Value, key: &str) -> Result<i32, &'static str> {
+    params
+        .get(key)
+        .and_then(|v| v.as_i64())
+        .and_then(|n| i32::try_from(n).ok())
+        .ok_or("bad_args")
+}
+
+fn parse_opt_i32_param(params: &Value, key: &str) -> Option<i32> {
+    params
+        .get(key)
+        .and_then(|v| v.as_i64())
+        .and_then(|n| i32::try_from(n).ok())
+}
+
+fn parse_vk_value(val: &Value) -> Option<u16> {
+    match val {
+        Value::Number(n) => n.as_u64().and_then(|v| u16::try_from(v).ok()).filter(|&v| v != 0),
+        Value::String(s) => parse_vk_name(s),
+        _ => None,
+    }
+}
+
+fn parse_mouse_button(params: &Value) -> Result<MouseButton, &'static str> {
+    match params.get("button").and_then(|v| v.as_str()) {
+        None | Some("left") => Ok(MouseButton::Left),
+        Some("right") => Ok(MouseButton::Right),
+        Some("middle") => Ok(MouseButton::Middle),
+        Some(_) => Err("invalid_button"),
+    }
+}
+
+fn parse_universal_input_action(
+    action_str: &str,
+    params: &Value,
+) -> Result<UniversalInputAction, &'static str> {
+    match action_str {
+        "move" => Ok(UniversalInputAction::Move {
+            client_x: parse_i32_param(params, "x")?,
+            client_y: parse_i32_param(params, "y")?,
+        }),
+        "left_click" => Ok(UniversalInputAction::LeftClick {
+            client_x: parse_i32_param(params, "x")?,
+            client_y: parse_i32_param(params, "y")?,
+        }),
+        "right_click" => Ok(UniversalInputAction::RightClick {
+            client_x: parse_i32_param(params, "x")?,
+            client_y: parse_i32_param(params, "y")?,
+        }),
+        "middle_click" => Ok(UniversalInputAction::MiddleClick {
+            client_x: parse_i32_param(params, "x")?,
+            client_y: parse_i32_param(params, "y")?,
+        }),
+        "double_click" => Ok(UniversalInputAction::DoubleClick {
+            client_x: parse_i32_param(params, "x")?,
+            client_y: parse_i32_param(params, "y")?,
+        }),
+        "drag" => {
+            let from_x = parse_i32_param(params, "x")?;
+            let from_y = parse_i32_param(params, "y")?;
+            let to_x = parse_i32_param(params, "to_x")?;
+            let to_y = parse_i32_param(params, "to_y")?;
+            let steps = match params.get("steps") {
+                None | Some(Value::Null) => DEFAULT_DRAG_STEPS,
+                Some(v) => v
+                    .as_u64()
+                    .and_then(|n| u16::try_from(n).ok())
+                    .ok_or("bad_args")?
+                    .max(1),
+            };
+            Ok(UniversalInputAction::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+                steps,
+            })
+        }
+        "scroll" | "wheel_scroll" => {
+            let client_x = parse_opt_i32_param(params, "x").unwrap_or(0);
+            let client_y = parse_opt_i32_param(params, "y").unwrap_or(0);
+            let has_dx = params.get("delta_x").is_some_and(|v| !v.is_null());
+            let has_dy = params.get("delta_y").is_some_and(|v| !v.is_null());
+            if !has_dx && !has_dy {
+                return Err("bad_args");
+            }
+            let delta_x = if has_dx {
+                parse_i32_param(params, "delta_x")?
+            } else {
+                0
+            };
+            let delta_y = if has_dy {
+                parse_i32_param(params, "delta_y")?
+            } else {
+                0
+            };
+            Ok(UniversalInputAction::WheelScroll {
+                client_x,
+                client_y,
+                delta_x,
+                delta_y,
+            })
+        }
+        "key_press" => {
+            let vk = params
+                .get("vk")
+                .and_then(parse_vk_value)
+                .ok_or("invalid_vk")?;
+            Ok(UniversalInputAction::KeyPress { vk })
+        }
+        "key_down" => {
+            let vk = params
+                .get("vk")
+                .and_then(parse_vk_value)
+                .ok_or("invalid_vk")?;
+            Ok(UniversalInputAction::KeyDown { vk })
+        }
+        "key_up" => {
+            let vk = params
+                .get("vk")
+                .and_then(parse_vk_value)
+                .ok_or("invalid_vk")?;
+            Ok(UniversalInputAction::KeyUp { vk })
+        }
+        "mouse_down" => Ok(UniversalInputAction::MouseDown {
+            button: parse_mouse_button(params)?,
+            client_x: parse_i32_param(params, "x")?,
+            client_y: parse_i32_param(params, "y")?,
+        }),
+        "mouse_up" => Ok(UniversalInputAction::MouseUp {
+            button: parse_mouse_button(params)?,
+            client_x: parse_i32_param(params, "x")?,
+            client_y: parse_i32_param(params, "y")?,
+        }),
+        "key_chord" => {
+            let vk = params
+                .get("vk")
+                .and_then(parse_vk_value)
+                .ok_or("invalid_vk")?;
+            let raw_mods = params
+                .get("modifiers")
+                .and_then(|v| v.as_array())
+                .ok_or("bad_args")?;
+            if raw_mods.is_empty() {
+                return Err("bad_args");
+            }
+            let mut modifiers = Vec::with_capacity(raw_mods.len());
+            for item in raw_mods {
+                let m = parse_vk_value(item).ok_or("invalid_modifier")?;
+                modifiers.push(m);
+            }
+            Ok(UniversalInputAction::KeyChord { modifiers, vk })
+        }
+        "type_unicode" => {
+            let text = params
+                .get("text")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or("bad_args")?;
+            Ok(UniversalInputAction::TypeUnicode {
+                text: text.to_string(),
+            })
+        }
+        _ => Err("unsupported_action"),
+    }
+}
+
+fn filter_windows_in_memory(
+    windows: Vec<DesktopWindowInfo>,
+    title_contains: Option<&str>,
+    pid: Option<u32>,
+) -> Vec<DesktopWindowInfo> {
+    let needle = title_contains
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_lowercase());
+    windows
+        .into_iter()
+        .filter(|w| pid.is_none_or(|p| w.pid == p))
+        .filter(|w| {
+            needle
+                .as_ref()
+                .is_none_or(|n| w.title.to_lowercase().contains(n))
+        })
+        .collect()
+}
 
 /// Thread-safe dynamic surface allowlist defaulting to deny-all.
 #[derive(Default)]
@@ -353,12 +827,20 @@ pub struct DaemonState {
     pub arbiter: MultiSurfaceArbiter,
     pub router_backend: Arc<CuldActionBackend>,
     router: ActionChannelRouter<SharedActionBackend>,
+    kill_switch_path: RwLock<Option<PathBuf>>,
+    managed_desktops: Mutex<HashMap<String, ManagedDesktopEntry>>,
     #[cfg(all(windows, feature = "windows_live"))]
     live_captures: Mutex<HashMap<u64, LiveCaptureEntry>>,
     #[cfg(not(all(windows, feature = "windows_live")))]
     _tile_indexes: Mutex<HashMap<u64, DirtyTileIndex>>,
     pub requests_served: AtomicU64,
     pub shutdown: AtomicBool,
+}
+
+impl Drop for DaemonState {
+    fn drop(&mut self) {
+        let _ = self.cleanup_managed_desktops();
+    }
 }
 
 impl Default for DaemonState {
@@ -381,6 +863,12 @@ impl DaemonState {
     /// Construct a `DaemonState` with explicit `dry_run` mode.
     pub fn new_with_mode(tile_size: u32, dry_run: bool) -> Self {
         let router_backend = Arc::new(CuldActionBackend::new_with_mode(dry_run));
+        // `AtomicKillSwitch::new()` defaults to engaged (fail-closed) for standalone adapters.
+        // Inside `DaemonState`, disarm the in-memory switch at startup so daemon RPCs are usable
+        // when no filesystem kill switch (`--kill-switch-path` / `FRACTALPUS_CUL_KILL_SWITCH`) is
+        // present, while still honoring `router_backend.kill_switch.engage()` immediately and
+        // preserving deny-all `allowlist` on legacy `POST_MESSAGE`/`ROUTE_ACTION` live paths.
+        router_backend.kill_switch.disarm();
         let router = ActionChannelRouter::new(
             SharedActionBackend(Arc::clone(&router_backend)),
             ForegroundStealPolicy::Deny,
@@ -392,12 +880,726 @@ impl DaemonState {
             arbiter: MultiSurfaceArbiter::new(),
             router_backend,
             router,
+            kill_switch_path: RwLock::new(None),
+            managed_desktops: Mutex::new(HashMap::new()),
             #[cfg(all(windows, feature = "windows_live"))]
             live_captures: Mutex::new(HashMap::new()),
             #[cfg(not(all(windows, feature = "windows_live")))]
             _tile_indexes: Mutex::new(HashMap::new()),
             requests_served: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
+        }
+    }
+
+    /// Configure an explicit filesystem kill-switch path checked before mutating desktop/input ops.
+    pub fn set_kill_switch_path(&self, path: Option<PathBuf>) {
+        if let Ok(mut guard) = self.kill_switch_path.write() {
+            *guard = path;
+        }
+    }
+
+    fn resolve_kill_switch_path(&self) -> Option<PathBuf> {
+        if let Ok(guard) = self.kill_switch_path.read() {
+            if let Some(ref p) = *guard {
+                return Some(p.clone());
+            }
+        }
+        std::env::var_os("FRACTALPUS_CUL_KILL_SWITCH")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+
+    fn is_kill_switch_engaged(&self) -> bool {
+        if self.router_backend.kill_switch.is_engaged() {
+            return true;
+        }
+        if let Some(path) = self.resolve_kill_switch_path() {
+            if path.exists() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Terminate all managed desktop child processes and close all owned `HDESK` handles.
+    pub fn cleanup_managed_desktops(&self) -> Vec<(String, Vec<u32>)> {
+        let entries: Vec<(String, ManagedDesktopEntry)> = {
+            let mut guard = self
+                .managed_desktops
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard.drain().collect()
+        };
+        let mut cleaned = Vec::with_capacity(entries.len());
+        for (name, mut entry) in entries {
+            let pids = entry.terminate_all_processes();
+            drop(entry);
+            cleaned.push((name, pids));
+        }
+        cleaned
+    }
+
+    fn desktop_capabilities_inner(&self) -> DesktopMatrixCapabilities {
+        if self.dry_run {
+            return DesktopMatrixCapabilities {
+                os: std::env::consts::OS.to_string(),
+                windows_live: cfg!(all(windows, feature = "windows_live")),
+                tier1_isolated_hdesk: false,
+                tier2_watchable_os_desktop: false,
+                tier3_foreground_copilot: false,
+                uia_available: false,
+                notes: vec!["dry_run mode: in-memory DesktopMatrix simulation".to_string()],
+            };
+        }
+        #[cfg(all(windows, feature = "windows_live"))]
+        {
+            probe_desktop_matrix_capabilities()
+        }
+        #[cfg(not(all(windows, feature = "windows_live")))]
+        {
+            DesktopMatrixCapabilities {
+                os: std::env::consts::OS.to_string(),
+                windows_live: false,
+                tier1_isolated_hdesk: false,
+                tier2_watchable_os_desktop: false,
+                tier3_foreground_copilot: false,
+                uia_available: false,
+                notes: vec!["windows_live feature not enabled".to_string()],
+            }
+        }
+    }
+
+    fn desktop_create_inner(
+        &self,
+        lease_id: &str,
+        reason: &str,
+        ttl_ms: u64,
+    ) -> Result<Value, String> {
+        if self.is_kill_switch_engaged() {
+            return Err("kill_switch_engaged".to_string());
+        }
+        if lease_id.trim().is_empty() || reason.trim().is_empty() || ttl_ms == 0 {
+            return Err("bad_args".to_string());
+        }
+        let desktop_name =
+            format_isolated_desktop_name(lease_id).map_err(|e| format!("invalid_lease:{e}"))?;
+        let issued_at = now_ms();
+        let policy = DesktopLeasePolicy::new(reason, issued_at, ttl_ms)
+            .map_err(|e| format!("invalid_lease:{e}"))?;
+        let expires_at_ms = policy.expires_at_ms;
+
+        let mut guard = self
+            .managed_desktops
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if guard.contains_key(&desktop_name) {
+            return Err("desktop_already_exists".to_string());
+        }
+
+        let entry = if self.dry_run {
+            ManagedDesktopEntry {
+                desktop_name: desktop_name.clone(),
+                lease_id: lease_id.to_string(),
+                reason: reason.to_string(),
+                ttl_ms,
+                expires_at_ms,
+                dry_run: true,
+                #[cfg(all(windows, feature = "windows_live"))]
+                live: None,
+                dry_state: Some(DryRunDesktopState {
+                    next_pid: 1000,
+                    next_hwnd: 0x10_000,
+                    pids: Vec::new(),
+                    windows: Vec::new(),
+                }),
+            }
+        } else {
+            #[cfg(all(windows, feature = "windows_live"))]
+            {
+                let desktop = WinVirtualDesktop::create_isolated(&desktop_name, policy)
+                    .map_err(|e| format!("desktop_create_failed:{e}"))?;
+                ManagedDesktopEntry {
+                    desktop_name: desktop_name.clone(),
+                    lease_id: lease_id.to_string(),
+                    reason: reason.to_string(),
+                    ttl_ms,
+                    expires_at_ms,
+                    dry_run: false,
+                    live: Some(LiveDesktopInner {
+                        desktop,
+                        processes: Vec::new(),
+                    }),
+                    dry_state: None,
+                }
+            }
+            #[cfg(not(all(windows, feature = "windows_live")))]
+            {
+                return Err("windows_live_not_enabled".to_string());
+            }
+        };
+
+        guard.insert(desktop_name.clone(), entry);
+        Ok(json!({
+            "desktop_name": desktop_name,
+            "tier": DesktopTier::IsolatedHdesk.as_str(),
+            "lease_id": lease_id,
+            "reason": reason,
+            "ttl_ms": ttl_ms,
+            "expires_at_ms": expires_at_ms,
+            "dry_run": self.dry_run,
+        }))
+    }
+
+    fn desktop_spawn_inner(
+        &self,
+        desktop_name: &str,
+        executable: &str,
+        args: Vec<String>,
+        working_dir: Option<String>,
+        wait_for_window_ms: u64,
+    ) -> Result<Value, String> {
+        if self.is_kill_switch_engaged() {
+            return Err("kill_switch_engaged".to_string());
+        }
+        if desktop_name.trim().is_empty() || executable.trim().is_empty() {
+            return Err("bad_args".to_string());
+        }
+        #[cfg(not(all(windows, feature = "windows_live")))]
+        let _ = (&args, &working_dir, wait_for_window_ms);
+
+        let mut guard = self
+            .managed_desktops
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let entry = guard
+            .get_mut(desktop_name)
+            .ok_or_else(|| "desktop_not_found".to_string())?;
+        if entry.is_expired(now_ms()) {
+            return Err("desktop_lease_expired".to_string());
+        }
+
+        if entry.dry_run {
+            let dry = entry
+                .dry_state
+                .as_mut()
+                .ok_or_else(|| "desktop_state_corrupt".to_string())?;
+            let pid = dry.next_pid;
+            dry.next_pid += 1;
+            let hwnd = dry.next_hwnd;
+            dry.next_hwnd += 1;
+            let title = format!("dry-run:{executable}");
+            let class_name = "FractalpusDryRunWindow".to_string();
+            dry.pids.push(pid);
+            dry.windows.push(DesktopWindowInfo {
+                hwnd,
+                pid,
+                title: title.clone(),
+                class_name: class_name.clone(),
+                visible: true,
+                bounds: ScreenBounds::new(0, 0, 800, 600),
+            });
+            let window_count = dry.windows.len();
+            return Ok(json!({
+                "desktop_name": desktop_name,
+                "pid": pid,
+                "hwnd": hwnd,
+                "window_title": title,
+                "window_class": class_name,
+                "window_count": window_count,
+                "dry_run": true,
+            }));
+        }
+
+        #[cfg(all(windows, feature = "windows_live"))]
+        {
+            let mut spec = SpawnAppSpec::new(executable)
+                .with_args(args)
+                .with_wait_for_window_ms(wait_for_window_ms);
+            if let Some(dir) = working_dir {
+                spec = spec.with_working_dir(dir);
+            }
+            let live = entry
+                .live
+                .as_mut()
+                .ok_or_else(|| "desktop_state_corrupt".to_string())?;
+            let proc = live
+                .desktop
+                .spawn_process(&spec)
+                .map_err(|e| format!("desktop_spawn_failed:{e}"))?;
+            let pid = proc.pid();
+            // Push BEFORE waiting so a window timeout never leaks the spawned child process.
+            live.processes.push(proc);
+            let win = live
+                .desktop
+                .wait_for_desktop_window(pid, spec.wait_for_window_ms)
+                .map_err(|e| format!("desktop_window_wait_failed:{e}"))?;
+            let window_count = live
+                .desktop
+                .enum_windows()
+                .map(|ws| ws.len())
+                .unwrap_or(1);
+            Ok(json!({
+                "desktop_name": desktop_name,
+                "pid": pid,
+                "hwnd": win.hwnd,
+                "window_title": win.title,
+                "window_class": win.class_name,
+                "window_count": window_count,
+                "dry_run": false,
+            }))
+        }
+
+        #[cfg(not(all(windows, feature = "windows_live")))]
+        {
+            Err("windows_live_not_enabled".to_string())
+        }
+    }
+
+    fn desktop_windows_inner(&self, desktop_name: &str) -> Result<Value, String> {
+        if desktop_name.trim().is_empty() {
+            return Err("bad_args".to_string());
+        }
+        let guard = self
+            .managed_desktops
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let entry = guard
+            .get(desktop_name)
+            .ok_or_else(|| "desktop_not_found".to_string())?;
+        if entry.is_expired(now_ms()) {
+            return Err("desktop_lease_expired".to_string());
+        }
+        let windows = if entry.dry_run {
+            entry
+                .dry_state
+                .as_ref()
+                .map(|d| d.windows.clone())
+                .unwrap_or_default()
+        } else {
+            #[cfg(all(windows, feature = "windows_live"))]
+            {
+                let live = entry
+                    .live
+                    .as_ref()
+                    .ok_or_else(|| "desktop_state_corrupt".to_string())?;
+                live.desktop
+                    .enum_windows()
+                    .map_err(|e| format!("desktop_windows_failed:{e}"))?
+            }
+            #[cfg(not(all(windows, feature = "windows_live")))]
+            {
+                return Err("windows_live_not_enabled".to_string());
+            }
+        };
+        Ok(json!({
+            "desktop_name": desktop_name,
+            "windows": windows,
+        }))
+    }
+
+    fn active_windows_inner(
+        &self,
+        title_contains: Option<&str>,
+        pid: Option<u32>,
+    ) -> Result<Value, String> {
+        if self.dry_run {
+            let empty: Vec<DesktopWindowInfo> = Vec::new();
+            let filtered = filter_windows_in_memory(empty, title_contains, pid);
+            return Ok(json!({ "windows": filtered }));
+        }
+        #[cfg(all(windows, feature = "windows_live"))]
+        {
+            let windows = enum_active_desktop_windows(title_contains, pid)
+                .map_err(|e| format!("active_windows_failed:{e}"))?;
+            Ok(json!({ "windows": windows }))
+        }
+        #[cfg(not(all(windows, feature = "windows_live")))]
+        {
+            Err("windows_live_not_enabled".to_string())
+        }
+    }
+
+    fn desktop_capture_inner(
+        &self,
+        desktop_name: &str,
+        hwnd: u64,
+    ) -> Result<DesktopCaptureSummary, String> {
+        if desktop_name.trim().is_empty() || hwnd == 0 {
+            return Err("bad_args".to_string());
+        }
+        let guard = self
+            .managed_desktops
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let entry = guard
+            .get(desktop_name)
+            .ok_or_else(|| "desktop_not_found".to_string())?;
+        if entry.is_expired(now_ms()) {
+            return Err("desktop_lease_expired".to_string());
+        }
+        if entry.dry_run {
+            return Ok(DesktopCaptureSummary {
+                hwnd,
+                width: 0,
+                height: 0,
+                pixel_hash: "0x0000000000000000".to_string(),
+                byte_len: 0,
+                backend: "dry_run".to_string(),
+                non_zero_pixels: 0,
+            });
+        }
+        #[cfg(all(windows, feature = "windows_live"))]
+        {
+            let live = entry
+                .live
+                .as_ref()
+                .ok_or_else(|| "desktop_state_corrupt".to_string())?;
+            live.desktop
+                .capture_window(hwnd)
+                .map_err(|e| format!("desktop_capture_failed:{e}"))
+        }
+        #[cfg(not(all(windows, feature = "windows_live")))]
+        {
+            Err("windows_live_not_enabled".to_string())
+        }
+    }
+
+    fn desktop_uia_probe_inner(
+        &self,
+        desktop_name: &str,
+        hwnd: u64,
+        max_elements: usize,
+    ) -> Result<Value, String> {
+        if desktop_name.trim().is_empty() || hwnd == 0 {
+            return Err("bad_args".to_string());
+        }
+        let guard = self
+            .managed_desktops
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let entry = guard
+            .get(desktop_name)
+            .ok_or_else(|| "desktop_not_found".to_string())?;
+        if entry.is_expired(now_ms()) {
+            return Err("desktop_lease_expired".to_string());
+        }
+        let elements: Vec<UiaElementSummary> = if max_elements == 0 || entry.dry_run {
+            Vec::new()
+        } else {
+            #[cfg(all(windows, feature = "windows_live"))]
+            {
+                let live = entry
+                    .live
+                    .as_ref()
+                    .ok_or_else(|| "desktop_state_corrupt".to_string())?;
+                live.desktop
+                    .probe_uia(hwnd, max_elements)
+                    .map_err(|e| format!("desktop_uia_probe_failed:{e}"))?
+            }
+            #[cfg(not(all(windows, feature = "windows_live")))]
+            {
+                return Err("windows_live_not_enabled".to_string());
+            }
+        };
+        Ok(json!({
+            "desktop_name": desktop_name,
+            "hwnd": hwnd,
+            "elements": elements,
+        }))
+    }
+
+    fn desktop_close_inner(&self, desktop_name: &str) -> Result<Value, String> {
+        if desktop_name.trim().is_empty() {
+            return Err("bad_args".to_string());
+        }
+        let mut entry = {
+            let mut guard = self
+                .managed_desktops
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard
+                .remove(desktop_name)
+                .ok_or_else(|| "desktop_not_found".to_string())?
+        };
+        let terminated_pids = entry.terminate_all_processes();
+        drop(entry);
+        Ok(json!({
+            "desktop_name": desktop_name,
+            "closed": true,
+            "terminated_pids": terminated_pids,
+        }))
+    }
+
+    fn watchable_inspect_inner(&self, hwnd: u64) -> Result<WatchableDesktopInfo, String> {
+        if hwnd == 0 {
+            return Err("invalid_hwnd".to_string());
+        }
+        if self.dry_run {
+            return Ok(WatchableDesktopInfo {
+                supported: false,
+                available_via: "dry_run".to_string(),
+                window_desktop_guid: None,
+                on_current_desktop: false,
+                watch_shortcut_forward: WATCH_SHORTCUT_FORWARD.to_string(),
+                watch_shortcut_back: WATCH_SHORTCUT_BACK.to_string(),
+                note: Some("dry_run mode".to_string()),
+            });
+        }
+        #[cfg(all(windows, feature = "windows_live"))]
+        {
+            Ok(WatchableVirtualDesktopManager::new()
+                .map(|m| m.inspect_window(hwnd))
+                .unwrap_or_else(|e| unavailable_watchable_info(e.to_string())))
+        }
+        #[cfg(not(all(windows, feature = "windows_live")))]
+        {
+            Ok(WatchableDesktopInfo {
+                supported: false,
+                available_via: "unavailable".to_string(),
+                window_desktop_guid: None,
+                on_current_desktop: false,
+                watch_shortcut_forward: WATCH_SHORTCUT_FORWARD.to_string(),
+                watch_shortcut_back: WATCH_SHORTCUT_BACK.to_string(),
+                note: Some("windows_live feature not enabled".to_string()),
+            })
+        }
+    }
+
+    fn watchable_move_inner(&self, hwnd: u64, desktop_guid: &str) -> Result<Value, String> {
+        if self.is_kill_switch_engaged() {
+            return Err("kill_switch_engaged".to_string());
+        }
+        if hwnd == 0 {
+            return Err("invalid_hwnd".to_string());
+        }
+        if desktop_guid.trim().is_empty() {
+            return Err("bad_args".to_string());
+        }
+        if self.dry_run {
+            return Ok(json!({
+                "hwnd": hwnd,
+                "desktop_guid": desktop_guid,
+                "moved": true,
+                "dry_run": true,
+            }));
+        }
+        #[cfg(all(windows, feature = "windows_live"))]
+        {
+            let mgr = WatchableVirtualDesktopManager::new()
+                .map_err(|e| format!("watchable_manager_unavailable:{e}"))?;
+            mgr.move_window_to_desktop(hwnd, desktop_guid)
+                .map_err(|e| format!("watchable_move_failed:{e}"))?;
+            Ok(json!({
+                "hwnd": hwnd,
+                "desktop_guid": desktop_guid,
+                "moved": true,
+            }))
+        }
+        #[cfg(not(all(windows, feature = "windows_live")))]
+        {
+            Err("windows_live_not_enabled".to_string())
+        }
+    }
+
+    fn input_dispatch_inner(&self, params: &Value) -> Result<Value, String> {
+        if self.is_kill_switch_engaged() {
+            return Err("kill_switch_engaged".to_string());
+        }
+        let action_str = params
+            .get("action")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "bad_args".to_string())?;
+        let mode = params
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("window_message");
+        if !matches!(
+            mode,
+            "window_message" | "isolated_desktop" | "foreground_copilot"
+        ) {
+            return Err("invalid_mode".to_string());
+        }
+        let arm_foreground_copilot = params
+            .get("arm_foreground_copilot")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if mode == "foreground_copilot" && !arm_foreground_copilot {
+            return Err("foreground_copilot_not_armed".to_string());
+        }
+
+        let (hwnd_u64, hwnd_json): (u64, Value) = match params.get("hwnd") {
+            Some(Value::Number(n)) => {
+                let h = n.as_u64().filter(|&v| v > 0).ok_or_else(|| "invalid_hwnd".to_string())?;
+                (h, json!(h))
+            }
+            Some(Value::String(s)) if s == "owned-demo" => {
+                if !self.dry_run {
+                    return Err("invalid_hwnd".to_string());
+                }
+                (0, json!("owned-demo"))
+            }
+            _ => return Err("invalid_hwnd".to_string()),
+        };
+
+        let desktop_name = params
+            .get("desktop_name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty());
+
+        let universal_action =
+            parse_universal_input_action(action_str, params).map_err(|e| e.to_string())?;
+        let encoded = encode_universal_to_window_messages(&universal_action);
+        let encoded_count = encoded.len();
+
+        if self.dry_run {
+            if mode == "isolated_desktop" {
+                let dname = desktop_name.ok_or_else(|| "missing_desktop_name".to_string())?;
+                let guard = self
+                    .managed_desktops
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                let entry = guard
+                    .get(dname)
+                    .ok_or_else(|| "desktop_not_found".to_string())?;
+                if entry.is_expired(now_ms()) {
+                    return Err("desktop_lease_expired".to_string());
+                }
+            }
+            return Ok(json!({
+                "ok": true,
+                "mode": mode,
+                "action": action_str,
+                "hwnd": hwnd_json,
+                "dispatched": true,
+                "preempted": false,
+                "abstained": false,
+                "encoded_messages": encoded_count,
+                "dry_run": true,
+            }));
+        }
+
+        #[cfg(all(windows, feature = "windows_live"))]
+        {
+            match mode {
+                "isolated_desktop" => {
+                    let dname = desktop_name.ok_or_else(|| "missing_desktop_name".to_string())?;
+                    let guard = self
+                        .managed_desktops
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    let entry = guard
+                        .get(dname)
+                        .ok_or_else(|| "desktop_not_found".to_string())?;
+                    if entry.is_expired(now_ms()) {
+                        return Err("desktop_lease_expired".to_string());
+                    }
+                    let live = entry
+                        .live
+                        .as_ref()
+                        .ok_or_else(|| "desktop_state_corrupt".to_string())?;
+                    for msg in &encoded {
+                        if self.is_kill_switch_engaged() {
+                            return Err("kill_switch_engaged".to_string());
+                        }
+                        live.desktop
+                            .post_window_message(hwnd_u64, msg.msg, msg.wparam, msg.lparam)
+                            .map_err(|e| format!("isolated_post_message_failed:{e}"))?;
+                    }
+                }
+                "window_message" => {
+                    if let Some(dname) = desktop_name {
+                        let guard = self
+                            .managed_desktops
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        let entry = guard
+                            .get(dname)
+                            .ok_or_else(|| "desktop_not_found".to_string())?;
+                        if entry.is_expired(now_ms()) {
+                            return Err("desktop_lease_expired".to_string());
+                        }
+                        let live = entry
+                            .live
+                            .as_ref()
+                            .ok_or_else(|| "desktop_state_corrupt".to_string())?;
+                        for msg in &encoded {
+                            if self.is_kill_switch_engaged() {
+                                return Err("kill_switch_engaged".to_string());
+                            }
+                            live.desktop
+                                .post_window_message(hwnd_u64, msg.msg, msg.wparam, msg.lparam)
+                                .map_err(|e| format!("window_message_failed:{e}"))?;
+                        }
+                    } else {
+                        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+                        use windows::Win32::UI::WindowsAndMessaging::{IsWindow, PostMessageW};
+                        let target = HWND(hwnd_u64 as usize as *mut core::ffi::c_void);
+                        if !unsafe { IsWindow(target).as_bool() } {
+                            return Err("invalid_hwnd".to_string());
+                        }
+                        for msg in &encoded {
+                            if self.is_kill_switch_engaged() {
+                                return Err("kill_switch_engaged".to_string());
+                            }
+                            unsafe {
+                                PostMessageW(
+                                    target,
+                                    msg.msg,
+                                    WPARAM(msg.wparam),
+                                    LPARAM(msg.lparam),
+                                )
+                            }
+                            .map_err(|e| format!("post_message_failed:{e}"))?;
+                        }
+                    }
+                }
+                "foreground_copilot" => {
+                    let interrupt_cfg = WinInterruptConfig {
+                        kill_switch_path: self.resolve_kill_switch_path(),
+                        env_kill_var: None,
+                        monitor_last_input: true,
+                    };
+                    let interrupt_src = WinHumanInterruptSource::new(interrupt_cfg);
+                    let mut copilot =
+                        ForegroundCopilotController::new(hwnd_u64, true, interrupt_src.clone());
+                    copilot.check_ready().map_err(|e| format!("copilot_blocked:{e}"))?;
+                    let lease = WinInputLease {
+                        surface_id: format!("hwnd:{hwnd_u64}"),
+                        hwnd: hwnd_u64 as isize,
+                        expected_incarnation: 1,
+                        armed: true,
+                    };
+                    let mut adapter = WinSendInputAdapter::new(lease, interrupt_src);
+                    let expected_mods = WinSendInputAdapter::current_modifier_state();
+                    adapter
+                        .dispatch_action(
+                            WinInputAction::from_universal(universal_action),
+                            1,
+                            expected_mods,
+                        )
+                        .map_err(|e| format!("input_dispatch_failed:{e}"))?;
+                }
+                _ => return Err("invalid_mode".to_string()),
+            }
+
+            Ok(json!({
+                "ok": true,
+                "mode": mode,
+                "action": action_str,
+                "hwnd": hwnd_json,
+                "dispatched": true,
+                "preempted": false,
+                "abstained": false,
+                "encoded_messages": encoded_count,
+                "dry_run": false,
+            }))
+        }
+
+        #[cfg(not(all(windows, feature = "windows_live")))]
+        {
+            let _ = hwnd_u64;
+            Err("windows_live_not_enabled".to_string())
         }
     }
 
@@ -948,8 +2150,175 @@ impl DaemonState {
                     Err(err) => Self::json_err(&id, &err),
                 }
             }
+            "desktop_capabilities" => {
+                let caps = self.desktop_capabilities_inner();
+                match serde_json::to_value(caps) {
+                    Ok(val) => Self::json_ok(&id, val),
+                    Err(e) => Self::json_err(&id, &format!("serialize_failed:{e}")),
+                }
+            }
+            "desktop_create" => {
+                let (lease_id, reason, ttl_ms) = match (
+                    params.get("lease_id").and_then(|v| v.as_str()),
+                    params.get("reason").and_then(|v| v.as_str()),
+                    params.get("ttl_ms").and_then(|v| v.as_u64()),
+                ) {
+                    (Some(l), Some(r), Some(t)) => (l, r, t),
+                    _ => return Self::json_err(&id, "bad_args"),
+                };
+                match self.desktop_create_inner(lease_id, reason, ttl_ms) {
+                    Ok(val) => Self::json_ok(&id, val),
+                    Err(err) => Self::json_err(&id, &err),
+                }
+            }
+            "desktop_spawn" => {
+                let desktop_name = match params.get("desktop_name").and_then(|v| v.as_str()) {
+                    Some(d) => d,
+                    None => return Self::json_err(&id, "bad_args"),
+                };
+                let executable = match params.get("executable").and_then(|v| v.as_str()) {
+                    Some(e) => e,
+                    None => return Self::json_err(&id, "bad_args"),
+                };
+                let args = match params.get("args") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::Array(arr)) => {
+                        let mut out = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            match item.as_str() {
+                                Some(s) => out.push(s.to_string()),
+                                None => return Self::json_err(&id, "bad_args"),
+                            }
+                        }
+                        out
+                    }
+                    Some(_) => return Self::json_err(&id, "bad_args"),
+                };
+                let working_dir = match params.get("working_dir") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => Some(s.clone()),
+                    Some(_) => return Self::json_err(&id, "bad_args"),
+                };
+                let wait_for_window_ms = params
+                    .get("wait_for_window_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(DEFAULT_WAIT_FOR_WINDOW_MS);
+                match self.desktop_spawn_inner(
+                    desktop_name,
+                    executable,
+                    args,
+                    working_dir,
+                    wait_for_window_ms,
+                ) {
+                    Ok(val) => Self::json_ok(&id, val),
+                    Err(err) => Self::json_err(&id, &err),
+                }
+            }
+            "desktop_windows" => {
+                let desktop_name = match params.get("desktop_name").and_then(|v| v.as_str()) {
+                    Some(d) => d,
+                    None => return Self::json_err(&id, "bad_args"),
+                };
+                match self.desktop_windows_inner(desktop_name) {
+                    Ok(val) => Self::json_ok(&id, val),
+                    Err(err) => Self::json_err(&id, &err),
+                }
+            }
+            "active_windows" => {
+                let title_contains = params
+                    .get("title_contains")
+                    .and_then(|v| v.as_str());
+                let pid = match params.get("pid") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                        Some(p) => Some(p),
+                        None => return Self::json_err(&id, "bad_args"),
+                    },
+                };
+                match self.active_windows_inner(title_contains, pid) {
+                    Ok(val) => Self::json_ok(&id, val),
+                    Err(err) => Self::json_err(&id, &err),
+                }
+            }
+            "desktop_capture" => {
+                let (desktop_name, hwnd) = match (
+                    params.get("desktop_name").and_then(|v| v.as_str()),
+                    params.get("hwnd").and_then(|v| v.as_u64()),
+                ) {
+                    (Some(d), Some(h)) => (d, h),
+                    _ => return Self::json_err(&id, "bad_args"),
+                };
+                match self.desktop_capture_inner(desktop_name, hwnd) {
+                    Ok(summary) => match serde_json::to_value(summary) {
+                        Ok(val) => Self::json_ok(&id, val),
+                        Err(e) => Self::json_err(&id, &format!("serialize_failed:{e}")),
+                    },
+                    Err(err) => Self::json_err(&id, &err),
+                }
+            }
+            "desktop_uia_probe" => {
+                let (desktop_name, hwnd) = match (
+                    params.get("desktop_name").and_then(|v| v.as_str()),
+                    params.get("hwnd").and_then(|v| v.as_u64()),
+                ) {
+                    (Some(d), Some(h)) => (d, h),
+                    _ => return Self::json_err(&id, "bad_args"),
+                };
+                let max_elements = match params.get("max_elements") {
+                    None | Some(Value::Null) => DEFAULT_UIA_MAX_ELEMENTS,
+                    Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
+                        Some(m) => m,
+                        None => return Self::json_err(&id, "bad_args"),
+                    },
+                };
+                match self.desktop_uia_probe_inner(desktop_name, hwnd, max_elements) {
+                    Ok(val) => Self::json_ok(&id, val),
+                    Err(err) => Self::json_err(&id, &err),
+                }
+            }
+            "desktop_close" => {
+                let desktop_name = match params.get("desktop_name").and_then(|v| v.as_str()) {
+                    Some(d) => d,
+                    None => return Self::json_err(&id, "bad_args"),
+                };
+                match self.desktop_close_inner(desktop_name) {
+                    Ok(val) => Self::json_ok(&id, val),
+                    Err(err) => Self::json_err(&id, &err),
+                }
+            }
+            "watchable_inspect" => {
+                let hwnd = match params.get("hwnd").and_then(|v| v.as_u64()) {
+                    Some(h) => h,
+                    None => return Self::json_err(&id, "bad_args"),
+                };
+                match self.watchable_inspect_inner(hwnd) {
+                    Ok(info) => match serde_json::to_value(info) {
+                        Ok(val) => Self::json_ok(&id, val),
+                        Err(e) => Self::json_err(&id, &format!("serialize_failed:{e}")),
+                    },
+                    Err(err) => Self::json_err(&id, &err),
+                }
+            }
+            "watchable_move" => {
+                let (hwnd, desktop_guid) = match (
+                    params.get("hwnd").and_then(|v| v.as_u64()),
+                    params.get("desktop_guid").and_then(|v| v.as_str()),
+                ) {
+                    (Some(h), Some(g)) => (h, g),
+                    _ => return Self::json_err(&id, "bad_args"),
+                };
+                match self.watchable_move_inner(hwnd, desktop_guid) {
+                    Ok(val) => Self::json_ok(&id, val),
+                    Err(err) => Self::json_err(&id, &err),
+                }
+            }
+            "input_dispatch" => match self.input_dispatch_inner(params) {
+                Ok(val) => Self::json_ok(&id, val),
+                Err(err) => Self::json_err(&id, &err),
+            },
             "shutdown" => {
                 self.shutdown.store(true, Ordering::Release);
+                let _ = self.cleanup_managed_desktops();
                 self.ws_cv.notify_all();
                 let (resp, _) = Self::json_ok(&id, json!({ "bye": true }));
                 (resp, true)
@@ -997,6 +2366,7 @@ impl DaemonState {
             }
             "SHUTDOWN" => {
                 self.shutdown.store(true, Ordering::Release);
+                let _ = self.cleanup_managed_desktops();
                 self.ws_cv.notify_all();
                 ("OK BYE".to_string(), true)
             }
@@ -1226,10 +2596,11 @@ pub fn spawn_server(
 }
 
 /// Run a persistent TCP loopback server in the current thread.
-fn run_server(bind_addr: &str, dry_run: bool) -> io::Result<()> {
+fn run_server(bind_addr: &str, dry_run: bool, kill_switch_path: Option<PathBuf>) -> io::Result<()> {
     let listener = TcpListener::bind(bind_addr)?;
     let local_addr = listener.local_addr()?;
     let state = Arc::new(DaemonState::new_with_mode(DEFAULT_TILE_SIZE, dry_run));
+    state.set_kill_switch_path(kill_switch_path);
     println!("culd listening on {local_addr}");
     let _ = io::stdout().flush();
 
@@ -1248,12 +2619,17 @@ fn run_server(bind_addr: &str, dry_run: bool) -> io::Result<()> {
         thread::spawn(move || handle_client(stream, client_state, local_addr));
     }
 
+    let _ = state.cleanup_managed_desktops();
     Ok(())
 }
 
 /// Run a Windows Named Pipe JSON-lines server in the current thread.
 #[cfg(all(windows, feature = "windows_live"))]
-fn run_pipe_server(pipe_name: &str, dry_run: bool) -> io::Result<()> {
+fn run_pipe_server(
+    pipe_name: &str,
+    dry_run: bool,
+    kill_switch_path: Option<PathBuf>,
+) -> io::Result<()> {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
@@ -1266,6 +2642,7 @@ fn run_pipe_server(pipe_name: &str, dry_run: bool) -> io::Result<()> {
 
     let wide_name: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
     let state = Arc::new(DaemonState::new_with_mode(DEFAULT_TILE_SIZE, dry_run));
+    state.set_kill_switch_path(kill_switch_path);
     println!("culd listening on {pipe_name}");
     let _ = io::stdout().flush();
 
@@ -1647,6 +3024,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut bind_addr = DEFAULT_BIND.to_string();
     let mut pipe_name: Option<String> = None;
+    let mut kill_switch_path: Option<PathBuf> = None;
     let mut dry_run = !cfg!(all(windows, feature = "windows_live"));
     let mut bench_iters: Option<usize> = None;
     let mut ws_bench = false;
@@ -1673,6 +3051,15 @@ fn main() {
                     continue;
                 }
                 eprintln!("error: --pipe requires a Windows named pipe path (e.g. \\\\.\\pipe\\culd)");
+                std::process::exit(2);
+            }
+            "--kill-switch-path" => {
+                if let Some(val) = args.get(i + 1) {
+                    kill_switch_path = Some(PathBuf::from(val));
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --kill-switch-path requires a filesystem path argument");
                 std::process::exit(2);
             }
             "--dry-run" => {
@@ -1726,7 +3113,7 @@ fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: culd [--bind <addr>] [--pipe \\\\.\\pipe\\<name>] [--dry-run] [--bench [N]] [--ws-bench [--ws-writers N] [--ws-readers N] [--ws-iters N]]"
+                    "Usage: culd [--bind <addr>] [--pipe \\\\.\\pipe\\<name>] [--kill-switch-path <path>] [--dry-run] [--bench [N]] [--ws-bench [--ws-writers N] [--ws-readers N] [--ws-iters N]]"
                 );
                 return;
             }
@@ -1786,7 +3173,7 @@ fn main() {
     if let Some(pipe) = pipe_name {
         #[cfg(all(windows, feature = "windows_live"))]
         {
-            if let Err(err) = run_pipe_server(&pipe, dry_run) {
+            if let Err(err) = run_pipe_server(&pipe, dry_run, kill_switch_path.clone()) {
                 eprintln!("pipe server failed: {err}");
                 std::process::exit(1);
             }
@@ -1799,7 +3186,7 @@ fn main() {
         }
     }
 
-    if let Err(err) = run_server(&bind_addr, dry_run) {
+    if let Err(err) = run_server(&bind_addr, dry_run, kill_switch_path) {
         eprintln!("server failed: {err}");
         std::process::exit(1);
     }
@@ -2090,5 +3477,418 @@ mod tests {
             "expected >> 1,000 Hz over TCP loopback, got {:.0} Hz",
             res.hz
         );
+    }
+
+    fn call_json_state(state: &DaemonState, req: Value) -> Value {
+        let (raw, _) = state.handle_command(&req.to_string());
+        serde_json::from_str(&raw).expect("valid json reply")
+    }
+
+    #[test]
+    fn desktop_matrix_dry_run_full_lifecycle_all_11_ops() {
+        let state = DaemonState::new_dry_run(DEFAULT_TILE_SIZE);
+
+        // 1. desktop_capabilities
+        let caps = call_json_state(
+            &state,
+            json!({"v": 1, "id": "m1", "op": "desktop_capabilities", "params": {}}),
+        );
+        assert_eq!(caps["ok"], true);
+        assert_eq!(caps["result"]["os"], std::env::consts::OS);
+        assert_eq!(caps["result"]["tier1_isolated_hdesk"], false);
+        assert_eq!(caps["result"]["tier2_watchable_os_desktop"], false);
+        assert_eq!(caps["result"]["tier3_foreground_copilot"], false);
+        assert_eq!(caps["result"]["uia_available"], false);
+        assert!(caps["result"]["notes"].is_array());
+
+        // 2. desktop_create
+        let created = call_json_state(
+            &state,
+            json!({
+                "v": 1,
+                "id": "m2",
+                "op": "desktop_create",
+                "params": {"lease_id": "test lease/01", "reason": "unit_test", "ttl_ms": 60000}
+            }),
+        );
+        assert_eq!(created["ok"], true);
+        let dname = created["result"]["desktop_name"]
+            .as_str()
+            .expect("desktop_name")
+            .to_string();
+        assert!(dname.starts_with("fractalpus_hd_"), "got: {dname}");
+        assert_eq!(created["result"]["tier"], "isolated_hdesk");
+        assert_eq!(created["result"]["lease_id"], "test lease/01");
+        assert_eq!(created["result"]["reason"], "unit_test");
+        assert_eq!(created["result"]["ttl_ms"], 60000);
+        assert!(created["result"]["expires_at_ms"].as_u64().unwrap() > 0);
+        assert_eq!(created["result"]["dry_run"], true);
+
+        // Duplicate create fails closed
+        let dup = call_json_state(
+            &state,
+            json!({
+                "v": 1,
+                "id": "m2b",
+                "op": "desktop_create",
+                "params": {"lease_id": "test lease/01", "reason": "unit_test", "ttl_ms": 60000}
+            }),
+        );
+        assert_eq!(dup["ok"], false);
+        assert_eq!(dup["error"], "desktop_already_exists");
+
+        // 3. desktop_spawn
+        let spawned = call_json_state(
+            &state,
+            json!({
+                "v": 1,
+                "id": "m3",
+                "op": "desktop_spawn",
+                "params": {
+                    "desktop_name": dname,
+                    "executable": "notepad.exe",
+                    "args": ["--demo"],
+                    "wait_for_window_ms": 500
+                }
+            }),
+        );
+        assert_eq!(spawned["ok"], true);
+        let pid = spawned["result"]["pid"].as_u64().expect("pid");
+        let hwnd = spawned["result"]["hwnd"].as_u64().expect("hwnd");
+        assert!(pid > 0 && hwnd > 0);
+        assert_eq!(spawned["result"]["window_count"], 1);
+        assert_eq!(spawned["result"]["dry_run"], true);
+
+        // 4. desktop_windows
+        let wins = call_json_state(
+            &state,
+            json!({
+                "v": 1,
+                "id": "m4",
+                "op": "desktop_windows",
+                "params": {"desktop_name": dname}
+            }),
+        );
+        assert_eq!(wins["ok"], true);
+        assert_eq!(wins["result"]["desktop_name"], dname);
+        assert_eq!(wins["result"]["windows"].as_array().unwrap().len(), 1);
+        assert_eq!(wins["result"]["windows"][0]["hwnd"], hwnd);
+
+        // 5. active_windows (dry-run returns empty list)
+        let active = call_json_state(
+            &state,
+            json!({
+                "v": 1,
+                "id": "m5",
+                "op": "active_windows",
+                "params": {"title_contains": "notepad", "pid": pid}
+            }),
+        );
+        assert_eq!(active["ok"], true);
+        assert_eq!(active["result"]["windows"].as_array().unwrap().len(), 0);
+
+        // 6. desktop_capture
+        let cap = call_json_state(
+            &state,
+            json!({
+                "v": 1,
+                "id": "m6",
+                "op": "desktop_capture",
+                "params": {"desktop_name": dname, "hwnd": hwnd}
+            }),
+        );
+        assert_eq!(cap["ok"], true);
+        assert_eq!(cap["result"]["hwnd"], hwnd);
+        assert!(cap["result"]["pixel_hash"].as_str().unwrap().starts_with("0x"));
+        assert_eq!(cap["result"]["backend"], "dry_run");
+
+        // 7. desktop_uia_probe
+        let uia = call_json_state(
+            &state,
+            json!({
+                "v": 1,
+                "id": "m7",
+                "op": "desktop_uia_probe",
+                "params": {"desktop_name": dname, "hwnd": hwnd, "max_elements": 16}
+            }),
+        );
+        assert_eq!(uia["ok"], true);
+        assert_eq!(uia["result"]["desktop_name"], dname);
+        assert_eq!(uia["result"]["hwnd"], hwnd);
+        assert!(uia["result"]["elements"].is_array());
+
+        // 9. watchable_inspect
+        let w_insp = call_json_state(
+            &state,
+            json!({"v": 1, "id": "m9", "op": "watchable_inspect", "params": {"hwnd": hwnd}}),
+        );
+        assert_eq!(w_insp["ok"], true);
+        assert_eq!(w_insp["result"]["supported"], false);
+        assert_eq!(w_insp["result"]["available_via"], "dry_run");
+        assert_eq!(w_insp["result"]["watch_shortcut_forward"], "Win+Ctrl+Right");
+        assert_eq!(w_insp["result"]["watch_shortcut_back"], "Win+Ctrl+Left");
+
+        // 10. watchable_move
+        let w_move = call_json_state(
+            &state,
+            json!({
+                "v": 1,
+                "id": "m10",
+                "op": "watchable_move",
+                "params": {"hwnd": hwnd, "desktop_guid": "{11111111-2222-3333-4444-555555555555}"}
+            }),
+        );
+        assert_eq!(w_move["ok"], true);
+        assert_eq!(w_move["result"]["moved"], true);
+        assert_eq!(w_move["result"]["hwnd"], hwnd);
+
+        // 11. input_dispatch (isolated_desktop + window_message + armed foreground_copilot)
+        let inp = call_json_state(
+            &state,
+            json!({
+                "v": 1,
+                "id": "m11",
+                "op": "input_dispatch",
+                "params": {
+                    "hwnd": hwnd,
+                    "action": "type_unicode",
+                    "mode": "isolated_desktop",
+                    "desktop_name": dname,
+                    "text": "Hi!"
+                }
+            }),
+        );
+        assert_eq!(inp["ok"], true);
+        assert_eq!(inp["result"]["dispatched"], true);
+        assert_eq!(inp["result"]["preempted"], false);
+        assert_eq!(inp["result"]["abstained"], false);
+        assert_eq!(inp["result"]["encoded_messages"], 3);
+        assert_eq!(inp["result"]["dry_run"], true);
+
+        // 8. desktop_close
+        let closed = call_json_state(
+            &state,
+            json!({"v": 1, "id": "m8", "op": "desktop_close", "params": {"desktop_name": dname}}),
+        );
+        assert_eq!(closed["ok"], true);
+        assert_eq!(closed["result"]["closed"], true);
+        assert_eq!(closed["result"]["terminated_pids"], json!([pid]));
+
+        // Closing again returns desktop_not_found
+        let closed_again = call_json_state(
+            &state,
+            json!({"v": 1, "id": "m8b", "op": "desktop_close", "params": {"desktop_name": dname}}),
+        );
+        assert_eq!(closed_again["ok"], false);
+        assert_eq!(closed_again["error"], "desktop_not_found");
+    }
+
+    #[test]
+    fn input_dispatch_all_14_actions_and_owned_demo() {
+        let state = DaemonState::new_dry_run(DEFAULT_TILE_SIZE);
+
+        let cases = vec![
+            (json!({"hwnd": 42, "action": "move", "x": 10, "y": 20}), 1),
+            (json!({"hwnd": 42, "action": "left_click", "x": 10, "y": 20}), 2),
+            (json!({"hwnd": 42, "action": "right_click", "x": 10, "y": 20}), 2),
+            (json!({"hwnd": 42, "action": "middle_click", "x": 10, "y": 20}), 2),
+            (json!({"hwnd": 42, "action": "double_click", "x": 10, "y": 20}), 4),
+            (
+                json!({"hwnd": 42, "action": "drag", "x": 0, "y": 0, "to_x": 100, "to_y": 50, "steps": 4}),
+                7,
+            ),
+            (json!({"hwnd": 42, "action": "scroll", "delta_y": -120}), 1),
+            (json!({"hwnd": 42, "action": "wheel_scroll", "x": 5, "y": 5, "delta_x": 120, "delta_y": 120}), 2),
+            (json!({"hwnd": 42, "action": "key_press", "vk": "enter"}), 2),
+            (json!({"hwnd": 42, "action": "key_down", "vk": "shift"}), 1),
+            (json!({"hwnd": 42, "action": "key_up", "vk": 0x10}), 1),
+            (json!({"hwnd": 42, "action": "mouse_down", "x": 15, "y": 25, "button": "right"}), 1),
+            (json!({"hwnd": 42, "action": "mouse_up", "x": 15, "y": 25, "button": "middle"}), 1),
+            (json!({"hwnd": 42, "action": "key_chord", "modifiers": ["ctrl", "shift"], "vk": "s"}), 6),
+            (json!({"hwnd": "owned-demo", "action": "type_unicode", "text": "AB"}), 2),
+            (
+                json!({"hwnd": 42, "action": "left_click", "mode": "foreground_copilot", "arm_foreground_copilot": true, "x": 5, "y": 5}),
+                2,
+            ),
+        ];
+
+        for (idx, (params, expected_msgs)) in cases.into_iter().enumerate() {
+            let reply = call_json_state(
+                &state,
+                json!({"v": 1, "id": idx, "op": "input_dispatch", "params": params}),
+            );
+            assert_eq!(reply["ok"], true, "case {idx} failed: {reply}");
+            assert_eq!(reply["result"]["dispatched"], true);
+            assert_eq!(reply["result"]["encoded_messages"], expected_msgs, "case {idx}: {reply}");
+        }
+    }
+
+    #[test]
+    fn input_dispatch_fail_closed_unarmed_copilot_and_kill_switch() {
+        let state = DaemonState::new_dry_run(DEFAULT_TILE_SIZE);
+
+        // Unarmed foreground_copilot must fail closed
+        let unarmed = call_json_state(
+            &state,
+            json!({
+                "v": 1,
+                "id": "u1",
+                "op": "input_dispatch",
+                "params": {"hwnd": 42, "action": "left_click", "mode": "foreground_copilot", "x": 1, "y": 1}
+            }),
+        );
+        assert_eq!(unarmed["ok"], false);
+        assert_eq!(unarmed["error"], "foreground_copilot_not_armed");
+
+        // Invalid button rejected
+        let bad_btn = call_json_state(
+            &state,
+            json!({
+                "v": 1,
+                "id": "b1",
+                "op": "input_dispatch",
+                "params": {"hwnd": 42, "action": "mouse_down", "x": 1, "y": 1, "button": "side"}
+            }),
+        );
+        assert_eq!(bad_btn["ok"], false);
+        assert_eq!(bad_btn["error"], "invalid_button");
+
+        // Engage atomic kill switch -> all mutating ops fail closed
+        state.router_backend.kill_switch.engage();
+
+        for (op, params) in [
+            (
+                "desktop_create",
+                json!({"lease_id": "ks1", "reason": "test", "ttl_ms": 5000}),
+            ),
+            (
+                "desktop_spawn",
+                json!({"desktop_name": "fractalpus_hd_x", "executable": "notepad.exe"}),
+            ),
+            (
+                "watchable_move",
+                json!({"hwnd": 42, "desktop_guid": "{11111111-2222-3333-4444-555555555555}"}),
+            ),
+            (
+                "input_dispatch",
+                json!({"hwnd": 42, "action": "left_click", "x": 1, "y": 1}),
+            ),
+        ] {
+            let reply = call_json_state(
+                &state,
+                json!({"v": 1, "id": op, "op": op, "params": params}),
+            );
+            assert_eq!(reply["ok"], false, "{op} should fail under kill switch");
+            assert_eq!(reply["error"], "kill_switch_engaged", "{op}: {reply}");
+        }
+
+        // Filesystem kill switch path also fails closed
+        let state2 = DaemonState::new_dry_run(DEFAULT_TILE_SIZE);
+        let ks_file = std::env::temp_dir().join(format!(
+            "fractalpus_culd_ks_test_{}.flag",
+            std::process::id()
+        ));
+        std::fs::write(&ks_file, b"stop").expect("create temp kill switch file");
+        state2.set_kill_switch_path(Some(ks_file.clone()));
+        let blocked = call_json_state(
+            &state2,
+            json!({
+                "v": 1,
+                "id": "fs1",
+                "op": "input_dispatch",
+                "params": {"hwnd": 42, "action": "key_press", "vk": "a"}
+            }),
+        );
+        let _ = std::fs::remove_file(&ks_file);
+        assert_eq!(blocked["ok"], false);
+        assert_eq!(blocked["error"], "kill_switch_engaged");
+    }
+
+    #[test]
+    fn shutdown_cleans_up_managed_desktops() {
+        let state = DaemonState::new_dry_run(DEFAULT_TILE_SIZE);
+        let c = call_json_state(
+            &state,
+            json!({
+                "v": 1,
+                "id": "c1",
+                "op": "desktop_create",
+                "params": {"lease_id": "cleanup1", "reason": "shutdown_test", "ttl_ms": 60000}
+            }),
+        );
+        assert_eq!(c["ok"], true);
+        let dname = c["result"]["desktop_name"].as_str().unwrap().to_string();
+        let s = call_json_state(
+            &state,
+            json!({
+                "v": 1,
+                "id": "s1",
+                "op": "desktop_spawn",
+                "params": {"desktop_name": dname, "executable": "calc.exe"}
+            }),
+        );
+        assert_eq!(s["ok"], true);
+        assert_eq!(state.managed_desktops.lock().unwrap().len(), 1);
+
+        let (bye_raw, should_exit) =
+            state.handle_command(r#"{"v":1,"id":"q1","op":"shutdown"}"#);
+        assert!(should_exit);
+        let bye: Value = serde_json::from_str(&bye_raw).expect("valid json");
+        assert_eq!(bye["ok"], true);
+        assert!(state.managed_desktops.lock().unwrap().is_empty());
+
+        // Also test plain-text SHUTDOWN cleanup
+        let state2 = DaemonState::new_dry_run(DEFAULT_TILE_SIZE);
+        let c2 = call_json_state(
+            &state2,
+            json!({
+                "v": 1,
+                "id": "c2",
+                "op": "desktop_create",
+                "params": {"lease_id": "cleanup2", "reason": "shutdown_text", "ttl_ms": 60000}
+            }),
+        );
+        assert_eq!(c2["ok"], true);
+        assert_eq!(state2.managed_desktops.lock().unwrap().len(), 1);
+        let (txt, exit2) = state2.handle_command("SHUTDOWN");
+        assert_eq!(txt, "OK BYE");
+        assert!(exit2);
+        assert!(state2.managed_desktops.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn encode_universal_messages_drag_wheel_chord_unicode() {
+        let drag = encode_universal_to_window_messages(&UniversalInputAction::Drag {
+            from_x: 0,
+            from_y: 0,
+            to_x: 100,
+            to_y: 100,
+            steps: 2,
+        });
+        assert_eq!(drag.len(), 5);
+        assert_eq!(drag[0].msg, WM_MOUSEMOVE);
+        assert_eq!(drag[1].msg, WM_LBUTTONDOWN);
+        assert_eq!(drag[2].msg, WM_MOUSEMOVE);
+        assert_eq!(drag[2].wparam, MK_LBUTTON);
+        assert_eq!(drag[4].msg, WM_LBUTTONUP);
+
+        let chord = encode_universal_to_window_messages(&UniversalInputAction::KeyChord {
+            modifiers: vec![0x11, 0x11, 0x41],
+            vk: 0x41,
+        });
+        // Duplicate modifier & vk-in-modifiers stripped -> Ctrl down, A down, A up, Ctrl up
+        assert_eq!(chord.len(), 4);
+        assert_eq!((chord[0].msg, chord[0].wparam), (WM_KEYDOWN, 0x11));
+        assert_eq!((chord[1].msg, chord[1].wparam), (WM_KEYDOWN, 0x41));
+        assert_eq!((chord[2].msg, chord[2].wparam), (WM_KEYUP, 0x41));
+        assert_eq!((chord[3].msg, chord[3].wparam), (WM_KEYUP, 0x11));
+
+        let uni = encode_universal_to_window_messages(&UniversalInputAction::TypeUnicode {
+            text: "A\u{1F600}".to_string(),
+        });
+        // 'A' (1 UTF-16 unit) + emoji surrogate pair (2 UTF-16 units) = 3 WM_CHAR messages
+        assert_eq!(uni.len(), 3);
+        assert!(uni.iter().all(|m| m.msg == WM_CHAR));
+        assert_eq!(uni[0].wparam, b'A' as usize);
     }
 }

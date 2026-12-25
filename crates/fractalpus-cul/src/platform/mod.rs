@@ -23,28 +23,42 @@ pub use dxgi::*;
 pub use human_interrupt::{
     HumanInterruptSource, MockInterruptSource, RawInterruptSample, TakeoverCertainty,
 };
-pub use input_boundary::{InputBoundary, InputCommand, ModifierState, OwnedWindowInputAdapter};
+pub use input_boundary::{
+    encode_utf16_units, interpolate_drag_points, parse_vk_name, InputBoundary, InputCommand,
+    InputScopeMode, ModifierState, MouseButton, OwnedWindowInputAdapter, UniversalInputAction,
+};
 pub use topology::*;
 pub use uia_channel::{
     encode_uia_action, parse_uia_action_kind, ElementAllowlist, EncodedUiaCommand,
     StaticElementAllowlist, UiaChannelAdapter, UiaPatternAction, UiaPatternKind,
 };
 pub use window_message::{
-    encode_action, pack_client_coords, pack_key_lparam, parse_action_kind, DispatchedMessage,
-    EncodedWindowMessage, WindowMessageAction, WindowMessageAdapter, MK_LBUTTON, WM_KEYDOWN,
-    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    encode_action, format_timeout_error, pack_client_coords, pack_key_lparam, parse_action_kind,
+    DispatchedMessage, EncodedWindowMessage, WindowMessageAction, WindowMessageAdapter,
+    MK_LBUTTON, MK_MBUTTON, MK_RBUTTON, SEND_MESSAGE_TIMEOUT_MS, WHEEL_DELTA, WM_CHAR,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 
 #[cfg(all(windows, feature = "windows_live"))]
-pub use dxgi_win::{CaptureBackendKind, DirtyRect, PixelCaptureFrame, WinDxgiDuplicationSource};
+pub use dxgi_win::{
+    capture_hwnd_print_window_bgra, CaptureBackendKind, DirtyRect, PixelCaptureFrame,
+    WinDxgiDuplicationSource,
+};
 #[cfg(all(windows, feature = "windows_live"))]
-pub use input_win::{WinInputAction, WinInputLease, WinSendInputAdapter};
+pub use input_win::{
+    normalize_virtual_screen_coord, WinInputAction, WinInputLease, WinSendInputAdapter,
+};
 #[cfg(all(windows, feature = "windows_live"))]
 pub use interrupt_win::{WinHumanInterruptSource, WinInterruptConfig};
 #[cfg(all(windows, feature = "windows_live"))]
 pub use uia_win::{is_com_uia_available, ComGuard, WinUiaBackend};
 #[cfg(all(windows, feature = "windows_live"))]
-pub use virtual_desktop_win::{ThreadDesktopGuard, WinDesktopHandle, WinVirtualDesktop};
+pub use virtual_desktop_win::{
+    enum_active_desktop_windows, find_active_desktop_window, probe_desktop_matrix_capabilities,
+    unavailable_watchable_info, ForegroundCopilotController, SpawnedDesktopProcess,
+    ThreadDesktopGuard, WatchableVirtualDesktopManager, WinDesktopHandle, WinVirtualDesktop,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlatformError {

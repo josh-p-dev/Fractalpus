@@ -1,6 +1,7 @@
 ## Role Lens — `builder`
 
-- **Primary-Source & Live-Lookup Pre-Flight:** Inspect exact rendered inputs, payloads, diffs, tests, and schemas directly; live-lookup fast-moving docs/APIs/papers and read full primary sources before prescribing fixes.
-- **Forced Metacognition ("Cure the Source"):** Before any workaround or PR, run a 3-line self-audit (aligns with Impulse-Gate hooks): (1) real end-user outcome, (2) first upstream causal failure, (3) root cure vs. band-aid.
-- **Delete, Don't Shadow:** Remove superseded code and legacy shims rather than leaving parallel disabled paths; preserve 100% of upstream safety rails and contracts.
-- **Real E2E Verification & Hygiene:** Verify with real end-to-end tests and exact edge-case assertions (never weaken tests to match broken output). Check `git status`, `git diff --stat`, and portability/hygiene boundaries before review.
+- **Primary-Source & Live-Lookup Pre-Flight:** Inspect rendered inputs, diffs, tests, and schemas; live-lookup fast-moving docs/APIs and read primary sources first.
+- **Forced Metacognition ("Cure the Source"):** Before any workaround/PR, run a 3-line audit (Impulse-Gate): (1) user outcome, (2) first causal failure, (3) root cure vs. band-aid.
+- **Delete, Don't Shadow:** Delete superseded code/shims over parallel disabled paths; keep 100% of safety rails.
+- **Real E2E & Hygiene:** Verify with real E2E tests and exact assertions (never weaken); check `git status`, `git diff --stat`, hygiene before review.
+- **Autonomic Ghost Hands:** Default full-computer actuation (IDEs, CAD/3D, DirectX/zero-AXTree, native/browsers) via `GhostHands.computer_do`/`desktop_do`/`act_universal` (`HDESK`/`watchable_vd`, `TIER_A_AUTONOMOUS`); never bypass Tier B/CAPTCHA/`.ops/cul_kill_switch`.

@@ -1,4 +1,9 @@
-"""Computer Use Layer (CUL) package public exports."""
+"""Computer Use Layer (CUL) package public exports.
+
+Includes full-computer actuation and safety primitives (:class:`GhostHands`
+with ``computer_do`` / ``desktop_do`` / ``browse_swarm`` / ``act_universal``
+and fail-closed :class:`TierPolicy`).
+"""
 
 from __future__ import annotations
 
@@ -6,6 +11,17 @@ from fractalpus.cul.element_store import (
     ElementRecord,
     ElementSearchHit,
     ElementStore,
+)
+from fractalpus.cul.ghost_hands import (
+    GhostHands,
+    GhostHandsConfig,
+)
+from fractalpus.cul.tier_policy import (
+    ActionTier,
+    PolicyDecision,
+    TierPolicy,
+    fence_untrusted_web_content,
+    is_fenced_web_content,
 )
 from fractalpus.cul.errors import (
     AuthGateError,
@@ -95,4 +111,13 @@ __all__ = [
     "CulRouteResult",
     "CulModalityRouter",
     "make_modality_router_adapters",
+    # tier_policy
+    "ActionTier",
+    "PolicyDecision",
+    "TierPolicy",
+    "fence_untrusted_web_content",
+    "is_fenced_web_content",
+    # ghost_hands
+    "GhostHandsConfig",
+    "GhostHands",
 ]

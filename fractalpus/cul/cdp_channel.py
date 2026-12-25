@@ -11,6 +11,7 @@ import asyncio
 import atexit
 import base64
 import importlib.util
+import ipaddress
 import itertools
 import json
 import logging
@@ -18,6 +19,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -43,6 +45,40 @@ logger = logging.getLogger(__name__)
 
 MAX_WS_FRAME_BYTES: int = 16 * 1024 * 1024  # 16 MiB
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
+    {
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata.azure.internal",
+        "metadata.aws.internal",
+    }
+)
+_METADATA_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("100.100.100.200/32"),
+    ipaddress.ip_network("fd00:ec2::254/128"),
+)
+_LOOPBACK_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("::1/128"),
+)
+_NON_PUBLIC_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.IPv4Network((int.from_bytes(bytes((10, 0, 0, 0)), "big"), 8)),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.IPv4Network((int.from_bytes(bytes((172, 16, 0, 0)), "big"), 12)),
+    ipaddress.IPv4Network((int.from_bytes(bytes((192, 168, 0, 0)), "big"), 16)),
+    ipaddress.ip_network("198.18.0.0/15"),
+    ipaddress.ip_network("224.0.0.0/4"),
+    ipaddress.ip_network("240.0.0.0/4"),
+    ipaddress.ip_network("::/128"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("ff00::/8"),
+)
+_DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_NUMERIC_LABEL_RE = re.compile(r"^(?:0x[0-9a-f]+|0o[0-7]+|0b[01]+|\d+)$")
+_ALPHA_TLD_RE = re.compile(r"^[a-z]{2,63}$")
 _DEFAULT_PID_REGISTRY_PATH = Path(".ops/browser_farm_pids.json")
 _PID_REGISTRY_LOCK = threading.Lock()
 _OWN_REGISTERED_PIDS: set[int] = set()
@@ -197,11 +233,278 @@ def _normalize_origin(value: str) -> str:
     return raw.lower().rstrip("/")
 
 
+def _is_loopback_hostname(host: str) -> bool:
+    return host == "localhost" or host.endswith(".localhost") or host.endswith(".local")
+
+
+def _try_parse_ip(raw: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    cleaned = raw.strip().strip("[]").split("%", 1)[0]
+    if not cleaned:
+        return None
+    try:
+        return ipaddress.ip_address(cleaned)
+    except ValueError:
+        return None
+
+
+def _is_valid_public_fqdn(host: str) -> bool:
+    if not host or "." not in host or len(host) > 253:
+        return False
+    labels = host.split(".")
+    if len(labels) < 2:
+        return False
+    for label in labels:
+        if not label or not _DNS_LABEL_RE.match(label):
+            return False
+    if not _ALPHA_TLD_RE.match(labels[-1]):
+        return False
+    if all(_NUMERIC_LABEL_RE.match(label) for label in labels):
+        return False
+    return True
+
+
+def _ip_in_networks(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    networks: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...],
+) -> bool:
+    return any(ip.version == net.version and ip in net for net in networks)
+
+
+def _assert_ip_allowed(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_loopback: bool,
+    url: str,
+) -> None:
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            _assert_ip_allowed(ip.ipv4_mapped, allow_loopback=allow_loopback, url=url)
+            return
+        if ip.sixtofour is not None:
+            _assert_ip_allowed(ip.sixtofour, allow_loopback=allow_loopback, url=url)
+            raise BlockedOriginError(
+                f"6to4 IPv6 address blocked: {ip}",
+                details={"url": url, "ip": str(ip)},
+            )
+        if ip.teredo is not None:
+            server_ip, client_ip = ip.teredo
+            _assert_ip_allowed(server_ip, allow_loopback=allow_loopback, url=url)
+            _assert_ip_allowed(client_ip, allow_loopback=allow_loopback, url=url)
+            raise BlockedOriginError(
+                f"Teredo IPv6 address blocked: {ip}",
+                details={"url": url, "ip": str(ip)},
+            )
+
+    if _ip_in_networks(ip, _METADATA_NETWORKS):
+        raise BlockedOriginError(
+            f"Cloud metadata IP address blocked: {ip}",
+            details={"url": url, "ip": str(ip)},
+        )
+
+    is_loopback = ip.is_loopback or _ip_in_networks(ip, _LOOPBACK_NETWORKS)
+    if is_loopback:
+        if allow_loopback:
+            return
+        raise BlockedOriginError(
+            f"Loopback IP address blocked: {ip}",
+            details={"url": url, "ip": str(ip)},
+        )
+
+    if _ip_in_networks(ip, _NON_PUBLIC_NETWORKS):
+        raise BlockedOriginError(
+            f"Non-public IP address blocked: {ip}",
+            details={"url": url, "ip": str(ip)},
+        )
+
+    if (
+        ip.is_private
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_unspecified
+        or ip.is_reserved
+        or not ip.is_global
+    ):
+        raise BlockedOriginError(
+            f"Non-global IP address blocked: {ip}",
+            details={"url": url, "ip": str(ip)},
+        )
+
+
+def _format_validated_origin(scheme: str, netloc: str, host: str, port: int | None) -> str:
+    if "@" in netloc:
+        host_part = f"[{host}]" if ":" in host else host
+        clean_netloc = f"{host_part}:{port}" if port is not None else host_part
+        return f"{scheme}://{clean_netloc}"
+    return f"{scheme}://{netloc.lower()}"
+
+
+def _validate_resolved_ips(
+    host: str,
+    dns_resolver: Callable[[str], Sequence[str]],
+    *,
+    allow_loopback: bool,
+    url: str,
+) -> None:
+    try:
+        resolved = dns_resolver(host)
+    except BlockedOriginError:
+        raise
+    except Exception as exc:
+        raise BlockedOriginError(
+            f"DNS resolution failed for {host!r}: {exc}",
+            details={"url": url, "host": host},
+        ) from exc
+    ip_list = list(resolved) if resolved is not None else []
+    if not ip_list:
+        raise BlockedOriginError(
+            f"DNS resolution returned no addresses for {host!r}",
+            details={"url": url, "host": host},
+        )
+    for ip_str in ip_list:
+        ip_obj = _try_parse_ip(str(ip_str))
+        if ip_obj is None:
+            raise BlockedOriginError(
+                f"DNS returned unparseable address {ip_str!r} for {host!r}",
+                details={"url": url, "host": host, "resolved_ip": ip_str},
+            )
+        _assert_ip_allowed(ip_obj, allow_loopback=allow_loopback, url=url)
+
+
+def validate_public_web_origin(
+    url: str,
+    *,
+    allow_http: bool = False,
+    allow_loopback: bool = False,
+    dns_resolver: Callable[[str], Sequence[str]] | None = None,
+    strict_dns: bool = False,
+) -> str:
+    """Validate *url* as an SSRF-safe public web origin.
+
+    Returns normalized ``scheme://netloc`` (lowercase) on success.
+    Raises :class:`BlockedOriginError` on any disallowed scheme, metadata host,
+    private/non-global IP, loopback host (unless *allow_loopback* is True),
+    invalid hostname, or DNS failure when *dns_resolver* is provided or
+    *strict_dns* is True.
+    """
+    raw = (url or "").strip()
+    if not raw:
+        raise BlockedOriginError("Empty URL or origin is not allowed")
+
+    parsed = urlparse(raw)
+    scheme = (parsed.scheme or "").lower()
+    allowed_schemes = ("https", "http") if allow_http else ("https",)
+    if scheme not in allowed_schemes:
+        raise BlockedOriginError(
+            f"Unsupported or disallowed URL scheme: {scheme!r}",
+            details={"url": raw, "scheme": scheme},
+        )
+
+    if not parsed.netloc:
+        raise BlockedOriginError(
+            f"URL missing host/netloc: {raw!r}",
+            details={"url": raw},
+        )
+
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise BlockedOriginError(
+            f"URL has invalid port: {raw!r}",
+            details={"url": raw},
+        ) from exc
+
+    raw_host = (parsed.hostname or "").strip().lower()
+    if not raw_host:
+        raise BlockedOriginError(
+            f"URL missing hostname: {raw!r}",
+            details={"url": raw},
+        )
+
+    host_no_zone = raw_host.split("%", 1)[0]
+    host_check = host_no_zone.rstrip(".")
+    if not host_check:
+        raise BlockedOriginError(
+            f"URL has invalid empty hostname: {raw!r}",
+            details={"url": raw},
+        )
+
+    if host_check in _BLOCKED_METADATA_HOSTS:
+        raise BlockedOriginError(
+            f"Cloud metadata hostname blocked: {host_check!r}",
+            details={"url": raw, "host": host_check},
+        )
+
+    if _is_loopback_hostname(host_check):
+        if not allow_loopback:
+            raise BlockedOriginError(
+                f"Loopback hostname blocked: {host_check!r}",
+                details={"url": raw, "host": host_check},
+            )
+        if dns_resolver is not None:
+            _validate_resolved_ips(host_check, dns_resolver, allow_loopback=allow_loopback, url=raw)
+        return _format_validated_origin(scheme, parsed.netloc, host_check, port)
+
+    literal_ip = _try_parse_ip(host_no_zone)
+    if literal_ip is not None:
+        _assert_ip_allowed(literal_ip, allow_loopback=allow_loopback, url=raw)
+        return _format_validated_origin(scheme, parsed.netloc, host_check, port)
+
+    if "%" in raw_host or ":" in host_no_zone:
+        raise BlockedOriginError(
+            f"Invalid IP or hostname format: {raw_host!r}",
+            details={"url": raw, "host": raw_host},
+        )
+
+    if not _is_valid_public_fqdn(host_check):
+        raise BlockedOriginError(
+            f"Invalid or non-public hostname: {host_check!r}",
+            details={"url": raw, "host": host_check},
+        )
+
+    if dns_resolver is not None:
+        _validate_resolved_ips(host_check, dns_resolver, allow_loopback=allow_loopback, url=raw)
+        return _format_validated_origin(scheme, parsed.netloc, host_check, port)
+
+    try:
+        addr_infos = socket.getaddrinfo(host_check, None)
+    except (socket.gaierror, OSError) as exc:
+        if strict_dns:
+            raise BlockedOriginError(
+                f"DNS resolution failed in strict mode for {host_check!r}: {exc}",
+                details={"url": raw, "host": host_check},
+            ) from exc
+        return _format_validated_origin(scheme, parsed.netloc, host_check, port)
+
+    resolved_ips: list[str] = []
+    for info in addr_infos:
+        sockaddr = info[4]
+        if sockaddr and isinstance(sockaddr[0], str):
+            resolved_ips.append(sockaddr[0])
+    if not resolved_ips:
+        if strict_dns:
+            raise BlockedOriginError(
+                f"DNS resolution returned no addresses for {host_check!r}",
+                details={"url": raw, "host": host_check},
+            )
+        return _format_validated_origin(scheme, parsed.netloc, host_check, port)
+    for ip_str in resolved_ips:
+        ip_obj = _try_parse_ip(ip_str)
+        if ip_obj is None:
+            raise BlockedOriginError(
+                f"DNS returned unparseable address {ip_str!r} for {host_check!r}",
+                details={"url": raw, "host": host_check, "resolved_ip": ip_str},
+            )
+        _assert_ip_allowed(ip_obj, allow_loopback=allow_loopback, url=raw)
+
+    return _format_validated_origin(scheme, parsed.netloc, host_check, port)
+
+
 class TargetAllowlist:
     """Fail-closed allowlist for CDP origins and target IDs.
 
-    By default, an empty allowlist denies all origins. Explicit ``allow_all_origins``
-    must be passed to opt out of origin filtering.
+    By default, an empty allowlist denies all origins. Explicit ``allow_all_origins``,
+    ``allow_public_https``, or ``allow_public_http`` must be passed to opt out of
+    strict explicit-origin filtering.
     """
 
     def __init__(
@@ -210,6 +513,11 @@ class TargetAllowlist:
         allowed_target_ids: Iterable[str] | None = None,
         *,
         allow_all_origins: bool = False,
+        allow_public_https: bool = False,
+        allow_public_http: bool = False,
+        allow_loopback: bool = False,
+        dns_resolver: Callable[[str], Sequence[str]] | None = None,
+        strict_dns: bool = False,
     ) -> None:
         self.allowed_origins: frozenset[str] = frozenset(
             norm for item in allowed_origins if (norm := _normalize_origin(item))
@@ -220,9 +528,13 @@ class TargetAllowlist:
             else None
         )
         self.allow_all_origins = allow_all_origins
+        self.allow_public_https = allow_public_https
+        self.allow_public_http = allow_public_http
+        self.allow_loopback = allow_loopback
+        self.dns_resolver = dns_resolver
+        self.strict_dns = strict_dns
 
-    def check_target(self, target_id: str, origin: str) -> None:
-        """Validate *target_id* and *origin*; raise CUL terminal errors on denial."""
+    def _check_target_id(self, target_id: str) -> str:
         clean_tid = (target_id or "").strip()
         if not clean_tid:
             raise PermissionDeniedError(
@@ -234,15 +546,35 @@ class TargetAllowlist:
                 f"CDP target_id not allowlisted: {clean_tid}",
                 details={"target_id": clean_tid},
             )
+        return clean_tid
 
+    def _check_origin(self, origin: str, *, target_id: str = "") -> None:
         norm_origin = _normalize_origin(origin)
         if self.allow_all_origins:
             return
-        if not norm_origin or norm_origin not in self.allowed_origins:
-            raise BlockedOriginError(
-                f"CDP origin blocked by allowlist: {origin!r}",
-                details={"target_id": clean_tid, "origin": origin},
+        if norm_origin and norm_origin in self.allowed_origins:
+            return
+        if self.allow_public_https or self.allow_public_http:
+            validate_public_web_origin(
+                origin,
+                allow_http=self.allow_public_http,
+                allow_loopback=self.allow_loopback,
+                dns_resolver=self.dns_resolver,
+                strict_dns=self.strict_dns,
             )
+            return
+        details: dict[str, Any] = {"origin": origin}
+        if target_id:
+            details["target_id"] = target_id
+        raise BlockedOriginError(
+            f"CDP origin blocked by allowlist: {origin!r}",
+            details=details,
+        )
+
+    def check_target(self, target_id: str, origin: str) -> None:
+        """Validate *target_id* and *origin*; raise CUL terminal errors on denial."""
+        clean_tid = self._check_target_id(target_id)
+        self._check_origin(origin, target_id=clean_tid)
 
 
 class CDPChannelManager:
@@ -267,6 +599,7 @@ class CDPChannelManager:
         self._id_counter = itertools.count(1)
         self._sessions: dict[str, CDPTabSession] = {}
         self._target_to_session: dict[str, str] = {}
+        self._inert_blank_sessions: set[str] = set()
         self._close_tasks: set[asyncio.Task[None]] = set()
 
     def engage_kill_switch(self, reason: str = "kill switch engaged") -> None:
@@ -335,11 +668,14 @@ class CDPChannelManager:
         old_sid = self._target_to_session.get(clean_tid)
         if old_sid and old_sid != clean_sid:
             self._sessions.pop(old_sid, None)
+            self._inert_blank_sessions.discard(old_sid)
+        self._inert_blank_sessions.discard(clean_sid)
         self._sessions[clean_sid] = session
         self._target_to_session[clean_tid] = clean_sid
         return session
 
     def _pop_session(self, session_id: str) -> CDPTabSession | None:
+        self._inert_blank_sessions.discard(session_id)
         session = self._sessions.pop(session_id, None)
         if session is not None and self._target_to_session.get(session.target_id) == session_id:
             self._target_to_session.pop(session.target_id, None)
@@ -446,7 +782,13 @@ class CDPChannelManager:
         """Send a single CDP command scoped strictly to *session_id*."""
         self._assert_not_killed()
         session = self._get_session(session_id)
-        self._allowlist.check_target(session.target_id, session.origin)
+        if session.session_id in self._inert_blank_sessions:
+            self._allowlist._check_target_id(session.target_id)
+            if method == "Page.navigate":
+                target_url = str((params or {}).get("url") or "")
+                self._allowlist.check_target(session.target_id, target_url)
+        else:
+            self._allowlist.check_target(session.target_id, session.origin)
 
         cmd_id = next(self._id_counter)
         payload: dict[str, Any] = {
@@ -485,6 +827,410 @@ class CDPChannelManager:
                 },
             )
         return response
+
+    async def _send_browser_command(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        """Send a browser-level CDP command (without ``sessionId``)."""
+        self._assert_not_killed()
+        cmd_id = next(self._id_counter)
+        payload: dict[str, Any] = {
+            "id": cmd_id,
+            "method": method,
+            "params": dict(params) if params is not None else {},
+        }
+        try:
+            response = await asyncio.wait_for(self._transport.send(payload), timeout=timeout)
+        except (KillSwitchError, BlockedOriginError, PermissionDeniedError, BridgeError):
+            raise
+        except Exception as exc:
+            raise BridgeError(
+                f"CDP browser transport failure for {method!r}: {exc}",
+                details={"method": method},
+            ) from exc
+
+        if isinstance(response, dict) and "error" in response:
+            err = response["error"]
+            raise BridgeError(
+                f"CDP command {method!r} returned error: {err}",
+                details={"method": method, "cdp_error": err},
+            )
+        return response
+
+    async def attach_target(
+        self,
+        target_id: str,
+        origin: str,
+        *,
+        title: str = "",
+        url: str = "",
+        timeout: float = 10.0,
+    ) -> CDPTabSession:
+        """Attach a flattened CDP session to an existing allowlisted *target_id*."""
+        self._assert_not_killed()
+        self._allowlist.check_target(target_id, origin)
+        clean_tid = target_id.strip()
+        resp = await self._send_browser_command(
+            "Target.attachToTarget",
+            {"targetId": clean_tid, "flatten": True},
+            timeout=timeout,
+        )
+        result = resp.get("result") if isinstance(resp, dict) else None
+        session_id = str(result.get("sessionId") or "").strip() if isinstance(result, dict) else ""
+        if not session_id:
+            raise BridgeError(
+                f"Target.attachToTarget did not return sessionId for target {clean_tid!r}",
+                details={"target_id": clean_tid},
+            )
+        return self.register_tab(clean_tid, session_id, origin, title=title, url=url or origin)
+
+    async def create_tab(
+        self,
+        url: str = "about:blank",
+        *,
+        origin: str | None = None,
+        browser_context_id: str | None = None,
+        background: bool = True,
+        new_window: bool = False,
+        timeout: float = 10.0,
+    ) -> CDPTabSession:
+        """Create a target tab, attach a flattened session, and register it."""
+        self._assert_not_killed()
+        is_inert_blank = url == "about:blank" and origin is None
+        check_origin = origin if origin is not None else url
+        if not is_inert_blank:
+            self._allowlist._check_origin(check_origin)
+
+        create_params: dict[str, Any] = {
+            "url": url,
+            "background": background,
+            "newWindow": new_window,
+        }
+        if browser_context_id is not None:
+            create_params["browserContextId"] = browser_context_id
+
+        create_resp = await self._send_browser_command(
+            "Target.createTarget",
+            create_params,
+            timeout=timeout,
+        )
+        create_result = create_resp.get("result") if isinstance(create_resp, dict) else None
+        target_id = (
+            str(create_result.get("targetId") or "").strip()
+            if isinstance(create_result, dict)
+            else ""
+        )
+        if not target_id:
+            raise BridgeError("Target.createTarget did not return targetId")
+
+        if is_inert_blank:
+            try:
+                self._allowlist._check_target_id(target_id)
+            except Exception:
+                await self._close_target_best_effort(
+                    CDPTabSession(
+                        target_id=target_id,
+                        session_id="",
+                        origin="about:blank",
+                        url="about:blank",
+                    ),
+                    timeout=min(timeout, 5.0),
+                )
+                raise
+            attach_resp = await self._send_browser_command(
+                "Target.attachToTarget",
+                {"targetId": target_id, "flatten": True},
+                timeout=timeout,
+            )
+            attach_result = attach_resp.get("result") if isinstance(attach_resp, dict) else None
+            session_id = (
+                str(attach_result.get("sessionId") or "").strip()
+                if isinstance(attach_result, dict)
+                else ""
+            )
+            if not session_id:
+                await self._close_target_best_effort(
+                    CDPTabSession(
+                        target_id=target_id,
+                        session_id="",
+                        origin="about:blank",
+                        url="about:blank",
+                    ),
+                    timeout=min(timeout, 5.0),
+                )
+                raise BridgeError(
+                    f"Target.attachToTarget did not return sessionId for target {target_id!r}",
+                    details={"target_id": target_id},
+                )
+            session = CDPTabSession(
+                target_id=target_id,
+                session_id=session_id,
+                origin="about:blank",
+                title="",
+                url="about:blank",
+            )
+            old_sid = self._target_to_session.get(target_id)
+            if old_sid and old_sid != session_id:
+                self._sessions.pop(old_sid, None)
+                self._inert_blank_sessions.discard(old_sid)
+            self._sessions[session_id] = session
+            self._target_to_session[target_id] = session_id
+            self._inert_blank_sessions.add(session_id)
+            return session
+
+        try:
+            self._allowlist.check_target(target_id, check_origin)
+        except Exception:
+            await self._close_target_best_effort(
+                CDPTabSession(
+                    target_id=target_id,
+                    session_id="",
+                    origin=_normalize_origin(check_origin),
+                    url=url,
+                ),
+                timeout=min(timeout, 5.0),
+            )
+            raise
+        return await self.attach_target(target_id, check_origin, url=url, timeout=timeout)
+
+    async def navigate(
+        self,
+        session_id: str,
+        url: str,
+        *,
+        wait_until_complete: bool = True,
+        timeout: float = 15.0,
+    ) -> dict[str, Any]:
+        """Validate *url* against the allowlist, navigate *session_id*, and optionally wait."""
+        self._assert_not_killed()
+        session = self._get_session(session_id)
+        self._allowlist.check_target(session.target_id, url)
+
+        self._inert_blank_sessions.discard(session.session_id)
+        updated = CDPTabSession(
+            target_id=session.target_id,
+            session_id=session.session_id,
+            origin=_normalize_origin(url),
+            title=session.title,
+            url=url,
+        )
+        self._sessions[session.session_id] = updated
+
+        nav_resp = await self.send_command(
+            session.session_id,
+            "Page.navigate",
+            {"url": url},
+            timeout=timeout,
+        )
+        if wait_until_complete:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                ready = await self.evaluate(
+                    session.session_id,
+                    "document.readyState",
+                    return_by_value=True,
+                    timeout=max(0.1, deadline - time.monotonic()),
+                )
+                if ready is None or ready == "complete":
+                    break
+                await asyncio.sleep(0.05)
+        return nav_resp
+
+    async def evaluate(
+        self,
+        session_id: str,
+        expression: str,
+        *,
+        await_promise: bool = False,
+        return_by_value: bool = True,
+        timeout: float = 10.0,
+    ) -> Any:
+        """Evaluate JavaScript *expression* inside *session_id* and return its value."""
+        resp = await self.send_command(
+            session_id,
+            "Runtime.evaluate",
+            {
+                "expression": expression,
+                "awaitPromise": await_promise,
+                "returnByValue": return_by_value,
+            },
+            timeout=timeout,
+        )
+        result_container = resp.get("result") if isinstance(resp, dict) else None
+        if not isinstance(result_container, dict):
+            return None
+        if "exceptionDetails" in result_container:
+            details = result_container["exceptionDetails"]
+            raise BridgeError(
+                f"CDP Runtime.evaluate exception: {details}",
+                details={"session_id": session_id, "exception": details},
+            )
+        inner = result_container.get("result")
+        if not isinstance(inner, dict):
+            return None
+        if return_by_value:
+            return inner.get("value")
+        return inner
+
+    async def get_full_ax_tree(
+        self,
+        session_id: str,
+        *,
+        depth: int | None = None,
+        timeout: float = 10.0,
+    ) -> list[dict[str, Any]]:
+        """Retrieve the full accessibility tree nodes for *session_id*."""
+        params: dict[str, Any] = {}
+        if depth is not None:
+            params["depth"] = depth
+        resp = await self.send_command(
+            session_id,
+            "Accessibility.getFullAXTree",
+            params,
+            timeout=timeout,
+        )
+        result = resp.get("result") if isinstance(resp, dict) else None
+        nodes = result.get("nodes") if isinstance(result, dict) else None
+        return list(nodes) if isinstance(nodes, list) else []
+
+    async def capture_screenshot(
+        self,
+        session_id: str,
+        *,
+        fmt: str = "png",
+        quality: int | None = None,
+        full_page: bool = False,
+        timeout: float = 10.0,
+    ) -> bytes:
+        """Capture a screenshot from *session_id* and return raw image bytes."""
+        params: dict[str, Any] = {"format": fmt}
+        if quality is not None:
+            params["quality"] = quality
+        if full_page:
+            params["captureBeyondViewport"] = True
+        resp = await self.send_command(
+            session_id,
+            "Page.captureScreenshot",
+            params,
+            timeout=timeout,
+        )
+        result = resp.get("result") if isinstance(resp, dict) else None
+        data_b64 = result.get("data", "") if isinstance(result, dict) else ""
+        if not isinstance(data_b64, str):
+            return b""
+        return base64.b64decode(data_b64)
+
+    async def click_point(
+        self,
+        session_id: str,
+        x: float,
+        y: float,
+        *,
+        button: str = "left",
+        click_count: int = 1,
+        timeout: float = 5.0,
+    ) -> None:
+        """Dispatch cursor-free CDP mouse press and release events at ``(x, y)``."""
+        await self.send_command(
+            session_id,
+            "Input.dispatchMouseEvent",
+            {
+                "type": "mousePressed",
+                "x": x,
+                "y": y,
+                "button": button,
+                "clickCount": click_count,
+            },
+            timeout=timeout,
+        )
+        await self.send_command(
+            session_id,
+            "Input.dispatchMouseEvent",
+            {
+                "type": "mouseReleased",
+                "x": x,
+                "y": y,
+                "button": button,
+                "clickCount": click_count,
+            },
+            timeout=timeout,
+        )
+
+    async def insert_text(
+        self,
+        session_id: str,
+        text: str,
+        *,
+        timeout: float = 5.0,
+    ) -> None:
+        """Insert *text* into the focused element of *session_id* via CDP."""
+        await self.send_command(
+            session_id,
+            "Input.insertText",
+            {"text": text},
+            timeout=timeout,
+        )
+
+    async def press_key(
+        self,
+        session_id: str,
+        key: str,
+        *,
+        code: str = "",
+        key_code: int = 0,
+        modifiers: int = 0,
+        timeout: float = 5.0,
+    ) -> None:
+        """Dispatch CDP ``keyDown`` and ``keyUp`` events to *session_id*."""
+        base_params: dict[str, Any] = {
+            "key": key,
+            "modifiers": modifiers,
+        }
+        if code:
+            base_params["code"] = code
+        if key_code:
+            base_params["windowsVirtualKeyCode"] = key_code
+            base_params["nativeVirtualKeyCode"] = key_code
+        await self.send_command(
+            session_id,
+            "Input.dispatchKeyEvent",
+            {"type": "keyDown", **base_params},
+            timeout=timeout,
+        )
+        await self.send_command(
+            session_id,
+            "Input.dispatchKeyEvent",
+            {"type": "keyUp", **base_params},
+            timeout=timeout,
+        )
+
+    async def scroll(
+        self,
+        session_id: str,
+        x: float,
+        y: float,
+        *,
+        delta_x: float = 0.0,
+        delta_y: float = 300.0,
+        timeout: float = 5.0,
+    ) -> None:
+        """Dispatch a cursor-free CDP ``mouseWheel`` event at ``(x, y)``."""
+        await self.send_command(
+            session_id,
+            "Input.dispatchMouseEvent",
+            {
+                "type": "mouseWheel",
+                "x": x,
+                "y": y,
+                "deltaX": delta_x,
+                "deltaY": delta_y,
+            },
+            timeout=timeout,
+        )
 
     async def send_to_target(
         self,
@@ -555,7 +1301,7 @@ def has_websockets() -> bool:
 
 
 class OwnedBrowser:
-    """Context-managed Chromium subprocess with isolated profile and cleanup."""
+    """Context-managed Chromium subprocess with isolated or persistent profile."""
 
     def __init__(
         self,
@@ -564,6 +1310,12 @@ class OwnedBrowser:
         headless: bool = True,
         startup_timeout: float = 15.0,
         extra_args: Sequence[str] = (),
+        user_data_dir: Path | str | None = None,
+        preserve_profile: bool = False,
+        enable_extensions: bool = False,
+        enable_gpu: bool = False,
+        visible: bool = False,
+        window_position: tuple[int, int] | None = None,
     ) -> None:
         exe = executable or find_chromium_executable()
         if not exe:
@@ -572,8 +1324,18 @@ class OwnedBrowser:
         self._headless = headless
         self._startup_timeout = startup_timeout
         self._extra_args = tuple(extra_args)
+        self._preserve_profile = preserve_profile
+        self._enable_extensions = enable_extensions
+        self._enable_gpu = enable_gpu
+        self._visible = visible
+        self._window_position = window_position
 
-        self.user_data_dir = Path(tempfile.mkdtemp(prefix="fractalpus_cdp_"))
+        if user_data_dir is not None:
+            self.user_data_dir = Path(user_data_dir)
+            self.user_data_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            self.user_data_dir = Path(tempfile.mkdtemp(prefix="fractalpus_cdp_"))
+        self.launch_args: tuple[str, ...] = ()
         self._proc: subprocess.Popen[str] | None = None
         self.pid: int | None = None
         self.port: int | None = None
@@ -621,23 +1383,32 @@ class OwnedBrowser:
             return json.loads(resp.read().decode("utf-8"))
 
     def _start(self) -> None:
+        window_args: list[str] = []
+        if self._headless and not self._visible:
+            window_args.append("--headless=new")
+        elif self._window_position is not None:
+            window_args.append(f"--window-position={self._window_position[0]},{self._window_position[1]}")
+        elif not self._visible:
+            window_args.append("--window-position=-32000,-32000")
+
         args = [
             self._executable,
             f"--user-data-dir={self.user_data_dir}",
             "--remote-debugging-port=0",
             "--no-first-run",
             "--no-default-browser-check",
-            "--disable-gpu",
-            "--disable-extensions",
+            *(("--disable-gpu",) if not self._enable_gpu else ()),
+            *(("--disable-extensions",) if not self._enable_extensions else ()),
             *(
                 ("--no-sandbox", "--disable-dev-shm-usage")
                 if sys.platform.startswith("linux")
                 else ()
             ),
-            "--headless=new" if self._headless else "--window-position=-32000,-32000",
+            *window_args,
             *self._extra_args,
             "about:blank",
         ]
+        self.launch_args = tuple(args)
         self._proc = subprocess.Popen(
             args,
             stdout=subprocess.DEVNULL,
@@ -725,7 +1496,8 @@ class OwnedBrowser:
                 logger.debug("Failed closing owned browser stderr stream: %s", exc)
         if self.pid is not None:
             _unregister_browser_pid(self.pid)
-        shutil.rmtree(self.user_data_dir, ignore_errors=True)
+        if not self._preserve_profile:
+            shutil.rmtree(self.user_data_dir, ignore_errors=True)
         if errors:
             raise BridgeError("; ".join(errors))
 
@@ -1095,4 +1867,5 @@ __all__ = [
     "find_chromium_executable",
     "has_websockets",
     "probe_rendered_browser",
+    "validate_public_web_origin",
 ]

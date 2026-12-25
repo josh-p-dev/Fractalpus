@@ -7,6 +7,7 @@
 
 #![cfg(all(windows, feature = "windows_live"))]
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 
 use windows::core::{BSTR, HRESULT, VARIANT};
@@ -24,7 +25,7 @@ use windows::Win32::UI::Accessibility::{
 
 use crate::platform::uia_channel::{EncodedUiaCommand, UiaPatternKind};
 use crate::platform::PlatformError;
-use crate::world_state::{ActionChannelKind, DispatchError};
+use crate::world_state::{ActionChannelKind, DispatchError, UiaElementSummary};
 
 #[link(name = "oleaut32")]
 extern "system" {
@@ -209,6 +210,73 @@ impl WinUiaBackend {
             .map_err(|_| PlatformError::BackendUnavailable("uia_toggle_failed"))
     }
 
+    /// Summarize the UIA tree rooted at `root_hwnd` up to `max_elements` entries
+    /// without activating or focusing any window.
+    ///
+    /// Traverses descendants in BFS order using `ControlViewWalker`, falling back
+    /// to `CreateTrueCondition` + `FindAll(TreeScope_Descendants, ...)` if the
+    /// walker yields no children.
+    pub fn summarize_window_tree(
+        &self,
+        root_hwnd: isize,
+        max_elements: usize,
+    ) -> Result<Vec<UiaElementSummary>, PlatformError> {
+        if max_elements == 0 {
+            return Ok(Vec::new());
+        }
+        let root = self.element_from_hwnd(root_hwnd)?;
+        let mut results = Vec::with_capacity(max_elements.min(64));
+        results.push(summarize_element(&root));
+        if results.len() >= max_elements {
+            return Ok(results);
+        }
+
+        let mut walked_any_child = false;
+        if let Ok(walker) = unsafe { self.automation.ControlViewWalker() } {
+            let mut queue = VecDeque::new();
+            queue.push_back(root.clone());
+            while results.len() < max_elements {
+                let Some(node) = queue.pop_front() else {
+                    break;
+                };
+                let Ok(mut child) = (unsafe { walker.GetFirstChildElement(&node) }) else {
+                    continue;
+                };
+                loop {
+                    if results.len() >= max_elements {
+                        break;
+                    }
+                    walked_any_child = true;
+                    results.push(summarize_element(&child));
+                    queue.push_back(child.clone());
+                    child = match unsafe { walker.GetNextSiblingElement(&child) } {
+                        Ok(next) => next,
+                        Err(_) => break,
+                    };
+                }
+            }
+        }
+
+        if !walked_any_child && results.len() < max_elements {
+            if let Ok(cond) = unsafe { self.automation.CreateTrueCondition() } {
+                if let Ok(elements) = unsafe { root.FindAll(TreeScope_Descendants, &cond) } {
+                    if let Ok(count) = unsafe { elements.Length() } {
+                        for idx in 0..count {
+                            if results.len() >= max_elements {
+                                break;
+                            }
+                            if let Ok(elem) = unsafe { elements.GetElement(idx) } {
+                                results.push(summarize_element(&elem));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(results)
+    }
+
     /// Dispatch a high-level [`EncodedUiaCommand`], resolving `cmd.element_id` as an HWND.
     pub fn execute_command(&self, cmd: &EncodedUiaCommand) -> Result<(), DispatchError> {
         if cmd.element_id == 0 {
@@ -236,6 +304,72 @@ impl WinUiaBackend {
             }
             other => DispatchError::ExecutionFailed(other.to_string()),
         })
+    }
+}
+
+fn summarize_element(elem: &IUIAutomationElement) -> UiaElementSummary {
+    let name = unsafe { elem.CurrentName() }
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let automation_id = unsafe { elem.CurrentAutomationId() }
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let control_type = unsafe { elem.CurrentControlType() }
+        .map(|ct| control_type_name(ct.0))
+        .unwrap_or_else(|_| "ControlType(unknown)".to_string());
+    let hwnd = unsafe { elem.CurrentNativeWindowHandle() }
+        .map(|h| h.0 as usize as u64)
+        .unwrap_or(0);
+    UiaElementSummary {
+        name,
+        automation_id,
+        control_type,
+        hwnd,
+    }
+}
+
+fn control_type_name(id: i32) -> String {
+    match id {
+        50000 => "Button".to_string(),
+        50001 => "Calendar".to_string(),
+        50002 => "CheckBox".to_string(),
+        50003 => "ComboBox".to_string(),
+        50004 => "Edit".to_string(),
+        50005 => "Hyperlink".to_string(),
+        50006 => "Image".to_string(),
+        50007 => "ListItem".to_string(),
+        50008 => "List".to_string(),
+        50009 => "Menu".to_string(),
+        50010 => "MenuBar".to_string(),
+        50011 => "MenuItem".to_string(),
+        50012 => "ProgressBar".to_string(),
+        50013 => "RadioButton".to_string(),
+        50014 => "ScrollBar".to_string(),
+        50015 => "Slider".to_string(),
+        50016 => "Spinner".to_string(),
+        50017 => "StatusBar".to_string(),
+        50018 => "Tab".to_string(),
+        50019 => "TabItem".to_string(),
+        50020 => "Text".to_string(),
+        50021 => "ToolBar".to_string(),
+        50022 => "ToolTip".to_string(),
+        50023 => "Tree".to_string(),
+        50024 => "TreeItem".to_string(),
+        50025 => "Custom".to_string(),
+        50026 => "Group".to_string(),
+        50027 => "Thumb".to_string(),
+        50028 => "DataGrid".to_string(),
+        50029 => "DataItem".to_string(),
+        50030 => "Document".to_string(),
+        50031 => "SplitButton".to_string(),
+        50032 => "Window".to_string(),
+        50033 => "Pane".to_string(),
+        50034 => "Header".to_string(),
+        50035 => "HeaderItem".to_string(),
+        50036 => "Table".to_string(),
+        50037 => "TitleBar".to_string(),
+        50038 => "Separator".to_string(),
+        other => format!("ControlType({other})"),
     }
 }
 

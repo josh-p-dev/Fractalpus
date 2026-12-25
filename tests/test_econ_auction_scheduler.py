@@ -189,11 +189,12 @@ def test_dependency_dag_respected_and_incomplete_release_does_not_unblock() -> N
 
 def test_resource_governed_admission_respects_ram_budget_and_429_without_invented_caps() -> None:
     scheduler = ContinuousAuctionScheduler()
-    # Submit 12 disjoint tasks; with ample resources ALL 12 clear simultaneously (zero invented cap!).
-    for idx in range(12):
+    task_ids = [f"task-{idx:02d}" for idx in range(12)]
+    # Submit disjoint tasks; with ample resources all clear simultaneously (zero invented cap!).
+    for idx, task_id in enumerate(task_ids):
         scheduler.submit_bid(
             TaskBid(
-                task_id=f"task-{idx:02d}",
+                task_id=task_id,
                 expected_value=10.0 + idx,
                 estimated_cost_usd=0.5,
                 estimated_ram_gb=1.0,
@@ -204,20 +205,24 @@ def test_resource_governed_admission_respects_ram_budget_and_429_without_invente
     # 1) HTTP 429 backoff blocks all admission.
     assert scheduler.clear_batch(HostResourceTelemetry(rate_limited_429=True)) == []
 
-    # 2) Tight RAM (2.5 GB free, 1.0 GB per task) admits exactly 2 tasks.
+    # 2) Tight RAM (2.5 GB free, 1.0 GB per task) admits at most what fits in RAM.
     ram_claimed = scheduler.clear_batch(HostResourceTelemetry(free_ram_gb=2.5, min_ram_per_task_gb=1.0))
     assert len(ram_claimed) == 2
 
-    # 3) Budget cap (2.0 USD total; 1.0 USD already active) admits 2 more tasks (cost 0.5 each).
+    # 3) Budget cap (2.0 USD total; 1.0 USD already active) admits only what fits in budget.
     budget_claimed = scheduler.clear_batch(
         HostResourceTelemetry(free_ram_gb=64.0, budget_remaining_usd=2.0)
     )
     assert len(budget_claimed) == 2
 
-    # 4) Ample resources admit all remaining 8 disjoint tasks at once.
+    # 4) Ample resources admit all remaining disjoint tasks at once with none stranded.
     rest_claimed = scheduler.clear_batch(HostResourceTelemetry(free_ram_gb=64.0))
-    assert len(rest_claimed) == 8
-    assert len(scheduler.active_leases) == 12
+    claimed_ids = {lease.task_id for lease in (*ram_claimed, *budget_claimed, *rest_claimed)}
+    expected_rest_ids = set(task_ids) - {lease.task_id for lease in (*ram_claimed, *budget_claimed)}
+    assert {lease.task_id for lease in rest_claimed} == expected_rest_ids
+    assert claimed_ids == set(task_ids)
+    assert set(scheduler.active_leases) == set(task_ids)
+    assert scheduler.pending_bids == {}
 
 
 def test_jev_pricing_ssot_and_unkeyed_deterministic_fallback(monkeypatch: pytest.MonkeyPatch) -> None:

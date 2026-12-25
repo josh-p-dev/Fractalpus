@@ -3,10 +3,21 @@
 from __future__ import annotations
 
 from fractalpus.consolidation import (
+    autophagy,
     overlay_evolver,
     reflex_harvester,
     shift_compactor,
     sleep_engine,
+)
+from fractalpus.consolidation.autophagy import (
+    DEFAULT_AUTOPHAGY_TTL_DAYS,
+    DEFAULT_AUTOPHAGY_TTL_WAVES,
+    DEFAULT_REPORT_RELPATH,
+    build_entropy_reaper_pr_plan,
+    detect_cement_tests,
+    emit_graveyard_antibodies,
+    run_autophagy_sweep,
+    scan_ssot_literal_drift,
 )
 from fractalpus.consolidation.overlay_evolver import (
     ALLOWED_OVERLAY_STATES,
@@ -60,6 +71,7 @@ from fractalpus.consolidation.sleep_engine import (
 
 __all__ = [
     # Submodules
+    "autophagy",
     "reflex_harvester",
     "overlay_evolver",
     "shift_compactor",
@@ -109,4 +121,13 @@ __all__ = [
     "prune_bus_watches",
     "compute_cost_efficiency_receipt",
     "run_shift_compaction",
+    # Autophagy
+    "DEFAULT_AUTOPHAGY_TTL_DAYS",
+    "DEFAULT_AUTOPHAGY_TTL_WAVES",
+    "DEFAULT_REPORT_RELPATH",
+    "detect_cement_tests",
+    "scan_ssot_literal_drift",
+    "emit_graveyard_antibodies",
+    "build_entropy_reaper_pr_plan",
+    "run_autophagy_sweep",
 ]

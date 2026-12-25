@@ -1,0 +1,422 @@
+"""Capabilities & discovery CLI cell."""
+
+from __future__ import annotations
+
+import argparse
+import importlib.metadata as _ilm
+import importlib.util as _ilu
+import json
+import os
+import platform as _platform
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+from fractalpus.commands.cli_cells._shared import (
+    _cli_attr,
+    _deep_merge,
+    _emit_output,
+    _import_fractalpus_module,
+    _load_base_config,
+    _load_script_module,
+    _read_json,
+    _repo_root,
+    find_plugin_root,
+    get_plugin_version,
+)
+
+
+def _check_unborn_head(repo_dir: Path) -> tuple[bool, str]:
+    """Return ``(is_unborn, detail)`` for a git repository."""
+    try:
+        wt = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "--is-inside-work-tree"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+        if wt.returncode != 0 or wt.stdout.strip().lower() != "true":
+            return False, "not a git work tree"
+        head = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "--verify", "HEAD"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+        if head.returncode != 0:
+            return True, "unborn HEAD (0 commits)"
+        return False, "HEAD commit present"
+    except Exception as exc:
+        return False, f"git check failed: {exc}"
+
+
+def _collect_capabilities(repo_dir: Path, plugin_root: Path) -> dict[str, Any]:
+    """Collect installed/repo versions, stale-checkout status, subsystems, and Windows env."""
+    load_script = _cli_attr("_load_script_module", _load_script_module)
+    try:
+        wheel_ver = _ilm.version("fractalpus")
+    except Exception:
+        wheel_ver = ""
+    plugin_ver = _cli_attr("get_plugin_version", get_plugin_version)(plugin_root)
+
+    cfg_ops_dir = repo_dir / ".ops"
+    lock_ops_dir = repo_dir / ".ops"
+    primary_ops_dir: Path | None = None
+    used_ops_resolver = False
+    try:
+        cl_mod = load_script("config_loader", plugin_root=plugin_root)
+        resolve_ops_fn = getattr(cl_mod, "resolve_ops_root", None) if cl_mod is not None else None
+        if callable(resolve_ops_fn):
+            cfg_ops_dir = Path(resolve_ops_fn(repo_dir, filename="fractalpus.json"))
+            lock_ops_dir = Path(resolve_ops_fn(repo_dir, filename="fractalpus.lock.json"))
+            used_ops_resolver = True
+        resolve_primary_fn = getattr(cl_mod, "resolve_primary_repo_root", None) if cl_mod is not None else None
+        if callable(resolve_primary_fn):
+            primary_root = resolve_primary_fn(repo_dir)
+            if primary_root is not None:
+                primary_ops_dir = Path(primary_root) / ".ops"
+    except Exception:
+        pass
+
+    cfg_path = cfg_ops_dir / "fractalpus.json"
+    lock_path = lock_ops_dir / "fractalpus.lock.json"
+    schema_ver = ""
+    lock_ver = ""
+    lock_schema_ver = ""
+    eff_cfg: dict[str, Any] = {}
+    if cfg_path.is_file():
+        try:
+            eff_cfg = _read_json(cfg_path)
+            if (
+                primary_ops_dir is not None
+                and cfg_ops_dir != primary_ops_dir
+                and (primary_ops_dir / "fractalpus.json").is_file()
+            ):
+                primary_cfg = _read_json(primary_ops_dir / "fractalpus.json")
+                if isinstance(primary_cfg, dict) and isinstance(eff_cfg, dict):
+                    eff_cfg = _deep_merge(primary_cfg, eff_cfg)
+            schema_ver = str(eff_cfg.get("schema_version") or "").strip()
+        except Exception:
+            eff_cfg = {}
+    if lock_path.is_file():
+        try:
+            ldata = _read_json(lock_path)
+            lock_ver = str(
+                ldata.get("installed_version")
+                or ldata.get("lock_version")
+                or ldata.get("version")
+                or ""
+            ).strip()
+            lock_schema_ver = str(ldata.get("schema_version") or "").strip()
+        except Exception:
+            pass
+    if not used_ops_resolver and not schema_ver and not lock_ver and not lock_schema_ver:
+        try:
+            cd_mod = _import_fractalpus_module("capability_discovery")
+            resolve_rcv = getattr(cd_mod, "resolve_repo_config_version", None)
+            if callable(resolve_rcv):
+                rcv = resolve_rcv(repo_dir)
+                if isinstance(rcv, dict):
+                    schema_ver = str(rcv.get("schema_version") or "").strip()
+                    lock_ver = str(rcv.get("lock_version") or "").strip()
+                    lock_schema_ver = str(rcv.get("lock_schema_version") or "").strip()
+        except Exception:
+            pass
+
+    stale_detected = False
+    stale_detail = "aligned"
+    if lock_ver and plugin_ver and lock_ver != plugin_ver:
+        stale_detected = True
+        stale_detail = f"lockfile installed_version={lock_ver} != plugin={plugin_ver}"
+    elif wheel_ver and plugin_ver and wheel_ver != plugin_ver:
+        stale_detected = True
+        stale_detail = f"installed wheel={wheel_ver} != plugin checkout={plugin_ver}"
+    elif schema_ver and lock_schema_ver and schema_ver != lock_schema_ver:
+        stale_detected = True
+        stale_detail = f"schema_version mismatch: config={schema_ver} != lock={lock_schema_ver}"
+
+    def _probe_subsystem(candidates: tuple[str, ...]) -> bool:
+        search_dirs = [plugin_root / "scripts", plugin_root / "hooks", plugin_root / "fractalpus"]
+        fallback_root = _repo_root()
+        if fallback_root != plugin_root:
+            search_dirs.extend([fallback_root / "scripts", fallback_root / "hooks", fallback_root / "fractalpus"])
+        for sdir in search_dirs:
+            if any((sdir / c).is_file() for c in candidates):
+                return True
+        for c in candidates:
+            stem = Path(c).stem
+            for mod_name in (f"fractalpus.{stem}", stem):
+                try:
+                    if _ilu.find_spec(mod_name) is not None:
+                        return True
+                except (ImportError, ModuleNotFoundError, ValueError):
+                    continue
+        return False
+
+    subsystem_specs = {
+        "org_bus": ("org_bus.py",),
+        "pcp": ("pcp_engine.py", "pcp_render.py", "pcp.py"),
+        "gh_board": ("gh_board.py",),
+        "roadmap_sync": ("roadmap_sync.py",),
+        "smartscripts": ("smart_scripts.py", "smartscripts.py"),
+        "jev_gates": ("jev_gates.py",),
+        "topology_guard": ("topology_guard.py", "fractal_topology_guard.py"),
+        "worktree_gc": ("worktree_ops.py", "worktree_gc.py"),
+        "peer_reviewers": ("peer_reviewer.py",),
+    }
+
+    merged_cfg: dict[str, Any] = {}
+    try:
+        base_cfg = _load_base_config(plugin_root)
+        if isinstance(base_cfg, dict):
+            merged_cfg = _deep_merge(base_cfg, eff_cfg) if isinstance(eff_cfg, dict) else dict(base_cfg)
+    except Exception:
+        merged_cfg = dict(eff_cfg) if isinstance(eff_cfg, dict) else {}
+
+    def _subsystem_enabled(name: str, avail: bool) -> tuple[bool, str]:
+        if not avail:
+            return False, "script not found"
+        sub_map = merged_cfg.get("subsystems")
+        if isinstance(sub_map, dict) and name in sub_map:
+            entry = sub_map[name]
+            if isinstance(entry, bool):
+                return entry, "module present" if entry else "disabled in config"
+            if isinstance(entry, dict) and "enabled" in entry:
+                en = bool(entry["enabled"])
+                return en, "module present" if en else "disabled in config"
+        section = merged_cfg.get(name)
+        if isinstance(section, dict) and "enabled" in section:
+            en = bool(section["enabled"])
+            return en, "module present" if en else "disabled in config"
+        features = merged_cfg.get("features")
+        if isinstance(features, dict) and name in features:
+            fval = features[name]
+            if isinstance(fval, bool):
+                return fval, "module present" if fval else "disabled in config"
+            if isinstance(fval, dict) and "enabled" in fval:
+                en = bool(fval["enabled"])
+                return en, "module present" if en else "disabled in config"
+        return True, "module present"
+
+    subsystems: dict[str, dict[str, Any]] = {}
+    for name, candidates in subsystem_specs.items():
+        avail = _probe_subsystem(candidates)
+        enabled, reason = _subsystem_enabled(name, avail)
+        subsystems[name] = {
+            "available": avail,
+            "enabled": enabled,
+            "host_supported": True,
+            "reason": reason,
+        }
+
+    peer_reviewers_summary: dict[str, Any] = {
+        "available": subsystems["peer_reviewers"]["available"],
+        "enabled": False,
+        "reason": "peer_reviewer module not present" if not subsystems["peer_reviewers"]["available"] else "disabled",
+        "providers": {},
+        "invoke_hint": "fractalpus peer-review run --scope pr",
+    }
+    try:
+        pr_mod = load_script("peer_reviewer", plugin_root=plugin_root)
+        detect_fn = getattr(pr_mod, "detect_peer_reviewers", None) if pr_mod is not None else None
+        if callable(detect_fn):
+            pr_info = detect_fn(cwd=repo_dir)
+            if isinstance(pr_info, dict):
+                providers = pr_info.get("providers") or {}
+                enabled_any = bool(
+                    pr_info.get("enabled")
+                    or any(isinstance(p, dict) and p.get("enabled") for p in providers.values())
+                )
+                avail_any = bool(
+                    subsystems["peer_reviewers"]["available"]
+                    or any(isinstance(p, dict) and p.get("available") for p in providers.values())
+                )
+                peer_reviewers_summary = {
+                    "available": avail_any,
+                    "enabled": enabled_any,
+                    "reason": str(pr_info.get("reason") or ("enabled" if enabled_any else "disabled")),
+                    "providers": providers,
+                    "invoke_hint": "fractalpus peer-review run --scope pr",
+                }
+    except Exception:
+        pass
+    subsystems["peer_reviewers"].update(peer_reviewers_summary)
+
+    is_win = os.name == "nt"
+    return {
+        "installed_version": {"wheel": wheel_ver, "plugin": plugin_ver},
+        "repo_config_version": {
+            "schema_version": schema_ver,
+            "lock_version": lock_ver,
+            "lock_schema_version": lock_schema_ver,
+        },
+        "stale_checkout_detected": stale_detected,
+        "stale_checkout_detail": stale_detail,
+        "subsystems": subsystems,
+        "peer_reviewers": peer_reviewers_summary,
+        "windows_env": {
+            "os": _platform.system(),
+            "is_windows": is_win,
+            "python_utf8": sys.getdefaultencoding(),
+            "powershell_hint": (
+                "PowerShell 5.1 '>' uses UTF-16LE BOM; use --out <path> for UTF-8 (no BOM)"
+                if is_win
+                else ""
+            ),
+            "safe_directory_ok": True,
+            "symlinks_supported": hasattr(os, "symlink"),
+            "git_available": shutil.which("git") is not None,
+        },
+    }
+
+
+def cmd_capabilities(args: argparse.Namespace) -> int:
+    _cd_mod = _import_fractalpus_module("capability_discovery")
+    probe_environment = _cd_mod.probe_environment
+
+    repo_dir = Path(args.repo).expanduser().resolve() if getattr(args, "repo", None) else Path.cwd().resolve()
+    plugin_root = _cli_attr("find_plugin_root", find_plugin_root)()
+    payload = _cli_attr("_collect_capabilities", _collect_capabilities)(repo_dir, plugin_root)
+    payload["capability_discovery"] = probe_environment(repo_dir)
+    exit_code = 1 if payload.get("stale_checkout_detected") else 0
+
+    lp_ok = True
+    if getattr(args, "verify_live", False):
+        _lp_mod = _import_fractalpus_module("live_probes")
+        lp = _lp_mod.run_live_probes(
+            repo_root=repo_dir,
+            include_network=bool(getattr(args, "live_network", False)),
+        )
+        payload["live_probes"] = lp
+        summary = (lp.get("summary") if isinstance(lp, dict) else None) or {}
+        probes = (lp.get("probes") if isinstance(lp, dict) else None) or []
+        has_probe_failure = (
+            int(summary.get("FAILED", 0) or 0) > 0
+            or int(summary.get("TIMED_OUT", 0) or 0) > 0
+            or any(isinstance(p, dict) and p.get("status") in ("FAILED", "TIMED_OUT") for p in probes)
+        )
+        lp_ok = bool(lp.get("ok")) if isinstance(lp, dict) and "ok" in lp else (not has_probe_failure)
+        if has_probe_failure:
+            exit_code = 1
+
+    out_path = getattr(args, "out", None)
+    if getattr(args, "json", False):
+        _emit_output(payload, out_path)
+    else:
+        iv = payload["installed_version"]
+        lines = [
+            f"Fractalpus capabilities (plugin={iv['plugin']}, wheel={iv['wheel'] or 'uninstalled'})",
+            f"Stale checkout: {payload['stale_checkout_detected']} ({payload['stale_checkout_detail']})",
+            "Subsystems:",
+        ]
+        for sname, sinfo in payload["subsystems"].items():
+            lines.append(f"  {sname:16s} available={sinfo['available']} enabled={sinfo['enabled']} ({sinfo['reason']})")
+        if "live_probes" in payload:
+            lines.append(f"Live probes: ok={lp_ok}")
+        _emit_output("\n".join(lines), out_path)
+    return exit_code
+
+
+def cmd_discover(args: argparse.Namespace) -> int:
+    repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
+    plugin_root = _cli_attr("find_plugin_root", find_plugin_root)()
+    _cap_mod = _import_fractalpus_module("capability_discovery", root=plugin_root)
+    analyze_primitive_gaps = _cap_mod.analyze_primitive_gaps
+    export_harness_bridges = _cap_mod.export_harness_bridges
+    probe_environment = _cap_mod.probe_environment
+
+    if args.export_bridges:
+        harnesses = (
+            [h.strip() for h in args.harnesses.split(",") if h.strip()]
+            if args.harnesses
+            else None
+        )
+        result = export_harness_bridges(
+            repo_dir,
+            harnesses=harnesses,
+            dry_run=bool(args.dry_run),
+            check=bool(args.check),
+        )
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(f"Cross-harness bridge export ({result['mode']}): ok={result['ok']}")
+            for action in result.get("actions") or []:
+                print(f"  {action['harness']:10s} {action['path']:35s} {action['status']}")
+        return int(result.get("exit_code", 0))
+
+    env_probe = probe_environment(repo_dir)
+    gaps = analyze_primitive_gaps(repo_dir, env_probe=env_probe)
+    payload = {"environment": env_probe, "gaps": gaps}
+    out_path = getattr(args, "out", None)
+    if args.json:
+        _emit_output(payload, out_path)
+    else:
+        lines = [
+            f"Fractalpus discovery for {env_probe['repo_name']}:",
+            f"  harnesses : {', '.join(env_probe['detected_harnesses']) or '(none)'}",
+            f"  toolchains: {', '.join(env_probe['available_toolchains']) or '(none)'}",
+            f"  languages : {', '.join(env_probe['repo_signals']['languages']) or '(none)'}",
+            "Primitive gaps:",
+        ]
+        for g in gaps:
+            lines.append(f"  [{g['priority'].upper()}] {g['primitive']:22s} ({g['status']}) -> {g['recommended_command']}")
+        _emit_output("\n".join(lines), out_path)
+    return 0
+
+
+def _add_capabilities_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--repo", default=".", help="Repository directory to inspect (default: .).")
+    parser.add_argument("--verify-live", dest="verify_live", action="store_true", help="Run live capability probes via fractalpus.live_probes.")
+    parser.add_argument("--live-network", "--include-network", dest="live_network", action="store_true", help="Include live network capability probes.")
+    parser.add_argument("--json", action="store_true", help="Output JSON.")
+    parser.add_argument("--out", default="", help="Optional output file path (written as UTF-8 without BOM).")
+
+
+def register_parser(subparsers: Any, skip_cmds: set[str] | None = None) -> None:
+    """Register the ``capabilities`` and ``discover`` subcommands unless skipped."""
+    skip = skip_cmds or set()
+    if "capabilities" not in skip:
+        p_caps = subparsers.add_parser(
+            "capabilities",
+            help="Report installed/repo versions, stale-checkout status, subsystems, and Windows env.",
+        )
+        _add_capabilities_args(p_caps)
+        p_caps.set_defaults(func=cmd_capabilities)
+
+    if "discover" not in skip:
+        p_discover = subparsers.add_parser(
+            "discover",
+            help="Probe environment harnesses, analyze primitive gaps, or export cross-harness bridges.",
+        )
+        p_discover.add_argument("--repo", default=".", help="Target repository directory (default: .).")
+        p_discover.add_argument("--export-bridges", dest="export_bridges", action="store_true", help="Generate or verify cross-harness bridges.")
+        p_discover.add_argument("--harnesses", default=None, help="Comma-separated harness list (e.g., codex,claude,cursor).")
+        p_discover.add_argument("--dry-run", dest="dry_run", action="store_true", help="Preview bridge actions without writing files.")
+        p_discover.add_argument("--check", action="store_true", help="Verify bridge drift; exit 2 if missing or drifted.")
+        p_discover.add_argument("--json", action="store_true", help="Emit JSON output.")
+        p_discover.add_argument("--out", default="", help="Optional output file path (written as UTF-8 without BOM).")
+        p_discover.set_defaults(func=cmd_discover)
+
+
+def passthrough_dispatch(raw_argv: list[str]) -> int | None:
+    """Fast-path dispatch for ``capabilities`` when help flags are absent."""
+    if raw_argv and raw_argv[0] == "capabilities" and "-h" not in raw_argv[1:] and "--help" not in raw_argv[1:]:
+        p_fast = argparse.ArgumentParser(prog="fractalpus capabilities", add_help=False)
+        _add_capabilities_args(p_fast)
+        return int(cmd_capabilities(p_fast.parse_args(raw_argv[1:])))
+    return None
+
+
+BACKWARD_COMPAT_EXPORTS: tuple[str, ...] = (
+    "_check_unborn_head",
+    "_collect_capabilities",
+    "cmd_capabilities",
+    "cmd_discover",
+)

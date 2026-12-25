@@ -70,10 +70,12 @@ _CAPTURE_STACK: list[list[BusCommandSpec]] = []
 _ORG_BUS_MODULE: Any = None
 
 
-def set_org_bus_module(mod: Any) -> None:
+def set_org_bus_module(mod: Any) -> Any:
     """Register the active ``org_bus`` module for bus subcommand cells."""
     global _ORG_BUS_MODULE
+    prev = _ORG_BUS_MODULE
     _ORG_BUS_MODULE = mod
+    return prev
 
 
 def _load_org_bus_by_path() -> Any:
@@ -113,16 +115,13 @@ def resolve_org_bus(org_bus_mod: Any = None) -> Any:
     if org_bus_mod is not None:
         return org_bus_mod
 
-    mod = sys.modules.get("scripts.org_bus")
-    if mod is not None:
-        return mod
-
     if _ORG_BUS_MODULE is not None:
         return _ORG_BUS_MODULE
 
-    mod = sys.modules.get("org_bus")
-    if mod is not None:
-        return mod
+    for key in ("scripts.org_bus", "org_bus"):
+        mod = sys.modules.get(key)
+        if mod is not None:
+            return mod
 
     main_mod = sys.modules.get("__main__")
     if main_mod is not None:

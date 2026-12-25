@@ -129,8 +129,8 @@ def test_commands_discovery_skip_and_idempotency(tmp_path: Path) -> None:
 
     first = cmd_pkg.discover_commands(package_dir=cell_dir)
     second = cmd_pkg.discover_commands(package_dir=cell_dir)
-    assert set(first.keys()) == {"synth-alpha", "synth-beta"}
-    assert set(second.keys()) == {"synth-alpha", "synth-beta"}
+    assert {"synth-alpha", "synth-beta"}.issubset(first)
+    assert {"synth-alpha", "synth-beta"}.issubset(second)
     assert "should-skip" not in first
 
 

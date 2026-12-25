@@ -9173,8 +9173,8 @@ def main() -> int:
     else:
         from fractalpus.bus import register_all_bus_commands, set_org_bus_module
 
-    set_org_bus_module(sys.modules[__name__])
-    register_all_bus_commands(sub, org_bus_mod=sys.modules[__name__])
+    prev_org_bus_mod = set_org_bus_module(sys.modules.get(__name__))
+    register_all_bus_commands(sub, org_bus_mod=sys.modules.get(__name__))
 
     p_send = sub.add_parser("send", allow_abbrev=False, help="Send a direct message to an active conversation")
     p_send.add_argument("cid_pos", nargs="?", default="", help="Target conversation ID")
@@ -9306,6 +9306,8 @@ def main() -> int:
             flush=True,
         )
         return int(getattr(exc, "exit_code", 2) or 2)
+    finally:
+        set_org_bus_module(prev_org_bus_mod)
 
 
 if __name__ == "__main__":

@@ -47,6 +47,7 @@ def format_sidebar_title(
     slot: str = "",
     allow_empty: bool = False,
     reject_raw_markdown: bool = False,
+    prepend_level: bool = True,
 ) -> str:
     """Format a sidebar conversation title with optional [LEVEL][role] prefix."""
     del slot  # reserved for callers passing slot context
@@ -57,7 +58,7 @@ def format_sidebar_title(
     if not cleaned:
         return ""
 
-    if cleaned.startswith("[L"):
+    if not prepend_level or cleaned.startswith("[L"):
         return cleaned
 
     norm_level = str(level or "").strip().upper()

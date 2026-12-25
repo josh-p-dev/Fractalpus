@@ -113,13 +113,16 @@ def resolve_org_bus(org_bus_mod: Any = None) -> Any:
     if org_bus_mod is not None:
         return org_bus_mod
 
+    mod = sys.modules.get("scripts.org_bus")
+    if mod is not None:
+        return mod
+
     if _ORG_BUS_MODULE is not None:
         return _ORG_BUS_MODULE
 
-    for key in ("scripts.org_bus", "org_bus"):
-        mod = sys.modules.get(key)
-        if mod is not None:
-            return mod
+    mod = sys.modules.get("org_bus")
+    if mod is not None:
+        return mod
 
     main_mod = sys.modules.get("__main__")
     if main_mod is not None:
@@ -215,11 +218,15 @@ def _collect_module_specs(
 def _load_custom_module(file_path: pathlib.Path, target_dir: pathlib.Path) -> tuple[str, Any]:
     dir_hash = hashlib.sha1(str(target_dir).encode("utf-8")).hexdigest()[:10]
     module_name = f"_fractalpus_bus_cell_{dir_hash}_{file_path.stem}"
+    existing = sys.modules.get(module_name)
+    if existing is not None:
+        return module_name, existing
     spec = importlib.util.spec_from_file_location(module_name, str(file_path))
     if spec is None or spec.loader is None:
         raise ImportError(f"Could not create module spec for {file_path}")
     module = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = module
+    if module_name not in sys.modules:
+        sys.modules[module_name] = module
     try:
         spec.loader.exec_module(module)
     except Exception:

@@ -89,11 +89,15 @@ def _load_default_module(module_name: str) -> Any:
 def _load_custom_module(py_file: Path, package_dir: Path) -> Any:
     digest = hashlib.sha1(f"{package_dir}:{py_file}".encode("utf-8")).hexdigest()[:12]
     unique_name = f"_fractalpus_custom_organ_probe_{py_file.stem}_{digest}_{uuid.uuid4().hex[:8]}"
+    existing = sys.modules.get(unique_name)
+    if existing is not None:
+        return existing
     spec = importlib.util.spec_from_file_location(unique_name, str(py_file))
     if spec is None or spec.loader is None:
         raise ImportError(f"Could not create module spec for {py_file}")
     module = importlib.util.module_from_spec(spec)
-    sys.modules[unique_name] = module
+    if unique_name not in sys.modules:
+        sys.modules[unique_name] = module
     try:
         spec.loader.exec_module(module)
     except Exception:

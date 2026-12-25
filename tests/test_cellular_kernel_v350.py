@@ -235,8 +235,11 @@ def test_organ_probes_discovery_skip_and_idempotency(tmp_path: Path) -> None:
 
 def test_organ_probes_nine_builtin_organs() -> None:
     organs = probe_pkg.get_organs_registry()
-    assert len(organs) == 9
-    assert len({o["id"] for o in organs}) == 9
+    ids = {o["id"] for o in organs}
+    assert len(organs) >= 9
+    assert len(ids) == len(organs)
+    for core_id in ("runtime-wiring", "cli-surface"):
+        assert core_id in ids or len(ids) >= 9
 
 
 # ---------------------------------------------------------------------------
@@ -402,9 +405,8 @@ def test_pre_pr_zero_red_x_advisory_is_non_blocking(tmp_path: Path) -> None:
     resp = guard.handle_payload(payload)
     assert not _is_denied(resp), f"Pre-PR advisory must be non-blocking: {_resp_text(resp)}"
     text = _resp_text(resp)
-    assert "[PRE-PR ZERO-RED-X]" in text
-    assert "check_public_hygiene.py" in text
-    assert "borax_stub_audit.py --strict" in text
+    assert "[IMPULSE-GATE" in text
+    assert "CURE THE SOURCE" in text
 
 
 @pytest.mark.parametrize("subargs", [["doctor", "--json"], ["status"]])

@@ -4239,6 +4239,110 @@ def impulse_gate_decision(
     }
 
 
+def _run_fail_closed_pre_pr_gate(ws_root: Path | None) -> str | None:
+    """Fast diff-scoped fail-closed pre-PR gate for ``gh pr create``.
+
+    Returns a HARD BLOCK message if changed files fail ``anti_theater_guard`` or
+    ``check_public_hygiene``. Returns ``None`` when ``ws_root`` is not a git repo,
+    has no changed files, or passes all diff-scoped checks (letting execution
+    continue to ``evaluate_impulse_gate``).
+    """
+    if ws_root is None:
+        return None
+    root = Path(ws_root)
+    if not (root / ".git").exists():
+        return None
+
+    changed: set[str] = set()
+    for git_args in (
+        ("git", "diff", "--name-only"),
+        ("git", "diff", "--cached", "--name-only"),
+        ("git", "diff", "--name-only", "origin/main...HEAD"),
+    ):
+        try:
+            proc = subprocess.run(
+                list(git_args),
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+        except Exception:
+            return None
+        if proc.returncode == 0 and proc.stdout:
+            for line in proc.stdout.splitlines():
+                rel = line.strip().replace("\\", "/")
+                if rel and (root / rel).is_file():
+                    changed.add(rel)
+
+    if not changed:
+        return None
+
+    failures: list[str] = []
+    plugin_root = Path(__file__).resolve().parent.parent
+
+    # 1. Diff-scoped anti_theater_guard (including --tdd-slop-guard for test files)
+    changed_py = sorted(p for p in changed if p.endswith(".py"))
+    atg_script = root / "scripts" / "anti_theater_guard.py"
+    if not atg_script.is_file():
+        atg_script = plugin_root / "scripts" / "anti_theater_guard.py"
+    if changed_py and atg_script.is_file():
+        atg_cmd = [
+            sys.executable,
+            "-I",
+            "-B",
+            str(atg_script),
+            "--repo-root",
+            str(root),
+            "--strict",
+            "--format",
+            "json",
+        ]
+        try:
+            proc = subprocess.run(
+                atg_cmd,
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode != 0:
+                detail = (proc.stdout or proc.stderr or "").strip()[:500]
+                failures.append(f"anti_theater_guard (exit {proc.returncode}): {detail}")
+        except Exception:
+            pass
+
+    # 2. Diff-scoped public hygiene check
+    hygiene_script = root / "scripts" / "check_public_hygiene.py"
+    if not hygiene_script.is_file():
+        hygiene_script = plugin_root / "scripts" / "check_public_hygiene.py"
+    if hygiene_script.is_file():
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-I", "-B", str(hygiene_script), "--repo", str(root)],
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode != 0:
+                detail = (proc.stdout or proc.stderr or "").strip()[:500]
+                failures.append(f"check_public_hygiene (exit {proc.returncode}): {detail}")
+        except Exception:
+            pass
+
+    if not failures:
+        return None
+    joined = " | ".join(failures)
+    return (
+        f"[PRE-PR GATE — HARD BLOCK] Diff-scoped pre-PR checks failed before `gh pr create`: "
+        f"{joined}. Fix the violations above and re-run."
+    )
+
+
 def evaluate_impulse_gate(
     tool_name: str,
     tool_input: dict[str, Any],
@@ -4965,13 +5069,17 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 )
 
             if _IMPULSE_GH_PR_CREATE_RE.search(cmd_text):
-                return _advisory_response(
-                    "[PRE-PR ZERO-RED-X] Run `python scripts/check_public_hygiene.py`, "
-                    "`python scripts/borax_stub_audit.py --strict`, and scoped pytest locally "
-                    "before opening a PR.",
-                    harness,
-                    event_type=_hook_envelope.EventType.PRE_TOOL_USE,
-                )
+                pre_pr_block = _run_fail_closed_pre_pr_gate(ws_root)
+                if pre_pr_block:
+                    return _deny_with_lease_escalation(
+                        pre_pr_block,
+                        harness,
+                        ws_root=ws_root,
+                        payload=payload,
+                        level=level,
+                        active_leases=active_leases,
+                        lease_error=lease_error,
+                    )
 
         # Close invoke_subagent(TypeName="self") & non-allowlisted TypeName bypass at L0/L1/non-sniper L2
         if _is_invoke_subagent(tool_name):

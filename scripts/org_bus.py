@@ -3648,7 +3648,7 @@ def create_full_conversation(
     validate_child_model(model, allow_l0=allow_l0, cwd=cwd)
     try:
         from fractalpus.bus._title_guard import format_sidebar_title
-        clean_title = format_sidebar_title(title, level=level)
+        clean_title = format_sidebar_title(title, level=level, prepend_level=False)
     except ValueError:
         raise
     except Exception:
@@ -7188,11 +7188,12 @@ def cmd_retire(args: argparse.Namespace) -> int:
             "role": delegation_mode,
         },
     )
-    _best_effort_reap_orphans(
-        shifts_dir=shifts_dir_arg,
-        repo_root=str(resolved_repo or ""),
-        dry_run=dry_run_flag,
-    )
+    if not dry_run_flag and archive_flag is not False and recursive_flag is not False:
+        _best_effort_reap_orphans(
+            shifts_dir=shifts_dir_arg,
+            repo_root=str(resolved_repo or ""),
+            dry_run=dry_run_flag,
+        )
     print(json.dumps(result), flush=True)
     return 1 if result.get("descendant_errors") else 0
 

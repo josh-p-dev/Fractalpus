@@ -49,10 +49,24 @@ def audit_budget_ledger_privacy(ctx: OrganProbeContext) -> dict[str, Any]:
             gi_text = gi_path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             gi_text = ""
+    is_initialized_repo = (
+        (repo_root / ".ops").is_dir()
+        or (repo_root / ".ops" / "fractalpus.json").is_file()
+        or (repo_root / "AGENTS.md").is_file()
+    )
+    is_fractalpus_source_repo = (
+        (repo_root / "pyproject.toml").is_file()
+        and (repo_root / "fractalpus" / "__init__.py").is_file()
+    )
     is_installed_pkg_root = (
         repo_root == package_root
         and not (repo_root / ".git").exists()
         and not (repo_root / "pyproject.toml").is_file()
+    )
+    is_uninitialized_external_repo = (
+        not is_initialized_repo
+        and not is_fractalpus_source_repo
+        and not is_installed_pkg_root
     )
     gi_missing: list[str] = []
     if not (gi_path is None and is_installed_pkg_root):
@@ -70,6 +84,16 @@ def audit_budget_ledger_privacy(ctx: OrganProbeContext) -> dict[str, Any]:
             "fail",
             "Fail-closed safety_rails booleans disabled: " + ", ".join(bad_rails),
             {"bad_rails": bad_rails, "gitignore_missing": gi_missing},
+        )
+    elif gi_missing and is_uninitialized_external_repo:
+        l1 = _make_level(
+            "pass",
+            "All fail-closed safety_rails are True; uninitialized external repo defers .gitignore privacy patterns to `fractalpus init` (verified by l3_downstream_init).",
+            {
+                "safety_rails_checked": list(_SAFETY_RAIL_KEYS),
+                "uninitialized_repo": True,
+                "gitignore_missing_deferred": gi_missing,
+            },
         )
     elif gi_missing:
         l1_verdict = "HALF_WIRED"

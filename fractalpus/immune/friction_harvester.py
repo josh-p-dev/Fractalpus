@@ -1,0 +1,698 @@
+"""Verified friction harvester for the Fractalpus Friction-to-PR immune loop.
+
+Pure Python 3.10+ stdlib plus internal ``fractalpus`` modules. Harvests real,
+verified friction signals from graveyard logs, bi-temporal causal memory,
+crucible JSON reports, and failing CI receipts while filtering out:
+- synthetic, mock, or unverified records
+- scars already superseded or cured in ``BiTemporalCausalGraph``
+- dead ends recorded in ``negative_ledger.jsonl``
+- friction targeting immutable safety rail files (fail-closed)
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+import json
+from pathlib import Path
+from typing import Any
+
+from fractalpus.rsi._io import read_jsonl_safe, sha256_canonical_json
+from fractalpus.rsi.causal_memory import BiTemporalCausalGraph, CausalNode
+from fractalpus.rsi.immutable_rails import (
+    ImmutableRailViolation,
+    check_path_immutable,
+)
+
+_UNVERIFIED_MARKERS: frozenset[str] = frozenset(
+    {
+        "synthetic",
+        "mock",
+        "mocked",
+        "fake",
+        "stub",
+        "fixture",
+        "placeholder",
+        "unverified",
+        "test_double",
+        "pending",
+        "dry_run",
+        "simulated",
+    }
+)
+
+_BLOCKING_NEGATIVE_VERDICTS: frozenset[str] = frozenset(
+    {
+        "auto_revert",
+        "revert",
+        "reverted",
+        "falsified",
+        "rejected",
+        "failed",
+        "dead_end",
+        "blocked",
+    }
+)
+
+_FAILING_STATUSES: frozenset[str] = frozenset(
+    {
+        "failed",
+        "fail",
+        "failure",
+        "error",
+        "errored",
+        "red",
+        "regression",
+        "broken",
+        "crashed",
+        "timed_out",
+        "action_required",
+    }
+)
+
+_SEVERITY_LEVELS: frozenset[str] = frozenset({"critical", "high", "medium", "low"})
+
+_MIN_CLAIM_SUBSTR_LEN = 8
+
+__all__ = [
+    "HarvestResult",
+    "VerifiedFriction",
+    "harvest_verified_friction",
+]
+
+
+@dataclass(frozen=True)
+class VerifiedFriction:
+    """A single verified, active, rail-safe friction signal."""
+
+    friction_id: str
+    source: str
+    title: str
+    symptom: str
+    file_scope: tuple[str, ...]
+    severity: str
+    receipt_sha256: str
+    evidence_path: str
+    recurrence_count: int
+    tags: tuple[str, ...]
+    raw_context: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "friction_id": self.friction_id,
+            "source": self.source,
+            "title": self.title,
+            "symptom": self.symptom,
+            "file_scope": list(self.file_scope),
+            "severity": self.severity,
+            "receipt_sha256": self.receipt_sha256,
+            "evidence_path": self.evidence_path,
+            "recurrence_count": int(self.recurrence_count),
+            "tags": list(self.tags),
+            "raw_context": dict(self.raw_context),
+        }
+
+
+@dataclass(frozen=True)
+class HarvestResult:
+    """Structured outcome of a friction harvesting pass."""
+
+    active_frictions: tuple[VerifiedFriction, ...]
+    skipped_superseded: tuple[str, ...]
+    skipped_negative_ledger: tuple[str, ...]
+    skipped_unverified: tuple[str, ...]
+    skipped_immutable_rail: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "active_frictions": [item.to_dict() for item in self.active_frictions],
+            "skipped_superseded": list(self.skipped_superseded),
+            "skipped_negative_ledger": list(self.skipped_negative_ledger),
+            "skipped_unverified": list(self.skipped_unverified),
+            "skipped_immutable_rail": list(self.skipped_immutable_rail),
+        }
+
+
+def _normalize_posix(path: str) -> str:
+    cleaned = str(path).strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned
+
+
+def _normalize_scope(raw: Any) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        items = [raw]
+    elif isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
+        items = list(raw)
+    else:
+        return ()
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        norm = _normalize_posix(str(item))
+        if norm and norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return tuple(out)
+
+
+def _normalize_tags(raw: Any) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        items = [raw]
+    elif isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
+        items = list(raw)
+    else:
+        return ()
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        cleaned = str(item).strip().lower()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+    return tuple(out)
+
+
+def _normalize_severity(raw: Any, *, default: str = "medium") -> str:
+    if isinstance(raw, str):
+        lowered = raw.strip().lower()
+        if lowered in _SEVERITY_LEVELS:
+            return lowered
+        if lowered in {"p0", "sev0", "blocker", "fatal"}:
+            return "critical"
+        if lowered in {"p1", "sev1", "major", "severe"}:
+            return "high"
+        if lowered in {"p2", "sev2", "moderate"}:
+            return "medium"
+        if lowered in {"p3", "sev3", "minor", "info"}:
+            return "low"
+    return default
+
+
+def _extract_file_scope(rec: Mapping[str, Any]) -> tuple[str, ...]:
+    for key in (
+        "file_scope",
+        "target_files",
+        "failed_files",
+        "affected_files",
+        "files",
+        "targets",
+        "globs",
+        "owned_globs",
+        "paths",
+    ):
+        if rec.get(key) is not None:
+            scope = _normalize_scope(rec.get(key))
+            if scope:
+                return scope
+    file_line = str(rec.get("file_line") or rec.get("file") or rec.get("path") or "").strip()
+    if not file_line:
+        return ()
+    parts = file_line.rsplit(":", 1)
+    candidate = parts[0] if len(parts) == 2 and parts[1].isdigit() else file_line
+    return _normalize_scope(candidate)
+
+
+def _is_synthetic_or_unverified(
+    rec: Mapping[str, Any],
+    *,
+    tags: Sequence[str] = (),
+    require_receipt_hash: bool = False,
+) -> bool:
+    for bool_key in ("synthetic", "is_synthetic", "mock", "is_mock", "dry_run", "simulated"):
+        if bool(rec.get(bool_key)):
+            return True
+
+    if rec.get("verified") is False:
+        return True
+
+    for field_name in ("trust_tier", "verification_state", "provenance", "origin", "mode"):
+        val = rec.get(field_name)
+        if isinstance(val, str):
+            lowered = val.strip().lower()
+            if any(marker in lowered for marker in _UNVERIFIED_MARKERS):
+                return True
+
+    for tag in tags:
+        lowered_tag = str(tag).strip().lower()
+        if lowered_tag in _UNVERIFIED_MARKERS:
+            return True
+
+    if require_receipt_hash:
+        receipt_hash = _extract_receipt_sha256(rec)
+        explicitly_verified = rec.get("verified") is True
+        if not receipt_hash and not explicitly_verified:
+            return True
+
+    return False
+
+
+def _extract_receipt_sha256(rec: Mapping[str, Any]) -> str:
+    for key in (
+        "receipt_sha256",
+        "falsifying_receipt_sha256",
+        "evidence_sha256",
+        "sha256",
+        "digest",
+    ):
+        val = rec.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _read_json_mapping(path: Path) -> dict[str, Any] | None:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return None
+    if isinstance(raw, dict):
+        return raw
+    return None
+
+
+def _is_failing_report(rec: Mapping[str, Any]) -> bool:
+    for status_key in ("status", "conclusion", "verdict", "outcome", "result"):
+        status = str(rec.get(status_key) or "").strip().lower()
+        if status in _FAILING_STATUSES:
+            return True
+    if rec.get("ok") is False or rec.get("passed") is False:
+        return True
+    exit_code = rec.get("exit_code")
+    if isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0:
+        return True
+    for list_key in ("failures", "critical_regressions", "errors", "failed_checks"):
+        val = rec.get(list_key)
+        if isinstance(val, Sequence) and not isinstance(val, (str, bytes, bytearray)) and len(val) > 0:
+            return True
+    return False
+
+
+def _load_negative_ledger_entries(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    entries = read_jsonl_safe(path)
+    blocking: list[dict[str, Any]] = []
+    for entry in entries:
+        verdict = str(
+            entry.get("verdict")
+            or entry.get("outcome")
+            or entry.get("decision")
+            or entry.get("status")
+            or ""
+        ).strip().lower()
+        if verdict in {"pass", "passed", "ok", "accepted", "promoted"}:
+            continue
+        if verdict in _BLOCKING_NEGATIVE_VERDICTS or not verdict:
+            blocking.append(entry)
+    return blocking
+
+
+def _matches_negative_ledger(
+    friction: VerifiedFriction,
+    negative_entries: Sequence[Mapping[str, Any]],
+) -> bool:
+    if not negative_entries:
+        return False
+
+    fid_lower = friction.friction_id.strip().lower()
+    receipt_lower = friction.receipt_sha256.strip().lower()
+    raw_fp = str(friction.raw_context.get("fingerprint") or "").strip().lower()
+    text_blob = f"{friction.title} {friction.symptom}".strip().lower()
+
+    candidate_ids = {fid_lower}
+    for key in ("scar_id", "node_id", "proposal_id"):
+        val = friction.raw_context.get(key)
+        if isinstance(val, str) and val.strip():
+            candidate_ids.add(val.strip().lower())
+
+    candidate_digests = {d for d in (receipt_lower, raw_fp) if d}
+    for key in ("proposal_digest", "behavioral_digest", "fingerprint"):
+        val = friction.raw_context.get(key)
+        if isinstance(val, str) and val.strip():
+            candidate_digests.add(val.strip().lower())
+
+    for entry in negative_entries:
+        # 1. Exact ID match
+        for id_key in ("friction_id", "scar_id", "node_id", "proposal_id", "target_id"):
+            val = entry.get(id_key)
+            if isinstance(val, str) and val.strip().lower() in candidate_ids:
+                return True
+
+        # 2. Digest / fingerprint match
+        for dig_key in ("fingerprint", "proposal_digest", "behavioral_digest", "receipt_sha256", "digest"):
+            val = entry.get(dig_key)
+            if isinstance(val, str) and val.strip().lower() in candidate_digests:
+                return True
+
+        # 3. critical_regressions list match
+        regressions = entry.get("critical_regressions")
+        if isinstance(regressions, Sequence) and not isinstance(regressions, (str, bytes, bytearray)):
+            for reg in regressions:
+                reg_str = str(reg).strip().lower()
+                if not reg_str:
+                    continue
+                if reg_str in candidate_ids:
+                    return True
+                if len(reg_str) >= _MIN_CLAIM_SUBSTR_LEN and reg_str in text_blob:
+                    return True
+
+        # 4. claim / reason / reasons substring match
+        claim_texts: list[str] = []
+        for text_key in ("claim", "reason", "summary"):
+            val = entry.get(text_key)
+            if isinstance(val, str) and val.strip():
+                claim_texts.append(val.strip())
+        reasons = entry.get("reasons")
+        if isinstance(reasons, Sequence) and not isinstance(reasons, (str, bytes, bytearray)):
+            for r in reasons:
+                if isinstance(r, str) and r.strip():
+                    claim_texts.append(r.strip())
+
+        for claim_text in claim_texts:
+            norm = claim_text.lower()
+            if fid_lower and fid_lower in norm:
+                return True
+            if len(norm) >= _MIN_CLAIM_SUBSTR_LEN and (norm in text_blob or (len(friction.title) >= _MIN_CLAIM_SUBSTR_LEN and friction.title.lower() in norm)):
+                return True
+
+    return False
+
+
+def _targets_immutable_rail(file_scope: Sequence[str], repo_root: Path) -> bool:
+    for raw_path in file_scope:
+        try:
+            check_path_immutable(raw_path, repo_root=repo_root, ops_dir=None)
+        except ImmutableRailViolation:
+            return True
+    return False
+
+
+def _append_unique(bucket: list[str], seen: set[str], value: str) -> None:
+    if value and value not in seen:
+        seen.add(value)
+        bucket.append(value)
+
+
+def _node_to_friction(node: CausalNode, evidence_path: str) -> VerifiedFriction:
+    raw_ctx = dict(node.metadata) if isinstance(node.metadata, Mapping) else {}
+    raw_ctx.setdefault("node_id", node.node_id)
+    raw_ctx.setdefault("kind", node.kind)
+    title = str(raw_ctx.get("title") or node.claim).strip()
+    symptom = str(raw_ctx.get("symptom") or node.claim).strip()
+    severity = _normalize_severity(raw_ctx.get("severity"), default="medium")
+    tags = _normalize_tags(raw_ctx.get("tags")) or (node.kind,)
+    return VerifiedFriction(
+        friction_id=node.node_id,
+        source="causal_memory",
+        title=title,
+        symptom=symptom,
+        file_scope=node.file_scope,
+        severity=severity,
+        receipt_sha256=node.receipt_sha256,
+        evidence_path=evidence_path,
+        recurrence_count=max(1, int(node.recurrence_count)),
+        tags=tags,
+        raw_context=raw_ctx,
+    )
+
+
+def _collect_json_files(directory: Path, explicit_paths: Sequence[Path | str]) -> list[Path]:
+    paths: list[Path] = []
+    seen: set[Path] = set()
+    if directory.is_dir():
+        for entry in sorted(directory.glob("*.json")):
+            resolved = entry.resolve()
+            if resolved not in seen and entry.is_file():
+                seen.add(resolved)
+                paths.append(entry)
+    for raw in explicit_paths:
+        candidate = Path(raw)
+        resolved = candidate.resolve()
+        if resolved not in seen and candidate.is_file():
+            seen.add(resolved)
+            paths.append(candidate)
+    return paths
+
+
+def _record_candidate(
+    candidate: VerifiedFriction,
+    *,
+    resolved_work: Path,
+    graph: BiTemporalCausalGraph,
+    negative_entries: Sequence[Mapping[str, Any]],
+    as_of_valid: str | None,
+    as_of_recorded: str | None,
+    active_by_id: dict[str, VerifiedFriction],
+    skipped_superseded: list[str],
+    skipped_superseded_seen: set[str],
+    skipped_negative: list[str],
+    skipped_negative_seen: set[str],
+    skipped_immutable: list[str],
+    skipped_immutable_seen: set[str],
+) -> None:
+    fid = candidate.friction_id
+
+    # 1. Check bi-temporal supersession
+    if candidate.raw_context.get("superseded_by") or graph.is_superseded(
+        fid,
+        as_of_valid=as_of_valid,
+        as_of_recorded=as_of_recorded,
+    ):
+        _append_unique(skipped_superseded, skipped_superseded_seen, fid)
+        return
+
+    # 2. Check negative ledger dead-ends
+    if _matches_negative_ledger(candidate, negative_entries):
+        _append_unique(skipped_negative, skipped_negative_seen, fid)
+        return
+
+    # 3. Check immutable rails (fail-closed)
+    if _targets_immutable_rail(candidate.file_scope, resolved_work):
+        _append_unique(skipped_immutable, skipped_immutable_seen, fid)
+        return
+
+    # 4. Deduplicate active friction by friction_id, summing recurrence_count
+    if fid in active_by_id:
+        existing = active_by_id[fid]
+        merged_scope = tuple(dict.fromkeys((*existing.file_scope, *candidate.file_scope)))
+        merged_tags = tuple(dict.fromkeys((*existing.tags, *candidate.tags)))
+        active_by_id[fid] = VerifiedFriction(
+            friction_id=existing.friction_id,
+            source=existing.source,
+            title=existing.title,
+            symptom=existing.symptom,
+            file_scope=merged_scope,
+            severity=existing.severity,
+            receipt_sha256=existing.receipt_sha256 or candidate.receipt_sha256,
+            evidence_path=existing.evidence_path,
+            recurrence_count=existing.recurrence_count + candidate.recurrence_count,
+            tags=merged_tags,
+            raw_context={**candidate.raw_context, **existing.raw_context},
+        )
+    else:
+        active_by_id[fid] = candidate
+
+
+def harvest_verified_friction(
+    work_dir: Path | str,
+    *,
+    ops_dir: Path | str | None = None,
+    crucible_paths: Sequence[Path | str] = (),
+    ci_receipt_paths: Sequence[Path | str] = (),
+    negative_ledger_path: Path | str | None = None,
+    as_of_valid: str | None = None,
+    as_of_recorded: str | None = None,
+) -> HarvestResult:
+    """Harvest verified active friction signals from ops logs, crucibles, and CI receipts."""
+    resolved_work = Path(work_dir).resolve()
+    resolved_ops = Path(ops_dir).resolve() if ops_dir is not None else (resolved_work / ".ops")
+    graveyard_path = resolved_ops / "graveyard.jsonl"
+    memory_path = resolved_ops / "causal_memory.jsonl"
+    neg_path = (
+        Path(negative_ledger_path).resolve()
+        if negative_ledger_path is not None
+        else (resolved_ops / "negative_ledger.jsonl")
+    )
+
+    graph = BiTemporalCausalGraph(
+        resolved_ops,
+        graveyard_path=graveyard_path,
+        memory_path=memory_path,
+    )
+    negative_entries = _load_negative_ledger_entries(neg_path)
+
+    active_by_id: dict[str, VerifiedFriction] = {}
+    skipped_superseded: list[str] = []
+    skipped_superseded_seen: set[str] = set()
+    skipped_negative: list[str] = []
+    skipped_negative_seen: set[str] = set()
+    skipped_unverified: list[str] = []
+    skipped_unverified_seen: set[str] = set()
+    skipped_immutable: list[str] = []
+    skipped_immutable_seen: set[str] = set()
+
+    common_kwargs: dict[str, Any] = {
+        "resolved_work": resolved_work,
+        "graph": graph,
+        "negative_entries": negative_entries,
+        "as_of_valid": as_of_valid,
+        "as_of_recorded": as_of_recorded,
+        "active_by_id": active_by_id,
+        "skipped_superseded": skipped_superseded,
+        "skipped_superseded_seen": skipped_superseded_seen,
+        "skipped_negative": skipped_negative,
+        "skipped_negative_seen": skipped_negative_seen,
+        "skipped_immutable": skipped_immutable,
+        "skipped_immutable_seen": skipped_immutable_seen,
+    }
+
+    # 1. Graveyard JSONL
+    seen_graveyard_ids: set[str] = set()
+    if graveyard_path.is_file():
+        for idx, rec in enumerate(read_jsonl_safe(graveyard_path)):
+            fid = str(rec.get("id") or rec.get("scar_id") or rec.get("friction_id") or f"graveyard-{idx}")
+            seen_graveyard_ids.add(fid)
+            tags = _normalize_tags(rec.get("tags"))
+            if _is_synthetic_or_unverified(rec, tags=tags, require_receipt_hash=True):
+                _append_unique(skipped_unverified, skipped_unverified_seen, fid)
+                continue
+            title = str(rec.get("title") or rec.get("symptom") or rec.get("antibody_advice") or fid).strip()
+            symptom = str(rec.get("symptom") or rec.get("antibody_advice") or title).strip()
+            file_scope = _extract_file_scope(rec)
+            severity = _normalize_severity(rec.get("severity"), default="medium")
+            receipt_hash = _extract_receipt_sha256(rec) or sha256_canonical_json(rec)
+            recurrence = rec.get("hit_count") or rec.get("recurrence_count") or 1
+            try:
+                recurrence_int = max(1, int(recurrence))
+            except (TypeError, ValueError):
+                recurrence_int = 1
+            raw_ctx = dict(rec)
+            raw_ctx.setdefault("scar_id", fid)
+            candidate = VerifiedFriction(
+                friction_id=fid,
+                source="graveyard",
+                title=title,
+                symptom=symptom,
+                file_scope=file_scope,
+                severity=severity,
+                receipt_sha256=receipt_hash,
+                evidence_path=str(graveyard_path),
+                recurrence_count=recurrence_int,
+                tags=tags or ("scar",),
+                raw_context=raw_ctx,
+            )
+            _record_candidate(candidate, **common_kwargs)
+
+    # 2. Bi-temporal causal memory (scars & antibodies)
+    for node in graph.query(
+        as_of_valid=as_of_valid,
+        as_of_recorded=as_of_recorded,
+        kinds=("scar", "antibody"),
+        include_superseded=True,
+        include_expired=False,
+    ):
+        if node.node_id in seen_graveyard_ids:
+            continue
+        meta = node.metadata if isinstance(node.metadata, Mapping) else {}
+        tags = _normalize_tags(meta.get("tags"))
+        if _is_synthetic_or_unverified(
+            {**meta, "receipt_sha256": node.receipt_sha256},
+            tags=tags,
+            require_receipt_hash=True,
+        ):
+            _append_unique(skipped_unverified, skipped_unverified_seen, node.node_id)
+            continue
+        candidate = _node_to_friction(node, str(memory_path))
+        _record_candidate(candidate, **common_kwargs)
+
+    # 3. Crucible JSON reports
+    for path in _collect_json_files(resolved_ops / "crucibles", crucible_paths):
+        rec = _read_json_mapping(path)
+        if rec is None:
+            _append_unique(skipped_unverified, skipped_unverified_seen, path.stem)
+            continue
+        if not _is_failing_report(rec):
+            continue
+        fid = str(rec.get("friction_id") or rec.get("id") or rec.get("crucible_id") or path.stem)
+        tags = _normalize_tags(rec.get("tags"))
+        if _is_synthetic_or_unverified(rec, tags=tags, require_receipt_hash=False):
+            _append_unique(skipped_unverified, skipped_unverified_seen, fid)
+            continue
+        title = str(rec.get("title") or rec.get("summary") or f"Crucible failure: {fid}").strip()
+        symptom = str(
+            rec.get("symptom")
+            or rec.get("failure_reason")
+            or rec.get("error")
+            or title
+        ).strip()
+        file_scope = _extract_file_scope(rec)
+        severity = _normalize_severity(rec.get("severity"), default="high")
+        receipt_hash = _extract_receipt_sha256(rec) or sha256_canonical_json(rec)
+        candidate = VerifiedFriction(
+            friction_id=fid,
+            source="crucible",
+            title=title,
+            symptom=symptom,
+            file_scope=file_scope,
+            severity=severity,
+            receipt_sha256=receipt_hash,
+            evidence_path=str(path),
+            recurrence_count=1,
+            tags=tags or ("crucible", "failure"),
+            raw_context=dict(rec),
+        )
+        _record_candidate(candidate, **common_kwargs)
+
+    # 4. Failing CI receipts
+    for path in _collect_json_files(resolved_ops / "ci_receipts", ci_receipt_paths):
+        rec = _read_json_mapping(path)
+        if rec is None:
+            _append_unique(skipped_unverified, skipped_unverified_seen, path.stem)
+            continue
+        if not _is_failing_report(rec):
+            continue
+        fid = str(rec.get("friction_id") or rec.get("id") or rec.get("run_id") or path.stem)
+        tags = _normalize_tags(rec.get("tags"))
+        if _is_synthetic_or_unverified(rec, tags=tags, require_receipt_hash=False):
+            _append_unique(skipped_unverified, skipped_unverified_seen, fid)
+            continue
+        title = str(rec.get("title") or rec.get("job") or f"CI failure: {fid}").strip()
+        symptom = str(
+            rec.get("symptom")
+            or rec.get("error")
+            or rec.get("summary")
+            or rec.get("failure_summary")
+            or title
+        ).strip()
+        file_scope = _extract_file_scope(rec)
+        severity = _normalize_severity(rec.get("severity"), default="high")
+        receipt_hash = _extract_receipt_sha256(rec) or sha256_canonical_json(rec)
+        candidate = VerifiedFriction(
+            friction_id=fid,
+            source="ci_receipt",
+            title=title,
+            symptom=symptom,
+            file_scope=file_scope,
+            severity=severity,
+            receipt_sha256=receipt_hash,
+            evidence_path=str(path),
+            recurrence_count=1,
+            tags=tags or ("ci", "failure"),
+            raw_context=dict(rec),
+        )
+        _record_candidate(candidate, **common_kwargs)
+
+    active_sorted = tuple(sorted(active_by_id.values(), key=lambda f: f.friction_id))
+    return HarvestResult(
+        active_frictions=active_sorted,
+        skipped_superseded=tuple(skipped_superseded),
+        skipped_negative_ledger=tuple(skipped_negative),
+        skipped_unverified=tuple(skipped_unverified),
+        skipped_immutable_rail=tuple(skipped_immutable),
+    )

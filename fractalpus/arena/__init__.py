@@ -89,3 +89,30 @@ __all__ = [
     "run_friction_to_pr",
     "friction_to_pr_main",
 ]
+
+try:
+    from . import frontier_tasks
+    from .frontier_tasks import (
+        FrontierAxisResult,
+        FrontierSuiteReceipt,
+        compare_frontier_receipts,
+        run_axis_1_polyglot_swe,
+        run_axis_2_ghost_hands_smartscripts,
+        run_axis_3_anti_fossilization,
+        run_frontier_suite,
+    )
+except ImportError:
+    pass
+else:
+    __all__.extend(
+        [
+            "frontier_tasks",
+            "FrontierAxisResult",
+            "FrontierSuiteReceipt",
+            "run_axis_1_polyglot_swe",
+            "run_axis_2_ghost_hands_smartscripts",
+            "run_axis_3_anti_fossilization",
+            "run_frontier_suite",
+            "compare_frontier_receipts",
+        ]
+    )

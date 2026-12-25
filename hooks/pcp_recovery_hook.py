@@ -163,6 +163,84 @@ def build_ghost_hands_readiness_hint(ws_root: Path | None) -> str:
     return str(res or "").strip()
 
 
+_PORTAL_COMPOSER_MOD: Any = None
+
+
+def _load_portal_composer() -> Any:
+    """Lazy-load `fractalpus.portal_composer` without mutating `sys.path`."""
+    global _PORTAL_COMPOSER_MOD
+    if _PORTAL_COMPOSER_MOD is not None:
+        return _PORTAL_COMPOSER_MOD
+
+    existing_pkg = sys.modules.get("fractalpus.portal_composer")
+    if existing_pkg is not None:
+        _PORTAL_COMPOSER_MOD = existing_pkg
+        return existing_pkg
+
+    mod_name = "_fractalpus_portal_composer"
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        _PORTAL_COMPOSER_MOD = existing
+        return existing
+
+    mod_path = Path(__file__).resolve().parent.parent / "fractalpus" / "portal_composer.py"
+    if mod_path.is_file():
+        try:
+            spec = importlib.util.spec_from_file_location(mod_name, mod_path)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[mod_name] = mod
+                try:
+                    spec.loader.exec_module(mod)
+                except Exception:
+                    sys.modules.pop(mod_name, None)
+                    raise
+                _PORTAL_COMPOSER_MOD = mod
+                return mod
+        except Exception:
+            pass
+
+    try:
+        from fractalpus import portal_composer as _mod
+
+        _PORTAL_COMPOSER_MOD = _mod
+        return _mod
+    except Exception:
+        return None
+
+
+def build_portal_skill_reflex_hint(ws_root: Path | None, task_context: str = "") -> str:
+    """Return a concise 1-line `[PORTAL-REFLEX]` hint (<15ms, zero network/subprocess) or `""`."""
+    if ws_root is None:
+        return ""
+    mod = _load_portal_composer()
+    if mod is None:
+        return ""
+    fn = getattr(mod, "select_autonomic_skill_reflexes", None)
+    if not callable(fn):
+        return ""
+    try:
+        capsule = fn(
+            repo_root=ws_root,
+            task_context=task_context,
+            evaluator=None,
+            max_skills=2,
+            max_combos=1,
+            max_chars=240,
+        )
+    except Exception:
+        return ""
+    skills = getattr(capsule, "active_skills", ()) or ()
+    if not skills:
+        return ""
+    skill_ids = ",".join(str(getattr(s, "skill_id", "")).strip() for s in skills[:2] if getattr(s, "skill_id", ""))
+    if not skill_ids:
+        return ""
+    reason = " ".join(str(getattr(skills[0], "trigger_reason", "") or "").split())
+    line = f"[PORTAL-REFLEX] {skill_ids}: {reason}" if reason else f"[PORTAL-REFLEX] {skill_ids}"
+    return line[:220]
+
+
 def _redact_diag(text: str, max_len: int = 240) -> str:
     env = _get_hook_envelope()
     if env is not None:
@@ -1953,10 +2031,11 @@ def _handle_pre_invocation_pcp(payload: dict[str, Any]) -> dict[str, Any]:
         )
         ghost_hands_hint = build_ghost_hands_readiness_hint(ws_root)
         task_ctx = str(card.get("slot") or card.get("role") or conv_id) if isinstance(card, dict) else conv_id
+        portal_reflex_hint = build_portal_skill_reflex_hint(ws_root, task_context=task_ctx)
         cap_hints = _build_and_record_capability_hints(ws_root, conv_id, newest_id, task_ctx, state)
         trail = format_compaction_trail(state, max_chars=_MAX_COMPACTION_TRAIL_CHARS)
         anchor_block = "\n\n".join(
-            part for part in (portfolio_anchor, ghost_hands_hint, cap_hints, trail) if part
+            part for part in (portfolio_anchor, ghost_hands_hint, portal_reflex_hint, cap_hints, trail) if part
         )
         final_text = _append_compaction_trail(rendered["text"], anchor_block, max_pcp_chars)
 

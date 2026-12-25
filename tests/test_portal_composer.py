@@ -1293,3 +1293,50 @@ def test_portal_composer_ast_static_invariants() -> None:
                 assert root in allowed_roots, (
                     f"Forbidden third-party import {node.module!r} at line {node.lineno}"
                 )
+
+
+def test_hook_portal_reflex_wiring_fast_and_fail_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify hooks emit concise 1-line [PORTAL-REFLEX] hints in <15ms and fail open."""
+    import importlib.util
+
+    _isolate_jev_env(monkeypatch)
+    repo = _make_brownfield_web_repo(tmp_path / "hook_reflex_repo")
+
+    for hook_name in ("session_start", "pcp_recovery_hook"):
+        hook_path = REPO_ROOT / "hooks" / f"{hook_name}.py"
+        spec = importlib.util.spec_from_file_location(f"_test_{hook_name}", hook_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # Warm load + cache
+        first = mod.build_portal_skill_reflex_hint(repo)
+        assert first.startswith("[PORTAL-REFLEX] ")
+        assert "\n" not in first
+        assert len(first) <= 220
+
+        # Warm latency strictly under 15ms median
+        timings_ms: list[float] = []
+        for _ in range(5):
+            t0 = time.perf_counter()
+            hint = mod.build_portal_skill_reflex_hint(repo)
+            timings_ms.append((time.perf_counter() - t0) * 1000.0)
+            assert hint == first
+        assert statistics.median(timings_ms) < 15.0
+
+        # Fail-open when repo is None or composer raises
+        assert mod.build_portal_skill_reflex_hint(None) == ""
+        fake_mod = type(
+            "_FakeComposer",
+            (),
+            {
+                "select_autonomic_skill_reflexes": staticmethod(
+                    lambda **_kw: (_ for _ in ()).throw(RuntimeError("boom"))
+                )
+            },
+        )()
+        monkeypatch.setattr(mod, "_load_portal_composer", lambda _fm=fake_mod: _fm)
+        assert mod.build_portal_skill_reflex_hint(repo) == ""
+

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import ipaddress
 import json
@@ -537,11 +538,15 @@ def write_capture_metadata(
         norm_codec = "jpeg"
 
     if (size_bytes is None or sha256 is None) and cap_path.is_file():
-        data = cap_path.read_bytes()
-        if size_bytes is None:
-            size_bytes = len(data)
-        if sha256 is None:
-            sha256 = hashlib.sha256(data).hexdigest()
+        try:
+            data = cap_path.read_bytes()
+        except OSError:
+            data = None
+        if data is not None:
+            if size_bytes is None:
+                size_bytes = len(data)
+            if sha256 is None:
+                sha256 = hashlib.sha256(data).hexdigest()
 
     now_dt = datetime.now(timezone.utc)
     expires_dt = now_dt + timedelta(hours=float(ttl_hours))
@@ -589,7 +594,19 @@ def enforce_capture_ring_buffer(
     ttl_seconds = float(ttl_hours) * 3600.0
     entries: list[dict[str, Any]] = []
 
-    for entry in resolved_root.iterdir():
+    try:
+        dir_entries = list(resolved_root.iterdir())
+    except OSError:
+        return {
+            "capture_root": str(resolved_root),
+            "evicted_expired": [],
+            "evicted_fifo": [],
+            "remaining_files": 0,
+            "remaining_bytes": 0,
+            "max_bytes": max_bytes_i,
+        }
+
+    for entry in dir_entries:
         if entry.is_symlink():
             continue
         if not entry.is_file():
@@ -752,7 +769,11 @@ def _validate_and_resolve_target(
         local_path = Path(urllib.request.url2pathname(parsed.path))
         resolved = local_path.resolve()
         if not resolved.is_file():
-            raise FileNotFoundError(f"Visual QA target file not found: {resolved}")
+            raise FileNotFoundError(
+                errno.ENOENT,
+                f"Visual QA target file not found: {resolved}",
+                str(resolved),
+            )
         return resolved.as_uri(), "file://local", resolved.name or "/", resolved
 
     if _EXPLICIT_SCHEME_RE.match(raw_target) and not _WINDOWS_DRIVE_RE.match(raw_target):
@@ -768,7 +789,11 @@ def _validate_and_resolve_target(
         if repo_candidate.is_file():
             candidate = repo_candidate
     if not candidate.is_file():
-        raise FileNotFoundError(f"Visual QA target file not found: {target}")
+        raise FileNotFoundError(
+            errno.ENOENT,
+            f"Visual QA target file not found: {target}",
+            str(candidate),
+        )
 
     resolved = candidate.resolve()
     route_pattern = resolved.name or "/"
@@ -1113,7 +1138,10 @@ def _capture_static_fallback(
     html_text = ""
     fetch_error: str | None = None
     if resolved_file is not None:
-        html_text = resolved_file.read_text(encoding="utf-8", errors="replace")
+        try:
+            html_text = resolved_file.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            fetch_error = f"{type(exc).__name__}: {exc}"
     else:
         opener = urllib.request.build_opener(_LoopbackOnlyRedirectHandler)
         try:

@@ -7,6 +7,21 @@ and fail-closed :class:`TierPolicy`).
 
 from __future__ import annotations
 
+from fractalpus.cul.choreographer import (
+    ChoreographyLaneSpec,
+    ChoreographyPlan,
+    ChoreographyPlanReport,
+    GhostTraceStep,
+    GhostTraceV2,
+    HUMAN_HANDOFF_REQUIRED,
+    LaneExecutionResult,
+    MultiAppChoreographer,
+    PROVENANCE_LIVE,
+    PROVENANCE_SYNTHETIC,
+    compute_dynamic_concurrency,
+    validate_capture_spec,
+    validate_native_executable_path,
+)
 from fractalpus.cul.element_store import (
     ElementRecord,
     ElementSearchHit,
@@ -213,4 +228,18 @@ __all__ = [
     "render_public_issue_markdown",
     "summarize_triage_queue",
     "write_draft_or_blocked",
+    # choreographer
+    "HUMAN_HANDOFF_REQUIRED",
+    "PROVENANCE_LIVE",
+    "PROVENANCE_SYNTHETIC",
+    "compute_dynamic_concurrency",
+    "validate_native_executable_path",
+    "validate_capture_spec",
+    "ChoreographyLaneSpec",
+    "ChoreographyPlan",
+    "LaneExecutionResult",
+    "GhostTraceStep",
+    "GhostTraceV2",
+    "ChoreographyPlanReport",
+    "MultiAppChoreographer",
 ]

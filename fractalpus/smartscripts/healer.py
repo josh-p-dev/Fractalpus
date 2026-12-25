@@ -1347,11 +1347,115 @@ def _parse_flag_hints(pairs: Sequence[str] | None) -> dict[str, str]:
     return hints
 
 
+_DEFAULT_STORE_DIR = ".ops/smartscripts"
+
+
+def _dedupe_cli_argv(argv: Sequence[str]) -> list[str]:
+    """Deduplicate forwarded single-value and toggle CLI flags before argparse.
+
+    Preserves repeatable flags (--input, --flag-hint) and positional arguments.
+    For --store-dir, preserves an explicit non-default value if a later token
+    is the default '.ops/smartscripts' appended by __main__._cmd_heal.
+    For --jev / --no-jev, last flag wins.
+    """
+    single_value_flags = {"--store-dir", "--sandbox", "--version"}
+    bool_flags = {"--json", "--dry-run"}
+    repeatable_flags = {"--input", "--flag-hint"}
+
+    positionals: list[str] = []
+    repeatable_tokens: list[str] = []
+    single_values: dict[str, str] = {}
+    seen_bools: dict[str, bool] = {}
+    jev_token: str | None = None
+
+    items = list(argv)
+    i = 0
+    while i < len(items):
+        tok = items[i]
+        if tok == "--":
+            positionals.extend(items[i:])
+            break
+
+        matched_single = False
+        for flag in single_value_flags:
+            if tok == flag and i + 1 < len(items):
+                val = items[i + 1]
+                i += 2
+                if (
+                    flag == "--store-dir"
+                    and flag in single_values
+                    and single_values[flag] != _DEFAULT_STORE_DIR
+                    and val == _DEFAULT_STORE_DIR
+                ):
+                    pass
+                else:
+                    single_values[flag] = val
+                matched_single = True
+                break
+            prefix = f"{flag}="
+            if tok.startswith(prefix):
+                val = tok[len(prefix) :]
+                i += 1
+                if (
+                    flag == "--store-dir"
+                    and flag in single_values
+                    and single_values[flag] != _DEFAULT_STORE_DIR
+                    and val == _DEFAULT_STORE_DIR
+                ):
+                    pass
+                else:
+                    single_values[flag] = val
+                matched_single = True
+                break
+        if matched_single:
+            continue
+
+        matched_repeat = False
+        for flag in repeatable_flags:
+            if tok == flag and i + 1 < len(items):
+                repeatable_tokens.extend([tok, items[i + 1]])
+                i += 2
+                matched_repeat = True
+                break
+            if tok.startswith(f"{flag}="):
+                repeatable_tokens.append(tok)
+                i += 1
+                matched_repeat = True
+                break
+        if matched_repeat:
+            continue
+
+        if tok in bool_flags:
+            seen_bools[tok] = True
+            i += 1
+            continue
+
+        if tok in {"--jev", "--no-jev"}:
+            jev_token = tok
+            i += 1
+            continue
+
+        positionals.append(tok)
+        i += 1
+
+    result: list[str] = list(positionals)
+    for flag in ("--store-dir", "--sandbox", "--version"):
+        if flag in single_values:
+            result.extend([flag, single_values[flag]])
+    result.extend(repeatable_tokens)
+    if jev_token is not None:
+        result.append(jev_token)
+    for flag in ("--dry-run", "--json"):
+        if seen_bools.get(flag):
+            result.append(flag)
+    return result
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     from fractalpus.smartscripts.runtime import SmartScriptRuntime
 
     parser = argparse.ArgumentParser(
-        prog="python -m fractalpus.smartscripts.healer",
+        prog="fractalpus smartscripts healer",
         description="Run a SmartScript with SelfHealingEngine enabled.",
     )
     parser.add_argument("skill_id", help="Skill ID to run and heal.")
@@ -1386,14 +1490,34 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Flag replacement hint OLD=NEW (repeatable).",
     )
     parser.add_argument(
+        "--jev",
+        action="store_true",
+        dest="jev",
+        default=True,
+        help="Enable hosted Jev vision drift resolver (default: enabled).",
+    )
+    parser.add_argument(
+        "--no-jev",
+        action="store_false",
+        dest="jev",
+        help="Disable hosted Jev vision drift resolver.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Run without mutating or auto-healing the skill.",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         default=False,
         help="Emit machine-readable JSON output.",
     )
 
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
     try:
-        args = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
+        args = parser.parse_args(_dedupe_cli_argv(raw_argv))
     except SystemExit as exc:
         code = exc.code
         return int(code) if isinstance(code, int) else 2
@@ -1418,7 +1542,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     else:
         resolved_store_dir = (
-            args.store_dir if args.store_dir is not None else ".ops/smartscripts"
+            args.store_dir if args.store_dir is not None else _DEFAULT_STORE_DIR
         )
 
     merged_hints: dict[str, str] = {}
@@ -1434,17 +1558,46 @@ def main(argv: Sequence[str] | None = None) -> int:
     merged_hints.update(cli_hints)
     repair_callback: RepairStrategy | None = build_fleet_repair_callback(merged_hints)
 
+    drift_resolver: Any = None
+    if args.jev:
+        try:
+            drift_resolver = build_hosted_jev_drift_resolver()
+        except Exception:
+            drift_resolver = None
+
     engine = SelfHealingEngine(
         flag_hints=merged_hints,
         repair_callback=repair_callback,
+        drift_resolver=drift_resolver,
     )
     runtime = SmartScriptRuntime(store_dir=resolved_store_dir, healer=engine)
-    receipt = runtime.run(
-        args.skill_id,
-        inputs,
-        version=args.version,
-        auto_heal=True,
-    )
+    try:
+        receipt = runtime.run(
+            args.skill_id,
+            inputs,
+            version=args.version,
+            auto_heal=not args.dry_run,
+            dry_run=args.dry_run,
+        )
+    except (FileNotFoundError, KeyError, ValueError) as exc:
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "skill_id": args.skill_id,
+                        "dry_run": bool(args.dry_run),
+                        "healed": False,
+                        "success": False,
+                        "status": "not_found",
+                        "error": str(exc),
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 1
 
     if args.json:
         print(json.dumps(receipt.to_dict(), indent=2, sort_keys=True, default=str))

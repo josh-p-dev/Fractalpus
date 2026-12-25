@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import inspect
+import io
 import json
 import sys
 from pathlib import Path
@@ -102,18 +105,52 @@ def _strip_leading_dashdash(argv: Sequence[str] | None) -> list[str]:
     return items
 
 
-def _emit_output(payload: Any, *, as_json: bool, summary: str | None = None) -> None:
+def _emit_output(
+    payload: Any,
+    *,
+    as_json: bool,
+    summary: str | None = None,
+    verb: str | None = None,
+    ok: bool = True,
+    envelope: bool = True,
+) -> None:
     if as_json:
-        print(json.dumps(payload, indent=2, sort_keys=True, default=str))
+        if not envelope:
+            print(json.dumps(payload, indent=2, sort_keys=True, default=str))
+            return
+        env: dict[str, Any] = {
+            "schema": "fractalpus.ss.v1",
+            "verb": verb or "unknown",
+            "ok": bool(ok),
+            "data": payload,
+        }
+        if isinstance(payload, dict):
+            # Preserve legacy top-level keys without clobbering envelope fields.
+            out = {k: v for k, v in payload.items() if k not in env}
+            out.update(env)
+        else:
+            out = env
+        print(json.dumps(out, indent=2, sort_keys=True, default=str))
     elif summary is not None:
         print(summary)
     else:
         print(json.dumps(payload, indent=2, sort_keys=True, default=str))
 
 
-def _emit_error(message: str, *, as_json: bool) -> None:
+def _emit_error(
+    message: str,
+    *,
+    as_json: bool,
+    verb: str | None = None,
+) -> None:
     if as_json:
-        print(json.dumps({"error": message}, sort_keys=True))
+        envelope = {
+            "schema": "fractalpus.ss.v1",
+            "verb": verb or "unknown",
+            "ok": False,
+            "error": message,
+        }
+        print(json.dumps(envelope, sort_keys=True))
     else:
         print(f"error: {message}", file=sys.stderr)
 
@@ -121,7 +158,7 @@ def _emit_error(message: str, *, as_json: bool) -> None:
 def _cmd_record(args: argparse.Namespace) -> int:
     cmd = _strip_leading_dashdash(args.cmd)
     if not cmd:
-        _emit_error("record requires a command after --", as_json=args.json)
+        _emit_error("record requires a command after --", as_json=args.json, verb="record")
         return 2
     inputs = _parse_inputs(args.input)
     with TrajectoryRecorder(
@@ -137,7 +174,7 @@ def _cmd_record(args: argparse.Namespace) -> int:
         f"trajectory_id={trajectory.trajectory_id} "
         f"exit_code={step.exit_code} succeeded={step.succeeded}"
     )
-    _emit_output(payload, as_json=args.json, summary=summary)
+    _emit_output(payload, as_json=args.json, summary=summary, verb="record", ok=step.succeeded)
     return 0 if step.succeeded else 1
 
 
@@ -151,14 +188,14 @@ def _cmd_record_start(args: argparse.Namespace) -> int:
     )
     session_id = result.get("session_id", "") if isinstance(result, dict) else str(result)
     summary = f"started session={session_id} workflow={args.workflow}"
-    _emit_output(result, as_json=args.json, summary=summary)
+    _emit_output(result, as_json=args.json, summary=summary, verb="record-start", ok=True)
     return 0
 
 
 def _cmd_record_step(args: argparse.Namespace) -> int:
     cmd = _strip_leading_dashdash(args.cmd)
     if not cmd:
-        _emit_error("record-step requires a command after --", as_json=args.json)
+        _emit_error("record-step requires a command after --", as_json=args.json, verb="record-step")
         return 2
     step = append_session_step(
         args.session,
@@ -170,7 +207,7 @@ def _cmd_record_step(args: argparse.Namespace) -> int:
         f"session={args.session} step={step.step_index} "
         f"exit_code={step.exit_code} succeeded={step.succeeded}"
     )
-    _emit_output(payload, as_json=args.json, summary=summary)
+    _emit_output(payload, as_json=args.json, summary=summary, verb="record-step", ok=step.succeeded)
     return 0 if step.succeeded else 1
 
 
@@ -182,7 +219,7 @@ def _cmd_record_finish(args: argparse.Namespace) -> int:
         f"trajectory_id={trajectory.trajectory_id} "
         f"steps={len(trajectory.steps)}"
     )
-    _emit_output(payload, as_json=args.json, summary=summary)
+    _emit_output(payload, as_json=args.json, summary=summary, verb="record-finish", ok=True)
     return 0
 
 
@@ -198,7 +235,7 @@ def _cmd_compile(args: argparse.Namespace) -> int:
     workflow = getattr(args, "workflow", None)
 
     if not workflow and not motif_id:
-        _emit_error("compile requires --workflow or --motif-id", as_json=args.json)
+        _emit_error("compile requires --workflow or --motif-id", as_json=args.json, verb="compile")
         return 2
 
     if motif_id:
@@ -330,7 +367,7 @@ def _cmd_compile(args: argparse.Namespace) -> int:
             f"compiled motif_id={motif_id} skill_id={skill_id} "
             f"script={v1_script_path}"
         )
-        _emit_output(payload, as_json=args.json, summary=summary)
+        _emit_output(payload, as_json=args.json, summary=summary, verb="compile", ok=True)
         return 0
 
     compiler = SmartScriptCompiler(
@@ -386,7 +423,7 @@ def _cmd_compile(args: argparse.Namespace) -> int:
         f"compiled skill_id={manifest.skill_id} version={manifest.version} "
         f"steps={len(manifest.steps)} script={script_path}"
     )
-    _emit_output(payload, as_json=args.json, summary=summary)
+    _emit_output(payload, as_json=args.json, summary=summary, verb="compile", ok=True)
     return 0
 
 
@@ -406,7 +443,7 @@ def _cmd_mine(args: argparse.Namespace) -> int:
     try:
         from . import miner as miner_mod
     except ImportError as exc:
-        _emit_error(f"miner unavailable: {exc}", as_json=args.json)
+        _emit_error(f"miner unavailable: {exc}", as_json=args.json, verb="mine")
         return 1
 
     result = miner_mod.mine_traces(
@@ -426,7 +463,7 @@ def _cmd_mine(args: argparse.Namespace) -> int:
             if admitted and isinstance(admitted[0], dict) and "motif_id" in admitted[0]:
                 result.setdefault("motif_id", admitted[0]["motif_id"])
     summary = f"mined motifs from {args.traces}"
-    _emit_output(result, as_json=args.json, summary=summary)
+    _emit_output(result, as_json=args.json, summary=summary, verb="mine", ok=True)
     return 0
 
 
@@ -435,7 +472,7 @@ def _cmd_shadow_verify(args: argparse.Namespace) -> int:
     try:
         from . import runtime as runtime_mod
     except ImportError as exc:
-        _emit_error(f"runtime unavailable: {exc}", as_json=args.json)
+        _emit_error(f"runtime unavailable: {exc}", as_json=args.json, verb="shadow-verify")
         return 1
 
     fixtures: list[dict[str, Any]] | None = None
@@ -456,7 +493,7 @@ def _cmd_shadow_verify(args: argparse.Namespace) -> int:
     )
     ok = bool(result.get("verified", result.get("ok", result.get("passed", False)))) if isinstance(result, dict) else bool(result)
     summary = f"shadow-verify skill_id={args.skill_id} ok={ok}"
-    _emit_output(result, as_json=args.json, summary=summary)
+    _emit_output(result, as_json=args.json, summary=summary, verb="shadow-verify", ok=ok)
     return 0 if ok else 1
 
 
@@ -480,7 +517,7 @@ def _cmd_list(args: argparse.Namespace) -> int:
             wf = skill.get("workflow_name", "")
             lines.append(f"{sid} (v{ver}) {wf}".strip())
         summary = "\n".join(lines)
-    _emit_output(skills, as_json=args.json, summary=summary)
+    _emit_output(skills, as_json=args.json, summary=summary, verb="list", ok=True)
     return 0
 
 
@@ -503,13 +540,13 @@ def _cmd_status(args: argparse.Namespace) -> int:
             f"status skill_id={manifest.skill_id} version={manifest.version} "
             f"integrity_ok={integrity_ok}"
         )
-        _emit_output(payload, as_json=args.json, summary=summary)
+        _emit_output(payload, as_json=args.json, summary=summary, verb="status", ok=integrity_ok)
         return 0 if integrity_ok else 1
 
     skills = store.list_skills()
     payload = {"store_dir": store_dir, "count": len(skills), "skills": skills}
     summary = f"store={store_dir} skills={len(skills)}"
-    _emit_output(payload, as_json=args.json, summary=summary)
+    _emit_output(payload, as_json=args.json, summary=summary, verb="status", ok=True)
     return 0
 
 
@@ -518,7 +555,7 @@ def _cmd_reverify(args: argparse.Namespace) -> int:
     try:
         from . import runtime as runtime_mod
     except ImportError as exc:
-        _emit_error(f"runtime unavailable: {exc}", as_json=args.json)
+        _emit_error(f"runtime unavailable: {exc}", as_json=args.json, verb="reverify")
         return 1
 
     reverify_fn = getattr(runtime_mod, "reverify_skill", None) or getattr(runtime_mod, "reverify", None)
@@ -531,7 +568,7 @@ def _cmd_reverify(args: argparse.Namespace) -> int:
             current_version=args.current_version,
         )
         summary = f"reverify skill_id={args.skill_id or 'all'}"
-        _emit_output(result, as_json=args.json, summary=summary)
+        _emit_output(result, as_json=args.json, summary=summary, verb="reverify", ok=True)
         return 0
 
     store = SmartScriptStore(store_dir)
@@ -546,7 +583,7 @@ def _cmd_reverify(args: argparse.Namespace) -> int:
         results.append({"skill_id": sid, "version": manifest.version, "integrity_ok": ok, "message": msg})
     payload = {"results": results, "all_ok": all_ok}
     summary = f"reverify count={len(results)} all_ok={all_ok}"
-    _emit_output(payload, as_json=args.json, summary=summary)
+    _emit_output(payload, as_json=args.json, summary=summary, verb="reverify", ok=all_ok)
     return 0 if all_ok else 1
 
 
@@ -555,7 +592,7 @@ def _cmd_graduate(args: argparse.Namespace) -> int:
     try:
         from . import graduation as grad_mod
     except ImportError as exc:
-        _emit_error(f"graduation unavailable: {exc}", as_json=args.json)
+        _emit_error(f"graduation unavailable: {exc}", as_json=args.json, verb="graduate")
         return 1
 
     result = grad_mod.prepare_graduation(
@@ -569,23 +606,24 @@ def _cmd_graduate(args: argparse.Namespace) -> int:
         f"graduate skill_id={args.skill_id} eligible={eligible} "
         f"dry_run={args.dry_run} open_pr={args.open_pr}"
     )
-    _emit_output(result, as_json=args.json, summary=summary)
+    _emit_output(result, as_json=args.json, summary=summary, verb="graduate", ok=eligible)
     return 0 if eligible else 1
 
 
 def _cmd_retire(args: argparse.Namespace) -> int:
     store_dir = _resolve_store_dir(args.store_dir, getattr(args, "sandbox", None))
-    store = SmartScriptStore(store_dir)
-    retire_fn = getattr(store, "retire", None)
-    if retire_fn is not None:
-        result = retire_fn(args.skill_id, reason=args.reason)
-        summary = f"retired skill_id={args.skill_id} reason={args.reason}"
-        _emit_output(result, as_json=args.json, summary=summary)
-        return 0
+    from . import runtime as runtime_mod
 
-    result = {"skill_id": args.skill_id, "retired": False, "reason": args.reason, "error": "store.retire not implemented"}
-    _emit_output(result, as_json=args.json, summary=f"retire unavailable for {args.skill_id}")
-    return 1
+    result = runtime_mod.retire_skill(
+        args.skill_id,
+        store_dir=store_dir,
+        reason=args.reason,
+    )
+    retired = bool(result.get("retired")) if isinstance(result, dict) else False
+    reason = result.get("reason", args.reason) if isinstance(result, dict) else args.reason
+    summary = f"retire skill_id={args.skill_id} retired={retired} reason={reason}"
+    _emit_output(result, as_json=args.json, summary=summary, verb="retire", ok=retired)
+    return 0 if retired else 1
 
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
@@ -607,7 +645,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         f"workflow={manifest.workflow_name} steps={len(manifest.steps)} "
         f"integrity_ok={integrity_ok} ({integrity_msg})"
     )
-    _emit_output(payload, as_json=args.json, summary=summary)
+    _emit_output(payload, as_json=args.json, summary=summary, verb="inspect", ok=integrity_ok)
     return 0 if integrity_ok else 1
 
 
@@ -670,6 +708,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
             deopt_payload,
             as_json=args.json,
             summary=f"{bailout_kind} skill_id={receipt.skill_id} version={receipt.version}",
+            verb="run",
+            ok=False,
         )
         return 1
     summary = (
@@ -677,7 +717,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         f"success={receipt.success} healed={receipt.healed} "
         f"latency_ms={receipt.latency_ms:.1f} tokens_used={receipt.tokens_used}"
     )
-    _emit_output(payload, as_json=args.json, summary=summary)
+    _emit_output(payload, as_json=args.json, summary=summary, verb="run", ok=receipt.success)
     return 0 if receipt.success else 1
 
 
@@ -692,30 +732,293 @@ def _cmd_rollback(args: argparse.Namespace) -> int:
         f"rolled back skill_id={args.skill_id} to_version={args.to_version} "
         f"reason={args.reason}"
     )
-    _emit_output(result, as_json=args.json, summary=summary)
+    _emit_output(result, as_json=args.json, summary=summary, verb="rollback", ok=True)
     return 0
 
 
 def _cmd_stats(args: argparse.Namespace) -> int:
     runtime = SmartScriptRuntime(store_dir=_resolve_store_dir(args.store_dir, getattr(args, "sandbox", None)))
     stats = runtime.get_stats()
-    _emit_output(stats, as_json=args.json)
+    _emit_output(stats, as_json=args.json, verb="stats", ok=True)
     return 0
 
 
 def _cmd_heal(args: argparse.Namespace) -> int:
-    rest = list(getattr(args, "rest", []))
-    if not rest and getattr(args, "skill_id", None):
-        rest.append(args.skill_id)
-    if getattr(args, "store_dir", None):
-        rest.extend(["--store-dir", args.store_dir])
-    if getattr(args, "jev", None) is True:
-        rest.append("--jev")
-    elif getattr(args, "jev", None) is False:
-        rest.append("--no-jev")
-    if getattr(args, "json", False) and "--json" not in rest:
-        rest.append("--json")
-    return healer_main(rest)
+    sandbox = getattr(args, "sandbox", None)
+    store_dir = _resolve_store_dir(getattr(args, "store_dir", None), sandbox)
+    raw_rest = list(getattr(args, "rest", []))
+    skill_id: str | None = getattr(args, "skill_id", None)
+
+    rest_no_jev = False
+    rest_jev = False
+    rest_dry_run = False
+    rest_json = False
+    deduped_rest: list[str] = []
+    idx = 0
+    while idx < len(raw_rest):
+        tok = raw_rest[idx]
+        if tok == "--store-dir" and idx + 1 < len(raw_rest):
+            idx += 2
+            continue
+        if tok.startswith("--store-dir="):
+            idx += 1
+            continue
+        if tok == "--sandbox" and idx + 1 < len(raw_rest):
+            if sandbox is None:
+                sandbox = raw_rest[idx + 1]
+                store_dir = _resolve_store_dir(getattr(args, "store_dir", None), sandbox)
+            idx += 2
+            continue
+        if tok.startswith("--sandbox="):
+            if sandbox is None:
+                sandbox = tok.split("=", 1)[1]
+                store_dir = _resolve_store_dir(getattr(args, "store_dir", None), sandbox)
+            idx += 1
+            continue
+        if tok == "--jev":
+            rest_jev = True
+            idx += 1
+            continue
+        if tok == "--no-jev":
+            rest_no_jev = True
+            idx += 1
+            continue
+        if tok == "--dry-run":
+            rest_dry_run = True
+            idx += 1
+            continue
+        if tok == "--json":
+            rest_json = True
+            idx += 1
+            continue
+        deduped_rest.append(tok)
+        idx += 1
+
+    if getattr(args, "jev", None) is False or rest_no_jev:
+        use_jev = False
+    elif getattr(args, "jev", None) is True or rest_jev:
+        use_jev = True
+    else:
+        use_jev = True
+
+    dry_run = bool(getattr(args, "dry_run", False)) or rest_dry_run
+    as_json = bool(getattr(args, "json", False)) or rest_json
+
+    if skill_id and (not deduped_rest or deduped_rest[0] != skill_id):
+        deduped_rest.insert(0, skill_id)
+
+    try:
+        healer_src = inspect.getsource(healer_main)
+    except Exception:
+        healer_src = ""
+    supports_dry_run = "--dry-run" in healer_src
+    supports_jev = "--jev" in healer_src
+    supports_no_jev = "--no-jev" in healer_src
+
+    if dry_run and not supports_dry_run:
+        found = False
+        if skill_id:
+            try:
+                store = SmartScriptStore(store_dir)
+                found = store.skill_dir(skill_id).is_dir()
+            except Exception:
+                found = False
+        if not skill_id or not found:
+            payload = {
+                "skill_id": skill_id,
+                "dry_run": True,
+                "healed": False,
+                "jev_enabled": use_jev,
+                "reason": "skill_not_found",
+            }
+            _emit_output(
+                payload,
+                as_json=as_json,
+                summary=f"heal dry-run skill_id={skill_id} found=False",
+                verb="heal",
+                ok=False,
+            )
+            return 1
+        payload = {
+            "skill_id": skill_id,
+            "dry_run": True,
+            "healed": False,
+            "jev_enabled": use_jev,
+            "reason": "dry_run_ok",
+            "store_dir": store_dir,
+        }
+        _emit_output(
+            payload,
+            as_json=as_json,
+            summary=f"heal dry-run skill_id={skill_id} found=True store={store_dir}",
+            verb="heal",
+            ok=True,
+        )
+        return 0
+
+    forwarded: list[str] = list(deduped_rest)
+    forwarded.extend(["--store-dir", store_dir])
+    if sandbox is not None:
+        forwarded.extend(["--sandbox", sandbox])
+    if use_jev and supports_jev:
+        forwarded.append("--jev")
+    elif not use_jev and supports_no_jev:
+        forwarded.append("--no-jev")
+    if dry_run and supports_dry_run:
+        forwarded.append("--dry-run")
+    if as_json:
+        forwarded.append("--json")
+
+    if as_json:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = int(healer_main(forwarded))
+        raw = buf.getvalue().strip()
+        if raw:
+            try:
+                parsed: Any = json.loads(raw)
+            except json.JSONDecodeError:
+                parsed = {"raw_output": raw}
+        else:
+            parsed = {"skill_id": skill_id, "healed": rc == 0}
+        if isinstance(parsed, dict):
+            if skill_id is not None:
+                parsed.setdefault("skill_id", skill_id)
+            if dry_run:
+                parsed.setdefault("dry_run", True)
+            parsed.setdefault("jev_enabled", use_jev)
+            if not parsed.get("reason"):
+                err_details = parsed.get("error_details")
+                err_msg = str(err_details.get("message", "")) if isinstance(err_details, dict) else ""
+                if "FileNotFoundError" in err_msg or "not found" in err_msg.lower():
+                    parsed["reason"] = "skill_not_found"
+                elif parsed.get("fallback_reason"):
+                    parsed["reason"] = str(parsed["fallback_reason"])
+        _emit_output(parsed, as_json=True, verb="heal", ok=(rc == 0))
+        return rc
+
+    return int(healer_main(forwarded))
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    store_dir = _resolve_store_dir(args.store_dir, getattr(args, "sandbox", None))
+    store_path = Path(store_dir)
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    store_exists = store_path.exists()
+    store_readable = False
+    if store_exists:
+        try:
+            list(store_path.iterdir())
+            store_readable = True
+        except OSError as exc:
+            errors.append(f"store_dir unreadable: {exc}")
+    else:
+        warnings.append(f"store_dir does not exist: {store_dir}")
+
+    skills: list[dict[str, Any]] = []
+    if store_readable:
+        try:
+            store = SmartScriptStore(store_dir)
+            skills = store.list_skills()
+        except Exception as exc:
+            errors.append(f"failed to list skills: {exc}")
+
+    health_counts: dict[str, int] = {}
+    integrity_results: list[dict[str, Any]] = []
+    if store_readable:
+        store = SmartScriptStore(store_dir)
+        for skill in skills:
+            sid = str(skill.get("skill_id") or "")
+            hstate = str(skill.get("health_state") or skill.get("state") or "unknown").lower()
+            health_counts[hstate] = health_counts.get(hstate, 0) + 1
+            if not sid:
+                continue
+            try:
+                manifest, _, script_path = store.load_manifest(sid)
+                ok_int, msg = manifest.verify_integrity(script_path)
+                integrity_results.append({"skill_id": sid, "ok": bool(ok_int), "message": msg})
+                if not ok_int:
+                    errors.append(f"integrity failed for {sid}: {msg}")
+            except Exception as exc:
+                integrity_results.append({"skill_id": sid, "ok": False, "message": str(exc)})
+                errors.append(f"integrity check error for {sid}: {exc}")
+
+    index_path = store_path / "capability_index.json"
+    index_info: dict[str, Any] = {
+        "path": str(index_path),
+        "exists": index_path.is_file(),
+        "valid_json": False,
+        "schema": None,
+        "skill_count": None,
+        "stale": None,
+    }
+    if index_path.is_file():
+        try:
+            idx_data = json.loads(index_path.read_text(encoding="utf-8"))
+            if isinstance(idx_data, dict):
+                index_info["valid_json"] = True
+                index_info["schema"] = idx_data.get("schema")
+                idx_skills = idx_data.get("skills")
+                if isinstance(idx_skills, (list, dict)):
+                    index_info["skill_count"] = len(idx_skills)
+                    index_info["stale"] = len(idx_skills) != len(skills)
+            else:
+                errors.append("capability_index.json is not a JSON object")
+        except (OSError, json.JSONDecodeError) as exc:
+            errors.append(f"capability_index.json invalid: {exc}")
+    else:
+        if skills:
+            warnings.append("capability_index.json missing while store has skills")
+        else:
+            warnings.append("capability_index.json missing (empty store)")
+
+    wal_path = store_path / "trajectories.wal.jsonl"
+    ledger_files: list[str] = []
+    if store_readable:
+        try:
+            ledger_files = sorted(
+                p.name
+                for p in store_path.iterdir()
+                if p.is_file() and "ledger" in p.name.lower()
+            )
+        except OSError:
+            ledger_files = []
+
+    deferred_write_failures: Any = None
+    try:
+        from . import recorder as recorder_mod
+
+        fn = getattr(recorder_mod, "get_deferred_write_failures", None)
+        if callable(fn):
+            deferred_write_failures = fn()
+        elif hasattr(recorder_mod, "deferredWriteFailures"):
+            deferred_write_failures = getattr(recorder_mod, "deferredWriteFailures")
+    except Exception:
+        deferred_write_failures = None
+
+    ok = len(errors) == 0
+    payload: dict[str, Any] = {
+        "store_dir": store_dir,
+        "store_exists": store_exists,
+        "store_readable": store_readable,
+        "skill_count": len(skills),
+        "health_counts": health_counts,
+        "capability_index": index_info,
+        "integrity": integrity_results,
+        "wal_exists": wal_path.is_file(),
+        "ledger_files": ledger_files,
+        "deferred_write_failures": deferred_write_failures,
+        "warnings": warnings,
+        "errors": errors,
+    }
+    summary = (
+        f"doctor store={store_dir} skills={len(skills)} "
+        f"errors={len(errors)} warnings={len(warnings)} ok={ok}"
+    )
+    _emit_output(payload, as_json=args.json, summary=summary, verb="doctor", ok=ok)
+    return 0 if ok else 1
 
 
 def _cmd_breakers(args: argparse.Namespace) -> int:
@@ -763,7 +1066,14 @@ def _cmd_fleet_list(args: argparse.Namespace) -> int:
             wf = skill.get("workflow_name", "")
             lines.append(f"{sid} (v{ver}) {wf}".strip())
         summary = "\n".join(lines)
-    _emit_output(skills, as_json=args.json, summary=summary)
+    _emit_output(
+        skills,
+        as_json=args.json,
+        summary=summary,
+        verb="fleet list",
+        ok=True,
+        envelope=False,
+    )
     return 0
 
 
@@ -772,7 +1082,7 @@ def _cmd_fleet_materialize(args: argparse.Namespace) -> int:
     try:
         from .fleet_ops import materialize_fleet_scripts  # type: ignore[import-not-found]
     except ImportError as exc:
-        _emit_error(f"fleet_ops unavailable: {exc}", as_json=args.json)
+        _emit_error(f"fleet_ops unavailable: {exc}", as_json=args.json, verb="fleet materialize")
         return 1
 
     result = materialize_fleet_scripts(
@@ -781,7 +1091,7 @@ def _cmd_fleet_materialize(args: argparse.Namespace) -> int:
         overwrite=args.overwrite,
     )
     summary = f"materialized fleet smartscripts into {store_dir}"
-    _emit_output(result, as_json=args.json, summary=summary)
+    _emit_output(result, as_json=args.json, summary=summary, verb="fleet materialize", ok=True)
     return 0
 
 
@@ -795,8 +1105,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     parser = argparse.ArgumentParser(
-        prog="python -m fractalpus.smartscripts",
-        description="Fractalpus SmartScripts Engine CLI.",
+        prog="fractalpus smartscripts",
+        description=(
+            "Fractalpus SmartScripts Engine CLI (alias: ss).\n\n"
+            "Core verbs: list (catalog), run, heal, doctor, retire, forge"
+        ),
+        epilog=(
+            "Examples:\n"
+            "  ss list --json\n"
+            "  ss run <skill_id>\n"
+            "  ss heal <skill_id> --dry-run\n"
+            "  ss doctor --json\n"
+            "  ss retire <skill_id> --reason deprecated\n"
+            "  ss forge mine|compile|shadow-verify|graduate|inspect"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
         parents=[json_parent],
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -959,6 +1282,7 @@ def build_parser() -> argparse.ArgumentParser:
     # list
     p_list = subparsers.add_parser(
         "list",
+        aliases=["catalog"],
         help="List compiled SmartScripts in the store.",
         parents=[json_parent],
     )
@@ -1136,11 +1460,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_heal.add_argument("skill_id", nargs="?", default=None, help="Skill ID to heal.")
     p_heal.add_argument("--store-dir", default=DEFAULT_STORE_DIR, help="SmartScript store directory.")
+    p_heal.add_argument("--sandbox", default=None, help="Optional sandbox repo root path.")
+    p_heal.add_argument("--dry-run", action="store_true", default=False, help="Preview heal without mutating.")
     heal_jev_group = p_heal.add_mutually_exclusive_group()
     heal_jev_group.add_argument("--jev", dest="jev", action="store_true", default=None, help="Enable JEV healing.")
     heal_jev_group.add_argument("--no-jev", dest="jev", action="store_false", default=None, help="Disable JEV healing.")
     p_heal.add_argument("rest", nargs=argparse.REMAINDER)
     p_heal.set_defaults(func=_cmd_heal)
+
+    # doctor
+    p_doctor = subparsers.add_parser(
+        "doctor",
+        help="Run health and integrity diagnostics on the SmartScript store.",
+        parents=[json_parent],
+    )
+    p_doctor.add_argument("--store-dir", default=DEFAULT_STORE_DIR, help="SmartScript store directory.")
+    p_doctor.add_argument("--sandbox", default=None, help="Optional sandbox repo root path.")
+    p_doctor.set_defaults(func=_cmd_doctor)
 
     # reverify
     p_reverify = subparsers.add_parser(
@@ -1175,8 +1511,94 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_retire.add_argument("skill_id", help="Skill ID to retire.")
     p_retire.add_argument("--store-dir", default=DEFAULT_STORE_DIR, help="SmartScript store directory.")
+    p_retire.add_argument("--sandbox", default=None, help="Optional sandbox repo root path.")
     p_retire.add_argument("--reason", default="operator_retired", help="Retirement reason string.")
     p_retire.set_defaults(func=_cmd_retire)
+
+    # forge
+    p_forge = subparsers.add_parser(
+        "forge",
+        help="Forge SmartScripts (mine, compile, shadow-verify, graduate, inspect).",
+        parents=[json_parent],
+    )
+    forge_subparsers = p_forge.add_subparsers(dest="forge_command", required=True)
+
+    p_f_mine = forge_subparsers.add_parser(
+        "mine",
+        help="Mine recurring motifs from execution traces.",
+        parents=[json_parent],
+    )
+    p_f_mine.add_argument("--traces", default=DEFAULT_WAL_PATH, help="Traces/WAL JSONL path.")
+    p_f_mine.add_argument("--cursor", default=None, help="Optional cursor state path.")
+    p_f_mine.add_argument("--store-dir", default=DEFAULT_STORE_DIR, help="SmartScript store directory.")
+    p_f_mine.add_argument("--sandbox", default=None, help="Optional sandbox repo root path.")
+    p_f_mine.add_argument("--min-support", type=int, default=2, help="Minimum motif support count.")
+    p_f_mine.add_argument("--min-success", type=float, default=0.8, help="Minimum motif success rate.")
+    p_f_mine.add_argument("--max-freedom", type=float, default=0.35, help="Maximum behavior freedom threshold.")
+    f_jev_group = p_f_mine.add_mutually_exclusive_group()
+    f_jev_group.add_argument("--jev", action="store_true", default=False, help="Enable JEV scoring.")
+    f_jev_group.add_argument("--no-jev", action="store_true", default=False, help="Disable JEV scoring.")
+    p_f_mine.set_defaults(func=_cmd_mine)
+
+    p_f_compile = forge_subparsers.add_parser(
+        "compile",
+        aliases=["compose"],
+        help="Compile recorded trajectories or a motif into a SmartScript.",
+        parents=[json_parent],
+    )
+    p_f_compile.add_argument("--workflow", default=None, help="Workflow name.")
+    p_f_compile.add_argument("--motif-id", default=None, help="Mined motif ID to compile.")
+    p_f_compile.add_argument("--wal", default=DEFAULT_WAL_PATH, help="WAL JSONL path.")
+    p_f_compile.add_argument("--out-dir", default=None, help="Output store directory.")
+    p_f_compile.add_argument("--store-dir", default=DEFAULT_STORE_DIR, help="SmartScript store directory.")
+    p_f_compile.add_argument("--sandbox", default=None, help="Optional sandbox repo root path.")
+    f_prov_group = p_f_compile.add_mutually_exclusive_group()
+    f_prov_group.add_argument("--require-live", action="store_true", default=False, help="Require live provenance.")
+    f_prov_group.add_argument("--allow-synthetic", action="store_true", default=False, help="Allow synthetic provenance.")
+    p_f_compile.add_argument("--min-runs", type=int, default=2, help="Minimum verified runs required.")
+    p_f_compile.add_argument("--precondition", action="append", default=[], metavar="SPEC", help="Precondition spec.")
+    p_f_compile.add_argument("--postcondition", action="append", default=[], metavar="SPEC", help="Postcondition spec.")
+    p_f_compile.set_defaults(func=_cmd_compile)
+
+    p_f_shadow = forge_subparsers.add_parser(
+        "shadow-verify",
+        aliases=["qualify"],
+        help="Shadow-verify a compiled SmartScript before activation.",
+        parents=[json_parent],
+    )
+    p_f_shadow.add_argument("skill_id", help="Skill ID to shadow-verify.")
+    p_f_shadow.add_argument("--store-dir", default=DEFAULT_STORE_DIR, help="SmartScript store directory.")
+    p_f_shadow.add_argument("--sandbox", default=None, help="Optional sandbox repo root path.")
+    p_f_shadow.add_argument("--version", type=int, default=None, help="Specific version number.")
+    p_f_shadow.add_argument("--fixtures", default=None, help="Optional fixtures JSON path.")
+    p_f_shadow.add_argument("--auto-activate", action="store_true", default=False, help="Activate on pass.")
+    p_f_shadow.add_argument("--allow-synthetic", action="store_true", default=False, help="Allow synthetic provenance.")
+    p_f_shadow.add_argument("--skip-shadowing", action="store_true", default=False, help="Skip shadow execution.")
+    p_f_shadow.set_defaults(func=_cmd_shadow_verify)
+
+    p_f_grad = forge_subparsers.add_parser(
+        "graduate",
+        aliases=["promote"],
+        help="Graduate a verified SmartScript.",
+        parents=[json_parent],
+    )
+    p_f_grad.add_argument("skill_id", help="Skill ID to graduate.")
+    p_f_grad.add_argument("--store-dir", default=DEFAULT_STORE_DIR, help="SmartScript store directory.")
+    p_f_grad.add_argument("--sandbox", default=None, help="Optional sandbox repo root path.")
+    p_f_grad.add_argument("--dry-run", action="store_true", default=False, help="Preview graduation without writing.")
+    p_f_grad.add_argument("--open-pr", action="store_true", default=False, help="Open a PR for graduated script.")
+    p_f_grad.set_defaults(func=_cmd_graduate)
+
+    p_f_inspect = forge_subparsers.add_parser(
+        "inspect",
+        help="Inspect a SmartScript manifest and verify integrity.",
+        parents=[json_parent],
+    )
+    p_f_inspect.add_argument("skill_id", help="Skill ID to inspect.")
+    p_f_inspect.add_argument("--store-dir", default=DEFAULT_STORE_DIR, help="SmartScript store directory.")
+    p_f_inspect.add_argument("--sandbox", default=None, help="Optional sandbox repo root path.")
+    p_f_inspect.add_argument("--version", type=int, default=None, help="Specific version number.")
+    p_f_inspect.set_defaults(func=_cmd_inspect)
 
     # breakers
     p_breakers = subparsers.add_parser(
@@ -1271,12 +1693,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return int(args.func(args))
     except ValueError as exc:
         if "Invalid --input" in str(exc):
-            _emit_error(str(exc), as_json=args.json)
+            _emit_error(str(exc), as_json=args.json, verb=getattr(args, "command", None))
             return 2
-        _emit_error(str(exc), as_json=args.json)
+        _emit_error(str(exc), as_json=args.json, verb=getattr(args, "command", None))
         return 1
     except Exception as exc:
-        _emit_error(str(exc), as_json=args.json)
+        _emit_error(str(exc), as_json=args.json, verb=getattr(args, "command", None))
         return 1
 
 

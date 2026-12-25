@@ -1,0 +1,224 @@
+"""CLI entrypoint for ``python -m fractalpus.architect``."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from typing import Any
+
+from .contention_radar import format_scan_summary, scan_contention
+from .strangler_planner import (
+    format_plan_markdown,
+    modularize_repo,
+    plan_strangler_split,
+)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m fractalpus.architect",
+        description="Polyglot contention radar and strangler modularization planner.",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    scan_parser = subparsers.add_parser(
+        "scan",
+        help="Scan a repository for hot contention files.",
+    )
+    scan_parser.add_argument(
+        "--repo",
+        default=".",
+        help="Path to the repository (default: .).",
+    )
+    scan_parser.add_argument(
+        "--top-n",
+        type=int,
+        default=10,
+        help="Maximum number of contention targets to report (default: 10).",
+    )
+    scan_parser.add_argument(
+        "--max-commits",
+        type=int,
+        default=200,
+        help="Maximum number of recent commits to analyze (default: 200).",
+    )
+    scan_parser.add_argument(
+        "--include-tests",
+        action="store_true",
+        help="Include test files in contention scan results.",
+    )
+    scan_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit JSON output to stdout.",
+    )
+
+    plan_parser = subparsers.add_parser(
+        "plan",
+        help="Generate a strangler split plan for a target file.",
+    )
+    plan_parser.add_argument(
+        "target_file",
+        help="Target file path to analyze.",
+    )
+    plan_parser.add_argument(
+        "--repo",
+        default=".",
+        help="Path to the repository (default: .).",
+    )
+    plan_parser.add_argument(
+        "--cells-dir",
+        default=None,
+        help="Optional directory for generated cell modules.",
+    )
+    plan_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit JSON output to stdout.",
+    )
+
+    mod_parser = subparsers.add_parser(
+        "modularize",
+        help="Plan or apply strangler modularization across repository targets.",
+    )
+    mod_parser.add_argument(
+        "--repo",
+        default=".",
+        help="Path to the repository (default: .).",
+    )
+    mod_parser.add_argument(
+        "--target",
+        action="append",
+        default=None,
+        help="Target file to modularize (repeatable).",
+    )
+    mod_parser.add_argument(
+        "--top-n",
+        type=int,
+        default=3,
+        help="Number of top targets to modularize when --target is omitted (default: 3).",
+    )
+    mod_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview changes without modifying files (default unless --apply is set).",
+    )
+    mod_parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Apply modularization changes instead of running in dry-run mode.",
+    )
+    mod_parser.add_argument(
+        "--verify-cmd",
+        default=None,
+        help="Optional verification command to run after applying changes.",
+    )
+    mod_parser.add_argument(
+        "--backup-dir",
+        default=None,
+        help="Optional directory for backing up modified files.",
+    )
+    mod_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit JSON output to stdout.",
+    )
+
+    return parser
+
+
+def _format_modularize_summary(result: dict[str, Any]) -> str:
+    ok = result.get("ok", True)
+    dry_run = result.get("dry_run", True)
+    mode = "dry-run" if dry_run else "apply"
+    status = "OK" if ok else "BLOCKED/FAILED"
+    lines = [f"Modularize ({mode}): {status}"]
+
+    reason = result.get("error") or result.get("reason") or result.get("message")
+    if reason:
+        lines.append(f"Reason: {reason}")
+
+    targets = result.get("targets") or result.get("plans") or result.get("results")
+    if isinstance(targets, list):
+        lines.append(f"Targets: {len(targets)}")
+        for item in targets:
+            if isinstance(item, dict):
+                name = item.get("target") or item.get("target_file") or item.get("path") or str(item)
+                item_status = item.get("status")
+                lines.append(f"  - {name}" + (f" ({item_status})" if item_status else ""))
+            else:
+                lines.append(f"  - {item}")
+
+    return "\n".join(lines)
+
+
+def _emit_error(message: str, use_json: bool) -> int:
+    if use_json:
+        print(json.dumps({"ok": False, "error": message}, indent=2))
+    else:
+        print(message, file=sys.stderr)
+    return 2
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 2
+        return 0 if code == 0 else 2
+
+    use_json = bool(getattr(args, "json", False))
+
+    try:
+        if args.command == "scan":
+            result = scan_contention(
+                repo_path=args.repo,
+                top_n=args.top_n,
+                max_commits=args.max_commits,
+                exclude_tests=not args.include_tests,
+            )
+            if use_json:
+                print(json.dumps(result, indent=2))
+            else:
+                print(format_scan_summary(result))
+            return 0 if (not isinstance(result, dict) or result.get("ok", True)) else 2
+
+        if args.command == "plan":
+            result = plan_strangler_split(
+                args.target_file,
+                repo_path=args.repo,
+                cells_dir=args.cells_dir,
+            )
+            if use_json:
+                print(json.dumps(result, indent=2))
+            else:
+                print(format_plan_markdown(result))
+            return 0 if (not isinstance(result, dict) or result.get("ok", True)) else 2
+
+        if args.command == "modularize":
+            dry_run = True if args.dry_run or not args.apply else False
+            result = modularize_repo(
+                repo_path=args.repo,
+                targets=args.target or None,
+                dry_run=dry_run,
+                top_n=args.top_n,
+                verify_cmd=args.verify_cmd,
+                backup_dir=args.backup_dir,
+            )
+            if use_json:
+                print(json.dumps(result, indent=2))
+            else:
+                print(_format_modularize_summary(result))
+            return 0 if (not isinstance(result, dict) or result.get("ok", True)) else 2
+
+        return _emit_error(f"Unknown command: {args.command}", use_json)
+    except (FileNotFoundError, ValueError, OSError, RuntimeError) as exc:
+        return _emit_error(str(exc), use_json)
+    except Exception as exc:  # noqa: BLE001
+        return _emit_error(str(exc), use_json)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -157,7 +157,7 @@ class BoraxAlarm:
 class EngineWiringEntry:
     module: str
     path: str  # repo-relative POSIX str
-    status: str  # "WIRED_LIVE" | "PARTIALLY_WIRED_STUB" | "DEAD_SHELFWARE"
+    status: str  # "WIRED_LIVE" | "PARTIALLY_WIRED_STUB" | "MODULAR_LIBRARY_CELL" | "DEAD_SHELFWARE"
     importers: tuple[str, ...]
     live_entrypoints: tuple[str, ...]
     stub_alarm_count: int = 0
@@ -240,6 +240,8 @@ def _is_type_checking_if(node: ast.If) -> bool:
 def _collect_non_type_checking_imports(
     tree: ast.Module,
     current_module: str | None,
+    *,
+    is_package: bool = False,
 ) -> set[str]:
     """Collect imported module names, skipping `if TYPE_CHECKING:` blocks.
 
@@ -261,7 +263,11 @@ def _collect_non_type_checking_imports(
             return
         if isinstance(node, ast.ImportFrom):
             if node.level > 0 and current_module is not None:
-                pkg_parts = current_module.split(".")[:-1]
+                pkg_parts = (
+                    current_module.split(".")
+                    if is_package
+                    else current_module.split(".")[:-1]
+                )
                 up = node.level - 1
                 if up > 0:
                     pkg_parts = pkg_parts[:-up] if up <= len(pkg_parts) else []
@@ -450,7 +456,11 @@ def _discover_registered_hooks(repo_root: Path) -> tuple[list[Path], set[str]]:
         tree = _parse_python(hook_by_stem[stem])
         if tree is None:
             continue
-        raw_imports = _collect_non_type_checking_imports(tree, f"hooks.{stem}")
+        raw_imports = _collect_non_type_checking_imports(
+            tree,
+            f"hooks.{stem}",
+            is_package=False,
+        )
         for imp in raw_imports:
             last = imp.split(".")[-1]
             if last in hook_by_stem and last not in registered:
@@ -1084,6 +1094,73 @@ def _check_unregistered_hooks(repo_root: Path) -> list[BoraxAlarm]:
     return alarms
 
 
+def _is_modular_library_cell(
+    mod_path: Path,
+    tree: ast.Module,
+    mod_name: str,
+    reachable: set[str],
+    all_reachable: set[str],
+) -> bool:
+    """Return True if an unreachable production module under fractalpus/ is a modular library cell.
+
+    A module qualifies when ANY of the following hold:
+    - It defines a non-empty module-level `__all__` (list or tuple literal).
+    - It has a live CLI / self-probe entrypoint (`if __name__ == "__main__":`).
+    - It belongs to an active subpackage whose `__init__.py` or a sibling module
+      is reachable (excluding the top-level `fractalpus` package itself).
+    """
+    _ = mod_path
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if isinstance(target, ast.Name) and target.id == "__all__":
+                    if isinstance(stmt.value, (ast.List, ast.Tuple)) and len(stmt.value.elts) > 0:
+                        return True
+        elif isinstance(stmt, ast.AnnAssign):
+            if (
+                isinstance(stmt.target, ast.Name)
+                and stmt.target.id == "__all__"
+                and stmt.value is not None
+                and isinstance(stmt.value, (ast.List, ast.Tuple))
+                and len(stmt.value.elts) > 0
+            ):
+                return True
+        elif isinstance(stmt, ast.If):
+            test = stmt.test
+            if (
+                isinstance(test, ast.Compare)
+                and len(test.ops) == 1
+                and isinstance(test.ops[0], ast.Eq)
+                and len(test.comparators) == 1
+            ):
+                left, right = test.left, test.comparators[0]
+                is_name_main = (
+                    isinstance(left, ast.Name)
+                    and left.id == "__name__"
+                    and isinstance(right, ast.Constant)
+                    and right.value == "__main__"
+                ) or (
+                    isinstance(right, ast.Name)
+                    and right.id == "__name__"
+                    and isinstance(left, ast.Constant)
+                    and left.value == "__main__"
+                )
+                if is_name_main:
+                    return True
+
+    if "." in mod_name:
+        parent_pkg = mod_name.rsplit(".", 1)[0]
+        if parent_pkg in all_reachable:
+            return True
+        if parent_pkg != "fractalpus":
+            prefix = f"{parent_pkg}."
+            for candidate in reachable | all_reachable:
+                if candidate != mod_name and candidate.startswith(prefix):
+                    return True
+
+    return False
+
+
 def run_borax_stub_audit(repo_root: Path) -> BoraxAuditReport:
     """Run the Borax anti-stub and wiring audit against `repo_root`."""
     raw_root = Path(repo_root)
@@ -1120,6 +1197,7 @@ def run_borax_stub_audit(repo_root: Path) -> BoraxAuditReport:
                 "total_modules": 0,
                 "wired_live": 0,
                 "partially_wired_stub": 0,
+                "modular_library_cell": 0,
                 "dead_shelfware": 0,
                 "total_alarms": 0,
                 "p0_count": 0,
@@ -1139,7 +1217,11 @@ def run_borax_stub_audit(repo_root: Path) -> BoraxAuditReport:
             continue
         if mod_name in known_modules:
             module_trees[mod_name] = tree
-        raw = _collect_non_type_checking_imports(tree, mod_name)
+        raw = _collect_non_type_checking_imports(
+            tree,
+            mod_name,
+            is_package=(mod_path.stem == "__init__"),
+        )
         module_deps[mod_name] = _resolve_fractalpus_targets(raw, all_traversal_modules)
 
     # Build reachability and importer maps from real production entrypoints
@@ -1155,7 +1237,11 @@ def run_borax_stub_audit(repo_root: Path) -> BoraxAuditReport:
         if tree is None:
             continue
         ep_mod = _path_to_module_name(root, ep)
-        raw = _collect_non_type_checking_imports(tree, ep_mod)
+        raw = _collect_non_type_checking_imports(
+            tree,
+            ep_mod,
+            is_package=(ep.stem == "__init__"),
+        )
         direct_targets = _resolve_fractalpus_targets(raw, all_traversal_modules)
 
         if ep_mod in all_traversal_modules:
@@ -1239,26 +1325,41 @@ def run_borax_stub_audit(repo_root: Path) -> BoraxAuditReport:
         is_reachable = mod_name in reachable
 
         if not is_reachable:
-            status = "DEAD_SHELFWARE"
-            if stem != "cli":
-                severity = "P0" if stem in CORE_COMPOUNDING_ENGINES else "P1"
-                alarms.append(
-                    BoraxAlarm(
-                        alarm_class="DEAD_SHELFWARE_ENGINE",
-                        severity=severity,
-                        path=rel,
-                        line=1,
-                        symbol=mod_name,
-                        message=(
-                            f"Production module `{mod_name}` has 0 reachability "
-                            "from real production entrypoints."
-                        ),
-                        remediation=(
-                            "Wire this module into a live production entrypoint "
-                            "or remove dead shelfware."
-                        ),
-                    )
+            mod_tree = module_trees.get(mod_name)
+            if (
+                rel.startswith("fractalpus/")
+                and stub_count == 0
+                and mod_tree is not None
+                and _is_modular_library_cell(
+                    modules[mod_name],
+                    mod_tree,
+                    mod_name,
+                    reachable,
+                    all_reachable,
                 )
+            ):
+                status = "MODULAR_LIBRARY_CELL"
+            else:
+                status = "DEAD_SHELFWARE"
+                if stem != "cli":
+                    severity = "P0" if stem in CORE_COMPOUNDING_ENGINES else "P1"
+                    alarms.append(
+                        BoraxAlarm(
+                            alarm_class="DEAD_SHELFWARE_ENGINE",
+                            severity=severity,
+                            path=rel,
+                            line=1,
+                            symbol=mod_name,
+                            message=(
+                                f"Production module `{mod_name}` has 0 reachability "
+                                "from real production entrypoints."
+                            ),
+                            remediation=(
+                                "Wire this module into a live production entrypoint "
+                                "or remove dead shelfware."
+                            ),
+                        )
+                    )
         elif stub_count > 0:
             status = "PARTIALLY_WIRED_STUB"
         else:
@@ -1287,6 +1388,9 @@ def run_borax_stub_audit(repo_root: Path) -> BoraxAuditReport:
         "partially_wired_stub": sum(
             1 for e in scorecard if e.status == "PARTIALLY_WIRED_STUB"
         ),
+        "modular_library_cell": sum(
+            1 for e in scorecard if e.status == "MODULAR_LIBRARY_CELL"
+        ),
         "dead_shelfware": sum(1 for e in scorecard if e.status == "DEAD_SHELFWARE"),
         "total_alarms": len(alarms),
         "p0_count": p0_count,
@@ -1313,6 +1417,7 @@ def _format_human_report(report: BoraxAuditReport) -> str:
             f"Modules: {s['total_modules']} "
             f"(WIRED_LIVE={s['wired_live']}, "
             f"PARTIALLY_WIRED_STUB={s['partially_wired_stub']}, "
+            f"MODULAR_LIBRARY_CELL={s['modular_library_cell']}, "
             f"DEAD_SHELFWARE={s['dead_shelfware']})"
         ),
         (
@@ -1350,6 +1455,7 @@ def _format_summary_report(report: BoraxAuditReport) -> str:
             f"Modules: {s['total_modules']} "
             f"(WIRED_LIVE={s['wired_live']}, "
             f"PARTIALLY_WIRED_STUB={s['partially_wired_stub']}, "
+            f"MODULAR_LIBRARY_CELL={s['modular_library_cell']}, "
             f"DEAD_SHELFWARE={s['dead_shelfware']})"
         ),
         (

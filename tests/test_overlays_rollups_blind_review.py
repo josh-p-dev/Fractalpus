@@ -29,10 +29,14 @@ from blind_excerpt import (
     redact_excerpt,
 )
 from memory_rollup import (
+    _BUCKET_SUMMARY_MAX_CHARS,
     DEFAULT_DAILY_RETAIN,
     DEFAULT_WEEKLY_RETAIN,
     MAX_ROLLUP_BYTES,
+    _enforce_max_bytes,
+    _merge_bucket,
     _scope_paths,
+    _serialize_compact,
     append_episode,
     compact_incremental,
     recall_budgeted,
@@ -218,7 +222,10 @@ def test_rollup_o1_delta_compaction_10k_lines(tmp_path: Path) -> None:
     episodes_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     initial_file_bytes = episodes_path.stat().st_size
 
+    t0 = time.perf_counter()
     first = compact_incremental(scope_id, base_dir=tmp_path)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 5.0, f"10k-line compact_incremental took {elapsed:.3f}s (expected < 5.0s)"
     assert first["new_records"] == 10_000
     assert first["daily_count"] <= 45
     assert first["weekly_count"] <= 16
@@ -414,6 +421,252 @@ def test_rollup_rejects_ceiling_and_bool_bounds(tmp_path: Path) -> None:
     for bad_bytes in (MAX_ROLLUP_BYTES + 1, 0, -1, True, False):
         with pytest.raises(ValueError, match="max_rollup_bytes"):
             compact_incremental("bounds_scope", base_dir=tmp_path, max_rollup_bytes=bad_bytes)  # type: ignore[arg-type]
+
+
+def test_enforce_max_bytes_stage1_binary_search_optimality() -> None:
+    entries = [
+        {
+            "timestamp": f"2025-05-{day:02d}T12:00:00+00:00",
+            "timestamp_epoch": float(1_746_000_000 + day * 86_400),
+            "summary": f"entry-{day:02d} " + ("s" * 80),
+            "tags": [f"t{day:02d}", "stage1"],
+        }
+        for day in range(1, 21)
+    ]
+    # Insert entries out of timestamp order to verify sorting precedes binary search.
+    unsorted_entries = entries[10::2] + entries[1::2] + entries[0:10:2] + entries[11::2]
+    expected_sorted = sorted(unsorted_entries, key=lambda item: float(item["timestamp_epoch"]))
+    assert unsorted_entries != expected_sorted
+
+    base_rollup = {
+        "scope_id": "stage1_opt",
+        "byte_offset": 1234,
+        "daily": {},
+        "weekly": {},
+        "entries": list(unsorted_entries),
+    }
+    target_rollup = dict(base_rollup, entries=expected_sorted[-6:])
+    max_rollup_bytes = len(_serialize_compact(target_rollup)) + 5
+    assert len(_serialize_compact(base_rollup)) > max_rollup_bytes
+    assert len(_serialize_compact(dict(base_rollup, entries=[]))) <= max_rollup_bytes
+
+    payload = _enforce_max_bytes(base_rollup, max_rollup_bytes)
+    kept = base_rollup["entries"]
+    assert payload == _serialize_compact(base_rollup)
+    assert len(payload) <= max_rollup_bytes
+    assert 0 < len(kept) < len(expected_sorted)
+    assert kept == expected_sorted[-len(kept) :]
+
+    # Re-inserting the newest dropped entry at index 0 must exceed max_rollup_bytes.
+    dropped_idx = len(expected_sorted) - len(kept) - 1
+    with_one_more = dict(base_rollup, entries=[expected_sorted[dropped_idx]] + kept)
+    assert len(_serialize_compact(with_one_more)) > max_rollup_bytes
+
+
+def test_enforce_max_bytes_stage1_fallthrough_to_later_stages() -> None:
+    daily = {
+        f"2025-03-{day:02d}": {
+            "count": day,
+            "first_ts": f"2025-03-{day:02d}T00:00:00+00:00",
+            "last_ts": f"2025-03-{day:02d}T23:59:59+00:00",
+            "summary": f"daily-{day:02d} " + ("d" * 160),
+            "tags": ["fallthrough", f"d{day:02d}"],
+        }
+        for day in range(1, 13)
+    }
+    weekly = {
+        f"2025-W{week:02d}": {
+            "count": week * 3,
+            "first_ts": "2025-03-01T00:00:00+00:00",
+            "last_ts": "2025-03-28T23:59:59+00:00",
+            "summary": f"weekly-{week:02d} " + ("w" * 160),
+            "tags": ["fallthrough", f"w{week:02d}"],
+        }
+        for week in range(9, 14)
+    }
+
+    # Case 1: entries already empty, still over cap -> falls through to Stage 2/3/4.
+    rollup_empty_entries = {
+        "scope_id": "fallthrough_empty",
+        "byte_offset": 42,
+        "daily": json.loads(json.dumps(daily)),
+        "weekly": json.loads(json.dumps(weekly)),
+        "entries": [],
+    }
+    cap = 900
+    assert len(_serialize_compact(rollup_empty_entries)) > cap
+    payload_empty = _enforce_max_bytes(rollup_empty_entries, cap)
+    assert payload_empty == _serialize_compact(rollup_empty_entries)
+    assert len(payload_empty) <= cap
+    assert rollup_empty_entries["entries"] == []
+
+    # Case 2: non-empty entries where even entries=[] exceeds cap -> Stage 1 empties entries and falls through.
+    rollup_nonempty_entries = {
+        "scope_id": "fallthrough_nonempty",
+        "byte_offset": 42,
+        "daily": json.loads(json.dumps(daily)),
+        "weekly": json.loads(json.dumps(weekly)),
+        "entries": [
+            {
+                "timestamp": "2025-03-10T12:00:00+00:00",
+                "timestamp_epoch": 1_741_608_000.0,
+                "summary": "should be dropped completely",
+                "tags": ["drop"],
+            }
+        ],
+    }
+    assert len(_serialize_compact(dict(rollup_nonempty_entries, entries=[]))) > cap
+    payload_nonempty = _enforce_max_bytes(rollup_nonempty_entries, cap)
+    assert payload_nonempty == _serialize_compact(rollup_nonempty_entries)
+    assert len(payload_nonempty) <= cap
+    assert rollup_nonempty_entries["entries"] == []
+
+
+def test_enforce_max_bytes_stage3_oldest_bucket_binary_search_optimality() -> None:
+    def _make_empty_summary_buckets(keys: list[str]) -> dict[str, dict[str, object]]:
+        return {
+            key: {
+                "count": 1,
+                "first_ts": "2025-01-01T00:00:00+00:00",
+                "last_ts": "2025-01-01T00:00:00+00:00",
+                "summary": "",
+                "tags": ["b"],
+            }
+            for key in keys
+        }
+
+    # Unsorted daily keys with empty summaries so Stage 2 is a no-op and Stage 3 binary searches.
+    daily_keys_sorted = [f"2025-01-{day:02d}" for day in range(1, 21)]
+    daily_keys_unsorted = daily_keys_sorted[10:] + daily_keys_sorted[:10]
+    original_daily = _make_empty_summary_buckets(daily_keys_unsorted)
+    rollup_daily = {
+        "scope_id": "stage3_daily",
+        "byte_offset": 99,
+        "daily": dict(original_daily),
+        "weekly": {},
+        "entries": [],
+    }
+    kept_target = {k: original_daily[k] for k in daily_keys_sorted[-7:]}
+    daily_cap = len(_serialize_compact(dict(rollup_daily, daily=kept_target))) + 3
+    assert len(_serialize_compact(rollup_daily)) > daily_cap
+
+    payload_daily = _enforce_max_bytes(rollup_daily, daily_cap)
+    kept_daily_keys = list(rollup_daily["daily"].keys())
+    assert payload_daily == _serialize_compact(rollup_daily)
+    assert len(payload_daily) <= daily_cap
+    assert 0 < len(kept_daily_keys) < len(daily_keys_sorted)
+    assert kept_daily_keys == daily_keys_sorted[-len(kept_daily_keys) :]
+    assert all(rollup_daily["daily"][k] == original_daily[k] for k in kept_daily_keys)
+
+    prev_daily_key = daily_keys_sorted[len(daily_keys_sorted) - len(kept_daily_keys) - 1]
+    with_one_more_daily = dict(
+        rollup_daily,
+        daily={prev_daily_key: original_daily[prev_daily_key], **rollup_daily["daily"]},
+    )
+    assert len(_serialize_compact(with_one_more_daily)) > daily_cap
+
+    # Unsorted weekly keys with empty summaries when daily is empty.
+    weekly_keys_sorted = [f"2025-W{week:02d}" for week in range(1, 17)]
+    weekly_keys_unsorted = weekly_keys_sorted[8:] + weekly_keys_sorted[:8]
+    original_weekly = _make_empty_summary_buckets(weekly_keys_unsorted)
+    rollup_weekly = {
+        "scope_id": "stage3_weekly",
+        "byte_offset": 99,
+        "daily": {},
+        "weekly": dict(original_weekly),
+        "entries": [],
+    }
+    kept_weekly_target = {k: original_weekly[k] for k in weekly_keys_sorted[-5:]}
+    weekly_cap = len(_serialize_compact(dict(rollup_weekly, weekly=kept_weekly_target))) + 3
+    assert len(_serialize_compact(rollup_weekly)) > weekly_cap
+
+    payload_weekly = _enforce_max_bytes(rollup_weekly, weekly_cap)
+    kept_weekly_keys = list(rollup_weekly["weekly"].keys())
+    assert payload_weekly == _serialize_compact(rollup_weekly)
+    assert len(payload_weekly) <= weekly_cap
+    assert 0 < len(kept_weekly_keys) < len(weekly_keys_sorted)
+    assert kept_weekly_keys == weekly_keys_sorted[-len(kept_weekly_keys) :]
+
+    prev_weekly_key = weekly_keys_sorted[len(weekly_keys_sorted) - len(kept_weekly_keys) - 1]
+    with_one_more_weekly = dict(
+        rollup_weekly,
+        weekly={prev_weekly_key: original_weekly[prev_weekly_key], **rollup_weekly["weekly"]},
+    )
+    assert len(_serialize_compact(with_one_more_weekly)) > weekly_cap
+
+
+def test_merge_bucket_tag_dedup_order_and_summary_saturation() -> None:
+    # Default _tag_set=None preserves exact insertion order and deduplicates across merges.
+    buckets_default: dict[str, dict[str, object]] = {}
+    _merge_bucket(buckets_default, "2025-04-01", "2025-04-01T01:00:00+00:00", "first", ["beta", "alpha", "beta", "gamma"])
+    _merge_bucket(
+        buckets_default,
+        "2025-04-01",
+        "2025-04-01T02:00:00+00:00",
+        "second",
+        ["gamma", "delta", "alpha", "epsilon", "delta"],
+    )
+    assert buckets_default["2025-04-01"]["count"] == 2
+    assert buckets_default["2025-04-01"]["tags"] == ["beta", "alpha", "gamma", "delta", "epsilon"]
+
+    # Explicit _tag_set passed across calls preserves exact insertion order and updates the set.
+    buckets_fast: dict[str, dict[str, object]] = {}
+    seen_tags: set[str] = set()
+    _merge_bucket(
+        buckets_fast,
+        "2025-04-02",
+        "2025-04-02T01:00:00+00:00",
+        "one",
+        ["z", "a", "z", "m"],
+        _tag_set=seen_tags,
+    )
+    _merge_bucket(
+        buckets_fast,
+        "2025-04-02",
+        "2025-04-02T02:00:00+00:00",
+        "two",
+        ["m", "b", "a", "c", "b"],
+        _tag_set=seen_tags,
+    )
+    assert buckets_fast["2025-04-02"]["count"] == 2
+    assert buckets_fast["2025-04-02"]["tags"] == ["z", "a", "m", "b", "c"]
+    assert seen_tags == {"z", "a", "m", "b", "c"}
+
+    # Summary saturation cases:
+    # 1. Exact max len ending with "~" -> left untouched.
+    sat_tilde = "x" * (_BUCKET_SUMMARY_MAX_CHARS - 1) + "~"
+    buckets_sat: dict[str, dict[str, object]] = {
+        "tilde": {"count": 1, "first_ts": "2025-04-03T00:00:00+00:00", "last_ts": "2025-04-03T00:00:00+00:00", "summary": sat_tilde, "tags": []},
+    }
+    _merge_bucket(buckets_sat, "tilde", "2025-04-03T01:00:00+00:00", "ignored addition", [])
+    assert buckets_sat["tilde"]["summary"] == sat_tilde
+    assert len(str(buckets_sat["tilde"]["summary"])) == _BUCKET_SUMMARY_MAX_CHARS
+
+    # 2. Exact max len NOT ending with "~" -> truncated to [:MAX - 1] + "~".
+    sat_no_tilde = "y" * _BUCKET_SUMMARY_MAX_CHARS
+    buckets_sat["no_tilde"] = {
+        "count": 1,
+        "first_ts": "2025-04-03T00:00:00+00:00",
+        "last_ts": "2025-04-03T00:00:00+00:00",
+        "summary": sat_no_tilde,
+        "tags": [],
+    }
+    _merge_bucket(buckets_sat, "no_tilde", "2025-04-03T01:00:00+00:00", "new info", [])
+    assert buckets_sat["no_tilde"]["summary"] == sat_no_tilde[: _BUCKET_SUMMARY_MAX_CHARS - 1] + "~"
+    assert len(str(buckets_sat["no_tilde"]["summary"])) == _BUCKET_SUMMARY_MAX_CHARS
+
+    # 3. Exceeds max len -> truncated to [:MAX - 1] + "~".
+    sat_over = "z" * (_BUCKET_SUMMARY_MAX_CHARS + 25)
+    buckets_sat["over"] = {
+        "count": 1,
+        "first_ts": "2025-04-03T00:00:00+00:00",
+        "last_ts": "2025-04-03T00:00:00+00:00",
+        "summary": sat_over,
+        "tags": [],
+    }
+    _merge_bucket(buckets_sat, "over", "2025-04-03T01:00:00+00:00", "new info", [])
+    assert buckets_sat["over"]["summary"] == sat_over[: _BUCKET_SUMMARY_MAX_CHARS - 1] + "~"
+    assert len(str(buckets_sat["over"]["summary"])) == _BUCKET_SUMMARY_MAX_CHARS
 
 
 # ---------------------------------------------------------------------------

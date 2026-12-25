@@ -14,6 +14,7 @@ on:
 permissions:
   contents: write
   checks: read
+  pull-requests: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -23,7 +24,9 @@ jobs:
   release:
     name: Build, Verify & Publish Release
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
 
     steps:
       - name: Checkout tag ref
@@ -96,30 +99,217 @@ jobs:
           import os
           import subprocess
 
-          repo = os.environ["REPO"]
-          sha = os.environ["SHA"]
+          REQUIRED_CHECK = "Fast gate (ubuntu-latest / Python 3.12)"
+          MAX_PAGES = 10
+
+          repo = os.environ.get("REPO", "").strip()
+          sha = os.environ.get("SHA", "").strip()
           ci_passed = False
+
+
+          def parse_run_id(value):
+              if isinstance(value, bool):
+                  return -1
+              if isinstance(value, int):
+                  return value
+              if isinstance(value, str):
+                  stripped = value.strip()
+                  if stripped.isascii() and stripped.isdigit():
+                      return int(stripped)
+              return -1
+
+
+          def check_runs_green(target_sha):
+              try:
+                  if not isinstance(target_sha, str) or not target_sha.strip():
+                      return False, [], "empty target SHA"
+                  target_sha = target_sha.strip()
+                  if not repo:
+                      return False, [], "empty repository name"
+
+                  all_runs = []
+                  total_count = None
+                  truncated = False
+
+                  for page in range(1, MAX_PAGES + 1):
+                      endpoint = f"repos/{repo}/commits/{target_sha}/check-runs?per_page=100"
+                      if page > 1:
+                          endpoint += f"&page={page}"
+                      res = subprocess.run(
+                          ["gh", "api", endpoint],
+                          capture_output=True,
+                          text=True,
+                          timeout=15,
+                      )
+                      if res.returncode != 0:
+                          return (
+                              False,
+                              [],
+                              f"gh api exited {res.returncode} for {target_sha} (page {page}): {res.stderr.strip()}",
+                          )
+                      data = json.loads(res.stdout)
+                      if not isinstance(data, dict):
+                          return (
+                              False,
+                              [],
+                              f"unexpected check-runs payload type {type(data).__name__} for {target_sha}",
+                          )
+                      page_runs = data.get("check_runs")
+                      if not isinstance(page_runs, list):
+                          return (
+                              False,
+                              [],
+                              f"unexpected check_runs field type {type(page_runs).__name__} for {target_sha}",
+                          )
+                      raw_total = data.get("total_count")
+                      if isinstance(raw_total, int) and not isinstance(raw_total, bool):
+                          total_count = raw_total
+                      all_runs.extend(page_runs)
+                      if len(page_runs) < 100:
+                          break
+                      if total_count is not None and len(all_runs) >= total_count:
+                          break
+                      if page == MAX_PAGES:
+                          truncated = True
+
+                  if truncated or (total_count is not None and len(all_runs) < total_count):
+                      return (
+                          False,
+                          [],
+                          f"check-runs pagination incomplete for {target_sha} ({len(all_runs)}/{total_count})",
+                      )
+
+                  latest_by_name = {}
+                  for idx, r in enumerate(all_runs):
+                      if not isinstance(r, dict):
+                          continue
+                      name = r.get("name")
+                      if not isinstance(name, str) or not name.startswith("Fast gate"):
+                          continue
+                      key = (
+                          parse_run_id(r.get("id")),
+                          str(r.get("started_at") or ""),
+                          str(r.get("completed_at") or ""),
+                          idx,
+                      )
+                      prev = latest_by_name.get(name)
+                      if prev is None or key > prev[0]:
+                          latest_by_name[name] = (key, r)
+
+                  if not latest_by_name:
+                      return False, [], f"no Fast gate check runs found for {target_sha}"
+
+                  sorted_names = sorted(latest_by_name.keys())
+                  req_entry = latest_by_name.get(REQUIRED_CHECK)
+                  if req_entry is None:
+                      return (
+                          False,
+                          sorted_names,
+                          f"missing required aggregate check {REQUIRED_CHECK!r} for {target_sha}",
+                      )
+
+                  req_run = req_entry[1]
+                  if req_run.get("status") != "completed" or req_run.get("conclusion") != "success":
+                      return (
+                          False,
+                          sorted_names,
+                          f"required check {REQUIRED_CHECK!r} not green for {target_sha} "
+                          f"(status={req_run.get('status')!r}, conclusion={req_run.get('conclusion')!r})",
+                      )
+
+                  for name in sorted_names:
+                      run = latest_by_name[name][1]
+                      if run.get("status") != "completed" or run.get("conclusion") != "success":
+                          return (
+                              False,
+                              sorted_names,
+                              f"check {name!r} not green for {target_sha} "
+                              f"(status={run.get('status')!r}, conclusion={run.get('conclusion')!r})",
+                          )
+
+                  return True, sorted_names, "all Fast gate checks completed with success"
+              except Exception as exc:
+                  return False, [], f"error querying check-runs for {target_sha}: {exc}"
+
+
           try:
-              res = subprocess.run(
-                  ["gh", "api", f"repos/{repo}/commits/{sha}/check-runs"],
-                  capture_output=True,
-                  text=True,
-                  timeout=15,
-              )
-              if res.returncode != 0:
-                  raise RuntimeError(
-                      f"gh api exited {res.returncode}: {res.stderr.strip()}"
-                  )
-              data = json.loads(res.stdout)
-              runs = data.get("check_runs", [])
-              fast_gate = [r for r in runs if r.get("name", "").startswith("Fast gate")]
-              if fast_gate and all(r.get("conclusion") == "success" for r in fast_gate):
+              # Step A: Check the tagged commit itself.
+              direct_green, direct_names, direct_detail = check_runs_green(sha)
+              if direct_green:
                   ci_passed = True
-                  print(f"OK: CI Fast gate succeeded for {sha}")
+                  print(
+                      f"OK: CI Fast gate succeeded directly for {sha}: {', '.join(direct_names)}"
+                  )
               else:
-                  print(f"INFO: CI Fast gate not yet green for {sha}; will run pytest locally.")
+                  print(
+                      f"INFO: Direct CI Fast gate not green for {sha} ({direct_detail}); "
+                      "checking associated merged PRs."
+                  )
+
+                  # Step B: Check merged PR head SHA(s) whose merge_commit_sha matches sha.
+                  res = subprocess.run(
+                      ["gh", "api", f"repos/{repo}/commits/{sha}/pulls?per_page=100"],
+                      capture_output=True,
+                      text=True,
+                      timeout=15,
+                  )
+                  if res.returncode != 0:
+                      print(
+                          f"WARN: gh api pulls exited {res.returncode} for {sha}: "
+                          f"{res.stderr.strip()}; will run pytest locally."
+                      )
+                  else:
+                      pulls = json.loads(res.stdout)
+                      if not isinstance(pulls, list):
+                          print(
+                              f"WARN: unexpected pulls payload type {type(pulls).__name__} "
+                              f"for {sha}; will run pytest locally."
+                          )
+                      else:
+                          matching_prs = []
+                          for pr in pulls:
+                              if not isinstance(pr, dict):
+                                  continue
+                              if not bool(pr.get("merged_at")):
+                                  continue
+                              if pr.get("merge_commit_sha") != sha:
+                                  continue
+                              head = pr.get("head")
+                              if not isinstance(head, dict):
+                                  continue
+                              head_sha = head.get("sha")
+                              if not isinstance(head_sha, str) or not head_sha.strip():
+                                  continue
+                              matching_prs.append((pr.get("number"), head_sha.strip()))
+
+                          if not matching_prs:
+                              print(
+                                  f"INFO: No merged PR with merge_commit_sha={sha} found; "
+                                  "will run pytest locally."
+                              )
+                          else:
+                              for pr_number, pr_head_sha in matching_prs:
+                                  pr_green, pr_names, pr_detail = check_runs_green(pr_head_sha)
+                                  if pr_green:
+                                      ci_passed = True
+                                      print(
+                                          f"OK: CI Fast gate succeeded via merged PR #{pr_number} "
+                                          f"(head_sha={pr_head_sha}, merge_commit_sha={sha}): "
+                                          f"{', '.join(pr_names)}"
+                                      )
+                                      break
+                                  print(
+                                      f"INFO: Merged PR #{pr_number} (head_sha={pr_head_sha}) "
+                                      f"Fast gate not green: {pr_detail}"
+                                  )
+                              if not ci_passed:
+                                  print(
+                                      f"INFO: No matching merged PR had green CI Fast gate for {sha}; "
+                                      "will run pytest locally."
+                                  )
           except Exception as exc:
-              print(f"WARN: Could not query check-runs API ({exc}); will run pytest locally.")
+              ci_passed = False
+              print(f"WARN: CI gate check failed closed ({exc}); will run pytest locally.")
 
           gh_output = os.environ.get("GITHUB_OUTPUT")
           if gh_output:
@@ -129,18 +319,20 @@ jobs:
 
       - name: Install package, test, and build tooling
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e ".[dev]" build "setuptools>=77.0.3" wheel
+          python -B -m pip install --upgrade pip
+          python -B -m pip install -e ".[dev]" build "setuptools>=77.0.3" wheel
 
       - name: Run pytest suite (skipped if CI already passed for SHA)
         if: steps.ci_gate.outputs.ci_passed != 'true'
-        run: pytest -v
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python -B -m pytest -v -n auto --dist worksteal
 
       - name: Run public hygiene check
         run: python -B scripts/check_public_hygiene.py
 
       - name: Build sdist and wheel
-        run: python -m build --sdist --wheel --outdir dist
+        run: python -B -m build --sdist --wheel --outdir dist
 
       - name: Inspect zero-dependency wheel and sdist
         run: |

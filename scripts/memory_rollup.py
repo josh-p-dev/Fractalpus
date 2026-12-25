@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import heapq
 import importlib.util as _importlib_util
 import json
 import os
@@ -213,16 +214,21 @@ def _merge_bucket(
     ts_iso: str,
     summary: str,
     tags: list[str],
+    *,
+    _tag_set: set[str] | None = None,
 ) -> None:
     """Update a daily or weekly summary bucket in place."""
     bucket = buckets.get(key)
     if not isinstance(bucket, dict):
+        norm_tags = _normalize_tags(tags)
+        if _tag_set is not None:
+            _tag_set.update(norm_tags)
         buckets[key] = {
             "count": 1,
             "first_ts": ts_iso,
             "last_ts": ts_iso,
             "summary": _truncate_text(summary, _BUCKET_SUMMARY_MAX_CHARS),
-            "tags": list(tags),
+            "tags": norm_tags,
         }
         return
 
@@ -236,14 +242,30 @@ def _merge_bucket(
 
     existing_summary = str(bucket.get("summary", ""))
     if summary:
-        combined = f"{existing_summary} | {summary}" if existing_summary else summary
-        bucket["summary"] = _truncate_text(combined, _BUCKET_SUMMARY_MAX_CHARS)
+        if len(existing_summary) >= _BUCKET_SUMMARY_MAX_CHARS:
+            if len(existing_summary) > _BUCKET_SUMMARY_MAX_CHARS or not existing_summary.endswith("~"):
+                bucket["summary"] = existing_summary[: _BUCKET_SUMMARY_MAX_CHARS - 1] + "~"
+        else:
+            combined = f"{existing_summary} | {summary}" if existing_summary else summary
+            bucket["summary"] = _truncate_text(combined, _BUCKET_SUMMARY_MAX_CHARS)
 
-    existing_tags = _normalize_tags(bucket.get("tags"))
-    for tag in tags:
-        if tag not in existing_tags:
-            existing_tags.append(tag)
-    bucket["tags"] = existing_tags
+    if _tag_set is not None:
+        existing_tags = bucket.get("tags")
+        if not isinstance(existing_tags, list):
+            existing_tags = _normalize_tags(existing_tags)
+            bucket["tags"] = existing_tags
+        for tag in _normalize_tags(tags):
+            if tag not in _tag_set:
+                _tag_set.add(tag)
+                existing_tags.append(tag)
+    else:
+        existing_tags = _normalize_tags(bucket.get("tags"))
+        seen = set(existing_tags)
+        for tag in _normalize_tags(tags):
+            if tag not in seen:
+                seen.add(tag)
+                existing_tags.append(tag)
+        bucket["tags"] = existing_tags
 
 
 def _trim_buckets(buckets: dict[str, Any], retain: int) -> dict[str, Any]:
@@ -261,56 +283,102 @@ def _enforce_max_bytes(rollup: dict[str, Any], max_rollup_bytes: int) -> bytes:
     if len(payload) <= max_rollup_bytes:
         return payload
 
-    # Stage 1: drop oldest entries first.
+    # Stage 1: drop oldest entries first via monotonic binary search.
     entries = rollup.get("entries")
-    if isinstance(entries, list):
+    if isinstance(entries, list) and entries:
         entries.sort(key=lambda item: float(item.get("timestamp_epoch", 0.0)))
-        while entries and len(payload) > max_rollup_bytes:
-            entries.pop(0)
-            payload = _serialize_compact(rollup)
-        if len(payload) <= max_rollup_bytes:
-            return payload
+        original_entries = list(entries)
+        rollup["entries"] = []
+        empty_payload = _serialize_compact(rollup)
+        if len(empty_payload) > max_rollup_bytes:
+            payload = empty_payload
+        else:
+            lo = 1
+            hi = len(original_entries) - 1
+            best_k = len(original_entries)
+            best_payload = empty_payload
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                rollup["entries"] = original_entries[mid:]
+                candidate = _serialize_compact(rollup)
+                if len(candidate) <= max_rollup_bytes:
+                    best_k = mid
+                    best_payload = candidate
+                    hi = mid - 1
+                else:
+                    lo = mid + 1
+            rollup["entries"] = original_entries[best_k:]
+            return best_payload
 
     # Stage 2: truncate longest summary values across entries, daily, weekly.
-    def _summary_holders() -> list[dict[str, Any]]:
-        holders: list[dict[str, Any]] = []
-        for group_name in ("entries",):
-            group = rollup.get(group_name)
-            if isinstance(group, list):
-                holders.extend(item for item in group if isinstance(item, dict) and item.get("summary"))
-        for group_name in ("daily", "weekly"):
-            group = rollup.get(group_name)
-            if isinstance(group, dict):
-                holders.extend(item for item in group.values() if isinstance(item, dict) and item.get("summary"))
-        return holders
+    summary_heap: list[tuple[int, int, dict[str, Any]]] = []
+    idx = 0
+    for group_name in ("entries",):
+        group = rollup.get(group_name)
+        if isinstance(group, list):
+            for item in group:
+                if isinstance(item, dict) and item.get("summary"):
+                    current = str(item.get("summary", ""))
+                    if current:
+                        summary_heap.append((-len(current), idx, item))
+                        idx += 1
+    for group_name in ("daily", "weekly"):
+        group = rollup.get(group_name)
+        if isinstance(group, dict):
+            for item in group.values():
+                if isinstance(item, dict) and item.get("summary"):
+                    current = str(item.get("summary", ""))
+                    if current:
+                        summary_heap.append((-len(current), idx, item))
+                        idx += 1
+    heapq.heapify(summary_heap)
 
-    while len(payload) > max_rollup_bytes:
-        holders = _summary_holders()
-        if not holders:
-            break
-        longest = max(holders, key=lambda item: len(str(item.get("summary", ""))))
+    while len(payload) > max_rollup_bytes and summary_heap:
+        _, item_idx, longest = heapq.heappop(summary_heap)
         current = str(longest.get("summary", ""))
         if not current:
-            break
+            continue
         new_len = max(0, len(current) // 2)
         if new_len == len(current):
             new_len = len(current) - 1
         longest["summary"] = current[:new_len]
+        if new_len > 0:
+            heapq.heappush(summary_heap, (-new_len, item_idx, longest))
         payload = _serialize_compact(rollup)
 
     if len(payload) <= max_rollup_bytes:
         return payload
 
-    # Stage 3: drop oldest daily / weekly buckets.
+    # Stage 3: drop oldest daily / weekly buckets via monotonic binary search.
     for group_name in ("daily", "weekly"):
+        if len(payload) <= max_rollup_bytes:
+            return payload
         group = rollup.get(group_name)
-        if not isinstance(group, dict):
+        if not isinstance(group, dict) or not group:
             continue
-        for key in sorted(group.keys()):
-            if len(payload) <= max_rollup_bytes:
-                return payload
-            group.pop(key, None)
-            payload = _serialize_compact(rollup)
+        original_group = dict(group)
+        sorted_keys = sorted(original_group.keys())
+        rollup[group_name] = {}
+        empty_payload = _serialize_compact(rollup)
+        if len(empty_payload) > max_rollup_bytes:
+            payload = empty_payload
+            continue
+        lo = 1
+        hi = len(sorted_keys) - 1
+        best_k = len(sorted_keys)
+        best_payload = empty_payload
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            rollup[group_name] = {key: original_group[key] for key in sorted_keys[mid:]}
+            candidate = _serialize_compact(rollup)
+            if len(candidate) <= max_rollup_bytes:
+                best_k = mid
+                best_payload = candidate
+                hi = mid - 1
+            else:
+                lo = mid + 1
+        rollup[group_name] = {key: original_group[key] for key in sorted_keys[best_k:]}
+        return best_payload
 
     # Stage 4: strip tags and metadata so termination is guaranteed.
     for group_name in ("entries",):
@@ -449,6 +517,8 @@ def compact_incremental(
             if last_nl != -1:
                 complete_chunk = raw[: last_nl + 1]
                 new_offset = byte_offset + last_nl + 1
+                daily_tag_sets: dict[str, set[str]] = {}
+                weekly_tag_sets: dict[str, set[str]] = {}
                 for raw_line in complete_chunk.splitlines():
                     if not raw_line.strip():
                         continue
@@ -472,8 +542,30 @@ def compact_incremental(
                     iso = ts.isocalendar()
                     week_key = f"{iso.year:04d}-W{iso.week:02d}"
 
-                    _merge_bucket(rollup["daily"], day_key, ts_iso, summary, tags)
-                    _merge_bucket(rollup["weekly"], week_key, ts_iso, summary, tags)
+                    day_tag_set = daily_tag_sets.get(day_key)
+                    if day_tag_set is None:
+                        existing_day = rollup["daily"].get(day_key)
+                        if isinstance(existing_day, dict):
+                            norm_existing = _normalize_tags(existing_day.get("tags"))
+                            existing_day["tags"] = norm_existing
+                            day_tag_set = set(norm_existing)
+                        else:
+                            day_tag_set = set()
+                        daily_tag_sets[day_key] = day_tag_set
+
+                    week_tag_set = weekly_tag_sets.get(week_key)
+                    if week_tag_set is None:
+                        existing_week = rollup["weekly"].get(week_key)
+                        if isinstance(existing_week, dict):
+                            norm_existing = _normalize_tags(existing_week.get("tags"))
+                            existing_week["tags"] = norm_existing
+                            week_tag_set = set(norm_existing)
+                        else:
+                            week_tag_set = set()
+                        weekly_tag_sets[week_key] = week_tag_set
+
+                    _merge_bucket(rollup["daily"], day_key, ts_iso, summary, tags, _tag_set=day_tag_set)
+                    _merge_bucket(rollup["weekly"], week_key, ts_iso, summary, tags, _tag_set=week_tag_set)
                     rollup["entries"].append(
                         {
                             "timestamp": ts_iso,

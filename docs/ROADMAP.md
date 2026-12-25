@@ -34,3 +34,29 @@ flowchart LR
 - **Hard Privacy Rail (Project Ghost Hands / `v3.4.0+`):** Real desktop and browser captures stay strictly local and private; the public repository contains approved synthetic artwork and sanitized SVGs only.
 - **Offline Deterministic CI Parity (`josh-p-dev/Fractalpus`):** Synced offline with zero network calls via `python -B scripts/sync_living_docs.py --write`.
 <!-- FRACTALPUS:AUTOGEN:END -->
+
+---
+
+## Forward Roadmap Horizons
+
+| Horizon | Focus | Status | Scope |
+| :--- | :--- | :--- | :--- |
+| **`v3.8.2`** | **Shipped Release Baseline** | **Shipped** | Current baseline (`releases/download/v3.8.2/fractalpus-3.8.2-py3-none-any.whl`). |
+| **`v3.9.0`** | **Exorcism, Distilled Docs & Stability** | **Planned** | Repository-wide Exorcism waves, distilled documentation hierarchy, drift/hygiene purge, and stability hardening. |
+| **`v4.0.0`** | **Next-Generation Horizon** | **Planned** | Major architectural and reliability evolution building on the `v3.9.0` baseline. |
+
+## Authoritative Config Notes (Rev 40 QualityMaxx)
+
+Runtime defaults in [`fractalpus.config.json`](../fractalpus.config.json) are authoritative wherever generated text above is pending refresh:
+
+- **Sniper Fast-Path Threshold:** `topology.sniper_max_files: 20` and `adaptive_topology.sniper_max_files: 20` (note: the autogen block above still displays `10` pending a `scripts/sync_living_docs.py` update).
+- **Model Defaults (Rev 40 QualityMaxx):** `l0`: `gemini-4-neon-xhigh`, `l1`: `gemini-4-neon-high`, `l2`: `gemini-4-neon-medium`, `l3`: `gemini-helium-high`, `l3_subagent` / `worker` / `subagent`: `gemini-helium-medium`, `peer_sniper`: `gemini-4-neon-medium` (disabled by default; opt-in only).
+- **Universal Banned Substrings:** `flash_lite`, `flash-lite`, `claude`, `anthropic`, `opus`, `sonnet`, `haiku`, `hydrogen`.
+
+## Documentation Navigation
+
+- **Docs Hub:** [README.md](./README.md)
+- **Guides:** [guide/README.md](./guide/README.md)
+- **Reference:** [reference/README.md](./reference/README.md)
+- **Research Archive:** [archive/research/README.md](./archive/research/README.md)
+- **Canonical Docs:** [CAPABILITIES-AND-ROADMAP.md](./CAPABILITIES-AND-ROADMAP.md) · [ARCHITECTURE.md](./ARCHITECTURE.md) · [AGENT-SETUP.md](./AGENT-SETUP.md) · [CHANGELOG.md](../CHANGELOG.md) · [llms.txt](../llms.txt)

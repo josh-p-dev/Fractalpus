@@ -34,3 +34,35 @@ Items below are tracked in [ROADMAP.md](./ROADMAP.md) and open GitHub milestones
 
 For full milestone details, Mermaid roadmap graph, and architectural invariants, see [ROADMAP.md](./ROADMAP.md).
 <!-- FRACTALPUS:AUTOGEN:END -->
+
+---
+
+## Ground-Truth Runtime Defaults (`v3.8.2` — Rev 40 QualityMaxx)
+
+Runtime defaults live in [`fractalpus.config.json`](../fractalpus.config.json) (release wheel: `releases/download/v3.8.2/fractalpus-3.8.2-py3-none-any.whl`). Where generated text above lags behind config, `fractalpus.config.json` is authoritative:
+
+- **Sniper Fast-Path Threshold:** `topology.sniper_max_files: 20` and `adaptive_topology.sniper_max_files: 20` (note: the autogen block above still displays `10` pending a `scripts/sync_living_docs.py` update).
+- **Rev 40 QualityMaxx Model Defaults:**
+  - `l0`: `gemini-4-neon-xhigh`
+  - `l1`: `gemini-4-neon-high`
+  - `l2`: `gemini-4-neon-medium`
+  - `l3`: `gemini-helium-high`
+  - `l3_subagent` / `worker` / `subagent`: `gemini-helium-medium`
+  - `peer_sniper`: `gemini-4-neon-medium` (disabled by default; opt-in only)
+- **Universal Banned Model Substrings:** `flash_lite`, `flash-lite`, `claude`, `anthropic`, `opus`, `sonnet`, `haiku`, `hydrogen`.
+- **Evidence Standard:** Verify capabilities with live or offline command receipts (`fractalpus status`, `fractalpus doctor --json`, `fractalpus capabilities --json`) rather than unverified multipliers or stale static counts.
+
+## Roadmap Horizons Beyond `v3.8.2`
+
+- **`v3.9.0` — Exorcism, Distilled Docs & Stability (Planned):** Repository-wide Exorcism cleanup, distilled documentation hierarchy (`docs/README.md`, `guide/README.md`, `reference/README.md`, `archive/research/README.md`), drift purge across core living docs, and stability hardening.
+- **`v4.0.0` — Next-Generation Horizon (Planned):** Frontier evolution building on the clean, stable `v3.9.0` foundation.
+
+See [ROADMAP.md](./ROADMAP.md) for milestone tracking.
+
+## Documentation Navigation
+
+- **Docs Hub:** [README.md](./README.md)
+- **Guides:** [guide/README.md](./guide/README.md)
+- **Reference:** [reference/README.md](./reference/README.md)
+- **Research Archive:** [archive/research/README.md](./archive/research/README.md)
+- **Canonical Docs:** [ARCHITECTURE.md](./ARCHITECTURE.md) · [AGENT-SETUP.md](./AGENT-SETUP.md) · [ROADMAP.md](./ROADMAP.md) · [CHANGELOG.md](../CHANGELOG.md) · [llms.txt](../llms.txt)

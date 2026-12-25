@@ -3,14 +3,88 @@
 
 from __future__ import annotations
 
+import importlib.util
 import sys
 from pathlib import Path
+from types import ModuleType
 
-_REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
 
-from fractalpus.arena.singularity_arena import main  # noqa: E402
+def _ensure_package(pkg_name: str, pkg_dir: Path) -> ModuleType:
+    existing = sys.modules.get(pkg_name)
+    if existing is not None:
+        return existing
+    init_py = pkg_dir / "__init__.py"
+    if init_py.is_file():
+        spec = importlib.util.spec_from_file_location(
+            pkg_name,
+            init_py,
+            submodule_search_locations=[str(pkg_dir)],
+        )
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Could not load package {pkg_name} from {init_py}")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[pkg_name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(pkg_name, None)
+            raise
+        return module
+    pkg = ModuleType(pkg_name)
+    pkg.__path__ = [str(pkg_dir)]
+    pkg.__package__ = pkg_name
+    sys.modules[pkg_name] = pkg
+    return pkg
+
+
+def _load_arena_module(mod_name: str) -> ModuleType:
+    full_name = f"fractalpus.arena.{mod_name}"
+    existing = sys.modules.get(full_name)
+    if existing is not None:
+        return existing
+
+    repo_root = Path(__file__).resolve().parent.parent
+    pkg_dir = repo_root / "fractalpus"
+    arena_dir = pkg_dir / "arena"
+    target = arena_dir / f"{mod_name}.py"
+    if not target.is_file():
+        raise ModuleNotFoundError(f"No module named {full_name!r}", name=full_name)
+
+    root_pkg = _ensure_package("fractalpus", pkg_dir)
+    pkg_path = getattr(root_pkg, "__path__", None)
+    if isinstance(pkg_path, list) and str(pkg_dir) not in pkg_path:
+        pkg_path.append(str(pkg_dir))
+    if "fractalpus.arena" not in sys.modules:
+        arena_pkg = ModuleType("fractalpus.arena")
+        arena_pkg.__path__ = [str(arena_dir)]
+        arena_pkg.__package__ = "fractalpus.arena"
+        sys.modules["fractalpus.arena"] = arena_pkg
+        setattr(root_pkg, "arena", arena_pkg)
+
+    spec = importlib.util.spec_from_file_location(full_name, target)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load module {full_name} from {target}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[full_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(full_name, None)
+        raise
+    setattr(sys.modules["fractalpus.arena"], mod_name, module)
+    return module
+
+
+try:
+    from fractalpus.arena.singularity_arena import main
+except ModuleNotFoundError as exc:
+    if exc.name not in {
+        "fractalpus",
+        "fractalpus.arena",
+        "fractalpus.arena.singularity_arena",
+    }:
+        raise
+    main = _load_arena_module("singularity_arena").main
 
 if __name__ == "__main__":
     raise SystemExit(main(sys.argv[1:]))

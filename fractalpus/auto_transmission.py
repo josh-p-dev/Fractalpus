@@ -24,6 +24,12 @@ from typing import Any, Mapping, Sequence
 
 from ._paths import load_plugin_script
 from . import jev_adapter
+from .budget.ledger import HOSTED_JEV_MODEL_ID, estimate_hosted_jev_cost_usd
+from .routing.thompson_bandit import (
+    ContextualThompsonBandit,
+    infer_repo_stack,
+    normalize_complexity_bucket,
+)
 
 try:
     from .storage_io import locked_append_jsonl as _locked_append_jsonl
@@ -35,7 +41,7 @@ _config_loader = load_plugin_script("config_loader")
 
 GEAR_ORDER: tuple[str, ...] = ("eco", "cruise", "high", "overdrive")
 VALID_LEVELS: tuple[str, ...] = ("l0", "l1", "l2", "l3", "worker", "peer_sniper")
-DEFAULT_JEV_MODEL: str = "jev-1.16.0"
+DEFAULT_JEV_MODEL: str = HOSTED_JEV_MODEL_ID
 DEFAULT_TIMEOUT_S: float = 1.4
 LEDGER_SCHEMA: str = "transmission_decision_v1"
 
@@ -137,6 +143,14 @@ class TransmissionDecision:
     clamped: bool
     signals: dict[str, Any]
     timestamp_utc: str
+    context_key: str | None = None
+    posterior_mean: float | None = None
+    sampled_utility: float | None = None
+    selected_gear: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.selected_gear:
+            object.__setattr__(self, "selected_gear", self.gear)
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable dictionary representation."""
@@ -686,6 +700,12 @@ def select_transmission_gear_and_model(
     emit_ledger: bool = True,
     timeout_s: float = DEFAULT_TIMEOUT_S,
     opener: Any = None,
+    use_bandit: bool = True,
+    bandit_seed: int | None = None,
+    repo_stack: str | None = None,
+    cost_weight: float = 1.0,
+    latency_weight: float = 0.01,
+    ops_dir: str | Path | None = None,
 ) -> TransmissionDecision:
     """Select the optimal gear and safe model for a task launch."""
     loaded_cfg = cfg if cfg is not None else _config_loader.load_config(cwd)
@@ -709,6 +729,9 @@ def select_transmission_gear_and_model(
     rationale = ""
     clamped = False
     chosen_gear = "cruise"
+    context_key: str | None = None
+    posterior_mean: float | None = None
+    sampled_utility: float | None = None
 
     pin = str(explicit_model or "").strip()
     if pin and pin.lower() != "auto":
@@ -767,7 +790,90 @@ def select_transmission_gear_and_model(
                     timeout_s=timeout_s,
                     opener=opener,
                 )
-            if jev_res and jev_res.get("ok"):
+            det_gear, det_rat, _ = deterministic_gear_score(
+                level=norm_level,
+                role=norm_role,
+                title=title,
+                brief_text=brief_text,
+                owned_globs=owned_globs,
+                retry_count=retry_count,
+                signals=signals,
+            )
+            jev_ok = bool(jev_res and jev_res.get("ok"))
+            complexity_bucket = (
+                normalize_complexity_bucket(str(jev_res["gear"]))
+                if jev_ok and jev_res is not None
+                else normalize_complexity_bucket(det_gear)
+            )
+            eff_repo_stack = (
+                str(repo_stack).strip().lower()
+                if repo_stack is not None and str(repo_stack).strip()
+                else infer_repo_stack(owned_globs=owned_globs, cwd=cwd)
+            )
+
+            bandit_sel: Any = None
+            if use_bandit:
+                eff_ops_dir = (
+                    Path(ops_dir)
+                    if ops_dir is not None
+                    else (Path(cwd) / ".ops" if cwd is not None else Path.cwd() / ".ops")
+                )
+                bandit = ContextualThompsonBandit.from_ops_dir(eff_ops_dir)
+                bandit_sel = bandit.select(
+                    level=norm_level,
+                    role=norm_role,
+                    complexity_bucket=complexity_bucket,
+                    repo_stack=eff_repo_stack,
+                    min_gear=min_gear,
+                    max_gear=max_gear,
+                    seed=bandit_seed,
+                    cost_weight=cost_weight,
+                    latency_weight=latency_weight,
+                    cfg=loaded_cfg,
+                )
+                context_key = bandit_sel.context_key
+                posterior_mean = bandit_sel.posterior_mean
+                sampled_utility = bandit_sel.sampled_utility
+
+            if bandit_sel is not None and bandit_sel.has_empirical_evidence:
+                raw_gear = str(bandit_sel.selected_gear)
+                safety_floor_clamped = False
+                if det_gear == "overdrive" and GEAR_ORDER.index(raw_gear) < GEAR_ORDER.index(
+                    "overdrive"
+                ):
+                    raw_gear = "overdrive"
+                    safety_floor_clamped = True
+                chosen_gear, gear_clamped = _clamp_gear_local(
+                    raw_gear, min_gear, max_gear, loaded_cfg
+                )
+                clamped = gear_clamped or safety_floor_clamped
+                if jev_ok and jev_res is not None:
+                    source = "thompson+jev_hosted"
+                    confidence = jev_res.get("confidence")
+                    jev_call_id = jev_res.get("jev_call_id")
+                    latency_ms = int(jev_res.get("latency_ms") or 0)
+                    jev_rat = str(jev_res.get("rationale") or "")
+                    rationale = (
+                        f"thompson+jev_hosted: bandit={bandit_sel.selected_gear} "
+                        f"(ctx={context_key}, obs={bandit_sel.observations}, "
+                        f"post_mean={posterior_mean}) | {jev_rat}"
+                    )
+                else:
+                    source = "thompson_empirical"
+                    latency_ms = int((jev_res or {}).get("latency_ms") or 0)
+                    jev_reason = str((jev_res or {}).get("reason") or "")
+                    rationale = (
+                        f"thompson_empirical: bandit={bandit_sel.selected_gear} "
+                        f"(ctx={context_key}, obs={bandit_sel.observations}, "
+                        f"post_mean={posterior_mean})"
+                    )
+                    if jev_reason:
+                        rationale = f"{rationale} [jev={jev_reason}]"
+                if safety_floor_clamped:
+                    rationale = f"{rationale} [safety_floor=overdrive]"
+                if gear_clamped:
+                    rationale = f"{rationale} (clamped {raw_gear}->{chosen_gear})"
+            elif jev_ok and jev_res is not None:
                 raw_gear = str(jev_res["gear"])
                 chosen_gear, gear_clamped = _clamp_gear_local(
                     raw_gear, min_gear, max_gear, loaded_cfg
@@ -781,15 +887,7 @@ def select_transmission_gear_and_model(
                 if gear_clamped:
                     rationale = f"{rationale} (clamped {raw_gear}->{chosen_gear})"
             else:
-                raw_gear, det_rat, _ = deterministic_gear_score(
-                    level=norm_level,
-                    role=norm_role,
-                    title=title,
-                    brief_text=brief_text,
-                    owned_globs=owned_globs,
-                    retry_count=retry_count,
-                    signals=signals,
-                )
+                raw_gear = det_gear
                 chosen_gear, gear_clamped = _clamp_gear_local(
                     raw_gear, min_gear, max_gear, loaded_cfg
                 )
@@ -825,6 +923,10 @@ def select_transmission_gear_and_model(
         clamped=clamped,
         signals=signals,
         timestamp_utc=ts,
+        context_key=context_key,
+        posterior_mean=posterior_mean,
+        sampled_utility=sampled_utility,
+        selected_gear=chosen_gear,
     )
 
     ledger_record: dict[str, Any] = {
@@ -833,9 +935,13 @@ def select_transmission_gear_and_model(
         "level": norm_level,
         "role": norm_role,
         "gear": chosen_gear,
+        "selected_gear": chosen_gear,
         "selected_model": selected_model,
         "tier_range": tier_range,
         "source": source,
+        "context_key": context_key,
+        "posterior_mean": posterior_mean,
+        "sampled_utility": sampled_utility,
         "jev_call_id": jev_call_id,
         "latency_ms": latency_ms,
         "rationale": rationale,

@@ -444,3 +444,55 @@ def test_budget_ledger_privacy_fresh_uninitialized_clone_vs_initialized_repo(tmp
     )
     assert _organ_by_id(init_report, "budget_ledger_privacy")["verdict"] == "HALF_WIRED"
     assert init_report["ok"] is False
+
+
+def test_specialization_overlays_installed_wheel_bus_cells_resolution(tmp_path: Path) -> None:
+    from fractalpus.organ_probes._common import OrganProbeContext
+    from fractalpus.organ_probes.specialization_overlays import (
+        _find_bus_cells_dir,
+        audit_specialization_overlays,
+    )
+
+    # 1. Installed wheel layout: <site_pkg>/fractalpus/_plugin_root/scripts/org_bus.py
+    #    with sibling <site_pkg>/fractalpus/bus_cells/launch_cell.py referencing specialization_selector.
+    site_pkg = tmp_path / "site_pkg"
+    pkg_dir = site_pkg / "fractalpus"
+    plugin_root = pkg_dir / "_plugin_root"
+    (plugin_root / "scripts").mkdir(parents=True)
+    wheel_bus = plugin_root / "scripts" / "org_bus.py"
+    wheel_bus.write_text("# thin launcher delegating to fractalpus.bus_cells\n", encoding="utf-8")
+
+    (pkg_dir / "bus_cells").mkdir(parents=True)
+    (pkg_dir / "bus_cells" / "launch_cell.py").write_text(
+        "from fractalpus import specialization_selector\n", encoding="utf-8"
+    )
+    (pkg_dir / "specialization_selector.py").write_text("SELECTOR_READY = True\n", encoding="utf-8")
+
+    downstream_repo = tmp_path / "downstream_repo"
+    downstream_repo.mkdir()
+
+    resolved = _find_bus_cells_dir(downstream_repo, plugin_root, wheel_bus)
+    assert resolved == pkg_dir / "bus_cells"
+
+    # End-to-end probe passes L2 when bus_cells is resolved from installed-wheel layout.
+    spec = next(o for o in ORGANS_REGISTRY if o["id"] == "specialization_overlays")
+    healthy = _healthy_config()
+    ctx = OrganProbeContext(
+        spec=spec,
+        repo_root=downstream_repo,
+        package_root=plugin_root,
+        shipped_cfg=copy.deepcopy(healthy),
+        active_cfg=copy.deepcopy(healthy),
+        init_res=None,
+        has_prior_waves=False,
+    )
+    result = audit_specialization_overlays(ctx)
+    assert result["levels"]["l2_zero_flag_runtime"]["status"] == "pass"
+    assert result["verdict"] in {"ACTIVE_DEFAULT", "ACTIVE_LIVE"}
+
+    # 2. Repo-local stub scripts/org_bus.py without fractalpus/bus_cells still returns None.
+    stub_repo = tmp_path / "stub_repo"
+    (stub_repo / "scripts").mkdir(parents=True)
+    stub_bus = stub_repo / "scripts" / "org_bus.py"
+    stub_bus.write_text("# repo-local stub without bus_cells\n", encoding="utf-8")
+    assert _find_bus_cells_dir(stub_repo, plugin_root, stub_bus) is None

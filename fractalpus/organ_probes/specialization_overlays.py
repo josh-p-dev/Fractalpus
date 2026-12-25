@@ -22,12 +22,30 @@ def _find_bus_cells_dir(repo_root: Path, package_root: Path, bus_path: Path | No
     """Resolve the ``fractalpus/bus_cells`` directory aligned with ``bus_path`` (if found)."""
     if bus_path is not None:
         sibling = bus_path.parent.parent / "fractalpus" / "bus_cells"
-        return sibling if sibling.is_dir() else None
+        if sibling.is_dir():
+            return sibling
+        try:
+            in_repo = bus_path.resolve().is_relative_to(repo_root.resolve())
+        except OSError:
+            in_repo = False
+        if in_repo:
+            return None
+        if bus_path.parent.parent.name == "_plugin_root":
+            wheel_cells = bus_path.parent.parent.parent / "bus_cells"
+            if wheel_cells.is_dir():
+                return wheel_cells
+        for root in (package_root, _code_root()):
+            candidate = root / "fractalpus" / "bus_cells"
+            if candidate.is_dir():
+                return candidate
+        local_cells = Path(__file__).resolve().parent.parent / "bus_cells"
+        return local_cells if local_cells.is_dir() else None
     for root in (repo_root, package_root, _code_root()):
         candidate = root / "fractalpus" / "bus_cells"
         if candidate.is_dir():
             return candidate
-    return None
+    local_cells = Path(__file__).resolve().parent.parent / "bus_cells"
+    return local_cells if local_cells.is_dir() else None
 
 
 @register_organ_probe(

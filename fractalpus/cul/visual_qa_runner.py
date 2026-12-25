@@ -12,6 +12,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Callable
@@ -23,7 +24,30 @@ from fractalpus.cul.jev_vision_pyramid import JevVisualPyramid, VisionSearchBudg
 from fractalpus.cul.native_bridge import normalize_origin
 from fractalpus.cul.trace_validator import serialize_trace_v1
 
-__all__ = ["run_visual_qa"]
+__all__ = [
+    "run_visual_qa",
+    "CaptureContainmentError",
+    "DEFAULT_CAPTURE_CODEC",
+    "DEFAULT_CAPTURE_QUALITY",
+    "DEFAULT_RING_BUFFER_MAX_BYTES",
+    "DEFAULT_CAPTURE_TTL_HOURS",
+    "CAPTURE_META_SCHEMA_VERSION",
+    "resolve_visual_qa_capture_root",
+    "validate_private_capture_path",
+    "write_capture_metadata",
+    "enforce_capture_ring_buffer",
+]
+
+DEFAULT_CAPTURE_CODEC = "jpeg"
+DEFAULT_CAPTURE_QUALITY = 80
+DEFAULT_RING_BUFFER_MAX_BYTES = 500 * 1024 * 1024
+DEFAULT_CAPTURE_TTL_HOURS = 24.0
+CAPTURE_META_SCHEMA_VERSION = "1.0"
+_CAPTURE_IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png"})
+
+
+class CaptureContainmentError(ValueError):
+    """Raised when a Visual QA capture path violates private containment rules."""
 
 _VALID_VISION_MODES = frozenset({"dom-only", "jev-pyramid"})
 _BLOCKING_SEVERITIES = frozenset({"error", "critical", "high", "blocking"})
@@ -377,6 +401,292 @@ _DOM_AUDIT_JS = r"""() => {
 }"""
 
 
+def _normalize_for_compare(path: Path) -> Path:
+    return Path(os.path.normcase(str(path)))
+
+
+def _is_same_or_relative(cand: Path, base: Path) -> bool:
+    c = _normalize_for_compare(cand)
+    b = _normalize_for_compare(base)
+    try:
+        c.relative_to(b)
+        return True
+    except ValueError:
+        return False
+
+
+def _find_package_repo_root() -> Path | None:
+    cur = Path(__file__).resolve()
+    for anc in (cur, *cur.parents):
+        if (anc / ".git").exists():
+            return anc
+    return None
+
+
+def _parse_iso_ts(value: Any) -> float | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    raw = value.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def validate_private_capture_path(
+    path: str | Path,
+    *,
+    repo_root: str | Path | None = None,
+) -> Path:
+    """Validate that a capture path stays outside git repos and the legacy tempdir."""
+    if not isinstance(path, (str, Path)):
+        raise CaptureContainmentError(
+            f"Capture path must be a str or Path (got {type(path).__name__})"
+        )
+    if isinstance(path, str) and not path.strip():
+        raise CaptureContainmentError("Capture path must not be empty or whitespace")
+
+    raw_path = Path(path).expanduser()
+    logical = Path(os.path.abspath(str(raw_path)))
+    resolved = raw_path.resolve(strict=False)
+
+    # Reject if inside any git repository (walking both logical and resolved paths).
+    for candidate in (logical, resolved):
+        for anc in (candidate, *candidate.parents):
+            if (anc / ".git").exists():
+                raise CaptureContainmentError(
+                    f"Capture path must not be inside a git repository: {candidate} (found .git in {anc})"
+                )
+
+    if repo_root is not None:
+        rr_raw = Path(repo_root).expanduser()
+        rr_logical = Path(os.path.abspath(str(rr_raw)))
+        rr_resolved = rr_raw.resolve(strict=False)
+        for candidate in (logical, resolved):
+            for base in (rr_logical, rr_resolved):
+                if _is_same_or_relative(candidate, base):
+                    raise CaptureContainmentError(
+                        f"Capture path must not be inside repo_root ({base}): {candidate}"
+                    )
+
+    pkg_root = _find_package_repo_root()
+    if pkg_root is not None:
+        for candidate in (logical, resolved):
+            if _is_same_or_relative(candidate, pkg_root):
+                raise CaptureContainmentError(
+                    f"Capture path must not be inside package git repository ({pkg_root}): {candidate}"
+                )
+
+    legacy_resolved = Path(tempfile.gettempdir()).resolve(strict=False) / "fractalpus_visual_qa"
+    legacy_raw = Path(os.path.abspath(tempfile.gettempdir())) / "fractalpus_visual_qa"
+    for candidate in (logical, resolved):
+        for legacy in (legacy_resolved, legacy_raw):
+            if _is_same_or_relative(candidate, legacy):
+                raise CaptureContainmentError(
+                    f"Capture path must not use legacy tempdir ({legacy}): {candidate}"
+                )
+
+    return resolved
+
+
+def resolve_visual_qa_capture_root(*, repo_root: str | Path | None = None) -> Path:
+    """Resolve and validate the canonical private Visual QA capture root directory."""
+    env_capture_root = os.environ.get("FRACTALPUS_VISUAL_QA_CAPTURE_ROOT", "").strip()
+    if env_capture_root:
+        return validate_private_capture_path(Path(env_capture_root).expanduser(), repo_root=repo_root)
+
+    env_ops_root = os.environ.get("FRACTALPUS_OPS_ROOT", "").strip()
+    if env_ops_root:
+        return validate_private_capture_path(
+            Path(env_ops_root).expanduser() / "dogfood" / "visual_qa",
+            repo_root=repo_root,
+        )
+
+    if os.name == "nt" and (Path("D:/Fractalpus-ops").exists() or Path("D:/").exists()):
+        return validate_private_capture_path(
+            Path("D:/Fractalpus-ops/dogfood/visual_qa"),
+            repo_root=repo_root,
+        )
+
+    return validate_private_capture_path(
+        Path.home() / ".local" / "share" / "fractalpus-ops" / "dogfood" / "visual_qa",
+        repo_root=repo_root,
+    )
+
+
+def write_capture_metadata(
+    capture_path: str | Path,
+    *,
+    capture_root: str | Path,
+    codec: str = DEFAULT_CAPTURE_CODEC,
+    quality: int | None = DEFAULT_CAPTURE_QUALITY,
+    max_ring_buffer_bytes: int = DEFAULT_RING_BUFFER_MAX_BYTES,
+    ttl_hours: float = DEFAULT_CAPTURE_TTL_HOURS,
+    sha256: str | None = None,
+    size_bytes: int | None = None,
+) -> tuple[Path, dict[str, Any]]:
+    """Atomically write `<capture_path>.meta.json` sidecar metadata."""
+    cap_path = Path(capture_path)
+    norm_codec = codec.strip().lower()
+    if norm_codec == "jpg":
+        norm_codec = "jpeg"
+
+    if (size_bytes is None or sha256 is None) and cap_path.is_file():
+        data = cap_path.read_bytes()
+        if size_bytes is None:
+            size_bytes = len(data)
+        if sha256 is None:
+            sha256 = hashlib.sha256(data).hexdigest()
+
+    now_dt = datetime.now(timezone.utc)
+    expires_dt = now_dt + timedelta(hours=float(ttl_hours))
+    meta_dict: dict[str, Any] = {
+        "schema_version": CAPTURE_META_SCHEMA_VERSION,
+        "created_utc": now_dt.isoformat(),
+        "expires_utc": expires_dt.isoformat(),
+        "ttl_hours": float(ttl_hours),
+        "codec": norm_codec,
+        "quality": int(quality) if (norm_codec == "jpeg" and quality is not None) else None,
+        "max_ring_buffer_bytes": int(max_ring_buffer_bytes),
+        "size_bytes": int(size_bytes) if size_bytes is not None else 0,
+        "sha256": sha256,
+        "capture_root": str(capture_root),
+    }
+    meta_path = Path(str(cap_path) + ".meta.json")
+    _atomic_write_text(
+        meta_path,
+        json.dumps(meta_dict, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+    )
+    return meta_path, meta_dict
+
+
+def enforce_capture_ring_buffer(
+    capture_root: str | Path,
+    *,
+    max_bytes: int = DEFAULT_RING_BUFFER_MAX_BYTES,
+    ttl_hours: float = DEFAULT_CAPTURE_TTL_HOURS,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Enforce TTL expiry and FIFO byte budget on capture images and their .meta.json sidecars."""
+    resolved_root = validate_private_capture_path(capture_root)
+    max_bytes_i = int(max_bytes)
+    if not resolved_root.exists():
+        return {
+            "capture_root": str(resolved_root),
+            "evicted_expired": [],
+            "evicted_fifo": [],
+            "remaining_files": 0,
+            "remaining_bytes": 0,
+            "max_bytes": max_bytes_i,
+        }
+
+    current_ts = float(now_ts) if now_ts is not None else time.time()
+    ttl_seconds = float(ttl_hours) * 3600.0
+    entries: list[dict[str, Any]] = []
+
+    for entry in resolved_root.iterdir():
+        if entry.is_symlink():
+            continue
+        if not entry.is_file():
+            continue
+        if entry.suffix.lower() not in _CAPTURE_IMAGE_SUFFIXES:
+            continue
+        entry_resolved = entry.resolve(strict=False)
+        if not _is_same_or_relative(entry_resolved, resolved_root):
+            continue
+
+        try:
+            st = entry.stat()
+        except OSError:
+            continue
+        img_size = st.st_size
+        mtime = st.st_mtime
+
+        meta_path = Path(str(entry) + ".meta.json")
+        meta_valid = False
+        meta_size = 0
+        expires_ts: float | None = None
+        created_ts: float | None = None
+        if meta_path.exists() and not meta_path.is_symlink() and meta_path.is_file():
+            meta_resolved = meta_path.resolve(strict=False)
+            if _is_same_or_relative(meta_resolved, resolved_root):
+                meta_valid = True
+                try:
+                    meta_size = meta_path.stat().st_size
+                    meta_payload = json.loads(meta_path.read_text(encoding="utf-8"))
+                    if isinstance(meta_payload, dict):
+                        expires_ts = _parse_iso_ts(meta_payload.get("expires_utc"))
+                        created_ts = _parse_iso_ts(meta_payload.get("created_utc"))
+                except (OSError, ValueError, TypeError):
+                    pass
+
+        is_expired = False
+        if expires_ts is not None and current_ts >= expires_ts:
+            is_expired = True
+        elif current_ts - mtime > ttl_seconds:
+            is_expired = True
+
+        entries.append(
+            {
+                "path": entry,
+                "meta_path": meta_path if meta_valid else None,
+                "size": img_size + meta_size,
+                "sort_ts": created_ts if created_ts is not None else mtime,
+                "name": entry.name,
+                "expired": is_expired,
+            }
+        )
+
+    def _unlink_entry(item: dict[str, Any]) -> None:
+        try:
+            item["path"].unlink()
+        except OSError:
+            pass
+        mp = item["meta_path"]
+        if mp is not None:
+            try:
+                mp.unlink()
+            except OSError:
+                pass
+
+    evicted_expired: list[str] = []
+    remaining: list[dict[str, Any]] = []
+    for item in entries:
+        if item["expired"]:
+            _unlink_entry(item)
+            evicted_expired.append(item["name"])
+        else:
+            remaining.append(item)
+
+    total_bytes = sum(item["size"] for item in remaining)
+    evicted_fifo: list[str] = []
+    if total_bytes > max_bytes_i:
+        remaining.sort(key=lambda x: (x["sort_ts"], x["name"]))
+        kept: list[dict[str, Any]] = []
+        for item in remaining:
+            if total_bytes > max_bytes_i:
+                _unlink_entry(item)
+                total_bytes -= item["size"]
+                evicted_fifo.append(item["name"])
+            else:
+                kept.append(item)
+        remaining = kept
+
+    return {
+        "capture_root": str(resolved_root),
+        "evicted_expired": evicted_expired,
+        "evicted_fifo": evicted_fifo,
+        "remaining_files": len(remaining),
+        "remaining_bytes": max(0, total_bytes),
+        "max_bytes": max_bytes_i,
+    }
+
+
 def _assert_kill_switch_clear(
     kill_switch_path: str | Path | None = None,
     repo_root: str | Path | None = None,
@@ -713,6 +1023,9 @@ class _StaticHtmlFallbackParser(HTMLParser):
 def _capture_with_playwright(
     navigate_url: str,
     screenshot_file: Path,
+    *,
+    codec: str = DEFAULT_CAPTURE_CODEC,
+    quality: int = DEFAULT_CAPTURE_QUALITY,
 ) -> tuple[str, str, dict[str, Any]]:
     """Capture a 1280x720 screenshot and run the injected DOM geometry audit."""
     from playwright.sync_api import sync_playwright
@@ -750,7 +1063,16 @@ def _capture_with_playwright(
             except Exception:
                 pass
             screenshot_file.parent.mkdir(parents=True, exist_ok=True)
-            page.screenshot(path=str(screenshot_file), full_page=False)
+            norm_codec = codec.strip().lower()
+            if norm_codec in {"jpeg", "jpg"}:
+                page.screenshot(
+                    path=str(screenshot_file),
+                    full_page=False,
+                    type="jpeg",
+                    quality=int(quality),
+                )
+            else:
+                page.screenshot(path=str(screenshot_file), full_page=False, type="png")
             audit_payload = page.evaluate(_DOM_AUDIT_JS)
         finally:
             browser.close()
@@ -1023,6 +1345,10 @@ def run_visual_qa(
     vision_mode: str = "jev-pyramid",
     kill_switch_path: str | Path | None = None,
     repo_root: str | Path | None = None,
+    screenshot_format: str | None = None,
+    jpeg_quality: int = DEFAULT_CAPTURE_QUALITY,
+    max_ring_buffer_bytes: int = DEFAULT_RING_BUFFER_MAX_BYTES,
+    ttl_hours: float = DEFAULT_CAPTURE_TTL_HOURS,
 ) -> dict[str, Any]:
     """Run the real v3 Visual-QA pipeline against a local file or loopback HTTP(S) target."""
     _ = cul_bin  # Reserved for compatibility with caller contract.
@@ -1040,20 +1366,67 @@ def run_visual_qa(
     t_start = time.perf_counter()
     start_ns = time.time_ns()
 
-    # 2. Real visual capture via Playwright headless Chromium (+ clean static fallback).
-    if out_path is not None:
-        screenshot_file = Path(out_path).with_suffix(".png")
-    else:
+    # 2. Private capture containment & Option B codec resolution BEFORE launching Playwright.
+    effective_repo_root = (
+        repo_root
+        if (repo_root is not None and (Path(repo_root) / ".git").exists())
+        else None
+    )
+    norm_fmt = screenshot_format.strip().lower() if isinstance(screenshot_format, str) else None
+    if out_path is None:
+        capture_root = resolve_visual_qa_capture_root(repo_root=effective_repo_root)
+        codec = "png" if norm_fmt == "png" else DEFAULT_CAPTURE_CODEC
         sha12 = hashlib.sha256(target.strip().encode("utf-8")).hexdigest()[:12]
-        screenshot_file = Path(tempfile.gettempdir()) / "fractalpus_visual_qa" / f"{sha12}.png"
+        screenshot_file = capture_root / f"{sha12}{'.png' if codec == 'png' else '.jpg'}"
+        validate_private_capture_path(screenshot_file, repo_root=effective_repo_root)
+    else:
+        validate_private_capture_path(out_path, repo_root=effective_repo_root)
+        out_p = Path(out_path)
+        out_suffix = out_p.suffix.lower()
+        if norm_fmt in {"jpeg", "jpg"}:
+            codec = "jpeg"
+            screenshot_file = out_p.with_suffix(".jpg")
+        elif norm_fmt == "png":
+            codec = "png"
+            screenshot_file = out_p.with_suffix(".png")
+        elif out_suffix in {".jpg", ".jpeg"}:
+            codec = "jpeg"
+            screenshot_file = out_p
+        elif out_suffix in {".json", ".png"}:
+            codec = "png"
+            screenshot_file = out_p.with_suffix(".png")
+        else:
+            codec = DEFAULT_CAPTURE_CODEC
+            screenshot_file = out_p.with_suffix(".jpg")
+        validate_private_capture_path(screenshot_file, repo_root=effective_repo_root)
+        capture_root = screenshot_file.parent
 
+    # 3. Real visual capture via Playwright headless Chromium (+ clean static fallback).
     screenshot_path: str | None = None
     screenshot_sha256: str | None = None
+    screenshot_meta_path: str | None = None
     capture_backend = "playwright"
     try:
         screenshot_path, screenshot_sha256, audit_payload = _capture_with_playwright(
             navigate_url,
             screenshot_file,
+            codec=codec,
+            quality=jpeg_quality,
+        )
+        meta_path, _ = write_capture_metadata(
+            screenshot_file,
+            capture_root=capture_root,
+            codec=codec,
+            quality=jpeg_quality if codec == "jpeg" else None,
+            max_ring_buffer_bytes=max_ring_buffer_bytes,
+            ttl_hours=ttl_hours,
+            sha256=screenshot_sha256,
+        )
+        screenshot_meta_path = str(meta_path)
+        enforce_capture_ring_buffer(
+            capture_root,
+            max_bytes=max_ring_buffer_bytes,
+            ttl_hours=ttl_hours,
         )
     except BlockedOriginError:
         raise
@@ -1061,6 +1434,7 @@ def run_visual_qa(
         capture_backend = "static_html_fallback"
         screenshot_path = None
         screenshot_sha256 = None
+        screenshot_meta_path = None
         audit_payload = _capture_static_fallback(
             navigate_url,
             resolved_file,
@@ -1155,6 +1529,9 @@ def run_visual_qa(
         "capture_backend": capture_backend,
         "screenshot_path": screenshot_path,
         "screenshot_sha256": screenshot_sha256,
+        "screenshot_codec": codec,
+        "screenshot_meta_path": screenshot_meta_path,
+        "capture_root": str(capture_root),
         "defects": defects,
         "assertions": assertions,
         "elements_indexed": elements_indexed,
@@ -1167,7 +1544,7 @@ def run_visual_qa(
         "latency_ms": latency_ms,
     }
 
-    if out_path is not None:
+    if out_path is not None and Path(out_path).resolve(strict=False) != screenshot_file.resolve(strict=False):
         _atomic_write_text(
             Path(out_path),
             json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False) + "\n",

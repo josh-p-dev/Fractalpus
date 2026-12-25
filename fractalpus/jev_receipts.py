@@ -137,6 +137,16 @@ def validate_receipt_privacy(receipt: Mapping[str, Any]) -> None:
     _validate_privacy_node(receipt, "$", forbidden)
 
 
+_EXTRA_CANONICAL_FIELDS: tuple[str, ...] = (
+    "native_tokens",
+    "normalized_tokens",
+)
+_mod.CANONICAL_FIELDS = tuple(
+    dict.fromkeys((*_mod.CANONICAL_FIELDS, *_EXTRA_CANONICAL_FIELDS))
+)
+for _field in _EXTRA_CANONICAL_FIELDS:
+    _mod._FIELD_DEFAULTS.setdefault(_field, None)
+
 DEFAULT_RECEIPT_LEDGER_PATH = _mod.DEFAULT_RECEIPT_LEDGER_PATH
 SCHEMA_VERSION = _mod.SCHEMA_VERSION
 GENESIS_PREV_SHA256 = _mod.GENESIS_PREV_SHA256
@@ -256,10 +266,6 @@ find_receipts_by_parent = _mod.find_receipts_by_parent
 main = _mod.main
 
 __all__ = [
-    "HOSTED_JEV_PRICING_BASIS",
-    "TYPESAFE_STD_2027_INPUT_USD_PER_1M",
-    "TYPESAFE_STD_2027_OUTPUT_USD_PER_1M",
-    "estimate_hosted_jev_cost_usd",
     "DEFAULT_RECEIPT_LEDGER_PATH",
     "SCHEMA_VERSION",
     "GENESIS_PREV_SHA256",

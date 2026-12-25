@@ -70,6 +70,7 @@ KNOWN_LIVE_HOOK_KEYS: frozenset[str] = frozenset(
         "watch",
         "watch_ingest",
         "routing_bandit",
+        "route_model",
     }
 )
 

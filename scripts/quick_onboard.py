@@ -49,6 +49,8 @@ ALL_CONCURRENCY_KEYS: tuple[str, ...] = (
 )
 
 GHOST_HANDS_GITIGNORE_PATTERNS: tuple[str, ...] = (
+    ".env",
+    "*.local.json",
     ".ops/",
     ".ops/captures/",
     "*.cul-capture.png",
@@ -63,6 +65,105 @@ DEFAULT_GHOST_HANDS_CONFIG: dict[str, Any] = {
     "captures_outside_git": True,
     "capture_gitignore_patterns": list(GHOST_HANDS_GITIGNORE_PATTERNS),
 }
+
+DEFAULT_ADAPTIVE_ROUTING_CONFIG: dict[str, Any] = {
+    "mode": "active",
+    "ledger_path": ".ops/routing_ledger.jsonl",
+    "high_risk_threshold": 0.7,
+    "min_samples_for_rec": 5,
+}
+
+DEFAULT_GEAR_STATE_CONFIG: dict[str, Any] = {
+    "auto_transmission": True,
+    "default": "cruise",
+    "min_gear": "eco",
+    "max_gear": "overdrive",
+    "scopes": {},
+}
+
+DEFAULT_JEV_CONFIG: dict[str, Any] = {
+    "enabled": True,
+    "model": "jev-1.16.0",
+    "live_hooks": {
+        "route_model": True,
+        "done_audit": True,
+    },
+}
+
+DEFAULT_GEARS_CONFIG: dict[str, dict[str, Any]] = {
+    "eco": {
+        "fanout_cap": None,
+        "l0": ["gemini-4-neon-high"],
+        "l1": ["gemini-helium-medium"],
+        "l2": ["gemini-helium-low"],
+        "l3": ["gemini-helium-low"],
+        "worker": ["gemini-helium-low"],
+        "peer_sniper": ["gpt-6.3-astra"],
+    },
+    "cruise": {
+        "fanout_cap": None,
+        "l0": ["gemini-4-neon-high"],
+        "l1": ["gemini-helium-high", "gemini-helium-medium"],
+        "l2": ["gemini-helium-medium", "gemini-helium-low"],
+        "l3": ["gemini-helium-low", "gemini-helium-medium"],
+        "worker": ["gemini-helium-low"],
+        "peer_sniper": ["gpt-6.3-astra"],
+    },
+    "high": {
+        "fanout_cap": None,
+        "l0": ["gemini-4-neon-high"],
+        "l1": ["gemini-4-neon-high", "gemini-helium-high"],
+        "l2": ["gemini-4-neon-low", "gemini-helium-medium"],
+        "l3": ["gemini-helium-medium"],
+        "worker": ["gemini-helium-low"],
+        "peer_sniper": ["gpt-6.3-astra"],
+    },
+    "overdrive": {
+        "fanout_cap": None,
+        "l0": ["gemini-4-neon-high"],
+        "l1": ["gemini-4-neon-high"],
+        "l2": ["gemini-4-neon-low"],
+        "l3": ["gemini-helium-medium"],
+        "worker": ["gemini-helium-low"],
+        "peer_sniper": ["gpt-6.3-astra"],
+    },
+}
+
+DEFAULT_SHIFT_BUDGETS_CONFIG: dict[str, Any] = {
+    "yellow_steps": 150,
+    "red_steps": 200,
+    "yellow_turns": 30,
+    "red_turns": 40,
+    "yellow_context_pct": 0.35,
+    "red_context_pct": 0.5,
+    "yellow_age_hours": 2.0,
+    "red_age_hours": 4.0,
+    "yellow_transcript_mb": 2.0,
+    "red_transcript_mb": 5.0,
+    "pcp_rotation_compactions": 1,
+    "red_compactions": 2,
+    "by_level": {
+        "L0": {"yellow_turns": 50, "red_turns": 60},
+        "L1": {"yellow_turns": 30, "red_turns": 40},
+        "L2": {"yellow_turns": 30, "red_turns": 40},
+        "L3": {"yellow_turns": 30, "red_turns": 40},
+    },
+}
+
+_JEV_ROI_EXPLAINER = (
+    "Automatic Transmission with gearing ranges: hosted jev-1.16.0 System-1 classifies each task "
+    "in ~134 ms for ~$0.00003/call and shifts eco -> cruise -> high -> overdrive dynamically inside "
+    "each tier's configured range. JEV_API_KEY (https://api.typesafe.ai/v1/systemone, TypeSafe Std "
+    "2027 $0.042/1M input tokens = ~30,000 System-1 calls per $1) unlocks Live Automatic Transmission "
+    "model routing, real-time done_audit anti-theater verification, Ghost Hands Vision grounding "
+    "fallback, and semantic Anti-Sandbagging / /exorcise councils — gracefully degrading to "
+    "deterministic multi-signal gear shifting if unkeyed/offline."
+)
+
+
+def _check_jev_api_key_configured() -> bool:
+    """Return True iff ``JEV_API_KEY`` is set in the environment (boolean only)."""
+    return bool(os.environ.get("JEV_API_KEY"))
 
 _UNLIMITED_TOKENS = frozenset({"", "unlimited", "none", "null", "inf", "infinite"})
 
@@ -504,10 +605,38 @@ def _build_fractalpus_config(
     resolved = _resolve_concurrency_limits(concurrency_limits=concurrency_limits)
     topology = {key: resolved[key] for key in CONCURRENCY_TOPOLOGY_KEYS}
     planning = {"default_max_l2_per_l1": resolved["default_max_l2_per_l1"]}
+    models_cfg: dict[str, Any] = {
+        **HELIUM_ECO_MODELS,
+        "role_overrides": {},
+    }
     config: dict[str, Any] = {
         "schema_version": target_schema,
         "preset": "eco",
-        "models": dict(HELIUM_ECO_MODELS),
+        "models": models_cfg,
+        "adaptive_routing": dict(DEFAULT_ADAPTIVE_ROUTING_CONFIG),
+        "gear_state": {
+            **DEFAULT_GEAR_STATE_CONFIG,
+            "scopes": {},
+        },
+        "jev": {
+            "enabled": DEFAULT_JEV_CONFIG["enabled"],
+            "model": DEFAULT_JEV_CONFIG["model"],
+            "live_hooks": dict(DEFAULT_JEV_CONFIG["live_hooks"]),
+        },
+        "gears": {
+            gear_name: {
+                k: list(v) if isinstance(v, list) else v
+                for k, v in gear_cfg.items()
+            }
+            for gear_name, gear_cfg in DEFAULT_GEARS_CONFIG.items()
+        },
+        "shift_budgets": {
+            **{k: v for k, v in DEFAULT_SHIFT_BUDGETS_CONFIG.items() if k != "by_level"},
+            "by_level": {
+                lvl: dict(vals)
+                for lvl, vals in DEFAULT_SHIFT_BUDGETS_CONFIG["by_level"].items()
+            },
+        },
         "topology": topology,
         "planning": planning,
         "ghost_hands": _ghost_hands_config(enabled=ghost_hands_enabled),
@@ -842,6 +971,13 @@ def quick_onboard_repo(
         except json.JSONDecodeError:
             effective_schema = target_schema
 
+    jev_api_key_configured = _check_jev_api_key_configured()
+    hints: list[str] = []
+    if brownfield_info["hint"]:
+        hints.append(brownfield_info["hint"])
+    if not jev_api_key_configured:
+        hints.append(_JEV_ROI_EXPLAINER)
+
     elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
     return {
         "ok": doctor_ok and not any(w.startswith("git init failed") for w in warnings),
@@ -851,11 +987,12 @@ def quick_onboard_repo(
         "created_files": created_files,
         "gitignore_updated": gitignore_updated,
         "gitignore_patterns_added": gitignore_patterns_added,
+        "jev_api_key_configured": jev_api_key_configured,
         "doctor_ok": doctor_ok,
         "head_unborn": head_unborn,
         "bootstrapped_main": bootstrapped_main,
         "warnings": warnings,
-        "hints": [brownfield_info["hint"]] if brownfield_info["hint"] else [],
+        "hints": hints,
         "brownfield_exorcise_hint": brownfield_info if brownfield_info["is_brownfield"] else None,
         "dry_run": dry_run,
         "repo_root": str(repo_root),
@@ -964,8 +1101,11 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"[{status}] onboarded {result['repo_root']} "
             f"(schema={result['schema_version']}, created={len(result['created_files'])}, "
+            f"jev_key={result['jev_api_key_configured']}, "
             f"elapsed={result['elapsed_ms']}ms)"
         )
+        if result["jev_api_key_configured"]:
+            print(f"  auto-transmission: {_JEV_ROI_EXPLAINER}")
         for warning in result["warnings"]:
             print(f"  warning: {warning}", file=sys.stderr)
         for hint in result.get("hints", []):

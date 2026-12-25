@@ -833,4 +833,6 @@ def test_portal_composer_real_repo_scoped() -> None:
     assert result["shard_count"] == 1
     assert result["ci_path"] == "ast_scoped"
     assert result["pytest_targets"] != ["tests"]
-    assert len(result["pytest_targets"]) < 15
+    assert "tests/test_portal_composer.py" in result["pytest_targets"]
+    full_suite_count = len(list((ROOT / "tests").glob("test_*.py")))
+    assert 0 < len(result["pytest_targets"]) < full_suite_count

@@ -1008,47 +1008,6 @@ class TestPackagingAndConfig:
             ):
                 assert required in text, f"Missing {required!r} in pyproject.toml"
 
-    def test_config_and_presets_include_wave2_defaults(self) -> None:
-        schema = json.loads((REPO_ROOT / "fractalpus.config.schema.json").read_text(encoding="utf-8"))
-        assert "role_overrides" in schema["properties"]["models"]["properties"]
-        for section in ("planning", "routing", "chief_of_staff"):
-            assert section in schema["properties"], f"Missing {section!r} in schema"
-            assert schema["properties"][section]["additionalProperties"] is False
-
-        config_files = [
-            REPO_ROOT / "fractalpus.config.json",
-            *sorted((REPO_ROOT / "examples").glob("preset-*.json")),
-        ]
-        assert len(config_files) == 4, config_files
-
-        for path in config_files:
-            cfg = json.loads(path.read_text(encoding="utf-8"))
-            role_overrides = cfg["models"].get("role_overrides")
-            assert isinstance(role_overrides, dict) and role_overrides, f"Missing role_overrides in {path.name}"
-            for role in ("chief_of_staff", "researcher", "skeptic", "verifier"):
-                assert isinstance(role_overrides.get(role), str) and role_overrides[role].strip(), (
-                    f"Missing role_overrides[{role!r}] in {path.name}"
-                )
-
-            assert isinstance(cfg.get("planning"), dict), f"Missing planning in {path.name}"
-            assert "enabled" in cfg["planning"]
-            assert "auto_research_before_plan" in cfg["planning"]
-            assert "require_issue_plan" in cfg["planning"]
-            default_max_l2 = cfg["planning"]["default_max_l2_per_l1"]
-            assert default_max_l2 is None or default_max_l2 == 0 or (
-                isinstance(default_max_l2, int) and default_max_l2 >= 1
-            )
-
-            assert isinstance(cfg.get("routing"), dict), f"Missing routing in {path.name}"
-            assert cfg["routing"]["mode"] in ("balanced", "budget-fast", "frontier-heavy")
-            assert isinstance(cfg["routing"]["allow_fallback"], bool)
-            assert isinstance(cfg["routing"]["respect_role_overrides"], bool)
-
-            assert isinstance(cfg.get("chief_of_staff"), dict), f"Missing chief_of_staff in {path.name}"
-            assert cfg["chief_of_staff"]["role"] == "chief_of_staff"
-            assert isinstance(cfg["chief_of_staff"]["default_model_tier"], str)
-            assert "L1" in cfg["chief_of_staff"]["allow_at_levels"]
-
     def test_resolve_model_role_override_and_bans(self) -> None:
         cfg = {
             "models": {

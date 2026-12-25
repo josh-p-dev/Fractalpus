@@ -227,7 +227,7 @@ def test_v140_typed_resolvers_defaults_and_coercion() -> None:
 
     ar = config_loader.resolve_adaptive_routing(cfg={})
     assert ar == {
-        "mode": "shadow",
+        "mode": "active",
         "ledger_path": ".ops/routing_ledger.jsonl",
         "high_risk_threshold": 0.7,
         "min_samples_for_rec": 5,

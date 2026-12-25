@@ -76,12 +76,12 @@ MODEL_TIERS: tuple[str, ...] = ("l0", "l1", "l2", "l3", "worker", "peer_sniper")
 DEFAULT_GEARS: dict[str, dict[str, Any]] = {
     "eco": {
         "models": {
-            "l0": ["gemini-helium-medium"],
-            "l1": ["gemini-helium-low"],
+            "l0": ["gemini-4-neon-high"],
+            "l1": ["gemini-helium-medium"],
             "l2": ["gemini-helium-low"],
             "l3": ["gemini-helium-low"],
             "worker": ["gemini-helium-low"],
-            "peer_sniper": ["gpt-6.3-astra"],
+            "peer_sniper": ["gemini-4-neon-low"],
         },
         "intelligence_range": ["low", "medium"],
         "shift_up_when": {
@@ -95,17 +95,17 @@ DEFAULT_GEARS: dict[str, dict[str, Any]] = {
             "confidence_min": 0.85,
         },
         "max_escalation_pct": 5,
-        "fanout_cap": 3,
+        "fanout_cap": None,
         "rationale": "Quota-stretch default: keep children on helium-low and escalate only critical hooks/secrets/contracts (<5%) to peer_sniper.",
     },
     "cruise": {
         "models": {
-            "l0": ["gemini-helium-medium"],
-            "l1": ["gemini-helium-medium"],
-            "l2": ["gemini-helium-low", "gemini-helium-medium"],
+            "l0": ["gemini-4-neon-high"],
+            "l1": ["gemini-helium-high", "gemini-helium-medium"],
+            "l2": ["gemini-helium-medium", "gemini-helium-low"],
             "l3": ["gemini-helium-low", "gemini-helium-medium"],
             "worker": ["gemini-helium-low"],
-            "peer_sniper": ["gpt-6.3-astra"],
+            "peer_sniper": ["gemini-4-neon-low"],
         },
         "intelligence_range": ["low", "medium"],
         "shift_up_when": {
@@ -119,17 +119,17 @@ DEFAULT_GEARS: dict[str, dict[str, Any]] = {
             "confidence_min": 0.80,
         },
         "max_escalation_pct": 15,
-        "fanout_cap": 5,
-        "rationale": "Balanced default: L0/L1 on helium-medium, L2/L3/worker on helium-low with auto-shift up on elevated 0.50-0.79 risk or repeated failures.",
+        "fanout_cap": None,
+        "rationale": "Balanced default: L0 on neon-high, L1 on helium-high/medium, L2/L3/worker on helium-low/medium with auto-shift up on elevated 0.50-0.79 risk or repeated failures.",
     },
     "high": {
         "models": {
-            "l0": ["gemini-4-neon-high", "gemini-helium-medium"],
-            "l1": ["gemini-4-neon-medium", "gemini-helium-medium"],
-            "l2": ["gemini-helium-high", "gemini-helium-medium"],
+            "l0": ["gemini-4-neon-high"],
+            "l1": ["gemini-4-neon-high", "gemini-helium-high"],
+            "l2": ["gemini-4-neon-low", "gemini-helium-medium"],
             "l3": ["gemini-helium-medium"],
-            "worker": ["gemini-helium-low", "gemini-helium-medium"],
-            "peer_sniper": ["gpt-6.3-astra"],
+            "worker": ["gemini-helium-low"],
+            "peer_sniper": ["gemini-4-neon-low"],
         },
         "intelligence_range": ["medium", "high"],
         "shift_up_when": {
@@ -143,17 +143,17 @@ DEFAULT_GEARS: dict[str, dict[str, Any]] = {
             "confidence_min": 0.90,
         },
         "max_escalation_pct": 35,
-        "fanout_cap": 8,
+        "fanout_cap": None,
         "rationale": "High-velocity complex work: upper bucket on L1/L2, tighter Jev PR/receipt gates, and proactive peer_sniper audits on core changes.",
     },
     "overdrive": {
         "models": {
             "l0": ["gemini-4-neon-high"],
-            "l1": ["gemini-4-neon-medium"],
-            "l2": ["gemini-helium-high"],
-            "l3": ["gemini-helium-high", "gemini-helium-medium"],
-            "worker": ["gemini-helium-medium"],
-            "peer_sniper": ["gpt-6.3-astra"],
+            "l1": ["gemini-4-neon-high"],
+            "l2": ["gemini-4-neon-low"],
+            "l3": ["gemini-helium-medium"],
+            "worker": ["gemini-helium-low"],
+            "peer_sniper": ["gemini-4-neon-low"],
         },
         "intelligence_range": ["high", "high"],
         "shift_up_when": {
@@ -167,7 +167,7 @@ DEFAULT_GEARS: dict[str, dict[str, Any]] = {
             "confidence_min": 1.0,
         },
         "max_escalation_pct": 100,
-        "fanout_cap": 10,
+        "fanout_cap": None,
         "rationale": "Max capability within banned_models for hardest architecture/proof sprints (explicit human opt-in).",
     },
 }
@@ -496,6 +496,29 @@ def filter_models_for_tier(
         if find_banned_substring(model, cfg, allow_l0=allow_l0, tier=tier) is None:
             allowed.append(model)
     return allowed
+
+
+def resolve_tier_range(
+    level: str,
+    cfg: dict[str, Any] | None = None,
+) -> list[str]:
+    """Return the ordered ``[eco -> overdrive]`` deduplicated, banned-filtered model list for *level*."""
+    tier_l = str(level or "").strip().lower()
+    if tier_l not in MODEL_TIERS:
+        raise ValueError(f"invalid tier {level!r}; expected one of: {', '.join(MODEL_TIERS)}")
+    catalog = get_gears_catalog(cfg)
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for gear_name in get_gear_order(cfg):
+        gmodels = (catalog.get(gear_name) or {}).get("models") or {}
+        cands = gmodels.get(tier_l) or []
+        if not isinstance(cands, list):
+            cands = [str(cands)]
+        for model in filter_models_for_tier([str(c).strip() for c in cands if str(c).strip()], tier_l, cfg):
+            if model not in seen:
+                seen.add(model)
+                ordered.append(model)
+    return ordered
 
 
 def _scope_matches(
@@ -1029,11 +1052,13 @@ class AdaptiveGearController:
 
     def _fanout_cap(self, gear: str) -> int:
         catalog = get_gears_catalog(self.cfg)
-        raw_cap = (catalog.get(gear) or {}).get("fanout_cap", 5)
+        raw_cap = (catalog.get(gear) or {}).get("fanout_cap", None)
+        if raw_cap is None:
+            return 100
         try:
             cap = int(raw_cap)
         except (TypeError, ValueError):
-            cap = 5
+            cap = 100
         return max(1, cap)
 
     def _persist_event(self, event: GearTransitionEventV1) -> None:

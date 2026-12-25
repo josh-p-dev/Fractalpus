@@ -11,6 +11,15 @@ import threading
 from typing import Any, BinaryIO
 from urllib.parse import urlsplit
 
+from fractalpus.cul.desktop_matrix import (
+    DesktopActionReceipt,
+    DesktopCapabilities,
+    DesktopMatrix,
+    DesktopTier,
+    InputActionKind,
+    InputActionSpec,
+    detect_desktop_capabilities,
+)
 from fractalpus.cul.errors import (
     BlockedOriginError,
     BridgeBackpressureError,
@@ -21,6 +30,32 @@ from fractalpus.cul.errors import (
 MAX_MSG_BYTES = 1024 * 1024  # 1 MiB
 DEFAULT_MAX_PENDING = 32
 FRAME_HEADER_STRUCT = struct.Struct("<I")
+
+_DESKTOP_MATRIX_ALLOWED_OPS: frozenset[str] = frozenset(
+    {
+        "capabilities",
+        "desktop_capabilities",
+        "create_isolated_desktop",
+        "desktop_create",
+        "spawn_in_desktop",
+        "desktop_spawn",
+        "list_desktop_windows",
+        "desktop_windows",
+        "capture_desktop_window",
+        "desktop_capture",
+        "probe_desktop_uia",
+        "desktop_uia_probe",
+        "close_desktop",
+        "desktop_close",
+        "run_isolated_proof",
+        "inspect_watchable_desktop",
+        "watchable_inspect",
+        "move_to_watchable_desktop",
+        "watchable_move",
+        "dispatch_input",
+        "input_dispatch",
+    }
+)
 
 
 def normalize_origin(origin: str) -> str:
@@ -296,9 +331,127 @@ class NativeBridge:
         finally:
             self._release_slot()
 
+    def open_desktop_matrix(self, **kwargs: Any) -> DesktopMatrix:
+        """Create and return a DesktopMatrix facade instance."""
+        return DesktopMatrix(**kwargs)
+
+    @staticmethod
+    def _dispatch_desktop_matrix_op(
+        matrix: DesktopMatrix,
+        op: str,
+        params: dict[str, Any],
+    ) -> dict[str, Any]:
+        if op in ("capabilities", "desktop_capabilities"):
+            return matrix.capabilities().to_dict()
+        if op in ("create_isolated_desktop", "desktop_create"):
+            return matrix.create_isolated_desktop(**params).to_dict()
+        if op in ("spawn_in_desktop", "desktop_spawn"):
+            return matrix.spawn_in_desktop(**params)
+        if op in ("list_desktop_windows", "desktop_windows"):
+            return {"windows": [w.to_dict() for w in matrix.list_desktop_windows(**params)]}
+        if op in ("capture_desktop_window", "desktop_capture"):
+            return matrix.capture_desktop_window(**params).to_dict()
+        if op in ("probe_desktop_uia", "desktop_uia_probe"):
+            return {"elements": [e.to_dict() for e in matrix.probe_desktop_uia(**params)]}
+        if op in ("close_desktop", "desktop_close"):
+            return matrix.close_desktop(**params)
+        if op == "run_isolated_proof":
+            return matrix.run_isolated_proof(**params)
+        if op in ("inspect_watchable_desktop", "watchable_inspect"):
+            return matrix.inspect_watchable_desktop(**params).to_dict()
+        if op in ("move_to_watchable_desktop", "watchable_move"):
+            return matrix.move_to_watchable_desktop(**params)
+        if op in ("dispatch_input", "input_dispatch"):
+            arm_raw = params.get("arm_foreground_copilot", False)
+            if not isinstance(arm_raw, bool):
+                raise BridgeError(
+                    "arm_foreground_copilot must be a bool",
+                    details={"arm_foreground_copilot_type": type(arm_raw).__name__},
+                )
+            if "spec" in params:
+                raw_spec = params["spec"]
+                if isinstance(raw_spec, InputActionSpec):
+                    spec = raw_spec
+                elif isinstance(raw_spec, dict):
+                    spec = InputActionSpec.from_dict(raw_spec)
+                else:
+                    raise BridgeError(
+                        "dispatch_input 'spec' must be an InputActionSpec or dict",
+                        details={"spec_type": type(raw_spec).__name__},
+                    )
+            else:
+                spec_payload = {
+                    key: value for key, value in params.items() if key != "arm_foreground_copilot"
+                }
+                spec = InputActionSpec.from_dict(spec_payload)
+            return matrix.dispatch_input(spec, arm_foreground_copilot=arm_raw).to_dict()
+        raise BridgeError(
+            f"Unsupported DesktopMatrix operation: {op!r}",
+            details={"op": op},
+        )
+
+    def call_desktop_matrix(
+        self,
+        op: str,
+        params: dict[str, Any],
+        *,
+        origin: str,
+        desktop_matrix: DesktopMatrix | None = None,
+    ) -> dict[str, Any]:
+        """Validate origin/op/params and dispatch an allowlisted DesktopMatrix operation."""
+        self.validate_origin(origin)
+        if (
+            not isinstance(op, str)
+            or not op
+            or op.startswith("_")
+            or op not in _DESKTOP_MATRIX_ALLOWED_OPS
+        ):
+            raise BridgeError(
+                f"Unsupported DesktopMatrix operation: {op!r}",
+                details={"op": op if isinstance(op, str) else type(op).__name__},
+            )
+        if not isinstance(params, dict):
+            raise BridgeError(
+                "Params must be a dict",
+                details={"params_type": type(params).__name__},
+            )
+
+        self._acquire_slot()
+        owns_matrix = desktop_matrix is None
+        matrix = desktop_matrix
+        try:
+            if owns_matrix:
+                matrix = self.open_desktop_matrix()
+            assert matrix is not None
+            return self._dispatch_desktop_matrix_op(matrix, op, params)
+        finally:
+            try:
+                if owns_matrix and matrix is not None:
+                    matrix.close()
+            finally:
+                self._release_slot()
+
     def close(self) -> None:
         """Clear transport handler and stream references."""
         with self._io_lock:
             self._transport_handler = None
             self._stdin_stream = None
             self._stdout_stream = None
+
+
+__all__ = [
+    "MAX_MSG_BYTES",
+    "DEFAULT_MAX_PENDING",
+    "FRAME_HEADER_STRUCT",
+    "normalize_origin",
+    "encode_frame",
+    "decode_frame",
+    "NativeBridge",
+    "DesktopActionReceipt",
+    "DesktopCapabilities",
+    "DesktopMatrix",
+    "DesktopTier",
+    "InputActionKind",
+    "InputActionSpec",
+    "detect_desktop_capabilities",
+]

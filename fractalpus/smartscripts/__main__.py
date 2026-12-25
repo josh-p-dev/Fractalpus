@@ -24,6 +24,7 @@ from .runtime import SmartScriptRuntime, SmartScriptStore
 DEFAULT_STORE_DIR = ".ops/smartscripts"
 DEFAULT_WAL_PATH = ".ops/smartscripts/trajectories.wal.jsonl"
 DEFAULT_SESSION_DIR = ".ops/smartscripts/sessions"
+DEFAULT_CEREBELLUM_STORE_DIR = ".ops/smartscripts/cerebellum"
 
 
 def _parse_typed_value(raw: str) -> Any:
@@ -1095,6 +1096,173 @@ def _cmd_fleet_materialize(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_cerebellum_dag(cc_mod: Any, target: str, store_dir: str) -> Any:
+    target_path = Path(target)
+    if target_path.is_file():
+        return cc_mod.CompiledCerebellumDag.load(target_path)
+    return cc_mod.CerebellumAutoCompiler.load_from_store(target, store_dir=store_dir)
+
+
+def _serialize_cerebellum_item(item: Any) -> Any:
+    if hasattr(item, "to_dict") and callable(item.to_dict):
+        return item.to_dict()
+    return item
+
+
+def _cmd_cerebellum_compile(args: argparse.Namespace) -> int:
+    from . import cerebellum_compiler as cc
+
+    store_dir = args.store_dir or getattr(cc, "DEFAULT_CEREBELLUM_STORE_DIR", DEFAULT_CEREBELLUM_STORE_DIR)
+    labels = cc.load_outcome_labels(args.outcomes) if args.outcomes else None
+
+    try:
+        compiler = cc.CerebellumAutoCompiler(
+            store_dir=store_dir,
+            min_support=args.min_support,
+            require_live_provenance=not bool(args.allow_synthetic),
+            factor_motifs=not bool(args.no_factor_motifs),
+        )
+        report = compiler.compile(
+            ghost_traces=tuple(args.ghost_trace),
+            cognitive_traces=tuple(args.cognitive_traces),
+            outcome_labels=labels,
+            persist=True,
+        )
+    except (cc.TierBCompilationBlockedError, cc.PlaybookIntegrityError) as exc:
+        _emit_error(str(exc), as_json=args.json, verb="cerebellum compile")
+        return 1
+
+    if hasattr(report, "to_dict") and callable(report.to_dict):
+        payload: dict[str, Any] = dict(report.to_dict())
+    elif isinstance(report, dict):
+        payload = dict(report)
+    else:
+        payload = {
+            "compiled_dags": [
+                _serialize_cerebellum_item(d) for d in (getattr(report, "compiled_dags", None) or [])
+            ],
+            "blocked_tier_b": list(getattr(report, "blocked_tier_b", None) or []),
+            "rejected_unverified": list(getattr(report, "rejected_unverified", None) or []),
+            "store_dir": str(getattr(report, "store_dir", store_dir)),
+        }
+
+    compiled_dags = payload.get("compiled_dags") or []
+    blocked_tier_b = payload.get("blocked_tier_b") or []
+    rejected_unverified = payload.get("rejected_unverified") or []
+    ok = not (bool(blocked_tier_b) and not bool(compiled_dags))
+    summary = (
+        f"cerebellum compile store={store_dir} "
+        f"compiled={len(compiled_dags)} "
+        f"blocked_tier_b={len(blocked_tier_b)} "
+        f"rejected_unverified={len(rejected_unverified)}"
+    )
+    _emit_output(payload, as_json=args.json, summary=summary, verb="cerebellum compile", ok=ok)
+    return 0 if ok else 1
+
+
+def _cmd_cerebellum_replay(args: argparse.Namespace) -> int:
+    from . import cerebellum_compiler as cc
+
+    store_dir = args.store_dir or getattr(cc, "DEFAULT_CEREBELLUM_STORE_DIR", DEFAULT_CEREBELLUM_STORE_DIR)
+    inputs = _parse_inputs(args.input)
+
+    drift_payload: dict[str, Any] | None = None
+    if args.inject_drift is not None:
+        parsed_drift = json.loads(args.inject_drift)
+        if not isinstance(parsed_drift, dict):
+            _emit_error(
+                f"Invalid --inject-drift: expected JSON object, got {type(parsed_drift).__name__}",
+                as_json=args.json,
+                verb="cerebellum replay",
+            )
+            return 2
+        drift_payload = parsed_drift
+
+    try:
+        dag = _load_cerebellum_dag(cc, args.target, store_dir)
+        receipt = cc.CerebellumDagRunner().replay(
+            dag,
+            inputs,
+            auto_heal=not bool(args.no_auto_heal),
+            inject_drift=drift_payload,
+        )
+    except (cc.PlaybookIntegrityError, cc.TierBCompilationBlockedError) as exc:
+        _emit_error(str(exc), as_json=args.json, verb="cerebellum replay")
+        return 1
+
+    payload = _serialize_cerebellum_item(receipt)
+    status = (
+        str(payload.get("status", ""))
+        if isinstance(payload, dict)
+        else str(getattr(receipt, "status", ""))
+    ).lower()
+    ok = status in ("ok", "succeeded", "healed")
+    tier = payload.get("execution_tier", "") if isinstance(payload, dict) else getattr(receipt, "execution_tier", "")
+    summary = f"cerebellum replay target={args.target} status={status} tier={tier}"
+    _emit_output(payload, as_json=args.json, summary=summary, verb="cerebellum replay", ok=ok)
+    return 0 if ok else 1
+
+
+def _cmd_cerebellum_inspect(args: argparse.Namespace) -> int:
+    from . import cerebellum_compiler as cc
+
+    store_dir = args.store_dir or getattr(cc, "DEFAULT_CEREBELLUM_STORE_DIR", DEFAULT_CEREBELLUM_STORE_DIR)
+    try:
+        dag = _load_cerebellum_dag(cc, args.target, store_dir)
+    except cc.PlaybookIntegrityError as exc:
+        payload = {
+            "target": args.target,
+            "seal_ok": False,
+            "seal_reason": str(exc),
+        }
+        summary = f"cerebellum inspect target={args.target} seal_ok=False ({exc})"
+        _emit_output(payload, as_json=args.json, summary=summary, verb="cerebellum inspect", ok=False)
+        return 1
+
+    seal_ok_raw, seal_reason = dag.verify_seal()
+    seal_ok = bool(seal_ok_raw)
+    dag_plan = getattr(dag, "dag_plan", None) or {}
+    node_count = len(dag_plan.get("nodes", [])) if isinstance(dag_plan, dict) else 0
+
+    raw_subs = getattr(dag, "subplaybooks", None) or {}
+    subplaybooks_summary: dict[str, Any] = {}
+    if isinstance(raw_subs, dict):
+        for sub_id, sub in raw_subs.items():
+            sub_is_dict = isinstance(sub, dict)
+            sub_plan = (sub.get("dag_plan") if sub_is_dict else getattr(sub, "dag_plan", None)) or {}
+            subplaybooks_summary[str(sub_id)] = {
+                "playbook_id": sub.get("playbook_id", sub_id) if sub_is_dict else getattr(sub, "playbook_id", sub_id),
+                "version": sub.get("version") if sub_is_dict else getattr(sub, "version", None),
+                "dag_sha256": sub.get("dag_sha256") if sub_is_dict else getattr(sub, "dag_sha256", None),
+                "node_count": len(sub_plan.get("nodes", [])) if isinstance(sub_plan, dict) else 0,
+                "support_count": sub.get("support_count") if sub_is_dict else getattr(sub, "support_count", None),
+            }
+
+    raw_schema = getattr(dag, "input_schema", None) or []
+    input_schema = [_serialize_cerebellum_item(item) for item in raw_schema]
+
+    payload = {
+        "dag_id": getattr(dag, "dag_id", None),
+        "workflow_name": getattr(dag, "workflow_name", None),
+        "version": getattr(dag, "version", None),
+        "schema_version": getattr(dag, "schema_version", None),
+        "bundle_format": getattr(dag, "bundle_format", None),
+        "seal_ok": seal_ok,
+        "seal_reason": seal_reason,
+        "dag_sha256": getattr(dag, "dag_sha256", None),
+        "node_count": node_count,
+        "subplaybooks": subplaybooks_summary,
+        "input_schema": input_schema,
+    }
+    summary = (
+        f"cerebellum inspect dag_id={payload['dag_id']} "
+        f"nodes={node_count} subplaybooks={len(subplaybooks_summary)} "
+        f"seal_ok={seal_ok} ({seal_reason})"
+    )
+    _emit_output(payload, as_json=args.json, summary=summary, verb="cerebellum inspect", ok=seal_ok)
+    return 0 if seal_ok else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     json_parent = argparse.ArgumentParser(add_help=False)
     json_parent.add_argument(
@@ -1667,6 +1835,110 @@ def build_parser() -> argparse.ArgumentParser:
     p_fleet_mat.add_argument("--skill-id", default=None, help="Optional specific skill ID to materialize.")
     p_fleet_mat.add_argument("--overwrite", action="store_true", default=False, help="Overwrite existing scripts.")
     p_fleet_mat.set_defaults(func=_cmd_fleet_materialize)
+
+    # cerebellum
+    p_cerebellum = subparsers.add_parser(
+        "cerebellum",
+        help="Procedural Cerebellum auto-compiler (compile, replay, inspect).",
+        parents=[json_parent],
+    )
+    cerebellum_subparsers = p_cerebellum.add_subparsers(dest="cerebellum_command", required=True)
+
+    p_cb_compile = cerebellum_subparsers.add_parser(
+        "compile",
+        help="Compile verified traces into sealed smartscript.v2 Cerebellum DAGs.",
+        parents=[json_parent],
+    )
+    p_cb_compile.add_argument(
+        "--ghost-trace",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="GhostTraceV2 JSON/JSONL path (repeatable).",
+    )
+    p_cb_compile.add_argument(
+        "--cognitive-traces",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="Cognitive traces JSONL path (repeatable).",
+    )
+    p_cb_compile.add_argument(
+        "--outcomes",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="Outcome labels JSON/JSONL path (repeatable).",
+    )
+    p_cb_compile.add_argument(
+        "--store-dir",
+        default=DEFAULT_CEREBELLUM_STORE_DIR,
+        help="Cerebellum DAG store directory.",
+    )
+    p_cb_compile.add_argument(
+        "--min-support",
+        type=int,
+        default=2,
+        help="Minimum trajectory support count for clustering.",
+    )
+    p_cb_compile.add_argument(
+        "--allow-synthetic",
+        action="store_true",
+        default=False,
+        help="Allow synthetic test provenance.",
+    )
+    p_cb_compile.add_argument(
+        "--no-factor-motifs",
+        action="store_true",
+        default=False,
+        help="Disable factoring repeated motifs into sub-playbooks.",
+    )
+    p_cb_compile.set_defaults(func=_cmd_cerebellum_compile)
+
+    p_cb_replay = cerebellum_subparsers.add_parser(
+        "replay",
+        help="Replay a compiled Cerebellum DAG bundle.",
+        parents=[json_parent],
+    )
+    p_cb_replay.add_argument("target", help="DAG ID or JSON bundle path.")
+    p_cb_replay.add_argument(
+        "--store-dir",
+        default=DEFAULT_CEREBELLUM_STORE_DIR,
+        help="Cerebellum DAG store directory.",
+    )
+    p_cb_replay.add_argument(
+        "--input",
+        action="append",
+        default=[],
+        metavar="K=V",
+        help="Input key=value pair (repeatable).",
+    )
+    p_cb_replay.add_argument(
+        "--inject-drift",
+        default=None,
+        metavar="JSON",
+        help="Optional JSON drift payload for controlled recovery testing.",
+    )
+    p_cb_replay.add_argument(
+        "--no-auto-heal",
+        action="store_true",
+        default=False,
+        help="Disable Tier-2 auto-healing on drift.",
+    )
+    p_cb_replay.set_defaults(func=_cmd_cerebellum_replay)
+
+    p_cb_inspect = cerebellum_subparsers.add_parser(
+        "inspect",
+        help="Inspect a compiled Cerebellum DAG bundle and verify its seal.",
+        parents=[json_parent],
+    )
+    p_cb_inspect.add_argument("target", help="DAG ID or JSON bundle path.")
+    p_cb_inspect.add_argument(
+        "--store-dir",
+        default=DEFAULT_CEREBELLUM_STORE_DIR,
+        help="Cerebellum DAG store directory.",
+    )
+    p_cb_inspect.set_defaults(func=_cmd_cerebellum_inspect)
 
     return parser
 

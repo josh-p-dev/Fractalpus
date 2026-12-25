@@ -275,3 +275,12 @@ try:
             __all__.append(_sym)
 except ImportError:
     pass
+
+try:
+    from fractalpus.smartscripts import cerebellum_compiler as _cerebellum_compiler  # noqa: F401
+    for _sym in getattr(_cerebellum_compiler, "__all__", ()):
+        if _sym not in globals():
+            globals()[_sym] = getattr(_cerebellum_compiler, _sym)
+            __all__.append(_sym)
+except ImportError:
+    pass

@@ -769,6 +769,103 @@ def _route_single_for_batch(
     return entry
 
 
+def _resolve_dynamic_concurrency(
+    requested: int | None,
+    *,
+    source_count: int | None = None,
+    resource_probe: Callable[[], Mapping[str, Any]] | None = None,
+    mode: str = "http",
+) -> dict[str, Any]:
+    """Resolve effective concurrency via ``cul_research_scout`` or a pure-stdlib fallback."""
+    if requested is not None:
+        eff = max(1, int(requested))
+        free_ram_mb: float | None = None
+        if resource_probe is not None:
+            try:
+                probe = resource_probe()
+                raw_free = probe.get("free_ram_mb") if isinstance(probe, Mapping) else None
+                if raw_free is not None:
+                    free_ram_mb = float(raw_free)
+            except Exception:
+                free_ram_mb = None
+        return {
+            "requested_concurrency": eff,
+            "effective_concurrency": eff,
+            "admission_mode": "explicit_verbatim",
+            "host_free_ram_mb": free_ram_mb,
+        }
+
+    try:
+        scout = _load_sibling_module("cul_research_scout")
+        resolver = getattr(scout, "resolve_effective_concurrency", None)
+        if callable(resolver):
+            resolved = resolver(
+                None,
+                source_count=source_count,
+                resource_probe=resource_probe,
+                mode=mode,
+            )
+            if isinstance(resolved, Mapping):
+                return {
+                    "requested_concurrency": resolved.get("requested_concurrency"),
+                    "effective_concurrency": max(1, int(resolved.get("effective_concurrency", 1))),
+                    "admission_mode": str(resolved.get("admission_mode", "live_ram_adaptive")),
+                    "host_free_ram_mb": resolved.get("host_free_ram_mb"),
+                }
+    except Exception:
+        pass
+
+    import os
+
+    free_ram_mb = None
+    total_ram_mb: float | None = None
+    cpu_count = max(1, os.cpu_count() or 1)
+    if resource_probe is not None:
+        try:
+            probe = resource_probe()
+            if isinstance(probe, Mapping):
+                if probe.get("free_ram_mb") is not None:
+                    free_ram_mb = float(probe["free_ram_mb"])
+                if probe.get("total_ram_mb") is not None:
+                    total_ram_mb = float(probe["total_ram_mb"])
+                if probe.get("cpu_count") is not None:
+                    cpu_count = max(1, int(probe["cpu_count"]))
+        except Exception:
+            free_ram_mb = None
+
+    if free_ram_mb is not None:
+        ref_total = total_ram_mb if (total_ram_mb is not None and total_ram_mb > 0) else free_ram_mb
+        abs_floor = min(2048.0, ref_total * 0.5)
+        headroom_mb = max(abs_floor, ref_total * 0.15)
+        usable_mb = max(0.0, free_ram_mb - headroom_mb)
+        per_src_mb = 180.0 if mode in ("live", "cdp_live", "ghost_hands", "web_swarm") else 32.0
+        ram_budget = max(1, int(usable_mb // per_src_mb))
+        eff = (
+            max(1, min(ram_budget, int(source_count)))
+            if (source_count is not None and source_count > 0)
+            else ram_budget
+        )
+        return {
+            "requested_concurrency": None,
+            "effective_concurrency": eff,
+            "admission_mode": "live_ram_adaptive",
+            "host_free_ram_mb": free_ram_mb,
+        }
+
+    cpu_budget = max(1, cpu_count * 4)
+    eff = (
+        max(1, min(cpu_budget, int(source_count)))
+        if (source_count is not None and source_count > 0)
+        else cpu_budget
+    )
+    return {
+        "requested_concurrency": None,
+        "effective_concurrency": eff,
+        "admission_mode": "cpu_adaptive",
+        "host_free_ram_mb": None,
+    }
+
+
 def route_urls_batch(
     urls: Sequence[str],
     *,
@@ -776,22 +873,23 @@ def route_urls_batch(
     scout_mode: str = "auto",
     jev_live: bool = False,
     prefer_ghost_hands: bool = False,
-    max_concurrency: int = 16,
-    max_per_domain: int = 3,
+    max_concurrency: int | None = None,
+    max_per_domain: int | None = 3,
     parent_event_id: str | None = None,
     router_fn: Callable[..., Any] | None = None,
+    resource_probe: Callable[[], Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Route a batch of URLs into ``static_http``, ``live_cdp``, and ``ghost_hands`` buckets.
 
     When ``jev_live=True`` in ``"auto"`` mode, invokes the hosted ``jev-1.16.0``
-    router in parallel up to ``clamp(max_concurrency, 1, 32)`` workers and stamps
+    router in parallel using either the caller's ``max_concurrency`` verbatim or
+    live OS RAM/CPU-adaptive admission when ``max_concurrency=None``, and stamps
     each receipt with ``"model": JEV_HOSTED_MODEL_ID``.
     """
     if scout_mode not in _BATCH_SCOUT_MODES:
         raise ValueError(f"Unsupported scout_mode: {scout_mode!r}")
 
-    effective_concurrency = max(1, min(32, int(max_concurrency)))
-    effective_max_per_domain = max(1, int(max_per_domain))
+    effective_max_per_domain = None if max_per_domain is None else max(1, int(max_per_domain))
 
     unique_urls: list[str] = []
     seen: set[str] = set()
@@ -800,6 +898,17 @@ def route_urls_batch(
         if u not in seen:
             seen.add(u)
             unique_urls.append(u)
+
+    admission = _resolve_dynamic_concurrency(
+        max_concurrency,
+        source_count=len(unique_urls) or None,
+        resource_probe=resource_probe,
+        mode="http",
+    )
+    effective_concurrency = admission["effective_concurrency"]
+    admission_mode = admission["admission_mode"]
+    host_free_ram_mb = admission["host_free_ram_mb"]
+    requested_concurrency = admission["requested_concurrency"]
 
     t0 = time.perf_counter()
     entries: list[dict[str, Any]]
@@ -869,7 +978,11 @@ def route_urls_batch(
             "route_counts": route_counts,
             "source_kind_counts": source_kind_counts,
             "domain_counts": domain_counts,
+            "max_concurrency_requested": requested_concurrency,
             "max_concurrency_effective": effective_concurrency,
+            "effective_concurrency": effective_concurrency,
+            "admission_mode": admission_mode,
+            "host_free_ram_mb": host_free_ram_mb,
             "max_per_domain": effective_max_per_domain,
         },
     }
@@ -1040,20 +1153,34 @@ def score_capsules_with_jev_or_bm25(
     min_score: float = 0.25,
     jev_fn: Callable[..., Any] | None = None,
     parent_event_id: str | None = None,
-    max_workers: int = 16,
+    max_workers: int | None = None,
+    resource_probe: Callable[[], Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Score capsules via hosted ``jev-1.16.0`` in parallel or ``$0`` local BM25/TF-IDF fallback.
 
     When ``jev_live=True``, fans out ``cul_jev_parser.classify_capsule(..., live=True)``
-    across up to ``min(max(1, max_workers), 32, max(1, len(capsules)))`` worker
-    threads and attaches ``"model": JEV_HOSTED_MODEL_ID`` to every receipt. On
-    error, raises ``RuntimeError`` if ``fail_closed_on_jev_error=True``, else
-    degrades gracefully to ``compute_local_bm25_scores`` with an honest
-    ``jev_mode`` (``"partial"`` or ``"fallback"``) and ``fallback_reason``.
+    across worker threads using either ``max_workers`` verbatim (capped only by
+    ``len(capsules)``) or live OS RAM/CPU-adaptive admission when
+    ``max_workers=None``, and attaches ``"model": JEV_HOSTED_MODEL_ID`` to every
+    receipt. On error, raises ``RuntimeError`` if
+    ``fail_closed_on_jev_error=True``, else degrades gracefully to
+    ``compute_local_bm25_scores`` with an honest ``jev_mode`` (``"partial"`` or
+    ``"fallback"``) and ``fallback_reason``.
     """
     capsule_list = list(capsules)
     total_capsules = len(capsule_list)
     t_start = time.perf_counter()
+
+    admission = _resolve_dynamic_concurrency(
+        max_workers,
+        source_count=total_capsules or None,
+        resource_probe=resource_probe,
+        mode="http",
+    )
+    requested_workers = admission["requested_concurrency"]
+    effective_workers = admission["effective_concurrency"]
+    admission_mode = admission["admission_mode"]
+    host_free_ram_mb = admission["host_free_ram_mb"]
 
     jev_receipts: list[dict[str, Any]] = []
     scored_items: list[dict[str, Any]] = []
@@ -1089,12 +1216,16 @@ def score_capsules_with_jev_or_bm25(
                 "scoring_speedup_x": 1.0,
                 "workers_used": 0,
                 "total_cost_usd_est": 0.0,
+                "admission_mode": admission_mode,
+                "host_free_ram_mb": host_free_ram_mb,
+                "max_workers_requested": requested_workers,
+                "max_workers_effective": effective_workers,
             },
         }
 
     if jev_live:
         bm25_cache: list[dict[str, Any]] | None = None
-        workers_used = min(max(1, int(max_workers)), 32, max(1, total_capsules))
+        workers_used = min(effective_workers, max(1, total_capsules))
         try:
             cul_jev_parser = _load_sibling_module("cul_jev_parser")
         except Exception as exc:
@@ -1240,6 +1371,10 @@ def score_capsules_with_jev_or_bm25(
             "scoring_speedup_x": scoring_speedup_x,
             "workers_used": workers_used,
             "total_cost_usd_est": round(total_cost_usd_est, 8),
+            "admission_mode": admission_mode,
+            "host_free_ram_mb": host_free_ram_mb,
+            "max_workers_requested": requested_workers,
+            "max_workers_effective": effective_workers,
         },
     }
 

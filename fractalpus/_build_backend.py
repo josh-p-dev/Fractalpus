@@ -87,6 +87,12 @@ ROOT_DIRS: tuple[str, ...] = (
     "examples",
     "assets",
 )
+CORE_DOCS: tuple[str, ...] = (
+    "docs/AGENT-SETUP.md",
+    "docs/CAPABILITIES-AND-ROADMAP.md",
+    "docs/ARCHITECTURE.md",
+    "docs/GHOST-HANDS-CUL.md",
+)
 
 EXCLUDED_DIR_NAMES: frozenset[str] = frozenset(
     {
@@ -195,6 +201,11 @@ def _iter_plugin_files(repo_root: Path) -> list[tuple[str, Path]]:
                 abs_file = current_path / fname
                 rel_posix = abs_file.relative_to(repo_root).as_posix()
                 collected[rel_posix] = abs_file
+
+    for rel_doc in CORE_DOCS:
+        abs_path = repo_root / rel_doc
+        if abs_path.is_file() and not _is_excluded_file(abs_path.name):
+            collected[rel_doc] = abs_path
 
     return sorted(collected.items(), key=lambda item: item[0])
 

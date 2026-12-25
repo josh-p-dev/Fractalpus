@@ -24,6 +24,7 @@ from fractalpus.consolidation.overlay_evolver import (
     evaluate_and_gate_overlay,
     evolve_specialization_overlays,
     mine_underperforming_slices,
+    mine_underperforming_slices_with_diagnostics,
     propose_bounded_overlays,
 )
 from fractalpus.consolidation.reflex_harvester import (
@@ -97,6 +98,7 @@ __all__ = [
     "GateEvaluationResult",
     "OverlayEvolutionReport",
     "mine_underperforming_slices",
+    "mine_underperforming_slices_with_diagnostics",
     "propose_bounded_overlays",
     "evaluate_and_gate_overlay",
     "evolve_specialization_overlays",

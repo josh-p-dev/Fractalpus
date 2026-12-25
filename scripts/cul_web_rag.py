@@ -53,8 +53,8 @@ UNTRUSTED_WEB_CONTENT_END = "[/UNTRUSTED_WEB_CONTENT]"
 _DEFAULT_MAX_TOTAL_CHARS = 16_000
 _DEFAULT_CACHE_TTL_S = 3600.0
 _MOCK_SYNTHETIC_IP = "93.184.216.34"
-_HYPER_PARALLEL_DEFAULT_SOURCES = 16
-_HYPER_PARALLEL_HARD_CAP = 32
+_HYPER_PARALLEL_DEFAULT_SOURCES: int | None = None
+_HYPER_PARALLEL_HARD_CAP: int | None = None
 _HANDOFF_BLOCK_REASONS = frozenset({"BLOCKED_BY_CAPTCHA", "AUTH_REQUIRED"})
 _HARD_BLOCK_REASONS = frozenset({"BLOCKED_SSRF", "BLOCKED_ROBOTS"})
 _TRACKING_QUERY_PARAMS = frozenset(
@@ -421,11 +421,67 @@ def _call_with_supported_kwargs(fn: Callable[..., Any], *args: Any, **kwargs: An
     return fn(*args, **filtered)
 
 
-def _clamp_hyper_concurrency(value: int) -> int:
-    clamp_fn = getattr(_scout, "clamp_hyper_parallel_concurrency", None)
-    if callable(clamp_fn):
-        return int(clamp_fn(value))
-    return max(1, min(_HYPER_PARALLEL_HARD_CAP, int(value)))
+def _resolve_admission(
+    requested: int | None,
+    *,
+    source_count: int | None = None,
+    resource_probe: Callable[[], Mapping[str, Any]] | None = None,
+    mode: str = "auto",
+) -> dict[str, Any]:
+    """Resolve concurrency via ``_scout.resolve_effective_concurrency`` with zero upper clamp."""
+    resolve_fn = getattr(_scout, "resolve_effective_concurrency", None)
+    if callable(resolve_fn):
+        res = _call_with_supported_kwargs(
+            resolve_fn,
+            requested,
+            source_count=source_count,
+            resource_probe=resource_probe,
+            mode=mode,
+        )
+        if isinstance(res, Mapping):
+            return dict(res)
+    if requested is not None:
+        effective = max(1, int(requested))
+        admission_mode = "explicit_verbatim"
+    else:
+        cpu_budget = 4
+        if source_count is not None and source_count > 0:
+            effective = max(1, min(cpu_budget, int(source_count)))
+        else:
+            effective = cpu_budget
+        admission_mode = "cpu_adaptive"
+    return {
+        "requested_concurrency": max(1, int(requested)) if requested is not None else None,
+        "effective_concurrency": effective,
+        "admission_mode": admission_mode,
+        "host_free_ram_mb": None,
+        "host_total_ram_mb": None,
+        "host_cpu_count": 1,
+        "ram_headroom_mb": None,
+        "ram_budget_concurrency": None,
+        "source_count": source_count,
+        "per_source_ram_mb": None,
+        "probe_source": "fallback_unknown",
+        "pressure_throttled": False,
+        "pressure_events": 0,
+    }
+
+
+def _clamp_hyper_concurrency(
+    value: int | None,
+    *,
+    source_count: int | None = None,
+    resource_probe: Callable[[], Mapping[str, Any]] | None = None,
+    mode: str = "auto",
+) -> int:
+    """Resolve hyper-parallel concurrency without any static upper clamp."""
+    admission = _resolve_admission(
+        value,
+        source_count=source_count,
+        resource_probe=resource_probe,
+        mode=mode,
+    )
+    return int(admission["effective_concurrency"])
 
 
 def _is_handoff_capsule(capsule: Mapping[str, Any]) -> bool:
@@ -964,7 +1020,7 @@ def run_web_rag(
     max_total_chars: int = _DEFAULT_MAX_TOTAL_CHARS,
     browser_path: str = "",
     timeout_s: float = 15.0,
-    max_concurrency: int = 8,
+    max_concurrency: int | None = None,
     cache_dir: str | Path | None = None,
     cache_ttl_s: float = _DEFAULT_CACHE_TTL_S,
     no_cache: bool = False,
@@ -980,9 +1036,10 @@ def run_web_rag(
     emit_prior_art_dossier: bool = False,
     deduplicate: bool = False,
     prefer_ghost_hands: bool = False,
-    max_per_domain: int = 3,
+    max_per_domain: int | None = 3,
     min_host_interval_ms: float = 0.0,
     web_swarm_orchestrator: Any = None,
+    resource_probe: Callable[[], Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run the full R1 web RAG pipeline and return a compact evidence capsule."""
     # Step 1: Load URLs
@@ -1074,6 +1131,7 @@ def run_web_rag(
                 min_host_interval_ms=min_host_interval_ms,
                 web_swarm_orchestrator=web_swarm_orchestrator,
                 mock_transport=mock_transport,
+                resource_probe=resource_probe,
                 cache_dir=cache_dir if use_cache else None,
                 cache_ttl_s=cache_ttl_s,
                 no_cache=no_cache,
@@ -1123,6 +1181,7 @@ def run_web_rag(
                         min_host_interval_ms=min_host_interval_ms,
                         web_swarm_orchestrator=web_swarm_orchestrator,
                         mock_transport=mock_transport,
+                        resource_probe=resource_probe,
                         cache_dir=cache_dir if use_cache else None,
                         cache_ttl_s=cache_ttl_s,
                         no_cache=no_cache,
@@ -1168,6 +1227,7 @@ def run_web_rag(
                 min_host_interval_ms=min_host_interval_ms,
                 web_swarm_orchestrator=web_swarm_orchestrator,
                 mock_transport=mock_transport,
+                resource_probe=resource_probe,
                 cache_dir=cache_dir if use_cache else None,
                 cache_ttl_s=cache_ttl_s,
                 no_cache=no_cache,
@@ -1334,10 +1394,11 @@ def _route_urls_batch_safe(
     scout_mode: str,
     jev_live: bool,
     prefer_ghost_hands: bool,
-    max_concurrency: int,
-    max_per_domain: int,
+    max_concurrency: int | None,
+    max_per_domain: int | None,
     parent_event_id: str | None,
     router_fn: Callable[..., Any] | None,
+    resource_probe: Callable[[], Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     batch_fn = getattr(router, "route_urls_batch", None)
     if callable(batch_fn):
@@ -1352,6 +1413,7 @@ def _route_urls_batch_safe(
             max_per_domain=max_per_domain,
             parent_event_id=parent_event_id,
             router_fn=router_fn,
+            resource_probe=resource_probe,
         )
         if isinstance(res, Mapping):
             return dict(res)
@@ -1420,7 +1482,8 @@ def _score_capsules_safe(
     min_score: float,
     jev_fn: Callable[..., Any] | None,
     parent_event_id: str | None,
-    max_workers: int,
+    max_workers: int | None,
+    resource_probe: Callable[[], Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     if not capsules:
         empty = _empty_parsed(query)
@@ -1445,6 +1508,7 @@ def _score_capsules_safe(
             jev_fn=jev_fn,
             parent_event_id=parent_event_id,
             max_workers=max_workers,
+            resource_probe=resource_probe,
         )
         if isinstance(scored, Mapping):
             return dict(scored)
@@ -1501,8 +1565,8 @@ def _scout_hyper_parallel_safe(
     *,
     query: str,
     scout_mode: str,
-    effective_max_concurrency: int,
-    max_per_domain: int,
+    effective_max_concurrency: int | None,
+    max_per_domain: int | None,
     min_host_interval_ms: float,
     timeout_s: float,
     farm_wall_clock_s: float,
@@ -1516,6 +1580,7 @@ def _scout_hyper_parallel_safe(
     browser_path: str,
     cache_dir: str | Path | None,
     cache_ttl_s: float,
+    resource_probe: Callable[[], Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     hp_fn = getattr(_scout, "scout_sources_hyper_parallel", None)
     if callable(hp_fn):
@@ -1540,6 +1605,7 @@ def _scout_hyper_parallel_safe(
             cache_dir=cache_dir,
             cache_ttl_s=cache_ttl_s,
             no_cache=True,
+            resource_probe=resource_probe,
         )
         if isinstance(res, Mapping):
             return dict(res)
@@ -1634,8 +1700,8 @@ def run_sota_prior_art_research(
     fail_closed_on_jev_error: bool = False,
     min_score: float = 0.25,
     max_total_chars: int = _DEFAULT_MAX_TOTAL_CHARS,
-    max_concurrency: int = _HYPER_PARALLEL_DEFAULT_SOURCES,
-    max_per_domain: int = 3,
+    max_concurrency: int | None = None,
+    max_per_domain: int | None = 3,
     min_host_interval_ms: float = 0.0,
     timeout_s: float = 15.0,
     farm_wall_clock_s: float = 120.0,
@@ -1653,21 +1719,33 @@ def run_sota_prior_art_research(
     jev_fn: Callable[..., Any] | None = None,
     router_fn: Callable[..., Any] | None = None,
     parent_event_id: str | None = None,
+    resource_probe: Callable[[], Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Run the 16-32 source hyper-parallel SOTA Prior-Art Research Engine pipeline.
+    """Run the hyper-parallel SOTA Prior-Art Research Engine pipeline.
 
-    Orchestrates SSRF/robots preflight, canonicalized per-URL cache lookup with
-    staleness telemetry, batch routing (``static_http`` / ``live_cdp`` / ``ghost_hands``),
-    hyper-parallel scouting, fail-closed ``HUMAN_HANDOFF_REQUIRED`` isolation,
-    semantic deduplication, hosted ``jev-1.16.0`` scoring with ``$0`` local
-    deterministic BM25/TF-IDF fallback, and Prior-Art Pyramid Dossier emission.
+    Uses live OS RAM/CPU dynamic admission control when ``max_concurrency`` is
+    ``None``, and honors explicit positive integer concurrency values verbatim
+    with zero static upper clamp. Orchestrates SSRF/robots preflight,
+    canonicalized per-URL cache lookup with staleness telemetry, batch routing
+    (``static_http`` / ``live_cdp`` / ``ghost_hands``), hyper-parallel scouting,
+    fail-closed ``HUMAN_HANDOFF_REQUIRED`` isolation, semantic deduplication,
+    hosted ``jev-1.16.0`` scoring with ``$0`` local deterministic BM25/TF-IDF
+    fallback, and Prior-Art Pyramid Dossier emission.
     """
     pipeline_t0 = time.perf_counter()
-    effective_max_concurrency = _clamp_hyper_concurrency(max_concurrency)
-    effective_max_per_domain = max(1, int(max_per_domain))
+    effective_max_per_domain: int | None = (
+        None if max_per_domain is None else max(1, int(max_per_domain))
+    )
 
     # Step 1: Load URLs + upfront cul_url_guard SSRF & robots preflight
     target_urls = _scout.load_urls(urls=urls, urls_file=urls_file)
+    admission = _resolve_admission(
+        max_concurrency,
+        source_count=len(target_urls) or None,
+        resource_probe=resource_probe,
+        mode=scout_mode,
+    )
+    effective_max_concurrency = int(admission["effective_concurrency"])
     url_guard = _get_url_guard()
     if scout_mode == "mock":
         guard_resolver = resolver if resolver is not None else _synthetic_mock_resolver
@@ -1758,18 +1836,30 @@ def run_sota_prior_art_research(
         scout_mode=scout_mode,
         jev_live=jev_live,
         prefer_ghost_hands=prefer_ghost_hands,
-        max_concurrency=effective_max_concurrency,
+        max_concurrency=max_concurrency,
         max_per_domain=effective_max_per_domain,
         parent_event_id=parent_event_id,
         router_fn=router_fn,
+        resource_probe=resource_probe,
     )
     router_receipts = [dict(r) for r in (route_batch.get("jev_receipts") or []) if isinstance(r, Mapping)]
     router_telemetry = dict(route_batch.get("telemetry") or {})
 
-    # Step 4: Hyper-parallel fan-out (16-32 concurrent sources)
+    # Step 4: Hyper-parallel fan-out (unbounded / live-RAM-adaptive)
     scout_telemetry: dict[str, Any] = {
-        "max_concurrency_requested": int(max_concurrency),
+        "max_concurrency_requested": None if max_concurrency is None else max(1, int(max_concurrency)),
         "max_concurrency_effective": effective_max_concurrency,
+        "effective_concurrency": effective_max_concurrency,
+        "admission_mode": admission.get("admission_mode"),
+        "host_free_ram_mb": admission.get("host_free_ram_mb"),
+        "host_total_ram_mb": admission.get("host_total_ram_mb"),
+        "host_cpu_count": admission.get("host_cpu_count"),
+        "ram_headroom_mb": admission.get("ram_headroom_mb"),
+        "ram_budget_concurrency": admission.get("ram_budget_concurrency"),
+        "pressure_throttled": bool(admission.get("pressure_throttled", False)),
+        "pressure_events": int(admission.get("pressure_events", 0)),
+        "min_observed_free_ram_mb": admission.get("host_free_ram_mb"),
+        "domain_rate_limit_events": {},
         "max_per_domain": effective_max_per_domain,
         "max_in_flight": 0,
         "per_domain_peak": {},
@@ -1803,7 +1893,7 @@ def run_sota_prior_art_research(
             uncached_urls,
             query=query,
             scout_mode=effective_scout_arg,
-            effective_max_concurrency=effective_max_concurrency,
+            effective_max_concurrency=max_concurrency,
             max_per_domain=effective_max_per_domain,
             min_host_interval_ms=min_host_interval_ms,
             timeout_s=timeout_s,
@@ -1818,6 +1908,7 @@ def run_sota_prior_art_research(
             browser_path=browser_path,
             cache_dir=cache_dir if use_cache else None,
             cache_ttl_s=cache_ttl_s,
+            resource_probe=resource_probe,
         )
         scout_res_mode = str(scout_res.get("mode") or scout_mode)
         if isinstance(scout_res.get("telemetry"), Mapping):
@@ -1922,7 +2013,8 @@ def run_sota_prior_art_research(
         min_score=min_score,
         jev_fn=jev_fn,
         parent_event_id=parent_event_id,
-        max_workers=effective_max_concurrency,
+        max_workers=max_concurrency,
+        resource_probe=resource_probe,
     )
 
     # Step 8: Enrich evidence metadata, enforce max_total_chars, compute honest labels
@@ -2103,7 +2195,7 @@ def main(argv: list[str] | None = None) -> int:
         "--max-concurrency",
         type=int,
         default=None,
-        help="Maximum concurrent sources/tabs (default: 16 with --hyper-parallel, else 8).",
+        help="Maximum concurrent sources/tabs (default: None, live-RAM-adaptive unbounded; explicit positive integers honored verbatim).",
     )
     parser.add_argument(
         "--max-per-domain",
@@ -2114,7 +2206,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--hyper-parallel",
         action="store_true",
-        help="Run the 16-32 source hyper-parallel SOTA Prior-Art Research Engine.",
+        help="Run the hyper-parallel SOTA Prior-Art Research Engine with live-RAM-adaptive admission control.",
     )
     parser.add_argument(
         "--prior-art-dossier",
@@ -2160,11 +2252,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    max_concurrency = (
-        args.max_concurrency
-        if args.max_concurrency is not None
-        else (_HYPER_PARALLEL_DEFAULT_SOURCES if args.hyper_parallel else 8)
-    )
+    max_concurrency = args.max_concurrency
     output_format = "json" if args.json else args.format
     try:
         if args.hyper_parallel:

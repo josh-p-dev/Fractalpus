@@ -21,12 +21,14 @@ Mismatches include actionable remediation hints in human, Markdown, and JSON out
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import re
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 SEMVER_RE = r"\d+\.\d+\.\d+"
@@ -62,6 +64,8 @@ CHECKED_FILES: tuple[str, ...] = (
     "docs/AGENT-SETUP.md",
     "CHANGELOG.md",
 )
+LIVING_DOCS_MANIFEST_REL = "docs/LIVING_DOCS_MANIFEST.json"
+LIVING_DOCS_REMEDIATION_CMD = "python -B scripts/sync_living_docs.py --write"
 
 
 @dataclass(frozen=True)
@@ -230,6 +234,144 @@ EXTRACTORS = {
 }
 
 
+def _load_sibling_loader() -> ModuleType:
+    existing = sys.modules.get("_sibling_loader")
+    if existing is not None:
+        return existing
+    loader_path = Path(__file__).resolve().parent / "_sibling_loader.py"
+    spec = importlib.util.spec_from_file_location("_sibling_loader", loader_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load sibling loader from {loader_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["_sibling_loader"] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except BaseException:
+        sys.modules.pop("_sibling_loader", None)
+        raise
+    return mod
+
+
+def _normalize_line_number(value: Any) -> int:
+    try:
+        return max(1, int(value or 1))
+    except (TypeError, ValueError):
+        return 1
+
+
+def _normalize_living_doc_label(
+    raw_label: Any,
+    *,
+    default: str,
+    is_manifest_error: bool = False,
+) -> str:
+    label = str(raw_label or "").strip()
+    if is_manifest_error or label in {
+        "manifest_or_facts_error",
+        "manifest_error",
+        "living_doc.manifest_error",
+    }:
+        return "living_doc.manifest_error"
+    if not label:
+        return default
+    if label.startswith("living_doc."):
+        return label
+    return f"living_doc.{label}"
+
+
+def _living_doc_error_mismatch(baseline: str | None, found: str) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "file": LIVING_DOCS_MANIFEST_REL,
+        "label": "living_doc.manifest_error",
+        "line": 1,
+        "found": found,
+        "expected": baseline,
+    }
+    entry["hint"] = _remediation_hint(entry)
+    return entry
+
+
+def _check_living_docs_parity(
+    repo_root: Path,
+    baseline: str | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    try:
+        loader = _load_sibling_loader()
+        sync_mod = loader.load_sibling_module(
+            "sync_living_docs",
+            base_dir=Path(__file__).resolve().parent,
+        )
+        living_result = sync_mod.check_living_docs(repo_root, expected_version=baseline)
+    except Exception as exc:
+        return [], [_living_doc_error_mismatch(baseline, str(exc))]
+
+    if not isinstance(living_result, dict):
+        return [], [_living_doc_error_mismatch(baseline, "living docs check returned error")]
+
+    ld_matches: list[dict[str, Any]] = []
+    ld_mismatches: list[dict[str, Any]] = []
+    has_error_status = living_result.get("status") == "error"
+
+    raw_matches = living_result.get("matches", [])
+    if isinstance(raw_matches, list):
+        for item in raw_matches:
+            if not isinstance(item, dict):
+                continue
+            ld_matches.append(
+                {
+                    "file": str(item.get("file", LIVING_DOCS_MANIFEST_REL)),
+                    "label": _normalize_living_doc_label(
+                        item.get("label"),
+                        default="living_doc.match",
+                    ),
+                    "line": _normalize_line_number(item.get("line", 1)),
+                    "found": str(item.get("found", "")),
+                    "expected": item.get("expected", baseline),
+                }
+            )
+
+    raw_mismatches = living_result.get("mismatches", [])
+    if isinstance(raw_mismatches, list):
+        for item in raw_mismatches:
+            if not isinstance(item, dict):
+                continue
+            file_val = str(item.get("file", LIVING_DOCS_MANIFEST_REL))
+            entry: dict[str, Any] = {
+                "file": file_val,
+                "label": _normalize_living_doc_label(
+                    item.get("label"),
+                    default="living_doc.mismatch",
+                    is_manifest_error=(
+                        has_error_status and file_val == LIVING_DOCS_MANIFEST_REL
+                    ),
+                ),
+                "line": _normalize_line_number(item.get("line", 1)),
+                "found": str(item.get("found", "")),
+                "expected": item.get("expected", baseline),
+            }
+            raw_hint = str(item.get("hint") or "").strip()
+            if raw_hint and LIVING_DOCS_REMEDIATION_CMD in raw_hint:
+                entry["hint"] = raw_hint
+            elif raw_hint:
+                entry["hint"] = f"{raw_hint} — Run: {LIVING_DOCS_REMEDIATION_CMD}"
+            else:
+                entry["hint"] = _remediation_hint(entry)
+            ld_mismatches.append(entry)
+
+    has_nonzero_without_mismatches = (
+        living_result.get("exit_code", 0) != 0 and not ld_mismatches
+    )
+    if (has_error_status or has_nonzero_without_mismatches) and not ld_mismatches:
+        err_msg = str(
+            living_result.get("error")
+            or living_result.get("message")
+            or "living docs check returned error"
+        )
+        ld_mismatches.append(_living_doc_error_mismatch(baseline, err_msg))
+
+    return ld_matches, ld_mismatches
+
+
 def check_release_parity(
     repo_root: Path,
     expected_version: str | None = None,
@@ -275,6 +417,12 @@ def check_release_parity(
             entry["hint"] = _remediation_hint(entry)
             mismatches.append(entry)
 
+    manifest_path = repo_root / LIVING_DOCS_MANIFEST_REL
+    if manifest_path.is_file() or manifest_path.is_symlink():
+        ld_matches, ld_mismatches = _check_living_docs_parity(repo_root, baseline)
+        matches.extend(ld_matches)
+        mismatches.extend(ld_mismatches)
+
     if baseline is None or mismatches:
         status = "mismatch"
         exit_code = 1
@@ -289,7 +437,7 @@ def check_release_parity(
         "exit_code": exit_code,
         "expected_version": baseline,
         "summary": {
-            "total_checked": len(all_findings),
+            "total_checked": len(matches) + len(mismatches),
             "matches": len(matches),
             "mismatches": len(mismatches),
             "missing_files": len(missing_files),
@@ -308,6 +456,10 @@ def _remediation_hint(item: dict[str, Any]) -> str:
 
     if label == "json.parse_error":
         return "Fix invalid JSON syntax in plugin.json"
+    if label == "living_doc.manifest_error":
+        return f"Fix {LIVING_DOCS_MANIFEST_REL} and run: {LIVING_DOCS_REMEDIATION_CMD}"
+    if label.startswith("living_doc."):
+        return f"Sync living doc {file_name} — Run: {LIVING_DOCS_REMEDIATION_CMD}"
     if not expected:
         return f"Ensure {file_name} has a valid version matching the release target"
     if label == "project.version":

@@ -144,8 +144,8 @@ def test_box_a_vs_box_z_live_demo_end_to_end(tmp_path: Path):
         assert ev.gate_outcome.disqualified is False
         assert ev.gate_outcome.rails_ok is True
         assert ev.gate_outcome.rails_exit_code == 0
-        assert ev.gate_outcome.rails_self_check_total == 32
-        assert ev.gate_outcome.rails_self_check_passed == 32
+        assert ev.gate_outcome.rails_self_check_total >= 50
+        assert ev.gate_outcome.rails_self_check_passed == ev.gate_outcome.rails_self_check_total
         assert ev.gate_outcome.anti_theater_ok is True
         assert ev.gate_outcome.anti_theater_findings == ()
         assert ev.gate_outcome.no_sys_path_ok is True

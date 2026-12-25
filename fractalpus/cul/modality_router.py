@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import json
 import logging
@@ -26,6 +26,7 @@ from fractalpus.cul.errors import (
 )
 from fractalpus.cul.native_bridge import NativeBridge
 from fractalpus.cul.pool_scheduler import PoolScheduler
+from fractalpus.cul.tier_policy import TierPolicy
 from fractalpus.modality_router import (
     ModalityAdapter,
     ModalityAttemptResult,
@@ -40,9 +41,21 @@ __all__ = [
     "CulRouteResult",
     "CulModalityRouter",
     "make_modality_router_adapters",
+    "build_ghost_hands_facade",
 ]
 
 logger = logging.getLogger(__name__)
+
+_STICKY_AUTH_FLAGS: tuple[str, ...] = (
+    "challenge_detected",
+    "captcha_detected",
+    "auth_required",
+    "mfa_required",
+    "login_required",
+)
+_PRIVILEGED_POLICY_KEYS: frozenset[str] = frozenset(
+    {"is_local_or_staging", "copilot_armed", "allow_all_origins"}
+)
 
 
 class CulTier(IntEnum):
@@ -166,6 +179,7 @@ class CulModalityRouter:
         dom_handler: Callable[[str, str, str, str, dict[str, Any]], Any] | None = None,
         vision_handler: Callable[[str, str, str, str, dict[str, Any]], Any] | None = None,
         vision_pyramid: Any | None = None,
+        tier_policy: TierPolicy | None = None,
         enable_tier0_writeback: bool = True,
         default_min_confidence: float = 0.80,
         tier3_estimated_cost_usd: float = 0.01,
@@ -178,6 +192,7 @@ class CulModalityRouter:
         self.a11y_handler = a11y_handler
         self.dom_handler = dom_handler
         self.vision_pyramid = vision_pyramid
+        self.tier_policy = tier_policy
         self.enable_tier0_writeback = bool(enable_tier0_writeback)
         if vision_handler is None and vision_pyramid is not None:
             from fractalpus.cul.jev_vision_pyramid import make_jev_vision_handler
@@ -232,21 +247,73 @@ class CulModalityRouter:
         allow_vision: bool = True,
         estimated_cost_usd: float | None = None,
         lease_ttl_sec: float = 30.0,
+        action: str | None = None,
+        surface: str = "browser",
+        _prechecked_policy: bool = False,
     ) -> CulRouteResult:
         """Route *query* across deterministic Tiers 0-2 and optional paid Tier 3."""
         stats = CulRouteStats()
         self._set_last_stats(stats)
 
+        wid = worker_id if worker_id is not None else self.worker_id_default
+        effective_surface = "browser" if surface is None else str(surface).strip().lower()
+        req_params: dict[str, Any] = dict(params) if params is not None else {}
+        for priv_key in _PRIVILEGED_POLICY_KEYS:
+            req_params.pop(priv_key, None)
+        if effective_surface not in {"desktop", "computer"}:
+            req_params.pop("desktop_tier", None)
+
+        raw_policy_ctx = req_params.get("policy_context")
+        sanitized_policy_ctx: dict[str, Any] = {}
+        if isinstance(raw_policy_ctx, Mapping):
+            for key, val in raw_policy_ctx.items():
+                if key in _PRIVILEGED_POLICY_KEYS or key == "policy_context":
+                    continue
+                if key == "desktop_tier" and effective_surface not in {"desktop", "computer"}:
+                    continue
+                sanitized_policy_ctx[key] = val
+            req_params["policy_context"] = sanitized_policy_ctx
+
         try:
             normalized_origin = self.native_bridge.validate_origin(app_origin)
+            if self.tier_policy is not None and not _prechecked_policy:
+                effective_action = (
+                    action
+                    if action is not None and action != ""
+                    else str(req_params.get("action") or "browse")
+                )
+                policy_ctx = {
+                    k: v for k, v in req_params.items() if k != "policy_context"
+                }
+                if sanitized_policy_ctx:
+                    policy_ctx.update(sanitized_policy_ctx)
+                for flag in _STICKY_AUTH_FLAGS:
+                    if req_params.get(flag):
+                        policy_ctx[flag] = True
+                base_origin = normalized_origin.rstrip("/")
+                clean_route = str(route_pattern or "").strip()
+                if clean_route and clean_route != "/":
+                    if clean_route.startswith("/"):
+                        policy_target = f"{base_origin}{clean_route}"
+                    elif clean_route.startswith(("?", "#")):
+                        policy_target = f"{base_origin}/{clean_route}"
+                    else:
+                        policy_target = f"{base_origin}/{clean_route}"
+                else:
+                    policy_target = normalized_origin
+                self.tier_policy.enforce(
+                    effective_action,
+                    policy_target,
+                    surface=effective_surface,
+                    context=policy_ctx,
+                    raise_on_tier_b=True,
+                )
         except Exception as exc:
             if isinstance(exc, TerminalUIError) or is_terminal_error(exc):
                 stats.terminal_error = type(exc).__name__
                 _attach_route_stats(exc, stats)
             raise
 
-        wid = worker_id if worker_id is not None else self.worker_id_default
-        req_params: dict[str, Any] = dict(params) if params is not None else {}
         min_conf = (
             self.default_min_confidence
             if min_confidence is None
@@ -650,6 +717,8 @@ class CulModalityRouter:
         allow_vision: bool = True,
         estimated_cost_usd: float | None = None,
         lease_ttl_sec: float = 30.0,
+        action: str | None = None,
+        surface: str = "browser",
     ) -> CulRouteResult:
         """Async wrapper running :meth:`route` in a worker thread."""
         return await asyncio.to_thread(
@@ -665,6 +734,8 @@ class CulModalityRouter:
             allow_vision=allow_vision,
             estimated_cost_usd=estimated_cost_usd,
             lease_ttl_sec=lease_ttl_sec,
+            action=action,
+            surface=surface,
         )
 
 
@@ -890,3 +961,38 @@ def make_modality_router_adapters(
         ModalityTier.BROWSER_DOM_UIA: _free_tiers_adapter,
         ModalityTier.CUL_DIRTY_TILE_VISION: _vision_tier_adapter,
     }
+
+
+def build_ghost_hands_facade(
+    *,
+    config: Any | None = None,
+    tier_policy: TierPolicy | None = None,
+    modality_router: CulModalityRouter | None = None,
+    vision_pyramid: Any | None = None,
+    native_bridge: NativeBridge | None = None,
+    cdp_manager: Any | None = None,
+    hybrid_dispatcher: Any | None = None,
+) -> Any:
+    """Construct a live :class:`GhostHands` facade wired to CUL router components."""
+    from fractalpus.cul.ghost_hands import GhostHands, GhostHandsConfig
+
+    effective_config = config if config is not None else GhostHandsConfig()
+    effective_policy = tier_policy
+    effective_vision = vision_pyramid
+    effective_bridge = native_bridge
+    if modality_router is not None:
+        if effective_policy is None:
+            effective_policy = modality_router.tier_policy
+        if effective_vision is None:
+            effective_vision = modality_router.vision_pyramid
+        if effective_bridge is None:
+            effective_bridge = modality_router.native_bridge
+    return GhostHands(
+        config=effective_config,
+        policy=effective_policy,
+        cdp_manager=cdp_manager,
+        hybrid_dispatcher=hybrid_dispatcher,
+        modality_router=modality_router,
+        vision_pyramid=effective_vision,
+        native_bridge=effective_bridge,
+    )

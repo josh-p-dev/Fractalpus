@@ -8,6 +8,13 @@ Routes UI interactions deterministically without stealing OS focus:
      ``unlabelled`` or all semantic routes miss; via ``vision_fallback``,
      ``vision_pyramid``, or ``modality_router``)
 
+Also provides:
+  - ``detect_human_handoff`` / ``HumanHandoffSignal`` fail-closed anti-bypass gate
+  - ``UniversalWebGrounder`` / ``GroundedElement`` / ``extract_page_snapshot``
+    3-tier site-agnostic grounding cascade (AXTree+DOM -> text/selector -> Jev vision)
+  - ``LiveCDPActuator`` full-capability WebSocket CDP actuator with focus-theft checks
+    and bounded network/console event capture
+
 All Windows-only / ``ctypes.WINFUNCTYPE`` hooks are guarded so this module
 imports cleanly on both Windows and Linux.
 """
@@ -15,14 +22,20 @@ imports cleanly on both Windows and Linux.
 from __future__ import annotations
 
 import asyncio
+import base64
+import concurrent.futures
+import html as html_lib
 import json
+import re
 import sys
 import time
 import urllib.request
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from fractalpus.cul.cdp_channel import (
     CDPChannelManager,
@@ -31,6 +44,12 @@ from fractalpus.cul.cdp_channel import (
     _normalize_origin,
 )
 from fractalpus.cul.element_store import ElementStore
+from fractalpus.cul.errors import (
+    BlockedOriginError,
+    BridgeError,
+    KillSwitchError,
+    PermissionDeniedError,
+)
 from fractalpus.cul.jev_vision_pyramid import JevVisualPyramid
 from fractalpus.cul.modality_router import CulModalityRouter
 from fractalpus.cul.native_bridge import NativeBridge
@@ -47,15 +66,96 @@ else:
 
 DEFAULT_VISION_BASELINE_TOKENS = 1200
 DEFAULT_CDP_URL = "http://127.0.0.1:9222"
+STATUS_HUMAN_HANDOFF_REQUIRED = "HUMAN_HANDOFF_REQUIRED"
+
+_INTERSTITIAL_MAX_TEXT_CHARS = 2500
+
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_LD_JSON_SCRIPT_RE = re.compile(
+    r"<script\b[^>]*\btype\s*=\s*(?:\"application/ld\+json\"|'application/ld\+json'|application/ld\+json)[^>]*>.*?</script>",
+    re.IGNORECASE | re.DOTALL,
+)
+_PRE_BLOCK_RE = re.compile(r"<pre\b[^>]*>.*?</pre>", re.IGNORECASE | re.DOTALL)
+_CODE_BLOCK_RE = re.compile(r"<code\b[^>]*>.*?</code>", re.IGNORECASE | re.DOTALL)
+_SCRIPT_SRC_RE = re.compile(
+    r"<script\b[^>]*\bsrc\s*=\s*(?:\"([^\"]+)\"|'([^']+)'|([^\s>]+))",
+    re.IGNORECASE,
+)
+_IFRAME_SRC_RE = re.compile(
+    r"<iframe\b[^>]*\bsrc\s*=\s*(?:\"([^\"]+)\"|'([^']+)'|([^\s>]+))",
+    re.IGNORECASE,
+)
+_SCRIPT_BLOCK_RE = re.compile(r"<script\b[^>]*>.*?</script>", re.IGNORECASE | re.DOTALL)
+_STYLE_BLOCK_RE = re.compile(r"<style\b[^>]*>.*?</style>", re.IGNORECASE | re.DOTALL)
+_TAG_RE = re.compile(r"<[^>]+>")
+_ARTICLE_MARKER_RE = re.compile(
+    r"<article\b|\brole\s*=\s*(?:\"article\"|'article'|article(?=[\s/>]))",
+    re.IGNORECASE,
+)
+_PASSWORD_INPUT_RE = re.compile(
+    r"<input\b[^>]*\btype\s*=\s*(?:\"password\"|'password'|password(?=[\s/>]))",
+    re.IGNORECASE,
+)
+_OTP_AUTOCOMPLETE_RE = re.compile(
+    r"<input\b[^>]*\bautocomplete\s*=\s*(?:\"one-time-code\"|'one-time-code'|one-time-code(?=[\s/>]))",
+    re.IGNORECASE,
+)
+_MFA_INPUT_ATTR_RE = re.compile(
+    r"<input\b[^>]*\b(?:name|id)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))",
+    re.IGNORECASE,
+)
+_MFA_TOKEN_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:otp|totp|mfa|2fa|verification[_-]?code)(?:$|[^a-z0-9])",
+    re.IGNORECASE,
+)
+_LOGIN_PATH_RE = re.compile(
+    r"(?:^|/)(?:login|signin|sign-in|auth|oauth|sso)(?:/|$)",
+    re.IGNORECASE,
+)
+_DOCS_PATH_RE = re.compile(
+    r"(?:^|/)(?:docs|documentation|blog|tutorial|tutorials|guide|guides|wiki|learn|articles)(?:/|$)",
+    re.IGNORECASE,
+)
+_FORM_INPUT_RE = re.compile(r"<form\b[^>]*>.*?</form>", re.IGNORECASE | re.DOTALL)
+_INPUT_TAG_RE = re.compile(r"<input\b", re.IGNORECASE)
+_ALTCHA_ATTR_RE = re.compile(r"<altcha-widget\b|\bdata-challengeurl\s*=", re.IGNORECASE)
+_WORD_2FA_RE = re.compile(r"\b2fa\b", re.IGNORECASE)
+_WS_RE = re.compile(r"\s+")
+_TOKEN_SPLIT_RE = re.compile(r"[a-z0-9]+", re.IGNORECASE)
+
+_COMMON_KEY_CODES: dict[str, int] = {
+    "Backspace": 8,
+    "Tab": 9,
+    "Enter": 13,
+    "Escape": 27,
+    " ": 32,
+    "Space": 32,
+    "ArrowLeft": 37,
+    "ArrowUp": 38,
+    "ArrowRight": 39,
+    "ArrowDown": 40,
+    "Delete": 46,
+    "Home": 36,
+    "End": 35,
+    "PageUp": 33,
+    "PageDown": 34,
+}
 
 __all__ = [
     "DEFAULT_CDP_URL",
     "DEFAULT_VISION_BASELINE_TOKENS",
     "DispatchReceipt",
+    "GroundedElement",
+    "HumanHandoffSignal",
     "HybridDispatcher",
+    "LiveCDPActuator",
+    "STATUS_HUMAN_HANDOFF_REQUIRED",
+    "UniversalWebGrounder",
     "build_live_cdp_backend",
     "cdp_semantic_click_and_verify",
+    "detect_human_handoff",
     "discover_cdp_targets",
+    "extract_page_snapshot",
     "get_foreground_window",
     "get_window_pid",
     "load_fixture_dispatcher",
@@ -83,6 +183,60 @@ def get_window_pid(hwnd: int | None) -> int | None:
         return int(pid.value) if pid.value else None
     except Exception:
         return None
+
+
+def _measure_focus_theft(
+    before_hwnd: int | None,
+    after_hwnd: int | None,
+    owned_pids: set[int] | list[int] | tuple[int, ...] | None = None,
+) -> dict[str, Any]:
+    """Compare before/after foreground HWNDs and classify any focus change."""
+    valid_hwnds = (
+        before_hwnd is not None
+        and after_hwnd is not None
+        and before_hwnd != 0
+        and after_hwnd != 0
+    )
+    focus_theft_verified = False
+    focus_theft_events = 0
+    external_focus_change_events = 0
+    after_hwnd_pid: int | None = None
+    if valid_hwnds:
+        if before_hwnd == after_hwnd:
+            focus_theft_verified = True
+        else:
+            after_hwnd_pid = get_window_pid(after_hwnd)
+            if after_hwnd_pid is None:
+                # Unresolved ownership cannot exonerate the browser.
+                focus_theft_verified = False
+            elif owned_pids is not None:
+                focus_theft_verified = True
+                owned_set = {int(p) for p in owned_pids}
+                if after_hwnd_pid in owned_set:
+                    focus_theft_events = 1
+                else:
+                    external_focus_change_events = 1
+            else:
+                focus_theft_verified = True
+                focus_theft_events = 1
+    return {
+        "before_hwnd": before_hwnd,
+        "after_hwnd": after_hwnd,
+        "after_hwnd_pid": after_hwnd_pid,
+        "focus_theft_events": focus_theft_events,
+        "external_focus_change_events": external_focus_change_events,
+        "focus_theft_verified": focus_theft_verified,
+    }
+
+
+def _run_coro_sync(coro: Any) -> Any:
+    """Execute an async coroutine synchronously, safe inside or outside a running loop."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
 
 
 def parse_target(target: str) -> tuple[str, str]:
@@ -115,6 +269,1785 @@ def _extract_focus_theft_events(res: Any) -> int:
 
 def _compute_token_reduction_pct(used: int, baseline: int) -> float:
     return round(max(0.0, (1.0 - used / max(1, baseline)) * 100.0), 2)
+
+
+def _derive_ws_url_from_http(cdp_url: str) -> str:
+    norm_url = cdp_url.rstrip("/")
+    if norm_url.startswith("https://"):
+        return "wss://" + norm_url[len("https://") :]
+    if norm_url.startswith("http://"):
+        return "ws://" + norm_url[len("http://") :]
+    return norm_url
+
+
+def _derive_synthetic_target_id(ws_url: str) -> str:
+    parsed = urlparse((ws_url or "").strip())
+    last_seg = parsed.path.rstrip("/").rsplit("/", 1)[-1].strip() if parsed.path else ""
+    return last_seg or "direct-page"
+
+
+def _extract_attr_urls(pattern: re.Pattern[str], raw_html: str) -> list[str]:
+    urls: list[str] = []
+    for match in pattern.finditer(raw_html):
+        val = match.group(1) or match.group(2) or match.group(3) or ""
+        if val:
+            urls.append(val)
+    return urls
+
+
+@dataclass(frozen=True)
+class HumanHandoffSignal:
+    """Fail-closed signal emitted when human completion is required (anti-bypass)."""
+
+    required: bool
+    status: str
+    category: str
+    reason: str
+    url: str
+    title: str
+    markers: tuple[str, ...]
+    user_hint: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable representation of this handoff signal."""
+        return {
+            "required": self.required,
+            "status": self.status,
+            "category": self.category,
+            "reason": self.reason,
+            "url": self.url,
+            "title": self.title,
+            "markers": list(self.markers),
+            "user_hint": self.user_hint,
+        }
+
+
+def detect_human_handoff(
+    *,
+    url: str = "",
+    title: str = "",
+    html: str = "",
+    text: str = "",
+    status_code: int | None = None,
+) -> HumanHandoffSignal:
+    """Detect CAPTCHA, Turnstile, anti-bot, MFA, or login walls without bypassing them.
+
+    Applies strict false-positive guards so documentation, blog posts, and
+    ``<code>`` / ``<pre>`` snippets mentioning these topics return ``status="OK"``.
+    """
+    raw_url = str(url or "")
+    raw_title = str(title or "")
+    raw_html = str(html or "")
+    raw_text = str(text or "")
+
+    url_lower = raw_url.lower()
+    title_lower = raw_title.lower()
+    parsed_path = (urlparse(raw_url).path or "").lower()
+    is_docs_path = bool(_DOCS_PATH_RE.search(parsed_path))
+
+    # Strip comments, JSON-LD, <pre>, and <code> blocks before inspecting DOM/widget markers.
+    sanitized_html = _HTML_COMMENT_RE.sub(" ", raw_html)
+    sanitized_html = _LD_JSON_SCRIPT_RE.sub(" ", sanitized_html)
+    sanitized_html = _PRE_BLOCK_RE.sub(" ", sanitized_html)
+    sanitized_html = _CODE_BLOCK_RE.sub(" ", sanitized_html)
+
+    # Preserve external <script src=...> URLs before stripping inline script/style bodies.
+    script_srcs_lower = " ".join(_extract_attr_urls(_SCRIPT_SRC_RE, sanitized_html)).lower()
+    iframe_srcs_lower = " ".join(_extract_attr_urls(_IFRAME_SRC_RE, sanitized_html)).lower()
+    markup = _SCRIPT_BLOCK_RE.sub(" ", sanitized_html)
+    markup = _STYLE_BLOCK_RE.sub(" ", markup)
+    markup_lower = markup.lower()
+
+    is_article_or_docs = bool(_ARTICLE_MARKER_RE.search(markup))
+
+    if raw_text.strip():
+        visible_text = _WS_RE.sub(" ", raw_text).strip()
+    elif markup:
+        stripped = _TAG_RE.sub(" ", markup)
+        visible_text = _WS_RE.sub(" ", html_lib.unescape(stripped)).strip()
+    else:
+        visible_text = ""
+    visible_lower = visible_text.lower()
+
+    # Text-only phrases only fire on title matches or short non-article/non-docs interstitials.
+    is_short_interstitial = (
+        len(visible_text) <= _INTERSTITIAL_MAX_TEXT_CHARS
+        and not is_article_or_docs
+        and not is_docs_path
+    )
+    interstitial_lower = visible_lower if is_short_interstitial else ""
+    resource_urls_lower = " ".join((url_lower, script_srcs_lower, iframe_srcs_lower))
+
+    def _emit(category: str, reason: str, markers: list[str], user_hint: str) -> HumanHandoffSignal:
+        return HumanHandoffSignal(
+            required=True,
+            status=STATUS_HUMAN_HANDOFF_REQUIRED,
+            category=category,
+            reason=reason,
+            url=raw_url,
+            title=raw_title,
+            markers=tuple(dict.fromkeys(markers)),
+            user_hint=user_hint,
+        )
+
+    # 1. Cloudflare Turnstile
+    turnstile_markers: list[str] = []
+    if re.search(r"\bcf-turnstile\b", markup_lower):
+        turnstile_markers.append("dom:cf-turnstile")
+    if "challenges.cloudflare.com" in resource_urls_lower:
+        turnstile_markers.append("url:challenges.cloudflare.com")
+    if "turnstile/v0" in resource_urls_lower:
+        turnstile_markers.append("url:turnstile/v0")
+    for phrase in (
+        "just a moment...",
+        "attention required! | cloudflare",
+        "checking your browser",
+    ):
+        if phrase in title_lower:
+            turnstile_markers.append(f"title:{phrase}")
+        elif phrase in interstitial_lower:
+            turnstile_markers.append(f"interstitial:{phrase}")
+    if turnstile_markers:
+        return _emit(
+            "turnstile",
+            "Cloudflare Turnstile challenge detected; automation halted.",
+            turnstile_markers,
+            "Complete the Cloudflare Turnstile check directly in the visible browser window, then resume.",
+        )
+
+    # 2. CAPTCHA widgets (reCAPTCHA, hCaptcha, FunCaptcha/Arkose, Altcha)
+    captcha_markers: list[str] = []
+    if re.search(r"\bg-recaptcha\b", markup_lower):
+        captcha_markers.append("dom:g-recaptcha")
+    if "recaptcha/api.js" in resource_urls_lower:
+        captcha_markers.append("url:recaptcha/api.js")
+    if re.search(r"\bh-captcha\b", markup_lower):
+        captcha_markers.append("dom:h-captcha")
+    if "hcaptcha.com" in resource_urls_lower:
+        captcha_markers.append("url:hcaptcha.com")
+    if re.search(r"\bfuncaptcha\b", markup_lower) or "funcaptcha" in resource_urls_lower:
+        captcha_markers.append("dom:funcaptcha")
+    if "arkoselabs" in resource_urls_lower or re.search(r"\barkoselabs\b", markup_lower):
+        captcha_markers.append("url:arkoselabs")
+    if _ALTCHA_ATTR_RE.search(markup) or (
+        "altcha" in script_srcs_lower and "altcha" in markup_lower
+    ):
+        captcha_markers.append("dom:altcha-widget")
+    for phrase in (
+        "verify you are human",
+        "complete the captcha",
+        "i'm not a robot",
+    ):
+        if phrase in title_lower:
+            captcha_markers.append(f"title:{phrase}")
+        elif phrase in interstitial_lower:
+            captcha_markers.append(f"interstitial:{phrase}")
+    if captcha_markers:
+        return _emit(
+            "captcha",
+            "CAPTCHA verification challenge detected; automation halted.",
+            captcha_markers,
+            "Complete the CAPTCHA challenge directly in the visible browser window, then resume.",
+        )
+
+    # 3. Anti-bot interstitials (PerimeterX, DataDome, DDoS protection pages)
+    anti_bot_markers: list[str] = []
+    if re.search(r"\bpx-captcha\b", markup_lower):
+        anti_bot_markers.append("dom:px-captcha")
+    if "perimeterx" in resource_urls_lower:
+        anti_bot_markers.append("url:perimeterx")
+    if "geo.captcha-delivery.com" in resource_urls_lower:
+        anti_bot_markers.append("url:geo.captcha-delivery.com")
+    if "datadome" in resource_urls_lower:
+        anti_bot_markers.append("url:datadome")
+    elif re.search(r"\bdatadome\b", markup_lower) and ("captcha" in markup_lower or "dd=" in markup_lower):
+        anti_bot_markers.append("dom:datadome")
+    for phrase in (
+        "ddos protection by",
+        "enable javascript and cookies to continue",
+        "bot detection",
+        "access denied | cloudflare",
+        "datadome",
+    ):
+        if phrase in title_lower:
+            anti_bot_markers.append(f"title:{phrase}")
+        elif phrase in interstitial_lower:
+            anti_bot_markers.append(f"interstitial:{phrase}")
+    if anti_bot_markers:
+        return _emit(
+            "anti_bot",
+            "Anti-bot protection screen detected; automation halted.",
+            anti_bot_markers,
+            "Resolve the anti-bot verification directly in the visible browser window, then resume.",
+        )
+
+    # 4. MFA / 2FA prompts
+    mfa_markers: list[str] = []
+    if _OTP_AUTOCOMPLETE_RE.search(markup):
+        mfa_markers.append("dom:autocomplete=one-time-code")
+    for match in _MFA_INPUT_ATTR_RE.finditer(markup):
+        attr_val = match.group(1) or match.group(2) or match.group(3) or ""
+        token_match = _MFA_TOKEN_RE.search(attr_val)
+        if token_match:
+            mfa_markers.append(f"dom:input_mfa={attr_val}")
+            break
+    for phrase in (
+        "two-factor",
+        "authenticator app",
+        "one-time passcode",
+        "enter verification code",
+        "security key",
+    ):
+        if phrase in title_lower:
+            mfa_markers.append(f"title:{phrase}")
+        elif phrase in interstitial_lower:
+            mfa_markers.append(f"interstitial:{phrase}")
+    if _WORD_2FA_RE.search(raw_title):
+        mfa_markers.append("title:2fa")
+    elif is_short_interstitial and _WORD_2FA_RE.search(visible_text):
+        mfa_markers.append("interstitial:2fa")
+    if mfa_markers:
+        return _emit(
+            "mfa",
+            "Multi-factor authentication prompt detected; automation halted.",
+            mfa_markers,
+            "Enter your MFA / verification code directly in the visible browser window, then resume.",
+        )
+
+    # 5. Login wall / authentication gate
+    login_markers: list[str] = []
+    has_password_input = bool(_PASSWORD_INPUT_RE.search(markup))
+    if has_password_input:
+        login_markers.append("dom:input[type=password]")
+    if status_code in (401, 407):
+        login_markers.append(f"http:{status_code}")
+
+    has_auth_phrase = False
+    for phrase in (
+        "sign in to continue",
+        "log in to continue",
+        "please sign in",
+        "authentication required",
+    ):
+        if phrase in title_lower:
+            login_markers.append(f"title:{phrase}")
+            has_auth_phrase = True
+        elif phrase in interstitial_lower:
+            login_markers.append(f"interstitial:{phrase}")
+            has_auth_phrase = True
+
+    has_auth_form = any(_INPUT_TAG_RE.search(m.group(0)) for m in _FORM_INPUT_RE.finditer(markup))
+    has_login_path = bool(_LOGIN_PATH_RE.search(parsed_path)) and not is_docs_path
+    if has_login_path and (has_password_input or has_auth_form or has_auth_phrase):
+        login_markers.append(f"path:{parsed_path}")
+    if status_code == 403 and (
+        has_password_input
+        or has_auth_phrase
+        or has_login_path
+        or "sign in" in title_lower
+        or "log in" in title_lower
+        or "unauthorized" in title_lower
+        or "sign in" in interstitial_lower
+        or "log in" in interstitial_lower
+    ):
+        login_markers.append("http:403+auth")
+
+    if login_markers:
+        return _emit(
+            "login_wall",
+            "Authentication or login wall detected; automation halted.",
+            login_markers,
+            "Sign in directly in the visible browser window, then resume.",
+        )
+
+    return HumanHandoffSignal(
+        required=False,
+        status="OK",
+        category="",
+        reason="",
+        url=raw_url,
+        title=raw_title,
+        markers=(),
+        user_hint="",
+    )
+
+
+@dataclass(frozen=True)
+class GroundedElement:
+    """Resolved on-page UI element produced by :class:`UniversalWebGrounder`."""
+
+    tier: str
+    x: float
+    y: float
+    bbox: tuple[float, float, float, float]
+    role: str
+    name: str
+    selector: str = ""
+    confidence: float = 1.0
+    latency_ms: float = 0.0
+    vlm_tokens_used: int = 0
+    details: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable representation of this grounded element."""
+        return {
+            "tier": self.tier,
+            "x": self.x,
+            "y": self.y,
+            "bbox": list(self.bbox),
+            "role": self.role,
+            "name": self.name,
+            "selector": self.selector,
+            "confidence": self.confidence,
+            "latency_ms": self.latency_ms,
+            "vlm_tokens_used": self.vlm_tokens_used,
+            "details": dict(self.details),
+        }
+
+
+_JS_COMMON_HELPERS = r"""
+function normWs(s) {
+  return String(s || '').replace(/\s+/g, ' ').trim();
+}
+function escIdent(s) {
+  if (window.CSS && typeof window.CSS.escape === 'function') {
+    return window.CSS.escape(s);
+  }
+  return String(s || '').replace(/([!"#$%&'()*+,./:;<=>?@[\\\]^`{|}~])/g, '\\$1');
+}
+function collectAllElements(root, out, inShadow) {
+  if (!root || !root.querySelectorAll) return out;
+  const nodes = root.querySelectorAll('*');
+  for (const el of nodes) {
+    out.push({ el, inShadow });
+    if (el.shadowRoot) {
+      collectAllElements(el.shadowRoot, out, true);
+    }
+  }
+  return out;
+}
+function isVisible(el) {
+  let node = el;
+  while (node && node.nodeType === 1) {
+    const st = window.getComputedStyle(node);
+    if (!st) break;
+    if (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse' || parseFloat(st.opacity) === 0) {
+      return false;
+    }
+    if (node.parentElement) {
+      node = node.parentElement;
+    } else {
+      const root = node.getRootNode ? node.getRootNode() : null;
+      node = (root && root.host) ? root.host : null;
+    }
+  }
+  const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+  return Boolean(rect && rect.width > 0 && rect.height > 0);
+}
+function isDisabled(el) {
+  return Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true');
+}
+function inferRole(el) {
+  const explicit = (el.getAttribute('role') || '').trim().toLowerCase();
+  if (explicit) return explicit;
+  const tag = (el.tagName || '').toLowerCase();
+  if (tag === 'button') return 'button';
+  if (tag === 'a' && el.hasAttribute('href')) return 'link';
+  if (tag === 'select') return 'combobox';
+  if (tag === 'textarea') return 'textbox';
+  if (tag === 'input') {
+    const t = (el.getAttribute('type') || 'text').toLowerCase();
+    if (t === 'button' || t === 'submit' || t === 'reset') return 'button';
+    if (t === 'checkbox') return 'checkbox';
+    if (t === 'radio') return 'radio';
+    if (t === 'search') return 'searchbox';
+    if (t === 'range') return 'slider';
+    return 'textbox';
+  }
+  if (tag === 'summary') return 'button';
+  if (tag === 'option') return 'option';
+  if (tag === 'nav') return 'navigation';
+  if (tag === 'main') return 'main';
+  if (/^h[1-6]$/.test(tag)) return 'heading';
+  return tag;
+}
+function accessibleName(el) {
+  const root = el.getRootNode ? el.getRootNode() : document;
+  const labelledBy = (el.getAttribute('aria-labelledby') || '').trim();
+  if (labelledBy) {
+    const parts = [];
+    for (const id of labelledBy.split(/\s+/)) {
+      const ref = (root && root.getElementById ? root.getElementById(id) : null) || document.getElementById(id);
+      if (ref) parts.push(normWs(ref.innerText || ref.textContent || ''));
+    }
+    const joined = normWs(parts.join(' '));
+    if (joined) return joined.slice(0, 240);
+  }
+  const aria = normWs(el.getAttribute('aria-label') || '');
+  if (aria) return aria.slice(0, 240);
+  const elId = (el.getAttribute('id') || '').trim();
+  if (elId && root && root.querySelector) {
+    const lbl = root.querySelector('label[for="' + elId.replace(/"/g, '\\"') + '"]');
+    if (lbl) {
+      const txt = normWs(lbl.innerText || lbl.textContent || '');
+      if (txt) return txt.slice(0, 240);
+    }
+  }
+  const parentLabel = el.closest ? el.closest('label') : null;
+  if (parentLabel) {
+    const txt = normWs(parentLabel.innerText || parentLabel.textContent || '');
+    if (txt) return txt.slice(0, 240);
+  }
+  const tag = (el.tagName || '').toLowerCase();
+  if (tag === 'input') {
+    const t = (el.getAttribute('type') || 'text').toLowerCase();
+    if ((t === 'button' || t === 'submit' || t === 'reset') && el.value) {
+      return normWs(el.value).slice(0, 240);
+    }
+  }
+  const alt = normWs(el.getAttribute('alt') || '');
+  if (alt) return alt.slice(0, 240);
+  const inner = normWs(el.innerText || el.textContent || '');
+  if (inner) return inner.slice(0, 240);
+  const title = normWs(el.getAttribute('title') || '');
+  if (title) return title.slice(0, 240);
+  const nameAttr = normWs(el.getAttribute('name') || '');
+  if (nameAttr) return nameAttr.slice(0, 240);
+  return '';
+}
+function localSelector(el) {
+  const tag = (el.tagName || '').toLowerCase();
+  const id = (el.getAttribute('id') || '').trim();
+  if (id) return '#' + escIdent(id);
+  const testId = (el.getAttribute('data-testid') || '').trim();
+  if (testId) return tag + '[data-testid="' + testId.replace(/"/g, '\\"') + '"]';
+  const parts = [];
+  let cur = el;
+  let depth = 0;
+  while (cur && cur.nodeType === 1 && depth < 4) {
+    const ctag = (cur.tagName || '').toLowerCase();
+    const cid = (cur.getAttribute('id') || '').trim();
+    if (cid) {
+      parts.unshift('#' + escIdent(cid));
+      break;
+    }
+    let seg = ctag;
+    const parent = cur.parentElement;
+    if (parent) {
+      const sameTag = Array.from(parent.children).filter((c) => c.tagName === cur.tagName);
+      if (sameTag.length > 1) {
+        seg += ':nth-of-type(' + (sameTag.indexOf(cur) + 1) + ')';
+      }
+    }
+    parts.unshift(seg);
+    cur = parent;
+    depth += 1;
+  }
+  return parts.join(' > ');
+}
+function buildSelector(el) {
+  const root = el.getRootNode ? el.getRootNode() : null;
+  if (root && root.host) {
+    return buildSelector(root.host) + ' >>> ' + localSelector(el);
+  }
+  return localSelector(el);
+}
+function isInteractive(el) {
+  const tag = (el.tagName || '').toLowerCase();
+  if (tag === 'button' || tag === 'input' || tag === 'select' || tag === 'textarea' || tag === 'summary' || tag === 'option') {
+    return true;
+  }
+  if (tag === 'a' && el.hasAttribute('href')) return true;
+  const role = (el.getAttribute('role') || '').trim().toLowerCase();
+  if (['button', 'link', 'tab', 'menuitem', 'checkbox', 'radio', 'switch', 'combobox', 'textbox', 'searchbox', 'option', 'slider'].includes(role)) {
+    return true;
+  }
+  if (el.hasAttribute('onclick')) return true;
+  const tabIdx = el.getAttribute('tabindex');
+  if (tabIdx !== null && tabIdx !== '' && parseInt(tabIdx, 10) >= 0) return true;
+  return false;
+}
+"""
+
+_JS_SNAPSHOT_EXPR = (
+    "(() => {\n"
+    + _JS_COMMON_HELPERS
+    + r"""
+const entries = collectAllElements(document, [], false);
+const interactive = [];
+const mdLines = [];
+for (const { el, inShadow } of entries) {
+  const tag = (el.tagName || '').toLowerCase();
+  if (tag === 'script' || tag === 'style' || tag === 'noscript' || tag === 'meta' || tag === 'link') {
+    continue;
+  }
+  const vis = isVisible(el);
+  if (isInteractive(el)) {
+    const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
+    interactive.push({
+      tag,
+      role: inferRole(el),
+      name: accessibleName(el),
+      id: (el.getAttribute('id') || '').trim(),
+      selector: buildSelector(el),
+      href: el.getAttribute('href') || '',
+      type: el.getAttribute('type') || '',
+      disabled: isDisabled(el),
+      visible: vis,
+      bbox: [rect.left, rect.top, rect.width, rect.height],
+      in_shadow: inShadow,
+    });
+  }
+  if (vis && mdLines.length < 300) {
+    if (/^h[1-6]$/.test(tag)) {
+      const lvl = parseInt(tag[1], 10);
+      const t = normWs(el.innerText || el.textContent || '').slice(0, 200);
+      if (t) mdLines.push('#'.repeat(lvl) + ' ' + t);
+    } else if (tag === 'p' || tag === 'li') {
+      const t = normWs(el.innerText || el.textContent || '').slice(0, 240);
+      if (t) mdLines.push((tag === 'li' ? '- ' : '') + t);
+    } else if (tag === 'a' && el.hasAttribute('href')) {
+      const t = accessibleName(el);
+      if (t) mdLines.push('[' + t + '](' + (el.getAttribute('href') || '') + ')');
+    } else if (tag === 'button') {
+      const t = accessibleName(el);
+      if (t) mdLines.push('[' + t + ']');
+    }
+  }
+}
+const bodyText = document.body ? normWs(document.body.innerText || document.body.textContent || '') : '';
+return {
+  url: String(location.href || ''),
+  title: String(document.title || ''),
+  html_head: document.head ? String(document.head.innerHTML || '').slice(0, 8000) : '',
+  text: bodyText.slice(0, 50000),
+  markdown: mdLines.join('\n').slice(0, 50000),
+  interactive_elements: interactive.slice(0, 500),
+};
+})()
+"""
+)
+
+_JS_COLLECT_INTERACTIVE_EXPR = (
+    "(() => {\n"
+    + _JS_COMMON_HELPERS
+    + r"""
+const entries = collectAllElements(document, [], false);
+const items = [];
+for (const { el, inShadow } of entries) {
+  if (!isInteractive(el)) continue;
+  if (isDisabled(el)) continue;
+  if (!isVisible(el)) continue;
+  const rect = el.getBoundingClientRect();
+  if (!rect || rect.width <= 0 || rect.height <= 0) continue;
+  items.push({
+    tag: (el.tagName || '').toLowerCase(),
+    role: inferRole(el),
+    name: accessibleName(el),
+    aria_label: normWs(el.getAttribute('aria-label') || ''),
+    title: normWs(el.getAttribute('title') || ''),
+    alt: normWs(el.getAttribute('alt') || ''),
+    text: normWs(el.innerText || el.textContent || '').slice(0, 240),
+    selector: buildSelector(el),
+    bbox: [rect.left, rect.top, rect.width, rect.height],
+    in_shadow: inShadow,
+  });
+}
+return items.slice(0, 1000);
+})()
+"""
+)
+
+
+def _build_js_query_selector_expr(selector: str) -> str:
+    return (
+        "(() => {\n"
+        + _JS_COMMON_HELPERS
+        + f"const sel = {json.dumps(selector)};\n"
+        + r"""
+function queryDeep(root, query) {
+  try {
+    const direct = root.querySelector ? root.querySelector(query) : null;
+    if (direct) return direct;
+  } catch (err) {
+    return { __selector_error: String(err) };
+  }
+  const nodes = root.querySelectorAll ? root.querySelectorAll('*') : [];
+  for (const node of nodes) {
+    if (node.shadowRoot) {
+      const found = queryDeep(node.shadowRoot, query);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+let el = null;
+if (sel.includes('>>>')) {
+  const parts = sel.split('>>>').map((p) => p.trim()).filter(Boolean);
+  let root = document;
+  for (let i = 0; i < parts.length; i++) {
+    let found = null;
+    try {
+      found = root.querySelector ? root.querySelector(parts[i]) : null;
+    } catch (err) {
+      return { ok: false, error: 'invalid selector: ' + String(err) };
+    }
+    if (!found) break;
+    if (i === parts.length - 1) {
+      el = found;
+    } else if (found.shadowRoot) {
+      root = found.shadowRoot;
+    } else {
+      break;
+    }
+  }
+} else {
+  el = queryDeep(document, sel);
+}
+if (el && el.__selector_error) {
+  return { ok: false, error: 'invalid selector: ' + el.__selector_error };
+}
+if (!el) return { ok: false, error: 'selector not found' };
+if (isDisabled(el)) return { ok: false, error: 'element is disabled' };
+if (!isVisible(el)) return { ok: false, error: 'element is hidden or zero-sized' };
+if (typeof el.scrollIntoView === 'function') {
+  try { el.scrollIntoView({ block: 'center', inline: 'center' }); } catch (_) {}
+}
+const rect = el.getBoundingClientRect();
+if (!rect || rect.width <= 0 || rect.height <= 0) {
+  return { ok: false, error: 'element has zero rect' };
+}
+return {
+  ok: true,
+  tag: (el.tagName || '').toLowerCase(),
+  role: inferRole(el),
+  name: accessibleName(el),
+  selector: buildSelector(el),
+  bbox: [rect.left, rect.top, rect.width, rect.height],
+};
+})()
+"""
+    )
+
+
+def _extract_ax_field_value(raw: Any) -> str:
+    if isinstance(raw, dict):
+        return str(raw.get("value") or "").strip()
+    if raw is None:
+        return ""
+    return str(raw).strip()
+
+
+def _summarize_ax_nodes(nodes: list[dict[str, Any]], *, limit: int = 200) -> list[dict[str, Any]]:
+    interesting_roles = {
+        "button",
+        "link",
+        "textbox",
+        "searchbox",
+        "combobox",
+        "checkbox",
+        "radio",
+        "switch",
+        "tab",
+        "tabpanel",
+        "menuitem",
+        "option",
+        "slider",
+        "heading",
+        "navigation",
+        "main",
+        "banner",
+        "contentinfo",
+        "complementary",
+        "region",
+        "form",
+        "dialog",
+        "alert",
+    }
+    summary: list[dict[str, Any]] = []
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        role_val = _extract_ax_field_value(node.get("role"))
+        name_val = _extract_ax_field_value(node.get("name"))
+        ignored = bool(node.get("ignored", False))
+        if ignored:
+            continue
+        if role_val.lower() not in interesting_roles and not name_val:
+            continue
+        summary.append(
+            {
+                "role": role_val,
+                "name": name_val,
+                "ignored": ignored,
+                "backendDOMNodeId": node.get("backendDOMNodeId"),
+            }
+        )
+        if len(summary) >= limit:
+            break
+    return summary
+
+
+def _looks_like_css_selector(target: str) -> bool:
+    t = target.strip()
+    if not t:
+        return False
+    if t.startswith(("#", ".", "[")):
+        return True
+    if any(ch in t for ch in (">", "=", ":nth-", "::")):
+        return True
+    return False
+
+
+def _tokenize(text: str) -> set[str]:
+    return {m.group(0).lower() for m in _TOKEN_SPLIT_RE.finditer(text or "") if m.group(0)}
+
+
+def _extract_pyramid_tokens(res: Any) -> tuple[int, bool]:
+    requests_made = int(getattr(res, "requests_made", 0) or 0)
+    raw_vlm_tokens = getattr(res, "vlm_tokens_used", None)
+    if raw_vlm_tokens is not None:
+        return max(0, int(raw_vlm_tokens)), False
+    in_tok = int(getattr(res, "input_tokens", 0) or 0)
+    out_tok = int(getattr(res, "output_tokens", 0) or 0)
+    if in_tok + out_tok > 0:
+        return in_tok + out_tok, False
+    return max(1, requests_made) * 200, True
+
+
+class UniversalWebGrounder:
+    """Site-agnostic 3-tier grounding cascade: AXTree+DOM -> text/selector -> Jev vision."""
+
+    def __init__(
+        self,
+        vision_pyramid: JevVisualPyramid | None = None,
+        element_store: ElementStore | None = None,
+    ) -> None:
+        self.vision_pyramid = vision_pyramid
+        self.element_store = element_store
+
+    async def _fetch_ax_tree_best_effort(
+        self,
+        manager: CDPChannelManager,
+        session_id: str,
+        *,
+        depth: int | None = None,
+        timeout: float = 10.0,
+    ) -> list[dict[str, Any]]:
+        try:
+            await manager.send_command(session_id, "Accessibility.enable", timeout=timeout)
+        except Exception:
+            pass
+        try:
+            params: dict[str, Any] = {}
+            if depth is not None:
+                params["depth"] = int(depth)
+            resp = await manager.send_command(
+                session_id,
+                "Accessibility.getFullAXTree",
+                params,
+                timeout=timeout,
+            )
+            nodes = (resp.get("result") or {}).get("nodes")
+            return [n for n in nodes if isinstance(n, dict)] if isinstance(nodes, list) else []
+        except Exception:
+            return []
+
+    async def _eval_value(
+        self,
+        manager: CDPChannelManager,
+        session_id: str,
+        expression: str,
+        *,
+        timeout: float = 10.0,
+    ) -> Any:
+        resp = await manager.send_command(
+            session_id,
+            "Runtime.evaluate",
+            {"expression": expression, "returnByValue": True},
+            timeout=timeout,
+        )
+        return ((resp.get("result") or {}).get("result") or {}).get("value")
+
+    async def extract_page_snapshot(
+        self,
+        manager: CDPChannelManager,
+        session_id: str,
+        *,
+        include_ax_tree: bool = True,
+        timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        """Extract a site-agnostic page snapshot including open Shadow DOM and AXTree."""
+        val = await self._eval_value(manager, session_id, _JS_SNAPSHOT_EXPR, timeout=timeout)
+        snapshot: dict[str, Any] = dict(val) if isinstance(val, dict) else {}
+        snapshot.setdefault("url", "")
+        snapshot.setdefault("title", "")
+        snapshot.setdefault("html_head", "")
+        snapshot.setdefault("text", "")
+        snapshot.setdefault("markdown", "")
+        snapshot.setdefault("interactive_elements", [])
+        if include_ax_tree:
+            ax_nodes = await self._fetch_ax_tree_best_effort(manager, session_id, timeout=timeout)
+            snapshot["ax_node_count"] = len(ax_nodes)
+            snapshot["ax_summary"] = _summarize_ax_nodes(ax_nodes)
+        else:
+            snapshot["ax_node_count"] = 0
+            snapshot["ax_summary"] = []
+        return snapshot
+
+    async def ground(
+        self,
+        *,
+        manager: CDPChannelManager,
+        session_id: str,
+        target: str,
+        selector: str | None = None,
+        origin: str = "",
+        force_vision: bool = False,
+        timeout: float = 10.0,
+    ) -> GroundedElement | None:
+        """Locate *target* using Tier 0 AXTree+DOM, Tier 1 text/selector, then Tier 2 vision."""
+        start_ns = time.perf_counter_ns()
+        role, name = parse_target(target)
+        role_l = role.strip().lower()
+        name_l = name.strip().lower()
+
+        def _elapsed_ms() -> float:
+            return round((time.perf_counter_ns() - start_ns) / 1_000_000.0, 3)
+
+        def _to_grounded(
+            item: dict[str, Any],
+            *,
+            tier: str,
+            confidence: float,
+            details: dict[str, Any] | None = None,
+        ) -> GroundedElement:
+            raw_bbox = item.get("bbox") or [0.0, 0.0, 0.0, 0.0]
+            bx = float(raw_bbox[0])
+            by = float(raw_bbox[1])
+            bw = float(raw_bbox[2])
+            bh = float(raw_bbox[3])
+            return GroundedElement(
+                tier=tier,
+                x=bx + bw / 2.0,
+                y=by + bh / 2.0,
+                bbox=(bx, by, bw, bh),
+                role=str(item.get("role") or role_l or ""),
+                name=str(item.get("name") or name or target),
+                selector=str(item.get("selector") or selector or ""),
+                confidence=confidence,
+                latency_ms=_elapsed_ms(),
+                vlm_tokens_used=0,
+                details=dict(details or {}),
+            )
+
+        if not force_vision:
+            ax_nodes = await self._fetch_ax_tree_best_effort(manager, session_id, timeout=timeout)
+            ax_pairs = {
+                (
+                    _extract_ax_field_value(n.get("role")).lower(),
+                    _extract_ax_field_value(n.get("name")).lower(),
+                )
+                for n in ax_nodes
+                if not n.get("ignored", False)
+            }
+            ax_names = {n for _, n in ax_pairs if n}
+
+            # Tier 0: explicit selector or exact AXTree+DOM role/name match
+            if selector:
+                sel_val = await self._eval_value(
+                    manager,
+                    session_id,
+                    _build_js_query_selector_expr(selector),
+                    timeout=timeout,
+                )
+                if isinstance(sel_val, dict) and sel_val.get("ok"):
+                    item_role = str(sel_val.get("role") or "").lower()
+                    item_name = str(sel_val.get("name") or "").lower()
+                    return _to_grounded(
+                        sel_val,
+                        tier="tier0_axtree_dom",
+                        confidence=1.0,
+                        details={
+                            "match": "explicit_selector",
+                            "ax_node_count": len(ax_nodes),
+                            "ax_corroborated": (item_role, item_name) in ax_pairs or (bool(item_name) and item_name in ax_names),
+                        },
+                    )
+
+            interactive_val = await self._eval_value(
+                manager,
+                session_id,
+                _JS_COLLECT_INTERACTIVE_EXPR,
+                timeout=timeout,
+            )
+            items = (
+                [x for x in interactive_val if isinstance(x, dict)]
+                if isinstance(interactive_val, list)
+                else []
+            )
+
+            best_t0: tuple[int, dict[str, Any], bool] | None = None
+            for item in items:
+                item_role = str(item.get("role") or "").strip().lower()
+                item_name = str(item.get("name") or "").strip().lower()
+                item_aria = str(item.get("aria_label") or "").strip().lower()
+                item_text = str(item.get("text") or "").strip().lower()
+                ax_corroborated = (item_role, item_name) in ax_pairs or (
+                    bool(name_l) and (role_l, name_l) in ax_pairs
+                )
+
+                role_ok = (not role_l) or (item_role == role_l)
+                name_exact = bool(name_l) and (
+                    item_name == name_l or item_aria == name_l or item_text == name_l
+                )
+                score = 0
+                if role_l and name_l and item_role == role_l and name_exact:
+                    score = 100 + (10 if ax_corroborated else 0)
+                elif (not role_l) and name_exact:
+                    score = 90 + (10 if item_name in ax_names else 0)
+                elif role_l and (not name_l) and role_ok:
+                    score = 70 + (10 if ax_corroborated else 0)
+
+                if score > 0 and (best_t0 is None or score > best_t0[0]):
+                    best_t0 = (score, item, ax_corroborated)
+
+            if best_t0 is not None:
+                score, item, ax_corroborated = best_t0
+                return _to_grounded(
+                    item,
+                    tier="tier0_axtree_dom",
+                    confidence=0.98 if ax_corroborated else 0.92,
+                    details={
+                        "match": "exact_role_name" if (role_l and name_l) else ("exact_name" if name_l else "exact_role"),
+                        "ax_node_count": len(ax_nodes),
+                        "ax_corroborated": ax_corroborated,
+                        "score": score,
+                    },
+                )
+
+            # Tier 1: direct CSS selector in target or partial/fuzzy text/ARIA match
+            if _looks_like_css_selector(target):
+                sel_val = await self._eval_value(
+                    manager,
+                    session_id,
+                    _build_js_query_selector_expr(target.strip()),
+                    timeout=timeout,
+                )
+                if isinstance(sel_val, dict) and sel_val.get("ok"):
+                    return _to_grounded(
+                        sel_val,
+                        tier="tier1_text_selector",
+                        confidence=0.9,
+                        details={"match": "target_css_selector"},
+                    )
+
+            query_text = (name or target).strip().lower()
+            query_tokens = _tokenize(query_text)
+            best_t1: tuple[float, dict[str, Any], str] | None = None
+            for item in items:
+                item_role = str(item.get("role") or "").strip().lower()
+                if role_l and item_role != role_l:
+                    continue
+                haystack_parts = [
+                    str(item.get("name") or ""),
+                    str(item.get("aria_label") or ""),
+                    str(item.get("text") or ""),
+                    str(item.get("title") or ""),
+                    str(item.get("alt") or ""),
+                ]
+                haystack = " ".join(p for p in haystack_parts if p).strip().lower()
+                if not haystack:
+                    continue
+                if query_text and query_text in haystack:
+                    # Prefer tighter matches
+                    tightness = min(1.0, len(query_text) / max(1, len(haystack)))
+                    score_f = 0.75 + 0.2 * tightness
+                    if best_t1 is None or score_f > best_t1[0]:
+                        best_t1 = (score_f, item, "substring")
+                elif query_tokens:
+                    item_tokens = _tokenize(haystack)
+                    if not item_tokens:
+                        continue
+                    overlap = len(query_tokens & item_tokens)
+                    recall = overlap / len(query_tokens)
+                    jaccard = overlap / len(query_tokens | item_tokens)
+                    if recall >= 0.5:
+                        score_f = 0.5 * recall + 0.25 * jaccard
+                        if best_t1 is None or score_f > best_t1[0]:
+                            best_t1 = (score_f, item, "token_overlap")
+
+            if best_t1 is not None:
+                score_f, item, match_kind = best_t1
+                return _to_grounded(
+                    item,
+                    tier="tier1_text_selector",
+                    confidence=round(min(0.95, score_f), 3),
+                    details={"match": match_kind, "score": round(score_f, 3)},
+                )
+
+        # Tier 2: Jev visual pyramid fallback
+        if self.vision_pyramid is not None and hasattr(self.vision_pyramid, "find_target"):
+            shot_resp = await manager.send_command(
+                session_id,
+                "Page.captureScreenshot",
+                {"format": "png"},
+                timeout=timeout,
+            )
+            png_b64 = str((shot_resp.get("result") or {}).get("data") or "")
+            if not png_b64:
+                return None
+            png_bytes = base64.b64decode(png_b64)
+            vis_res = self.vision_pyramid.find_target(
+                png_bytes,
+                target,
+                element_store=self.element_store,
+                app_origin=origin,
+            )
+            tokens_used, tokens_estimated = _extract_pyramid_tokens(vis_res)
+            abstained = bool(getattr(vis_res, "abstained", False))
+            matches = list(getattr(vis_res, "matches", None) or ())
+            if abstained or not matches:
+                return None
+            top = matches[0]
+            bbox_px = getattr(top, "bbox_px", None)
+            if not isinstance(bbox_px, (tuple, list)) or len(bbox_px) != 4:
+                return None
+            x1, y1, x2, y2 = (float(v) for v in bbox_px)
+            cx = (x1 + x2) / 2.0
+            cy = (y1 + y2) / 2.0
+            bw = max(0.0, x2 - x1)
+            bh = max(0.0, y2 - y1)
+            details: dict[str, Any] = {
+                "source": "vision_pyramid",
+                "bbox_px": [x1, y1, x2, y2],
+                "requests_made": int(getattr(vis_res, "requests_made", 0) or 0),
+                "estimated_cost_usd": getattr(vis_res, "estimated_cost_usd", None),
+                "answered_model": getattr(vis_res, "answered_model", None),
+                "tile_id": getattr(top, "tile_id", None),
+                "tokens_estimated": tokens_estimated,
+            }
+            return GroundedElement(
+                tier="tier2_jev_vision",
+                x=cx,
+                y=cy,
+                bbox=(x1, y1, bw, bh),
+                role=role_l or "visual",
+                name=name or target,
+                selector="",
+                confidence=float(getattr(top, "confidence", 0.0) or 0.0),
+                latency_ms=_elapsed_ms(),
+                vlm_tokens_used=tokens_used,
+                details=details,
+            )
+
+        return None
+
+
+async def extract_page_snapshot(
+    manager: CDPChannelManager,
+    session_id: str,
+    *,
+    include_ax_tree: bool = True,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Extract a site-agnostic page snapshot from *session_id* via :class:`UniversalWebGrounder`."""
+    return await UniversalWebGrounder().extract_page_snapshot(
+        manager,
+        session_id,
+        include_ax_tree=include_ax_tree,
+        timeout=timeout,
+    )
+
+
+class _PageScopedTransport:
+    """Adapter that strips synthetic ``direct:...`` sessionIds for direct page WebSockets."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self.ws_url = getattr(inner, "ws_url", "")
+
+    async def connect(self) -> None:
+        if hasattr(self._inner, "connect"):
+            await self._inner.connect()
+
+    async def close(self) -> None:
+        if hasattr(self._inner, "close"):
+            await self._inner.close()
+
+    async def send(self, payload: dict[str, Any]) -> dict[str, Any]:
+        sid = payload.get("sessionId")
+        if isinstance(sid, str) and sid.startswith("direct:"):
+            outbound = {k: v for k, v in payload.items() if k != "sessionId"}
+        else:
+            outbound = payload
+        return await self._inner.send(outbound)
+
+
+class LiveCDPActuator:
+    """Full-capability WebSocket CDP actuator with focus-theft accounting and event capture."""
+
+    def __init__(
+        self,
+        *,
+        manager: CDPChannelManager | None = None,
+        session_id: str | None = None,
+        ws_url: str = "",
+        target_id: str | None = None,
+        origin: str = "",
+        allowlist: TargetAllowlist | None = None,
+        kill_switch: Callable[[], bool] | None = None,
+        transport_factory: Callable[..., Any] | None = None,
+        vision_pyramid: JevVisualPyramid | None = None,
+        element_store: ElementStore | None = None,
+        owned_pids: set[int] | list[int] | tuple[int, ...] | None = None,
+        grounder: UniversalWebGrounder | None = None,
+        connect_timeout: float = 10.0,
+        max_event_buffer: int = 500,
+    ) -> None:
+        attached_mode = manager is not None and session_id is not None
+        direct_mode = bool(ws_url)
+        if not attached_mode and not direct_mode:
+            raise ValueError("LiveCDPActuator requires either (manager, session_id) or ws_url")
+
+        self.manager: CDPChannelManager | None = manager
+        self.session_id: str = str(session_id or "")
+        self.ws_url: str = str(ws_url or "")
+        self.target_id: str | None = target_id.strip() if target_id else None
+        self.origin: str = origin
+        self.allowlist: TargetAllowlist | None = allowlist
+        self.kill_switch: Callable[[], bool] | None = kill_switch
+        self.transport_factory: Callable[..., Any] | None = transport_factory
+        self.vision_pyramid: JevVisualPyramid | None = vision_pyramid
+        self.element_store: ElementStore | None = element_store
+        self.owned_pids = owned_pids
+        self.grounder: UniversalWebGrounder = (
+            grounder
+            if grounder is not None
+            else UniversalWebGrounder(
+                vision_pyramid=vision_pyramid,
+                element_store=element_store,
+            )
+        )
+        self.connect_timeout: float = float(connect_timeout)
+        self._network_events: deque[dict[str, Any]] = deque(maxlen=max(1, int(max_event_buffer)))
+        self._console_events: deque[dict[str, Any]] = deque(maxlen=max(1, int(max_event_buffer)))
+        self._raw_transport: Any = None
+        self._owns_transport: bool = False
+        self._connected: bool = attached_mode
+
+    def handle_cdp_event(self, msg: dict[str, Any]) -> None:
+        """Buffer incoming ``Network.*``, ``Runtime.*``, and ``Log.entryAdded`` CDP events."""
+        if not isinstance(msg, dict):
+            return
+        method = str(msg.get("method") or "")
+        if not method:
+            return
+        if method.startswith("Network."):
+            self._network_events.append(msg)
+        elif method in ("Runtime.consoleAPICalled", "Runtime.exceptionThrown", "Log.entryAdded"):
+            self._console_events.append(msg)
+
+    def _effective_allowlist(self) -> TargetAllowlist:
+        if self.allowlist is not None:
+            return self.allowlist
+        if self.origin:
+            return TargetAllowlist(allowed_origins=[self.origin])
+        return TargetAllowlist()
+
+    def _assert_not_killed(self) -> None:
+        if self.manager is not None:
+            self.manager._assert_not_killed()
+            return
+        if self.kill_switch is not None:
+            try:
+                engaged = bool(self.kill_switch())
+            except Exception as exc:
+                raise KillSwitchError(
+                    f"CDP kill switch check failed closed: {exc}",
+                    details={"source": "external_error"},
+                ) from exc
+            if engaged:
+                raise KillSwitchError(
+                    "CDP channel halted by external kill switch",
+                    details={"source": "external"},
+                )
+
+    def _build_transport(self) -> Any:
+        if self.transport_factory is not None:
+            try:
+                return self.transport_factory(
+                    self.ws_url,
+                    connect_timeout=self.connect_timeout,
+                    event_handler=self.handle_cdp_event,
+                )
+            except TypeError:
+                return self.transport_factory(self.ws_url)
+        return WebSocketCDPTransport(
+            self.ws_url,
+            connect_timeout=self.connect_timeout,
+            event_handler=self.handle_cdp_event,
+        )
+
+    def _require_ready(self) -> tuple[CDPChannelManager, str]:
+        if self.manager is None or not self.session_id:
+            raise BridgeError("LiveCDPActuator is not connected; call connect() first")
+        return self.manager, self.session_id
+
+    def _focus_fields(self, before_hwnd: int | None, after_hwnd: int | None) -> dict[str, Any]:
+        return _measure_focus_theft(before_hwnd, after_hwnd, owned_pids=self.owned_pids)
+
+    async def connect(self) -> LiveCDPActuator:
+        """Connect to CDP (flattened browser WS or direct page WS) with allowlist & kill-switch checks."""
+        if self._connected and self.manager is not None and self.session_id:
+            return self
+        if not self.ws_url:
+            raise BridgeError("LiveCDPActuator has no ws_url to connect")
+
+        allowlist = self._effective_allowlist()
+        check_tid = self.target_id or _derive_synthetic_target_id(self.ws_url)
+        self._assert_not_killed()
+        allowlist.check_target(check_tid, self.origin)
+
+        raw_transport = self._build_transport()
+        self._raw_transport = raw_transport
+        self._owns_transport = True
+
+        try:
+            if self.target_id is not None:
+                if hasattr(raw_transport, "connect"):
+                    await raw_transport.connect()
+                manager = CDPChannelManager(
+                    raw_transport,
+                    allowlist=allowlist,
+                    kill_switch=self.kill_switch,
+                )
+                attach_resp = await asyncio.wait_for(
+                    raw_transport.send(
+                        {
+                            "id": 900101,
+                            "method": "Target.attachToTarget",
+                            "params": {"targetId": self.target_id, "flatten": True},
+                        }
+                    ),
+                    timeout=self.connect_timeout,
+                )
+                if isinstance(attach_resp, dict) and "error" in attach_resp:
+                    raise BridgeError(f"Target.attachToTarget failed: {attach_resp['error']}")
+                session_id = str(((attach_resp or {}).get("result") or {}).get("sessionId") or "").strip()
+                if not session_id:
+                    raise BridgeError("Target.attachToTarget returned empty sessionId")
+                manager.register_tab(
+                    target_id=self.target_id,
+                    session_id=session_id,
+                    origin=self.origin,
+                )
+                self.manager = manager
+                self.session_id = session_id
+            else:
+                scoped_transport = _PageScopedTransport(raw_transport)
+                await scoped_transport.connect()
+                manager = CDPChannelManager(
+                    scoped_transport,
+                    allowlist=allowlist,
+                    kill_switch=self.kill_switch,
+                )
+                session_id = f"direct:{check_tid}"
+                manager.register_tab(
+                    target_id=check_tid,
+                    session_id=session_id,
+                    origin=self.origin,
+                )
+                self.manager = manager
+                self.session_id = session_id
+            self._connected = True
+            return self
+        except Exception:
+            await self.close()
+            raise
+
+    async def close(self) -> None:
+        """Close the owned transport if this actuator created it."""
+        raw = self._raw_transport
+        owns = self._owns_transport
+        self._raw_transport = None
+        self._owns_transport = False
+        self._connected = False
+        if owns and raw is not None and hasattr(raw, "close"):
+            await raw.close()
+
+    async def __aenter__(self) -> LiveCDPActuator:
+        return await self.connect()
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await self.close()
+
+    async def evaluate(
+        self,
+        expression: str,
+        *,
+        await_promise: bool = False,
+        return_by_value: bool = True,
+        timeout: float = 10.0,
+    ) -> Any:
+        """Evaluate JavaScript in the attached page session."""
+        manager, session_id = self._require_ready()
+        resp = await manager.send_command(
+            session_id,
+            "Runtime.evaluate",
+            {
+                "expression": expression,
+                "awaitPromise": bool(await_promise),
+                "returnByValue": bool(return_by_value),
+            },
+            timeout=timeout,
+        )
+        res = resp.get("result") or {}
+        if "exceptionDetails" in res:
+            raise BridgeError(
+                f"Runtime.evaluate exception: {res['exceptionDetails']}",
+                details={"exceptionDetails": res["exceptionDetails"]},
+            )
+        remote = res.get("result") or {}
+        return remote.get("value") if return_by_value else remote
+
+    async def navigate(
+        self,
+        url: str,
+        *,
+        wait_ready: bool = True,
+        timeout: float = 15.0,
+    ) -> dict[str, Any]:
+        """Navigate the attached page to *url* and optionally wait for ``readyState == 'complete'``."""
+        manager, session_id = self._require_ready()
+        before_hwnd = get_foreground_window()
+        try:
+            await manager.send_command(session_id, "Page.enable", timeout=timeout)
+        except Exception:
+            pass
+        nav_resp = await manager.send_command(
+            session_id,
+            "Page.navigate",
+            {"url": url},
+            timeout=timeout,
+        )
+        nav_result = (nav_resp.get("result") or {}) if isinstance(nav_resp, dict) else {}
+        error_text = str(nav_result.get("errorText") or "").strip()
+        ready_state = ""
+        if wait_ready and not error_text:
+            deadline = time.monotonic() + max(0.1, float(timeout))
+            while True:
+                try:
+                    ready_state = str(
+                        await self.evaluate("document.readyState", timeout=min(5.0, timeout)) or ""
+                    )
+                except Exception:
+                    ready_state = ""
+                if ready_state == "complete" or time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(0.05)
+        after_hwnd = get_foreground_window()
+        return {
+            "ok": not bool(error_text),
+            "url": url,
+            "frame_id": nav_result.get("frameId"),
+            "ready_state": ready_state,
+            "error": error_text or None,
+            **self._focus_fields(before_hwnd, after_hwnd),
+        }
+
+    async def click(
+        self,
+        *,
+        target: str | None = None,
+        selector: str | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        button: str = "left",
+        click_count: int = 1,
+        origin: str = "",
+        force_vision: bool = False,
+        timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        """Dispatch mouse move/press/release at *(x, y)* or grounded *target* / *selector*."""
+        manager, session_id = self._require_ready()
+        grounded: GroundedElement | None = None
+        if x is None or y is None:
+            if not target and not selector:
+                return {
+                    "ok": False,
+                    "error": "click requires either (x, y) coordinates or target/selector",
+                    **self._focus_fields(get_foreground_window(), get_foreground_window()),
+                }
+            grounded = await self.grounder.ground(
+                manager=manager,
+                session_id=session_id,
+                target=target or "",
+                selector=selector,
+                origin=origin or self.origin,
+                force_vision=force_vision,
+                timeout=timeout,
+            )
+            if grounded is None:
+                hwnd = get_foreground_window()
+                return {
+                    "ok": False,
+                    "error": f"could not ground click target={target!r} selector={selector!r}",
+                    **self._focus_fields(hwnd, hwnd),
+                }
+            click_x = float(grounded.x)
+            click_y = float(grounded.y)
+        else:
+            click_x = float(x)
+            click_y = float(y)
+
+        before_hwnd = get_foreground_window()
+        await manager.send_command(
+            session_id,
+            "Input.dispatchMouseEvent",
+            {"type": "mouseMoved", "x": click_x, "y": click_y, "button": "none"},
+            timeout=timeout,
+        )
+        await manager.send_command(
+            session_id,
+            "Input.dispatchMouseEvent",
+            {
+                "type": "mousePressed",
+                "x": click_x,
+                "y": click_y,
+                "button": button,
+                "clickCount": int(click_count),
+            },
+            timeout=timeout,
+        )
+        await manager.send_command(
+            session_id,
+            "Input.dispatchMouseEvent",
+            {
+                "type": "mouseReleased",
+                "x": click_x,
+                "y": click_y,
+                "button": button,
+                "clickCount": int(click_count),
+            },
+            timeout=timeout,
+        )
+        after_hwnd = get_foreground_window()
+        payload: dict[str, Any] = {
+            "ok": True,
+            "x": click_x,
+            "y": click_y,
+            "button": button,
+            "click_count": int(click_count),
+            **self._focus_fields(before_hwnd, after_hwnd),
+        }
+        if grounded is not None:
+            payload["grounded"] = grounded.to_dict()
+            payload["vlm_tokens_used"] = grounded.vlm_tokens_used
+        return payload
+
+    async def inspect_human_handoff(
+        self,
+        *,
+        status_code: int | None = None,
+        timeout: float = 10.0,
+    ) -> HumanHandoffSignal:
+        """Inspect the active page for human-handoff gates without acting on them."""
+        val = await self.evaluate(
+            """(() => ({
+  url: String(location.href || ''),
+  title: String(document.title || ''),
+  html: document.documentElement ? String(document.documentElement.outerHTML || '').slice(0, 100000) : '',
+  text: document.body ? String(document.body.innerText || document.body.textContent || '').slice(0, 10000) : '',
+}))()""",
+            timeout=timeout,
+        )
+        page = val if isinstance(val, dict) else {}
+        return detect_human_handoff(
+            url=str(page.get("url") or ""),
+            title=str(page.get("title") or ""),
+            html=str(page.get("html") or ""),
+            text=str(page.get("text") or ""),
+            status_code=status_code,
+        )
+
+    async def ground_and_click(
+        self,
+        target: str,
+        *,
+        selector: str | None = None,
+        origin: str = "",
+        force_vision: bool = False,
+        button: str = "left",
+        click_count: int = 1,
+        check_handoff: bool = True,
+        timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        """Fail closed on human-handoff gates, otherwise ground *target* and click it."""
+        if check_handoff:
+            signal = await self.inspect_human_handoff(timeout=timeout)
+            if signal.required:
+                hwnd = get_foreground_window()
+                return {
+                    "ok": False,
+                    "status": STATUS_HUMAN_HANDOFF_REQUIRED,
+                    "handoff": signal.to_dict(),
+                    "error": f"{STATUS_HUMAN_HANDOFF_REQUIRED}: {signal.reason}",
+                    "before_hwnd": hwnd,
+                    "after_hwnd": hwnd,
+                    "after_hwnd_pid": None,
+                    "focus_theft_events": 0,
+                    "external_focus_change_events": 0,
+                    "focus_theft_verified": True,
+                }
+        return await self.click(
+            target=target,
+            selector=selector,
+            button=button,
+            click_count=click_count,
+            origin=origin or self.origin,
+            force_vision=force_vision,
+            timeout=timeout,
+        )
+
+    async def type_text(
+        self,
+        text: str,
+        *,
+        target: str | None = None,
+        selector: str | None = None,
+        clear_first: bool = False,
+        origin: str = "",
+        timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        """Optionally focus *target*/*selector*, optionally clear via Ctrl+A+Backspace, and insert *text*."""
+        manager, session_id = self._require_ready()
+        before_hwnd = get_foreground_window()
+        click_info: dict[str, Any] | None = None
+        if target or selector:
+            click_info = await self.click(
+                target=target,
+                selector=selector,
+                origin=origin or self.origin,
+                timeout=timeout,
+            )
+            if not click_info.get("ok"):
+                return click_info
+        if clear_first:
+            await manager.send_command(
+                session_id,
+                "Input.dispatchKeyEvent",
+                {
+                    "type": "rawKeyDown",
+                    "key": "a",
+                    "code": "KeyA",
+                    "modifiers": 2,
+                    "windowsVirtualKeyCode": 65,
+                    "nativeVirtualKeyCode": 65,
+                },
+                timeout=timeout,
+            )
+            await manager.send_command(
+                session_id,
+                "Input.dispatchKeyEvent",
+                {
+                    "type": "keyUp",
+                    "key": "a",
+                    "code": "KeyA",
+                    "modifiers": 2,
+                    "windowsVirtualKeyCode": 65,
+                    "nativeVirtualKeyCode": 65,
+                },
+                timeout=timeout,
+            )
+            await self.press_key(
+                "Backspace",
+                code="Backspace",
+                key_code=8,
+                timeout=timeout,
+            )
+        await manager.send_command(
+            session_id,
+            "Input.insertText",
+            {"text": text},
+            timeout=timeout,
+        )
+        after_hwnd = get_foreground_window()
+        payload: dict[str, Any] = {
+            "ok": True,
+            "typed_length": len(text),
+            "clear_first": bool(clear_first),
+            **self._focus_fields(before_hwnd, after_hwnd),
+        }
+        if click_info is not None and "grounded" in click_info:
+            payload["grounded"] = click_info["grounded"]
+        return payload
+
+    async def press_key(
+        self,
+        key: str,
+        *,
+        code: str = "",
+        key_code: int = 0,
+        modifiers: int = 0,
+        timeout: float = 5.0,
+    ) -> dict[str, Any]:
+        """Dispatch ``rawKeyDown``, optional printable ``char``, and ``keyUp`` events."""
+        manager, session_id = self._require_ready()
+        vk = int(key_code) if key_code else _COMMON_KEY_CODES.get(key, ord(key.upper()) if len(key) == 1 else 0)
+        resolved_code = code or (
+            key
+            if key in _COMMON_KEY_CODES
+            else (f"Key{key.upper()}" if len(key) == 1 and key.isalpha() else "")
+        )
+        base_params: dict[str, Any] = {"key": key, "modifiers": int(modifiers)}
+        if resolved_code:
+            base_params["code"] = resolved_code
+        if vk:
+            base_params["windowsVirtualKeyCode"] = vk
+            base_params["nativeVirtualKeyCode"] = vk
+
+        before_hwnd = get_foreground_window()
+        await manager.send_command(
+            session_id,
+            "Input.dispatchKeyEvent",
+            {"type": "rawKeyDown", **base_params},
+            timeout=timeout,
+        )
+        if len(key) == 1 and (int(modifiers) & 0b0111) == 0:
+            await manager.send_command(
+                session_id,
+                "Input.dispatchKeyEvent",
+                {"type": "char", "text": key, **base_params},
+                timeout=timeout,
+            )
+        await manager.send_command(
+            session_id,
+            "Input.dispatchKeyEvent",
+            {"type": "keyUp", **base_params},
+            timeout=timeout,
+        )
+        after_hwnd = get_foreground_window()
+        return {
+            "ok": True,
+            "key": key,
+            "code": resolved_code,
+            "key_code": vk,
+            "modifiers": int(modifiers),
+            **self._focus_fields(before_hwnd, after_hwnd),
+        }
+
+    async def scroll(
+        self,
+        x: float = 0.0,
+        y: float = 0.0,
+        *,
+        delta_x: float = 0.0,
+        delta_y: float = 300.0,
+        timeout: float = 5.0,
+    ) -> dict[str, Any]:
+        """Dispatch a ``mouseWheel`` event at *(x, y)*."""
+        manager, session_id = self._require_ready()
+        before_hwnd = get_foreground_window()
+        await manager.send_command(
+            session_id,
+            "Input.dispatchMouseEvent",
+            {
+                "type": "mouseWheel",
+                "x": float(x),
+                "y": float(y),
+                "deltaX": float(delta_x),
+                "deltaY": float(delta_y),
+            },
+            timeout=timeout,
+        )
+        after_hwnd = get_foreground_window()
+        return {
+            "ok": True,
+            "x": float(x),
+            "y": float(y),
+            "delta_x": float(delta_x),
+            "delta_y": float(delta_y),
+            **self._focus_fields(before_hwnd, after_hwnd),
+        }
+
+    async def get_full_ax_tree(
+        self,
+        *,
+        depth: int | None = None,
+        timeout: float = 10.0,
+    ) -> list[dict[str, Any]]:
+        """Return the full CDP accessibility node list for the attached page."""
+        manager, session_id = self._require_ready()
+        try:
+            await manager.send_command(session_id, "Accessibility.enable", timeout=timeout)
+        except Exception:
+            pass
+        params: dict[str, Any] = {}
+        if depth is not None:
+            params["depth"] = int(depth)
+        resp = await manager.send_command(
+            session_id,
+            "Accessibility.getFullAXTree",
+            params,
+            timeout=timeout,
+        )
+        nodes = (resp.get("result") or {}).get("nodes")
+        return [n for n in nodes if isinstance(n, dict)] if isinstance(nodes, list) else []
+
+    get_ax_tree = get_full_ax_tree
+
+    async def capture_screenshot(
+        self,
+        *,
+        fmt: str = "png",
+        quality: int | None = None,
+        full_page: bool = False,
+        timeout: float = 10.0,
+    ) -> bytes:
+        """Capture a screenshot via ``Page.captureScreenshot`` and return decoded bytes."""
+        manager, session_id = self._require_ready()
+        params: dict[str, Any] = {"format": fmt}
+        if quality is not None:
+            params["quality"] = int(quality)
+        if full_page:
+            params["captureBeyondViewport"] = True
+        resp = await manager.send_command(
+            session_id,
+            "Page.captureScreenshot",
+            params,
+            timeout=timeout,
+        )
+        b64_data = str((resp.get("result") or {}).get("data") or "")
+        return base64.b64decode(b64_data)
+
+    async def enable_network_console_capture(
+        self,
+        *,
+        timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        """Enable ``Network``, ``Runtime``, and ``Log`` event capture domains."""
+        manager, session_id = self._require_ready()
+        enabled: list[str] = []
+        errors: dict[str, str] = {}
+        for domain in ("Network", "Runtime", "Log"):
+            try:
+                await manager.send_command(session_id, f"{domain}.enable", timeout=timeout)
+                enabled.append(domain)
+            except Exception as exc:
+                errors[domain] = str(exc)
+        return {"ok": len(enabled) > 0, "enabled": enabled, "errors": errors}
+
+    def drain_network_console_events(self, *, clear: bool = True) -> dict[str, Any]:
+        """Return buffered network and console events, optionally clearing the ring buffers."""
+        network = list(self._network_events)
+        console = list(self._console_events)
+        if clear:
+            self._network_events.clear()
+            self._console_events.clear()
+        return {"network": network, "console": console}
+
+    collect_network_console = drain_network_console_events
 
 
 @dataclass(frozen=True)
@@ -292,19 +2225,7 @@ class HybridDispatcher:
                 app_origin=origin,
             )
             requests_made = int(getattr(res, "requests_made", 0) or 0)
-            raw_vlm_tokens = getattr(res, "vlm_tokens_used", None)
-            if raw_vlm_tokens is not None:
-                tokens_used = max(0, int(raw_vlm_tokens))
-                tokens_estimated = False
-            else:
-                in_tok = int(getattr(res, "input_tokens", 0) or 0)
-                out_tok = int(getattr(res, "output_tokens", 0) or 0)
-                if in_tok + out_tok > 0:
-                    tokens_used = in_tok + out_tok
-                    tokens_estimated = False
-                else:
-                    tokens_used = max(1, requests_made) * 200
-                    tokens_estimated = True
+            tokens_used, tokens_estimated = _extract_pyramid_tokens(res)
             abstained = bool(getattr(res, "abstained", False))
             matches = list(getattr(res, "matches", None) or ())
             if abstained or not matches:
@@ -500,15 +2421,31 @@ def discover_cdp_targets(
     return data
 
 
+def _discover_browser_ws_url(cdp_url: str, *, timeout: float) -> str:
+    endpoint = f"{cdp_url.rstrip('/')}/json/version"
+    try:
+        with urllib.request.urlopen(endpoint, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if isinstance(data, dict):
+            return str(data.get("webSocketDebuggerUrl") or "").strip()
+    except Exception:
+        return ""
+    return ""
+
+
 def build_live_cdp_backend(
     cdp_url: str = DEFAULT_CDP_URL,
     *,
     origin: str = "http://127.0.0.1",
     timeout: float = 1.0,
+    allowlist: TargetAllowlist | None = None,
+    owned_pids: set[int] | list[int] | tuple[int, ...] | None = None,
+    vision_pyramid: JevVisualPyramid | None = None,
+    transport_factory: Callable[..., Any] | None = None,
 ) -> tuple[CDPChannelManager, Callable[..., Any]]:
     """Discover live CDP targets and return ``(cdp_manager, cdp_invoker)``."""
     targets = discover_cdp_targets(cdp_url, timeout=timeout)
-    allowlist = TargetAllowlist(allowed_origins=[origin])
+    effective_allowlist = allowlist if allowlist is not None else TargetAllowlist(allowed_origins=[origin])
     ws_url = ""
     for entry in targets:
         candidate_ws = str(entry.get("webSocketDebuggerUrl") or "").strip()
@@ -516,16 +2453,10 @@ def build_live_cdp_backend(
             ws_url = candidate_ws
             break
     if not ws_url:
-        norm_url = cdp_url.rstrip("/")
-        if norm_url.startswith("https://"):
-            ws_url = "wss://" + norm_url[len("https://") :]
-        elif norm_url.startswith("http://"):
-            ws_url = "ws://" + norm_url[len("http://") :]
-        else:
-            ws_url = norm_url
+        ws_url = _derive_ws_url_from_http(cdp_url)
     cdp_manager = CDPChannelManager(
         transport=WebSocketCDPTransport(ws_url, connect_timeout=timeout),
-        allowlist=allowlist,
+        allowlist=effective_allowlist,
     )
     norm_origin = _normalize_origin(origin)
     registered_pages: list[dict[str, Any]] = []
@@ -546,6 +2477,8 @@ def build_live_cdp_backend(
             url=target_url,
         )
         registered_pages.append(entry)
+
+    browser_ws_url = _discover_browser_ws_url(cdp_url, timeout=timeout)
 
     def cdp_invoker(
         *,
@@ -579,22 +2512,112 @@ def build_live_cdp_backend(
         target_id = str(matched.get("id") or "").strip()
         target_url = str(matched.get("url") or "").strip()
         target_title = str(matched.get("title") or "")
-        ws_url = str(matched.get("webSocketDebuggerUrl") or "")
+        target_ws_url = str(matched.get("webSocketDebuggerUrl") or "")
         target_origin = _normalize_origin(target_url)
-        allowlist.check_target(target_id, target_origin)
-        return {
-            "ok": False,
-            "error": "CDP discovery succeeded; action transport unavailable",
-            "backend": "cdp_http_discovery",
+        effective_allowlist.check_target(target_id, target_origin)
+
+        base_meta: dict[str, Any] = {
+            "backend": "cdp_websocket",
             "cdp_url": cdp_url,
             "target_id": target_id,
             "url": target_url,
             "title": target_title,
-            "webSocketDebuggerUrl": ws_url,
+            "webSocketDebuggerUrl": target_ws_url,
             "requested_target": target,
-            "background": None,
-            "focus_theft_verified": False,
         }
+
+        async def _execute_live_action() -> dict[str, Any]:
+            if browser_ws_url:
+                actuator = LiveCDPActuator(
+                    ws_url=browser_ws_url,
+                    target_id=target_id,
+                    origin=target_origin,
+                    allowlist=effective_allowlist,
+                    transport_factory=transport_factory,
+                    vision_pyramid=vision_pyramid,
+                    owned_pids=owned_pids,
+                    connect_timeout=timeout,
+                )
+            else:
+                actuator = LiveCDPActuator(
+                    ws_url=target_ws_url or ws_url,
+                    target_id=None,
+                    origin=target_origin,
+                    allowlist=effective_allowlist,
+                    transport_factory=transport_factory,
+                    vision_pyramid=vision_pyramid,
+                    owned_pids=owned_pids,
+                    connect_timeout=timeout,
+                )
+            try:
+                await actuator.connect()
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "error": f"CDP WebSocket action transport unavailable: {exc}",
+                    **base_meta,
+                    "background": None,
+                    "focus_theft_events": 0,
+                    "focus_theft_verified": False,
+                }
+            try:
+                signal = await actuator.inspect_human_handoff(timeout=timeout)
+                if signal.required:
+                    return {
+                        "ok": False,
+                        "status": STATUS_HUMAN_HANDOFF_REQUIRED,
+                        "handoff": signal.to_dict(),
+                        "error": f"{STATUS_HUMAN_HANDOFF_REQUIRED}: {signal.reason}",
+                        **base_meta,
+                        "background": True,
+                        "focus_theft_events": 0,
+                        "external_focus_change_events": 0,
+                        "focus_theft_verified": True,
+                    }
+                manager, session_id = actuator._require_ready()
+                grounded = await actuator.grounder.ground(
+                    manager=manager,
+                    session_id=session_id,
+                    target=target,
+                    origin=target_origin,
+                    timeout=timeout,
+                )
+                if grounded is None:
+                    return {
+                        "ok": False,
+                        "error": f"universal grounder could not locate target {target!r}",
+                        **base_meta,
+                        "background": True,
+                        "focus_theft_events": 0,
+                        "external_focus_change_events": 0,
+                        "focus_theft_verified": True,
+                    }
+                click_res = await actuator.click(
+                    x=grounded.x,
+                    y=grounded.y,
+                    origin=target_origin,
+                    timeout=timeout,
+                )
+                return {
+                    **base_meta,
+                    "background": True,
+                    "grounded": grounded.to_dict(),
+                    "vlm_tokens_used": grounded.vlm_tokens_used,
+                    **click_res,
+                }
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "error": f"CDP WebSocket action failed: {exc}",
+                    **base_meta,
+                    "background": True,
+                    "focus_theft_events": 0,
+                    "focus_theft_verified": False,
+                }
+            finally:
+                await actuator.close()
+
+        return _run_coro_sync(_execute_live_action())
 
     return cdp_manager, cdp_invoker
 
@@ -850,39 +2873,8 @@ async def _cdp_semantic_click_and_verify_async(
                 break
 
         after_hwnd = get_foreground_window()
-        result["after_hwnd"] = after_hwnd
-        valid_hwnds = (
-            before_hwnd is not None
-            and after_hwnd is not None
-            and before_hwnd != 0
-            and after_hwnd != 0
-        )
-        focus_theft_verified = False
-        focus_theft_events = 0
-        external_focus_change_events = 0
-        after_hwnd_pid: int | None = None
-        if valid_hwnds:
-            if before_hwnd == after_hwnd:
-                focus_theft_verified = True
-            else:
-                after_hwnd_pid = get_window_pid(after_hwnd)
-                if after_hwnd_pid is None:
-                    # Unresolved ownership cannot exonerate the browser.
-                    focus_theft_verified = False
-                elif owned_pids is not None:
-                    focus_theft_verified = True
-                    owned_set = {int(p) for p in owned_pids}
-                    if after_hwnd_pid in owned_set:
-                        focus_theft_events = 1
-                    else:
-                        external_focus_change_events = 1
-                else:
-                    focus_theft_verified = True
-                    focus_theft_events = 1
-        result["after_hwnd_pid"] = after_hwnd_pid
-        result["focus_theft_verified"] = focus_theft_verified
-        result["focus_theft_events"] = focus_theft_events
-        result["external_focus_change_events"] = external_focus_change_events
+        focus_metrics = _measure_focus_theft(before_hwnd, after_hwnd, owned_pids=owned_pids)
+        result.update(focus_metrics)
         result["state_changed"] = state_changed
         result["details"] = {
             "resolve": resolve_val,

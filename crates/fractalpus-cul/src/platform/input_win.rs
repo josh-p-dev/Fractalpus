@@ -4,9 +4,11 @@ use windows::Win32::Foundation::{GetLastError, HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-    KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, VIRTUAL_KEY, VK_CONTROL, VK_LWIN,
-    VK_MENU, VK_RWIN, VK_SHIFT,
+    KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE,
+    MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
+    VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetClientRect, GetForegroundWindow, GetSystemMetrics, GetWindowRect, IsWindow,
@@ -15,14 +17,169 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::platform::human_interrupt::HumanInterruptSource;
-use crate::platform::input_boundary::{InputBoundary, InputCommand, ModifierState};
+use crate::platform::input_boundary::{
+    encode_utf16_units, interpolate_drag_points, InputBoundary, InputCommand, ModifierState,
+    MouseButton, UniversalInputAction,
+};
 use crate::platform::interrupt_win::WinHumanInterruptSource;
 use crate::platform::PlatformError;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+const ABS_VIRTUAL_MOVE: MOUSE_EVENT_FLAGS =
+    MOUSE_EVENT_FLAGS(MOUSEEVENTF_MOVE.0 | MOUSEEVENTF_ABSOLUTE.0 | MOUSEEVENTF_VIRTUALDESK.0);
+const ABS_VIRTUAL_LEFTDOWN: MOUSE_EVENT_FLAGS = MOUSE_EVENT_FLAGS(
+    MOUSEEVENTF_LEFTDOWN.0 | MOUSEEVENTF_ABSOLUTE.0 | MOUSEEVENTF_VIRTUALDESK.0,
+);
+const ABS_VIRTUAL_LEFTUP: MOUSE_EVENT_FLAGS =
+    MOUSE_EVENT_FLAGS(MOUSEEVENTF_LEFTUP.0 | MOUSEEVENTF_ABSOLUTE.0 | MOUSEEVENTF_VIRTUALDESK.0);
+const ABS_VIRTUAL_RIGHTDOWN: MOUSE_EVENT_FLAGS = MOUSE_EVENT_FLAGS(
+    MOUSEEVENTF_RIGHTDOWN.0 | MOUSEEVENTF_ABSOLUTE.0 | MOUSEEVENTF_VIRTUALDESK.0,
+);
+const ABS_VIRTUAL_RIGHTUP: MOUSE_EVENT_FLAGS =
+    MOUSE_EVENT_FLAGS(MOUSEEVENTF_RIGHTUP.0 | MOUSEEVENTF_ABSOLUTE.0 | MOUSEEVENTF_VIRTUALDESK.0);
+const ABS_VIRTUAL_MIDDLEDOWN: MOUSE_EVENT_FLAGS = MOUSE_EVENT_FLAGS(
+    MOUSEEVENTF_MIDDLEDOWN.0 | MOUSEEVENTF_ABSOLUTE.0 | MOUSEEVENTF_VIRTUALDESK.0,
+);
+const ABS_VIRTUAL_MIDDLEUP: MOUSE_EVENT_FLAGS = MOUSE_EVENT_FLAGS(
+    MOUSEEVENTF_MIDDLEUP.0 | MOUSEEVENTF_ABSOLUTE.0 | MOUSEEVENTF_VIRTUALDESK.0,
+);
+const UNICODE_CHUNK_UNITS: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WinInputAction {
-    LeftClick { client_x: i32, client_y: i32 },
-    KeyPress { vk: u16 },
+    Move {
+        client_x: i32,
+        client_y: i32,
+    },
+    LeftClick {
+        client_x: i32,
+        client_y: i32,
+    },
+    RightClick {
+        client_x: i32,
+        client_y: i32,
+    },
+    MiddleClick {
+        client_x: i32,
+        client_y: i32,
+    },
+    DoubleClick {
+        client_x: i32,
+        client_y: i32,
+    },
+    Drag {
+        from_x: i32,
+        from_y: i32,
+        to_x: i32,
+        to_y: i32,
+        steps: u16,
+    },
+    WheelScroll {
+        client_x: i32,
+        client_y: i32,
+        delta_x: i32,
+        delta_y: i32,
+    },
+    KeyPress {
+        vk: u16,
+    },
+    KeyDown {
+        vk: u16,
+    },
+    KeyUp {
+        vk: u16,
+    },
+    MouseDown {
+        button: MouseButton,
+        client_x: i32,
+        client_y: i32,
+    },
+    MouseUp {
+        button: MouseButton,
+        client_x: i32,
+        client_y: i32,
+    },
+    KeyChord {
+        modifiers: Vec<u16>,
+        vk: u16,
+    },
+    TypeUnicode {
+        text: String,
+    },
+}
+
+impl WinInputAction {
+    pub fn from_universal(action: UniversalInputAction) -> Self {
+        match action {
+            UniversalInputAction::Move { client_x, client_y } => {
+                Self::Move { client_x, client_y }
+            }
+            UniversalInputAction::LeftClick { client_x, client_y } => {
+                Self::LeftClick { client_x, client_y }
+            }
+            UniversalInputAction::RightClick { client_x, client_y } => {
+                Self::RightClick { client_x, client_y }
+            }
+            UniversalInputAction::MiddleClick { client_x, client_y } => {
+                Self::MiddleClick { client_x, client_y }
+            }
+            UniversalInputAction::DoubleClick { client_x, client_y } => {
+                Self::DoubleClick { client_x, client_y }
+            }
+            UniversalInputAction::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+                steps,
+            } => Self::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+                steps,
+            },
+            UniversalInputAction::WheelScroll {
+                client_x,
+                client_y,
+                delta_x,
+                delta_y,
+            } => Self::WheelScroll {
+                client_x,
+                client_y,
+                delta_x,
+                delta_y,
+            },
+            UniversalInputAction::KeyPress { vk } => Self::KeyPress { vk },
+            UniversalInputAction::KeyDown { vk } => Self::KeyDown { vk },
+            UniversalInputAction::KeyUp { vk } => Self::KeyUp { vk },
+            UniversalInputAction::MouseDown {
+                button,
+                client_x,
+                client_y,
+            } => Self::MouseDown {
+                button,
+                client_x,
+                client_y,
+            },
+            UniversalInputAction::MouseUp {
+                button,
+                client_x,
+                client_y,
+            } => Self::MouseUp {
+                button,
+                client_x,
+                client_y,
+            },
+            UniversalInputAction::KeyChord { modifiers, vk } => Self::KeyChord { modifiers, vk },
+            UniversalInputAction::TypeUnicode { text } => Self::TypeUnicode { text },
+        }
+    }
+}
+
+impl From<UniversalInputAction> for WinInputAction {
+    fn from(action: UniversalInputAction) -> Self {
+        Self::from_universal(action)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,6 +194,119 @@ pub struct WinInputLease {
 pub fn normalize_virtual_screen_coord(coord: i32, origin: i32, span: i32) -> i32 {
     let denom = (span - 1).max(1) as i64;
     (((coord - origin) as i64 * 65535) / denom).clamp(0, 65535) as i32
+}
+
+fn mouse_input(dx: i32, dy: i32, mouse_data: u32, dw_flags: MOUSE_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: mouse_data,
+                dwFlags: dw_flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn key_input(vk: u16, scan: u16, dw_flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: scan,
+                dwFlags: dw_flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn send_inputs(inputs: &[INPUT]) -> Result<(), PlatformError> {
+    if inputs.is_empty() {
+        return Ok(());
+    }
+    let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+    if sent != inputs.len() as u32 {
+        let err = unsafe { GetLastError().0 };
+        return Err(PlatformError::SendInputFailed(err));
+    }
+    Ok(())
+}
+
+fn send_left_up_guard(norm_x: i32, norm_y: i32) {
+    let release = [mouse_input(norm_x, norm_y, 0, ABS_VIRTUAL_LEFTUP)];
+    let _ = unsafe { SendInput(&release, std::mem::size_of::<INPUT>() as i32) };
+}
+
+fn dedup_chord_modifiers(modifiers: &[u16], vk: u16) -> Vec<u16> {
+    let mut out = Vec::with_capacity(modifiers.len());
+    for &m in modifiers {
+        if m != 0 && m != vk && !out.contains(&m) {
+            out.push(m);
+        }
+    }
+    out
+}
+
+fn resolve_normalized_point(
+    hwnd: HWND,
+    client_x: i32,
+    client_y: i32,
+    check_obscurity: bool,
+) -> Result<(i32, i32), PlatformError> {
+    let mut client_rect = RECT::default();
+    if unsafe { GetClientRect(hwnd, &mut client_rect) }.is_err() {
+        return Err(PlatformError::OutOfBounds);
+    }
+    let width = client_rect.right - client_rect.left;
+    let height = client_rect.bottom - client_rect.top;
+    if client_x < 0 || client_y < 0 || client_x >= width || client_y >= height {
+        return Err(PlatformError::OutOfBounds);
+    }
+
+    let mut pt = POINT {
+        x: client_x,
+        y: client_y,
+    };
+    if !unsafe { ClientToScreen(hwnd, &mut pt) }.as_bool() {
+        return Err(PlatformError::OutOfBounds);
+    }
+
+    let mut win_rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut win_rect) }.is_err() {
+        return Err(PlatformError::OutOfBounds);
+    }
+    if pt.x < win_rect.left
+        || pt.x >= win_rect.right
+        || pt.y < win_rect.top
+        || pt.y >= win_rect.bottom
+    {
+        return Err(PlatformError::OutOfBounds);
+    }
+
+    if check_obscurity {
+        // Verify live click recipient is our leased hwnd (or a descendant of it)
+        let hit = unsafe { WindowFromPoint(pt) };
+        if hit != hwnd && unsafe { GetAncestor(hit, GA_ROOT) } != hwnd {
+            return Err(PlatformError::ObscuredTarget);
+        }
+    }
+
+    let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+    let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+    let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1);
+    let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1);
+
+    Ok((
+        normalize_virtual_screen_coord(pt.x, vx, vw),
+        normalize_virtual_screen_coord(pt.y, vy, vh),
+    ))
 }
 
 pub struct WinSendInputAdapter {
@@ -78,24 +348,56 @@ impl WinSendInputAdapter {
         }
     }
 
+    fn check_kill_and_preempt(&mut self, check_preemption: bool) -> Result<(), PlatformError> {
+        if self.interrupt_source.is_kill_switch_active() {
+            self.disarm();
+            return Err(PlatformError::KillSwitchActive);
+        }
+        if check_preemption {
+            if let Some(sample) = self.interrupt_source.poll_interrupt() {
+                if self.interrupt_source.should_revoke_generation(&sample) {
+                    self.disarm();
+                    return Err(PlatformError::HumanPreempted);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn dispatch_action(
         &mut self,
         action: WinInputAction,
         actual_incarnation: u64,
         expected_modifiers: ModifierState,
     ) -> Result<(), PlatformError> {
-        // 1. Kill-switch check
-        if self.interrupt_source.is_kill_switch_active() {
-            self.disarm();
-            return Err(PlatformError::KillSwitchActive);
-        }
-        // 2. Human preemption check
-        if let Some(sample) = self.interrupt_source.poll_interrupt() {
-            if self.interrupt_source.should_revoke_generation(&sample) {
-                self.disarm();
-                return Err(PlatformError::HumanPreempted);
-            }
-        }
+        self.dispatch_action_inner(action, actual_incarnation, Some(expected_modifiers), false)
+    }
+
+    /// Dispatch any `WinInputAction` for a Tier-1 isolated `HDESK` worker thread.
+    ///
+    /// Enforces kill-switch, armed state, `IsWindow(hwnd)`, incarnation match, and
+    /// client/window bounds checks without querying Desktop-1 `GetForegroundWindow`,
+    /// Desktop-1 `GetLastInputInfo` preemption, or cross-desktop `WindowFromPoint`.
+    pub fn dispatch_action_in_isolated_desktop(
+        &mut self,
+        action: WinInputAction,
+        actual_incarnation: u64,
+    ) -> Result<(), PlatformError> {
+        self.dispatch_action_inner(action, actual_incarnation, None, true)
+    }
+
+    fn dispatch_action_inner(
+        &mut self,
+        action: WinInputAction,
+        actual_incarnation: u64,
+        expected_modifiers: Option<ModifierState>,
+        isolated_desktop: bool,
+    ) -> Result<(), PlatformError> {
+        let check_foreground = !isolated_desktop;
+
+        // 1 & 2. Kill-switch and (in foreground mode) human preemption checks
+        self.check_kill_and_preempt(check_foreground)?;
+
         // 3. Armed check
         if !self.lease.armed {
             return Err(PlatformError::PermissionDenied("input_adapter_disarmed"));
@@ -112,150 +414,216 @@ impl WinSendInputAdapter {
                 actual: actual_incarnation,
             });
         }
-        // 6. Foreground window focus check
-        if unsafe { GetForegroundWindow() } != hwnd {
-            return Err(PlatformError::StaleFocus);
-        }
-        // 7. Live modifier state check
-        let live_mods = Self::current_modifier_state();
-        if live_mods != expected_modifiers {
-            return Err(PlatformError::UnexpectedModifiers);
+        if check_foreground {
+            // 6. Foreground window focus check
+            if unsafe { GetForegroundWindow() } != hwnd {
+                return Err(PlatformError::StaleFocus);
+            }
+            // 7. Live modifier state check
+            if let Some(expected) = expected_modifiers {
+                let live_mods = Self::current_modifier_state();
+                if live_mods != expected {
+                    return Err(PlatformError::UnexpectedModifiers);
+                }
+            }
         }
 
         // 8 & 9. Execute scoped Win32 SendInput
         match action {
+            WinInputAction::Move { client_x, client_y } => {
+                let (nx, ny) =
+                    resolve_normalized_point(hwnd, client_x, client_y, check_foreground)?;
+                send_inputs(&[mouse_input(nx, ny, 0, ABS_VIRTUAL_MOVE)])?;
+            }
             WinInputAction::LeftClick { client_x, client_y } => {
-                let mut client_rect = RECT::default();
-                if unsafe { GetClientRect(hwnd, &mut client_rect) }.is_err() {
-                    return Err(PlatformError::OutOfBounds);
-                }
-                let width = client_rect.right - client_rect.left;
-                let height = client_rect.bottom - client_rect.top;
-                if client_x < 0 || client_y < 0 || client_x >= width || client_y >= height {
-                    return Err(PlatformError::OutOfBounds);
+                let (nx, ny) =
+                    resolve_normalized_point(hwnd, client_x, client_y, check_foreground)?;
+                send_inputs(&[
+                    mouse_input(nx, ny, 0, ABS_VIRTUAL_MOVE),
+                    mouse_input(nx, ny, 0, ABS_VIRTUAL_LEFTDOWN),
+                    mouse_input(nx, ny, 0, ABS_VIRTUAL_LEFTUP),
+                ])?;
+            }
+            WinInputAction::RightClick { client_x, client_y } => {
+                let (nx, ny) =
+                    resolve_normalized_point(hwnd, client_x, client_y, check_foreground)?;
+                send_inputs(&[
+                    mouse_input(nx, ny, 0, ABS_VIRTUAL_MOVE),
+                    mouse_input(nx, ny, 0, ABS_VIRTUAL_RIGHTDOWN),
+                    mouse_input(nx, ny, 0, ABS_VIRTUAL_RIGHTUP),
+                ])?;
+            }
+            WinInputAction::MiddleClick { client_x, client_y } => {
+                let (nx, ny) =
+                    resolve_normalized_point(hwnd, client_x, client_y, check_foreground)?;
+                send_inputs(&[
+                    mouse_input(nx, ny, 0, ABS_VIRTUAL_MOVE),
+                    mouse_input(nx, ny, 0, ABS_VIRTUAL_MIDDLEDOWN),
+                    mouse_input(nx, ny, 0, ABS_VIRTUAL_MIDDLEUP),
+                ])?;
+            }
+            WinInputAction::DoubleClick { client_x, client_y } => {
+                let (nx, ny) =
+                    resolve_normalized_point(hwnd, client_x, client_y, check_foreground)?;
+                send_inputs(&[
+                    mouse_input(nx, ny, 0, ABS_VIRTUAL_MOVE),
+                    mouse_input(nx, ny, 0, ABS_VIRTUAL_LEFTDOWN),
+                    mouse_input(nx, ny, 0, ABS_VIRTUAL_LEFTUP),
+                    mouse_input(nx, ny, 0, ABS_VIRTUAL_LEFTDOWN),
+                    mouse_input(nx, ny, 0, ABS_VIRTUAL_LEFTUP),
+                ])?;
+            }
+            WinInputAction::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+                steps,
+            } => {
+                // Validate BOTH endpoints (bounds + obscurity in foreground mode) BEFORE LEFTDOWN
+                let start_norm = resolve_normalized_point(hwnd, from_x, from_y, check_foreground)?;
+                let _end_norm = resolve_normalized_point(hwnd, to_x, to_y, check_foreground)?;
+                let points = interpolate_drag_points(from_x, from_y, to_x, to_y, steps);
+
+                send_inputs(&[
+                    mouse_input(start_norm.0, start_norm.1, 0, ABS_VIRTUAL_MOVE),
+                    mouse_input(start_norm.0, start_norm.1, 0, ABS_VIRTUAL_LEFTDOWN),
+                ])?;
+                self.interrupt_source.record_agent_input_tick();
+
+                let mut last_norm = start_norm;
+                for &(px, py) in points.iter().skip(1) {
+                    if let Err(err) = self.check_kill_and_preempt(check_foreground) {
+                        send_left_up_guard(last_norm.0, last_norm.1);
+                        return Err(err);
+                    }
+                    let next_norm = match resolve_normalized_point(hwnd, px, py, false) {
+                        Ok(pt) => pt,
+                        Err(err) => {
+                            send_left_up_guard(last_norm.0, last_norm.1);
+                            return Err(err);
+                        }
+                    };
+                    if let Err(err) =
+                        send_inputs(&[mouse_input(next_norm.0, next_norm.1, 0, ABS_VIRTUAL_MOVE)])
+                    {
+                        send_left_up_guard(last_norm.0, last_norm.1);
+                        return Err(err);
+                    }
+                    last_norm = next_norm;
+                    self.interrupt_source.record_agent_input_tick();
                 }
 
-                let mut pt = POINT {
-                    x: client_x,
-                    y: client_y,
-                };
-                if !unsafe { ClientToScreen(hwnd, &mut pt) }.as_bool() {
-                    return Err(PlatformError::OutOfBounds);
+                send_inputs(&[mouse_input(last_norm.0, last_norm.1, 0, ABS_VIRTUAL_LEFTUP)])?;
+            }
+            WinInputAction::WheelScroll {
+                client_x,
+                client_y,
+                delta_x,
+                delta_y,
+            } => {
+                let (nx, ny) =
+                    resolve_normalized_point(hwnd, client_x, client_y, check_foreground)?;
+                let mut inputs = Vec::with_capacity(3);
+                inputs.push(mouse_input(nx, ny, 0, ABS_VIRTUAL_MOVE));
+                if delta_y != 0 {
+                    inputs.push(mouse_input(nx, ny, delta_y as u32, MOUSEEVENTF_WHEEL));
                 }
-
-                let mut win_rect = RECT::default();
-                if unsafe { GetWindowRect(hwnd, &mut win_rect) }.is_err() {
-                    return Err(PlatformError::OutOfBounds);
+                if delta_x != 0 {
+                    inputs.push(mouse_input(nx, ny, delta_x as u32, MOUSEEVENTF_HWHEEL));
                 }
-                if pt.x < win_rect.left
-                    || pt.x >= win_rect.right
-                    || pt.y < win_rect.top
-                    || pt.y >= win_rect.bottom
-                {
-                    return Err(PlatformError::OutOfBounds);
-                }
-
-                // Verify live click recipient is our leased hwnd (or a descendant of it)
-                let hit = unsafe { WindowFromPoint(pt) };
-                if hit != hwnd && unsafe { GetAncestor(hit, GA_ROOT) } != hwnd {
-                    return Err(PlatformError::ObscuredTarget);
-                }
-
-                let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
-                let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
-                let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1);
-                let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1);
-
-                let norm_x = normalize_virtual_screen_coord(pt.x, vx, vw);
-                let norm_y = normalize_virtual_screen_coord(pt.y, vy, vh);
-
-                let inputs = [
-                    INPUT {
-                        r#type: INPUT_MOUSE,
-                        Anonymous: INPUT_0 {
-                            mi: MOUSEINPUT {
-                                dx: norm_x,
-                                dy: norm_y,
-                                mouseData: 0,
-                                dwFlags: MOUSEEVENTF_MOVE
-                                    | MOUSEEVENTF_ABSOLUTE
-                                    | MOUSEEVENTF_VIRTUALDESK,
-                                time: 0,
-                                dwExtraInfo: 0,
-                            },
-                        },
-                    },
-                    INPUT {
-                        r#type: INPUT_MOUSE,
-                        Anonymous: INPUT_0 {
-                            mi: MOUSEINPUT {
-                                dx: norm_x,
-                                dy: norm_y,
-                                mouseData: 0,
-                                dwFlags: MOUSEEVENTF_LEFTDOWN
-                                    | MOUSEEVENTF_ABSOLUTE
-                                    | MOUSEEVENTF_VIRTUALDESK,
-                                time: 0,
-                                dwExtraInfo: 0,
-                            },
-                        },
-                    },
-                    INPUT {
-                        r#type: INPUT_MOUSE,
-                        Anonymous: INPUT_0 {
-                            mi: MOUSEINPUT {
-                                dx: norm_x,
-                                dy: norm_y,
-                                mouseData: 0,
-                                dwFlags: MOUSEEVENTF_LEFTUP
-                                    | MOUSEEVENTF_ABSOLUTE
-                                    | MOUSEEVENTF_VIRTUALDESK,
-                                time: 0,
-                                dwExtraInfo: 0,
-                            },
-                        },
-                    },
-                ];
-
-                let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-                if sent != inputs.len() as u32 {
-                    let err = unsafe { GetLastError().0 };
-                    return Err(PlatformError::SendInputFailed(err));
-                }
+                send_inputs(&inputs)?;
             }
             WinInputAction::KeyPress { vk } => {
-                let inputs = [
-                    INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: VIRTUAL_KEY(vk),
-                                wScan: 0,
-                                dwFlags: Default::default(),
-                                time: 0,
-                                dwExtraInfo: 0,
-                            },
-                        },
-                    },
-                    INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: VIRTUAL_KEY(vk),
-                                wScan: 0,
-                                dwFlags: KEYEVENTF_KEYUP,
-                                time: 0,
-                                dwExtraInfo: 0,
-                            },
-                        },
-                    },
-                ];
-
-                let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-                if sent != inputs.len() as u32 {
-                    let err = unsafe { GetLastError().0 };
-                    return Err(PlatformError::SendInputFailed(err));
+                if vk == 0 {
+                    return Err(PlatformError::PermissionDenied("invalid_virtual_key"));
                 }
+                send_inputs(&[
+                    key_input(vk, 0, Default::default()),
+                    key_input(vk, 0, KEYEVENTF_KEYUP),
+                ])?;
+            }
+            WinInputAction::KeyDown { vk } => {
+                if vk == 0 {
+                    return Err(PlatformError::PermissionDenied("invalid_virtual_key"));
+                }
+                send_inputs(&[key_input(vk, 0, Default::default())])?;
+            }
+            WinInputAction::KeyUp { vk } => {
+                if vk == 0 {
+                    return Err(PlatformError::PermissionDenied("invalid_virtual_key"));
+                }
+                send_inputs(&[key_input(vk, 0, KEYEVENTF_KEYUP)])?;
+            }
+            WinInputAction::MouseDown {
+                button,
+                client_x,
+                client_y,
+            } => {
+                let (nx, ny) =
+                    resolve_normalized_point(hwnd, client_x, client_y, check_foreground)?;
+                let button_flag = match button {
+                    MouseButton::Left => ABS_VIRTUAL_LEFTDOWN,
+                    MouseButton::Right => ABS_VIRTUAL_RIGHTDOWN,
+                    MouseButton::Middle => ABS_VIRTUAL_MIDDLEDOWN,
+                };
+                send_inputs(&[
+                    mouse_input(nx, ny, 0, ABS_VIRTUAL_MOVE),
+                    mouse_input(nx, ny, 0, button_flag),
+                ])?;
+            }
+            WinInputAction::MouseUp {
+                button,
+                client_x,
+                client_y,
+            } => {
+                let (nx, ny) =
+                    resolve_normalized_point(hwnd, client_x, client_y, check_foreground)?;
+                let button_flag = match button {
+                    MouseButton::Left => ABS_VIRTUAL_LEFTUP,
+                    MouseButton::Right => ABS_VIRTUAL_RIGHTUP,
+                    MouseButton::Middle => ABS_VIRTUAL_MIDDLEUP,
+                };
+                send_inputs(&[
+                    mouse_input(nx, ny, 0, ABS_VIRTUAL_MOVE),
+                    mouse_input(nx, ny, 0, button_flag),
+                ])?;
+            }
+            WinInputAction::KeyChord { modifiers, vk } => {
+                if vk == 0 {
+                    return Err(PlatformError::PermissionDenied("invalid_virtual_key"));
+                }
+                let dedup_mods = dedup_chord_modifiers(&modifiers, vk);
+                let mut inputs = Vec::with_capacity(dedup_mods.len() * 2 + 2);
+                for &m in &dedup_mods {
+                    inputs.push(key_input(m, 0, Default::default()));
+                }
+                inputs.push(key_input(vk, 0, Default::default()));
+                inputs.push(key_input(vk, 0, KEYEVENTF_KEYUP));
+                for &m in dedup_mods.iter().rev() {
+                    inputs.push(key_input(m, 0, KEYEVENTF_KEYUP));
+                }
+                send_inputs(&inputs)?;
+            }
+            WinInputAction::TypeUnicode { text } => {
+                let units = encode_utf16_units(&text);
+                if units.is_empty() {
+                    self.interrupt_source.record_agent_input_tick();
+                    return Ok(());
+                }
+                for (chunk_idx, chunk) in units.chunks(UNICODE_CHUNK_UNITS).enumerate() {
+                    if chunk_idx > 0 {
+                        self.check_kill_and_preempt(check_foreground)?;
+                    }
+                    let mut inputs = Vec::with_capacity(chunk.len() * 2);
+                    for &unit in chunk {
+                        inputs.push(key_input(0, unit, KEYEVENTF_UNICODE));
+                        inputs.push(key_input(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+                    }
+                    send_inputs(&inputs)?;
+                    self.interrupt_source.record_agent_input_tick();
+                }
+                return Ok(());
             }
         }
 

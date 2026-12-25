@@ -1,8 +1,8 @@
-# Fractalpus (`v3.2.0`) — Agent-Native Setup & Configuration Reference
+# Fractalpus (`v3.3.0`) — Agent-Native Setup & Configuration Reference
 
 **Plain-English intro:** If you've ever watched a single AI coding session lose the plot halfway through a big feature, overwrite its own work, or burn tokens re-explaining the repo, Fractalpus fixes that. It turns any repository into a coordinated multi-agent team with strict file ownership, automatic context recovery, built-in safety guardrails, and GitHub Issues as shared memory — using pure Python 3.10+ stdlib with zero third-party dependencies.
 
-This guide is for both human maintainers and autonomous AI agents (Antigravity, Codex, Claude Code, Cursor, or custom harnesses) installing, configuring, and verifying **Fractalpus `v3.2.0`** (*Octopus fractalis agenticus*).
+This guide is for both human maintainers and autonomous AI agents (Antigravity, Codex, Claude Code, Cursor, or custom harnesses) installing, configuring, and verifying **Fractalpus `v3.3.0`** (*Octopus fractalis agenticus*).
 
 > **For Agents Reading This Repo:** If a user asks you to set up, onboard, configure, tune, or upgrade Fractalpus in their repository, **follow [`AGENT-ONBOARDING-INTERVIEW.md`](AGENT-ONBOARDING-INTERVIEW.md) first**. It provides the Phase 0 auto-inspection checklist, Day-1 branching setup interview, and Day-2+ lifecycle routing table, linking back here only for deep schema/CLI details.
 
@@ -25,10 +25,10 @@ This guide is for both human maintainers and autonomous AI agents (Antigravity, 
 
 Fractalpus packages a collision-free `fractalpus/` Python namespace (`fractalpus.cli`, `fractalpus.org_bus`, `fractalpus.gh_board`, `fractalpus.config_loader`, `fractalpus.migrations`, `fractalpus.hooks`) with the complete plugin tree bundled inside `fractalpus/_plugin_root/` via the in-tree PEP 517 backend (`fractalpus/_build_backend.py`) and wheel data files including `share/fractalpus/assets/logo.svg` (sourced from `assets/logo.svg`). Top-level `scripts/` and `hooks/` packages are never installed into downstream `site-packages/`.
 
-**Option A — Pinned `v3.2.0` Release Wheel (One-Liner):**
+**Option A — Pinned `v3.3.0` Release Wheel (One-Liner):**
 
 ```bash
-pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v3.2.0/fractalpus-3.2.0-py3-none-any.whl
+pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v3.3.0/fractalpus-3.3.0-py3-none-any.whl
 fractalpus install --mode copy
 fractalpus doctor --repo /path/to/your-repo
 ```
@@ -114,6 +114,19 @@ Files stamped by `fractalpus init`:
 - **Capability discovery & bridges (`fractalpus discover`):** Probes agent harnesses, toolchains, and primitive gaps, and exports/checks idempotent cross-harness bridges (`--export-bridges [--harnesses codex,claude,cursor,generic] [--dry-run] [--check]`). See [`CROSS_HARNESS_DISCOVERY.md`](CROSS_HARNESS_DISCOVERY.md).
 - **Helium `eco` defaults:** Default `eco` gear tier routing locks `l1` and `l2` to `gemini-helium-medium` and `l3`, `l3_subagent`, `worker`, and `subagent` to `gemini-helium-low`.
 
+### What Shipped in `v3.3.0` ("Wave 6 Sleep Consolidation, Always-On Static Gates, Auto-CUL Visual Gate, RepoGraph Wave Planner & Crucible Cures")
+
+7 merged Wave 6 PRs (`0080b11..4988358`, `65 files changed, +29,611 / -962`):
+
+- **Sleep Consolidation & Living Brain Engine (`#1696`, `41fe18e`):** Auto-graveyard antibody injection, cognitive-trace to `$0` SmartScript mining, GEPA evolving specialization overlays, watch/shift compaction, and post-release sleep consolidation.
+- **Always-On CI Invariants & Bus/Hook Hardening (`#1716`, `7a5ae82`):** Pinned always-on CI invariants in `fast-gate-static`, `<9s` parallel `pre-pr-verify` `$0` SmartScript, `#1663` bus watch leak cure, `#1679` Mode A L3 sync, and hardened CoS / RED rotation guards.
+- **Auto-CUL Visual PR Gate, Hosted Jev Triage & Light-Mode SVGs (`#1713`, `e629398`):** Auto-CUL Visual PR Gate, sub-200ms hosted Jev API (`https://api.typesafe.ai`, `jev-1.16.0`) pre-PR triage, and Light-Mode SVG polish across `assets/`.
+- **RepoGraph Co-Change Wave Planner & Speculative Patch Tournament (`#1717`, `b2df265`):** Disjoint wave planning (`464ms`, `0` overlaps) and Box-A/Box-Z Speculative Patch Tournament (`6.43x` speedup).
+- **Wave 6-4 Crucible Bug Eradication & Live Cost Telemetry (`#1719`, `8571a1f`):** Linked-worktree `.ops/` inheritance (`#1675`), CRLF SmartScripts integrity (`#1676`), `memory_rollup` tiny-cap & proxy (`#1677`), nested polyglot detection & wheel-safe `worktree_gc` (`#1678`), `gh_board` CLI polish (`#1680`), and truthful hosted Jev API `cost_usd_est` summation plus `$0` SmartScripts telemetry in `fractalpus/status_reader.py`.
+- **Static Bare-Import Gate & Hosted Jev Wording Hygiene (`#1744`, `b5ca362`):** Pinned `tests/test_no_bare_scripts_import.py` into `fast-gate-static` & `pre-pr-verify` SmartScript and scrubbed legacy wording across `scripts/org_vitals.py`, `docs/JEV-SETUP.md`, `docs/JEV-SYSTEM1-ROUTER.md`, and `assets/fractalpus-cul-animated.svg`.
+- **Thread-Safe Parallel Sibling Module Loader (`#1752`, `4988358`):** Process-wide per-key `threading.RLock` registry in `scripts/_sibling_loader.py` eliminating the parallel `sys.modules` partial-initialization race in `capabilities --verify-live` (raising `SingularityArena` Domain 1 pass rate `0.800 -> 1.000`, `13/13 = 100%`).
+- **Verified Receipts (`4988358`):** Fast Delta Gate `14/14 PASS` in `74.38s` (`113/113 WIRED_LIVE`, `0` anti-theater, `1,072` hygiene files `0` findings, `immutable_rails` `32/32`, `clean_room` `39.81s`, `capabilities --verify-live` `1900.1ms` / internal `1229.32ms` `17 LIVE + 6 UNIT / 0 FAILED`, `status` `237.86ms`, hosted Jev API `153.43ms` text / `183.66ms` vision raw-SHA matched, `cul_cli.exe` `16.72ms`) and live `SingularityArena` `v3.2.0 -> 4988358` `PASS` (`exit 0`, `e-value: 0.5`, Aggregate `0.923 -> 1.000` `13/13`, `d2_memory_rollup_rps` `1742.56 -> 2160.27 rec/s` `+24%`, Domain 3 `0.92x`, `0` Visual FP/FN).
+
 ### What Shipped in `v3.2.0` ("Wave 5 Singularity Triad, Fast CI, Living RSI, Bulletproof Bus, Downstream UX & Flagship README")
 
 8 merged Wave 5 + README Mega Overhaul PRs (`917d9c4..572799f`, `90 files changed, +29,652 / -3,233`):
@@ -194,9 +207,9 @@ Files stamped by `fractalpus init`:
 
 ---
 
-## 4. Native CLI Reference (All 59 Top-Level Commands — v3.2.0)
+## 4. Native CLI Reference (All 59 Top-Level Commands — v3.3.0)
 
-Fractalpus `v3.2.0` exposes **59 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
+Fractalpus `v3.3.0` exposes **59 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
 
 Key nested v3 surfaces:
 - **Dad-mode diagnostics:** `fractalpus v3-status`, `fractalpus v3-doctor`, `fractalpus live-probes`, `fractalpus capabilities --verify-live`

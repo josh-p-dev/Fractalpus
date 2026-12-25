@@ -9,6 +9,8 @@ Wraps the CUL multi-tab, WebRAG, and R7 Dad-Proof report stack behind one CLI:
 - ``check-frames``: Build a self-contained R7 report over captured frame images.
 - ``compare``: Build a self-contained R7 A/B comparison report.
 - ``digest``: Build a self-contained R7 multi-tab research digest report.
+- ``web-swarm``: Run 1..32 concurrent tabs via ``fractalpus.cul.web_swarm``.
+- ``attach-browser``: Discover and attach to a user browser via CDP, or print launch hints.
 - ``bench-cdp``: Lazy-load and delegate to ``benchmarks/cul/cul_cdp_multitab_bench.py``.
 - ``bench-hwnd``: Lazy-load and delegate to ``benchmarks/cul/cul_hwnd_scaling_bench.py``.
 
@@ -31,6 +33,28 @@ import sys
 import time
 from types import ModuleType
 from typing import Any
+
+from fractalpus.cul.web_swarm import (
+    TabActionStep,
+    TabTaskSpec,
+    WebSwarmOrchestrator,
+    render_web_swarm_markdown,
+)
+
+try:
+    from fractalpus.cul.real_browser_bridge import (
+        DEFAULT_SWARM_TAB_GROUP_COLOR,
+        DEFAULT_SWARM_TAB_GROUP_NAME,
+        attach_user_browser,
+        discover_local_cdp_endpoints,
+        generate_user_cdp_launch_hint,
+    )
+except ImportError:
+    DEFAULT_SWARM_TAB_GROUP_COLOR = "purple"
+    DEFAULT_SWARM_TAB_GROUP_NAME = "Fractalpus Swarm"
+    attach_user_browser = None  # type: ignore[assignment]
+    discover_local_cdp_endpoints = None  # type: ignore[assignment]
+    generate_user_cdp_launch_hint = None  # type: ignore[assignment]
 
 try:
     from scripts._sibling_loader import load_sibling_module
@@ -595,6 +619,183 @@ def _add_r7_output_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _resolve_real_browser_bridge() -> tuple[Any, Any, Any]:
+    """Bind ``real_browser_bridge`` callables lazily once available on disk."""
+    global DEFAULT_SWARM_TAB_GROUP_COLOR
+    global DEFAULT_SWARM_TAB_GROUP_NAME
+    global attach_user_browser
+    global discover_local_cdp_endpoints
+    global generate_user_cdp_launch_hint
+
+    if (
+        attach_user_browser is None
+        or discover_local_cdp_endpoints is None
+        or generate_user_cdp_launch_hint is None
+    ):
+        try:
+            from fractalpus.cul import real_browser_bridge as _rbb
+
+            DEFAULT_SWARM_TAB_GROUP_COLOR = getattr(
+                _rbb, "DEFAULT_SWARM_TAB_GROUP_COLOR", DEFAULT_SWARM_TAB_GROUP_COLOR
+            )
+            DEFAULT_SWARM_TAB_GROUP_NAME = getattr(
+                _rbb, "DEFAULT_SWARM_TAB_GROUP_NAME", DEFAULT_SWARM_TAB_GROUP_NAME
+            )
+            attach_user_browser = getattr(_rbb, "attach_user_browser", None)
+            discover_local_cdp_endpoints = getattr(_rbb, "discover_local_cdp_endpoints", None)
+            generate_user_cdp_launch_hint = getattr(_rbb, "generate_user_cdp_launch_hint", None)
+        except ImportError:
+            pass
+    return (
+        attach_user_browser,
+        discover_local_cdp_endpoints,
+        generate_user_cdp_launch_hint,
+    )
+
+
+def _fallback_cdp_launch_hint(port: int, browser: str) -> str:
+    """Return a platform-appropriate browser command with remote debugging enabled."""
+    target = str(browser or "chrome").strip().lower()
+    debug_flag = f"--remote-debugging-port={int(port)}"
+    if sys.platform == "win32":
+        bins = {
+            "chrome": r'"C:\Program Files\Google\Chrome\Application\chrome.exe"',
+            "edge": r'"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"',
+            "brave": r'"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"',
+            "chromium": "chromium.exe",
+        }
+        binary = bins.get(target, bins["chrome"])
+        return f"{binary} {debug_flag}"
+    if sys.platform == "darwin":
+        apps = {
+            "chrome": "Google Chrome",
+            "edge": "Microsoft Edge",
+            "brave": "Brave Browser",
+            "chromium": "Chromium",
+        }
+        app_name = apps.get(target, apps["chrome"])
+        return f'open -a "{app_name}" --args {debug_flag}'
+    bins = {
+        "chrome": "google-chrome",
+        "edge": "microsoft-edge",
+        "brave": "brave-browser",
+        "chromium": "chromium",
+    }
+    binary = bins.get(target, bins["chrome"])
+    return f"{binary} {debug_flag}"
+
+
+def _format_launch_hint(port: int, browser: str, hint_fn: Any) -> str:
+    """Return a CDP launch hint from ``real_browser_bridge`` or the platform fallback."""
+    if hint_fn is not None:
+        return str(hint_fn(port=int(port), browser=browser))
+    return _fallback_cdp_launch_hint(int(port), browser)
+
+
+def load_web_swarm_tasks(
+    *,
+    tasks_file: str | Path | None = None,
+    urls_file: str | Path | None = None,
+    urls: Sequence[str] | None = None,
+    query: str = "",
+    deadline_s: float = 20.0,
+    capture_screenshot: bool = False,
+) -> list[TabTaskSpec]:
+    """Load ``TabTaskSpec`` items from ``--tasks-file``, ``--urls-file``, and/or ``--urls``."""
+    tasks: list[TabTaskSpec] = []
+
+    if tasks_file is not None and str(tasks_file).strip():
+        raw_text = Path(tasks_file).read_text(encoding="utf-8")
+        payload = json.loads(raw_text)
+        items = payload.get("tasks") if isinstance(payload, Mapping) else payload
+        if not isinstance(items, list):
+            raise ValueError(
+                "tasks-file must contain a JSON array or an object with a 'tasks' list"
+            )
+        for idx, item in enumerate(items):
+            if not isinstance(item, Mapping):
+                raise ValueError(f"Task entry at index {idx} must be a JSON object")
+            entry = dict(item)
+            raw_steps = entry.get("steps")
+            if raw_steps is not None:
+                if not isinstance(raw_steps, list):
+                    raise ValueError(f"Task entry at index {idx} field 'steps' must be a list")
+                coerced_steps: list[TabActionStep] = []
+                for step_idx, step_item in enumerate(raw_steps):
+                    if isinstance(step_item, TabActionStep):
+                        coerced_steps.append(step_item)
+                    elif isinstance(step_item, Mapping):
+                        coerced_steps.append(TabActionStep.from_dict(step_item))
+                    else:
+                        raise ValueError(
+                            f"Task entry {idx} step {step_idx} must be a JSON object"
+                        )
+                entry["steps"] = coerced_steps
+            if query and not entry.get("query"):
+                entry["query"] = query
+            entry.setdefault("deadline_s", deadline_s)
+            if capture_screenshot:
+                entry["capture_screenshot"] = True
+            else:
+                entry.setdefault("capture_screenshot", False)
+            tasks.append(TabTaskSpec.from_dict(entry, index=len(tasks)))
+
+    extra_urls = load_digest_urls(urls_file=urls_file, urls=urls)
+    for url in extra_urls:
+        tasks.append(
+            TabTaskSpec(
+                tab_id=f"tab-{len(tasks) + 1}",
+                url=url,
+                query=query,
+                deadline_s=deadline_s,
+                capture_screenshot=capture_screenshot,
+            )
+        )
+
+    if not tasks:
+        raise ValueError(
+            "No web-swarm tasks provided; supply --tasks-file, --urls-file, or --urls"
+        )
+    return tasks
+
+
+def _render_attach_browser_markdown(payload: Mapping[str, Any]) -> str:
+    """Render an ``attach-browser`` result dictionary as Markdown text."""
+    status = str(payload.get("status") or "unknown")
+    lines: list[str] = [
+        "# Attach Browser Report",
+        "",
+        f"- **status:** `{status}`",
+    ]
+    if payload.get("browser"):
+        lines.append(f"- **browser:** `{payload['browser']}`")
+    if payload.get("http_url"):
+        lines.append(f"- **endpoint:** `{payload['http_url']}`")
+    if payload.get("browser_ws_url"):
+        lines.append(f"- **browser_ws_url:** `{payload['browser_ws_url']}`")
+    if payload.get("port") is not None:
+        lines.append(f"- **port:** `{payload['port']}`")
+    if payload.get("user_tabs_preserved") is not None:
+        lines.append(f"- **user_tabs_preserved:** `{payload['user_tabs_preserved']}`")
+    if payload.get("tab_group_name"):
+        color = payload.get("tab_group_color") or DEFAULT_SWARM_TAB_GROUP_COLOR
+        lines.append(f"- **tab_group:** `{payload['tab_group_name']}` (`{color}`)")
+    if payload.get("error"):
+        lines.append(f"- **error:** `{payload['error']}`")
+    if payload.get("launch_hint"):
+        lines.extend(
+            [
+                "",
+                "## Launch Hint",
+                "",
+                "```",
+                str(payload["launch_hint"]),
+                "```",
+            ]
+        )
+    return "\n".join(lines).rstrip() + "\n"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Unified multi-tab / multi-window concurrency & R7 report CLI for Fractalpus CUL"
@@ -665,6 +866,91 @@ def main(argv: list[str] | None = None) -> int:
     p_digest.add_argument("--mode", choices=("mock", "live", "auto"), default="mock")
     p_digest.add_argument("--jev-live", action="store_true", help="Enable live Jev API calls.")
     _add_r7_output_args(p_digest)
+
+    p_swarm = sub.add_parser(
+        "web-swarm",
+        help="Run concurrent multi-tab web tasks via fractalpus.cul.web_swarm",
+    )
+    p_swarm.add_argument("--urls", nargs="*", default=None, help="Space- or comma-separated URLs.")
+    p_swarm.add_argument("--urls-file", default=None, help="JSON list/object or newline-delimited URLs file.")
+    p_swarm.add_argument(
+        "--tasks-file",
+        default=None,
+        help="JSON array of TabTaskSpec dicts or {'tasks': [...]} with optional steps.",
+    )
+    p_swarm.add_argument("--query", default="", help="Default query context for tasks.")
+    p_swarm.add_argument("--max-tabs", type=int, default=16, help="Maximum concurrent tabs (default: 16).")
+    p_swarm.add_argument(
+        "--max-per-domain",
+        type=int,
+        default=3,
+        help="Maximum concurrent tabs per domain (default: 3).",
+    )
+    p_swarm.add_argument(
+        "--mode",
+        choices=("auto", "attach", "persistent"),
+        default="auto",
+        help="Browser acquisition mode (default: auto).",
+    )
+    p_swarm.add_argument("--cdp-port", type=int, default=None, help="Explicit CDP port.")
+    p_swarm.add_argument("--cdp-url", default=None, help="Explicit CDP HTTP or WebSocket URL.")
+    p_swarm.add_argument("--profile-dir", default=None, help="Persistent browser profile directory.")
+    p_swarm.add_argument("--visible", action="store_true", help="Show the persistent browser window.")
+    p_swarm.add_argument(
+        "--offscreen",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Position persistent browser window offscreen when not visible (default: True).",
+    )
+    p_swarm.add_argument("--allow-loopback", action="store_true", help="Allow loopback target URLs.")
+    p_swarm.add_argument("--allow-http", action="store_true", help="Allow plain public HTTP target URLs.")
+    p_swarm.add_argument("--jev-distill", action="store_true", help="Distill extracted text via ultra-fast sub-penny hosted Jev System-1 API (jev-1.16.0, with $0 local deterministic fallback).")
+    p_swarm.add_argument("--screenshot", action="store_true", help="Capture screenshots for tasks.")
+    p_swarm.add_argument(
+        "--measure-serial",
+        action="store_true",
+        help="Measure sequential baseline duration for exact speedup calculation.",
+    )
+    p_swarm.add_argument("--deadline", type=float, default=20.0, help="Per-tab deadline in seconds (default: 20.0).")
+    p_swarm.add_argument(
+        "--format",
+        choices=("markdown", "json"),
+        default="markdown",
+        help="Output format (default: markdown).",
+    )
+    p_swarm.add_argument("--json", action="store_true", help="Shorthand for --format json.")
+    p_swarm.add_argument("--out", default="", help="Optional path to write output.")
+
+    p_attach = sub.add_parser(
+        "attach-browser",
+        help="Discover and attach to a user browser over CDP, or print a launch hint",
+    )
+    p_attach.add_argument("--port", type=int, default=None, help="CDP remote debugging port to probe or attach.")
+    p_attach.add_argument("--cdp-url", default=None, help="Explicit CDP endpoint URL.")
+    p_attach.add_argument(
+        "--browser",
+        choices=("chrome", "edge", "brave", "chromium"),
+        default="chrome",
+        help="Browser name used when generating launch hints (default: chrome).",
+    )
+    p_attach.add_argument(
+        "--tab-group",
+        default=DEFAULT_SWARM_TAB_GROUP_NAME,
+        help="Tab group name reserved for swarm-managed tabs.",
+    )
+    p_attach.add_argument(
+        "--tab-group-color",
+        default=DEFAULT_SWARM_TAB_GROUP_COLOR,
+        help="Tab group color reserved for swarm-managed tabs.",
+    )
+    p_attach.add_argument(
+        "--hint-only",
+        action="store_true",
+        help="Print only the browser remote-debugging launch hint without connecting.",
+    )
+    p_attach.add_argument("--timeout", type=float, default=1.5, help="Discovery and attach timeout in seconds.")
+    p_attach.add_argument("--json", action="store_true", help="Output JSON instead of Markdown.")
+    p_attach.add_argument("--out", default="", help="Optional path to write output.")
 
     p_cdp = sub.add_parser("bench-cdp", help="Run multi-tab CDP concurrency benchmark")
     p_cdp.add_argument("--tabs", default="1,2,4,8", help="Comma-separated tab counts.")
@@ -763,6 +1049,184 @@ def main(argv: list[str] | None = None) -> int:
         )
         _emit_r7_report(r7, report, out_path=args.out, fmt=args.format)
         return 0
+
+    if args.subcommand == "web-swarm":
+        tasks = load_web_swarm_tasks(
+            tasks_file=args.tasks_file,
+            urls_file=args.urls_file,
+            urls=args.urls,
+            query=args.query,
+            deadline_s=args.deadline,
+            capture_screenshot=args.screenshot,
+        )
+        orchestrator = WebSwarmOrchestrator(
+            max_tabs=args.max_tabs,
+            max_per_domain=args.max_per_domain,
+            browser_mode=args.mode,
+            cdp_port=args.cdp_port,
+            cdp_url=args.cdp_url,
+            profile_dir=args.profile_dir,
+            visible=args.visible,
+            offscreen=args.offscreen,
+            allow_public_http=args.allow_http,
+            allow_loopback=args.allow_loopback,
+            default_deadline_s=args.deadline,
+        )
+        report = orchestrator.run_tasks(
+            tasks,
+            jev_distill=args.jev_distill,
+            measure_serial=args.measure_serial,
+        )
+        fmt = "json" if args.json else args.format
+        text = (
+            (json.dumps(report.to_dict(), indent=2) + "\n")
+            if fmt == "json"
+            else render_web_swarm_markdown(report)
+        )
+        _write_output(text, args.out)
+        print(text, end="")
+        if report.results and all(r.status == "BLOCKED" for r in report.results):
+            return 2
+        return 0 if report.tabs_succeeded > 0 else 1
+
+    if args.subcommand == "attach-browser":
+        attach_fn, discover_fn, hint_fn = _resolve_real_browser_bridge()
+        hint_port = int(args.port) if args.port is not None else 9222
+        launch_hint = _format_launch_hint(hint_port, args.browser, hint_fn)
+        if args.hint_only:
+            payload: dict[str, Any] = {
+                "status": "hint",
+                "browser": args.browser,
+                "port": hint_port,
+                "tab_group_name": args.tab_group,
+                "tab_group_color": args.tab_group_color,
+                "launch_hint": launch_hint,
+            }
+            text = (
+                (json.dumps(payload, indent=2) + "\n")
+                if args.json
+                else _render_attach_browser_markdown(payload)
+            )
+            _write_output(text, args.out)
+            print(text, end="")
+            return 0
+
+        if attach_fn is None or discover_fn is None:
+            payload = {
+                "status": "unavailable",
+                "browser": args.browser,
+                "port": hint_port,
+                "tab_group_name": args.tab_group,
+                "tab_group_color": args.tab_group_color,
+                "error": "real_browser_bridge module is unavailable",
+                "launch_hint": launch_hint,
+            }
+            text = (
+                (json.dumps(payload, indent=2) + "\n")
+                if args.json
+                else _render_attach_browser_markdown(payload)
+            )
+            _write_output(text, args.out)
+            print(text, end="")
+            return 1
+
+        try:
+            if not args.cdp_url:
+                endpoints = discover_fn(custom_port=args.port, timeout=args.timeout)
+                if not endpoints:
+                    payload = {
+                        "status": "not_found",
+                        "browser": args.browser,
+                        "port": hint_port,
+                        "endpoints_found": 0,
+                        "tab_group_name": args.tab_group,
+                        "tab_group_color": args.tab_group_color,
+                        "launch_hint": launch_hint,
+                    }
+                    text = (
+                        (json.dumps(payload, indent=2) + "\n")
+                        if args.json
+                        else _render_attach_browser_markdown(payload)
+                    )
+                    _write_output(text, args.out)
+                    print(text, end="")
+                    return 1
+
+            session = attach_fn(
+                port=args.port,
+                cdp_url=args.cdp_url,
+                tab_group_name=args.tab_group,
+                tab_group_color=args.tab_group_color,
+                timeout=args.timeout,
+            )
+            info = session.info() if hasattr(session, "info") else None
+            initial_targets = getattr(session, "initial_user_target_ids", ())
+            endpoint_obj = getattr(session, "endpoint", None)
+            payload = {
+                "status": "attached",
+                "browser": (
+                    getattr(info, "browser_name", args.browser)
+                    if info is not None
+                    else args.browser
+                ),
+                "http_url": (
+                    getattr(info, "http_url", getattr(session, "http_url", ""))
+                    if info is not None
+                    else getattr(session, "http_url", "")
+                ),
+                "browser_ws_url": (
+                    getattr(info, "browser_ws_url", getattr(session, "browser_ws_url", ""))
+                    if info is not None
+                    else getattr(session, "browser_ws_url", "")
+                ),
+                "port": (
+                    args.port
+                    if args.port is not None
+                    else getattr(endpoint_obj, "port", None)
+                ),
+                "user_tabs_preserved": len(initial_targets),
+                "tab_group_name": (
+                    getattr(info, "tab_group_name", args.tab_group)
+                    if info is not None
+                    else args.tab_group
+                ),
+                "tab_group_color": (
+                    getattr(info, "tab_group_color", args.tab_group_color)
+                    if info is not None
+                    else args.tab_group_color
+                ),
+                "pid": (
+                    getattr(info, "pid", None)
+                    if info is not None
+                    else getattr(session, "pid", None)
+                ),
+            }
+            text = (
+                (json.dumps(payload, indent=2) + "\n")
+                if args.json
+                else _render_attach_browser_markdown(payload)
+            )
+            _write_output(text, args.out)
+            print(text, end="")
+            return 0
+        except Exception as exc:
+            payload = {
+                "status": "error",
+                "browser": args.browser,
+                "port": hint_port,
+                "tab_group_name": args.tab_group,
+                "tab_group_color": args.tab_group_color,
+                "error": f"{type(exc).__name__}: {exc}",
+                "launch_hint": launch_hint,
+            }
+            text = (
+                (json.dumps(payload, indent=2) + "\n")
+                if args.json
+                else _render_attach_browser_markdown(payload)
+            )
+            _write_output(text, args.out)
+            print(text, end="")
+            return 1
 
     if args.subcommand == "bench-cdp":
         tab_counts = [int(x.strip()) for x in args.tabs.split(",") if x.strip()]

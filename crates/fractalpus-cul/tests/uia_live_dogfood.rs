@@ -216,7 +216,7 @@ mod uia_live_tests {
                 assert_ne!(atom, 0, "RegisterClassW failed for {class_name}");
 
                 let parent = CreateWindowExW(
-                    0,
+                    0x0800_0000, // WS_EX_NOACTIVATE
                     class_name_w.as_ptr(),
                     title_w.as_ptr(),
                     WS_OVERLAPPEDWINDOW,

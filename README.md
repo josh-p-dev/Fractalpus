@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="#license"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-6d28d9?style=flat-square&amp;labelColor=0f172a" /></a>
-  <img alt="Version: 3.2.0" src="https://img.shields.io/badge/version-3.2.0-7e22ce?style=flat-square&amp;labelColor=0f172a" />
+  <img alt="Version: 3.3.0" src="https://img.shields.io/badge/version-3.3.0-7e22ce?style=flat-square&amp;labelColor=0f172a" />
   <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-0e7490?style=flat-square&amp;labelColor=0f172a" />
   <img alt="Dependencies: zero" src="https://img.shields.io/badge/dependencies-zero-047857?style=flat-square&amp;labelColor=0f172a" />
   <a href="llms.txt"><img alt="Agent-Native: llms.txt" src="https://img.shields.io/badge/agent--native-llms.txt-6b21a8?style=flat-square&amp;labelColor=0f172a" /></a>
@@ -25,7 +25,7 @@
 
 ```bash
 pip install \
-  https://github.com/josh-p-dev/Fractalpus/releases/download/v3.2.0/fractalpus-3.2.0-py3-none-any.whl
+  https://github.com/josh-p-dev/Fractalpus/releases/download/v3.3.0/fractalpus-3.3.0-py3-none-any.whl
 fractalpus install --mode copy
 fractalpus init --auto
 fractalpus v3-status
@@ -40,7 +40,7 @@ fractalpus v3-status
 
 Single-thread AI chat feels fast for twenty minutes — then context rots, edits collide on the same files, and frontier quota burns down on boilerplate. **Fractalpus turns one chat into a self-verifying, parallel engineering org inside your repository.**
 
-| Normal AI Chat | Fractalpus `v3.2.0` |
+| Normal AI Chat | Fractalpus `v3.3.0` |
 | :--- | :--- |
 | **Context rot degrades long runs** — requirements fade as the window fills. | **Lossless `/pcp` shift relay** — auto-rotates before compaction using a compiled `5×9` DRY PCP matrix and digest-verified `ShiftCapsuleV1` handoffs. |
 | **One slow sequential loop** editing one file at a time. | **Strictly disjoint parallel arms** — `L0 → L1 → L2 → L3 → /swarm` fans out behind mechanical `owned_globs` locks, while `<=10`-file fixes take the 1-hop sniper fast path. |
@@ -89,7 +89,7 @@ Zero runtime dependencies. Python `3.10+`. Works inside any existing repository 
 ### Step 1 — Install & Initialize
 
 ```bash
-pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v3.2.0/fractalpus-3.2.0-py3-none-any.whl
+pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v3.3.0/fractalpus-3.3.0-py3-none-any.whl
 # Or track main: pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
 fractalpus install --mode copy
 fractalpus init --auto
@@ -145,7 +145,21 @@ Prefer pinned releases? Run `fractalpus upgrade --from-github --latest` to pull 
 
 ## What's New in v3.x
 
-### `v3.2.0` — Latest, Live on `main`
+### `v3.3.0` — Latest, Live on `main`
+
+Wave 6 (`7` merged PRs, `0080b11..4988358`, `65` files changed, `+29,611 / -962` lines) — verified **`14/14` Fast Delta Gate PASS in `74.38s`** (`113/113 WIRED_LIVE`, `0` anti-theater, `1,072` hygiene files `0` findings, `immutable_rails` `32/32`, `status` `237.86ms`) and **`SingularityArena` `13/13 = 100%` PASS** (`Domain 1` `0.800 → 1.000`, `d2_memory_rollup_rps` `1742.56 → 2160.27 rec/s` `+24%`, `0` Visual FP/FN).
+
+| PR | Commit | What Changed |
+| :---: | :---: | :--- |
+| **`#1696`** | `41fe18e` | **Sleep Consolidation & Living Brain Engine (`#1668/#1670-#1673`):** Auto-graveyard antibody injection, cognitive-trace to `$0` SmartScript mining, GEPA evolving specialization overlays, watch/shift compaction, and post-release sleep consolidation. |
+| **`#1716`** | `7a5ae82` | **Always-On CI Invariants & Bus/Hook Hardening (`#1682/#1663/#1679/#1685/#1686`):** Pinned invariants in `fast-gate-static`, `<9s` parallel `$0` `pre-pr-verify` SmartScript, `#1663` bus watch leak cure, `#1679` Mode A L3 sync, and CoS / RED rotation guard ergonomics. |
+| **`#1713`** | `e629398` | **Auto-CUL Visual PR Gate & Light-Mode SVGs (`#1683/#1689-#1691`):** Auto-CUL Visual PR Gate, sub-200ms hosted Jev API (`jev-1.16.0`) pre-PR triage, and Light-Mode SVG polish across `assets/`. |
+| **`#1717`** | `b2df265` | **Frontier RepoGraph Wave Planner & Patch Tournament (`#1692/#1694/#1695`):** Co-change Disjoint Wave Planner (`464ms`, `0` overlaps) and Box-A/Box-Z Speculative Patch Tournament (`6.43×` speedup). |
+| **`#1719`** | `8571a1f` | **Wave 6-4 Crucible Bug Eradication & Telemetry (`#1684/#1675-#1678/#1680`):** Linked-worktree `.ops/` inheritance, CRLF SmartScripts integrity, `memory_rollup` tiny-cap & proxy, nested polyglot detection & wheel-safe `worktree_gc`, `gh_board` polish, and truthful hosted Jev API `cost_usd_est` + `$0` SmartScripts telemetry in `fractalpus/status_reader.py`. |
+| **`#1744`** | `b5ca362` | **Bare-Import Static Gate & Jev Wording Hygiene (`#1739`):** Pinned `tests/test_no_bare_scripts_import.py` into `fast-gate-static` & `pre-pr-verify` SmartScript and scrubbed legacy wording across `scripts/org_vitals.py`, `docs/JEV-*.md`, and `assets/fractalpus-cul-animated.svg`. |
+| **`#1752`** | `4988358` | **Thread-Safe Sibling Loader (`#1748`):** Process-wide per-key `threading.RLock` registry in `scripts/_sibling_loader.py` eliminating the parallel `sys.modules` race in `capabilities --verify-live` (`SingularityArena` Domain 1 `0.800 → 1.000`). |
+
+### `v3.2.0` — Wave 5 & README Mega Overhaul
 
 Wave 5 + README Mega Overhaul (`8` merged PRs, `917d9c4..572799f`, `90` files changed, `+29,652 / -3,233` lines) — verified **`14/14` Fast Delta Gate PASS in `65.71s`** (`104/104 WIRED_LIVE`, `0` anti-theater, `1,040` hygiene files `0` findings, `status` `184.26ms`) and **`SingularityArena` `13/13 = 100%` PASS** (`29.77s → 28.35s`, `d1_status_median_ms` `381.09 → 289.31ms`).
 
@@ -183,7 +197,7 @@ SemVer-major foundation (`17` merged PRs `#1513`–`#1563`, `540` files, `+112,8
 | **SemVer-Major Borax Purge** | Deleted the unused localhost UI (`-5,458 LOC`), purged `20` legacy shims and `13` `test_only` scripts, cut prod Python modules **`205 → 178` (`-27`)** while growing tests **`386 → 413` (`+27`)**, restoring **`99/99 WIRED_LIVE`** and **`0` anti-theater findings**. |
 | **Clean-Room UX & Unified CLI** | `59` AST-verified top-level commands, pure-stdlib zero-dep wheel (`dependencies = []`, Python `>= 3.10`), `12` SHA-256-synced hooks (`hooks.json`), ReDoS-hardened spooling (`53.4s → 15.2ms`), and strict `--live` clean-room acceptance. |
 
-> Full release-by-release ledger (`v1.0.0` – `v3.2.0`): [`CHANGELOG.md`](CHANGELOG.md).
+> Full release-by-release ledger (`v1.0.0` – `v3.3.0`): [`CHANGELOG.md`](CHANGELOG.md).
 
 ---
 
@@ -289,6 +303,28 @@ MAX CUL pairs a native **Rust DXGI Windows runtime** (`crates/fractalpus-cul/`) 
   - **Tier 3 (budget-gated):** Escalates changed ROIs to `JevVisualPyramid` only when confidence falls below threshold and `paid_budget_usd > 0.0`.
 - **Playwright/CDP Multi-Tab Browser QA & `fractalpus cul web-rag`:** `scripts/cul_multitab_cli.py` and `fractalpus/cul/cdp_channel.py` run parallel isolated browser lanes with XSS-escaped static reports and `.proof.json` receipts. `fractalpus cul web-rag` (`scripts/cul_web_rag.py`) chains `cul_url_guard.py` → `cul_http_fetcher.py` → `cul_web_rag_router.py` → `cul_jev_parser.py` inside `[UNTRUSTED_WEB_CONTENT]` data fences.
 - **SSRF `exit 2` & Atomic Kill-Switch:** `scripts/cul_url_guard.py` hard-blocks private, loopback, and cloud-metadata IPs (`BLOCKED_SSRF`, `exit 2`), honors `robots.txt`, and halts immediately on `BLOCKED_BY_CAPTCHA` (never bypassing anti-bot gates). `fractalpus cul kill-switch engage` writes `.ops/cul_kill_switch` (`exit 2`, `"abstained": true`).
+
+#### Project Ghost Hands (`MAX CUL v4`) — 40,000x Universal Computer Use (ANY App via Keyboard & Mouse)
+
+Project Ghost Hands is **not just for browsers** — it operates **ANY program that can run on a computer and be driven with a keyboard or mouse**: IDEs, CAD/3D suites (Blender, Unity), audio/video/creative apps, Excel/Office, games/canvas/DirectX apps (even with zero accessibility tree, via `$0` local `<15ms` DXGI/PrintWindow → `<200ms` hosted `jev-1.16.0` System-1 Vision API), native Win32/Electron/Qt tools, and OS dialogs. Core universal primitives (`computer_do`, `desktop_do`, `act_universal`, and `browse_swarm`) drive real OS desktops and apps with zero focus steal, with hyper-parallel `8–32` tab real Chrome/Edge swarms as one powerful surface among all computer software.
+
+<p align="center">
+  <img src="assets/ghost-in-the-shell-swarm-hands.jpg" alt="Project Ghost Hands — Cybernetic multi-fingered swarm hands inspired by Ghost in the Shell operating ANY app a human can run via real keyboard and mouse at 40,000x parallel speed with zero focus steal" width="560" /><br />
+  <sub><em>Inspired by Ghost in the Shell — true full-computer actuation across ANY app a human can run via real keyboard &amp; mouse, with zero focus steal.</em></sub>
+</p>
+
+<p align="center">
+  <img src="assets/ghost-hands-40000x-animated.svg" alt="Project Ghost Hands (MAX CUL v4) 40,000x architecture: universal full-computer actuation across ANY app (IDEs, CAD/3D, Creative, Office, DirectX/Games, Win32/Electron/Qt), 3-Tier Desktop Matrix, Autonomic Tier A/B Safety Gate, and Dual-Mode 8-32 Tab Real Chrome/Edge Swarm" width="100%" />
+</p>
+
+| Pillar | Runtime Surface & Primitives | Safety & Autonomy |
+| :--- | :--- | :--- |
+| **Universal Full-Computer Actuation (ANY App)** | `computer_do` / `act_universal` across IDEs, CAD/3D (Blender, Unity), A/V creative, Excel/Office, DirectX/games, Win32/Electron/Qt, and OS dialogs via real mouse, drag, scroll, chords, key-holds & Unicode. | Works even with zero accessibility tree (`$0` local `UIA` / `<15ms` DXGI → `<200ms` hosted `jev-1.16.0` System-1 Vision API). |
+| **3-Tier Desktop Matrix** | `desktop_do` across `isolated_hdesk` silent Win32 desktops, `watchable_vd` (`Desktop 2..N`, `Win+Ctrl+Right`), and preemptible `foreground_copilot`. | `focus_stolen = 0` on silent/virtual lanes; foreground yields immediately on human input. |
+| **Autonomic Tier A/B Safety Gate** | `TIER_A_AUTONOMOUS` ON by default across any desktop app, local/staging E2E, and research. | Fail-closed per-lane `TIER_B_HUMAN_CONFIRM` pause (payments, posts, prod deletes, login/CAPTCHA; sibling lanes keep flying) + `.ops/cul_kill_switch`. |
+| **Dual-Mode Real Chrome/Edge Swarm** | `browse_swarm` (one surface among all apps): live signed-in `Fractalpus Swarm` tab groups over local CDP + persistent headed profile (`8–32` tabs). | `focus_stolen = 0`, `[UNTRUSTED_WEB_CONTENT]` data fence, strict anti-bypass. |
+
+> Full architecture, CLI, and Tier A/B policy guide: [docs/GHOST-HANDS-CUL.md](docs/GHOST-HANDS-CUL.md).
 
 ---
 
@@ -513,7 +549,7 @@ Fractalpus grew from two `@joshpdev` founder insights — **¿Por Qué No Los Do
 Exhaustive CLI, skill, PCP matrix, configuration, experiment ledger, and verification tables live in collapsed vaults below so the main scroll stays tight while 100% of machine-checked documentation remains intact and searchable.
 
 <details>
-<summary><strong>59-Command Unified CLI Reference (<code>v3.2.0</code>)</strong> — grouped by workflow (AST-verified against <code>scripts/fractalpus_cli.py</code>)</summary>
+<summary><strong>59-Command Unified CLI Reference (<code>v3.3.0</code>)</strong> — grouped by workflow (AST-verified against <code>scripts/fractalpus_cli.py</code>)</summary>
 
 Common high-signal invocations: `fractalpus init --auto` · `fractalpus upgrade --all-repos` · `fractalpus board pr-closes` · `fractalpus bus status --tree` · `fractalpus models set --l3 <model> --l3-subagent <model>` · `fractalpus fleet list` · `fractalpus metrics`.
 
@@ -524,8 +560,8 @@ Common high-signal invocations: `fractalpus init --auto` · `fractalpus upgrade 
 | `fractalpus init` | `[repo_dir]`, `--auto`, `--interactive`, `--project`, `--mission`, `--github-repo`, `--worktree-root`, `--ops-runtime-dir`, `--preset`, `--codex-hooks`, `--airgap`, `--bootstrap-main`, `--force` *(alias: `fractalpus init-org`)* | Stamp `.ops/` (incl. `.ops/fractalpus.lock.json`), `AGENTS.md`, and optional `.codex/` hooks (`init --auto` auto-detects repo defaults) |
 | `fractalpus onboard` | `[repo_dir]`, `--auto`, `--json` | Guided repository onboarding and readiness checks |
 | `fractalpus install` | `--target <dir>`, `--mode symlink\|junction\|copy`, `--force` | Link or copy Fractalpus into the Antigravity plugins directory |
-| `fractalpus status` | `--repo <dir>`, `--json` | Inspect plugin version (`3.2.0`), install mode/target, repo schema, and legacy conflicts |
-| `fractalpus v3-status` | `[--json]` | Fast `v3.2.0` status summary via `fractalpus.status_reader` |
+| `fractalpus status` | `--repo <dir>`, `--json` | Inspect plugin version (`3.3.0`), install mode/target, repo schema, and legacy conflicts |
+| `fractalpus v3-status` | `[--json]` | Fast `v3.3.0` status summary via `fractalpus.status_reader` |
 | `fractalpus preset` | `[name]`, `--list`, `--repo <dir>`, `--config <path>` | List or apply `balanced`, `budget-fast`, or `frontier-heavy` presets from `examples/` |
 | `fractalpus top` | `--ops-dir <dir>`, `--json` | Live ASCII tree of active agent conversations (`org_bus_supervisor.py`) |
 
@@ -602,7 +638,7 @@ Common high-signal invocations: `fractalpus init --auto` · `fractalpus upgrade 
 | `fractalpus models` | `set` (`--l0`, `--l1`, `--l2`, `--l3`, `--l3-subagent`, `--worker`, `--ban`), `show` | Inspect or atomically update model tiers, overrides, and bans |
 | `fractalpus gear` | `show\|set <eco\|cruise\|high\|overdrive>`, `--scope`, `--min-gear`, `--max-gear`, `--override` | Inspect or set automatic transmission gears ([`docs/GEAR_SHIFTING.md`](docs/GEAR_SHIFTING.md)) |
 | `fractalpus doctor` | `--repo <dir>`, `--json`, `--fix` | Validate config, `git`, `gh` CLI, hooks, repo state, and advisory vitals (`--fix` repairs drift) |
-| `fractalpus v3-doctor` | `--fix`, `--json` | `v3.2.0` health and readiness diagnostics via `fractalpus.doctor` |
+| `fractalpus v3-doctor` | `--fix`, `--json` | `v3.3.0` health and readiness diagnostics via `fractalpus.doctor` |
 | `fractalpus capabilities` | `[--repo <dir>]`, `--verify-live`, `--json`, `--out <path>` | Machine-readable CLI & runtime capability manifest (`--out` writes UTF-8 without BOM) |
 | `fractalpus live-probes` | `[--json]` | Run live capability probes via `fractalpus.live_probes` |
 | `fractalpus metrics` | `--ops-dir <dir>`, `--json`, `--markdown`, `--out <path>` | Aggregate empirical cross-wave RSI telemetry from ops artifacts |
@@ -706,7 +742,7 @@ Keep `.ops/fractalpus.json` portable for public repos (set `github.repo` or let 
 | `budget-fast` | [`examples/preset-budget-fast.json`](examples/preset-budget-fast.json) | `neon-medium` / `helium-high` / `helium-medium` / `helium-medium` / `helium-medium` | High-throughput refactors, sweeps, and migrations |
 | `frontier-heavy` | [`examples/preset-frontier-heavy.json`](examples/preset-frontier-heavy.json) | `neon-high` / `neon-high` / `neon-medium` / `helium-high` / `helium-high` | Architecture redesigns, proofs, and root-cause forensics (`peer_sniper_effort: "xhigh"`) |
 
-**Self-Contained Packaging:** `fractalpus-3.2.0-py3-none-any.whl` is a zero-dependency pure Python `>=3.10` stdlib wheel (`dependencies = []`) bundling plugin assets and hooks inside `_plugin_root/` (for `SessionStart` auto-sync) and shared data files under `share/fractalpus/` — including `assets/logo.svg` &rarr; `share/fractalpus/assets/logo.svg`.
+**Self-Contained Packaging:** `fractalpus-3.3.0-py3-none-any.whl` is a zero-dependency pure Python `>=3.10` stdlib wheel (`dependencies = []`) bundling plugin assets and hooks inside `_plugin_root/` (for `SessionStart` auto-sync) and shared data files under `share/fractalpus/` — including `assets/logo.svg` &rarr; `share/fractalpus/assets/logo.svg`.
 
 </details>
 
@@ -825,9 +861,9 @@ Every `.py` file live on disk under `scripts/` (benchmark runners live separatel
 
 ## Contributing & Join the Builders
 
-Fractalpus builds itself with `v3.2.0` — run it on real repositories, file honest friction reports, and help sharpen `v3.x`.
+Fractalpus builds itself with `v3.3.0` — run it on real repositories, file honest friction reports, and help sharpen `v3.x`.
 
-- **Real-repo dogfooding:** Install `v3.2.0`, run `fractalpus init --auto` on a real project, and [open an issue](https://github.com/josh-p-dev/Fractalpus/issues) for anything rough, confusing, or silently wrong.
+- **Real-repo dogfooding:** Install `v3.3.0`, run `fractalpus init --auto` on a real project, and [open an issue](https://github.com/josh-p-dev/Fractalpus/issues) for anything rough, confusing, or silently wrong.
 - **Cross-OS hooks & ergonomics:** Windows PowerShell, macOS, and Linux edge cases across `hooks/`, `install`, `upgrade`, linked worktrees, and CLI output.
 - **MAX CUL & Jev recipes:** Practical visual QA gates, `jev` System-1 tile/gate recipes, and deterministic replay fixtures.
 - **Verification & anti-theater rigor:** Minimal repros, regression tests, and mutation checks that expose hollow passes.

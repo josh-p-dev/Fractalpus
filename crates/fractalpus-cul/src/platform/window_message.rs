@@ -8,9 +8,20 @@ use crate::world_state::{
 
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;
+pub const WM_CHAR: u32 = 0x0102;
 pub const WM_LBUTTONDOWN: u32 = 0x0201;
 pub const WM_LBUTTONUP: u32 = 0x0202;
+pub const WM_LBUTTONDBLCLK: u32 = 0x0203;
+pub const WM_RBUTTONDOWN: u32 = 0x0204;
+pub const WM_RBUTTONUP: u32 = 0x0205;
+pub const WM_MBUTTONDOWN: u32 = 0x0207;
+pub const WM_MBUTTONUP: u32 = 0x0208;
+pub const WM_MOUSEWHEEL: u32 = 0x020A;
+pub const WM_MOUSEHWHEEL: u32 = 0x020E;
 pub const MK_LBUTTON: usize = 0x0001;
+pub const MK_RBUTTON: usize = 0x0002;
+pub const MK_MBUTTON: usize = 0x0010;
+pub const WHEEL_DELTA: i16 = 120;
 pub const SEND_MESSAGE_TIMEOUT_MS: u32 = 1_000;
 
 /// Format a bounded `SendMessageTimeoutW` failure/timeout error.
@@ -63,18 +74,49 @@ pub enum WindowMessageAction {
         x: i32,
         y: i32,
     },
+    RightClick {
+        x: i32,
+        y: i32,
+    },
+    MiddleClick {
+        x: i32,
+        y: i32,
+    },
+    DoubleClick {
+        x: i32,
+        y: i32,
+    },
+    WheelScroll {
+        x: i32,
+        y: i32,
+        delta: i16,
+        horizontal: bool,
+    },
     Key {
         vk: u16,
         scan_code: u8,
         extended: bool,
     },
+    KeyDown {
+        vk: u16,
+        scan_code: u8,
+        extended: bool,
+    },
+    KeyUp {
+        vk: u16,
+        scan_code: u8,
+        extended: bool,
+    },
+    TextBurst {
+        text: String,
+    },
 }
 
 /// Encode a cursor-free window-message action into its Win32 message sequence.
 pub fn encode_action(action: &WindowMessageAction) -> Vec<EncodedWindowMessage> {
-    match *action {
+    match action {
         WindowMessageAction::Click { x, y } => {
-            let lparam = pack_client_coords(x, y);
+            let lparam = pack_client_coords(*x, *y);
             vec![
                 EncodedWindowMessage {
                     msg: WM_LBUTTONDOWN,
@@ -88,71 +130,290 @@ pub fn encode_action(action: &WindowMessageAction) -> Vec<EncodedWindowMessage> 
                 },
             ]
         }
+        WindowMessageAction::RightClick { x, y } => {
+            let lparam = pack_client_coords(*x, *y);
+            vec![
+                EncodedWindowMessage {
+                    msg: WM_RBUTTONDOWN,
+                    wparam: MK_RBUTTON,
+                    lparam,
+                },
+                EncodedWindowMessage {
+                    msg: WM_RBUTTONUP,
+                    wparam: 0,
+                    lparam,
+                },
+            ]
+        }
+        WindowMessageAction::MiddleClick { x, y } => {
+            let lparam = pack_client_coords(*x, *y);
+            vec![
+                EncodedWindowMessage {
+                    msg: WM_MBUTTONDOWN,
+                    wparam: MK_MBUTTON,
+                    lparam,
+                },
+                EncodedWindowMessage {
+                    msg: WM_MBUTTONUP,
+                    wparam: 0,
+                    lparam,
+                },
+            ]
+        }
+        WindowMessageAction::DoubleClick { x, y } => {
+            let lparam = pack_client_coords(*x, *y);
+            vec![
+                EncodedWindowMessage {
+                    msg: WM_LBUTTONDOWN,
+                    wparam: MK_LBUTTON,
+                    lparam,
+                },
+                EncodedWindowMessage {
+                    msg: WM_LBUTTONUP,
+                    wparam: 0,
+                    lparam,
+                },
+                EncodedWindowMessage {
+                    msg: WM_LBUTTONDBLCLK,
+                    wparam: MK_LBUTTON,
+                    lparam,
+                },
+                EncodedWindowMessage {
+                    msg: WM_LBUTTONUP,
+                    wparam: 0,
+                    lparam,
+                },
+            ]
+        }
+        WindowMessageAction::WheelScroll {
+            x,
+            y,
+            delta,
+            horizontal,
+        } => {
+            let msg = if *horizontal {
+                WM_MOUSEHWHEEL
+            } else {
+                WM_MOUSEWHEEL
+            };
+            vec![EncodedWindowMessage {
+                msg,
+                wparam: ((*delta as u16 as usize) << 16),
+                lparam: pack_client_coords(*x, *y),
+            }]
+        }
         WindowMessageAction::Key {
             vk,
             scan_code,
             extended,
         } => {
-            let wparam = vk as usize;
+            let wparam = *vk as usize;
             vec![
                 EncodedWindowMessage {
                     msg: WM_KEYDOWN,
                     wparam,
-                    lparam: pack_key_lparam(1, scan_code, extended, false, false),
+                    lparam: pack_key_lparam(1, *scan_code, *extended, false, false),
                 },
                 EncodedWindowMessage {
                     msg: WM_KEYUP,
                     wparam,
-                    lparam: pack_key_lparam(1, scan_code, extended, true, true),
+                    lparam: pack_key_lparam(1, *scan_code, *extended, true, true),
                 },
             ]
         }
+        WindowMessageAction::KeyDown {
+            vk,
+            scan_code,
+            extended,
+        } => vec![EncodedWindowMessage {
+            msg: WM_KEYDOWN,
+            wparam: *vk as usize,
+            lparam: pack_key_lparam(1, *scan_code, *extended, false, false),
+        }],
+        WindowMessageAction::KeyUp {
+            vk,
+            scan_code,
+            extended,
+        } => vec![EncodedWindowMessage {
+            msg: WM_KEYUP,
+            wparam: *vk as usize,
+            lparam: pack_key_lparam(1, *scan_code, *extended, true, true),
+        }],
+        WindowMessageAction::TextBurst { text } => {
+            let lparam = pack_key_lparam(1, 0, false, false, false);
+            text.encode_utf16()
+                .map(|unit| EncodedWindowMessage {
+                    msg: WM_CHAR,
+                    wparam: unit as usize,
+                    lparam,
+                })
+                .collect()
+        }
     }
+}
+
+fn parse_xy(
+    rest: &str,
+    err_pair: &'static str,
+    err_x: &'static str,
+    err_y: &'static str,
+) -> Result<(i32, i32), PlatformError> {
+    let (x_str, y_str) = rest
+        .split_once(',')
+        .ok_or(PlatformError::PermissionDenied(err_pair))?;
+    let x = x_str
+        .trim()
+        .parse::<i32>()
+        .map_err(|_| PlatformError::PermissionDenied(err_x))?;
+    let y = y_str
+        .trim()
+        .parse::<i32>()
+        .map_err(|_| PlatformError::PermissionDenied(err_y))?;
+    Ok((x, y))
+}
+
+fn parse_wheel(
+    rest: &str,
+    horizontal: bool,
+) -> Result<WindowMessageAction, PlatformError> {
+    let mut parts = rest.split(',');
+    let x_str = parts
+        .next()
+        .ok_or(PlatformError::PermissionDenied("invalid_window_message_wheel"))?;
+    let y_str = parts
+        .next()
+        .ok_or(PlatformError::PermissionDenied("invalid_window_message_wheel"))?;
+    let delta_str = parts
+        .next()
+        .ok_or(PlatformError::PermissionDenied("invalid_window_message_wheel"))?;
+    if parts.next().is_some() {
+        return Err(PlatformError::PermissionDenied(
+            "invalid_window_message_wheel_extra",
+        ));
+    }
+    let x = x_str
+        .trim()
+        .parse::<i32>()
+        .map_err(|_| PlatformError::PermissionDenied("invalid_window_message_wheel_x"))?;
+    let y = y_str
+        .trim()
+        .parse::<i32>()
+        .map_err(|_| PlatformError::PermissionDenied("invalid_window_message_wheel_y"))?;
+    let delta = delta_str
+        .trim()
+        .parse::<i16>()
+        .map_err(|_| PlatformError::PermissionDenied("invalid_window_message_wheel_delta"))?;
+    Ok(WindowMessageAction::WheelScroll {
+        x,
+        y,
+        delta,
+        horizontal,
+    })
+}
+
+fn parse_key_spec(rest: &str) -> Result<(u16, u8), PlatformError> {
+    let mut parts = rest.split(':');
+    let vk = parts
+        .next()
+        .ok_or(PlatformError::PermissionDenied("invalid_window_message_key"))?
+        .trim()
+        .parse::<u16>()
+        .map_err(|_| PlatformError::PermissionDenied("invalid_window_message_vk"))?;
+    let scan_code = match parts.next() {
+        Some(s) => s
+            .trim()
+            .parse::<u8>()
+            .map_err(|_| PlatformError::PermissionDenied("invalid_window_message_scan_code"))?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return Err(PlatformError::PermissionDenied(
+            "invalid_window_message_key_extra",
+        ));
+    }
+    Ok((vk, scan_code))
 }
 
 /// Parse an `ActionRequest::kind` string into a `WindowMessageAction`.
 ///
 /// Supported formats:
 /// - `"click:<x>,<y>"`
+/// - `"right_click:<x>,<y>"`
+/// - `"middle_click:<x>,<y>"`
+/// - `"double_click:<x>,<y>"`
+/// - `"wheel:<x>,<y>,<delta>"`
+/// - `"hwheel:<x>,<y>,<delta>"`
 /// - `"key:<vk>"` or `"key:<vk>:<scan_code>"`
+/// - `"key_down:<vk>"` or `"key_down:<vk>:<scan_code>"`
+/// - `"key_up:<vk>"` or `"key_up:<vk>:<scan_code>"`
+/// - `"text:<utf8>"` (verbatim, untrimmed)
 pub fn parse_action_kind(kind: &str) -> Result<WindowMessageAction, PlatformError> {
     if let Some(rest) = kind.strip_prefix("click:") {
-        let (x_str, y_str) = rest
-            .split_once(',')
-            .ok_or(PlatformError::PermissionDenied(
-                "invalid_window_message_click",
-            ))?;
-        let x = x_str
-            .trim()
-            .parse::<i32>()
-            .map_err(|_| PlatformError::PermissionDenied("invalid_window_message_click_x"))?;
-        let y = y_str
-            .trim()
-            .parse::<i32>()
-            .map_err(|_| PlatformError::PermissionDenied("invalid_window_message_click_y"))?;
+        let (x, y) = parse_xy(
+            rest,
+            "invalid_window_message_click",
+            "invalid_window_message_click_x",
+            "invalid_window_message_click_y",
+        )?;
         return Ok(WindowMessageAction::Click { x, y });
     }
+    if let Some(rest) = kind.strip_prefix("right_click:") {
+        let (x, y) = parse_xy(
+            rest,
+            "invalid_window_message_right_click",
+            "invalid_window_message_right_click_x",
+            "invalid_window_message_right_click_y",
+        )?;
+        return Ok(WindowMessageAction::RightClick { x, y });
+    }
+    if let Some(rest) = kind.strip_prefix("middle_click:") {
+        let (x, y) = parse_xy(
+            rest,
+            "invalid_window_message_middle_click",
+            "invalid_window_message_middle_click_x",
+            "invalid_window_message_middle_click_y",
+        )?;
+        return Ok(WindowMessageAction::MiddleClick { x, y });
+    }
+    if let Some(rest) = kind.strip_prefix("double_click:") {
+        let (x, y) = parse_xy(
+            rest,
+            "invalid_window_message_double_click",
+            "invalid_window_message_double_click_x",
+            "invalid_window_message_double_click_y",
+        )?;
+        return Ok(WindowMessageAction::DoubleClick { x, y });
+    }
+    if let Some(rest) = kind.strip_prefix("wheel:") {
+        return parse_wheel(rest, false);
+    }
+    if let Some(rest) = kind.strip_prefix("hwheel:") {
+        return parse_wheel(rest, true);
+    }
+    if let Some(rest) = kind.strip_prefix("text:") {
+        return Ok(WindowMessageAction::TextBurst {
+            text: rest.to_string(),
+        });
+    }
     if let Some(rest) = kind.strip_prefix("key:") {
-        let mut parts = rest.split(':');
-        let vk = parts
-            .next()
-            .ok_or(PlatformError::PermissionDenied("invalid_window_message_key"))?
-            .trim()
-            .parse::<u16>()
-            .map_err(|_| PlatformError::PermissionDenied("invalid_window_message_vk"))?;
-        let scan_code = match parts.next() {
-            Some(s) => s
-                .trim()
-                .parse::<u8>()
-                .map_err(|_| PlatformError::PermissionDenied("invalid_window_message_scan_code"))?,
-            None => 0,
-        };
-        if parts.next().is_some() {
-            return Err(PlatformError::PermissionDenied(
-                "invalid_window_message_key_extra",
-            ));
-        }
+        let (vk, scan_code) = parse_key_spec(rest)?;
         return Ok(WindowMessageAction::Key {
+            vk,
+            scan_code,
+            extended: false,
+        });
+    }
+    if let Some(rest) = kind.strip_prefix("key_down:") {
+        let (vk, scan_code) = parse_key_spec(rest)?;
+        return Ok(WindowMessageAction::KeyDown {
+            vk,
+            scan_code,
+            extended: false,
+        });
+    }
+    if let Some(rest) = kind.strip_prefix("key_up:") {
+        let (vk, scan_code) = parse_key_spec(rest)?;
+        return Ok(WindowMessageAction::KeyUp {
             vk,
             scan_code,
             extended: false,
@@ -240,6 +501,9 @@ impl WindowMessageAdapter {
         let mut dispatched = Vec::with_capacity(encoded.len());
 
         for item in encoded {
+            if self.kill_switch.is_engaged() {
+                return Err(DispatchError::KillSwitchEngaged);
+            }
             if !self.dry_run {
                 send_win32_message(
                     surface_id.0,

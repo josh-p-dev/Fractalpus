@@ -170,3 +170,10 @@ def test_summary_json_isolated_mode_subprocess(tmp_path: Path) -> None:
         "worker_model",
     }
     assert isinstance(data["overrides_count"], int)
+
+
+def test_fallback_defaults_adaptive_topology_parity() -> None:
+    cfg = json.loads((_REPO_ROOT / "fractalpus.config.json").read_text(encoding="utf-8"))
+    expected = {"sniper_max_files": 10, "direct_l1_cos_ops": True}
+    assert config_loader._FALLBACK_DEFAULTS["adaptive_topology"] == expected
+    assert config_loader._FALLBACK_DEFAULTS["adaptive_topology"] == cfg["adaptive_topology"]

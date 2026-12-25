@@ -104,15 +104,41 @@ def test_preinvocation_reminder_shows_both_paths_for_l1_and_l2(tmp_path: Path) -
     r_l1 = guard.handle_payload({"cwd": str(tmp_path), "level": "L1", "invocationNum": 0})
     msg_l1 = r_l1["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert msg_l1 == (
-        "[FRACTAL-TOPOLOGY GUARD] L1 | GREEN | >=4 files: launch-one --level L2 | "
-        "1-3 files: launch-sniper --sniper-file <f>"
+        "[FRACTAL-TOPOLOGY GUARD] L1 | GREEN | >=11 files: launch-one --level L2 | "
+        "1-10 files: launch-sniper --sniper-file <f>"
     )
 
     r_l2 = guard.handle_payload({"cwd": str(tmp_path), "level": "L2", "invocationNum": 0})
     msg_l2 = r_l2["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert msg_l2 == (
-        "[FRACTAL-TOPOLOGY GUARD] L2 | GREEN | >=4 files: launch-one --level L3 | "
-        "1-3 files: launch-sniper --sniper-file <f>"
+        "[FRACTAL-TOPOLOGY GUARD] L2 | GREEN | >=11 files: launch-one --level L3 | "
+        "1-10 files: launch-sniper --sniper-file <f>"
+    )
+
+
+@pytest.mark.parametrize("section", ["topology", "adaptive_topology"])
+def test_preinvocation_pulse_honors_custom_sniper_max_files(tmp_path: Path, section: str) -> None:
+    import json
+
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    (ops_dir / "fractalpus.json").write_text(
+        json.dumps({section: {"sniper_max_files": 4}}),
+        encoding="utf-8",
+    )
+
+    r_l1 = guard.handle_payload({"cwd": str(tmp_path), "level": "L1", "invocationNum": 0})
+    msg_l1 = r_l1["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert msg_l1 == (
+        "[FRACTAL-TOPOLOGY GUARD] L1 | GREEN | >=5 files: launch-one --level L2 | "
+        "1-4 files: launch-sniper --sniper-file <f>"
+    )
+
+    r_l2 = guard.handle_payload({"cwd": str(tmp_path), "level": "L2", "invocationNum": 0})
+    msg_l2 = r_l2["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert msg_l2 == (
+        "[FRACTAL-TOPOLOGY GUARD] L2 | GREEN | >=5 files: launch-one --level L3 | "
+        "1-4 files: launch-sniper --sniper-file <f>"
     )
 
 

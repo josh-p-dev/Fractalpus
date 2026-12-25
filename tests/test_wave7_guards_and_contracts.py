@@ -45,7 +45,7 @@ import pcp_engine  # noqa: E402
 import pcp_recovery_hook as hook  # noqa: E402
 
 SHA = "a" * 64
-PULSE_L2 = "[FRACTAL-TOPOLOGY GUARD] L2 | GREEN | >=4 files: launch-one --level L3 | 1-3 files: launch-sniper --sniper-file <f>"
+PULSE_L2 = "[FRACTAL-TOPOLOGY GUARD] L2 | GREEN | >=11 files: launch-one --level L3 | 1-10 files: launch-sniper --sniper-file <f>"
 
 
 @pytest.fixture(autouse=True)
@@ -525,7 +525,7 @@ class TestPreInvocationPulse:
             {"cwd": str(repo), "level": "L1", "invocationNum": 0},
             cwd=repo,
         )
-        assert _msg(res) == "[FRACTAL-TOPOLOGY GUARD] L1 | GREEN | >=4 files: launch-one --level L2 | 1-3 files: launch-sniper --sniper-file <f>"
+        assert _msg(res) == "[FRACTAL-TOPOLOGY GUARD] L1 | GREEN | >=11 files: launch-one --level L2 | 1-10 files: launch-sniper --sniper-file <f>"
 
 
 # =========================================================================== 4. session_start

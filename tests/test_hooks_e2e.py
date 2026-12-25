@@ -547,7 +547,7 @@ class TestFractalTopologyGuard:
                 assert msg.startswith("[FRACTAL-TOPOLOGY GUARD] L0 | GREEN | delegate via fractalpus bus launch-one --level ")
             else:
                 assert msg == (
-                    "[FRACTAL-TOPOLOGY GUARD] L1 | GREEN | >=4 files: launch-one --level L2 | 1-3 files: launch-sniper --sniper-file <f>"
+                    "[FRACTAL-TOPOLOGY GUARD] L1 | GREEN | >=11 files: launch-one --level L2 | 1-10 files: launch-sniper --sniper-file <f>"
                 )
             assert "\n" not in msg
             assert rem["terminationBehavior"] == ""
@@ -570,7 +570,7 @@ class TestFractalTopologyGuard:
         })
         l2_pulse = l2_rem["injectSteps"][0]["systemMessage"]["systemMessage"]
         assert l2_pulse == (
-            "[FRACTAL-TOPOLOGY GUARD] L2 | GREEN | >=4 files: launch-one --level L3 | 1-3 files: launch-sniper --sniper-file <f>"
+            "[FRACTAL-TOPOLOGY GUARD] L2 | GREEN | >=11 files: launch-one --level L3 | 1-10 files: launch-sniper --sniper-file <f>"
         )
         assert "\n" not in l2_pulse
         l2_pc = fractal_topology_guard.handle_payload({

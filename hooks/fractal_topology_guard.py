@@ -2419,14 +2419,26 @@ def _is_post_compaction(payload: dict[str, Any]) -> bool:
     return False
 
 
-def _build_pre_invocation_pulse(level: str, pulse_msg: str = "") -> str:
+def _build_pre_invocation_pulse(
+    level: str,
+    pulse_msg: str = "",
+    *,
+    sniper_max_files: int = 10,
+) -> str:
     """Return a crisp single-line PreInvocation pulse (zero newlines)."""
+    cap = max(1, int(sniper_max_files))
     if level == "L0":
         base = "[FRACTAL-TOPOLOGY GUARD] L0 | GREEN | delegate via fractalpus bus launch-one --level L1"
     elif level == "L1":
-        base = "[FRACTAL-TOPOLOGY GUARD] L1 | GREEN | >=4 files: launch-one --level L2 | 1-3 files: launch-sniper --sniper-file <f>"
+        base = (
+            f"[FRACTAL-TOPOLOGY GUARD] L1 | GREEN | >={cap + 1} files: launch-one --level L2 | "
+            f"1-{cap} files: launch-sniper --sniper-file <f>"
+        )
     else:
-        base = "[FRACTAL-TOPOLOGY GUARD] L2 | GREEN | >=4 files: launch-one --level L3 | 1-3 files: launch-sniper --sniper-file <f>"
+        base = (
+            f"[FRACTAL-TOPOLOGY GUARD] L2 | GREEN | >={cap + 1} files: launch-one --level L3 | "
+            f"1-{cap} files: launch-sniper --sniper-file <f>"
+        )
     clean_pulse = " ".join(pulse_msg.splitlines()).strip() if pulse_msg else ""
     return f"{base} | {clean_pulse}" if clean_pulse else base
 
@@ -4434,7 +4446,7 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
             if pulse_msg:
                 msg = f"{msg}\n{pulse_msg}"
         else:
-            msg = _build_pre_invocation_pulse(level, pulse_msg)
+            msg = _build_pre_invocation_pulse(level, pulse_msg, sniper_max_files=sniper_max_files)
         return _advisory_response(
             msg,
             harness,
@@ -4466,7 +4478,7 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
             )
         if inv_num == 0:
             return _advisory_response(
-                _build_pre_invocation_pulse("L2"),
+                _build_pre_invocation_pulse("L2", sniper_max_files=sniper_max_files),
                 harness,
                 event_type=_hook_envelope.EventType.PRE_INVOCATION,
             )
@@ -4589,7 +4601,7 @@ def _run_self_test() -> int:
         # 9. PreInvocation 1-line pulse (invocationNum=0) & full reminder on postCompaction; invocationNum=1 or L3/worker -> {}
         for lvl, expected_pulse in (
             ("L0", "[FRACTAL-TOPOLOGY GUARD] L0 | GREEN | delegate via fractalpus bus launch-one --level L1"),
-            ("L1", "[FRACTAL-TOPOLOGY GUARD] L1 | GREEN | >=4 files: launch-one --level L2 | 1-3 files: launch-sniper --sniper-file <f>"),
+            ("L1", "[FRACTAL-TOPOLOGY GUARD] L1 | GREEN | >=11 files: launch-one --level L2 | 1-10 files: launch-sniper --sniper-file <f>"),
         ):
             r9 = handle_payload({"cwd": cwd, "level": lvl, "invocationNum": 0})
             msg9 = r9["injectSteps"][0]["systemMessage"]["systemMessage"]
@@ -4607,7 +4619,7 @@ def _run_self_test() -> int:
             "invocationNum": 0,
         })
         msg9_l2 = r9_l2["injectSteps"][0]["systemMessage"]["systemMessage"]
-        assert msg9_l2 == "[FRACTAL-TOPOLOGY GUARD] L2 | GREEN | >=4 files: launch-one --level L3 | 1-3 files: launch-sniper --sniper-file <f>", msg9_l2
+        assert msg9_l2 == "[FRACTAL-TOPOLOGY GUARD] L2 | GREEN | >=11 files: launch-one --level L3 | 1-10 files: launch-sniper --sniper-file <f>", msg9_l2
         assert "\n" not in msg9_l2, msg9_l2
         r9_l2_pc = handle_payload({
             "cwd": cwd,

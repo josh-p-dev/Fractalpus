@@ -112,6 +112,17 @@ def test_resolve_topology_allows_zero_soft_limit_and_rejects_negative_or_bool() 
     assert topo_pos["l2_direct_edit_soft_limit"] == 3
 
 
+def test_adaptive_topology_fallback_lockstep() -> None:
+    cfg = _load_json(CONFIG_PATH)
+
+    assert "adaptive_topology" in cfg
+    assert "adaptive_topology" in config_loader._FALLBACK_DEFAULTS
+    assert config_loader._FALLBACK_DEFAULTS["adaptive_topology"] == cfg["adaptive_topology"]
+    assert config_loader._FALLBACK_DEFAULTS["adaptive_topology"]["sniper_max_files"] == 10
+    assert config_loader._FALLBACK_DEFAULTS["adaptive_topology"]["direct_l1_cos_ops"] is True
+    assert "sniper_max_files" not in config_loader._FALLBACK_DEFAULTS["topology"]
+
+
 # ---------------------------------------------------------------------------
 # 2. Optional v1.4.0 config sections, schema, and typed resolvers
 # ---------------------------------------------------------------------------

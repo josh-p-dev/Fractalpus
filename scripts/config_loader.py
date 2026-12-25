@@ -215,6 +215,10 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
         "l2_direct_edit_soft_limit": 0,
         "l2_enforce_mode": "strict",
     },
+    "adaptive_topology": {
+        "sniper_max_files": 10,
+        "direct_l1_cos_ops": True,
+    },
     "antigravity_project_id": "",
     "planning": {
         "enabled": True,

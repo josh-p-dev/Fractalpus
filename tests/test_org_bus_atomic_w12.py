@@ -11,6 +11,7 @@ import json
 import sys
 import threading
 import time
+import types
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -42,6 +43,26 @@ def _isolate_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("ANTIGRAVITY_PROJECT_ID", raising=False)
 
 
+def _patch_pcp_engine(monkeypatch: pytest.MonkeyPatch, attr: str, value: Any) -> None:
+    """Patch pcp_engine across org_bus.pcp_engine, bare pcp_engine, and scripts.pcp_engine."""
+    seen: set[int] = set()
+    for mod in (getattr(org_bus, "pcp_engine", None), pcp_engine, sys.modules.get("scripts.pcp_engine")):
+        if mod is None or id(mod) in seen:
+            continue
+        seen.add(id(mod))
+        monkeypatch.setattr(mod, attr, value)
+
+
+def _patch_gh_board(monkeypatch: pytest.MonkeyPatch, attr: str, value: Any) -> None:
+    """Patch gh_board across org_bus.gh_board, bare gh_board, and scripts.gh_board."""
+    seen: set[int] = set()
+    for mod in (getattr(org_bus, "gh_board", None), gh_board, sys.modules.get("scripts.gh_board")):
+        if mod is None or id(mod) in seen:
+            continue
+        seen.add(id(mod))
+        monkeypatch.setattr(mod, attr, value)
+
+
 def _patch_launch_side_effects(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -65,7 +86,7 @@ def _patch_launch_side_effects(
         out.write_text(json.dumps(card), encoding="utf-8")
         return card, [out]
 
-    monkeypatch.setattr(pcp_engine, "mint_shift_card", _fake_mint_shift_card)
+    _patch_pcp_engine(monkeypatch, "mint_shift_card", _fake_mint_shift_card)
     monkeypatch.setattr(
         org_bus,
         "_index_shift_card_to_central_dir",
@@ -241,7 +262,7 @@ def test_org_bus_globs_may_overlap_delegates_to_gh_board(
         calls.append((pat_a, pat_b))
         return True
 
-    monkeypatch.setattr(gh_board, "globs_may_overlap", _spy)
+    _patch_gh_board(monkeypatch, "globs_may_overlap", _spy)
     assert org_bus.globs_may_overlap("a/*.py", "b/*.py") is True
     assert calls == [("a/*.py", "b/*.py")]
 
@@ -255,7 +276,7 @@ def test_org_bus_normalize_owned_glob_delegates_to_gh_board(
         calls.append(pattern)
         return "delegated.py"
 
-    monkeypatch.setattr(gh_board, "normalize_owned_glob", _spy)
+    _patch_gh_board(monkeypatch, "normalize_owned_glob", _spy)
     assert org_bus.normalize_owned_glob("raw.py") == "delegated.py"
     assert calls == ["raw.py"]
 
@@ -772,10 +793,10 @@ def test_cmd_link_forwards_replace_parent(
         seen_replace.append(replace_parent)
         return orig_builder(parent_id, child_id, replace_parent=replace_parent)
 
-    monkeypatch.setattr(gh_board, "resolve_repo", lambda r="": "org/repo")
-    monkeypatch.setattr(gh_board, "_get_issue_node", lambda repo, num: {"id": f"NODE-{num}", "number": num})
-    monkeypatch.setattr(gh_board, "build_add_subissue_mutation", _spy_builder)
-    monkeypatch.setattr(gh_board, "graphql", lambda q, v=None: {})
+    _patch_gh_board(monkeypatch, "resolve_repo", lambda r="": "org/repo")
+    _patch_gh_board(monkeypatch, "_get_issue_node", lambda repo, num: {"id": f"NODE-{num}", "number": num})
+    _patch_gh_board(monkeypatch, "build_add_subissue_mutation", _spy_builder)
+    _patch_gh_board(monkeypatch, "graphql", lambda q, v=None: {})
 
     ns = argparse.Namespace(repo="org/repo", epic=10, issue=20, replace_parent=replace_flag)
     assert gh_board.cmd_link(ns) == 0
@@ -828,9 +849,9 @@ def test_cmd_board_places_epic_and_mega_epic_under_active_epics_not_ready_queue(
             "url": "https://example.test/3",
         },
     ]
-    monkeypatch.setattr(gh_board, "resolve_repo", lambda r="": "org/repo")
-    monkeypatch.setattr(gh_board, "_load_org_config", lambda: {})
-    monkeypatch.setattr(gh_board, "run_gh", lambda cmd: json.dumps(issues))
+    _patch_gh_board(monkeypatch, "resolve_repo", lambda r="": "org/repo")
+    _patch_gh_board(monkeypatch, "_load_org_config", lambda: {})
+    _patch_gh_board(monkeypatch, "run_gh", lambda cmd: json.dumps(issues))
 
     ns = argparse.Namespace(repo="org/repo", format="md")
     assert gh_board.cmd_board(ns) == 0
@@ -930,13 +951,13 @@ def test_batch_launch_rejects_stale_reservation_token_without_overwriting_newer_
         [{"slot": "contested", "owned_globs": ["src/contested.py"]}],
     )
     mint_calls: list[str] = []
-    orig_mint = pcp_engine.mint_shift_card
+    orig_mint = org_bus.pcp_engine.mint_shift_card
 
     def _spy_mint(**kw: Any) -> tuple[dict[str, Any], list[Path]]:
         mint_calls.append(kw["conversation_id"])
         return orig_mint(**kw)
 
-    monkeypatch.setattr(pcp_engine, "mint_shift_card", _spy_mint)
+    _patch_pcp_engine(monkeypatch, "mint_shift_card", _spy_mint)
 
     def _fake_rpc(**kw: Any) -> tuple[dict[str, Any], str]:
         if kw["title"] == "Batch contested":
@@ -1157,7 +1178,7 @@ def test_batch_launch_isolates_shift_card_failures_across_siblings(
             {"slot": "card-ok", "owned_globs": ["b/*.py"]},
         ],
     )
-    orig_mint = pcp_engine.mint_shift_card
+    orig_mint = org_bus.pcp_engine.mint_shift_card
     attempted: list[str] = []
 
     def _flaky_mint(**kw: Any) -> tuple[dict[str, Any], list[Path]]:
@@ -1166,7 +1187,7 @@ def test_batch_launch_isolates_shift_card_failures_across_siblings(
             raise RuntimeError("mint exploded for card-fail")
         return orig_mint(**kw)
 
-    monkeypatch.setattr(pcp_engine, "mint_shift_card", _flaky_mint)
+    _patch_pcp_engine(monkeypatch, "mint_shift_card", _flaky_mint)
     monkeypatch.setattr(
         org_bus,
         "create_full_conversation",
@@ -1206,7 +1227,7 @@ def test_batch_launch_multiple_shift_card_failures_raise_combined_error(
     def _always_fail_mint(**kw: Any) -> tuple[dict[str, Any], list[Path]]:
         raise RuntimeError(f"boom {kw['slot']}")
 
-    monkeypatch.setattr(pcp_engine, "mint_shift_card", _always_fail_mint)
+    _patch_pcp_engine(monkeypatch, "mint_shift_card", _always_fail_mint)
     monkeypatch.setattr(
         org_bus,
         "create_full_conversation",
@@ -1398,3 +1419,188 @@ def test_batch_launch_runs_gh_fairness_checks_outside_manifest_lock(
     reserve_dt = org_bus._parse_reservation_utc(observed_reserve_utc[0])
     assert reserve_dt is not None
     assert reserve_dt >= gh_finished_at[0]
+
+
+# ---------------------------------------------------------------------------
+# 7. Regression tests for #1604 (omitted --repo-root) & #1601 (module aliasing)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("repo_root_val", ["", None])
+def test_cmd_launch_omitted_repo_root_uses_cwd_for_rsi_enrichment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    repo_root_val: str | None,
+) -> None:
+    """#1604: cmd_launch must not raise TypeError when --repo-root is '' or None."""
+    monkeypatch.chdir(tmp_path)
+    _patch_launch_side_effects(monkeypatch, tmp_path)
+
+    manifest_path = _make_batch_manifest(
+        tmp_path,
+        [{"slot": "no-root-lane", "owned_globs": ["src/a.py"]}],
+    )
+    captured: dict[str, Any] = {}
+
+    def _spy_enrich(**kw: Any) -> str:
+        captured.update(kw)
+        return str(kw["brief_text"])
+
+    monkeypatch.setattr(org_bus, "_enrich_brief_with_rsi", _spy_enrich)
+    monkeypatch.setattr(
+        org_bus,
+        "create_full_conversation",
+        lambda **kw: ({"id": "cid-no-root", "state": {"runState": "RUNNING"}}, "test-model-low"),
+    )
+
+    args = _make_batch_args(tmp_path, manifest_path)
+    args.repo_root = repo_root_val
+
+    assert org_bus.cmd_launch(args) == 0
+    assert "ops_dir" in captured
+    assert Path(captured["ops_dir"]).resolve() == (tmp_path / ".ops").resolve()
+    assert captured["repo_root"] is None or Path(captured["repo_root"]).resolve() == tmp_path.resolve()
+
+    data = _read_registry(manifest_path)
+    assert len(data["conversations"]) == 1
+    rec = data["conversations"][0]
+    assert rec["slot"] == "no-root-lane"
+    assert rec["conversation_id"] == "cid-no-root"
+    assert rec["status"] == "launched"
+
+
+def _install_aliased_pcp_engine(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
+    """Simulate non-editable install where org_bus.pcp_engine is a distinct module object."""
+    aliased = types.ModuleType("pcp_engine_aliased")
+    aliased.__dict__.update(pcp_engine.__dict__)
+    monkeypatch.setattr(org_bus, "pcp_engine", aliased)
+    assert org_bus.pcp_engine is not pcp_engine
+    return aliased
+
+
+def test_aliased_pcp_engine_patch_intercepts_stale_reservation_token(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1601: _patch_pcp_engine intercepts cmd_launch even when org_bus.pcp_engine is not pcp_engine."""
+    _install_aliased_pcp_engine(monkeypatch)
+    _patch_launch_side_effects(monkeypatch, tmp_path)
+    manifest_path = _make_batch_manifest(
+        tmp_path,
+        [{"slot": "contested", "owned_globs": ["src/contested.py"]}],
+    )
+    mint_calls: list[str] = []
+    orig_mint = org_bus.pcp_engine.mint_shift_card
+
+    def _spy_mint(**kw: Any) -> tuple[dict[str, Any], list[Path]]:
+        mint_calls.append(kw["conversation_id"])
+        return orig_mint(**kw)
+
+    _patch_pcp_engine(monkeypatch, "mint_shift_card", _spy_mint)
+
+    def _fake_rpc(**kw: Any) -> tuple[dict[str, Any], str]:
+        if kw["title"] == "Batch contested":
+            data = _read_registry(manifest_path)
+            past = (datetime.now(timezone.utc) - timedelta(seconds=org_bus.RESERVATION_TTL_SECONDS + 10)).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            )
+            data["conversations"][0]["reserve_utc"] = past
+            data["conversations"][0]["reserve_expires_utc"] = past
+            manifest_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+            l1_args = _make_launch_one_args(
+                tmp_path,
+                slot="contested",
+                reg_path=manifest_path,
+                owned_globs=["src/contested.py"],
+                no_gh_issue=True,
+            )
+            assert org_bus.cmd_launch_one(l1_args) == 0
+            return {"id": "cid-stale-batch", "state": {"runState": "RUNNING"}}, "test-model-low"
+        return {"id": "cid-newer-launch-one", "state": {"runState": "RUNNING"}}, "test-model-low"
+
+    monkeypatch.setattr(org_bus, "create_full_conversation", _fake_rpc)
+
+    with pytest.raises(RuntimeError, match="contested") as exc_info:
+        org_bus.cmd_launch(_make_batch_args(tmp_path, manifest_path))
+    assert "cid-stale-batch" in str(exc_info.value)
+
+    data = _read_registry(manifest_path)
+    launched_recs = [c for c in data["conversations"] if c.get("conversation_id")]
+    assert len(launched_recs) == 1
+    assert launched_recs[0]["conversation_id"] == "cid-newer-launch-one"
+    assert mint_calls == ["cid-newer-launch-one"]
+
+
+def test_aliased_pcp_engine_patch_intercepts_shift_card_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1601: _patch_pcp_engine isolates shift-card failure across siblings on aliased module."""
+    _install_aliased_pcp_engine(monkeypatch)
+    _patch_launch_side_effects(monkeypatch, tmp_path)
+    manifest_path = _make_batch_manifest(
+        tmp_path,
+        [
+            {"slot": "card-fail", "owned_globs": ["a/*.py"]},
+            {"slot": "card-ok", "owned_globs": ["b/*.py"]},
+        ],
+    )
+    orig_mint = org_bus.pcp_engine.mint_shift_card
+    attempted: list[str] = []
+
+    def _flaky_mint(**kw: Any) -> tuple[dict[str, Any], list[Path]]:
+        attempted.append(kw["slot"])
+        if kw["slot"] == "card-fail":
+            raise RuntimeError("aliased mint exploded for card-fail")
+        return orig_mint(**kw)
+
+    _patch_pcp_engine(monkeypatch, "mint_shift_card", _flaky_mint)
+    monkeypatch.setattr(
+        org_bus,
+        "create_full_conversation",
+        lambda **kw: ({"id": f"cid-{kw['title'].split()[-1]}", "state": {"runState": "RUNNING"}}, "test-model-low"),
+    )
+
+    with pytest.raises(RuntimeError, match="aliased mint exploded for card-fail"):
+        org_bus.cmd_launch(_make_batch_args(tmp_path, manifest_path))
+
+    assert attempted == ["card-fail", "card-ok"]
+    by_slot = {c["slot"]: c for c in _read_registry(manifest_path)["conversations"]}
+    assert "aliased mint exploded for card-fail" in by_slot["card-fail"]["pcp_card_error"]
+    assert "pcp_card_path" not in by_slot["card-fail"]
+    assert by_slot["card-ok"]["pcp_card_path"].endswith("pcp_card.json")
+    assert "pcp_card_error" not in by_slot["card-ok"]
+
+
+def test_aliased_pcp_engine_patch_intercepts_combined_shift_card_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1601: _patch_pcp_engine raises combined shift-card failure error on aliased module."""
+    _install_aliased_pcp_engine(monkeypatch)
+    _patch_launch_side_effects(monkeypatch, tmp_path)
+    manifest_path = _make_batch_manifest(
+        tmp_path,
+        [
+            {"slot": "cf-0", "owned_globs": ["a/*.py"]},
+            {"slot": "cf-1", "owned_globs": ["b/*.py"]},
+        ],
+    )
+
+    def _always_fail_mint(**kw: Any) -> tuple[dict[str, Any], list[Path]]:
+        raise RuntimeError(f"aliased boom {kw['slot']}")
+
+    _patch_pcp_engine(monkeypatch, "mint_shift_card", _always_fail_mint)
+    monkeypatch.setattr(
+        org_bus,
+        "create_full_conversation",
+        lambda **kw: ({"id": f"cid-{kw['title'].split()[-1]}", "state": {"runState": "RUNNING"}}, "test-model-low"),
+    )
+
+    with pytest.raises(RuntimeError, match=r"cf-0.*cf-1"):
+        org_bus.cmd_launch(_make_batch_args(tmp_path, manifest_path))
+
+    by_slot = {c["slot"]: c for c in _read_registry(manifest_path)["conversations"]}
+    assert "aliased boom cf-0" in by_slot["cf-0"]["pcp_card_error"]
+    assert "aliased boom cf-1" in by_slot["cf-1"]["pcp_card_error"]

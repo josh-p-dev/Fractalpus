@@ -62,13 +62,26 @@ except ImportError:
 
 
 def _load_sibling_module(name: str) -> Any:
-    if name in sys.modules:
-        return sys.modules[name]
-    try:
-        return importlib.import_module(name)
-    except ImportError:
-        pass
-    return load_sibling_module(name, base_dir=_THIS_DIR)
+    qualified = name if name.startswith("scripts.") else f"scripts.{name}"
+    bare = name.split(".", 1)[1] if name.startswith("scripts.") else name
+    for key in (bare, qualified):
+        existing = sys.modules.get(key)
+        if existing is not None:
+            sys.modules.setdefault(bare, existing)
+            sys.modules.setdefault(qualified, existing)
+            return existing
+    mod: Any | None = None
+    for candidate in (bare, qualified):
+        try:
+            mod = importlib.import_module(candidate)
+            break
+        except ImportError:
+            pass
+    if mod is None:
+        mod = load_sibling_module(bare, base_dir=_THIS_DIR)
+    sys.modules.setdefault(bare, mod)
+    sys.modules.setdefault(qualified, mod)
+    return mod
 
 try:
     from fractalpus.budget.ledger import BudgetLedger, InsufficientBudgetError
@@ -2243,8 +2256,8 @@ _PCP_ENGINE_ROLE_FALLBACKS: dict[str, str] = {
     "verifier": "skeptic",
     "mutation_verifier": "skeptic",
 }
-MAX_SNIPER_FILES = 3  # strictly < 4 files
 DEFAULT_SNIPER_MAX_FILES = 10
+MAX_SNIPER_FILES = DEFAULT_SNIPER_MAX_FILES
 RESERVATION_TTL_SECONDS = 120
 
 
@@ -3951,9 +3964,10 @@ def cmd_launch(args: argparse.Namespace) -> int:
             cap_header = _format_capability_hints_header(resolved_cwd, task_context=brief_text[:500])
             if cap_header:
                 brief_text = f"{cap_header}\n\n{brief_text}"
+            _rsi_root = resolved_cwd or pathlib.Path.cwd()
             brief_text = _enrich_brief_with_rsi(
-                repo_root=resolved_cwd,
-                ops_dir=resolved_cwd / ".ops",
+                repo_root=_rsi_root,
+                ops_dir=_rsi_root / ".ops",
                 slot=slot_name,
                 level=pcp_level,
                 role=pcp_role,
@@ -5502,16 +5516,76 @@ def _render_status_table(rows: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def _normalize_manifest_paths(raw_manifest: Any) -> list[str]:
+    """Normalize a CLI manifest value (None, str, list, or tuple) into non-empty path strings."""
+    if not raw_manifest:
+        return []
+    if isinstance(raw_manifest, (list, tuple)):
+        return [str(p).strip() for p in raw_manifest if str(p or "").strip()]
+    text = str(raw_manifest).strip()
+    return [text] if text else []
+
+
+def _load_and_merge_manifests(manifest_paths: list[str]) -> dict[str, Any]:
+    """Load one or more manifest JSON files and merge conversations cleanly."""
+    merged_convs: list[dict[str, Any]] = []
+    seen_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    parents_seen: list[str] = []
+    merged_meta: dict[str, Any] = {}
+
+    for raw_path in manifest_paths:
+        loaded = json.loads(pathlib.Path(raw_path).resolve().read_text(encoding="utf-8-sig"))
+        if not isinstance(loaded, dict):
+            continue
+        for key in ("shifts_dir", "repo_root"):
+            val = str(loaded.get(key) or "").strip()
+            if val and key not in merged_meta:
+                merged_meta[key] = val
+        m_parent = str(
+            loaded.get("parent_conversation_id") or loaded.get("parent_cid") or ""
+        ).strip()
+        parents_seen.append(m_parent)
+        for item in _safe_list(loaded.get("conversations")):
+            if not isinstance(item, dict):
+                continue
+            entry = copy.deepcopy(item)
+            cid = str(entry.get("conversation_id") or "").strip()
+            if m_parent and cid != m_parent and not str(
+                entry.get("parent_conversation_id") or entry.get("parent_cid") or ""
+            ).strip():
+                entry["parent_conversation_id"] = m_parent
+                entry["parent_cid"] = m_parent
+            slot = str(entry.get("slot") or "").strip()
+            dedup_key = ("cid", cid) if cid else ("slot", slot)
+            existing = seen_by_key.get(dedup_key)
+            if existing is not None:
+                for field, value in entry.items():
+                    if value in (None, "", [], {}):
+                        continue
+                    cur = existing.get(field)
+                    if cur in (None, "", [], {}):
+                        existing[field] = value
+                continue
+            seen_by_key[dedup_key] = entry
+            merged_convs.append(entry)
+
+    unique_parents = list(dict.fromkeys(parents_seen))
+    merged: dict[str, Any] = dict(merged_meta)
+    if len(unique_parents) == 1 and unique_parents[0]:
+        merged["parent_conversation_id"] = unique_parents[0]
+    merged["conversations"] = merged_convs
+    return merged
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     t0 = time.monotonic()
-    raw_manifest = str(getattr(args, "manifest", "") or "").strip()
+    manifest_paths = _normalize_manifest_paths(getattr(args, "manifest", None))
     only_active = bool(getattr(args, "only_active", False))
     include_retired = False if only_active else bool(getattr(args, "include_retired", False) or getattr(args, "all", False))
     max_age_arg = getattr(args, "max_age_hours", 24.0)
     max_age_hours: float | None = None if include_retired else (float(max_age_arg) if max_age_arg is not None else 24.0)
-    if raw_manifest:
-        loaded = json.loads(pathlib.Path(raw_manifest).resolve().read_text(encoding="utf-8-sig"))
-        manifest = loaded if isinstance(loaded, dict) else {"conversations": []}
+    if manifest_paths:
+        manifest = _load_and_merge_manifests(manifest_paths)
     else:
         manifest = {"conversations": []}
     shifts_dir = _resolve_shifts_dir_for_manifest(
@@ -5520,7 +5594,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         repo_root=str(getattr(args, "repo_root", "") or ""),
     )
     cards_by_cid = _load_shift_cards_map(shifts_dir)
-    if not raw_manifest:
+    if not manifest_paths:
         now_dt = datetime.now(timezone.utc)
         is_tree = bool(getattr(args, "tree", False))
         entries = [

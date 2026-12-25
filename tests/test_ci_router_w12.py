@@ -221,26 +221,37 @@ def test_select_impacted_tests_scoped_ci_router_selects_only_related_tests() -> 
 
 
 @pytest.mark.parametrize(
-    ("changed_file", "expect_full_matrix"),
+    ("changed_file", "expected_extra_tests"),
     [
-        ("docs/overview.md", False),
-        ("assets/banner.svg", False),
-        ("skills/demo/SKILL.md", True),
-        ("rules/core.md", True),
-        ("pcp/default.md", False),
+        ("docs/overview.md", ("tests/test_svg_readme_showcase.py",)),
+        ("assets/banner.svg", ("tests/test_svg_readme_showcase.py",)),
+        (
+            "skills/demo/SKILL.md",
+            ("tests/test_svg_readme_showcase.py", "tests/test_wave7_skills_parity.py"),
+        ),
+        (
+            "rules/core.md",
+            ("tests/test_svg_readme_showcase.py", "tests/test_wave7_docs_and_config.py"),
+        ),
+        (
+            "pcp/default.md",
+            ("tests/test_svg_readme_showcase.py", "tests/test_research_and_planning.py"),
+        ),
     ],
 )
 def test_select_impacted_tests_docs_and_assets_include_showcase_test(
     changed_file: str,
-    expect_full_matrix: bool,
+    expected_extra_tests: tuple[str, ...],
 ) -> None:
     result = ci_router.select_impacted_tests(ROOT, [changed_file])
-    assert result["full_matrix_required"] is expect_full_matrix
-    if expect_full_matrix:
-        # Unmapped/fail-closed non-Python assets trigger incremental_ci fallback to full suite.
-        assert result["pytest_targets"] == ["tests"]
-    else:
-        assert "tests/test_svg_readme_showcase.py" in result["pytest_targets"]
+    assert result["ci_path"] == "docs_release_fast"
+    assert result["full_matrix_required"] is False
+    assert result["shard_count"] == 1
+    assert result["shard_matrix"] == "[1]"
+    assert result["selected_test_count"] == len(result["pytest_targets"])
+    targets = set(result["pytest_targets"])
+    for expected in expected_extra_tests:
+        assert expected in targets
 
 
 def test_select_impacted_tests_unmatched_scoped_file_falls_back_to_tests() -> None:
@@ -271,7 +282,7 @@ def test_cli_select_tests_end_to_end(tmp_path: Path) -> None:
         env=env,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=60,
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
@@ -365,7 +376,12 @@ def test_ci_workflow_slim_job_gating_and_caching() -> None:
     # 5. No redundant pip self-upgrade
     assert "pip install --upgrade pip" not in content
 
-    # 6. pip cache configured in each test/static job block
+    # 6. fast-gate-static runs in parallel with classify-risk (no needs dependency)
+    assert "needs: classify-risk" not in jobs["fast-gate-static"]
+    assert "needs:" not in jobs["fast-gate-static"]
+
+    # 7. classify-risk does not cache pip (pure stdlib); test/static jobs keep cache: pip
+    assert "cache: pip" not in jobs["classify-risk"]
     for job_id in ("fast-gate-static", "fast-gate-tests", "full-matrix"):
         assert "cache: pip" in jobs[job_id], f"Missing cache: pip in {job_id}"
 

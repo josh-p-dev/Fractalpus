@@ -1,0 +1,585 @@
+"""Wave 5 tests for fast-path and AST-incremental routing in scripts/ci_router.py."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+import types
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) in sys.path:
+    sys.path.remove(str(ROOT))
+sys.path.insert(0, str(ROOT))
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
+
+import ci_router  # noqa: E402
+
+_FULL_MATRIX_SHARDS = "[1,2,3,4]"
+_SINGLE_SHARD = "[1]"
+_RELEASE_TARGET_TESTS = (
+    "tests/test_packaging_and_hygiene.py",
+    "tests/test_wave4_onboarding_hygiene.py",
+    "tests/test_check_release_parity.py",
+    "tests/test_svg_readme_showcase.py",
+)
+
+_BASE_PYPROJECT = """[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "demo-pkg"
+version = "1.0.0"
+description = "Demo package"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+include = ["demo*"]
+"""
+
+_BASE_PLUGIN_JSON: dict[str, Any] = {
+    "name": "demo-plugin",
+    "version": "1.0.0",
+    "description": "Demo plugin",
+    "hooks": {"pre": "hooks/pre.py"},
+    "scripts": {"check": "scripts/check.py"},
+}
+
+
+@pytest.fixture(autouse=True)
+def _clear_ci_full_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep tests hermetic even if the caller environment sets FRACTALPUS_CI_FULL."""
+    monkeypatch.delenv("FRACTALPUS_CI_FULL", raising=False)
+
+
+def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+
+
+def _init_release_repo(repo: Path) -> None:
+    """Create a minimal git repo with base release metadata and targeted tests."""
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "ci-test@example.com")
+    _git(repo, "config", "user.name", "CI Test")
+    _git(repo, "config", "commit.gpgsign", "false")
+
+    (repo / "pyproject.toml").write_text(_BASE_PYPROJECT, encoding="utf-8")
+    (repo / "plugin.json").write_text(json.dumps(_BASE_PLUGIN_JSON, indent=2) + "\n", encoding="utf-8")
+    (repo / "CHANGELOG.md").write_text("# Changelog\n\n## 1.0.0\n- Initial.\n", encoding="utf-8")
+    (repo / "README.md").write_text("# Demo\n\nVersion 1.0.0.\n", encoding="utf-8")
+
+    for rel in _RELEASE_TARGET_TESTS:
+        target = repo / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("def test_ok() -> None:\n    assert True\n", encoding="utf-8")
+
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "base release 1.0.0")
+
+
+def _commit_all(repo: Path, message: str) -> None:
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", message)
+
+
+def _assert_full_matrix(result: dict[str, Any]) -> None:
+    assert result["ci_path"] == "full_matrix"
+    assert result["full_matrix_required"] is True
+    assert result["shard_count"] == 4
+    assert result["shard_matrix"] == _FULL_MATRIX_SHARDS
+    assert result["selected_test_count"] == len(result["pytest_targets"])
+
+
+# 1. Docs / assets / skills / rules / pcp fast path
+@pytest.mark.parametrize(
+    ("changed_file", "expected_tests"),
+    [
+        (
+            "README.md",
+            (
+                "tests/test_svg_readme_showcase.py",
+                "tests/test_packaging_and_hygiene.py",
+                "tests/test_wave4_onboarding_hygiene.py",
+            ),
+        ),
+        (
+            "llms.txt",
+            (
+                "tests/test_svg_readme_showcase.py",
+                "tests/test_packaging_and_hygiene.py",
+                "tests/test_wave4_onboarding_hygiene.py",
+            ),
+        ),
+        (
+            "CHANGELOG.md",
+            (
+                "tests/test_packaging_and_hygiene.py",
+                "tests/test_svg_readme_showcase.py",
+                "tests/test_wave4_onboarding_hygiene.py",
+            ),
+        ),
+        (
+            "docs/overview.md",
+            (
+                "tests/test_svg_readme_showcase.py",
+                "tests/test_packaging_and_hygiene.py",
+                "tests/test_wave4_onboarding_hygiene.py",
+            ),
+        ),
+        (
+            "assets/banner.svg",
+            (
+                "tests/test_svg_readme_showcase.py",
+                "tests/test_packaging_and_hygiene.py",
+                "tests/test_wave4_onboarding_hygiene.py",
+            ),
+        ),
+        (
+            "skills/demo/SKILL.md",
+            (
+                "tests/test_wave7_skills_parity.py",
+                "tests/test_packaging_and_hygiene.py",
+                "tests/test_wave4_onboarding_hygiene.py",
+                "tests/test_svg_readme_showcase.py",
+            ),
+        ),
+        (
+            "rules/core.md",
+            (
+                "tests/test_wave7_docs_and_config.py",
+                "tests/test_packaging_and_hygiene.py",
+                "tests/test_wave4_onboarding_hygiene.py",
+                "tests/test_svg_readme_showcase.py",
+            ),
+        ),
+        (
+            "rules/AGENTS.md",
+            (
+                "tests/test_wave7_docs_and_config.py",
+                "tests/test_packaging_and_hygiene.py",
+                "tests/test_wave4_onboarding_hygiene.py",
+                "tests/test_svg_readme_showcase.py",
+            ),
+        ),
+        (
+            "pcp/default.md",
+            (
+                "tests/test_research_and_planning.py",
+                "tests/test_wave6_l3_config_pcp.py",
+                "tests/test_packaging_and_hygiene.py",
+                "tests/test_wave4_onboarding_hygiene.py",
+                "tests/test_svg_readme_showcase.py",
+            ),
+        ),
+    ],
+)
+def test_docs_assets_skills_rules_pcp_fast_path(
+    changed_file: str,
+    expected_tests: tuple[str, ...],
+) -> None:
+    result = ci_router.select_impacted_tests(ROOT, [changed_file])
+    assert result["ci_path"] == "docs_release_fast"
+    assert result["full_matrix_required"] is False
+    assert result["shard_count"] == 1
+    assert result["shard_matrix"] == _SINGLE_SHARD
+    assert result["selected_test_count"] == len(result["pytest_targets"])
+    targets = set(result["pytest_targets"])
+    for expected in expected_tests:
+        assert expected in targets
+
+
+# 2. Real git repo in tmp_path — version-only release bump
+def test_version_only_release_bump_in_git_repo_takes_fast_path(tmp_path: Path) -> None:
+    repo = tmp_path / "release_repo"
+    _init_release_repo(repo)
+
+    updated_pyproject = _BASE_PYPROJECT.replace('version = "1.0.0"', 'version = "1.1.0"').replace(
+        'description = "Demo package"',
+        'description = "Demo package v1.1.0"',
+    )
+    (repo / "pyproject.toml").write_text(updated_pyproject, encoding="utf-8")
+
+    updated_plugin = {**_BASE_PLUGIN_JSON, "version": "1.1.0", "description": "Demo plugin v1.1.0"}
+    (repo / "plugin.json").write_text(json.dumps(updated_plugin, indent=2) + "\n", encoding="utf-8")
+    (repo / "CHANGELOG.md").write_text(
+        "# Changelog\n\n## 1.1.0\n- Bump.\n\n## 1.0.0\n- Initial.\n",
+        encoding="utf-8",
+    )
+    (repo / "README.md").write_text("# Demo\n\nVersion 1.1.0.\n", encoding="utf-8")
+    _commit_all(repo, "chore(release): bump to 1.1.0")
+
+    changed = ci_router._git_changed_files(repo, "HEAD~1", "HEAD")
+    result = ci_router.select_impacted_tests(repo, changed, base_ref="HEAD~1", head_ref="HEAD")
+
+    assert result["ci_path"] == "docs_release_fast"
+    assert result["full_matrix_required"] is False
+    assert result["shard_count"] == 1
+    assert result["shard_matrix"] == _SINGLE_SHARD
+    assert result["version_only_metadata_files"] == ["plugin.json", "pyproject.toml"]
+    assert result["selected_test_count"] == len(result["pytest_targets"])
+    targets = set(result["pytest_targets"])
+    for expected in _RELEASE_TARGET_TESTS:
+        assert expected in targets
+
+
+# 3. Real git repo in tmp_path — pyproject.toml structural/dependency changes fail closed
+@pytest.mark.parametrize(
+    ("old_snippet", "new_snippet"),
+    [
+        ("dependencies = []", 'dependencies = ["requests>=2.31"]'),
+        ('dev = ["pytest>=8.0"]', 'dev = ["pytest>=8.0", "ruff>=0.6"]'),
+        ('requires = ["setuptools>=68.0"]', 'requires = ["setuptools>=70.0", "wheel"]'),
+        ('include = ["demo*"]', 'include = ["demo*", "extra*"]'),
+    ],
+    ids=["dependencies", "optional-dependencies", "build-system", "tool.setuptools"],
+)
+def test_pyproject_structural_change_fails_closed_to_full_matrix(
+    tmp_path: Path,
+    old_snippet: str,
+    new_snippet: str,
+) -> None:
+    repo = tmp_path / "pyproject_structural"
+    _init_release_repo(repo)
+
+    mutated = _BASE_PYPROJECT.replace(old_snippet, new_snippet)
+    assert mutated != _BASE_PYPROJECT
+    (repo / "pyproject.toml").write_text(mutated, encoding="utf-8")
+    _commit_all(repo, "chore: modify pyproject structure")
+
+    changed = ci_router._git_changed_files(repo, "HEAD~1", "HEAD")
+    result = ci_router.select_impacted_tests(repo, changed, base_ref="HEAD~1", head_ref="HEAD")
+
+    _assert_full_matrix(result)
+    assert result["pytest_targets"] == ["tests"]
+    assert result["version_only_metadata_files"] == []
+
+
+# 4. Real git repo in tmp_path — plugin.json structural changes fail closed
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("hooks", {"pre": "hooks/new_pre.py"}),
+        ("name", "renamed-plugin"),
+        ("scripts", {"check": "scripts/new_check.py"}),
+    ],
+    ids=["hooks", "name", "scripts"],
+)
+def test_plugin_json_structural_change_fails_closed_to_full_matrix(
+    tmp_path: Path,
+    field: str,
+    value: Any,
+) -> None:
+    repo = tmp_path / "plugin_structural"
+    _init_release_repo(repo)
+
+    mutated = {**_BASE_PLUGIN_JSON, field: value}
+    (repo / "plugin.json").write_text(json.dumps(mutated, indent=2) + "\n", encoding="utf-8")
+    _commit_all(repo, f"chore: modify plugin.json {field}")
+
+    changed = ci_router._git_changed_files(repo, "HEAD~1", "HEAD")
+    result = ci_router.select_impacted_tests(repo, changed, base_ref="HEAD~1", head_ref="HEAD")
+
+    _assert_full_matrix(result)
+    assert result["pytest_targets"] == ["tests"]
+    assert result["version_only_metadata_files"] == []
+
+
+# 5. Real Fractalpus git commit 7926ced~1 -> 7926ced (v3.1.0 release bump PR #1637)
+def test_real_release_commit_7926ced_takes_single_shard_fast_path() -> None:
+    for ref in ("7926ced~1", "7926ced"):
+        probe = subprocess.run(
+            ["git", "-C", str(ROOT), "cat-file", "-e", ref],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if probe.returncode != 0:
+            pytest.skip(f"Shallow clone lacks commit ref {ref}")
+
+    changed = ci_router._git_changed_files(ROOT, "7926ced~1", "7926ced")
+    result = ci_router.select_impacted_tests(ROOT, changed, base_ref="7926ced~1", head_ref="7926ced")
+
+    assert result["full_matrix_required"] is False
+    assert result["shard_count"] == 1
+    assert result["shard_matrix"] == _SINGLE_SHARD
+    assert result["version_only_metadata_files"] == ["plugin.json", "pyproject.toml"]
+    assert result["selected_test_count"] == len(result["pytest_targets"])
+
+
+# 6. Fail-closed full-matrix triggers
+@pytest.mark.parametrize(
+    "changed_files",
+    [
+        ["conftest.py"],
+        ["tests/sub/conftest.py"],
+        ["fractalpus/rsi/immutable_rails.py"],
+        ["AGENTS.md"],
+        ["hooks/guard_universal_safety.py"],
+        [".github/workflows/ci.yml"],
+        ["schemas/foo.json"],
+        ["requirements.txt"],
+        ["poetry.lock"],
+        [],
+        ["unmapped_dir/random.bin"],
+    ],
+)
+def test_fail_closed_full_matrix_triggers(changed_files: list[str]) -> None:
+    result = ci_router.select_impacted_tests(ROOT, changed_files)
+    _assert_full_matrix(result)
+
+
+def test_fail_closed_env_kill_switch_overrides_docs_fast_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FRACTALPUS_CI_FULL", "true")
+    result = ci_router.select_impacted_tests(ROOT, ["README.md"])
+    _assert_full_matrix(result)
+
+
+def test_fail_closed_ast_syntax_error_in_changed_py_file(tmp_path: Path) -> None:
+    repo = tmp_path / "syntax_err_repo"
+    (repo / "tests").mkdir(parents=True)
+    (repo / "broken.py").write_text("def oops(:\n    pass\n", encoding="utf-8")
+    (repo / "tests" / "test_ok.py").write_text("def test_ok() -> None:\n    assert True\n", encoding="utf-8")
+
+    result = ci_router.select_impacted_tests(repo, ["broken.py"])
+    _assert_full_matrix(result)
+
+
+def test_fail_closed_repo_graph_exception(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _boom(_repo_root: Path) -> Any:
+        raise RuntimeError("RepoGraph exploded")
+
+    monkeypatch.setattr(ci_router, "_load_repo_graph", _boom)
+    result = ci_router.select_impacted_tests(ROOT, ["scripts/ci_router.py"])
+    _assert_full_matrix(result)
+
+
+# 7. AST-incremental scoped PR and >25 test shard escalation
+def test_ast_scoped_scripts_uses_repo_graph_and_stays_under_500ms() -> None:
+    changed = ["scripts/ci_router.py", "scripts/repo_graph.py"]
+    # Warm in-process graph cache once, then measure steady-state routing latency.
+    ci_router.select_impacted_tests(ROOT, changed)
+
+    t0 = time.perf_counter()
+    result = ci_router.select_impacted_tests(ROOT, changed)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    assert result["ci_path"] == "ast_scoped"
+    assert result["repo_graph_used"] is True
+    assert result["full_matrix_required"] is False
+    assert result["shard_count"] == 1
+    assert result["shard_matrix"] == _SINGLE_SHARD
+    assert result["selected_test_count"] == len(result["pytest_targets"])
+    targets = set(result["pytest_targets"])
+    assert "tests/test_ci_router.py" in targets
+    assert "tests/test_repo_graph.py" in targets
+    assert elapsed_ms < 500.0, f"steady-state select_impacted_tests took {elapsed_ms:.1f}ms (> 500ms)"
+
+
+@pytest.mark.parametrize(
+    ("test_count", "expected_shards", "expected_matrix"),
+    [
+        (25, 1, _SINGLE_SHARD),
+        (26, 4, _FULL_MATRIX_SHARDS),
+    ],
+)
+def test_ast_scoped_shard_escalation_threshold(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    test_count: int,
+    expected_shards: int,
+    expected_matrix: str,
+) -> None:
+    repo = tmp_path / f"shard_repo_{test_count}"
+    tests_dir = repo / "tests"
+    tests_dir.mkdir(parents=True)
+    (repo / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+    selected: list[str] = []
+    for idx in range(test_count):
+        rel = f"tests/test_mod_{idx:02d}.py"
+        (repo / rel).write_text("def test_ok() -> None:\n    assert True\n", encoding="utf-8")
+        selected.append(rel)
+
+    fake_inc = types.ModuleType("fake_incremental_ci")
+    fake_inc.normalize_repo_path = ci_router._normalize_repo_path  # type: ignore[attr-defined]
+    fake_inc.select_affected_tests = lambda _root, _files: {  # type: ignore[attr-defined]
+        "selected_tests": list(selected),
+        "fallback_full_suite": False,
+        "full_suite": False,
+        "rationale": f"Matched {len(selected)} scoped tests.",
+    }
+    monkeypatch.setattr(ci_router, "_load_incremental_ci", lambda _root: fake_inc)
+
+    result = ci_router.select_impacted_tests(repo, ["app.py"])
+    assert result["ci_path"] == "ast_scoped"
+    assert result["full_matrix_required"] is False
+    assert result["selected_test_count"] == test_count
+    assert result["shard_count"] == expected_shards
+    assert result["shard_matrix"] == expected_matrix
+
+
+# 8. CLI --select-tests --github-output ... --github-summary
+def test_cli_select_tests_writes_github_output_and_step_summary(tmp_path: Path) -> None:
+    gh_out = tmp_path / "github_output.txt"
+    gh_summary = tmp_path / "github_step_summary.md"
+    existing_pp = os.environ.get("PYTHONPATH", "")
+    env = {
+        **os.environ,
+        "PYTHONPATH": f"{ROOT}{os.pathsep}{existing_pp}" if existing_pp else str(ROOT),
+        "GITHUB_STEP_SUMMARY": str(gh_summary),
+    }
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(ROOT / "scripts" / "ci_router.py"),
+            "--select-tests",
+            "--changed-files",
+            "README.md",
+            "--github-output",
+            str(gh_out),
+            "--github-summary",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(proc.stdout)
+    assert data["ci_path"] == "docs_release_fast"
+    assert data["full_matrix_required"] is False
+    assert data["shard_count"] == 1
+    assert data["shard_matrix"] == _SINGLE_SHARD
+
+    out_text = gh_out.read_text(encoding="utf-8")
+    kv = dict(line.split("=", 1) for line in out_text.splitlines() if "=" in line)
+    for key in (
+        "ci_path",
+        "full_matrix_required",
+        "pytest_targets",
+        "shard_count",
+        "shard_matrix",
+        "selected_test_count",
+    ):
+        assert key in kv, f"Missing {key}= in --github-output: {out_text!r}"
+
+    assert kv["ci_path"] == "docs_release_fast"
+    assert kv["full_matrix_required"] == "false"
+    assert kv["shard_count"] == "1"
+    assert kv["shard_matrix"] == _SINGLE_SHARD
+    assert int(kv["selected_test_count"]) == len(kv["pytest_targets"].split())
+
+    summary_text = gh_summary.read_text(encoding="utf-8")
+    assert "### CI Routing Summary" in summary_text
+    assert "| " in summary_text
+    assert "docs_release_fast" in summary_text
+
+
+# 9. Cold-start subprocess timing regression tests
+# Note: incremental_ci._analyze_repo_graph cold-parses ~602 files (~6-7s on Windows NTFS,
+# more under `-n auto`), whereas the old RepoGraph.build() regression took 31-33s+.
+# RepoGraph.fast_impact_tests itself is asserted < 3.0s in test_repo_graph_ci_impact.py.
+def test_cli_cold_start_scripts_ci_router_fast() -> None:
+    existing_pp = os.environ.get("PYTHONPATH", "")
+    env = {
+        **os.environ,
+        "PYTHONPATH": f"{ROOT}{os.pathsep}{existing_pp}" if existing_pp else str(ROOT),
+    }
+    env.pop("FRACTALPUS_CI_FULL", None)
+
+    t0 = time.perf_counter()
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(ROOT / "scripts" / "ci_router.py"),
+            "--select-tests",
+            "--changed-files",
+            "scripts/ci_router.py",
+        ],
+        cwd=str(ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    elapsed = time.perf_counter() - t0
+
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(proc.stdout)
+    targets = set(data["pytest_targets"])
+    assert "tests/test_ci_router.py" in targets
+    assert "tests/test_ci_router_w12.py" in targets
+    assert data["full_matrix_required"] is False
+    assert elapsed < 15.0, f"Cold CLI for scripts/ci_router.py took {elapsed:.3f}s (>= 15.0s)"
+
+
+def test_cli_cold_start_release_commit_7926ced_fast() -> None:
+    probe = subprocess.run(
+        ["git", "-C", str(ROOT), "rev-parse", "--verify", "7926ced~1"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if probe.returncode != 0:
+        pytest.skip("Shallow clone lacks commit ref 7926ced~1")
+
+    existing_pp = os.environ.get("PYTHONPATH", "")
+    env = {
+        **os.environ,
+        "PYTHONPATH": f"{ROOT}{os.pathsep}{existing_pp}" if existing_pp else str(ROOT),
+    }
+    env.pop("FRACTALPUS_CI_FULL", None)
+
+    t0 = time.perf_counter()
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(ROOT / "scripts" / "ci_router.py"),
+            "--select-tests",
+            "--base",
+            "7926ced~1",
+            "--head",
+            "7926ced",
+        ],
+        cwd=str(ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    elapsed = time.perf_counter() - t0
+
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(proc.stdout)
+    assert data["full_matrix_required"] is False
+    assert data["shard_count"] == 1
+    assert elapsed < 15.0, f"Cold CLI for 7926ced~1..7926ced took {elapsed:.3f}s (>= 15.0s)"

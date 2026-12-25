@@ -14,12 +14,16 @@ Stdlib-only helper for chief_of_staff:
 from __future__ import annotations
 
 import argparse
+import ast
+import atexit
+import copy
 import hashlib
 import importlib.util
 import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -28,6 +32,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
 from urllib.parse import urlparse
+
+try:
+    import tomllib  # Python 3.11+
+except ImportError:  # pragma: no cover - Python 3.10 fail-closed fallback
+    tomllib = None  # type: ignore[assignment]
 
 DEFAULT_GH_TIMEOUT_SECONDS = 30
 DEFAULT_EXCERPT_LINES = 25
@@ -755,6 +764,36 @@ _HIGH_RISK_PREFIXES = (
     "scripts/org_bus",
     ".github/workflows/",
 )
+_IMMUTABLE_RAIL_EXACT = frozenset(
+    {
+        "fractalpus/eval_firewall.py",
+        "fractalpus/holdout_gate.py",
+        "benchmarks/frontier_holdout_pack.json",
+        "AGENTS.md",
+        "fractalpus.config.json",
+        "fractalpus.config.schema.json",
+        ".ops/fractalpus.json",
+        "hooks.json",
+        "pytest.ini",
+        "setup.cfg",
+    }
+)
+_IMMUTABLE_RAIL_PREFIXES = (
+    "hooks/",
+    "schemas/",
+    ".github/workflows/",
+    "fractalpus/rsi/",
+)
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+SCOPED_SINGLE_SHARD_MAX_TESTS = 25
+
+_PYPROJECT_SAFE_PROJECT_KEYS = frozenset(
+    {"version", "description", "keywords", "classifiers", "readme"}
+)
+_PLUGIN_JSON_SAFE_TOP_KEYS = frozenset(
+    {"version", "description", "homepage", "repository", "keywords", "author", "displayName"}
+)
+
 _PACKAGING_METADATA_FILES = {
     "pyproject.toml",
     "plugin.json",
@@ -764,7 +803,41 @@ _PACKAGING_METADATA_TESTS = (
     "tests/test_packaging_and_hygiene.py",
     "tests/test_wave4_onboarding_hygiene.py",
 )
+_FAST_PATH_DOCS_FILES = frozenset({"README.md", "llms.txt", "CHANGELOG.md"})
+_FAST_PATH_DOCS_TESTS = (
+    "tests/test_packaging_and_hygiene.py",
+    "tests/test_svg_readme_showcase.py",
+    "tests/test_wave4_onboarding_hygiene.py",
+)
+_FAST_PATH_VERSION_METADATA_TESTS = (
+    "tests/test_packaging_and_hygiene.py",
+    "tests/test_wave4_onboarding_hygiene.py",
+    "tests/test_check_release_parity.py",
+    "tests/test_svg_readme_showcase.py",
+)
+_FAST_PATH_SKILLS_TESTS = (
+    "tests/test_wave7_skills_parity.py",
+    "tests/test_packaging_and_hygiene.py",
+    "tests/test_wave4_onboarding_hygiene.py",
+    "tests/test_svg_readme_showcase.py",
+)
+_FAST_PATH_RULES_TESTS = (
+    "tests/test_wave7_docs_and_config.py",
+    "tests/test_packaging_and_hygiene.py",
+    "tests/test_wave4_onboarding_hygiene.py",
+    "tests/test_svg_readme_showcase.py",
+)
+_FAST_PATH_PCP_TESTS = (
+    "tests/test_research_and_planning.py",
+    "tests/test_wave6_l3_config_pcp.py",
+    "tests/test_packaging_and_hygiene.py",
+    "tests/test_wave4_onboarding_hygiene.py",
+    "tests/test_svg_readme_showcase.py",
+)
 _DOCS_ASSET_PREFIXES = ("docs/", "assets/", "skills/", "pcp/", "rules/")
+_REPO_GRAPH_IGNORED_DIRS = frozenset(
+    {".git", ".ops", "__pycache__", ".venv", "venv", "node_modules", ".pytest_cache"}
+)
 
 _EXT_TO_ECOSYSTEM: dict[str, str] = {
     ".ts": "typescript",
@@ -900,14 +973,143 @@ def _load_high_risk_globs(repo_config: dict[str, Any]) -> list[str]:
     return [g.strip() for g in raw_globs if isinstance(g, str) and g.strip()]
 
 
+def _is_full_suite_env_enabled() -> tuple[bool, str | None]:
+    """Return ``(enabled, raw_value)`` for the ``FRACTALPUS_CI_FULL`` kill switch."""
+    raw = os.environ.get("FRACTALPUS_CI_FULL")
+    if raw is None:
+        return False, None
+    val = str(raw).strip()
+    if val.lower() in _TRUTHY_ENV_VALUES:
+        return True, val
+    return False, None
+
+
+def _is_conftest_path(posix_path: str) -> bool:
+    return posix_path.rsplit("/", 1)[-1] == "conftest.py"
+
+
+def _is_immutable_rail_path(posix_path: str) -> bool:
+    """Return True if path touches an immutable rail file, prefix, lockfile, or requirements file."""
+    if posix_path in _IMMUTABLE_RAIL_EXACT:
+        return True
+    if any(posix_path.startswith(prefix) for prefix in _IMMUTABLE_RAIL_PREFIXES):
+        return True
+    basename = posix_path.rsplit("/", 1)[-1]
+    if basename.startswith("requirements") and basename.endswith(".txt"):
+        return True
+    if basename.endswith(".lock"):
+        return True
+    return False
+
+
 def _is_high_risk_path(posix_path: str, configured_globs: list[str] | None = None) -> bool:
     if posix_path in _HIGH_RISK_EXACT:
         return True
     if any(posix_path.startswith(prefix) for prefix in _HIGH_RISK_PREFIXES):
         return True
+    if _is_immutable_rail_path(posix_path):
+        return True
     if configured_globs:
         return any(_glob_match_path(posix_path, pat) for pat in configured_globs)
     return False
+
+
+def _is_version_only_pyproject_diff(
+    repo_root: Path,
+    base_ref: str | None,
+    head_ref: str | None,
+    runner: RunnerFn = default_runner,
+) -> bool:
+    """Return True iff ``pyproject.toml`` changed only safe metadata fields under ``[project]``."""
+    if not base_ref or not head_ref or tomllib is None:
+        return False
+    try:
+        base_proc = runner(
+            ["git", "-C", str(repo_root), "show", f"{base_ref}:pyproject.toml"],
+            DEFAULT_GH_TIMEOUT_SECONDS,
+        )
+        head_proc = runner(
+            ["git", "-C", str(repo_root), "show", f"{head_ref}:pyproject.toml"],
+            DEFAULT_GH_TIMEOUT_SECONDS,
+        )
+        if base_proc.returncode != 0 or head_proc.returncode != 0:
+            return False
+        base_data = tomllib.loads(base_proc.stdout)
+        head_data = tomllib.loads(head_proc.stdout)
+        if not isinstance(base_data, dict) or not isinstance(head_data, dict):
+            return False
+        base_stripped = copy.deepcopy(base_data)
+        head_stripped = copy.deepcopy(head_data)
+        if isinstance(base_stripped.get("project"), dict):
+            for key in _PYPROJECT_SAFE_PROJECT_KEYS:
+                base_stripped["project"].pop(key, None)
+        if isinstance(head_stripped.get("project"), dict):
+            for key in _PYPROJECT_SAFE_PROJECT_KEYS:
+                head_stripped["project"].pop(key, None)
+        return base_stripped == head_stripped
+    except Exception:
+        return False
+
+
+def _is_version_only_plugin_json_diff(
+    repo_root: Path,
+    base_ref: str | None,
+    head_ref: str | None,
+    runner: RunnerFn = default_runner,
+) -> bool:
+    """Return True iff ``plugin.json`` changed only safe top-level metadata keys."""
+    if not base_ref or not head_ref:
+        return False
+    try:
+        base_proc = runner(
+            ["git", "-C", str(repo_root), "show", f"{base_ref}:plugin.json"],
+            DEFAULT_GH_TIMEOUT_SECONDS,
+        )
+        head_proc = runner(
+            ["git", "-C", str(repo_root), "show", f"{head_ref}:plugin.json"],
+            DEFAULT_GH_TIMEOUT_SECONDS,
+        )
+        if base_proc.returncode != 0 or head_proc.returncode != 0:
+            return False
+        base_data = json.loads(base_proc.stdout)
+        head_data = json.loads(head_proc.stdout)
+        if not isinstance(base_data, dict) or not isinstance(head_data, dict):
+            return False
+        base_stripped = copy.deepcopy(base_data)
+        head_stripped = copy.deepcopy(head_data)
+        for key in _PLUGIN_JSON_SAFE_TOP_KEYS:
+            base_stripped.pop(key, None)
+            head_stripped.pop(key, None)
+        return base_stripped == head_stripped
+    except Exception:
+        return False
+
+
+def _fast_path_targets_for_file(
+    posix_path: str,
+    version_only_set: set[str],
+) -> tuple[str, ...] | None:
+    """Return targeted fast-path tests for a docs/asset/rules/pcp/version-only file, or None."""
+    if posix_path in version_only_set:
+        return _FAST_PATH_VERSION_METADATA_TESTS
+    if posix_path in _FAST_PATH_DOCS_FILES or posix_path.startswith(("docs/", "assets/")):
+        return _FAST_PATH_DOCS_TESTS
+    if posix_path.startswith("skills/"):
+        return _FAST_PATH_SKILLS_TESTS
+    if posix_path.startswith("rules/"):
+        return _FAST_PATH_RULES_TESTS
+    if posix_path.startswith("pcp/"):
+        return _FAST_PATH_PCP_TESTS
+    return None
+
+
+def _shard_policy(ci_path: str, selected_test_count: int) -> tuple[int, str]:
+    """Return ``(shard_count, shard_matrix)`` for a given routing path and test count."""
+    if ci_path == "docs_release_fast":
+        return 1, "[1]"
+    if ci_path == "ast_scoped" and selected_test_count <= SCOPED_SINGLE_SHARD_MAX_TESTS:
+        return 1, "[1]"
+    return 4, "[1,2,3,4]"
 
 
 def _detect_file_ecosystem(posix_path: str) -> str | None:
@@ -1026,6 +1228,252 @@ def _route_polyglot_changes(
 
 
 _INCREMENTAL_CI_FILE_CACHE: dict[Path, tuple[int, int, Any]] = {}
+_REPO_GRAPH_FILE_CACHE: dict[Path, tuple[int, int, Any]] = {}
+_REPO_GRAPH_TEMP_DIRS: dict[str, Path] = {}
+_REPO_GRAPH_INSTANCE_CACHE: dict[str, tuple[Any, tuple[tuple[str, int, int], ...], Any]] = {}
+_REPO_GRAPH_QUERY_CACHE: dict[
+    tuple[str, tuple[tuple[str, int, int], ...], tuple[str, ...]],
+    tuple[list[str], list[str]],
+] = {}
+
+
+def _cleanup_repo_graph_resources() -> None:
+    for _rg_mod, _fp, graph in list(_REPO_GRAPH_INSTANCE_CACHE.values()):
+        try:
+            graph.close()
+        except Exception:
+            pass
+    _REPO_GRAPH_INSTANCE_CACHE.clear()
+    for tmp_dir in list(_REPO_GRAPH_TEMP_DIRS.values()):
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    _REPO_GRAPH_TEMP_DIRS.clear()
+
+
+atexit.register(_cleanup_repo_graph_resources)
+
+
+def _load_repo_graph_from_file(rg_path: Path) -> Any:
+    """Load ``repo_graph.py`` directly from disk with stat-validated caching."""
+    resolved = rg_path.resolve()
+    st = resolved.stat()
+    mod_name = f"_fractalpus_repo_graph_{hashlib.sha256(str(resolved).encode('utf-8')).hexdigest()[:12]}"
+
+    cached = _REPO_GRAPH_FILE_CACHE.get(resolved)
+    if cached is not None:
+        cached_mtime_ns, cached_size, cached_mod = cached
+        cached_file = getattr(cached_mod, "__file__", None)
+        if (
+            cached_mtime_ns == st.st_mtime_ns
+            and cached_size == st.st_size
+            and sys.modules.get(mod_name) is cached_mod
+            and cached_file is not None
+            and Path(cached_file).resolve() == resolved
+        ):
+            return cached_mod
+
+    spec = importlib.util.spec_from_file_location(mod_name, resolved)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load repo_graph from {resolved}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except BaseException:
+        sys.modules.pop(mod_name, None)
+        _REPO_GRAPH_FILE_CACHE.pop(resolved, None)
+        raise
+    _REPO_GRAPH_FILE_CACHE[resolved] = (st.st_mtime_ns, st.st_size, mod)
+    return mod
+
+
+def _load_repo_graph(repo_root: Path) -> Any:
+    """Load ``scripts/repo_graph.py`` with strict worktree-first precedence."""
+    wt_path = Path(repo_root).resolve() / "scripts" / "repo_graph.py"
+    if wt_path.is_file():
+        return _load_repo_graph_from_file(wt_path)
+
+    sibling_path = Path(__file__).resolve().parent / "repo_graph.py"
+    if sibling_path.is_file():
+        return _load_repo_graph_from_file(sibling_path)
+
+    import repo_graph as mod  # type: ignore[import-not-found]
+    return mod
+
+
+def _repo_py_fingerprint(repo_root: Path) -> tuple[tuple[str, int, int], ...]:
+    """Return sorted ``(rel_path, mtime_ns, size)`` fingerprint for Python files under ``repo_root``."""
+    entries: list[tuple[str, int, int]] = []
+    if not repo_root.is_dir():
+        return ()
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        dirnames[:] = sorted(d for d in dirnames if d not in _REPO_GRAPH_IGNORED_DIRS)
+        base = Path(dirpath)
+        for fname in filenames:
+            if not fname.endswith(".py"):
+                continue
+            full = base / fname
+            try:
+                st = full.stat()
+                rel = full.relative_to(repo_root).as_posix()
+            except (OSError, ValueError):
+                continue
+            entries.append((rel, st.st_mtime_ns, st.st_size))
+    entries.sort()
+    return tuple(entries)
+
+
+def _is_repo_graph_test_file(repo_root: Path, rel_path: str) -> bool:
+    norm = _normalize_repo_path(rel_path)
+    if not norm.startswith("tests/") or not norm.endswith(".py"):
+        return False
+    if norm.startswith("tests/fixtures/"):
+        return False
+    basename = norm.rsplit("/", 1)[-1]
+    if not (basename.startswith("test_") or basename.endswith("_test.py")):
+        return False
+    return (repo_root / norm).is_file()
+
+
+def _extract_impact_tests_result(rg_res: Any) -> tuple[set[str], list[str]]:
+    """Normalize ``RepoGraph.impact_tests(...)`` return value into ``(raw_tests, parse_errors)``."""
+    raw_tests: set[str] = set()
+    parse_errors: list[str] = []
+    if isinstance(rg_res, dict):
+        raw_errors = rg_res.get("parse_errors")
+        if isinstance(raw_errors, dict):
+            parse_errors.extend(str(k) for k in sorted(raw_errors.keys()))
+        elif isinstance(raw_errors, (list, tuple, set)):
+            parse_errors.extend(str(e) for e in raw_errors)
+        for key in ("impacted_tests", "tests", "impact_tests", "selected_tests", "files"):
+            if key in rg_res:
+                for item in rg_res.get(key) or ():
+                    raw_tests.add(str(item))
+                break
+    else:
+        for item in rg_res or ():
+            raw_tests.add(str(item))
+    return raw_tests, parse_errors
+
+
+# incremental_ci already handles transitive Python imports; RepoGraph at max_depth=1
+# adds direct AST call-site & dynamic-loader precision without exploding through hub CLI modules.
+_REPO_GRAPH_IMPACT_MAX_DEPTH = 1
+
+
+def _run_graph_impact_query(graph: Any, changed_py: list[str]) -> tuple[set[str], list[str]]:
+    if hasattr(graph, "impact_tests"):
+        return _extract_impact_tests_result(
+            graph.impact_tests(changed_py, max_depth=_REPO_GRAPH_IMPACT_MAX_DEPTH)
+        )
+    raw_tests = {
+        str(item)
+        for item in (graph.impact(changed_py, max_depth=_REPO_GRAPH_IMPACT_MAX_DEPTH) or ())
+    }
+    return raw_tests, []
+
+
+def _query_repo_graph_tests(
+    repo_root: Path,
+    changed_py: list[str],
+) -> tuple[list[str], list[str]]:
+    """Query ``RepoGraph`` for impacted test files using an in-process fingerprint cache.
+
+    Returns ``(sorted_test_files, parse_errors)``. Raises on graph/loader errors so callers fail closed.
+    """
+    resolved_root = repo_root.resolve()
+    root_key = str(resolved_root)
+    # Always resolve the loader first so tests monkeypatching _load_repo_graph trigger fail-closed.
+    rg_mod = _load_repo_graph(resolved_root)
+    rg_cls = rg_mod.RepoGraph
+    fingerprint = _repo_py_fingerprint(resolved_root)
+    query_key = (root_key, fingerprint, tuple(sorted(set(changed_py))))
+
+    cached = _REPO_GRAPH_QUERY_CACHE.get(query_key)
+    if cached is not None:
+        return list(cached[0]), list(cached[1])
+
+    persist = (resolved_root / ".ops" / "cache").is_dir()
+
+    if hasattr(rg_cls, "fast_impact_tests"):
+        raw_tests, parse_errors = _extract_impact_tests_result(
+            rg_cls.fast_impact_tests(
+                resolved_root,
+                changed_py,
+                max_depth=_REPO_GRAPH_IMPACT_MAX_DEPTH,
+            )
+        )
+    elif hasattr(rg_cls, "open_for_impact"):
+        if persist:
+            with rg_cls.open_for_impact(resolved_root, persist=True) as graph:
+                raw_tests, parse_errors = _run_graph_impact_query(graph, changed_py)
+        else:
+            cached_entry = _REPO_GRAPH_INSTANCE_CACHE.get(root_key)
+            graph: Any = None
+            if cached_entry is not None and cached_entry[0] is rg_mod:
+                _prev_mod, prev_fp, prev_graph = cached_entry
+                graph = prev_graph
+                if prev_fp != fingerprint:
+                    prev_map = {rel: (mtime, sz) for rel, mtime, sz in prev_fp}
+                    cur_map = {rel: (mtime, sz) for rel, mtime, sz in fingerprint}
+                    delta = [
+                        rel
+                        for rel in (set(prev_map) | set(cur_map))
+                        if prev_map.get(rel) != cur_map.get(rel)
+                    ]
+                    if len(delta) > 50:
+                        graph.build(resolved_root)
+                    elif delta:
+                        graph.update_incremental(delta, repo_root=resolved_root)
+                    _REPO_GRAPH_INSTANCE_CACHE[root_key] = (rg_mod, fingerprint, graph)
+            else:
+                if cached_entry is not None:
+                    try:
+                        cached_entry[2].close()
+                    except Exception:
+                        pass
+                graph = rg_cls.open_for_impact(resolved_root, persist=False)
+                _REPO_GRAPH_INSTANCE_CACHE[root_key] = (rg_mod, fingerprint, graph)
+            raw_tests, parse_errors = _run_graph_impact_query(graph, changed_py)
+    else:
+        if persist:
+            graph = rg_cls.for_repo(resolved_root)
+        else:
+            tmp_dir = _REPO_GRAPH_TEMP_DIRS.get(root_key)
+            if tmp_dir is None or not tmp_dir.is_dir():
+                tmp_dir = Path(tempfile.mkdtemp(prefix="fractalpus_rg_"))
+                _REPO_GRAPH_TEMP_DIRS[root_key] = tmp_dir
+            graph = rg_cls(db_path=tmp_dir / "code_graph.db", repo_root=resolved_root)
+        with graph:
+            if not graph.is_build_complete():
+                graph.build(resolved_root)
+            else:
+                disk_mtimes: dict[str, int] = {
+                    str(row[0]): int(row[1])
+                    for row in graph._conn.execute("SELECT rel_path, mtime_ns FROM files").fetchall()
+                }
+                cur_mtimes: dict[str, int] = {rel: mtime for rel, mtime, _sz in fingerprint}
+                delta = [
+                    rel
+                    for rel in (set(disk_mtimes) | set(cur_mtimes))
+                    if disk_mtimes.get(rel) != cur_mtimes.get(rel)
+                ]
+                if delta:
+                    if len(delta) > 50:
+                        graph.build(resolved_root)
+                    else:
+                        graph.update_incremental(delta, repo_root=resolved_root)
+            raw_tests = {
+                str(item)
+                for item in (graph.impact(changed_py, max_depth=_REPO_GRAPH_IMPACT_MAX_DEPTH) or ())
+            }
+            parse_errors = []
+
+    filtered_tests = sorted(
+        {_normalize_repo_path(t) for t in raw_tests if _is_repo_graph_test_file(resolved_root, t)}
+    )
+    if not parse_errors:
+        _REPO_GRAPH_QUERY_CACHE[query_key] = (list(filtered_tests), [])
+    return filtered_tests, parse_errors
 
 
 def _load_incremental_ci_from_file(inc_path: Path) -> Any:
@@ -1095,33 +1543,103 @@ def _receipt_fields_from_inc(inc_result: dict[str, Any] | None) -> dict[str, Any
     }
 
 
-def select_impacted_tests(repo_root: Path | str, changed_files: list[str]) -> dict[str, Any]:
+def _build_selection_result(
+    *,
+    ci_path: str,
+    full_matrix_required: bool,
+    reason: str,
+    changed_files: list[str],
+    pytest_targets: list[str],
+    high_risk_matches: list[str],
+    impacted_packages: list[str],
+    polyglot_commands: list[str],
+    ecosystem_checks: dict[str, list[str]],
+    receipt: dict[str, Any],
+    repo_graph_used: bool,
+    repo_graph_tests: list[str],
+    version_only_metadata_files: list[str],
+) -> dict[str, Any]:
+    shard_count, shard_matrix = _shard_policy(ci_path, len(pytest_targets))
+    return {
+        "ci_path": ci_path,
+        "shard_count": shard_count,
+        "shard_matrix": shard_matrix,
+        "selected_test_count": len(pytest_targets),
+        "repo_graph_used": repo_graph_used,
+        "repo_graph_tests": list(repo_graph_tests),
+        "version_only_metadata_files": list(version_only_metadata_files),
+        "full_matrix_required": full_matrix_required,
+        "reason": reason,
+        "changed_files": changed_files,
+        "pytest_targets": pytest_targets,
+        "high_risk_matches": high_risk_matches,
+        "impacted_packages": impacted_packages,
+        "polyglot_commands": polyglot_commands,
+        "ecosystem_checks": ecosystem_checks,
+        **receipt,
+    }
+
+
+def select_impacted_tests(
+    repo_root: Path | str,
+    changed_files: list[str],
+    *,
+    base_ref: str | None = None,
+    head_ref: str | None = None,
+    runner: RunnerFn = default_runner,
+) -> dict[str, Any]:
     """Select minimal impacted pytest targets for a set of changed repo-relative paths."""
     root = Path(repo_root)
-    inc = _load_incremental_ci(root)
-    norm_fn = getattr(inc, "normalize_repo_path", None) or getattr(inc, "_normalize_path", _normalize_repo_path)
 
     normalized: list[str] = []
     seen_files: set[str] = set()
     for raw in changed_files:
-        norm = norm_fn(raw)
+        norm = _normalize_repo_path(raw)
         if norm and norm not in seen_files:
             seen_files.add(norm)
             normalized.append(norm)
 
-    if not normalized:
-        return {
-            "full_matrix_required": True,
-            "reason": "No changed files detected; defaulting to full test matrix.",
-            "changed_files": [],
-            "pytest_targets": ["tests"],
-            "high_risk_matches": [],
-            "impacted_packages": [],
-            "polyglot_commands": [],
-            "ecosystem_checks": {},
+    kill_switch, kill_switch_val = _is_full_suite_env_enabled()
+    if kill_switch:
+        receipt = {
             **_receipt_fields_from_inc(None),
             "full_suite": True,
+            "kill_switch_active": True,
+            "fail_closed_reason": f"env_override:FRACTALPUS_CI_FULL={kill_switch_val}",
         }
+        return _build_selection_result(
+            ci_path="full_matrix",
+            full_matrix_required=True,
+            reason=f"FRACTALPUS_CI_FULL={kill_switch_val} kill switch active; running full matrix.",
+            changed_files=normalized,
+            pytest_targets=["tests"],
+            high_risk_matches=[],
+            impacted_packages=[],
+            polyglot_commands=[],
+            ecosystem_checks={},
+            receipt=receipt,
+            repo_graph_used=False,
+            repo_graph_tests=[],
+            version_only_metadata_files=[],
+        )
+
+    if not normalized:
+        receipt = {**_receipt_fields_from_inc(None), "full_suite": True}
+        return _build_selection_result(
+            ci_path="full_matrix",
+            full_matrix_required=True,
+            reason="No changed files detected; defaulting to full test matrix.",
+            changed_files=[],
+            pytest_targets=["tests"],
+            high_risk_matches=[],
+            impacted_packages=[],
+            polyglot_commands=[],
+            ecosystem_checks={},
+            receipt=receipt,
+            repo_graph_used=False,
+            repo_graph_tests=[],
+            version_only_metadata_files=[],
+        )
 
     repo_config = _load_repo_config(root)
     configured_globs = _load_high_risk_globs(repo_config)
@@ -1133,6 +1651,34 @@ def select_impacted_tests(repo_root: Path | str, changed_files: list[str]) -> di
         has_python_changes,
     ) = _route_polyglot_changes(normalized, repo_config)
 
+    conftest_matches = [p for p in normalized if _is_conftest_path(p)]
+    if conftest_matches:
+        hr_pytest_targets = (
+            ["tests"]
+            if (has_python_changes or not polyglot_ecosystems or (root / "tests").is_dir())
+            else []
+        )
+        receipt = {
+            **_receipt_fields_from_inc(None),
+            "full_suite": True,
+            "fail_closed_reason": f"conftest:{','.join(conftest_matches)}",
+        }
+        return _build_selection_result(
+            ci_path="full_matrix",
+            full_matrix_required=True,
+            reason=f"conftest.py changed ({', '.join(conftest_matches)}); failing closed to full matrix.",
+            changed_files=normalized,
+            pytest_targets=hr_pytest_targets,
+            high_risk_matches=[],
+            impacted_packages=impacted_packages,
+            polyglot_commands=polyglot_commands,
+            ecosystem_checks=ecosystem_checks,
+            receipt=receipt,
+            repo_graph_used=False,
+            repo_graph_tests=[],
+            version_only_metadata_files=[],
+        )
+
     high_risk_matches = [p for p in normalized if _is_high_risk_path(p, configured_globs)]
     if high_risk_matches:
         hr_pytest_targets = (
@@ -1140,101 +1686,274 @@ def select_impacted_tests(repo_root: Path | str, changed_files: list[str]) -> di
             if (has_python_changes or not polyglot_ecosystems or (root / "tests").is_dir())
             else []
         )
-        return {
-            "full_matrix_required": True,
-            "reason": f"High-risk core files changed: {', '.join(high_risk_matches)}",
-            "changed_files": normalized,
-            "pytest_targets": hr_pytest_targets,
-            "high_risk_matches": high_risk_matches,
-            "impacted_packages": impacted_packages,
-            "polyglot_commands": polyglot_commands,
-            "ecosystem_checks": ecosystem_checks,
+        receipt = {**_receipt_fields_from_inc(None), "full_suite": True}
+        return _build_selection_result(
+            ci_path="full_matrix",
+            full_matrix_required=True,
+            reason=f"High-risk core files changed: {', '.join(high_risk_matches)}",
+            changed_files=normalized,
+            pytest_targets=hr_pytest_targets,
+            high_risk_matches=high_risk_matches,
+            impacted_packages=impacted_packages,
+            polyglot_commands=polyglot_commands,
+            ecosystem_checks=ecosystem_checks,
+            receipt=receipt,
+            repo_graph_used=False,
+            repo_graph_tests=[],
+            version_only_metadata_files=[],
+        )
+
+    version_only_metadata_files: list[str] = []
+    unverified_metadata_files: list[str] = []
+    if "pyproject.toml" in normalized:
+        if _is_version_only_pyproject_diff(root, base_ref, head_ref, runner=runner):
+            version_only_metadata_files.append("pyproject.toml")
+        else:
+            unverified_metadata_files.append("pyproject.toml")
+    if "plugin.json" in normalized:
+        if _is_version_only_plugin_json_diff(root, base_ref, head_ref, runner=runner):
+            version_only_metadata_files.append("plugin.json")
+        else:
+            unverified_metadata_files.append("plugin.json")
+    version_only_metadata_files.sort()
+
+    if unverified_metadata_files:
+        receipt = {
             **_receipt_fields_from_inc(None),
             "full_suite": True,
+            "fail_closed_reason": f"unverified_metadata:{','.join(unverified_metadata_files)}",
         }
+        return _build_selection_result(
+            ci_path="full_matrix",
+            full_matrix_required=True,
+            reason=(
+                f"Unverified metadata/manifest files changed ({', '.join(unverified_metadata_files)}); "
+                "failing closed to full matrix."
+            ),
+            changed_files=normalized,
+            pytest_targets=["tests"],
+            high_risk_matches=[],
+            impacted_packages=impacted_packages,
+            polyglot_commands=polyglot_commands,
+            ecosystem_checks=ecosystem_checks,
+            receipt=receipt,
+            repo_graph_used=False,
+            repo_graph_tests=[],
+            version_only_metadata_files=version_only_metadata_files,
+        )
 
-    inc_result = inc.select_affected_tests(root, normalized)
+    version_only_set = set(version_only_metadata_files)
+    fast_targets: set[str] = set()
+    remaining_files: list[str] = []
+    for path_str in normalized:
+        mapped = _fast_path_targets_for_file(path_str, version_only_set)
+        if mapped is not None:
+            for candidate in mapped:
+                if (root / candidate).is_file():
+                    fast_targets.add(candidate)
+        else:
+            remaining_files.append(path_str)
+
+    if not remaining_files and not polyglot_ecosystems:
+        if fast_targets:
+            selected_fast = sorted(fast_targets)
+            reason = f"Docs/assets/release fast path matched {len(selected_fast)} test file(s)."
+        else:
+            selected_fast = ["tests"] if (root / "tests").is_dir() else []
+            reason = "Docs/assets/release fast path found no targeted tests; falling back to tests directory."
+        receipt = {
+            **_receipt_fields_from_inc(None),
+            "selected_tests": list(selected_fast),
+            "full_suite": False,
+        }
+        return _build_selection_result(
+            ci_path="docs_release_fast",
+            full_matrix_required=False,
+            reason=reason,
+            changed_files=normalized,
+            pytest_targets=selected_fast,
+            high_risk_matches=[],
+            impacted_packages=impacted_packages,
+            polyglot_commands=polyglot_commands,
+            ecosystem_checks=ecosystem_checks,
+            receipt=receipt,
+            repo_graph_used=False,
+            repo_graph_tests=[],
+            version_only_metadata_files=version_only_metadata_files,
+        )
+
+    # Pre-validate changed Python files with ast.parse so syntax errors fail closed immediately.
+    changed_py: list[str] = []
+    for path_str in remaining_files:
+        if not path_str.endswith(".py"):
+            continue
+        changed_py.append(path_str)
+        full_py = root / path_str
+        if full_py.is_file():
+            try:
+                ast.parse(full_py.read_bytes().decode("utf-8"), filename=path_str)
+            except (SyntaxError, UnicodeDecodeError, ValueError, OSError) as exc:
+                receipt = {
+                    **_receipt_fields_from_inc(None),
+                    "full_suite": True,
+                    "fail_closed_reason": f"ast_parse_error:{path_str}",
+                }
+                return _build_selection_result(
+                    ci_path="full_matrix",
+                    full_matrix_required=True,
+                    reason=f"AST parse error in {path_str} ({type(exc).__name__}); failing closed to full matrix.",
+                    changed_files=normalized,
+                    pytest_targets=["tests"],
+                    high_risk_matches=[],
+                    impacted_packages=impacted_packages,
+                    polyglot_commands=polyglot_commands,
+                    ecosystem_checks=ecosystem_checks,
+                    receipt=receipt,
+                    repo_graph_used=False,
+                    repo_graph_tests=[],
+                    version_only_metadata_files=version_only_metadata_files,
+                )
+
+    inc = _load_incremental_ci(root)
+    inc_result = inc.select_affected_tests(root, remaining_files) if remaining_files else {}
     receipt = _receipt_fields_from_inc(inc_result)
     fallback_full = bool(inc_result.get("fallback_full_suite"))
     selected_tests = list(inc_result.get("selected_tests") or [])
     rationale = str(inc_result.get("rationale") or "")
 
-    targets: set[str] = set(selected_tests)
-    tests_dir = root / "tests"
-    showcase_test = tests_dir / "test_svg_readme_showcase.py"
-
-    for path_str in normalized:
-        if path_str in _PACKAGING_METADATA_FILES:
-            for pkg_test in _PACKAGING_METADATA_TESTS:
-                if (root / pkg_test).is_file():
-                    targets.add(pkg_test)
-            continue
-
-        if (
-            path_str == "README.md"
-            or path_str.endswith(".svg")
-            or any(path_str.startswith(prefix) for prefix in _DOCS_ASSET_PREFIXES)
-        ):
-            if showcase_test.is_file():
-                targets.add("tests/test_svg_readme_showcase.py")
+    targets: set[str] = set(selected_tests) | set(fast_targets)
+    showcase_test = root / "tests" / "test_svg_readme_showcase.py"
+    for path_str in remaining_files:
+        if path_str.endswith(".svg") and showcase_test.is_file():
+            targets.add("tests/test_svg_readme_showcase.py")
 
     if polyglot_ecosystems:
         if fallback_full:
             pg_pytest_targets = ["tests"] if (has_python_changes or (root / "tests").is_dir()) else []
         else:
             pg_pytest_targets = sorted(targets) if targets else (["tests"] if has_python_changes else [])
-        return {
-            "full_matrix_required": True,
-            "reason": (
+        return _build_selection_result(
+            ci_path="full_matrix",
+            full_matrix_required=True,
+            reason=(
                 f"Non-Python ecosystem changes detected ({', '.join(polyglot_ecosystems)}); "
                 "routing polyglot checks."
             ),
-            "changed_files": normalized,
-            "pytest_targets": pg_pytest_targets,
-            "high_risk_matches": [],
-            "impacted_packages": impacted_packages,
-            "polyglot_commands": polyglot_commands,
-            "ecosystem_checks": ecosystem_checks,
-            **receipt,
-        }
+            changed_files=normalized,
+            pytest_targets=pg_pytest_targets,
+            high_risk_matches=[],
+            impacted_packages=impacted_packages,
+            polyglot_commands=polyglot_commands,
+            ecosystem_checks=ecosystem_checks,
+            receipt=receipt,
+            repo_graph_used=False,
+            repo_graph_tests=[],
+            version_only_metadata_files=version_only_metadata_files,
+        )
+
+    repo_graph_used = False
+    repo_graph_tests: list[str] = []
+    if changed_py:
+        try:
+            rg_tests, rg_parse_errors = _query_repo_graph_tests(root, changed_py)
+        except Exception as exc:
+            fail_receipt = {
+                **receipt,
+                "full_suite": True,
+                "fail_closed_reason": f"repo_graph_error:{type(exc).__name__}",
+            }
+            return _build_selection_result(
+                ci_path="full_matrix",
+                full_matrix_required=True,
+                reason=f"RepoGraph impact query failed ({type(exc).__name__}: {exc}); failing closed to full matrix.",
+                changed_files=normalized,
+                pytest_targets=["tests"],
+                high_risk_matches=[],
+                impacted_packages=impacted_packages,
+                polyglot_commands=polyglot_commands,
+                ecosystem_checks=ecosystem_checks,
+                receipt=fail_receipt,
+                repo_graph_used=False,
+                repo_graph_tests=[],
+                version_only_metadata_files=version_only_metadata_files,
+            )
+        if rg_parse_errors:
+            fail_receipt = {
+                **receipt,
+                "full_suite": True,
+                "fail_closed_reason": f"repo_graph_parse_errors:{','.join(rg_parse_errors)}",
+            }
+            return _build_selection_result(
+                ci_path="full_matrix",
+                full_matrix_required=True,
+                reason=(
+                    f"RepoGraph reported parse errors ({', '.join(rg_parse_errors)}); "
+                    "failing closed to full matrix."
+                ),
+                changed_files=normalized,
+                pytest_targets=["tests"],
+                high_risk_matches=[],
+                impacted_packages=impacted_packages,
+                polyglot_commands=polyglot_commands,
+                ecosystem_checks=ecosystem_checks,
+                receipt=fail_receipt,
+                repo_graph_used=True,
+                repo_graph_tests=[],
+                version_only_metadata_files=version_only_metadata_files,
+            )
+        repo_graph_used = True
+        repo_graph_tests = rg_tests
+        targets.update(rg_tests)
 
     if fallback_full:
-        return {
-            "full_matrix_required": True,
-            "reason": rationale or "incremental_ci requested full suite fallback.",
-            "changed_files": normalized,
-            "pytest_targets": ["tests"],
-            "high_risk_matches": [],
-            "impacted_packages": impacted_packages,
-            "polyglot_commands": polyglot_commands,
-            "ecosystem_checks": ecosystem_checks,
-            **receipt,
-        }
+        return _build_selection_result(
+            ci_path="full_matrix",
+            full_matrix_required=True,
+            reason=rationale or "incremental_ci requested full suite fallback.",
+            changed_files=normalized,
+            pytest_targets=["tests"],
+            high_risk_matches=[],
+            impacted_packages=impacted_packages,
+            polyglot_commands=polyglot_commands,
+            ecosystem_checks=ecosystem_checks,
+            receipt=receipt,
+            repo_graph_used=repo_graph_used,
+            repo_graph_tests=repo_graph_tests,
+            version_only_metadata_files=version_only_metadata_files,
+        )
 
     if not targets:
-        return {
-            "full_matrix_required": False,
-            "reason": rationale or "No specific test files matched; falling back to tests directory.",
-            "changed_files": normalized,
-            "pytest_targets": ["tests"],
-            "high_risk_matches": [],
-            "impacted_packages": impacted_packages,
-            "polyglot_commands": polyglot_commands,
-            "ecosystem_checks": ecosystem_checks,
-            **receipt,
-        }
+        return _build_selection_result(
+            ci_path="ast_scoped",
+            full_matrix_required=False,
+            reason=rationale or "No specific test files matched; falling back to tests directory.",
+            changed_files=normalized,
+            pytest_targets=["tests"],
+            high_risk_matches=[],
+            impacted_packages=impacted_packages,
+            polyglot_commands=polyglot_commands,
+            ecosystem_checks=ecosystem_checks,
+            receipt=receipt,
+            repo_graph_used=repo_graph_used,
+            repo_graph_tests=repo_graph_tests,
+            version_only_metadata_files=version_only_metadata_files,
+        )
 
-    return {
-        "full_matrix_required": False,
-        "reason": rationale or f"Scoped change matched {len(targets)} test file(s).",
-        "changed_files": normalized,
-        "pytest_targets": sorted(targets),
-        "high_risk_matches": [],
-        "impacted_packages": impacted_packages,
-        "polyglot_commands": polyglot_commands,
-        "ecosystem_checks": ecosystem_checks,
-        **receipt,
-    }
+    return _build_selection_result(
+        ci_path="ast_scoped",
+        full_matrix_required=False,
+        reason=rationale or f"Scoped change matched {len(targets)} test file(s).",
+        changed_files=normalized,
+        pytest_targets=sorted(targets),
+        high_risk_matches=[],
+        impacted_packages=impacted_packages,
+        polyglot_commands=polyglot_commands,
+        ecosystem_checks=ecosystem_checks,
+        receipt=receipt,
+        repo_graph_used=repo_graph_used,
+        repo_graph_tests=repo_graph_tests,
+        version_only_metadata_files=version_only_metadata_files,
+    )
 
 
 def _git_changed_files(
@@ -1357,6 +2076,8 @@ def format_triage_log_summary(triage: dict[str, Any]) -> str:
 def format_select_tests_summary(result: dict[str, Any]) -> str:
     """Format a compact single-line summary for --select-tests."""
     full_matrix = "true" if bool(result.get("full_matrix_required")) else "false"
+    ci_path = str(result.get("ci_path") or "")
+    shards = result.get("shard_count")
     targets = list(result.get("pytest_targets") or [])
     changed = list(result.get("changed_files") or [])
     high_risk = list(result.get("high_risk_matches") or [])
@@ -1366,9 +2087,35 @@ def format_select_tests_summary(result: dict[str, Any]) -> str:
         f"targets={len(targets)}",
         f"high_risk={len(high_risk)}",
     ]
+    if ci_path:
+        parts.append(f"ci_path={ci_path}")
+    if shards is not None:
+        parts.append(f"shards={shards}")
     if targets:
         parts.append(f"pytest_targets={','.join(str(t) for t in targets)}")
     return " ".join(parts)
+
+
+def format_select_tests_github_summary(result: dict[str, Any]) -> str:
+    """Format a compact Markdown table for ``GITHUB_STEP_SUMMARY``."""
+    changed = list(result.get("changed_files") or [])
+    reason = str(result.get("reason") or "").replace("|", "\\|").replace("\n", " ")
+    return "\n".join(
+        [
+            "### CI Routing Summary",
+            "",
+            "| Field | Value |",
+            "| --- | --- |",
+            f"| `ci_path` | `{result.get('ci_path', '')}` |",
+            f"| `full_matrix_required` | `{'true' if result.get('full_matrix_required') else 'false'}` |",
+            f"| `shard_count` | `{result.get('shard_count', '')}` |",
+            f"| `selected_test_count` | `{result.get('selected_test_count', len(result.get('pytest_targets') or []))}` |",
+            f"| `changed_files` | `{len(changed)}` |",
+            f"| `repo_graph_used` | `{'true' if result.get('repo_graph_used') else 'false'}` |",
+            f"| `reason` | {reason} |",
+            "",
+        ]
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1408,7 +2155,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--github-output",
         type=Path,
-        help="Optional GitHub Actions output file to append full_matrix_required and pytest_targets.",
+        help="Optional GitHub Actions output file to append ci_path, full_matrix_required, pytest_targets, shard_count, shard_matrix, and selected_test_count.",
+    )
+    parser.add_argument(
+        "--github-summary",
+        action="store_true",
+        help="Append a Markdown CI routing summary table to GITHUB_STEP_SUMMARY when set.",
     )
     parser.add_argument(
         "--triage-log",
@@ -1488,7 +2240,12 @@ def main(argv: list[str] | None = None) -> int:
                 parser.error("--select-tests requires --base <ref> when --changed-files is not provided.")
             changed = _git_changed_files(args.repo_root, args.base, args.head, timeout=args.timeout)
 
-        result = select_impacted_tests(args.repo_root, changed)
+        result = select_impacted_tests(
+            args.repo_root,
+            changed,
+            base_ref=args.base,
+            head_ref=args.head,
+        )
         if args.summary:
             print(format_select_tests_summary(result))
         else:
@@ -1497,8 +2254,20 @@ def main(argv: list[str] | None = None) -> int:
         if args.github_output is not None:
             args.github_output.parent.mkdir(parents=True, exist_ok=True)
             with args.github_output.open("a", encoding="utf-8") as fh:
+                fh.write(f"ci_path={result['ci_path']}\n")
                 fh.write(f"full_matrix_required={'true' if result['full_matrix_required'] else 'false'}\n")
                 fh.write(f"pytest_targets={' '.join(result['pytest_targets'])}\n")
+                fh.write(f"shard_count={result['shard_count']}\n")
+                fh.write(f"shard_matrix={result['shard_matrix']}\n")
+                fh.write(f"selected_test_count={result['selected_test_count']}\n")
+
+        if args.github_summary:
+            summary_path_raw = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+            if summary_path_raw:
+                summary_path = Path(summary_path_raw)
+                summary_path.parent.mkdir(parents=True, exist_ok=True)
+                with summary_path.open("a", encoding="utf-8") as fh:
+                    fh.write(format_select_tests_github_summary(result))
 
         return 0
 

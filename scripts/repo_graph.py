@@ -17,7 +17,7 @@ from pathlib import Path
 import re
 import sqlite3
 import sys
-from typing import Iterable
+from typing import Any, Iterable
 
 try:
     from scripts.summary_emitter import emit_summary
@@ -137,6 +137,7 @@ _MODEL_KEYWORDS: tuple[str, ...] = (
 )
 
 _CONST_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+_DOTTED_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
 _MAX_SIGNATURE_LEN = 160
 
@@ -408,14 +409,332 @@ def _collect_imports_in_body(
             stack.extend(ast.iter_child_nodes(node))
 
 
-def _parse_python_file(
+def _parse_file_parent_depth(
+    node: ast.AST,
+    parent_depths: dict[str, int],
+) -> int | None:
+    """Return how many ``.parent`` steps above ``__file__`` ``node`` represents, or None."""
+    if isinstance(node, ast.Name):
+        if node.id == "__file__":
+            return 0
+        return parent_depths.get(node.id)
+    if isinstance(node, ast.Call):
+        callee = _callee_dotted_name(node.func)
+        if callee in ("Path", "pathlib.Path") and len(node.args) == 1 and not node.keywords:
+            return _parse_file_parent_depth(node.args[0], parent_depths)
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr in ("resolve", "absolute")
+            and not node.args
+        ):
+            return _parse_file_parent_depth(node.func.value, parent_depths)
+        return None
+    if isinstance(node, ast.Attribute) and node.attr == "parent":
+        inner = _parse_file_parent_depth(node.value, parent_depths)
+        return inner + 1 if inner is not None else None
+    if (
+        isinstance(node, ast.Subscript)
+        and isinstance(node.value, ast.Attribute)
+        and node.value.attr == "parents"
+        and isinstance(node.slice, ast.Constant)
+        and isinstance(node.slice.value, int)
+        and not isinstance(node.slice.value, bool)
+        and node.slice.value >= 0
+    ):
+        inner = _parse_file_parent_depth(node.value.value, parent_depths)
+        return inner + 1 + node.slice.value if inner is not None else None
+    return None
+
+
+def _resolve_relative_from_depth(
+    from_rel: str,
+    depth: int,
+    segments: list[str],
+) -> str | None:
+    """Join ``segments`` onto the directory ``depth`` parents above ``from_rel``."""
+    from_parts = from_rel.split("/")
+    if depth <= 0 or depth > len(from_parts):
+        return None
+    base = list(from_parts[: len(from_parts) - depth])
+    for seg in segments:
+        norm_seg = seg.replace("\\", "/")
+        for part in norm_seg.split("/"):
+            if not part or part == ".":
+                continue
+            if part == "..":
+                if not base:
+                    return None
+                base.pop()
+            else:
+                base.append(part)
+    if not base:
+        return None
+    return "/".join(base)
+
+
+def _extract_div_chain(node: ast.AST) -> list[ast.AST]:
+    """Flatten left-associative ``BinOp(Div)`` expressions into operand list."""
+    parts: list[ast.AST] = []
+    cur: ast.AST = node
+    while isinstance(cur, ast.BinOp) and isinstance(cur.op, ast.Div):
+        parts.append(cur.right)
+        cur = cur.left
+    parts.append(cur)
+    parts.reverse()
+    return parts
+
+
+def _extract_str_segment(
+    node: ast.AST,
+    path_bindings: dict[str, str],
+) -> str | None:
+    """Extract a static string path segment from a literal, ``str(...)``, or bound name."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name) and node.id in path_bindings:
+        return path_bindings[node.id]
+    if (
+        isinstance(node, ast.Call)
+        and _callee_dotted_name(node.func) == "str"
+        and len(node.args) == 1
+        and not node.keywords
+    ):
+        return _extract_str_segment(node.args[0], path_bindings)
+    return None
+
+
+def _extract_py_path_from_expr(
+    node: ast.AST,
+    from_rel: str,
+    path_bindings: dict[str, str],
+    parent_depths: dict[str, int],
+) -> str | None:
+    """Statically resolve a ``.py`` path expression for dynamic loader edge extraction."""
+    if isinstance(node, ast.Name):
+        return path_bindings.get(node.id)
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        norm = _strip_leading_dot_slash(node.value)
+        if norm.endswith(".py"):
+            return norm
+        return None
+    if isinstance(node, ast.Call):
+        callee = _callee_dotted_name(node.func)
+        if callee in ("Path", "pathlib.Path", "str") and len(node.args) == 1 and not node.keywords:
+            return _extract_py_path_from_expr(
+                node.args[0], from_rel, path_bindings, parent_depths
+            )
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr in ("resolve", "absolute")
+            and not node.args
+        ):
+            return _extract_py_path_from_expr(
+                node.func.value, from_rel, path_bindings, parent_depths
+            )
+        return None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        chain = _extract_div_chain(node)
+        base = chain[0]
+        rest = chain[1:]
+        literal_segs: list[str] = []
+        for seg_node in rest:
+            seg = _extract_str_segment(seg_node, path_bindings)
+            if seg is None:
+                return None
+            literal_segs.append(seg)
+        depth = _parse_file_parent_depth(base, parent_depths)
+        if depth is not None:
+            resolved = _resolve_relative_from_depth(from_rel, depth, literal_segs)
+            if resolved and resolved.endswith(".py"):
+                return resolved
+            return None
+        base_str = _extract_str_segment(base, path_bindings)
+        if base_str is not None:
+            joined = _strip_leading_dot_slash(
+                "/".join([base_str.strip("/"), *(s.strip("/") for s in literal_segs if s.strip("/"))])
+            )
+            return joined if joined.endswith(".py") else None
+        # Arbitrary root variable (e.g. REPO_ROOT / "scripts" / "ci_router.py")
+        joined = _strip_leading_dot_slash(
+            "/".join(s.strip("/") for s in literal_segs if s.strip("/"))
+        )
+        return joined if joined.endswith(".py") else None
+    return None
+
+
+def _get_call_arg(
+    call: ast.Call,
+    index: int,
+    *kw_names: str,
+) -> ast.AST | None:
+    if len(call.args) > index:
+        return call.args[index]
+    for kw in call.keywords:
+        if kw.arg in kw_names:
+            return kw.value
+    return None
+
+
+def _record_dynamic_loader_call(
+    call: ast.Call,
+    from_qual: str,
+    from_rel: str,
+    path_bindings: dict[str, str],
+    parent_depths: dict[str, int],
+    edges_out: list[_RawEdge],
+    seen: set[tuple[str, str, str, int]],
+) -> None:
+    dotted = _callee_dotted_name(call.func)
+    if not dotted:
+        return
+    lineno = getattr(call, "lineno", 1)
+
+    if dotted == "spec_from_file_location" or dotted.endswith(".spec_from_file_location"):
+        name_arg = _get_call_arg(call, 0, "name")
+        path_arg = _get_call_arg(call, 1, "location")
+        resolved_path = (
+            _extract_py_path_from_expr(path_arg, from_rel, path_bindings, parent_depths)
+            if path_arg is not None
+            else None
+        )
+        if resolved_path is not None:
+            key = (from_qual, resolved_path, "import", lineno)
+            if key not in seen:
+                seen.add(key)
+                edges_out.append(_RawEdge(*key))
+            return
+        if isinstance(name_arg, ast.Constant) and isinstance(name_arg.value, str):
+            name_str = name_arg.value.strip()
+            if _DOTTED_NAME_RE.fullmatch(name_str):
+                key = (from_qual, name_str, "import", lineno)
+                if key not in seen:
+                    seen.add(key)
+                    edges_out.append(_RawEdge(*key))
+        return
+
+    if dotted == "load_sibling_module" or dotted.endswith(".load_sibling_module"):
+        mod_arg = _get_call_arg(call, 0, "module_name", "name")
+        if isinstance(mod_arg, ast.Constant) and isinstance(mod_arg.value, str):
+            mod_name = mod_arg.value.strip()
+            if mod_name.endswith(".py"):
+                mod_name = mod_name[:-3]
+            if _DOTTED_NAME_RE.fullmatch(mod_name):
+                for target in (f".{mod_name}", mod_name):
+                    key = (from_qual, target, "import", lineno)
+                    if key not in seen:
+                        seen.add(key)
+                        edges_out.append(_RawEdge(*key))
+
+
+def _collect_scope_data_in_body(
+    nodes: Iterable[ast.AST],
+    from_qual: str,
+    from_rel: str,
+    edges_out: list[_RawEdge],
+    seen: set[tuple[str, str, str, int]],
+    base_path_bindings: dict[str, str] | None = None,
+    base_parent_depths: dict[str, int] | None = None,
+) -> tuple[dict[str, tuple[str, str]], dict[str, str], dict[str, int]]:
+    """Single-pass scope walker collecting imports, aliases, calls, and dynamic loader edges."""
+    aliases: dict[str, tuple[str, str]] = {}
+    path_bindings = dict(base_path_bindings) if base_path_bindings else {}
+    parent_depths = dict(base_parent_depths) if base_parent_depths else {}
+    stack: list[ast.AST] = list(reversed(list(nodes)))
+    append_edge = edges_out.append
+    seen_add = seen.add
+    iter_children = ast.iter_child_nodes
+
+    while stack:
+        node = stack.pop()
+        ntype = type(node)
+        if ntype is ast.FunctionDef or ntype is ast.AsyncFunctionDef or ntype is ast.ClassDef:
+            continue
+        if ntype is ast.Import:
+            lineno = getattr(node, "lineno", 1)
+            for alias in node.names:
+                local = alias.asname or alias.name.split(".")[0]
+                aliases[local] = (alias.name, "module")
+                key = (from_qual, alias.name, "import", lineno)
+                if key not in seen:
+                    seen_add(key)
+                    append_edge(_RawEdge(*key))
+            continue
+        if ntype is ast.ImportFrom:
+            lineno = getattr(node, "lineno", 1)
+            prefix = "." * node.level + (node.module or "")
+            mod = node.module
+            for alias in node.names:
+                aname = alias.name
+                if aname == "*":
+                    to_name = prefix
+                else:
+                    local = alias.asname or aname
+                    if mod:
+                        to_name = f"{prefix}.{aname}"
+                    else:
+                        to_name = f"{prefix}{aname}"
+                    aliases[local] = (to_name, "symbol_or_module")
+                if to_name:
+                    key = (from_qual, to_name, "import", lineno)
+                    if key not in seen:
+                        seen_add(key)
+                        append_edge(_RawEdge(*key))
+            continue
+        if ntype is ast.Call:
+            dotted = _callee_dotted_name(node.func)
+            if dotted:
+                key = (from_qual, dotted, "call", getattr(node, "lineno", 1))
+                if key not in seen:
+                    seen_add(key)
+                    append_edge(_RawEdge(*key))
+                if (
+                    dotted == "spec_from_file_location"
+                    or dotted.endswith(".spec_from_file_location")
+                    or dotted == "load_sibling_module"
+                    or dotted.endswith(".load_sibling_module")
+                ):
+                    _record_dynamic_loader_call(
+                        node, from_qual, from_rel, path_bindings, parent_depths, edges_out, seen
+                    )
+        elif ntype is ast.Assign and node.value is not None:
+            resolved_path = _extract_py_path_from_expr(
+                node.value, from_rel, path_bindings, parent_depths
+            )
+            depth = _parse_file_parent_depth(node.value, parent_depths)
+            if resolved_path is not None or depth is not None:
+                for target in node.targets:
+                    if type(target) is ast.Name:
+                        if resolved_path is not None:
+                            path_bindings[target.id] = resolved_path
+                        if depth is not None:
+                            parent_depths[target.id] = depth
+        elif ntype is ast.AnnAssign and node.value is not None:
+            if type(node.target) is ast.Name:
+                resolved_path = _extract_py_path_from_expr(
+                    node.value, from_rel, path_bindings, parent_depths
+                )
+                depth = _parse_file_parent_depth(node.value, parent_depths)
+                if resolved_path is not None:
+                    path_bindings[node.target.id] = resolved_path
+                if depth is not None:
+                    parent_depths[node.target.id] = depth
+
+        children = list(iter_children(node))
+        if children:
+            children.reverse()
+            stack.extend(children)
+
+    return aliases, path_bindings, parent_depths
+
+
+def _parse_python_file_with_error(
     full_path: Path,
     rel_path: str,
     *,
     raw_bytes: bytes | None = None,
     mtime_ns: int | None = None,
-) -> _ParsedFile | None:
-    """Parse a Python source file into symbols, raw edges, and metadata."""
+) -> tuple[_ParsedFile | None, str | None]:
+    """Parse a Python source file into symbols, raw edges, and metadata, returning any error."""
     try:
         if mtime_ns is None:
             mtime_ns = full_path.stat().st_mtime_ns
@@ -423,8 +742,8 @@ def _parse_python_file(
             raw_bytes = full_path.read_bytes()
         source = raw_bytes.decode("utf-8")
         tree = ast.parse(source, filename=rel_path)
-    except (OSError, UnicodeDecodeError, SyntaxError):
-        return None
+    except (OSError, UnicodeDecodeError, SyntaxError) as exc:
+        return None, f"{type(exc).__name__}: {exc}"
 
     content_sha256 = hashlib.sha256(raw_bytes).hexdigest()
     ast_sha256 = compute_ast_sha256(tree)
@@ -463,41 +782,60 @@ def _parse_python_file(
             )
         )
 
-    _collect_imports_in_body(tree.body, module_qual, edges, seen_edges)
-    _collect_calls_in_body(tree.body, module_qual, edges, seen_edges)
+    import_aliases: dict[str, dict[str, tuple[str, str]]] = {}
+    mod_aliases, mod_path_bindings, mod_parent_depths = _collect_scope_data_in_body(
+        tree.body, module_qual, rel_path, edges, seen_edges
+    )
+    if mod_aliases:
+        import_aliases[module_qual] = mod_aliases
 
     for node in tree.body:
         if isinstance(node, ast.FunctionDef):
             qual_id = f"{rel_path}::{node.name}"
             full_sig = _func_full_signature(node)
             add_symbol(qual_id, node.name, "function", node, _truncate(full_sig), full_sig)
-            _collect_imports_in_body(node.body, qual_id, edges, seen_edges)
-            _collect_calls_in_body(node.body, qual_id, edges, seen_edges)
+            fn_aliases, _, _ = _collect_scope_data_in_body(
+                node.body, qual_id, rel_path, edges, seen_edges, mod_path_bindings, mod_parent_depths
+            )
+            if fn_aliases:
+                import_aliases[qual_id] = fn_aliases
         elif isinstance(node, ast.AsyncFunctionDef):
             qual_id = f"{rel_path}::{node.name}"
             full_sig = _func_full_signature(node)
             add_symbol(qual_id, node.name, "async_function", node, _truncate(full_sig), full_sig)
-            _collect_imports_in_body(node.body, qual_id, edges, seen_edges)
-            _collect_calls_in_body(node.body, qual_id, edges, seen_edges)
+            fn_aliases, _, _ = _collect_scope_data_in_body(
+                node.body, qual_id, rel_path, edges, seen_edges, mod_path_bindings, mod_parent_depths
+            )
+            if fn_aliases:
+                import_aliases[qual_id] = fn_aliases
         elif isinstance(node, ast.ClassDef):
             cls_qual = f"{rel_path}::{node.name}"
             full_sig = _class_full_signature(node)
             add_symbol(cls_qual, node.name, "class", node, _truncate(full_sig), full_sig)
-            _collect_imports_in_body(node.body, cls_qual, edges, seen_edges)
-            _collect_calls_in_body(node.body, cls_qual, edges, seen_edges)
+            cls_aliases, cls_path_bindings, cls_parent_depths = _collect_scope_data_in_body(
+                node.body, cls_qual, rel_path, edges, seen_edges, mod_path_bindings, mod_parent_depths
+            )
+            if cls_aliases:
+                import_aliases[cls_qual] = cls_aliases
             for item in node.body:
                 if isinstance(item, ast.FunctionDef):
                     m_qual = f"{rel_path}::{node.name}.{item.name}"
                     m_full_sig = _func_full_signature(item)
                     add_symbol(m_qual, item.name, "method", item, _truncate(m_full_sig), m_full_sig)
-                    _collect_imports_in_body(item.body, m_qual, edges, seen_edges)
-                    _collect_calls_in_body(item.body, m_qual, edges, seen_edges)
+                    m_aliases, _, _ = _collect_scope_data_in_body(
+                        item.body, m_qual, rel_path, edges, seen_edges, cls_path_bindings, cls_parent_depths
+                    )
+                    if m_aliases:
+                        import_aliases[m_qual] = m_aliases
                 elif isinstance(item, ast.AsyncFunctionDef):
                     m_qual = f"{rel_path}::{node.name}.{item.name}"
                     m_full_sig = _func_full_signature(item)
                     add_symbol(m_qual, item.name, "async_method", item, _truncate(m_full_sig), m_full_sig)
-                    _collect_imports_in_body(item.body, m_qual, edges, seen_edges)
-                    _collect_calls_in_body(item.body, m_qual, edges, seen_edges)
+                    m_aliases, _, _ = _collect_scope_data_in_body(
+                        item.body, m_qual, rel_path, edges, seen_edges, cls_path_bindings, cls_parent_depths
+                    )
+                    if m_aliases:
+                        import_aliases[m_qual] = m_aliases
         elif isinstance(node, ast.Assign):
             for target in node.targets:
                 for name in _iter_target_names(target):
@@ -524,17 +862,33 @@ def _parse_python_file(
                 )
 
     edges.sort(key=lambda e: (e.from_qual, e.kind, e.line, e.to_name))
-    import_aliases = _collect_scoped_import_aliases(tree, rel_path)
 
-    return _ParsedFile(
-        rel_path=rel_path,
-        mtime_ns=mtime_ns,
-        content_sha256=content_sha256,
-        ast_sha256=ast_sha256,
-        symbols=tuple(symbols),
-        edges=tuple(edges),
-        import_aliases=import_aliases,
+    return (
+        _ParsedFile(
+            rel_path=rel_path,
+            mtime_ns=mtime_ns,
+            content_sha256=content_sha256,
+            ast_sha256=ast_sha256,
+            symbols=tuple(symbols),
+            edges=tuple(edges),
+            import_aliases=import_aliases,
+        ),
+        None,
     )
+
+
+def _parse_python_file(
+    full_path: Path,
+    rel_path: str,
+    *,
+    raw_bytes: bytes | None = None,
+    mtime_ns: int | None = None,
+) -> _ParsedFile | None:
+    """Parse a Python source file into symbols, raw edges, and metadata."""
+    parsed, _err = _parse_python_file_with_error(
+        full_path, rel_path, raw_bytes=raw_bytes, mtime_ns=mtime_ns
+    )
+    return parsed
 
 
 def _read_import_aliases_from_disk(
@@ -547,6 +901,140 @@ def _read_import_aliases_from_disk(
     except (OSError, UnicodeDecodeError, SyntaxError):
         return {}
     return _collect_scoped_import_aliases(tree, rel_path)
+
+
+def _is_test_file(rel: str) -> bool:
+    """Return True iff ``rel`` is a repo pytest module under ``tests/`` (excluding fixtures)."""
+    return (
+        rel.startswith("tests/")
+        and rel.endswith(".py")
+        and not rel.startswith("tests/fixtures/")
+        and (
+            rel.rsplit("/", 1)[-1].startswith("test_")
+            or rel.rsplit("/", 1)[-1].endswith("_test.py")
+        )
+    )
+
+
+def _test_tree_references_targets(
+    tree: ast.Module,
+    rel: str,
+    target_files: set[str],
+    file_set: set[str],
+    symbols_by_file: dict[str, dict[str, str]],
+    unique_changed_symbols: dict[str, str],
+) -> bool:
+    """Return True iff any import/call/dynamic-loader edge in ``tree`` resolves to ``target_files``."""
+    edges: list[_RawEdge] = []
+    seen_edges: set[tuple[str, str, str, int]] = set()
+    scoped_aliases: dict[str, dict[str, tuple[str, str]]] = {}
+    test_defs: set[str] = set()
+    module_qual = f"{rel}::<module>"
+
+    mod_aliases, mod_path_bindings, mod_parent_depths = _collect_scope_data_in_body(
+        tree.body, module_qual, rel, edges, seen_edges
+    )
+    if mod_aliases:
+        scoped_aliases[module_qual] = mod_aliases
+
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            test_defs.add(node.name)
+            qual_id = f"{rel}::{node.name}"
+            fn_aliases, _, _ = _collect_scope_data_in_body(
+                node.body,
+                qual_id,
+                rel,
+                edges,
+                seen_edges,
+                mod_path_bindings,
+                mod_parent_depths,
+            )
+            if fn_aliases:
+                scoped_aliases[qual_id] = fn_aliases
+        elif isinstance(node, ast.ClassDef):
+            test_defs.add(node.name)
+            cls_qual = f"{rel}::{node.name}"
+            cls_aliases, cls_path_bindings, cls_parent_depths = _collect_scope_data_in_body(
+                node.body,
+                cls_qual,
+                rel,
+                edges,
+                seen_edges,
+                mod_path_bindings,
+                mod_parent_depths,
+            )
+            if cls_aliases:
+                scoped_aliases[cls_qual] = cls_aliases
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    m_qual = f"{rel}::{node.name}.{item.name}"
+                    m_aliases, _, _ = _collect_scope_data_in_body(
+                        item.body,
+                        m_qual,
+                        rel,
+                        edges,
+                        seen_edges,
+                        cls_path_bindings,
+                        cls_parent_depths,
+                    )
+                    if m_aliases:
+                        scoped_aliases[m_qual] = m_aliases
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                for name in _iter_target_names(target):
+                    if not (name.startswith("__") and name.endswith("__")):
+                        test_defs.add(name)
+        elif isinstance(node, ast.AnnAssign):
+            for name in _iter_target_names(node.target):
+                if not (name.startswith("__") and name.endswith("__")):
+                    test_defs.add(name)
+
+    def _hits_target(resolved: str | None) -> bool:
+        return resolved is not None and resolved.split("::", 1)[0] in target_files
+
+    module_aliases = scoped_aliases.get(module_qual, {})
+    for edge in edges:
+        if edge.kind == "import":
+            if _hits_target(
+                _resolve_import_target(rel, edge.to_name, file_set, symbols_by_file)
+            ):
+                return True
+            continue
+
+        parts = edge.to_name.split(".")
+        first = parts[0]
+        local_aliases = (
+            scoped_aliases.get(edge.from_qual, {})
+            if edge.from_qual != module_qual
+            else {}
+        )
+        aliases = (
+            {**module_aliases, **local_aliases} if local_aliases else module_aliases
+        )
+        alias_entry = aliases.get(first)
+        if alias_entry is not None:
+            raw_target, _alias_kind = alias_entry
+            if len(parts) == 1:
+                if _hits_target(
+                    _resolve_import_target(rel, raw_target, file_set, symbols_by_file)
+                ):
+                    return True
+            else:
+                combined = f"{raw_target}.{'.'.join(parts[1:])}"
+                if _hits_target(
+                    _resolve_import_target(rel, combined, file_set, symbols_by_file)
+                ):
+                    return True
+                if _hits_target(
+                    _resolve_import_target(rel, raw_target, file_set, symbols_by_file)
+                ):
+                    return True
+        elif len(parts) == 1 and first not in test_defs:
+            if _hits_target(unique_changed_symbols.get(first)):
+                return True
+
+    return False
 
 
 def _to_posix_rel(path: Path | str, repo_root: Path) -> str | None:
@@ -628,6 +1116,10 @@ def _resolve_import_target(
     """Resolve an import target string to a file rel_path or file::symbol qual_id."""
     if not to_name:
         return None
+    direct_norm = _strip_leading_dot_slash(to_name)
+    if direct_norm in file_set:
+        return direct_norm
+
     stripped = to_name.lstrip(".")
     level = len(to_name) - len(stripped)
     parts = [p for p in stripped.split(".") if p]
@@ -656,6 +1148,34 @@ def _resolve_import_target(
             if sym_qual is not None:
                 return sym_qual
 
+    # 3. Bare-stem fallback for scripts/ and hooks/ modules
+    if level == 0 and parts:
+        def _resolve_under_prefix(prefix: str) -> str | None:
+            prefixed = _resolve_module_parts(from_rel, 0, [prefix, *parts], file_set)
+            if prefixed is not None:
+                return prefixed
+            if len(parts) >= 2:
+                parent_mod = _resolve_module_parts(
+                    from_rel, 0, [prefix, *parts[:-1]], file_set
+                )
+                if parent_mod is not None:
+                    sym_qual = symbols_by_file.get(parent_mod, {}).get(parts[-1])
+                    return sym_qual if sym_qual is not None else parent_mod
+            return None
+
+        scripts_target = _resolve_under_prefix("scripts")
+        hooks_target = _resolve_under_prefix("hooks")
+        if scripts_target is not None and hooks_target is None:
+            return scripts_target
+        if hooks_target is not None and scripts_target is None:
+            return hooks_target
+        if scripts_target is not None and hooks_target is not None:
+            if from_rel.startswith("hooks/"):
+                return hooks_target
+            if from_rel.startswith(("scripts/", "tests/")):
+                return scripts_target
+            return None
+
     return None
 
 
@@ -663,20 +1183,29 @@ class RepoGraph:
     """SQLite WAL + FTS5 BM25F code graph for Python repositories."""
 
     def __init__(self, db_path: Path | str, repo_root: Path | str | None = None) -> None:
-        self.db_path = Path(db_path).resolve()
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        if repo_root is None:
-            if (
-                self.db_path.parent.name == "cache"
-                and self.db_path.parent.parent.name == ".ops"
-            ):
-                self.repo_root = self.db_path.parent.parent.parent.resolve()
-            else:
-                self.repo_root = self.db_path.parent.resolve()
+        self._is_memory = str(db_path) == ":memory:"
+        if self._is_memory:
+            self.db_path = Path(":memory:")
+            self.repo_root = (
+                Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
+            )
+            self._conn = sqlite3.connect(":memory:")
         else:
-            self.repo_root = Path(repo_root).resolve()
+            self.db_path = Path(db_path).resolve()
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            if repo_root is None:
+                if (
+                    self.db_path.parent.name == "cache"
+                    and self.db_path.parent.parent.name == ".ops"
+                ):
+                    self.repo_root = self.db_path.parent.parent.parent.resolve()
+                else:
+                    self.repo_root = self.db_path.parent.resolve()
+            else:
+                self.repo_root = Path(repo_root).resolve()
+            self._conn = sqlite3.connect(str(self.db_path))
 
-        self._conn = sqlite3.connect(str(self.db_path))
+        self.last_parse_errors: dict[str, str] = {}
         self.last_stats: dict[str, int] = {
             "backdated_count": 0,
             "semantic_changed_count": 0,
@@ -685,9 +1214,10 @@ class RepoGraph:
         }
         try:
             self._conn.execute("PRAGMA busy_timeout = 5000;")
-            row = self._conn.execute("PRAGMA journal_mode;").fetchone()
-            if not row or str(row[0]).lower() != "wal":
-                self._conn.execute("PRAGMA journal_mode=WAL;")
+            if not self._is_memory:
+                row = self._conn.execute("PRAGMA journal_mode;").fetchone()
+                if not row or str(row[0]).lower() != "wal":
+                    self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._init_schema()
         except Exception:
@@ -700,6 +1230,252 @@ class RepoGraph:
         root = Path(repo_root).resolve()
         db_path = root / ".ops" / "cache" / "code_graph.db"
         return cls(db_path=db_path, repo_root=root)
+
+    @classmethod
+    def open_for_impact(
+        cls, repo_root: Path | str, *, persist: bool = True
+    ) -> "RepoGraph":
+        """Open a graph for impact analysis, avoiding cache pollution when uncached."""
+        root = Path(repo_root).resolve()
+        if persist and (root / ".ops" / "cache").is_dir():
+            graph: RepoGraph | None = None
+            try:
+                graph = cls.for_repo(root)
+                if not graph.is_build_complete():
+                    graph.build(root)
+                else:
+                    disk_files = _walk_python_files(root)
+                    disk_set = set(disk_files)
+                    db_files = {
+                        str(row[0]): int(row[1])
+                        for row in graph._conn.execute(
+                            "SELECT rel_path, mtime_ns FROM files"
+                        ).fetchall()
+                    }
+                    stale_paths: list[str] = []
+                    for rel in disk_files:
+                        if rel not in db_files:
+                            stale_paths.append(rel)
+                        else:
+                            try:
+                                mtime_ns = (root / rel).stat().st_mtime_ns
+                            except OSError:
+                                stale_paths.append(rel)
+                                continue
+                            if mtime_ns != db_files[rel]:
+                                stale_paths.append(rel)
+                    for rel in db_files:
+                        if rel not in disk_set:
+                            stale_paths.append(rel)
+
+                    if stale_paths:
+                        if len(stale_paths) > 200 or len(stale_paths) > max(
+                            20, len(db_files) // 4
+                        ):
+                            graph.build(root)
+                        else:
+                            graph.update_incremental(stale_paths, repo_root=root)
+                return graph
+            except (sqlite3.Error, OSError):
+                if graph is not None:
+                    try:
+                        graph.close()
+                    except Exception:
+                        pass
+                fallback = cls(":memory:", repo_root=root)
+                fallback.build(root)
+                return fallback
+
+        graph = cls(":memory:", repo_root=root)
+        graph.build(root)
+        return graph
+
+    @classmethod
+    def fast_impact_tests(
+        cls,
+        repo_root: Path | str,
+        changed_paths: Iterable[str | Path],
+        *,
+        max_depth: int = 1,
+    ) -> dict[str, Any]:
+        """Compute impacted test files without building a full cold SQLite graph."""
+        root = Path(repo_root).resolve()
+
+        normalized_changed: list[str] = []
+        seen_changed: set[str] = set()
+        for raw_path in changed_paths:
+            rel = _to_posix_rel(raw_path, root)
+            if rel is None:
+                fallback = _strip_leading_dot_slash(str(raw_path))
+                if fallback:
+                    rel = fallback
+            if rel and rel not in seen_changed:
+                seen_changed.add(rel)
+                normalized_changed.append(rel)
+
+        # Warm DB fast path: reuse existing complete cache DB if available.
+        db_path = root / ".ops" / "cache" / "code_graph.db"
+        if db_path.is_file():
+            try:
+                with cls.for_repo(root) as graph:
+                    if graph.is_build_complete():
+                        return graph.impact_tests(normalized_changed, max_depth=max_depth)
+            except (sqlite3.Error, OSError):
+                pass
+
+        # Multi-hop fallback without warm DB.
+        if max_depth > 1:
+            with cls.open_for_impact(root, persist=False) as graph:
+                return graph.impact_tests(normalized_changed, max_depth=max_depth)
+
+        # Step 1: Fail-closed parse check on ALL changed .py files.
+        parse_errors: dict[str, str] = {}
+        non_test_changed_py: set[str] = set()
+        symbols_by_file: dict[str, dict[str, str]] = {}
+        exported_symbol_files: dict[str, set[str]] = {}
+        needles: set[str] = set()
+
+        for rel in normalized_changed:
+            if not rel.endswith(".py"):
+                continue
+            full_path = root / rel
+            if not full_path.is_file():
+                continue
+            try:
+                source = full_path.read_bytes().decode("utf-8")
+                tree = ast.parse(source, filename=rel)
+            except (SyntaxError, UnicodeDecodeError, OSError) as exc:
+                parse_errors[rel] = f"{type(exc).__name__}: {exc}"
+                continue
+
+            if _is_test_file(rel):
+                continue
+
+            non_test_changed_py.add(rel)
+            p = Path(rel)
+            needles.add(rel)
+            needles.add(p.name)
+            if p.stem:
+                needles.add(p.stem)
+            if p.name == "__init__.py":
+                if p.parent.name:
+                    needles.add(p.parent.name)
+                pkg_parts = list(p.parent.parts)
+                if pkg_parts:
+                    needles.add(".".join(pkg_parts))
+            else:
+                dotted_parts = list(p.with_suffix("").parts)
+                if dotted_parts:
+                    needles.add(".".join(dotted_parts))
+
+            file_syms: dict[str, str] = {}
+            for node in tree.body:
+                if isinstance(
+                    node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+                ):
+                    name = node.name
+                    file_syms[name] = f"{rel}::{name}"
+                    exported_symbol_files.setdefault(name, set()).add(rel)
+                elif isinstance(node, ast.Assign):
+                    for target in node.targets:
+                        for name in _iter_target_names(target):
+                            if name.startswith("__") and name.endswith("__"):
+                                continue
+                            file_syms[name] = f"{rel}::{name}"
+                            exported_symbol_files.setdefault(name, set()).add(rel)
+                elif isinstance(node, ast.AnnAssign):
+                    for name in _iter_target_names(node.target):
+                        if name.startswith("__") and name.endswith("__"):
+                            continue
+                        file_syms[name] = f"{rel}::{name}"
+                        exported_symbol_files.setdefault(name, set()).add(rel)
+            if file_syms:
+                symbols_by_file[rel] = file_syms
+
+        # Step 2: Test-only / zero-depth immediate short-circuit.
+        impacted_files: set[str] = set(normalized_changed)
+        impacted_tests: set[str] = {
+            p for p in normalized_changed if _is_test_file(p) and (root / p).is_file()
+        }
+        if max_depth <= 0 or not non_test_changed_py:
+            return {
+                "impacted_files": sorted(impacted_files),
+                "impacted_tests": sorted(impacted_tests),
+                "parse_errors": parse_errors,
+                "max_depth": int(max_depth),
+            }
+
+        # Step 3: Direct 1-hop test scan across tests/ with substring pre-filter.
+        file_set: set[str] = set(non_test_changed_py)
+        for rel in non_test_changed_py:
+            if rel.startswith("scripts/"):
+                mirror = "hooks/" + rel[len("scripts/") :]
+                if (root / mirror).is_file():
+                    file_set.add(mirror)
+            elif rel.startswith("hooks/"):
+                mirror = "scripts/" + rel[len("hooks/") :]
+                if (root / mirror).is_file():
+                    file_set.add(mirror)
+
+        unique_changed_symbols: dict[str, str] = {
+            name: f"{next(iter(rels))}::{name}"
+            for name, rels in exported_symbol_files.items()
+            if len(rels) == 1
+        }
+        needles.discard("")
+        needle_tuple = tuple(sorted(needles))
+
+        tests_dir = root / "tests"
+        if tests_dir.is_dir() and needle_tuple:
+            for dirpath, dirnames, filenames in os.walk(tests_dir):
+                cur_dir = Path(dirpath)
+                dirnames[:] = sorted(
+                    d
+                    for d in dirnames
+                    if d not in IGNORED_DIRS
+                    and not (d == "fixtures" and cur_dir == tests_dir)
+                )
+                for fname in sorted(filenames):
+                    if not fname.endswith(".py"):
+                        continue
+                    if not (fname.startswith("test_") or fname.endswith("_test.py")):
+                        continue
+                    full_path = cur_dir / fname
+                    try:
+                        rel = "/".join(full_path.relative_to(root).parts)
+                    except ValueError:
+                        continue
+                    if rel in impacted_tests or not _is_test_file(rel):
+                        continue
+                    try:
+                        source = full_path.read_bytes().decode("utf-8")
+                    except (UnicodeDecodeError, OSError) as exc:
+                        parse_errors[rel] = f"{type(exc).__name__}: {exc}"
+                        continue
+                    if not any(needle in source for needle in needle_tuple):
+                        continue
+                    try:
+                        tree = ast.parse(source, filename=rel)
+                    except SyntaxError as exc:
+                        parse_errors[rel] = f"{type(exc).__name__}: {exc}"
+                        continue
+                    if _test_tree_references_targets(
+                        tree,
+                        rel,
+                        non_test_changed_py,
+                        file_set,
+                        symbols_by_file,
+                        unique_changed_symbols,
+                    ):
+                        impacted_tests.add(rel)
+                        impacted_files.add(rel)
+
+        return {
+            "impacted_files": sorted(impacted_files),
+            "impacted_tests": sorted(impacted_tests),
+            "parse_errors": parse_errors,
+            "max_depth": int(max_depth),
+        }
 
     def _init_schema(self) -> None:
         existing_objs = {
@@ -1127,10 +1903,14 @@ class RepoGraph:
         cur.execute("DELETE FROM files")
 
         alias_cache: dict[str, dict[str, dict[str, tuple[str, str]]]] = {}
+        self.last_parse_errors = {}
         parsed_count = 0
         seen_durabilities: set[str] = set()
         for rel_path in _walk_python_files(root):
-            parsed = _parse_python_file(root / rel_path, rel_path)
+            parsed, parse_err = _parse_python_file_with_error(root / rel_path, rel_path)
+            if parse_err is not None:
+                self.last_parse_errors[rel_path] = parse_err
+                continue
             if parsed is None:
                 continue
             dur = classify_durability(rel_path)
@@ -1236,6 +2016,7 @@ class RepoGraph:
 
             full = root / rel
             if not full.is_file():
+                self.last_parse_errors.pop(rel, None)
                 if rel in existing_meta:
                     _ensure_rev()
                     changed_durabilities.add(dur)
@@ -1254,18 +2035,24 @@ class RepoGraph:
             try:
                 stat = full.stat()
                 raw_bytes = full.read_bytes()
-            except OSError:
+            except OSError as exc:
+                self.last_parse_errors[rel] = f"{type(exc).__name__}: {exc}"
                 continue
 
             content_sha = hashlib.sha256(raw_bytes).hexdigest()
             prev = existing_meta.get(rel)
             if prev is not None and (prev[0], prev[1]) == (stat.st_mtime_ns, content_sha):
+                self.last_parse_errors.pop(rel, None)
                 skipped_unchanged += 1
                 continue
 
-            parsed = _parse_python_file(
+            parsed, parse_err = _parse_python_file_with_error(
                 full, rel, raw_bytes=raw_bytes, mtime_ns=stat.st_mtime_ns
             )
+            if parse_err is not None:
+                self.last_parse_errors[rel] = parse_err
+            else:
+                self.last_parse_errors.pop(rel, None)
             if parsed is not None and prev is not None and parsed.ast_sha256 == prev[2]:
                 # Salsa early-cutoff backdating: whitespace/comment-only edit keeps changed_at unchanged.
                 verified_rev = self._current_revision() + 1
@@ -1546,6 +2333,28 @@ class RepoGraph:
 
         return visited
 
+    def impact_tests(
+        self,
+        changed_paths: Iterable[str | Path],
+        *,
+        max_depth: int = 3,
+    ) -> dict[str, Any]:
+        """Compute impacted files and filtered test files for ``changed_paths``."""
+        changed_list = list(changed_paths)
+        self.update_incremental(changed_list, repo_root=self.repo_root)
+        impacted_files = sorted(self.impact(changed_list, max_depth=max_depth))
+        impacted_tests = [
+            p
+            for p in impacted_files
+            if _is_test_file(p) and (self.repo_root / p).is_file()
+        ]
+        return {
+            "impacted_files": impacted_files,
+            "impacted_tests": impacted_tests,
+            "parse_errors": dict(self.last_parse_errors),
+            "max_depth": int(max_depth),
+        }
+
 
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -1565,6 +2374,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Relative file paths for reverse-dependency impact",
     )
+    parser.add_argument(
+        "--impact-tests",
+        nargs="+",
+        default=None,
+        help="Relative file paths for reverse-dependency impacted test discovery",
+    )
     parser.add_argument("--callers", default=None, help="List callers for symbol")
     parser.add_argument("--callees", default=None, help="List callees for symbol")
     parser.add_argument("--limit", type=int, default=10, help="Search result limit")
@@ -1582,7 +2397,7 @@ def _summarize_output(output: dict[str, object]) -> dict[str, int]:
     """Convert CLI output mapping to compact integer counts."""
     summary: dict[str, int] = {}
     for key, val in output.items():
-        if isinstance(val, list):
+        if isinstance(val, (list, dict)):
             summary[key] = len(val)
         elif isinstance(val, int) and not isinstance(val, bool):
             summary[key] = val
@@ -1594,11 +2409,21 @@ def main(argv: list[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
     repo_root = Path(args.repo).resolve()
-    graph = (
-        RepoGraph(args.db, repo_root=repo_root)
-        if args.db
-        else RepoGraph.for_repo(repo_root)
+    only_impact_tests = (
+        args.db is None
+        and args.impact_tests is not None
+        and not args.build
+        and args.search is None
+        and args.impact is None
+        and args.callers is None
+        and args.callees is None
     )
+    if args.db:
+        graph = RepoGraph(args.db, repo_root=repo_root)
+    elif only_impact_tests:
+        graph = RepoGraph.open_for_impact(repo_root, persist=True)
+    else:
+        graph = RepoGraph.for_repo(repo_root)
     with graph:
         output: dict[str, object] = {}
         if args.build:
@@ -1622,6 +2447,14 @@ def main(argv: list[str] | None = None) -> int:
             ]
         if args.impact is not None:
             output["impact"] = sorted(graph.impact(args.impact, max_depth=args.max_depth))
+        if args.impact_tests is not None:
+            if not graph.is_build_complete():
+                graph.build(repo_root)
+            res = graph.impact_tests(args.impact_tests, max_depth=args.max_depth)
+            output["impacted_files"] = res["impacted_files"]
+            output["impacted_tests"] = res["impacted_tests"]
+            output["parse_errors"] = res["parse_errors"]
+            output["max_depth"] = res["max_depth"]
         if args.callers is not None:
             output["callers"] = graph.callers(args.callers)
         if args.callees is not None:

@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.2.0] - 2026-12-25
+
+Minor release **Fractalpus v3.2.0** (Wave 5 + README Mega Overhaul, 8 merged PRs since `v3.1.0` @ `917d9c4ef4e114f6685f1eb17656d1caf23174c1` -> `572799f0ad9c0824a3f4689a3436fb68ad48ad8f`: `90 files changed, +29,652 / -3,233` lines).
+
+### Added, Changed & Fixed (Wave 5 + README Mega Overhaul)
+- **v3.x Visual Studio (`#1646`, `65f86d2`, `#1610`):** Shipped 11 modernized dark/light animated & hero SVGs across `assets/**` (`11/11` `VisualPrGate` PASS at `$0.00`).
+- **Frontier Singularity Triad (`#1664`, `55fd972`, `#1644/#1653/#1654/#1655`; `#1674`, `536d095`):** Shipped the uncheatable `v3.N` vs `v3.N+1` Multi-Domain Holdout Arena (`scripts/singularity_arena.py`) and Autonomous Friction-to-PR Immune System (`scripts/friction_to_pr.py`, `docs/SINGULARITY-ARENA.md`), with zero `sys.path` mutations.
+- **`<45s` AST-Incremental & `<30s` Docs/Release Fast-Path PR CI (`#1669`, `540e44d`, `#1640/#1598/#1656/#1657/#1658/#1661`):** Shipped `RepoGraph.fast_impact_tests` (`0.13s` cold), parallel static gate, dynamic shard matrix, and `<30s` `docs_release_fast` PR CI routing.
+- **Living RSI & SmartScripts Mastery (`#1660`, `4489c77`, `#1643/#1583/#1584/#1585/#1591/#1628`):** Shipped `rsi cycle` wheel packaging, `rsi consult` disk fallbacks & index sync, `TelemetryMiner` Wave 1–4 schema alignment, positive `rsi propose` audit events, and live Jev motif labeling.
+- **Bulletproof Bus Supervisor (`#1667`, `edda717`, `#1641/#1650-#1652/#1665/#1586/#1593/#1597/#1600/#1601/#1604`):** Added `>180s` subtree stall detector, background-task awareness, `cmd_launch` default `resolved_cwd`, repeatable `--manifest` status, non-editable wheel module aliasing, and unified `1–10`-file sniper pulse.
+- **Zero-Friction Downstream UX, CUL Visual QA & Jev Facades (`#1666`, `570b2bf`, `#1642/#1602/#1626/#1627/#1629-#1635`):** Delivered `v3-doctor` 0-WARN day-1 onboarding, human Dad-Mode `v3-status`, real `cul visual-qa` Playwright pipeline + `95x+` `VisualPrGate` speedup, public `fractalpus.jev_adapter` / `fractalpus.jev_receipts` facades, auto-resize/chunked Jev vision, and conformal `jev calibrate`.
+- **Flagship `README.md` & Lean `llms.txt` Mega Overhaul (`#1681`, `572799f`, `#1608/#1611/#1612/#1613/#1638/#1639`):** Museum-grade Dark/Light hero, `0/28` table overflows, 10 collapsed reference vaults, and high-SNR `llms.txt` (`-58.5%` bytes).
+
+### Verified Fast Delta Gate & `SingularityArena` Receipts (`572799f` / `570b2bf`)
+- **Fast Delta Gate (`14/14 PASS` in `65.71s` on `572799f`):** `borax_stub_audit --strict` `104/104 WIRED_LIVE` (`0` alarms), `anti_theater_guard --strict` `0` findings, `check_public_hygiene` `1,040` files / `0` findings / `doc_sync_ok=true`, `immutable_rails --self-check` `32/32` PASS, `clean_room_acceptance --strict-release-gate --live` `34.92s`, `capabilities --verify-live` `1441.28ms` (`17 LIVE + 6 UNIT`, `0 FAILED`), `status` `184.26ms`, live Jev text `182.85ms` / vision `130.47ms`, live `cul_cli.exe` `16.67ms`.
+- **Live `SingularityArena` (`v3.1.0 -> 570b2bf`):** `PASS` (`13/13 = 100%`), wall clock `29.77s -> 28.35s`, Domain 1 `0.80x`, `d1_status_median_ms` `381.09 -> 289.31ms`, `d2_memory_rollup_rps` `1751.3 -> 1882.07 rec/s`.
+
 ## [3.1.0] - 2026-12-25
 
 Minor dogfooding & hardening release **Fractalpus v3.1.0** (Wave 4, 5 merged PRs since `v3.0.0` @ `cf9d9289093bc719e1c7be9a9c9c7075bb195de6` -> `917d9c4ef4e114f6685f1eb17656d1caf23174c1`: `45 files changed, +6,637 / -243` lines).
@@ -734,7 +751,8 @@ Initial public MIT release of **Fractalpus** (*Octopus fractalis agenticus*), a 
   - Zero-dependency `pyproject.toml` packaging and MIT `LICENSE`.
   - Unit test suite in `tests/test_fractalpus_config_and_cli.py`.
 
-[Unreleased]: https://github.com/josh-p-dev/Fractalpus/compare/v3.1.0...HEAD
+[Unreleased]: https://github.com/josh-p-dev/Fractalpus/compare/v3.2.0...HEAD
+[3.2.0]: https://github.com/josh-p-dev/Fractalpus/compare/v3.1.0...v3.2.0
 [3.1.0]: https://github.com/josh-p-dev/Fractalpus/compare/v3.0.0...v3.1.0
 [3.0.0]: https://github.com/josh-p-dev/Fractalpus/compare/v2.16.0...v3.0.0
 [1.4.0]: https://github.com/josh-p-dev/Fractalpus/compare/v1.3.0...v1.4.0

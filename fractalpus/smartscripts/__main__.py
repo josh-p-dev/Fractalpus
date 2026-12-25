@@ -718,6 +718,31 @@ def _cmd_heal(args: argparse.Namespace) -> int:
     return healer_main(rest)
 
 
+def _cmd_breakers(args: argparse.Namespace) -> int:
+    try:
+        from . import breakers as breakers_mod
+    except ImportError as exc:
+        _emit_error(f"breakers unavailable: {exc}", as_json=args.json)
+        return 1
+
+    forward_argv: list[str] = []
+    if getattr(args, "check", None):
+        forward_argv.extend(["--check", *args.check])
+    if getattr(args, "self_probe", False):
+        forward_argv.append("--self-probe")
+    if getattr(args, "json", False):
+        forward_argv.append("--json")
+    if getattr(args, "repo_root", None) is not None:
+        forward_argv.extend(["--repo-root", str(args.repo_root)])
+    if getattr(args, "base_ref", None) is not None:
+        forward_argv.extend(["--base-ref", str(args.base_ref)])
+    if getattr(args, "head_ref", None) is not None:
+        forward_argv.extend(["--head-ref", str(args.head_ref)])
+    if getattr(args, "lock_path", None) is not None:
+        forward_argv.extend(["--lock-path", str(args.lock_path)])
+    return int(breakers_mod.main(forward_argv))
+
+
 def _cmd_fleet_list(args: argparse.Namespace) -> int:
     store_dir = _resolve_store_dir(args.store_dir, getattr(args, "sandbox", None))
     from .fleet_ops import FLEET_SKILL_IDS
@@ -1152,6 +1177,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_retire.add_argument("--store-dir", default=DEFAULT_STORE_DIR, help="SmartScript store directory.")
     p_retire.add_argument("--reason", default="operator_retired", help="Retirement reason string.")
     p_retire.set_defaults(func=_cmd_retire)
+
+    # breakers
+    p_breakers = subparsers.add_parser(
+        "breakers",
+        help="Run G1-G6 deterministic circuit breakers.",
+        parents=[json_parent],
+    )
+    p_breakers.add_argument("--check", nargs="+", default=["ALL"], help="Breakers to run: G1..G6 or ALL.")
+    p_breakers.add_argument("--self-probe", action="store_true", default=False, help="Run end-to-end self-probe receipts.")
+    p_breakers.add_argument("--repo-root", default=".", help="Repository/worktree root path.")
+    p_breakers.add_argument("--base-ref", default=None, help="Base git ref for G5 merge-tree probe.")
+    p_breakers.add_argument("--head-ref", default=None, help="Head git ref for G5 merge-tree probe.")
+    p_breakers.add_argument("--lock-path", default=None, help="Lock path for G5 hygiene check.")
+    p_breakers.set_defaults(func=_cmd_breakers)
 
     # fleet
     p_fleet = subparsers.add_parser(

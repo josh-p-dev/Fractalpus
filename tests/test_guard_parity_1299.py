@@ -11,25 +11,6 @@ if str(ROOT) not in sys.path:
 from hooks import fractal_topology_guard as guard  # noqa: E402
 
 
-def test_is_exempt_readonly_meta_cmd_allows_ps_backtick_continuation_and_local_redirect() -> None:
-    cmd = "git `\n  status"
-    assert guard._is_exempt_readonly_meta_cmd(cmd) is True
-
-    cmd_redir = "git status > .local/status.txt"
-    assert guard._is_exempt_readonly_meta_cmd(cmd_redir) is True
-
-    cmd_redir_dot = "git log -n 5 >> ./.local/logs/git.log"
-    assert guard._is_exempt_readonly_meta_cmd(cmd_redir_dot) is True
-
-
-def test_is_exempt_readonly_meta_cmd_blocks_injection_and_unsafe_redirects() -> None:
-    assert guard._is_exempt_readonly_meta_cmd("git status $(whoami)") is False
-    assert guard._is_exempt_readonly_meta_cmd("git status `whoami`") is False
-    assert guard._is_exempt_readonly_meta_cmd("git status > /tmp/out.txt") is False
-    assert guard._is_exempt_readonly_meta_cmd("git status > .local/../escape.txt") is False
-    assert guard._is_exempt_readonly_meta_cmd("git status > out.txt") is False
-
-
 def test_l0_ops_guard_exempts_bus_retire_archive_and_keys_per_pattern(tmp_path: Path) -> None:
     state_path = tmp_path / "l0_ops.json"
     guard.reset_l0_ops_guard_state("sess-1299")

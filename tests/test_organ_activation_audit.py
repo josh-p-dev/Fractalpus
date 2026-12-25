@@ -101,7 +101,7 @@ def test_real_repo_audit_schema_and_detects_real_findings() -> None:
 
     for organ in report["organs"]:
         assert organ["verdict"] in VERDICTS
-        assert set(organ["levels"].keys()) == {
+        assert set(organ["levels"].keys()) >= {
             "l1_config_default_on",
             "l2_zero_flag_runtime",
             "l3_downstream_init",

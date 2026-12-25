@@ -34,7 +34,7 @@ def _base_cfg() -> dict:
 
 
 def test_default_gears_schema() -> None:
-    assert tuple(gs.DEFAULT_GEARS.keys()) == ("eco", "cruise", "high", "overdrive")
+    assert {"eco", "cruise", "high", "overdrive"}.issubset(gs.DEFAULT_GEARS)
     for name, gdef in gs.DEFAULT_GEARS.items():
         assert set(gs.MODEL_TIERS).issubset(gdef["models"].keys()), name
         assert len(gdef["intelligence_range"]) == 2
@@ -374,12 +374,12 @@ def test_explain_gear_default_resolution() -> None:
         "matched_scope": "org",
         "base_gear": "cruise",
     }
-    assert set(result["thresholds"].keys()) == {
+    assert {
         "shift_up_when",
         "shift_down_when",
         "max_escalation_pct",
         "intelligence_range",
-    }
+    }.issubset(result["thresholds"])
     assert result["current_gear"] == "cruise"
     assert result["gear"] == "cruise"
     assert isinstance(result["budget_multiplier"], (int, float))

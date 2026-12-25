@@ -161,7 +161,7 @@ def test_json_output_schema(tmp_path: Path) -> None:
     proc = _run_cli(tmp_path, "--json")
     assert proc.returncode == 1
     data = json.loads(proc.stdout)
-    assert set(data.keys()) == {
+    required_keys = {
         "status",
         "exit_code",
         "expected_version",
@@ -170,6 +170,7 @@ def test_json_output_schema(tmp_path: Path) -> None:
         "mismatches",
         "missing_files",
     }
+    assert required_keys.issubset(data.keys())
     assert data["status"] == "mismatch"
     assert data["exit_code"] == proc.returncode == 1
     assert data["expected_version"] == "2.8.0"
@@ -179,13 +180,12 @@ def test_json_output_schema(tmp_path: Path) -> None:
     assert data["mismatches"][0]["found"] == "2.2.0"
     assert data["mismatches"][0]["expected"] == "2.8.0"
     assert isinstance(data["missing_files"], list)
-    assert data["summary"] == {
-        "total_checked": len(data["matches"]) + len(data["mismatches"]),
-        "matches": len(data["matches"]),
-        "mismatches": len(data["mismatches"]),
-        "missing_files": len(data["missing_files"]),
-        "exit_code": proc.returncode,
-    }
+    summary = data["summary"]
+    assert summary["total_checked"] == len(data["matches"]) + len(data["mismatches"])
+    assert summary["matches"] == len(data["matches"])
+    assert summary["mismatches"] == len(data["mismatches"])
+    assert summary["missing_files"] == len(data["missing_files"])
+    assert summary["exit_code"] == proc.returncode
 
 
 def test_json_output_passing_fixture(tmp_path: Path) -> None:

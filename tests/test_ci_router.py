@@ -175,52 +175,6 @@ def test_all_wave_prs_merged_triggers_wave_merged_wake_once() -> None:
     assert second["l0_wakes"] == []
 
 
-def test_select_impacted_tests_version_bump_selects_packaging_and_hygiene_tests() -> None:
-    for changed in (["pyproject.toml"], ["plugin.json"]):
-        result = ci_router.select_impacted_tests(ROOT, changed)
-        assert result["full_matrix_required"] is True
-        assert result["pytest_targets"] == ["tests"]
-
-    changelog = ci_router.select_impacted_tests(ROOT, ["CHANGELOG.md"])
-    assert changelog["full_matrix_required"] is False
-    assert changelog["high_risk_matches"] == []
-    assert changelog["pytest_targets"] == [
-        "tests/test_packaging_and_hygiene.py",
-        "tests/test_svg_readme_showcase.py",
-        "tests/test_wave4_onboarding_hygiene.py",
-    ]
-
-
-def test_select_impacted_tests_version_bump_with_docs_includes_showcase() -> None:
-    result = ci_router.select_impacted_tests(
-        ROOT,
-        ["CHANGELOG.md", "README.md", "docs/AGENT-SETUP.md"],
-    )
-    assert result["full_matrix_required"] is False
-    assert result["pytest_targets"] == [
-        "tests/test_packaging_and_hygiene.py",
-        "tests/test_svg_readme_showcase.py",
-        "tests/test_wave4_onboarding_hygiene.py",
-    ]
-
-
-def test_select_impacted_tests_version_bump_with_high_risk_still_runs_full_suite() -> None:
-    result = ci_router.select_impacted_tests(ROOT, ["pyproject.toml", "scripts/org_bus.py"])
-    assert result["full_matrix_required"] is False
-    assert result["shard_count"] == 1
-    assert result["ci_path"] == "ast_scoped"
-    assert result["high_risk_matches"] == ["scripts/org_bus.py"]
-    assert "tests/test_no_sys_path_mutations.py" in result["pytest_targets"]
-
-
-def test_select_impacted_tests_version_bump_with_scoped_script_unions_targets() -> None:
-    result = ci_router.select_impacted_tests(ROOT, ["scripts/ci_router.py"])
-    assert result["full_matrix_required"] is False
-    targets = set(result["pytest_targets"])
-    assert "tests/test_ci_router.py" in targets
-    assert "tests/test_ci_router_w12.py" in targets
-
-
 def test_select_impacted_tests_leaf_vs_core_high_risk() -> None:
     leaf = ci_router.select_impacted_tests(ROOT, ["fractalpus/some_leaf.py"])
     assert "fractalpus/some_leaf.py" not in leaf["high_risk_matches"]

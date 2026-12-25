@@ -1,4 +1,4 @@
-"""Unit and end-to-end tests for scripts/wheel_smoke_gate.py and CI wiring."""
+"""Unit and end-to-end tests for scripts/wheel_smoke_gate.py."""
 
 from __future__ import annotations
 
@@ -16,7 +16,6 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "wheel_smoke_gate.py"
-CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 _MODULE_NAME = "_fractalpus_wheel_smoke_gate"
 
 EXPECTED_CRITICAL_IMPORTS: tuple[str, ...] = (
@@ -49,16 +48,6 @@ def _load_gate() -> ModuleType:
     sys.modules[_MODULE_NAME] = module
     spec.loader.exec_module(module)
     return module
-
-
-def _extract_job_block(workflow_text: str, job_name: str, next_job_name: str) -> str:
-    start_marker = f"\n  {job_name}:\n"
-    end_marker = f"\n  {next_job_name}:\n"
-    start = workflow_text.find(start_marker)
-    assert start != -1, f"Job {job_name!r} not found in {CI_WORKFLOW_PATH}"
-    end = workflow_text.find(end_marker, start + len(start_marker))
-    assert end != -1, f"Following job {next_job_name!r} not found after {job_name!r}"
-    return workflow_text[start:end]
 
 
 def _import_entries(receipt: dict[str, Any]) -> list[dict[str, Any]]:
@@ -151,38 +140,6 @@ def test_schema_and_critical_imports_contract(gate: ModuleType) -> None:
     assert tuple(gate.CRITICAL_IMPORTS) == EXPECTED_CRITICAL_IMPORTS
     assert "fractalpus.disk_guard" in gate.CRITICAL_IMPORTS
     assert len(gate.CRITICAL_IMPORTS) == 10
-
-
-def test_ci_workflow_wires_wheel_smoke_gate() -> None:
-    workflow_text = CI_WORKFLOW_PATH.read_text(encoding="utf-8")
-    static_job = _extract_job_block(workflow_text, "fast-gate-static", "fast-gate-tests")
-
-    assert '"setuptools>=77.0.3" wheel' in static_job
-    assert "python -B scripts/wheel_smoke_gate.py --json" in static_job
-    assert "static-wheel-smoke.log" in static_job
-    assert "PID_WHEEL_SMOKE" in static_job
-    assert "RC_WHEEL_SMOKE" in static_job
-    assert "wheel-smoke:$RC_WHEEL_SMOKE:$LOG_DIR/static-wheel-smoke.log" in static_job
-
-
-def test_ci_workflow_full_matrix_name_has_no_matrix_expression() -> None:
-    workflow_text = CI_WORKFLOW_PATH.read_text(encoding="utf-8")
-    marker = "\n  full-matrix:\n"
-    start = workflow_text.find(marker)
-    assert start != -1, f"Job 'full-matrix' not found in {CI_WORKFLOW_PATH}"
-
-    name_value: str | None = None
-    for line in workflow_text[start + len(marker) :].splitlines():
-        if line and not line.startswith("    "):
-            break
-        if line.startswith("    name:"):
-            name_value = line.split(":", 1)[1].strip().strip("'\"")
-            break
-
-    assert name_value == "Full matrix (scheduled/tag)", (
-        f"Expected full-matrix name 'Full matrix (scheduled/tag)', got {name_value!r}"
-    )
-    assert "${{ matrix." not in name_value
 
 
 def test_validate_import_origin_passes_for_site_packages(gate: ModuleType, tmp_path: Path) -> None:

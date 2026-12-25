@@ -82,8 +82,35 @@ def _load_script_module(name: str) -> Any:
 
 _hook_envelope = _load_hook_helper("_hook_envelope")
 _shell_split = _load_hook_helper("_shell_split")
-config_loader = _load_script_module("config_loader")
-pcp_engine = _load_script_module("pcp_engine")
+
+
+def _get_config_loader() -> Any:
+    """Lazily load and cache `scripts/config_loader.py` (honoring monkeypatches)."""
+    existing = globals().get("config_loader")
+    if existing is not None:
+        return existing
+    mod = _load_script_module("config_loader")
+    globals()["config_loader"] = mod
+    return mod
+
+
+def _get_pcp_engine() -> Any:
+    """Lazily load and cache `scripts/pcp_engine.py` (honoring monkeypatches)."""
+    existing = globals().get("pcp_engine")
+    if existing is not None:
+        return existing
+    mod = _load_script_module("pcp_engine")
+    globals()["pcp_engine"] = mod
+    return mod
+
+
+def __getattr__(name: str) -> Any:
+    """Support legacy attribute reads & monkeypatches on lazily loaded script modules."""
+    if name == "config_loader":
+        return _get_config_loader()
+    if name == "pcp_engine":
+        return _get_pcp_engine()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 _ID_KEYS: tuple[str, ...] = ("conversationId", "conversation_id", "session_id", "sessionId", "cid")
 
@@ -353,12 +380,13 @@ _IMPULSE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 def _load_topology(ws_root: Path | None) -> dict[str, Any]:
     """Load effective topology settings via `config_loader.resolve_topology`."""
     cwd_arg = str(ws_root) if ws_root is not None else None
-    resolver = getattr(config_loader, "resolve_topology", None)
+    cfg_loader = _get_config_loader()
+    resolver = getattr(cfg_loader, "resolve_topology", None)
     raw: dict[str, Any] = {}
     raw_cfg_topo: dict[str, Any] = {}
     raw_cfg_adaptive: dict[str, Any] = {}
     try:
-        cfg = config_loader.load_config(cwd_arg)
+        cfg = cfg_loader.load_config(cwd_arg)
         if isinstance(cfg, dict):
             topo = cfg.get("topology")
             if isinstance(topo, dict):
@@ -474,12 +502,42 @@ def _normalize_level(raw: Any) -> str:
 def _resolve_workspace_root(payload: dict[str, Any]) -> Path | None:
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
     ws_paths = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else None
-    try:
-        resolved = pcp_engine.resolve_workspace_root(cwd, ws_paths)
-        if resolved is not None:
-            return Path(resolved)
-    except Exception:
-        pass
+    loaded_pcp = globals().get("pcp_engine")
+    if loaded_pcp is not None:
+        try:
+            resolved = loaded_pcp.resolve_workspace_root(cwd, ws_paths)
+            if resolved is not None:
+                return Path(resolved)
+        except Exception:
+            pass
+    else:
+        candidates: list[Path] = []
+        if cwd and cwd.strip():
+            candidates.append(Path(cwd))
+        if isinstance(ws_paths, list):
+            for item in ws_paths:
+                if isinstance(item, str) and item.strip():
+                    candidates.append(Path(item))
+        if not candidates:
+            try:
+                candidates.append(Path.cwd())
+            except OSError:
+                pass
+        for start in candidates:
+            try:
+                cur = start.resolve()
+            except OSError:
+                continue
+            if cur.is_file():
+                cur = cur.parent
+            for anc in (cur, *cur.parents):
+                if (anc / ".ops").is_dir() or (anc / ".git").exists():
+                    return anc
+        if candidates:
+            try:
+                return candidates[0].resolve()
+            except OSError:
+                pass
     if cwd and cwd.strip():
         return Path(cwd)
     return None
@@ -557,7 +615,7 @@ def resolve_caller_level(payload: dict[str, Any], ws_root: Path | None) -> str:
     ws_paths = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else None
 
     def _call_resolve_shift_card() -> tuple[dict[str, Any] | None, str]:
-        result = pcp_engine.resolve_shift_card(
+        result = _get_pcp_engine().resolve_shift_card(
             conversation_id=conv_id,
             artifact_dir=art_path,
             cwd=cwd,
@@ -607,7 +665,7 @@ def resolve_caller_level(payload: dict[str, Any], ws_root: Path | None) -> str:
             break
     if parent_cid:
         try:
-            p_result = pcp_engine.resolve_shift_card(
+            p_result = _get_pcp_engine().resolve_shift_card(
                 conversation_id=parent_cid,
                 artifact_dir=None,
                 cwd=cwd,
@@ -625,7 +683,7 @@ def resolve_caller_level(payload: dict[str, Any], ws_root: Path | None) -> str:
                 if sibling_art != art_path and sibling_art.is_dir():
                     cand_arts.append(sibling_art)
                 for cand_art in cand_arts:
-                    retry_result = pcp_engine.resolve_shift_card(
+                    retry_result = _get_pcp_engine().resolve_shift_card(
                         conversation_id=parent_cid,
                         artifact_dir=cand_art,
                         cwd=cwd,
@@ -733,7 +791,7 @@ def _resolve_allowed_coordinator_dirs(payload: dict[str, Any], ws_root: Path | N
     """Dynamically resolve allowed coordinator runtime dirs (excluding `ws_root` and its ancestors)."""
     raw_dirs: list[str] = []
     cwd_arg = str(ws_root) if ws_root is not None else None
-    resolver = getattr(config_loader, "resolve_paths", None)
+    resolver = getattr(_get_config_loader(), "resolve_paths", None)
     if callable(resolver):
         try:
             paths_cfg = resolver(cwd=cwd_arg)
@@ -2126,7 +2184,7 @@ def _resolve_shift_card_dict(payload: dict[str, Any], ws_root: Path | None) -> d
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else (str(ws_root) if ws_root else None)
     ws_paths = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else None
     try:
-        result = pcp_engine.resolve_shift_card(
+        result = _get_pcp_engine().resolve_shift_card(
             conversation_id=conv_id,
             artifact_dir=art_path,
             cwd=cwd,
@@ -2213,7 +2271,7 @@ def _resolve_is_chief_of_staff(payload: dict[str, Any], ws_root: Path | None) ->
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else (str(ws_root) if ws_root else None)
     ws_paths = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else None
     try:
-        result = pcp_engine.resolve_shift_card(
+        result = _get_pcp_engine().resolve_shift_card(
             conversation_id=conv_id,
             artifact_dir=art_path,
             cwd=cwd,
@@ -3719,7 +3777,7 @@ def _count_active_shifts(
 ) -> int:
     """Count distinct active shift cards and bounded active manifest entries (local FS only)."""
     paths_cfg: dict[str, Any] = {}
-    resolver = getattr(config_loader, "resolve_paths", None)
+    resolver = getattr(_get_config_loader(), "resolve_paths", None)
     if callable(resolver):
         try:
             resolved = resolver(cwd=str(ws_root), cfg=cfg)
@@ -3801,7 +3859,7 @@ def _has_child_shift_card(
         eff_shifts_dir = Path(shifts_dir)
     elif ws_root is not None:
         paths_cfg: dict[str, Any] = {}
-        resolver = getattr(config_loader, "resolve_paths", None)
+        resolver = getattr(_get_config_loader(), "resolve_paths", None)
         if callable(resolver):
             try:
                 resolved = resolver(cwd=str(ws_root), cfg=cfg)
@@ -4502,6 +4560,11 @@ def _is_safe_teardown_cmd(cmd_text: str) -> bool:
 def _find_active_ops_leases(ws_root: Path | None) -> tuple[list[dict[str, Any]], str]:
     """Return ``(active_leases, error_msg)`` under ``<ws_root>/.ops/leases/*.json``."""
     if ws_root is None:
+        return [], ""
+    try:
+        if not (ws_root / ".ops" / "leases").is_dir():
+            return [], ""
+    except OSError:
         return [], ""
     try:
         ops_lease = _load_script_module("ops_lease")

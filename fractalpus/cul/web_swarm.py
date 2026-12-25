@@ -1,15 +1,20 @@
 """Parallel multi-tab web swarm orchestrator over one flattened CDP WebSocket.
 
-Executes 1..32 concurrent tab tasks (multi-step action plans or research URLs)
-with domain politeness semaphores, SSRF/origin allowlist enforcement, per-tab
-deadlines, fail-closed human-handoff isolation, optional ultra-fast sub-penny hosted Jev System-1 API (jev-1.16.0, with $0 local deterministic fallback) capsule
-distillation, zero-focus-theft probing, and prompt-injection fencing.
+Executes concurrent tab tasks (multi-step action plans or research URLs) with
+live OS RAM-adaptive unbounded concurrency (zero invented hard caps), domain
+politeness rate limiting & semaphores, SSRF/origin allowlist enforcement,
+per-tab deadlines, fail-closed human-handoff tab preservation, HTTP
+401/403/407/429 handling with Retry-After backoff, bounded AXTree & JPEG q75
+defaults, optional Jev System-1 capsule distillation, zero-focus-theft probing,
+and prompt-injection fencing.
 """
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import datetime as _dt
+import email.utils
 import hashlib
 import importlib.util
 import inspect
@@ -17,9 +22,10 @@ import ipaddress
 import itertools
 import json
 import logging
+import random
 import re
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -39,7 +45,13 @@ from fractalpus.cul.errors import (
     KillSwitchError,
     PermissionDeniedError,
 )
-from fractalpus.cul.hybrid_dispatch import get_foreground_window
+from fractalpus.cul.hybrid_dispatch import (
+    DEFAULT_AX_TREE_DEPTH,
+    DEFAULT_SCREENSHOT_FORMAT,
+    DEFAULT_SCREENSHOT_QUALITY,
+    get_foreground_window,
+)
+from fractalpus.cul.pool_scheduler import probe_live_host_headroom
 
 try:
     from fractalpus.cul.real_browser_bridge import (
@@ -76,10 +88,18 @@ _START_TAG_RE = re.compile(r"\[UNTRUSTED_WEB_CONTENT\]", re.IGNORECASE)
 _END_TAG_RE = re.compile(r"\[/UNTRUSTED_WEB_CONTENT\]", re.IGNORECASE)
 
 MIN_SWARM_TABS = 1
-MAX_SWARM_TABS = 32
-DEFAULT_SWARM_TABS = 16
+DEFAULT_SWARM_TABS: int | None = None
+DEFAULT_MIN_FREE_RAM_MB = 1024
+DEFAULT_EST_RAM_PER_TAB_MB = 128
+DEFAULT_MEMORY_BACKPRESSURE_POLL_S = 0.05
 DEFAULT_MAX_PER_DOMAIN = 3
 DEFAULT_TAB_DEADLINE_S = 20.0
+DEFAULT_MAX_429_RETRIES = 3
+DEFAULT_RETRY_BASE_BACKOFF_S = 1.0
+DEFAULT_DOMAIN_MIN_INTERVALS_S: dict[str, float] = {
+    "arxiv.org": 3.0,
+    "export.arxiv.org": 3.0,
+}
 
 SUPPORTED_TAB_ACTIONS: frozenset[str] = frozenset(
     {
@@ -123,10 +143,17 @@ _JEV_CLASSIFY_FN: Callable[..., dict[str, Any]] | None = None
 _JEV_LOAD_ATTEMPTED = False
 
 __all__ = [
+    "DEFAULT_AX_TREE_DEPTH",
+    "DEFAULT_DOMAIN_MIN_INTERVALS_S",
+    "DEFAULT_EST_RAM_PER_TAB_MB",
+    "DEFAULT_MAX_429_RETRIES",
     "DEFAULT_MAX_PER_DOMAIN",
+    "DEFAULT_MIN_FREE_RAM_MB",
+    "DEFAULT_SCREENSHOT_FORMAT",
+    "DEFAULT_SCREENSHOT_QUALITY",
     "DEFAULT_SWARM_TABS",
     "DEFAULT_TAB_DEADLINE_S",
-    "MAX_SWARM_TABS",
+    "DomainRateLimiter",
     "MIN_SWARM_TABS",
     "SUPPORTED_TAB_ACTIONS",
     "TabActionStep",
@@ -139,6 +166,118 @@ __all__ = [
     "fence_untrusted_web_content",
     "render_web_swarm_markdown",
 ]
+
+
+def _get_os_free_ram_mb() -> int | None:
+    """Return live available OS physical RAM in MiB via ``pool_scheduler.probe_live_host_headroom``."""
+    try:
+        headroom = probe_live_host_headroom()
+        avail = headroom.get("ram_available_bytes")
+        if isinstance(avail, (int, float)) and avail >= 0:
+            return int(avail // (1024 * 1024))
+    except Exception:
+        return None
+    return None
+
+
+def _parse_retry_after_seconds(raw_value: Any, *, now_ts: float | None = None) -> float | None:
+    """Parse an HTTP ``Retry-After`` header (numeric seconds or RFC 7231 HTTP-date)."""
+    if raw_value is None:
+        return None
+    if isinstance(raw_value, (int, float)) and not isinstance(raw_value, bool):
+        return max(0.0, float(raw_value))
+    text = str(raw_value).strip()
+    if not text:
+        return None
+    try:
+        return max(0.0, float(text))
+    except ValueError:
+        pass
+    try:
+        parsed_dt = email.utils.parsedate_to_datetime(text)
+        if parsed_dt is None:
+            return None
+        if parsed_dt.tzinfo is None:
+            parsed_dt = parsed_dt.replace(tzinfo=_dt.timezone.utc)
+        now = time.time() if now_ts is None else float(now_ts)
+        return max(0.0, parsed_dt.timestamp() - now)
+    except Exception:
+        return None
+
+
+def _extract_header_ci(headers: Any, name: str) -> str | None:
+    if not isinstance(headers, Mapping):
+        return None
+    needle = name.lower()
+    for k, v in headers.items():
+        if str(k).strip().lower() == needle and v is not None:
+            return str(v).strip()
+    return None
+
+
+class DomainRateLimiter:
+    """Per-domain minimum inter-request spacing limiter (supports suffix matching)."""
+
+    def __init__(
+        self,
+        min_intervals_s: Mapping[str, float] | None = None,
+        *,
+        clock_fn: Callable[[], float] | None = None,
+        sleep_fn: Callable[[float], Awaitable[None]] | None = None,
+    ) -> None:
+        merged = dict(DEFAULT_DOMAIN_MIN_INTERVALS_S)
+        if min_intervals_s:
+            for host, interval in min_intervals_s.items():
+                key = str(host or "").strip().lower().lstrip(".")
+                if key:
+                    merged[key] = max(0.0, float(interval))
+        self._intervals: dict[str, float] = merged
+        self._clock_fn = clock_fn if clock_fn is not None else time.monotonic
+        self._sleep_fn = sleep_fn if sleep_fn is not None else asyncio.sleep
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._last_dispatch: dict[str, float] = {}
+
+    def min_interval_for(self, host: str) -> float:
+        norm = str(host or "").strip().lower().rstrip(".")
+        if not norm:
+            return 0.0
+        if norm in self._intervals:
+            return self._intervals[norm]
+        best = 0.0
+        for domain, interval in self._intervals.items():
+            if norm.endswith("." + domain) and interval > best:
+                best = interval
+        return best
+
+    def _bucket_for(self, host: str) -> str:
+        norm = str(host or "").strip().lower().rstrip(".")
+        matches = [
+            domain
+            for domain in self._intervals
+            if norm == domain or norm.endswith("." + domain)
+        ]
+        if matches:
+            return min(matches, key=len)
+        return norm
+
+    async def wait_turn(self, host: str) -> float:
+        interval = self.min_interval_for(host)
+        if interval <= 0.0:
+            return 0.0
+        bucket = self._bucket_for(host)
+        lock = self._locks.setdefault(bucket, asyncio.Lock())
+        async with lock:
+            now = float(self._clock_fn())
+            last = self._last_dispatch.get(bucket)
+            waited = 0.0
+            if last is not None:
+                wait_s = (last + interval) - now
+                if wait_s > 0.0:
+                    await self._sleep_fn(wait_s)
+                    waited = wait_s
+                    now = float(self._clock_fn())
+            self._last_dispatch[bucket] = now
+            return waited
 
 
 # ---------------------------------------------------------------------------
@@ -344,8 +483,19 @@ def _fallback_detect_human_handoff(
     text: str = "",
     status_code: int | None = None,
 ) -> _FallbackHandoffSignal:
-    """Detect CAPTCHA, Cloudflare, login, 2FA/OTP/MFA, or payment walls."""
-    del status_code
+    """Detect CAPTCHA, Cloudflare, login, 2FA/OTP/MFA, payment walls, or HTTP 401/403/407."""
+    if status_code in (401, 403, 407):
+        category = "access_denied" if status_code == 403 else "auth_required"
+        return _FallbackHandoffSignal(
+            required=True,
+            status=STATUS_HUMAN_HANDOFF_REQUIRED,
+            category=category,
+            reason=f"HTTP {status_code} access/auth gate detected",
+            url=url,
+            title=title,
+            markers=(f"http_{status_code}",),
+            user_hint=f"Resolve HTTP {status_code} authentication/access check manually in your browser.",
+        )
     haystack = " ".join(
         [
             (url or "").lower(),
@@ -385,10 +535,25 @@ def _inspect_handoff(
     title: str = "",
     html: str = "",
     text: str = "",
+    status_code: int | None = None,
 ) -> Any:
     """Run ``hybrid_dispatch.detect_human_handoff`` when available, else fallback."""
+    if status_code in (401, 403, 407):
+        return _fallback_detect_human_handoff(
+            url=url,
+            title=title,
+            html=html,
+            text=text,
+            status_code=status_code,
+        )
     _ensure_hybrid_dispatch_extras()
     detector = detect_human_handoff if callable(detect_human_handoff) else _fallback_detect_human_handoff
+    try:
+        sig = inspect.signature(detector)
+        if "status_code" in sig.parameters:
+            return detector(url=url, title=title, html=html, text=text, status_code=status_code)
+    except (TypeError, ValueError):
+        pass
     return detector(url=url, title=title, html=html, text=text)
 
 
@@ -623,6 +788,11 @@ class TabTaskResult:
     jev_distilled: dict[str, Any] | None = None
     handoff: dict[str, Any] | None = None
     error: str | None = None
+    tab_preserved_open: bool = False
+    target_id: str = ""
+    http_status_code: int | None = None
+    retry_count: int = 0
+    retry_after_s: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -642,6 +812,11 @@ class TabTaskResult:
             "jev_distilled": dict(self.jev_distilled) if isinstance(self.jev_distilled, Mapping) else self.jev_distilled,
             "handoff": dict(self.handoff) if isinstance(self.handoff, Mapping) else self.handoff,
             "error": self.error,
+            "tab_preserved_open": self.tab_preserved_open,
+            "target_id": self.target_id,
+            "http_status_code": self.http_status_code,
+            "retry_count": self.retry_count,
+            "retry_after_s": self.retry_after_s,
         }
 
 
@@ -665,6 +840,7 @@ class WebSwarmReport:
     before_hwnd: int | None
     after_hwnd: int | None
     results: tuple[TabTaskResult, ...]
+    preserved_handoff_target_ids: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -683,6 +859,7 @@ class WebSwarmReport:
             "focus_theft_events": self.focus_theft_events,
             "before_hwnd": self.before_hwnd,
             "after_hwnd": self.after_hwnd,
+            "preserved_handoff_target_ids": list(self.preserved_handoff_target_ids),
             "results": [r.to_dict() for r in self.results],
         }
 
@@ -807,15 +984,16 @@ class WebSwarmOrchestrator:
     def __init__(
         self,
         *,
-        max_tabs: int = DEFAULT_SWARM_TABS,
+        max_tabs: int | None = DEFAULT_SWARM_TABS,
         max_per_domain: int = DEFAULT_MAX_PER_DOMAIN,
-        browser_mode: str = "auto",
+        browser_mode: str = "persistent_profile",
+        allow_live_browser_attach: bool = False,
         cdp_port: int | None = None,
         cdp_url: str | None = None,
         profile_dir: Path | str | None = None,
         visible: bool = False,
         offscreen: bool = True,
-        allow_public_https: bool = True,
+        allow_public_https: bool = False,
         allow_public_http: bool = False,
         allow_loopback: bool = False,
         allowed_origins: Sequence[str] = (),
@@ -824,13 +1002,34 @@ class WebSwarmOrchestrator:
         browser_ws_url: str | None = None,
         vision_pyramid: Any | None = None,
         jev_distiller: Callable[..., dict[str, Any]] | None = None,
+        jev_live: bool = False,
         focus_probe: Callable[[], int | None] | None = None,
         owned_pids: Sequence[int] | None = None,
         default_deadline_s: float = DEFAULT_TAB_DEADLINE_S,
+        preserve_handoff_tabs: bool = True,
+        ax_tree_depth: int = DEFAULT_AX_TREE_DEPTH,
+        screenshot_format: str = DEFAULT_SCREENSHOT_FORMAT,
+        screenshot_quality: int = DEFAULT_SCREENSHOT_QUALITY,
+        max_429_retries: int = DEFAULT_MAX_429_RETRIES,
+        domain_min_intervals_s: Mapping[str, float] | None = None,
+        min_free_ram_mb: int = DEFAULT_MIN_FREE_RAM_MB,
+        est_ram_per_tab_mb: int = DEFAULT_EST_RAM_PER_TAB_MB,
+        memory_probe: Callable[[], int | None] | None = None,
+        memory_backpressure_poll_s: float = DEFAULT_MEMORY_BACKPRESSURE_POLL_S,
+        sleep_fn: Callable[[float], Awaitable[None]] | None = None,
+        clock_fn: Callable[[], float] | None = None,
+        jitter_fn: Callable[[float], float] | None = None,
     ) -> None:
-        self.max_tabs = max(MIN_SWARM_TABS, min(MAX_SWARM_TABS, int(max_tabs)))
+        if max_tabs is not None:
+            parsed_max = int(max_tabs)
+            if parsed_max < MIN_SWARM_TABS:
+                raise ValueError(f"max_tabs must be >= {MIN_SWARM_TABS} or None, got {max_tabs!r}")
+            self.max_tabs: int | None = parsed_max
+        else:
+            self.max_tabs = None
         self.max_per_domain = max(1, int(max_per_domain))
-        self.browser_mode = str(browser_mode or "auto").strip().lower()
+        self.browser_mode = str(browser_mode or "persistent_profile").strip().lower()
+        self.allow_live_browser_attach = bool(allow_live_browser_attach)
         self.cdp_port = cdp_port
         self.cdp_url = cdp_url
         self.profile_dir = Path(profile_dir) if profile_dir is not None else None
@@ -846,9 +1045,30 @@ class WebSwarmOrchestrator:
         self.browser_ws_url = browser_ws_url
         self.vision_pyramid = vision_pyramid
         self.jev_distiller = jev_distiller
+        self.jev_live = bool(jev_live)
         self.focus_probe = focus_probe if focus_probe is not None else get_foreground_window
         self.owned_pids = tuple(int(p) for p in owned_pids) if owned_pids is not None else None
         self.default_deadline_s = max(0.1, float(default_deadline_s))
+        self.preserve_handoff_tabs = bool(preserve_handoff_tabs)
+        self.ax_tree_depth = max(1, int(ax_tree_depth))
+        self.screenshot_format = str(screenshot_format or DEFAULT_SCREENSHOT_FORMAT).strip().lower()
+        self.screenshot_quality = int(screenshot_quality)
+        self.max_429_retries = max(0, int(max_429_retries))
+        self.min_free_ram_mb = max(0, int(min_free_ram_mb))
+        self.est_ram_per_tab_mb = max(1, int(est_ram_per_tab_mb))
+        self.memory_probe = memory_probe if memory_probe is not None else _get_os_free_ram_mb
+        self.memory_backpressure_poll_s = max(0.001, float(memory_backpressure_poll_s))
+        self._sleep_fn: Callable[[float], Awaitable[None]] = sleep_fn if sleep_fn is not None else asyncio.sleep
+        self._clock_fn: Callable[[], float] = clock_fn if clock_fn is not None else time.monotonic
+        self._jitter_fn: Callable[[float], float] = (
+            jitter_fn if jitter_fn is not None else (lambda span: random.uniform(0.0, max(0.0, span)))
+        )
+        self._rate_limiter = DomainRateLimiter(
+            domain_min_intervals_s,
+            clock_fn=self._clock_fn,
+            sleep_fn=self._sleep_fn,
+        )
+        self._net_responses: dict[str, dict[str, Any]] = {}
 
         self._cmd_ids = itertools.count(100000)
 
@@ -873,6 +1093,111 @@ class WebSwarmOrchestrator:
                 ),
             )
             self._using_internal_allowlist = True
+
+    def _resolve_effective_max_tabs(self, requested_max_tabs: int | None, task_count: int) -> int:
+        """Honor explicit positive ``max_tabs`` verbatim; otherwise adapt to live OS free RAM."""
+        if requested_max_tabs is not None:
+            parsed = int(requested_max_tabs)
+            if parsed < MIN_SWARM_TABS:
+                raise ValueError(
+                    f"max_tabs must be >= {MIN_SWARM_TABS} or None, got {requested_max_tabs!r}"
+                )
+            return parsed
+
+        free_mb: int | None = None
+        try:
+            probe_val = self.memory_probe()
+            if probe_val is not None:
+                free_mb = int(probe_val)
+        except Exception:
+            free_mb = None
+
+        if free_mb is None:
+            return max(1, task_count)
+        if free_mb <= self.min_free_ram_mb:
+            return 1
+        ram_budget_tabs = max(1, (free_mb - self.min_free_ram_mb) // self.est_ram_per_tab_mb)
+        if task_count <= 0:
+            return ram_budget_tabs
+        return max(1, min(task_count, ram_budget_tabs))
+
+    def _handle_cdp_event(self, event: Mapping[str, Any]) -> None:
+        if not isinstance(event, Mapping):
+            return
+        if event.get("method") != "Network.responseReceived":
+            return
+        session_id = str(event.get("sessionId") or "")
+        params = event.get("params") or {}
+        if not session_id or not isinstance(params, Mapping):
+            return
+        if params.get("type") not in (None, "Document"):
+            return
+        resp = params.get("response") or {}
+        if not isinstance(resp, Mapping):
+            return
+        raw_status = resp.get("status")
+        status_int: int | None = None
+        if isinstance(raw_status, (int, float)) and not isinstance(raw_status, bool):
+            status_int = int(raw_status)
+        retry_after_raw = _extract_header_ci(resp.get("headers"), "retry-after")
+        self._net_responses[session_id] = {
+            "status_code": status_int,
+            "retry_after_raw": retry_after_raw,
+            "url": str(resp.get("url") or ""),
+        }
+
+    def _extract_nav_http_meta(
+        self,
+        session_id: str,
+        nav_resp: Any,
+    ) -> tuple[int | None, str | None]:
+        status_code: int | None = None
+        retry_after_raw: str | None = None
+
+        net_info = self._net_responses.get(session_id)
+        if isinstance(net_info, Mapping):
+            if isinstance(net_info.get("status_code"), int):
+                status_code = int(net_info["status_code"])
+            if net_info.get("retry_after_raw") is not None:
+                retry_after_raw = str(net_info["retry_after_raw"])
+
+        if isinstance(nav_resp, Mapping):
+            result = nav_resp.get("result")
+            if isinstance(result, Mapping):
+                for key in ("httpStatus", "statusCode", "status"):
+                    raw_st = result.get(key)
+                    if status_code is None and isinstance(raw_st, (int, float)) and not isinstance(raw_st, bool):
+                        status_code = int(raw_st)
+                if retry_after_raw is None:
+                    if result.get("retryAfter") is not None:
+                        retry_after_raw = str(result.get("retryAfter")).strip()
+                    else:
+                        retry_after_raw = _extract_header_ci(result.get("headers"), "retry-after")
+        return status_code, retry_after_raw
+
+    async def _probe_navigation_status_fallback(
+        self,
+        manager: CDPChannelManager,
+        session_id: str,
+        *,
+        timeout: float = 2.0,
+    ) -> int | None:
+        try:
+            resp = await manager.send_command(
+                session_id,
+                "Runtime.evaluate",
+                {
+                    "expression": "performance.getEntriesByType('navigation')[0]?.responseStatus ?? null",
+                    "returnByValue": True,
+                },
+                timeout=max(0.5, min(2.0, timeout)),
+            )
+            val = _eval_value(resp)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and int(val) > 0:
+                return int(val)
+        except Exception:
+            return None
+        return None
 
     def _next_cmd_id(self) -> int:
         return next(self._cmd_ids)
@@ -902,8 +1227,10 @@ class WebSwarmOrchestrator:
         title: str,
         extracted_text: str,
         query: str,
+        jev_live: bool | None = None,
     ) -> dict[str, Any] | None:
-        """Optionally compress extracted content via ultra-fast sub-penny hosted Jev System-1 API (jev-1.16.0, with $0 local deterministic fallback) capsule distillation."""
+        """Optionally compress extracted content via Jev System-1 capsule distillation."""
+        effective_jev_live = self.jev_live if jev_live is None else bool(jev_live)
         capsule = {"url": final_url, "title": title, "text": extracted_text}
         effective_query = query or title or final_url
         t0 = time.perf_counter_ns()
@@ -931,7 +1258,7 @@ class WebSwarmOrchestrator:
         classify_fn = _load_jev_classify_capsule()
         if classify_fn is None:
             return None
-        res = classify_fn(capsule, effective_query, live=False)
+        res = classify_fn(capsule, effective_query, live=bool(effective_jev_live))
         latency_ms = round((time.perf_counter_ns() - t0) / 1_000_000.0, 3)
         raw_chars = int(res.get("raw_chars", len(extracted_text)))
         capsule_chars = int(res.get("capsule_chars", 0))
@@ -1046,10 +1373,13 @@ class WebSwarmOrchestrator:
         manager: CDPChannelManager,
         session_id: str,
         *,
-        fmt: str = "png",
+        fmt: str | None = None,
+        quality: int | None = None,
         timeout: float = 10.0,
     ) -> bytes:
         """Capture screenshot without stalling Chromium under focus emulation."""
+        eff_fmt = str(self.screenshot_format if fmt is None else fmt).strip().lower()
+        eff_quality = self.screenshot_quality if quality is None else int(quality)
         try:
             await manager.send_command(
                 session_id,
@@ -1064,10 +1394,13 @@ class WebSwarmOrchestrator:
                 exc,
             )
         try:
+            shot_params: dict[str, Any] = {"format": eff_fmt}
+            if eff_fmt != "png":
+                shot_params["quality"] = int(eff_quality)
             shot_resp = await manager.send_command(
                 session_id,
                 "Page.captureScreenshot",
-                {"format": fmt},
+                shot_params,
                 timeout=timeout,
             )
             data_b64 = str((shot_resp.get("result") or {}).get("data") or "")
@@ -1137,6 +1470,11 @@ class WebSwarmOrchestrator:
         ax_node_count: int = 0,
         screenshot_bytes_len: int = 0,
         screenshot_sha256: str = "",
+        tab_preserved_open: bool = False,
+        target_id: str = "",
+        http_status_code: int | None = None,
+        retry_count: int = 0,
+        retry_after_s: float | None = None,
     ) -> TabTaskResult:
         handoff_dict = (
             handoff_signal.to_dict()
@@ -1163,7 +1501,63 @@ class WebSwarmOrchestrator:
             jev_distilled=None,
             handoff=handoff_dict,
             error=str(handoff_dict.get("reason") or "human handoff required"),
+            tab_preserved_open=tab_preserved_open,
+            target_id=target_id,
+            http_status_code=http_status_code,
+            retry_count=retry_count,
+            retry_after_s=retry_after_s,
         )
+
+    async def _navigate_with_policy(
+        self,
+        manager: CDPChannelManager,
+        session_id: str,
+        nav_url: str,
+        *,
+        timeout: float,
+        tab_deadline_at: float,
+    ) -> tuple[int | None, int, float | None]:
+        """Navigate with domain rate limiting and HTTP 429 Retry-After backoff+jitter."""
+        host = _normalized_hostname(nav_url)
+        retry_count = 0
+        last_retry_after_s: float | None = None
+        last_status: int | None = None
+
+        while True:
+            await self._rate_limiter.wait_turn(host)
+            self._net_responses.pop(session_id, None)
+            remaining = max(0.5, tab_deadline_at - float(self._clock_fn()))
+            nav_resp = await manager.send_command(
+                session_id,
+                "Page.navigate",
+                {"url": nav_url},
+                timeout=min(timeout, remaining),
+            )
+            status_code, retry_after_raw = self._extract_nav_http_meta(session_id, nav_resp)
+            if status_code is None:
+                status_code = await self._probe_navigation_status_fallback(
+                    manager,
+                    session_id,
+                    timeout=min(timeout, 2.0),
+                )
+            last_status = status_code
+            if status_code != 429:
+                return last_status, retry_count, last_retry_after_s
+
+            parsed_ra = _parse_retry_after_seconds(retry_after_raw)
+            last_retry_after_s = parsed_ra
+            if retry_count >= self.max_429_retries:
+                return 429, retry_count, last_retry_after_s
+
+            exp_backoff = DEFAULT_RETRY_BASE_BACKOFF_S * (2 ** retry_count)
+            base_delay = max(parsed_ra if parsed_ra is not None else 0.0, exp_backoff)
+            jitter = max(0.0, float(self._jitter_fn(min(0.5, max(0.05, base_delay * 0.25)))))
+            delay = base_delay + jitter
+            remaining_after = tab_deadline_at - float(self._clock_fn())
+            if remaining_after <= 0.0 or delay > remaining_after:
+                return 429, retry_count, last_retry_after_s
+            retry_count += 1
+            await self._sleep_fn(delay)
 
     async def _run_single_tab_inner(
         self,
@@ -1172,8 +1566,10 @@ class WebSwarmOrchestrator:
         transport: CDPTransport,
         manager: CDPChannelManager,
         jev_distill: bool,
+        jev_live: bool | None,
         start_ns: int,
         swarm_target_ids: set[str] | None,
+        preserved_handoff_target_ids: set[str] | None = None,
     ) -> TabTaskResult:
         origin = self._check_url_allowed(task.url)
         target_id = ""
@@ -1186,7 +1582,13 @@ class WebSwarmOrchestrator:
         ax_node_count = 0
         screenshot_bytes_len = 0
         screenshot_sha256 = ""
-        step_timeout = min(10.0, max(1.0, float(task.deadline_s or self.default_deadline_s)))
+        preserve_open = False
+        http_status_code: int | None = None
+        retry_count = 0
+        retry_after_s: float | None = None
+        deadline_s = max(1.0, float(task.deadline_s or self.default_deadline_s))
+        tab_deadline_at = float(self._clock_fn()) + deadline_s
+        step_timeout = min(10.0, deadline_s)
 
         try:
             target_id, session = await self._open_tab_session(
@@ -1201,13 +1603,43 @@ class WebSwarmOrchestrator:
             assert session is not None
             session_id = session.session_id
 
-            # Initial navigation & snapshot
-            await manager.send_command(
+            # Best-effort Network.enable so HTTP 401/403/407/429 & Retry-After events arrive.
+            try:
+                await manager.send_command(
+                    session_id,
+                    "Network.enable",
+                    {},
+                    timeout=min(step_timeout, 2.0),
+                )
+            except Exception:
+                pass
+
+            # Initial navigation with rate limiting + HTTP 429 retry
+            http_status_code, retry_count, retry_after_s = await self._navigate_with_policy(
+                manager,
                 session_id,
-                "Page.navigate",
-                {"url": task.url},
+                task.url,
                 timeout=step_timeout,
+                tab_deadline_at=tab_deadline_at,
             )
+            if http_status_code == 429:
+                return TabTaskResult(
+                    tab_id=task.tab_id,
+                    url=task.url,
+                    final_url=final_url,
+                    title=title,
+                    status=STATUS_ERROR,
+                    elapsed_s=round((time.perf_counter_ns() - start_ns) / 1e9, 4),
+                    steps_completed=steps_completed,
+                    extracted_text=extracted_text,
+                    fenced_content=fence_untrusted_web_content(extracted_text, url=final_url, title=title),
+                    error=f"HTTP 429 Too Many Requests after {retry_count} retries",
+                    target_id=target_id,
+                    http_status_code=429,
+                    retry_count=retry_count,
+                    retry_after_s=retry_after_s,
+                )
+
             await self._wait_for_ready_state(manager, session_id, timeout=step_timeout)
             snap = await self._take_snapshot(manager, session_id, timeout=step_timeout)
             final_url = snap["url"] or task.url
@@ -1219,8 +1651,12 @@ class WebSwarmOrchestrator:
                 title=title,
                 html=snap["html"],
                 text=extracted_text,
+                status_code=http_status_code,
             )
             if getattr(handoff, "required", False):
+                preserve_open = bool(self.preserve_handoff_tabs)
+                if preserve_open and preserved_handoff_target_ids is not None and target_id:
+                    preserved_handoff_target_ids.add(target_id)
                 return self._make_handoff_result(
                     task=task,
                     final_url=final_url,
@@ -1229,6 +1665,11 @@ class WebSwarmOrchestrator:
                     elapsed_s=(time.perf_counter_ns() - start_ns) / 1e9,
                     steps_completed=steps_completed,
                     handoff_signal=handoff,
+                    tab_preserved_open=preserve_open,
+                    target_id=target_id,
+                    http_status_code=http_status_code,
+                    retry_count=retry_count,
+                    retry_after_s=retry_after_s,
                 )
 
             _ensure_hybrid_dispatch_extras()
@@ -1251,12 +1692,34 @@ class WebSwarmOrchestrator:
                             title=title,
                             url=nav_url,
                         )
-                    await manager.send_command(
+                    nav_status, nav_retries, nav_ra = await self._navigate_with_policy(
+                        manager,
                         session_id,
-                        "Page.navigate",
-                        {"url": nav_url},
+                        nav_url,
                         timeout=s_timeout,
+                        tab_deadline_at=tab_deadline_at,
                     )
+                    http_status_code = nav_status
+                    retry_count += nav_retries
+                    if nav_ra is not None:
+                        retry_after_s = nav_ra
+                    if nav_status == 429:
+                        return TabTaskResult(
+                            tab_id=task.tab_id,
+                            url=task.url,
+                            final_url=nav_url,
+                            title=title,
+                            status=STATUS_ERROR,
+                            elapsed_s=round((time.perf_counter_ns() - start_ns) / 1e9, 4),
+                            steps_completed=steps_completed,
+                            extracted_text=extracted_text,
+                            fenced_content=fence_untrusted_web_content(extracted_text, url=nav_url, title=title),
+                            error=f"HTTP 429 Too Many Requests after {retry_count} retries",
+                            target_id=target_id,
+                            http_status_code=429,
+                            retry_count=retry_count,
+                            retry_after_s=retry_after_s,
+                        )
                     await self._wait_for_ready_state(manager, session_id, timeout=s_timeout)
                     snap = await self._take_snapshot(manager, session_id, timeout=s_timeout)
                     final_url = snap["url"] or nav_url
@@ -1269,8 +1732,12 @@ class WebSwarmOrchestrator:
                         title=title,
                         html=snap["html"],
                         text=extracted_text,
+                        status_code=http_status_code,
                     )
                     if getattr(handoff, "required", False):
+                        preserve_open = bool(self.preserve_handoff_tabs)
+                        if preserve_open and preserved_handoff_target_ids is not None and target_id:
+                            preserved_handoff_target_ids.add(target_id)
                         return self._make_handoff_result(
                             task=task,
                             final_url=final_url,
@@ -1283,6 +1750,11 @@ class WebSwarmOrchestrator:
                             ax_node_count=ax_node_count,
                             screenshot_bytes_len=screenshot_bytes_len,
                             screenshot_sha256=screenshot_sha256,
+                            tab_preserved_open=preserve_open,
+                            target_id=target_id,
+                            http_status_code=http_status_code,
+                            retry_count=retry_count,
+                            retry_after_s=retry_after_s,
                         )
 
                 elif action == "click":
@@ -1292,7 +1764,12 @@ class WebSwarmOrchestrator:
                         if UniversalWebGrounder is not None:
                             try:
                                 if grounder is None:
-                                    grounder = UniversalWebGrounder(vision_pyramid=self.vision_pyramid)
+                                    grounder = UniversalWebGrounder(
+                                        vision_pyramid=self.vision_pyramid,
+                                        ax_tree_depth=self.ax_tree_depth,
+                                        screenshot_format=self.screenshot_format,
+                                        screenshot_quality=self.screenshot_quality,
+                                    )
                                 grounded = await grounder.ground(
                                     manager=manager,
                                     session_id=session_id,
@@ -1363,8 +1840,12 @@ class WebSwarmOrchestrator:
                         title=title,
                         html=snap["html"],
                         text=extracted_text,
+                        status_code=http_status_code,
                     )
                     if getattr(handoff, "required", False):
+                        preserve_open = bool(self.preserve_handoff_tabs)
+                        if preserve_open and preserved_handoff_target_ids is not None and target_id:
+                            preserved_handoff_target_ids.add(target_id)
                         return self._make_handoff_result(
                             task=task,
                             final_url=final_url,
@@ -1377,6 +1858,11 @@ class WebSwarmOrchestrator:
                             ax_node_count=ax_node_count,
                             screenshot_bytes_len=screenshot_bytes_len,
                             screenshot_sha256=screenshot_sha256,
+                            tab_preserved_open=preserve_open,
+                            target_id=target_id,
+                            http_status_code=http_status_code,
+                            retry_count=retry_count,
+                            retry_after_s=retry_after_s,
                         )
 
                 elif action == "type":
@@ -1408,8 +1894,12 @@ class WebSwarmOrchestrator:
                         title=title,
                         html=snap["html"],
                         text=extracted_text,
+                        status_code=http_status_code,
                     )
                     if getattr(handoff, "required", False):
+                        preserve_open = bool(self.preserve_handoff_tabs)
+                        if preserve_open and preserved_handoff_target_ids is not None and target_id:
+                            preserved_handoff_target_ids.add(target_id)
                         return self._make_handoff_result(
                             task=task,
                             final_url=final_url,
@@ -1422,6 +1912,11 @@ class WebSwarmOrchestrator:
                             ax_node_count=ax_node_count,
                             screenshot_bytes_len=screenshot_bytes_len,
                             screenshot_sha256=screenshot_sha256,
+                            tab_preserved_open=preserve_open,
+                            target_id=target_id,
+                            http_status_code=http_status_code,
+                            retry_count=retry_count,
+                            retry_after_s=retry_after_s,
                         )
 
                 elif action == "scroll":
@@ -1459,10 +1954,13 @@ class WebSwarmOrchestrator:
                     steps_completed += 1
 
                 elif action == "screenshot":
+                    raw_fmt = step.params.get("format")
+                    raw_quality = step.params.get("quality")
                     raw_bytes = await self._capture_screenshot_no_focus_stall(
                         manager,
                         session_id,
-                        fmt=str(step.params.get("format", "png")),
+                        fmt=str(raw_fmt) if raw_fmt is not None else None,
+                        quality=int(raw_quality) if raw_quality is not None else None,
                         timeout=s_timeout,
                     )
                     screenshot_bytes_len = len(raw_bytes)
@@ -1553,10 +2051,12 @@ class WebSwarmOrchestrator:
                     steps_completed += 1
 
                 elif action == "ax_tree":
+                    step_depth = step.params.get("depth")
+                    eff_depth = self.ax_tree_depth if step_depth is None else max(1, int(step_depth))
                     ax_resp = await manager.send_command(
                         session_id,
                         "Accessibility.getFullAXTree",
-                        {},
+                        {"depth": eff_depth},
                         timeout=s_timeout,
                     )
                     nodes = (ax_resp.get("result") or {}).get("nodes")
@@ -1568,7 +2068,7 @@ class WebSwarmOrchestrator:
                 ax_resp = await manager.send_command(
                     session_id,
                     "Accessibility.getFullAXTree",
-                    {},
+                    {"depth": self.ax_tree_depth},
                     timeout=step_timeout,
                 )
                 nodes = (ax_resp.get("result") or {}).get("nodes")
@@ -1578,7 +2078,8 @@ class WebSwarmOrchestrator:
                 raw_bytes = await self._capture_screenshot_no_focus_stall(
                     manager,
                     session_id,
-                    fmt="png",
+                    fmt=self.screenshot_format,
+                    quality=self.screenshot_quality,
                     timeout=step_timeout,
                 )
                 screenshot_bytes_len = len(raw_bytes)
@@ -1591,6 +2092,7 @@ class WebSwarmOrchestrator:
                     title=title,
                     extracted_text=extracted_text,
                     query=task.query,
+                    jev_live=jev_live,
                 )
                 if jev_distill
                 else None
@@ -1613,17 +2115,45 @@ class WebSwarmOrchestrator:
                 jev_distilled=jev_distilled,
                 handoff=None,
                 error=None,
+                tab_preserved_open=False,
+                target_id=target_id,
+                http_status_code=http_status_code,
+                retry_count=retry_count,
+                retry_after_s=retry_after_s,
             )
         finally:
             if session is not None:
-                try:
-                    await manager.close_tab(session.session_id, timeout=5.0)
-                except Exception as exc:
-                    logger.debug("close_tab failed for %s: %s", session.session_id, exc)
-            elif target_id:
-                await self._close_target_best_effort(transport, target_id)
-            if swarm_target_ids is not None and target_id:
-                swarm_target_ids.discard(target_id)
+                self._net_responses.pop(session.session_id, None)
+            if preserve_open and self.preserve_handoff_tabs:
+                logger.info(
+                    "Preserving HUMAN_HANDOFF_REQUIRED tab open for user action (tab_id=%s, target_id=%s)",
+                    task.tab_id,
+                    target_id,
+                )
+            else:
+                if session is not None:
+                    try:
+                        await manager.close_tab(session.session_id, timeout=5.0)
+                    except Exception as exc:
+                        logger.debug("close_tab failed for %s: %s", session.session_id, exc)
+                elif target_id:
+                    await self._close_target_best_effort(transport, target_id)
+                if swarm_target_ids is not None and target_id:
+                    swarm_target_ids.discard(target_id)
+
+    async def _wait_for_memory_headroom(self, deadline_at: float) -> bool:
+        """Yield briefly while live OS free RAM is below ``self.min_free_ram_mb``."""
+        while True:
+            try:
+                probe_val = self.memory_probe()
+            except Exception:
+                return True
+            if probe_val is None or int(probe_val) >= self.min_free_ram_mb:
+                return True
+            remaining = deadline_at - float(self._clock_fn())
+            if remaining <= 0.0:
+                return False
+            await self._sleep_fn(min(self.memory_backpressure_poll_s, remaining))
 
     async def _execute_tab_task(
         self,
@@ -1634,12 +2164,15 @@ class WebSwarmOrchestrator:
         global_sem: asyncio.Semaphore,
         domain_semaphores: dict[str, asyncio.Semaphore],
         jev_distill: bool,
+        jev_live: bool | None,
         swarm_target_ids: set[str] | None,
+        preserved_handoff_target_ids: set[str] | None = None,
     ) -> TabTaskResult:
         host = _normalized_hostname(task.url)
         domain_sem = domain_semaphores.setdefault(host, asyncio.Semaphore(self.max_per_domain))
         start_ns = time.perf_counter_ns()
         deadline = max(0.05, float(task.deadline_s or self.default_deadline_s))
+        deadline_at = float(self._clock_fn()) + deadline
 
         # Fail fast on SSRF / origin violations before waiting on semaphores.
         try:
@@ -1663,6 +2196,23 @@ class WebSwarmOrchestrator:
         # cannot starve unrelated domains waiting for global tab slots.
         async with domain_sem:
             async with global_sem:
+                if not await self._wait_for_memory_headroom(deadline_at):
+                    elapsed_s = (time.perf_counter_ns() - start_ns) / 1e9
+                    return TabTaskResult(
+                        tab_id=task.tab_id,
+                        url=task.url,
+                        final_url=task.url,
+                        title="",
+                        status=STATUS_TIMEOUT,
+                        elapsed_s=round(elapsed_s, 4),
+                        steps_completed=0,
+                        extracted_text="",
+                        fenced_content=fence_untrusted_web_content("", url=task.url),
+                        error=(
+                            f"Memory backpressure deferred tab past deadline of {deadline:.2f}s "
+                            f"(min_free_ram_mb={self.min_free_ram_mb})"
+                        ),
+                    )
                 try:
                     return await asyncio.wait_for(
                         self._run_single_tab_inner(
@@ -1670,8 +2220,10 @@ class WebSwarmOrchestrator:
                             transport=transport,
                             manager=manager,
                             jev_distill=jev_distill,
+                            jev_live=jev_live,
                             start_ns=start_ns,
                             swarm_target_ids=swarm_target_ids,
+                            preserved_handoff_target_ids=preserved_handoff_target_ids,
                         ),
                         timeout=deadline,
                     )
@@ -1726,7 +2278,9 @@ class WebSwarmOrchestrator:
         manager: CDPChannelManager,
         effective_max_tabs: int,
         jev_distill: bool,
+        jev_live: bool | None,
         swarm_target_ids: set[str] | None,
+        preserved_handoff_target_ids: set[str] | None = None,
     ) -> tuple[list[TabTaskResult], float]:
         global_sem = asyncio.Semaphore(max(1, effective_max_tabs))
         domain_semaphores: dict[str, asyncio.Semaphore] = {}
@@ -1741,7 +2295,9 @@ class WebSwarmOrchestrator:
                     global_sem=global_sem,
                     domain_semaphores=domain_semaphores,
                     jev_distill=jev_distill,
+                    jev_live=jev_live,
                     swarm_target_ids=swarm_target_ids,
+                    preserved_handoff_target_ids=preserved_handoff_target_ids,
                 )
                 results.append(res)
         else:
@@ -1755,7 +2311,9 @@ class WebSwarmOrchestrator:
                             global_sem=global_sem,
                             domain_semaphores=domain_semaphores,
                             jev_distill=jev_distill,
+                            jev_live=jev_live,
                             swarm_target_ids=swarm_target_ids,
+                            preserved_handoff_target_ids=preserved_handoff_target_ids,
                         )
                         for task in tasks
                     )
@@ -1772,7 +2330,10 @@ class WebSwarmOrchestrator:
             return self.transport, False, None, "injected_transport", "CDP_TRANSPORT_LIVE", None
 
         if self.browser_ws_url:
-            transport = WebSocketCDPTransport(self.browser_ws_url)
+            transport = WebSocketCDPTransport(
+                self.browser_ws_url,
+                event_handler=self._handle_cdp_event,
+            )
             await transport.connect()
             return transport, True, None, "browser_ws", "CDP_WEBSOCKET_LIVE", None
 
@@ -1782,15 +2343,23 @@ class WebSwarmOrchestrator:
                 "real_browser_bridge.acquire_real_browser is unavailable; pass transport or browser_ws_url"
             )
 
-        browser = acquire_real_browser(
-            mode=self.browser_mode,
-            port=self.cdp_port,
-            cdp_url=self.cdp_url,
-            profile_dir=self.profile_dir,
-            visible=self.visible,
-            offscreen=self.offscreen,
-            allowlist=self._allowlist,
-        )
+        acq_kwargs: dict[str, Any] = {
+            "mode": self.browser_mode,
+            "allow_live_browser_attach": self.allow_live_browser_attach,
+            "port": self.cdp_port,
+            "cdp_url": self.cdp_url,
+            "profile_dir": self.profile_dir,
+            "visible": self.visible,
+            "offscreen": self.offscreen,
+            "allowlist": self._allowlist,
+            "allow_public_https": self.allow_public_https,
+        }
+        try:
+            sig = inspect.signature(acquire_real_browser)
+            acq_kwargs = {k: v for k, v in acq_kwargs.items() if k in sig.parameters}
+        except (TypeError, ValueError):
+            pass
+        browser = acquire_real_browser(**acq_kwargs)
         mode = self.browser_mode
         honesty_label = "REAL_BROWSER_CDP_LIVE"
         swarm_target_ids: set[str] | None = None
@@ -1815,7 +2384,10 @@ class WebSwarmOrchestrator:
             await self._close_browser_safely(browser)
             raise BridgeError("Acquired browser did not expose browser_ws_url")
 
-        transport = WebSocketCDPTransport(ws_url)
+        transport = WebSocketCDPTransport(
+            ws_url,
+            event_handler=self._handle_cdp_event,
+        )
         try:
             await transport.connect()
         except Exception:
@@ -1823,10 +2395,29 @@ class WebSwarmOrchestrator:
             raise
         return transport, True, browser, mode, honesty_label, swarm_target_ids
 
-    async def _close_browser_safely(self, browser: Any) -> None:
+    async def _close_browser_safely(
+        self,
+        browser: Any,
+        *,
+        preserve_target_ids: Sequence[str] = (),
+    ) -> None:
         if browser is None:
             return
         try:
+            if preserve_target_ids and hasattr(browser, "close_swarm_tabs"):
+                close_tabs_fn = browser.close_swarm_tabs
+                try:
+                    sig = inspect.signature(close_tabs_fn)
+                    if "preserve_target_ids" in sig.parameters:
+                        res = close_tabs_fn(preserve_target_ids=preserve_target_ids)
+                    else:
+                        res = close_tabs_fn()
+                except (TypeError, ValueError):
+                    res = close_tabs_fn()
+                if inspect.isawaitable(res):
+                    await res
+                if UserBrowserSession is not None and isinstance(browser, UserBrowserSession):
+                    return
             close_fn = getattr(browser, "close", None)
             if callable(close_fn):
                 res = close_fn()
@@ -1839,12 +2430,13 @@ class WebSwarmOrchestrator:
         self,
         tasks: Sequence[TabTaskSpec],
         *,
-        effective_max_tabs: int,
+        effective_max_tabs: int | None,
         jev_distill: bool = False,
+        jev_live: bool | None = None,
         measure_serial: bool = False,
     ) -> WebSwarmReport:
-        clamped_max_tabs = max(MIN_SWARM_TABS, min(MAX_SWARM_TABS, int(effective_max_tabs)))
         task_list = list(tasks)
+        resolved_max_tabs = self._resolve_effective_max_tabs(effective_max_tabs, len(task_list))
 
         before_hwnd: int | None = None
         after_hwnd: int | None = None
@@ -1870,7 +2462,7 @@ class WebSwarmOrchestrator:
                 tabs_succeeded=0,
                 tabs_handoff_required=0,
                 tabs_failed=0,
-                max_tabs=clamped_max_tabs,
+                max_tabs=resolved_max_tabs,
                 max_per_domain=self.max_per_domain,
                 parallel_elapsed_s=0.0,
                 serial_elapsed_s=0.0,
@@ -1880,20 +2472,24 @@ class WebSwarmOrchestrator:
                 before_hwnd=before_hwnd,
                 after_hwnd=after_hwnd,
                 results=(),
+                preserved_handoff_target_ids=(),
             )
 
         transport, owns_transport, browser, mode, honesty_label, swarm_target_ids = (
             await self._acquire_transport_and_browser()
         )
         manager = CDPChannelManager(transport, allowlist=self._allowlist)
+        preserved_handoff_target_ids: set[str] = set()
         try:
             results, parallel_elapsed_s = await self._run_batch(
                 task_list,
                 transport=transport,
                 manager=manager,
-                effective_max_tabs=clamped_max_tabs,
+                effective_max_tabs=resolved_max_tabs,
                 jev_distill=jev_distill,
+                jev_live=jev_live,
                 swarm_target_ids=swarm_target_ids,
+                preserved_handoff_target_ids=preserved_handoff_target_ids,
             )
 
             if measure_serial:
@@ -1903,7 +2499,9 @@ class WebSwarmOrchestrator:
                     manager=manager,
                     effective_max_tabs=1,
                     jev_distill=jev_distill,
+                    jev_live=jev_live,
                     swarm_target_ids=swarm_target_ids,
+                    preserved_handoff_target_ids=preserved_handoff_target_ids,
                 )
                 serial_mode = "measured"
             else:
@@ -1917,7 +2515,10 @@ class WebSwarmOrchestrator:
                         await close_res
                 except Exception as exc:
                     logger.debug("WebSocketCDPTransport close failed: %s", exc)
-            await self._close_browser_safely(browser)
+            await self._close_browser_safely(
+                browser,
+                preserve_target_ids=tuple(sorted(preserved_handoff_target_ids)),
+            )
 
         try:
             after_hwnd = self.focus_probe()
@@ -1945,7 +2546,7 @@ class WebSwarmOrchestrator:
             tabs_succeeded=tabs_succeeded,
             tabs_handoff_required=tabs_handoff,
             tabs_failed=tabs_failed,
-            max_tabs=clamped_max_tabs,
+            max_tabs=resolved_max_tabs,
             max_per_domain=self.max_per_domain,
             parallel_elapsed_s=parallel_rounded,
             serial_elapsed_s=serial_rounded,
@@ -1955,6 +2556,7 @@ class WebSwarmOrchestrator:
             before_hwnd=before_hwnd,
             after_hwnd=after_hwnd,
             results=tuple(results),
+            preserved_handoff_target_ids=tuple(sorted(preserved_handoff_target_ids)),
         )
 
     async def run_tasks_async(
@@ -1962,6 +2564,7 @@ class WebSwarmOrchestrator:
         tasks: Sequence[TabTaskSpec],
         *,
         jev_distill: bool = False,
+        jev_live: bool | None = None,
         measure_serial: bool = False,
     ) -> WebSwarmReport:
         """Run declarative ``TabTaskSpec`` jobs concurrently over one CDP connection."""
@@ -1969,6 +2572,7 @@ class WebSwarmOrchestrator:
             tasks,
             effective_max_tabs=self.max_tabs,
             jev_distill=jev_distill,
+            jev_live=jev_live,
             measure_serial=measure_serial,
         )
 
@@ -1977,6 +2581,7 @@ class WebSwarmOrchestrator:
         tasks: Sequence[TabTaskSpec],
         *,
         jev_distill: bool = False,
+        jev_live: bool | None = None,
         measure_serial: bool = False,
     ) -> WebSwarmReport:
         """Synchronous wrapper for :meth:`run_tasks_async`."""
@@ -1984,6 +2589,7 @@ class WebSwarmOrchestrator:
             self.run_tasks_async(
                 tasks,
                 jev_distill=jev_distill,
+                jev_live=jev_live,
                 measure_serial=measure_serial,
             )
         )
@@ -1995,6 +2601,7 @@ class WebSwarmOrchestrator:
         query: str = "",
         max_tabs: int | None = None,
         jev_distill: bool = True,
+        jev_live: bool | None = None,
         capture_screenshot: bool = False,
         measure_serial: bool = False,
     ) -> WebSwarmReport:
@@ -2025,6 +2632,7 @@ class WebSwarmOrchestrator:
             tasks,
             effective_max_tabs=effective_max,
             jev_distill=jev_distill,
+            jev_live=jev_live,
             measure_serial=measure_serial,
         )
 
@@ -2035,6 +2643,7 @@ class WebSwarmOrchestrator:
         query: str = "",
         max_tabs: int | None = None,
         jev_distill: bool = True,
+        jev_live: bool | None = None,
         capture_screenshot: bool = False,
         measure_serial: bool = False,
     ) -> WebSwarmReport:
@@ -2045,6 +2654,7 @@ class WebSwarmOrchestrator:
                 query=query,
                 max_tabs=max_tabs,
                 jev_distill=jev_distill,
+                jev_live=jev_live,
                 capture_screenshot=capture_screenshot,
                 measure_serial=measure_serial,
             )

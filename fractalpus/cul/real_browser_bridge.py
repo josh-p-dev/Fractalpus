@@ -33,15 +33,22 @@ from fractalpus.cul.cdp_channel import (
     CDPChannelManager,
     CDPTabSession,
     CDPTransport,
+    CHROMIUM_ANTI_THROTTLING_FLAGS,
+    DEFAULT_DISK_CACHE_SIZE_BYTES,
+    PROFILE_LOCK_FILENAME,
+    ProfileDirectoryLock,
     TargetAllowlist,
     WebSocketCDPTransport,
+    WindowsJobObject,
     _DEVTOOLS_WS_RE,
     _normalize_origin,
     _register_browser_pid,
     _unregister_browser_pid,
     find_chromium_executable,
+    redact_cdp_tokens,
+    redact_cdp_value,
 )
-from fractalpus.cul.errors import BlockedOriginError, BridgeError
+from fractalpus.cul.errors import BlockedOriginError, BridgeError, PermissionDeniedError
 
 logger = logging.getLogger(__name__)
 
@@ -65,9 +72,12 @@ class DiscoveredCDPEndpoint:
     browser_version: str = ""
     protocol_version: str = ""
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, redact: bool = True) -> dict[str, Any]:
         """Serialize endpoint metadata to a plain dictionary."""
-        return asdict(self)
+        data = asdict(self)
+        if redact and data.get("browser_ws_url"):
+            data["browser_ws_url"] = redact_cdp_tokens(data["browser_ws_url"])
+        return data
 
 
 @dataclass(frozen=True)
@@ -103,9 +113,12 @@ class BridgeAttachResult:
     user_tabs_preserved: int
     launch_hint: str = ""
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, redact: bool = True) -> dict[str, Any]:
         """Serialize attachment metadata to a plain dictionary."""
-        return asdict(self)
+        data = asdict(self)
+        if redact and data.get("browser_ws_url"):
+            data["browser_ws_url"] = redact_cdp_tokens(data["browser_ws_url"])
+        return data
 
 
 def _validate_loopback_http_endpoint(url: str) -> tuple[str, int, str]:
@@ -152,17 +165,18 @@ def _validate_loopback_ws_url(ws_url: str) -> str:
     Returns the stripped WebSocket URL or raises :class:`BlockedOriginError`.
     """
     raw = (ws_url or "").strip()
+    redacted = redact_cdp_tokens(raw)
     parsed = urlparse(raw)
     if parsed.scheme not in ("ws", "wss"):
         raise BlockedOriginError(
             f"Unsupported CDP WebSocket URL scheme: {parsed.scheme!r}",
-            details={"ws_url": raw},
+            details={"ws_url": redacted},
         )
     host = (parsed.hostname or "").lower()
     if host not in _LOOPBACK_HOSTS:
         raise BlockedOriginError(
             f"CDP WebSocket URL is restricted to loopback hosts {sorted(_LOOPBACK_HOSTS)}, got {host!r}",
-            details={"ws_url": raw, "host": host},
+            details={"ws_url": redacted, "host": host},
         )
     return raw
 
@@ -257,7 +271,7 @@ def _probe_cdp_http_endpoint(
         logger.warning(
             "Rejecting CDP endpoint %s with non-loopback webSocketDebuggerUrl: %s",
             normalized_http,
-            ws_raw,
+            redact_cdp_tokens(ws_raw),
         )
         return None
     return DiscoveredCDPEndpoint(
@@ -363,13 +377,26 @@ def generate_user_cdp_launch_hint(
     browser: str = "chrome",
     platform: str | None = None,
     executable: str | None = None,
+    user_data_dir: Path | str | None = None,
 ) -> str:
-    """Return a clean one-line OS-appropriate launch command enabling CDP."""
+    """Return a clean one-line OS-appropriate launch command enabling CDP.
+
+    Always includes an explicit isolated ``--user-data-dir=...`` flag (required
+    by Chrome 136+/159 for remote debugging; never points at the stock user profile).
+    """
     safe_port = int(port)
     plat = (platform or sys.platform).lower()
+    resolved_profile = str(
+        Path(user_data_dir)
+        if user_data_dir is not None
+        else default_swarm_profile_dir(platform=plat)
+    )
+    profile_arg = f'--user-data-dir="{resolved_profile}"' if any(ch.isspace() for ch in resolved_profile) else f"--user-data-dir={resolved_profile}"
+    flags = f"--remote-debugging-port={safe_port} {profile_arg}"
+
     if executable:
         quoted = f'"{executable}"' if any(ch.isspace() for ch in executable) else executable
-        return f"{quoted} --remote-debugging-port={safe_port}"
+        return f"{quoted} {flags}"
 
     browser_key = (browser or "chrome").strip().lower()
     if plat.startswith("win"):
@@ -381,7 +408,7 @@ def generate_user_cdp_launch_hint(
             exe = "chromium.exe"
         else:
             exe = r'"C:\Program Files\Google\Chrome\Application\chrome.exe"'
-        return f"{exe} --remote-debugging-port={safe_port}"
+        return f"{exe} {flags}"
 
     if plat == "darwin" or plat.startswith("mac"):
         if browser_key in ("edge", "msedge"):
@@ -392,7 +419,7 @@ def generate_user_cdp_launch_hint(
             app_name = "Chromium"
         else:
             app_name = "Google Chrome"
-        return f'open -a "{app_name}" --args --remote-debugging-port={safe_port}'
+        return f'open -a "{app_name}" --args {flags}'
 
     if browser_key in ("edge", "msedge"):
         cmd = "microsoft-edge"
@@ -402,7 +429,7 @@ def generate_user_cdp_launch_hint(
         cmd = "chromium"
     else:
         cmd = "google-chrome"
-    return f"{cmd} --remote-debugging-port={safe_port}"
+    return f"{cmd} {flags}"
 
 
 class UserBrowserSession:
@@ -419,7 +446,12 @@ class UserBrowserSession:
         tab_group_name: str = DEFAULT_SWARM_TAB_GROUP_NAME,
         tab_group_color: str = DEFAULT_SWARM_TAB_GROUP_COLOR,
         allowlist: TargetAllowlist | None = None,
+        allowed_origins: Iterable[str] = (),
+        allow_public_https: bool = False,
+        allow_sensitive_cdp: bool = False,
+        allow_user_tabs: bool = False,
         transport: CDPTransport | None = None,
+        event_handler: Any = None,
         timeout: float = 10.0,
     ) -> None:
         if endpoint.http_url:
@@ -446,9 +478,17 @@ class UserBrowserSession:
         self.pid: int | None = None
 
         self._allowlist = (
-            allowlist if allowlist is not None else TargetAllowlist(allow_public_https=True)
+            allowlist
+            if allowlist is not None
+            else TargetAllowlist(
+                allowed_origins=allowed_origins,
+                allow_public_https=allow_public_https,
+            )
         )
+        self._allow_sensitive_cdp = bool(allow_sensitive_cdp)
+        self._allow_user_tabs = bool(allow_user_tabs)
         self._transport: CDPTransport | None = transport
+        self._event_handler = event_handler
         self._owns_transport = False
         self._channel: CDPChannelManager | None = None
         self._timeout = timeout
@@ -490,11 +530,18 @@ class UserBrowserSession:
                 ws_url,
                 connect_timeout=timeout,
                 command_timeout=timeout,
+                event_handler=self._event_handler,
             )
             await ws_transport.connect()
             self._transport = ws_transport
             self._owns_transport = True
-        self._channel = CDPChannelManager(self._transport, allowlist=self._allowlist)
+        self._channel = CDPChannelManager(
+            self._transport,
+            allowlist=self._allowlist,
+            protected_target_ids=self.initial_user_target_ids,
+            allow_sensitive_cdp=self._allow_sensitive_cdp,
+            allow_user_tabs=self._allow_user_tabs,
+        )
         return self._channel
 
     async def _isolate_swarm_window(
@@ -618,9 +665,23 @@ class UserBrowserSession:
         self.swarm_tabs[handle.target_id] = handle
         return handle
 
-    async def close_swarm_tabs(self, *, timeout: float = 5.0) -> list[str]:
-        """Close strictly swarm-owned tabs while never touching initial user tabs."""
-        safe_target_ids = sorted(self.swarm_target_ids - self.initial_user_target_ids)
+    async def close_swarm_tabs(
+        self,
+        *,
+        preserve_target_ids: Iterable[str] = (),
+        timeout: float = 5.0,
+    ) -> list[str]:
+        """Close strictly swarm-owned tabs while never touching initial user tabs.
+
+        Any target ID listed in *preserve_target_ids* is left open and retained in
+        :attr:`swarm_target_ids` and :attr:`swarm_tabs`.
+        """
+        preserved = {
+            tid_clean
+            for tid in preserve_target_ids
+            if (tid_clean := str(tid).strip())
+        }
+        safe_target_ids = sorted(self.swarm_target_ids - self.initial_user_target_ids - preserved)
         closed_ids: list[str] = []
         for target_id in safe_target_ids:
             handle = self.swarm_tabs.pop(target_id, None)
@@ -635,7 +696,11 @@ class UserBrowserSession:
                             timeout=timeout,
                         )
                 except Exception as exc:
-                    logger.debug("Best-effort close for swarm target %s failed: %s", target_id, exc)
+                    logger.debug(
+                        "Best-effort close for swarm target %s failed: %s",
+                        target_id,
+                        redact_cdp_tokens(str(exc)),
+                    )
             self.swarm_target_ids.discard(target_id)
             closed_ids.append(target_id)
         if not (self.swarm_target_ids - self.initial_user_target_ids):
@@ -687,9 +752,22 @@ def attach_user_browser(
     tab_group_name: str = DEFAULT_SWARM_TAB_GROUP_NAME,
     tab_group_color: str = DEFAULT_SWARM_TAB_GROUP_COLOR,
     allowlist: TargetAllowlist | None = None,
+    allowed_origins: Iterable[str] = (),
+    allow_public_https: bool = False,
+    allow_live_browser_attach: bool = False,
     timeout: float = 2.0,
 ) -> UserBrowserSession:
-    """Attach to a live local user browser over loopback CDP."""
+    """Attach to a live local user browser over loopback CDP.
+
+    Requires explicit ``allow_live_browser_attach=True`` opt-in to comply with
+    the Chrome 159 live-profile privacy rail.
+    """
+    if not allow_live_browser_attach:
+        raise PermissionDeniedError(
+            "Live browser profile attach requires explicit allow_live_browser_attach=True / --allow-live-browser-attach opt-in",
+            code="LIVE_BROWSER_ATTACH_OPT_IN_REQUIRED",
+            details={"code": "LIVE_BROWSER_ATTACH_OPT_IN_REQUIRED"},
+        )
     endpoint: DiscoveredCDPEndpoint | None = None
     hint_port = port if port is not None else 9222
 
@@ -732,7 +810,7 @@ def attach_user_browser(
         raw_targets = _http_get_json(f"{endpoint.http_url}/json/list", timeout=timeout)
     except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
         raise BridgeError(
-            f"Connected to {endpoint.http_url} but failed to snapshot user tabs from /json/list: {exc}",
+            f"Connected to {endpoint.http_url} but failed to snapshot user tabs from /json/list: {redact_cdp_tokens(str(exc))}",
             details={"http_url": endpoint.http_url},
         ) from exc
     if not isinstance(raw_targets, list):
@@ -751,6 +829,8 @@ def attach_user_browser(
         tab_group_name=tab_group_name,
         tab_group_color=tab_group_color,
         allowlist=allowlist,
+        allowed_origins=allowed_origins,
+        allow_public_https=allow_public_https,
         timeout=max(timeout, 10.0),
     )
 
@@ -785,6 +865,7 @@ class PersistentSwarmBrowser:
         offscreen: bool = True,
         window_position: tuple[int, int] | None = None,
         window_size: tuple[int, int] = (1280, 800),
+        disk_cache_size_bytes: int = DEFAULT_DISK_CACHE_SIZE_BYTES,
         startup_timeout: float = 15.0,
         extra_args: Sequence[str] = (),
     ) -> None:
@@ -802,10 +883,13 @@ class PersistentSwarmBrowser:
         self.offscreen = bool(offscreen)
         self._window_position = window_position
         self._window_size = (int(window_size[0]), int(window_size[1]))
+        self._disk_cache_size_bytes = int(disk_cache_size_bytes)
         self._startup_timeout = startup_timeout
         self._extra_args = tuple(extra_args)
 
         self._proc: subprocess.Popen[str] | None = None
+        self._profile_lock: ProfileDirectoryLock | None = None
+        self._job_object: WindowsJobObject | None = None
         self.pid: int | None = None
         self.port: int | None = None
         self.debug_url: str = ""
@@ -828,9 +912,11 @@ class PersistentSwarmBrowser:
         args = [
             self._executable,
             f"--user-data-dir={self.profile_dir}",
+            f"--disk-cache-size={self._disk_cache_size_bytes}",
             "--remote-debugging-port=0",
             "--no-first-run",
             "--no-default-browser-check",
+            *CHROMIUM_ANTI_THROTTLING_FLAGS,
             f"--window-size={width},{height}",
         ]
         if self.visible:
@@ -873,6 +959,11 @@ class PersistentSwarmBrowser:
         return None
 
     def _start(self) -> None:
+        lock = ProfileDirectoryLock(self.profile_dir)
+        lock.acquire()
+        self._profile_lock = lock
+        lock.unlink_stale_devtools_active_port()
+
         args = self._build_launch_args()
         self.launch_args = tuple(args)
         popen_kwargs: dict[str, Any] = {}
@@ -897,6 +988,12 @@ class PersistentSwarmBrowser:
         )
         self.pid = self._proc.pid
         _register_browser_pid(self.pid, executable=self._executable)
+        try:
+            job = WindowsJobObject()
+            job.assign_process(self._proc)
+            self._job_object = job
+        except Exception as exc:
+            logger.debug("WindowsJobObject attachment skipped/failed: %s", redact_cdp_tokens(str(exc)))
         if self._proc.stderr is not None:
             self._stderr_thread = threading.Thread(
                 target=self._read_stderr,
@@ -995,6 +1092,16 @@ class PersistentSwarmBrowser:
         self._closed = True
         proc = self._proc
         errors: list[str] = []
+        if self._job_object is not None:
+            try:
+                self._job_object.terminate()
+            except Exception as exc:
+                errors.append(f"job object terminate failed: {exc}")
+            try:
+                self._job_object.close()
+            except Exception as exc:
+                logger.debug("Failed closing WindowsJobObject: %s", redact_cdp_tokens(str(exc)))
+            self._job_object = None
         if proc is not None and proc.poll() is None:
             try:
                 proc.terminate()
@@ -1016,6 +1123,12 @@ class PersistentSwarmBrowser:
                 logger.debug("Failed closing persistent swarm browser stderr stream: %s", exc)
         if self.pid is not None:
             _unregister_browser_pid(self.pid)
+        if self._profile_lock is not None:
+            try:
+                self._profile_lock.release()
+            except Exception as exc:
+                logger.debug("Failed releasing ProfileDirectoryLock: %s", redact_cdp_tokens(str(exc)))
+            self._profile_lock = None
         if errors:
             raise BridgeError("; ".join(errors))
 
@@ -1028,40 +1141,70 @@ class PersistentSwarmBrowser:
 
 def acquire_real_browser(
     *,
-    mode: str = "auto",
+    mode: str = "persistent_profile",
+    allow_live_browser_attach: bool = False,
     port: int | None = None,
     cdp_url: str | None = None,
     profile_dir: Path | str | None = None,
     visible: bool = False,
     offscreen: bool = True,
     allowlist: TargetAllowlist | None = None,
+    allowed_origins: Iterable[str] = (),
+    allow_public_https: bool = False,
     executable: str | None = None,
+    disk_cache_size_bytes: int = DEFAULT_DISK_CACHE_SIZE_BYTES,
     timeout: float = 15.0,
 ) -> UserBrowserSession | PersistentSwarmBrowser:
-    """Acquire a real browser in ``attach``, ``persistent``/``profile``, or ``auto`` mode."""
+    """Acquire a real browser in ``persistent_profile``, ``attach``, or ``auto`` mode.
+
+    Defaults to ``persistent_profile`` so live user browser profiles are never
+    probed or attached without explicit ``allow_live_browser_attach=True`` opt-in.
+    """
     normalized_mode = (mode or "").strip().lower()
-    if normalized_mode == "attach":
+    if normalized_mode in ("attach", "attach_user"):
+        if not allow_live_browser_attach:
+            raise PermissionDeniedError(
+                "Live browser profile attach requires explicit allow_live_browser_attach=True / --allow-live-browser-attach opt-in",
+                code="LIVE_BROWSER_ATTACH_OPT_IN_REQUIRED",
+                details={"code": "LIVE_BROWSER_ATTACH_OPT_IN_REQUIRED", "mode": normalized_mode},
+            )
         return attach_user_browser(
             port=port,
             cdp_url=cdp_url,
             allowlist=allowlist,
+            allowed_origins=allowed_origins,
+            allow_public_https=allow_public_https,
+            allow_live_browser_attach=True,
             timeout=timeout,
         )
-    if normalized_mode in ("persistent", "profile"):
+    if normalized_mode in ("persistent_profile", "persistent", "profile"):
         return PersistentSwarmBrowser(
             profile_dir=profile_dir,
             executable=executable,
             visible=visible,
             offscreen=offscreen,
+            disk_cache_size_bytes=disk_cache_size_bytes,
             startup_timeout=timeout,
         )
     if normalized_mode == "auto":
+        if not allow_live_browser_attach:
+            return PersistentSwarmBrowser(
+                profile_dir=profile_dir,
+                executable=executable,
+                visible=visible,
+                offscreen=offscreen,
+                disk_cache_size_bytes=disk_cache_size_bytes,
+                startup_timeout=timeout,
+            )
         probe_timeout = min(timeout, 2.0) if timeout > 0 else 2.0
         try:
             return attach_user_browser(
                 port=port,
                 cdp_url=cdp_url,
                 allowlist=allowlist,
+                allowed_origins=allowed_origins,
+                allow_public_https=allow_public_https,
+                allow_live_browser_attach=True,
                 timeout=probe_timeout,
             )
         except BlockedOriginError:
@@ -1069,33 +1212,41 @@ def acquire_real_browser(
         except BridgeError as exc:
             logger.debug(
                 "No attachable local user browser found (%s); falling back to persistent profile",
-                exc,
+                redact_cdp_tokens(str(exc)),
             )
             return PersistentSwarmBrowser(
                 profile_dir=profile_dir,
                 executable=executable,
                 visible=visible,
                 offscreen=offscreen,
+                disk_cache_size_bytes=disk_cache_size_bytes,
                 startup_timeout=timeout,
             )
     raise ValueError(
-        f"Unsupported real browser mode {mode!r}; expected 'auto', 'attach', 'persistent', or 'profile'"
+        f"Unsupported real browser mode {mode!r}; expected 'persistent_profile', 'persistent', 'profile', 'attach', 'attach_user', or 'auto'"
     )
 
 
 __all__ = [
     "BridgeAttachResult",
+    "CHROMIUM_ANTI_THROTTLING_FLAGS",
     "DEFAULT_CDP_PORTS",
+    "DEFAULT_DISK_CACHE_SIZE_BYTES",
     "DEFAULT_SWARM_TAB_GROUP_COLOR",
     "DEFAULT_SWARM_TAB_GROUP_NAME",
     "DiscoveredCDPEndpoint",
+    "PROFILE_LOCK_FILENAME",
     "PersistentSwarmBrowser",
+    "ProfileDirectoryLock",
     "SwarmTabHandle",
     "UserBrowserSession",
+    "WindowsJobObject",
     "acquire_real_browser",
     "attach_user_browser",
     "default_swarm_profile_dir",
     "discover_local_cdp_endpoints",
     "generate_user_cdp_launch_hint",
     "get_candidate_user_data_dirs",
+    "redact_cdp_tokens",
+    "redact_cdp_value",
 ]

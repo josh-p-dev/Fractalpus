@@ -886,8 +886,23 @@ _LEVEL_REGISTRY_SOURCES: tuple[tuple[str, str], ...] = (
 )
 
 
-def _doc_sync_finding(rule: str, rel_path: str, message: str) -> dict[str, Any]:
-    return {
+def _is_strict_doc_parity(strict: bool = False) -> bool:
+    """Return True when additive doc_missing_cli_command findings must fail closed."""
+    return (
+        strict
+        or os.environ.get("GITHUB_REF_TYPE") == "tag"
+        or os.environ.get("FRACTALPUS_STRICT_DOC_PARITY") == "1"
+    )
+
+
+def _doc_sync_finding(
+    rule: str,
+    rel_path: str,
+    message: str,
+    *,
+    severity: str = "error",
+) -> dict[str, Any]:
+    finding: dict[str, Any] = {
         "kind": "doc_sync",
         "rule": rule,
         "path": rel_path,
@@ -896,6 +911,9 @@ def _doc_sync_finding(rule: str, rel_path: str, message: str) -> dict[str, Any]:
         "match": None,
         "message": message,
     }
+    if severity != "error":
+        finding["severity"] = severity
+    return finding
 
 
 def _load_sync_living_docs_module() -> Any:
@@ -1149,8 +1167,15 @@ def _has_doc_sync_surface(repo_root: Path) -> bool:
     return any((repo_root / rel).exists() for rel in _DOC_SYNC_SURFACE_PATHS)
 
 
-def _evaluate_doc_sync(repo_root: Path, version: str | None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def _evaluate_doc_sync(
+    repo_root: Path,
+    version: str | None,
+    *,
+    strict_doc_parity: bool | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Evaluate CLI/role/skill/version parity across core docs and CHANGELOG.md."""
+    if strict_doc_parity is None:
+        strict_doc_parity = _is_strict_doc_parity(False)
     findings: list[dict[str, Any]] = []
     docs_checked: list[str] = []
 
@@ -1250,6 +1275,7 @@ def _evaluate_doc_sync(repo_root: Path, version: str | None) -> tuple[dict[str, 
                     "doc_missing_cli_command",
                     rel_doc,
                     f"{rel_doc} is missing CLI subcommand 'fractalpus {cmd}'.",
+                    severity="error" if strict_doc_parity else "warning",
                 ))
         for role in pcp_roles:
             if not re.search(rf"(?<![A-Za-z0-9_-]){re.escape(role)}(?![A-Za-z0-9_-])", text):
@@ -1297,9 +1323,11 @@ def _evaluate_doc_sync(repo_root: Path, version: str | None) -> tuple[dict[str, 
                     f"CHANGELOG.md is missing release heading '## [{version}]' for live version '{version}'.",
                 ))
 
+    blocking_doc_sync = [f for f in findings if f.get("severity") != "warning"]
     doc_sync_summary = {
         "checked": True,
-        "ok": len(findings) == 0,
+        "ok": len(blocking_doc_sync) == 0,
+        "strict_doc_parity": strict_doc_parity,
         "cli_commands": cli_commands,
         "pcp_roles": pcp_roles,
         "emergent_roles": emergent_roles,
@@ -1416,6 +1444,7 @@ _FORBIDDEN_CAPTURE_PATTERNS: tuple[str, ...] = (
     "screenshot",
     "screen_capture",
     "desktop_capture",
+    ".cul-capture.",
 )
 
 _JEV_HONESTY_SELF_EXEMPT_PATHS: frozenset[str] = frozenset({
@@ -1703,9 +1732,10 @@ def scan_jev_honesty_text(rel_path: str, text: str) -> list[dict[str, Any]]:
     return findings
 
 
-def scan_repo(repo_root: Path) -> dict[str, Any]:
+def scan_repo(repo_root: Path, *, strict: bool = False) -> dict[str, Any]:
     """Run tracked-file hygiene scanning, version/schema parity, and doc-sync checks on repo_root."""
     root = Path(repo_root).resolve()
+    strict_doc_parity = _is_strict_doc_parity(strict)
     findings: list[dict[str, Any]] = []
     files_scanned = 0
     denylist_patterns = _load_private_denylist()
@@ -1736,7 +1766,11 @@ def scan_repo(repo_root: Path) -> dict[str, Any]:
 
     version = parity_summary.get("pyproject_version") or parity_summary.get("plugin_version")
     if _has_doc_sync_surface(root):
-        doc_sync_summary, doc_sync_findings = _evaluate_doc_sync(root, version)
+        doc_sync_summary, doc_sync_findings = _evaluate_doc_sync(
+            root,
+            version,
+            strict_doc_parity=strict_doc_parity,
+        )
         findings.extend(doc_sync_findings)
     else:
         doc_sync_summary = {
@@ -1751,8 +1785,9 @@ def scan_repo(repo_root: Path) -> dict[str, Any]:
             "docs_checked": [],
         }
 
+    blocking_findings = [f for f in findings if f.get("severity") != "warning"]
     return {
-        "ok": len(findings) == 0,
+        "ok": len(blocking_findings) == 0,
         "repo": str(root),
         "files_scanned": files_scanned,
         "findings": findings,
@@ -1831,7 +1866,7 @@ def _format_summary_report(report: dict[str, Any]) -> str:
 
 
 def _format_only_violations_report(report: dict[str, Any]) -> str:
-    findings = report["findings"]
+    findings = [f for f in report["findings"] if f.get("severity") != "warning"]
     if not findings:
         return ""
     lines: list[str] = []
@@ -1872,6 +1907,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Emit compact single-line summary output.",
     )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Fail closed on additive doc_missing_cli_command findings (also enabled on tag refs or FRACTALPUS_STRICT_DOC_PARITY=1).",
+    )
     return parser
 
 
@@ -1888,12 +1928,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: repository path does not exist or is not a directory: {repo_root}", file=sys.stderr)
         return 2
 
-    report = scan_repo(repo_root)
+    report = scan_repo(repo_root, strict=args.strict)
     if args.json:
         if args.summary:
             _emit_summary(_build_summary_payload(report))
         elif args.only_violations:
-            payload = {"ok": report["ok"], "findings": report["findings"]}
+            blocking = [f for f in report["findings"] if f.get("severity") != "warning"]
+            payload = {"ok": report["ok"], "findings": blocking}
             print(json.dumps(payload, indent=2))
         else:
             print(json.dumps(report, indent=2))

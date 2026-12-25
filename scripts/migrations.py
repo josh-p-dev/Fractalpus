@@ -127,7 +127,11 @@ _V1_AGENTS_HEADER_RE = re.compile(
     r"- \*\*Honesty Ladder:\*\* Never conflate \*Intended\*, \*Implemented\*, \*Tested\*, \*Merged\*, and \*Verified Live\*\. Attach command receipts to every claim\.\n"
     r"- \*\*Small Real PRs:\*\* Land changes on feature branches -> open PR -> independent review -> merge -> fast-forward `main`\. Never force-push or bypass hooks\.\n"
     r"- \*\*Disjoint Ownership:\*\* One writer per file\. Parallel workers share a workspace only on strictly disjoint file sets\.\n"
-    r"- \*\*Zero Secrets:\*\* Never commit API keys, tokens, private credentials, or machine-local usernames/paths\.\n\n"
+    r"- \*\*Zero Secrets:\*\* Never commit API keys, tokens, private credentials, or machine-local usernames/paths\.\n"
+    r"(?:- \*\*Ghost Hands \(Default-ON, `ghost_hands\.enabled: true`\):\*\* Tier A runs autonomous hyper-parallel real-browser and native desktop automation in isolated virtual desktops/tab groups; Tier B auto-pauses per-tab/action for explicit human confirmation on payments, external posts/messages, destructive mutations, or login/MFA/CAPTCHA walls\.\n)?"
+    r"(?:- \*\*Hard Privacy Rail:\*\* Real desktop/browser captures stay strictly private/local outside git \(`\.ops/`, `\.ops/captures/`, `\*\.cul-capture\.png`, `\*\.cul-capture\.mp4` excluded via `\.gitignore`\); never commit real PC screenshots/video or post them externally\.\n)?"
+    r"(?:- \*\*Hosted-Jev Honesty:\*\* Jev Vision and System-1 triage invoke the hosted `jev-1\.16\.0` API with verifiable receipts \(never claim local-only or zero-cost Jev execution\)\.\n)?"
+    r"\n"
     r"(?=## 3\. Project-Specific Rules(?:\n|$))"
 )
 
@@ -458,6 +462,23 @@ def migrate_repo_config(
     return report
 
 
+def _format_concurrency_cap(key: str, raw: Any) -> str:
+    """Format a concurrency cap key for the managed AGENTS.md block."""
+    if raw is None or isinstance(raw, bool):
+        return f"`{key}=unlimited` (`null`)"
+    if isinstance(raw, str):
+        stripped = raw.strip().lower()
+        if stripped in ("", "unlimited", "null", "none"):
+            return f"`{key}=unlimited` (`null`)"
+    try:
+        parsed = int(raw)
+    except (TypeError, ValueError):
+        return f"`{key}=unlimited` (`null`)"
+    if parsed <= 0:
+        return f"`{key}=unlimited` (`null`)"
+    return f"`{key}={parsed}`"
+
+
 def render_managed_agents_block(
     cfg: dict[str, Any],
     plugin_root: str | Path | None = None,
@@ -479,6 +500,31 @@ def render_managed_agents_block(
     model_l2 = config_loader.resolve_model("l2", cfg=loaded)
     model_worker = config_loader.resolve_model("worker", cfg=loaded)
     topo = config_loader.resolve_topology(cfg=loaded)
+    planning_cfg = loaded.get("planning") if isinstance(loaded.get("planning"), dict) else {}
+    caps_summary = ", ".join([
+        _format_concurrency_cap("topology.max_parallel_l1", topo.get("max_parallel_l1")),
+        _format_concurrency_cap("topology.max_parallel_l2_per_l1", topo.get("max_parallel_l2_per_l1")),
+        _format_concurrency_cap("topology.max_parallel_l3_per_l2", topo.get("max_parallel_l3_per_l2")),
+        _format_concurrency_cap("topology.max_subagents_per_l3", topo.get("max_subagents_per_l3")),
+        _format_concurrency_cap("topology.max_workers_per_l2", topo.get("max_workers_per_l2")),
+        _format_concurrency_cap("planning.default_max_l2_per_l1", planning_cfg.get("default_max_l2_per_l1")),
+    ])
+    gh_hands = loaded.get("ghost_hands") if isinstance(loaded.get("ghost_hands"), dict) else {}
+    if gh_hands.get("enabled") is False:
+        ghost_hands_line = (
+            "- **Ghost Hands (Disabled, `ghost_hands.enabled: false`):** "
+            "Tier A autonomous hyper-parallel real-browser and native desktop automation is "
+            "disabled; Tier B still auto-pauses per-tab/action for explicit human confirmation "
+            "on payments, external posts/messages, destructive mutations, or login/MFA/CAPTCHA walls."
+        )
+    else:
+        ghost_hands_line = (
+            "- **Ghost Hands (Default-ON, `ghost_hands.enabled: true`):** "
+            "Tier A runs autonomous hyper-parallel real-browser and native desktop automation "
+            "in isolated virtual desktops/tab groups; Tier B auto-pauses per-tab/action for "
+            "explicit human confirmation on payments, external posts/messages, destructive "
+            "mutations, or login/MFA/CAPTCHA walls."
+        )
     bm = loaded.get("banned_models") if isinstance(loaded.get("banned_models"), dict) else {}
     univ_banned = ", ".join(str(x) for x in (bm.get("universal_substrings") or []) if str(x).strip()) or "none"
     gh_repo = config_loader.resolve_github_repo(cfg=loaded)
@@ -500,10 +546,12 @@ def render_managed_agents_block(
         f"- **Workers (`{model_worker}`):** Disjoint leaf authors, investigators, and verifiers (under L3).",
         f"- **Banned (universal):** `{univ_banned}`",
         (
-            "- **Topology Caps:** "
-            f"`max_parallel_l1={'unlimited' if not topo.get('max_parallel_l1') else int(topo['max_parallel_l1'])}`, "
-            f"`max_parallel_l2_per_l1={'unlimited' if not topo.get('max_parallel_l2_per_l1') else int(topo['max_parallel_l2_per_l1'])}`, "
-            f"`max_workers_per_l2={'unlimited' if not topo.get('max_workers_per_l2') else int(topo['max_workers_per_l2'])}`"
+            f"- **Topology Caps (`#unlimited` default):** {caps_summary}. "
+            "Unbounded `#unlimited` effective parallelism—bounded *only* by strict disjoint file "
+            "ownership and real task coupling—is Fractalpus's core superpower; arbitrary slot caps "
+            "are anti-patterns that throttle throughput for no safety gain. (Users may still opt into "
+            "custom numeric caps during onboarding for strict API/hardware budgets, though `unlimited` "
+            "is extremely highly recommended.)"
         ),
         "- **Adaptive Topology:** Strict 4-tier (`L0 -> L1 -> L2 -> Mode A L3 -> atomic /swarm workers & subagents`) for multi-subsystem waves; 1-hop sniper fast path (`fractalpus bus launch-sniper`) for focused fixes.",
         "- **Living Organism CLI:** `fractalpus status` · `fractalpus doctor` · `fractalpus capabilities --verify-live` · `fractalpus rsi`",
@@ -517,6 +565,9 @@ def render_managed_agents_block(
         "- **Small Real PRs:** Land changes on feature branches -> open PR -> independent review -> merge -> fast-forward `main`. Never force-push or bypass hooks.",
         "- **Disjoint Ownership:** One writer per file. Parallel workers share a workspace only on strictly disjoint file sets.",
         "- **Zero Secrets:** Never commit API keys, tokens, private credentials, or machine-local usernames/paths.",
+        ghost_hands_line,
+        "- **Hard Privacy Rail:** Real desktop/browser captures stay strictly private/local outside git (`.ops/`, `.ops/captures/`, `*.cul-capture.png`, `*.cul-capture.mp4` excluded via `.gitignore`); never commit real PC screenshots/video or post them externally.",
+        "- **Hosted-Jev Honesty:** Jev Vision and System-1 triage invoke the hosted `jev-1.16.0` API with verifiable receipts (never claim local-only or zero-cost Jev execution).",
         AGENTS_MANAGED_END,
     ])
     return "\n".join(lines)

@@ -15,7 +15,7 @@ fractalpus models set --l0 <model> --l1 <model> --l2 <model> --worker <model>
 - **L2 (`{{MODEL_L2}}`):** Feature coordinator driving scoped branches via Mode A L3 -> atomic workers.
 - **Workers (`{{MODEL_WORKER}}`):** Disjoint leaf authors, investigators, and verifiers (under L3).
 - **Banned (universal):** `flash_lite, flash-lite, claude, anthropic, opus, sonnet, haiku, hydrogen`
-- **Topology Caps:** `max_parallel_l1=unlimited`, `max_parallel_l2_per_l1=unlimited`, `max_workers_per_l2=unlimited`
+- **Topology Caps (`#unlimited` default):** `topology.max_parallel_l1=unlimited` (`null`), `topology.max_parallel_l2_per_l1=unlimited` (`null`), `topology.max_parallel_l3_per_l2=unlimited` (`null`), `topology.max_subagents_per_l3=unlimited` (`null`), `topology.max_workers_per_l2=unlimited` (`null`), `planning.default_max_l2_per_l1=unlimited` (`null`). Unbounded `#unlimited` effective parallelism—bounded *only* by strict disjoint file ownership and real task coupling—is Fractalpus's core superpower; arbitrary slot caps are anti-patterns that throttle throughput for no safety gain. (Users may still opt into custom numeric caps during onboarding for strict API/hardware budgets, though `unlimited` is extremely highly recommended.)
 - **Adaptive Topology:** Strict 4-tier (`L0 -> L1 -> L2 -> Mode A L3 -> atomic /swarm workers & subagents`) for multi-subsystem waves; 1-hop sniper fast path (`fractalpus bus launch-sniper`) for focused fixes.
 - **Living Organism CLI:** `fractalpus status` · `fractalpus doctor` · `fractalpus capabilities --verify-live` · `fractalpus rsi`
 
@@ -24,6 +24,9 @@ fractalpus models set --l0 <model> --l1 <model> --l2 <model> --worker <model>
 - **Small Real PRs:** Land changes on feature branches -> open PR -> independent review -> merge -> fast-forward `main`. Never force-push or bypass hooks.
 - **Disjoint Ownership:** One writer per file. Parallel workers share a workspace only on strictly disjoint file sets.
 - **Zero Secrets:** Never commit API keys, tokens, private credentials, or machine-local usernames/paths.
+- **Ghost Hands (Default-ON, `ghost_hands.enabled: true`):** Tier A runs autonomous hyper-parallel real-browser and native desktop automation in isolated virtual desktops/tab groups; Tier B auto-pauses per-tab/action for explicit human confirmation on payments, external posts/messages, destructive mutations, or login/MFA/CAPTCHA walls.
+- **Hard Privacy Rail:** Real desktop/browser captures stay strictly private/local outside git (`.ops/`, `.ops/captures/`, `*.cul-capture.png`, `*.cul-capture.mp4` excluded via `.gitignore`); never commit real PC screenshots/video or post them externally.
+- **Hosted-Jev Honesty:** Jev Vision and System-1 triage invoke the hosted `jev-1.16.0` API with verifiable receipts (never claim local-only or zero-cost Jev execution).
 <!-- FRACTALPUS:MANAGED:END -->
 
 ## 3. Project-Specific Rules

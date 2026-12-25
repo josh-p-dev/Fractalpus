@@ -28,12 +28,15 @@ Hard Invariants:
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
@@ -83,6 +86,8 @@ SCHEMA_VERSION = "fractalpus.zero_axtree_gauntlet.v1"
 PROVENANCE_LIVE_HDESK = "live_hdesk"
 PROVENANCE_SYNTHETIC_HEADLESS = "synthetic_headless"
 VALID_PROVENANCES = frozenset({PROVENANCE_LIVE_HDESK, PROVENANCE_SYNTHETIC_HEADLESS})
+EXECUTION_MODE_LIVE_HDESK_VERIFIED = "live_hdesk_verified"
+EXECUTION_MODE_SIMULATED_IN_MEMORY = "simulated_in_memory"
 
 SCENARIO_NAMES: tuple[str, ...] = (
     "zero_axtree_canvas",
@@ -176,11 +181,21 @@ class GauntletReport:
     estimated_jev_cost_usd: float
     total_duration_ms: float
     defect_tickets: list[dict[str, Any]] = field(default_factory=list)
+    requested_mode: str = PROVENANCE_SYNTHETIC_HEADLESS
+    execution_mode: str = EXECUTION_MODE_SIMULATED_IN_MEMORY
+    live_verified: bool = False
+    live_hdesk_receipt: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": self.schema_version,
             "provenance": self.provenance,
+            "requested_mode": self.requested_mode,
+            "execution_mode": self.execution_mode,
+            "live_verified": bool(self.live_verified),
+            "live_hdesk_receipt": dict(self.live_hdesk_receipt)
+            if isinstance(self.live_hdesk_receipt, dict)
+            else None,
             "exit_code": self.exit_code,
             "passed": self.passed,
             "scenarios": [s.to_dict() for s in self.scenarios],
@@ -231,6 +246,161 @@ def _detect_live_hdesk_available() -> bool:
     if os.environ.get("CI", "").lower() in {"1", "true"}:
         return False
     return bool(os.environ.get("FRACTALPUS_LIVE_HDESK", "").strip() == "1")
+
+
+def _probe_live_hdesk(artifacts_dir: Path) -> dict[str, Any]:
+    """Create and close a real isolated Win32 HDESK and verify a live subprocess receipt.
+
+    Never calls ``SwitchDesktop`` (zero foreground focus theft) and always closes
+    the HDESK handle in a ``finally`` block. Fails closed on any missing prerequisite
+    or capture error.
+    """
+    if sys.platform != "win32":
+        return {
+            "available": False,
+            "hdesk_handle": 0,
+            "hdesk_closed": False,
+            "capture_backend": "none",
+            "frame_sha256": "",
+            "capture_latency_ms": 0.0,
+            "fallback_reason": "non_win32_platform",
+        }
+    if os.environ.get("CI", "").lower() in {"1", "true"}:
+        return {
+            "available": False,
+            "hdesk_handle": 0,
+            "hdesk_closed": False,
+            "capture_backend": "none",
+            "frame_sha256": "",
+            "capture_latency_ms": 0.0,
+            "fallback_reason": "ci_environment",
+        }
+    if os.environ.get("FRACTALPUS_LIVE_HDESK", "").strip() != "1":
+        return {
+            "available": False,
+            "hdesk_handle": 0,
+            "hdesk_closed": False,
+            "capture_backend": "none",
+            "frame_sha256": "",
+            "capture_latency_ms": 0.0,
+            "fallback_reason": "live_hdesk_env_not_enabled",
+        }
+
+    t0 = time.perf_counter()
+    hdesk_handle = 0
+    hdesk_closed = False
+    desktop_name = f"FractalpusGauntlet_{os.getpid()}_{int(time.time() * 1000) % 100000}"
+    try:
+        user32 = ctypes.windll.user32
+        user32.CreateDesktopW.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_wchar_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+        ]
+        user32.CreateDesktopW.restype = ctypes.c_void_p
+        user32.CloseDesktop.argtypes = [ctypes.c_void_p]
+        user32.CloseDesktop.restype = ctypes.c_int
+
+        desktop_all_access = 0x000F01FF
+        raw_handle = user32.CreateDesktopW(
+            desktop_name,
+            None,
+            None,
+            0,
+            desktop_all_access,
+            None,
+        )
+        hdesk_handle = int(raw_handle or 0)
+        if hdesk_handle <= 0:
+            return {
+                "available": False,
+                "hdesk_handle": 0,
+                "hdesk_closed": False,
+                "capture_backend": "win32_hdesk",
+                "frame_sha256": "",
+                "capture_latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+                "fallback_reason": "create_desktop_failed",
+            }
+
+        artifacts_dir.mkdir(parents=True, exist_ok=True)
+        oracle_path = artifacts_dir / f"live_hdesk_probe_{os.getpid()}.json"
+        cmd = launch_fixture_command(
+            "zero_uia_canvas",
+            ["--oracle-out", str(oracle_path), "--auto-close-sec", "0.25"],
+        )
+        assert_safe_non_msix(cmd[0])
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.lpDesktop = desktop_name  # type: ignore[attr-defined]
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+            startupinfo=startupinfo,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if proc.returncode != 0 or not oracle_path.is_file():
+            return {
+                "available": False,
+                "hdesk_handle": hdesk_handle,
+                "hdesk_closed": False,
+                "capture_backend": "win32_hdesk_zero_uia_canvas",
+                "frame_sha256": "",
+                "capture_latency_ms": round(elapsed_ms, 3),
+                "fallback_reason": f"hdesk_fixture_exit_{proc.returncode}",
+            }
+        oracle_bytes = oracle_path.read_bytes()
+        frame_sha256 = hashlib.sha256(oracle_bytes).hexdigest()
+        return {
+            "available": True,
+            "desktop_name": desktop_name,
+            "hdesk_handle": hdesk_handle,
+            "hdesk_closed": False,
+            "capture_backend": "win32_hdesk_zero_uia_canvas",
+            "frame_sha256": frame_sha256,
+            "capture_latency_ms": round(elapsed_ms, 3),
+            "fallback_reason": None,
+        }
+    except Exception as exc:
+        return {
+            "available": False,
+            "hdesk_handle": hdesk_handle,
+            "hdesk_closed": False,
+            "capture_backend": "win32_hdesk",
+            "frame_sha256": "",
+            "capture_latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+            "fallback_reason": f"hdesk_probe_error:{type(exc).__name__}",
+        }
+    finally:
+        if hdesk_handle > 0:
+            try:
+                closed_ok = bool(ctypes.windll.user32.CloseDesktop(ctypes.c_void_p(hdesk_handle)))
+                hdesk_closed = closed_ok
+            except Exception:
+                hdesk_closed = False
+            # Note: caller updates hdesk_closed via helper wrapper below if needed.
+            _LAST_HDESK_CLOSED[desktop_name] = hdesk_closed
+
+
+_LAST_HDESK_CLOSED: dict[str, bool] = {}
+
+
+def _run_live_hdesk_probe_with_close_receipt(artifacts_dir: Path) -> dict[str, Any]:
+    receipt = _probe_live_hdesk(artifacts_dir)
+    desktop_name = str(receipt.get("desktop_name") or "")
+    if desktop_name and desktop_name in _LAST_HDESK_CLOSED:
+        receipt["hdesk_closed"] = bool(_LAST_HDESK_CLOSED.pop(desktop_name))
+    elif int(receipt.get("hdesk_handle") or 0) > 0:
+        # Handle was created on a failure path; check any lingering close status
+        for key in list(_LAST_HDESK_CLOSED.keys()):
+            if key.startswith(f"FractalpusGauntlet_{os.getpid()}_"):
+                receipt["hdesk_closed"] = bool(_LAST_HDESK_CLOSED.pop(key))
+                break
+    return receipt
 
 
 def _emit_deduplicated_defects(
@@ -351,21 +521,53 @@ class ZeroAxTreeGauntlet:
         latency_sla_ms: float = DEFAULT_LATENCY_SLA_MS,
         faults: FaultInjectionConfig | None = None,
         policy: TierPolicy | None = None,
+        live_hdesk_probe: Callable[[Path], dict[str, Any]] | None = None,
     ) -> None:
         if mode not in VALID_PROVENANCES:
             raise ValueError(f"Invalid mode {mode!r}; expected one of {sorted(VALID_PROVENANCES)}")
         self.requested_mode = mode
-        self.provenance = (
-            PROVENANCE_LIVE_HDESK
-            if mode == PROVENANCE_LIVE_HDESK and _detect_live_hdesk_available()
-            else PROVENANCE_SYNTHETIC_HEADLESS
-        )
+        self.provenance = PROVENANCE_SYNTHETIC_HEADLESS
+        self.execution_mode = EXECUTION_MODE_SIMULATED_IN_MEMORY
+        self.live_verified = False
+        self.live_hdesk_receipt: dict[str, Any] | None = None
+        self._live_hdesk_probe = live_hdesk_probe or _run_live_hdesk_probe_with_close_receipt
         self.defects_jsonl = Path(defects_jsonl)
         self.artifacts_dir = assert_private_artifacts_dir(artifacts_dir)
         self.latency_sla_ms = float(latency_sla_ms)
         self.faults = faults or FaultInjectionConfig()
         self.policy = policy or TierPolicy()
         self.cascade = TieredGroundingCascade()
+
+    def _resolve_execution_provenance(self) -> None:
+        """Fail-closed Honesty Ladder gate: only claim live_hdesk when verified live."""
+        if self.requested_mode != PROVENANCE_LIVE_HDESK:
+            self.provenance = PROVENANCE_SYNTHETIC_HEADLESS
+            self.execution_mode = EXECUTION_MODE_SIMULATED_IN_MEMORY
+            self.live_verified = False
+            self.live_hdesk_receipt = None
+            return
+
+        receipt = dict(self._live_hdesk_probe(self.artifacts_dir) or {})
+        handle_ok = int(receipt.get("hdesk_handle") or 0) > 0
+        closed_ok = receipt.get("hdesk_closed") is True
+        frame_ok = bool(str(receipt.get("frame_sha256") or "").strip())
+        probe_ok = receipt.get("available") is True and handle_ok and closed_ok and frame_ok
+
+        if probe_ok:
+            self.provenance = PROVENANCE_LIVE_HDESK
+            self.execution_mode = EXECUTION_MODE_LIVE_HDESK_VERIFIED
+            self.live_verified = True
+            self.live_hdesk_receipt = receipt
+            return
+
+        # Fail closed: NEVER emit provenance="live_hdesk" or live_verified=True for simulation
+        receipt["available"] = False
+        if not receipt.get("fallback_reason"):
+            receipt["fallback_reason"] = "live_hdesk_probe_unverified"
+        self.provenance = PROVENANCE_SYNTHETIC_HEADLESS
+        self.execution_mode = EXECUTION_MODE_SIMULATED_IN_MEMORY
+        self.live_verified = False
+        self.live_hdesk_receipt = receipt
 
     def _check_policy_tier_a(self, action: str, target: str) -> None:
         decision = self.policy.evaluate(action=action, target=target, surface="desktop")
@@ -468,7 +670,11 @@ class ZeroAxTreeGauntlet:
             steps_executed=steps,
             assertions_passed=assertions,
             failures=failures,
-            telemetry={"clicked_ids": clicked_ids, "uia_child_widget_count": 0},
+            telemetry={
+                "clicked_ids": clicked_ids,
+                "uia_child_widget_count": 0,
+                "execution_mode": self.execution_mode,
+            },
         )
 
     def _run_spreadsheet_form_grid(self) -> ScenarioResult:
@@ -529,6 +735,7 @@ class ZeroAxTreeGauntlet:
                 "cells_written": len(cells),
                 "chords_verified": len(_HOTKEY_SEQUENCE),
                 "unicode_preserved": cells["A1"] == _UNICODE_BURST_SAMPLE,
+                "execution_mode": self.execution_mode,
             },
         )
 
@@ -584,6 +791,7 @@ class ZeroAxTreeGauntlet:
                 "window_a_events": window_a_events,
                 "window_b_bleed_events": window_b_bleed_events,
                 "foreground_stolen": foreground_stolen,
+                "execution_mode": self.execution_mode,
             },
         )
 
@@ -645,6 +853,7 @@ class ZeroAxTreeGauntlet:
                 "handoff_source": selected,
                 "leaked_handles": leaked_handles,
                 "fixtures_verified": sorted(FIXTURE_SPECS.keys()),
+                "execution_mode": self.execution_mode,
             },
         )
 
@@ -655,6 +864,8 @@ class ZeroAxTreeGauntlet:
         unknown = [s for s in selected if s not in SCENARIO_NAMES]
         if unknown:
             raise ValueError(f"Unknown gauntlet scenario(s): {unknown}; valid: {list(SCENARIO_NAMES)}")
+
+        self._resolve_execution_provenance()
 
         runners = {
             "zero_axtree_canvas": self._run_zero_axtree_canvas,
@@ -688,6 +899,7 @@ class ZeroAxTreeGauntlet:
                         steps_executed=0,
                         assertions_passed=0,
                         failures=[crash_failure],
+                        telemetry={"execution_mode": self.execution_mode},
                     )
                 )
                 all_failures.append(crash_failure)
@@ -717,6 +929,12 @@ class ZeroAxTreeGauntlet:
         return GauntletReport(
             schema_version=SCHEMA_VERSION,
             provenance=self.provenance,
+            requested_mode=self.requested_mode,
+            execution_mode=self.execution_mode,
+            live_verified=self.live_verified,
+            live_hdesk_receipt=dict(self.live_hdesk_receipt)
+            if isinstance(self.live_hdesk_receipt, dict)
+            else None,
             exit_code=exit_code,
             passed=exit_code == EXIT_OK,
             scenarios=results,
@@ -736,6 +954,8 @@ __all__ = [
     "SCHEMA_VERSION",
     "PROVENANCE_LIVE_HDESK",
     "PROVENANCE_SYNTHETIC_HEADLESS",
+    "EXECUTION_MODE_LIVE_HDESK_VERIFIED",
+    "EXECUTION_MODE_SIMULATED_IN_MEMORY",
     "SCENARIO_NAMES",
     "DEFAULT_DEFECTS_JSONL",
     "DEFAULT_ARTIFACTS_DIR",

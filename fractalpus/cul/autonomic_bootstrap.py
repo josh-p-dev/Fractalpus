@@ -11,26 +11,13 @@ checks stay well under 15 ms across Windows, Linux, and macOS.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
-import errno
-import importlib
-import importlib.util
-import inspect
-import ipaddress
 import json
 import os
 from pathlib import Path
 import re
-import select
-import shlex
-import shutil
-import socket
 import sys
-import tempfile
 import time
 from typing import Any
-from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
 
 PROBE_SCHEMA_VERSION = "ghost_hands_probe.v1"
 PROBE_CACHE_REL_PATH = ".ops/ghost_hands_probe.json"
@@ -274,6 +261,8 @@ def _is_loopback_host(host: str) -> bool:
         return False
     if cleaned.lower() in {"localhost", "127.0.0.1", "::1"}:
         return True
+    import ipaddress
+
     try:
         return ipaddress.ip_address(cleaned).is_loopback
     except ValueError:
@@ -287,6 +276,10 @@ def _is_valid_port(port: Any) -> bool:
 def _probe_loopback_tcp(host: str, port: int, timeout_s: float = 0.004) -> bool:
     if not _is_loopback_host(host) or not _is_valid_port(port):
         return False
+    import errno
+    import select
+    import socket
+
     clean_host = _strip_ipv6_brackets(host)
     target_host = "127.0.0.1" if clean_host.lower() == "localhost" else clean_host
     family = socket.AF_INET6 if ":" in target_host else socket.AF_INET
@@ -335,6 +328,8 @@ def _probe_loopback_tcp(host: str, port: int, timeout_s: float = 0.004) -> bool:
 def _discover_modules() -> dict[str, bool]:
     result: dict[str, bool] = {}
     if "fractalpus.cul" in sys.modules:
+        import importlib.util
+
         for name in _CUL_MODULE_NAMES:
             try:
                 result[name] = importlib.util.find_spec(f"fractalpus.cul.{name}") is not None
@@ -413,6 +408,8 @@ def _discover_cul_binaries(root: Path) -> tuple[str | None, str | None]:
 
     for key in ("cul_cli", "culd"):
         if found[key] is None:
+            import shutil
+
             located = shutil.which(key)
             if located:
                 found[key] = located
@@ -474,6 +471,8 @@ def _discover_browser_binary() -> tuple[str | None, str | None]:
         except OSError:
             continue
 
+    import shutil
+
     for name in which_names:
         located = shutil.which(name)
         if located:
@@ -488,11 +487,25 @@ def _parse_epoch(entry: dict[str, Any]) -> float | None:
         return float(raw_epoch)
     raw_utc = entry.get("probed_utc")
     if isinstance(raw_utc, str) and raw_utc.strip():
+        from datetime import datetime
+
         try:
             return datetime.fromisoformat(raw_utc.strip().replace("Z", "+00:00")).timestamp()
         except ValueError:
             return None
     return None
+
+
+_PROBE_MEM_CACHE_MAX = 16
+_PROBE_MEM_CACHE: dict[str, tuple[int, int, str]] = {}
+
+
+def _set_probe_mem_cache(cache_key: str, mtime_ns: int, size: int, raw_text: str) -> None:
+    _PROBE_MEM_CACHE.pop(cache_key, None)
+    if len(_PROBE_MEM_CACHE) >= _PROBE_MEM_CACHE_MAX:
+        oldest_key = next(iter(_PROBE_MEM_CACHE))
+        _PROBE_MEM_CACHE.pop(oldest_key, None)
+    _PROBE_MEM_CACHE[cache_key] = (mtime_ns, size, raw_text)
 
 
 def _read_probe_cache(
@@ -506,10 +519,30 @@ def _read_probe_cache(
     if cache_ttl_s <= 0:
         return None
     cache_path = root / PROBE_CACHE_REL_PATH
+    cache_key = str(cache_path)
     try:
-        raw_text = cache_path.read_text(encoding="utf-8")
+        st = cache_path.stat()
+    except OSError:
+        _PROBE_MEM_CACHE.pop(cache_key, None)
+        return None
+
+    sig = (st.st_mtime_ns, st.st_size)
+    cached_entry = _PROBE_MEM_CACHE.get(cache_key)
+    raw_text: str | None = None
+    if cached_entry is not None and cached_entry[0] == sig[0] and cached_entry[1] == sig[1]:
+        raw_text = cached_entry[2]
+    else:
+        try:
+            raw_text = cache_path.read_text(encoding="utf-8")
+        except (OSError, ValueError):
+            _PROBE_MEM_CACHE.pop(cache_key, None)
+            return None
+        _set_probe_mem_cache(cache_key, sig[0], sig[1], raw_text)
+
+    try:
         data = json.loads(raw_text)
-    except (OSError, ValueError):
+    except ValueError:
+        _PROBE_MEM_CACHE.pop(cache_key, None)
         return None
 
     if not isinstance(data, dict):
@@ -543,8 +576,11 @@ def _write_probe_cache(root: Path, payload: dict[str, Any]) -> None:
         return
 
     cache_path = root / PROBE_CACHE_REL_PATH
+    import tempfile
+
     tmp_path: str | None = None
     try:
+        raw_text = json.dumps(payload, indent=2, sort_keys=False)
         with tempfile.NamedTemporaryFile(
             dir=ops_dir,
             delete=False,
@@ -554,9 +590,15 @@ def _write_probe_cache(root: Path, payload: dict[str, Any]) -> None:
             suffix=".tmp",
         ) as handle:
             tmp_path = handle.name
-            json.dump(payload, handle, indent=2, sort_keys=False)
+            handle.write(raw_text)
             handle.flush()
         os.replace(tmp_path, cache_path)
+        tmp_path = None
+        try:
+            st = cache_path.stat()
+            _set_probe_mem_cache(str(cache_path), st.st_mtime_ns, st.st_size, raw_text)
+        except OSError:
+            _PROBE_MEM_CACHE.pop(str(cache_path), None)
     except (OSError, PermissionError, ValueError):
         if tmp_path is not None:
             try:
@@ -588,6 +630,8 @@ def generate_cdp_launch_shortcut(
     prof = profile_dir.strip() if isinstance(profile_dir, str) and profile_dir.strip() else _default_persistent_profile_dir()
     if sys.platform == "win32" or os.name == "nt":
         return f'"{binary}" --remote-debugging-port={safe_port} --user-data-dir="{prof}"'
+    import shlex
+
     quoted_bin = shlex.quote(binary)
     if '"' in prof:
         return f"{quoted_bin} --remote-debugging-port={safe_port} --user-data-dir={shlex.quote(prof)}"
@@ -650,6 +694,8 @@ def probe_ghost_hands_readiness(
     modules = _discover_modules()
     cdp_live = _probe_loopback_tcp(cdp_host, cdp_port) if probe_cdp_socket else False
     endpoint_host = _format_host_for_url(cdp_host)
+
+    from datetime import datetime, timezone
 
     payload = {
         "schema_version": PROBE_SCHEMA_VERSION,
@@ -756,6 +802,8 @@ def _is_local_or_staging_target(target: str) -> bool:
     if not stripped:
         return False
 
+    from urllib.parse import urlsplit
+
     candidate = stripped
     if "://" in stripped:
         parsed = urlsplit(stripped)
@@ -777,6 +825,8 @@ def _is_local_or_staging_target(target: str) -> bool:
 
 
 def _try_import_optional(module_name: str) -> Any | None:
+    import importlib
+
     try:
         return importlib.import_module(module_name)
     except (ImportError, ModuleNotFoundError):
@@ -865,6 +915,8 @@ def _delegate_tier_policy(
         return None
 
     try:
+        import inspect
+
         sig = inspect.signature(evaluate_fn)
         all_kwargs: dict[str, Any] = {
             "action": action,
@@ -1121,6 +1173,8 @@ def discover_desktop_windows(
             fn = getattr(mod, fn_name, None)
             if callable(fn):
                 try:
+                    import inspect
+
                     sig = inspect.signature(fn)
                     kwargs = {"desktop_tier": desktop_tier, "query": query, "repo_root": root}
                     filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
@@ -1156,6 +1210,8 @@ def discover_desktop_windows(
                 for method_name in ("discover_windows", "list_windows"):
                     method = getattr(matrix, method_name, None)
                     if callable(method):
+                        import inspect
+
                         sig = inspect.signature(method)
                         kwargs = {"desktop_tier": desktop_tier, "query": query}
                         filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
@@ -1251,6 +1307,8 @@ def capture_desktop_surface(
             fn = getattr(mod, fn_name, None)
             if callable(fn):
                 try:
+                    import inspect
+
                     sig = inspect.signature(fn)
                     kwargs = {
                         "app": app,
@@ -1378,6 +1436,8 @@ def dispatch_hands_desktop(
     gh_cls = getattr(gh_mod, "GhostHands", None) if gh_mod is not None else None
     if gh_cls is not None:
         try:
+            import inspect
+
             runner = gh_cls(repo_root=root) if "repo_root" in inspect.signature(gh_cls).parameters else gh_cls()
             desktop_do = getattr(runner, "desktop_do", None)
             if callable(desktop_do):
@@ -1411,6 +1471,8 @@ def dispatch_hands_desktop(
             for method_name in ("desktop_do", "execute", "launch"):
                 method = getattr(matrix, method_name, None)
                 if callable(method):
+                    import inspect
+
                     sig = inspect.signature(method)
                     kwargs = {"app": app, "actions": action_list, "desktop_tier": desktop_tier}
                     filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
@@ -1599,6 +1661,8 @@ def dispatch_hands_browse(
     gh_cls = getattr(gh_mod, "GhostHands", None) if gh_mod is not None else None
     if gh_cls is not None:
         try:
+            import inspect
+
             runner = gh_cls(repo_root=root) if "repo_root" in inspect.signature(gh_cls).parameters else gh_cls()
             browse_swarm = getattr(runner, "browse_swarm", None)
             if callable(browse_swarm):
@@ -1637,6 +1701,8 @@ def dispatch_hands_browse(
             for method_name in ("browse_swarm", "run", "execute"):
                 method = getattr(orchestrator, method_name, None)
                 if callable(method):
+                    import inspect
+
                     sig = inspect.signature(method)
                     kwargs = {"urls": allowed_targets, "query": query, "max_tabs": clamped_tabs, "mode": mode}
                     filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
@@ -1788,6 +1854,8 @@ def dispatch_hands_act(
         gh_cls = getattr(gh_mod, "GhostHands", None) if gh_mod is not None else None
         if gh_cls is not None:
             try:
+                import inspect
+
                 runner = gh_cls(repo_root=root) if "repo_root" in inspect.signature(gh_cls).parameters else gh_cls()
                 act_fn = getattr(runner, "act_universal", None)
                 if callable(act_fn):
@@ -1881,6 +1949,8 @@ def dispatch_hands_attach(
     ws_debugger_url: str | None = None
 
     if cdp_live:
+        from urllib.request import Request, urlopen
+
         try:
             req = Request(f"{endpoint}/json/version", headers={"Accept": "application/json"})
             with urlopen(req, timeout=0.25) as resp:

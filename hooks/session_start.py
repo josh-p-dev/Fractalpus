@@ -482,13 +482,11 @@ def _load_autonomic_bootstrap() -> Any:
     global _AUTONOMIC_BOOTSTRAP_MOD
     if _AUTONOMIC_BOOTSTRAP_MOD is not None:
         return _AUTONOMIC_BOOTSTRAP_MOD
-    try:
-        from fractalpus.cul import autonomic_bootstrap as _mod
 
-        _AUTONOMIC_BOOTSTRAP_MOD = _mod
-        return _mod
-    except Exception:  # noqa: BLE001
-        pass
+    existing_pkg = sys.modules.get("fractalpus.cul.autonomic_bootstrap")
+    if existing_pkg is not None:
+        _AUTONOMIC_BOOTSTRAP_MOD = existing_pkg
+        return existing_pkg
 
     mod_name = "_gh4_autonomic_bootstrap"
     existing = sys.modules.get(mod_name)
@@ -497,21 +495,27 @@ def _load_autonomic_bootstrap() -> Any:
         return existing
 
     mod_path = Path(__file__).resolve().parent.parent / "fractalpus" / "cul" / "autonomic_bootstrap.py"
-    if not mod_path.is_file():
-        return None
-    try:
-        spec = importlib.util.spec_from_file_location(mod_name, mod_path)
-        if spec is None or spec.loader is None:
-            return None
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules[mod_name] = mod
+    if mod_path.is_file():
         try:
-            spec.loader.exec_module(mod)
-        except Exception:
-            sys.modules.pop(mod_name, None)
-            return None
-        _AUTONOMIC_BOOTSTRAP_MOD = mod
-        return mod
+            spec = importlib.util.spec_from_file_location(mod_name, mod_path)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[mod_name] = mod
+                try:
+                    spec.loader.exec_module(mod)
+                except Exception:
+                    sys.modules.pop(mod_name, None)
+                    raise
+                _AUTONOMIC_BOOTSTRAP_MOD = mod
+                return mod
+        except Exception:  # noqa: BLE001
+            pass
+
+    try:
+        from fractalpus.cul import autonomic_bootstrap as _mod
+
+        _AUTONOMIC_BOOTSTRAP_MOD = _mod
+        return _mod
     except Exception:  # noqa: BLE001
         return None
 

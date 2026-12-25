@@ -149,3 +149,191 @@ def test_cli_dry_run_json_exits_zero(capsys: pytest.CaptureFixture[str]) -> None
     assert payload["status"] == "ok"
     assert payload["exit_code"] == 0
     assert payload["mismatches"] == []
+
+
+def _write_synthetic_living_docs_repo(
+    root: Path,
+    *,
+    live_cli_count: int = 3,
+    doc_cli_count: int = 2,
+) -> Path:
+    """Create a real synthetic repo with a living-docs manifest and real CLI parser."""
+    _write_synthetic_release_repo(root)
+    (root / "scripts").mkdir(parents=True, exist_ok=True)
+    sub_lines = "\n".join(
+        f'    sub.add_parser("cmd_{i}", help="Command {i}")'
+        for i in range(1, live_cli_count + 1)
+    )
+    (root / "scripts" / "fractalpus_cli.py").write_text(
+        "import argparse\n\n"
+        "def build_parser() -> argparse.ArgumentParser:\n"
+        "    parser = argparse.ArgumentParser()\n"
+        '    sub = parser.add_subparsers(dest="command")\n'
+        f"{sub_lines}\n"
+        "    return parser\n",
+        encoding="utf-8",
+    )
+    manifest = {
+        "schema_version": "1.0",
+        "generator": "scripts/sync_living_docs.py",
+        "remediation_command": "python -B scripts/sync_living_docs.py --write",
+        "version_source": "pyproject.toml",
+        "truth_invariants": {"forbidden_phrases": []},
+        "docs": [
+            {
+                "path": "README.md",
+                "required": True,
+                "version_replacements": [],
+                "autogen_blocks": [
+                    {
+                        "id": "readme_live_metrics",
+                        "start_marker": "<!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:START -->",
+                        "end_marker": "<!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:END -->",
+                        "generator": "readme_live_metrics",
+                    }
+                ],
+                "forbidden_stale_live_headings": [],
+            },
+            {
+                "path": "docs/AGENT-SETUP.md",
+                "required": True,
+                "version_replacements": [
+                    {
+                        "id": "native_cli_heading",
+                        "pattern": r"(?m)^## 4\. Native CLI Reference \(All \d+ Top-Level Commands — v\d+\.\d+\.\d+\)$",
+                        "replacement": "## 4. Native CLI Reference (All {cli_count} Top-Level Commands — v{version})",
+                        "required": True,
+                    }
+                ],
+                "autogen_blocks": [],
+                "forbidden_stale_live_headings": [],
+            },
+        ],
+    }
+    (root / "docs" / "LIVING_DOCS_MANIFEST.json").write_text(
+        json.dumps(manifest, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    readme_text = (root / "README.md").read_text(encoding="utf-8")
+    (root / "README.md").write_text(
+        readme_text
+        + "\n<!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:START -->\n"
+        + "<!-- placeholder -->\n"
+        + "<!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:END -->\n",
+        encoding="utf-8",
+    )
+    agent_text = (root / "docs" / "AGENT-SETUP.md").read_text(encoding="utf-8")
+    (root / "docs" / "AGENT-SETUP.md").write_text(
+        agent_text
+        + f"\n## 4. Native CLI Reference (All {live_cli_count} Top-Level Commands — v1.2.3)\n",
+        encoding="utf-8",
+    )
+    # Sync README.md autogen block to canonical live values, then rewrite live_cli_count -> doc_cli_count.
+    sync_spec = importlib.util.spec_from_file_location(
+        "_sync_living_docs_helper",
+        REPO_ROOT / "scripts" / "sync_living_docs.py",
+    )
+    assert sync_spec is not None and sync_spec.loader is not None
+    sync_mod = importlib.util.module_from_spec(sync_spec)
+    sync_spec.loader.exec_module(sync_mod)
+    sync_mod.sync_living_docs(root, write=True)
+
+    if doc_cli_count != live_cli_count:
+        synced_readme = (root / "README.md").read_text(encoding="utf-8")
+        (root / "README.md").write_text(
+            synced_readme.replace(
+                f"| `{live_cli_count}` |",
+                f"| `{doc_cli_count}` |",
+            ),
+            encoding="utf-8",
+        )
+        synced_agent = (root / "docs" / "AGENT-SETUP.md").read_text(encoding="utf-8")
+        (root / "docs" / "AGENT-SETUP.md").write_text(
+            synced_agent.replace(
+                f"All {live_cli_count} Top-Level Commands",
+                f"All {doc_cli_count} Top-Level Commands",
+            ),
+            encoding="utf-8",
+        )
+    return root
+
+
+def test_feature_pr_additive_count_drift_is_non_blocking_advisory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("FRACTALPUS_STRICT_DOC_PARITY", raising=False)
+    monkeypatch.delenv("GITHUB_REF_TYPE", raising=False)
+    mod = _load_parity_module()
+    # Live discovered count is 3 while docs still say 2 (additive feature PR).
+    repo = _write_synthetic_living_docs_repo(tmp_path / "additive", live_cli_count=3, doc_cli_count=2)
+
+    exit_code = mod.main(["--repo-root", str(repo), "--dry-run", "--json"])
+    assert exit_code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "ok"
+    assert payload["strict"] is False
+    assert payload["mismatches"] == []
+    assert payload["advisories"]
+    assert all(item["code"] == "ADVISORY_SYNC_PENDING" for item in payload["advisories"])
+    assert payload["summary"]["advisories"] == len(payload["advisories"])
+
+
+def test_strict_flag_and_tag_release_fail_closed_on_additive_drift(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("FRACTALPUS_STRICT_DOC_PARITY", raising=False)
+    monkeypatch.delenv("GITHUB_REF_TYPE", raising=False)
+    mod = _load_parity_module()
+    repo = _write_synthetic_living_docs_repo(tmp_path / "strict_additive", live_cli_count=3, doc_cli_count=2)
+
+    # Explicit --strict flag fails closed.
+    exit_code = mod.main(["--repo-root", str(repo), "--strict", "--json"])
+    assert exit_code == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "mismatch"
+    assert payload["strict"] is True
+    assert payload["mismatches"]
+    assert payload["advisories"] == []
+
+    # Automated tag release (GITHUB_REF_TYPE=tag) auto-enables strict mode and fails closed.
+    monkeypatch.setenv("GITHUB_REF_TYPE", "tag")
+    tag_result = mod.check_release_parity(repo)
+    assert tag_result["strict"] is True
+    assert tag_result["exit_code"] == 1
+    assert tag_result["status"] == "mismatch"
+    assert tag_result["mismatches"]
+    assert tag_result["advisories"] == []
+
+
+def test_feature_pr_count_regression_and_version_mismatch_still_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("FRACTALPUS_STRICT_DOC_PARITY", raising=False)
+    monkeypatch.delenv("GITHUB_REF_TYPE", raising=False)
+    mod = _load_parity_module()
+
+    # Count regression: docs say 4, live discovered is 3 -> MUST fail closed.
+    reg_repo = _write_synthetic_living_docs_repo(tmp_path / "regression", live_cli_count=3, doc_cli_count=4)
+    reg_result = mod.check_release_parity(reg_repo)
+    assert reg_result["strict"] is False
+    assert reg_result["exit_code"] == 1
+    assert reg_result["status"] == "mismatch"
+    assert reg_result["mismatches"]
+    assert reg_result["advisories"] == []
+
+    # Version mismatch inside living doc -> MUST fail closed even in non-strict mode.
+    ver_repo = _write_synthetic_living_docs_repo(tmp_path / "ver_drift", live_cli_count=3, doc_cli_count=2)
+    agent_path = ver_repo / "docs" / "AGENT-SETUP.md"
+    agent_path.write_text(
+        agent_path.read_text(encoding="utf-8").replace("v1.2.3", "v1.2.2"),
+        encoding="utf-8",
+    )
+    ver_result = mod.check_release_parity(ver_repo)
+    assert ver_result["exit_code"] == 1
+    assert ver_result["status"] == "mismatch"
+    assert any(item["file"] == "docs/AGENT-SETUP.md" for item in ver_result["mismatches"])

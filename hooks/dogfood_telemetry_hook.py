@@ -190,6 +190,256 @@ _INACTIVE_ANTIBODY_STATES = frozenset({
     "superseded",
     "expired",
 })
+_STIGMERGY_BOARD_CACHE: dict[str, Any] = {}
+_PATH_TOKEN_RE = re.compile(
+    r"(?:[A-Za-z0-9_.-]+[/\\])+[A-Za-z0-9_.-]+\.[A-Za-z0-9]+|[A-Za-z0-9_.-]+\.(?:py|pyi|json|jsonl|md|ts|tsx|js|jsx|toml|ya?ml|sh|ps1)"
+)
+_TEST_CMD_RE = re.compile(
+    r"\b(?:pytest|unittest|npm\s+test|pnpm\s+test|cargo\s+test|go\s+test|vitest|jest)\b",
+    re.IGNORECASE,
+)
+
+
+def _get_stigmergy_api() -> tuple[Any, Any, Any] | None:
+    try:
+        from fractalpus.stigmergic_board import (
+            StigmergicBoard,
+            resolve_shared_board_dir,
+            sanitize_public_text,
+        )
+
+        return StigmergicBoard, resolve_shared_board_dir, sanitize_public_text
+    except Exception:
+        return None
+
+
+def _get_cached_stigmergy_board(anchor: Path) -> Any | None:
+    api = _get_stigmergy_api()
+    if api is None:
+        return None
+    board_cls, resolve_fn, _ = api
+    board_dir = resolve_fn(repo_path=anchor)
+    key = str(board_dir)
+    cached = _STIGMERGY_BOARD_CACHE.get(key)
+    if cached is not None and cached.db_path.is_file():
+        return cached
+    board = board_cls(board_dir=board_dir)
+    _STIGMERGY_BOARD_CACHE[key] = board
+    return board
+
+
+def _sanitize_stigmergy_text(text: str, sanitize_fn: Any | None = None) -> str:
+    raw = str(text or "")
+    if callable(sanitize_fn):
+        try:
+            raw = str(sanitize_fn(raw))
+        except Exception:
+            pass
+    cleaned, _ = _redact_string(raw)
+    return cleaned
+
+
+def _extract_candidate_scopes(
+    tool_name: str,
+    tool_input: Any,
+    workspace: str,
+) -> list[str]:
+    """Derive normalized hierarchical scopes for stigmergic board matching."""
+    scopes: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw_scope: str) -> None:
+        norm = str(raw_scope or "").strip().replace("\\", "/").strip("/")
+        while "//" in norm:
+            norm = norm.replace("//", "/")
+        if norm and norm not in seen:
+            seen.add(norm)
+            scopes.append(norm)
+
+    repo_root: Path | None = None
+    if workspace:
+        try:
+            repo_root = find_repo_root(Path(workspace).resolve()).resolve()
+        except OSError:
+            repo_root = None
+
+    if isinstance(tool_input, Mapping):
+        for pkey in _PATH_ARG_KEYS:
+            raw_path = tool_input.get(pkey)
+            if isinstance(raw_path, str) and raw_path.strip():
+                p = Path(raw_path.strip())
+                norm_raw = raw_path.strip().replace("\\", "/")
+                if repo_root is not None:
+                    try:
+                        candidate = p if p.is_absolute() else (Path(workspace) / p)
+                        rel = candidate.resolve().relative_to(repo_root)
+                        _add(rel.as_posix())
+                    except (ValueError, OSError):
+                        pass
+                _add(norm_raw.lstrip("./"))
+                if p.name:
+                    _add(p.name)
+
+    cmd = _extract_command_string(tool_input)
+    if cmd:
+        if re.search(r"\bgh\s+pr\s+create\b", cmd, re.IGNORECASE):
+            _add("git/pr")
+        for match in _PATH_TOKEN_RE.finditer(cmd):
+            tok = match.group(0).replace("\\", "/").lstrip("./")
+            if _TEST_CMD_RE.search(cmd) and not tok.startswith("tests/"):
+                _add(f"tests/{tok}")
+            _add(tok)
+            base = tok.rsplit("/", 1)[-1]
+            if base:
+                _add(base)
+        if _TEST_CMD_RE.search(cmd):
+            _add("tests/pytest")
+        action = _extract_command_action(tool_input)
+        if action:
+            _add(f"cmd/{action}")
+
+    norm_tool = _normalize_token(tool_name)
+    if norm_tool:
+        _add(f"tool/{norm_tool}")
+
+    return scopes
+
+
+def _scope_matches(pheromone_scope: str, candidate_scopes: list[str]) -> bool:
+    p_norm = pheromone_scope.strip().replace("\\", "/").strip("/").lower()
+    if not p_norm:
+        return False
+    for cand in candidate_scopes:
+        c_norm = cand.strip().replace("\\", "/").strip("/").lower()
+        if not c_norm:
+            continue
+        if p_norm == c_norm:
+            return True
+        if p_norm.startswith(c_norm + "/") or c_norm.startswith(p_norm + "/"):
+            return True
+        if p_norm.endswith("/" + c_norm) or c_norm.endswith("/" + p_norm):
+            return True
+    return False
+
+
+def sense_stigmergy_advisories(
+    tool_name: str,
+    tool_input: Any,
+    *,
+    workspace: str = "",
+    limit: int = 2,
+    now: float | None = None,
+) -> list[dict[str, Any]]:
+    """Sense active, non-expired pheromones matching target files/commands/scopes."""
+    if limit <= 0:
+        return []
+    try:
+        api = _get_stigmergy_api()
+        if api is None:
+            return []
+        _, resolve_fn, sanitize_fn = api
+        anchor = Path(workspace) if workspace else Path.cwd()
+        board_dir = resolve_fn(repo_path=anchor)
+        db_path = board_dir / "board.sqlite3"
+        if not db_path.is_file():
+            return []
+        board = _get_cached_stigmergy_board(anchor)
+        if board is None:
+            return []
+        candidate_scopes = _extract_candidate_scopes(tool_name, tool_input, workspace)
+        if not candidate_scopes:
+            return []
+        ts = time.time() if now is None else float(now)
+        active = board.recall(prefix="", min_strength=0.05, now=ts)
+        if not active:
+            return []
+
+        matched: list[tuple[int, float, Any]] = []
+        for ph in active:
+            if not _scope_matches(ph.scope, candidate_scopes):
+                continue
+            eff = ph.effective_strength(ts)
+            if eff < 0.05:
+                continue
+            # Prioritize repel hazards first, then high-signal attract pheromones.
+            priority = 0 if ph.kind == "repel" else (1 if ph.kind == "attract" else 2)
+            matched.append((priority, -eff, ph))
+
+        matched.sort(key=lambda item: (item[0], item[1]))
+        out: list[dict[str, Any]] = []
+        for _, _, ph in matched[:limit]:
+            safe_scope = _truncate_text(
+                _sanitize_stigmergy_text(ph.scope, sanitize_fn), 64
+            )
+            safe_summary = _truncate_text(
+                _sanitize_stigmergy_text(ph.summary, sanitize_fn), 140
+            )
+            out.append({
+                "kind": ph.kind,
+                "scope": safe_scope,
+                "summary": safe_summary,
+                "pheromone_id": ph.pheromone_id,
+            })
+        return out
+    except Exception:
+        return []
+
+
+def publish_stigmergy_repel(
+    *,
+    tool_name: str,
+    tool_input: Any,
+    workspace: str = "",
+    status: str = "error",
+    exit_code: int | None = None,
+    hook_decision: str | None = None,
+    author_cid: str = "",
+    ttl_seconds: float = 1800.0,
+) -> bool:
+    """Publish a secret-redacted `repel` pheromone on friction/error (fail-open)."""
+    try:
+        api = _get_stigmergy_api()
+        if api is None:
+            return False
+        _, _, sanitize_fn = api
+        anchor = Path(workspace) if workspace else Path.cwd()
+        board = _get_cached_stigmergy_board(anchor)
+        if board is None:
+            return False
+        candidate_scopes = _extract_candidate_scopes(tool_name, tool_input, workspace)
+        scope = candidate_scopes[0] if candidate_scopes else f"tool/{_normalize_token(tool_name)}"
+        safe_scope = _sanitize_stigmergy_text(scope, sanitize_fn).replace("\\", "/").strip("/")
+        if not safe_scope:
+            safe_scope = "tool/unknown"
+        reason_parts = [f"status={status}"]
+        if exit_code is not None:
+            reason_parts.append(f"exit={exit_code}")
+        if hook_decision:
+            reason_parts.append(f"decision={hook_decision}")
+        raw_cmd = _extract_command_string(tool_input)
+        raw_summary = f"{tool_name} ({' '.join(reason_parts)})"
+        if raw_cmd:
+            raw_summary = f"{raw_summary}: {raw_cmd}"
+        safe_summary = _truncate_text(
+            _sanitize_stigmergy_text(raw_summary, sanitize_fn), 220
+        )
+        tags: list[str] = ["friction"]
+        if hook_decision == "deny":
+            tags.append("hook_deny")
+        if exit_code is not None and exit_code != 0:
+            tags.append("nonzero_exit")
+        board.post(
+            kind="repel",
+            scope=safe_scope,
+            summary=safe_summary,
+            evidence=None,
+            author_cid=_sanitize_stigmergy_text(author_cid, sanitize_fn),
+            ttl_seconds=ttl_seconds,
+            tags=tuple(tags),
+        )
+        return True
+    except Exception:
+        return False
 
 # ---------------------------------------------------------------------------
 # Built-in core Causal Graveyard scars (5 core scars)
@@ -1229,6 +1479,15 @@ def _process_internal(
     if is_friction and event_hint != "pre":
         candidate = _build_friction_candidate(final_record)
         _append_jsonl(resolved_ops / "runtime" / FRICTION_CANDIDATES_FILENAME, candidate)
+        publish_stigmergy_repel(
+            tool_name=clean_tool_name,
+            tool_input=clean_input,
+            workspace=workspace,
+            status=status,
+            exit_code=exit_code,
+            hook_decision=hook_decision,
+            author_cid=conversation_id,
+        )
 
     return final_record, advisories, resolved_ops
 
@@ -1288,8 +1547,13 @@ def _parse_event_arg(argv: list[str] | None) -> str | None:
     return None
 
 
-def _format_advisory_output(advisories: list[dict[str, Any]], antibody_mode: bool) -> str | None:
-    if not advisories:
+def _format_advisory_output(
+    advisories: list[dict[str, Any]],
+    antibody_mode: bool,
+    stigmergy_advisories: list[dict[str, Any]] | None = None,
+) -> str | None:
+    stigs = stigmergy_advisories or []
+    if not advisories and not stigs:
         return "{}" if antibody_mode else None
     parts: list[str] = []
     for adv in advisories:
@@ -1300,6 +1564,11 @@ def _format_advisory_output(advisories: list[dict[str, Any]], antibody_mode: boo
             parts.append(f"[ANTIBODY scar_id={scar_id}] {trigger} \u2014 {advice}")
         else:
             parts.append(f"[GRAVEYARD SCAR] {scar_id}: {advice}")
+    for st in stigs:
+        kind = st.get("kind") or "repel"
+        scope = st.get("scope") or "unknown"
+        summary = st.get("summary") or scope
+        parts.append(f"[STIGMERGY {kind} scope={scope}] {summary}")
     combined, _ = _redact_string(" | ".join(parts))
     return json.dumps({"additionalContext": combined}, ensure_ascii=False, separators=(",", ":"))
 
@@ -1322,7 +1591,18 @@ def main(argv: list[str] | None = None) -> int:
         if event_hint == "pre":
             cid = record.get("conversation_id") or record.get("session_id") or "default"
             emit = _filter_and_update_cooldown(resolved_ops, str(cid), advisories)
-            output = _format_advisory_output(emit, antibody_mode=True)
+            raw_input = _extract_tool_input(event)
+            clean_input, _ = sanitize_payload(raw_input)
+            stigs = sense_stigmergy_advisories(
+                record.get("tool_name", ""),
+                clean_input,
+                workspace=_extract_workspace(event),
+            )
+            output = _format_advisory_output(
+                emit,
+                antibody_mode=True,
+                stigmergy_advisories=stigs,
+            )
             sys.stdout.write((output or "{}") + "\n")
         else:
             output = _format_advisory_output(advisories, antibody_mode=False)

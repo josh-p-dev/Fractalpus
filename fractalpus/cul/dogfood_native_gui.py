@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from fractalpus.cul.pool_scheduler import probe_live_host_headroom
+
 # Canonical exit codes
 EXIT_OK = 0
 EXIT_WORKLOAD_OR_TAB_ERROR = 1
@@ -48,6 +50,82 @@ INPUT_FIDELITY_PROBES = (
     "unicode_burst",
 )
 JEV_MODEL_NAME = "jev-1.16.0"
+DEFAULT_HDESK_RAM_FOOTPRINT_MB = 256.0
+DEFAULT_HDESK_RAM_RESERVE_MB = 1024.0
+DEFAULT_HDESK_HEAP_FOOTPRINT_KB = 512.0
+DEFAULT_HDESK_HEAP_RESERVE_KB = 2048.0
+
+
+def compute_dynamic_hdesk_lane_count(
+    requested_hdesk_count: int,
+    *,
+    available_ram_mb: float | None = None,
+    headroom_probe: Callable[[], dict[str, Any]] | None = None,
+    desktop_heap_kb: float | None = None,
+    ram_per_hdesk_mb: float = DEFAULT_HDESK_RAM_FOOTPRINT_MB,
+    ram_reserve_mb: float = DEFAULT_HDESK_RAM_RESERVE_MB,
+    heap_per_hdesk_kb: float = DEFAULT_HDESK_HEAP_FOOTPRINT_KB,
+    heap_reserve_kb: float = DEFAULT_HDESK_HEAP_RESERVE_KB,
+) -> dict[str, Any]:
+    """Compute effective HDESK lane count from live OS RAM and desktop-heap headroom.
+
+    Honors caller-requested ``requested_hdesk_count >= 1`` up to live OS
+    headroom without any static cap, scaling back dynamically under low-RAM
+    or desktop-heap backpressure (always >= 1).
+    """
+    requested = max(1, int(requested_hdesk_count))
+
+    resolved_ram_mb: float | None
+    if available_ram_mb is not None:
+        resolved_ram_mb = float(available_ram_mb)
+    else:
+        probe_fn = headroom_probe or probe_live_host_headroom
+        probe_data = probe_fn() or {}
+        ram_avail_bytes = probe_data.get("ram_available_bytes")
+        resolved_ram_mb = (
+            float(ram_avail_bytes) / (1024.0 * 1024.0)
+            if ram_avail_bytes is not None
+            else None
+        )
+
+    ram_limit: int | None = None
+    if resolved_ram_mb is not None and ram_per_hdesk_mb > 0:
+        usable_ram_mb = max(0.0, resolved_ram_mb - max(0.0, float(ram_reserve_mb)))
+        ram_limit = max(1, int(usable_ram_mb // float(ram_per_hdesk_mb)))
+
+    heap_limit: int | None = None
+    if desktop_heap_kb is not None and heap_per_hdesk_kb > 0:
+        usable_heap_kb = max(0.0, float(desktop_heap_kb) - max(0.0, float(heap_reserve_kb)))
+        heap_limit = max(1, int(usable_heap_kb // float(heap_per_hdesk_kb)))
+
+    effective = requested
+    governing_constraint = "requested"
+
+    if ram_limit is not None and heap_limit is not None:
+        min_limit = min(ram_limit, heap_limit)
+        if min_limit < requested:
+            effective = min_limit
+            if ram_limit < heap_limit:
+                governing_constraint = "os_available_ram"
+            elif heap_limit < ram_limit:
+                governing_constraint = "windows_desktop_heap"
+            else:
+                governing_constraint = "os_available_ram_and_desktop_heap"
+    elif ram_limit is not None and ram_limit < requested:
+        effective = ram_limit
+        governing_constraint = "os_available_ram"
+    elif heap_limit is not None and heap_limit < requested:
+        effective = heap_limit
+        governing_constraint = "windows_desktop_heap"
+
+    effective = max(1, effective)
+    return {
+        "requested_hdesk_count": requested,
+        "effective_hdesk_count": effective,
+        "available_ram_mb": round(resolved_ram_mb, 2) if resolved_ram_mb is not None else None,
+        "desktop_heap_kb": round(float(desktop_heap_kb), 2) if desktop_heap_kb is not None else None,
+        "governing_constraint": governing_constraint,
+    }
 
 
 class DiskGuardError(RuntimeError):
@@ -287,6 +365,9 @@ def run_native_gui_gauntlet(
     disk_usage_fn: Callable[[Path], Any] | None = None,
     fixture_names: list[str] | tuple[str, ...] | None = None,
     budget_ledger: Any | None = None,
+    headroom_probe: Callable[[], dict[str, Any]] | None = None,
+    available_ram_mb: float | None = None,
+    desktop_heap_kb: float | None = None,
 ) -> dict[str, Any]:
     """Execute the native GUI dogfood gauntlet and return a structured summary."""
     ks_path = Path(kill_switch_path) if kill_switch_path is not None else Path(".ops/cul_kill_switch")
@@ -298,12 +379,22 @@ def run_native_gui_gauntlet(
         max_cost_per_run_usd=jev_max_cost_usd,
         max_cost_per_day_usd=jev_daily_cap_usd,
     )
+    hdesk_governance = compute_dynamic_hdesk_lane_count(
+        hdesk_count,
+        available_ram_mb=available_ram_mb,
+        headroom_probe=headroom_probe,
+        desktop_heap_kb=desktop_heap_kb,
+    )
 
     def _build_summary(exit_code: int, note: str = "") -> dict[str, Any]:
         summary: dict[str, Any] = {
             "exit_code": exit_code,
             "status": _status_for_exit_code(exit_code),
-            "hdesk_count": int(hdesk_count),
+            "hdesk_count": hdesk_governance["effective_hdesk_count"],
+            "requested_hdesk_count": hdesk_governance["requested_hdesk_count"],
+            "effective_hdesk_count": hdesk_governance["effective_hdesk_count"],
+            "available_ram_mb": hdesk_governance["available_ram_mb"],
+            "governing_constraint": hdesk_governance["governing_constraint"],
             "codec": codec,
             "artifact_root": str(root_path),
             "jev_model": JEV_MODEL_NAME,
@@ -359,7 +450,7 @@ def run_native_gui_gauntlet(
     from fractalpus.cul import dogfood_chaos_probes, dogfood_fixtures
 
     selected_fixtures = list(fixture_names) if fixture_names else list(DEFAULT_FIXTURES)
-    lane_count = max(1, min(6, int(hdesk_count)))
+    lane_count = hdesk_governance["effective_hdesk_count"]
     exit_code = EXIT_OK
 
     # 5. Isolated HDESK fixture lanes with mandatory MSIX stub check

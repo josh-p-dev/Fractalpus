@@ -23,11 +23,6 @@ import re
 import time
 from typing import Any, Iterator
 
-from fractalpus.budget.ledger import (
-    HOSTED_JEV_MODEL_ID,
-    HOSTED_JEV_PRICING_BASIS,
-    estimate_hosted_jev_cost_usd,
-)
 from fractalpus.jev_receipts import ReceiptPrivacyError, validate_receipt_privacy
 
 LEAF_DOMAIN_PREFIX: bytes = b"\x00"
@@ -71,6 +66,35 @@ _SECRET_VALUE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
 )
+
+_HOOK_REDACT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bBearer\s+[A-Za-z0-9\-._~+/]{12,}=*", re.IGNORECASE),
+    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9\-_]{16,}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z\-_]{30,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bxox[baprs]-[0-9A-Za-z\-]{16,}\b"),
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+    re.compile(r"data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]{32,}"),
+    re.compile(r"\biVBORw0KGgo[A-Za-z0-9+/=]{40,}"),
+    re.compile(r"/9j/4AAQSkZJRg[A-Za-z0-9+/=]{40,}"),
+)
+
+
+def _redact_hook_text(text: str) -> str:
+    """Redact secrets from hook text using sanitize_public_text when available."""
+    if not text:
+        return ""
+    try:
+        from fractalpus.stigmergic_board import sanitize_public_text  # type: ignore[attr-defined]
+
+        return str(sanitize_public_text(text))
+    except Exception:
+        redacted = text
+        for pat in _HOOK_REDACT_PATTERNS:
+            redacted = pat.sub("[REDACTED]", redacted)
+        return redacted
 
 
 def canonical_json_bytes(obj: Any) -> bytes:
@@ -402,6 +426,7 @@ class MerkleProvenanceLedger:
         payload: Mapping[str, Any],
         *,
         timestamp_utc: str | None = None,
+        fsync: bool = True,
     ) -> LedgerEntry:
         """Append a cryptographically bound action record to the JSONL ledger."""
         if action_type not in VALID_ACTION_TYPES:
@@ -452,7 +477,8 @@ class MerkleProvenanceLedger:
             with open(self.path, "a", encoding="utf-8", newline="\n") as fh:
                 fh.write(line)
                 fh.flush()
-                os.fsync(fh.fileno())
+                if fsync:
+                    os.fsync(fh.fileno())
             return entry
 
     def record_tool_call(
@@ -464,6 +490,7 @@ class MerkleProvenanceLedger:
         exit_code: int = 0,
         duration_ms: float | None = None,
         metadata: Mapping[str, Any] | None = None,
+        fsync: bool = True,
     ) -> LedgerEntry:
         """Record an agent tool invocation."""
         payload: dict[str, Any] = {
@@ -475,7 +502,7 @@ class MerkleProvenanceLedger:
             payload["duration_ms"] = float(duration_ms)
         if metadata:
             payload["metadata"] = dict(metadata)
-        return self.record_action("tool_call", actor, payload)
+        return self.record_action("tool_call", actor, payload, fsync=fsync)
 
     def record_jev_receipt(
         self,
@@ -486,10 +513,17 @@ class MerkleProvenanceLedger:
         output_tokens: int = 0,
         cache_hit: bool = False,
         status: str = "ok",
-        model: str = HOSTED_JEV_MODEL_ID,
+        model: str | None = None,
         metadata: Mapping[str, Any] | None = None,
     ) -> LedgerEntry:
         """Record a hosted Jev System-1 call receipt using SSOT pricing."""
+        from fractalpus.budget.ledger import (
+            HOSTED_JEV_MODEL_ID,
+            HOSTED_JEV_PRICING_BASIS,
+            estimate_hosted_jev_cost_usd,
+        )
+
+        resolved_model = HOSTED_JEV_MODEL_ID if model is None else model
         estimated_cost = estimate_hosted_jev_cost_usd(
             input_tokens,
             output_tokens,
@@ -497,7 +531,7 @@ class MerkleProvenanceLedger:
         )
         payload: dict[str, Any] = {
             "call_id": call_id,
-            "model": model,
+            "model": resolved_model,
             "pricing_basis": HOSTED_JEV_PRICING_BASIS,
             "input_tokens": int(input_tokens),
             "output_tokens": int(output_tokens),
@@ -692,6 +726,95 @@ class MerkleProvenanceLedger:
             "entries": [e.to_dict() for e in selected],
             "inclusion_proofs": proofs,
         }
+
+
+def append_hook_provenance_receipt(
+    ledger_path: Path | str,
+    *,
+    tool_name: str,
+    target_sha256: str = "",
+    summary: str = "",
+    exit_code: int = 0,
+    cid: str = "",
+    utc: str | None = None,
+    actor: str = "hook",
+    fsync: bool = False,
+) -> LedgerEntry:
+    """Append a lightweight, secret-redacted, RFC 6962 hash-chained hook receipt.
+
+    Optimized for hook hot-paths (`fsync=False` by default). Preserves strict
+    hash-chain and Merkle-root compatibility with `verify_ledger_file()`.
+    """
+    path = Path(ledger_path)
+    lock_path = path.with_suffix(path.suffix + ".lock")
+    safe_tool_name = _redact_hook_text(str(tool_name))
+    safe_target_sha256 = _redact_hook_text(str(target_sha256))
+    safe_summary = _redact_hook_text(str(summary))
+    safe_cid = _redact_hook_text(str(cid))
+    safe_actor = _redact_hook_text(str(actor)).strip() or "hook"
+    ts = utc or _utc_now_iso()
+
+    payload: dict[str, Any] = {
+        "tool_name": safe_tool_name,
+        "target_sha256": safe_target_sha256,
+        "summary": safe_summary,
+        "exit_code": int(exit_code),
+    }
+    if safe_cid:
+        payload["cid"] = safe_cid
+
+    with _cross_process_lock(lock_path):
+        all_leaves: list[str] = []
+        prev_entry_hash = GENESIS_HASH
+        if path.exists():
+            raw_text = path.read_text(encoding="utf-8")
+            for line_no, line in enumerate(raw_text.splitlines(), start=1):
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    obj = json.loads(stripped)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(
+                        f"Corrupt JSON on line {line_no} of {path}: {exc}"
+                    ) from exc
+                all_leaves.append(str(obj["leaf_hash"]))
+                prev_entry_hash = str(obj["entry_hash"])
+
+        seq = len(all_leaves)
+        entry_core = {
+            "seq": seq,
+            "timestamp_utc": ts,
+            "action_type": "tool_call",
+            "actor": safe_actor,
+            "payload": payload,
+            "prev_entry_hash": prev_entry_hash,
+        }
+        leaf_hash = hash_leaf(entry_core)
+        entry_hash = compute_entry_hash(prev_entry_hash, leaf_hash)
+        all_leaves.append(leaf_hash)
+        root = compute_merkle_root(all_leaves)
+
+        entry = LedgerEntry(
+            seq=seq,
+            timestamp_utc=ts,
+            action_type="tool_call",
+            actor=safe_actor,
+            payload=payload,
+            prev_entry_hash=prev_entry_hash,
+            leaf_hash=leaf_hash,
+            entry_hash=entry_hash,
+            merkle_root=root,
+        )
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        line_out = canonical_json_bytes(entry.to_dict()).decode("utf-8") + "\n"
+        with open(path, "a", encoding="utf-8", newline="\n") as fh:
+            fh.write(line_out)
+            fh.flush()
+            if fsync:
+                os.fsync(fh.fileno())
+        return entry
 
 
 def verify_checkpoint_signature(

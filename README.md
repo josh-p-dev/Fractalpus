@@ -81,11 +81,11 @@ The medium is the message. Fractalpus builds, audits, releases, and self-upgrade
 | Metric | Live Value | Source |
 | :--- | :--- | :--- |
 | **Version** | `v3.8.2` | `pyproject.toml` |
-| **Top-Level CLI Commands** | `83` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
+| **Top-Level CLI Commands** | `84` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
 | **Bundled Skills** | `18` | `skills/*/SKILL.md` |
 | **PCP Matrix** | `5 × 9` (`5` levels × `9` core roles) | `pcp/levels/` × `pcp/roles/` |
-| **Live Scripts** | `68` | `scripts/*.py` |
-| **Core Python Modules** | `380` | `fractalpus/**/*.py` |
+| **Live Scripts** | `65` | `scripts/*.py` |
+| **Core Python Modules** | `433` | `fractalpus/**/*.py` |
 | **Shift Budgets (Turns)** | L0 `50/60` · L1–L3 `15/20` | `fractalpus.config.json` (`shift_budgets`) |
 | **Gear & Auto-Transmission** | `cruise` (`auto_transmission: true`) | `fractalpus.config.json` (`gear_state`) |
 | **Parallelism Default** | `#unlimited` (`null` caps across all tiers) | `fractalpus.config.json` (`topology`) |
@@ -935,7 +935,7 @@ python -B -m pytest -q
 fractalpus capabilities --verify-live
 ```
 
-#### Live Scripts Catalog (68 modules in `scripts/*.py`)
+#### Live Scripts Catalog (65 modules in `scripts/*.py`)
 
 Every `.py` file live on disk under `scripts/` (benchmark runners live separately under `benchmarks/`; historical release notes live in [`CHANGELOG.md`](CHANGELOG.md)):
 
@@ -944,9 +944,9 @@ Every `.py` file live on disk under `scripts/` (benchmark runners live separatel
 | **CLI, Config, Setup & Migrations (`9`)** | [`_sibling_loader.py`](scripts/_sibling_loader.py), [`config_loader.py`](scripts/config_loader.py), [`fractalpus_cli.py`](scripts/fractalpus_cli.py), [`migrations.py`](scripts/migrations.py), [`quick_onboard.py`](scripts/quick_onboard.py), [`repo_profiler.py`](scripts/repo_profiler.py), [`summary_emitter.py`](scripts/summary_emitter.py), [`sync_living_docs.py`](scripts/sync_living_docs.py), [`upgrade_lock.py`](scripts/upgrade_lock.py) |
 | **Orchestration, Bus, Board, PCP & Roles (`12`)** | [`gear_shifting.py`](scripts/gear_shifting.py), [`gh_board.py`](scripts/gh_board.py), [`memory_rollup.py`](scripts/memory_rollup.py), [`merge_train.py`](scripts/merge_train.py), [`ops_lease.py`](scripts/ops_lease.py), [`org_bus.py`](scripts/org_bus.py), [`org_bus_supervisor.py`](scripts/org_bus_supervisor.py), [`pcp_engine.py`](scripts/pcp_engine.py), [`role_overlay.py`](scripts/role_overlay.py), [`routing_bandit.py`](scripts/routing_bandit.py), [`shift_compactor.py`](scripts/shift_compactor.py), [`speculative_race.py`](scripts/speculative_race.py) |
 | **Hygiene, Verification, CI & Security Gates (`17`)** | [`anti_theater_guard.py`](scripts/anti_theater_guard.py), [`auto_pr_visual_reflex.py`](scripts/auto_pr_visual_reflex.py), [`behavioral_crosscheck.py`](scripts/behavioral_crosscheck.py), [`blind_excerpt.py`](scripts/blind_excerpt.py), [`borax_stub_audit.py`](scripts/borax_stub_audit.py), [`check_public_hygiene.py`](scripts/check_public_hygiene.py), [`check_release_parity.py`](scripts/check_release_parity.py), [`ci_failure_triage.py`](scripts/ci_failure_triage.py), [`ci_router.py`](scripts/ci_router.py), [`clean_room_acceptance.py`](scripts/clean_room_acceptance.py), [`invoke_astra_portable.py`](scripts/invoke_astra_portable.py), [`live_activation_verify.py`](scripts/live_activation_verify.py), [`oss_shield_check.py`](scripts/oss_shield_check.py), [`peer_reviewer.py`](scripts/peer_reviewer.py), [`repo_graph.py`](scripts/repo_graph.py), [`symbol_guard.py`](scripts/symbol_guard.py), [`wheel_smoke_gate.py`](scripts/wheel_smoke_gate.py) |
-| **Living RSI, Graveyard, Vitals & Eval (`11`)** | [`closed_loop_org_benchmark.py`](scripts/closed_loop_org_benchmark.py), [`friction_to_pr.py`](scripts/friction_to_pr.py), [`frontier_tournament.py`](scripts/frontier_tournament.py), [`graveyard_graph.py`](scripts/graveyard_graph.py), [`org_vitals.py`](scripts/org_vitals.py), [`rsi_metrics.py`](scripts/rsi_metrics.py), [`rsi_propose.py`](scripts/rsi_propose.py), [`scar_harvester.py`](scripts/scar_harvester.py), [`singularity_arena.py`](scripts/singularity_arena.py), [`sleep_consolidation.py`](scripts/sleep_consolidation.py), [`specialization_eval_arena.py`](scripts/specialization_eval_arena.py) |
+| **Living RSI, Graveyard, Vitals & Eval (`12`)** | [`closed_loop_org_benchmark.py`](scripts/closed_loop_org_benchmark.py), [`crucible_v390_runner.py`](scripts/crucible_v390_runner.py), [`friction_to_pr.py`](scripts/friction_to_pr.py), [`frontier_tournament.py`](scripts/frontier_tournament.py), [`graveyard_graph.py`](scripts/graveyard_graph.py), [`org_vitals.py`](scripts/org_vitals.py), [`rsi_metrics.py`](scripts/rsi_metrics.py), [`rsi_propose.py`](scripts/rsi_propose.py), [`scar_harvester.py`](scripts/scar_harvester.py), [`singularity_arena.py`](scripts/singularity_arena.py), [`sleep_consolidation.py`](scripts/sleep_consolidation.py), [`specialization_eval_arena.py`](scripts/specialization_eval_arena.py) |
 | **Jev System-1 Reflex Engine (`6`)** | [`jev_adapter.py`](scripts/jev_adapter.py), [`jev_gates.py`](scripts/jev_gates.py), [`jev_receipts.py`](scripts/jev_receipts.py), [`jev_tile_search.py`](scripts/jev_tile_search.py), [`jev_triage_reflex.py`](scripts/jev_triage_reflex.py), [`jev_watch.py`](scripts/jev_watch.py) |
-| **MAX CUL & Web RAG Pipeline (`13`)** | [`cul_dogfood_browser.py`](scripts/cul_dogfood_browser.py), [`cul_dogfood_native.py`](scripts/cul_dogfood_native.py), [`cul_dogfood_triage.py`](scripts/cul_dogfood_triage.py), [`cul_http_fetcher.py`](scripts/cul_http_fetcher.py), [`cul_jev_parser.py`](scripts/cul_jev_parser.py), [`cul_live_counterfactual_regression.py`](scripts/cul_live_counterfactual_regression.py), [`cul_multitab_cli.py`](scripts/cul_multitab_cli.py), [`cul_r7_reports.py`](scripts/cul_r7_reports.py), [`cul_research_scout.py`](scripts/cul_research_scout.py), [`cul_scout_cache.py`](scripts/cul_scout_cache.py), [`cul_url_guard.py`](scripts/cul_url_guard.py), [`cul_web_rag.py`](scripts/cul_web_rag.py), [`cul_web_rag_router.py`](scripts/cul_web_rag_router.py) |
+| **MAX CUL & Web RAG Pipeline (`9`)** | [`cul_http_fetcher.py`](scripts/cul_http_fetcher.py), [`cul_jev_parser.py`](scripts/cul_jev_parser.py), [`cul_multitab_cli.py`](scripts/cul_multitab_cli.py), [`cul_r7_reports.py`](scripts/cul_r7_reports.py), [`cul_research_scout.py`](scripts/cul_research_scout.py), [`cul_scout_cache.py`](scripts/cul_scout_cache.py), [`cul_url_guard.py`](scripts/cul_url_guard.py), [`cul_web_rag.py`](scripts/cul_web_rag.py), [`cul_web_rag_router.py`](scripts/cul_web_rag_router.py) |
 
 </details>
 

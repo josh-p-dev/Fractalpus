@@ -20,74 +20,23 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from fractalpus.stigmergic_board.privacy import (
+    LeakageError,
+    sanitize_public_text,
+)
+
 __all__ = [
+    "LeakageError",
     "PheromoneEntry",
     "PheromoneSignal",
     "PheromoneBlackboard",
+    "sanitize_public_text",
     "run_self_test",
     "main",
 ]
 
 _SAFE_REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _VALID_PHEROMONE_KINDS = frozenset({"attract", "repel", "claim"})
-
-# Zero-leakage patterns
-_WINDOWS_USER_PATH_RE = re.compile(
-    r"[A-Za-z]:(?:\\{1,2}|/)Users(?:\\{1,2}|/)([A-Za-z0-9._<>-]+)"
-)
-_POSIX_HOME_PATH_RE = re.compile(r"/(?:Users|home)/([A-Za-z0-9._<>-]+)")
-_DRIVE_LOCAL_PATH_RE = re.compile(r"[A-Za-z]:(?:\\{1,2}|/)[^\s\"'`<>|]+")
-_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
-    re.compile(r"\bghp_[A-Za-z0-9]{20,}\b"),
-    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
-    re.compile(r"\bglpat-[A-Za-z0-9_-]{16,}\b"),
-    re.compile(r"\bAIzaSy[A-Za-z0-9_-]{20,}\b"),
-    re.compile(r"\bhf_[A-Za-z0-9]{16,}\b"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
-    re.compile(
-        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:.*?-----END [A-Z0-9 ]*PRIVATE KEY-----|.*)"
-        r"|-----END [A-Z0-9 ]*PRIVATE KEY-----",
-        re.DOTALL,
-    ),
-)
-
-
-class LeakageError(ValueError):
-    """Raised when public text contains local paths, secrets, or private terms."""
-
-
-def sanitize_public_text(
-    text: str,
-    *,
-    strict: bool = False,
-    private_terms: Sequence[str] = (),
-) -> str:
-    """Strip or reject local user paths, drive paths, secrets, and private terms."""
-    if not isinstance(text, str):
-        raise TypeError(f"text must be str, got {type(text).__name__}")
-
-    def _handle(reason: str, current: str, pattern: re.Pattern[str], repl: str) -> str:
-        if pattern.search(current):
-            if strict:
-                raise LeakageError(f"Leakage detected: {reason}")
-            return pattern.sub(repl, current)
-        return current
-
-    out = text
-    out = _handle("windows_user_path", out, _WINDOWS_USER_PATH_RE, "<USER_HOME>")
-    out = _handle("posix_home_path", out, _POSIX_HOME_PATH_RE, "/<USER_HOME>")
-    out = _handle("drive_local_path", out, _DRIVE_LOCAL_PATH_RE, "<LOCAL_PATH>")
-    for idx, pat in enumerate(_SECRET_PATTERNS):
-        out = _handle(f"secret_pattern_{idx}", out, pat, "<REDACTED_SECRET>")
-
-    for term in private_terms:
-        if term and term in out:
-            if strict:
-                raise LeakageError("Leakage detected: private_term")
-            out = out.replace(term, "<REDACTED_TERM>")
-    return out
 
 
 # ---------------------------------------------------------------------------

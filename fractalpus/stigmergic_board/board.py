@@ -19,12 +19,6 @@ import time
 from typing import Any
 import uuid
 
-from fractalpus.budget.ledger import (
-    HOSTED_JEV_MODEL_ID,
-    HOSTED_JEV_PRICING_BASIS,
-    estimate_hosted_jev_cost_usd,
-)
-from fractalpus.jev_adapter import ask_pack
 from fractalpus.stigmergic_board.pheromone import (
     DEFAULT_DECAY_LAMBDA,
     DEFAULT_REINFORCE_ALPHA,
@@ -69,17 +63,57 @@ _SCHEMA_SQL = (
 )
 
 
+def _resolve_git_common_dir_fast(base: Path) -> Path | None:
+    """Resolve the Git common directory in pure Python without spawning git.
+
+    Handles both normal repositories (``.git`` directory) and linked worktrees
+    (``.git`` file containing ``gitdir: <path>`` with optional ``commondir``).
+    """
+    for parent in (base, *base.parents):
+        dot_git = parent / ".git"
+        if dot_git.is_dir():
+            return dot_git.resolve()
+        if dot_git.is_file():
+            try:
+                content = dot_git.read_text(encoding="utf-8").strip()
+                if not content.startswith("gitdir:"):
+                    return None
+                gitdir_raw = content.split(":", 1)[1].strip()
+                if not gitdir_raw:
+                    return None
+                gitdir = Path(gitdir_raw)
+                if not gitdir.is_absolute():
+                    gitdir = (parent / gitdir).resolve()
+                else:
+                    gitdir = gitdir.resolve()
+                commondir_file = gitdir / "commondir"
+                if commondir_file.is_file():
+                    common_raw = commondir_file.read_text(encoding="utf-8").strip()
+                    if common_raw:
+                        common = Path(common_raw)
+                        if not common.is_absolute():
+                            return (gitdir / common).resolve()
+                        return common.resolve()
+                return gitdir
+            except (OSError, ValueError):
+                return None
+    return None
+
+
 def resolve_shared_board_dir(
     repo_path: str | Path | None = None,
     board_dir: str | Path | None = None,
+    ops_dir: str | Path | None = None,
 ) -> Path:
     """Resolve the canonical shared board directory across sibling Git worktrees.
 
     Resolution order:
     1. Explicit ``board_dir`` argument.
     2. ``FRACTALPUS_STIGMERGY_DIR`` environment variable.
-    3. ``<git-common-dir>/fractalpus_stigmergy`` via ``git rev-parse --git-common-dir``.
-    4. Fallback ``<repo_path or cwd>/.ops/fractalpus_stigmergy``.
+    3. Explicit ``ops_dir`` argument (``<ops_dir>/fractalpus_stigmergy``).
+    4. Pure-Python ``.git`` / ``gitdir`` / ``commondir`` walk (``< 0.2ms``).
+    5. Fallback ``git rev-parse --git-common-dir`` if pure-Python lookup fails.
+    6. Fallback ``<repo_path or cwd>/.ops/fractalpus_stigmergy``.
     """
     if board_dir is not None:
         return Path(board_dir).resolve()
@@ -88,7 +122,14 @@ def resolve_shared_board_dir(
     if env_dir:
         return Path(env_dir).resolve()
 
+    if ops_dir is not None:
+        return Path(ops_dir).resolve() / _BOARD_SUBDIR
+
     base = Path(repo_path).resolve() if repo_path is not None else Path.cwd().resolve()
+    fast_common = _resolve_git_common_dir_fast(base)
+    if fast_common is not None:
+        return fast_common / _BOARD_SUBDIR
+
     try:
         proc = subprocess.run(
             ["git", "rev-parse", "--git-common-dir"],
@@ -474,6 +515,12 @@ class StigmergicBoard:
         ``use_jev=True`` and ``JEV_API_KEY`` is configured; otherwise returns a
         clean deterministic fallback digest.
         """
+        from fractalpus.budget.ledger import (
+            HOSTED_JEV_MODEL_ID,
+            HOSTED_JEV_PRICING_BASIS,
+            estimate_hosted_jev_cost_usd,
+        )
+
         ts = time.time() if now is None else float(now)
         hits = self.recall(prefix=prefix, kind=kind, now=ts)
         grouped: dict[str, list[dict[str, Any]]] = {
@@ -499,6 +546,8 @@ class StigmergicBoard:
             return base_digest
 
         try:
+            from fractalpus.jev_adapter import ask_pack
+
             state = {
                 "task": "stigmergic_board_digest",
                 "prefix": base_digest["prefix"],

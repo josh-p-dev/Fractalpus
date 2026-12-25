@@ -5,16 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import subprocess
-import sys
 import time
 import urllib.request
 from pathlib import Path
 
 import pytest
-
-_REPO_ROOT = Path(__file__).resolve().parent.parent
-_CLI_SCRIPT = _REPO_ROOT / "scripts" / "cul_dogfood_browser.py"
 
 
 class _FakeClock:
@@ -145,18 +140,6 @@ def test_browser_swarm_rejects_disallowed_modes(bad_mode: str, tmp_path: Path) -
 
     with pytest.raises((ValueError, PolicyBlockError)):
         run_browser_dogfood_gauntlet(mode=bad_mode, artifact_root=tmp_path)
-
-
-@pytest.mark.parametrize("bad_mode", ["auto", "attach_user"])
-def test_cli_rejects_disallowed_modes_with_exit_code_2(bad_mode: str) -> None:
-    proc = subprocess.run(
-        [sys.executable, str(_CLI_SCRIPT), "--mode", bad_mode, "--json"],
-        cwd=str(_REPO_ROOT),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 2
 
 
 def test_build_dogfood_chrome_args_includes_isolation_and_anti_throttling(

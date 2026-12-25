@@ -707,16 +707,24 @@ class SwarmChoreographer:
         element_store: ElementStore,
         bus_bridge: StigmergicBusBridge,
         *,
-        max_workers: int = 16,
+        max_workers: int | None = None,
         isolate_lane_failures: bool = True,
         honesty_label: str = "unit_verified",
     ) -> None:
-        if isinstance(max_workers, bool) or max_workers < 1:
-            raise ValueError(f"max_workers must be >= 1, got {max_workers!r}")
+        if max_workers is not None and (
+            isinstance(max_workers, bool)
+            or not isinstance(max_workers, int)
+            or max_workers < 1
+        ):
+            raise ValueError(
+                f"max_workers must be None or >= 1, got {max_workers!r}"
+            )
         self._pool_scheduler = pool_scheduler
         self._element_store = element_store
         self._bus_bridge = bus_bridge
-        self._max_workers = int(max_workers)
+        self._max_workers: int | None = (
+            int(max_workers) if max_workers is not None else None
+        )
         self._isolate_lane_failures = bool(isolate_lane_failures)
         self._honesty_label = str(honesty_label)
 
@@ -1309,7 +1317,11 @@ class SwarmChoreographer:
                 )
                 subscription_ids.append(sub_id)
 
-            worker_count = max(1, min(self._max_workers, len(nodes) or 1))
+            worker_count = (
+                max(1, len(nodes))
+                if self._max_workers is None
+                else max(1, min(self._max_workers, len(nodes) or 1))
+            )
             in_flight: dict[Future[NodeExecutionResult], str] = {}
             scheduled: set[str] = set()
             skipped: set[str] = set()

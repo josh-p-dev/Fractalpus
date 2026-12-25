@@ -14,18 +14,34 @@ from typing import Any
 
 import pytest
 
+from fractalpus.budget.ledger import BudgetLedger
 from fractalpus.cul.element_store import (
     DEFAULT_DRIFT_HALF_LIFE_SEC,
     ElementStore,
     compute_drift_decayed_confidence,
     compute_semantic_fingerprint,
 )
-from fractalpus.cul.errors import CulError, KillSwitchError, PermissionDeniedError
+from fractalpus.cul.errors import (
+    BudgetExhaustedError,
+    CulError,
+    KillSwitchError,
+    PermissionDeniedError,
+)
 from fractalpus.cul.pool_scheduler import (
+    DEFAULT_TIER3_ESTIMATED_COST_USD,
+    JEV_INPUT_USD_PER_MILLION_TOKENS,
+    JEV_MEASURED_TEXT_P50_MS,
+    JEV_MEASURED_VISION_P50_MS,
+    JEV_MEASURED_VISION_P95_MS,
+    JEV_MODEL_NAME,
+    JEV_OUTPUT_USD_PER_MILLION_TOKENS,
+    JEV_PRICING_TIER,
     SURFACE_BROWSER_TAB_GROUP,
     SURFACE_DESKTOP_HDESK,
     SURFACE_DESKTOP_WATCHABLE_VD,
     PoolScheduler,
+    estimate_jev_cost_usd,
+    probe_live_host_headroom,
 )
 from fractalpus.cul.swarm_choreographer import (
     CheckpointSnapshot,
@@ -1744,3 +1760,292 @@ def test_borax_stub_audit_all_four_modules_wired_live() -> None:
         assert entry["stub_alarm_count"] == 0, (
             f"{mod} stub_alarm_count={entry['stub_alarm_count']}"
         )
+
+
+# ---------------------------------------------------------------------------
+# Section 7: Hosted jev-1.16.0 Pricing & BudgetLedger Integration
+# ---------------------------------------------------------------------------
+
+
+def test_jev_pricing_estimator_and_validation() -> None:
+    assert JEV_MODEL_NAME == "jev-1.16.0"
+    assert JEV_PRICING_TIER == "TypeSafe Std 2027"
+    assert JEV_INPUT_USD_PER_MILLION_TOKENS == 0.042
+    assert JEV_OUTPUT_USD_PER_MILLION_TOKENS == 0.0
+    assert estimate_jev_cost_usd(1_000_000, 500_000) == pytest.approx(0.042)
+    assert DEFAULT_TIER3_ESTIMATED_COST_USD == pytest.approx(0.000084)
+    assert estimate_jev_cost_usd(0, 0) == 0.0
+
+    for bad_val in (-1, True, False, 1.5):
+        with pytest.raises(ValueError):
+            estimate_jev_cost_usd(input_tokens=bad_val)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            estimate_jev_cost_usd(input_tokens=10, output_tokens=bad_val)  # type: ignore[arg-type]
+
+
+def test_pool_scheduler_check_budget_uses_jev_default_cost(tmp_path: Path) -> None:
+    sched = PoolScheduler(tmp_path / "jev_default_budget.db", paid_budget_usd=0.0001)
+    try:
+        # 0.0001 covers DEFAULT_TIER3_ESTIMATED_COST_USD (0.000084), not legacy 0.01.
+        sched.check_budget(3)
+    finally:
+        sched.close()
+
+    sched_low = PoolScheduler(tmp_path / "jev_low_budget.db", paid_budget_usd=0.00005)
+    try:
+        with pytest.raises(BudgetExhaustedError):
+            sched_low.check_budget(3)
+    finally:
+        sched_low.close()
+
+
+def test_pool_scheduler_budget_ledger_commit_rollback_and_input_tokens(
+    tmp_path: Path,
+) -> None:
+    sched = PoolScheduler(tmp_path / "ledger_ops.db", paid_budget_usd=0.01)
+    try:
+        scope = sched.budget_scope_key
+        assert sched.execute("w1", "https://api.example.test", 3, lambda: "ok") == "ok"
+        assert sched.budget_ledger.current_spend(scope) == pytest.approx(
+            DEFAULT_TIER3_ESTIMATED_COST_USD
+        )
+        assert sched.remaining_paid_budget_usd == pytest.approx(
+            0.01 - DEFAULT_TIER3_ESTIMATED_COST_USD
+        )
+
+        # Runtime failure rolls back reservation (zero additional spend committed).
+        with pytest.raises(RuntimeError, match="transient failure"):
+            sched.execute(
+                "w2",
+                "https://api.example.test",
+                3,
+                lambda: (_ for _ in ()).throw(RuntimeError("transient failure")),
+                estimated_cost_usd=0.002,
+            )
+        assert sched.budget_ledger.current_spend(scope) == pytest.approx(
+            DEFAULT_TIER3_ESTIMATED_COST_USD
+        )
+
+        # TerminalUIError also rolls back reservation.
+        with pytest.raises(PermissionDeniedError):
+            sched.execute(
+                "w3",
+                "https://api.example.test",
+                3,
+                lambda: (_ for _ in ()).throw(PermissionDeniedError("denied")),
+                estimated_cost_usd=0.002,
+            )
+        assert sched.budget_ledger.current_spend(scope) == pytest.approx(
+            DEFAULT_TIER3_ESTIMATED_COST_USD
+        )
+
+        # input_tokens charges exact jev-1.16.0 estimate via BudgetLedger.
+        expected_tok_cost = estimate_jev_cost_usd(10_000)
+        sched.execute(
+            "w4",
+            "https://api.example.test",
+            3,
+            lambda: "vision",
+            input_tokens=10_000,
+        )
+        assert sched.budget_ledger.current_spend(scope) == pytest.approx(
+            DEFAULT_TIER3_ESTIMATED_COST_USD + expected_tok_cost
+        )
+
+        stats = sched.stats()
+        assert stats["budget_backend"] == "BudgetLedger"
+        assert stats["budget_scope_key"] == scope
+        assert stats["jev_pricing_model"] == "jev-1.16.0"
+        assert stats["jev_pricing_tier"] == "TypeSafe Std 2027"
+        assert stats["jev_input_usd_per_1m_tokens"] == 0.042
+        assert stats["jev_output_usd_per_1m_tokens"] == 0.0
+        assert stats["jev_hosted_api"] is True
+        assert stats["jev_measured_latency_ms"] == {
+            "text_p50": JEV_MEASURED_TEXT_P50_MS,
+            "vision_p50": JEV_MEASURED_VISION_P50_MS,
+            "vision_p95": JEV_MEASURED_VISION_P95_MS,
+        }
+    finally:
+        sched.close()
+
+
+def test_pool_scheduler_shared_external_budget_ledger_lifecycle(tmp_path: Path) -> None:
+    shared_ledger = BudgetLedger(tmp_path / "shared_budget.sqlite")
+    try:
+        scope = "cul:tier3:shared-jev"
+        shared_ledger.set_cap(scope, 0.001)
+        sched_a = PoolScheduler(
+            tmp_path / "sched_a.db",
+            budget_ledger=shared_ledger,
+            budget_scope_key=scope,
+        )
+        sched_b = PoolScheduler(
+            tmp_path / "sched_b.db",
+            budget_ledger=shared_ledger,
+            budget_scope_key=scope,
+        )
+        try:
+            sched_a.execute(
+                "wa",
+                "https://shared.example.test",
+                3,
+                lambda: "a",
+                estimated_cost_usd=0.0006,
+            )
+            assert sched_b.remaining_paid_budget_usd == pytest.approx(0.0004)
+            with pytest.raises(BudgetExhaustedError):
+                sched_b.execute(
+                    "wb",
+                    "https://shared.example.test",
+                    3,
+                    lambda: "b",
+                    estimated_cost_usd=0.0005,
+                )
+        finally:
+            sched_a.close()
+            sched_b.close()
+
+        # Closing schedulers must NOT close the externally owned BudgetLedger.
+        assert shared_ledger.current_spend(scope) == pytest.approx(0.0006)
+        snap = shared_ledger.snapshot(scope)
+        assert snap.available_usd == pytest.approx(0.0004)
+    finally:
+        shared_ledger.close()
+
+
+def test_pool_scheduler_memory_mode_budget_ledger_cleanup() -> None:
+    sched = PoolScheduler(":memory:", paid_budget_usd=0.001)
+    try:
+        sched.execute(
+            "mem-w1",
+            "https://mem.example.test",
+            3,
+            lambda: "mem-ok",
+            estimated_cost_usd=0.0002,
+        )
+        assert sched.remaining_paid_budget_usd == pytest.approx(0.0008)
+        temp_dir_ref = sched._budget_temp_dir
+        assert temp_dir_ref is not None
+        temp_dir_path = Path(temp_dir_ref.name)
+    finally:
+        sched.close()
+    assert not temp_dir_path.exists()
+
+
+# ---------------------------------------------------------------------------
+# Section 8: Zero Invented Static Caps (Dynamic Unlimited Defaults)
+# ---------------------------------------------------------------------------
+
+
+def test_dynamic_unlimited_defaults_and_host_headroom_probe(tmp_path: Path) -> None:
+    sched = PoolScheduler(tmp_path / "unlimited_default.db")
+    try:
+        stats = sched.stats()
+        assert stats["surface_capacity"] == {
+            SURFACE_DESKTOP_HDESK: None,
+            SURFACE_DESKTOP_WATCHABLE_VD: None,
+            SURFACE_BROWSER_TAB_GROUP: None,
+        }
+        headroom = stats["host_headroom"]
+        assert isinstance(headroom, dict)
+        assert "cpu_count" in headroom
+        assert "ram_total_bytes" in headroom
+        assert "ram_available_bytes" in headroom
+        assert headroom == probe_live_host_headroom() or headroom["cpu_count"] == probe_live_host_headroom()["cpu_count"]
+    finally:
+        sched.close()
+
+    # Explicit large capacities are honored verbatim without downward clamping.
+    sched_large = PoolScheduler(
+        tmp_path / "large_caps.db",
+        desktop_hdesk_slots=64,
+        desktop_watchable_vd_slots=64,
+        browser_tab_group_slots=64,
+    )
+    try:
+        assert sched_large.stats()["surface_capacity"] == {
+            SURFACE_DESKTOP_HDESK: 64,
+            SURFACE_DESKTOP_WATCHABLE_VD: 64,
+            SURFACE_BROWSER_TAB_GROUP: 64,
+        }
+    finally:
+        sched_large.close()
+
+
+def test_24_concurrent_heterogeneous_slots_without_static_cap(
+    tmp_path: Path,
+    element_store: ElementStore,
+    bus_bridge: StigmergicBusBridge,
+) -> None:
+    sched = PoolScheduler(tmp_path / "pool_24_dynamic.db")
+    try:
+        choreographer = bus_bridge.create_swarm_choreographer(
+            sched,
+            element_store,
+            max_workers=None,
+        )
+        assert isinstance(choreographer, SwarmChoreographer)
+        barrier = threading.Barrier(24)
+
+        def _make_action(idx: int) -> Any:
+            def _action(ctx: ChoreographyContext) -> dict[str, Any]:
+                barrier.wait(timeout=10.0)
+                return {"idx": idx, "lane": ctx.lane_id}
+
+            return _action
+
+        graph = ChoreographyGraph()
+        for i in range(12):
+            graph.add_node(
+                ChoreographyNode(
+                    node_id=f"dyn_desk_{i}",
+                    lane_id=f"dyn_lane_desk_{i}",
+                    surface=SurfaceSpec(
+                        surface_kind=SURFACE_DESKTOP_HDESK,
+                        surface_id=f"hdesk://dyn-desktop-{i}",
+                        app_origin=f"app://dyn-desk-{i}.example.test",
+                    ),
+                    action=_make_action(i),
+                    timeout_s=15.0,
+                )
+            )
+            graph.add_node(
+                ChoreographyNode(
+                    node_id=f"dyn_browser_{i}",
+                    lane_id=f"dyn_lane_browser_{i}",
+                    surface=SurfaceSpec(
+                        surface_kind=SURFACE_BROWSER_TAB_GROUP,
+                        surface_id=f"tab_group://dyn-group-{i}/tab-0",
+                        app_origin=f"https://dyn-tab-{i}.example.test",
+                    ),
+                    action=_make_action(12 + i),
+                    timeout_s=15.0,
+                )
+            )
+
+        report = choreographer.execute_graph(graph, run_id="run-24-dynamic")
+        assert report.status == "COMMITTED"
+        assert len(report.node_results) == 24
+        assert report.peak_concurrent_slots >= 24
+        assert report.peak_concurrent_desktops >= 12
+        assert report.peak_concurrent_browser_groups >= 12
+        assert report.focus_collision_count == 0
+        assert report.clipboard_collision_count == 0
+        assert report.honesty_label == "unit_verified"
+
+        stats = sched.stats()
+        assert all(count == 0 for count in stats["surface_in_use"].values())
+        assert stats["clipboard_in_use"] == 0
+    finally:
+        sched.close()
+
+    # Explicit max_workers=64 is stored verbatim without downward clamping.
+    sched_64 = PoolScheduler(tmp_path / "pool_64.db")
+    try:
+        ch_64 = bus_bridge.create_swarm_choreographer(
+            sched_64, element_store, max_workers=64
+        )
+        assert ch_64._max_workers == 64
+    finally:
+        sched_64.close()
+

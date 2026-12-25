@@ -6,15 +6,26 @@ import asyncio
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+import ctypes
 from dataclasses import dataclass
+from decimal import Decimal
+import os
 from pathlib import Path
 import random
 import sqlite3
+import sys
+import tempfile
 import threading
 import time
 from typing import Any, TypeVar
 import uuid
 
+from fractalpus.budget.ledger import (
+    BudgetLedger,
+    InsufficientBudgetError,
+    ReservationHandle,
+    ReservationStateError,
+)
 from fractalpus.cul.errors import (
     BudgetExhaustedError,
     CulError,
@@ -28,6 +39,94 @@ T = TypeVar("T")
 
 _VALID_TIERS = (0, 1, 2, 3)
 _MAX_TX_RETRIES = 8
+
+JEV_MODEL_NAME = "jev-1.16.0"
+JEV_PRICING_TIER = "TypeSafe Std 2027"
+JEV_INPUT_USD_PER_MILLION_TOKENS = 0.042
+JEV_OUTPUT_USD_PER_MILLION_TOKENS = 0.0
+JEV_MEASURED_TEXT_P50_MS = 134.5
+JEV_MEASURED_VISION_P50_MS = 402.0
+JEV_MEASURED_VISION_P95_MS = 2037.0
+DEFAULT_JEV_VISION_INPUT_TOKENS = 2000
+
+
+def estimate_jev_cost_usd(
+    input_tokens: int = DEFAULT_JEV_VISION_INPUT_TOKENS,
+    output_tokens: int = 0,
+) -> float:
+    """Estimate hosted jev-1.16.0 API cost in USD using exact Decimal math.
+
+    TypeSafe Std 2027 published rates: 0.042 USD per 1M input tokens and
+    0.0 USD per 1M output tokens.
+    """
+    if isinstance(input_tokens, bool) or not isinstance(input_tokens, int) or input_tokens < 0:
+        raise ValueError(f"input_tokens must be a non-negative int, got {input_tokens!r}")
+    if isinstance(output_tokens, bool) or not isinstance(output_tokens, int) or output_tokens < 0:
+        raise ValueError(f"output_tokens must be a non-negative int, got {output_tokens!r}")
+    cost = (
+        Decimal(input_tokens) * Decimal("0.042")
+        + Decimal(output_tokens) * Decimal("0.0")
+    ) / Decimal("1000000")
+    return float(cost)
+
+
+DEFAULT_TIER3_ESTIMATED_COST_USD = estimate_jev_cost_usd(DEFAULT_JEV_VISION_INPUT_TOKENS)
+
+
+def probe_live_host_headroom() -> dict[str, Any]:
+    """Probe live host CPU and memory headroom without imposing static caps."""
+    cpu_count = os.cpu_count()
+    ram_total_bytes: int | None = None
+    ram_available_bytes: int | None = None
+
+    if sys.platform == "win32":
+        try:
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MemoryStatusEx()
+            stat.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                ram_total_bytes = int(stat.ullTotalPhys)
+                ram_available_bytes = int(stat.ullAvailPhys)
+        except Exception:
+            ram_total_bytes = None
+            ram_available_bytes = None
+    else:
+        meminfo = Path("/proc/meminfo")
+        if meminfo.is_file():
+            try:
+                parsed: dict[str, int] = {}
+                for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if ":" not in line:
+                        continue
+                    key, rest = line.split(":", 1)
+                    parts = rest.strip().split()
+                    if parts and parts[0].isdigit():
+                        parsed[key.strip()] = int(parts[0]) * 1024
+                ram_total_bytes = parsed.get("MemTotal")
+                ram_available_bytes = parsed.get("MemAvailable")
+            except OSError:
+                ram_total_bytes = None
+                ram_available_bytes = None
+
+    return {
+        "cpu_count": cpu_count,
+        "ram_total_bytes": ram_total_bytes,
+        "ram_available_bytes": ram_available_bytes,
+        "platform": sys.platform,
+    }
+
 
 SURFACE_DESKTOP_HDESK = "desktop_hdesk"
 SURFACE_DESKTOP_WATCHABLE_VD = "desktop_watchable_vd"
@@ -91,13 +190,15 @@ class PoolScheduler:
         *,
         tier0_2_slots: int = 128,
         tier3_vision_slots: int = 8,
-        paid_budget_usd: float = 0.0,
+        paid_budget_usd: float | None = None,
+        budget_ledger: BudgetLedger | None = None,
+        budget_scope_key: str = "cul:tier3:jev-1.16.0",
         circuit_breaker_threshold: int = 5,
         circuit_breaker_cooldown_sec: float = 30.0,
         kill_switch: Callable[[], bool] | None = None,
-        desktop_hdesk_slots: int = 16,
-        desktop_watchable_vd_slots: int = 8,
-        browser_tab_group_slots: int = 32,
+        desktop_hdesk_slots: int | None = None,
+        desktop_watchable_vd_slots: int | None = None,
+        browser_tab_group_slots: int | None = None,
         clipboard_slots: int = 1,
     ) -> None:
         if tier0_2_slots < 100:
@@ -106,10 +207,16 @@ class PoolScheduler:
             raise ValueError(
                 f"tier3_vision_slots must be >= 1, got {tier3_vision_slots}"
             )
-        if paid_budget_usd < 0.0:
+        if paid_budget_usd is not None and (
+            isinstance(paid_budget_usd, bool)
+            or not isinstance(paid_budget_usd, (int, float))
+            or paid_budget_usd < 0.0
+        ):
             raise ValueError(
-                f"paid_budget_usd must be >= 0.0, got {paid_budget_usd}"
+                f"paid_budget_usd must be >= 0.0, got {paid_budget_usd!r}"
             )
+        if not isinstance(budget_scope_key, str) or not budget_scope_key.strip():
+            raise ValueError("budget_scope_key must be a non-empty string")
         if circuit_breaker_threshold < 1:
             raise ValueError(
                 f"circuit_breaker_threshold must be >= 1, got {circuit_breaker_threshold}"
@@ -119,21 +226,30 @@ class PoolScheduler:
                 "circuit_breaker_cooldown_sec must be >= 0.0, "
                 f"got {circuit_breaker_cooldown_sec}"
             )
-        if isinstance(desktop_hdesk_slots, bool) or desktop_hdesk_slots < 1:
+        if desktop_hdesk_slots is not None and (
+            isinstance(desktop_hdesk_slots, bool)
+            or not isinstance(desktop_hdesk_slots, int)
+            or desktop_hdesk_slots < 1
+        ):
             raise ValueError(
-                f"desktop_hdesk_slots must be >= 1, got {desktop_hdesk_slots!r}"
+                f"desktop_hdesk_slots must be None or >= 1, got {desktop_hdesk_slots!r}"
             )
-        if (
+        if desktop_watchable_vd_slots is not None and (
             isinstance(desktop_watchable_vd_slots, bool)
+            or not isinstance(desktop_watchable_vd_slots, int)
             or desktop_watchable_vd_slots < 1
         ):
             raise ValueError(
-                "desktop_watchable_vd_slots must be >= 1, "
+                "desktop_watchable_vd_slots must be None or >= 1, "
                 f"got {desktop_watchable_vd_slots!r}"
             )
-        if isinstance(browser_tab_group_slots, bool) or browser_tab_group_slots < 1:
+        if browser_tab_group_slots is not None and (
+            isinstance(browser_tab_group_slots, bool)
+            or not isinstance(browser_tab_group_slots, int)
+            or browser_tab_group_slots < 1
+        ):
             raise ValueError(
-                "browser_tab_group_slots must be >= 1, "
+                "browser_tab_group_slots must be None or >= 1, "
                 f"got {browser_tab_group_slots!r}"
             )
         if isinstance(clipboard_slots, bool) or clipboard_slots != 1:
@@ -168,14 +284,54 @@ class PoolScheduler:
         self._circuit_breakers: dict[str, dict[str, Any]] = {}
 
         self._budget_lock = threading.Lock()
-        self._paid_budget_usd = float(paid_budget_usd)
-        self._paid_spent_usd = 0.0
-        self._paid_reserved_usd = 0.0
+        self._budget_scope_key = budget_scope_key.strip()
+        self._budget_temp_dir: tempfile.TemporaryDirectory[str] | None = None
+        if budget_ledger is None:
+            if self._is_memory:
+                self._budget_temp_dir = tempfile.TemporaryDirectory(
+                    prefix="pool_sched_budget_"
+                )
+                ledger_path = Path(self._budget_temp_dir.name) / "budget.sqlite"
+            else:
+                db_file = Path(self._db_path)
+                ledger_path = db_file.with_name(f"{db_file.stem}_budget.sqlite")
+            self._budget_ledger = BudgetLedger(ledger_path)
+            self._owns_budget_ledger = True
+        else:
+            self._budget_ledger = budget_ledger
+            self._owns_budget_ledger = False
 
-        self._surface_capacity: dict[str, int] = {
-            SURFACE_DESKTOP_HDESK: int(desktop_hdesk_slots),
-            SURFACE_DESKTOP_WATCHABLE_VD: int(desktop_watchable_vd_slots),
-            SURFACE_BROWSER_TAB_GROUP: int(browser_tab_group_slots),
+        if paid_budget_usd is not None:
+            self._budget_ledger.set_cap(
+                self._budget_scope_key, float(paid_budget_usd)
+            )
+        elif budget_ledger is None:
+            self._budget_ledger.set_cap(self._budget_scope_key, 0.0)
+        else:
+            try:
+                self._budget_ledger.snapshot(self._budget_scope_key)
+            except ValueError:
+                self._budget_ledger.set_cap(self._budget_scope_key, 0.0)
+
+        init_budget_snap = self._budget_ledger.snapshot(self._budget_scope_key)
+        self._paid_budget_usd = init_budget_snap.cap_usd
+        self._paid_spent_usd = init_budget_snap.spent_usd
+        self._paid_reserved_usd = init_budget_snap.active_reserved_usd
+
+        self._surface_capacity: dict[str, int | None] = {
+            SURFACE_DESKTOP_HDESK: (
+                int(desktop_hdesk_slots) if desktop_hdesk_slots is not None else None
+            ),
+            SURFACE_DESKTOP_WATCHABLE_VD: (
+                int(desktop_watchable_vd_slots)
+                if desktop_watchable_vd_slots is not None
+                else None
+            ),
+            SURFACE_BROWSER_TAB_GROUP: (
+                int(browser_tab_group_slots)
+                if browser_tab_group_slots is not None
+                else None
+            ),
         }
         self._clipboard_slots = int(clipboard_slots)
 
@@ -217,7 +373,18 @@ class PoolScheduler:
         self._memory_tx_lock = threading.Lock()
         self._closed = False
 
-        self._init_schema()
+        try:
+            self._init_schema()
+        except BaseException:
+            if self._owns_budget_ledger:
+                try:
+                    self._budget_ledger.close()
+                except Exception:
+                    pass
+                if self._budget_temp_dir is not None:
+                    self._budget_temp_dir.cleanup()
+                    self._budget_temp_dir = None
+            raise
 
     def _open_connection(self) -> sqlite3.Connection:
         if self._closed:
@@ -533,7 +700,8 @@ class PoolScheduler:
     ) -> bool:
         if not self._is_key_free_locked(excl_key):
             return False
-        if self._surface_in_use[surface_kind] >= self._surface_capacity[surface_kind]:
+        cap = self._surface_capacity[surface_kind]
+        if cap is not None and self._surface_in_use[surface_kind] >= cap:
             return False
         key_q = self._surface_key_waiters.get(excl_key)
         if not key_q or key_q[0] != ticket:
@@ -686,10 +854,8 @@ class PoolScheduler:
                     holder = self._active_surface_by_key.get(excl_key)
                     if holder is not None:
                         earliest_expiry = holder.expires_at
-                    if (
-                        self._surface_in_use[surface_kind]
-                        >= self._surface_capacity[surface_kind]
-                    ):
+                    cap = self._surface_capacity[surface_kind]
+                    if cap is not None and self._surface_in_use[surface_kind] >= cap:
                         for lease_obj in self._active_surface_leases.values():
                             if lease_obj.surface_kind == surface_kind and (
                                 earliest_expiry is None
@@ -1099,39 +1265,96 @@ class PoolScheduler:
             return str(entry["state"])
 
     @property
-    def remaining_paid_budget_usd(self) -> float:
-        """Return currently unspent and unreserved paid Tier-3 budget in USD."""
-        with self._budget_lock:
-            return max(
+    def budget_ledger(self) -> BudgetLedger:
+        """Return the BudgetLedger backing Tier-3 paid reservations."""
+        return self._budget_ledger
+
+    @property
+    def budget_scope_key(self) -> str:
+        """Return the BudgetLedger scope key used for Tier-3 spend."""
+        return self._budget_scope_key
+
+    def _sync_budget_snapshot_locked(self) -> tuple[float, float, float, float]:
+        if self._closed and self._owns_budget_ledger:
+            remaining = max(
                 0.0,
                 self._paid_budget_usd - self._paid_spent_usd - self._paid_reserved_usd,
             )
+            return (
+                self._paid_budget_usd,
+                self._paid_spent_usd,
+                self._paid_reserved_usd,
+                remaining,
+            )
+        snap = self._budget_ledger.snapshot(self._budget_scope_key)
+        self._paid_budget_usd = snap.cap_usd
+        self._paid_spent_usd = snap.spent_usd
+        self._paid_reserved_usd = snap.active_reserved_usd
+        return (
+            snap.cap_usd,
+            snap.spent_usd,
+            snap.active_reserved_usd,
+            snap.available_usd,
+        )
+
+    @staticmethod
+    def _resolve_tier3_cost(
+        estimated_cost_usd: float | None,
+        input_tokens: int | None,
+        output_tokens: int,
+    ) -> float:
+        if estimated_cost_usd is not None:
+            if (
+                isinstance(estimated_cost_usd, bool)
+                or not isinstance(estimated_cost_usd, (int, float))
+                or estimated_cost_usd < 0.0
+            ):
+                raise ValueError(
+                    f"estimated_cost_usd must be >= 0.0, got {estimated_cost_usd!r}"
+                )
+            return float(estimated_cost_usd)
+        if input_tokens is not None:
+            return estimate_jev_cost_usd(input_tokens, output_tokens)
+        return DEFAULT_TIER3_ESTIMATED_COST_USD
+
+    @property
+    def remaining_paid_budget_usd(self) -> float:
+        """Return currently unspent and unreserved paid Tier-3 budget in USD."""
+        with self._budget_lock:
+            _, _, _, available = self._sync_budget_snapshot_locked()
+            return available
 
     def _check_budget_locked(self, tier: int, estimated_cost_usd: float) -> float:
         self._validate_tier(tier)
         if tier in (0, 1, 2):
             return 0.0
-        if estimated_cost_usd < 0.0:
+        if (
+            isinstance(estimated_cost_usd, bool)
+            or not isinstance(estimated_cost_usd, (int, float))
+            or estimated_cost_usd < 0.0
+        ):
             raise ValueError(
-                f"estimated_cost_usd must be >= 0.0, got {estimated_cost_usd}"
+                f"estimated_cost_usd must be >= 0.0, got {estimated_cost_usd!r}"
             )
-        remaining = max(
-            0.0,
-            self._paid_budget_usd - self._paid_spent_usd - self._paid_reserved_usd,
-        )
+        _, _, _, remaining = self._sync_budget_snapshot_locked()
         if remaining <= 0.0 or remaining < estimated_cost_usd:
             raise BudgetExhaustedError(
                 "Paid Tier-3 budget exhausted",
                 code="BUDGET_EXHAUSTED",
                 details={
                     "tier": tier,
+                    "scope_key": self._budget_scope_key,
                     "remaining_paid_budget_usd": remaining,
-                    "estimated_cost_usd": estimated_cost_usd,
+                    "estimated_cost_usd": float(estimated_cost_usd),
                 },
             )
         return remaining
 
-    def check_budget(self, tier: int, estimated_cost_usd: float = 0.01) -> None:
+    def check_budget(
+        self,
+        tier: int,
+        estimated_cost_usd: float = DEFAULT_TIER3_ESTIMATED_COST_USD,
+    ) -> None:
         """Validate that the requested tier has sufficient budget."""
         self._validate_tier(tier)
         if tier in (0, 1, 2):
@@ -1139,27 +1362,66 @@ class PoolScheduler:
         with self._budget_lock:
             self._check_budget_locked(tier, estimated_cost_usd)
 
-    def _reserve_paid_budget(self, tier: int, estimated_cost_usd: float) -> float:
+    def _reserve_paid_budget(
+        self,
+        worker_id: str,
+        tier: int,
+        estimated_cost_usd: float,
+        *,
+        lease_ttl_sec: float,
+    ) -> tuple[ReservationHandle | None, float]:
         if tier in (0, 1, 2):
-            return 0.0
+            return None, 0.0
         with self._budget_lock:
             self._check_budget_locked(tier, estimated_cost_usd)
             cost = float(estimated_cost_usd)
-            self._paid_reserved_usd += cost
-            return cost
+            try:
+                handle = self._budget_ledger.reserve(
+                    worker_id,
+                    self._budget_scope_key,
+                    cost,
+                    lease_ttl_s=max(1.0, float(lease_ttl_sec)),
+                )
+            except InsufficientBudgetError as exc:
+                self._sync_budget_snapshot_locked()
+                raise BudgetExhaustedError(
+                    "Paid Tier-3 budget exhausted",
+                    code="BUDGET_EXHAUSTED",
+                    details={
+                        "tier": tier,
+                        "scope_key": self._budget_scope_key,
+                        "estimated_cost_usd": cost,
+                        "reason": str(exc),
+                    },
+                ) from exc
+            self._sync_budget_snapshot_locked()
+            return handle, cost
 
-    def _commit_paid_budget(self, reserved: float) -> None:
-        if reserved <= 0.0:
+    def _commit_paid_budget(
+        self,
+        handle: ReservationHandle | None,
+        actual_cost: float,
+    ) -> None:
+        if handle is None:
             return
         with self._budget_lock:
-            self._paid_reserved_usd = max(0.0, self._paid_reserved_usd - reserved)
-            self._paid_spent_usd += reserved
+            self._budget_ledger.commit(handle.reservation_id, actual_cost)
+            self._sync_budget_snapshot_locked()
 
-    def _refund_paid_budget(self, reserved: float) -> None:
-        if reserved <= 0.0:
+    def _rollback_paid_budget(
+        self,
+        handle: ReservationHandle | None,
+        *,
+        reason: str = "aborted",
+    ) -> None:
+        if handle is None:
             return
         with self._budget_lock:
-            self._paid_reserved_usd = max(0.0, self._paid_reserved_usd - reserved)
+            try:
+                self._budget_ledger.rollback(handle.reservation_id, reason=reason)
+            except ReservationStateError:
+                pass
+            self._sync_budget_snapshot_locked()
 
     def _check_kill_switch(self) -> None:
         if self._kill_switch is not None and self._kill_switch():
@@ -1175,15 +1437,30 @@ class PoolScheduler:
         tier: int,
         fn: Callable[[], T],
         *,
-        estimated_cost_usd: float = 0.0,
+        estimated_cost_usd: float | None = None,
+        input_tokens: int | None = None,
+        output_tokens: int = 0,
         lease_ttl_sec: float = 30.0,
     ) -> T:
         """Execute *fn* under tier semaphore, lease fencing, budget, and circuit controls."""
         self._validate_tier(tier)
         self._check_kill_switch()
         self.check_circuit(app_origin)
-        reserved = self._reserve_paid_budget(tier, estimated_cost_usd)
+        if tier in (0, 1, 2):
+            handle: ReservationHandle | None = None
+            reserved = 0.0
+        else:
+            cost = self._resolve_tier3_cost(
+                estimated_cost_usd, input_tokens, output_tokens
+            )
+            handle, reserved = self._reserve_paid_budget(
+                worker_id,
+                tier,
+                cost,
+                lease_ttl_sec=lease_ttl_sec,
+            )
         committed = False
+        rollback_reason = "aborted"
         is_tier3 = tier == 3
         sem = self._tier3_sem if is_tier3 else self._tier0_2_sem
 
@@ -1205,6 +1482,7 @@ class PoolScheduler:
                 try:
                     result = fn()
                 except BaseException as exc:
+                    rollback_reason = f"exception:{type(exc).__name__}"
                     if isinstance(exc, TerminalUIError) or is_terminal_error(exc):
                         with self._stats_lock:
                             self._terminal_errors += 1
@@ -1212,7 +1490,7 @@ class PoolScheduler:
                     self.record_app_failure(app_origin)
                     raise
                 else:
-                    self._commit_paid_budget(reserved)
+                    self._commit_paid_budget(handle, reserved)
                     committed = True
                     with self._stats_lock:
                         self._total_executions += 1
@@ -1230,9 +1508,13 @@ class PoolScheduler:
                     else:
                         self._tier0_2_in_use -= 1
                 sem.release()
+        except BaseException as exc:
+            if rollback_reason == "aborted":
+                rollback_reason = f"exception:{type(exc).__name__}"
+            raise
         finally:
             if not committed:
-                self._refund_paid_budget(reserved)
+                self._rollback_paid_budget(handle, reason=rollback_reason)
 
     async def aexecute(
         self,
@@ -1241,7 +1523,9 @@ class PoolScheduler:
         tier: int,
         fn: Callable[[], T],
         *,
-        estimated_cost_usd: float = 0.0,
+        estimated_cost_usd: float | None = None,
+        input_tokens: int | None = None,
+        output_tokens: int = 0,
         lease_ttl_sec: float = 30.0,
     ) -> T:
         """Async wrapper running :meth:`execute` in a worker thread."""
@@ -1252,6 +1536,8 @@ class PoolScheduler:
             tier,
             fn,
             estimated_cost_usd=estimated_cost_usd,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
             lease_ttl_sec=lease_ttl_sec,
         )
 
@@ -1315,11 +1601,8 @@ class PoolScheduler:
             total_executions = self._total_executions
             terminal_errors = self._terminal_errors
         with self._budget_lock:
-            paid_budget_usd = self._paid_budget_usd
-            paid_spent_usd = self._paid_spent_usd
-            remaining_paid_budget_usd = max(
-                0.0,
-                self._paid_budget_usd - self._paid_spent_usd - self._paid_reserved_usd,
+            paid_budget_usd, paid_spent_usd, _, remaining_paid_budget_usd = (
+                self._sync_budget_snapshot_locked()
             )
         with self._cb_lock:
             circuit_states = {
@@ -1337,6 +1620,19 @@ class PoolScheduler:
             "paid_budget_usd": paid_budget_usd,
             "paid_spent_usd": paid_spent_usd,
             "remaining_paid_budget_usd": remaining_paid_budget_usd,
+            "budget_backend": "BudgetLedger",
+            "budget_scope_key": self._budget_scope_key,
+            "jev_pricing_model": JEV_MODEL_NAME,
+            "jev_pricing_tier": JEV_PRICING_TIER,
+            "jev_input_usd_per_1m_tokens": JEV_INPUT_USD_PER_MILLION_TOKENS,
+            "jev_output_usd_per_1m_tokens": JEV_OUTPUT_USD_PER_MILLION_TOKENS,
+            "jev_hosted_api": True,
+            "jev_measured_latency_ms": {
+                "text_p50": JEV_MEASURED_TEXT_P50_MS,
+                "vision_p50": JEV_MEASURED_VISION_P50_MS,
+                "vision_p95": JEV_MEASURED_VISION_P95_MS,
+            },
+            "host_headroom": probe_live_host_headroom(),
             "circuit_states": circuit_states,
             "total_executions": total_executions,
             "terminal_errors": terminal_errors,
@@ -1374,9 +1670,28 @@ class PoolScheduler:
                 conn.close()
             except sqlite3.Error:
                 pass
+        if self._owns_budget_ledger:
+            try:
+                self._budget_ledger.close()
+            except Exception:
+                pass
+            if self._budget_temp_dir is not None:
+                self._budget_temp_dir.cleanup()
+                self._budget_temp_dir = None
 
 
 __all__ = [
+    "JEV_MODEL_NAME",
+    "JEV_PRICING_TIER",
+    "JEV_INPUT_USD_PER_MILLION_TOKENS",
+    "JEV_OUTPUT_USD_PER_MILLION_TOKENS",
+    "JEV_MEASURED_TEXT_P50_MS",
+    "JEV_MEASURED_VISION_P50_MS",
+    "JEV_MEASURED_VISION_P95_MS",
+    "DEFAULT_JEV_VISION_INPUT_TOKENS",
+    "DEFAULT_TIER3_ESTIMATED_COST_USD",
+    "estimate_jev_cost_usd",
+    "probe_live_host_headroom",
     "SURFACE_DESKTOP_HDESK",
     "SURFACE_DESKTOP_WATCHABLE_VD",
     "SURFACE_BROWSER_TAB_GROUP",

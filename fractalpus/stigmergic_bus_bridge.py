@@ -765,7 +765,7 @@ class StigmergicBusBridge:
         pool_scheduler: Any,
         element_store: Any,
         *,
-        max_workers: int = 16,
+        max_workers: int | None = None,
         isolate_lane_failures: bool = True,
     ) -> Any:
         """Instantiate a live SwarmChoreographer wired to this bridge."""

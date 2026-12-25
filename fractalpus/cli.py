@@ -1042,6 +1042,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def __getattr__(name: str) -> Any:
+    if name.startswith("__") and name.endswith("__"):
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     cli_mod = _get_cli_mod()
     if name == "_cli_mod":
         return cli_mod

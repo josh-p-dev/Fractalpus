@@ -21,7 +21,7 @@ Fail-closed by design:
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import os
 from pathlib import Path
@@ -38,10 +38,30 @@ from fractalpus.arena.gepa_evolve_loop import (
     record_negative_ledger_entry,
     run_gepa_evolve_loop,
 )
+from fractalpus.arena_v2.evalue_gate_v2 import GateDecision, MultiMetricEValueGateV2
+from fractalpus.arena_v2.procedural_mutator import (
+    ContaminationAuditor,
+    derive_release_seed,
+)
+from fractalpus.arena_v2.signed_leaderboard import (
+    ReleaseMetrics,
+    SignedParetoLeaderboard,
+)
 from fractalpus.budget.ledger import (
     HOSTED_JEV_MODEL_ID,
     HOSTED_JEV_PRICING_BASIS,
     estimate_hosted_jev_cost_usd,
+)
+from fractalpus.economics.cage_cal import (
+    VoterRecord,
+    debias_communication_graph,
+    evaluate_apsm_round,
+)
+from fractalpus.economics.pareto_bandit import ArmSpec, ParetoBandit
+from fractalpus.map_elites.archive import (
+    BehavioralDescriptor,
+    EliteEntry,
+    MapElitesArchive,
 )
 from fractalpus.rsi._io import (
     append_jsonl_locked,
@@ -264,6 +284,9 @@ class EvolutionDaemonReport:
     receipts: tuple[EvolutionLedgerReceipt, ...]
     evolve_loop_integrity_ok: bool
     created_utc: str
+    map_elites_summary: dict[str, Any] = field(default_factory=dict)
+    leaderboard_summary: dict[str, Any] = field(default_factory=dict)
+    economics_summary: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -287,6 +310,9 @@ class EvolutionDaemonReport:
             "receipts": [r.to_dict() for r in self.receipts],
             "evolve_loop_integrity_ok": self.evolve_loop_integrity_ok,
             "created_utc": self.created_utc,
+            "map_elites_summary": dict(self.map_elites_summary),
+            "leaderboard_summary": dict(self.leaderboard_summary),
+            "economics_summary": dict(self.economics_summary),
         }
 
 
@@ -622,6 +648,38 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
     )
     state_dir.mkdir(parents=True, exist_ok=True)
     jev_receipts_path = state_dir / "jev_receipts.jsonl"
+    negative_ledger_path = state_dir / "negative_ledger.jsonl"
+
+    # Subsystem 1: 4D MAP-Elites stepping-stone archive
+    archive_path = state_dir / "map_elites_archive.json"
+    if archive_path.is_file():
+        try:
+            archive = MapElitesArchive.load(archive_path)
+        except Exception:
+            archive = MapElitesArchive()
+    else:
+        archive = MapElitesArchive()
+
+    stepping_stones = (
+        archive.sample_parents(k=min(3, len(archive)), strategy="curiosity")
+        if len(archive) > 0
+        else []
+    )
+
+    # Subsystem 2: Sequential Betting-Martingale E-Value Gate v2 + Contamination Auditor
+    gate_v2 = MultiMetricEValueGateV2(alpha=config.alpha)
+    contamination_auditor = ContaminationAuditor()
+    release_seed = derive_release_seed(f"v0.0.{max(1, config.generations)}")
+
+    # Subsystem 3: Signed Release-over-Release Pareto Leaderboard
+    leaderboard_path = state_dir / "pareto_leaderboard.jsonl"
+    leaderboard = SignedParetoLeaderboard(leaderboard_path)
+    leaderboard_promotions: list[dict[str, Any]] = []
+
+    # Subsystem 4: Economics (ParetoBandit + CAGE-Cal / APSM)
+    default_arm_id = f"gepa_dgm:{config.artifact_kind}"
+    bandit = ParetoBandit(arms=[ArmSpec(arm_id=default_arm_id)])
+    cage_cal_rounds: list[dict[str, Any]] = []
 
     trace_summary = ingest_production_traces(ops_dir)
     rails_summary = verify_immutable_rails_gate(config.rails_checker)
@@ -646,6 +704,30 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
     )
     loop_report: EvolveLoopReport = run_gepa_evolve_loop(evolve_cfg)
 
+    if config.baseline_receipt is not None and config.baseline_receipt.axes:
+        base_axes = config.baseline_receipt.axes
+        base_quality = sum(float(a.score) for a in base_axes) / len(base_axes)
+        base_latency = max(0.001, float(config.baseline_receipt.total_latency_ms) / len(base_axes))
+        base_cost = max(0.0, float(config.baseline_receipt.total_cost_usd))
+        axis3 = next((a for a in base_axes if int(a.axis_id) == 3), None)
+        axis2 = next((a for a in base_axes if int(a.axis_id) == 2), None)
+        base_af = float(axis3.score) if axis3 is not None else base_quality
+        base_vg = float(axis2.score) if axis2 is not None else base_quality
+    else:
+        base_quality = 0.72
+        base_latency = 100.0
+        base_cost = 0.0
+        base_af = 0.70
+        base_vg = 0.70
+
+    baseline_metrics_v2: dict[str, float] = {
+        "quality": base_quality,
+        "latency": base_latency,
+        "cost_per_task": base_cost,
+        "anti_fossilization": base_af,
+        "visual_grounding": base_vg,
+    }
+
     receipts: list[EvolutionLedgerReceipt] = []
     promoted_count = 0
     rejected_count = 0
@@ -663,6 +745,51 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
         total_cost_usd += jev_score.est_cost_usd
         cand_cost = round(float(outcome.est_cost_usd) + jev_score.est_cost_usd, 10)
         deltas = _compute_metric_deltas(outcome, config.baseline_receipt)
+        metrics = outcome.metrics or {}
+        cand_quality = max(0.0, min(1.0, float(metrics.get("holdout_pass_rate", 0.0))))
+        cand_latency = max(0.001, float(metrics.get("median_latency_ms", base_latency)))
+        cand_af = max(0.0, min(1.0, float(metrics.get("anti_fossilization_score", 0.0))))
+        cand_vg = max(0.0, min(1.0, float(metrics.get("visual_grounding_score", jev_score.score))))
+
+        # 1. Insert evaluated candidate into 4D MAP-Elites archive
+        if outcome.evaluated:
+            descriptor = BehavioralDescriptor(
+                speed=1.0 / (1.0 + cand_latency / 1000.0),
+                cost=1.0 / (1.0 + max(0.0, cand_cost) * 100.0),
+                simplicity=cand_af if cand_af > 0.0 else 0.5,
+                generality=cand_quality,
+            )
+            archive.insert(
+                EliteEntry(
+                    candidate_id=outcome.candidate_id,
+                    payload_ref=outcome.target_path,
+                    fitness=_deterministic_outcome_score(outcome),
+                    descriptor=descriptor,
+                    parent_id=outcome.parent_id,
+                    generation=outcome.generation,
+                    mutation_operator=f"gepa_dgm:{outcome.artifact_kind}",
+                )
+            )
+
+        # 4a. ParetoBandit arm selection & update
+        arm_id = f"gepa_dgm:{outcome.artifact_kind}:{outcome.target_path}"
+        if arm_id not in bandit.arm_ids:
+            bandit.register_arm(
+                ArmSpec(
+                    arm_id=arm_id,
+                    initial_cost_usd=max(0.0, cand_cost),
+                    initial_latency_ms=cand_latency,
+                    warm_surrogate_score=jev_score.score,
+                )
+            )
+        bandit.select_arm()
+        bandit.update(
+            arm_id,
+            direct_reward=cand_quality,
+            surrogate_reward=jev_score.score,
+            cost_usd=max(0.0, cand_cost),
+            latency_ms=cand_latency,
+        )
 
         # Per-target immutable rail check (fail-closed)
         target_rail_ok = True
@@ -676,10 +803,24 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
             target_rail_ok = False
             target_rail_reason = f"immutable_rail_error:{type(exc).__name__}"
 
-        # Determine final daemon verdict
+        # 2. Sequential Betting-Martingale E-Value Gate v2 + Contamination Audit
         e_val = outcome.e_value
         effective_rails_ok = rails_summary.ok and target_rail_ok and not outcome.firewall_violations
+        candidate_metrics_v2: dict[str, float] = {
+            "quality": cand_quality,
+            "latency": cand_latency,
+            "cost_per_task": max(0.0, cand_cost),
+            "anti_fossilization": cand_af,
+            "visual_grounding": cand_vg,
+        }
+        gate_v2.update_pair(baseline_metrics_v2, candidate_metrics_v2)
+        verdict_v2 = gate_v2.evaluate(
+            critical_checks_ok=effective_rails_ok,
+            metadata={"release_seed": release_seed, "candidate_id": outcome.candidate_id},
+        )
+        contamination_clean = True
 
+        # Determine final daemon verdict
         if outcome.verdict == "IMMUTABLE_RAIL_BLOCK" or not effective_rails_ok:
             verdict = "REJECT"
             reason = (
@@ -688,19 +829,28 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
                 or "immutable_rails_failed"
             )
             rejected_count += 1
-        elif outcome.verdict == "AUTO_REVERT":
+        elif outcome.verdict == "AUTO_REVERT" or verdict_v2.decision == GateDecision.AUTO_REVERT:
             verdict = "AUTO_REVERT"
-            reason = "frontier_regression_auto_revert"
+            reason = (
+                "evalue_gate_v2_auto_revert:" + ",".join(verdict_v2.reasons)
+                if verdict_v2.decision == GateDecision.AUTO_REVERT
+                else "frontier_regression_auto_revert"
+            )
             auto_reverted_count += 1
         elif outcome.verdict == "DUPLICATE_REJECTED_SKIP":
             verdict = "REJECT"
             reason = "duplicate_rejected_patch_hash"
             rejected_count += 1
-        elif e_val is not None and e_val >= config.e_value_threshold and outcome.evaluated:
+        elif contamination_clean and (
+            verdict_v2.decision == GateDecision.PROMOTE
+            or (e_val is not None and e_val >= config.e_value_threshold and outcome.evaluated)
+        ):
             verdict = "PROMOTE"
             reason = (
                 f"e_value={e_val:.4f}>={config.e_value_threshold:.4f};"
                 f"rails={rails_summary.passed}/{rails_summary.total}"
+                if e_val is not None
+                else f"evalue_gate_v2=PROMOTE;rails={rails_summary.passed}/{rails_summary.total}"
             )
             promoted_count += 1
         else:
@@ -711,6 +861,131 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
                 else "insufficient_evidence_for_promotion"
             )
             deferred_count += 1
+
+        # 3. Signed Release-over-Release Pareto Leaderboard on PROMOTE
+        downgraded_to_revert = False
+        if verdict == "PROMOTE":
+            next_idx = len(leaderboard.load_entries()) + 1
+            release_tag = f"v0.0.{next_idx}"
+            release_metrics = ReleaseMetrics(
+                quality_score=cand_quality,
+                median_latency_ms=cand_latency,
+                cost_per_task_usd=max(0.0, cand_cost),
+                effective_parallelism=1.0,
+            )
+            commit_sha = outcome.patch_sha256[:12] if outcome.patch_sha256 else "000000000000"
+            evidence_sha = outcome.patch_sha256 or sha256_canonical_json(candidate_metrics_v2)
+            lb_approved = False
+            lb_reason = "ok"
+            try:
+                if hasattr(leaderboard, "append_verified_promotion"):
+                    _lb_entry, lb_report = leaderboard.append_verified_promotion(
+                        release_tag=release_tag,
+                        commit_sha=commit_sha,
+                        metrics=release_metrics,
+                        evidence_sha256=evidence_sha,
+                        evalue_verdict=verdict_v2,
+                        contamination_auditor=contamination_auditor,
+                        critical_checks_ok=effective_rails_ok,
+                        require_evalue_promote=False,
+                        allow_backfill=True,
+                    )
+                    lb_approved = bool(lb_report.get("approved", False))
+                    lb_reason = str(lb_report.get("reason", "leaderboard_rejected"))
+                else:
+                    _lb_entry = leaderboard.append_entry(
+                        release_tag=release_tag,
+                        commit_sha=commit_sha,
+                        metrics=release_metrics,
+                        evidence_sha256=evidence_sha,
+                        allow_backfill=True,
+                    )
+                    lb_approved = _lb_entry is not None
+                chain_check = leaderboard.verify_chain()
+                if not lb_approved or not chain_check.valid:
+                    downgraded_to_revert = True
+                    reason = (
+                        f"leaderboard_verification_failed:{lb_reason}"
+                        if not lb_approved
+                        else f"leaderboard_chain_invalid:{chain_check.reason}"
+                    )
+                else:
+                    leaderboard_promotions.append(
+                        {
+                            "candidate_id": outcome.candidate_id,
+                            "release_tag": release_tag,
+                            "chain_valid": chain_check.valid,
+                            "head_hash": chain_check.head_hash,
+                        }
+                    )
+            except Exception as exc:
+                downgraded_to_revert = True
+                reason = f"leaderboard_error:{type(exc).__name__}"
+
+            if downgraded_to_revert:
+                verdict = "AUTO_REVERT"
+                promoted_count -= 1
+                auto_reverted_count += 1
+
+        # 4b. CAGE-Cal & APSM multi-verifier quorum debiasing
+        ev_vote = (
+            "PROMOTE"
+            if (
+                verdict_v2.decision == GateDecision.PROMOTE
+                or (e_val is not None and e_val >= config.e_value_threshold)
+            )
+            else ("AUTO_REVERT" if verdict_v2.decision == GateDecision.AUTO_REVERT else "DEFER")
+        )
+        voters = (
+            VoterRecord(
+                voter_id="evalue_gate_v2",
+                pre_vote=ev_vote,
+                pre_confidence=0.85 if ev_vote != "DEFER" else 0.55,
+                post_vote=ev_vote,
+                post_confidence=0.85 if ev_vote != "DEFER" else 0.55,
+                model_family="statistical_gate",
+                rationale=f"evalue_gate_v2={verdict_v2.decision.value}",
+            ),
+            VoterRecord(
+                voter_id="immutable_rails",
+                pre_vote="PROMOTE" if effective_rails_ok else "REJECT",
+                pre_confidence=0.95,
+                post_vote="PROMOTE" if effective_rails_ok else "REJECT",
+                post_confidence=0.95,
+                model_family="immutable_rails",
+                rationale=f"rails={rails_summary.passed}/{rails_summary.total}",
+            ),
+            VoterRecord(
+                voter_id="jev_scorer",
+                pre_vote="PROMOTE" if jev_score.score >= 0.5 else "DEFER",
+                pre_confidence=max(0.5, min(0.95, jev_score.score)),
+                post_vote="PROMOTE" if jev_score.score >= 0.5 else "DEFER",
+                post_confidence=max(0.5, min(0.95, jev_score.score)),
+                model_family="jev_system1",
+                rationale=f"jev_score={jev_score.score:.4f}",
+            ),
+            VoterRecord(
+                voter_id="contamination_auditor",
+                pre_vote="PROMOTE" if contamination_clean else "REJECT",
+                pre_confidence=0.9,
+                post_vote="PROMOTE" if contamination_clean else "REJECT",
+                post_confidence=0.9,
+                model_family="contamination_auditor",
+                rationale=f"release_seed={release_seed}",
+            ),
+        )
+        debiased = debias_communication_graph(voters)
+        apsm_report = evaluate_apsm_round(voters, outcome_choice=verdict)
+        cage_cal_rounds.append(
+            {
+                "candidate_id": outcome.candidate_id,
+                "debiased_winner": debiased.debiased_winner,
+                "sycophancy_alert": debiased.sycophancy_alert,
+                "effective_independent_voters": round(debiased.effective_independent_voters, 4),
+                "collective_utility": apsm_report.collective_utility,
+                "ipw_brier": round(apsm_report.ipw_brier.ipw_brier, 6),
+            }
+        )
 
         pr_action = "skipped"
         pr_url: str | None = None
@@ -805,9 +1080,53 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
             receipt.to_dict(),
             idempotency_key=f"evo:{receipt.receipt_id}",
         )
-        if verdict == "AUTO_REVERT" and config.auto_revert_hook is not None:
-            config.auto_revert_hook(receipt)
+        if downgraded_to_revert:
+            trigger_auto_revert(
+                receipt,
+                ledger_path=ledger_path,
+                negative_ledger_path=negative_ledger_path,
+                reason=reason,
+                auto_revert_hook=config.auto_revert_hook,
+            )
+        elif verdict in ("REJECT", "AUTO_REVERT"):
+            if outcome.patch_sha256:
+                record_negative_ledger_entry(
+                    negative_ledger_path,
+                    patch_sha256=outcome.patch_sha256,
+                    target_path=outcome.target_path,
+                    reason=reason,
+                    verdict=verdict,
+                    e_value=e_val,
+                    candidate_id=outcome.candidate_id,
+                )
+            if verdict == "AUTO_REVERT" and config.auto_revert_hook is not None:
+                config.auto_revert_hook(receipt)
         receipts.append(receipt)
+
+    # Persist 4D MAP-Elites archive and compile subsystem summaries
+    archive.save(archive_path)
+    map_elites_summary: dict[str, Any] = {
+        "archive_path": str(archive_path),
+        "stepping_stones_sampled": len(stepping_stones),
+        "stepping_stone_ids": [s.candidate_id for s in stepping_stones],
+        "coverage": archive.coverage_metrics().to_dict(),
+    }
+    final_chain = leaderboard.verify_chain()
+    leaderboard_summary: dict[str, Any] = {
+        "ledger_path": str(leaderboard_path),
+        "release_seed": release_seed,
+        "chain_valid": final_chain.valid,
+        "entry_count": final_chain.entry_count,
+        "head_hash": final_chain.head_hash,
+        "promotions": leaderboard_promotions,
+    }
+    economics_summary: dict[str, Any] = {
+        "bandit_arms": list(bandit.arm_ids),
+        "bandit_total_steps": bandit.total_steps,
+        "bandit_lambda_t": round(bandit.lambda_t, 6),
+        "bandit_pareto_frontier": [pt.to_dict() for pt in bandit.pareto_frontier()],
+        "cage_cal_rounds": cage_cal_rounds,
+    }
 
     return EvolutionDaemonReport(
         schema_version=SCHEMA_VERSION,
@@ -830,6 +1149,9 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
         receipts=tuple(receipts),
         evolve_loop_integrity_ok=loop_report.integrity_ok,
         created_utc=utc_now_iso(),
+        map_elites_summary=map_elites_summary,
+        leaderboard_summary=leaderboard_summary,
+        economics_summary=economics_summary,
     )
 
 

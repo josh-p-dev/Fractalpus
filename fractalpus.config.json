@@ -73,8 +73,6 @@
     "yellow_context_pct": 0.25,
     "red_context_pct": 0.4,
     "context_window_tokens": 1000000,
-    "yellow_age_hours": 1.0,
-    "red_age_hours": 2.0,
     "yellow_transcript_mb": 1.0,
     "red_transcript_mb": 2.5,
     "pcp_rotation_compactions": 1,
@@ -155,7 +153,6 @@
     "sniper_max_files": 20
   },
   "adaptive_topology": {
-    "sniper_max_files": 20,
     "direct_l1_cos_ops": true
   },
   "planning": {
@@ -341,19 +338,39 @@
   "peer_reviewers": {
     "max_passes_per_pr": 1,
     "skip_trivial_under_files": 4,
-    "auto_leverage_when_enabled": true,
-    "codex": {
-      "enabled": false,
-      "cli": "codex",
-      "default_model": "gpt-5.3-codex",
-      "effort": "auto"
-    },
-    "claude_code": {
-      "enabled": false,
-      "cli": "claude",
-      "default_model": "claude-opus-4-6",
-      "effort": "auto"
-    }
+    "auto_leverage_when_enabled": true
+  },
+  "autopilot": {
+    "enabled": true,
+    "merge_train_v2": true,
+    "heartbeat_supervisor": true,
+    "ci_triage_v2": true,
+    "cerebellum_daemon": true
+  },
+  "stigmergic_board": {
+    "enabled": true,
+    "path": ".ops/stigmergic_board.jsonl",
+    "default_ttl_hours": 24
+  },
+  "merkle_provenance": {
+    "enabled": true,
+    "path": ".ops/merkle_provenance.jsonl",
+    "verify_on_done": true
+  },
+  "bon_mav": {
+    "enabled": true,
+    "pr_verify_gate": true,
+    "neuro_pbt": true,
+    "epistemic_calibration": true,
+    "visual_pr_reflex": true
+  },
+  "evolution": {
+    "enabled": true,
+    "e_value_threshold": 20.0,
+    "map_elites": true,
+    "sleep_autophagy": true,
+    "immune_loop": true,
+    "signed_leaderboard": true
   },
   "constraints": []
 }

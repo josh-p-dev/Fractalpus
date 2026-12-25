@@ -1,7 +1,17 @@
 """DONE.json honesty ladder, telemetry, and Astra pass-1 validation helpers."""
 from __future__ import annotations
 
-from ._shared import *  # noqa: F401,F403
+from datetime import datetime, timezone
+import json
+import pathlib
+import re
+from typing import Any
+
+from ._shared import (
+    VALID_DELEGATION_MODES,
+    VALID_VERIFICATION_TIERS,
+    get_org_bus,
+)
 from org_bus_supervisor import _read_json_dict_quiet
 
 
@@ -137,6 +147,362 @@ def _collect_runtime_path_hints(data: dict[str, Any], sibling_card: pathlib.Path
     return list(dict.fromkeys(hints))
 
 
+def _resolve_merkle_ledger_path(
+    path: pathlib.Path,
+    data: dict[str, Any],
+) -> pathlib.Path | None:
+    """Resolve the Merkle provenance ledger path in deterministic priority order."""
+    candidates: list[pathlib.Path] = []
+    explicit = data.get("merkle_provenance_path")
+    if _is_nonempty_str(explicit):
+        candidates.append(pathlib.Path(str(explicit).strip()))
+    candidates.append(path.parent / ".ops" / "merkle_provenance.jsonl")
+    sibling_card = path.parent / "pcp_card.json"
+    if sibling_card.is_file():
+        card = _read_json_dict_quiet(sibling_card)
+        if card is not None and _is_nonempty_str(card.get("workspace_root")):
+            candidates.append(
+                pathlib.Path(str(card["workspace_root"]).strip())
+                / ".ops"
+                / "merkle_provenance.jsonl"
+            )
+    candidates.append(pathlib.Path.cwd() / ".ops" / "merkle_provenance.jsonl")
+
+    seen: set[str] = set()
+    for candidate in candidates:
+        key = str(candidate)
+        if key in seen:
+            continue
+        seen.add(key)
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _assess_merkle_provenance(
+    path: pathlib.Path,
+    data: dict[str, Any],
+) -> tuple[dict[str, Any], str | None]:
+    """Verify Merkle provenance ledger if present; fast-exit when absent."""
+    ledger_path = _resolve_merkle_ledger_path(path, data)
+    if ledger_path is None:
+        return (
+            {
+                "status": "absent",
+                "verified": None,
+                "path": None,
+                "entry_count": 0,
+                "merkle_root": None,
+            },
+            None,
+        )
+    try:
+        from fractalpus.merkle_provenance.verifier import verify_ledger_file
+    except Exception as exc:
+        return (
+            {
+                "status": "unavailable",
+                "verified": None,
+                "path": str(ledger_path),
+                "entry_count": 0,
+                "merkle_root": None,
+                "reason": f"verifier_import_failed:{type(exc).__name__}",
+            },
+            None,
+        )
+
+    try:
+        audit = verify_ledger_file(ledger_path)
+    except Exception as exc:
+        reason = f"verifier_error:{type(exc).__name__}: {exc}"
+        return (
+            {
+                "status": "tampered",
+                "verified": False,
+                "path": str(ledger_path),
+                "entry_count": 0,
+                "merkle_root": None,
+                "failure_seq": None,
+                "reason": reason,
+                "error": reason,
+            },
+            f"merkle_provenance verification failed (failure_seq=None): {reason}",
+        )
+
+    if audit.valid:
+        return (
+            {
+                "status": "verified",
+                "verified": True,
+                "path": str(ledger_path),
+                "entry_count": audit.entry_count,
+                "merkle_root": audit.merkle_root,
+                "reason": audit.reason,
+            },
+            None,
+        )
+
+    warning = (
+        f"merkle_provenance verification failed "
+        f"(failure_seq={audit.failure_seq}): {audit.reason}"
+    )
+    return (
+        {
+            "status": "tampered",
+            "verified": False,
+            "path": str(ledger_path),
+            "entry_count": audit.entry_count,
+            "merkle_root": audit.merkle_root,
+            "failure_seq": audit.failure_seq,
+            "reason": audit.reason,
+            "error": audit.reason,
+        },
+        warning,
+    )
+
+
+def _extract_optional_probability(mapping: dict[str, Any], keys: tuple[str, ...]) -> float | None:
+    for key in keys:
+        if key not in mapping or mapping[key] is None:
+            continue
+        val = mapping[key]
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            continue
+        fval = float(val)
+        if 0.0 <= fval <= 1.0:
+            return fval
+    return None
+
+
+def _extract_optional_bool(mapping: dict[str, Any], keys: tuple[str, ...]) -> bool | None:
+    for key in keys:
+        if key not in mapping or mapping[key] is None:
+            continue
+        val = mapping[key]
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, int) and val in (0, 1):
+            return bool(val)
+    return None
+
+
+def _assess_epistemic_calibration(data: dict[str, Any]) -> dict[str, Any]:
+    """Compute Brier score and ColMAD weight when confidence & outcome are provided."""
+    cal_dict = data.get("calibration") if isinstance(data.get("calibration"), dict) else {}
+    confidence = _extract_optional_probability(cal_dict, ("confidence", "predicted_prob"))
+    if confidence is None:
+        confidence = _extract_optional_probability(data, ("confidence", "predicted_prob"))
+
+    actual_defect = _extract_optional_bool(
+        cal_dict, ("actual_defect", "defect_observed", "outcome")
+    )
+    if actual_defect is None:
+        actual_defect = _extract_optional_bool(
+            data, ("actual_defect", "defect_observed", "outcome")
+        )
+
+    if confidence is None or actual_defect is None:
+        return {
+            "status": "not_provided",
+            "brier_score": None,
+            "confidence": None,
+            "actual_defect": None,
+            "colmad_weight": None,
+        }
+
+    try:
+        from fractalpus.calibration.brier_tracker import (
+            CalibrationOutcome,
+            evaluate_persona,
+        )
+    except Exception:
+        brier = round((confidence - (1.0 if actual_defect else 0.0)) ** 2, 6)
+        return {
+            "status": "scored",
+            "brier_score": brier,
+            "confidence": confidence,
+            "actual_defect": actual_defect,
+            "colmad_weight": None,
+        }
+
+    persona_raw = cal_dict.get("persona") or data.get("role") or "agent"
+    persona = str(persona_raw).strip() or "agent"
+    raw_verdict = str(cal_dict.get("verdict") or "").strip().lower()
+    verdict = raw_verdict if raw_verdict in {"pass", "block", "warn"} else (
+        "block" if confidence >= 0.5 else "pass"
+    )
+    raw_ts = data.get("completed_utc")
+    ts = (
+        str(raw_ts).strip()
+        if _is_valid_iso_utc(raw_ts)
+        else datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    )
+    outcome = CalibrationOutcome(
+        persona=persona,
+        predicted_prob=confidence,
+        actual_defect=actual_defect,
+        verdict=verdict,
+        timestamp_utc=ts,
+    )
+    report = evaluate_persona(persona, [outcome])
+    return {
+        "status": "scored",
+        "brier_score": report.brier_score,
+        "confidence": confidence,
+        "actual_defect": actual_defect,
+        "colmad_weight": report.colmad_weight,
+    }
+
+
+def _coerce_text_snippet(val: Any) -> str:
+    if _is_nonempty_str(val):
+        return str(val).strip()
+    if isinstance(val, list):
+        parts = [str(item).strip() for item in val if _is_nonempty_str(item)]
+        return "\n".join(parts)
+    if isinstance(val, dict) and val:
+        try:
+            return json.dumps(val, sort_keys=True)
+        except Exception:
+            return str(val)
+    return ""
+
+
+def _assess_dual_blade(
+    path: pathlib.Path,
+    data: dict[str, Any],
+    deliv_path: pathlib.Path | None,
+) -> tuple[dict[str, Any], str | None]:
+    """Run offline Dual-Blade epistemic scoring against DONE.json fields."""
+    plan_parts = [
+        _coerce_text_snippet(data.get(k))
+        for k in ("summary", "goal", "notes")
+    ]
+    plan_text = "\n".join(p for p in plan_parts if p)
+
+    review_parts = [
+        _coerce_text_snippet(data.get(k))
+        for k in ("verification", "evidence", "receipts")
+    ]
+    if deliv_path is not None and deliv_path.is_file():
+        try:
+            deliv_text = deliv_path.read_text(encoding="utf-8-sig", errors="replace")
+            leading = [ln.strip() for ln in deliv_text.splitlines() if ln.strip()][:25]
+            if leading:
+                review_parts.append("\n".join(leading))
+        except OSError:
+            pass
+    review_text = "\n".join(r for r in review_parts if r)
+
+    try:
+        from fractalpus.calibration.dual_blade_scorer import evaluate_dual_blade
+    except Exception as exc:
+        return (
+            {
+                "verdict": "UNAVAILABLE",
+                "passed": None,
+                "sandbagging_score": None,
+                "rubber_stamp_score": None,
+                "nitpick_theater_score": None,
+                "findings_count": 0,
+                "evaluation_source": f"unavailable:{type(exc).__name__}",
+            },
+            None,
+        )
+
+    outcomes_path = path.parent / ".ops" / "calibration_outcomes.jsonl"
+    report = evaluate_dual_blade(
+        plan_text,
+        review_text,
+        live_jev=False,
+        outcomes_path=outcomes_path,
+        done_payload=data,
+    )
+    summary = {
+        "verdict": report.verdict.value,
+        "passed": report.verdict.value == "PASS",
+        "sandbagging_score": report.blade_one.sandbagging_score,
+        "rubber_stamp_score": report.blade_two.rubber_stamp_score,
+        "nitpick_theater_score": report.blade_two.nitpick_theater_score,
+        "findings_count": len(report.blade_one.findings) + len(report.blade_two.findings),
+        "evaluation_source": report.evaluation_source,
+    }
+    warning: str | None = None
+    if report.verdict.value != "PASS" and (bool(plan_text.strip()) or bool(review_text.strip())):
+        warning = (
+            f"dual_blade verdict is {report.verdict.value} "
+            f"(sandbagging={report.blade_one.sandbagging_score:.2f}, "
+            f"rubber_stamp={report.blade_two.rubber_stamp_score:.2f}, "
+            f"nitpick_theater={report.blade_two.nitpick_theater_score:.2f})."
+        )
+    return summary, warning
+
+
+def _summarize_pr_verify_entry(val: Any) -> dict[str, Any]:
+    """Normalize a single pre-PR verification field (pr_verify_receipt, bon_mav, neuro_pbt)."""
+    if val is None:
+        return {"present": False, "status": "absent"}
+    if isinstance(val, bool):
+        return {"present": True, "status": "passed" if val else "blocked", "passed": val}
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return {"present": False, "status": "absent"}
+        low = s.lower()
+        if low in {"pass", "passed", "ok", "verified", "green"}:
+            return {"present": True, "status": "passed", "passed": True}
+        if low in {"block", "blocked", "fail", "failed", "error", "red"}:
+            return {"present": True, "status": "blocked", "passed": False}
+        return {"present": True, "status": "present", "receipt": s}
+    if isinstance(val, dict):
+        if not val:
+            return {"present": False, "status": "absent"}
+        passed_val = val.get("passed")
+        raw_status = str(
+            val.get("status") or val.get("verdict") or val.get("outcome") or ""
+        ).strip().lower()
+        if isinstance(passed_val, bool):
+            norm_status = "passed" if passed_val else "blocked"
+        elif raw_status in {"pass", "passed", "ok", "verified", "green"}:
+            norm_status = "passed"
+            passed_val = True
+        elif raw_status in {"block", "blocked", "fail", "failed", "error", "red"}:
+            norm_status = "blocked"
+            passed_val = False
+        else:
+            norm_status = raw_status or "present"
+            passed_val = None
+        return {
+            "present": True,
+            "status": norm_status,
+            "passed": passed_val,
+        }
+    return {"present": True, "status": "present"}
+
+
+def _assess_pr_verification(data: dict[str, Any]) -> dict[str, Any]:
+    """Summarize optional pr_verify_receipt, bon_mav, and neuro_pbt fields in DONE.json."""
+    field_names = ("pr_verify_receipt", "bon_mav", "neuro_pbt")
+    fields: dict[str, dict[str, Any]] = {
+        name: _summarize_pr_verify_entry(data.get(name))
+        for name in field_names
+    }
+    present = [info for info in fields.values() if info["present"]]
+    if not present:
+        overall = "absent"
+    elif any(info["status"] == "blocked" for info in present):
+        overall = "blocked"
+    elif all(info["status"] == "passed" for info in present):
+        overall = "passed"
+    else:
+        overall = "present"
+    return {
+        "status": overall,
+        "present_count": len(present),
+        "fields": fields,
+    }
+
+
 def assess_done_honesty(path: pathlib.Path, data: dict[str, Any]) -> dict[str, Any]:
     """Compute non-fatal honesty ladder warnings and signal_first score for DONE.json."""
     warnings: list[str] = []
@@ -183,6 +549,17 @@ def assess_done_honesty(path: pathlib.Path, data: dict[str, Any]) -> dict[str, A
                 "(git SHA, diff stat, test output, exit code, or artifact path)."
             )
 
+    merkle_info, merkle_warn = _assess_merkle_provenance(path, data)
+    if merkle_warn:
+        warnings.append(merkle_warn)
+
+    epistemic_cal = _assess_epistemic_calibration(data)
+    dual_blade_info, dual_blade_warn = _assess_dual_blade(path, data, deliv_path)
+    if dual_blade_warn:
+        warnings.append(dual_blade_warn)
+
+    pr_verification = _assess_pr_verification(data)
+
     honesty_score = {
         "verification_tier": norm_tier or None,
         "activated_live": activated_live,
@@ -191,6 +568,10 @@ def assess_done_honesty(path: pathlib.Path, data: dict[str, Any]) -> dict[str, A
         "leading_receipt_categories": sig_info["receipt_categories"],
         "leading_receipt_count": len(sig_info["receipt_categories"]),
         "theater_phrase_hits": sig_info["theater_hits"],
+        "merkle_provenance": merkle_info,
+        "epistemic_calibration": epistemic_cal,
+        "dual_blade": dual_blade_info,
+        "pr_verification": pr_verification,
         "warning_count": len(warnings),
     }
     return {

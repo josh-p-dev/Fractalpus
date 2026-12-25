@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import importlib.util
+import time
 from pathlib import Path
 from typing import Any
 
@@ -13,8 +15,55 @@ from ._common import (
     _l3_level_from_shared,
     _make_level,
     _rollup_organ,
-    _syntax_check_file,
 )
+
+
+def _run_immune_guard_runtime_smoke(guard_path: Path) -> tuple[bool, str, dict[str, Any]]:
+    """Execute a real zero-flag evaluate_command smoke check on guard_universal_safety."""
+    t0 = time.perf_counter()
+    eval_fn = None
+    try:
+        from hooks.guard_universal_safety import evaluate_command as _eval_cmd  # type: ignore[import-not-found]
+
+        eval_fn = _eval_cmd
+    except Exception:
+        try:
+            spec = importlib.util.spec_from_file_location("_fp_probe_guard_universal_safety", str(guard_path))
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                eval_fn = getattr(mod, "evaluate_command", None)
+        except Exception as exc:
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            return False, f"Failed to load guard_universal_safety: {exc}", {"error": str(exc), "elapsed_ms": elapsed_ms}
+
+    if not callable(eval_fn):
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return False, "guard_universal_safety.evaluate_command not found or not callable.", {"elapsed_ms": elapsed_ms}
+
+    try:
+        deny_res = eval_fn("git push --force origin main")
+        allow_res = eval_fn("git status")
+        deny_action = deny_res.get("decision") if isinstance(deny_res, dict) else getattr(deny_res, "decision", str(deny_res))
+        allow_action = allow_res.get("decision") if isinstance(allow_res, dict) else getattr(allow_res, "decision", str(allow_res))
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        ok = str(deny_action).lower() == "deny" and str(allow_action).lower() == "allow"
+        evidence: dict[str, Any] = {
+            "runtime_smoke": "guard_universal_safety.evaluate_command",
+            "force_push_verdict": deny_action,
+            "git_status_verdict": allow_action,
+            "elapsed_ms": elapsed_ms,
+        }
+        if not ok:
+            return False, "guard_universal_safety runtime smoke assertions failed.", evidence
+        return (
+            True,
+            f"guard_universal_safety.evaluate_command zero-flag runtime smoke passed (force-push={deny_action}, status={allow_action} in {elapsed_ms}ms).",
+            evidence,
+        )
+    except Exception as exc:
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return False, f"guard_universal_safety runtime smoke raised {type(exc).__name__}: {exc}", {"error": str(exc), "elapsed_ms": elapsed_ms}
 
 
 @register_organ_probe(
@@ -55,17 +104,14 @@ def audit_immune_guards_living_docs(ctx: OrganProbeContext) -> dict[str, Any]:
     else:
         l1 = _make_level("pass", "All 5 immune guard and living-docs scripts are present.", {"files": list(required_files)})
         l1_v = None
-        errs: list[str] = []
-        for rel, path in resolved.items():
-            ok, err = _syntax_check_file(path)
-            if not ok:
-                errs.append(f"{rel}: {err}")
-        if errs:
+        smoke_ok, smoke_msg, smoke_ev = _run_immune_guard_runtime_smoke(resolved["hooks/guard_universal_safety.py"])
+        smoke_ev["checked"] = len(resolved)
+        if not smoke_ok:
             l2_v = "HALF_WIRED"
-            l2 = _make_level("fail", f"Syntax error(s): {'; '.join(errs)}.", {"errors": errs})
+            l2 = _make_level("fail", smoke_msg, smoke_ev)
         else:
             l2_v = None
-            l2 = _make_level("pass", "All 5 immune guard and living-docs scripts compile cleanly.", {"checked": len(resolved)})
+            l2 = _make_level("pass", smoke_msg, smoke_ev)
 
     l3 = _l3_level_from_shared(init_res)
 

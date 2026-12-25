@@ -18,11 +18,23 @@ import os
 import re
 import statistics
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from fractalpus.arena_v2.evalue_gate_v2 import (
+    GateDecision,
+    GateVerdictReceipt,
+    MultiMetricEValueGateV2,
+)
+from fractalpus.arena_v2.procedural_mutator import (
+    ContaminationAuditor,
+    MutatedHoldoutInstance,
+    OverlapReport,
+    derive_release_seed,
+)
 
 GENESIS_HASH = "GENESIS"
 SCHEMA_VERSION = "1.0"
@@ -465,6 +477,143 @@ class SignedParetoLeaderboard:
         entries.append(final_entry)
         self._persist_entries_atomic(entries)
         return final_entry
+
+    def append_verified_promotion(
+        self,
+        *,
+        release_tag: str,
+        commit_sha: str,
+        metrics: ReleaseMetrics,
+        evidence_sha256: str,
+        baseline_metrics: Mapping[str, float] | None = None,
+        candidate_metrics: Mapping[str, float] | None = None,
+        evalue_gate: MultiMetricEValueGateV2 | None = None,
+        evalue_verdict: GateVerdictReceipt | None = None,
+        prev_holdouts: Sequence[MutatedHoldoutInstance] = (),
+        new_holdouts: Sequence[MutatedHoldoutInstance] = (),
+        overlap_threshold: float = 0.35,
+        contamination_auditor: ContaminationAuditor | None = None,
+        critical_checks_ok: bool = True,
+        require_evalue_promote: bool = False,
+        evidence_class: str = "sandbox_verified",
+        recorded_utc: str | None = None,
+        allow_backfill: bool = False,
+        signing_key: str | None = None,
+    ) -> tuple[SignedLeaderboardEntry | None, dict[str, Any]]:
+        """Gate a release promotion via E-Value Gate v2 and ContaminationAuditor before appending."""
+        release_seed = derive_release_seed(release_tag)
+
+        if evalue_verdict is not None:
+            verdict = evalue_verdict
+        else:
+            gate = (
+                evalue_gate
+                if evalue_gate is not None
+                else MultiMetricEValueGateV2()
+            )
+            if baseline_metrics is not None and candidate_metrics is not None:
+                gate.update_pair(baseline_metrics, candidate_metrics)
+            verdict = gate.evaluate(critical_checks_ok=critical_checks_ok)
+
+        auditor = (
+            contamination_auditor
+            if contamination_auditor is not None
+            else ContaminationAuditor()
+        )
+        overlap: OverlapReport | None = None
+        if prev_holdouts and new_holdouts:
+            overlap = auditor.measure_overlap(
+                prev_holdouts,
+                new_holdouts,
+                threshold=overlap_threshold,
+            )
+        contamination_novel = True if overlap is None else bool(overlap.novel)
+        overlap_max_jaccard = overlap.max_jaccard if overlap is not None else 0.0
+
+        def _build_report(
+            *,
+            approved: bool,
+            reason: str,
+            chain_valid: bool | None,
+            entry: SignedLeaderboardEntry | None,
+        ) -> dict[str, Any]:
+            return {
+                "approved": approved,
+                "reason": reason,
+                "release_tag": release_tag,
+                "release_seed": release_seed,
+                "evalue_decision": verdict.decision.value,
+                "evalue_receipt_sha256": verdict.receipt_sha256,
+                "contamination_novel": contamination_novel,
+                "overlap_max_jaccard": overlap_max_jaccard,
+                "chain_valid": chain_valid,
+                "entry_hash": entry.entry_hash if entry is not None else None,
+            }
+
+        if verdict.decision == GateDecision.AUTO_REVERT:
+            return (
+                None,
+                _build_report(
+                    approved=False,
+                    reason="evalue_gate_auto_revert",
+                    chain_valid=None,
+                    entry=None,
+                ),
+            )
+
+        if require_evalue_promote and verdict.decision != GateDecision.PROMOTE:
+            return (
+                None,
+                _build_report(
+                    approved=False,
+                    reason="evalue_gate_not_promoted",
+                    chain_valid=None,
+                    entry=None,
+                ),
+            )
+
+        if not contamination_novel:
+            return (
+                None,
+                _build_report(
+                    approved=False,
+                    reason="contamination_overlap_violation",
+                    chain_valid=None,
+                    entry=None,
+                ),
+            )
+
+        entry = self.append_entry(
+            release_tag=release_tag,
+            commit_sha=commit_sha,
+            metrics=metrics,
+            evidence_sha256=evidence_sha256,
+            evidence_class=evidence_class,
+            recorded_utc=recorded_utc,
+            allow_backfill=allow_backfill,
+            signing_key=signing_key,
+        )
+        chain_report = self.verify_chain(signing_key=signing_key)
+        if not chain_report.valid:
+            return (
+                entry,
+                _build_report(
+                    approved=False,
+                    reason="chain_verification_failed",
+                    chain_valid=chain_report.valid,
+                    entry=entry,
+                ),
+            )
+
+        return (
+            entry,
+            _build_report(
+                approved=True,
+                reason="approved",
+                chain_valid=chain_report.valid,
+                entry=entry,
+            ),
+        )
 
     def verify_chain(
         self,

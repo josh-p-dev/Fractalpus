@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import tempfile
+import time
+from pathlib import Path
 from typing import Any
 
 from . import register_organ_probe
@@ -13,8 +16,52 @@ from ._common import (
     _l3_level_from_shared,
     _make_level,
     _rollup_organ,
-    _syntax_check_file,
 )
+
+
+def _run_budget_ledger_runtime_smoke() -> tuple[bool, str, dict[str, Any]]:
+    """Execute a real zero-flag BudgetLedger reserve/commit/snapshot smoke check in a temp dir."""
+    t0 = time.perf_counter()
+    try:
+        from fractalpus.budget.ledger import BudgetLedger, estimate_hosted_jev_cost_usd
+    except Exception as exc:
+        return False, f"Failed to import fractalpus.budget.ledger: {exc}", {"error": str(exc)}
+
+    try:
+        jev_est = estimate_hosted_jev_cost_usd(1_000_000, 0)
+        with tempfile.TemporaryDirectory(prefix="fp_probe_budget_") as tmp:
+            tmp_db = Path(tmp) / "budget_smoke.sqlite"
+            ledger = BudgetLedger(tmp_db, default_cap_usd=1.0)
+            try:
+                handle = ledger.reserve("organ_probe", "smoke_scope", 0.05)
+                receipt = ledger.commit(handle.reservation_id, 0.02)
+                snap = ledger.snapshot("smoke_scope")
+            finally:
+                ledger.close()
+
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            ok = (
+                jev_est > 0.0
+                and receipt.actual_usd == 0.02
+                and snap.spent_usd >= 0.02
+            )
+            evidence: dict[str, Any] = {
+                "runtime_smoke": "BudgetLedger.reserve + commit + snapshot + estimate_hosted_jev_cost_usd",
+                "jev_1m_input_usd": jev_est,
+                "committed_usd": receipt.actual_usd,
+                "snapshot_spent_usd": snap.spent_usd,
+                "elapsed_ms": elapsed_ms,
+            }
+            if not ok:
+                return False, "BudgetLedger runtime smoke assertions failed.", evidence
+            return (
+                True,
+                f"BudgetLedger zero-flag runtime smoke passed (committed=${receipt.actual_usd:.2f}, jev_est=${jev_est:.3f} in {elapsed_ms}ms).",
+                evidence,
+            )
+    except Exception as exc:
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return False, f"BudgetLedger runtime smoke raised {type(exc).__name__}: {exc}", {"error": str(exc), "elapsed_ms": elapsed_ms}
 
 
 @register_organ_probe(
@@ -114,13 +161,14 @@ def audit_budget_ledger_privacy(ctx: OrganProbeContext) -> dict[str, Any]:
         l2_verdict: str | None = "HALF_WIRED"
         l2 = _make_level("fail", "Missing fractalpus/budget/ledger.py.", {})
     else:
-        ok, err = _syntax_check_file(ledger_path)
-        if not ok:
+        smoke_ok, smoke_msg, smoke_ev = _run_budget_ledger_runtime_smoke()
+        smoke_ev["file"] = str(ledger_path)
+        if not smoke_ok:
             l2_verdict = "HALF_WIRED"
-            l2 = _make_level("fail", f"budget/ledger.py failed syntax check: {err}", {})
+            l2 = _make_level("fail", smoke_msg, smoke_ev)
         else:
             l2_verdict = None
-            l2 = _make_level("pass", "fractalpus/budget/ledger.py exists and compiles cleanly.", {"file": str(ledger_path)})
+            l2 = _make_level("pass", smoke_msg, smoke_ev)
 
     def _check_l3(res: dict[str, Any]) -> dict[str, Any]:
         gi = res.get("gitignore_text") or ""

@@ -8,7 +8,7 @@ Adaptive Conformal Inference (ACI) online updates and fail-closed gating.
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 import json
 import math
@@ -30,6 +30,15 @@ FAIL_CLOSED_JEV_STATUSES: frozenset[str] = frozenset(
 
 _TRUE_OUTCOME_LABELS = frozenset({"error", "fail", "failed", "failure", "incorrect", "bad", "miss"})
 _FALSE_OUTCOME_LABELS = frozenset({"ok", "pass", "passed", "success", "correct", "good", "hit"})
+_FAIL_CLOSED_VERIFICATION_STATES = frozenset(
+    {
+        "disagreed",
+        "second_transport_failed",
+        "second_response_invalid",
+        "missing_choice",
+        "timeout_or_budget",
+    }
+)
 
 
 def _is_valid_number(value: Any) -> bool:
@@ -345,6 +354,82 @@ class ConformalGate:
                 self.update(tier, score, is_error)
                 ingested += 1
         return {"ingested": ingested, "skipped": skipped, "malformed": malformed}
+
+    def ingest_jev_receipts(
+        self,
+        rows: Iterable[Mapping[str, Any]],
+        *,
+        default_risk_tier: str = "unit_fix",
+    ) -> dict[str, Any]:
+        """Ingest canonical Jev receipt records into the conformal gate.
+
+        Skips ``rotation_anchor`` rows and records ``(tier, score, status)``
+        observations for downstream calibration metrics.
+        """
+        self._get_tier(default_risk_tier)
+        receipts_total = 0
+        ingested = 0
+        skipped = 0
+        observations: list[tuple[str, float, str]] = []
+
+        for row in rows:
+            if not isinstance(row, Mapping):
+                skipped += 1
+                continue
+            if row.get("record_type") == "rotation_anchor":
+                continue
+
+            receipts_total += 1
+
+            raw_tier = row.get("risk_tier")
+            if isinstance(raw_tier, str) and raw_tier in self._tiers:
+                tier = raw_tier
+            elif row.get("modality") == "vision":
+                tier = "cul_ui"
+            else:
+                tier = default_risk_tier
+
+            is_error = _infer_is_error(row, "is_error")
+            if is_error is None:
+                status_val = row.get("status")
+                verif_val = row.get("verification_state")
+                decision_val = row.get("decision")
+                if (
+                    status_val in FAIL_CLOSED_JEV_STATUSES
+                    or bool(row.get("error_code"))
+                    or verif_val in _FAIL_CLOSED_VERIFICATION_STATES
+                ):
+                    is_error = True
+                elif status_val == "ok" or (
+                    isinstance(decision_val, str)
+                    and decision_val.strip().lower() in _FALSE_OUTCOME_LABELS
+                ):
+                    is_error = False
+                elif (
+                    isinstance(decision_val, str)
+                    and decision_val.strip().lower() in _TRUE_OUTCOME_LABELS
+                ):
+                    is_error = True
+
+            if is_error is None:
+                skipped += 1
+                continue
+
+            score = _infer_nonconformity_score(row, "nonconformity_score")
+            if score is None:
+                score = 1.0 if is_error else 0.0
+
+            self.update(tier, score, is_error)
+            row_status = str(row.get("status") or "ok")
+            observations.append((tier, score, row_status))
+            ingested += 1
+
+        return {
+            "receipts_total": receipts_total,
+            "ingested": ingested,
+            "skipped": skipped,
+            "observations": observations,
+        }
 
 
 def _infer_nonconformity_score(row: Mapping[str, Any], score_key: str) -> float | None:

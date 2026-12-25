@@ -58,7 +58,7 @@ Benchmarks live under `benchmarks/cul/` and are lazy-loaded only when `bench-cdp
 
 ## 4. R7 — Dad-Proof Static Reports (`scripts/cul_r7_reports.py`)
 
-Self-contained, XSS-escaped static **HTML**, **Markdown**, and **JSON** reports with 4 plain-language sections (*Summary*, *What Looks Great*, *Issues to Fix*, *Sources & Proof*) and embedded `jev_receipt` / `screenshot_sha256` proof fields:
+Self-contained, XSS-escaped static **HTML**, **Markdown**, and **JSON** reports with 4 plain-language sections (*Summary*, *What Looks Great*, *Issues to Fix*, *Sources & Proof*) and embedded `jev_receipt` / `image_digests[].sha256` proof fields:
 
 ```bash
 python scripts/cul_multitab_cli.py review-ux --url https://example.com --desktop --mobile --out ux.html
@@ -95,4 +95,4 @@ Passing `.html` writes a self-contained HTML file alongside a sibling `.proof.js
 ## 7. Outcome Telemetry
 
 - **`.ops/cul_outcomes.jsonl`** — append-only per-command receipts (`timestamp_utc`, `command`, `backend`, `task_success`, `action_latency_ms`, `dirty_rect_hit`, `preempted`, `abstained`, `reason`).
-- **`.ops/jev_receipts.jsonl`** — Full Jeverage hash-chained receipts (`call_id`, `modality`, `input_sha256`, `latency_ms`, `cost_usd_est`, `parent_event_id`, `screenshot_sha256`, `confidence`, `timestamp_utc`).
+- **`.ops/jev_receipts.jsonl`** — Full Jeverage hash-chained receipts (`call_id`, `ts_utc`, `modality`, `status`, `requested_model`, `answered_model`, `input_sha256`, `image_digests[].sha256`, `latency_ms`, `cost_usd_est`, `parent_event_id`, `confidence`, `prev_receipt_sha256`, `receipt_sha256`).

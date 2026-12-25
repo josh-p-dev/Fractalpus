@@ -16,6 +16,7 @@ from dataclasses import dataclass
 import hashlib
 import http.client
 import importlib.util as _importlib_util
+import io
 import json
 import logging
 import math
@@ -65,6 +66,11 @@ DEFAULT_BASE_URL = "https://api.typesafe.ai"
 DEFAULT_MODEL = "jev-1.16.0"
 MAX_NESTING_DEPTH = 64
 MAX_BODY_BYTES = 32 * 1024 * 1024
+
+DEFAULT_VISION_MAX_DIM = 1024
+DEFAULT_VISION_MIN_DIM = 512
+DEFAULT_VISION_MAX_QUESTIONS_PER_BATCH = 4
+DEFAULT_VISION_MAX_INPUT_TOKENS = 4800
 
 _NON_RETRYABLE_INVALID_STATUSES = frozenset({400, 413, 415, 422})
 _RETRYABLE_STATUSES = frozenset({429, 529})
@@ -439,15 +445,133 @@ def _detect_image_format(raw_bytes: bytes) -> str:
     return "png"
 
 
+def _parse_image_dimensions_stdlib(raw_bytes: bytes) -> tuple[int, int] | None:
+    """Inspect image dimensions using stdlib header parsers in jev_receipts."""
+    return (
+        _receipts_mod._parse_png_dimensions(raw_bytes)
+        or _receipts_mod._parse_jpeg_dimensions(raw_bytes)
+        or _receipts_mod._parse_bmp_dimensions(raw_bytes)
+    )
+
+
+def prepare_vision_image_bytes(
+    raw_bytes: bytes,
+    *,
+    max_width: int = DEFAULT_VISION_MAX_DIM,
+    max_height: int = DEFAULT_VISION_MAX_DIM,
+    min_dim_after_resize: int = DEFAULT_VISION_MIN_DIM,
+) -> dict[str, Any]:
+    """Prepare raw image bytes for vision API calls with aspect-safe downscale & letterboxing.
+
+    In-bounds images (width <= max_width and height <= max_height) pass through
+    completely unmodified. Oversized images are downscaled with LANCZOS preserving
+    aspect ratio, composited onto a white RGB background if transparent, letterboxed
+    to at least ``min_dim_after_resize`` on each side for extreme aspect ratios, and
+    re-encoded as PNG. Falls back gracefully to passthrough when Pillow is absent or
+    bytes are not a full decodable image.
+    """
+    fmt = _detect_image_format(raw_bytes)
+    try:
+        from PIL import Image  # type: ignore[import-not-found]
+    except ImportError:
+        dims = _parse_image_dimensions_stdlib(raw_bytes)
+        dims_list = [int(dims[0]), int(dims[1])] if dims is not None else None
+        return {
+            "wire_bytes": raw_bytes,
+            "format": fmt,
+            "resized": False,
+            "original_dimensions": dims_list,
+            "sent_dimensions": list(dims_list) if dims_list is not None else None,
+            "transcoded_sha256": None,
+        }
+
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            orig_w, orig_h = int(img.size[0]), int(img.size[1])
+            if orig_w <= 0 or orig_h <= 0:
+                return {
+                    "wire_bytes": raw_bytes,
+                    "format": fmt,
+                    "resized": False,
+                    "original_dimensions": None,
+                    "sent_dimensions": None,
+                    "transcoded_sha256": None,
+                }
+            if orig_w <= max_width and orig_h <= max_height:
+                return {
+                    "wire_bytes": raw_bytes,
+                    "format": fmt,
+                    "resized": False,
+                    "original_dimensions": [orig_w, orig_h],
+                    "sent_dimensions": [orig_w, orig_h],
+                    "transcoded_sha256": None,
+                }
+
+            img.load()
+            has_alpha = (
+                img.mode in ("RGBA", "LA", "PA", "RGBa", "La")
+                or (img.mode == "P" and "transparency" in img.info)
+            )
+            if has_alpha:
+                rgba = img.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[3])
+                rgb_img = bg
+            else:
+                rgb_img = img.convert("RGB")
+
+            scale = min(max_width / orig_w, max_height / orig_h)
+            scaled_w = max(1, min(max_width, int(round(orig_w * scale))))
+            scaled_h = max(1, min(max_height, int(round(orig_h * scale))))
+
+            resampling_ns = getattr(Image, "Resampling", Image)
+            resized_img = rgb_img.resize((scaled_w, scaled_h), resampling_ns.LANCZOS)
+
+            if scaled_w < min_dim_after_resize or scaled_h < min_dim_after_resize:
+                final_w = max(scaled_w, min_dim_after_resize)
+                final_h = max(scaled_h, min_dim_after_resize)
+                canvas = Image.new("RGB", (final_w, final_h), (255, 255, 255))
+                canvas.paste(resized_img, (0, 0))
+                out_img = canvas
+            else:
+                final_w, final_h = scaled_w, scaled_h
+                out_img = resized_img
+
+            buf = io.BytesIO()
+            out_img.save(buf, format="PNG")
+            wire_bytes = buf.getvalue()
+            return {
+                "wire_bytes": wire_bytes,
+                "format": "png",
+                "resized": True,
+                "original_dimensions": [orig_w, orig_h],
+                "sent_dimensions": [final_w, final_h],
+                "transcoded_sha256": hashlib.sha256(wire_bytes).hexdigest(),
+            }
+    except Exception:
+        dims = _parse_image_dimensions_stdlib(raw_bytes)
+        dims_list = [int(dims[0]), int(dims[1])] if dims is not None else None
+        return {
+            "wire_bytes": raw_bytes,
+            "format": fmt,
+            "resized": False,
+            "original_dimensions": dims_list,
+            "sent_dimensions": list(dims_list) if dims_list is not None else None,
+            "transcoded_sha256": None,
+        }
+
+
 def _normalize_assets(
     assets: Mapping[str, Any] | None,
 ) -> tuple[dict[str, Any] | None, tuple[dict[str, Any], ...]]:
     """Normalize raw-bytes or mapping image assets into (wire_assets, image_digests).
 
-    Raw ``bytes``/``bytearray`` entries are digested from raw bytes (never base64),
-    format-sniffed via magic bytes, and base64-encoded for the live wire payload.
-    Existing ``{"type": "image", "format": ..., "data_base64": ...}`` mappings are
-    decoded to raw bytes for digest computation while preserving the wire payload.
+    Raw ``bytes``/``bytearray`` entries are digested from original raw bytes (never
+    base64), format-sniffed via magic bytes, auto-downscaled/letterboxed when oversized,
+    and base64-encoded for the live wire payload. Existing
+    ``{"type": "image", "format": ..., "data_base64": ...}`` mappings are decoded to
+    raw bytes for digest computation and auto-downscaled/letterboxed when oversized
+    while preserving original raw-byte digest fields.
     """
     if assets is None:
         return None, ()
@@ -458,12 +582,24 @@ def _normalize_assets(
     for asset_id, asset_val in assets.items():
         if isinstance(asset_val, (bytes, bytearray)):
             raw_bytes = bytes(asset_val)
-            fmt = _detect_image_format(raw_bytes)
-            digests.append(compute_image_digest(raw_bytes, str(asset_id)))
+            digest = compute_image_digest(raw_bytes, str(asset_id))
+            prep = prepare_vision_image_bytes(raw_bytes)
+            if prep["original_dimensions"] is not None:
+                digest["original_dimensions"] = prep["original_dimensions"]
+            if prep["sent_dimensions"] is not None:
+                digest["sent_dimensions"] = prep["sent_dimensions"]
+            if prep["resized"]:
+                digest["transcoded_sha256"] = prep["transcoded_sha256"]
+                wire_fmt = prep["format"]
+                wire_b64 = base64.b64encode(prep["wire_bytes"]).decode("ascii")
+            else:
+                wire_fmt = _detect_image_format(raw_bytes)
+                wire_b64 = base64.b64encode(raw_bytes).decode("ascii")
+            digests.append(digest)
             wire_assets[asset_id] = {
                 "type": "image",
-                "format": fmt,
-                "data_base64": base64.b64encode(raw_bytes).decode("ascii"),
+                "format": wire_fmt,
+                "data_base64": wire_b64,
             }
         elif isinstance(asset_val, Mapping):
             spec = copy.deepcopy(dict(asset_val))
@@ -481,17 +617,98 @@ def _normalize_assets(
                     except (UnicodeEncodeError, ValueError, binascii.Error):
                         raw_bytes = None
                     if raw_bytes is not None:
-                        digests.append(
-                            compute_image_digest(
-                                raw_bytes,
-                                str(asset_id),
-                                padded_from_px=spec.get("padded_from_px"),
-                                tile_bbox_px=spec.get("tile_bbox_px"),
-                            )
+                        digest = compute_image_digest(
+                            raw_bytes,
+                            str(asset_id),
+                            padded_from_px=spec.get("padded_from_px"),
+                            tile_bbox_px=spec.get("tile_bbox_px"),
                         )
+                        prep = prepare_vision_image_bytes(raw_bytes)
+                        if prep["original_dimensions"] is not None:
+                            digest["original_dimensions"] = prep["original_dimensions"]
+                        if prep["sent_dimensions"] is not None:
+                            digest["sent_dimensions"] = prep["sent_dimensions"]
+                        if prep["resized"]:
+                            digest["transcoded_sha256"] = prep["transcoded_sha256"]
+                            spec["format"] = prep["format"]
+                            spec["data_base64"] = base64.b64encode(prep["wire_bytes"]).decode("ascii")
+                        digests.append(digest)
         else:
             wire_assets[asset_id] = copy.deepcopy(asset_val)
     return wire_assets, tuple(digests)
+
+
+def estimate_vision_request_tokens(
+    state: Mapping[str, Any],
+    questions_map: Mapping[str, Mapping[str, Any]],
+    image_digests: Sequence[Mapping[str, Any]],
+) -> int:
+    """Estimate input token count for a vision evaluation request."""
+    total = 0
+    for digest in image_digests:
+        w: Any = None
+        h: Any = None
+        sent_dims = digest.get("sent_dimensions")
+        if (
+            isinstance(sent_dims, Sequence)
+            and not isinstance(sent_dims, (str, bytes))
+            and len(sent_dims) == 2
+        ):
+            w, h = sent_dims[0], sent_dims[1]
+        else:
+            w, h = digest.get("width_px"), digest.get("height_px")
+        if (
+            isinstance(w, int)
+            and not isinstance(w, bool)
+            and isinstance(h, int)
+            and not isinstance(h, bool)
+            and w > 0
+            and h > 0
+        ):
+            total += math.ceil((w * h) / 160.0)
+    serialized = json.dumps(
+        {"state": state, "questions": questions_map},
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+    total += math.ceil(len(serialized) / 3.0)
+    for q in questions_map.values():
+        q_type = q.get("type") if isinstance(q, Mapping) else None
+        total += 240 if q_type in ("box", "choice") else 180
+    return int(total)
+
+
+def plan_vision_question_batches(
+    state: Mapping[str, Any],
+    questions_map: Mapping[str, Mapping[str, Any]],
+    image_digests: Sequence[Mapping[str, Any]],
+    *,
+    max_questions_per_batch: int = DEFAULT_VISION_MAX_QUESTIONS_PER_BATCH,
+    max_input_tokens: int = DEFAULT_VISION_MAX_INPUT_TOKENS,
+) -> list[dict[str, dict[str, Any]]]:
+    """Greedily partition ordered questions into token-bounded vision batches."""
+    if len(questions_map) <= 1:
+        return [copy.deepcopy({str(k): dict(v) for k, v in questions_map.items()})] if questions_map else [{}]
+    effective_max_q = max(1, int(max_questions_per_batch))
+    batches: list[dict[str, dict[str, Any]]] = []
+    current: dict[str, dict[str, Any]] = {}
+    for qid, q_body in questions_map.items():
+        qid_s = str(qid)
+        q_copy = copy.deepcopy(dict(q_body))
+        if current:
+            candidate = dict(current)
+            candidate[qid_s] = q_copy
+            if (
+                len(current) >= effective_max_q
+                or estimate_vision_request_tokens(state, candidate, image_digests) > max_input_tokens
+            ):
+                batches.append(current)
+                current = {}
+        current[qid_s] = q_copy
+    if current:
+        batches.append(current)
+    return batches
 
 
 def _validate_assets_mapping(assets: Any) -> None:
@@ -929,6 +1146,292 @@ def _execute_post_with_retry(
             ), None, None
 
     return None, attempts, "unavailable", "retry_exhausted", None, None
+
+
+def _is_max_tokens_exceeded(
+    status: DecisionStatus,
+    fallback_reason: str | None,
+    http_error_summary: str | None,
+) -> bool:
+    """Return True for a non-retryable HTTP 400 max_tokens_exceeded error."""
+    return (
+        status == "invalid"
+        and fallback_reason == "http_400"
+        and isinstance(http_error_summary, str)
+        and "max_tokens_exceeded" in http_error_summary.lower()
+    )
+
+
+def _execute_batch_with_bisection(
+    *,
+    model: str,
+    state: Mapping[str, Any],
+    batch_qmap: Mapping[str, Mapping[str, Any]],
+    wire_assets: Mapping[str, Any] | None,
+    url: str,
+    headers: dict[str, str],
+    timeout_s: float,
+    max_retries: int,
+    secret: str,
+    opener: Callable[..., Any] | None,
+    prevalidated_bytes: bytes | None = None,
+) -> tuple[bool, list[dict[str, Any]]]:
+    """Execute a question batch, recursively bisecting on HTTP 400 max_tokens_exceeded.
+
+    Returns ``(all_ok, records)`` where ``records`` contains every HTTP call executed
+    (including failed calls prior to bisection) in execution order.
+    """
+    extra = (secret,) if secret else ()
+    if prevalidated_bytes is not None:
+        batch_bytes = prevalidated_bytes
+    else:
+        batch_payload = _build_systemone_payload(model, state, batch_qmap, assets=wire_assets)
+        try:
+            batch_bytes = validate_request_payload(batch_payload)
+        except (TypeError, ValueError) as exc:
+            redacted_exc = _redact_secrets(str(exc), extra_secrets=extra)
+            return False, [
+                {
+                    "qmap": dict(batch_qmap),
+                    "validated": None,
+                    "attempts": 0,
+                    "status": "invalid",
+                    "fallback_reason": f"invalid_request: {redacted_exc[:120]}",
+                    "http_error_summary": None,
+                    "raw_response_sha256": None,
+                    "input_sha256": None,
+                    "latency_ms": 0,
+                    "input_tokens": None,
+                    "output_tokens": None,
+                    "call_id": generate_uuidv7(),
+                }
+            ]
+
+    batch_input_sha = hashlib.sha256(batch_bytes).hexdigest()
+    batch_t0 = time.monotonic()
+    validated, attempts, status, fallback_reason, http_error_summary, raw_resp_sha = _execute_post_with_retry(
+        url=url,
+        body_bytes=batch_bytes,
+        headers=headers,
+        timeout_s=timeout_s,
+        max_retries=max_retries,
+        secret=secret,
+        opener=opener,
+    )
+    batch_elapsed = int((time.monotonic() - batch_t0) * 1000)
+    record: dict[str, Any] = {
+        "qmap": dict(batch_qmap),
+        "validated": validated,
+        "attempts": attempts,
+        "status": status,
+        "fallback_reason": fallback_reason,
+        "http_error_summary": http_error_summary,
+        "raw_response_sha256": raw_resp_sha,
+        "input_sha256": batch_input_sha,
+        "latency_ms": batch_elapsed,
+        "input_tokens": _extract_input_tokens(validated) if isinstance(validated, Mapping) else None,
+        "output_tokens": _extract_output_tokens(validated) if isinstance(validated, Mapping) else None,
+        "call_id": generate_uuidv7(),
+    }
+
+    if status == "ok" and validated is not None:
+        return True, [record]
+
+    if _is_max_tokens_exceeded(status, fallback_reason, http_error_summary) and len(batch_qmap) > 1:
+        items = list(batch_qmap.items())
+        mid = len(items) // 2
+        left_qmap = dict(items[:mid])
+        right_qmap = dict(items[mid:])
+        left_ok, left_records = _execute_batch_with_bisection(
+            model=model,
+            state=state,
+            batch_qmap=left_qmap,
+            wire_assets=wire_assets,
+            url=url,
+            headers=headers,
+            timeout_s=timeout_s,
+            max_retries=max_retries,
+            secret=secret,
+            opener=opener,
+        )
+        if not left_ok:
+            return False, [record, *left_records]
+        right_ok, right_records = _execute_batch_with_bisection(
+            model=model,
+            state=state,
+            batch_qmap=right_qmap,
+            wire_assets=wire_assets,
+            url=url,
+            headers=headers,
+            timeout_s=timeout_s,
+            max_retries=max_retries,
+            secret=secret,
+            opener=opener,
+        )
+        return right_ok, [record, *left_records, *right_records]
+
+    return False, [record]
+
+
+def _execute_batches_with_bisection(
+    *,
+    model: str,
+    state: Mapping[str, Any],
+    batches: Sequence[Mapping[str, Mapping[str, Any]]],
+    wire_assets: Mapping[str, Any] | None,
+    url: str,
+    headers: dict[str, str],
+    timeout_s: float,
+    max_retries: int,
+    secret: str,
+    opener: Callable[..., Any] | None,
+    single_prevalidated_bytes: bytes | None = None,
+) -> tuple[bool, list[dict[str, Any]]]:
+    """Execute one or more planned question batches with reactive bisection."""
+    all_records: list[dict[str, Any]] = []
+    use_prevalidated = len(batches) == 1 and single_prevalidated_bytes is not None
+    for batch_qmap in batches:
+        ok, recs = _execute_batch_with_bisection(
+            model=model,
+            state=state,
+            batch_qmap=batch_qmap,
+            wire_assets=wire_assets,
+            url=url,
+            headers=headers,
+            timeout_s=timeout_s,
+            max_retries=max_retries,
+            secret=secret,
+            opener=opener,
+            prevalidated_bytes=single_prevalidated_bytes if use_prevalidated else None,
+        )
+        all_records.extend(recs)
+        if not ok:
+            return False, all_records
+    return True, all_records
+
+
+def _merge_batch_records(
+    records: Sequence[Mapping[str, Any]],
+) -> tuple[dict[str, Any], int, int | None, int | None, str | None]:
+    """Merge successful sub-batch responses while summing attempts/tokens across all calls.
+
+    Returns ``(merged_answer, total_attempts, total_input_tokens, total_output_tokens, response_sha256)``.
+    """
+    ok_records = [r for r in records if r["status"] == "ok" and isinstance(r.get("validated"), Mapping)]
+    total_attempts = sum(int(r.get("attempts", 0)) for r in records)
+    in_vals = [r["input_tokens"] for r in records if r.get("input_tokens") is not None]
+    out_vals = [r["output_tokens"] for r in records if r.get("output_tokens") is not None]
+    total_in = sum(in_vals) if in_vals else None
+    total_out = sum(out_vals) if out_vals else None
+
+    if len(records) == 1 and len(ok_records) == 1:
+        single = copy.deepcopy(dict(ok_records[0]["validated"]))
+        return single, total_attempts, total_in, total_out, ok_records[0].get("raw_response_sha256")
+
+    first_model = str(ok_records[0]["validated"]["model"])
+    answer_nodes = [r["validated"].get("answers") for r in ok_records]
+    if all(isinstance(node, Mapping) for node in answer_nodes):
+        merged_answers: Any = {}
+        for node in answer_nodes:
+            for k, v in node.items():
+                merged_answers[str(k)] = copy.deepcopy(v)
+    elif all(isinstance(node, list) for node in answer_nodes):
+        merged_answers = []
+        for node in answer_nodes:
+            for item in node:
+                merged_answers.append(copy.deepcopy(item))
+    else:
+        merged_answers_map: dict[str, Any] = {}
+        for node in answer_nodes:
+            if isinstance(node, Mapping):
+                for k, v in node.items():
+                    merged_answers_map[str(k)] = copy.deepcopy(v)
+            elif isinstance(node, list):
+                for idx, item in enumerate(node):
+                    if isinstance(item, Mapping) and "id" in item:
+                        merged_answers_map[str(item["id"])] = copy.deepcopy(item)
+                    else:
+                        merged_answers_map[f"item_{len(merged_answers_map)}_{idx}"] = copy.deepcopy(item)
+        merged_answers = merged_answers_map
+
+    merged: dict[str, Any] = {
+        "model": first_model,
+        "answers": merged_answers,
+    }
+    usage: dict[str, int] = {}
+    if total_in is not None:
+        usage["input_tokens"] = total_in
+    if total_out is not None:
+        usage["output_tokens"] = total_out
+    if usage:
+        merged["usage"] = usage
+
+    return merged, total_attempts, total_in, total_out, _sha256_json(merged)
+
+
+def _emit_sub_batch_receipts(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    parent_event_id: str,
+    receipt_ledger_path: Path | str | None,
+    emit_receipt: bool,
+    conversation_id: str | None,
+    requested_model: str,
+    endpoint_url: str | None,
+    caller_scope: str,
+    modality: str,
+    state_digest: str,
+    judgment_key: str,
+    verification_state: VerificationState,
+    image_digests: Sequence[Mapping[str, Any]],
+    secret: str,
+) -> bool:
+    """Emit receipts for each sub-batch call. Returns True if any write failed."""
+    any_failed = False
+    extra = (secret,) if secret else ()
+    for rec in records:
+        rec_status: DecisionStatus = rec["status"]
+        rec_validated = rec.get("validated")
+        rec_err = rec.get("fallback_reason")
+        safe_rec_err = _redact_secrets(rec_err, extra_secrets=extra) if rec_err is not None else None
+        rec_in = rec.get("input_tokens")
+        rec_out = rec.get("output_tokens")
+        rec_emitted, _rec_path, rec_err_code = _emit_jev_receipt(
+            receipt_ledger_path=receipt_ledger_path,
+            emit_receipt=emit_receipt,
+            call_id=str(rec["call_id"]),
+            parent_event_id=parent_event_id,
+            conversation_id=conversation_id,
+            provider="typesafe",
+            requested_model=requested_model,
+            answered_model=(
+                str(rec_validated["model"])
+                if isinstance(rec_validated, Mapping) and "model" in rec_validated
+                else None
+            ),
+            endpoint_url=endpoint_url,
+            caller_scope=caller_scope,
+            modality=modality,
+            status=rec_status,
+            latency_ms=int(rec.get("latency_ms", 0)),
+            attempts=int(rec.get("attempts", 0)),
+            input_tokens=rec_in,
+            output_tokens=rec_out,
+            cost_usd_est=_estimate_cost_usd(rec_in, rec_out) if rec_status == "ok" else None,
+            cache_hit=False,
+            state_digest=state_digest,
+            input_sha256=rec.get("input_sha256"),
+            response_sha256=rec.get("raw_response_sha256") if rec_status == "ok" else None,
+            judgment_key=judgment_key,
+            verification_state=verification_state,
+            image_digests=image_digests,
+            fallback_reason=safe_rec_err,
+            error_code=safe_rec_err,
+            http_error_summary=rec.get("http_error_summary"),
+        )
+        if emit_receipt and receipt_ledger_path is not None and not rec_emitted and rec_err_code == "receipt_write_failed":
+            any_failed = True
+    return any_failed
 
 
 def _emit_jev_receipt(
@@ -1376,17 +1879,54 @@ def ask_pack(
     if bool(enable_images) or bool(wire_assets) or has_box_question:
         headers["TypeSafe-Danger-Zone-Images"] = "true"
 
-    validated, attempts, status, fallback_reason, http_error_summary, raw_response_sha256 = _execute_post_with_retry(
+    is_vision_proactive = (
+        modality == "vision" or (bool(enable_images) and bool(wire_assets))
+    ) and len(questions_map) > 1
+    pass1_batches: list[dict[str, dict[str, Any]]] = (
+        plan_vision_question_batches(state_copy, questions_map, image_digests)
+        if is_vision_proactive
+        else [questions_map]
+    )
+
+    pass1_ok, pass1_records = _execute_batches_with_bisection(
+        model=model,
+        state=state_copy,
+        batches=pass1_batches,
+        wire_assets=wire_assets,
         url=url,
-        body_bytes=body_bytes,
         headers=headers,
         timeout_s=timeout_s,
         max_retries=max_retries,
         secret=secret,
         opener=opener,
+        single_prevalidated_bytes=body_bytes,
     )
 
-    if status != "ok" or validated is None:
+    sub_receipt_failed = False
+    if len(pass1_records) > 1:
+        sub_receipt_failed = _emit_sub_batch_receipts(
+            pass1_records,
+            parent_event_id=primary_call_id,
+            receipt_ledger_path=receipt_ledger_path,
+            emit_receipt=emit_receipt,
+            conversation_id=conversation_id,
+            requested_model=model,
+            endpoint_url=endpoint_url,
+            caller_scope=receipt_caller_scope,
+            modality=modality,
+            state_digest=state_digest,
+            judgment_key=judgment_key,
+            verification_state="not_requested",
+            image_digests=image_digests,
+            secret=secret,
+        )
+
+    if not pass1_ok:
+        failed_rec = pass1_records[-1]
+        status: DecisionStatus = failed_rec["status"]
+        fallback_reason = failed_rec.get("fallback_reason")
+        http_error_summary = failed_rec.get("http_error_summary")
+        attempts = sum(int(r.get("attempts", 0)) for r in pass1_records)
         elapsed = int((time.monotonic() - t0) * 1000)
         safe_fallback = (
             _redact_secrets(fallback_reason, extra_secrets=(secret,) if secret else ())
@@ -1419,7 +1959,7 @@ def ask_pack(
             verification_state="not_requested",
             image_digests=image_digests,
             fallback_reason=safe_fallback,
-            error_code=safe_fallback,
+            error_code="receipt_write_failed" if sub_receipt_failed else safe_fallback,
             http_error_summary=http_error_summary,
         )
         return _finalize_decision(
@@ -1447,10 +1987,9 @@ def ask_pack(
             require_receipt_ledger=require_receipt_ledger,
         )
 
+    validated, attempts, pass1_tokens, pass1_output_tokens, raw_response_sha256 = _merge_batch_records(pass1_records)
     answer_dict: dict[str, Any] = copy.deepcopy(validated)
     total_attempts = attempts
-    pass1_tokens = _extract_input_tokens(validated)
-    pass1_output_tokens = _extract_output_tokens(validated)
     total_tokens = pass1_tokens
     total_output_tokens = pass1_output_tokens
     response_sha256 = raw_response_sha256
@@ -1458,7 +1997,7 @@ def ask_pack(
     decision_fallback_reason: str | None = None
     decision_http_error_summary: str | None = None
     verification_detail: dict[str, Any] | None = None
-    pass2_receipt_failed = False
+    pass2_receipt_failed = sub_receipt_failed
 
     if verify_order:
         rotated_questions, did_rotate, has_single_choice = _rotate_choice_questions(questions_copy)
@@ -1511,21 +2050,65 @@ def ask_pack(
                 }
             else:
                 wire_orders_distinct = rot_bytes != body_bytes
+                pass2_batches: list[dict[str, dict[str, Any]]] = (
+                    plan_vision_question_batches(state_copy, rot_questions_map, image_digests)
+                    if is_vision_proactive
+                    else [rot_questions_map]
+                )
                 pass2_t0 = time.monotonic()
-                rot_validated, rot_attempts, rot_status, rot_err, rot_http_summary, rot_raw_response_sha256 = _execute_post_with_retry(
+                pass2_ok, pass2_records = _execute_batches_with_bisection(
+                    model=model,
+                    state=state_copy,
+                    batches=pass2_batches,
+                    wire_assets=wire_assets,
                     url=url,
-                    body_bytes=rot_bytes,
                     headers=headers,
                     timeout_s=timeout_s,
                     max_retries=max_retries,
                     secret=secret,
                     opener=opener,
+                    single_prevalidated_bytes=rot_bytes,
                 )
                 pass2_elapsed = int((time.monotonic() - pass2_t0) * 1000)
                 pass2_call_id = generate_uuidv7()
+                if len(pass2_records) > 1:
+                    if _emit_sub_batch_receipts(
+                        pass2_records,
+                        parent_event_id=pass2_call_id,
+                        receipt_ledger_path=receipt_ledger_path,
+                        emit_receipt=emit_receipt,
+                        conversation_id=conversation_id,
+                        requested_model=model,
+                        endpoint_url=endpoint_url,
+                        caller_scope=receipt_caller_scope,
+                        modality=modality,
+                        state_digest=state_digest,
+                        judgment_key=judgment_key,
+                        verification_state="verified" if pass2_ok else "second_transport_failed",
+                        image_digests=image_digests,
+                        secret=secret,
+                    ):
+                        pass2_receipt_failed = True
+
+                if pass2_ok:
+                    rot_validated, rot_attempts, rot_tokens, rot_output_tokens, rot_raw_response_sha256 = _merge_batch_records(pass2_records)
+                    rot_status: DecisionStatus = "ok"
+                    rot_err: str | None = None
+                    rot_http_summary: str | None = None
+                else:
+                    rot_failed = pass2_records[-1]
+                    rot_validated = None
+                    rot_attempts = sum(int(r.get("attempts", 0)) for r in pass2_records)
+                    rot_in_vals = [r["input_tokens"] for r in pass2_records if r.get("input_tokens") is not None]
+                    rot_out_vals = [r["output_tokens"] for r in pass2_records if r.get("output_tokens") is not None]
+                    rot_tokens = sum(rot_in_vals) if rot_in_vals else None
+                    rot_output_tokens = sum(rot_out_vals) if rot_out_vals else None
+                    rot_status = rot_failed["status"]
+                    rot_err = rot_failed.get("fallback_reason")
+                    rot_http_summary = rot_failed.get("http_error_summary")
+                    rot_raw_response_sha256 = None
+
                 total_attempts += rot_attempts
-                rot_tokens = _extract_input_tokens(rot_validated) if isinstance(rot_validated, Mapping) else None
-                rot_output_tokens = _extract_output_tokens(rot_validated) if isinstance(rot_validated, Mapping) else None
                 rot_resp_sha256 = rot_raw_response_sha256 if rot_status == "ok" else None
                 if total_tokens is not None and rot_tokens is not None:
                     total_tokens += rot_tokens

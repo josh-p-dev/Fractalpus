@@ -37,7 +37,10 @@ CANONICAL_FIELDS: tuple[str, ...] = (
     "input_sha256",
     "image_digests",
     "model",
+    "requested_model",
+    "answered_model",
     "provider",
+    "status",
     "latency_ms",
     "input_tokens",
     "output_tokens",
@@ -48,7 +51,11 @@ CANONICAL_FIELDS: tuple[str, ...] = (
     "cache_hit",
     "attempts",
     "endpoint_url",
+    "state_digest",
+    "judgment_key",
+    "verification_state",
     "response_sha256",
+    "fallback_reason",
     "http_error_summary",
     "prev_receipt_sha256",
     "receipt_sha256",
@@ -79,7 +86,10 @@ _FIELD_DEFAULTS: dict[str, Any] = {
     "input_sha256": None,
     "image_digests": [],
     "model": None,
+    "requested_model": None,
+    "answered_model": None,
     "provider": "typesafe",
+    "status": None,
     "latency_ms": None,
     "input_tokens": None,
     "output_tokens": None,
@@ -90,7 +100,11 @@ _FIELD_DEFAULTS: dict[str, Any] = {
     "cache_hit": False,
     "attempts": 0,
     "endpoint_url": None,
+    "state_digest": None,
+    "judgment_key": None,
+    "verification_state": None,
     "response_sha256": None,
+    "fallback_reason": None,
     "http_error_summary": None,
     "prev_receipt_sha256": GENESIS_PREV_SHA256,
     "receipt_sha256": "",
@@ -428,6 +442,8 @@ def append_receipt(
         record["cache_hit"] = False
     if record.get("attempts") is None:
         record["attempts"] = 0
+    if record.get("model") is None:
+        record["model"] = record.get("answered_model") or record.get("requested_model")
 
     with _file_lock(lock_path, lock_timeout_s):
         ledger_path.parent.mkdir(parents=True, exist_ok=True)

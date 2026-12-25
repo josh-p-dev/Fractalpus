@@ -1,4 +1,4 @@
-# Fractalpus Architecture (`v3.3.0`)
+# Fractalpus Architecture (`v3.4.0`)
 
 Fractalpus is a local-first organizational operating system for multi-agent engineering. It separates durable repository-level governance from runtime harnesses so teams can scale from a single focused shift to a coordinated swarm with deterministic gates, mutable model gearing, zero-trust knowledge exchange, and authorized, replayable computer-use automation.
 
@@ -7,7 +7,7 @@ For the motivation and design principles behind this model, see [ORIGIN_AND_PHIL
 ![Fractalpus Topology](../assets/fractal-topology-animated.svg)
 
 <!-- FRACTALPUS:AUTOGEN:START -->
-> **Synced Snapshot (`v3.3.0`):** Living Organism (`v3.0–v3.3` Sleep Consolidation, RepoGraph Co-Change Disjoint Wave Planner, Box-A/Box-Z Speculative Patch Tournament, Living RSI & hash-sealed holdout receipts) + **MAX CUL v3** (Auto-CUL Visual PR Gate, Windows Rust DXGI `cul_cli.exe`, Playwright Visual QA, offline replay lab) + **Hosted `jev-1.16.0` API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity) vs **`$0` local deterministic tiers** (UIA/DXGI/DOM/SmartScripts) + **Unlimited Fractal Topology** (`#unlimited` / `null` default caps across all tiers, `sniper_max_files: 10`, `59` top-level CLI commands, `9` core PCP roles, `18` bundled skills, `65` scripts). Deterministically synced via `python -B scripts/sync_living_docs.py --write`.
+> **Synced Snapshot (`v3.4.0`):** Living Organism (`v3.0–v3.3` Sleep Consolidation, RepoGraph Co-Change Disjoint Wave Planner, Box-A/Box-Z Speculative Patch Tournament, Living RSI & hash-sealed holdout receipts) + **MAX CUL v3** (Auto-CUL Visual PR Gate, Windows Rust DXGI `cul_cli.exe`, Playwright Visual QA, offline replay lab) + **Hosted `jev-1.16.0` API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity) vs **`$0` local deterministic tiers** (UIA/DXGI/DOM/SmartScripts) + **Unlimited Fractal Topology** (`#unlimited` / `null` default caps across all tiers, `sniper_max_files: 10`, `59` top-level CLI commands, `9` core PCP roles, `18` bundled skills, `65` scripts). Deterministically synced via `python -B scripts/sync_living_docs.py --write`.
 <!-- FRACTALPUS:AUTOGEN:END -->
 
 ---
@@ -112,7 +112,7 @@ All core governance, budget, code-graph, and memory primitives run on **pure Pyt
 
 ## 4. Living RSI, Adaptive Anomaly Detection & CLI Observability
 
-In `v3.3.0`, Fractalpus provides **pure CLI / local-file observability and Living RSI** (`fractalpus/rsi/`) with zero HTTP dashboard server or browser daemon required:
+In `v3.4.0`, Fractalpus provides **pure CLI / local-file observability and Living RSI** (`fractalpus/rsi/`) with zero HTTP dashboard server or browser daemon required:
 
 - **Dad-Mode CLI Surfaces (`scripts/fractalpus_cli.py`, `fractalpus/live_probes.py`):**
   - `fractalpus status` — inspects plugin version, install mode/target, repo schema, and legacy conflicts.

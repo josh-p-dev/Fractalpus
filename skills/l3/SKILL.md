@@ -18,7 +18,7 @@ Universal laws live in `pcp/base.md` and `rules/AGENTS.md`.
     --owned-glob "<glob>" --brief-file "<ops_dir>/briefs/<slot>.md" --output-dir "<ops_dir>/<slot>"
   ```
 - **Mode B — Atomic Workers & Subagents (ONLY L3 spawns these!):** Uncapped by default when `topology.max_subagents_per_l3` is `null` / `0` (honors explicit positive integer caps). Spawn via `swarm{action:"add", model:"{{MODEL_L3_SUBAGENT}}", workspace:"inherit"}` or `invoke_subagent` (`l3_subagents_count >= 1`):
-  - `l3-impl` (edits in `--owned-glob`), `l3-test` (targeted tests), `l3-docs` (scoped docs), `l3-verifier`/`l3-skeptic` (**mandatory read-only**).
+  - `l3-impl` (edits in `--owned-glob`), `l3-verify-e2e` (real CLI/E2E checks), `l3-docs` (scoped docs), `l3-verifier`/`l3-skeptic` (**mandatory read-only**).
 
 ## 2. Hard L4+ Ceiling & Hygiene
 - **L4+ is forbidden — L3 is the hard depth ceiling; `fractalpus bus` blocks any launch above L3.**
@@ -36,6 +36,6 @@ Universal laws live in `pcp/base.md` and `rules/AGENTS.md`.
 4. Write atomic `DONE.json` SECOND (`slot`, `status`, `conversation_id`, `deliverable_path`, `completed_utc`, `l3_children_count: 0`, `l3_subagents_count >= 1`, `independent_verifier_used`, `delegation_mode`, `done_sentinel`, `verification_tier`, `open_tensions`; `"gh_issue_updated": true` if bound):
    - `delegation_mode: "mode_b"` (allowed values: `direct_sniper|mode_a|mode_b|hybrid|none`)
    - `done_sentinel`: literal absolute path to the completion sentinel file
-   - `verification_tier`: allowed values `unit_verified|live_verified`
+   - `verification_tier`: allowed values `unit_verified|live_verified` (`unit_verified` = offline/invariant check only; prefer `live_verified` with real CLI/E2E receipts)
 5. Validate: `fractalpus bus validate --kind done --file <output_dir>/DONE.json`.
 6. `send_message` parent L2; parent runs `fractalpus bus retire --conversation-id <L3_CID> --archive`.

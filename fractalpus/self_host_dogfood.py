@@ -159,7 +159,7 @@ DEFAULT_SEED_SCARS: tuple[dict[str, Any], ...] = (
             "in the repository."
         ),
         "mitigation": (
-            "Before PR closeout, pair targeted unit tests with full doc/hygiene "
+            "Before PR closeout, pair real CLI/E2E behavioral verification (installed wheel, PYTHONPATH=\"\") with full doc/hygiene "
             "checks and contract tests covering touched interfaces."
         ),
         "globs": ["docs/**", "tests/**", "fractalpus/**", "scripts/**"],

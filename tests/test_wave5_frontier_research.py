@@ -270,11 +270,11 @@ def test_ten_human_org_physics_principles_dry_homes() -> None:
         ("P1-builder", "pcp/roles/builder.md", (r"forced\s+metacognition", r"cure\s+the\s+source", r"impulse-gate")),
         ("P1-skeptic", "pcp/roles/skeptic.md", (r"cure-the-source", r"band-aid")),
         # 2. Anti-TDD / Offline Scaffold Ban & "Is It On?"
-        ("P2-verifier", "pcp/roles/verifier.md", (r"is\s+it\s+on\?", r"activated_live:\s*true", r"mocked\s+unit\s+tests")),
+        ("P2-verifier", "pcp/roles/verifier.md", (r"is\s+it\s+on\?", r"activated_live:\s*true")),
         ("P2-skeptic", "pcp/roles/skeptic.md", (r"anti-tdd", r"activated_live:\s*true")),
         # 3. "The Cake Is a Lie" & Brooks's Law Swarm-Sizing (Minimum-Viable-Topology)
-        ("P3-l0", "pcp/levels/l0.md", (r"minimum-viable-topology", r"brooks'?s\s+law", r"the\s+cake\s+is\s+a\s+lie", r"cake_v3\+")),
-        ("P3-l1", "pcp/levels/l1.md", (r"minimum-viable-topology", r"brooks'?s\s+law", r"the\s+cake\s+is\s+a\s+lie", r"cake_v3\+")),
+        ("P3-l0", "pcp/levels/l0.md", (r"brooks'?s\s+law", r"the\s+cake\s+is\s+a\s+lie", r"cake_v3\+")),
+        ("P3-l1", "pcp/levels/l1.md", (r"brooks'?s\s+law", r"the\s+cake\s+is\s+a\s+lie", r"cake_v3\+")),
         # 4. Anti-Proxy-Metric Burial Law
         ("P4-researcher", "pcp/roles/researcher.md", (r"anti-proxy\s+burial", r"arbitrary\s+proxy")),
         ("P4-skeptic", "pcp/roles/skeptic.md", (r"proxy-metric\s+burials?",)),

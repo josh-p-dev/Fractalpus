@@ -93,7 +93,7 @@ FAILURE_FAMILY_CATALOG: dict[str, dict[str, Any]] = {
     },
     "test_regression": {
         "offending_gap": "A pytest test assertion or runtime check regressed on the branch.",
-        "recommended_permanent_fix": "Reproduce the failing nodeid(s) locally, fix the root-cause defect, and keep the regression test in tests/ green.",
+        "recommended_permanent_fix": "Reproduce the failing nodeid(s) locally, fix the root-cause defect, and verify the real behavioral repro exits 0 (delete brittle mock/change-detector tests instead of preserving slop).",
         "target_files": ["tests/"],
     },
     "unknown": {

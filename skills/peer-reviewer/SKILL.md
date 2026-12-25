@@ -49,8 +49,8 @@ python -X utf8 "<PLUGIN_ROOT>/scripts/peer_reviewer.py" run --scope pr
 ```
 
 ## 3. Guardrails & Policy
-1. **Hard 1-pass cap (`max_passes_per_pr = 1`):** Never block PR open or merge on Round-2+ nitpick loops. Fix confirmed Pass-1 P0/P1 issues with targeted tests and ship.
+1. **Hard 1-pass cap (`max_passes_per_pr = 1`):** Never block PR open or merge on Round-2+ nitpick loops. Fix confirmed Pass-1 P0/P1 issues with real CLI/E2E repro probes (lean invariants only, no TDD slop) and ship.
 2. **Automatic Skip for Small / Doc-Only Diffs:** Diffs touching **`< 4` files** or **doc-only** changes are automatically skipped (`skip`) to avoid unnecessary latency and token cost.
 3. **Graceful Degradation:** If a configured harness CLI (`claude` or `codex`) is missing, unauthenticated, or times out, `peer_reviewer.py` degrades gracefully (logs a warning/skip receipt) rather than failing the workflow or blocking the PR.
-4. **Prompt Framing:** Frame review prompts as **functional reviews** (correctness, edge cases, state transitions, contract adherence, error handling, test coverage).
+4. **Prompt Framing:** Frame review prompts as **functional reviews** (correctness, edge cases, state transitions, contract adherence, error handling, and real E2E behavioral verification (flag TDD_THEATER, mock-tautologies, and count/prose change-detectors)).
 5. **Cross-Harness Parity:** For Codex-specific deep forensics, multimodal QA, or isolated `--mode challenger` worktrees, see `/astra-sniper` (`skills/astra-sniper/SKILL.md`).

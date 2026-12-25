@@ -33,10 +33,14 @@ CI_ROUTER_PATH = REPO_ROOT / "scripts" / "ci_router.py"
 
 EXPECTED_INVARIANT_TESTS: tuple[str, ...] = (
     "tests/test_no_sys_path_mutations.py",
+    "tests/test_no_bare_scripts_import.py",
     "tests/test_packaging_and_hygiene.py",
     "tests/test_hook_contract_parity.py",
     "tests/test_ops_config_override_isolation.py",
-    "tests/test_release_parity_workflow.py",
+    "tests/test_truth_privacy_hygiene_gate.py",
+    "tests/test_wheel_smoke_gate.py",
+    "tests/test_fractalpus_config_and_cli.py",
+    "tests/test_config_validation.py",
 )
 
 FAST_GATE_STATIC_INVARIANT_TESTS: tuple[str, ...] = (

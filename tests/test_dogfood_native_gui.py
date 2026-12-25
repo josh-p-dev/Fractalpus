@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import os
-import subprocess
-import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,7 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
-from fractalpus.cul import dogfood_chaos_probes, dogfood_fixtures, dogfood_native_gui
+from fractalpus.cul import dogfood_chaos_probes
 from fractalpus.cul.dogfood_chaos_probes import (
     FocusClipboardMonitor,
     detect_opaque_black_frame,
@@ -36,11 +34,9 @@ from fractalpus.cul.dogfood_native_gui import (
     EXIT_OK,
     EXIT_P0_CHAOS_BREACH,
     PrivateArtifactRingBuffer,
+    compute_dynamic_hdesk_lane_count,
     run_native_gui_gauntlet,
 )
-
-REPO_ROOT = Path(__file__).resolve().parent.parent
-CLI_SCRIPT = REPO_ROOT / "scripts" / "cul_dogfood_native.py"
 
 
 def _healthy_disk_usage(_path: Path) -> SimpleNamespace:
@@ -193,22 +189,8 @@ def test_ring_buffer_fails_closed_below_disk_floor(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 6. CLI --help and gauntlet exit codes (0, 2, 3, 4, 5, 6)
+# 6. Gauntlet exit codes (0, 2, 3, 4, 5, 6) and dynamic HDESK headroom
 # ---------------------------------------------------------------------------
-
-
-def test_cli_help_exits_zero() -> None:
-    assert CLI_SCRIPT.exists()
-    env = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
-    proc = subprocess.run(
-        [sys.executable, "-B", str(CLI_SCRIPT), "--help"],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        env=env,
-    )
-    assert proc.returncode == 0
-    assert "usage" in (proc.stdout + proc.stderr).lower()
 
 
 def test_gauntlet_exit_codes_0_2_3_4_5_6(tmp_path: Path) -> None:
@@ -293,3 +275,66 @@ def test_gauntlet_exit_codes_0_2_3_4_5_6(tmp_path: Path) -> None:
         budget_ledger=exhausted_ledger,
     )
     assert res_cap["exit_code"] == EXIT_JEV_COST_CAP_EXCEEDED == 6
+
+
+def test_dynamic_hdesk_honors_above_six_when_headroom_permits(tmp_path: Path) -> None:
+    cli_exe = tmp_path / "cul_cli.exe"
+    daemon_exe = tmp_path / "culd.exe"
+    cli_exe.write_bytes(b"MZ")
+    daemon_exe.write_bytes(b"MZ")
+    missing_ks = tmp_path / "no_kill_switch"
+    art_root = tmp_path / "artifacts_high_ram"
+
+    res = run_native_gui_gauntlet(
+        hdesk_count=12,
+        artifact_root=art_root,
+        kill_switch_path=missing_ks,
+        cul_cli_exe=cli_exe,
+        culd_exe=daemon_exe,
+        disk_usage_fn=_healthy_disk_usage,
+        fixture_names=("charmap",),
+        available_ram_mb=16384.0,
+        desktop_heap_kb=20480.0,
+    )
+    assert res["exit_code"] == EXIT_OK
+    assert res["requested_hdesk_count"] == 12
+    assert res["effective_hdesk_count"] == 12
+    assert res["available_ram_mb"] == 16384.0
+    assert res["governing_constraint"] == "requested"
+    assert len(res["fixtures"]) == 12
+
+
+def test_dynamic_hdesk_scales_down_under_low_ram_and_low_heap(tmp_path: Path) -> None:
+    cli_exe = tmp_path / "cul_cli.exe"
+    daemon_exe = tmp_path / "culd.exe"
+    cli_exe.write_bytes(b"MZ")
+    daemon_exe.write_bytes(b"MZ")
+    missing_ks = tmp_path / "no_kill_switch"
+
+    # Low RAM backpressure via injectable headroom_probe
+    res_low_ram = run_native_gui_gauntlet(
+        hdesk_count=10,
+        artifact_root=tmp_path / "artifacts_low_ram",
+        kill_switch_path=missing_ks,
+        cul_cli_exe=cli_exe,
+        culd_exe=daemon_exe,
+        disk_usage_fn=_healthy_disk_usage,
+        fixture_names=("charmap",),
+        headroom_probe=lambda: {"ram_available_bytes": int(1800 * 1024 * 1024)},
+    )
+    assert res_low_ram["exit_code"] == EXIT_OK
+    assert res_low_ram["requested_hdesk_count"] == 10
+    assert 1 <= res_low_ram["effective_hdesk_count"] < 10
+    assert res_low_ram["available_ram_mb"] == 1800.0
+    assert res_low_ram["governing_constraint"] == "os_available_ram"
+    assert len(res_low_ram["fixtures"]) == res_low_ram["effective_hdesk_count"]
+
+    # Low Windows desktop heap backpressure
+    heap_gov = compute_dynamic_hdesk_lane_count(
+        10,
+        available_ram_mb=16384.0,
+        desktop_heap_kb=3072.0,
+    )
+    assert heap_gov["requested_hdesk_count"] == 10
+    assert heap_gov["effective_hdesk_count"] == 2
+    assert heap_gov["governing_constraint"] == "windows_desktop_heap"

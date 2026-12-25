@@ -6,6 +6,7 @@ stdlib plus internal ``fractalpus.cul.*`` modules.
 
 from __future__ import annotations
 
+import asyncio
 import concurrent.futures
 import importlib
 import inspect
@@ -15,6 +16,7 @@ import socket
 import sys
 import threading
 import time
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -22,17 +24,49 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote_plus, urlparse, urlsplit
 
+from fractalpus.cul.browser_farm_v2 import (
+    BrowserFarmBackend,
+    BrowserFarmRunReport,
+    CDPReconnectSupervisor,
+    DynamicFarmGovernor,
+    HyperParallelBrowserFarmV2,
+    LoopbackHTTPFarmBackend,
+    TabHandoffState,
+    TabJob,
+)
 from fractalpus.cul.cdp_channel import CDPChannelManager
+from fractalpus.cul.cerebellum_daemon import (
+    LiveTrajectoryRecorder,
+    redact_sensitive_payload,
+)
+from fractalpus.cul.choreographer import (
+    _normalize_trajectory_action,
+    evaluate_visual_assertion_spec,
+)
 from fractalpus.cul.errors import (
     AuthGateError,
     KillSwitchError,
     PermissionDeniedError,
+)
+from fractalpus.cul.hdesk_barrier import (
+    BarrierCoordinator,
+    BarrierPhase,
+    ChoreographyBarrier,
+    DeterministicTeardownRegistry,
+    FocusViolationError,
+    ForegroundFocusGuard,
 )
 from fractalpus.cul.hybrid_dispatch import HybridDispatcher
 from fractalpus.cul.jev_vision_pyramid import JevVisualPyramid
 from fractalpus.cul.modality_router import CulModalityRouter
 from fractalpus.cul.native_bridge import NativeBridge
 from fractalpus.cul.native_probe import resolve_cul_cli_binary
+from fractalpus.cul.swarm_choreographer import (
+    RollbackReceipt,
+    VisualAssertionError,
+    VisualAssertionReceipt,
+    VisualAssertionSpec,
+)
 from fractalpus.cul.tier_policy import (
     _AUTH_CONTEXT_FLAGS,
     ActionTier,
@@ -389,6 +423,11 @@ class GhostHands:
         modality_router: CulModalityRouter | None = None,
         vision_pyramid: JevVisualPyramid | None = None,
         native_bridge: NativeBridge | None = None,
+        focus_guard: ForegroundFocusGuard | None = None,
+        teardown_registry: DeterministicTeardownRegistry | None = None,
+        barrier_coordinator: BarrierCoordinator | None = None,
+        trajectory_recorder: LiveTrajectoryRecorder | None = None,
+        browser_farm_governor: DynamicFarmGovernor | None = None,
     ) -> None:
         self.config = config if config is not None else GhostHandsConfig()
         self.repo_root = Path(self.config.repo_root)
@@ -411,7 +450,75 @@ class GhostHands:
         self.modality_router = modality_router
         self.vision_pyramid = vision_pyramid
         self.native_bridge = native_bridge
+        self.focus_guard: ForegroundFocusGuard = (
+            focus_guard
+            if focus_guard is not None
+            else ForegroundFocusGuard(fail_closed=True, auto_restore=True)
+        )
+        self.teardown_registry: DeterministicTeardownRegistry = (
+            teardown_registry
+            if teardown_registry is not None
+            else DeterministicTeardownRegistry()
+        )
+        self.barrier_coordinator: BarrierCoordinator = (
+            barrier_coordinator
+            if barrier_coordinator is not None
+            else BarrierCoordinator()
+        )
+        self.trajectory_recorder: LiveTrajectoryRecorder = (
+            trajectory_recorder
+            if trajectory_recorder is not None
+            else LiveTrajectoryRecorder(
+                repo_root=self.repo_root,
+                tier_policy=self.policy,
+            )
+        )
+        self.browser_farm_governor: DynamicFarmGovernor = (
+            browser_farm_governor
+            if browser_farm_governor is not None
+            else DynamicFarmGovernor()
+        )
         self._log_lock = threading.Lock()
+
+    def _record_live_trajectory(
+        self,
+        *,
+        workflow_name: str,
+        modality: str,
+        steps: Sequence[Mapping[str, Any]],
+        inputs: Mapping[str, Any] | None = None,
+        outputs: Mapping[str, Any] | None = None,
+    ) -> str | None:
+        """Record a successful execution trajectory for Cerebellum distillation."""
+        if not steps:
+            return None
+        try:
+            tid = self.trajectory_recorder.start_trajectory(
+                workflow_name,
+                inputs=redact_sensitive_payload(dict(inputs or {})),
+                provenance="live_execution",
+                source_tier="ghost_hands_facade",
+            )
+            for step in steps:
+                raw_act = str(step.get("action") or "invoke")
+                norm_act = _normalize_trajectory_action(modality, raw_act)
+                self.trajectory_recorder.record_step(
+                    tid,
+                    modality=modality,
+                    action=norm_act,
+                    params=redact_sensitive_payload(dict(step.get("params") or {})),
+                    outputs=redact_sensitive_payload(dict(step.get("outputs") or {})),
+                    succeeded=bool(step.get("succeeded", True)),
+                )
+            self.trajectory_recorder.finish_trajectory(
+                tid,
+                outputs=redact_sensitive_payload(dict(outputs or {})),
+                verified=True,
+            )
+            return tid
+        except OSError as exc:
+            logger.warning("Cerebellum trajectory recording skipped: %s", exc)
+            return None
 
     def _append_outcome(self, record: Mapping[str, Any]) -> None:
         """Append a JSONL outcome receipt without failing callers on logging errors."""
@@ -926,11 +1033,15 @@ class GhostHands:
                     entry["error"] = raw_payload["error"]
             return idx, backend_name, entry, False, not tab_ok
 
+        admissible_concurrency, farm_probe_info = (
+            self.browser_farm_governor.compute_admissible_concurrency()
+        )
         if tier_a_tasks:
-            max_workers = (
-                len(tier_a_tasks)
+            max_workers = max(
+                1,
+                min(len(tier_a_tasks), admissible_concurrency)
                 if effective_max_tabs is None
-                else min(len(tier_a_tasks), effective_max_tabs)
+                else min(len(tier_a_tasks), effective_max_tabs, admissible_concurrency),
             )
             with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
                 futures = [pool.submit(_execute_tier_a, item) for item in tier_a_tasks]
@@ -1003,6 +1114,26 @@ class GhostHands:
                     "latency_ms": latency_ms,
                 }
             )
+        trajectory_id: str | None = None
+        if ok and executed_count > 0:
+            traj_steps = [
+                {
+                    "action": str(t.get("action") or "navigate"),
+                    "params": {"url": str(t.get("url") or t.get("target") or "")},
+                    "outputs": {"status": t.get("status")},
+                    "succeeded": True,
+                }
+                for t in final_tabs
+                if t.get("status") == "ok"
+            ]
+            trajectory_id = self._record_live_trajectory(
+                workflow_name="ghost_hands.browse_swarm",
+                modality="browser",
+                steps=traj_steps,
+                inputs={"mode": effective_mode, "tab_count": len(final_tabs)},
+                outputs={"executed_count": executed_count},
+            )
+
         result: dict[str, Any] = {
             "ok": ok,
             "mode": effective_mode,
@@ -1014,10 +1145,41 @@ class GhostHands:
             "backend_used": backend_used,
             "abstained": abstained,
             "latency_ms": latency_ms,
+            "farm_v2_telemetry": {
+                **farm_probe_info,
+                "min_free_ram_gb_target": self.browser_farm_governor.min_free_ram_gb,
+                "total_429_backoffs": self.browser_farm_governor.total_429_backoffs,
+            },
+            "trajectory_id": trajectory_id,
         }
         if reason is not None:
             result["reason"] = reason
         return result
+
+    def run_browser_farm_v2(
+        self,
+        jobs: Sequence[TabJob],
+        *,
+        backend: BrowserFarmBackend | None = None,
+        governor: DynamicFarmGovernor | None = None,
+        supervisor: CDPReconnectSupervisor | None = None,
+    ) -> BrowserFarmRunReport:
+        """Execute hyper-parallel browser jobs via :class:`HyperParallelBrowserFarmV2`.
+
+        Preserves fail-closed kill-switch, per-tab Tier-B handoff isolation,
+        dynamic RAM/CPU/429 governance (zero static caps), and untrusted web
+        content fencing.
+        """
+        if self.policy.is_kill_switch_engaged():
+            raise KillSwitchError("Kill switch engaged before browser_farm_v2 run")
+        active_backend = backend if backend is not None else LoopbackHTTPFarmBackend()
+        farm = HyperParallelBrowserFarmV2(
+            active_backend,
+            governor=governor if governor is not None else self.browser_farm_governor,
+            supervisor=supervisor if supervisor is not None else CDPReconnectSupervisor(),
+            handoff_state=TabHandoffState(policy=self.policy),
+        )
+        return asyncio.run(farm.run_batch(jobs))
 
     def _run_desktop_action(
         self,
@@ -1321,6 +1483,89 @@ class GhostHands:
         reason: str | None = None
         vision_grounding: dict[str, Any] | None = None
         vision_attempted = False
+        visual_assertion_receipts: list[dict[str, Any]] = []
+        rollback_receipts: list[dict[str, Any]] = []
+        focus_receipt: dict[str, Any] | None = None
+        barrier_receipt: dict[str, Any] | None = None
+        teardown_report: dict[str, Any] | None = None
+
+        lane_id = f"{_method_name}:{app_or_hwnd}"
+        call_phase_id = f"phase-{uuid.uuid4().hex[:10]}"
+        call_barrier = ChoreographyBarrier(
+            BarrierPhase(phase_id=call_phase_id, expected_lanes=(lane_id,))
+        )
+        if self.focus_guard.baseline is None:
+            self.focus_guard.capture_baseline()
+
+        pre_visual_spec = base_context.get("pre_visual_assertion")
+        post_visual_spec = base_context.get("post_visual_assertion")
+        rollback_hook = base_context.get("rollback")
+
+        def _invoke_rollback(exc_obj: BaseException, rb_reason: str) -> None:
+            if not callable(rollback_hook):
+                return
+            rb_t0 = time.perf_counter()
+            rb_status = "ROLLED_BACK"
+            rb_err_type: str | None = None
+            try:
+                rollback_hook({"app_or_hwnd": app_or_hwnd, "lane_id": lane_id}, exc_obj)
+            except Exception as rb_exc:
+                rb_status = "ROLLBACK_FAILED"
+                rb_err_type = type(rb_exc).__name__
+            rb_rec = RollbackReceipt(
+                node_id=lane_id,
+                lane_id=lane_id,
+                checkpoint_id=f"chk-{call_phase_id}",
+                status=rb_status,
+                rollback_registered=True,
+                reason=rb_reason,
+                error_type=rb_err_type,
+                duration_ms=round((time.perf_counter() - rb_t0) * 1000.0, 3),
+                completed_at=time.time(),
+            )
+            rollback_receipts.append(
+                {
+                    "node_id": rb_rec.node_id,
+                    "lane_id": rb_rec.lane_id,
+                    "checkpoint_id": rb_rec.checkpoint_id,
+                    "status": rb_rec.status,
+                    "rollback_registered": rb_rec.rollback_registered,
+                    "reason": rb_rec.reason,
+                    "error_type": rb_rec.error_type,
+                    "duration_ms": rb_rec.duration_ms,
+                    "completed_at": rb_rec.completed_at,
+                }
+            )
+
+        if isinstance(pre_visual_spec, VisualAssertionSpec):
+            try:
+                pre_rec = evaluate_visual_assertion_spec(
+                    pre_visual_spec,
+                    node_id=lane_id,
+                    lane_id=lane_id,
+                    phase="pre",
+                    frame_bytes=image if isinstance(image, bytes) else None,
+                    capture_arg=base_context,
+                )
+                visual_assertion_receipts.append(vars(pre_rec))
+            except VisualAssertionError as exc:
+                failed_rec = (exc.details or {}).get("receipt")
+                if isinstance(failed_rec, VisualAssertionReceipt):
+                    visual_assertion_receipts.append(vars(failed_rec))
+                _invoke_rollback(exc, f"VisualAssertionError: {exc}")
+                call_barrier.poison(str(exc), source_lane=lane_id)
+                error_count += 1
+                reason = "VISUAL_ASSERTION_FAILED"
+                results.append(
+                    {
+                        "index": 0,
+                        "action": _extract_action_name(actions[0]) if actions else "",
+                        "status": "visual_assertion_failed",
+                        "allowed": True,
+                        "error": str(exc),
+                    }
+                )
+                actions = ()
 
         for idx, raw_action in enumerate(actions):
             if isinstance(raw_action, str):
@@ -1709,6 +1954,57 @@ class GhostHands:
             if not step_ok:
                 break
 
+        if (
+            not abstained
+            and paused_tier_b_count == 0
+            and error_count == 0
+            and isinstance(post_visual_spec, VisualAssertionSpec)
+        ):
+            try:
+                post_rec = evaluate_visual_assertion_spec(
+                    post_visual_spec,
+                    node_id=lane_id,
+                    lane_id=lane_id,
+                    phase="post",
+                    frame_bytes=image if isinstance(image, bytes) else None,
+                    capture_arg=base_context,
+                )
+                visual_assertion_receipts.append(vars(post_rec))
+            except VisualAssertionError as exc:
+                failed_rec = (exc.details or {}).get("receipt")
+                if isinstance(failed_rec, VisualAssertionReceipt):
+                    visual_assertion_receipts.append(vars(failed_rec))
+                _invoke_rollback(exc, f"VisualAssertionError: {exc}")
+                call_barrier.poison(str(exc), source_lane=lane_id)
+                error_count += 1
+                reason = "VISUAL_ASSERTION_FAILED"
+
+        if not abstained and paused_tier_b_count == 0 and error_count == 0:
+            try:
+                b_rec = call_barrier.arrive(lane_id, surface_kind=effective_tier)
+                barrier_receipt = b_rec.to_dict()
+            except Exception as exc:
+                error_count += 1
+                reason = reason or f"BARRIER_ERROR:{type(exc).__name__}"
+
+        try:
+            f_rec = self.focus_guard.verify(
+                lane_id=lane_id,
+                surface_kind=effective_tier,
+            )
+            focus_receipt = f_rec.to_dict()
+        except FocusViolationError as exc:
+            focus_receipt = exc.receipt.to_dict()
+            _invoke_rollback(exc, f"FocusViolationError: {exc}")
+            call_barrier.poison(str(exc), source_lane=lane_id)
+            abstained = True
+            error_count += 1
+            reason = "FOCUS_VIOLATION"
+
+        teardown_report = self.teardown_registry.teardown_all(
+            reason=f"{_method_name}_complete"
+        ).to_dict()
+
         if abstained and reason == "KILL_SWITCH_ENGAGED":
             backend_used = "kill_switch"
         elif backends_seen:
@@ -1720,6 +2016,27 @@ class GhostHands:
 
         ok = (not abstained) and (paused_tier_b_count == 0) and (error_count == 0)
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+
+        trajectory_id: str | None = None
+        if ok and executed_count > 0:
+            traj_steps = [
+                {
+                    "action": str(r.get("action") or "invoke"),
+                    "params": {"app_or_hwnd": str(app_or_hwnd), "desktop_tier": effective_tier},
+                    "outputs": {"status": r.get("status")},
+                    "succeeded": True,
+                }
+                for r in results
+                if r.get("status") == "ok"
+            ]
+            trajectory_id = self._record_live_trajectory(
+                workflow_name=f"ghost_hands.{_method_name}",
+                modality="desktop",
+                steps=traj_steps,
+                inputs={"app_or_hwnd": str(app_or_hwnd), "desktop_tier": effective_tier},
+                outputs={"executed_count": executed_count},
+            )
+
         if not _skip_outcome_log:
             self._append_outcome(
                 {
@@ -1750,6 +2067,12 @@ class GhostHands:
             "backend_used": backend_used,
             "abstained": abstained,
             "latency_ms": latency_ms,
+            "focus_receipt": focus_receipt,
+            "barrier_receipt": barrier_receipt,
+            "teardown_report": teardown_report,
+            "visual_assertion_receipts": visual_assertion_receipts,
+            "rollback_receipts": rollback_receipts,
+            "trajectory_id": trajectory_id,
         }
         if reason is not None:
             out["reason"] = reason

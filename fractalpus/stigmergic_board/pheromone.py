@@ -7,10 +7,32 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 import math
-import re
 import time
 from typing import Any, Literal
 import uuid
+
+from fractalpus.stigmergic_board.privacy import (
+    LeakageError,
+    PrivacyViolationError,
+    SECRET_PATTERNS,
+    sanitize_public_text,
+    validate_no_secrets,
+)
+
+__all__ = [
+    "DEFAULT_DECAY_LAMBDA",
+    "DEFAULT_REINFORCE_ALPHA",
+    "DEFAULT_TTL_SECONDS",
+    "LeakageError",
+    "Pheromone",
+    "PheromoneKind",
+    "PrivacyViolationError",
+    "SECRET_PATTERNS",
+    "VALID_PHEROMONE_KINDS",
+    "normalize_scope",
+    "sanitize_public_text",
+    "validate_no_secrets",
+]
 
 PheromoneKind = Literal["repel", "attract", "claim"]
 VALID_PHEROMONE_KINDS: frozenset[str] = frozenset({"repel", "attract", "claim"})
@@ -20,43 +42,11 @@ DEFAULT_DECAY_LAMBDA: float = 0.0005
 DEFAULT_REINFORCE_ALPHA: float = 1.0
 
 
-class PrivacyViolationError(ValueError):
-    """Raised when a pheromone payload contains secrets or raw image data."""
-
-
-_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("bearer_token", re.compile(r"\bBearer\s+[A-Za-z0-9\-._~+/]{12,}=*", re.IGNORECASE)),
-    ("github_token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b")),
-    ("github_pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
-    ("api_key_sk", re.compile(r"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9\-_]{20,}\b")),
-    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z\-_]{30,}\b")),
-    ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    ("slack_token", re.compile(r"\bxox[baprs]-[0-9A-Za-z\-]{16,}\b")),
-    ("private_key_pem", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
-    ("data_uri_image", re.compile(r"data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]{32,}")),
-    ("raw_png_base64", re.compile(r"\biVBORw0KGgo[A-Za-z0-9+/=]{40,}")),
-    ("raw_jpeg_base64", re.compile(r"/9j/4AAQSkZJRg[A-Za-z0-9+/=]{40,}")),
-)
-
-
 def normalize_scope(scope: str) -> str:
     """Normalize a hierarchical slash-delimited scope key."""
     cleaned = str(scope).strip().replace("\\", "/")
     parts = [part for part in cleaned.split("/") if part]
     return "/".join(parts)
-
-
-def validate_no_secrets(*values: str | None) -> None:
-    """Reject raw secrets, bearer tokens, or raw base64 images before persisting."""
-    for value in values:
-        if not value:
-            continue
-        text = str(value)
-        for label, pattern in _SECRET_PATTERNS:
-            if pattern.search(text):
-                raise PrivacyViolationError(
-                    f"Refusing to persist pheromone containing sensitive payload ({label})."
-                )
 
 
 def _clamp_strength(value: float) -> float:

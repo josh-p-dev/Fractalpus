@@ -274,6 +274,16 @@ class CITriageSniperV2:
         record = {"ts": _utc_iso(self.clock()), **event}
         _append_jsonl(self.events_path, record)  # type: ignore[arg-type]
 
+    def _record_merkle(self, payload: dict[str, Any]) -> None:
+        """Lazy, fail-open Merkle provenance recording for CI triage actions."""
+        try:
+            from fractalpus.merkle_provenance import MerkleProvenanceLedger
+
+            ledger = MerkleProvenanceLedger(self.repo_root / ".ops" / "merkle_provenance.jsonl")
+            ledger.record_action("custom", "autopilot.ci_triage_v2", payload)
+        except Exception:
+            pass
+
     def run_once(self) -> dict[str, Any]:
         """Scan open PRs once and dispatch at most 1 triage sniper per (pr_number, head_sha)."""
         assert self.state_path is not None
@@ -348,6 +358,18 @@ class CITriageSniperV2:
                     "dispatched_at": _utc_iso(now),
                     "returncode": rc,
                 }
+                self._record_merkle(
+                    {
+                        "action": "dispatch_ci_triage_sniper",
+                        "pr_number": pr_number,
+                        "head_sha": head_sha,
+                        "branch": branch,
+                        "check_name": check_name,
+                        "family": classification["family"],
+                        "used_jev": bool(classification["used_jev"]),
+                        "returncode": rc,
+                    }
+                )
 
             event = {
                 "action": "dispatch_ci_triage_sniper",

@@ -30,6 +30,92 @@ ACTIVE_SUBPROCESS_NAMES: frozenset[str] = frozenset(
 INACTIVE_CARD_STATUSES: frozenset[str] = frozenset(
     {"done", "retired", "archived", "completed", "closed"}
 )
+IDLE_STATE_VALUES: frozenset[str] = frozenset({"IDLE", "RUN_STATE_IDLE"})
+CANCELLATION_MARKERS: tuple[tuple[str, str], ...] = (
+    ("PLANNER_RESPONSE: CANCELED", "planner_response_canceled"),
+    ("Step was canceled", "step_was_canceled"),
+)
+
+
+def detect_transcript_cancellation(
+    transcript_path: Path | str | None,
+    *,
+    tail_bytes: int = 32768,
+) -> dict[str, Any]:
+    """Read the tail of a lane's ``transcript.jsonl`` and detect cancellation or silent IDLE."""
+    result: dict[str, Any] = {
+        "canceled": False,
+        "idle_silent": False,
+        "reason": "none",
+        "marker": None,
+        "source": None,
+    }
+    if not transcript_path:
+        return result
+    path = Path(transcript_path)
+    if not path.is_file():
+        return result
+    result["source"] = str(path)
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            if size > tail_bytes:
+                fh.seek(size - tail_bytes)
+            raw = fh.read()
+        text = raw.decode("utf-8", errors="replace")
+    except Exception:
+        return result
+
+    for marker, reason in CANCELLATION_MARKERS:
+        if marker in text:
+            result["canceled"] = True
+            result["reason"] = reason
+            result["marker"] = marker
+            return result
+
+    if "RUN_STATE_IDLE" in text:
+        result["idle_silent"] = True
+        result["reason"] = "silent_idle"
+        result["marker"] = "IDLE"
+        return result
+
+    for line in reversed(text.splitlines()):
+        stripped = line.strip()
+        if not stripped or not stripped.startswith("{"):
+            continue
+        try:
+            obj = json.loads(stripped)
+        except Exception:
+            continue
+        if isinstance(obj, dict):
+            for key in ("run_state", "status"):
+                val = obj.get(key)
+                if isinstance(val, str) and val.strip().upper() in IDLE_STATE_VALUES:
+                    result["idle_silent"] = True
+                    result["reason"] = "silent_idle"
+                    result["marker"] = "IDLE"
+                    return result
+    return result
+
+
+def _inspect_lane_transcript(
+    card: dict[str, Any],
+    transcript_path: Path | str | None = None,
+    *,
+    tail_bytes: int = 32768,
+) -> dict[str, Any]:
+    """Combine transcript tail cancellation detection with shift-card IDLE state."""
+    signal = detect_transcript_cancellation(transcript_path, tail_bytes=tail_bytes)
+    if signal["canceled"] or signal["idle_silent"]:
+        return signal
+    for key in ("run_state", "status"):
+        val = card.get(key)
+        if isinstance(val, str) and val.strip().upper() in IDLE_STATE_VALUES:
+            signal["idle_silent"] = True
+            signal["reason"] = "silent_idle"
+            signal["marker"] = "IDLE"
+            return signal
+    return signal
 
 
 def _now_ts() -> float:
@@ -330,6 +416,7 @@ class HeartbeatSupervisorDaemon:
     governor: DynamicResourceGovernor | None = None
     subprocess_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None
     active_process_checker: Callable[[str | Path | None], bool] | None = None
+    parent_push_dispatcher: Callable[[str, dict[str, Any]], Any] | None = None
     clock: Callable[[], float] = _now_ts
 
     def __post_init__(self) -> None:
@@ -386,15 +473,35 @@ class HeartbeatSupervisorDaemon:
             cards.append(card)
         return cards
 
-    def _transcript_silence_age(self, cid: str, card_path: Path) -> tuple[float, str]:
-        candidates = [
-            self.brain_dir / cid / ".system_generated" / "logs" / "transcript.jsonl",
-            self.brain_dir / cid / "transcript.jsonl",
-        ]
-        now = self.clock()
+    def _resolve_transcript_path(self, cid: str, card: dict[str, Any] | None = None) -> Path | None:
+        candidates: list[Path] = []
+        if card:
+            for key in ("transcript_path", "transcript"):
+                raw = card.get(key)
+                if raw:
+                    candidates.append(Path(str(raw)))
+        candidates.extend(
+            [
+                self.shifts_dir / cid / "transcript.jsonl",
+                self.brain_dir / cid / ".system_generated" / "logs" / "transcript.jsonl",
+                self.brain_dir / cid / "transcript.jsonl",
+            ]
+        )
         for cand in candidates:
             if cand.is_file():
-                return max(0.0, now - cand.stat().st_mtime), str(cand)
+                return cand
+        return None
+
+    def _transcript_silence_age(
+        self,
+        cid: str,
+        card_path: Path,
+        card: dict[str, Any] | None = None,
+    ) -> tuple[float, str]:
+        now = self.clock()
+        transcript_path = self._resolve_transcript_path(cid, card)
+        if transcript_path is not None:
+            return max(0.0, now - transcript_path.stat().st_mtime), str(transcript_path)
         if card_path.is_file():
             return max(0.0, now - card_path.stat().st_mtime), str(card_path)
         return 0.0, ""
@@ -402,6 +509,16 @@ class HeartbeatSupervisorDaemon:
     def _emit(self, event: dict[str, Any]) -> None:
         record = {"ts": _utc_iso(self.clock()), **event}
         _append_jsonl(self.events_path, record)  # type: ignore[arg-type]
+
+    def _record_merkle(self, payload: dict[str, Any]) -> None:
+        """Lazy, fail-open Merkle provenance recording for supervisor actions."""
+        try:
+            from fractalpus.merkle_provenance import MerkleProvenanceLedger
+
+            ledger = MerkleProvenanceLedger(self.repo_root / ".ops" / "merkle_provenance.jsonl")
+            ledger.record_action("custom", "autopilot.heartbeat_supervisor", payload)
+        except Exception:
+            pass
 
     def run_once(self) -> dict[str, Any]:
         """Execute one supervisor sweep across all active shift cards."""
@@ -421,7 +538,9 @@ class HeartbeatSupervisorDaemon:
             cid = card["cid"]
             worktree = card.get("worktree") or card.get("worktree_path")
             issue = card.get("issue") or card.get("github_issue")
-            age, source_path = self._transcript_silence_age(cid, Path(card["_card_path"]))
+            transcript_path = self._resolve_transcript_path(cid, card)
+            age, source_path = self._transcript_silence_age(cid, Path(card["_card_path"]), card)
+            signal = _inspect_lane_transcript(card, transcript_path)
             lane_state = lanes.setdefault(cid, {})
 
             if age < self.nudge_sec:
@@ -469,6 +588,19 @@ class HeartbeatSupervisorDaemon:
                     rc = proc.returncode
                     lane_state["nudged_at"] = now
                     lane_state["nudge_count"] = int(lane_state.get("nudge_count", 0)) + 1
+                    self._record_merkle(
+                        {
+                            "action": "nudge",
+                            "cid": cid,
+                            "silence_age_sec": round(age, 1),
+                            "returncode": rc,
+                            "nudge_count": lane_state["nudge_count"],
+                            "reason": signal["reason"],
+                            "marker": signal["marker"],
+                            "canceled": signal["canceled"],
+                            "idle_silent": signal["idle_silent"],
+                        }
+                    )
                 event = {
                     "action": "nudge",
                     "cid": cid,
@@ -477,6 +609,10 @@ class HeartbeatSupervisorDaemon:
                     "returncode": rc,
                     "source": source_path,
                     "jev": jev_info,
+                    "reason": signal["reason"],
+                    "marker": signal["marker"],
+                    "canceled": signal["canceled"],
+                    "idle_silent": signal["idle_silent"],
                 }
                 self._emit(event)
                 actions.append(event)
@@ -526,6 +662,97 @@ class HeartbeatSupervisorDaemon:
                     rescue_rc = self.subprocess_runner(rescue_cmd).returncode
                     retire_rc = self.subprocess_runner(retire_cmd).returncode
                     lane_state["rescued_at"] = now
+                    self._record_merkle(
+                        {
+                            "action": "rescue_and_retire",
+                            "cid": cid,
+                            "silence_age_sec": round(age, 1),
+                            "issue": issue,
+                            "rescue_returncode": rescue_rc,
+                            "retire_returncode": retire_rc,
+                        }
+                    )
+
+                parent_cid = str(
+                    card.get("parent_cid") or card.get("parent_conversation_id") or ""
+                ).strip()
+                parent_push_escalation: dict[str, Any] | None = None
+                if parent_cid:
+                    esc_reason = (
+                        signal["reason"]
+                        if signal["reason"]
+                        in {"planner_response_canceled", "step_was_canceled", "silent_idle"}
+                        else "stalled"
+                    )
+                    if signal["canceled"]:
+                        recommended_action = "respawn_canceled_child"
+                    elif signal["idle_silent"]:
+                        recommended_action = "rescue_idle_child"
+                    else:
+                        recommended_action = "rescue_stalled_child"
+                    push_payload: dict[str, Any] = {
+                        "event": "parent_push_escalation",
+                        "parent_cid": parent_cid,
+                        "child_cid": cid,
+                        "reason": esc_reason,
+                        "silence_age_sec": round(age, 1),
+                        "marker": signal["marker"],
+                        "recommended_action": recommended_action,
+                    }
+                    push_rc = 0
+                    push_transport = "dry_run"
+                    if not self.dry_run:
+                        if self.parent_push_dispatcher is not None:
+                            self.parent_push_dispatcher(parent_cid, push_payload)
+                            push_transport = "custom_dispatcher"
+                        else:
+                            routed_via_comms_v2 = False
+                            try:
+                                from fractalpus.comms.router import send_envelope
+
+                                send_envelope(
+                                    recipient=parent_cid,
+                                    event="HEARTBEAT_ALERT",
+                                    payload=push_payload,
+                                )
+                                routed_via_comms_v2 = True
+                                push_transport = "comms_v2"
+                                push_rc = 0
+                            except Exception:
+                                routed_via_comms_v2 = False
+
+                            if not routed_via_comms_v2:
+                                push_cmd = [
+                                    "fractalpus",
+                                    "bus",
+                                    "send",
+                                    "--cid",
+                                    parent_cid,
+                                    "--message",
+                                    json.dumps(push_payload, sort_keys=True),
+                                ]
+                                push_rc = self.subprocess_runner(push_cmd).returncode
+                                push_transport = "bus_send"
+                        self._record_merkle(
+                            {
+                                "action": "parent_push_escalation",
+                                "parent_cid": parent_cid,
+                                "child_cid": cid,
+                                "reason": esc_reason,
+                                "silence_age_sec": round(age, 1),
+                                "marker": signal["marker"],
+                                "recommended_action": recommended_action,
+                                "transport": push_transport,
+                                "returncode": push_rc,
+                            }
+                        )
+                    parent_push_escalation = {
+                        **push_payload,
+                        "dispatched": not self.dry_run,
+                        "transport": push_transport,
+                        "returncode": push_rc,
+                    }
+
                 event = {
                     "action": "rescue_and_retire",
                     "cid": cid,
@@ -535,7 +762,13 @@ class HeartbeatSupervisorDaemon:
                     "dry_run": self.dry_run,
                     "rescue_returncode": rescue_rc,
                     "retire_returncode": retire_rc,
+                    "reason": signal["reason"],
+                    "marker": signal["marker"],
+                    "canceled": signal["canceled"],
+                    "idle_silent": signal["idle_silent"],
                 }
+                if parent_push_escalation is not None:
+                    event["parent_push_escalation"] = parent_push_escalation
                 self._emit(event)
                 actions.append(event)
 

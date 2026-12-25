@@ -49,6 +49,253 @@ except ImportError:
         _env_spec.loader.exec_module(_env)  # type: ignore[union-attr]
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+_BOARD_CACHE: dict[str, Any] = {}
+_CONFLICT_HAZARD_RE = re.compile(
+    r"\b(?:merge conflict|conflict\s*\(|both modified:|rebase conflict)\b",
+    re.IGNORECASE,
+)
+_TEST_CMD_RE = re.compile(
+    r"\b(?:pytest|unittest|npm\s+test|pnpm\s+test|cargo\s+test|go\s+test|vitest|jest)\b",
+    re.IGNORECASE,
+)
+_PR_CREATE_RE = re.compile(r"\bgh\s+pr\s+create\b", re.IGNORECASE)
+_CMD_ARG_KEYS: tuple[str, ...] = ("CommandLine", "command", "cmd", "script")
+_RESULT_CONTAINER_KEYS: tuple[str, ...] = (
+    "toolResult",
+    "tool_response",
+    "response",
+    "tool_output",
+    "result",
+)
+_PATH_TOKEN_RE = re.compile(
+    r"(?:[A-Za-z0-9_.-]+[/\\])+[A-Za-z0-9_.-]+\.[A-Za-z0-9]+|[A-Za-z0-9_.-]+\.(?:py|pyi|json|jsonl|md|ts|tsx|js|jsx|toml|ya?ml|sh|ps1)"
+)
+
+
+def _get_stigmergy_api() -> tuple[Any, Any, Any] | None:
+    """Lazy-import canonical stigmergic board helpers (fail-open)."""
+    try:
+        from fractalpus.stigmergic_board import (
+            StigmergicBoard,
+            resolve_shared_board_dir,
+            sanitize_public_text,
+        )
+
+        return StigmergicBoard, resolve_shared_board_dir, sanitize_public_text
+    except Exception as exc:  # noqa: BLE001
+        print(f"[post_tool_use] stigmergy import error: {exc}", file=sys.stderr)
+        return None
+
+
+def _get_merkle_append_fn() -> Any | None:
+    """Lazy-import canonical Merkle hook provenance appender (fail-open)."""
+    try:
+        from fractalpus.merkle_provenance import append_hook_provenance_receipt
+
+        return append_hook_provenance_receipt
+    except Exception as exc:  # noqa: BLE001
+        print(f"[post_tool_use] merkle import error: {exc}", file=sys.stderr)
+        return None
+
+
+def _get_cached_board(anchor: Path) -> Any | None:
+    """Return a cached `StigmergicBoard` for the resolved shared board root."""
+    api = _get_stigmergy_api()
+    if api is None:
+        return None
+    board_cls, resolve_fn, _ = api
+    board_dir = resolve_fn(repo_path=anchor)
+    key = str(board_dir)
+    cached = _BOARD_CACHE.get(key)
+    if cached is not None and cached.db_path.is_file():
+        return cached
+    board = board_cls(board_dir=board_dir)
+    _BOARD_CACHE[key] = board
+    return board
+
+
+def _sanitize_text_safe(text: str, sanitize_fn: Any | None = None) -> str:
+    raw = str(text or "")
+    if sanitize_fn is None:
+        api = _get_stigmergy_api()
+        sanitize_fn = api[2] if api is not None else None
+    if callable(sanitize_fn):
+        try:
+            return str(sanitize_fn(raw))
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        return str(_env.redact_secret_text(raw, max_len=0))
+    except Exception:  # noqa: BLE001
+        return "<REDACTED>"
+
+
+def _extract_command_string(tool_input: Mapping[str, Any]) -> str:
+    for key in _CMD_ARG_KEYS:
+        val = tool_input.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _extract_outcome_fields(payload: Mapping[str, Any]) -> tuple[int | None, bool, str]:
+    """Return `(exit_code, is_error, diagnostic_text)` from a PostToolUse payload."""
+    exit_code: int | None = None
+    is_error = False
+    diag_parts: list[str] = []
+
+    containers: list[Mapping[str, Any]] = [payload]
+    for key in _RESULT_CONTAINER_KEYS:
+        val = payload.get(key)
+        if isinstance(val, Mapping):
+            containers.append(val)
+
+    for container in containers:
+        if exit_code is None:
+            for code_key in ("exit_code", "returncode", "exitCode"):
+                raw_code = container.get(code_key)
+                if isinstance(raw_code, int) and not isinstance(raw_code, bool):
+                    exit_code = raw_code
+                    break
+        if container.get("is_error") is True:
+            is_error = True
+        status_raw = container.get("status")
+        if isinstance(status_raw, str):
+            low = status_raw.strip().lower()
+            if low in ("error", "err", "fail", "failed", "exception", "timeout"):
+                is_error = True
+        for text_key in ("error", "stderr", "output", "stdout", "message"):
+            raw_text = container.get(text_key)
+            if isinstance(raw_text, str) and raw_text.strip():
+                if text_key == "error":
+                    is_error = True
+                diag_parts.append(raw_text.strip()[:400])
+
+    if exit_code is not None and exit_code != 0:
+        is_error = True
+    return exit_code, is_error, " ".join(diag_parts)[:600]
+
+
+def _relative_scope(target_path: Path, anchor: Path) -> str:
+    try:
+        root = _find_config_repo_root(target_path)
+        rel = target_path.resolve().relative_to(root.resolve())
+        return rel.as_posix()
+    except (ValueError, OSError):
+        pass
+    try:
+        rel = target_path.resolve().relative_to(anchor.resolve())
+        return rel.as_posix()
+    except (ValueError, OSError):
+        return target_path.name or "file"
+
+
+def _derive_command_scope(command: str) -> str:
+    if _PR_CREATE_RE.search(command):
+        return "git/pr"
+    match = _PATH_TOKEN_RE.search(command)
+    if match:
+        token = match.group(0).replace("\\", "/").lstrip("./")
+        if _TEST_CMD_RE.search(command):
+            return token if token.startswith("tests/") else f"tests/{token}"
+        return token
+    if _TEST_CMD_RE.search(command):
+        return "tests/pytest"
+    tokens = command.split()
+    head = tokens[0].replace("\\", "/").rsplit("/", 1)[-1].lower() if tokens else "shell"
+    for suffix in (".exe", ".cmd", ".bat", ".ps1"):
+        if head.endswith(suffix):
+            head = head[: -len(suffix)]
+            break
+    head_clean = re.sub(r"[^a-z0-9_.-]+", "_", head).strip("_") or "shell"
+    return f"cmd/{head_clean}"
+
+
+def _emit_stigmergy_signal(
+    *,
+    anchor: Path,
+    kind: str,
+    scope: str,
+    summary: str,
+    evidence: str = "",
+    author_cid: str = "",
+    ttl_seconds: float = 1800.0,
+    tags: tuple[str, ...] = (),
+) -> bool:
+    """Deposit a secret-redacted pheromone to the shared StigmergicBoard (fail-open)."""
+    try:
+        api = _get_stigmergy_api()
+        if api is None:
+            return False
+        _, _, sanitize_fn = api
+        board = _get_cached_board(anchor)
+        if board is None:
+            return False
+        safe_scope = _sanitize_text_safe(scope, sanitize_fn).replace("\\", "/").strip("/")
+        if not safe_scope:
+            safe_scope = "tool/unknown"
+        safe_summary = _sanitize_text_safe(summary, sanitize_fn).strip()
+        if not safe_summary:
+            safe_summary = f"{kind} {safe_scope}"
+        safe_summary = safe_summary[:240]
+        safe_evidence = _sanitize_text_safe(evidence, sanitize_fn).strip()[:320] if evidence else None
+        safe_tags = tuple(_sanitize_text_safe(t, sanitize_fn).strip() for t in tags if str(t).strip())
+        board.post(
+            kind=kind,
+            scope=safe_scope,
+            summary=safe_summary,
+            evidence=safe_evidence,
+            author_cid=author_cid,
+            ttl_seconds=ttl_seconds,
+            tags=safe_tags,
+        )
+        return True
+    except Exception as exc:  # noqa: BLE001
+        print(f"[post_tool_use] stigmergy post error: {exc}", file=sys.stderr)
+        return False
+
+
+def _emit_merkle_receipt(
+    *,
+    anchor: Path,
+    tool_name: str,
+    target_sha256: str,
+    summary: str,
+    exit_code: int,
+    cid: str,
+) -> bool:
+    """Append a fast, secret-redacted Merkle provenance receipt (fail-open)."""
+    try:
+        append_fn = _get_merkle_append_fn()
+        if append_fn is None:
+            return False
+        ops = _env.resolve_ops_dir(anchor)
+        ops_dir = ops if isinstance(ops, Path) else Path(ops) if ops else anchor / ".ops"
+        ledger_path = ops_dir / "merkle_provenance.jsonl"
+        safe_summary = _sanitize_text_safe(summary)[:240]
+        append_fn(
+            ledger_path,
+            tool_name=tool_name,
+            target_sha256=target_sha256,
+            summary=safe_summary,
+            exit_code=exit_code,
+            cid=cid,
+            actor="post_tool_use",
+            fsync=False,
+        )
+        return True
+    except Exception as exc:  # noqa: BLE001
+        print(f"[post_tool_use] merkle append error: {exc}", file=sys.stderr)
+        return False
+
+
+def _compute_file_sha256_safe(path: Path, fallback_text: str) -> str:
+    try:
+        if path.is_file() and path.stat().st_size <= 2_000_000:
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        pass
+    return hashlib.sha256(fallback_text.encode("utf-8", errors="replace")).hexdigest()
 
 
 def _load_script_module(module_name: str, directory: Path | None = None) -> Any:
@@ -850,45 +1097,175 @@ def handle_post_tool_use(
         conversation_id=conversation_id,
     )
 
+    exit_code, is_error, diag_text = _extract_outcome_fields(payload)
+    exit_code_int = exit_code if exit_code is not None else (1 if is_error else 0)
+    has_conflict = bool(_CONFLICT_HAZARD_RE.search(diag_text))
+
     if tool_lower in _EDIT_TOOL_NAMES:
         target_str = _extract_target_path(tool_input)
+        target_path: Path | None = None
         if target_str:
             target_path = Path(target_str)
             if not target_path.is_absolute() and cwd:
                 target_path = Path(cwd) / target_path
-            if target_path.name.lower() == "done.json" and target_path.is_file():
-                done_data = _read_json_file(target_path)
-                if done_data is not None:
-                    parent_cid = resolve_parent_conversation_id(target_path, done_data)
-                    if parent_cid:
-                        audit_result: dict[str, Any] | None = None
-                        try:
-                            audit_result = _maybe_audit_done_receipt(
-                                target_path,
-                                done_data,
-                                timeout_s=_DONE_AUDIT_TIMEOUT_S,
-                            )
-                        except Exception as exc:  # noqa: BLE001
-                            print(f"[post_tool_use] audit_done_receipt error: {exc}", file=sys.stderr)
-                            audit_result = None
-                        message = build_done_message(
+        anchor = (
+            target_path.parent
+            if target_path is not None
+            else (Path(cwd) if cwd else Path.cwd())
+        )
+
+        if target_path is not None and target_path.name.lower() == "done.json" and target_path.is_file():
+            done_data = _read_json_file(target_path)
+            if done_data is not None:
+                done_sha = _compute_done_sha256(target_path, done_data)
+                term_status, outcome_kind, _ = _normalize_terminal_state(done_data)
+                slot = str(done_data.get("slot") or "").strip() or target_path.parent.name
+                raw_summary = str(
+                    done_data.get("summary")
+                    or done_data.get("error")
+                    or done_data.get("blocker")
+                    or f"DONE.json {slot} status={term_status}"
+                )
+                done_cid = str(done_data.get("conversation_id") or conversation_id or "")
+                _emit_merkle_receipt(
+                    anchor=anchor,
+                    tool_name=tool_name,
+                    target_sha256=done_sha,
+                    summary=raw_summary,
+                    exit_code=0 if term_status in ("completed", "done") else 1,
+                    cid=done_cid,
+                )
+                if term_status in ("completed", "done") and outcome_kind not in ("failed", "blocked"):
+                    _emit_stigmergy_signal(
+                        anchor=anchor,
+                        kind="attract",
+                        scope=f"done/{slot}",
+                        summary=f"DONE completed: {raw_summary}",
+                        evidence=f"done_sha256={done_sha[:16]}",
+                        author_cid=done_cid,
+                        ttl_seconds=3600.0,
+                        tags=("done_completed",),
+                    )
+                elif term_status in ("failed", "blocked", "blocked_partial") or outcome_kind in ("failed", "blocked"):
+                    _emit_stigmergy_signal(
+                        anchor=anchor,
+                        kind="repel",
+                        scope=f"done/{slot}",
+                        summary=f"DONE {term_status}: {raw_summary}",
+                        evidence=f"done_sha256={done_sha[:16]}",
+                        author_cid=done_cid,
+                        ttl_seconds=3600.0,
+                        tags=(f"done_{outcome_kind or term_status}",),
+                    )
+                parent_cid = resolve_parent_conversation_id(target_path, done_data)
+                if parent_cid:
+                    audit_result: dict[str, Any] | None = None
+                    try:
+                        audit_result = _maybe_audit_done_receipt(
                             target_path,
                             done_data,
-                            audit_result=audit_result,
+                            timeout_s=_DONE_AUDIT_TIMEOUT_S,
                         )
-                        sender = notify_fn or _default_notify
-                        try:
-                            sender(parent_cid, message)
-                        except Exception as exc:  # noqa: BLE001
-                            print(
-                                f"[post_tool_use] failed to notify parent {parent_cid}: {exc}",
-                                file=sys.stderr,
-                            )
-                            return False
-                        return True
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"[post_tool_use] audit_done_receipt error: {exc}", file=sys.stderr)
+                        audit_result = None
+                    message = build_done_message(
+                        target_path,
+                        done_data,
+                        audit_result=audit_result,
+                    )
+                    sender = notify_fn or _default_notify
+                    try:
+                        sender(parent_cid, message)
+                    except Exception as exc:  # noqa: BLE001
+                        print(
+                            f"[post_tool_use] failed to notify parent {parent_cid}: {exc}",
+                            file=sys.stderr,
+                        )
+                        return False
+                    return True
+            return False
+
+        rel_scope = (
+            _relative_scope(target_path, anchor)
+            if target_path is not None
+            else f"tool/{tool_lower}"
+        )
+        edit_summary = f"{tool_name} {rel_scope}"
+        target_sha = (
+            _compute_file_sha256_safe(target_path, edit_summary)
+            if target_path is not None
+            else hashlib.sha256(edit_summary.encode("utf-8", errors="replace")).hexdigest()
+        )
+        _emit_merkle_receipt(
+            anchor=anchor,
+            tool_name=tool_name,
+            target_sha256=target_sha,
+            summary=edit_summary,
+            exit_code=exit_code_int,
+            cid=conversation_id,
+        )
+        if is_error or has_conflict:
+            _emit_stigmergy_signal(
+                anchor=anchor,
+                kind="repel",
+                scope=rel_scope,
+                summary=f"{edit_summary} failed: {diag_text or f'exit={exit_code_int}'}",
+                evidence=diag_text,
+                author_cid=conversation_id,
+                ttl_seconds=1800.0,
+                tags=("conflict",) if has_conflict else ("edit_error",),
+            )
         return False
 
     if tool_lower in _SHELL_TOOL_NAMES:
+        anchor = Path(cwd) if cwd else Path.cwd()
+        cmd = _extract_command_string(tool_input)
+        cmd_scope = _derive_command_scope(cmd) if cmd else f"cmd/{tool_lower}"
+        cmd_summary = cmd if cmd else f"{tool_name} exit={exit_code_int}"
+        cmd_sha = hashlib.sha256(cmd_summary.encode("utf-8", errors="replace")).hexdigest()
+        _emit_merkle_receipt(
+            anchor=anchor,
+            tool_name=tool_name,
+            target_sha256=cmd_sha,
+            summary=cmd_summary,
+            exit_code=exit_code_int,
+            cid=conversation_id,
+        )
+        if is_error or has_conflict:
+            _emit_stigmergy_signal(
+                anchor=anchor,
+                kind="repel",
+                scope=cmd_scope,
+                summary=f"command failed (exit={exit_code_int}): {cmd_summary}",
+                evidence=diag_text,
+                author_cid=conversation_id,
+                ttl_seconds=1800.0,
+                tags=("conflict",) if has_conflict else ("shell_error",),
+            )
+        elif exit_code == 0 or (exit_code is None and not is_error and _PR_CREATE_RE.search(cmd)):
+            if _PR_CREATE_RE.search(cmd):
+                _emit_stigmergy_signal(
+                    anchor=anchor,
+                    kind="attract",
+                    scope="git/pr",
+                    summary=f"PR created: {cmd_summary}",
+                    evidence=diag_text,
+                    author_cid=conversation_id,
+                    ttl_seconds=3600.0,
+                    tags=("pr_created",),
+                )
+            elif _TEST_CMD_RE.search(cmd):
+                _emit_stigmergy_signal(
+                    anchor=anchor,
+                    kind="attract",
+                    scope=cmd_scope,
+                    summary=f"tests green (exit=0): {cmd_summary}",
+                    evidence=diag_text,
+                    author_cid=conversation_id,
+                    ttl_seconds=1800.0,
+                    tags=("tests_green",),
+                )
         _dispatch_optional_tool_output_filter(payload)
 
     return False

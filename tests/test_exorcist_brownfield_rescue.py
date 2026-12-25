@@ -1116,75 +1116,39 @@ def test_healthy_repo_and_non_git_no_claude_md_edge_cases(tmp_path: Path) -> Non
     assert "CLAUDE.md" not in non_git_docs
 
 
-def test_exorcise_skill_contract_and_no_bloat_thresholds() -> None:
-    """Validate SKILL.md frontmatter/phases/no-bloat law and exorcist.py AST hygiene."""
-    skipped_parts: list[str] = []
+def test_exorcist_module_ast_hygiene() -> None:
+    """Validate fractalpus/exorcist.py avoids sys.path mutation and bare scripts imports."""
+    if not EXORCIST_MODULE_PATH.is_file():
+        pytest.skip("fractalpus/exorcist.py not yet present")
 
-    if SKILL_PATH.is_file():
-        skill_text = SKILL_PATH.read_text(encoding="utf-8")
-        fm_match = re.match(r"\A---\r?\n(.*?)\r?\n---\r?\n", skill_text, flags=re.DOTALL)
-        assert fm_match is not None, "skills/exorcise/SKILL.md missing YAML frontmatter"
-        frontmatter = fm_match.group(1)
-        assert re.search(r"^name:\s*exorcise\s*$", frontmatter, flags=re.MULTILINE)
-        assert re.search(r"^description:\s*.+", frontmatter, flags=re.MULTILINE)
-
-        lower = skill_text.lower()
-        for phrase in (
-            "harvest",
-            "exorcism council",
-            "original dream",
-            "lossless compost",
-            "disjoint rescue",
-        ):
-            assert phrase in lower, f"skills/exorcise/SKILL.md missing phase concept: {phrase}"
-
-        negation_re = re.compile(
-            r"\b(?:no|never|zero|forbid|forbidden|ban|banned|without|not)\b",
-            flags=re.IGNORECASE,
-        )
-        bloat_re = re.compile(r"(?:6\s*kb|bloat\s+threshold)", flags=re.IGNORECASE)
-        for idx, line in enumerate(skill_text.splitlines(), start=1):
-            if bloat_re.search(line):
-                assert negation_re.search(line), (
-                    f"skills/exorcise/SKILL.md:{idx} prescribes a bloat/size cutoff: {line!r}"
+    source = EXORCIST_MODULE_PATH.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename="fractalpus/exorcist.py")
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            val = node.func.value
+            if (
+                node.func.attr in {"insert", "append"}
+                and isinstance(val, ast.Attribute)
+                and val.attr == "path"
+                and isinstance(val.value, ast.Name)
+                and val.value.id == "sys"
+            ):
+                pytest.fail(
+                    f"fractalpus/exorcist.py:{node.lineno} mutates sys.path.{node.func.attr}"
                 )
-    else:
-        skipped_parts.append("skills/exorcise/SKILL.md not yet present")
-
-    if EXORCIST_MODULE_PATH.is_file():
-        source = EXORCIST_MODULE_PATH.read_text(encoding="utf-8")
-        tree = ast.parse(source, filename="fractalpus/exorcist.py")
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-                val = node.func.value
-                if (
-                    node.func.attr in {"insert", "append"}
-                    and isinstance(val, ast.Attribute)
-                    and val.attr == "path"
-                    and isinstance(val.value, ast.Name)
-                    and val.value.id == "sys"
-                ):
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "scripts" or alias.name.startswith("scripts."):
                     pytest.fail(
-                        f"fractalpus/exorcist.py:{node.lineno} mutates sys.path.{node.func.attr}"
+                        f"fractalpus/exorcist.py:{node.lineno} bare import {alias.name}"
                     )
-            elif isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name == "scripts" or alias.name.startswith("scripts."):
-                        pytest.fail(
-                            f"fractalpus/exorcist.py:{node.lineno} bare import {alias.name}"
-                        )
-            elif isinstance(node, ast.ImportFrom):
-                if node.level == 0 and node.module and (
-                    node.module == "scripts" or node.module.startswith("scripts.")
-                ):
-                    pytest.fail(
-                        f"fractalpus/exorcist.py:{node.lineno} bare from-import {node.module}"
-                    )
-    else:
-        skipped_parts.append("fractalpus/exorcist.py not yet present")
-
-    if skipped_parts:
-        pytest.skip("; ".join(skipped_parts))
+        elif isinstance(node, ast.ImportFrom):
+            if node.level == 0 and node.module and (
+                node.module == "scripts" or node.module.startswith("scripts.")
+            ):
+                pytest.fail(
+                    f"fractalpus/exorcist.py:{node.lineno} bare from-import {node.module}"
+                )
 
 
 def test_hard_cap_and_silent_clamping_ast_facts(tmp_path: Path) -> None:

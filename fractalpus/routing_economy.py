@@ -2068,11 +2068,77 @@ def emit_routing_decision_receipt(
     return payload
 
 
+def _backfill_model_from_ops(ledger_path: Path, conversation_id: str) -> str:
+    """Backfill an empty model field from real recorded metadata adjacent to ledger_path.
+
+    Checks shift cards under ``shifts/`` and adjacent ``routing_decisions.jsonl``.
+    Never invents model names; returns ``""`` if no recorded metadata is found.
+    """
+    cid = str(conversation_id or "").strip()
+    if not cid:
+        return ""
+    parent = ledger_path.parent
+    candidate_ops_dirs = [parent]
+    if parent.name in ("routing", "economy", "ledger", "telemetry") and parent.parent != parent:
+        candidate_ops_dirs.append(parent.parent)
+    for ops_dir in candidate_ops_dirs:
+        shifts_dir = ops_dir / "shifts"
+        if shifts_dir.is_dir():
+            direct = shifts_dir / f"{cid}.json"
+            cards = [direct] if direct.is_file() else sorted(shifts_dir.glob("*.json"))
+            for card_path in cards:
+                try:
+                    data = json.loads(card_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                card_cid = str(data.get("conversation_id") or "").strip()
+                if card_path != direct and card_cid != cid:
+                    continue
+                for key in ("model", "effective_model_arg", "requested_model"):
+                    val = str(data.get(key) or "").strip()
+                    if val:
+                        return val
+        rd_path = ops_dir / "routing_decisions.jsonl"
+        if rd_path.is_file():
+            try:
+                lines = rd_path.read_text(encoding="utf-8").splitlines()
+            except OSError:
+                lines = []
+            for line in reversed(lines):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                if str(rec.get("conversation_id") or "").strip() != cid:
+                    continue
+                sel = rec.get("selected")
+                if isinstance(sel, dict):
+                    val = str(sel.get("model") or "").strip()
+                    if val:
+                        return val
+                val = str(rec.get("model") or "").strip()
+                if val:
+                    return val
+    return ""
+
+
 def emit_tier_outcome_entry(
     path: str | Path,
     entry: TierOutcomeLedgerEntryV1,
 ) -> dict[str, Any]:
     """Append a TierOutcomeLedgerEntryV1 as a canonical JSONL line under a cross-process lock."""
+    target = Path(path)
     payload = entry.to_dict()
-    _locked_append_jsonl(Path(path), payload)
+    if not str(payload.get("model") or "").strip() and str(payload.get("conversation_id") or "").strip():
+        backfilled = _backfill_model_from_ops(target, str(payload["conversation_id"]))
+        if backfilled:
+            payload["model"] = backfilled
+    _locked_append_jsonl(target, payload)
     return payload

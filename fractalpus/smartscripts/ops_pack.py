@@ -1,0 +1,1126 @@
+"""Composable, downstream-portable ops SmartScripts for Fractalpus.
+
+Provides three deterministic + optional hosted-``jev-1.16.0`` hybrid ops
+SmartScripts that work on any GitHub repository:
+
+1. ``merge-train-autopilot``: Squash-merge green, mergeable, non-overlapping,
+   immutable-rail-clean PRs (never passing ``--delete-branch``), fast-forward
+   pull base branch, and close linked issues.
+2. ``ci-triage-sniper``: Inspect failing PR checks, extract a concise 5-10 line
+   root-cause snippet, classify via hosted ``jev-1.16.0`` (with deterministic
+   fallback), and emit a ready-to-dispatch ``launch-sniper`` payload or owner
+   alert.
+3. ``shift-hygiene-reaper``: Remove clean, merged, non-primary git worktrees
+   via ``git worktree remove``, archive completed/retired shift cards while
+   protecting active ``L0``/``L1`` and pinned cards, and flag stale open issues
+   referencing closed epics.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import time
+from typing import Any
+
+from fractalpus.rsi.immutable_rails import (
+    ImmutableRailViolation,
+    check_diff_immutable,
+    check_path_immutable,
+)
+from fractalpus.smartscripts.jev_s1_adapter import ask_s1_pack
+
+__all__ = [
+    "OPS_SMARTSCRIPT_IDS",
+    "list_ops_pack_specs",
+    "resolve_repo_slug",
+    "run_ci_triage_sniper",
+    "run_merge_train_autopilot",
+    "run_ops_pack_skill",
+    "run_shift_hygiene_reaper",
+]
+
+OPS_SMARTSCRIPT_IDS: tuple[str, ...] = (
+    "merge-train-autopilot",
+    "ci-triage-sniper",
+    "shift-hygiene-reaper",
+)
+
+_DEFAULT_TIMEOUT_S = 15.0
+_PASS_CONCLUSIONS = frozenset({"SUCCESS", "SKIPPED", "NEUTRAL"})
+_STATUS_CTX_PASS = frozenset({"SUCCESS", "SKIPPED", "NEUTRAL", "COMPLETED"})
+_FAIL_CONCLUSIONS = frozenset(
+    {"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED"}
+)
+_TRIAGE_CLASSES: tuple[str, ...] = (
+    "trivial_single_file_fix",
+    "real_code_bug",
+    "flake_infra",
+    "needs_owner_review",
+)
+_PROTECTED_ACTIVE_LEVELS = frozenset({"L0", "L1"})
+_ACTIVE_STATUSES = frozenset({"active", "running", "in_progress", "pending"})
+_ARCHIVABLE_STATUSES = frozenset(
+    {"completed", "done", "retired", "closed", "orphaned", "archived", "cancelled"}
+)
+
+_JOB_ID_RE = re.compile(r"/job/(\d+)")
+_ISSUE_REF_RE = re.compile(
+    r"\b(?:fixes|closes|resolves)\s+#(\d+)\b", re.IGNORECASE
+)
+_HASH_ISSUE_RE = re.compile(r"#(\d+)\b")
+_HTTPS_REMOTE_RE = re.compile(
+    r"^https?://[^/]+/([^/\s]+/[^/\s]+?)(?:\.git)?/?$"
+)
+_SSH_REMOTE_RE = re.compile(
+    r"^(?:ssh://)?[^@\s]+@[^:/\s]+[:/]([^/\s]+/[^/\s]+?)(?:\.git)?/?$"
+)
+
+_SNIPPET_KEYWORDS: tuple[tuple[str, int], ...] = (
+    ("traceback (most recent call last)", 6),
+    ("assertionerror", 5),
+    ("syntaxerror", 5),
+    ("modulenotfounderror", 5),
+    ("importerror", 4),
+    ("typeerror", 4),
+    ("valueerror", 4),
+    ("keyerror", 4),
+    ("attributeerror", 4),
+    ("exception", 3),
+    ("failed", 3),
+    ("error", 3),
+    ("exit code", 3),
+)
+
+RunnerFn = Callable[..., tuple[int, str, str]]
+
+
+def _default_runner(
+    argv: Sequence[str],
+    *,
+    cwd: Path | str | None = None,
+    timeout_s: float = _DEFAULT_TIMEOUT_S,
+) -> tuple[int, str, str]:
+    """Execute a subprocess safely with ``shell=False`` and an explicit timeout."""
+    try:
+        proc = subprocess.run(
+            list(argv),
+            cwd=str(cwd) if cwd is not None else None,
+            shell=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            check=False,
+        )
+        return proc.returncode, proc.stdout or "", proc.stderr or ""
+    except subprocess.TimeoutExpired:
+        return 124, "", f"command timed out after {timeout_s}s: {' '.join(argv)}"
+    except FileNotFoundError as exc:
+        return 127, "", f"command not found: {exc}"
+    except OSError as exc:
+        return 1, "", str(exc)
+
+
+def _call_runner(
+    runner: RunnerFn | None,
+    argv: Sequence[str],
+    *,
+    cwd: Path,
+    timeout_s: float = _DEFAULT_TIMEOUT_S,
+) -> tuple[int, str, str]:
+    """Invoke injected or default runner gracefully."""
+    if runner is None:
+        return _default_runner(argv, cwd=cwd, timeout_s=timeout_s)
+    return runner(list(argv), cwd=cwd)
+
+
+def _assert_no_delete_branch(argv: Sequence[str]) -> None:
+    """Guard against ever passing ``--delete-branch`` / ``-d`` to ``gh pr merge``."""
+    for token in argv:
+        tok = str(token).strip()
+        if tok in {"--delete-branch", "-d"} or tok.startswith("--delete-branch="):
+            raise ValueError(
+                f"Forbidden flag {tok!r} in gh pr merge command; "
+                "--delete-branch is strictly disallowed."
+            )
+
+
+def _with_repo_flag(argv: list[str], repo_slug: str) -> list[str]:
+    if repo_slug:
+        return [*argv, "--repo", repo_slug]
+    return argv
+
+
+def _parse_json_output(raw: str) -> Any:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    return json.loads(text)
+
+
+def _parse_remote_url(url: str) -> str:
+    cleaned = (url or "").strip()
+    if not cleaned:
+        return ""
+    for pattern in (_HTTPS_REMOTE_RE, _SSH_REMOTE_RE):
+        match = pattern.match(cleaned)
+        if match:
+            return match.group(1).removesuffix(".git")
+    return ""
+
+
+def resolve_repo_slug(repo_root: Path | str) -> str:
+    """Resolve ``owner/repo`` dynamically without hardcoding any repo slug.
+
+    Checks ``.ops/fractalpus.json`` (``github.repo`` or ``repo``) first, then
+    falls back to ``git remote get-url origin``. Returns ``""`` if unresolvable.
+    """
+    root = Path(repo_root)
+    config_path = root / ".ops" / "fractalpus.json"
+    if config_path.is_file():
+        try:
+            data = json.loads(config_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            data = {}
+        if isinstance(data, Mapping):
+            gh = data.get("github")
+            if isinstance(gh, Mapping):
+                repo = str(gh.get("repo") or "").strip()
+                if repo:
+                    return repo
+            top_repo = str(data.get("repo") or "").strip()
+            if top_repo:
+                return top_repo
+
+    rc, stdout, _ = _default_runner(
+        ["git", "-C", str(root), "remote", "get-url", "origin"],
+        cwd=root,
+        timeout_s=_DEFAULT_TIMEOUT_S,
+    )
+    if rc == 0:
+        return _parse_remote_url(stdout)
+    return ""
+
+
+def _is_check_green(item: Mapping[str, Any]) -> bool:
+    if "status" in item and item.get("status") is not None:
+        status = str(item.get("status") or "").upper()
+        conclusion = str(item.get("conclusion") or "").upper()
+        return status == "COMPLETED" and conclusion in _PASS_CONCLUSIONS
+    state = str(item.get("state") or "").upper()
+    if state:
+        return state == "SUCCESS"
+    conclusion = str(item.get("conclusion") or "").upper()
+    return conclusion in _STATUS_CTX_PASS
+
+
+def _is_pr_green(rollup: Any) -> bool:
+    if not isinstance(rollup, Sequence) or isinstance(rollup, (str, bytes)):
+        return False
+    if not rollup:
+        return False
+    return all(isinstance(c, Mapping) and _is_check_green(c) for c in rollup)
+
+
+def _extract_pr_files(pr: Mapping[str, Any]) -> list[str]:
+    files = pr.get("files") or []
+    out: list[str] = []
+    for entry in files:
+        if isinstance(entry, Mapping):
+            path = str(entry.get("path") or "").strip()
+        else:
+            path = str(entry or "").strip()
+        if path:
+            out.append(path.replace("\\", "/"))
+    return out
+
+
+def _extract_linked_issues(pr: Mapping[str, Any]) -> list[int]:
+    seen: set[int] = set()
+    ordered: list[int] = []
+    for ref in pr.get("closingIssuesReferences") or []:
+        num = ref.get("number") if isinstance(ref, Mapping) else ref
+        if isinstance(num, int) and num > 0 and num not in seen:
+            seen.add(num)
+            ordered.append(num)
+    body = str(pr.get("body") or "")
+    for match in _ISSUE_REF_RE.finditer(body):
+        num = int(match.group(1))
+        if num > 0 and num not in seen:
+            seen.add(num)
+            ordered.append(num)
+    return ordered
+
+
+def _default_rail_checker(
+    path: str, diff_text: str, *, repo_root: Path
+) -> None:
+    check_path_immutable(path, repo_root=repo_root)
+    check_diff_immutable(path, diff_text, repo_root=repo_root)
+
+
+def run_merge_train_autopilot(
+    *,
+    repo_root: Path | str,
+    apply: bool = False,
+    base_branch: str = "main",
+    max_prs: int | None = None,
+    runner: RunnerFn | None = None,
+    rail_checker: Callable[..., None] | None = None,
+) -> dict[str, Any]:
+    """Squash-merge green, mergeable, non-overlapping, rail-clean open PRs."""
+    t0 = time.monotonic()
+    root = Path(repo_root)
+    repo_slug = resolve_repo_slug(root)
+    checker = rail_checker or _default_rail_checker
+
+    result: dict[str, Any] = {
+        "mode": "apply" if apply else "dry_run",
+        "repo": repo_slug,
+        "dry_run": not apply,
+        "elapsed_ms": 0,
+        "scanned_prs": 0,
+        "merged": [],
+        "would_merge": [],
+        "skipped": [],
+        "issues_closed": [],
+        "errors": [],
+    }
+
+    list_argv = _with_repo_flag(
+        [
+            "gh",
+            "pr",
+            "list",
+            "--state",
+            "open",
+            "--json",
+            "number,title,headRefName,headRefOid,mergeable,statusCheckRollup,files,closingIssuesReferences,body,url",
+        ],
+        repo_slug,
+    )
+    rc, stdout, stderr = _call_runner(runner, list_argv, cwd=root)
+    if rc != 0:
+        result["errors"].append(f"gh pr list failed (rc={rc}): {stderr.strip()}")
+        result["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
+        return result
+
+    try:
+        prs = _parse_json_output(stdout)
+    except json.JSONDecodeError as exc:
+        result["errors"].append(f"failed to parse gh pr list JSON: {exc}")
+        result["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
+        return result
+
+    if not isinstance(prs, list):
+        result["errors"].append("unexpected gh pr list payload (expected list)")
+        result["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
+        return result
+
+    result["scanned_prs"] = len(prs)
+    claimed_files: set[str] = set()
+    selected_count = 0
+    merged_records: list[tuple[int, str, list[int]]] = []
+
+    for pr in prs:
+        if not isinstance(pr, Mapping):
+            continue
+        pr_num = pr.get("number")
+        head_sha = str(pr.get("headRefOid") or "").strip()
+        title = str(pr.get("title") or "").strip()
+        mergeable = str(pr.get("mergeable") or "").upper()
+        files = _extract_pr_files(pr)
+
+        if max_prs is not None and selected_count >= max_prs:
+            result["skipped"].append(
+                {"number": pr_num, "title": title, "reason": "max_prs_reached"}
+            )
+            continue
+
+        if not _is_pr_green(pr.get("statusCheckRollup")):
+            result["skipped"].append(
+                {"number": pr_num, "title": title, "reason": "checks_not_green"}
+            )
+            continue
+
+        if mergeable != "MERGEABLE":
+            result["skipped"].append(
+                {
+                    "number": pr_num,
+                    "title": title,
+                    "reason": f"not_mergeable:{mergeable or 'UNKNOWN'}",
+                }
+            )
+            continue
+
+        overlap = sorted(claimed_files.intersection(files))
+        if overlap:
+            result["skipped"].append(
+                {
+                    "number": pr_num,
+                    "title": title,
+                    "reason": "file_overlap_deferred",
+                    "overlapping_files": overlap,
+                }
+            )
+            continue
+
+        diff_argv = _with_repo_flag(["gh", "pr", "diff", str(pr_num)], repo_slug)
+        d_rc, diff_text, d_err = _call_runner(runner, diff_argv, cwd=root)
+        if d_rc != 0:
+            result["skipped"].append(
+                {
+                    "number": pr_num,
+                    "title": title,
+                    "reason": "immutable_rail_diff_fetch_failed",
+                    "error": d_err.strip(),
+                }
+            )
+            continue
+
+        rail_error: str | None = None
+        for path in files or [""]:
+            try:
+                if rail_checker is None:
+                    checker(path, diff_text, repo_root=root)
+                else:
+                    checker(path, diff_text, repo_root=root)
+            except ImmutableRailViolation as exc:
+                rail_error = str(exc)
+                break
+            except Exception as exc:  # fail closed on any rail checker failure
+                rail_error = f"{type(exc).__name__}: {exc}"
+                break
+
+        if rail_error is not None:
+            result["skipped"].append(
+                {
+                    "number": pr_num,
+                    "title": title,
+                    "reason": "immutable_rail_violation",
+                    "error": rail_error,
+                }
+            )
+            continue
+
+        merge_argv = _with_repo_flag(
+            [
+                "gh",
+                "pr",
+                "merge",
+                str(pr_num),
+                "--squash",
+                "--match-head-commit",
+                head_sha,
+            ],
+            repo_slug,
+        )
+        _assert_no_delete_branch(merge_argv)
+
+        linked_issues = _extract_linked_issues(pr)
+        entry = {
+            "number": pr_num,
+            "title": title,
+            "head_sha": head_sha,
+            "files": files,
+            "linked_issues": linked_issues,
+            "command": merge_argv,
+        }
+
+        if not apply:
+            result["would_merge"].append(entry)
+            claimed_files.update(files)
+            selected_count += 1
+            continue
+
+        _assert_no_delete_branch(merge_argv)
+        m_rc, _, m_err = _call_runner(runner, merge_argv, cwd=root)
+        if m_rc != 0:
+            result["errors"].append(
+                f"gh pr merge #{pr_num} failed (rc={m_rc}): {m_err.strip()}"
+            )
+            result["skipped"].append(
+                {
+                    "number": pr_num,
+                    "title": title,
+                    "reason": "merge_command_failed",
+                    "error": m_err.strip(),
+                }
+            )
+            continue
+
+        result["merged"].append(entry)
+        claimed_files.update(files)
+        selected_count += 1
+        merged_records.append((int(pr_num), head_sha, linked_issues))
+
+    if apply and merged_records:
+        pull_argv = [
+            "git",
+            "-C",
+            str(root),
+            "pull",
+            "--ff-only",
+            "origin",
+            base_branch,
+        ]
+        p_rc, _, p_err = _call_runner(runner, pull_argv, cwd=root)
+        if p_rc != 0:
+            result["errors"].append(
+                f"git pull --ff-only failed (rc={p_rc}): {p_err.strip()}"
+            )
+
+        closed_seen: set[int] = set()
+        for pr_num, head_sha, issues in merged_records:
+            short_sha = head_sha[:7] if head_sha else "unknown"
+            for issue_num in issues:
+                if issue_num in closed_seen:
+                    continue
+                close_argv = _with_repo_flag(
+                    [
+                        "gh",
+                        "issue",
+                        "close",
+                        str(issue_num),
+                        "--comment",
+                        f"Closed by merged PR #{pr_num} ({short_sha}).",
+                    ],
+                    repo_slug,
+                )
+                c_rc, _, c_err = _call_runner(runner, close_argv, cwd=root)
+                if c_rc == 0:
+                    closed_seen.add(issue_num)
+                    result["issues_closed"].append(issue_num)
+                else:
+                    result["errors"].append(
+                        f"gh issue close #{issue_num} failed (rc={c_rc}): {c_err.strip()}"
+                    )
+
+    result["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
+    return result
+
+
+def _is_check_failing(item: Mapping[str, Any]) -> bool:
+    conclusion = str(item.get("conclusion") or "").upper()
+    state = str(item.get("state") or "").upper()
+    return conclusion in _FAIL_CONCLUSIONS or state in _FAIL_CONCLUSIONS
+
+
+def _extract_root_cause_snippet(log_text: str, max_lines: int = 10) -> str:
+    lines = [line.rstrip() for line in (log_text or "").splitlines() if line.strip()]
+    if not lines:
+        return ""
+    if len(lines) <= max_lines:
+        return "\n".join(lines)
+
+    best_idx = len(lines) - 1
+    best_score = -1
+    for idx, line in enumerate(lines):
+        low = line.lower()
+        score = sum(weight for kw, weight in _SNIPPET_KEYWORDS if kw in low)
+        if score > best_score:
+            best_score = score
+            best_idx = idx
+
+    if best_score <= 0:
+        return "\n".join(lines[-max_lines:])
+
+    start = max(0, best_idx - 2)
+    end = min(len(lines), start + max_lines)
+    if end - start < max_lines:
+        start = max(0, end - max_lines)
+    return "\n".join(lines[start:end])
+
+
+def _deterministic_classify(snippet: str, files: Sequence[str]) -> str:
+    low = snippet.lower()
+    if any(
+        tok in low
+        for tok in ("timeout", "timed out", "connection reset", "502", "503", "rate limit", "network")
+    ):
+        return "flake_infra"
+    if any(
+        tok in low
+        for tok in ("security", "secret", "immutable", "permission", "unauthorized")
+    ):
+        return "needs_owner_review"
+    if len(files) == 1 and any(
+        tok in low
+        for tok in ("syntaxerror", "indentationerror", "nameerror", "importerror", "modulenotfounderror", "assertionerror")
+    ):
+        return "trivial_single_file_fix"
+    if any(tok in low for tok in ("traceback", "error", "failed", "exception")):
+        return "real_code_bug"
+    return "needs_owner_review"
+
+
+def _classify_with_jev(
+    snippet: str,
+    files: Sequence[str],
+    *,
+    use_jev: bool,
+    jev_fn: Callable[..., Any] | None,
+) -> tuple[str, bool, bool]:
+    """Classify failing CI snippet via hosted ``jev-1.16.0`` or deterministic fallback.
+
+    Returns ``(classification, jev_used, jev_fallback_used)``.
+    """
+    if not use_jev:
+        return _deterministic_classify(snippet, files), False, True
+
+    fn = jev_fn or ask_s1_pack
+    questions = [
+        {
+            "id": "ci_triage_class",
+            "type": "choice",
+            "question": (
+                "Classify this CI failure snippet for automated triage."
+            ),
+            "choices": list(_TRIAGE_CLASSES),
+        }
+    ]
+    context = {
+        "snippet": snippet,
+        "files": list(files),
+    }
+    try:
+        resp = fn(questions=questions, context=context)
+        choice: str | None = None
+        if isinstance(resp, str) and resp in _TRIAGE_CLASSES:
+            choice = resp
+        elif isinstance(resp, Mapping):
+            answers = resp.get("answers") or resp.get("results") or resp
+            if isinstance(answers, Mapping):
+                raw = answers.get("ci_triage_class")
+                if isinstance(raw, Mapping):
+                    raw = raw.get("value") or raw.get("choice") or raw.get("answer")
+                if isinstance(raw, str) and raw in _TRIAGE_CLASSES:
+                    choice = raw
+        if choice is not None:
+            return choice, True, False
+    except Exception:
+        pass
+    return _deterministic_classify(snippet, files), False, True
+
+
+def run_ci_triage_sniper(
+    *,
+    repo_root: Path | str,
+    apply: bool = False,
+    use_jev: bool = True,
+    runner: RunnerFn | None = None,
+    jev_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Triage open PRs with failing checks into actionable sniper payloads."""
+    t0 = time.monotonic()
+    root = Path(repo_root)
+    repo_slug = resolve_repo_slug(root)
+
+    result: dict[str, Any] = {
+        "mode": "apply" if apply else "dry_run",
+        "repo": repo_slug,
+        "dry_run": not apply,
+        "elapsed_ms": 0,
+        "triaged": [],
+        "jev_used": False,
+        "jev_fallback_used": False,
+        "errors": [],
+    }
+
+    list_argv = _with_repo_flag(
+        [
+            "gh",
+            "pr",
+            "list",
+            "--state",
+            "open",
+            "--json",
+            "number,title,headRefName,headRefOid,statusCheckRollup,files,url",
+        ],
+        repo_slug,
+    )
+    rc, stdout, stderr = _call_runner(runner, list_argv, cwd=root)
+    if rc != 0:
+        result["errors"].append(f"gh pr list failed (rc={rc}): {stderr.strip()}")
+        result["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
+        return result
+
+    try:
+        prs = _parse_json_output(stdout)
+    except json.JSONDecodeError as exc:
+        result["errors"].append(f"failed to parse gh pr list JSON: {exc}")
+        result["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
+        return result
+
+    if not isinstance(prs, list):
+        result["errors"].append("unexpected gh pr list payload (expected list)")
+        result["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
+        return result
+
+    failing_prs: list[tuple[Mapping[str, Any], list[Mapping[str, Any]]]] = []
+    for pr in prs:
+        if not isinstance(pr, Mapping):
+            continue
+        rollup = pr.get("statusCheckRollup") or []
+        failing_checks = [
+            c for c in rollup if isinstance(c, Mapping) and _is_check_failing(c)
+        ]
+        if failing_checks:
+            failing_prs.append((pr, failing_checks))
+
+    def _triage_one_pr(
+        item: tuple[Mapping[str, Any], list[Mapping[str, Any]]],
+    ) -> tuple[dict[str, Any], bool, bool, list[str], list[str]]:
+        pr, failing_checks = item
+        pr_num = pr.get("number")
+        title = str(pr.get("title") or "").strip()
+        files = _extract_pr_files(pr)
+        job_ids: list[str] = []
+        snippets: list[str] = []
+        pr_errors: list[str] = []
+        pr_in_progress: list[str] = []
+
+        for check in failing_checks:
+            details_url = str(check.get("detailsUrl") or "")
+            match = _JOB_ID_RE.search(details_url)
+            if not match:
+                continue
+            job_id = match.group(1)
+            job_ids.append(job_id)
+            log_argv = _with_repo_flag(
+                ["gh", "run", "view", "--job", job_id, "--log-failed"],
+                repo_slug,
+            )
+            l_rc, l_out, l_err = _call_runner(runner, log_argv, cwd=root)
+            if l_rc == 0 and l_out.strip():
+                snippets.append(_extract_root_cause_snippet(l_out))
+                break
+            combined_msg = f"{l_err}\n{l_out}".lower()
+            if "is still in progress" in combined_msg:
+                pr_in_progress.append(
+                    f"gh run view --job {job_id} skipped: run is still in progress"
+                )
+            elif l_err.strip():
+                pr_errors.append(
+                    f"gh run view --job {job_id} failed (rc={l_rc}): {l_err.strip()}"
+                )
+
+        combined_snippet = (
+            _extract_root_cause_snippet("\n".join(snippets))
+            if snippets
+            else f"Failing checks on PR #{pr_num}: "
+            + ", ".join(str(c.get("name") or "check") for c in failing_checks)
+        )
+
+        classification, used_jev, used_fallback = _classify_with_jev(
+            combined_snippet,
+            files,
+            use_jev=use_jev,
+            jev_fn=jev_fn,
+        )
+
+        entry: dict[str, Any] = {
+            "number": pr_num,
+            "title": title,
+            "failing_checks": [
+                str(c.get("name") or c.get("context") or "check")
+                for c in failing_checks
+            ],
+            "job_ids": job_ids,
+            "snippet": combined_snippet,
+            "classification": classification,
+            "jev_used": used_jev,
+            "jev_fallback_used": used_fallback,
+        }
+
+        if classification == "trivial_single_file_fix":
+            sniper_files = files[:1] if files else []
+            slot = f"ci-fix-pr-{pr_num}"
+            argv = [
+                "fractalpus",
+                "bus",
+                "launch-sniper",
+                "--slot",
+                slot,
+                "--level",
+                "L2",
+                "--role",
+                "builder",
+            ]
+            if sniper_files:
+                argv.extend(["--files", ",".join(sniper_files)])
+            entry["launch_sniper_payload"] = {
+                "slot": slot,
+                "level": "L2",
+                "role": "builder",
+                "sniper_files": sniper_files,
+                "argv": argv,
+            }
+        else:
+            entry["owner_alert"] = (
+                f"PR #{pr_num} ({title}) classified as {classification}; "
+                "manual review recommended."
+            )
+
+        return entry, used_jev, used_fallback, pr_errors, pr_in_progress
+
+    if len(failing_prs) > 1:
+        max_workers = min(len(failing_prs), 8)
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            triage_outcomes = list(executor.map(_triage_one_pr, failing_prs))
+    else:
+        triage_outcomes = [_triage_one_pr(item) for item in failing_prs]
+
+    in_progress_notes: list[str] = []
+    for entry, used_jev, used_fallback, pr_errors, pr_in_progress in triage_outcomes:
+        if used_jev:
+            result["jev_used"] = True
+        if used_fallback:
+            result["jev_fallback_used"] = True
+        result["errors"].extend(pr_errors)
+        in_progress_notes.extend(pr_in_progress)
+        result["triaged"].append(entry)
+
+    if in_progress_notes:
+        result["in_progress_skipped"] = in_progress_notes
+
+    result["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
+    return result
+
+
+def _parse_worktree_porcelain(text: str) -> list[dict[str, str]]:
+    worktrees: list[dict[str, str]] = []
+    current: dict[str, str] = {}
+    for raw_line in (text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            if current:
+                worktrees.append(current)
+                current = {}
+            continue
+        if line.startswith("worktree "):
+            if current:
+                worktrees.append(current)
+            current = {"path": line[len("worktree ") :].strip()}
+        elif line.startswith("branch "):
+            branch = line[len("branch ") :].strip()
+            if branch.startswith("refs/heads/"):
+                branch = branch[len("refs/heads/") :]
+            current["branch"] = branch
+        elif line == "detached":
+            current["detached"] = "true"
+    if current:
+        worktrees.append(current)
+    return worktrees
+
+
+def run_shift_hygiene_reaper(
+    *,
+    repo_root: Path | str,
+    apply: bool = False,
+    shifts_dir: Path | str | None = None,
+    runner: RunnerFn | None = None,
+) -> dict[str, Any]:
+    """Reap clean merged worktrees, archive completed shift cards, flag stale issues."""
+    t0 = time.monotonic()
+    root = Path(repo_root)
+    repo_slug = resolve_repo_slug(root)
+    shifts_path = Path(shifts_dir) if shifts_dir is not None else root / ".ops" / "shifts"
+
+    result: dict[str, Any] = {
+        "mode": "apply" if apply else "dry_run",
+        "repo": repo_slug,
+        "dry_run": not apply,
+        "elapsed_ms": 0,
+        "removed_worktrees": [],
+        "would_remove_worktrees": [],
+        "skipped_worktrees": [],
+        "archived_cards": [],
+        "would_archive_cards": [],
+        "protected_active_cards": [],
+        "stale_issues": [],
+        "errors": [],
+    }
+
+    # 1. Worktree hygiene
+    wt_rc, wt_out, wt_err = _call_runner(
+        runner, ["git", "-C", str(root), "worktree", "list", "--porcelain"], cwd=root
+    )
+    if wt_rc != 0:
+        result["errors"].append(
+            f"git worktree list failed (rc={wt_rc}): {wt_err.strip()}"
+        )
+    else:
+        worktrees = _parse_worktree_porcelain(wt_out)
+        root_resolved = root.resolve()
+        candidates: list[tuple[str, str]] = []
+        for idx, wt in enumerate(worktrees):
+            wt_path_str = wt.get("path", "")
+            branch = wt.get("branch", "")
+            if not wt_path_str:
+                continue
+            wt_path = Path(wt_path_str)
+            try:
+                is_root = wt_path.resolve() == root_resolved
+            except OSError:
+                is_root = wt_path == root
+
+            if idx == 0 or is_root:
+                result["skipped_worktrees"].append(
+                    {"path": wt_path_str, "branch": branch, "reason": "primary_worktree"}
+                )
+                continue
+
+            if not branch:
+                result["skipped_worktrees"].append(
+                    {"path": wt_path_str, "branch": "", "reason": "detached_head"}
+                )
+                continue
+
+            candidates.append((wt_path_str, branch))
+
+        def _inspect_worktree(item: tuple[str, str]) -> dict[str, Any]:
+            wt_path_str, branch = item
+            st_rc, st_out, st_err = _call_runner(
+                runner, ["git", "-C", wt_path_str, "status", "--porcelain"], cwd=root
+            )
+            if st_rc != 0:
+                return {
+                    "action": "skip",
+                    "entry": {
+                        "path": wt_path_str,
+                        "branch": branch,
+                        "reason": "status_check_failed",
+                        "error": st_err.strip(),
+                    },
+                }
+
+            if st_out.strip():
+                return {
+                    "action": "skip",
+                    "entry": {
+                        "path": wt_path_str,
+                        "branch": branch,
+                        "reason": "dirty_worktree",
+                    },
+                }
+
+            is_merged = False
+            for base_ref in ("origin/main", "main"):
+                mb_rc, _, _ = _call_runner(
+                    runner,
+                    [
+                        "git",
+                        "-C",
+                        str(root),
+                        "merge-base",
+                        "--is-ancestor",
+                        branch,
+                        base_ref,
+                    ],
+                    cwd=root,
+                )
+                if mb_rc == 0:
+                    is_merged = True
+                    break
+
+            if not is_merged:
+                return {
+                    "action": "skip",
+                    "entry": {
+                        "path": wt_path_str,
+                        "branch": branch,
+                        "reason": "unmerged_branch",
+                    },
+                }
+
+            return {"action": "reap", "path": wt_path_str, "branch": branch}
+
+        if len(candidates) > 1:
+            max_workers = min(len(candidates), 12)
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                wt_outcomes = list(executor.map(_inspect_worktree, candidates))
+        else:
+            wt_outcomes = [_inspect_worktree(item) for item in candidates]
+
+        for outcome in wt_outcomes:
+            if outcome["action"] == "skip":
+                result["skipped_worktrees"].append(outcome["entry"])
+                continue
+            wt_path_str = outcome["path"]
+            branch = outcome["branch"]
+            if not apply:
+                result["would_remove_worktrees"].append(
+                    {"path": wt_path_str, "branch": branch}
+                )
+                continue
+
+            rm_rc, _, rm_err = _call_runner(
+                runner,
+                ["git", "-C", str(root), "worktree", "remove", wt_path_str],
+                cwd=root,
+            )
+            if rm_rc == 0:
+                result["removed_worktrees"].append(
+                    {"path": wt_path_str, "branch": branch}
+                )
+            else:
+                result["errors"].append(
+                    f"git worktree remove {wt_path_str} failed (rc={rm_rc}): {rm_err.strip()}"
+                )
+
+    # 2. Shift card hygiene
+    if shifts_path.is_dir():
+        archive_dir = shifts_path / "archive"
+        for card_path in sorted(shifts_path.glob("*.json")):
+            try:
+                card = json.loads(card_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                result["errors"].append(f"failed to read shift card {card_path}: {exc}")
+                continue
+            if not isinstance(card, Mapping):
+                continue
+
+            level = str(card.get("level") or "").upper()
+            status = str(card.get("status") or "").lower()
+            pinned = card.get("pinned") is True
+
+            if pinned or (
+                level in _PROTECTED_ACTIVE_LEVELS and status in _ACTIVE_STATUSES
+            ):
+                result["protected_active_cards"].append(str(card_path))
+                continue
+
+            if status in _ARCHIVABLE_STATUSES:
+                if not apply:
+                    result["would_archive_cards"].append(str(card_path))
+                else:
+                    try:
+                        archive_dir.mkdir(parents=True, exist_ok=True)
+                        dest = archive_dir / card_path.name
+                        shutil.move(str(card_path), str(dest))
+                        result["archived_cards"].append(str(dest))
+                    except OSError as exc:
+                        result["errors"].append(
+                            f"failed to archive shift card {card_path}: {exc}"
+                        )
+
+    # 3. Best-effort stale issue scan referencing closed epics
+    closed_epics_argv = _with_repo_flag(
+        [
+            "gh",
+            "issue",
+            "list",
+            "--state",
+            "closed",
+            "--label",
+            "type:epic",
+            "--json",
+            "number,title",
+        ],
+        repo_slug,
+    )
+    open_issues_argv = _with_repo_flag(
+        [
+            "gh",
+            "issue",
+            "list",
+            "--state",
+            "open",
+            "--json",
+            "number,title,labels,body",
+        ],
+        repo_slug,
+    )
+    ep_rc, ep_out, _ = _call_runner(runner, closed_epics_argv, cwd=root)
+    op_rc, op_out, _ = _call_runner(runner, open_issues_argv, cwd=root)
+    if ep_rc == 0 and op_rc == 0:
+        try:
+            closed_epics = _parse_json_output(ep_out) or []
+            open_issues = _parse_json_output(op_out) or []
+            closed_epic_nums = {
+                int(e["number"])
+                for e in closed_epics
+                if isinstance(e, Mapping) and isinstance(e.get("number"), int)
+            }
+            if closed_epic_nums:
+                for issue in open_issues:
+                    if not isinstance(issue, Mapping):
+                        continue
+                    body = str(issue.get("body") or "")
+                    refs = {
+                        int(m.group(1))
+                        for m in _HASH_ISSUE_RE.finditer(body)
+                    }
+                    matched = sorted(closed_epic_nums.intersection(refs))
+                    if matched:
+                        result["stale_issues"].append(
+                            {
+                                "number": issue.get("number"),
+                                "title": str(issue.get("title") or "").strip(),
+                                "closed_epics": matched,
+                            }
+                        )
+        except json.JSONDecodeError as exc:
+            result["errors"].append(f"failed to parse issue scan JSON: {exc}")
+
+    result["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
+    return result
+
+
+def run_ops_pack_skill(skill_id: str, **kwargs: Any) -> dict[str, Any]:
+    """Dispatch an ops SmartScript by ``skill_id``."""
+    dispatch = {
+        "merge-train-autopilot": run_merge_train_autopilot,
+        "ci-triage-sniper": run_ci_triage_sniper,
+        "shift-hygiene-reaper": run_shift_hygiene_reaper,
+    }
+    fn = dispatch.get(skill_id)
+    if fn is None:
+        raise ValueError(
+            f"Unknown ops pack skill_id {skill_id!r}; expected one of {OPS_SMARTSCRIPT_IDS}"
+        )
+    return fn(**kwargs)
+
+
+def list_ops_pack_specs() -> list[dict[str, Any]]:
+    """Return metadata specifications for all 3 ops SmartScripts."""
+    return [
+        {
+            "id": "merge-train-autopilot",
+            "description": (
+                "Squash-merge green, mergeable, non-overlapping, rail-clean PRs "
+                "(never using --delete-branch), fast-forward pull base, and close linked issues."
+            ),
+            "mutates_when_apply": True,
+            "uses_jev": False,
+            "default_dry_run": True,
+        },
+        {
+            "id": "ci-triage-sniper",
+            "description": (
+                "Extract failing PR CI log snippets, classify via hosted jev-1.16.0 "
+                "(with deterministic fallback), and emit launch-sniper payloads or owner alerts."
+            ),
+            "mutates_when_apply": False,
+            "uses_jev": True,
+            "default_dry_run": True,
+        },
+        {
+            "id": "shift-hygiene-reaper",
+            "description": (
+                "Remove clean merged non-primary git worktrees, archive completed shift cards "
+                "while protecting active L0/L1 and pinned cards, and flag stale issues."
+            ),
+            "mutates_when_apply": True,
+            "uses_jev": False,
+            "default_dry_run": True,
+        },
+    ]

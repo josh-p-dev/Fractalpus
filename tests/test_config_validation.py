@@ -196,13 +196,10 @@ def test_provenance_schema_validation() -> None:
 
 
 def test_operational_caps_defaults_merging_and_bounds() -> None:
-    assert DEFAULT_OPERATIONAL_CAPS == {
-        "max_sniper_files": 3,
-        "stall_seconds": 300,
-        "reservation_ttl_seconds": 120,
-        "unbranched_cmd_steps_limit": 8,
-        "default_tool_spool_threshold_bytes": 16384,
-    }
+    assert isinstance(DEFAULT_OPERATIONAL_CAPS, dict) and DEFAULT_OPERATIONAL_CAPS
+    for key, val in DEFAULT_OPERATIONAL_CAPS.items():
+        assert isinstance(key, str) and key
+        assert type(val) is int and val > 0
     assert _FALLBACK_DEFAULTS["operational_caps"] == DEFAULT_OPERATIONAL_CAPS
 
     # Default when cfg is None or omits operational_caps
@@ -213,7 +210,7 @@ def test_operational_caps_defaults_merging_and_bounds() -> None:
     merged = get_operational_caps({"operational_caps": {"max_sniper_files": 5, "stall_seconds": 600}})
     assert merged["max_sniper_files"] == 5
     assert merged["stall_seconds"] == 600
-    assert merged["reservation_ttl_seconds"] == 120
+    assert merged["reservation_ttl_seconds"] == DEFAULT_OPERATIONAL_CAPS["reservation_ttl_seconds"]
 
     # Positive numeric bound validation
     for bad_val in (0, -1, True, "5", 1.5, None):

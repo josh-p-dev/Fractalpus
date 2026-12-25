@@ -779,42 +779,125 @@ _CONFIG_SCHEMA_FILES = frozenset(
         "fractalpus.config.schema.json",
     }
 )
-CORE_SAFETY_PACK: tuple[str, ...] = (
-    "tests/test_no_sys_path_mutations.py",
-    "tests/test_no_bare_scripts_import.py",
-    "tests/test_packaging_and_hygiene.py",
-    "tests/test_hook_contract_parity.py",
-    "tests/test_ops_config_override_isolation.py",
-    "tests/test_truth_privacy_hygiene_gate.py",
-    "tests/test_wheel_smoke_gate.py",
-    "tests/test_fractalpus_config_and_cli.py",
-    "tests/test_config_validation.py",
+_WAVE_SNAPSHOT_TEST_RE = re.compile(r"^test_(?:w\d+|wave\d+|s\d+)_", re.IGNORECASE)
+_DEFAULT_REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _discover_tests(
+    repo_root: Path,
+    *,
+    keywords: tuple[str, ...] = (),
+    exact_names: tuple[str, ...] = (),
+) -> tuple[str, ...]:
+    """Dynamically discover matching test files under ``repo_root / 'tests'``.
+
+    Skips ``tests/fixtures/`` and wave-snapshot test files matching
+    ``^test_(w\\d+|wave\\d+|s\\d+)_`` (case-insensitive). Returns sorted
+    repo-relative POSIX paths.
+    """
+    tests_dir = repo_root / "tests"
+    if not tests_dir.is_dir():
+        return ()
+    kw_lower = tuple(k.lower() for k in keywords if k)
+    exact_lower = {e.lower() for e in exact_names if e}
+    matched: list[str] = []
+    for path in tests_dir.rglob("*.py"):
+        if not path.is_file():
+            continue
+        try:
+            rel = path.relative_to(repo_root).as_posix()
+        except ValueError:
+            continue
+        if rel.startswith("tests/fixtures/"):
+            continue
+        name = path.name
+        if not (name.startswith("test_") or name.endswith("_test.py")):
+            continue
+        if _WAVE_SNAPSHOT_TEST_RE.match(name):
+            continue
+        stem_lower = path.stem.lower()
+        if name.lower() in exact_lower or (kw_lower and any(k in stem_lower for k in kw_lower)):
+            matched.append(rel)
+    return tuple(sorted(set(matched)))
+
+
+_CORE_SAFETY_KEYWORDS: tuple[str, ...] = (
+    "no_sys_path",
+    "no_bare_scripts",
+    "packaging_and_hygiene",
+    "hook_contract_parity",
+    "ops_config_override",
+    "truth_privacy_hygiene",
+    "wheel_smoke",
+    "config_and_cli",
+    "config_validation",
 )
-SECURITY_RAILS_PACK: tuple[str, ...] = (
-    *CORE_SAFETY_PACK,
-    "tests/test_oss_shield.py",
-    "tests/test_immutable_rails_adversarial_bypasses.py",
-    "tests/test_rsi_spine_and_rails.py",
-    "tests/test_eval_firewall_f1.py",
-    "tests/test_anti_sandbag_and_intent_expansion.py",
-    "tests/test_guard_parity_1299.py",
+_SECURITY_RAILS_EXTRA_KEYWORDS: tuple[str, ...] = (
+    "oss_shield",
+    "immutable_rails",
+    "rsi_spine_and_rails",
+    "eval_firewall",
+    "anti_sandbag",
+    "guard_parity",
 )
+_SECURITY_RAILS_KEYWORDS: tuple[str, ...] = (
+    *_CORE_SAFETY_KEYWORDS,
+    *_SECURITY_RAILS_EXTRA_KEYWORDS,
+)
+_FAST_PATH_CONFIG_SCHEMA_KEYWORDS: tuple[str, ...] = (
+    "config_validation",
+    "config_and_cli",
+    "ops_config_override",
+    "mutable_model_bans",
+    "gear_shifting",
+    "worktree_config",
+    "packaging_and_hygiene",
+    "anti_sandbag",
+)
+_FAST_PATH_TEMPLATES_KEYWORDS: tuple[str, ...] = (
+    "packaging_and_hygiene",
+    "svg_readme_showcase",
+    "onboarding",
+)
+_PACKAGING_METADATA_KEYWORDS: tuple[str, ...] = (
+    "packaging_and_hygiene",
+    "onboarding",
+)
+_FAST_PATH_DOCS_KEYWORDS: tuple[str, ...] = (
+    "packaging_and_hygiene",
+    "svg_readme_showcase",
+    "onboarding",
+)
+_FAST_PATH_VERSION_METADATA_KEYWORDS: tuple[str, ...] = (
+    "packaging_and_hygiene",
+    "release_parity",
+    "svg_readme_showcase",
+)
+_FAST_PATH_SKILLS_KEYWORDS: tuple[str, ...] = (
+    "packaging_and_hygiene",
+    "svg_readme_showcase",
+    "onboarding",
+)
+_FAST_PATH_RULES_KEYWORDS: tuple[str, ...] = (
+    "packaging_and_hygiene",
+    "svg_readme_showcase",
+    "onboarding",
+)
+_FAST_PATH_PCP_KEYWORDS: tuple[str, ...] = (
+    "research_and_planning",
+    "packaging_and_hygiene",
+    "svg_readme_showcase",
+)
+
+CORE_SAFETY_PACK: tuple[str, ...] = _discover_tests(_DEFAULT_REPO_ROOT, keywords=_CORE_SAFETY_KEYWORDS)
+SECURITY_RAILS_PACK: tuple[str, ...] = _discover_tests(_DEFAULT_REPO_ROOT, keywords=_SECURITY_RAILS_KEYWORDS)
 ALWAYS_ON_INVARIANT_TESTS: tuple[str, ...] = CORE_SAFETY_PACK
 _SECURITY_RAIL_KEYWORDS = ("safety_rails", "banned_models", "oss_shield")
-_FAST_PATH_CONFIG_SCHEMA_TESTS = (
-    "tests/test_config_validation.py",
-    "tests/test_fractalpus_config_and_cli.py",
-    "tests/test_ops_config_override_isolation.py",
-    "tests/test_mutable_model_bans_gears.py",
-    "tests/test_gear_shifting.py",
-    "tests/test_worktree_config_inheritance.py",
-    "tests/test_packaging_and_hygiene.py",
-    "tests/test_anti_sandbag_and_intent_expansion.py",
+_FAST_PATH_CONFIG_SCHEMA_TESTS: tuple[str, ...] = _discover_tests(
+    _DEFAULT_REPO_ROOT, keywords=_FAST_PATH_CONFIG_SCHEMA_KEYWORDS
 )
-_FAST_PATH_TEMPLATES_TESTS = (
-    "tests/test_packaging_and_hygiene.py",
-    "tests/test_wave4_onboarding_hygiene.py",
-    "tests/test_svg_readme_showcase.py",
+_FAST_PATH_TEMPLATES_TESTS: tuple[str, ...] = _discover_tests(
+    _DEFAULT_REPO_ROOT, keywords=_FAST_PATH_TEMPLATES_KEYWORDS
 )
 _IMMUTABLE_RAIL_PREFIXES = (
     "hooks/",
@@ -837,37 +920,24 @@ _PACKAGING_METADATA_FILES = {
     "plugin.json",
     "CHANGELOG.md",
 }
-_PACKAGING_METADATA_TESTS = (
-    "tests/test_packaging_and_hygiene.py",
-    "tests/test_wave4_onboarding_hygiene.py",
+_PACKAGING_METADATA_TESTS: tuple[str, ...] = _discover_tests(
+    _DEFAULT_REPO_ROOT, keywords=_PACKAGING_METADATA_KEYWORDS
 )
 _FAST_PATH_DOCS_FILES = frozenset({"README.md", "llms.txt", "CHANGELOG.md"})
-_FAST_PATH_DOCS_TESTS = (
-    "tests/test_packaging_and_hygiene.py",
-    "tests/test_svg_readme_showcase.py",
-    "tests/test_wave4_onboarding_hygiene.py",
+_FAST_PATH_DOCS_TESTS: tuple[str, ...] = _discover_tests(
+    _DEFAULT_REPO_ROOT, keywords=_FAST_PATH_DOCS_KEYWORDS
 )
-_FAST_PATH_VERSION_METADATA_TESTS = (
-    "tests/test_packaging_and_hygiene.py",
-    "tests/test_wave4_onboarding_hygiene.py",
-    "tests/test_check_release_parity.py",
-    "tests/test_svg_readme_showcase.py",
+_FAST_PATH_VERSION_METADATA_TESTS: tuple[str, ...] = _discover_tests(
+    _DEFAULT_REPO_ROOT, keywords=_FAST_PATH_VERSION_METADATA_KEYWORDS
 )
-_FAST_PATH_SKILLS_TESTS = (
-    "tests/test_packaging_and_hygiene.py",
-    "tests/test_wave4_onboarding_hygiene.py",
-    "tests/test_svg_readme_showcase.py",
+_FAST_PATH_SKILLS_TESTS: tuple[str, ...] = _discover_tests(
+    _DEFAULT_REPO_ROOT, keywords=_FAST_PATH_SKILLS_KEYWORDS
 )
-_FAST_PATH_RULES_TESTS = (
-    "tests/test_packaging_and_hygiene.py",
-    "tests/test_wave4_onboarding_hygiene.py",
-    "tests/test_svg_readme_showcase.py",
+_FAST_PATH_RULES_TESTS: tuple[str, ...] = _discover_tests(
+    _DEFAULT_REPO_ROOT, keywords=_FAST_PATH_RULES_KEYWORDS
 )
-_FAST_PATH_PCP_TESTS = (
-    "tests/test_research_and_planning.py",
-    "tests/test_packaging_and_hygiene.py",
-    "tests/test_wave4_onboarding_hygiene.py",
-    "tests/test_svg_readme_showcase.py",
+_FAST_PATH_PCP_TESTS: tuple[str, ...] = _discover_tests(
+    _DEFAULT_REPO_ROOT, keywords=_FAST_PATH_PCP_KEYWORDS
 )
 _DOCS_ASSET_PREFIXES = ("docs/", "assets/", "skills/", "pcp/", "rules/", "templates/")
 _REPO_GRAPH_IGNORED_DIRS = frozenset(
@@ -1244,24 +1314,34 @@ def _fast_path_targets_for_file(
     repo_root: Path | None = None,
 ) -> tuple[str, ...] | None:
     """Return targeted fast-path tests for a docs/asset/rules/pcp/templates/config/version-only file, or None."""
-    targets: tuple[str, ...] | None = None
+    keywords: tuple[str, ...] | None = None
+    fallback: tuple[str, ...] | None = None
     if posix_path in version_only_set:
-        targets = _FAST_PATH_VERSION_METADATA_TESTS
+        keywords = _FAST_PATH_VERSION_METADATA_KEYWORDS
+        fallback = _FAST_PATH_VERSION_METADATA_TESTS
     elif posix_path in _CONFIG_SCHEMA_FILES:
-        targets = _FAST_PATH_CONFIG_SCHEMA_TESTS
+        keywords = _FAST_PATH_CONFIG_SCHEMA_KEYWORDS
+        fallback = _FAST_PATH_CONFIG_SCHEMA_TESTS
     elif posix_path in _FAST_PATH_DOCS_FILES or posix_path.startswith(("docs/", "assets/")):
-        targets = _FAST_PATH_DOCS_TESTS
+        keywords = _FAST_PATH_DOCS_KEYWORDS
+        fallback = _FAST_PATH_DOCS_TESTS
     elif posix_path.startswith("skills/"):
-        targets = _FAST_PATH_SKILLS_TESTS
+        keywords = _FAST_PATH_SKILLS_KEYWORDS
+        fallback = _FAST_PATH_SKILLS_TESTS
     elif posix_path.startswith("rules/"):
-        targets = _FAST_PATH_RULES_TESTS
+        keywords = _FAST_PATH_RULES_KEYWORDS
+        fallback = _FAST_PATH_RULES_TESTS
     elif posix_path.startswith("pcp/"):
-        targets = _FAST_PATH_PCP_TESTS
+        keywords = _FAST_PATH_PCP_KEYWORDS
+        fallback = _FAST_PATH_PCP_TESTS
     elif posix_path.startswith("templates/"):
-        targets = _FAST_PATH_TEMPLATES_TESTS
-    if targets is not None and repo_root is not None:
-        return tuple(t for t in targets if (repo_root / t).exists())
-    return targets
+        keywords = _FAST_PATH_TEMPLATES_KEYWORDS
+        fallback = _FAST_PATH_TEMPLATES_TESTS
+    if keywords is None:
+        return None
+    if repo_root is not None:
+        return _discover_tests(repo_root, keywords=keywords)
+    return fallback
 
 
 def _shard_policy(ci_path: str, selected_test_count: int) -> tuple[int, str]:
@@ -1810,9 +1890,8 @@ def _collect_scoped_override_targets(
     for t in fast_targets:
         if (root / t).is_file():
             candidates.add(t)
-    for t in ALWAYS_ON_INVARIANT_TESTS:
-        if (root / t).is_file():
-            candidates.add(t)
+    for t in _discover_tests(root, keywords=_CORE_SAFETY_KEYWORDS):
+        candidates.add(t)
     return sorted(candidates)
 
 
@@ -2015,7 +2094,7 @@ def select_impacted_tests(
 
     security_rail_matches = [p for p in normalized if _is_security_rail_path(p)]
     if security_rail_matches:
-        sec_targets = sorted(t for t in SECURITY_RAILS_PACK if (root / t).is_file()) or list(SECURITY_RAILS_PACK)
+        sec_targets = list(_discover_tests(root, keywords=_SECURITY_RAILS_KEYWORDS)) or list(SECURITY_RAILS_PACK)
         receipt = {
             **_receipt_fields_from_inc(None),
             "selected_tests": list(sec_targets),
@@ -2112,7 +2191,7 @@ def select_impacted_tests(
     if "fractalpus.config.json" in normalized and not _is_safe_config_schema_diff(
         root, base_ref, head_ref, runner=runner
     ):
-        sec_targets = sorted(t for t in SECURITY_RAILS_PACK if (root / t).is_file()) or list(SECURITY_RAILS_PACK)
+        sec_targets = list(_discover_tests(root, keywords=_SECURITY_RAILS_KEYWORDS)) or list(SECURITY_RAILS_PACK)
         receipt = {
             **_receipt_fields_from_inc(None),
             "selected_tests": list(sec_targets),
@@ -2156,16 +2235,14 @@ def select_impacted_tests(
                     fast_targets.add(candidate)
         else:
             if path_str == "scripts/config_loader.py":
-                for candidate in _FAST_PATH_CONFIG_SCHEMA_TESTS:
-                    if (root / candidate).exists():
-                        fast_targets.add(candidate)
+                for candidate in _discover_tests(root, keywords=_FAST_PATH_CONFIG_SCHEMA_KEYWORDS):
+                    fast_targets.add(candidate)
             remaining_files.append(path_str)
 
     if not remaining_files and not polyglot_ecosystems:
         if cli_additive_bypass:
-            for invariant_test in ALWAYS_ON_INVARIANT_TESTS:
-                if (root / invariant_test).is_file():
-                    fast_targets.add(invariant_test)
+            for invariant_test in _discover_tests(root, keywords=_CORE_SAFETY_KEYWORDS):
+                fast_targets.add(invariant_test)
             selected_fast = sorted(fast_targets)
             receipt = {
                 **_receipt_fields_from_inc(None),
@@ -2261,9 +2338,8 @@ def select_impacted_tests(
 
     targets: set[str] = set(selected_tests) | set(fast_targets)
     if changed_py:
-        for invariant_test in ALWAYS_ON_INVARIANT_TESTS:
-            if (root / invariant_test).is_file():
-                targets.add(invariant_test)
+        for invariant_test in _discover_tests(root, keywords=_CORE_SAFETY_KEYWORDS):
+            targets.add(invariant_test)
     showcase_test = root / "tests" / "test_svg_readme_showcase.py"
     for path_str in remaining_files:
         if path_str.endswith(".svg") and showcase_test.is_file():
@@ -2352,7 +2428,7 @@ def select_impacted_tests(
             root, normalized, remaining_files, fast_targets, repo_graph_tests
         )
         if not override_targets:
-            override_targets = sorted(t for t in CORE_SAFETY_PACK if (root / t).is_file()) or list(CORE_SAFETY_PACK)
+            override_targets = list(_discover_tests(root, keywords=_CORE_SAFETY_KEYWORDS)) or list(CORE_SAFETY_PACK)
         return _build_selection_result(
             ci_path="ast_scoped",
             full_matrix_required=False,

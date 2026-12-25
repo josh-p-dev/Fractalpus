@@ -241,6 +241,24 @@ except ImportError:
     pass
 
 try:
+    from fractalpus.smartscripts import ops_pack as _ops_pack  # noqa: F401
+    for _sym in getattr(_ops_pack, "__all__", ()):
+        if _sym not in globals():
+            globals()[_sym] = getattr(_ops_pack, _sym)
+            __all__.append(_sym)
+except ImportError:
+    pass
+
+try:
+    from fractalpus.smartscripts import ops_autopilot as _ops_autopilot  # noqa: F401
+    for _sym in getattr(_ops_autopilot, "__all__", ()):
+        if _sym not in globals():
+            globals()[_sym] = getattr(_ops_autopilot, _sym)
+            __all__.append(_sym)
+except ImportError:
+    pass
+
+try:
     from fractalpus.smartscripts import subplaybook as _subplaybook  # noqa: F401
     for _sym in getattr(_subplaybook, "__all__", ()):
         if _sym not in globals():

@@ -470,6 +470,7 @@ def _get_file_thread_lock(lock_path: pathlib.Path) -> threading.Lock:
         return lk
 
 
+@contextlib.contextmanager
 def _card_file_lock(
     card_path: pathlib.Path,
     *,

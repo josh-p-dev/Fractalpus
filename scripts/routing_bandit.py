@@ -845,12 +845,53 @@ def record_outcome(
     return record
 
 
+_NON_BANDIT_EVENTS: frozenset[str] = frozenset({"spool_filter_prediction", "jev_done_audit"})
+_NON_BANDIT_RECORD_TYPES: frozenset[str] = frozenset({"jev_gate_call"})
+
+
+def _classify_non_bandit_event(decoded: Any) -> str | None:
+    """Return a label for known non-bandit event rows, or None otherwise."""
+    if not isinstance(decoded, dict):
+        return None
+    ev = decoded.get("event")
+    if isinstance(ev, str) and ev in _NON_BANDIT_EVENTS:
+        return ev
+    rec_type = decoded.get("record_type")
+    if isinstance(rec_type, str) and rec_type in _NON_BANDIT_RECORD_TYPES:
+        return rec_type
+    if "model_tier" not in decoded and "policy_mode" in decoded and "active_gear" in decoded:
+        return "gear_policy_decision"
+    return None
+
+
+def _count_non_bandit_events(ledger_path: str | Path | None) -> dict[str, int]:
+    """Count known non-bandit event rows present in the ledger JSONL."""
+    path = _resolve_ledger_path(ledger_path)
+    if not path.exists():
+        return {}
+    counts: dict[str, int] = {}
+    with path.open("r", encoding="utf-8-sig", errors="replace") as handle:
+        for raw_line in handle:
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                decoded = json.loads(stripped, parse_constant=_reject_json_constant)
+            except (json.JSONDecodeError, ValueError, TypeError):
+                continue
+            label = _classify_non_bandit_event(decoded)
+            if label is not None:
+                counts[label] = counts.get(label, 0) + 1
+    return counts
+
+
 def read_ledger(ledger_path: str | Path | None) -> tuple[list[dict[str, Any]], int, bool]:
     """Read and validate JSONL records resiliently.
 
     Returns ``(records, skipped_lines, exists)``. Blank/whitespace-only lines
-    are ignored without incrementing ``skipped_lines``. Corrupt, partial,
-    non-dict, or schema-invalid lines increment ``skipped_lines``.
+    and known non-bandit event rows are ignored without incrementing
+    ``skipped_lines``. Corrupt, partial, non-dict, or schema-invalid lines
+    increment ``skipped_lines``.
     """
     path = _resolve_ledger_path(ledger_path)
     if not path.exists():
@@ -870,6 +911,8 @@ def read_ledger(ledger_path: str | Path | None) -> tuple[list[dict[str, Any]], i
                     parse_constant=_reject_json_constant,
                 )
                 if isinstance(decoded, dict) and decoded.get("record_type") == "dispatch_outcome":
+                    continue
+                if _classify_non_bandit_event(decoded) is not None:
                     continue
                 validated = _validate_record_dict(decoded)
             except (json.JSONDecodeError, ValueError, TypeError):
@@ -1558,6 +1601,7 @@ def summarize_ledger(ledger_path: str | Path | None) -> dict[str, Any]:
     """Summarize empirical routing outcomes for CLI and ``metrics --routing``."""
     path = _resolve_ledger_path(ledger_path)
     records, skipped_lines, exists = read_ledger(path)
+    ignored_event_counts = _count_non_bandit_events(path) if exists else {}
 
     valid_records = len(records)
     total_records = valid_records + skipped_lines
@@ -1569,6 +1613,7 @@ def summarize_ledger(ledger_path: str | Path | None) -> dict[str, Any]:
             "total_records": total_records,
             "valid_records": 0,
             "skipped_lines": skipped_lines,
+            "ignored_event_counts": ignored_event_counts,
             "overall_pass_first_try_rate": 0.0,
             "avg_steps": 0.0,
             "avg_token_estimate": 0.0,
@@ -1605,6 +1650,7 @@ def summarize_ledger(ledger_path: str | Path | None) -> dict[str, Any]:
         "total_records": total_records,
         "valid_records": valid_records,
         "skipped_lines": skipped_lines,
+        "ignored_event_counts": ignored_event_counts,
         "overall_pass_first_try_rate": round(total_passes / valid_records, 4),
         "avg_steps": round(total_steps / valid_records, 2),
         "avg_token_estimate": round(total_tokens / valid_records, 2),

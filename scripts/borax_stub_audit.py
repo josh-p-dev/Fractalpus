@@ -510,8 +510,33 @@ def _extract_proxy_script_targets(tree: ast.Module) -> list[str]:
     return targets
 
 
+def _extract_hook_string_refs(tree: ast.Module, hook_stems: set[str]) -> set[str]:
+    """Return hook stems referenced via AST string literals (filename, path, or stem)."""
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
+            continue
+        val = node.value.strip()
+        if not val or any(ch.isspace() for ch in val):
+            continue
+        if val in hook_stems:
+            found.add(val)
+            continue
+        if val.startswith("hooks."):
+            stem = val[len("hooks.") :]
+            if stem in hook_stems:
+                found.add(stem)
+                continue
+        if val.endswith(".py"):
+            base = val.replace("\\", "/").rsplit("/", 1)[-1]
+            stem = base[:-3]
+            if stem in hook_stems:
+                found.add(stem)
+    return found
+
+
 def _discover_registered_hooks(repo_root: Path) -> tuple[list[Path], set[str]]:
-    """Return (non-test hook files, stems registered in manifest or imported by them)."""
+    """Return (non-test hook files, stems registered in manifest or reachable from them/prod)."""
     hooks_dir = repo_root / "hooks"
     if not hooks_dir.is_dir():
         return [], set()
@@ -539,6 +564,7 @@ def _discover_registered_hooks(repo_root: Path) -> tuple[list[Path], set[str]]:
         and not p.name.startswith("test_")
     ]
     hook_by_stem: dict[str, Path] = {p.stem: p for p in hook_files}
+    all_hook_stems: set[str] = set(hook_by_stem)
 
     # Seed registered hooks from manifest text
     registered: set[str] = set()
@@ -546,7 +572,52 @@ def _discover_registered_hooks(repo_root: Path) -> tuple[list[Path], set[str]]:
         if p.name in manifest_text or f"hooks/{p.name}" in manifest_text:
             registered.add(p.stem)
 
-    # Transitively include helper libraries imported by registered hooks
+    # Also seed hooks referenced or imported by production modules under fractalpus/
+    prod_pkg = repo_root / "fractalpus"
+    if prod_pkg.is_dir():
+        unregistered_stems = all_hook_stems - registered
+        if unregistered_stems:
+            for py_file in sorted(prod_pkg.rglob("*.py")):
+                if py_file.name.startswith("test_"):
+                    continue
+                try:
+                    raw_text = py_file.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                if not any(stem in raw_text for stem in unregistered_stems):
+                    continue
+                tree = _parse_python(py_file)
+                if tree is None:
+                    continue
+                mod_name = _path_to_module_name(repo_root, py_file) or py_file.stem
+                for imp in _collect_non_type_checking_imports(
+                    tree,
+                    mod_name,
+                    is_package=py_file.name == "__init__.py",
+                ):
+                    if imp.startswith("hooks."):
+                        last = imp.split(".")[-1]
+                        if last in unregistered_stems:
+                            registered.add(last)
+                for node in ast.walk(tree):
+                    if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
+                        continue
+                    val = node.value.strip().replace("\\", "/")
+                    if not val or any(ch.isspace() for ch in val):
+                        continue
+                    if val.endswith(".py"):
+                        stem = val.rsplit("/", 1)[-1][:-3]
+                        if stem in unregistered_stems:
+                            registered.add(stem)
+                    elif val.startswith("hooks."):
+                        stem = val[len("hooks.") :]
+                        if stem in unregistered_stems:
+                            registered.add(stem)
+                unregistered_stems = all_hook_stems - registered
+                if not unregistered_stems:
+                    break
+
+    # Transitively include sibling hooks imported or dynamically loaded by registered hooks
     queue: deque[str] = deque(sorted(registered))
     while queue:
         stem = queue.popleft()
@@ -563,6 +634,10 @@ def _discover_registered_hooks(repo_root: Path) -> tuple[list[Path], set[str]]:
             if last in hook_by_stem and last not in registered:
                 registered.add(last)
                 queue.append(last)
+        for ref_stem in _extract_hook_string_refs(tree, all_hook_stems):
+            if ref_stem not in registered:
+                registered.add(ref_stem)
+                queue.append(ref_stem)
 
     return hook_files, registered
 

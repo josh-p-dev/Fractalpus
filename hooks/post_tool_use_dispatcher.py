@@ -45,6 +45,8 @@ def _load_sibling_module(name: str) -> Any:
                 return existing
         except OSError:
             pass
+    if not module_path.is_file():
+        raise FileNotFoundError(str(module_path))
     spec = importlib.util.spec_from_file_location(cache_key, str(module_path))
     if spec is None or spec.loader is None:
         raise ImportError(f"Cannot load sibling hook module {name!r} from {module_path}")
@@ -79,6 +81,10 @@ def _log_stderr(prefix: str, detail: str) -> None:
         sys.stderr.flush()
     except Exception:
         pass
+
+
+def _warn_degraded(hook_name: str, exc: BaseException) -> None:
+    _log_stderr(f"{hook_name} degraded", f"{type(exc).__name__}: {exc}")
 
 
 _POST_TOOL_USE_TOOLS: frozenset[str] = frozenset({
@@ -237,6 +243,35 @@ def dispatch_post_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
                 )
         except Exception as exc:
             _log_stderr("dogfood_telemetry_hook degraded", f"{type(exc).__name__}: {exc}")
+
+    # 4. Optional stop_push_hook (L0 Comms-v2 cellular hook-in; silent skip if absent)
+    try:
+        stop_mod = _load_sibling_module("stop_push_hook")
+    except (FileNotFoundError, ImportError):
+        stop_mod = None
+    except Exception as exc:
+        stop_mod = None
+        _warn_degraded("stop_push_hook", exc)
+    if stop_mod is not None:
+        handler = getattr(stop_mod, "handle_post_tool_or_stop", None)
+        if callable(handler):
+            try:
+                stop_res = handler(payload)
+                if isinstance(stop_res, dict):
+                    _collect_post_output(
+                        stop_res, additional_contexts, system_messages, inject_steps, extras
+                    )
+                    for key, val in stop_res.items():
+                        if key not in (
+                            "additionalContext",
+                            "hookSpecificOutput",
+                            "systemMessage",
+                            "injectSteps",
+                            "symbolGuard",
+                        ):
+                            extras[key] = val
+            except Exception as exc:
+                _warn_degraded("stop_push_hook", exc)
 
     resp: dict[str, Any] = {}
     merged_ac = "\n".join(additional_contexts)

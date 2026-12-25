@@ -993,6 +993,64 @@ def _extract_cli_subcommands_ast(cli_path: Path) -> tuple[list[str], str | None]
                 if cmd and not cmd.startswith("_"):
                     commands.add(cmd)
 
+    # Also dynamically scan cellular CLI command modules under
+    # fractalpus/commands/cli_cells/*.py (delegated from build_parser()).
+    repo_root = cli_path.resolve().parent.parent
+    cell_dirs = (
+        repo_root / "fractalpus" / "commands" / "cli_cells",
+    )
+    for cell_dir in cell_dirs:
+        if not cell_dir.is_dir():
+            continue
+        for cell_file in sorted(cell_dir.glob("*.py")):
+            if cell_file.name.startswith("_"):
+                continue
+            try:
+                cell_tree = ast.parse(
+                    cell_file.read_text(encoding="utf-8"),
+                    filename=str(cell_file),
+                )
+            except (OSError, UnicodeDecodeError, SyntaxError):
+                continue
+            for top_node in cell_tree.body:
+                if isinstance(top_node, ast.FunctionDef) and top_node.name == "register_parser":
+                    if not top_node.args.args:
+                        continue
+                    sub_param = top_node.args.args[0].arg
+                    for sub_node in ast.walk(top_node):
+                        if (
+                            isinstance(sub_node, ast.Call)
+                            and isinstance(sub_node.func, ast.Attribute)
+                            and sub_node.func.attr == "add_parser"
+                            and isinstance(sub_node.func.value, ast.Name)
+                            and sub_node.func.value.id == sub_param
+                            and sub_node.args
+                        ):
+                            first_arg = sub_node.args[0]
+                            if isinstance(first_arg, ast.Constant) and isinstance(first_arg.value, str):
+                                cmd = first_arg.value
+                                if cmd and not cmd.startswith("_"):
+                                    commands.add(cmd)
+            for sub_node in ast.walk(cell_tree):
+                if isinstance(sub_node, ast.Call):
+                    func = sub_node.func
+                    func_name = (
+                        func.id
+                        if isinstance(func, ast.Name)
+                        else (func.attr if isinstance(func, ast.Attribute) else "")
+                    )
+                    if func_name in ("CommandSpec", "register_cli_cell", "register_command"):
+                        cmd_val: str | None = None
+                        if sub_node.args and isinstance(sub_node.args[0], ast.Constant) and isinstance(sub_node.args[0].value, str):
+                            cmd_val = sub_node.args[0].value
+                        else:
+                            for kw in sub_node.keywords:
+                                if kw.arg == "name" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                                    cmd_val = kw.value.value
+                                    break
+                        if cmd_val and not cmd_val.startswith("_"):
+                            commands.add(cmd_val)
+
     if not commands:
         return [], f"No CLI subcommands found in build_parser() of {cli_path.name}."
     return sorted(commands), None

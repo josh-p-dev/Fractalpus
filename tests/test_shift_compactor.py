@@ -199,7 +199,7 @@ def test_is_pid_alive_mocked_windows(
     )
     monkeypatch.setattr(sc.os, "name", "nt")
     monkeypatch.setattr(ctypes, "WinDLL", lambda name, use_last_error=True: fake_k32, raising=False)
-    monkeypatch.setattr(ctypes, "get_last_error", lambda: last_error)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: last_error, raising=False)
 
     assert sc.is_pid_alive(12345) is expected
     if expect_closed:

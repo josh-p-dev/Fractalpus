@@ -12,6 +12,7 @@ No sys.path mutations, no machine-local paths, all IO isolated under tmp_path.
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -66,9 +67,31 @@ from fractalpus.consolidation.reflex_harvester import (
 from fractalpus.rsi.consult import consult_context
 from fractalpus.smartscripts.compiler import SmartScriptManifest
 from fractalpus.smartscripts.runtime import SmartScriptStore
-from scripts.check_public_hygiene import _validate_emergent_overlay_entry
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_validate_emergent_overlay_entry() -> Any:
+    """Load _validate_emergent_overlay_entry without mutating sys.path."""
+    mod_name = "fractalpus_scripts_check_public_hygiene"
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        return existing._validate_emergent_overlay_entry
+    module_path = REPO_ROOT / "scripts" / "check_public_hygiene.py"
+    spec = importlib.util.spec_from_file_location(mod_name, str(module_path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load check_public_hygiene from {module_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(mod_name, None)
+        raise
+    return module._validate_emergent_overlay_entry
+
+
+_validate_emergent_overlay_entry = _load_validate_emergent_overlay_entry()
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _SHA256_PREFIXED_RE = re.compile(r"^sha256:[0-9a-f]{64}$")

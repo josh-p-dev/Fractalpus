@@ -2,14 +2,29 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 from fractalpus import ci_local
-from scripts import migrations
+
+_MIGRATIONS_PATH = Path(__file__).resolve().parent.parent / "scripts" / "migrations.py"
+
+
+def _load_migrations():
+    spec = importlib.util.spec_from_file_location("fractalpus_scripts_migrations", _MIGRATIONS_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+migrations = _load_migrations()
 
 
 def _fake_worktree_porcelain(count: int) -> str:

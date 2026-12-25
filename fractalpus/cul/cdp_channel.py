@@ -10,6 +10,8 @@ from __future__ import annotations
 import asyncio
 import atexit
 import base64
+import ctypes
+import fnmatch
 import importlib.util
 import ipaddress
 import itertools
@@ -44,6 +46,335 @@ from fractalpus.cul.errors import (
 logger = logging.getLogger(__name__)
 
 MAX_WS_FRAME_BYTES: int = 16 * 1024 * 1024  # 16 MiB
+CHROMIUM_ANTI_THROTTLING_FLAGS: tuple[str, ...] = (
+    "--disable-background-timer-throttling",
+    "--disable-renderer-backgrounding",
+    "--disable-backgrounding-occluded-windows",
+    "--disable-features=CalculateNativeWinOcclusion",
+)
+DEFAULT_DISK_CACHE_SIZE_BYTES: int = 268_435_456  # 256 MiB
+DEFAULT_CDP_DENIED_METHOD_PATTERNS: tuple[str, ...] = (
+    "Network.get*Cookies",
+    "Storage.*",
+    "IndexedDB.*",
+    "Browser.getHistories",
+)
+PROFILE_LOCK_FILENAME: str = ".fractalpus_profile.lock"
+
+_CDP_CAPABILITY_TOKEN_RE = re.compile(
+    r"(/devtools/(?:browser|page|target)/)[^\s\"'<>/?#,;}\])]+",
+    re.IGNORECASE,
+)
+
+
+def redact_cdp_tokens(text: str) -> str:
+    """Mask CDP capability tokens in WebSocket URLs and log/error strings."""
+    if not text:
+        return text
+    return _CDP_CAPABILITY_TOKEN_RE.sub(r"\1<redacted>", text)
+
+
+def redact_cdp_value(value: Any) -> Any:
+    """Recursively mask CDP capability tokens in strings, dicts, lists, and tuples."""
+    if isinstance(value, str):
+        return redact_cdp_tokens(value)
+    if isinstance(value, dict):
+        return {redact_cdp_value(k): redact_cdp_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [redact_cdp_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(redact_cdp_value(item) for item in value)
+    return value
+
+
+def is_cdp_method_denied(
+    method: str,
+    *,
+    extra_denied: Iterable[str] = (),
+    allowed_methods: Iterable[str] = (),
+) -> bool:
+    """Return True if *method* matches a denied CDP method pattern and is not allowed."""
+    clean_method = (method or "").strip()
+    if not clean_method:
+        return False
+    for pat in allowed_methods:
+        clean_pat = (pat or "").strip()
+        if clean_pat and (clean_method == clean_pat or fnmatch.fnmatchcase(clean_method, clean_pat)):
+            return False
+    for pat in (*DEFAULT_CDP_DENIED_METHOD_PATTERNS, *extra_denied):
+        clean_pat = (pat or "").strip()
+        if clean_pat and (clean_method == clean_pat or fnmatch.fnmatchcase(clean_method, clean_pat)):
+            return True
+    return False
+
+
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+_PROCESS_SET_QUOTA_AND_TERMINATE = 0x0300
+
+
+class _IO_COUNTERS(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_uint64),
+        ("WriteOperationCount", ctypes.c_uint64),
+        ("OtherOperationCount", ctypes.c_uint64),
+        ("ReadTransferCount", ctypes.c_uint64),
+        ("WriteTransferCount", ctypes.c_uint64),
+        ("OtherTransferCount", ctypes.c_uint64),
+    ]
+
+
+class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_int64),
+        ("PerJobUserTimeLimit", ctypes.c_int64),
+        ("LimitFlags", ctypes.c_uint32),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", ctypes.c_uint32),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", ctypes.c_uint32),
+        ("SchedulingClass", ctypes.c_uint32),
+    ]
+
+
+class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+        ("IoInfo", _IO_COUNTERS),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+class WindowsJobObject:
+    """Windows kernel Job Object configured with ``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE``.
+
+    Ensures owned Chromium child processes are terminated when the parent exits.
+    No-op on non-Windows platforms and fail-safe on nested-job / access-denied errors.
+    """
+
+    def __init__(self) -> None:
+        self._handle: int | None = None
+        self._kernel32: Any = None
+        self.active: bool = False
+        if sys.platform != "win32":
+            return
+        try:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+            k32.CreateJobObjectW.restype = ctypes.c_void_p
+            k32.SetInformationJobObject.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+            ]
+            k32.SetInformationJobObject.restype = ctypes.c_int
+            k32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            k32.AssignProcessToJobObject.restype = ctypes.c_int
+            k32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            k32.TerminateJobObject.restype = ctypes.c_int
+            k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            k32.OpenProcess.restype = ctypes.c_void_p
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            k32.CloseHandle.restype = ctypes.c_int
+
+            handle = k32.CreateJobObjectW(None, None)
+            if not handle:
+                return
+            info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            ok = k32.SetInformationJobObject(
+                ctypes.c_void_p(handle),
+                _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                ctypes.byref(info),
+                ctypes.sizeof(info),
+            )
+            if not ok:
+                k32.CloseHandle(ctypes.c_void_p(handle))
+                return
+            self._kernel32 = k32
+            self._handle = int(handle)
+            self.active = True
+        except Exception as exc:
+            logger.debug("WindowsJobObject initialization failed safely: %s", redact_cdp_tokens(str(exc)))
+            self._handle = None
+            self.active = False
+
+    def assign_process(self, proc_or_pid: subprocess.Popen[Any] | int) -> bool:
+        """Assign a ``Popen`` process or integer PID to this job object."""
+        if not self.active or self._handle is None or self._kernel32 is None:
+            return False
+        k32 = self._kernel32
+        owned_handle: int | None = None
+        proc_handle: int | None = None
+        try:
+            if isinstance(proc_or_pid, int):
+                raw_h = k32.OpenProcess(_PROCESS_SET_QUOTA_AND_TERMINATE, 0, proc_or_pid)
+                if not raw_h:
+                    return False
+                owned_handle = int(raw_h)
+                proc_handle = owned_handle
+            else:
+                raw_h = getattr(proc_or_pid, "_handle", None)
+                if raw_h is not None:
+                    proc_handle = int(raw_h)
+                else:
+                    pid = getattr(proc_or_pid, "pid", None)
+                    if not isinstance(pid, int):
+                        return False
+                    opened = k32.OpenProcess(_PROCESS_SET_QUOTA_AND_TERMINATE, 0, pid)
+                    if not opened:
+                        return False
+                    owned_handle = int(opened)
+                    proc_handle = owned_handle
+            ok = k32.AssignProcessToJobObject(
+                ctypes.c_void_p(self._handle),
+                ctypes.c_void_p(proc_handle),
+            )
+            return bool(ok)
+        except Exception as exc:
+            logger.debug("WindowsJobObject.assign_process failed safely: %s", redact_cdp_tokens(str(exc)))
+            return False
+        finally:
+            if owned_handle is not None:
+                try:
+                    k32.CloseHandle(ctypes.c_void_p(owned_handle))
+                except Exception:
+                    pass
+
+    def terminate(self, exit_code: int = 1) -> bool:
+        """Terminate all processes assigned to this job object."""
+        if not self.active or self._handle is None or self._kernel32 is None:
+            return False
+        try:
+            return bool(
+                self._kernel32.TerminateJobObject(ctypes.c_void_p(self._handle), int(exit_code))
+            )
+        except Exception as exc:
+            logger.debug("WindowsJobObject.terminate failed safely: %s", redact_cdp_tokens(str(exc)))
+            return False
+
+    def close(self) -> None:
+        """Close the job object handle."""
+        handle = self._handle
+        k32 = self._kernel32
+        self._handle = None
+        self.active = False
+        if handle is not None and k32 is not None:
+            try:
+                k32.CloseHandle(ctypes.c_void_p(handle))
+            except Exception as exc:
+                logger.debug("WindowsJobObject.close failed safely: %s", redact_cdp_tokens(str(exc)))
+
+
+class ProfileDirectoryLock:
+    """Exclusive non-blocking cross-platform lock for a Chromium profile directory."""
+
+    def __init__(self, profile_dir: Path | str) -> None:
+        self.profile_dir = Path(profile_dir)
+        self.lock_path = self.profile_dir / PROFILE_LOCK_FILENAME
+        self._fd: int | None = None
+        self._locked: bool = False
+
+    @property
+    def is_locked(self) -> bool:
+        return self._locked
+
+    def acquire(self) -> None:
+        """Acquire an exclusive non-blocking lock on ``.fractalpus_profile.lock``."""
+        if self._locked:
+            return
+        self.profile_dir.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(self.lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise BridgeError(
+                redact_cdp_tokens(f"Profile directory is already locked: {self.profile_dir}"),
+                code="PROFILE_LOCKED",
+                details={
+                    "code": "PROFILE_LOCKED",
+                    "profile_dir": str(self.profile_dir),
+                    "lock_path": str(self.lock_path),
+                },
+            ) from exc
+        self._fd = fd
+        self._locked = True
+
+    def unlink_stale_devtools_active_port(self) -> bool:
+        """Unlink ``<profile_dir>/DevToolsActivePort`` if holding the profile lock."""
+        if not self._locked:
+            raise BridgeError(
+                "Cannot unlink DevToolsActivePort without holding the profile lock",
+                code="PROFILE_LOCK_NOT_HELD",
+                details={
+                    "code": "PROFILE_LOCK_NOT_HELD",
+                    "profile_dir": str(self.profile_dir),
+                    "lock_path": str(self.lock_path),
+                },
+            )
+        active_port = self.profile_dir / "DevToolsActivePort"
+        if active_port.is_file():
+            try:
+                active_port.unlink()
+                return True
+            except OSError as exc:
+                logger.debug(
+                    "Failed to unlink stale DevToolsActivePort %s: %s",
+                    active_port,
+                    redact_cdp_tokens(str(exc)),
+                )
+        return False
+
+    def release(self) -> None:
+        """Release the exclusive lock and close the underlying file descriptor."""
+        fd = self._fd
+        was_locked = self._locked
+        self._fd = None
+        self._locked = False
+        if fd is None:
+            return
+        try:
+            if was_locked:
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError as exc:
+            logger.debug("ProfileDirectoryLock unlock failed: %s", redact_cdp_tokens(str(exc)))
+        finally:
+            try:
+                os.close(fd)
+            except OSError as exc:
+                logger.debug("ProfileDirectoryLock close failed: %s", redact_cdp_tokens(str(exc)))
+
+    def __enter__(self) -> ProfileDirectoryLock:
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.release()
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 _BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
     {
@@ -590,10 +921,22 @@ class CDPChannelManager:
         allowlist: TargetAllowlist | None = None,
         *,
         kill_switch: Callable[[], bool] | None = None,
+        allow_sensitive_cdp: bool = False,
+        allowed_denied_methods: Iterable[str] = (),
+        protected_target_ids: Iterable[str] = (),
+        allow_user_tabs: bool = False,
     ) -> None:
         self._transport = transport
         self._allowlist = allowlist if allowlist is not None else TargetAllowlist()
         self._external_kill_switch = kill_switch
+        self._allow_sensitive_cdp = allow_sensitive_cdp
+        self._allowed_denied_methods: frozenset[str] = frozenset(
+            m.strip() for m in allowed_denied_methods if m and m.strip()
+        )
+        self._protected_target_ids: frozenset[str] = frozenset(
+            tid.strip() for tid in protected_target_ids if tid and tid.strip()
+        )
+        self._allow_user_tabs = allow_user_tabs
         self._killed = False
         self._kill_reason = ""
         self._id_counter = itertools.count(1)
@@ -601,6 +944,27 @@ class CDPChannelManager:
         self._target_to_session: dict[str, str] = {}
         self._inert_blank_sessions: set[str] = set()
         self._close_tasks: set[asyncio.Task[None]] = set()
+
+    def _assert_method_allowed(self, method: str) -> None:
+        if self._allow_sensitive_cdp:
+            return
+        if is_cdp_method_denied(method, allowed_methods=self._allowed_denied_methods):
+            raise PermissionDeniedError(
+                redact_cdp_tokens(f"CDP method denied by policy: {method!r}"),
+                code="CDP_METHOD_DENIED",
+                details={"method": method, "code": "CDP_METHOD_DENIED"},
+            )
+
+    def _assert_target_not_protected(self, target_id: str) -> None:
+        if self._allow_user_tabs:
+            return
+        clean_tid = (target_id or "").strip()
+        if clean_tid and clean_tid in self._protected_target_ids:
+            raise PermissionDeniedError(
+                redact_cdp_tokens(f"Protected user tab cannot be accessed: {clean_tid!r}"),
+                code="PROTECTED_USER_TAB",
+                details={"target_id": clean_tid, "code": "PROTECTED_USER_TAB"},
+            )
 
     def engage_kill_switch(self, reason: str = "kill switch engaged") -> None:
         """Immediately halt all future CDP registrations and dispatches."""
@@ -648,6 +1012,7 @@ class CDPChannelManager:
     ) -> CDPTabSession:
         """Register an allowlisted tab binding ``target_id`` <-> ``session_id``."""
         self._assert_not_killed()
+        self._assert_target_not_protected(target_id)
         self._allowlist.check_target(target_id, origin)
 
         clean_tid = target_id.strip()
@@ -682,6 +1047,13 @@ class CDPChannelManager:
         return session
 
     async def _close_target_best_effort(self, session: CDPTabSession, *, timeout: float = 5.0) -> None:
+        if not self._allow_user_tabs and session.target_id.strip() in self._protected_target_ids:
+            logger.warning(
+                "Refusing Target.closeTarget for protected user tab target_id=%s session_id=%s",
+                session.target_id,
+                session.session_id,
+            )
+            return
         cmd_id = next(self._id_counter)
         payload: dict[str, Any] = {
             "id": cmd_id,
@@ -695,14 +1067,14 @@ class CDPChannelManager:
                     "Target.closeTarget returned error for target_id=%s session_id=%s: %s",
                     session.target_id,
                     session.session_id,
-                    response["error"],
+                    redact_cdp_value(response["error"]),
                 )
         except Exception as exc:
             logger.warning(
                 "Target.closeTarget failed for target_id=%s session_id=%s: %s",
                 session.target_id,
                 session.session_id,
-                exc,
+                redact_cdp_tokens(str(exc)),
             )
 
     def _on_close_task_done(self, task: asyncio.Task[None], session: CDPTabSession) -> None:
@@ -781,7 +1153,9 @@ class CDPChannelManager:
     ) -> dict[str, Any]:
         """Send a single CDP command scoped strictly to *session_id*."""
         self._assert_not_killed()
+        self._assert_method_allowed(method)
         session = self._get_session(session_id)
+        self._assert_target_not_protected(session.target_id)
         if session.session_id in self._inert_blank_sessions:
             self._allowlist._check_target_id(session.target_id)
             if method == "Page.navigate":
@@ -807,24 +1181,30 @@ class CDPChannelManager:
             raise
         except Exception as exc:
             raise BridgeError(
-                f"CDP transport failure for session {session.session_id}: {exc}",
-                details={
-                    "session_id": session.session_id,
-                    "target_id": session.target_id,
-                    "method": method,
-                },
+                redact_cdp_tokens(
+                    f"CDP transport failure for session {session.session_id}: {exc}"
+                ),
+                details=redact_cdp_value(
+                    {
+                        "session_id": session.session_id,
+                        "target_id": session.target_id,
+                        "method": method,
+                    }
+                ),
             ) from exc
 
         if isinstance(response, dict) and "error" in response:
             err = response["error"]
             raise BridgeError(
-                f"CDP command {method!r} returned error: {err}",
-                details={
-                    "session_id": session.session_id,
-                    "target_id": session.target_id,
-                    "method": method,
-                    "cdp_error": err,
-                },
+                redact_cdp_tokens(f"CDP command {method!r} returned error: {err}"),
+                details=redact_cdp_value(
+                    {
+                        "session_id": session.session_id,
+                        "target_id": session.target_id,
+                        "method": method,
+                        "cdp_error": err,
+                    }
+                ),
             )
         return response
 
@@ -837,6 +1217,11 @@ class CDPChannelManager:
     ) -> dict[str, Any]:
         """Send a browser-level CDP command (without ``sessionId``)."""
         self._assert_not_killed()
+        self._assert_method_allowed(method)
+        if method.startswith("Target.") and isinstance(params, dict):
+            tid = params.get("targetId")
+            if isinstance(tid, str) and tid.strip():
+                self._assert_target_not_protected(tid)
         cmd_id = next(self._id_counter)
         payload: dict[str, Any] = {
             "id": cmd_id,
@@ -849,15 +1234,15 @@ class CDPChannelManager:
             raise
         except Exception as exc:
             raise BridgeError(
-                f"CDP browser transport failure for {method!r}: {exc}",
+                redact_cdp_tokens(f"CDP browser transport failure for {method!r}: {exc}"),
                 details={"method": method},
             ) from exc
 
         if isinstance(response, dict) and "error" in response:
             err = response["error"]
             raise BridgeError(
-                f"CDP command {method!r} returned error: {err}",
-                details={"method": method, "cdp_error": err},
+                redact_cdp_tokens(f"CDP command {method!r} returned error: {err}"),
+                details=redact_cdp_value({"method": method, "cdp_error": err}),
             )
         return response
 
@@ -872,6 +1257,7 @@ class CDPChannelManager:
     ) -> CDPTabSession:
         """Attach a flattened CDP session to an existing allowlisted *target_id*."""
         self._assert_not_killed()
+        self._assert_target_not_protected(target_id)
         self._allowlist.check_target(target_id, origin)
         clean_tid = target_id.strip()
         resp = await self._send_browser_command(
@@ -1316,6 +1702,7 @@ class OwnedBrowser:
         enable_gpu: bool = False,
         visible: bool = False,
         window_position: tuple[int, int] | None = None,
+        disk_cache_size_bytes: int = DEFAULT_DISK_CACHE_SIZE_BYTES,
     ) -> None:
         exe = executable or find_chromium_executable()
         if not exe:
@@ -1329,12 +1716,15 @@ class OwnedBrowser:
         self._enable_gpu = enable_gpu
         self._visible = visible
         self._window_position = window_position
+        self._disk_cache_size_bytes = disk_cache_size_bytes
 
         if user_data_dir is not None:
             self.user_data_dir = Path(user_data_dir)
             self.user_data_dir.mkdir(parents=True, exist_ok=True)
         else:
             self.user_data_dir = Path(tempfile.mkdtemp(prefix="fractalpus_cdp_"))
+        self._profile_lock = ProfileDirectoryLock(self.user_data_dir)
+        self._job_object = WindowsJobObject()
         self.launch_args: tuple[str, ...] = ()
         self._proc: subprocess.Popen[str] | None = None
         self.pid: int | None = None
@@ -1383,6 +1773,9 @@ class OwnedBrowser:
             return json.loads(resp.read().decode("utf-8"))
 
     def _start(self) -> None:
+        self._profile_lock.acquire()
+        self._profile_lock.unlink_stale_devtools_active_port()
+
         window_args: list[str] = []
         if self._headless and not self._visible:
             window_args.append("--headless=new")
@@ -1397,6 +1790,8 @@ class OwnedBrowser:
             "--remote-debugging-port=0",
             "--no-first-run",
             "--no-default-browser-check",
+            *CHROMIUM_ANTI_THROTTLING_FLAGS,
+            f"--disk-cache-size={self._disk_cache_size_bytes}",
             *(("--disable-gpu",) if not self._enable_gpu else ()),
             *(("--disable-extensions",) if not self._enable_extensions else ()),
             *(
@@ -1409,15 +1804,26 @@ class OwnedBrowser:
             "about:blank",
         ]
         self.launch_args = tuple(args)
-        self._proc = subprocess.Popen(
-            args,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
+        popen_kwargs: dict[str, Any] = {
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+        }
+        if (
+            not self._headless
+            and not self._visible
+            and sys.platform == "win32"
+            and hasattr(subprocess, "STARTUPINFO")
+        ):
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 4  # SW_SHOWNOACTIVATE
+            popen_kwargs["startupinfo"] = si
+        self._proc = subprocess.Popen(args, **popen_kwargs)
         self.pid = self._proc.pid
+        self._job_object.assign_process(self._proc)
         _register_browser_pid(self.pid, executable=self._executable)
         if self._proc.stderr is not None:
             self._stderr_thread = threading.Thread(
@@ -1434,7 +1840,9 @@ class OwnedBrowser:
                 with self._stderr_lock:
                     tail = "".join(self._stderr_lines[-20:])
                 raise BridgeError(
-                    f"Owned browser exited early with code {self._proc.returncode}: {tail.strip()}"
+                    redact_cdp_tokens(
+                        f"Owned browser exited early with code {self._proc.returncode}: {tail.strip()}"
+                    )
                 )
             port = self._discover_port()
             if port is not None:
@@ -1496,6 +1904,9 @@ class OwnedBrowser:
                 logger.debug("Failed closing owned browser stderr stream: %s", exc)
         if self.pid is not None:
             _unregister_browser_pid(self.pid)
+        self._job_object.terminate()
+        self._job_object.close()
+        self._profile_lock.release()
         if not self._preserve_profile:
             shutil.rmtree(self.user_data_dir, ignore_errors=True)
         if errors:
@@ -1859,13 +2270,22 @@ __all__ = [
     "CDPCommand",
     "CDPTabSession",
     "CDPTransport",
+    "CHROMIUM_ANTI_THROTTLING_FLAGS",
+    "DEFAULT_CDP_DENIED_METHOD_PATTERNS",
+    "DEFAULT_DISK_CACHE_SIZE_BYTES",
     "MAX_WS_FRAME_BYTES",
     "OwnedBrowser",
+    "PROFILE_LOCK_FILENAME",
+    "ProfileDirectoryLock",
     "TargetAllowlist",
     "WebSocketCDPTransport",
+    "WindowsJobObject",
     "capture_rendered_page_cdp",
     "find_chromium_executable",
     "has_websockets",
+    "is_cdp_method_denied",
     "probe_rendered_browser",
+    "redact_cdp_tokens",
+    "redact_cdp_value",
     "validate_public_web_origin",
 ]

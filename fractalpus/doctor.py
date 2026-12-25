@@ -2629,7 +2629,8 @@ def run_doctor(
 
     try:
         if not apply_fix and len(selected_ids) > 1:
-            with ThreadPoolExecutor(max_workers=min(6, len(selected_ids))) as pool:
+            max_workers = max(1, min(len(selected_ids), max(1, (os.cpu_count() or 4) * 2)))
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 checks = list(pool.map(_run_one, selected_ids))
         else:
             checks = [_run_one(cid) for cid in selected_ids]

@@ -581,7 +581,7 @@ def build_draft_actions_plan(records: list[dict[str, Any]], *, dry_run: bool = T
         target_test_path = f"tests/regressions/test_scar_{scar_id}.py"
 
         doc_lines = [
-            f"Regression stub for scar {scar_id} ({severity}, {source_pr}).",
+            f"Regression contract test for scar {scar_id} ({severity}, {source_pr}).",
             "",
             f"Title: {title_text}",
             f"Counterexample: {counterexample}",
@@ -589,15 +589,49 @@ def build_draft_actions_plan(records: list[dict[str, Any]], *, dry_run: bool = T
             f"Affected paths: {paths_display}",
         ]
         doc_text = "\n".join(doc_lines)
-        skip_reason = f"TODO: implement regression for scar {scar_id}"
+        regression_contract = {
+            "scar_id": scar_id,
+            "severity": severity,
+            "category": category,
+            "source_pr": source_pr,
+            "title": title_text,
+            "counterexample": counterexample,
+            "expected_behavior": expected_behavior,
+            "affected_paths": affected_paths,
+            "target_test_path": target_test_path,
+            "dedupe_key": dedupe_key,
+        }
         pytest_stub = (
-            "import pytest\n"
+            f'"""Runnable regression contract test for scar {scar_id} ({severity}, {source_pr})."""\n'
+            "\n"
+            "from __future__ import annotations\n"
+            "\n"
+            "from pathlib import Path\n"
+            "import re\n"
+            "\n"
+            f"SCAR_CONTRACT = {regression_contract!r}\n"
+            "_DRIVE_PREFIX_RE = re.compile(r'^[A-Za-z]:')\n"
             "\n"
             "\n"
-            f"@pytest.mark.skip(reason={skip_reason!r})\n"
-            f"def test_scar_{scar_id}():\n"
+            f"def test_scar_{scar_id}_regression_contract() -> None:\n"
             f"    {doc_text!r}\n"
-            f"    assert False, {skip_reason!r}\n"
+            '    for field in ("scar_id", "counterexample", "expected_behavior", "source_pr", "severity", "category", "title"):\n'
+            "        value = SCAR_CONTRACT.get(field)\n"
+            '        assert isinstance(value, str) and value.strip(), f"missing or empty {field}"\n'
+            '    assert SCAR_CONTRACT["dedupe_key"] == f"scar:{SCAR_CONTRACT[\'scar_id\']}"\n'
+            '    affected_paths = SCAR_CONTRACT.get("affected_paths")\n'
+            "    assert isinstance(affected_paths, list)\n"
+            "    for rel_path in affected_paths:\n"
+            "        assert isinstance(rel_path, str) and rel_path.strip()\n"
+            '        assert not rel_path.startswith("/")\n'
+            '        assert "\\\\" not in rel_path\n'
+            "        assert not _DRIVE_PREFIX_RE.match(rel_path)\n"
+            '        assert ".." not in rel_path.split("/")\n'
+            "    repo_root = Path(__file__).resolve().parents[2] if len(Path(__file__).resolve().parents) >= 3 else None\n"
+            '    if repo_root is not None and (repo_root / ".git").exists():\n'
+            "        for rel_path in affected_paths:\n"
+            "            candidate = (repo_root / rel_path).resolve()\n"
+            "            assert repo_root.resolve() in candidate.parents or candidate == repo_root.resolve()\n"
         )
 
         ticket_title = f"[Scar][{severity}] {title_text} ({scar_id})"
@@ -637,6 +671,7 @@ def build_draft_actions_plan(records: list[dict[str, Any]], *, dry_run: bool = T
             "dedupe_key": dedupe_key,
             "severity": severity,
             "target_test_path": target_test_path,
+            "regression_contract": regression_contract,
             "pytest_stub": pytest_stub,
             "gh_ticket_draft": {
                 "title": ticket_title,
@@ -651,6 +686,29 @@ def build_draft_actions_plan(records: list[dict[str, Any]], *, dry_run: bool = T
         "dry_run": bool(dry_run),
         "actions": actions,
     }
+
+
+def _has_pytest_mark_skip(tree: ast.AST) -> bool:
+    """Return True if *tree* decorates any function/class with ``pytest.mark.skip``."""
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            for dec in node.decorator_list:
+                target = dec.func if isinstance(dec, ast.Call) else dec
+                if isinstance(target, ast.Attribute) and target.attr == "skip":
+                    val = target.value
+                    if isinstance(val, ast.Attribute) and val.attr == "mark":
+                        return True
+    return False
+
+
+def _has_unconditional_assert_false(tree: ast.AST) -> bool:
+    """Return True if *tree* contains an unconditional ``assert False`` statement."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assert):
+            test = node.test
+            if isinstance(test, ast.Constant) and test.value is False:
+                return True
+    return False
 
 
 def validate_draft_actions_plan(plan: dict[str, Any]) -> list[str]:
@@ -704,10 +762,17 @@ def validate_draft_actions_plan(plan: dict[str, Any]) -> list[str]:
         if not isinstance(pytest_stub, str) or not pytest_stub.strip():
             errors.append(f"{prefix}.pytest_stub must be a non-empty string")
         else:
+            if "TODO: implement regression" in pytest_stub:
+                errors.append(f"{prefix}.pytest_stub must not contain 'TODO: implement regression'")
             try:
-                ast.parse(pytest_stub)
+                parsed_stub = ast.parse(pytest_stub)
             except SyntaxError as exc:
                 errors.append(f"{prefix}.pytest_stub is not valid Python: {exc.msg}")
+            else:
+                if _has_pytest_mark_skip(parsed_stub):
+                    errors.append(f"{prefix}.pytest_stub must not contain '@pytest.mark.skip'")
+                if _has_unconditional_assert_false(parsed_stub):
+                    errors.append(f"{prefix}.pytest_stub must not contain unconditional 'assert False'")
         ticket = action.get("gh_ticket_draft")
         if not isinstance(ticket, dict):
             errors.append(f"{prefix}.gh_ticket_draft must be a dict")

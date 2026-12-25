@@ -181,30 +181,30 @@ def register_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPars
     sub = p.add_subparsers(dest="cerebellum_command")
 
     p_status = sub.add_parser("status", help="Show daemon state and registered playbooks.")
-    p_status.add_argument("--state-dir", default=None, help="Private state directory.")
-    p_status.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_status.add_argument("--state-dir", default=argparse.SUPPRESS, help="Private state directory.")
+    p_status.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output.")
     p_status.set_defaults(func=cmd_gh_cerebellum, cerebellum_func=_cmd_status)
 
     p_rec = sub.add_parser("record-demo", help="Record synthetic recurring local demo trajectories.")
-    p_rec.add_argument("--state-dir", default=None, help="Private state directory.")
+    p_rec.add_argument("--state-dir", default=argparse.SUPPRESS, help="Private state directory.")
     p_rec.add_argument("--workflow", default="demo_search_verify", help="Workflow name.")
     p_rec.add_argument("--repeats", type=int, default=2, help="Number of recurring trajectories to record.")
-    p_rec.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_rec.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output.")
     p_rec.set_defaults(func=cmd_gh_cerebellum, cerebellum_func=_cmd_record_demo)
 
     p_distill = sub.add_parser("distill", help="Run one distillation cycle to compile recurring motifs.")
-    p_distill.add_argument("--state-dir", default=None, help="Private state directory.")
+    p_distill.add_argument("--state-dir", default=argparse.SUPPRESS, help="Private state directory.")
     p_distill.add_argument("--min-support", type=int, default=2, help="Minimum recurrence support count.")
-    p_distill.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_distill.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output.")
     p_distill.set_defaults(func=cmd_gh_cerebellum, cerebellum_func=_cmd_distill)
 
     p_replay = sub.add_parser("replay", help="Replay a sealed playbook at $0 / <50ms.")
-    p_replay.add_argument("--state-dir", default=None, help="Private state directory.")
+    p_replay.add_argument("--state-dir", default=argparse.SUPPRESS, help="Private state directory.")
     p_replay.add_argument("--playbook-id", required=True, help="Compiled playbook ID to replay.")
     p_replay.add_argument("--inputs", default="{}", help="JSON object of playbook inputs.")
     p_replay.add_argument("--simulate-drift", action="store_true", help="Inject UI pixel hash drift.")
     p_replay.add_argument("--no-heal", action="store_true", help="Disable drift healing escalation.")
-    p_replay.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_replay.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output.")
     p_replay.set_defaults(func=cmd_gh_cerebellum, cerebellum_func=_cmd_replay)
 
     return p

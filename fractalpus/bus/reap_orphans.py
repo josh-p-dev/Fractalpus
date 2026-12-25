@@ -3,23 +3,269 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import os
 import pathlib
 import shutil
+import tempfile
 import time
 from typing import Any
+from urllib.parse import unquote, urlparse
 
 from fractalpus.bus import register_bus_command, resolve_org_bus
 
 _TERMINAL_STATUSES = frozenset({"retired", "archived", "completed", "done"})
 _PROTECTED_LEVELS = frozenset({"L0", "L1"})
+_NON_RUNNING_CONFIRMED_STATES = frozenset({"IDLE", "UNKNOWN", "ERROR", "ARCHIVED"})
+_WORKSPACE_ORPHAN_TITLE_MARKERS = (
+    "## Level Contract",
+    "[Sniper]",
+    "[SHIFT-ENDED]",
+)
 _TIMESTAMP_FIELDS = (
     "retired_utc",
     "archived_utc",
     "completed_utc",
     "updated_utc",
+    "launch_utc",
     "created_utc",
     "timestamp",
 )
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _done_sentinel_exists(card: dict[str, Any]) -> bool:
+    """Return True only when card['done_sentinel'] points to an existing file on disk."""
+    raw = str(card.get("done_sentinel") or "").strip()
+    if not raw:
+        return False
+    try:
+        return pathlib.Path(raw).is_file()
+    except OSError:
+        return False
+
+
+def _atomic_write_json_file(path: pathlib.Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(data, indent=2, ensure_ascii=False)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _normalize_ws_path(raw: str) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if text.lower().startswith("file://"):
+        parsed = urlparse(text)
+        text = unquote(parsed.path or "")
+        if len(text) >= 3 and text[0] == "/" and text[2] == ":":
+            text = text[1:]
+    try:
+        norm = str(pathlib.Path(text).resolve())
+    except Exception:
+        norm = text
+    norm = norm.replace("\\", "/").rstrip("/")
+    if os.name == "nt":
+        norm = norm.lower()
+    return norm
+
+
+def _conv_matches_workspace(conv: dict[str, Any], target_ws_norm: str, target_project_name: str) -> bool:
+    """Return True iff conversation metadata explicitly belongs to target_ws_norm."""
+    if not target_ws_norm:
+        return False
+    candidates: list[str] = []
+    for key in ("workspaceRoot", "workspace_root", "workspace", "workspaceUri", "workspace_uri", "cwd", "repoRoot", "repo_root"):
+        val = conv.get(key)
+        if isinstance(val, str) and val.strip():
+            candidates.append(val)
+    for list_key in ("workspaces", "workspaceUris", "workspace_uris", "workspaceRoots"):
+        vals = conv.get(list_key)
+        if isinstance(vals, list):
+            for item in vals:
+                if isinstance(item, str) and item.strip():
+                    candidates.append(item)
+                elif isinstance(item, dict):
+                    for sub_k in ("uri", "path", "root", "workspaceRoot", "workspaceUri"):
+                        sv = item.get(sub_k)
+                        if isinstance(sv, str) and sv.strip():
+                            candidates.append(sv)
+    for container_key in ("metadata", "annotations", "state"):
+        sub = conv.get(container_key)
+        if not isinstance(sub, dict):
+            continue
+        for key in ("workspaceRoot", "workspace_root", "workspace", "workspaceUri", "workspace_uri", "cwd", "repo_root"):
+            val = sub.get(key)
+            if isinstance(val, str) and val.strip():
+                candidates.append(val)
+        for list_key in ("workspaces", "workspaceUris"):
+            vals = sub.get(list_key)
+            if isinstance(vals, list):
+                for item in vals:
+                    if isinstance(item, str) and item.strip():
+                        candidates.append(item)
+
+    if candidates:
+        for cand in candidates:
+            norm_cand = _normalize_ws_path(cand)
+            if norm_cand and norm_cand == target_ws_norm:
+                return True
+        return False
+
+    # Fallback ONLY when no workspace path is present and projectId matches workspace folder name.
+    if target_project_name:
+        for container in (conv, conv.get("metadata"), conv.get("annotations")):
+            if not isinstance(container, dict):
+                continue
+            pid = str(container.get("projectId") or container.get("project_id") or "").strip()
+            if pid and pid.lower() == target_project_name.lower():
+                return True
+    return False
+
+
+def _fetch_live_states(org_bus: Any, cids: list[str]) -> dict[str, str]:
+    """Query live ConversationService run states for cids. Returns {} if CS unavailable."""
+    unique_cids = list(dict.fromkeys(c for c in cids if c))
+    if not unique_cids:
+        return {}
+
+    get_state = getattr(org_bus, "get_conv_state", None)
+    call_cs = getattr(org_bus, "call_cs", None)
+    if not callable(get_state) and not callable(call_cs):
+        return {}
+
+    def _query_one(cid: str) -> str:
+        if callable(get_state):
+            try:
+                return str(get_state(cid) or "UNKNOWN").strip().upper()
+            except Exception as exc:
+                return f"ERR({type(exc).__name__})"
+        try:
+            d = call_cs("GetConversation", {"conversationId": cid})
+            c = d.get("conversation", d) if isinstance(d, dict) else {}
+            if isinstance(c, dict) and (c.get("annotations") or {}).get("archived"):
+                return "ARCHIVED"
+            state_obj = c.get("state") if isinstance(c, dict) else {}
+            raw = str((state_obj or {}).get("runState", "UNKNOWN"))
+            return raw.replace("RUN_STATE_", "").strip().upper() or "UNKNOWN"
+        except Exception as exc:
+            return f"ERR({type(exc).__name__})"
+
+    states: dict[str, str] = {}
+    parallel_fetch = getattr(org_bus, "parallel_fetch_status", None)
+    if callable(parallel_fetch) and len(unique_cids) > 1:
+        try:
+            results = parallel_fetch(unique_cids, _query_one)
+            for r in results:
+                cid_item = getattr(r, "item", None)
+                if not cid_item:
+                    continue
+                if getattr(r, "ok", False) and isinstance(getattr(r, "value", None), str):
+                    states[str(cid_item)] = str(r.value).strip().upper()
+                else:
+                    states[str(cid_item)] = "ERR(FetchFailed)"
+            if states:
+                return states
+        except Exception:
+            pass
+
+    for cid in unique_cids:
+        states[cid] = _query_one(cid)
+    return states
+
+
+def _stamp_card_archived_on_disk(
+    cid: str,
+    *,
+    dirs: list[pathlib.Path],
+    org_bus: Any,
+    shifts_dir: str = "",
+    repo_root: str = "",
+    now_iso: str = "",
+) -> list[str]:
+    """Stamp retired=True, archived=True, status='retired', archived_utc onto matching shift card(s)."""
+    ts = now_iso or _utc_now_iso()
+    stamped: list[str] = []
+    seen_paths: set[str] = set()
+
+    # First try org_bus._stamp_retired_shift_cards if available.
+    ob_stamper = getattr(org_bus, "_stamp_retired_shift_cards", None)
+    if callable(ob_stamper):
+        try:
+            updated = ob_stamper(
+                cid,
+                archived=True,
+                shifts_dir=shifts_dir,
+                repo_root=repo_root,
+                now_utc=ts,
+            )
+            if isinstance(updated, list):
+                for p_str in updated:
+                    p = pathlib.Path(p_str)
+                    key = str(p.resolve()) if p.exists() else str(p)
+                    if key not in seen_paths:
+                        seen_paths.add(key)
+                        stamped.append(str(p))
+        except Exception:
+            pass
+
+    # Also ensure matching card files in shifts dirs have archived_utc & retired/archived stamped.
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        try:
+            card_paths = sorted(d.glob("*.json")) + sorted(d.glob("*/pcp_card.json"))
+        except OSError:
+            continue
+        for p in card_paths:
+            if not p.is_file() or _is_manifest_filename(p.name):
+                continue
+            try:
+                data = json.loads(p.read_text(encoding="utf-8-sig"))
+            except Exception:
+                continue
+            if not isinstance(data, dict):
+                continue
+            if _card_cid(data) != cid:
+                continue
+            needs_write = (
+                not bool(data.get("retired"))
+                or not bool(data.get("archived"))
+                or data.get("active") is not False
+                or str(data.get("status") or "").strip().lower() != "retired"
+                or not str(data.get("archived_utc") or "").strip()
+            )
+            if needs_write:
+                data["retired"] = True
+                data["archived"] = True
+                data["active"] = False
+                data["status"] = "retired"
+                data.setdefault("retired_utc", ts)
+                data["archived_utc"] = ts
+                data["updated_utc"] = ts
+                try:
+                    _atomic_write_json_file(p, data)
+                except Exception:
+                    continue
+            key = str(p.resolve()) if p.exists() else str(p)
+            if key not in seen_paths:
+                seen_paths.add(key)
+                stamped.append(str(p))
+    return stamped
 
 
 def _is_manifest_filename(name: str) -> bool:
@@ -231,28 +477,201 @@ def _prune_retired_shift_cards(
     }
 
 
+def _card_effective_ts(card: dict[str, Any], path: pathlib.Path | None) -> float | None:
+    ts = _parse_card_timestamp(card)
+    if ts is not None:
+        return ts
+    if path is not None:
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            return None
+    return None
+
+
+def _index_card_paths(dirs: list[pathlib.Path]) -> dict[str, pathlib.Path]:
+    mapping: dict[str, pathlib.Path] = {}
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        try:
+            paths = sorted(d.glob("*.json")) + sorted(d.glob("*/pcp_card.json"))
+        except OSError:
+            continue
+        for p in paths:
+            if not p.is_file() or _is_manifest_filename(p.name):
+                continue
+            try:
+                data = json.loads(p.read_text(encoding="utf-8-sig"))
+            except Exception:
+                continue
+            if not isinstance(data, dict):
+                continue
+            cid = _card_cid(data)
+            if cid and cid not in mapping:
+                mapping[cid] = p
+    return mapping
+
+
+def _discover_workspace_orphans(
+    org_bus: Any,
+    *,
+    repo_root: str,
+    known_cids: set[str],
+    skipped_running: list[str],
+) -> list[dict[str, Any]]:
+    """Fail-open workspace-scoped ListConversations sweep for unarchived orphans missing shift cards."""
+    call_cs = getattr(org_bus, "call_cs", None)
+    if not callable(call_cs):
+        return []
+    ws_root_str = str(repo_root or "").strip()
+    if not ws_root_str:
+        return []
+    target_ws_norm = _normalize_ws_path(ws_root_str)
+    if not target_ws_norm:
+        return []
+    target_project_name = pathlib.Path(ws_root_str).name
+
+    try:
+        resp = call_cs("ListConversations", {})
+    except Exception:
+        return []
+    if not isinstance(resp, dict):
+        return []
+    raw_convs = resp.get("conversations") or resp.get("items") or []
+    if not isinstance(raw_convs, list):
+        return []
+
+    orphans: list[dict[str, Any]] = []
+    seen_cids: set[str] = set()
+    for conv in raw_convs:
+        if not isinstance(conv, dict):
+            continue
+        cid = str(conv.get("conversationId") or conv.get("conversation_id") or conv.get("id") or "").strip()
+        if not cid or cid in known_cids or cid in seen_cids:
+            continue
+        annotations = conv.get("annotations") if isinstance(conv.get("annotations"), dict) else {}
+        if bool(annotations.get("archived")) or bool(conv.get("archived")):
+            continue
+        if not _conv_matches_workspace(conv, target_ws_norm, target_project_name):
+            continue
+
+        state_obj = conv.get("state") if isinstance(conv.get("state"), dict) else {}
+        title = str(
+            annotations.get("title")
+            or state_obj.get("summary")
+            or conv.get("title")
+            or conv.get("summary")
+            or ""
+        ).strip()
+        if not any(marker in title for marker in _WORKSPACE_ORPHAN_TITLE_MARKERS):
+            continue
+
+        raw_run_state = str(state_obj.get("runState") or conv.get("runState") or "UNKNOWN")
+        run_state = raw_run_state.replace("RUN_STATE_", "").strip().upper() or "UNKNOWN"
+        if run_state == "RUNNING":
+            if cid not in skipped_running:
+                skipped_running.append(cid)
+            continue
+        if run_state not in {"IDLE", "UNKNOWN", "ERROR"}:
+            continue
+
+        seen_cids.add(cid)
+        orphans.append(
+            {
+                "conversation_id": cid,
+                "slot": "",
+                "level": "",
+                "parent_conversation_id": "",
+                "title": title[:120],
+                "run_state": run_state,
+                "category": "workspace_orphan",
+                "reason": "workspace_orphan_no_card",
+            }
+        )
+    return orphans
+
+
 def sweep_orphans(
     *,
     shifts_dir: str = "",
     repo_root: str = "",
     dry_run: bool = False,
     max_age_hours: float = 24.0,
+    stale_zombie_minutes: float = 30.0,
     prune_retired_cards: bool = False,
+    include_workspace_sweep: bool = True,
     org_bus_mod: Any = None,
 ) -> dict[str, Any]:
-    """Unpin and archive orphaned non-L0/L1 conversations."""
+    """Unpin and archive orphaned, superseded, zombie, and workspace-orphan conversations."""
     org_bus = resolve_org_bus(org_bus_mod)
+    dirs = _resolve_shifts_dirs_list(org_bus, shifts_dir=shifts_dir, repo_root=repo_root)
     cards = _load_cards(org_bus, shifts_dir=shifts_dir, repo_root=repo_root)
+    card_paths_by_cid = _index_card_paths(dirs)
+    now_ts = time.time()
+    now_iso = _utc_now_iso()
 
+    known_cids: set[str] = set()
+    non_archived_cids: list[str] = []
     retired_cids: set[str] = set()
     for card in cards:
         cid = _card_cid(card)
-        if cid and _is_terminal_card(card):
+        if not cid:
+            continue
+        known_cids.add(cid)
+        if _is_terminal_card(card):
             retired_cids.add(cid)
+        if not bool(card.get("archived")):
+            non_archived_cids.append(cid)
+
+    # Query live ConversationService run states (returns {} when CS unavailable).
+    live_states = _fetch_live_states(org_bus, non_archived_cids)
+
+    # Determine active/latest L0 shift so dead superseded L0/L1 shifts can be cleaned up.
+    l0_entries: list[tuple[float, str, dict[str, Any]]] = []
+    for card in cards:
+        cid = _card_cid(card)
+        if not cid or bool(card.get("archived")):
+            continue
+        if _card_level(card) == "L0":
+            ts = _card_effective_ts(card, card_paths_by_cid.get(cid)) or 0.0
+            l0_entries.append((ts, cid, card))
+    l0_entries.sort(key=lambda item: item[0], reverse=True)
+
+    running_l0_cids: set[str] = {
+        cid for _, cid, _ in l0_entries if live_states.get(cid) == "RUNNING"
+    }
+    latest_active_l0_cid: str = ""
+    latest_active_l0_ts: float = 0.0
+    if running_l0_cids:
+        for ts, cid, _ in l0_entries:
+            if cid in running_l0_cids:
+                latest_active_l0_cid = cid
+                latest_active_l0_ts = ts
+                break
+    elif l0_entries:
+        for ts, cid, card in l0_entries:
+            if not _is_terminal_card(card):
+                latest_active_l0_cid = cid
+                latest_active_l0_ts = ts
+                break
+
+    superseded_l0_cids: set[str] = set()
+    if latest_active_l0_cid and len(l0_entries) > 1:
+        for ts, cid, _ in l0_entries:
+            if cid == latest_active_l0_cid or cid in running_l0_cids:
+                continue
+            l_state = live_states.get(cid, "")
+            if l_state in _NON_RUNNING_CONFIRMED_STATES and (
+                cid not in running_l0_cids and (bool(running_l0_cids) or ts < latest_active_l0_ts)
+            ):
+                superseded_l0_cids.add(cid)
+                retired_cids.add(cid)
 
     candidates: list[dict[str, Any]] = []
     seen_candidates: set[str] = set()
     skipped_protected = 0
+    skipped_running: list[str] = []
 
     for card in cards:
         cid = _card_cid(card)
@@ -260,31 +679,112 @@ def sweep_orphans(
             continue
         if bool(card.get("archived")):
             continue
+
+        live_state = live_states.get(cid, "")
+        # HARD INVARIANT: NEVER reap any conversation whose live run_state is RUNNING!
+        if live_state == "RUNNING":
+            if cid not in skipped_running:
+                skipped_running.append(cid)
+            continue
+
         level = _card_level(card)
+        parent_cid = _card_parent_cid(card)
+
         if level in _PROTECTED_LEVELS:
+            if level == "L0" and cid in superseded_l0_cids:
+                seen_candidates.add(cid)
+                candidates.append(
+                    {
+                        "conversation_id": cid,
+                        "slot": str(card.get("slot") or ""),
+                        "level": level,
+                        "parent_conversation_id": parent_cid,
+                        "run_state": live_state,
+                        "category": "superseded_shift",
+                        "reason": "superseded_l0_shift",
+                    }
+                )
+                continue
+            if level == "L1" and live_state in _NON_RUNNING_CONFIRMED_STATES and latest_active_l0_cid:
+                card_ts = _card_effective_ts(card, card_paths_by_cid.get(cid)) or 0.0
+                parent_is_superseded = bool(parent_cid and parent_cid in retired_cids)
+                older_than_running_l0 = bool(
+                    running_l0_cids
+                    and parent_cid
+                    and parent_cid not in running_l0_cids
+                    and card_ts < latest_active_l0_ts
+                )
+                if parent_is_superseded or older_than_running_l0:
+                    seen_candidates.add(cid)
+                    retired_cids.add(cid)
+                    candidates.append(
+                        {
+                            "conversation_id": cid,
+                            "slot": str(card.get("slot") or ""),
+                            "level": level,
+                            "parent_conversation_id": parent_cid,
+                            "run_state": live_state,
+                            "category": "superseded_shift",
+                            "reason": "superseded_l1_shift",
+                        }
+                    )
+                    continue
             skipped_protected += 1
             continue
 
-        parent_cid = _card_parent_cid(card)
         parent_retired = bool(parent_cid and parent_cid in retired_cids)
+        has_done = _done_sentinel_exists(card)
         self_terminal = (
             bool(card.get("retired"))
-            or bool(card.get("done_sentinel"))
+            or has_done
             or _card_title(card).startswith("[SHIFT-ENDED]")
         )
-        if not (parent_retired or self_terminal):
+        if parent_retired or self_terminal:
+            seen_candidates.add(cid)
+            candidates.append(
+                {
+                    "conversation_id": cid,
+                    "slot": str(card.get("slot") or ""),
+                    "level": level,
+                    "parent_conversation_id": parent_cid,
+                    "category": "orphan",
+                    "reason": "parent_retired" if parent_retired else "terminal_card",
+                }
+            )
             continue
 
-        seen_candidates.add(cid)
-        candidates.append(
-            {
-                "conversation_id": cid,
-                "slot": str(card.get("slot") or ""),
-                "level": level,
-                "parent_conversation_id": parent_cid,
-                "reason": "parent_retired" if parent_retired else "terminal_card",
-            }
+        # Detect post-reboot zombie snipers / L2 / L3 cards without DONE.json
+        # whose live run_state is confirmed IDLE/UNKNOWN and older than grace window.
+        if live_state in {"IDLE", "UNKNOWN"}:
+            card_ts = _card_effective_ts(card, card_paths_by_cid.get(cid))
+            age_minutes = ((now_ts - card_ts) / 60.0) if card_ts is not None else None
+            if age_minutes is not None and age_minutes >= max(0.0, float(stale_zombie_minutes)):
+                seen_candidates.add(cid)
+                candidates.append(
+                    {
+                        "conversation_id": cid,
+                        "slot": str(card.get("slot") or ""),
+                        "level": level,
+                        "parent_conversation_id": parent_cid,
+                        "run_state": live_state,
+                        "age_minutes": round(age_minutes, 2),
+                        "category": "zombie",
+                        "reason": "zombie_stale_idle",
+                    }
+                )
+
+    if include_workspace_sweep:
+        ws_orphans = _discover_workspace_orphans(
+            org_bus,
+            repo_root=repo_root,
+            known_cids=known_cids,
+            skipped_running=skipped_running,
         )
+        for wo in ws_orphans:
+            w_cid = wo["conversation_id"]
+            if w_cid not in seen_candidates:
+                seen_candidates.add(w_cid)
+                candidates.append(wo)
 
     skipped_manifests: list[str] = []
     would_prune_cards: list[dict[str, Any]] = []
@@ -293,7 +793,6 @@ def sweep_orphans(
 
     if dry_run:
         if prune_retired_cards:
-            dirs = _resolve_shifts_dirs_list(org_bus, shifts_dir=shifts_dir, repo_root=repo_root)
             prune_res = _prune_retired_shift_cards(dirs, max_age_hours=max_age_hours, dry_run=True)
             skipped_manifests = prune_res["skipped_manifests"]
             would_prune_cards = prune_res["would_prune_cards"]
@@ -305,8 +804,13 @@ def sweep_orphans(
             "scanned": len(cards),
             "orphans_found": len(candidates),
             "reaped": [],
+            "reaped_superseded_shifts": [],
+            "reaped_zombies": [],
+            "reaped_workspace_orphans": [],
             "would_reap": candidates,
             "skipped_protected": skipped_protected,
+            "skipped_running": skipped_running,
+            "cards_stamped": [],
             "skipped_manifests": skipped_manifests,
             "would_prune_cards": would_prune_cards,
             "pruned_cards": pruned_cards,
@@ -314,6 +818,10 @@ def sweep_orphans(
         }
 
     reaped: list[dict[str, Any]] = []
+    reaped_superseded_shifts: list[dict[str, Any]] = []
+    reaped_zombies: list[dict[str, Any]] = []
+    reaped_workspace_orphans: list[dict[str, Any]] = []
+    cards_stamped: list[str] = []
     apply_pin = getattr(org_bus, "_apply_conversation_pin", None)
 
     for cand in candidates:
@@ -324,11 +832,30 @@ def sweep_orphans(
         try:
             apply_pin(cid, pinned=False, archived=True)
             reaped.append(cand)
+            cat = cand.get("category", "orphan")
+            if cat == "superseded_shift":
+                reaped_superseded_shifts.append(cand)
+            elif cat == "zombie":
+                reaped_zombies.append(cand)
+            elif cat == "workspace_orphan":
+                reaped_workspace_orphans.append(cand)
+
+            if cat != "workspace_orphan":
+                stamped = _stamp_card_archived_on_disk(
+                    cid,
+                    dirs=dirs,
+                    org_bus=org_bus,
+                    shifts_dir=shifts_dir,
+                    repo_root=repo_root,
+                    now_iso=now_iso,
+                )
+                for sp in stamped:
+                    if sp not in cards_stamped:
+                        cards_stamped.append(sp)
         except Exception as exc:
             errors.append({"conversation_id": cid, "error": str(exc)})
 
     if prune_retired_cards:
-        dirs = _resolve_shifts_dirs_list(org_bus, shifts_dir=shifts_dir, repo_root=repo_root)
         prune_res = _prune_retired_shift_cards(dirs, max_age_hours=max_age_hours, dry_run=False)
         skipped_manifests = prune_res["skipped_manifests"]
         would_prune_cards = prune_res["would_prune_cards"]
@@ -341,8 +868,13 @@ def sweep_orphans(
         "scanned": len(cards),
         "orphans_found": len(candidates),
         "reaped": reaped,
+        "reaped_superseded_shifts": reaped_superseded_shifts,
+        "reaped_zombies": reaped_zombies,
+        "reaped_workspace_orphans": reaped_workspace_orphans,
         "would_reap": [],
         "skipped_protected": skipped_protected,
+        "skipped_running": skipped_running,
+        "cards_stamped": cards_stamped,
         "skipped_manifests": skipped_manifests,
         "would_prune_cards": would_prune_cards,
         "pruned_cards": pruned_cards,
@@ -356,7 +888,9 @@ def _cmd_reap_orphans(args: Any) -> int:
         repo_root=getattr(args, "repo_root", ""),
         dry_run=bool(getattr(args, "dry_run", False)),
         max_age_hours=float(getattr(args, "max_age_hours", 24.0)),
+        stale_zombie_minutes=float(getattr(args, "stale_zombie_minutes", 30.0)),
         prune_retired_cards=bool(getattr(args, "prune_retired_cards", False)),
+        include_workspace_sweep=bool(getattr(args, "include_workspace_sweep", True)),
     )
     print(json.dumps(result, indent=2))
     return 0
@@ -381,6 +915,19 @@ def register_reap_orphans_commands(subparsers: Any, org_bus_mod: Any = None) -> 
         type=float,
         default=24.0,
         help="Consider terminal/stale non-L0/L1 cards older than this many hours",
+    )
+    p.add_argument(
+        "--stale-zombie-minutes",
+        type=float,
+        default=30.0,
+        help="Grace window in minutes before IDLE/UNKNOWN non-L0/L1 cards without DONE.json are reaped as zombies",
+    )
+    p.add_argument(
+        "--no-workspace-sweep",
+        dest="include_workspace_sweep",
+        action="store_false",
+        default=True,
+        help="Disable workspace-scoped ListConversations sweep for unarchived orphans missing shift cards",
     )
     p.add_argument(
         "--prune-retired-cards",

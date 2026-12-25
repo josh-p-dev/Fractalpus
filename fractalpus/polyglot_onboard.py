@@ -18,6 +18,9 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable
 
+from fractalpus.stack_profiler import MCP_SERVER_HINT as _MCP_SERVER_HINT
+from fractalpus.stack_profiler import profile_repo as _profile_stack_repo
+
 SKIP_DIRS: frozenset[str] = frozenset(
     {
         ".git",
@@ -498,12 +501,29 @@ def _detect_go_stack(directory: Path, repo_path: Path) -> dict[str, Any] | None:
     }
 
 
+_UNIVERSAL_AUGMENT_STACK_IDS: frozenset[str] = frozenset(
+    {"cpp_cmake", "unity", "blender", "cloudflare_workers", "nextjs"}
+)
+
+_UNIVERSAL_STACK_PKG_MANAGERS: dict[str, str] = {
+    "cpp_cmake": "cmake",
+    "unity": "unity",
+    "blender": "blender",
+    "cloudflare_workers": "wrangler",
+    "nextjs": "npm",
+}
+
+
 def detect_polyglot_stacks(repo_path: Path) -> list[dict[str, Any]]:
     """Scan *repo_path* (including nested subpackages) for language stacks.
 
     Skips common build, cache, and dependency directories (`.git`,
     `node_modules`, `.venv`, `venv`, `target`, `dist`, `build`, `__pycache__`,
     `.pytest_cache`, `.next`, `.tox`).
+
+    Augments nested Python/TS/JS/Rust/Go discovery with universal cellular
+    stack_profiler adapters (`cpp_cmake`, `unity`, `blender`,
+    `cloudflare_workers`, `nextjs`).
 
     Returns one entry per detected stack/subpackage with keys:
     `language`, `root`, `manifest`, `package_manager`, `test_cmd`, `lint_cmd`,
@@ -529,6 +549,38 @@ def detect_polyglot_stacks(repo_path: Path) -> list[dict[str, Any]]:
             if entry is not None:
                 stacks.append(entry)
 
+    seen_keys = {(s["language"], s["root"]) for s in stacks}
+    stack_report = _profile_stack_repo(base)
+    for det in stack_report.stacks:
+        if det.stack_id not in _UNIVERSAL_AUGMENT_STACK_IDS:
+            continue
+        ev_first = det.evidence_files[0] if det.evidence_files else ""
+        if ev_first and "/" in ev_first:
+            rel_dir = ev_first.rsplit("/", 1)[0]
+            manifest = ev_first.rsplit("/", 1)[-1]
+        else:
+            rel_dir = "."
+            manifest = ev_first or det.stack_id
+        if (det.stack_id, rel_dir) in seen_keys:
+            continue
+        seen_keys.add((det.stack_id, rel_dir))
+        pkg_manager = (
+            _detect_js_ts_pkg_manager(base / rel_dir if rel_dir != "." else base, base)
+            if det.stack_id == "nextjs"
+            else _UNIVERSAL_STACK_PKG_MANAGERS.get(det.stack_id, det.stack_id)
+        )
+        stacks.append(
+            {
+                "language": det.stack_id,
+                "root": rel_dir,
+                "manifest": manifest,
+                "package_manager": pkg_manager,
+                "test_cmd": det.test_commands[0] if det.test_commands else "",
+                "lint_cmd": det.lint_commands[0] if det.lint_commands else "",
+                "build_cmd": det.build_commands[0] if det.build_commands else "",
+            }
+        )
+
     return stacks
 
 
@@ -539,8 +591,13 @@ def _build_disjoint_globs(stacks: list[dict[str, Any]]) -> dict[str, list[str]]:
         "python": ("*.py", "pyproject.toml", "requirements.txt"),
         "typescript": ("*.ts", "*.tsx", "package.json", "tsconfig.json"),
         "javascript": ("*.js", "*.jsx", "package.json"),
+        "nextjs": ("*.ts", "*.tsx", "next.config.*", "package.json"),
         "rust": ("*.rs", "Cargo.toml"),
         "go": ("*.go", "go.mod"),
+        "cpp_cmake": ("*.cpp", "*.hpp", "CMakeLists.txt"),
+        "unity": ("*.cs", "ProjectSettings/ProjectVersion.txt", "Packages/manifest.json"),
+        "blender": ("*.py", "*.blend", "blender_manifest.toml"),
+        "cloudflare_workers": ("*.ts", "wrangler.toml", "wrangler.jsonc"),
     }
 
     for stack in stacks:
@@ -945,6 +1002,7 @@ def synthesize_ops_config(
 
     base = Path(repo_path).resolve()
     stacks = detect_polyglot_stacks(base)
+    stack_report = _profile_stack_repo(base)
 
     fast_gates: list[dict[str, str]] = []
     for stack in stacks:
@@ -973,6 +1031,7 @@ def synthesize_ops_config(
             "languages": languages,
             "stacks": stacks,
         },
+        "stack_profile": stack_report.to_init_overlay()["stack_profile"],
         "fast_gates": fast_gates,
         "owned_globs": owned_globs,
         "models": {
@@ -1151,6 +1210,7 @@ def preview_onboarding(repo_path: Path, **kwargs: Any) -> dict[str, Any]:
     base = Path(repo_path).resolve()
     brownfield_info = detect_brownfield_repo(base)
     ops_config = synthesize_ops_config(base, **kwargs)
+    stack_report = _profile_stack_repo(base)
     stacks = ops_config["polyglot"]["stacks"]
     fast_gates = ops_config["fast_gates"]
     disjoint_globs = ops_config["owned_globs"]
@@ -1160,6 +1220,12 @@ def preview_onboarding(repo_path: Path, **kwargs: Any) -> dict[str, Any]:
     profile: dict[str, Any] = {
         "repo_path": str(base),
         "stacks": stacks,
+        "stack_profile": stack_report.to_dict(),
+        "recommended_specialists": list(stack_report.recommended_specialists),
+        "domain_cartridges": list(stack_report.domain_cartridges),
+        "smartscripts": list(stack_report.smartscripts),
+        "hotspots": list(stack_report.hotspots),
+        "mcp_hint": _MCP_SERVER_HINT,
         "ops_config": ops_config,
         "fast_gates": fast_gates,
         "disjoint_globs": disjoint_globs,
@@ -1267,7 +1333,19 @@ def main(argv: list[str] | None = None) -> int:
                 topo = ops_cfg["topology"]
                 plan = ops_cfg["planning"]
                 print(f"[dry-run] Repo: {repo}")
-                print(f"Stacks detected: {len(preview['stacks'])}")
+                stack_names = [s["language"] for s in preview["stacks"]]
+                print(
+                    f"Stacks detected: {len(preview['stacks'])}"
+                    + (f" ({', '.join(dict.fromkeys(stack_names))})" if stack_names else "")
+                )
+                if preview.get("recommended_specialists") or preview.get("domain_cartridges"):
+                    print(
+                        "Archetypes: "
+                        f"specialists={', '.join(preview.get('recommended_specialists') or []) or 'none'} | "
+                        f"cartridges={', '.join(preview.get('domain_cartridges') or []) or 'none'} | "
+                        f"smartscripts={', '.join(preview.get('smartscripts') or []) or 'none'}"
+                    )
+                print(f"MCP server: {preview.get('mcp_hint', _MCP_SERVER_HINT)}")
                 print(
                     "Topology: "
                     + ", ".join(f"{k}={_format_limit(topo[k])}" for k in CONCURRENCY_TOPOLOGY_KEYS)
@@ -1320,6 +1398,18 @@ def main(argv: list[str] | None = None) -> int:
         topo = ops_cfg.get("topology", {})
         plan = ops_cfg.get("planning", {})
         print(f"Onboarded: {target}")
+        sp = ops_cfg.get("stack_profile") if isinstance(ops_cfg.get("stack_profile"), dict) else {}
+        if sp:
+            detected = sp.get("detected_stacks") or []
+            print(f"Stacks detected: {', '.join(detected) or 'none'}")
+            if sp.get("recommended_specialists") or sp.get("domain_cartridges"):
+                print(
+                    "Archetypes: "
+                    f"specialists={', '.join(sp.get('recommended_specialists') or []) or 'none'} | "
+                    f"cartridges={', '.join(sp.get('domain_cartridges') or []) or 'none'} | "
+                    f"smartscripts={', '.join(sp.get('smartscripts') or []) or 'none'}"
+                )
+            print(f"MCP server: {sp.get('mcp_hint', _MCP_SERVER_HINT)}")
         print(
             "Topology: "
             + ", ".join(f"{k}={_format_limit(topo.get(k))}" for k in CONCURRENCY_TOPOLOGY_KEYS)

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import tempfile
+import time
+from pathlib import Path
 from typing import Any
 
 from . import register_organ_probe
@@ -12,8 +15,40 @@ from ._common import (
     _l3_level_from_shared,
     _make_level,
     _rollup_organ,
-    _syntax_check_file,
 )
+
+
+def _run_smartscripts_runtime_smoke() -> tuple[bool, str, dict[str, Any]]:
+    """Execute a real zero-flag SmartScriptStore + SmartScriptRuntime smoke check in a temp dir."""
+    t0 = time.perf_counter()
+    try:
+        from fractalpus.smartscripts.runtime import SmartScriptRuntime, SmartScriptStore
+    except Exception as exc:
+        return False, f"Failed to import fractalpus.smartscripts.runtime: {exc}", {"error": str(exc)}
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="fp_probe_smartscripts_") as tmp:
+            store_dir = Path(tmp) / "smartscripts"
+            store = SmartScriptStore(store_dir=store_dir)
+            runtime = SmartScriptRuntime(store_dir=store_dir)
+            skills = store.list_skills()
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            ok = runtime is not None and isinstance(skills, list) and len(skills) >= 1
+            evidence: dict[str, Any] = {
+                "runtime_smoke": "SmartScriptStore + SmartScriptRuntime + list_skills",
+                "builtin_skills_count": len(skills),
+                "elapsed_ms": elapsed_ms,
+            }
+            if not ok:
+                return False, "SmartScripts runtime smoke assertions failed.", evidence
+            return (
+                True,
+                f"SmartScriptStore/Runtime zero-flag runtime smoke passed ({len(skills)} built-in skill(s) in {elapsed_ms}ms).",
+                evidence,
+            )
+    except Exception as exc:
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return False, f"SmartScripts runtime smoke raised {type(exc).__name__}: {exc}", {"error": str(exc), "elapsed_ms": elapsed_ms}
 
 
 @register_organ_probe(
@@ -52,13 +87,14 @@ def audit_smartscripts_cerebellum(ctx: OrganProbeContext) -> dict[str, Any]:
             l1 = _make_level("fail", "fractalpus/doctor.py does not reference smartscript checks.", {"doctor_mentions": False})
             l1_v = "HALF_WIRED"
 
-        ok, err = _syntax_check_file(ss_runtime)
-        if not ok:
+        smoke_ok, smoke_msg, smoke_ev = _run_smartscripts_runtime_smoke()
+        smoke_ev["file"] = str(ss_runtime)
+        if not smoke_ok:
             l2_v = "HALF_WIRED"
-            l2 = _make_level("fail", f"smartscripts/runtime.py syntax error: {err}", {})
+            l2 = _make_level("fail", smoke_msg, smoke_ev)
         else:
             l2_v = None
-            l2 = _make_level("pass", "fractalpus/smartscripts/runtime.py compiles cleanly.", {"file": str(ss_runtime)})
+            l2 = _make_level("pass", smoke_msg, smoke_ev)
 
     l3 = _l3_level_from_shared(init_res)
     ss_hits = _has_nonempty_match(repo_root / ".ops" / "smartscripts", "*")

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import tempfile
+import time
+from pathlib import Path
 from typing import Any
 
 from . import register_organ_probe
@@ -13,8 +16,41 @@ from ._common import (
     _l3_level_from_shared,
     _make_level,
     _rollup_organ,
-    _syntax_check_file,
 )
+
+
+def _run_portals_runtime_smoke() -> tuple[bool, str, dict[str, Any]]:
+    """Execute a real zero-flag select_autonomic_skill_reflexes smoke check in a temp dir."""
+    t0 = time.perf_counter()
+    try:
+        from fractalpus.portal_composer import select_autonomic_skill_reflexes
+    except Exception as exc:
+        return False, f"Failed to import fractalpus.portal_composer: {exc}", {"error": str(exc)}
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="fp_probe_portals_") as tmp:
+            capsule = select_autonomic_skill_reflexes(
+                repo_root=Path(tmp),
+                task_context="fix failing tests and audit repo",
+                organ_graph={},
+            )
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            ok = capsule is not None and type(capsule).__name__ == "AutonomicReflexCapsule"
+            evidence: dict[str, Any] = {
+                "runtime_smoke": "portal_composer.select_autonomic_skill_reflexes",
+                "capsule_type": type(capsule).__name__,
+                "elapsed_ms": elapsed_ms,
+            }
+            if not ok:
+                return False, "portal_composer runtime smoke assertions failed.", evidence
+            return (
+                True,
+                f"portal_composer.select_autonomic_skill_reflexes zero-flag runtime smoke passed ({type(capsule).__name__} in {elapsed_ms}ms).",
+                evidence,
+            )
+    except Exception as exc:
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return False, f"portal_composer runtime smoke raised {type(exc).__name__}: {exc}", {"error": str(exc), "elapsed_ms": elapsed_ms}
 
 
 @register_organ_probe(
@@ -50,18 +86,14 @@ def audit_portals_skill_reflexes(ctx: OrganProbeContext) -> dict[str, Any]:
     else:
         l1 = _make_level("pass", "portal_composer.py and hooks/session_start.py present.", {})
         l1_verdict = None
-        errs: list[str] = []
-        for p in (portal_path, hook_path):
-            assert p is not None
-            ok, err = _syntax_check_file(p)
-            if not ok:
-                errs.append(f"{p.name}: {err}")
-        if errs:
+        smoke_ok, smoke_msg, smoke_ev = _run_portals_runtime_smoke()
+        smoke_ev["files"] = [str(portal_path), str(hook_path)]
+        if not smoke_ok:
             l2_verdict = "HALF_WIRED"
-            l2 = _make_level("fail", f"Syntax error(s): {'; '.join(errs)}.", {"errors": errs})
+            l2 = _make_level("fail", smoke_msg, smoke_ev)
         else:
             l2_verdict = None
-            l2 = _make_level("pass", "portal_composer.py and hooks/session_start.py compile cleanly.", {})
+            l2 = _make_level("pass", smoke_msg, smoke_ev)
 
     l3 = _l3_level_from_shared(init_res)
 

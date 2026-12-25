@@ -39,6 +39,7 @@ try:
         ImmutableRailViolation,
         assert_mutation_allowed,
         check_diff_immutable,
+        check_evolve_block_capability_proof,
     )
 except ImportError as exc:  # pragma: no cover - fail-closed fallback
     IMMUTABLE_AST_SYMBOLS = ()
@@ -46,9 +47,24 @@ except ImportError as exc:  # pragma: no cover - fail-closed fallback
     ImmutableRailViolation = None  # type: ignore[assignment]
     assert_mutation_allowed = None  # type: ignore[assignment]
     check_diff_immutable = None  # type: ignore[assignment]
+    check_evolve_block_capability_proof = None  # type: ignore[assignment]
     _IMMUTABLE_RAILS_IMPORT_ERROR: ImportError | None = exc
 else:
     _IMMUTABLE_RAILS_IMPORT_ERROR = None
+
+try:
+    from fractalpus.rsi.capability_proof import (
+        SAFE_PURE_MODULES,
+        issue_capability_certificate,
+        verify_capability_certificate,
+    )
+except ImportError as exc:  # pragma: no cover - fail-closed fallback
+    SAFE_PURE_MODULES = frozenset()
+    issue_capability_certificate = None  # type: ignore[assignment]
+    verify_capability_certificate = None  # type: ignore[assignment]
+    _CAPABILITY_PROOF_IMPORT_ERROR: ImportError | None = exc
+else:
+    _CAPABILITY_PROOF_IMPORT_ERROR = None
 
 _FORBIDDEN_NAMES: frozenset[str] = frozenset(
     {
@@ -134,6 +150,7 @@ class PolicyProgram:
     generation: int = 0
     secondary_parent_id: str | None = None
     evolve_block_hash: str = ""
+    capability_certificate: dict[str, Any] | None = None
 
     def extract_evolve_block(self) -> str:
         """Return the evolve-block region of this program's source code."""
@@ -153,6 +170,11 @@ class PolicyProgram:
             "generation": int(self.generation),
             "secondary_parent_id": self.secondary_parent_id,
             "evolve_block_hash": self.evolve_block_hash or compute_evolve_block_hash(self.source_code),
+            "capability_certificate": (
+                dict(self.capability_certificate)
+                if isinstance(self.capability_certificate, Mapping)
+                else None
+            ),
         }
 
     @classmethod
@@ -174,6 +196,8 @@ class PolicyProgram:
         sec_parent_raw = data.get("secondary_parent_id")
         source_code = str(data["source_code"])
         block_hash = str(data.get("evolve_block_hash", "")) or compute_evolve_block_hash(source_code)
+        raw_cert = data.get("capability_certificate")
+        capability_certificate = dict(raw_cert) if isinstance(raw_cert, Mapping) else None
         return cls(
             program_id=str(data["program_id"]),
             surface=surface,
@@ -186,7 +210,35 @@ class PolicyProgram:
             generation=int(data.get("generation", 0)),
             secondary_parent_id=None if sec_parent_raw is None else str(sec_parent_raw),
             evolve_block_hash=block_hash,
+            capability_certificate=capability_certificate,
         )
+
+
+def _issue_verified_policy_certificate(
+    source_code: str,
+    *,
+    target: str,
+    declared_capabilities: Sequence[str] = (),
+) -> dict[str, Any] | None:
+    """Issue and verify a PC2/PCAA certificate for a candidate policy; return None on failure."""
+    if issue_capability_certificate is None or verify_capability_certificate is None:
+        return None
+    cert = issue_capability_certificate(
+        source_code,
+        target=target,
+        declared_capabilities=declared_capabilities,
+    )
+    if not cert.verified:
+        return None
+    ok, _fresh, _reasons = verify_capability_certificate(
+        source_code,
+        cert,
+        target=target,
+        declared_capabilities=declared_capabilities,
+    )
+    if not ok:
+        return None
+    return cert.to_dict()
 
 
 def check_policy_immutable_rails(
@@ -194,16 +246,28 @@ def check_policy_immutable_rails(
     *,
     surface: PolicySurface | str | None = None,
     target_paths: Sequence[str] = (),
-) -> None:
-    """Validate policy source and target paths against immutable safety rails.
+    certificate: Mapping[str, Any] | Any | None = None,
+    declared_capabilities: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Validate policy source, target paths, and PC2/PCAA certificate against immutable safety rails.
 
-    Fails closed if ``fractalpus.rsi.immutable_rails`` is unavailable. Never
-    passes ``ops_dir`` so validation performs zero file, network, or env I/O.
+    Fails closed if ``fractalpus.rsi.immutable_rails`` or
+    ``fractalpus.rsi.capability_proof`` is unavailable. Never passes ``ops_dir``
+    so validation performs zero file, network, or env I/O.
     """
-    if check_diff_immutable is None or assert_mutation_allowed is None:
+    if (
+        check_diff_immutable is None
+        or assert_mutation_allowed is None
+        or check_evolve_block_capability_proof is None
+    ):
         raise PermissionError(
             f"immutable_rails unavailable; failing closed (exit {IMMUTABLE_RAIL_EXIT_CODE}): "
             f"{_IMMUTABLE_RAILS_IMPORT_ERROR}"
+        )
+    if issue_capability_certificate is None or verify_capability_certificate is None:
+        raise PermissionError(
+            f"capability_proof unavailable; failing closed (exit {IMMUTABLE_RAIL_EXIT_CODE}): "
+            f"{_CAPABILITY_PROOF_IMPORT_ERROR}"
         )
 
     effective_paths: list[str] = [str(p) for p in target_paths]
@@ -256,6 +320,14 @@ def check_policy_immutable_rails(
                     details={"symbol": sym},
                 )
             raise PermissionError(f"[NC-RAIL-01] {primary_target}: forbidden symbol '{sym}'")
+
+    return check_evolve_block_capability_proof(
+        primary_target,
+        source_code,
+        declared_capabilities=declared_capabilities,
+        certificate=certificate,
+        ops_dir=None,
+    )
 
 
 def validate_policy_ast(source_code: str, expected_fn: str) -> tuple[bool, str, int]:
@@ -532,6 +604,12 @@ def _build_structural_mutant(
     pid = _deterministic_program_id(program.surface, source, program.program_id, op_label)
     if pid == program.program_id:
         return None
+    cert_dict = _issue_verified_policy_certificate(
+        source,
+        target=f"policy/{program.surface.value}.py",
+    )
+    if cert_dict is None:
+        return None
     gen = generation_override if generation_override is not None else program.generation + 1
     return PolicyProgram(
         program_id=pid,
@@ -545,6 +623,7 @@ def _build_structural_mutant(
         generation=gen,
         secondary_parent_id=secondary_parent_id,
         evolve_block_hash=compute_evolve_block_hash(source),
+        capability_certificate=cert_dict,
     )
 
 
@@ -786,6 +865,7 @@ class PolicyMutator:
             if not ok:
                 raise ValueError(f"Baseline AST invalid for {surface.value}: {reason}")
             program_id = _deterministic_program_id(surface, source, None, "baseline")
+            cert_dict = check_policy_immutable_rails(source, surface=surface)
             result[surface] = PolicyProgram(
                 program_id=program_id,
                 surface=surface,
@@ -798,6 +878,7 @@ class PolicyMutator:
                 generation=0,
                 secondary_parent_id=None,
                 evolve_block_hash=compute_evolve_block_hash(source),
+                capability_certificate=cert_dict,
             )
         return result
 
@@ -833,6 +914,12 @@ class PolicyMutator:
             pid = _deterministic_program_id(surface, source, program.program_id, op_label)
             if pid == program.program_id:
                 return
+            cert_dict = _issue_verified_policy_certificate(
+                source,
+                target=f"policy/{surface.value}.py",
+            )
+            if cert_dict is None:
+                return
             mutants.append(
                 PolicyProgram(
                     program_id=pid,
@@ -846,6 +933,7 @@ class PolicyMutator:
                     generation=program.generation + 1,
                     secondary_parent_id=None,
                     evolve_block_hash=compute_evolve_block_hash(source),
+                    capability_certificate=cert_dict,
                 )
             )
 
@@ -940,6 +1028,75 @@ class PolicyMutator:
 
         return mutants
 
+    def certify_evolve_scaffold(
+        self,
+        source_code: str,
+        *,
+        target: str = "<evolve_scaffold>",
+        declared_capabilities: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        """Issue and verify a PC2/PCAA certificate for a generalized EVOLVE-BLOCK scaffold.
+
+        Fails closed with ``ImmutableRailViolation`` (exit code 3) on any
+        capability-containment violation.
+        """
+        if check_evolve_block_capability_proof is None or issue_capability_certificate is None:
+            raise PermissionError(
+                f"capability_proof unavailable; failing closed (exit {IMMUTABLE_RAIL_EXIT_CODE}): "
+                f"{_CAPABILITY_PROOF_IMPORT_ERROR or _IMMUTABLE_RAILS_IMPORT_ERROR}"
+            )
+        return check_evolve_block_capability_proof(
+            target,
+            source_code,
+            declared_capabilities=declared_capabilities,
+            ops_dir=None,
+        )
+
+    def compile_certified_scaffold(
+        self,
+        source_code: str,
+        function_name: str,
+        *,
+        certificate: Mapping[str, Any] | Any | None = None,
+        target: str = "<evolve_scaffold>",
+        declared_capabilities: Sequence[str] = (),
+        timeout_s: float = 2.0,
+    ) -> Callable[..., Any]:
+        """Verify PC2/PCAA fail-closed and return an isolated ``-I`` subprocess callable.
+
+        Supports generalized EVOLVE-BLOCK scaffolds (including safe pure stdlib
+        imports from ``SAFE_PURE_MODULES``) while enforcing fail-closed exit-3
+        verification before any execution.
+        """
+        if timeout_s <= 0:
+            raise ValueError(f"timeout_s must be positive, got {timeout_s}")
+        if check_evolve_block_capability_proof is None or issue_capability_certificate is None:
+            raise PermissionError(
+                f"capability_proof unavailable; failing closed (exit {IMMUTABLE_RAIL_EXIT_CODE}): "
+                f"{_CAPABILITY_PROOF_IMPORT_ERROR or _IMMUTABLE_RAILS_IMPORT_ERROR}"
+            )
+        verified_cert = check_evolve_block_capability_proof(
+            target,
+            source_code,
+            declared_capabilities=declared_capabilities,
+            certificate=certificate,
+            ops_dir=None,
+        )
+
+        def _invoke(*args: Any, **kwargs: Any) -> Any:
+            return _run_certified_scaffold_in_subprocess(
+                source_code,
+                function_name,
+                list(args),
+                dict(kwargs),
+                timeout_s=timeout_s,
+                target=target,
+                declared_capabilities=declared_capabilities,
+                certificate=verified_cert,
+            )
+
+        return _invoke
+
     def compile_sandboxed(
         self,
         program: PolicyProgram,
@@ -947,8 +1104,12 @@ class PolicyMutator:
         timeout_s: float = 2.0,
         runner: Callable[..., Any] | None = None,
     ) -> Callable[..., Any]:
-        """Validate AST and return a callable executing in an isolated ``-I`` subprocess."""
-        check_policy_immutable_rails(program.source_code, surface=program.surface)
+        """Validate PC2/PCAA + AST and return a callable executing in an isolated ``-I`` subprocess."""
+        check_policy_immutable_rails(
+            program.source_code,
+            surface=program.surface,
+            certificate=program.capability_certificate,
+        )
         ok, reason, _ = validate_policy_ast(program.source_code, program.function_name)
         if not ok:
             raise ValueError(f"Policy AST validation failed for {program.program_id}: {reason}")
@@ -959,14 +1120,24 @@ class PolicyMutator:
                 f"Policy syntax check failed for {program.program_id}: {exc.msg}"
             ) from exc
 
-        active_runner = runner if runner is not None else run_policy_in_subprocess
+        if runner is not None:
+            def _invoke_custom(*args: Any) -> Any:
+                return runner(
+                    program.source_code,
+                    program.function_name,
+                    list(args),
+                    timeout_s=timeout_s,
+                )
+
+            return _invoke_custom
 
         def _invoke(*args: Any) -> Any:
-            return active_runner(
+            return run_policy_in_subprocess(
                 program.source_code,
                 program.function_name,
                 list(args),
                 timeout_s=timeout_s,
+                certificate=program.capability_certificate,
             )
 
         return _invoke
@@ -1041,28 +1212,103 @@ def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
             pass
 
 
-def run_policy_in_subprocess(
-    source_code: str,
-    function_name: str,
-    args: Sequence[Any],
+_SCAFFOLD_SUBPROCESS_RUNNER_CODE = r"""
+import builtins as _py_builtins
+import json
+import sys
+
+def _main():
+    raw = sys.stdin.read()
+    payload = json.loads(raw)
+    source_code = payload["source_code"]
+    function_name = payload["function_name"]
+    args = payload.get("args", [])
+    kwargs = payload.get("kwargs", {})
+    allowed_modules = frozenset(payload.get("allowed_modules", []))
+
+    _real_import = _py_builtins.__import__
+
+    def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if level != 0:
+            raise ImportError(f"Relative import forbidden: {name}")
+        root = name.split(".", 1)[0]
+        if name not in allowed_modules and root not in allowed_modules:
+            raise ImportError(f"Module '{name}' is not in SAFE_PURE_MODULES")
+        return _real_import(name, globals, locals, fromlist, level)
+
+    safe_builtins = {
+        "__import__": _safe_import,
+        "abs": abs,
+        "all": all,
+        "any": any,
+        "bool": bool,
+        "bytes": bytes,
+        "chr": chr,
+        "dict": dict,
+        "divmod": divmod,
+        "enumerate": enumerate,
+        "filter": filter,
+        "float": float,
+        "frozenset": frozenset,
+        "hash": hash,
+        "int": int,
+        "isinstance": isinstance,
+        "issubclass": issubclass,
+        "len": len,
+        "list": list,
+        "map": map,
+        "max": max,
+        "min": min,
+        "ord": ord,
+        "pow": pow,
+        "range": range,
+        "repr": repr,
+        "reversed": reversed,
+        "round": round,
+        "set": set,
+        "slice": slice,
+        "sorted": sorted,
+        "str": str,
+        "sum": sum,
+        "tuple": tuple,
+        "type": type,
+        "zip": zip,
+        "Exception": Exception,
+        "IndexError": IndexError,
+        "KeyError": KeyError,
+        "RuntimeError": RuntimeError,
+        "StopIteration": StopIteration,
+        "TypeError": TypeError,
+        "ValueError": ValueError,
+        "ZeroDivisionError": ZeroDivisionError,
+    }
+    ns = {"__builtins__": safe_builtins}
+    compiled = compile(source_code, "<certified_scaffold_subprocess>", "exec")
+    # Executed strictly inside the isolated `python -I` child process.
+    exec(compiled, ns, ns)  # noqa: S102
+    fn = ns.get(function_name)
+    if not callable(fn):
+        raise ValueError(f"Compiled scaffold missing callable {function_name}")
+    result = fn(*args, **kwargs)
+    sys.stdout.write(json.dumps({"ok": True, "result": result}))
+
+try:
+    _main()
+except BaseException as exc:
+    sys.stdout.write(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}))
+    sys.exit(1)
+"""
+
+
+def _exec_isolated_runner(
+    runner_code: str,
+    payload_dict: Mapping[str, Any],
     *,
-    timeout_s: float = 2.0,
+    function_name: str,
+    timeout_s: float,
 ) -> Any:
-    """Execute *function_name* from *source_code* inside an isolated ``-I`` subprocess."""
-    if timeout_s <= 0:
-        raise ValueError(f"timeout_s must be positive, got {timeout_s}")
-
-    ok, reason, _ = validate_policy_ast(source_code, function_name)
-    if not ok:
-        raise ValueError(f"Policy AST validation failed for {function_name}: {reason}")
-
-    payload = json.dumps(
-        {
-            "source_code": source_code,
-            "function_name": function_name,
-            "args": list(args),
-        }
-    )
+    """Spawn an isolated ``python -I`` subprocess with scrubbed env and parse JSON output."""
+    payload = json.dumps(dict(payload_dict))
     popen_kwargs: dict[str, Any] = {
         "stdin": subprocess.PIPE,
         "stdout": subprocess.PIPE,
@@ -1076,7 +1322,7 @@ def run_policy_in_subprocess(
         popen_kwargs["start_new_session"] = True
 
     proc = subprocess.Popen(
-        [sys.executable, "-I", "-c", _SUBPROCESS_RUNNER_CODE],
+        [sys.executable, "-I", "-c", runner_code],
         **popen_kwargs,
     )
     try:
@@ -1106,6 +1352,86 @@ def run_policy_in_subprocess(
             f"Policy subprocess error (rc={proc.returncode}): {data.get('error', stderr.strip())}"
         )
     return data.get("result")
+
+
+def _run_certified_scaffold_in_subprocess(
+    source_code: str,
+    function_name: str,
+    args: Sequence[Any],
+    kwargs: Mapping[str, Any],
+    *,
+    timeout_s: float = 2.0,
+    target: str = "<evolve_scaffold>",
+    declared_capabilities: Sequence[str] = (),
+    certificate: Mapping[str, Any] | Any | None = None,
+) -> Any:
+    """Verify PC2/PCAA fail-closed and run a generalized EVOLVE-BLOCK scaffold in ``python -I``."""
+    if timeout_s <= 0:
+        raise ValueError(f"timeout_s must be positive, got {timeout_s}")
+    if check_evolve_block_capability_proof is None or issue_capability_certificate is None:
+        raise PermissionError(
+            f"capability_proof unavailable; failing closed (exit {IMMUTABLE_RAIL_EXIT_CODE}): "
+            f"{_CAPABILITY_PROOF_IMPORT_ERROR or _IMMUTABLE_RAILS_IMPORT_ERROR}"
+        )
+    check_evolve_block_capability_proof(
+        target,
+        source_code,
+        declared_capabilities=declared_capabilities,
+        certificate=certificate,
+        ops_dir=None,
+    )
+    return _exec_isolated_runner(
+        _SCAFFOLD_SUBPROCESS_RUNNER_CODE,
+        {
+            "source_code": source_code,
+            "function_name": function_name,
+            "args": list(args),
+            "kwargs": dict(kwargs),
+            "allowed_modules": sorted(SAFE_PURE_MODULES),
+        },
+        function_name=function_name,
+        timeout_s=timeout_s,
+    )
+
+
+def run_policy_in_subprocess(
+    source_code: str,
+    function_name: str,
+    args: Sequence[Any],
+    *,
+    timeout_s: float = 2.0,
+    certificate: Mapping[str, Any] | Any | None = None,
+) -> Any:
+    """Execute *function_name* from *source_code* inside an isolated ``-I`` subprocess."""
+    if timeout_s <= 0:
+        raise ValueError(f"timeout_s must be positive, got {timeout_s}")
+
+    if check_evolve_block_capability_proof is None or issue_capability_certificate is None:
+        raise PermissionError(
+            f"capability_proof unavailable; failing closed (exit {IMMUTABLE_RAIL_EXIT_CODE}): "
+            f"{_CAPABILITY_PROOF_IMPORT_ERROR or _IMMUTABLE_RAILS_IMPORT_ERROR}"
+        )
+    check_evolve_block_capability_proof(
+        f"policy/{function_name}.py",
+        source_code,
+        certificate=certificate,
+        ops_dir=None,
+    )
+
+    ok, reason, _ = validate_policy_ast(source_code, function_name)
+    if not ok:
+        raise ValueError(f"Policy AST validation failed for {function_name}: {reason}")
+
+    return _exec_isolated_runner(
+        _SUBPROCESS_RUNNER_CODE,
+        {
+            "source_code": source_code,
+            "function_name": function_name,
+            "args": list(args),
+        },
+        function_name=function_name,
+        timeout_s=timeout_s,
+    )
 
 
 class ReplayOutcome(tuple):

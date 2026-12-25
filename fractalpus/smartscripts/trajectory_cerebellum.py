@@ -18,6 +18,7 @@ import copy
 import hmac
 import inspect
 import json
+import math
 import os
 import re
 import tempfile
@@ -29,12 +30,16 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from fractalpus.budget.ledger import (
-    HOSTED_JEV_ENDPOINT,
     HOSTED_JEV_MODEL_ID,
     TYPESAFE_STD_2027_INPUT_USD_PER_1M,
     TYPESAFE_STD_2027_OUTPUT_USD_PER_1M,
     estimate_hosted_jev_cost_usd,
 )
+
+try:
+    from fractalpus.cul.jev_vision_pyramid import load_png_rgb as _load_png_rgb
+except Exception:  # pragma: no cover - optional fallback to grounding_cascade
+    _load_png_rgb = None
 from fractalpus.smartscripts._primitives import (
     CompilationGateError,
     InputParamSpec,
@@ -57,9 +62,15 @@ __all__ = [
     "VALID_DESKTOP_ACTIONS",
     "VALID_BROWSER_ACTIONS",
     "VALID_CLI_ACTIONS",
+    "VALID_FS_ACTIONS",
     "VALID_DRIFT_KINDS",
     "HOSTED_JEV_VISION_MODEL",
     "HOSTED_JEV_VISION_EXECUTION_KIND",
+    "LOCAL_ANCHOR_RING_RESOLVER_KIND",
+    "DEFAULT_ANCHOR_RING_MIN_CONFIDENCE",
+    "DEFAULT_ANCHOR_RING_INNER_MAX_HAMMING",
+    "DEFAULT_ANCHOR_RING_OUTER_MAX_HAMMING",
+    "DEFAULT_ANCHOR_RING_SIBLING_TOLERANCE_MILLI",
     "JEV_INPUT_USD_PER_MTOK",
     "JEV_OUTPUT_USD_PER_MTOK",
     "DEFAULT_SLA_MS",
@@ -77,6 +88,10 @@ __all__ = [
     "ActionTrajectory",
     # Normalization, Fingerprinting, Tier-B Gate & Clustering
     "compute_dhash_hamming",
+    "compute_anchor_ring_fingerprints",
+    "populate_desktop_anchor_ring",
+    "match_anchor_ring_candidates",
+    "resolve_local_anchor_ring_drift",
     "normalize_trajectory",
     "compute_trajectory_fingerprint",
     "is_tier_b_blocked_step",
@@ -105,7 +120,7 @@ __all__ = [
 
 CEREBELLUM_SCHEMA_VERSION: str = "3.5.0"
 VALID_ACTION_MODALITIES: frozenset[str] = frozenset(
-    {"desktop", "browser", "cli", "smartscript", "system1_judge", "system2_escalate"}
+    {"desktop", "browser", "cli", "fs", "smartscript", "system1_judge", "system2_escalate"}
 )
 VALID_HYBRID_NODE_TIERS: frozenset[str] = frozenset(
     {"local_code", "system1_jev", "system2_escalate"}
@@ -137,6 +152,9 @@ VALID_BROWSER_ACTIONS: frozenset[str] = frozenset(
     }
 )
 VALID_CLI_ACTIONS: frozenset[str] = frozenset({"exec", "assert_exit", "assert_stdout"})
+VALID_FS_ACTIONS: frozenset[str] = frozenset(
+    {"fs_read", "fs_write", "fs_list", "fs_stat", "data_transfer"}
+)
 VALID_DRIFT_KINDS: frozenset[str] = frozenset(
     {
         "missing_selector",
@@ -152,6 +170,11 @@ VALID_DRIFT_KINDS: frozenset[str] = frozenset(
 
 HOSTED_JEV_VISION_MODEL: str = HOSTED_JEV_MODEL_ID
 HOSTED_JEV_VISION_EXECUTION_KIND: str = "hosted_api"
+LOCAL_ANCHOR_RING_RESOLVER_KIND: str = "local_anchor_ring"
+DEFAULT_ANCHOR_RING_MIN_CONFIDENCE: float = 0.72
+DEFAULT_ANCHOR_RING_INNER_MAX_HAMMING: int = 16
+DEFAULT_ANCHOR_RING_OUTER_MAX_HAMMING: int = 20
+DEFAULT_ANCHOR_RING_SIBLING_TOLERANCE_MILLI: int = 90
 JEV_INPUT_USD_PER_MTOK: float = TYPESAFE_STD_2027_INPUT_USD_PER_1M
 JEV_OUTPUT_USD_PER_MTOK: float = TYPESAFE_STD_2027_OUTPUT_USD_PER_1M
 DEFAULT_SLA_MS: float = 50.0
@@ -160,6 +183,7 @@ _VALID_ACTIONS_BY_MODALITY: dict[str, frozenset[str]] = {
     "desktop": VALID_DESKTOP_ACTIONS,
     "browser": VALID_BROWSER_ACTIONS,
     "cli": VALID_CLI_ACTIONS,
+    "fs": VALID_FS_ACTIONS,
     "smartscript": frozenset({"invoke", "call", "replay", "run"}),
     "system1_judge": frozenset({"judge", "classify", "extract", "verify", "ground", "evaluate"}),
     "system2_escalate": frozenset({"escalate", "plan", "heal", "solve", "recover"}),
@@ -262,6 +286,9 @@ _DESKTOP_PATCHABLE_FIELDS: frozenset[str] = frozenset(
         "pixel_hash_anchor",
         "roi_norm_milli",
         "max_pixel_hamming",
+        "inner_ring_dhash",
+        "outer_ring_dhash",
+        "sibling_offsets",
     }
 )
 _BROWSER_PATCHABLE_FIELDS: frozenset[str] = frozenset(
@@ -354,6 +381,50 @@ def _validate_pixel_hash_anchor(value: str) -> str:
     if _contains_host_user_path(stripped):
         raise CerebellumError("pixel_hash_anchor must not contain host user paths")
     return stripped
+
+
+def _validate_sibling_offsets(value: Any) -> list[dict[str, Any]]:
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)):
+        raise CerebellumError(
+            f"sibling_offsets must be a sequence of mappings, got {type(value).__name__}"
+        )
+    normalized: list[dict[str, Any]] = []
+    for idx, entry in enumerate(value):
+        if not isinstance(entry, Mapping):
+            raise CerebellumError(
+                f"sibling_offsets[{idx}] must be a mapping, got {type(entry).__name__}"
+            )
+        raw_dx = entry.get("dx_milli", 0)
+        raw_dy = entry.get("dy_milli", 0)
+        if isinstance(raw_dx, bool) or not isinstance(raw_dx, (int, float)):
+            raise CerebellumError(f"sibling_offsets[{idx}].dx_milli must be numeric, got {raw_dx!r}")
+        if isinstance(raw_dy, bool) or not isinstance(raw_dy, (int, float)):
+            raise CerebellumError(f"sibling_offsets[{idx}].dy_milli must be numeric, got {raw_dy!r}")
+        dx = max(-1000, min(1000, int(round(float(raw_dx)))))
+        dy = max(-1000, min(1000, int(round(float(raw_dy)))))
+        item: dict[str, Any] = {"dx_milli": dx, "dy_milli": dy}
+        role = entry.get("role")
+        if isinstance(role, str) and role.strip():
+            item["role"] = _redact_string(role.strip())
+        label = entry.get("label")
+        if isinstance(label, str) and label.strip():
+            item["label"] = _redact_string(label.strip())
+        dhash = entry.get("dhash")
+        if isinstance(dhash, str) and dhash.strip():
+            item["dhash"] = _validate_pixel_hash_anchor(dhash)
+        normalized.append(item)
+    return normalized
+
+
+def _redact_sibling_offsets(offsets: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    cleaned: list[dict[str, Any]] = []
+    for entry in offsets:
+        item = copy.deepcopy(dict(entry))
+        item.pop("dhash", None)
+        cleaned.append(item)
+    return cleaned
 
 
 def _redact_string(text: str) -> str:
@@ -955,6 +1026,9 @@ def _expected_anchor_dict(step: TrajectoryStep) -> dict[str, Any]:
         data = step.desktop_anchor.to_dict()
         if step.sensitive_redacted:
             data["pixel_hash_anchor"] = ""
+            data["inner_ring_dhash"] = ""
+            data["outer_ring_dhash"] = ""
+            data["sibling_offsets"] = _redact_sibling_offsets(data.get("sibling_offsets") or [])
         return data
     if step.modality == "browser" and step.browser_anchor is not None:
         data = step.browser_anchor.to_dict()
@@ -970,7 +1044,16 @@ def _sanitize_observed_state(observed: Mapping[str, Any]) -> dict[str, Any]:
     sanitized: dict[str, Any] = {}
     for raw_k, raw_v in observed.items():
         key = str(raw_k)
-        if key.lower() in {"image", "image_bytes", "screenshot", "raw_bytes", "frame_bytes", "data_uri"}:
+        if key.lower() in {
+            "image",
+            "image_bytes",
+            "screenshot",
+            "screenshot_bytes",
+            "raw_bytes",
+            "frame_bytes",
+            "frame_rgb",
+            "data_uri",
+        }:
             continue
         if isinstance(raw_v, (bytes, bytearray)):
             continue
@@ -997,12 +1080,14 @@ def _apply_anchor_patch(
         for field_name, new_val in patch.items():
             if field_name not in _DESKTOP_PATCHABLE_FIELDS:
                 continue
-            if field_name == "pixel_hash_anchor":
+            if field_name in {"pixel_hash_anchor", "inner_ring_dhash", "outer_ring_dhash"}:
                 val: Any = _validate_pixel_hash_anchor(str(new_val))
             elif field_name == "roi_norm_milli":
                 val = _validate_roi_norm_milli(new_val)
             elif field_name == "max_pixel_hamming":
                 val = _require_exact_int(new_val, "max_pixel_hamming", minimum=0)
+            elif field_name == "sibling_offsets":
+                val = _validate_sibling_offsets(new_val)
             elif field_name == "uia_path":
                 if not isinstance(new_val, (list, tuple)):
                     raise CerebellumError("uia_path patch must be a list of strings")
@@ -1080,11 +1165,20 @@ class DesktopAnchor:
     pixel_hash_anchor: str = ""
     roi_norm_milli: tuple[int, int, int, int] | None = None
     max_pixel_hamming: int = 8
+    inner_ring_dhash: str = ""
+    outer_ring_dhash: str = ""
+    sibling_offsets: list[dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.roi_norm_milli = _validate_roi_norm_milli(self.roi_norm_milli)
         self.max_pixel_hamming = _require_exact_int(self.max_pixel_hamming, "DesktopAnchor.max_pixel_hamming", minimum=0)
         self.uia_path = [str(p) for p in self.uia_path]
+        self.inner_ring_dhash = _validate_pixel_hash_anchor(self.inner_ring_dhash)
+        self.outer_ring_dhash = _validate_pixel_hash_anchor(self.outer_ring_dhash)
+        self.sibling_offsets = _validate_sibling_offsets(self.sibling_offsets)
+
+    def has_anchor_ring(self) -> bool:
+        return bool(self.inner_ring_dhash or self.outer_ring_dhash or (self.pixel_hash_anchor and self.roi_norm_milli is not None))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1098,6 +1192,9 @@ class DesktopAnchor:
             "pixel_hash_anchor": str(self.pixel_hash_anchor),
             "roi_norm_milli": list(self.roi_norm_milli) if self.roi_norm_milli is not None else None,
             "max_pixel_hamming": int(self.max_pixel_hamming),
+            "inner_ring_dhash": str(self.inner_ring_dhash),
+            "outer_ring_dhash": str(self.outer_ring_dhash),
+            "sibling_offsets": copy.deepcopy(self.sibling_offsets),
         }
 
     @classmethod
@@ -1115,6 +1212,9 @@ class DesktopAnchor:
             pixel_hash_anchor=str(data.get("pixel_hash_anchor", "")),
             roi_norm_milli=data.get("roi_norm_milli"),
             max_pixel_hamming=data.get("max_pixel_hamming", 8),
+            inner_ring_dhash=str(data.get("inner_ring_dhash", "")),
+            outer_ring_dhash=str(data.get("outer_ring_dhash", "")),
+            sibling_offsets=data.get("sibling_offsets"),
         )
 
 
@@ -1594,6 +1694,949 @@ def compute_dhash_hamming(hash_a: str, hash_b: str) -> int:
     return 0 if a == b else 64
 
 
+# ===========================================================================
+# Multi-Scale Visual-Anchor Ring ($0, <40ms Local Drift Self-Healing)
+# ===========================================================================
+
+
+def _clamp_bbox_px(
+    bbox: Sequence[int | float],
+    width: int,
+    height: int,
+) -> tuple[int, int, int, int]:
+    x0 = max(0, min(width - 1, int(round(float(bbox[0])))))
+    y0 = max(0, min(height - 1, int(round(float(bbox[1])))))
+    x1 = max(x0 + 1, min(width, int(round(float(bbox[0]) + float(bbox[2])))))
+    y1 = max(y0 + 1, min(height, int(round(float(bbox[1]) + float(bbox[3])))))
+    return (x0, y0, x1 - x0, y1 - y0)
+
+
+def _expand_outer_ring_bbox(
+    bbox: tuple[int, int, int, int],
+    width: int,
+    height: int,
+    outer_scale: float = 2.0,
+) -> tuple[int, int, int, int]:
+    x, y, w, h = bbox
+    cx = x + w * 0.5
+    cy = y + h * 0.5
+    ow = max(w + 2, int(round(w * max(1.2, float(outer_scale)))))
+    oh = max(h + 2, int(round(h * max(1.2, float(outer_scale)))))
+    ox = int(round(cx - ow * 0.5))
+    oy = int(round(cy - oh * 0.5))
+    return _clamp_bbox_px((ox, oy, ow, oh), width, height)
+
+
+_MASK_64: int = (1 << 64) - 1
+
+
+def _dhash_64_int_from_rgb_fast(
+    stride: int,
+    rgb: bytes,
+    x0: int,
+    y0: int,
+    cw: int,
+    ch: int,
+) -> int:
+    """Zero-allocation integer 64-bit dHash over a clamped RGB rectangle."""
+    hash_val = 0
+    bit = 0
+    # Precompute 9 column offsets (integer math, zero floats).
+    x_offs = [((x0 + (2 * c + 1) * cw // 18) * 3) for c in range(9)]
+    for r in range(8):
+        py = y0 + (2 * r + 1) * ch // 16
+        row_off = py * stride
+        off = row_off + x_offs[0]
+        prev = rgb[off] * 77 + rgb[off + 1] * 150 + rgb[off + 2] * 29
+        for c in range(1, 9):
+            off = row_off + x_offs[c]
+            lum = rgb[off] * 77 + rgb[off + 1] * 150 + rgb[off + 2] * 29
+            if prev > lum + 256:
+                hash_val |= 1 << bit
+            bit += 1
+            prev = lum
+    return hash_val
+
+
+def _dhash_64_coarse_match_fast(
+    rgb: bytes,
+    base_off: int,
+    dx_offs: tuple[int, ...],
+    dy_offs: tuple[int, ...],
+    target_rows: tuple[int, ...],
+    max_hamming: int,
+) -> tuple[int, int]:
+    """Row-wise early-exit 64-bit dHash matcher for <40ms sliding-window scans."""
+    dx0, dx1, dx2, dx3, dx4, dx5, dx6, dx7, dx8 = dx_offs
+    hash_val = 0
+    err = 0
+    for r in range(8):
+        rb = base_off + dy_offs[r]
+        o = rb + dx0
+        l0 = rgb[o] * 77 + rgb[o + 1] * 150 + rgb[o + 2] * 29
+        o = rb + dx1
+        l1 = rgb[o] * 77 + rgb[o + 1] * 150 + rgb[o + 2] * 29
+        o = rb + dx2
+        l2 = rgb[o] * 77 + rgb[o + 1] * 150 + rgb[o + 2] * 29
+        o = rb + dx3
+        l3 = rgb[o] * 77 + rgb[o + 1] * 150 + rgb[o + 2] * 29
+        o = rb + dx4
+        l4 = rgb[o] * 77 + rgb[o + 1] * 150 + rgb[o + 2] * 29
+        o = rb + dx5
+        l5 = rgb[o] * 77 + rgb[o + 1] * 150 + rgb[o + 2] * 29
+        o = rb + dx6
+        l6 = rgb[o] * 77 + rgb[o + 1] * 150 + rgb[o + 2] * 29
+        o = rb + dx7
+        l7 = rgb[o] * 77 + rgb[o + 1] * 150 + rgb[o + 2] * 29
+        o = rb + dx8
+        l8 = rgb[o] * 77 + rgb[o + 1] * 150 + rgb[o + 2] * 29
+        row_bits = (
+            (1 if l0 > l1 + 256 else 0)
+            | (2 if l1 > l2 + 256 else 0)
+            | (4 if l2 > l3 + 256 else 0)
+            | (8 if l3 > l4 + 256 else 0)
+            | (16 if l4 > l5 + 256 else 0)
+            | (32 if l5 > l6 + 256 else 0)
+            | (64 if l6 > l7 + 256 else 0)
+            | (128 if l7 > l8 + 256 else 0)
+        )
+        err += (row_bits ^ target_rows[r]).bit_count()
+        if err > max_hamming:
+            return (err, 0)
+        hash_val |= row_bits << (r * 8)
+    return (err, hash_val)
+
+
+def _dhash_64_hex_from_rgb(
+    width: int,
+    height: int,
+    rgb: bytes,
+    bbox: Sequence[int | float],
+    *,
+    fast_point_sample: bool = False,
+) -> str:
+    """Compute a 64-bit horizontal-gradient dHash hex string over ``bbox``."""
+    x0, y0, cw, ch = _clamp_bbox_px(bbox, width, height)
+    stride = width * 3
+    target_w, target_h = 9, 8
+    hash_val = 0
+    bit = 0
+
+    if fast_point_sample:
+        for r in range(target_h):
+            py = y0 + min(ch - 1, int((r + 0.5) * ch / target_h))
+            row_off = py * stride
+            prev = 0.0
+            for c in range(target_w):
+                px = x0 + min(cw - 1, int((c + 0.5) * cw / target_w))
+                off = row_off + px * 3
+                lum = 0.299 * rgb[off] + 0.587 * rgb[off + 1] + 0.114 * rgb[off + 2]
+                if c > 0:
+                    if prev > lum + 1.0:
+                        hash_val |= 1 << bit
+                    bit += 1
+                prev = lum
+        return f"{hash_val:016x}"
+
+    scale_x = cw / target_w
+    scale_y = ch / target_h
+    for r in range(target_h):
+        iy0 = y0 + int(math.floor(r * scale_y))
+        iy1 = min(y0 + ch, max(iy0 + 1, y0 + int(math.ceil((r + 1) * scale_y))))
+        prev = 0.0
+        for c in range(target_w):
+            ix0 = x0 + int(math.floor(c * scale_x))
+            ix1 = min(x0 + cw, max(ix0 + 1, x0 + int(math.ceil((c + 1) * scale_x))))
+            acc = 0.0
+            cnt = 0
+            for py in range(iy0, iy1):
+                row_off = py * stride
+                for px in range(ix0, ix1):
+                    off = row_off + px * 3
+                    acc += 0.299 * rgb[off] + 0.587 * rgb[off + 1] + 0.114 * rgb[off + 2]
+                    cnt += 1
+            lum = acc / cnt if cnt else 0.0
+            if c > 0:
+                if prev > lum + 1.0:
+                    hash_val |= 1 << bit
+                bit += 1
+            prev = lum
+    return f"{hash_val:016x}"
+
+
+def _bbox_to_roi_norm_milli(
+    bbox: Sequence[int | float],
+    width: int,
+    height: int,
+) -> tuple[int, int, int, int]:
+    x, y, w, h = _clamp_bbox_px(bbox, width, height)
+    nx = max(0, min(1000, int(round(x * 1000.0 / max(1, width)))))
+    ny = max(0, min(1000, int(round(y * 1000.0 / max(1, height)))))
+    nw = max(1, min(1000, int(round(w * 1000.0 / max(1, width)))))
+    nh = max(1, min(1000, int(round(h * 1000.0 / max(1, height)))))
+    return (nx, ny, nw, nh)
+
+
+def _roi_norm_milli_to_bbox(
+    roi: Sequence[int],
+    width: int,
+    height: int,
+) -> tuple[int, int, int, int]:
+    nx, ny, nw, nh = int(roi[0]), int(roi[1]), int(roi[2]), int(roi[3])
+    x = int(round(nx * width / 1000.0))
+    y = int(round(ny * height / 1000.0))
+    w = max(4, int(round(nw * width / 1000.0)))
+    h = max(4, int(round(nh * height / 1000.0)))
+    return _clamp_bbox_px((x, y, w, h), width, height)
+
+
+def _compute_sibling_offset_entry(
+    target_roi: Sequence[int],
+    sib_roi: Sequence[int],
+    *,
+    role: str = "",
+    label: str = "",
+    dhash: str = "",
+) -> dict[str, Any]:
+    tcx = target_roi[0] + target_roi[2] * 0.5
+    tcy = target_roi[1] + target_roi[3] * 0.5
+    scx = sib_roi[0] + sib_roi[2] * 0.5
+    scy = sib_roi[1] + sib_roi[3] * 0.5
+    entry: dict[str, Any] = {
+        "dx_milli": max(-1000, min(1000, int(round(scx - tcx)))),
+        "dy_milli": max(-1000, min(1000, int(round(scy - tcy)))),
+    }
+    if role:
+        entry["role"] = str(role)
+    if label:
+        entry["label"] = str(label)
+    if dhash:
+        entry["dhash"] = str(dhash)
+    return entry
+
+
+def _decode_frame_to_rgb(
+    *,
+    frame_rgb: tuple[int, int, bytes] | None = None,
+    image_bytes: bytes | None = None,
+) -> tuple[int, int, bytes] | None:
+    if (
+        frame_rgb is not None
+        and isinstance(frame_rgb, (tuple, list))
+        and len(frame_rgb) == 3
+        and type(frame_rgb[0]) is int
+        and type(frame_rgb[1]) is int
+        and isinstance(frame_rgb[2], (bytes, bytearray))
+    ):
+        w, h, raw = int(frame_rgb[0]), int(frame_rgb[1]), bytes(frame_rgb[2])
+        if w > 0 and h > 0 and len(raw) == w * h * 3:
+            return (w, h, raw)
+    if isinstance(image_bytes, (bytes, bytearray)) and len(image_bytes) > 0:
+        raw_bytes = bytes(image_bytes)
+        if _load_png_rgb is not None and raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+            try:
+                try:
+                    decoded = _load_png_rgb(raw_bytes, force_stdlib=True)
+                except Exception:
+                    decoded = _load_png_rgb(raw_bytes)
+                if (
+                    isinstance(decoded, (tuple, list))
+                    and len(decoded) == 3
+                    and int(decoded[0]) > 0
+                    and int(decoded[1]) > 0
+                ):
+                    return (int(decoded[0]), int(decoded[1]), bytes(decoded[2]))
+            except Exception:
+                return None
+        try:
+            from fractalpus.cul import grounding_cascade as _gc
+
+            decode_fn = getattr(_gc, "decode_image_rgb", None)
+            if callable(decode_fn):
+                decoded = decode_fn(raw_bytes)
+                if (
+                    isinstance(decoded, (tuple, list))
+                    and len(decoded) == 3
+                    and int(decoded[0]) > 0
+                    and int(decoded[1]) > 0
+                ):
+                    return (int(decoded[0]), int(decoded[1]), bytes(decoded[2]))
+        except Exception:
+            return None
+    return None
+
+
+def compute_anchor_ring_fingerprints(
+    bbox: Sequence[int | float],
+    *,
+    frame_rgb: tuple[int, int, bytes] | None = None,
+    image_bytes: bytes | None = None,
+    siblings: Sequence[Mapping[str, Any]] | None = None,
+    outer_scale: float = 2.0,
+) -> dict[str, Any]:
+    """Compute multi-scale inner+outer 64-bit dHash ring & normalized sibling offsets."""
+    decoded = _decode_frame_to_rgb(frame_rgb=frame_rgb, image_bytes=image_bytes)
+    if decoded is None:
+        return {}
+    width, height, rgb = decoded
+    inner_bbox = _clamp_bbox_px(bbox, width, height)
+    outer_bbox = _expand_outer_ring_bbox(inner_bbox, width, height, outer_scale=outer_scale)
+    inner_hash = _dhash_64_hex_from_rgb(width, height, rgb, inner_bbox)
+    outer_hash = _dhash_64_hex_from_rgb(width, height, rgb, outer_bbox)
+    roi_norm = _bbox_to_roi_norm_milli(inner_bbox, width, height)
+
+    sib_offsets: list[dict[str, Any]] = []
+    for sib in (siblings or ()):
+        if not isinstance(sib, Mapping):
+            continue
+        sib_bbox = sib.get("bbox")
+        sib_roi = sib.get("roi_norm_milli")
+        if isinstance(sib_bbox, (list, tuple)) and len(sib_bbox) == 4:
+            sib_roi_norm = _bbox_to_roi_norm_milli(sib_bbox, width, height)
+            sib_hash = _dhash_64_hex_from_rgb(width, height, rgb, sib_bbox)
+        elif isinstance(sib_roi, (list, tuple)) and len(sib_roi) == 4:
+            sib_roi_norm = tuple(int(v) for v in sib_roi)  # type: ignore[assignment]
+            sib_hash = str(sib.get("dhash") or "")
+        else:
+            continue
+        sib_offsets.append(
+            _compute_sibling_offset_entry(
+                roi_norm,
+                sib_roi_norm,
+                role=str(sib.get("role") or ""),
+                label=str(sib.get("label") or sib.get("name") or ""),
+                dhash=sib_hash,
+            )
+        )
+
+    return {
+        "inner_ring_dhash": inner_hash,
+        "outer_ring_dhash": outer_hash,
+        "pixel_hash_anchor": inner_hash,
+        "roi_norm_milli": roi_norm,
+        "sibling_offsets": _validate_sibling_offsets(sib_offsets),
+    }
+
+
+def populate_desktop_anchor_ring(
+    anchor: DesktopAnchor,
+    *,
+    bbox: Sequence[int | float] | None = None,
+    frame_rgb: tuple[int, int, bytes] | None = None,
+    image_bytes: bytes | None = None,
+    siblings: Sequence[Mapping[str, Any]] | None = None,
+    outer_scale: float = 2.0,
+    overwrite: bool = False,
+) -> bool:
+    """Populate multi-scale visual-anchor ring fields on ``anchor`` in-place.
+
+    Returns True if any ring field was populated or updated.
+    """
+    decoded = _decode_frame_to_rgb(frame_rgb=frame_rgb, image_bytes=image_bytes)
+    if decoded is None:
+        return False
+    width, height, _rgb = decoded
+    resolved_bbox: Sequence[int | float] | None = bbox
+    if resolved_bbox is None and anchor.roi_norm_milli is not None:
+        resolved_bbox = _roi_norm_milli_to_bbox(anchor.roi_norm_milli, width, height)
+    if resolved_bbox is None or len(resolved_bbox) != 4:
+        return False
+
+    fp = compute_anchor_ring_fingerprints(
+        resolved_bbox,
+        frame_rgb=decoded,
+        siblings=siblings,
+        outer_scale=outer_scale,
+    )
+    if not fp:
+        return False
+
+    changed = False
+    if overwrite or not anchor.inner_ring_dhash:
+        anchor.inner_ring_dhash = fp["inner_ring_dhash"]
+        changed = True
+    if overwrite or not anchor.outer_ring_dhash:
+        anchor.outer_ring_dhash = fp["outer_ring_dhash"]
+        changed = True
+    if overwrite or not anchor.pixel_hash_anchor:
+        anchor.pixel_hash_anchor = fp["pixel_hash_anchor"]
+        changed = True
+    if overwrite or anchor.roi_norm_milli is None:
+        anchor.roi_norm_milli = fp["roi_norm_milli"]
+        changed = True
+    if fp["sibling_offsets"] and (overwrite or not anchor.sibling_offsets):
+        anchor.sibling_offsets = fp["sibling_offsets"]
+        changed = True
+    return changed
+
+
+def _roi_iou(a: Sequence[int], b: Sequence[int]) -> float:
+    ax, ay, aw, ah = float(a[0]), float(a[1]), float(a[2]), float(a[3])
+    bx, by, bw, bh = float(b[0]), float(b[1]), float(b[2]), float(b[3])
+    ix0 = max(ax, bx)
+    iy0 = max(ay, by)
+    ix1 = min(ax + aw, bx + bw)
+    iy1 = min(ay + ah, by + bh)
+    iw = ix1 - ix0
+    ih = iy1 - iy0
+    if iw <= 0.0 or ih <= 0.0:
+        return 0.0
+    inter = iw * ih
+    union = aw * ah + bw * bh - inter
+    return inter / union if union > 0.0 else 0.0
+
+
+def _score_sibling_consistency(
+    expected_offsets: Sequence[Mapping[str, Any]],
+    observed_offsets: Sequence[Mapping[str, Any]],
+    tolerance_milli: int = DEFAULT_ANCHOR_RING_SIBLING_TOLERANCE_MILLI,
+) -> float:
+    if not expected_offsets:
+        return 1.0
+    if not observed_offsets:
+        return 0.0
+    matched = 0.0
+    tol = max(1.0, float(tolerance_milli))
+    for exp in expected_offsets:
+        ex = float(exp.get("dx_milli", 0))
+        ey = float(exp.get("dy_milli", 0))
+        exp_role = str(exp.get("role") or "").strip().lower()
+        exp_hash = str(exp.get("dhash") or "").strip().lower()
+        best_match = 0.0
+        for obs in observed_offsets:
+            ox = float(obs.get("dx_milli", 0))
+            oy = float(obs.get("dy_milli", 0))
+            dist = math.hypot(ox - ex, oy - ey)
+            if dist > tol:
+                continue
+            obs_role = str(obs.get("role") or "").strip().lower()
+            if exp_role and obs_role and exp_role != obs_role:
+                continue
+            pos_score = max(0.0, 1.0 - (dist / tol) * 0.4)
+            obs_hash = str(obs.get("dhash") or "").strip().lower()
+            if exp_hash and obs_hash:
+                h_dist = compute_dhash_hamming(exp_hash, obs_hash)
+                if h_dist > 20:
+                    continue
+                hash_sim = 1.0 - (h_dist / 64.0)
+                score = 0.55 * pos_score + 0.45 * hash_sim
+            else:
+                score = pos_score
+            if score > best_match:
+                best_match = score
+        matched += best_match
+    return matched / len(expected_offsets)
+
+
+def match_anchor_ring_candidates(
+    anchor: DesktopAnchor,
+    *,
+    candidates: Sequence[Mapping[str, Any]] | None = None,
+    frame_rgb: tuple[int, int, bytes] | None = None,
+    image_bytes: bytes | None = None,
+    observed_siblings: Sequence[Mapping[str, Any]] | None = None,
+    min_confidence: float = DEFAULT_ANCHOR_RING_MIN_CONFIDENCE,
+    inner_max_hamming: int = DEFAULT_ANCHOR_RING_INNER_MAX_HAMMING,
+    outer_max_hamming: int = DEFAULT_ANCHOR_RING_OUTER_MAX_HAMMING,
+    sibling_tolerance_milli: int = DEFAULT_ANCHOR_RING_SIBLING_TOLERANCE_MILLI,
+    ambiguity_margin: float = 0.04,
+    outer_scale: float = 2.0,
+) -> dict[str, Any]:
+    """Match a ``DesktopAnchor`` multi-scale ring locally at $0 token cost.
+
+    Supports both fast candidate-region lists and pure-stdlib multi-scale
+    coarse-to-fine sliding-window search over RGB/PNG frames. Strictly rejects
+    wrong/distractor targets and ambiguous duplicate hits.
+    """
+    t0 = time.perf_counter()
+    target_inner = (anchor.inner_ring_dhash or anchor.pixel_hash_anchor or "").strip().lower()
+    target_outer = (anchor.outer_ring_dhash or "").strip().lower()
+
+    if not target_inner:
+        return {
+            "hit": False,
+            "confidence": 0.0,
+            "reason": "missing_inner_ring_dhash",
+            "candidate_count": 0,
+            "latency_ms": (time.perf_counter() - t0) * 1000.0,
+        }
+
+    decoded = _decode_frame_to_rgb(frame_rgb=frame_rgb, image_bytes=image_bytes)
+    width, height = (decoded[0], decoded[1]) if decoded is not None else (0, 0)
+    rgb = decoded[2] if decoded is not None else b""
+
+    eval_candidates: list[dict[str, Any]] = []
+
+    if candidates:
+        for cand in candidates:
+            if not isinstance(cand, Mapping):
+                continue
+            cand_roi_raw = cand.get("roi_norm_milli")
+            cand_bbox_raw = cand.get("bbox")
+            if isinstance(cand_bbox_raw, (list, tuple)) and len(cand_bbox_raw) == 4:
+                c_bbox: tuple[int, int, int, int] | None = (
+                    int(cand_bbox_raw[0]),
+                    int(cand_bbox_raw[1]),
+                    int(cand_bbox_raw[2]),
+                    int(cand_bbox_raw[3]),
+                )
+                if width > 0 and height > 0:
+                    c_roi = _bbox_to_roi_norm_milli(c_bbox, width, height)
+                elif isinstance(cand_roi_raw, (list, tuple)) and len(cand_roi_raw) == 4:
+                    c_roi = (int(cand_roi_raw[0]), int(cand_roi_raw[1]), int(cand_roi_raw[2]), int(cand_roi_raw[3]))
+                else:
+                    c_roi = (0, 0, 0, 0)
+            elif isinstance(cand_roi_raw, (list, tuple)) and len(cand_roi_raw) == 4:
+                c_roi = (int(cand_roi_raw[0]), int(cand_roi_raw[1]), int(cand_roi_raw[2]), int(cand_roi_raw[3]))
+                c_bbox = _roi_norm_milli_to_bbox(c_roi, width, height) if (width > 0 and height > 0) else None
+            else:
+                continue
+
+            c_inner = str(
+                cand.get("inner_ring_dhash")
+                or cand.get("dhash")
+                or cand.get("pixel_hash")
+                or ""
+            ).strip().lower()
+            c_outer = str(cand.get("outer_ring_dhash") or "").strip().lower()
+            if not c_inner and decoded is not None and c_bbox is not None:
+                c_inner = _dhash_64_hex_from_rgb(width, height, rgb, c_bbox, fast_point_sample=True)
+            if not c_outer and target_outer and decoded is not None and c_bbox is not None:
+                o_bbox = _expand_outer_ring_bbox(c_bbox, width, height, outer_scale=outer_scale)
+                c_outer = _dhash_64_hex_from_rgb(width, height, rgb, o_bbox, fast_point_sample=True)
+
+            cand_sib_offsets = cand.get("sibling_offsets")
+            if not isinstance(cand_sib_offsets, (list, tuple)):
+                sib_source = cand.get("siblings")
+                if not isinstance(sib_source, (list, tuple)):
+                    sib_source = observed_siblings
+                if isinstance(sib_source, (list, tuple)):
+                    computed_sibs: list[dict[str, Any]] = []
+                    for sib in sib_source:
+                        if not isinstance(sib, Mapping):
+                            continue
+                        if isinstance(sib.get("roi_norm_milli"), (list, tuple)) and len(sib["roi_norm_milli"]) == 4:
+                            sr = sib["roi_norm_milli"]
+                        elif isinstance(sib.get("bbox"), (list, tuple)) and len(sib["bbox"]) == 4 and width > 0 and height > 0:
+                            sr = _bbox_to_roi_norm_milli(sib["bbox"], width, height)
+                        else:
+                            continue
+                        if _roi_iou(c_roi, sr) > 0.5:
+                            continue
+                        computed_sibs.append(
+                            _compute_sibling_offset_entry(
+                                c_roi,
+                                sr,
+                                role=str(sib.get("role") or ""),
+                                label=str(sib.get("label") or sib.get("name") or ""),
+                                dhash=str(sib.get("dhash") or sib.get("inner_ring_dhash") or ""),
+                            )
+                        )
+                    cand_sib_offsets = computed_sibs
+                else:
+                    cand_sib_offsets = []
+
+            eval_candidates.append(
+                {
+                    "roi_norm_milli": c_roi,
+                    "bbox": c_bbox,
+                    "inner_ring_dhash": c_inner,
+                    "outer_ring_dhash": c_outer,
+                    "sibling_offsets": cand_sib_offsets,
+                    "label": str(cand.get("label") or cand.get("name") or ""),
+                }
+            )
+    elif decoded is not None and anchor.roi_norm_milli is not None:
+        base_bbox = _roi_norm_milli_to_bbox(anchor.roi_norm_milli, width, height)
+        bx, by, bw, bh = base_bbox
+        cx0 = bx + bw * 0.5
+        cy0 = by + bh * 0.5
+        search_rx = max(int(round(width * 0.22)), bw * 2)
+        search_ry = max(int(round(height * 0.22)), bh * 2)
+        step_x = max(8, bw // 3)
+        step_y = max(8, bh // 3)
+        scales = (0.85, 1.0, 1.15)
+        stride = width * 3
+        try:
+            target_inner_int = int(target_inner, 16)
+        except ValueError:
+            target_inner_int = -1
+        try:
+            target_outer_int = int(target_outer, 16) if target_outer else -1
+        except ValueError:
+            target_outer_int = -1
+
+        coarse_hits: list[tuple[int, tuple[int, int, int, int], int]] = []
+        coarse_limit = inner_max_hamming + 4
+        if target_inner_int >= 0:
+            target_rows = tuple((target_inner_int >> (r * 8)) & 0xFF for r in range(8))
+            for sc in scales:
+                sw = max(8, min(width, int(round(bw * sc))))
+                sh = max(8, min(height, int(round(bh * sc))))
+                x_min = max(0, int(round(cx0 - search_rx - sw * 0.5)))
+                x_max = min(max(0, width - sw), int(round(cx0 + search_rx - sw * 0.5)))
+                y_min = max(0, int(round(cy0 - search_ry - sh * 0.5)))
+                y_max = min(max(0, height - sh), int(round(cy0 + search_ry - sh * 0.5)))
+                dx_offs = tuple(((2 * c + 1) * sw // 18) * 3 for c in range(9))
+                dy_offs = tuple(((2 * r + 1) * sh // 16) * stride for r in range(8))
+                for y in range(y_min, y_max + 1, step_y):
+                    row_base = y * stride
+                    for x in range(x_min, x_max + 1, step_x):
+                        d_in, h_int = _dhash_64_coarse_match_fast(
+                            rgb,
+                            row_base + x * 3,
+                            dx_offs,
+                            dy_offs,
+                            target_rows,
+                            coarse_limit,
+                        )
+                        if d_in <= coarse_limit:
+                            coarse_hits.append((d_in, (x, y, sw, sh), h_int))
+
+        coarse_hits.sort(key=lambda item: item[0])
+        top_coarse = coarse_hits[:6]
+
+        # Fine local refinement around the top coarse windows using fast point sampling.
+        seen_wins: set[tuple[int, int, int, int]] = set()
+        fine_step_x = max(3, step_x // 3)
+        fine_step_y = max(3, step_y // 3)
+        refined: list[tuple[int, int, tuple[int, int, int, int], int, int]] = []
+        for _d, (cx, cy, cw, ch), _h in top_coarse[:4]:
+            for dy in (-fine_step_y, 0, fine_step_y):
+                for dx in (-fine_step_x, 0, fine_step_x):
+                    fx = max(0, min(width - cw, cx + dx))
+                    fy = max(0, min(height - ch, cy + dy))
+                    win = (fx, fy, cw, ch)
+                    if win in seen_wins:
+                        continue
+                    seen_wins.add(win)
+                    h_int = _dhash_64_int_from_rgb_fast(stride, rgb, fx, fy, cw, ch)
+                    d_in = ((target_inner_int ^ h_int) & _MASK_64).bit_count()
+                    o_int = 0
+                    d_out = 0
+                    if target_outer_int >= 0:
+                        o_win = _expand_outer_ring_bbox(
+                            win, width, height, outer_scale=outer_scale
+                        )
+                        o_int = _dhash_64_int_from_rgb_fast(
+                            stride, rgb, o_win[0], o_win[1], o_win[2], o_win[3]
+                        )
+                        d_out = ((target_outer_int ^ o_int) & _MASK_64).bit_count()
+                    refined.append((d_in * 2 + d_out, d_in, win, h_int, o_int))
+        refined.sort(key=lambda item: (item[0], item[1]))
+
+        for _score, _d, win, h_int, o_int in refined[:6]:
+            c_inner = f"{h_int:016x}"
+            c_outer = f"{o_int:016x}" if target_outer_int >= 0 else ""
+            c_roi = _bbox_to_roi_norm_milli(win, width, height)
+            cand_sibs: list[dict[str, Any]] = []
+            if observed_siblings:
+                for sib in observed_siblings:
+                    if not isinstance(sib, Mapping):
+                        continue
+                    if isinstance(sib.get("bbox"), (list, tuple)) and len(sib["bbox"]) == 4:
+                        sr = _bbox_to_roi_norm_milli(sib["bbox"], width, height)
+                    elif isinstance(sib.get("roi_norm_milli"), (list, tuple)) and len(sib["roi_norm_milli"]) == 4:
+                        sr = sib["roi_norm_milli"]
+                    else:
+                        continue
+                    if _roi_iou(c_roi, sr) > 0.5:
+                        continue
+                    cand_sibs.append(
+                        _compute_sibling_offset_entry(
+                            c_roi,
+                            sr,
+                            role=str(sib.get("role") or ""),
+                            label=str(sib.get("label") or sib.get("name") or ""),
+                            dhash=str(sib.get("dhash") or ""),
+                        )
+                    )
+            eval_candidates.append(
+                {
+                    "roi_norm_milli": c_roi,
+                    "bbox": win,
+                    "inner_ring_dhash": c_inner,
+                    "outer_ring_dhash": c_outer,
+                    "sibling_offsets": cand_sibs,
+                    "label": "",
+                }
+            )
+
+    if not eval_candidates:
+        return {
+            "hit": False,
+            "confidence": 0.0,
+            "reason": "no_local_candidates_within_threshold",
+            "candidate_count": 0,
+            "latency_ms": (time.perf_counter() - t0) * 1000.0,
+        }
+
+    scored: list[dict[str, Any]] = []
+    for cand in eval_candidates:
+        c_inner = cand["inner_ring_dhash"]
+        if not c_inner:
+            continue
+        inner_hamming = compute_dhash_hamming(target_inner, c_inner)
+        if inner_hamming > inner_max_hamming:
+            continue
+        inner_sim = 1.0 - (inner_hamming / 64.0)
+
+        outer_hamming: int | None = None
+        outer_sim: float | None = None
+        if target_outer and cand["outer_ring_dhash"]:
+            outer_hamming = compute_dhash_hamming(target_outer, cand["outer_ring_dhash"])
+            if outer_hamming > outer_max_hamming:
+                continue
+            outer_sim = 1.0 - (outer_hamming / 64.0)
+
+        has_sib_evidence = bool(anchor.sibling_offsets and cand["sibling_offsets"])
+        sib_score: float | None = None
+        if has_sib_evidence:
+            sib_score = _score_sibling_consistency(
+                anchor.sibling_offsets,
+                cand["sibling_offsets"],
+                tolerance_milli=sibling_tolerance_milli,
+            )
+            if sib_score < 0.5:
+                continue
+
+        # Weighted multi-scale confidence score.
+        if outer_sim is not None and sib_score is not None:
+            conf = 0.50 * inner_sim + 0.25 * outer_sim + 0.25 * sib_score
+        elif outer_sim is not None:
+            conf = 0.65 * inner_sim + 0.35 * outer_sim
+        elif sib_score is not None:
+            conf = 0.65 * inner_sim + 0.35 * sib_score
+        else:
+            conf = inner_sim
+
+        scored.append(
+            {
+                **cand,
+                "inner_hamming": inner_hamming,
+                "outer_hamming": outer_hamming,
+                "inner_similarity": inner_sim,
+                "outer_similarity": outer_sim,
+                "sibling_consistency": sib_score,
+                "confidence": conf,
+            }
+        )
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    if not scored:
+        return {
+            "hit": False,
+            "confidence": 0.0,
+            "reason": "all_candidates_rejected_by_ring_gates",
+            "candidate_count": len(eval_candidates),
+            "latency_ms": elapsed_ms,
+        }
+
+    scored.sort(key=lambda item: item["confidence"], reverse=True)
+    best = scored[0]
+    if best["confidence"] < min_confidence:
+        return {
+            "hit": False,
+            "confidence": float(best["confidence"]),
+            "reason": f"confidence_below_threshold:{best['confidence']:.4f}<{min_confidence:.4f}",
+            "candidate_count": len(eval_candidates),
+            "latency_ms": elapsed_ms,
+        }
+
+    # Ambiguity guard: reject when a spatially distinct runner-up matches nearly identically.
+    for other in scored[1:]:
+        if _roi_iou(best["roi_norm_milli"], other["roi_norm_milli"]) < 0.3:
+            if (best["confidence"] - other["confidence"]) < ambiguity_margin:
+                return {
+                    "hit": False,
+                    "confidence": float(best["confidence"]),
+                    "reason": "ambiguous_distractor_candidate",
+                    "candidate_count": len(eval_candidates),
+                    "latency_ms": elapsed_ms,
+                }
+            break
+
+    roi = best["roi_norm_milli"]
+    bbox = best["bbox"]
+    center: tuple[int, int] | None = None
+    if bbox is not None:
+        center = (bbox[0] + bbox[2] // 2, bbox[1] + bbox[3] // 2)
+
+    return {
+        "hit": True,
+        "confidence": float(best["confidence"]),
+        "roi_norm_milli": roi,
+        "bbox": bbox,
+        "center": center,
+        "inner_ring_dhash": best["inner_ring_dhash"],
+        "outer_ring_dhash": best["outer_ring_dhash"],
+        "inner_hamming": best["inner_hamming"],
+        "outer_hamming": best["outer_hamming"],
+        "inner_similarity": float(best["inner_similarity"]),
+        "outer_similarity": float(best["outer_similarity"]) if best["outer_similarity"] is not None else None,
+        "sibling_consistency": float(best["sibling_consistency"]) if best["sibling_consistency"] is not None else None,
+        "candidate_count": len(eval_candidates),
+        "tokens_used": 0,
+        "estimated_cost_usd": 0.0,
+        "resolver_kind": LOCAL_ANCHOR_RING_RESOLVER_KIND,
+        "latency_ms": elapsed_ms,
+        "reason": "local_anchor_ring_healed",
+    }
+
+
+def resolve_local_anchor_ring_drift(
+    signal: DriftSignal,
+    step: TrajectoryStep,
+    playbook: CompiledPlaybook,
+    *,
+    frame_rgb: tuple[int, int, bytes] | None = None,
+    image_bytes: bytes | None = None,
+    min_confidence: float = DEFAULT_ANCHOR_RING_MIN_CONFIDENCE,
+    inner_max_hamming: int = DEFAULT_ANCHOR_RING_INNER_MAX_HAMMING,
+    outer_max_hamming: int = DEFAULT_ANCHOR_RING_OUTER_MAX_HAMMING,
+    sibling_tolerance_milli: int = DEFAULT_ANCHOR_RING_SIBLING_TOLERANCE_MILLI,
+    resolver_name: str = "local_anchor_ring_drift_resolver",
+) -> DriftResolution | None:
+    """Attempt a $0, <40ms local multi-scale anchor-ring drift self-heal.
+
+    Returns a resolved ``DriftResolution`` with ``tokens_used == 0``,
+    ``estimated_cost_usd == 0.0``, and ``resolver_kind == "local_anchor_ring"``
+    when local confidence passes strict false-positive gates; otherwise returns
+    ``None`` so the caller escalates to hosted Jev Vision.
+    """
+    if step.sensitive_redacted:
+        return None
+    anchor = step.desktop_anchor
+    if anchor is None or not anchor.has_anchor_ring():
+        return None
+
+    observed = signal.observed_state if isinstance(signal.observed_state, Mapping) else {}
+    obs_candidates = observed.get("candidate_regions")
+    if obs_candidates is None:
+        obs_candidates = observed.get("candidates")
+    obs_siblings = observed.get("observed_siblings")
+    if obs_siblings is None:
+        obs_siblings = observed.get("siblings")
+    obs_frame_rgb = frame_rgb if frame_rgb is not None else observed.get("frame_rgb")
+    obs_image_bytes = (
+        image_bytes
+        if image_bytes is not None
+        else (observed.get("image_bytes") or observed.get("screenshot_bytes"))
+    )
+
+    if not obs_candidates and obs_frame_rgb is None and not obs_image_bytes:
+        return None
+
+    match = match_anchor_ring_candidates(
+        anchor,
+        candidates=obs_candidates if isinstance(obs_candidates, (list, tuple)) else None,
+        frame_rgb=obs_frame_rgb,  # type: ignore[arg-type]
+        image_bytes=obs_image_bytes if isinstance(obs_image_bytes, (bytes, bytearray)) else None,
+        observed_siblings=obs_siblings if isinstance(obs_siblings, (list, tuple)) else None,
+        min_confidence=min_confidence,
+        inner_max_hamming=inner_max_hamming,
+        outer_max_hamming=outer_max_hamming,
+        sibling_tolerance_milli=sibling_tolerance_milli,
+    )
+    if not match.get("hit"):
+        return None
+
+    patch: dict[str, Any] = {"roi_norm_milli": match["roi_norm_milli"]}
+    if match.get("inner_ring_dhash"):
+        patch["inner_ring_dhash"] = match["inner_ring_dhash"]
+    if match.get("outer_ring_dhash"):
+        patch["outer_ring_dhash"] = match["outer_ring_dhash"]
+
+    patched_step, patch_diff = _apply_anchor_patch(step, patch)
+    recovered_grounding: dict[str, Any] = {"roi_norm_milli": list(match["roi_norm_milli"])}
+    if match.get("bbox") is not None:
+        norm_bbox = list(match["bbox"])
+        patch_diff["bbox"] = {"old": None, "new": norm_bbox}
+        recovered_grounding["bbox"] = norm_bbox
+    if match.get("center") is not None:
+        norm_center = list(match["center"])
+        patch_diff["center"] = {"old": None, "new": norm_center}
+        recovered_grounding["center"] = norm_center
+    patched_step.metadata["recovered_grounding"] = recovered_grounding
+
+    latency_ms = float(match["latency_ms"])
+    receipt_sha256 = _sha256_hex(
+        _canonical_json(
+            {
+                "confidence": round(float(match["confidence"]), 6),
+                "inner_hamming": match["inner_hamming"],
+                "outer_hamming": match["outer_hamming"],
+                "patch_diff": patch_diff,
+                "playbook_id": playbook.playbook_id,
+                "resolver_kind": LOCAL_ANCHOR_RING_RESOLVER_KIND,
+                "step_index": step.step_index,
+            }
+        )
+    )
+    grounding_receipt = {
+        "resolved": True,
+        "tier_used": LOCAL_ANCHOR_RING_RESOLVER_KIND,
+        "resolver_kind": LOCAL_ANCHOR_RING_RESOLVER_KIND,
+        "execution_kind": LOCAL_ANCHOR_RING_RESOLVER_KIND,
+        "model_id": "",
+        "tokens_used": 0,
+        "estimated_cost_usd": 0.0,
+        "cost_usd_est": 0.0,
+        "latency_ms": latency_ms,
+        "confidence": float(match["confidence"]),
+        "inner_hamming": match["inner_hamming"],
+        "outer_hamming": match["outer_hamming"],
+        "inner_similarity": match["inner_similarity"],
+        "outer_similarity": match["outer_similarity"],
+        "sibling_consistency": match["sibling_consistency"],
+        "candidate_count": match["candidate_count"],
+        "roi_norm_milli": list(match["roi_norm_milli"]),
+        "bbox": list(match["bbox"]) if match.get("bbox") is not None else None,
+        "center": list(match["center"]) if match.get("center") is not None else None,
+        "receipt_sha256": receipt_sha256,
+        "reason": "local_anchor_ring_healed",
+    }
+    heal_provenance = HealProvenanceReceipt(
+        heal_id=f"heal-{uuid.uuid4().hex[:12]}",
+        playbook_id=playbook.playbook_id,
+        old_version=playbook.version,
+        new_version=playbook.version + 1,
+        old_playbook_sha256=playbook.playbook_sha256,
+        new_playbook_sha256="",
+        drifted_step_index=step.step_index,
+        drift_kind=signal.drift_kind,
+        drift_reason=signal.reason,
+        patch_diff=copy.deepcopy(patch_diff),
+        resolver_name=resolver_name,
+        resolver_kind=LOCAL_ANCHOR_RING_RESOLVER_KIND,
+        model_id="",
+        jev_call_id="",
+        jev_receipt_sha256=receipt_sha256,
+        heal_latency_ms=latency_ms,
+        heal_tokens_used=0,
+        heal_cost_usd=0.0,
+        postconditions_reverified=False,
+        healed_at_utc=_utc_now_iso(),
+    )
+    return DriftResolution(
+        resolved=True,
+        patched_step=patched_step,
+        patch_diff=patch_diff,
+        resolver_name=resolver_name,
+        resolver_kind=LOCAL_ANCHOR_RING_RESOLVER_KIND,
+        model_id="",
+        latency_ms=latency_ms,
+        tokens_used=0,
+        estimated_cost_usd=0.0,
+        jev_call_id="",
+        jev_receipt_sha256=receipt_sha256,
+        reason="local_anchor_ring_healed",
+        tier_used=LOCAL_ANCHOR_RING_RESOLVER_KIND,
+        grounding_receipt=grounding_receipt,
+        heal_provenance=heal_provenance,
+    )
+
+
 def normalize_trajectory(trajectory: ActionTrajectory) -> ActionTrajectory:
     """Return a normalized, validated, redacted copy of ``trajectory``."""
     norm = copy.deepcopy(trajectory)
@@ -1630,9 +2673,23 @@ def normalize_trajectory(trajectory: ActionTrajectory) -> ActionTrajectory:
             step.desktop_anchor.window_title_pattern = _redact_string(step.desktop_anchor.window_title_pattern)
             if step.sensitive_redacted:
                 step.desktop_anchor.pixel_hash_anchor = ""
+                step.desktop_anchor.inner_ring_dhash = ""
+                step.desktop_anchor.outer_ring_dhash = ""
+                step.desktop_anchor.sibling_offsets = _redact_sibling_offsets(
+                    step.desktop_anchor.sibling_offsets
+                )
             else:
                 step.desktop_anchor.pixel_hash_anchor = _validate_pixel_hash_anchor(
                     step.desktop_anchor.pixel_hash_anchor
+                )
+                step.desktop_anchor.inner_ring_dhash = _validate_pixel_hash_anchor(
+                    step.desktop_anchor.inner_ring_dhash
+                )
+                step.desktop_anchor.outer_ring_dhash = _validate_pixel_hash_anchor(
+                    step.desktop_anchor.outer_ring_dhash
+                )
+                step.desktop_anchor.sibling_offsets = _validate_sibling_offsets(
+                    step.desktop_anchor.sibling_offsets
                 )
 
         if step.browser_anchor is not None:
@@ -3298,12 +4355,22 @@ class GroundingCascadeDriftResolver:
         screenshot_provider: Callable[..., Any] | None = None,
         vision_handler: Callable[..., Any] | None = None,
         resolver_name: str = "grounding_cascade_drift_resolver",
+        enable_local_anchor_ring: bool = True,
+        anchor_ring_min_confidence: float = DEFAULT_ANCHOR_RING_MIN_CONFIDENCE,
+        anchor_ring_inner_max_hamming: int = DEFAULT_ANCHOR_RING_INNER_MAX_HAMMING,
+        anchor_ring_outer_max_hamming: int = DEFAULT_ANCHOR_RING_OUTER_MAX_HAMMING,
+        anchor_ring_sibling_tolerance_milli: int = DEFAULT_ANCHOR_RING_SIBLING_TOLERANCE_MILLI,
     ) -> None:
         self._cascade = cascade
         self._ax_nodes_provider = ax_nodes_provider
         self._screenshot_provider = screenshot_provider
         self._vision_handler = vision_handler
         self.resolver_name = str(resolver_name)
+        self.enable_local_anchor_ring = bool(enable_local_anchor_ring)
+        self.anchor_ring_min_confidence = float(anchor_ring_min_confidence)
+        self.anchor_ring_inner_max_hamming = int(anchor_ring_inner_max_hamming)
+        self.anchor_ring_outer_max_hamming = int(anchor_ring_outer_max_hamming)
+        self.anchor_ring_sibling_tolerance_milli = int(anchor_ring_sibling_tolerance_milli)
 
     def _build_target(
         self,
@@ -3470,6 +4537,33 @@ class GroundingCascadeDriftResolver:
                 reason="blocked_sensitive_redacted",
             )
 
+        observed = signal.observed_state if isinstance(signal.observed_state, Mapping) else {}
+        image_bytes = observed.get("image_bytes")
+        if image_bytes is None:
+            image_bytes = observed.get("screenshot_bytes")
+        if image_bytes is None:
+            image_bytes = _invoke_provider(self._screenshot_provider, signal, step)
+
+        # $0 <40ms local multi-scale visual-anchor ring self-healer BEFORE escalating to hosted Jev.
+        if (
+            self.enable_local_anchor_ring
+            and step.desktop_anchor is not None
+            and step.desktop_anchor.has_anchor_ring()
+        ):
+            ring_resolution = resolve_local_anchor_ring_drift(
+                signal,
+                step,
+                playbook,
+                image_bytes=image_bytes if isinstance(image_bytes, (bytes, bytearray)) else None,
+                min_confidence=self.anchor_ring_min_confidence,
+                inner_max_hamming=self.anchor_ring_inner_max_hamming,
+                outer_max_hamming=self.anchor_ring_outer_max_hamming,
+                sibling_tolerance_milli=self.anchor_ring_sibling_tolerance_milli,
+                resolver_name=self.resolver_name,
+            )
+            if ring_resolution is not None and ring_resolution.resolved:
+                return ring_resolution
+
         cascade, err_resolution = self._resolve_cascade(cascade_cls, import_exc, exec_kind_local)
         if err_resolution is not None or cascade is None:
             return err_resolution or DriftResolution(
@@ -3482,16 +4576,9 @@ class GroundingCascadeDriftResolver:
 
         target = self._build_target(target_cls, signal, step, playbook)
 
-        observed = signal.observed_state if isinstance(signal.observed_state, Mapping) else {}
         ax_nodes = observed.get("ax_nodes")
         if ax_nodes is None:
             ax_nodes = _invoke_provider(self._ax_nodes_provider, signal, step)
-
-        image_bytes = observed.get("image_bytes")
-        if image_bytes is None:
-            image_bytes = observed.get("screenshot_bytes")
-        if image_bytes is None:
-            image_bytes = _invoke_provider(self._screenshot_provider, signal, step)
 
         is_visual_drift = (
             signal.drift_kind in {"pixel_hash_delta", "visual_drift"}
@@ -4173,10 +5260,30 @@ class ProceduralCerebellumEngine:
                 continue
 
             drift_signals.append(signal.to_dict())
-            if not auto_heal or active_resolver is None:
+            if not auto_heal:
                 return _fail_receipt(signal.reason), playbook, None
 
-            resolution = active_resolver(signal, template_step, playbook)
+            resolution: DriftResolution | None = None
+            allow_local_ring = getattr(active_resolver, "enable_local_anchor_ring", True)
+            if (
+                allow_local_ring
+                and template_step.desktop_anchor is not None
+                and template_step.desktop_anchor.has_anchor_ring()
+            ):
+                raw_frame_rgb = result.get("frame_rgb")
+                raw_img_bytes = result.get("image_bytes") or result.get("screenshot_bytes")
+                resolution = resolve_local_anchor_ring_drift(
+                    signal,
+                    template_step,
+                    playbook,
+                    frame_rgb=raw_frame_rgb if isinstance(raw_frame_rgb, (tuple, list)) and len(raw_frame_rgb) == 3 else None,  # type: ignore[arg-type]
+                    image_bytes=bytes(raw_img_bytes) if isinstance(raw_img_bytes, (bytes, bytearray)) else None,
+                )
+
+            if resolution is None:
+                if active_resolver is None:
+                    return _fail_receipt(signal.reason), playbook, None
+                resolution = active_resolver(signal, template_step, playbook)
             if resolution is None or not resolution.resolved or resolution.patched_step is None:
                 if resolution is not None:
                     total_tokens += int(resolution.tokens_used)
@@ -4304,6 +5411,11 @@ class ProceduralCerebellumEngine:
             healed_playbook.heal_history[-1]["new_playbook_sha256"] = healed_playbook.playbook_sha256
             heal_receipt.new_playbook_sha256 = healed_playbook.playbook_sha256
 
+            heal_tier = (
+                "local_anchor_ring_heal"
+                if resolution.resolver_kind == LOCAL_ANCHOR_RING_RESOLVER_KIND
+                else "hosted_jev_vision_heal"
+            )
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             receipt = PlaybookVerificationReceipt(
                 playbook_id=healed_playbook.playbook_id,
@@ -4315,7 +5427,7 @@ class ProceduralCerebellumEngine:
                 under_50ms_sla=elapsed_ms < self.sla_ms,
                 tokens_used=total_tokens,
                 estimated_cost_usd=total_cost_usd,
-                execution_tier="hosted_jev_vision_heal",
+                execution_tier=heal_tier,
                 steps_executed=steps_executed,
                 postconditions_passed=passed,
                 postconditions_total=len(healed_playbook.postconditions),

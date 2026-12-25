@@ -37,9 +37,25 @@ PRE_PR_RECEIPT_SCHEMA_VERSION = "1.0"
 _HEX_CHARS = frozenset("0123456789abcdef")
 
 PCP_REGRESSION_TESTS = (
-    "tests/test_research_and_planning.py",
-    "tests/test_wave6_l3_config_pcp.py",
+    "tests/test_config_validation.py",
+    "tests/test_fractalpus_config_and_cli.py",
 )
+
+
+def _filter_existing_targets(repo_root: Path, targets: list[str]) -> list[str]:
+    """Filter pytest targets to paths that exist under repo_root, preserving order."""
+    existing: list[str] = []
+    seen: set[str] = set()
+    for raw in targets:
+        if not isinstance(raw, str):
+            continue
+        target = raw.strip()
+        if not target or target in seen:
+            continue
+        if (repo_root / target).exists():
+            seen.add(target)
+            existing.append(target)
+    return existing
 
 
 def parse_ci_workflow(ci_yml_path: Path) -> dict[str, Any]:
@@ -314,9 +330,14 @@ def select_tests_with_pcp_rule(
     if any(_is_pcp_level_file(f) for f in changed_files) and targets != ["tests"]:
         target_set = set(targets)
         for pcp_test in PCP_REGRESSION_TESTS:
-            target_set.add(pcp_test)
+            if (repo_root / pcp_test).exists():
+                target_set.add(pcp_test)
         targets = sorted(target_set)
-        selection["pytest_targets"] = targets
+
+    if targets != ["tests"]:
+        existing_targets = _filter_existing_targets(repo_root, targets)
+        targets = existing_targets or ["tests"]
+    selection["pytest_targets"] = targets
 
     return selection
 
@@ -370,7 +391,7 @@ def compute_dynamic_pytest_workers(repo_root: Path) -> int:
 def build_fast_gate_steps(repo_root: Path, pytest_targets: list[str]) -> list[dict[str, Any]]:
     """Build the 6-step Fast gate command sequence."""
     py = sys.executable
-    targets = pytest_targets or ["tests"]
+    targets = _filter_existing_targets(repo_root, pytest_targets) or ["tests"]
     if len(targets) == 1 and (repo_root / targets[0]).is_file():
         pytest_cmd = [py, "-m", "pytest", "-q", targets[0]]
     elif has_xdist():
@@ -406,7 +427,7 @@ def _merge_invariant_and_targets(repo_root: Path, pytest_targets: list[str]) -> 
             seen.add(inv)
             merged.append(inv)
     for target in cleaned:
-        if target not in seen:
+        if target not in seen and (repo_root / target).exists():
             seen.add(target)
             merged.append(target)
     return merged or ["tests"]
@@ -419,7 +440,7 @@ def build_pre_pr_parity_steps(
     base_ref: str = "origin/main",
     head_ref: str = "HEAD",
 ) -> list[dict[str, Any]]:
-    """Build the 7-step GitHub Actions parity pre-PR gate command sequence."""
+    """Build the 8-step GitHub Actions parity pre-PR gate command sequence."""
     py = sys.executable
     targets = _merge_invariant_and_targets(repo_root, pytest_targets)
     if has_xdist() and (len(targets) > 1 or any((repo_root / t).is_dir() for t in targets)):
@@ -489,6 +510,20 @@ def build_pre_pr_parity_steps(
         {
             "name": "guard_universal_safety_self_test",
             "command": [py, "-I", "hooks/guard_universal_safety.py", "--self-test"],
+        },
+        {
+            "name": "tdd_slop_guard",
+            "command": [
+                py,
+                "-B",
+                "-m",
+                "fractalpus.anti_sandbag_auditor",
+                "--tdd-slop-guard",
+                "--strict",
+                "--json",
+                "--diff-base",
+                base_ref,
+            ],
         },
         {"name": "pytest", "command": pytest_cmd},
     ]
@@ -1443,6 +1478,7 @@ def run_self_test() -> int:
         (tmp_root / "scripts").mkdir()
         (tmp_root / "pcp" / "levels").mkdir(parents=True)
         (tmp_root / "pcp" / "levels" / "L0.md").write_text("# L0\n", encoding="utf-8")
+        (tmp_root / "tests" / "test_other.py").write_text("", encoding="utf-8")
         for t in PCP_REGRESSION_TESTS:
             (tmp_root / t).write_text("", encoding="utf-8")
         (tmp_root / "scripts" / "ci_router.py").write_text(
@@ -1455,10 +1491,21 @@ def run_self_test() -> int:
         for pcp_test in PCP_REGRESSION_TESTS:
             assert pcp_test in sel["pytest_targets"], f"Missing PCP test {pcp_test}"
 
-        steps = build_fast_gate_steps(tmp_root, ["tests/test_research_and_planning.py"])
+        steps = build_fast_gate_steps(tmp_root, [PCP_REGRESSION_TESTS[0]])
         assert len(steps) == 6, f"Expected 6 steps, got {len(steps)}"
 
+        pre_pr_steps = build_pre_pr_parity_steps(tmp_root, [PCP_REGRESSION_TESTS[0]])
+        assert len(pre_pr_steps) == 8, f"Expected 8 pre-PR parity steps, got {len(pre_pr_steps)}"
+        assert any(s["name"] == "tdd_slop_guard" for s in pre_pr_steps), "Missing tdd_slop_guard step"
+
+        fallback_steps = build_fast_gate_steps(tmp_root, ["tests/test_nonexistent_deleted.py"])
+        assert fallback_steps[-1]["command"][-1] == "tests", (
+            f"Expected missing target fallback to 'tests', got {fallback_steps[-1]['command']}"
+        )
+
         repo_root = Path(__file__).resolve().parent.parent
+        for pcp_test in PCP_REGRESSION_TESTS:
+            assert (repo_root / pcp_test).is_file(), f"PCP regression test missing in repo: {pcp_test}"
         ci_yml = repo_root / ".github" / "workflows" / "ci.yml"
         if ci_yml.is_file():
             wf = parse_ci_workflow(ci_yml)
@@ -1666,7 +1713,7 @@ def main(argv: list[str] | None = None) -> int:
         "--pre-pr",
         dest="pre_pr_parity",
         action="store_true",
-        help="Run the 7-step GitHub Actions parity pre-PR gate (writes SHA-bound receipt on pass).",
+        help="Run the 8-step GitHub Actions parity pre-PR gate (writes SHA-bound receipt on pass).",
     )
     parser.add_argument(
         "--write-pre-pr-receipt",

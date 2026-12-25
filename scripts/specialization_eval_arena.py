@@ -1890,7 +1890,11 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--pack",
-        default="benchmarks/specialization_holdout_pack.json",
+        default=str(
+            Path(__file__).resolve().parent.parent
+            / "benchmarks"
+            / "specialization_holdout_pack.json"
+        ),
         help="Path to holdout pack JSON file",
     )
     parser.add_argument(

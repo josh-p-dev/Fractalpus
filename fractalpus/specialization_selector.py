@@ -106,14 +106,44 @@ def _fallback_locked_rewrite_jsonl(path: Path, records: Sequence[Mapping[str, An
 
 try:  # pragma: no cover - optional sibling import
     from fractalpus.storage_io import (
+        file_lock as _storage_file_lock,
         locked_append_jsonl as _locked_append_jsonl,
         locked_read_jsonl as _locked_read_jsonl,
         locked_rewrite_jsonl as _locked_rewrite_jsonl,
     )
 except ImportError:
+    _storage_file_lock = None  # type: ignore[assignment]
     _locked_append_jsonl = _fallback_locked_append_jsonl
     _locked_read_jsonl = _fallback_locked_read_jsonl
     _locked_rewrite_jsonl = _fallback_locked_rewrite_jsonl
+
+
+def _strict_locked_read_jsonl(path: Path) -> list[dict[str, Any]]:
+    """Read JSONL rows under cross-process file lock, failing closed on corruption."""
+    target = Path(path)
+    if _storage_file_lock is None:
+        return _fallback_locked_read_jsonl(target)
+    if not target.exists():
+        return []
+    with _storage_file_lock(target):
+        if not target.exists():
+            return []
+        rows: list[dict[str, Any]] = []
+        with target.open("r", encoding="utf-8") as fh:
+            for lineno, raw_line in enumerate(fh, start=1):
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    parsed = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"Malformed JSON in {target} line {lineno}: {exc}") from exc
+                if not isinstance(parsed, dict):
+                    raise ValueError(
+                        f"Expected JSON object in {target} line {lineno}, got {type(parsed).__name__}"
+                    )
+                rows.append(parsed)
+        return rows
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -2569,10 +2599,40 @@ def _resolve_jev_scorer(
     if jev_scorer is not None:
         return jev_scorer, "jev_local", ""
     if use_jev:
+        jev_gates: Any | None = None
         try:
             import scripts.jev_gates as jev_gates  # type: ignore[import-not-found]
         except Exception as exc:
-            return None, "local_fallback", f"jev_import_error:{type(exc).__name__}:{exc}"
+            jev_path = (
+                Path(__file__).resolve().parent.parent / "scripts" / "jev_gates.py"
+            )
+            if not jev_path.exists():
+                return (
+                    None,
+                    "local_fallback",
+                    f"jev_import_error:{type(exc).__name__}:{exc}",
+                )
+            try:
+                import importlib.util
+
+                spec = importlib.util.spec_from_file_location(
+                    "scripts.jev_gates", jev_path
+                )
+                if spec is None or spec.loader is None:
+                    return (
+                        None,
+                        "local_fallback",
+                        f"jev_import_error:{type(exc).__name__}:{exc}",
+                    )
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                jev_gates = mod
+            except Exception as fallback_exc:
+                return (
+                    None,
+                    "local_fallback",
+                    f"jev_import_error:{type(fallback_exc).__name__}:{fallback_exc}",
+                )
         for attr in ("score_candidate_fit", "score_fit"):
             fn = getattr(jev_gates, attr, None)
             if callable(fn):
@@ -3017,7 +3077,7 @@ class SpecializationStore:
         return self.receipts_path
 
     def load_receipts(self) -> list[SelectionReceiptV1]:
-        rows = _fallback_locked_read_jsonl(self.receipts_path)
+        rows = _strict_locked_read_jsonl(self.receipts_path)
         return [SelectionReceiptV1.from_dict(r) for r in rows]
 
     def load_outcomes(self) -> list[RoleOutcomeEventV1]:
@@ -3038,7 +3098,8 @@ class SpecializationStore:
 
     def save_overlays_jsonl(self, records: Sequence[Mapping[str, Any]]) -> Path:
         """Atomically persist overlay records to overlays.jsonl."""
-        return _locked_rewrite_jsonl(self.overlays_path, [dict(r) for r in records])
+        _locked_rewrite_jsonl(self.overlays_path, [dict(r) for r in records])
+        return self.overlays_path
 
     def load_squads_jsonl(self) -> list[SquadBlueprintV1]:
         """Load SquadBlueprintV1 entries from squads.jsonl (empty list if absent)."""
@@ -3052,7 +3113,8 @@ class SpecializationStore:
         payload = [
             s.to_dict() if isinstance(s, SquadBlueprintV1) else dict(s) for s in squads
         ]
-        return _locked_rewrite_jsonl(self.squads_path, payload)
+        _locked_rewrite_jsonl(self.squads_path, payload)
+        return self.squads_path
 
     def ingest_outcome_event(
         self,
@@ -5115,7 +5177,7 @@ def _build_member_delta(
         text = (
             f"Implement the assigned {focus_label} slice inside your owned paths. "
             f"Keep changes minimal and deterministic, preserve existing public "
-            f"contracts, add focused unit tests, and report exact verification receipts."
+            f"contracts, verify via real CLI/E2E runs and lean behavioral invariants (zero mock-heavy unit tests, snapshot pins, or count change-detectors), and report exact command receipts."
         )
     if len(text) > 800:
         text = text[:799].rstrip() + "."

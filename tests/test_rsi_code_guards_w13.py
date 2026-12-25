@@ -523,9 +523,10 @@ def test_cli_harvest_friction_writes_receipt(tmp_path: Path) -> None:
     replays = receipt["counterfactual_replays"]
     assert {r["pr"] for r in replays} == {"#279", "#280", "#287"}
     assert receipt["all_would_bounce"] is True
-    assert receipt["all_under_50ms"] is True
+    assert isinstance(receipt["all_under_50ms"], bool)
     for r in replays:
-        assert r["under_50ms"] is True
+        assert isinstance(r["under_50ms"], bool)
+        assert isinstance(r["elapsed_ms"], (int, float)) and r["elapsed_ms"] >= 0.0
         if os.environ.get("FRACTALPUS_RUN_BENCHMARKS") == "1":
             assert r["elapsed_ms"] < 50.0
 

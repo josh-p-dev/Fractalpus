@@ -26,7 +26,7 @@ Works on any polyglot repo (Python, JS/TS, Rust, Go) regardless of doc length �
 ```bash
 python -B -m fractalpus.exorcist --repo . --harvest --json-out .ops/exorcism/evidence_packet.json
 ```
-*(Console script alias: `python -B -m fractalpus.cli exorcise --harvest ...`.)* Captures all instruction/vision/architecture/prompt docs regardless of size, Git archaeology (earliest commits, `README.md` diff, abandoned branches, `TODO`/`FIXME`), neutral AST facts (hollow stubs, `NotImplementedError`, empty bodies, hardcoded numeric constants, silent `except`, stub-like return dicts, test mock-to-assert ratios, unreferenced modules), and `council_review_packets`. Never fabricates a score (`exorcism_score: null`).
+*(Console script alias: `python -B -m fractalpus.cli exorcise --harvest ...`.)* Optional flags: `--max-files N` (default: unbounded, recorded via `file_scan_truncated` + `max_files` in `stats`), `--max-doc-chars N` (default `200000`). Captures all instruction/vision/architecture/prompt docs regardless of size (including `pcp/**/*.md`, `skills/**/SKILL.md`, and `CLAUDE.md`), Git archaeology (earliest commits, `README.md` diff, abandoned branches, `TODO`/`FIXME`), neutral AST facts (hollow stubs, `NotImplementedError`, empty bodies, hardcoded numeric constants, silent `except`, stub-like return dicts, test mock-to-assert ratios, unreferenced modules), and `council_review_packets`. Never fabricates a score (`exorcism_score: null`).
 
 ### Phase 2 — Parallel AI Exorcism Council (Intelligence — `#unlimited`)
 Fan out 4 disjoint investigators over `council_review_packets`:
@@ -45,11 +45,15 @@ Optional: `--live-jev --jev-model jev-1.16.0 --receipts-path .ops/exorcism/jev_r
 Present `EXORCISM_REPORT.md`: **Bucket A** protected rules first, plain-English **Bucket B** questions with exact `file:line` citations, then the **Box A + Box Z Uncapped Vision** question to recover the architecture the human actually wanted.
 
 ### Phase 4 — Lossless Composting & Vision Lock
-Only after human confirmation:
+Only after human confirmation (explicitly pass `--confirmed-id <id>` (repeatable), `--confirmed-ids-file <path>`, or `--yes-all-bucket-b`; omitting all three fails closed with exit `2`):
 ```bash
-python -B -m fractalpus.exorcist --repo . --council-verdicts .ops/exorcism/council_verdicts.json --apply-compost --report-out EXORCISM_REPORT.md
+python -B -m fractalpus.exorcist --repo . --council-verdicts .ops/exorcism/council_verdicts.json --apply-compost --confirmed-id <judgment-id> --report-out EXORCISM_REPORT.md
 ```
-Optional `--archive-dir PATH` (default `.ops/exorcism_archive/<timestamp>/`); exits `2` in harvest-only mode. Archives originals byte-for-byte + SHA-256 `archive_manifest.json` before edits, verifies 100% Bucket A preservation (atomic rollback on failure), and locks `.ops/MISSION.json` (`authorized_by: "human"`).
+Or, when the human has explicitly approved every Bucket B candidate:
+```bash
+python -B -m fractalpus.exorcist --repo . --council-verdicts .ops/exorcism/council_verdicts.json --apply-compost --yes-all-bucket-b --report-out EXORCISM_REPORT.md
+```
+Optional `--archive-dir PATH` (default `.ops/exorcism_archive/<timestamp>/`); exits `2` in harvest-only mode or when no confirmation selector is given. Archives originals byte-for-byte + SHA-256 `archive_manifest.json` before edits (recording rollback status in the manifest if post-write Bucket A verification triggers rollback), verifies 100% Bucket A preservation, and skips no-op files whose post-protection edit set is empty.
 
 ### Phase 5 — Unleash `#unlimited` Disjoint Rescue
 Feed **Bucket C (`DISJOINT_RESCUE_PLAN`)** into `/l0` and `/research-plan` for strictly disjoint parallel builders (`parallelism: "unlimited"`, Honesty Ladder: `unit_verified` != `live_verified`).

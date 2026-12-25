@@ -5656,6 +5656,15 @@ def _dispatch_ci_local(forwarded: list[str]) -> int:
         return _normalize_exit_code(exc.code)
 
 
+def _dispatch_exorcise(forwarded: list[str]) -> int:
+    from fractalpus.exorcist import main as exorcist_main
+
+    try:
+        return _normalize_exit_code(exorcist_main(forwarded))
+    except SystemExit as exc:
+        return _normalize_exit_code(exc.code)
+
+
 def _dispatch_oss_shield(forwarded: list[str]) -> int:
     return _dispatch_script_main(
         "oss_shield_check",
@@ -5673,6 +5682,7 @@ _PASSTHROUGH_DISPATCH = {
     "crosscheck": _dispatch_crosscheck,
     "vitals": _dispatch_vitals,
     "ci-local": _dispatch_ci_local,
+    "exorcise": _dispatch_exorcise,
     "oss-shield": _dispatch_oss_shield,
     "shadow-rsi": lambda argv: cmd_shadow_rsi(argparse.Namespace(shadow_rsi_args=argv)),
     "experiment-scientist": lambda argv: cmd_experiment_scientist(argparse.Namespace(experiment_scientist_args=argv)),

@@ -29,12 +29,12 @@ Auto-discovers `codex` on `PATH`/standard dirs (zero hardcoded paths).
 ```bash
 python -X utf8 "<PLUGIN_ROOT>/scripts/invoke_astra_portable.py" \
   --mode audit --effort auto --pass-index 1 --cwd "<repo_root>" \
-  --prompt "Review git diff main...HEAD for correctness, edge cases, state transitions, contract adherence, error handling, and test coverage. PASS/FAIL, file:line, smallest fix (<= 60 lines)." \
+  --prompt "Review git diff main...HEAD for correctness, edge cases, state transitions, contract adherence, error handling, and real E2E behavioral verification (flag TDD_THEATER, mock-tautologies, and count/prose change-detectors). PASS/FAIL, file:line, smallest fix (<= 60 lines)." \
   --output "<ops_runtime_dir>/sniper_audit.md" \
   --meta-json "<ops_runtime_dir>/sniper_audit.meta.json"
 ```
 
-> **Prompt Framing Law (Avoid False Refusals):** Frame prompts as **functional reviews** (correctness, edge cases, state transitions, contract adherence, error handling, test coverage). Avoid generic `"vulnerability hunt"` / `"SSRF/origin validation"` adversarial trigger phrasing, which caused false `NOT ASSESSED` refusals on PR `#1320` v1.
+> **Prompt Framing Law (Avoid False Refusals):** Frame prompts as **functional reviews** (correctness, edge cases, state transitions, contract adherence, error handling, and real E2E behavioral verification (flag TDD_THEATER, mock-tautologies, and count/prose change-detectors)). Avoid generic `"vulnerability hunt"` / `"SSRF/origin validation"` adversarial trigger phrasing, which caused false `NOT ASSESSED` refusals on PR `#1320` v1.
 
 ### B. Diff Review (`--mode review`)
 Use **one** selector (`--base`, `--commit`, `--uncommitted`, or custom prompt):
@@ -49,7 +49,7 @@ python -X utf8 "<PLUGIN_ROOT>/scripts/invoke_astra_portable.py" \
 Run 2-3 audits as background tasks (`WaitMsBeforeAsync=500`, `NotificationTimeoutSeconds=600`). Wait reactively; never poll `~/.codex/`.
 
 ## 3. Guardrails
-1. **Hard 1-pass cap (`max_astra_audits_per_pr = 1`):** Fix confirmed Pass-1 P0/P1s with deterministic regression tests + executable probes and ship. **NEVER** block PR open/merge on Round-2+ nitpick loops (`--pass-index 2 --deterministic-green` auto-skips; re-audit at `low` effort only on a P0 rewrite).
+1. **Hard 1-pass cap (`max_astra_audits_per_pr = 1`):** Fix confirmed Pass-1 P0/P1s with real CLI/E2E repro probes (lean invariants only, no TDD slop) and ship. **NEVER** block PR open/merge on Round-2+ nitpick loops (`--pass-index 2 --deterministic-green` auto-skips; re-audit at `low` effort only on a P0 rewrite).
 2. **No full suites** in `-s read-only`; pass local receipt, inspect diffs directly.
 3. **Privacy:** Exclude credentials, PII, `safety_rails.forbidden_path_patterns`.
 4. **Verify citations:** Check `file:line` and rerun targeted local tests.

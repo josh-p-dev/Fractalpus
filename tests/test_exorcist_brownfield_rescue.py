@@ -935,18 +935,33 @@ def test_lossless_apply_compost_archiving_and_bucket_a_preservation(tmp_path: Pa
     assert "Cap worker pools at 2 threads" not in distilled_text
     assert "Run background sync serially on one queue" not in distilled_text
 
-    # CLI --apply-compost with custom --archive-dir on a fresh copy.
+    # CLI --apply-compost without explicit confirmation selector must fail closed (exit 2).
     cli_repo = tmp_path / "compost_cli_repo"
     cli_orig_bytes = _write_utf8(cli_repo / "CLAUDE.md", original_claude)
     verdicts_file = tmp_path / "cli_verdicts.json"
     _write_utf8(verdicts_file, json.dumps({"judgments": verdicts}, indent=2))
     custom_archive = tmp_path / "custom_archive"
+    cli_missing_confirm = _run_exorcist_cli(
+        "--repo",
+        str(cli_repo),
+        "--council-verdicts",
+        str(verdicts_file),
+        "--apply-compost",
+        "--archive-dir",
+        str(custom_archive),
+    )
+    assert cli_missing_confirm.returncode == 2
+    assert (cli_repo / "CLAUDE.md").read_bytes() == cli_orig_bytes
+    assert not custom_archive.exists()
+
+    # CLI --apply-compost with explicit --yes-all-bucket-b and custom --archive-dir.
     cli_apply = _run_exorcist_cli(
         "--repo",
         str(cli_repo),
         "--council-verdicts",
         str(verdicts_file),
         "--apply-compost",
+        "--yes-all-bucket-b",
         "--archive-dir",
         str(custom_archive),
     )
@@ -991,6 +1006,41 @@ def test_lossless_apply_compost_archiving_and_bucket_a_preservation(tmp_path: Pa
             timestamp="20260101T000001Z",
         )
     assert (rollback_repo / "CLAUDE.md").read_bytes() == rollback_bytes
+    rb_manifest = (
+        rollback_repo / ".ops" / "exorcism_archive" / "20260101T000001Z" / "archive_manifest.json"
+    )
+    assert rb_manifest.is_file()
+    rb_manifest_data = json.loads(rb_manifest.read_text(encoding="utf-8"))
+    assert rb_manifest_data.get("rolled_back") is True
+    assert "CLAUDE.md" in rb_manifest_data.get("rolled_back_files", [])
+
+    # No-op negative compost (Bucket A covers Bucket B lines) skips archive & reports 0.
+    noop_repo = tmp_path / "noop_repo"
+    noop_bytes = _write_utf8(noop_repo / "CLAUDE.md", original_claude)
+    noop_ev = exorcist.harvest_repo_evidence(noop_repo)
+    overlap_verdicts = [
+        verdicts[0],  # Bucket A line 2
+        {
+            **verdicts[2],
+            "judgment_id": "j-overlap-noop",
+            "start_line": 2,
+            "end_line": 2,
+        },
+    ]
+    noop_assessed = exorcist.evaluate_evidence_with_intelligence(
+        noop_ev, council_verdicts=overlap_verdicts
+    )
+    noop_res = exorcist.apply_lossless_compost(
+        noop_repo,
+        noop_assessed,
+        dry_run=False,
+        confirmed_judgment_ids=["j-overlap-noop"],
+        timestamp="20260101T000002Z",
+    )
+    assert noop_res.archived_files == ()
+    assert noop_res.distilled_files == ()
+    assert noop_res.archive_dir is None
+    assert (noop_repo / "CLAUDE.md").read_bytes() == noop_bytes
 
 
 def test_healthy_repo_and_non_git_no_claude_md_edge_cases(tmp_path: Path) -> None:
@@ -1216,4 +1266,105 @@ def test_hard_cap_and_silent_clamping_ast_facts(tmp_path: Path) -> None:
     assert len(assessed.bucket_b_challenge_questions) == 2
     assert len(assessed.bucket_c_rescue_plan) == 1
     assert assessed.bucket_c_rescue_plan[0]["owned_globs"] == ["src/limiter.py"]
+
+
+def test_dogfood_fixes_criteria_circuit_breaker_earliest_and_docs(tmp_path: Path) -> None:
+    """Regression checks for #1903 dogfood fixes (P0-1, P1-1, P1-2, P2-2, P2-4)."""
+    exorcist = _load_exorcist()
+    from fractalpus.jev_adapter import JevDecision
+
+    # P0-1: intent_erosion score question includes non-empty list criteria.
+    qs = exorcist.JevSemanticEvaluator.build_questions_for_unit(
+        {"path": "AGENTS.md", "start_line": 1, "text": "Keep ambition uncapped."}
+    )
+    erosion_q = next(q for q in qs if q["id"] == "intent_erosion")
+    assert erosion_q["type"] == "score"
+    assert isinstance(erosion_q.get("criteria"), list) and len(erosion_q["criteria"]) >= 2
+
+    # P0-1 + P1-2: circuit breaker aborts after 3 consecutive http_422 responses,
+    # and partial Jev failure never fabricates a numeric exorcism_score.
+    repo = tmp_path / "dogfood_repo"
+    _init_git_repo(repo)
+    _write_utf8(repo / "CLAUDE.md", "\n".join(f"- Rule {i}." for i in range(1, 8)) + "\n")
+    _write_utf8(repo / "pcp" / "base.md", "# Base Prompt\n- Stay honest.\n")
+    _write_utf8(repo / "skills" / "demo" / "SKILL.md", "# Demo Skill\n- Be thorough.\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "commit 1 root")
+    for idx in range(2, 8):
+        _write_utf8(repo / f"f{idx}.txt", f"v{idx}\n")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", f"commit {idx}")
+
+    # P1-1: explicit max_files sets file_scan_truncated honestly; default None scans all.
+    ev_trunc = exorcist.harvest_repo_evidence(repo, max_files=2)
+    assert ev_trunc.stats["file_scan_truncated"] is True
+    assert ev_trunc.stats["max_files"] == 2
+    assert ev_trunc.stats["scanned_file_count"] == 2
+
+    ev_full = exorcist.harvest_repo_evidence(repo)
+    assert ev_full.stats["file_scan_truncated"] is False
+    assert ev_full.stats["max_files"] is None
+    doc_paths = {d.path for d in ev_full.instruction_docs}
+    assert "CLAUDE.md" in doc_paths
+    assert "pcp/base.md" in doc_paths
+    assert "skills/demo/SKILL.md" in doc_paths
+
+    # P2-2: earliest_commits returns actual root commit, not newest 5 reversed.
+    assert ev_full.git_archaeology.earliest_commits[0]["subject"] == "commit 1 root"
+
+    # Circuit breaker: 1 ok, then 3 consecutive http_422 -> stops at 4 calls total.
+    calls = 0
+
+    def partial_422_ask(state: dict[str, Any], questions: list[dict[str, Any]], **kwargs: Any) -> JevDecision:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return JevDecision(
+                status="ok",
+                answer=_synthesize_jev_answer(state, questions),
+                requested_model="jev-1.16.0",
+                answered_model="jev-1.16.0",
+                state_digest="sha256:ok",
+                latency_ms=10,
+                attempts=1,
+                input_tokens=20,
+                fallback_reason=None,
+                caller_scope=kwargs.get("caller_scope"),
+                call_id="ok-1",
+                output_tokens=10,
+            )
+        return JevDecision(
+            status="invalid",
+            answer=None,
+            requested_model="jev-1.16.0",
+            answered_model=None,
+            state_digest="sha256:err",
+            latency_ms=10,
+            attempts=1,
+            input_tokens=0,
+            fallback_reason="HTTP 422 validation error",
+            error_code="http_422",
+            caller_scope=kwargs.get("caller_scope"),
+            call_id=None,
+            output_tokens=0,
+        )
+
+    ev_small = exorcist.harvest_repo_evidence(repo)
+    jev_eval = exorcist.JevSemanticEvaluator(ask_pack_fn=partial_422_ask)
+    _j, receipts = jev_eval.evaluate(ev_small)
+    assert calls == 4
+    assert len(receipts) == 4
+    assert jev_eval.last_circuit_breaker_tripped is True
+
+    # Verify evaluate_evidence_with_intelligence returns score=None on partial Jev failure.
+    from unittest import mock as _mock
+
+    calls = 0
+    with _mock.patch("fractalpus.jev_adapter.ask_pack", side_effect=partial_422_ask):
+        assessed = exorcist.evaluate_evidence_with_intelligence(ev_small, live_jev=True)
+    assert assessed.exorcism_score is None
+    assert assessed.summary["jev_ok_count"] == 1
+    assert assessed.summary["jev_failed_count"] == assessed.summary["jev_total_targets"] - 1
+    assert assessed.summary["jev_partial_failure"] is True
+    assert assessed.summary["jev_circuit_breaker_tripped"] is True
 

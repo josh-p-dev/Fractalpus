@@ -206,9 +206,11 @@ def test_select_impacted_tests_version_bump_with_docs_includes_showcase() -> Non
 
 def test_select_impacted_tests_version_bump_with_high_risk_still_runs_full_suite() -> None:
     result = ci_router.select_impacted_tests(ROOT, ["pyproject.toml", "scripts/org_bus.py"])
-    assert result["full_matrix_required"] is True
+    assert result["full_matrix_required"] is False
+    assert result["shard_count"] == 1
+    assert result["ci_path"] == "ast_scoped"
     assert result["high_risk_matches"] == ["scripts/org_bus.py"]
-    assert result["pytest_targets"] == ["tests"]
+    assert "tests/test_no_sys_path_mutations.py" in result["pytest_targets"]
 
 
 def test_select_impacted_tests_version_bump_with_scoped_script_unions_targets() -> None:

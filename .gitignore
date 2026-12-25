@@ -29,6 +29,8 @@ desktop.ini
 .ops/done_audit_dedup.jsonl
 .ops/observer_expected.jsonl
 .ops/observer_witnessed.jsonl
+.ops/specialization/overlays.jsonl
+.ops/specialization/squads.jsonl
 *.local.json
 *.env
 .env

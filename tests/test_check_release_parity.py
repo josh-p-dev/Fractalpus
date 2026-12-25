@@ -188,6 +188,46 @@ def test_json_output_schema(tmp_path: Path) -> None:
     assert summary["exit_code"] == proc.returncode
 
 
+def test_readme_broken_relative_link_fails_parity(tmp_path: Path) -> None:
+    (tmp_path / "docs").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "docs" / "VALID.md").write_text("# Valid\n", encoding="utf-8")
+    _write_fixture(
+        tmp_path,
+        version="2.8.0",
+        overrides={
+            "README.md": (
+                '<img alt="Version: 2.8.0" src="https://img.shields.io/badge/version-2.8.0-a855f7.svg" />\n'
+                "[valid](docs/VALID.md)\n"
+                "[broken](tests/does_not_exist.py)\n"
+            ),
+        },
+    )
+    proc = _run_cli(tmp_path, "--json")
+    assert proc.returncode == 1
+    data = json.loads(proc.stdout)
+    broken = [m for m in data["mismatches"] if m["label"] == "readme.broken_relative_link"]
+    assert len(broken) == 1
+    assert broken[0]["found"] == "tests/does_not_exist.py"
+
+
+def test_readme_valid_relative_link_passes_parity(tmp_path: Path) -> None:
+    (tmp_path / "docs").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "docs" / "VALID.md").write_text("# Valid\n", encoding="utf-8")
+    _write_fixture(
+        tmp_path,
+        version="2.8.0",
+        overrides={
+            "README.md": (
+                '<img alt="Version: 2.8.0" src="https://img.shields.io/badge/version-2.8.0-a855f7.svg" />\n'
+                "[valid](docs/VALID.md#section)\n"
+                "[anchor](#local-heading)\n"
+            ),
+        },
+    )
+    proc = _run_cli(tmp_path, "--json")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
 def test_json_output_passing_fixture(tmp_path: Path) -> None:
     _write_fixture(tmp_path, version="2.8.0")
     proc = _run_cli(tmp_path, "--json")

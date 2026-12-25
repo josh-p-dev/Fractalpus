@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import ast
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -235,6 +236,9 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+_RUN_CACHE: ContextVar[dict[str, Any] | None] = ContextVar("_fractalpus_doctor_run_cache", default=None)
+
+
 def _resolve_ops_dir(repo_root: Path, *, filename: str | None = None) -> Path:
     """Resolve the effective ``.ops/`` directory (worktree-inheritance aware).
 
@@ -242,6 +246,11 @@ def _resolve_ops_dir(repo_root: Path, *, filename: str | None = None) -> Path:
     ``scripts.config_loader.resolve_ops_root``), falling back to
     ``repo_root / ".ops"`` so ``python -I`` / isolated tests never crash.
     """
+    cache = _RUN_CACHE.get()
+    key = f"ops_dir:{repo_root}:{filename or ''}"
+    if cache is not None and key in cache:
+        return cache[key]
+    result = repo_root / ".ops"
     for mod_name in ("fractalpus.config_loader", "scripts.config_loader"):
         try:
             mod = __import__(mod_name, fromlist=["resolve_ops_root"])
@@ -249,24 +258,35 @@ def _resolve_ops_dir(repo_root: Path, *, filename: str | None = None) -> Path:
             if callable(resolver):
                 resolved = resolver(repo_root, filename=filename)
                 if resolved is not None:
-                    return Path(resolved)
+                    result = Path(resolved)
+                    break
         except Exception:
             continue
-    return repo_root / ".ops"
+    if cache is not None:
+        cache[key] = result
+    return result
 
 
 def _resolve_primary_repo_root(repo_root: Path) -> Path | None:
     """Return the primary repo root when ``repo_root`` is a linked worktree."""
+    cache = _RUN_CACHE.get()
+    key = f"primary_root:{repo_root}"
+    if cache is not None and key in cache:
+        return cache[key]
+    result: Path | None = None
     for mod_name in ("fractalpus.config_loader", "scripts.config_loader"):
         try:
             mod = __import__(mod_name, fromlist=["resolve_primary_repo_root"])
             resolver = getattr(mod, "resolve_primary_repo_root", None)
             if callable(resolver):
                 primary = resolver(repo_root)
-                return Path(primary) if primary is not None else None
+                result = Path(primary) if primary is not None else None
+                break
         except Exception:
             continue
-    return None
+    if cache is not None:
+        cache[key] = result
+    return result
 
 
 def _sha256_text_lf(path: Path) -> str:
@@ -324,6 +344,10 @@ def _iter_config_layer_paths(repo_root: Path) -> list[tuple[str, Path]]:
 
 def _load_config_layers(repo_root: Path) -> list[tuple[str, Path, dict[str, Any]]]:
     """Load valid JSON object config layers in precedence order."""
+    cache = _RUN_CACHE.get()
+    key = f"config_layers:{repo_root}"
+    if cache is not None and key in cache:
+        return cache[key]
     layers: list[tuple[str, Path, dict[str, Any]]] = []
     for rel, path in _iter_config_layer_paths(repo_root):
         if not path.is_file():
@@ -332,6 +356,8 @@ def _load_config_layers(repo_root: Path) -> list[tuple[str, Path, dict[str, Any]
         if err or not isinstance(data, dict):
             continue
         layers.append((rel, path, data))
+    if cache is not None:
+        cache[key] = layers
     return layers
 
 
@@ -777,15 +803,13 @@ def _check_lock_pip_debris(repo_root: Path, ctx: dict[str, Any]) -> dict[str, An
     cid = "lock.pip_debris"
     debris: list[Path] = []
     for sp_dir in _site_packages_dirs(ctx.get("plugins_dir")):
-        if not sp_dir.is_dir():
-            continue
         try:
-            entries = list(sp_dir.iterdir())
+            with os.scandir(sp_dir) as it:
+                for entry in it:
+                    if _DEBRIS_RE.match(entry.name) and entry.is_dir(follow_symlinks=False):
+                        debris.append(Path(entry.path))
         except OSError:
             continue
-        for entry in entries:
-            if entry.is_dir() and _DEBRIS_RE.match(entry.name):
-                debris.append(entry)
 
     if not debris:
         return _make_check(cid, severity="WARN", status="ok", symptom="No pip debris directories found.")
@@ -2515,7 +2539,14 @@ _CHECK_REGISTRY = {
 }
 
 
-def _compute_exit_code(checks: list[dict[str, Any]], *, fix: bool, yes: bool, live_probes: dict[str, Any] | None) -> int:
+def _compute_exit_code(
+    checks: list[dict[str, Any]],
+    *,
+    fix: bool,
+    yes: bool,
+    live_probes: dict[str, Any] | None,
+    strict: bool = False,
+) -> int:
     has_error = any(c["status"] == "error" for c in checks)
     has_confirm = any(c["status"] == "confirm_required" for c in checks)
     has_warn = any(c["status"] == "warn" for c in checks)
@@ -2529,7 +2560,7 @@ def _compute_exit_code(checks: list[dict[str, Any]], *, fix: bool, yes: bool, li
         return 2
     if has_confirm:
         return 3
-    if has_warn:
+    if has_warn and strict:
         return 1
     return 0
 
@@ -2540,6 +2571,7 @@ def run_doctor(
     fix: bool = False,
     dry_run: bool = False,
     yes: bool = False,
+    strict: bool = False,
     check: str | None = None,
     verify_live: bool = False,
     plugins_dir: Path | str | None = None,
@@ -2582,17 +2614,27 @@ def run_doctor(
         "verbose": bool(verbose),
     }
 
+    run_cache: dict[str, Any] = {}
+    token = _RUN_CACHE.set(run_cache)
+
     def _run_one(cid: str) -> dict[str, Any]:
         ct0 = time.perf_counter()
-        result = _CHECK_REGISTRY[cid](root, ctx)
+        t_tok = _RUN_CACHE.set(run_cache)
+        try:
+            result = _CHECK_REGISTRY[cid](root, ctx)
+        finally:
+            _RUN_CACHE.reset(t_tok)
         result["duration_ms"] = round((time.perf_counter() - ct0) * 1000.0, 3)
         return result
 
-    if not apply_fix and len(selected_ids) > 1:
-        with ThreadPoolExecutor(max_workers=len(selected_ids)) as pool:
-            checks = list(pool.map(_run_one, selected_ids))
-    else:
-        checks = [_run_one(cid) for cid in selected_ids]
+    try:
+        if not apply_fix and len(selected_ids) > 1:
+            with ThreadPoolExecutor(max_workers=min(6, len(selected_ids))) as pool:
+                checks = list(pool.map(_run_one, selected_ids))
+        else:
+            checks = [_run_one(cid) for cid in selected_ids]
+    finally:
+        _RUN_CACHE.reset(token)
 
     live_probes_result: dict[str, Any] | None = None
     if verify_live:
@@ -2617,7 +2659,9 @@ def run_doctor(
         if st in summary:
             summary[st] += 1
 
-    exit_code = _compute_exit_code(checks, fix=fix, yes=yes, live_probes=live_probes_result)
+    exit_code = _compute_exit_code(
+        checks, fix=fix, yes=yes, live_probes=live_probes_result, strict=strict
+    )
     report: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "command": COMMAND_NAME,
@@ -2705,6 +2749,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--fix", action="store_true", help="Apply safe, non-destructive repairs.")
     parser.add_argument("--dry-run", action="store_true", help="Preview actions without writing to disk.")
     parser.add_argument("--yes", action="store_true", help="Confirm destructive repairs.")
+    parser.add_argument("--strict", action="store_true", help="Treat warnings as non-zero exit (exit=1).")
     parser.add_argument("--check", default=None, help="Run a single check ID.")
     parser.add_argument("--verify-live", action="store_true", help="Run optional live probes.")
     parser.add_argument("--json", action="store_true", help="Emit JSON report.")
@@ -2722,6 +2767,7 @@ def main(argv: list[str] | None = None) -> int:
         fix=args.fix,
         dry_run=args.dry_run,
         yes=args.yes,
+        strict=args.strict,
         check=args.check,
         verify_live=args.verify_live,
         plugins_dir=args.plugins_dir,

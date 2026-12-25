@@ -66,11 +66,9 @@ def test_doctor_caps_prefers_site_packages_dist_info_over_stale_egg_info(
 
     plugin_root = tmp_path / "plugin"
     plugin_root.mkdir()
-    monkeypatch.setattr(doctor_caps_cell, "get_plugin_version", lambda _root: "3.8.1")
-    monkeypatch.setattr(
-        doctor_caps_cell,
-        "_cli_attr",
-        lambda name, default: (lambda _root: "3.8.1") if name == "get_plugin_version" else default,
+    (plugin_root / "plugin.json").write_text(
+        '{"name": "fractalpus", "version": "3.8.1"}\n',
+        encoding="utf-8",
     )
 
     # Put stale repo egg-info FIRST on sys.path and site-packages second, simulating CWD shadowing.

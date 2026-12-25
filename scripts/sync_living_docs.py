@@ -436,9 +436,118 @@ def discover_top_level_cli_commands(repo_root: Path) -> list[str]:
     commands_dir = root / "fractalpus" / "commands"
     return sorted(
         set(_extract_cli_subcommands_ast(root / "scripts" / "fractalpus_cli.py"))
+        | set(_extract_cli_subcommands_ast(root / "fractalpus" / "cli.py"))
         | set(_extract_command_cell_subcommands_ast(commands_dir))
         | set(_extract_cli_cell_register_parser_subcommands_ast(commands_dir / "cli_cells"))
     )
+
+
+def _extract_primary_cli_domains_ast(router_path: Path) -> list[str]:
+    """Extract primary CLI domains from ``domain_router.py`` via stdlib AST."""
+    if not router_path.is_file():
+        return []
+    try:
+        source = router_path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(router_path))
+    except (OSError, UnicodeDecodeError, SyntaxError):
+        return []
+
+    def _strings_from_node(node: ast.AST) -> list[str]:
+        if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+            vals = [
+                elt.value.strip()
+                for elt in node.elts
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str) and elt.value.strip()
+            ]
+            return vals
+        if isinstance(node, ast.Dict):
+            vals = [
+                k.value.strip()
+                for k in node.keys
+                if isinstance(k, ast.Constant) and isinstance(k.value, str) and k.value.strip()
+            ]
+            return vals
+        return []
+
+    bindings: dict[str, list[str]] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            vals = _strings_from_node(stmt.value)
+            if vals:
+                for tgt in stmt.targets:
+                    if isinstance(tgt, ast.Name):
+                        bindings[tgt.id] = vals
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None and isinstance(stmt.target, ast.Name):
+            vals = _strings_from_node(stmt.value)
+            if vals:
+                bindings[stmt.target.id] = vals
+
+    for stmt in tree.body:
+        if isinstance(stmt, ast.FunctionDef) and stmt.name == "get_primary_cli_domains":
+            for sub in ast.walk(stmt):
+                if isinstance(sub, ast.Return) and sub.value is not None:
+                    direct = _strings_from_node(sub.value)
+                    if direct:
+                        return sorted(set(direct))
+                    if isinstance(sub.value, ast.Name) and sub.value.id in bindings:
+                        return sorted(set(bindings[sub.value.id]))
+                    if (
+                        isinstance(sub.value, ast.Call)
+                        and sub.value.args
+                        and isinstance(sub.value.args[0], ast.Name)
+                        and sub.value.args[0].id in bindings
+                    ):
+                        return sorted(set(bindings[sub.value.args[0].id]))
+
+    for key in ("PRIMARY_CLI_DOMAINS", "CLI_DOMAINS"):
+        if key in bindings:
+            return sorted(set(bindings[key]))
+    return []
+
+
+def discover_primary_cli_domains(repo_root: Path) -> list[str]:
+    """Discover E3 primary CLI domains from ``fractalpus/commands/domain_router.py``.
+
+    Safely inspects ``get_primary_cli_domains()`` via importlib/AST when present,
+    falling back cleanly to ``discover_top_level_cli_commands(repo_root)`` when absent.
+    """
+    root = Path(repo_root).resolve()
+    router_path = root / "fractalpus" / "commands" / "domain_router.py"
+    if router_path.is_file():
+        resolved = router_path.resolve()
+        digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:16]
+        mod_key = f"_fractalpus_sync_domain_router_{digest}"
+        try:
+            mod = _load_module_from_file(mod_key, resolved)
+            fn = getattr(mod, "get_primary_cli_domains", None)
+            if callable(fn):
+                raw = fn()
+                if isinstance(raw, dict):
+                    domains = sorted(
+                        {
+                            str(k).strip()
+                            for k in raw.keys()
+                            if isinstance(k, str) and k.strip()
+                        }
+                    )
+                    if domains:
+                        return domains
+                elif isinstance(raw, (list, tuple, set)):
+                    domains = sorted(
+                        {
+                            str(item).strip()
+                            for item in raw
+                            if isinstance(item, str) and item.strip()
+                        }
+                    )
+                    if domains:
+                        return domains
+        except Exception:
+            pass
+        ast_domains = _extract_primary_cli_domains_ast(router_path)
+        if ast_domains:
+            return ast_domains
+    return discover_top_level_cli_commands(root)
 
 
 def _detect_cli_count_from_docs(repo_root: Path) -> int | None:
@@ -552,6 +661,55 @@ def _read_config_defaults(repo_root: Path) -> dict[str, Any]:
         "shift_l0_red_turns": 60,
         "shift_sub_l0_yellow_turns": 15,
         "shift_sub_l0_red_turns": 20,
+        "sniper_max_files": 20,
+        "models": {
+            "l0": "gemini-4-neon-xhigh",
+            "l1": "gemini-4-neon-high",
+            "l2": "gemini-4-neon-medium",
+            "l3": "gemini-helium-high",
+            "l3_subagent": "gemini-helium-medium",
+            "worker": "gemini-helium-medium",
+            "subagent": "gemini-helium-medium",
+            "peer_sniper": "gemini-4-neon-medium",
+            "peer_sniper_enabled": False,
+            "role_overrides": {},
+        },
+        "banned_models_universal": [
+            "flash_lite",
+            "flash-lite",
+            "claude",
+            "anthropic",
+            "opus",
+            "sonnet",
+            "haiku",
+            "hydrogen",
+        ],
+        "gears": {},
+        "topology": {
+            "max_parallel_l1": None,
+            "max_parallel_l2_per_l1": None,
+            "max_workers_per_l2": None,
+            "max_parallel_l3_per_l2": None,
+            "max_subagents_per_l3": None,
+            "l2_enforce_mode": "strict",
+            "l2_direct_edit_soft_limit": 0,
+            "sniper_max_files": 20,
+        },
+        "shift_budgets": {
+            "yellow_steps": 75,
+            "red_steps": 100,
+            "yellow_turns": 15,
+            "red_turns": 20,
+            "yellow_transcript_mb": 1.0,
+            "red_transcript_mb": 2.5,
+            "pcp_rotation_compactions": 1,
+            "by_level": {
+                "L0": {"yellow_turns": 50, "red_turns": 60},
+                "L1": {"yellow_turns": 15, "red_turns": 20},
+                "L2": {"yellow_turns": 15, "red_turns": 20},
+                "L3": {"yellow_turns": 15, "red_turns": 20},
+            },
+        },
     }
     cfg_path = repo_root / "fractalpus.config.json"
     if not cfg_path.is_file():
@@ -562,6 +720,30 @@ def _read_config_defaults(repo_root: Path) -> dict[str, Any]:
         return defaults
     if not isinstance(data, dict):
         return defaults
+
+    # Models & banned_models
+    models_cfg = data.get("models")
+    if isinstance(models_cfg, dict):
+        m_out = dict(defaults["models"])
+        for key in ("l0", "l1", "l2", "l3", "l3_subagent", "worker", "subagent", "peer_sniper"):
+            val = models_cfg.get(key)
+            if isinstance(val, str) and val.strip():
+                m_out[key] = val.strip()
+        if isinstance(models_cfg.get("peer_sniper_enabled"), bool):
+            m_out["peer_sniper_enabled"] = models_cfg["peer_sniper_enabled"]
+        if isinstance(models_cfg.get("role_overrides"), dict):
+            m_out["role_overrides"] = dict(models_cfg["role_overrides"])
+        defaults["models"] = m_out
+
+    banned_cfg = data.get("banned_models")
+    if isinstance(banned_cfg, dict):
+        univ = banned_cfg.get("universal_substrings")
+        if isinstance(univ, list):
+            defaults["banned_models_universal"] = [
+                str(x).strip() for x in univ if isinstance(x, str) and x.strip()
+            ]
+
+    # Auto-transmission gear_state & gears
     gear_state = data.get("gear_state")
     if isinstance(gear_state, dict):
         raw_gear = gear_state.get("default")
@@ -570,8 +752,63 @@ def _read_config_defaults(repo_root: Path) -> dict[str, Any]:
         raw_auto = gear_state.get("auto_transmission")
         if isinstance(raw_auto, bool):
             defaults["gear_auto_transmission"] = raw_auto
+
+    gears_cfg = data.get("gears")
+    if isinstance(gears_cfg, dict):
+        parsed_gears: dict[str, dict[str, Any]] = {}
+        for gear_name in ("eco", "cruise", "high", "overdrive"):
+            g_entry = gears_cfg.get(gear_name)
+            if not isinstance(g_entry, dict):
+                continue
+            parsed_gears[gear_name] = {
+                "models": dict(g_entry.get("models")) if isinstance(g_entry.get("models"), dict) else {},
+                "fanout_cap": g_entry.get("fanout_cap"),
+                "max_escalation_pct": g_entry.get("max_escalation_pct"),
+                "rationale": str(g_entry.get("rationale") or "").strip(),
+            }
+        defaults["gears"] = parsed_gears
+
+    # Topology & sniper_max_files
+    topo_cfg = data.get("topology")
+    adapt_cfg = data.get("adaptive_topology")
+    topo_out = dict(defaults["topology"])
+    sniper_val: int | None = None
+    if isinstance(topo_cfg, dict):
+        for key in (
+            "max_parallel_l1",
+            "max_parallel_l2_per_l1",
+            "max_workers_per_l2",
+            "max_parallel_l3_per_l2",
+            "max_subagents_per_l3",
+            "l2_enforce_mode",
+            "l2_direct_edit_soft_limit",
+        ):
+            if key in topo_cfg:
+                topo_out[key] = topo_cfg[key]
+        raw_sniper = topo_cfg.get("sniper_max_files")
+        if isinstance(raw_sniper, int) and not isinstance(raw_sniper, bool) and raw_sniper > 0:
+            sniper_val = raw_sniper
+    if sniper_val is None and isinstance(adapt_cfg, dict):
+        raw_sniper = adapt_cfg.get("sniper_max_files")
+        if isinstance(raw_sniper, int) and not isinstance(raw_sniper, bool) and raw_sniper > 0:
+            sniper_val = raw_sniper
+    if sniper_val is not None:
+        defaults["sniper_max_files"] = sniper_val
+        topo_out["sniper_max_files"] = sniper_val
+    defaults["topology"] = topo_out
+
+    # Shift budgets
     shift_budgets = data.get("shift_budgets")
     if isinstance(shift_budgets, dict):
+        sb_out = dict(defaults["shift_budgets"])
+        for int_key in ("yellow_steps", "red_steps", "yellow_turns", "red_turns", "pcp_rotation_compactions"):
+            val = shift_budgets.get(int_key)
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                sb_out[int_key] = val
+        for num_key in ("yellow_transcript_mb", "red_transcript_mb"):
+            val = shift_budgets.get(num_key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+                sb_out[num_key] = float(val)
         raw_comp = shift_budgets.get("pcp_rotation_compactions")
         if isinstance(raw_comp, int) and not isinstance(raw_comp, bool) and raw_comp >= 0:
             defaults["pcp_rotation_compactions"] = raw_comp
@@ -583,6 +820,9 @@ def _read_config_defaults(repo_root: Path) -> dict[str, Any]:
             defaults["shift_sub_l0_red_turns"] = base_red
         by_level = shift_budgets.get("by_level")
         if isinstance(by_level, dict):
+            sb_out["by_level"] = {
+                str(k): dict(v) for k, v in by_level.items() if isinstance(v, dict)
+            }
             l0_cfg = by_level.get("L0")
             if isinstance(l0_cfg, dict):
                 ly = l0_cfg.get("yellow_turns")
@@ -601,6 +841,7 @@ def _read_config_defaults(repo_root: Path) -> dict[str, Any]:
                     if isinstance(sr, int) and not isinstance(sr, bool) and sr > 0:
                         defaults["shift_sub_l0_red_turns"] = sr
                     break
+        defaults["shift_budgets"] = sb_out
     return defaults
 
 
@@ -772,6 +1013,68 @@ def _collect_capability_index(repo_root: Path) -> dict[str, int]:
     return result
 
 
+def _collect_organ_wiring_summary(repo_root: Path) -> dict[str, Any]:
+    """Safely introspect registered organs & capabilities module offline (zero subprocesses)."""
+    organ_ids: set[str] = set()
+    root = Path(repo_root).resolve()
+
+    # 1. Fast, deterministic stdlib AST scan of fractalpus/organ_probes/*.py
+    probes_dir = root / "fractalpus" / "organ_probes"
+    if probes_dir.is_dir():
+        for probe_file in sorted(probes_dir.glob("*.py")):
+            if probe_file.name.startswith("_"):
+                continue
+            try:
+                tree = ast.parse(probe_file.read_text(encoding="utf-8"), filename=str(probe_file))
+            except (OSError, UnicodeDecodeError, SyntaxError):
+                continue
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                func = node.func
+                fname = (
+                    func.id
+                    if isinstance(func, ast.Name)
+                    else (func.attr if isinstance(func, ast.Attribute) else None)
+                )
+                if fname != "register_organ_probe":
+                    continue
+                for kw in node.keywords:
+                    if (
+                        kw.arg == "id"
+                        and isinstance(kw.value, ast.Constant)
+                        and isinstance(kw.value.value, str)
+                        and kw.value.value.strip()
+                    ):
+                        organ_ids.add(kw.value.value.strip())
+
+    # 2. Fallback: inspect matching loaded organ_activation_audit module if present
+    audit_path = root / "fractalpus" / "organ_activation_audit.py"
+    if not organ_ids and audit_path.is_file():
+        matched = _load_matching_sys_module("fractalpus.organ_activation_audit", audit_path)
+        if matched is not None:
+            reg = getattr(matched, "ORGANS_REGISTRY", None)
+            if not reg:
+                get_reg = getattr(matched, "get_organs_registry", None)
+                if callable(get_reg):
+                    try:
+                        reg = get_reg()
+                    except Exception:
+                        reg = None
+            if isinstance(reg, (list, tuple)):
+                for item in reg:
+                    if isinstance(item, dict) and isinstance(item.get("id"), str):
+                        organ_ids.add(item["id"].strip())
+
+    capabilities_mod_present = (root / "fractalpus" / "capabilities.py").is_file()
+    sorted_ids = sorted(organ_ids)
+    return {
+        "registered_organs_count": len(sorted_ids),
+        "organ_ids": sorted_ids,
+        "capabilities_module_present": capabilities_mod_present,
+    }
+
+
 def _fallback_roadmap_block(version: str, repo: str, facts: dict[str, Any]) -> str:
     """Authoritative deterministic zero-network roadmap block."""
     ver = _normalize_version(version)
@@ -779,6 +1082,7 @@ def _fallback_roadmap_block(version: str, repo: str, facts: dict[str, Any]) -> s
     cli_count = int(facts.get("cli_count", DEFAULT_CLI_COUNT))
     role_count = int(facts.get("role_count", DEFAULT_ROLE_COUNT))
     skill_count = int(facts.get("skill_count", DEFAULT_SKILL_COUNT))
+    sniper_max_files = int(facts.get("sniper_max_files", 20))
 
     def _state_for(target: tuple[int, int, int], *, in_progress_when_future: bool = False) -> str:
         if target == ver_tuple:
@@ -804,16 +1108,34 @@ def _fallback_roadmap_block(version: str, repo: str, facts: dict[str, Any]) -> s
             "**`v3.6.0`**",
             "Self-Dogfooded Cellular Monolith Surgery",
             _state_for((3, 6, 0)),
-            "Cellular Monolith Surgery (`-12,089+` LOC across `specialization_selector.py`, `fractalpus_cli.py`, `org_bus.py`), Procedural Cerebellum Auto-Compiler, Live Emergent Cracked Squads + Hosted Jev Scorer, `fractalpus architect` CLI + `init` Amdahl Scan, `v3.5.0` Crucible/Arena/Public-Audit Cures.",
+            "Cellular Monolith Surgery (`specialization_selector.py`, `fractalpus_cli.py`, `org_bus.py`), Procedural Cerebellum Auto-Compiler, Live Emergent Cracked Squads + Hosted Jev Scorer, `fractalpus architect` CLI + `init` Amdahl Scan.",
         ),
         (
             "**`v3.7.0`**",
             "Box A+Z Frontier Singularity",
             _state_for((3, 7, 0), in_progress_when_future=True),
-            "`research_swarm` Main-Content Extractor & Bi-Temporal Prior-Art Pyramid, Non-Ceiling Self-Evolving Pareto Archive Loop (GEPA + Darwin Gödel Machine + AlphaEvolve), Ghost Hands 3-Tier Visual Grounding Cascade + Live E2E Cerebellum, Wave 11 Monolith Surgery (`org_bus_supervisor.py` & `org_vitals.py`, `-12,197` LOC).",
+            "`research_swarm` Main-Content Extractor & Bi-Temporal Prior-Art Pyramid, Non-Ceiling Self-Evolving Pareto Archive Loop (GEPA + Darwin Gödel Machine + AlphaEvolve), Ghost Hands 3-Tier Visual Grounding Cascade, Wave 11 Monolith Surgery.",
+        ),
+        (
+            "**`v3.8.2`**",
+            "Rev 40 QualityMaxx & Adaptive Sniper Baseline",
+            _state_for((3, 8, 2)),
+            f"Rev 40 QualityMaxx model defaults (`gemini-4-neon-xhigh`/`high`/`medium`, `gemini-helium-high`/`medium`), `#unlimited` parallelism with `sniper_max_files: {sniper_max_files}`, and strict L0–L2 research-subagent topology enforcement.",
+        ),
+        (
+            "**`v3.9.0`**",
+            "The Awakened & Exorcised Organism",
+            _state_for((3, 9, 0), in_progress_when_future=True),
+            "Full repository exorcism & truth-sync, E3 CLI domain consolidation, Living-Docs v2 config/slash-command SSOT generation, fail-closed doc drift guards, and Honesty Ladder `LIVE_VERIFIED` organ-wiring receipts.",
+        ),
+        (
+            "**`v4.0.0`**",
+            "Autonomous Multi-Repo Federation",
+            _state_for((4, 0, 0)),
+            "Autonomous multi-repo fleet federation, opt-in federated knowledge tablets, cross-repo merge-train orchestration, and self-verifying release pipelines.",
         ),
     ]
-    if ver_tuple not in {(3, 4, 0), (3, 5, 0), (3, 6, 0), (3, 7, 0)} and ver_tuple > (3, 4, 0):
+    if ver_tuple not in {(3, 4, 0), (3, 5, 0), (3, 6, 0), (3, 7, 0), (3, 8, 2), (3, 9, 0), (4, 0, 0)} and ver_tuple > (3, 4, 0):
         rows.append(
             (
                 f"**`v{ver}`**",
@@ -842,15 +1164,21 @@ def _fallback_roadmap_block(version: str, repo: str, facts: dict[str, Any]) -> s
         '    V350["v3.5.0: Swarm-Native Cellular Architecture and SmartScripts v2"]',
         '    V360["v3.6.0: Cellular Monolith Surgery and Procedural Cerebellum"]',
         '    V370["v3.7.0: Box A+Z Frontier Singularity and Wave 11 Surgery"]',
+        '    V382["v3.8.2: Rev 40 QualityMaxx and Adaptive Sniper Baseline"]',
+        '    V390["v3.9.0: The Awakened and Exorcised Organism"]',
+        '    V400["v4.0.0: Autonomous Multi-Repo Federation"]',
         "",
         "    V340 --> V350",
         "    V350 --> V360",
         "    V360 --> V370",
+        "    V370 --> V382",
+        "    V382 --> V390",
+        "    V390 --> V400",
         "```",
         "",
         "## Active Strategic Epics & Offline Provenance",
         "",
-        "- **Unlimited Parallelism (`#unlimited` / `null` default):** Zero arbitrary slot caps across all orchestration tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`); bounded only by disjoint ownership and host resources, plus `adaptive_topology.sniper_max_files: 10`.",
+        f"- **Unlimited Parallelism (`#unlimited` / `null` default):** Zero arbitrary slot caps across all orchestration tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`); bounded only by disjoint ownership and host resources, plus `topology.sniper_max_files: {sniper_max_files}`.",
         "- **Hosted `jev-1.16.0` API vs `$0` Local Deterministic Tiers:** `jev-1.16.0` runs via the hosted HTTPS API (`https://api.typesafe.ai`, auto-transmission default-ON with deterministic offline parity). Only local deterministic tiers (UIA, DXGI, DOM, SmartScripts) execute at `$0` local.",
         "- **Hard Privacy Rail (Project Ghost Hands / `v3.4.0+`):** Real desktop and browser captures stay strictly local and private; the public repository contains approved synthetic artwork and sanitized SVGs only.",
         f"- **Offline Deterministic CI Parity (`{repo}`):** Synced offline with zero network calls via `{REMEDIATION_COMMAND}`.",
@@ -894,6 +1222,9 @@ def collect_canonical_facts(
         doc_cli_count = _detect_cli_count_from_docs(root)
         cli_count = doc_cli_count if doc_cli_count is not None else DEFAULT_CLI_COUNT
 
+    cli_domains = discover_primary_cli_domains(root)
+    cli_domain_count = len(cli_domains) if cli_domains else cli_count
+
     core_roles, role_count = _collect_core_roles(root)
     levels, level_count = _collect_levels(root)
     skills, skill_count = _collect_skills(root)
@@ -901,6 +1232,7 @@ def collect_canonical_facts(
     fractalpus_py_modules_count = _collect_fractalpus_py_modules_count(root)
     changelog_version, changelog_highlights = _parse_changelog_highlights(root, version)
     capability_index = _collect_capability_index(root)
+    organ_wiring = _collect_organ_wiring_summary(root)
     repo = _read_repo_slug(root)
     config_defaults = _read_config_defaults(root)
 
@@ -908,6 +1240,8 @@ def collect_canonical_facts(
         "version": version,
         "cli_commands": cli_commands,
         "cli_count": cli_count,
+        "cli_domains": cli_domains,
+        "cli_domain_count": cli_domain_count,
         "core_roles": core_roles,
         "role_count": role_count,
         "levels": levels,
@@ -916,6 +1250,8 @@ def collect_canonical_facts(
         "skill_count": skill_count,
         "script_count": script_count,
         "fractalpus_py_modules_count": fractalpus_py_modules_count,
+        "registered_organs_count": organ_wiring["registered_organs_count"],
+        "organ_wiring_summary": organ_wiring,
         "changelog_version": changelog_version,
         "changelog_highlights": changelog_highlights,
         "capability_index": capability_index,
@@ -927,6 +1263,13 @@ def collect_canonical_facts(
         "shift_l0_red_turns": config_defaults["shift_l0_red_turns"],
         "shift_sub_l0_yellow_turns": config_defaults["shift_sub_l0_yellow_turns"],
         "shift_sub_l0_red_turns": config_defaults["shift_sub_l0_red_turns"],
+        "sniper_max_files": config_defaults["sniper_max_files"],
+        "models": config_defaults["models"],
+        "banned_models_universal": config_defaults["banned_models_universal"],
+        "gears": config_defaults["gears"],
+        "topology": config_defaults["topology"],
+        "shift_budgets": config_defaults["shift_budgets"],
+        "repo_root": str(repo_root),
     }
 
     facts["roadmap_block"] = _fallback_roadmap_block(version, repo, facts)
@@ -941,11 +1284,20 @@ def _render_capabilities_and_roadmap(facts: dict[str, Any]) -> str:
     level_count = facts["level_count"]
     skill_count = facts["skill_count"]
     script_count = facts["script_count"]
+    sniper_max_files = int(facts.get("sniper_max_files", 20))
+    registered_organs_count = int(facts.get("registered_organs_count", 0))
     l0_y = facts.get("shift_l0_yellow_turns", 50)
     l0_r = facts.get("shift_l0_red_turns", 60)
     sub_y = facts.get("shift_sub_l0_yellow_turns", 15)
     sub_r = facts.get("shift_sub_l0_red_turns", 20)
     auto_tx = "default-ON" if facts.get("gear_auto_transmission", True) else "default-OFF"
+    models = facts.get("models") or {}
+    m_l0 = models.get("l0", "gemini-4-neon-xhigh")
+    m_l1 = models.get("l1", "gemini-4-neon-high")
+    m_l2 = models.get("l2", "gemini-4-neon-medium")
+    m_l3 = models.get("l3", "gemini-helium-high")
+    m_worker = models.get("worker", "gemini-helium-medium")
+
     lines = [
         f"## Live Today (v{ver})",
         "",
@@ -954,28 +1306,40 @@ def _render_capabilities_and_roadmap(facts: dict[str, Any]) -> str:
     ]
     if ver_tuple >= (3, 6, 0):
         lines.append(
-            "| **Cellular Monolith Surgery, Procedural Cerebellum Auto-Compiler & Live Emergent Cracked Squads (`v3.6.0+`)** | Self-dogfooded Cellular Monolith Surgery (`-12,089+` LOC across `specialization_selector.py`, `fractalpus_cli.py`, `org_bus.py`), Procedural Cerebellum Auto-Compiler, Live Emergent Cracked Squads + Hosted Jev Scorer, `fractalpus architect` CLI + `init` Amdahl Scan, `fractalpus exorcise`, and `v3.5.0` Crucible/Arena/Public-Audit Cures. | *\"Run the cellular Amdahl scan or exorcise stale workspace drift.\"* | `fractalpus architect` / `fractalpus exorcise` |"
+            f"| **Cellular Kernel, Procedural Cerebellum & Live Organ Audit (`v3.6.0+`)** | Self-registering cellular CLI/bus/organ-probe architecture (`{registered_organs_count}` registered organ probes), Procedural Cerebellum Auto-Compiler, `fractalpus architect` Amdahl Contention Radar, and `fractalpus exorcise` brownfield repo cleanup. | *\"Run the cellular Amdahl scan, organ wiring audit, or exorcise stale drift.\"* | `fractalpus architect` / `fractalpus exorcise` |"
         )
     if ver_tuple >= (3, 5, 0):
         lines.append(
-            "| **Cellular Kernel, Anti-Fossilization, SmartScripts v2 & 3-Axis Frontier Eval Arena (`v3.5.0+`)** | Self-registering cellular CLI/bus/organ-probe kernel, Polyglot `fractalpus architect` Amdahl Contention Radar, SmartScript v2 Hybrid DAG Executor, Layer-4 Sleep Autophagy & Entropy Reaper, and 3-Axis Non-Ceiling Frontier Eval Arena. | *\"Run the cellular architecture audit or SmartScripts v2 DAG pipeline.\"* | `fractalpus architect` / `fractalpus script list` |"
+            "| **SmartScripts v2 Hybrid DAG & Frontier Eval Arena (`v3.5.0+`)** | Deterministic-first SmartScript v2 Hybrid DAG executor, Layer-4 Sleep Autophagy & Entropy Reaper, and 3-Axis Non-Ceiling Frontier Eval Arena with Honesty Ladder receipts. | *\"Run the cellular architecture audit or SmartScripts v2 DAG pipeline.\"* | `fractalpus architect` / `fractalpus script list` |"
         )
     if ver_tuple >= (3, 4, 0):
         lines.append(
             "| **Project Ghost Hands (MAX CUL v4, `v3.4.0+`)** | 3-tier Windows HDESK + Watchable Virtual Desktops + Dual-Mode Real Chrome/Edge Swarm Bridge + zero-Rust Windows binaries + Autonomic Tier A/B policy + **Hard Privacy Rail** (private local captures only; public repo contains approved synthetic artwork/SVGs only). | *\"Drive desktop apps or parallel browsers with Ghost Hands under Tier A/B safety rails.\"* | `fractalpus hands status` / `fractalpus cul status` |"
         )
+    root_path = Path(facts["repo_root"]) if facts.get("repo_root") else None
+    jev_setup_link = (
+        "./guide/JEV-SETUP.md"
+        if root_path is None or (root_path / "docs" / "guide" / "JEV-SETUP.md").is_file()
+        else "./JEV-SETUP.md"
+    )
+    peer_rev_link = (
+        "./reference/PEER-REVIEWERS.md"
+        if root_path is None or (root_path / "docs" / "reference" / "PEER-REVIEWERS.md").is_file()
+        else "./PEER-REVIEWERS.md"
+    )
     lines.extend([
+        f"| **Rev 40 QualityMaxx Model Routing (`fractalpus.config.json`)** | Config-driven default tiers: L0 `{m_l0}`, L1 `{m_l1}`, L2 `{m_l2}`, L3 `{m_l3}`, Worker `{m_worker}` with auto-transmission gears (`eco` / `cruise` / `high` / `overdrive`). | *\"Inspect active model tiers and auto-transmission gear routing.\"* | `fractalpus models show` / `fractalpus gear show` |",
         "| **Sleep Consolidation & Living Brain Engine (`v3.0–v3.3`)** | Auto-graveyard antibody injection, cognitive-trace to `$0` local SmartScript mining, GEPA evolving specialization overlays, watch/shift compaction, and post-release sleep consolidation. | *\"Run sleep consolidation and inspect recent graveyard antibodies.\"* | `fractalpus rsi cycle` / `fractalpus script list` |",
-        "| **RepoGraph Co-Change Disjoint Wave Planner & Box-A/Box-Z Tournament** | Incremental AST + co-change wave planner (`464ms`, `0` file overlaps) paired with Box-A/Box-Z speculative patch tournaments (`6.43x` speedup) for safe parallel execution. | *\"Plan disjoint parallel waves from the RepoGraph co-change index.\"* | `fractalpus status` / `fractalpus capabilities --json` |",
-        "| **Auto-CUL Visual PR Gate & MAX CUL v4 Offline Replay Lab** | Deterministic-first UI automation (`fractalpus/cul/`: `jev_vision_pyramid.py`, `visual_pr_gate.py`, `ab_diff_runner.py`, `counterfactual_harness.py`, `cdp_channel.py`), zero-Rust Windows binaries, Playwright visual QA, and offline static `docs/cul/Fractalpus-CUL-Lab.html`. | *\"Run the CUL visual QA gate or offline replay validator.\"* | `fractalpus cul visual-qa` / `node docs/cul/check.mjs --self-test` |",
-        f"| **Hosted `jev-1.16.0` Auto-Transmission ({auto_tx}) + `$0` Local Deterministic Tiers** | Hosted HTTPS API (`https://api.typesafe.ai`, model `jev-1.16.0`, `gear_state.auto_transmission` {auto_tx}, with deterministic offline parity) for sub-200ms triage and vision; only local deterministic tiers (UIA/DXGI/DOM/SmartScripts) run at `$0` local. See [JEV-SETUP.md](./JEV-SETUP.md). | *\"Check hosted Jev API configuration or run deterministic offline parity.\"* | `fractalpus jev calibrate` / `fractalpus doctor --json` |",
+        "| **RepoGraph Co-Change Disjoint Wave Planner & Box-A/Box-Z Tournament** | Incremental AST + co-change wave planner (`0` file overlaps) paired with Box-A/Box-Z speculative patch tournaments for safe parallel execution. | *\"Plan disjoint parallel waves from the RepoGraph co-change index.\"* | `fractalpus status` / `fractalpus capabilities --json` |",
+        "| **Auto-CUL Visual PR Gate & MAX CUL v4 Offline Replay Lab** | Deterministic-first UI automation (`fractalpus/cul/`), zero-Rust Windows binaries, Playwright visual QA, and offline static `docs/cul/Fractalpus-CUL-Lab.html`. | *\"Run the CUL visual QA gate or offline replay validator.\"* | `fractalpus cul visual-qa` / `node docs/cul/check.mjs --self-test` |",
+        f"| **Hosted `jev-1.16.0` Auto-Transmission ({auto_tx}) + `$0` Local Deterministic Tiers** | Hosted HTTPS API (`https://api.typesafe.ai`, model `jev-1.16.0`, `gear_state.auto_transmission` {auto_tx}, with deterministic offline parity) for sub-200ms triage and vision; only local deterministic tiers (UIA/DXGI/DOM/SmartScripts) run at `$0` local. See [JEV-SETUP.md]({jev_setup_link}). | *\"Check hosted Jev API configuration or run deterministic offline parity.\"* | `fractalpus jev calibrate` / `fractalpus doctor --json` |",
         "| **Unlimited Parallelism (`#unlimited` / `null` Default)** | Zero arbitrary slot caps across all orchestration tiers (`max_parallel_l1: null`, `max_parallel_l2_per_l1: null`, `max_workers_per_l2: null`, `max_parallel_l3_per_l2: null`, `max_subagents_per_l3: null`). Bounded only by disjoint file ownership and host resources. | *\"Fan out all disjoint specialist slices without artificial slot caps.\"* | `fractalpus capabilities --json` |",
-        "| **Strict 4-Tier Parallel Specialists & `<=10`-File Sniper Fast Path** | Hierarchical **L0 -> L1 -> L2 -> Mode A L3 -> Native `/swarm`** orchestration with strictly disjoint file ownership and isolated git worktrees, plus a 1-hop sniper fast path for focused fixes (`adaptive_topology.sniper_max_files: 10`). | *\"Spin up specialist workers on disjoint files, or use a 1-hop sniper for `<=10` files.\"* | `fractalpus dispatch --help` / `fractalpus bus launch-sniper` |",
-        f"| **Automatic Context & Rev-32 Shift Rotation (`{level_count}x{role_count}` DRY PCP)** | Tracks token/turn budgets (`{sub_y}/{sub_r}` turns sub-L0, `{l0_y}/{l0_r}` turns L0), rotates stale shifts losslessly via `SHIFT_HANDOFF.md`/`.json`, and renders canonical Post-Compaction Prompts (**PCP `{level_count}x{role_count}`** matrix: {level_count} levels x {role_count} roles). | *\"Check shift budgets and rotate to a fresh shift with a lossless handoff.\"* | `fractalpus pcp render` |",
-        "| **Living RSI & Hash-Sealed Receipts** | Closed-loop self-improvement (`fractalpus/rsi/`: `daemon.py`, `loop.py`, `autopr.py`, `immutable_rails.py`, `anomaly_and_synthesis.py`) with SHA-256 / HMAC-sealed holdout receipts (`fractalpus/holdout_gate.py`) and `SingularityArena` regression gating. | *\"Check RSI status and verify hash-sealed holdout receipts.\"* | `fractalpus rsi status` / `fractalpus doctor --json` |",
+        f"| **Strict 4-Tier Parallel Specialists & `<={sniper_max_files}`-File Sniper Fast Path** | Hierarchical **L0 -> L1 -> L2 -> Mode A L3 -> Native `/swarm`** orchestration with strictly disjoint file ownership and isolated git worktrees, plus a 1-hop sniper fast path for focused fixes (`topology.sniper_max_files: {sniper_max_files}`). | *\"Spin up specialist workers on disjoint files, or use a 1-hop sniper for `<={sniper_max_files}` files.\"* | `fractalpus dispatch --help` / `fractalpus bus launch-sniper` |",
+        f"| **Automatic Context & Shift Rotation (`{level_count}x{role_count}` DRY PCP)** | Tracks token/turn budgets (`{sub_y}/{sub_r}` turns sub-L0, `{l0_y}/{l0_r}` turns L0), rotates stale shifts losslessly via `SHIFT_HANDOFF.md`/`.json`, and renders canonical Post-Compaction Prompts (**PCP `{level_count}x{role_count}`** matrix: {level_count} levels x {role_count} roles). | *\"Check shift budgets and rotate to a fresh shift with a lossless handoff.\"* | `fractalpus pcp render` |",
+        "| **Living RSI & Hash-Sealed Receipts** | Closed-loop self-improvement (`fractalpus/rsi/`) with SHA-256 / HMAC-sealed holdout receipts (`fractalpus/holdout_gate.py`) and `SingularityArena` regression gating. | *\"Check RSI status and verify hash-sealed holdout receipts.\"* | `fractalpus rsi status` / `fractalpus doctor --json` |",
         "| **GitHub Issues & Project v2 Coordination** | Syncs Epics, native Sub-Issues, `level:L0..L3` labels, PR-closing links, and GitHub Project v2 status columns directly from the CLI. | *\"Sync this epic and its sub-issues with the GitHub Project board.\"* | `fractalpus board sync` / `fractalpus project-sync` |",
-        "| **Cross-Family Peer Review (Strictly Opt-In)** | External `peer_sniper`, **Codex**, and **Claude Code** reviewers are disabled by default (`models.peer_sniper_enabled: false`, `peer_reviewers.codex.enabled: false`, `peer_reviewers.claude_code.enabled: false`) — zero silent external API calls. See [PEER-REVIEWERS.md](./PEER-REVIEWERS.md). | *\"Only if explicitly opted in, run a cross-family peer review on this PR diff.\"* | `fractalpus review --cross-family` |",
-        f"| **Dad-Mode CLI & Live Probes (`{cli_count}` Commands)** | Single-command health, repair, and capability verification across `{cli_count}` top-level CLI commands, `{skill_count}` bundled skills, `{script_count}` scripts, plugin versions, hooks, config, git, and live/offline probes (`fractalpus status`, `doctor --fix`, `capabilities --verify-live` via `fractalpus/live_probes.py`). | *\"Check repo status, auto-fix safe drift, and run live capability probes.\"* | `fractalpus status` / `fractalpus doctor --fix` / `fractalpus capabilities --verify-live` |",
+        f"| **Cross-Family Peer Review (Strictly Opt-In)** | External `peer_sniper`, **Codex**, and **Claude Code** reviewers are disabled by default (`models.peer_sniper_enabled: false`, `peer_reviewers.codex.enabled: false`, `peer_reviewers.claude_code.enabled: false`) — zero silent external API calls. See [PEER-REVIEWERS.md]({peer_rev_link}). | *\"Only if explicitly opted in, run a cross-family peer review on this PR diff.\"* | `fractalpus review --cross-family` |",
+        f"| **Dad-Mode CLI & Live Probes (`{cli_count}` Commands, Honesty Ladder)** | Single-command health, repair, and `LIVE_VERIFIED` capability probes across `{cli_count}` top-level CLI commands, `{skill_count}` bundled skills, `{script_count}` scripts, and `{registered_organs_count}` registered organ probes (`fractalpus status`, `doctor --fix`, `capabilities --verify-live`). | *\"Check repo status, auto-fix safe drift, and run live capability probes.\"* | `fractalpus status` / `fractalpus doctor --fix` / `fractalpus capabilities --verify-live` |",
         "",
         "---",
         "",
@@ -995,11 +1359,23 @@ def _render_capabilities_and_roadmap(facts: dict[str, Any]) -> str:
         ),
         (
             (3, 6, 0),
-            "- **`v3.6.0` — Self-Dogfooded Cellular Monolith Surgery**: `-12,089+` LOC across `specialization_selector.py`, `fractalpus_cli.py`, `org_bus.py`, Procedural Cerebellum Auto-Compiler, Live Emergent Cracked Squads + Hosted Jev Scorer, `fractalpus architect` CLI + `init` Amdahl Scan, `v3.5.0` Crucible/Arena/Public-Audit Cures.",
+            "- **`v3.6.0` — Self-Dogfooded Cellular Monolith Surgery**: Cellular Monolith Surgery, Procedural Cerebellum Auto-Compiler, Live Emergent Cracked Squads + Hosted Jev Scorer, `fractalpus architect` CLI + `init` Amdahl Scan.",
         ),
         (
             (3, 7, 0),
-            "- **`v3.7.0` — Box A+Z Frontier Singularity**: `research_swarm` Main-Content Extractor & Bi-Temporal Prior-Art Pyramid, Non-Ceiling Self-Evolving Pareto Archive Loop (GEPA + Darwin Gödel Machine + AlphaEvolve), Ghost Hands 3-Tier Visual Grounding Cascade + Live E2E Cerebellum, Wave 11 Monolith Surgery (`org_bus_supervisor.py` & `org_vitals.py`, `-12,197` LOC).",
+            "- **`v3.7.0` — Box A+Z Frontier Singularity**: `research_swarm` Main-Content Extractor & Bi-Temporal Prior-Art Pyramid, Non-Ceiling Self-Evolving Pareto Archive Loop (GEPA + Darwin Gödel Machine + AlphaEvolve), Ghost Hands 3-Tier Visual Grounding Cascade, Wave 11 Monolith Surgery.",
+        ),
+        (
+            (3, 8, 2),
+            f"- **`v3.8.2` — Rev 40 QualityMaxx & Adaptive Sniper Baseline**: Rev 40 QualityMaxx model defaults, `#unlimited` parallelism with `sniper_max_files: {sniper_max_files}`, and strict L0–L2 research-subagent topology enforcement.",
+        ),
+        (
+            (3, 9, 0),
+            "- **`v3.9.0` — The Awakened & Exorcised Organism**: Full repository exorcism & truth-sync, E3 CLI domain consolidation, Living-Docs v2 config/slash-command SSOT generation, fail-closed doc drift guards, and Honesty Ladder `LIVE_VERIFIED` organ-wiring receipts.",
+        ),
+        (
+            (4, 0, 0),
+            "- **`v4.0.0` — Autonomous Multi-Repo Federation**: Autonomous multi-repo fleet federation, opt-in federated knowledge tablets, cross-repo merge-train orchestration, and self-verifying release pipelines.",
         ),
     ]
     emitted_planned = [bullet for target_ver, bullet in planned_milestones if target_ver > ver_tuple]
@@ -1021,21 +1397,53 @@ def _render_architecture_runtime_snapshot(facts: dict[str, Any]) -> str:
     skill_count = facts["skill_count"]
     script_count = facts["script_count"]
     py_mods = facts.get("fractalpus_py_modules_count", 0)
+    organs_count = int(facts.get("registered_organs_count", 0))
+    sniper_max_files = int(facts.get("sniper_max_files", 20))
     l0_y = facts.get("shift_l0_yellow_turns", 50)
     l0_r = facts.get("shift_l0_red_turns", 60)
     sub_y = facts.get("shift_sub_l0_yellow_turns", 15)
     sub_r = facts.get("shift_sub_l0_red_turns", 20)
     auto_tx = "default-ON" if facts.get("gear_auto_transmission", True) else "default-OFF"
+    models = facts.get("models") or {}
+    m_l0 = models.get("l0", "gemini-4-neon-xhigh")
+    m_l1 = models.get("l1", "gemini-4-neon-high")
+    m_l2 = models.get("l2", "gemini-4-neon-medium")
+    m_l3 = models.get("l3", "gemini-helium-high")
+    m_worker = models.get("worker", "gemini-helium-medium")
     return (
-        f"> **Synced Snapshot (`v{ver}`):** Self-Dogfooded Cellular Monolith Surgery (`-12,089+` LOC), Procedural Cerebellum Auto-Compiler, "
-        f"Live Emergent Cracked Squads + Hosted Jev Scorer, `fractalpus architect` + `init` Amdahl Scan, `fractalpus exorcise`, and "
-        f"3-Axis Non-Ceiling Frontier Eval Arena + **Project Ghost Hands (`MAX CUL v4`)** (zero-Rust Windows binaries, Auto-CUL Visual PR Gate, "
-        f"Playwright Visual QA, offline replay lab) + **Hosted `jev-1.16.0` Auto-Transmission** (`https://api.typesafe.ai`, {auto_tx}, "
-        f"deterministic offline parity) vs **`$0` local deterministic tiers** (UIA/DXGI/DOM/SmartScripts) + **Rev-32 Shift Budgets** "
-        f"(`{sub_y}/{sub_r}` turns sub-L0, `{l0_y}/{l0_r}` turns L0) + **Unlimited Fractal Topology** (`#unlimited` / `null` default caps across all tiers, "
-        f"`sniper_max_files: 10`, `{cli_count}` top-level CLI commands, `{role_count}` core PCP roles, `{skill_count}` bundled skills, "
+        f"> **Synced Snapshot (`v{ver}`):** Self-registering Cellular Kernel (`{organs_count}` registered organ probes, Honesty Ladder `LIVE_VERIFIED` receipts via `fractalpus capabilities --verify-live`), "
+        f"Procedural Cerebellum Auto-Compiler, `fractalpus architect` Amdahl Scan, `fractalpus exorcise`, and Rev 40 QualityMaxx model routing "
+        f"(L0 `{m_l0}`, L1 `{m_l1}`, L2 `{m_l2}`, L3 `{m_l3}`, Worker `{m_worker}`) + **Project Ghost Hands (`MAX CUL v4`)** "
+        f"(zero-Rust Windows binaries, Auto-CUL Visual PR Gate, Playwright Visual QA, offline replay lab) + **Hosted `jev-1.16.0` Auto-Transmission** "
+        f"(`https://api.typesafe.ai`, {auto_tx}, deterministic offline parity) vs **`$0` local deterministic tiers** (UIA/DXGI/DOM/SmartScripts) + "
+        f"**Shift Budgets** (`{sub_y}/{sub_r}` turns sub-L0, `{l0_y}/{l0_r}` turns L0) + **Unlimited Fractal Topology** (`#unlimited` / `null` default caps across all tiers, "
+        f"`sniper_max_files: {sniper_max_files}`, `{cli_count}` top-level CLI commands, `{role_count}` core PCP roles, `{skill_count}` bundled skills, "
         f"`{script_count}` scripts, `{py_mods}` `fractalpus/` Python modules). Deterministically synced via `{REMEDIATION_COMMAND}`."
     )
+
+
+def _wrap_inventory_items(
+    prefix: str,
+    items: list[str],
+    *,
+    max_width: int = 220,
+    continuation_indent: str = "  ",
+    sep: str = " · ",
+) -> list[str]:
+    """Wrap backtick-quoted inventory items so every line stays under ``max_width`` chars."""
+    if not items:
+        return []
+    wrapped: list[str] = []
+    current = f"{prefix}{items[0]}"
+    for item in items[1:]:
+        candidate = f"{current}{sep}{item}"
+        if len(candidate) <= max_width:
+            current = candidate
+        else:
+            wrapped.append(current)
+            current = f"{continuation_indent}{item}"
+    wrapped.append(current)
+    return wrapped
 
 
 def _render_readme_live_metrics(facts: dict[str, Any]) -> str:
@@ -1046,12 +1454,20 @@ def _render_readme_live_metrics(facts: dict[str, Any]) -> str:
     role_count = facts["role_count"]
     script_count = facts["script_count"]
     py_mods = facts.get("fractalpus_py_modules_count", 0)
+    organs_count = int(facts.get("registered_organs_count", 0))
+    sniper_max_files = int(facts.get("sniper_max_files", 20))
     l0_y = facts.get("shift_l0_yellow_turns", 50)
     l0_r = facts.get("shift_l0_red_turns", 60)
     sub_y = facts.get("shift_sub_l0_yellow_turns", 15)
     sub_r = facts.get("shift_sub_l0_red_turns", 20)
     gear_default = facts.get("gear_default", "cruise")
     auto_tx = "true" if facts.get("gear_auto_transmission", True) else "false"
+    models = facts.get("models") or {}
+    m_l0 = models.get("l0", "gemini-4-neon-xhigh")
+    m_l1 = models.get("l1", "gemini-4-neon-high")
+    m_l2 = models.get("l2", "gemini-4-neon-medium")
+    m_l3 = models.get("l3", "gemini-helium-high")
+    m_worker = models.get("worker", "gemini-helium-medium")
     lines = [
         "| Metric | Live Value | Source |",
         "| :--- | :--- | :--- |",
@@ -1061,10 +1477,50 @@ def _render_readme_live_metrics(facts: dict[str, Any]) -> str:
         f"| **PCP Matrix** | `{level_count} × {role_count}` (`{level_count}` levels × `{role_count}` core roles) | `pcp/levels/` × `pcp/roles/` |",
         f"| **Live Scripts** | `{script_count}` | `scripts/*.py` |",
         f"| **Core Python Modules** | `{py_mods}` | `fractalpus/**/*.py` |",
+        f"| **Registered Organ Probes** | `{organs_count}` (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`) | `fractalpus/organ_probes/` |",
+        f"| **Model Defaults (Rev 40)** | L0 `{m_l0}` · L1 `{m_l1}` · L2 `{m_l2}` · L3 `{m_l3}` · Worker `{m_worker}` | `fractalpus.config.json` (`models`) |",
         f"| **Shift Budgets (Turns)** | L0 `{l0_y}/{l0_r}` · L1–L3 `{sub_y}/{sub_r}` | `fractalpus.config.json` (`shift_budgets`) |",
         f"| **Gear & Auto-Transmission** | `{gear_default}` (`auto_transmission: {auto_tx}`) | `fractalpus.config.json` (`gear_state`) |",
-        "| **Parallelism Default** | `#unlimited` (`null` caps across all tiers) | `fractalpus.config.json` (`topology`) |",
+        f"| **Topology & Sniper Fast Path** | `#unlimited` (`null` caps) · `sniper_max_files: {sniper_max_files}` | `fractalpus.config.json` (`topology`) |",
     ]
+    core_roles = sorted(
+        {str(r).strip() for r in (facts.get("core_roles") or []) if isinstance(r, str) and r.strip()}
+    )
+    skills = sorted(
+        {str(s).strip() for s in (facts.get("skills") or []) if isinstance(s, str) and s.strip()}
+    )
+    cli_commands = sorted(
+        {str(c).strip() for c in (facts.get("cli_commands") or []) if isinstance(c, str) and c.strip()}
+    )
+    if core_roles or skills or cli_commands:
+        lines.extend([
+            "",
+            "<details>",
+            f"<summary>Live Inventory ({cli_count} CLI commands · {role_count} PCP roles · {skill_count} skills)</summary>",
+            "",
+        ])
+        if core_roles:
+            lines.extend(
+                _wrap_inventory_items(
+                    f"- **PCP Roles ({len(core_roles)}):** ",
+                    [f"`{role}`" for role in core_roles],
+                )
+            )
+        if skills:
+            lines.extend(
+                _wrap_inventory_items(
+                    f"- **Skills ({len(skills)}):** ",
+                    [f"`/{skill}`" for skill in skills],
+                )
+            )
+        if cli_commands:
+            lines.extend(
+                _wrap_inventory_items(
+                    f"- **CLI Commands ({len(cli_commands)}):** ",
+                    [f"`fractalpus {cmd}`" for cmd in cli_commands],
+                )
+            )
+        lines.extend(["", "</details>"])
     return "\n".join(lines)
 
 
@@ -1079,13 +1535,22 @@ def _render_agent_setup_live_summary(facts: dict[str, Any]) -> str:
     role_count = facts["role_count"]
     skill_count = facts["skill_count"]
     script_count = facts["script_count"]
+    organs_count = int(facts.get("registered_organs_count", 0))
+    sniper_max_files = int(facts.get("sniper_max_files", 20))
+    models = facts.get("models") or {}
+    m_l0 = models.get("l0", "gemini-4-neon-xhigh")
+    m_l1 = models.get("l1", "gemini-4-neon-high")
+    m_l2 = models.get("l2", "gemini-4-neon-medium")
+    m_l3 = models.get("l3", "gemini-helium-high")
+    m_worker = models.get("worker", "gemini-helium-medium")
     highlights: list[str] = list(facts.get("changelog_highlights") or [])
     changelog_ver = facts.get("changelog_version")
     lines = [
         f"> **Live Release Summary (`v{ver}` — Auto-Synced):**",
-        "> - **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`) — zero arbitrary slot caps; bounded only by disjoint file ownership and physical backpressure.",
+        f"> - **Parallelism & Adaptive Topology:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`) plus `topology.sniper_max_files: {sniper_max_files}` — zero arbitrary slot caps; bounded only by disjoint file ownership and physical backpressure.",
+        f"> - **Rev 40 QualityMaxx Defaults:** L0 `{m_l0}` · L1 `{m_l1}` · L2 `{m_l2}` · L3 `{m_l3}` · Worker `{m_worker}` (`models.peer_sniper_enabled: {str(bool(models.get('peer_sniper_enabled', False))).lower()}`).",
         "> - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.",
-        f"> - **Verified Surface Parity:** `{cli_count}` top-level `fractalpus` CLI commands · `{level_count}` PCP levels × `{role_count}` core PCP roles · `{skill_count}` bundled skills · `{script_count}` scripts.",
+        f"> - **Verified Surface Parity:** `{cli_count}` top-level `fractalpus` CLI commands · `{level_count}` PCP levels × `{role_count}` core PCP roles · `{skill_count}` bundled skills · `{script_count}` scripts · `{organs_count}` registered organ probes (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`).",
     ]
     if highlights:
         label = f"v{changelog_ver}" if changelog_ver else f"v{ver}"
@@ -1105,6 +1570,14 @@ def _render_llms_live_snapshot(facts: dict[str, Any]) -> str:
     role_count = facts["role_count"]
     skill_count = facts["skill_count"]
     script_count = facts["script_count"]
+    organs_count = int(facts.get("registered_organs_count", 0))
+    sniper_max_files = int(facts.get("sniper_max_files", 20))
+    models = facts.get("models") or {}
+    m_l0 = models.get("l0", "gemini-4-neon-xhigh")
+    m_l1 = models.get("l1", "gemini-4-neon-high")
+    m_l2 = models.get("l2", "gemini-4-neon-medium")
+    m_l3 = models.get("l3", "gemini-helium-high")
+    m_worker = models.get("worker", "gemini-helium-medium")
     cap_idx = facts.get("capability_index") or {}
     smartscripts_count = int(cap_idx.get("smartscripts_count", 0))
     enabled_caps_count = int(cap_idx.get("enabled_capabilities_count", 0))
@@ -1114,16 +1587,110 @@ def _render_llms_live_snapshot(facts: dict[str, Any]) -> str:
     lines = [
         f"## Live `v{ver}` Capabilities & Parity Snapshot",
         "",
-        f"- **Parity & Sync:** `v{ver}` · `{cli_count}` top-level CLI commands · `{level_count}` PCP levels × `{role_count}` core PCP roles · `{skill_count}` bundled skills · `{script_count}` scripts · synced via `scripts/sync_living_docs.py` (offline CI gate).",
-        "- **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`), plus `adaptive_topology.sniper_max_files: 10`.",
+        f"- **Parity & Sync:** `v{ver}` · `{cli_count}` top-level CLI commands · `{level_count}` PCP levels × `{role_count}` core PCP roles · `{skill_count}` bundled skills · `{script_count}` scripts · `{organs_count}` registered organ probes · synced via `scripts/sync_living_docs.py` (offline CI gate).",
+        f"- **Rev 40 QualityMaxx Model Defaults:** L0 `{m_l0}` · L1 `{m_l1}` · L2 `{m_l2}` · L3 `{m_l3}` · Worker `{m_worker}` (`gear_default={facts.get('gear_default', 'cruise')}`).",
+        f"- **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`), plus `topology.sniper_max_files: {sniper_max_files}`.",
         "- **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.",
-        f"- **Capability Index (`fractalpus.capability_discovery`):** `smartscripts_count={smartscripts_count}`, `enabled_capabilities_count={enabled_caps_count}`.",
+        f"- **Capability Index (`fractalpus.capability_discovery`):** `smartscripts_count={smartscripts_count}`, `enabled_capabilities_count={enabled_caps_count}` (verify live receipts via `fractalpus capabilities --verify-live`).",
     ]
     if highlights:
         compact_bullets = " · ".join(_sanitize_single_line(b, max_len=140) for b in highlights[:3])
         lines.append(f"- **`v{changelog_ver}` Highlights (`CHANGELOG.md`):** {compact_bullets}")
     lines.append("- **Release History:** Older release notes live in [`CHANGELOG.md`](CHANGELOG.md).")
     return "\n".join(lines)
+
+
+def _render_config_defaults(facts: dict[str, Any]) -> str:
+    """Render deterministic Markdown tables for fractalpus.config.json defaults."""
+    models = facts.get("models") or {}
+    banned = list(facts.get("banned_models_universal") or [])
+    gears = facts.get("gears") or {}
+    topo = facts.get("topology") or {}
+    sb = facts.get("shift_budgets") or {}
+    sniper_max_files = int(facts.get("sniper_max_files", 20))
+
+    def _fmt_cap(val: Any) -> str:
+        return "`null` (`#unlimited`)" if val is None else f"`{val}`"
+
+    lines = [
+        "#### Model Tiers (Rev 40 QualityMaxx — `fractalpus.config.json`)",
+        "",
+        "| Tier / Key | Default |",
+        "| :--- | :--- |",
+        f"| `models.l0` | `{models.get('l0', 'gemini-4-neon-xhigh')}` |",
+        f"| `models.l1` | `{models.get('l1', 'gemini-4-neon-high')}` |",
+        f"| `models.l2` | `{models.get('l2', 'gemini-4-neon-medium')}` |",
+        f"| `models.l3` | `{models.get('l3', 'gemini-helium-high')}` |",
+        f"| `models.l3_subagent` | `{models.get('l3_subagent', 'gemini-helium-medium')}` |",
+        f"| `models.worker` | `{models.get('worker', 'gemini-helium-medium')}` |",
+        f"| `models.subagent` | `{models.get('subagent', 'gemini-helium-medium')}` |",
+        f"| `models.peer_sniper` | `{models.get('peer_sniper', 'gemini-4-neon-medium')}` (`peer_sniper_enabled: {str(bool(models.get('peer_sniper_enabled', False))).lower()}`) |",
+        f"| `banned_models.universal_substrings` | {', '.join(f'`{b}`' for b in banned) if banned else '`[]`'} |",
+        "",
+    ]
+
+    if gears:
+        lines.extend([
+            "#### Auto-Transmission Gears (`gears`)",
+            "",
+            "| Gear | L0 / L1 / L2 / L3 / Worker | Fanout Cap | Max Escalation | Rationale |",
+            "| :--- | :--- | :--- | :--- | :--- |",
+        ])
+        for gear_name in ("eco", "cruise", "high", "overdrive"):
+            g = gears.get(gear_name)
+            if not isinstance(g, dict):
+                continue
+            gm = g.get("models") or {}
+            tier_parts = []
+            for t in ("l0", "l1", "l2", "l3", "worker"):
+                vals = gm.get(t)
+                if isinstance(vals, list) and vals:
+                    tier_parts.append(f"{t.upper()}: `{'/'.join(str(x) for x in vals)}`")
+            fanout = _fmt_cap(g.get("fanout_cap"))
+            esc = g.get("max_escalation_pct")
+            esc_str = f"`{esc}%`" if esc is not None else "`n/a`"
+            rationale = _sanitize_single_line(str(g.get("rationale") or ""), max_len=140)
+            lines.append(
+                f"| **`{gear_name}`** | {' · '.join(tier_parts) if tier_parts else '`default`'} | {fanout} | {esc_str} | {rationale} |"
+            )
+        lines.append("")
+
+    lines.extend([
+        "#### Topology & `#unlimited` Defaults (`topology`)",
+        "",
+        "| Setting | Default |",
+        "| :--- | :--- |",
+        f"| `topology.max_parallel_l1` | {_fmt_cap(topo.get('max_parallel_l1'))} |",
+        f"| `topology.max_parallel_l2_per_l1` | {_fmt_cap(topo.get('max_parallel_l2_per_l1'))} |",
+        f"| `topology.max_workers_per_l2` | {_fmt_cap(topo.get('max_workers_per_l2'))} |",
+        f"| `topology.max_parallel_l3_per_l2` | {_fmt_cap(topo.get('max_parallel_l3_per_l2'))} |",
+        f"| `topology.max_subagents_per_l3` | {_fmt_cap(topo.get('max_subagents_per_l3'))} |",
+        f"| `topology.l2_enforce_mode` | `{topo.get('l2_enforce_mode', 'strict')}` |",
+        f"| `topology.l2_direct_edit_soft_limit` | `{topo.get('l2_direct_edit_soft_limit', 0)}` |",
+        f"| `topology.sniper_max_files` | `{sniper_max_files}` |",
+        "",
+        "#### Shift Budgets (`shift_budgets`)",
+        "",
+        "| Budget Metric | Default |",
+        "| :--- | :--- |",
+        f"| `yellow_steps` / `red_steps` | `{sb.get('yellow_steps', 75)}` / `{sb.get('red_steps', 100)}` |",
+        f"| `yellow_turns` / `red_turns` (default) | `{sb.get('yellow_turns', 15)}` / `{sb.get('red_turns', 20)}` |",
+        f"| `by_level.L0` (`yellow_turns` / `red_turns`) | `{facts.get('shift_l0_yellow_turns', 50)}` / `{facts.get('shift_l0_red_turns', 60)}` |",
+        f"| `by_level.L1–L3` (`yellow_turns` / `red_turns`) | `{facts.get('shift_sub_l0_yellow_turns', 15)}` / `{facts.get('shift_sub_l0_red_turns', 20)}` |",
+        f"| `yellow_transcript_mb` / `red_transcript_mb` | `{sb.get('yellow_transcript_mb', 1.0)}` MB / `{sb.get('red_transcript_mb', 2.5)}` MB |",
+        f"| `pcp_rotation_compactions` | `{facts.get('pcp_rotation_compactions', 1)}` |",
+    ])
+    return "\n".join(lines)
+
+
+def _render_slash_commands(facts: dict[str, Any]) -> str:
+    """Dynamically render all discovered ``skills/*/SKILL.md`` slash commands."""
+    skills = sorted(
+        {str(s).strip() for s in (facts.get("skills") or []) if isinstance(s, str) and s.strip()}
+    )
+    if not skills:
+        return "_No bundled `skills/*/SKILL.md` commands discovered._"
+    return " · ".join(f"`/{skill}`" for skill in skills)
 
 
 _GENERATORS = {
@@ -1133,6 +1700,8 @@ _GENERATORS = {
     "agent_setup_live_summary": _render_agent_setup_live_summary,
     "llms_live_snapshot": _render_llms_live_snapshot,
     "readme_live_metrics": _render_readme_live_metrics,
+    "config_defaults": _render_config_defaults,
+    "slash_commands": _render_slash_commands,
 }
 
 
@@ -1471,6 +2040,7 @@ def _check_doc_content(
             start_marker = str(block_spec.get("start_marker") or "")
             end_marker = str(block_spec.get("end_marker") or "")
             gen_name = str(block_spec.get("generator") or "")
+            block_required = bool(block_spec.get("required", True))
             gen_fn = _GENERATORS.get(gen_name)
             if gen_fn is None:
                 mismatches.append(
@@ -1489,6 +2059,8 @@ def _check_doc_content(
             end_re = _compile_marker_pattern(end_marker, block_id)
             starts = list(start_re.finditer(norm))
             ends = list(end_re.finditer(norm))
+            if not starts and not ends and not block_required:
+                continue
             if not starts:
                 mismatches.append(
                     _make_mismatch(

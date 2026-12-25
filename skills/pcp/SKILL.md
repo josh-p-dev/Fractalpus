@@ -1,13 +1,13 @@
 ---
 name: pcp
-description: Inspect, pin, or render the 5x8 DRY Role + LevelN Post-Compaction Prompt (PCP) auto-injected on CHECKPOINT compactions.
+description: Inspect, pin, or render the DRY Role + LevelN Post-Compaction Prompt (PCP) matrix (discovered dynamically from pcp/levels/*.md x pcp/roles/*.md) auto-injected on CHECKPOINT compactions.
 ---
 
-# `/pcp` — 5x8 DRY PCP Engine
+# `/pcp` — DRY PCP Engine (`pcp/levels/*.md` x `pcp/roles/*.md`)
 
 Compiled by `<PLUGIN_ROOT>/scripts/pcp_engine.py` with `fractalpus.config.json` placeholders: `{{MODEL_L0}}`, `{{MODEL_L1}}`, `{{MODEL_L2}}`, `{{MODEL_L3}}`, `{{MODEL_L3_SUBAGENT}}`, `{{MODEL_WORKER}}`, `{{MODEL_SUBAGENT}}`, `{{MODEL_PEER_SNIPER}}`, `{{MAX_PARALLEL_L3_PER_L2}}`, `{{MAX_SUBAGENTS_PER_L3}}`, `{{BANNED_MODELS}}`.
 
-## 1. 5x8 Stack (Strict 4-Tier)
+## 1. Dynamic Stack (`pcp/levels/*.md` x `pcp/roles/*.md`, Strict 4-Tier)
 `L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Native /swarm Atomic Workers & Subagents`.
 1. **Base (`pcp/base.md`):** Canonical rules (with `rules/AGENTS.md`).
 2. **Levels (`pcp/levels/{l0,l1,l2,l3,worker}.md`):**
@@ -16,7 +16,7 @@ Compiled by `<PLUGIN_ROOT>/scripts/pcp_engine.py` with `fractalpus.config.json` 
    - `l2`: Lead; `launch-one --level L3 --auto-role-layer`; zero direct product edits or native `/swarm` workers in strict 4-tier mode.
    - `l3`: Deepest tier (hard `L4+` ceiling); Mode A (`{{MODEL_L3}}`, `--parent-issue`, `--owned-glob`); Mode B subagents (`{{MAX_SUBAGENTS_PER_L3}}`, `{{MODEL_L3_SUBAGENT}}`).
    - `worker`: `/swarm` specialist/subagent (spawned ONLY by L3); disjoint files; anti-monkey-paw.
-3. **Roles (`pcp/roles/{architect,builder,chief_of_staff,coordinator,integrator,researcher,skeptic,verifier}.md`)** + `.ops/pcp/{levels,roles}/*.md`.
+3. **Roles (`pcp/roles/*.md`, dynamically discovered)** + `.ops/pcp/{levels,roles}/*.md`.
 4. **Project (`<repo>/.ops/pcp/project.md`):** Stamped by `fractalpus init`.
 5. **Card (`pcp_card.json`):** Minted by `fractalpus bus launch`/`launch-one` in `<ops_runtime_dir>/shifts/<cid>.json` (override: `<artifactDirectoryPath>/scratch/pcp_card.json`; default: `L0/coordinator`).
 
@@ -33,4 +33,3 @@ python -X utf8 "<PLUGIN_ROOT>/scripts/pcp_engine.py" pin "<note>" --cwd "<repo>"
 python -X utf8 "<PLUGIN_ROOT>/scripts/pcp_engine.py" init --level L3 --role builder --slot "<s>" --conversation-id "<CID>" --artifact-dir "<DIR>" --cwd "<repo>" --pin "<note>"
 python -X utf8 "<PLUGIN_ROOT>/scripts/pcp_engine.py" render --format codex --level worker --role skeptic --cwd "<repo>"
 ```
-Embed in `scripts/invoke_astra_portable.py` prompts.

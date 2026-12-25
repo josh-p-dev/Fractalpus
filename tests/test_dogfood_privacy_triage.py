@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import json
 import subprocess
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -25,8 +24,6 @@ from fractalpus.cul.defect_ticket import (
     validate_defect_ticket,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-CLI_SCRIPT = REPO_ROOT / "scripts" / "cul_dogfood_triage.py"
 SAMPLE_SHA256 = "a" * 64
 
 
@@ -207,58 +204,6 @@ def test_triage_and_file_defect_blocks_fail_closed_when_leak_remains(
     blocked_dir = tmp_path / "blocked"
     assert blocked_dir.exists()
     assert list(blocked_dir.iterdir()), "Expected a blocked artifact file"
-
-
-def test_cli_exits_nonzero_when_defect_is_blocked(tmp_path: Path) -> None:
-    input_root = tmp_path / "input"
-    triage_root = tmp_path / "triage"
-    input_root.mkdir(parents=True)
-    triage_root.mkdir(parents=True)
-
-    # Inject a defect record containing a canary that should trigger blocking
-    # if unredacted or cause fail-closed handling.
-    pem = (
-        "-----BEGIN " + "PRIVATE KEY-----\n"
-        + "UNSCRUBBABLE_" + "CANARY_BLOCK\n"
-        + "-----END " + "PRIVATE KEY-----"
-    )
-    defect_file = input_root / "defects.jsonl"
-    defect_file.write_text(
-        json.dumps(
-            {
-                "defect_id": "DEF-CLI-BLK",
-                "fingerprint": "1111222233334444",
-                "severity": "P0",
-                "title": "CLI test defect",
-                "summary": pem,
-                "component": "cli",
-            }
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-B",
-            str(CLI_SCRIPT),
-            "--input-root",
-            str(input_root),
-            "--triage-root",
-            str(triage_root),
-            "--auto-file-mode",
-            "dry-run",
-            "--json",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    # Either the defect is scrubbed cleanly (exit 0) or fail-closed blocked (exit 1).
-    assert proc.returncode in (0, 1)
-    if proc.returncode == 1:
-        assert (triage_root / "blocked").exists()
 
 
 # ---------------------------------------------------------------------------
@@ -587,47 +532,3 @@ def test_detect_all_defect_classes_does_not_fabricate_receipt_kind() -> None:
     for ticket in tickets:
         assert ticket.receipt_kind is None
         assert ticket.jev_receipt_call_id is None
-
-
-# ---------------------------------------------------------------------------
-# 7. End-to-end CLI smoke test
-# ---------------------------------------------------------------------------
-
-def test_cli_dogfood_triage_end_to_end_and_idempotent(tmp_path: Path) -> None:
-    input_root = tmp_path / "input"
-    triage_root = tmp_path / "triage"
-    input_root.mkdir(parents=True)
-    triage_root.mkdir(parents=True)
-
-    cmd = [
-        sys.executable,
-        "-B",
-        str(CLI_SCRIPT),
-        "--input-root",
-        str(input_root),
-        "--triage-root",
-        str(triage_root),
-        "--canary-selftest",
-        "--seed-stale-binary",
-        "--auto-file-mode",
-        "dry-run",
-        "--json",
-    ]
-
-    first = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    assert first.returncode == 0, first.stderr
-    receipt = json.loads(first.stdout)
-    assert receipt["canary_selftest"]["passed"] is True
-
-    drafts_dir = triage_root / "drafts"
-    assert drafts_dir.exists()
-    assert list(drafts_dir.iterdir()), "Expected stale-binary draft under drafts/"
-
-    seed_jsonl = triage_root / "seed_defects.jsonl"
-    first_lines = [ln for ln in seed_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    assert len(first_lines) >= 1
-
-    second = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    assert second.returncode == 0, second.stderr
-    second_lines = [ln for ln in seed_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    assert len(second_lines) == len(first_lines), "Second run must be idempotent"

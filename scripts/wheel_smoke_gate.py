@@ -382,6 +382,9 @@ def _build_or_resolve_wheel(
     staged_src = _stage_packaging_source(repo_root, staged_src_dir)
     wheel_dir.mkdir(parents=True, exist_ok=True)
     pip_env = dict(os.environ)
+    for key in list(pip_env):
+        if key.upper() == "PYTHONPATH":
+            pip_env.pop(key, None)
     pip_env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
 
     primary_cmd = [
@@ -449,6 +452,10 @@ def _create_venv_and_install_wheel(
 ) -> tuple[Path | None, Path | None, list[str]]:
     """Create an isolated venv and install ``whl_path`` offline with --no-deps --no-index."""
     pip_env = dict(os.environ)
+    for key in list(pip_env):
+        if key.upper() == "PYTHONPATH":
+            pip_env.pop(key, None)
+    pip_env["PYTHONNOUSERSITE"] = "1"
     pip_env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
 
     venv_dir = tmp_root / "venv"
@@ -468,6 +475,7 @@ def _create_venv_and_install_wheel(
                 "install",
                 "--no-deps",
                 "--no-index",
+                "--ignore-installed",
                 str(whl_path),
             ]
             rc, out, err = _run_subprocess(install_cmd, env=pip_env, timeout_s=timeout_s)
@@ -494,6 +502,7 @@ def _create_venv_and_install_wheel(
             "install",
             "--no-deps",
             "--no-index",
+            "--ignore-installed",
             str(whl_path),
         ]
         fb_rc, fb_out, fb_err = _run_subprocess(fb_cmd, env=pip_env, timeout_s=timeout_s)

@@ -39,6 +39,51 @@ _SCRIPTS_DIR = _HOOKS_DIR.parent / "scripts"
 _HOOK_ENVELOPE_MOD: Any = None
 _PCP_ENGINE_MOD: Any = None
 _AUTONOMIC_BOOTSTRAP_MOD: Any = None
+_IN_WARN_DEGRADED: bool = False
+
+
+def _redact_diag(text: str, max_len: int = 240) -> str:
+    env = _HOOK_ENVELOPE_MOD if _IN_WARN_DEGRADED else _get_hook_envelope()
+    if env is not None:
+        redact_fn = getattr(env, "redact_secret_text", None)
+        if callable(redact_fn):
+            try:
+                return " ".join(str(redact_fn(text, max_len=max_len)).replace("\r", " ").replace("\n", " ").split())[:max_len]
+            except (TypeError, ValueError, AttributeError, RuntimeError):
+                pass
+    one_line = " ".join(str(text).replace("\r", " ").replace("\n", " ").split())
+    return one_line[:max_len]
+
+
+def _warn_degraded(context: str, exc: BaseException) -> None:
+    """Emit a concise, single-line, secret-redacted degradation warning to stderr."""
+    global _IN_WARN_DEGRADED
+    if os.environ.get("FRACTALPUS_HOOK_QUIET_DEGRADED") == "1":
+        return
+    if _IN_WARN_DEGRADED:
+        return
+    _IN_WARN_DEGRADED = True
+    try:
+        env = _HOOK_ENVELOPE_MOD
+        if env is None and not context.startswith("hook_envelope."):
+            env = _get_hook_envelope()
+        if env is not None:
+            redact_fn = getattr(env, "redact_secret_text", None)
+            if callable(redact_fn):
+                try:
+                    detail = str(redact_fn(str(exc), max_len=160))
+                except (TypeError, ValueError, AttributeError, RuntimeError):
+                    detail = str(exc)
+            else:
+                detail = str(exc)
+        else:
+            detail = str(exc)
+        detail = " ".join(detail.replace("\r", " ").replace("\n", " ").split())[:160]
+        sys.stderr.write(f"[pcp_recovery_hook] degraded ({context}): {type(exc).__name__}: {detail}\n")
+    except OSError:
+        pass
+    finally:
+        _IN_WARN_DEGRADED = False
 
 
 def _get_hook_envelope() -> Any:
@@ -61,12 +106,14 @@ def _get_hook_envelope() -> Any:
         sys.modules["_hook_envelope"] = module
         try:
             spec.loader.exec_module(module)
-        except Exception:
+        except Exception as exc:
             sys.modules.pop("_hook_envelope", None)
+            _warn_degraded("hook_envelope.exec", exc)
             return None
         _HOOK_ENVELOPE_MOD = module
         return module
-    except Exception:
+    except Exception as exc:
+        _warn_degraded("hook_envelope.load", exc)
         return None
 
 
@@ -134,15 +181,18 @@ def _load_autonomic_bootstrap() -> Any:
                     raise
                 _AUTONOMIC_BOOTSTRAP_MOD = mod
                 return mod
-        except Exception:
-            pass
+        except Exception as exc:
+            _warn_degraded("autonomic_bootstrap.load", exc)
 
     try:
         from fractalpus.cul import autonomic_bootstrap as _mod
 
         _AUTONOMIC_BOOTSTRAP_MOD = _mod
         return _mod
-    except Exception:
+    except ImportError:
+        return None
+    except Exception as exc:
+        _warn_degraded("autonomic_bootstrap.import", exc)
         return None
 
 
@@ -158,7 +208,8 @@ def build_ghost_hands_readiness_hint(ws_root: Path | None) -> str:
         return ""
     try:
         res = fmt_fn(ws_root, use_cache=True, probe_cdp_socket=False)
-    except Exception:
+    except Exception as exc:
+        _warn_degraded("ghost_hands_hint", exc)
         return ""
     return str(res or "").strip()
 
@@ -197,15 +248,18 @@ def _load_portal_composer() -> Any:
                     raise
                 _PORTAL_COMPOSER_MOD = mod
                 return mod
-        except Exception:
-            pass
+        except Exception as exc:
+            _warn_degraded("portal_composer.load", exc)
 
     try:
         from fractalpus import portal_composer as _mod
 
         _PORTAL_COMPOSER_MOD = _mod
         return _mod
-    except Exception:
+    except ImportError:
+        return None
+    except Exception as exc:
+        _warn_degraded("portal_composer.import", exc)
         return None
 
 
@@ -228,7 +282,8 @@ def build_portal_skill_reflex_hint(ws_root: Path | None, task_context: str = "")
             max_combos=1,
             max_chars=240,
         )
-    except Exception:
+    except Exception as exc:
+        _warn_degraded("portal_reflex_hint", exc)
         return ""
     skills = getattr(capsule, "active_skills", ()) or ()
     if not skills:
@@ -239,19 +294,6 @@ def build_portal_skill_reflex_hint(ws_root: Path | None, task_context: str = "")
     reason = " ".join(str(getattr(skills[0], "trigger_reason", "") or "").split())
     line = f"[PORTAL-REFLEX] {skill_ids}: {reason}" if reason else f"[PORTAL-REFLEX] {skill_ids}"
     return line[:220]
-
-
-def _redact_diag(text: str, max_len: int = 240) -> str:
-    env = _get_hook_envelope()
-    if env is not None:
-        redact_fn = getattr(env, "redact_secret_text", None)
-        if callable(redact_fn):
-            try:
-                return str(redact_fn(text, max_len=max_len))
-            except Exception:
-                pass
-    one_line = " ".join(str(text).split())
-    return one_line[:max_len]
 
 
 def _emit_response(payload: dict[str, Any], *, flush: bool = True) -> None:
@@ -337,8 +379,8 @@ def _safe_cid(conversation_id: str) -> str:
         if callable(fn):
             try:
                 return str(fn(conversation_id))
-            except Exception:
-                pass
+            except Exception as exc:
+                _warn_degraded("hook_envelope.safe_cid", exc)
     cid = str(conversation_id or "default").strip() or "default"
     return "".join(ch for ch in cid if ch.isalnum() or ch in ("-", "_"))[:64] or "default"
 
@@ -355,8 +397,8 @@ def _extract_conv_id(payload: dict[str, Any]) -> str:
                     val = getattr(ev, attr, "")
                     if isinstance(val, str) and val.strip():
                         return val.strip()
-            except Exception:
-                pass
+            except Exception as exc:
+                _warn_degraded("hook_envelope.extract_conv_id", exc)
     for key in ("conversationId", "conversation_id", "session_id"):
         val = payload.get(key)
         if isinstance(val, str) and val.strip():
@@ -375,8 +417,8 @@ def _extract_transcript_path(payload: dict[str, Any]) -> str:
                 val = getattr(ev, "transcript_path", "")
                 if isinstance(val, str) and val.strip():
                     return val.strip()
-            except Exception:
-                pass
+            except Exception as exc:
+                _warn_degraded("hook_envelope.extract_transcript_path", exc)
     for key in ("transcriptPath", "transcript_path"):
         val = payload.get(key)
         if isinstance(val, str) and val.strip():
@@ -391,8 +433,8 @@ def _detect_harness(payload: dict[str, Any]) -> Any:
         if callable(detect_fn):
             try:
                 return detect_fn(payload)
-            except Exception:
-                pass
+            except Exception as exc:
+                _warn_degraded("hook_envelope.detect_harness", exc)
     return None
 
 
@@ -410,8 +452,8 @@ def _format_system_message(payload: dict[str, Any], message: str) -> dict[str, A
                     event_type=event_enum.PRE_INVOCATION,
                     system_message=message,
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                _warn_degraded("hook_envelope.format_system_message", exc)
     return {
         "injectSteps": [{"systemMessage": {"systemMessage": message}}],
         "terminationBehavior": "",
@@ -463,7 +505,7 @@ def _unwrap_arg_str(val: Any) -> str:
             decoded = json.loads(s)
             if isinstance(decoded, str):
                 return decoded
-        except Exception:
+        except (json.JSONDecodeError, ValueError, TypeError):
             pass
     return val
 
@@ -650,7 +692,8 @@ def _load_state(paths: list[Path], conv_id: str, transcript_path: str) -> dict[s
             if best_key is None or key > best_key:
                 best_key = key
                 best_state = sanitized
-        except Exception:
+        except (OSError, json.JSONDecodeError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            _warn_degraded("load_state", exc)
             continue
     return best_state if best_state is not None else _default_state(conv_id, transcript_path)
 
@@ -785,7 +828,8 @@ def _inspect_tool_call(tool_call: dict[str, Any]) -> tuple[str, bool | None, str
         try:
             parsed = json.loads(raw_args)
             args = parsed if isinstance(parsed, dict) else {}
-        except Exception:
+        except (json.JSONDecodeError, ValueError, TypeError) as exc:
+            _warn_degraded("inspect_tool_call.args_json", exc)
             args = {}
     elif isinstance(raw_args, dict):
         args = raw_args
@@ -894,7 +938,8 @@ def _scan_telemetry_delta(
             continue
         try:
             obj = json.loads(cleaned.decode("utf-8", errors="replace"))
-        except Exception:
+        except (json.JSONDecodeError, ValueError, TypeError) as exc:
+            _warn_degraded("scan_telemetry_delta.line_json", exc)
             continue
         if not isinstance(obj, dict):
             continue
@@ -1116,7 +1161,8 @@ def format_strategic_portfolio_anchor(
         else:
             raw = cache_path.read_text(encoding="utf-8-sig")
             data = json.loads(raw)
-    except Exception:
+    except (OSError, json.JSONDecodeError, ValueError, TypeError, KeyError) as exc:
+        _warn_degraded("portfolio_cache.read", exc)
         msg = f"{heading}\n- Warning: `.ops/mega_epics_cache.json` is corrupt/unreadable."
         return _trim_with_ellipsis(msg, max_chars) if len(msg) > max_chars else msg
 
@@ -1129,7 +1175,10 @@ def format_strategic_portfolio_anchor(
         try:
             config_loader = _load_script_module("config_loader")
             configured_repo = config_loader.resolve_github_repo(cfg=config_loader.load_config(repo_root))
-        except Exception:
+        except (FileNotFoundError, ImportError):
+            configured_repo = ""
+        except Exception as exc:
+            _warn_degraded("portfolio_cache.config_loader", exc)
             configured_repo = ""
         if configured_repo and cache_repo.strip().lower() != configured_repo.strip().lower():
             return ""
@@ -1743,8 +1792,8 @@ def _check_bus_watches(payload: dict[str, Any]) -> str:
                 last_mtime = float(marker.get("mtime") or -1.0)
                 if (now_ts - last_checked) < _WATCH_RESTORE_COOLDOWN_S and last_mtime == current_mtime:
                     skip_restore = True
-        except Exception:
-            pass
+        except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+            _warn_degraded("bus_watches.marker_read", exc)
     if not skip_restore:
         try:
             obs_mod = _load_script_module("org_bus_supervisor")
@@ -1756,16 +1805,18 @@ def _check_bus_watches(payload: dict[str, Any]) -> str:
                     res = restore_fn(ws)
                 _ = isinstance(res, (dict, list))
             _atomic_write_json(marker_path, {"checked_at": now_ts, "mtime": current_mtime})
-        except Exception:  # noqa: BLE001
+        except (FileNotFoundError, ImportError):
             pass
+        except Exception as exc:  # noqa: BLE001
+            _warn_degraded("bus_watches.restore", exc)
     try:
         raw_watches = json.loads(watches_path.read_text(encoding="utf-8-sig", errors="replace"))
         pruned_watches, did_prune = _prune_stale_bus_watches_obj(raw_watches, now_ts=now_ts)
         if did_prune:
             try:
                 _atomic_write_json(watches_path, pruned_watches)
-            except Exception:  # noqa: BLE001
-                pass
+            except OSError as exc:
+                _warn_degraded("bus_watches.prune_write", exc)
             raw_watches = pruned_watches
         watch_items: list[tuple[str, dict[str, Any]]] = []
         if isinstance(raw_watches, dict):
@@ -1796,8 +1847,8 @@ def _check_bus_watches(payload: dict[str, Any]) -> str:
                 rearm_lines.append("- fractalpus bus watch")
         if rearm_lines:
             return "[ACTIVE BUS WATCHES]\n" + "\n".join(rearm_lines)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        _warn_degraded("bus_watches.check", exc)
     return ""
 
 
@@ -1886,16 +1937,16 @@ def _build_and_record_capability_hints(
                     record_fn(
                         ws_root,
                         stage="discovered",
+                        capability_id="pcp.capability_hints",
                         execution_id=exec_id,
-                        ledger_path=ws_root / ".ops" / "capability_ledger.jsonl",
+                        provenance={
+                            "source": "pcp_recovery_hook",
+                            "conversation_id": conv_id,
+                            "checkpoint_id": newest_id,
+                        },
                     )
-                except TypeError:
-                    try:
-                        record_fn(ws_root, stage="discovered", execution_id=exec_id)
-                    except Exception:
-                        pass
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _warn_degraded("capability_hints.record", exc)
                 recorded.append(exec_id)
                 state["recorded_capability_execution_ids"] = recorded[-32:]
 
@@ -1907,7 +1958,8 @@ def _build_and_record_capability_hints(
         if not hints:
             return ""
         return "## Situational Capability Hints\n" + "\n".join(f"- {h}" for h in hints[:4])
-    except Exception:
+    except Exception as exc:
+        _warn_degraded("capability_hints", exc)
         return ""
 
 
@@ -2058,6 +2110,10 @@ def _run_self_test() -> int:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td) / "demo_repo"
         (root / ".ops" / "pcp").mkdir(parents=True)
+        (root / ".ops" / "fractalpus.json").write_text(
+            json.dumps({"shift_budgets": {"pcp_rotation_compactions": 2}}),
+            encoding="utf-8",
+        )
         (root / ".ops" / "pcp" / "project.md").write_text(
             "## Project Overlay — SelfTest\n- Zero monkey's paw.\n", encoding="utf-8"
         )
@@ -2335,7 +2391,7 @@ def main() -> None:
         _emit_response(res, flush=True)
         commit_fn()
     except Exception as exc:
-        sys.stderr.write(f"[pcp_recovery_hook] {_redact_diag(f'{type(exc).__name__}: {exc}')}\n")
+        _warn_degraded("main", exc)
         _emit_response({}, flush=True)
 
 

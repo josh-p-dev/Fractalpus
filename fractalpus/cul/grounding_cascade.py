@@ -40,6 +40,7 @@ from fractalpus.cul.jev_vision_pyramid import (
 
 TIER_0_AXTREE: str = "tier0_axtree"
 TIER_1_VISUAL_LOCAL: str = "tier1_visual_local"
+TIER_1_5_SOM_ZOOM: str = "tier1_5_som_zoom"
 TIER_2_HOSTED_JEV: str = "tier2_hosted_jev_vision"
 EXECUTION_KIND_LOCAL: str = "local_zero_cost"
 EXECUTION_KIND_HOSTED_JEV: str = "hosted_api"
@@ -51,6 +52,7 @@ _MASK_64 = (1 << 64) - 1
 __all__ = [
     "TIER_0_AXTREE",
     "TIER_1_VISUAL_LOCAL",
+    "TIER_1_5_SOM_ZOOM",
     "TIER_2_HOSTED_JEV",
     "EXECUTION_KIND_LOCAL",
     "EXECUTION_KIND_HOSTED_JEV",
@@ -63,6 +65,7 @@ __all__ = [
     "resolve_tier0_axtree",
     "parse_dense_ui_regions",
     "resolve_tier1_visual_local",
+    "resolve_tier1_5_som_zoom",
     "resolve_tier2_hosted_jev",
     "TieredGroundingCascade",
     "run_grounding_benchmark",
@@ -830,6 +833,121 @@ def resolve_tier1_visual_local(
 
 
 # ---------------------------------------------------------------------------
+# Tier 1.5: Set-of-Mark (SoM) + Iterative Coarse-to-Fine Crop Zoom Grounder
+# ---------------------------------------------------------------------------
+
+
+def _build_default_som_grounder(
+    *,
+    min_box_px: int = 6,
+    edge_threshold: int = 28,
+    confidence_threshold: float = 0.72,
+) -> Any:
+    """Lazily instantiate ``SomZoomGrounder`` (avoids circular module import)."""
+    from fractalpus.cul.som_zoom_grounder import SomZoomGrounder
+
+    return SomZoomGrounder(
+        min_box_px=min_box_px,
+        edge_threshold=edge_threshold,
+        confidence_threshold=confidence_threshold,
+    )
+
+
+def resolve_tier1_5_som_zoom(
+    target: GroundingTarget,
+    image_bytes: bytes | None,
+    *,
+    som_grounder: Any | None = None,
+    use_hosted_jev: bool | None = False,
+    min_confidence: float = 0.72,
+    min_box_px: int = 6,
+    edge_threshold: int = 28,
+) -> GroundingReceipt:
+    """Run Set-of-Mark (SoM) + iterative crop zoom grounding with ``#000000`` redaction.
+
+    Preserves the Hard Privacy Rail (redacts ``target.sensitive_regions`` to
+    ``#000000`` before overlay, cropping, or wire dispatch) and tags
+    ``execution_kind`` honestly (``local_zero_cost`` vs ``hosted_api``).
+    """
+    t0 = time.perf_counter()
+    if not image_bytes:
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+        return GroundingReceipt(
+            tier_used=TIER_1_5_SOM_ZOOM,
+            latency_ms=latency_ms,
+            hit=False,
+            confidence=0.0,
+            fallback_reason="no_image_bytes",
+            cost_usd_est=0.0,
+            execution_kind=EXECUTION_KIND_LOCAL,
+            candidate_count=0,
+        )
+
+    # Normalize non-PNG (e.g. BMP) inputs with #000000 redaction before SoM overlay.
+    pre_redacted_count = 0
+    if bytes(image_bytes).startswith(_PNG_SIGNATURE):
+        som_image = image_bytes
+        som_sensitive: Sequence[tuple[int, int, int, int]] | None = target.sensitive_regions or None
+    else:
+        som_image, pre_redacted_count = redact_sensitive_regions(
+            image_bytes,
+            target.sensitive_regions,
+            fill_rgb=(0, 0, 0),
+        )
+        som_sensitive = None
+
+    grounder = som_grounder or _build_default_som_grounder(
+        min_box_px=min_box_px,
+        edge_threshold=edge_threshold,
+        confidence_threshold=min_confidence,
+    )
+    query = target.visual_hint or target.name or target.target_id
+    som_res = grounder.ground(
+        som_image,
+        query=query,
+        sensitive_regions=som_sensitive,
+        expected_bbox=target.expected_bbox,
+        expected_dhash=target.expected_dhash,
+        relative_anchor=target.relative_anchor,
+        use_hosted_jev=use_hosted_jev,
+    )
+
+    latency_ms = float(som_res.latency_ms or ((time.perf_counter() - t0) * 1000.0))
+    redacted_count = max(pre_redacted_count, int(som_res.redacted_regions_count))
+    candidate_count = int(som_res.trace[0].get("candidate_count", 0)) if som_res.trace else 0
+    has_local_cue = bool(
+        (target.expected_bbox is not None and _valid_bbox(target.expected_bbox))
+        or target.expected_dhash is not None
+        or target.relative_anchor is not None
+    )
+    is_hosted = som_res.execution_kind == EXECUTION_KIND_HOSTED_JEV
+
+    accepted = bool(
+        som_res.hit
+        and som_res.bbox_px is not None
+        and som_res.confidence >= min_confidence
+        and (is_hosted or has_local_cue)
+    )
+    fallback_reason = None if accepted else (som_res.fallback_reason or "som_zoom_below_threshold")
+
+    return GroundingReceipt(
+        tier_used=TIER_1_5_SOM_ZOOM,
+        latency_ms=latency_ms,
+        hit=accepted,
+        confidence=round(float(som_res.confidence), 4),
+        bbox=som_res.bbox_px if accepted else None,
+        center=som_res.click_xy if accepted else None,
+        fallback_reason=fallback_reason,
+        jev_call_id=som_res.jev_call_id if is_hosted else None,
+        cost_usd_est=float(som_res.estimated_cost_usd) if is_hosted else 0.0,
+        execution_kind=som_res.execution_kind,
+        model_id=som_res.model_id if is_hosted else None,
+        redacted_regions_count=redacted_count,
+        candidate_count=candidate_count,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Tier 2: Privacy-redacted hosted Jev Vision escalation
 # ---------------------------------------------------------------------------
 
@@ -840,6 +958,7 @@ def resolve_tier2_hosted_jev(
     *,
     vision_handler: Callable[..., Any] | None = None,
     pyramid: JevVisualPyramid | None = None,
+    som_grounder: Any | None = None,
     jpeg_quality: int = DEFAULT_WIRE_JPEG_QUALITY,
 ) -> GroundingReceipt:
     """Escalate to hosted Jev Vision after ``#000000`` redaction of sensitive regions."""
@@ -964,10 +1083,37 @@ def resolve_tier2_hosted_jev(
             redacted_regions_count=redacted_count,
         )
 
-    active_pyramid = pyramid or JevVisualPyramid(
-        model=HOSTED_JEV_MODEL_ID,
-        jpeg_quality=jpeg_quality,
-    )
+    if pyramid is None:
+        active_som = som_grounder or _build_default_som_grounder()
+        som_res = active_som.ground(
+            redacted_png,
+            query=query,
+            sensitive_regions=None,  # already redacted to #000000 above
+            expected_bbox=target.expected_bbox,
+            expected_dhash=target.expected_dhash,
+            relative_anchor=target.relative_anchor,
+            use_hosted_jev=True,
+        )
+        measured_ms = (time.perf_counter() - t0) * 1000.0
+        is_hosted = som_res.execution_kind == EXECUTION_KIND_HOSTED_JEV
+        candidate_count = int(som_res.trace[0].get("candidate_count", 0)) if som_res.trace else 0
+        return GroundingReceipt(
+            tier_used=TIER_2_HOSTED_JEV,
+            latency_ms=float(som_res.latency_ms or measured_ms),
+            hit=bool(som_res.hit),
+            confidence=round(float(som_res.confidence), 4),
+            bbox=som_res.bbox_px,
+            center=som_res.click_xy,
+            fallback_reason=som_res.fallback_reason,
+            jev_call_id=som_res.jev_call_id if is_hosted else None,
+            cost_usd_est=float(som_res.estimated_cost_usd) if is_hosted else 0.0,
+            execution_kind=som_res.execution_kind,
+            model_id=som_res.model_id if is_hosted else None,
+            redacted_regions_count=redacted_count,
+            candidate_count=candidate_count,
+        )
+
+    active_pyramid = pyramid
     if hasattr(active_pyramid, "locate"):
         result = active_pyramid.locate(
             redacted_png,
@@ -1031,15 +1177,17 @@ def resolve_tier2_hosted_jev(
 
 
 class TieredGroundingCascade:
-    """Executes Tier 0 (AXTree) -> Tier 1 (local visual) -> Tier 2 (hosted Jev)."""
+    """Executes Tier 0 (AXTree) -> Tier 1 (local visual) -> Tier 1.5 (SoM+Zoom) -> Tier 2 (hosted Jev)."""
 
     def __init__(
         self,
         *,
         vision_handler: Callable[..., Any] | None = None,
         pyramid: JevVisualPyramid | None = None,
+        som_grounder: Any | None = None,
         max_hamming_distance: int = 16,
         min_visual_confidence: float = 0.55,
+        min_som_confidence: float = 0.72,
         min_box_px: int = 6,
         edge_threshold: int = 28,
         jpeg_quality: int = DEFAULT_WIRE_JPEG_QUALITY,
@@ -1048,9 +1196,15 @@ class TieredGroundingCascade:
         self.pyramid = pyramid
         self.max_hamming_distance = int(max_hamming_distance)
         self.min_visual_confidence = float(min_visual_confidence)
+        self.min_som_confidence = float(min_som_confidence)
         self.min_box_px = int(min_box_px)
         self.edge_threshold = int(edge_threshold)
         self.jpeg_quality = int(jpeg_quality)
+        self.som_grounder = som_grounder or _build_default_som_grounder(
+            min_box_px=self.min_box_px,
+            edge_threshold=self.edge_threshold,
+            confidence_threshold=self.min_som_confidence,
+        )
         self.receipts: list[GroundingReceipt] = []
 
     def ground(
@@ -1087,12 +1241,26 @@ class TieredGroundingCascade:
             self.receipts.append(receipt)
             return receipt
 
+        if force_tier == TIER_1_5_SOM_ZOOM:
+            receipt = resolve_tier1_5_som_zoom(
+                target,
+                image_bytes,
+                som_grounder=self.som_grounder,
+                use_hosted_jev=False,
+                min_confidence=self.min_som_confidence,
+                min_box_px=self.min_box_px,
+                edge_threshold=self.edge_threshold,
+            )
+            self.receipts.append(receipt)
+            return receipt
+
         if force_tier == TIER_2_HOSTED_JEV:
             receipt = resolve_tier2_hosted_jev(
                 target,
                 image_bytes,
                 vision_handler=self.vision_handler,
                 pyramid=self.pyramid,
+                som_grounder=self.som_grounder,
                 jpeg_quality=self.jpeg_quality,
             )
             self.receipts.append(receipt)
@@ -1149,12 +1317,43 @@ class TieredGroundingCascade:
             self.receipts.append(final)
             return final
 
-        # Tier 2: Hosted Jev Vision recovery with #000000 redaction.
+        # Tier 1.5 (default-on, zero opt-in): Local $0 Set-of-Mark + iterative crop zoom.
+        r1_5 = resolve_tier1_5_som_zoom(
+            target,
+            image_bytes,
+            som_grounder=self.som_grounder,
+            use_hosted_jev=False,
+            min_confidence=self.min_som_confidence,
+            min_box_px=self.min_box_px,
+            edge_threshold=self.edge_threshold,
+        )
+        cumulative_latency_ms += r1_5.latency_ms
+        if r1_5.hit:
+            final = GroundingReceipt(
+                tier_used=TIER_1_5_SOM_ZOOM,
+                latency_ms=cumulative_latency_ms,
+                hit=True,
+                confidence=r1_5.confidence,
+                bbox=r1_5.bbox,
+                center=r1_5.center,
+                fallback_reason=r1.fallback_reason or fallback_reason,
+                jev_call_id=r1_5.jev_call_id,
+                cost_usd_est=r1_5.cost_usd_est,
+                execution_kind=r1_5.execution_kind,
+                model_id=r1_5.model_id,
+                redacted_regions_count=r1_5.redacted_regions_count,
+                candidate_count=r1_5.candidate_count,
+            )
+            self.receipts.append(final)
+            return final
+
+        # Tier 2: Hosted Jev Vision recovery with #000000 redaction (defaulting to SomZoomGrounder).
         r2 = resolve_tier2_hosted_jev(
             target,
             image_bytes,
             vision_handler=self.vision_handler,
             pyramid=self.pyramid,
+            som_grounder=self.som_grounder,
             jpeg_quality=self.jpeg_quality,
         )
         cumulative_latency_ms += r2.latency_ms
@@ -1165,10 +1364,10 @@ class TieredGroundingCascade:
             confidence=r2.confidence,
             bbox=r2.bbox,
             center=r2.center,
-            fallback_reason=r2.fallback_reason or r1.fallback_reason or fallback_reason,
+            fallback_reason=r2.fallback_reason or r1_5.fallback_reason or r1.fallback_reason or fallback_reason,
             jev_call_id=r2.jev_call_id,
             cost_usd_est=r2.cost_usd_est,
-            execution_kind=EXECUTION_KIND_HOSTED_JEV,
+            execution_kind=r2.execution_kind,
             model_id=r2.model_id,
             redacted_regions_count=r2.redacted_regions_count,
             candidate_count=r2.candidate_count,
@@ -1182,6 +1381,7 @@ class TieredGroundingCascade:
         tier_counts: dict[str, int] = {
             TIER_0_AXTREE: 0,
             TIER_1_VISUAL_LOCAL: 0,
+            TIER_1_5_SOM_ZOOM: 0,
             TIER_2_HOSTED_JEV: 0,
         }
         total_latency = 0.0

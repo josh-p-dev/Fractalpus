@@ -80,6 +80,78 @@ _PS_VALUE_FLAGS = frozenset(
 _PYTHON_EXES = frozenset({"python", "python.exe", "python3", "python3.exe", "py", "py.exe"})
 _BASE64_RE = re.compile(r"^[A-Za-z0-9+/=]+$")
 _COMPARISON_OP_RE = re.compile(r"(==|!=|<=|>=|->|=>)")
+_WIN_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:\\")
+_WIN_UNC_PATH_RE = re.compile(r"^\\\\[^\\/\s]+\\")
+_WIN_REL_DOT_PATH_RE = re.compile(r"^\.\.?\\")
+_WIN_PATH_CLOSE_BOUNDARY = frozenset(" \t\r\n;|&(){}]),")
+_HERE_STRING_CLOSE_BOUNDARY = frozenset(" \t\r\n;|&)}")
+_ECHO_PIPE_CMDS = frozenset({"echo", "write-output"})
+
+
+def _is_win_path_closing_quote(text: str, quote_start: int, bs_idx: int) -> bool:
+    """Return True if `\\"` at `bs_idx` inside `"..."` is a trailing Windows path backslash."""
+    n = len(text)
+    if quote_start < 0 or bs_idx <= quote_start or bs_idx + 1 >= n:
+        return False
+    if text[bs_idx] != "\\" or text[bs_idx + 1] != '"':
+        return False
+    after_idx = bs_idx + 2
+    if after_idx < n and text[after_idx] not in _WIN_PATH_CLOSE_BOUNDARY:
+        return False
+    inner = text[quote_start + 1 : bs_idx + 1]
+    if (
+        _WIN_DRIVE_PATH_RE.match(inner)
+        or _WIN_UNC_PATH_RE.match(inner)
+        or _WIN_REL_DOT_PATH_RE.match(inner)
+    ):
+        return True
+    prefix = inner[:-1]
+    if "\\" in prefix and '\\"' not in prefix and not any(c.isspace() for c in prefix):
+        return True
+    return False
+
+
+def _match_ps_here_string_open(text: str, i: int) -> tuple[str, int] | None:
+    """If `text[i:]` starts a PowerShell here-string (`@'` or `@"` + `[ \\t]*` + newline),
+    return `(quote_char, body_start_idx)`, else `None`.
+    """
+    n = len(text)
+    if i + 1 >= n or text[i] != "@" or text[i + 1] not in ("'", '"'):
+        return None
+    j = i + 2
+    while j < n and text[j] in (" ", "\t"):
+        j += 1
+    if j < n and text[j] == "\r" and j + 1 < n and text[j + 1] == "\n":
+        return (text[i + 1], j + 2)
+    if j < n and text[j] == "\n":
+        return (text[i + 1], j + 1)
+    return None
+
+
+def _find_ps_here_string_end(text: str, i: int) -> tuple[int, bool] | None:
+    """Scan a PowerShell here-string starting at `i`.
+
+    Returns `(end_idx, closed)` where `end_idx` is the index immediately after the
+    closing `'@` or `"@` (or `len(text)` if unclosed), or `None` if `text[i:]` does
+    not begin a PowerShell here-string.
+    """
+    opened = _match_ps_here_string_open(text, i)
+    if opened is None:
+        return None
+    quote_char, body_start = opened
+    close_marker = quote_char + "@"
+    n = len(text)
+    pos = body_start
+    while pos < n:
+        if text.startswith(close_marker, pos):
+            after = pos + 2
+            if after >= n or text[after] in _HERE_STRING_CLOSE_BOUNDARY:
+                return (after, True)
+        nl = text.find("\n", pos)
+        if nl == -1:
+            break
+        pos = nl + 1
+    return (n, False)
 
 
 def _basename_lower(token: str) -> str:
@@ -123,6 +195,7 @@ def _strip_leading_ps_call_op(text: str) -> str:
     i = 0
     in_single = False
     in_double = False
+    double_quote_start = -1
     at_cmd_start = True
 
     while i < n:
@@ -141,6 +214,9 @@ def _strip_leading_ps_call_op(text: str) -> str:
 
         if in_double:
             out.append(ch)
+            if ch == "\\" and _is_win_path_closing_quote(text, double_quote_start, i):
+                i += 1
+                continue
             if ch == "\\" and i + 1 < n:
                 out.append(text[i + 1])
                 i += 2
@@ -151,10 +227,20 @@ def _strip_leading_ps_call_op(text: str) -> str:
                 continue
             if ch == '"':
                 in_double = False
+                double_quote_start = -1
             i += 1
             continue
 
         # Outside quotes.
+        if ch == "@":
+            hs = _find_ps_here_string_end(text, i)
+            if hs is not None:
+                end_idx, _closed = hs
+                out.append(text[i:end_idx])
+                i = end_idx
+                at_cmd_start = False
+                continue
+
         delim_len = _is_segment_delimiter_at(text, i)
         if delim_len > 0:
             out.append(text[i : i + delim_len])
@@ -183,6 +269,7 @@ def _strip_leading_ps_call_op(text: str) -> str:
             in_single = True
         elif ch == '"':
             in_double = True
+            double_quote_start = i
         elif ch == "\\" and i + 1 < n:
             out.append(ch)
             out.append(text[i + 1])
@@ -215,6 +302,7 @@ def normalize_ps_command(command: str) -> str:
     i = 0
     in_single = False
     in_double = False
+    double_quote_start = -1
 
     while i < n:
         ch = command[i]
@@ -229,6 +317,14 @@ def normalize_ps_command(command: str) -> str:
                 in_single = False
             i += 1
             continue
+
+        if not in_double and ch == "@":
+            hs = _find_ps_here_string_end(command, i)
+            if hs is not None:
+                end_idx, _closed = hs
+                out.append(command[i:end_idx])
+                i = end_idx
+                continue
 
         if ch == "`" and i + 1 < n:
             nxt = command[i + 1]
@@ -253,12 +349,16 @@ def normalize_ps_command(command: str) -> str:
 
         if in_double:
             out.append(ch)
+            if ch == "\\" and _is_win_path_closing_quote(command, double_quote_start, i):
+                i += 1
+                continue
             if ch == "\\" and i + 1 < n and command[i + 1] in ('"', "\\"):
                 out.append(command[i + 1])
                 i += 2
                 continue
             if ch == '"':
                 in_double = False
+                double_quote_start = -1
             i += 1
             continue
 
@@ -266,6 +366,7 @@ def normalize_ps_command(command: str) -> str:
             in_single = True
         elif ch == '"':
             in_double = True
+            double_quote_start = i
 
         out.append(ch)
         i += 1
@@ -277,8 +378,9 @@ def split_shell_segments(command: str) -> list[str]:
     """Split a shell command string on `&&`, `||`, `;`, `|`, newlines, `$(`, `(`, `)`, `{`, and `}`.
 
     Respects `'...'` (including PowerShell `''`), `"..."` (including `\\"` and
-    `` `" ``), PowerShell backtick escapes outside single quotes, and POSIX
-    backslash escapes outside single quotes. Drops empty/whitespace-only segments.
+    `` `" ``), PowerShell here-strings (`@'...'@` and `@"..."@`), PowerShell
+    backtick escapes outside single quotes, and POSIX backslash escapes outside
+    single quotes. Drops empty/whitespace-only segments.
     """
     if not command:
         return []
@@ -289,6 +391,7 @@ def split_shell_segments(command: str) -> list[str]:
     i = 0
     in_single = False
     in_double = False
+    double_quote_start = -1
 
     def _flush() -> None:
         seg = "".join(current).strip()
@@ -311,6 +414,10 @@ def split_shell_segments(command: str) -> list[str]:
             continue
 
         if in_double:
+            if ch == "\\" and _is_win_path_closing_quote(command, double_quote_start, i):
+                current.append(ch)
+                i += 1
+                continue
             if ch == "\\" and i + 1 < n and command[i + 1] in ('"', "\\"):
                 current.append(ch)
                 current.append(command[i + 1])
@@ -324,10 +431,19 @@ def split_shell_segments(command: str) -> list[str]:
             current.append(ch)
             if ch == '"':
                 in_double = False
+                double_quote_start = -1
             i += 1
             continue
 
         # Outside quotes.
+        if ch == "@":
+            hs = _find_ps_here_string_end(command, i)
+            if hs is not None:
+                end_idx, _closed = hs
+                current.append(command[i:end_idx])
+                i = end_idx
+                continue
+
         if ch == "`" and i + 1 < n:
             current.append(ch)
             current.append(command[i + 1])
@@ -350,6 +466,7 @@ def split_shell_segments(command: str) -> list[str]:
             in_single = True
         elif ch == '"':
             in_double = True
+            double_quote_start = i
 
         current.append(ch)
         i += 1
@@ -362,9 +479,9 @@ def tokenize_shell_segment(segment: str) -> tuple[list[str], bool]:
     """Tokenize a single shell segment, failing closed on malformed quoting.
 
     Returns ``(tokens, ok)`` where ``ok`` is ``False`` on unmatched quotes
-    (``'`` or ``"``) or a dangling escape character at the end of the segment.
-    Token text preserves outer quotes so callers can inspect or call
-    :func:`strip_shell_quotes`.
+    (``'`` or ``"``), unclosed PowerShell here-strings, or a dangling escape
+    character at the end of the segment. Token text preserves outer quotes so
+    callers can inspect or call :func:`strip_shell_quotes`.
     """
     if not segment:
         return ([], True)
@@ -375,6 +492,7 @@ def tokenize_shell_segment(segment: str) -> tuple[list[str], bool]:
     i = 0
     in_single = False
     in_double = False
+    double_quote_start = -1
 
     def _flush() -> None:
         if current:
@@ -397,6 +515,10 @@ def tokenize_shell_segment(segment: str) -> tuple[list[str], bool]:
 
         if in_double:
             if ch == "\\":
+                if _is_win_path_closing_quote(segment, double_quote_start, i):
+                    current.append(ch)
+                    i += 1
+                    continue
                 if i + 1 >= n:
                     _flush()
                     return (tokens, False)
@@ -417,10 +539,22 @@ def tokenize_shell_segment(segment: str) -> tuple[list[str], bool]:
             current.append(ch)
             if ch == '"':
                 in_double = False
+                double_quote_start = -1
             i += 1
             continue
 
         # Outside quotes.
+        if ch == "@":
+            hs = _find_ps_here_string_end(segment, i)
+            if hs is not None:
+                end_idx, closed = hs
+                current.append(segment[i:end_idx])
+                if not closed:
+                    _flush()
+                    return (tokens, False)
+                i = end_idx
+                continue
+
         if ch.isspace():
             _flush()
             i += 1
@@ -457,6 +591,7 @@ def tokenize_shell_segment(segment: str) -> tuple[list[str], bool]:
 
         if ch == '"':
             in_double = True
+            double_quote_start = i
             current.append(ch)
             i += 1
             continue
@@ -473,8 +608,9 @@ def tokenize_shell_segment(segment: str) -> tuple[list[str], bool]:
 def strip_shell_quotes(token: str) -> str:
     """Strip matching outer or mid-token `'...'` / `"..."` quotes and unescape inner sequences.
 
-    Handles both whole-token quotes (`"git"`, `'git'`) and mid-token/adjacent quoting
-    (`g"i"t`, `Remove-"Item"`). If quotes are unmatched, returns ``token`` unchanged.
+    Handles whole-token quotes (`"git"`, `'git'`), mid-token/adjacent quoting
+    (`g"i"t`, `Remove-"Item"`), and PowerShell here-strings (`@'...'@`, `@"..."@`).
+    If quotes are unmatched, returns ``token`` unchanged.
     """
     if not token or ("'" not in token and '"' not in token):
         return token
@@ -484,6 +620,7 @@ def strip_shell_quotes(token: str) -> str:
     n = len(token)
     in_single = False
     in_double = False
+    double_quote_start = -1
 
     while i < n:
         ch = token[i]
@@ -502,6 +639,10 @@ def strip_shell_quotes(token: str) -> str:
             continue
 
         if in_double:
+            if ch == "\\" and _is_win_path_closing_quote(token, double_quote_start, i):
+                out.append(ch)
+                i += 1
+                continue
             if ch == "\\" and i + 1 < n and token[i + 1] in ('"', "\\"):
                 out.append(token[i + 1])
                 i += 2
@@ -512,6 +653,7 @@ def strip_shell_quotes(token: str) -> str:
                 continue
             if ch == '"':
                 in_double = False
+                double_quote_start = -1
                 i += 1
                 continue
             out.append(ch)
@@ -519,12 +661,31 @@ def strip_shell_quotes(token: str) -> str:
             continue
 
         # Outside quotes.
+        if ch == "@":
+            hs = _find_ps_here_string_end(token, i)
+            if hs is not None:
+                end_idx, closed = hs
+                if not closed:
+                    return token
+                opened = _match_ps_here_string_open(token, i)
+                assert opened is not None
+                _q, body_start = opened
+                body = token[body_start : end_idx - 2]
+                if body.endswith("\r\n"):
+                    body = body[:-2]
+                elif body.endswith("\n"):
+                    body = body[:-1]
+                out.append(body)
+                i = end_idx
+                continue
+
         if ch == "'":
             in_single = True
             i += 1
             continue
         if ch == '"':
             in_double = True
+            double_quote_start = i
             i += 1
             continue
         if ch == "\\" and i + 1 < n and token[i + 1] in ('"', "'", "\\", "`"):
@@ -553,6 +714,7 @@ def _extract_balanced_parens(text: str, open_idx: int) -> str | None:
     depth = 0
     in_single = False
     in_double = False
+    double_quote_start = -1
     i = open_idx
 
     while i < n:
@@ -567,13 +729,23 @@ def _extract_balanced_parens(text: str, open_idx: int) -> str | None:
             continue
 
         if in_double:
+            if ch == "\\" and _is_win_path_closing_quote(text, double_quote_start, i):
+                i += 1
+                continue
             if ch in ("\\", "`") and i + 1 < n:
                 i += 2
                 continue
             if ch == '"':
                 in_double = False
+                double_quote_start = -1
             i += 1
             continue
+
+        if ch == "@":
+            hs = _find_ps_here_string_end(text, i)
+            if hs is not None:
+                i = hs[0]
+                continue
 
         if ch == "`" and i + 1 < n:
             i += 2
@@ -587,6 +759,7 @@ def _extract_balanced_parens(text: str, open_idx: int) -> str | None:
             continue
         if ch == '"':
             in_double = True
+            double_quote_start = i
             i += 1
             continue
         if ch == "(":
@@ -607,6 +780,7 @@ def _extract_iex_calls(command: str) -> list[str]:
     i = 0
     in_single = False
     in_double = False
+    double_quote_start = -1
     at_cmd_start = True
 
     while i < n:
@@ -622,13 +796,24 @@ def _extract_iex_calls(command: str) -> list[str]:
             continue
 
         if in_double:
+            if ch == "\\" and _is_win_path_closing_quote(command, double_quote_start, i):
+                i += 1
+                continue
             if ch in ("\\", "`") and i + 1 < n:
                 i += 2
                 continue
             if ch == '"':
                 in_double = False
+                double_quote_start = -1
             i += 1
             continue
+
+        if ch == "@":
+            hs = _find_ps_here_string_end(command, i)
+            if hs is not None:
+                i = hs[0]
+                at_cmd_start = False
+                continue
 
         delim_len = _is_segment_delimiter_at(command, i)
         if delim_len > 0:
@@ -663,6 +848,7 @@ def _extract_iex_calls(command: str) -> list[str]:
             in_single = True
         elif ch == '"':
             in_double = True
+            double_quote_start = i
 
         i += 1
 
@@ -830,12 +1016,28 @@ def detect_wrapper_commands(command: str) -> list[str]:
                 results.append(inner)
                 queue.append((inner, depth + 1))
 
-        for seg in split_shell_segments(normalized):
+        segments = split_shell_segments(normalized)
+        for seg_idx, seg in enumerate(segments):
             for inner in _extract_wrapper_from_segment(seg):
                 if inner and inner not in seen:
                     seen.add(inner)
                     results.append(inner)
                     queue.append((inner, depth + 1))
+
+            # Handle piped `... | iex` / `... | Invoke-Expression` (including here-strings).
+            if seg_idx > 0:
+                seg_tokens, _ok = tokenize_shell_segment(seg)
+                if len(seg_tokens) == 1 and _basename_lower(seg_tokens[0]) in _IEX_CMDS:
+                    prev_seg = segments[seg_idx - 1]
+                    prev_tokens, _prev_ok = tokenize_shell_segment(prev_seg)
+                    if len(prev_tokens) >= 2 and _basename_lower(prev_tokens[0]) in _ECHO_PIPE_CMDS:
+                        piped_inner = strip_shell_quotes(" ".join(prev_tokens[1:]).strip()).strip()
+                    else:
+                        piped_inner = strip_shell_quotes(prev_seg.strip()).strip()
+                    if piped_inner and piped_inner not in seen:
+                        seen.add(piped_inner)
+                        results.append(piped_inner)
+                        queue.append((piped_inner, depth + 1))
 
     return results
 

@@ -6,7 +6,7 @@ description: >-
   audio/video/creative suites, Excel/Office, zero-AXTree games/canvas/DirectX,
   native Win32/Electron/Qt tools, and OS dialogs — with a 3-tier
   native/virtual desktop matrix, universal perception cascade, hyper-parallel
-  real browsers (8–32 tabs) as one surface among all apps, zero-ceremony
+  real browsers (#unlimited, RAM/CPU/backpressure-governed) as one surface among all apps, zero-ceremony
   GhostHands Python facade, autonomic Tier A/B authority envelope, Jev-routed
   live Web RAG, Dad-Proof R7 static reports, fail-closed safety rails, and
   outcome telemetry.
@@ -14,7 +14,7 @@ description: >-
 
 # `/cul` — Project Ghost Hands (`MAX CUL v4`)
 
-Operational guide for **Project Ghost Hands (`MAX CUL v4`)** (`fractalpus/cul` + `crates/fractalpus-cul` + `scripts/cul_*.py`). **Universal full-computer actuation** for **ANY program that runs on a computer and can be interacted with via a keyboard and mouse**: IDEs, CAD/3D/Blender/Unity, audio/video/creative suites, Excel/Office, games/canvas/DirectX apps with zero accessibility tree, native Win32/Electron/Qt tools, and OS dialogs. Hyper-parallel real headed Chrome/Edge browsers (8–32 tabs) are **one powerful surface among all apps on the machine**, all driven through the zero-ceremony `GhostHands` Python facade (`from fractalpus.cul import GhostHands, GhostHandsConfig, TierPolicy`). Full architecture reference: `docs/GHOST-HANDS-CUL.md`.
+Operational guide for **Project Ghost Hands (`MAX CUL v4`)** (`fractalpus/cul` + `crates/fractalpus-cul` + `scripts/cul_*.py`). **Universal full-computer actuation** for **ANY program that runs on a computer and can be interacted with via a keyboard and mouse**: IDEs, CAD/3D/Blender/Unity, audio/video/creative suites, Excel/Office, games/canvas/DirectX apps with zero accessibility tree, native Win32/Electron/Qt tools, and OS dialogs. Hyper-parallel real headed Chrome/Edge browsers (`#unlimited`, RAM/CPU/backpressure-governed) are **one powerful surface among all apps on the machine**, all driven through the zero-ceremony `GhostHands` Python facade (`from fractalpus.cul import GhostHands, GhostHandsConfig, TierPolicy`). Full architecture reference: `docs/GHOST-HANDS-CUL.md`.
 
 Tier A autonomous workflows (isolated full-computer app automation, parallel research, E2E verification, inspection) are **default ON** with zero ceremony, while Tier B sensitive/external mutations, anti-bot challenges, and `.ops/cul_kill_switch` remain strictly lease-bounded and **fail-closed**.
 
@@ -49,10 +49,10 @@ Across all three tiers (`isolated_hdesk`, `watchable_vd`, and `foreground_copilo
 
 ## 3. Dual-Mode Real Chrome/Edge Bridge (Browser Surface)
 
-Hyper-parallel real headed browsers (8–32 tabs) serve as **one powerful surface among all apps on the machine**:
+Hyper-parallel real headed browsers (`#unlimited`, RAM/CPU/backpressure-governed) serve as **one powerful surface among all apps on the machine**:
 
 - **Mode 1 (`attach_user`):** Attach over local CDP (`127.0.0.1:9222`) to the user's live signed-in Chrome/Edge inside an isolated colored `Fractalpus Swarm` tab group (user tabs untouched).
-- **Mode 2 (`persistent_swarm`):** Persistent headed real-Chrome profile (`%LOCALAPPDATA%\fractalpus\browser-profile` on Windows / `~/.local/share/fractalpus/browser-profile` on POSIX) for **8–32 parallel tabs** with zero focus theft (`before_hwnd == after_hwnd`) and live DOM + AXTree + `<200ms` hosted `jev-1.16.0` System-1 Vision API (`api.typesafe.ai`, local tile pre-crop/padding) grounding.
+- **Mode 2 (`persistent_swarm`):** Persistent headed real-Chrome profile (`%LOCALAPPDATA%\fractalpus\browser-profile` on Windows / `~/.local/share/fractalpus/browser-profile` on POSIX) for **`#unlimited` parallel tabs** (RAM/CPU/backpressure-governed) with zero focus theft (`before_hwnd == after_hwnd`) and live DOM + AXTree + `<200ms` hosted `jev-1.16.0` System-1 Vision API (`api.typesafe.ai`, local tile pre-crop/padding) grounding.
 - **Default (`mode="auto_dual"`):** Tries `attach_user` when local CDP is reachable and seamlessly uses `persistent_swarm` otherwise.
 
 ## 4. Native Runtime (`cul_cli` / `culd`)
@@ -84,7 +84,10 @@ Single-command Web RAG pipeline chaining `cul_research_scout` -> `cul_jev_parser
 python scripts/cul_web_rag.py --query "<topic>" --urls https://example.com --scout-mode mock
 ```
 
-Defaults to deterministic offline/mock mode; live Jev API calls require explicit opt-in (`--jev-live`).
+- `scripts/cul_web_rag.py` CLI defaults to `--scout-mode mock` (choices: `mock`, `live`, `auto`, `http`, `ghost_hands`).
+- `scripts/cul_multitab_cli.py` CLI defaults to `--scout-mode mock` (choices: `mock`, `live`, `auto`).
+- `scripts/cul_web_rag_router.py` router functions default to `scout_mode="auto"`.
+- Live Jev API calls require explicit opt-in (`--jev-live`).
 
 ## 6. R6 — Bounded Multi-Tab CDP Browser Farms
 

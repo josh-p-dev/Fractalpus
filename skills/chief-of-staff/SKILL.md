@@ -11,8 +11,8 @@ Role: `pcp/roles/chief_of_staff.md` (`allow_at_levels`: `["L0","L1","L2","L3"]`)
 
 ## 1. Adaptive 4-Tier Invocation
 `L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Native /swarm Atomic Workers & Subagents`.
-- **Large Multi-Subsystem Waves (`> 10` files):** Keep strict 4-tier routing with zero native `/swarm` workers at L0/L1/L2 and hard `L4+` ceiling.
-- **Focused PRs / Release Bumps / Bugfixes (`<= 10` files, `topology.sniper_max_files: 10`):** Use 1-hop `fractalpus bus launch-sniper`.
+- **Multi-Subsystem Epics (`> topology.sniper_max_files` files, default `20` in `fractalpus.config.json`):** Keep strict 4-tier routing with zero native `/swarm` workers at L0/L1/L2 and hard `L4+` ceiling.
+- **Isolated / Focused Single-Subsystem Tasks (`<= topology.sniper_max_files` files, default `20` in `fractalpus.config.json`):** May use 1-hop `fractalpus bus launch-sniper`.
 - **L0:** `fractalpus bus launch-one --level L1 --role chief_of_staff --auto-role-layer` (no native `/swarm` workers).
 - **L1:** `fractalpus bus launch-one --level L2 --role chief_of_staff --auto-role-layer` (no native `/swarm` workers).
 - **L2:** `fractalpus bus launch-one --level L3 --role chief_of_staff --auto-role-layer --epic <N> --parent-issue <M>` (`level:l3`).
@@ -31,8 +31,8 @@ Read-only on source code; write only in `<output_dir>`/`<ops_dir>`.
 5. **Git:** `git status -sb`, `git worktree list`, `git rev-parse HEAD` under `paths.worktree_root`.
 6. **Briefs:** Disjoint briefs from `plan.md` + `issues_spec.md` (`--owned-glob`, E2E oracle cmds, `DONE.json`).
 7. **PR Prep:** `Closes #<M>`, `git diff --name-only`, SHAs, exit codes, open tensions.
-8. **Active Wave Watch:** When assigned to watch a wave, MUST actively run `scripts/ci_router.py` (or a `60-90s` `schedule` watch loop) until `open_prs == 0`; never yield silently with "standing by" or "ready to route".
-9. **Zero-Unwatched-Wait Law:** NEVER end a turn waiting on delegated agents without arming either `fractalpus bus watch` OR `schedule(DurationSeconds=300..600, TimerCondition="any")`, and NEVER hand-type your own UUID.
+8. **Active Wave Watch:** When assigned to watch a wave, run `scripts/ci_router.py` on reactive wakeup until `open_prs == 0`; never poll with blind `schedule(DurationSeconds=...)` timers or yield silently with "standing by" / "ready to route".
+9. **Push, Don't Poll Law:** Children MUST push `send_message(Recipient=parent_cid)` on completion, error, or blocker. Parents simply end their turn with **zero polling background tasks** (Antigravity's native reactive messaging wakes them on push, with `fractalpus autopilot` / `heartbeat_supervisor` as the single OS-level crash-rescue watchdog). NEVER use blind `schedule(DurationSeconds=...)` timers (with or without `TimerCondition`) to poll children or `DONE.json` (blocked at L0/L1/L2 by `hooks/guards/schedule_guard.py`), and NEVER hand-type your own UUID.
 
 ## 4. Receipt & Closeout
 ```markdown
@@ -50,6 +50,6 @@ When an `L1` `chief_of_staff` receives `>= 2` independent ops workstreams (e.g.,
 
 Compact workflow (disjoint lane ownership; one writer per ops domain):
 1. **Manifest (`MANIFEST_L2.json`):** Define one entry per disjoint ops workstream (e.g., `merge_train`, `board_sync`, `hygiene_install`) with required fields: `slot`, `title`, `level` (`"L2"`), `role` (`"chief_of_staff"`), `brief_path`, `output_dir`, `owned_globs`, and `auto_role_layer: true`.
-2. **Launch & Verify IDs:** Run `fractalpus bus launch --manifest MANIFEST_L2.json --parent-cid <L1_CID> --repo-root <repo>` and verify BOTH that it exited `0` AND that `MANIFEST_L2.json` now contains non-empty, distinct `conversation_id` values for **every** planned lane before watching (`org_bus_supervisor.py` silently drops entries missing `conversation_id`).
-3. **Watch (reactive):** `fractalpus bus watch --manifest MANIFEST_L2.json --wake-mode all`
+2. **Launch & Verify IDs:** Run `fractalpus bus launch --manifest MANIFEST_L2.json --parent-cid <L1_CID> --repo-root <repo>` and verify BOTH that it exited `0` AND that `MANIFEST_L2.json` now contains non-empty, distinct `conversation_id` values for **every** planned lane before ending your turn (`org_bus_supervisor.py` silently drops entries missing `conversation_id`).
+3. **Wait for Push (Event-Driven):** End your turn with **zero polling background tasks**. Each L2 lane MUST push `send_message(Recipient=parent_cid)` on completion, error, or blocker (native reactive messaging wakes L1 on push; `fractalpus autopilot` / `heartbeat_supervisor` is the single OS-level crash-rescue watchdog).
 4. **Retire (recursive):** Once `DONE.json` receipts are verified, run `fractalpus bus retire --conversation-id <CID> --archive` for each lane (CLI flag is `--conversation-id`, NOT `--cid`).

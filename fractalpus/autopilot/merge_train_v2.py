@@ -54,6 +54,106 @@ _LINKED_ISSUE_RE = re.compile(
     re.IGNORECASE,
 )
 _SEMVER_RE = re.compile(r"^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$")
+_MERGE_SHA_RE = re.compile(r"\b([0-9a-f]{7,40})\b", re.IGNORECASE)
+
+
+def _extract_merge_sha(stdout: str) -> str:
+    match = _MERGE_SHA_RE.search(stdout or "")
+    return match.group(1) if match else "unknown"
+
+
+def _evaluate_semantic_gate_verdict(res: Any) -> tuple[bool, str]:
+    """Interpret a semantic gate verdict returned by ``verify_ast_merge``."""
+    if isinstance(res, bool):
+        return res, "" if res else "returned_false"
+    if isinstance(res, dict):
+        for key in ("ok", "passed", "approved"):
+            if key in res:
+                allowed = bool(res[key])
+                reason = str(
+                    res.get("reason")
+                    or res.get("detail")
+                    or ("" if allowed else res.get("verdict") or "")
+                )
+                return allowed, reason
+        return bool(res), "" if res else "empty_verdict"
+    for attr in ("ok", "passed", "approved"):
+        if hasattr(res, attr):
+            allowed = bool(getattr(res, attr))
+            reason = str(
+                getattr(res, "reason", "")
+                or getattr(res, "detail", "")
+                or ("" if allowed else getattr(res, "verdict", "") or "")
+            )
+            return allowed, reason
+    allowed = bool(res)
+    return allowed, "" if allowed else "falsy_verdict"
+
+
+def _run_optional_semantic_gate(
+    pr_ev: PREligibilityResult,
+    repo_dir: Path,
+) -> tuple[bool, str]:
+    """Optional lazy semantic AST merge gate; gracefully skips when unavailable."""
+    try:
+        from fractalpus.autopilot.phase4_semantic_gate import verify_ast_merge  # type: ignore[import-not-found]
+    except ImportError:
+        return True, ""
+    try:
+        res = verify_ast_merge(repo_dir, list(pr_ev.files))
+    except TypeError:
+        try:
+            res = verify_ast_merge(
+                pr_number=pr_ev.pr_number,
+                head_ref=pr_ev.head_ref,
+                files=list(pr_ev.files),
+                repo_dir=repo_dir,
+            )
+        except TypeError:
+            res = verify_ast_merge(pr_ev)
+    return _evaluate_semantic_gate_verdict(res)
+
+
+def _record_merkle_pr_merge(
+    repo_dir: Path,
+    *,
+    pr_number: int,
+    merge_sha: str,
+    branch: str,
+    issue_number: int | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> None:
+    """Lazy, fail-open Merkle provenance recording for PR merges."""
+    try:
+        from fractalpus.merkle_provenance import MerkleProvenanceLedger
+
+        ledger = MerkleProvenanceLedger(repo_dir / ".ops" / "merkle_provenance.jsonl")
+        ledger.record_pr_merge(
+            actor="autopilot.merge_train_v2",
+            pr_number=pr_number,
+            merge_sha=merge_sha,
+            branch=branch,
+            issue_number=issue_number,
+            metadata=metadata,
+        )
+    except Exception:
+        pass
+
+
+def _record_merkle_custom(
+    repo_dir: Path,
+    *,
+    actor: str,
+    payload: dict[str, Any],
+) -> None:
+    """Lazy, fail-open Merkle provenance recording for custom autopilot actions."""
+    try:
+        from fractalpus.merkle_provenance import MerkleProvenanceLedger
+
+        ledger = MerkleProvenanceLedger(repo_dir / ".ops" / "merkle_provenance.jsonl")
+        ledger.record_action("custom", actor, payload)
+    except Exception:
+        pass
 
 
 def _utc_now_iso() -> str:
@@ -541,6 +641,32 @@ class MergeTrainDaemonV2:
             )
 
         for pr_ev in selected:
+            gate_ok, gate_reason = _run_optional_semantic_gate(pr_ev, self.repo_dir)
+            if not gate_ok:
+                result.skipped_prs.append(
+                    {
+                        "pr_number": pr_ev.pr_number,
+                        "head_ref": pr_ev.head_ref,
+                        "reason": (
+                            f"semantic_gate_rejected:{gate_reason}"
+                            if gate_reason
+                            else "semantic_gate_rejected"
+                        ),
+                    }
+                )
+                alert = {
+                    "event": "merge_train_escalation",
+                    "timestamp": ts,
+                    "pr_number": pr_ev.pr_number,
+                    "head_ref": pr_ev.head_ref,
+                    "reason": "semantic_gate_rejected",
+                    "detail": gate_reason,
+                    "dry_run": self.dry_run,
+                }
+                result.escalations.append(alert)
+                _append_jsonl(self.escalations_log_path, alert)
+                continue
+
             if self.dry_run:
                 result.planned_prs.append(pr_ev.pr_number)
                 continue
@@ -571,8 +697,24 @@ class MergeTrainDaemonV2:
             if pull_proc.returncode != 0:
                 result.errors.append(f"git pull --ff-only origin main failed: {pull_proc.stderr.strip()}")
 
-            result.worktrees_removed.extend(self._cleanup_worktrees_for_branch(pr_ev.head_ref))
-            result.issues_closed.extend(self._ensure_linked_issues_closed(pr_ev.body))
+            removed_wts = self._cleanup_worktrees_for_branch(pr_ev.head_ref)
+            result.worktrees_removed.extend(removed_wts)
+            closed_issues = self._ensure_linked_issues_closed(pr_ev.body)
+            result.issues_closed.extend(closed_issues)
+
+            linked_issues = extract_linked_issues(pr_ev.body)
+            _record_merkle_pr_merge(
+                self.repo_dir,
+                pr_number=pr_ev.pr_number,
+                merge_sha=_extract_merge_sha(merge_proc.stdout),
+                branch=pr_ev.head_ref,
+                issue_number=linked_issues[0] if linked_issues else None,
+                metadata={
+                    "files_count": len(pr_ev.files),
+                    "issues_closed": closed_issues,
+                    "worktrees_removed_count": len(removed_wts),
+                },
+            )
 
         result.duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
         _append_jsonl(self.audit_log_path, {"event": "merge_train_cycle", **result.to_dict()})
@@ -791,6 +933,18 @@ class NeverFreezeBranchCutRelease:
                 result.backport_pr_url = pr_proc.stdout.strip()
             else:
                 result.errors.append(f"gh pr create failed: {pr_proc.stderr.strip()}")
+
+        if result.tag_created:
+            _record_merkle_custom(
+                self.repo_dir,
+                actor="autopilot.release_cut",
+                payload={
+                    "event": "branch_cut_release",
+                    "version_tag": tag,
+                    "branch_name": branch_name,
+                    "pushed": result.pushed,
+                },
+            )
 
         _append_jsonl(self.audit_log_path, {"event": "branch_cut_release", **result.to_dict()})
         return result

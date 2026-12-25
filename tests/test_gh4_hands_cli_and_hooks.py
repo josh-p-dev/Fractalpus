@@ -539,7 +539,7 @@ def test_policy_unarmed_foreground_copilot(tmp_path: Path, monkeypatch: pytest.M
     assert blocked_fb["allowed"] is False
     assert blocked_fb["requires_human_handoff"] is True
     assert blocked_fb["engine"] == "autonomic_bootstrap"
-    assert blocked_fb["rule_id"] == "UNARMED_FOREGROUND_COPILOT"
+    assert blocked_fb["rule_id"] == "FOREGROUND_COPILOT_UNARMED"
 
     for ro_action in ("inspect", "capture", "windows", "list_windows"):
         allowed_fb = ab.evaluate_hands_policy(
@@ -736,11 +736,14 @@ def test_dispatch_hands_browse_matrix_and_delegation(
     bad = ab.dispatch_hands_browse(mode="turbo", repo_root=tmp_path)
     assert bad["ok"] is False and bad["backend"] == "validation"
 
-    # max_tabs clamping 1..32
-    low = ab.dispatch_hands_browse(urls=["https://example.com"], max_tabs=0, dry_run=True, repo_root=tmp_path)
-    assert low["max_tabs"] == 1
-    high = ab.dispatch_hands_browse(urls=["https://example.com"], max_tabs=99, dry_run=True, repo_root=tmp_path)
-    assert high["max_tabs"] == 32
+    # Rev-28: max_tabs is dynamic unbounded (None) or any positive int; <= 0 and bool rejected cleanly
+    for bad_tabs in (0, -5, True, False):
+        bad_t = ab.dispatch_hands_browse(urls=["https://example.com"], max_tabs=bad_tabs, dry_run=True, repo_root=tmp_path)
+        assert bad_t["ok"] is False, (bad_tabs, bad_t)
+    for ok_tabs in (None, 64, 128, 256):
+        ok_t = ab.dispatch_hands_browse(urls=["https://example.com"], max_tabs=ok_tabs, dry_run=True, repo_root=tmp_path)
+        assert ok_t["ok"] is True, (ok_tabs, ok_t)
+        assert ok_t["max_tabs"] == ok_tabs, (ok_tabs, ok_t)
 
     # All-Tier-B non-dry-run -> ok=False
     all_b = ab.dispatch_hands_browse(
@@ -957,7 +960,7 @@ def test_ghost_hands_gh3_signature_delegation_and_act_goal_verb_fallback(
     assert recorded["browse_swarm"] == {
         "targets_or_query": ["https://docs.python.org/3/"],
         "max_tabs": 6,
-        "mode": "persistent_swarm",
+        "mode": "persistent_profile",
     }
 
     b_query = ab.dispatch_hands_browse(
@@ -986,10 +989,10 @@ def test_ghost_hands_gh3_signature_delegation_and_act_goal_verb_fallback(
         "surface": "desktop",
         "app": "",
         "urls": None,
-        "desktop_tier": "watchable_vd",
+        "desktop_tier": "watchable_os_desktop",
         "mode": "auto_dual",
         "max_tabs": 12,
-        "context": {"copilot_armed": False, "desktop_tier": "watchable_vd"},
+        "context": {"copilot_armed": False, "desktop_tier": "watchable_os_desktop"},
     }
 
 
@@ -1012,12 +1015,13 @@ def test_dispatch_hands_attach_validation_closed_and_live(tmp_path: Path) -> Non
     assert closed["launch_shortcut"]
 
     # Live loopback CDP /json/version via ephemeral http.server
-    with _fake_cdp_server(browser_version="Chrome/136.0.1.2") as (port, ws_url, ver):
+    with _fake_cdp_server(browser_version="Chrome/136.0.1.2") as (port, _ws_url, ver):
         live = ab.dispatch_hands_attach(host="127.0.0.1", port=port, repo_root=tmp_path)
         assert live["ok"] is True
         assert live["cdp_live"] is True
         assert live["browser_version"] == ver
-        assert live["ws_debugger_url"] == ws_url
+        assert live["ws_debugger_url"] == f"ws://127.0.0.1:{port}/devtools/browser/<redacted>"
+        assert "test-id" not in live["ws_debugger_url"]
 
 
 # ---------------------------------------------------------------------------
@@ -1537,3 +1541,129 @@ def test_public_hygiene_and_doc_sync_parity() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
+
+
+# ---------------------------------------------------------------------------
+# 4. S-01b Containment, P-01 Privacy Redaction, Rev-28 Tabs, Hook Fast-Path
+# ---------------------------------------------------------------------------
+
+
+def test_s01b_foreground_copilot_fail_closed_matrix(tmp_path: Path) -> None:
+    cases = [
+        # Desktop unarmed foreground_copilot
+        dict(action="click", target="notepad.exe", surface="desktop", desktop_tier="foreground_copilot"),
+        # Browser unarmed foreground_copilot
+        dict(action="click", target="http://127.0.0.1:8000", surface="browser", desktop_tier="foreground_copilot"),
+        # Context downgrade attempt cannot bypass foreground_copilot check
+        dict(
+            action="click",
+            target="notepad.exe",
+            surface="desktop",
+            desktop_tier="foreground_copilot",
+            context={"desktop_tier": "isolated_hdesk"},
+        ),
+        # Explicit arm_foreground_copilot=False overrides context copilot_armed=True
+        dict(
+            action="click",
+            target="notepad.exe",
+            surface="desktop",
+            desktop_tier="foreground_copilot",
+            context={"copilot_armed": True},
+            arm_foreground_copilot=False,
+        ),
+    ]
+    for kwargs in cases:
+        pol = ab.evaluate_hands_policy(repo_root=tmp_path, **kwargs)
+        assert pol["allowed"] is False, (kwargs, pol)
+        assert pol["requires_human_handoff"] is True, (kwargs, pol)
+        assert pol["rule_id"] == "FOREGROUND_COPILOT_UNARMED", (kwargs, pol)
+        assert pol.get("denial_reason") == "foreground_copilot_not_armed", (kwargs, pol)
+        assert "foreground_copilot_not_armed" in str(pol.get("reason", "")), (kwargs, pol)
+
+
+def test_p01_hands_status_and_attach_mask_home_and_redact_ws(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    entry = _load_cli_entrypoints()["script_cli"]
+    username = Path.home().name
+    has_meaningful_user = len(username) >= 3
+
+    rc, out_status, _ = _invoke_cli(
+        entry,
+        ["hands", "status", "--repo", str(tmp_path), "--no-cdp-probe", "--json"],
+        capsys,
+    )
+    assert rc == 0
+    status_data = json.loads(out_status)
+    browser = status_data.get("browser") or {}
+    for field in ("persistent_profile_dir", "attach_launch_hint", "binary_path"):
+        val = browser.get(field)
+        if isinstance(val, str) and has_meaningful_user:
+            assert username not in val, f"OS username leaked in browser.{field}: {val!r}"
+    desktop = status_data.get("desktop") or {}
+    for field in ("cul_cli_path", "culd_path", "binary_path"):
+        val = desktop.get(field)
+        if isinstance(val, str) and has_meaningful_user:
+            assert username not in val, f"OS username leaked in desktop.{field}: {val!r}"
+
+    with _fake_cdp_server(browser_version="Chrome/136.0.1.2", ws_path="/devtools/browser/secret-tok-123") as (port, _, _):
+        rc_a, out_attach, _ = _invoke_cli(
+            entry,
+            ["hands", "attach", "--host", "127.0.0.1", "--port", str(port), "--repo", str(tmp_path), "--json"],
+            capsys,
+        )
+        assert rc_a == 0
+        attach_data = json.loads(out_attach)
+        assert attach_data["ws_debugger_url"] == f"ws://127.0.0.1:{port}/devtools/browser/<redacted>"
+        assert "secret-tok-123" not in out_attach
+
+    assert ab.redact_ws_debugger_url("ws://127.0.0.1:9222/devtools/page/abc-def-999") == (
+        "ws://127.0.0.1:9222/devtools/page/<redacted>"
+    )
+    assert ab.redact_ws_debugger_url("ws://127.0.0.1:9222/devtools/browser/xyz-123") == (
+        "ws://127.0.0.1:9222/devtools/browser/<redacted>"
+    )
+
+
+def test_rev28_cli_max_tabs_unbounded_and_rejects_non_positive(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    entry = _load_cli_entrypoints()["script_cli"]
+    repo = str(tmp_path)
+
+    for good_tabs in (None, 64, 128, 256):
+        argv = ["hands", "browse", "--urls", "https://docs.python.org/3/", "--dry-run", "--repo", repo, "--json"]
+        if good_tabs is not None:
+            argv.extend(["--max-tabs", str(good_tabs)])
+        rc, out, _ = _invoke_cli(entry, argv, capsys)
+        assert rc == 0, f"max_tabs={good_tabs} failed: {out}"
+        parsed = json.loads(out)
+        assert parsed["max_tabs"] == good_tabs, (good_tabs, parsed)
+
+    for bad_tabs in ("0", "-1"):
+        rc, _, err = _invoke_cli(
+            entry,
+            ["hands", "browse", "--urls", "https://docs.python.org/3/", "--max-tabs", bad_tabs, "--dry-run", "--repo", repo],
+            capsys,
+        )
+        assert rc != 0, f"expected non-zero exit for --max-tabs {bad_tabs}"
+        assert "positive" in err.lower() or "invalid" in err.lower()
+
+
+def test_hook_fast_path_stdlib_only_imports() -> None:
+    import ast
+
+    stdlib_names = set(getattr(sys, "stdlib_module_names", ()))
+    for hook_name in ("session_start.py", "pcp_recovery_hook.py"):
+        hook_path = HOOKS_DIR / hook_name
+        tree = ast.parse(hook_path.read_text(encoding="utf-8"), filename=str(hook_path))
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root = alias.name.split(".")[0]
+                    assert root in stdlib_names, f"{hook_name} has non-stdlib top-level import: {alias.name}"
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                root = node.module.split(".")[0]
+                assert root in stdlib_names, f"{hook_name} has non-stdlib top-level from-import: {node.module}"

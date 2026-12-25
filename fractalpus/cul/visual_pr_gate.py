@@ -81,6 +81,7 @@ __all__ = [
 ]
 
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+_JPEG_MAGIC = b"\xff\xd8\xff"
 _BROKEN_LINK_RE = re.compile(r"^(?:#|javascript:|about:blank)?$", re.IGNORECASE)
 
 
@@ -205,7 +206,7 @@ def _read_raw_bytes(source: bytes | str | Path) -> bytes:
 
 
 def _decode_image_rgb_from_bytes(raw: bytes) -> tuple[int, int, bytes]:
-    """Decode PNG, PPM, or SVG bytes into ``(width, height, rgb_bytes)``."""
+    """Decode PNG, JPEG, PPM, or SVG bytes into ``(width, height, rgb_bytes)``."""
     if raw.startswith(_PNG_MAGIC):
         if _PILImage is not None:
             if _PILPngImagePlugin is not None:
@@ -224,18 +225,28 @@ def _decode_image_rgb_from_bytes(raw: bytes) -> tuple[int, int, bytes]:
             except Exception:
                 pass
         return load_png_rgb(raw)
+    if raw.startswith(_JPEG_MAGIC):
+        if _PILImage is None:
+            raise ValueError("JPEG decoding requires Pillow")
+        try:
+            with _PILImage.open(io.BytesIO(raw), formats=("JPEG",)) as im:
+                im_rgb = im if im.mode == "RGB" else im.convert("RGB")
+                w, h = im_rgb.size
+                return w, h, im_rgb.tobytes()
+        except Exception as exc:
+            raise ValueError(f"Failed to decode JPEG image: {exc}") from exc
     if raw[:2] in (b"P6", b"P3"):
         return load_ppm_rgb(raw)
     text = raw.decode("utf-8", errors="replace")
     if "<svg" in text.lower():
         return rasterize_svg_to_rgb(text)
-    raise ValueError("Unsupported image format; expected PNG, PPM (P6/P3), or SVG")
+    raise ValueError("Unsupported image format; expected PNG, JPEG, PPM (P6/P3), or SVG")
 
 
 def _decode_image_rgb_fast(raw: bytes) -> tuple[int, int, Any]:
-    """Decode PNG/PPM/SVG bytes into ``(width, height, rgb_bytes_or_ndarray)``.
+    """Decode PNG/JPEG/PPM/SVG bytes into ``(width, height, rgb_bytes_or_ndarray)``.
 
-    When Pillow and NumPy are both available, PNG frames are decoded via Pillow
+    When Pillow and NumPy are both available, PNG/JPEG frames are decoded via Pillow
     directly into an ``(H, W, 3)`` uint8 NumPy array to avoid extra buffer copies.
     Uses ``PngImagePlugin.PngImageFile`` directly to bypass cold ``Image.init()``
     plugin scanning while honoring ``_PILImage is None`` monkeypatches.
@@ -262,6 +273,19 @@ def _decode_image_rgb_fast(raw: bytes) -> tuple[int, int, Any]:
                 return w, h, im_rgb.tobytes()
         except Exception:
             pass
+    if raw.startswith(_JPEG_MAGIC):
+        if _PILImage is None:
+            raise ValueError("JPEG decoding requires Pillow")
+        try:
+            with _PILImage.open(io.BytesIO(raw), formats=("JPEG",)) as im:
+                im_rgb = im if im.mode == "RGB" else im.convert("RGB")
+                w, h = im_rgb.size
+                if _np is not None:
+                    arr = _np.asarray(im_rgb, dtype=_np.uint8)
+                    return w, h, arr
+                return w, h, im_rgb.tobytes()
+        except Exception as exc:
+            raise ValueError(f"Failed to decode JPEG image: {exc}") from exc
     return _decode_image_rgb_from_bytes(raw)
 
 
@@ -1365,7 +1389,7 @@ class VisualPrGate:
             w_c, h_c, rgb_c = _decode_image_rgb_fast(raw_c)
         tier0_passed = True
         tier0_findings: list[str] = []
-        if not raw_c.startswith(_PNG_MAGIC) and raw_c[:2] not in (b"P6", b"P3"):
+        if not raw_c.startswith(_PNG_MAGIC) and not raw_c.startswith(_JPEG_MAGIC) and raw_c[:2] not in (b"P6", b"P3"):
             cand_text = raw_c.decode("utf-8", errors="replace")
             if "<svg" in cand_text.lower():
                 tier0_passed, tier0_findings = check_svg_structural_invariants(cand_text)
@@ -1466,6 +1490,11 @@ class VisualPrGate:
             )
             receipt.markdown_table = self.format_pr_markdown(receipt)
             return receipt
+
+        if screenshot_out is not None:
+            from fractalpus.cul.visual_qa_runner import validate_private_capture_path
+
+            screenshot_out = validate_private_capture_path(screenshot_out)
 
         probe = probe_rust_dxgi_cul(
             cul_bin_path=cul_cli_bin or self.config.cul_cli_bin,
@@ -2220,6 +2249,14 @@ def run_cli_auto_pr_visual_reflex(
     ask_pack_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Run the Auto-CUL Visual PR Gate + optional Jev-1.16.0 vision reflex."""
+    if screenshots_dir is not None:
+        from fractalpus.cul.visual_qa_runner import validate_private_capture_path
+
+        screenshots_dir = validate_private_capture_path(
+            screenshots_dir,
+            repo_root=repo_root if (Path(repo_root) / ".git").exists() else None,
+        )
+
     from fractalpus.cul.auto_pr_visual_reflex import run_auto_pr_visual_reflex
 
     return run_auto_pr_visual_reflex(

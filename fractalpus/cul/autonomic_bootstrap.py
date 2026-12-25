@@ -22,8 +22,104 @@ from typing import Any
 PROBE_SCHEMA_VERSION = "ghost_hands_probe.v1"
 PROBE_CACHE_REL_PATH = ".ops/ghost_hands_probe.json"
 PROBE_CACHE_TTL_SECONDS = 30.0
-VALID_DESKTOP_TIERS = ("isolated_hdesk", "watchable_vd", "foreground_copilot")
-VALID_BROWSER_MODES = ("auto", "attach", "swarm")
+VALID_DESKTOP_TIERS = ("isolated_hdesk", "watchable_os_desktop", "foreground_copilot")
+VALID_BROWSER_MODES = ("persistent_profile", "attach_user", "auto_dual")
+
+_DESKTOP_TIER_ALIASES: dict[str, str] = {
+    "isolated_hdesk": "isolated_hdesk",
+    "watchable_os_desktop": "watchable_os_desktop",
+    "watchable_vd": "watchable_os_desktop",
+    "foreground_copilot": "foreground_copilot",
+}
+
+_BROWSER_MODE_ALIASES: dict[str, str] = {
+    "persistent_profile": "persistent_profile",
+    "persistent_swarm": "persistent_profile",
+    "persistent": "persistent_profile",
+    "swarm": "persistent_profile",
+    "attach_user": "attach_user",
+    "attach": "attach_user",
+    "auto_dual": "auto_dual",
+    "auto": "auto_dual",
+}
+
+_CANONICAL_TO_GH2_BROWSER_MODE: dict[str, str] = {
+    "persistent_profile": "persistent",
+    "attach_user": "attach",
+    "auto_dual": "auto",
+}
+
+_WIN_HOME_RE = re.compile(r"[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s\"']+", re.IGNORECASE)
+_MAC_HOME_RE = re.compile(r"/Users/[^/\s\"']+")
+_LINUX_HOME_RE = re.compile(r"/home/[^/\s\"']+")
+_WS_DEVTOOLS_TOKEN_RE = re.compile(r"(/devtools/(?:browser|page)/)[^/?#\s\"']+", re.IGNORECASE)
+
+
+def normalize_desktop_tier(tier: str | None) -> str:
+    """Normalize a desktop tier name; maps ``watchable_vd`` -> ``watchable_os_desktop``."""
+    raw = (tier or "isolated_hdesk").strip().lower()
+    if not raw:
+        return "isolated_hdesk"
+    return _DESKTOP_TIER_ALIASES.get(raw, raw)
+
+
+def normalize_browser_mode(mode: str | None) -> str:
+    """Normalize a browser mode name to canonical ``persistent_profile``/``attach_user``/``auto_dual``."""
+    raw = (mode or "persistent_profile").strip().lower()
+    if not raw:
+        return "persistent_profile"
+    return _BROWSER_MODE_ALIASES.get(raw, raw)
+
+
+def _to_gh2_browser_mode(mode: str | None) -> str:
+    canonical = normalize_browser_mode(mode)
+    return _CANONICAL_TO_GH2_BROWSER_MODE.get(canonical, canonical)
+
+
+_HOME_DIR_CACHE: list[tuple[str, str, str]] | None = None
+
+
+def _get_home_dir_patterns() -> list[tuple[str, str, str]]:
+    global _HOME_DIR_CACHE
+    if _HOME_DIR_CACHE is not None:
+        return _HOME_DIR_CACHE
+    entries: list[tuple[str, str, str]] = []
+    seen: set[str] = set()
+    for raw_home in (str(Path.home()), os.path.expanduser("~")):
+        if raw_home and raw_home != "~" and raw_home not in seen:
+            seen.add(raw_home)
+            placeholder = "%USERPROFILE%" if ("\\" in raw_home or (len(raw_home) >= 2 and raw_home[1] == ":")) else "~"
+            entries.append((raw_home, raw_home.replace("\\", "/"), placeholder))
+    _HOME_DIR_CACHE = entries
+    return entries
+
+
+def mask_home_path(value: str | None) -> str | None:
+    """Mask OS user home directory prefixes in paths and command strings (P-01)."""
+    if value is None or not isinstance(value, str) or len(value) < 6:
+        return value
+    if "/" not in value and "\\" not in value:
+        return value
+    result = value
+    for home, fwd, placeholder in _get_home_dir_patterns():
+        if home in result:
+            result = result.replace(home, placeholder)
+        if fwd in result:
+            result = result.replace(fwd, placeholder)
+    if "users" in result.lower() or "/home/" in result:
+        result = _WIN_HOME_RE.sub("%USERPROFILE%", result)
+        result = _MAC_HOME_RE.sub("~", result)
+        result = _LINUX_HOME_RE.sub("~", result)
+    return result
+
+
+def redact_ws_debugger_url(url: str | None) -> str | None:
+    """Redact CDP WebSocket browser/page tokens while preserving scheme/host/port (P-01)."""
+    if url is None or not isinstance(url, str):
+        return url
+    if not url:
+        return url
+    return _WS_DEVTOOLS_TOKEN_RE.sub(r"\1<redacted>", url)
 GHOST_HANDS_READY_HINT = (
     "[GHOST HANDS READY] fractalpus hands (desktop|act|browse|status) | "
     "ANY OS App/GUI (Real Mouse+Keyboard across Isolated HDESKs / Virtual Desktops 2..N / Co-Pilot) "
@@ -209,6 +305,10 @@ __all__ = [
     "PROBE_CACHE_TTL_SECONDS",
     "VALID_DESKTOP_TIERS",
     "VALID_BROWSER_MODES",
+    "normalize_desktop_tier",
+    "normalize_browser_mode",
+    "mask_home_path",
+    "redact_ws_debugger_url",
     "GHOST_HANDS_READY_HINT",
     "GHOST_HANDS_KILL_SWITCH_HINT",
     "probe_ghost_hands_readiness",
@@ -674,10 +774,18 @@ def probe_ghost_hands_readiness(
                 browser_info["_cdp_probed"] = True
                 cdp_refreshed = True
 
-            authority_info["kill_switch_path"] = str(ks_path)
+            authority_info["kill_switch_path"] = mask_home_path(str(ks_path))
             authority_info["kill_switch_engaged"] = kill_switch_engaged
+            browser_info["binary_path"] = mask_home_path(browser_info.get("binary_path"))
+            browser_info["persistent_profile_dir"] = mask_home_path(browser_info.get("persistent_profile_dir"))
+            browser_info["attach_launch_hint"] = mask_home_path(browser_info.get("attach_launch_hint"))
+            desktop_info = dict(cached["desktop"])
+            desktop_info["cul_cli_path"] = mask_home_path(desktop_info.get("cul_cli_path"))
+            desktop_info["culd_path"] = mask_home_path(desktop_info.get("culd_path"))
+            desktop_info["tiers"] = list(VALID_DESKTOP_TIERS)
 
             payload = dict(cached)
+            payload["desktop"] = desktop_info
             payload["browser"] = browser_info
             payload["authority"] = authority_info
             payload["from_cache"] = True
@@ -696,6 +804,18 @@ def probe_ghost_hands_readiness(
     modules = _discover_modules()
     cdp_live = _probe_loopback_tcp(cdp_host, cdp_port) if probe_cdp_socket else False
     endpoint_host = _format_host_for_url(cdp_host)
+    masked_cul_cli = mask_home_path(cul_cli_path)
+    masked_culd = mask_home_path(culd_path)
+    masked_browser_path = mask_home_path(browser_path)
+    masked_profile_dir = mask_home_path(profile_dir)
+    masked_attach_hint = mask_home_path(
+        generate_cdp_launch_shortcut(
+            browser_path,
+            port=cdp_port,
+            profile_dir=profile_dir,
+        )
+    )
+    masked_ks_path = mask_home_path(str(ks_path))
 
     from datetime import datetime, timezone
 
@@ -709,8 +829,8 @@ def probe_ghost_hands_readiness(
         "universal_surface_order": ["desktop", "browser"],
         "hint": GHOST_HANDS_KILL_SWITCH_HINT if kill_switch_engaged else GHOST_HANDS_READY_HINT,
         "desktop": {
-            "cul_cli_path": cul_cli_path,
-            "culd_path": culd_path,
+            "cul_cli_path": masked_cul_cli,
+            "culd_path": masked_culd,
             "cul_cli_available": cul_cli_path is not None,
             "culd_available": culd_path is not None,
             "native_backend_available": (cul_cli_path is not None) or (culd_path is not None),
@@ -718,29 +838,27 @@ def probe_ghost_hands_readiness(
             "platform": sys.platform,
         },
         "browser": {
-            "binary_path": browser_path,
+            "binary_path": masked_browser_path,
             "binary_name": browser_name,
             "browser_available": browser_path is not None,
-            "persistent_profile_dir": profile_dir,
+            "persistent_profile_dir": masked_profile_dir,
+            "default_mode": "persistent_profile",
             "cdp_host": cdp_host,
             "cdp_port": cdp_port,
             "cdp_endpoint": f"http://{endpoint_host}:{cdp_port}",
             "cdp_live": cdp_live,
             "_cdp_probed": bool(probe_cdp_socket),
-            "attach_launch_hint": generate_cdp_launch_shortcut(
-                browser_path,
-                port=cdp_port,
-                profile_dir=profile_dir,
-            ),
+            "attach_launch_hint": masked_attach_hint,
         },
         "modules": modules,
         "authority": {
-            "kill_switch_path": str(ks_path),
+            "kill_switch_path": masked_ks_path,
             "kill_switch_engaged": kill_switch_engaged,
             "autonomic_default": True,
             "tier_a_summary": (
-                "Native OS actuation in isolated_hdesk/watchable_vd (or armed foreground_copilot), "
-                "browser research/reading/navigation/screenshots, and localhost/staging E2E tests."
+                "Native OS actuation in isolated_hdesk/watchable_os_desktop (alias watchable_vd) "
+                "or armed foreground_copilot, browser research/reading/navigation/screenshots, "
+                "and localhost/staging E2E tests."
             ),
             "tier_b_summary": (
                 "Payments/financials, external public posts/messages on non-local targets, "
@@ -886,9 +1004,48 @@ def _normalize_delegated_policy(
 
 _BROWSER_MODE_TO_GH3: dict[str, str] = {
     "auto": "auto_dual",
+    "auto_dual": "auto_dual",
     "attach": "attach_user",
-    "swarm": "persistent_swarm",
+    "attach_user": "attach_user",
+    "swarm": "persistent_profile",
+    "persistent": "persistent_profile",
+    "persistent_swarm": "persistent_profile",
+    "persistent_profile": "persistent_profile",
 }
+
+
+def _resolve_copilot_arm_state(
+    arm_foreground_copilot: bool | None,
+    ctx: dict[str, Any],
+) -> tuple[bool, bool]:
+    """Fail-closed arm resolution.
+
+    Returns ``(armed, explicitly_disarmed)``.
+    If ANY of ``arm_foreground_copilot``, ``ctx["arm_foreground_copilot"]``, or
+    ``ctx["copilot_armed"]`` is explicitly ``False``, returns ``(False, True)``.
+    ``armed`` is ``True`` ONLY if at least one is explicitly ``True`` and NONE is ``False``.
+    """
+    flags = (
+        arm_foreground_copilot,
+        ctx.get("arm_foreground_copilot"),
+        ctx.get("copilot_armed"),
+    )
+    if any(flag is False for flag in flags):
+        return False, True
+    if any(flag is True for flag in flags):
+        return True, False
+    return False, False
+
+
+def _validate_max_tabs(max_tabs: int | None) -> tuple[int | None, str | None]:
+    """Validate Rev-28 ``max_tabs``: ``None`` or any positive int (no hard cap clamp)."""
+    if max_tabs is None:
+        return None, None
+    if isinstance(max_tabs, bool) or not isinstance(max_tabs, int):
+        return None, f"Invalid max_tabs '{max_tabs}'. Expected a positive integer or None."
+    if max_tabs <= 0:
+        return None, f"Invalid max_tabs {max_tabs}. Must be a positive integer (> 0) or None."
+    return max_tabs, None
 
 
 def _instantiate_ghost_hands(gh_mod: Any, root: Path) -> Any:
@@ -914,6 +1071,7 @@ def _delegate_tier_policy(
     desktop_tier: str,
     root: Path,
     context: dict[str, Any],
+    arm_foreground_copilot: bool | None = None,
 ) -> dict[str, Any] | None:
     mod = _try_import_optional("fractalpus.cul.tier_policy")
     if mod is None:
@@ -941,8 +1099,20 @@ def _delegate_tier_policy(
     try:
         import inspect
 
+        canonical_tier = normalize_desktop_tier(desktop_tier)
+        armed, explicitly_disarmed = _resolve_copilot_arm_state(arm_foreground_copilot, context)
         delegated_ctx = dict(context)
-        delegated_ctx.setdefault("desktop_tier", desktop_tier)
+        # Never allow caller context to downgrade desktop_tier (S-01b P0 containment).
+        delegated_ctx["desktop_tier"] = canonical_tier
+        if explicitly_disarmed:
+            delegated_ctx["arm_foreground_copilot"] = False
+            delegated_ctx["copilot_armed"] = False
+        elif armed:
+            delegated_ctx["arm_foreground_copilot"] = True
+            delegated_ctx["copilot_armed"] = True
+        elif arm_foreground_copilot is not None:
+            delegated_ctx["arm_foreground_copilot"] = bool(arm_foreground_copilot)
+
         delegated_action = (
             "list_windows"
             if (action or "").strip().lower() == "windows"
@@ -954,9 +1124,10 @@ def _delegate_tier_policy(
             "action": delegated_action,
             "target": target,
             "surface": surface,
-            "desktop_tier": desktop_tier,
+            "desktop_tier": canonical_tier,
             "repo_root": root,
             "context": delegated_ctx,
+            "arm_foreground_copilot": (False if explicitly_disarmed else (True if armed else arm_foreground_copilot)),
         }
         accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
         filtered = (
@@ -973,8 +1144,32 @@ def _delegate_tier_policy(
         action=action,
         target=target,
         surface=surface,
-        desktop_tier=desktop_tier,
+        desktop_tier=normalize_desktop_tier(desktop_tier),
     )
+
+
+def _unarmed_foreground_copilot_decision(
+    *,
+    action: str,
+    target: str,
+    surface: str,
+) -> dict[str, Any]:
+    return {
+        "tier": "TIER_B",
+        "allowed": False,
+        "requires_human_handoff": True,
+        "kill_switch_engaged": False,
+        "rule_id": "FOREGROUND_COPILOT_UNARMED",
+        "denial_reason": "foreground_copilot_not_armed",
+        "reason": "foreground_copilot_not_armed: foreground co-pilot requires explicit arm_foreground_copilot=True.",
+        "action": action,
+        "target": target,
+        "surface": surface,
+        "desktop_tier": "foreground_copilot",
+        "scope_isolated": True,
+        "handoff_hint": "Re-run with isolated_hdesk/watchable_os_desktop or explicitly arm foreground co-pilot.",
+        "engine": "autonomic_bootstrap",
+    }
 
 
 def evaluate_hands_policy(
@@ -985,10 +1180,16 @@ def evaluate_hands_policy(
     desktop_tier: str = "isolated_hdesk",
     repo_root: Path | str | None = None,
     context: dict[str, Any] | None = None,
+    arm_foreground_copilot: bool | None = None,
 ) -> dict[str, Any]:
     """Evaluate Tier A / Tier B policy with live kill-switch and fail-closed defaults."""
     root = _resolve_root(repo_root)
     ctx = dict(context) if isinstance(context, dict) else {}
+    canonical_tier = normalize_desktop_tier(desktop_tier)
+    armed, explicitly_disarmed = _resolve_copilot_arm_state(arm_foreground_copilot, ctx)
+    action_l = (action or "").strip().lower()
+    norm_action = re.sub(r"[\s\-/]+", "_", action_l)
+    is_read_only = norm_action in _READ_ONLY_ACTIONS
 
     if _is_kill_switch_engaged(root):
         return {
@@ -1001,7 +1202,7 @@ def evaluate_hands_policy(
             "action": action,
             "target": target,
             "surface": surface,
-            "desktop_tier": desktop_tier,
+            "desktop_tier": canonical_tier,
             "scope_isolated": True,
             "handoff_hint": GHOST_HANDS_KILL_SWITCH_HINT,
             "engine": "autonomic_bootstrap",
@@ -1011,18 +1212,30 @@ def evaluate_hands_policy(
         action=action,
         target=target,
         surface=surface,
-        desktop_tier=desktop_tier,
+        desktop_tier=canonical_tier,
         root=root,
         context=ctx,
+        arm_foreground_copilot=arm_foreground_copilot,
     )
     if delegated is not None:
+        # Post-delegation defense-in-depth (enforce all S-01b fields even if TierPolicy already denied).
+        if (
+            canonical_tier == "foreground_copilot"
+            and not armed
+            and (explicitly_disarmed or not is_read_only)
+        ):
+            blocked = _unarmed_foreground_copilot_decision(
+                action=action,
+                target=target,
+                surface=surface,
+            )
+            blocked["engine"] = delegated.get("engine") or "tier_policy"
+            return blocked
         return delegated
 
-    action_l = (action or "").strip().lower()
     target_l = (target or "").strip().lower()
     combined = f"{action_l} {target_l}"
     norm_combined = re.sub(r"[\s\-/]+", "_", combined)
-    norm_action = re.sub(r"[\s\-/]+", "_", action_l)
     tokens = set(re.findall(r"[a-z0-9]+", combined))
     is_local = _is_local_or_staging_target(target)
 
@@ -1037,7 +1250,7 @@ def evaluate_hands_policy(
             "action": action,
             "target": target,
             "surface": surface,
-            "desktop_tier": desktop_tier,
+            "desktop_tier": canonical_tier,
             "scope_isolated": True,
             "handoff_hint": handoff_hint,
             "engine": "autonomic_bootstrap",
@@ -1054,7 +1267,7 @@ def evaluate_hands_policy(
             "action": action,
             "target": target,
             "surface": surface,
-            "desktop_tier": desktop_tier,
+            "desktop_tier": canonical_tier,
             "scope_isolated": False,
             "handoff_hint": "",
             "engine": "autonomic_bootstrap",
@@ -1112,23 +1325,22 @@ def evaluate_hands_policy(
         )
 
     # 6. Unarmed foreground_copilot mutating action
-    is_read_only = norm_action in _READ_ONLY_ACTIONS
-    if desktop_tier == "foreground_copilot" and not bool(ctx.get("copilot_armed")) and not is_read_only:
-        return _tier_b(
-            "UNARMED_FOREGROUND_COPILOT",
-            "Foreground co-pilot mutation requires copilot_armed=True.",
-            "Re-run with isolated_hdesk/watchable_vd or explicitly arm foreground co-pilot.",
+    if canonical_tier == "foreground_copilot" and not armed and (explicitly_disarmed or not is_read_only):
+        return _unarmed_foreground_copilot_decision(
+            action=action,
+            target=target,
+            surface=surface,
         )
 
     # 7. Tier A native desktop, browser research, and local/staging testing
     if norm_action in _TIER_A_DESKTOP_ACTIONS and (
-        desktop_tier in ("isolated_hdesk", "watchable_vd")
-        or bool(ctx.get("copilot_armed"))
+        canonical_tier in ("isolated_hdesk", "watchable_os_desktop")
+        or armed
         or is_read_only
     ):
         return _tier_a(
             "NATIVE_DESKTOP_ACTUATION",
-            f"Native desktop action '{norm_action}' permitted in tier '{desktop_tier}'.",
+            f"Native desktop action '{norm_action}' permitted in tier '{canonical_tier}'.",
         )
 
     if norm_action in _TIER_A_BROWSER_ACTIONS:
@@ -1158,7 +1370,8 @@ def discover_desktop_windows(
     query: str = "",
 ) -> dict[str, Any]:
     """Discover native desktop windows across the requested tier with policy enforcement."""
-    if desktop_tier not in VALID_DESKTOP_TIERS:
+    canonical_tier = normalize_desktop_tier(desktop_tier)
+    if canonical_tier not in VALID_DESKTOP_TIERS:
         return {
             "ok": False,
             "surface": "desktop",
@@ -1170,6 +1383,7 @@ def discover_desktop_windows(
             "error": f"Invalid desktop_tier '{desktop_tier}'. Expected one of {VALID_DESKTOP_TIERS}.",
             "valid_tiers": list(VALID_DESKTOP_TIERS),
         }
+    desktop_tier = canonical_tier
 
     root = _resolve_root(repo_root)
     policy = evaluate_hands_policy(
@@ -1239,16 +1453,26 @@ def discover_desktop_windows(
         if matrix_cls is not None:
             try:
                 matrix = matrix_cls()
-                for method_name in ("discover_windows", "list_windows"):
+                for method_name in ("discover_windows", "list_windows", "find_windows", "list_desktop_windows"):
                     method = getattr(matrix, method_name, None)
                     if callable(method):
                         import inspect
 
                         sig = inspect.signature(method)
-                        kwargs = {"desktop_tier": desktop_tier, "query": query}
+                        if method_name == "find_windows":
+                            kwargs: dict[str, Any] = {"title_contains": query or None}
+                        elif method_name == "list_desktop_windows":
+                            kwargs = {"desktop_name": desktop_tier}
+                        else:
+                            kwargs = {"desktop_tier": desktop_tier, "query": query}
                         filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
                         found = method(**filtered)
-                        windows = found.get("windows", []) if isinstance(found, dict) else (found if isinstance(found, list) else [])
+                        if isinstance(found, dict):
+                            windows = found.get("windows", [])
+                        elif isinstance(found, list):
+                            windows = [w.to_dict() if hasattr(w, "to_dict") else w for w in found]
+                        else:
+                            windows = []
                         return {
                             "ok": True,
                             "surface": "desktop",
@@ -1289,7 +1513,8 @@ def capture_desktop_surface(
     out_path: str = "",
 ) -> dict[str, Any]:
     """Capture a native desktop surface or window with tier and kill-switch enforcement."""
-    if desktop_tier not in VALID_DESKTOP_TIERS:
+    canonical_tier = normalize_desktop_tier(desktop_tier)
+    if canonical_tier not in VALID_DESKTOP_TIERS:
         return {
             "ok": False,
             "surface": "desktop",
@@ -1302,6 +1527,7 @@ def capture_desktop_surface(
             "error": f"Invalid desktop_tier '{desktop_tier}'. Expected one of {VALID_DESKTOP_TIERS}.",
             "valid_tiers": list(VALID_DESKTOP_TIERS),
         }
+    desktop_tier = canonical_tier
 
     root = _resolve_root(repo_root)
     policy = evaluate_hands_policy(
@@ -1395,7 +1621,8 @@ def dispatch_hands_desktop(
     copilot_armed: bool = False,
 ) -> dict[str, Any]:
     """Dispatch native OS app/GUI actuation across isolated HDESK, watchable VD, or co-pilot."""
-    if desktop_tier not in VALID_DESKTOP_TIERS:
+    canonical_tier = normalize_desktop_tier(desktop_tier)
+    if canonical_tier not in VALID_DESKTOP_TIERS:
         return {
             "ok": False,
             "surface": "desktop",
@@ -1407,6 +1634,7 @@ def dispatch_hands_desktop(
             "error": f"Invalid desktop_tier '{desktop_tier}'. Expected one of {VALID_DESKTOP_TIERS}.",
             "valid_tiers": list(VALID_DESKTOP_TIERS),
         }
+    desktop_tier = canonical_tier
 
     root = _resolve_root(repo_root)
     action_list = [a.strip() for a in (actions or []) if isinstance(a, str) and a.strip()] or ["inspect"]
@@ -1579,13 +1807,14 @@ def dispatch_hands_browse(
     *,
     urls: list[str] | None = None,
     query: str = "",
-    max_tabs: int = 16,
-    mode: str = "auto",
+    max_tabs: int | None = None,
+    mode: str = "persistent_profile",
     repo_root: Path | str | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Dispatch parallel real-browser research/navigation with per-URL Tier B gating."""
-    if mode not in VALID_BROWSER_MODES:
+    canonical_mode = normalize_browser_mode(mode)
+    if canonical_mode not in VALID_BROWSER_MODES:
         return {
             "ok": False,
             "surface": "browser",
@@ -1594,10 +1823,22 @@ def dispatch_hands_browse(
             "error": f"Invalid browser mode '{mode}'. Expected one of {VALID_BROWSER_MODES}.",
             "valid_modes": list(VALID_BROWSER_MODES),
         }
+    validated_max_tabs, max_tabs_err = _validate_max_tabs(max_tabs)
+    if max_tabs_err is not None:
+        return {
+            "ok": False,
+            "surface": "browser",
+            "mode": canonical_mode,
+            "max_tabs": max_tabs,
+            "backend": "validation",
+            "error": max_tabs_err,
+        }
 
     root = _resolve_root(repo_root)
-    clamped_tabs = max(1, min(32, int(max_tabs)))
-    url_list = [u.strip() for u in (urls or []) if isinstance(u, str) and u.strip()][:clamped_tabs]
+    mode = canonical_mode
+    gh2_mode = _to_gh2_browser_mode(canonical_mode)
+    raw_urls = [u.strip() for u in (urls or []) if isinstance(u, str) and u.strip()]
+    url_list = raw_urls[:validated_max_tabs] if validated_max_tabs is not None else raw_urls
 
     ks_check = evaluate_hands_policy(
         "search" if (query and not url_list) else "browse",
@@ -1610,7 +1851,7 @@ def dispatch_hands_browse(
             "ok": False,
             "surface": "browser",
             "mode": mode,
-            "max_tabs": clamped_tabs,
+            "max_tabs": validated_max_tabs,
             "query": query,
             "dry_run": dry_run,
             "kill_switch_engaged": True,
@@ -1653,7 +1894,7 @@ def dispatch_hands_browse(
             "ok": True,
             "surface": "browser",
             "mode": mode,
-            "max_tabs": clamped_tabs,
+            "max_tabs": validated_max_tabs,
             "query": query,
             "dry_run": True,
             "kill_switch_engaged": False,
@@ -1670,7 +1911,7 @@ def dispatch_hands_browse(
                 f"Dry-run evaluated {len(url_list)} URL(s): {len(allowed_targets)} Tier-A allowed, "
                 f"{len(paused_targets)} Tier-B paused."
                 if url_list
-                else f"Dry-run validated browser mode '{mode}' (max_tabs={clamped_tabs})."
+                else f"Dry-run validated browser mode '{mode}' (max_tabs={validated_max_tabs})."
             ),
         }
 
@@ -1680,7 +1921,7 @@ def dispatch_hands_browse(
             "ok": False,
             "surface": "browser",
             "mode": mode,
-            "max_tabs": clamped_tabs,
+            "max_tabs": validated_max_tabs,
             "query": query,
             "dry_run": False,
             "kill_switch_engaged": False,
@@ -1709,14 +1950,14 @@ def dispatch_hands_browse(
                     gh_mode = _BROWSER_MODE_TO_GH3.get(mode, mode)
                     res = browse_swarm(
                         targets_or_query=(allowed_targets if allowed_targets else query),
-                        max_tabs=clamped_tabs,
+                        max_tabs=validated_max_tabs,
                         mode=gh_mode,
                     )
                 else:
                     kwargs = {
                         "urls": allowed_targets,
                         "query": query,
-                        "max_tabs": clamped_tabs,
+                        "max_tabs": validated_max_tabs,
                         "mode": mode,
                     }
                     filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
@@ -1725,7 +1966,7 @@ def dispatch_hands_browse(
                     res.setdefault("ok", True)
                     res.setdefault("surface", "browser")
                     res.setdefault("mode", mode)
-                    res.setdefault("max_tabs", clamped_tabs)
+                    res.setdefault("max_tabs", validated_max_tabs)
                     res.setdefault("allowed_targets", allowed_targets)
                     res.setdefault("paused_targets", paused_targets)
                     res.setdefault("paused_tier_b_count", len(paused_targets))
@@ -1743,21 +1984,44 @@ def dispatch_hands_browse(
     ws_cls = getattr(ws_mod, "WebSwarmOrchestrator", None) if ws_mod is not None else None
     if ws_cls is not None:
         try:
-            orchestrator = ws_cls()
-            for method_name in ("browse_swarm", "run", "execute"):
+            import inspect
+
+            init_params = inspect.signature(ws_cls).parameters
+            init_kwargs: dict[str, Any] = {}
+            if "browser_mode" in init_params:
+                init_kwargs["browser_mode"] = gh2_mode
+            if "max_tabs" in init_params and validated_max_tabs is not None:
+                init_kwargs["max_tabs"] = validated_max_tabs
+            orchestrator = ws_cls(**init_kwargs)
+            for method_name in ("browse_swarm", "research", "run", "execute"):
                 method = getattr(orchestrator, method_name, None)
                 if callable(method):
-                    import inspect
-
                     sig = inspect.signature(method)
-                    kwargs = {"urls": allowed_targets, "query": query, "max_tabs": clamped_tabs, "mode": mode}
-                    filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
-                    res = method(**filtered)
+                    if method_name == "research" and "queries_or_urls" in sig.parameters:
+                        targets = allowed_targets if allowed_targets else ([query] if query else [])
+                        if targets:
+                            res_raw = method(
+                                queries_or_urls=targets,
+                                query=query,
+                                max_tabs=validated_max_tabs,
+                            )
+                            res = res_raw.to_dict() if hasattr(res_raw, "to_dict") else res_raw
+                        else:
+                            continue
+                    else:
+                        kwargs = {
+                            "urls": allowed_targets,
+                            "query": query,
+                            "max_tabs": validated_max_tabs,
+                            "mode": gh2_mode,
+                        }
+                        filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
+                        res = method(**filtered)
                     if isinstance(res, dict):
                         res.setdefault("ok", True)
                         res.setdefault("surface", "browser")
                         res.setdefault("mode", mode)
-                        res.setdefault("max_tabs", clamped_tabs)
+                        res.setdefault("max_tabs", validated_max_tabs)
                         res.setdefault("allowed_targets", allowed_targets)
                         res.setdefault("paused_targets", paused_targets)
                         res.setdefault("paused_tier_b_count", len(paused_targets))
@@ -1778,7 +2042,7 @@ def dispatch_hands_browse(
         "executed": False,
         "surface": "browser",
         "mode": mode,
-        "max_tabs": clamped_tabs,
+        "max_tabs": validated_max_tabs,
         "query": query,
         "dry_run": False,
         "kill_switch_engaged": False,
@@ -1839,14 +2103,18 @@ def dispatch_hands_act(
     app: str = "",
     urls: list[str] | None = None,
     desktop_tier: str = "isolated_hdesk",
-    mode: str = "auto",
-    max_tabs: int = 16,
+    mode: str = "persistent_profile",
+    max_tabs: int | None = None,
     repo_root: Path | str | None = None,
     dry_run: bool = False,
     copilot_armed: bool = False,
 ) -> dict[str, Any]:
     """Route a universal computer-use goal to native desktop or real-browser dispatch."""
     root = _resolve_root(repo_root)
+    canonical_tier = normalize_desktop_tier(desktop_tier)
+    canonical_mode = normalize_browser_mode(mode)
+    desktop_tier = canonical_tier
+    mode = canonical_mode
     resolved_surface = _resolve_universal_surface(
         goal=goal,
         surface=surface,
@@ -1998,17 +2266,20 @@ def dispatch_hands_attach(
     endpoint = f"http://{endpoint_host}:{port}"
 
     if not _is_loopback_host(host) or not _is_valid_port(port):
+        masked_binary = mask_home_path(browser_binary)
+        masked_profile = mask_home_path(profile_dir)
+        masked_shortcut = mask_home_path(launch_shortcut)
         return {
             "ok": False,
             "cdp_live": False,
             "cdp_endpoint": endpoint,
             "browser_version": None,
             "ws_debugger_url": None,
-            "browser_binary": browser_binary,
-            "persistent_profile_dir": profile_dir,
-            "launch_shortcut": launch_shortcut,
+            "browser_binary": masked_binary,
+            "persistent_profile_dir": masked_profile,
+            "launch_shortcut": masked_shortcut,
             "error": "Only loopback hosts (localhost, 127.0.0.1, ::1) and ports 1..65535 are permitted.",
-            "guidance": f"Use a loopback CDP endpoint (e.g. 127.0.0.1:9222). Launch command: {launch_shortcut}",
+            "guidance": f"Use a loopback CDP endpoint (e.g. 127.0.0.1:9222). Launch command: {masked_shortcut}",
         }
 
     cdp_live = _probe_loopback_tcp(host, port, timeout_s=0.005)
@@ -2034,21 +2305,26 @@ def dispatch_hands_attach(
     rbb_mod = _try_import_optional("fractalpus.cul.real_browser_bridge")
     bridge_available = rbb_mod is not None
 
+    masked_binary = mask_home_path(browser_binary)
+    masked_profile = mask_home_path(profile_dir)
+    masked_shortcut = mask_home_path(launch_shortcut)
+    masked_ws = redact_ws_debugger_url(ws_debugger_url)
+
     return {
         "ok": cdp_live,
         "cdp_live": cdp_live,
         "cdp_endpoint": endpoint,
         "browser_version": browser_version,
-        "ws_debugger_url": ws_debugger_url,
-        "browser_binary": browser_binary,
-        "persistent_profile_dir": profile_dir,
+        "ws_debugger_url": masked_ws,
+        "browser_binary": masked_binary,
+        "persistent_profile_dir": masked_profile,
         "real_browser_bridge_available": bridge_available,
-        "launch_shortcut": launch_shortcut,
+        "launch_shortcut": masked_shortcut,
         "guidance": (
             f"Live CDP endpoint ready at {endpoint}"
             + (f" ({browser_version})" if browser_version else "")
             + "."
             if cdp_live
-            else f"No live CDP browser on {endpoint}. Launch one with: {launch_shortcut}"
+            else f"No live CDP browser on {endpoint}. Launch one with: {masked_shortcut}"
         ),
     }

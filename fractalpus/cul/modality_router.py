@@ -36,6 +36,13 @@ from fractalpus.modality_router import (
 )
 
 __all__ = [
+    "JEV_MODEL_ID",
+    "JEV_STD_2027_INPUT_USD_PER_1M_TOKENS",
+    "JEV_STD_2027_OUTPUT_USD_PER_1M_TOKENS",
+    "JEV_TEXT_CALL_COST_USD",
+    "JEV_VISION_CALL_COST_USD",
+    "JEV_PYRAMID_7TILE_COST_USD",
+    "estimate_jev_cost_usd",
     "CulTier",
     "CulRouteStats",
     "CulRouteResult",
@@ -43,6 +50,25 @@ __all__ = [
     "make_modality_router_adapters",
     "build_ghost_hands_facade",
 ]
+
+JEV_MODEL_ID = "jev-1.16.0"
+JEV_STD_2027_INPUT_USD_PER_1M_TOKENS = 0.042
+JEV_STD_2027_OUTPUT_USD_PER_1M_TOKENS = 0.0
+JEV_TEXT_CALL_COST_USD = 0.000032
+JEV_VISION_CALL_COST_USD = 0.000234
+JEV_PYRAMID_7TILE_COST_USD = 0.000310
+
+
+def estimate_jev_cost_usd(input_tokens: int, output_tokens: int = 0) -> float:
+    """Estimate hosted jev-1.16.0 TypeSafe Std 2027 cost in USD."""
+    if isinstance(input_tokens, bool) or not isinstance(input_tokens, int) or input_tokens < 0:
+        raise ValueError(f"input_tokens must be a non-negative int, got {input_tokens!r}")
+    if isinstance(output_tokens, bool) or not isinstance(output_tokens, int) or output_tokens < 0:
+        raise ValueError(f"output_tokens must be a non-negative int, got {output_tokens!r}")
+    return (
+        (input_tokens / 1_000_000.0) * JEV_STD_2027_INPUT_USD_PER_1M_TOKENS
+        + (output_tokens / 1_000_000.0) * JEV_STD_2027_OUTPUT_USD_PER_1M_TOKENS
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -182,7 +208,7 @@ class CulModalityRouter:
         tier_policy: TierPolicy | None = None,
         enable_tier0_writeback: bool = True,
         default_min_confidence: float = 0.80,
-        tier3_estimated_cost_usd: float = 0.01,
+        tier3_estimated_cost_usd: float = JEV_VISION_CALL_COST_USD,
         worker_id_default: str = "cul-worker",
     ) -> None:
         self.element_store = element_store
@@ -260,16 +286,29 @@ class CulModalityRouter:
         req_params: dict[str, Any] = dict(params) if params is not None else {}
         for priv_key in _PRIVILEGED_POLICY_KEYS:
             req_params.pop(priv_key, None)
-        if effective_surface not in {"desktop", "computer"}:
+        if (
+            effective_surface not in {"desktop", "computer"}
+            and str(req_params.get("desktop_tier") or "").strip().lower() != "foreground_copilot"
+            and "arm_foreground_copilot" not in req_params
+        ):
             req_params.pop("desktop_tier", None)
 
         raw_policy_ctx = req_params.get("policy_context")
         sanitized_policy_ctx: dict[str, Any] = {}
         if isinstance(raw_policy_ctx, Mapping):
+            has_arm_copilot = (
+                "arm_foreground_copilot" in req_params
+                or "arm_foreground_copilot" in raw_policy_ctx
+            )
             for key, val in raw_policy_ctx.items():
                 if key in _PRIVILEGED_POLICY_KEYS or key == "policy_context":
                     continue
-                if key == "desktop_tier" and effective_surface not in {"desktop", "computer"}:
+                if (
+                    key == "desktop_tier"
+                    and effective_surface not in {"desktop", "computer"}
+                    and str(val).strip().lower() != "foreground_copilot"
+                    and not has_arm_copilot
+                ):
                     continue
                 sanitized_policy_ctx[key] = val
             req_params["policy_context"] = sanitized_policy_ctx

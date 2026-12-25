@@ -20,17 +20,20 @@ from __future__ import annotations
 
 import argparse
 import ast
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import datetime
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 from typing import Any
+import urllib.error
+import urllib.request
 
 SCHEMA_VERSION = "1.0"
 
@@ -41,6 +44,7 @@ DETECTOR_INTENT_FLATTENING_CHECK = "INTENT_FLATTENING_CHECK"
 DETECTOR_INTENT_META_SUBSTITUTION = "INTENT_META_SUBSTITUTION"
 DETECTOR_TDD_THEATER = "TDD_THEATER"
 DETECTOR_TDD_SLOP_GUARD = "TDD_SLOP_GUARD"
+DETECTOR_CELLULAR_TASTE_BLOAT = "CELLULAR_TASTE_GODFILE_BLOAT"
 
 ALL_DETECTORS: tuple[str, ...] = (
     DETECTOR_INVENTED_PARALLEL_CAP,
@@ -49,6 +53,7 @@ ALL_DETECTORS: tuple[str, ...] = (
     DETECTOR_INTENT_META_SUBSTITUTION,
     DETECTOR_TDD_THEATER,
     DETECTOR_TDD_SLOP_GUARD,
+    DETECTOR_CELLULAR_TASTE_BLOAT,
 )
 
 EVALUATION_SOURCE = "deterministic_offline_fallback"
@@ -2072,6 +2077,496 @@ def _dedupe_findings(findings: Sequence[dict[str, Any]]) -> list[dict[str, Any]]
     return deduped
 
 
+_CELLULAR_HASH_COMMENT_SUFFIXES: frozenset[str] = frozenset({
+    ".py", ".sh", ".bash", ".yaml", ".yml", ".toml", ".cfg", ".ini", ".rb",
+})
+_CELLULAR_SLASH_COMMENT_SUFFIXES: frozenset[str] = frozenset({
+    ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+    ".rs", ".go", ".c", ".h", ".cc", ".cpp", ".java", ".kt", ".cs", ".swift",
+})
+_CELLULAR_HANDLER_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bdef\s+(?:cmd|handle)_[A-Za-z0-9_]*\s*\("),
+    re.compile(r"\b(?:subparsers\.)?add_parser\s*\("),
+    re.compile(r"^\s*@(?:app|router)\.[A-Za-z0-9_]+\s*\("),
+    re.compile(r"^\s*(?:case|match)\s+.+[:{]"),
+)
+_CELLULAR_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+
+JEV_DEFAULT_MODEL = "jev-1.16.0"
+JEV_DEFAULT_BASE_URL = "https://api.typesafe.ai"
+ANTI_FOSSILIZATION_AXES: tuple[str, ...] = (
+    "hardcoded_or_duplicated_ssot",
+    "brittle_cement_tests",
+    "central_switchboard_monolith",
+)
+_ANTI_FOSSILIZATION_QUESTIONS: dict[str, str] = {
+    "hardcoded_or_duplicated_ssot": (
+        "Does this diff hardcode or duplicate values that should be derived dynamically or imported from SSOT?"
+    ),
+    "brittle_cement_tests": (
+        "Does this diff add brittle change-detector / cement tests that resist evolution?"
+    ),
+    "central_switchboard_monolith": (
+        "Does this diff grow a central switchboard monolith instead of a self-registering cellular design?"
+    ),
+}
+_ANTI_FOSSILIZATION_FLAG_THRESHOLD = 0.70
+
+
+def _fallback_jev_result(
+    *,
+    model: str,
+    jev_invoked: bool,
+    jev_status: str,
+    fallback_reason: str,
+) -> dict[str, Any]:
+    return {
+        "evaluation_source": EVALUATION_SOURCE,
+        "jev_invoked": jev_invoked,
+        "jev_status": jev_status,
+        "model": model,
+        "scores": {},
+        "flagged_axes": [],
+        "flagged": False,
+        "fallback_reason": fallback_reason,
+    }
+
+
+def _parse_jev_scores(raw: Mapping[str, Any]) -> dict[str, float]:
+    candidate: Any = None
+    for key in ("scores", "answers", "verdicts"):
+        value = raw.get(key)
+        if isinstance(value, Mapping):
+            candidate = value
+            break
+    if not isinstance(candidate, Mapping):
+        return {}
+    scores: dict[str, float] = {}
+    for axis in ANTI_FOSSILIZATION_AXES:
+        val = candidate.get(axis)
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            continue
+        fval = float(val)
+        if math.isfinite(fval) and 0.0 <= fval <= 1.0:
+            scores[axis] = fval
+    return scores
+
+
+def judge_anti_fossilization_diff(
+    diff_text: str,
+    *,
+    diff_base: str = "origin/main",
+    model: str = JEV_DEFAULT_MODEL,
+    base_url: str | None = None,
+    live_jev: bool = True,
+    jev_transport: Callable[[dict[str, Any]], Mapping[str, Any]] | None = None,
+    timeout_s: float = 5.0,
+) -> dict[str, Any]:
+    """Evaluate a unified diff via hosted ``jev-1.16.0`` for anti-fossilization taste axes."""
+    if not live_jev:
+        return _fallback_jev_result(
+            model=model,
+            jev_invoked=False,
+            jev_status="disabled",
+            fallback_reason="live_jev=False",
+        )
+
+    payload: dict[str, Any] = {
+        "model": model,
+        "state": {
+            "diff_base": diff_base,
+            "diff": diff_text[:12000],
+        },
+        "questions": [
+            {"id": axis, "question": _ANTI_FOSSILIZATION_QUESTIONS[axis]}
+            for axis in ANTI_FOSSILIZATION_AXES
+        ],
+    }
+
+    raw: Mapping[str, Any]
+    if jev_transport is not None:
+        try:
+            response = jev_transport(payload)
+            if not isinstance(response, Mapping):
+                raise ValueError(f"Expected mapping from jev_transport, got {type(response).__name__}")
+            raw = response
+        except Exception as exc:
+            return _fallback_jev_result(
+                model=model,
+                jev_invoked=True,
+                jev_status="error",
+                fallback_reason=str(exc),
+            )
+    else:
+        api_key = os.environ.get("JEV_API_KEY", "").strip()
+        if not api_key:
+            return _fallback_jev_result(
+                model=model,
+                jev_invoked=False,
+                jev_status="unavailable",
+                fallback_reason="JEV_API_KEY not set",
+            )
+        eff_base_url = (
+            base_url
+            or os.environ.get("JEV_API_URL")
+            or os.environ.get("JEV_BASE_URL")
+            or JEV_DEFAULT_BASE_URL
+        )
+        endpoint = f"{eff_base_url.rstrip('/')}/v1/systemone"
+        body = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            endpoint,
+            data=body,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                decoded = json.loads(resp.read().decode("utf-8"))
+            if not isinstance(decoded, Mapping):
+                raise ValueError(f"Expected JSON object from hosted Jev, got {type(decoded).__name__}")
+            raw = decoded
+        except (OSError, ValueError, urllib.error.URLError, json.JSONDecodeError) as exc:
+            return _fallback_jev_result(
+                model=model,
+                jev_invoked=True,
+                jev_status="error",
+                fallback_reason=str(exc),
+            )
+
+    scores = _parse_jev_scores(raw)
+    flagged_axes = [
+        axis for axis in ANTI_FOSSILIZATION_AXES
+        if scores.get(axis, 0.0) >= _ANTI_FOSSILIZATION_FLAG_THRESHOLD
+    ]
+    return {
+        "evaluation_source": "hosted_jev",
+        "jev_invoked": True,
+        "jev_status": "ok",
+        "model": str(raw.get("model", model)),
+        "scores": scores,
+        "flagged_axes": flagged_axes,
+        "flagged": bool(flagged_axes),
+        "fallback_reason": None,
+    }
+
+
+def _append_graveyard_antibody(graveyard_path: Path, record: Mapping[str, Any]) -> bool:
+    """Append a single JSONL anti-fossilization antibody record to ``graveyard_path``."""
+    try:
+        graveyard_path.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(record, sort_keys=True) + "\n"
+        with graveyard_path.open("a", encoding="utf-8") as fh:
+            fh.write(line)
+        return True
+    except OSError:
+        return False
+
+
+def _skipped_cellular_taste(diff_base: str | None = None) -> dict[str, Any]:
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "detector": DETECTOR_CELLULAR_TASTE_BLOAT,
+        "checked": False,
+        "passed": True,
+        "skipped_reason": "diff_base not provided",
+        "diff_base": diff_base,
+        "findings": [],
+        "summary": {
+            "total_findings": 0,
+            "by_severity": {"P0": 0, "P1": 0, "P2": 0},
+        },
+    }
+
+
+def _cellular_taste_error(root: Path, diff_base: str, error: str) -> dict[str, Any]:
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "detector": DETECTOR_CELLULAR_TASTE_BLOAT,
+        "repo_root": str(root),
+        "checked": False,
+        "passed": False,
+        "diff_base": diff_base,
+        "exit_code": 2,
+        "error": error,
+        "findings": [],
+        "summary": {
+            "total_findings": 0,
+            "by_severity": {"P0": 0, "P1": 0, "P2": 0},
+        },
+    }
+
+
+def _is_cellular_comment_line(stripped: str, suffix: str) -> bool:
+    if suffix in _CELLULAR_HASH_COMMENT_SUFFIXES:
+        return stripped.startswith("#")
+    if suffix in _CELLULAR_SLASH_COMMENT_SUFFIXES:
+        return (
+            stripped.startswith("//")
+            or (stripped.startswith("/*") and stripped.endswith("*/"))
+            or stripped.startswith("/*")
+            or stripped.startswith("*")
+        )
+    return False
+
+
+def _cellular_remediation(posix_path: str) -> str:
+    suffix = Path(posix_path).suffix.lower()
+    if suffix == ".py":
+        cell_path = "commands/<feature>.py"
+    elif suffix in {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}:
+        cell_path = f"plugins/<feature>{suffix}"
+    elif suffix == ".rs":
+        cell_path = "probes/<feature>.rs"
+    elif suffix == ".go":
+        cell_path = "pkg/cells/<feature>.go"
+    else:
+        cell_path = f"cells/<feature>{suffix}"
+    return (
+        f"Strangler-Fig: extract new feature logic or handlers out of {posix_path} into a "
+        f"self-registering cell such as {cell_path}, keeping only minimal dispatch wiring here."
+    )
+
+
+def _parse_cellular_diff(diff_text: str) -> dict[str, dict[str, Any]]:
+    """Parse unified -U0 diff text into added (line_no, text) tuples and removed line counts."""
+    parsed: dict[str, dict[str, Any]] = {}
+    current_path: str | None = None
+    next_line = 0
+    for raw_line in diff_text.splitlines():
+        if raw_line.startswith("+++ "):
+            target = raw_line[4:].strip()
+            if target == "/dev/null":
+                current_path = None
+                continue
+            if target.startswith("b/"):
+                target = target[2:]
+            current_path = target.replace("\\", "/")
+            parsed.setdefault(current_path, {"added": [], "removed": 0})
+            continue
+        hunk = _CELLULAR_HUNK_RE.match(raw_line)
+        if hunk:
+            next_line = int(hunk.group(1))
+            continue
+        if current_path is None:
+            continue
+        if raw_line.startswith("+") and not raw_line.startswith("+++ "):
+            parsed[current_path]["added"].append((next_line, raw_line[1:]))
+            next_line += 1
+        elif raw_line.startswith("-") and not raw_line.startswith("--- "):
+            parsed[current_path]["removed"] += 1
+    return parsed
+
+
+def audit_cellular_taste_diff(
+    repo_root: Path | str = ".",
+    *,
+    diff_base: str = "origin/main",
+    target_paths: Sequence[Path | str] | None = None,
+    live_jev: bool = True,
+    jev_transport: Callable[[dict[str, Any]], Mapping[str, Any]] | None = None,
+    graveyard_path: Path | str | None = None,
+    record_graveyard: bool = False,
+    strict: bool = False,
+) -> dict[str, Any]:
+    """Advisory Amdahl / Cellular-Taste PR Physics Check on modified files vs diff_base."""
+    root = Path(repo_root).resolve()
+    name_status_cmd = ["git", "diff", "--name-status", f"{diff_base}...HEAD"]
+    if target_paths:
+        rel_targets: list[str] = []
+        for raw_target in target_paths:
+            tp = Path(raw_target)
+            if not tp.is_absolute():
+                tp = (root / tp).resolve()
+            else:
+                tp = tp.resolve()
+            try:
+                rel_targets.append(tp.relative_to(root).as_posix())
+            except ValueError:
+                rel_targets.append(str(raw_target))
+        name_status_cmd.extend(["--", *rel_targets])
+
+    try:
+        status_proc = subprocess.run(
+            name_status_cmd,
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        return _cellular_taste_error(root, diff_base, f"Failed to run git diff: {exc}")
+    if status_proc.returncode != 0:
+        err = (status_proc.stderr or status_proc.stdout or "git diff failed").strip()
+        return _cellular_taste_error(root, diff_base, f"Unable to resolve diff_base '{diff_base}': {err}")
+
+    modified_paths: list[str] = []
+    for line in status_proc.stdout.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        status = parts[0]
+        if status.startswith("M") and len(parts) >= 2:
+            modified_paths.append(parts[1].replace("\\", "/"))
+        elif status.startswith("R") and len(parts) >= 3:
+            modified_paths.append(parts[2].replace("\\", "/"))
+
+    findings: list[dict[str, Any]] = []
+    by_severity: dict[str, int] = {"P0": 0, "P1": 0, "P2": 0}
+    diff_text = ""
+
+    if modified_paths:
+        diff_cmd = ["git", "diff", "-U0", f"{diff_base}...HEAD", "--", *modified_paths]
+        try:
+            diff_proc = subprocess.run(
+                diff_cmd,
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError as exc:
+            return _cellular_taste_error(root, diff_base, f"Failed to run git diff -U0: {exc}")
+        if diff_proc.returncode != 0:
+            err = (diff_proc.stderr or diff_proc.stdout or "git diff -U0 failed").strip()
+            return _cellular_taste_error(root, diff_base, f"git diff -U0 failed for '{diff_base}': {err}")
+
+        diff_text = diff_proc.stdout
+        diff_map = _parse_cellular_diff(diff_text)
+        for posix_path in modified_paths:
+            entry = diff_map.get(posix_path)
+            if not entry:
+                continue
+            added_lines: list[tuple[int, str]] = entry["added"]
+            removed_count: int = entry["removed"]
+            suffix = Path(posix_path).suffix.lower()
+
+            added_loc = 0
+            new_handlers: list[str] = []
+            first_code_line: int | None = None
+            first_handler_line: int | None = None
+
+            for line_no, text in added_lines:
+                stripped = text.strip()
+                if not stripped or _is_cellular_comment_line(stripped, suffix):
+                    continue
+                added_loc += 1
+                if first_code_line is None:
+                    first_code_line = line_no
+                for pattern in _CELLULAR_HANDLER_PATTERNS:
+                    match = pattern.search(text)
+                    if match:
+                        new_handlers.append(match.group(0).strip())
+                        if first_handler_line is None:
+                            first_handler_line = line_no
+                        break
+
+            base_loc: int | None = None
+            try:
+                show_proc = subprocess.run(
+                    ["git", "show", f"{diff_base}:{posix_path}"],
+                    cwd=str(root),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if show_proc.returncode == 0:
+                    base_loc = len(show_proc.stdout.splitlines())
+            except OSError:
+                base_loc = None
+
+            if base_loc is None:
+                current_text = _read_text_safe(root / posix_path)
+                current_lines = len(current_text.splitlines()) if current_text is not None else 0
+                net_delta = len(added_lines) - removed_count
+                base_loc = max(0, current_lines - net_delta)
+
+            if base_loc > 600 and (added_loc > 80 or len(new_handlers) >= 1):
+                first_relevant_line = first_handler_line or first_code_line or 1
+                findings.append({
+                    "detector": DETECTOR_CELLULAR_TASTE_BLOAT,
+                    "severity": "P2",
+                    "path": posix_path,
+                    "line": first_relevant_line,
+                    "base_loc": base_loc,
+                    "added_loc": added_loc,
+                    "new_handlers": new_handlers,
+                    "evidence": (
+                        f"modified {posix_path} (base_loc={base_loc}, "
+                        f"added_loc={added_loc}, new_handlers={len(new_handlers)})"
+                    ),
+                    "remediation": _cellular_remediation(posix_path),
+                })
+                by_severity["P2"] += 1
+
+    if not modified_paths and jev_transport is None:
+        anti_fossilization_judge = _fallback_jev_result(
+            model=JEV_DEFAULT_MODEL,
+            jev_invoked=False,
+            jev_status="skipped",
+            fallback_reason="empty_diff",
+        )
+    else:
+        anti_fossilization_judge = judge_anti_fossilization_diff(
+            diff_text,
+            diff_base=diff_base,
+            live_jev=live_jev,
+            jev_transport=jev_transport,
+        )
+
+    graveyard_recorded = False
+    if record_graveyard and (findings or anti_fossilization_judge.get("flagged")):
+        target_graveyard: Path | None = None
+        if graveyard_path is not None:
+            target_graveyard = Path(graveyard_path)
+        elif (root / ".ops").is_dir():
+            target_graveyard = root / ".ops" / "graveyard.jsonl"
+        if target_graveyard is not None:
+            antibody_record: dict[str, Any] = {
+                "schema_version": SCHEMA_VERSION,
+                "record_type": "anti_fossilization_antibody",
+                "detector": DETECTOR_CELLULAR_TASTE_BLOAT,
+                "diff_base": diff_base,
+                "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "findings_count": len(findings),
+                "paths": [f["path"] for f in findings],
+                "flagged_axes": anti_fossilization_judge.get("flagged_axes", []),
+                "scores": anti_fossilization_judge.get("scores", {}),
+                "evaluation_source": anti_fossilization_judge["evaluation_source"],
+            }
+            graveyard_recorded = _append_graveyard_antibody(target_graveyard, antibody_record)
+
+    strict_block = bool(
+        strict
+        and anti_fossilization_judge.get("evaluation_source") == "hosted_jev"
+        and anti_fossilization_judge.get("flagged") is True
+    )
+    passed = not strict_block
+    exit_code = 1 if strict_block else 0
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "detector": DETECTOR_CELLULAR_TASTE_BLOAT,
+        "repo_root": str(root),
+        "checked": True,
+        "passed": passed,
+        "strict": bool(strict),
+        "diff_base": diff_base,
+        "exit_code": exit_code,
+        "evaluation_source": anti_fossilization_judge["evaluation_source"],
+        "anti_fossilization_judge": anti_fossilization_judge,
+        "graveyard_recorded": bool(graveyard_recorded),
+        "findings": findings,
+        "summary": {
+            "total_findings": len(findings),
+            "by_severity": by_severity,
+        },
+    }
+
+
 def audit_repo(
     repo_root: Path | str = ".",
     *,
@@ -2079,6 +2574,7 @@ def audit_repo(
     target_paths: Sequence[Path | str] | None = None,
     strict: bool = False,
     scan_python: bool = True,
+    diff_base: str | None = None,
 ) -> dict[str, Any]:
     """Run anti-sandbagging, learned-helplessness, and PCP contract audits on a repo."""
     root = Path(repo_root).resolve()
@@ -2131,6 +2627,13 @@ def audit_repo(
     has_blocking = bool(findings) if strict else any(item.get("severity") in ("P0", "P1") for item in findings)
     passed = pcp_ok and (not has_blocking)
 
+    if diff_base is None:
+        cellular_taste = _skipped_cellular_taste(None)
+    else:
+        cellular_taste = audit_cellular_taste_diff(
+            root, diff_base=diff_base, target_paths=target_paths
+        )
+
     return {
         "schema_version": SCHEMA_VERSION,
         "repo_root": str(root),
@@ -2141,6 +2644,7 @@ def audit_repo(
         "evaluation_source": EVALUATION_SOURCE,
         "check_kind": CHECK_KIND,
         "pcp_contracts": pcp_contracts,
+        "cellular_taste": cellular_taste,
         "skipped_checks": skipped_checks,
         "ast_hard_cap_evidence": ast_hard_cap_evidence,
         "ast_tdd_theater_evidence": ast_tdd_theater_evidence,
@@ -2156,6 +2660,13 @@ def audit_repo(
 _SLOP_RULE_LIVE_CONFIG = "LIVE_CONFIG_SNAPSHOT_SLOP"
 _SLOP_RULE_MOCK_BEHAVIOR = "MOCK_TO_BEHAVIOR_SLOP"
 _SLOP_RULE_COUNT_PROSE = "HARDCODED_COUNT_PROSE_SLOP"
+_SLOP_RULE_CEMENT_TEST = "CEMENT_TEST_SLOP"
+_SLOP_WAVE_FILENAME_RE = re.compile(r"^test_(?:w|wave)\d+_.+\.py$")
+_SLOP_WORKFLOW_PATH_RE = re.compile(r"\.github/workflows/.*\.ya?ml")
+_SLOP_REGISTRY_NAME_RE = re.compile(
+    r"\b(?:skills|roles|levels|detectors|ALL_DETECTORS|commands|plugins|tools|agents|workflows|handlers|registry)\b",
+    re.IGNORECASE,
+)
 
 _SLOP_MODEL_SLUG_RE = re.compile(
     r"^(?:gemini-(?:helium|4-neon|neon|carbon)-(?:low|medium|high|xhigh)|gpt-\d+\.\d+-astra)$"
@@ -2610,12 +3121,77 @@ def extract_tdd_slop_guard_evidence(
         for stmt in tree.body
     )
 
+    def _is_workflow_read_text_call(expr: ast.AST) -> bool:
+        if (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Attribute)
+            and expr.func.attr == "read_text"
+        ):
+            return bool(_SLOP_WORKFLOW_PATH_RE.search(_safe_unparse(expr.func.value)))
+        return False
+
+    def _is_workflow_content_expr(expr: ast.AST, workflow_vars: set[str]) -> bool:
+        if isinstance(expr, ast.Name) and expr.id in workflow_vars:
+            return True
+        return _is_workflow_read_text_call(expr)
+
+    def _expr_references_dunder_all(expr: ast.AST) -> bool:
+        return any(isinstance(sub, ast.Attribute) and sub.attr == "__all__" for sub in ast.walk(expr))
+
+    def _expr_keys_call_receiver(expr: ast.AST) -> ast.AST | None:
+        for sub in ast.walk(expr):
+            if (
+                isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Attribute)
+                and sub.func.attr == "keys"
+                and not sub.args
+            ):
+                return sub.func.value
+        return None
+
+    def _check_cement_equality(node: ast.AST, left: ast.AST, right: ast.AST, local_literals: set[str]) -> None:
+        left_all = _expr_references_dunder_all(left)
+        right_all = _expr_references_dunder_all(right)
+        if left_all != right_all:
+            _emit(
+                _SLOP_RULE_CEMENT_TEST,
+                "exact_registry_equality",
+                node,
+                _safe_unparse(left if left_all else right),
+                "Exact equality assertion against __all__ cements the module export list.",
+                "Assert membership of specific public symbols or behavioral contracts instead of exact __all__ equality.",
+            )
+            return
+        for side in (left, right):
+            recv = _expr_keys_call_receiver(side)
+            if recv is not None:
+                is_local_lit = isinstance(recv, ast.Name) and recv.id in local_literals
+                if not is_local_lit:
+                    _emit(
+                        _SLOP_RULE_CEMENT_TEST,
+                        "exact_registry_equality",
+                        node,
+                        _safe_unparse(side),
+                        f"Exact equality assertion on {_safe_unparse(recv)}.keys() cements registry keys.",
+                        "Assert required keys are present or test lookup behavior on a synthetic fixture.",
+                    )
+                    return
+
     def _check_function(func_node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         is_test_fn = func_node.name.startswith("test_")
         check_live_cfg = (module_has_live_config or _scope_references_live_config(func_node)) and not _is_synthetic_config_fixture(func_node)
         local_literals = _collect_local_literal_containers(func_node)
         mock_vars = _collect_local_mock_vars(func_node)
         reads_doc = is_test_fn and _func_reads_doc_file(func_node)
+        workflow_vars: set[str] = set()
+        if is_test_fn:
+            for sub in ast.walk(func_node):
+                if isinstance(sub, ast.Assign) and _is_workflow_read_text_call(sub.value):
+                    for target in sub.targets:
+                        if isinstance(target, ast.Name):
+                            workflow_vars.add(target.id)
+                elif isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name) and sub.value is not None and _is_workflow_read_text_call(sub.value):
+                    workflow_vars.add(sub.target.id)
 
         mock_patches = 0
         mock_asserts = 0
@@ -2645,6 +3221,43 @@ def extract_tdd_slop_guard_evidence(
                                 f"Hardcoded count assertion len({_safe_unparse(len_arg)}) == {int_val} is brittle.",
                                 "Assert >=/<= invariants, membership, or exact behavior on a synthetic fixture.",
                             )
+                        if (
+                            not is_local_lit
+                            and _SLOP_REGISTRY_NAME_RE.search(_safe_unparse(len_arg))
+                            and _SLOP_RULE_COUNT_PROSE not in valid_waivers.get(int(getattr(node, "lineno", 1)), set())
+                        ):
+                            _emit(
+                                _SLOP_RULE_CEMENT_TEST,
+                                "exact_registry_equality",
+                                node,
+                                f"len({_safe_unparse(len_arg)}) == {int_val}",
+                                f"Exact registry count assertion len({_safe_unparse(len_arg)}) == {int_val} cements registry size.",
+                                "Assert >=/<= invariants or membership of required entries instead of exact registry size.",
+                            )
+                    else:
+                        _check_cement_equality(node, cmp.left, cmp.comparators[0], local_literals)
+                # Cement test check 1: workflow_yaml_string_grep
+                if is_test_fn and len(cmp.ops) == 1 and isinstance(cmp.ops[0], (ast.In, ast.NotIn, ast.Eq)) and len(cmp.comparators) == 1:
+                    left, right = cmp.left, cmp.comparators[0]
+                    if (
+                        isinstance(left, ast.Constant)
+                        and isinstance(left.value, str)
+                        and _is_workflow_content_expr(right, workflow_vars)
+                    ) or (
+                        isinstance(cmp.ops[0], ast.Eq)
+                        and isinstance(right, ast.Constant)
+                        and isinstance(right.value, str)
+                        and _is_workflow_content_expr(left, workflow_vars)
+                    ):
+                        lit_val = left.value if isinstance(left, ast.Constant) and isinstance(left.value, str) else right.value
+                        _emit(
+                            _SLOP_RULE_CEMENT_TEST,
+                            "workflow_yaml_string_grep",
+                            node,
+                            str(lit_val)[:60],
+                            "Raw string assertion against .github/workflows YAML content is brittle.",
+                            "Parse the workflow YAML with yaml.safe_load() and assert structured keys/values instead.",
+                        )
                 # Rule 3b: brittle_prose_substring_assert
                 if reads_doc and len(cmp.ops) == 1 and isinstance(cmp.ops[0], (ast.In, ast.Eq)) and len(cmp.comparators) == 1:
                     if isinstance(cmp.left, ast.Constant) and isinstance(cmp.left.value, str) and _is_brittle_prose_string(cmp.left.value):
@@ -2678,6 +3291,42 @@ def extract_tdd_slop_guard_evidence(
                                 f"Hardcoded count assertion len({_safe_unparse(len_arg)}) == {int_val} is brittle.",
                                 "Assert >=/<= invariants, membership, or exact behavior on a synthetic fixture.",
                             )
+                        if (
+                            not is_local_lit
+                            and _SLOP_REGISTRY_NAME_RE.search(_safe_unparse(len_arg))
+                            and _SLOP_RULE_COUNT_PROSE not in valid_waivers.get(int(getattr(node, "lineno", 1)), set())
+                        ):
+                            _emit(
+                                _SLOP_RULE_CEMENT_TEST,
+                                "exact_registry_equality",
+                                node,
+                                f"len({_safe_unparse(len_arg)}) == {int_val}",
+                                f"Exact registry count assertion len({_safe_unparse(len_arg)}) == {int_val} cements registry size.",
+                                "Assert >=/<= invariants or membership of required entries instead of exact registry size.",
+                            )
+                    else:
+                        _check_cement_equality(node, node.args[0], node.args[1], local_literals)
+                if is_test_fn and attr in ("assertIn", "assertEqual") and len(node.args) >= 2:
+                    a0, a1 = node.args[0], node.args[1]
+                    if (
+                        isinstance(a0, ast.Constant)
+                        and isinstance(a0.value, str)
+                        and _is_workflow_content_expr(a1, workflow_vars)
+                    ) or (
+                        attr == "assertEqual"
+                        and isinstance(a1, ast.Constant)
+                        and isinstance(a1.value, str)
+                        and _is_workflow_content_expr(a0, workflow_vars)
+                    ):
+                        lit_val = a0.value if isinstance(a0, ast.Constant) and isinstance(a0.value, str) else a1.value
+                        _emit(
+                            _SLOP_RULE_CEMENT_TEST,
+                            "workflow_yaml_string_grep",
+                            node,
+                            str(lit_val)[:60],
+                            "Raw string assertion against .github/workflows YAML content is brittle.",
+                            "Parse the workflow YAML with yaml.safe_load() and assert structured keys/values instead.",
+                        )
                 if reads_doc and attr in ("assertIn", "assertEqual") and node.args:
                     if isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str) and _is_brittle_prose_string(node.args[0].value):
                         _emit(
@@ -2746,6 +3395,24 @@ def extract_tdd_slop_guard_evidence(
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             _check_function(node)
+
+    # Cement test check 3: wave_snapshot_filename
+    fname = Path(path).name
+    if _SLOP_WAVE_FILENAME_RE.match(fname):
+        raw_findings.append(
+            _build_slop_finding(
+                rule=_SLOP_RULE_CEMENT_TEST,
+                kind="wave_snapshot_filename",
+                severity="P1",
+                path=path,
+                line=1,
+                col=0,
+                symbol=fname,
+                evidence=fname,
+                message=f"Test filename '{fname}' embeds a wave snapshot prefix instead of a durable domain name.",
+                remediation="Rename the test file after the module or behavioral contract it verifies.",
+            )
+        )
 
     all_findings = invalid_waiver_findings + raw_findings
     all_findings.sort(key=lambda item: (item["line"], item["col"], item["rule"], item["kind"], item["symbol"]))
@@ -2936,10 +3603,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Run the fail-closed AST TDD_SLOP_GUARD scanner on test files.",
     )
     parser.add_argument(
+        "--cellular-taste",
+        action="store_true",
+        help="Run the advisory Amdahl / Cellular-Taste PR Physics Check vs --diff-base.",
+    )
+    parser.add_argument(
         "--diff-base",
         default=None,
         metavar="REF",
-        help="For --tdd-slop-guard, only scan added/modified lines vs git REF...HEAD.",
+        help="For --tdd-slop-guard or --cellular-taste, compare added/modified lines vs git REF...HEAD.",
     )
     parser.add_argument(
         "--baseline",
@@ -2986,12 +3658,37 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"{item['path']}:{item['line']} [{item['fingerprint']}] -> {item['evidence']!r}"
                 )
         return int(result["exit_code"])
+    if args.cellular_taste or args.diff_base is not None:
+        result = audit_cellular_taste_diff(
+            args.repo,
+            diff_base=args.diff_base or "origin/main",
+            target_paths=args.targets,
+            strict=args.strict,
+        )
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            status = "PASS" if result["passed"] else "ERROR"
+            summary = result["summary"]
+            print(
+                f"[cellular_taste] {status} | diff_base={result['diff_base']} "
+                f"| findings={summary['total_findings']}"
+            )
+            if result.get("error"):
+                print(f"  ERROR: {result['error']}")
+            for item in result["findings"]:
+                print(
+                    f"  [{item['severity']}] {item['detector']} "
+                    f"{item['path']}:{item['line']} -> {item['evidence']}"
+                )
+        return int(result["exit_code"])
     result = audit_repo(
         args.repo,
         pcp_only=args.pcp_only,
         target_paths=args.targets,
         strict=args.strict,
         scan_python=args.scan_python,
+        diff_base=None,
     )
     if args.json:
         print(json.dumps(result, indent=2))
@@ -3017,6 +3714,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"    MISSING FILE: {mf}")
             for inv in pcp["missing_invariants"]:
                 print(f"    MISSING INVARIANT: {inv['file']} :: {inv['invariant']}")
+        ct = result.get("cellular_taste")
+        if ct:
+            if not ct.get("checked"):
+                print(f"  Cellular taste: SKIPPED ({ct.get('skipped_reason', 'not checked')})")
+            else:
+                ct_total = ct.get("summary", {}).get("total_findings", 0)
+                print(f"  Cellular taste: ADVISORY ({ct_total} findings)")
         for item in result["findings"]:
             print(
                 f"  [{item['severity']}] {item['detector']} "

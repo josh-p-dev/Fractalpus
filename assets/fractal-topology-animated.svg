@@ -1,18 +1,178 @@
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1280 800" width="1280" height="800" role="img" aria-labelledby="svg-title svg-desc">
-  <title id="svg-title">Fractalpus 4-Tier Strict Topology &amp; v2.10.1+ Agent-Native Control Plane</title>
-  <desc id="svg-desc">Animated architecture diagram showing physics-bounded parallel fan-out across L0 to L1 to L2 to L3 to Leaf via fractalpus bus and /swarm, plus the v2.10.1+ Agent-Native Control Plane featuring sub-15ms AST SymbolGuard, SQLite-WAL BudgetLedger, 7.6 KB Live SSE Swarm Cockpit, and 1-Pass Astra Cap.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 900" width="1280" height="900" role="img" aria-labelledby="svg-title svg-desc">
+  <title id="svg-title">FRACTALPUS v3 · ADAPTIVE 4-TIER FRACTAL TOPOLOGY</title>
+  <desc id="svg-desc">Animated architecture diagram of Fractalpus v3 adaptive 4-tier fractal topology showing L0 to L1 to L2 to Mode A L3 to native /swarm leaf workers with zero direct edits at L0/L1/L2, unlimited default fan-out (null), and a hard L4+ ceiling, plus the &lt;=10-file 1-Hop Sniper Fast Path (fractalpus bus launch-sniper), Opt-In Peer Sniper and Jev System-1 Gates satellite, and the v3.x Agent-Native Control Plane Flywheel featuring AST SymbolGuard, SQLite-WAL BudgetLedger, 32/32 Immutable Rails (exit 3, fail-closed), 99/99 WIRED_LIVE Borax (0 Theater Guard), and Jev System-1 Gates.</desc>
 
   <defs>
     <style>
+      :root, svg {
+        --bg: #070b14;
+        --bg-elevated: #0d1526;
+        --card: #0f172a;
+        --card-alt: #0b1222;
+        --card-l0: #111633;
+        --border: #1e293b;
+        --border-strong: #334155;
+        --divider: #334155;
+        --ink: #f8fafc;
+        --ink-2: #cbd5e1;
+        --ink-muted: #94a3b8;
+        --accent-violet: #a855f7;
+        --accent-violet-text: #c4b5fd;
+        --accent-violet-bg: #1a1336;
+        --accent-cyan: #22d3ee;
+        --accent-cyan-text: #67e8f9;
+        --accent-cyan-bg: #0c1f2e;
+        --accent-sky: #38bdf8;
+        --accent-sky-text: #7dd3fc;
+        --accent-sky-bg: #0d1e33;
+        --accent-emerald: #34d399;
+        --accent-emerald-text: #6ee7b7;
+        --accent-emerald-bg: #0b2420;
+        --accent-amber: #fbbf24;
+        --accent-amber-text: #fde68a;
+        --accent-amber-bg: #241b0e;
+        --accent-rose: #fb7185;
+        --accent-rose-text: #fda4af;
+        --accent-rose-bg: #29121b;
+        --nebula-op: 0.14;
+        --star-op: 0.42;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root, svg {
+          --bg: #070b14;
+          --bg-elevated: #0d1526;
+          --card: #0f172a;
+          --card-alt: #0b1222;
+          --card-l0: #111633;
+          --border: #1e293b;
+          --border-strong: #334155;
+          --divider: #334155;
+          --ink: #f8fafc;
+          --ink-2: #cbd5e1;
+          --ink-muted: #94a3b8;
+          --accent-violet: #a855f7;
+          --accent-violet-text: #c4b5fd;
+          --accent-violet-bg: #1a1336;
+          --accent-cyan: #22d3ee;
+          --accent-cyan-text: #67e8f9;
+          --accent-cyan-bg: #0c1f2e;
+          --accent-sky: #38bdf8;
+          --accent-sky-text: #7dd3fc;
+          --accent-sky-bg: #0d1e33;
+          --accent-emerald: #34d399;
+          --accent-emerald-text: #6ee7b7;
+          --accent-emerald-bg: #0b2420;
+          --accent-amber: #fbbf24;
+          --accent-amber-text: #fde68a;
+          --accent-amber-bg: #241b0e;
+          --accent-rose: #fb7185;
+          --accent-rose-text: #fda4af;
+          --accent-rose-bg: #29121b;
+          --nebula-op: 0.14;
+          --star-op: 0.42;
+        }
+      }
+      @media (prefers-color-scheme: light) {
+        :root, svg {
+          --bg: #f8fafc;
+          --bg-elevated: #f1f5f9;
+          --card: #ffffff;
+          --card-alt: #f8fafc;
+          --card-l0: #f5f3ff;
+          --border: #cbd5e1;
+          --border-strong: #94a3b8;
+          --divider: #cbd5e1;
+          --ink: #0f172a;
+          --ink-2: #334155;
+          --ink-muted: #475569;
+          --accent-violet: #7c3aed;
+          --accent-violet-text: #6d28d9;
+          --accent-violet-bg: #f5f3ff;
+          --accent-cyan: #0891b2;
+          --accent-cyan-text: #0e7490;
+          --accent-cyan-bg: #ecfeff;
+          --accent-sky: #0284c7;
+          --accent-sky-text: #0369a1;
+          --accent-sky-bg: #f0f9ff;
+          --accent-emerald: #059669;
+          --accent-emerald-text: #047857;
+          --accent-emerald-bg: #ecfdf5;
+          --accent-amber: #d97706;
+          --accent-amber-text: #92400e;
+          --accent-amber-bg: #fffbeb;
+          --accent-rose: #e11d48;
+          --accent-rose-text: #be123c;
+          --accent-rose-bg: #fff1f2;
+          --nebula-op: 0.06;
+          --star-op: 0;
+        }
+      }
+
       .sans {
-        font-family: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+        font-family: system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
       }
       .mono {
-        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
       }
+
+      .bg-canvas { fill: var(--bg); }
+      .frame-card { fill: var(--bg); stroke: url(#outerBorder); }
+      .nebula { opacity: var(--nebula-op); }
+      .starfield { opacity: var(--star-op); }
+      .divider-line { stroke: var(--divider); }
+
+      .card { fill: var(--card); stroke: var(--border); }
+      .card-l0 { fill: var(--card-l0); stroke: url(#l0Border); }
+      .card-elevated { fill: var(--bg-elevated); stroke: var(--border-strong); }
+      .card-fast { fill: var(--accent-cyan-bg); stroke: var(--accent-cyan); }
+      .card-flywheel { fill: var(--bg-elevated); stroke: var(--border-strong); }
+
+      .card-cyan { fill: var(--accent-cyan-bg); stroke: var(--accent-cyan); }
+      .card-violet { fill: var(--accent-violet-bg); stroke: var(--accent-violet); }
+      .card-sky { fill: var(--accent-sky-bg); stroke: var(--accent-sky); }
+      .card-emerald { fill: var(--accent-emerald-bg); stroke: var(--accent-emerald); }
+      .card-amber { fill: var(--accent-amber-bg); stroke: var(--accent-amber); }
+      .card-rose { fill: var(--accent-rose-bg); stroke: var(--accent-rose); }
+
+      .bar-cyan { fill: var(--accent-cyan); }
+      .bar-violet { fill: var(--accent-violet); }
+      .bar-rose { fill: var(--accent-rose); }
+      .bar-emerald { fill: var(--accent-emerald); }
+      .bar-amber { fill: var(--accent-amber); }
+
+      .pill-neutral { fill: var(--card); stroke: var(--border-strong); }
+      .pill-cyan { fill: var(--accent-cyan-bg); stroke: var(--accent-cyan); }
+      .pill-violet { fill: var(--accent-violet-bg); stroke: var(--accent-violet); }
+      .pill-sky { fill: var(--accent-sky-bg); stroke: var(--accent-sky); }
+      .pill-emerald { fill: var(--accent-emerald-bg); stroke: var(--accent-emerald); }
+      .pill-amber { fill: var(--accent-amber-bg); stroke: var(--accent-amber); }
+      .pill-rose { fill: var(--accent-rose-bg); stroke: var(--accent-rose); }
+
+      .ink { fill: var(--ink); }
+      .ink-2 { fill: var(--ink-2); }
+      .ink-muted { fill: var(--ink-muted); }
+
+      .txt-cyan { fill: var(--accent-cyan-text); }
+      .txt-violet { fill: var(--accent-violet-text); }
+      .txt-sky { fill: var(--accent-sky-text); }
+      .txt-emerald { fill: var(--accent-emerald-text); }
+      .txt-amber { fill: var(--accent-amber-text); }
+      .txt-rose { fill: var(--accent-rose-text); }
+
+      .stroke-cyan { stroke: var(--accent-cyan); }
+      .stroke-violet { stroke: var(--accent-violet); }
+      .stroke-sky { stroke: var(--accent-sky); }
+      .stroke-emerald { stroke: var(--accent-emerald); }
+      .stroke-amber { stroke: var(--accent-amber); }
+      .stroke-rose { stroke: var(--accent-rose); }
+
       .flow-line {
         stroke-dasharray: 6 7;
         animation: dashFlow 2.6s linear infinite;
+      }
+      .flow-line-fast {
+        stroke-dasharray: 8 6;
+        animation: dashFlowFast 1.9s linear infinite;
       }
       .flow-line-slow {
         stroke-dasharray: 7 9;
@@ -28,8 +188,13 @@
       .aura-breathe {
         animation: auraBreathe 5s ease-in-out infinite;
       }
+
       @keyframes dashFlow {
         from { stroke-dashoffset: 26; }
+        to { stroke-dashoffset: 0; }
+      }
+      @keyframes dashFlowFast {
+        from { stroke-dashoffset: 28; }
         to { stroke-dashoffset: 0; }
       }
       @keyframes dashFlowSlow {
@@ -45,17 +210,13 @@
         50% { opacity: 1; }
       }
       @keyframes auraBreathe {
-        0%, 100% { opacity: 0.55; }
-        50% { opacity: 0.92; }
+        0%, 100% { opacity: 0.5; }
+        50% { opacity: 0.9; }
       }
-      @media (prefers-color-scheme: light) {
-        svg { color-scheme: dark; }
-      }
-      @media (prefers-color-scheme: dark) {
-        svg { color-scheme: dark; }
-      }
+
       @media (prefers-reduced-motion: reduce) {
         .flow-line,
+        .flow-line-fast,
         .flow-line-slow,
         .flow-line-rev,
         .pulse-dot,
@@ -68,591 +229,627 @@
       }
     </style>
 
-    <!-- Canvas & outer frame gradients -->
-    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#0b1020"/>
-      <stop offset="48%" stop-color="#0f172a"/>
-      <stop offset="100%" stop-color="#060914"/>
-    </linearGradient>
+    <!-- Brand & Structural Gradients -->
     <linearGradient id="outerBorder" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.72"/>
-      <stop offset="45%" stop-color="#8b5cf6" stop-opacity="0.62"/>
-      <stop offset="100%" stop-color="#e879f9" stop-opacity="0.68"/>
+      <stop offset="48%" stop-color="#a855f7" stop-opacity="0.65"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0.68"/>
     </linearGradient>
-
-    <!-- Soft ambient cosmic nebulas -->
-    <radialGradient id="nebulaCyan" cx="18%" cy="16%" r="36%">
-      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.12"/>
-      <stop offset="100%" stop-color="#0b1020" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="nebulaViolet" cx="50%" cy="18%" r="34%">
-      <stop offset="0%" stop-color="#8b5cf6" stop-opacity="0.17"/>
-      <stop offset="100%" stop-color="#0f172a" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="nebulaMagenta" cx="86%" cy="22%" r="30%">
-      <stop offset="0%" stop-color="#e879f9" stop-opacity="0.10"/>
-      <stop offset="100%" stop-color="#0f172a" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="nebulaBottom" cx="50%" cy="84%" r="48%">
-      <stop offset="0%" stop-color="#3b82f6" stop-opacity="0.10"/>
-      <stop offset="60%" stop-color="#8b5cf6" stop-opacity="0.06"/>
-      <stop offset="100%" stop-color="#060914" stop-opacity="0"/>
-    </radialGradient>
-
-    <!-- Card & conduit gradients -->
     <linearGradient id="l0Border" x1="0%" y1="0%" x2="100%" y2="0%">
       <stop offset="0%" stop-color="#22d3ee"/>
-      <stop offset="50%" stop-color="#8b5cf6"/>
-      <stop offset="100%" stop-color="#e879f9"/>
-    </linearGradient>
-    <linearGradient id="l0Fill" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#17163b"/>
-      <stop offset="55%" stop-color="#131936"/>
-      <stop offset="100%" stop-color="#1d1338"/>
-    </linearGradient>
-    <linearGradient id="cardSlate" x1="0%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#151d38"/>
-      <stop offset="100%" stop-color="#0d1326"/>
-    </linearGradient>
-    <linearGradient id="flywheelBg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#0e162e" stop-opacity="0.96"/>
-      <stop offset="50%" stop-color="#111530" stop-opacity="0.96"/>
-      <stop offset="100%" stop-color="#0b1124" stop-opacity="0.96"/>
-    </linearGradient>
-    <linearGradient id="flywheelBorder" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.48"/>
-      <stop offset="50%" stop-color="#8b5cf6" stop-opacity="0.48"/>
-      <stop offset="100%" stop-color="#f59e0b" stop-opacity="0.48"/>
-    </linearGradient>
-    <linearGradient id="returnArcGrad" x1="100%" y1="0%" x2="0%" y2="0%">
-      <stop offset="0%" stop-color="#f59e0b"/>
-      <stop offset="35%" stop-color="#e879f9"/>
-      <stop offset="70%" stop-color="#8b5cf6"/>
-      <stop offset="100%" stop-color="#22d3ee"/>
+      <stop offset="50%" stop-color="#a855f7"/>
+      <stop offset="100%" stop-color="#fb7185"/>
     </linearGradient>
     <linearGradient id="conduitCyanViolet" x1="0%" y1="0%" x2="0%" y2="100%">
       <stop offset="0%" stop-color="#22d3ee"/>
-      <stop offset="100%" stop-color="#8b5cf6"/>
+      <stop offset="100%" stop-color="#a855f7"/>
+    </linearGradient>
+    <linearGradient id="fastPathGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#22d3ee"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="flywheelBorder" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.6"/>
+      <stop offset="30%" stop-color="#a855f7" stop-opacity="0.6"/>
+      <stop offset="58%" stop-color="#fb7185" stop-opacity="0.6"/>
+      <stop offset="80%" stop-color="#34d399" stop-opacity="0.6"/>
+      <stop offset="100%" stop-color="#fbbf24" stop-opacity="0.6"/>
+    </linearGradient>
+    <linearGradient id="returnArcGrad" x1="100%" y1="0%" x2="0%" y2="0%">
+      <stop offset="0%" stop-color="#fbbf24"/>
+      <stop offset="28%" stop-color="#34d399"/>
+      <stop offset="54%" stop-color="#fb7185"/>
+      <stop offset="78%" stop-color="#a855f7"/>
+      <stop offset="100%" stop-color="#22d3ee"/>
     </linearGradient>
 
-    <!-- Brand emblem gradients (inspired by assets/logo.svg) -->
-    <radialGradient id="mantleGrad" cx="46%" cy="32%" r="64%">
-      <stop offset="0%" stop-color="#a78bfa"/>
-      <stop offset="45%" stop-color="#5b3aa6"/>
-      <stop offset="85%" stop-color="#271952"/>
-      <stop offset="100%" stop-color="#160f33"/>
+    <!-- Soft Ambient Nebulas -->
+    <radialGradient id="nebulaCyan" cx="16%" cy="14%" r="34%">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#22d3ee" stop-opacity="0"/>
     </radialGradient>
-    <radialGradient id="eyeIris" cx="45%" cy="40%" r="55%">
-      <stop offset="0%" stop-color="#fde68a"/>
-      <stop offset="55%" stop-color="#f59e0b"/>
-      <stop offset="100%" stop-color="#92400e"/>
+    <radialGradient id="nebulaViolet" cx="50%" cy="16%" r="34%">
+      <stop offset="0%" stop-color="#a855f7" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#a855f7" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="nebulaEmerald" cx="86%" cy="66%" r="28%">
+      <stop offset="0%" stop-color="#34d399" stop-opacity="0.7"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0"/>
     </radialGradient>
     <radialGradient id="l0Aura" cx="50%" cy="50%" r="52%">
-      <stop offset="0%" stop-color="#8b5cf6" stop-opacity="0.34"/>
-      <stop offset="55%" stop-color="#22d3ee" stop-opacity="0.14"/>
-      <stop offset="100%" stop-color="#0f172a" stop-opacity="0"/>
+      <stop offset="0%" stop-color="#a855f7" stop-opacity="0.32"/>
+      <stop offset="55%" stop-color="#22d3ee" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#070b14" stop-opacity="0"/>
     </radialGradient>
 
-    <!-- Glow filter -->
+    <!-- Fractalpus Emblem Gradients -->
+    <radialGradient id="mantleGrad" cx="46%" cy="32%" r="64%">
+      <stop offset="0%" stop-color="#c084fc"/>
+      <stop offset="46%" stop-color="#7c3aed"/>
+      <stop offset="86%" stop-color="#3b0764"/>
+      <stop offset="100%" stop-color="#1e1b4b"/>
+    </radialGradient>
+    <radialGradient id="eyeIris" cx="45%" cy="40%" r="55%">
+      <stop offset="0%" stop-color="#fef08a"/>
+      <stop offset="55%" stop-color="#fbbf24"/>
+      <stop offset="100%" stop-color="#92400e"/>
+    </radialGradient>
+
+    <!-- Soft Glow Filter -->
     <filter id="softGlow" x="-25%" y="-25%" width="150%" height="150%">
-      <feGaussianBlur stdDeviation="2.6" result="blur"/>
+      <feGaussianBlur stdDeviation="2.4" result="blur"/>
       <feMerge>
         <feMergeNode in="blur"/>
         <feMergeNode in="SourceGraphic"/>
       </feMerge>
     </filter>
 
-    <!-- Arrowhead markers -->
+    <!-- Arrowhead Markers -->
+    <clipPath id="fastCardClip">
+      <rect x="0" y="0" width="1104" height="50" rx="12"/>
+    </clipPath>
+    <clipPath id="fwCardClip">
+      <rect x="0" y="0" width="212" height="80" rx="11"/>
+    </clipPath>
     <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
       <path d="M 1 1 L 9 5 L 1 9 z" fill="#22d3ee"/>
     </marker>
     <marker id="arrowViolet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 1 1 L 9 5 L 1 9 z" fill="#a78bfa"/>
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#a855f7"/>
+    </marker>
+    <marker id="arrowRose" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#fb7185"/>
     </marker>
     <marker id="arrowEmerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
       <path d="M 1 1 L 9 5 L 1 9 z" fill="#34d399"/>
     </marker>
-    <marker id="arrowSky" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 1 1 L 9 5 L 1 9 z" fill="#38bdf8"/>
-    </marker>
   </defs>
 
-  <!-- Rounded outer dark slate card -->
-  <rect x="8" y="8" width="1264" height="784" rx="20" fill="url(#bgGrad)" stroke="url(#outerBorder)" stroke-width="1.8"/>
+  <!-- Opaque full-bleed background canvas (theme-adaptive via CSS var) -->
+  <rect x="0" y="0" width="1280" height="900" fill="#070b14" class="bg-canvas"/>
 
-  <!-- Soft cosmic nebula accents -->
-  <g pointer-events="none">
-    <rect x="9" y="9" width="1262" height="782" rx="19" fill="url(#nebulaCyan)"/>
-    <rect x="9" y="9" width="1262" height="782" rx="19" fill="url(#nebulaViolet)"/>
-    <rect x="9" y="9" width="1262" height="782" rx="19" fill="url(#nebulaMagenta)"/>
-    <rect x="9" y="9" width="1262" height="782" rx="19" fill="url(#nebulaBottom)"/>
+  <!-- Framed inner border -->
+  <rect x="10" y="10" width="1260" height="880" rx="18" fill="none" stroke="url(#outerBorder)" stroke-width="1.6"/>
+
+  <!-- Soft ambient nebulas -->
+  <g pointer-events="none" class="nebula">
+    <rect x="10" y="10" width="1260" height="880" rx="18" fill="url(#nebulaCyan)"/>
+    <rect x="10" y="10" width="1260" height="880" rx="18" fill="url(#nebulaViolet)"/>
+    <rect x="10" y="10" width="1260" height="880" rx="18" fill="url(#nebulaEmerald)"/>
   </g>
 
-  <!-- Subtle starfield -->
-  <g fill="#cffafe" opacity="0.42" pointer-events="none">
-    <circle cx="96" cy="48" r="1.0"/>
-    <circle cx="312" cy="92" r="0.9" fill="#c084fc"/>
-    <circle cx="428" cy="118" r="0.8"/>
-    <circle cx="912" cy="108" r="1.0" fill="#e879f9"/>
-    <circle cx="1184" cy="92" r="0.9"/>
-    <circle cx="144" cy="242" r="0.8" fill="#67e8f9"/>
-    <circle cx="1228" cy="248" r="1.0" fill="#c084fc"/>
-    <circle cx="88" cy="412" r="0.9"/>
-    <circle cx="1244" cy="436" r="0.8" fill="#67e8f9"/>
-    <circle cx="104" cy="548" r="0.8" fill="#e879f9"/>
-    <circle cx="1212" cy="542" r="0.9"/>
-    <circle cx="660" cy="88" r="0.7" fill="#a78bfa"/>
+  <!-- Subtle dark-mode starfield -->
+  <g class="starfield" fill="#cffafe" pointer-events="none">
+    <circle cx="88" cy="48" r="1.0"/>
+    <circle cx="304" cy="86" r="0.9" fill="#c084fc"/>
+    <circle cx="426" cy="112" r="0.8"/>
+    <circle cx="908" cy="96" r="1.0" fill="#fb7185"/>
+    <circle cx="1192" cy="84" r="0.9"/>
+    <circle cx="128" cy="248" r="0.8" fill="#67e8f9"/>
+    <circle cx="1214" cy="272" r="0.9" fill="#c084fc"/>
+    <circle cx="84" cy="420" r="0.9"/>
+    <circle cx="92" cy="574" r="0.8" fill="#34d399"/>
+    <circle cx="1198" cy="560" r="0.9" fill="#67e8f9"/>
+    <circle cx="652" cy="86" r="0.7" fill="#a855f7"/>
   </g>
 
   <!-- ==================== HEADER BAND ==================== -->
   <g id="header">
-    <circle cx="40" cy="44" r="6" fill="#22d3ee" class="pulse-dot" filter="url(#softGlow)"/>
-    <circle cx="40" cy="44" r="2.4" fill="#ecfeff"/>
+    <circle cx="42" cy="42" r="6" fill="#22d3ee" class="pulse-dot" filter="url(#softGlow)"/>
+    <circle cx="42" cy="42" r="2.4" fill="#ecfeff"/>
 
-    <text x="58" y="47" class="sans" font-size="18.5" font-weight="800" fill="#f8fafc" letter-spacing="0.9">FRACTALPUS · 4-TIER STRICT TOPOLOGY</text>
-    <text x="58" y="67" class="mono" font-size="11.2" fill="#94a3b8" letter-spacing="0.2">v2.10.1+ Agent-Native Control Plane · Physics-Bounded Parallel Fan-Out · 7.6 KB Live SSE Cockpit</text>
+    <text x="62" y="45" class="sans ink" font-size="18" font-weight="800" letter-spacing="0.8">FRACTALPUS v3 · ADAPTIVE 4-TIER FRACTAL TOPOLOGY</text>
+    <text x="62" y="65" class="mono ink-muted" font-size="11.0" letter-spacing="0.15">L0 → L1 → L2 → Mode A L3 → Native /swarm · &lt;=10-File 1-Hop Sniper Fast Path · Fail-Closed Controls</text>
 
-    <!-- Header amber/emerald pill badge -->
-    <g transform="translate(978, 29)">
-      <rect x="0" y="0" width="268" height="32" rx="16" fill="#172038" stroke="#fbbf24" stroke-width="1.2" stroke-opacity="0.78"/>
+    <!-- Header guard pill -->
+    <g transform="translate(916, 26)">
+      <rect x="0" y="0" width="332" height="32" rx="16" class="pill-amber" stroke-width="1.2"/>
       <circle cx="18" cy="16" r="4" fill="#34d399" class="pulse-dot"/>
-      <text x="142" y="20" text-anchor="middle" class="mono" font-size="10.6" font-weight="700" fill="#fde68a">1-Pass Astra Cap · L2 edits: 0</text>
+      <text x="176" y="20" text-anchor="middle" class="mono txt-amber" font-size="10.0" font-weight="700">L0/L1/L2 edits: 0 · fan-out: null · L4+ ceiling</text>
     </g>
 
-    <line x1="28" y1="81" x2="1252" y2="81" stroke="#334155" stroke-width="1" stroke-opacity="0.65"/>
+    <line x1="28" y1="80" x2="1252" y2="80" class="divider-line" stroke-width="1" stroke-opacity="0.7"/>
   </g>
 
   <!-- ==================== TIER DIVIDERS & LEFT RAIL ==================== -->
   <g id="tier-guides">
-    <line x1="88" y1="183" x2="1248" y2="183" stroke="#334155" stroke-width="1" stroke-dasharray="4 6" stroke-opacity="0.6"/>
-    <line x1="88" y1="282" x2="1248" y2="282" stroke="#334155" stroke-width="1" stroke-dasharray="4 6" stroke-opacity="0.6"/>
-    <line x1="88" y1="382" x2="1248" y2="382" stroke="#334155" stroke-width="1" stroke-dasharray="4 6" stroke-opacity="0.5"/>
-    <line x1="88" y1="482" x2="1248" y2="482" stroke="#334155" stroke-width="1" stroke-dasharray="4 6" stroke-opacity="0.6"/>
+    <line x1="84" y1="198" x2="1208" y2="198" class="divider-line" stroke-width="1" stroke-dasharray="4 6" stroke-opacity="0.55"/>
+    <line x1="84" y1="298" x2="1208" y2="298" class="divider-line" stroke-width="1" stroke-dasharray="4 6" stroke-opacity="0.55"/>
+    <line x1="84" y1="396" x2="1208" y2="396" class="divider-line" stroke-width="1" stroke-dasharray="4 6" stroke-opacity="0.5"/>
+    <line x1="84" y1="492" x2="1208" y2="492" class="divider-line" stroke-width="1" stroke-dasharray="4 6" stroke-opacity="0.55"/>
 
-    <g>
-      <rect x="24" y="118" width="48" height="24" rx="7" fill="#17163b" stroke="#22d3ee" stroke-width="1.1" stroke-opacity="0.85"/>
-      <text x="48" y="134" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#67e8f9">L0</text>
+    <rect x="24" y="118" width="48" height="24" rx="7" class="pill-cyan" stroke-width="1.1"/>
+    <text x="48" y="134" text-anchor="middle" class="mono txt-cyan" font-size="10.5" font-weight="700">L0</text>
 
-      <rect x="24" y="220" width="48" height="24" rx="7" fill="#1b153c" stroke="#a78bfa" stroke-width="1.1" stroke-opacity="0.85"/>
-      <text x="48" y="236" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#c4b5fd">L1</text>
+    <rect x="24" y="234" width="48" height="24" rx="7" class="pill-violet" stroke-width="1.1"/>
+    <text x="48" y="250" text-anchor="middle" class="mono txt-violet" font-size="10.5" font-weight="700">L1</text>
 
-      <rect x="24" y="319" width="48" height="24" rx="7" fill="#1e1738" stroke="#c084fc" stroke-width="1.1" stroke-opacity="0.85"/>
-      <text x="48" y="335" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#e9d5ff">L2</text>
+    <rect x="24" y="335" width="48" height="24" rx="7" class="pill-violet" stroke-width="1.1"/>
+    <text x="48" y="351" text-anchor="middle" class="mono txt-violet" font-size="10.5" font-weight="700">L2</text>
 
-      <rect x="24" y="424" width="48" height="24" rx="7" fill="#102536" stroke="#38bdf8" stroke-width="1.1" stroke-opacity="0.85"/>
-      <text x="48" y="440" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#7dd3fc">L3</text>
+    <rect x="24" y="432" width="48" height="24" rx="7" class="pill-sky" stroke-width="1.1"/>
+    <text x="48" y="448" text-anchor="middle" class="mono txt-sky" font-size="10.5" font-weight="700">L3</text>
 
-      <rect x="24" y="505" width="48" height="24" rx="7" fill="#102926" stroke="#34d399" stroke-width="1.1" stroke-opacity="0.85"/>
-      <text x="48" y="521" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#6ee7b7">LEAF</text>
-    </g>
+    <rect x="24" y="515" width="48" height="24" rx="7" class="pill-emerald" stroke-width="1.1"/>
+    <text x="48" y="531" text-anchor="middle" class="mono txt-emerald" font-size="9.8" font-weight="700">LEAF</text>
+
+    <rect x="24" y="597" width="48" height="24" rx="7" class="pill-cyan" stroke-width="1.1"/>
+    <text x="48" y="613" text-anchor="middle" class="mono txt-cyan" font-size="9.8" font-weight="700">FAST</text>
   </g>
 
   <!-- ==================== CONDUITS (BEHIND CARDS) ==================== -->
   <g id="conduits" fill="none">
     <!-- L0 <-> Satellites horizontal dashed animated paths -->
-    <path d="M 366 130 L 456 130" stroke="#34d399" stroke-width="1.6" class="flow-line-slow" stroke-opacity="0.82"/>
-    <path d="M 876 130 L 966 130" stroke="#e879f9" stroke-width="1.6" class="flow-line-slow" stroke-opacity="0.82"/>
+    <path d="M 364 131 L 432 131" class="stroke-emerald flow-line-slow" stroke-width="1.6" stroke-opacity="0.85"/>
+    <path d="M 860 131 L 928 131" class="stroke-violet flow-line-slow" stroke-width="1.6" stroke-opacity="0.85"/>
+
+    <!-- L0 -> 1-Hop Sniper Express Bypass Rail (clean outer right gutter x=1234, zero crossings) -->
+    <path d="M 844 166 L 844 176 L 1222 176 Q 1234 176 1234 188 L 1234 597 Q 1234 609 1222 609 L 1202 609" stroke="url(#fastPathGrad)" stroke-width="2.1" class="flow-line-fast" marker-end="url(#arrowEmerald)"/>
 
     <!-- L0 -> L1 A & B glowing bezier conduits -->
-    <path d="M 596 166 C 596 188, 342 174, 342 200" stroke="url(#conduitCyanViolet)" stroke-width="2" class="flow-line" stroke-opacity="0.9"/>
-    <path d="M 736 166 C 736 188, 990 174, 990 200" stroke="url(#conduitCyanViolet)" stroke-width="2" class="flow-line" stroke-opacity="0.9"/>
+    <path d="M 556 166 C 556 196, 317 182, 317 214" stroke="url(#conduitCyanViolet)" stroke-width="2.0" class="flow-line" stroke-opacity="0.92"/>
+    <path d="M 728 166 C 728 196, 975 182, 975 214" stroke="url(#conduitCyanViolet)" stroke-width="2.0" class="flow-line" stroke-opacity="0.92"/>
 
     <!-- L1 horizontal watchdog link -->
-    <path d="M 512 232 L 820 232" stroke="#22d3ee" stroke-width="1.2" stroke-dasharray="4 5" stroke-opacity="0.55"/>
+    <path d="M 490 246 L 802 246" class="stroke-cyan" stroke-width="1.2" stroke-dasharray="4 5" stroke-opacity="0.58"/>
 
     <!-- L1 -> L2 bezier conduits -->
-    <path d="M 310 264 C 310 284, 237 280, 237 300" stroke="#a78bfa" stroke-width="1.7" class="flow-line" stroke-opacity="0.82"/>
-    <path d="M 374 264 C 374 284, 523 280, 523 300" stroke="#a78bfa" stroke-width="1.7" class="flow-line" stroke-opacity="0.82"/>
-    <path d="M 958 264 C 958 284, 809 280, 809 300" stroke="#c084fc" stroke-width="1.7" class="flow-line" stroke-opacity="0.82"/>
-    <path d="M 1022 264 C 1022 284, 1095 280, 1095 300" stroke="#c084fc" stroke-width="1.7" class="flow-line" stroke-opacity="0.82"/>
+    <path d="M 284 278 C 284 298, 223 292, 223 316" class="stroke-violet flow-line" stroke-width="1.7" stroke-opacity="0.85"/>
+    <path d="M 350 278 C 350 298, 505 292, 505 316" class="stroke-violet flow-line" stroke-width="1.7" stroke-opacity="0.85"/>
+    <path d="M 942 278 C 942 298, 787 292, 787 316" class="stroke-violet flow-line" stroke-width="1.7" stroke-opacity="0.85"/>
+    <path d="M 1008 278 C 1008 298, 1069 292, 1069 316" class="stroke-violet flow-line" stroke-width="1.7" stroke-opacity="0.85"/>
 
     <!-- L2 -> L3 vertical conduits -->
-    <path d="M 237 362 L 237 406" stroke="#38bdf8" stroke-width="1.7" class="flow-line" stroke-opacity="0.85"/>
-    <path d="M 523 362 L 523 406" stroke="#38bdf8" stroke-width="1.7" class="flow-line" stroke-opacity="0.85"/>
-    <path d="M 809 362 L 809 406" stroke="#38bdf8" stroke-width="1.7" class="flow-line" stroke-opacity="0.85"/>
-    <path d="M 1095 362 L 1095 406" stroke="#38bdf8" stroke-width="1.7" class="flow-line" stroke-opacity="0.85"/>
+    <path d="M 223 378 L 223 414" class="stroke-sky flow-line" stroke-width="1.7" stroke-opacity="0.88"/>
+    <path d="M 505 378 L 505 414" class="stroke-sky flow-line" stroke-width="1.7" stroke-opacity="0.88"/>
+    <path d="M 787 378 L 787 414" class="stroke-sky flow-line" stroke-width="1.7" stroke-opacity="0.88"/>
+    <path d="M 1069 378 L 1069 414" class="stroke-sky flow-line" stroke-width="1.7" stroke-opacity="0.88"/>
 
     <!-- L3 -> Leaf split conduits (2 leaves per L3) -->
-    <path d="M 210 466 C 210 484, 168 480, 168 498" stroke="#22d3ee" stroke-width="1.3" stroke-opacity="0.78"/>
-    <path d="M 264 466 C 264 484, 306 480, 306 498" stroke="#34d399" stroke-width="1.3" stroke-opacity="0.78"/>
+    <path d="M 196 474 C 196 492, 155 488, 155 508" class="stroke-cyan" stroke-width="1.3" stroke-opacity="0.82"/>
+    <path d="M 250 474 C 250 492, 291 488, 291 508" class="stroke-emerald" stroke-width="1.3" stroke-opacity="0.82"/>
 
-    <path d="M 496 466 C 496 484, 454 480, 454 498" stroke="#22d3ee" stroke-width="1.3" stroke-opacity="0.78"/>
-    <path d="M 550 466 C 550 484, 592 480, 592 498" stroke="#a78bfa" stroke-width="1.3" stroke-opacity="0.78"/>
+    <path d="M 478 474 C 478 492, 437 488, 437 508" class="stroke-cyan" stroke-width="1.3" stroke-opacity="0.82"/>
+    <path d="M 532 474 C 532 492, 573 488, 573 508" class="stroke-violet" stroke-width="1.3" stroke-opacity="0.82"/>
 
-    <path d="M 782 466 C 782 484, 740 480, 740 498" stroke="#fbbf24" stroke-width="1.3" stroke-opacity="0.78"/>
-    <path d="M 836 466 C 836 484, 878 480, 878 498" stroke="#34d399" stroke-width="1.3" stroke-opacity="0.78"/>
+    <path d="M 760 474 C 760 492, 719 488, 719 508" class="stroke-amber" stroke-width="1.3" stroke-opacity="0.82"/>
+    <path d="M 814 474 C 814 492, 855 488, 855 508" class="stroke-emerald" stroke-width="1.3" stroke-opacity="0.82"/>
 
-    <path d="M 1068 466 C 1068 484, 1026 480, 1026 498" stroke="#a78bfa" stroke-width="1.3" stroke-opacity="0.78"/>
-    <path d="M 1122 466 C 1122 484, 1164 480, 1164 498" stroke="#fbbf24" stroke-width="1.3" stroke-opacity="0.78"/>
+    <path d="M 1042 474 C 1042 492, 1001 488, 1001 508" class="stroke-violet" stroke-width="1.3" stroke-opacity="0.82"/>
+    <path d="M 1096 474 C 1096 492, 1137 488, 1137 508" class="stroke-amber" stroke-width="1.3" stroke-opacity="0.82"/>
 
     <!-- Animated flowing pulse particles (hidden under prefers-reduced-motion) -->
     <g class="motion-only" filter="url(#softGlow)">
-      <circle r="3" fill="#67e8f9">
-        <animateMotion dur="2.6s" repeatCount="indefinite" path="M 596 166 C 596 188, 342 174, 342 200"/>
+      <circle r="3.0" fill="#22d3ee">
+        <animateMotion dur="2.6s" repeatCount="indefinite" path="M 556 166 C 556 196, 317 182, 317 214"/>
       </circle>
-      <circle r="3" fill="#67e8f9">
-        <animateMotion dur="2.6s" begin="0.8s" repeatCount="indefinite" path="M 736 166 C 736 188, 990 174, 990 200"/>
+      <circle r="3.0" fill="#22d3ee" opacity="0">
+        <set attributeName="opacity" to="1" begin="0.9s" />
+        <animateMotion dur="2.6s" begin="0.9s" repeatCount="indefinite" path="M 728 166 C 728 196, 975 182, 975 214"/>
       </circle>
-      <circle r="2.6" fill="#c4b5fd">
-        <animateMotion dur="2.2s" begin="0.2s" repeatCount="indefinite" path="M 310 264 C 310 284, 237 280, 237 300"/>
+      <circle r="3.2" fill="#34d399">
+        <animateMotion dur="3.4s" repeatCount="indefinite" path="M 844 166 L 844 176 L 1222 176 Q 1234 176 1234 188 L 1234 597 Q 1234 609 1222 609 L 1202 609"/>
       </circle>
-      <circle r="2.6" fill="#c4b5fd">
-        <animateMotion dur="2.2s" begin="1.1s" repeatCount="indefinite" path="M 374 264 C 374 284, 523 280, 523 300"/>
+      <circle r="2.5" fill="#a855f7" opacity="0">
+        <set attributeName="opacity" to="1" begin="0.2s" />
+        <animateMotion dur="2.2s" begin="0.2s" repeatCount="indefinite" path="M 284 278 C 284 298, 223 292, 223 316"/>
       </circle>
-      <circle r="2.6" fill="#e9d5ff">
-        <animateMotion dur="2.2s" begin="0.5s" repeatCount="indefinite" path="M 958 264 C 958 284, 809 280, 809 300"/>
+      <circle r="2.5" fill="#a855f7" opacity="0">
+        <set attributeName="opacity" to="1" begin="1.1s" />
+        <animateMotion dur="2.2s" begin="1.1s" repeatCount="indefinite" path="M 350 278 C 350 298, 505 292, 505 316"/>
       </circle>
-      <circle r="2.6" fill="#e9d5ff">
-        <animateMotion dur="2.2s" begin="1.4s" repeatCount="indefinite" path="M 1022 264 C 1022 284, 1095 280, 1095 300"/>
+      <circle r="2.5" fill="#a855f7" opacity="0">
+        <set attributeName="opacity" to="1" begin="0.5s" />
+        <animateMotion dur="2.2s" begin="0.5s" repeatCount="indefinite" path="M 942 278 C 942 298, 787 292, 787 316"/>
       </circle>
-      <circle r="2.4" fill="#34d399">
-        <animateMotion dur="3s" repeatCount="indefinite" path="M 366 130 L 456 130"/>
+      <circle r="2.5" fill="#a855f7" opacity="0">
+        <set attributeName="opacity" to="1" begin="1.4s" />
+        <animateMotion dur="2.2s" begin="1.4s" repeatCount="indefinite" path="M 1008 278 C 1008 298, 1069 292, 1069 316"/>
       </circle>
-      <circle r="2.4" fill="#e879f9">
-        <animateMotion dur="3s" begin="1.2s" repeatCount="indefinite" path="M 876 130 L 966 130"/>
+      <circle r="2.3" fill="#34d399">
+        <animateMotion dur="3s" repeatCount="indefinite" path="M 364 131 L 432 131"/>
+      </circle>
+      <circle r="2.3" fill="#a855f7" opacity="0">
+        <set attributeName="opacity" to="1" begin="1.2s" />
+        <animateMotion dur="3s" begin="1.2s" repeatCount="indefinite" path="M 860 131 L 928 131"/>
       </circle>
     </g>
   </g>
 
   <!-- ==================== TIER L0: CENTRAL MANTLE & SATELLITES ==================== -->
   <g id="tier-l0">
-    <ellipse cx="666" cy="130" rx="248" ry="48" fill="url(#l0Aura)" class="aura-breathe"/>
+    <ellipse cx="646" cy="130" rx="242" ry="46" fill="url(#l0Aura)" class="aura-breathe"/>
 
     <!-- Left Satellite: GitHub Issues Board -->
-    <g transform="translate(116, 99)">
-      <rect x="0" y="0" width="250" height="62" rx="12" fill="url(#cardSlate)" stroke="#34d399" stroke-width="1.3" stroke-opacity="0.72"/>
-      <text x="125" y="22" text-anchor="middle" class="sans" font-size="11.5" font-weight="700" fill="#34d399" letter-spacing="0.4">GITHUB ISSUES BOARD</text>
-      <text x="125" y="39" text-anchor="middle" class="sans" font-size="10.5" fill="#cbd5e1">Epics · Native Sub-Issues</text>
-      <text x="125" y="53" text-anchor="middle" class="mono" font-size="9.8" fill="#6ee7b7">gh_board.py · live truth</text>
+    <g transform="translate(94, 100)">
+      <rect x="0" y="0" width="270" height="62" rx="12" class="card" stroke-width="1.3"/>
+      <rect x="0" y="0" width="270" height="62" rx="12" fill="none" class="stroke-emerald" stroke-width="1.3" stroke-opacity="0.82"/>
+      <text x="135" y="22" text-anchor="middle" class="sans txt-emerald" font-size="11.2" font-weight="700" letter-spacing="0.4">GITHUB ISSUES BOARD</text>
+      <text x="135" y="39" text-anchor="middle" class="sans ink-2" font-size="10.4">Epics · Native Sub-Issues</text>
+      <text x="135" y="53" text-anchor="middle" class="mono txt-emerald" font-size="9.6">gh_board.py · live truth</text>
     </g>
-    <rect x="387" y="120" width="48" height="19" rx="9.5" fill="#0d1b22" stroke="#34d399" stroke-width="0.9" stroke-opacity="0.7"/>
-    <text x="411" y="133" text-anchor="middle" class="mono" font-size="9.2" fill="#6ee7b7">sync</text>
+
+    <rect x="374" y="121" width="48" height="19" rx="9.5" class="pill-emerald" stroke-width="0.95"/>
+    <text x="398" y="134" text-anchor="middle" class="mono txt-emerald" font-size="9.6" font-weight="700">sync</text>
 
     <!-- Center Hero Card: L0 Central Mantle -->
-    <g transform="translate(456, 94)">
-      <rect x="0" y="0" width="420" height="72" rx="14" fill="url(#l0Fill)" stroke="url(#l0Border)" stroke-width="1.9"/>
+    <g transform="translate(432, 94)">
+      <rect x="0" y="0" width="428" height="72" rx="14" class="card-l0" stroke-width="2.0"/>
 
       <!-- Mini Fractalpus Mantle + Twin Golden-Amber Eyes Emblem -->
       <g transform="translate(18, 8) scale(0.88)">
         <g fill="none" stroke-linecap="round">
-          <path d="M 18 39 C 10 38, 6 43, 8 47" stroke="#22d3ee" stroke-width="2.1" stroke-opacity="0.88"/>
-          <path d="M 46 39 C 54 38, 58 43, 56 47" stroke="#22d3ee" stroke-width="2.1" stroke-opacity="0.88"/>
-          <path d="M 21 44 C 15 51, 13 56, 17 58" stroke="#a78bfa" stroke-width="2" stroke-opacity="0.88"/>
-          <path d="M 43 44 C 49 51, 51 56, 47 58" stroke="#a78bfa" stroke-width="2" stroke-opacity="0.88"/>
-          <path d="M 28 46 C 26 53, 25 57, 27 59" stroke="#67e8f9" stroke-width="1.8" stroke-opacity="0.9"/>
-          <path d="M 36 46 C 38 53, 39 57, 37 59" stroke="#67e8f9" stroke-width="1.8" stroke-opacity="0.9"/>
+          <path d="M 18 39 C 10 38, 6 43, 8 47" stroke="#22d3ee" stroke-width="2.1" stroke-opacity="0.9"/>
+          <path d="M 46 39 C 54 38, 58 43, 56 47" stroke="#22d3ee" stroke-width="2.1" stroke-opacity="0.9"/>
+          <path d="M 21 44 C 15 51, 13 56, 17 58" stroke="#a855f7" stroke-width="2.0" stroke-opacity="0.9"/>
+          <path d="M 43 44 C 49 51, 51 56, 47 58" stroke="#a855f7" stroke-width="2.0" stroke-opacity="0.9"/>
+          <path d="M 28 46 C 26 53, 25 57, 27 59" stroke="#34d399" stroke-width="1.8" stroke-opacity="0.9"/>
+          <path d="M 36 46 C 38 53, 39 57, 37 59" stroke="#34d399" stroke-width="1.8" stroke-opacity="0.9"/>
         </g>
-        <path d="M 32 7 C 22 7, 15 15, 15 27 C 15 33, 17 37, 19 40 C 18 44, 23 47, 32 47 C 41 47, 46 44, 45 40 C 47 37, 49 33, 49 27 C 49 15, 42 7, 32 7 Z" fill="url(#mantleGrad)" stroke="#a78bfa" stroke-width="1.2"/>
+        <path d="M 32 7 C 22 7, 15 15, 15 27 C 15 33, 17 37, 19 40 C 18 44, 23 47, 32 47 C 41 47, 46 44, 45 40 C 47 37, 49 33, 49 27 C 49 15, 42 7, 32 7 Z" fill="url(#mantleGrad)" stroke="#a855f7" stroke-width="1.2"/>
         <g fill="none" stroke-linecap="round">
           <path d="M 32 10 C 30 18, 27 22, 26 28" stroke="#67e8f9" stroke-width="1.1" opacity="0.85"/>
-          <path d="M 32 10 C 34 18, 37 22, 38 28" stroke="#e879f9" stroke-width="1.1" opacity="0.85"/>
+          <path d="M 32 10 C 34 18, 37 22, 38 28" stroke="#fda4af" stroke-width="1.1" opacity="0.85"/>
           <path d="M 32 27 L 32 43" stroke="#cffafe" stroke-width="1.1" opacity="0.85"/>
         </g>
-        <circle cx="23.5" cy="32.5" r="4.8" fill="#0f0a24" stroke="#a78bfa" stroke-width="0.9"/>
+        <circle cx="23.5" cy="32.5" r="4.8" fill="#0f0a24" stroke="#a855f7" stroke-width="0.9"/>
         <circle cx="23.5" cy="32.5" r="3.6" fill="url(#eyeIris)"/>
         <ellipse cx="23.5" cy="32.5" rx="1.5" ry="2.0" fill="#05060f"/>
         <circle cx="22.3" cy="31.2" r="0.9" fill="#ffffff"/>
 
-        <circle cx="40.5" cy="32.5" r="4.8" fill="#0f0a24" stroke="#a78bfa" stroke-width="0.9"/>
+        <circle cx="40.5" cy="32.5" r="4.8" fill="#0f0a24" stroke="#a855f7" stroke-width="0.9"/>
         <circle cx="40.5" cy="32.5" r="3.6" fill="url(#eyeIris)"/>
         <ellipse cx="40.5" cy="32.5" rx="1.5" ry="2.0" fill="#05060f"/>
         <circle cx="39.3" cy="31.2" r="0.9" fill="#ffffff"/>
       </g>
 
-      <text x="242" y="24" text-anchor="middle" class="sans" font-size="13.5" font-weight="800" fill="#f8fafc" letter-spacing="0.6">L0 · CENTRAL MANTLE</text>
-      <text x="242" y="42" text-anchor="middle" class="sans" font-size="10.8" fill="#cbd5e1">Strategic Intent · Human Gate · Final Integrator</text>
-      <text x="242" y="59" text-anchor="middle" class="mono" font-size="10.2" font-weight="600" fill="#67e8f9">models.l0 · no direct code edits</text>
+      <text x="246" y="24" text-anchor="middle" class="sans ink" font-size="13.5" font-weight="800" letter-spacing="0.6">L0 · CENTRAL MANTLE</text>
+      <text x="246" y="42" text-anchor="middle" class="sans ink-2" font-size="10.5">Strategic Intent · Human Gate · Final Integrator</text>
+      <text x="246" y="59" text-anchor="middle" class="mono txt-cyan" font-size="10.6" font-weight="700">models.l0 · 0 direct edits · fan-out: null</text>
     </g>
 
-    <rect x="897" y="120" width="48" height="19" rx="9.5" fill="#1e112b" stroke="#e879f9" stroke-width="0.9" stroke-opacity="0.72"/>
-    <text x="921" y="133" text-anchor="middle" class="mono" font-size="9.2" fill="#f5d0fe">audit</text>
+    <rect x="870" y="121" width="48" height="19" rx="9.5" class="pill-violet" stroke-width="0.95"/>
+    <text x="894" y="134" text-anchor="middle" class="mono txt-violet" font-size="9.6" font-weight="700">opt-in</text>
 
-    <!-- Right Satellite: Astra Peer Sniper -->
-    <g transform="translate(966, 99)">
-      <rect x="0" y="0" width="250" height="62" rx="12" fill="url(#cardSlate)" stroke="#e879f9" stroke-width="1.3" stroke-opacity="0.72"/>
-      <text x="125" y="22" text-anchor="middle" class="sans" font-size="11.5" font-weight="700" fill="#f472b6" letter-spacing="0.4">ASTRA PEER SNIPER</text>
-      <text x="125" y="39" text-anchor="middle" class="mono" font-size="10.2" fill="#cbd5e1">gpt-6.3-astra · dual-family</text>
-      <text x="125" y="53" text-anchor="middle" class="mono" font-size="9.8" fill="#f9a8d4">1-Pass Astra Cap · read-only</text>
+    <!-- Right Satellite: Opt-In Peer Sniper & Jev Gates -->
+    <g transform="translate(928, 100)">
+      <rect x="0" y="0" width="270" height="62" rx="12" class="card" stroke-width="1.3"/>
+      <rect x="0" y="0" width="270" height="62" rx="12" fill="none" class="stroke-violet" stroke-width="1.3" stroke-opacity="0.82"/>
+      <text x="135" y="21" text-anchor="middle" class="sans txt-violet" font-size="10.0" font-weight="800" letter-spacing="0.2">OPT-IN PEER SNIPER &amp; JEV GATES</text>
+      <text x="135" y="38" text-anchor="middle" class="mono ink-2" font-size="10.0">peer_sniper_enabled: false (default)</text>
+      <text x="135" y="53" text-anchor="middle" class="mono txt-amber" font-size="9.8" font-weight="600">Jev System-1 · Opt-In 1-Pass read-only</text>
     </g>
+  </g>
+
+  <!-- Express Bypass Rail Pills (outside all card bounds) -->
+  <g>
+    <rect x="970" y="167" width="196" height="18" rx="9" class="pill-cyan" stroke-width="0.95"/>
+    <text x="1068" y="179.5" text-anchor="middle" class="mono txt-cyan" font-size="9.6" font-weight="700">&lt;=10 files · 1-hop bypass</text>
+
+    <text x="1250" y="392" text-anchor="middle" class="mono txt-cyan" font-size="9.6" font-weight="700" letter-spacing="0.8" transform="rotate(90 1250 392)">1-HOP SNIPER EXPRESS RAIL · BYPASS L1–L3</text>
   </g>
 
   <!-- Conduit pills: L0 -> L1 -->
   <g>
-    <rect x="424" y="174" width="60" height="18" rx="9" fill="#0f172a" stroke="#22d3ee" stroke-width="0.9" stroke-opacity="0.72"/>
-    <text x="454" y="186" text-anchor="middle" class="mono" font-size="9.2" font-weight="700" fill="#67e8f9">bus:L1</text>
+    <rect x="410" y="189" width="58" height="17" rx="8.5" class="pill-cyan" stroke-width="0.95"/>
+    <text x="439" y="201" text-anchor="middle" class="mono txt-cyan" font-size="9.6" font-weight="700">bus:L1</text>
 
-    <rect x="848" y="174" width="60" height="18" rx="9" fill="#0f172a" stroke="#22d3ee" stroke-width="0.9" stroke-opacity="0.72"/>
-    <text x="878" y="186" text-anchor="middle" class="mono" font-size="9.2" font-weight="700" fill="#67e8f9">bus:L1</text>
+    <rect x="816" y="189" width="58" height="17" rx="8.5" class="pill-cyan" stroke-width="0.95"/>
+    <text x="845" y="201" text-anchor="middle" class="mono txt-cyan" font-size="9.6" font-weight="700">bus:L1</text>
   </g>
 
   <!-- ==================== TIER L1: DOMAIN COORDINATORS ==================== -->
   <g id="tier-l1">
-    <g transform="translate(172, 200)">
-      <rect x="0" y="0" width="340" height="64" rx="12" fill="url(#cardSlate)" stroke="#8b5cf6" stroke-width="1.4" stroke-opacity="0.82"/>
-      <text x="170" y="22" text-anchor="middle" class="sans" font-size="11.5" font-weight="700" fill="#a78bfa" letter-spacing="0.4">L1 · DOMAIN COORDINATOR A</text>
-      <text x="170" y="39" text-anchor="middle" class="sans" font-size="10.5" fill="#e2e8f0">Wave &amp; Program Orchestration</text>
-      <text x="170" y="54" text-anchor="middle" class="mono" font-size="9.8" fill="#c4b5fd">models.l1 · zero native /swarm</text>
+    <g transform="translate(144, 214)">
+      <rect x="0" y="0" width="346" height="64" rx="12" class="card" stroke-width="1.4"/>
+      <rect x="0" y="0" width="346" height="64" rx="12" fill="none" class="stroke-violet" stroke-width="1.4" stroke-opacity="0.82"/>
+      <text x="173" y="22" text-anchor="middle" class="sans txt-violet" font-size="11.4" font-weight="700" letter-spacing="0.4">L1 · DOMAIN COORDINATOR A</text>
+      <text x="173" y="39" text-anchor="middle" class="sans ink-2" font-size="10.4">Wave &amp; Program Orchestration</text>
+      <text x="173" y="54" text-anchor="middle" class="mono txt-amber" font-size="10.0" font-weight="600">models.l1 · 0 direct edits · fan-out: null</text>
     </g>
 
-    <g transform="translate(528, 218)">
-      <rect x="0" y="0" width="276" height="28" rx="14" fill="#0d1b2d" stroke="#22d3ee" stroke-width="1" stroke-opacity="0.65"/>
+    <g transform="translate(508, 232)">
+      <rect x="0" y="0" width="276" height="28" rx="14" class="pill-cyan" stroke-width="1.0"/>
       <circle cx="15" cy="14" r="3" fill="#22d3ee" class="pulse-dot"/>
-      <text x="145" y="18" text-anchor="middle" class="mono" font-size="9.8" fill="#67e8f9">zero-token watch · org_bus_supervisor.py</text>
+      <text x="145" y="18" text-anchor="middle" class="mono txt-cyan" font-size="9.5" font-weight="600">zero-token watch · org_bus_supervisor.py</text>
     </g>
 
-    <g transform="translate(820, 200)">
-      <rect x="0" y="0" width="340" height="64" rx="12" fill="url(#cardSlate)" stroke="#8b5cf6" stroke-width="1.4" stroke-opacity="0.82"/>
-      <text x="170" y="22" text-anchor="middle" class="sans" font-size="11.5" font-weight="700" fill="#a78bfa" letter-spacing="0.4">L1 · DOMAIN COORDINATOR B</text>
-      <text x="170" y="39" text-anchor="middle" class="sans" font-size="10.5" fill="#e2e8f0">Cross-Epic Sync &amp; Gatekeeper</text>
-      <text x="170" y="54" text-anchor="middle" class="mono" font-size="9.8" fill="#c4b5fd">models.l1 · org_bus launcher</text>
+    <g transform="translate(802, 214)">
+      <rect x="0" y="0" width="346" height="64" rx="12" class="card" stroke-width="1.4"/>
+      <rect x="0" y="0" width="346" height="64" rx="12" fill="none" class="stroke-violet" stroke-width="1.4" stroke-opacity="0.82"/>
+      <text x="173" y="22" text-anchor="middle" class="sans txt-violet" font-size="11.4" font-weight="700" letter-spacing="0.4">L1 · DOMAIN COORDINATOR B</text>
+      <text x="173" y="39" text-anchor="middle" class="sans ink-2" font-size="10.4">Cross-Epic Sync &amp; Gatekeeper</text>
+      <text x="173" y="54" text-anchor="middle" class="mono txt-amber" font-size="10.0" font-weight="600">models.l1 · 0 direct edits · bus launcher</text>
     </g>
   </g>
 
   <!-- Conduit pills: L1 -> L2 -->
   <g>
-    <rect x="312" y="273" width="60" height="18" rx="9" fill="#13112b" stroke="#a78bfa" stroke-width="0.9" stroke-opacity="0.72"/>
-    <text x="342" y="285" text-anchor="middle" class="mono" font-size="9.2" font-weight="700" fill="#c4b5fd">bus:L2</text>
+    <rect x="288" y="289" width="58" height="17" rx="8.5" class="pill-violet" stroke-width="0.95"/>
+    <text x="317" y="301" text-anchor="middle" class="mono txt-violet" font-size="9.6" font-weight="700">bus:L2</text>
 
-    <rect x="960" y="273" width="60" height="18" rx="9" fill="#13112b" stroke="#c084fc" stroke-width="0.9" stroke-opacity="0.72"/>
-    <text x="990" y="285" text-anchor="middle" class="mono" font-size="9.2" font-weight="700" fill="#e9d5ff">bus:L2</text>
+    <rect x="946" y="289" width="58" height="17" rx="8.5" class="pill-violet" stroke-width="0.95"/>
+    <text x="975" y="301" text-anchor="middle" class="mono txt-violet" font-size="9.6" font-weight="700">bus:L2</text>
   </g>
 
   <!-- ==================== TIER L2: EPIC / SUB-ISSUE ORCHESTRATORS ==================== -->
   <g id="tier-l2">
-    <g transform="translate(108, 300)">
-      <rect x="0" y="0" width="258" height="62" rx="11" fill="url(#cardSlate)" stroke="#c084fc" stroke-width="1.3" stroke-opacity="0.75"/>
-      <text x="129" y="21" text-anchor="middle" class="sans" font-size="11" font-weight="700" fill="#e9d5ff" letter-spacing="0.3">L2 · EPIC ORCHESTRATOR</text>
-      <text x="129" y="38" text-anchor="middle" class="sans" font-size="10.1" fill="#cbd5e1">Sub-Issue owner · strict mode</text>
-      <text x="129" y="53" text-anchor="middle" class="mono" font-size="9.7" font-weight="600" fill="#fbbf24">0 direct code edits</text>
+    <g transform="translate(94, 316)">
+      <rect x="0" y="0" width="258" height="62" rx="11" class="card" stroke-width="1.3"/>
+      <rect x="0" y="0" width="258" height="62" rx="11" fill="none" class="stroke-violet" stroke-width="1.3" stroke-opacity="0.72"/>
+      <text x="129" y="21" text-anchor="middle" class="sans txt-violet" font-size="10.9" font-weight="700" letter-spacing="0.3">L2 · EPIC ORCHESTRATOR</text>
+      <text x="129" y="38" text-anchor="middle" class="sans ink-2" font-size="10.0">Sub-Issue owner · strict mode</text>
+      <text x="129" y="53" text-anchor="middle" class="mono txt-amber" font-size="9.9" font-weight="700">0 direct edits · fan-out: null</text>
     </g>
 
-    <g transform="translate(394, 300)">
-      <rect x="0" y="0" width="258" height="62" rx="11" fill="url(#cardSlate)" stroke="#c084fc" stroke-width="1.3" stroke-opacity="0.75"/>
-      <text x="129" y="21" text-anchor="middle" class="sans" font-size="11" font-weight="700" fill="#e9d5ff" letter-spacing="0.3">L2 · FEATURE ORCHESTRATOR</text>
-      <text x="129" y="38" text-anchor="middle" class="sans" font-size="10.1" fill="#cbd5e1">Disjoint contract lock</text>
-      <text x="129" y="53" text-anchor="middle" class="mono" font-size="9.7" font-weight="600" fill="#fbbf24">0 direct code edits</text>
+    <g transform="translate(376, 316)">
+      <rect x="0" y="0" width="258" height="62" rx="11" class="card" stroke-width="1.3"/>
+      <rect x="0" y="0" width="258" height="62" rx="11" fill="none" class="stroke-violet" stroke-width="1.3" stroke-opacity="0.72"/>
+      <text x="129" y="21" text-anchor="middle" class="sans txt-violet" font-size="10.9" font-weight="700" letter-spacing="0.3">L2 · FEATURE ORCHESTRATOR</text>
+      <text x="129" y="38" text-anchor="middle" class="sans ink-2" font-size="10.0">Disjoint contract lock</text>
+      <text x="129" y="53" text-anchor="middle" class="mono txt-amber" font-size="9.9" font-weight="700">0 direct edits · fan-out: null</text>
     </g>
 
-    <g transform="translate(680, 300)">
-      <rect x="0" y="0" width="258" height="62" rx="11" fill="url(#cardSlate)" stroke="#c084fc" stroke-width="1.3" stroke-opacity="0.75"/>
-      <text x="129" y="21" text-anchor="middle" class="sans" font-size="11" font-weight="700" fill="#e9d5ff" letter-spacing="0.3">L2 · VERIFICATION LEAD</text>
-      <text x="129" y="38" text-anchor="middle" class="sans" font-size="10.1" fill="#cbd5e1">Audit &amp; gate routing</text>
-      <text x="129" y="53" text-anchor="middle" class="mono" font-size="9.7" font-weight="600" fill="#fbbf24">0 direct code edits</text>
+    <g transform="translate(658, 316)">
+      <rect x="0" y="0" width="258" height="62" rx="11" class="card" stroke-width="1.3"/>
+      <rect x="0" y="0" width="258" height="62" rx="11" fill="none" class="stroke-violet" stroke-width="1.3" stroke-opacity="0.72"/>
+      <text x="129" y="21" text-anchor="middle" class="sans txt-violet" font-size="10.9" font-weight="700" letter-spacing="0.3">L2 · VERIFICATION LEAD</text>
+      <text x="129" y="38" text-anchor="middle" class="sans ink-2" font-size="10.0">Audit &amp; gate routing</text>
+      <text x="129" y="53" text-anchor="middle" class="mono txt-amber" font-size="9.9" font-weight="700">0 direct edits · fan-out: null</text>
     </g>
 
-    <g transform="translate(966, 300)">
-      <rect x="0" y="0" width="258" height="62" rx="11" fill="url(#cardSlate)" stroke="#c084fc" stroke-width="1.3" stroke-opacity="0.75"/>
-      <text x="129" y="21" text-anchor="middle" class="sans" font-size="11" font-weight="700" fill="#e9d5ff" letter-spacing="0.3">L2 · RELEASE &amp; DOCS LEAD</text>
-      <text x="129" y="38" text-anchor="middle" class="sans" font-size="10.1" fill="#cbd5e1">PR train &amp; changelog</text>
-      <text x="129" y="53" text-anchor="middle" class="mono" font-size="9.7" font-weight="600" fill="#fbbf24">0 direct code edits</text>
+    <g transform="translate(940, 316)">
+      <rect x="0" y="0" width="258" height="62" rx="11" class="card" stroke-width="1.3"/>
+      <rect x="0" y="0" width="258" height="62" rx="11" fill="none" class="stroke-violet" stroke-width="1.3" stroke-opacity="0.72"/>
+      <text x="129" y="21" text-anchor="middle" class="sans txt-violet" font-size="10.9" font-weight="700" letter-spacing="0.3">L2 · RELEASE &amp; DOCS LEAD</text>
+      <text x="129" y="38" text-anchor="middle" class="sans ink-2" font-size="10.0">PR train &amp; changelog</text>
+      <text x="129" y="53" text-anchor="middle" class="mono txt-amber" font-size="9.9" font-weight="700">0 direct edits · fan-out: null</text>
     </g>
   </g>
 
   <!-- Conduit pills: L2 -> L3 -->
   <g>
-    <rect x="208" y="375" width="58" height="17" rx="8.5" fill="#0d1b2c" stroke="#38bdf8" stroke-width="0.9" stroke-opacity="0.72"/>
-    <text x="237" y="387" text-anchor="middle" class="mono" font-size="9.0" font-weight="700" fill="#7dd3fc">bus:L3</text>
+    <rect x="194" y="387" width="58" height="17" rx="8.5" class="pill-sky" stroke-width="0.95"/>
+    <text x="223" y="399" text-anchor="middle" class="mono txt-sky" font-size="9.6" font-weight="700">bus:L3</text>
 
-    <rect x="494" y="375" width="58" height="17" rx="8.5" fill="#0d1b2c" stroke="#38bdf8" stroke-width="0.9" stroke-opacity="0.72"/>
-    <text x="523" y="387" text-anchor="middle" class="mono" font-size="9.0" font-weight="700" fill="#7dd3fc">bus:L3</text>
+    <rect x="476" y="387" width="58" height="17" rx="8.5" class="pill-sky" stroke-width="0.95"/>
+    <text x="505" y="399" text-anchor="middle" class="mono txt-sky" font-size="9.6" font-weight="700">bus:L3</text>
 
-    <rect x="780" y="375" width="58" height="17" rx="8.5" fill="#0d1b2c" stroke="#38bdf8" stroke-width="0.9" stroke-opacity="0.72"/>
-    <text x="809" y="387" text-anchor="middle" class="mono" font-size="9.0" font-weight="700" fill="#7dd3fc">bus:L3</text>
+    <rect x="758" y="387" width="58" height="17" rx="8.5" class="pill-sky" stroke-width="0.95"/>
+    <text x="787" y="399" text-anchor="middle" class="mono txt-sky" font-size="9.6" font-weight="700">bus:L3</text>
 
-    <rect x="1066" y="375" width="58" height="17" rx="8.5" fill="#0d1b2c" stroke="#38bdf8" stroke-width="0.9" stroke-opacity="0.72"/>
-    <text x="1095" y="387" text-anchor="middle" class="mono" font-size="9.0" font-weight="700" fill="#7dd3fc">bus:L3</text>
+    <rect x="1040" y="387" width="58" height="17" rx="8.5" class="pill-sky" stroke-width="0.95"/>
+    <text x="1069" y="399" text-anchor="middle" class="mono txt-sky" font-size="9.6" font-weight="700">bus:L3</text>
   </g>
 
-  <!-- ==================== TIER L3: TOP-LEVEL MODE A L3 ==================== -->
+  <!-- ==================== TIER L3: MODE A ISOLATED EXECUTION ==================== -->
   <g id="tier-l3">
-    <g transform="translate(108, 406)">
-      <rect x="0" y="0" width="258" height="60" rx="11" fill="url(#cardSlate)" stroke="#38bdf8" stroke-width="1.3" stroke-opacity="0.8"/>
-      <text x="129" y="21" text-anchor="middle" class="sans" font-size="11" font-weight="700" fill="#7dd3fc" letter-spacing="0.3">L3 · EXECUTION A</text>
-      <text x="129" y="37" text-anchor="middle" class="mono" font-size="9.8" fill="#cbd5e1">Mode A · owned_globs</text>
-      <text x="129" y="51" text-anchor="middle" class="mono" font-size="9.5" fill="#94a3b8">isolated context</text>
+    <g transform="translate(94, 414)">
+      <rect x="0" y="0" width="258" height="60" rx="11" class="card" stroke-width="1.3"/>
+      <rect x="0" y="0" width="258" height="60" rx="11" fill="none" class="stroke-sky" stroke-width="1.3" stroke-opacity="0.8"/>
+      <text x="129" y="21" text-anchor="middle" class="sans txt-sky" font-size="11.0" font-weight="700" letter-spacing="0.3">L3 · MODE A EXECUTION A</text>
+      <text x="129" y="37" text-anchor="middle" class="mono ink-2" font-size="10.2">owned_globs · native /swarm</text>
+      <text x="129" y="51" text-anchor="middle" class="mono ink-muted" font-size="9.8">isolated context · launch-one</text>
     </g>
 
-    <g transform="translate(394, 406)">
-      <rect x="0" y="0" width="258" height="60" rx="11" fill="url(#cardSlate)" stroke="#38bdf8" stroke-width="1.3" stroke-opacity="0.8"/>
-      <text x="129" y="21" text-anchor="middle" class="sans" font-size="11" font-weight="700" fill="#7dd3fc" letter-spacing="0.3">L3 · EXECUTION B</text>
-      <text x="129" y="37" text-anchor="middle" class="mono" font-size="9.8" fill="#cbd5e1">Mode A · owned_globs</text>
-      <text x="129" y="51" text-anchor="middle" class="mono" font-size="9.5" fill="#94a3b8">isolated context</text>
+    <g transform="translate(376, 414)">
+      <rect x="0" y="0" width="258" height="60" rx="11" class="card" stroke-width="1.3"/>
+      <rect x="0" y="0" width="258" height="60" rx="11" fill="none" class="stroke-sky" stroke-width="1.3" stroke-opacity="0.8"/>
+      <text x="129" y="21" text-anchor="middle" class="sans txt-sky" font-size="11.0" font-weight="700" letter-spacing="0.3">L3 · MODE A EXECUTION B</text>
+      <text x="129" y="37" text-anchor="middle" class="mono ink-2" font-size="10.2">owned_globs · native /swarm</text>
+      <text x="129" y="51" text-anchor="middle" class="mono ink-muted" font-size="9.8">isolated context · launch-one</text>
     </g>
 
-    <g transform="translate(680, 406)">
-      <rect x="0" y="0" width="258" height="60" rx="11" fill="url(#cardSlate)" stroke="#38bdf8" stroke-width="1.3" stroke-opacity="0.8"/>
-      <text x="129" y="21" text-anchor="middle" class="sans" font-size="11" font-weight="700" fill="#7dd3fc" letter-spacing="0.3">L3 · EXECUTION C</text>
-      <text x="129" y="37" text-anchor="middle" class="mono" font-size="9.8" fill="#cbd5e1">Mode A · owned_globs</text>
-      <text x="129" y="51" text-anchor="middle" class="mono" font-size="9.5" fill="#94a3b8">isolated context</text>
+    <g transform="translate(658, 414)">
+      <rect x="0" y="0" width="258" height="60" rx="11" class="card" stroke-width="1.3"/>
+      <rect x="0" y="0" width="258" height="60" rx="11" fill="none" class="stroke-sky" stroke-width="1.3" stroke-opacity="0.8"/>
+      <text x="129" y="21" text-anchor="middle" class="sans txt-sky" font-size="11.0" font-weight="700" letter-spacing="0.3">L3 · MODE A EXECUTION C</text>
+      <text x="129" y="37" text-anchor="middle" class="mono ink-2" font-size="10.2">owned_globs · native /swarm</text>
+      <text x="129" y="51" text-anchor="middle" class="mono ink-muted" font-size="9.8">isolated context · launch-one</text>
     </g>
 
-    <g transform="translate(966, 406)">
-      <rect x="0" y="0" width="258" height="60" rx="11" fill="url(#cardSlate)" stroke="#38bdf8" stroke-width="1.3" stroke-opacity="0.8"/>
-      <text x="129" y="21" text-anchor="middle" class="sans" font-size="11" font-weight="700" fill="#7dd3fc" letter-spacing="0.3">L3 · EXECUTION D</text>
-      <text x="129" y="37" text-anchor="middle" class="mono" font-size="9.8" fill="#cbd5e1">Mode A · owned_globs</text>
-      <text x="129" y="51" text-anchor="middle" class="mono" font-size="9.5" fill="#94a3b8">isolated context</text>
+    <g transform="translate(940, 414)">
+      <rect x="0" y="0" width="258" height="60" rx="11" class="card" stroke-width="1.3"/>
+      <rect x="0" y="0" width="258" height="60" rx="11" fill="none" class="stroke-sky" stroke-width="1.3" stroke-opacity="0.8"/>
+      <text x="129" y="21" text-anchor="middle" class="sans txt-sky" font-size="11.0" font-weight="700" letter-spacing="0.3">L3 · MODE A EXECUTION D</text>
+      <text x="129" y="37" text-anchor="middle" class="mono ink-2" font-size="10.2">owned_globs · native /swarm</text>
+      <text x="129" y="51" text-anchor="middle" class="mono ink-muted" font-size="9.8">isolated context · launch-one</text>
     </g>
   </g>
 
-  <!-- ==================== TIER LEAF: ATOMIC WORKERS & SUBAGENTS ==================== -->
+  <!-- ==================== TIER LEAF: NATIVE /swarm WORKERS ==================== -->
   <g id="tier-leaf">
-    <g transform="translate(108, 498)">
-      <rect x="0" y="0" width="121" height="38" rx="10" fill="#0d222e" stroke="#22d3ee" stroke-width="1.2" stroke-opacity="0.82"/>
-      <text x="60.5" y="16" text-anchor="middle" class="mono" font-size="10.2" font-weight="700" fill="#67e8f9">impl</text>
-      <text x="60.5" y="30" text-anchor="middle" class="mono" font-size="8.8" fill="#94a3b8">write slice</text>
+    <g transform="translate(94, 508)">
+      <rect x="0" y="0" width="122" height="38" rx="10" class="card-cyan" stroke-width="1.2"/>
+      <text x="61" y="16" text-anchor="middle" class="mono txt-cyan" font-size="10.2" font-weight="700">impl</text>
+      <text x="61" y="30" text-anchor="middle" class="mono ink-muted" font-size="9.5">write slice</text>
     </g>
-    <g transform="translate(245, 498)">
-      <rect x="0" y="0" width="121" height="38" rx="10" fill="#0d2622" stroke="#34d399" stroke-width="1.2" stroke-opacity="0.82"/>
-      <text x="60.5" y="16" text-anchor="middle" class="mono" font-size="10.2" font-weight="700" fill="#6ee7b7">test</text>
-      <text x="60.5" y="30" text-anchor="middle" class="mono" font-size="8.8" fill="#94a3b8">pytest / CI</text>
-    </g>
-
-    <g transform="translate(394, 498)">
-      <rect x="0" y="0" width="121" height="38" rx="10" fill="#0d222e" stroke="#22d3ee" stroke-width="1.2" stroke-opacity="0.82"/>
-      <text x="60.5" y="16" text-anchor="middle" class="mono" font-size="10.2" font-weight="700" fill="#67e8f9">impl</text>
-      <text x="60.5" y="30" text-anchor="middle" class="mono" font-size="8.8" fill="#94a3b8">write slice</text>
-    </g>
-    <g transform="translate(531, 498)">
-      <rect x="0" y="0" width="121" height="38" rx="10" fill="#1b1533" stroke="#a78bfa" stroke-width="1.2" stroke-opacity="0.82"/>
-      <text x="60.5" y="16" text-anchor="middle" class="mono" font-size="10.2" font-weight="700" fill="#c4b5fd">docs</text>
-      <text x="60.5" y="30" text-anchor="middle" class="mono" font-size="8.8" fill="#94a3b8">spec &amp; guides</text>
+    <g transform="translate(230, 508)">
+      <rect x="0" y="0" width="122" height="38" rx="10" class="card-emerald" stroke-width="1.2"/>
+      <text x="61" y="16" text-anchor="middle" class="mono txt-emerald" font-size="10.2" font-weight="700">test</text>
+      <text x="61" y="30" text-anchor="middle" class="mono ink-muted" font-size="9.5">pytest / CI</text>
     </g>
 
-    <g transform="translate(680, 498)">
-      <rect x="0" y="0" width="121" height="38" rx="10" fill="#261f12" stroke="#fbbf24" stroke-width="1.2" stroke-opacity="0.82"/>
-      <text x="60.5" y="16" text-anchor="middle" class="mono" font-size="10.2" font-weight="700" fill="#fde68a">verifier</text>
-      <text x="60.5" y="30" text-anchor="middle" class="mono" font-size="8.8" fill="#f59e0b">read-only</text>
+    <g transform="translate(376, 508)">
+      <rect x="0" y="0" width="122" height="38" rx="10" class="card-cyan" stroke-width="1.2"/>
+      <text x="61" y="16" text-anchor="middle" class="mono txt-cyan" font-size="10.2" font-weight="700">impl</text>
+      <text x="61" y="30" text-anchor="middle" class="mono ink-muted" font-size="9.5">write slice</text>
     </g>
-    <g transform="translate(817, 498)">
-      <rect x="0" y="0" width="121" height="38" rx="10" fill="#0d2622" stroke="#34d399" stroke-width="1.2" stroke-opacity="0.82"/>
-      <text x="60.5" y="16" text-anchor="middle" class="mono" font-size="10.2" font-weight="700" fill="#6ee7b7">test</text>
-      <text x="60.5" y="30" text-anchor="middle" class="mono" font-size="8.8" fill="#94a3b8">adversarial</text>
+    <g transform="translate(512, 508)">
+      <rect x="0" y="0" width="122" height="38" rx="10" class="card-violet" stroke-width="1.2"/>
+      <text x="61" y="16" text-anchor="middle" class="mono txt-violet" font-size="10.2" font-weight="700">docs</text>
+      <text x="61" y="30" text-anchor="middle" class="mono ink-muted" font-size="9.5">spec &amp; guides</text>
     </g>
 
-    <g transform="translate(966, 498)">
-      <rect x="0" y="0" width="121" height="38" rx="10" fill="#1b1533" stroke="#a78bfa" stroke-width="1.2" stroke-opacity="0.82"/>
-      <text x="60.5" y="16" text-anchor="middle" class="mono" font-size="10.2" font-weight="700" fill="#c4b5fd">docs</text>
-      <text x="60.5" y="30" text-anchor="middle" class="mono" font-size="8.8" fill="#94a3b8">release notes</text>
+    <g transform="translate(658, 508)">
+      <rect x="0" y="0" width="122" height="38" rx="10" class="card-amber" stroke-width="1.2"/>
+      <text x="61" y="16" text-anchor="middle" class="mono txt-amber" font-size="10.2" font-weight="700">verifier</text>
+      <text x="61" y="30" text-anchor="middle" class="mono txt-amber" font-size="9.5">read-only</text>
     </g>
-    <g transform="translate(1103, 498)">
-      <rect x="0" y="0" width="121" height="38" rx="10" fill="#261f12" stroke="#fbbf24" stroke-width="1.2" stroke-opacity="0.82"/>
-      <text x="60.5" y="16" text-anchor="middle" class="mono" font-size="10.2" font-weight="700" fill="#fde68a">verifier</text>
-      <text x="60.5" y="30" text-anchor="middle" class="mono" font-size="8.8" fill="#f59e0b">read-only</text>
+    <g transform="translate(794, 508)">
+      <rect x="0" y="0" width="122" height="38" rx="10" class="card-emerald" stroke-width="1.2"/>
+      <text x="61" y="16" text-anchor="middle" class="mono txt-emerald" font-size="10.2" font-weight="700">test</text>
+      <text x="61" y="30" text-anchor="middle" class="mono ink-muted" font-size="9.5">adversarial</text>
+    </g>
+
+    <g transform="translate(940, 508)">
+      <rect x="0" y="0" width="122" height="38" rx="10" class="card-violet" stroke-width="1.2"/>
+      <text x="61" y="16" text-anchor="middle" class="mono txt-violet" font-size="10.2" font-weight="700">docs</text>
+      <text x="61" y="30" text-anchor="middle" class="mono ink-muted" font-size="9.5">release notes</text>
+    </g>
+    <g transform="translate(1076, 508)">
+      <rect x="0" y="0" width="122" height="38" rx="10" class="card-amber" stroke-width="1.2"/>
+      <text x="61" y="16" text-anchor="middle" class="mono txt-amber" font-size="10.2" font-weight="700">verifier</text>
+      <text x="61" y="30" text-anchor="middle" class="mono txt-amber" font-size="9.5">read-only</text>
     </g>
   </g>
 
-  <!-- Clean unobstructed Mode A annotation between LEAF and Control Plane panel -->
-  <g>
-    <rect x="381" y="541" width="518" height="17" rx="8.5" fill="#0b1528" stroke="#38bdf8" stroke-width="0.8" stroke-opacity="0.45"/>
-    <text x="640" y="553" text-anchor="middle" class="mono" font-size="9.4" fill="#7dd3fc">L3: Isolated Execution Conversations via fractalpus bus launch-one</text>
+  <!-- ==================== HARD L4+ CEILING BARRIER ==================== -->
+  <g id="l4-ceiling">
+    <line x1="94" y1="564" x2="1198" y2="564" class="stroke-rose" stroke-width="1.4" stroke-dasharray="6 5" stroke-opacity="0.8"/>
+    <rect x="444" y="554" width="404" height="20" rx="10" class="pill-rose" stroke-width="1.1"/>
+    <text x="646" y="567.5" text-anchor="middle" class="mono txt-rose" font-size="9.4" font-weight="800" letter-spacing="0.4">HARD L4+ CEILING · NO SUB-SPAWNING BEYOND LEAF</text>
   </g>
 
-  <!-- ==================== REGION 2: V2.10.1+ CONTROL PLANE ==================== -->
-  <g id="v19-control-plane">
-    <rect x="32" y="564" width="1216" height="172" rx="14" fill="url(#flywheelBg)" stroke="#28335c" stroke-width="1.5"/>
-    <rect x="33" y="565" width="1214" height="170" rx="13" fill="none" stroke="url(#flywheelBorder)" stroke-width="0.9" stroke-opacity="0.75"/>
+  <!-- ==================== v3.x <=10-FILE 1-HOP SNIPER FAST PATH ==================== -->
+  <g id="sniper-fast-path" transform="translate(94, 584)">
+    <rect x="0" y="0" width="1104" height="50" rx="12" class="card-fast" stroke-width="1.5"/>
+    <rect x="0" y="0" width="6" height="50" fill="url(#fastPathGrad)" clip-path="url(#fastCardClip)"/>
+
+    <circle cx="28" cy="25" r="5" fill="#34d399" class="pulse-dot"/>
+    <text x="46" y="21" class="sans txt-cyan" font-size="12.0" font-weight="800" letter-spacing="0.5">&lt;=10-FILE 1-HOP SNIPER FAST PATH</text>
+    <text x="46" y="37" class="mono ink-2" font-size="9.8">Focused PRs &amp; Fixes · Direct L0 → 1-Hop Sniper · Bypasses L1 / L2 / L3 overhead · Full Rail &amp; Borax Guards</text>
+
+    <rect x="814" y="12" width="272" height="26" rx="13" class="pill-emerald" stroke-width="1.1"/>
+    <text x="950" y="28.5" text-anchor="middle" class="mono txt-emerald" font-size="10.2" font-weight="700">fractalpus bus launch-sniper</text>
+  </g>
+
+  <!-- ==================== REGION 2: v3.x CONTROL PLANE FLYWHEEL ==================== -->
+  <g id="v3-control-plane">
+    <rect x="30" y="656" width="1220" height="180" rx="14" class="card-flywheel" stroke-width="1.4"/>
+    <rect x="31" y="657" width="1218" height="178" rx="13" fill="none" stroke="url(#flywheelBorder)" stroke-width="1.0" stroke-opacity="0.85"/>
 
     <!-- Panel header -->
-    <circle cx="58" cy="586" r="4" fill="#22d3ee" class="pulse-dot"/>
-    <text x="72" y="590" class="sans" font-size="11.5" font-weight="800" fill="#f1f5f9" letter-spacing="0.9">v2.10.1+ AGENT-NATIVE CONTROL PLANE FLYWHEEL</text>
+    <circle cx="58" cy="679" r="4.2" fill="#22d3ee" class="pulse-dot"/>
+    <text x="72" y="683" class="sans ink" font-size="11.8" font-weight="800" letter-spacing="0.85">v3.x AGENT-NATIVE CONTROL PLANE FLYWHEEL</text>
 
-    <rect x="1038" y="575" width="186" height="20" rx="10" fill="#131c34" stroke="#8b5cf6" stroke-width="0.9" stroke-opacity="0.65"/>
-    <text x="1131" y="588.5" text-anchor="middle" class="mono" font-size="9.5" fill="#c4b5fd">closed self-healing loop</text>
+    <rect x="996" y="668" width="226" height="21" rx="10.5" class="pill-violet" stroke-width="1.0"/>
+    <text x="1109" y="682" text-anchor="middle" class="mono txt-violet" font-size="9.4" font-weight="700">closed self-healing loop · fail-closed</text>
 
     <!-- Forward flywheel arrows between cards -->
-    <line x1="274" y1="646" x2="296" y2="646" stroke="#22d3ee" stroke-width="1.8" marker-end="url(#arrowCyan)"/>
-    <line x1="510" y1="646" x2="532" y2="646" stroke="#a78bfa" stroke-width="1.8" marker-end="url(#arrowViolet)"/>
-    <line x1="746" y1="646" x2="768" y2="646" stroke="#34d399" stroke-width="1.8" marker-end="url(#arrowEmerald)"/>
-    <line x1="982" y1="646" x2="1004" y2="646" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#arrowSky)"/>
+    <line x1="270" y1="740" x2="294" y2="740" class="stroke-cyan" stroke-width="1.8" marker-end="url(#arrowCyan)"/>
+    <line x1="508" y1="740" x2="532" y2="740" class="stroke-violet" stroke-width="1.8" marker-end="url(#arrowViolet)"/>
+    <line x1="746" y1="740" x2="770" y2="740" class="stroke-rose" stroke-width="1.8" marker-end="url(#arrowRose)"/>
+    <line x1="984" y1="740" x2="1008" y2="740" class="stroke-emerald" stroke-width="1.8" marker-end="url(#arrowEmerald)"/>
 
     <!-- Card 1: AST SymbolGuard -->
-    <g transform="translate(62, 608)">
-      <rect x="0" y="0" width="212" height="76" rx="11" fill="#0d1d2d" stroke="#22d3ee" stroke-width="1.3" stroke-opacity="0.82"/>
-      <rect x="0" y="0" width="212" height="4" rx="2" fill="#22d3ee" fill-opacity="0.7"/>
-      <text x="106" y="27" text-anchor="middle" class="sans" font-size="11.2" font-weight="700" fill="#67e8f9">AST SymbolGuard</text>
-      <text x="106" y="45" text-anchor="middle" class="mono" font-size="9.6" fill="#e2e8f0">symbol_guard.py · &lt;15ms</text>
-      <text x="106" y="61" text-anchor="middle" class="mono" font-size="9.3" fill="#94a3b8">semantic AST shield</text>
+    <g transform="translate(58, 700)">
+      <rect x="0" y="0" width="212" height="80" rx="11" class="card-cyan" stroke-width="1.3"/>
+      <rect x="0" y="0" width="212" height="4" class="bar-cyan" clip-path="url(#fwCardClip)"/>
+      <text x="106" y="29" text-anchor="middle" class="sans txt-cyan" font-size="11.2" font-weight="800">AST SymbolGuard</text>
+      <text x="106" y="48" text-anchor="middle" class="mono ink-2" font-size="9.5">symbol_guard.py · &lt;15ms</text>
+      <text x="106" y="64" text-anchor="middle" class="mono ink-muted" font-size="9.8">semantic AST shield</text>
     </g>
 
     <!-- Card 2: SQLite-WAL BudgetLedger -->
-    <g transform="translate(298, 608)">
-      <rect x="0" y="0" width="212" height="76" rx="11" fill="#171433" stroke="#a78bfa" stroke-width="1.3" stroke-opacity="0.82"/>
-      <rect x="0" y="0" width="212" height="4" rx="2" fill="#a78bfa" fill-opacity="0.75"/>
-      <text x="106" y="27" text-anchor="middle" class="sans" font-size="11.2" font-weight="700" fill="#c4b5fd">SQLite-WAL BudgetLedger</text>
-      <text x="106" y="45" text-anchor="middle" class="mono" font-size="9.6" fill="#e2e8f0">budget_ledger.py · ACID</text>
-      <text x="106" y="61" text-anchor="middle" class="mono" font-size="9.3" fill="#94a3b8">spend &amp; fan-out gate</text>
+    <g transform="translate(296, 700)">
+      <rect x="0" y="0" width="212" height="80" rx="11" class="card-violet" stroke-width="1.3"/>
+      <rect x="0" y="0" width="212" height="4" class="bar-violet" clip-path="url(#fwCardClip)"/>
+      <text x="106" y="29" text-anchor="middle" class="sans txt-violet" font-size="11.0" font-weight="800">SQLite-WAL BudgetLedger</text>
+      <text x="106" y="48" text-anchor="middle" class="mono ink-2" font-size="9.5">budget/ledger.py · ACID</text>
+      <text x="106" y="64" text-anchor="middle" class="mono ink-muted" font-size="9.8">spend &amp; fan-out gate</text>
     </g>
 
-    <!-- Card 3: Physics-Bounded Fan-Out -->
-    <g transform="translate(534, 608)">
-      <rect x="0" y="0" width="212" height="76" rx="11" fill="#0d2320" stroke="#34d399" stroke-width="1.3" stroke-opacity="0.82"/>
-      <rect x="0" y="0" width="212" height="4" rx="2" fill="#34d399" fill-opacity="0.75"/>
-      <text x="106" y="27" text-anchor="middle" class="sans" font-size="11.2" font-weight="700" fill="#6ee7b7">Physics-Bounded Fan-Out</text>
-      <text x="106" y="45" text-anchor="middle" class="mono" font-size="9.6" fill="#e2e8f0">contract.sha256</text>
-      <text x="106" y="61" text-anchor="middle" class="mono" font-size="9.3" fill="#94a3b8">disjoint parallel waves</text>
+    <!-- Card 3: 32/32 Immutable Rails -->
+    <g transform="translate(534, 700)">
+      <rect x="0" y="0" width="212" height="80" rx="11" class="card-rose" stroke-width="1.3"/>
+      <rect x="0" y="0" width="212" height="4" class="bar-rose" clip-path="url(#fwCardClip)"/>
+      <text x="106" y="29" text-anchor="middle" class="sans txt-rose" font-size="11.2" font-weight="800">32/32 Immutable Rails</text>
+      <text x="106" y="48" text-anchor="middle" class="mono ink-2" font-size="9.5">exit 3 · fail-closed</text>
+      <text x="106" y="64" text-anchor="middle" class="mono ink-muted" font-size="9.8">hard runtime invariants</text>
     </g>
 
-    <!-- Card 4: Live SSE Swarm Cockpit -->
-    <g transform="translate(770, 608)">
-      <rect x="0" y="0" width="212" height="76" rx="11" fill="#0e1b33" stroke="#38bdf8" stroke-width="1.3" stroke-opacity="0.82"/>
-      <rect x="0" y="0" width="212" height="4" rx="2" fill="#38bdf8" fill-opacity="0.75"/>
-      <text x="106" y="27" text-anchor="middle" class="sans" font-size="11.2" font-weight="700" fill="#7dd3fc">Live SSE Swarm Cockpit</text>
-      <text x="106" y="45" text-anchor="middle" class="mono" font-size="9.6" fill="#e2e8f0">7.6 KB zero-dep stream</text>
-      <text x="106" y="61" text-anchor="middle" class="mono" font-size="9.3" fill="#94a3b8">real-time topology HUD</text>
+    <!-- Card 4: 99/99 WIRED_LIVE Borax -->
+    <g transform="translate(772, 700)">
+      <rect x="0" y="0" width="212" height="80" rx="11" class="card-emerald" stroke-width="1.3"/>
+      <rect x="0" y="0" width="212" height="4" class="bar-emerald" clip-path="url(#fwCardClip)"/>
+      <text x="106" y="29" text-anchor="middle" class="sans txt-emerald" font-size="11.0" font-weight="800">99/99 WIRED_LIVE Borax</text>
+      <text x="106" y="48" text-anchor="middle" class="mono ink-2" font-size="9.5">0 Theater Guard</text>
+      <text x="106" y="64" text-anchor="middle" class="mono ink-muted" font-size="9.8">anti-slop verified live</text>
     </g>
 
-    <!-- Card 5: 1-Pass Astra Cap -->
-    <g transform="translate(1006, 608)">
-      <rect x="0" y="0" width="212" height="76" rx="11" fill="#23162b" stroke="#f59e0b" stroke-width="1.3" stroke-opacity="0.85"/>
-      <rect x="0" y="0" width="212" height="4" rx="2" fill="#e879f9" fill-opacity="0.75"/>
-      <text x="106" y="27" text-anchor="middle" class="sans" font-size="11.2" font-weight="700" fill="#fde68a">1-Pass Astra Cap</text>
-      <text x="106" y="45" text-anchor="middle" class="mono" font-size="9.6" fill="#e2e8f0">gpt-6.3-astra</text>
-      <text x="106" y="61" text-anchor="middle" class="mono" font-size="9.3" fill="#f9a8d4">dual-family risk gate</text>
+    <!-- Card 5: Jev System-1 Gates -->
+    <g transform="translate(1010, 700)">
+      <rect x="0" y="0" width="212" height="80" rx="11" class="card-amber" stroke-width="1.3"/>
+      <rect x="0" y="0" width="212" height="4" class="bar-amber" clip-path="url(#fwCardClip)"/>
+      <text x="106" y="29" text-anchor="middle" class="sans txt-amber" font-size="11.2" font-weight="800">Jev System-1 Gates</text>
+      <text x="106" y="48" text-anchor="middle" class="mono ink-2" font-size="9.7">Opt-In 1-Pass Peer Sniper</text>
+      <text x="106" y="64" text-anchor="middle" class="mono ink-muted" font-size="9.8">dual-family risk gate</text>
     </g>
 
     <!-- Closed-loop animated return arc: Card 5 -> Card 1 -->
-    <path d="M 1112 684 L 1112 706 Q 1112 716 1102 716 L 178 716 Q 168 716 168 706 L 168 688" fill="none" stroke="url(#returnArcGrad)" stroke-width="2" class="flow-line-rev" marker-end="url(#arrowCyan)"/>
+    <path d="M 1116 780 L 1116 807 Q 1116 817 1106 817 L 174 817 Q 164 817 164 807 L 164 784" fill="none" stroke="url(#returnArcGrad)" stroke-width="2.0" class="flow-line-rev" marker-end="url(#arrowCyan)"/>
 
     <g class="motion-only" filter="url(#softGlow)">
-      <circle r="3.4" fill="#fde68a">
-        <animateMotion dur="5.2s" repeatCount="indefinite" path="M 1112 684 L 1112 706 Q 1112 716 1102 716 L 178 716 Q 168 716 168 706 L 168 688"/>
+      <circle r="3.2" fill="#fbbf24">
+        <animateMotion dur="5.2s" repeatCount="indefinite" path="M 1116 780 L 1116 807 Q 1116 817 1106 817 L 174 817 Q 164 817 164 807 L 164 784"/>
       </circle>
     </g>
 
-    <rect x="506" y="706" width="268" height="20" rx="10" fill="#0f172a" stroke="#c084fc" stroke-width="0.9" stroke-opacity="0.72"/>
-    <text x="640" y="719.5" text-anchor="middle" class="mono" font-size="9.5" fill="#e9d5ff">feedback · scar memory · self-healing loop</text>
+    <rect x="490" y="807" width="300" height="20" rx="10" class="pill-violet" stroke-width="0.95"/>
+    <text x="640" y="820.5" text-anchor="middle" class="mono txt-violet" font-size="9.4" font-weight="600">feedback · scar memory · self-healing loop</text>
   </g>
 
   <!-- ==================== FOOTER LEGEND BAR ==================== -->
   <g id="footer-legend">
-    <g transform="translate(82, 752)">
-      <rect x="0" y="0" width="236" height="26" rx="13" fill="#111a30" stroke="#22d3ee" stroke-width="0.9" stroke-opacity="0.62"/>
+    <g transform="translate(44, 852)">
+      <rect x="0" y="0" width="236" height="26" rx="13" class="pill-cyan" stroke-width="0.95"/>
       <circle cx="15" cy="13" r="3" fill="#22d3ee"/>
-      <text x="125" y="16.5" text-anchor="middle" class="mono" font-size="9.8" fill="#cbd5e1">L0→L1→L2→L3: fractalpus bus</text>
+      <text x="125" y="16.5" text-anchor="middle" class="mono ink-2" font-size="9.5" font-weight="600">L0→L1→L2→L3: fractalpus bus</text>
     </g>
 
-    <g transform="translate(346, 752)">
-      <rect x="0" y="0" width="216" height="26" rx="13" fill="#111a30" stroke="#34d399" stroke-width="0.9" stroke-opacity="0.62"/>
+    <g transform="translate(298, 852)">
+      <rect x="0" y="0" width="212" height="26" rx="13" class="pill-emerald" stroke-width="0.95"/>
       <circle cx="15" cy="13" r="3" fill="#34d399"/>
-      <text x="115" y="16.5" text-anchor="middle" class="mono" font-size="9.8" fill="#cbd5e1">L3→Leaf: /swarm (inherit)</text>
+      <text x="113" y="16.5" text-anchor="middle" class="mono ink-2" font-size="9.5" font-weight="600">L3→Leaf: /swarm (inherit)</text>
     </g>
 
-    <g transform="translate(590, 752)">
-      <rect x="0" y="0" width="158" height="26" rx="13" fill="#111a30" stroke="#f59e0b" stroke-width="0.9" stroke-opacity="0.62"/>
-      <circle cx="15" cy="13" r="3" fill="#f59e0b"/>
-      <text x="86" y="16.5" text-anchor="middle" class="mono" font-size="9.8" fill="#fde68a">&lt;15ms SymbolGuard</text>
+    <g transform="translate(528, 852)">
+      <rect x="0" y="0" width="216" height="26" rx="13" class="pill-sky" stroke-width="0.95"/>
+      <circle cx="15" cy="13" r="3" fill="#38bdf8"/>
+      <text x="115" y="16.5" text-anchor="middle" class="mono ink-2" font-size="9.5" font-weight="600">&lt;=10f: bus launch-sniper</text>
     </g>
 
-    <g transform="translate(776, 752)">
-      <rect x="0" y="0" width="182" height="26" rx="13" fill="#111a30" stroke="#a78bfa" stroke-width="0.9" stroke-opacity="0.62"/>
-      <circle cx="15" cy="13" r="3" fill="#a78bfa"/>
-      <text x="98" y="16.5" text-anchor="middle" class="mono" font-size="9.8" fill="#cbd5e1">7.6 KB SSE Cockpit</text>
+    <g transform="translate(762, 852)">
+      <rect x="0" y="0" width="228" height="26" rx="13" class="pill-rose" stroke-width="0.95"/>
+      <circle cx="15" cy="13" r="3" fill="#fb7185"/>
+      <text x="121" y="16.5" text-anchor="middle" class="mono ink-2" font-size="9.5" font-weight="600">32/32 Rails · 99/99 Borax</text>
     </g>
 
-    <g transform="translate(986, 752)">
-      <rect x="0" y="0" width="212" height="26" rx="13" fill="#111a30" stroke="#e879f9" stroke-width="0.9" stroke-opacity="0.62"/>
-      <circle cx="15" cy="13" r="3" fill="#e879f9"/>
-      <text x="113" y="16.5" text-anchor="middle" class="mono" font-size="9.8" fill="#cbd5e1">1-Pass Astra · WAL Ledger</text>
+    <g transform="translate(1008, 852)">
+      <rect x="0" y="0" width="228" height="26" rx="13" class="pill-amber" stroke-width="0.95"/>
+      <circle cx="15" cy="13" r="3" fill="#fbbf24"/>
+      <text x="121" y="16.5" text-anchor="middle" class="mono txt-amber" font-size="9.5" font-weight="600">Jev Gates · Opt-In Sniper</text>
     </g>
   </g>
 </svg>

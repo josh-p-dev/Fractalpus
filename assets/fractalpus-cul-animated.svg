@@ -1,105 +1,98 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-labelledby="cul-title cul-desc">
-  <title id="cul-title">Fractalpus v2.10.1+ Authorized Agent-Native CUL (fractalpus-cul)</title>
-  <desc id="cul-desc">Animated precision-telemetry architecture diagram of the Fractalpus v2.10.1+ Authorized, Transparent Agent-Native Computer Use Layer featuring Rust DXGI Capture, SQLite-WAL FTS5/BM25F ElementStore (p99 0.919ms, 0 SQLITE_BUSY), Framed Stdio NativeBridge, Tier-Isolated PoolScheduler, CulModalityRouter, and Hardware Kill-Switch.</desc>
+  <title id="cul-title">FRACTALPUS v3 · MAX CUL (fractalpus-cul)</title>
+  <desc id="cul-desc">Animated dual-theme architecture diagram of FRACTALPUS v3 MAX CUL — Agent-Native Computer Use Layer featuring Rust DXGI Capture (17.03x zero-copy Arc&lt;SurfaceSnapshot&gt;), SQLite-WAL FTS5/BM25F ElementStore (p99 0.919ms, 0 SQLITE_BUSY), Framed Stdio NativeBridge (cul_cli.exe 10.74ms / culd, B901 to B902 witness, epoch-1 parity), Tier-Isolated PoolScheduler, CulModalityRouter with Multi-Tab CDP Browser Visual QA and $0 Tier 0 to 1 to 2 to Tier 3 Jev Vision Pyramid, and Hardware Kill-Switch with release_all cleanup.</desc>
 
   <defs>
-    <!-- Background & surface gradients -->
-    <linearGradient id="bg-grad" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#050811"/>
-      <stop offset="50%" stop-color="#080d1a"/>
-      <stop offset="100%" stop-color="#050a14"/>
+    <!-- Dark & Light background gradients -->
+    <linearGradient id="bg-grad-dark" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070b14"/>
+      <stop offset="55%" stop-color="#0a1020"/>
+      <stop offset="100%" stop-color="#070b14"/>
+    </linearGradient>
+    <linearGradient id="bg-grad-light" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#f8fafc"/>
+      <stop offset="55%" stop-color="#f1f5f9"/>
+      <stop offset="100%" stop-color="#f8fafc"/>
     </linearGradient>
 
-    <linearGradient id="frame-grad" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.48"/>
-      <stop offset="33%" stop-color="#a78bfa" stop-opacity="0.48"/>
-      <stop offset="66%" stop-color="#fbbf24" stop-opacity="0.48"/>
-      <stop offset="100%" stop-color="#34d399" stop-opacity="0.48"/>
+    <!-- Outer frame border gradients -->
+    <linearGradient id="frame-grad-dark" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.50"/>
+      <stop offset="33%" stop-color="#a855f7" stop-opacity="0.50"/>
+      <stop offset="66%" stop-color="#fbbf24" stop-opacity="0.50"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0.50"/>
+    </linearGradient>
+    <linearGradient id="frame-grad-light" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0891b2" stop-opacity="0.45"/>
+      <stop offset="33%" stop-color="#7c3aed" stop-opacity="0.45"/>
+      <stop offset="66%" stop-color="#b45309" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#059669" stop-opacity="0.45"/>
     </linearGradient>
 
-    <linearGradient id="card-fill-cyan" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#0d1c2e"/>
-      <stop offset="100%" stop-color="#091220"/>
-    </linearGradient>
-    <linearGradient id="card-fill-violet" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#17142e"/>
-      <stop offset="100%" stop-color="#0c0e1e"/>
-    </linearGradient>
-    <linearGradient id="card-fill-amber" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#21180d"/>
-      <stop offset="100%" stop-color="#0f0e14"/>
-    </linearGradient>
-    <linearGradient id="card-fill-teal" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#0b1f26"/>
-      <stop offset="100%" stop-color="#071218"/>
-    </linearGradient>
-    <linearGradient id="card-fill-fuchsia" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#1e132c"/>
-      <stop offset="100%" stop-color="#0f0c1a"/>
-    </linearGradient>
-    <linearGradient id="card-fill-emerald" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#0c1f1a"/>
-      <stop offset="100%" stop-color="#081214"/>
-    </linearGradient>
-
-    <linearGradient id="bus-grad" x1="0" y1="0" x2="1" y2="0">
+    <!-- Signal bus gradients (userSpaceOnUse so 0-height horizontal lines render) -->
+    <linearGradient id="bus-grad-dark" gradientUnits="userSpaceOnUse" x1="234" y1="0" x2="1046" y2="0">
       <stop offset="0%" stop-color="#22d3ee"/>
-      <stop offset="35%" stop-color="#a78bfa"/>
+      <stop offset="35%" stop-color="#a855f7"/>
       <stop offset="68%" stop-color="#fbbf24"/>
       <stop offset="100%" stop-color="#34d399"/>
     </linearGradient>
-
-    <linearGradient id="hero-badge-grad" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#a78bfa" stop-opacity="0.28"/>
-      <stop offset="100%" stop-color="#22d3ee" stop-opacity="0.16"/>
+    <linearGradient id="bus-grad-light" gradientUnits="userSpaceOnUse" x1="234" y1="0" x2="1046" y2="0">
+      <stop offset="0%" stop-color="#0891b2"/>
+      <stop offset="35%" stop-color="#7c3aed"/>
+      <stop offset="68%" stop-color="#b45309"/>
+      <stop offset="100%" stop-color="#059669"/>
     </linearGradient>
 
+    <!-- Subtle ambient glows -->
     <radialGradient id="ambient-cyan" cx="0.18" cy="0.30" r="0.32">
-      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.13"/>
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.11"/>
       <stop offset="100%" stop-color="#22d3ee" stop-opacity="0"/>
     </radialGradient>
     <radialGradient id="ambient-violet" cx="0.48" cy="0.26" r="0.30">
-      <stop offset="0%" stop-color="#a78bfa" stop-opacity="0.14"/>
-      <stop offset="100%" stop-color="#a78bfa" stop-opacity="0"/>
+      <stop offset="0%" stop-color="#a855f7" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#a855f7" stop-opacity="0"/>
     </radialGradient>
     <radialGradient id="ambient-amber" cx="0.78" cy="0.32" r="0.28">
-      <stop offset="0%" stop-color="#fbbf24" stop-opacity="0.10"/>
+      <stop offset="0%" stop-color="#fbbf24" stop-opacity="0.09"/>
       <stop offset="100%" stop-color="#fbbf24" stop-opacity="0"/>
     </radialGradient>
     <radialGradient id="ambient-emerald" cx="0.82" cy="0.68" r="0.30">
-      <stop offset="0%" stop-color="#34d399" stop-opacity="0.12"/>
+      <stop offset="0%" stop-color="#34d399" stop-opacity="0.10"/>
       <stop offset="100%" stop-color="#34d399" stop-opacity="0"/>
     </radialGradient>
 
-    <!-- Precision background grid -->
-    <pattern id="grid-pattern" width="32" height="32" patternUnits="userSpaceOnUse">
-      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#1e293b" stroke-width="0.6" stroke-opacity="0.55"/>
+    <!-- Precision background grids -->
+    <pattern id="grid-pattern-dark" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#1e293b" stroke-width="0.65" stroke-opacity="0.55"/>
+    </pattern>
+    <pattern id="grid-pattern-light" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#cbd5e1" stroke-width="0.7" stroke-opacity="0.50"/>
     </pattern>
 
-    <!-- Glow filters (userSpaceOnUse for moving animateMotion orbs) -->
-    <filter id="glow-orb-cyan" filterUnits="userSpaceOnUse" x="0" y="0" width="1280" height="640">
+    <!-- Glow filters (generous objectBoundingBox avoids Chromium userSpaceOnUse+animateMotion clipping) -->
+    <filter id="glow-orb-cyan" filterUnits="objectBoundingBox" x="-150%" y="-150%" width="400%" height="400%">
+      <feGaussianBlur stdDeviation="3.0" result="b"/>
+      <feMerge>
+        <feMergeNode in="b"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="glow-orb-violet" filterUnits="objectBoundingBox" x="-150%" y="-150%" width="400%" height="400%">
       <feGaussianBlur stdDeviation="3.2" result="b"/>
       <feMerge>
         <feMergeNode in="b"/>
         <feMergeNode in="SourceGraphic"/>
       </feMerge>
     </filter>
-    <filter id="glow-orb-violet" filterUnits="userSpaceOnUse" x="0" y="0" width="1280" height="640">
-      <feGaussianBlur stdDeviation="3.5" result="b"/>
+    <filter id="glow-orb-amber" filterUnits="objectBoundingBox" x="-150%" y="-150%" width="400%" height="400%">
+      <feGaussianBlur stdDeviation="3.0" result="b"/>
       <feMerge>
         <feMergeNode in="b"/>
         <feMergeNode in="SourceGraphic"/>
       </feMerge>
     </filter>
-    <filter id="glow-orb-amber" filterUnits="userSpaceOnUse" x="0" y="0" width="1280" height="640">
-      <feGaussianBlur stdDeviation="3.2" result="b"/>
-      <feMerge>
-        <feMergeNode in="b"/>
-        <feMergeNode in="SourceGraphic"/>
-      </feMerge>
-    </filter>
-    <filter id="glow-orb-emerald" filterUnits="userSpaceOnUse" x="0" y="0" width="1280" height="640">
-      <feGaussianBlur stdDeviation="3.2" result="b"/>
+    <filter id="glow-orb-emerald" filterUnits="objectBoundingBox" x="-150%" y="-150%" width="400%" height="400%">
+      <feGaussianBlur stdDeviation="3.0" result="b"/>
       <feMerge>
         <feMergeNode in="b"/>
         <feMergeNode in="SourceGraphic"/>
@@ -118,23 +111,124 @@
   </defs>
 
   <style><![CDATA[
-    .bg-rect { fill: url(#bg-grad); }
-    .outer-frame { fill: rgba(9, 14, 26, 0.78); stroke: url(#frame-grad); stroke-width: 1.5; }
-    .title-main { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 25px; font-weight: 800; fill: #f1f5f9; letter-spacing: -0.02em; }
-    .title-sub { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; font-weight: 500; fill: #94a3b8; letter-spacing: 0.01em; }
-    .badge-text { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10.2px; font-weight: 700; fill: #22d3ee; letter-spacing: 0.06em; }
-    .card-kicker { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 9.5px; font-weight: 700; letter-spacing: 0.08em; }
-    .card-title { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 15.5px; font-weight: 700; fill: #f8fafc; }
-    .card-body { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 11px; fill: #cbd5e1; }
-    .card-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 9.8px; fill: #94a3b8; }
-    .pill-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10.5px; font-weight: 700; letter-spacing: 0.02em; }
-    .strip-label { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 9.8px; font-weight: 700; fill: #94a3b8; letter-spacing: 0.09em; }
+    :root {
+      --canvas: #070b14;
+      --elevated: #0d1526;
+      --card: #0f172a;
+      --card-footer: #070b14;
+      --border: #1e293b;
+      --ink-primary: #f8fafc;
+      --ink-title: #f1f5f9;
+      --ink-body: #cbd5e1;
+      --ink-secondary: #94a3b8;
+      --cyan: #22d3ee;
+      --cyan-text: #67e8f9;
+      --cyan-chip: #0a2436;
+      --violet: #a855f7;
+      --violet-text: #d8b4fe;
+      --violet-chip: #1e1336;
+      --amber: #fbbf24;
+      --amber-text: #fde68a;
+      --amber-chip: #291c0b;
+      --teal: #2dd4bf;
+      --teal-text: #5eead4;
+      --teal-chip: #092629;
+      --fuchsia: #e879f9;
+      --fuchsia-text: #f0abfc;
+      --fuchsia-chip: #281236;
+      --emerald: #34d399;
+      --emerald-text: #6ee7b7;
+      --emerald-chip: #0a261e;
+      --rose: #fb7185;
+      --rose-text: #fda4af;
+      --rose-chip: #2c101b;
+    }
 
+    /* Structural & typography defaults (Dark theme) */
+    .bg-rect { fill: url(#bg-grad-dark); }
+    .grid-rect { fill: url(#grid-pattern-dark); }
+    .ambient-layer { opacity: 1; }
+    .outer-frame { fill: var(--elevated); fill-opacity: 0.90; stroke: url(#frame-grad-dark); stroke-width: 1.5; }
+    .bracket-left { stroke: var(--cyan); stroke-opacity: 0.72; }
+    .bracket-right { stroke: var(--emerald); stroke-opacity: 0.72; }
+
+    .header-badge-box { fill: var(--cyan-chip); stroke: var(--cyan); stroke-width: 1; stroke-opacity: 0.65; }
+    .header-badge-dot { fill: var(--cyan); }
+    .badge-text { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10.8px; font-weight: 700; fill: var(--cyan-text); letter-spacing: 0.04em; }
+
+    .title-main { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 25px; font-weight: 800; fill: var(--ink-title); letter-spacing: -0.02em; }
+    .title-sub { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11.2px; font-weight: 500; fill: var(--ink-secondary); letter-spacing: 0.01em; }
+
+    .chip-violet { fill: var(--violet-chip); stroke: var(--violet); stroke-width: 1.1; stroke-opacity: 0.68; }
+    .chip-emerald { fill: var(--emerald-chip); stroke: var(--emerald); stroke-width: 1.1; stroke-opacity: 0.70; }
+    .chip-kicker-violet { fill: var(--violet-text); }
+    .chip-kicker-emerald { fill: var(--emerald-text); }
+    .chip-value { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif; font-size: 15px; font-weight: 800; fill: var(--ink-primary); }
+
+    .rail-base { stroke: var(--border); stroke-width: 2; }
+    .rail-conduit-base { stroke: var(--border); stroke-width: 4; }
+    .bus-stroke { stroke: url(#bus-grad-dark); }
+    .strip-box { fill: var(--elevated); stroke: var(--border); stroke-width: 1.2; }
+    .wave-axis { stroke: var(--border); stroke-width: 1; }
+    .wave-bus { stroke: #334155; stroke-width: 1; }
+
+    /* Cards */
+    .card-bg { fill: var(--card); stroke-width: 1.3; stroke-opacity: 0.72; }
+    .card-footer-box { fill: var(--card-footer); stroke: var(--border); stroke-width: 0.9; }
+    .card-kicker { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10.6px; font-weight: 700; letter-spacing: 0.06em; }
+    .card-title { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 16.2px; font-weight: 700; fill: var(--ink-primary); }
+    .card-body { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 11.8px; fill: var(--ink-body); }
+    .card-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10.8px; fill: var(--ink-secondary); }
+    .pill-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11.2px; font-weight: 700; letter-spacing: 0.02em; }
+    .strip-label { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10.6px; font-weight: 700; fill: var(--ink-secondary); letter-spacing: 0.05em; }
+    .footer-caption { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10.6px; fill: var(--ink-secondary); }
+
+    /* Per-stage accent classes */
+    .stroke-cyan { stroke: var(--cyan); }
+    .fill-cyan { fill: var(--cyan); }
+    .text-cyan { fill: var(--cyan-text); }
+    .badge-cyan { fill: var(--cyan-chip); stroke: var(--cyan); stroke-width: 0.8; stroke-opacity: 0.60; }
+
+    .stroke-violet { stroke: var(--violet); }
+    .fill-violet { fill: var(--violet); }
+    .text-violet { fill: var(--violet-text); }
+    .badge-violet { fill: var(--violet-chip); stroke: var(--violet); stroke-width: 0.8; stroke-opacity: 0.62; }
+
+    .stroke-amber { stroke: var(--amber); }
+    .fill-amber { fill: var(--amber); }
+    .text-amber { fill: var(--amber-text); }
+    .badge-amber { fill: var(--amber-chip); stroke: var(--amber); stroke-width: 0.8; stroke-opacity: 0.60; }
+
+    .stroke-teal { stroke: var(--teal); }
+    .fill-teal { fill: var(--teal); }
+    .text-teal { fill: var(--teal-text); }
+    .badge-teal { fill: var(--teal-chip); stroke: var(--teal); stroke-width: 0.8; stroke-opacity: 0.60; }
+
+    .stroke-fuchsia { stroke: var(--fuchsia); }
+    .fill-fuchsia { fill: var(--fuchsia); }
+    .text-fuchsia { fill: var(--fuchsia-text); }
+    .badge-fuchsia { fill: var(--fuchsia-chip); stroke: var(--fuchsia); stroke-width: 0.8; stroke-opacity: 0.60; }
+
+    .stroke-emerald { stroke: var(--emerald); }
+    .fill-emerald { fill: var(--emerald); }
+    .text-emerald { fill: var(--emerald-text); }
+    .badge-emerald { fill: var(--emerald-chip); stroke: var(--emerald); stroke-width: 0.8; stroke-opacity: 0.62; }
+
+    .text-rose { fill: var(--rose-text); }
+    .badge-rose { fill: var(--rose-chip); stroke: var(--rose); stroke-width: 0.85; stroke-opacity: 0.68; }
+
+    .orb-cyan { fill: var(--cyan); filter: url(#glow-orb-cyan); }
+    .orb-violet { fill: var(--violet); filter: url(#glow-orb-violet); }
+    .orb-amber { fill: var(--amber); filter: url(#glow-orb-amber); }
+    .orb-teal { fill: var(--teal); filter: url(#glow-orb-cyan); }
+    .orb-fuchsia { fill: var(--fuchsia); filter: url(#glow-orb-violet); }
+    .orb-emerald { fill: var(--emerald); filter: url(#glow-orb-emerald); }
+
+    /* Animations — M263-1 Dashoffset Period Law: abs(from-to) % sum(dasharray) == 0 */
     .dash-flow-fast { stroke-dasharray: 10 6; animation: flow-16 1.6s linear infinite; }
     .dash-flow-slow { stroke-dasharray: 8 8; animation: flow-16 3.0s linear infinite; }
     .dash-wave { stroke-dasharray: 14 10; animation: flow-24 2.4s linear infinite; }
     .dash-bus { stroke-dasharray: 6 6; animation: flow-12 1.8s linear infinite; }
-
     .pulse-dot { animation: pulse-glow 2s ease-in-out infinite; }
 
     @keyframes flow-16 {
@@ -154,14 +248,85 @@
       50% { opacity: 1; }
     }
 
-    @media (prefers-color-scheme: light) {
-      .bg-rect { fill: #070c18; }
-      .outer-frame { fill: rgba(9, 14, 26, 0.88); }
-    }
     @media (prefers-color-scheme: dark) {
-      .bg-rect { fill: url(#bg-grad); }
-      .outer-frame { fill: rgba(9, 14, 26, 0.78); }
+      :root {
+        --canvas: #070b14;
+        --elevated: #0d1526;
+        --card: #0f172a;
+        --card-footer: #070b14;
+        --border: #1e293b;
+        --ink-primary: #f8fafc;
+        --ink-title: #f1f5f9;
+        --ink-body: #cbd5e1;
+        --ink-secondary: #94a3b8;
+      }
+      .bg-rect { fill: url(#bg-grad-dark); }
+      .grid-rect { fill: url(#grid-pattern-dark); }
+      .ambient-layer { opacity: 1; }
+      .outer-frame { fill: #0d1526; fill-opacity: 0.90; stroke: url(#frame-grad-dark); }
+      .bus-stroke { stroke: url(#bus-grad-dark); }
     }
+
+    @media (prefers-color-scheme: light) {
+      :root {
+        --canvas: #f8fafc;
+        --elevated: #f1f5f9;
+        --card: #ffffff;
+        --card-footer: #f1f5f9;
+        --border: #cbd5e1;
+        --ink-primary: #0f172a;
+        --ink-title: #0f172a;
+        --ink-body: #334155;
+        --ink-secondary: #475569;
+        --cyan: #0891b2;
+        --cyan-text: #155e75;
+        --cyan-chip: #ecfeff;
+        --violet: #7c3aed;
+        --violet-text: #6d28d9;
+        --violet-chip: #f5f3ff;
+        --amber: #b45309;
+        --amber-text: #92400e;
+        --amber-chip: #fffbeb;
+        --teal: #0f766e;
+        --teal-text: #115e59;
+        --teal-chip: #f0fdfa;
+        --fuchsia: #a21caf;
+        --fuchsia-text: #86198f;
+        --fuchsia-chip: #fdf4ff;
+        --emerald: #059669;
+        --emerald-text: #065f46;
+        --emerald-chip: #ecfdf5;
+        --rose: #be123c;
+        --rose-text: #9f1239;
+        --rose-chip: #fff1f2;
+      }
+      .bg-rect { fill: url(#bg-grad-light); }
+      .grid-rect { fill: url(#grid-pattern-light); }
+      .ambient-layer { opacity: 0.35; }
+      .outer-frame { fill: #f1f5f9; fill-opacity: 0.92; stroke: url(#frame-grad-light); }
+      .card-bg { fill: #ffffff; stroke-opacity: 0.48; }
+      .card-footer-box { fill: #f1f5f9; stroke: #cbd5e1; }
+      .strip-box { fill: #ffffff; stroke: #cbd5e1; }
+      .bus-stroke { stroke: url(#bus-grad-light); }
+      .wave-bus { stroke: #94a3b8; }
+      .chip-violet { fill: #f5f3ff; stroke: #7c3aed; stroke-opacity: 0.45; }
+      .chip-emerald { fill: #ecfdf5; stroke: #059669; stroke-opacity: 0.48; }
+      .header-badge-box { fill: #ecfeff; stroke: #0891b2; stroke-opacity: 0.50; }
+      .badge-cyan { fill: #ecfeff; stroke: #0891b2; stroke-opacity: 0.48; }
+      .badge-violet { fill: #f5f3ff; stroke: #7c3aed; stroke-opacity: 0.48; }
+      .badge-amber { fill: #fffbeb; stroke: #b45309; stroke-opacity: 0.48; }
+      .badge-teal { fill: #f0fdfa; stroke: #0f766e; stroke-opacity: 0.48; }
+      .badge-fuchsia { fill: #fdf4ff; stroke: #a21caf; stroke-opacity: 0.48; }
+      .badge-emerald { fill: #ecfdf5; stroke: #059669; stroke-opacity: 0.48; }
+      .badge-rose { fill: #fff1f2; stroke: #be123c; stroke-opacity: 0.52; }
+      .orb-cyan,
+      .orb-violet,
+      .orb-amber,
+      .orb-teal,
+      .orb-fuchsia,
+      .orb-emerald { filter: none; }
+    }
+
     @media (prefers-reduced-motion: reduce) {
       .dash-flow-fast,
       .dash-flow-slow,
@@ -178,240 +343,242 @@
   ]]></style>
 
   <!-- Opaque full-bleed background -->
-  <rect class="bg-rect" x="0" y="0" width="1280" height="640"/>
-  <rect x="0" y="0" width="1280" height="640" fill="url(#grid-pattern)"/>
-  <rect x="0" y="0" width="1280" height="640" fill="url(#ambient-cyan)"/>
-  <rect x="0" y="0" width="1280" height="640" fill="url(#ambient-violet)"/>
-  <rect x="0" y="0" width="1280" height="640" fill="url(#ambient-amber)"/>
-  <rect x="0" y="0" width="1280" height="640" fill="url(#ambient-emerald)"/>
+  <rect class="bg-rect" x="0" y="0" width="1280" height="640" fill="#070b14" opacity="1" fill-opacity="1"/>
+  <rect class="grid-rect" x="0" y="0" width="1280" height="640"/>
+  <g class="ambient-layer">
+    <rect x="0" y="0" width="1280" height="640" fill="url(#ambient-cyan)"/>
+    <rect x="0" y="0" width="1280" height="640" fill="url(#ambient-violet)"/>
+    <rect x="0" y="0" width="1280" height="640" fill="url(#ambient-amber)"/>
+    <rect x="0" y="0" width="1280" height="640" fill="url(#ambient-emerald)"/>
+  </g>
 
   <!-- Outer precision frame -->
   <rect class="outer-frame" x="18" y="18" width="1244" height="604" rx="18"/>
 
   <!-- Corner HUD brackets -->
-  <path d="M 32 50 L 32 32 L 50 32" fill="none" stroke="#22d3ee" stroke-width="2" stroke-opacity="0.72"/>
-  <path d="M 1230 32 L 1248 32 L 1248 50" fill="none" stroke="#34d399" stroke-width="2" stroke-opacity="0.72"/>
-  <path d="M 32 590 L 32 608 L 50 608" fill="none" stroke="#22d3ee" stroke-width="2" stroke-opacity="0.52"/>
-  <path d="M 1230 608 L 1248 608 L 1248 590" fill="none" stroke="#34d399" stroke-width="2" stroke-opacity="0.52"/>
+  <path class="bracket-left" d="M 32 50 L 32 32 L 50 32" fill="none" stroke-width="2"/>
+  <path class="bracket-right" d="M 1230 32 L 1248 32 L 1248 50" fill="none" stroke-width="2"/>
+  <path class="bracket-left" d="M 32 590 L 32 608 L 50 608" fill="none" stroke-width="2"/>
+  <path class="bracket-right" d="M 1230 608 L 1248 608 L 1248 590" fill="none" stroke-width="2"/>
 
   <!-- Header Badge & Title -->
   <g id="header-group">
-    <rect x="49" y="36" width="498" height="24" rx="12" fill="#0c2033" stroke="#22d3ee" stroke-width="1" stroke-opacity="0.62"/>
-    <circle class="pulse-dot" cx="65" cy="48" r="4" fill="#22d3ee"/>
-    <text class="badge-text" x="78" y="52">FRACTALPUS v2.10.1+ · AGENT-NATIVE CUL (fractalpus-cul)</text>
+    <rect class="header-badge-box" x="49" y="36" width="352" height="24" rx="12"/>
+    <circle class="header-badge-dot pulse-dot" cx="65" cy="48" r="4"/>
+    <text class="badge-text" x="78" y="52">FRACTALPUS v3 · MAX CUL (fractalpus-cul)</text>
 
-    <text class="title-main" x="49" y="90">Authorized, Transparent Agent-Native CUL</text>
-    <text class="title-sub" x="49" y="112">Owned-Window Policy-Gated Substrate · SQLite-WAL FTS5/BM25F · Framed Stdio · Kill-Switch</text>
+    <text class="title-main" x="49" y="90">MAX CUL — Agent-Native Computer Use Layer</text>
+    <text class="title-sub" x="49" y="112">Multi-Tab CDP Visual QA · $0 Tier 0→1→2 → Tier 3 Jev Vision · SQLite-WAL · Kill-Switch</text>
 
     <!-- Header right telemetry chips -->
-    <rect x="863" y="40" width="176" height="58" rx="10" fill="#0d172a" stroke="#a78bfa" stroke-width="1.1" stroke-opacity="0.65"/>
-    <text class="card-kicker" x="951" y="59" text-anchor="middle" fill="#c4b5fd">ELEMENT STORE</text>
-    <text x="951" y="83" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif" font-size="15" font-weight="800" fill="#f5f3ff">p99 0.919ms</text>
+    <rect class="chip-violet" x="863" y="40" width="176" height="58" rx="10"/>
+    <text class="card-kicker chip-kicker-violet" x="951" y="59" text-anchor="middle">ELEMENT STORE</text>
+    <text class="chip-value" x="951" y="83" text-anchor="middle">p99 0.919ms</text>
 
-    <rect x="1055" y="40" width="176" height="58" rx="10" fill="url(#hero-badge-grad)" stroke="#34d399" stroke-width="1.2" stroke-opacity="0.72"/>
-    <text class="card-kicker" x="1143" y="59" text-anchor="middle" fill="#6ee7b7">CONTENTION</text>
-    <text x="1143" y="83" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif" font-size="15" font-weight="800" fill="#ecfdf5">0 SQLITE_BUSY</text>
+    <rect class="chip-emerald" x="1055" y="40" width="176" height="58" rx="10"/>
+    <text class="card-kicker chip-kicker-emerald" x="1143" y="59" text-anchor="middle">CONTENTION</text>
+    <text class="chip-value" x="1143" y="83" text-anchor="middle">0 SQLITE_BUSY</text>
   </g>
 
   <!-- Upper high-speed forward signal rail -->
   <g id="top-rail">
-    <line x1="234" y1="142" x2="1046" y2="142" stroke="#334155" stroke-width="2"/>
-    <line class="dash-flow-fast" x1="234" y1="142" x2="1046" y2="142" stroke="url(#bus-grad)" stroke-width="2.2" stroke-opacity="0.9"/>
-    <circle cx="234" cy="142" r="3.5" fill="#22d3ee"/>
-    <circle cx="640" cy="142" r="3.5" fill="#a78bfa"/>
-    <circle cx="1046" cy="142" r="3.5" fill="#fbbf24"/>
-    <line x1="234" y1="142" x2="234" y2="156" stroke="#22d3ee" stroke-width="1.5" stroke-opacity="0.7"/>
-    <line x1="640" y1="142" x2="640" y2="156" stroke="#a78bfa" stroke-width="1.5" stroke-opacity="0.7"/>
-    <line x1="1046" y1="142" x2="1046" y2="156" stroke="#fbbf24" stroke-width="1.5" stroke-opacity="0.7"/>
+    <line class="rail-base" x1="234" y1="142" x2="1046" y2="142"/>
+    <line class="dash-flow-fast bus-stroke" x1="234" y1="142" x2="1046" y2="142" stroke-width="2.2" stroke-opacity="0.9"/>
+    <circle class="fill-cyan" cx="234" cy="142" r="3.5"/>
+    <circle class="fill-violet" cx="640" cy="142" r="3.5"/>
+    <circle class="fill-amber" cx="1046" cy="142" r="3.5"/>
+    <line class="stroke-cyan" x1="234" y1="142" x2="234" y2="156" stroke-width="1.5" stroke-opacity="0.72"/>
+    <line class="stroke-violet" x1="640" y1="142" x2="640" y2="156" stroke-width="1.5" stroke-opacity="0.72"/>
+    <line class="stroke-amber" x1="1046" y1="142" x2="1046" y2="156" stroke-width="1.5" stroke-opacity="0.72"/>
   </g>
 
   <!-- Mid-layer bridge bus (Row 1 -> Row 2) -->
   <g id="mid-rail">
-    <line x1="234" y1="314" x2="1046" y2="314" stroke="#1e293b" stroke-width="2"/>
-    <line class="dash-flow-slow" x1="1046" y1="314" x2="234" y2="314" stroke="url(#bus-grad)" stroke-width="1.8" stroke-opacity="0.78"/>
-    <line x1="1046" y1="302" x2="1046" y2="314" stroke="#fbbf24" stroke-width="1.5" stroke-opacity="0.7"/>
-    <line x1="234" y1="314" x2="234" y2="326" stroke="#2dd4bf" stroke-width="1.5" stroke-opacity="0.7"/>
-    <line x1="640" y1="314" x2="640" y2="326" stroke="#e879f9" stroke-width="1.5" stroke-opacity="0.7"/>
-    <line x1="1046" y1="314" x2="1046" y2="326" stroke="#34d399" stroke-width="1.5" stroke-opacity="0.7"/>
+    <line class="rail-base" x1="234" y1="314" x2="1046" y2="314"/>
+    <line class="dash-flow-slow bus-stroke" x1="1046" y1="314" x2="234" y2="314" stroke-width="1.8" stroke-opacity="0.80"/>
+    <line class="stroke-amber" x1="1046" y1="302" x2="1046" y2="314" stroke-width="1.5" stroke-opacity="0.72"/>
+    <line class="stroke-teal" x1="234" y1="314" x2="234" y2="326" stroke-width="1.5" stroke-opacity="0.72"/>
+    <line class="stroke-fuchsia" x1="640" y1="314" x2="640" y2="326" stroke-width="1.5" stroke-opacity="0.72"/>
+    <line class="stroke-emerald" x1="1046" y1="314" x2="1046" y2="326" stroke-width="1.5" stroke-opacity="0.72"/>
   </g>
 
   <!-- Lower return feedback bus -->
   <g id="bottom-rail">
-    <line x1="234" y1="486" x2="1046" y2="486" stroke="#1e293b" stroke-width="2"/>
-    <line class="dash-flow-slow" x1="1046" y1="486" x2="234" y2="486" stroke="url(#bus-grad)" stroke-width="1.8" stroke-opacity="0.75"/>
-    <line x1="234" y1="472" x2="234" y2="486" stroke="#2dd4bf" stroke-width="1.5" stroke-opacity="0.6"/>
-    <line x1="640" y1="472" x2="640" y2="486" stroke="#e879f9" stroke-width="1.5" stroke-opacity="0.6"/>
-    <line x1="1046" y1="472" x2="1046" y2="486" stroke="#34d399" stroke-width="1.5" stroke-opacity="0.6"/>
+    <line class="rail-base" x1="234" y1="486" x2="1046" y2="486"/>
+    <line class="dash-flow-slow bus-stroke" x1="1046" y1="486" x2="234" y2="486" stroke-width="1.8" stroke-opacity="0.76"/>
+    <line class="stroke-teal" x1="234" y1="472" x2="234" y2="486" stroke-width="1.5" stroke-opacity="0.65"/>
+    <line class="stroke-fuchsia" x1="640" y1="472" x2="640" y2="486" stroke-width="1.5" stroke-opacity="0.65"/>
+    <line class="stroke-emerald" x1="1046" y1="472" x2="1046" y2="486" stroke-width="1.5" stroke-opacity="0.65"/>
   </g>
 
   <!-- Inter-module horizontal conduits -->
   <g id="conduits">
     <!-- Row 1: 01 -> 02 -->
-    <line x1="419" y1="229" x2="455" y2="229" stroke="#1e293b" stroke-width="4"/>
-    <line class="dash-flow-fast" x1="419" y1="229" x2="455" y2="229" stroke="#22d3ee" stroke-width="2.2"/>
-    <polygon points="449,223 457,229 449,235" fill="#22d3ee"/>
+    <line class="rail-conduit-base" x1="419" y1="229" x2="455" y2="229"/>
+    <line class="dash-flow-fast stroke-cyan" x1="419" y1="229" x2="455" y2="229" stroke-width="2.2"/>
+    <polygon class="fill-cyan" points="449,223 457,229 449,235"/>
     <!-- Row 1: 02 -> 03 -->
-    <line x1="825" y1="229" x2="861" y2="229" stroke="#1e293b" stroke-width="4"/>
-    <line class="dash-flow-fast" x1="825" y1="229" x2="861" y2="229" stroke="#a78bfa" stroke-width="2.2"/>
-    <polygon points="855,223 863,229 855,235" fill="#a78bfa"/>
+    <line class="rail-conduit-base" x1="825" y1="229" x2="861" y2="229"/>
+    <line class="dash-flow-fast stroke-violet" x1="825" y1="229" x2="861" y2="229" stroke-width="2.2"/>
+    <polygon class="fill-violet" points="855,223 863,229 855,235"/>
     <!-- Row 2: 04 -> 05 -->
-    <line x1="419" y1="399" x2="455" y2="399" stroke="#1e293b" stroke-width="4"/>
-    <line class="dash-flow-fast" x1="419" y1="399" x2="455" y2="399" stroke="#2dd4bf" stroke-width="2.2"/>
-    <polygon points="449,393 457,399 449,405" fill="#2dd4bf"/>
+    <line class="rail-conduit-base" x1="419" y1="399" x2="455" y2="399"/>
+    <line class="dash-flow-fast stroke-teal" x1="419" y1="399" x2="455" y2="399" stroke-width="2.2"/>
+    <polygon class="fill-teal" points="449,393 457,399 449,405"/>
     <!-- Row 2: 05 -> 06 -->
-    <line x1="825" y1="399" x2="861" y2="399" stroke="#1e293b" stroke-width="4"/>
-    <line class="dash-flow-fast" x1="825" y1="399" x2="861" y2="399" stroke="#e879f9" stroke-width="2.2"/>
-    <polygon points="855,393 863,399 855,405" fill="#e879f9"/>
+    <line class="rail-conduit-base" x1="825" y1="399" x2="861" y2="399"/>
+    <line class="dash-flow-fast stroke-fuchsia" x1="825" y1="399" x2="861" y2="399" stroke-width="2.2"/>
+    <polygon class="fill-fuchsia" points="855,393 863,399 855,405"/>
   </g>
 
   <!-- ==================== ROW 1 ==================== -->
 
   <!-- STAGE 01: Rust DXGI Capture (Cyan) -->
   <g id="mod-dxgi" transform="translate(49, 156)">
-    <rect x="0" y="0" width="370" height="146" rx="13" fill="url(#card-fill-cyan)" stroke="#22d3ee" stroke-width="1.4" stroke-opacity="0.76"/>
-    <rect x="0" y="0" width="370" height="4.5" rx="2.2" fill="#22d3ee" fill-opacity="0.88"/>
+    <rect class="card-bg stroke-cyan" x="0" y="0" width="370" height="146" rx="13"/>
+    <rect class="fill-cyan" x="0" y="0" width="370" height="4.5" rx="2.2" fill-opacity="0.90"/>
 
-    <rect x="18" y="16" width="84" height="20" rx="6" fill="#0e2a3f" stroke="#22d3ee" stroke-width="0.8" stroke-opacity="0.62"/>
-    <text class="card-kicker" x="30" y="30" fill="#22d3ee">STAGE 01</text>
-    <rect x="200" y="16" width="150" height="20" rx="6" fill="#082436" stroke="#22d3ee" stroke-width="0.7" stroke-opacity="0.5"/>
-    <text class="card-mono" x="275" y="30" text-anchor="middle" fill="#67e8f9">17.03x ZERO-COPY</text>
+    <rect class="badge-cyan" x="18" y="16" width="88" height="20" rx="6"/>
+    <text class="card-kicker text-cyan" x="62" y="30" text-anchor="middle">STAGE 01</text>
+    <rect class="badge-cyan" x="196" y="16" width="156" height="20" rx="6"/>
+    <text class="card-mono text-cyan" x="274" y="30" text-anchor="middle">17.03x ZERO-COPY</text>
 
     <text class="card-title" x="18" y="60">Rust DXGI Capture</text>
     <text class="card-body" x="18" y="80">Authorized owned-window capture with immutable</text>
-    <text class="card-body" x="18" y="96">Arc&lt;SurfaceSnapshot&gt; fan-out across agents.</text>
+    <text class="card-body" x="18" y="97">Arc&lt;SurfaceSnapshot&gt; fan-out across agents.</text>
 
-    <rect x="18" y="108" width="334" height="26" rx="6" fill="#060e1a" stroke="#1e3a52" stroke-width="0.9"/>
-    <text class="card-mono" x="28" y="125" fill="#67e8f9">1,000 Hz tick · single capture · 0 cloning</text>
+    <rect class="card-footer-box" x="18" y="108" width="334" height="26" rx="6"/>
+    <text class="card-mono text-cyan" x="28" y="125">1,000 Hz tick · single capture · 0 cloning</text>
   </g>
 
   <!-- STAGE 02: SQLite-WAL FTS5/BM25F ElementStore (Violet) -->
   <g id="mod-element-store" transform="translate(455, 156)">
-    <rect x="0" y="0" width="370" height="146" rx="13" fill="url(#card-fill-violet)" stroke="#a78bfa" stroke-width="1.4" stroke-opacity="0.8"/>
-    <rect x="0" y="0" width="370" height="4.5" rx="2.2" fill="#a78bfa" fill-opacity="0.9"/>
+    <rect class="card-bg stroke-violet" x="0" y="0" width="370" height="146" rx="13"/>
+    <rect class="fill-violet" x="0" y="0" width="370" height="4.5" rx="2.2" fill-opacity="0.92"/>
 
-    <rect x="18" y="16" width="84" height="20" rx="6" fill="#1f1940" stroke="#a78bfa" stroke-width="0.8" stroke-opacity="0.65"/>
-    <text class="card-kicker" x="30" y="30" fill="#c4b5fd">STAGE 02</text>
-    <rect x="192" y="16" width="158" height="20" rx="6" fill="#1b1538" stroke="#a78bfa" stroke-width="0.7" stroke-opacity="0.55"/>
-    <text class="card-mono" x="271" y="30" text-anchor="middle" fill="#ddd6fe">p99 0.919ms · 0 BUSY</text>
+    <rect class="badge-violet" x="18" y="16" width="88" height="20" rx="6"/>
+    <text class="card-kicker text-violet" x="62" y="30" text-anchor="middle">STAGE 02</text>
+    <rect class="badge-violet" x="180" y="16" width="172" height="20" rx="6"/>
+    <text class="card-mono text-violet" x="266" y="30" text-anchor="middle">p99 0.919ms · 0 BUSY</text>
 
     <text class="card-title" x="18" y="60">SQLite-WAL ElementStore</text>
     <text class="card-body" x="18" y="80">FTS5/BM25F indexed UI element graph with WAL</text>
-    <text class="card-body" x="18" y="96">concurrent readers and zero lock contention.</text>
+    <text class="card-body" x="18" y="97">concurrent readers and zero lock contention.</text>
 
-    <rect x="18" y="108" width="334" height="26" rx="6" fill="#0d0b1a" stroke="#362c5e" stroke-width="0.9"/>
-    <text class="card-mono" x="28" y="125" fill="#c4b5fd">WAL · FTS5/BM25F · 0 SQLITE_BUSY</text>
+    <rect class="card-footer-box" x="18" y="108" width="334" height="26" rx="6"/>
+    <text class="card-mono text-violet" x="28" y="125">WAL · FTS5/BM25F · 0 SQLITE_BUSY</text>
   </g>
 
   <!-- STAGE 03: Framed Stdio NativeBridge (Amber) -->
   <g id="mod-native-bridge" transform="translate(861, 156)">
-    <rect x="0" y="0" width="370" height="146" rx="13" fill="url(#card-fill-amber)" stroke="#fbbf24" stroke-width="1.4" stroke-opacity="0.76"/>
-    <rect x="0" y="0" width="370" height="4.5" rx="2.2" fill="#fbbf24" fill-opacity="0.88"/>
+    <rect class="card-bg stroke-amber" x="0" y="0" width="370" height="146" rx="13"/>
+    <rect class="fill-amber" x="0" y="0" width="370" height="4.5" rx="2.2" fill-opacity="0.90"/>
 
-    <rect x="18" y="16" width="84" height="20" rx="6" fill="#2e200e" stroke="#fbbf24" stroke-width="0.8" stroke-opacity="0.62"/>
-    <text class="card-kicker" x="30" y="30" fill="#fbbf24">STAGE 03</text>
-    <rect x="196" y="16" width="154" height="20" rx="6" fill="#291d0c" stroke="#fbbf24" stroke-width="0.7" stroke-opacity="0.52"/>
-    <text class="card-mono" x="273" y="30" text-anchor="middle" fill="#fde68a">LEN-PREFIXED RPC</text>
+    <rect class="badge-amber" x="18" y="16" width="88" height="20" rx="6"/>
+    <text class="card-kicker text-amber" x="62" y="30" text-anchor="middle">STAGE 03</text>
+    <rect class="badge-amber" x="196" y="16" width="156" height="20" rx="6"/>
+    <text class="card-mono text-amber" x="274" y="30" text-anchor="middle">LEN-PREFIXED RPC</text>
 
     <text class="card-title" x="18" y="60">Framed Stdio NativeBridge</text>
-    <text class="card-body" x="18" y="80">Strict length-prefixed JSON-RPC over stdio</text>
-    <text class="card-body" x="18" y="96">with schema checks and NDJSON replay logs.</text>
+    <text class="card-body" x="18" y="80">Schema-checked JSON-RPC over stdio via</text>
+    <text class="card-body" x="18" y="97">cul_cli.exe (10.74ms) / culd · NDJSON logs.</text>
 
-    <rect x="18" y="108" width="334" height="26" rx="6" fill="#141009" stroke="#453214" stroke-width="0.9"/>
-    <text class="card-mono" x="28" y="125" fill="#fde68a">B901→B902 witness · epoch-1 parity</text>
+    <rect class="card-footer-box" x="18" y="108" width="334" height="26" rx="6"/>
+    <text class="card-mono text-amber" x="28" y="125">B901→B902 witness · epoch-1 parity</text>
   </g>
 
   <!-- ==================== ROW 2 ==================== -->
 
   <!-- STAGE 04: Tier-Isolated PoolScheduler (Teal) -->
   <g id="mod-pool-scheduler" transform="translate(49, 326)">
-    <rect x="0" y="0" width="370" height="146" rx="13" fill="url(#card-fill-teal)" stroke="#2dd4bf" stroke-width="1.4" stroke-opacity="0.76"/>
-    <rect x="0" y="0" width="370" height="4.5" rx="2.2" fill="#2dd4bf" fill-opacity="0.88"/>
+    <rect class="card-bg stroke-teal" x="0" y="0" width="370" height="146" rx="13"/>
+    <rect class="fill-teal" x="0" y="0" width="370" height="4.5" rx="2.2" fill-opacity="0.90"/>
 
-    <rect x="18" y="16" width="84" height="20" rx="6" fill="#0d2a2d" stroke="#2dd4bf" stroke-width="0.8" stroke-opacity="0.62"/>
-    <text class="card-kicker" x="30" y="30" fill="#5eead4">STAGE 04</text>
-    <rect x="196" y="16" width="154" height="20" rx="6" fill="#092427" stroke="#2dd4bf" stroke-width="0.7" stroke-opacity="0.52"/>
-    <text class="card-mono" x="273" y="30" text-anchor="middle" fill="#99f6e4">ZERO LEAK LEASE</text>
+    <rect class="badge-teal" x="18" y="16" width="88" height="20" rx="6"/>
+    <text class="card-kicker text-teal" x="62" y="30" text-anchor="middle">STAGE 04</text>
+    <rect class="badge-teal" x="196" y="16" width="156" height="20" rx="6"/>
+    <text class="card-mono text-teal" x="274" y="30" text-anchor="middle">ZERO LEAK LEASE</text>
 
     <text class="card-title" x="18" y="60">Tier-Isolated PoolScheduler</text>
     <text class="card-body" x="18" y="80">Dedicated per-tier pools and cooperative lease</text>
-    <text class="card-body" x="18" y="96">arbitration prevent cross-lane starvation.</text>
+    <text class="card-body" x="18" y="97">arbitration prevent cross-lane starvation.</text>
 
-    <rect x="18" y="108" width="334" height="26" rx="6" fill="#061215" stroke="#18474c" stroke-width="0.9"/>
-    <text class="card-mono" x="28" y="125" fill="#5eead4">(agent_id, gesture_id, lease_epoch)</text>
+    <rect class="card-footer-box" x="18" y="108" width="334" height="26" rx="6"/>
+    <text class="card-mono text-teal" x="28" y="125">(agent_id, gesture_id, lease_epoch)</text>
   </g>
 
-  <!-- STAGE 05: CulModalityRouter (Fuchsia/Violet) -->
+  <!-- STAGE 05: CulModalityRouter — v3.x Multi-Tab CDP + Jev Vision Pyramid (Fuchsia) -->
   <g id="mod-modality-router" transform="translate(455, 326)">
-    <rect x="0" y="0" width="370" height="146" rx="13" fill="url(#card-fill-fuchsia)" stroke="#e879f9" stroke-width="1.4" stroke-opacity="0.76"/>
-    <rect x="0" y="0" width="370" height="4.5" rx="2.2" fill="#e879f9" fill-opacity="0.88"/>
+    <rect class="card-bg stroke-fuchsia" x="0" y="0" width="370" height="146" rx="13"/>
+    <rect class="fill-fuchsia" x="0" y="0" width="370" height="4.5" rx="2.2" fill-opacity="0.90"/>
 
-    <rect x="18" y="16" width="84" height="20" rx="6" fill="#2b1738" stroke="#e879f9" stroke-width="0.8" stroke-opacity="0.62"/>
-    <text class="card-kicker" x="30" y="30" fill="#f0abfc">STAGE 05</text>
-    <rect x="196" y="16" width="154" height="20" rx="6" fill="#241230" stroke="#e879f9" stroke-width="0.7" stroke-opacity="0.52"/>
-    <text class="card-mono" x="273" y="30" text-anchor="middle" fill="#f5d0fe">POLICY-GATED</text>
+    <rect class="badge-fuchsia" x="18" y="16" width="88" height="20" rx="6"/>
+    <text class="card-kicker text-fuchsia" x="62" y="30" text-anchor="middle">STAGE 05</text>
+    <rect class="badge-fuchsia" x="196" y="16" width="156" height="20" rx="6"/>
+    <text class="card-mono text-fuchsia" x="274" y="30" text-anchor="middle">CDP + JEV PYRAMID</text>
 
     <text class="card-title" x="18" y="60">CulModalityRouter</text>
-    <text class="card-body" x="18" y="80">Transparent routing across semantic, UIA, and</text>
-    <text class="card-body" x="18" y="96">DXGI paths with strict abstain-on-doubt rules.</text>
+    <text class="card-body" x="18" y="80">Multi-tab CDP browser visual QA &amp; deterministic</text>
+    <text class="card-body" x="18" y="97">$0 Tier 0→1→2 checks before Tier 3 Jev Vision.</text>
 
-    <rect x="18" y="108" width="334" height="26" rx="6" fill="#130a1a" stroke="#4c235c" stroke-width="0.9"/>
-    <text class="card-mono" x="28" y="125" fill="#f0abfc">semantic → UIA → DXGI · abstain tally</text>
+    <rect class="card-footer-box" x="18" y="108" width="334" height="26" rx="6"/>
+    <text class="card-mono text-fuchsia" x="28" y="125">$0 T0→T1→T2 → T3 Jev Vision · Multi-tab CDP</text>
   </g>
 
-  <!-- STAGE 06: Hardware Kill-Switch (Emerald) -->
+  <!-- STAGE 06: Hardware Kill-Switch (Emerald + Rose Fail-Closed badge) -->
   <g id="mod-kill-switch" transform="translate(861, 326)">
-    <rect x="0" y="0" width="370" height="146" rx="13" fill="url(#card-fill-emerald)" stroke="#34d399" stroke-width="1.4" stroke-opacity="0.78"/>
-    <rect x="0" y="0" width="370" height="4.5" rx="2.2" fill="#34d399" fill-opacity="0.9"/>
+    <rect class="card-bg stroke-emerald" x="0" y="0" width="370" height="146" rx="13"/>
+    <rect class="fill-emerald" x="0" y="0" width="370" height="4.5" rx="2.2" fill-opacity="0.92"/>
 
-    <rect x="18" y="16" width="84" height="20" rx="6" fill="#0c2b22" stroke="#34d399" stroke-width="0.8" stroke-opacity="0.62"/>
-    <text class="card-kicker" x="30" y="30" fill="#34d399">STAGE 06</text>
-    <rect x="196" y="16" width="154" height="20" rx="6" fill="#0b2921" stroke="#34d399" stroke-width="0.7" stroke-opacity="0.52"/>
-    <text class="card-mono" x="273" y="30" text-anchor="middle" fill="#6ee7b7">FAIL-CLOSED ABORT</text>
+    <rect class="badge-emerald" x="18" y="16" width="88" height="20" rx="6"/>
+    <text class="card-kicker text-emerald" x="62" y="30" text-anchor="middle">STAGE 06</text>
+    <rect class="badge-rose" x="196" y="16" width="156" height="20" rx="6"/>
+    <text class="card-mono text-rose" x="274" y="30" text-anchor="middle">FAIL-CLOSED ABORT</text>
 
     <text class="card-title" x="18" y="60">Hardware Kill-Switch</text>
     <text class="card-body" x="18" y="80">Out-of-band physical interrupt halts actuation</text>
-    <text class="card-body" x="18" y="96">immediately with atomic release_all cleanup.</text>
+    <text class="card-body" x="18" y="97">immediately with atomic release_all cleanup.</text>
 
-    <rect x="18" y="108" width="334" height="26" rx="6" fill="#061210" stroke="#184739" stroke-width="0.9"/>
-    <text class="card-mono" x="28" y="125" fill="#6ee7b7">OOB interrupt · DragStart rollback</text>
+    <rect class="card-footer-box" x="18" y="108" width="334" height="26" rx="6"/>
+    <text class="card-mono text-emerald" x="28" y="125">OOB interrupt · DragStart rollback</text>
   </g>
 
   <!-- Animated Motion Orbs (hidden under prefers-reduced-motion) -->
   <g class="motion-only motion-orb">
-    <circle r="3.8" fill="#22d3ee" filter="url(#glow-orb-cyan)">
+    <circle class="orb-cyan" r="3.8">
       <animateMotion dur="0.9s" repeatCount="indefinite" rotate="auto">
         <mpath href="#path-r1-12" xlink:href="#path-r1-12"/>
       </animateMotion>
     </circle>
-    <circle r="3.8" fill="#a78bfa" filter="url(#glow-orb-violet)">
+    <circle class="orb-violet" r="3.8" opacity="0">
+      <set attributeName="opacity" to="1" begin="0.3s"/>
       <animateMotion dur="0.9s" begin="0.3s" repeatCount="indefinite" rotate="auto">
         <mpath href="#path-r1-23" xlink:href="#path-r1-23"/>
       </animateMotion>
     </circle>
-    <circle r="3.6" fill="#fbbf24" filter="url(#glow-orb-amber)">
+    <circle class="orb-amber" r="3.6">
       <animateMotion dur="2.6s" repeatCount="indefinite">
         <mpath href="#path-mid-bus" xlink:href="#path-mid-bus"/>
       </animateMotion>
     </circle>
-    <circle r="3.8" fill="#2dd4bf" filter="url(#glow-orb-cyan)">
+    <circle class="orb-teal" r="3.8" opacity="0">
+      <set attributeName="opacity" to="1" begin="0.2s"/>
       <animateMotion dur="0.9s" begin="0.2s" repeatCount="indefinite" rotate="auto">
         <mpath href="#path-r2-45" xlink:href="#path-r2-45"/>
       </animateMotion>
     </circle>
-    <circle r="3.8" fill="#e879f9" filter="url(#glow-orb-violet)">
+    <circle class="orb-fuchsia" r="3.8" opacity="0">
+      <set attributeName="opacity" to="1" begin="0.6s"/>
       <animateMotion dur="0.9s" begin="0.6s" repeatCount="indefinite" rotate="auto">
         <mpath href="#path-r2-56" xlink:href="#path-r2-56"/>
       </animateMotion>
     </circle>
-
-    <!-- Full-width forward rail pulse -->
-    <circle r="3.8" fill="#67e8f9" filter="url(#glow-orb-cyan)">
+    <circle class="orb-cyan" r="3.8">
       <animateMotion dur="3.6s" repeatCount="indefinite">
         <mpath href="#path-full-forward" xlink:href="#path-full-forward"/>
       </animateMotion>
     </circle>
-    <!-- Full-width return bus pulse -->
-    <circle r="3.4" fill="#34d399" filter="url(#glow-orb-emerald)">
+    <circle class="orb-emerald" r="3.4">
       <animateMotion dur="4.0s" repeatCount="indefinite">
         <mpath href="#path-full-return" xlink:href="#path-full-return"/>
       </animateMotion>
@@ -420,18 +587,18 @@
 
   <!-- Live Telemetry Waveform / Tick-Bus Strip -->
   <g id="telemetry-strip">
-    <rect x="49" y="502" width="1182" height="96" rx="13" fill="#08101f" stroke="#1e293b" stroke-width="1.2"/>
-    <text class="strip-label" x="72" y="525">LIVE TELEMETRY · 1,000 Hz TICK-BUS &amp; AUTHORIZED POLICY GATE</text>
+    <rect class="strip-box" x="49" y="502" width="1182" height="96" rx="13"/>
+    <text class="strip-label" x="72" y="525">LIVE TELEMETRY · 1,000 Hz TICK-BUS &amp; CDP/JEV VISION PYRAMID</text>
 
     <!-- Baseline axis -->
-    <line x1="72" y1="552" x2="588" y2="552" stroke="#1e293b" stroke-width="1"/>
+    <line class="wave-axis" x1="72" y1="552" x2="588" y2="552"/>
     <!-- Animated square/pulse tick waveform -->
-    <path class="dash-wave" d="M 72 552 L 102 552 L 106 536 L 120 536 L 124 568 L 138 568 L 142 552 L 188 552 L 192 532 L 208 532 L 212 572 L 228 572 L 232 552 L 278 552 L 282 538 L 296 538 L 300 566 L 314 566 L 318 552 L 364 552 L 368 530 L 384 530 L 388 574 L 404 574 L 408 552 L 454 552 L 458 538 L 472 538 L 476 566 L 490 566 L 494 552 L 540 552 L 544 534 L 558 534 L 562 570 L 576 570 L 580 552 L 588 552" fill="none" stroke="url(#bus-grad)" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
-    <line class="dash-bus" x1="72" y1="580" x2="588" y2="580" stroke="#334155" stroke-width="1"/>
+    <path class="dash-wave bus-stroke" d="M 72 552 L 102 552 L 106 536 L 120 536 L 124 568 L 138 568 L 142 552 L 188 552 L 192 532 L 208 532 L 212 572 L 228 572 L 232 552 L 278 552 L 282 538 L 296 538 L 300 566 L 314 566 L 318 552 L 364 552 L 368 530 L 384 530 L 388 574 L 404 574 L 408 552 L 454 552 L 458 538 L 472 538 L 476 566 L 490 566 L 494 552 L 540 552 L 544 534 L 558 534 L 562 570 L 576 570 L 580 552 L 588 552" fill="none" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+    <line class="dash-bus wave-bus" x1="72" y1="580" x2="588" y2="580"/>
 
     <!-- Telemetry waveform orb -->
     <g class="motion-only motion-orb">
-      <circle r="3.4" fill="#22d3ee" filter="url(#glow-orb-cyan)">
+      <circle class="orb-cyan" r="3.4">
         <animateMotion dur="2.8s" repeatCount="indefinite">
           <mpath href="#path-wave-bus" xlink:href="#path-wave-bus"/>
         </animateMotion>
@@ -440,18 +607,18 @@
 
     <!-- Bottom right metric badges -->
     <g transform="translate(612, 530)">
-      <rect x="0" y="0" width="134" height="38" rx="9" fill="#0b2233" stroke="#22d3ee" stroke-width="1" stroke-opacity="0.65"/>
-      <text class="pill-mono" x="67" y="23" text-anchor="middle" fill="#67e8f9">p99 0.919ms</text>
+      <rect class="badge-cyan" x="0" y="0" width="134" height="38" rx="9"/>
+      <text class="pill-mono text-cyan" x="67" y="23" text-anchor="middle">p99 0.919ms</text>
 
-      <rect x="146" y="0" width="150" height="38" rx="9" fill="#1b1536" stroke="#a78bfa" stroke-width="1" stroke-opacity="0.65"/>
-      <text class="pill-mono" x="221" y="23" text-anchor="middle" fill="#ddd6fe">0 SQLITE_BUSY</text>
+      <rect class="badge-violet" x="146" y="0" width="150" height="38" rx="9"/>
+      <text class="pill-mono text-violet" x="221" y="23" text-anchor="middle">0 SQLITE_BUSY</text>
 
-      <rect x="308" y="0" width="144" height="38" rx="9" fill="#261c0c" stroke="#fbbf24" stroke-width="1" stroke-opacity="0.65"/>
-      <text class="pill-mono" x="380" y="23" text-anchor="middle" fill="#fde68a">Epoch-1 Parity</text>
+      <rect class="badge-amber" x="308" y="0" width="144" height="38" rx="9"/>
+      <text class="pill-mono text-amber" x="380" y="23" text-anchor="middle">Epoch-1 Parity</text>
 
-      <rect x="464" y="0" width="134" height="38" rx="9" fill="#09241d" stroke="#34d399" stroke-width="1" stroke-opacity="0.65"/>
-      <text class="pill-mono" x="531" y="23" text-anchor="middle" fill="#6ee7b7">v2.10.1+ · rs</text>
+      <rect class="badge-emerald" x="464" y="0" width="134" height="38" rx="9"/>
+      <text class="pill-mono text-emerald" x="531" y="23" text-anchor="middle">v3 · rs</text>
     </g>
-    <text class="card-mono" x="612" y="584" fill="#64748b">crates/fractalpus-cul · Authorized, Transparent Agent-Native CUL</text>
+    <text class="footer-caption" x="612" y="585">crates/fractalpus-cul · Multi-Tab CDP Visual QA · $0 T0→1→2 → T3 Jev</text>
   </g>
 </svg>

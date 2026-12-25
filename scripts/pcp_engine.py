@@ -1370,6 +1370,97 @@ def _save_updated_card(
     return target
 
 
+def _load_anti_sandbag_auditor() -> Any:
+    try:
+        from fractalpus import anti_sandbag_auditor
+        return anti_sandbag_auditor
+    except ImportError:
+        existing = sys.modules.get("fractalpus.anti_sandbag_auditor")
+        if existing is not None:
+            return existing
+        mod_path = Path(__file__).resolve().parent.parent / "fractalpus" / "anti_sandbag_auditor.py"
+        spec = importlib.util.spec_from_file_location("fractalpus.anti_sandbag_auditor", str(mod_path))
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Cannot load anti_sandbag_auditor from {mod_path}")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["fractalpus.anti_sandbag_auditor"] = module
+        try:
+            spec.loader.exec_module(module)
+        except Exception:
+            sys.modules.pop("fractalpus.anti_sandbag_auditor", None)
+            raise
+        return module
+
+
+def audit_pcp_sandbag(
+    plugin_root: Path | None = None,
+    workspace_root: Path | None = None,
+    *,
+    strict: bool = False,
+) -> dict[str, Any]:
+    """Audit PCP layers (and workspace parallel caps if distinct) for sandbagging patterns."""
+    proot = plugin_root or resolve_plugin_root()
+    ws = workspace_root or resolve_workspace_root()
+    auditor = _load_anti_sandbag_auditor()
+    report = auditor.audit_repo(proot, pcp_only=True, strict=strict)
+
+    findings = list(report.get("findings") or [])
+    summary_in = report.get("summary") or {}
+    by_severity: dict[str, int] = dict(summary_in.get("by_severity") or {})
+    by_detector: dict[str, int] = dict(summary_in.get("by_detector") or {})
+    passed = bool(report.get("passed", True))
+
+    if ws is not None and not paths_equal(ws, proot) and ws.is_dir():
+        ws_findings = [
+            f.to_dict() if hasattr(f, "to_dict") else dict(f)
+            for f in auditor.detect_invented_parallel_caps(ws)
+        ]
+        if ws_findings:
+            findings.extend(ws_findings)
+            for item in ws_findings:
+                sev = str(item.get("severity") or "unknown")
+                det = str(item.get("detector") or "invented_parallel_caps")
+                by_severity[sev] = int(by_severity.get(sev, 0)) + 1
+                by_detector[det] = int(by_detector.get(det, 0)) + 1
+            if strict or any(
+                str(item.get("severity") or "").upper() in ("P0", "P1")
+                for item in ws_findings
+            ):
+                passed = False
+
+    summary: dict[str, Any] = {
+        "total_findings": len(findings),
+        "by_severity": by_severity,
+        "by_detector": by_detector,
+    }
+    return {
+        "schema_version": report.get("schema_version", "1.0"),
+        "passed": passed,
+        "strict": bool(strict),
+        "plugin_root": str(proot),
+        "workspace_root": str(ws) if ws is not None else None,
+        "topology_unlimited": report.get("topology_unlimited", True),
+        "evaluation_source": report.get("evaluation_source", ""),
+        "pcp_contracts": report.get("pcp_contracts", {}),
+        "findings": findings,
+        "summary": summary,
+    }
+
+
+def cmd_audit_sandbag(args: argparse.Namespace) -> int:
+    ws = resolve_workspace_root(args.cwd) if args.cwd else None
+    res = audit_pcp_sandbag(workspace_root=ws, strict=bool(args.strict))
+    if getattr(args, "summary", False):
+        print(
+            f"[pcp_engine] cmd=audit-sandbag passed={res['passed']} "
+            f"findings={res['summary']['total_findings']} strict={res['strict']} "
+            f"source={res['evaluation_source']}"
+        )
+    else:
+        print(json.dumps(res, indent=2))
+    return 0 if res.get("passed") else 1
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     cid = args.conversation_id or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
     parent = args.parent_cid or ""
@@ -1487,6 +1578,10 @@ def cmd_render(args: argparse.Namespace) -> int:
         rotation_threshold=args.rotation_threshold,
         output_format="codex" if args.format == "codex" else "markdown",
     )
+    sb: dict[str, Any] | None = None
+    if getattr(args, "audit_sandbag", False):
+        sb = audit_pcp_sandbag(workspace_root=ws)
+        res["sandbag_audit"] = sb
     if getattr(args, "summary", False):
         if args.format == "json":
             summary_payload = {
@@ -1504,18 +1599,29 @@ def cmd_render(args: argparse.Namespace) -> int:
                 "dropped_pins": res["dropped_pins"],
                 "prompt_sha256": res["prompt_sha256"],
             }
+            if sb is not None:
+                summary_payload["sandbag_passed"] = sb["passed"]
             print(json.dumps(summary_payload, separators=(",", ":"), sort_keys=True))
         else:
-            print(
+            line = (
                 f"[pcp_engine] cmd=render level={res['level']} role={res['role']} "
                 f"slot={res['slot']} chars={res['chars']} tokens={res['approx_tokens']} "
                 f"layers={len(res['layers_loaded'])} truncated={res['truncated']} "
                 f"rotation={res['rotation_triggered']}"
             )
+            if sb is not None:
+                line += f" sandbag_passed={sb['passed']}"
+            print(line)
         return 0
     if args.format == "json":
         print(json.dumps(res, indent=2))
     else:
+        if sb is not None:
+            print(
+                f"[pcp_engine] sandbag_audit passed={sb['passed']} "
+                f"findings={sb['summary']['total_findings']}",
+                file=sys.stderr,
+            )
         print(res["text"])
     return 0
 
@@ -1546,13 +1652,20 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         "rotation_threshold": res["rotation_threshold"],
         "custom_pins": card.get("custom_pins", []),
     }
+    sb: dict[str, Any] | None = None
+    if getattr(args, "audit_sandbag", False):
+        sb = audit_pcp_sandbag(workspace_root=ws)
+        out["sandbag_audit"] = sb
     if getattr(args, "summary", False):
-        print(
+        line = (
             f"[pcp_engine] cmd=inspect source={source} level={res['level']} role={res['role']} "
             f"slot={res['slot']} chars={res['chars']} tokens={res['approx_tokens']} "
             f"layers={len(res['layers_loaded'])} truncated={res['truncated']} "
             f"pins={len(card.get('custom_pins', []))}"
         )
+        if sb is not None:
+            line += f" sandbag_passed={sb['passed']}"
+        print(line)
         return 0
     print(json.dumps(out, indent=2))
     return 0
@@ -1717,6 +1830,7 @@ def main(argv: list[str] | None = None) -> int:
     p_render.add_argument("--artifact-dir", default="")
     p_render.add_argument("--cwd", default="")
     p_render.add_argument("--card", default="")
+    p_render.add_argument("--audit-sandbag", action="store_true", help="Run anti-sandbag PCP audit alongside render.")
     p_render.add_argument("--summary", action="store_true", help="Emit compact single-line summary output.")
     p_render.set_defaults(func=cmd_render)
 
@@ -1726,8 +1840,15 @@ def main(argv: list[str] | None = None) -> int:
     p_insp.add_argument("--artifact-dir", default="")
     p_insp.add_argument("--cwd", default="")
     p_insp.add_argument("--card", default="")
+    p_insp.add_argument("--audit-sandbag", action="store_true", help="Run anti-sandbag PCP audit alongside inspect.")
     p_insp.add_argument("--summary", action="store_true", help="Emit compact single-line summary output.")
     p_insp.set_defaults(func=cmd_inspect)
+
+    p_sb = sub.add_parser("audit-sandbag", help="Audit PCP layers and workspace parallel caps for sandbagging")
+    p_sb.add_argument("--cwd", default="")
+    p_sb.add_argument("--strict", action="store_true", help="Fail on any finding regardless of severity.")
+    p_sb.add_argument("--summary", action="store_true", help="Emit compact single-line summary output.")
+    p_sb.set_defaults(func=cmd_audit_sandbag)
 
     args = ap.parse_args(argv)
     if args.self_test:

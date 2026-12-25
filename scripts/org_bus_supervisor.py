@@ -3209,14 +3209,17 @@ def cmd_watch(
     watch_id = f"watch-{uuid.uuid4().hex[:12]}"
     watch_spec: dict[str, Any] = {
         "watch_id": watch_id,
+        "pid": os.getpid(),
         "parent_cid": str(meta.get("parent_conversation_id") or meta.get("parent_cid") or ""),
         "manifest_path": str(manifest_list[0]) if manifest_list else (str(registry_list[0]) if registry_list else ""),
         "mode": str(getattr(args, "wake_mode", "all") or "all"),
         "created_utc": _utc_now_iso(),
         "status": "active",
     }
+    terminal_status_persisted = False
 
     def _persist_watch_status(new_status: str) -> None:
+        nonlocal terminal_status_persisted
         if watches_path is None:
             return
         watch_spec["status"] = new_status
@@ -3228,8 +3231,27 @@ def cmd_watch(
                 watches_map = existing.get("watches")
                 if not isinstance(watches_map, dict):
                     watches_map = {}
+                _prune_dead_watches_map(watches_map, keep_watch_id=watch_id)
                 watches_map[watch_id] = dict(watch_spec)
                 _atomic_write_json(watches_path, {"watches": watches_map})
+            if new_status in ("completed", "settled", "stalled"):
+                terminal_status_persisted = True
+        except Exception:
+            pass
+
+    def _deregister_watch() -> None:
+        if watches_path is None or not watches_path.is_file():
+            return
+        try:
+            with _card_file_lock(watches_path):
+                existing = _read_json_dict_quiet(watches_path) or {}
+                watches_map = existing.get("watches")
+                if not isinstance(watches_map, dict):
+                    return
+                removed = watches_map.pop(watch_id, None) is not None
+                pruned = _prune_dead_watches_map(watches_map)
+                if removed or pruned:
+                    _atomic_write_json(watches_path, {"watches": watches_map})
         except Exception:
             pass
 
@@ -3268,545 +3290,622 @@ def cmd_watch(
         except Exception as exc:
             return (False, f"INVALID_DONE({type(exc).__name__}: {exc})")
 
-    while True:
-        now_t = _monotonic()
-        elapsed = now_t - t0
-        parts, newly_settled, finished_count, idle_no_done = [], [], 0, []
-        stalled_subtrees: list[dict[str, Any]] = []
-        settled_keys: set[tuple[str, str]] = set()
-        dp_by_key: dict[tuple[str, str], pathlib.Path | None] = {}
-        done_by_key: dict[tuple[str, str], tuple[bool, str]] = {}
+    try:
+        while True:
+            now_t = _monotonic()
+            elapsed = now_t - t0
+            parts, newly_settled, finished_count, idle_no_done = [], [], 0, []
+            stalled_subtrees: list[dict[str, Any]] = []
+            settled_keys: set[tuple[str, str]] = set()
+            dp_by_key: dict[tuple[str, str], pathlib.Path | None] = {}
+            done_by_key: dict[tuple[str, str], tuple[bool, str]] = {}
 
-        # Local-first DONE.json scan before calling state_fn on any entry.
-        local_done_entries: list[tuple[str, str, str]] = []
-        local_done_keys: set[tuple[str, str]] = set()
-        for e in entries:
-            slot, cid = e["slot"], e["conversation_id"]
-            key = (slot, cid)
-            dp = _resolve_done_sentinel_path(e)
-            dp_by_key[key] = dp
-            d_ok, d_state = _safe_check_done(dp, cid, slot)
-            done_by_key[key] = (d_ok, d_state)
-            if d_ok and key not in local_done_keys:
-                local_done_keys.add(key)
-                local_done_entries.append((slot, cid, "DONE"))
+            # Local-first DONE.json scan before calling state_fn on any entry.
+            local_done_entries: list[tuple[str, str, str]] = []
+            local_done_keys: set[tuple[str, str]] = set()
+            for e in entries:
+                slot, cid = e["slot"], e["conversation_id"]
+                key = (slot, cid)
+                dp = _resolve_done_sentinel_path(e)
+                dp_by_key[key] = dp
+                d_ok, d_state = _safe_check_done(dp, cid, slot)
+                done_by_key[key] = (d_ok, d_state)
+                if d_ok and key not in local_done_keys:
+                    local_done_keys.add(key)
+                    local_done_entries.append((slot, cid, "DONE"))
 
-        def _local_status_line() -> str:
-            loc_parts: list[str] = []
-            for e_loc in entries:
-                s_loc, c_loc = e_loc["slot"], e_loc["conversation_id"]
-                d_ok_loc, d_state_loc = done_by_key[(s_loc, c_loc)]
-                if d_ok_loc:
-                    tag_loc = "DONE"
-                elif d_state_loc == "STALE_DONE" or d_state_loc.startswith("INVALID_DONE"):
-                    tag_loc = d_state_loc
-                else:
-                    tag_loc = "pending"
-                loc_parts.append(f"{s_loc}:LOCAL/{tag_loc}")
-            return " | ".join(loc_parts)
+            def _local_status_line() -> str:
+                loc_parts: list[str] = []
+                for e_loc in entries:
+                    s_loc, c_loc = e_loc["slot"], e_loc["conversation_id"]
+                    d_ok_loc, d_state_loc = done_by_key[(s_loc, c_loc)]
+                    if d_ok_loc:
+                        tag_loc = "DONE"
+                    elif d_state_loc == "STALE_DONE" or d_state_loc.startswith("INVALID_DONE"):
+                        tag_loc = d_state_loc
+                    else:
+                        tag_loc = "pending"
+                    loc_parts.append(f"{s_loc}:LOCAL/{tag_loc}")
+                return " | ".join(loc_parts)
 
-        if args.wake_mode == "any" and local_done_entries:
-            for s_done, c_done, _ in local_done_entries:
-                _record_done_outcome(s_done, c_done)
-            line = _local_status_line()
-            if line != last_line:
-                print(f"[{elapsed:6.1f}s] {line}", flush=True)
-                last_line = line
-            print(f"[WAKE_ANY] Settled: {local_done_entries}", flush=True)
-            _persist_watch_status("completed")
-            return 0
-        if args.wake_mode == "all" and all(done_by_key[(e["slot"], e["conversation_id"])][0] for e in entries):
-            for s_done, c_done, _ in local_done_entries:
-                _record_done_outcome(s_done, c_done)
-            line = _local_status_line()
-            if line != last_line:
-                print(f"[{elapsed:6.1f}s] {line}", flush=True)
-                last_line = line
-            print(f"[WAKE_ALL_COMPLETE] All {len(entries)} conversations verified DONE: {local_done_entries}", flush=True)
-            _persist_watch_status("completed")
-            return 0
-
-        inbox_index: dict[str, list[dict[str, Any]]] = {}
-        if scan_inbox_fn is not None and any(
-            not done_by_key[(e_in["slot"], e_in["conversation_id"])][0] for e_in in entries
-        ):
-            try:
-                scanned = scan_inbox_fn()
-                if isinstance(scanned, dict):
-                    inbox_index = scanned
-            except Exception:
-                inbox_index = {}
-
-        pending_cids = list(
-            dict.fromkeys(
-                e["conversation_id"]
-                for e in entries
-                if not done_by_key[(e["slot"], e["conversation_id"])][0]
-            )
-        )
-        state_by_cid: dict[str, str] = {}
-        if pending_cids and args.wake_mode != "any":
-            for res in parallel_map_rpc(pending_cids, state_fn):
-                state_by_cid[res.item] = (
-                    res.value if res.ok and res.value is not None else "UNKNOWN"
-                )
-
-        for e in entries:
-            slot, cid = e["slot"], e["conversation_id"]
-            key = (slot, cid)
-            done_ok, done_state = done_by_key[key]
-            if done_ok:
-                finished_count += 1
-                if key not in settled_keys:
-                    settled_keys.add(key)
-                    newly_settled.append((slot, cid, "DONE"))
-                parts.append(f"{slot}:LOCAL/DONE")
-                continue
-
-            queued = inbox_index.get(cid)
-            if queued:
-                print(
-                    f"[watch] durable_inbox wake queued for {slot or cid} ({cid}): {len(queued)} message(s) "
-                    f"— consume via 'fractalpus bus inbox --conversation-id {cid} --ack'",
-                    flush=True,
-                )
-
-            st = state_by_cid[cid] if cid in state_by_cid else state_fn(cid)
-
-            # Mid-RPC local re-check: refresh pending DONE.json files in both `any` and `all` modes.
-            recheck_settled: list[tuple[str, str, str]] = []
-            recheck_keys: set[tuple[str, str]] = set()
-            for e_re in entries:
-                s_re, c_re = e_re["slot"], e_re["conversation_id"]
-                k_re = (s_re, c_re)
-                if done_by_key[k_re][0]:
-                    continue
-                r_ok, r_state = _safe_check_done(dp_by_key[k_re], c_re, s_re)
-                done_by_key[k_re] = (r_ok, r_state)
-                if r_ok and k_re not in recheck_keys:
-                    recheck_keys.add(k_re)
-                    recheck_settled.append((s_re, c_re, "DONE"))
-            if args.wake_mode == "any" and recheck_settled:
-                for s_done, c_done, _ in recheck_settled:
+            if args.wake_mode == "any" and local_done_entries:
+                for s_done, c_done, _ in local_done_entries:
                     _record_done_outcome(s_done, c_done)
                 line = _local_status_line()
                 if line != last_line:
                     print(f"[{elapsed:6.1f}s] {line}", flush=True)
                     last_line = line
-                print(f"[WAKE_ANY] Settled: {recheck_settled}", flush=True)
+                print(f"[WAKE_ANY] Settled: {local_done_entries}", flush=True)
                 _persist_watch_status("completed")
                 return 0
-            if args.wake_mode == "all" and all(
-                done_by_key[(e_all["slot"], e_all["conversation_id"])][0] for e_all in entries
+            if args.wake_mode == "all" and all(done_by_key[(e["slot"], e["conversation_id"])][0] for e in entries):
+                for s_done, c_done, _ in local_done_entries:
+                    _record_done_outcome(s_done, c_done)
+                line = _local_status_line()
+                if line != last_line:
+                    print(f"[{elapsed:6.1f}s] {line}", flush=True)
+                    last_line = line
+                print(f"[WAKE_ALL_COMPLETE] All {len(entries)} conversations verified DONE: {local_done_entries}", flush=True)
+                _persist_watch_status("completed")
+                return 0
+
+            inbox_index: dict[str, list[dict[str, Any]]] = {}
+            if scan_inbox_fn is not None and any(
+                not done_by_key[(e_in["slot"], e_in["conversation_id"])][0] for e_in in entries
             ):
-                all_done_entries = [(e_all["slot"], e_all["conversation_id"], "DONE") for e_all in entries]
-                for s_done, c_done, _ in all_done_entries:
-                    _record_done_outcome(s_done, c_done)
-                line = _local_status_line()
-                if line != last_line:
-                    print(f"[{elapsed:6.1f}s] {line}", flush=True)
-                    last_line = line
-                print(f"[WAKE_ALL_COMPLETE] All {len(entries)} conversations verified DONE: {all_done_entries}", flush=True)
-                _persist_watch_status("completed")
-                return 0
-            done_ok, done_state = done_by_key[key]
+                try:
+                    scanned = scan_inbox_fn()
+                    if isinstance(scanned, dict):
+                        inbox_index = scanned
+                except Exception:
+                    inbox_index = {}
 
-            liveness = {"swarm_busy": False, "children_busy": False, "busy": False, "active_descendants": [], "reason": "idle"}
-            if st == "IDLE":
-                liveness = check_child_liveness(
-                    cid,
-                    shifts_dir,
-                    grace_seconds=swarm_grace,
-                    max_task_age_s=max(float(args.max_wait), 3600.0),
-                    has_recent_activity_fn=has_recent_activity_fn,
-                    active_children_fn=active_children_fn,
-                    check_done_fn=done_fn,
-                    brain_roots=brain_roots,
-                    entry=e,
+            pending_cids = list(
+                dict.fromkeys(
+                    e["conversation_id"]
+                    for e in entries
+                    if not done_by_key[(e["slot"], e["conversation_id"])][0]
                 )
+            )
+            state_by_cid: dict[str, str] = {}
+            if pending_cids and args.wake_mode != "any":
+                for res in parallel_map_rpc(pending_cids, state_fn):
+                    state_by_cid[res.item] = (
+                        res.value if res.ok and res.value is not None else "UNKNOWN"
+                    )
 
-            swarm_busy = bool(liveness["swarm_busy"])
-            children_busy = bool(liveness["children_busy"])
-            background_task_busy = bool(liveness.get("background_task_busy"))
-            subtree_bg_task_busy = background_task_busy
-            if st == "IDLE" and not subtree_bg_task_busy and liveness.get("active_descendants"):
-                desc_cards_map = _load_shift_cards_map(shifts_dir)
-                for dcid in liveness["active_descendants"]:
-                    if detect_active_background_tasks(
-                        dcid,
-                        brain_roots=brain_roots,
-                        active_window_s=swarm_grace,
+            for e in entries:
+                slot, cid = e["slot"], e["conversation_id"]
+                key = (slot, cid)
+                done_ok, done_state = done_by_key[key]
+                if done_ok:
+                    finished_count += 1
+                    if key not in settled_keys:
+                        settled_keys.add(key)
+                        newly_settled.append((slot, cid, "DONE"))
+                    parts.append(f"{slot}:LOCAL/DONE")
+                    continue
+
+                queued = inbox_index.get(cid)
+                if queued:
+                    print(
+                        f"[watch] durable_inbox wake queued for {slot or cid} ({cid}): {len(queued)} message(s) "
+                        f"— consume via 'fractalpus bus inbox --conversation-id {cid} --ack'",
+                        flush=True,
+                    )
+
+                st = state_by_cid[cid] if cid in state_by_cid else state_fn(cid)
+
+                # Mid-RPC local re-check: refresh pending DONE.json files in both `any` and `all` modes.
+                recheck_settled: list[tuple[str, str, str]] = []
+                recheck_keys: set[tuple[str, str]] = set()
+                for e_re in entries:
+                    s_re, c_re = e_re["slot"], e_re["conversation_id"]
+                    k_re = (s_re, c_re)
+                    if done_by_key[k_re][0]:
+                        continue
+                    r_ok, r_state = _safe_check_done(dp_by_key[k_re], c_re, s_re)
+                    done_by_key[k_re] = (r_ok, r_state)
+                    if r_ok and k_re not in recheck_keys:
+                        recheck_keys.add(k_re)
+                        recheck_settled.append((s_re, c_re, "DONE"))
+                if args.wake_mode == "any" and recheck_settled:
+                    for s_done, c_done, _ in recheck_settled:
+                        _record_done_outcome(s_done, c_done)
+                    line = _local_status_line()
+                    if line != last_line:
+                        print(f"[{elapsed:6.1f}s] {line}", flush=True)
+                        last_line = line
+                    print(f"[WAKE_ANY] Settled: {recheck_settled}", flush=True)
+                    _persist_watch_status("completed")
+                    return 0
+                if args.wake_mode == "all" and all(
+                    done_by_key[(e_all["slot"], e_all["conversation_id"])][0] for e_all in entries
+                ):
+                    all_done_entries = [(e_all["slot"], e_all["conversation_id"], "DONE") for e_all in entries]
+                    for s_done, c_done, _ in all_done_entries:
+                        _record_done_outcome(s_done, c_done)
+                    line = _local_status_line()
+                    if line != last_line:
+                        print(f"[{elapsed:6.1f}s] {line}", flush=True)
+                        last_line = line
+                    print(f"[WAKE_ALL_COMPLETE] All {len(entries)} conversations verified DONE: {all_done_entries}", flush=True)
+                    _persist_watch_status("completed")
+                    return 0
+                done_ok, done_state = done_by_key[key]
+
+                liveness = {"swarm_busy": False, "children_busy": False, "busy": False, "active_descendants": [], "reason": "idle"}
+                if st == "IDLE":
+                    liveness = check_child_liveness(
+                        cid,
+                        shifts_dir,
+                        grace_seconds=swarm_grace,
                         max_task_age_s=max(float(args.max_wait), 3600.0),
-                        entry=desc_cards_map.get(dcid),
-                    )[0]:
-                        subtree_bg_task_busy = True
-                        break
+                        has_recent_activity_fn=has_recent_activity_fn,
+                        active_children_fn=active_children_fn,
+                        check_done_fn=done_fn,
+                        brain_roots=brain_roots,
+                        entry=e,
+                    )
 
-            subtree_snap: dict[str, Any] | None = None
-            if st == "IDLE" and (children_busy or swarm_busy):
-                subtree_snap = snapshot_subtree_progress(
-                    cid,
-                    list(liveness.get("active_descendants") or []),
-                    entry=e,
-                    shifts_dir=shifts_dir,
-                    brain_roots=brain_roots,
-                    done_state=done_state,
-                )
+                swarm_busy = bool(liveness["swarm_busy"])
+                children_busy = bool(liveness["children_busy"])
+                background_task_busy = bool(liveness.get("background_task_busy"))
+                subtree_bg_task_busy = background_task_busy
+                if st == "IDLE" and not subtree_bg_task_busy and liveness.get("active_descendants"):
+                    desc_cards_map = _load_shift_cards_map(shifts_dir)
+                    for dcid in liveness["active_descendants"]:
+                        if detect_active_background_tasks(
+                            dcid,
+                            brain_roots=brain_roots,
+                            active_window_s=swarm_grace,
+                            max_task_age_s=max(float(args.max_wait), 3600.0),
+                            entry=desc_cards_map.get(dcid),
+                        )[0]:
+                            subtree_bg_task_busy = True
+                            break
 
-            if st == "RUNNING" or subtree_bg_task_busy:
-                last_progress[key] = now_t
-                last_subtree_progress[key] = now_t
-                if st == "RUNNING":
-                    seen_running[key] = True
-                idle_streaks[key] = 0
-            elif st == "IDLE" and (children_busy or swarm_busy):
-                idle_streaks[key] = 0
-                cur_wm = subtree_snap["watermark"] if subtree_snap is not None else None
-                if key not in prev_subtree_watermarks or prev_subtree_watermarks[key] != cur_wm:
-                    prev_subtree_watermarks[key] = cur_wm
-                    last_subtree_progress[key] = now_t
+                subtree_snap: dict[str, Any] | None = None
+                if st == "IDLE" and (children_busy or swarm_busy):
+                    subtree_snap = snapshot_subtree_progress(
+                        cid,
+                        list(liveness.get("active_descendants") or []),
+                        entry=e,
+                        shifts_dir=shifts_dir,
+                        brain_roots=brain_roots,
+                        done_state=done_state,
+                    )
+
+                if st == "RUNNING" or subtree_bg_task_busy:
                     last_progress[key] = now_t
-            elif st == "IDLE" and (seen_running[key] or elapsed >= 20.0):
-                idle_streaks[key] += 1
+                    last_subtree_progress[key] = now_t
+                    if st == "RUNNING":
+                        seen_running[key] = True
+                    idle_streaks[key] = 0
+                elif st == "IDLE" and (children_busy or swarm_busy):
+                    idle_streaks[key] = 0
+                    cur_wm = subtree_snap["watermark"] if subtree_snap is not None else None
+                    if key not in prev_subtree_watermarks or prev_subtree_watermarks[key] != cur_wm:
+                        prev_subtree_watermarks[key] = cur_wm
+                        last_subtree_progress[key] = now_t
+                        last_progress[key] = now_t
+                elif st == "IDLE" and (seen_running[key] or elapsed >= 20.0):
+                    idle_streaks[key] += 1
 
-            # OTP zero-token checks: LOOP_SIGNATURE, BLAST_QUARANTINE, STALL_IDLE
-            restart_reason = ""
-            tx_paths: list[pathlib.Path] = []
-            if not done_ok:
-                tx_paths = find_child_transcript_paths(cid, entry=e, brain_roots=brain_roots)
-                prev_wm = restarted_tx_watermarks.get(key)
-                cur_wm = _tx_snapshot(tx_paths) if tx_paths else {}
-                # After a LOOP_SIGNATURE restart: skip unchanged `.json` sidecars and read `.jsonl` only past the saved byte offset.
-                scan_paths: list[pathlib.Path] = []
-                start_offsets: dict[str, int] = {}
-                for p in tx_paths:
-                    pk = os.path.normcase(str(p))
-                    if prev_wm is not None and pk in prev_wm:
-                        if p.suffix.lower() == ".json":
-                            if cur_wm.get(pk) == prev_wm[pk]:
-                                continue
-                        else:
-                            start_offsets[pk] = prev_wm[pk][0]
-                    scan_paths.append(p)
-                if scan_paths:
-                    ring = extract_transcript_signatures(scan_paths, max_size=ring_size, start_offsets=start_offsets)
-                    loop_info = ring.detect_loop(threshold=loop_threshold)
-                    if loop_info is not None:
-                        _emit(build_supervisor_event(
-                            EVENT_LOOP_SIGNATURE,
-                            slot=slot,
-                            conversation_id=cid,
-                            detail=f"tool={loop_info['tool']} repeated {loop_info['count']}x (>={loop_threshold})",
-                            data=loop_info,
-                        ))
-                        record_supervisor_outcome(
-                            cal_store,
-                            evaluator_id=f"org_bus_supervisor:{slot or cid}",
-                            raw_output=EVENT_LOOP_SIGNATURE,
-                            confidence=0.95,
-                            outcome=OutcomeLabel.TP,
-                            metadata={"slot": slot, "conversation_id": cid, "event": EVENT_LOOP_SIGNATURE, "loop_info": loop_info},
+                # OTP zero-token checks: LOOP_SIGNATURE, BLAST_QUARANTINE, STALL_IDLE
+                restart_reason = ""
+                tx_paths: list[pathlib.Path] = []
+                if not done_ok:
+                    tx_paths = find_child_transcript_paths(cid, entry=e, brain_roots=brain_roots)
+                    prev_wm = restarted_tx_watermarks.get(key)
+                    cur_wm = _tx_snapshot(tx_paths) if tx_paths else {}
+                    # After a LOOP_SIGNATURE restart: skip unchanged `.json` sidecars and read `.jsonl` only past the saved byte offset.
+                    scan_paths: list[pathlib.Path] = []
+                    start_offsets: dict[str, int] = {}
+                    for p in tx_paths:
+                        pk = os.path.normcase(str(p))
+                        if prev_wm is not None and pk in prev_wm:
+                            if p.suffix.lower() == ".json":
+                                if cur_wm.get(pk) == prev_wm[pk]:
+                                    continue
+                            else:
+                                start_offsets[pk] = prev_wm[pk][0]
+                        scan_paths.append(p)
+                    if scan_paths:
+                        ring = extract_transcript_signatures(scan_paths, max_size=ring_size, start_offsets=start_offsets)
+                        loop_info = ring.detect_loop(threshold=loop_threshold)
+                        if loop_info is not None:
+                            _emit(build_supervisor_event(
+                                EVENT_LOOP_SIGNATURE,
+                                slot=slot,
+                                conversation_id=cid,
+                                detail=f"tool={loop_info['tool']} repeated {loop_info['count']}x (>={loop_threshold})",
+                                data=loop_info,
+                            ))
+                            record_supervisor_outcome(
+                                cal_store,
+                                evaluator_id=f"org_bus_supervisor:{slot or cid}",
+                                raw_output=EVENT_LOOP_SIGNATURE,
+                                confidence=0.95,
+                                outcome=OutcomeLabel.TP,
+                                metadata={"slot": slot, "conversation_id": cid, "event": EVENT_LOOP_SIGNATURE, "loop_info": loop_info},
+                            )
+                            restart_reason = EVENT_LOOP_SIGNATURE
+
+                    owned_globs = e.get("owned_globs")
+                    if owned_globs:
+                        touched = _collect_entry_touched_files(e)
+                        bq_evt = evaluate_blast_quarantine(
+                            slot,
+                            cid,
+                            owned_globs=owned_globs,
+                            touched_files=touched,
+                            peer_entries=entries,
+                            normalize_glob_fn=normalize_glob_fn,
+                            globs_overlap_fn=globs_overlap_fn,
                         )
-                        restart_reason = EVENT_LOOP_SIGNATURE
+                        if bq_evt is not None:
+                            _emit(bq_evt)
+                            record_supervisor_outcome(
+                                cal_store,
+                                evaluator_id=f"org_bus_supervisor:{slot or cid}",
+                                raw_output=EVENT_BLAST_QUARANTINE,
+                                confidence=0.95,
+                                outcome=OutcomeLabel.TP,
+                                metadata={"slot": slot, "conversation_id": cid, "event": EVENT_BLAST_QUARANTINE},
+                            )
+                            if not restart_reason:
+                                restart_reason = EVENT_BLAST_QUARANTINE
 
-                owned_globs = e.get("owned_globs")
-                if owned_globs:
-                    touched = _collect_entry_touched_files(e)
-                    bq_evt = evaluate_blast_quarantine(
+                    stall_evt = evaluate_stall_idle(
                         slot,
                         cid,
-                        owned_globs=owned_globs,
-                        touched_files=touched,
-                        peer_entries=entries,
-                        normalize_glob_fn=normalize_glob_fn,
-                        globs_overlap_fn=globs_overlap_fn,
+                        conv_state=st,
+                        last_progress_ts=last_progress.get(key, t0),
+                        now_ts=now_t,
+                        stall_seconds=stall_seconds,
+                        liveness=liveness,
                     )
-                    if bq_evt is not None:
-                        _emit(bq_evt)
+                    if stall_evt is not None:
+                        if key not in stall_notified_keys:
+                            stall_notified_keys.add(key)
+                            _emit(stall_evt)
+                    else:
+                        stall_notified_keys.discard(key)
+
+                    subtree_stall_evt = evaluate_stall_subtree(
+                        slot,
+                        cid,
+                        conv_state=st,
+                        last_subtree_progress_ts=last_subtree_progress.get(key, now_t),
+                        now_ts=now_t,
+                        stall_seconds=subtree_stall_seconds,
+                        liveness=liveness,
+                        subtree_snapshot=subtree_snap,
+                        only_done=only_done,
+                        subtree_bg_task_busy=subtree_bg_task_busy,
+                    )
+                    if subtree_stall_evt is not None:
+                        stalled_subtrees.append(subtree_stall_evt)
+
+                    unread_wakes = inbox_index.get(cid) or []
+                    idle_for_s = now_t - last_progress.get(key, t0)
+                    if st == "IDLE" and idle_for_s >= stall_seconds and (children_busy or unread_wakes) and subtree_stall_evt is None:
+                        if key not in stall_recovery_notified_keys:
+                            stall_recovery_notified_keys.add(key)
+                            rec_evt = build_supervisor_event(
+                                "STALLED_COORDINATOR_RECOVERY",
+                                slot=slot,
+                                conversation_id=cid,
+                                detail=(
+                                    f"Coordinator IDLE for {idle_for_s:.1f}s >= stall_seconds={stall_seconds:.1f}s "
+                                    f"with children_busy={children_busy} unread_wakes={len(unread_wakes)}"
+                                ),
+                                data={
+                                    "idle_seconds": idle_for_s,
+                                    "stall_seconds": stall_seconds,
+                                    "children_busy": children_busy,
+                                    "active_descendants": list(liveness.get("active_descendants") or []),
+                                    "unread_wakes": len(unread_wakes),
+                                    "action": "wake_or_recover_coordinator",
+                                },
+                            )
+                            _emit(rec_evt)
+                            print(f"[STALLED_COORDINATOR_RECOVERY] {json.dumps(rec_evt, sort_keys=True)}", flush=True)
+                    else:
+                        stall_recovery_notified_keys.discard(key)
+
+                if not done_ok:
+                    will_restart = restart_fn is not None and (
+                        restart_reason in (EVENT_LOOP_SIGNATURE, EVENT_BLAST_QUARANTINE)
+                        or ((not only_done) and idle_streaks[key] >= 3)
+                    )
+                    will_idle_no_done = (not only_done) and idle_streaks[key] >= 3
+                    if will_restart or will_idle_no_done:
+                        final_ok, final_state = _safe_check_done(dp_by_key[key], cid, slot)
+                        if final_ok:
+                            done_ok, done_state = final_ok, final_state
+                            done_by_key[key] = (done_ok, done_state)
+
+                restarted_this_tick = False
+                if (not done_ok) and restart_fn is not None and (
+                    restart_reason in (EVENT_LOOP_SIGNATURE, EVENT_BLAST_QUARANTINE)
+                    or ((not only_done) and idle_streaks[key] >= 3)
+                ):
+                    reason = restart_reason or "IDLE_NO_DONE"
+                    ctrl = _get_pivot_controller(slot, cid)
+                    if ctrl.state not in (PivotState.COMMITTED, PivotState.ESCALATED):
+                        pivot_evt = build_typed_pivot_event(
+                            reason,
+                            source_id=f"{slot}:{cid}",
+                            evidence={"slot": slot, "conversation_id": cid, "reason": reason},
+                            reason=reason,
+                        )
+                        r_evt_holder: list[dict[str, Any]] = []
+
+                        def _run_restart_for_pivot() -> tuple[bool, str, tuple[str, ...]]:
+                            evt = attempt_one_for_one_restart(e, reason=reason, budget=budget, restart_fn=restart_fn)
+                            r_evt_holder.append(evt)
+                            if evt["event"] == EVENT_RESTART_TRIGGERED:
+                                new_id = str(evt.get("conversation_id") or e.get("conversation_id") or "")
+                                return (
+                                    True,
+                                    f"restart-{slot}-{new_id or cid}",
+                                    (f"restart:{reason}", f"track:{new_id or cid}"),
+                                )
+                            return (False, f"restart-failed-{slot}-{cid}", ())
+
+                        route_supervisor_pivot(ctrl, pivot_evt, restart_fn=_run_restart_for_pivot)
+                        if r_evt_holder:
+                            r_evt = r_evt_holder[0]
+                            _emit(r_evt)
+                            if r_evt["event"] == EVENT_RESTART_TRIGGERED:
+                                record_supervisor_outcome(
+                                    cal_store,
+                                    evaluator_id=f"org_bus_supervisor:{slot or cid}",
+                                    raw_output=EVENT_RESTART_TRIGGERED,
+                                    confidence=0.85,
+                                    outcome=OutcomeLabel.TP,
+                                    metadata={"slot": slot, "conversation_id": e["conversation_id"], "reason": reason},
+                                )
+                                restarted_this_tick = True
+                                old_key = key
+                                old_dp = dp_by_key.pop(old_key, None)
+                                done_by_key.pop(old_key, None)
+                                seen_running.pop(old_key, None)
+                                idle_streaks.pop(old_key, None)
+                                last_progress.pop(old_key, None)
+                                last_subtree_progress.pop(old_key, None)
+                                prev_subtree_watermarks.pop(old_key, None)
+                                restarted_tx_watermarks.pop(old_key, None)
+                                cid = e["conversation_id"]
+                                key = (slot, cid)
+                                # Allocate a fresh controller for the replacement CID so subsequent
+                                # restarts within max_restarts are not blocked by the prior COMMITTED FSM.
+                                controllers[f"{slot}:{cid}"] = PivotController(bounds=effective_bounds)
+                                dp_by_key[key] = _resolve_done_sentinel_path(e) if old_dp is None else old_dp
+                                done_by_key[key] = (False, "missing")
+                                seen_running[key] = False
+                                idle_streaks[key] = 0
+                                last_progress[key] = now_t
+                                if reason == EVENT_LOOP_SIGNATURE and tx_paths:
+                                    restarted_tx_watermarks[key] = _tx_snapshot(tx_paths)
+                            elif r_evt["event"] == EVENT_RESTART_EXHAUSTED:
+                                record_supervisor_outcome(
+                                    cal_store,
+                                    evaluator_id=f"org_bus_supervisor:{slot or cid}",
+                                    raw_output=EVENT_RESTART_EXHAUSTED,
+                                    confidence=0.9,
+                                    outcome=OutcomeLabel.FP,
+                                    metadata={"slot": slot, "conversation_id": cid, "reason": reason},
+                                )
+
+                if done_ok:
+                    finished_count += 1
+                    tag = "DONE"
+                    _record_done_outcome(slot, cid)
+                    if key not in settled_keys:
+                        settled_keys.add(key)
+                        newly_settled.append((slot, cid, tag))
+                elif restarted_this_tick:
+                    tag = "restarted"
+                elif (not only_done) and idle_streaks[key] >= 3:
+                    finished_count += 1
+                    tag = "IDLE_NO_DONE"
+                    if key not in recorded_idle_keys:
+                        recorded_idle_keys.add(key)
                         record_supervisor_outcome(
                             cal_store,
                             evaluator_id=f"org_bus_supervisor:{slot or cid}",
-                            raw_output=EVENT_BLAST_QUARANTINE,
-                            confidence=0.95,
-                            outcome=OutcomeLabel.TP,
-                            metadata={"slot": slot, "conversation_id": cid, "event": EVENT_BLAST_QUARANTINE},
+                            raw_output="IDLE_NO_DONE",
+                            confidence=0.8,
+                            outcome=OutcomeLabel.FN,
+                            metadata={"slot": slot, "conversation_id": cid, "done_state": done_state},
                         )
-                        if not restart_reason:
-                            restart_reason = EVENT_BLAST_QUARANTINE
-
-                stall_evt = evaluate_stall_idle(
-                    slot,
-                    cid,
-                    conv_state=st,
-                    last_progress_ts=last_progress.get(key, t0),
-                    now_ts=now_t,
-                    stall_seconds=stall_seconds,
-                    liveness=liveness,
-                )
-                if stall_evt is not None:
-                    if key not in stall_notified_keys:
-                        stall_notified_keys.add(key)
-                        _emit(stall_evt)
+                    if key not in settled_keys:
+                        settled_keys.add(key)
+                        newly_settled.append((slot, cid, tag))
+                    idle_no_done.append((slot, cid, done_state))
                 else:
-                    stall_notified_keys.discard(key)
+                    if done_state == "STALE_DONE" or done_state.startswith("INVALID_DONE"):
+                        tag = done_state
+                    elif background_task_busy:
+                        tag = "bg_task_active"
+                    elif swarm_busy:
+                        tag = "swarm_active"
+                    elif children_busy:
+                        tag = "children_active"
+                    else:
+                        tag = "working"
+                parts.append(f"{slot}:{st}/{tag}")
 
-                subtree_stall_evt = evaluate_stall_subtree(
-                    slot,
-                    cid,
-                    conv_state=st,
-                    last_subtree_progress_ts=last_subtree_progress.get(key, now_t),
-                    now_ts=now_t,
-                    stall_seconds=subtree_stall_seconds,
-                    liveness=liveness,
-                    subtree_snapshot=subtree_snap,
-                    only_done=only_done,
-                    subtree_bg_task_busy=subtree_bg_task_busy,
-                )
-                if subtree_stall_evt is not None:
-                    stalled_subtrees.append(subtree_stall_evt)
+            # Reconcile any entries that flipped to DONE mid-RPC during a later entry's RPC.
+            for e_fin in entries:
+                k_fin = (e_fin["slot"], e_fin["conversation_id"])
+                if done_by_key[k_fin][0] and k_fin not in settled_keys:
+                    settled_keys.add(k_fin)
+                    newly_settled.append((e_fin["slot"], e_fin["conversation_id"], "DONE"))
+            idle_no_done = [item for item in idle_no_done if not done_by_key.get((item[0], item[1]), (False, ""))[0]]
+            finished_count = len(settled_keys)
 
-                unread_wakes = inbox_index.get(cid) or []
-                idle_for_s = now_t - last_progress.get(key, t0)
-                if st == "IDLE" and idle_for_s >= stall_seconds and (children_busy or unread_wakes) and subtree_stall_evt is None:
-                    if key not in stall_recovery_notified_keys:
-                        stall_recovery_notified_keys.add(key)
-                        rec_evt = build_supervisor_event(
-                            "STALLED_COORDINATOR_RECOVERY",
-                            slot=slot,
-                            conversation_id=cid,
-                            detail=(
-                                f"Coordinator IDLE for {idle_for_s:.1f}s >= stall_seconds={stall_seconds:.1f}s "
-                                f"with children_busy={children_busy} unread_wakes={len(unread_wakes)}"
-                            ),
-                            data={
-                                "idle_seconds": idle_for_s,
-                                "stall_seconds": stall_seconds,
-                                "children_busy": children_busy,
-                                "active_descendants": list(liveness.get("active_descendants") or []),
-                                "unread_wakes": len(unread_wakes),
-                                "action": "wake_or_recover_coordinator",
-                            },
-                        )
-                        _emit(rec_evt)
-                        print(f"[STALLED_COORDINATOR_RECOVERY] {json.dumps(rec_evt, sort_keys=True)}", flush=True)
+            line = " | ".join(parts)
+            if line != last_line:
+                print(f"[{elapsed:6.1f}s] {line}", flush=True)
+                last_line = line
+
+            def _build_wake_payload(settled_items: list[tuple[str, str, str]]) -> dict[str, Any]:
+                outcomes: list[dict[str, Any]] = []
+                for s_slot, s_cid, s_tag in settled_items:
+                    dp = dp_by_key.get((s_slot, s_cid))
+                    ddata = _read_json_dict_quiet(dp) if dp is not None else None
+                    if ddata is not None:
+                        cls = classify_terminal_status(ddata.get("status"), ddata)
+                    else:
+                        cls = classify_terminal_status("completed" if s_tag == "DONE" else "failed", None)
+                    outcomes.append({
+                        "slot": s_slot,
+                        "conversation_id": s_cid,
+                        "tag": s_tag,
+                        "terminal_status": cls["terminal_status"],
+                        "outcome_kind": cls["outcome_kind"],
+                        "status_normalized_from": cls["status_normalized_from"],
+                        "summary": cls["summary"],
+                    })
+                all_success = bool(outcomes) and all(o["outcome_kind"] == "success" for o in outcomes)
+                return {
+                    "all_success": all_success,
+                    "outcomes": outcomes,
+                }
+
+            if args.wake_mode == "all" and finished_count == len(entries):
+                _persist_watch_status("settled")
+                if idle_no_done:
+                    print(f"[WAKE_ALL_INCOMPLETE] Settled with idle_no_done={idle_no_done} all={newly_settled}", flush=True)
+                    return 3
+                wake_payload = _build_wake_payload(newly_settled)
+                if wake_payload["all_success"]:
+                    print(f"[WAKE_ALL_COMPLETE] All {len(entries)} conversations verified DONE: {newly_settled}", flush=True)
                 else:
-                    stall_recovery_notified_keys.discard(key)
-
-            if not done_ok:
-                will_restart = restart_fn is not None and (
-                    restart_reason in (EVENT_LOOP_SIGNATURE, EVENT_BLAST_QUARANTINE)
-                    or ((not only_done) and idle_streaks[key] >= 3)
-                )
-                will_idle_no_done = (not only_done) and idle_streaks[key] >= 3
-                if will_restart or will_idle_no_done:
-                    final_ok, final_state = _safe_check_done(dp_by_key[key], cid, slot)
-                    if final_ok:
-                        done_ok, done_state = final_ok, final_state
-                        done_by_key[key] = (done_ok, done_state)
-
-            restarted_this_tick = False
-            if (not done_ok) and restart_fn is not None and (
-                restart_reason in (EVENT_LOOP_SIGNATURE, EVENT_BLAST_QUARANTINE)
-                or ((not only_done) and idle_streaks[key] >= 3)
-            ):
-                reason = restart_reason or "IDLE_NO_DONE"
-                ctrl = _get_pivot_controller(slot, cid)
-                if ctrl.state not in (PivotState.COMMITTED, PivotState.ESCALATED):
-                    pivot_evt = build_typed_pivot_event(
-                        reason,
-                        source_id=f"{slot}:{cid}",
-                        evidence={"slot": slot, "conversation_id": cid, "reason": reason},
-                        reason=reason,
-                    )
-                    r_evt_holder: list[dict[str, Any]] = []
-
-                    def _run_restart_for_pivot() -> tuple[bool, str, tuple[str, ...]]:
-                        evt = attempt_one_for_one_restart(e, reason=reason, budget=budget, restart_fn=restart_fn)
-                        r_evt_holder.append(evt)
-                        if evt["event"] == EVENT_RESTART_TRIGGERED:
-                            new_id = str(evt.get("conversation_id") or e.get("conversation_id") or "")
-                            return (
-                                True,
-                                f"restart-{slot}-{new_id or cid}",
-                                (f"restart:{reason}", f"track:{new_id or cid}"),
-                            )
-                        return (False, f"restart-failed-{slot}-{cid}", ())
-
-                    route_supervisor_pivot(ctrl, pivot_evt, restart_fn=_run_restart_for_pivot)
-                    if r_evt_holder:
-                        r_evt = r_evt_holder[0]
-                        _emit(r_evt)
-                        if r_evt["event"] == EVENT_RESTART_TRIGGERED:
-                            record_supervisor_outcome(
-                                cal_store,
-                                evaluator_id=f"org_bus_supervisor:{slot or cid}",
-                                raw_output=EVENT_RESTART_TRIGGERED,
-                                confidence=0.85,
-                                outcome=OutcomeLabel.TP,
-                                metadata={"slot": slot, "conversation_id": e["conversation_id"], "reason": reason},
-                            )
-                            restarted_this_tick = True
-                            old_key = key
-                            old_dp = dp_by_key.pop(old_key, None)
-                            done_by_key.pop(old_key, None)
-                            seen_running.pop(old_key, None)
-                            idle_streaks.pop(old_key, None)
-                            last_progress.pop(old_key, None)
-                            last_subtree_progress.pop(old_key, None)
-                            prev_subtree_watermarks.pop(old_key, None)
-                            restarted_tx_watermarks.pop(old_key, None)
-                            cid = e["conversation_id"]
-                            key = (slot, cid)
-                            # Allocate a fresh controller for the replacement CID so subsequent
-                            # restarts within max_restarts are not blocked by the prior COMMITTED FSM.
-                            controllers[f"{slot}:{cid}"] = PivotController(bounds=effective_bounds)
-                            dp_by_key[key] = _resolve_done_sentinel_path(e) if old_dp is None else old_dp
-                            done_by_key[key] = (False, "missing")
-                            seen_running[key] = False
-                            idle_streaks[key] = 0
-                            last_progress[key] = now_t
-                            if reason == EVENT_LOOP_SIGNATURE and tx_paths:
-                                restarted_tx_watermarks[key] = _tx_snapshot(tx_paths)
-                        elif r_evt["event"] == EVENT_RESTART_EXHAUSTED:
-                            record_supervisor_outcome(
-                                cal_store,
-                                evaluator_id=f"org_bus_supervisor:{slot or cid}",
-                                raw_output=EVENT_RESTART_EXHAUSTED,
-                                confidence=0.9,
-                                outcome=OutcomeLabel.FP,
-                                metadata={"slot": slot, "conversation_id": cid, "reason": reason},
-                            )
-
-            if done_ok:
-                finished_count += 1
-                tag = "DONE"
-                _record_done_outcome(slot, cid)
-                if key not in settled_keys:
-                    settled_keys.add(key)
-                    newly_settled.append((slot, cid, tag))
-            elif restarted_this_tick:
-                tag = "restarted"
-            elif (not only_done) and idle_streaks[key] >= 3:
-                finished_count += 1
-                tag = "IDLE_NO_DONE"
-                if key not in recorded_idle_keys:
-                    recorded_idle_keys.add(key)
-                    record_supervisor_outcome(
-                        cal_store,
-                        evaluator_id=f"org_bus_supervisor:{slot or cid}",
-                        raw_output="IDLE_NO_DONE",
-                        confidence=0.8,
-                        outcome=OutcomeLabel.FN,
-                        metadata={"slot": slot, "conversation_id": cid, "done_state": done_state},
-                    )
-                if key not in settled_keys:
-                    settled_keys.add(key)
-                    newly_settled.append((slot, cid, tag))
-                idle_no_done.append((slot, cid, done_state))
-            else:
-                if done_state == "STALE_DONE" or done_state.startswith("INVALID_DONE"):
-                    tag = done_state
-                elif background_task_busy:
-                    tag = "bg_task_active"
-                elif swarm_busy:
-                    tag = "swarm_active"
-                elif children_busy:
-                    tag = "children_active"
-                else:
-                    tag = "working"
-            parts.append(f"{slot}:{st}/{tag}")
-
-        # Reconcile any entries that flipped to DONE mid-RPC during a later entry's RPC.
-        for e_fin in entries:
-            k_fin = (e_fin["slot"], e_fin["conversation_id"])
-            if done_by_key[k_fin][0] and k_fin not in settled_keys:
-                settled_keys.add(k_fin)
-                newly_settled.append((e_fin["slot"], e_fin["conversation_id"], "DONE"))
-        idle_no_done = [item for item in idle_no_done if not done_by_key.get((item[0], item[1]), (False, ""))[0]]
-        finished_count = len(settled_keys)
-
-        line = " | ".join(parts)
-        if line != last_line:
-            print(f"[{elapsed:6.1f}s] {line}", flush=True)
-            last_line = line
-
-        def _build_wake_payload(settled_items: list[tuple[str, str, str]]) -> dict[str, Any]:
-            outcomes: list[dict[str, Any]] = []
-            for s_slot, s_cid, s_tag in settled_items:
-                dp = dp_by_key.get((s_slot, s_cid))
-                ddata = _read_json_dict_quiet(dp) if dp is not None else None
-                if ddata is not None:
-                    cls = classify_terminal_status(ddata.get("status"), ddata)
-                else:
-                    cls = classify_terminal_status("completed" if s_tag == "DONE" else "failed", None)
-                outcomes.append({
-                    "slot": s_slot,
-                    "conversation_id": s_cid,
-                    "tag": s_tag,
-                    "terminal_status": cls["terminal_status"],
-                    "outcome_kind": cls["outcome_kind"],
-                    "status_normalized_from": cls["status_normalized_from"],
-                    "summary": cls["summary"],
-                })
-            all_success = bool(outcomes) and all(o["outcome_kind"] == "success" for o in outcomes)
-            return {
-                "all_success": all_success,
-                "outcomes": outcomes,
-            }
-
-        if args.wake_mode == "all" and finished_count == len(entries):
-            _persist_watch_status("settled")
-            if idle_no_done:
-                print(f"[WAKE_ALL_INCOMPLETE] Settled with idle_no_done={idle_no_done} all={newly_settled}", flush=True)
-                return 3
-            wake_payload = _build_wake_payload(newly_settled)
-            if wake_payload["all_success"]:
-                print(f"[WAKE_ALL_COMPLETE] All {len(entries)} conversations verified DONE: {newly_settled}", flush=True)
-            else:
-                print(f"[WAKE_ALL_SETTLED] All {len(entries)} conversations settled (non-success outcomes present): {newly_settled}", flush=True)
-            print(f"[WAKE_PAYLOAD] {json.dumps(wake_payload, sort_keys=True)}", flush=True)
-            return 0
-        if args.wake_mode == "any" and newly_settled:
-            _persist_watch_status("settled")
-            wake_payload = _build_wake_payload(newly_settled)
-            print(f"[WAKE_ANY] Settled: {newly_settled}", flush=True)
-            print(f"[WAKE_PAYLOAD] {json.dumps(wake_payload, sort_keys=True)}", flush=True)
-            return 0
-        if elapsed >= args.max_wait:
-            record_supervisor_outcome(
-                cal_store,
-                evaluator_id="org_bus_supervisor:watch",
-                raw_output="TIMEOUT",
-                confidence=0.9,
-                outcome=OutcomeLabel.FN,
-                metadata={
-                    "max_wait": args.max_wait,
-                    "finished_count": finished_count,
-                    "entry_count": len(entries),
-                },
-            )
-            print(f"[TIMEOUT] Reached max_wait={args.max_wait}s ({finished_count}/{len(entries)} settled)", flush=True)
-            return 2
-        if stalled_subtrees:
-            for sevt in stalled_subtrees:
-                _emit(sevt)
-                print(f"[STALL_SUBTREE] {json.dumps(sevt['data'], sort_keys=True)}", flush=True)
+                    print(f"[WAKE_ALL_SETTLED] All {len(entries)} conversations settled (non-success outcomes present): {newly_settled}", flush=True)
+                print(f"[WAKE_PAYLOAD] {json.dumps(wake_payload, sort_keys=True)}", flush=True)
+                return 0
+            if args.wake_mode == "any" and newly_settled:
+                _persist_watch_status("settled")
+                wake_payload = _build_wake_payload(newly_settled)
+                print(f"[WAKE_ANY] Settled: {newly_settled}", flush=True)
+                print(f"[WAKE_PAYLOAD] {json.dumps(wake_payload, sort_keys=True)}", flush=True)
+                return 0
+            if elapsed >= args.max_wait:
                 record_supervisor_outcome(
                     cal_store,
-                    evaluator_id=f"org_bus_supervisor:{sevt['slot'] or sevt['conversation_id']}",
-                    raw_output=EVENT_STALL_SUBTREE,
-                    confidence=0.95,
-                    outcome=OutcomeLabel.TP,
-                    metadata=dict(sevt["data"]),
+                    evaluator_id="org_bus_supervisor:watch",
+                    raw_output="TIMEOUT",
+                    confidence=0.9,
+                    outcome=OutcomeLabel.FN,
+                    metadata={
+                        "max_wait": args.max_wait,
+                        "finished_count": finished_count,
+                        "entry_count": len(entries),
+                    },
                 )
-            _persist_watch_status("stalled")
-            print(f"[WAKE_STALL_SUBTREE] {json.dumps([s['data'] for s in stalled_subtrees], sort_keys=True)}", flush=True)
-            return 4
-        if heartbeat_sec > 0.0 and (now_t - last_heartbeat_ts) >= heartbeat_sec:
-            hb_elapsed = now_t - t0
-            print(f"[HEARTBEAT] elapsed={hb_elapsed:.1f}s watching={len(entries)}", flush=True)
-            last_heartbeat_ts = now_t
-        _sleep(args.interval)
+                print(f"[TIMEOUT] Reached max_wait={args.max_wait}s ({finished_count}/{len(entries)} settled)", flush=True)
+                return 2
+            if stalled_subtrees:
+                for sevt in stalled_subtrees:
+                    _emit(sevt)
+                    print(f"[STALL_SUBTREE] {json.dumps(sevt['data'], sort_keys=True)}", flush=True)
+                    record_supervisor_outcome(
+                        cal_store,
+                        evaluator_id=f"org_bus_supervisor:{sevt['slot'] or sevt['conversation_id']}",
+                        raw_output=EVENT_STALL_SUBTREE,
+                        confidence=0.95,
+                        outcome=OutcomeLabel.TP,
+                        metadata=dict(sevt["data"]),
+                    )
+                _persist_watch_status("stalled")
+                print(f"[WAKE_STALL_SUBTREE] {json.dumps([s['data'] for s in stalled_subtrees], sort_keys=True)}", flush=True)
+                return 4
+            if heartbeat_sec > 0.0 and (now_t - last_heartbeat_ts) >= heartbeat_sec:
+                hb_elapsed = now_t - t0
+                print(f"[HEARTBEAT] elapsed={hb_elapsed:.1f}s watching={len(entries)}", flush=True)
+                last_heartbeat_ts = now_t
+            _sleep(args.interval)
+    finally:
+        if not terminal_status_persisted:
+            _deregister_watch()
+
+
+_ACTIVE_WATCH_STATUSES = ("active", "pending", "armed", "")
+
+
+def _is_pid_alive(pid: Any) -> bool:
+    """Cross-platform pure-stdlib check for whether a numeric PID is alive."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        ERROR_ACCESS_DENIED = 5
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+            kernel32.GetExitCodeProcess.restype = ctypes.c_int
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = ctypes.c_int
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return ctypes.get_last_error() == ERROR_ACCESS_DENIED
+            try:
+                exit_code = ctypes.c_ulong(0)
+                ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+                return bool(ok and exit_code.value == STILL_ACTIVE)
+            finally:
+                kernel32.CloseHandle(handle)
+        except (OSError, OverflowError, ValueError):
+            return False
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _prune_dead_watches_map(
+    watches_map: dict[str, Any],
+    *,
+    keep_watch_id: str = "",
+    legacy_ttl_s: float = 1800.0,
+    now_ts: float | None = None,
+) -> bool:
+    """Remove dead-PID or expired legacy active entries from watches_map in place."""
+    ref_now = time.time() if now_ts is None else float(now_ts)
+    stale_ids: list[str] = []
+    for wid, rec in watches_map.items():
+        if keep_watch_id and wid == keep_watch_id:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        status = str(rec.get("status") or "").strip().lower()
+        if status not in _ACTIVE_WATCH_STATUSES:
+            continue
+        if "pid" in rec:
+            if not _is_pid_alive(rec.get("pid")):
+                stale_ids.append(wid)
+        else:
+            ts = _parse_iso_utc_ts(rec.get("updated_utc") or rec.get("created_utc"))
+            if ts is not None and (ref_now - ts) > legacy_ttl_s:
+                stale_ids.append(wid)
+    for wid in stale_ids:
+        watches_map.pop(wid, None)
+    return bool(stale_ids)
 
 
 def _parse_iso_utc_ts(raw: Any) -> float | None:
@@ -3863,7 +3962,7 @@ def restore_persisted_watches(
         if not isinstance(watches_map, dict):
             return receipt
 
-        dirty = False
+        dirty = _prune_dead_watches_map(watches_map, now_ts=now_ts)
         for watch_id, watch_rec in watches_map.items():
             if not isinstance(watch_rec, dict):
                 continue

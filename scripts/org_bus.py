@@ -2480,6 +2480,11 @@ def _make_reservation_record(
     slot: str,
     owned_globs: list[str],
     ticket_issue: str = "",
+    level: str = "",
+    parent_conversation_id: str = "",
+    parent_issue: str = "",
+    output_dir: str = "",
+    done_sentinel: str = "",
     now: datetime | None = None,
     base_entry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -2509,6 +2514,16 @@ def _make_reservation_record(
         "reserve_expires_utc": exp_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "reservation_token": uuid.uuid4().hex,
     })
+    for k, v in (
+        ("level", level),
+        ("parent_conversation_id", parent_conversation_id),
+        ("parent_issue", parent_issue),
+        ("output_dir", output_dir),
+        ("done_sentinel", done_sentinel),
+    ):
+        sv = str(v or "").strip()
+        if sv:
+            rec[k] = sv
     return rec
 
 
@@ -2547,6 +2562,55 @@ def _remove_reservation_by_token_locked(reg_path: pathlib.Path, reservation_toke
             _atomic_write_json(reg_path, loaded)
 
 
+def _entry_has_settled_done(entry: dict[str, Any]) -> bool:
+    """Return True when an entry's DONE.json exists on disk with a valid terminal status matching its identity."""
+    if not isinstance(entry, dict):
+        return False
+    raw_done = str(entry.get("done_sentinel") or "").strip()
+    if raw_done:
+        done_path: pathlib.Path | None = pathlib.Path(raw_done)
+    else:
+        raw_out = str(entry.get("output_dir") or "").strip()
+        done_path = (pathlib.Path(raw_out) / "DONE.json") if raw_out else None
+    if done_path is None or not done_path.is_file():
+        return False
+    done_data = _read_json_dict_quiet(done_path)
+    if not done_data:
+        return False
+    status = str(done_data.get("status") or "").strip().lower()
+    if status not in VALID_DONE_STATUSES:
+        return False
+    entry_cid = str(entry.get("conversation_id") or "").strip()
+    if entry_cid:
+        return str(done_data.get("conversation_id") or "").strip() == entry_cid
+    entry_slot = str(entry.get("slot") or "").strip()
+    if entry_slot:
+        return str(done_data.get("slot") or "").strip() == entry_slot
+    return True
+
+
+def _can_share_l3_parent_ticket(
+    existing_entry: dict[str, Any],
+    candidate_entry: dict[str, Any],
+) -> bool:
+    """Return True only when two explicit L3 entries may share a parent ticket in the same registry."""
+    if not isinstance(existing_entry, dict) or not isinstance(candidate_entry, dict):
+        return False
+    ex_lvl = str(existing_entry.get("level") or existing_entry.get("pcp_level") or "").strip().lower()
+    ca_lvl = str(candidate_entry.get("level") or candidate_entry.get("pcp_level") or "").strip().lower()
+    if ex_lvl != "l3" or ca_lvl != "l3":
+        return False
+    ex_pcid = str(existing_entry.get("parent_conversation_id") or existing_entry.get("parent_cid") or "").strip()
+    ca_pcid = str(candidate_entry.get("parent_conversation_id") or candidate_entry.get("parent_cid") or "").strip()
+    if ex_pcid and ca_pcid:
+        return ex_pcid == ca_pcid
+    ex_pissue = str(existing_entry.get("parent_issue") or "").strip().lstrip("#").strip()
+    ca_pissue = str(candidate_entry.get("parent_issue") or "").strip().lstrip("#").strip()
+    if ex_pissue and ca_pissue:
+        return ex_pissue == ca_pissue
+    return True
+
+
 def _validate_reservation_conflicts(
     existing_entries: list[dict[str, Any]],
     candidate_entries: list[dict[str, Any]],
@@ -2561,19 +2625,21 @@ def _validate_reservation_conflicts(
         status = str(e.get("status") or "").strip().lower()
         if status in TERMINAL_SHIFT_STATUSES:
             continue
+        if status != "reserving" and _entry_has_settled_done(e):
+            continue
         if status != "reserving" and not e.get("conversation_id") and status not in ("launched", "running", "active"):
             continue
         active_existing.append(_expand_entry_ownership_for_conflict(e))
 
     seen_slots: dict[str, str] = {}
-    seen_tickets: dict[str, str] = {}
+    seen_tickets: dict[str, list[dict[str, Any]]] = {}
     for e in active_existing:
         slot = str(e.get("slot") or "<unnamed>").strip()
         status = str(e.get("status") or "").strip().lower()
         seen_slots[slot] = status
-        tk = str(e.get("ticket_issue") or "").strip()
+        tk = str(e.get("ticket_issue") or "").strip().lstrip("#").strip()
         if tk:
-            seen_tickets[tk] = slot
+            seen_tickets.setdefault(tk, []).append(e)
 
     cand_slots: set[str] = set()
     for c in candidate_entries:
@@ -2591,15 +2657,16 @@ def _validate_reservation_conflicts(
                 raise ValueError(
                     f"Slot {slot!r} is already active (status={ex_status or 'launched'!r})."
                 )
-        tk = str(c.get("ticket_issue") or "").strip()
+        tk = str(c.get("ticket_issue") or "").strip().lstrip("#").strip()
         if tk:
-            holder = seen_tickets.get(tk)
-            if holder is not None and holder != slot:
-                raise ValueError(
-                    f"Ticket issue #{tk} is already bound to active/reserving slot {holder!r} "
-                    f"(cannot also bind slot {slot!r})."
-                )
-            seen_tickets[tk] = slot
+            for holder_entry in seen_tickets.get(tk, []):
+                h_slot = str(holder_entry.get("slot") or "<unnamed>").strip()
+                if h_slot != slot and not _can_share_l3_parent_ticket(holder_entry, c):
+                    raise ValueError(
+                        f"Ticket issue #{tk} is already bound to active/reserving slot {h_slot!r} "
+                        f"(cannot also bind slot {slot!r})."
+                    )
+            seen_tickets.setdefault(tk, []).append(c)
 
     assert_no_owned_glob_overlaps(
         active_existing + list(candidate_entries),
@@ -3857,6 +3924,26 @@ def cmd_launch(args: argparse.Namespace) -> int:
                             hint="Use repo-relative POSIX globs (no absolute paths or '..').",
                         ) from exc
                 cand_entry["status"] = "reserving"
+                if not str(cand_entry.get("level") or "").strip():
+                    _inf_lvl, _ = _infer_level_and_role(
+                        slot=str(cand_entry.get("slot") or ""),
+                        tags=list(cand_entry.get("tags") or []),
+                        title=str(cand_entry.get("title") or ""),
+                    )
+                    cand_entry["level"] = _format_level_display(normalize_bus_level(_inf_lvl))
+                if not str(cand_entry.get("parent_conversation_id") or cand_entry.get("parent_cid") or "").strip():
+                    _snap_pcid = str(
+                        cli_parent_cid
+                        or snap_manifest.get("parent_conversation_id")
+                        or snap_manifest.get("parent_cid")
+                        or ""
+                    ).strip()
+                    if _snap_pcid:
+                        cand_entry["parent_conversation_id"] = _snap_pcid
+                if not str(cand_entry.get("parent_issue") or "").strip():
+                    _snap_pi = str(snap_manifest.get("parent_issue") or "").strip()
+                    if _snap_pi:
+                        cand_entry["parent_issue"] = _snap_pi
                 snap_candidates.append(cand_entry)
             _validate_reservation_conflicts(
                 snap_active_existing,
@@ -4070,8 +4157,23 @@ def cmd_launch(args: argparse.Namespace) -> int:
 
                 cand_entry = dict(entry)
                 cand_entry["status"] = "reserving"
+                cand_entry["level"] = pf["pcp_level"]
                 if pf["ticket_val"]:
                     cand_entry["ticket_issue"] = pf["ticket_val"]
+                if pf["parent_issue_val"]:
+                    cand_entry["parent_issue"] = pf["parent_issue_val"]
+                _cand_pcid = str(
+                    cand_entry.get("parent_conversation_id")
+                    or cand_entry.get("parent_cid")
+                    or cli_parent_cid
+                    or manifest.get("parent_conversation_id")
+                    or manifest.get("parent_cid")
+                    or ""
+                ).strip()
+                if _cand_pcid:
+                    cand_entry["parent_conversation_id"] = _cand_pcid
+                if pf["out_dir"]:
+                    cand_entry["output_dir"] = str(pf["out_dir"])
                 candidate_entries.append(cand_entry)
 
                 prepared_lanes.append({
@@ -4151,10 +4253,22 @@ def cmd_launch(args: argparse.Namespace) -> int:
             # Persist pending reservations atomically in original manifest order before releasing lock.
             reserved_convs = list(pruned_convs)
             for lane in prepared_lanes:
+                _res_pcid = str(
+                    lane["entry"].get("parent_conversation_id")
+                    or lane["entry"].get("parent_cid")
+                    or cli_parent_cid
+                    or lane["manifest_parent_cid"]
+                    or ""
+                ).strip()
                 res_rec = _make_reservation_record(
                     slot=lane["entry"]["slot"],
                     owned_globs=list(lane["entry"].get("owned_globs") or []),
                     ticket_issue=lane["ticket_val"],
+                    level=lane["pcp_level"],
+                    parent_conversation_id=_res_pcid,
+                    parent_issue=lane["parent_issue_val"],
+                    output_dir=str(lane["out_dir"]),
+                    done_sentinel=str(lane["entry"].get("done_sentinel") or (lane["out_dir"] / "DONE.json")),
                     now=now_dt,
                     base_entry=lane["original_entry"],
                 )
@@ -4668,6 +4782,7 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
         cwd=resolved_cwd,
     )
 
+    pcp_parent = str(args.parent_cid or _resolve_env_parent_cid()).strip()
     reg_path: pathlib.Path | None = pathlib.Path(args.registry_json).resolve() if args.registry_json else None
     reservation_token = ""
     if reg_path is not None:
@@ -4683,10 +4798,17 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
             convs = _prune_expired_reservations(_safe_list(reg.get("conversations")), now=now_dt)
             candidate_entry: dict[str, Any] = {
                 "slot": args.slot,
+                "level": pcp_level,
                 "owned_globs": list(owned_globs),
                 "ticket_issue": raw_issue,
+                "output_dir": str(out_dir),
+                "done_sentinel": str(out_dir / "DONE.json"),
                 "status": "reserving",
             }
+            if pcp_parent:
+                candidate_entry["parent_conversation_id"] = pcp_parent
+            if parent_issue_val:
+                candidate_entry["parent_issue"] = parent_issue_val
             _validate_reservation_conflicts(
                 convs,
                 [candidate_entry],
@@ -4698,6 +4820,11 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
                 slot=args.slot,
                 owned_globs=owned_globs,
                 ticket_issue=raw_issue,
+                level=pcp_level,
+                parent_conversation_id=pcp_parent,
+                parent_issue=parent_issue_val,
+                output_dir=str(out_dir),
+                done_sentinel=str(out_dir / "DONE.json"),
                 now=now_dt,
             )
             reservation_token = res_rec["reservation_token"]
@@ -4799,11 +4926,11 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
                 pass
 
     # Persist conversation_id into registry_json IMMEDIATELY before shift-card minting (Astra P1 #11!)
-    pcp_parent = str(args.parent_cid or _resolve_env_parent_cid()).strip()
     launch_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     rec: dict[str, Any] = {
         "status": "launched",
         "slot": args.slot,
+        "level": pcp_level,
         "title": args.title,
         "model": used_model or resolved_model,
         "requested_model": resolved_model,
@@ -7310,6 +7437,115 @@ def _is_valid_iso_utc(val: Any) -> bool:
         return False
 
 
+def _is_l3_inherited_parent_ticket(
+    card_data: dict[str, Any],
+    data: dict[str, Any],
+    bound_ticket: str,
+    *,
+    done_path: pathlib.Path | None = None,
+) -> bool:
+    """Return True when an L3 shift inherits its parent's GitHub ticket rather than owning its own."""
+    if card_data.get("no_gh_issue") is True:
+        return False
+    lvl = str(card_data.get("level") or data.get("level") or "").strip().lower()
+    if lvl != "l3":
+        return False
+    norm_ticket = str(bound_ticket or "").strip().lstrip("#").strip()
+    if not norm_ticket:
+        return False
+    if card_data.get("inherited_parent_issue") is True or data.get("inherited_parent_issue") is True:
+        return True
+    for src in (card_data, data):
+        pi = str(src.get("parent_issue") or "").strip().lstrip("#").strip()
+        if pi and pi == norm_ticket:
+            return True
+    parent_cid = str(
+        card_data.get("parent_conversation_id")
+        or card_data.get("parent_cid")
+        or data.get("parent_conversation_id")
+        or ""
+    ).strip()
+    safe_parent_cid = (
+        parent_cid
+        if parent_cid and pathlib.Path(parent_cid).name == parent_cid and parent_cid not in (".", "..")
+        else ""
+    )
+    self_card = (done_path.parent / "pcp_card.json") if done_path is not None else None
+    seen_paths: set[str] = set()
+
+    def _matches_parent_card(cand_path: pathlib.Path) -> bool:
+        try:
+            key = os.path.normcase(str(cand_path.resolve()))
+        except OSError:
+            key = os.path.normcase(str(cand_path))
+        if key in seen_paths:
+            return False
+        seen_paths.add(key)
+        if self_card is not None:
+            try:
+                if cand_path.resolve() == self_card.resolve():
+                    return False
+            except OSError:
+                pass
+        if not cand_path.is_file():
+            return False
+        pcard = _read_json_dict_quiet(cand_path)
+        if not pcard:
+            return False
+        if parent_cid:
+            if str(pcard.get("conversation_id") or "").strip() != parent_cid:
+                return False
+        else:
+            plvl = str(pcard.get("level") or "").strip().lower()
+            if plvl not in ("l0", "l1", "l2"):
+                return False
+        p_ticket = str(pcard.get("ticket_issue") or "").strip().lstrip("#").strip()
+        return bool(p_ticket and p_ticket == norm_ticket)
+
+    if done_path is not None and _matches_parent_card(done_path.parent.parent / "pcp_card.json"):
+        return True
+
+    if safe_parent_cid:
+        shift_candidates: list[pathlib.Path] = []
+        ws_root_str = str(card_data.get("workspace_root") or "").strip()
+        ws_root_path: pathlib.Path | None = pathlib.Path(ws_root_str) if ws_root_str else None
+        if done_path is not None:
+            try:
+                for anc in done_path.resolve().parents:
+                    shift_candidates.append(anc / ".ops" / "shifts" / f"{safe_parent_cid}.json")
+            except OSError:
+                pass
+        if ws_root_path is not None:
+            shift_candidates.append(ws_root_path / ".ops" / "shifts" / f"{safe_parent_cid}.json")
+        for cand in shift_candidates:
+            if _matches_parent_card(cand):
+                return True
+        extra_candidates: list[pathlib.Path] = []
+        if ws_root_path is not None:
+            try:
+                sdir = _resolve_shifts_dir_for_manifest({}, repo_root=ws_root_str)
+                if sdir is not None:
+                    extra_candidates.append(sdir / f"{safe_parent_cid}.json")
+            except Exception:
+                pass
+            try:
+                primary_root = _resolve_primary_repo_root(ws_root_path)
+                if primary_root is not None:
+                    extra_candidates.append(primary_root / ".ops" / "shifts" / f"{safe_parent_cid}.json")
+            except Exception:
+                pass
+        try:
+            central_sdir = pcp_engine.resolve_shifts_dir(ws_root=ws_root_path)
+            if central_sdir is not None:
+                extra_candidates.append(central_sdir / f"{safe_parent_cid}.json")
+        except Exception:
+            pass
+        for cand in extra_candidates:
+            if _matches_parent_card(cand):
+                return True
+    return False
+
+
 def validate_json_packet(
     path: pathlib.Path,
     kind: str,
@@ -7332,6 +7568,26 @@ def validate_json_packet(
     tolerate_sentinel = kind != "handoff" and not enforce_strict and tolerate_non_strict_sentinel
     sibling_deliv = path.parent / "deliverable.md"
     has_sibling_deliv = tolerate_sentinel and sibling_deliv.is_file() and sibling_deliv.stat().st_size > 0
+    sibling_card = path.parent / "pcp_card.json"
+    card_data: dict[str, Any] = {}
+    bound_ticket = ""
+    inherited_l3_parent_ticket = False
+    if kind != "handoff" and sibling_card.is_file():
+        try:
+            loaded_card = json.loads(sibling_card.read_text(encoding="utf-8-sig"))
+            card_data = loaded_card if isinstance(loaded_card, dict) else {}
+        except Exception:
+            card_data = {}
+        if card_data.get("no_gh_issue") is True:
+            bound_ticket = ""
+        else:
+            bound_ticket = str(card_data.get("ticket_issue") or card_data.get("epic_issue") or "").strip()
+        inherited_l3_parent_ticket = _is_l3_inherited_parent_ticket(
+            card_data,
+            data,
+            bound_ticket,
+            done_path=path,
+        )
     if kind == "handoff":
         req = REQUIRED_HANDOFF_KEYS
     else:
@@ -7341,6 +7597,8 @@ def validate_json_packet(
             if tolerate_sentinel and k == "completed_utc":
                 continue
             if tolerate_sentinel and k == "deliverable_path" and has_sibling_deliv:
+                continue
+            if kind != "handoff" and k == "gh_issue_updated" and inherited_l3_parent_ticket:
                 continue
             errs.append(f"missing_required_key:{k}")
     if kind == "handoff":
@@ -7369,7 +7627,13 @@ def validate_json_packet(
                 continue
             if not _is_nonempty_str(data.get(k)):
                 errs.append(f"invalid_or_empty_string:{k}")
-        if enforce_strict and not isinstance(data.get("gh_issue_updated"), bool):
+        if enforce_strict:
+            if inherited_l3_parent_ticket:
+                if "gh_issue_updated" in data and not isinstance(data.get("gh_issue_updated"), bool):
+                    errs.append("invalid_or_non_bool:gh_issue_updated")
+            elif not isinstance(data.get("gh_issue_updated"), bool):
+                errs.append("invalid_or_non_bool:gh_issue_updated")
+        elif inherited_l3_parent_ticket and "gh_issue_updated" in data and not isinstance(data.get("gh_issue_updated"), bool):
             errs.append("invalid_or_non_bool:gh_issue_updated")
         if str(data.get("status") or "").strip().lower() not in VALID_DONE_STATUSES:
             errs.append(f"invalid_done_status:{data.get('status')!r}")
@@ -7388,13 +7652,7 @@ def validate_json_packet(
         errs.extend(_validate_honesty_fields(data))
         errs.extend(_validate_l3_telemetry_fields(data))
         # Mechanical GitHub Board closeout gate & card identity guard when sibling pcp_card.json exists
-        sibling_card = path.parent / "pcp_card.json"
         if sibling_card.is_file():
-            try:
-                loaded_card = json.loads(sibling_card.read_text(encoding="utf-8-sig"))
-                card_data = loaded_card if isinstance(loaded_card, dict) else {}
-            except Exception:
-                card_data = {}
             card_cid = str(card_data.get("conversation_id") or "").strip()
             if card_cid and not expected_cid and str(data.get("conversation_id") or "") != card_cid:
                 errs.append(
@@ -7405,11 +7663,7 @@ def validate_json_packet(
                 errs.append(
                     f"slot_mismatch:got={data.get('slot')!r},expected={card_slot!r},source=pcp_card"
                 )
-            if card_data.get("no_gh_issue") is True:
-                bound_ticket = ""
-            else:
-                bound_ticket = str(card_data.get("ticket_issue") or card_data.get("epic_issue") or "").strip()
-            if bound_ticket and data.get("gh_issue_updated") is not True:
+            if bound_ticket and not inherited_l3_parent_ticket and data.get("gh_issue_updated") is not True:
                 errs.append(
                     f"missing_gh_issue_sync:run `fractalpus board transition --issue {bound_ticket} ...` "
                     "and set `\"gh_issue_updated\": true` in DONE.json"
@@ -8458,7 +8712,7 @@ def main() -> int:
     p_one = sub.add_parser("launch-one", allow_abbrev=False)
     p_one.add_argument("--slot", required=True)
     p_one.add_argument("--title", required=True)
-    p_one.add_argument("--model", default="", help="Model slug; defaults from .ops/fractalpus.json / level tier (L0=neon-high, L1=neon-medium, L2=helium-high, L3=helium-medium, worker=helium-medium)")
+    p_one.add_argument("--model", default="", help="Model slug; defaults from fractalpus.config.json / .ops/fractalpus.json tier routing")
     p_one.add_argument("--tags", default="")
     p_one.add_argument("--brief-file", required=True)
     p_one.add_argument("--output-dir", default="", help="Child-writable output directory (defaults to .ops/shifts/<slot>/ or ops_runtime_dir/runs/<slot>/)")
@@ -8494,7 +8748,7 @@ def main() -> int:
     p_sniper = sub.add_parser("launch-sniper", allow_abbrev=False, help=f"Launch a direct <={DEFAULT_SNIPER_MAX_FILES}-file L2 sniper hotfix conversation (configurable via topology.sniper_max_files; delegates to launch-one)")
     p_sniper.add_argument("--slot", required=True)
     p_sniper.add_argument("--title", required=True)
-    p_sniper.add_argument("--model", default="", help="Model slug; defaults from .ops/fractalpus.json (L2=helium-high)")
+    p_sniper.add_argument("--model", default="", help="Model slug; defaults from fractalpus.config.json / .ops/fractalpus.json tier routing")
     p_sniper.add_argument("--tags", default="l2,sniper")
     p_sniper.add_argument("--brief-file", required=True)
     p_sniper.add_argument("--output-dir", default="", help="Child-writable output directory (defaults to .ops/shifts/<slot>/ or ops_runtime_dir/runs/<slot>/)")

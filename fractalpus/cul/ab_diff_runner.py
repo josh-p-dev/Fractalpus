@@ -1211,12 +1211,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     except Exception as exc:
-        err_payload = {
+        err_payload: dict[str, Any] = {
             "ok": False,
             "verdict": "FAIL",
             "error": _classify_cli_error(exc),
             "detail": str(exc),
         }
+        filename = getattr(exc, "filename", None)
+        if filename is not None:
+            err_payload["path"] = str(filename)
         if args.json:
             print(json.dumps(err_payload))
         else:
@@ -1247,3 +1250,7 @@ __all__ = [
     "main",
     "run_ab_diff",
 ]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

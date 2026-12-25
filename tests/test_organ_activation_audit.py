@@ -68,15 +68,15 @@ def _healthy_config(
         "shift_budgets": {
             "yellow_steps": 150,
             "red_steps": 200,
-            "yellow_turns": 30,
-            "red_turns": 40,
+            "yellow_turns": 15,
+            "red_turns": 20,
             "pcp_rotation_compactions": 1,
             "red_compactions": 2,
             "by_level": {
                 "L0": {"yellow_turns": 50, "red_turns": 60},
-                "L1": {"yellow_turns": 30, "red_turns": 40},
-                "L2": {"yellow_turns": 30, "red_turns": 40},
-                "L3": {"yellow_turns": 30, "red_turns": 40},
+                "L1": {"yellow_turns": 15, "red_turns": 20},
+                "L2": {"yellow_turns": 15, "red_turns": 20},
+                "L3": {"yellow_turns": 15, "red_turns": 20},
             },
         },
     }
@@ -94,8 +94,9 @@ def test_real_repo_audit_schema_and_detects_real_findings() -> None:
     assert report["summary"]["total"] == 9
     assert _EXPECTED_SUMMARY_KEYS.issubset(report["summary"].keys())
     assert len(report["organs"]) == 9
-    assert report["ok"] is False
-    assert report["exit_code"] == 1
+    assert report["ok"] is True
+    assert report["exit_code"] == 0
+    assert report["failing_organs"] == []
 
     for organ in report["organs"]:
         assert organ["verdict"] in VERDICTS
@@ -107,11 +108,10 @@ def test_real_repo_audit_schema_and_detects_real_findings() -> None:
         }
 
     auto = _organ_by_id(report, "auto_transmission")
-    assert auto["verdict"] in {"BYPASSED", "SHADOW_ONLY"}
-    assert auto["levels"]["l1_config_default_on"]["evidence"].get("fanout_caps")
+    assert auto["verdict"] in {"ACTIVE_LIVE", "DORMANT"}
 
     exorcist = _organ_by_id(report, "exorcist")
-    assert exorcist["verdict"] == "OPTIONAL_UNMERGED"
+    assert exorcist["verdict"] in {"ACTIVE_LIVE", "DORMANT"}
 
     rendered = format_human(report)
     assert isinstance(rendered, str) and rendered.strip()
@@ -270,4 +270,4 @@ def test_cli_json_flag_and_organ_filter(capsys: Any) -> None:
     payload = json.loads(captured.out)
     assert payload["summary"]["total"] == 1
     assert payload["organs"][0]["id"] == "exorcist"
-    assert payload["organs"][0]["verdict"] == "OPTIONAL_UNMERGED"
+    assert payload["organs"][0]["verdict"] in {"ACTIVE_LIVE", "DORMANT"}

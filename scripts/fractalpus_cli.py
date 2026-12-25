@@ -67,12 +67,7 @@ _FALLBACK_DEFAULT_CONFIG: dict[str, Any] = {
         ],
         "allowed_peer_sniper_models": ["gpt-6.3-astra"],
         "aliases": {},
-        "role_overrides": {
-            "chief_of_staff": "worker",
-            "researcher": "worker",
-            "skeptic": "worker",
-            "verifier": "worker",
-        },
+        "role_overrides": {},
     },
     "banned_models": {
         "universal_substrings": [
@@ -88,27 +83,39 @@ _FALLBACK_DEFAULT_CONFIG: dict[str, Any] = {
         "child_only_substrings": [],
     },
     "shift_budgets": {
-        "yellow_steps": 160,
-        "red_steps": 280,
-        "yellow_turns": 150,
-        "red_turns": 240,
-        "yellow_context_pct": 0.65,
-        "red_context_pct": 0.85,
+        "yellow_steps": 75,
+        "red_steps": 100,
+        "yellow_turns": 15,
+        "red_turns": 20,
+        "yellow_context_pct": 0.25,
+        "red_context_pct": 0.4,
         "context_window_tokens": 1_000_000,
-        "yellow_age_hours": 4.0,
-        "red_age_hours": 8.0,
-        "yellow_transcript_mb": 4.0,
-        "red_transcript_mb": 10.0,
-        "pcp_rotation_compactions": 2,
-        "red_compactions": 4,
+        "yellow_age_hours": 1.0,
+        "red_age_hours": 2.0,
+        "yellow_transcript_mb": 1.0,
+        "red_transcript_mb": 2.5,
+        "pcp_rotation_compactions": 1,
+        "red_compactions": 2,
         "max_pcp_chars": 8192,
         "max_single_pin_chars": 400,
         "max_pins_block_chars": 1600,
         "max_current_chars": 4096,
         "by_level": {
             "L0": {
-                "yellow_turns": 300,
-                "red_turns": 450,
+                "yellow_turns": 50,
+                "red_turns": 60,
+            },
+            "L1": {
+                "yellow_turns": 15,
+                "red_turns": 20,
+            },
+            "L2": {
+                "yellow_turns": 15,
+                "red_turns": 20,
+            },
+            "L3": {
+                "yellow_turns": 15,
+                "red_turns": 20,
             },
         },
     },
@@ -1561,17 +1568,30 @@ def cmd_init(args: argparse.Namespace) -> int:
                 return 1
             local_payload = _deep_merge(existing_local, local_patch)
         _atomic_write_json(local_target, local_payload)
-        gitignore_path = repo_dir / ".gitignore"
-        existing_gi = gitignore_path.read_text(encoding="utf-8") if gitignore_path.is_file() else ""
-        gi_entries = {
-            ln.strip()
-            for ln in existing_gi.splitlines()
-            if ln.strip() and not ln.strip().startswith("#")
-        }
-        if not gi_entries.intersection({".ops/fractalpus.local.json", "/.ops/fractalpus.local.json", ".ops/"}):
-            prefix = "" if (not existing_gi or existing_gi.endswith("\n")) else "\n"
-            _atomic_write_text(gitignore_path, existing_gi + prefix + ".ops/fractalpus.local.json\n")
         print(f"wrote {local_target} (machine-local override; ensure *.local.json is gitignored)")
+
+    # 1c. Always ensure .gitignore covers privacy patterns (.env, *.local.json)
+    # and .ops/fractalpus.local.json when machine-local paths are configured.
+    gitignore_path = repo_dir / ".gitignore"
+    existing_gi = gitignore_path.read_text(encoding="utf-8") if gitignore_path.is_file() else ""
+    gi_entries = {
+        ln.strip()
+        for ln in existing_gi.splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    }
+    gi_additions: list[str] = []
+    for required_pat in (".env", "*.local.json"):
+        if required_pat not in gi_entries and required_pat not in existing_gi:
+            gi_additions.append(required_pat)
+    if ".ops/" not in existing_gi and ".ops/captures/" not in existing_gi:
+        gi_additions.append(".ops/captures/")
+    if local_paths and not gi_entries.intersection(
+        {".ops/fractalpus.local.json", "/.ops/fractalpus.local.json", ".ops/"}
+    ):
+        gi_additions.append(".ops/fractalpus.local.json")
+    if gi_additions:
+        prefix = "" if (not existing_gi or existing_gi.endswith("\n")) else "\n"
+        _atomic_write_text(gitignore_path, existing_gi + prefix + "\n".join(gi_additions) + "\n")
 
     models = _get_models_dict(cfg)
     now_iso = _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")

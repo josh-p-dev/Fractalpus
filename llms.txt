@@ -29,7 +29,7 @@ fractalpus upgrade --all-repos
 
 - **Topology Law:** `L0` (`org_bus:L1`) -> `L1` (`org_bus:L2`) -> `L2` (`org_bus:L3`) -> `L3` (`swarm:subagent`, label `level:L3`, `--l3` / `--l3-subagent` model flags). `L4+` is rejected by `scripts/org_bus.py` and hard-blocked by `hooks/fractal_topology_guard.py`. Default concurrency caps are `#unlimited` (`null`) across all tiers — zero arbitrary slot caps; bounded only by disjoint ownership and backpressure.
 - **L2 Rule:** Under strict mode (`l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`), L2 ONLY delegates execution to Top-Level Mode A L3 leads (or `<=10`-file 1-hop snipers via `adaptive_topology`).
-- **Hooks & Recovery:** `hooks.json` wires `hooks/session_start.py`, `hooks/fractal_topology_guard.py`, and `hooks/pcp_recovery_hook.py` (restores PCP on `CHECKPOINT #1`; emits `[SHIFT_ROTATION_TRIGGER]` at `pcp_rotation_compactions: 2`).
+- **Hooks & Recovery:** `hooks.json` wires `hooks/session_start.py`, `hooks/fractal_topology_guard.py`, and `hooks/pcp_recovery_hook.py` (restores PCP on `CHECKPOINT #1`; emits `[SHIFT_ROTATION_TRIGGER]` at `pcp_rotation_compactions: 1`).
 
 ## 59 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)
 
@@ -45,7 +45,7 @@ Aliases: `fractalpus init-org` -> `fractalpus init`, `fractalpus worktrees` -> `
 - `fractalpus fleet` — register/manage multi-repo fleets (`add`, `list`, `remove`).
 - `fractalpus models` — configure tiers & bans (`set --l0 --l1 --l2 --l3 --l3-subagent --worker --ban`, `show`).
 - `fractalpus preset` — list/apply `balanced`, `frontier-heavy`, `budget-fast`.
-- `fractalpus gear` — CoDel+AIMD+USL gear control (`show|set eco|cruise|high|overdrive`, default `eco`).
+- `fractalpus gear` — CoDel+AIMD+USL gear control (`show|set eco|cruise|high|overdrive`, default `cruise`).
 - `fractalpus board` — GitHub Epics/Sub-Issues (`bootstrap`, `create`, `link`, `transition`, `comment`, `close`, `board`, `audit`, `apply-plan`, `pr-closes`).
 - `fractalpus bus` — `org_bus` wrapper (`launch`, `launch-one`, `launch-sniper`, `status --tree`, `watch`, `retire`, `rebind`, `validate`, `board-post`, `board-read`, `board-clear`, `audit-worktrees`, `close-wave`, `rotate-shift`).
 - `fractalpus top` — live supervisor and `org_bus_supervisor.py` dashboard.
@@ -80,7 +80,7 @@ Aliases: `fractalpus init-org` -> `fractalpus init`, `fractalpus worktrees` -> `
 - `fractalpus topology` | `fractalpus route` (`recommend|ledger|budget`) | `fractalpus race` | `fractalpus specialization` (`select|propose|eval|scorecard`) — adaptive routing, races, and scorecards.
 - `fractalpus autocurriculum` | `fractalpus exorcise` | `fractalpus jit` | `fractalpus profile` | `fractalpus quorum` | `fractalpus contribute` | `fractalpus wire` (`protocol|bridge`).
 
-## 17 Bundled Skills (`skills/*/SKILL.md`)
+## 18 Bundled Skills (`skills/*/SKILL.md`)
 
 `astra-sniper`, `borax-party`, `chief-of-staff`, `cul`, `exorcise`, `gh-board`, `init-org`, `l0`, `l1`, `l2`, `l3`, `ops-delegate` (`/ops-delegate`), `pcp`, `peer-reviewer`, `research-plan`, `rsi-loop`, `shift-handoff`, `upgrade`.
 
@@ -94,7 +94,7 @@ Evolved from v2.8.0's 5x8 (40-pair) PCP matrix to 5x9 (45-pair) with mutation_ve
 <!-- FRACTALPUS:AUTOGEN:START -->
 ## Live `v3.5.0` Capabilities & Parity Snapshot
 
-- **Parity & Sync:** `v3.5.0` · `59` top-level CLI commands · `5` PCP levels × `9` core PCP roles · `18` bundled skills · `68` scripts · synced via `scripts/sync_living_docs.py` (offline CI gate).
+- **Parity & Sync:** `v3.5.0` · `62` top-level CLI commands · `5` PCP levels × `9` core PCP roles · `18` bundled skills · `68` scripts · synced via `scripts/sync_living_docs.py` (offline CI gate).
 - **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`), plus `adaptive_topology.sniper_max_files: 10`.
 - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
 - **Capability Index (`fractalpus.capability_discovery`):** `smartscripts_count=0`, `enabled_capabilities_count=0`.
@@ -117,7 +117,7 @@ Deterministic 6-layer precedence (lowest to highest):
 6. `FRACTALPUS_*` env vars (`ANTIGRAVITY_PROJECT_ID`)
 
 - **Auto-detect & Assets:** `init --auto` populates `github.repo` via `origin` auto-detect. `assets/logo.svg` is bundled as `share/fractalpus/assets/logo.svg`.
-- **Live Scripts (`56` `scripts/*.py` modules):** Highlights include `rsi_metrics.py`, `pcp_engine.py`, `check_public_hygiene.py`, `check_release_parity.py`, `anti_theater_guard.py`, `borax_stub_audit.py`, `config_loader.py`, `fractalpus_cli.py`, `org_bus.py`, `org_bus_supervisor.py`, `org_vitals.py`, `gh_board.py`, `ci_router.py`, `merge_train.py`, `behavioral_crosscheck.py`, `repo_profiler.py`, `migrations.py`, `peer_reviewer.py`, `gear_shifting.py`, `jev_adapter.py`, `jev_gates.py`, `jev_tile_search.py`, `jev_watch.py`, `graveyard_graph.py`, `routing_bandit.py`, `rsi_propose.py`, `live_activation_verify.py`, `clean_room_acceptance.py`, and `invoke_astra_portable.py`.
+- **Live Scripts (`68` `scripts/*.py` modules):** Highlights include `rsi_metrics.py`, `pcp_engine.py`, `check_public_hygiene.py`, `check_release_parity.py`, `anti_theater_guard.py`, `borax_stub_audit.py`, `config_loader.py`, `fractalpus_cli.py`, `org_bus.py`, `org_bus_supervisor.py`, `org_vitals.py`, `gh_board.py`, `ci_router.py`, `merge_train.py`, `behavioral_crosscheck.py`, `repo_profiler.py`, `migrations.py`, `peer_reviewer.py`, `gear_shifting.py`, `jev_adapter.py`, `jev_gates.py`, `jev_tile_search.py`, `jev_watch.py`, `graveyard_graph.py`, `routing_bandit.py`, `rsi_propose.py`, `live_activation_verify.py`, `clean_room_acceptance.py`, and `invoke_astra_portable.py`.
 
 ## Docs Index
 

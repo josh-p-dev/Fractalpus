@@ -69,6 +69,7 @@ _PRUNED_DIRS: frozenset[str] = frozenset(
         ".pytest_cache",
         ".mypy_cache",
         ".ruff_cache",
+        ".codex",
         "vendor",
         "coverage",
     }
@@ -111,10 +112,21 @@ _BUGFIX_SUBJECT_RE = re.compile(
 )
 
 _SSOT_OWNER_HINTS: frozenset[str] = frozenset(
-    {"config", "constants", "ssot", "settings", "defaults", "schema", "version"}
+    {
+        "config",
+        "constants",
+        "ssot",
+        "settings",
+        "defaults",
+        "schema",
+        "version",
+        "ledger",
+        "pricing",
+        "budget",
+    }
 )
 
-_URL_RE = re.compile(r"https?://[^\s'\"<>\]\)]+", re.IGNORECASE)
+_URL_RE = re.compile(r"https?://[^\s'\"<>\]\)`]+", re.IGNORECASE)
 _PLACEHOLDER_HOSTS: frozenset[str] = frozenset(
     {
         "example.com",
@@ -135,7 +147,7 @@ _PRICING_STR_RE = re.compile(
 )
 _PRICING_ASSIGN_RE = re.compile(
     r"""(?ix)
-    \b([A-Za-z_][A-Za-z0-9_]*(?:price|rate|cost)[A-Za-z0-9_]*)\b
+    \b([A-Za-z_][A-Za-z0-9_]*(?:price|usd|per_1m|per_1k|token_cost|cost_usd|rate_usd|billing_rate|rate_card|tariff)[A-Za-z0-9_]*)\b
     \s*[:=]\s*
     (\d+(?:\.\d+)?)
     """
@@ -152,6 +164,15 @@ _MODEL_SLUG_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+_NON_MODEL_SLUGS: frozenset[str] = frozenset(
+    {
+        "claude-plugin",
+        "claude-code",
+        "claude-cli",
+        "claude-desktop",
+        "claude-hooks",
+    }
+)
 _SEMVER_RE = re.compile(
     r"(?<![A-Za-z0-9_./:-])"
     r"(v?\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z.-]+)?)"
@@ -161,7 +182,10 @@ _PLACEHOLDER_SEMVERS: frozenset[str] = frozenset({"0.0.0", "1.0.0", "1.2.3", "0.
 
 _FILENAME_LIKE_RE = re.compile(r"^[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8}$")
 _MODULE_LIKE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+$")
-_PRICE_NAME_RE = re.compile(r"(?:price|rate|cost)", re.IGNORECASE)
+_PRICE_NAME_RE = re.compile(
+    r"(?:price|usd|per_1m|per_1k|token_cost|cost_usd|rate_usd|billing_rate|rate_card|tariff)",
+    re.IGNORECASE,
+)
 _COMMIT_TITLE = "refactor(autophagy): reap fossilized literals & cement tests"
 
 
@@ -222,7 +246,7 @@ def _truncate(text: str, limit: int = 200) -> str:
 
 
 def _clean_url(raw: str) -> str | None:
-    url = raw.rstrip(".,;:)'>\"]}")
+    url = raw.rstrip(".,;:)'>\"]}`")
     try:
         parsed = urlparse(url)
         host = (parsed.hostname or "").lower()
@@ -232,11 +256,16 @@ def _clean_url(raw: str) -> str | None:
         return None
     if host in _PLACEHOLDER_HOSTS or host.startswith("schemas."):
         return None
+    if parsed.path in ("", "/") and not parsed.query:
+        return None
     return url
 
 
 def _clean_model_slug(raw: str) -> str:
-    return raw.lower().rstrip(".-")
+    slug = raw.lower().rstrip(".-")
+    if slug in _NON_MODEL_SLUGS:
+        return ""
+    return slug
 
 
 def _clean_semver(raw: str) -> str | None:
@@ -339,6 +368,7 @@ def detect_cement_tests(
     churn_threshold: float = 0.5,
     min_commits: int = 3,
     min_unrelated_commits: int = 2,
+    include_deleted: bool = False,
 ) -> dict[str, Any]:
     """Detect test files frequently churned alongside unrelated refactors."""
     root = Path(repo_root)
@@ -369,6 +399,7 @@ def detect_cement_tests(
         return {
             "commits_scanned": 0,
             "test_files_seen": 0,
+            "deleted_test_files_skipped": 0,
             "flagged_count": 0,
             "cement_tests": [],
             "all_test_metrics": [],
@@ -380,6 +411,7 @@ def detect_cement_tests(
         return {
             "commits_scanned": 0,
             "test_files_seen": 0,
+            "deleted_test_files_skipped": 0,
             "flagged_count": 0,
             "cement_tests": [],
             "all_test_metrics": [],
@@ -391,6 +423,7 @@ def detect_cement_tests(
         return {
             "commits_scanned": 0,
             "test_files_seen": 0,
+            "deleted_test_files_skipped": 0,
             "flagged_count": 0,
             "cement_tests": [],
             "all_test_metrics": [],
@@ -404,6 +437,7 @@ def detect_cement_tests(
         return {
             "commits_scanned": 0,
             "test_files_seen": 0,
+            "deleted_test_files_skipped": 0,
             "flagged_count": 0,
             "cement_tests": [],
             "all_test_metrics": [],
@@ -444,7 +478,11 @@ def detect_cement_tests(
 
     all_metrics: list[dict[str, Any]] = []
     cement_tests: list[dict[str, Any]] = []
+    deleted_test_files_skipped = 0
     for test_path, entry in stats.items():
+        if not include_deleted and not (root / test_path).is_file():
+            deleted_test_files_skipped += 1
+            continue
         touched = int(entry["commits_touched"])
         unrelated = int(entry["unrelated_refactor_commits"])
         bugfix = int(entry["bugfix_commits"])
@@ -482,6 +520,7 @@ def detect_cement_tests(
     return {
         "commits_scanned": len(commits),
         "test_files_seen": len(all_metrics),
+        "deleted_test_files_skipped": deleted_test_files_skipped,
         "flagged_count": len(cement_tests),
         "cement_tests": cement_tests,
         "all_test_metrics": all_metrics,
@@ -515,41 +554,62 @@ def _scan_text_for_literals(
     buckets: dict[tuple[str, str], list[dict[str, Any]]],
     include_pricing_assign: bool = False,
 ) -> None:
+    if len(text) < 5:
+        return
+
+    has_url = "://" in text
+    has_dollar = "$" in text
+    has_hyphen = "-" in text
+    has_dot = "." in text
+    has_assign = include_pricing_assign and ("=" in text or ":" in text)
+    if not (has_url or has_dollar or has_hyphen or has_dot or has_assign):
+        return
+
     line_no = line_offset
-    snippet = (
-        source_lines[line_no - 1].strip() if 1 <= line_no <= len(source_lines) else text.strip()
-    )
-    snippet = _truncate(snippet, 160)
+    snippet: str | None = None
+
+    def _get_snippet() -> str:
+        nonlocal snippet
+        if snippet is None:
+            raw = (
+                source_lines[line_no - 1].strip()
+                if 1 <= line_no <= len(source_lines)
+                else text.strip()
+            )
+            snippet = _truncate(raw, 160)
+        return snippet
 
     url_spans: list[tuple[int, int]] = []
-    for match in _URL_RE.finditer(text):
-        cleaned = _clean_url(match.group(0))
-        if cleaned:
-            url_spans.append((match.start(), match.end()))
-            buckets[("url", cleaned)].append(
-                {
-                    "path": rel_path,
-                    "line": line_no,
-                    "col": col_offset + match.start(),
-                    "snippet": snippet,
-                }
-            )
+    if has_url:
+        for match in _URL_RE.finditer(text):
+            cleaned = _clean_url(match.group(0))
+            if cleaned:
+                url_spans.append((match.start(), match.end()))
+                buckets[("url", cleaned)].append(
+                    {
+                        "path": rel_path,
+                        "line": line_no,
+                        "col": col_offset + match.start(),
+                        "snippet": _get_snippet(),
+                    }
+                )
 
     def _inside_url(pos: int) -> bool:
         return any(start <= pos < end for start, end in url_spans)
 
-    for match in _PRICING_STR_RE.finditer(text):
-        val = re.sub(r"\s+", "", match.group(0))
-        buckets[("pricing_rate", val)].append(
-            {
-                "path": rel_path,
-                "line": line_no,
-                "col": col_offset + match.start(),
-                "snippet": snippet,
-            }
-        )
+    if has_dollar:
+        for match in _PRICING_STR_RE.finditer(text):
+            val = re.sub(r"\s+", "", match.group(0))
+            buckets[("pricing_rate", val)].append(
+                {
+                    "path": rel_path,
+                    "line": line_no,
+                    "col": col_offset + match.start(),
+                    "snippet": _get_snippet(),
+                }
+            )
 
-    if include_pricing_assign:
+    if has_assign:
         for match in _PRICING_ASSIGN_RE.finditer(text):
             val = match.group(2)
             if _is_trivial_pricing_rate(val):
@@ -559,37 +619,39 @@ def _scan_text_for_literals(
                     "path": rel_path,
                     "line": line_no,
                     "col": col_offset + match.start(2),
-                    "snippet": snippet,
+                    "snippet": _get_snippet(),
                 }
             )
 
-    for match in _MODEL_SLUG_RE.finditer(text):
-        if _inside_url(match.start()):
-            continue
-        val = _clean_model_slug(match.group(0))
-        if val:
-            buckets[("model_slug", val)].append(
-                {
-                    "path": rel_path,
-                    "line": line_no,
-                    "col": col_offset + match.start(),
-                    "snippet": snippet,
-                }
-            )
+    if has_hyphen:
+        for match in _MODEL_SLUG_RE.finditer(text):
+            if _inside_url(match.start()):
+                continue
+            val = _clean_model_slug(match.group(0))
+            if val:
+                buckets[("model_slug", val)].append(
+                    {
+                        "path": rel_path,
+                        "line": line_no,
+                        "col": col_offset + match.start(),
+                        "snippet": _get_snippet(),
+                    }
+                )
 
-    for match in _SEMVER_RE.finditer(text):
-        if _inside_url(match.start()):
-            continue
-        val = _clean_semver(match.group(1))
-        if val:
-            buckets[("semver", val)].append(
-                {
-                    "path": rel_path,
-                    "line": line_no,
-                    "col": col_offset + match.start(1),
-                    "snippet": snippet,
-                }
-            )
+    if has_dot:
+        for match in _SEMVER_RE.finditer(text):
+            if _inside_url(match.start()):
+                continue
+            val = _clean_semver(match.group(1))
+            if val:
+                buckets[("semver", val)].append(
+                    {
+                        "path": rel_path,
+                        "line": line_no,
+                        "col": col_offset + match.start(1),
+                        "snippet": _get_snippet(),
+                    }
+                )
 
 
 def _extract_python_literals(
@@ -1158,6 +1220,7 @@ def build_entropy_reaper_pr_plan(
     safe_candidates: list[dict[str, Any]] = []
     rejected_candidates: list[dict[str, Any]] = []
     warnings: list[str] = []
+    immutable_check_cache: dict[str, str | None] = {}
 
     for cand in raw_candidates:
         path = cand["path"]
@@ -1170,14 +1233,19 @@ def build_entropy_reaper_pr_plan(
                 }
             )
             continue
-        try:
-            check_path_immutable(path, repo_root=root, ops_dir=audit_ops)
-        except (ImmutableRailViolation, PermissionError) as exc:
+        if path not in immutable_check_cache:
+            try:
+                check_path_immutable(path, repo_root=root, ops_dir=audit_ops)
+                immutable_check_cache[path] = None
+            except (ImmutableRailViolation, PermissionError) as exc:
+                immutable_check_cache[path] = str(exc)
+        violation = immutable_check_cache[path]
+        if violation is not None:
             rejected_candidates.append(
                 {
                     "path": path,
                     "kind": cand["kind"],
-                    "reason": str(exc),
+                    "reason": violation,
                 }
             )
             continue

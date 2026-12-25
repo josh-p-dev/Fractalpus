@@ -1203,7 +1203,7 @@ class SubPlaybookAnchor:
     target_sha256: str = ""
     input_bindings: dict[str, Any] = field(default_factory=dict)
     output_namespace: str = ""
-    max_recursion_depth: int = 8
+    max_recursion_depth: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.target_playbook_id, str) or not self.target_playbook_id.strip():
@@ -1226,11 +1226,12 @@ class SubPlaybookAnchor:
         if not isinstance(self.output_namespace, str):
             raise CerebellumError("SubPlaybookAnchor.output_namespace must be a string")
         self.output_namespace = self.output_namespace.strip()
-        self.max_recursion_depth = _require_exact_int(
-            self.max_recursion_depth,
-            "SubPlaybookAnchor.max_recursion_depth",
-            minimum=1,
-        )
+        if self.max_recursion_depth is not None:
+            self.max_recursion_depth = _require_exact_int(
+                self.max_recursion_depth,
+                "SubPlaybookAnchor.max_recursion_depth",
+                minimum=1,
+            )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1239,7 +1240,7 @@ class SubPlaybookAnchor:
             "target_sha256": str(self.target_sha256),
             "input_bindings": copy.deepcopy(self.input_bindings),
             "output_namespace": str(self.output_namespace),
-            "max_recursion_depth": int(self.max_recursion_depth),
+            "max_recursion_depth": int(self.max_recursion_depth) if self.max_recursion_depth is not None else None,
         }
 
     @classmethod
@@ -1259,7 +1260,7 @@ class SubPlaybookAnchor:
             target_sha256=data.get("target_sha256", ""),
             input_bindings=bindings,
             output_namespace=data.get("output_namespace", ""),
-            max_recursion_depth=data.get("max_recursion_depth", 8),
+            max_recursion_depth=data.get("max_recursion_depth", None),
         )
 
 
@@ -3400,7 +3401,7 @@ class ProceduralCerebellumEngine:
                 anchor = step.sub_playbook_anchor
                 if anchor is None:
                     return _fail_receipt(f"smartscript step {step_idx} missing sub_playbook_anchor"), playbook, None
-                if _depth >= anchor.max_recursion_depth:
+                if anchor.max_recursion_depth is not None and _depth >= anchor.max_recursion_depth:
                     return (
                         _fail_receipt(
                             f"max_recursion_depth exceeded ({_depth} >= {anchor.max_recursion_depth}) "

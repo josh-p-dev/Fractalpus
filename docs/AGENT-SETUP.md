@@ -118,7 +118,7 @@ Files stamped by `fractalpus init`:
 > **Live Release Summary (`v3.5.0` — Auto-Synced):**
 > - **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`) — zero arbitrary slot caps; bounded only by disjoint file ownership and physical backpressure.
 > - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
-> - **Verified Surface Parity:** `59` top-level `fractalpus` CLI commands · `5` PCP levels × `9` core PCP roles · `18` bundled skills · `68` scripts.
+> - **Verified Surface Parity:** `62` top-level `fractalpus` CLI commands · `5` PCP levels × `9` core PCP roles · `18` bundled skills · `68` scripts.
 > - **Latest Highlights (`v3.5.0` from `CHANGELOG.md`):**
 >   - **2027 Swarm-Native Cellular Architecture (Epic `#1917`):** Shipped the self-registering cellular CLI/bus/organ-probe kernel, CoS allowlist, and fail-closed Pre-PR gate (`#1947`), Polyglot `fractalpus…
 >   - **Rev 37/38 Autonomic Anti-Fossilization & Zero-Drag CI:** Executed the nuclear test diet (`341 -> 26` pure invariant tests, `-182,342 LOC`, ~1 min 1-shard CI), dynamic `ci_router.py`, AST Cement-Test &…
@@ -220,9 +220,9 @@ Files stamped by `fractalpus init`:
 
 ---
 
-## 4. Native CLI Reference (All 59 Top-Level Commands — v3.5.0)
+## 4. Native CLI Reference (All 62 Top-Level Commands — v3.5.0)
 
-Fractalpus `v3.5.0` exposes **59 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
+Fractalpus `v3.5.0` exposes **62 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
 
 Key nested v3 surfaces:
 - **Dad-mode diagnostics:** `fractalpus v3-status`, `fractalpus v3-doctor`, `fractalpus live-probes`, `fractalpus capabilities --verify-live`

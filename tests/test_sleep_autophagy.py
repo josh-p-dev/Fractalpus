@@ -274,3 +274,112 @@ def test_sleep_consolidation_cli_runs_autophagy_and_writes_report(tmp_path: Path
     assert report_path.is_file()
     report = json.loads(report_path.read_text(encoding="utf-8"))
     assert isinstance(report, dict)
+
+
+def test_detect_cement_tests_skips_deleted_by_default_and_supports_opt_in(
+    tmp_path: Path,
+) -> None:
+    repo = _build_fixture_repo(tmp_path)
+    (repo / "tests" / "test_cement.py").unlink()
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "chore: remove cement test")
+
+    default_res = detect_cement_tests(repo)
+    assert default_res["deleted_test_files_skipped"] >= 1
+    default_paths = {entry["path"] for entry in default_res["cement_tests"]}
+    assert "tests/test_cement.py" not in default_paths
+
+    opt_in_res = detect_cement_tests(repo, include_deleted=True)
+    assert opt_in_res["deleted_test_files_skipped"] == 0
+    opt_in_paths = {entry["path"] for entry in opt_in_res["cement_tests"]}
+    assert "tests/test_cement.py" in opt_in_paths
+
+
+def test_scan_ssot_literal_drift_precision_filters_noise_keeps_real(
+    tmp_path: Path,
+) -> None:
+    repo = _init_repo(tmp_path)
+    sample = (
+        "pass_rate = 0.85\n"
+        "success_rate = 0.92\n"
+        "error_rate = 0.03\n"
+        "hit_rate = 0.77\n"
+        "cost_weight = 0.42\n"
+        'TOOL_NAME = "claude-code"\n'
+        'PLUGIN_DIR = "claude-plugin"\n'
+        'ROOT_URL = "https://github.com/"\n'
+        'REAL_PRICE = "$0.042/1M"\n'
+        "TOKEN_COST_USD = 0.123\n"
+        'REAL_MODEL = "gemini-9-test-pro"\n'
+        'REAL_API_URL = "https://api.example-svc.internal/v1/ingest"\n'
+    )
+    _commit(
+        repo,
+        {
+            "mod_a.py": sample,
+            "mod_b.py": sample,
+        },
+        "chore: add precision fixture modules",
+    )
+
+    drift = scan_ssot_literal_drift(repo)
+    found = {(d["kind"], d["value"]) for d in drift["literal_drifts"]}
+
+    for noise in (
+        ("pricing_rate", "0.85"),
+        ("pricing_rate", "0.92"),
+        ("pricing_rate", "0.03"),
+        ("pricing_rate", "0.77"),
+        ("pricing_rate", "0.42"),
+        ("model_slug", "claude-code"),
+        ("model_slug", "claude-plugin"),
+        ("url", "https://github.com/"),
+    ):
+        assert noise not in found
+
+    for real_signal in (
+        ("pricing_rate", "$0.042/1M"),
+        ("pricing_rate", "0.123"),
+        ("model_slug", "gemini-9-test-pro"),
+        ("url", "https://api.example-svc.internal/v1/ingest"),
+    ):
+        assert real_signal in found
+
+
+def test_scan_ssot_literal_drift_prefers_budget_ledger_owner(
+    tmp_path: Path,
+) -> None:
+    repo = _init_repo(tmp_path)
+    _commit(
+        repo,
+        {
+            "fractalpus/polyglot_onboard.py": f'API = "{DRIFT_URL}"\n',
+            "fractalpus/budget/ledger.py": f'API = "{DRIFT_URL}"\n',
+        },
+        "chore: add owner ranking fixture",
+    )
+
+    drift = scan_ssot_literal_drift(repo)
+    url_drifts = [
+        d
+        for d in drift["literal_drifts"]
+        if d["kind"] == "url" and d["value"] == DRIFT_URL
+    ]
+    assert len(url_drifts) == 1
+    assert url_drifts[0]["ssot_owner"] == "fractalpus/budget/ledger.py"
+
+
+def test_consolidation_module_exec_has_no_runpy_runtime_warning() -> None:
+    for mod in (
+        "fractalpus.consolidation.autophagy",
+        "fractalpus.consolidation.sleep_engine",
+    ):
+        proc = subprocess.run(
+            [sys.executable, "-B", "-m", mod, "--help"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"mod={mod} stderr={proc.stderr}"
+        assert "RuntimeWarning" not in proc.stderr, f"mod={mod} stderr={proc.stderr}"

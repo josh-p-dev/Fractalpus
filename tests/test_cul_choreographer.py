@@ -24,6 +24,8 @@ from fractalpus.cul.choreographer import (
     read_private_artifact,
     validate_capture_spec,
     validate_native_executable_path,
+    validate_private_dir,
+    write_ghost_trace_v2,
     write_private_artifact,
 )
 from fractalpus.cul.errors import PermissionDeniedError
@@ -379,3 +381,83 @@ def test_cli_verify_plan_json() -> None:
     payload = json.loads(proc.stdout)
     assert payload["ok"] is True
     assert payload["honesty_label"] == "unit_verified"
+
+
+def test_artifact_dir_privacy_rail_blocks_tracked_public_dirs(tmp_path: Path) -> None:
+    """Hard privacy rail refuses artifact_dir inside tracked public dirs."""
+    with pytest.raises(PermissionDeniedError):
+        validate_private_dir(tmp_path / "docs" / "artifacts", repo_root=tmp_path)
+
+    with pytest.raises(PermissionDeniedError):
+        write_private_artifact(
+            tmp_path / "fractalpus" / "artifacts",
+            "leak.json",
+            {"secret": "nope"},
+            repo_root=tmp_path,
+        )
+
+    plan = ChoreographyPlan(
+        plan_id="bad-artifact-dir",
+        lanes=(
+            ChoreographyLaneSpec(
+                lane_id="only",
+                surface_kind=SURFACE_DESKTOP_HDESK,
+                app_origin="app://local/editor",
+                action="inspect",
+            ),
+        ),
+    )
+    choreographer = MultiAppChoreographer(
+        repo_root=tmp_path,
+        artifact_dir=tmp_path / "tests" / "artifacts",
+    )
+    with pytest.raises(PermissionDeniedError):
+        choreographer.run(plan)
+
+
+def test_cli_modality_preserved_and_atomic_trace_writer(tmp_path: Path) -> None:
+    """CLI lanes emit modality='cli' and write_ghost_trace_v2 round-trips cleanly."""
+    plan = ChoreographyPlan(
+        plan_id="cli-modality",
+        provenance=PROVENANCE_LIVE,
+        lanes=(
+            ChoreographyLaneSpec(
+                lane_id="cli_lane",
+                surface_kind=SURFACE_DESKTOP_HDESK,
+                app_origin="cli://local/status",
+                action="inspect",
+                target="status",
+            ),
+            ChoreographyLaneSpec(
+                lane_id="meta_cli_lane",
+                surface_kind=SURFACE_DESKTOP_HDESK,
+                app_origin="app://local/tool",
+                action="inspect",
+                target="check",
+                metadata={"modality": "cli"},
+            ),
+        ),
+    )
+    choreographer = MultiAppChoreographer(
+        repo_root=tmp_path,
+        artifact_dir=tmp_path / ".ops" / "artifacts",
+    )
+    report = choreographer.run(plan)
+    assert report.status == "SUCCEEDED"
+    assert {step.modality for step in report.trace.steps} == {"cli"}
+
+    trace_path = tmp_path / ".ops" / "ghost_trace_v2_live.json"
+    meta = write_ghost_trace_v2(report.trace, trace_path, repo_root=tmp_path)
+    assert meta["provenance"] == PROVENANCE_LIVE
+    assert meta["step_count"] == 2
+    loaded = GhostTraceV2.from_dict(json.loads(trace_path.read_text(encoding="utf-8")))
+    traj = loaded.export_for_cerebellum_compiler(require_live_provenance=True)
+    assert traj.provenance == PROVENANCE_LIVE
+    assert len(traj.steps) == 2
+
+    with pytest.raises(PermissionDeniedError):
+        write_ghost_trace_v2(
+            report.trace,
+            tmp_path / "docs" / "ghost_trace.json",
+            repo_root=tmp_path,
+        )

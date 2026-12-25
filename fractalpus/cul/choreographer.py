@@ -75,10 +75,12 @@ __all__ = [
     "DEFAULT_CAPTURE_JPEG_QUALITY",
     "is_symlink_or_junction",
     "validate_native_executable_path",
+    "validate_private_dir",
     "validate_capture_spec",
     "compute_dynamic_concurrency",
     "write_private_artifact",
     "read_private_artifact",
+    "write_ghost_trace_v2",
     "ChoreographyLaneSpec",
     "ChoreographyPlan",
     "LaneExecutionResult",
@@ -171,6 +173,41 @@ def validate_native_executable_path(path: str | Path) -> Path:
     return resolved
 
 
+def validate_private_dir(
+    path: str | Path,
+    *,
+    repo_root: str | Path | None = None,
+    label: str = "artifact_dir",
+) -> Path:
+    """Enforce the hard privacy rail for any private capture/artifact directory.
+
+    Refuses empty paths, symlinks/junctions/reparse points, and tracked public
+    directories inside *repo_root* (`.ops/` and paths outside *repo_root* are allowed).
+    """
+    raw = str(path).strip() if path is not None else ""
+    if not raw:
+        raise ValueError(f"{label} must be non-empty")
+
+    candidate = Path(raw)
+    _check_reparse_chain(candidate)
+    resolved = candidate.resolve(strict=False)
+
+    if repo_root is not None:
+        root_resolved = Path(repo_root).resolve(strict=False)
+        try:
+            rel = resolved.relative_to(root_resolved)
+        except ValueError:
+            rel = None
+        if rel is not None and rel.parts:
+            first = rel.parts[0].lower()
+            if first != ".ops" and first in _TRACKED_PUBLIC_DIRS:
+                raise PermissionDeniedError(
+                    f"Hard privacy rail: refusing {label} inside tracked "
+                    f"public directory '{rel.parts[0]}' ({resolved})"
+                )
+    return resolved
+
+
 def validate_capture_spec(
     capture_dir: str | Path,
     *,
@@ -187,28 +224,11 @@ def validate_capture_spec(
             f"got {quality!r}"
         )
 
-    raw = str(capture_dir).strip() if capture_dir is not None else ""
-    if not raw:
-        raise ValueError("capture_dir must be non-empty")
-
-    candidate = Path(raw)
-    _check_reparse_chain(candidate)
-    resolved = candidate.resolve(strict=False)
-
-    if repo_root is not None:
-        root_resolved = Path(repo_root).resolve(strict=False)
-        try:
-            rel = resolved.relative_to(root_resolved)
-        except ValueError:
-            rel = None
-        if rel is not None and rel.parts:
-            first = rel.parts[0].lower()
-            if first != ".ops" and first in _TRACKED_PUBLIC_DIRS:
-                raise PermissionDeniedError(
-                    f"Hard privacy rail: refusing capture_dir inside tracked "
-                    f"public directory '{rel.parts[0]}' ({resolved})"
-                )
-    return resolved
+    return validate_private_dir(
+        capture_dir,
+        repo_root=repo_root,
+        label="capture_dir",
+    )
 
 
 def compute_dynamic_concurrency(
@@ -283,11 +303,12 @@ def write_private_artifact(
     artifact_dir: str | Path,
     artifact_name: str,
     payload: Any,
+    *,
+    repo_root: str | Path | None = None,
 ) -> dict[str, Any]:
     """Atomically write a JSON artifact inside *artifact_dir* safely."""
     name = _validate_artifact_name(artifact_name)
-    base = Path(artifact_dir)
-    _check_reparse_chain(base)
+    base = validate_private_dir(artifact_dir, repo_root=repo_root, label="artifact_dir")
     base.mkdir(parents=True, exist_ok=True)
     _check_reparse_chain(base)
     base_resolved = base.resolve(strict=True)
@@ -362,6 +383,25 @@ def read_private_artifact(
     return json.loads(raw.decode("utf-8"))
 
 
+def write_ghost_trace_v2(
+    trace: GhostTraceV2,
+    output_path: str | Path,
+    *,
+    repo_root: str | Path | None = None,
+) -> dict[str, Any]:
+    """Atomically write a :class:`GhostTraceV2` JSON file to a validated private path."""
+    target = Path(output_path)
+    meta = write_private_artifact(
+        target.parent,
+        target.name,
+        trace.to_dict(),
+        repo_root=repo_root,
+    )
+    meta["provenance"] = trace.provenance
+    meta["step_count"] = len(trace.steps)
+    return meta
+
+
 def _surface_label_for_policy(surface_kind: str) -> str:
     if surface_kind == SURFACE_BROWSER_TAB_GROUP:
         return "browser"
@@ -372,6 +412,15 @@ def _modality_for_surface(surface_kind: str) -> str:
     if surface_kind == SURFACE_BROWSER_TAB_GROUP:
         return "browser"
     return "desktop"
+
+
+def _modality_for_lane(lane: ChoreographyLaneSpec) -> str:
+    explicit = lane.metadata.get("modality")
+    if isinstance(explicit, str) and explicit in ("desktop", "browser", "cli"):
+        return explicit
+    if lane.app_origin.lower().startswith("cli://"):
+        return "cli"
+    return _modality_for_surface(lane.surface_kind)
 
 
 def _normalize_trajectory_action(modality: str, action: str) -> str:
@@ -903,6 +952,11 @@ class MultiAppChoreographer:
             )
 
         plan.validate(repo_root=self.repo_root)
+        validate_private_dir(
+            self.artifact_dir,
+            repo_root=self.repo_root,
+            label="artifact_dir",
+        )
 
         lanes_by_id: dict[str, ChoreographyLaneSpec] = {
             lane.lane_id: lane for lane in plan.lanes
@@ -1092,7 +1146,7 @@ class MultiAppChoreographer:
                     results[lid] = res
                     trace.record_step(
                         lane_id=lid,
-                        modality=_modality_for_surface(res.surface_kind),
+                        modality=_modality_for_lane(lanes_by_id[lid]),
                         action=lanes_by_id[lid].action,
                         target=lanes_by_id[lid].target,
                         status=res.status,

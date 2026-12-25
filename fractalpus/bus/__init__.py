@@ -115,13 +115,13 @@ def resolve_org_bus(org_bus_mod: Any = None) -> Any:
     if org_bus_mod is not None:
         return org_bus_mod
 
-    if _ORG_BUS_MODULE is not None:
-        return _ORG_BUS_MODULE
-
     for key in ("scripts.org_bus", "org_bus"):
         mod = sys.modules.get(key)
         if mod is not None:
             return mod
+
+    if _ORG_BUS_MODULE is not None:
+        return _ORG_BUS_MODULE
 
     main_mod = sys.modules.get("__main__")
     if main_mod is not None:
@@ -234,17 +234,6 @@ def _load_custom_module(file_path: pathlib.Path, target_dir: pathlib.Path) -> tu
     return module_name, module
 
 
-_BUILTIN_BUS_LOADERS: dict[str, Callable[[], Any]] = {
-    "launch": lambda: importlib.import_module("fractalpus.bus.launch"),
-    "reap_orphans": lambda: importlib.import_module("fractalpus.bus.reap_orphans"),
-    "rebind": lambda: importlib.import_module("fractalpus.bus.rebind"),
-    "retire": lambda: importlib.import_module("fractalpus.bus.retire"),
-    "status": lambda: importlib.import_module("fractalpus.bus.status"),
-    "watch": lambda: importlib.import_module("fractalpus.bus.watch"),
-    "worktrees": lambda: importlib.import_module("fractalpus.bus.worktrees"),
-}
-
-
 def discover_bus_commands(
     package_dir: str | pathlib.Path | None = None,
 ) -> list[BusCommandSpec]:
@@ -276,10 +265,7 @@ def discover_bus_commands(
         try:
             if is_default:
                 module_name = f"fractalpus.bus.{stem}"
-                if stem in _BUILTIN_BUS_LOADERS:
-                    mod = _BUILTIN_BUS_LOADERS[stem]()
-                else:
-                    mod = importlib.import_module(module_name)
+                mod = importlib.import_module(module_name)
             else:
                 module_name, mod = _load_custom_module(py_file, target_dir)
         finally:

@@ -125,6 +125,69 @@ def _extract_regex_symbols(
     return symbols
 
 
+def _extract_class_methods(
+    text: str,
+    class_sym: dict[str, Any],
+    language: str,
+) -> list[dict[str, Any]]:
+    """Extract methods inside a single large class symbol for splitting."""
+    cls_name = class_sym["name"]
+    cls_start = class_sym["start_line"]
+    cls_end = class_sym["end_line"]
+    lines = text.splitlines()
+    total_lines = max(1, len(lines))
+
+    if language == "python":
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            tree = None
+        if tree is not None:
+            for node in tree.body:
+                if isinstance(node, ast.ClassDef) and node.name == cls_name:
+                    methods: list[dict[str, Any]] = []
+                    for item in node.body:
+                        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            m_start = int(getattr(item, "lineno", cls_start))
+                            m_end = int(getattr(item, "end_lineno", m_start))
+                            methods.append(
+                                {
+                                    "name": f"{cls_name}.{item.name}",
+                                    "kind": "method",
+                                    "start_line": m_start,
+                                    "end_line": min(max(m_end, m_start), total_lines),
+                                }
+                            )
+                    return methods
+
+    # Lightweight regex fallback for non-Python or unparseable Python classes.
+    method_re = re.compile(
+        r"^[ \t]+(?:(?:public|private|protected|static|async|pub(?:\([^)]*\))?)\s+)*"
+        r"(?:def|fn|function\*?)?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\("
+    )
+    raw: list[tuple[str, int]] = []
+    for idx in range(cls_start, min(cls_end, total_lines)):
+        line = lines[idx]
+        match = method_re.match(line)
+        if match:
+            name = match.group(1)
+            if name not in ("if", "for", "while", "switch", "match", "return", "catch"):
+                raw.append((name, idx + 1))
+
+    methods = []
+    for i, (name, start) in enumerate(raw):
+        end = raw[i + 1][1] - 1 if i + 1 < len(raw) else min(cls_end, total_lines)
+        methods.append(
+            {
+                "name": f"{cls_name}.{name}",
+                "kind": "method",
+                "start_line": start,
+                "end_line": max(start, end),
+            }
+        )
+    return methods
+
+
 def _extract_symbols(text: str, language: str) -> list[dict[str, Any]]:
     if language == "python":
         return _extract_python_symbols(text)
@@ -168,31 +231,77 @@ def _registration_contract(language: str, cells_dir_rel: str, facade_rel: str) -
     }
 
 
-def _group_symbols_into_cells(
-    symbols: list[dict[str, Any]],
-    *,
-    total_lines: int,
-    stem: str,
-    cells_dir_rel: str,
-    ext: str,
-) -> list[dict[str, Any]]:
-    if not symbols:
-        cell_name = f"{_slugify(stem)}_core"
-        cell_path = f"{cells_dir_rel}/{cell_name}{ext}"
-        return [
-            {
-                "cell_name": cell_name,
-                "cell_path": cell_path,
-                "symbols": [],
-                "start_line": 1,
-                "end_line": max(1, total_lines),
-                "est_lines": max(1, total_lines),
-                "owned_glob": cell_path,
-                "disjoint": True,
-            }
-        ]
+_DOMAIN_STOP_TOKENS: frozenset[str] = frozenset(
+    {
+        "get",
+        "set",
+        "run",
+        "make",
+        "is",
+        "has",
+        "to",
+        "from",
+        "init",
+        "main",
+        "helper",
+        "util",
+        "handle",
+        "test",
+        "parse",
+        "build",
+        "load",
+        "save",
+        "format",
+        "check",
+        "validate",
+        "emit",
+        "print",
+        "read",
+        "write",
+        "find",
+        "list",
+        "create",
+        "delete",
+        "update",
+        "cmd",
+        "core",
+        "cli",
+    }
+)
 
+_CAMEL_PREFIX_RE = re.compile(r"^([A-Z]?[a-z0-9]+|[A-Z]+(?=[A-Z][a-z]|$))")
+
+
+def _extract_domain_token(name: str) -> str | None:
+    """Extract a cohesive domain/command prefix token from a symbol name."""
+    stripped = name.lstrip("_")
+    if not stripped:
+        return None
+    lower_stripped = stripped.lower()
+    if lower_stripped.startswith("cmd_"):
+        remainder = lower_stripped[4:].lstrip("_")
+        if not remainder:
+            return None
+        segment = remainder.split("_", 1)[0]
+        slug = re.sub(r"[^a-z0-9]+", "", segment)
+        return slug or None
+
+    if "_" in stripped:
+        head = stripped.split("_", 1)[0]
+    else:
+        match = _CAMEL_PREFIX_RE.match(stripped)
+        head = match.group(1) if match else stripped
+
+    token = re.sub(r"[^a-z0-9]+", "", head.lower())
+    if len(token) < 2 or token in _DOMAIN_STOP_TOKENS:
+        return None
+    return token
+
+
+def _balanced_chunk_buckets(symbols: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     n = len(symbols)
+    if n == 0:
+        return []
     if n <= 3:
         num_cells = n
     elif n <= 8:
@@ -224,12 +333,66 @@ def _group_symbols_into_cells(
         current_lines += sym_lines
     if current:
         buckets.append(current)
+    return buckets
+
+
+def _group_symbols_into_cells(
+    symbols: list[dict[str, Any]],
+    *,
+    total_lines: int,
+    stem: str,
+    cells_dir_rel: str,
+    ext: str,
+) -> list[dict[str, Any]]:
+    if not symbols:
+        cell_name = f"{_slugify(stem)}_core"
+        cell_path = f"{cells_dir_rel}/{cell_name}{ext}"
+        return [
+            {
+                "cell_name": cell_name,
+                "cell_path": cell_path,
+                "symbols": [],
+                "start_line": 1,
+                "end_line": max(1, total_lines),
+                "est_lines": max(1, total_lines),
+                "owned_glob": cell_path,
+                "disjoint": True,
+            }
+        ]
+
+    labeled_buckets: list[tuple[str, list[dict[str, Any]]]] = []
+    used_domain_clustering = False
+
+    if len(symbols) >= 12:
+        family_indices: dict[str, list[int]] = {}
+        for idx, sym in enumerate(symbols):
+            token = _extract_domain_token(sym["name"])
+            if token is not None:
+                family_indices.setdefault(token, []).append(idx)
+
+        qualifying = [
+            (domain, idxs) for domain, idxs in family_indices.items() if len(idxs) >= 3
+        ]
+        if qualifying:
+            used_domain_clustering = True
+            grouped_indices: set[int] = set()
+            for domain, idxs in qualifying:
+                grouped_indices.update(idxs)
+                labeled_buckets.append((_slugify(domain), [symbols[i] for i in idxs]))
+
+            remaining = [sym for idx, sym in enumerate(symbols) if idx not in grouped_indices]
+            if remaining:
+                for bucket in _balanced_chunk_buckets(remaining):
+                    labeled_buckets.append((_slugify(bucket[0]["name"]), bucket))
+
+    if not used_domain_clustering:
+        for bucket in _balanced_chunk_buckets(symbols):
+            labeled_buckets.append((_slugify(bucket[0]["name"]), bucket))
 
     used_names: set[str] = set()
     cells: list[dict[str, Any]] = []
-    for i, bucket in enumerate(buckets, start=1):
-        lead = _slugify(bucket[0]["name"])
-        base_name = f"cell_{i:02d}_{lead}"
+    for i, (label, bucket) in enumerate(labeled_buckets, start=1):
+        base_name = f"cell_{i:02d}_{label}"
         cell_name = base_name
         suffix = 2
         while cell_name in used_names:
@@ -288,6 +451,11 @@ def plan_strangler_split(
     text = target_path.read_text(encoding="utf-8", errors="replace")
     total_lines = len(text.splitlines())
     symbols = _extract_symbols(text, language)
+    if len(symbols) == 1 and symbols[0]["kind"] == "class":
+        cls_span = symbols[0]["end_line"] - symbols[0]["start_line"] + 1
+        methods = _extract_class_methods(text, symbols[0], language)
+        if len(methods) >= 6 or (cls_span >= 200 and len(methods) >= 2):
+            symbols = methods
     cell_ext = ext if ext in (".py", ".ts", ".js", ".rs", ".go") else _LANGUAGE_EXT[language]
 
     cells = _group_symbols_into_cells(

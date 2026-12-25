@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 import inspect
 import json
 from pathlib import Path
@@ -387,13 +388,13 @@ def run_autopilot_cycle(
             "ci-triage": getattr(ops_pack, "run_ci_triage_sniper", None),
             "hygiene-reap": getattr(ops_pack, "run_shift_hygiene_reaper", None),
         }
-        for step in selected:
+        def _run_step(step: str) -> tuple[Any, list[str]]:
+            step_errors_out: list[str] = []
             fn = dispatch[step]
             if not callable(fn):
                 msg = f"ops_pack function for {step!r} is unavailable"
-                errors.append(msg)
-                results[step] = {"ok": False, "error": msg}
-                continue
+                step_errors_out.append(msg)
+                return {"ok": False, "error": msg}, step_errors_out
             call_kwargs: dict[str, Any] = {
                 "repo_root": root,
                 "apply": apply,
@@ -406,17 +407,55 @@ def run_autopilot_cycle(
             try:
                 step_result = _call_smartscript(fn, call_kwargs)
             except Exception as exc:
-                errors.append(f"{step}: {exc}")
-                results[step] = {"ok": False, "error": str(exc)}
-                continue
-            results[step] = step_result
+                step_errors_out.append(f"{step}: {exc}")
+                return {"ok": False, "error": str(exc)}, step_errors_out
             if isinstance(step_result, Mapping):
                 step_errors = step_result.get("errors")
                 if isinstance(step_errors, Sequence) and not isinstance(
                     step_errors, (str, bytes)
                 ):
                     for err in step_errors:
-                        errors.append(f"{step}: {err}")
+                        step_errors_out.append(f"{step}: {err}")
+            return step_result, step_errors_out
+
+        step_outcomes: dict[str, tuple[Any, list[str]]] = {}
+        if len(selected) == 1:
+            only_step = selected[0]
+            step_outcomes[only_step] = _run_step(only_step)
+        elif not apply:
+            with ThreadPoolExecutor(max_workers=len(selected)) as executor:
+                future_map = {
+                    step: executor.submit(_run_step, step) for step in selected
+                }
+                for step in selected:
+                    try:
+                        step_outcomes[step] = future_map[step].result()
+                    except Exception as exc:  # pragma: no cover - defensive guard
+                        step_outcomes[step] = (
+                            {"ok": False, "error": str(exc)},
+                            [f"{step}: {exc}"],
+                        )
+        else:
+            first_step = selected[0]
+            step_outcomes[first_step] = _run_step(first_step)
+            remaining = selected[1:]
+            with ThreadPoolExecutor(max_workers=len(remaining)) as executor:
+                future_map = {
+                    step: executor.submit(_run_step, step) for step in remaining
+                }
+                for step in remaining:
+                    try:
+                        step_outcomes[step] = future_map[step].result()
+                    except Exception as exc:  # pragma: no cover - defensive guard
+                        step_outcomes[step] = (
+                            {"ok": False, "error": str(exc)},
+                            [f"{step}: {exc}"],
+                        )
+
+        for step in selected:
+            step_result, step_errors_out = step_outcomes[step]
+            results[step] = step_result
+            errors.extend(step_errors_out)
 
     milestone_release: dict[str, Any] | None = None
     if release_on_milestone:

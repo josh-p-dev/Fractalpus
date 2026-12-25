@@ -21,6 +21,7 @@ from typing import Any
 import pytest
 
 from fractalpus.architect import scan_contention
+from fractalpus.architect.strangler_planner import plan_strangler_split
 from fractalpus.polyglot_onboard import preview_onboarding
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -52,6 +53,16 @@ def _run_git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
 def _run_cli(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, "-m", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+def _run_fractalpus_cli(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "fractalpus_cli.py"), *args],
         cwd=str(cwd),
         capture_output=True,
         text=True,
@@ -422,3 +433,145 @@ def test_exorcise_skill_documents_modularize_and_dry_run() -> None:
     skill_md = (REPO_ROOT / "skills" / "exorcise" / "SKILL.md").read_text(encoding="utf-8")
     assert "--modularize" in skill_md
     assert "--dry-run" in skill_md
+
+
+# ---------------------------------------------------------------------------
+# (f) fractalpus architect CLI Cell Dispatch, Fan-In & Domain Clustering
+# ---------------------------------------------------------------------------
+
+
+def test_architect_cli_help() -> None:
+    proc = _run_fractalpus_cli(REPO_ROOT, "architect", "--help")
+    assert proc.returncode == 0, proc.stderr
+    assert "usage: fractalpus architect" in proc.stdout
+
+
+def test_architect_cli_scan_and_default_plan_dispatch(tmp_path: Path) -> None:
+    repo = _build_polyglot_repo(tmp_path / "cli_dispatch", with_git=True)
+
+    scan_proc = _run_fractalpus_cli(REPO_ROOT, "architect", "scan", "--repo", str(repo), "--json")
+    assert scan_proc.returncode == 0, scan_proc.stderr
+    scan_report = json.loads(scan_proc.stdout)
+    top_locks = scan_report["top_locks"]
+    assert len(top_locks) >= 1
+    rec_cmd = top_locks[0]["recommendation"]["command"]
+    assert rec_cmd.startswith("fractalpus architect plan ")
+
+    plan_proc = _run_fractalpus_cli(REPO_ROOT, "architect", "plan", "--repo", str(repo), "--json")
+    assert plan_proc.returncode == 0, plan_proc.stderr
+    plan = json.loads(plan_proc.stdout)
+    assert plan["target_file"] == top_locks[0]["path"]
+    assert plan["safety_checks"]["disjoint_cell_globs"] is True
+
+
+def test_architect_cli_plan_empty_dir_fails_cleanly(tmp_path: Path) -> None:
+    empty = tmp_path / "empty_plan_dir"
+    empty.mkdir()
+    proc = _run_fractalpus_cli(REPO_ROOT, "architect", "plan", "--repo", str(empty), "--json")
+    assert proc.returncode == 2
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is False
+
+
+def test_python_import_fan_in_counts_distinct_importers(tmp_path: Path) -> None:
+    repo = tmp_path / "fanin_repo"
+    app = repo / "app"
+    app.mkdir(parents=True)
+
+    (app / "router_hub.py").write_text(
+        "def dispatch(name: str) -> str:\n    return name\n",
+        encoding="utf-8",
+    )
+    (app / "imp_plain.py").write_text(
+        "from app import router_hub\n\ndef f():\n    return router_hub.dispatch('a')\n",
+        encoding="utf-8",
+    )
+    (app / "imp_alias.py").write_text(
+        "from app import router_hub as rh\n\ndef g():\n    return rh.dispatch('b')\n",
+        encoding="utf-8",
+    )
+    (app / "imp_importlib.py").write_text(
+        "import importlib\n\ndef load_hub():\n    return importlib.import_module('app.router_hub')\n",
+        encoding="utf-8",
+    )
+    (app / "imp_multiline.py").write_text(
+        "from app import (\n    router_hub,\n)\n\ndef h():\n    return router_hub.dispatch('c')\n",
+        encoding="utf-8",
+    )
+
+    report = scan_contention(repo, top_n=10)
+    locks_by_path = {lock["path"]: lock for lock in report["top_locks"]}
+    assert "app/router_hub.py" in locks_by_path
+    assert locks_by_path["app/router_hub.py"]["import_fan_in"] >= 3
+
+
+def test_domain_prefix_clustering_groups_families_disjointly(tmp_path: Path) -> None:
+    repo = tmp_path / "cluster_repo"
+    app = repo / "app"
+    app.mkdir(parents=True)
+
+    cul_funcs = ["cmd_cul_a", "cmd_cul_b", "cmd_cul_c"]
+    hands_funcs = ["cmd_hands_a", "cmd_hands_b", "cmd_hands_c"]
+    ungrouped = ["get_alpha", "set_beta", "run_gamma", "parse_delta", "build_epsilon", "format_zeta"]
+    all_names = cul_funcs + hands_funcs + ungrouped
+
+    lines = ['"""CLI module with cohesive domain command families."""', ""]
+    for name in all_names:
+        lines.extend([f"def {name}(x):", "    return x", ""])
+    (app / "mega_cli.py").write_text("\n".join(lines), encoding="utf-8")
+
+    plan = plan_strangler_split("app/mega_cli.py", repo_path=repo)
+    assert plan["safety_checks"]["disjoint_cell_globs"] is True
+
+    cells = plan["cells"]
+    cul_cells = [c for c in cells if "cul" in c["cell_name"]]
+    hands_cells = [c for c in cells if "hands" in c["cell_name"]]
+    assert len(cul_cells) >= 1
+    assert len(hands_cells) >= 1
+    assert set(cul_funcs).issubset(set(cul_cells[0]["symbols"]))
+    assert set(hands_funcs).issubset(set(hands_cells[0]["symbols"]))
+
+    seen: list[str] = [sym for cell in cells for sym in cell["symbols"]]
+    assert len(seen) == len(set(seen)), f"Duplicate symbols across cells: {seen}"
+    assert set(seen) == set(all_names)
+
+
+def test_single_class_monolith_splits_into_disjoint_method_cells(tmp_path: Path) -> None:
+    repo = tmp_path / "single_class_repo"
+    app = repo / "app"
+    app.mkdir(parents=True)
+
+    lines = ['"""Single large class monolith."""', "", "class MegaService:"]
+    method_names = [
+        "__init__",
+        "load_state",
+        "save_state",
+        "validate_input",
+        "execute_step",
+        "emit_report",
+        "cleanup_temp",
+        "rollback_all",
+    ]
+    for name in method_names:
+        lines.extend([f"    def {name}(self, value):", "        x = value"])
+        # Pad to exceed 200 LOC total across the single class
+        for k in range(25):
+            lines.append(f"        # padding line {k} for {name}")
+        lines.extend(["        return x", ""])
+    (app / "mega_service.py").write_text("\n".join(lines), encoding="utf-8")
+
+    plan = plan_strangler_split("app/mega_service.py", repo_path=repo)
+    assert plan["lines"] >= 200
+    assert plan["safety_checks"]["disjoint_cell_globs"] is True
+
+    cells = plan["cells"]
+    assert len(cells) >= 2, f"Expected >= 2 cells for single-class monolith, got {len(cells)}"
+
+    # Verify disjoint line ranges across cells
+    ranges = sorted((c["start_line"], c["end_line"]) for c in cells)
+    for (s1, e1), (s2, e2) in zip(ranges, ranges[1:]):
+        assert e1 < s2, f"Overlapping cell line ranges: {(s1, e1)} and {(s2, e2)}"
+
+    seen = [sym for cell in cells for sym in cell["symbols"]]
+    assert len(seen) == len(set(seen))
+    assert set(seen) == {f"MegaService.{m}" for m in method_names}

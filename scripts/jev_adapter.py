@@ -83,8 +83,13 @@ _REQUIRED_LEDGER_ATTRS = (
 )
 
 
-def _load_budget_ledger_module() -> Any:
-    """Lazily load `fractalpus.budget.ledger` without mutating `sys.path`."""
+def _load_budget_ledger_module() -> Any | None:
+    """Lazily load `fractalpus.budget.ledger` without mutating `sys.path`.
+
+    Returns ``None`` in standalone plugin installs where ``fractalpus/budget/ledger.py``
+    is not present on disk, so importing ``scripts/jev_adapter.py`` never raises
+    ``FileNotFoundError`` under bare host Python (``PYTHONPATH=""``).
+    """
     try:
         import fractalpus.budget.ledger as ledger_mod
 
@@ -96,14 +101,22 @@ def _load_budget_ledger_module() -> Any:
     if existing is not None and all(hasattr(existing, attr) for attr in _REQUIRED_LEDGER_ATTRS):
         return existing
     ledger_path = Path(__file__).resolve().parent.parent / "fractalpus" / "budget" / "ledger.py"
+    if not ledger_path.is_file():
+        return None
     spec = _importlib_util.spec_from_file_location("fractalpus.budget.ledger", ledger_path)
     if spec is None or spec.loader is None:
-        raise ImportError(f"Unable to load BudgetLedger from {ledger_path}")
+        return None
     mod = _importlib_util.module_from_spec(spec)
     prev = sys.modules.get("fractalpus.budget.ledger")
     sys.modules["fractalpus.budget.ledger"] = mod
     try:
         spec.loader.exec_module(mod)
+    except (ImportError, OSError):
+        if prev is None:
+            sys.modules.pop("fractalpus.budget.ledger", None)
+        else:
+            sys.modules["fractalpus.budget.ledger"] = prev
+        return None
     except Exception:
         if prev is None:
             sys.modules.pop("fractalpus.budget.ledger", None)
@@ -114,10 +127,18 @@ def _load_budget_ledger_module() -> Any:
 
 
 _ledger_mod = _load_budget_ledger_module()
-TYPESAFE_STD_2027_INPUT_USD_PER_1M = _ledger_mod.TYPESAFE_STD_2027_INPUT_USD_PER_1M
-TYPESAFE_STD_2027_OUTPUT_USD_PER_1M = _ledger_mod.TYPESAFE_STD_2027_OUTPUT_USD_PER_1M
-HOSTED_JEV_PRICING_BASIS = _ledger_mod.HOSTED_JEV_PRICING_BASIS
-estimate_hosted_jev_cost_usd = _ledger_mod.estimate_hosted_jev_cost_usd
+TYPESAFE_STD_2027_INPUT_USD_PER_1M: float | None = (
+    _ledger_mod.TYPESAFE_STD_2027_INPUT_USD_PER_1M if _ledger_mod is not None else None
+)
+TYPESAFE_STD_2027_OUTPUT_USD_PER_1M: float | None = (
+    _ledger_mod.TYPESAFE_STD_2027_OUTPUT_USD_PER_1M if _ledger_mod is not None else None
+)
+HOSTED_JEV_PRICING_BASIS: str | None = (
+    _ledger_mod.HOSTED_JEV_PRICING_BASIS if _ledger_mod is not None else None
+)
+estimate_hosted_jev_cost_usd: Callable[..., float | None] | None = (
+    _ledger_mod.estimate_hosted_jev_cost_usd if _ledger_mod is not None else None
+)
 DEFAULT_BUDGET_LEDGER_PATH = Path(".ops/budget_ledger.db")
 DEFAULT_DOGFOOD_RUN_CAP_USD = 0.50
 DEFAULT_DAILY_JEV_CAP_USD = 2.00
@@ -1248,6 +1269,8 @@ def _estimate_cost_usd(
     cache_hit: bool = False,
 ) -> float | None:
     """Deterministic TypeSafe Std 2027 USD cost estimate from token counts."""
+    if estimate_hosted_jev_cost_usd is None:
+        return None
     return estimate_hosted_jev_cost_usd(input_tokens, output_tokens, cache_hit=cache_hit)
 
 
@@ -2452,9 +2475,10 @@ def ask_pack(
             pre_call_tokens = math.ceil(len(body_bytes) / 3.0) + 180 * max(1, len(questions_map))
         if verify_order:
             pre_call_tokens *= 2
+        _input_rate = TYPESAFE_STD_2027_INPUT_USD_PER_1M or 0.0
         pre_call_est_usd = max(
             1e-8,
-            round(pre_call_tokens * TYPESAFE_STD_2027_INPUT_USD_PER_1M / 1_000_000.0, 10),
+            round(pre_call_tokens * _input_rate / 1_000_000.0, 10),
         )
         cap_overrides: dict[str, float] = {}
         if budget_run_cap_usd is not None:
@@ -2472,6 +2496,8 @@ def ask_pack(
                 raise ValueError("budget_ledger_path is None")
             else:
                 ledger_mod = _load_budget_ledger_module()
+                if ledger_mod is None:
+                    raise ImportError("fractalpus.budget.ledger is unavailable in standalone plugin mode")
                 insufficient_cls = (ledger_mod.InsufficientBudgetError,)
                 active_ledger = ledger_mod.BudgetLedger(budget_ledger_path)
                 owns_ledger = True

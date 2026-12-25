@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.8.0] - 2026-12-25
+
+Minor release **Fractalpus v3.8.0** (Wave 12 Monolith Extinction, Rev 39/40 Hyper-Parallelism & QualityMaxx Defaults, Ghost Hands v2 Body, and the Full Self-Evolving Brain, Economics, Proof & Bridges Organ Suite; `45` commits/PRs merged since `v3.7.0`).
+
+### Added, Changed & Fixed
+- **Wave 12 Monolith Extinction (`#2168`, `#2206`, `#2215`):** Shattered the Top-3 Amdahl contention locks (`19,505 -> 727` LOC across `fractalpus/commands/cli_cells/`, `fractalpus/bus_cells/`, and `hooks/guards/`), paired with cellular discovery fixes for organ probes and CLI/bus cells.
+- **Rev 39/40 Hyper-Parallelism, Never-Freeze Ops & QualityMaxx Defaults (`#2184`, `#2173`, `#2172`, `#2196`, `#2204`/`#2214`, `#2169`/`#2207`, `#2174`, `#2192`, `#2205`, `#2208`, `#2216`):** Shipped elastic `<=20`-file fast-lane topology with a dynamic worktree-aware pytest worker governor, `<5s` Merge-Train v2 daemon & never-freeze branch releases, `120s/240s` Heartbeat Supervisor & Auto-CI-Triage v2, `_card_file_lock` fix, atomic temp+`os.fsync()`+replace plugin sync, SHA-256 `cul_bin` parity, hygiene/parity/guard fixes, and Rev 40 QualityMaxx shipped gearing defaults.
+- **Ghost Hands v2 Body (`#2197`, `#2199`, `#2181`, `#2188`, `#2193`, `#2195`, `#2179`):** Shipped Cross-HDESK Choreography Barriers + Focus-Theft Guard, Transactional Visual Assertions & Rollback, Set-of-Mark (SoM) + Crop-Zoom grounding, Live Procedural Cerebellum compilation, 32+ Tab Real Chrome/Edge Farm, Zero-AXTree Dogfood Gauntlet, and ScreenSpot-Pro / OSWorld Visual Grounding Benchmarks.
+- **Self-Evolving Brain, Economics, Proof & Bridges (`#2162`, `#2180`, `#2200`, `#2175`, `#2176`, `#2164`, `#2201`, `#2178`, `#2194`, `#2183`, `#2185`, `#2189`, `#2191`, `#2187`, `#2202`, `#2170`, `#2177`, `#2190`, `#2182`, `#2186`, `#2203`, `#2166`, `#2198`, `#2163`):** Shipped Contextual Thompson Auto-Transmission v2 & `<300ms` Pareto Radar, ParetoBandit, CAGE-Cal, Conflict-Cone Auction Scheduler, Polyglot AST Conflict Cones + `architect apply`, Friction-to-PR Immune Engine, HippoRAG-2 Bi-Temporal Hypergraph, Live GEPA+DGM, 4D MAP-Elites, Sleep Autophagy PR Bot, BoN-MAV, Neuro-PBT, VoI Scout Allocator, SLSA-for-Agents Merkle Provenance, Stigmergic Blackboard, Portable Domain Cartridges & Squad Speciation, 4-Ecosystem Polyglot Crucible + Procedural Mutator + E-Value Gate v2 + Signed Pareto Leaderboard, Chaos Gauntlet + Epistemic Calibration, Zero-Dep Living-Organism MCP Server & GitHub Actions Bridge, and the 6-Pillar SOTA Blueprint.
+- **Honesty Note:** `v3.8.0` ships the complete modular cellular organ suite as verified standalone modules and cells; `v3.9.0` ("The Great Awakening") wires all organs into default lifecycle loops alongside full 4-Axis Live Crucible proof. Hosted `jev-1.16.0` (`https://api.typesafe.ai`) remains an optional paid hosted API; only local deterministic tiers execute at `$0`.
+
 ## [3.7.0] - 2026-12-25
 
 Minor release **Fractalpus v3.7.0** (Box A+Z Frontier Singularity: `research_swarm` Main-Content Extractor & Bi-Temporal Prior-Art Pyramid, Ghost Hands 3-Tier Visual Grounding Cascade & Live Procedural Cerebellum Compilation, Non-Ceiling Self-Evolving Pareto Archive Loop, Wave 11 Monolith Surgery `-12,197` Net LOC, Crucible & Arena Cures, and Living-Docs Parity Gate).

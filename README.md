@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="#license"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-6d28d9?style=flat-square&amp;labelColor=0f172a" /></a>
-  <img alt="Version: 3.7.0" src="https://img.shields.io/badge/version-3.7.0-7e22ce?style=flat-square&amp;labelColor=0f172a" />
+  <img alt="Version: 3.8.0" src="https://img.shields.io/badge/version-3.8.0-7e22ce?style=flat-square&amp;labelColor=0f172a" />
   <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-0e7490?style=flat-square&amp;labelColor=0f172a" />
   <img alt="Dependencies: zero" src="https://img.shields.io/badge/dependencies-zero-047857?style=flat-square&amp;labelColor=0f172a" />
   <a href="llms.txt"><img alt="Agent-Native: llms.txt" src="https://img.shields.io/badge/agent--native-llms.txt-6b21a8?style=flat-square&amp;labelColor=0f172a" /></a>
@@ -25,7 +25,7 @@
 
 ```bash
 pip install \
-  https://github.com/josh-p-dev/Fractalpus/releases/download/v3.7.0/fractalpus-3.7.0-py3-none-any.whl
+  https://github.com/josh-p-dev/Fractalpus/releases/download/v3.8.0/fractalpus-3.8.0-py3-none-any.whl
 fractalpus install --mode copy
 fractalpus init --auto
 fractalpus v3-status
@@ -80,12 +80,12 @@ The medium is the message. Fractalpus builds, audits, releases, and self-upgrade
 <!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:START -->
 | Metric | Live Value | Source |
 | :--- | :--- | :--- |
-| **Version** | `v3.7.0` | `pyproject.toml` |
-| **Top-Level CLI Commands** | `62` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
+| **Version** | `v3.8.0` | `pyproject.toml` |
+| **Top-Level CLI Commands** | `82` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
 | **Bundled Skills** | `18` | `skills/*/SKILL.md` |
 | **PCP Matrix** | `5 × 9` (`5` levels × `9` core roles) | `pcp/levels/` × `pcp/roles/` |
 | **Live Scripts** | `68` | `scripts/*.py` |
-| **Core Python Modules** | `251` | `fractalpus/**/*.py` |
+| **Core Python Modules** | `376` | `fractalpus/**/*.py` |
 | **Shift Budgets (Turns)** | L0 `50/60` · L1–L3 `15/20` | `fractalpus.config.json` (`shift_budgets`) |
 | **Gear & Auto-Transmission** | `cruise` (`auto_transmission: true`) | `fractalpus.config.json` (`gear_state`) |
 | **Parallelism Default** | `#unlimited` (`null` caps across all tiers) | `fractalpus.config.json` (`topology`) |
@@ -103,7 +103,7 @@ Zero runtime dependencies. Python `3.10+`. Works inside any existing repository 
 ### Step 1 — Install & Initialize
 
 ```bash
-pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v3.7.0/fractalpus-3.7.0-py3-none-any.whl
+pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v3.8.0/fractalpus-3.8.0-py3-none-any.whl
 # Or track main: pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
 fractalpus install --mode copy
 fractalpus init --auto
@@ -159,7 +159,7 @@ Prefer pinned releases? Run `fractalpus upgrade --from-github --latest` to pull 
 
 ## What's New in v3.x
 
-### `v3.7.0` — Latest, Live on `main`
+### `v3.8.0` — Latest, Live on `main`
 
 Minor release shipping **Box A+Z Frontier Singularity** (`research_swarm` Main-Content Extractor & Bi-Temporal Prior-Art Pyramid, Ghost Hands 3-Tier Visual Grounding Cascade & Live Procedural Cerebellum Compilation, Non-Ceiling Self-Evolving Pareto Archive Loop), **Wave 11 Monolith Surgery (`-12,197` Net LOC)**, **Crucible & Arena Cures**, and the **Fail-Closed Living-Docs Parity Gate**:
 
@@ -714,7 +714,32 @@ Common high-signal invocations: `fractalpus init --auto` · `fractalpus upgrade 
 | `fractalpus discover` | `[--repo <dir>]`, `--export-bridges`, `--harnesses <list>`, `--dry-run`, `--check`, `--json`, `--out <path>` | Probe installed harnesses, analyze primitive gaps, or export/drift-check cross-harness bridges |
 | `fractalpus upgrade` | `--repo`, `--all-repos`, `--dry-run`, `--migrate-legacy`, `--plugins-dir`, `--from-github`, `--auto-upgrade`, `--ref`, `--mode`, `--force`, `--check`, `--latest`, `--allow-downgrade`, `--json` | Refresh plugin install, check/pull GitHub Releases, update `.ops/fractalpus.lock.json`, and run idempotent migrations (`upgrade --all-repos` updates every fleet repo) |
 
-> **Namespace note:** `fractalpus init-org` aliases `fractalpus init`; `fractalpus worktrees` aliases `fractalpus worktree`. The installed console script (`fractalpus/cli.py`) additionally mounts `evolve` (`propose`, `shadow-run`, `prune`, `status`) and `elegance` outside the 62 AST commands in [`scripts/fractalpus_cli.py`](scripts/fractalpus_cli.py).
+#### v3.8.0 Cellular Organ Suite (20 commands)
+
+| Command | Key Subcommands / Flags | Purpose |
+| :--- | :--- | :--- |
+| `fractalpus auction` | `[args...]` | Conflict-Cone Auction Scheduler for disjoint wave/PR allocation |
+| `fractalpus autophagy-bot` | `[args...]` | Sleep Autophagy PR Bot for automated cruft and monolith pruning |
+| `fractalpus autopilot` | `[args...]` | Autonomous wave and workflow autopilot runner |
+| `fractalpus bon-mav` | `[args...]` | Best-of-N Multi-Agent Verification (BoN-MAV) tournament runner |
+| `fractalpus cartridge` | `[args...]` | Portable Domain Cartridges and squad speciation manager |
+| `fractalpus ci-triage` | `[args...]` | Auto-CI-Triage v2 failure classifier and cure synthesizer |
+| `fractalpus evo-daemon` | `[args...]` | Live GEPA+DGM and 4D MAP-Elites self-evolving archive daemon |
+| `fractalpus gh-browser-farm` | `[args...]` | Ghost Hands v2 32+ tab real Chrome/Edge browser farm |
+| `fractalpus gh-cerebellum` | `[args...]` | Ghost Hands v2 live procedural cerebellum compiler & replay |
+| `fractalpus gh-gauntlet` | `[args...]` | Ghost Hands v2 zero-AXTree dogfood gauntlet |
+| `fractalpus gh-screenspot` | `[args...]` | ScreenSpot-Pro / OSWorld visual grounding benchmark harness |
+| `fractalpus gh-som-zoom` | `[args...]` | Set-of-Mark (SoM) + crop-zoom visual grounding CLI |
+| `fractalpus leaderboard` | `[args...]` | Cryptographically signed release-over-release Pareto leaderboard |
+| `fractalpus mcp` | `[args...]` | Zero-dependency Living-Organism MCP server and bridge |
+| `fractalpus memory` | `[args...]` | HippoRAG-2 bi-temporal provenance hypergraph and PPR recall |
+| `fractalpus merkle` | `[args...]` | SLSA-for-Agents Merkle provenance ledger and receipt verifier |
+| `fractalpus neuro-pbt` | `[args...]` | Neuro-PBT population-based training and evolution runner |
+| `fractalpus stigmergic-board` | `[args...]` | Stigmergic Blackboard coordination and pheromone board |
+| `fractalpus supervisor-daemon` | `[args...]` | `120s/240s` Heartbeat Supervisor daemon for non-freezing swarms |
+| `fractalpus voi-plan` | `[args...]` | Value-of-Information (VoI) Scout Allocator and wave planner |
+
+> **Namespace note:** `fractalpus init-org` aliases `fractalpus init`; `fractalpus worktrees` aliases `fractalpus worktree`. The installed console script (`fractalpus/cli.py`) additionally mounts `evolve` (`propose`, `shadow-run`, `prune`, `status`) and `elegance` outside the 82 AST commands in [`scripts/fractalpus_cli.py`](scripts/fractalpus_cli.py).
 
 </details>
 

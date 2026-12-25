@@ -1,8 +1,8 @@
-# Fractalpus (`v3.7.0`) — Agent-Native Setup & Configuration Reference
+# Fractalpus (`v3.8.0`) — Agent-Native Setup & Configuration Reference
 
 **Plain-English intro:** If you've ever watched a single AI coding session lose the plot halfway through a big feature, overwrite its own work, or burn tokens re-explaining the repo, Fractalpus fixes that. It turns any repository into a coordinated multi-agent team with strict file ownership, automatic context recovery, built-in safety guardrails, and GitHub Issues as shared memory — using pure Python 3.10+ stdlib with zero third-party dependencies.
 
-This guide is for both human maintainers and autonomous AI agents (Antigravity, Codex, Claude Code, Cursor, or custom harnesses) installing, configuring, and verifying **Fractalpus `v3.7.0`** (*Octopus fractalis agenticus*).
+This guide is for both human maintainers and autonomous AI agents (Antigravity, Codex, Claude Code, Cursor, or custom harnesses) installing, configuring, and verifying **Fractalpus `v3.8.0`** (*Octopus fractalis agenticus*).
 
 > **For Agents Reading This Repo:** If a user asks you to set up, onboard, configure, tune, or upgrade Fractalpus in their repository, **follow [`AGENT-ONBOARDING-INTERVIEW.md`](AGENT-ONBOARDING-INTERVIEW.md) first**. It provides the Phase 0 auto-inspection checklist, Day-1 branching setup interview, and Day-2+ lifecycle routing table, linking back here only for deep schema/CLI details.
 
@@ -25,10 +25,10 @@ This guide is for both human maintainers and autonomous AI agents (Antigravity, 
 
 Fractalpus packages a collision-free `fractalpus/` Python namespace (`fractalpus.cli`, `fractalpus.org_bus`, `fractalpus.gh_board`, `fractalpus.config_loader`, `fractalpus.migrations`, `fractalpus.hooks`) with the complete plugin tree bundled inside `fractalpus/_plugin_root/` via the in-tree PEP 517 backend (`fractalpus/_build_backend.py`) and wheel data files including `share/fractalpus/assets/logo.svg` (sourced from `assets/logo.svg`). Top-level `scripts/` and `hooks/` packages are never installed into downstream `site-packages/`.
 
-**Option A — Pinned `v3.7.0` Release Wheel (One-Liner):**
+**Option A — Pinned `v3.8.0` Release Wheel (One-Liner):**
 
 ```bash
-pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v3.7.0/fractalpus-3.7.0-py3-none-any.whl
+pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v3.8.0/fractalpus-3.8.0-py3-none-any.whl
 fractalpus install --mode copy
 fractalpus doctor --repo /path/to/your-repo
 ```
@@ -115,15 +115,15 @@ Files stamped by `fractalpus init`:
 - **Helium `eco` defaults:** Default `eco` gear tier routing locks `l1` and `l2` to `gemini-helium-medium` and `l3`, `l3_subagent`, `worker`, and `subagent` to `gemini-helium-low`.
 
 <!-- FRACTALPUS:AUTOGEN:START -->
-> **Live Release Summary (`v3.7.0` — Auto-Synced):**
+> **Live Release Summary (`v3.8.0` — Auto-Synced):**
 > - **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`) — zero arbitrary slot caps; bounded only by disjoint file ownership and physical backpressure.
 > - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
-> - **Verified Surface Parity:** `62` top-level `fractalpus` CLI commands · `5` PCP levels × `9` core PCP roles · `18` bundled skills · `68` scripts.
-> - **Latest Highlights (`v3.7.0` from `CHANGELOG.md`):**
->   - **Box A-1+Z-2 `research_swarm` Main-Content Extractor & Stigmergic Bi-Temporal Prior-Art Pyramid (`#2065` / `#2055`):** Shipped the stdlib Main-Content Extractor and Stigmergic Bi-Temporal Prior-Art Pyramid…
->   - **Wave 11 Monolith Surgery (`-12,197` Net LOC) & 4 RSI Cures (`#2072` / `#2058`, `#2025`):** Split `org_bus_supervisor` and `org_vitals` into 19 acyclic cells (`-12,197` net LOC) alongside 4 RSI cures…
->   - **Clean-Machine `v3.6.0` Downstream Crucibles, Paired 3-Axis Arena & Public-Surface Audit (`#2073` / `#2054`):** Published the clean-machine `v3.6.0` downstream crucibles, paired `v3.5.0` vs `v3.6.0` 3-axis…
->   - **Box A-2+A-3 Ghost Hands 3-Tier Visual Grounding Cascade & Live Procedural Cerebellum Compilation (`#2128` / `#2057`):** Shipped the 3-tier universal visual grounding cascade (`1.00` vs `0.40` synthetic…
+> - **Verified Surface Parity:** `82` top-level `fractalpus` CLI commands · `5` PCP levels × `9` core PCP roles · `18` bundled skills · `68` scripts.
+> - **Latest Highlights (`v3.8.0` from `CHANGELOG.md`):**
+>   - **Wave 12 Monolith Extinction (`#2168`, `#2206`, `#2215`):** Shattered the Top-3 Amdahl contention locks (`19,505 -> 727` LOC across `fractalpus/commands/cli_cells/`, `fractalpus/bus_cells/`, and…
+>   - **Rev 39/40 Hyper-Parallelism, Never-Freeze Ops & QualityMaxx Defaults (`#2184`, `#2173`, `#2172`, `#2196`, `#2204`/`#2214`, `#2169`/`#2207`, `#2174`, `#2192`, `#2205`, `#2208`, `#2216`):** Shipped elastic…
+>   - **Ghost Hands v2 Body (`#2197`, `#2199`, `#2181`, `#2188`, `#2193`, `#2195`, `#2179`):** Shipped Cross-HDESK Choreography Barriers + Focus-Theft Guard, Transactional Visual Assertions & Rollback, Set-of-Mark…
+>   - **Self-Evolving Brain, Economics, Proof & Bridges (`#2162`, `#2180`, `#2200`, `#2175`, `#2176`, `#2164`, `#2201`, `#2178`, `#2194`, `#2183`, `#2185`, `#2189`, `#2191`, `#2187`, `#2202`, `#2170`, `#2177`…
 > - **Single-Source Sync Gate:** `python -B scripts/sync_living_docs.py --write` (deterministic, offline-safe CI parity check).
 <!-- FRACTALPUS:AUTOGEN:END -->
 
@@ -220,9 +220,9 @@ Files stamped by `fractalpus init`:
 
 ---
 
-## 4. Native CLI Reference (All 62 Top-Level Commands — v3.7.0)
+## 4. Native CLI Reference (All 82 Top-Level Commands — v3.8.0)
 
-Fractalpus `v3.7.0` exposes **62 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
+Fractalpus `v3.8.0` exposes **82 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
 
 Key nested v3 surfaces:
 - **Dad-mode diagnostics:** `fractalpus v3-status`, `fractalpus v3-doctor`, `fractalpus live-probes`, `fractalpus capabilities --verify-live`
@@ -292,12 +292,32 @@ Key nested v3 surfaces:
 | `fractalpus stigmergy` | `[args...]` | Stigmergic coordination compiler |
 | `fractalpus architect` | `[args...]` | Generate architecture & Amdahl contention analysis for repositories and waves |
 | `fractalpus exorcise` | `[args...]` | AI-native 5-phase brownfield repository exorcism council |
-| `fractalpus v3-doctor` | `[--json]` | `v3.6.0` health and readiness diagnostics |
-| `fractalpus v3-status` | `[--json]` | `v3.6.0` concise status summary |
+| `fractalpus v3-doctor` | `[--json]` | `v3.8.0` health and readiness diagnostics |
+| `fractalpus v3-status` | `[--json]` | `v3.8.0` concise status summary |
+| `fractalpus auction` | `[args...]` | Conflict-Cone Auction Scheduler for disjoint wave/PR allocation |
+| `fractalpus autophagy-bot` | `[args...]` | Sleep Autophagy PR Bot for automated cruft and monolith pruning |
+| `fractalpus autopilot` | `[args...]` | Autonomous wave and workflow autopilot runner |
+| `fractalpus bon-mav` | `[args...]` | Best-of-N Multi-Agent Verification (BoN-MAV) tournament runner |
+| `fractalpus cartridge` | `[args...]` | Portable Domain Cartridges and squad speciation manager |
+| `fractalpus ci-triage` | `[args...]` | Auto-CI-Triage v2 failure classifier and cure synthesizer |
+| `fractalpus evo-daemon` | `[args...]` | Live GEPA+DGM and 4D MAP-Elites self-evolving archive daemon |
+| `fractalpus gh-browser-farm` | `[args...]` | Ghost Hands v2 32+ tab real Chrome/Edge browser farm |
+| `fractalpus gh-cerebellum` | `[args...]` | Ghost Hands v2 live procedural cerebellum compiler & replay |
+| `fractalpus gh-gauntlet` | `[args...]` | Ghost Hands v2 zero-AXTree dogfood gauntlet |
+| `fractalpus gh-screenspot` | `[args...]` | ScreenSpot-Pro / OSWorld visual grounding benchmark harness |
+| `fractalpus gh-som-zoom` | `[args...]` | Set-of-Mark (SoM) + crop-zoom visual grounding CLI |
+| `fractalpus leaderboard` | `[args...]` | Cryptographically signed release-over-release Pareto leaderboard |
+| `fractalpus mcp` | `[args...]` | Zero-dependency Living-Organism MCP server and bridge |
+| `fractalpus memory` | `[args...]` | HippoRAG-2 bi-temporal provenance hypergraph and PPR recall |
+| `fractalpus merkle` | `[args...]` | SLSA-for-Agents Merkle provenance ledger and receipt verifier |
+| `fractalpus neuro-pbt` | `[args...]` | Neuro-PBT population-based training and evolution runner |
+| `fractalpus stigmergic-board` | `[args...]` | Stigmergic Blackboard coordination and pheromone board |
+| `fractalpus supervisor-daemon` | `[args...]` | `120s/240s` Heartbeat Supervisor daemon for non-freezing swarms |
+| `fractalpus voi-plan` | `[args...]` | Value-of-Information (VoI) Scout Allocator and wave planner |
 
 > **Merge-train crosscheck:** `fractalpus train run --branches feature-a feature-b --crosscheck [--crosscheck-policy {advisory,gate,gate_p0}] [--crosscheck-cmd <cmd>]` runs the 4-variant behavioral crosscheck during train execution (`--branches` is required; defaults to enabled with `gate_p0` for 2+ branches, `advisory` otherwise) and attaches `crosscheck_result` to the receipt (see [`docs/wave11_cli.md`](wave11_cli.md)).
 
-### Fleet Lifecycle & Upgrade (`v3.7.0`)
+### Fleet Lifecycle & Upgrade (`v3.8.0`)
 
 See [`UPGRADING.md`](UPGRADING.md) or invoke `/upgrade` ([`skills/upgrade/SKILL.md`](../skills/upgrade/SKILL.md)) for full upgrade & `SessionStart` auto-sync details.
 
@@ -378,7 +398,7 @@ fractalpus board close --repo owner/name --issue <M> --comment "Merged in #<PR> 
 
 ## 5. Strict 4-Tier Topology, 5×9 PCP Matrix & 18 Bundled Skills
 
-Fractalpus `v3.7.0` enforces the **strict 4-tier architecture** (`l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`):
+Fractalpus `v3.8.0` enforces the **strict 4-tier architecture** (`l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`):
 
 ```text
 L0 (org_bus:L1) -> L1 (org_bus:L2) -> L2 (org_bus:L3) -> Top-Level Mode A L3 -> Native /swarm Atomic Subagents
@@ -505,7 +525,7 @@ Controls the strict 4-tier fan-out contract enforced by `hooks/fractal_topology_
 | `routing` | `mode` (`"balanced"` \| `"budget-fast"` \| `"frontier-heavy"`), `allow_fallback` (`true`), `respect_role_overrides` (`true`) |
 | `chief_of_staff` | `enabled` (`true`), `role` (`"chief_of_staff"`), `default_model_tier` (`"worker"`), `allow_at_levels` (`["L0", "L1", "L2", "L3"]`) |
 
-### Control Plane & Runtime Config Sections (Live in `v3.7.0`)
+### Control Plane & Runtime Config Sections (Live in `v3.8.0`)
 
 All six configuration sections below are schema-validated in `fractalpus.config.json` / `fractalpus.config.schema.json` and backed by live bundled modules in `scripts/` (`org_bus_supervisor.py`, `graveyard_graph.py`, `merge_train.py`, `routing_bandit.py`, `rsi_propose.py`, `org_vitals.py`, `ci_router.py`) and native CLI commands (`fractalpus top`, `fractalpus train`, `fractalpus crosscheck`, `fractalpus cul`, `fractalpus gear`, `fractalpus vitals`, `fractalpus watch`).
 

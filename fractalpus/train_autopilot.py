@@ -18,8 +18,16 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Sequence
+
+from fractalpus.autopilot.phase4_semantic_gate import (
+    AST_MERGE_DRIVERS,
+    normalize_ast_merge_driver,
+    run_phase4_semantic_gate,
+    run_semistructured_ast_merge,
+)
 
 
 SUCCESS_CONCLUSIONS = frozenset({"SUCCESS", "SKIPPED", "NEUTRAL"})
@@ -62,7 +70,6 @@ DEFAULT_GH_TIMEOUT = 30.0
 DEFAULT_MAX_BATCH_SIZE = 8
 DEFAULT_MAX_BISECT_DEPTH = 4
 DEFAULT_MAX_REBASE_ATTEMPTS = 2
-DEFAULT_PARALLEL_FETCH_WORKERS = 8
 
 GH_RATE_LIMIT_EXIT_CODE = 75
 RATE_LIMIT_BACKOFF_SCHEDULE: tuple[float, ...] = (2.0, 4.0, 8.0)
@@ -202,6 +209,7 @@ def _invoke_gh_cmd_with_backoff(
     max_backoff: float = RATE_LIMIT_MAX_BACKOFF_SECONDS,
     sleep_fn: Callable[[float], None] | None = None,
     jitter_fn: Callable[[float], float] | None = None,
+    on_rate_limit: Callable[[], None] | None = None,
 ) -> CommandResult:
     """Execute a gh command with unified timeout and HTTP 403/429 jittered backoff."""
     sleeper = sleep_fn or time.sleep
@@ -214,6 +222,8 @@ def _invoke_gh_cmd_with_backoff(
             res = runner(cmd, None)
         if not _is_rate_limit_response(res.returncode, res.stdout, res.stderr):
             return res
+        if on_rate_limit is not None:
+            on_rate_limit()
         if attempts > max_retries:
             detail = (res.stderr or res.stdout or f"gh exited {res.returncode}").strip()
             raise RateLimitExceededError(
@@ -1081,6 +1091,9 @@ class AutopilotEngine:
         max_bisect_depth: int = DEFAULT_MAX_BISECT_DEPTH,
         max_rebase_attempts: int = DEFAULT_MAX_REBASE_ATTEMPTS,
         auto_rebase: bool = False,
+        ast_merge_driver: str = "off",
+        repo_dir: str | Path | None = None,
+        phase4_gate_runner: Callable[..., Any] | None = None,
         friction_radar: bool = False,
         ops_dir: str | Path | None = None,
         red_pr_threshold_s: float = 120.0,
@@ -1105,6 +1118,9 @@ class AutopilotEngine:
         self.max_bisect_depth = max(0, int(max_bisect_depth))
         self.max_rebase_attempts = max(1, int(max_rebase_attempts))
         self.auto_rebase = auto_rebase
+        self.ast_merge_driver = normalize_ast_merge_driver(ast_merge_driver)
+        self.repo_dir = Path(repo_dir) if repo_dir is not None else None
+        self.phase4_gate_runner = phase4_gate_runner
         self.friction_radar = friction_radar
         self.ops_dir = ops_dir
         self.red_pr_threshold_s = float(red_pr_threshold_s)
@@ -1121,9 +1137,14 @@ class AutopilotEngine:
             self.event_sink(payload)
         return payload
 
-    def _gh(self, args: list[str]) -> CommandResult:
+    def _gh(
+        self,
+        args: list[str],
+        *,
+        on_rate_limit: Callable[[], None] | None = None,
+    ) -> CommandResult:
         cmd = ["gh", *args]
-        if self.repo and "--repo" not in args:
+        if self.repo and "--repo" not in args and (not args or args[0] != "api"):
             cmd.extend(["--repo", self.repo])
         return _invoke_gh_cmd_with_backoff(
             cmd,
@@ -1131,7 +1152,114 @@ class AutopilotEngine:
             timeout=self.gh_timeout,
             sleep_fn=self.sleep_fn,
             jitter_fn=self.jitter_fn,
+            on_rate_limit=on_rate_limit,
         )
+
+    @staticmethod
+    def _normalize_graphql_pr(node: dict[str, Any]) -> dict[str, Any]:
+        raw_files = (node.get("files") or {}).get("nodes") or []
+        files = [
+            {"path": str(item["path"])}
+            for item in raw_files
+            if isinstance(item, dict) and item.get("path")
+        ]
+        rollup: list[dict[str, Any]] = []
+        commit_nodes = (node.get("commits") or {}).get("nodes") or []
+        if commit_nodes and isinstance(commit_nodes[-1], dict):
+            commit_obj = commit_nodes[-1].get("commit") or {}
+            ctx_nodes = (
+                (commit_obj.get("statusCheckRollup") or {})
+                .get("contexts", {})
+                .get("nodes")
+                or []
+            )
+            for ctx in ctx_nodes:
+                if not isinstance(ctx, dict):
+                    continue
+                if "context" in ctx and "conclusion" not in ctx:
+                    entry: dict[str, Any] = {
+                        "context": ctx.get("context"),
+                        "state": ctx.get("state"),
+                    }
+                    if ctx.get("targetUrl"):
+                        entry["targetUrl"] = ctx["targetUrl"]
+                    if ctx.get("createdAt"):
+                        entry["createdAt"] = ctx["createdAt"]
+                    rollup.append(entry)
+                else:
+                    entry = {
+                        "name": ctx.get("name"),
+                        "status": ctx.get("status"),
+                        "conclusion": ctx.get("conclusion"),
+                    }
+                    if ctx.get("detailsUrl"):
+                        entry["detailsUrl"] = ctx["detailsUrl"]
+                    if ctx.get("completedAt"):
+                        entry["completedAt"] = ctx["completedAt"]
+                    rollup.append(entry)
+
+        normalized: dict[str, Any] = {
+            "number": int(node["number"]),
+            "headRefOid": node.get("headRefOid") or "",
+            "headRefName": node.get("headRefName") or "",
+            "isDraft": bool(node.get("isDraft")),
+            "mergeable": node.get("mergeable") or "UNKNOWN",
+            "mergeStateStatus": node.get("mergeStateStatus") or "",
+            "statusCheckRollup": rollup,
+            "files": files,
+            "body": node.get("body") or "",
+            "state": node.get("state") or "OPEN",
+        }
+        if "updatedAt" in node:
+            normalized["updatedAt"] = node["updatedAt"]
+        if "createdAt" in node:
+            normalized["createdAt"] = node["createdAt"]
+        return normalized
+
+    def _fetch_prs_batched_graphql(self, pr_nums: list[int]) -> list[dict[str, Any]] | None:
+        if not self.repo or len(pr_nums) <= 1:
+            return None
+        try:
+            owner, repo_name = _split_repo_owner_name(self.repo)
+        except ValueError:
+            return None
+
+        extra_fields = " updatedAt createdAt" if self.friction_radar else ""
+        pr_selection = (
+            "number headRefOid headRefName isDraft mergeable mergeStateStatus body state"
+            f"{extra_fields} "
+            "files(first: 100) { nodes { path } } "
+            "commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes { "
+            "__typename "
+            "... on CheckRun { name status conclusion detailsUrl completedAt } "
+            "... on StatusContext { context state targetUrl createdAt } "
+            "} } } } } }"
+        )
+        aliases = "\n".join(
+            f"pr_{num}: pullRequest(number: {num}) {{ {pr_selection} }}"
+            for num in pr_nums
+        )
+        owner_json = json.dumps(owner)
+        name_json = json.dumps(repo_name)
+        query = f"query {{ repository(owner: {owner_json}, name: {name_json}) {{\n{aliases}\n}} }}"
+        res = self._gh(["api", "graphql", "-f", f"query={query}"])
+        if res.returncode != 0:
+            return None
+        try:
+            payload = json.loads(res.stdout or "")
+        except json.JSONDecodeError:
+            return None
+        repo_data = (payload.get("data") or {}).get("repository")
+        if not isinstance(repo_data, dict):
+            return None
+
+        results: list[dict[str, Any]] = []
+        for num in pr_nums:
+            node = repo_data.get(f"pr_{num}")
+            if not isinstance(node, dict) or "number" not in node:
+                return None
+            results.append(self._normalize_graphql_pr(node))
+        return results
 
     def fetch_candidate_prs(self) -> list[dict[str, Any]]:
         fields = "number,headRefOid,headRefName,isDraft,mergeable,mergeStateStatus,statusCheckRollup,files,body,state"
@@ -1139,18 +1267,55 @@ class AutopilotEngine:
             fields += ",updatedAt,createdAt"
         if self.pr_numbers:
             pr_nums = list(self.pr_numbers)
-            max_workers = min(DEFAULT_PARALLEL_FETCH_WORKERS, max(1, len(pr_nums)))
+            if len(pr_nums) > 1 and self.repo:
+                batched = self._fetch_prs_batched_graphql(pr_nums)
+                if batched is not None:
+                    return batched
+
+            if len(pr_nums) == 1:
+                res = self._gh(["pr", "view", str(pr_nums[0]), "--json", fields])
+                if res.returncode != 0:
+                    raise RuntimeError(f"gh pr view {pr_nums[0]} failed: {res.stderr.strip()}")
+                return [json.loads(res.stdout)]
+
+            # Adaptive AIMD rate-limit-governed dynamic concurrency (zero static worker cap).
+            lock = threading.Lock()
+            window = len(pr_nums)
+            rate_limited_in_wave = False
+
+            def _on_rate_limit() -> None:
+                nonlocal window, rate_limited_in_wave
+                with lock:
+                    rate_limited_in_wave = True
+                    window = max(1, window // 2)
 
             def _fetch_one(num: int) -> dict[str, Any]:
-                res = self._gh(["pr", "view", str(num), "--json", fields])
+                res = self._gh(
+                    ["pr", "view", str(num), "--json", fields],
+                    on_rate_limit=_on_rate_limit,
+                )
                 if res.returncode != 0:
                     raise RuntimeError(f"gh pr view {num} failed: {res.stderr.strip()}")
                 return json.loads(res.stdout)
 
-            if max_workers == 1:
-                return [_fetch_one(pr_nums[0])]
-            with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                return list(pool.map(_fetch_one, pr_nums))
+            results: list[dict[str, Any]] = []
+            idx = 0
+            total = len(pr_nums)
+            while idx < total:
+                with lock:
+                    cur_window = max(1, window)
+                    rate_limited_in_wave = False
+                batch = pr_nums[idx : idx + cur_window]
+                if len(batch) == 1:
+                    results.append(_fetch_one(batch[0]))
+                else:
+                    with ThreadPoolExecutor(max_workers=len(batch)) as pool:
+                        results.extend(list(pool.map(_fetch_one, batch)))
+                idx += len(batch)
+                with lock:
+                    if not rate_limited_in_wave and window < total:
+                        window = min(total, window + 1)
+            return results
 
         res = self._gh(["pr", "list", "--state", "open", "--json", fields])
         if res.returncode != 0:
@@ -1316,6 +1481,52 @@ class AutopilotEngine:
                     )
                 )
                 continue
+
+            if self.ast_merge_driver != "off" and (
+                self.phase4_gate_runner is not None or self.repo_dir is not None
+            ):
+                gate_root = self.repo_dir or Path(".")
+                if self.phase4_gate_runner is not None:
+                    p4_raw = self.phase4_gate_runner(gate_root, sorted(ev.files))
+                else:
+                    p4_raw = run_phase4_semantic_gate(gate_root, sorted(ev.files))
+                if hasattr(p4_raw, "passed"):
+                    p4_passed = bool(p4_raw.passed)
+                    p4_dict = p4_raw.to_dict() if hasattr(p4_raw, "to_dict") else {}
+                    repair_packet = getattr(p4_raw, "repair_packet", None)
+                elif isinstance(p4_raw, dict):
+                    p4_passed = bool(p4_raw.get("passed"))
+                    p4_dict = p4_raw
+                    repair_packet = p4_raw.get("repair_packet")
+                else:
+                    p4_passed = False
+                    p4_dict = {"verdict": "REJECT_ROUTE_TO_REPAIR"}
+                    repair_packet = {"verdict": "REJECT_ROUTE_TO_REPAIR", "error": "Invalid gate result"}
+
+                if not p4_passed:
+                    events.append(
+                        self._emit(
+                            {
+                                "event": "PR_PHASE4_SEMANTIC_GATE_FAILED",
+                                "pr": num,
+                                "head_sha": ev.head_sha,
+                                "verdict": p4_dict.get("verdict", "REJECT_ROUTE_TO_REPAIR"),
+                                "phase4_result": p4_dict,
+                                "repair_packet": repair_packet,
+                            }
+                        )
+                    )
+                    events.append(
+                        self._emit(
+                            {
+                                "event": "PR_ROUTED_TO_REPAIR",
+                                "pr": num,
+                                "head_sha": ev.head_sha,
+                                "repair_packet": repair_packet,
+                            }
+                        )
+                    )
+                    continue
 
             # Immediate disjoint singleton stream-merge: merge all ready singletons
             # in the same cycle without a 1-merge break or inter-merge sleep.
@@ -1587,6 +1798,10 @@ def build_speculative_stack(
     target_ref: str = "refs/heads/speculative/next",
     repo_dir: str | Path = ".",
     runner: CommandRunner | None = None,
+    ast_merge_driver: str = "off",
+    phase4_gate_runner: Callable[..., Any] | None = None,
+    run_lint_type: bool = True,
+    run_cone_tests: bool = True,
 ) -> dict[str, Any]:
     """Build a throwaway speculative integration ref in an isolated temp worktree."""
     exec_runner: CommandRunner = runner or _default_runner
@@ -1598,6 +1813,7 @@ def build_speculative_stack(
         for branch in branches:
             _validate_git_ref(branch)
         normalized_target = _normalize_speculative_ref(target_ref)
+        driver = normalize_ast_merge_driver(ast_merge_driver)
     except ValueError as exc:
         return {
             "ok": False,
@@ -1615,6 +1831,7 @@ def build_speculative_stack(
         "target_ref": normalized_target,
         "merged": merged,
         "failed_branch": None,
+        "ast_merge_driver": driver,
     }
 
     try:
@@ -1626,16 +1843,150 @@ def build_speculative_stack(
             result["error"] = add_res.stderr.strip() or add_res.stdout.strip()
             return result
 
+        base_head_res = exec_runner(["git", "rev-parse", "HEAD"], tmp_dir)
+        base_head_sha = base_head_res.stdout.strip() if base_head_res.returncode == 0 else base_ref
+
         for branch in branches:
+            pre_res = exec_runner(["git", "rev-parse", "HEAD"], tmp_dir)
+            pre_sha = pre_res.stdout.strip() if pre_res.returncode == 0 else base_head_sha
+
             merge_res = exec_runner(
                 ["git", "merge", "--no-ff", "--no-edit", branch],
                 tmp_dir,
             )
             if merge_res.returncode != 0:
-                exec_runner(["git", "merge", "--abort"], tmp_dir)
-                result["failed_branch"] = branch
-                result["error"] = merge_res.stderr.strip() or merge_res.stdout.strip()
-                return result
+                if driver == "off":
+                    exec_runner(["git", "merge", "--abort"], tmp_dir)
+                    result["failed_branch"] = branch
+                    result["error"] = merge_res.stderr.strip() or merge_res.stdout.strip()
+                    return result
+
+                # Attempt semistructured AST merge for conflicted files + mandatory Phase-4 gate
+                unmerged_res = exec_runner(
+                    ["git", "diff", "--name-only", "--diff-filter=U"],
+                    tmp_dir,
+                )
+                conflict_files = [
+                    line.strip()
+                    for line in (unmerged_res.stdout or "").splitlines()
+                    if line.strip()
+                ]
+                if not conflict_files:
+                    exec_runner(["git", "merge", "--abort"], tmp_dir)
+                    result["failed_branch"] = branch
+                    result["verdict"] = "REJECT_MERGE_CONFLICT"
+                    result["error"] = merge_res.stderr.strip() or merge_res.stdout.strip()
+                    return result
+
+                file_triples: dict[str, tuple[str, str, str]] = {}
+                for rel_f in conflict_files:
+                    b_res = exec_runner(["git", "show", f":1:{rel_f}"], tmp_dir)
+                    o_res = exec_runner(["git", "show", f":2:{rel_f}"], tmp_dir)
+                    t_res = exec_runner(["git", "show", f":3:{rel_f}"], tmp_dir)
+                    file_triples[rel_f] = (
+                        b_res.stdout if b_res.returncode == 0 else "",
+                        o_res.stdout if o_res.returncode == 0 else "",
+                        t_res.stdout if t_res.returncode == 0 else "",
+                    )
+
+                changed_set: set[str] = set(conflict_files)
+                for diff_cmd in (
+                    ["git", "diff", "--name-only", base_head_sha, "HEAD"],
+                    ["git", "diff", "--name-only", "--cached"],
+                ):
+                    d_res = exec_runner(diff_cmd, tmp_dir)
+                    if d_res.returncode == 0:
+                        for line in (d_res.stdout or "").splitlines():
+                            if line.strip():
+                                changed_set.add(line.strip())
+
+                ast_out = run_semistructured_ast_merge(
+                    Path(tmp_dir),
+                    file_triples,
+                    driver=driver,
+                    changed_files=sorted(changed_set),
+                    run_lint_type=run_lint_type,
+                    run_cone_tests=run_cone_tests,
+                )
+                if not ast_out.ok:
+                    exec_runner(["git", "merge", "--abort"], tmp_dir)
+                    result["failed_branch"] = branch
+                    result["verdict"] = ast_out.verdict
+                    result["phase4_result"] = (
+                        ast_out.phase4_result.to_dict() if ast_out.phase4_result else None
+                    )
+                    result["repair_packet"] = ast_out.repair_packet
+                    result["error"] = ast_out.error or f"AST merge failed: {ast_out.verdict}"
+                    return result
+
+                if phase4_gate_runner is not None:
+                    p4_custom = phase4_gate_runner(Path(tmp_dir), sorted(changed_set))
+                    p4_ok = bool(p4_custom.passed) if hasattr(p4_custom, "passed") else bool(p4_custom.get("passed"))
+                    if not p4_ok:
+                        exec_runner(["git", "merge", "--abort"], tmp_dir)
+                        result["failed_branch"] = branch
+                        result["verdict"] = "REJECT_ROUTE_TO_REPAIR"
+                        result["phase4_result"] = (
+                            p4_custom.to_dict() if hasattr(p4_custom, "to_dict") else p4_custom
+                        )
+                        result["repair_packet"] = (
+                            getattr(p4_custom, "repair_packet", None)
+                            if hasattr(p4_custom, "repair_packet")
+                            else p4_custom.get("repair_packet")
+                        )
+                        result["error"] = "Phase-4 semantic verification gate rejected merge"
+                        return result
+
+                add_m_res = exec_runner(["git", "add", "--", *conflict_files], tmp_dir)
+                if add_m_res.returncode != 0:
+                    exec_runner(["git", "merge", "--abort"], tmp_dir)
+                    result["failed_branch"] = branch
+                    result["error"] = add_m_res.stderr.strip() or add_m_res.stdout.strip()
+                    return result
+
+                commit_res = exec_runner(["git", "commit", "--no-edit"], tmp_dir)
+                if commit_res.returncode != 0:
+                    exec_runner(["git", "merge", "--abort"], tmp_dir)
+                    result["failed_branch"] = branch
+                    result["error"] = commit_res.stderr.strip() or commit_res.stdout.strip()
+                    return result
+
+                if ast_out.phase4_result is not None:
+                    result["phase4_result"] = ast_out.phase4_result.to_dict()
+                merged.append(branch)
+                continue
+
+            # Clean textual merge: still enforce mandatory Phase-4 gate when driver != "off"
+            if driver != "off":
+                changed_res = exec_runner(
+                    ["git", "diff", "--name-only", base_head_sha, "HEAD"],
+                    tmp_dir,
+                )
+                changed_files = [
+                    line.strip()
+                    for line in (changed_res.stdout or "").splitlines()
+                    if line.strip()
+                ]
+                if phase4_gate_runner is not None:
+                    p4_raw = phase4_gate_runner(Path(tmp_dir), changed_files)
+                else:
+                    p4_raw = run_phase4_semantic_gate(
+                        Path(tmp_dir),
+                        changed_files,
+                        run_lint_type=run_lint_type,
+                        run_cone_tests=run_cone_tests,
+                    )
+                p4_ok = bool(p4_raw.passed) if hasattr(p4_raw, "passed") else bool(p4_raw.get("passed"))
+                p4_dict = p4_raw.to_dict() if hasattr(p4_raw, "to_dict") else dict(p4_raw)
+                result["phase4_result"] = p4_dict
+                if not p4_ok:
+                    exec_runner(["git", "reset", "--hard", pre_sha], tmp_dir)
+                    result["failed_branch"] = branch
+                    result["verdict"] = p4_dict.get("verdict", "REJECT_ROUTE_TO_REPAIR")
+                    result["repair_packet"] = p4_dict.get("repair_packet")
+                    result["error"] = "Phase-4 semantic verification gate rejected merge"
+                    return result
+
             merged.append(branch)
 
         rev_res = exec_runner(["git", "rev-parse", "HEAD"], tmp_dir)
@@ -1664,6 +2015,8 @@ def build_speculative_stack(
 
         result["ok"] = True
         result["head_sha"] = head_sha
+        if driver != "off":
+            result["verdict"] = "MERGED_VERIFIED"
         return result
     finally:
         cleanup_errors: list[str] = []
@@ -1986,6 +2339,23 @@ def _run_self_test() -> int:
     assert alerts[0]["type"] == "STALL_HEARTBEAT"
     assert alerts[0]["child"] == "child-stalled"
 
+    # Exercise Phase-4 fail-closed rejection on AutopilotEngine
+    p4_engine = AutopilotEngine(
+        expected_shas={101: "101deadbeef"},
+        required_receipts=["borax"],
+        dry_run=False,
+        ast_merge_driver="auto",
+        phase4_gate_runner=lambda _root, _files: {
+            "passed": False,
+            "verdict": "REJECT_ROUTE_TO_REPAIR",
+            "repair_packet": {"verdict": "REJECT_ROUTE_TO_REPAIR", "violation_count": 1},
+        },
+        gh_runner=mock_gh,
+    )
+    p4_events = p4_engine.run(once=True)
+    assert any(e["event"] == "PR_PHASE4_SEMANTIC_GATE_FAILED" for e in p4_events)
+    assert any(e["event"] == "PR_ROUTED_TO_REPAIR" for e in p4_events)
+
     print(json.dumps({"self_test": "PASS"}))
     return 0
 
@@ -2218,6 +2588,12 @@ def build_stream_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-rebase-attempts", type=int, default=DEFAULT_MAX_REBASE_ATTEMPTS)
     parser.add_argument("--auto-rebase", action="store_true")
     parser.add_argument(
+        "--ast-merge-driver",
+        choices=AST_MERGE_DRIVERS,
+        default="off",
+        help="Semistructured AST merge driver with fail-closed Phase-4 semantic gate.",
+    )
+    parser.add_argument(
         "--execute",
         action="store_true",
         help="Opt-in to live merging (defaults to dry-run).",
@@ -2254,6 +2630,7 @@ def run_stream_cli(argv: list[str] | None = None) -> int:
         max_bisect_depth=args.max_bisect_depth,
         max_rebase_attempts=args.max_rebase_attempts,
         auto_rebase=args.auto_rebase,
+        ast_merge_driver=args.ast_merge_driver,
     )
     try:
         events = engine.run(once=args.once or (args.max_cycles == 1))
@@ -2503,6 +2880,11 @@ def main(argv: list[str] | None = None) -> int:
     p_auto.add_argument("--once", action="store_true")
     p_auto.add_argument("--execute", action="store_true")
     p_auto.add_argument("--require-receipt", action="append", dest="receipts")
+    p_auto.add_argument(
+        "--ast-merge-driver",
+        choices=AST_MERGE_DRIVERS,
+        default="off",
+    )
 
     p_diag = sub.add_parser("diagnose-pr", help="Diagnose failed CI checks on a PR")
     p_diag.add_argument("--pr", type=int, required=True)
@@ -2514,6 +2896,11 @@ def main(argv: list[str] | None = None) -> int:
     p_stack.add_argument("--branch", action="append", required=True, dest="branches")
     p_stack.add_argument("--target-ref", default="refs/heads/speculative/next")
     p_stack.add_argument("--repo-dir", default=".")
+    p_stack.add_argument(
+        "--ast-merge-driver",
+        choices=AST_MERGE_DRIVERS,
+        default="off",
+    )
 
     p_drain = sub.add_parser("drain", help="One-pass deterministic merge queue drain")
     p_drain.add_argument("--prs", nargs="+", required=True)
@@ -2535,6 +2922,11 @@ def main(argv: list[str] | None = None) -> int:
     p_stream.add_argument("--max-bisect-depth", type=int, default=DEFAULT_MAX_BISECT_DEPTH)
     p_stream.add_argument("--max-rebase-attempts", type=int, default=DEFAULT_MAX_REBASE_ATTEMPTS)
     p_stream.add_argument("--auto-rebase", action="store_true")
+    p_stream.add_argument(
+        "--ast-merge-driver",
+        choices=AST_MERGE_DRIVERS,
+        default="off",
+    )
     p_stream.add_argument("--execute", action="store_true")
     p_stream.add_argument("--json", action="store_true")
 
@@ -2566,6 +2958,7 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=not args.execute,
             interval=args.interval,
             max_cycles=args.max_cycles,
+            ast_merge_driver=args.ast_merge_driver,
         )
         try:
             events = engine.run(once=args.once)
@@ -2590,6 +2983,7 @@ def main(argv: list[str] | None = None) -> int:
             args.branches,
             target_ref=args.target_ref,
             repo_dir=args.repo_dir,
+            ast_merge_driver=args.ast_merge_driver,
         )
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
@@ -2627,6 +3021,7 @@ def main(argv: list[str] | None = None) -> int:
         fwd_stream.extend(["--max-rebase-attempts", str(args.max_rebase_attempts)])
         if args.auto_rebase:
             fwd_stream.append("--auto-rebase")
+        fwd_stream.extend(["--ast-merge-driver", args.ast_merge_driver])
         if args.execute:
             fwd_stream.append("--execute")
         if args.json:

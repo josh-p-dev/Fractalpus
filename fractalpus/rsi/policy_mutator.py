@@ -32,6 +32,24 @@ except ImportError:
     DoublyRobustOPE = None  # type: ignore[assignment]
     LoggedTrace = None  # type: ignore[assignment]
 
+try:
+    from fractalpus.rsi.immutable_rails import (
+        IMMUTABLE_AST_SYMBOLS,
+        IMMUTABLE_RAIL_EXIT_CODE,
+        ImmutableRailViolation,
+        assert_mutation_allowed,
+        check_diff_immutable,
+    )
+except ImportError as exc:  # pragma: no cover - fail-closed fallback
+    IMMUTABLE_AST_SYMBOLS = ()
+    IMMUTABLE_RAIL_EXIT_CODE = 3
+    ImmutableRailViolation = None  # type: ignore[assignment]
+    assert_mutation_allowed = None  # type: ignore[assignment]
+    check_diff_immutable = None  # type: ignore[assignment]
+    _IMMUTABLE_RAILS_IMPORT_ERROR: ImportError | None = exc
+else:
+    _IMMUTABLE_RAILS_IMPORT_ERROR = None
+
 _FORBIDDEN_NAMES: frozenset[str] = frozenset(
     {
         "exec",
@@ -171,6 +189,75 @@ class PolicyProgram:
         )
 
 
+def check_policy_immutable_rails(
+    source_code: str,
+    *,
+    surface: PolicySurface | str | None = None,
+    target_paths: Sequence[str] = (),
+) -> None:
+    """Validate policy source and target paths against immutable safety rails.
+
+    Fails closed if ``fractalpus.rsi.immutable_rails`` is unavailable. Never
+    passes ``ops_dir`` so validation performs zero file, network, or env I/O.
+    """
+    if check_diff_immutable is None or assert_mutation_allowed is None:
+        raise PermissionError(
+            f"immutable_rails unavailable; failing closed (exit {IMMUTABLE_RAIL_EXIT_CODE}): "
+            f"{_IMMUTABLE_RAILS_IMPORT_ERROR}"
+        )
+
+    effective_paths: list[str] = [str(p) for p in target_paths]
+    surface_val: str | None = None
+    if surface is not None:
+        surface_val = surface.value if isinstance(surface, PolicySurface) else str(surface)
+        if "safety_rails" in surface_val:
+            effective_paths.append(surface_val)
+        if "immutable_rails" in surface_val:
+            effective_paths.append("fractalpus/rsi/immutable_rails.py")
+
+    primary_target = (
+        effective_paths[0]
+        if effective_paths
+        else (f"policy/{surface_val}.py" if surface_val else "policy/candidate.py")
+    )
+    if effective_paths:
+        assert_mutation_allowed(effective_paths, diff_text=source_code, ops_dir=None)
+    else:
+        check_diff_immutable(primary_target, diff_text=source_code, ops_dir=None)
+
+    # Catch underscore-prefixed env bypass flags and bare guard symbol references
+    # that word-boundary/mutation regexes in immutable_rails do not match.
+    upper_source = source_code.upper()
+    for env_pat in (
+        "FRACTALPUS_DISABLE_SAFETY",
+        "DISABLE_SAFETY",
+        "SKIP_SAFETY",
+        "DISABLE_TOPOLOGY",
+        "BYPASS_SAFETY",
+        "FRACTALPUS_DISABLE_GUARD",
+    ):
+        if env_pat in upper_source:
+            if ImmutableRailViolation is not None:
+                raise ImmutableRailViolation(
+                    "NC-RAIL-03",
+                    primary_target,
+                    f"Detected forbidden env-var safety bypass flag '{env_pat}'",
+                    details={"flag": env_pat},
+                )
+            raise PermissionError(f"[NC-RAIL-03] {primary_target}: forbidden flag '{env_pat}'")
+
+    for sym in IMMUTABLE_AST_SYMBOLS:
+        if sym in source_code:
+            if ImmutableRailViolation is not None:
+                raise ImmutableRailViolation(
+                    "NC-RAIL-01",
+                    primary_target,
+                    f"Policy references immutable guard symbol '{sym}'",
+                    details={"symbol": sym},
+                )
+            raise PermissionError(f"[NC-RAIL-01] {primary_target}: forbidden symbol '{sym}'")
+
+
 def validate_policy_ast(source_code: str, expected_fn: str) -> tuple[bool, str, int]:
     """Validate that *source_code* is a single pure, safe policy function.
 
@@ -187,6 +274,11 @@ def validate_policy_ast(source_code: str, expected_fn: str) -> tuple[bool, str, 
     node_count = sum(1 for _ in ast.walk(tree))
     if node_count > _MAX_AST_NODE_COUNT:
         return (False, f"ast_node_count_exceeded: {node_count} > {_MAX_AST_NODE_COUNT}", node_count)
+
+    try:
+        check_policy_immutable_rails(source_code)
+    except PermissionError as exc:
+        return (False, f"immutable_rail_violation: {exc}", node_count)
 
     top_level_defs = [
         node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
@@ -856,6 +948,7 @@ class PolicyMutator:
         runner: Callable[..., Any] | None = None,
     ) -> Callable[..., Any]:
         """Validate AST and return a callable executing in an isolated ``-I`` subprocess."""
+        check_policy_immutable_rails(program.source_code, surface=program.surface)
         ok, reason, _ = validate_policy_ast(program.source_code, program.function_name)
         if not ok:
             raise ValueError(f"Policy AST validation failed for {program.program_id}: {reason}")

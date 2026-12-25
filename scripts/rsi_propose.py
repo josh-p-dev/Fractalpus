@@ -53,6 +53,106 @@ except ImportError:
 ci_router = load_sibling_module("ci_router")
 graveyard_graph = try_load_sibling_module("graveyard_graph")
 
+def _load_immutable_rails() -> Any:
+    """Load fractalpus.rsi.immutable_rails via pure-stdlib importlib without sys.path mutation."""
+    import importlib
+    import importlib.util as _importlib_util
+
+    full_name = "fractalpus.rsi.immutable_rails"
+    if full_name in sys.modules:
+        existing = sys.modules[full_name]
+        if existing is None:
+            raise ModuleNotFoundError(f"No module named '{full_name}'")
+        return existing
+
+    pkg_dir = Path(__file__).resolve().parents[1] / "fractalpus"
+    rsi_dir = pkg_dir / "rsi"
+    rails_path = rsi_dir / "immutable_rails.py"
+    if rails_path.is_file():
+        pkg_dir_str = str(pkg_dir)
+        pkg_mod = sys.modules.get("fractalpus")
+        if pkg_mod is None:
+            init_path = pkg_dir / "__init__.py"
+            if init_path.is_file():
+                spec = _importlib_util.spec_from_file_location(
+                    "fractalpus",
+                    init_path,
+                    submodule_search_locations=[pkg_dir_str],
+                )
+                if spec is not None and spec.loader is not None:
+                    pkg_mod = _importlib_util.module_from_spec(spec)
+                    sys.modules["fractalpus"] = pkg_mod
+                    try:
+                        spec.loader.exec_module(pkg_mod)
+                    except Exception:
+                        sys.modules.pop("fractalpus", None)
+                        raise
+        else:
+            pkg_path = getattr(pkg_mod, "__path__", None)
+            if pkg_path is not None and pkg_dir_str not in pkg_path:
+                if isinstance(pkg_path, list):
+                    pkg_path.insert(0, pkg_dir_str)
+                else:
+                    pkg_mod.__path__ = [pkg_dir_str, *pkg_path]
+
+        rsi_dir_str = str(rsi_dir)
+        rsi_mod = sys.modules.get("fractalpus.rsi")
+        if rsi_mod is None:
+            rsi_init_path = rsi_dir / "__init__.py"
+            if rsi_init_path.is_file():
+                rsi_spec = _importlib_util.spec_from_file_location(
+                    "fractalpus.rsi",
+                    rsi_init_path,
+                    submodule_search_locations=[rsi_dir_str],
+                )
+                if rsi_spec is not None and rsi_spec.loader is not None:
+                    rsi_mod = _importlib_util.module_from_spec(rsi_spec)
+                    sys.modules["fractalpus.rsi"] = rsi_mod
+                    try:
+                        rsi_spec.loader.exec_module(rsi_mod)
+                    except Exception:
+                        sys.modules.pop("fractalpus.rsi", None)
+                        raise
+        else:
+            rsi_path = getattr(rsi_mod, "__path__", None)
+            if rsi_path is not None and rsi_dir_str not in rsi_path:
+                if isinstance(rsi_path, list):
+                    rsi_path.insert(0, rsi_dir_str)
+                else:
+                    rsi_mod.__path__ = [rsi_dir_str, *rsi_path]
+
+        rails_spec = _importlib_util.spec_from_file_location(full_name, rails_path)
+        if rails_spec is not None and rails_spec.loader is not None:
+            rails_mod = _importlib_util.module_from_spec(rails_spec)
+            sys.modules[full_name] = rails_mod
+            try:
+                rails_spec.loader.exec_module(rails_mod)
+            except Exception:
+                sys.modules.pop(full_name, None)
+                raise
+            return rails_mod
+
+    return importlib.import_module(full_name)
+
+
+IMMUTABLE_RAIL_EXIT_CODE: int = 3
+_IMMUTABLE_RAIL_IMPORT_ERROR: Exception | None = None
+try:
+    _ir_mod = _load_immutable_rails()
+    IMMUTABLE_RAIL_EXIT_CODE = _ir_mod.IMMUTABLE_RAIL_EXIT_CODE
+    ImmutableRailViolation = _ir_mod.ImmutableRailViolation
+    assert_mutation_allowed = _ir_mod.assert_mutation_allowed
+except Exception as _imp_exc:  # fail-closed when validation runs
+    _IMMUTABLE_RAIL_IMPORT_ERROR = _imp_exc
+
+    class ImmutableRailViolation(PermissionError):  # type: ignore[no-redef]
+        """Fallback violation type when immutable_rails import fails."""
+
+    def assert_mutation_allowed(*args: Any, **kwargs: Any) -> None:  # type: ignore[no-redef]
+        raise RuntimeError(
+            f"immutable_rails module unavailable (fail-closed): {_IMMUTABLE_RAIL_IMPORT_ERROR}"
+        )
+
 # Canonical MAST failure taxonomy (FM-1.1 through FM-3.3).
 MAST_CODES: dict[str, str] = {
     "FM-1.1": "Disobey Task Specification",
@@ -4266,6 +4366,45 @@ def _is_valid_wave_payload(wave_data: Any) -> bool:
     return False
 
 
+def _collect_plan_target_paths(plan: dict[str, Any]) -> list[str]:
+    targets: list[str] = []
+    for ep in plan.get("epics") or []:
+        if not isinstance(ep, dict):
+            continue
+        for g in ep.get("owned_globs") or []:
+            if isinstance(g, str) and g.strip():
+                targets.append(g.strip())
+        for sub in ep.get("sub_issues") or []:
+            if not isinstance(sub, dict):
+                continue
+            for g in sub.get("owned_globs") or []:
+                if isinstance(g, str) and g.strip():
+                    targets.append(g.strip())
+    return targets
+
+
+def _validate_proposal_immutable_rails(
+    report: dict[str, Any],
+    *,
+    ops_dir: Path | str | None = None,
+    repo_root: Path | str | None = None,
+) -> None:
+    if _IMMUTABLE_RAIL_IMPORT_ERROR is not None:
+        raise RuntimeError(
+            f"immutable_rails module unavailable (fail-closed): {_IMMUTABLE_RAIL_IMPORT_ERROR}"
+        )
+    plan = report.get("plan") if isinstance(report, dict) else None
+    if not isinstance(plan, dict):
+        return
+    targets = _collect_plan_target_paths(plan)
+    if targets:
+        assert_mutation_allowed(
+            targets,
+            repo_root=repo_root,
+            ops_dir=ops_dir,
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -4355,6 +4494,19 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     report = generate_report(ops_path, min_frequency=args.min_frequency, repo=args.repo)
+
+    try:
+        _validate_proposal_immutable_rails(
+            report,
+            ops_dir=ops_path,
+            repo_root=args.repo_root or None,
+        )
+    except ImmutableRailViolation as exc:
+        sys.stderr.write(f"error: immutable rail violation: {exc}\n")
+        return IMMUTABLE_RAIL_EXIT_CODE
+    except Exception as exc:
+        sys.stderr.write(f"error: immutable rails validation failed (fail-closed): {exc}\n")
+        return IMMUTABLE_RAIL_EXIT_CODE
 
     tournament_rc = 0
     if hunt_enabled:

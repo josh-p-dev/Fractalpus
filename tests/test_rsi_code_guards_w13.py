@@ -54,7 +54,7 @@ def test_record_graveyard_scar_defaults_provenance_fields(tmp_path: Path) -> Non
     rec = graveyard_graph.record_graveyard_scar(
         tmp_path,
         summary="Default provenance scar",
-        falsifying_receipt="receipt-001",
+        falsifying_receipt="sha256:" + "1" * 64,
     )
     assert rec["repo_scope"] == ""
     assert rec["target_ast_hash"] == ""
@@ -70,7 +70,7 @@ def test_record_graveyard_scar_rejects_invalid_expires_utc(tmp_path: Path, bad_e
         graveyard_graph.record_graveyard_scar(
             tmp_path,
             summary="Bad expiry scar",
-            falsifying_receipt="receipt-exp",
+            falsifying_receipt="sha256:" + "2" * 64,
             expires_utc=bad_expires,
         )
 
@@ -81,7 +81,7 @@ def test_record_graveyard_scar_rejects_non_finite_or_bool_e_value(tmp_path: Path
         graveyard_graph.record_graveyard_scar(
             tmp_path,
             summary="Bad e_value scar",
-            falsifying_receipt="receipt-ev",
+            falsifying_receipt="sha256:" + "3" * 64,
             e_value=bad_e,
         )
 
@@ -151,7 +151,7 @@ def test_quarantine_graveyard_scar_appends_and_materializes(tmp_path: Path) -> N
         tmp_path,
         scar_id="scar-test-quar-1",
         summary="Noisy guard to quarantine",
-        falsifying_receipt="receipt-q1",
+        falsifying_receipt="sha256:" + "4" * 64,
         owned_globs=["scripts/org_bus.py"],
         tags=["noise"],
         e_value=1.0,
@@ -199,7 +199,7 @@ def test_query_active_scars_skips_quarantined_and_expired(tmp_path: Path) -> Non
         tmp_path,
         scar_id="scar-active",
         summary="Active valid scar",
-        falsifying_receipt="r-active",
+        falsifying_receipt="sha256:" + "a" * 64,
         owned_globs=["scripts/org_bus.py"],
         expires_utc="2027-06-01T00:00:00Z",
     )
@@ -207,7 +207,7 @@ def test_query_active_scars_skips_quarantined_and_expired(tmp_path: Path) -> Non
         tmp_path,
         scar_id="scar-expired",
         summary="Expired scar",
-        falsifying_receipt="r-expired",
+        falsifying_receipt="sha256:" + "b" * 64,
         owned_globs=["scripts/org_bus.py"],
         expires_utc="2025-01-01T00:00:00Z",
     )
@@ -215,7 +215,7 @@ def test_query_active_scars_skips_quarantined_and_expired(tmp_path: Path) -> Non
         tmp_path,
         scar_id="scar-quar-flag",
         summary="Quarantined via flag",
-        falsifying_receipt="r-qf",
+        falsifying_receipt="sha256:" + "c" * 64,
         owned_globs=["scripts/org_bus.py"],
         quarantined=True,
     )
@@ -223,7 +223,7 @@ def test_query_active_scars_skips_quarantined_and_expired(tmp_path: Path) -> Non
         tmp_path,
         scar_id="scar-quar-event",
         summary="Quarantined via event",
-        falsifying_receipt="r-qe",
+        falsifying_receipt="sha256:" + "d" * 64,
         owned_globs=["scripts/org_bus.py"],
     )
     graveyard_graph.quarantine_graveyard_scar(
@@ -532,21 +532,21 @@ def test_get_compiled_guards_vitals_counts_scars(tmp_path: Path) -> None:
         tmp_path,
         scar_id="s-active",
         summary="Active scar",
-        falsifying_receipt="r1",
+        falsifying_receipt="sha256:" + "e" * 64,
         expires_utc="2099-01-01T00:00:00Z",
     )
     graveyard_graph.record_graveyard_scar(
         tmp_path,
         scar_id="s-quar",
         summary="Quarantined scar",
-        falsifying_receipt="r2",
+        falsifying_receipt="sha256:" + "f" * 64,
         quarantined=True,
     )
     graveyard_graph.record_graveyard_scar(
         tmp_path,
         scar_id="s-exp",
         summary="Expired scar",
-        falsifying_receipt="r3",
+        falsifying_receipt="sha256:" + "0" * 64,
         expires_utc="2020-01-01T00:00:00Z",
     )
 

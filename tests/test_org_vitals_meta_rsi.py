@@ -968,6 +968,253 @@ class TestOrgVitalsMetaRsi(unittest.TestCase):
         self.assertIn("SUBSYSTEM_DORMANT", [a["code"] for a in rep["alarms"]])
         self.assertTrue(empty_ops.is_dir())
 
+    def test_p5_def08_isolated_home_and_explicit_plugins_dir_no_leak(self) -> None:
+        """P5/DEF-08: isolated HOME/USERPROFILE and explicit plugins_dir never leak host plugin state."""
+        _tmp, _home_dir, repo_dir = self._setup_sandbox()
+        org_vitals = _import_org_vitals()
+        root = Path(_tmp.name)
+
+        host_home = root / "host_home"
+        host_plugin_json = host_home / ".gemini" / "config" / "plugins" / "fractalpus" / "plugin.json"
+        host_plugin_json.parent.mkdir(parents=True, exist_ok=True)
+        host_plugin_json.write_text(json.dumps({"name": "fractalpus", "version": "0.0.1"}), encoding="utf-8")
+
+        (repo_dir / "pyproject.toml").write_text(
+            '[project]\nname = "fractalpus"\nversion = "2.15.0"\n',
+            encoding="utf-8",
+        )
+        _write_repo_config(repo_dir, {"gear_state": {"active_gear": "cruise"}})
+
+        iso_home = root / "iso_home"
+        iso_home.mkdir(parents=True, exist_ok=True)
+        empty_plugins_dir = root / "empty_plugins"
+        empty_plugins_dir.mkdir(parents=True, exist_ok=True)
+
+        # Case A: HOME overridden to iso_home while USERPROFILE remains host_home.
+        env_a = dict(os.environ)
+        env_a["HOME"] = str(iso_home)
+        env_a["USERPROFILE"] = str(host_home)
+        env_a.pop("XDG_CONFIG_HOME", None)
+        env_a.pop("FRACTALPUS_USER_CONFIG", None)
+        env_a.pop("FRACTALPUS_CONFIG", None)
+        env_a.pop("JEV_API_KEY", None)
+        with mock.patch.dict(os.environ, env_a, clear=True):
+            res_a = org_vitals.check_plugin_version_drift(repo_dir)
+        self.assertEqual(res_a["status"], "no_plugin_installed")
+        self.assertTrue(str(res_a["plugin_json_path"]).startswith(str(iso_home)), msg=f"res_a={res_a}")
+
+        # Case B: HOME unset, USERPROFILE points to iso_home.
+        env_b = dict(os.environ)
+        env_b.pop("HOME", None)
+        env_b["USERPROFILE"] = str(iso_home)
+        env_b.pop("XDG_CONFIG_HOME", None)
+        env_b.pop("FRACTALPUS_USER_CONFIG", None)
+        env_b.pop("FRACTALPUS_CONFIG", None)
+        env_b.pop("JEV_API_KEY", None)
+        with mock.patch.dict(os.environ, env_b, clear=True):
+            res_b = org_vitals.check_plugin_version_drift(repo_dir)
+        self.assertEqual(res_b["status"], "no_plugin_installed")
+        self.assertTrue(str(res_b["plugin_json_path"]).startswith(str(iso_home)), msg=f"res_b={res_b}")
+
+        # Case C: host_home in both HOME & USERPROFILE, explicit empty plugins_dir.
+        env_c = dict(os.environ)
+        env_c["HOME"] = str(host_home)
+        env_c["USERPROFILE"] = str(host_home)
+        env_c.pop("XDG_CONFIG_HOME", None)
+        env_c.pop("FRACTALPUS_USER_CONFIG", None)
+        env_c.pop("FRACTALPUS_CONFIG", None)
+        env_c.pop("JEV_API_KEY", None)
+        with mock.patch.dict(os.environ, env_c, clear=True):
+            drift_c = org_vitals.check_plugin_version_drift(repo_dir, plugins_dir=empty_plugins_dir)
+            hooks_c = org_vitals.check_compounding_hooks_unwired(repo_dir, plugins_dir=empty_plugins_dir)
+            rep_c = org_vitals.run_vitals(
+                repo_root=repo_dir,
+                fast_local_only=True,
+                plugins_dir=empty_plugins_dir,
+            )
+        self.assertEqual(drift_c["status"], "no_plugin_installed")
+        self.assertIs(drift_c["drift_detected"], False)
+        self.assertTrue(str(drift_c["plugin_json_path"]).startswith(str(empty_plugins_dir)), msg=f"drift_c={drift_c}")
+        self.assertEqual(hooks_c["status"], "ok")
+        self.assertEqual(hooks_c["reason"], "no_plugin_installed")
+        self.assertTrue(str(hooks_c["hooks_dir"]).startswith(str(empty_plugins_dir)), msg=f"hooks_c={hooks_c}")
+        self.assertEqual(
+            [a for a in rep_c.get("alarms", []) if a.get("code") == "PLUGIN_VERSION_DRIFT"],
+            [],
+        )
+        self.assertEqual(rep_c["checks"]["plugin_version_drift"]["status"], "no_plugin_installed")
+
+        proc_c = subprocess.run(
+            [
+                sys.executable,
+                str(ORG_VITALS_SCRIPT),
+                "--repo-root",
+                str(repo_dir),
+                "--plugins-dir",
+                str(empty_plugins_dir),
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            env=env_c,
+        )
+        self.assertEqual(proc_c.returncode, 0, msg=f"stderr={proc_c.stderr}\nstdout={proc_c.stdout}")
+        cli_c = json.loads(proc_c.stdout)
+        self.assertEqual(cli_c["checks"]["plugin_version_drift"]["status"], "no_plugin_installed")
+
+        # Case D: explicit plugins_dir containing a drifted plugin version.
+        explicit_plug = root / "explicit_plugins"
+        explicit_plugin_json = explicit_plug / "fractalpus" / "plugin.json"
+        explicit_plugin_json.parent.mkdir(parents=True, exist_ok=True)
+        explicit_plugin_json.write_text(json.dumps({"name": "fractalpus", "version": "0.1.0"}), encoding="utf-8")
+        with mock.patch.dict(os.environ, env_c, clear=True):
+            drift_d = org_vitals.check_plugin_version_drift(repo_dir, plugins_dir=explicit_plug)
+        self.assertIs(drift_d["drift_detected"], True)
+        self.assertEqual(drift_d["plugin_version"], "0.1.0")
+
+        # Case E: _config_candidate_paths honors HOME over USERPROFILE, USERPROFILE when HOME unset, and XDG_CONFIG_HOME.
+        xdg_dir = root / "xdg_config"
+        with mock.patch.dict(os.environ, env_a, clear=True):
+            paths_home = org_vitals._config_candidate_paths(repo_root=repo_dir)
+        self.assertTrue(any(str(p).startswith(str(iso_home)) for p in paths_home), msg=f"paths_home={paths_home}")
+        self.assertFalse(any(str(p).startswith(str(host_home)) for p in paths_home), msg=f"paths_home={paths_home}")
+
+        with mock.patch.dict(os.environ, env_b, clear=True):
+            paths_up = org_vitals._config_candidate_paths(repo_root=repo_dir)
+        self.assertTrue(any(str(p).startswith(str(iso_home)) for p in paths_up), msg=f"paths_up={paths_up}")
+
+        env_xdg = dict(env_a)
+        env_xdg["XDG_CONFIG_HOME"] = str(xdg_dir)
+        with mock.patch.dict(os.environ, env_xdg, clear=True):
+            paths_xdg = org_vitals._config_candidate_paths(repo_root=repo_dir)
+        self.assertTrue(any(str(p).startswith(str(xdg_dir)) for p in paths_xdg), msg=f"paths_xdg={paths_xdg}")
+
+    def test_p5_def08_observer_recovery_window_clears_old_misses_keeps_recent(self) -> None:
+        """P5/DEF-08: 100 consecutive trailing witnessed events recover old misses; 99 or recent miss stays degraded."""
+        _tmp, _home_dir, repo_dir = self._setup_sandbox()
+        org_vitals = _import_org_vitals()
+        t0 = 1_700_000_000.0
+
+        # Subcase 1: 2 old misses + 100 consecutive witnessed -> healthy (recovered).
+        ops_s1 = repo_dir / "s1" / ".ops"
+        for i in range(2):
+            org_vitals.record_eligible_event(
+                f"s1-miss-{i}", revision=1, deadline_s=10.0, ops_dir=ops_s1, source="organic", now_ts=t0
+            )
+        for i in range(100):
+            ts = t0 + 20.0 + i
+            exp = org_vitals.record_eligible_event(
+                f"s1-ok-{i}", revision=1, deadline_s=60.0, ops_dir=ops_s1, source="organic", now_ts=ts
+            )
+            org_vitals.record_witnessed_event(
+                f"s1-ok-{i}",
+                revision=1,
+                stage="independently_witnessed_effect",
+                deadline=exp["deadline"],
+                ops_dir=ops_s1,
+                now_ts=ts + 1.0,
+            )
+        rec_s1 = org_vitals.reconcile_observer_events(
+            ops_dir=ops_s1, now_ts=t0 + 200.0, observer_heartbeat_ts=t0 + 195.0
+        )
+        self.assertEqual(rec_s1["health_state"], "healthy")
+        self.assertEqual(rec_s1["missed_count"], 0)
+        self.assertEqual(rec_s1["missed_events"], [])
+        self.assertIs(rec_s1["recovered_from_missed"], True)
+        self.assertEqual(rec_s1["historical_missed_count"], 2)
+        self.assertEqual(rec_s1["trailing_consecutive_witnessed"], 100)
+
+        # Subcase 2: 1 old miss + 99 consecutive witnessed -> still degraded.
+        ops_s2 = repo_dir / "s2" / ".ops"
+        org_vitals.record_eligible_event(
+            "s2-miss-0", revision=1, deadline_s=10.0, ops_dir=ops_s2, source="organic", now_ts=t0
+        )
+        for i in range(99):
+            ts = t0 + 20.0 + i
+            exp = org_vitals.record_eligible_event(
+                f"s2-ok-{i}", revision=1, deadline_s=60.0, ops_dir=ops_s2, source="organic", now_ts=ts
+            )
+            org_vitals.record_witnessed_event(
+                f"s2-ok-{i}",
+                revision=1,
+                stage="independently_witnessed_effect",
+                deadline=exp["deadline"],
+                ops_dir=ops_s2,
+                now_ts=ts + 1.0,
+            )
+        rec_s2 = org_vitals.reconcile_observer_events(
+            ops_dir=ops_s2, now_ts=t0 + 200.0, observer_heartbeat_ts=t0 + 195.0
+        )
+        self.assertEqual(rec_s2["health_state"], "degraded")
+        self.assertEqual(rec_s2["missed_count"], 1)
+        self.assertIs(rec_s2["recovered_from_missed"], False)
+        self.assertEqual(rec_s2["historical_missed_count"], 0)
+        self.assertEqual(rec_s2["trailing_consecutive_witnessed"], 99)
+
+        # Subcase 3: 2 old misses + 100 witnessed + 1 recent miss at tail -> still degraded.
+        ops_s3 = repo_dir / "s3" / ".ops"
+        for i in range(2):
+            org_vitals.record_eligible_event(
+                f"s3-miss-{i}", revision=1, deadline_s=10.0, ops_dir=ops_s3, source="organic", now_ts=t0
+            )
+        for i in range(100):
+            ts = t0 + 20.0 + i
+            exp = org_vitals.record_eligible_event(
+                f"s3-ok-{i}", revision=1, deadline_s=60.0, ops_dir=ops_s3, source="organic", now_ts=ts
+            )
+            org_vitals.record_witnessed_event(
+                f"s3-ok-{i}",
+                revision=1,
+                stage="independently_witnessed_effect",
+                deadline=exp["deadline"],
+                ops_dir=ops_s3,
+                now_ts=ts + 1.0,
+            )
+        org_vitals.record_eligible_event(
+            "s3-tail-miss", revision=1, deadline_s=10.0, ops_dir=ops_s3, source="organic", now_ts=t0 + 150.0
+        )
+        rec_s3 = org_vitals.reconcile_observer_events(
+            ops_dir=ops_s3, now_ts=t0 + 200.0, observer_heartbeat_ts=t0 + 195.0
+        )
+        self.assertEqual(rec_s3["health_state"], "degraded")
+        self.assertEqual(rec_s3["missed_count"], 3)
+        self.assertIs(rec_s3["recovered_from_missed"], False)
+        self.assertEqual(rec_s3["trailing_consecutive_witnessed"], 0)
+
+        # Subcase 4: 2 old misses + 100 witnessed + stale observer heartbeat -> telemetry_unknown.
+        rec_s4 = org_vitals.reconcile_observer_events(
+            ops_dir=ops_s1, now_ts=t0 + 200.0, observer_heartbeat_ts=t0 - 400.0
+        )
+        self.assertEqual(rec_s4["health_state"], "telemetry_unknown")
+        self.assertIs(rec_s4["observer_stale"], True)
+
+    def test_p5_def08_astra_coverage_disabled_tombstone_no_false_alarm(self) -> None:
+        """P5/DEF-08: high/overdrive/full-effort with fresh live Jev row report disabled astra_coverage tombstone."""
+        _tmp, home_dir, repo_dir = self._setup_sandbox()
+        org_vitals = _import_org_vitals()
+        ops_dir = repo_dir / ".ops"
+        now = time.time()
+
+        expected_tombstone = {
+            "status": "disabled",
+            "required": False,
+            "retired": True,
+            "reason": "v3.0.0_external_astra_purged",
+        }
+        for gear in ("high", "overdrive", "full-effort"):
+            _write_repo_config(repo_dir, {"gear_state": {"active_gear": gear}})
+            (ops_dir / "routing_ledger.jsonl").write_text(
+                json.dumps({"event": "spool_filter_prediction", "source": "jev", "status": "ok", "ts": now}) + "\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, _make_isolated_env(home_dir), clear=True):
+                rep = org_vitals.run_vitals(repo_root=repo_dir, fast_local_only=True)
+            self.assertEqual(rep["health_state"], "healthy", msg=f"gear={gear} rep={rep}")
+            self.assertEqual(rep["alarms"], [], msg=f"gear={gear} alarms={rep['alarms']}")
+            self.assertEqual(rep["checks"]["astra_coverage"], expected_tombstone, msg=f"gear={gear}")
+
 
 if __name__ == "__main__":
     unittest.main()

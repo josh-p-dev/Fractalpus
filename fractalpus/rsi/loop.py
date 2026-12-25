@@ -367,6 +367,12 @@ class MetaRSICycleReport:
         }
 
 
+class _ImmutableRailUnavailableError(PermissionError):
+    """Raised when immutable_rails cannot be imported (fail-closed, exit 3)."""
+
+    exit_code: int = 3
+
+
 class MetaRSILoop:
     """Closed-loop Meta-RSI orchestrator.
 
@@ -414,9 +420,15 @@ class MetaRSILoop:
     ) -> None:
         """Enforce immutable safety rails; raises ``ImmutableRailViolation`` on violation.
 
-        Fails closed if ``fractalpus.rsi.immutable_rails`` cannot be imported.
+        Raises ``PermissionError`` (with ``exit_code=3``) if
+        ``fractalpus.rsi.immutable_rails`` cannot be imported, ensuring callers fail closed.
         """
-        from fractalpus.rsi.immutable_rails import assert_mutation_allowed
+        try:
+            from fractalpus.rsi.immutable_rails import assert_mutation_allowed
+        except ImportError as exc:
+            raise _ImmutableRailUnavailableError(
+                f"immutable_rails unavailable; failing closed (exit 3): {exc}"
+            ) from exc
 
         assert_mutation_allowed(
             target_paths,

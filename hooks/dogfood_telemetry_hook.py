@@ -411,11 +411,13 @@ def _format_scar_record(scar_id: str, entry: Mapping[str, Any], source: str) -> 
         or scar_id
     )
     raw_adv = str(
-        entry.get("antibody_advice")
+        entry.get("advice")
+        or entry.get("antibody_advice")
         or entry.get("advisory")
         or entry.get("mitigation")
         or entry.get("summary")
         or entry.get("lesson")
+        or entry.get("symptom_pattern")
         or raw_trigger
     )
     trigger, _ = _redact_string(raw_trigger)
@@ -444,6 +446,22 @@ def _extract_tokens_for_lookup(text_low: str) -> set[str]:
     return tokens
 
 
+def _entry_regex_values(entry: Mapping[str, Any]) -> list[str]:
+    values: list[str] = []
+    seen: set[str] = set()
+    for key in ("cmd_regex", "regex"):
+        raw_regex = entry.get(key)
+        if not raw_regex:
+            continue
+        regex_list = raw_regex if isinstance(raw_regex, list) else [raw_regex]
+        for rx in regex_list:
+            rx_str = str(rx or "").strip()
+            if rx_str and rx_str not in seen:
+                seen.add(rx_str)
+                values.append(rx_str)
+    return values
+
+
 def _matches_index_entry(entry: Mapping[str, Any], tool_low: str, text_low: str, raw_text: str) -> bool:
     tools = entry.get("tools")
     if isinstance(tools, list) and tools:
@@ -470,18 +488,12 @@ def _matches_index_entry(entry: Mapping[str, Any], tool_low: str, text_low: str,
             if len(needle) >= 2 and needle in text_low:
                 return True
 
-    raw_regex = entry.get("regex")
-    if raw_regex:
-        regex_list = raw_regex if isinstance(raw_regex, list) else [raw_regex]
-        for rx in regex_list:
-            rx_str = str(rx or "").strip()
-            if not rx_str:
-                continue
-            try:
-                if re.search(rx_str, raw_text, re.IGNORECASE):
-                    return True
-            except re.error:
-                continue
+    for rx_str in _entry_regex_values(entry):
+        try:
+            if re.search(rx_str, raw_text, re.IGNORECASE):
+                return True
+        except re.error:
+            continue
     return False
 
 
@@ -553,7 +565,7 @@ def _match_v2_inverted_index(
         # restrictive matchers exist beyond the inverted index keys.
         has_explicit = any(
             entry.get(k)
-            for k in ("patterns", "keywords", "triggers", "terms", "tokens", "regex", "trigger_matcher", "symptom_pattern")
+            for k in ("patterns", "keywords", "triggers", "terms", "tokens", "regex", "cmd_regex", "trigger_matcher", "symptom_pattern")
         )
         if has_explicit:
             matched = _matches_index_entry(entry, tool_low, combined_low, combined)
@@ -567,7 +579,7 @@ def _match_v2_inverted_index(
                     if allowed and tool_low not in allowed:
                         continue
                 # If entry only has trigger_matcher that is human text, allow index hit.
-                if not any(entry.get(k) for k in ("patterns", "keywords", "triggers", "terms", "tokens", "regex")):
+                if not any(entry.get(k) for k in ("patterns", "keywords", "triggers", "terms", "tokens", "regex", "cmd_regex")):
                     matched = True
             if not matched:
                 continue
@@ -582,7 +594,7 @@ def _match_v2_inverted_index(
         for cand in regex_candidates:
             if isinstance(cand, Mapping):
                 sid = str(cand.get("scar_id") or cand.get("id") or "").strip()
-                rx_str = str(cand.get("regex") or "").strip()
+                rx_str = str(cand.get("cmd_regex") or cand.get("regex") or "").strip()
                 if not sid or sid in seen_ids or sid in suppressed_ids:
                     continue
                 entry = scars_map.get(sid) if isinstance(scars_map.get(sid), Mapping) else cand

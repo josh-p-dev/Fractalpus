@@ -116,12 +116,24 @@ def test_timeout_kill_helper() -> None:
     assert rc is None
 
 
-def test_run_live_probes_wall_budget_and_no_ops_writes() -> None:
+def test_run_live_probes_wall_budget_and_no_ops_writes(tmp_path: Path, monkeypatch) -> None:
     repo_root = Path(__file__).resolve().parent.parent
-    ops_dir = repo_root / ".ops"
-    before = _snapshot_dir(ops_dir)
+    isolated_ops = tmp_path / ".ops"
+    isolated_shifts = isolated_ops / "shifts"
+    isolated_shifts.mkdir(parents=True, exist_ok=True)
+    (isolated_ops / "sentinel.json").write_text('{"ok": true}\n', encoding="utf-8")
+
+    # build_scrubbed_env() redirects probes to per-probe temp dirs. Redirecting
+    # these env vars to tmp_path/.ops catches any leaked env-based write while
+    # avoiding cross-worker pytest-xdist races on the shared checkout's .ops/.
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(isolated_ops))
+    monkeypatch.setenv("FRACTALPUS_OPS_RUNTIME_DIR", str(isolated_ops))
+    monkeypatch.setenv("FRACTALPUS_SHIFTS_DIR", str(isolated_shifts))
+
+    before = _snapshot_dir(isolated_ops)
+    assert "sentinel.json" in before
     report = live_probes.run_live_probes(repo_root=repo_root)
-    after = _snapshot_dir(ops_dir)
+    after = _snapshot_dir(isolated_ops)
     assert before == after
     # Allow CI shared-runner xdist jitter above the 1950ms target budget
     assert report["wall_ms"] < 2500

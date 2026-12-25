@@ -275,3 +275,98 @@ def test_load_fractalpus_submodule_prefers_sibling_worktree_over_sys_path(tmp_pa
     expected_pkg_dir = (REPO_ROOT / "fractalpus").resolve()
     for key in ("ta", "ts", "rt"):
         assert Path(resolved[key]).resolve().parent == expected_pkg_dir
+
+
+def test_high_risk_exact_files_includes_immutable_rails_paths() -> None:
+    expected = {
+        "fractalpus/rsi/immutable_rails.py",
+        "fractalpus/eval_firewall.py",
+        "fractalpus/holdout_gate.py",
+        ".github/workflows/ci.yml",
+        "AGENTS.md",
+        "fractalpus.config.json",
+    }
+    assert expected.issubset(merge_train.HIGH_RISK_EXACT_FILES)
+
+
+def test_check_pr_immutable_rails_blocks_immutable_targets() -> None:
+    for entry in (
+        ("M", "fractalpus/rsi/immutable_rails.py"),
+        ("M", "hooks/guard_universal_safety.py"),
+    ):
+        ok, violations = merge_train._check_pr_immutable_rails(
+            changed_files=[entry],
+            branches=["rsi/auto-fix"],
+        )
+        assert ok is False
+        assert violations
+        assert violations[0]["exit_code"] == 3
+
+        ok_enforced, violations_enforced = merge_train._check_pr_immutable_rails(
+            changed_files=[entry],
+            branches=["feat/regular"],
+            enforce_immutable_rails=True,
+        )
+        assert ok_enforced is False
+        assert violations_enforced
+        assert violations_enforced[0]["exit_code"] == 3
+
+
+def test_check_pr_immutable_rails_fails_closed_on_import_error() -> None:
+    with mock.patch.object(
+        merge_train,
+        "_load_immutable_rails",
+        side_effect=ImportError("missing module"),
+    ):
+        ok, violations = merge_train._check_pr_immutable_rails(
+            changed_files=[("M", "foo.py")],
+            branches=["feat/a"],
+        )
+    assert ok is False
+    assert len(violations) == 1
+    assert violations[0]["violation_code"] == "NC-RAIL-IMPORT"
+    assert violations[0]["exit_code"] == 3
+
+
+def test_check_pr_immutable_rails_catches_diff_bypass_vectors() -> None:
+    for diff_text in ("+SKIP_SAFETY=1\n", "+enforce_topology_hook = False\n"):
+        ok_rsi, violations_rsi = merge_train._check_pr_immutable_rails(
+            changed_files=[("M", "scripts/example.py")],
+            branches=["rsi/auto-fix"],
+            diff_text=diff_text,
+            enforce_immutable_rails=True,
+        )
+        assert ok_rsi is False
+        assert violations_rsi
+
+        ok_std, violations_std = merge_train._check_pr_immutable_rails(
+            changed_files=[("M", "scripts/example.py")],
+            branches=["feat/normal"],
+            diff_text=diff_text,
+            enforce_immutable_rails=False,
+        )
+        assert ok_std is False
+        assert violations_std
+
+
+def test_run_cli_exits_nonzero_on_immutable_rail_failure(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    receipt = _sample_receipt(status="fail")
+    receipt["failure_stage"] = "immutable_rail"
+    receipt["immutable_rail_violations"] = [
+        {
+            "violation_code": "NC-RAIL-01",
+            "target": "fractalpus/rsi/immutable_rails.py",
+            "reason": "blocked",
+            "exit_code": 3,
+        }
+    ]
+    with mock.patch.object(merge_train, "run_merge_train", return_value=receipt):
+        rc = merge_train.main(["run", "--branches", "rsi/x", "--summary"])
+
+    assert rc == 3
+    data = json.loads(capsys.readouterr().out.strip())
+    assert data["failure_stage"] == "immutable_rail"
+    assert data["immutable_rail_violations_count"] == 1
+

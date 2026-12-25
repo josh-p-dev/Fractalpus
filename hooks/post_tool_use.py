@@ -786,7 +786,8 @@ def _dispatch_optional_tool_output_filter(payload: dict[str, Any]) -> dict[str, 
     """Optional K2 dispatch hook for `hooks/tool_output_spooled_filter.py`.
 
     Invoked only for shell execution tools. Emits the compact `[SPOOL RECEIPT]`
-    card on stdout when present. Fail-open with concise stderr diagnostics.
+    card as a canonical JSON envelope on stdout via `_env.emit_response(...)`
+    when present. Fail-open with concise stderr diagnostics.
     """
     filter_path = Path(__file__).resolve().parent / "tool_output_spooled_filter.py"
     if not filter_path.is_file():
@@ -803,7 +804,19 @@ def _dispatch_optional_tool_output_filter(payload: dict[str, Any]) -> dict[str, 
             if isinstance(result, Mapping):
                 card = result.get("card")
                 if card:
-                    print(card)
+                    card_text = str(card)
+                    harness = _env.detect_harness(payload)
+                    if harness in (_env.Harness.CODEX, _env.Harness.CLAUDE_CODE):
+                        _env.emit_response(
+                            {
+                                "hookSpecificOutput": {
+                                    "hookEventName": _env.EventType.POST_TOOL_USE.value,
+                                    "additionalContext": card_text,
+                                }
+                            }
+                        )
+                    else:
+                        _env.emit_response({"additionalContext": card_text})
                 return dict(result)
     except Exception as exc:  # noqa: BLE001
         print(f"[post_tool_use] optional tool_output_spooled_filter error: {exc}", file=sys.stderr)

@@ -431,10 +431,10 @@ _AUTONOMIC_REFLEX = (
     "Autonomic Fractalpus Reflex: (1) L0->L1->L2->worker via `fractalpus bus` — zero native `/swarm` or direct code edits at L0/L1; "
     "(2) offload ops/bookkeeping to `chief_of_staff`; (3) run `/research-plan` before non-trivial builds; "
     "(4) live-sync GitHub Issues (`fractalpus board`); (5) update docs in every code PR; "
-    "(6) use compounding engines (symbol_guard, telemetry/graveyard, BudgetLedger, CUL, Cockpit)."
+    "(6) use compounding engines (symbol_guard, telemetry/graveyard, BudgetLedger, CUL, Fractalpus)."
 )
 _COMPOUNDING_HEARTBEAT = (
-    "[COMPOUNDING ACTIVE] symbol_guard | dogfood_telemetry/graveyard scars | BudgetLedger | CUL visual-qa | Swarm Cockpit"
+    "[COMPOUNDING ACTIVE] symbol_guard | dogfood_telemetry/graveyard scars | BudgetLedger | CUL visual-qa | Fractalpus Org OS"
 )
 
 
@@ -2397,7 +2397,7 @@ def _run_self_test() -> int:
             assert hb.startswith("[COMPOUNDING ACTIVE]"), hb
             assert "\n" not in hb and "\r" not in hb, hb
             assert len(hb) <= 220, len(hb)
-            for engine in ("symbol_guard", "dogfood_telemetry", "BudgetLedger", "CUL", "Swarm Cockpit"):
+            for engine in ("symbol_guard", "dogfood_telemetry", "BudgetLedger", "CUL", "Fractalpus Org OS"):
                 assert engine in hb, (engine, hb)
             assert hb in txt_nm and hb in txt_bj and hb in msg_gh and hb in msg_upd and hb in msg_huge
 

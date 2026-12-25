@@ -125,6 +125,172 @@ def _load_train_autopilot():
     except ImportError:
         return _load_fractalpus_submodule("train_autopilot")
 
+
+_AUTONOMOUS_RSI_BRANCH_PREFIXES: tuple[str, ...] = ("rsi/", "autopr/", "auto-rsi/")
+
+
+def _is_autonomous_rsi_pr(
+    branches: Sequence[str] = (),
+    labels: Sequence[str] = (),
+) -> bool:
+    for branch in branches:
+        norm = str(branch).strip().lower()
+        if any(norm.startswith(prefix) for prefix in _AUTONOMOUS_RSI_BRANCH_PREFIXES):
+            return True
+    for label in labels:
+        if str(label).strip().lower() == "autonomous-rsi":
+            return True
+    return False
+
+
+def _load_immutable_rails() -> Any:
+    full_name = "fractalpus.rsi.immutable_rails"
+    if full_name in sys.modules:
+        existing = sys.modules[full_name]
+        if existing is None:
+            raise ModuleNotFoundError(f"No module named '{full_name}'")
+        return existing
+
+    pkg_dir = Path(__file__).resolve().parent.parent / "fractalpus"
+    rsi_dir = pkg_dir / "rsi"
+    if (rsi_dir / "immutable_rails.py").is_file():
+        pkg_dir_str = str(pkg_dir)
+        pkg_mod = sys.modules.get("fractalpus")
+        if pkg_mod is None:
+            init_path = pkg_dir / "__init__.py"
+            if init_path.is_file():
+                spec = _importlib_util.spec_from_file_location(
+                    "fractalpus",
+                    init_path,
+                    submodule_search_locations=[pkg_dir_str],
+                )
+                if spec is not None and spec.loader is not None:
+                    pkg_mod = _importlib_util.module_from_spec(spec)
+                    sys.modules["fractalpus"] = pkg_mod
+                    try:
+                        spec.loader.exec_module(pkg_mod)
+                    except Exception:
+                        sys.modules.pop("fractalpus", None)
+                        raise
+        else:
+            pkg_path = getattr(pkg_mod, "__path__", None)
+            if pkg_path is not None and pkg_dir_str not in pkg_path:
+                if isinstance(pkg_path, list):
+                    pkg_path.insert(0, pkg_dir_str)
+                else:
+                    pkg_mod.__path__ = [pkg_dir_str, *pkg_path]
+
+        rsi_dir_str = str(rsi_dir)
+        rsi_mod = sys.modules.get("fractalpus.rsi")
+        if rsi_mod is None:
+            rsi_init_path = rsi_dir / "__init__.py"
+            if rsi_init_path.is_file():
+                rsi_spec = _importlib_util.spec_from_file_location(
+                    "fractalpus.rsi",
+                    rsi_init_path,
+                    submodule_search_locations=[rsi_dir_str],
+                )
+                if rsi_spec is not None and rsi_spec.loader is not None:
+                    rsi_mod = _importlib_util.module_from_spec(rsi_spec)
+                    sys.modules["fractalpus.rsi"] = rsi_mod
+                    try:
+                        rsi_spec.loader.exec_module(rsi_mod)
+                    except Exception:
+                        sys.modules.pop("fractalpus.rsi", None)
+                        raise
+        else:
+            rsi_path = getattr(rsi_mod, "__path__", None)
+            if rsi_path is not None and rsi_dir_str not in rsi_path:
+                if isinstance(rsi_path, list):
+                    rsi_path.insert(0, rsi_dir_str)
+                else:
+                    rsi_mod.__path__ = [rsi_dir_str, *rsi_path]
+
+        return importlib.import_module(full_name)
+
+    return importlib.import_module(full_name)
+
+
+def _check_pr_immutable_rails(
+    *,
+    changed_files: Sequence[tuple[str, str]] = (),
+    diff_text: str = "",
+    branches: Sequence[str] = (),
+    labels: Sequence[str] = (),
+    enforce_immutable_rails: bool = False,
+    repo_root: Path | str | None = None,
+    ops_dir: Path | str | None = None,
+) -> tuple[bool, list[dict[str, Any]]]:
+    try:
+        ir = _load_immutable_rails()
+    except ImportError as exc:
+        return (
+            False,
+            [
+                {
+                    "violation_code": "NC-RAIL-IMPORT",
+                    "target": "fractalpus.rsi.immutable_rails",
+                    "reason": f"immutable_rails import failed (fail-closed): {exc}",
+                    "exit_code": 3,
+                }
+            ],
+        )
+
+    required_attrs = (
+        "IMMUTABLE_RAIL_EXIT_CODE",
+        "ImmutableRailViolation",
+        "assert_mutation_allowed",
+        "check_diff_immutable",
+    )
+    missing = [attr for attr in required_attrs if not hasattr(ir, attr)]
+    if missing:
+        return (
+            False,
+            [
+                {
+                    "violation_code": "NC-RAIL-IMPORT",
+                    "target": "fractalpus.rsi.immutable_rails",
+                    "reason": f"immutable_rails missing required attributes (fail-closed): {', '.join(missing)}",
+                    "exit_code": 3,
+                }
+            ],
+        )
+
+    is_rsi = bool(enforce_immutable_rails) or _is_autonomous_rsi_pr(branches=branches, labels=labels)
+    target_paths = [rel for status, rel in changed_files if not str(status).upper().startswith("D")]
+    deleted_paths = [rel for status, rel in changed_files if str(status).upper().startswith("D")]
+
+    try:
+        if is_rsi:
+            ir.assert_mutation_allowed(
+                target_paths,
+                diff_text=diff_text,
+                deleted_paths=deleted_paths,
+                repo_root=repo_root,
+                ops_dir=ops_dir,
+            )
+        elif diff_text:
+            ir.check_diff_immutable(
+                "__pr_diff__",
+                diff_text,
+                repo_root=repo_root,
+                ops_dir=ops_dir,
+            )
+    except ir.ImmutableRailViolation as exc:
+        return (
+            False,
+            [
+                {
+                    "violation_code": exc.violation_code,
+                    "target": exc.target,
+                    "reason": exc.reason,
+                    "exit_code": int(getattr(exc, "exit_code", ir.IMMUTABLE_RAIL_EXIT_CODE)),
+                    "details": dict(getattr(exc, "details", {}) or {}),
+                }
+            ],
+        )
+    return True, []
+
 # High-risk security and orchestration paths requiring adversarial review under --risk-gate.
 HIGH_RISK_EXACT_FILES: frozenset[str] = frozenset({
     "scripts/fractalpus_cli.py",
@@ -134,6 +300,20 @@ HIGH_RISK_EXACT_FILES: frozenset[str] = frozenset({
     "scripts/invoke_astra_portable.py",
     "scripts/merge_train.py",
     "scripts/rsi_propose.py",
+    "fractalpus/rsi/immutable_rails.py",
+    "fractalpus/rsi/autopr.py",
+    "fractalpus/rsi/cli.py",
+    "fractalpus/rsi/loop.py",
+    "fractalpus/rsi/daemon.py",
+    "fractalpus/rsi/reflective_mutator.py",
+    "fractalpus/rsi/ephemeral_promoter.py",
+    "fractalpus/eval_firewall.py",
+    "fractalpus/holdout_gate.py",
+    "benchmarks/frontier_holdout_pack.json",
+    "AGENTS.md",
+    "fractalpus.config.json",
+    ".ops/fractalpus.json",
+    ".github/workflows/ci.yml",
     "contract.sha256",
     "pyproject.toml",
 })
@@ -246,6 +426,7 @@ class EvalResult:
     crosscheck_result: dict[str, Any] = field(default_factory=dict)
     astra_audit_result: dict[str, Any] = field(default_factory=dict)
     jev_pr_risk_result: dict[str, Any] | None = None
+    immutable_rail_violations: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _utc_now_iso() -> str:
@@ -2491,6 +2672,8 @@ def _evaluate_subset(
     branch_shas: dict[str, str] | None = None,
     astra_dedup_cache: dict[Any, dict[str, Any]] | None = None,
     auto_select_tests: bool = False,
+    enforce_immutable_rails: bool = False,
+    labels: Sequence[str] = (),
 ) -> EvalResult:
     suffix = "batch" if step_idx == 0 else f"b{step_idx}"
     ref_name = f"_train/{run_id}_{suffix}"
@@ -2564,6 +2747,27 @@ def _evaluate_subset(
         result.risk_score = risk_score
         result.high_risk_files = high_risk_files
 
+        # 2b. Fail-closed immutable rails check on diff & (for autonomous RSI PRs) touched/deleted paths.
+        diff_proc = _run_git(["diff", "--no-color", base_sha, "HEAD"], cwd=wt_path, check=False)
+        diff_text = diff_proc.stdout if diff_proc.returncode == 0 else ""
+        ir_ok, ir_violations = _check_pr_immutable_rails(
+            changed_files=changed,
+            diff_text=diff_text,
+            branches=branches,
+            labels=labels,
+            enforce_immutable_rails=enforce_immutable_rails,
+            repo_root=wt_path,
+        )
+        if not ir_ok:
+            result.failure_stage = "immutable_rail"
+            result.immutable_rail_violations = ir_violations
+            first = ir_violations[0] if ir_violations else {}
+            result.error_summary = (
+                f"immutable rail violation ({first.get('violation_code', 'NC-RAIL')}): "
+                f"{first.get('target', '')} - {first.get('reason', 'blocked')}"
+            )
+            return result
+
         # 3. Semantic AST public-symbol & CLI-parser drift validator.
         ast_findings = validate_ast_drift(wt_path, base_sha)
         result.ast_findings = ast_findings
@@ -2600,10 +2804,7 @@ def _evaluate_subset(
                 result.error_summary = f"test command exited with code {rc}"
                 return result
 
-        # 5. Compute bounded diff & run optional Jev advisory ONCE after tests pass (F-16).
-        diff_proc = _run_git(["diff", "--no-color", base_sha, "HEAD"], cwd=wt_path, check=False)
-        diff_text = diff_proc.stdout if diff_proc.returncode == 0 else ""
-
+        # 5. Run optional Jev advisory ONCE after tests pass (F-16), reusing computed diff_text.
         jev_advisory_attempted: list[bool] = []
         jev_advisory = _maybe_run_jev_pr_gate_advisory(
             repo_root=repo_root,
@@ -3092,6 +3293,8 @@ def run_merge_train(
     crosscheck_cmd: str | None = None,
     astra_audit: bool = False,
     astra_policy: str | None = None,
+    enforce_immutable_rails: bool = False,
+    labels: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Execute the optimistic merge train and return a graveyard-ready receipt dict."""
     ts_utc = _utc_now_iso()
@@ -3135,6 +3338,7 @@ def run_merge_train(
         "conflict_files": [],
         "risk_score": 0,
         "high_risk_files": [],
+        "immutable_rail_violations": [],
         "risk_gate_result": {
             "triggered": False,
             "reason": "not_run",
@@ -3217,6 +3421,8 @@ def run_merge_train(
                 branch_shas=branch_shas,
                 astra_dedup_cache=astra_dedup_cache,
                 auto_select_tests=(test_cmd is None),
+                enforce_immutable_rails=enforce_immutable_rails,
+                labels=labels,
             )
 
         batch_res = eval_subset(branch_list)
@@ -3224,6 +3430,7 @@ def run_merge_train(
         receipt["conflict_files"] = batch_res.conflict_files
         receipt["risk_score"] = batch_res.risk_score
         receipt["high_risk_files"] = batch_res.high_risk_files
+        receipt["immutable_rail_violations"] = batch_res.immutable_rail_violations
         receipt["risk_gate_result"] = batch_res.risk_gate_result
         receipt["crosscheck_result"] = batch_res.crosscheck_result
         receipt["astra_audit_result"] = batch_res.astra_audit_result
@@ -3299,6 +3506,8 @@ def _format_human_summary(receipt: dict[str, Any]) -> str:
         f"  ast_findings={len(receipt['ast_findings'])} test_returncode={receipt['test_returncode']} bisect_steps={receipt['bisect_steps']}",
         f"  leaked_worktrees={receipt['leaked_worktrees']} leaked_refs={receipt['leaked_refs']}",
     ]
+    if receipt.get("immutable_rail_violations"):
+        lines.append(f"  immutable_rail_violations={len(receipt['immutable_rail_violations'])}")
     if receipt.get("error_summary"):
         lines.append(f"  error={receipt['error_summary']}")
     return "\n".join(lines)
@@ -3321,6 +3530,8 @@ def _format_compact_summary(receipt: dict[str, Any]) -> dict[str, Any]:
         "leaked_worktrees": receipt.get("leaked_worktrees", 0),
         "leaked_refs": receipt.get("leaked_refs", 0),
     }
+    if receipt.get("immutable_rail_violations"):
+        summary["immutable_rail_violations_count"] = len(receipt["immutable_rail_violations"])
     err = receipt.get("error_summary")
     if err:
         summary["error_summary"] = str(err)[:200]
@@ -3534,6 +3745,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             print(_format_human_summary(receipt), flush=True)
 
+        if receipt.get("failure_stage") == "immutable_rail":
+            return 3
         if args.dry_run:
             return 0
         return 0 if receipt["status"] == "pass" else 1

@@ -611,7 +611,6 @@ class TestAutoPR:
             "scripts/ci_failure_triage.py",
             "scripts/scar_harvester.py",
             "fractalpus/smartscripts/miner.py",
-            "fractalpus/rsi/autopr.py",
             "pcp/roles/builder.md",
             "hooks/dogfood_telemetry_hook.py",
             "tests/test_example.py",
@@ -624,6 +623,7 @@ class TestAutoPR:
         "blocked_path",
         [
             "fractalpus/rsi/immutable_rails.py",
+            "fractalpus/rsi/autopr.py",
             "hooks/guard_universal_safety.py",
             "hooks/fractal_topology_guard.py",
             "tests/test_guard_safety.py",

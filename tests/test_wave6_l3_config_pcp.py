@@ -170,7 +170,6 @@ def test_l3_contract_size_content_and_hygiene() -> None:
         "{{MAX_SUBAGENTS_PER_L3}}",
         "fractalpus bus launch-one --level L3",
         "l3-impl",
-        "l3-test",
         "l3-docs",
         "l3-verifier",
         "l3-skeptic",

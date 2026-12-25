@@ -1019,15 +1019,23 @@ def _is_full_suite_env_enabled() -> tuple[bool, str | None]:
     return False, None
 
 
+_FULL_CI_BODY_LINE_RE = re.compile(r"^\s*\[full-ci\]\s*$", re.IGNORECASE | re.MULTILINE)
+
+
 def _is_full_ci_marker_enabled() -> tuple[bool, str | None]:
     """Return ``(enabled, source_env)`` when PR/commit/event env vars require 4-shard ``full_matrix``."""
-    for env_name in ("PR_TITLE", "PR_BODY", "HEAD_COMMIT_MSG", "PR_LABELS"):
+    for env_name in ("PR_TITLE", "HEAD_COMMIT_MSG"):
         raw = os.environ.get(env_name)
-        if not raw:
-            continue
-        low = raw.lower()
-        if "[full-ci]" in low or (env_name == "PR_LABELS" and '"full-ci"' in low):
+        if raw and "[full-ci]" in raw.lower():
             return True, env_name
+    pr_body = os.environ.get("PR_BODY")
+    if pr_body and _FULL_CI_BODY_LINE_RE.search(pr_body):
+        return True, "PR_BODY"
+    pr_labels = os.environ.get("PR_LABELS")
+    if pr_labels:
+        low_labels = pr_labels.lower()
+        if "[full-ci]" in low_labels or '"full-ci"' in low_labels or low_labels.strip() == "full-ci":
+            return True, "PR_LABELS"
     event_name = os.environ.get("GITHUB_EVENT_NAME", "").strip().lower()
     ref = os.environ.get("GITHUB_REF", "").strip()
     if event_name == "schedule":

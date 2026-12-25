@@ -897,7 +897,7 @@ def test_security_rails_route_to_single_shard_security_pack(changed_file: str) -
     ("env_key", "env_val"),
     [
         ("PR_TITLE", "fix: urgent [full-ci]"),
-        ("PR_BODY", "Please run [full-ci] on this PR."),
+        ("PR_BODY", "Summary\n\n[full-ci]\n"),
         ("HEAD_COMMIT_MSG", "chore: [full-ci] verify matrix"),
         ("PR_LABELS", '["bug", "full-ci"]'),
         ("GITHUB_EVENT_NAME", "schedule"),
@@ -913,6 +913,27 @@ def test_full_matrix_reserved_for_explicit_markers_and_events(
     monkeypatch.setenv(env_key, env_val)
     result = ci_router.select_impacted_tests(ROOT, ["README.md"])
     _assert_full_matrix(result)
+
+
+@pytest.mark.parametrize(
+    "pr_body",
+    [
+        "Please run [full-ci] on this PR.",
+        "Reserved 4-shard full_matrix strictly for `[full-ci]` opt-in.",
+        "| pull_request + [full-ci] | full_matrix | 4 |",
+        "prefix [full-ci] suffix",
+    ],
+)
+def test_pr_body_prose_or_backticks_full_ci_does_not_trigger_full_matrix(
+    monkeypatch: pytest.MonkeyPatch,
+    pr_body: str,
+) -> None:
+    monkeypatch.setenv("PR_BODY", pr_body)
+    result = ci_router.select_impacted_tests(ROOT, ["README.md"])
+    assert result["ci_path"] == "docs_release_fast"
+    assert result["full_matrix_required"] is False
+    assert result["shard_count"] == 1
+    assert result["shard_matrix"] == _SINGLE_SHARD
 
 
 def test_push_to_main_triggers_full_matrix(monkeypatch: pytest.MonkeyPatch) -> None:

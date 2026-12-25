@@ -244,16 +244,25 @@ def dispatch_post_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
         except Exception as exc:
             _log_stderr("dogfood_telemetry_hook degraded", f"{type(exc).__name__}: {exc}")
 
-    # 4. Optional stop_push_hook (L0 Comms-v2 cellular hook-in; silent skip if absent)
+    # 4. Optional _stop_push_hook / stop_push_hook (L0 Comms-v2 cellular hook-in; silent skip if absent)
+    stop_mod = None
     try:
-        stop_mod = _load_sibling_module("stop_push_hook")
+        stop_mod = _load_sibling_module("_stop_push_hook")
     except (FileNotFoundError, ImportError):
-        stop_mod = None
+        try:
+            stop_mod = _load_sibling_module("stop_push_hook")
+        except (FileNotFoundError, ImportError):
+            stop_mod = None
+        except Exception as exc:
+            stop_mod = None
+            _warn_degraded("stop_push_hook", exc)
     except Exception as exc:
         stop_mod = None
-        _warn_degraded("stop_push_hook", exc)
+        _warn_degraded("_stop_push_hook", exc)
     if stop_mod is not None:
-        handler = getattr(stop_mod, "handle_post_tool_or_stop", None)
+        handler = getattr(stop_mod, "handle_post_tool_or_stop", None) or getattr(
+            stop_mod, "handle_event", None
+        )
         if callable(handler):
             try:
                 stop_res = handler(payload)
@@ -261,15 +270,19 @@ def dispatch_post_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
                     _collect_post_output(
                         stop_res, additional_contexts, system_messages, inject_steps, extras
                     )
-                    for key, val in stop_res.items():
-                        if key not in (
-                            "additionalContext",
-                            "hookSpecificOutput",
-                            "systemMessage",
-                            "injectSteps",
-                            "symbolGuard",
-                        ):
-                            extras[key] = val
+                    if "triggered" in stop_res:
+                        if stop_res.get("triggered"):
+                            extras["commsPush"] = stop_res
+                    else:
+                        for key, val in stop_res.items():
+                            if key not in (
+                                "additionalContext",
+                                "hookSpecificOutput",
+                                "systemMessage",
+                                "injectSteps",
+                                "symbolGuard",
+                            ):
+                                extras[key] = val
             except Exception as exc:
                 _warn_degraded("stop_push_hook", exc)
 

@@ -2260,6 +2260,44 @@ def _build_session_injection_with_pending(
             if inbox_entries:
                 header_bits.append("[DURABLE BUS INBOX]\n" + "\n".join(inbox_entries))
 
+    # E7 Comms v2 inbox auto-drain (fail-open, bounded to <=2000 chars)
+    cid_val = str(safe_id or cid or "").strip()
+    if cid_val and ops_dir.is_dir():
+        try:
+            from fractalpus.comms import drain_inbox_for_session_start
+
+            sc_role = ""
+            sc_slot = ""
+            sc_level = ""
+            try:
+                resolved_card, _, _ = pcp_engine.resolve_shift_card(
+                    conversation_id=cid,
+                    artifact_dir=artifact_dir,
+                    cwd=ws_root,
+                )
+                if isinstance(resolved_card, dict):
+                    sc_role = str(resolved_card.get("role") or "").strip()
+                    sc_slot = str(resolved_card.get("slot") or "").strip()
+                    sc_level = str(resolved_card.get("level") or "").strip()
+            except Exception:  # noqa: BLE001
+                pass
+
+            comms_res = drain_inbox_for_session_start(
+                cid_val,
+                role=sc_role,
+                slot=sc_slot,
+                level=sc_level,
+                ops_dir=ops_dir,
+            )
+            if isinstance(comms_res, dict) and int(comms_res.get("drained_count") or 0) > 0:
+                rendered = str(comms_res.get("rendered_summary") or "").strip()
+                if rendered:
+                    if len(rendered) > 2000:
+                        rendered = rendered[:1997] + "..."
+                    header_bits.append("[COMMS V2 INBOX]\n" + rendered)
+        except Exception as exc:  # noqa: BLE001
+            _record_degraded_organ("comms_v2_inbox", exc, context="session_start_drain", ops_dir=ops_dir)
+
     # F-1 / F-9: Active bus watches re-arming & §5 fast watch recovery
     watches_path = ws_root / ".ops" / "bus_watches.json"
     if watches_path.is_file():
@@ -2288,11 +2326,23 @@ def _build_session_injection_with_pending(
                 w_cid = str(w.get("conversation_id") or w.get("cid") or "").strip()
                 w_id = str(w.get("id") or w.get("watch_id") or "").strip()
                 if w_cid:
-                    rearm_lines.append(f"- fractalpus bus watch --cid {w_cid}")
+                    rearm_lines.append(
+                        f"- [Rev 43 Push-First Comms v2] Child {w_cid} pushes completion via "
+                        "native `send_message` / `fractalpus bus send`; ensure singleton OS "
+                        "heartbeat_supervisor is running (`fractalpus autopilot start --background --subsystems heartbeat`)."
+                    )
                 elif w_id:
-                    rearm_lines.append(f"- fractalpus bus watch --id {w_id}")
+                    rearm_lines.append(
+                        f"- [Rev 43 Push-First Comms v2] Watch {w_id} superseded by push-first "
+                        "Comms v2 (`send_message` / `fractalpus bus send` + singleton OS "
+                        "`fractalpus autopilot start --background --subsystems heartbeat`)."
+                    )
                 else:
-                    rearm_lines.append("- fractalpus bus watch")
+                    rearm_lines.append(
+                        "- [Rev 43 Push-First Comms v2] Use native `send_message` / "
+                        "`fractalpus bus send` + singleton OS `fractalpus autopilot start "
+                        "--background --subsystems heartbeat` (no per-agent polling loops)."
+                    )
             if rearm_lines:
                 header_bits.append("[ACTIVE BUS WATCHES]\n" + "\n".join(rearm_lines))
         except Exception as exc:  # noqa: BLE001

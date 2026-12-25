@@ -1840,11 +1840,23 @@ def _check_bus_watches(payload: dict[str, Any]) -> str:
             w_cid = str(w.get("conversation_id") or w.get("cid") or "").strip()
             w_id = str(w.get("id") or w.get("watch_id") or fallback_id).strip()
             if w_cid:
-                rearm_lines.append(f"- fractalpus bus watch --cid {w_cid}")
+                rearm_lines.append(
+                    f"- [Rev 43 Push-First Comms v2] Child {w_cid} pushes completion via "
+                    "native `send_message` / `fractalpus bus send`; ensure singleton OS "
+                    "heartbeat_supervisor is running (`fractalpus autopilot start --background --subsystems heartbeat`)."
+                )
             elif w_id:
-                rearm_lines.append(f"- fractalpus bus watch --id {w_id}")
+                rearm_lines.append(
+                    f"- [Rev 43 Push-First Comms v2] Watch {w_id} superseded by push-first "
+                    "Comms v2 (`send_message` / `fractalpus bus send` + singleton OS "
+                    "`fractalpus autopilot start --background --subsystems heartbeat`)."
+                )
             else:
-                rearm_lines.append("- fractalpus bus watch")
+                rearm_lines.append(
+                    "- [Rev 43 Push-First Comms v2] Use native `send_message` / "
+                    "`fractalpus bus send` + singleton OS `fractalpus autopilot start "
+                    "--background --subsystems heartbeat` (no per-agent polling loops)."
+                )
         if rearm_lines:
             return "[ACTIVE BUS WATCHES]\n" + "\n".join(rearm_lines)
     except Exception as exc:  # noqa: BLE001

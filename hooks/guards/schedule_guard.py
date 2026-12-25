@@ -18,9 +18,9 @@ _BUS_CHILD_WAIT_SCHEDULE_RE = re.compile(
 
 
 _BUS_CHILD_WAIT_SCHEDULE_BLOCK_REASON = (
-    "Do not use blind schedule() timers to wait for bus children — use "
-    "fractalpus bus watch --parent-cid <cid> --shifts-dir <dir> --wake-mode any "
-    "(WaitMsBeforeAsync=500), which wakes in ~2s."
+    "Do not use blind schedule() timers to wait for bus children — use Rev 43 Push-First Comms v2 "
+    "(native send_message / fractalpus bus send + singleton OS heartbeat_supervisor via "
+    "`fractalpus autopilot start --background --subsystems heartbeat`) instead of polling timers."
 )
 
 

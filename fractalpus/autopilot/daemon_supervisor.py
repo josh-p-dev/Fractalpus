@@ -19,7 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 from fractalpus.autopilot.ci_triage_v2 import CITriageSniperV2
 from fractalpus.autopilot.heartbeat_supervisor import (
@@ -93,6 +93,17 @@ def _read_json(path: Path, default: Any) -> Any:
         return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return default
+
+
+def _resolve_default_shifts_dir(repo_dir: Path) -> Path:
+    """Resolve default shifts_dir, preferring populated .ops/shifts or sibling <repo>-ops/shifts."""
+    repo_shifts = repo_dir / ".ops" / "shifts"
+    if repo_shifts.is_dir() and any(repo_shifts.glob("*.json")):
+        return repo_shifts
+    ext_shifts = repo_dir.parent / f"{repo_dir.name}-ops" / "shifts"
+    if ext_shifts.is_dir():
+        return ext_shifts
+    return repo_shifts
 
 
 def is_pid_alive(pid: int) -> bool:
@@ -216,6 +227,7 @@ class AutopilotDaemonSupervisor:
         status_path: Path | str | None = None,
         stop_path: Path | str | None = None,
         shifts_dir: Path | str | None = None,
+        subsystems: Sequence[str] | None = None,
         governor: DynamicResourceGovernor | None = None,
         cadences: Mapping[str, float] | None = None,
         clock: Callable[[], float] = _now_ts,
@@ -231,8 +243,36 @@ class AutopilotDaemonSupervisor:
         self.stop_path = (
             Path(stop_path) if stop_path else (self.repo_dir / ".ops" / "autopilot_daemon.stop")
         )
+        if subsystems is None:
+            self.active_subsystems: tuple[str, ...] = SUBSYSTEM_NAMES
+        else:
+            seen: list[str] = []
+            unknown: list[str] = []
+            for item in subsystems:
+                name = str(item).strip()
+                if not name:
+                    continue
+                if name not in SUBSYSTEM_NAMES:
+                    if name not in unknown:
+                        unknown.append(name)
+                    continue
+                if name not in seen:
+                    seen.append(name)
+            if unknown:
+                raise ValueError(
+                    f"Unknown autopilot subsystem(s): {', '.join(unknown)}. "
+                    f"Valid subsystems: {', '.join(SUBSYSTEM_NAMES)}."
+                )
+            if not seen:
+                raise ValueError(
+                    f"At least one autopilot subsystem is required. "
+                    f"Valid subsystems: {', '.join(SUBSYSTEM_NAMES)}."
+                )
+            self.active_subsystems = tuple(seen)
         self.shifts_dir = (
-            Path(shifts_dir) if shifts_dir else (self.repo_dir / ".ops" / "shifts")
+            Path(shifts_dir)
+            if shifts_dir is not None
+            else _resolve_default_shifts_dir(self.repo_dir)
         )
         self._clock = clock
         self._sleep = sleep_fn
@@ -558,7 +598,7 @@ class AutopilotDaemonSupervisor:
         subsystems_out: dict[str, dict[str, Any]] = {}
         errors: list[str] = []
 
-        for name in SUBSYSTEM_NAMES:
+        for name in self.active_subsystems:
             receipt = self._dispatch_subsystem(
                 name,
                 dry_run=dry_run,
@@ -673,6 +713,8 @@ class AutopilotDaemonSupervisor:
                 "status": "running",
                 "pid_path": str(self.pid_path),
                 "status_path": str(self.status_path),
+                "active_subsystems": list(self.active_subsystems),
+                "shifts_dir": str(self.shifts_dir),
             }
 
         try:
@@ -692,7 +734,11 @@ class AutopilotDaemonSupervisor:
                 str(self.repo_dir),
                 "--interval",
                 str(self.interval_seconds),
+                "--shifts-dir",
+                str(self.shifts_dir),
             ]
+            if self.active_subsystems != SUBSYSTEM_NAMES:
+                cmd.extend(["--subsystems", ",".join(self.active_subsystems)])
             if dry_run:
                 cmd.append("--dry-run")
             if max_ticks is not None:
@@ -726,6 +772,8 @@ class AutopilotDaemonSupervisor:
                 "status": "running",
                 "pid_path": str(self.pid_path),
                 "status_path": str(self.status_path),
+                "active_subsystems": list(self.active_subsystems),
+                "shifts_dir": str(self.shifts_dir),
             }
 
         lock = self.acquire_pid_lock()
@@ -738,6 +786,8 @@ class AutopilotDaemonSupervisor:
                 "status": "running",
                 "pid_path": str(self.pid_path),
                 "status_path": str(self.status_path),
+                "active_subsystems": list(self.active_subsystems),
+                "shifts_dir": str(self.shifts_dir),
             }
 
         ticks = self.run_forever(dry_run=dry_run, max_ticks=max_ticks)
@@ -752,6 +802,8 @@ class AutopilotDaemonSupervisor:
             "last_tick": ticks[-1] if ticks else None,
             "pid_path": str(self.pid_path),
             "status_path": str(self.status_path),
+            "active_subsystems": list(self.active_subsystems),
+            "shifts_dir": str(self.shifts_dir),
         }
 
     def stop(self, timeout: float = 5.0) -> dict[str, Any]:
@@ -835,7 +887,33 @@ class AutopilotDaemonSupervisor:
             "last_errors": list(status_data.get("last_errors") or []),
             "pid_path": str(self.pid_path),
             "status_path": str(self.status_path),
+            "active_subsystems": list(self.active_subsystems),
+            "shifts_dir": str(self.shifts_dir),
         }
+
+    def run_chaos_suite(
+        self,
+        *,
+        dry_run: bool = False,
+        scenarios: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Run or preview the Axis D live bus chaos fault-injection suite."""
+        from fractalpus.chaos.live_bus_fault_suite import SCENARIO_IDS, BusChaosSuite
+
+        selected = list(SCENARIO_IDS) if scenarios is None else [str(s).strip() for s in scenarios if str(s).strip()]
+        if dry_run:
+            return {
+                "ok": True,
+                "dry_run": True,
+                "scenarios": selected,
+                "total_scenarios": len(selected),
+            }
+        with tempfile.TemporaryDirectory(prefix="fractalpus_chaos_") as tmp_sandbox:
+            report = BusChaosSuite().run_all(tmp_sandbox, scenarios=selected)
+        payload = report.to_dict()
+        payload["ok"] = bool(report.passed)
+        payload["dry_run"] = False
+        return payload
 
 
 __all__ = [

@@ -2,6 +2,7 @@
 
 use std::ffi::{c_void, OsStr};
 use std::os::windows::ffi::OsStrExt;
+use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::core::{GUID, PCWSTR, PWSTR};
@@ -9,7 +10,13 @@ use windows::Win32::Foundation::{
     CloseHandle, GetLastError, SetLastError, BOOL, ERROR_SUCCESS, HANDLE, HWND, LPARAM, RECT,
     STILL_ACTIVE, WPARAM,
 };
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, GetFileAttributesW, SearchPathW, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
+};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
     SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -21,8 +28,12 @@ use windows::Win32::System::StationsAndDesktops::{
     DESKTOP_ENUMERATE, DESKTOP_HOOKCONTROL, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, HDESK,
 };
 use windows::Win32::System::Threading::{
-    CreateProcessW, GetCurrentThreadId, GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
-    CREATE_NEW_PROCESS_GROUP, PROCESS_INFORMATION, STARTUPINFOW,
+    AttachThreadInput, CreateProcessW, GetCurrentThreadId, GetExitCodeProcess, ResumeThread,
+    TerminateProcess, WaitForSingleObject, CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED,
+    PROCESS_INFORMATION, STARTUPINFOW,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyboardState, MapVirtualKeyW, SetKeyboardState, MAPVK_VK_TO_VSC,
 };
 use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -40,6 +51,315 @@ use crate::world_state::virtual_desktop::{
     DesktopMatrixCapabilities, DesktopWindowInfo, ScreenBounds, SpawnAppSpec, UiaElementSummary,
     WatchableDesktopInfo,
 };
+
+/// Reparse tag for Windows MSIX / App Execution Alias links (`IO_REPARSE_TAG_APPEXECLINK`).
+pub const IO_REPARSE_TAG_APPEXECLINK: u32 = 0x8000_001B;
+
+/// Raw IOCTL code for `FSCTL_GET_REPARSE_POINT`.
+const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
+
+/// Timeout in milliseconds for isolated-desktop UI Automation probes.
+pub const UIA_PROBE_TIMEOUT_MS: u64 = crate::platform::uia_win::UIA_PROBE_TIMEOUT_MS;
+
+/// Placeholder title substituted for external processes on the active interactive desktop.
+pub const REDACTED_EXTERNAL_WINDOW_TITLE: &str = "<redacted_external_window>";
+
+/// Outcome metadata returned by `WinVirtualDesktop::probe_uia_with_metadata`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiaProbeOutcome {
+    pub elements: Vec<UiaElementSummary>,
+    pub uia_fallback_used: bool,
+    pub uia_fallback_reason: Option<String>,
+    pub uia_timeout_ms: u64,
+}
+
+/// Returns `true` if `path` references a WindowsApps MSIX directory (case-insensitive).
+pub fn is_msix_windowsapps_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.contains("\\windowsapps\\")
+        || lower.contains("/windowsapps/")
+        || lower.ends_with("\\windowsapps")
+        || lower.ends_with("/windowsapps")
+}
+
+/// Resolves an executable name or path via Win32 `GetFileAttributesW` / `SearchPathW`.
+pub fn resolve_executable_path(executable: &str) -> Option<String> {
+    if executable.is_empty() || executable.contains('\0') {
+        return None;
+    }
+    if executable.contains('\\') || executable.contains('/') {
+        let wide: Vec<u16> = OsStr::new(executable)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let attrs = unsafe { GetFileAttributesW(PCWSTR::from_raw(wide.as_ptr())) };
+        return if attrs != INVALID_FILE_ATTRIBUTES {
+            Some(executable.to_string())
+        } else {
+            None
+        };
+    }
+
+    let name_wide: Vec<u16> = OsStr::new(executable)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let has_ext = std::path::Path::new(executable).extension().is_some();
+    let exts: &[Option<&str>] = if has_ext {
+        &[None]
+    } else {
+        &[Some(".exe"), None]
+    };
+
+    for ext in exts {
+        let ext_wide = ext.map(|e| {
+            OsStr::new(e)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect::<Vec<u16>>()
+        });
+        let ext_ptr = ext_wide
+            .as_ref()
+            .map_or(PCWSTR::null(), |b| PCWSTR::from_raw(b.as_ptr()));
+        let mut buf = vec![0u16; 1024];
+        let mut file_part: PWSTR = PWSTR::null();
+        let written = unsafe {
+            SearchPathW(
+                PCWSTR::null(),
+                PCWSTR::from_raw(name_wide.as_ptr()),
+                ext_ptr,
+                Some(&mut buf),
+                Some(&mut file_part),
+            )
+        };
+        if written > 0 {
+            let len = (written as usize).min(buf.len());
+            return Some(String::from_utf16_lossy(&buf[..len]));
+        }
+    }
+    None
+}
+
+/// Returns `true` if `path` is an `IO_REPARSE_TAG_APPEXECLINK` reparse point.
+pub fn is_appexeclink_reparse_point(path: &str) -> bool {
+    if path.is_empty() || path.contains('\0') {
+        return false;
+    }
+    let wide: Vec<u16> = OsStr::new(path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let attrs = unsafe { GetFileAttributesW(PCWSTR::from_raw(wide.as_ptr())) };
+    if attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
+        return false;
+    }
+    let handle = match unsafe {
+        CreateFileW(
+            PCWSTR::from_raw(wide.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+    } {
+        Ok(h) if !h.is_invalid() => h,
+        _ => return false,
+    };
+
+    let mut buf = vec![0u8; 16_384];
+    let mut bytes_returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_GET_REPARSE_POINT,
+            None,
+            0,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            buf.len() as u32,
+            Some(&mut bytes_returned),
+            None,
+        )
+    }
+    .is_ok();
+    let _ = unsafe { CloseHandle(handle) };
+
+    if ok && bytes_returned >= 4 {
+        let tag = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        tag == IO_REPARSE_TAG_APPEXECLINK
+    } else {
+        false
+    }
+}
+
+/// Replaces window titles with `REDACTED_EXTERNAL_WINDOW_TITLE` for any PID
+/// other than the current process or an entry in `allowed_pids`.
+pub fn redact_external_window_titles(
+    windows: Vec<DesktopWindowInfo>,
+    allowed_pids: &[u32],
+) -> Vec<DesktopWindowInfo> {
+    let self_pid = std::process::id();
+    windows
+        .into_iter()
+        .map(|mut w| {
+            if w.pid != self_pid && !allowed_pids.contains(&w.pid) {
+                w.title = REDACTED_EXTERNAL_WINDOW_TITLE.to_string();
+            }
+            w
+        })
+        .collect()
+}
+
+struct AttachThreadInputGuard {
+    cur_tid: u32,
+    target_tid: u32,
+    attached: bool,
+}
+
+impl AttachThreadInputGuard {
+    fn attach(cur_tid: u32, target_tid: u32) -> Self {
+        let attached = if cur_tid != 0 && target_tid != 0 && cur_tid != target_tid {
+            unsafe { AttachThreadInput(cur_tid, target_tid, true) }.as_bool()
+        } else {
+            false
+        };
+        Self {
+            cur_tid,
+            target_tid,
+            attached,
+        }
+    }
+}
+
+impl Drop for AttachThreadInputGuard {
+    fn drop(&mut self) {
+        if self.attached {
+            let _ = unsafe { AttachThreadInput(self.cur_tid, self.target_tid, false) };
+        }
+    }
+}
+
+struct KeyboardStateRestoreGuard {
+    prev: [u8; 256],
+    active: bool,
+}
+
+impl KeyboardStateRestoreGuard {
+    fn apply(modifiers: &[u16]) -> Self {
+        let mut prev = [0u8; 256];
+        let active = unsafe { GetKeyboardState(&mut prev) }.is_ok();
+        if active {
+            let mut next = prev;
+            for &m in modifiers {
+                if (m as usize) < next.len() {
+                    next[m as usize] |= 0x80;
+                }
+            }
+            let _ = unsafe { SetKeyboardState(&next) };
+        }
+        Self { prev, active }
+    }
+}
+
+impl Drop for KeyboardStateRestoreGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = unsafe { SetKeyboardState(&self.prev) };
+        }
+    }
+}
+
+/// Delivers a key chord (modifiers + primary virtual key) directly to `hwnd`
+/// via `PostMessageW` with RAII `AttachThreadInput` and keyboard state guards.
+pub fn deliver_key_chord_to_hwnd(
+    hwnd: u64,
+    modifiers: &[u16],
+    vk: u16,
+) -> Result<usize, PlatformError> {
+    let target =
+        is_valid_hwnd(hwnd).ok_or_else(|| PlatformError::UnknownSurface(format!("{hwnd:#x}")))?;
+    if vk == 0 {
+        return Err(PlatformError::PermissionDenied("invalid_virtual_key"));
+    }
+
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_KEYUP: u32 = 0x0101;
+    const WM_SYSKEYDOWN: u32 = 0x0104;
+    const WM_SYSKEYUP: u32 = 0x0105;
+
+    let mut dedup_mods: Vec<u16> = Vec::with_capacity(modifiers.len());
+    for &m in modifiers {
+        if m != 0 && m != vk && !dedup_mods.contains(&m) {
+            dedup_mods.push(m);
+        }
+    }
+
+    let is_alt_vk = |k: u16| matches!(k, 0x12 | 0xA4 | 0xA5);
+    let has_alt = dedup_mods.iter().copied().any(is_alt_vk) || is_alt_vk(vk);
+
+    let cur_tid = unsafe { GetCurrentThreadId() };
+    let target_tid = unsafe { GetWindowThreadProcessId(target, None) };
+    let _attach = AttachThreadInputGuard::attach(cur_tid, target_tid);
+    let _kbd = KeyboardStateRestoreGuard::apply(&dedup_mods);
+
+    let key_lparam = |k: u16, is_up: bool, alt_bit: bool| -> isize {
+        let scan = unsafe { MapVirtualKeyW(k as u32, MAPVK_VK_TO_VSC) } as usize;
+        let base = 1usize | (scan << 16) | if alt_bit { 1usize << 29 } else { 0 };
+        if is_up {
+            (base | (1usize << 30) | (1usize << 31)) as isize
+        } else {
+            base as isize
+        }
+    };
+
+    let mut posted = 0usize;
+    for &m in &dedup_mods {
+        let msg = if is_alt_vk(m) {
+            WM_SYSKEYDOWN
+        } else {
+            WM_KEYDOWN
+        };
+        let lp = key_lparam(m, false, is_alt_vk(m));
+        unsafe { PostMessageW(target, msg, WPARAM(m as usize), LPARAM(lp)) }
+            .map_err(|_| PlatformError::BackendUnavailable("post_message_failed"))?;
+        posted += 1;
+    }
+
+    let down_msg = if has_alt { WM_SYSKEYDOWN } else { WM_KEYDOWN };
+    let up_msg = if has_alt { WM_SYSKEYUP } else { WM_KEYUP };
+    unsafe {
+        PostMessageW(
+            target,
+            down_msg,
+            WPARAM(vk as usize),
+            LPARAM(key_lparam(vk, false, has_alt)),
+        )
+    }
+    .map_err(|_| PlatformError::BackendUnavailable("post_message_failed"))?;
+    posted += 1;
+
+    unsafe {
+        PostMessageW(
+            target,
+            up_msg,
+            WPARAM(vk as usize),
+            LPARAM(key_lparam(vk, true, has_alt)),
+        )
+    }
+    .map_err(|_| PlatformError::BackendUnavailable("post_message_failed"))?;
+    posted += 1;
+
+    for &m in dedup_mods.iter().rev() {
+        let msg = if is_alt_vk(m) { WM_SYSKEYUP } else { WM_KEYUP };
+        let lp = key_lparam(m, true, is_alt_vk(m));
+        unsafe { PostMessageW(target, msg, WPARAM(m as usize), LPARAM(lp)) }
+            .map_err(|_| PlatformError::BackendUnavailable("post_message_failed"))?;
+        posted += 1;
+    }
+
+    Ok(posted)
+}
 
 /// Least-privilege access mask for isolated agent desktops.
 ///
@@ -465,6 +785,21 @@ impl WinVirtualDesktop {
             return Err(PlatformError::PermissionDenied("invalid_executable"));
         }
 
+        if is_msix_windowsapps_path(&spec.executable)
+            || is_appexeclink_reparse_point(&spec.executable)
+        {
+            return Err(PlatformError::PermissionDenied(
+                "msix_windowsapps_escape_blocked",
+            ));
+        }
+        if let Some(resolved) = resolve_executable_path(&spec.executable) {
+            if is_msix_windowsapps_path(&resolved) || is_appexeclink_reparse_point(&resolved) {
+                return Err(PlatformError::PermissionDenied(
+                    "msix_windowsapps_escape_blocked",
+                ));
+            }
+        }
+
         let mut cmd_parts = Vec::with_capacity(1 + spec.args.len());
         cmd_parts.push(quote_win32_arg(&spec.executable));
         for arg in &spec.args {
@@ -503,7 +838,7 @@ impl WinVirtualDesktop {
                 None,
                 None,
                 false,
-                CREATE_NEW_PROCESS_GROUP,
+                CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED,
                 None,
                 working_dir_ptr,
                 &mut startup,
@@ -512,11 +847,28 @@ impl WinVirtualDesktop {
         }
         .map_err(|_| PlatformError::BackendUnavailable("create_process_failed"))?;
 
+        let job = create_kill_on_close_job(proc_info.hProcess);
+
+        let resume_res = unsafe { ResumeThread(proc_info.hThread) };
+        if resume_res == u32::MAX {
+            let _ = unsafe { TerminateProcess(proc_info.hProcess, 1) };
+            if !proc_info.hThread.is_invalid() {
+                let _ = unsafe { CloseHandle(proc_info.hThread) };
+            }
+            if !proc_info.hProcess.is_invalid() {
+                let _ = unsafe { CloseHandle(proc_info.hProcess) };
+            }
+            if let Some(job_handle) = job {
+                if !job_handle.is_invalid() {
+                    let _ = unsafe { CloseHandle(job_handle) };
+                }
+            }
+            return Err(PlatformError::BackendUnavailable("resume_thread_failed"));
+        }
+
         if !proc_info.hThread.is_invalid() {
             let _ = unsafe { CloseHandle(proc_info.hThread) };
         }
-
-        let job = create_kill_on_close_job(proc_info.hProcess);
 
         Ok(SpawnedDesktopProcess {
             process: proc_info.hProcess,
@@ -646,53 +998,114 @@ impl WinVirtualDesktop {
         }
     }
 
-    /// Captures a window on this isolated desktop via `PrintWindow` / GDI (no DXGI).
-    pub fn capture_window(&self, hwnd: u64) -> Result<DesktopCaptureSummary, PlatformError> {
+    /// Captures a window on this isolated desktop via `PrintWindow` / GDI (no DXGI),
+    /// returning both the summary metadata and the raw BGRA pixel buffer.
+    pub fn capture_window_bgra(
+        &self,
+        hwnd: u64,
+    ) -> Result<(DesktopCaptureSummary, Vec<u8>), PlatformError> {
         self.ensure_lease_active()?;
         self.run_on_desktop(move || {
             let (width, height, pixels, hash) =
                 crate::platform::dxgi_win::capture_hwnd_print_window_bgra(hwnd as usize as isize)?;
-            let non_zero_pixels = pixels
-                .chunks_exact(4)
-                .filter(|p| p[0] != 0 || p[1] != 0 || p[2] != 0 || p[3] != 0)
-                .count();
-            Ok(DesktopCaptureSummary {
-                hwnd,
-                width,
-                height,
-                pixel_hash: format!("{hash:#018x}"),
-                byte_len: pixels.len(),
-                backend: "hdesk_printwindow_gdi".to_string(),
-                non_zero_pixels,
-            })
+            let non_black_rgb_pixels =
+                crate::platform::dxgi_win::count_non_black_rgb_pixels(&pixels);
+            if non_black_rgb_pixels == 0 {
+                return Err(PlatformError::BackendUnavailable(
+                    "opaque_black_capture_frame",
+                ));
+            }
+            Ok((
+                DesktopCaptureSummary {
+                    hwnd,
+                    width,
+                    height,
+                    pixel_hash: format!("{hash:#018x}"),
+                    byte_len: pixels.len(),
+                    backend: "hdesk_printwindow_gdi".to_string(),
+                    non_zero_pixels: non_black_rgb_pixels,
+                },
+                pixels,
+            ))
         })
     }
 
-    /// Probes the UI Automation tree for `hwnd` on this isolated desktop.
-    ///
-    /// Falls back to Win32 root metadata and `EnumChildWindows` when COM UIA fails or
-    /// returns an empty list on the isolated desktop.
-    pub fn probe_uia(
+    /// Captures a window on this isolated desktop via `PrintWindow` / GDI (no DXGI).
+    pub fn capture_window(&self, hwnd: u64) -> Result<DesktopCaptureSummary, PlatformError> {
+        self.capture_window_bgra(hwnd).map(|(summary, _)| summary)
+    }
+
+    /// Probes the UI Automation tree for `hwnd` on this isolated desktop with a
+    /// bounded timeout and truthful fallback metadata.
+    pub fn probe_uia_with_metadata(
         &self,
         hwnd: u64,
         max_elements: usize,
-    ) -> Result<Vec<UiaElementSummary>, PlatformError> {
+        timeout_ms: u64,
+    ) -> Result<UiaProbeOutcome, PlatformError> {
         self.ensure_lease_active()?;
-        if max_elements == 0 {
-            return Ok(Vec::new());
-        }
         self.run_on_desktop(move || {
+            is_valid_hwnd(hwnd)
+                .map(|_| ())
+                .ok_or_else(|| PlatformError::UnknownSurface(format!("{hwnd:#x}")))
+        })?;
+
+        let effective_timeout_ms = timeout_ms.max(1);
+        if max_elements == 0 {
+            return Ok(UiaProbeOutcome {
+                elements: Vec::new(),
+                uia_fallback_used: false,
+                uia_fallback_reason: None,
+                uia_timeout_ms: effective_timeout_ms,
+            });
+        }
+
+        let desktop_name = self.name.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let res = (|| -> Result<Vec<UiaElementSummary>, PlatformError> {
+                let wide = to_wide_null(&desktop_name)?;
+                let raw = unsafe {
+                    OpenDesktopW(
+                        PCWSTR::from_raw(wide.as_ptr()),
+                        DESKTOP_CONTROL_FLAGS(0),
+                        false,
+                        DESKTOP_ISOLATED_ACCESS,
+                    )
+                }
+                .map_err(|_| PlatformError::BackendUnavailable("open_desktop_failed"))?;
+                let desk = unsafe { WinDesktopHandle::from_owned(raw) };
+                let previous = unsafe { GetThreadDesktop(GetCurrentThreadId()) }
+                    .map_err(|_| PlatformError::BackendUnavailable("get_thread_desktop_failed"))?;
+                unsafe { SetThreadDesktop(desk.as_raw()) }
+                    .map_err(|_| PlatformError::BackendUnavailable("set_thread_desktop_failed"))?;
+                let _guard = ThreadDesktopGuard {
+                    previous,
+                    restored: false,
+                };
+                WinUiaBackend::new()?.summarize_window_tree(hwnd as usize as isize, max_elements)
+            })();
+            let _ = tx.send(res);
+        });
+
+        let fallback_reason = match rx.recv_timeout(Duration::from_millis(effective_timeout_ms)) {
+            Ok(Ok(items)) if items.len() > 1 => {
+                return Ok(UiaProbeOutcome {
+                    elements: items,
+                    uia_fallback_used: false,
+                    uia_fallback_reason: None,
+                    uia_timeout_ms: effective_timeout_ms,
+                });
+            }
+            Ok(Ok(_)) => "uia_root_only_or_empty".to_string(),
+            Ok(Err(e)) => format!("uia_com_error:{e}"),
+            Err(mpsc::RecvTimeoutError::Timeout) => "uia_timeout".to_string(),
+            Err(mpsc::RecvTimeoutError::Disconnected) => "uia_worker_disconnected".to_string(),
+        };
+
+        let out = self.run_on_desktop(move || {
             let root = is_valid_hwnd(hwnd)
                 .ok_or_else(|| PlatformError::UnknownSurface(format!("{hwnd:#x}")))?;
-
-            if let Ok(uia) = WinUiaBackend::new() {
-                if let Ok(items) = uia.summarize_window_tree(hwnd as usize as isize, max_elements) {
-                    if !items.is_empty() {
-                        return Ok(items);
-                    }
-                }
-            }
-
             let mut out = Vec::with_capacity(max_elements.min(64));
             out.push(UiaElementSummary {
                 name: read_window_text(root),
@@ -700,7 +1113,6 @@ impl WinVirtualDesktop {
                 control_type: read_window_class(root),
                 hwnd,
             });
-
             if out.len() < max_elements {
                 let mut ctx = EnumChildCtx {
                     out: &mut out,
@@ -709,9 +1121,41 @@ impl WinVirtualDesktop {
                 let lparam = LPARAM((&mut ctx as *mut EnumChildCtx) as isize);
                 let _ = unsafe { EnumChildWindows(root, Some(enum_child_windows_proc), lparam) };
             }
-
             Ok(out)
+        })?;
+
+        Ok(UiaProbeOutcome {
+            elements: out,
+            uia_fallback_used: true,
+            uia_fallback_reason: Some(fallback_reason),
+            uia_timeout_ms: effective_timeout_ms,
         })
+    }
+
+    /// Probes the UI Automation tree for `hwnd` on this isolated desktop.
+    ///
+    /// Falls back to Win32 root metadata and `EnumChildWindows` when COM UIA fails,
+    /// times out, or returns a root-only/empty list on the isolated desktop.
+    pub fn probe_uia(
+        &self,
+        hwnd: u64,
+        max_elements: usize,
+    ) -> Result<Vec<UiaElementSummary>, PlatformError> {
+        self.probe_uia_with_metadata(hwnd, max_elements, UIA_PROBE_TIMEOUT_MS)
+            .map(|o| o.elements)
+    }
+
+    /// Delivers a key chord (modifiers + primary virtual key) to `hwnd` from a thread
+    /// attached to this isolated desktop.
+    pub fn deliver_key_chord(
+        &self,
+        hwnd: u64,
+        modifiers: &[u16],
+        vk: u16,
+    ) -> Result<usize, PlatformError> {
+        self.ensure_lease_active()?;
+        let mods = modifiers.to_vec();
+        self.run_on_desktop(move || deliver_key_chord_to_hwnd(hwnd, &mods, vk))
     }
 
     /// Posts an asynchronous window message to `hwnd` from a thread attached to this desktop.
@@ -884,11 +1328,12 @@ fn parse_guid(input: &str) -> Result<GUID, PlatformError> {
     })
 }
 
-/// Enumerates top-level windows on the active interactive desktop, optionally filtered
-/// by a case-insensitive title substring and/or exact PID.
-pub fn enum_active_desktop_windows(
+/// Enumerates top-level windows on the active interactive desktop, redacting titles for
+/// external processes not in `allowed_pids` before applying optional filtering.
+pub fn enum_active_desktop_windows_with_allowed_pids(
     title_substr: Option<&str>,
     pid: Option<u32>,
+    allowed_pids: &[u32],
 ) -> Result<Vec<DesktopWindowInfo>, PlatformError> {
     let mut windows: Vec<DesktopWindowInfo> = Vec::new();
     let lparam = LPARAM((&mut windows as *mut Vec<DesktopWindowInfo>) as isize);
@@ -903,7 +1348,17 @@ pub fn enum_active_desktop_windows(
             ));
         }
     }
-    Ok(filter_windows(windows, title_substr, pid))
+    let redacted = redact_external_window_titles(windows, allowed_pids);
+    Ok(filter_windows(redacted, title_substr, pid))
+}
+
+/// Enumerates top-level windows on the active interactive desktop, optionally filtered
+/// by a case-insensitive title substring and/or exact PID.
+pub fn enum_active_desktop_windows(
+    title_substr: Option<&str>,
+    pid: Option<u32>,
+) -> Result<Vec<DesktopWindowInfo>, PlatformError> {
+    enum_active_desktop_windows_with_allowed_pids(title_substr, pid, &[])
 }
 
 /// Finds the best matching top-level window on the active interactive desktop by optional
@@ -1162,5 +1617,62 @@ pub fn probe_desktop_matrix_capabilities() -> DesktopMatrixCapabilities {
         tier3_foreground_copilot,
         uia_available,
         notes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn msix_windowsapps_path_detection_is_case_insensitive() {
+        assert!(is_msix_windowsapps_path(
+            r"C:\Program Files\WindowsApps\Microsoft.WindowsNotepad\Notepad.exe"
+        ));
+        assert!(is_msix_windowsapps_path(
+            "c:/program files/windowsapps/app.exe"
+        ));
+        assert!(is_msix_windowsapps_path(r"C:\Program Files\WindowsApps"));
+        assert!(is_msix_windowsapps_path("C:/Program Files/windowsapps"));
+        assert!(!is_msix_windowsapps_path(r"C:\Windows\System32\notepad.exe"));
+        assert!(!is_msix_windowsapps_path(r"C:\Apps\WindowsAppsBackup\a.exe"));
+    }
+
+    #[test]
+    fn redact_external_window_titles_preserves_self_and_allowed() {
+        let self_pid = std::process::id();
+        let allowed_pid = self_pid.wrapping_add(10);
+        let external_pid = self_pid.wrapping_add(20);
+        let sample = vec![
+            DesktopWindowInfo {
+                hwnd: 1,
+                pid: self_pid,
+                title: "self-title".to_string(),
+                class_name: "Test".to_string(),
+                visible: true,
+                bounds: ScreenBounds::new(0, 0, 100, 100),
+            },
+            DesktopWindowInfo {
+                hwnd: 2,
+                pid: allowed_pid,
+                title: "allowed-title".to_string(),
+                class_name: "Test".to_string(),
+                visible: true,
+                bounds: ScreenBounds::new(0, 0, 100, 100),
+            },
+            DesktopWindowInfo {
+                hwnd: 3,
+                pid: external_pid,
+                title: "secret-user-title".to_string(),
+                class_name: "Test".to_string(),
+                visible: true,
+                bounds: ScreenBounds::new(0, 0, 100, 100),
+            },
+        ];
+
+        let out = redact_external_window_titles(sample, &[allowed_pid]);
+        assert_eq!(out[0].title, "self-title");
+        assert_eq!(out[1].title, "allowed-title");
+        assert_eq!(out[2].title, REDACTED_EXTERNAL_WINDOW_TITLE);
     }
 }

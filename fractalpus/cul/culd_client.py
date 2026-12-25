@@ -16,12 +16,61 @@ Matches the line-delimited wire protocol in
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import os
+import re
 import socket
 import sys
 from typing import Any, BinaryIO, Dict, Optional, TextIO
 
+CULD_RPC_VERSION = 1
 JSONL_PROTOCOL_VERSION = "1.0"
+
+_USER_HOME_TOKEN = "<USER_HOME>"
+_USER_PATH_PATTERNS = (
+    re.compile(r"""[A-Za-z]:\\Users\\[^\\/:*?"<>|\s'"]+""", re.IGNORECASE),
+    re.compile(r"""[A-Za-z]:/Users/[^\\/:*?"<>|\s'"]+""", re.IGNORECASE),
+    re.compile(r"""(?<![A-Za-z0-9_.-])/Users/[^/\s'"]+"""),
+    re.compile(r"""(?<![A-Za-z0-9_.-])/home/[^/\s'"]+"""),
+    re.compile(r"%USERPROFILE%", re.IGNORECASE),
+)
+
+
+def _redact_user_paths(text: str) -> str:
+    """Redact user home directory paths and env tokens from error messages."""
+    redacted = text if isinstance(text, str) else str(text)
+    candidates: list[str] = []
+    for raw in (os.environ.get("USERPROFILE"), os.path.expanduser("~")):
+        if not raw or raw == "~":
+            continue
+        variants = (raw, raw.replace("\\", "/"), raw.replace("/", "\\"))
+        for variant in variants:
+            if variant and variant not in candidates:
+                candidates.append(variant)
+    for candidate in sorted(candidates, key=len, reverse=True):
+        redacted = re.sub(re.escape(candidate), _USER_HOME_TOKEN, redacted, flags=re.IGNORECASE)
+    for pattern in _USER_PATH_PATTERNS:
+        redacted = pattern.sub(_USER_HOME_TOKEN, redacted)
+    redacted = redacted.replace("~/", f"{_USER_HOME_TOKEN}/").replace("~\\", f"{_USER_HOME_TOKEN}\\")
+    return redacted
+
+
+def _is_loopback_host(host: str) -> bool:
+    """Return ``True`` if ``host`` refers strictly to a loopback address."""
+    if not isinstance(host, str):
+        return False
+    cleaned = host.strip()
+    if not cleaned:
+        return False
+    if cleaned.lower() == "localhost":
+        return True
+    candidate = cleaned[1:-1] if cleaned.startswith("[") and cleaned.endswith("]") else cleaned
+    try:
+        addr = ipaddress.ip_address(candidate)
+    except ValueError:
+        return False
+    return addr.is_loopback
 
 
 class CuldError(RuntimeError):
@@ -30,34 +79,40 @@ class CuldError(RuntimeError):
 
 def _parse_ok_kv(reply: str, command: str) -> Dict[str, int]:
     if not reply.startswith("OK"):
-        raise CuldError(f"unexpected {command} reply: {reply!r}")
+        raise CuldError(_redact_user_paths(f"unexpected {command} reply: {reply!r}"))
     parts = reply.split()
     if parts[0] != "OK":
-        raise CuldError(f"unexpected {command} reply: {reply!r}")
+        raise CuldError(_redact_user_paths(f"unexpected {command} reply: {reply!r}"))
     result: Dict[str, int] = {}
     for token in parts[1:]:
         if "=" not in token:
-            raise CuldError(f"malformed {command} token {token!r} in reply: {reply!r}")
+            raise CuldError(
+                _redact_user_paths(f"malformed {command} token {token!r} in reply: {reply!r}")
+            )
         key, raw_val = token.split("=", 1)
         try:
             result[key] = int(raw_val)
         except ValueError as exc:
             raise CuldError(
-                f"non-integer value for {key!r} in {command} reply: {reply!r}"
+                _redact_user_paths(
+                    f"non-integer value for {key!r} in {command} reply: {reply!r}"
+                )
             ) from exc
     return result
 
 
 def _parse_ok_kv_str(reply: str, command: str) -> Dict[str, str]:
     if not reply.startswith("OK"):
-        raise CuldError(f"unexpected {command} reply: {reply!r}")
+        raise CuldError(_redact_user_paths(f"unexpected {command} reply: {reply!r}"))
     parts = reply.split()
     if parts[0] != "OK":
-        raise CuldError(f"unexpected {command} reply: {reply!r}")
+        raise CuldError(_redact_user_paths(f"unexpected {command} reply: {reply!r}"))
     result: Dict[str, str] = {}
     for token in parts[1:]:
         if "=" not in token:
-            raise CuldError(f"malformed {command} token {token!r} in reply: {reply!r}")
+            raise CuldError(
+                _redact_user_paths(f"malformed {command} token {token!r} in reply: {reply!r}")
+            )
         key, val = token.split("=", 1)
         result[key] = val
     return result
@@ -73,6 +128,12 @@ class CuldClient:
         timeout: float = 5.0,
         pipe_path: Optional[str] = None,
     ) -> None:
+        if pipe_path is None and not _is_loopback_host(host):
+            raise CuldError(
+                _redact_user_paths(
+                    f"refusing non-loopback TCP host {host!r}; culd requires loopback or Windows named pipe"
+                )
+            )
         self.host = host
         self.port = port
         self.timeout = timeout
@@ -94,24 +155,41 @@ class CuldClient:
         if self.pipe_path is not None:
             if sys.platform != "win32":
                 raise CuldError(
-                    f"Windows named pipe transport is unsupported on {sys.platform!r}: "
-                    f"{self.pipe_path!r}"
+                    _redact_user_paths(
+                        f"Windows named pipe transport is unsupported on {sys.platform!r}: "
+                        f"{self.pipe_path!r}"
+                    )
                 )
             try:
                 pipe = open(self.pipe_path, "r+b", buffering=0)
             except OSError as exc:
-                raise CuldError(f"failed to open named pipe {self.pipe_path!r}: {exc}") from exc
+                raise CuldError(
+                    _redact_user_paths(f"failed to open named pipe {self.pipe_path!r}: {exc}")
+                ) from exc
             self._pipe = pipe
             return self
 
-        sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
+        if not _is_loopback_host(self.host):
+            raise CuldError(
+                _redact_user_paths(
+                    f"refusing non-loopback TCP host {self.host!r}; culd requires loopback or Windows named pipe"
+                )
+            )
+        try:
+            sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
+        except OSError as exc:
+            raise CuldError(
+                _redact_user_paths(f"failed to connect to {self.host}:{self.port}: {exc}")
+            ) from exc
         try:
             sock.settimeout(self.timeout)
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             reader = sock.makefile("r", encoding="utf-8", newline="\n")
-        except OSError:
+        except OSError as exc:
             sock.close()
-            raise
+            raise CuldError(
+                _redact_user_paths(f"failed to initialize socket to {self.host}:{self.port}: {exc}")
+            ) from exc
         self._sock = sock
         self._reader = reader
         return self
@@ -162,11 +240,11 @@ class CuldClient:
                 line = self._reader.readline()
         except (OSError, UnicodeDecodeError) as exc:
             self.close()
-            raise CuldError(f"transport error during {label!r}: {exc}") from exc
+            raise CuldError(_redact_user_paths(f"transport error during {label!r}: {exc}")) from exc
 
         if not line:
             self.close()
-            raise CuldError(f"unexpected EOF from culd for command {label!r}")
+            raise CuldError(_redact_user_paths(f"unexpected EOF from culd for command {label!r}"))
         return line
 
     def send_command(self, cmd: str) -> str:
@@ -180,47 +258,108 @@ class CuldClient:
         line = self._roundtrip_line(payload, cmd)
         reply = line.strip()
         if reply.startswith("ERR"):
-            raise CuldError(reply)
+            raise CuldError(_redact_user_paths(reply))
         return reply
 
     def send_json_rpc(
         self,
-        method: str,
+        method: Optional[str] = None,
         params: Optional[dict[str, Any]] = None,
         *,
-        request_id: Optional[int] = None,
+        op: Optional[str] = None,
+        request_id: Optional[int | str] = None,
     ) -> dict[str, Any]:
-        """Send a versioned JSON-lines RPC request and return the parsed reply dict."""
-        if not isinstance(method, str) or not method:
-            raise ValueError(f"method must be a non-empty string, got {method!r}")
+        """Send a v1 JSON-lines RPC request and return the parsed reply dict."""
+        if method is not None and op is not None and method != op:
+            raise ValueError(f"conflicting method {method!r} and op {op!r}")
+        resolved_op = op if op is not None else method
+        if not isinstance(resolved_op, str) or not resolved_op:
+            raise ValueError(f"op must be a non-empty string, got {resolved_op!r}")
+        if params is not None and not isinstance(params, dict):
+            raise ValueError(f"params must be a dict or None, got {type(params).__name__}")
         if request_id is None:
-            req_id = self._next_request_id
+            req_id: int | str = self._next_request_id
             self._next_request_id += 1
-        else:
+        elif (isinstance(request_id, int) and not isinstance(request_id, bool)) or (
+            isinstance(request_id, str) and bool(request_id)
+        ):
             req_id = request_id
+        else:
+            raise ValueError(
+                f"request_id must be a non-bool int or non-empty str, got {request_id!r}"
+            )
 
         envelope: dict[str, Any] = {
-            "version": JSONL_PROTOCOL_VERSION,
+            "v": CULD_RPC_VERSION,
             "id": req_id,
-            "method": method,
-            "params": params or {},
+            "op": resolved_op,
+            "params": dict(params) if params is not None else {},
         }
         payload = (json.dumps(envelope, separators=(",", ":")) + "\n").encode("utf-8")
-        line = self._roundtrip_line(payload, method)
+        line = self._roundtrip_line(payload, resolved_op)
         try:
             reply = json.loads(line)
         except json.JSONDecodeError as exc:
-            raise CuldError(f"malformed JSON reply for {method!r}: {exc}") from exc
+            raise CuldError(
+                _redact_user_paths(f"malformed JSON reply for {resolved_op!r}: {exc}")
+            ) from exc
 
         if not isinstance(reply, dict):
-            raise CuldError(f"expected JSON object reply for {method!r}, got {type(reply).__name__}")
+            raise CuldError(
+                _redact_user_paths(
+                    f"expected JSON object reply for {resolved_op!r}, got {type(reply).__name__}"
+                )
+            )
+        if "v" in reply:
+            if (
+                isinstance(reply["v"], bool)
+                or not isinstance(reply["v"], int)
+                or reply["v"] != CULD_RPC_VERSION
+            ):
+                raise CuldError(
+                    _redact_user_paths(
+                        f"unsupported RPC version in reply for {resolved_op!r}: "
+                        f"expected {CULD_RPC_VERSION}, got {reply['v']!r}"
+                    )
+                )
         if "id" in reply and reply["id"] != req_id:
             raise CuldError(
-                f"mismatched reply id for {method!r}: expected {req_id!r}, got {reply['id']!r}"
+                _redact_user_paths(
+                    f"mismatched reply id for {resolved_op!r}: expected {req_id!r}, got {reply['id']!r}"
+                )
             )
+        if reply.get("ok") is False:
+            err_text = _redact_user_paths(
+                str(reply.get("error") if reply.get("error") is not None else "RPC request failed")
+            )
+            raise CuldError(_redact_user_paths(f"RPC error for {resolved_op!r}: {err_text}"))
         if "error" in reply and reply["error"] is not None:
-            raise CuldError(f"RPC error for {method!r}: {reply['error']!r}")
+            raise CuldError(
+                _redact_user_paths(f"RPC error for {resolved_op!r}: {reply['error']!r}")
+            )
         return reply
+
+    def call_v1(
+        self,
+        op: str,
+        params: Optional[dict[str, Any]] = None,
+        *,
+        request_id: Optional[int | str] = None,
+    ) -> dict[str, Any]:
+        """Send a v1 JSON-RPC request and return its unwrapped ``result`` dict."""
+        reply = self.send_json_rpc(op=op, params=params, request_id=request_id)
+        if reply.get("ok") is not True:
+            raise CuldError(
+                _redact_user_paths(f"RPC reply for {op!r} missing ok=true: {reply!r}")
+            )
+        result = reply.get("result")
+        if not isinstance(result, dict):
+            raise CuldError(
+                _redact_user_paths(
+                    f"RPC reply for {op!r} expected dict result, got {type(result).__name__}"
+                )
+            )
+        return result
 
     def capture_frame(
         self,
@@ -268,7 +407,7 @@ class CuldClient:
         """Send ``PING`` and verify ``PONG``."""
         reply = self.send_command("PING")
         if reply != "PONG":
-            raise CuldError(f"unexpected PING reply: {reply!r}")
+            raise CuldError(_redact_user_paths(f"unexpected PING reply: {reply!r}"))
         return True
 
     def status(self) -> Dict[str, int]:
@@ -334,7 +473,7 @@ class CuldClient:
         try:
             reply = self.send_command("SHUTDOWN")
             if reply != "OK BYE":
-                raise CuldError(f"unexpected SHUTDOWN reply: {reply!r}")
+                raise CuldError(_redact_user_paths(f"unexpected SHUTDOWN reply: {reply!r}"))
             return reply
         finally:
             self.close()

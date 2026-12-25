@@ -19,6 +19,7 @@ use fractalpus_cul::platform::window_message::{
     WindowMessageAction, WindowMessageAdapter, MK_LBUTTON, MK_MBUTTON, MK_RBUTTON, WHEEL_DELTA,
     WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 use fractalpus_cul::world_state::{
     ActionChannel, ActionChannelKind, ActionRequest, DispatchError, KillSwitch, StaticAllowlist,
@@ -603,6 +604,65 @@ fn offline_window_message_encode_and_parse_all_variants() {
             parse_action_kind(bad).is_err(),
             "expected parse error for {bad:?}"
         );
+    }
+}
+
+#[test]
+fn offline_window_message_key_chord_encode_and_parse() {
+    let ctrl_c = parse_action_kind("key_chord:ctrl+c").unwrap();
+    assert_eq!(
+        ctrl_c,
+        WindowMessageAction::KeyChord {
+            modifiers: vec![0x11],
+            vk: 0x43,
+        }
+    );
+    let enc_ctrl_c = encode_action(&ctrl_c);
+    assert_eq!(enc_ctrl_c.len(), 4);
+    assert_eq!(enc_ctrl_c[0].msg, WM_KEYDOWN);
+    assert_eq!(enc_ctrl_c[0].wparam, 0x11);
+    assert_ne!((enc_ctrl_c[0].lparam >> 16) & 0xFF, 0);
+    assert_eq!(enc_ctrl_c[1].msg, WM_KEYDOWN);
+    assert_eq!(enc_ctrl_c[1].wparam, 0x43);
+    assert_ne!((enc_ctrl_c[1].lparam >> 16) & 0xFF, 0);
+    assert_eq!(enc_ctrl_c[2].msg, WM_KEYUP);
+    assert_eq!(enc_ctrl_c[2].wparam, 0x43);
+    assert_eq!(enc_ctrl_c[3].msg, WM_KEYUP);
+    assert_eq!(enc_ctrl_c[3].wparam, 0x11);
+
+    let alt_f4 = parse_action_kind("key_chord:alt+f4").unwrap();
+    assert_eq!(
+        alt_f4,
+        WindowMessageAction::KeyChord {
+            modifiers: vec![0x12],
+            vk: 0x73,
+        }
+    );
+    let enc_alt_f4 = encode_action(&alt_f4);
+    assert_eq!(enc_alt_f4.len(), 4);
+    assert_eq!(enc_alt_f4[0].msg, WM_SYSKEYDOWN);
+    assert_eq!(enc_alt_f4[0].wparam, 0x12);
+    assert_ne!((enc_alt_f4[0].lparam >> 16) & 0xFF, 0);
+    assert_eq!(enc_alt_f4[0].lparam & (1 << 29), 0);
+    assert_eq!(enc_alt_f4[1].msg, WM_SYSKEYDOWN);
+    assert_eq!(enc_alt_f4[1].wparam, 0x73);
+    assert_ne!((enc_alt_f4[1].lparam >> 16) & 0xFF, 0);
+    assert_ne!(enc_alt_f4[1].lparam & (1 << 29), 0);
+    assert_eq!(enc_alt_f4[2].msg, WM_SYSKEYUP);
+    assert_eq!(enc_alt_f4[2].wparam, 0x73);
+    assert_ne!(enc_alt_f4[2].lparam & (1 << 29), 0);
+    assert_eq!(enc_alt_f4[3].msg, WM_SYSKEYUP);
+    assert_eq!(enc_alt_f4[3].wparam, 0x12);
+    assert_eq!(enc_alt_f4[3].lparam & (1 << 29), 0);
+
+    for bad in [
+        "key_chord:",
+        "key_chord:ctrl",
+        "key_chord:+c",
+        "key_chord:0+c",
+        "key_chord:ctrl+0",
+    ] {
+        assert!(parse_action_kind(bad).is_err(), "expected error for {bad:?}");
     }
 }
 

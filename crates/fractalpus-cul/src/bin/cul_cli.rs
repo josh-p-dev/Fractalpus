@@ -144,8 +144,31 @@ struct CliError {
     json: bool,
 }
 
+fn is_version_request(args: &[String]) -> bool {
+    match args {
+        [a] => a == "--version" || a == "-V",
+        [a, b] => {
+            let is_ver = |s: &str| s == "--version" || s == "-V";
+            (is_ver(a) && b == "--json") || (a == "--json" && is_ver(b))
+        }
+        _ => false,
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    if is_version_request(&args) {
+        let want_json = args.iter().any(|a| a == "--json");
+        let windows_live = cfg!(all(windows, feature = "windows_live"));
+        if want_json {
+            println!(
+                "{{\"binary\":\"cul_cli\",\"version\":\"0.1.0\",\"windows_live\":{windows_live},\"rpc_version\":1}}"
+            );
+        } else {
+            println!("cul_cli 0.1.0 (windows_live={windows_live}; rpc=v1)");
+        }
+        return ExitCode::SUCCESS;
+    }
     match parse_args(&args) {
         Ok(cmd) => run_command(cmd),
         Err(err) => {
@@ -1142,38 +1165,10 @@ fn encode_universal_for_window_message(
             extended: false,
         }),
         UniversalInputAction::KeyChord { modifiers, vk } => {
-            let mut dedup = Vec::with_capacity(modifiers.len());
-            for &m in modifiers {
-                if m != 0 && m != *vk && !dedup.contains(&m) {
-                    dedup.push(m);
-                }
-            }
-            let mut out = Vec::with_capacity(dedup.len() * 2 + 2);
-            for &m in &dedup {
-                out.extend(encode_action(&WindowMessageAction::KeyDown {
-                    vk: m,
-                    scan_code: 0,
-                    extended: false,
-                }));
-            }
-            out.extend(encode_action(&WindowMessageAction::KeyDown {
+            encode_action(&WindowMessageAction::KeyChord {
+                modifiers: modifiers.clone(),
                 vk: *vk,
-                scan_code: 0,
-                extended: false,
-            }));
-            out.extend(encode_action(&WindowMessageAction::KeyUp {
-                vk: *vk,
-                scan_code: 0,
-                extended: false,
-            }));
-            for &m in dedup.iter().rev() {
-                out.extend(encode_action(&WindowMessageAction::KeyUp {
-                    vk: m,
-                    scan_code: 0,
-                    extended: false,
-                }));
-            }
-            out
+            })
         }
         UniversalInputAction::TypeUnicode { text } => {
             encode_action(&WindowMessageAction::TextBurst { text: text.clone() })
@@ -3210,7 +3205,8 @@ mod win_live {
         let fg_after = unsafe { GetForegroundWindow() }.0 as usize as u64;
         let foreground_stolen = fg_before != fg_after;
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-        let ok = !foreground_stolen && cleanup_ok && capture.non_zero_pixels > 0;
+        let non_black_rgb_pixels = capture.non_zero_pixels;
+        let ok = !foreground_stolen && cleanup_ok && non_black_rgb_pixels > 0;
 
         let payload = serde_json::json!({
             "command": "desktop-matrix",
@@ -3231,6 +3227,7 @@ mod win_live {
                 "pixel_hash": capture.pixel_hash,
                 "byte_len": capture.byte_len,
                 "non_zero_pixels": capture.non_zero_pixels,
+                "non_black_rgb_pixels": non_black_rgb_pixels,
                 "backend": capture.backend,
             },
             "uia_elements_count": uia_elements_count,
@@ -3243,7 +3240,7 @@ mod win_live {
             "elapsed_ms": elapsed_ms,
         });
         let text_out = format!(
-            "desktop-matrix proof: ok={ok} desktop={desktop_name} pid={pid} hwnd={:#x} {}x{} non_zero={} uia={} fg_stolen={foreground_stolen} cleanup_ok={cleanup_ok} elapsed_ms={elapsed_ms:.1}",
+            "desktop-matrix proof: ok={ok} desktop={desktop_name} pid={pid} hwnd={:#x} {}x{} non_zero={} non_black_rgb={non_black_rgb_pixels} uia={} fg_stolen={foreground_stolen} cleanup_ok={cleanup_ok} elapsed_ms={elapsed_ms:.1}",
             win.hwnd, capture.width, capture.height, capture.non_zero_pixels, uia_elements_count
         );
         super::emit_json_or_text(json, &payload, &text_out, !ok);

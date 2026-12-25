@@ -54,6 +54,8 @@ __all__ = [
     "DEFAULT_SCAR_TTL_DAYS",
     "DEFAULT_SCAR_TTL_WAVES",
     "PROVENANCE_LIVE",
+    "PROVENANCE_DRY_RUN_PREVIEW",
+    "PROVENANCE_SHADOW_DRY_RUN",
     "HarvestedScar",
     "GraveyardHarvestReport",
     "CompiledSmartScriptCandidate",
@@ -67,6 +69,8 @@ SCHEMA_VERSION = "1.0"
 DEFAULT_SCAR_TTL_DAYS = 14
 DEFAULT_SCAR_TTL_WAVES = 3
 PROVENANCE_LIVE = "live_execution"
+PROVENANCE_DRY_RUN_PREVIEW = "dry_run_preview"
+PROVENANCE_SHADOW_DRY_RUN = "shadow_dry_run"
 
 _GRAVEYARD_SCHEMA_VERSION = "2.0"
 _MAX_ACTIVE_SCARS = 200
@@ -174,7 +178,25 @@ _FORBIDDEN_STEP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
     ("dynamic_eval_exec", re.compile(r"\b(?:eval|exec)\s*\(", re.IGNORECASE)),
-    ("shell_chaining", re.compile(r"(?:;|&&|\|\||\||\$\(|`)")),
+    ("command_substitution", re.compile(r"(?:\$\(|`)")),
+    (
+        "destructive_pipe",
+        re.compile(
+            r"\|\s*(?:sh|bash|zsh|dash|cmd(?:\.exe)?|powershell(?:\.exe)?|pwsh(?:\.exe)?|"
+            r"iex|invoke-expression|python[0-9.]*\s+-c)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "dangerous_shell_chaining",
+        re.compile(
+            r"(?:&&|\|\||;)\s*(?:rm\s+-[a-z]*r|del\s+/[sqf]|remove-item\b.*-recurse|"
+            r"curl\b.*\|\s*(?:sh|bash|iex)|wget\b.*\|\s*(?:sh|bash|iex)|"
+            r"git\s+push\b.*(?:-f|--force)|git\s+reset\s+--hard|iex\b|"
+            r"invoke-expression\b|chmod\s+777|sudo\b)",
+            re.IGNORECASE,
+        ),
+    ),
 )
 
 _CANONICAL_WORKFLOWS: tuple[dict[str, Any], ...] = (
@@ -200,15 +222,48 @@ _CANONICAL_WORKFLOWS: tuple[dict[str, Any], ...] = (
                     "python",
                     "run_command:python",
                     "run_command:pytest",
-                    "run_command:fractalpus",
                     "run_command:git",
                     "read_file",
                 }
             ),
         ),
         "skeleton_groups": (
-            ("check_public_hygiene", "anti_theater_guard", "hygiene", "git status", "git diff", "select-string", "lint"),
-            ("pytest", "unittest", "fractalpus", "python", "git status", "read_file"),
+            (
+                "check_public_hygiene",
+                "anti_theater_guard",
+                "borax_stub_audit",
+                "git status",
+                "git diff",
+                "pytest",
+                "unittest",
+            ),
+            (
+                "check_public_hygiene",
+                "anti_theater_guard",
+                "borax_stub_audit",
+                "git status",
+                "git diff",
+                "pytest",
+                "unittest",
+            ),
+        ),
+        "exclude_skeleton_substrings": (
+            "fractalpus bus",
+            "bus launch",
+            "bus watch",
+            "bus retire",
+            "bus status",
+            "org_bus.py",
+        ),
+        "keywords": (
+            "hygiene",
+            "anti_theater",
+            "borax_stub",
+            "lint",
+            "pytest",
+            "unittest",
+            "git_status",
+            "git_diff",
         ),
         "steps": (
             ("hygiene.inspect_status", "python_callable", {"check": "git_status"}),
@@ -220,21 +275,34 @@ _CANONICAL_WORKFLOWS: tuple[dict[str, Any], ...] = (
         "workflow_name": "Worktree Cleanup",
         "description": "Deterministic dry-run worktree inspection and cleanup planning workflow.",
         "match_groups": (
-            frozenset({"worktree", "run_command:git", "git_status", "git_diff"}),
+            frozenset({"worktree", "git_worktree"}),
             frozenset(
                 {
                     "branch",
                     "prune",
                     "remove",
+                    "git_branch",
+                    "git_prune",
+                    "git_status",
                     "run_command:git",
-                    "run_command:remove-item",
-                    "run_command:get-childitem",
                 }
             ),
         ),
         "skeleton_groups": (
-            ("worktree", "git worktree"),
-            ("branch", "prune", "remove-item", "git status"),
+            ("git worktree",),
+            (
+                "git branch",
+                "git prune",
+                "git status",
+                "git worktree remove",
+                "git worktree prune",
+            ),
+        ),
+        "exclude_skeleton_substrings": (
+            "write-host",
+            "echo ",
+            "print(",
+            "select-string",
         ),
         "keywords": ("worktree", "prune", "branch"),
         "steps": (
@@ -269,10 +337,30 @@ _CANONICAL_WORKFLOWS: tuple[dict[str, Any], ...] = (
             frozenset({"gh", "run_command:gh", "run_command:git", "run_command:fractalpus"}),
         ),
         "skeleton_groups": (
-            ("gh issue", "gh pr", "fractalpus board"),
-            ("gh issue", "gh pr", "fractalpus board", "close"),
+            (
+                "fractalpus board",
+                "gh issue close",
+                "gh issue edit",
+                "gh pr merge",
+                "gh pr close",
+            ),
+            (
+                "fractalpus board",
+                "gh issue close",
+                "gh issue edit",
+                "gh pr merge",
+                "gh pr close",
+            ),
         ),
-        "keywords": ("gh", "fractalpus"),
+        "exclude_skeleton_substrings": (
+            "gh pr view",
+            "gh pr checks",
+            "gh pr list",
+            "gh pr diff",
+            "gh issue view",
+            "gh issue list",
+        ),
+        "keywords": ("gh_issue", "gh_pr", "fractalpus_board", "board"),
         "steps": (
             ("board.audit_open_items", "python_callable", {"state": "open"}),
             ("board.prepare_close_plan", "python_callable", {"mode": "dry_run"}),
@@ -410,6 +498,8 @@ class GraveyardHarvestReport:
     promoted_scars: list[dict[str, Any]]
     rejected_reasons: list[dict[str, str]]
     elapsed_ms: float
+    rejection_summary: dict[str, int] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -427,6 +517,8 @@ class GraveyardHarvestReport:
             "index_path": self.index_path,
             "promoted_scars": list(self.promoted_scars),
             "rejected_reasons": list(self.rejected_reasons),
+            "rejection_summary": dict(self.rejection_summary),
+            "warnings": list(self.warnings),
             "elapsed_ms": float(self.elapsed_ms),
         }
 
@@ -488,6 +580,8 @@ class TraceCompilerReport:
     candidates: list[dict[str, Any]]
     rejected_reasons: list[dict[str, str]]
     capability_index_path: str
+    rejected_samples: list[dict[str, str]] = field(default_factory=list)
+    rejected_by_reason: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -507,6 +601,8 @@ class TraceCompilerReport:
             "total_elapsed_ms": float(self.total_elapsed_ms),
             "candidates": list(self.candidates),
             "rejected_reasons": list(self.rejected_reasons),
+            "rejected_samples": list(self.rejected_samples),
+            "rejected_by_reason": dict(self.rejected_by_reason),
             "capability_index_path": self.capability_index_path,
         }
 
@@ -1046,7 +1142,9 @@ def _ensure_scar_fingerprint(scar: Mapping[str, Any]) -> str:
     )
 
 
-def _fetch_gh_closed_bugs(repo_root: Path | None) -> list[dict[str, Any]]:
+def _fetch_gh_closed_bugs_with_diagnostics(
+    repo_root: Path | None,
+) -> tuple[list[dict[str, Any]], str | None]:
     cmd = [
         "gh",
         "issue",
@@ -1071,15 +1169,28 @@ def _fetch_gh_closed_bugs(repo_root: Path | None) -> list[dict[str, Any]]:
             timeout=15,
             shell=False,
         )
-    except (OSError, subprocess.SubprocessError):
-        return []
-    if proc.returncode != 0 or not proc.stdout.strip():
-        return []
+    except (OSError, subprocess.SubprocessError) as exc:
+        return [], f"gh_closed_bugs_error:{type(exc).__name__}:{_truncate(exc, 160)}"
+    if proc.returncode != 0:
+        stderr_excerpt = _truncate(proc.stderr or proc.stdout or "", 160)
+        msg = f"gh_closed_bugs_exit_{proc.returncode}"
+        if stderr_excerpt:
+            msg = f"{msg}:{stderr_excerpt}"
+        return [], msg
+    if not proc.stdout.strip():
+        return [], None
     try:
         data = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        return []
-    return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+    except json.JSONDecodeError as exc:
+        return [], f"gh_closed_bugs_json_error:{_truncate(exc, 160)}"
+    if not isinstance(data, list):
+        return [], f"gh_closed_bugs_invalid_payload:{type(data).__name__}"
+    return [item for item in data if isinstance(item, dict)], None
+
+
+def _fetch_gh_closed_bugs(repo_root: Path | None) -> list[dict[str, Any]]:
+    issues, _ = _fetch_gh_closed_bugs_with_diagnostics(repo_root)
+    return issues
 
 
 def _collect_friction_candidates(
@@ -1089,6 +1200,7 @@ def _collect_friction_candidates(
     friction_sources: Sequence[Path | str] | None,
     bug_issues: Sequence[Mapping[str, Any]] | None,
     fetch_gh_bugs: bool,
+    warnings: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     candidates: list[dict[str, Any]] = []
     sources_scanned: list[str] = []
@@ -1203,8 +1315,10 @@ def _collect_friction_candidates(
             candidates.append(item)
 
     if fetch_gh_bugs:
-        gh_issues = _fetch_gh_closed_bugs(repo_root)
+        gh_issues, gh_warning = _fetch_gh_closed_bugs_with_diagnostics(repo_root)
         sources_scanned.append("gh:closed:type:bug")
+        if gh_warning and warnings is not None:
+            warnings.append(gh_warning)
         for issue in gh_issues:
             item = dict(issue)
             num = item.get("number")
@@ -1322,8 +1436,16 @@ def _validate_and_promote_candidate(
         and (has_file_line or (exit_code is not None and exit_code != 0))
     )
 
+    has_sha_source = explicit_sha is not None or disk_receipt_path is not None
     if not (has_file_line or has_cmd_nonzero or has_deopt_evidence):
-        return None, "missing_concrete_evidence"
+        if command:
+            if exit_code is None:
+                if not has_sha_source:
+                    return None, "missing_exit_code_and_sha256"
+                return None, "missing_exit_code"
+            if exit_code == 0:
+                return None, "zero_exit_code"
+        return None, "missing_file_line_and_command"
 
     # 4. Compute SHA-256 ONLY from an existing verified on-disk receipt file when absent.
     final_sha = explicit_sha
@@ -1564,16 +1686,19 @@ def harvest_graveyard_antibodies(
     )
     seen_fps: set[str] = {_ensure_scar_fingerprint(s) for s in existing_active}
 
+    warnings: list[str] = []
     candidates, sources_scanned = _collect_friction_candidates(
         ops_path,
         repo_root=root_path,
         friction_sources=friction_sources,
         bug_issues=bug_issues,
         fetch_gh_bugs=fetch_gh_bugs,
+        warnings=warnings,
     )
 
     promoted: list[HarvestedScar] = []
     rejected_reasons: list[dict[str, str]] = []
+    rejection_counts: Counter[str] = Counter()
     deduplicated = 0
 
     for raw in candidates:
@@ -1586,6 +1711,7 @@ def harvest_graveyard_antibodies(
             ttl_waves=ttl_waves,
         )
         if scar is None:
+            rejection_counts[reject_reason] += 1
             rejected_reasons.append(
                 {
                     "origin": str(raw.get("_origin") or "unknown"),
@@ -1670,6 +1796,8 @@ def harvest_graveyard_antibodies(
         index_path=str(index_path),
         promoted_scars=[s.to_dict() for s in promoted],
         rejected_reasons=rejected_reasons,
+        rejection_summary=dict(sorted(rejection_counts.items())),
+        warnings=warnings,
         elapsed_ms=elapsed_ms,
     )
 
@@ -1955,13 +2083,21 @@ def _generate_candidate_script(manifest: SmartScriptManifest, motif: Sequence[st
     return _normalize_lf("\n".join(lines))
 
 
-def _verify_candidate_shadow_parity(
+def _verify_candidate_static_safety(
     script_source: str,
     manifest: SmartScriptManifest,
+    *,
+    allowed_provenances: frozenset[str] | set[str] | tuple[str, ...] = (
+        PROVENANCE_LIVE,
+        PROVENANCE_SHADOW_DRY_RUN,
+        PROVENANCE_DRY_RUN_PREVIEW,
+    ),
 ) -> tuple[bool, str]:
-    """Run AST, integrity, policy, and 2x consecutive dry-run parity checks in a temp dir."""
+    """Run pure in-memory static safety, AST, LF, and SHA-256 self-consistency checks."""
+    if "\r" in script_source:
+        return False, "non_lf_line_endings"
     normalized_source = _normalize_lf(script_source)
-    if manifest.provenance != PROVENANCE_LIVE:
+    if manifest.provenance not in allowed_provenances:
         return False, f"invalid_provenance:{manifest.provenance}"
     if len(manifest.steps) < 2:
         return False, "insufficient_steps"
@@ -1974,6 +2110,28 @@ def _verify_candidate_shadow_parity(
     ast_ok, ast_reason = _validate_script_ast_safety(normalized_source)
     if not ast_ok:
         return False, ast_reason
+    actual_script_sha = _sha256_text(normalized_source)
+    if not manifest.script_sha256 or manifest.script_sha256 != actual_script_sha:
+        return False, "integrity_failed:script_sha256_mismatch"
+    expected_manifest_sha = manifest.compute_sha256()
+    if not manifest.manifest_sha256 or manifest.manifest_sha256 != expected_manifest_sha:
+        return False, "integrity_failed:manifest_sha256_mismatch"
+    return True, "ok"
+
+
+def _verify_candidate_shadow_parity(
+    script_source: str,
+    manifest: SmartScriptManifest,
+) -> tuple[bool, str]:
+    """Run static safety, temp-dir integrity, and 2x consecutive dry-run parity checks."""
+    normalized_source = _normalize_lf(script_source)
+    static_ok, static_reason = _verify_candidate_static_safety(
+        normalized_source,
+        manifest,
+        allowed_provenances=(PROVENANCE_LIVE, PROVENANCE_SHADOW_DRY_RUN),
+    )
+    if not static_ok:
+        return False, static_reason
 
     with tempfile.TemporaryDirectory(prefix="fractalpus-shadow-") as tmp:
         tmp_dir = Path(tmp)
@@ -2029,6 +2187,8 @@ def _build_manifest_for_workflow(
     motif: Sequence[str],
     occurrences: int,
     now_iso: str,
+    provenance: str = PROVENANCE_SHADOW_DRY_RUN,
+    verified_run_count: int = 0,
 ) -> tuple[SmartScriptManifest, str]:
     steps: list[SmartScriptStep] = []
     for idx, (action, step_kind, params) in enumerate(steps_spec):
@@ -2072,8 +2232,8 @@ def _build_manifest_for_workflow(
             )
         ],
         source_trajectory_ids=[f"trace-motif-{motif_digest}-n{occurrences}"],
-        provenance=PROVENANCE_LIVE,
-        verified_run_count=2,
+        provenance=provenance,
+        verified_run_count=int(verified_run_count),
         enabled=True,
         compiled_at_utc=now_iso,
         script_filename="v1_script.py",
@@ -2108,6 +2268,7 @@ def _match_canonical_workflows(
             continue
         groups = spec["match_groups"]
         skel_groups = spec.get("skeleton_groups", ())
+        excludes = spec.get("exclude_skeleton_substrings", ())
         keywords = spec.get("keywords", ())
         best_motif: tuple[str, ...] | None = None
         best_count = 0
@@ -2125,11 +2286,13 @@ def _match_canonical_workflows(
                 for tok, skel in zip(toks, skels):
                     if not skel:
                         continue
+                    if excludes and any(ex in skel for ex in excludes):
+                        continue
                     in_g0 = any(kw in skel for kw in skel_groups[0])
                     in_g1 = len(skel_groups) > 1 and any(kw in skel for kw in skel_groups[1])
                     if not in_g0 and not in_g1:
                         continue
-                    if not _is_safe_label(skel):
+                    if not _is_safe_label(tok) or not _is_safe_label(skel):
                         unsafe_hit = True
                         break
                     if in_g0 and g0_hit is None:
@@ -2232,31 +2395,44 @@ def compile_traces_to_smartscripts(
     min_occ = max(1, int(min_occurrences))
     max_cand = max(0, int(max_candidates))
 
-    sessions, session_skels, lines_scanned, corrupt_skipped, scan_ms, token_skeletons = (
+    sessions, session_skels, lines_scanned, corrupt_skipped, scan_ms, _token_skeletons = (
         _stream_trace_sessions(resolved_traces)
     )
 
-    # Pre-check safety on each unique token and its observed skeletons once (outside hot loop).
-    unsafe_tokens: dict[str, str] = {}
-    for tok, skeletons in token_skeletons.items():
-        reason = _check_step_safety_text(tok)
-        if not reason:
-            for sample_text in skeletons:
-                reason = _check_step_safety_text(sample_text)
-                if reason:
-                    break
-        if reason:
-            unsafe_tokens[tok] = reason
+    # Memoized per-occurrence safety checks (never globally poison tokens from one bad skeleton).
+    tok_safety_cache: dict[str, str] = {}
+    skel_safety_cache: dict[str, str] = {}
+
+    def _get_step_safety_reason(tok: str, skel: str) -> str:
+        t_reason = tok_safety_cache.get(tok)
+        if t_reason is None:
+            t_reason = _check_step_safety_text(tok)
+            tok_safety_cache[tok] = t_reason
+        if t_reason:
+            return t_reason
+        if not skel:
+            return ""
+        s_reason = skel_safety_cache.get(skel)
+        if s_reason is None:
+            s_reason = _check_step_safety_text(skel)
+            skel_safety_cache[skel] = s_reason
+        return s_reason
 
     # Count recurring multi-step motifs (length 2..5) per session occurrence.
     safe_motif_counts: Counter[tuple[str, ...]] = Counter()
-    rejected_motifs: list[dict[str, str]] = []
+    rejected_samples: list[dict[str, str]] = []
+    rejected_by_reason_counter: Counter[str] = Counter()
     seen_rejected_keys: set[str] = set()
+    total_rejected_motifs = 0
 
-    for session in sessions:
+    for session, skels in zip(sessions, session_skels):
         n = len(session)
         if n < _MIN_MOTIF_LEN:
             continue
+        step_reasons = [
+            _get_step_safety_reason(tok, skel)
+            for tok, skel in zip(session, skels)
+        ]
         session_safe_motifs: set[tuple[str, ...]] = set()
         upper = min(_MAX_MOTIF_LEN, n)
         for length in range(_MIN_MOTIF_LEN, upper + 1):
@@ -2266,15 +2442,18 @@ def compile_traces_to_smartscripts(
                 if len(set(motif)) < 2:
                     continue
                 unsafe_reason = ""
-                for tok in motif:
-                    if tok in unsafe_tokens:
-                        unsafe_reason = unsafe_tokens[tok]
+                for idx in range(start, start + length):
+                    r = step_reasons[idx]
+                    if r:
+                        unsafe_reason = r
                         break
                 if unsafe_reason:
+                    total_rejected_motifs += 1
+                    rejected_by_reason_counter[unsafe_reason] += 1
                     rkey = f"{unsafe_reason}:{'->'.join(motif)}"
-                    if rkey not in seen_rejected_keys and len(rejected_motifs) < 50:
+                    if rkey not in seen_rejected_keys and len(rejected_samples) < 50:
                         seen_rejected_keys.add(rkey)
-                        rejected_motifs.append(
+                        rejected_samples.append(
                             {"motif": " -> ".join(motif), "reason": unsafe_reason}
                         )
                     continue
@@ -2333,9 +2512,9 @@ def compile_traces_to_smartscripts(
 
     compiled_candidates: list[CompiledSmartScriptCandidate] = []
     compiled_scripts: list[tuple[SmartScriptManifest, str]] = []
-    rejected_reasons: list[dict[str, str]] = list(rejected_motifs)
-    candidates_rejected = len(rejected_motifs)
+    shadow_rejected_count = 0
     shadow_verified_count = 0
+    candidate_provenance = PROVENANCE_DRY_RUN_PREVIEW if dry_run else PROVENANCE_SHADOW_DRY_RUN
 
     for sid, wf_name, steps_spec, motif, count, is_canonical in planned_specs:
         manifest, script_source = _build_manifest_for_workflow(
@@ -2345,13 +2524,27 @@ def compile_traces_to_smartscripts(
             motif=motif,
             occurrences=count,
             now_iso=now_iso,
+            provenance=candidate_provenance,
+            verified_run_count=0,
         )
-        ok, parity_reason = _verify_candidate_shadow_parity(script_source, manifest)
+        if dry_run:
+            ok, check_reason = _verify_candidate_static_safety(
+                script_source,
+                manifest,
+                allowed_provenances=(PROVENANCE_DRY_RUN_PREVIEW,),
+            )
+            is_shadow_verified = False
+        else:
+            ok, check_reason = _verify_candidate_shadow_parity(script_source, manifest)
+            is_shadow_verified = ok
         if not ok:
-            candidates_rejected += 1
-            rejected_reasons.append({"skill_id": sid, "reason": parity_reason})
+            shadow_rejected_count += 1
+            rejected_by_reason_counter[check_reason] += 1
+            if len(rejected_samples) < 50:
+                rejected_samples.append({"skill_id": sid, "reason": check_reason})
             continue
-        shadow_verified_count += 1
+        if is_shadow_verified:
+            shadow_verified_count += 1
         candidate = CompiledSmartScriptCandidate(
             skill_id=sid,
             workflow_name=wf_name,
@@ -2362,13 +2555,16 @@ def compile_traces_to_smartscripts(
             motif=list(motif),
             script_sha256=manifest.script_sha256,
             manifest_sha256=manifest.manifest_sha256,
-            shadow_verified=True,
+            shadow_verified=is_shadow_verified,
             canonical=is_canonical,
             skill_dir=str(resolved_smartscripts / sid),
             manifest=manifest.to_dict(),
         )
         compiled_candidates.append(candidate)
         compiled_scripts.append((manifest, script_source))
+
+    candidates_rejected = total_rejected_motifs + shadow_rejected_count
+    rejected_reasons = list(rejected_samples[:50])
 
     skills_written: list[str] = []
     if not dry_run and compiled_scripts:
@@ -2400,8 +2596,10 @@ def compile_traces_to_smartscripts(
                     "skill_id": manifest.skill_id,
                     "health_state": "healthy",
                     "consecutive_failures": 0,
-                    "verified_run_count": 2,
+                    "verified_run_count": 0,
+                    "shadow_parity_runs": 2,
                     "shadow_parity_verified": True,
+                    "provenance": manifest.provenance,
                     "updated_utc": now_iso,
                 },
             )
@@ -2426,6 +2624,8 @@ def compile_traces_to_smartscripts(
         total_elapsed_ms=total_ms,
         candidates=[c.to_dict() for c in compiled_candidates],
         rejected_reasons=rejected_reasons,
+        rejected_samples=rejected_samples[:50],
+        rejected_by_reason=dict(sorted(rejected_by_reason_counter.items())),
         capability_index_path=str(cap_index_path),
     )
 

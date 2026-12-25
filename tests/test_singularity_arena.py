@@ -914,3 +914,365 @@ def test_specialization_eval_arena_routes_singularity_and_preserves_self_test() 
     receipt = json.loads(self_test_proc.stdout)
     assert receipt["non_ceiling_ok"] is True
     assert receipt["monotonic_ok"] is True
+
+
+# ---------------------------------------------------------------------------
+# 9. Issue #1720 arena isolation & shadow-import regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_prepare_source_python_hides_host_dist_info(tmp_path: Path) -> None:
+    venv_dir = tmp_path / "source_venv"
+    sandbox_dir = tmp_path / "empty_sandbox"
+    sandbox_dir.mkdir()
+
+    py_exe = arena._prepare_source_python(venv_dir)
+    assert Path(py_exe).is_file()
+    assert Path(py_exe).resolve() != Path(sys.executable).resolve()
+
+    cfg_text = (venv_dir / "pyvenv.cfg").read_text(encoding="utf-8")
+    assert "include-system-site-packages = false" in cfg_text.lower()
+
+    env = arena._scrubbed_env(sandbox_dir)
+    rc, out, err, _ = arena._run_subprocess(
+        [
+            py_exe,
+            "-B",
+            "-c",
+            "import importlib.metadata; print(importlib.metadata.version('fractalpus'))",
+        ],
+        cwd=sandbox_dir,
+        env=env,
+        timeout_s=30.0,
+    )
+    assert rc != 0, f"Expected PackageNotFoundError, got stdout={out!r}"
+    assert "PackageNotFoundError" in err
+
+    with arena._ensure_python_exe(None) as temp_exe:
+        temp_path = Path(temp_exe)
+        assert temp_path.is_file()
+        assert temp_path.resolve() != Path(sys.executable).resolve()
+    assert not temp_path.exists()
+
+    with arena._ensure_python_exe("custom-python-sentinel") as kept:
+        assert kept == "custom-python-sentinel"
+
+
+def test_run_release_arena_source_mode_uses_isolated_venv(tmp_path: Path) -> None:
+    seen_calls: list[tuple[str | None, str]] = []
+
+    def _fake_domain(
+        target_root: Path,
+        *,
+        timeout_s: float = 90.0,
+        _python_exe: str | None = None,
+        _install_mode: str = "source",
+    ) -> arena.DomainSummary:
+        seen_calls.append((_python_exe, _install_mode))
+        return arena.DomainSummary(1, 0, 0, 1.0, 0.0, {}, [])
+
+    with (
+        mock.patch.object(arena, "materialize_ref_sandbox", return_value=(tmp_path, "a" * 40)),
+        mock.patch.object(arena, "_prepare_source_python", return_value="/isolated/source/python") as prep_src,
+        mock.patch.object(arena, "run_domain_1_cold_onboarding", side_effect=_fake_domain),
+        mock.patch.object(arena, "run_domain_2_engineering_guards", side_effect=_fake_domain),
+        mock.patch.object(arena, "run_domain_3_sensory_rsi", side_effect=_fake_domain),
+    ):
+        receipt = arena.run_release_arena(REPO_ROOT, ref="HEAD", domains=(1, 2, 3), install_mode="source")
+
+    assert receipt.repo_root_mode == "source"
+    prep_src.assert_called_once()
+    assert prep_src.call_args.args[0].name == "source_venv"
+    assert seen_calls == [
+        ("/isolated/source/python", "source"),
+        ("/isolated/source/python", "source"),
+        ("/isolated/source/python", "source"),
+    ]
+
+
+def test_scrubbed_env_and_git_env_strip_plugin_root_git_vars_and_pythonpath(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    git_vars = {
+        "GIT_DIR": str(tmp_path / "poison.git"),
+        "GIT_WORK_TREE": str(tmp_path / "poison_wt"),
+        "GIT_INDEX_FILE": str(tmp_path / "poison_idx"),
+        "GIT_OBJECT_DIRECTORY": str(tmp_path / "poison_obj"),
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(tmp_path / "poison_alt"),
+        "GIT_COMMON_DIR": str(tmp_path / "poison_common"),
+        "GIT_PREFIX": "poison/",
+    }
+    for key, val in git_vars.items():
+        monkeypatch.setenv(key, val)
+    monkeypatch.setenv("PLUGIN_ROOT", str(tmp_path / "poison_plugin"))
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "poison_py"))
+    monkeypatch.setenv("PYTHONHOME", str(tmp_path / "poison_home"))
+    monkeypatch.setenv("FRACTALPUS_SECRET", "poison")
+    monkeypatch.setenv("ARENA_KEEP_ME", "ok")
+
+    env_no_pp = arena._scrubbed_env(tmp_path, include_pythonpath=False)
+    assert "PYTHONPATH" not in env_no_pp
+    assert "PYTHONHOME" not in env_no_pp
+    assert "PLUGIN_ROOT" not in env_no_pp
+    assert "FRACTALPUS_SECRET" not in env_no_pp
+    for key in git_vars:
+        assert key not in env_no_pp
+    assert env_no_pp["FRACTALPUS_ROOT"] == str(tmp_path.resolve())
+    assert env_no_pp["ARENA_KEEP_ME"] == "ok"
+
+    env_extra_pp = arena._scrubbed_env(
+        tmp_path, include_pythonpath=False, extra={"PYTHONPATH": "explicit"}
+    )
+    assert env_extra_pp["PYTHONPATH"] == "explicit"
+
+    git_env = arena._scrubbed_git_env()
+    for key in git_vars:
+        assert key not in git_env
+    assert git_env["ARENA_KEEP_ME"] == "ok"
+
+
+def test_wheel_mode_scrubs_pip_env_and_avoids_pythonpath_shadowing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "poison_py"))
+    monkeypatch.setenv("PLUGIN_ROOT", str(tmp_path / "poison_plugin"))
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "poison.git"))
+    monkeypatch.setenv("FRACTALPUS_EXTRA", "poison")
+
+    captured_pip: dict[str, Any] = {}
+
+    def _fake_run_subprocess(
+        argv: list[str],
+        *,
+        cwd: Path,
+        env: dict[str, str] | None = None,
+        timeout_s: float = 60.0,
+    ) -> tuple[int, str, str, float]:
+        captured_pip["argv"] = list(argv)
+        captured_pip["cwd"] = cwd
+        captured_pip["env"] = dict(env or {})
+        return 0, "", "", 1.0
+
+    venv_dir = tmp_path / "wheel_venv"
+    with (
+        mock.patch.object(arena.venv, "create") as mock_create,
+        mock.patch.object(arena, "_run_subprocess", side_effect=_fake_run_subprocess),
+    ):
+        py_exe = arena._prepare_wheel_python(tmp_path, venv_dir, timeout_s=30.0)
+
+    mock_create.assert_called_once_with(
+        venv_dir, with_pip=True, clear=True, system_site_packages=False
+    )
+    assert py_exe == str(arena._venv_python_path(venv_dir))
+    pip_env = captured_pip["env"]
+    assert "PYTHONPATH" not in pip_env
+    assert "PLUGIN_ROOT" not in pip_env
+    assert "GIT_DIR" not in pip_env
+    assert "FRACTALPUS_EXTRA" not in pip_env
+
+    # Ensure include_pythonpath=False prevents source tree shadowing via PYTHONPATH and cwd=''
+    shadow_root = tmp_path / "shadow_root"
+    (shadow_root / "shadow_pkg_test_1720").mkdir(parents=True)
+    (shadow_root / "shadow_pkg_test_1720" / "__init__.py").write_text(
+        "ORIGIN = 'source_shadow'\n", encoding="utf-8"
+    )
+    rc_no_shadow, _out, err, _ = arena._run_candidate_python(
+        shadow_root,
+        "import shadow_pkg_test_1720",
+        include_pythonpath=False,
+    )
+    assert rc_no_shadow != 0
+    assert "ModuleNotFoundError" in err
+
+    # Verify all 3 domain runners propagate _install_mode="wheel" -> include_pythonpath=False
+    # and reject invalid _install_mode values.
+    with pytest.raises(ValueError, match="Unsupported install_mode"):
+        arena.run_domain_1_cold_onboarding(tmp_path, _python_exe=sys.executable, _install_mode="bogus")
+    with pytest.raises(ValueError, match="Unsupported install_mode"):
+        arena.run_domain_2_engineering_guards(tmp_path, _python_exe=sys.executable, _install_mode="bogus")
+    with pytest.raises(ValueError, match="Unsupported install_mode"):
+        arena.run_domain_3_sensory_rsi(tmp_path, _python_exe=sys.executable, _install_mode="bogus")
+
+    wheel_seen: list[bool] = []
+    real_scrubbed = arena._scrubbed_env
+
+    def _spy_scrubbed(
+        target_root: Path,
+        *,
+        extra: Any = None,
+        strip_jev_key: bool = False,
+        include_pythonpath: bool = True,
+    ) -> dict[str, str]:
+        wheel_seen.append(include_pythonpath)
+        return real_scrubbed(
+            target_root,
+            extra=extra,
+            strip_jev_key=strip_jev_key,
+            include_pythonpath=include_pythonpath,
+        )
+
+    fake_scripts = tmp_path / "scripts"
+    fake_scripts.mkdir()
+    (fake_scripts / "fractalpus_cli.py").write_text("print('{}')\n", encoding="utf-8")
+    (fake_scripts / "repo_graph.py").write_text("print('{}')\n", encoding="utf-8")
+    (fake_scripts / "ci_router.py").write_text(
+        "def classify_ci_failure(*a, **kw): return {'category': 'x'}\n", encoding="utf-8"
+    )
+    (fake_scripts / "memory_rollup.py").write_text("print('{}')\n", encoding="utf-8")
+    (fake_scripts / "borax_stub_audit.py").write_text("print('{}')\n", encoding="utf-8")
+    (fake_scripts / "anti_theater_guard.py").write_text("print('{}')\n", encoding="utf-8")
+    (fake_scripts / "jev_receipts.py").write_text(
+        "def append_receipt(*a, **kw): return {}\n"
+        "def verify_receipt_chain(*a, **kw): return {'ok': True, 'count': 3}\n",
+        encoding="utf-8",
+    )
+    (fake_scripts / "graveyard_graph.py").write_text("print('{}')\n", encoding="utf-8")
+    for rel in (
+        "fractalpus/rsi/immutable_rails.py",
+        "fractalpus/cul/visual_pr_gate.py",
+        "fractalpus/smartscripts/__init__.py",
+    ):
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("", encoding="utf-8")
+
+    with (
+        mock.patch.object(arena, "_scrubbed_env", side_effect=_spy_scrubbed),
+        mock.patch.object(arena, "_run_subprocess", return_value=(0, "{}", "", 1.0)),
+    ):
+        arena.run_domain_1_cold_onboarding(
+            tmp_path, _python_exe=sys.executable, _install_mode="wheel"
+        )
+        arena.run_domain_2_engineering_guards(
+            tmp_path, _python_exe=sys.executable, _install_mode="wheel"
+        )
+        arena.run_domain_3_sensory_rsi(
+            tmp_path, _python_exe=sys.executable, _install_mode="wheel"
+        )
+
+    assert wheel_seen, "Expected domain runners to invoke _scrubbed_env"
+    assert all(flag is False for flag in wheel_seen), f"Expected all False, got {wheel_seen}"
+
+
+def test_git_helpers_succeed_under_poisoned_git_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    poison_dir = tmp_path / "nonexistent_poison_git_dir"
+    for key in arena._GIT_OVERRIDE_ENV_VARS:
+        monkeypatch.setenv(key, str(poison_dir / key.lower()))
+
+    sandbox_repo = tmp_path / "init_repo"
+    arena._init_sandbox_git_repo(sandbox_repo)
+    assert (sandbox_repo / ".git").is_dir()
+    assert (sandbox_repo / "README.md").is_file()
+
+    dest = tmp_path / "materialized_head"
+    sandbox_root, resolved_sha = arena.materialize_ref_sandbox(REPO_ROOT, "HEAD", dest)
+    assert sandbox_root == dest.resolve()
+    assert HEX40_RE.fullmatch(resolved_sha)
+    assert (sandbox_root / "pyproject.toml").is_file()
+
+
+def test_scripts_wrapper_prefers_sibling_checkout_and_rolls_back_on_error(
+    tmp_path: Path,
+) -> None:
+    import importlib.util
+    from types import ModuleType
+
+    def _exec_wrapper(script_path: Path, mod_name: str) -> ModuleType:
+        spec = importlib.util.spec_from_file_location(mod_name, script_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def _snapshot_fp() -> dict[str, ModuleType]:
+        return {
+            k: v
+            for k, v in sys.modules.items()
+            if k == "fractalpus" or k.startswith("fractalpus.")
+        }
+
+    def _restore_fp(snap: dict[str, ModuleType]) -> None:
+        for k in list(sys.modules):
+            if k == "fractalpus" or k.startswith("fractalpus."):
+                sys.modules.pop(k, None)
+        sys.modules.update(snap)
+
+    original_fp = _snapshot_fp()
+    original_sys_path = list(sys.path)
+    try:
+        # Case 1: Foreign fractalpus already in sys.modules -> sibling checkout wins!
+        foreign_root = ModuleType("fractalpus")
+        foreign_root.__file__ = str(tmp_path / "foreign" / "fractalpus" / "__init__.py")
+        foreign_root.__path__ = [str(tmp_path / "foreign" / "fractalpus")]
+        foreign_arena = ModuleType("fractalpus.arena")
+        foreign_arena.__file__ = str(tmp_path / "foreign" / "fractalpus" / "arena" / "__init__.py")
+        foreign_arena.__path__ = [str(tmp_path / "foreign" / "fractalpus" / "arena")]
+        foreign_sa = ModuleType("fractalpus.arena.singularity_arena")
+        foreign_sa.__file__ = str(tmp_path / "foreign" / "fractalpus" / "arena" / "singularity_arena.py")
+        foreign_sa.main = lambda argv=None: 99
+
+        _restore_fp(
+            {
+                "fractalpus": foreign_root,
+                "fractalpus.arena": foreign_arena,
+                "fractalpus.arena.singularity_arena": foreign_sa,
+            }
+        )
+        wrapper_mod = _exec_wrapper(CLI_SCRIPT, "_test_sa_wrapper_ok")
+        loaded_sa = sys.modules["fractalpus.arena.singularity_arena"]
+        expected_target = (REPO_ROOT / "fractalpus" / "arena" / "singularity_arena.py").resolve()
+        assert Path(loaded_sa.__file__).resolve() == expected_target
+        assert wrapper_mod.main is loaded_sa.main
+        assert wrapper_mod.main is not foreign_sa.main
+        assert list(sys.path) == original_sys_path
+
+        # Case 2: Sibling load fails -> sys.modules is rolled back to foreign snapshot!
+        broken_repo = tmp_path / "broken_repo"
+        (broken_repo / "scripts").mkdir(parents=True)
+        (broken_repo / "fractalpus" / "arena").mkdir(parents=True)
+        broken_wrapper = broken_repo / "scripts" / "singularity_arena.py"
+        broken_wrapper.write_text(CLI_SCRIPT.read_text(encoding="utf-8"), encoding="utf-8")
+        (broken_repo / "fractalpus" / "__init__.py").write_text(
+            "MARKER = 'broken_root'\n", encoding="utf-8"
+        )
+        (broken_repo / "fractalpus" / "arena" / "__init__.py").write_text(
+            "", encoding="utf-8"
+        )
+        (broken_repo / "fractalpus" / "arena" / "singularity_arena.py").write_text(
+            "raise RuntimeError('boom_during_sibling_load')\n", encoding="utf-8"
+        )
+
+        _restore_fp(
+            {
+                "fractalpus": foreign_root,
+                "fractalpus.arena": foreign_arena,
+                "fractalpus.arena.singularity_arena": foreign_sa,
+            }
+        )
+        with pytest.raises(RuntimeError, match="boom_during_sibling_load"):
+            _exec_wrapper(broken_wrapper, "_test_sa_wrapper_broken")
+        assert sys.modules["fractalpus"] is foreign_root
+        assert sys.modules["fractalpus.arena"] is foreign_arena
+        assert sys.modules["fractalpus.arena.singularity_arena"] is foreign_sa
+        assert list(sys.path) == original_sys_path
+
+        # Case 3: Missing sibling file -> falls back to installed fractalpus.arena.singularity_arena.main
+        fallback_repo = tmp_path / "fallback_repo"
+        (fallback_repo / "scripts").mkdir(parents=True)
+        fallback_wrapper = fallback_repo / "scripts" / "singularity_arena.py"
+        fallback_wrapper.write_text(CLI_SCRIPT.read_text(encoding="utf-8"), encoding="utf-8")
+        _restore_fp(
+            {
+                "fractalpus": foreign_root,
+                "fractalpus.arena": foreign_arena,
+                "fractalpus.arena.singularity_arena": foreign_sa,
+            }
+        )
+        fallback_mod = _exec_wrapper(fallback_wrapper, "_test_sa_wrapper_fallback")
+        assert fallback_mod.main is foreign_sa.main
+        assert list(sys.path) == original_sys_path
+    finally:
+        _restore_fp(original_fp)
+        sys.path[:] = original_sys_path

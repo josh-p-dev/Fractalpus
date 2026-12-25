@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.5.0] - 2026-12-25
+
+Minor release **Fractalpus v3.5.0** (2027 Swarm-Native Cellular Architecture, Rev 37/38 Autonomic Anti-Fossilization & Zero-Drag CI, Unified Living Organism & SmartScripts v2, and Downstream Crucible Fixes with `3.19x` `doctor` speedup).
+
+### Added, Changed & Fixed
+- **2027 Swarm-Native Cellular Architecture (Epic `#1917`):** Shipped the self-registering cellular CLI/bus/organ-probe kernel, CoS allowlist, and fail-closed Pre-PR gate (`#1947`), Polyglot `fractalpus architect` Amdahl Contention Radar + Strangler Planner + `init` scan + `/exorcise --modularize` (`#1955`), and Embedded 2027 Cellular Taste with the hosted `jev-1.16.0` Anti-Fossilization Judge (`#1985`).
+- **Rev 37/38 Autonomic Anti-Fossilization & Zero-Drag CI:** Executed the nuclear test diet (`341 -> 26` pure invariant tests, `-182,342 LOC`, ~1 min 1-shard CI), dynamic `ci_router.py`, AST Cement-Test & SSOT-Shadow Killer (`#1982`), Layer-4 Sleep Autophagy & Entropy Reaper (`#1981`), and RED-staleness bus/rotation unmute (`#1978`).
+- **Unified Living Organism & SmartScripts v2:** Shipped SmartScript v2 Hybrid DAG Executor & Recursive `SubPlaybookAnchor` (`#1984`), `<5s` Self-Dogfooding Ops Autopilot Pack (`#1979`), `outcome_labels` store (`#1932`), Multi-App Ghost Hands Choreographer + `GhostTraceV2` (`#1977`), `16–32` Tab Ghost Hands SOTA Research Swarm (`#1980`), Uncheatable 3-Axis Non-Ceiling Frontier Eval Arena + monotonic `AUTO_REVERT` gate (`#1983`), and Ghost Hands `v3.4.1` Dogfood & Privacy Redactor (`#1987`).
+- **Downstream Crucible Fixes & `3.19x` Speedup:** Accelerated `doctor` by `3.19x` (`-68.6%`) and `organ.runtime_activation` by `5.28x` (`-81.1%`) alongside installed-wheel `organ_activation_audit` & `downstream_transfer_gate` fixes (`#1991`), auto-refreshed Windows `cul_cli.exe`/`culd.exe` on `fractalpus upgrade --from-github` (`#1988`), improved `exorcise` precision & `.ops/` hygiene (`#1986`), hardened `.gitignore` capture patterns + `cul_cli --help` + structured missing-file JSON (`#1989`), cleaned up `bus launch` UX + B8 `normalize_task_family` (`#1990`), and fixed `profile` live ledger reporting (`#1976`).
+
 ## [3.4.1] - 2026-12-25
 
 Patch release **Fractalpus v3.4.1** (Rev 36 `<3-Min` Zero-Drag Release & CI pipeline, CI env-isolation, and clean-checkout organ audit parity; published cleanly instead of retagging `v3.4.0` @ `069122b`).

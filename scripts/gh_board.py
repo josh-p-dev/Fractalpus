@@ -31,7 +31,6 @@ from functools import lru_cache
 import importlib.util
 import io
 import json
-import os
 import pathlib
 import re
 import subprocess
@@ -3314,7 +3313,7 @@ def _build_parser(prog: str | None = None) -> argparse.ArgumentParser:
         resolved_prog: str | None = prog
     else:
         raw_argv0 = (sys.argv[0] or "") if sys.argv else ""
-        base_name = os.path.basename(raw_argv0).strip()
+        base_name = raw_argv0.strip().replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].strip()
         base_lower = base_name.lower()
         if (
             base_lower in ("fractalpus", "fractalpus.exe", "fractalpus_cli.py")

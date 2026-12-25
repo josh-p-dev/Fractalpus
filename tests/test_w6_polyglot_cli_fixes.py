@@ -9,10 +9,13 @@ from typing import Any
 
 import pytest
 
-from fractalpus import capability_discovery, polyglot_onboard, worktree_ops
-from scripts._sibling_loader import load_sibling_module
-
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from fractalpus import capability_discovery, polyglot_onboard, worktree_ops  # noqa: E402
+from scripts._sibling_loader import load_sibling_module  # noqa: E402
+
 GH_BOARD_SCRIPT = REPO_ROOT / "scripts" / "gh_board.py"
 
 
@@ -286,7 +289,14 @@ def test_polyglot_python_test_command_prefers_pytest_for_import_markers_and_path
 
 @pytest.mark.parametrize(
     "argv0",
-    ["fractalpus", "fractalpus.exe", "fractalpus board", r"C:\venv\Scripts\fractalpus.exe", "fractalpus_cli.py"],
+    [
+        "fractalpus",
+        "fractalpus.exe",
+        "fractalpus board",
+        r"C:\venv\Scripts\fractalpus.exe",
+        "/usr/local/bin/fractalpus",
+        "fractalpus_cli.py",
+    ],
 )
 def test_gh_board_pr_closes_help_preserves_board_prefix(
     argv0: str,

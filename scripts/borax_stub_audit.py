@@ -667,6 +667,18 @@ def _discover_entrypoints(repo_root: Path) -> list[Path]:
                 if not _is_test_path(rel):
                     add(p)
 
+    # Self-registering drop-in cellular registries discovered dynamically at runtime
+    # (all skip underscore-prefixed private helpers like __init__.py / _common.py).
+    for cell_subdir in ("commands", "bus", "organ_probes"):
+        cell_dir = repo_root / "fractalpus" / cell_subdir
+        if cell_dir.is_dir() and (cell_dir / "__init__.py").is_file():
+            for p in sorted(cell_dir.glob("*.py"), key=lambda path: path.name):
+                if p.stem.startswith("_"):
+                    continue
+                rel = _rel_posix(repo_root, p)
+                if not _is_test_path(rel):
+                    add(p)
+
     return entrypoints
 
 

@@ -239,8 +239,8 @@ def test_org_bus_module_alias_unified_and_both_override_keys_win(
     assert bus_pkg.resolve_org_bus() is scripts_org_bus
 
     sentinel = object()
-    monkeypatch.setattr(bare_org_bus, "_alias_unification_probe", sentinel, raising=False)
-    assert getattr(bus_pkg.resolve_org_bus(), "_alias_unification_probe", None) is sentinel
+    monkeypatch.setattr(bare_org_bus, "alias_unification_probe", sentinel, raising=False)
+    assert getattr(bus_pkg.resolve_org_bus(), "alias_unification_probe", None) is sentinel
 
     # (b) Explicit fake at sys.modules["scripts.org_bus"] wins even after real import.
     fake_qualified = types.ModuleType("scripts.org_bus")

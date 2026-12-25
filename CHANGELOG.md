@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-12-25
+
+SemVer-major release **Fractalpus v3.0.0 — The Collective Intelligence Singularity & Living RSI Organism** (Waves 1–3.1b, 17 merged PRs since `v2.15.0` @ `af637f6`: `#1513`–`#1518`, `#1535`–`#1538`, `#1556`–`#1558`, `#1560`–`#1563`).
+
+### Added & Changed (Waves 1–2 + Wave 3.1b Hardening)
+- **Hooks, Safety & Envelope Parity (`#1515`, `#1561`):** Shared `_hook_envelope.py` + quote-aware `_shell_split.py`, 12 synced hooks with SHA-256 parity, ReDoS/safety hardening, and an offline contract parity suite.
+- **Living Autonomous RSI Organism & Immutable Rails (`#1518`, `#1562`):** Bi-temporal Causal Graveyard v2 with fail-closed `NC-RSI-1` receipt SHA verification, SmartScripts JIT v3.0 with commit-point OSR deopt & `NC-RSI-2` live-provenance enforcement, and AST-backed `fractalpus.rsi.immutable_rails` (`32/32` self-check PASS, wired into `merge_train`, `release_train`, `autopr`, `rsi_propose`, and CI).
+- **Collective IQ Singularity & Evolving Specialization (`#1513`, `#1558`, `#1458`):** `RoleBoundaryFirewall`, `SelectionReceiptV1`, CoDel+AIMD+USL adaptive gears, `ShiftCapsuleV1`, unified `S*` speculative races (`RT-P3-04` hardened), CRDT blackboard, and single-writer `org_bus` + `<2s` parallel `bus status` (`#1537`).
+- **MAX CUL & Full Jeverage (`#1514`, `#1516`, `#1536`, `#1556`):** Real Windows Rust `cul_cli.exe` (`windows_live`, `10.74ms` status), Playwright/CUL 5-stage Visual QA + SSRF exit-2 enforcement, hash-chained `.ops/jev_receipts.jsonl` with raw-HTTP-byte `response_sha256` verification (`matches_raw_bytes=true`), conformal/Brier calibration, streaming `TrainGraph`, and `512x512` RGB PNG vision auto-padding (`157ms` text / `144ms` vision live).
+- **Clean-Room UX, Unified CLI & Release Pipeline (`#1517`, `#1535`, `#1536`, `#1561`, `#1563`):** Unified CLI hub (`fractalpus status` `267ms < 300ms` SLA, `capabilities --verify-live` `1,448ms < 1,950ms` SLA with 23/23 probes and `NC-P5-01` stale-lockfile exit 1, `doctor` with `NC-P5-02` corrupt-plugin detection), strict `--live` clean-room acceptance (`31.8s`, zero repo `pip/` pollution), `templates/*` wheel packaging fix, and xdist release pytest.
+
+### Removed (SemVer-Major Borax Purge — `#1514`, `#1517`, `#1535`, `#1536`, `#1538`, `#1560`)
+- Removed Web Cockpit UI (`fractalpus/cockpit/`, `-5,458 LOC`) and matching docs.
+- Purged 20 legacy shims and purged/relocated 13 `test_only` scripts; restored `borax_stub_audit.py --strict` (`99/99 WIRED_LIVE`, `0` dead shelfware, `0` alarms).
+
+### Verified Deltas vs `v2.15.0` (`af637f6` -> `fbcf34e`)
+- **Diff:** `540 files changed, +112,837 / -58,941` lines across 17 PRs (`#1513`–`#1563`).
+- **Modules:** Production Python modules (`fractalpus/`, `scripts/`, `hooks/`): `205 -> 178` (`-27` net consolidated/purged); test modules: `386 -> 413` (`+27`).
+- **Delta Gate (`60.65s`, `14/14` PASS on `fbcf34e`):** `borax_stub_audit --strict` (`99/99`, `0` alarms), `anti_theater_guard --strict` (`0` findings), `check_public_hygiene` (`1,008` files, `0` findings), `immutable_rails --self-check` (`32/32`), all 7 previously-failed `MAG-01` NCs closed, `clean_room_acceptance --strict-release-gate --live` (`31.78s`, `gate_passed=true`), `capabilities --verify-live` (`19.52s -> 1.45s`, `~13.5x` faster), `status` (`330ms -> 267ms`), live Jev text (`157ms`) + 512x512 vision (`144ms`, `matches_raw_bytes=true`), and live `cul_cli.exe` (`10.74ms`, `windows_live=true`).
+
 ## [2.16.0] - 2026-12-25
 
 Minor dogfood release shipping the 10 merged Living Organism Waves 1–2 PRs while Wave 3.1b closes the remaining `v3.0.0` P0/NC remediation items.
@@ -690,7 +710,8 @@ Initial public MIT release of **Fractalpus** (*Octopus fractalis agenticus*), a 
   - Zero-dependency `pyproject.toml` packaging and MIT `LICENSE`.
   - Unit test suite in `tests/test_fractalpus_config_and_cli.py`.
 
-[Unreleased]: https://github.com/josh-p-dev/Fractalpus/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/josh-p-dev/Fractalpus/compare/v3.0.0...HEAD
+[3.0.0]: https://github.com/josh-p-dev/Fractalpus/compare/v2.16.0...v3.0.0
 [1.4.0]: https://github.com/josh-p-dev/Fractalpus/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/josh-p-dev/Fractalpus/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/josh-p-dev/Fractalpus/compare/v1.1.0...v1.2.0

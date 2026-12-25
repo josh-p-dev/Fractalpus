@@ -9,17 +9,27 @@ Pure Python stdlib implementation integrating:
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
 import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Sequence
 
 from benchmarks.rsi.autocurriculum import AZRTask, AdversarialTestVerifier, ZPDProposer
+from fractalpus.arena.eval_core import (
+    FORBIDDEN_PROMPT_KEYS as _FORBIDDEN_PROMPT_KEYS,  # noqa: F401
+    INERT_AST_KEY_PREFIXES as _INERT_AST_KEY_PREFIXES,  # noqa: F401
+    canonical_json_sha256 as _canonical_sha256,
+    check_budget_parity,
+    normalize_model_family as _normalize_model_family,
+    sanitize_prompt_obj as _sanitize_prompt_obj,
+    strip_inert_ast_keys as _strip_inert_ast_keys,
+    utc_now_iso as _utc_now_iso,
+    validate_min_trials as _validate_min_trials,
+    wilson_lower_bound,
+)
 from fractalpus.eval_firewall import SymmetricEProcess
 from fractalpus.pivot_controller import (
     PivotController,
@@ -32,7 +42,6 @@ from fractalpus.quorum_policy import (
     BallotOutcome,
     QuorumBallot,
     Vote,
-    _canonical_model_family,
 )
 
 __all__ = [
@@ -59,8 +68,6 @@ DEFAULT_POINT_SATURATION: float = 0.95
 DEFAULT_MIN_DISCRIMINATION: float = 0.25
 
 _SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
-_FORBIDDEN_PROMPT_KEYS = frozenset({"witness_solution", "contamination_canary"})
-_INERT_AST_KEY_PREFIXES = ("_noop", "_pad", "_comment", "_meta")
 
 
 class SuiteStatus(str, Enum):
@@ -69,98 +76,6 @@ class SuiteStatus(str, Enum):
     ACTIVE = "ACTIVE"
     SATURATED = "SATURATED"
     GRAVEYARDED = "GRAVEYARDED"
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _canonical_sha256(payload: Any) -> str:
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
-
-
-def _sanitize_prompt_obj(obj: Any) -> Any:
-    """Recursively deep-copy JSON-like objects and strip forbidden keys."""
-    if isinstance(obj, dict):
-        return {
-            copy.deepcopy(k): _sanitize_prompt_obj(v)
-            for k, v in obj.items()
-            if not (isinstance(k, str) and k.lower() in _FORBIDDEN_PROMPT_KEYS)
-        }
-    if isinstance(obj, list):
-        return [_sanitize_prompt_obj(item) for item in obj]
-    if isinstance(obj, tuple):
-        return tuple(_sanitize_prompt_obj(item) for item in obj)
-    return copy.deepcopy(obj)
-
-
-def _strip_inert_ast_keys(obj: Any) -> Any:
-    """Recursively strip inert padding keys before canonical AST hashing."""
-    if isinstance(obj, dict):
-        return {
-            k: _strip_inert_ast_keys(v)
-            for k, v in obj.items()
-            if not (isinstance(k, str) and k.lower().startswith(_INERT_AST_KEY_PREFIXES))
-        }
-    if isinstance(obj, list):
-        return [_strip_inert_ast_keys(item) for item in obj]
-    if isinstance(obj, tuple):
-        return tuple(_strip_inert_ast_keys(item) for item in obj)
-    return obj
-
-
-def _validate_min_trials(value: Any) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise ValueError(f"min_trials must be a strict int >= 1, got {value!r}")
-    return value
-
-
-def _normalize_model_family(model_family: str) -> str:
-    """Normalize model family name to its canonical prefix (e.g. 'google/gemini-2.5-pro' -> 'gemini')."""
-    normalized = (model_family or "").strip().lower()
-    if "/" in normalized:
-        normalized = normalized.rsplit("/", 1)[-1].strip()
-    return _canonical_model_family(normalized)
-
-
-def check_budget_parity(
-    specialist_tokens: int, generalist_tokens: int, max_ratio: float = 0.05
-) -> tuple[bool, float]:
-    """Check whether specialist and generalist token budgets are within max_ratio parity."""
-    if (
-        isinstance(specialist_tokens, bool)
-        or not isinstance(specialist_tokens, int)
-        or specialist_tokens < 0
-    ):
-        raise ValueError(f"specialist_tokens must be a non-negative int, got {specialist_tokens!r}")
-    if (
-        isinstance(generalist_tokens, bool)
-        or not isinstance(generalist_tokens, int)
-        or generalist_tokens < 0
-    ):
-        raise ValueError(f"generalist_tokens must be a non-negative int, got {generalist_tokens!r}")
-    if not math.isfinite(max_ratio) or max_ratio < 0.0:
-        raise ValueError(f"max_ratio must be finite and >= 0.0, got {max_ratio!r}")
-    denom = max(specialist_tokens, generalist_tokens)
-    if denom == 0:
-        return (True, 0.0)
-    ratio = abs(specialist_tokens - generalist_tokens) / denom
-    return (ratio <= max_ratio, ratio)
-
-
-def wilson_lower_bound(wins: int, total: int, z: float = 1.96) -> float:
-    """Compute the Wilson score lower bound for a binomial proportion."""
-    if total <= 0:
-        return 0.0
-    if wins < 0 or wins > total:
-        raise ValueError(f"wins ({wins}) must be in [0, total ({total})]")
-    p = wins / total
-    z2 = z * z
-    denom = 1.0 + z2 / total
-    center = p + z2 / (2.0 * total)
-    margin = z * math.sqrt((p * (1.0 - p) + z2 / (4.0 * total)) / total)
-    return max(0.0, (center - margin) / denom)
 
 
 @dataclass(frozen=True)

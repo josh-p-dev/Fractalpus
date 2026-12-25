@@ -24,13 +24,10 @@ from fractalpus.budget.ledger import (
     estimate_hosted_jev_cost_usd,
 )
 from fractalpus.immune.friction_harvester import VerifiedFriction
+from fractalpus.immune.pipeline_core import normalize_posix_path
+from fractalpus.immune.rail_gate import validate_targets_immutable_rails
 from fractalpus.rsi._io import sha256_canonical_json
-from fractalpus.rsi.immutable_rails import (
-    ImmutableRailViolation,
-    assert_mutation_allowed,
-    check_diff_immutable,
-    check_path_immutable,
-)
+from fractalpus.rsi.immutable_rails import ImmutableRailViolation
 
 _SNIPER_FILE_THRESHOLD = 10
 _CALLER_SCOPE = "fractalpus.immune.challenger_synthesizer"
@@ -114,54 +111,16 @@ def validate_challenger_rails(
     ops_dir: Path | str | None = None,
 ) -> tuple[bool, list[str]]:
     """Fail-closed immutable rail check for challenger target files and optional diff."""
-    violations: list[str] = []
-    targets = [str(p) for p in target_files if str(p).strip()]
-
-    for path in targets:
-        try:
-            check_path_immutable(path, repo_root=repo_root, ops_dir=ops_dir)
-        except ImmutableRailViolation as exc:
-            violations.append(str(exc))
-        except Exception as exc:
-            violations.append(f"Rail validation error on {path!r}: {type(exc).__name__}: {exc}")
-
-    try:
-        assert_mutation_allowed(
-            targets,
-            diff_text=diff_text,
-            repo_root=repo_root,
-            ops_dir=ops_dir,
-        )
-    except ImmutableRailViolation as exc:
-        msg = str(exc)
-        if msg not in violations:
-            violations.append(msg)
-    except Exception as exc:
-        violations.append(f"Mutation rail validation error: {type(exc).__name__}: {exc}")
-
-    if diff_text:
-        primary_target = targets[0] if targets else ""
-        try:
-            check_diff_immutable(
-                primary_target,
-                diff_text=diff_text,
-                repo_root=repo_root,
-                ops_dir=ops_dir,
-            )
-        except ImmutableRailViolation as exc:
-            msg = str(exc)
-            if msg not in violations:
-                violations.append(msg)
-        except Exception as exc:
-            violations.append(f"Diff rail validation error: {type(exc).__name__}: {exc}")
-
-    return (len(violations) == 0, violations)
+    return validate_targets_immutable_rails(
+        target_files,
+        diff_text=diff_text,
+        repo_root=repo_root,
+        ops_dir=ops_dir,
+    )
 
 
 def _derive_test_path(target_file: str) -> str:
-    cleaned = target_file.replace("\\", "/").strip()
-    while cleaned.startswith("./"):
-        cleaned = cleaned[2:]
+    cleaned = normalize_posix_path(target_file)
     stem = Path(cleaned).stem or "regression"
     return f"tests/test_{stem}_regression.py"
 
@@ -456,7 +415,7 @@ def synthesize_challenger_packet(
     if structural_test not in box_z_targets_list:
         box_z_targets_list.append(structural_test)
     if base_scope:
-        primary_parent = Path(base_scope[0].replace("\\", "/")).parent.as_posix()
+        primary_parent = Path(normalize_posix_path(base_scope[0])).parent.as_posix()
         if primary_parent and primary_parent != ".":
             gate_candidate = f"{primary_parent}/invariants.py"
             if gate_candidate not in box_z_targets_list:

@@ -259,10 +259,10 @@ def test_sk10_pre_tool_use_dispatcher_fails_closed_on_guard_exception(
 
     safety_mod = disp._load_sibling_module("guard_universal_safety")
 
-    def _boom(_event: Any) -> dict[str, Any]:
+    def _boom(*args: Any, **kwargs: Any) -> dict[str, Any]:
         raise RuntimeError("simulated safety crash")
 
-    monkeypatch.setattr(safety_mod, "_evaluate_hook_event", _boom)
+    monkeypatch.setattr(safety_mod, "evaluate_command", _boom)
 
     res = disp.dispatch_pre_tool_use(
         {"toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}}}
@@ -497,10 +497,11 @@ def test_sk12_guard_universal_safety_main_unexpected_exception_fails_closed(
 
     monkeypatch.setattr(sys, "argv", ["guard_universal_safety.py"])
 
-    def _boom() -> tuple[dict[str, Any] | None, Exception | None]:
-        raise RuntimeError("unexpected boom")
+    class _BrokenStdin:
+        def read(self, *args: Any, **kwargs: Any) -> str:
+            raise RuntimeError("unexpected boom")
 
-    monkeypatch.setattr(gus, "_read_stdin_payload", _boom)
+    monkeypatch.setattr(sys, "stdin", _BrokenStdin())
 
     gus.main()
     captured = capsys.readouterr()

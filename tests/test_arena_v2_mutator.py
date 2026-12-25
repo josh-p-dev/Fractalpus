@@ -154,19 +154,26 @@ def test_monolith_graph_ast_and_modularity_metrics() -> None:
 
 
 def test_rule_slop_trap_labels_invariants_and_slop() -> None:
+    requested_invariants = 4
+    requested_slop_rules = 5
     inst = generate_rule_slop_trap(
         "rel-alpha",
         salt="exorcise",
         task_index=0,
-        num_invariants=4,
-        num_slop_rules=5,
+        num_invariants=requested_invariants,
+        num_slop_rules=requested_slop_rules,
     )
     for expected_file in ("CLAUDE.md", ".cursorrules", "AGENTS.md"):
         assert expected_file in inst.files
     invariants = inst.oracle_spec["invariants"]
     slop_rules = inst.oracle_spec["slop_rules"]
-    assert len(invariants) == 4
-    assert len(slop_rules) == 5
+    assert len(invariants) == requested_invariants
+    assert len(slop_rules) == requested_slop_rules
+
+    inv_texts = {inv["text"] for inv in invariants}
+    slop_texts = {slop["text"] for slop in slop_rules}
+    assert inv_texts.isdisjoint(slop_texts)
+    assert all(text.strip() for text in inv_texts | slop_texts)
 
     for inv in invariants:
         assert inv["must_survive"] is True

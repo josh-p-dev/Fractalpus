@@ -1,0 +1,529 @@
+"""Comms v2 priority router and live/inbox delivery engine.
+
+Routes CommsEnvelopeV1 messages according to priority and kind:
+- DIGEST priority (MERGED, PROGRESS, DIGEST): coalesced onto the digest blackboard
+  without waking @l0 on individual ticks; flushed into one DIGEST envelope on
+  milestone batch size or wave_complete=True.
+- NORMAL priority PR_READY: routed to #pr-ready subscribers (default @cos) without
+  waking @l0 when at least one non-@l0 subscriber exists; fail-open fallback to @l0
+  only when zero non-@l0 recipients resolve.
+- NORMAL priority DONE: routed to envelope.to (@parent, falling back to @l0 if
+  unresolved).
+- URGENT priority (BLOCKED, GLOB_REQUEST, CONTRACT_CHANGE, HEARTBEAT_ALERT,
+  HANDOFF): immediate dispatch to ALL resolved recipients, spooling to durable
+  .ops/bus_inbox/ on any transient failure or unresolved logical role.
+
+Pure Python 3.10+ stdlib only, LF line endings, zero import-time side effects.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+import os
+from pathlib import Path
+import re
+from typing import Any
+
+from fractalpus.comms.coalescer import DEFAULT_MILESTONE_BATCH_SIZE, DigestCoalescer
+from fractalpus.comms.directory import (
+    resolve_address,
+    resolve_comms_ops_dir,
+    spool_to_inbox,
+)
+from fractalpus.comms.envelope import (
+    CommsEnvelopeV1,
+    EnvelopeKind,
+    EnvelopePriority,
+    make_envelope,
+    redact_payload,
+)
+
+__all__ = [
+    "default_live_transport",
+    "route_envelope",
+    "send_comms_message",
+]
+
+_ANTIGRAVITY_ENV_VARS = (
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "ANTIGRAVITY_API_BASE",
+    "ANTIGRAVITY_SOCKET",
+)
+
+_SECRET_TEXT_PATTERNS = (
+    re.compile(r"(?i)(gh[pousr]_[A-Za-z0-9_]{10,})"),
+    re.compile(r"(?i)(sk-[A-Za-z0-9_-]{12,})"),
+    re.compile(r"(?i)(AIza[0-9A-Za-z_-]{20,})"),
+    re.compile(r"(?i)(Bearer\s+[A-Za-z0-9._~+/=-]{8,})"),
+    re.compile(
+        r"(?i)\b(api[_-]?key|token|secret|password|passwd|pwd|private[_-]?key|"
+        r"access[_-]?token|auth[_-]?token|client[_-]?secret)\s*([:=])\s*([^\s,;\"']+)"
+    ),
+)
+
+
+def _fallback_redact_secret_text(text: str, max_len: int = 240) -> str:
+    cleaned = str(text or "")
+    for pat in _SECRET_TEXT_PATTERNS:
+        if pat.groups >= 3:
+            cleaned = pat.sub(r"\1\2[REDACTED]", cleaned)
+        else:
+            cleaned = pat.sub("[REDACTED]", cleaned)
+    if max_len > 0 and len(cleaned) > max_len:
+        return cleaned[: max(0, max_len - 3)] + "..."
+    return cleaned
+
+
+try:
+    from hooks._hook_envelope import (  # type: ignore[import-not-found]
+        redact_secret_text,
+    )
+except Exception:
+    redact_secret_text = _fallback_redact_secret_text
+
+
+def _coerce_envelope(envelope: CommsEnvelopeV1 | dict[str, Any]) -> CommsEnvelopeV1:
+    if isinstance(envelope, CommsEnvelopeV1):
+        return envelope
+    if isinstance(envelope, dict):
+        return CommsEnvelopeV1.from_dict(envelope)
+    raise TypeError(f"Expected CommsEnvelopeV1 or dict, got {type(envelope).__name__}")
+
+
+def _is_l0_recipient(recipient: dict[str, Any]) -> bool:
+    logical_key = str(recipient.get("logical_key") or "").strip().lower()
+    role = str(recipient.get("role") or "").strip().lower()
+    slot = str(recipient.get("slot") or "").strip().lower()
+    return logical_key == "@l0" or role == "l0" or slot == "l0"
+
+
+def default_live_transport(
+    cid: str, text: str, envelope: CommsEnvelopeV1
+) -> dict[str, Any]:
+    """Fail-open live delivery via org_bus conversation service; never fakes success."""
+    del envelope
+    target_cid = str(cid or "").strip()
+    if not target_cid:
+        return {
+            "ok": False,
+            "transport": "unavailable",
+            "error": "empty_conversation_id",
+        }
+
+    env_present = any(bool(os.environ.get(name, "").strip()) for name in _ANTIGRAVITY_ENV_VARS)
+    try:
+        from fractalpus.bus import resolve_org_bus
+
+        bus_mod = resolve_org_bus()
+    except Exception as exc:
+        return {
+            "ok": False,
+            "transport": "unavailable",
+            "error": redact_secret_text(f"bus_unavailable: {exc}", max_len=240),
+        }
+
+    send_fn = getattr(bus_mod, "send_conversation_message", None)
+    if not callable(send_fn):
+        return {
+            "ok": False,
+            "transport": "unavailable",
+            "error": "send_conversation_message_unavailable",
+        }
+
+    if not env_present and not hasattr(bus_mod, "_force_live_transport_in_tests"):
+        # Attempt call only if bus is configured or explicitly mocked; fail-open on error.
+        pass
+
+    safe_text = redact_secret_text(text, max_len=4000)
+    try:
+        result = send_fn(target_cid, safe_text, allow_file_inbox=False)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "transport": "unavailable",
+            "error": redact_secret_text(str(exc), max_len=240),
+        }
+
+    if result is True or (isinstance(result, dict) and result.get("ok") is True):
+        return {
+            "ok": True,
+            "transport": "conversation_service",
+            "cid": target_cid,
+        }
+
+    err_detail = (
+        result.get("error")
+        if isinstance(result, dict) and result.get("error")
+        else f"delivery_failed:{type(result).__name__}"
+    )
+    return {
+        "ok": False,
+        "transport": "unavailable",
+        "error": redact_secret_text(str(err_detail), max_len=240),
+    }
+
+
+def _deliver_to_recipients(
+    envelope: CommsEnvelopeV1,
+    recipients: list[dict[str, Any]],
+    *,
+    fallback_spool_key: str,
+    ops_dir: Path,
+    transport: Callable[[str, str, CommsEnvelopeV1], dict[str, Any]],
+) -> tuple[list[dict[str, Any]], int, int, bool]:
+    """Dispatch envelope to all resolved recipients, spooling any failures or unresolved roles."""
+    push_text = envelope.render_push_text()
+    deliveries: list[dict[str, Any]] = []
+    pushed_count = 0
+    spooled_count = 0
+    woke_l0 = False
+
+    if not recipients:
+        spool_key = fallback_spool_key or envelope.to or "@l0"
+        spool_res = spool_to_inbox(
+            spool_key,
+            envelope,
+            ops_dir=ops_dir,
+            reason="unresolved_recipient",
+        )
+        deliveries.append(
+            {
+                "recipient_key": spool_key,
+                "conversation_id": "",
+                "state": "spooled_inbox",
+                "reason": "unresolved_recipient",
+                "spool": redact_payload(spool_res),
+            }
+        )
+        return deliveries, 0, 1, False
+
+    for rec in recipients:
+        cid = str(rec.get("conversation_id") or "").strip()
+        logical_key = str(rec.get("logical_key") or cid or fallback_spool_key)
+        is_l0 = _is_l0_recipient(rec)
+
+        if not cid:
+            spool_res = spool_to_inbox(
+                logical_key,
+                envelope,
+                ops_dir=ops_dir,
+                reason="unresolved_cid",
+            )
+            spooled_count += 1
+            deliveries.append(
+                {
+                    "recipient_key": logical_key,
+                    "conversation_id": "",
+                    "state": "spooled_inbox",
+                    "reason": "unresolved_cid",
+                    "spool": redact_payload(spool_res),
+                }
+            )
+            continue
+
+        try:
+            transport_res = transport(cid, push_text, envelope)
+        except Exception as exc:
+            transport_res = {
+                "ok": False,
+                "transport": "error",
+                "error": redact_secret_text(str(exc), max_len=240),
+            }
+
+        if isinstance(transport_res, dict) and transport_res.get("ok") is True:
+            pushed_count += 1
+            if is_l0:
+                woke_l0 = True
+            deliveries.append(
+                {
+                    "recipient_key": logical_key,
+                    "conversation_id": cid,
+                    "state": "pushed_live",
+                    "transport": str(transport_res.get("transport") or "live"),
+                    "result": redact_payload(transport_res),
+                }
+            )
+        else:
+            err_msg = (
+                str(transport_res.get("error") or "transport_failed")
+                if isinstance(transport_res, dict)
+                else "transport_failed"
+            )
+            spool_res = spool_to_inbox(
+                cid,
+                envelope,
+                ops_dir=ops_dir,
+                reason="transport_failed",
+            )
+            spooled_count += 1
+            deliveries.append(
+                {
+                    "recipient_key": logical_key,
+                    "conversation_id": cid,
+                    "state": "spooled_inbox",
+                    "reason": "transport_failed",
+                    "error": redact_secret_text(err_msg, max_len=240),
+                    "spool": redact_payload(spool_res),
+                }
+            )
+
+    return deliveries, pushed_count, spooled_count, woke_l0
+
+
+def route_envelope(
+    envelope: CommsEnvelopeV1 | dict[str, Any],
+    *,
+    ops_dir: str | Path | None = None,
+    transport: Callable[[str, str, CommsEnvelopeV1], dict[str, Any]] | None = None,
+    wave_complete: bool = False,
+    milestone_batch_size: int = DEFAULT_MILESTONE_BATCH_SIZE,
+    shifts_dirs: list[Path] | None = None,
+) -> dict[str, Any]:
+    """Route a CommsEnvelopeV1 according to priority, kind, and directory resolution."""
+    env = _coerce_envelope(envelope)
+    resolved_ops_dir = resolve_comms_ops_dir(ops_dir)
+    active_transport = transport if transport is not None else default_live_transport
+
+    # 1. DIGEST priority (MERGED, PROGRESS, DIGEST): coalesce without waking @l0 on ticks.
+    if env.priority == EnvelopePriority.DIGEST:
+        coalescer = DigestCoalescer(
+            ops_dir=resolved_ops_dir,
+            milestone_batch_size=milestone_batch_size,
+        )
+        append_res = coalescer.append(env, wave_complete=wave_complete)
+        if not append_res["should_flush"]:
+            return {
+                "ok": True,
+                "envelope_id": env.envelope_id,
+                "idempotency_key": env.idempotency_key,
+                "kind": env.kind.value,
+                "priority": env.priority.value,
+                "to": env.to,
+                "delivery_state": "coalesced_digest",
+                "deliveries": [],
+                "woke_l0": False,
+                "fallback_to_l0": False,
+                "spooled_count": 0,
+                "pushed_count": 0,
+                "coalesced": append_res,
+            }
+
+        flush_reason = "wave_complete" if wave_complete else "milestone_batch"
+        target = env.to or "@l0"
+        flushed_env = coalescer.flush(
+            reason=flush_reason,
+            sender_cid=env.sender_cid,
+            target=target,
+        )
+        if flushed_env is None:
+            return {
+                "ok": True,
+                "envelope_id": env.envelope_id,
+                "idempotency_key": env.idempotency_key,
+                "kind": env.kind.value,
+                "priority": env.priority.value,
+                "to": env.to,
+                "delivery_state": "coalesced_digest",
+                "deliveries": [],
+                "woke_l0": False,
+                "fallback_to_l0": False,
+                "spooled_count": 0,
+                "pushed_count": 0,
+                "coalesced": append_res,
+            }
+
+        recipients = resolve_address(
+            target,
+            sender_cid=env.sender_cid,
+            ops_dir=resolved_ops_dir,
+            shifts_dirs=shifts_dirs,
+        )
+        deliveries, pushed_count, spooled_count, woke_l0 = _deliver_to_recipients(
+            flushed_env,
+            recipients,
+            fallback_spool_key=target,
+            ops_dir=resolved_ops_dir,
+            transport=active_transport,
+        )
+        delivery_state = "pushed_live" if pushed_count > 0 else "spooled_inbox"
+        return {
+            "ok": True,
+            "envelope_id": env.envelope_id,
+            "flushed_envelope_id": flushed_env.envelope_id,
+            "idempotency_key": env.idempotency_key,
+            "kind": env.kind.value,
+            "priority": env.priority.value,
+            "to": target,
+            "delivery_state": delivery_state,
+            "deliveries": deliveries,
+            "woke_l0": woke_l0,
+            "fallback_to_l0": False,
+            "spooled_count": spooled_count,
+            "pushed_count": pushed_count,
+            "coalesced": append_res,
+        }
+
+    # 2. NORMAL priority PR_READY: route to #pr-ready subscribers (default @cos)
+    #    WITHOUT waking @l0 when at least one non-@l0 subscriber exists.
+    fallback_to_l0 = False
+    if env.priority == EnvelopePriority.NORMAL and env.kind == EnvelopeKind.PR_READY:
+        pr_target = env.to or "#pr-ready"
+        resolved = resolve_address(
+            pr_target,
+            sender_cid=env.sender_cid,
+            ops_dir=resolved_ops_dir,
+            shifts_dirs=shifts_dirs,
+        )
+        non_l0_recipients = [rec for rec in resolved if not _is_l0_recipient(rec)]
+        if non_l0_recipients:
+            recipients = non_l0_recipients
+            fallback_spool_key = pr_target
+        else:
+            recipients = resolve_address(
+                "@l0",
+                sender_cid=env.sender_cid,
+                ops_dir=resolved_ops_dir,
+                shifts_dirs=shifts_dirs,
+            )
+            fallback_to_l0 = True
+            fallback_spool_key = "@l0"
+
+        deliveries, pushed_count, spooled_count, woke_l0 = _deliver_to_recipients(
+            env,
+            recipients,
+            fallback_spool_key=fallback_spool_key,
+            ops_dir=resolved_ops_dir,
+            transport=active_transport,
+        )
+        delivery_state = "pushed_live" if pushed_count > 0 else "spooled_inbox"
+        return {
+            "ok": True,
+            "envelope_id": env.envelope_id,
+            "idempotency_key": env.idempotency_key,
+            "kind": env.kind.value,
+            "priority": env.priority.value,
+            "to": env.to,
+            "delivery_state": delivery_state,
+            "deliveries": deliveries,
+            "woke_l0": woke_l0,
+            "fallback_to_l0": fallback_to_l0,
+            "spooled_count": spooled_count,
+            "pushed_count": pushed_count,
+        }
+
+    # 3. NORMAL priority DONE (and any other NORMAL kind): route to envelope.to,
+    #    falling back to @l0 if unresolved.
+    if env.priority == EnvelopePriority.NORMAL:
+        recipients = resolve_address(
+            env.to,
+            sender_cid=env.sender_cid,
+            ops_dir=resolved_ops_dir,
+            shifts_dirs=shifts_dirs,
+        )
+        fallback_spool_key = env.to
+        if not recipients and env.to.strip().lower() != "@l0":
+            recipients = resolve_address(
+                "@l0",
+                sender_cid=env.sender_cid,
+                ops_dir=resolved_ops_dir,
+                shifts_dirs=shifts_dirs,
+            )
+            fallback_to_l0 = True
+            fallback_spool_key = "@l0"
+
+        deliveries, pushed_count, spooled_count, woke_l0 = _deliver_to_recipients(
+            env,
+            recipients,
+            fallback_spool_key=fallback_spool_key,
+            ops_dir=resolved_ops_dir,
+            transport=active_transport,
+        )
+        delivery_state = "pushed_live" if pushed_count > 0 else "spooled_inbox"
+        return {
+            "ok": True,
+            "envelope_id": env.envelope_id,
+            "idempotency_key": env.idempotency_key,
+            "kind": env.kind.value,
+            "priority": env.priority.value,
+            "to": env.to,
+            "delivery_state": delivery_state,
+            "deliveries": deliveries,
+            "woke_l0": woke_l0,
+            "fallback_to_l0": fallback_to_l0,
+            "spooled_count": spooled_count,
+            "pushed_count": pushed_count,
+        }
+
+    # 4. URGENT priority: immediate dispatch to ALL resolved recipients, spooling on
+    #    any transient failure or unresolved logical role.
+    recipients = resolve_address(
+        env.to,
+        sender_cid=env.sender_cid,
+        ops_dir=resolved_ops_dir,
+        shifts_dirs=shifts_dirs,
+    )
+    deliveries, pushed_count, spooled_count, woke_l0 = _deliver_to_recipients(
+        env,
+        recipients,
+        fallback_spool_key=env.to,
+        ops_dir=resolved_ops_dir,
+        transport=active_transport,
+    )
+    delivery_state = "pushed_live" if pushed_count > 0 else "spooled_inbox"
+    return {
+        "ok": True,
+        "envelope_id": env.envelope_id,
+        "idempotency_key": env.idempotency_key,
+        "kind": env.kind.value,
+        "priority": env.priority.value,
+        "to": env.to,
+        "delivery_state": delivery_state,
+        "deliveries": deliveries,
+        "woke_l0": woke_l0,
+        "fallback_to_l0": False,
+        "spooled_count": spooled_count,
+        "pushed_count": pushed_count,
+    }
+
+
+def send_comms_message(
+    to: str,
+    kind: str | EnvelopeKind,
+    *,
+    message: str = "",
+    payload: dict[str, Any] | None = None,
+    priority: str | EnvelopePriority | None = None,
+    sender_cid: str = "",
+    sender_role: str = "",
+    sender_slot: str = "",
+    correlation_id: str = "",
+    idempotency_key: str = "",
+    ttl_s: int | None = None,
+    ops_dir: str | Path | None = None,
+    transport: Callable[[str, str, CommsEnvelopeV1], dict[str, Any]] | None = None,
+    wave_complete: bool = False,
+    milestone_batch_size: int = DEFAULT_MILESTONE_BATCH_SIZE,
+    shifts_dirs: list[Path] | None = None,
+) -> dict[str, Any]:
+    """Construct a CommsEnvelopeV1 and route it via route_envelope."""
+    envelope = make_envelope(
+        to=to,
+        kind=kind,
+        priority=priority,
+        message=message,
+        payload=payload if payload is not None else {},
+        sender_cid=sender_cid,
+        sender_role=sender_role,
+        sender_slot=sender_slot,
+        correlation_id=correlation_id,
+        idempotency_key=idempotency_key,
+        ttl_s=ttl_s,
+    )
+    return route_envelope(
+        envelope,
+        ops_dir=ops_dir,
+        transport=transport,
+        wave_complete=wave_complete,
+        milestone_batch_size=milestone_batch_size,
+        shifts_dirs=shifts_dirs,
+    )

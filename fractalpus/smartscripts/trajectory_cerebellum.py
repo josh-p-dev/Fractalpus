@@ -7,8 +7,9 @@ Honesty Ladder:
   `execution_tier == "local_deterministic_smartscript"`) targeting `<50ms` SLA.
 - Drift escalation invokes a pluggable resolver supporting the hosted
   `jev-1.16.0` Vision API (`resolver_kind == "hosted_api"`,
-  `model_id == "jev-1.16.0"`, `$0.04/Mtok` input + `$0.16/Mtok` output).
-  Jev is always a hosted API call, never local or zero-cost.
+  `model_id == "jev-1.16.0"`, TypeSafe Std 2027 hosted pricing:
+  `$0.042/Mtok` input + `$0.0/Mtok` output).
+  Jev is always a hosted API call, never local or zero-cost except cache hit.
 """
 
 from __future__ import annotations
@@ -27,6 +28,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from fractalpus.budget.ledger import (
+    TYPESAFE_STD_2027_INPUT_USD_PER_1M,
+    TYPESAFE_STD_2027_OUTPUT_USD_PER_1M,
+    estimate_hosted_jev_cost_usd,
+)
 from fractalpus.smartscripts._primitives import (
     CompilationGateError,
     InputParamSpec,
@@ -143,8 +149,8 @@ VALID_DRIFT_KINDS: frozenset[str] = frozenset(
 
 HOSTED_JEV_VISION_MODEL: str = "jev-1.16.0"
 HOSTED_JEV_VISION_EXECUTION_KIND: str = "hosted_api"
-JEV_INPUT_USD_PER_MTOK: float = 0.04
-JEV_OUTPUT_USD_PER_MTOK: float = 0.16
+JEV_INPUT_USD_PER_MTOK: float = TYPESAFE_STD_2027_INPUT_USD_PER_1M
+JEV_OUTPUT_USD_PER_MTOK: float = TYPESAFE_STD_2027_OUTPUT_USD_PER_1M
 DEFAULT_SLA_MS: float = 50.0
 
 _VALID_ACTIONS_BY_MODALITY: dict[str, frozenset[str]] = {
@@ -972,10 +978,8 @@ def _sanitize_observed_state(observed: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _estimate_jev_cost_usd(input_tokens: int, output_tokens: int) -> float:
-    return (
-        (max(0, input_tokens) / 1_000_000.0) * JEV_INPUT_USD_PER_MTOK
-        + (max(0, output_tokens) / 1_000_000.0) * JEV_OUTPUT_USD_PER_MTOK
-    )
+    cost = estimate_hosted_jev_cost_usd(max(0, input_tokens), max(0, output_tokens))
+    return 0.0 if cost is None else float(cost)
 
 
 def _apply_anchor_patch(
@@ -2995,10 +2999,12 @@ class HostedJevVisionDriftResolver:
         self,
         *,
         vision_client: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        vision_pyramid: Any | None = None,
         model_id: str = HOSTED_JEV_VISION_MODEL,
         resolver_name: str = "hosted_jev_vision_drift_resolver",
     ) -> None:
         self._vision_client = vision_client
+        self._vision_pyramid = vision_pyramid
         self.model_id = str(model_id)
         self.resolver_name = str(resolver_name)
 
@@ -3040,50 +3046,49 @@ class HostedJevVisionDriftResolver:
             raw_resp = self._vision_client(payload)
         else:
             try:
-                from fractalpus import jev_adapter
+                from fractalpus.smartscripts import jev_s1_adapter
 
-                questions = [
-                    {
-                        "id": "anchor_patch",
-                        "type": "json",
-                        "instructions": (
-                            f"Propose a minimal anchor patch for drifted {step.modality} step "
-                            f"{step.step_index} ({signal.drift_kind}: {signal.reason})."
-                        ),
-                    }
-                ]
-                decision = jev_adapter.ask_pack(
+                raw_resp = jev_s1_adapter.propose_drift_heal(
                     payload,
-                    questions,
+                    modality=step.modality,
+                    step_index=step.step_index,
+                    drift_kind=signal.drift_kind,
+                    drift_reason=signal.reason,
+                    image_input=signal.observed_state.get("image")
+                    or signal.observed_state.get("image_path")
+                    or signal.observed_state.get("screenshot"),
+                    target_query=signal.expected_anchor.get("target_query")
+                    or signal.expected_anchor.get("label")
+                    or signal.expected_anchor.get("name"),
+                    pyramid=self._vision_pyramid,
                     model=self.model_id,
-                    caller_scope="fractalpus.cerebellum.drift_heal",
                     emit_receipt=True,
                 )
-                if decision.status != "ok":
+                if isinstance(raw_resp, Mapping) and raw_resp.get("status") not in (None, "ok", "skipped"):
                     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                    in_tok = int(decision.input_tokens or 0)
-                    out_tok = int(decision.output_tokens or 0)
+                    in_tok = int(raw_resp.get("input_tokens") or 0)
+                    out_tok = int(raw_resp.get("output_tokens") or 0)
+                    total_tokens = int(
+                        raw_resp["tokens_used"]
+                        if raw_resp.get("tokens_used") is not None
+                        else (in_tok + out_tok)
+                    )
+                    cost_usd = (
+                        float(raw_resp["estimated_cost_usd"])
+                        if raw_resp.get("estimated_cost_usd") is not None
+                        else _estimate_jev_cost_usd(in_tok, out_tok)
+                    )
                     return DriftResolution(
                         resolved=False,
                         resolver_name=self.resolver_name,
                         resolver_kind=HOSTED_JEV_VISION_EXECUTION_KIND,
-                        model_id=str(decision.answered_model or self.model_id),
-                        latency_ms=float(decision.latency_ms or elapsed_ms),
-                        tokens_used=in_tok + out_tok,
-                        estimated_cost_usd=_estimate_jev_cost_usd(in_tok, out_tok),
-                        jev_call_id=str(decision.call_id or ""),
-                        reason=f"jev_status_{decision.status}",
+                        model_id=str(raw_resp.get("model_id") or self.model_id),
+                        latency_ms=float(raw_resp.get("latency_ms") or elapsed_ms),
+                        tokens_used=total_tokens,
+                        estimated_cost_usd=cost_usd,
+                        jev_call_id=str(raw_resp.get("call_id") or ""),
+                        reason=str(raw_resp.get("reason") or f"jev_status_{raw_resp.get('status')}"),
                     )
-                answer = decision.answer if isinstance(decision.answer, Mapping) else {}
-                raw_resp = {
-                    "resolved": bool(answer.get("anchor_patch") or answer.get("patch")),
-                    "anchor_patch": answer.get("anchor_patch") or answer.get("patch") or {},
-                    "input_tokens": int(decision.input_tokens or 0),
-                    "output_tokens": int(decision.output_tokens or 0),
-                    "latency_ms": float(decision.latency_ms or 0.0),
-                    "call_id": str(decision.call_id or ""),
-                    "model_id": str(decision.answered_model or self.model_id),
-                }
             except Exception as exc:
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 return DriftResolution(
@@ -3092,7 +3097,7 @@ class HostedJevVisionDriftResolver:
                     resolver_kind=HOSTED_JEV_VISION_EXECUTION_KIND,
                     model_id=self.model_id,
                     latency_ms=elapsed_ms,
-                    reason=f"jev_adapter_unavailable: {type(exc).__name__}: {exc}",
+                    reason=f"jev_s1_adapter_unavailable: {type(exc).__name__}: {exc}",
                 )
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0

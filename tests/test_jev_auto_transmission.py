@@ -78,8 +78,10 @@ def _base_cfg() -> dict[str, Any]:
 
 
 @pytest.mark.parametrize("level", ["l1", "l2", "l3", "worker"])
-def test_deterministic_gear_shifting_across_levels(level: str) -> None:
+def test_deterministic_gear_shifting_across_levels(level: str, tmp_path: Any) -> None:
     cfg = _base_cfg()
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
     cases = [
         ("eco", "Fix README typo", ["docs/README.md"], 0),
         ("cruise", "Add helper parser", ["src/parser.py"], 0),
@@ -114,6 +116,7 @@ def test_deterministic_gear_shifting_across_levels(level: str) -> None:
             cfg=cfg,
             use_jev=False,
             emit_ledger=False,
+            ops_dir=ops_dir,
         )
         assert decision.gear == expected_gear
         assert decision.source == "deterministic_fallback"
@@ -220,9 +223,13 @@ def test_explicit_pin_allowed_and_banned() -> None:
     assert "claude-opus-4" in banned.dropped_banned
 
 
-def test_fail_open_on_exception_and_invalid_json(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_fail_open_on_exception_and_invalid_json(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
     monkeypatch.setenv("JEV_API_KEY", "test-key")
     monkeypatch.setattr(jev_adapter, "is_configured", lambda: True)
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
 
     def _boom(req: Any, timeout: float = 1.4) -> Any:  # noqa: ARG001
         raise RuntimeError("network down")
@@ -237,6 +244,7 @@ def test_fail_open_on_exception_and_invalid_json(monkeypatch: pytest.MonkeyPatch
             use_jev=True,
             emit_ledger=False,
             opener=bad_opener,
+            ops_dir=ops_dir,
         )
         assert decision.source == "deterministic_fallback"
         assert decision.jev_call_id is None

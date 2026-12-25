@@ -1102,6 +1102,18 @@ def _write_output(payload: dict[str, Any], out_path: str | None) -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    effective_argv = list(sys.argv[1:] if argv is None else argv)
+    if effective_argv and effective_argv[0] in ("singularity", "friction-to-pr"):
+        repo_root = str(Path(__file__).resolve().parent.parent)
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        if effective_argv[0] == "singularity":
+            from fractalpus.arena import singularity_arena
+
+            return int(singularity_arena.main(effective_argv[1:]))
+        from fractalpus.arena import friction_to_pr
+
+        return int(friction_to_pr.main(effective_argv[1:]))
     args = _parse_args(argv)
     try:
         if args.self_test or args.mode == "self-test":

@@ -162,7 +162,7 @@ def _base_strict_l3_done(
         "slot": slot,
         "role": "builder",
         "level": level,
-        "model": "gemini-helium-high",
+        "model": "synth-l3-model",
         "status": "completed",
         "conversation_id": cid,
         "completed_utc": "2026-12-25T05:00:00Z",

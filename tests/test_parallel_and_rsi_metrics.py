@@ -1485,7 +1485,7 @@ class TestRsiMetrics(unittest.TestCase):
                         {
                             "slot": "l1_w1",
                             "conversation_id": "cid-l1-w1",
-                            "effective_model_arg": "gemini-4-neon-medium",
+                            "effective_model_arg": "test-model-l1",
                             "launch_utc": "2026-12-19T01:00:00Z",
                             "output_dir": str(ops / "wave1" / "l1_w1"),
                             "pcp_level": "L1",
@@ -1645,7 +1645,7 @@ class TestWave7fTelemetryTruth(unittest.TestCase):
                 **rsi_metrics._new_record(f"cid-v-{i}"),
                 "role": "verifier",
                 "level": "L2",
-                "model": "gemini-helium-high",
+                "model": "test-model-worker",
                 "has_done": True,
                 "status": "completed",
                 "steps": 12,
@@ -1832,7 +1832,7 @@ class TestWave7fTelemetryTruth(unittest.TestCase):
             t1.parent.mkdir(parents=True, exist_ok=True)
             t1.write_text(
                 "\n".join([
-                    json.dumps({"step_index": 0, "type": "PLANNER_RESPONSE", "input_tokens": 120, "output_tokens": 80, "model": "gemini-helium-high"}),
+                    json.dumps({"step_index": 0, "type": "PLANNER_RESPONSE", "input_tokens": 120, "output_tokens": 80, "model": "test-model-worker"}),
                     json.dumps({"step_index": 1, "type": "CHECKPOINT", "status": "DONE"}),
                     "{malformed jsonl line",
                     json.dumps({"step_index": 2, "type": "ERROR_MESSAGE", "content": "boom"}),

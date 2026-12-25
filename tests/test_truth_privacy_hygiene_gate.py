@@ -81,7 +81,6 @@ NON_MODEL_ARTIFACT_LINES: tuple[str, ...] = (
 EXEMPT_JEV_PATHS: tuple[str, ...] = (
     "scripts/check_public_hygiene.py",
     "tests/test_truth_privacy_hygiene_gate.py",
-    "tests/test_w6_crucible_v310_fixes.py",
     "docs/W24B_ROUTING_ECONOMY.md",
     "docs/ROADMAP.md",
 )

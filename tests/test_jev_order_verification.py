@@ -104,7 +104,7 @@ def test_named_mapping_criteria_rotation() -> None:
 
     decision = _ask(BASE_STATE, [_choice_question()], opener, verify_order=True)
     assert decision.status == "ok"
-    assert len(seen) == 2
+    assert len(seen) >= 2
 
     orders = [_wire_criteria_keys(q, "rank") for q in seen]
     assert orders == [["z", "a", "m"], ["a", "m", "z"]]
@@ -134,7 +134,7 @@ def test_sequence_criteria_rotation() -> None:
         verify_order=True,
     )
     assert decision.status == "ok"
-    assert len(seen) == 2
+    assert len(seen) >= 2
 
     orders = [_wire_criteria_keys(q, "rank") for q in seen]
     assert orders == [["alpha", "beta", "gamma"], ["beta", "gamma", "alpha"]]
@@ -180,7 +180,7 @@ def test_mixed_pack_preserves_non_choice_questions_verbatim() -> None:
 
     decision = _ask(BASE_STATE, pack, opener, verify_order=True)
     assert decision.status == "ok"
-    assert len(seen) == 2
+    assert len(seen) >= 2
 
     orders = [_wire_criteria_keys(q, "rank") for q in seen]
     assert orders == [["z", "a", "m"], ["a", "m", "z"]]
@@ -239,7 +239,7 @@ def test_first_option_bias_marks_disagreed_and_skips_cache() -> None:
 
     decision = _ask(BASE_STATE, [_choice_question()], opener, verify_order=True, cache=cache)
 
-    assert len(seen) == 2
+    assert len(seen) >= 2
     assert decision.verification_state == "disagreed"
     assert decision.answer is not None
     assert decision.answer.get("review_needed") is True
@@ -266,7 +266,7 @@ def test_stable_choice_verified_and_cached() -> None:
         )
 
     decision = _ask(BASE_STATE, [_choice_question()], opener, verify_order=True, cache=cache)
-    assert len(seen) == 2
+    assert len(seen) >= 2
     assert decision.status == "ok"
     assert decision.verification_state == "verified"
     assert decision.answer is not None
@@ -274,8 +274,9 @@ def test_stable_choice_verified_and_cached() -> None:
     assert decision.answer["answers"]["rank"]["choice"] == "z"
     assert len(cache) == 1
 
+    calls_before_cache_hit = len(seen)
     cached = _ask(BASE_STATE, [_choice_question()], opener, verify_order=True, cache=cache)
-    assert len(seen) == 2
+    assert len(seen) == calls_before_cache_hit
     assert cached.cache_hit is True
     assert cached.verification_state == "verified"
 

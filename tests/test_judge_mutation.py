@@ -261,7 +261,7 @@ def test_quorum_ballot_model_family_prefix_grouping() -> None:
 
     homogeneous_pairs = [
         ("gemini-a", "gemini-b"),
-        ("gemini-4-neon-high", "gemini-helium-low"),
+        ("gemini-alpha-high", "gemini-beta-low"),
         ("gpt-5", "gpt-6.3-astra"),
         ("claude-sonnet", "claude-opus"),
     ]
@@ -274,7 +274,7 @@ def test_quorum_ballot_model_family_prefix_grouping() -> None:
         assert "homogeneous_model_panel_rejected" in result.reason
 
     diverse_ballot = QuorumBallot(min_voters=2, require_diverse_models=True)
-    diverse_ballot.cast_vote("v1", "gemini-4-neon-high", "APPROVE")
+    diverse_ballot.cast_vote("v1", "gemini-alpha-high", "APPROVE")
     diverse_ballot.cast_vote("v2", "gpt-5", "APPROVE")
     diverse_result = diverse_ballot.tally()
     assert diverse_result.outcome == BallotOutcome.CONSENSUS

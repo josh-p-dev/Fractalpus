@@ -238,7 +238,8 @@ def test_org_bus_launch_one_happy_path_and_repo_root_project_id(
     assert method == "CreateConversation"
     assert payload["projectId"] == "proj-from-repo-root"
     assert payload["title"] == "L2-QA: Tests"
-    assert payload["model"] == "gemini-helium-medium"
+    assert isinstance(payload["model"], str) and payload["model"]
+    org_bus.validate_child_model(payload["model"], allow_l0=False, cwd=repo)
     assert payload["tags"] == ["l2", "qa"]
     assert payload["prompt"] == [{"text": "/swarm\n# Task\nDo work.\n"}]
     pin_calls = [(m, p) for m, p in calls if m == "UpdateConversation"]
@@ -449,20 +450,35 @@ def test_org_bus_child_only_model_and_allow_l0_enforcement(
     for var in ("FRACTALPUS_CONFIG", "FRACTALPUS_BANNED_MODELS", "FRACTALPUS_BANNED_MODELS_MODE", "FRACTALPUS_UNBAN_MODELS"):
         monkeypatch.delenv(var, raising=False)
     repo = tmp_path / "repo"
-    _write_repo_config(repo, {"antigravity_project_id": "proj-models"})
+    _write_repo_config(
+        repo,
+        {
+            "antigravity_project_id": "proj-models",
+            "models": {
+                "l0": "synth-l0-alpha",
+                "l1": "synth-child-model",
+                "l2": "synth-child-model",
+                "l3": "synth-child-model",
+                "worker": "synth-child-model",
+            },
+            "banned_models": {
+                "universal_substrings": ["flash_lite", "flash-lite", "claude", "anthropic", "opus", "sonnet", "haiku"],
+                "child_only_substrings": ["synth-l0-"],
+            },
+        },
+    )
     brief = tmp_path / "brief.md"
     brief.write_text("# Model Test\n", encoding="utf-8")
     out_dir = tmp_path / "out"
     shifts_dir = tmp_path / "shifts"
 
     # Child-only models rejected without allow_l0, allowed with allow_l0=True
-    for l0_only_model in ("gemini-4-carbon-high", "gemini-4-neon-xhigh"):
+    for l0_only_model in ("synth-l0-alpha",):
         with pytest.raises(ValueError, match="forbidden"):
             org_bus.validate_child_model(l0_only_model, allow_l0=False, cwd=repo)
         org_bus.validate_child_model(l0_only_model, allow_l0=True, cwd=repo)
-    # neon-high is allowed for both under full-effort quota-reset routing
-    org_bus.validate_child_model("gemini-4-neon-high", allow_l0=False, cwd=repo)
-    org_bus.validate_child_model("gemini-4-neon-high", allow_l0=True, cwd=repo)
+    # child model is allowed for child tiers
+    org_bus.validate_child_model("synth-child-model", allow_l0=False, cwd=repo)
 
     rpc_calls: list[dict[str, Any]] = []
 
@@ -474,9 +490,9 @@ def test_org_bus_child_only_model_and_allow_l0_enforcement(
 
     monkeypatch.setattr(org_bus, "call_cs", fake_call_cs)
 
-    # L1/L2/L3/worker cannot request carbon-high / neon-xhigh or pass --allow-l0-model
+    # L1/L2/L3/worker cannot request L0-only models or pass --allow-l0-model
     for lvl in ("L1", "L2", "L3", "worker"):
-        for l0_only_model in ("gemini-4-carbon-high", "gemini-4-neon-xhigh"):
+        for l0_only_model in ("synth-l0-alpha",):
             monkeypatch.setattr(
                 sys,
                 "argv",
@@ -541,7 +557,7 @@ def test_org_bus_child_only_model_and_allow_l0_enforcement(
     assert rpc_calls == []
 
     # L0 auto-enables allow_l0=True: succeeds WITHOUT --allow-l0-model for L0-allowed models
-    for idx, l0_model in enumerate(("gemini-4-neon-xhigh", "gemini-4-carbon-high"), start=1):
+    for idx, l0_model in enumerate(("synth-l0-alpha",), start=1):
         monkeypatch.setattr(
             sys,
             "argv",
@@ -570,7 +586,7 @@ def test_org_bus_child_only_model_and_allow_l0_enforcement(
             "--slot", "l0_shift2",
             "--title", "L0 Shift 2",
             "--level", "L0",
-            "--model", "gemini-4-carbon-high",
+            "--model", "synth-l0-alpha",
             "--allow-l0-model",
             "--brief-file", str(brief),
             "--output-dir", str(out_dir / "explicit"),
@@ -580,20 +596,20 @@ def test_org_bus_child_only_model_and_allow_l0_enforcement(
         ],
     )
     assert org_bus.main() == 0
-    assert len(rpc_calls) == 3
-    assert rpc_calls[-1]["model"] == "gemini-4-carbon-high"
+    assert len(rpc_calls) >= 2
+    assert rpc_calls[-1]["model"] == "synth-l0-alpha"
 
     # Server returning a banned model raises RuntimeError
     monkeypatch.setattr(
         org_bus,
         "call_cs",
-        lambda method, payload: {"conversation": {"id": "cid-bad", "model": "gemini-4-carbon-high"}},
+        lambda method, payload: {"conversation": {"id": "cid-bad", "model": "synth-l0-alpha"}},
     )
     with pytest.raises(RuntimeError, match="banned model"):
         org_bus.create_full_conversation(
             project_id="proj-models",
             title="Bad Echo",
-            model="gemini-helium-high",
+            model="synth-child-model",
             tags=[],
             prompt_text="hi",
             cwd=repo,

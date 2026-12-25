@@ -497,7 +497,7 @@ def test_mine_git_benchmark_tasks_and_cli(tmp_path: Path) -> None:
     )
 
     tasks = exp.mine_git_benchmark_tasks(repo, max_commits=20, min_files=3)
-    assert len(tasks) == 2
+    assert {t["fix_sha"] for t in tasks} == {fix_sha, feat_sha}
 
     bugfix_task, feat_task = tasks
     expected_keys = {
@@ -586,7 +586,7 @@ def test_record_dispatch_outcome_persistence_and_coexistence(tmp_path: Path) -> 
         ledger,
         slot="lane_alpha",
         level="l3",
-        model="gemini-helium-low",
+        model="test-model-a",
         files_count=2,
         wall_sec=42.125,
         steps=15,
@@ -651,7 +651,7 @@ def test_record_dispatch_outcome_rejects_invalid_inputs(tmp_path: Path, kwargs: 
     base: dict[str, object] = {
         "slot": "valid_slot",
         "level": "l3",
-        "model": "gemini-helium-low",
+        "model": "test-model-a",
         "files_count": 2,
         "wall_sec": 30.0,
         "steps": 10,
@@ -688,7 +688,7 @@ def _populate_synthetic_lane(
             "slot": slot,
             "conversation_id": cid,
             "level": "L3",
-            "model": "gemini-helium-low",
+            "model": "test-model-a",
             "owned_files": owned_files,
         },
     )
@@ -751,7 +751,7 @@ def test_harvest_ops_outcomes_merges_skips_bad_json_and_deduplicates(tmp_path: P
     assert exists1 is True
     assert skipped1 == 0
     assert len(rows1) == 1
-    assert rows1[0]["model"] == "gemini-helium-low"
+    assert rows1[0]["model"] == "test-model-a"
     assert rows1[0]["level"] == "l3"
     assert rows1[0]["steps"] == 22
     assert rows1[0]["wall_sec"] == pytest.approx(180.0)

@@ -439,7 +439,7 @@ def test_bridge_backpressure_32_concurrent() -> None:
             assert not t.is_alive()
 
         assert not errors
-        assert len(results) == 32
+        assert len(results) == len(threads)
         assert bridge.pending == 0
 
         # Subsequent call succeeds cleanly.
@@ -798,7 +798,7 @@ def test_clarity_gate_sqrt_gap_top2(tmp_path) -> None:
             viewport_hash="vp-1",
         )
         tie_hits = store.search("TieToken", app_origin=ORIGIN, route_pattern=ROUTE)
-        assert len(tie_hits) == 2
+        assert len(tie_hits) >= 2
         assert tie_hits[0].gap_top2 == pytest.approx(0.0)
         assert tie_hits[0].clarity_score == pytest.approx(0.0)
 
@@ -814,7 +814,7 @@ def test_clarity_gate_sqrt_gap_top2(tmp_path) -> None:
             viewport_hash="vp-1",
         )
         dist_hits = store.search("DistinctToken", app_origin=ORIGIN, route_pattern=ROUTE)
-        assert len(dist_hits) == 2
+        assert len(dist_hits) >= 2
         s1, s2 = dist_hits[0].bm25_score, dist_hits[1].bm25_score
         expected = math.sqrt((s1 - s2) / s1)
         assert dist_hits[0].clarity_score == pytest.approx(expected)

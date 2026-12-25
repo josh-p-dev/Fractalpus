@@ -147,7 +147,7 @@ def test_cmd_launch_one_warns_sniper_fast_path_for_concrete_l2_globs(
     )
     with (
         patch.object(org_bus, "resolve_project_id", return_value="test-proj"),
-        patch.object(org_bus, "create_full_conversation", return_value=({"id": "cid-l2-1"}, "gemini-helium-medium")),
+        patch.object(org_bus, "create_full_conversation", return_value=({"id": "cid-l2-1"}, "model-alpha")),
         patch.object(org_bus, "_patch_written_shift_cards"),
     ):
         rc = org_bus.cmd_launch_one(args)
@@ -169,7 +169,7 @@ def test_cmd_launch_one_no_sniper_warning_with_wildcard_glob(
     )
     with (
         patch.object(org_bus, "resolve_project_id", return_value="test-proj"),
-        patch.object(org_bus, "create_full_conversation", return_value=({"id": "cid-l2-1"}, "gemini-helium-medium")),
+        patch.object(org_bus, "create_full_conversation", return_value=({"id": "cid-l2-1"}, "model-alpha")),
         patch.object(org_bus, "_patch_written_shift_cards"),
     ):
         rc = org_bus.cmd_launch_one(args)

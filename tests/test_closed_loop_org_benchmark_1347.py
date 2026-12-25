@@ -60,7 +60,7 @@ def test_run_single_fails_on_explicit_missing_scar_pack(tmp_path: Path) -> None:
             bench.REPO_ROOT,
             waves=1,
             budget_cap_usd=10.0,
-            model_label="gemini-helium-low",
+            model_label="test-model-a",
             scar_pack_path=missing,
         )
 
@@ -69,7 +69,7 @@ def test_render_markdown_uses_dynamic_scar_count() -> None:
     payload = {
         "mode": "head_to_head_comparison",
         "timestamp_utc": "2026-12-22T00:00:00Z",
-        "model_label": "gemini-helium-low",
+        "model_label": "test-model-a",
         "waves": 1,
         "budget_cap_usd": 10.0,
         "honesty_note": "unit_verified",

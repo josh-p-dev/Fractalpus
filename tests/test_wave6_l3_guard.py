@@ -868,17 +868,19 @@ class TestPcpRecoveryAnchoredCompactionTrail:
         assert len(trail_section) < 800, f"Compaction trail >= 800 chars: {len(trail_section)}"
 
         state1 = _read_pcp_state(art)
+        expected_touched = [f"src/mod_{i:02d}.py" for i in range(4, 18)] + ["src/mod_00.py"]
         touched = state1["touched_files"]
-        assert len(touched) == 15, touched
+        assert len(touched) == len(expected_touched), touched
         assert touched[-1] == "src/mod_00.py", touched  # re-edited via apply_patch -> MRU tail
-        assert len(set(touched)) == 15  # strictly deduped
+        assert len(set(touched)) == len(touched)  # strictly deduped
         assert "src/mod_01.py" not in touched
         assert "src/mod_03.py" not in touched
         assert "src/mod_04.py" in touched
 
+        expected_nonzero = [ec for ec in exit_codes if ec != 0][-5:]
         failures = state1["recent_failures"]
-        assert len(failures) == 5, failures
-        assert [f["exit_code"] for f in failures] == [2, 3, 5, 6, 7], failures
+        assert len(failures) == len(expected_nonzero), failures
+        assert [f["exit_code"] for f in failures] == expected_nonzero, failures
         assert all(f["exit_code"] != 0 for f in failures)
         assert all("test_trail_03.py" not in f["cmd"] for f in failures)
 

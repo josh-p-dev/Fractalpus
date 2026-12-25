@@ -340,7 +340,7 @@ def test_p1_a4_models_set_merges_env_plugin_and_user_bans(tmp_path: Path) -> Non
     )
     target_cfg = tmp_path / "repo_fractalpus.json"
     initial = {
-        "models": {"l1": "gemini-4-neon-medium"},
+        "models": {"l1": "synth-model-l1"},
         "banned_models": {"universal_substrings": []},
     }
     target_cfg.write_text(json.dumps(initial), encoding="utf-8")

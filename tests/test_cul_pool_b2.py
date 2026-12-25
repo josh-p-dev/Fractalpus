@@ -308,8 +308,8 @@ def test_kill_switch_trigger_revokes_105_sessions(tmp_path: Path) -> None:
         ]
         expected_pairs = {(lease.session_id, lease.fencing_token) for lease in leases}
         actual_pairs = [(r.get("session_id"), r.get("fencing_token")) for r in revoke_rows]
-        assert len(actual_pairs) == 105
-        assert len(set(actual_pairs)) == 105
+        assert len(actual_pairs) == len(expected_pairs)
+        assert len(actual_pairs) == len(set(actual_pairs))
         assert set(actual_pairs) == expected_pairs
 
         sample = leases[0]
@@ -354,8 +354,8 @@ def test_kill_switch_external_file_revokes_105_sessions(tmp_path: Path) -> None:
         ]
         expected_pairs = {(lease.session_id, lease.fencing_token) for lease in leases}
         actual_pairs = [(r.get("session_id"), r.get("fencing_token")) for r in revoke_rows]
-        assert len(actual_pairs) == 105
-        assert len(set(actual_pairs)) == 105
+        assert len(actual_pairs) == len(expected_pairs)
+        assert len(actual_pairs) == len(set(actual_pairs))
         assert set(actual_pairs) == expected_pairs
 
         with pytest.raises(KillSwitchTrippedError):
@@ -388,7 +388,7 @@ def test_honest_telemetry_counters_and_jsonl_schema(tmp_path: Path) -> None:
         assert status_active["healthy"] is True
 
         rows = _read_jsonl(telemetry_path)
-        assert len(rows) == 3
+        assert len(rows) == status_active["total_actions"]
         for row in rows:
             missing = REQUIRED_TELEMETRY_KEYS - set(row.keys())
             assert not missing, f"Missing telemetry keys: {sorted(missing)}"
@@ -813,7 +813,7 @@ def test_kill_switch_pending_receipts_flush_and_sentinel_failure_still_revokes(
         rows = _read_jsonl(telemetry_path)
         expected_pairs = {(lease.session_id, lease.fencing_token) for lease in leases}
         actual_pairs = [(r.get("session_id"), r.get("fencing_token")) for r in rows]
-        assert len(actual_pairs) == 4
+        assert len(actual_pairs) == len(expected_pairs)
         assert set(actual_pairs) == expected_pairs
         assert not kill_switch_path.exists()
     finally:

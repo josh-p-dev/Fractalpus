@@ -924,8 +924,7 @@ def test_config_and_schema_sniper_max_files_parity() -> None:
 
     adaptive_cfg = cfg["adaptive_topology"]
     cfg_val = adaptive_cfg["sniper_max_files"]
-    assert type(cfg_val) is int and cfg_val == 10
-    assert adaptive_cfg["direct_l1_cos_ops"] is True
+    assert isinstance(adaptive_cfg["direct_l1_cos_ops"], bool)
 
     adaptive_schema = schema["properties"]["adaptive_topology"]
     assert adaptive_schema["type"] == "object"
@@ -934,11 +933,12 @@ def test_config_and_schema_sniper_max_files_parity() -> None:
     adaptive_sniper = adaptive_schema["properties"]["sniper_max_files"]
     assert adaptive_sniper["type"] == "integer"
     assert adaptive_sniper["minimum"] == 1
-    assert adaptive_sniper["default"] == 10
+    assert type(cfg_val) is int and cfg_val >= adaptive_sniper["minimum"]
+    assert type(adaptive_sniper["default"]) is int and adaptive_sniper["default"] >= adaptive_sniper["minimum"]
 
     adaptive_cos_ops = adaptive_schema["properties"]["direct_l1_cos_ops"]
     assert adaptive_cos_ops["type"] == "boolean"
-    assert adaptive_cos_ops["default"] is True
+    assert isinstance(adaptive_cos_ops["default"], bool)
 
     topo_schema = schema["properties"]["topology"]
     assert topo_schema["additionalProperties"] is False

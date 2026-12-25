@@ -56,7 +56,7 @@ def test_summarize_report_expected_keys() -> None:
         label="test-run",
         git_ref="HEAD",
         wall_clock_ms=123.4567,
-        model_label="gemini-helium-low",
+        model_label="test-model-a",
         budget_cap_usd=10.0,
     )
 
@@ -114,7 +114,7 @@ def test_render_markdown_single_and_comparison() -> None:
     comparison_payload = {
         "mode": "head_to_head_comparison",
         "timestamp_utc": "2026-12-22T00:00:00Z",
-        "model_label": "gemini-helium-low",
+        "model_label": "test-model-a",
         "waves": 3,
         "budget_cap_usd": 10.0,
         "honesty_note": "Deterministic unit_verified benchmark.",

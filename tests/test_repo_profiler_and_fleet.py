@@ -626,7 +626,7 @@ class TestFleetRegistry:
         migrations.register_fleet_repo(r2, name="service", registry_path=reg)
         amb = migrations.remove_fleet_repo("SERVICE", registry_path=reg)
         assert amb["removed"] is False
-        assert len(migrations.list_fleet_repos(registry_path=reg)["repos"]) == 2
+        assert {e["name"] for e in migrations.list_fleet_repos(registry_path=reg)["repos"]} == {"Service", "service"}
 
         # Exact name match resolves cleanly
         exact = migrations.remove_fleet_repo("Service", registry_path=reg)
@@ -1011,22 +1011,22 @@ class TestPackagingAndConfig:
     def test_resolve_model_role_override_and_bans(self) -> None:
         cfg = {
             "models": {
-                "l0": "gemini-4-neon-high",
-                "l1": "gemini-4-neon-medium",
-                "l2": "gemini-helium-high",
-                "worker": "gemini-helium-medium",
-                "subagent": "gemini-helium-medium",
-                "aliases": {"cheap": "gemini-helium-low"},
+                "l0": "model-l0",
+                "l1": "model-l1",
+                "l2": "model-l2",
+                "worker": "model-worker",
+                "subagent": "model-subagent",
+                "aliases": {"cheap": "model-cheap"},
                 "role_overrides": {
                     "chief_of_staff": "worker",
                     "researcher": "cheap",
-                    "banned_child": "gemini-4-neon-high",
+                    "banned_child": "model-l0",
                     "banned_univ": "claude-sonnet",
                 },
             },
             "banned_models": {
                 "universal_substrings": ["claude", "carbon", "flash-lite"],
-                "child_only_substrings": ["neon-high"],
+                "child_only_substrings": ["model-l0"],
             },
             "routing": {
                 "mode": "balanced",
@@ -1036,26 +1036,26 @@ class TestPackagingAndConfig:
         }
 
         # Tier alias resolves cleanly to worker tier
-        assert config_loader.resolve_model("l1", role="chief_of_staff", cfg=cfg) == "gemini-helium-medium"
+        assert config_loader.resolve_model("l1", role="chief_of_staff", cfg=cfg) == "model-worker"
         # Model alias resolves cleanly
-        assert config_loader.resolve_model("l1", role="researcher", cfg=cfg) == "gemini-helium-low"
+        assert config_loader.resolve_model("l1", role="researcher", cfg=cfg) == "model-cheap"
         # Explicit model always wins over role_overrides
         assert (
-            config_loader.resolve_model("l1", explicit="gemini-helium-high", role="chief_of_staff", cfg=cfg)
-            == "gemini-helium-high"
+            config_loader.resolve_model("l1", explicit="model-explicit", role="chief_of_staff", cfg=cfg)
+            == "model-explicit"
         )
         # Child-banned role override is rejected below L0, falling back to tier model
-        assert config_loader.resolve_model("l1", role="banned_child", cfg=cfg) == "gemini-4-neon-medium"
+        assert config_loader.resolve_model("l1", role="banned_child", cfg=cfg) == "model-l1"
         # Universally banned role override is rejected even at L0
-        assert config_loader.resolve_model("l0", role="banned_univ", cfg=cfg) == "gemini-4-neon-high"
+        assert config_loader.resolve_model("l0", role="banned_univ", cfg=cfg) == "model-l0"
         # Backward-compatible callers without role continue to return tier model
-        assert config_loader.resolve_model("l1", cfg=cfg) == "gemini-4-neon-medium"
+        assert config_loader.resolve_model("l1", cfg=cfg) == "model-l1"
         # Respect routing.respect_role_overrides = False
         cfg_no_override = json.loads(json.dumps(cfg))
         cfg_no_override["routing"]["respect_role_overrides"] = False
         assert (
             config_loader.resolve_model("l1", role="chief_of_staff", cfg=cfg_no_override)
-            == "gemini-4-neon-medium"
+            == "model-l1"
         )
 
     def test_resolve_plugin_root_env_and_wheel_fallback(

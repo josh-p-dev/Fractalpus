@@ -56,12 +56,12 @@ def _canonical_full_effort_config() -> dict[str, Any]:
     return {
         "schema_version": "1.0",
         "models": {
-            "l0": "gemini-4-neon-high",
-            "l1": "gemini-4-neon-medium",
-            "l2": "gemini-helium-high",
-            "l3": "gemini-helium-medium",
-            "worker": "gemini-helium-medium",
-            "subagent": "gemini-helium-medium",
+            "l0": "synth-l0",
+            "l1": "synth-l1",
+            "l2": "synth-l2",
+            "l3": "synth-l3",
+            "worker": "synth-worker",
+            "subagent": "synth-subagent",
         },
         "banned_models": {
             "mode": "merge",
@@ -69,17 +69,17 @@ def _canonical_full_effort_config() -> dict[str, Any]:
             "child_only_substrings": ["child-bad"],
             "unban_substrings": [],
             "child_only_unban_substrings": [],
-            "allow_overrides": ["gemini-4-neon-high"],
+            "allow_overrides": ["synth-l0"],
         },
         "gears": {
             "full-effort": {
                 "rank": 50,
                 "models": {
-                    "l0": ["gemini-4-neon-high"],
-                    "l1": ["gemini-4-neon-medium"],
-                    "l2": ["gemini-helium-high"],
-                    "l3": ["gemini-helium-medium"],
-                    "worker": ["gemini-helium-medium"],
+                    "l0": ["synth-l0"],
+                    "l1": ["synth-l1"],
+                    "l2": ["synth-l2"],
+                    "l3": ["synth-l3"],
+                    "worker": ["synth-worker"],
                 },
                 "ratios": {
                     "high": 1.0,
@@ -328,31 +328,31 @@ def test_allow_overrides_exact_slug_and_alias_case_insensitive(
         {
             "models": {
                 "aliases": {
-                    "neon-fast": "gemini-4-neon-high",
+                    "synth-fast": "synth-alpha-high",
                 }
             },
             "banned_models": {
-                "universal_substrings": ["neon"],
-                "allow_overrides": ["GEMINI-4-NEON-HIGH"],
+                "universal_substrings": ["synth-alpha"],
+                "allow_overrides": ["SYNTH-ALPHA-HIGH"],
             },
         },
     )
     cfg = config_loader.load_config(cwd=isolated_env["repo"], plugin_root=plugin)
 
     # Exempt by exact slug (case-insensitive)
-    banned, reason = config_loader.is_model_banned("gemini-4-neon-high", cfg=cfg)
+    banned, reason = config_loader.is_model_banned("synth-alpha-high", cfg=cfg)
     assert banned is False
     assert reason is None
 
     # Exempt via canonical alias
-    banned_alias, reason_alias = config_loader.is_model_banned("neon-fast", cfg=cfg)
+    banned_alias, reason_alias = config_loader.is_model_banned("synth-fast", cfg=cfg)
     assert banned_alias is False
     assert reason_alias is None
 
     # Controlled negative: banned model NOT in allow_overrides is still rejected
-    banned_other, reason_other = config_loader.is_model_banned("gemini-4-neon-low", cfg=cfg)
+    banned_other, reason_other = config_loader.is_model_banned("synth-alpha-low", cfg=cfg)
     assert banned_other is True
-    assert reason_other == "neon"
+    assert reason_other == "synth-alpha"
 
 
 # ---------------------------------------------------------------------------

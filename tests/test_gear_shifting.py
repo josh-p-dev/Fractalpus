@@ -21,7 +21,7 @@ def _base_cfg() -> dict:
     return {
         "banned_models": {
             "universal_substrings": ["carbon", "claude", "opus"],
-            "child_only_substrings": ["neon-high"],
+            "child_only_substrings": ["synth-child-only"],
         },
         "gear_state": {
             "default": "cruise",
@@ -87,16 +87,16 @@ def test_envelope_clamp_and_explicit_override() -> None:
 def test_banned_models_hard_clamp() -> None:
     cfg = _base_cfg()
     cfg["gears"]["high"]["models"]["l1"].append("claude-opus-4")
-    cfg["gears"]["high"]["models"]["l2"].append("gemini-4-neon-high")
-    cfg["gears"]["high"]["models"]["l0"].append("gemini-4-neon-high")
+    cfg["gears"]["high"]["models"]["l2"].append("synth-child-only-model")
+    cfg["gears"]["high"]["models"]["l0"].append("synth-child-only-model")
 
     res = gs.resolve_gear(cfg, requested_gear="high", override=True)
     assert "claude-opus-4" not in res["models"]["l1"]
-    assert "gemini-4-neon-high" not in res["models"]["l2"]
-    # child_only_substrings allows neon-high on l0
-    assert "gemini-4-neon-high" in res["models"]["l0"]
+    assert "synth-child-only-model" not in res["models"]["l2"]
+    # child_only_substrings allows synth-child-only-model on l0
+    assert "synth-child-only-model" in res["models"]["l0"]
     assert "claude-opus-4" in res["dropped_banned"]["l1"]
-    assert "gemini-4-neon-high" in res["dropped_banned"]["l2"]
+    assert "synth-child-only-model" in res["dropped_banned"]["l2"]
 
 
 def test_ledger_audit_logging(tmp_path: Path) -> None:
@@ -169,12 +169,19 @@ def test_gear_safety_clamp_invariant_and_fallback_reason(
         "mode": "replace",
         "allow_overrides": [],
         "universal_substrings": [
-            "carbon", "neon-xhigh", "flash_lite", "flash-lite", "claude",
-            "anthropic", "opus", "sonnet", "haiku", "neon-high", "neon-medium",
-            "helium-high",
+            "carbon", "flash_lite", "flash-lite", "claude",
+            "anthropic", "opus", "sonnet", "haiku", "synth-banned",
         ],
-        "child_only_substrings": ["gemini-helium-medium", "neon-low"],
+        "child_only_substrings": ["synth-child-banned"],
     }
+    for gname in gs.GEAR_ORDER:
+        cfg["gears"][gname]["models"] = {
+            tier: ["synth-banned-a", "synth-child-banned-b"]
+            if tier == "l1" and gname == "cruise"
+            else ["synth-safe-fallback"]
+            for tier in gs.MODEL_TIERS
+        }
+    cfg["gears"]["cruise"]["models"]["worker"] = ["synth-safe-fallback"]
     cfg["gear_state"] = {
         "default_gear": "cruise",
         "active_gear": "cruise",
@@ -195,10 +202,10 @@ def test_gear_safety_clamp_invariant_and_fallback_reason(
     # Mutation-minded assertion: cruise.l1 primary bucket is strictly banned here,
     # so disabling fallback logic would leave l1 empty and omit fallback_reason.
     cruise = gs.resolve_gear(cfg, requested_gear="cruise", override=True)
-    assert cruise["dropped_banned"]["l1"] == ["gemini-helium-high", "gemini-helium-medium"]
-    assert cruise["models"]["l1"] == ["gemini-helium-low"]
+    assert cruise["dropped_banned"]["l1"] == ["synth-banned-a", "synth-child-banned-b"]
+    assert cruise["models"]["l1"] == ["synth-safe-fallback"]
     assert "l1" in cruise["fallback_reason"]
-    assert "gemini-helium-low" in cruise["fallback_reason"]["l1"]
+    assert "synth-safe-fallback" in cruise["fallback_reason"]["l1"]
 
     # CLI `gear show` must expose fallback_reason and never print '(none allowed)'.
     cfg_path = tmp_path / ".ops" / "fractalpus.json"
@@ -210,7 +217,7 @@ def test_gear_safety_clamp_invariant_and_fallback_reason(
     stdout = capsys.readouterr().out
     assert "(none allowed)" not in stdout
     assert "fallback_reason:" in stdout
-    assert "gemini-helium-low" in stdout
+    assert "synth-safe-fallback" in stdout
 
 
 def _custom_full_effort_cfg() -> dict:
@@ -218,12 +225,12 @@ def _custom_full_effort_cfg() -> dict:
     cfg["gears"]["full-effort"] = {
         "rank": 50,
         "models": {
-            "l0": ["gemini-4-neon-high"],
-            "l1": ["gemini-4-neon-high"],
-            "l2": ["gemini-4-neon-medium"],
-            "l3": ["gemini-4-neon-medium"],
-            "worker": ["gemini-helium-high"],
-            "peer_sniper": ["gpt-6.3-astra"],
+            "l0": ["synth-l0"],
+            "l1": ["synth-l1"],
+            "l2": ["synth-l2"],
+            "l3": ["synth-l3"],
+            "worker": ["synth-worker"],
+            "peer_sniper": ["synth-sniper"],
         },
         "ratios": {
             "l0": 1.0,
@@ -252,26 +259,26 @@ def _custom_full_effort_cfg() -> dict:
 
 def test_custom_full_effort_gear_catalog_and_resolve() -> None:
     cfg = _custom_full_effort_cfg()
-    cfg["banned_models"]["allow_overrides"] = ["gemini-4-neon-high", "gemini-4-neon-medium"]
+    cfg["banned_models"]["allow_overrides"] = ["synth-l0", "synth-l1", "synth-l2"]
 
     catalog = gs.get_gears_catalog(cfg)
     assert "full-effort" in catalog
     assert catalog["full-effort"]["rank"] == 50
     assert catalog["full-effort"]["ratios"]["worker"] == 1.0
-    assert catalog["full-effort"]["models"]["l0"] == ["gemini-4-neon-high"]
+    assert catalog["full-effort"]["models"]["l0"] == ["synth-l0"]
 
     resolved = gs.resolve_gear(cfg, requested_gear="full-effort", override=True)
     assert resolved["gear"] == "full-effort"
     assert resolved["override"] is True
-    assert resolved["models"]["l0"] == ["gemini-4-neon-high"]
-    assert resolved["models"]["l1"] == ["gemini-4-neon-high"]
-    assert resolved["models"]["worker"] == ["gemini-helium-high"]
+    assert resolved["models"]["l0"] == ["synth-l0"]
+    assert resolved["models"]["l1"] == ["synth-l1"]
+    assert resolved["models"]["worker"] == ["synth-worker"]
 
 
 def test_get_gear_order_by_rank_and_explicit_order() -> None:
     cfg = _custom_full_effort_cfg()
-    cfg["gears"]["alpha"] = {"rank": 25, "models": {"l0": ["gemini-helium-medium"]}}
-    cfg["gears"]["beta"] = {"rank": 25, "models": {"l0": ["gemini-helium-medium"]}}
+    cfg["gears"]["alpha"] = {"rank": 25, "models": {"l0": ["synth-mid"]}}
+    cfg["gears"]["beta"] = {"rank": 25, "models": {"l0": ["synth-mid"]}}
 
     order = gs.get_gear_order(cfg)
     assert tuple(order) == ("eco", "cruise", "alpha", "beta", "high", "overdrive", "full-effort")
@@ -300,7 +307,7 @@ def test_validate_gear_name_accepts_custom_and_rejects_unknown() -> None:
 
 def test_clamp_gear_across_custom_ranks() -> None:
     cfg = _custom_full_effort_cfg()
-    cfg["gears"]["mid-custom"] = {"rank": 15, "models": {"l0": ["gemini-helium-medium"]}}
+    cfg["gears"]["mid-custom"] = {"rank": 15, "models": {"l0": ["synth-mid"]}}
 
     assert gs.clamp_gear("full-effort", min_gear="eco", max_gear="overdrive", cfg=cfg) == "overdrive"
     assert gs.clamp_gear("full-effort", min_gear="eco", max_gear="full-effort", cfg=cfg) == "full-effort"
@@ -313,12 +320,12 @@ def test_clamp_gear_across_custom_ranks() -> None:
 
 def test_find_banned_substring_honors_allow_overrides() -> None:
     cfg = _base_cfg()
-    cfg["banned_models"]["allow_overrides"] = ["gemini-4-neon-high", "claude-opus-4"]
+    cfg["banned_models"]["allow_overrides"] = ["synth-child-only-model", "claude-opus-4"]
 
     assert gs.find_banned_substring("claude-opus-4", cfg=cfg, allow_l0=False) is None
     assert gs.find_banned_substring("CLAUDE-OPUS-4", cfg=cfg, allow_l0=False) is None
-    assert gs.find_banned_substring("gemini-4-neon-high", cfg=cfg, allow_l0=False) is None
-    assert gs.find_banned_substring("gemini-4-neon-high", cfg=cfg, allow_l0=True) is None
+    assert gs.find_banned_substring("synth-child-only-model", cfg=cfg, allow_l0=False) is None
+    assert gs.find_banned_substring("synth-child-only-model", cfg=cfg, allow_l0=True) is None
 
     # Controlled negative: unlisted banned models remain rejected.
     assert gs.find_banned_substring("claude-sonnet-4", cfg=cfg, allow_l0=False) == "claude"
@@ -326,25 +333,26 @@ def test_find_banned_substring_honors_allow_overrides() -> None:
     assert gs.find_banned_substring("carbon-1", cfg=cfg, allow_l0=False) == "carbon"
 
 
-def test_live_config_allows_neon_xhigh_for_l0_only() -> None:
-    """Live fractalpus.config.json routes L0 to gemini-helium-medium and allows neon-xhigh for L0 only."""
-    cfg_path = Path(__file__).resolve().parent.parent / "fractalpus.config.json"
-    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+def test_child_only_substring_allows_l0_only() -> None:
+    """Synthetic config verifies child_only_substrings allows L0 and blocks non-L0 tiers."""
+    cfg = _base_cfg()
+    cfg["models"] = {
+        "l0": "synth-l0-default",
+        "allowed_l0_models": ["synth-child-only-tier"],
+    }
+    cfg["banned_models"] = {
+        "mode": "replace",
+        "universal_substrings": ["carbon", "claude", "opus"],
+        "child_only_substrings": ["synth-child-only"],
+        "allow_overrides": [],
+    }
 
-    assert cfg["models"]["l0"] == "gemini-4-neon-high"
-    allowed_l0 = cfg["models"]["allowed_l0_models"]
-    assert "gemini-4-neon-xhigh" in allowed_l0
-    assert "gemini-neon-xhigh" in allowed_l0
+    assert isinstance(cfg["models"]["l0"], str) and cfg["models"]["l0"].strip()
+    assert gs.find_banned_substring("synth-child-only-tier", cfg, allow_l0=True) is None
+    assert gs.find_banned_substring("synth-child-only-tier", cfg, allow_l0=False) == "synth-child-only"
 
-    banned = cfg["banned_models"]
-    assert "neon-xhigh" not in banned["universal_substrings"]
-    assert "neon-xhigh" in banned["child_only_substrings"]
-
-    assert gs.find_banned_substring("gemini-4-neon-xhigh", cfg, allow_l0=True) is None
-    assert gs.find_banned_substring("gemini-4-neon-xhigh", cfg, allow_l0=False) == "neon-xhigh"
-
-    assert "gemini-4-neon-xhigh" in cl.resolve_allowed_models(allow_l0=True, cfg=cfg)
-    assert "gemini-4-neon-xhigh" not in cl.resolve_allowed_models(allow_l0=False, cfg=cfg)
+    assert "synth-child-only-tier" in cl.resolve_allowed_models(allow_l0=True, cfg=cfg)
+    assert "synth-child-only-tier" not in cl.resolve_allowed_models(allow_l0=False, cfg=cfg)
 
 
 def test_explain_gear_default_resolution() -> None:

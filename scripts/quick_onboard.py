@@ -208,7 +208,7 @@ def _run_contention_radar(
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Lazily run contention radar scan without disk writes or ``sys.path`` mutation."""
     try:
-        from concurrent.futures import ThreadPoolExecutor
+        import threading
         from fractalpus.architect.contention_radar import (
             format_scan_summary,
             scan_contention,
@@ -216,15 +216,25 @@ def _run_contention_radar(
     except Exception:
         return None, None
 
-    pool = ThreadPoolExecutor(max_workers=1)
-    try:
-        future = pool.submit(scan_contention, repo_path, top_n=top_n)
-        report = future.result(timeout=timeout_s)
-    except Exception:
-        return None, None
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+    holder: dict[str, Any] = {}
 
+    def _worker() -> None:
+        try:
+            holder["report"] = scan_contention(repo_path, top_n=top_n)
+        except Exception:
+            holder["report"] = None
+
+    thread = threading.Thread(
+        target=_worker,
+        name="fractalpus-contention-radar",
+        daemon=True,
+    )
+    thread.start()
+    thread.join(timeout=timeout_s)
+    if thread.is_alive():
+        return None, None
+
+    report = holder.get("report")
     if not isinstance(report, dict):
         return None, None
 

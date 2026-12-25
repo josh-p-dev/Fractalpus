@@ -1091,15 +1091,27 @@ def _run_contention_radar(
 ) -> dict[str, Any] | None:
     """Lazily run contention radar scan with zero crashes, <5s guard, and zero disk writes."""
     try:
-        from concurrent.futures import ThreadPoolExecutor
+        import threading
         from fractalpus.architect.contention_radar import scan_contention
 
-        pool = ThreadPoolExecutor(max_workers=1)
-        try:
-            future = pool.submit(scan_contention, repo_path, top_n=top_n)
-            result = future.result(timeout=timeout_s)
-        finally:
-            pool.shutdown(wait=False, cancel_futures=True)
+        holder: dict[str, Any] = {}
+
+        def _worker() -> None:
+            try:
+                holder["result"] = scan_contention(repo_path, top_n=top_n)
+            except Exception:
+                holder["result"] = None
+
+        thread = threading.Thread(
+            target=_worker,
+            name="fractalpus-contention-radar",
+            daemon=True,
+        )
+        thread.start()
+        thread.join(timeout=timeout_s)
+        if thread.is_alive():
+            return None
+        result = holder.get("result")
         return result if isinstance(result, dict) else None
     except Exception:
         return None

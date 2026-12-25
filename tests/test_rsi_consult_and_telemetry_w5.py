@@ -651,6 +651,170 @@ class TestRsiConsultIssue1583:
         assert len(res["prompt_block"]) <= MAX_TOTAL_CHARS
         assert res["chars"] == len(res["prompt_block"])
 
+    def test_enrich_launch_brief_skips_duplicate_scars_but_keeps_skills_and_prior_art(
+        self, tmp_path: Path
+    ) -> None:
+        from fractalpus.rsi.consult import enrich_launch_brief
+
+        ops_dir = tmp_path / ".ops"
+        _write_jsonl(
+            ops_dir / "graveyard.jsonl",
+            [
+                {
+                    "id": "scar-dup-01",
+                    "title": "Avoid duplicate scar injection",
+                    "status": "active",
+                    "tags": ["dedupcheck"],
+                }
+            ],
+        )
+        _write_json(
+            ops_dir / "smartscripts" / "capability_index.json",
+            {
+                "skills": [
+                    {
+                        "skill_id": "dedup-skill",
+                        "workflow_name": "DedupCheck Workflow",
+                        "script_filename": "dedup_run.py",
+                        "tags": ["dedupcheck"],
+                        "health_state": "healthy",
+                    }
+                ]
+            },
+        )
+        _write_raw(tmp_path / "pcp" / "dedupcheck_guide.md", "# Prior Art\n")
+
+        brief_with_scars = (
+            "Task brief for dedupcheck.\n\n"
+            "## Relevant Graveyard Scars (receipt_verified)\n"
+            "- [scar-dup-01] Existing scar\n"
+        )
+        enriched = enrich_launch_brief(
+            repo_root=tmp_path,
+            ops_dir=ops_dir,
+            slot="s-dedup",
+            level="L3",
+            role="worker",
+            owned_globs=("fractalpus/*.py",),
+            tags=("dedupcheck",),
+            brief_text=brief_with_scars,
+            wave_id="w5-dedup",
+        )
+        assert "### Active Scars" not in enriched
+        assert "### SmartScripts" in enriched
+        assert "dedup-skill" in enriched
+        assert "### Prior Art" in enriched
+        assert "pcp/dedupcheck_guide.md" in enriched
+
+        brief_without_scars = "Task brief for dedupcheck without scars."
+        enriched_plain = enrich_launch_brief(
+            repo_root=tmp_path,
+            ops_dir=ops_dir,
+            slot="s-dedup",
+            level="L3",
+            role="worker",
+            owned_globs=("fractalpus/*.py",),
+            tags=("dedupcheck",),
+            brief_text=brief_without_scars,
+            wave_id="w5-dedup",
+        )
+        assert "### Active Scars" in enriched_plain
+        assert "scar-dup-01" in enriched_plain
+
+    def test_is_active_scar_excludes_unverified_superseded_and_invalid_entries(
+        self, tmp_path: Path
+    ) -> None:
+        from fractalpus.rsi.consult import _is_active_scar, consult_context
+
+        assert _is_active_scar({"id": "s-ok", "status": "active"}) is True
+        assert (
+            _is_active_scar(
+                {"id": "s-unver", "status": "active", "trust_tier": "unverified_note"}
+            )
+            is False
+        )
+        assert (
+            _is_active_scar(
+                {"id": "s-noreceipt", "status": "active", "receipt_verified": False}
+            )
+            is False
+        )
+        assert (
+            _is_active_scar(
+                {"id": "s-sup", "status": "active", "superseded_by": "scar-next"}
+            )
+            is False
+        )
+        assert (
+            _is_active_scar(
+                {
+                    "id": "s-inv",
+                    "status": "active",
+                    "invalid_at": "2026-12-20T00:00:00Z",
+                }
+            )
+            is False
+        )
+
+        ops_dir = tmp_path / ".ops"
+        _write_jsonl(
+            ops_dir / "graveyard.jsonl",
+            [
+                {
+                    "id": "scar-verified-keep",
+                    "title": "Keep active verified scar",
+                    "status": "active",
+                    "trust_tier": "receipt_verified",
+                    "receipt_verified": True,
+                    "tags": ["scarfilter"],
+                },
+                {
+                    "id": "scar-unverified-note",
+                    "title": "Exclude unverified note",
+                    "status": "active",
+                    "trust_tier": "unverified_note",
+                    "tags": ["scarfilter"],
+                },
+                {
+                    "id": "scar-receipt-false",
+                    "title": "Exclude receipt_verified false",
+                    "status": "active",
+                    "receipt_verified": False,
+                    "tags": ["scarfilter"],
+                },
+                {
+                    "id": "scar-superseded",
+                    "title": "Exclude superseded scar",
+                    "status": "active",
+                    "superseded_by": "scar-verified-keep",
+                    "tags": ["scarfilter"],
+                },
+                {
+                    "id": "scar-invalid-at",
+                    "title": "Exclude invalid_at scar",
+                    "status": "active",
+                    "invalid_at": "2026-12-20T00:00:00Z",
+                    "tags": ["scarfilter"],
+                },
+            ],
+        )
+        res = consult_context(
+            repo_root=tmp_path,
+            ops_dir=ops_dir,
+            tags=("scarfilter",),
+            brief_text="Run scarfilter check",
+            use_cache=False,
+        )
+        block = res["prompt_block"]
+        assert "scar-verified-keep" in block
+        for excluded in (
+            "scar-unverified-note",
+            "scar-receipt-false",
+            "scar-superseded",
+            "scar-invalid-at",
+        ):
+            assert excluded not in block
+
 
 # ---------------------------------------------------------------------------
 # 2. harvest_wave (fractalpus/rsi/harvest.py) — Issue #1583

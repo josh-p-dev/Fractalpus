@@ -199,6 +199,15 @@ def _resolve_skill_manifest_path(
 def _is_active_scar(entry: dict[str, Any]) -> bool:
     if entry.get("active") is False:
         return False
+    if entry.get("receipt_verified") is False:
+        return False
+    trust_tier = str(entry.get("trust_tier") or "").strip().lower()
+    if trust_tier == "unverified_note":
+        return False
+    if str(entry.get("superseded_by") or "").strip():
+        return False
+    if str(entry.get("invalid_at") or "").strip():
+        return False
     status = str(entry.get("status") or entry.get("state") or "active").strip().lower()
     return status not in _INACTIVE_SCAR_STATES
 
@@ -827,6 +836,7 @@ def consult_context(
     budget_ms: float = DEFAULT_BUDGET_MS,
     cache_ttl_s: float = DEFAULT_CACHE_TTL_S,
     use_cache: bool = True,
+    include_scars: bool = True,
 ) -> dict[str, Any]:
     """Build a bounded, wave-cached pre-flight context block. Fail-open."""
     t0 = time.monotonic()
@@ -850,6 +860,7 @@ def consult_context(
                 "tags": sorted(tags_list),
                 "brief_text": brief_text,
                 "max_chars": effective_cap,
+                "include_scars": bool(include_scars),
             }
         )[:12]
         cache_path = ops_path / "rsi" / "consult_cache" / f"{safe_wave_id}_{digest}.json"
@@ -885,8 +896,12 @@ def consult_context(
                     }
 
         query_tokens = _tokenize(slot, level, role, *globs_list, *tags_list, brief_text)
-        scars = _collect_scars(
-            ops_path, query_tokens, globs_list, role, tags_list, SCARS_CHAR_BUDGET
+        scars = (
+            _collect_scars(
+                ops_path, query_tokens, globs_list, role, tags_list, SCARS_CHAR_BUDGET
+            )
+            if include_scars
+            else ""
         )
         smartscripts = _collect_smartscripts(
             ops_path, query_tokens, globs_list, role, tags_list, SMARTSCRIPTS_CHAR_BUDGET
@@ -956,6 +971,7 @@ def enrich_launch_brief(
 ) -> str:
     """Append bounded organism context to a launch brief. Fail-open."""
     try:
+        already_has_scars = "## Relevant Graveyard Scars" in brief_text
         result = consult_context(
             repo_root=repo_root,
             ops_dir=ops_dir,
@@ -966,6 +982,7 @@ def enrich_launch_brief(
             tags=tags,
             brief_text=brief_text,
             wave_id=wave_id,
+            include_scars=not already_has_scars,
         )
         block = str(result.get("prompt_block") or "")
         if not block:

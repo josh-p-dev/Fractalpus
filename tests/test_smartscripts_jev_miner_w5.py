@@ -34,6 +34,11 @@ from fractalpus.smartscripts.compiler import (
     refresh_capability_index,
 )
 from fractalpus.smartscripts.recorder import PROVENANCE_LIVE, TrajectoryRecorder
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
 from scripts import jev_adapter
 
 _SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")

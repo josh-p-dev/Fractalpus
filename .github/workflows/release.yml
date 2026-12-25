@@ -23,7 +23,7 @@ jobs:
   release:
     name: Build, Verify & Publish Release
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
 
     steps:
       - name: Checkout tag ref
@@ -134,7 +134,7 @@ jobs:
 
       - name: Run pytest suite (skipped if CI already passed for SHA)
         if: steps.ci_gate.outputs.ci_passed != 'true'
-        run: pytest -v
+        run: pytest -v -n auto --dist worksteal
 
       - name: Run public hygiene check
         run: python -B scripts/check_public_hygiene.py

@@ -6,7 +6,7 @@
 
 ![Project Ghost Hands MAX CUL v4 — 40,000x Universal Computer Use Architecture](../assets/ghost-hands-40000x-animated.svg)
 
-Most "computer use" agents serialize an entire workflow through a single visible mouse cursor and hijack your foreground window — or worse, only work inside a browser DOM. **Project Ghost Hands (`MAX CUL v4`)** controls **ANY program that runs on a computer and can be operated with a keyboard and mouse**: IDEs, CAD/3D suites (Blender, AutoCAD, Unity), audio/video/creative apps, Excel/Office, games and DirectX/OpenGL/canvas apps with **zero accessibility tree**, native Win32/Electron/Qt tools, and OS dialogs — while treating hyper-parallel real browsers (8–32 tabs) as **one powerful surface among all apps on the machine**.
+Most "computer use" agents serialize an entire workflow through a single visible mouse cursor and hijack your foreground window — or worse, only work inside a browser DOM. **Project Ghost Hands (`MAX CUL v4`)** controls **ANY program that runs on a computer and can be operated with a keyboard and mouse**: IDEs, CAD/3D suites (Blender, AutoCAD, Unity), audio/video/creative apps, Excel/Office, games and DirectX/OpenGL/canvas apps with **zero accessibility tree**, native Win32/Electron/Qt tools, and OS dialogs — while treating hyper-parallel real browsers (dynamic/unbounded tabs, `--max-tabs` defaults to `None`) as **one powerful surface among all apps on the machine**.
 
 > **Core Design Invariant:** Universal keyboard-and-mouse actuation across **every** desktop application and browser surface — never just browsers. Default ON for reversible autonomous execution (`TIER_A_AUTONOMOUS`). Fail closed per tab/surface (`TIER_B_HUMAN_CONFIRM`) for sensitive, destructive, auth, or anti-bot gates. Instant global stop (`BLOCKED`) via `.ops/cul_kill_switch`. Zero focus theft (`before_hwnd == after_hwnd`).
 
@@ -20,8 +20,8 @@ Project Ghost Hands integrates **three architectural pillars** beneath the **Uni
 
 | Pillar | Component | Responsibility | Safety / Isolation Invariant |
 | --- | --- | --- | --- |
-| **1. 3-Tier Universal Full-Computer Desktop Matrix** | `crates/fractalpus-cul` (`cul_cli`, `culd`) | App-agnostic keyboard & mouse control for **any** program on the machine — IDEs, CAD/3D/Blender/Unity, audio/video/creative suites, Excel/Office, DirectX/OpenGL/canvas/games (zero accessibility tree), native Win32/Electron/Qt tools, and OS dialogs — across isolated Win32 `HDESK` desktops (`isolated_hdesk`), watchable OS Virtual Desktops (`watchable_vd`, Desktop 2..N), and preemptible Foreground Co-Pilot (`foreground_copilot`, Desktop 1). | `DESKTOP_ISOLATED_ACCESS` omits `DESKTOP_SWITCHDESKTOP`; foreground mode yields on input (`HumanPreempted`). |
-| **2. Dual-Mode Real Chrome/Edge Bridge** | `fractalpus/cul/cdp_channel.py` + local CDP | **One powerful surface among all apps on the machine:** hyper-parallel real-browser execution (8–32 tabs) across signed-in user sessions (`attach_user` with a dedicated `Fractalpus Swarm` tab group) and a persistent headed profile (`persistent_swarm`). | Loopback-only (`127.0.0.1:9222`), `before_hwnd == after_hwnd`, user tabs untouched. |
+| **1. 3-Tier Universal Full-Computer Desktop Matrix** | `crates/fractalpus-cul` (`cul_cli`, `culd`) | App-agnostic keyboard & mouse control for **any** program on the machine — IDEs, CAD/3D/Blender/Unity, audio/video/creative suites, Excel/Office, DirectX/OpenGL/canvas/games (zero accessibility tree), native Win32/Electron/Qt tools, and OS dialogs — across isolated Win32 `HDESK` desktops (`isolated_hdesk`), watchable OS Virtual Desktops (`watchable_os_desktop`, Desktop 2..N; `watchable_vd` alias accepted), and preemptible Foreground Co-Pilot (`foreground_copilot`, Desktop 1, fail-closed unless `arm_foreground_copilot=True`). | `DESKTOP_ISOLATED_ACCESS` omits `DESKTOP_SWITCHDESKTOP`; foreground mode yields on input (`HumanPreempted`). |
+| **2. Dual-Mode Real Chrome/Edge Bridge** | `fractalpus/cul/cdp_channel.py` + local CDP | **One powerful surface among all apps on the machine:** hyper-parallel real-browser execution (dynamic/unbounded tabs; `--max-tabs` honors any positive integer without silent clamping) across the default dedicated headed profile (`persistent_profile`, with `persistent_swarm` / `persistent` / `swarm` aliases) and opt-in signed-in user sessions (`attach_user` with a dedicated `Fractalpus Swarm` tab group) or `auto_dual`. | Loopback-only (`127.0.0.1:9222`), `before_hwnd == after_hwnd`, user tabs untouched. |
 | **3. Autonomic `GhostHands` Engine** | `fractalpus/cul/ghost_hands.py` + `fractalpus/cul/tier_policy.py` | Zero-ceremony default-ON `TIER_A_AUTONOMOUS` orchestration exposing `computer_do(...)`, `desktop_do(...)`, `browse_swarm(...)`, `act_universal(...)`, and `status()` with fail-closed single-tab/surface `TIER_B_HUMAN_CONFIRM` handoffs, untrusted-data fencing, and append-only audit receipts. | Per-tab isolation (`scope_isolated=True`), `[UNTRUSTED_WEB_CONTENT]` fencing, `.ops/cul_kill_switch`, `.ops/cul_outcomes.jsonl`. |
 
 ```mermaid
@@ -34,13 +34,13 @@ flowchart TD
 
     Route --> S1["UIA <1ms (Native Windows UI Automation Tree)"]
     S1 -->|"zero AXTree / custom surface"| S2["DXGI/PrintWindow Pixel Diff <15ms (HDESK / VD HWND Capture)"]
-    S2 -->|"visual target needed"| S3["<200ms Hosted jev-1.16.0 System-1 Vision API (api.typesafe.ai, local tile pre-crop/padding)"]
+    S2 -->|"visual target needed"| S3["Tier 3 Hosted jev-1.16.0 System-1 Vision API (402ms p50 / 2,037ms p95; 2-stage pyramid 0.7-1.2s p50 / 2.0-4.0s p95)"]
     Route -->|"browser surface"| S0["DOM/AXTree (dom_axtree — One Surface Among All Apps)"]
 
-    S1 --> D["Pillar 1: 3-Tier Universal Full-Computer Desktop Matrix (isolated_hdesk / watchable_vd / foreground_copilot)"]
+    S1 --> D["Pillar 1: 3-Tier Universal Full-Computer Desktop Matrix (isolated_hdesk / watchable_os_desktop / foreground_copilot)"]
     S2 --> D
     S3 --> V["ElementStore Tier-0 Cache Write-Back"]
-    S0 --> B["Pillar 2: Dual-Mode Chrome/Edge Bridge (8–32 Tabs)"]
+    S0 --> B["Pillar 2: Dual-Mode Chrome/Edge Bridge (Dynamic Unbounded Tabs)"]
     D --> Log[".ops/cul_outcomes.jsonl"]
     B --> Log
     V --> Log
@@ -48,16 +48,16 @@ flowchart TD
 
 ### Universal Perception Cascade (`CulModalityRouter`)
 
-Rather than forcing every program through a browser DOM or blindly firing slow cloud screenshots on every step, `GhostHands` perceives and drives **any** running app through a deterministic-first **Universal Perception Cascade** backed by `CulModalityRouter` (`fractalpus/cul/modality_router.py`) — spanning **Isolated `HDESK`** (`isolated_hdesk`), **Watchable OS Virtual Desktops 2..N** (`watchable_vd`, `Win+Ctrl+Right` / `Win+Ctrl+Left`), and **Foreground Co-Pilot** (`foreground_copilot`, `HumanPreempted`):
+Rather than forcing every program through a browser DOM or blindly firing slow cloud screenshots on every step, `GhostHands` perceives and drives **any** running app through a deterministic-first **Universal Perception Cascade** backed by `CulModalityRouter` (`fractalpus/cul/modality_router.py`) — spanning **Isolated `HDESK`** (`isolated_hdesk`), **Watchable OS Virtual Desktops 2..N** (`watchable_os_desktop`, `watchable_vd` alias, `Win+Ctrl+Right` / `Win+Ctrl+Left`), and **Foreground Co-Pilot** (`foreground_copilot`, fail-closed unless `arm_foreground_copilot=True`, `HumanPreempted`):
 
-| Cascade Stage | Latency Target | Best For | Mechanism |
+| Cascade Stage | Latency / Pricing | Best For | Mechanism |
 | --- | --- | --- | --- |
-| **`UIA` (`uia`)** | **`<1ms`** | Native Win32/WPF/Qt/Electron tools, IDEs, Excel/Office, OS dialogs | Reads roles, names, bounding boxes, and invoke/value patterns directly from the Windows UI Automation tree (`src/platform/uia_win.rs`). |
-| **`DXGI/PrintWindow` pixel diff (`dxgi_printwindow`)** | **`<15ms`** | Custom-rendered canvases, DirectX/OpenGL viewports, games, CAD/3D panels, overlays with sparse UIA trees | Captures the target `HWND` directly on its isolated `HDESK` or Virtual Desktop surface (`src/platform/dxgi_win.rs`) with strict HWND scoping — `try_grant_display()` never broadens to full-display capture. |
-| **Hosted `jev-1.16.0` System-1 Vision API (`jev_vision_pyramid`)** | **`<200ms`** | **Zero-AXTree / DirectX / OpenGL / canvas / 3D / Blender / CAD / creative apps** requiring visual grounding | Ultra-fast, sub-penny hosted `jev-1.16.0` System-1 Vision API (`https://api.typesafe.ai/v1/systemone`) paired with **local tile pre-crop/padding** via `JevVisualPyramid` (`fractalpus/cul/jev_vision_pyramid.py`): coarse `noul` tile sweep → targeted zoom `box` localization → deterministic IoU NMS → write-back into `ElementStore` so repeat cached Tier-0 hits (alongside local UIA/DOM/AXTree/DXGI/PrintWindow/SmartScripts) resolve at `$0.00` local. |
-| **`DOM/AXTree` (`dom_axtree`)** | Sub-frame (CDP) | Real Chrome/Edge tabs — **one surface among all apps on the machine** | Structured browser DOM + Accessibility Tree over local loopback CDP, automatically wrapped with `fence_untrusted_web_content()`. |
+| **Tier 0–1: Cached `ElementStore` & `UIA` (`uia`)** | **`<1ms` · `$0.00` local** | Repeat cached targets, native Win32/WPF/Qt/Electron tools, IDEs, Excel/Office, OS dialogs | Hits cached `ElementStore` locators first, then reads roles, names, bounding boxes, and invoke/value patterns directly from the local Windows UI Automation tree (`src/platform/uia_win.rs`). |
+| **Tier 2: `DXGI/PrintWindow` pixel diff (`dxgi_printwindow`)** | **`<15ms` · `$0.00` local** | Custom-rendered canvases, DirectX/OpenGL viewports, games, CAD/3D panels, overlays with sparse UIA trees | Captures the target `HWND` directly on its isolated `HDESK` or Virtual Desktop surface (`src/platform/dxgi_win.rs`) with strict HWND scoping — `try_grant_display()` never broadens to full-display capture. |
+| **Tier 2: `DOM/AXTree` (`dom_axtree`)** | **Sub-frame (CDP) · `$0.00` local** | Real Chrome/Edge tabs — **one surface among all apps on the machine** | Structured browser DOM + Accessibility Tree over local loopback CDP, automatically wrapped with `fence_untrusted_web_content()`. |
+| **Tier 3: Hosted `jev-1.16.0` System-1 Vision API (`jev_vision_pyramid`)** | **`402 ms` p50 / `2,037 ms` p95** (1–2 images); **`0.7–1.2 s` p50 / `2.0–4.0 s` p95** (2-stage pyramid) · **Paid TypeSafe Std 2027** | **Zero-AXTree / DirectX / OpenGL / canvas / 3D / Blender / CAD / creative apps** requiring visual grounding | Hosted `jev-1.16.0` System-1 Vision API (`https://api.typesafe.ai/v1/systemone`) — local tile pre-crop/padding is local preprocessing, while inference itself is hosted and billed per input token (`$0.042 / 1M` input tokens, `$0.00 / 1M` output tokens; `~$0.032 / 1k` text calls, `~$0.234 / 1k` vision calls, `~$0.310 / 1k` 7-tile pyramid calls). Measured text latency: `134.5 ms` p50 / `220.7 ms` p95. Write-back into `ElementStore` ensures repeat hits resolve at `$0.00` local. |
 
-> **Full-Computer Entry Points:** Use **`GhostHands.computer_do(...)`** (with `desktop_tier="isolated_hdesk"` plus keyword-only `zero_axtree=False`, `pixel_only=False`, `image=None`) or **`desktop_do(...)`** for direct keyboard/mouse automation of any app on the machine; **`browse_swarm(...)`** for 8–32 tab real-browser swarms; **`act_universal(...)`** for cascade-routed goal specs; and **`status()`** for zero-side-effect runtime inspection.
+> **Full-Computer Entry Points:** Use **`GhostHands.computer_do(...)`** (with `desktop_tier="isolated_hdesk"` plus keyword-only `zero_axtree=False`, `pixel_only=False`, `image=None`) or **`desktop_do(...)`** for direct keyboard/mouse automation of any app on the machine; **`browse_swarm(...)`** for dynamic/unbounded parallel real-browser swarms (`--max-tabs` defaults to `None` and honors any positive integer without silent clamping); **`act_universal(...)`** for cascade-routed goal specs; and **`status()`** for zero-side-effect runtime inspection.
 
 > **Implementation Mapping Note:** Inside `fractalpus/cul/modality_router.py`, the underlying `CulTier` enum tracks internal locator cost tiers (`CACHED_LOCATOR` → `A11Y_TREE` → `STRUCTURED_DOM` → `VISION_FALLBACK`). The Universal Perception Cascade above maps those deterministic-first tiers across every native Win32/DirectX/OpenGL/creative desktop surface (`uia`, `dxgi_printwindow`, `jev_vision_pyramid`) as well as browser tabs (`dom_axtree`).
 
@@ -65,11 +65,11 @@ Rather than forcing every program through a browser DOM or blindly firing slow c
 
 ## Dual-Mode Real Chrome/Edge Setup
 
-Hyper-parallel real browsers are **one powerful surface among all apps on the machine** — running alongside full-computer desktop control (`isolated_hdesk` and `watchable_vd`). `GhostHands().browse_swarm(..., mode="auto_dual")` supports two real, headed Chromium modes and auto-selects between them with zero manual wiring:
+Hyper-parallel real browsers are **one powerful surface among all apps on the machine** — running alongside full-computer desktop control (`isolated_hdesk` and `watchable_os_desktop`). `GhostHands().browse_swarm(..., mode="persistent_profile")` defaults to the dedicated persistent profile and supports opt-in user-session attachment:
 
-- **`mode="auto_dual"` (default):** Probes local loopback `127.0.0.1:9222` CDP. If an `attach_user` browser is listening, Fractalpus attaches immediately and works inside the **`Fractalpus Swarm`** tab group. Otherwise, it seamlessly uses the dedicated **`persistent_swarm`** profile.
-- **`mode="attach_user"`:** Requires your signed-in Chrome or Edge instance exposing loopback CDP on `127.0.0.1:9222`.
-- **`mode="persistent_swarm"`:** Forces the dedicated headed 8–32 tab Fractalpus profile.
+- **`mode="persistent_profile"` (default):** Uses the dedicated headed Fractalpus profile with dynamic/unbounded tab scaling (`--max-tabs` defaults to `None` and honors any positive integer such as `64`, `128`, `256`, ... without silent downward clamping to `16` or `32`). Aliases `persistent_swarm`, `persistent`, and `swarm` are also accepted.
+- **`mode="attach_user"` (opt-in):** Requires your signed-in Chrome or Edge instance exposing loopback CDP on `127.0.0.1:9222` and works inside the **`Fractalpus Swarm`** tab group.
+- **`mode="auto_dual"` (opt-in):** Probes local loopback `127.0.0.1:9222` CDP. If an `attach_user` browser is listening, Fractalpus attaches immediately; otherwise, it falls back to `persistent_profile`.
 
 > **Security Rule:** Always bind CDP to loopback (`127.0.0.1:9222`, never `0.0.0.0`). Use a dedicated `--user-data-dir` for CDP remote debugging — modern Chrome/Edge require a non-default profile directory for `--remote-debugging-port`.
 
@@ -131,9 +131,9 @@ Verify the local CDP endpoint is reachable (loopback only):
 curl -s http://127.0.0.1:9222/json/version
 ```
 
-### Mode 2: `persistent_swarm` — Dedicated 8–32 Tab Headed Profile
+### Mode 2: `persistent_profile` (Default) — Dedicated Dynamic-Tab Headed Profile
 
-Out of the box — with zero user setup — Fractalpus maintains a dedicated headed Chromium profile for parallel swarm browsing:
+Out of the box — with zero user setup — Fractalpus maintains a dedicated headed Chromium profile for parallel swarm browsing (aliases: `persistent_swarm`, `persistent`, `swarm`):
 
 | OS | Default Profile Directory |
 | --- | --- |
@@ -142,10 +142,11 @@ Out of the box — with zero user setup — Fractalpus maintains a dedicated hea
 
 Key properties:
 
-- **8–32 parallel headed tabs** multiplexed simultaneously via `sessionId` / `targetId` over local CDP.
+- **Dynamic unbounded parallel headed tabs (Rev-28):** `--max-tabs` defaults to `None` (dynamic unbounded) and honors any positive integer (`64`, `128`, `256`, ...) without silent downward clamping to `16` or `32`, multiplexed simultaneously via `sessionId` / `targetId` over local CDP.
 - **Zero focus theft (`before_hwnd == after_hwnd`):** Navigation, DOM/AXTree inspection, scroll, input, and capture run in the background without pulling your active window forward.
-- **Full grounding stack:** Live DOM + Accessibility Tree first, with automatic `<200ms` hosted `jev-1.16.0` System-1 Vision API (`api.typesafe.ai`, local tile pre-crop/padding) fallback when pages use canvas/WebGL or opaque custom controls.
+- **Full grounding stack:** Local deterministic tiers first (`$0.00` local: `ElementStore` Tier 0, UIA Tier 1, DOM/AXTree/DXGI/PrintWindow Tier 2), escalating only when needed to the hosted Tier 3 `jev-1.16.0` System-1 Vision API (`https://api.typesafe.ai/v1/systemone`, `402 ms` p50 / `2,037 ms` p95 for 1–2 images; `0.7–1.2 s` p50 / `2.0–4.0 s` p95 for 2-stage pyramid; paid TypeSafe Std 2027 pricing).
 - **PID hygiene:** Spawned browser PIDs are tracked in `.ops/browser_farm_pids.json` (overridable via `FRACTALPUS_BROWSER_PID_REGISTRY`).
+- **CLI JSON privacy masking:** Human and JSON CLI output masks home paths (`%USERPROFILE%` / `~`) and redacts WebSocket debugger tokens (`/devtools/browser/<redacted>`, `/devtools/page/<redacted>`).
 
 ---
 
@@ -156,8 +157,8 @@ Key properties:
 | Tier Key | OS Mechanism | Human Visibility | Foreground Impact | Default State |
 | --- | --- | --- | --- | --- |
 | **`isolated_hdesk`** | Win32 `CreateDesktopW` + `CreateProcessW(lpDesktop)` | Silent / hidden background desktop | Zero (`before_hwnd == after_hwnd`, no `DESKTOP_SWITCHDESKTOP`) | Default ON |
-| **`watchable_vd`** | OS Virtual Desktops `2..N` via `IVirtualDesktopManager` | Live on demand (`Win+Ctrl+Right`) | Zero while you stay on Desktop 1 | Default ON |
-| **`foreground_copilot`** | Desktop 1 shared seat | Fully visible in front of you | Preemptible; aborts on any physical input (`HumanPreempted`) | Explicit opt-in only |
+| **`watchable_os_desktop`** *(alias: `watchable_vd`)* | OS Virtual Desktops `2..N` via `IVirtualDesktopManager` | Live on demand (`Win+Ctrl+Right`) | Zero while you stay on Desktop 1 | Default ON |
+| **`foreground_copilot`** | Desktop 1 shared seat | Fully visible in front of you | Preemptible; aborts on any physical input (`HumanPreempted`) | Fail-closed unless `arm_foreground_copilot=True` |
 
 ### Tier 1 — `isolated_hdesk` (Silent Background Win32 Desktops)
 
@@ -166,7 +167,7 @@ Key properties:
 - Dispatches full real input scoped strictly to the target surface: mouse move, left/right/double click, drag, scroll, Unicode typing, and key chords/hotkeys.
 - Observes via UIA (`uia_win.rs`) and `dxgi_win.rs` / `PrintWindow` pixel capture with zero foreground cursor or focus interference.
 
-### Tier 2 — `watchable_vd` (Watchable OS Virtual Desktops 2..N)
+### Tier 2 — `watchable_os_desktop` (Watchable OS Virtual Desktops 2..N; alias: `watchable_vd`)
 
 Want to *watch* your agents drive native desktop apps live like a control room without disturbing your own work?
 
@@ -179,7 +180,7 @@ Want to *watch* your agents drive native desktop apps live like a control room w
 
 For rare workflows that *must* operate on an already-open Desktop 1 window (for example, demonstrating a live change directly beside you):
 
-- Must be explicitly armed per call with `context={"copilot_armed": True}` — never entered accidentally.
+- Must be explicitly armed per call with `arm_foreground_copilot=True` (fail-closed otherwise) — never entered accidentally.
 - Monitored continuously by `WinHumanInterruptSource` (`GetLastInputInfo` + kill-switch check in `crates/fractalpus-cul/src/platform/interrupt_win.rs`).
 - **Any physical mouse move or keypress** immediately revokes the lease generation, disarms input actuation, and returns `HumanPreempted`.
 
@@ -209,7 +210,7 @@ Project Ghost Hands never asks you to babysit every safe click, and never silent
 
 | Tier | Default Behavior | Allowed / Triggered Actions | Runtime Result |
 | --- | --- | --- | --- |
-| **`TIER_A_AUTONOMOUS`** | **Default ON** — executes immediately with receipts | Parallel real-browser research, reading, navigation, extraction, AXTree/DOM inspection, screenshots; localhost/loopback/staging UI & E2E testing (`localhost`, `127.0.0.1`, `::1`, `*.local`, `staging.*`); non-destructive filter/sort/pagination UI interactions; `isolated_hdesk` & `watchable_vd` native desktop workflows; read-only foreground probes. | Executes immediately; appends receipt to `.ops/cul_outcomes.jsonl`. |
+| **`TIER_A_AUTONOMOUS`** | **Default ON** — executes immediately with receipts | Parallel real-browser research, reading, navigation, extraction, AXTree/DOM inspection, screenshots; localhost/loopback/staging UI & E2E testing (`localhost`, `127.0.0.1`, `::1`, `*.local`, `staging.*`); non-destructive filter/sort/pagination UI interactions; `isolated_hdesk` & `watchable_os_desktop` (`watchable_vd`) native desktop workflows; read-only foreground probes. | Executes immediately; appends receipt to `.ops/cul_outcomes.jsonl`. |
 | **`TIER_B_HUMAN_CONFIRM`** | **Fail-closed single-tab pause** — zero actuation until human approves or takes over | (1) Financial, payment, checkout, or transfer actions; (2) External public posts, emails, or messages sent as the user; (3) Destructive cloud or production deletes; (4) Account, password, security, 2FA, or OAuth mutations; (5) Login, MFA, CAPTCHA, Turnstile, or anti-bot walls; (6) **Fail-closed default** for any unclassified mutating action on external origins. | Affected tab pauses with `status="paused_tier_b"`, `requires_human_handoff=True`, `scope_isolated=True`. Sibling tabs continue unaffected. |
 | **`BLOCKED`** | **Global hard stop** — overrides both Tier A and Tier B | Triggered whenever `.ops/cul_kill_switch` exists (or `FRACTALPUS_CUL_KILL_SWITCH` points to an existing file). | Raises `KillSwitchError` in Python; CLI returns exit code `2` with `"abstained": true`. |
 
@@ -284,7 +285,8 @@ print(status["schema_version"], status["chrome_cdp_available"], status["cul_cli_
 
 # 2. Universal full-computer actuation (ANY app with keyboard & mouse — even zero-AXTree / 3D / CAD / DirectX)
 #    GhostHands.computer_do(...) accepts zero_axtree=False, pixel_only=False, image=None
-#    and perceives via UIA <1ms -> DXGI/PrintWindow pixel diff <15ms -> <200ms hosted jev-1.16.0 System-1 Vision API (api.typesafe.ai, local tile pre-crop/padding).
+#    and perceives via local Tier 0-2 ($0.00 local: ElementStore -> UIA <1ms -> DXGI/PrintWindow <15ms)
+#    -> Tier 3 hosted jev-1.16.0 System-1 Vision API (402ms p50 / 2,037ms p95; paid TypeSafe Std 2027).
 cad_res = gh.computer_do(
     "blender.exe",
     actions=[
@@ -294,7 +296,7 @@ cad_res = gh.computer_do(
         {"type": "type_text", "text": "GhostHands_Rig"},
         {"type": "hotkey", "keys": ["Shift", "A"]},
     ],
-    desktop_tier="watchable_vd",  # Peek live via Win+Ctrl+Right; return via Win+Ctrl+Left
+    desktop_tier="watchable_os_desktop",  # Peek live via Win+Ctrl+Right; watchable_vd alias accepted
     zero_axtree=True,
 )
 
@@ -309,15 +311,15 @@ desk_res = gh.desktop_do(
 )
 
 # 4. Parallel real-browser swarm — one powerful surface among all apps on the machine
-#    (auto_dual: attach_user CDP or persistent_swarm)
+#    (default mode: persistent_profile; attach_user and auto_dual are opt-in; max_tabs=None is dynamic unbounded)
 swarm_res = gh.browse_swarm(
     [
         "https://docs.python.org/3/",
         "https://doc.rust-lang.org/book/",
         "http://127.0.0.1:8000/health",
     ],
-    max_tabs=16,
-    mode="auto_dual",
+    max_tabs=None,
+    mode="persistent_profile",
 )
 
 # 5. Inspect untrusted web payloads safely as fenced data
@@ -334,7 +336,7 @@ goal_res = gh.act_universal(
     {
         "action": "browse",
         "url": "http://127.0.0.1:3000/dashboard",
-        "mode": "auto_dual",
+        "mode": "persistent_profile",
     }
 )
 ```
@@ -381,13 +383,13 @@ In keeping with Fractalpus's Honesty Ladder, the table below strictly separates 
 | `JevVisualPyramid` & `CulModalityRouter` unit paths | **Pure-Python Cross-OS Unit-Verified (`Linux CI + Windows`)** | Dirty-tile pruning, PNG crop/filter logic, NMS projection, Tier-0 write-back, and modality escalation paths. |
 | Live Win32 `HDESK`, `IVirtualDesktopManager`, DXGI, UIA, scoped `SendInput` | **Windows-Live Runtime Prerequisite (Host-Dependent)** | Requires Windows host + compiled `crates/fractalpus-cul` `cul_cli.exe` built with `--features windows_live`. |
 | Live signed-in `attach_user` `Fractalpus Swarm` tab group | **Windows-Live / Local Browser Prerequisite (Host-Dependent)** | Requires headed Chrome or Edge running locally with `--remote-debugging-port=9222` bound to `127.0.0.1`. |
-| Live `<200ms` visual grounding | **Hosted API Prerequisite (Host-Dependent)** | Requires hosted `api.typesafe.ai` `jev-1.16.0` System-1 API connectivity (`https://api.typesafe.ai/v1/systemone`, ultra-fast sub-penny hosted API) + local tile pre-crop/padding for `JevVisualPyramid` live calls. |
+| Live Tier 3 hosted `jev-1.16.0` visual grounding | **Hosted API Prerequisite (Host-Dependent)** | Requires hosted `https://api.typesafe.ai/v1/systemone` connectivity (paid TypeSafe Std 2027: `$0.042 / 1M` input tokens, `$0.00 / 1M` output tokens; `~$0.032 / 1k` text, `~$0.234 / 1k` vision, `~$0.310 / 1k` 7-tile pyramid). Measured latencies: `134.5 ms` p50 / `220.7 ms` p95 text; `402 ms` p50 / `2,037 ms` p95 vision (1–2 images); `0.7–1.2 s` p50 / `2.0–4.0 s` p95 2-stage pyramid. Local tile pre-crop/padding is local preprocessing only. |
 
 ---
 
 ## See Also
 
 - [`crates/fractalpus-cul/README.md`](../crates/fractalpus-cul/README.md) — Native Rust crate layout, offline tests, and `--features windows_live` invariants.
-- [`docs/JEV-SETUP.md`](JEV-SETUP.md) — Hosted `jev-1.16.0` System-1 Vision API (`api.typesafe.ai`, local tile pre-crop/padding) setup for `<200ms` visual pyramid grounding.
+- [`docs/JEV-SETUP.md`](JEV-SETUP.md) — Hosted Tier 3 `jev-1.16.0` System-1 Vision API (`https://api.typesafe.ai/v1/systemone`, paid TypeSafe Std 2027 pricing; local tile pre-crop/padding preprocessing) setup for visual pyramid grounding.
 - [`docs/jev_visual_pyramid.md`](jev_visual_pyramid.md) — Coarse-to-fine tile search and Tier-0 `ElementStore` write-back design.
 - [`docs/modality_router_skill_compiler_g2.md`](modality_router_skill_compiler_g2.md) — Deterministic-first `CulModalityRouter` internals.

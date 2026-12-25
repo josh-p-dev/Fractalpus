@@ -39,16 +39,63 @@ from fractalpus.cul.tier_policy import (
     PolicyDecision,
     TierPolicy,
     fence_untrusted_web_content,
+    normalize_desktop_tier,
 )
 
 logger = logging.getLogger(__name__)
 
 VALID_BROWSER_MODES: frozenset[str] = frozenset(
-    {"auto_dual", "attach_user", "persistent_swarm"}
+    {"persistent_profile", "attach_user", "auto_dual"}
 )
 VALID_DESKTOP_TIERS: frozenset[str] = frozenset(
-    {"isolated_hdesk", "watchable_vd", "foreground_copilot"}
+    {"isolated_hdesk", "watchable_os_desktop", "watchable_vd", "foreground_copilot"}
 )
+
+
+def normalize_browser_mode(mode: str | None) -> str:
+    """Normalize browser mode aliases to canonical GH-3 mode names."""
+    if mode is None:
+        return "persistent_profile"
+    if not isinstance(mode, str):
+        raise ValueError(f"Invalid browser mode {mode!r}; expected a string or None")
+    cleaned = mode.strip().lower()
+    if not cleaned:
+        return "persistent_profile"
+    if cleaned in {"persistent_profile", "persistent_swarm", "persistent", "swarm"}:
+        return "persistent_profile"
+    if cleaned in {"attach_user", "attach"}:
+        return "attach_user"
+    if cleaned in {"auto_dual", "auto"}:
+        return "auto_dual"
+    raise ValueError(
+        f"Invalid browser mode {mode!r}; "
+        f"expected one of {sorted(VALID_BROWSER_MODES)}"
+    )
+
+
+def to_gh2_browser_mode(mode: str | None) -> str:
+    """Convert canonical/alias browser mode to GH-2 wire mode string."""
+    canonical = normalize_browser_mode(mode)
+    if canonical == "persistent_profile":
+        return "persistent"
+    if canonical == "attach_user":
+        return "attach"
+    return "auto"
+
+
+def _validate_max_tabs(max_tabs: int | None) -> int | None:
+    """Validate max_tabs without imposing any hard downward cap (Rev-28)."""
+    if max_tabs is None:
+        return None
+    if isinstance(max_tabs, bool) or not isinstance(max_tabs, int):
+        raise ValueError(
+            f"max_tabs must be a positive integer or None, got {max_tabs!r}"
+        )
+    if max_tabs <= 0:
+        raise ValueError(
+            f"max_tabs must be a positive integer or None, got {max_tabs!r}"
+        )
+    return max_tabs
 MODALITY_CASCADE: tuple[str, ...] = (
     "dom_axtree",
     "uia",
@@ -61,7 +108,6 @@ _SIBLING_BRIDGES: tuple[str, ...] = (
     "real_browser_bridge",
     "web_swarm",
 )
-_MAX_SWARM_TABS = 32
 _CDP_PROBE_TIMEOUT_SEC = 0.12
 _VISUAL_DESKTOP_KEYWORDS: frozenset[str] = frozenset(
     {"capture", "screenshot", "dxgi", "printwindow", "pixel", "visual", "frame"}
@@ -91,7 +137,7 @@ _TAB_STRUCTURAL_KEYS: frozenset[str] = frozenset(
 )
 _ACTION_STRUCTURAL_KEYS: frozenset[str] = frozenset({"action", "name", "type", "context"})
 _PRIVILEGED_CONTEXT_KEYS: frozenset[str] = frozenset(
-    {"is_local_or_staging", "copilot_armed", "allow_all_origins"}
+    {"is_local_or_staging", "copilot_armed", "arm_foreground_copilot", "allow_all_origins"}
 )
 
 __all__ = [
@@ -100,6 +146,9 @@ __all__ = [
     "VALID_BROWSER_MODES",
     "VALID_DESKTOP_TIERS",
     "MODALITY_CASCADE",
+    "normalize_desktop_tier",
+    "normalize_browser_mode",
+    "to_gh2_browser_mode",
 ]
 
 
@@ -109,8 +158,8 @@ class GhostHandsConfig:
 
     repo_root: Path | str = "."
     autonomic_default: bool = True
-    default_max_tabs: int = 16
-    default_browser_mode: str = "auto_dual"
+    default_max_tabs: int | None = None
+    default_browser_mode: str = "persistent_profile"
     default_desktop_tier: str = "isolated_hdesk"
     kill_switch_path: str = ".ops/cul_kill_switch"
     outcomes_log_path: str = ".ops/cul_outcomes.jsonl"
@@ -511,6 +560,25 @@ class GhostHands:
                         return "web_swarm", _invoke_with_signature(
                             runner, pos_args, kw_map, tab
                         )
+            orch_cls = getattr(web_swarm_mod, "WebSwarmOrchestrator", None)
+            spec_cls = getattr(web_swarm_mod, "TabTaskSpec", None)
+            if inspect.isclass(orch_cls) and inspect.isclass(spec_cls):
+                gh2_mode = to_gh2_browser_mode(mode)
+                try:
+                    orch_inst = orch_cls(
+                        browser_mode=gh2_mode,
+                        max_tabs=1,
+                    )
+                    task_spec = spec_cls(
+                        url=str(tab.get("url") or target),
+                        action=tab_action,
+                        query=str(tab.get("query") or ""),
+                    )
+                    run_tasks = getattr(orch_inst, "run_tasks", None)
+                    if callable(run_tasks):
+                        return "web_swarm", run_tasks([task_spec])
+                except TypeError:
+                    pass
 
         real_browser_mod = _load_sibling_module("fractalpus.cul.real_browser_bridge")
         if real_browser_mod is not None:
@@ -581,17 +649,12 @@ class GhostHands:
     ) -> dict[str, Any]:
         """Execute a policy-gated parallel browser swarm over URLs or queries."""
         t0 = time.perf_counter()
-        effective_mode = (
-            self.config.default_browser_mode if mode is None else str(mode)
+        effective_mode = normalize_browser_mode(
+            self.config.default_browser_mode if mode is None else mode
         )
-        if effective_mode not in VALID_BROWSER_MODES:
-            raise ValueError(
-                f"Invalid browser mode {effective_mode!r}; "
-                f"expected one of {sorted(VALID_BROWSER_MODES)}"
-            )
-
-        raw_max_tabs = self.config.default_max_tabs if max_tabs is None else max_tabs
-        capped_max_tabs = max(1, min(int(raw_max_tabs), _MAX_SWARM_TABS))
+        effective_max_tabs = _validate_max_tabs(
+            self.config.default_max_tabs if max_tabs is None else max_tabs
+        )
 
         if isinstance(targets_or_query, str) and targets_or_query.strip() == "":
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
@@ -601,7 +664,7 @@ class GhostHands:
                         "timestamp_utc": _utc_now_iso(),
                         "method": "browse_swarm",
                         "mode": effective_mode,
-                        "max_tabs": capped_max_tabs,
+                        "max_tabs": effective_max_tabs,
                         "executed_count": 0,
                         "paused_tier_b_count": 0,
                         "abstained": False,
@@ -612,7 +675,7 @@ class GhostHands:
             return {
                 "ok": True,
                 "mode": effective_mode,
-                "max_tabs": capped_max_tabs,
+                "max_tabs": effective_max_tabs,
                 "tabs": [],
                 "executed_count": 0,
                 "paused_tier_b_count": 0,
@@ -626,7 +689,9 @@ class GhostHands:
 
         normalized_tabs = self._normalize_browser_targets(
             targets_or_query, action=action, base_context=base_context
-        )[:capped_max_tabs]
+        )
+        if effective_max_tabs is not None:
+            normalized_tabs = normalized_tabs[:effective_max_tabs]
 
         if self.policy.is_kill_switch_engaged():
             first_target = normalized_tabs[0]["target"] if normalized_tabs else ""
@@ -643,7 +708,7 @@ class GhostHands:
                         "timestamp_utc": _utc_now_iso(),
                         "method": "browse_swarm",
                         "mode": effective_mode,
-                        "max_tabs": capped_max_tabs,
+                        "max_tabs": effective_max_tabs,
                         "executed_count": 0,
                         "paused_tier_b_count": 0,
                         "abstained": True,
@@ -654,7 +719,7 @@ class GhostHands:
             return {
                 "ok": False,
                 "mode": effective_mode,
-                "max_tabs": capped_max_tabs,
+                "max_tabs": effective_max_tabs,
                 "tabs": [],
                 "executed_count": 0,
                 "paused_tier_b_count": 0,
@@ -862,7 +927,11 @@ class GhostHands:
             return idx, backend_name, entry, False, not tab_ok
 
         if tier_a_tasks:
-            max_workers = min(len(tier_a_tasks), capped_max_tabs)
+            max_workers = (
+                len(tier_a_tasks)
+                if effective_max_tabs is None
+                else min(len(tier_a_tasks), effective_max_tabs)
+            )
             with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
                 futures = [pool.submit(_execute_tier_a, item) for item in tier_a_tasks]
                 for fut in concurrent.futures.as_completed(futures):
@@ -926,7 +995,7 @@ class GhostHands:
                     "timestamp_utc": _utc_now_iso(),
                     "method": "browse_swarm",
                     "mode": effective_mode,
-                    "max_tabs": capped_max_tabs,
+                    "max_tabs": effective_max_tabs,
                     "executed_count": executed_count,
                     "paused_tier_b_count": paused_tier_b_count,
                     "abstained": abstained,
@@ -937,7 +1006,7 @@ class GhostHands:
         result: dict[str, Any] = {
             "ok": ok,
             "mode": effective_mode,
-            "max_tabs": capped_max_tabs,
+            "max_tabs": effective_max_tabs,
             "tabs": final_tabs,
             "executed_count": executed_count,
             "paused_tier_b_count": paused_tier_b_count,
@@ -1003,6 +1072,53 @@ class GhostHands:
                         runner = getattr(matrix_inst, method_name)
                         return "desktop_matrix", _invoke_with_signature(
                             runner, pos_args, kw_map, action_spec
+                        )
+                canonical_tier = normalize_desktop_tier(desktop_tier)
+                arm_values = (
+                    context.get("arm_foreground_copilot"),
+                    context.get("copilot_armed"),
+                )
+                explicitly_disarmed = any(v is False for v in arm_values)
+                armed = (not explicitly_disarmed) and any(v is True for v in arm_values)
+                tier_enum_cls = getattr(desktop_mod, "DesktopTier", None)
+                tier_arg: Any = (
+                    tier_enum_cls(canonical_tier)
+                    if inspect.isclass(tier_enum_cls)
+                    else canonical_tier
+                )
+                try:
+                    matrix_inst = matrix_cls(repo_root=self.repo_root)
+                except TypeError:
+                    try:
+                        matrix_inst = matrix_cls()
+                    except TypeError:
+                        matrix_inst = None
+                if matrix_inst is not None:
+                    action_lower = action_name.strip().lower()
+                    if action_lower in {"list_windows", "find_windows"} and callable(
+                        getattr(matrix_inst, action_lower, None)
+                    ):
+                        return "desktop_matrix", getattr(matrix_inst, action_lower)(
+                            tier=tier_arg
+                        )
+                    if action_lower in {"capture", "screenshot", "capture_desktop_window"} and callable(
+                        getattr(matrix_inst, "capture_desktop_window", None)
+                    ):
+                        return "desktop_matrix", matrix_inst.capture_desktop_window(
+                            app_or_hwnd, tier=tier_arg
+                        )
+                    input_spec_cls = getattr(desktop_mod, "InputActionSpec", None)
+                    dispatch_fn = getattr(matrix_inst, "dispatch_input", None)
+                    if callable(dispatch_fn) and inspect.isclass(input_spec_cls):
+                        try:
+                            input_spec = input_spec_cls(action=action_name)
+                        except TypeError:
+                            input_spec = action_spec
+                        return "desktop_matrix", dispatch_fn(
+                            app_or_hwnd,
+                            input_spec,
+                            tier=tier_arg,
+                            arm_foreground_copilot=armed,
                         )
 
         if self.native_bridge is not None and hasattr(self.native_bridge, "call"):

@@ -41,6 +41,7 @@ class PolicyDecision:
     scope_isolated: bool = True
     kill_switch_engaged: bool = False
     handoff_hint: str = ""
+    denial_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable dictionary representation."""
@@ -290,7 +291,24 @@ _EXTERNAL_COMMS_PHRASES = _compile_phrases(
     )
 )
 
-_DESKTOP_TIERS = frozenset({"isolated_hdesk", "watchable_vd", "foreground_copilot"})
+_CANONICAL_DESKTOP_TIERS = frozenset(
+    {"isolated_hdesk", "watchable_os_desktop", "foreground_copilot"}
+)
+_DESKTOP_TIERS = frozenset(
+    {"isolated_hdesk", "watchable_os_desktop", "watchable_vd", "foreground_copilot"}
+)
+
+
+def normalize_desktop_tier(tier: str | None) -> str:
+    """Normalize desktop tier aliases to canonical names; unknown values stay lowercased."""
+    if tier is None or not isinstance(tier, str):
+        return "isolated_hdesk"
+    cleaned = tier.strip().lower()
+    if not cleaned:
+        return "isolated_hdesk"
+    if cleaned == "watchable_vd":
+        return "watchable_os_desktop"
+    return cleaned
 
 _DESKTOP_READ_PROBES = frozenset(
     {
@@ -735,12 +753,32 @@ class TierPolicy:
         *,
         surface: str = "browser",
         context: Mapping[str, Any] | None = None,
+        arm_foreground_copilot: bool | None = None,
     ) -> PolicyDecision:
         """Evaluate an action against fail-closed Tier A / Tier B policy rules."""
         ctx: Mapping[str, Any] = context if context is not None else {}
         action_str = "" if action is None else str(action)
         target_str = "" if target is None else str(target)
         surface_str = "browser" if surface is None else str(surface).strip().lower()
+
+        arm_values = (
+            arm_foreground_copilot,
+            ctx.get("arm_foreground_copilot"),
+            ctx.get("copilot_armed"),
+        )
+        explicitly_disarmed = any(v is False for v in arm_values)
+        armed = (not explicitly_disarmed) and any(v is True for v in arm_values)
+
+        if "desktop_tier" in ctx and ctx.get("desktop_tier") is not None:
+            raw_desktop_tier = ctx.get("desktop_tier")
+            norm_desktop_tier = (
+                normalize_desktop_tier(raw_desktop_tier)
+                if isinstance(raw_desktop_tier, str)
+                else ""
+            )
+        else:
+            raw_desktop_tier = "isolated_hdesk"
+            norm_desktop_tier = "isolated_hdesk"
 
         # 1. Kill-switch overrides everything (even read-only and localhost).
         if self.is_kill_switch_engaged():
@@ -916,24 +954,51 @@ class TierPolicy:
                 )
             )
 
-        # 7. Desktop / Full-Computer surface rules.
-        if surface_str in {"desktop", "computer"}:
-            raw_tier = ctx.get("desktop_tier", "isolated_hdesk")
-            desktop_tier = raw_tier if isinstance(raw_tier, str) else ""
-            if desktop_tier not in _DESKTOP_TIERS:
+        # S-01b Universal Fail-Closed Gate: unarmed foreground_copilot blocks
+        # all mutating actions across ALL surfaces (including browser/localhost/allowlist).
+        if (
+            "desktop_tier" in ctx
+            and norm_desktop_tier == "foreground_copilot"
+            and not armed
+        ):
+            if not (
+                action_key in _DESKTOP_READ_PROBES
+                and surface_str in {"desktop", "computer"}
+            ):
                 return self._record_decision(
                     PolicyDecision(
                         tier=ActionTier.TIER_B_HUMAN_CONFIRM.value,
                         allowed=False,
                         requires_human_handoff=True,
-                        reason=f"Unknown desktop tier '{raw_tier}'; failing closed.",
+                        reason=f"foreground_copilot_not_armed: Foreground copilot action '{action_key}' requires explicit arm_foreground_copilot=True.",
+                        rule_id="FOREGROUND_COPILOT_UNARMED",
+                        action=action_str,
+                        target=target_str,
+                        surface=surface_str,
+                        scope_isolated=True,
+                        kill_switch_engaged=False,
+                        handoff_hint="Arm foreground copilot explicitly (arm_foreground_copilot=True) or run on isolated_hdesk / watchable_os_desktop.",
+                        denial_reason="foreground_copilot_not_armed",
+                    )
+                )
+
+        # 7. Desktop / Full-Computer surface rules.
+        if surface_str in {"desktop", "computer"}:
+            desktop_tier = norm_desktop_tier
+            if desktop_tier not in _CANONICAL_DESKTOP_TIERS:
+                return self._record_decision(
+                    PolicyDecision(
+                        tier=ActionTier.TIER_B_HUMAN_CONFIRM.value,
+                        allowed=False,
+                        requires_human_handoff=True,
+                        reason=f"Unknown desktop tier '{raw_desktop_tier}'; failing closed.",
                         rule_id="DESKTOP_UNKNOWN_FAIL_CLOSED",
                         action=action_str,
                         target=target_str,
                         surface=surface_str,
                         scope_isolated=True,
                         kill_switch_engaged=False,
-                        handoff_hint="Specify a supported desktop tier (isolated_hdesk, watchable_vd, foreground_copilot).",
+                        handoff_hint="Specify a supported desktop tier (isolated_hdesk, watchable_os_desktop, foreground_copilot).",
                     )
                 )
             if action_key in _DESKTOP_READ_PROBES:
@@ -952,7 +1017,7 @@ class TierPolicy:
                     )
                 )
             if action_key in _DESKTOP_ACTIONS:
-                if desktop_tier in {"isolated_hdesk", "watchable_vd"}:
+                if desktop_tier in {"isolated_hdesk", "watchable_os_desktop"}:
                     return self._record_decision(
                         PolicyDecision(
                             tier=ActionTier.TIER_A_AUTONOMOUS.value,
@@ -967,7 +1032,7 @@ class TierPolicy:
                             kill_switch_engaged=False,
                         )
                     )
-                if ctx.get("copilot_armed") is True:
+                if armed:
                     return self._record_decision(
                         PolicyDecision(
                             tier=ActionTier.TIER_A_AUTONOMOUS.value,
@@ -987,14 +1052,15 @@ class TierPolicy:
                         tier=ActionTier.TIER_B_HUMAN_CONFIRM.value,
                         allowed=False,
                         requires_human_handoff=True,
-                        reason=f"Foreground copilot action '{action_key}' requires copilot_armed=True.",
+                        reason=f"foreground_copilot_not_armed: Foreground copilot action '{action_key}' requires explicit arm_foreground_copilot=True.",
                         rule_id="FOREGROUND_COPILOT_UNARMED",
                         action=action_str,
                         target=target_str,
                         surface=surface_str,
                         scope_isolated=True,
                         kill_switch_engaged=False,
-                        handoff_hint="Arm foreground copilot explicitly or run on isolated_hdesk / watchable_vd.",
+                        handoff_hint="Arm foreground copilot explicitly (arm_foreground_copilot=True) or run on isolated_hdesk / watchable_os_desktop.",
+                        denial_reason="foreground_copilot_not_armed",
                     )
                 )
             return self._record_decision(
@@ -1117,10 +1183,17 @@ class TierPolicy:
         *,
         surface: str = "browser",
         context: Mapping[str, Any] | None = None,
+        arm_foreground_copilot: bool | None = None,
         raise_on_tier_b: bool = False,
     ) -> PolicyDecision:
         """Evaluate once and raise typed errors for kill-switch or Tier B pauses."""
-        decision = self.evaluate(action, target, surface=surface, context=context)
+        decision = self.evaluate(
+            action,
+            target,
+            surface=surface,
+            context=context,
+            arm_foreground_copilot=arm_foreground_copilot,
+        )
         if decision.kill_switch_engaged:
             raise KillSwitchError(decision.reason, details=decision.to_dict())
         if raise_on_tier_b and decision.tier == ActionTier.TIER_B_HUMAN_CONFIRM.value:
@@ -1136,4 +1209,5 @@ __all__ = [
     "TierPolicy",
     "fence_untrusted_web_content",
     "is_fenced_web_content",
+    "normalize_desktop_tier",
 ]

@@ -331,7 +331,7 @@ def test_tier_policy_external_public_comms_are_tier_b(tmp_path: Path, action: st
 def test_tier_policy_desktop_tiers_and_fail_closed_defaults(tmp_path: Path) -> None:
     policy = TierPolicy(repo_root=tmp_path)
 
-    for tier in ("isolated_hdesk", "watchable_vd"):
+    for tier in ("isolated_hdesk", "watchable_vd", "watchable_os_desktop"):
         for act in ("click", "type_text", "uia_snapshot"):
             decision = policy.evaluate(
                 act,
@@ -535,20 +535,25 @@ def test_browse_swarm_input_normalization_and_max_tabs_caps(tmp_path: Path) -> N
     assert res_url["ok"] is True
     assert res_url["executed_count"] == 1
 
-    # List of URLs capped at 1 when max_tabs=0
-    res_cap_low = gh.browse_swarm(
-        ["https://a.example.com", "https://b.example.com", "https://c.example.com"],
-        max_tabs=0,
-        transport=_transport,
-    )
-    assert res_cap_low["max_tabs"] == 1
-    assert res_cap_low["executed_count"] == 1
+    # Rev-28: invalid max_tabs (<= 0) raises ValueError instead of clamping
+    for bad_max_tabs in (0, -5):
+        with pytest.raises(ValueError):
+            gh.browse_swarm(
+                ["https://a.example.com", "https://b.example.com", "https://c.example.com"],
+                max_tabs=bad_max_tabs,
+                transport=_transport,
+            )
 
-    # max_tabs=99 capped to 32
+    # Rev-28: large max_tabs and None are NEVER clamped downward
     urls = [f"https://page-{idx}.example.com" for idx in range(40)]
-    res_cap_high = gh.browse_swarm(urls, max_tabs=99, transport=_transport)
-    assert res_cap_high["max_tabs"] == 32
-    assert res_cap_high["executed_count"] == 32
+    for high_cap in (64, 128, 256):
+        res_cap_high = gh.browse_swarm(urls, max_tabs=high_cap, transport=_transport)
+        assert res_cap_high["max_tabs"] == high_cap
+        assert res_cap_high["executed_count"] == 40
+
+    res_cap_none = gh.browse_swarm(urls, max_tabs=None, transport=_transport)
+    assert res_cap_none["max_tabs"] is None
+    assert res_cap_none["executed_count"] == 40
 
     # Invalid mode raises ValueError
     with pytest.raises(ValueError):
@@ -556,7 +561,7 @@ def test_browse_swarm_input_normalization_and_max_tabs_caps(tmp_path: Path) -> N
 
     # Receipt log written inside tmp_path
     receipts = _read_jsonl(tmp_path / ".ops" / "cul_outcomes.jsonl")
-    assert len(receipts) >= 4
+    assert len(receipts) >= 6
     assert all(row.get("method") == "browse_swarm" for row in receipts)
 
 
@@ -2535,3 +2540,170 @@ def test_regression_v2_bonus_runtime_empty_axtree_without_image_abstains(
     assert res["results"][0]["status"] == "abstained"
     assert res["results"][0]["modality_selected"] == "jev_vision_pyramid"
     assert vision.calls == 0
+
+
+# ---------------------------------------------------------------------------
+# S-0 Contracts & S-01b Containment Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("surface", ["desktop", "computer", "universal", "browser"])
+@pytest.mark.parametrize(
+    "target",
+    ["notepad", "http://127.0.0.1:8000", "http://localhost:3000"],
+)
+def test_s01b_foreground_copilot_unarmed_fail_closed_all_surfaces_and_localhost(
+    tmp_path: Path,
+    surface: str,
+    target: str,
+) -> None:
+    policy = TierPolicy(repo_root=tmp_path)
+    decision = policy.evaluate(
+        "click",
+        target,
+        surface=surface,
+        context={"desktop_tier": "foreground_copilot"},
+    )
+    assert decision.allowed is False
+    assert decision.requires_human_handoff is True
+    assert decision.tier == "TIER_B"
+    assert decision.rule_id == "FOREGROUND_COPILOT_UNARMED"
+    assert decision.denial_reason == "foreground_copilot_not_armed"
+    assert "foreground_copilot_not_armed" in decision.reason
+
+
+def test_s01b_explicit_disarm_overrides_copilot_armed_true(tmp_path: Path) -> None:
+    policy = TierPolicy(repo_root=tmp_path)
+
+    # arm_foreground_copilot=False overrides context copilot_armed=True
+    d1 = policy.evaluate(
+        "click",
+        "notepad",
+        surface="desktop",
+        context={"desktop_tier": "foreground_copilot", "copilot_armed": True},
+        arm_foreground_copilot=False,
+    )
+    assert d1.allowed is False
+    assert d1.requires_human_handoff is True
+    assert d1.tier == "TIER_B"
+    assert d1.rule_id == "FOREGROUND_COPILOT_UNARMED"
+    assert d1.denial_reason == "foreground_copilot_not_armed"
+    assert "foreground_copilot_not_armed" in d1.reason
+
+    # context arm_foreground_copilot=False overrides copilot_armed=True
+    d2 = policy.evaluate(
+        "click",
+        "notepad",
+        surface="desktop",
+        context={
+            "desktop_tier": "foreground_copilot",
+            "arm_foreground_copilot": False,
+            "copilot_armed": True,
+        },
+    )
+    assert d2.allowed is False
+    assert d2.requires_human_handoff is True
+    assert d2.tier == "TIER_B"
+    assert d2.rule_id == "FOREGROUND_COPILOT_UNARMED"
+    assert d2.denial_reason == "foreground_copilot_not_armed"
+
+    # arm_foreground_copilot=True allows mutating desktop action when not contradicted
+    d3 = policy.evaluate(
+        "click",
+        "notepad",
+        surface="desktop",
+        context={"desktop_tier": "foreground_copilot"},
+        arm_foreground_copilot=True,
+    )
+    assert d3.allowed is True
+    assert d3.tier == "TIER_A"
+    assert d3.requires_human_handoff is False
+
+
+def test_canonical_desktop_tier_normalization(tmp_path: Path) -> None:
+    from fractalpus.cul.tier_policy import normalize_desktop_tier
+
+    assert normalize_desktop_tier("watchable_vd") == "watchable_os_desktop"
+    assert normalize_desktop_tier("watchable_os_desktop") == "watchable_os_desktop"
+    assert normalize_desktop_tier("WATCHABLE_VD ") == "watchable_os_desktop"
+    assert normalize_desktop_tier(None) == "isolated_hdesk"
+    assert normalize_desktop_tier("") == "isolated_hdesk"
+    assert normalize_desktop_tier("bogus") == "bogus"
+
+    policy = TierPolicy(repo_root=tmp_path)
+    decision = policy.evaluate(
+        "click",
+        "notepad",
+        surface="desktop",
+        context={"desktop_tier": "bogus"},
+    )
+    assert decision.allowed is False
+    assert decision.tier == "TIER_B"
+
+
+def test_browser_mode_parity_and_persistent_profile_default() -> None:
+    from fractalpus.cul.ghost_hands import normalize_browser_mode, to_gh2_browser_mode
+
+    assert GhostHandsConfig().default_browser_mode == "persistent_profile"
+
+    for raw in (None, "", "persistent_profile", "persistent_swarm", "persistent", "swarm"):
+        assert normalize_browser_mode(raw) == "persistent_profile"
+    for raw in ("attach_user", "attach"):
+        assert normalize_browser_mode(raw) == "attach_user"
+    for raw in ("auto_dual", "auto"):
+        assert normalize_browser_mode(raw) == "auto_dual"
+
+    with pytest.raises(ValueError):
+        normalize_browser_mode("unknown_browser_mode")
+
+    assert to_gh2_browser_mode("persistent_profile") == "persistent"
+    assert to_gh2_browser_mode("attach_user") == "attach"
+    assert to_gh2_browser_mode("auto_dual") == "auto"
+
+
+def test_rev28_zero_hard_caps_config_and_validation(tmp_path: Path) -> None:
+    assert GhostHandsConfig().default_max_tabs is None
+    gh = _make_ghost_hands(tmp_path)
+
+    def _transport(tab: dict[str, Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
+        return {"content": "ok"}
+
+    urls = [f"https://rev28-{i}.example.com" for i in range(40)]
+    for cap in (64, 128, 256):
+        res = gh.browse_swarm(urls, max_tabs=cap, transport=_transport)
+        assert res["max_tabs"] == cap
+        assert res["executed_count"] == 40
+
+    res_none = gh.browse_swarm(urls, max_tabs=None, transport=_transport)
+    assert res_none["max_tabs"] is None
+    assert res_none["executed_count"] == 40
+
+    for invalid_cap in (0, -1, -5, True, False):
+        with pytest.raises(ValueError):
+            gh.browse_swarm(urls[:2], max_tabs=invalid_cap, transport=_transport)
+
+
+def test_real_gh1_gh2_wiring_symbols_and_watchable_vd_normalization(tmp_path: Path) -> None:
+    import inspect
+
+    from fractalpus.cul.desktop_matrix import DesktopMatrix
+    from fractalpus.cul.real_browser_bridge import acquire_real_browser
+    from fractalpus.cul.tier_policy import normalize_desktop_tier
+    from fractalpus.cul.web_swarm import TabTaskSpec, WebSwarmOrchestrator
+
+    assert inspect.isclass(WebSwarmOrchestrator)
+    assert inspect.isclass(TabTaskSpec)
+    assert callable(acquire_real_browser)
+    assert inspect.isclass(DesktopMatrix)
+    assert normalize_desktop_tier("watchable_vd") == "watchable_os_desktop"
+
+    # Verify GhostHands.desktop_do accepts watchable_vd alias without error
+    gh = GhostHands(config=GhostHandsConfig(repo_root=tmp_path))
+    res = gh.desktop_do(
+        "notepad",
+        ["click"],
+        desktop_tier="watchable_vd",
+        backend=lambda app, action, *a, **kw: {"ok": True},
+    )
+    assert res["ok"] is True
+    assert res["desktop_tier"] in ("watchable_os_desktop", "watchable_vd")

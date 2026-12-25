@@ -9632,6 +9632,50 @@ def _hands_is_policy_paused_or_blocked(payload: dict[str, Any]) -> bool:
     return False
 
 
+_HANDS_PATH_FIELDS = (
+    "persistent_profile_dir",
+    "attach_launch_hint",
+    "launch_shortcut",
+    "cul_cli_path",
+    "culd_path",
+    "binary_path",
+    "kill_switch_path",
+)
+
+
+def _sanitize_hands_mapping(mapping: dict[str, Any], mask_fn: Any, redact_ws_fn: Any) -> dict[str, Any]:
+    out = dict(mapping)
+    for key in _HANDS_PATH_FIELDS:
+        if key in out and isinstance(out[key], str) and out[key]:
+            out[key] = mask_fn(out[key])
+    if "ws_debugger_url" in out and isinstance(out["ws_debugger_url"], str) and out["ws_debugger_url"]:
+        out["ws_debugger_url"] = redact_ws_fn(out["ws_debugger_url"])
+    return out
+
+
+def _sanitize_hands_payload(payload: dict[str, Any], ab: Any) -> dict[str, Any]:
+    mask_fn = getattr(ab, "mask_home_path", None)
+    redact_ws_fn = getattr(ab, "redact_ws_debugger_url", None)
+    if not callable(mask_fn) or not callable(redact_ws_fn):
+        return payload
+    out = _sanitize_hands_mapping(payload, mask_fn, redact_ws_fn)
+    for nested_key in ("desktop", "browser", "authority"):
+        nested = out.get(nested_key)
+        if isinstance(nested, dict):
+            out[nested_key] = _sanitize_hands_mapping(nested, mask_fn, redact_ws_fn)
+    return out
+
+
+def _positive_int(raw: str) -> int:
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError(f"must be a positive integer, got {raw!r}") from exc
+    if value <= 0:
+        raise argparse.ArgumentTypeError(f"must be a positive integer (>= 1), got {value}")
+    return value
+
+
 def _hands_exit_code(subcmd: str, payload: dict[str, Any]) -> int:
     if subcmd in ("status", "policy", "attach"):
         return 0
@@ -9684,14 +9728,15 @@ def _format_hands_human(subcmd: str, payload: dict[str, Any]) -> str:
         lines.append(f"  cul_cli            : {cul_cli_str}")
         lines.append(f"  culd               : {culd_str}")
         lines.append(f"  native_backend     : {native_backend}")
-        for tier_name in ("isolated_hdesk", "watchable_vd", "foreground_copilot"):
+        for tier_name in ("isolated_hdesk", "watchable_os_desktop", "foreground_copilot"):
+            lookup_names = (tier_name, "watchable_vd") if tier_name == "watchable_os_desktop" else (tier_name,)
             if isinstance(raw_tiers, dict):
-                tier_val = raw_tiers.get(tier_name, desktop.get(tier_name, "unknown"))
+                tier_val = next((raw_tiers[n] for n in lookup_names if n in raw_tiers), desktop.get(tier_name, "unknown"))
             elif isinstance(raw_tiers, list):
-                tier_val = "available" if tier_name in raw_tiers else "unavailable"
+                tier_val = "available" if any(n in raw_tiers for n in lookup_names) else "unavailable"
             else:
-                tier_val = desktop.get(tier_name, "unknown")
-            lines.append(f"  tier.{tier_name:18s}: {tier_val}")
+                tier_val = next((desktop[n] for n in lookup_names if n in desktop), "unknown")
+            lines.append(f"  tier.{tier_name:20s}: {tier_val}")
 
         browser = payload.get("browser") if isinstance(payload.get("browser"), dict) else {}
         binary = browser.get("binary_path") or browser.get("binary_name") or "none"
@@ -9925,12 +9970,32 @@ def cmd_hands(args: argparse.Namespace) -> int:
 
     if not isinstance(payload, dict):
         payload = {"ok": False, "result": payload}
+    else:
+        payload = _sanitize_hands_payload(payload, ab)
 
     if getattr(args, "json", False):
         print(json.dumps(payload, indent=2, default=str))
     else:
         print(_format_hands_human(subcmd, payload))
     return _hands_exit_code(subcmd, payload)
+
+
+_HANDS_TIER_CHOICES = [
+    "isolated_hdesk",
+    "watchable_os_desktop",
+    "watchable_vd",
+    "foreground_copilot",
+]
+_HANDS_MODE_CHOICES = [
+    "persistent_profile",
+    "attach_user",
+    "auto_dual",
+    "persistent",
+    "persistent_swarm",
+    "swarm",
+    "attach",
+    "auto",
+]
 
 
 def _register_hands_subparser(subparsers: argparse._SubParsersAction[Any]) -> None:
@@ -9958,7 +10023,7 @@ def _register_hands_subparser(subparsers: argparse._SubParsersAction[Any]) -> No
     p_hands_desktop.add_argument("--action", action="append", default=[])
     p_hands_desktop.add_argument(
         "--tier",
-        choices=["isolated_hdesk", "watchable_vd", "foreground_copilot"],
+        choices=_HANDS_TIER_CHOICES,
         default="isolated_hdesk",
     )
     p_hands_desktop.add_argument("--copilot-armed", action="store_true")
@@ -9974,11 +10039,11 @@ def _register_hands_subparser(subparsers: argparse._SubParsersAction[Any]) -> No
     p_hands_act.add_argument("--urls", nargs="+", default=None)
     p_hands_act.add_argument(
         "--tier",
-        choices=["isolated_hdesk", "watchable_vd", "foreground_copilot"],
+        choices=_HANDS_TIER_CHOICES,
         default="isolated_hdesk",
     )
-    p_hands_act.add_argument("--mode", choices=["auto", "attach", "swarm"], default="auto")
-    p_hands_act.add_argument("--max-tabs", type=int, default=16)
+    p_hands_act.add_argument("--mode", choices=_HANDS_MODE_CHOICES, default="persistent_profile")
+    p_hands_act.add_argument("--max-tabs", type=_positive_int, default=None)
     p_hands_act.add_argument("--copilot-armed", action="store_true")
     p_hands_act.add_argument("--dry-run", action="store_true")
     p_hands_act.add_argument("--repo", default=".")
@@ -9988,7 +10053,7 @@ def _register_hands_subparser(subparsers: argparse._SubParsersAction[Any]) -> No
     p_hands_windows = hands_sub.add_parser("windows", help="Discover native desktop windows.")
     p_hands_windows.add_argument(
         "--tier",
-        choices=["isolated_hdesk", "watchable_vd", "foreground_copilot"],
+        choices=_HANDS_TIER_CHOICES,
         default="isolated_hdesk",
     )
     p_hands_windows.add_argument("--query", default="")
@@ -10001,7 +10066,7 @@ def _register_hands_subparser(subparsers: argparse._SubParsersAction[Any]) -> No
     p_hands_capture.add_argument("--hwnd", default="")
     p_hands_capture.add_argument(
         "--tier",
-        choices=["isolated_hdesk", "watchable_vd", "foreground_copilot"],
+        choices=_HANDS_TIER_CHOICES,
         default="isolated_hdesk",
     )
     p_hands_capture.add_argument("--out", default="")
@@ -10012,8 +10077,8 @@ def _register_hands_subparser(subparsers: argparse._SubParsersAction[Any]) -> No
     p_hands_browse = hands_sub.add_parser("browse", help="Dispatch parallel real browser navigation.")
     p_hands_browse.add_argument("--urls", nargs="+", default=None)
     p_hands_browse.add_argument("--query", default="")
-    p_hands_browse.add_argument("--max-tabs", type=int, default=16)
-    p_hands_browse.add_argument("--mode", choices=["auto", "attach", "swarm"], default="auto")
+    p_hands_browse.add_argument("--max-tabs", type=_positive_int, default=None)
+    p_hands_browse.add_argument("--mode", choices=_HANDS_MODE_CHOICES, default="persistent_profile")
     p_hands_browse.add_argument("--dry-run", action="store_true")
     p_hands_browse.add_argument("--repo", default=".")
     p_hands_browse.add_argument("--json", action="store_true")
@@ -10032,7 +10097,7 @@ def _register_hands_subparser(subparsers: argparse._SubParsersAction[Any]) -> No
     p_hands_policy.add_argument("--surface", choices=["universal", "desktop", "browser"], default="universal")
     p_hands_policy.add_argument(
         "--tier",
-        choices=["isolated_hdesk", "watchable_vd", "foreground_copilot"],
+        choices=_HANDS_TIER_CHOICES,
         default="isolated_hdesk",
     )
     p_hands_policy.add_argument("--copilot-armed", action="store_true")

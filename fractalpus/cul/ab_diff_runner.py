@@ -688,6 +688,8 @@ async def _run_tab_journey(
     browser_pid: int | None,
     initial_hwnd: int | None,
     events_by_session: dict[str, list[dict[str, Any]]] | None = None,
+    screenshot_format: str = "jpeg",
+    jpeg_quality: int = 80,
 ) -> TabSnapshot:
     started = time.monotonic()
     console_errors: list[str] = []
@@ -846,10 +848,14 @@ async def _run_tab_journey(
         if step_snapshots:
             dom_state["steps"] = step_snapshots
 
+        if screenshot_format.lower() in {"jpeg", "jpg"}:
+            capture_params: dict[str, Any] = {"format": "jpeg", "quality": int(jpeg_quality)}
+        else:
+            capture_params = {"format": "png"}
         ss_resp = await manager.send_command(
             session_id,
             "Page.captureScreenshot",
-            {"format": "png"},
+            capture_params,
             timeout=timeout,
         )
         ss_b64 = ss_resp.get("result", {}).get("data")
@@ -861,8 +867,17 @@ async def _run_tab_journey(
         screenshot_png_bytes = raw
         try:
             screenshot_dhash = compute_dhash_64(raw)
-        except ValueError:
-            screenshot_dhash = ""
+        except (ValueError, OSError):
+            try:
+                from fractalpus.cul.visual_pr_gate import (
+                    _decode_image_rgb_from_bytes,
+                    encode_png_rgb,
+                )
+
+                w, h, rgb = _decode_image_rgb_from_bytes(raw)
+                screenshot_dhash = compute_dhash_64(encode_png_rgb(w, h, rgb))
+            except (ValueError, OSError):
+                screenshot_dhash = ""
 
         _check_focus()
     except Exception as exc:
@@ -897,6 +912,8 @@ async def _run_live_two_tab(
     *,
     headless: bool = True,
     timeout: float = 15.0,
+    screenshot_format: str = "jpeg",
+    jpeg_quality: int = 80,
 ) -> tuple[TabSnapshot, TabSnapshot]:
     if not find_chromium_executable():
         raise RuntimeError("No Chromium/Chrome/Edge executable found on this host")
@@ -983,6 +1000,8 @@ async def _run_live_two_tab(
                         browser_pid=browser.pid,
                         initial_hwnd=initial_hwnd,
                         events_by_session=events_by_session,
+                        screenshot_format=screenshot_format,
+                        jpeg_quality=jpeg_quality,
                     ),
                     _run_tab_journey(
                         manager,
@@ -994,6 +1013,8 @@ async def _run_live_two_tab(
                         browser_pid=browser.pid,
                         initial_hwnd=initial_hwnd,
                         events_by_session=events_by_session,
+                        screenshot_format=screenshot_format,
+                        jpeg_quality=jpeg_quality,
                     ),
                 )
                 return base_snap, cand_snap
@@ -1024,8 +1045,21 @@ async def run_ab_diff(
     headless: bool = True,
     timeout: float = 15.0,
     runner: RunnerCallback | None = None,
+    screenshots_dir: Path | str | None = None,
+    screenshot_format: str = "jpeg",
+    jpeg_quality: int = 80,
 ) -> ABDiffReceipt:
     """Run a parallel 2-tab CDP A/B diff and return a structured receipt."""
+    validated_dir: Path | None = None
+    if screenshots_dir is not None:
+        from fractalpus.cul.visual_qa_runner import (
+            enforce_capture_ring_buffer,
+            validate_private_capture_path,
+            write_capture_metadata,
+        )
+
+        validated_dir = validate_private_capture_path(screenshots_dir)
+
     assertions = load_blind_assertions(Path(assertions_path)) if assertions_path else None
     journey = load_journey(Path(journey_path) if journey_path else None)
 
@@ -1048,7 +1082,34 @@ async def run_ab_diff(
             journey,
             headless=headless,
             timeout=timeout,
+            screenshot_format=screenshot_format,
+            jpeg_quality=jpeg_quality,
         )
+
+    if validated_dir is not None:
+        validated_dir.mkdir(parents=True, exist_ok=True)
+        fmt_is_jpeg = screenshot_format.lower() in {"jpeg", "jpg"}
+        for name, snap in (("baseline", baseline_snap), ("candidate", candidate_snap)):
+            raw = snap.screenshot_png_bytes
+            if not raw:
+                continue
+            if raw.startswith(b"\xff\xd8\xff"):
+                ext, codec, qual = "jpg", "jpeg", int(jpeg_quality)
+            elif raw.startswith(b"\x89PNG"):
+                ext, codec, qual = "png", "png", None
+            elif fmt_is_jpeg:
+                ext, codec, qual = "jpg", "jpeg", int(jpeg_quality)
+            else:
+                ext, codec, qual = "png", "png", None
+            out_path = validated_dir / f"{name}.{ext}"
+            out_path.write_bytes(raw)
+            write_capture_metadata(
+                out_path,
+                capture_root=validated_dir,
+                codec=codec,
+                quality=qual,
+            )
+        enforce_capture_ring_buffer(validated_dir)
 
     return compare_tab_snapshots(baseline_snap, candidate_snap, assertions=assertions)
 
@@ -1078,6 +1139,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         dest="output",
         default=None,
         help="Optional path to write the JSON receipt.",
+    )
+    parser.add_argument(
+        "--screenshots-dir",
+        dest="screenshots_dir",
+        default=None,
+        help="Optional private directory to persist baseline/candidate captures with metadata.",
     )
     parser.add_argument(
         "--headless",
@@ -1135,6 +1202,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 journey_path=Path(args.journey_path) if args.journey_path else None,
                 headless=bool(args.headless),
                 timeout=float(args.timeout),
+                screenshots_dir=Path(args.screenshots_dir) if args.screenshots_dir else None,
             )
         )
         payload = receipt.to_dict()

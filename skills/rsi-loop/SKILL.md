@@ -22,8 +22,9 @@ All claims require full **Jeverage hash-chained receipts** (`peer_sniper_enabled
    ```bash
    fractalpus metrics --ops-dir "<ops_dir>" --markdown
    fractalpus metrics --ops-dir "<ops_dir>" --json --out "<ops_dir>/rsi_metrics.json"
+   python -B -m fractalpus.anti_sandbag_auditor --repo . --strict
    ```
-   Tag MAST bucket: `MAST-SPEC` (roles/contracts/topology), `MAST-ALIGN` (misalignment/duplication), `MAST-VERIFY` (weak/mocked checks/premature pass).
+   Audit under-ambition, invented concurrency/slot caps, and learned helplessness with the exact same rigor as safety and honesty (pair with Dual-Blade `@skeptic`). Tag MAST bucket: `MAST-SPEC` (roles/contracts/topology), `MAST-ALIGN` (misalignment/duplication), `MAST-VERIFY` (weak/mocked checks/premature pass).
 2. **Diagnose:**
 
 | Root Cause | Target | Rule |
@@ -40,7 +41,20 @@ All claims require full **Jeverage hash-chained receipts** (`peer_sniper_enabled
    - Coordinator steps `< 30` (`/ops-delegate`); merge conflicts `0`.
    - Strict 4-tier (`L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Native /swarm Atomic Workers & Subagents`; `L4+` forbidden): launch via `fractalpus bus launch-one --level <L1|L2|L3> --role <role> --auto-role-layer`; audit with `fractalpus bus status --tree`.
    - L3 integrity: `level:L3`, `fractalpus bus validate --kind done`, independent verifier; track first-pass rate by MAST bucket.
+   - Symmetric anti-sandbagging gate: `python -B -m fractalpus.anti_sandbag_auditor --repo . --strict` passes cleanly and Dual-Blade `@skeptic` confirms zero under-ambition, invented concurrency/slot caps, or learned helplessness.
 
-## 3. Anti-Bloat & Receipt Format
+## 3. Meta-Meta Metacognition Protocol (Human Interrupt -> Whole Issue-Family Cure)
+When a human surfaces friction, never stop at patching only the symptom. Ask 3 reflexive questions:
+1. *Why did this instance fail?*
+2. *What structural blind spot made the entire issue family possible?*
+3. *Why didn't our own checks auto-detect it before the human noticed?*
+
+Enforce four permanent laws:
+- **Code Generates Prose:** Auto-generate and sync living docs and truth deterministically from code and manifests instead of duplicating hand-edited prose.
+- **Gates Over Reminders:** Codify recurring invariants into fail-closed CI gates, deterministic auditors, or radars rather than prose wishes.
+- **Anti-Meta-Substitution (`INTENT_META_SUBSTITUTION` — BANNED):** Never silently swap an ambitious, intelligent UX goal for a smaller mechanical proxy (regex string matching, invented magic bloat/KB thresholds, narrow toy slices). Work backward from the real intended UX: Programs handle exact structural facts/state/safety while Intelligence (AI reasoning, parallel specialist councils, hosted `jev-1.16.0` semantic rubrics) owns meaning, judgment, and creative intent expansion. Going above and beyond with rigor is a virtue.
+- **Descend the Stack (Bespoke Composable Tooling):** When a repo repeats or errors on a workflow, canonize it into a composable, parameterized, hybrid deterministic+System-1 SmartScript/tool bespoke to that project rather than paying frontier tokens repeatedly.
+
+## 4. Anti-Bloat & Receipt Format
 Delete superseded/expired rules. Append `3-5` lines:
 `- [Observe] <MAST-*> <event/receipt> -> [Diagnose] <program|role|skill|graveyard|noise> -> [Patch] <file/issue | why + expiry>`

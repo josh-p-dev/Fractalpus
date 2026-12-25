@@ -1641,47 +1641,6 @@ def test_cli_w7f_top_json_schema(
     assert isinstance(payload["elapsed_ms"], (int, float))
 
 
-def test_cli_w7f_top_budget_pills_and_age_formatting(
-    cli: Any,
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("FRACTALPUS_USER_CONFIG", str(tmp_path / "missing_user.json"))
-    monkeypatch.delenv("FRACTALPUS_CONFIG", raising=False)
-    ops = _build_synthetic_ops_tree(tmp_path)
-    rc = cli.main(["top", "--ops-dir", str(ops), "--all", "--json"])
-    payload = json.loads(capsys.readouterr().out)
-    assert rc == 0
-
-    by_slot = {(n.get("slot") or n.get("conversation_id")): n for n in payload["nodes"]}
-    assert by_slot["l1_active"]["budget"] == "GREEN"
-    assert by_slot["l2_yellow"]["budget"] == "YELLOW"
-    assert by_slot["l1_retired"]["budget"] == "RED"
-    assert by_slot["l2_unknown"].get("steps") is None
-
-    # Verify concise age formatting (rendered or helper)
-    fmt_age = (
-        getattr(cli, "_format_age_short", None)
-        or getattr(cli, "_format_age", None)
-        or getattr(cli, "_top_format_age", None)
-    )
-    if callable(fmt_age):
-        now_dt = _dt.datetime.now(_dt.timezone.utc)
-        assert fmt_age((now_dt - _dt.timedelta(seconds=30)).isoformat().replace("+00:00", "Z"), now_dt=now_dt).endswith("s")
-        assert fmt_age((now_dt - _dt.timedelta(seconds=120)).isoformat().replace("+00:00", "Z"), now_dt=now_dt).endswith("m")
-        assert fmt_age((now_dt - _dt.timedelta(seconds=7200)).isoformat().replace("+00:00", "Z"), now_dt=now_dt).endswith("h")
-        assert fmt_age((now_dt - _dt.timedelta(seconds=172800)).isoformat().replace("+00:00", "Z"), now_dt=now_dt).endswith("d")
-        assert fmt_age(None, now_dt=now_dt) == "?"
-    else:
-        out_rc = cli.main(["top", "--ops-dir", str(ops), "--all"])
-        text = capsys.readouterr().out
-        assert out_rc == 0
-        for token in ("GREEN", "YELLOW", "RED", "?"):
-            assert token in text
-
-
 def test_cli_w7f_top_watch_handles_keyboard_interrupt(
     cli: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

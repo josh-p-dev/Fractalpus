@@ -171,9 +171,9 @@ def test_gear_safety_clamp_invariant_and_fallback_reason(
         "universal_substrings": [
             "carbon", "neon-xhigh", "flash_lite", "flash-lite", "claude",
             "anthropic", "opus", "sonnet", "haiku", "neon-high", "neon-medium",
-            "neon-low", "helium-high",
+            "helium-high",
         ],
-        "child_only_substrings": ["gemini-helium-medium"],
+        "child_only_substrings": ["gemini-helium-medium", "neon-low"],
     }
     cfg["gear_state"] = {
         "default_gear": "cruise",
@@ -195,7 +195,7 @@ def test_gear_safety_clamp_invariant_and_fallback_reason(
     # Mutation-minded assertion: cruise.l1 primary bucket is strictly banned here,
     # so disabling fallback logic would leave l1 empty and omit fallback_reason.
     cruise = gs.resolve_gear(cfg, requested_gear="cruise", override=True)
-    assert cruise["dropped_banned"]["l1"] == ["gemini-helium-medium"]
+    assert cruise["dropped_banned"]["l1"] == ["gemini-helium-high", "gemini-helium-medium"]
     assert cruise["models"]["l1"] == ["gemini-helium-low"]
     assert "l1" in cruise["fallback_reason"]
     assert "gemini-helium-low" in cruise["fallback_reason"]["l1"]
@@ -569,7 +569,7 @@ def test_gear_shifting_main_format_table_clamped_and_override(
 def test_gear_index_removed_and_fanout_caps() -> None:
     assert not hasattr(gs, "GEAR_INDEX")
     caps = {g: gs.DEFAULT_GEARS[g]["fanout_cap"] for g in ("eco", "cruise", "high", "overdrive")}
-    assert caps == {"eco": 3, "cruise": 5, "high": 8, "overdrive": 10}
+    assert caps == {"eco": None, "cruise": None, "high": None, "overdrive": None}
 
 
 def test_usl_n_peak_and_edge_cases() -> None:

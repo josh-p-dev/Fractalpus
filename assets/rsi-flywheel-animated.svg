@@ -1,56 +1,100 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1280 600" width="1280" height="600" role="img" aria-labelledby="rsi-title rsi-desc">
-  <title id="rsi-title">Fractalpus Closed-Loop RSI Flywheel</title>
-  <desc id="rsi-desc">Animated v2.10.1+ 7-stage closed-loop Recursive Self-Improvement flywheel governed by the 6-stage causal ladder (DETECTED, DECIDED, ENFORCED, TRANSFERRED, REPLICATED, ACCELERATED): Observe and org_vitals with live 1.093ms self-hosting telemetry and graveyard loop and Warm-Up Adaptive RSI Anomaly Detector, Propose and Borax Hunt, 4-Tier Disjoint Build, Mutation and Jev/Astra Gates, Merge and Self-Upgrade, Stage Gate (ENFORCED), and Held-Out G0 to G1 Transfer with preregistered revert on negative or ceiling outcomes, looping back into Observe with telemetry pulse orbs.</desc>
+  <title id="rsi-title">Fractalpus v3 · Living RSI Organism Flywheel</title>
+  <desc id="rsi-desc">Animated Fractalpus v3 Living RSI Organism 7-stage closed-loop Recursive Self-Improvement flywheel governed by the 6-stage causal ladder (DETECTED, DECIDED, ENFORCED, TRANSFERRED, REPLICATED, ACCELERATED): Observe and Causal Graveyard v2 (NC-RSI-1) with Warm-Up Adaptive Anomaly Detector, Propose and Self-Healing SmartScripts JIT, 4-Tier Disjoint Build with Empirical GEPA patch evolution, Jev System-1 Gates and kill-oracles, Empirical GEPA / AutoPR merge and atomic self-upgrade, immutable_rails (32/32) (exit 3) and 99/99 Borax stage gate witness, and Blind Holdout G0 to G1 Transfer with revert on regress, looping back into Observe with bioluminescent telemetry pulse orbs.</desc>
 
   <defs>
     <style><![CDATA[
       :root {
         --bg-base: #070b14;
         --bg-elev: #0d1526;
-        --grid-line: rgba(56, 189, 248, 0.06);
+        --bg-stop-a: #070b14;
+        --bg-stop-b: #0a1020;
+        --bg-stop-c: #070b14;
+        --grid-line: rgba(30, 41, 59, 0.58);
         --card-fill: #0f172a;
         --card-stroke: #1e293b;
-        --text-primary: #f1f5f9;
-        --text-secondary: #94a3b8;
-        --text-muted: #64748b;
-        --pill-bg: #0f172a;
-        --pill-stroke: #334155;
-        --badge-bg: rgba(14, 165, 233, 0.14);
-        --badge-stroke: rgba(56, 189, 248, 0.45);
-        --badge-text: #7dd3fc;
-        --track-bg: rgba(56, 189, 248, 0.14);
+        --text-primary: #f8fafc;
+        --text-secondary: #cbd5e1;
+        --text-muted: #94a3b8;
+        --pill-bg: #0d1526;
+        --pill-stroke: #26344f;
+        --badge-bg: rgba(34, 211, 238, 0.12);
+        --badge-stroke: rgba(34, 211, 238, 0.48);
+        --badge-text: #67e8f9;
+        --track-bg: rgba(34, 211, 238, 0.15);
+        --frame-opacity: 0.55;
+        --glow-opacity: 0.12;
+        --orb-filter: url(#rsi-orb-glow);
+
         --accent-cyan: #22d3ee;
         --accent-blue: #38bdf8;
         --accent-indigo: #818cf8;
-        --accent-violet: #a78bfa;
+        --accent-violet: #a855f7;
         --accent-emerald: #34d399;
         --accent-amber: #fbbf24;
         --accent-rose: #fb7185;
+
+        --s1-bg: rgba(34, 211, 238, 0.14);
+        --s1-stroke: rgba(34, 211, 238, 0.48);
+        --s2-bg: rgba(56, 189, 248, 0.14);
+        --s2-stroke: rgba(56, 189, 248, 0.48);
+        --s3-bg: rgba(129, 140, 248, 0.14);
+        --s3-stroke: rgba(129, 140, 248, 0.48);
+        --s4-bg: rgba(168, 85, 247, 0.15);
+        --s4-stroke: rgba(168, 85, 247, 0.50);
+        --s5-bg: rgba(251, 113, 133, 0.14);
+        --s5-stroke: rgba(251, 113, 133, 0.48);
+        --s6-bg: rgba(251, 191, 36, 0.14);
+        --s6-stroke: rgba(251, 191, 36, 0.48);
+        --s7-bg: rgba(52, 211, 153, 0.14);
+        --s7-stroke: rgba(52, 211, 153, 0.48);
       }
 
       @media (prefers-color-scheme: light) {
         :root {
           --bg-base: #f8fafc;
           --bg-elev: #f1f5f9;
-          --grid-line: rgba(15, 23, 42, 0.055);
+          --bg-stop-a: #f8fafc;
+          --bg-stop-b: #f1f5f9;
+          --bg-stop-c: #f8fafc;
+          --grid-line: rgba(203, 213, 225, 0.52);
           --card-fill: #ffffff;
           --card-stroke: #cbd5e1;
           --text-primary: #0f172a;
-          --text-secondary: #475569;
-          --text-muted: #64748b;
+          --text-secondary: #334155;
+          --text-muted: #475569;
           --pill-bg: #ffffff;
           --pill-stroke: #cbd5e1;
-          --badge-bg: rgba(2, 132, 199, 0.08);
-          --badge-stroke: rgba(2, 132, 199, 0.35);
-          --badge-text: #0369a1;
-          --track-bg: rgba(14, 116, 144, 0.16);
-          --accent-cyan: #0891b2;
-          --accent-blue: #0284c7;
-          --accent-indigo: #4f46e5;
-          --accent-violet: #7c3aed;
-          --accent-emerald: #059669;
-          --accent-amber: #d97706;
-          --accent-rose: #e11d48;
+          --badge-bg: rgba(14, 116, 144, 0.09);
+          --badge-stroke: rgba(14, 116, 144, 0.45);
+          --badge-text: #0e7490;
+          --track-bg: rgba(15, 23, 42, 0.08);
+          --frame-opacity: 0.48;
+          --glow-opacity: 0.07;
+          --orb-filter: none;
+
+          --accent-cyan: #0e7490;
+          --accent-blue: #0369a1;
+          --accent-indigo: #4338ca;
+          --accent-violet: #7e22ce;
+          --accent-emerald: #047857;
+          --accent-amber: #b45309;
+          --accent-rose: #be123c;
+
+          --s1-bg: rgba(14, 116, 144, 0.10);
+          --s1-stroke: rgba(14, 116, 144, 0.44);
+          --s2-bg: rgba(3, 105, 161, 0.10);
+          --s2-stroke: rgba(3, 105, 161, 0.44);
+          --s3-bg: rgba(67, 56, 202, 0.10);
+          --s3-stroke: rgba(67, 56, 202, 0.44);
+          --s4-bg: rgba(126, 34, 206, 0.10);
+          --s4-stroke: rgba(126, 34, 206, 0.44);
+          --s5-bg: rgba(190, 18, 60, 0.09);
+          --s5-stroke: rgba(190, 18, 60, 0.42);
+          --s6-bg: rgba(180, 83, 9, 0.10);
+          --s6-stroke: rgba(180, 83, 9, 0.44);
+          --s7-bg: rgba(4, 120, 87, 0.10);
+          --s7-stroke: rgba(4, 120, 87, 0.44);
         }
       }
 
@@ -58,25 +102,47 @@
         :root {
           --bg-base: #070b14;
           --bg-elev: #0d1526;
-          --grid-line: rgba(56, 189, 248, 0.06);
+          --bg-stop-a: #070b14;
+          --bg-stop-b: #0a1020;
+          --bg-stop-c: #070b14;
+          --grid-line: rgba(30, 41, 59, 0.58);
           --card-fill: #0f172a;
           --card-stroke: #1e293b;
-          --text-primary: #f1f5f9;
-          --text-secondary: #94a3b8;
-          --text-muted: #64748b;
-          --pill-bg: #0f172a;
-          --pill-stroke: #334155;
-          --badge-bg: rgba(14, 165, 233, 0.14);
-          --badge-stroke: rgba(56, 189, 248, 0.45);
-          --badge-text: #7dd3fc;
-          --track-bg: rgba(56, 189, 248, 0.14);
+          --text-primary: #f8fafc;
+          --text-secondary: #cbd5e1;
+          --text-muted: #94a3b8;
+          --pill-bg: #0d1526;
+          --pill-stroke: #26344f;
+          --badge-bg: rgba(34, 211, 238, 0.12);
+          --badge-stroke: rgba(34, 211, 238, 0.48);
+          --badge-text: #67e8f9;
+          --track-bg: rgba(34, 211, 238, 0.15);
+          --frame-opacity: 0.55;
+          --glow-opacity: 0.12;
+          --orb-filter: url(#rsi-orb-glow);
+
           --accent-cyan: #22d3ee;
           --accent-blue: #38bdf8;
           --accent-indigo: #818cf8;
-          --accent-violet: #a78bfa;
+          --accent-violet: #a855f7;
           --accent-emerald: #34d399;
           --accent-amber: #fbbf24;
           --accent-rose: #fb7185;
+
+          --s1-bg: rgba(34, 211, 238, 0.14);
+          --s1-stroke: rgba(34, 211, 238, 0.48);
+          --s2-bg: rgba(56, 189, 248, 0.14);
+          --s2-stroke: rgba(56, 189, 248, 0.48);
+          --s3-bg: rgba(129, 140, 248, 0.14);
+          --s3-stroke: rgba(129, 140, 248, 0.48);
+          --s4-bg: rgba(168, 85, 247, 0.15);
+          --s4-stroke: rgba(168, 85, 247, 0.50);
+          --s5-bg: rgba(251, 113, 133, 0.14);
+          --s5-stroke: rgba(251, 113, 133, 0.48);
+          --s6-bg: rgba(251, 191, 36, 0.14);
+          --s6-stroke: rgba(251, 191, 36, 0.48);
+          --s7-bg: rgba(52, 211, 153, 0.14);
+          --s7-stroke: rgba(52, 211, 153, 0.48);
         }
       }
 
@@ -88,14 +154,63 @@
       }
 
       .bg-base { fill: var(--bg-base); }
+      .stop-bg-a { stop-color: var(--bg-stop-a); }
+      .stop-bg-b { stop-color: var(--bg-stop-b); }
+      .stop-bg-c { stop-color: var(--bg-stop-c); }
+
+      .stop-cyan { stop-color: var(--accent-cyan); }
+      .stop-blue { stop-color: var(--accent-blue); }
+      .stop-indigo { stop-color: var(--accent-indigo); }
+      .stop-violet { stop-color: var(--accent-violet); }
+      .stop-amber { stop-color: var(--accent-amber); }
+      .stop-emerald { stop-color: var(--accent-emerald); }
+
+      .stop-frame-cyan { stop-color: var(--accent-cyan); stop-opacity: var(--frame-opacity); }
+      .stop-frame-violet { stop-color: var(--accent-violet); stop-opacity: var(--frame-opacity); }
+      .stop-frame-amber { stop-color: var(--accent-amber); stop-opacity: var(--frame-opacity); }
+      .stop-frame-emerald { stop-color: var(--accent-emerald); stop-opacity: var(--frame-opacity); }
+
+      .stop-glow-cyan { stop-color: var(--accent-cyan); stop-opacity: var(--glow-opacity); }
+      .stop-glow-violet { stop-color: var(--accent-violet); stop-opacity: var(--glow-opacity); }
+      .stop-glow-emerald { stop-color: var(--accent-emerald); stop-opacity: var(--glow-opacity); }
+      .stop-glow-fade { stop-color: var(--bg-base); stop-opacity: 0; }
+
       .card-bg { fill: var(--card-fill); stroke: var(--card-stroke); stroke-width: 1.5; }
       .text-primary { fill: var(--text-primary); }
       .text-secondary { fill: var(--text-secondary); }
       .text-muted { fill: var(--text-muted); }
-      .pill-bg { fill: var(--pill-bg); stroke: var(--pill-stroke); stroke-width: 1.25; }
-      .badge-bg { fill: var(--badge-bg); stroke: var(--badge-stroke); stroke-width: 1.2; }
+      .pill-bg { fill: var(--pill-bg); stroke: var(--pill-stroke); stroke-width: 1.3; }
+      .badge-bg { fill: var(--badge-bg); stroke: var(--badge-stroke); stroke-width: 1.25; }
       .badge-text { fill: var(--badge-text); }
-      .track-line { stroke: var(--track-bg); stroke-width: 3; fill: none; stroke-linecap: round; stroke-linejoin: round; }
+      .track-line { stroke: var(--track-bg); stroke-width: 3.2; fill: none; stroke-linecap: round; stroke-linejoin: round; }
+      .outer-frame { fill: none; stroke: url(#rsi-frame-grad); stroke-width: 1.6; }
+      .corner-bracket { fill: none; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+
+      .num-s1 { fill: var(--s1-bg); stroke: var(--s1-stroke); stroke-width: 1.1; }
+      .num-s2 { fill: var(--s2-bg); stroke: var(--s2-stroke); stroke-width: 1.1; }
+      .num-s3 { fill: var(--s3-bg); stroke: var(--s3-stroke); stroke-width: 1.1; }
+      .num-s4 { fill: var(--s4-bg); stroke: var(--s4-stroke); stroke-width: 1.1; }
+      .num-s5 { fill: var(--s5-bg); stroke: var(--s5-stroke); stroke-width: 1.1; }
+      .num-s6 { fill: var(--s6-bg); stroke: var(--s6-stroke); stroke-width: 1.1; }
+      .num-s7 { fill: var(--s7-bg); stroke: var(--s7-stroke); stroke-width: 1.1; }
+
+      .conn-cyan { stroke: var(--accent-cyan); }
+      .conn-blue { stroke: var(--accent-blue); }
+      .conn-indigo { stroke: var(--accent-indigo); }
+      .conn-violet { stroke: var(--accent-violet); }
+      .conn-amber { stroke: var(--accent-amber); }
+      .conn-emerald { stroke: var(--accent-emerald); }
+
+      .marker-cyan { fill: var(--accent-cyan); }
+      .marker-blue { fill: var(--accent-blue); }
+      .marker-indigo { fill: var(--accent-indigo); }
+      .marker-violet { fill: var(--accent-violet); }
+      .marker-amber { fill: var(--accent-amber); }
+      .marker-emerald { fill: var(--accent-emerald); }
+
+      .orb-emerald { fill: var(--accent-emerald); filter: var(--orb-filter); }
+      .orb-cyan { fill: var(--accent-cyan); filter: var(--orb-filter); }
+      .orb-violet { fill: var(--accent-violet); filter: var(--orb-filter); }
 
       .dash-flow {
         stroke-dasharray: 8 6;
@@ -120,7 +235,7 @@
         to { stroke-dashoffset: -36; }
       }
       @keyframes rsi-pulse {
-        0%, 100% { opacity: 0.45; }
+        0%, 100% { opacity: 0.48; }
         50% { opacity: 1; }
       }
 
@@ -137,138 +252,157 @@
       }
     ]]></style>
 
+    <linearGradient id="rsi-bg-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" class="stop-bg-a"/>
+      <stop offset="55%" class="stop-bg-b"/>
+      <stop offset="100%" class="stop-bg-c"/>
+    </linearGradient>
+
+    <linearGradient id="rsi-frame-grad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" class="stop-frame-cyan"/>
+      <stop offset="33%" class="stop-frame-violet"/>
+      <stop offset="66%" class="stop-frame-amber"/>
+      <stop offset="100%" class="stop-frame-emerald"/>
+    </linearGradient>
+
     <pattern id="rsi-grid" width="32" height="32" patternUnits="userSpaceOnUse">
-      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="var(--grid-line)" stroke-width="1"/>
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="var(--grid-line)" stroke-width="0.7"/>
     </pattern>
 
     <radialGradient id="rsi-glow-tl" cx="15%" cy="15%" r="45%">
-      <stop offset="0%" stop-color="#0ea5e9" stop-opacity="0.16"/>
-      <stop offset="100%" stop-color="#0ea5e9" stop-opacity="0"/>
+      <stop offset="0%" class="stop-glow-cyan"/>
+      <stop offset="100%" class="stop-glow-fade"/>
     </radialGradient>
     <radialGradient id="rsi-glow-br" cx="85%" cy="85%" r="45%">
-      <stop offset="0%" stop-color="#8b5cf6" stop-opacity="0.16"/>
-      <stop offset="100%" stop-color="#8b5cf6" stop-opacity="0"/>
+      <stop offset="0%" class="stop-glow-violet"/>
+      <stop offset="100%" class="stop-glow-fade"/>
     </radialGradient>
     <radialGradient id="rsi-glow-loop" cx="6%" cy="52%" r="22%">
-      <stop offset="0%" stop-color="#10b981" stop-opacity="0.18"/>
-      <stop offset="100%" stop-color="#10b981" stop-opacity="0"/>
+      <stop offset="0%" class="stop-glow-emerald"/>
+      <stop offset="100%" class="stop-glow-fade"/>
     </radialGradient>
 
-    <linearGradient id="rsi-grad-fwd" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#22d3ee"/>
-      <stop offset="35%" stop-color="#38bdf8"/>
-      <stop offset="70%" stop-color="#818cf8"/>
-      <stop offset="100%" stop-color="#a78bfa"/>
+    <linearGradient id="rsi-grad-fwd" gradientUnits="userSpaceOnUse" x1="160" y1="128" x2="1120" y2="128">
+      <stop offset="0%" class="stop-cyan"/>
+      <stop offset="34%" class="stop-blue"/>
+      <stop offset="68%" class="stop-indigo"/>
+      <stop offset="100%" class="stop-violet"/>
     </linearGradient>
 
     <linearGradient id="rsi-grad-ret" x1="0%" y1="100%" x2="0%" y2="0%">
-      <stop offset="0%" stop-color="#34d399"/>
-      <stop offset="50%" stop-color="#22d3ee"/>
-      <stop offset="100%" stop-color="#38bdf8"/>
-    </linearGradient>
-
-    <linearGradient id="rsi-grad-rev" x1="100%" y1="0%" x2="0%" y2="0%">
-      <stop offset="0%" stop-color="#a78bfa"/>
-      <stop offset="50%" stop-color="#fbbf24"/>
-      <stop offset="100%" stop-color="#34d399"/>
+      <stop offset="0%" class="stop-emerald"/>
+      <stop offset="50%" class="stop-cyan"/>
+      <stop offset="100%" class="stop-blue"/>
     </linearGradient>
 
     <filter id="rsi-orb-glow" filterUnits="userSpaceOnUse" x="0" y="0" width="1280" height="600">
-      <feGaussianBlur stdDeviation="4" result="blur"/>
+      <feGaussianBlur stdDeviation="3.5" result="blur"/>
       <feMerge>
         <feMergeNode in="blur"/>
         <feMergeNode in="SourceGraphic"/>
       </feMerge>
     </filter>
 
-    <!-- Continuous closed loop path for orbiting telemetry orbs -->
-    <path id="rsi-loop-path" d="M 332 212 L 364 212 M 624 212 L 656 212 M 916 212 L 948 212 M 1078 276 L 1078 344 M 918 408 L 785 408 M 495 408 L 362 408" fill="none"/>
-
     <!-- Dedicated continuous serpentine path (no jumps) for smooth animateMotion -->
-    <path id="rsi-orbit-full" d="M 202 212 L 494 212 L 786 212 L 1078 212 C 1185 212 1236 212 1236 310 C 1236 408 1185 408 1063 408 L 640 408 L 217 408 C 52 408 26 392 26 310 C 26 228 52 212 202 212 Z" fill="none"/>
+    <path id="rsi-orbit-full" d="M 202 215 L 494 215 L 786 215 L 1078 215 C 1185 215 1236 215 1236 316 C 1236 417 1185 417 1063 417 L 640 417 L 217 417 C 52 417 26 400 26 316 C 26 232 52 215 202 215 Z" fill="none"/>
 
     <!-- Return feedback arc from Stage 7 back into Stage 1 -->
-    <path id="rsi-return-path" d="M 72 408 C 22 408 22 212 72 212" fill="none"/>
+    <path id="rsi-return-path" d="M 72 417 C 22 417 22 215 72 215" fill="none"/>
 
-    <marker id="rsi-arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#22d3ee"/>
+    <marker id="rsi-arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.2" markerHeight="6.2" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" class="marker-cyan"/>
     </marker>
-    <marker id="rsi-arrow-violet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#a78bfa"/>
+    <marker id="rsi-arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.2" markerHeight="6.2" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" class="marker-blue"/>
     </marker>
-    <marker id="rsi-arrow-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#34d399"/>
+    <marker id="rsi-arrow-indigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.2" markerHeight="6.2" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" class="marker-indigo"/>
     </marker>
-    <marker id="rsi-arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#fbbf24"/>
+    <marker id="rsi-arrow-violet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.2" markerHeight="6.2" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" class="marker-violet"/>
+    </marker>
+    <marker id="rsi-arrow-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.2" markerHeight="6.2" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" class="marker-emerald"/>
+    </marker>
+    <marker id="rsi-arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.2" markerHeight="6.2" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" class="marker-amber"/>
     </marker>
   </defs>
 
   <!-- Opaque full-bleed background -->
-  <rect x="0" y="0" width="1280" height="600" class="bg-base"/>
+  <rect x="0" y="0" width="1280" height="600" fill="#070b14" opacity="1" fill-opacity="1" class="bg-base"/>
+  <rect x="0" y="0" width="1280" height="600" fill="url(#rsi-bg-grad)"/>
   <rect x="0" y="0" width="1280" height="600" fill="url(#rsi-grid)"/>
   <rect x="0" y="0" width="1280" height="600" fill="url(#rsi-glow-tl)"/>
   <rect x="0" y="0" width="1280" height="600" fill="url(#rsi-glow-br)"/>
   <rect x="0" y="0" width="1280" height="600" fill="url(#rsi-glow-loop)"/>
 
-  <!-- Subtle outer telemetry frame -->
-  <rect x="12" y="12" width="1256" height="576" rx="18" fill="none" stroke="var(--card-stroke)" stroke-width="1" opacity="0.65"/>
+  <!-- Bioluminescent outer telemetry frame + corner brackets -->
+  <rect x="10" y="10" width="1260" height="580" rx="16" class="outer-frame"/>
+  <path d="M 10 34 L 10 10 L 34 10" class="corner-bracket conn-cyan"/>
+  <path d="M 1246 10 L 1270 10 L 1270 34" class="corner-bracket conn-violet"/>
+  <path d="M 10 566 L 10 590 L 34 590" class="corner-bracket conn-emerald"/>
+  <path d="M 1246 590 L 1270 590 L 1270 566" class="corner-bracket conn-amber"/>
 
   <!-- Header Badge -->
-  <g transform="translate(640, 44)">
-    <rect x="-228" y="-14" width="456" height="28" rx="14" class="badge-bg"/>
-    <circle cx="-208" cy="0" r="4" fill="var(--accent-cyan)" class="pulse-ring"/>
-    <text x="6" y="4.5" text-anchor="middle" class="font-mono badge-text" font-size="11.2" font-weight="700" letter-spacing="1.2">FRACTALPUS v2.10.1+ · CLOSED-LOOP RSI FLYWHEEL</text>
+  <g transform="translate(640, 39)">
+    <rect x="-252" y="-15" width="504" height="30" rx="15" class="badge-bg"/>
+    <circle cx="-230" cy="0" r="4" fill="var(--accent-cyan)" class="pulse-ring"/>
+    <text x="8" y="4.2" text-anchor="middle" class="font-mono badge-text" font-size="11.5" font-weight="700" letter-spacing="1.2">FRACTALPUS v3 · LIVING RSI ORGANISM FLYWHEEL</text>
   </g>
 
-  <!-- Header Flow Subtitle -->
-  <text x="640" y="92" text-anchor="middle" class="font-sans text-primary" font-size="18.5" font-weight="700" letter-spacing="-0.2">
-    Observe → Propose → 4-Tier Build → Verify → Merge → Stage Gate → Held-Out Transfer (or Revert)
+  <!-- Commanding Header Title + Flow Subtitle -->
+  <text x="640" y="87" text-anchor="middle" class="font-sans text-primary" font-size="22.5" font-weight="800" letter-spacing="-0.3">
+    Living RSI Organism — Closed-Loop Flywheel
   </text>
-  <line x1="220" y1="112" x2="1060" y2="112" stroke="url(#rsi-grad-fwd)" stroke-width="1" opacity="0.35"/>
+  <text x="640" y="112" text-anchor="middle" class="font-mono text-secondary" font-size="12" font-weight="600" letter-spacing="0.2">
+    Observe → Propose &amp; JIT → Build → Jev Gates → AutoPR → 32/32 Rails · 99/99 Borax → G0→G1 (or Revert)
+  </text>
+  <line x1="160" y1="128" x2="1120" y2="128" stroke="url(#rsi-grad-fwd)" stroke-width="1.4" opacity="0.5"/>
 
   <!-- Base connector tracks -->
   <g>
     <!-- Row 1: 1→2, 2→3, 3→4 -->
-    <line x1="332" y1="212" x2="360" y2="212" class="track-line"/>
-    <line x1="624" y1="212" x2="652" y2="212" class="track-line"/>
-    <line x1="916" y1="212" x2="944" y2="212" class="track-line"/>
+    <line x1="332" y1="215" x2="360" y2="215" class="track-line"/>
+    <line x1="624" y1="215" x2="652" y2="215" class="track-line"/>
+    <line x1="916" y1="215" x2="944" y2="215" class="track-line"/>
     <!-- Serpentine 4→5 -->
-    <line x1="1078" y1="276" x2="1078" y2="338" class="track-line"/>
+    <line x1="1078" y1="282" x2="1078" y2="344" class="track-line"/>
     <!-- Row 2: 5→6, 6→7 -->
-    <line x1="918" y1="408" x2="791" y2="408" class="track-line"/>
-    <line x1="495" y1="408" x2="368" y2="408" class="track-line"/>
+    <line x1="918" y1="417" x2="791" y2="417" class="track-line"/>
+    <line x1="495" y1="417" x2="368" y2="417" class="track-line"/>
     <!-- Return Feedback Loop 7→1 -->
-    <path d="M 72 408 C 22 408 22 212 72 212" class="track-line"/>
+    <path d="M 72 417 C 22 417 22 215 72 215" class="track-line"/>
   </g>
 
-  <!-- Animated flow connector strokes -->
-  <g fill="none" stroke-width="2.5" stroke-linecap="round">
-    <line x1="332" y1="212" x2="358" y2="212" stroke="#22d3ee" class="dash-flow" marker-end="url(#rsi-arrow-cyan)"/>
-    <line x1="624" y1="212" x2="650" y2="212" stroke="#38bdf8" class="dash-flow" marker-end="url(#rsi-arrow-cyan)"/>
-    <line x1="916" y1="212" x2="942" y2="212" stroke="#818cf8" class="dash-flow" marker-end="url(#rsi-arrow-violet)"/>
-    <line x1="1078" y1="276" x2="1078" y2="336" stroke="#a78bfa" class="dash-flow" marker-end="url(#rsi-arrow-violet)"/>
-    <line x1="918" y1="408" x2="793" y2="408" stroke="#fbbf24" class="dash-flow" marker-end="url(#rsi-arrow-amber)"/>
-    <line x1="495" y1="408" x2="370" y2="408" stroke="#34d399" class="dash-flow" marker-end="url(#rsi-arrow-emerald)"/>
-    <path d="M 72 408 C 22 408 22 212 68 212" stroke="url(#rsi-grad-ret)" stroke-width="3" class="dash-return" marker-end="url(#rsi-arrow-cyan)"/>
+  <!-- Theme-aware animated flow connector strokes -->
+  <g fill="none" stroke-width="2.6" stroke-linecap="round">
+    <line x1="332" y1="215" x2="358" y2="215" class="conn-cyan dash-flow" marker-end="url(#rsi-arrow-cyan)"/>
+    <line x1="624" y1="215" x2="650" y2="215" class="conn-blue dash-flow" marker-end="url(#rsi-arrow-blue)"/>
+    <line x1="916" y1="215" x2="942" y2="215" class="conn-indigo dash-flow" marker-end="url(#rsi-arrow-indigo)"/>
+    <line x1="1078" y1="282" x2="1078" y2="342" class="conn-violet dash-flow" marker-end="url(#rsi-arrow-violet)"/>
+    <line x1="918" y1="417" x2="793" y2="417" class="conn-amber dash-flow" marker-end="url(#rsi-arrow-amber)"/>
+    <line x1="495" y1="417" x2="370" y2="417" class="conn-emerald dash-flow" marker-end="url(#rsi-arrow-emerald)"/>
+    <path d="M 72 417 C 22 417 22 215 68 215" stroke="url(#rsi-grad-ret)" stroke-width="3.2" class="dash-return" marker-end="url(#rsi-arrow-cyan)"/>
   </g>
 
   <!-- Animated pulse orbs (hidden when prefers-reduced-motion: reduce; rendered behind pills and cards) -->
   <g class="motion-only motion-orb">
     <!-- Orb 1: Return feedback pulse 7→1 -->
-    <circle r="5.5" fill="#34d399" filter="url(#rsi-orb-glow)">
+    <circle r="5.5" class="orb-emerald">
       <animateMotion dur="2.8s" repeatCount="indefinite" rotate="auto">
         <mpath href="#rsi-return-path" xlink:href="#rsi-return-path"/>
       </animateMotion>
     </circle>
     <!-- Orb 2: Return feedback trailing pulse -->
-    <circle r="3.5" fill="#22d3ee" filter="url(#rsi-orb-glow)">
+    <circle r="3.8" class="orb-cyan" opacity="0">
+      <set attributeName="opacity" to="1" begin="1.4s" />
       <animateMotion dur="2.8s" begin="1.4s" repeatCount="indefinite" rotate="auto">
         <mpath href="#rsi-return-path" xlink:href="#rsi-return-path"/>
       </animateMotion>
     </circle>
     <!-- Orb 3: Full-loop telemetry packet -->
-    <circle r="4.5" fill="#38bdf8" filter="url(#rsi-orb-glow)" opacity="0.9">
+    <circle r="4.5" class="orb-violet" opacity="0.92">
       <animateMotion dur="9s" repeatCount="indefinite" rotate="auto">
         <mpath href="#rsi-orbit-full" xlink:href="#rsi-orbit-full"/>
       </animateMotion>
@@ -276,134 +410,134 @@
   </g>
 
   <!-- Return loop label pill -->
-  <g transform="translate(34, 310) rotate(-90)">
-    <rect x="-58" y="-11" width="116" height="22" rx="11" class="pill-bg"/>
-    <text x="0" y="3.8" text-anchor="middle" class="font-mono" font-size="9.5" font-weight="700" fill="var(--accent-emerald)" letter-spacing="1.1">FEEDBACK LOOP</text>
+  <g transform="translate(34, 316) rotate(-90)">
+    <rect x="-68" y="-12" width="136" height="24" rx="12" class="pill-bg"/>
+    <text x="0" y="3.8" text-anchor="middle" class="font-mono" font-size="10.6" font-weight="700" fill="var(--accent-emerald)" letter-spacing="1.0">FEEDBACK LOOP</text>
   </g>
 
-  <!-- STAGE 1: Observe & org_vitals -->
+  <!-- STAGE 1: Observe & Causal Graveyard v2 -->
   <g transform="translate(72, 148)">
-    <rect x="0" y="0" width="260" height="128" rx="14" class="card-bg"/>
-    <rect x="0" y="0" width="260" height="4" rx="2" fill="var(--accent-cyan)"/>
-    <rect x="14" y="16" width="38" height="22" rx="6" fill="rgba(34,211,238,0.14)" stroke="rgba(34,211,238,0.45)" stroke-width="1"/>
-    <text x="33" y="31" text-anchor="middle" class="font-mono" font-size="11" font-weight="700" fill="var(--accent-cyan)">01</text>
-    <text x="246" y="30" text-anchor="end" class="font-mono text-muted" font-size="9.5" letter-spacing="0.8">DETECTED</text>
-    <text x="16" y="64" class="font-sans text-primary" font-size="15.5" font-weight="700">Observe &amp; org_vitals</text>
-    <text x="16" y="88" class="font-sans text-secondary" font-size="10.6">1.093ms telemetry/graveyard loop</text>
-    <text x="16" y="106" class="font-sans text-secondary" font-size="10.6">Warm-Up Adaptive Anomaly Detector</text>
+    <rect x="0" y="0" width="260" height="134" rx="14" class="card-bg"/>
+    <rect x="0" y="0" width="260" height="4.5" rx="2" fill="var(--accent-cyan)"/>
+    <rect x="16" y="16" width="40" height="24" rx="6" class="num-s1"/>
+    <text x="36" y="32.5" text-anchor="middle" class="font-mono" font-size="12" font-weight="700" fill="var(--accent-cyan)">01</text>
+    <text x="244" y="32" text-anchor="end" class="font-mono text-muted" font-size="10.8" font-weight="700" letter-spacing="0.7">DETECTED</text>
+    <text x="16" y="68" class="font-sans text-primary" font-size="16.2" font-weight="700">Observe &amp; Graveyard v2</text>
+    <text x="16" y="94" class="font-sans text-secondary" font-size="12.2">Causal Graveyard v2 memory</text>
+    <text x="16" y="114" class="font-sans text-secondary" font-size="12.2">NC-RSI-1 · org_vitals loop</text>
   </g>
 
-  <!-- STAGE 2: Propose & Borax Hunt -->
+  <!-- STAGE 2: Propose & Self-Healing SmartScripts JIT -->
   <g transform="translate(364, 148)">
-    <rect x="0" y="0" width="260" height="128" rx="14" class="card-bg"/>
-    <rect x="0" y="0" width="260" height="4" rx="2" fill="var(--accent-blue)"/>
-    <rect x="14" y="16" width="38" height="22" rx="6" fill="rgba(56,189,248,0.14)" stroke="rgba(56,189,248,0.45)" stroke-width="1"/>
-    <text x="33" y="31" text-anchor="middle" class="font-mono" font-size="11" font-weight="700" fill="var(--accent-blue)">02</text>
-    <text x="246" y="30" text-anchor="end" class="font-mono text-muted" font-size="9.5" letter-spacing="0.8">SPEC</text>
-    <text x="16" y="64" class="font-sans text-primary" font-size="15.5" font-weight="700">Propose &amp; Borax Hunt</text>
-    <text x="16" y="88" class="font-sans text-secondary" font-size="11.5">Astra xhigh counterexamples &amp;</text>
-    <text x="16" y="106" class="font-sans text-secondary" font-size="11.5">k=2 challenger specs</text>
+    <rect x="0" y="0" width="260" height="134" rx="14" class="card-bg"/>
+    <rect x="0" y="0" width="260" height="4.5" rx="2" fill="var(--accent-blue)"/>
+    <rect x="16" y="16" width="40" height="24" rx="6" class="num-s2"/>
+    <text x="36" y="32.5" text-anchor="middle" class="font-mono" font-size="12" font-weight="700" fill="var(--accent-blue)">02</text>
+    <text x="244" y="32" text-anchor="end" class="font-mono text-muted" font-size="10.8" font-weight="700" letter-spacing="0.7">SPEC · JIT</text>
+    <text x="16" y="68" class="font-sans text-primary" font-size="16.2" font-weight="700">Propose &amp; SmartScripts</text>
+    <text x="16" y="94" class="font-sans text-secondary" font-size="12.2">Self-Healing SmartScripts JIT</text>
+    <text x="16" y="114" class="font-sans text-secondary" font-size="12.2">Borax Hunt &amp; k=2 challengers</text>
   </g>
 
-  <!-- STAGE 3: 4-Tier Disjoint Build -->
+  <!-- STAGE 3: 4-Tier Disjoint Build & GEPA -->
   <g transform="translate(656, 148)">
-    <rect x="0" y="0" width="260" height="128" rx="14" class="card-bg"/>
-    <rect x="0" y="0" width="260" height="4" rx="2" fill="var(--accent-indigo)"/>
-    <rect x="14" y="16" width="38" height="22" rx="6" fill="rgba(129,140,248,0.14)" stroke="rgba(129,140,248,0.45)" stroke-width="1"/>
-    <text x="33" y="31" text-anchor="middle" class="font-mono" font-size="11" font-weight="700" fill="var(--accent-indigo)">03</text>
-    <text x="246" y="30" text-anchor="end" class="font-mono text-muted" font-size="9.5" letter-spacing="0.8">BUILD</text>
-    <text x="16" y="64" class="font-sans text-primary" font-size="15.5" font-weight="700">4-Tier Disjoint Build</text>
-    <text x="16" y="88" class="font-sans text-secondary" font-size="11.5">Mode A L3s + native /swarm</text>
-    <text x="16" y="106" class="font-sans text-secondary" font-size="11.5">workers (1 writer/file)</text>
+    <rect x="0" y="0" width="260" height="134" rx="14" class="card-bg"/>
+    <rect x="0" y="0" width="260" height="4.5" rx="2" fill="var(--accent-indigo)"/>
+    <rect x="16" y="16" width="40" height="24" rx="6" class="num-s3"/>
+    <text x="36" y="32.5" text-anchor="middle" class="font-mono" font-size="12" font-weight="700" fill="var(--accent-indigo)">03</text>
+    <text x="244" y="32" text-anchor="end" class="font-mono text-muted" font-size="10.8" font-weight="700" letter-spacing="0.7">BUILD</text>
+    <text x="16" y="68" class="font-sans text-primary" font-size="16.2" font-weight="700">4-Tier Disjoint Build</text>
+    <text x="16" y="94" class="font-sans text-secondary" font-size="12.2">Empirical GEPA patch evolution</text>
+    <text x="16" y="114" class="font-sans text-secondary" font-size="12.2">Swarm workers (1 writer/file)</text>
   </g>
 
-  <!-- STAGE 4: Mutation + Jev/Astra Gates -->
+  <!-- STAGE 4: Jev System-1 Gates -->
   <g transform="translate(948, 148)">
-    <rect x="0" y="0" width="260" height="128" rx="14" class="card-bg"/>
-    <rect x="0" y="0" width="260" height="4" rx="2" fill="var(--accent-violet)"/>
-    <rect x="14" y="16" width="38" height="22" rx="6" fill="rgba(167,139,250,0.14)" stroke="rgba(167,139,250,0.45)" stroke-width="1"/>
-    <text x="33" y="31" text-anchor="middle" class="font-mono" font-size="11" font-weight="700" fill="var(--accent-violet)">04</text>
-    <text x="246" y="30" text-anchor="end" class="font-mono text-muted" font-size="9.5" letter-spacing="0.8">DECIDED</text>
-    <text x="16" y="64" class="font-sans text-primary" font-size="14.0" font-weight="700">Mutation + Jev/Astra Gates</text>
-    <text x="16" y="88" class="font-sans text-secondary" font-size="11.2">Kill-oracles, System-1 jev_gates</text>
-    <text x="16" y="106" class="font-sans text-secondary" font-size="11.2">&amp; System-2 xhigh red-team</text>
+    <rect x="0" y="0" width="260" height="134" rx="14" class="card-bg"/>
+    <rect x="0" y="0" width="260" height="4.5" rx="2" fill="var(--accent-violet)"/>
+    <rect x="16" y="16" width="40" height="24" rx="6" class="num-s4"/>
+    <text x="36" y="32.5" text-anchor="middle" class="font-mono" font-size="12" font-weight="700" fill="var(--accent-violet)">04</text>
+    <text x="244" y="32" text-anchor="end" class="font-mono text-muted" font-size="10.8" font-weight="700" letter-spacing="0.7">DECIDED</text>
+    <text x="16" y="68" class="font-sans text-primary" font-size="16.2" font-weight="700">Jev System-1 Gates</text>
+    <text x="16" y="94" class="font-sans text-secondary" font-size="12.2">Deterministic kill-oracles</text>
+    <text x="16" y="114" class="font-sans text-secondary" font-size="12.2">Mutation &amp; bounded rubric gates</text>
   </g>
 
-  <!-- Inline live telemetry highlight strip between Row 1 and Row 2 -->
-  <g transform="translate(520, 310)">
-    <g transform="translate(-210, 0)">
-      <rect x="-188" y="-14" width="376" height="28" rx="14" class="pill-bg"/>
-      <circle cx="-168" cy="0" r="3.5" fill="var(--accent-cyan)" class="pulse-ring"/>
-      <text x="8" y="4" text-anchor="middle" class="font-mono text-primary" font-size="10.2" font-weight="600">1.093ms self-hosting telemetry / graveyard loop</text>
+  <!-- Inline living RSI organ highlight strip between Row 1 and Row 2 -->
+  <g transform="translate(558, 316)">
+    <g transform="translate(-222, 0)">
+      <rect x="-207" y="-15" width="414" height="30" rx="15" class="pill-bg"/>
+      <circle cx="-186" cy="0" r="3.8" fill="var(--accent-cyan)" class="pulse-ring"/>
+      <text x="9" y="4" text-anchor="middle" class="font-mono text-primary" font-size="11" font-weight="600">Causal Graveyard v2 (NC-RSI-1) · 0 Regress</text>
     </g>
-    <g transform="translate(198, 0)">
-      <rect x="-168" y="-14" width="336" height="28" rx="14" class="pill-bg"/>
-      <circle cx="-148" cy="0" r="3.5" fill="var(--accent-emerald)" class="pulse-ring"/>
-      <text x="8" y="4" text-anchor="middle" class="font-mono text-primary" font-size="10.2" font-weight="600">Warm-Up Adaptive RSI Anomaly Detector</text>
+    <g transform="translate(222, 0)">
+      <rect x="-207" y="-15" width="414" height="30" rx="15" class="pill-bg"/>
+      <circle cx="-186" cy="0" r="3.8" fill="var(--accent-emerald)" class="pulse-ring"/>
+      <text x="9" y="4" text-anchor="middle" class="font-mono text-primary" font-size="11" font-weight="600">Warm-Up Adaptive Anomaly · JIT Recovery</text>
     </g>
   </g>
 
-  <!-- STAGE 5: Merge & Self-Upgrade -->
-  <g transform="translate(918, 344)">
-    <rect x="0" y="0" width="290" height="128" rx="14" class="card-bg"/>
-    <rect x="0" y="0" width="290" height="4" rx="2" fill="var(--accent-rose)"/>
-    <rect x="16" y="16" width="38" height="22" rx="6" fill="rgba(251,113,133,0.14)" stroke="rgba(251,113,133,0.45)" stroke-width="1"/>
-    <text x="35" y="31" text-anchor="middle" class="font-mono" font-size="11" font-weight="700" fill="var(--accent-rose)">05</text>
-    <text x="274" y="30" text-anchor="end" class="font-mono text-muted" font-size="9.5" letter-spacing="0.8">SHIP</text>
-    <text x="18" y="64" class="font-sans text-primary" font-size="15.5" font-weight="700">Merge &amp; Self-Upgrade</text>
-    <text x="18" y="88" class="font-sans text-secondary" font-size="11.5">Fast-forward main &amp;</text>
-    <text x="18" y="106" class="font-sans text-secondary" font-size="11.5">atomic upgrade</text>
+  <!-- STAGE 5: Empirical GEPA / AutoPR -->
+  <g transform="translate(918, 350)">
+    <rect x="0" y="0" width="290" height="134" rx="14" class="card-bg"/>
+    <rect x="0" y="0" width="290" height="4.5" rx="2" fill="var(--accent-rose)"/>
+    <rect x="18" y="16" width="40" height="24" rx="6" class="num-s5"/>
+    <text x="38" y="32.5" text-anchor="middle" class="font-mono" font-size="12" font-weight="700" fill="var(--accent-rose)">05</text>
+    <text x="272" y="32" text-anchor="end" class="font-mono text-muted" font-size="10.8" font-weight="700" letter-spacing="0.7">SHIP</text>
+    <text x="18" y="68" class="font-sans text-primary" font-size="16.2" font-weight="700">Empirical GEPA / AutoPR</text>
+    <text x="18" y="94" class="font-sans text-secondary" font-size="12.2">Auto-authored PRs &amp; receipts</text>
+    <text x="18" y="114" class="font-sans text-secondary" font-size="12.2">FF main &amp; atomic self-upgrade</text>
   </g>
 
-  <!-- STAGE 6: activated_live -->
-  <g transform="translate(495, 344)">
-    <rect x="0" y="0" width="290" height="128" rx="14" class="card-bg"/>
-    <rect x="0" y="0" width="290" height="4" rx="2" fill="var(--accent-amber)"/>
-    <rect x="16" y="16" width="38" height="22" rx="6" fill="rgba(251,191,36,0.14)" stroke="rgba(251,191,36,0.45)" stroke-width="1"/>
-    <text x="35" y="31" text-anchor="middle" class="font-mono" font-size="11" font-weight="700" fill="var(--accent-amber)">06</text>
-    <text x="274" y="30" text-anchor="end" class="font-mono text-muted" font-size="9.5" letter-spacing="0.8">ENFORCED</text>
-    <text x="18" y="64" class="font-mono text-primary" font-size="15.5" font-weight="700">Stage Gate (ENFORCED)</text>
-    <text x="18" y="88" class="font-sans text-secondary" font-size="11.5">Boolean witness (unit ≠ live)</text>
-    <text x="18" y="106" class="font-sans text-secondary" font-size="11.5">6-stage ladder check</text>
+  <!-- STAGE 6: immutable_rails (32/32) & 99/99 Borax -->
+  <g transform="translate(495, 350)">
+    <rect x="0" y="0" width="290" height="134" rx="14" class="card-bg"/>
+    <rect x="0" y="0" width="290" height="4.5" rx="2" fill="var(--accent-amber)"/>
+    <rect x="18" y="16" width="40" height="24" rx="6" class="num-s6"/>
+    <text x="38" y="32.5" text-anchor="middle" class="font-mono" font-size="12" font-weight="700" fill="var(--accent-amber)">06</text>
+    <text x="272" y="32" text-anchor="end" class="font-mono text-muted" font-size="10.8" font-weight="700" letter-spacing="0.7">ENFORCED</text>
+    <text x="18" y="68" class="font-mono text-primary" font-size="14.6" font-weight="700">immutable_rails (32/32)</text>
+    <text x="18" y="94" class="font-sans text-secondary" font-size="12.2">Hard exit 3 · 99/99 Borax gate</text>
+    <text x="18" y="114" class="font-sans text-secondary" font-size="12.2">Stage gate witness (unit ≠ live)</text>
   </g>
 
-  <!-- STAGE 7: Blind G0→G1 Transfer -->
-  <g transform="translate(72, 344)">
-    <rect x="0" y="0" width="290" height="128" rx="14" class="card-bg"/>
-    <rect x="0" y="0" width="290" height="4" rx="2" fill="var(--accent-emerald)"/>
-    <rect x="16" y="16" width="38" height="22" rx="6" fill="rgba(52,211,153,0.14)" stroke="rgba(52,211,153,0.45)" stroke-width="1"/>
-    <text x="35" y="31" text-anchor="middle" class="font-mono" font-size="11" font-weight="700" fill="var(--accent-emerald)">07</text>
-    <text x="274" y="30" text-anchor="end" class="font-mono text-muted" font-size="9.5" letter-spacing="0.8">TRANSFER</text>
-    <text x="18" y="64" class="font-sans text-primary" font-size="15.5" font-weight="700">Blind G0→G1 Transfer</text>
-    <text x="18" y="88" class="font-sans text-secondary" font-size="11.5">Held-out eval (synthetic ≠ live)</text>
-    <text x="18" y="106" class="font-sans text-secondary" font-size="11.5">Promote on gain; revert on regress</text>
+  <!-- STAGE 7: Blind Holdout G0→G1 Transfer -->
+  <g transform="translate(72, 350)">
+    <rect x="0" y="0" width="290" height="134" rx="14" class="card-bg"/>
+    <rect x="0" y="0" width="290" height="4.5" rx="2" fill="var(--accent-emerald)"/>
+    <rect x="18" y="16" width="40" height="24" rx="6" class="num-s7"/>
+    <text x="38" y="32.5" text-anchor="middle" class="font-mono" font-size="12" font-weight="700" fill="var(--accent-emerald)">07</text>
+    <text x="272" y="32" text-anchor="end" class="font-mono text-muted" font-size="10.8" font-weight="700" letter-spacing="0.7">TRANSFERRED</text>
+    <text x="18" y="68" class="font-sans text-primary" font-size="16.2" font-weight="700">Blind Holdout G0→G1</text>
+    <text x="18" y="94" class="font-sans text-secondary" font-size="12.2">Held-out eval (synthetic ≠ live)</text>
+    <text x="18" y="114" class="font-sans text-secondary" font-size="12.2">Promote on gain · revert on regress</text>
   </g>
 
   <!-- Bottom Ethos Pill Strip -->
-  <g transform="translate(640, 532)">
-    <g transform="translate(-310, 0)">
-      <rect x="-86" y="-16" width="172" height="32" rx="16" class="pill-bg"/>
-      <circle cx="-68" cy="0" r="3.5" fill="var(--accent-cyan)"/>
-      <text x="6" y="4.5" text-anchor="middle" class="font-mono text-primary" font-size="11.5" font-weight="600">Friction is a Gift</text>
+  <g transform="translate(640, 529)">
+    <g transform="translate(-300, 0)">
+      <rect x="-90" y="-17" width="180" height="34" rx="17" class="pill-bg"/>
+      <circle cx="-70" cy="0" r="3.8" fill="var(--accent-cyan)"/>
+      <text x="7" y="4.2" text-anchor="middle" class="font-mono text-primary" font-size="11.8" font-weight="600">Friction is a Gift</text>
     </g>
-    <g transform="translate(-105, 0)">
-      <rect x="-84" y="-16" width="168" height="32" rx="16" class="pill-bg"/>
-      <circle cx="-66" cy="0" r="3.5" fill="var(--accent-indigo)"/>
-      <text x="6" y="4.5" text-anchor="middle" class="font-mono text-primary" font-size="11.5" font-weight="600">Programs &gt; Prose</text>
+    <g transform="translate(-100, 0)">
+      <rect x="-90" y="-17" width="180" height="34" rx="17" class="pill-bg"/>
+      <circle cx="-70" cy="0" r="3.8" fill="var(--accent-violet)"/>
+      <text x="7" y="4.2" text-anchor="middle" class="font-mono text-primary" font-size="11.8" font-weight="600">Programs &gt; Prose</text>
     </g>
-    <g transform="translate(95, 0)">
-      <rect x="-82" y="-16" width="164" height="32" rx="16" class="pill-bg"/>
-      <circle cx="-64" cy="0" r="3.5" fill="var(--accent-amber)"/>
-      <text x="6" y="4.5" text-anchor="middle" class="font-mono text-primary" font-size="11.5" font-weight="600">Honesty Ladder</text>
+    <g transform="translate(100, 0)">
+      <rect x="-90" y="-17" width="180" height="34" rx="17" class="pill-bg"/>
+      <circle cx="-70" cy="0" r="3.8" fill="var(--accent-amber)"/>
+      <text x="7" y="4.2" text-anchor="middle" class="font-mono text-primary" font-size="11.8" font-weight="600">Honesty Ladder</text>
     </g>
-    <g transform="translate(295, 0)">
-      <rect x="-84" y="-16" width="168" height="32" rx="16" class="pill-bg"/>
-      <circle cx="-66" cy="0" r="3.5" fill="var(--accent-emerald)"/>
-      <text x="6" y="4.5" text-anchor="middle" class="font-mono text-primary" font-size="11.5" font-weight="600">Reason + Expiry</text>
+    <g transform="translate(300, 0)">
+      <rect x="-90" y="-17" width="180" height="34" rx="17" class="pill-bg"/>
+      <circle cx="-70" cy="0" r="3.8" fill="var(--accent-emerald)"/>
+      <text x="7" y="4.2" text-anchor="middle" class="font-mono text-primary" font-size="11.8" font-weight="600">Reason + Expiry</text>
     </g>
   </g>
 
-  <text x="640" y="574" text-anchor="middle" class="font-mono text-muted" font-size="10" letter-spacing="0.8">
+  <text x="640" y="571" text-anchor="middle" class="font-mono text-muted" font-size="10.8" font-weight="700" letter-spacing="0.8">
     DETECTED → DECIDED → ENFORCED → TRANSFERRED → REPLICATED → ACCELERATED · REVERT ON REGRESS
   </text>
 </svg>

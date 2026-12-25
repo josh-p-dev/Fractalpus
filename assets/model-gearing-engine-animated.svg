@@ -1,45 +1,62 @@
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-labelledby="svg-title svg-desc">
-  <title id="svg-title">Fractalpus Model Gearing Engine &amp; Strict 4-Tier Multi-Model Topology</title>
-  <desc id="svg-desc">Animated precision-telemetry architecture diagram for Fractalpus v2.10.1+ depicting the strict L0 to L1 to L2 to L3 to Leaf Worker pipeline with a hard L4 ceiling barrier and the config-driven mutable gearing ratio rack resolved from fractalpus.config.json.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 700" width="1280" height="700" role="img" aria-labelledby="svg-title svg-desc">
+  <title id="svg-title">FRACTALPUS v3 · MODEL GEARING ENGINE</title>
+  <desc id="svg-desc">Animated precision-telemetry architecture diagram for Fractalpus v3 showing the strict L0 to L1 to L2 to L3 to Leaf/Workers pipeline with shipped fractalpus.config.json defaults, the hard L4 ceiling barrier, the mutable gearing ratio rack with eco as active default, and fail-closed banned-model blocking.</desc>
 
   <defs>
     <style><![CDATA[
       .sans {
-        font-family: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+        font-family: system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
       }
       .mono {
-        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
       }
 
-      /* Theme defaults (dark cyberpunk / precision telemetry) */
-      .canvas-bg { fill: #060914; }
+      /* Fractalpus v3.x Bioluminescent Dark Theme (default / :root) */
+      :root { color-scheme: dark light; }
+      .canvas-bg { fill: #070b14; }
       .outer-frame { fill: url(#bgGradDark); stroke: url(#outerBorder); }
       .title-text { fill: #f8fafc; }
       .subtitle-text { fill: #94a3b8; }
       .muted-text { fill: #94a3b8; }
       .body-text { fill: #cbd5e1; }
       .card-surface { fill: url(#cardSlateDark); }
-      .panel-surface { fill: url(#rackBgDark); stroke: #28335c; }
-      .divider-line { stroke: #334155; }
-      .pill-bg { fill: #111a30; }
-      .gear-card-bg { fill: #0d1528; }
-      .gear-card-active { fill: #12203b; }
+      .panel-surface { fill: url(#rackBgDark); stroke: #1e293b; }
+      .divider-line { stroke: #1e293b; }
+      .pill-bg { fill: #0d1526; }
+      .model-pill-bg { fill: #070b14; }
+      .gear-card-bg { fill: #0d1526; }
+      .gear-card-active { fill: #082026; }
       .bar-track { fill: #1e293b; }
+      .l4-box { fill: #240f17; stroke: #fb7185; }
+      .l4-ink { fill: #fda4af; }
+      .l4-ink-strong { fill: #fb7185; }
+      .l4-ink-warn { fill: #fbbf24; }
+      .ban-strip { fill: #1c0d16; stroke: #fb7185; }
+      .ban-pill { fill: #3b111e; stroke: #fb7185; }
+      .ban-code-pill { fill: #070b14; stroke: #fb7185; }
+      .ban-ink { fill: #fda4af; }
+      .ban-ink-strong { fill: #fecdd3; }
       .accent-cyan { fill: #22d3ee; }
       .accent-cyan-hi { fill: #67e8f9; }
-      .accent-violet { fill: #a78bfa; }
-      .accent-violet-hi { fill: #c4b5fd; }
-      .accent-purple { fill: #c084fc; }
-      .accent-purple-hi { fill: #e9d5ff; }
-      .accent-sky { fill: #38bdf8; }
-      .accent-sky-hi { fill: #7dd3fc; }
+      .accent-violet { fill: #a855f7; }
+      .accent-violet-hi { fill: #d8b4fe; }
       .accent-emerald { fill: #34d399; }
       .accent-emerald-hi { fill: #6ee7b7; }
       .accent-amber { fill: #fbbf24; }
       .accent-amber-hi { fill: #fde68a; }
-      .accent-fuchsia { fill: #e879f9; }
+      .accent-rose { fill: #fb7185; }
+      .accent-rose-hi { fill: #fda4af; }
+      .stroke-cyan { stroke: #22d3ee; }
+      .stroke-violet { stroke: #a855f7; }
+      .stroke-emerald { stroke: #34d399; }
+      .stroke-amber { stroke: #fbbf24; }
+      .stroke-rose { stroke: #fb7185; }
+      .stroke-subtle { stroke: #1e293b; }
+      .conduit-cyan { stroke: #22d3ee; }
+      .conduit-violet { stroke: #a855f7; }
+      .conduit-emerald { stroke: #34d399; }
 
-      /* Dashoffset periods: abs(from - to) % sum(stroke-dasharray) == 0 */
+      /* Dashoffset periods (M263-1): abs(from - to) % sum(stroke-dasharray) == 0 */
       .flow-line {
         stroke-dasharray: 6 6;
         animation: dashFlow 2.2s linear infinite;
@@ -72,17 +89,17 @@
         to { stroke-dashoffset: 32; }
       }
       @keyframes pulseGlow {
-        0%, 100% { opacity: 0.45; }
+        0%, 100% { opacity: 0.5; }
         50% { opacity: 1; }
       }
       @keyframes gaugeBreathe {
-        0%, 100% { opacity: 0.82; }
+        0%, 100% { opacity: 0.86; }
         50% { opacity: 1; }
       }
 
       @media (prefers-color-scheme: light) {
-        .canvas-bg { fill: #f1f5f9; }
-        .outer-frame { fill: url(#bgGradLight); stroke: url(#outerBorder); }
+        .canvas-bg { fill: #f8fafc; }
+        .outer-frame { fill: url(#bgGradLight); stroke: url(#outerBorderLight); }
         .title-text { fill: #0f172a; }
         .subtitle-text { fill: #475569; }
         .muted-text { fill: #475569; }
@@ -90,52 +107,84 @@
         .card-surface { fill: url(#cardSlateLight); }
         .panel-surface { fill: url(#rackBgLight); stroke: #cbd5e1; }
         .divider-line { stroke: #cbd5e1; }
-        .pill-bg { fill: #e2e8f0; }
-        .gear-card-bg { fill: #f8fafc; }
-        .gear-card-active { fill: #ecfeff; }
+        .pill-bg { fill: #f1f5f9; }
+        .model-pill-bg { fill: #f8fafc; }
+        .gear-card-bg { fill: #ffffff; }
+        .gear-card-active { fill: #ecfdf5; }
         .bar-track { fill: #e2e8f0; }
+        .l4-box { fill: #fff1f2; stroke: #e11d48; }
+        .l4-ink { fill: #9f1239; }
+        .l4-ink-strong { fill: #be123c; }
+        .l4-ink-warn { fill: #b45309; }
+        .ban-strip { fill: #fff1f2; stroke: #e11d48; }
+        .ban-pill { fill: #ffe4e6; stroke: #be123c; }
+        .ban-code-pill { fill: #ffffff; stroke: #be123c; }
+        .ban-ink { fill: #9f1239; }
+        .ban-ink-strong { fill: #881337; }
         .accent-cyan { fill: #0e7490; }
-        .accent-cyan-hi { fill: #0891b2; }
-        .accent-violet { fill: #6d28d9; }
-        .accent-violet-hi { fill: #5b21b6; }
-        .accent-purple { fill: #7e22ce; }
-        .accent-purple-hi { fill: #6b21a8; }
-        .accent-sky { fill: #0369a1; }
-        .accent-sky-hi { fill: #0284c7; }
+        .accent-cyan-hi { fill: #155e75; }
+        .accent-violet { fill: #7e22ce; }
+        .accent-violet-hi { fill: #6b21a8; }
         .accent-emerald { fill: #047857; }
-        .accent-emerald-hi { fill: #059669; }
+        .accent-emerald-hi { fill: #065f46; }
         .accent-amber { fill: #b45309; }
         .accent-amber-hi { fill: #92400e; }
-        .accent-fuchsia { fill: #a21caf; }
+        .accent-rose { fill: #be123c; }
+        .accent-rose-hi { fill: #9f1239; }
+        .stroke-cyan { stroke: #0891b2; }
+        .stroke-violet { stroke: #7e22ce; }
+        .stroke-emerald { stroke: #047857; }
+        .stroke-amber { stroke: #b45309; }
+        .stroke-rose { stroke: #be123c; }
+        .stroke-subtle { stroke: #cbd5e1; }
+        .conduit-cyan { stroke: #0891b2; }
+        .conduit-violet { stroke: #7e22ce; }
+        .conduit-emerald { stroke: #047857; }
       }
 
       @media (prefers-color-scheme: dark) {
-        .canvas-bg { fill: #060914; }
+        .canvas-bg { fill: #070b14; }
         .outer-frame { fill: url(#bgGradDark); stroke: url(#outerBorder); }
         .title-text { fill: #f8fafc; }
         .subtitle-text { fill: #94a3b8; }
         .muted-text { fill: #94a3b8; }
         .body-text { fill: #cbd5e1; }
         .card-surface { fill: url(#cardSlateDark); }
-        .panel-surface { fill: url(#rackBgDark); stroke: #28335c; }
-        .divider-line { stroke: #334155; }
-        .pill-bg { fill: #111a30; }
-        .gear-card-bg { fill: #0d1528; }
-        .gear-card-active { fill: #12203b; }
+        .panel-surface { fill: url(#rackBgDark); stroke: #1e293b; }
+        .divider-line { stroke: #1e293b; }
+        .pill-bg { fill: #0d1526; }
+        .model-pill-bg { fill: #070b14; }
+        .gear-card-bg { fill: #0d1526; }
+        .gear-card-active { fill: #082026; }
         .bar-track { fill: #1e293b; }
+        .l4-box { fill: #240f17; stroke: #fb7185; }
+        .l4-ink { fill: #fda4af; }
+        .l4-ink-strong { fill: #fb7185; }
+        .l4-ink-warn { fill: #fbbf24; }
+        .ban-strip { fill: #1c0d16; stroke: #fb7185; }
+        .ban-pill { fill: #3b111e; stroke: #fb7185; }
+        .ban-code-pill { fill: #070b14; stroke: #fb7185; }
+        .ban-ink { fill: #fda4af; }
+        .ban-ink-strong { fill: #fecdd3; }
         .accent-cyan { fill: #22d3ee; }
         .accent-cyan-hi { fill: #67e8f9; }
-        .accent-violet { fill: #a78bfa; }
-        .accent-violet-hi { fill: #c4b5fd; }
-        .accent-purple { fill: #c084fc; }
-        .accent-purple-hi { fill: #e9d5ff; }
-        .accent-sky { fill: #38bdf8; }
-        .accent-sky-hi { fill: #7dd3fc; }
+        .accent-violet { fill: #a855f7; }
+        .accent-violet-hi { fill: #d8b4fe; }
         .accent-emerald { fill: #34d399; }
         .accent-emerald-hi { fill: #6ee7b7; }
         .accent-amber { fill: #fbbf24; }
         .accent-amber-hi { fill: #fde68a; }
-        .accent-fuchsia { fill: #e879f9; }
+        .accent-rose { fill: #fb7185; }
+        .accent-rose-hi { fill: #fda4af; }
+        .stroke-cyan { stroke: #22d3ee; }
+        .stroke-violet { stroke: #a855f7; }
+        .stroke-emerald { stroke: #34d399; }
+        .stroke-amber { stroke: #fbbf24; }
+        .stroke-rose { stroke: #fb7185; }
+        .stroke-subtle { stroke: #1e293b; }
+        .conduit-cyan { stroke: #22d3ee; }
+        .conduit-violet { stroke: #a855f7; }
+        .conduit-emerald { stroke: #34d399; }
       }
 
       @media (prefers-reduced-motion: reduce) {
@@ -153,79 +202,89 @@
       }
     ]]></style>
 
+    <!-- Rounded clip path for pipeline card top accent bars -->
+    <clipPath id="pipeCardClip">
+      <rect x="0" y="0" width="180" height="168" rx="13"/>
+    </clipPath>
+
     <!-- Canvas gradients -->
     <linearGradient id="bgGradDark" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#0b1020"/>
-      <stop offset="50%" stop-color="#0f172a"/>
-      <stop offset="100%" stop-color="#060914"/>
+      <stop offset="0%" stop-color="#0d1526"/>
+      <stop offset="52%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#070b14"/>
     </linearGradient>
     <linearGradient id="bgGradLight" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#ffffff"/>
       <stop offset="55%" stop-color="#f8fafc"/>
-      <stop offset="100%" stop-color="#e2e8f0"/>
+      <stop offset="100%" stop-color="#f1f5f9"/>
     </linearGradient>
     <linearGradient id="outerBorder" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.78"/>
-      <stop offset="48%" stop-color="#8b5cf6" stop-opacity="0.68"/>
-      <stop offset="100%" stop-color="#e879f9" stop-opacity="0.72"/>
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.72"/>
+      <stop offset="48%" stop-color="#a855f7" stop-opacity="0.68"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0.62"/>
+    </linearGradient>
+    <linearGradient id="outerBorderLight" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0891b2" stop-opacity="0.58"/>
+      <stop offset="48%" stop-color="#7e22ce" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#047857" stop-opacity="0.52"/>
     </linearGradient>
 
     <!-- Card & panel gradients -->
     <linearGradient id="cardSlateDark" x1="0%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#151d38"/>
-      <stop offset="100%" stop-color="#0d1326"/>
+      <stop offset="0%" stop-color="#131d33"/>
+      <stop offset="100%" stop-color="#0d1526"/>
     </linearGradient>
     <linearGradient id="cardSlateLight" x1="0%" y1="0%" x2="0%" y2="100%">
       <stop offset="0%" stop-color="#ffffff"/>
-      <stop offset="100%" stop-color="#f1f5f9"/>
+      <stop offset="100%" stop-color="#f8fafc"/>
     </linearGradient>
     <linearGradient id="rackBgDark" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#0e162e" stop-opacity="0.96"/>
-      <stop offset="100%" stop-color="#0b1124" stop-opacity="0.96"/>
+      <stop offset="0%" stop-color="#0f172a" stop-opacity="0.96"/>
+      <stop offset="100%" stop-color="#0b1120" stop-opacity="0.96"/>
     </linearGradient>
     <linearGradient id="rackBgLight" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.96"/>
-      <stop offset="100%" stop-color="#f1f5f9" stop-opacity="0.96"/>
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.98"/>
+      <stop offset="100%" stop-color="#f8fafc" stop-opacity="0.98"/>
     </linearGradient>
 
     <!-- Gear gauge bar gradients -->
     <linearGradient id="gearEco" x1="0%" y1="0%" x2="100%" y2="0%">
       <stop offset="0%" stop-color="#34d399"/>
-      <stop offset="100%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#22d3ee"/>
     </linearGradient>
     <linearGradient id="gearCruise" x1="0%" y1="0%" x2="100%" y2="0%">
       <stop offset="0%" stop-color="#22d3ee"/>
-      <stop offset="100%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#34d399"/>
     </linearGradient>
     <linearGradient id="gearHigh" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#a78bfa"/>
-      <stop offset="100%" stop-color="#e879f9"/>
+      <stop offset="0%" stop-color="#a855f7"/>
+      <stop offset="100%" stop-color="#22d3ee"/>
     </linearGradient>
     <linearGradient id="gearOverdrive" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#f59e0b"/>
-      <stop offset="55%" stop-color="#ef4444"/>
-      <stop offset="100%" stop-color="#e879f9"/>
+      <stop offset="0%" stop-color="#fbbf24"/>
+      <stop offset="55%" stop-color="#fb7185"/>
+      <stop offset="100%" stop-color="#a855f7"/>
     </linearGradient>
 
     <!-- Ambient nebula accents -->
-    <radialGradient id="nebulaCyan" cx="15%" cy="18%" r="34%">
-      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.11"/>
-      <stop offset="100%" stop-color="#0b1020" stop-opacity="0"/>
+    <radialGradient id="nebulaCyan" cx="14%" cy="16%" r="34%">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#070b14" stop-opacity="0"/>
     </radialGradient>
-    <radialGradient id="nebulaViolet" cx="56%" cy="22%" r="32%">
-      <stop offset="0%" stop-color="#8b5cf6" stop-opacity="0.13"/>
-      <stop offset="100%" stop-color="#0f172a" stop-opacity="0"/>
+    <radialGradient id="nebulaViolet" cx="56%" cy="20%" r="32%">
+      <stop offset="0%" stop-color="#a855f7" stop-opacity="0.11"/>
+      <stop offset="100%" stop-color="#070b14" stop-opacity="0"/>
     </radialGradient>
 
-    <!-- Glow filter with userSpaceOnUse for moving animateMotion orbs -->
-    <filter id="orbGlow" filterUnits="userSpaceOnUse" x="0" y="0" width="1280" height="640">
+    <!-- Glow filters with userSpaceOnUse covering full viewBox -->
+    <filter id="orbGlow" filterUnits="userSpaceOnUse" x="0" y="0" width="1280" height="700">
       <feGaussianBlur stdDeviation="2.4" result="blur"/>
       <feMerge>
         <feMergeNode in="blur"/>
         <feMergeNode in="SourceGraphic"/>
       </feMerge>
     </filter>
-    <filter id="softGlow" filterUnits="userSpaceOnUse" x="0" y="0" width="1280" height="640">
+    <filter id="softGlow" filterUnits="userSpaceOnUse" x="0" y="0" width="1280" height="700">
       <feGaussianBlur stdDeviation="2.2" result="blur"/>
       <feMerge>
         <feMergeNode in="blur"/>
@@ -235,291 +294,335 @@
   </defs>
 
   <!-- Opaque full-bleed background -->
-  <rect x="0" y="0" width="1280" height="640" class="canvas-bg"/>
+  <rect x="0" y="0" width="1280" height="700" fill="#070b14" opacity="1" fill-opacity="1" class="canvas-bg"/>
 
-  <!-- Outer rounded telemetry card -->
-  <rect x="8" y="8" width="1264" height="624" rx="20" class="outer-frame" stroke-width="1.8"/>
+  <!-- Outer rounded telemetry frame -->
+  <rect x="8" y="8" width="1264" height="684" rx="20" class="outer-frame" stroke-width="1.8"/>
 
   <!-- Subtle ambient glows -->
   <g pointer-events="none">
-    <rect x="9" y="9" width="1262" height="622" rx="19" fill="url(#nebulaCyan)"/>
-    <rect x="9" y="9" width="1262" height="622" rx="19" fill="url(#nebulaViolet)"/>
+    <rect x="9" y="9" width="1262" height="682" rx="19" fill="url(#nebulaCyan)"/>
+    <rect x="9" y="9" width="1262" height="682" rx="19" fill="url(#nebulaViolet)"/>
   </g>
 
   <!-- ==================== HEADER BAND ==================== -->
   <g id="header">
     <circle cx="40" cy="42" r="6" fill="#22d3ee" class="pulse-dot" filter="url(#softGlow)"/>
-    <circle cx="40" cy="42" r="2.4" fill="#ecfeff"/>
+    <circle cx="40" cy="42" r="2.4" fill="#f8fafc"/>
 
-    <text x="58" y="45" class="sans title-text" font-size="18.5" font-weight="800" letter-spacing="0.9">FRACTALPUS v2.10.1+ · MODEL GEARING ENGINE</text>
-    <text x="58" y="65" class="mono subtitle-text" font-size="11.0" letter-spacing="0.2">Strict 4-Tier Multi-Model Topology · Config-Driven fractalpus.config.json · Hard L4 Ceiling</text>
+    <text x="58" y="45" class="sans title-text" font-size="18.5" font-weight="800" letter-spacing="0.9">FRACTALPUS v3 · MODEL GEARING ENGINE</text>
+    <text x="58" y="65" class="mono subtitle-text" font-size="10.8" letter-spacing="0.15">Strict 4-Tier Multi-Model Topology · Shipped fractalpus.config.json Defaults · Hard L4 Ceiling</text>
 
-    <!-- Active gearing badge -->
-    <g transform="translate(970, 27)">
-      <rect x="0" y="0" width="276" height="32" rx="16" class="pill-bg" stroke="#22d3ee" stroke-width="1.2" stroke-opacity="0.78"/>
-      <circle cx="18" cy="16" r="4" fill="#22d3ee" class="pulse-dot"/>
-      <text x="148" y="20" text-anchor="middle" class="mono accent-cyan" font-size="10.8" font-weight="700">gearing: cruise (rank 20)</text>
+    <!-- Active gearing default badge -->
+    <g transform="translate(946, 26)">
+      <rect x="0" y="0" width="300" height="34" rx="17" class="pill-bg stroke-emerald" stroke-width="1.4" stroke-opacity="0.88"/>
+      <circle cx="18" cy="17" r="4" fill="#34d399" class="pulse-dot"/>
+      <text x="159" y="21" text-anchor="middle" class="mono accent-emerald" font-size="10.4" font-weight="700">active default: eco (quota-stretch)</text>
     </g>
 
-    <line x1="28" y1="80" x2="1252" y2="80" class="divider-line" stroke-width="1" stroke-opacity="0.65"/>
+    <line x1="30" y1="82" x2="1250" y2="82" class="divider-line" stroke-width="1"/>
   </g>
 
   <!-- ==================== TIER PIPELINE CONDUITS (BEHIND CARDS) ==================== -->
+  <!-- Card width=180, gaps=54px: [34..214] gap[214..268] [268..448] gap[448..502] [502..682] gap[682..736] [736..916] gap[916..970] [970..1150] -->
   <g id="pipeline-conduits" fill="none">
-    <path d="M 226 196 L 266 196" stroke="#22d3ee" stroke-width="2" class="flow-line"/>
-    <path d="M 458 196 L 498 196" stroke="#a78bfa" stroke-width="2" class="flow-line"/>
-    <path d="M 690 196 L 730 196" stroke="#c084fc" stroke-width="2" class="flow-line"/>
-    <path d="M 922 196 L 962 196" stroke="#38bdf8" stroke-width="2" class="flow-line"/>
+    <path d="M 214 210 L 268 210" class="conduit-cyan flow-line" stroke-width="2"/>
+    <path d="M 448 210 L 502 210" class="conduit-violet flow-line" stroke-width="2"/>
+    <path d="M 682 210 L 736 210" class="conduit-violet flow-line" stroke-width="2"/>
+    <path d="M 916 210 L 970 210" class="conduit-emerald flow-line" stroke-width="2"/>
 
-    <!-- Animated data-packet pulses -->
+    <!-- Animated data-packet pulses (16px clear below connector pills) -->
     <g class="motion-only motion-orb" filter="url(#orbGlow)">
-      <circle r="3.4" fill="#67e8f9">
-        <animateMotion dur="1.8s" repeatCount="indefinite" path="M 226 196 L 266 196"/>
+      <circle r="3.4" fill="#22d3ee">
+        <animateMotion dur="1.8s" repeatCount="indefinite" path="M 214 210 L 268 210"/>
       </circle>
-      <circle r="3.4" fill="#c4b5fd">
-        <animateMotion dur="1.8s" begin="0.45s" repeatCount="indefinite" path="M 458 196 L 498 196"/>
+      <circle r="3.4" fill="#a855f7" opacity="0">
+        <set attributeName="opacity" to="1" begin="0.45s" />
+        <animateMotion dur="1.8s" begin="0.45s" repeatCount="indefinite" path="M 448 210 L 502 210"/>
       </circle>
-      <circle r="3.4" fill="#e9d5ff">
-        <animateMotion dur="1.8s" begin="0.9s" repeatCount="indefinite" path="M 690 196 L 730 196"/>
+      <circle r="3.4" fill="#a855f7" opacity="0">
+        <set attributeName="opacity" to="1" begin="0.9s" />
+        <animateMotion dur="1.8s" begin="0.9s" repeatCount="indefinite" path="M 682 210 L 736 210"/>
       </circle>
-      <circle r="3.4" fill="#7dd3fc">
-        <animateMotion dur="1.8s" begin="1.35s" repeatCount="indefinite" path="M 922 196 L 962 196"/>
+      <circle r="3.4" fill="#34d399" opacity="0">
+        <set attributeName="opacity" to="1" begin="1.35s" />
+        <animateMotion dur="1.8s" begin="1.35s" repeatCount="indefinite" path="M 916 210 L 970 210"/>
       </circle>
     </g>
 
-    <!-- Conduit pills -->
-    <rect x="225" y="168" width="42" height="16" rx="8" class="pill-bg" stroke="#22d3ee" stroke-width="0.9" stroke-opacity="0.72"/>
-    <text x="246" y="179" text-anchor="middle" class="mono accent-cyan" font-size="8.6" font-weight="700">bus:L1</text>
+    <!-- Conduit pills (w=46 centered in 54px gaps -> 4px clear margin on BOTH sides) -->
+    <rect x="218" y="176" width="46" height="18" rx="9" class="pill-bg stroke-cyan" stroke-width="1" stroke-opacity="0.82"/>
+    <text x="241" y="188.5" text-anchor="middle" class="mono accent-cyan" font-size="9.0" font-weight="700">bus:L1</text>
 
-    <rect x="457" y="168" width="42" height="16" rx="8" class="pill-bg" stroke="#a78bfa" stroke-width="0.9" stroke-opacity="0.72"/>
-    <text x="478" y="179" text-anchor="middle" class="mono accent-violet" font-size="8.6" font-weight="700">bus:L2</text>
+    <rect x="452" y="176" width="46" height="18" rx="9" class="pill-bg stroke-violet" stroke-width="1" stroke-opacity="0.82"/>
+    <text x="475" y="188.5" text-anchor="middle" class="mono accent-violet-hi" font-size="9.0" font-weight="700">bus:L2</text>
 
-    <rect x="689" y="168" width="42" height="16" rx="8" class="pill-bg" stroke="#c084fc" stroke-width="0.9" stroke-opacity="0.72"/>
-    <text x="710" y="179" text-anchor="middle" class="mono accent-purple" font-size="8.6" font-weight="700">bus:L3</text>
+    <rect x="686" y="176" width="46" height="18" rx="9" class="pill-bg stroke-violet" stroke-width="1" stroke-opacity="0.82"/>
+    <text x="709" y="188.5" text-anchor="middle" class="mono accent-violet-hi" font-size="9.0" font-weight="700">bus:L3</text>
 
-    <rect x="921" y="168" width="42" height="16" rx="8" class="pill-bg" stroke="#34d399" stroke-width="0.9" stroke-opacity="0.72"/>
-    <text x="942" y="179" text-anchor="middle" class="mono accent-emerald" font-size="8.4" font-weight="700">/swarm</text>
+    <rect x="920" y="176" width="46" height="18" rx="9" class="pill-bg stroke-emerald" stroke-width="1" stroke-opacity="0.82"/>
+    <text x="943" y="188.5" text-anchor="middle" class="mono accent-emerald" font-size="9.0" font-weight="700">/swarm</text>
   </g>
 
   <!-- ==================== TIER PIPELINE CARDS ==================== -->
   <g id="tier-pipeline">
-    <!-- Section label -->
-    <text x="34" y="106" class="sans muted-text" font-size="10.2" font-weight="700" letter-spacing="1.0">STRICT 4-TIER EXECUTION PIPELINE</text>
+    <text x="34" y="106" class="sans muted-text" font-size="10.4" font-weight="700" letter-spacing="1.0">STRICT 4-TIER EXECUTION PIPELINE · SHIPPED v3.x DEFAULTS</text>
+    <text x="1246" y="106" text-anchor="end" class="mono muted-text" font-size="9.5">fractalpus.config.json · models + gears</text>
 
-    <!-- L0: Strategy Tier (config-driven) -->
-    <g transform="translate(34, 120)">
-      <rect x="0" y="0" width="192" height="162" rx="13" class="card-surface" stroke="#22d3ee" stroke-width="1.5" stroke-opacity="0.88"/>
-      <rect x="0" y="0" width="192" height="4" rx="2" fill="#22d3ee" fill-opacity="0.85"/>
-      <rect x="14" y="16" width="38" height="20" rx="6" class="pill-bg" stroke="#22d3ee" stroke-width="1"/>
-      <text x="33" y="30" text-anchor="middle" class="mono accent-cyan" font-size="10.2" font-weight="700">L0</text>
-      <text x="178" y="30" text-anchor="end" class="mono accent-cyan-hi" font-size="9.2" font-weight="700">L0 Strategy</text>
+    <!-- L0: Strategy Tier -->
+    <g transform="translate(34, 122)">
+      <rect x="0" y="0" width="180" height="168" rx="13" class="card-surface stroke-cyan" stroke-width="1.5" stroke-opacity="0.88"/>
+      <rect x="0" y="0" width="180" height="5" fill="#22d3ee" fill-opacity="0.92" clip-path="url(#pipeCardClip)"/>
+      <rect x="12" y="16" width="36" height="20" rx="6" class="pill-bg stroke-cyan" stroke-width="1"/>
+      <text x="30" y="29.5" text-anchor="middle" class="mono accent-cyan" font-size="10.2" font-weight="700">L0</text>
+      <text x="168" y="29.5" text-anchor="end" class="mono accent-cyan-hi" font-size="9.2" font-weight="700">L0 Strategy</text>
 
-      <text x="14" y="60" class="sans title-text" font-size="12.2" font-weight="700">Executive</text>
-      <text x="14" y="76" class="sans title-text" font-size="12.2" font-weight="700">Orchestrator</text>
-      <text x="14" y="100" class="sans body-text" font-size="9.8">Strategy, intent &amp;</text>
-      <text x="14" y="114" class="sans body-text" font-size="9.8">portfolio verification</text>
+      <text x="12" y="58" class="sans title-text" font-size="12.4" font-weight="700">Executive</text>
+      <text x="12" y="74" class="sans title-text" font-size="12.4" font-weight="700">Orchestrator</text>
 
-      <rect x="14" y="128" width="164" height="20" rx="10" class="pill-bg" stroke="#22d3ee" stroke-width="0.8" stroke-opacity="0.5"/>
-      <text x="96" y="141" text-anchor="middle" class="mono accent-cyan-hi" font-size="8.8">0 direct edits · 0 /swarm</text>
+      <rect x="10" y="86" width="160" height="23" rx="6" class="model-pill-bg stroke-cyan" stroke-width="0.9" stroke-opacity="0.68"/>
+      <text x="90" y="101" text-anchor="middle" class="mono accent-cyan-hi" font-size="9.4" font-weight="700">gemini-4-neon-high</text>
+
+      <text x="90" y="125" text-anchor="middle" class="sans body-text" font-size="9.8">Strategy &amp; verification</text>
+
+      <rect x="10" y="136" width="160" height="22" rx="11" class="pill-bg stroke-cyan" stroke-width="0.8" stroke-opacity="0.52"/>
+      <text x="90" y="150.5" text-anchor="middle" class="mono accent-cyan-hi" font-size="9.1">0 direct edits · 0 /swarm</text>
     </g>
 
-    <!-- L1: Domain Tier (config-driven) -->
-    <g transform="translate(266, 120)">
-      <rect x="0" y="0" width="192" height="162" rx="13" class="card-surface" stroke="#8b5cf6" stroke-width="1.5" stroke-opacity="0.88"/>
-      <rect x="0" y="0" width="192" height="4" rx="2" fill="#8b5cf6" fill-opacity="0.85"/>
-      <rect x="14" y="16" width="38" height="20" rx="6" class="pill-bg" stroke="#8b5cf6" stroke-width="1"/>
-      <text x="33" y="30" text-anchor="middle" class="mono accent-violet" font-size="10.2" font-weight="700">L1</text>
-      <text x="178" y="30" text-anchor="end" class="mono accent-violet-hi" font-size="9.2" font-weight="700">L1 Domain</text>
+    <!-- L1: Domain Tier -->
+    <g transform="translate(268, 122)">
+      <rect x="0" y="0" width="180" height="168" rx="13" class="card-surface stroke-violet" stroke-width="1.5" stroke-opacity="0.88"/>
+      <rect x="0" y="0" width="180" height="5" fill="#a855f7" fill-opacity="0.92" clip-path="url(#pipeCardClip)"/>
+      <rect x="12" y="16" width="36" height="20" rx="6" class="pill-bg stroke-violet" stroke-width="1"/>
+      <text x="30" y="29.5" text-anchor="middle" class="mono accent-violet-hi" font-size="10.2" font-weight="700">L1</text>
+      <text x="168" y="29.5" text-anchor="end" class="mono accent-violet-hi" font-size="9.2" font-weight="700">L1 Domain</text>
 
-      <text x="14" y="60" class="sans title-text" font-size="12.2" font-weight="700">Domain</text>
-      <text x="14" y="76" class="sans title-text" font-size="12.2" font-weight="700">Coordinator</text>
-      <text x="14" y="100" class="sans body-text" font-size="9.8">Workstream</text>
-      <text x="14" y="114" class="sans body-text" font-size="9.8">decomposition &amp; sync</text>
+      <text x="12" y="58" class="sans title-text" font-size="12.4" font-weight="700">Domain</text>
+      <text x="12" y="74" class="sans title-text" font-size="12.4" font-weight="700">Coordinator</text>
 
-      <rect x="14" y="128" width="164" height="20" rx="10" class="pill-bg" stroke="#8b5cf6" stroke-width="0.8" stroke-opacity="0.5"/>
-      <text x="96" y="141" text-anchor="middle" class="mono accent-violet-hi" font-size="8.8">0 direct edits · 0 /swarm</text>
+      <rect x="10" y="86" width="160" height="23" rx="6" class="model-pill-bg stroke-violet" stroke-width="0.9" stroke-opacity="0.68"/>
+      <text x="90" y="101" text-anchor="middle" class="mono accent-violet-hi" font-size="9.4" font-weight="700">gemini-helium-high</text>
+
+      <text x="90" y="125" text-anchor="middle" class="sans body-text" font-size="9.8">Workstream sync &amp; gates</text>
+
+      <rect x="10" y="136" width="160" height="22" rx="11" class="pill-bg stroke-violet" stroke-width="0.8" stroke-opacity="0.52"/>
+      <text x="90" y="150.5" text-anchor="middle" class="mono accent-violet-hi" font-size="9.1">0 direct edits · 0 /swarm</text>
     </g>
 
-    <!-- L2: Feature Tier (config-driven) -->
-    <g transform="translate(498, 120)">
-      <rect x="0" y="0" width="192" height="162" rx="13" class="card-surface" stroke="#c084fc" stroke-width="1.5" stroke-opacity="0.88"/>
-      <rect x="0" y="0" width="192" height="4" rx="2" fill="#c084fc" fill-opacity="0.85"/>
-      <rect x="14" y="16" width="38" height="20" rx="6" class="pill-bg" stroke="#c084fc" stroke-width="1"/>
-      <text x="33" y="30" text-anchor="middle" class="mono accent-purple" font-size="10.2" font-weight="700">L2</text>
-      <text x="178" y="30" text-anchor="end" class="mono accent-purple-hi" font-size="9.2" font-weight="700">L2 Feature</text>
+    <!-- L2: Feature Tier -->
+    <g transform="translate(502, 122)">
+      <rect x="0" y="0" width="180" height="168" rx="13" class="card-surface stroke-violet" stroke-width="1.5" stroke-opacity="0.88"/>
+      <rect x="0" y="0" width="180" height="5" fill="#a855f7" fill-opacity="0.92" clip-path="url(#pipeCardClip)"/>
+      <rect x="12" y="16" width="36" height="20" rx="6" class="pill-bg stroke-violet" stroke-width="1"/>
+      <text x="30" y="29.5" text-anchor="middle" class="mono accent-violet-hi" font-size="10.2" font-weight="700">L2</text>
+      <text x="168" y="29.5" text-anchor="end" class="mono accent-violet-hi" font-size="9.2" font-weight="700">L2 Feature</text>
 
-      <text x="14" y="60" class="sans title-text" font-size="12.2" font-weight="700">Feature Lead</text>
-      <text x="14" y="76" class="sans title-text" font-size="12.2" font-weight="700">&amp; Contract Lock</text>
-      <text x="14" y="100" class="sans body-text" font-size="9.8">Acceptance evidence</text>
-      <text x="14" y="114" class="sans body-text" font-size="9.8">&amp; strict gate routing</text>
+      <text x="12" y="58" class="sans title-text" font-size="12.4" font-weight="700">Feature Lead</text>
+      <text x="12" y="74" class="sans title-text" font-size="12.4" font-weight="700">&amp; Contract Lock</text>
 
-      <rect x="14" y="128" width="164" height="20" rx="10" class="pill-bg" stroke="#fbbf24" stroke-width="0.8" stroke-opacity="0.6"/>
-      <text x="96" y="141" text-anchor="middle" class="mono accent-amber" font-size="8.8" font-weight="700">0 direct edits · 0 /swarm</text>
+      <rect x="10" y="86" width="160" height="23" rx="6" class="model-pill-bg stroke-violet" stroke-width="0.9" stroke-opacity="0.68"/>
+      <text x="90" y="101" text-anchor="middle" class="mono accent-violet-hi" font-size="9.3" font-weight="700">gemini-helium-medium</text>
+
+      <text x="90" y="125" text-anchor="middle" class="sans body-text" font-size="9.8">Acceptance &amp; gate routing</text>
+
+      <rect x="10" y="136" width="160" height="22" rx="11" class="pill-bg stroke-amber" stroke-width="0.8" stroke-opacity="0.68"/>
+      <text x="90" y="150.5" text-anchor="middle" class="mono accent-amber" font-size="9.1" font-weight="700">0 direct edits · 0 /swarm</text>
     </g>
 
-    <!-- L3: Execution Tier (config-driven) -->
-    <g transform="translate(730, 120)">
-      <rect x="0" y="0" width="192" height="162" rx="13" class="card-surface" stroke="#38bdf8" stroke-width="1.5" stroke-opacity="0.88"/>
-      <rect x="0" y="0" width="192" height="4" rx="2" fill="#38bdf8" fill-opacity="0.85"/>
-      <rect x="14" y="16" width="38" height="20" rx="6" class="pill-bg" stroke="#38bdf8" stroke-width="1"/>
-      <text x="33" y="30" text-anchor="middle" class="mono accent-sky" font-size="10.2" font-weight="700">L3</text>
-      <text x="178" y="30" text-anchor="end" class="mono accent-sky-hi" font-size="9.2" font-weight="700">L3 Execution</text>
+    <!-- L3: Execution Tier -->
+    <g transform="translate(736, 122)">
+      <rect x="0" y="0" width="180" height="168" rx="13" class="card-surface stroke-cyan" stroke-width="1.5" stroke-opacity="0.88"/>
+      <rect x="0" y="0" width="180" height="5" fill="#22d3ee" fill-opacity="0.92" clip-path="url(#pipeCardClip)"/>
+      <rect x="12" y="16" width="36" height="20" rx="6" class="pill-bg stroke-cyan" stroke-width="1"/>
+      <text x="30" y="29.5" text-anchor="middle" class="mono accent-cyan" font-size="10.2" font-weight="700">L3</text>
+      <text x="168" y="29.5" text-anchor="end" class="mono accent-cyan-hi" font-size="9.2" font-weight="700">L3 Execution</text>
 
-      <text x="14" y="60" class="sans title-text" font-size="12.2" font-weight="700">Independent</text>
-      <text x="14" y="76" class="sans title-text" font-size="12.2" font-weight="700">Shift Execution</text>
-      <text x="14" y="100" class="sans body-text" font-size="9.8">Top-level shift via</text>
-      <text x="14" y="114" class="mono accent-sky-hi" font-size="8.7">fractalpus bus launch-one</text>
+      <text x="12" y="58" class="sans title-text" font-size="12.4" font-weight="700">Independent</text>
+      <text x="12" y="74" class="sans title-text" font-size="12.4" font-weight="700">Shift Execution</text>
 
-      <rect x="14" y="128" width="164" height="20" rx="10" class="pill-bg" stroke="#38bdf8" stroke-width="0.8" stroke-opacity="0.5"/>
-      <text x="96" y="141" text-anchor="middle" class="mono accent-sky-hi" font-size="8.8">isolated context · globs</text>
+      <rect x="10" y="86" width="160" height="23" rx="6" class="model-pill-bg stroke-cyan" stroke-width="0.9" stroke-opacity="0.68"/>
+      <text x="90" y="101" text-anchor="middle" class="mono accent-cyan-hi" font-size="9.3" font-weight="700">gemini-helium-medium</text>
+
+      <text x="90" y="125" text-anchor="middle" class="mono accent-cyan-hi" font-size="9.0">fractalpus bus launch-one</text>
+
+      <rect x="10" y="136" width="160" height="22" rx="11" class="pill-bg stroke-cyan" stroke-width="0.8" stroke-opacity="0.52"/>
+      <text x="90" y="150.5" text-anchor="middle" class="mono accent-cyan-hi" font-size="9.1">isolated context · globs</text>
     </g>
 
-    <!-- Leaf Worker: Native /swarm -->
-    <g transform="translate(962, 120)">
-      <rect x="0" y="0" width="192" height="162" rx="13" class="card-surface" stroke="#34d399" stroke-width="1.5" stroke-opacity="0.88"/>
-      <rect x="0" y="0" width="192" height="4" rx="2" fill="#34d399" fill-opacity="0.85"/>
-      <rect x="14" y="16" width="46" height="20" rx="6" class="pill-bg" stroke="#34d399" stroke-width="1"/>
-      <text x="37" y="30" text-anchor="middle" class="mono accent-emerald" font-size="9.4" font-weight="700">LEAF</text>
-      <text x="178" y="30" text-anchor="end" class="mono accent-emerald-hi" font-size="9.0" font-weight="700">Leaf Worker</text>
+    <!-- Leaf / Workers: Native /swarm -->
+    <g transform="translate(970, 122)">
+      <rect x="0" y="0" width="180" height="168" rx="13" class="card-surface stroke-emerald" stroke-width="1.5" stroke-opacity="0.88"/>
+      <rect x="0" y="0" width="180" height="5" fill="#34d399" fill-opacity="0.92" clip-path="url(#pipeCardClip)"/>
+      <rect x="12" y="16" width="44" height="20" rx="6" class="pill-bg stroke-emerald" stroke-width="1"/>
+      <text x="34" y="29.5" text-anchor="middle" class="mono accent-emerald" font-size="9.5" font-weight="700">LEAF</text>
+      <text x="168" y="29.5" text-anchor="end" class="mono accent-emerald-hi" font-size="9.2" font-weight="700">Leaf / Workers</text>
 
-      <text x="14" y="60" class="sans title-text" font-size="12.2" font-weight="700">Atomic Workers</text>
-      <text x="14" y="76" class="sans title-text" font-size="12.2" font-weight="700">&amp; Verifiers</text>
-      <text x="14" y="100" class="sans body-text" font-size="9.8">Disjoint authors, tests</text>
-      <text x="14" y="114" class="sans body-text" font-size="9.8">&amp; read-only skeptics</text>
+      <text x="12" y="58" class="sans title-text" font-size="12.4" font-weight="700">Atomic Workers</text>
+      <text x="12" y="74" class="sans title-text" font-size="12.4" font-weight="700">&amp; Verifiers</text>
 
-      <rect x="14" y="128" width="164" height="20" rx="10" class="pill-bg" stroke="#34d399" stroke-width="0.8" stroke-opacity="0.5"/>
-      <text x="96" y="141" text-anchor="middle" class="mono accent-emerald-hi" font-size="8.6">workspace:"inherit"</text>
+      <rect x="10" y="86" width="160" height="23" rx="6" class="model-pill-bg stroke-emerald" stroke-width="0.9" stroke-opacity="0.68"/>
+      <text x="90" y="101" text-anchor="middle" class="mono accent-emerald-hi" font-size="9.4" font-weight="700">gemini-helium-low</text>
+
+      <text x="90" y="125" text-anchor="middle" class="sans body-text" font-size="9.8">Disjoint authors &amp; checks</text>
+
+      <rect x="10" y="136" width="160" height="22" rx="11" class="pill-bg stroke-emerald" stroke-width="0.8" stroke-opacity="0.52"/>
+      <text x="90" y="150.5" text-anchor="middle" class="mono accent-emerald-hi" font-size="9.1">workspace:"inherit"</text>
     </g>
 
     <!-- HARD L4 CEILING barrier wall -->
     <g id="l4-ceiling">
-      <line x1="1172" y1="110" x2="1172" y2="294" stroke="#ef4444" stroke-width="2.4" class="shield-dash"/>
-      <line x1="1178" y1="110" x2="1178" y2="294" stroke="#f59e0b" stroke-width="1.2" stroke-opacity="0.65"/>
+      <line x1="1166" y1="112" x2="1166" y2="298" class="stroke-rose shield-dash" stroke-width="2.4"/>
+      <line x1="1172" y1="112" x2="1172" y2="298" class="stroke-amber" stroke-width="1.2" stroke-opacity="0.72"/>
 
-      <rect x="1186" y="120" width="66" height="162" rx="10" fill="#2a1118" stroke="#ef4444" stroke-width="1.4" stroke-opacity="0.9"/>
-      <text x="1219" y="160" text-anchor="middle" class="mono" font-size="9.6" font-weight="800" fill="#fca5a5">HARD</text>
-      <text x="1219" y="177" text-anchor="middle" class="mono" font-size="13.5" font-weight="800" fill="#ef4444">L4</text>
-      <text x="1219" y="194" text-anchor="middle" class="mono" font-size="8.8" font-weight="700" fill="#fbbf24">CEILING</text>
-      <line x1="1196" y1="208" x2="1242" y2="208" stroke="#ef4444" stroke-width="1" stroke-opacity="0.55"/>
-      <text x="1219" y="228" text-anchor="middle" class="mono" font-size="7.8" font-weight="700" fill="#fca5a5">L4</text>
-      <text x="1219" y="241" text-anchor="middle" class="mono" font-size="7.8" font-weight="700" fill="#fca5a5">SPAWN</text>
-      <text x="1219" y="254" text-anchor="middle" class="mono" font-size="7.8" font-weight="700" fill="#ef4444">BLOCKED</text>
+      <rect x="1182" y="122" width="68" height="168" rx="10" class="l4-box" stroke-width="1.5"/>
+      <text x="1216" y="158" text-anchor="middle" class="mono l4-ink" font-size="9.8" font-weight="800">HARD</text>
+      <text x="1216" y="179" text-anchor="middle" class="mono l4-ink-strong" font-size="15" font-weight="800">L4</text>
+      <text x="1216" y="197" text-anchor="middle" class="mono l4-ink-warn" font-size="9.2" font-weight="800">CEILING</text>
+      <line x1="1193" y1="210" x2="1239" y2="210" class="stroke-rose" stroke-width="1" stroke-opacity="0.55"/>
+      <text x="1216" y="232" text-anchor="middle" class="mono l4-ink" font-size="9.2" font-weight="700">L4</text>
+      <text x="1216" y="246" text-anchor="middle" class="mono l4-ink" font-size="9.2" font-weight="700">SPAWN</text>
+      <text x="1216" y="260" text-anchor="middle" class="mono l4-ink-strong" font-size="9.2" font-weight="800">BLOCKED</text>
     </g>
 
     <!-- Pipeline rule strip -->
-    <g transform="translate(34, 298)">
-      <rect x="0" y="0" width="1218" height="26" rx="13" class="pill-bg" stroke="#334155" stroke-width="0.9" stroke-opacity="0.7"/>
-      <text x="609" y="16.5" text-anchor="middle" class="mono muted-text" font-size="9.6">Strict Org Law: L0 -&gt; L1 -&gt; L2 -&gt; L3 via fractalpus bus · Leaf execution via native /swarm · Zero recursive spawning past L3</text>
+    <g transform="translate(34, 304)">
+      <rect x="0" y="0" width="1216" height="26" rx="13" class="pill-bg stroke-subtle" stroke-width="1"/>
+      <text x="608" y="16.5" text-anchor="middle" class="mono muted-text" font-size="9.8">Strict Org Law: L0 -&gt; L1 -&gt; L2 -&gt; L3 via fractalpus bus · Leaf execution via native /swarm · Zero recursive spawning past L3</text>
     </g>
   </g>
 
-  <!-- ==================== GEARING RATIO RACK (BOTTOM PANEL) ==================== -->
+  <!-- ==================== GEARING RATIO RACK ==================== -->
   <g id="gearing-rack">
-    <rect x="34" y="344" width="1212" height="218" rx="14" class="panel-surface" stroke-width="1.5"/>
+    <rect x="34" y="346" width="1216" height="222" rx="14" class="panel-surface" stroke-width="1.5"/>
 
     <!-- Panel header -->
-    <circle cx="58" cy="370" r="4" fill="#22d3ee" class="pulse-dot"/>
-    <text x="72" y="374" class="sans title-text" font-size="11.8" font-weight="800" letter-spacing="0.9">MUTABLE GEARING RATIO RACK</text>
+    <circle cx="58" cy="372" r="4" fill="#22d3ee" class="pulse-dot"/>
+    <text x="72" y="376" class="sans title-text" font-size="12.0" font-weight="800" letter-spacing="0.9">MUTABLE GEARING RATIO RACK</text>
 
-    <!-- Config badge referencing fractalpus.config.json -->
-    <g transform="translate(972, 357)">
-      <rect x="0" y="0" width="254" height="26" rx="13" class="pill-bg" stroke="#a78bfa" stroke-width="1" stroke-opacity="0.75"/>
-      <text x="127" y="16.5" text-anchor="middle" class="mono accent-violet-hi" font-size="9.8" font-weight="700">config: fractalpus.config.json</text>
+    <!-- Config badge -->
+    <g transform="translate(940, 359)">
+      <rect x="0" y="0" width="290" height="26" rx="13" class="pill-bg stroke-violet" stroke-width="1" stroke-opacity="0.78"/>
+      <text x="145" y="16.5" text-anchor="middle" class="mono accent-violet-hi" font-size="9.6" font-weight="700">fractalpus.config.json · max_gear: high</text>
     </g>
 
-    <!-- Gear 1: eco (rank 10) -->
-    <g transform="translate(56, 398)">
-      <rect x="0" y="0" width="276" height="144" rx="11" class="gear-card-bg" stroke="#34d399" stroke-width="1.2" stroke-opacity="0.75"/>
-      <text x="18" y="28" class="mono accent-emerald" font-size="14" font-weight="800">eco</text>
-      <rect x="196" y="14" width="64" height="19" rx="9.5" class="pill-bg" stroke="#34d399" stroke-width="0.8"/>
-      <text x="228" y="27" text-anchor="middle" class="mono accent-emerald-hi" font-size="9.0" font-weight="700">rank 10</text>
+    <!-- Gear 1: eco (ACTIVE DEFAULT) -->
+    <g transform="translate(54, 398)">
+      <rect x="0" y="0" width="279" height="152" rx="11" class="gear-card-active stroke-emerald" stroke-width="2"/>
+      <text x="18" y="28" class="mono accent-emerald" font-size="14.5" font-weight="800">eco</text>
+      <rect x="143" y="13" width="118" height="20" rx="10" class="pill-bg stroke-emerald" stroke-width="1"/>
+      <text x="202" y="26.5" text-anchor="middle" class="mono accent-emerald" font-size="9.1" font-weight="800">ACTIVE DEFAULT</text>
 
-      <text x="18" y="54" class="sans body-text" font-size="10.2">Low-cost scout &amp; maintenance gear</text>
-      <text x="18" y="70" class="mono muted-text" font-size="9.0">minimal fan-out · economy thrust</text>
+      <text x="18" y="54" class="sans title-text" font-size="10.8" font-weight="700">Quota-stretch shipped default</text>
+      <text x="18" y="74" class="mono accent-emerald-hi" font-size="9.2">L2 he-med · L3/w he-low · verif med</text>
+      <text x="18" y="91" class="mono muted-text" font-size="9.1">cap: 3 · max_esc: 5% · default</text>
 
       <!-- Gauge bar 25% -->
-      <rect x="18" y="92" width="240" height="10" rx="5" class="bar-track"/>
-      <rect x="18" y="92" width="60" height="10" rx="5" fill="url(#gearEco)" class="gauge-pulse"/>
-      <text x="18" y="122" class="mono muted-text" font-size="8.8">thrust: 25%</text>
-      <text x="258" y="122" text-anchor="end" class="mono muted-text" font-size="8.8">manual Astra</text>
+      <rect x="18" y="104" width="243" height="10" rx="5" class="bar-track"/>
+      <rect x="18" y="104" width="61" height="10" rx="5" fill="url(#gearEco)" class="gauge-pulse"/>
+      <text x="18" y="134" class="mono accent-emerald-hi" font-size="9.2" font-weight="700">thrust: 25%</text>
+      <text x="261" y="134" text-anchor="end" class="mono accent-emerald" font-size="9.2" font-weight="700">peer_sniper: opt-in</text>
     </g>
 
-    <!-- Gear 2: cruise (rank 20, default) -->
-    <g transform="translate(352, 398)">
-      <rect x="0" y="0" width="276" height="144" rx="11" class="gear-card-active" stroke="#22d3ee" stroke-width="1.8"/>
-      <text x="18" y="28" class="mono accent-cyan" font-size="14" font-weight="800">cruise</text>
-      <rect x="174" y="14" width="86" height="19" rx="9.5" class="pill-bg" stroke="#22d3ee" stroke-width="0.9"/>
-      <text x="217" y="27" text-anchor="middle" class="mono accent-cyan-hi" font-size="8.8" font-weight="700">rank 20 · def</text>
+    <!-- Gear 2: cruise (balanced daily) -->
+    <g transform="translate(353, 398)">
+      <rect x="0" y="0" width="279" height="152" rx="11" class="gear-card-bg stroke-cyan" stroke-width="1.3" stroke-opacity="0.82"/>
+      <text x="18" y="28" class="mono accent-cyan" font-size="14.5" font-weight="800">cruise</text>
+      <rect x="179" y="13" width="82" height="20" rx="10" class="pill-bg stroke-cyan" stroke-width="0.9"/>
+      <text x="220" y="26.5" text-anchor="middle" class="mono accent-cyan-hi" font-size="9.1" font-weight="700">balanced</text>
 
-      <text x="18" y="54" class="sans title-text" font-size="10.2" font-weight="600">Default daily engineering gear</text>
-      <text x="18" y="70" class="mono accent-cyan-hi" font-size="9.0">balanced speed &amp; verification</text>
+      <text x="18" y="54" class="sans body-text" font-size="10.8" font-weight="600">Balanced daily engineering</text>
+      <text x="18" y="74" class="mono accent-cyan-hi" font-size="9.2">L2/L3 he-med · w he-low · verif hi</text>
+      <text x="18" y="91" class="mono muted-text" font-size="9.1">cap: 5 · max_esc: 15% · daily</text>
 
       <!-- Gauge bar 50% -->
-      <rect x="18" y="92" width="240" height="10" rx="5" class="bar-track"/>
-      <rect x="18" y="92" width="120" height="10" rx="5" fill="url(#gearCruise)" class="gauge-pulse"/>
-      <text x="18" y="122" class="mono accent-cyan-hi" font-size="8.8">thrust: 50%</text>
-      <text x="258" y="122" text-anchor="end" class="mono accent-cyan" font-size="8.8">ACTIVE DEFAULT</text>
+      <rect x="18" y="104" width="243" height="10" rx="5" class="bar-track"/>
+      <rect x="18" y="104" width="122" height="10" rx="5" fill="url(#gearCruise)" class="gauge-pulse"/>
+      <text x="18" y="134" class="mono muted-text" font-size="9.2">thrust: 50%</text>
+      <text x="261" y="134" text-anchor="end" class="mono accent-cyan" font-size="9.2" font-weight="700">Jev System-1 Gates</text>
     </g>
 
-    <!-- Gear 3: high (rank 30, auto-Astra) -->
-    <g transform="translate(648, 398)">
-      <rect x="0" y="0" width="276" height="144" rx="11" class="gear-card-bg" stroke="#a78bfa" stroke-width="1.2" stroke-opacity="0.82"/>
-      <text x="18" y="28" class="mono accent-violet" font-size="14" font-weight="800">high</text>
-      <rect x="196" y="14" width="64" height="19" rx="9.5" class="pill-bg" stroke="#a78bfa" stroke-width="0.8"/>
-      <text x="228" y="27" text-anchor="middle" class="mono accent-violet-hi" font-size="9.0" font-weight="700">rank 30</text>
+    <!-- Gear 3: high (complex elevated QA) -->
+    <g transform="translate(652, 398)">
+      <rect x="0" y="0" width="279" height="152" rx="11" class="gear-card-bg stroke-violet" stroke-width="1.3" stroke-opacity="0.82"/>
+      <text x="18" y="28" class="mono accent-violet-hi" font-size="14.5" font-weight="800">high</text>
+      <rect x="165" y="13" width="96" height="20" rx="10" class="pill-bg stroke-violet" stroke-width="0.9"/>
+      <text x="213" y="26.5" text-anchor="middle" class="mono accent-violet-hi" font-size="9.1" font-weight="700">elevated QA</text>
 
-      <text x="18" y="54" class="sans body-text" font-size="10.2">Elevated reasoning &amp; QA gate</text>
-      <text x="18" y="70" class="mono accent-violet-hi" font-size="9.0">auto-Astra dual-family review</text>
+      <text x="18" y="54" class="sans body-text" font-size="10.8" font-weight="600">Complex elevated QA &amp; review</text>
+      <text x="18" y="74" class="mono accent-violet-hi" font-size="9.2">L0 neon-xh · L1 neon-hi · L2 he-hi</text>
+      <text x="18" y="91" class="mono muted-text" font-size="9.1">cap: 8 · max_esc: 35% · ceiling</text>
 
       <!-- Gauge bar 75% -->
-      <rect x="18" y="92" width="240" height="10" rx="5" class="bar-track"/>
-      <rect x="18" y="92" width="180" height="10" rx="5" fill="url(#gearHigh)" class="gauge-pulse"/>
-      <text x="18" y="122" class="mono muted-text" font-size="8.8">thrust: 75%</text>
-      <text x="258" y="122" text-anchor="end" class="mono accent-fuchsia" font-size="8.8">auto-Astra</text>
+      <rect x="18" y="104" width="243" height="10" rx="5" class="bar-track"/>
+      <rect x="18" y="104" width="182" height="10" rx="5" fill="url(#gearHigh)" class="gauge-pulse"/>
+      <text x="18" y="134" class="mono muted-text" font-size="9.2">thrust: 75%</text>
+      <text x="261" y="134" text-anchor="end" class="mono accent-violet-hi" font-size="9.2" font-weight="700">tighter Jev QA</text>
     </g>
 
-    <!-- Gear 4: overdrive (rank 40, max thrust + auto-Astra) -->
-    <g transform="translate(944, 398)">
-      <rect x="0" y="0" width="276" height="144" rx="11" class="gear-card-bg" stroke="#f59e0b" stroke-width="1.3" stroke-opacity="0.88"/>
-      <text x="18" y="28" class="mono accent-amber" font-size="14" font-weight="800">overdrive</text>
-      <rect x="196" y="14" width="64" height="19" rx="9.5" class="pill-bg" stroke="#f59e0b" stroke-width="0.8"/>
-      <text x="228" y="27" text-anchor="middle" class="mono accent-amber-hi" font-size="9.0" font-weight="700">rank 40</text>
+    <!-- Gear 4: overdrive (max thrust opt-in) -->
+    <g transform="translate(951, 398)">
+      <rect x="0" y="0" width="279" height="152" rx="11" class="gear-card-bg stroke-amber" stroke-width="1.3" stroke-opacity="0.88"/>
+      <text x="18" y="28" class="mono accent-amber" font-size="14.5" font-weight="800">overdrive</text>
+      <rect x="187" y="13" width="74" height="20" rx="10" class="pill-bg stroke-amber" stroke-width="0.9"/>
+      <text x="224" y="26.5" text-anchor="middle" class="mono accent-amber-hi" font-size="9.1" font-weight="700">opt-in</text>
 
-      <text x="18" y="54" class="sans body-text" font-size="10.2">Max thrust &amp; full fan-out</text>
-      <text x="18" y="70" class="mono accent-amber-hi" font-size="9.0">max thrust + auto-Astra gate</text>
+      <text x="18" y="54" class="sans body-text" font-size="10.8" font-weight="600">Max thrust explicit opt-in</text>
+      <text x="18" y="74" class="mono accent-amber-hi" font-size="9.2">L1/L2 neon-hi · L3 he-hi · w med</text>
+      <text x="18" y="91" class="mono muted-text" font-size="9.1">cap: 10 · max_esc: 100% · sprint</text>
 
       <!-- Gauge bar 100% -->
-      <rect x="18" y="92" width="240" height="10" rx="5" class="bar-track"/>
-      <rect x="18" y="92" width="240" height="10" rx="5" fill="url(#gearOverdrive)" class="gauge-pulse"/>
-      <text x="18" y="122" class="mono muted-text" font-size="8.8">thrust: 100%</text>
-      <text x="258" y="122" text-anchor="end" class="mono accent-amber" font-size="8.8">MAX + auto-Astra</text>
+      <rect x="18" y="104" width="243" height="10" rx="5" class="bar-track"/>
+      <rect x="18" y="104" width="243" height="10" rx="5" fill="url(#gearOverdrive)" class="gauge-pulse"/>
+      <text x="18" y="134" class="mono muted-text" font-size="9.2">thrust: 100%</text>
+      <text x="261" y="134" text-anchor="end" class="mono accent-amber" font-size="9.2" font-weight="700">max thrust opt-in</text>
     </g>
   </g>
 
-  <!-- ==================== BOTTOM TELEMETRY STRIP ==================== -->
+  <!-- ==================== BANNED MODELS FAIL-CLOSED STRIP ==================== -->
+  <g id="banned-models-guard" transform="translate(34, 582)">
+    <rect x="0" y="0" width="1216" height="40" rx="12" class="ban-strip" stroke-width="1.3"/>
+    <rect x="14" y="8" width="174" height="24" rx="12" class="ban-pill" stroke-width="1"/>
+    <text x="101" y="23.5" text-anchor="middle" class="mono ban-ink-strong" font-size="9.2" font-weight="800" letter-spacing="0.4">BLOCKED / DENIED</text>
+
+    <text x="204" y="24" class="sans ban-ink-strong" font-size="10.8" font-weight="700">Banned Models Fail-Closed:</text>
+
+    <rect x="394" y="8" width="406" height="24" rx="7" class="ban-code-pill" stroke-width="0.9" stroke-opacity="0.8"/>
+    <text x="597" y="23.5" text-anchor="middle" class="mono ban-ink" font-size="10.1" font-weight="700">flash-lite · hydrogen · claude/opus/sonnet/haiku</text>
+
+    <rect x="938" y="8" width="264" height="24" rx="12" class="pill-bg stroke-rose" stroke-width="0.9" stroke-opacity="0.72"/>
+    <text x="1070" y="23.5" text-anchor="middle" class="mono accent-rose" font-size="9.2" font-weight="700">never active defaults · pre-dispatch</text>
+  </g>
+
+  <!-- ==================== BOTTOM TELEMETRY FOOTER ==================== -->
   <g id="telemetry-strip">
-    <g transform="translate(154, 582)">
-      <rect x="0" y="0" width="186" height="28" rx="14" class="pill-bg" stroke="#a78bfa" stroke-width="0.9" stroke-opacity="0.65"/>
-      <circle cx="16" cy="14" r="3.2" fill="#a78bfa" class="pulse-dot"/>
-      <text x="100" y="17.5" text-anchor="middle" class="mono body-text" font-size="9.8">5x8 DRY PCP</text>
+    <g transform="translate(144, 638)">
+      <rect x="0" y="0" width="160" height="30" rx="15" class="pill-bg stroke-violet" stroke-width="0.9" stroke-opacity="0.72"/>
+      <circle cx="16" cy="15" r="3.2" fill="#a855f7" class="pulse-dot"/>
+      <text x="87" y="18.5" text-anchor="middle" class="mono body-text" font-size="9.9" font-weight="600">5x9 DRY PCP</text>
     </g>
 
-    <g transform="translate(366, 582)">
-      <rect x="0" y="0" width="156" height="28" rx="14" class="pill-bg" stroke="#34d399" stroke-width="0.9" stroke-opacity="0.65"/>
-      <circle cx="16" cy="14" r="3.2" fill="#34d399" class="pulse-dot"/>
-      <text x="85" y="17.5" text-anchor="middle" class="mono body-text" font-size="9.8">14 Skills</text>
+    <g transform="translate(322, 638)">
+      <rect x="0" y="0" width="128" height="30" rx="15" class="pill-bg stroke-emerald" stroke-width="0.9" stroke-opacity="0.72"/>
+      <circle cx="16" cy="15" r="3.2" fill="#34d399" class="pulse-dot"/>
+      <text x="71" y="18.5" text-anchor="middle" class="mono body-text" font-size="9.9" font-weight="600">17 Skills</text>
     </g>
 
-    <g transform="translate(548, 582)">
-      <rect x="0" y="0" width="298" height="28" rx="14" class="pill-bg" stroke="#fbbf24" stroke-width="0.9" stroke-opacity="0.65"/>
-      <circle cx="16" cy="14" r="3.2" fill="#fbbf24" class="pulse-dot"/>
-      <text x="156" y="17.5" text-anchor="middle" class="mono body-text" font-size="9.8">Zero Native Swarm @ L0-L2</text>
+    <g transform="translate(468, 638)">
+      <rect x="0" y="0" width="128" height="30" rx="15" class="pill-bg stroke-cyan" stroke-width="0.9" stroke-opacity="0.72"/>
+      <circle cx="16" cy="15" r="3.2" fill="#22d3ee" class="pulse-dot"/>
+      <text x="71" y="18.5" text-anchor="middle" class="mono body-text" font-size="9.9" font-weight="600">12 Hooks</text>
     </g>
 
-    <g transform="translate(872, 582)">
-      <rect x="0" y="0" width="254" height="28" rx="14" class="pill-bg" stroke="#e879f9" stroke-width="0.9" stroke-opacity="0.65"/>
-      <circle cx="16" cy="14" r="3.2" fill="#e879f9" class="pulse-dot"/>
-      <text x="134" y="17.5" text-anchor="middle" class="mono body-text" font-size="9.8">prefers-reduced-motion</text>
+    <g transform="translate(614, 638)">
+      <rect x="0" y="0" width="268" height="30" rx="15" class="pill-bg stroke-amber" stroke-width="0.9" stroke-opacity="0.72"/>
+      <circle cx="16" cy="15" r="3.2" fill="#fbbf24" class="pulse-dot"/>
+      <text x="142" y="18.5" text-anchor="middle" class="mono body-text" font-size="9.9" font-weight="600">Zero Native /swarm @ L0–L2</text>
+    </g>
+
+    <g transform="translate(900, 638)">
+      <rect x="0" y="0" width="236" height="30" rx="15" class="pill-bg stroke-violet" stroke-width="0.9" stroke-opacity="0.72"/>
+      <circle cx="16" cy="15" r="3.2" fill="#a855f7" class="pulse-dot"/>
+      <text x="125" y="18.5" text-anchor="middle" class="mono body-text" font-size="9.9" font-weight="600">prefers-reduced-motion</text>
     </g>
   </g>
 </svg>

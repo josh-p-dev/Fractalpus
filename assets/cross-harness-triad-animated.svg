@@ -1,57 +1,194 @@
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-labelledby="triad-title triad-desc">
-  <title id="triad-title">Fractalpus v2.10.1+ Cross-Harness Triad: Gemini 4 Swarm, GPT-6.3 Astra (--effort auto), and Jev-1.16.0 System-1</title>
-  <desc id="triad-desc">Animated architecture diagram of the Fractalpus v2.10.1+ Cross-Harness Triad showing 1-Pass Peer Sniper Cap (--effort auto) driven by Jev System-1 gates and Gear proportional effort routing (reserving xhigh strictly for Pass-1 P0 forensics; max_astra_audits_per_pr = 1).</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-labelledby="triad-title triad-desc">
+  <title id="triad-title">FRACTALPUS v3 · VERIFICATION &amp; CROSS-HARNESS TRIAD</title>
+  <desc id="triad-desc">FRACTALPUS v3 · VERIFICATION &amp; CROSS-HARNESS TRIAD — Animated architecture diagram featuring Gemini 4 Swarm (v3 adaptive 4-tier + &lt;=10-file 1-hop sniper, disjoint worktrees, mutable gearing), Jev-1.16.0 System-1 Reflex Engine (sub-200ms text+vision pyramid, hash-chained .ops/jev_receipts.jsonl with response_sha256 verified, raw-byte SHA-256 receipts, done_audit and spool radar), and Opt-In Peer Sniper &amp; Codex Parity (peer_sniper_enabled: false default, zero silent external API calls, 1-pass --effort auto when opted-in, templates/codex_hooks.json schema parity).</desc>
 
   <defs>
     <style><![CDATA[
       :root {
-        --bg-0: #060914;
-        --bg-1: #0b1020;
-        --bg-2: #0f172a;
-        --card-top: #151d38;
-        --card-bot: #0d1326;
-        --text-main: #f8fafc;
-        --text-body: #cbd5e1;
-        --text-muted: #94a3b8;
-        --divider: #334155;
-        --pill-bg: #0f172a;
+        --bg-canvas: #070b14;
+        --bg-elevated: #0d1526;
+        --bg-card: #0f172a;
+        --border-subtle: #1e293b;
+        --ink-primary: #f8fafc;
+        --ink-body: #f1f5f9;
+        --ink-secondary: #94a3b8;
+        --ink-muted: #8496ae;
+
+        --accent-violet: #a855f7;
+        --accent-cyan: #22d3ee;
+        --accent-emerald: #34d399;
+        --accent-amber: #fbbf24;
+        --accent-rose: #fb7185;
+
+        --ink-cyan: #67e8f9;
+        --ink-violet: #d8b4fe;
+        --ink-emerald: #6ee7b7;
+        --ink-amber: #fde68a;
+        --ink-rose: #fda4af;
+
+        --pill-header-bg: #0d1526;
+        --pill-gemini-bg: #0b1e33;
+        --pill-jev-bg: #092421;
+        --pill-sniper-bg: #261420;
+        --pill-strip-bg: #0f172a;
+        --label-bg: #0d1526;
+
+        --core-outer-bg: #0f172a;
+        --core-inner-bg: #0d1526;
+        --nebula-opacity: 1;
+        --star-opacity: 0.42;
+      }
+
+      .sans {
+        font-family: system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+      }
+      .mono {
+        font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
+      }
+
+      .bg-canvas { fill: var(--bg-canvas); }
+      .panel-bg { fill: url(#triadBgDark); stroke: url(#triadOuterBorderDark); }
+      .nebula-layer { opacity: var(--nebula-opacity); }
+      .starfield { opacity: var(--star-opacity); }
+      .header-divider { stroke: var(--border-subtle); stroke-opacity: 0.9; }
+
+      .ink-primary { fill: var(--ink-primary); }
+      .ink-body { fill: var(--ink-body); }
+      .ink-secondary { fill: var(--ink-secondary); }
+      .ink-muted { fill: var(--ink-muted); }
+      .ink-cyan { fill: var(--ink-cyan); }
+      .ink-violet { fill: var(--ink-violet); }
+      .ink-emerald { fill: var(--ink-emerald); }
+      .ink-amber { fill: var(--ink-amber); }
+      .ink-rose { fill: var(--ink-rose); }
+
+      .card-gemini { fill: url(#geminiFillDark); stroke: url(#geminiBorder); }
+      .card-jev { fill: url(#jevFillDark); stroke: url(#jevBorder); }
+      .card-sniper { fill: url(#sniperFillDark); stroke: url(#sniperBorder); }
+      .strip-bg { fill: url(#stripFillDark); stroke: var(--border-subtle); }
+
+      .pill-header { fill: var(--pill-header-bg); stroke: var(--accent-emerald); stroke-opacity: 0.78; }
+      .pill-gemini { fill: var(--pill-gemini-bg); stroke: var(--accent-cyan); }
+      .pill-jev { fill: var(--pill-jev-bg); stroke: var(--accent-emerald); }
+      .pill-sniper { fill: var(--pill-sniper-bg); stroke: var(--accent-rose); }
+
+      .pill-cyan { fill: var(--pill-strip-bg); stroke: var(--accent-cyan); stroke-opacity: 0.78; }
+      .pill-emerald { fill: var(--pill-strip-bg); stroke: var(--accent-emerald); stroke-opacity: 0.78; }
+      .pill-violet { fill: var(--pill-strip-bg); stroke: var(--accent-violet); stroke-opacity: 0.78; }
+      .pill-amber { fill: var(--pill-strip-bg); stroke: var(--accent-amber); stroke-opacity: 0.78; }
+
+      .label-cyan { fill: var(--label-bg); stroke: var(--accent-cyan); stroke-opacity: 0.8; }
+      .label-violet { fill: var(--label-bg); stroke: var(--accent-violet); stroke-opacity: 0.8; }
+      .label-amber { fill: var(--label-bg); stroke: var(--accent-amber); stroke-opacity: 0.8; }
+
+      .core-ring-outer { stroke: var(--accent-violet); }
+      .core-ring-dash { stroke: var(--accent-cyan); }
+      .core-circle { fill: var(--core-outer-bg); stroke: var(--accent-emerald); }
+      .core-inner { fill: var(--core-inner-bg); stroke: var(--accent-cyan); stroke-opacity: 0.45; }
+
+      .dot-cyan { fill: var(--accent-cyan); }
+      .dot-violet { fill: var(--accent-violet); }
+      .dot-emerald { fill: var(--accent-emerald); }
+      .dot-amber { fill: var(--accent-amber); }
+      .dot-rose { fill: var(--accent-rose); }
+      .dot-core-center { fill: #ecfeff; }
+
+      .conduit-rad-g { stroke: var(--accent-cyan); }
+      .conduit-rad-j { stroke: var(--accent-emerald); }
+      .conduit-rad-s { stroke: var(--accent-amber); }
+      .marker-cyan { fill: #22d3ee; }
+      .marker-emerald { fill: #34d399; }
+      .marker-amber { fill: #fbbf24; }
+
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg-canvas: #070b14;
+          --bg-elevated: #0d1526;
+          --bg-card: #0f172a;
+          --border-subtle: #1e293b;
+          --ink-primary: #f8fafc;
+          --ink-body: #f1f5f9;
+          --ink-secondary: #94a3b8;
+          --ink-muted: #8496ae;
+          --accent-violet: #a855f7;
+          --accent-cyan: #22d3ee;
+          --accent-emerald: #34d399;
+          --accent-amber: #fbbf24;
+          --accent-rose: #fb7185;
+          --ink-cyan: #67e8f9;
+          --ink-violet: #d8b4fe;
+          --ink-emerald: #6ee7b7;
+          --ink-amber: #fde68a;
+          --ink-rose: #fda4af;
+          --pill-header-bg: #0d1526;
+          --pill-gemini-bg: #0b1e33;
+          --pill-jev-bg: #092421;
+          --pill-sniper-bg: #261420;
+          --pill-strip-bg: #0f172a;
+          --label-bg: #0d1526;
+          --core-outer-bg: #0f172a;
+          --core-inner-bg: #0d1526;
+          --nebula-opacity: 1;
+          --star-opacity: 0.42;
+        }
       }
 
       @media (prefers-color-scheme: light) {
         :root {
-          --bg-0: #060914;
-          --bg-1: #0b1020;
-          --bg-2: #0f172a;
-          --card-top: #151d38;
-          --card-bot: #0d1326;
-          --text-main: #f8fafc;
-          --text-body: #cbd5e1;
-          --text-muted: #94a3b8;
-          --divider: #334155;
-          --pill-bg: #0f172a;
+          --bg-canvas: #f8fafc;
+          --bg-elevated: #f1f5f9;
+          --bg-card: #ffffff;
+          --border-subtle: #cbd5e1;
+          --ink-primary: #0f172a;
+          --ink-body: #1e293b;
+          --ink-secondary: #475569;
+          --ink-muted: #475569;
+          --accent-violet: #7c3aed;
+          --accent-cyan: #0891b2;
+          --accent-emerald: #059669;
+          --accent-amber: #d97706;
+          --accent-rose: #e11d48;
+          --ink-cyan: #0e7490;
+          --ink-violet: #6d28d9;
+          --ink-emerald: #047857;
+          --ink-amber: #b45309;
+          --ink-rose: #be123c;
+          --pill-header-bg: #ecfdf5;
+          --pill-gemini-bg: #ecfeff;
+          --pill-jev-bg: #ecfdf5;
+          --pill-sniper-bg: #fff1f2;
+          --pill-strip-bg: #ffffff;
+          --label-bg: #ffffff;
+          --core-outer-bg: #ffffff;
+          --core-inner-bg: #f8fafc;
+          --nebula-opacity: 0.14;
+          --star-opacity: 0.06;
         }
-      }
-
-      @media (prefers-color-scheme: dark) {
-        :root {
-          --bg-0: #060914;
-          --bg-1: #0b1020;
-          --bg-2: #0f172a;
-          --card-top: #151d38;
-          --card-bot: #0d1326;
-          --text-main: #f8fafc;
-          --text-body: #cbd5e1;
-          --text-muted: #94a3b8;
-          --divider: #334155;
-          --pill-bg: #0f172a;
-        }
-      }
-
-      .sans {
-        font-family: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
-      }
-      .mono {
-        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        .panel-bg { fill: url(#triadBgLight); stroke: #cbd5e1; }
+        .card-gemini { fill: #ffffff; stroke: #0891b2; }
+        .card-jev { fill: #ffffff; stroke: #059669; }
+        .card-sniper { fill: #ffffff; stroke: #d97706; }
+        .strip-bg { fill: #f1f5f9; stroke: #cbd5e1; }
+        .header-divider { stroke: #cbd5e1; stroke-opacity: 1; }
+        .core-inner { stroke: #0891b2; stroke-opacity: 0.55; }
+        .pill-header { stroke: #059669; stroke-opacity: 0.85; }
+        .pill-gemini { stroke: #0891b2; }
+        .pill-jev { stroke: #059669; }
+        .pill-sniper { stroke: #e11d48; }
+        .pill-cyan { stroke: #0891b2; }
+        .pill-emerald { stroke: #059669; }
+        .pill-violet { stroke: #7c3aed; }
+        .pill-amber { stroke: #d97706; }
+        .label-cyan { stroke: #0891b2; }
+        .label-violet { stroke: #7c3aed; }
+        .label-amber { stroke: #d97706; }
+        .conduit-rad-g { stroke: #0891b2; }
+        .conduit-rad-j { stroke: #059669; }
+        .conduit-rad-s { stroke: #d97706; }
+        .marker-cyan { fill: #0891b2; }
+        .marker-emerald { fill: #059669; }
+        .marker-amber { fill: #d97706; }
+        .dot-core-center { fill: #0e7490; }
       }
 
       .flow-line {
@@ -96,12 +233,12 @@
         to { stroke-dashoffset: 0; }
       }
       @keyframes pulseGlow {
-        0%, 100% { opacity: 0.45; }
+        0%, 100% { opacity: 0.55; }
         50% { opacity: 1; }
       }
       @keyframes ringPulse {
-        0%, 100% { opacity: 0.28; }
-        50% { opacity: 0.82; }
+        0%, 100% { opacity: 0.30; }
+        50% { opacity: 0.85; }
       }
       @keyframes auraBreathe {
         0%, 100% { opacity: 0.45; }
@@ -127,100 +264,106 @@
     ]]></style>
 
     <!-- Full-bleed background gradients -->
-    <linearGradient id="triadBgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#0b1020"/>
+    <linearGradient id="triadBgDark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0d1526"/>
       <stop offset="50%" stop-color="#0f172a"/>
-      <stop offset="100%" stop-color="#060914"/>
+      <stop offset="100%" stop-color="#070b14"/>
     </linearGradient>
-    <linearGradient id="triadOuterBorder" x1="0%" y1="0%" x2="100%" y2="100%">
+    <linearGradient id="triadBgLight" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="55%" stop-color="#f8fafc"/>
+      <stop offset="100%" stop-color="#f1f5f9"/>
+    </linearGradient>
+    <linearGradient id="triadOuterBorderDark" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.72"/>
-      <stop offset="50%" stop-color="#e879f9" stop-opacity="0.62"/>
-      <stop offset="100%" stop-color="#34d399" stop-opacity="0.70"/>
+      <stop offset="50%" stop-color="#a855f7" stop-opacity="0.65"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0.72"/>
     </linearGradient>
 
-    <!-- Ambient cosmic nebulas -->
+    <!-- Ambient bioluminescent nebulas -->
     <radialGradient id="nebulaTop" cx="50%" cy="22%" r="36%">
       <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.14"/>
-      <stop offset="60%" stop-color="#8b5cf6" stop-opacity="0.08"/>
-      <stop offset="100%" stop-color="#0b1020" stop-opacity="0"/>
+      <stop offset="60%" stop-color="#a855f7" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#0d1526" stop-opacity="0"/>
     </radialGradient>
-    <radialGradient id="nebulaLeft" cx="18%" cy="72%" r="34%">
-      <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.11"/>
-      <stop offset="60%" stop-color="#e879f9" stop-opacity="0.07"/>
+    <radialGradient id="nebulaLeft" cx="18%" cy="74%" r="34%">
+      <stop offset="0%" stop-color="#34d399" stop-opacity="0.12"/>
+      <stop offset="60%" stop-color="#22d3ee" stop-opacity="0.06"/>
       <stop offset="100%" stop-color="#0f172a" stop-opacity="0"/>
     </radialGradient>
-    <radialGradient id="nebulaRight" cx="82%" cy="72%" r="34%">
-      <stop offset="0%" stop-color="#34d399" stop-opacity="0.12"/>
-      <stop offset="60%" stop-color="#14b8a6" stop-opacity="0.07"/>
+    <radialGradient id="nebulaRight" cx="82%" cy="74%" r="34%">
+      <stop offset="0%" stop-color="#fbbf24" stop-opacity="0.11"/>
+      <stop offset="60%" stop-color="#fb7185" stop-opacity="0.07"/>
       <stop offset="100%" stop-color="#0f172a" stop-opacity="0"/>
     </radialGradient>
     <radialGradient id="coreAura" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#8b5cf6" stop-opacity="0.34"/>
+      <stop offset="0%" stop-color="#a855f7" stop-opacity="0.34"/>
       <stop offset="45%" stop-color="#22d3ee" stop-opacity="0.16"/>
       <stop offset="75%" stop-color="#34d399" stop-opacity="0.08"/>
       <stop offset="100%" stop-color="#0f172a" stop-opacity="0"/>
     </radialGradient>
 
-    <!-- Hero card borders & fills -->
+    <!-- Hero card borders & dark fills -->
     <linearGradient id="geminiBorder" x1="0%" y1="0%" x2="100%" y2="0%">
       <stop offset="0%" stop-color="#22d3ee"/>
-      <stop offset="100%" stop-color="#8b5cf6"/>
+      <stop offset="100%" stop-color="#a855f7"/>
     </linearGradient>
-    <linearGradient id="geminiFill" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#10203a"/>
-      <stop offset="100%" stop-color="#171436"/>
-    </linearGradient>
-
-    <linearGradient id="astraBorder" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#f59e0b"/>
-      <stop offset="100%" stop-color="#e879f9"/>
-    </linearGradient>
-    <linearGradient id="astraFill" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#261922"/>
-      <stop offset="100%" stop-color="#1c1130"/>
+    <linearGradient id="geminiFillDark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0d1e36"/>
+      <stop offset="100%" stop-color="#151232"/>
     </linearGradient>
 
     <linearGradient id="jevBorder" x1="0%" y1="0%" x2="100%" y2="0%">
       <stop offset="0%" stop-color="#34d399"/>
-      <stop offset="100%" stop-color="#2dd4bf"/>
+      <stop offset="100%" stop-color="#22d3ee"/>
     </linearGradient>
-    <linearGradient id="jevFill" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#0d2326"/>
-      <stop offset="100%" stop-color="#0e1b2c"/>
-    </linearGradient>
-
-    <linearGradient id="stripFill" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#111831"/>
-      <stop offset="50%" stop-color="#131932"/>
-      <stop offset="100%" stop-color="#0f1d2c"/>
+    <linearGradient id="jevFillDark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0a2024"/>
+      <stop offset="100%" stop-color="#0d1a2d"/>
     </linearGradient>
 
-    <linearGradient id="conduitGeminiAstra" x1="100%" y1="0%" x2="0%" y2="100%">
+    <linearGradient id="sniperBorder" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#fbbf24"/>
+      <stop offset="100%" stop-color="#fb7185"/>
+    </linearGradient>
+    <linearGradient id="sniperFillDark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#241720"/>
+      <stop offset="100%" stop-color="#1d112b"/>
+    </linearGradient>
+
+    <linearGradient id="stripFillDark" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0d1526"/>
+      <stop offset="50%" stop-color="#11182d"/>
+      <stop offset="100%" stop-color="#0c1a27"/>
+    </linearGradient>
+
+    <!-- Conduit gradients -->
+    <linearGradient id="conduitGeminiJev" x1="100%" y1="0%" x2="0%" y2="100%">
       <stop offset="0%" stop-color="#22d3ee"/>
-      <stop offset="50%" stop-color="#c084fc"/>
-      <stop offset="100%" stop-color="#f59e0b"/>
+      <stop offset="50%" stop-color="#a855f7"/>
+      <stop offset="100%" stop-color="#34d399"/>
     </linearGradient>
-    <linearGradient id="conduitGeminiJev" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#8b5cf6"/>
+    <linearGradient id="conduitGeminiSniper" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#a855f7"/>
+      <stop offset="50%" stop-color="#fb7185"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
+    </linearGradient>
+    <linearGradient id="conduitJevSniper" gradientUnits="userSpaceOnUse" x1="496" y1="464" x2="784" y2="464">
+      <stop offset="0%" stop-color="#34d399"/>
       <stop offset="50%" stop-color="#22d3ee"/>
-      <stop offset="100%" stop-color="#34d399"/>
-    </linearGradient>
-    <linearGradient id="conduitAstraJev" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#e879f9"/>
-      <stop offset="50%" stop-color="#fbbf24"/>
-      <stop offset="100%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
     </linearGradient>
 
     <!-- Safe glow filters: userSpaceOnUse for moving animateMotion orbs -->
     <filter id="orbGlow" filterUnits="userSpaceOnUse" x="0" y="0" width="1280" height="640">
-      <feGaussianBlur stdDeviation="3.2" result="blur"/>
+      <feGaussianBlur stdDeviation="3.0" result="blur"/>
       <feMerge>
         <feMergeNode in="blur"/>
         <feMergeNode in="SourceGraphic"/>
       </feMerge>
     </filter>
     <filter id="softGlow" x="-30%" y="-30%" width="160%" height="160%">
-      <feGaussianBlur stdDeviation="2.4" result="blur"/>
+      <feGaussianBlur stdDeviation="2.2" result="blur"/>
       <feMerge>
         <feMergeNode in="blur"/>
         <feMergeNode in="SourceGraphic"/>
@@ -229,217 +372,208 @@
 
     <!-- Arrowhead markers -->
     <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 1 1 L 9 5 L 1 9 z" fill="#22d3ee"/>
-    </marker>
-    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 1 1 L 9 5 L 1 9 z" fill="#f59e0b"/>
+      <path d="M 1 1 L 9 5 L 1 9 z" class="marker-cyan"/>
     </marker>
     <marker id="arrowEmerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 1 1 L 9 5 L 1 9 z" fill="#34d399"/>
+      <path d="M 1 1 L 9 5 L 1 9 z" class="marker-emerald"/>
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" class="marker-amber"/>
     </marker>
   </defs>
 
   <!-- Opaque full-bleed background rect (100% viewBox coverage) -->
-  <rect x="0" y="0" width="1280" height="640" fill="#060914"/>
+  <rect x="0" y="0" width="1280" height="640" fill="#070b14" class="bg-canvas"/>
   <!-- Outer rounded panel -->
-  <rect x="10" y="10" width="1260" height="620" rx="20" fill="url(#triadBgGrad)" stroke="url(#triadOuterBorder)" stroke-width="1.8"/>
+  <rect x="10" y="10" width="1260" height="620" rx="20" class="panel-bg" stroke-width="1.8"/>
 
-  <!-- Cosmic nebula overlays -->
-  <g pointer-events="none">
+  <!-- Ambient nebula overlays -->
+  <g class="nebula-layer" pointer-events="none">
     <rect x="11" y="11" width="1258" height="618" rx="19" fill="url(#nebulaTop)"/>
     <rect x="11" y="11" width="1258" height="618" rx="19" fill="url(#nebulaLeft)"/>
     <rect x="11" y="11" width="1258" height="618" rx="19" fill="url(#nebulaRight)"/>
   </g>
 
   <!-- Subtle starfield -->
-  <g fill="#cffafe" opacity="0.38" pointer-events="none">
-    <circle cx="84" cy="112" r="0.9"/>
-    <circle cx="212" cy="148" r="0.8" fill="#c084fc"/>
-    <circle cx="348" cy="196" r="1.0" fill="#67e8f9"/>
-    <circle cx="942" cy="184" r="0.9" fill="#34d399"/>
-    <circle cx="1164" cy="128" r="0.8" fill="#a78bfa"/>
-    <circle cx="1220" cy="280" r="1.0"/>
-    <circle cx="62" cy="306" r="0.9" fill="#f59e0b"/>
-    <circle cx="520" cy="264" r="0.7" fill="#e879f9"/>
-    <circle cx="774" cy="272" r="0.8" fill="#67e8f9"/>
-    <circle cx="124" cy="528" r="0.8" fill="#e879f9"/>
+  <g class="starfield" fill="#cffafe" pointer-events="none">
+    <circle cx="84" cy="116" r="0.9"/>
+    <circle cx="204" cy="150" r="0.8" fill="#a855f7"/>
+    <circle cx="326" cy="196" r="1.0" fill="#22d3ee"/>
+    <circle cx="964" cy="182" r="0.9" fill="#34d399"/>
+    <circle cx="1164" cy="126" r="0.8" fill="#a855f7"/>
+    <circle cx="1220" cy="278" r="1.0"/>
+    <circle cx="64" cy="306" r="0.9" fill="#fbbf24"/>
+    <circle cx="516" cy="270" r="0.7" fill="#fb7185"/>
+    <circle cx="776" cy="274" r="0.8" fill="#22d3ee"/>
+    <circle cx="126" cy="532" r="0.8" fill="#fb7185"/>
     <circle cx="1178" cy="532" r="0.9" fill="#34d399"/>
   </g>
 
   <!-- ==================== HEADER BAND ==================== -->
   <g id="header">
-    <circle cx="42" cy="44" r="6" fill="#22d3ee" class="pulse-dot" filter="url(#softGlow)"/>
-    <circle cx="42" cy="44" r="2.4" fill="#ecfeff"/>
+    <circle cx="40" cy="43" r="6" class="dot-cyan pulse-dot" filter="url(#softGlow)"/>
+    <circle cx="40" cy="43" r="2.4" class="dot-core-center"/>
 
-    <text x="60" y="45" class="sans" font-size="18.5" font-weight="800" fill="#f8fafc" letter-spacing="0.9">FRACTALPUS v2.10.1+ · CROSS-HARNESS TRIAD</text>
-    <text x="60" y="65" class="mono" font-size="11.2" fill="#94a3b8" letter-spacing="0.15">Gemini 4 Swarm × GPT-6.3 Astra (--effort auto) × Jev-1.16.0 System-1</text>
+    <text x="58" y="44" class="sans ink-primary" font-size="18.5" font-weight="800" letter-spacing="0.7">FRACTALPUS v3 · VERIFICATION &amp; CROSS-HARNESS TRIAD</text>
+    <text x="58" y="66" class="mono ink-secondary" font-size="11.8" letter-spacing="0.1">Gemini 4 Swarm × Jev-1.16.0 System-1 × Opt-In Peer Sniper &amp; Codex Parity</text>
 
     <!-- Header right pill badge -->
-    <g transform="translate(920, 28)">
-      <rect x="0" y="0" width="318" height="32" rx="16" fill="#131c36" stroke="#34d399" stroke-width="1.2" stroke-opacity="0.78"/>
-      <circle cx="18" cy="16" r="4" fill="#34d399" class="pulse-dot"/>
-      <text x="169" y="20" text-anchor="middle" class="mono" font-size="10.4" font-weight="700" fill="#a7f3d0">max_astra_audits_per_pr = 1</text>
+    <g transform="translate(912, 26)">
+      <rect x="0" y="0" width="332" height="34" rx="17" class="pill-header" stroke-width="1.2"/>
+      <circle cx="40" cy="17" r="4" class="dot-emerald pulse-dot"/>
+      <text x="176" y="21" text-anchor="middle" class="mono ink-emerald" font-size="10.7" font-weight="700">peer_sniper_enabled: false (default)</text>
     </g>
 
-    <line x1="28" y1="80" x2="1252" y2="80" stroke="#334155" stroke-width="1" stroke-opacity="0.68"/>
+    <line x1="28" y1="81" x2="1252" y2="81" class="header-divider" stroke-width="1"/>
   </g>
 
   <!-- ==================== CONDUITS (BEHIND NODES & CORE) ==================== -->
   <g id="triad-conduits" fill="none">
     <!-- Outer Triangle: Bidirectional animated conduits -->
-    <!-- Gemini (410, 185) <-> Astra (212, 386) -->
-    <path id="path-g-a" d="M 410 185 C 300 218, 224 278, 212 386" stroke="url(#conduitGeminiAstra)" stroke-width="2.2" class="flow-line" stroke-opacity="0.88" marker-start="url(#arrowCyan)" marker-end="url(#arrowAmber)"/>
-    <!-- Gemini (870, 185) <-> Jev (1068, 386) -->
-    <path id="path-g-j" d="M 870 185 C 980 218, 1056 278, 1068 386" stroke="url(#conduitGeminiJev)" stroke-width="2.2" class="flow-line" stroke-opacity="0.88" marker-start="url(#arrowCyan)" marker-end="url(#arrowEmerald)"/>
-    <!-- Astra (456, 456) <-> Jev (824, 456) -->
-    <path id="path-a-j" d="M 456 456 L 824 456" stroke="url(#conduitAstraJev)" stroke-width="2.2" class="flow-line-rev" stroke-opacity="0.88" marker-start="url(#arrowAmber)" marker-end="url(#arrowEmerald)"/>
+    <!-- Gemini (370, 180) <-> Jev (216, 386) -->
+    <path id="path-g-j" d="M 370 180 C 268 212, 222 278, 216 386" stroke="url(#conduitGeminiJev)" stroke-width="2.4" class="flow-line" stroke-opacity="0.92" marker-start="url(#arrowCyan)" marker-end="url(#arrowEmerald)"/>
+    <!-- Gemini (910, 180) <-> Sniper (1064, 386) -->
+    <path id="path-g-s" d="M 910 180 C 1012 212, 1058 278, 1064 386" stroke="url(#conduitGeminiSniper)" stroke-width="2.4" class="flow-line" stroke-opacity="0.92" marker-start="url(#arrowCyan)" marker-end="url(#arrowAmber)"/>
+    <!-- Jev (496, 464) <-> Sniper (784, 464) -->
+    <path id="path-j-s" d="M 496 464 L 784 464" stroke="url(#conduitJevSniper)" stroke-width="2.4" class="flow-line-rev" stroke-opacity="0.95" marker-start="url(#arrowEmerald)" marker-end="url(#arrowAmber)"/>
 
-    <!-- Radial Receipt Conduits -> Center Convergence Core (640, 344) -->
-    <path id="path-g-core" d="M 640 226 L 640 268" stroke="#22d3ee" stroke-width="2.0" class="flow-line-slow" stroke-opacity="0.9"/>
-    <path id="path-a-core" d="M 430 402 L 566 356" stroke="#f59e0b" stroke-width="2.0" class="flow-line-slow" stroke-opacity="0.9"/>
-    <path id="path-j-core" d="M 850 402 L 714 356" stroke="#34d399" stroke-width="2.0" class="flow-line-slow" stroke-opacity="0.9"/>
+    <!-- Radial Receipt Conduits -> Center Convergence Core (640, 350) -->
+    <path id="path-g-core" d="M 640 226 L 640 268" class="conduit-rad-g flow-line-slow" stroke-width="2.2" stroke-opacity="0.92"/>
+    <path id="path-j-core" d="M 496 408 L 564 376" class="conduit-rad-j flow-line-slow" stroke-width="2.2" stroke-opacity="0.92"/>
+    <path id="path-s-core" d="M 784 408 L 716 376" class="conduit-rad-s flow-line-slow" stroke-width="2.2" stroke-opacity="0.92"/>
 
-    <!-- Animated pulse orbs traveling along conduits (hidden under prefers-reduced-motion) -->
+    <!-- Animated pulse orbs traveling along conduits (negative begin avoids t=0 corner park; hidden under prefers-reduced-motion) -->
     <g class="motion-orb" filter="url(#orbGlow)">
-      <!-- Gemini -> Astra -->
-      <circle r="3.4" fill="#67e8f9">
-        <animateMotion dur="3.0s" repeatCount="indefinite" path="M 410 185 C 300 218, 224 278, 212 386"/>
+      <circle r="3.4" fill="#22d3ee">
+        <animateMotion dur="3.0s" begin="-0.3s" repeatCount="indefinite" path="M 370 180 C 268 212, 222 278, 216 386"/>
       </circle>
-      <!-- Astra -> Gemini -->
-      <circle r="3.0" fill="#fbbf24">
-        <animateMotion dur="3.2s" begin="1.1s" repeatCount="indefinite" path="M 212 386 C 224 278, 300 218, 410 185"/>
+      <circle r="3.2" fill="#34d399">
+        <animateMotion dur="3.2s" begin="-1.4s" repeatCount="indefinite" path="M 216 386 C 222 278, 268 212, 370 180"/>
       </circle>
-      <!-- Gemini -> Jev -->
-      <circle r="3.4" fill="#a78bfa">
-        <animateMotion dur="3.0s" begin="0.4s" repeatCount="indefinite" path="M 870 185 C 980 218, 1056 278, 1068 386"/>
+      <circle r="3.4" fill="#a855f7">
+        <animateMotion dur="3.0s" begin="-0.7s" repeatCount="indefinite" path="M 910 180 C 1012 212, 1058 278, 1064 386"/>
       </circle>
-      <!-- Jev -> Gemini -->
+      <circle r="3.2" fill="#fbbf24">
+        <animateMotion dur="3.2s" begin="-1.8s" repeatCount="indefinite" path="M 1064 386 C 1058 278, 1012 212, 910 180"/>
+      </circle>
+      <circle r="3.2" fill="#34d399">
+        <animateMotion dur="2.8s" begin="-0.5s" repeatCount="indefinite" path="M 496 464 L 784 464"/>
+      </circle>
+      <circle r="3.2" fill="#fb7185">
+        <animateMotion dur="2.8s" begin="-1.9s" repeatCount="indefinite" path="M 784 464 L 496 464"/>
+      </circle>
+      <circle r="3.0" fill="#22d3ee">
+        <animateMotion dur="2.0s" begin="-0.4s" repeatCount="indefinite" path="M 640 226 L 640 268"/>
+      </circle>
       <circle r="3.0" fill="#34d399">
-        <animateMotion dur="3.2s" begin="1.5s" repeatCount="indefinite" path="M 1068 386 C 1056 278, 980 218, 870 185"/>
+        <animateMotion dur="2.2s" begin="-0.9s" repeatCount="indefinite" path="M 496 408 L 564 376"/>
       </circle>
-      <!-- Astra -> Jev -->
-      <circle r="3.2" fill="#e879f9">
-        <animateMotion dur="2.8s" begin="0.2s" repeatCount="indefinite" path="M 456 456 L 824 456"/>
-      </circle>
-      <!-- Jev -> Astra -->
-      <circle r="3.2" fill="#2dd4bf">
-        <animateMotion dur="2.8s" begin="1.6s" repeatCount="indefinite" path="M 824 456 L 456 456"/>
-      </circle>
-      <!-- Receipts converging to Core -->
-      <circle r="2.8" fill="#67e8f9">
-        <animateMotion dur="2.0s" repeatCount="indefinite" path="M 640 226 L 640 268"/>
-      </circle>
-      <circle r="2.8" fill="#fbbf24">
-        <animateMotion dur="2.2s" begin="0.7s" repeatCount="indefinite" path="M 430 402 L 566 356"/>
-      </circle>
-      <circle r="2.8" fill="#34d399">
-        <animateMotion dur="2.2s" begin="1.3s" repeatCount="indefinite" path="M 850 402 L 714 356"/>
+      <circle r="3.0" fill="#fbbf24">
+        <animateMotion dur="2.2s" begin="-1.5s" repeatCount="indefinite" path="M 784 408 L 716 376"/>
       </circle>
     </g>
   </g>
 
   <!-- Conduit edge labels -->
   <g>
-    <rect x="200" y="258" width="160" height="22" rx="11" fill="#0f172a" stroke="#c084fc" stroke-width="0.95" stroke-opacity="0.78"/>
-    <text x="280" y="273" text-anchor="middle" class="mono" font-size="9.5" fill="#e9d5ff">1-pass --effort auto</text>
+    <rect x="136" y="254" width="220" height="26" rx="13" class="label-cyan" stroke-width="1.1"/>
+    <text x="246" y="271" text-anchor="middle" class="mono ink-cyan" font-size="10.7" font-weight="700">Sub-200ms gates ⇄ tasks</text>
 
-    <rect x="910" y="258" width="172" height="22" rx="11" fill="#0f172a" stroke="#22d3ee" stroke-width="0.95" stroke-opacity="0.78"/>
-    <text x="996" y="273" text-anchor="middle" class="mono" font-size="9.5" fill="#a5f3fc">System-1 gates ⇄ tasks</text>
+    <rect x="924" y="254" width="224" height="26" rx="13" class="label-violet" stroke-width="1.1"/>
+    <text x="1036" y="271" text-anchor="middle" class="mono ink-violet" font-size="10.6" font-weight="700">Opt-in 1-pass --effort auto</text>
 
-    <rect x="546" y="468" width="188" height="22" rx="11" fill="#0f172a" stroke="#fbbf24" stroke-width="0.95" stroke-opacity="0.78"/>
-    <text x="640" y="483" text-anchor="middle" class="mono" font-size="9.5" fill="#fde68a">Gear routing ⇄ verdicts</text>
+    <rect x="526" y="478" width="228" height="26" rx="13" class="label-amber" stroke-width="1.1"/>
+    <text x="640" y="495" text-anchor="middle" class="mono ink-amber" font-size="10.7" font-weight="700">SHA-256 receipts ⇄ parity</text>
   </g>
 
   <!-- ==================== CENTER CONVERGENCE HUB ==================== -->
-  <g id="verification-core" transform="translate(640, 344)">
-    <circle cx="0" cy="0" r="106" fill="url(#coreAura)" class="aura-breathe"/>
-    <circle cx="0" cy="0" r="82" fill="none" stroke="#8b5cf6" stroke-width="1.2" class="pulse-ring"/>
-    <circle cx="0" cy="0" r="69" fill="none" stroke="#22d3ee" stroke-width="1.4" class="ring-spin-dash" stroke-opacity="0.78"/>
-    <circle cx="0" cy="0" r="57" fill="#0f172a" stroke="#34d399" stroke-width="1.5" stroke-opacity="0.88" class="pulse-ring-delay"/>
-    <circle cx="0" cy="0" r="52" fill="#101830" stroke="#67e8f9" stroke-width="0.9" stroke-opacity="0.45"/>
+  <g id="verification-core" transform="translate(640, 350)">
+    <circle cx="0" cy="0" r="104" fill="url(#coreAura)" class="aura-breathe"/>
+    <circle cx="0" cy="0" r="82" fill="none" class="core-ring-outer pulse-ring" stroke-width="1.3"/>
+    <circle cx="0" cy="0" r="71" fill="none" class="core-ring-dash ring-spin-dash" stroke-width="1.5" stroke-opacity="0.85"/>
+    <circle cx="0" cy="0" r="61" class="core-circle pulse-ring-delay" stroke-width="1.6" stroke-opacity="0.92"/>
+    <circle cx="0" cy="0" r="56" class="core-inner" stroke-width="1.0"/>
 
-    <text x="0" y="-14" text-anchor="middle" class="sans" font-size="9.5" font-weight="800" fill="#a5f3fc" letter-spacing="0.8">INDEPENDENT</text>
-    <text x="0" y="1" text-anchor="middle" class="sans" font-size="10.2" font-weight="800" fill="#f8fafc" letter-spacing="0.5">VERIFICATION</text>
-    <text x="0" y="15" text-anchor="middle" class="sans" font-size="10.2" font-weight="800" fill="#f8fafc" letter-spacing="0.5">CORE</text>
-    <text x="0" y="28" text-anchor="middle" class="mono" font-size="6.8" font-weight="700" fill="#6ee7b7">0 Self-Grading</text>
+    <text x="0" y="-17" text-anchor="middle" class="sans ink-cyan" font-size="10.0" font-weight="800" letter-spacing="0.65">INDEPENDENT</text>
+    <text x="0" y="-1" text-anchor="middle" class="sans ink-primary" font-size="10.8" font-weight="800" letter-spacing="0.45">VERIFICATION</text>
+    <text x="0" y="14" text-anchor="middle" class="sans ink-primary" font-size="10.8" font-weight="800" letter-spacing="0.55">CORE</text>
+    <text x="0" y="30" text-anchor="middle" class="mono ink-emerald" font-size="8.6" font-weight="700">0 Self-Grading</text>
   </g>
 
-  <!-- ==================== HERO NODE 1: GEMINI 4 SWARM (TOP) ==================== -->
-  <g id="node-gemini" transform="translate(410, 102)">
-    <rect x="0" y="0" width="460" height="124" rx="14" fill="url(#geminiFill)" stroke="url(#geminiBorder)" stroke-width="2.0"/>
-    <!-- Accent bar -->
-    <rect x="18" y="16" width="4" height="92" rx="2" fill="url(#geminiBorder)"/>
+  <!-- ==================== PILLAR 1: GEMINI 4 SWARM (TOP) ==================== -->
+  <g id="node-gemini" transform="translate(370, 98)">
+    <rect x="0" y="0" width="540" height="128" rx="14" class="card-gemini" stroke-width="2.0"/>
+    <rect x="18" y="16" width="4" height="96" rx="2" fill="url(#geminiBorder)"/>
 
-    <text x="36" y="34" class="sans" font-size="15" font-weight="800" fill="#f8fafc" letter-spacing="0.5">GEMINI 4 SWARM</text>
-    <rect x="316" y="18" width="124" height="22" rx="11" fill="#0d2238" stroke="#22d3ee" stroke-width="1"/>
-    <text x="378" y="33" text-anchor="middle" class="mono" font-size="9.4" font-weight="700" fill="#67e8f9">v2.10.1+ · TIERS</text>
+    <text x="36" y="35" class="sans ink-primary" font-size="15.6" font-weight="800" letter-spacing="0.5">GEMINI 4 SWARM</text>
+    <rect x="386" y="16" width="136" height="24" rx="12" class="pill-gemini" stroke-width="1.1"/>
+    <text x="454" y="32" text-anchor="middle" class="mono ink-cyan" font-size="10.2" font-weight="700">v3 · ADAPTIVE</text>
 
-    <text x="36" y="58" class="sans" font-size="11.6" font-weight="600" fill="#e2e8f0">Strict 4-Tier Orchestration</text>
-    <text x="36" y="79" class="mono" font-size="10.4" fill="#a5f3fc">L0 → L1 → L2 → Mode A L3 → Native /swarm</text>
-    <text x="36" y="100" class="mono" font-size="10.1" fill="#c4b5fd">Disjoint Worktrees · Gear Proportional Routing</text>
+    <text x="36" y="61" class="sans ink-body" font-size="13.2" font-weight="700">Adaptive 4-Tier + &lt;=10-File 1-Hop Sniper</text>
+    <text x="36" y="84" class="mono ink-cyan" font-size="11.5" font-weight="600">L0 → L1 → L2 → L3 · Native /swarm</text>
+    <text x="36" y="106" class="mono ink-violet" font-size="11.5" font-weight="600">Disjoint Worktrees · Mutable Gearing</text>
   </g>
 
-  <!-- ==================== HERO NODE 2: GPT-6.3 ASTRA SNIPER (BOTTOM LEFT) ==================== -->
-  <g id="node-astra" transform="translate(48, 386)">
-    <rect x="0" y="0" width="408" height="128" rx="14" fill="url(#astraFill)" stroke="url(#astraBorder)" stroke-width="2.0"/>
-    <!-- Accent bar -->
-    <rect x="18" y="16" width="4" height="96" rx="2" fill="url(#astraBorder)"/>
+  <!-- ==================== PILLAR 2: JEV-1.16.0 SYSTEM-1 (BOTTOM LEFT) ==================== -->
+  <g id="node-jev" transform="translate(36, 386)">
+    <rect x="0" y="0" width="460" height="132" rx="14" class="card-jev" stroke-width="2.0"/>
+    <rect x="18" y="16" width="4" height="100" rx="2" fill="url(#jevBorder)"/>
 
-    <text x="36" y="34" class="sans" font-size="14.2" font-weight="800" fill="#f8fafc" letter-spacing="0.4">GPT-6.3 ASTRA · SNIPER</text>
-    <rect x="274" y="18" width="114" height="22" rx="11" fill="#2a1524" stroke="#f59e0b" stroke-width="1"/>
-    <text x="331" y="33" text-anchor="middle" class="mono" font-size="9.2" font-weight="700" fill="#fde68a">--effort auto</text>
+    <text x="36" y="34" class="sans ink-primary" font-size="14.8" font-weight="800" letter-spacing="0.4">JEV-1.16.0 SYSTEM-1</text>
+    <rect x="318" y="16" width="124" height="24" rx="12" class="pill-jev" stroke-width="1.1"/>
+    <text x="380" y="32" text-anchor="middle" class="mono ink-emerald" font-size="9.9" font-weight="700">REFLEX ENGINE</text>
 
-    <text x="36" y="58" class="sans" font-size="11.1" font-weight="600" fill="#e2e8f0">1-Pass Peer Sniper Cap (max_astra_audits_per_pr = 1)</text>
-    <text x="36" y="77" class="mono" font-size="9.8" fill="#fde68a">Gear: xhigh strictly for Pass-1 P0 forensics</text>
-    <text x="36" y="96" class="mono" font-size="9.8" fill="#f5d0fe">invoke_astra_portable.py · k=2 --worktree</text>
-    <text x="36" y="114" class="mono" font-size="9.9" font-weight="700" fill="#fda4af">Fail-Closed Merge Gate (P0/P1 → BLOCK)</text>
+    <text x="36" y="59" class="sans ink-body" font-size="12.8" font-weight="700">Sub-200ms Text+Vision Pyramid</text>
+    <text x="36" y="80" class="mono ink-emerald" font-size="10.9" font-weight="700">Hash-chained .ops/jev_receipts.jsonl</text>
+    <text x="36" y="100" class="mono ink-secondary" font-size="10.6" font-weight="600">response_sha256 verified · Raw-Byte SHA-256</text>
+    <text x="36" y="119" class="mono ink-cyan" font-size="10.8" font-weight="600">done_audit &amp; Live Spool Radar</text>
   </g>
 
-  <!-- ==================== HERO NODE 3: JEV-1.16.0 SYSTEM-1 (BOTTOM RIGHT) ==================== -->
-  <g id="node-jev" transform="translate(824, 386)">
-    <rect x="0" y="0" width="408" height="128" rx="14" fill="url(#jevFill)" stroke="url(#jevBorder)" stroke-width="2.0"/>
-    <!-- Accent bar -->
-    <rect x="18" y="16" width="4" height="96" rx="2" fill="url(#jevBorder)"/>
+  <!-- ==================== PILLAR 3: OPT-IN PEER SNIPER & CODEX PARITY (BOTTOM RIGHT) ==================== -->
+  <g id="node-sniper" transform="translate(784, 386)">
+    <rect x="0" y="0" width="460" height="132" rx="14" class="card-sniper" stroke-width="2.0"/>
+    <rect x="18" y="16" width="4" height="100" rx="2" fill="url(#sniperBorder)"/>
 
-    <text x="36" y="34" class="sans" font-size="14.2" font-weight="800" fill="#f8fafc" letter-spacing="0.4">JEV-1.16.0 SYSTEM-1</text>
-    <rect x="278" y="18" width="110" height="22" rx="11" fill="#0d2624" stroke="#34d399" stroke-width="1"/>
-    <text x="333" y="33" text-anchor="middle" class="mono" font-size="9.2" font-weight="700" fill="#6ee7b7">GATE ENGINE</text>
+    <text x="36" y="34" class="sans ink-primary" font-size="14.2" font-weight="800" letter-spacing="0.35">OPT-IN PEER SNIPER &amp; CODEX</text>
+    <rect x="322" y="16" width="120" height="24" rx="12" class="pill-sniper" stroke-width="1.1"/>
+    <text x="382" y="32" text-anchor="middle" class="mono ink-rose" font-size="9.9" font-weight="700">DEFAULT: OFF</text>
 
-    <text x="36" y="58" class="mono" font-size="10.4" font-weight="600" fill="#a7f3d0">jev_watch · jev_tile_search · System-1 gates</text>
-    <text x="36" y="79" class="sans" font-size="11.1" fill="#e2e8f0">Live PostToolUse Spool Radar &amp; Effort Triage</text>
-    <text x="36" y="100" class="mono" font-size="9.9" fill="#5eead4">done_audit · 4-Way behavioral_crosscheck</text>
+    <text x="36" y="59" class="sans ink-body" font-size="12.6" font-weight="700">Zero silent external API calls by default</text>
+    <text x="36" y="80" class="mono ink-amber" font-size="11.1" font-weight="700">peer_sniper_enabled: false</text>
+    <text x="36" y="100" class="mono ink-violet" font-size="10.9" font-weight="600">1-Pass --effort auto when opted-in</text>
+    <text x="36" y="119" class="mono ink-rose" font-size="10.7" font-weight="700">templates/codex_hooks.json schema parity</text>
   </g>
 
   <!-- ==================== BOTTOM TELEMETRY STRIP ==================== -->
-  <g id="telemetry-strip" transform="translate(56, 546)">
-    <rect x="0" y="0" width="1168" height="58" rx="12" fill="url(#stripFill)" stroke="#334155" stroke-width="1.2"/>
+  <g id="telemetry-strip" transform="translate(36, 546)">
+    <rect x="0" y="0" width="1208" height="58" rx="12" class="strip-bg" stroke-width="1.2"/>
 
     <!-- Invariant 1 -->
-    <g transform="translate(24, 13)">
-      <rect x="0" y="0" width="262" height="32" rx="8" fill="#0f172a" stroke="#22d3ee" stroke-width="1" stroke-opacity="0.72"/>
-      <circle cx="18" cy="16" r="3.5" fill="#22d3ee" class="pulse-dot"/>
-      <text x="139" y="20" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#cffafe">1-Pass Sniper Cap</text>
+    <g transform="translate(20, 13)">
+      <rect x="0" y="0" width="280" height="32" rx="8" class="pill-cyan" stroke-width="1.1"/>
+      <circle cx="52" cy="16" r="3.6" class="dot-cyan pulse-dot"/>
+      <text x="148" y="20" text-anchor="middle" class="mono ink-cyan" font-size="10.8" font-weight="700">&lt;=10-File 1-Hop Sniper</text>
     </g>
 
     <!-- Invariant 2 -->
-    <g transform="translate(308, 13)">
-      <rect x="0" y="0" width="262" height="32" rx="8" fill="#0f172a" stroke="#a78bfa" stroke-width="1" stroke-opacity="0.72"/>
-      <circle cx="18" cy="16" r="3.5" fill="#a78bfa" class="pulse-dot"/>
-      <text x="139" y="20" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#e9d5ff">Gear: xhigh P0 Only</text>
+    <g transform="translate(316, 13)">
+      <rect x="0" y="0" width="280" height="32" rx="8" class="pill-emerald" stroke-width="1.1"/>
+      <circle cx="30" cy="16" r="3.6" class="dot-emerald pulse-dot"/>
+      <text x="148" y="20" text-anchor="middle" class="mono ink-emerald" font-size="10.6" font-weight="700">SHA-256 Receipts · Spool Radar</text>
     </g>
 
     <!-- Invariant 3 -->
-    <g transform="translate(592, 13)">
-      <rect x="0" y="0" width="262" height="32" rx="8" fill="#0f172a" stroke="#f59e0b" stroke-width="1" stroke-opacity="0.72"/>
-      <circle cx="18" cy="16" r="3.5" fill="#f59e0b" class="pulse-dot"/>
-      <text x="139" y="20" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#fde68a">Jev System-1 Gates</text>
+    <g transform="translate(612, 13)">
+      <rect x="0" y="0" width="280" height="32" rx="8" class="pill-violet" stroke-width="1.1"/>
+      <circle cx="30" cy="16" r="3.6" class="dot-violet pulse-dot"/>
+      <text x="148" y="20" text-anchor="middle" class="mono ink-violet" font-size="10.6" font-weight="700">Mutable Gearing · 0 Self-Grade</text>
     </g>
 
     <!-- Invariant 4 -->
-    <g transform="translate(876, 13)">
-      <rect x="0" y="0" width="268" height="32" rx="8" fill="#0f172a" stroke="#34d399" stroke-width="1" stroke-opacity="0.72"/>
-      <circle cx="18" cy="16" r="3.5" fill="#34d399" class="pulse-dot"/>
-      <text x="142" y="20" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#a7f3d0">v2.10.1+ · Fail-Closed</text>
+    <g transform="translate(908, 13)">
+      <rect x="0" y="0" width="280" height="32" rx="8" class="pill-amber" stroke-width="1.1"/>
+      <circle cx="24" cy="16" r="3.6" class="dot-amber pulse-dot"/>
+      <text x="148" y="20" text-anchor="middle" class="mono ink-amber" font-size="10.5" font-weight="700">peer_sniper: false · Fail-Closed</text>
     </g>
   </g>
 </svg>

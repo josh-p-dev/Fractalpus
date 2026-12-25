@@ -17,9 +17,27 @@ from pathlib import Path
 from typing import Any
 
 # Canonical package path anchors (module lives at fractalpus/vitals/common.py).
-REPO_ROOT: Path = Path(__file__).resolve().parent.parent.parent
+FRACTALPUS_PKG_DIR: Path = Path(__file__).resolve().parent.parent
+
+
+def _resolve_repo_root() -> Path:
+    """Resolve plugin/repo root cleanly in both repo checkouts and installed wheels."""
+    try:
+        from fractalpus._paths import get_plugin_root
+
+        root = get_plugin_root()
+        if (root / "scripts").is_dir():
+            return root
+    except Exception:
+        pass
+    bundled = FRACTALPUS_PKG_DIR / "_plugin_root"
+    if (bundled / "scripts").is_dir():
+        return bundled
+    return FRACTALPUS_PKG_DIR.parent
+
+
+REPO_ROOT: Path = _resolve_repo_root()
 SCRIPTS_DIR: Path = REPO_ROOT / "scripts"
-FRACTALPUS_PKG_DIR: Path = REPO_ROOT / "fractalpus"
 
 # Single source of truth for schema / release version 3.0.0.
 SEMVER_3_0_0: str = "3.0.0"

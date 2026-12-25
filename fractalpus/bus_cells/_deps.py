@@ -16,7 +16,26 @@ import threading
 from typing import Any
 
 _THIS_DIR = pathlib.Path(__file__).resolve().parent
-_REPO_ROOT = _THIS_DIR.parent.parent
+_PKG_DIR = _THIS_DIR.parent
+
+
+def _resolve_plugin_root() -> pathlib.Path:
+    """Resolve plugin root cleanly in both repo checkouts and installed wheels."""
+    try:
+        from fractalpus._paths import get_plugin_root
+
+        root = get_plugin_root()
+        if (root / "scripts").is_dir():
+            return root
+    except Exception:
+        pass
+    bundled = _PKG_DIR / "_plugin_root"
+    if (bundled / "scripts").is_dir():
+        return bundled
+    return _PKG_DIR.parent
+
+
+_REPO_ROOT = _resolve_plugin_root()
 _SCRIPTS_DIR = _REPO_ROOT / "scripts"
 
 _DEGRADED_ORGANS_LOCK = threading.Lock()
@@ -210,7 +229,9 @@ except Exception:
         if _dg_existing is not None:
             _disk_guard = _dg_existing
         else:
-            _dg_path = _REPO_ROOT / "fractalpus" / "disk_guard.py"
+            _dg_path = _PKG_DIR / "disk_guard.py"
+            if not _dg_path.is_file():
+                _dg_path = _REPO_ROOT / "fractalpus" / "disk_guard.py"
             _dg_spec = (
                 importlib.util.spec_from_file_location("fractalpus.disk_guard", _dg_path)
                 if _dg_path.is_file()

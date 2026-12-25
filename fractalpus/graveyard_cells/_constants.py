@@ -18,7 +18,24 @@ try:
 except ImportError:  # pragma: no cover - Windows
     _fcntl = None  # type: ignore[assignment]
 
-_THIS_DIR = pathlib.Path(__file__).resolve().parents[2] / "scripts"
+def _resolve_scripts_dir() -> pathlib.Path:
+    """Resolve bundled/checkout scripts dir cleanly in both checkouts and wheels."""
+    try:
+        from fractalpus._paths import get_plugin_root
+
+        root = get_plugin_root()
+        if (root / "scripts").is_dir():
+            return root / "scripts"
+    except Exception:
+        pass
+    pkg_dir = pathlib.Path(__file__).resolve().parent.parent
+    bundled = pkg_dir / "_plugin_root" / "scripts"
+    if bundled.is_dir():
+        return bundled
+    return pkg_dir.parent / "scripts"
+
+
+_THIS_DIR = _resolve_scripts_dir()
 
 
 def get_facade_module() -> Any | None:

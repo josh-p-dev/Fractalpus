@@ -19,6 +19,7 @@ Provides three core lifecycle gates for SmartScripts v2.1:
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 import math
 import os
@@ -28,6 +29,8 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
+
+from fractalpus.smartscripts.healer import _health_lock
 
 COMPILER_ABI_V2 = "smartscripts.v2"
 DEFAULT_CURRENT_VERSION = "3.0.0"
@@ -235,60 +238,229 @@ def _step_command_overlap(steps_a: Any, steps_b: Any) -> tuple[float, bool]:
     return (0.65 * exact_jacc + 0.35 * pref_jacc), True
 
 
+_POINTER_SCHEMA_KEYS: frozenset[str] = frozenset({"active_version", "versions", "history"})
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_BOILERPLATE_TOKENS: frozenset[str] = frozenset(
+    {
+        "run",
+        "task",
+        "tool",
+        "default",
+        "settings",
+        "setting",
+        "command",
+        "script",
+        "step",
+        "steps",
+        "execute",
+        "perform",
+        "do",
+        "action",
+        "helper",
+        "skill",
+        "workflow",
+        "general",
+        "generic",
+        "standard",
+        "basic",
+        "simple",
+        "auto",
+        "automatic",
+        "handle",
+        "process",
+        "item",
+        "data",
+        "input",
+        "output",
+        "result",
+        "value",
+    }
+)
+_POLARITY_SWAPS: tuple[tuple[str, str], ...] = (
+    ("always", "never"),
+    ("enable", "disable"),
+    ("enabled", "disabled"),
+    ("allow", "deny"),
+    ("allowed", "denied"),
+    ("include", "exclude"),
+    ("included", "excluded"),
+    ("create", "delete"),
+    ("created", "deleted"),
+    ("start", "stop"),
+    ("started", "stopped"),
+    ("open", "close"),
+    ("add", "remove"),
+    ("push", "pull"),
+    ("true", "false"),
+)
+
+
+class ActiveCASConflictError(RuntimeError):
+    """Raised when active.json bytes/sha256 do not match the expected CAS state."""
+
+
+def _normalize_expected_sha256(expected: bytes | bytearray | str | None) -> str | None:
+    if expected is None:
+        return None
+    if isinstance(expected, (bytes, bytearray)):
+        return hashlib.sha256(bytes(expected)).hexdigest()
+    if isinstance(expected, str):
+        norm = expected.strip().lower()
+        if not _SHA256_HEX_RE.match(norm):
+            raise ValueError(f"expected sha256 must be a 64-char hex string, got {expected!r}")
+        return norm
+    raise ValueError(f"expected must be bytes, bytearray, str, or None, got {type(expected).__name__}")
+
+
+def promote_active_version_cas(
+    skill_dir: str | Path,
+    expected_active_bytes_or_sha256: bytes | bytearray | str | None,
+    new_active_payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Atomically promote ``active.json`` using an ABA-safe raw-byte SHA-256 CAS."""
+    if not isinstance(new_active_payload, Mapping):
+        raise ValueError(f"new_active_payload must be a Mapping, got {type(new_active_payload).__name__}")
+    expected_sha256 = _normalize_expected_sha256(expected_active_bytes_or_sha256)
+    skill_path = Path(skill_dir)
+    active_path = skill_path / "active.json"
+
+    with _health_lock(skill_path):
+        current_bytes = active_path.read_bytes() if active_path.is_file() else None
+        prev_sha256 = hashlib.sha256(current_bytes).hexdigest() if current_bytes is not None else None
+
+        if current_bytes is None:
+            allow_create = expected_active_bytes_or_sha256 is None or expected_active_bytes_or_sha256 == b""
+            if not allow_create:
+                raise ActiveCASConflictError(
+                    f"active.json does not exist in {skill_path}, expected sha256={expected_sha256}"
+                )
+        else:
+            if expected_active_bytes_or_sha256 is None:
+                raise ActiveCASConflictError(
+                    f"active.json already exists in {skill_path} (sha256={prev_sha256}); create-only CAS failed"
+                )
+            if prev_sha256 != expected_sha256:
+                raise ActiveCASConflictError(
+                    f"active.json CAS conflict in {skill_path}: expected={expected_sha256}, actual={prev_sha256}"
+                )
+
+        new_bytes = (json.dumps(new_active_payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        new_sha256 = hashlib.sha256(new_bytes).hexdigest()
+
+        skill_path.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{active_path.name}.", suffix=".tmp", dir=str(skill_path))
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(new_bytes)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_name, active_path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+    return {
+        "ok": True,
+        "prev_sha256": prev_sha256,
+        "new_sha256": new_sha256,
+        "path": str(active_path),
+    }
+
+
+def _extract_skill_entry(entry: Any, *, fallback_id: str = "") -> dict[str, Any]:
+    if not isinstance(entry, Mapping):
+        raise ValueError(f"skill entry must be a Mapping, got {type(entry).__name__}")
+    return {
+        "skill_id": str(entry.get("skill_id") or entry.get("id") or fallback_id),
+        "description": str(entry.get("description") or ""),
+        "steps": entry.get("steps"),
+    }
+
+
+def _extract_pointer_skill(data: Mapping[str, Any]) -> list[dict[str, Any]]:
+    active_version = data.get("active_version")
+    if active_version is not None and (isinstance(active_version, bool) or not isinstance(active_version, (int, str))):
+        raise ValueError(f"active_version must be int, str, or None, got {type(active_version).__name__}")
+    skill_id = data.get("skill_id")
+    if not isinstance(skill_id, str) or not skill_id.strip():
+        raise ValueError("active.json pointer schema requires a non-empty string 'skill_id'")
+    return [
+        {
+            "skill_id": skill_id,
+            "description": str(data.get("description") or ""),
+            "steps": data.get("steps"),
+        }
+    ]
+
+
 def _load_existing_skills(existing_skills: Any) -> list[dict[str, Any]]:
     if existing_skills is None:
         return []
     if isinstance(existing_skills, (str, Path)):
         base = Path(existing_skills)
-        items: list[dict[str, Any]] = []
         active_path = base / "active.json" if base.is_dir() else base
-        data = _read_json(active_path, default={})
-        if isinstance(data, Mapping):
-            skills_map = data.get("skills", data)
-            if isinstance(skills_map, Mapping):
-                for sid, meta in skills_map.items():
-                    if isinstance(meta, Mapping):
-                        items.append(
-                            {
-                                "skill_id": str(meta.get("skill_id") or sid),
-                                "description": str(meta.get("description") or ""),
-                                "steps": meta.get("steps"),
-                            }
-                        )
-            elif isinstance(skills_map, list):
-                return _load_existing_skills(skills_map)
-        elif isinstance(data, list):
-            return _load_existing_skills(data)
-        return items
+        if not active_path.is_file():
+            return []
+        try:
+            data = json.loads(active_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"failed to load existing skills from {active_path}: {exc}") from exc
+
+        if isinstance(data, dict):
+            if "skills" in data:
+                skills_val = data["skills"]
+                if isinstance(skills_val, dict):
+                    return [
+                        _extract_skill_entry(meta, fallback_id=str(sid))
+                        for sid, meta in skills_val.items()
+                    ]
+                if isinstance(skills_val, list):
+                    return [_extract_skill_entry(entry) for entry in skills_val]
+                raise ValueError(f"'skills' field must be dict or list, got {type(skills_val).__name__}")
+            if any(k in data for k in _POINTER_SCHEMA_KEYS):
+                return _extract_pointer_skill(data)
+            if "skill_id" in data and "description" in data:
+                return [dict(data)]
+            return [
+                _extract_skill_entry(meta, fallback_id=str(sid))
+                for sid, meta in data.items()
+            ]
+        if isinstance(data, list):
+            return [_extract_skill_entry(entry) for entry in data]
+        raise ValueError(f"existing skills JSON top-level must be dict or list, got {type(data).__name__}")
+
     if isinstance(existing_skills, Mapping):
+        if "skills" in existing_skills:
+            skills_val = existing_skills["skills"]
+            if isinstance(skills_val, Mapping):
+                return [
+                    _extract_skill_entry(meta, fallback_id=str(sid))
+                    for sid, meta in skills_val.items()
+                ]
+            if isinstance(skills_val, list):
+                return [_extract_skill_entry(entry) for entry in skills_val]
+            raise ValueError(f"'skills' field must be Mapping or list, got {type(skills_val).__name__}")
+        if any(k in existing_skills for k in _POINTER_SCHEMA_KEYS):
+            return _extract_pointer_skill(existing_skills)
         if "skill_id" in existing_skills and "description" in existing_skills:
             return [dict(existing_skills)]
         out: list[dict[str, Any]] = []
         for sid, meta in existing_skills.items():
             if isinstance(meta, Mapping):
-                out.append(
-                    {
-                        "skill_id": str(meta.get("skill_id") or sid),
-                        "description": str(meta.get("description") or ""),
-                        "steps": meta.get("steps"),
-                    }
-                )
+                out.append(_extract_skill_entry(meta, fallback_id=str(sid)))
             elif isinstance(meta, str):
                 out.append({"skill_id": str(sid), "description": meta, "steps": None})
+            else:
+                raise ValueError(f"skill entry for {sid!r} must be Mapping or str, got {type(meta).__name__}")
         return out
-    if isinstance(existing_skills, Sequence):
-        out = []
-        for entry in existing_skills:
-            if isinstance(entry, Mapping):
-                out.append(
-                    {
-                        "skill_id": str(entry.get("skill_id") or entry.get("id") or ""),
-                        "description": str(entry.get("description") or ""),
-                        "steps": entry.get("steps"),
-                    }
-                )
-        return out
-    return []
+
+    if isinstance(existing_skills, Sequence) and not isinstance(existing_skills, (str, bytes, bytearray)):
+        return [_extract_skill_entry(entry) for entry in existing_skills]
+
+    raise ValueError(f"unsupported existing_skills type: {type(existing_skills).__name__}")
 
 
 def _try_jev_shadow_verify(
@@ -296,22 +468,78 @@ def _try_jev_shadow_verify(
     candidate_description: str,
     flagged: list[dict[str, Any]],
 ) -> tuple[bool, list[dict[str, Any]] | None]:
-    """Optional fail-closed Jev semantic verification."""
+    """Optional fail-closed Jev semantic verification via hosted jev_adapter.ask_pack."""
     if not flagged:
         return False, None
     try:
-        from fractalpus.jev import verify_pair  # type: ignore[import-not-found]
+        from fractalpus.smartscripts import miner
+
+        ask_pack_fn, _err = miner._resolve_jev_ask_pack()
+        if not callable(ask_pack_fn):
+            return False, None
     except Exception:
         return False, None
+
+    questions = [
+        {
+            "id": "shadow_collision",
+            "type": "noul",
+            "instructions": "Does the candidate skill functionally shadow or duplicate the existing skill?",
+        }
+    ]
     try:
         verified: list[dict[str, Any]] = []
         for item in flagged:
-            res = verify_pair(
-                task="smartscripts.shadow_check",
-                candidate={"skill_id": candidate_id, "description": candidate_description},
-                existing={"skill_id": item["skill_id"], "score": item["score"]},
+            state = {
+                "candidate": {"skill_id": candidate_id, "description": candidate_description},
+                "existing": {"skill_id": item["skill_id"], "score": item["score"]},
+            }
+            resp = ask_pack_fn(
+                state,
+                questions,
+                caller_scope="smartscripts.shadow_check",
+                timeout_s=10.0,
             )
-            if isinstance(res, Mapping) and res.get("collision", True):
+            if isinstance(resp, Mapping):
+                status = resp.get("status")
+                answer = resp.get("answer")
+                answers = resp.get("answers")
+            else:
+                status = getattr(resp, "status", None)
+                answer = getattr(resp, "answer", None)
+                answers = getattr(resp, "answers", None)
+
+            if status not in (None, "ok", "OK", True):
+                return False, None
+
+            raw_val: Any = answer
+            if isinstance(answers, Mapping) and "shadow_collision" in answers:
+                raw_val = answers["shadow_collision"]
+            elif isinstance(answer, Mapping) and "shadow_collision" in answer:
+                raw_val = answer["shadow_collision"]
+
+            if isinstance(raw_val, Mapping):
+                if "value" in raw_val:
+                    raw_val = raw_val["value"]
+                elif "collision" in raw_val:
+                    raw_val = raw_val["collision"]
+
+            if isinstance(raw_val, bool):
+                is_collision = raw_val
+            elif isinstance(raw_val, str):
+                low = raw_val.strip().lower()
+                if low in ("yes", "true", "1", "collision"):
+                    is_collision = True
+                elif low in ("no", "false", "0", "none", "noul"):
+                    is_collision = False
+                else:
+                    return False, None
+            elif isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+                is_collision = float(raw_val) >= 0.5
+            else:
+                return False, None
+
+            if is_collision:
                 verified.append(item)
         return True, verified
     except Exception:
@@ -506,6 +734,7 @@ def reverify_skills(
     """
     store_path = Path(store_dir)
     active_path = store_path / "active.json"
+    prev_bytes = active_path.read_bytes() if active_path.is_file() else None
     active = _read_json(active_path, default={})
     if not isinstance(active, dict):
         active = {}
@@ -570,7 +799,7 @@ def reverify_skills(
             dirty = True
 
     if dirty:
-        _atomic_write_json(active_path, active)
+        promote_active_version_cas(store_path, prev_bytes, active)
 
     return {
         "current_version": current_version,
@@ -747,11 +976,194 @@ def prepare_graduation(
     }
 
 
+# ---------------------------------------------------------------------------
+# 4. Pre-Candidate Contract Freeze & Meaning-Sensitivity Probes
+# ---------------------------------------------------------------------------
+
+
+def _parse_utc_iso8601(ts: Any) -> datetime:
+    """Parse a timezone-aware ISO-8601 timestamp string and normalize to UTC."""
+    if not isinstance(ts, str) or not ts.strip():
+        raise ValueError(f"timestamp must be a non-empty ISO-8601 string, got {ts!r}")
+    raw = ts.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError as exc:
+        raise ValueError(f"invalid ISO-8601 timestamp {ts!r}: {exc}") from exc
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        raise ValueError(f"timestamp must be timezone-aware: {ts!r}")
+    return dt.astimezone(timezone.utc)
+
+
+def validate_pre_candidate_contract_freeze(contract: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate that a candidate evaluation contract was frozen before authoring."""
+    if not isinstance(contract, Mapping):
+        raise ValueError(f"contract must be a Mapping, got {type(contract).__name__}")
+
+    errors: list[str] = []
+    frozen_dt: datetime | None = None
+    authored_dt: datetime | None = None
+
+    try:
+        frozen_dt = _parse_utc_iso8601(contract.get("frozen_at"))
+    except ValueError as exc:
+        errors.append(f"invalid_frozen_at:{exc}")
+
+    try:
+        authored_dt = _parse_utc_iso8601(contract.get("authored_at"))
+    except ValueError as exc:
+        errors.append(f"invalid_authored_at:{exc}")
+
+    if frozen_dt is not None and authored_dt is not None and frozen_dt >= authored_dt:
+        errors.append("frozen_at_not_before_authored_at")
+
+    incumbent_wins_on_tie = contract.get("incumbent_wins_on_tie") is True
+    if not incumbent_wins_on_tie:
+        errors.append("incumbent_wins_on_tie_must_be_true")
+
+    return {
+        "ok": len(errors) == 0,
+        "errors": errors,
+        "frozen_at": frozen_dt.isoformat().replace("+00:00", "Z") if frozen_dt is not None else None,
+        "authored_at": authored_dt.isoformat().replace("+00:00", "Z") if authored_dt is not None else None,
+        "incumbent_wins_on_tie": incumbent_wins_on_tie,
+    }
+
+
+def select_winner_incumbent_tiebreak(incumbent_score: float, candidate_score: float) -> str:
+    """Strict incumbent-wins-on-tie selector."""
+    return "candidate" if candidate_score > incumbent_score else "incumbent"
+
+
+def _flip_polarity(text: str) -> tuple[str, bool]:
+    """Return a polarity-flipped variant of ``text`` and whether an explicit token flipped."""
+    lower = text.lower()
+    if re.search(r"\bnot\b", lower):
+        flipped = re.sub(r"\bnot\s+", "", text, count=1, flags=re.IGNORECASE).strip()
+        return flipped, True
+    for a, b in _POLARITY_SWAPS:
+        if re.search(rf"\b{re.escape(a)}\b", lower):
+            return re.sub(rf"\b{re.escape(a)}\b", b, text, count=1, flags=re.IGNORECASE), True
+        if re.search(rf"\b{re.escape(b)}\b", lower):
+            return re.sub(rf"\b{re.escape(b)}\b", a, text, count=1, flags=re.IGNORECASE), True
+    return f"do not {text}".strip(), False
+
+
+def run_meaning_sensitivity_probes(
+    candidate_description: str,
+    *,
+    reference_description: str | None = None,
+    threshold: float = DEFAULT_SHADOW_THRESHOLD,
+) -> dict[str, Any]:
+    """Run 3 deterministic fail-closed meaning-sensitivity probes on a description."""
+    _ = reference_description, threshold
+    desc = str(candidate_description or "").strip()
+    tokens = _tokenize(desc)
+    probes: list[dict[str, Any]] = []
+
+    # 1. Negation / polarity flip probe
+    if not desc or not tokens:
+        probes.append(
+            {
+                "probe": "negation_polarity_flip",
+                "passed": False,
+                "score": 0.0,
+                "detail": "empty or tokenless description",
+            }
+        )
+    else:
+        flipped, explicit_flip = _flip_polarity(desc)
+        delta = 1.0 - _seq_ratio(desc, flipped)
+        passed = bool(flipped) and flipped.lower() != desc.lower() and delta > 0.0
+        probes.append(
+            {
+                "probe": "negation_polarity_flip",
+                "passed": passed,
+                "score": round(delta, 4),
+                "detail": "explicit_polarity_swap" if explicit_flip else "negation_prefix_applied",
+            }
+        )
+
+    # 2. Target / argument swap probe
+    distinct_tokens: list[str] = []
+    for tok in tokens:
+        if tok not in distinct_tokens:
+            distinct_tokens.append(tok)
+    if len(distinct_tokens) < 2:
+        probes.append(
+            {
+                "probe": "target_argument_swap",
+                "passed": False,
+                "score": 0.0,
+                "detail": "fewer than 2 distinct meaningful tokens",
+            }
+        )
+    else:
+        swapped_tokens = list(tokens)
+        first_tok = distinct_tokens[0]
+        last_tok = distinct_tokens[-1]
+        first_idx = swapped_tokens.index(first_tok)
+        last_idx = len(swapped_tokens) - 1 - swapped_tokens[::-1].index(last_tok)
+        swapped_tokens[first_idx], swapped_tokens[last_idx] = swapped_tokens[last_idx], swapped_tokens[first_idx]
+        orig_seq = " ".join(tokens)
+        swap_seq = " ".join(swapped_tokens)
+        delta = 1.0 - _seq_ratio(orig_seq, swap_seq)
+        passed = orig_seq != swap_seq and delta > 0.0
+        probes.append(
+            {
+                "probe": "target_argument_swap",
+                "passed": passed,
+                "score": round(delta, 4),
+                "detail": f"swapped '{first_tok}' <-> '{last_tok}'",
+            }
+        )
+
+    # 3. Empty / boilerplate invariance probe
+    substantive = [t for t in tokens if t not in _BOILERPLATE_TOKENS]
+    boilerplate = "run the task using tool with default settings"
+    boilerplate_sim = max(_token_jaccard(desc, boilerplate), _seq_ratio(desc, boilerplate)) if desc else 1.0
+    if not desc or not substantive:
+        probes.append(
+            {
+                "probe": "empty_boilerplate_invariance",
+                "passed": False,
+                "score": 0.0,
+                "detail": "empty or pure boilerplate description",
+            }
+        )
+    else:
+        distinction = max(0.0, 1.0 - boilerplate_sim)
+        passed = len(substantive) >= 1 and boilerplate_sim < 0.75
+        probes.append(
+            {
+                "probe": "empty_boilerplate_invariance",
+                "passed": passed,
+                "score": round(distinction, 4),
+                "detail": f"substantive_tokens={len(substantive)}, boilerplate_sim={boilerplate_sim:.2f}",
+            }
+        )
+
+    passed_count = sum(1 for p in probes if p["passed"])
+    return {
+        "ok": passed_count == len(probes),
+        "probes": probes,
+        "passed_count": passed_count,
+        "total_count": len(probes),
+    }
+
+
 __all__ = [
     "COMPILER_ABI_V2",
     "DEFAULT_CURRENT_VERSION",
     "DEFAULT_SHADOW_THRESHOLD",
+    "ActiveCASConflictError",
     "check_skill_shadowing",
+    "promote_active_version_cas",
     "reverify_skills",
     "prepare_graduation",
+    "validate_pre_candidate_contract_freeze",
+    "select_winner_incumbent_tiebreak",
+    "run_meaning_sensitivity_probes",
 ]

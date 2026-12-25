@@ -16,6 +16,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
 import os
 import re
 import subprocess
@@ -25,7 +26,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 from fractalpus.smartscripts._primitives import (
     PIC_K_MAX,
@@ -45,6 +46,7 @@ from fractalpus.smartscripts._primitives import (
 from fractalpus.smartscripts.compiler import (
     SmartScriptManifest,
     SmartScriptStep,
+    refresh_capability_index,
     validate_step_safety,
 )
 from fractalpus.smartscripts.recorder import (
@@ -65,6 +67,8 @@ __all__ = [
     "retire_skill",
     "get_skill_status",
 ]
+
+logger = logging.getLogger(__name__)
 
 QUARANTINE_FAILURE_THRESHOLD = 3
 _TRIVIAL_NOOP_COMMANDS = frozenset({"echo", "true", "pass", ":", "nop"})
@@ -1094,8 +1098,12 @@ class SmartScriptRuntime:
 
         try:
             update_capability_index(self.store.store_dir)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning(
+                "Failed to update capability index at %s: %s",
+                self.store.store_dir,
+                exc,
+            )
 
         return health_transition, consecutive, auto_rolled_back
 
@@ -1113,16 +1121,23 @@ class SmartScriptRuntime:
         consecutive_failures: int,
         manifest: SmartScriptManifest | None = None,
         repo_root: Path | str | None = None,
+        executed_steps: Sequence[Any] = (),
     ) -> dict[str, Any]:
         """Build the frozen Cross-Organ DEOPT_BAILOUT / POST_COMMIT_DEOPT payload."""
         step_idx = int(failed_step_index) if failed_step_index is not None else 0
         deopt_code = evaluate_deopt_disposition(step_idx, commit_point_index)
         non_replay = deopt_code == "POST_COMMIT_DEOPT"
 
+        abort_tracking_error: str | None = None
         try:
-            self.abort_tracker.record_abort(skill_id)
-        except Exception:
-            pass
+            self.abort_tracker.record_abort(time.monotonic())
+        except Exception as exc:
+            abort_tracking_error = str(exc)
+            logger.warning(
+                "Failed to record abort for skill %s: %s",
+                skill_id,
+                exc,
+            )
 
         payload: dict[str, Any] = {
             "event": "smartscript.deopt_bailout",
@@ -1138,18 +1153,27 @@ class SmartScriptRuntime:
             "fallback_triggered": True,
             "non_replay": non_replay,
         }
+        if abort_tracking_error is not None:
+            payload["abort_tracking_error"] = abort_tracking_error
         if non_replay:
             try:
                 nr = build_non_replay_receipt(
                     skill_id=skill_id,
+                    version=version,
                     failed_step_index=step_idx,
                     commit_point_index=commit_point_index,
                     reason=failed_assertion,
+                    executed_steps=executed_steps,
                 )
                 if isinstance(nr, dict):
                     payload["non_replay_receipt"] = nr
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning(
+                    "Failed to build non-replay receipt for skill %s: %s",
+                    skill_id,
+                    exc,
+                )
+                payload["non_replay_receipt_error"] = str(exc)
 
         falsifying_hash = hashlib.sha256(
             json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
@@ -1447,7 +1471,7 @@ class SmartScriptRuntime:
         aggregate_outputs: dict[str, Any] = {}
         total_tokens = 0
 
-        for step in manifest.steps:
+        for step_pos, step in enumerate(manifest.steps):
             context: dict[str, Any] = {
                 "inputs": effective_inputs,
                 "outputs": aggregate_outputs,
@@ -1609,6 +1633,7 @@ class SmartScriptRuntime:
                         consecutive_failures=consecutive_failures,
                         manifest=manifest,
                         repo_root=repo_root,
+                        executed_steps=manifest.steps[: step_pos + 1],
                     ),
                 )
 
@@ -1716,6 +1741,7 @@ class SmartScriptRuntime:
                 consecutive_failures=consecutive_failures,
                 manifest=manifest,
                 repo_root=repo_root,
+                executed_steps=manifest.steps,
             )
             return self._make_failure_receipt(
                 skill_id=manifest.skill_id,
@@ -1893,43 +1919,14 @@ class SmartScriptRuntime:
 def update_capability_index(
     store_dir: Path | str,
     *,
-    fractalpus_version: str = "3.0.0",
+    fractalpus_version: str = "3.1.0",
 ) -> dict[str, Any]:
-    """Rebuild `<store_dir>/capability_index.json` excluding degraded/quarantined/retired skills."""
-    root = Path(store_dir)
-    store = SmartScriptStore(root, include_builtin=False)
-    entries: list[dict[str, Any]] = []
-    if root.is_dir():
-        for skill in store.list_skills():
-            sid = str(skill["skill_id"])
-            sdir = root / sid
-            health = _read_health_file(sdir)
-            h_state = str(health.get("health_state") or "healthy")
-            if (
-                not skill.get("enabled", False)
-                or skill.get("rollback_disabled", False)
-                or skill.get("degraded", False)
-                or h_state in ("degraded", "quarantined", "retired")
-            ):
-                continue
-            entries.append(
-                {
-                    "skill_id": sid,
-                    "workflow_name": skill.get("workflow_name", sid),
-                    "active_version": skill.get("active_version"),
-                    "provenance": skill.get("provenance", ""),
-                    "step_count": skill.get("step_count", 0),
-                    "health_state": h_state,
-                }
-            )
-    payload: dict[str, Any] = {
-        "schema_version": "1.0",
-        "fractalpus_version": fractalpus_version,
-        "updated_utc": _utc_now_iso(),
-        "skills": entries,
-    }
-    _atomic_write_json(root / "capability_index.json", payload)
-    return payload
+    """Rebuild `<store_dir>/capability_index.json` via canonical compiler helper."""
+    index_path = refresh_capability_index(
+        store_dir,
+        fractalpus_version=fractalpus_version,
+    )
+    return json.loads(index_path.read_text(encoding="utf-8"))
 
 
 def shadow_verify_skill(
@@ -2074,26 +2071,29 @@ def retire_skill(
     if not sdir.is_dir():
         return {"skill_id": skill_id, "retired": False, "reason": "skill_not_found"}
 
-    health = _read_health_file(sdir)
-    health.update(
-        {
-            "skill_id": skill_id,
-            "health_state": "retired",
-            "degraded": True,
-            "retired_reason": reason,
-            "retired_utc": _utc_now_iso(),
-        }
-    )
-    _atomic_write_json(sdir / "health.json", health)
+    from fractalpus.smartscripts.healer import _health_lock
 
-    active_path = sdir / "active.json"
-    if active_path.is_file():
-        try:
-            active_data = json.loads(active_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            active_data = {"skill_id": skill_id}
-        active_data["health_state"] = "retired"
-        _atomic_write_json(active_path, active_data)
+    with _health_lock(sdir):
+        health = _read_health_file(sdir)
+        health.update(
+            {
+                "skill_id": skill_id,
+                "health_state": "retired",
+                "degraded": True,
+                "retired_reason": reason,
+                "retired_utc": _utc_now_iso(),
+            }
+        )
+        _atomic_write_json(sdir / "health.json", health)
+
+        active_path = sdir / "active.json"
+        if active_path.is_file():
+            try:
+                active_data = json.loads(active_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                active_data = {"skill_id": skill_id}
+            active_data["health_state"] = "retired"
+            _atomic_write_json(active_path, active_data)
 
     update_capability_index(root)
     return {"skill_id": skill_id, "retired": True, "reason": reason}

@@ -15,14 +15,17 @@ Pure Python 3.10+ stdlib implementation providing:
 from __future__ import annotations
 
 import copy
+import errno
 import hashlib
 import json
 import os
 import re
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
+import warnings
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -44,8 +47,14 @@ __all__ = [
     "PROVENANCE_SYNTHETIC",
     "VALID_PROVENANCES",
     "CAPABILITY_LEDGER_STATES",
+    "deferredWriteFailures",
+    "get_deferred_write_failures",
+    "reset_deferred_write_failures",
     "atomic_append_jsonl",
     "emit_capability_ledger_event",
+    "emit_terminal_run_event",
+    "emit_return_edge_event",
+    "emit_faculty_feedback_event",
     "is_trajectory_capture_enabled",
     "load_wal",
     "normalize_recorded_trajectory",
@@ -73,11 +82,45 @@ CAPABILITY_LEDGER_STATES: frozenset[str] = frozenset(
         "executed",
         "effective",
         "verified",
+        "terminal_run",
+        "return_edge",
+        "faculty_feedback",
     }
 )
 
 _LOCK_MAX_RETRIES = 50
 _LOCK_RETRY_SLEEP_S = 0.02
+
+_DEFERRED_WRITE_LOCK = threading.Lock()
+# Use get_deferred_write_failures() as the live reader; this int is rebound on increment.
+deferredWriteFailures: int = 0
+
+
+def get_deferred_write_failures() -> int:
+    """Return the current count of deferred non-fatal JSONL write failures."""
+    with _DEFERRED_WRITE_LOCK:
+        return deferredWriteFailures
+
+
+def reset_deferred_write_failures() -> int:
+    """Reset the deferred write failure counter to 0 and return the previous value."""
+    global deferredWriteFailures
+    with _DEFERRED_WRITE_LOCK:
+        previous = deferredWriteFailures
+        deferredWriteFailures = 0
+        return previous
+
+
+def _is_deferred_write_error(exc: BaseException) -> bool:
+    """Return True for non-fatal permission errors (e.g. Windows EPERM/EACCES)."""
+    if isinstance(exc, PermissionError):
+        return True
+    if isinstance(exc, OSError):
+        if exc.errno in {errno.EPERM, errno.EACCES}:
+            return True
+        if getattr(exc, "winerror", None) == 5:
+            return True
+    return False
 
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bsk-[A-Za-z0-9_-]{8,}"), "REDACTED"),
@@ -298,66 +341,86 @@ def _compute_receipt_hash(
     return _sha256_text(_canonical_json(digest_payload))
 
 
-def atomic_append_jsonl(path: Path | str, payload: dict[str, Any]) -> None:
+def atomic_append_jsonl(path: Path | str, payload: dict[str, Any]) -> bool:
     """Atomically append a single JSONL record to ``path``.
 
     Uses ``msvcrt.locking`` with bounded retry on Windows and ``fcntl.flock``
     on POSIX. Creates parent directories if they do not exist.
+
+    Returns ``True`` on success. On non-fatal permission errors (Windows
+    ``EPERM``/``EACCES``/``winerror == 5`` or ``PermissionError``), increments
+    ``deferredWriteFailures``, emits a ``RuntimeWarning``, and returns ``False``.
     """
+    global deferredWriteFailures
     target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
     line_bytes = (
         json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str) + "\n"
     ).encode("utf-8")
 
-    with open(target, "a+b") as fh:
-        if os.name == "nt":
-            import msvcrt
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with open(target, "a+b") as fh:
+            if os.name == "nt":
+                import msvcrt
 
-            locked = False
-            last_err: OSError | None = None
-            for _ in range(_LOCK_MAX_RETRIES):
+                locked = False
+                last_err: OSError | None = None
+                for _ in range(_LOCK_MAX_RETRIES):
+                    try:
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        locked = True
+                        break
+                    except OSError as exc:
+                        last_err = exc
+                        time.sleep(_LOCK_RETRY_SLEEP_S)
+                if not locked:
+                    if last_err is not None and _is_deferred_write_error(last_err):
+                        raise last_err
+                    raise OSError(
+                        f"Failed to acquire Windows file lock on {target} "
+                        f"after {_LOCK_MAX_RETRIES} retries"
+                    ) from last_err
                 try:
-                    fh.seek(0)
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-                    locked = True
-                    break
-                except OSError as exc:
-                    last_err = exc
-                    time.sleep(_LOCK_RETRY_SLEEP_S)
-            if not locked:
-                raise OSError(
-                    f"Failed to acquire Windows file lock on {target} "
-                    f"after {_LOCK_MAX_RETRIES} retries"
-                ) from last_err
-            try:
-                fh.seek(0, os.SEEK_END)
-                fh.write(line_bytes)
-                fh.flush()
-                try:
-                    os.fsync(fh.fileno())
-                except OSError:
-                    pass
-            finally:
-                try:
-                    fh.seek(0)
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-                except OSError:
-                    pass
-        else:
-            import fcntl
+                    fh.seek(0, os.SEEK_END)
+                    fh.write(line_bytes)
+                    fh.flush()
+                    try:
+                        os.fsync(fh.fileno())
+                    except OSError:
+                        pass
+                finally:
+                    try:
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+            else:
+                import fcntl
 
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-            try:
-                fh.seek(0, os.SEEK_END)
-                fh.write(line_bytes)
-                fh.flush()
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
                 try:
-                    os.fsync(fh.fileno())
-                except OSError:
-                    pass
-            finally:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    fh.seek(0, os.SEEK_END)
+                    fh.write(line_bytes)
+                    fh.flush()
+                    try:
+                        os.fsync(fh.fileno())
+                    except OSError:
+                        pass
+                finally:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    except OSError as exc:
+        if _is_deferred_write_error(exc):
+            with _DEFERRED_WRITE_LOCK:
+                deferredWriteFailures += 1
+            warnings.warn(
+                f"Deferred JSONL write failure for {target}: {exc}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            return False
+        raise
+    return True
 
 
 def emit_capability_ledger_event(
@@ -397,6 +460,132 @@ def emit_capability_ledger_event(
     }
     atomic_append_jsonl(ledger_path, record)
     return record
+
+
+def emit_terminal_run_event(
+    ledger_path: Path | str,
+    *,
+    capability_id: str,
+    execution_id: str = "",
+    event_id: str | None = None,
+    parent_event_id: str | None = None,
+    kind: str = "smartscript",
+    detail: dict[str, Any] | None = None,
+    provenance: str = PROVENANCE_LIVE,
+    terminal_reason: str = "",
+    exit_code: int | None = None,
+    counter_evidence: Any = None,
+) -> dict[str, Any]:
+    """Emit a ``terminal_run`` counter-evidence event to the capability ledger."""
+    merged_detail: dict[str, Any] = copy.deepcopy(detail) if detail is not None else {}
+    if terminal_reason:
+        merged_detail.setdefault("terminal_reason", str(terminal_reason))
+    if exit_code is not None:
+        merged_detail.setdefault("exit_code", exit_code)
+    if counter_evidence is not None:
+        merged_detail.setdefault("counter_evidence", copy.deepcopy(counter_evidence))
+    return emit_capability_ledger_event(
+        ledger_path,
+        capability_id=capability_id,
+        state="terminal_run",
+        kind=kind,
+        detail=merged_detail,
+        event_id=event_id,
+        execution_id=execution_id,
+        parent_event_id=parent_event_id,
+        provenance=provenance,
+    )
+
+
+def emit_return_edge_event(
+    ledger_path: Path | str,
+    *,
+    capability_id: str,
+    exit_event_id: str,
+    wake_event_id: str,
+    exit_ts_utc: str | None = None,
+    wake_ts_utc: str | None = None,
+    exit_code: int | None = None,
+    execution_id: str = "",
+    event_id: str | None = None,
+    parent_event_id: str | None = None,
+    kind: str = "smartscript",
+    detail: dict[str, Any] | None = None,
+    provenance: str = PROVENANCE_LIVE,
+) -> dict[str, Any]:
+    """Emit an atomic ``return_edge`` commit event tying exit and wake records together."""
+    if not isinstance(exit_event_id, str) or not exit_event_id.strip():
+        raise ValueError("exit_event_id must be a non-empty string")
+    if not isinstance(wake_event_id, str) or not wake_event_id.strip():
+        raise ValueError("wake_event_id must be a non-empty string")
+    now_iso = _utc_now_iso()
+    merged_detail: dict[str, Any] = copy.deepcopy(detail) if detail is not None else {}
+    merged_detail["exit_event_id"] = exit_event_id.strip()
+    merged_detail["exit_ts_utc"] = exit_ts_utc if exit_ts_utc is not None else now_iso
+    merged_detail["wake_event_id"] = wake_event_id.strip()
+    merged_detail["wake_ts_utc"] = wake_ts_utc if wake_ts_utc is not None else now_iso
+    if exit_code is not None:
+        merged_detail["exit_code"] = exit_code
+    return emit_capability_ledger_event(
+        ledger_path,
+        capability_id=capability_id,
+        state="return_edge",
+        kind=kind,
+        detail=merged_detail,
+        event_id=event_id,
+        execution_id=execution_id,
+        parent_event_id=parent_event_id,
+        provenance=provenance,
+    )
+
+
+def emit_faculty_feedback_event(
+    ledger_path: Path | str,
+    *,
+    capability_id: str,
+    parent_event_id: str,
+    execution_id: str,
+    feedback: Mapping[str, Any] | str | None = None,
+    kind: str = "smartscript",
+    event_id: str | None = None,
+    detail: dict[str, Any] | None = None,
+    provenance: str = PROVENANCE_LIVE,
+    verdict: str | None = None,
+    score: float | int | None = None,
+    comment: str | None = None,
+    faculty_id: str | None = None,
+) -> dict[str, Any]:
+    """Emit a ``faculty_feedback`` event linked to a parent event and execution."""
+    if not isinstance(parent_event_id, str) or not parent_event_id.strip():
+        raise ValueError("parent_event_id must be a non-empty string")
+    if not isinstance(execution_id, str) or not execution_id.strip():
+        raise ValueError("execution_id must be a non-empty string")
+    merged_detail: dict[str, Any] = copy.deepcopy(detail) if detail is not None else {}
+    if feedback is not None:
+        merged_detail["feedback"] = (
+            copy.deepcopy(dict(feedback))
+            if isinstance(feedback, Mapping)
+            else str(feedback)
+        )
+    if verdict is not None:
+        merged_detail["verdict"] = str(verdict)
+    if score is not None:
+        merged_detail["score"] = score
+    if comment is not None:
+        merged_detail["comment"] = str(comment)
+    if faculty_id is not None:
+        merged_detail["faculty_id"] = str(faculty_id)
+    return emit_capability_ledger_event(
+        ledger_path,
+        capability_id=capability_id,
+        state="faculty_feedback",
+        kind=kind,
+        detail=merged_detail,
+        event_id=event_id,
+        execution_id=execution_id.strip(),
+        parent_event_id=parent_event_id.strip(),
+        provenance=provenance,
+    )
 
 
 def is_trajectory_capture_enabled(

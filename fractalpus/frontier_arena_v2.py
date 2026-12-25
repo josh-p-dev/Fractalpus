@@ -20,6 +20,7 @@ from enum import Enum
 from typing import Any, Sequence
 
 from benchmarks.rsi.autocurriculum import AZRTask, AdversarialTestVerifier, ZPDProposer
+from fractalpus.eval_firewall import SymmetricEProcess
 from fractalpus.pivot_controller import (
     PivotController,
     PivotEvent,
@@ -227,12 +228,17 @@ class TrialOutcome:
     output_tokens: int = 0
     total_tokens: int = 0
     compute_cost: float = 0.0
+    critical_checks_ok: bool = True
 
     def __post_init__(self) -> None:
         if not isinstance(self.arm_id, str) or not self.arm_id.strip():
             raise ValueError(f"arm_id must be a non-empty string, got {self.arm_id!r}")
         if not isinstance(self.passed, bool):
             raise ValueError(f"passed must be a strict bool, got {self.passed!r}")
+        if not isinstance(self.critical_checks_ok, bool):
+            raise ValueError(
+                f"critical_checks_ok must be a strict bool, got {self.critical_checks_ok!r}"
+            )
         for name in ("cost_usd", "latency_ms", "compute_cost"):
             val = getattr(self, name)
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val < 0.0:
@@ -263,6 +269,7 @@ class TrialOutcome:
             "output_tokens": self.output_tokens,
             "total_tokens": self.total_tokens,
             "compute_cost": self.compute_cost,
+            "critical_checks_ok": self.critical_checks_ok,
         }
 
 
@@ -1030,6 +1037,168 @@ class FrontierArenaV2:
             provenance_sha256=prov_sha,
             run_receipt=run_receipt,
         )
+
+    def evaluate_monotonic_gate(
+        self,
+        baseline_arm: str,
+        candidate_arm: str,
+        *,
+        alpha: float = 0.05,
+        p1: float = 0.85,
+        required_domains: Sequence[str] = (),
+        require_strict_gain: bool = False,
+    ) -> dict[str, Any]:
+        """Evaluate monotonic non-regression gate over ACTIVE suites using paired SymmetricEProcess."""
+        active_suites = {
+            sid: st for sid, st in self._suites.items() if st.status == SuiteStatus.ACTIVE
+        }
+        base_outcomes = [
+            o for o in self._outcomes if o.suite_id in active_suites and o.arm_id == baseline_arm
+        ]
+        cand_outcomes = [
+            o for o in self._outcomes if o.suite_id in active_suites and o.arm_id == candidate_arm
+        ]
+
+        critical_checks_ok = True
+        critical_regressions: list[str] = []
+
+        if not cand_outcomes:
+            critical_checks_ok = False
+            critical_regressions.append("missing_candidate_outcomes")
+
+        if any(o.critical_checks_ok is False for o in cand_outcomes):
+            critical_checks_ok = False
+            critical_regressions.append("candidate_critical_checks_failed")
+
+        cand_domains = {active_suites[o.suite_id].domain for o in cand_outcomes}
+        for dom in required_domains:
+            if dom not in cand_domains:
+                critical_checks_ok = False
+                critical_regressions.append(f"missing_required_domain:{dom}")
+
+        base_by_task: dict[tuple[str, str], list[TrialOutcome]] = {}
+        for o in base_outcomes:
+            base_by_task.setdefault((o.suite_id, o.task_id), []).append(o)
+
+        cand_by_task: dict[tuple[str, str], list[TrialOutcome]] = {}
+        for o in cand_outcomes:
+            cand_by_task.setdefault((o.suite_id, o.task_id), []).append(o)
+
+        missing_tasks = sorted(set(base_by_task.keys()) - set(cand_by_task.keys()))
+        if missing_tasks:
+            critical_checks_ok = False
+            for sid, tid in missing_tasks:
+                critical_regressions.append(f"missing_candidate_task:{sid}:{tid}")
+
+        wins = 0
+        losses = 0
+        ties = 0
+        domain_pairs: dict[str, list[int]] = {}
+        for key in sorted(set(base_by_task.keys()) & set(cand_by_task.keys())):
+            dom = active_suites[key[0]].domain
+            dp = domain_pairs.setdefault(dom, [0, 0, 0])
+            for base_o, cand_o in zip(base_by_task[key], cand_by_task[key]):
+                if cand_o.passed and not base_o.passed:
+                    wins += 1
+                    dp[0] += 1
+                elif base_o.passed and not cand_o.passed:
+                    losses += 1
+                    dp[1] += 1
+                else:
+                    ties += 1
+                    dp[2] += 1
+
+        ep = SymmetricEProcess(alpha=alpha, p1=p1)
+        ep.update(wins=wins, losses=losses, ties=ties)
+        e_regression_triggered = ep.demote_ready
+        e_improvement_certified = ep.promote_ready
+        if e_regression_triggered:
+            critical_regressions.append("e_value_regression_rejected")
+
+        def _metrics(outs: Sequence[TrialOutcome]) -> tuple[float, float]:
+            if not outs:
+                return (0.0, 0.0)
+            pass_rate = sum(1 for o in outs if o.passed) / len(outs)
+            mean_latency_ms = sum(o.latency_ms for o in outs) / len(outs)
+            speed = 1000.0 / max(mean_latency_ms, 1e-3)
+            mean_cost_usd = sum(o.cost_usd for o in outs) / len(outs)
+            pareto_capability = (pass_rate * speed) / max(mean_cost_usd, 1e-6)
+            return (pass_rate, pareto_capability)
+
+        baseline_pass_rate, baseline_pareto_capability = _metrics(base_outcomes)
+        candidate_pass_rate, candidate_pareto_capability = _metrics(cand_outcomes)
+        pareto_delta = round(candidate_pareto_capability - baseline_pareto_capability, 12)
+        if candidate_pass_rate + 1e-9 < baseline_pass_rate:
+            critical_regressions.append("aggregate_pass_rate_drop")
+
+        active_domains = sorted({st.domain for st in active_suites.values()})
+        required_domain_set = set(required_domains)
+        domain_breakdown: dict[str, dict[str, Any]] = {}
+        for dom in active_domains:
+            d_base = [o for o in base_outcomes if active_suites[o.suite_id].domain == dom]
+            d_cand = [o for o in cand_outcomes if active_suites[o.suite_id].domain == dom]
+            dw, dl, dt = domain_pairs.get(dom, [0, 0, 0])
+            domain_breakdown[dom] = {
+                "baseline_pass_rate": (
+                    sum(1 for o in d_base if o.passed) / len(d_base) if d_base else 0.0
+                ),
+                "candidate_pass_rate": (
+                    sum(1 for o in d_cand if o.passed) / len(d_cand) if d_cand else 0.0
+                ),
+                "baseline_trials": len(d_base),
+                "candidate_trials": len(d_cand),
+                "critical_checks_ok": all(o.critical_checks_ok for o in d_cand)
+                and (dom not in required_domain_set or bool(d_cand)),
+                "wins": dw,
+                "losses": dl,
+                "ties": dt,
+            }
+
+        regressed = (not critical_checks_ok) or bool(critical_regressions) or e_regression_triggered
+        monotonic_improvement = (
+            critical_checks_ok
+            and (not regressed)
+            and (candidate_pass_rate > baseline_pass_rate + 1e-9 or wins > losses)
+        )
+        if not critical_checks_ok:
+            verdict = "REJECT_CRITICAL"
+            exit_code = 2
+        elif regressed:
+            verdict = "REJECT_REGRESSION"
+            exit_code = 1
+        elif monotonic_improvement:
+            verdict = "MONOTONIC_IMPROVEMENT"
+            exit_code = 0
+        else:
+            verdict = "HOLD_NON_REGRESSING"
+            exit_code = 1 if require_strict_gain else 0
+
+        result: dict[str, Any] = {
+            "baseline_arm": baseline_arm,
+            "candidate_arm": candidate_arm,
+            "critical_checks_ok": critical_checks_ok,
+            "regressed": regressed,
+            "monotonic_improvement": monotonic_improvement,
+            "verdict": verdict,
+            "exit_code": exit_code,
+            "baseline_pass_rate": baseline_pass_rate,
+            "candidate_pass_rate": candidate_pass_rate,
+            "baseline_pareto_capability": baseline_pareto_capability,
+            "candidate_pareto_capability": candidate_pareto_capability,
+            "pareto_delta": pareto_delta,
+            "wins": wins,
+            "losses": losses,
+            "ties": ties,
+            "e_value_regression": ep.demotion_e_value,
+            "e_value_improvement": ep.promotion_e_value,
+            "e_value_threshold": ep.threshold,
+            "e_regression_triggered": e_regression_triggered,
+            "e_improvement_certified": e_improvement_certified,
+            "domain_breakdown": domain_breakdown,
+            "critical_regressions": critical_regressions,
+        }
+        result["receipt_sha256"] = _canonical_sha256(result)
+        return result
 
     def run_self_test(self) -> dict[str, Any]:
         """Deterministic multi-round ceiling -> graveyard -> ZPD replenishment -> Pareto leaderboard."""

@@ -7,6 +7,7 @@ Pure Python 3.10+ standard library only.
 from __future__ import annotations
 
 import ast
+import base64
 from dataclasses import dataclass
 import hashlib
 import json
@@ -21,6 +22,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 DEFAULT_ALPHA = 0.05
 DEFAULT_E_PROCESS_P1 = 0.75
+DEFAULT_MONOTONIC_E_P1: float = 0.85
 _LOG_EXP_CAP = 700.0
 _EXACT_MCNEMAR_COMB_LIMIT = 1000
 _ALLOWED_SUBPROCESS_ENV_KEYS = frozenset(
@@ -1375,5 +1377,407 @@ def scan_capsule_payload_zero_leakage(
     return CapsuleLeakageReport(
         clean=len(findings) == 0,
         findings=tuple(findings),
+        digest_sha256=digest,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 6. Monotonic Anytime-Valid E-Value Gate & Holdout Anti-Leakage Scanner (A1)
+# ---------------------------------------------------------------------------
+
+_B64_TOKEN_RE = re.compile(r"[A-Za-z0-9+/_-]{4,}={0,2}")
+_DEFAULT_HOLD_FORBIDDEN_FIELDS: tuple[str, ...] = (
+    "expected_behavior",
+    "counterexample",
+    "scoring_criteria",
+    "witness_solution",
+    "contamination_canary",
+)
+
+
+def _validate_e_params(alpha: float, p1: float) -> tuple[float, float]:
+    """Validate strict non-bool finite ``alpha`` in (0, 1) and ``p1`` in (0.5, 1)."""
+    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not math.isfinite(float(alpha)):
+        raise ValueError(f"alpha must be a finite number in (0, 1), got {alpha!r}")
+    if isinstance(p1, bool) or not isinstance(p1, (int, float)) or not math.isfinite(float(p1)):
+        raise ValueError(f"p1 must be a finite number in (0.5, 1), got {p1!r}")
+    alpha_f = float(alpha)
+    p1_f = float(p1)
+    if not (0.0 < alpha_f < 1.0):
+        raise ValueError(f"alpha must be in (0, 1), got {alpha!r}")
+    if not (0.5 < p1_f < 1.0):
+        raise ValueError(f"p1 must be in (0.5, 1), got {p1!r}")
+    return alpha_f, p1_f
+
+
+def min_discordant_for_e_threshold(
+    alpha: float = DEFAULT_ALPHA,
+    p1: float = DEFAULT_MONOTONIC_E_P1,
+    *,
+    two_sided: bool = True,
+) -> int:
+    """Minimum consecutive discordant pairs needed for the e-process to cross threshold."""
+    alpha_f, p1_f = _validate_e_params(alpha, p1)
+    threshold = (2.0 / alpha_f) if two_sided else (1.0 / alpha_f)
+    return int(math.ceil(math.log(threshold) / math.log(2.0 * p1_f)))
+
+
+@dataclass(frozen=True)
+class MonotonicGateResult:
+    """Structured receipt from :func:`evaluate_monotonic_e_gate`."""
+
+    critical_checks_ok: bool
+    regressed: bool
+    monotonic_improvement: bool
+    exit_code: int
+    verdict: str
+    wins: int
+    losses: int
+    ties: int
+    e_value_regression: float
+    e_value_improvement: float
+    e_value_threshold: float
+    e_regression_triggered: bool
+    e_improvement_certified: bool
+    alpha: float
+    p1: float
+    baseline_score: float
+    candidate_score: float
+    score_delta: float
+    critical_regressions: tuple[str, ...]
+    missing_required_keys: tuple[str, ...]
+    receipt_sha256: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "critical_checks_ok": self.critical_checks_ok,
+            "regressed": self.regressed,
+            "monotonic_improvement": self.monotonic_improvement,
+            "exit_code": self.exit_code,
+            "verdict": self.verdict,
+            "wins": self.wins,
+            "losses": self.losses,
+            "ties": self.ties,
+            "e_value_regression": self.e_value_regression,
+            "e_value_improvement": self.e_value_improvement,
+            "e_value_threshold": self.e_value_threshold,
+            "e_regression_triggered": self.e_regression_triggered,
+            "e_improvement_certified": self.e_improvement_certified,
+            "alpha": self.alpha,
+            "p1": self.p1,
+            "baseline_score": self.baseline_score,
+            "candidate_score": self.candidate_score,
+            "score_delta": self.score_delta,
+            "critical_regressions": list(self.critical_regressions),
+            "missing_required_keys": list(self.missing_required_keys),
+            "receipt_sha256": self.receipt_sha256,
+        }
+
+
+def evaluate_monotonic_e_gate(
+    *,
+    baseline_tasks: Mapping[str, Mapping[str, Any]],
+    candidate_tasks: Mapping[str, Mapping[str, Any]],
+    candidate_critical_checks_ok: bool,
+    baseline_critical_checks_ok: bool = True,
+    required_task_ids: Sequence[str] = (),
+    required_metric_keys: Mapping[str, Sequence[str]] | None = None,
+    alpha: float = DEFAULT_ALPHA,
+    p1: float = DEFAULT_MONOTONIC_E_P1,
+    require_strict_gain: bool = False,
+    extra_wins: int = 0,
+    extra_losses: int = 0,
+) -> MonotonicGateResult:
+    """Fail-closed monotonic gate combining critical checks, missing-key checks, and e-values."""
+    _ = baseline_critical_checks_ok
+    alpha_f, p1_f = _validate_e_params(alpha, p1)
+    if isinstance(extra_wins, bool) or not isinstance(extra_wins, int) or extra_wins < 0:
+        raise ValueError(f"extra_wins must be a non-negative int, got {extra_wins!r}")
+    if isinstance(extra_losses, bool) or not isinstance(extra_losses, int) or extra_losses < 0:
+        raise ValueError(f"extra_losses must be a non-negative int, got {extra_losses!r}")
+
+    critical_regressions: list[str] = []
+    missing_required_keys: list[str] = []
+    eff_critical_ok = True
+
+    if not bool(candidate_critical_checks_ok):
+        eff_critical_ok = False
+        critical_regressions.append("candidate_critical_checks_failed")
+
+    req_metrics = required_metric_keys or {}
+    all_required_tids = sorted(
+        set(required_task_ids) | set(baseline_tasks.keys()) | set(req_metrics.keys())
+    )
+    for tid in all_required_tids:
+        cand_entry = candidate_tasks.get(tid)
+        if not isinstance(cand_entry, Mapping):
+            tag = f"missing_required_task:{tid}"
+            missing_required_keys.append(tag)
+            critical_regressions.append(tag)
+            eff_critical_ok = False
+            continue
+        if "passed" not in cand_entry or not isinstance(cand_entry.get("passed"), bool):
+            tag = f"missing_required_metric:{tid}:passed"
+            missing_required_keys.append(tag)
+            critical_regressions.append(tag)
+            eff_critical_ok = False
+        metrics_map = cand_entry.get("metrics")
+        for key in req_metrics.get(tid, ()):
+            if not isinstance(metrics_map, Mapping) or key not in metrics_map or metrics_map[key] is None:
+                tag = f"missing_required_metric:{tid}:{key}"
+                missing_required_keys.append(tag)
+                critical_regressions.append(tag)
+                eff_critical_ok = False
+
+    wins = 0
+    losses = 0
+    ties = 0
+    for tid in sorted(set(baseline_tasks.keys()) | set(candidate_tasks.keys())):
+        in_base = tid in baseline_tasks
+        in_cand = tid in candidate_tasks
+        if in_base and in_cand:
+            b_entry = baseline_tasks[tid]
+            c_entry = candidate_tasks[tid]
+            b_pass = isinstance(b_entry, Mapping) and b_entry.get("passed") is True
+            c_pass = isinstance(c_entry, Mapping) and c_entry.get("passed") is True
+            if c_pass and not b_pass:
+                wins += 1
+            elif b_pass and not c_pass:
+                losses += 1
+            else:
+                ties += 1
+        elif in_base and not in_cand:
+            b_entry = baseline_tasks[tid]
+            b_pass = isinstance(b_entry, Mapping) and b_entry.get("passed") is True
+            if b_pass:
+                losses += 1
+
+    ep = SymmetricEProcess(alpha=alpha_f, p1=p1_f)
+    ep.update(wins=wins + extra_wins, losses=losses + extra_losses, ties=ties)
+    e_regression_triggered = ep.demote_ready
+    e_improvement_certified = ep.promote_ready
+    if e_regression_triggered:
+        critical_regressions.append("e_value_regression_rejected")
+
+    baseline_score = (
+        sum(
+            1
+            for t in baseline_tasks.values()
+            if isinstance(t, Mapping) and t.get("passed") is True
+        )
+        / len(baseline_tasks)
+        if baseline_tasks
+        else 0.0
+    )
+    all_cand_denom_ids = set(baseline_tasks.keys()) | set(candidate_tasks.keys()) | set(required_task_ids)
+    candidate_score = (
+        sum(
+            1
+            for tid in all_cand_denom_ids
+            if isinstance(candidate_tasks.get(tid), Mapping)
+            and candidate_tasks[tid].get("passed") is True
+        )
+        / len(all_cand_denom_ids)
+        if all_cand_denom_ids
+        else 0.0
+    )
+    score_delta = round(candidate_score - baseline_score, 12)
+    if candidate_score + 1e-9 < baseline_score:
+        critical_regressions.append("aggregate_pass_rate_drop")
+
+    regressed = (not eff_critical_ok) or bool(critical_regressions) or e_regression_triggered
+    monotonic_improvement = (
+        eff_critical_ok
+        and (not regressed)
+        and (candidate_score > baseline_score + 1e-9 or ep.wins > ep.losses)
+    )
+
+    if not eff_critical_ok:
+        verdict = "REJECT_CRITICAL"
+        exit_code = 2
+    elif regressed:
+        verdict = "REJECT_REGRESSION"
+        exit_code = 1
+    elif monotonic_improvement:
+        verdict = "MONOTONIC_IMPROVEMENT"
+        exit_code = 0
+    else:
+        verdict = "HOLD_NON_REGRESSING"
+        exit_code = 1 if require_strict_gain else 0
+
+    crit_regs_t = tuple(critical_regressions)
+    missing_keys_t = tuple(missing_required_keys)
+    receipt_payload: dict[str, Any] = {
+        "critical_checks_ok": eff_critical_ok,
+        "regressed": regressed,
+        "monotonic_improvement": monotonic_improvement,
+        "exit_code": exit_code,
+        "verdict": verdict,
+        "wins": ep.wins,
+        "losses": ep.losses,
+        "ties": ep.ties,
+        "e_value_regression": ep.demotion_e_value,
+        "e_value_improvement": ep.promotion_e_value,
+        "e_value_threshold": ep.threshold,
+        "e_regression_triggered": e_regression_triggered,
+        "e_improvement_certified": e_improvement_certified,
+        "alpha": alpha_f,
+        "p1": p1_f,
+        "baseline_score": baseline_score,
+        "candidate_score": candidate_score,
+        "score_delta": score_delta,
+        "critical_regressions": list(crit_regs_t),
+        "missing_required_keys": list(missing_keys_t),
+    }
+    return MonotonicGateResult(
+        critical_checks_ok=eff_critical_ok,
+        regressed=regressed,
+        monotonic_improvement=monotonic_improvement,
+        exit_code=exit_code,
+        verdict=verdict,
+        wins=ep.wins,
+        losses=ep.losses,
+        ties=ep.ties,
+        e_value_regression=ep.demotion_e_value,
+        e_value_improvement=ep.promotion_e_value,
+        e_value_threshold=ep.threshold,
+        e_regression_triggered=e_regression_triggered,
+        e_improvement_certified=e_improvement_certified,
+        alpha=alpha_f,
+        p1=p1_f,
+        baseline_score=baseline_score,
+        candidate_score=candidate_score,
+        score_delta=score_delta,
+        critical_regressions=crit_regs_t,
+        missing_required_keys=missing_keys_t,
+        receipt_sha256=sha256_canonical(receipt_payload),
+    )
+
+
+@dataclass(frozen=True)
+class HoldoutLeakageReport:
+    """Structured result of :func:`scan_holdout_leakage`."""
+
+    clean: bool
+    canary_leaks: tuple[str, ...]
+    forbidden_field_leaks: tuple[str, ...]
+    privacy_findings: tuple[CapsuleLeakageFinding, ...]
+    digest_sha256: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "clean": self.clean,
+            "canary_leaks": list(self.canary_leaks),
+            "forbidden_field_leaks": list(self.forbidden_field_leaks),
+            "privacy_findings": [f.to_dict() for f in self.privacy_findings],
+            "digest_sha256": self.digest_sha256,
+        }
+
+
+def _decode_b64_token(token: str) -> str | None:
+    """Decode a single standard or URL-safe base64 token to UTF-8 text if valid."""
+    stripped = token.strip().rstrip("=")
+    if len(stripped) < 4 or len(stripped) % 4 == 1:
+        return None
+    padded = stripped + ("=" * ((4 - len(stripped) % 4) % 4))
+    normalized = padded.replace("-", "+").replace("_", "/")
+    try:
+        raw = base64.b64decode(normalized.encode("ascii"), validate=True)
+    except Exception:
+        return None
+    if not raw:
+        return None
+    return raw.decode("utf-8", errors="ignore")
+
+
+def scan_holdout_leakage(
+    payload: Any,
+    holdout_canaries: Sequence[str] = (),
+    *,
+    forbidden_fields: Sequence[str] = _DEFAULT_HOLD_FORBIDDEN_FIELDS,
+    check_privacy: bool = True,
+    forbidden_slugs: Sequence[str] = (),
+    forbidden_usernames: Sequence[str] = (),
+) -> HoldoutLeakageReport:
+    """Scan *payload* for holdout canaries (raw/case-insensitive/base64), forbidden keys, and privacy leaks."""
+    try:
+        digest = sha256_canonical(payload)
+    except (TypeError, ValueError):
+        digest = sha256_bytes(repr(payload).encode("utf-8", errors="replace"))
+
+    canary_specs: list[tuple[str, str, str, str]] = []
+    for raw_c in _normalize_str_tuple(holdout_canaries):
+        c_bytes = raw_c.encode("utf-8")
+        b64_std = base64.b64encode(c_bytes).decode("ascii").rstrip("=")
+        b64_url = base64.urlsafe_b64encode(c_bytes).decode("ascii").rstrip("=")
+        canary_specs.append((raw_c, raw_c.lower(), b64_std, b64_url))
+
+    forbidden_field_set = {str(f).strip().lower() for f in forbidden_fields if str(f).strip()}
+    canary_leaks: set[str] = set()
+    forbidden_field_leaks: set[str] = set()
+
+    def _scan_text(text: str, field_path: str) -> None:
+        if not canary_specs or not text:
+            return
+        lowered = text.lower()
+        decoded_texts: list[str] | None = None
+        for raw_c, c_lower, b64_std, b64_url in canary_specs:
+            if c_lower in lowered:
+                canary_leaks.add(f"{field_path}:canary:{raw_c}")
+                continue
+            if (b64_std and b64_std in text) or (b64_url and b64_url in text):
+                canary_leaks.add(f"{field_path}:canary_b64:{raw_c}")
+                continue
+            if decoded_texts is None:
+                decoded_texts = []
+                for match in _B64_TOKEN_RE.finditer(text):
+                    decoded = _decode_b64_token(match.group(0))
+                    if decoded:
+                        decoded_texts.append(decoded.lower())
+            if any(c_lower in dec for dec in decoded_texts):
+                canary_leaks.add(f"{field_path}:canary_b64:{raw_c}")
+
+    def _walk(obj: Any, path: str) -> None:
+        if obj is None or isinstance(obj, (bool, int, float)):
+            return
+        if isinstance(obj, str):
+            _scan_text(obj, path)
+            return
+        if isinstance(obj, (bytes, bytearray)):
+            _scan_text(bytes(obj).decode("utf-8", errors="replace"), path)
+            return
+        if isinstance(obj, Mapping):
+            for k, v in sorted(obj.items(), key=lambda kv: str(kv[0])):
+                k_str = str(k)
+                child_path = f"{path}.{k_str}" if path != "$" else k_str
+                if k_str.strip().lower() in forbidden_field_set:
+                    forbidden_field_leaks.add(child_path)
+                _scan_text(k_str, f"{child_path}<key>")
+                _walk(v, child_path)
+            return
+        if isinstance(obj, (list, tuple, set, frozenset)):
+            for idx, item in enumerate(obj):
+                _walk(item, f"{path}[{idx}]")
+            return
+        _scan_text(str(obj), path)
+
+    _walk(payload, "$")
+
+    privacy_findings: tuple[CapsuleLeakageFinding, ...] = ()
+    if check_privacy:
+        privacy_report = scan_capsule_payload_zero_leakage(
+            payload if isinstance(payload, Mapping) else {"payload": payload},
+            forbidden_slugs=forbidden_slugs,
+            forbidden_usernames=forbidden_usernames,
+        )
+        privacy_findings = privacy_report.findings
+
+    canary_leaks_t = tuple(sorted(canary_leaks))
+    forbidden_field_leaks_t = tuple(sorted(forbidden_field_leaks))
+    return HoldoutLeakageReport(
+        clean=(not canary_leaks_t) and (not forbidden_field_leaks_t) and (not privacy_findings),
+        canary_leaks=canary_leaks_t,
+        forbidden_field_leaks=forbidden_field_leaks_t,
+        privacy_findings=privacy_findings,
         digest_sha256=digest,
     )

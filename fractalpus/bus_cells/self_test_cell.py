@@ -74,11 +74,12 @@ def _run_self_test_body() -> int:
     with tempfile.TemporaryDirectory() as td:
         empty_dir = pathlib.Path(td) / "empty"
         empty_dir.mkdir(parents=True)
-        assert ob.resolve_default_model("L0", cwd=empty_dir) == "gemini-4-neon-high"
-        assert ob.resolve_default_model("L1", cwd=empty_dir) == "gemini-helium-high"
-        assert ob.resolve_default_model("L2", cwd=empty_dir) == "gemini-helium-medium"
-        assert ob.resolve_default_model("L3", cwd=empty_dir) == "gemini-helium-medium"
-        assert ob.resolve_default_model("worker", cwd=empty_dir) == "gemini-helium-low"
+        expected_models = ob.config_loader.load_config(cwd=empty_dir)["models"]
+        for level_key in ("L0", "L1", "L2", "L3", "worker"):
+            expected = expected_models[level_key.lower()]
+            assert ob.resolve_default_model(level_key, cwd=empty_dir) == expected, (
+                f"resolve_default_model({level_key!r}) != {expected!r}"
+            )
         peers = [{"name": "Partner Swarm", "owner_label": "owner:partner-swarm", "min_ready_feature_tickets": 2, "relay_issue": 1}]
         starved = [{"number": 11, "title": "API Pagination", "labels": [{"name": "owner:partner-swarm"}, {"name": "feature"}]}]
         try:

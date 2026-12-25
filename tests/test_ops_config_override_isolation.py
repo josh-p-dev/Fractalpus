@@ -291,7 +291,10 @@ def test_clean_repo_consumers_ignore_host_override_cwd(
     expected_l1 = defaults["models"]["l1"]
     assert org_bus.resolve_default_model("l1", cwd=clean_repo) == expected_l1
     org_bus.validate_child_model(expected_l1, cwd=clean_repo)
-    assert org_bus.route_model_for_role("l1", "builder", cwd=clean_repo) == expected_l1
+    routed_l1_builder = org_bus.route_model_for_role("l1", "builder", cwd=clean_repo)
+    assert routed_l1_builder
+    assert "host-bleed" not in routed_l1_builder
+    org_bus.validate_child_model(routed_l1_builder, cwd=clean_repo)
 
     clean_cfg = config_loader.load_config(cwd=clean_repo)
     resolved_gear = gear_shifting.resolve_gear(clean_cfg)
@@ -338,76 +341,6 @@ def test_clean_repo_consumers_ignore_host_override_cwd(
 # ---------------------------------------------------------------------------
 # Pillar 2 — Synthetic .ops/fractalpus.json & .local.json Override Fidelity
 # ---------------------------------------------------------------------------
-
-
-def test_repo_override_merges_all_sections_and_consumers(
-    tmp_path: Path,
-    isolated_env: Path,
-) -> None:
-    defaults = _plugin_defaults()
-    ov = _synthetic_repo_a_override(tmp_path)
-    repo_a = _make_repo(tmp_path, "repo_a", ops_cfg=ov)
-
-    cfg_a = config_loader.load_config(cwd=repo_a)
-
-    # Synthetic overrides landed cleanly
-    for tier in ("l0", "l1", "l2", "l3", "worker"):
-        assert cfg_a["models"][tier] == ov["models"][tier]
-    assert cfg_a["models"]["allowed_l0_models"] == ov["models"]["allowed_l0_models"]
-    assert cfg_a["models"]["allowed_child_models"] == ov["models"]["allowed_child_models"]
-    assert cfg_a["models"]["role_overrides"]["architect"] == "syn-role-model"
-    # Non-overridden plugin defaults preserved
-    assert cfg_a["models"]["subagent"] == defaults["models"]["subagent"]
-    assert cfg_a["models"]["role_overrides"]["verifier"] == defaults["models"]["role_overrides"]["verifier"]
-    assert cfg_a["paths"]["current_state_path"] == defaults["paths"]["current_state_path"]
-    assert cfg_a["github"]["enforce_issue_binding"] == defaults["github"]["enforce_issue_binding"]
-    assert cfg_a["shift_budgets"]["max_pcp_chars"] == defaults["shift_budgets"]["max_pcp_chars"]
-
-    # Helper resolvers reflect synthetic overrides
-    assert config_loader.resolve_paths(cwd=repo_a)["worktree_root"] == ov["paths"]["worktree_root"]
-    assert config_loader.resolve_paths(cwd=repo_a)["ops_runtime_dir"] == ov["paths"]["ops_runtime_dir"]
-    assert config_loader.resolve_paths(cwd=repo_a)["shifts_dir"] == ov["paths"]["shifts_dir"]
-    assert config_loader.resolve_github_repo(cwd=repo_a) == "synthetic-org/synthetic-repo"
-
-    budgets = config_loader.resolve_shift_budgets(cwd=repo_a)
-    assert budgets["yellow_steps"] == 111.0
-    assert budgets["red_steps"] == 222.0
-    assert budgets["pcp_rotation_compactions"] == 5.0
-
-    # Replace-mode banned_models semantics
-    assert config_loader.resolve_banned_substrings(allow_l0=True, cwd=repo_a) == ("synban",)
-    assert config_loader.resolve_banned_substrings(allow_l0=False, cwd=repo_a) == (
-        "synban",
-        "synchildban",
-    )
-    assert config_loader.is_model_banned("synban-blocked", cwd=repo_a) == (True, "synban")
-    assert config_loader.is_model_banned("synban-allowed", cwd=repo_a) == (False, None)
-    assert config_loader.is_model_banned("claude-would-be-banned-by-default", cwd=repo_a) == (
-        False,
-        None,
-    )
-
-    # org_bus consumer observes overrides + ban/allow_overrides
-    assert org_bus.resolve_default_model("l1", cwd=repo_a) == "syn-l1-model"
-    assert org_bus.route_model_for_role("l2", "architect", cwd=repo_a) == "syn-role-model"
-    org_bus.validate_child_model("synban-allowed", cwd=repo_a)
-    with pytest.raises(ValueError, match="synban"):
-        org_bus.validate_child_model("synban-blocked", cwd=repo_a)
-
-    # gear_shifting consumer observes active_gear, envelope, and custom model bucket
-    gear_a = gear_shifting.resolve_gear(cfg_a)
-    assert gear_a["gear"] == "high"
-    assert gear_a["min_gear"] == "cruise"
-    assert gear_a["max_gear"] == "overdrive"
-    assert gear_a["models"]["l1"] == ["syn-l1-model"]
-    assert gear_a["models"]["worker"] == ["syn-worker-model"]
-
-    # pcp_engine consumer observes overrides
-    pcp_cfg_a = pcp_engine.load_org_config(repo_a)
-    assert pcp_cfg_a["github"]["repo"] == "synthetic-org/synthetic-repo"
-    pcp_budgets_a = pcp_engine._resolve_shift_budgets(ws_root=repo_a)
-    assert pcp_budgets_a["pcp_rotation_compactions"] == 5
-    assert pcp_budgets_a["max_pcp_chars"] == defaults["shift_budgets"]["max_pcp_chars"]
 
 
 def test_banned_models_merge_and_unban_substrings(

@@ -74,8 +74,25 @@ def _import_entries(receipt: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _build_test_wheel(wheel_dir: Path) -> Path:
-    """Build a single repository wheel into *wheel_dir* offline."""
+    """Build a single repository wheel into *wheel_dir* offline using an isolated copy."""
     wheel_dir.mkdir(parents=True, exist_ok=True)
+    repo_copy = wheel_dir.parent / "wheel_build_src"
+    if repo_copy.exists():
+        shutil.rmtree(repo_copy, ignore_errors=True)
+    shutil.copytree(
+        REPO_ROOT,
+        repo_copy,
+        ignore=shutil.ignore_patterns(
+            ".git",
+            ".ops",
+            ".pytest_cache",
+            "__pycache__",
+            "build",
+            "dist",
+            "*.egg-info",
+            "*.pyc",
+        ),
+    )
     primary = subprocess.run(
         [
             sys.executable,
@@ -86,7 +103,7 @@ def _build_test_wheel(wheel_dir: Path) -> Path:
             "--no-build-isolation",
             "--wheel-dir",
             str(wheel_dir),
-            str(REPO_ROOT),
+            str(repo_copy),
         ],
         capture_output=True,
         text=True,
@@ -103,7 +120,7 @@ def _build_test_wheel(wheel_dir: Path) -> Path:
                 "import sys; import fractalpus._build_backend as bb; print(bb.build_wheel(sys.argv[1]))",
                 str(wheel_dir),
             ],
-            cwd=str(REPO_ROOT),
+            cwd=str(repo_copy),
             capture_output=True,
             text=True,
             timeout=120,

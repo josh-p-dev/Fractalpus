@@ -257,7 +257,7 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
         "default_test_cmd": "python -B -m pytest -q",
     },
     "adaptive_routing": {
-        "mode": "shadow",
+        "mode": "active",
         "ledger_path": ".ops/routing_ledger.jsonl",
         "high_risk_threshold": 0.7,
         "min_samples_for_rec": 5,

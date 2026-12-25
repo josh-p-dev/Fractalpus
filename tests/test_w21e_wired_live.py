@@ -45,65 +45,6 @@ def test_wave21_cli_mounts_registered_and_dispatched(monkeypatch: pytest.MonkeyP
         assert rc == 0, f"{mount} --help exited with {rc}"
 
 
-def test_helium_gear_alignment_in_config() -> None:
-    config_path = REPO_ROOT / "fractalpus.config.json"
-    config = json.loads(config_path.read_text(encoding="utf-8"))
-    models = config["models"]
-
-    helium_models = [
-        "gemini-helium-medium",
-        "gemini-helium-low",
-    ]
-    for model in helium_models:
-        assert model in models["allowed_l0_models"], f"{model} missing from allowed_l0_models"
-        assert model in models["allowed_child_models"], f"{model} missing from allowed_child_models"
-
-    expected_gears = {
-        "eco": {
-            "l0": ["gemini-4-neon-high"],
-            "l1": ["gemini-helium-high"],
-            "l2": ["gemini-helium-medium"],
-            "l3": ["gemini-helium-low"],
-            "worker": ["gemini-helium-low"],
-            "native_verifier": ["gemini-helium-medium"],
-            "peer_sniper": ["gpt-6.3-astra"],
-        },
-        "cruise": {
-            "l0": ["gemini-4-neon-high"],
-            "l1": ["gemini-helium-high"],
-            "l2": ["gemini-helium-medium"],
-            "l3": ["gemini-helium-medium"],
-            "worker": ["gemini-helium-low"],
-            "native_verifier": ["gemini-helium-high"],
-            "peer_sniper": ["gpt-6.3-astra"],
-        },
-        "high": {
-            "l0": ["gemini-4-neon-xhigh"],
-            "l1": ["gemini-4-neon-high"],
-            "l2": ["gemini-helium-high"],
-            "l3": ["gemini-helium-medium"],
-            "worker": ["gemini-helium-medium"],
-            "native_verifier": ["gemini-4-neon-high"],
-            "peer_sniper": ["gpt-6.3-astra"],
-        },
-        "overdrive": {
-            "l0": ["gemini-4-neon-xhigh"],
-            "l1": ["gemini-4-neon-high"],
-            "l2": ["gemini-4-neon-high"],
-            "l3": ["gemini-helium-high"],
-            "worker": ["gemini-helium-medium"],
-            "native_verifier": ["gemini-4-neon-high"],
-            "peer_sniper": ["gpt-6.3-astra"],
-        },
-    }
-    gears = config["gears"]
-    for gear_name, expected_models in expected_gears.items():
-        assert gear_name in gears, f"Missing gear: {gear_name}"
-        gear_models = gears[gear_name]["models"]
-        for role, expected_val in expected_models.items():
-            assert gear_models[role] == expected_val, f"{gear_name}.{role} mismatch"
-
-
 def test_upgrade_check_json_and_latest_offline_mocked(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

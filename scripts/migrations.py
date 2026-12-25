@@ -279,21 +279,9 @@ def _read_json_dict(path: Path) -> tuple[dict[str, Any] | None, str | None]:
 def _load_plugin_defaults(plugin_root: Path) -> dict[str, Any]:
     """Load canonical plugin defaults from `plugin_root/fractalpus.config.json`."""
     raw, _err = _read_json_dict(plugin_root / "fractalpus.config.json")
-    base = copy.deepcopy(config_loader._FALLBACK_DEFAULTS)
     if raw:
-        normalized = config_loader._normalize_legacy_keys(raw)
-        merged = config_loader._deep_merge(base, normalized)
-        raw_models = normalized.get("models")
-        if (
-            isinstance(raw_models, dict)
-            and "role_overrides" in raw_models
-            and isinstance(raw_models["role_overrides"], dict)
-        ):
-            merged.setdefault("models", {})["role_overrides"] = copy.deepcopy(
-                raw_models["role_overrides"]
-            )
-        return merged
-    return base
+        return config_loader._normalize_legacy_keys(raw)
+    return copy.deepcopy(config_loader._FALLBACK_DEFAULTS)
 
 
 def _target_schema_version(defaults: dict[str, Any]) -> str:
@@ -506,10 +494,10 @@ def _migrate_repo_config_impl(
 
     # Ensure Automatic Transmission sections/keys exist without clobbering user overrides.
     auto_tx_defaults: dict[str, Any] = {
-        "adaptive_routing": _DEFAULT_ADAPTIVE_ROUTING,
-        "gear_state": _DEFAULT_GEAR_STATE,
-        "jev": _DEFAULT_JEV,
-        "gears": _DEFAULT_GEARS,
+        "adaptive_routing": defaults.get("adaptive_routing", _DEFAULT_ADAPTIVE_ROUTING),
+        "gear_state": defaults.get("gear_state", _DEFAULT_GEAR_STATE),
+        "jev": defaults.get("jev", _DEFAULT_JEV),
+        "gears": defaults.get("gears", _DEFAULT_GEARS),
         "models": {"role_overrides": {}},
     }
     working, auto_tx_changes = _additive_deep_merge(working, auto_tx_defaults, tag="added")

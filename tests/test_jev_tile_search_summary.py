@@ -30,7 +30,7 @@ def test_summary_text_single_line(tmp_path: Path, capsys: pytest.CaptureFixture[
     lines = captured.out.splitlines()
     assert len(lines) == 1
     pattern = (
-        r"^status=ok abstained=False tiles=1 zoomed=0 citations=1 "
+        r"^status=fallback_offline abstained=False tiles=1 zoomed=0 citations=1 "
         r"requests=0 tokens=0 latency_ms=\d+ cost=\$0\.00000000$"
     )
     assert re.match(pattern, lines[0]), lines[0]
@@ -66,7 +66,8 @@ def test_summary_json_compact_sorted(tmp_path: Path, capsys: pytest.CaptureFixtu
     ]
     assert list(data.keys()) == expected_keys
     assert raw == json.dumps(data, separators=(",", ":"), sort_keys=True)
-    assert data["status"] == "ok"
+    assert data["status"] != "ok"
+    assert data["status"] == "fallback_offline"
     assert data["abstained"] is False
     assert data["citations"] == 1
     assert data["tiles_scanned"] == 1
@@ -107,7 +108,7 @@ def test_default_and_json_backward_compatible(tmp_path: Path, capsys: pytest.Cap
     out_default = capsys.readouterr().out
     assert rc_default == 0
     default_lines = out_default.splitlines()
-    assert default_lines[0].startswith("status=ok abstained=False tiles=1 cost=$0.00000000")
+    assert default_lines[0].startswith("status=fallback_offline abstained=False tiles=1 cost=$0.00000000")
     assert len(default_lines) >= 2
     assert "alpha needle beta" in default_lines[1]
 
@@ -117,7 +118,8 @@ def test_default_and_json_backward_compatible(tmp_path: Path, capsys: pytest.Cap
     out_json = capsys.readouterr().out
     assert rc_json == 0
     payload = json.loads(out_json)
-    assert payload["status"] == "ok"
+    assert payload["status"] != "ok"
+    assert payload["status"] == "fallback_offline"
     assert isinstance(payload["citations"], list)
     assert len(payload["citations"]) == 1
     assert payload["input_tokens"] == 0

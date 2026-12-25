@@ -17,6 +17,7 @@ import hashlib
 import http.client
 import importlib.util as _importlib_util
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -49,6 +50,7 @@ def _load_sibling_loader() -> Any:
 
 
 _load_sibling_module = _load_sibling_loader().load_sibling_module
+logger = logging.getLogger(__name__)
 _se_mod = _load_sibling_module("summary_emitter", base_dir=Path(__file__).resolve().parent)
 _emit_summary = _se_mod.emit_summary
 _receipts_mod = _load_sibling_module("jev_receipts", base_dir=Path(__file__).resolve().parent)
@@ -159,13 +161,18 @@ def _strip_key_value(raw: str) -> str:
 
 def _read_key_file(file_path: str | os.PathLike[str]) -> str | None:
     """Safely read and sanitize a key from a file path, returning None on failure."""
+    path = Path(file_path)
     try:
-        path = Path(file_path)
         if not path.is_file():
             return None
         cleaned = _strip_key_value(path.read_text(encoding="utf-8-sig"))
         return cleaned if cleaned else None
-    except OSError:
+    except OSError as exc:
+        logger.warning(
+            "Failed to read JEV API key file %s: %s",
+            path,
+            type(exc).__name__,
+        )
         return None
 
 
@@ -216,8 +223,12 @@ def resolve_api_key(
                     local_key = _read_key_file(pointer.strip())
                     if local_key:
                         return local_key, "local_config"
-        except (OSError, json.JSONDecodeError, ValueError):
-            pass
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            logger.warning(
+                "Failed to load local JEV config %s: %s",
+                cfg_path,
+                type(exc).__name__,
+            )
 
     reg_key = _read_winreg_key("JEV_API_KEY")
     if reg_key:
@@ -830,13 +841,13 @@ def _extract_answer_qids(answers: Any) -> set[str]:
     return qids
 
 
-def _send_json_request(
+def _send_json_request_raw(
     req: urllib.request.Request,
     *,
     timeout_s: float,
     opener: Callable[..., Any] | None,
-) -> tuple[dict[str, Any], Any]:
-    """Execute an HTTP request and parse UTF-8 JSON without BOM."""
+) -> tuple[dict[str, Any], Any, bytes]:
+    """Execute an HTTP request, parse UTF-8 JSON without BOM, and return raw bytes."""
     open_fn = opener if opener is not None else urllib.request.urlopen
     with open_fn(req, timeout=timeout_s) as resp:
         raw_bytes = resp.read()
@@ -850,6 +861,17 @@ def _send_json_request(
     if text.startswith("\ufeff"):
         raise ValueError("response contains UTF-8 BOM")
     parsed = json.loads(text)
+    return parsed, headers, raw_bytes
+
+
+def _send_json_request(
+    req: urllib.request.Request,
+    *,
+    timeout_s: float,
+    opener: Callable[..., Any] | None,
+) -> tuple[dict[str, Any], Any]:
+    """Execute an HTTP request and parse UTF-8 JSON without BOM."""
+    parsed, headers, _raw_bytes = _send_json_request_raw(req, timeout_s=timeout_s, opener=opener)
     return parsed, headers
 
 
@@ -862,10 +884,10 @@ def _execute_post_with_retry(
     max_retries: int,
     secret: str,
     opener: Callable[..., Any] | None,
-) -> tuple[dict[str, Any] | None, int, DecisionStatus, str | None, str | None]:
+) -> tuple[dict[str, Any] | None, int, DecisionStatus, str | None, str | None, str | None]:
     """POST JSON payload with retry/backoff rules for 429 and 529.
 
-    Returns ``(validated_json, attempts, status, fallback_reason, http_error_summary)``.
+    Returns ``(validated_json, attempts, status, fallback_reason, http_error_summary, response_sha256)``.
     """
     attempts = 0
     max_attempts = max(1, max(0, int(max_retries)) + 1)
@@ -875,17 +897,17 @@ def _execute_post_with_retry(
         attempts += 1
         req = urllib.request.Request(url, data=body_bytes, headers=headers, method="POST")
         try:
-            parsed, _resp_headers = _send_json_request(req, timeout_s=timeout_s, opener=opener)
+            parsed, _resp_headers, raw_bytes = _send_json_request_raw(req, timeout_s=timeout_s, opener=opener)
             validated = validate_response_payload(parsed)
-            return validated, attempts, "ok", None, None
+            return validated, attempts, "ok", None, None, hashlib.sha256(raw_bytes).hexdigest()
         except urllib.error.HTTPError as exc:
             code = getattr(exc, "code", 0)
             if code in _NON_RETRYABLE_INVALID_STATUSES:
                 err_summary = _read_http_error_summary(exc, extra_secrets=extra)
-                return None, attempts, "invalid", _redact_secrets(f"http_{code}", extra_secrets=extra), err_summary
+                return None, attempts, "invalid", _redact_secrets(f"http_{code}", extra_secrets=extra), err_summary, None
             if code == 401:
                 err_summary = _read_http_error_summary(exc, extra_secrets=extra)
-                return None, attempts, "unavailable", "auth_failed", err_summary
+                return None, attempts, "unavailable", "auth_failed", err_summary, None
             if code in _RETRYABLE_STATUSES:
                 if attempts < max_attempts:
                     retry_after = _parse_retry_after(getattr(exc, "headers", None))
@@ -894,19 +916,19 @@ def _execute_post_with_retry(
                         time.sleep(backoff)
                     continue
                 err_summary = _read_http_error_summary(exc, extra_secrets=extra)
-                return None, attempts, "unavailable", _redact_secrets(f"http_{code}", extra_secrets=extra), err_summary
+                return None, attempts, "unavailable", _redact_secrets(f"http_{code}", extra_secrets=extra), err_summary, None
             err_summary = _read_http_error_summary(exc, extra_secrets=extra)
-            return None, attempts, "unavailable", _redact_secrets(f"http_{code}", extra_secrets=extra), err_summary
+            return None, attempts, "unavailable", _redact_secrets(f"http_{code}", extra_secrets=extra), err_summary, None
         except (TimeoutError, urllib.error.URLError, OSError, http.client.HTTPException):
-            return None, attempts, "unavailable", "network_error", None
+            return None, attempts, "unavailable", "network_error", None, None
         except (ValueError, json.JSONDecodeError) as exc:
             reason = _redact_secrets(str(exc), extra_secrets=extra)
             return None, attempts, "invalid", _redact_secrets(
                 f"invalid_response: {reason[:120]}",
                 extra_secrets=extra,
-            ), None
+            ), None, None
 
-    return None, attempts, "unavailable", "retry_exhausted", None
+    return None, attempts, "unavailable", "retry_exhausted", None, None
 
 
 def _emit_jev_receipt(
@@ -1354,7 +1376,7 @@ def ask_pack(
     if bool(enable_images) or bool(wire_assets) or has_box_question:
         headers["TypeSafe-Danger-Zone-Images"] = "true"
 
-    validated, attempts, status, fallback_reason, http_error_summary = _execute_post_with_retry(
+    validated, attempts, status, fallback_reason, http_error_summary, raw_response_sha256 = _execute_post_with_retry(
         url=url,
         body_bytes=body_bytes,
         headers=headers,
@@ -1431,7 +1453,7 @@ def ask_pack(
     pass1_output_tokens = _extract_output_tokens(validated)
     total_tokens = pass1_tokens
     total_output_tokens = pass1_output_tokens
-    response_sha256 = _sha256_json(validated)
+    response_sha256 = raw_response_sha256
     verification_state: VerificationState = "not_requested"
     decision_fallback_reason: str | None = None
     decision_http_error_summary: str | None = None
@@ -1490,7 +1512,7 @@ def ask_pack(
             else:
                 wire_orders_distinct = rot_bytes != body_bytes
                 pass2_t0 = time.monotonic()
-                rot_validated, rot_attempts, rot_status, rot_err, rot_http_summary = _execute_post_with_retry(
+                rot_validated, rot_attempts, rot_status, rot_err, rot_http_summary, rot_raw_response_sha256 = _execute_post_with_retry(
                     url=url,
                     body_bytes=rot_bytes,
                     headers=headers,
@@ -1504,7 +1526,7 @@ def ask_pack(
                 total_attempts += rot_attempts
                 rot_tokens = _extract_input_tokens(rot_validated) if isinstance(rot_validated, Mapping) else None
                 rot_output_tokens = _extract_output_tokens(rot_validated) if isinstance(rot_validated, Mapping) else None
-                rot_resp_sha256 = _sha256_json(rot_validated) if isinstance(rot_validated, Mapping) else None
+                rot_resp_sha256 = rot_raw_response_sha256 if rot_status == "ok" else None
                 if total_tokens is not None and rot_tokens is not None:
                     total_tokens += rot_tokens
                 elif rot_tokens is not None:

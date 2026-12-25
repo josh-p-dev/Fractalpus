@@ -628,7 +628,7 @@ def search_haystack(
 
     if not should_call:
         det = extract_deterministic_matches(text, query, path=path, top_k=top_k)
-        status = "ok" if det else "no_match"
+        status = "fallback_offline" if det else "no_match"
         return TileSearchResult(
             status=status,
             query=query,
@@ -1113,6 +1113,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         total_tiles_succeeded = 0
         all_failed_reasons: list[str] = []
         any_budget_exhausted = False
+        any_fallback_offline = False
+        any_fallback = False
+        any_live_ok = False
         fallback_reason: str | None = None
         for rel, ftext in repo_files:
             rem_req = max(0, budget.max_requests - total_requests)
@@ -1151,6 +1154,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             for r in sub_res.failed_reasons:
                 if r not in all_failed_reasons:
                     all_failed_reasons.append(r)
+            if sub_res.status == "fallback_offline":
+                any_fallback_offline = True
+            elif sub_res.status == "fallback":
+                any_fallback = True
+            elif sub_res.status == "ok":
+                any_live_ok = True
             if sub_res.fallback_reason and not fallback_reason:
                 fallback_reason = sub_res.fallback_reason
             if sub_res.budget_exhausted:
@@ -1158,7 +1167,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 break
         all_citations.sort(key=lambda c: (-c.score, c.path, c.start_line))
         top_citations = list(all_citations[: max(1, args.top_k)])
-        status = "ok" if top_citations else "no_match"
+        has_offline_citation = any(c.stage == 0 or c.tile_id == "det" for c in top_citations)
+        if not top_citations:
+            status = "no_match"
+        elif any_fallback_offline or has_offline_citation:
+            status = "fallback_offline"
+        elif any_fallback and not any_live_ok:
+            status = "fallback"
+        else:
+            status = "ok"
         result = TileSearchResult(
             status=status,
             query=args.query,

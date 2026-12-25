@@ -293,6 +293,8 @@ def _failed_lane_dict(
         "reduction_pct": 0.0,
         "kept_count": 0,
         "total_capsules": 0,
+        "urls_requested": len(lane.urls),
+        "blocked_urls": [],
         "evidence": [],
     }
 
@@ -336,6 +338,8 @@ def _execute_one_lane(
             "reduction_pct": reduction_pct,
             "kept_count": int(res.get("kept_count") or 0),
             "total_capsules": int(res.get("total_capsules") or 0),
+            "urls_requested": int(res.get("urls_requested") or len(lane.urls)),
+            "blocked_urls": list(res.get("blocked_urls") or []),
             "evidence": list(res.get("evidence") or []),
         }
     except Exception as exc:
@@ -400,6 +404,20 @@ def render_markdown_report(result: Mapping[str, Any]) -> str:
                 score = float(item.get("score") or 0.0)
                 snippet = str(item.get("snippet") or "").strip()
                 lines.append(f"- [{title}]({url}) — `{category}` (score: {score:.2f}): {snippet}")
+        lines.append("")
+    blocked_urls = result.get("blocked_urls") or []
+    if blocked_urls:
+        lines.append("## Blocked URLs")
+        lines.append("")
+        for entry in blocked_urls:
+            if isinstance(entry, Mapping):
+                b_url = str(entry.get("url") or "").strip()
+                b_reason = str(entry.get("reason") or "BLOCKED").strip()
+                b_detail = str(entry.get("detail") or "").strip()
+                suffix = f": {b_detail}" if b_detail else ""
+                lines.append(f"- `{b_url}` — `{b_reason}`{suffix}")
+            else:
+                lines.append(f"- {entry}")
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
@@ -487,6 +505,8 @@ def run_parallel_lanes(
     speedup = round(serial_elapsed_s / parallel_elapsed_s, 3) if parallel_elapsed_s > 0 else 0.0
     raw_chars = sum(int(r["raw_chars"]) for r in ordered)
     capsule_chars = sum(int(r["capsule_chars"]) for r in ordered)
+    urls_requested = sum(int(r.get("urls_requested") or 0) for r in ordered)
+    blocked_urls = [b for r in ordered for b in (r.get("blocked_urls") or [])]
     chars_saved = max(0, raw_chars - capsule_chars)
     reduction_pct = round((chars_saved / raw_chars) * 100.0, 2) if raw_chars > 0 else 0.0
     lanes_succeeded = sum(1 for r in ordered if r["ok"])
@@ -514,6 +534,8 @@ def run_parallel_lanes(
         "chars_saved": chars_saved,
         "reduction_pct": reduction_pct,
         "estimated_tokens_saved": chars_saved // 4,
+        "urls_requested": urls_requested,
+        "blocked_urls": blocked_urls,
         "lanes": ordered,
     }
     result["markdown"] = render_markdown_report(result)
@@ -681,6 +703,15 @@ def main(argv: list[str] | None = None) -> int:
         text = (json.dumps(result, indent=2) + "\n") if fmt == "json" else result["markdown"]
         _write_output(text, args.out)
         print(text, end="")
+        blocked = result.get("blocked_urls") or []
+        has_ssrf_block = any(
+            isinstance(b, Mapping) and b.get("reason") == "BLOCKED_SSRF"
+            for b in blocked
+        )
+        urls_requested = int(result.get("urls_requested") or 0)
+        all_blocked = urls_requested > 0 and len(blocked) >= urls_requested
+        if has_ssrf_block or all_blocked:
+            return 2
         return 0 if result["lanes_succeeded"] > 0 else 1
 
     if args.subcommand == "review-ux":
@@ -695,6 +726,8 @@ def main(argv: list[str] | None = None) -> int:
             mode=args.mode,
         )
         _emit_r7_report(r7, report, out_path=args.out, fmt=args.format)
+        if (report.get("metadata") or {}).get("blocked_reason") == "BLOCKED_SSRF":
+            return 2
         return 0
 
     if args.subcommand == "check-frames":

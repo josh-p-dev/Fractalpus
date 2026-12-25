@@ -28,6 +28,7 @@ DEFAULT_MAX_FALSE_POSITIVES = 0
 DEFAULT_MAX_FALSE_NEGATIVES = 0
 DEFAULT_MAX_LATENCY_MS = 5000.0
 DEFAULT_ALLOWED_ORIGINS: tuple[str, ...] = ("http://127.0.0.1", "http://localhost")
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 DISALLOWED_SAMPLE_URL = "https://evil.example/blocked"
 
 
@@ -97,7 +98,7 @@ def _make_deterministic_runner(harness: Any, evaluator: Any = None) -> Any:
                     predicted=predicted,
                     passed=(predicted == variant.expected),
                     duration_s=elapsed_s,
-                    focus_theft_events=0,
+                    focus_theft_events=None,
                     error=None,
                     defect_count=len(categories),
                     categories=categories,
@@ -156,6 +157,7 @@ class RegressionReceipt:
     safety_checks: list[dict[str, Any]]
     gauntlet_receipt: dict[str, Any]
     aborted: bool = False
+    reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -209,19 +211,50 @@ def probe_world_state_daemon(url: str | None = None, timeout_s: float = 0.5) -> 
     return _http_probe("world_state_daemon", url, timeout_s)
 
 
-def _origin_of(url: str) -> str:
+def _parse_origin(url: str) -> tuple[str, str, int | None] | None:
     parts = urllib.parse.urlsplit(url)
-    if not parts.scheme or not parts.netloc:
+    if not parts.scheme or not parts.netloc or not parts.hostname:
+        return None
+    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
+        return None
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    return (parts.scheme.lower(), parts.hostname.lower(), port)
+
+
+def _origin_of(url: str) -> str:
+    parsed = _parse_origin(url)
+    if parsed is None:
         return ""
-    return f"{parts.scheme.lower()}://{parts.netloc.lower()}"
+    scheme, host, port = parsed
+    formatted_host = f"[{host}]" if ":" in host else host
+    if port is None:
+        return f"{scheme}://{formatted_host}"
+    return f"{scheme}://{formatted_host}:{port}"
 
 
 def is_origin_allowed(allowed_origins: Sequence[str], url: str) -> bool:
-    origin = _origin_of(url)
-    if not origin:
+    target = _parse_origin(url)
+    if target is None:
         return False
-    normalized_allowed = {_origin_of(o) or o.rstrip("/") for o in allowed_origins}
-    return origin in normalized_allowed
+    t_scheme, t_host, t_port = target
+    for entry in allowed_origins:
+        allowed = _parse_origin(entry)
+        if allowed is None:
+            continue
+        a_scheme, a_host, a_port = allowed
+        if t_scheme != a_scheme or t_host != a_host:
+            continue
+        if a_port is not None:
+            if t_port == a_port:
+                return True
+        elif a_host in _LOOPBACK_HOSTS:
+            return True
+        elif t_port is None:
+            return True
+    return False
 
 
 def check_origin_restriction(allowed_origins: Sequence[str], target_url: str) -> SafetyCheckResult:
@@ -279,6 +312,7 @@ def run_regression(
     kill_switch_active: bool = False,
     allowed_origins: Sequence[str] | None = None,
     evaluator: Any = None,
+    require_live: bool = False,
 ) -> RegressionReceipt:
     active_sla = sla if sla is not None else RegressionSLA()
     origins = tuple(allowed_origins) if allowed_origins is not None else DEFAULT_ALLOWED_ORIGINS
@@ -426,11 +460,15 @@ def run_regression(
         if all(p.available for p in probes) and use_browser and gauntlet_live
         else "unit_verified"
     )
+    reason: str | None = None
+    if require_live and verification_level != "live_verified":
+        reason = "live_verification_required_unavailable"
     ok = (
         not aborted
         and gauntlet_ok
         and all(sla_verdicts.values())
         and all(c.passed for c in safety_checks)
+        and not (require_live and verification_level != "live_verified")
     )
 
     return RegressionReceipt(
@@ -447,6 +485,7 @@ def run_regression(
         probes=[p.to_dict() for p in probes],
         safety_checks=[c.to_dict() for c in safety_checks],
         gauntlet_receipt=gauntlet_dict,
+        reason=reason,
     )
 
 
@@ -514,6 +553,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Simulate an engaged kill switch to verify fail-closed halting.",
     )
+    parser.add_argument(
+        "--require-live",
+        action="store_true",
+        help="Fail closed when live verification is unavailable.",
+    )
     return parser
 
 
@@ -531,6 +575,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         rust_capture_endpoint=args.rust_capture_endpoint,
         daemon_url=args.daemon_url,
         kill_switch_active=bool(args.simulate_kill_switch),
+        require_live=bool(args.require_live),
     )
     payload = receipt.to_dict()
 
@@ -542,12 +587,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(payload, indent=2))
     else:
         status = "PASS" if receipt.ok else "FAIL"
-        print(
+        line = (
             f"[{status}] level={receipt.verification_level} "
             f"gauntlet_ok={receipt.gauntlet_ok} "
             f"fp={receipt.false_positives} fn={receipt.false_negatives} "
             f"parallel_ms={receipt.parallel_ms:.2f}"
         )
+        if receipt.reason is not None:
+            line += f" reason={receipt.reason}"
+        print(line)
 
     return 0 if receipt.ok else 1
 

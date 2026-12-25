@@ -375,3 +375,154 @@ def test_main_r7_subcommands(tmp_path: Path, capsys: pytest.CaptureFixture[str])
     ) == 0
     digest_payload = json.loads(capsys.readouterr().out)
     assert digest_payload["workflow"] == "digest"
+
+
+def test_main_run_ssrf_blocked_returns_exit_2(capsys: pytest.CaptureFixture[str]) -> None:
+    rc = cli.main(
+        [
+            "run",
+            "--query",
+            "test",
+            "--urls",
+            "http://169.254.169.254/latest/meta-data/",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert rc == 2
+    assert "BLOCKED_SSRF" in out
+
+
+def test_main_run_ssrf_blocked_returns_exit_2_even_with_succeeding_lane(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def fake_run_web_rag(query: str, **kwargs: object) -> dict:
+        if query == "ok":
+            return {
+                "scout_mode": "mock",
+                "jev_mode": "fallback",
+                "raw_chars": 100,
+                "capsule_chars": 50,
+                "reduction_pct": 50.0,
+                "kept_count": 1,
+                "total_capsules": 1,
+                "urls_requested": 1,
+                "urls_succeeded": 1,
+                "urls_failed": 0,
+                "blocked_urls": [],
+                "evidence": [],
+            }
+        return {
+            "scout_mode": "mock",
+            "jev_mode": "fallback",
+            "raw_chars": 0,
+            "capsule_chars": 0,
+            "reduction_pct": 0.0,
+            "kept_count": 0,
+            "total_capsules": 0,
+            "urls_requested": 1,
+            "urls_succeeded": 0,
+            "urls_failed": 1,
+            "blocked_urls": [
+                {
+                    "url": "http://169.254.169.254/latest/meta-data/",
+                    "reason": "BLOCKED_SSRF",
+                    "detail": "blocked private IP",
+                }
+            ],
+            "evidence": [],
+        }
+
+    monkeypatch.setattr(cli._web_rag, "run_web_rag", fake_run_web_rag)
+    rc = cli.main(
+        [
+            "run",
+            "--lane",
+            "good::ok|https://example.com/ok",
+            "--lane",
+            "bad::ssrf|http://169.254.169.254/latest/meta-data/",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert rc == 2
+    assert "## Blocked URLs" in out
+    assert "BLOCKED_SSRF" in out
+
+
+def test_main_run_all_blocked_robots_returns_exit_2(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def fake_run_web_rag(query: str, **kwargs: object) -> dict:
+        return {
+            "scout_mode": "mock",
+            "jev_mode": "fallback",
+            "raw_chars": 0,
+            "capsule_chars": 0,
+            "reduction_pct": 0.0,
+            "kept_count": 0,
+            "total_capsules": 0,
+            "urls_requested": 1,
+            "urls_succeeded": 0,
+            "urls_failed": 1,
+            "blocked_urls": [
+                {
+                    "url": "https://example.com/disallowed",
+                    "reason": "BLOCKED_ROBOTS",
+                    "detail": "disallowed by robots.txt",
+                }
+            ],
+            "evidence": [],
+        }
+
+    monkeypatch.setattr(cli._web_rag, "run_web_rag", fake_run_web_rag)
+    rc = cli.main(
+        [
+            "run",
+            "--query",
+            "robots",
+            "--urls",
+            "https://example.com/disallowed",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert rc == 2
+    assert "BLOCKED_ROBOTS" in out
+
+
+def test_main_review_ux_ssrf_blocked_returns_exit_2(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    class FakeR7:
+        @staticmethod
+        def build_review_ux_report(url: str, **kwargs: object) -> dict:
+            return {
+                "workflow": "review-ux",
+                "metadata": {"blocked_reason": "BLOCKED_SSRF", "url": url},
+                "summary": "BLOCKED_SSRF",
+            }
+
+        @staticmethod
+        def render_html_report(report: dict) -> str:
+            return f"<html><body>{report['metadata']['blocked_reason']}</body></html>\n"
+
+        @staticmethod
+        def render_markdown_report(report: dict) -> str:
+            return f"## Summary\n\n{report['metadata']['blocked_reason']}\n"
+
+    monkeypatch.setattr(cli, "_load_r7_reports", lambda: FakeR7())
+    rc = cli.main(
+        [
+            "review-ux",
+            "--url",
+            "http://169.254.169.254/latest/meta-data/",
+            "--mode",
+            "mock",
+            "--format",
+            "markdown",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert rc == 2
+    assert "BLOCKED_SSRF" in out

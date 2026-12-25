@@ -488,3 +488,7 @@ def __getattr__(name: str):
 
 def __dir__() -> list[str]:
     return sorted(set(globals().keys()) | set(dir(_mod)))
+
+
+if __name__ == "__main__":
+    raise SystemExit(_mod.main())

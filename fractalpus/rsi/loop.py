@@ -1125,10 +1125,25 @@ def run_cycle(
     report = loop.run_cycle([])
 
     proposals_count = 1 if report.proposal_packet is not None else 0
+    lane_a_unavailable = report.lane_a_backend == "AnchoredCoevolutionForgeUnavailable"
+    lane_b_unavailable = report.lane_b_backend == "run_calibrated_mega_m_benchmark_unavailable"
+    degraded = bool(
+        lane_a_unavailable
+        or lane_b_unavailable
+        or report.lane_a_backend.endswith("Error")
+    )
     status = (
         "dry_run"
         if dry_run
-        else ("rollback_triggered" if report.rollback_trigger else "completed")
+        else (
+            "rollback_triggered"
+            if report.rollback_trigger
+            else (
+                "degraded_backend_unavailable"
+                if (lane_a_unavailable and report.scientist_verdict == "INCONCLUSIVE")
+                else "completed"
+            )
+        )
     )
 
     result: dict[str, Any] = {
@@ -1141,6 +1156,9 @@ def run_cycle(
         "harvest": harvest_result,
         "proposals_count": proposals_count,
         "status": status,
+        "lane_a_backend": report.lane_a_backend,
+        "lane_b_backend": report.lane_b_backend,
+        "degraded": degraded,
         "auto_merge": False,
         "report": report.to_dict(),
     }

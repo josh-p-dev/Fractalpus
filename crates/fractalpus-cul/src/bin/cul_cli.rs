@@ -155,8 +155,39 @@ fn is_version_request(args: &[String]) -> bool {
     }
 }
 
+fn is_help_request(args: &[String]) -> bool {
+    matches!(args.first().map(String::as_str), Some("--help" | "-h" | "help"))
+}
+
+fn help_text() -> &'static str {
+    "cul_cli 0.1.0 — Fractalpus CUL perception, topology, capture, desktop-matrix, and input CLI
+
+USAGE:
+    cul_cli <SUBCOMMAND> [OPTIONS]
+
+SUBCOMMANDS:
+    status          Check CUL runtime and kill-switch status
+    topology        Query display/monitor topology
+    capture         Capture a window surface (--hwnd owned-demo|<id>)
+    probe           Run semantic probe (--text <text> [--hwnd <id>] [--simulate])
+    operator        Run operator actions (--owned-window-demo)
+    kill-switch     Manage kill switch (status|engage|clear [--path <path>])
+    desktop-matrix  Desktop matrix ops (capabilities|proof|windows|watchable-inspect|watchable-move)
+    input           Send input action (--hwnd <id> --action <action> [options])
+    help            Print this help message
+
+OPTIONS:
+    -h, --help      Print help information and exit 0
+    -V, --version   Print version information (supports --json)
+    --json          Emit machine-readable JSON output"
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    if is_help_request(&args) {
+        println!("{}", help_text());
+        return ExitCode::SUCCESS;
+    }
     if is_version_request(&args) {
         let want_json = args.iter().any(|a| a == "--json");
         let windows_live = cfg!(all(windows, feature = "windows_live"));
@@ -4105,5 +4136,29 @@ mod tests {
         };
         assert_eq!(cmd_input(ks_cmd), ExitCode::from(2));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recognizes_help_flags_and_subcommand() {
+        assert!(is_help_request(&s(&["--help"])));
+        assert!(is_help_request(&s(&["-h"])));
+        assert!(is_help_request(&s(&["help"])));
+        assert!(!is_help_request(&s(&["status"])));
+        assert!(!is_help_request(&s(&[])));
+        let text = help_text();
+        for sub in [
+            "status",
+            "topology",
+            "capture",
+            "probe",
+            "operator",
+            "kill-switch",
+            "desktop-matrix",
+            "input",
+            "--help",
+            "--version",
+        ] {
+            assert!(text.contains(sub), "help text missing {sub}");
+        }
     }
 }

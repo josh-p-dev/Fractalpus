@@ -590,7 +590,48 @@ def test_heartbeat_comms_v2_router_hook_and_fallback(tmp_path: Path, monkeypatch
         assert len(rescue_actions) == 1
         return rescue_actions[0], ran_cmds
 
-    # 8a. Comms v2 router present and succeeds -> uses comms_v2 without bus send fallback
+    # 8a. Live Comms v2 send_comms_message present and succeeds -> uses comms_v2 without bus send fallback
+    comms_calls: list[dict[str, Any]] = []
+    live_router = types.ModuleType("fractalpus.comms.router")
+
+    def _fake_send_comms_message(to: str, kind: str, **kwargs: Any) -> dict[str, Any]:
+        comms_calls.append({"to": to, "kind": kind, **kwargs})
+        return {"ok": True, "delivery_state": "pushed_live", "pushed_count": 1}
+
+    live_router.send_comms_message = _fake_send_comms_message  # type: ignore[attr-defined]
+    action_live, cmds_live = _run_escalation_scenario(
+        tmp_path / "case_live_comms", router_module=live_router
+    )
+    esc_live = action_live["parent_push_escalation"]
+    assert esc_live["dispatched"] is True
+    assert esc_live["transport"] == "comms_v2"
+    assert esc_live["returncode"] == 0
+    assert len(comms_calls) == 1
+    assert comms_calls[0]["to"] == "cid-parent-l1"
+    assert comms_calls[0]["kind"] == "HEARTBEAT_ALERT"
+    assert comms_calls[0]["sender_cid"] == "cid-child-1"
+    assert comms_calls[0]["sender_role"] == "heartbeat_supervisor"
+    assert comms_calls[0]["payload"]["child_cid"] == "cid-child-1"
+    assert not any(
+        cmd[:3] == ["fractalpus", "bus", "send"] and "cid-parent-l1" in cmd for cmd in cmds_live
+    )
+
+    # 8b. Live send_comms_message returns ok=False -> fails open to fractalpus bus send
+    non_ok_router = types.ModuleType("fractalpus.comms.router")
+    non_ok_router.send_comms_message = lambda *_a, **_kw: {"ok": False, "error": "down"}  # type: ignore[attr-defined]
+    action_non_ok, cmds_non_ok = _run_escalation_scenario(
+        tmp_path / "case_non_ok", router_module=non_ok_router
+    )
+    esc_non_ok = action_non_ok["parent_push_escalation"]
+    assert esc_non_ok["dispatched"] is True
+    assert esc_non_ok["transport"] == "bus_send"
+    assert esc_non_ok["returncode"] == 0
+    assert any(
+        cmd[:3] == ["fractalpus", "bus", "send"] and "cid-parent-l1" in cmd
+        for cmd in cmds_non_ok
+    )
+
+    # 8c. Legacy send_envelope-only stub present -> uses comms_v2 without bus send fallback
     envelopes: list[dict[str, Any]] = []
     fake_router = types.ModuleType("fractalpus.comms.router")
     fake_router.send_envelope = lambda **kwargs: envelopes.append(kwargs)  # type: ignore[attr-defined]
@@ -607,7 +648,7 @@ def test_heartbeat_comms_v2_router_hook_and_fallback(tmp_path: Path, monkeypatch
         cmd[:3] == ["fractalpus", "bus", "send"] and "cid-parent-l1" in cmd for cmd in cmds_ok
     )
 
-    # 8b. Comms v2 router missing -> falls back cleanly to fractalpus bus send
+    # 8d. Comms v2 router missing -> falls back cleanly to fractalpus bus send
     action_missing, cmds_missing = _run_escalation_scenario(
         tmp_path / "case_missing", router_module=None
     )
@@ -620,13 +661,13 @@ def test_heartbeat_comms_v2_router_hook_and_fallback(tmp_path: Path, monkeypatch
         for cmd in cmds_missing
     )
 
-    # 8c. Comms v2 router raises -> fails open and falls back cleanly to fractalpus bus send
+    # 8e. Comms v2 router raises -> fails open and falls back cleanly to fractalpus bus send
     failing_router = types.ModuleType("fractalpus.comms.router")
 
-    def _boom(**_kwargs: Any) -> None:
+    def _boom(*_args: Any, **_kwargs: Any) -> None:
         raise RuntimeError("comms router unavailable")
 
-    failing_router.send_envelope = _boom  # type: ignore[attr-defined]
+    failing_router.send_comms_message = _boom  # type: ignore[attr-defined]
     action_err, cmds_err = _run_escalation_scenario(
         tmp_path / "case_err", router_module=failing_router
     )

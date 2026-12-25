@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Any
 
@@ -14,8 +15,41 @@ from ._common import (
     _l3_level_from_shared,
     _make_level,
     _rollup_organ,
-    _syntax_check_file,
 )
+
+
+def _run_specialization_runtime_smoke() -> tuple[bool, str, dict[str, Any]]:
+    """Execute a real zero-flag specialization_selector runtime smoke check."""
+    t0 = time.perf_counter()
+    try:
+        from fractalpus.specialization_selector import (
+            infer_task_family,
+            list_builtin_archetypes,
+        )
+    except Exception as exc:
+        return False, f"Failed to import fractalpus.specialization_selector: {exc}", {"error": str(exc)}
+
+    try:
+        archetypes = list_builtin_archetypes()
+        family = infer_task_family("fix python test failure")
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        ok = len(archetypes) >= 1 and isinstance(family, str) and bool(family)
+        evidence: dict[str, Any] = {
+            "runtime_smoke": "specialization_selector.list_builtin_archetypes + infer_task_family",
+            "builtin_archetypes_count": len(archetypes),
+            "inferred_task_family": family,
+            "elapsed_ms": elapsed_ms,
+        }
+        if not ok:
+            return False, "specialization_selector runtime smoke assertions failed.", evidence
+        return (
+            True,
+            f"specialization_selector zero-flag runtime smoke passed ({len(archetypes)} archetypes, family={family!r} in {elapsed_ms}ms).",
+            evidence,
+        )
+    except Exception as exc:
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return False, f"specialization_selector runtime smoke raised {type(exc).__name__}: {exc}", {"error": str(exc), "elapsed_ms": elapsed_ms}
 
 
 def _find_bus_cells_dir(repo_root: Path, package_root: Path, bus_path: Path | None) -> Path | None:
@@ -82,10 +116,10 @@ def audit_specialization_overlays(ctx: OrganProbeContext) -> dict[str, Any]:
             {},
         )
     else:
-        ok, err = _syntax_check_file(sel_path)
-        if not ok:
+        smoke_ok, smoke_msg, smoke_ev = _run_specialization_runtime_smoke()
+        if not smoke_ok:
             l2_verdict = "HALF_WIRED"
-            l2 = _make_level("fail", f"specialization_selector.py syntax error: {err}", {})
+            l2 = _make_level("fail", smoke_msg, smoke_ev)
         else:
             scan_targets: list[tuple[str, Path]] = []
             if bus_path is not None:
@@ -108,8 +142,9 @@ def audit_specialization_overlays(ctx: OrganProbeContext) -> dict[str, Any]:
             if referenced_files:
                 l2 = _make_level(
                     "pass",
-                    f"specialization_selector.py compiles and is wired into {', '.join(referenced_files)}.",
+                    f"{smoke_msg} Wired into {', '.join(referenced_files)}.",
                     {
+                        **smoke_ev,
                         "referenced_in_org_bus": True,
                         "referenced_files": referenced_files,
                     },
@@ -119,14 +154,14 @@ def audit_specialization_overlays(ctx: OrganProbeContext) -> dict[str, Any]:
                 l2 = _make_level(
                     "fail",
                     f"Could not read org_bus / bus_cells source(s): {'; '.join(read_errors)}",
-                    {"referenced_in_org_bus": False, "referenced_files": []},
+                    {**smoke_ev, "referenced_in_org_bus": False, "referenced_files": []},
                 )
             else:
                 l2_verdict = "HALF_WIRED"
                 l2 = _make_level(
                     "fail",
                     "specialization_selector is not referenced in scripts/org_bus.py or fractalpus/bus_cells/*.py default launch path.",
-                    {"referenced_in_org_bus": False, "referenced_files": []},
+                    {**smoke_ev, "referenced_in_org_bus": False, "referenced_files": []},
                 )
 
     l3 = _l3_level_from_shared(init_res)

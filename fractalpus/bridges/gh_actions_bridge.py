@@ -6,6 +6,7 @@ with deterministic output, YAML sanity validation, and zero embedded secrets.
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,11 +16,138 @@ DEFAULT_WORKFLOW_REL_PATH = ".github/workflows/fractalpus-guard.yml"
 
 _RAW_SECRET_PATTERNS = (
     re.compile(r"AIza[0-9A-Za-z\-_]{35}"),
-    re.compile(r"sk-[A-Za-z0-9]{20,}"),
-    re.compile(r"ghp_[A-Za-z0-9]{36}"),
+    re.compile(r"sk-[A-Za-z0-9_\-]{20,}"),
+    re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"),
     re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"AKIA[0-9A-Z]{16}"),
     re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
 )
+
+_SAFE_PYTHON_VERSION_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)*(?:-[A-Za-z0-9.]+)?$")
+_SAFE_INSTALL_SPEC_RE = re.compile(r"^[A-Za-z0-9._\-\[\],=<>!~+@:/]+$")
+_WIN_DRIVE_RELATIVE_RE = re.compile(r"^[A-Za-z]:(?![\\/])")
+_YAML_MAPPING_RE = re.compile(r"^(?:[A-Za-z0-9_.\-]+|\"[^\"]+\"|'[^']+'):(?:\s+(.*)|\s*)$")
+_YAML_BLOCK_SCALAR_RE = re.compile(r"^[|>][+-]?$")
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _validate_yaml_structure_stdlib(content: str) -> list[str]:
+    """Pure-stdlib YAML structural validator catching injected/mis-indented lines."""
+    errors: list[str] = []
+    for lineno, ch_line in enumerate(content.splitlines(), start=1):
+        for ch in ch_line:
+            code = ord(ch)
+            if ch != "\t" and (code < 0x20 or code == 0x7F):
+                errors.append(f"Line {lineno}: contains forbidden ASCII control character (0x{code:02x}).")
+                break
+
+    indent_stack: list[int] = [0]
+    block_indent: int | None = None
+    prev_was_scalar_mapping = False
+    prev_indent = 0
+
+    for lineno, raw_line in enumerate(content.splitlines(), start=1):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "\t" in raw_line[: len(raw_line) - len(raw_line.lstrip())]:
+            continue
+
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+
+        if block_indent is not None:
+            if indent > block_indent:
+                continue
+            block_indent = None
+
+        if prev_was_scalar_mapping and indent > prev_indent:
+            errors.append(f"Line {lineno}: unexpected indentation under scalar mapping.")
+            continue
+
+        if indent > indent_stack[-1]:
+            indent_stack.append(indent)
+        elif indent < indent_stack[-1]:
+            while indent_stack and indent_stack[-1] > indent:
+                indent_stack.pop()
+            if not indent_stack or indent_stack[-1] != indent:
+                errors.append(f"Line {lineno}: mis-indented YAML line (indent={indent}).")
+                continue
+
+        if stripped.startswith("- ") or stripped == "-":
+            if indent == 0:
+                errors.append(f"Line {lineno}: invalid top-level list item.")
+                continue
+            item_body = stripped[2:].strip() if stripped.startswith("- ") else ""
+            item_indent = indent + 2
+            if not item_body:
+                prev_was_scalar_mapping = False
+                prev_indent = indent
+                continue
+            m_item = _YAML_MAPPING_RE.match(item_body)
+            if m_item:
+                val = (m_item.group(1) or "").strip()
+                if _YAML_BLOCK_SCALAR_RE.match(val):
+                    block_indent = indent
+                    prev_was_scalar_mapping = False
+                elif val == "":
+                    prev_was_scalar_mapping = False
+                else:
+                    prev_was_scalar_mapping = True
+                    prev_indent = item_indent
+                if indent_stack[-1] < item_indent:
+                    indent_stack.append(item_indent)
+            else:
+                prev_was_scalar_mapping = True
+                prev_indent = item_indent
+            continue
+
+        m_map = _YAML_MAPPING_RE.match(stripped)
+        if m_map:
+            val = (m_map.group(1) or "").strip()
+            if _YAML_BLOCK_SCALAR_RE.match(val):
+                block_indent = indent
+                prev_was_scalar_mapping = False
+            elif val == "":
+                prev_was_scalar_mapping = False
+            else:
+                prev_was_scalar_mapping = True
+                prev_indent = indent
+            continue
+
+        if indent == 0:
+            errors.append(f"Line {lineno}: invalid top-level YAML entry.")
+        else:
+            errors.append(f"Line {lineno}: unexpected non-mapping YAML line.")
+
+    return errors
+
+
+def _validate_workflow_config(cfg: WorkflowGenConfig) -> None:
+    if _has_control_chars(cfg.workflow_name):
+        raise ValueError("workflow_name must not contain newlines or null bytes.")
+    if not cfg.workflow_name.strip():
+        raise ValueError("workflow_name must not be empty.")
+    if _has_control_chars(cfg.python_version) or not _SAFE_PYTHON_VERSION_RE.match(cfg.python_version):
+        raise ValueError(f"Invalid python_version for workflow YAML: {cfg.python_version!r}.")
+    if _has_control_chars(cfg.install_spec) or not _SAFE_INSTALL_SPEC_RE.match(cfg.install_spec):
+        raise ValueError(f"Invalid install_spec for workflow YAML: {cfg.install_spec!r}.")
+    for stack in cfg.stacks:
+        if _has_control_chars(str(stack)):
+            raise ValueError(f"Stack entry must not contain newlines or null bytes: {stack!r}.")
+
+
+def _format_yaml_scalar(value: str) -> str:
+    """Quote a YAML scalar only when needed to prevent YAML syntax breakage."""
+    needs_quote = (
+        ": " in value
+        or value.endswith(":")
+        or " #" in value
+        or value.startswith(("#", '"', "'", "[", "]", "{", "}", "!", "*", "|", ">", "%", "@", "`"))
+    )
+    return json.dumps(value) if needs_quote else value
 
 
 @dataclass(frozen=True)
@@ -37,11 +165,12 @@ class WorkflowGenConfig:
 def generate_gh_actions_workflow(config: WorkflowGenConfig | None = None) -> str:
     """Generate a deterministic, ready-to-drop-in GitHub Actions YAML workflow."""
     cfg = config or WorkflowGenConfig()
+    _validate_workflow_config(cfg)
     strict_flag = " --strict" if cfg.fail_on_warn else ""
     stacks_comment = ", ".join(cfg.stacks) if cfg.stacks else "python"
 
     lines: list[str] = [
-        f"name: {cfg.workflow_name}",
+        f"name: {_format_yaml_scalar(cfg.workflow_name)}",
         "",
         f"# Generated by Fractalpus GitHub Actions Bridge (stacks: {stacks_comment})",
         "on:",
@@ -187,6 +316,8 @@ def validate_workflow_yaml(content: str) -> dict[str, Any]:
         if pattern.search(content):
             errors.append("Detected potential raw secret literal in workflow YAML.")
 
+    errors.extend(_validate_yaml_structure_stdlib(content))
+
     # Optional PyYAML parse if installed, without requiring it.
     parsed_with_pyyaml = False
     try:
@@ -216,9 +347,23 @@ def write_gh_actions_workflow(
 ) -> dict[str, Any]:
     """Generate, validate, and write the GitHub Actions workflow to disk."""
     root = Path(repo_root).resolve()
-    target = Path(out_path) if out_path is not None else (root / DEFAULT_WORKFLOW_REL_PATH)
-    if not target.is_absolute():
-        target = (root / target).resolve()
+    if out_path is None:
+        target = (root / DEFAULT_WORKFLOW_REL_PATH).resolve()
+    else:
+        raw_out = str(out_path)
+        if "\x00" in raw_out:
+            raise ValueError("Invalid out_path: null byte rejected.")
+        if _WIN_DRIVE_RELATIVE_RE.match(raw_out):
+            raise ValueError(f"Invalid out_path: drive-relative path rejected '{raw_out}'.")
+        cand = Path(raw_out)
+        target = cand.resolve() if cand.is_absolute() else (root / cand).resolve()
+
+    try:
+        target.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(
+            f"Path traversal rejected: '{target}' escapes repository root '{root}'."
+        ) from exc
 
     content = generate_gh_actions_workflow(config)
     validation = validate_workflow_yaml(content)

@@ -62,13 +62,13 @@ try:
 except ImportError:
     _bootstrap_cli_cells_packages()
 
-from fractalpus.commands.cli_cells import (
+from fractalpus.commands.cli_cells import (  # noqa: E402
     dispatch_cli_cells_passthrough,
     register_all_cli_cells,
     resolve_cli_cell_attr,
 )
-from fractalpus.commands.cli_cells._shared import (
-    find_plugin_root,
+from fractalpus.commands.cli_cells._shared import (  # noqa: E402
+    find_plugin_root,  # noqa: F401
     get_plugin_version,
     set_cli_module,
 )
@@ -79,17 +79,27 @@ set_cli_module(sys.modules[__name__])
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    try:
+        from fractalpus.commands.domain_router import (
+            UnifiedHelpArgumentParser,
+            enrich_domain_subparsers,
+        )
+    except ImportError:
+        UnifiedHelpArgumentParser = argparse.ArgumentParser  # type: ignore[misc,assignment]
+        enrich_domain_subparsers = None
+
+    parser = UnifiedHelpArgumentParser(
         prog="fractalpus",
         description="Universal multi-level agent org OS & single-file model-tier CLI.",
     )
+    parser._is_root_parser = True
     parser.add_argument(
         "-V",
         "--version",
         action="version",
         version=f"%(prog)s {get_plugin_version()}",
     )
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command", required=True, metavar="<command>")
     cell_registered_cmds: set[str] = set()
     try:
         import fractalpus.commands as _cmds_pkg
@@ -112,10 +122,12 @@ def build_parser() -> argparse.ArgumentParser:
         cell_registered_cmds = set()
 
     register_all_cli_cells(sub, skip_cmds=cell_registered_cmds)
+    if callable(enrich_domain_subparsers):
+        enrich_domain_subparsers(parser)
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, _domain_resolved: bool = False) -> int:
     set_cli_module(sys.modules[__name__])
     try:
         from fractalpus.commands._shared import set_cli_module as _set_cmd_cli_module
@@ -125,6 +137,37 @@ def main(argv: list[str] | None = None) -> int:
         pass
 
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+
+    if not _domain_resolved:
+        try:
+            from fractalpus.commands.domain_router import (
+                dispatch_stack_profile,
+                format_root_help,
+                is_root_help_request,
+                maybe_emit_deprecation_hint,
+                resolve_domain_argv,
+            )
+        except ImportError:
+            dispatch_stack_profile = None
+            format_root_help = None
+            is_root_help_request = None
+            maybe_emit_deprecation_hint = None
+            resolve_domain_argv = None
+
+        if callable(is_root_help_request) and callable(format_root_help):
+            is_help, show_all = is_root_help_request(raw_argv)
+            if is_help:
+                sys.stdout.write(format_root_help(show_all=show_all))
+                return 0
+
+        if callable(resolve_domain_argv):
+            raw_argv, legacy_hint = resolve_domain_argv(raw_argv)
+            if callable(maybe_emit_deprecation_hint):
+                maybe_emit_deprecation_hint(legacy_hint)
+
+        if raw_argv and raw_argv[0] == "stack-profile" and callable(dispatch_stack_profile):
+            return int(dispatch_stack_profile(raw_argv[1:]))
+
     if raw_argv and raw_argv[0] == "init-org":
         raw_argv[0] = "init"
 

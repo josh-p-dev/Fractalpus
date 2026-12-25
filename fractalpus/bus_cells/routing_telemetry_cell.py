@@ -1,7 +1,9 @@
 """RSI enrichment, routing telemetry, and specialization recording cell."""
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
+import json
 import pathlib
 from typing import Any
 import uuid
@@ -16,8 +18,23 @@ from ._shared import (
     _rsi_enrich_launch_brief as _FALLBACK_RSI_ENRICH_LAUNCH_BRIEF,
     emit_routing_decision_receipt as _FALLBACK_EMIT_ROUTING_DECISION_RECEIPT,
     emit_tier_outcome_entry as _FALLBACK_EMIT_TIER_OUTCOME_ENTRY,
+    record_degraded_organ,
     select_specialist as _FALLBACK_SELECT_SPECIALIST,
 )
+
+try:
+    from fractalpus.economics.cage_cal import (
+        CommunicationEdge as _CageCommunicationEdge,
+        VoterRecord as _CageVoterRecord,
+        debias_communication_graph as _debias_communication_graph,
+        evaluate_apsm_round as _evaluate_apsm_round,
+    )
+except Exception as _exc:
+    record_degraded_organ("cage_cal", _exc, context="routing_telemetry_cell.import", emit_stderr=False)
+    _CageCommunicationEdge = None  # type: ignore[assignment]
+    _CageVoterRecord = None  # type: ignore[assignment]
+    _debias_communication_graph = None  # type: ignore[assignment]
+    _evaluate_apsm_round = None  # type: ignore[assignment]
 
 
 def _norm_role(role: str) -> str:
@@ -58,7 +75,8 @@ def _enrich_brief_with_rsi(
             brief_text=brief_text,
             wave_id=wave_id,
         )
-    except Exception:
+    except Exception as exc:
+        record_degraded_organ("rsi_consult", exc, context=f"_enrich_brief_with_rsi:{slot}", ops_dir=target_ops)
         return brief_text
 
 
@@ -78,6 +96,7 @@ def _emit_launch_routing_receipt(
     reason_codes: list[str] | None = None,
     jev_signals: dict[str, Any] | None = None,
     candidates: list[dict[str, Any]] | None = None,
+    dispatch_policy: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Fail-open emit RoutingDecisionReceiptV1 to <ops_dir>/routing_ledger.jsonl."""
     receipt_cls = _ob_attr("RoutingDecisionReceiptV1", _FALLBACK_ROUTING_DECISION_RECEIPT_V1)
@@ -87,6 +106,17 @@ def _emit_launch_routing_receipt(
     if ops_dir is None or not ops_dir.exists():
         return None
     try:
+        eff_jev_signals = dict(jev_signals or {})
+        eff_gear = str(active_gear or "cruise")
+        if isinstance(dispatch_policy, Mapping):
+            tb = dispatch_policy.get("thompson_bandit")
+            if isinstance(tb, Mapping):
+                eff_jev_signals["thompson_bandit"] = dict(tb)
+                if tb.get("selected_gear"):
+                    eff_gear = str(tb["selected_gear"])
+            pb = dispatch_policy.get("pareto_bandit")
+            if isinstance(pb, Mapping):
+                eff_jev_signals["pareto_bandit"] = dict(pb)
         receipt = receipt_cls(
             schema_version="1.0",
             receipt_id=f"rdr-{uuid.uuid4().hex[:16]}",
@@ -100,8 +130,8 @@ def _emit_launch_routing_receipt(
                 "role": str(role or ""),
                 "tags": [str(t) for t in tags if str(t).strip()],
             },
-            active_gear=str(active_gear or "cruise"),
-            jev_signals=dict(jev_signals or {}),
+            active_gear=eff_gear,
+            jev_signals=eff_jev_signals,
             candidates=list(candidates or []),
             selected={
                 "model": str(model or ""),
@@ -114,7 +144,125 @@ def _emit_launch_routing_receipt(
         )
         ledger_path = ops_dir / "routing_ledger.jsonl"
         return emit_fn(ledger_path, receipt)
-    except Exception:
+    except Exception as exc:
+        record_degraded_organ("routing_ledger", exc, context=f"_emit_launch_routing_receipt:{slot}", ops_dir=ops_dir)
+        return None
+
+
+def record_cage_cal_quorum_telemetry(
+    *,
+    ops_dir: pathlib.Path | None,
+    voters: Sequence[Any],
+    edges: Sequence[Any] = (),
+    outcome_choice: str | None = None,
+    audit_propensity: float = 1.0,
+    conversation_id: str = "",
+    slot: str = "",
+    use_jev: bool = False,
+) -> dict[str, Any] | None:
+    """Fail-open CAGE-Cal quorum debiasing + APSM audit telemetry persisted to .ops/routing/cage_cal_ledger.jsonl."""
+    if _debias_communication_graph is None or _CageVoterRecord is None:
+        return None
+    if not voters:
+        return None
+    try:
+        voter_records: list[Any] = []
+        for raw_v in voters:
+            if isinstance(raw_v, _CageVoterRecord):
+                voter_records.append(raw_v)
+            elif isinstance(raw_v, Mapping):
+                voter_records.append(
+                    _CageVoterRecord(
+                        voter_id=str(raw_v["voter_id"]),
+                        pre_vote=str(raw_v["pre_vote"]),
+                        pre_confidence=float(raw_v.get("pre_confidence", 0.5)),
+                        post_vote=str(raw_v.get("post_vote", raw_v["pre_vote"])),
+                        post_confidence=float(raw_v.get("post_confidence", raw_v.get("pre_confidence", 0.5))),
+                        model_family=str(raw_v.get("model_family", "default")),
+                        rationale=str(raw_v.get("rationale", "")),
+                        evidence_refs=tuple(str(r) for r in (raw_v.get("evidence_refs") or ())),
+                    )
+                )
+        if not voter_records:
+            return None
+
+        edge_records: list[Any] = []
+        if _CageCommunicationEdge is not None:
+            for raw_e in edges or ():
+                if isinstance(raw_e, _CageCommunicationEdge):
+                    edge_records.append(raw_e)
+                elif isinstance(raw_e, Mapping):
+                    edge_records.append(
+                        _CageCommunicationEdge(
+                            speaker=str(raw_e["speaker"]),
+                            listener=str(raw_e["listener"]),
+                            influence_weight=float(raw_e.get("influence_weight", 1.0)),
+                            evidence_refs=tuple(str(r) for r in (raw_e.get("evidence_refs") or ())),
+                            message=str(raw_e.get("message", "")),
+                        )
+                    )
+
+        debiased = _debias_communication_graph(voter_records, edge_records, use_jev=use_jev)
+        receipt: dict[str, Any] = {
+            "schema_version": "1.0",
+            "utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "conversation_id": str(conversation_id or ""),
+            "slot": str(slot or ""),
+            "voter_count": len(voter_records),
+            "edge_count": len(edge_records),
+            "raw_post_winner": debiased.raw_post_winner,
+            "debiased_winner": debiased.debiased_winner,
+            "sycophancy_alert": bool(debiased.sycophancy_alert),
+            "flip_cascade_ratio": round(float(debiased.flip_cascade_ratio), 6),
+            "effective_independent_voters": round(float(debiased.effective_independent_voters), 6),
+            "sycophantic_voters": list(debiased.sycophantic_voters),
+            "evidence_backed_flips": list(debiased.evidence_backed_flips),
+            "calibrated_probabilities": {
+                str(k): round(float(v), 6) for k, v in debiased.calibrated_probabilities.items()
+            },
+            "jev_rationale_used": bool(debiased.jev_rationale_used),
+            "jev_cost_usd": float(debiased.jev_cost_usd),
+        }
+
+        if outcome_choice and _evaluate_apsm_round is not None:
+            apsm = _evaluate_apsm_round(
+                voter_records,
+                str(outcome_choice),
+                audit_propensity=float(audit_propensity),
+                weights=debiased.voter_weights,
+            )
+            receipt["apsm"] = {
+                "audited_outcome": apsm.audited_outcome,
+                "collective_utility": float(apsm.collective_utility),
+                "ipw_brier": round(float(apsm.ipw_brier.ipw_brier), 6),
+                "hajek_ipw_brier": round(float(apsm.ipw_brier.hajek_ipw_brier), 6),
+                "audited_count": int(apsm.ipw_brier.audited_count),
+                "pivot_scores": {
+                    vid: {
+                        "marginal_utility": float(ps.marginal_utility),
+                        "clarke_payment": float(ps.clarke_payment),
+                        "brier_loss": float(ps.brier_loss),
+                        "was_pivotal": bool(ps.was_pivotal),
+                    }
+                    for vid, ps in apsm.pivot_scores.items()
+                },
+            }
+
+        if ops_dir is not None and pathlib.Path(ops_dir).is_dir():
+            routing_dir = pathlib.Path(ops_dir) / "routing"
+            routing_dir.mkdir(parents=True, exist_ok=True)
+            ledger_path = routing_dir / "cage_cal_ledger.jsonl"
+            line = json.dumps(receipt, ensure_ascii=False, separators=(",", ":")) + "\n"
+            with ledger_path.open("a", encoding="utf-8") as fh:
+                fh.write(line)
+        return receipt
+    except Exception as exc:
+        record_degraded_organ(
+            "cage_cal",
+            exc,
+            context=f"record_cage_cal_quorum_telemetry:{slot or conversation_id}",
+            ops_dir=ops_dir,
+        )
         return None
 
 
@@ -163,7 +311,8 @@ def _emit_retire_tier_outcome(
         )
         outcomes_path = ops_dir / "tier_outcomes.jsonl"
         return emit_fn(outcomes_path, entry)
-    except Exception:
+    except Exception as exc:
+        record_degraded_organ("tier_outcomes", exc, context=f"_emit_retire_tier_outcome:{conversation_id}", ops_dir=ops_dir)
         return None
 
 
@@ -191,7 +340,8 @@ def _record_launch_specialization(
         store = store_cls(ops_dir / "specialization")
         try:
             scorecards = store.load_scorecards()
-        except Exception:
+        except Exception as exc:
+            record_degraded_organ("specialization_store", exc, context="load_scorecards", ops_dir=ops_dir, emit_stderr=False)
             scorecards = None
         norm_role = _norm_role(role)
         candidates = [
@@ -231,7 +381,8 @@ def _record_launch_specialization(
             "outcome_link_id": str(receipt.outcome_link_id),
             "selection_chosen_role": str(receipt.chosen_role),
         }
-    except Exception:
+    except Exception as exc:
+        record_degraded_organ("specialization_selector", exc, context=f"_record_launch_specialization:{conversation_id}", ops_dir=ops_dir)
         return {}
 
 
@@ -279,5 +430,6 @@ def _record_role_outcome_event(
         )
         store.ingest_outcome_event(event)
         return True
-    except Exception:
+    except Exception as exc:
+        record_degraded_organ("specialization_store", exc, context=f"_record_role_outcome_event:{conversation_id}", ops_dir=ops_dir)
         return False

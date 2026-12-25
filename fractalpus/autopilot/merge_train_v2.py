@@ -70,13 +70,21 @@ def _evaluate_semantic_gate_verdict(res: Any) -> tuple[bool, str]:
         for key in ("ok", "passed", "approved"):
             if key in res:
                 allowed = bool(res[key])
-                reason = str(res.get("reason") or res.get("detail") or "")
+                reason = str(
+                    res.get("reason")
+                    or res.get("detail")
+                    or ("" if allowed else res.get("verdict") or "")
+                )
                 return allowed, reason
         return bool(res), "" if res else "empty_verdict"
     for attr in ("ok", "passed", "approved"):
         if hasattr(res, attr):
             allowed = bool(getattr(res, attr))
-            reason = str(getattr(res, "reason", "") or getattr(res, "detail", "") or "")
+            reason = str(
+                getattr(res, "reason", "")
+                or getattr(res, "detail", "")
+                or ("" if allowed else getattr(res, "verdict", "") or "")
+            )
             return allowed, reason
     allowed = bool(res)
     return allowed, "" if allowed else "falsy_verdict"
@@ -92,14 +100,17 @@ def _run_optional_semantic_gate(
     except ImportError:
         return True, ""
     try:
-        res = verify_ast_merge(
-            pr_number=pr_ev.pr_number,
-            head_ref=pr_ev.head_ref,
-            files=list(pr_ev.files),
-            repo_dir=repo_dir,
-        )
+        res = verify_ast_merge(repo_dir, list(pr_ev.files))
     except TypeError:
-        res = verify_ast_merge(pr_ev)
+        try:
+            res = verify_ast_merge(
+                pr_number=pr_ev.pr_number,
+                head_ref=pr_ev.head_ref,
+                files=list(pr_ev.files),
+                repo_dir=repo_dir,
+            )
+        except TypeError:
+            res = verify_ast_merge(pr_ev)
     return _evaluate_semantic_gate_verdict(res)
 
 

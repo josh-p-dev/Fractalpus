@@ -23,7 +23,7 @@ DAGs (no G9 timer triggers), and executes them through a 3-tier runtime:
 
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 import copy
 from dataclasses import dataclass, field
@@ -32,6 +32,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import tempfile
 import time
 from typing import Any
@@ -56,7 +57,6 @@ from fractalpus.smartscripts.dag import (
     PLAN_SCHEMA_VERSION,
     DagNode,
     DagPlan,
-    canonical_hash,
     canonical_json_dumps,
     compile_dag,
     lift_plan,
@@ -87,6 +87,7 @@ from fractalpus.smartscripts.subplaybook import (
 )
 from fractalpus.smartscripts.trajectory_cerebellum import (
     DEFAULT_SLA_MS,
+    LOCAL_ANCHOR_RING_RESOLVER_KIND,
     ActionTrajectory,
     BrowserAnchor,
     CerebellumError,
@@ -104,11 +105,14 @@ from fractalpus.smartscripts.trajectory_cerebellum import (
     TrajectoryCluster,
     TrajectoryStep,
     _analyze_cluster_parametrization,
+    _evaluate_step_postconditions,
     cluster_trajectories,
     compute_trajectory_fingerprint,
     detect_step_drift,
     is_tier_b_blocked_step,
     normalize_trajectory,
+    populate_desktop_anchor_ring,
+    resolve_local_anchor_ring_drift,
 )
 
 __all__ = [
@@ -124,6 +128,12 @@ __all__ = [
     "SubPlaybookCycleError",
     "OutcomeLabel",
     "FactoredSubPlaybook",
+    "DemotionMatch",
+    "DemotionRule",
+    "DemotionReport",
+    "ActionSpaceDemotionCompiler",
+    "DEFAULT_DEMOTION_RULES",
+    "demote_gui_trajectory",
     "CompiledCerebellumDag",
     "CerebellumCompileReport",
     "CerebellumReplayReceipt",
@@ -443,8 +453,8 @@ def _build_dag_plan_dict(
                 "modality": step.modality,
                 "action": step.action,
                 "step_index": idx,
-                "effect_class": "pure" if step.modality == "cli" else "ui",
-                "idempotent": step.modality == "cli",
+                "effect_class": "pure" if step.modality in {"cli", "fs"} else "ui",
+                "idempotent": step.modality == "cli" or (step.modality == "fs" and step.action != "fs_write"),
                 "step": step.to_dict(),
             }
             if step.cli_anchor is not None and step.cli_anchor.argv:
@@ -535,6 +545,72 @@ def _normalize_outcome_labels(
     return load_outcome_labels(outcome_labels)
 
 
+def _auto_populate_step_anchor_ring(
+    step: TrajectoryStep,
+    raw_step: Mapping[str, Any] | None = None,
+) -> None:
+    """Automatically populate multi-scale visual-anchor rings from frame/context metadata.
+
+    Strips transient raw frame bytes from ``step.metadata`` so compiled DAGs
+    never retain raw screenshots (Hard Privacy Rail).
+    """
+    meta = step.metadata if isinstance(step.metadata, dict) else {}
+    src = raw_step if isinstance(raw_step, Mapping) else {}
+
+    frame_rgb = src.get("frame_rgb") if src.get("frame_rgb") is not None else meta.get("frame_rgb")
+    image_bytes = (
+        src.get("image_bytes")
+        or src.get("frame_bytes")
+        or src.get("screenshot_bytes")
+        or meta.get("image_bytes")
+        or meta.get("frame_bytes")
+        or meta.get("screenshot_bytes")
+    )
+    bbox = (
+        src.get("target_bbox")
+        or src.get("bbox")
+        or meta.get("target_bbox")
+        or meta.get("bbox")
+    )
+    siblings = (
+        src.get("siblings")
+        if src.get("siblings") is not None
+        else meta.get("siblings")
+    )
+    ring_meta = src.get("anchor_ring") if isinstance(src.get("anchor_ring"), Mapping) else meta.get("anchor_ring")
+
+    if step.modality == "desktop" and not step.sensitive_redacted:
+        if step.desktop_anchor is None:
+            step.desktop_anchor = DesktopAnchor()
+        anchor = step.desktop_anchor
+        if isinstance(ring_meta, Mapping):
+            if not anchor.inner_ring_dhash and ring_meta.get("inner_ring_dhash"):
+                anchor.inner_ring_dhash = str(ring_meta["inner_ring_dhash"])
+            if not anchor.outer_ring_dhash and ring_meta.get("outer_ring_dhash"):
+                anchor.outer_ring_dhash = str(ring_meta["outer_ring_dhash"])
+            if not anchor.pixel_hash_anchor and anchor.inner_ring_dhash:
+                anchor.pixel_hash_anchor = anchor.inner_ring_dhash
+            if anchor.roi_norm_milli is None and isinstance(ring_meta.get("roi_norm_milli"), (list, tuple)):
+                raw_roi = ring_meta["roi_norm_milli"]
+                if len(raw_roi) == 4:
+                    anchor.roi_norm_milli = (int(raw_roi[0]), int(raw_roi[1]), int(raw_roi[2]), int(raw_roi[3]))
+            if not anchor.sibling_offsets and isinstance(ring_meta.get("sibling_offsets"), (list, tuple)):
+                anchor.sibling_offsets = list(ring_meta["sibling_offsets"])
+        if frame_rgb is not None or isinstance(image_bytes, (bytes, bytearray)):
+            populate_desktop_anchor_ring(
+                anchor,
+                bbox=bbox if isinstance(bbox, (list, tuple)) and len(bbox) == 4 else None,
+                frame_rgb=frame_rgb if isinstance(frame_rgb, (tuple, list)) and len(frame_rgb) == 3 else None,
+                image_bytes=bytes(image_bytes) if isinstance(image_bytes, (bytes, bytearray)) else None,
+                siblings=siblings if isinstance(siblings, (list, tuple)) else None,
+            )
+
+    # Hard Privacy Rail: never persist transient raw frames in compiled metadata.
+    if isinstance(step.metadata, dict):
+        for transient_key in ("frame_rgb", "image_bytes", "frame_bytes", "screenshot_bytes"):
+            step.metadata.pop(transient_key, None)
+
+
 def _extract_step_from_ghost_dict(raw_step: Mapping[str, Any], idx: int) -> tuple[TrajectoryStep, bool]:
     """Convert a raw GhostTraceV2 step mapping into ``(TrajectoryStep, succeeded)``."""
     raw_status = str(raw_step.get("status", "SUCCEEDED")).strip().lower()
@@ -571,6 +647,10 @@ def _extract_step_from_ghost_dict(raw_step: Mapping[str, Any], idx: int) -> tupl
             uia_control_type=str(raw_step.get("uia_control_type", "")),
             uia_path=[str(p) for p in (raw_step.get("uia_path") or [])],
             pixel_hash_anchor=str(raw_step.get("pixel_hash_anchor", "")),
+            roi_norm_milli=raw_step.get("roi_norm_milli"),
+            inner_ring_dhash=str(raw_step.get("inner_ring_dhash", "")),
+            outer_ring_dhash=str(raw_step.get("outer_ring_dhash", "")),
+            sibling_offsets=raw_step.get("sibling_offsets"),
         )
 
     browser_anchor: BrowserAnchor | None = None
@@ -643,6 +723,7 @@ def _extract_step_from_ghost_dict(raw_step: Mapping[str, Any], idx: int) -> tupl
         sensitive_redacted=bool(raw_step.get("sensitive_redacted", False)),
         metadata=metadata,
     )
+    _auto_populate_step_anchor_ring(step, raw_step)
     return step, step_ok
 
 
@@ -773,10 +854,17 @@ class CompiledCerebellumDag:
     subplaybooks: dict[str, FactoredSubPlaybook] = field(default_factory=dict)
     compiled_at_utc: str = ""
     dag_sha256: str = ""
+    demoted_sequences_count: int = 0
+    demoted_steps_count: int = 0
+    original_gui_steps_count: int = 0
+    demotion_ratio: float = 0.0
+    demotion_rules_applied: list[str] = field(default_factory=list)
+    demotion_receipts: list[dict[str, Any]] = field(default_factory=list)
+    blocked_unsafe_demotions: list[dict[str, Any]] = field(default_factory=list)
     drift_resolver: Any = field(default=None, repr=False, compare=False)
 
     def compute_sha256(self) -> str:
-        content = {
+        content: dict[str, Any] = {
             "dag_id": str(self.dag_id),
             "workflow_name": str(self.workflow_name),
             "version": int(self.version),
@@ -793,6 +881,15 @@ class CompiledCerebellumDag:
                 k: self.subplaybooks[k].to_dict() for k in sorted(self.subplaybooks.keys())
             },
         }
+        if self.demoted_sequences_count > 0 or self.demotion_receipts:
+            content["demotion"] = {
+                "demoted_sequences_count": int(self.demoted_sequences_count),
+                "demoted_steps_count": int(self.demoted_steps_count),
+                "original_gui_steps_count": int(self.original_gui_steps_count),
+                "demotion_ratio": round(float(self.demotion_ratio), 6),
+                "demotion_rules_applied": list(self.demotion_rules_applied),
+                "demotion_receipts": copy.deepcopy(self.demotion_receipts),
+            }
         return _sha256_hex(_canonical_json(content))
 
     def seal(self) -> CompiledCerebellumDag:
@@ -891,6 +988,13 @@ class CompiledCerebellumDag:
             },
             "compiled_at_utc": str(self.compiled_at_utc),
             "dag_sha256": str(self.dag_sha256),
+            "demoted_sequences_count": int(self.demoted_sequences_count),
+            "demoted_steps_count": int(self.demoted_steps_count),
+            "original_gui_steps_count": int(self.original_gui_steps_count),
+            "demotion_ratio": round(float(self.demotion_ratio), 6),
+            "demotion_rules_applied": list(self.demotion_rules_applied),
+            "demotion_receipts": copy.deepcopy(self.demotion_receipts),
+            "blocked_unsafe_demotions": copy.deepcopy(self.blocked_unsafe_demotions),
         }
 
     @classmethod
@@ -918,6 +1022,13 @@ class CompiledCerebellumDag:
             subplaybooks=subplaybooks,
             compiled_at_utc=str(data.get("compiled_at_utc", "")),
             dag_sha256=str(data.get("dag_sha256", "")),
+            demoted_sequences_count=int(data.get("demoted_sequences_count", 0)),
+            demoted_steps_count=int(data.get("demoted_steps_count", 0)),
+            original_gui_steps_count=int(data.get("original_gui_steps_count", 0)),
+            demotion_ratio=float(data.get("demotion_ratio", 0.0)),
+            demotion_rules_applied=[str(r) for r in (data.get("demotion_rules_applied") or [])],
+            demotion_receipts=copy.deepcopy(list(data.get("demotion_receipts") or [])),
+            blocked_unsafe_demotions=copy.deepcopy(list(data.get("blocked_unsafe_demotions") or [])),
         )
 
     def save(self, path: Path | str) -> Path:
@@ -941,6 +1052,13 @@ class CerebellumCompileReport:
     total_ingested: int = 0
     total_clusters: int = 0
     persisted_paths: list[str] = field(default_factory=list)
+    demoted_sequences_count: int = 0
+    demoted_steps_count: int = 0
+    original_gui_steps_count: int = 0
+    demotion_ratio: float = 0.0
+    demotion_rules_applied: list[str] = field(default_factory=list)
+    demotion_receipts: list[dict[str, Any]] = field(default_factory=list)
+    blocked_unsafe_demotions: list[dict[str, Any]] = field(default_factory=list)
     drift_resolver: Any = field(default=None, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
@@ -954,6 +1072,13 @@ class CerebellumCompileReport:
             "total_ingested": int(self.total_ingested),
             "total_clusters": int(self.total_clusters),
             "persisted_paths": list(self.persisted_paths),
+            "demoted_sequences_count": int(self.demoted_sequences_count),
+            "demoted_steps_count": int(self.demoted_steps_count),
+            "original_gui_steps_count": int(self.original_gui_steps_count),
+            "demotion_ratio": round(float(self.demotion_ratio), 6),
+            "demotion_rules_applied": list(self.demotion_rules_applied),
+            "demotion_receipts": copy.deepcopy(self.demotion_receipts),
+            "blocked_unsafe_demotions": copy.deepcopy(self.blocked_unsafe_demotions),
         }
 
 
@@ -1646,6 +1771,1076 @@ def factor_repeated_motifs(
 
 
 # ---------------------------------------------------------------------------
+# UI-TARS-2 Hybrid GUI+CLI+FS Action-Space Demotion Compiler (#2144)
+# ---------------------------------------------------------------------------
+
+_SHELL_META_RE = re.compile(r"(?:;|&&|\|\||\||`|\$\(|>>?|<<?|\n|\r)")
+
+_SAFE_CLI_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "git",
+        "pytest",
+        "python",
+        "python3",
+        "ruff",
+        "mypy",
+        "flake8",
+        "black",
+        "isort",
+        "npm",
+        "npx",
+        "pnpm",
+        "yarn",
+        "node",
+        "cargo",
+        "rustc",
+        "go",
+        "make",
+        "cmake",
+        "gh",
+        "ls",
+        "dir",
+        "cat",
+        "head",
+        "tail",
+        "wc",
+        "find",
+        "rg",
+        "grep",
+        "echo",
+        "pwd",
+        "which",
+        "where",
+        "fractalpus",
+        "uv",
+        "pip",
+        "poetry",
+        "tsc",
+        "eslint",
+        "vitest",
+        "jest",
+    }
+)
+
+_UNSAFE_CLI_BINARIES: frozenset[str] = frozenset(
+    {
+        "rm",
+        "rmdir",
+        "del",
+        "erase",
+        "format",
+        "mkfs",
+        "dd",
+        "fdisk",
+        "shutdown",
+        "reboot",
+        "chmod",
+        "chown",
+        "sudo",
+        "su",
+        "curl",
+        "wget",
+        "powershell",
+        "pwsh",
+        "cmd",
+        "bash",
+        "sh",
+        "zsh",
+    }
+)
+
+_SAFE_GIT_SUBCOMMANDS: frozenset[str] = frozenset(
+    {
+        "status",
+        "diff",
+        "log",
+        "add",
+        "commit",
+        "branch",
+        "checkout",
+        "switch",
+        "show",
+        "rev-parse",
+        "stash",
+        "tag",
+    }
+)
+
+_SAFE_BRANCH_NAME_RE = re.compile(r"^[A-Za-z0-9._/{}-]+$")
+_FORBIDDEN_FS_PATH_RE = re.compile(
+    r"(?:^|[/\\])(?:\.env(?:\.[A-Za-z0-9_-]+)?|id_rsa(?:\.pub)?|credentials\.json|secrets|\.ssh|passwd|shadow)(?:$|[/\\])",
+    re.IGNORECASE,
+)
+
+_BROWSER_APP_RE = re.compile(
+    r"(?:chrome|chromium|msedge|edge|firefox|safari|brave|arc|browser)",
+    re.IGNORECASE,
+)
+_TERMINAL_APP_RE = re.compile(
+    r"(?:terminal|powershell|pwsh|bash|zsh|console|shell|iterm|wt\.exe|cmd\.exe|integrated\s*terminal)",
+    re.IGNORECASE,
+)
+_GIT_PANEL_RE = re.compile(
+    r"(?:source\s*control|\bgit\b|\bscm\b|git\s*panel|git\s*changes|staged\s*changes)",
+    re.IGNORECASE,
+)
+
+
+@dataclass
+class DemotionMatch:
+    """Result of a single demotion rule matching a GUI step window."""
+
+    rule_name: str
+    start_index: int
+    end_index: int
+    demoted_step: TrajectoryStep
+    original_steps_count: int
+    target_modality: str
+    target_action: str
+    reason: str
+    preserved_params: list[str] = field(default_factory=list)
+    preserved_postconditions: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rule_name": str(self.rule_name),
+            "start_index": int(self.start_index),
+            "end_index": int(self.end_index),
+            "original_steps_count": int(self.original_steps_count),
+            "target_modality": str(self.target_modality),
+            "target_action": str(self.target_action),
+            "reason": str(self.reason),
+            "preserved_params": list(self.preserved_params),
+            "preserved_postconditions": int(self.preserved_postconditions),
+        }
+
+
+@dataclass
+class DemotionRule:
+    """Self-contained cellular rule for demoting GUI sub-sequences to local_code."""
+
+    name: str
+    description: str
+    target_modality: str
+    matcher: Callable[[Sequence[TrajectoryStep], int, list[dict[str, Any]]], DemotionMatch | None]
+    priority: int = 100
+
+
+@dataclass
+class DemotionReport:
+    """Structured receipt emitted by :class:`ActionSpaceDemotionCompiler`."""
+
+    demoted_sequences_count: int = 0
+    demoted_steps_count: int = 0
+    original_gui_steps_count: int = 0
+    resulting_steps_count: int = 0
+    demotion_ratio: float = 0.0
+    demotion_rules_applied: list[str] = field(default_factory=list)
+    demotion_receipts: list[dict[str, Any]] = field(default_factory=list)
+    blocked_unsafe_demotions: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "demoted_sequences_count": int(self.demoted_sequences_count),
+            "demoted_steps_count": int(self.demoted_steps_count),
+            "original_gui_steps_count": int(self.original_gui_steps_count),
+            "resulting_steps_count": int(self.resulting_steps_count),
+            "demotion_ratio": round(float(self.demotion_ratio), 6),
+            "demotion_rules_applied": list(self.demotion_rules_applied),
+            "demotion_receipts": copy.deepcopy(self.demotion_receipts),
+            "blocked_unsafe_demotions": copy.deepcopy(self.blocked_unsafe_demotions),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> DemotionReport:
+        return cls(
+            demoted_sequences_count=int(data.get("demoted_sequences_count", 0)),
+            demoted_steps_count=int(data.get("demoted_steps_count", 0)),
+            original_gui_steps_count=int(data.get("original_gui_steps_count", 0)),
+            resulting_steps_count=int(data.get("resulting_steps_count", 0)),
+            demotion_ratio=float(data.get("demotion_ratio", 0.0)),
+            demotion_rules_applied=[str(r) for r in (data.get("demotion_rules_applied") or [])],
+            demotion_receipts=copy.deepcopy(list(data.get("demotion_receipts") or [])),
+            blocked_unsafe_demotions=copy.deepcopy(list(data.get("blocked_unsafe_demotions") or [])),
+        )
+
+
+def _step_text_blob(step: TrajectoryStep) -> str:
+    parts: list[str] = [step.modality, step.action]
+    if step.desktop_anchor is not None:
+        parts.extend(
+            [
+                step.desktop_anchor.window_title_pattern,
+                step.desktop_anchor.process_name,
+                step.desktop_anchor.app_id,
+                step.desktop_anchor.uia_automation_id,
+                step.desktop_anchor.uia_name,
+                step.desktop_anchor.uia_control_type,
+                " ".join(step.desktop_anchor.uia_path),
+            ]
+        )
+    if step.browser_anchor is not None:
+        parts.extend(
+            [
+                step.browser_anchor.url_pattern,
+                step.browser_anchor.css_selector,
+                step.browser_anchor.ax_role,
+                step.browser_anchor.ax_name,
+                step.browser_anchor.data_testid,
+            ]
+        )
+    for key in ("keys", "hotkey", "key", "target", "label", "panel", "dialog", "intent"):
+        val = step.params.get(key)
+        if isinstance(val, str) and val:
+            parts.append(val)
+    return " ".join(p for p in parts if p).strip()
+
+
+def _hotkey_norm(step: TrajectoryStep) -> str:
+    if step.action != "hotkey":
+        return ""
+    raw = step.params.get("keys") or step.params.get("hotkey") or step.params.get("key") or ""
+    if isinstance(raw, (list, tuple)):
+        return "+".join(str(x).strip().lower() for x in raw if str(x).strip())
+    return re.sub(r"\s+", "", str(raw).strip().lower())
+
+
+def _is_enter_confirm_step(step: TrajectoryStep) -> bool:
+    if step.modality != "desktop":
+        return False
+    if step.action == "hotkey" and _hotkey_norm(step) in {"enter", "return"}:
+        return True
+    if step.action == "click":
+        blob = _step_text_blob(step).lower()
+        return any(tok in blob for tok in ("open", "save", "ok", "confirm", "submit", "choose", "select folder"))
+    return False
+
+
+def _validate_safe_fs_path(raw_path: str) -> tuple[bool, str, str]:
+    """Validate and normalize a filesystem path for demoted FS nodes."""
+    if not isinstance(raw_path, str):
+        return False, "", "non_string_path"
+    cleaned = raw_path.strip()
+    if not cleaned:
+        return False, "", "empty_path"
+    if "\x00" in cleaned:
+        return False, "", "null_byte_in_path"
+    if _SHELL_META_RE.search(cleaned):
+        return False, "", "shell_metachar_in_path"
+
+    normalized = cleaned.replace("\\", "/")
+    segments = [seg for seg in normalized.split("/") if seg]
+    if any(seg == ".." for seg in segments) or ".." in normalized:
+        return False, "", "path_traversal_blocked"
+    if _FORBIDDEN_FS_PATH_RE.search(normalized):
+        return False, "", "forbidden_secret_path"
+    for pattern, reason in _SECRET_PATTERN_SPECS:
+        if pattern.search(normalized):
+            return False, "", reason
+    if _HOST_HOME_PATH_RE.search(normalized):
+        return False, "", "unredacted_host_user_path"
+
+    # Collapse duplicate slashes while preserving template tokens like {{path}}.
+    collapsed = re.sub(r"/{2,}", "/", normalized)
+    return True, collapsed, ""
+
+
+def _validate_safe_cli_argv(raw_command: str) -> tuple[bool, list[str], str]:
+    """Strictly tokenize and validate a CLI command for demotion (fail-closed)."""
+    if not isinstance(raw_command, str) or not raw_command.strip():
+        return False, [], "empty_command"
+    cmd = raw_command.strip()
+    if _SHELL_META_RE.search(cmd):
+        return False, [], "shell_injection_metachar_blocked"
+    for pattern, reason in _SECRET_PATTERN_SPECS:
+        if pattern.search(cmd):
+            return False, [], reason
+    if _HOST_HOME_PATH_RE.search(cmd):
+        return False, [], "unredacted_host_user_path"
+
+    try:
+        argv = shlex.split(cmd, posix=True)
+    except ValueError:
+        return False, [], "unbalanced_shell_quotes"
+    if not argv:
+        return False, [], "empty_argv"
+
+    binary = Path(argv[0]).name.lower()
+    if binary.endswith(".exe"):
+        binary = binary[:-4]
+    if binary in _UNSAFE_CLI_BINARIES:
+        return False, [], f"destructive_or_unsafe_binary:{binary}"
+    if binary not in _SAFE_CLI_ALLOWLIST:
+        return False, [], f"unlisted_cli_binary:{binary}"
+
+    lower_args = [a.lower() for a in argv[1:]]
+    if "--no-verify" in lower_args:
+        return False, [], "hook_bypass_no_verify"
+
+    for arg in argv[1:]:
+        if _FORBIDDEN_FS_PATH_RE.search(arg.replace("\\", "/")):
+            return False, [], "forbidden_secret_path_in_argv"
+        if ".." in arg.replace("\\", "/").split("/"):
+            return False, [], "path_traversal_in_argv"
+
+    if binary == "git":
+        if len(argv) < 2:
+            return False, [], "incomplete_git_command"
+        subcmd = argv[1].lower()
+        if subcmd not in _SAFE_GIT_SUBCOMMANDS:
+            return False, [], f"disallowed_git_subcommand:{subcmd}"
+        if any(flag in {"-f", "--force", "--force-with-lease", "--hard"} for flag in lower_args):
+            return False, [], "destructive_git_flag_blocked"
+        if subcmd == "clean" or (subcmd == "reset" and "--hard" in lower_args):
+            return False, [], "destructive_git_command_blocked"
+
+    if binary in {"python", "python3"} and ("-c" in lower_args):
+        return False, [], "inline_code_execution_blocked"
+    if binary == "node" and ("-e" in lower_args or "--eval" in lower_args):
+        return False, [], "inline_code_execution_blocked"
+
+    return True, argv, ""
+
+
+def _merge_demoted_contracts(
+    original_steps: Sequence[TrajectoryStep],
+    demoted_step: TrajectoryStep,
+    *,
+    rule_name: str,
+) -> tuple[bool, TrajectoryStep, list[str], str]:
+    """Preserve postconditions, expected outputs, and {{param}} vars on demoted step."""
+    orig_vars: set[str] = set()
+    merged_expected: dict[str, Any] = {}
+    merged_outputs: dict[str, Any] = {}
+    merged_post: list[SkillCondition] = []
+    seen_post: set[tuple[str, str, str]] = set()
+
+    for orig in original_steps:
+        orig_vars.update(_extract_template_vars_from_step(orig))
+        merged_expected.update(copy.deepcopy(orig.expected_outputs))
+        merged_outputs.update(copy.deepcopy(orig.outputs))
+        for cond in orig.postconditions:
+            key = (cond.name, cond.field_path, cond.operator)
+            if key not in seen_post:
+                seen_post.add(key)
+                merged_post.append(copy.deepcopy(cond))
+
+    demoted_vars = _extract_template_vars_from_step(demoted_step)
+    missing_vars = sorted(orig_vars - demoted_vars)
+    if missing_vars:
+        return False, demoted_step, [], f"lost_template_vars:{','.join(missing_vars)}"
+
+    demoted_step.expected_outputs = {**merged_expected, **demoted_step.expected_outputs}
+    demoted_step.outputs = {**merged_outputs, **demoted_step.outputs}
+    existing_post = {(c.name, c.field_path, c.operator) for c in demoted_step.postconditions}
+    for cond in merged_post:
+        key = (cond.name, cond.field_path, cond.operator)
+        if key not in existing_post:
+            demoted_step.postconditions.append(cond)
+            existing_post.add(key)
+
+    demoted_step.metadata["demotion"] = {
+        "rule": rule_name,
+        "original_step_count": len(original_steps),
+        "original_modalities": [s.modality for s in original_steps],
+        "original_actions": [s.action for s in original_steps],
+    }
+    demoted_step.metadata["execution_tier"] = TIER_LOCAL_CODE
+    demoted_step.succeeded = all(s.succeeded for s in original_steps)
+    demoted_step.latency_ms = min(
+        1.0,
+        sum(float(s.latency_ms or 0.0) for s in original_steps),
+    )
+    demoted_step.tokens_used = 0
+    return True, demoted_step, sorted(demoted_vars), ""
+
+
+def _rule_file_dialog_to_fs(
+    steps: Sequence[TrajectoryStep],
+    idx: int,
+    blocked: list[dict[str, Any]],
+) -> DemotionMatch | None:
+    """Demote File Open/Save/List/Stat GUI dialog sequences to deterministic ``fs`` ops."""
+    step = steps[idx]
+    if step.modality != "desktop":
+        return None
+
+    blob = _step_text_blob(step).lower()
+    hk = _hotkey_norm(step)
+
+    fs_action: str | None = None
+    if hk in {"ctrl+o", "cmd+o"} or any(k in blob for k in ("open file", "file_open", "file->open", "open dialog")):
+        fs_action = "fs_read"
+    elif hk in {"ctrl+s", "cmd+s"} or any(k in blob for k in ("save file", "save as", "file_save", "file->save")):
+        fs_action = "fs_write"
+    elif any(k in blob for k in ("choose directory", "select folder", "open folder", "list directory", "dir_picker")):
+        fs_action = "fs_list"
+    elif any(k in blob for k in ("file properties", "file stat", "file info")):
+        fs_action = "fs_stat"
+    elif step.action == "click" and "file" in blob and idx + 1 < len(steps):
+        nxt_blob = _step_text_blob(steps[idx + 1]).lower()
+        if "open" in nxt_blob:
+            fs_action = "fs_read"
+        elif "save" in nxt_blob:
+            fs_action = "fs_write"
+        elif "folder" in nxt_blob or "directory" in nxt_blob:
+            fs_action = "fs_list"
+
+    if fs_action is None:
+        return None
+
+    # Locate typed path (either in current step or within next 2 steps).
+    cursor = idx + 1
+    raw_path = str(step.params.get("path") or step.params.get("file_path") or "").strip()
+    content_val = step.params.get("content")
+    source_var = step.params.get("source_var")
+
+    if not raw_path and cursor < len(steps) and steps[cursor].modality == "desktop" and steps[cursor].action == "click":
+        sub_blob = _step_text_blob(steps[cursor]).lower()
+        if any(k in sub_blob for k in ("open", "save", "folder", "directory", "path", "filename")):
+            cursor += 1
+
+    if not raw_path and cursor < len(steps) and steps[cursor].modality == "desktop" and steps[cursor].action == "type":
+        raw_path = str(
+            steps[cursor].params.get("text")
+            or steps[cursor].params.get("path")
+            or steps[cursor].params.get("file_path")
+            or ""
+        ).strip()
+        if content_val is None:
+            content_val = steps[cursor].params.get("content")
+        if source_var is None:
+            source_var = steps[cursor].params.get("source_var")
+        cursor += 1
+
+    if cursor < len(steps) and _is_enter_confirm_step(steps[cursor]):
+        if content_val is None:
+            content_val = steps[cursor].params.get("content")
+        cursor += 1
+
+    if not raw_path:
+        return None
+
+    # Fail-closed for fs_write if no explicit content/source_var is attached.
+    if fs_action == "fs_write" and content_val is None and source_var is None:
+        return None
+
+    safe_ok, norm_path, err = _validate_safe_fs_path(raw_path)
+    if not safe_ok:
+        blocked.append(
+            {
+                "rule_name": "file_dialog_to_fs",
+                "start_index": idx,
+                "end_index": cursor,
+                "reason": err,
+            }
+        )
+        return None
+
+    params: dict[str, Any] = {"path": norm_path}
+    if fs_action == "fs_write":
+        if content_val is not None:
+            params["content"] = content_val
+        if source_var is not None:
+            params["source_var"] = source_var
+
+    demoted = TrajectoryStep(
+        step_index=idx,
+        modality="fs",
+        action=fs_action,
+        params=params,
+        metadata={"demoted_from": "file_dialog_to_fs"},
+    )
+    return DemotionMatch(
+        rule_name="file_dialog_to_fs",
+        start_index=idx,
+        end_index=cursor,
+        demoted_step=demoted,
+        original_steps_count=cursor - idx,
+        target_modality="fs",
+        target_action=fs_action,
+        reason=f"demoted {cursor - idx}-step file dialog sequence to deterministic {fs_action}",
+    )
+
+
+def _rule_git_gui_to_cli(
+    steps: Sequence[TrajectoryStep],
+    idx: int,
+    blocked: list[dict[str, Any]],
+) -> DemotionMatch | None:
+    """Demote IDE Source Control / Git GUI panel clicks to deterministic local git CLI."""
+    step = steps[idx]
+    if step.modality != "desktop":
+        return None
+
+    blob = _step_text_blob(step)
+    if not _GIT_PANEL_RE.search(blob):
+        return None
+
+    blob_l = blob.lower()
+    cwd = str(step.params.get("cwd") or step.params.get("repo_path") or ".")
+
+    # Fail-closed block on destructive git GUI actions.
+    if any(
+        bad in blob_l
+        for bad in ("force push", "force-push", "push --force", "reset --hard", "hard reset", "clean -f", "--no-verify")
+    ):
+        blocked.append(
+            {
+                "rule_name": "git_gui_to_cli",
+                "start_index": idx,
+                "end_index": idx + 1,
+                "reason": "destructive_git_gui_action_blocked",
+            }
+        )
+        return None
+
+    cursor = idx + 1
+    argv: list[str] | None = None
+
+    if "status" in blob_l or "refresh changes" in blob_l:
+        argv = ["git", "status", "--short"]
+    elif "diff" in blob_l:
+        path_val = str(step.params.get("path") or step.params.get("file_path") or "").strip()
+        if path_val:
+            ok_p, norm_p, err_p = _validate_safe_fs_path(path_val)
+            if not ok_p:
+                blocked.append({"rule_name": "git_gui_to_cli", "start_index": idx, "end_index": cursor, "reason": err_p})
+                return None
+            argv = ["git", "diff", "--", norm_p]
+        else:
+            argv = ["git", "diff"]
+    elif "stage" in blob_l or "git add" in blob_l:
+        path_val = str(step.params.get("path") or step.params.get("file_path") or "").strip()
+        if path_val:
+            ok_p, norm_p, err_p = _validate_safe_fs_path(path_val)
+            if not ok_p:
+                blocked.append({"rule_name": "git_gui_to_cli", "start_index": idx, "end_index": cursor, "reason": err_p})
+                return None
+            argv = ["git", "add", "--", norm_p]
+        elif "all" in blob_l or "tracked" in blob_l:
+            argv = ["git", "add", "-u"]
+    elif "commit" in blob_l:
+        msg = str(step.params.get("message") or step.params.get("commit_message") or "").strip()
+        if not msg and cursor < len(steps) and steps[cursor].modality == "desktop" and steps[cursor].action == "type":
+            msg = str(steps[cursor].params.get("text") or "").strip()
+            cursor += 1
+        if cursor < len(steps) and steps[cursor].modality == "desktop":
+            nxt_l = _step_text_blob(steps[cursor]).lower()
+            if _is_enter_confirm_step(steps[cursor]) or "commit" in nxt_l:
+                cursor += 1
+        if not msg:
+            return None
+        if "--no-verify" in msg.lower():
+            blocked.append(
+                {
+                    "rule_name": "git_gui_to_cli",
+                    "start_index": idx,
+                    "end_index": cursor,
+                    "reason": "hook_bypass_no_verify",
+                }
+            )
+            return None
+        argv = ["git", "commit", "-m", msg]
+    elif "branch" in blob_l or "checkout" in blob_l or "switch" in blob_l:
+        branch = str(step.params.get("branch") or "").strip()
+        create = bool(step.params.get("create", False) or "create" in blob_l or "new branch" in blob_l)
+        if not branch and cursor < len(steps) and steps[cursor].modality == "desktop" and steps[cursor].action == "type":
+            branch = str(steps[cursor].params.get("text") or "").strip()
+            cursor += 1
+        if cursor < len(steps) and _is_enter_confirm_step(steps[cursor]):
+            cursor += 1
+        if not branch or branch.startswith("-") or not _SAFE_BRANCH_NAME_RE.fullmatch(branch):
+            return None
+        if "switch" in blob_l:
+            argv = ["git", "switch", "-c", branch] if create else ["git", "switch", branch]
+        else:
+            argv = ["git", "checkout", "-b", branch] if create else ["git", "checkout", branch]
+    elif "log" in blob_l or "history" in blob_l:
+        argv = ["git", "log", "-n", "10", "--oneline"]
+
+    if not argv:
+        return None
+
+    demoted = TrajectoryStep(
+        step_index=idx,
+        modality="cli",
+        action="exec",
+        params={"argv": list(argv), "cwd": cwd},
+        cli_anchor=CliAnchor(argv=list(argv), cwd_pattern=cwd, expected_exit_code=0),
+        metadata={"demoted_from": "git_gui_to_cli"},
+    )
+    return DemotionMatch(
+        rule_name="git_gui_to_cli",
+        start_index=idx,
+        end_index=cursor,
+        demoted_step=demoted,
+        original_steps_count=cursor - idx,
+        target_modality="cli",
+        target_action="exec",
+        reason=f"demoted {cursor - idx}-step Git GUI panel sequence to deterministic `{' '.join(argv[:2])}` CLI",
+    )
+
+
+def _rule_clipboard_relay_to_dataflow(
+    steps: Sequence[TrajectoryStep],
+    idx: int,
+    blocked: list[dict[str, Any]],
+) -> DemotionMatch | None:
+    """Demote Focus-Source -> [Select-All] -> Copy -> Focus-Target -> Paste to direct dataflow."""
+    if idx + 2 >= len(steps):
+        return None
+    s0 = steps[idx]
+    if s0.modality != "desktop" or s0.action not in {"focus_window", "click"}:
+        return None
+
+    cursor = idx + 1
+    # Optional Ctrl+A / Cmd+A select-all.
+    if cursor < len(steps) and steps[cursor].modality == "desktop" and _hotkey_norm(steps[cursor]) in {"ctrl+a", "cmd+a"}:
+        cursor += 1
+
+    # Required Copy step (Ctrl+C / Cmd+C or click Copy).
+    if cursor >= len(steps) or steps[cursor].modality != "desktop":
+        return None
+    copy_step = steps[cursor]
+    is_copy = _hotkey_norm(copy_step) in {"ctrl+c", "cmd+c"} or (
+        copy_step.action == "click" and "copy" in _step_text_blob(copy_step).lower()
+    )
+    if not is_copy:
+        return None
+    cursor += 1
+
+    # Required Focus-Target step.
+    if cursor >= len(steps) or steps[cursor].modality != "desktop" or steps[cursor].action not in {"focus_window", "click"}:
+        return None
+    target_step = steps[cursor]
+    cursor += 1
+
+    # Required Paste step (Ctrl+V / Cmd+V or click Paste).
+    if cursor >= len(steps) or steps[cursor].modality != "desktop":
+        return None
+    paste_step = steps[cursor]
+    is_paste = _hotkey_norm(paste_step) in {"ctrl+v", "cmd+v"} or (
+        paste_step.action == "click" and "paste" in _step_text_blob(paste_step).lower()
+    )
+    if not is_paste:
+        return None
+    cursor += 1
+
+    source_id = str(
+        s0.params.get("source_path")
+        or s0.params.get("source_var")
+        or s0.params.get("target")
+        or (s0.desktop_anchor.uia_name if s0.desktop_anchor else "")
+        or (s0.desktop_anchor.window_title_pattern if s0.desktop_anchor else "")
+    ).strip()
+    target_id = str(
+        target_step.params.get("target_path")
+        or target_step.params.get("target_var")
+        or target_step.params.get("target")
+        or (target_step.desktop_anchor.uia_name if target_step.desktop_anchor else "")
+        or (target_step.desktop_anchor.window_title_pattern if target_step.desktop_anchor else "")
+    ).strip()
+    if not source_id or not target_id:
+        return None
+
+    params: dict[str, Any] = {
+        "source": source_id,
+        "target": target_id,
+        "binding_var": str(
+            paste_step.params.get("binding_var")
+            or copy_step.params.get("binding_var")
+            or f"relay_{idx}"
+        ),
+    }
+    if "source_path" in s0.params:
+        ok_s, norm_s, err_s = _validate_safe_fs_path(str(s0.params["source_path"]))
+        if not ok_s:
+            blocked.append({"rule_name": "clipboard_relay_to_dataflow", "start_index": idx, "end_index": cursor, "reason": err_s})
+            return None
+        params["source_path"] = norm_s
+    if "target_path" in target_step.params:
+        ok_t, norm_t, err_t = _validate_safe_fs_path(str(target_step.params["target_path"]))
+        if not ok_t:
+            blocked.append({"rule_name": "clipboard_relay_to_dataflow", "start_index": idx, "end_index": cursor, "reason": err_t})
+            return None
+        params["target_path"] = norm_t
+
+    demoted = TrajectoryStep(
+        step_index=idx,
+        modality="fs",
+        action="data_transfer",
+        params=params,
+        metadata={"demoted_from": "clipboard_relay_to_dataflow"},
+    )
+    return DemotionMatch(
+        rule_name="clipboard_relay_to_dataflow",
+        start_index=idx,
+        end_index=cursor,
+        demoted_step=demoted,
+        original_steps_count=cursor - idx,
+        target_modality="fs",
+        target_action="data_transfer",
+        reason=f"demoted {cursor - idx}-step clipboard copy-paste relay to deterministic local data_transfer",
+    )
+
+
+def _rule_terminal_gui_to_cli(
+    steps: Sequence[TrajectoryStep],
+    idx: int,
+    blocked: list[dict[str, Any]],
+) -> DemotionMatch | None:
+    """Demote Click Terminal Pane -> Type Safe Command -> Enter to deterministic CliAnchor."""
+    if idx + 1 >= len(steps):
+        return None
+    s0 = steps[idx]
+    if s0.modality != "desktop" or s0.action not in {"click", "focus_window"}:
+        return None
+    if not _TERMINAL_APP_RE.search(_step_text_blob(s0)):
+        return None
+
+    s1 = steps[idx + 1]
+    if s1.modality != "desktop" or s1.action != "type":
+        return None
+    raw_cmd = str(s1.params.get("text") or s1.params.get("command") or "").strip()
+    if not raw_cmd:
+        return None
+
+    cursor = idx + 2
+    if cursor < len(steps) and _is_enter_confirm_step(steps[cursor]):
+        cursor += 1
+
+    ok_cmd, argv, err_cmd = _validate_safe_cli_argv(raw_cmd)
+    if not ok_cmd:
+        blocked.append(
+            {
+                "rule_name": "terminal_gui_to_cli",
+                "start_index": idx,
+                "end_index": cursor,
+                "reason": err_cmd,
+            }
+        )
+        return None
+
+    cwd = str(s0.params.get("cwd") or s1.params.get("cwd") or ".")
+    demoted = TrajectoryStep(
+        step_index=idx,
+        modality="cli",
+        action="exec",
+        params={"argv": list(argv), "cwd": cwd},
+        cli_anchor=CliAnchor(argv=list(argv), cwd_pattern=cwd, expected_exit_code=0),
+        metadata={"demoted_from": "terminal_gui_to_cli"},
+    )
+    return DemotionMatch(
+        rule_name="terminal_gui_to_cli",
+        start_index=idx,
+        end_index=cursor,
+        demoted_step=demoted,
+        original_steps_count=cursor - idx,
+        target_modality="cli",
+        target_action="exec",
+        reason=f"demoted {cursor - idx}-step terminal GUI sequence to deterministic CLI `{argv[0]}`",
+    )
+
+
+def _rule_browser_pixel_to_dom(
+    steps: Sequence[TrajectoryStep],
+    idx: int,
+    blocked: list[dict[str, Any]],
+) -> DemotionMatch | None:
+    """Demote browser address-bar GUI typing or pixel clicks with DOM/ARIA metadata to BrowserAnchor."""
+    step = steps[idx]
+    if step.modality != "desktop":
+        return None
+
+    blob = _step_text_blob(step)
+    blob_l = blob.lower()
+    hk = _hotkey_norm(step)
+
+    # Case A: Browser address bar / omnibox navigation sequence.
+    is_url_bar = (
+        hk in {"ctrl+l", "cmd+l"}
+        or any(tok in blob_l for tok in ("address bar", "address_bar", "omnibox", "url bar", "url_bar", "location bar"))
+    )
+    if is_url_bar and idx + 1 < len(steps) and steps[idx + 1].modality == "desktop" and steps[idx + 1].action == "type":
+        raw_url = str(steps[idx + 1].params.get("text") or steps[idx + 1].params.get("url") or "").strip()
+        cursor = idx + 2
+        if cursor < len(steps) and _is_enter_confirm_step(steps[cursor]):
+            cursor += 1
+        if not raw_url:
+            return None
+        if not (raw_url.startswith("https://") or raw_url.startswith("http://") or raw_url.startswith("{{")):
+            blocked.append(
+                {
+                    "rule_name": "browser_pixel_to_dom",
+                    "start_index": idx,
+                    "end_index": cursor,
+                    "reason": "unsafe_or_non_http_url_scheme",
+                }
+            )
+            return None
+        demoted = TrajectoryStep(
+            step_index=idx,
+            modality="browser",
+            action="navigate",
+            params={"url": raw_url},
+            browser_anchor=BrowserAnchor(url_pattern=raw_url),
+            metadata={"demoted_from": "browser_pixel_to_dom"},
+        )
+        return DemotionMatch(
+            rule_name="browser_pixel_to_dom",
+            start_index=idx,
+            end_index=cursor,
+            demoted_step=demoted,
+            original_steps_count=cursor - idx,
+            target_modality="browser",
+            target_action="navigate",
+            reason=f"demoted {cursor - idx}-step browser address-bar GUI sequence to deterministic browser navigate",
+        )
+
+    # Case B: Single pixel click inside a browser carrying recorded DOM/ARIA selector metadata.
+    if step.action == "click" and _BROWSER_APP_RE.search(blob):
+        css = str(step.params.get("css_selector") or step.metadata.get("css_selector") or "").strip()
+        testid = str(step.params.get("data_testid") or step.metadata.get("data_testid") or "").strip()
+        ax_role = str(step.params.get("ax_role") or step.metadata.get("ax_role") or "").strip()
+        ax_name = str(step.params.get("ax_name") or step.metadata.get("ax_name") or "").strip()
+        url_pat = str(step.params.get("url") or step.metadata.get("url_pattern") or "").strip()
+        if css or testid or (ax_role and ax_name):
+            demoted = TrajectoryStep(
+                step_index=idx,
+                modality="browser",
+                action="click",
+                params={k: v for k, v in step.params.items() if k not in {"x", "y", "bbox", "roi_norm_milli"}},
+                browser_anchor=BrowserAnchor(
+                    url_pattern=url_pat,
+                    css_selector=css,
+                    ax_role=ax_role,
+                    ax_name=ax_name,
+                    data_testid=testid,
+                ),
+                metadata={"demoted_from": "browser_pixel_to_dom"},
+            )
+            return DemotionMatch(
+                rule_name="browser_pixel_to_dom",
+                start_index=idx,
+                end_index=idx + 1,
+                demoted_step=demoted,
+                original_steps_count=1,
+                target_modality="browser",
+                target_action="click",
+                reason="demoted browser pixel-click to deterministic DOM/ARIA BrowserAnchor click",
+            )
+
+    return None
+
+
+DEFAULT_DEMOTION_RULES: tuple[DemotionRule, ...] = (
+    DemotionRule(
+        name="file_dialog_to_fs",
+        description="Demote GUI file-open/save/list/stat dialogs to deterministic fs local_code ops.",
+        target_modality="fs",
+        matcher=_rule_file_dialog_to_fs,
+        priority=10,
+    ),
+    DemotionRule(
+        name="git_gui_to_cli",
+        description="Demote IDE Source Control / Git GUI clicks to deterministic local git CLI nodes.",
+        target_modality="cli",
+        matcher=_rule_git_gui_to_cli,
+        priority=20,
+    ),
+    DemotionRule(
+        name="clipboard_relay_to_dataflow",
+        description="Demote copy-paste clipboard relay sequences to deterministic data_transfer nodes.",
+        target_modality="fs",
+        matcher=_rule_clipboard_relay_to_dataflow,
+        priority=30,
+    ),
+    DemotionRule(
+        name="terminal_gui_to_cli",
+        description="Demote terminal-in-GUI typing sequences to strict allowlisted CliAnchor argv nodes.",
+        target_modality="cli",
+        matcher=_rule_terminal_gui_to_cli,
+        priority=40,
+    ),
+    DemotionRule(
+        name="browser_pixel_to_dom",
+        description="Demote browser URL-bar typing and DOM-annotated pixel clicks to BrowserAnchor nodes.",
+        target_modality="browser",
+        matcher=_rule_browser_pixel_to_dom,
+        priority=50,
+    ),
+)
+
+
+class ActionSpaceDemotionCompiler:
+    """Extensible UI-TARS-2 style GUI -> CLI/FS/DOM action-space demotion compiler.
+
+    Fail-closed: enforces Tier-B safety before and after demotion, preserves all
+    ``{{param}}`` template variables and postconditions, and leaves ambiguous or
+    unsafe GUI sequences untouched.
+    """
+
+    def __init__(self, rules: Sequence[DemotionRule] | None = None) -> None:
+        initial = list(DEFAULT_DEMOTION_RULES) if rules is None else list(rules)
+        self._rules: list[DemotionRule] = sorted(initial, key=lambda r: (r.priority, r.name))
+
+    @property
+    def rules(self) -> tuple[DemotionRule, ...]:
+        return tuple(self._rules)
+
+    def register_rule(self, rule: DemotionRule) -> None:
+        self._rules = [r for r in self._rules if r.name != rule.name]
+        self._rules.append(rule)
+        self._rules.sort(key=lambda r: (r.priority, r.name))
+
+    def demote_steps(self, steps: Sequence[TrajectoryStep]) -> tuple[list[TrajectoryStep], DemotionReport]:
+        orig_steps = [copy.deepcopy(s) for s in steps]
+        original_gui_count = sum(1 for s in orig_steps if s.modality == "desktop")
+        output_steps: list[TrajectoryStep] = []
+        receipts: list[dict[str, Any]] = []
+        rules_applied: list[str] = []
+        blocked_unsafe: list[dict[str, Any]] = []
+        demoted_steps_count = 0
+
+        # Fail-closed trajectory-level Tier-B gate: if ANY step is Tier-B blocked,
+        # refuse all demotions and leave the original sequence untouched.
+        for s_idx, orig_s in enumerate(orig_steps):
+            is_blk, blk_reason = check_tier_b_compilation_safety(orig_s)
+            if is_blk:
+                blocked_unsafe.append(
+                    {
+                        "rule_name": "trajectory_tier_b_gate",
+                        "start_index": s_idx,
+                        "end_index": s_idx + 1,
+                        "reason": f"pre_demotion_tier_b:{blk_reason}",
+                    }
+                )
+        if blocked_unsafe:
+            return orig_steps, DemotionReport(
+                demoted_sequences_count=0,
+                demoted_steps_count=0,
+                original_gui_steps_count=original_gui_count,
+                resulting_steps_count=len(orig_steps),
+                demotion_ratio=0.0,
+                demotion_rules_applied=[],
+                demotion_receipts=[],
+                blocked_unsafe_demotions=blocked_unsafe,
+            )
+
+        idx = 0
+        n = len(orig_steps)
+        while idx < n:
+            matched: DemotionMatch | None = None
+            for rule in self._rules:
+                candidate = rule.matcher(orig_steps, idx, blocked_unsafe)
+                if candidate is None:
+                    continue
+                window = orig_steps[candidate.start_index : candidate.end_index]
+                if not window:
+                    continue
+
+                # Pre-demotion Tier-B safety gate on every original step in window.
+                pre_blocked_reason = ""
+                for orig_s in window:
+                    is_blk, blk_reason = check_tier_b_compilation_safety(orig_s)
+                    if is_blk:
+                        pre_blocked_reason = blk_reason
+                        break
+                if pre_blocked_reason:
+                    blocked_unsafe.append(
+                        {
+                            "rule_name": rule.name,
+                            "start_index": candidate.start_index,
+                            "end_index": candidate.end_index,
+                            "reason": f"pre_demotion_tier_b:{pre_blocked_reason}",
+                        }
+                    )
+                    continue
+
+                # Merge postconditions & verify zero lost {{param}} variables.
+                ok_merge, merged_step, preserved_vars, merge_err = _merge_demoted_contracts(
+                    window,
+                    candidate.demoted_step,
+                    rule_name=rule.name,
+                )
+                if not ok_merge:
+                    blocked_unsafe.append(
+                        {
+                            "rule_name": rule.name,
+                            "start_index": candidate.start_index,
+                            "end_index": candidate.end_index,
+                            "reason": merge_err,
+                        }
+                    )
+                    continue
+
+                # Post-demotion Tier-B safety gate on synthesized node.
+                post_blk, post_reason = check_tier_b_compilation_safety(merged_step)
+                if post_blk:
+                    blocked_unsafe.append(
+                        {
+                            "rule_name": rule.name,
+                            "start_index": candidate.start_index,
+                            "end_index": candidate.end_index,
+                            "reason": f"post_demotion_tier_b:{post_reason}",
+                        }
+                    )
+                    continue
+
+                candidate.demoted_step = merged_step
+                candidate.preserved_params = preserved_vars
+                candidate.preserved_postconditions = len(merged_step.postconditions)
+                matched = candidate
+                break
+
+            if matched is not None:
+                output_steps.append(matched.demoted_step)
+                receipts.append(matched.to_dict())
+                if matched.rule_name not in rules_applied:
+                    rules_applied.append(matched.rule_name)
+                demoted_steps_count += matched.original_steps_count
+                idx = matched.end_index
+            else:
+                output_steps.append(orig_steps[idx])
+                idx += 1
+
+        for new_idx, step in enumerate(output_steps):
+            step.step_index = new_idx
+
+        ratio = (demoted_steps_count / original_gui_count) if original_gui_count > 0 else 0.0
+        report = DemotionReport(
+            demoted_sequences_count=len(receipts),
+            demoted_steps_count=demoted_steps_count,
+            original_gui_steps_count=original_gui_count,
+            resulting_steps_count=len(output_steps),
+            demotion_ratio=round(ratio, 6),
+            demotion_rules_applied=rules_applied,
+            demotion_receipts=receipts,
+            blocked_unsafe_demotions=blocked_unsafe,
+        )
+        return output_steps, report
+
+    def demote_trajectory(self, trajectory: ActionTrajectory) -> tuple[ActionTrajectory, DemotionReport]:
+        demoted = copy.deepcopy(trajectory)
+        new_steps, report = self.demote_steps(demoted.steps)
+        demoted.steps = new_steps
+        demoted.total_latency_ms = sum(float(s.latency_ms or 0.0) for s in new_steps)
+        demoted.total_tokens = sum(int(s.tokens_used or 0) for s in new_steps)
+        demoted.metadata["action_demotion"] = report.to_dict()
+        return demoted, report
+
+
+def demote_gui_trajectory(
+    trajectory: ActionTrajectory,
+    *,
+    rules: Sequence[DemotionRule] | None = None,
+) -> tuple[ActionTrajectory, DemotionReport]:
+    """Convenience helper to demote eligible GUI sub-sequences in an ``ActionTrajectory``."""
+    return ActionSpaceDemotionCompiler(rules=rules).demote_trajectory(trajectory)
+
+
+# ---------------------------------------------------------------------------
 # Unifying Compiler
 # ---------------------------------------------------------------------------
 
@@ -1662,6 +2857,8 @@ class CerebellumAutoCompiler:
         factor_motifs: bool = True,
         min_motif_len: int = 2,
         min_motif_occurrences: int = 2,
+        enable_action_demotion: bool = True,
+        demotion_compiler: ActionSpaceDemotionCompiler | None = None,
         store_dir: Path | str = DEFAULT_CEREBELLUM_STORE_DIR,
     ) -> None:
         if min_support < 1:
@@ -1672,6 +2869,8 @@ class CerebellumAutoCompiler:
         self.factor_motifs = bool(factor_motifs)
         self.min_motif_len = int(min_motif_len)
         self.min_motif_occurrences = int(min_motif_occurrences)
+        self.enable_action_demotion = bool(enable_action_demotion)
+        self.demotion_compiler = demotion_compiler or ActionSpaceDemotionCompiler()
         self.store_dir = Path(store_dir)
 
     def compile(
@@ -1697,6 +2896,7 @@ class CerebellumAutoCompiler:
         report.total_ingested = len(all_ingested)
 
         safe_trajectories: list[ActionTrajectory] = []
+        demotion_by_traj: dict[str, DemotionReport] = {}
         for traj in all_ingested:
             if self.require_verified and not traj.is_verified_deterministic():
                 report.rejected_unverified.append(
@@ -1723,7 +2923,16 @@ class CerebellumAutoCompiler:
                 )
                 continue
 
-            safe_trajectories.append(normalize_trajectory(traj))
+            for traj_step in traj.steps:
+                _auto_populate_step_anchor_ring(traj_step)
+
+            norm_traj = normalize_trajectory(traj)
+            if self.enable_action_demotion:
+                dem_traj, dem_rep = self.demotion_compiler.demote_trajectory(norm_traj)
+                demotion_by_traj[dem_traj.trajectory_id] = dem_rep
+                safe_trajectories.append(dem_traj)
+            else:
+                safe_trajectories.append(norm_traj)
 
         clusters = cluster_trajectories(
             safe_trajectories,
@@ -1752,6 +2961,7 @@ class CerebellumAutoCompiler:
                 else:
                     factored_lists.append([])
 
+        agg_rules: list[str] = []
         for cluster, steps in zip(clusters, factored_lists):
             dag_id = f"cb-{_slugify(cluster.workflow_name)}-{cluster.fingerprint[:12]}"
             referenced_subs: dict[str, FactoredSubPlaybook] = {}
@@ -1770,6 +2980,10 @@ class CerebellumAutoCompiler:
                     if child_step.sub_playbook_anchor is not None:
                         stack.append(child_step.sub_playbook_anchor.target_playbook_id)
 
+            rep_dem: DemotionReport | None = None
+            if cluster.trajectory_ids:
+                rep_dem = demotion_by_traj.get(cluster.trajectory_ids[0])
+
             dag = CompiledCerebellumDag(
                 dag_id=dag_id,
                 workflow_name=cluster.workflow_name,
@@ -1783,13 +2997,37 @@ class CerebellumAutoCompiler:
                 input_schema=list(cluster.inferred_params),
                 steps=steps,
                 subplaybooks=referenced_subs,
+                demoted_sequences_count=rep_dem.demoted_sequences_count if rep_dem else 0,
+                demoted_steps_count=rep_dem.demoted_steps_count if rep_dem else 0,
+                original_gui_steps_count=rep_dem.original_gui_steps_count if rep_dem else 0,
+                demotion_ratio=rep_dem.demotion_ratio if rep_dem else 0.0,
+                demotion_rules_applied=list(rep_dem.demotion_rules_applied) if rep_dem else [],
+                demotion_receipts=copy.deepcopy(rep_dem.demotion_receipts) if rep_dem else [],
+                blocked_unsafe_demotions=copy.deepcopy(rep_dem.blocked_unsafe_demotions) if rep_dem else [],
             ).seal()
             report.compiled_dags.append(dag)
+
+            if rep_dem is not None:
+                report.demoted_sequences_count += rep_dem.demoted_sequences_count
+                report.demoted_steps_count += rep_dem.demoted_steps_count
+                report.original_gui_steps_count += rep_dem.original_gui_steps_count
+                for rname in rep_dem.demotion_rules_applied:
+                    if rname not in agg_rules:
+                        agg_rules.append(rname)
+                report.demotion_receipts.extend(copy.deepcopy(rep_dem.demotion_receipts))
+                report.blocked_unsafe_demotions.extend(copy.deepcopy(rep_dem.blocked_unsafe_demotions))
 
             if persist:
                 target_path = self.store_dir / f"{dag.dag_id}.json"
                 dag.save(target_path)
                 report.persisted_paths.append(str(target_path))
+
+        report.demotion_rules_applied = agg_rules
+        report.demotion_ratio = (
+            round(report.demoted_steps_count / report.original_gui_steps_count, 6)
+            if report.original_gui_steps_count > 0
+            else 0.0
+        )
 
         return report
 
@@ -2030,6 +3268,7 @@ class CerebellumDagRunner:
         drift_signals: list[DriftSignal] = []
         step_outputs: dict[str, Any] = {}
         drifted_step: TrajectoryStep | None = None
+        drifted_raw_obs: dict[str, Any] = {}
 
         # Check controlled drift injection first or execute deterministically.
         injected_step_idx: int | None = None
@@ -2050,7 +3289,7 @@ class CerebellumDagRunner:
 
         def _make_det_fn(step: TrajectoryStep) -> Callable[[Mapping[str, Any]], Any]:
             def _run(ctx: Mapping[str, Any]) -> Any:
-                nonlocal drifted_step
+                nonlocal drifted_step, drifted_raw_obs
                 if inject_drift is not None and step.step_index == injected_step_idx:
                     obs = dict(inject_drift)
                     obs.setdefault("ok", False)
@@ -2069,18 +3308,48 @@ class CerebellumDagRunner:
                         )
                     drift_signals.append(sig)
                     drifted_step = step
+                    drifted_raw_obs = obs
                     return {"ok": False, "drift_detected": True, "drift_kind": sig.drift_kind}
 
                 if step_executor is not None:
                     res = step_executor(step, validated_inputs)
                     res_map = dict(res) if isinstance(res, Mapping) else {"result": res, "ok": True}
                 else:
-                    res_map = {"ok": True, "exit_code": 0, "modality": step.modality, "action": step.action}
+                    res_map = {
+                        "ok": True,
+                        "exit_code": 0,
+                        "modality": step.modality,
+                        "action": step.action,
+                        "execution_tier": TIER_LOCAL_CODE,
+                    }
+                    if step.expected_outputs:
+                        res_map["outputs"] = copy.deepcopy(step.expected_outputs)
 
                 sig = detect_step_drift(step, res_map, pb_shim, {"inputs": validated_inputs, "outputs": step_outputs})
+                if sig is None and step.postconditions:
+                    merged_out = dict(step_outputs)
+                    if isinstance(res_map.get("outputs"), Mapping):
+                        merged_out.update(res_map["outputs"])
+                    else:
+                        merged_out.update(res_map)
+                    post_errs = _evaluate_step_postconditions(step, validated_inputs, merged_out)
+                    if post_errs:
+                        sig = DriftSignal(
+                            playbook_id=dag.dag_id,
+                            playbook_version=dag.version,
+                            step_index=step.step_index,
+                            modality=step.modality,
+                            drift_kind="postcondition_mismatch",
+                            reason="; ".join(post_errs),
+                            expected_anchor={},
+                            observed_state={"postcondition_violations": post_errs},
+                            postcondition_violations=post_errs,
+                            detected_at_utc=_utc_now_iso(),
+                        )
                 if sig is not None:
                     drift_signals.append(sig)
                     drifted_step = step
+                    drifted_raw_obs = res_map
                 step_outputs[f"step_{step.step_index}"] = res_map
                 return res_map
 
@@ -2190,7 +3459,7 @@ class CerebellumDagRunner:
                 timestamp_utc=_utc_now_iso(),
             )
 
-        # Drift detected -> check auto_heal and Jev availability.
+        # Drift detected -> check auto_heal, local #2143 anchor-ring first, then hosted Jev.
         primary_signal = drift_signals[0]
         if not auto_heal:
             return self._escalate_to_s2(
@@ -2204,6 +3473,95 @@ class CerebellumDagRunner:
                 subplaybook_receipts=subplaybook_receipts,
                 s2_handler=s2_handler,
             )
+
+        # Tier 1.5 (#2143): $0 <40ms local multi-scale visual-anchor ring drift self-healing
+        # runs BEFORE any hosted Jev Vision escalation!
+        if (
+            drifted_step is not None
+            and drifted_step.desktop_anchor is not None
+            and drifted_step.desktop_anchor.has_anchor_ring()
+        ):
+            raw_frame_rgb = drifted_raw_obs.get("frame_rgb")
+            raw_img_bytes = drifted_raw_obs.get("image_bytes") or drifted_raw_obs.get("screenshot_bytes")
+            ring_res = resolve_local_anchor_ring_drift(
+                primary_signal,
+                drifted_step,
+                pb_shim,
+                frame_rgb=(
+                    raw_frame_rgb
+                    if isinstance(raw_frame_rgb, (tuple, list)) and len(raw_frame_rgb) == 3
+                    else None
+                ),  # type: ignore[arg-type]
+                image_bytes=(
+                    bytes(raw_img_bytes)
+                    if isinstance(raw_img_bytes, (bytes, bytearray))
+                    else None
+                ),
+            )
+            if ring_res is not None and ring_res.resolved and ring_res.patched_step is not None:
+                retry_ok = True
+                if step_executor is not None:
+                    retry_raw = step_executor(ring_res.patched_step, validated_inputs)
+                    retry_map = (
+                        dict(retry_raw)
+                        if isinstance(retry_raw, Mapping)
+                        else {"result": retry_raw, "ok": True}
+                    )
+                    step_outputs[f"step_{drifted_step.step_index}"] = retry_map
+                    retry_ok = retry_map.get("ok", True) is not False
+                else:
+                    step_outputs[f"step_{drifted_step.step_index}"] = {
+                        "ok": True,
+                        "healed": True,
+                        "tier_used": LOCAL_ANCHOR_RING_RESOLVER_KIND,
+                        "recovered_grounding": copy.deepcopy(
+                            ring_res.patched_step.metadata.get("recovered_grounding", {})
+                        ),
+                    }
+                if retry_ok:
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    prov_list = (
+                        [ring_res.heal_provenance.to_dict()]
+                        if ring_res.heal_provenance is not None
+                        else []
+                    )
+                    ring_conf = (
+                        float(ring_res.grounding_receipt.get("confidence", 1.0))
+                        if isinstance(ring_res.grounding_receipt, Mapping)
+                        else 1.0
+                    )
+                    return CerebellumReplayReceipt(
+                        dag_id=dag.dag_id,
+                        dag_sha256=dag.dag_sha256,
+                        status="healed",
+                        execution_tier=TIER_LOCAL_CODE,
+                        elapsed_ms=elapsed_ms,
+                        under_50ms_sla=elapsed_ms < self.sla_ms,
+                        tokens_used=0,
+                        input_tokens=0,
+                        output_tokens=0,
+                        estimated_cost_usd=0.0,
+                        hosted_jev_used=False,
+                        jev_call_id=None,
+                        jev_model_id=None,
+                        heal_strategy=LOCAL_ANCHOR_RING_RESOLVER_KIND,
+                        heal_confidence=ring_conf,
+                        steps_executed=len(rendered_steps),
+                        drift_signals=[s.to_dict() for s in drift_signals],
+                        outputs=step_outputs,
+                        subplaybook_receipts=subplaybook_receipts,
+                        timestamp_utc=_utc_now_iso(),
+                        wall_time_ms=elapsed_ms,
+                        step_pass_rate=1.0,
+                        steps_total=len(rendered_steps),
+                        steps_passed=len(rendered_steps),
+                        tier0_hits=max(0, len(rendered_steps) - 1),
+                        tier1_heals=1,
+                        tier2_heals=0,
+                        hosted_jev_calls=0,
+                        total_cost_usd_est=0.0,
+                        heal_provenance_receipts=prov_list,
+                    )
 
         # Without ask_pack_fn and without JEV_API_KEY, cleanly escalate to Tier 3 (never claim local/free Jev).
         if ask_pack_fn is None and not os.environ.get("JEV_API_KEY", "").strip():
@@ -2376,6 +3734,7 @@ def compile_from_ghost_traces(
     *,
     require_live_provenance: bool = True,
     min_repetitions: int = 2,
+    enable_action_demotion: bool = True,
     grounding_cascade: Any | None = None,
     store_dir: Path | str | None = None,
 ) -> CerebellumCompileReport:
@@ -2400,6 +3759,7 @@ def compile_from_ghost_traces(
         min_support=min_repetitions,
         require_verified=True,
         require_live_provenance=require_live_provenance,
+        enable_action_demotion=enable_action_demotion,
         store_dir=Path(store_dir) if store_dir is not None else DEFAULT_CEREBELLUM_STORE_DIR,
     )
     report = compiler.compile(
@@ -2605,7 +3965,7 @@ def replay_compiled_cerebellum(
                     or meta_map.get("model_id")
                     or HOSTED_JEV_MODEL_ID
                 )
-            elif tier_used == "tier1_visual_local":
+            elif tier_used in {"tier1_visual_local", LOCAL_ANCHOR_RING_RESOLVER_KIND} or resolver_kind == LOCAL_ANCHOR_RING_RESOLVER_KIND:
                 tier1_heals += 1
             else:
                 tier0_hits += 1

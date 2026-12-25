@@ -1,0 +1,265 @@
+"""Lossless archival and distillation of confirmed Bucket B rules."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+import json
+import os
+from pathlib import Path
+import tempfile
+from typing import Any
+
+from .harvester_docs import (
+    _is_compostable_rule_doc,
+    _prune_empty_markdown_headings,
+)
+from .models import (
+    CompostResult,
+    DEFAULT_ARCHIVE_REL_DIR,
+    EVALUATION_MODE_HARVEST_ONLY,
+    ExorcismAssessment,
+    SCHEMA_VERSION,
+    _MARKDOWN_HEADING_RE,
+    _sha256_bytes,
+    _utc_timestamp_slug,
+)
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def apply_lossless_compost(
+    repo_root: str | Path,
+    assessment: ExorcismAssessment,
+    *,
+    dry_run: bool = True,
+    archive_root: str | Path | None = None,
+    confirmed_judgment_ids: Sequence[str] | None = None,
+    timestamp: str | None = None,
+    include_non_rule_docs: bool = False,
+) -> CompostResult:
+    """Losslessly archive and distill confirmed Bucket B lines while protecting Bucket A."""
+    if assessment.evaluation_mode == EVALUATION_MODE_HARVEST_ONLY:
+        raise ValueError(
+            "Refusing to apply compost in harvest_only_awaiting_intelligence mode. "
+            "Run Intelligence evaluation (--live-jev or --council-verdicts) first."
+        )
+
+    root = Path(repo_root).resolve()
+    arch_base = (
+        Path(archive_root).resolve()
+        if archive_root is not None
+        else (root / DEFAULT_ARCHIVE_REL_DIR)
+    )
+    ts = timestamp or _utc_timestamp_slug()
+    run_archive_dir = arch_base / ts
+    manifest_file = run_archive_dir / "archive_manifest.json"
+
+    confirmed_set = (
+        set(confirmed_judgment_ids) if confirmed_judgment_ids is not None else None
+    )
+
+    protected_by_file: dict[str, list[dict[str, Any]]] = {}
+    protected_lines_by_file: dict[str, set[int]] = {}
+    for item in assessment.bucket_a_protected_invariants:
+        rel = str(item["path"]).replace("\\", "/")
+        protected_by_file.setdefault(rel, []).append(item)
+        line_set = protected_lines_by_file.setdefault(rel, set())
+        start_ln = int(item.get("start_line", 1))
+        end_ln = int(item.get("end_line", start_ln))
+        for ln in range(start_ln, end_ln + 1):
+            line_set.add(ln)
+
+    targets_by_file: dict[str, list[dict[str, Any]]] = {}
+    for item in assessment.bucket_b_challenge_questions:
+        if not item.get("compost_candidate"):
+            continue
+        jid = str(item.get("judgment_id", ""))
+        if confirmed_set is not None and jid not in confirmed_set:
+            continue
+        rel = str(item["path"]).replace("\\", "/")
+        if not include_non_rule_docs and not _is_compostable_rule_doc(rel):
+            continue
+        targets_by_file.setdefault(rel, []).append(item)
+
+    if not targets_by_file:
+        return CompostResult(
+            applied=not dry_run,
+            dry_run=dry_run,
+            archive_dir=None,
+            manifest_path=None,
+            archived_files=(),
+            distilled_files=(),
+            protected_invariants_verified=True,
+        )
+
+    # Pre-compute planned backups and distilled outputs before touching disk.
+    originals: dict[str, bytes] = {}
+    planned_new_bytes: dict[str, bytes] = {}
+    archived_records: list[dict[str, Any]] = []
+    distilled_records: list[dict[str, Any]] = []
+
+    for rel in sorted(targets_by_file.keys()):
+        target_path = (root / rel).resolve()
+        try:
+            target_path.relative_to(root)
+        except ValueError as exc:
+            raise ValueError(f"Compost target escapes repo root: {rel}") from exc
+        if not target_path.is_file():
+            continue
+
+        raw_bytes = target_path.read_bytes()
+        raw_text = raw_bytes.decode("utf-8", errors="replace")
+        orig_lines = raw_text.splitlines(keepends=True)
+
+        prot_lines = set(protected_lines_by_file.get(rel, set()))
+        if rel.lower().endswith((".md", ".mdc")):
+            # Preserve the document's top-level H1 heading (# ...) during distillation.
+            for line_no, ln in enumerate(orig_lines, start=1):
+                stripped = ln.strip()
+                if not stripped:
+                    continue
+                m = _MARKDOWN_HEADING_RE.match(stripped)
+                if m and len(m.group(1)) == 1:
+                    prot_lines.add(line_no)
+                break
+        remove_lines: set[int] = set()
+        composted_units = 0
+        for item in targets_by_file[rel]:
+            start_ln = int(item.get("start_line", 1))
+            end_ln = int(item.get("end_line", start_ln))
+            candidate_range = set(range(start_ln, end_ln + 1)) - prot_lines
+            if candidate_range:
+                remove_lines.update(candidate_range)
+                composted_units += 1
+
+        if not remove_lines:
+            continue
+
+        originals[rel] = raw_bytes
+        new_lines = [
+            ln
+            for idx, ln in enumerate(orig_lines, start=1)
+            if idx not in remove_lines
+        ]
+        if rel.lower().endswith((".md", ".mdc")):
+            new_lines = _prune_empty_markdown_headings(new_lines)
+        new_bytes = "".join(new_lines).encode("utf-8")
+        planned_new_bytes[rel] = new_bytes
+
+        arch_dest = run_archive_dir / rel
+        archived_records.append(
+            {
+                "original_path": rel,
+                "archive_path": str(arch_dest),
+                "sha256": _sha256_bytes(raw_bytes),
+                "byte_size": len(raw_bytes),
+            }
+        )
+        distilled_records.append(
+            {
+                "path": rel,
+                "preserved_invariants_count": len(protected_by_file.get(rel, ())),
+                "composted_units_count": composted_units,
+                "sha256": _sha256_bytes(new_bytes),
+            }
+        )
+
+    if dry_run:
+        return CompostResult(
+            applied=False,
+            dry_run=True,
+            archive_dir=str(run_archive_dir) if archived_records else None,
+            manifest_path=str(manifest_file) if archived_records else None,
+            archived_files=tuple(archived_records),
+            distilled_files=tuple(distilled_records),
+            protected_invariants_verified=True,
+        )
+
+    if not originals:
+        return CompostResult(
+            applied=True,
+            dry_run=False,
+            archive_dir=None,
+            manifest_path=None,
+            archived_files=(),
+            distilled_files=(),
+            protected_invariants_verified=True,
+        )
+
+    # Step 1: Write byte-for-byte backups and SHA-256 manifest BEFORE any edits.
+    run_archive_dir.mkdir(parents=True, exist_ok=True)
+    for rel, raw_bytes in originals.items():
+        arch_dest = run_archive_dir / rel
+        arch_dest.parent.mkdir(parents=True, exist_ok=True)
+        arch_dest.write_bytes(raw_bytes)
+
+    manifest_payload = {
+        "schema_version": SCHEMA_VERSION,
+        "repo_root": str(root),
+        "timestamp": ts,
+        "evaluation_mode": assessment.evaluation_mode,
+        "archived_files": archived_records,
+    }
+    manifest_file.write_text(
+        json.dumps(manifest_payload, indent=2, sort_keys=False) + "\n",
+        encoding="utf-8",
+    )
+
+    # Step 2: Apply distillations and verify EVERY Bucket A excerpt remains intact.
+    modified_rels: list[str] = []
+    try:
+        for rel, new_bytes in planned_new_bytes.items():
+            target_path = (root / rel).resolve()
+            _atomic_write_bytes(target_path, new_bytes)
+            modified_rels.append(rel)
+
+            written_text = target_path.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+            for inv in protected_by_file.get(rel, ()):
+                excerpt = str(inv.get("excerpt", "")).replace("\r\n", "\n").strip()
+                if excerpt and excerpt not in written_text:
+                    raise RuntimeError(
+                        f"Protected Bucket A invariant {inv.get('judgment_id')} "
+                        f"missing from {rel} after distillation; rolling back."
+                    )
+    except Exception as exc:
+        for mrel in modified_rels:
+            restore_path = (root / mrel).resolve()
+            _atomic_write_bytes(restore_path, originals[mrel])
+        try:
+            manifest_payload["rolled_back"] = True
+            manifest_payload["rollback_reason"] = f"{type(exc).__name__}: {exc}"
+            manifest_payload["rolled_back_files"] = list(modified_rels)
+            manifest_file.write_text(
+                json.dumps(manifest_payload, indent=2, sort_keys=False) + "\n",
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+        raise
+
+    return CompostResult(
+        applied=True,
+        dry_run=False,
+        archive_dir=str(run_archive_dir),
+        manifest_path=str(manifest_file),
+        archived_files=tuple(archived_records),
+        distilled_files=tuple(distilled_records),
+        protected_invariants_verified=True,
+    )

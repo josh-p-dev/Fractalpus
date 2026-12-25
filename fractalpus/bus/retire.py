@@ -2,12 +2,470 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
+import math
+import os
 import pathlib
 import sys
+import tempfile
+import time
 from typing import Any
 
 from fractalpus.bus import register_bus_command, resolve_org_bus
+
+_SPECIATION_AMORTIZE_INTERVAL_S = 300.0
+_SPECIATION_AMORTIZE_EVERY_N = 5
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _log_degraded_hook(
+    organ: str,
+    exc: BaseException,
+    *,
+    ops_dir: pathlib.Path | None = None,
+) -> None:
+    """Record degraded optional hook via record_degraded_organ (lazy) or stderr fallback."""
+    detail = f"{type(exc).__name__}: {exc}"
+    try:
+        from fractalpus.bus_cells import _deps as _bus_deps
+
+        recorder = getattr(_bus_deps, "record_degraded_organ", None)
+        if callable(recorder):
+            try:
+                recorder(organ=organ, error=detail, ops_dir=ops_dir)
+                return
+            except TypeError:
+                try:
+                    recorder(organ, detail)
+                    return
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    print(f"[retire-hook] degraded organ={organ}: {detail}", file=sys.stderr, flush=True)
+
+
+def _atomic_write_json_local(path: pathlib.Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _read_json_dict_safe(path: pathlib.Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8-sig"))
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def _extract_latency_s(card: dict[str, Any], ctx: dict[str, Any]) -> float | None:
+    for src in (card, ctx):
+        for key in ("wall_seconds", "latency_s", "duration_s"):
+            raw = src.get(key)
+            if raw is None or isinstance(raw, bool):
+                continue
+            try:
+                val = float(raw)
+                if math.isfinite(val) and val >= 0.0:
+                    return val
+            except (TypeError, ValueError):
+                continue
+    for key in ("launch_utc", "created_utc"):
+        raw = card.get(key)
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        text = raw.strip()
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            elapsed = (datetime.now(timezone.utc) - dt).total_seconds()
+            if math.isfinite(elapsed) and elapsed >= 0.0:
+                return round(elapsed, 3)
+        except ValueError:
+            continue
+    return None
+
+
+def _should_skip_auto_reap(args: argparse.Namespace) -> bool:
+    if getattr(args, "reap_orphans", True) is False:
+        return True
+    raw_env = os.environ.get("FRACTALPUS_SKIP_AUTO_REAP", "").strip().lower()
+    return raw_env in ("1", "true", "yes", "on")
+
+
+def _update_thompson_bandit_on_retire(
+    *,
+    target_ops: pathlib.Path,
+    repo_root: pathlib.Path,
+    shift_records: list[dict[str, Any]],
+) -> int:
+    """Update ContextualThompsonBandit posteriors and persist to routing/thompson_state.json."""
+    if not shift_records or not target_ops.exists():
+        return 0
+    from fractalpus.routing.thompson_bandit import (
+        BANDIT_GEARS,
+        BanditObservation,
+        ContextualThompsonBandit,
+        infer_repo_stack,
+        normalize_complexity_bucket,
+    )
+
+    state_path = target_ops / "routing" / "thompson_state.json"
+    prev_state = _read_json_dict_safe(state_path)
+    prev_obs_count = int(prev_state.get("observation_count") or 0)
+
+    bandit = ContextualThompsonBandit.from_ops_dir(target_ops)
+    updates = 0
+    for rec in shift_records:
+        raw_gear = str(rec.get("active_gear") or "cruise").strip().lower()
+        gear = raw_gear if raw_gear in BANDIT_GEARS else "cruise"
+        owned_globs = rec.get("owned_globs")
+        repo_stack = infer_repo_stack(owned_globs=owned_globs, cwd=repo_root)
+        complexity_bucket = normalize_complexity_bucket(
+            rec.get("complexity_bucket") or rec.get("risk_tier") or gear
+        )
+        usd_val = rec.get("actual_usd")
+        cost_usd = float(usd_val) if isinstance(usd_val, (int, float)) and not isinstance(usd_val, bool) and usd_val >= 0 else None
+        obs = BanditObservation(
+            gear=gear,
+            level=str(rec.get("level") or "L2"),
+            role=str(rec.get("role") or "coordinator"),
+            complexity_bucket=complexity_bucket,
+            repo_stack=repo_stack,
+            pass_at_1=bool(rec.get("passed", True)),
+            cost_usd=cost_usd,
+            latency_s=rec.get("latency_s"),
+            source="retire_hook",
+            conversation_id=str(rec.get("conversation_id") or "") or None,
+            budget_reservation_id=str(rec.get("budget_reservation_id") or "") or None,
+        )
+        bandit.observe(obs)
+        updates += 1
+
+    serialized_posteriors: dict[str, dict[str, Any]] = {}
+    for ctx_key, bucket in bandit._posteriors.items():
+        serialized_posteriors[ctx_key.as_str()] = {
+            g: post.to_dict() for g, post in bucket.items()
+        }
+
+    new_obs_count = prev_obs_count + updates
+    payload = {
+        "schema_version": "1.0",
+        "updated_utc": _utc_now_iso(),
+        "observation_count": new_obs_count,
+        "total_bandit_observations": int(bandit._total_observations),
+        "last_updates": updates,
+        "posteriors": serialized_posteriors,
+    }
+    _atomic_write_json_local(state_path, payload)
+    return updates
+
+
+def _update_pareto_bandit_on_retire(
+    *,
+    target_ops: pathlib.Path,
+    shift_records: list[dict[str, Any]],
+) -> int:
+    """Update ParetoBandit with retired shift outcomes and persist to routing/pareto_bandit_state.json."""
+    if not shift_records or not target_ops.exists():
+        return 0
+    from fractalpus.economics.pareto_bandit import ArmSpec, ParetoBandit
+
+    state_path = target_ops / "routing" / "pareto_bandit_state.json"
+    prev_state = _read_json_dict_safe(state_path)
+    pb = ParetoBandit()
+
+    # Hydrate persisted arms and pacing state if present.
+    prev_arms = prev_state.get("arms")
+    if isinstance(prev_arms, dict):
+        for arm_id, a_data in prev_arms.items():
+            if not isinstance(arm_id, str) or not arm_id.strip() or not isinstance(a_data, dict):
+                continue
+            metrics = pb.register_arm(
+                ArmSpec(
+                    arm_id=arm_id,
+                    initial_cost_usd=float(a_data.get("cost_mean_usd", 0.01) or 0.01),
+                    initial_latency_ms=float(a_data.get("latency_mean_ms", 500.0) or 500.0),
+                )
+            )
+            metrics.direct_mean = float(a_data.get("direct_mean", 0.5) or 0.5)
+            metrics.direct_weight = float(a_data.get("direct_weight", 0.0) or 0.0)
+            metrics.cost_weight = float(a_data.get("cost_weight", 1.0) or 1.0)
+            metrics.latency_weight = float(a_data.get("latency_weight", 1.0) or 1.0)
+            metrics.n_pulls = int(a_data.get("n_pulls", 0) or 0)
+            metrics.n_direct = int(a_data.get("n_direct", 0) or 0)
+    pb.total_steps = int(prev_state.get("total_steps", 0) or 0)
+    pb.total_spend_usd = float(prev_state.get("total_spend_usd", 0.0) or 0.0)
+    pb.lambda_t = float(prev_state.get("lambda_t", 0.0) or 0.0)
+
+    updates = 0
+    for rec in shift_records:
+        model_val = str(rec.get("model") or "").strip()
+        level_val = str(rec.get("level") or "L2").strip()
+        gear_val = str(rec.get("active_gear") or "cruise").strip()
+        arm_id = model_val or f"{level_val}:{gear_val}"
+        if arm_id not in pb.arm_ids:
+            pb.register_arm(ArmSpec(arm_id=arm_id))
+        direct_reward = 1.0 if bool(rec.get("passed", True)) else 0.0
+        raw_usd = rec.get("actual_usd")
+        cost_usd = float(raw_usd) if isinstance(raw_usd, (int, float)) and not isinstance(raw_usd, bool) and raw_usd >= 0 else 0.0
+        raw_lat = rec.get("latency_s")
+        latency_ms = float(raw_lat) * 1000.0 if isinstance(raw_lat, (int, float)) and not isinstance(raw_lat, bool) and raw_lat >= 0 else None
+        pb.update(
+            arm_id,
+            direct_reward=direct_reward,
+            cost_usd=cost_usd,
+            latency_ms=latency_ms,
+        )
+        updates += 1
+
+    arms_out: dict[str, dict[str, Any]] = {}
+    for arm_id in pb.arm_ids:
+        m = pb.get_arm(arm_id)
+        arms_out[arm_id] = {
+            "direct_mean": round(m.direct_mean, 6),
+            "direct_weight": round(m.direct_weight, 6),
+            "cost_mean_usd": round(m.cost_mean_usd, 8),
+            "cost_weight": round(m.cost_weight, 6),
+            "latency_mean_ms": round(m.latency_mean_ms, 3),
+            "latency_weight": round(m.latency_weight, 6),
+            "n_pulls": int(m.n_pulls),
+            "n_direct": int(m.n_direct),
+        }
+
+    payload = {
+        "schema_version": "1.0",
+        "updated_utc": _utc_now_iso(),
+        "total_steps": int(pb.total_steps),
+        "total_spend_usd": round(pb.total_spend_usd, 8),
+        "lambda_t": round(pb.lambda_t, 6),
+        "arms": arms_out,
+        "pareto_frontier": [pt.to_dict() for pt in pb.pareto_frontier()],
+    }
+    _atomic_write_json_local(state_path, payload)
+    return updates
+
+
+def _emit_cage_cal_telemetry_on_retire(
+    *,
+    target_ops: pathlib.Path,
+    cid: str,
+    card: dict[str, Any],
+    ctx: dict[str, Any],
+    passed_flag: bool,
+) -> bool:
+    """If voter/verifier records exist in card or ctx, run CAGE-Cal & append ledger receipt."""
+    if not target_ops.exists():
+        return False
+    raw_voters = (
+        card.get("voter_records")
+        or card.get("voters")
+        or card.get("verifier_votes")
+        or ctx.get("voter_records")
+        or ctx.get("voters")
+    )
+    if not isinstance(raw_voters, list) or not raw_voters:
+        return False
+
+    from fractalpus.economics.cage_cal import (
+        CommunicationEdge,
+        VoterRecord,
+        debias_communication_graph,
+        evaluate_apsm_round,
+    )
+
+    voters: list[VoterRecord] = []
+    for idx, item in enumerate(raw_voters):
+        if isinstance(item, VoterRecord):
+            voters.append(item)
+            continue
+        if not isinstance(item, dict):
+            continue
+        vid = str(item.get("voter_id") or item.get("id") or f"voter_{idx}").strip()
+        pre_v = str(item.get("pre_vote") or item.get("vote") or ("pass" if passed_flag else "fail")).strip()
+        post_v = str(item.get("post_vote") or item.get("vote") or pre_v).strip()
+        pre_c = float(item.get("pre_confidence", item.get("confidence", 0.7)) or 0.7)
+        post_c = float(item.get("post_confidence", item.get("confidence", pre_c)) or pre_c)
+        pre_c = max(0.0, min(1.0, pre_c))
+        post_c = max(0.0, min(1.0, post_c))
+        ev_refs = item.get("evidence_refs") or ()
+        if isinstance(ev_refs, str):
+            ev_refs = (ev_refs,)
+        voters.append(
+            VoterRecord(
+                voter_id=vid,
+                pre_vote=pre_v,
+                pre_confidence=pre_c,
+                post_vote=post_v,
+                post_confidence=post_c,
+                model_family=str(item.get("model_family") or "default"),
+                rationale=str(item.get("rationale") or ""),
+                evidence_refs=tuple(str(x) for x in ev_refs if str(x).strip()),
+            )
+        )
+    if not voters:
+        return False
+
+    raw_edges = (
+        card.get("communication_edges")
+        or card.get("edges")
+        or ctx.get("communication_edges")
+        or ctx.get("edges")
+        or []
+    )
+    edges: list[CommunicationEdge] = []
+    if isinstance(raw_edges, list):
+        for edge in raw_edges:
+            if isinstance(edge, CommunicationEdge):
+                edges.append(edge)
+                continue
+            if not isinstance(edge, dict):
+                continue
+            spk = str(edge.get("speaker") or "").strip()
+            lst = str(edge.get("listener") or "").strip()
+            if not spk or not lst:
+                continue
+            w = max(0.0, min(1.0, float(edge.get("influence_weight", 1.0) or 1.0)))
+            ev_refs = edge.get("evidence_refs") or ()
+            if isinstance(ev_refs, str):
+                ev_refs = (ev_refs,)
+            edges.append(
+                CommunicationEdge(
+                    speaker=spk,
+                    listener=lst,
+                    influence_weight=w,
+                    evidence_refs=tuple(str(x) for x in ev_refs if str(x).strip()),
+                    message=str(edge.get("message") or ""),
+                )
+            )
+
+    debias_res = debias_communication_graph(voters, edges, use_jev=False)
+    outcome_choice = str(
+        card.get("audited_outcome")
+        or ctx.get("audited_outcome")
+        or ("pass" if passed_flag else "fail")
+    ).strip() or "pass"
+    apsm_report = evaluate_apsm_round(
+        voters,
+        outcome_choice,
+        weights=debias_res.voter_weights,
+    )
+
+    ledger_path = target_ops / "routing" / "cage_cal_ledger.jsonl"
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    receipt = {
+        "schema_version": "1.0",
+        "recorded_utc": _utc_now_iso(),
+        "conversation_id": cid,
+        "voter_count": len(voters),
+        "raw_post_winner": debias_res.raw_post_winner,
+        "debiased_winner": debias_res.debiased_winner,
+        "sycophancy_alert": bool(debias_res.sycophancy_alert),
+        "flip_cascade_ratio": round(debias_res.flip_cascade_ratio, 6),
+        "effective_independent_voters": round(debias_res.effective_independent_voters, 6),
+        "audited_outcome": apsm_report.audited_outcome,
+        "collective_utility": apsm_report.collective_utility,
+        "ipw_brier": round(apsm_report.ipw_brier.ipw_brier, 6),
+        "hajek_ipw_brier": round(apsm_report.ipw_brier.hajek_ipw_brier, 6),
+    }
+    with ledger_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(receipt, sort_keys=True, ensure_ascii=False) + "\n")
+    return True
+
+
+def _run_amortized_speciation_and_evolve(
+    *,
+    repo_root: pathlib.Path,
+    target_ops: pathlib.Path,
+    retired_count: int,
+    ctx: dict[str, Any],
+) -> tuple[bool, bool]:
+    """Run maybe_auto_evolve_store and bounded/amortized run_speciation_cycle."""
+    auto_evolve_ran = False
+    speciation_ran = False
+    if not target_ops.exists() or retired_count <= 0:
+        return auto_evolve_ran, speciation_ran
+
+    try:
+        from fractalpus.specialization import SpecializationStore
+        from fractalpus.specialization.auto_evolver import maybe_auto_evolve_store
+
+        spec_dir = target_ops / "specialization"
+        try:
+            store = SpecializationStore(
+                spec_dir,
+                resolve_worktree=False,
+                auto_evolve=False,
+                repo_root=repo_root,
+            )
+        except TypeError:
+            store = SpecializationStore(spec_dir)
+        ae_res = maybe_auto_evolve_store(store)
+        auto_evolve_ran = ae_res is not None
+    except Exception as exc:
+        _log_degraded_hook("auto_evolver", exc, ops_dir=target_ops)
+
+    try:
+        from fractalpus.squads.speciation_engine import run_speciation_cycle
+
+        stamp_path = target_ops / "specialization" / ".speciation_amortize.json"
+        stamp = _read_json_dict_safe(stamp_path)
+        now_epoch = time.time()
+        last_epoch = float(stamp.get("last_run_epoch") or 0.0)
+        pending_retires = int(stamp.get("retires_since_run") or 0) + retired_count
+        force_spec = bool(ctx.get("force_speciation", False))
+        should_run = (
+            force_spec
+            or last_epoch <= 0.0
+            or (now_epoch - last_epoch) >= _SPECIATION_AMORTIZE_INTERVAL_S
+            or pending_retires >= _SPECIATION_AMORTIZE_EVERY_N
+        )
+        if should_run:
+            run_speciation_cycle(repo_root, use_jev=False, persist=True)
+            speciation_ran = True
+            _atomic_write_json_local(
+                stamp_path,
+                {
+                    "last_run_epoch": now_epoch,
+                    "last_run_utc": _utc_now_iso(),
+                    "retires_since_run": 0,
+                },
+            )
+        else:
+            _atomic_write_json_local(
+                stamp_path,
+                {
+                    "last_run_epoch": last_epoch,
+                    "last_run_utc": str(stamp.get("last_run_utc") or ""),
+                    "retires_since_run": pending_retires,
+                },
+            )
+    except Exception as exc:
+        _log_degraded_hook("speciation_engine", exc, ops_dir=target_ops)
+
+    return auto_evolve_ran, speciation_ran
 
 
 def _run_post_retire_hooks(
@@ -50,6 +508,11 @@ def _run_post_retire_hooks(
         "budget_settled": [],
         "tier_outcomes_emitted": 0,
         "role_outcomes_emitted": 0,
+        "thompson_updates": 0,
+        "pareto_bandit_updates": 0,
+        "cage_cal_entries": 0,
+        "auto_evolve_ran": False,
+        "speciation_ran": False,
     }
 
     if target_ops.exists() and ob._rsi_on_retire_closeout is not None:
@@ -62,15 +525,18 @@ def _run_post_retire_hooks(
         except Exception as exc:
             result["ok"] = False
             result["rsi_error"] = f"{type(exc).__name__}: {exc}"
+            _log_degraded_hook("rsi_closeout", exc, ops_dir=target_ops)
 
     budget_ledger = None
     if target_ops.exists():
         try:
             budget_ledger = ob.get_budget_ledger(target_ops)
-        except Exception:
+        except Exception as exc:
             budget_ledger = None
+            _log_degraded_hook("budget_ledger_init", exc, ops_dir=target_ops)
     settled_ids: list[str] = []
     seen_res_ids: set[str] = set()
+    shift_records: list[dict[str, Any]] = []
     try:
         for cid in cids:
             card = ob._resolve_retire_card_metadata(cid, shifts_dir=shifts_dir_hint, repo_root=repo_root)
@@ -88,13 +554,14 @@ def _run_post_retire_hooks(
                         reason="retired" if rollback_flag else "",
                     )
                     settled_ids.append(res_id)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _log_degraded_hook("budget_finalize_launch", exc, ops_dir=target_ops)
             role_val = str(card.get("composable_role") or card.get("role") or ctx.get("role") or "coordinator").strip()
             level_val = str(card.get("level") or ctx.get("level") or "L2").strip()
             model_val = str(card.get("model") or card.get("effective_model_arg") or ctx.get("model") or "").strip()
             gear_val = str(card.get("active_gear") or ctx.get("active_gear") or "cruise").strip()
             usd_val = float(actual_usd_arg) if (actual_usd_arg is not None and len(cids) == 1) else 0.0
+            latency_s = _extract_latency_s(card, ctx)
             toe = ob._emit_retire_tier_outcome(
                 ops_dir=target_ops,
                 conversation_id=cid,
@@ -124,6 +591,34 @@ def _run_post_retire_hooks(
                 token_cost_usd=usd_val,
             ):
                 result["role_outcomes_emitted"] += 1
+            shift_records.append(
+                {
+                    "conversation_id": cid,
+                    "budget_reservation_id": res_id,
+                    "level": level_val,
+                    "role": role_val,
+                    "model": model_val,
+                    "active_gear": gear_val,
+                    "passed": passed_flag,
+                    "actual_usd": usd_val,
+                    "latency_s": latency_s,
+                    "owned_globs": card.get("owned_globs") or ctx.get("owned_globs"),
+                    "complexity_bucket": card.get("complexity_bucket") or ctx.get("complexity_bucket"),
+                    "risk_tier": card.get("risk_tier") or ctx.get("risk_tier"),
+                }
+            )
+            if target_ops.exists():
+                try:
+                    if _emit_cage_cal_telemetry_on_retire(
+                        target_ops=target_ops,
+                        cid=cid,
+                        card=card,
+                        ctx=ctx,
+                        passed_flag=passed_flag,
+                    ):
+                        result["cage_cal_entries"] += 1
+                except Exception as exc:
+                    _log_degraded_hook("cage_cal", exc, ops_dir=target_ops)
         if budget_ledger is not None:
             if explicit_res_id and explicit_res_id not in seen_res_ids and not cids:
                 try:
@@ -135,18 +630,44 @@ def _run_post_retire_hooks(
                         reason="retired" if rollback_flag else "",
                     )
                     settled_ids.append(explicit_res_id)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _log_degraded_hook("budget_finalize_launch", exc, ops_dir=target_ops)
             try:
                 budget_ledger.reap_expired()
-            except Exception:
-                pass
+            except Exception as exc:
+                _log_degraded_hook("budget_reap_expired", exc, ops_dir=target_ops)
     finally:
         if budget_ledger is not None:
             try:
                 budget_ledger.close()
             except Exception:
                 pass
+
+    if target_ops.exists() and shift_records:
+        try:
+            result["thompson_updates"] = _update_thompson_bandit_on_retire(
+                target_ops=target_ops,
+                repo_root=repo_root,
+                shift_records=shift_records,
+            )
+        except Exception as exc:
+            _log_degraded_hook("thompson_bandit", exc, ops_dir=target_ops)
+        try:
+            result["pareto_bandit_updates"] = _update_pareto_bandit_on_retire(
+                target_ops=target_ops,
+                shift_records=shift_records,
+            )
+        except Exception as exc:
+            _log_degraded_hook("pareto_bandit", exc, ops_dir=target_ops)
+        auto_evolve_ran, speciation_ran = _run_amortized_speciation_and_evolve(
+            repo_root=repo_root,
+            target_ops=target_ops,
+            retired_count=len(shift_records),
+            ctx=ctx,
+        )
+        result["auto_evolve_ran"] = auto_evolve_ran
+        result["speciation_ran"] = speciation_ran
+
     result["budget_settled"] = settled_ids
     return result
 
@@ -175,6 +696,20 @@ def cmd_rotate(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr, flush=True)
         return 2
+    if (
+        result.get("ok", False)
+        and not bool(getattr(args, "dry_run", False))
+        and bool(getattr(args, "archive", True))
+        and not _should_skip_auto_reap(args)
+    ):
+        try:
+            ob._best_effort_reap_orphans(
+                shifts_dir=str(getattr(args, "shifts_dir", "") or ""),
+                repo_root=str(getattr(args, "repo_root", "") or ""),
+                dry_run=False,
+            )
+        except Exception as exc:
+            _log_degraded_hook("auto_reap_orphans", exc)
     print(json.dumps(result, indent=2), flush=True)
     return 0 if result.get("ok", False) else 1
 
@@ -219,6 +754,12 @@ def cmd_retire(args: argparse.Namespace) -> int:
     archive_flag = bool(getattr(args, "archive", True))
     raw_recursive = getattr(args, "recursive", None)
     recursive_flag = True if raw_recursive is None else bool(raw_recursive)
+    cascade_active_flag = bool(getattr(args, "cascade_active", False))
+    exclude_cids_arg = [
+        str(c).strip()
+        for c in (getattr(args, "exclude_cid", None) or [])
+        if str(c).strip()
+    ]
     prefix_arg = args.prefix or "[SHIFT-ENDED]"
     dry_run_flag = bool(getattr(args, "dry_run", False))
 
@@ -235,16 +776,32 @@ def cmd_retire(args: argparse.Namespace) -> int:
         explicit_shifts_dir=shifts_dir_arg or None,
     )
 
+    def _call_retire_tree(target_cid: str, *, manifest_path_val: str = "") -> dict[str, Any]:
+        try:
+            return ob.retire_conversation_tree(
+                target_cid,
+                archive=archive_flag,
+                recursive=recursive_flag,
+                prefix=prefix_arg,
+                shifts_dir=shifts_dir_arg,
+                repo_root=repo_root_arg,
+                manifest_path=manifest_path_val,
+                cascade_active=cascade_active_flag,
+                exclude_cids=exclude_cids_arg,
+            )
+        except TypeError:
+            return ob.retire_conversation_tree(
+                target_cid,
+                archive=archive_flag,
+                recursive=recursive_flag,
+                prefix=prefix_arg,
+                shifts_dir=shifts_dir_arg,
+                repo_root=repo_root_arg,
+                manifest_path=manifest_path_val,
+            )
+
     def _retire_one_cid(target_cid: str) -> dict[str, Any]:
-        return ob.retire_conversation_tree(
-            target_cid,
-            archive=archive_flag,
-            recursive=recursive_flag,
-            prefix=prefix_arg,
-            shifts_dir=shifts_dir_arg,
-            repo_root=repo_root_arg,
-            manifest_path=manifest_arg,
-        )
+        return _call_retire_tree(target_cid, manifest_path_val=manifest_arg)
 
     if all_completed_flag and not cid_arg:
         cards_map = ob._load_shift_cards_map(resolved_shifts_dir, repo_root=resolved_repo)
@@ -350,6 +907,15 @@ def cmd_retire(args: argparse.Namespace) -> int:
             "errors": errors,
             "post_retire": post_retire,
         }
+        if not dry_run_flag and archive_flag and not _should_skip_auto_reap(args):
+            try:
+                ob._best_effort_reap_orphans(
+                    shifts_dir=shifts_dir_arg,
+                    repo_root=str(resolved_repo or ""),
+                    dry_run=False,
+                )
+            except Exception as exc:
+                _log_degraded_hook("auto_reap_orphans", exc, ops_dir=retire_ops_dir)
         print(json.dumps(payload), flush=True)
         return 1 if errors else 0
 
@@ -444,15 +1010,7 @@ def cmd_retire(args: argparse.Namespace) -> int:
             m_slot_by_cid = {lc: sl for sl, lc in manifest_targets}
 
             def _retire_manifest_cid(target_cid: str) -> dict[str, Any]:
-                return ob.retire_conversation_tree(
-                    target_cid,
-                    archive=archive_flag,
-                    recursive=recursive_flag,
-                    prefix=prefix_arg,
-                    shifts_dir=shifts_dir_arg,
-                    repo_root=repo_root_arg,
-                    manifest_path=str(manifest_path),
-                )
+                return _call_retire_tree(target_cid, manifest_path_val=str(manifest_path))
 
             if ob.parallel_retire_tree is not None and len(m_cids) > 1:
                 rpc_results = ob.parallel_retire_tree(
@@ -507,6 +1065,15 @@ def cmd_retire(args: argparse.Namespace) -> int:
             "errors": errors,
             "post_retire": post_retire,
         }
+        if not dry_run_flag and archive_flag and not _should_skip_auto_reap(args):
+            try:
+                ob._best_effort_reap_orphans(
+                    shifts_dir=shifts_dir_arg,
+                    repo_root=str(resolved_repo or ""),
+                    dry_run=False,
+                )
+            except Exception as exc:
+                _log_degraded_hook("auto_reap_orphans", exc, ops_dir=retire_ops_dir)
         print(json.dumps(payload), flush=True)
         return 1 if errors else 0
 
@@ -524,15 +1091,7 @@ def cmd_retire(args: argparse.Namespace) -> int:
         )
         return 0
 
-    result = ob.retire_conversation_tree(
-        cid_arg,
-        archive=archive_flag,
-        recursive=recursive_flag,
-        prefix=prefix_arg,
-        shifts_dir=shifts_dir_arg,
-        repo_root=repo_root_arg,
-        manifest_path=manifest_arg,
-    )
+    result = _call_retire_tree(cid_arg, manifest_path_val=manifest_arg)
     ops_dir_arg = str(getattr(args, "ops_dir", "") or "").strip() or None
     res_id = str(getattr(args, "budget_reservation_id", "") or "").strip()
     retired_card: dict[str, Any] = {}
@@ -592,12 +1151,15 @@ def cmd_retire(args: argparse.Namespace) -> int:
             "role": delegation_mode,
         },
     )
-    if not dry_run_flag and archive_flag is not False and recursive_flag is not False:
-        ob._best_effort_reap_orphans(
-            shifts_dir=shifts_dir_arg,
-            repo_root=str(resolved_repo or ""),
-            dry_run=dry_run_flag,
-        )
+    if not dry_run_flag and archive_flag is not False and not _should_skip_auto_reap(args):
+        try:
+            ob._best_effort_reap_orphans(
+                shifts_dir=shifts_dir_arg,
+                repo_root=str(resolved_repo or ""),
+                dry_run=dry_run_flag,
+            )
+        except Exception as exc:
+            _log_degraded_hook("auto_reap_orphans", exc, ops_dir=retire_ops_dir)
     print(json.dumps(result), flush=True)
     return 1 if result.get("descendant_errors") else 0
 
@@ -754,7 +1316,28 @@ def register_retire_commands(subparsers, org_bus_mod=None):
     p_retire.add_argument("--archive", dest="archive", action="store_true")
     p_retire.add_argument("--no-archive", dest="archive", action="store_false")
     p_retire.add_argument("--recursive", dest="recursive", action="store_true")
-    p_retire.add_argument("--no-recursive", dest="recursive", action="store_false")
+    p_retire.add_argument("--no-recursive", "--no-cascade", dest="recursive", action="store_false")
+    p_retire.add_argument(
+        "--cascade-active",
+        dest="cascade_active",
+        action="store_true",
+        default=False,
+        help="Explicitly opt in to cascading retirement into live RUNNING children",
+    )
+    p_retire.add_argument(
+        "--exclude-cid",
+        dest="exclude_cid",
+        action="append",
+        default=[],
+        help="Repeatable conversation ID to exclude from cascading retirement",
+    )
+    p_retire.add_argument(
+        "--no-reap-orphans",
+        dest="reap_orphans",
+        action="store_false",
+        default=True,
+        help="Skip automatic lightweight orphan reaping after retire",
+    )
     p_retire.add_argument("--prefix", default="[SHIFT-ENDED]")
     p_retire.add_argument("--repo-root", default="", help="Optional repository root hint for locating shift cards")
     p_retire.add_argument("--shifts-dir", default="", help="Optional override shifts index directory")

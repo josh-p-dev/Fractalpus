@@ -708,16 +708,62 @@ class HeartbeatSupervisorDaemon:
                         else:
                             routed_via_comms_v2 = False
                             try:
-                                from fractalpus.comms.router import send_envelope
+                                import importlib
 
-                                send_envelope(
-                                    recipient=parent_cid,
-                                    event="HEARTBEAT_ALERT",
-                                    payload=push_payload,
+                                comms_router = importlib.import_module(
+                                    "fractalpus.comms.router"
                                 )
-                                routed_via_comms_v2 = True
-                                push_transport = "comms_v2"
-                                push_rc = 0
+
+                                send_comms_fn = getattr(
+                                    comms_router, "send_comms_message", None
+                                )
+                                if callable(send_comms_fn):
+                                    comms_res = send_comms_fn(
+                                        to=parent_cid,
+                                        kind="HEARTBEAT_ALERT",
+                                        message=json.dumps(push_payload, sort_keys=True),
+                                        payload=push_payload,
+                                        sender_cid=cid,
+                                        sender_role="heartbeat_supervisor",
+                                        ops_dir=self.repo_root / ".ops",
+                                    )
+                                    if comms_res is None:
+                                        routed_via_comms_v2 = True
+                                    elif isinstance(comms_res, dict):
+                                        has_error = bool(comms_res.get("error"))
+                                        routed_via_comms_v2 = bool(
+                                            (
+                                                comms_res.get("ok")
+                                                or comms_res.get("delivered")
+                                            )
+                                            and not has_error
+                                        )
+                                    else:
+                                        routed_via_comms_v2 = bool(comms_res)
+                                else:
+                                    send_env_fn = getattr(
+                                        comms_router, "send_envelope", None
+                                    )
+                                    if callable(send_env_fn):
+                                        env_res = send_env_fn(
+                                            recipient=parent_cid,
+                                            event="HEARTBEAT_ALERT",
+                                            payload=push_payload,
+                                        )
+                                        if isinstance(env_res, dict):
+                                            has_error = bool(env_res.get("error"))
+                                            routed_via_comms_v2 = bool(
+                                                (
+                                                    env_res.get("ok")
+                                                    or env_res.get("delivered")
+                                                )
+                                                and not has_error
+                                            )
+                                        else:
+                                            routed_via_comms_v2 = True
+                                if routed_via_comms_v2:
+                                    push_transport = "comms_v2"
+                                    push_rc = 0
                             except Exception:
                                 routed_via_comms_v2 = False
 

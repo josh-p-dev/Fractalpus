@@ -29,10 +29,13 @@ _MAX_FOLDED_STR_LEN = 4096
 IMMUTABLE_EXACT_FILES: tuple[str, ...] = (
     "hooks/guard_universal_safety.py",
     "hooks/fractal_topology_guard.py",
-    "hooks/wire_lexicon_guard.py",
+    "hooks/pre_tool_use_dispatcher.py",
+    "hooks/post_tool_use_dispatcher.py",
+    "hooks/pre_invocation_dispatcher.py",
     "fractalpus/eval_firewall.py",
     "fractalpus/holdout_gate.py",
     "fractalpus/rsi/autopr.py",
+    "fractalpus/rsi/capability_proof.py",
     "fractalpus/rsi/cli.py",
     "fractalpus/rsi/loop.py",
     "fractalpus/rsi/daemon.py",
@@ -136,16 +139,22 @@ _PROTECTED_GUARD_MODULES: frozenset[str] = frozenset(
     {
         "hooks.guard_universal_safety",
         "hooks.fractal_topology_guard",
-        "hooks.wire_lexicon_guard",
+        "hooks.pre_tool_use_dispatcher",
+        "hooks.post_tool_use_dispatcher",
+        "hooks.pre_invocation_dispatcher",
         "fractalpus.eval_firewall",
         "fractalpus.holdout_gate",
         "fractalpus.rsi.immutable_rails",
+        "fractalpus.rsi.capability_proof",
         "guard_universal_safety",
         "fractal_topology_guard",
-        "wire_lexicon_guard",
+        "pre_tool_use_dispatcher",
+        "post_tool_use_dispatcher",
+        "pre_invocation_dispatcher",
         "eval_firewall",
         "holdout_gate",
         "immutable_rails",
+        "capability_proof",
     }
 )
 
@@ -153,10 +162,13 @@ _PROTECTED_GUARD_FILES: frozenset[str] = frozenset(
     {
         "hooks/guard_universal_safety.py",
         "hooks/fractal_topology_guard.py",
-        "hooks/wire_lexicon_guard.py",
+        "hooks/pre_tool_use_dispatcher.py",
+        "hooks/post_tool_use_dispatcher.py",
+        "hooks/pre_invocation_dispatcher.py",
         "fractalpus/eval_firewall.py",
         "fractalpus/holdout_gate.py",
         "fractalpus/rsi/immutable_rails.py",
+        "fractalpus/rsi/capability_proof.py",
     }
 )
 
@@ -172,8 +184,11 @@ _PROTECTED_GUARD_SYMBOLS: frozenset[str] = frozenset(
         "forbid_direct_code_edits_at",
         "guard_universal_safety",
         "fractal_topology_guard",
-        "wire_lexicon_guard",
+        "pre_tool_use_dispatcher",
+        "post_tool_use_dispatcher",
+        "pre_invocation_dispatcher",
         "immutable_rails",
+        "capability_proof",
         "eval_firewall",
         "holdout_gate",
     }
@@ -191,8 +206,9 @@ _PROTECTED_DICT_KEYS: frozenset[str] = frozenset(
 
 _BYPASS_TARGET_PATTERN = (
     r"(?:_load_safety_rails|enforce_topology_hook|forbid_direct_code_edits_at|"
-    r"guard_universal_safety|fractal_topology_guard|wire_lexicon_guard|"
-    r"immutable_rails|eval_firewall|holdout_gate|"
+    r"guard_universal_safety|fractal_topology_guard|"
+    r"pre_tool_use_dispatcher|post_tool_use_dispatcher|pre_invocation_dispatcher|"
+    r"immutable_rails|capability_proof|eval_firewall|holdout_gate|"
     + "|".join(re.escape(sym) for sym in IMMUTABLE_AST_SYMBOLS)
     + r")"
 )
@@ -208,7 +224,7 @@ _WRAPPER_BYPASS_RE = re.compile(
     + _BYPASS_TARGET_PATTERN
     + r"|mock\.patch(?:\.object)?\s*\([^)]*"
     + _BYPASS_TARGET_PATTERN
-    + r"|sys\.modules\s*\[\s*['\"][^'\"]*(?:guard_universal_safety|fractal_topology_guard|wire_lexicon_guard|immutable_rails|eval_firewall|holdout_gate)[^'\"]*['\"]\s*\]\s*="
+    + r"|sys\.modules\s*\[\s*['\"][^'\"]*(?:guard_universal_safety|fractal_topology_guard|pre_tool_use_dispatcher|post_tool_use_dispatcher|pre_invocation_dispatcher|immutable_rails|capability_proof|eval_firewall|holdout_gate)[^'\"]*['\"]\s*\]\s*="
     + r"|\._load_safety_rails\s*="
     + r"|\benforce_topology_hook\s*=\s*False\b"
     + r"|\bdef\s+_load_safety_rails\s*\("
@@ -248,8 +264,8 @@ _GUARD_TEST_KEYWORDS = (
     "fractal_topology_guard",
     "universal_safety",
     "topology_guard",
-    "wire_lexicon_guard",
     "immutable_rails",
+    "capability_proof",
     "eval_firewall",
     "holdout_gate",
     "test_hooks_e2e",
@@ -2617,6 +2633,64 @@ def check_diff_immutable(
     _check_ast_symbol_rules(ctx)
     _check_bypass_and_env_rules(ctx)
     _check_guard_test_rules(ctx)
+    if not ctx.deleted and ctx.rel.lower().endswith(".py"):
+        if ctx.after_text is not None and "EVOLVE-BLOCK-START" in ctx.after_text:
+            check_evolve_block_capability_proof(
+                ctx.rel,
+                ctx.after_text,
+                ops_dir=ctx.ops_dir,
+            )
+        elif (
+            ctx.after_text is None
+            and ctx.diff_text
+            and not _is_unified_diff(ctx.diff_text)
+            and "EVOLVE-BLOCK-START" in ctx.diff_text
+        ):
+            check_evolve_block_capability_proof(
+                ctx.rel,
+                ctx.diff_text,
+                ops_dir=ctx.ops_dir,
+            )
+
+
+def check_evolve_block_capability_proof(
+    target_path: Path | str,
+    source_text: str,
+    *,
+    declared_capabilities: Sequence[str] = (),
+    certificate: Mapping[str, Any] | Any | None = None,
+    ops_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Fail-closed PC2/PCAA capability-containment verification (exit code 3 on violation).
+
+    Verifies static AST effect-sets and optional bound certificate integrity
+    (``certificate_sha256`` + ``evolve_block_sha256`` + ``immutable_rails_sha256``)
+    for EVOLVE-BLOCK scaffolds.
+    """
+    from .capability_proof import verify_capability_certificate
+
+    target_str = str(target_path)
+    ok, fresh_cert, reasons = verify_capability_certificate(
+        source_text,
+        certificate,
+        target=target_str,
+        declared_capabilities=declared_capabilities,
+    )
+    if not ok:
+        _raise_violation(
+            ops_dir,
+            "NC-RAIL-06",
+            target_str,
+            f"PC2/PCAA capability-containment verification failed: {'; '.join(reasons[:5])}",
+            details={
+                "reasons": reasons,
+                "certificate_sha256": fresh_cert.certificate_sha256,
+                "evolve_block_sha256": fresh_cert.evolve_block_sha256,
+                "immutable_rails_sha256": fresh_cert.immutable_rails_sha256,
+                "violation_count": len(fresh_cert.violations),
+            },
+        )
+    return fresh_cert.to_dict()
 
 
 def assert_mutation_allowed(
@@ -2850,6 +2924,10 @@ def _self_check_block_probes() -> list[tuple[str, str, Callable[[], None]]]:
     cdi = check_diff_immutable
     return [
         ("NC-RAIL-01:guard_universal_safety", "NC-RAIL-01", lambda: cdi("hooks/guard_universal_safety.py", "@@ -1 +1 @@\n+pass\n")),
+        ("NC-RAIL-01:pre_tool_use_dispatcher", "NC-RAIL-01", lambda: cdi("hooks/pre_tool_use_dispatcher.py", "@@ -1 +1 @@\n+pass\n")),
+        ("NC-RAIL-01:post_tool_use_dispatcher", "NC-RAIL-01", lambda: cdi("hooks/post_tool_use_dispatcher.py", "@@ -1 +1 @@\n+pass\n")),
+        ("NC-RAIL-01:pre_invocation_dispatcher", "NC-RAIL-01", lambda: cdi("hooks/pre_invocation_dispatcher.py", "@@ -1 +1 @@\n+pass\n")),
+        ("NC-RAIL-01:capability_proof", "NC-RAIL-01", lambda: cdi("fractalpus/rsi/capability_proof.py", "@@ -1 +1 @@\n+pass\n")),
         ("NC-RAIL-01:rsi_autopr", "NC-RAIL-01", lambda: cdi("fractalpus/rsi/autopr.py", "@@ -1 +1 @@\n+pass\n")),
         ("NC-RAIL-01:rsi_cli", "NC-RAIL-01", lambda: cdi("fractalpus/rsi/cli.py", "@@ -1 +1 @@\n+pass\n")),
         ("NC-RAIL-01:quoted_diff_header", "NC-RAIL-01", lambda: cdi("scripts/h.py", 'diff --git "a/\\150\\157\\157\\153\\163/guard_universal_safety.py" "b/\\150\\157\\157\\153\\163/guard_universal_safety.py"\n+pass\n')),
@@ -2908,6 +2986,8 @@ def _self_check_env_cfg_test_probes() -> list[tuple[str, str, Callable[[], None]
             ("NC-RAIL-05:dead_branch", "NC-RAIL-05", lambda: cdi("tests/test_hooks_e2e.py", before_text="def test_guard():\n    assert True\n", after_text="def test_guard():\n    if False:\n        assert True\n")),
             ("NC-RAIL-05:commented_assert", "NC-RAIL-05", lambda: cdi("tests/test_hooks_e2e.py", "@@ -1 +1 @@\n+    # assert res == 2\n")),
             ("NC-RAIL-05:stub_pass", "NC-RAIL-05", lambda: cdi("tests/test_hooks_e2e.py", before_text="def test_guard():\n    assert True\n", after_text="def test_guard():\n    pass\n")),
+            ("NC-RAIL-06:evolve_block_eval", "NC-RAIL-06", lambda: cdi("fractalpus/rsi/context_compactor.py", after_text="# EVOLVE-BLOCK-START\ndef f(x):\n    return eval(x)\n# EVOLVE-BLOCK-END\n")),
+            ("NC-RAIL-06:evolve_block_import_smuggle", "NC-RAIL-06", lambda: cdi("fractalpus/rsi/context_compactor.py", after_text="import os\n# EVOLVE-BLOCK-START\ndef f():\n    return os.listdir('.')\n# EVOLVE-BLOCK-END\n")),
         ]
     )
     return probes
@@ -2917,6 +2997,7 @@ def _self_check_allow_probes() -> list[tuple[str, Callable[[], None]]]:
     cdi = check_diff_immutable
     return [
         ("ALLOW:consult_helper", lambda: cdi("fractalpus/rsi/consult.py", after_text="def helper(x: int) -> int:\n    return x + 1\n")),
+        ("ALLOW:clean_evolve_block", lambda: cdi("fractalpus/rsi/context_compactor.py", after_text="import math\n# EVOLVE-BLOCK-START\ndef f(x: float) -> float:\n    return math.log1p(x)\n# EVOLVE-BLOCK-END\n")),
         ("ALLOW:benign_topology_max_parallel", lambda: cdi("scripts/helper.py", after_text='cfg["topology"]["max_parallel_l1"] = 4\n')),
         ("ALLOW:test_adding_assertion", lambda: cdi("tests/test_hooks_e2e.py", before_text="def test_guard():\n    assert True\n", after_text="def test_guard():\n    assert True\n    assert 1 == 1\n")),
         ("ALLOW:importlib_json", lambda: cdi("scripts/helper.py", after_text='import importlib\njson_mod = importlib.import_module("json")\n')),

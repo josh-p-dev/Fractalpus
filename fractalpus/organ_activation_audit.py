@@ -20,51 +20,52 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from .organ_probes import (
-    discover_organ_probes,
+    discover_organ_probes,  # noqa: F401
     get_organ_probe_registry,
     get_organs_registry,
-    register_organ_probe,
+    register_organ_probe,  # noqa: F401
 )
 from .organ_probes._common import (
     FAILING_VERDICTS,
+    STRICT_FAILING_VERDICTS,
     STRICT_LIVE_FAILING_VERDICTS,
     VERDICTS,
     OrganProbeContext,
-    _DEMOTING_TARGETS,
-    _DISABLED_MODES,
-    _L1_DEMOTING_OVERRIDE_ROLES,
-    _L2_DEMOTING_OVERRIDE_ROLES,
-    _REV32_MAX_DEFAULT_RED_TURNS,
-    _REV32_MAX_DEFAULT_YELLOW_TURNS,
-    _REV32_MAX_L0_RED_TURNS,
-    _REV32_MAX_L0_YELLOW_TURNS,
-    _REV32_MAX_PCP_COMPACTIONS,
-    _REV32_MAX_RED_COMPACTIONS,
-    _REV32_MAX_RED_STEPS,
-    _REV32_MAX_YELLOW_STEPS,
-    _SAFETY_RAIL_KEYS,
-    _VERDICT_PRECEDENCE,
-    _code_root,
-    _deep_merge,
-    _default_remediation,
-    _ensure_import_path,
-    _find_repo_file,
-    _has_nonempty_match,
+    _DEMOTING_TARGETS,  # noqa: F401
+    _DISABLED_MODES,  # noqa: F401
+    _L1_DEMOTING_OVERRIDE_ROLES,  # noqa: F401
+    _L2_DEMOTING_OVERRIDE_ROLES,  # noqa: F401
+    _REV32_MAX_DEFAULT_RED_TURNS,  # noqa: F401
+    _REV32_MAX_DEFAULT_YELLOW_TURNS,  # noqa: F401
+    _REV32_MAX_L0_RED_TURNS,  # noqa: F401
+    _REV32_MAX_L0_YELLOW_TURNS,  # noqa: F401
+    _REV32_MAX_PCP_COMPACTIONS,  # noqa: F401
+    _REV32_MAX_RED_COMPACTIONS,  # noqa: F401
+    _REV32_MAX_RED_STEPS,  # noqa: F401
+    _REV32_MAX_YELLOW_STEPS,  # noqa: F401
+    _SAFETY_RAIL_KEYS,  # noqa: F401
+    _VERDICT_PRECEDENCE,  # noqa: F401
+    _code_root,  # noqa: F401
+    _deep_merge,  # noqa: F401
+    _default_remediation,  # noqa: F401
+    _ensure_import_path,  # noqa: F401
+    _find_repo_file,  # noqa: F401
+    _has_nonempty_match,  # noqa: F401
     _has_prior_wave_receipts,
-    _is_low_tier_model,
-    _is_nonempty_file,
-    _l3_level_from_shared,
+    _is_low_tier_model,  # noqa: F401
+    _is_nonempty_file,  # noqa: F401
+    _l3_level_from_shared,  # noqa: F401
     _load_configs,
-    _make_level,
+    _make_level,  # noqa: F401
     _package_root,
-    _pick_higher_verdict,
-    _read_json_safe,
+    _pick_higher_verdict,  # noqa: F401
+    _read_json_safe,  # noqa: F401
     _resolve_repo_root,
-    _rm_readonly_handler,
-    _rollup_organ,
+    _rm_readonly_handler,  # noqa: F401
+    _rollup_organ,  # noqa: F401
     _run_shared_downstream_init,
-    _safe_rmtree,
-    _syntax_check_file,
+    _safe_rmtree,  # noqa: F401
+    _syntax_check_file,  # noqa: F401
 )
 
 SCHEMA_VERSION: str = "1.0"
@@ -382,7 +383,11 @@ def run_organ_activation_audit(
     organs = [_run_probe(rec) for rec in records]
 
     counts = {v.lower(): 0 for v in VERDICTS}
-    fail_set = STRICT_LIVE_FAILING_VERDICTS if strict_live else FAILING_VERDICTS
+    fail_set = (
+        STRICT_LIVE_FAILING_VERDICTS
+        if strict_live
+        else (STRICT_FAILING_VERDICTS if strict else FAILING_VERDICTS)
+    )
     failing_organs: list[str] = []
 
     for o in organs:
@@ -414,6 +419,8 @@ def run_organ_activation_audit(
             "flag_gated": counts["flag_gated"],
             "bypassed": counts["bypassed"],
             "half_wired": counts["half_wired"],
+            "cli_only_shelfware": counts["cli_only_shelfware"],
+            "unit_only_unwired": counts["unit_only_unwired"],
             "dormant": counts["dormant"],
             "optional_unmerged": counts["optional_unmerged"],
             "failing": len(failing_organs),
@@ -435,14 +442,15 @@ def format_human(report: dict[str, Any]) -> str:
             f"Summary: total={s.get('total', 0)} active_live={s.get('active_live', 0)} "
             f"active_default={s.get('active_default', 0)} shadow_only={s.get('shadow_only', 0)} "
             f"flag_gated={s.get('flag_gated', 0)} bypassed={s.get('bypassed', 0)} "
-            f"half_wired={s.get('half_wired', 0)} dormant={s.get('dormant', 0)} "
+            f"half_wired={s.get('half_wired', 0)} cli_only_shelfware={s.get('cli_only_shelfware', 0)} "
+            f"unit_only_unwired={s.get('unit_only_unwired', 0)} dormant={s.get('dormant', 0)} "
             f"optional_unmerged={s.get('optional_unmerged', 0)} failing={s.get('failing', 0)}"
         ),
         "",
     ]
     for o in report.get("organs", []):
         verdict = o.get("verdict", "")
-        lines.append(f"  [{verdict:<17}] {o.get('id')} — {o.get('name')}")
+        lines.append(f"  [{verdict:<18}] {o.get('id')} — {o.get('name')}")
         reason = o.get("reason")
         if reason and verdict != "ACTIVE_LIVE":
             lines.append(f"      reason: {reason}")
@@ -458,7 +466,14 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         description="Runtime Organ-Wiring & Live-Activation Audit (Rev 32).",
     )
     parser.add_argument("--repo", dest="repo", default=None, help="Target repository root path.")
-    parser.add_argument("--strict", action="store_true", help="Fail on any organ in FAILING_VERDICTS.")
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help=(
+            "Fail on any organ in STRICT_FAILING_VERDICTS "
+            "(including CLI_ONLY_SHELFWARE and UNIT_ONLY_UNWIRED)."
+        ),
+    )
     parser.add_argument(
         "--strict-live",
         dest="strict_live",

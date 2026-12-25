@@ -335,6 +335,31 @@ def _load_polyglot_onboard() -> Any | None:
         return module
 
 
+def _load_stack_profiler() -> Any | None:
+    """Load ``fractalpus.stack_profiler`` without mutating ``sys.path``."""
+    try:
+        from fractalpus import stack_profiler as module
+        return module
+    except ImportError:
+        pkg_root = Path(__file__).resolve().parent.parent / "fractalpus" / "stack_profiler"
+        init_path = pkg_root / "__init__.py"
+        if not init_path.is_file():
+            return None
+        spec = importlib.util.spec_from_file_location(
+            "fractalpus.stack_profiler",
+            init_path,
+            submodule_search_locations=[str(pkg_root)],
+        )
+        if spec is None or spec.loader is None:
+            return None
+        module = importlib.util.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(module)
+        except Exception:
+            return None
+        return module
+
+
 def _fallback_parse_concurrency_limit(value: Any) -> int | None:
     """Parse a concurrency limit into a positive ``int`` or ``None`` (unlimited)."""
     if value is None:
@@ -687,6 +712,7 @@ def _build_fractalpus_config(
     target_schema: str,
     concurrency_limits: dict[str, int | None] | None = None,
     ghost_hands_enabled: bool = True,
+    stack_profile_overlay: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     resolved = _resolve_concurrency_limits(concurrency_limits=concurrency_limits)
     topology = {key: resolved[key] for key in CONCURRENCY_TOPOLOGY_KEYS}
@@ -733,6 +759,8 @@ def _build_fractalpus_config(
         config["v2_api"] = {"enabled": True, "schema_version": "2.0"}
         config["release_train"] = {"enabled": True, "channel": "stable"}
         config["contributor_economy"] = {"enabled": True, "mode": "standard"}
+    if isinstance(stack_profile_overlay, dict) and "stack_profile" in stack_profile_overlay:
+        config["stack_profile"] = stack_profile_overlay["stack_profile"]
     return config
 
 
@@ -931,11 +959,25 @@ def quick_onboard_repo(
         "MODEL_WORKER": HELIUM_ECO_MODELS["worker"],
     }
 
+    stack_report: Any | None = None
+    stack_overlay: dict[str, Any] | None = None
+    if repo_root.is_dir():
+        sp_mod = _load_stack_profiler()
+        profile_fn = getattr(sp_mod, "profile_repo", None)
+        if callable(profile_fn):
+            try:
+                stack_report = profile_fn(repo_root)
+                stack_overlay = stack_report.to_init_overlay()
+            except Exception:
+                stack_report = None
+                stack_overlay = None
+
     fractalpus_cfg = _build_fractalpus_config(
         airgap=airgap,
         target_schema=target_schema,
         concurrency_limits=resolved_limits,
         ghost_hands_enabled=ghost_hands_enabled,
+        stack_profile_overlay=stack_overlay,
     )
     mission_rendered = _render_template(
         "MISSION.json.tmpl",
@@ -1076,6 +1118,12 @@ def quick_onboard_repo(
         "gitignore_patterns_added": gitignore_patterns_added,
         "jev_api_key_configured": jev_api_key_configured,
         "contention_radar": contention_radar,
+        "stack_profile": stack_report.to_dict() if stack_report is not None else None,
+        "recommended_specialists": list(stack_report.recommended_specialists) if stack_report is not None else [],
+        "domain_cartridges": list(stack_report.domain_cartridges) if stack_report is not None else [],
+        "smartscripts": list(stack_report.smartscripts) if stack_report is not None else [],
+        "hotspots": list(stack_report.hotspots) if stack_report is not None else [],
+        "mcp_hint": "fractalpus mcp serve",
         "doctor_ok": doctor_ok,
         "head_unborn": head_unborn,
         "bootstrapped_main": bootstrapped_main,
@@ -1200,6 +1248,15 @@ def main(argv: list[str] | None = None) -> int:
         )
         if result["jev_api_key_configured"]:
             print(f"  auto-transmission: {_JEV_ROI_EXPLAINER}")
+        sp = result.get("stack_profile")
+        if isinstance(sp, dict):
+            detected_ids = [s.get("stack_id", "") for s in (sp.get("stacks") or []) if isinstance(s, dict)]
+            print(
+                f"  stack-profile: stacks={', '.join(detected_ids) or 'none'} | "
+                f"specialists={', '.join(result.get('recommended_specialists') or []) or 'none'} | "
+                f"cartridges={', '.join(result.get('domain_cartridges') or []) or 'none'} | "
+                f"mcp={result.get('mcp_hint', 'fractalpus mcp serve')}"
+            )
         radar_line = _format_contention_radar_line(result.get("contention_radar"))
         if radar_line:
             print(f"  contention-radar: {radar_line}")

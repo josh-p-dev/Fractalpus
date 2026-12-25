@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import tempfile
+import time
+from pathlib import Path
 from typing import Any
 
 from . import register_organ_probe
@@ -12,8 +15,42 @@ from ._common import (
     _l3_level_from_shared,
     _make_level,
     _rollup_organ,
-    _syntax_check_file,
 )
+
+
+def _run_exorcist_runtime_smoke() -> tuple[bool, str, dict[str, Any]]:
+    """Execute a real zero-flag harvest_repo_evidence smoke check in a temp dir."""
+    t0 = time.perf_counter()
+    try:
+        from fractalpus.exorcist import harvest_repo_evidence
+    except Exception as exc:
+        return False, f"Failed to import fractalpus.exorcist: {exc}", {"error": str(exc)}
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="fp_probe_exorcist_") as tmp:
+            tmp_dir = Path(tmp)
+            (tmp_dir / "AGENTS.md").write_text("# Smoke Repo\n- Keep it clean.\n", encoding="utf-8")
+            (tmp_dir / "app.py").write_text("def hello() -> str:\n    return 'ok'\n", encoding="utf-8")
+            packet = harvest_repo_evidence(tmp_dir, max_files=10)
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            doc_count = len(packet.instruction_docs)
+            ok = packet.schema_version == "1.0" and doc_count >= 1
+            evidence: dict[str, Any] = {
+                "runtime_smoke": "exorcist.harvest_repo_evidence",
+                "schema_version": packet.schema_version,
+                "instruction_docs_count": doc_count,
+                "elapsed_ms": elapsed_ms,
+            }
+            if not ok:
+                return False, "exorcist.harvest_repo_evidence runtime smoke assertions failed.", evidence
+            return (
+                True,
+                f"exorcist.harvest_repo_evidence zero-flag runtime smoke passed ({doc_count} doc(s) in {elapsed_ms}ms).",
+                evidence,
+            )
+    except Exception as exc:
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return False, f"exorcist runtime smoke raised {type(exc).__name__}: {exc}", {"error": str(exc), "elapsed_ms": elapsed_ms}
 
 
 @register_organ_probe(
@@ -67,13 +104,14 @@ def audit_exorcist(ctx: OrganProbeContext) -> dict[str, Any]:
         assert mod_path is not None
         l1 = _make_level("pass", "exorcist.py and skills/exorcise/SKILL.md both present.", {})
         l1_v = None
-        ok, err = _syntax_check_file(mod_path)
-        if not ok:
+        smoke_ok, smoke_msg, smoke_ev = _run_exorcist_runtime_smoke()
+        smoke_ev["file"] = str(mod_path)
+        if not smoke_ok:
             l2_v = "HALF_WIRED"
-            l2 = _make_level("fail", f"exorcist.py syntax error: {err}", {})
+            l2 = _make_level("fail", smoke_msg, smoke_ev)
         else:
             l2_v = None
-            l2 = _make_level("pass", "exorcist.py compiles cleanly.", {})
+            l2 = _make_level("pass", smoke_msg, smoke_ev)
 
     l3 = _l3_level_from_shared(init_res)
     exo_hits = _has_nonempty_match(repo_root / ".ops", "*exorcis*")

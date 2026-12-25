@@ -426,11 +426,19 @@ class AutopilotDaemonSupervisor:
     def _run_orphan_reaper(self, *, dry_run: bool) -> dict[str, Any]:
         from fractalpus.bus.reap_orphans import sweep_orphans
 
-        return sweep_orphans(
-            repo_root=str(self.repo_dir),
-            shifts_dir=str(self.shifts_dir),
-            dry_run=dry_run,
-        )
+        try:
+            return sweep_orphans(
+                repo_root=str(self.repo_dir),
+                shifts_dir=str(self.shifts_dir),
+                dry_run=dry_run,
+                include_workspace_sweep=not dry_run,
+            )
+        except TypeError:
+            return sweep_orphans(
+                repo_root=str(self.repo_dir),
+                shifts_dir=str(self.shifts_dir),
+                dry_run=dry_run,
+            )
 
     def _run_stigmergic_reaper(self, *, dry_run: bool) -> dict[str, Any]:
         if dry_run:

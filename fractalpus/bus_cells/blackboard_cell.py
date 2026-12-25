@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 from ._shared import (
     Any,
     _be_create_blind_excerpt,
@@ -85,6 +87,171 @@ def emit_shift_memory_rollup(
         return {"available": False, "error": str(exc)}
 
 
+def _resolve_bitemporal_ops_dir(
+    eff_base: pathlib.Path,
+    *,
+    explicit_base: bool,
+) -> pathlib.Path | None:
+    """Resolve the `.ops` directory corresponding to `eff_base` without leaking cwd in tests."""
+    markers = (
+        "causal_memory.jsonl",
+        "graveyard.jsonl",
+        "causal_graveyard.json",
+        "blackboard_g1.json",
+    )
+    candidates: list[pathlib.Path] = []
+    if eff_base.name == "memory_rollups":
+        candidates.append(eff_base.parent)
+    candidates.append(eff_base)
+    if eff_base.parent not in candidates:
+        candidates.append(eff_base.parent)
+    if not explicit_base:
+        default_ops = pathlib.Path(".ops")
+        if default_ops not in candidates:
+            candidates.append(default_ops)
+
+    for cand in candidates:
+        if not cand.is_dir():
+            continue
+        if any((cand / m).is_file() for m in markers) or (cand / "research" / "prior_art_pyramid.jsonl").is_file():
+            return cand
+    return None
+
+
+def _entry_char_len(entry: dict[str, Any]) -> int:
+    for key in ("summary", "text", "message", "content"):
+        val = entry.get(key)
+        if isinstance(val, str) and val:
+            return len(val)
+    return len(str(entry))
+
+
+def _recall_hipporag_shift_entries(
+    ops_dir: pathlib.Path,
+    scope_id: str,
+    query: str,
+    *,
+    limit: int,
+    deadline: float,
+) -> list[dict[str, Any]]:
+    """Recall HippoRAG-2 PPR bi-temporal entries from causal graph, G-1 blackboard, and pyramid."""
+    if limit <= 0 or time.monotonic() >= deadline or not ops_dir.is_dir():
+        return []
+    try:
+        from fractalpus.research.bitemporal_pyramid import BiTemporalHypergraph
+    except Exception:
+        return []
+
+    graph = BiTemporalHypergraph()
+
+    if (
+        (ops_dir / "causal_memory.jsonl").is_file() or (ops_dir / "graveyard.jsonl").is_file()
+    ) and time.monotonic() < deadline:
+        try:
+            from fractalpus.rsi.causal_memory import BiTemporalCausalGraph
+
+            cgraph = BiTemporalCausalGraph(ops_dir)
+            for node in cgraph.query(
+                kinds=("scar", "antibody", "lesson", "cure"),
+                include_superseded=False,
+                include_expired=False,
+            ):
+                graph.add_record(
+                    {
+                        "record_id": node.node_id,
+                        "kind": node.kind,
+                        "summary": node.claim,
+                        "t_valid": node.valid_from_utc,
+                        "t_invalid": node.valid_until_utc,
+                        "t_tx_ingested": node.recorded_utc,
+                        "parent_record_ids": list(node.causal_parent_ids),
+                        "tags": list(node.file_scope),
+                    }
+                )
+        except Exception:
+            pass
+
+    bb_g1_path = ops_dir / "blackboard_g1.json"
+    if bb_g1_path.is_file() and time.monotonic() < deadline:
+        try:
+            from fractalpus.blackboard_g1 import StigmergicBlackboard
+
+            bb = StigmergicBlackboard.load(bb_g1_path)
+            for entry in bb.query_ranked(k=max(limit * 2, 10)):
+                graph.add_record(
+                    {
+                        "record_id": entry.artifact_id,
+                        "kind": entry.kind,
+                        "summary": entry.summary,
+                        "t_valid": entry.created_at,
+                        "t_tx_ingested": entry.created_at,
+                        "tags": list(entry.scope_tags),
+                    }
+                )
+        except Exception:
+            pass
+
+    gy_g1_path = ops_dir / "causal_graveyard.json"
+    if gy_g1_path.is_file() and time.monotonic() < deadline:
+        try:
+            from fractalpus.blackboard_g1 import CausalGraveyard
+
+            gy = CausalGraveyard.load(gy_g1_path)
+            for scar in gy.query_active():
+                graph.add_record(scar)
+        except Exception:
+            pass
+
+    pyramid_path = ops_dir / "research" / "prior_art_pyramid.jsonl"
+    if pyramid_path.is_file() and time.monotonic() < deadline:
+        try:
+            graph.load_jsonl(pyramid_path)
+        except Exception:
+            pass
+
+    if not graph.records:
+        return []
+
+    eff_query = " ".join(part for part in (query, scope_id) if part).strip()
+    out: list[dict[str, Any]] = []
+    try:
+        if eff_query:
+            hits = graph.ppr_recall(eff_query, hops=2, top_k=limit)
+            for hit in hits:
+                rec = hit.record
+                out.append(
+                    {
+                        "id": rec.record_id,
+                        "source": "hipporag_ppr",
+                        "kind": rec.kind,
+                        "summary": " ".join(rec.summary.split()),
+                        "score": round(float(hit.score), 6),
+                        "hop_distance": int(hit.hop_distance),
+                        "t_valid": rec.t_valid,
+                        "scope_id": scope_id,
+                    }
+                )
+        else:
+            active_recs = graph.active_records()
+            active_recs.sort(key=lambda r: (r.t_valid, r.record_id), reverse=True)
+            for rec in active_recs[:limit]:
+                out.append(
+                    {
+                        "id": rec.record_id,
+                        "source": "hipporag_ppr",
+                        "kind": rec.kind,
+                        "summary": " ".join(rec.summary.split()),
+                        "score": 1.0,
+                        "hop_distance": 1,
+                        "t_valid": rec.t_valid,
+                        "scope_id": scope_id,
+                    }
+                )
+    except Exception:
+        return []
+    return out
+
+
 def recall_shift_memory(
     scope_id: str,
     query: str,
@@ -93,25 +260,80 @@ def recall_shift_memory(
     limit: int = 5,
     base_dir: pathlib.Path | str | None = None,
 ) -> list[dict[str, Any]]:
-    """Recall budgeted memory rollup entries for a shift scope (fail-open returning [])."""
+    """Recall budgeted memory rollup + HippoRAG-2 bi-temporal entries (fail-open returning [])."""
+    t0 = time.monotonic()
+    deadline = t0 + 0.095
+    if max_chars <= 0 or limit <= 0:
+        return []
+
     ob = get_org_bus()
     recall_fn = getattr(ob, "_mr_recall_budgeted", _mr_recall_budgeted)
-    if recall_fn is None:
-        return []
-    try:
-        safe_scope = _sanitize_rollup_scope_id(scope_id)
-        eff_base = pathlib.Path(base_dir) if (base_dir is not None and str(base_dir).strip()) else (pathlib.Path(".ops") / "memory_rollups")
-        return list(
-            recall_fn(
-                safe_scope,
-                query,
-                max_chars=max_chars,
-                limit=limit,
-                base_dir=eff_base,
+    safe_scope = _sanitize_rollup_scope_id(scope_id)
+    explicit_base = base_dir is not None and bool(str(base_dir).strip())
+    eff_base = pathlib.Path(base_dir) if explicit_base else (pathlib.Path(".ops") / "memory_rollups")
+
+    results: list[dict[str, Any]] = []
+    if recall_fn is not None:
+        try:
+            results = list(
+                recall_fn(
+                    safe_scope,
+                    query,
+                    max_chars=max_chars,
+                    limit=limit,
+                    base_dir=eff_base,
+                )
             )
+        except Exception:
+            results = []
+
+    if len(results) >= limit or time.monotonic() >= deadline:
+        return results[:limit]
+
+    used_chars = sum(_entry_char_len(r) for r in results if isinstance(r, dict))
+    if used_chars >= max_chars:
+        return results[:limit]
+
+    try:
+        ops_dir = _resolve_bitemporal_ops_dir(eff_base, explicit_base=explicit_base)
+        if ops_dir is None:
+            return results[:limit]
+        hippo_entries = _recall_hipporag_shift_entries(
+            ops_dir,
+            safe_scope,
+            query,
+            limit=max(1, limit - len(results)),
+            deadline=deadline,
         )
     except Exception:
-        return []
+        return results[:limit]
+
+    seen_ids = {
+        str(r.get("id") or r.get("record_id") or r.get("episode_id") or "")
+        for r in results
+        if isinstance(r, dict)
+    }
+    seen_ids.discard("")
+
+    for item in hippo_entries:
+        if len(results) >= limit or used_chars >= max_chars:
+            break
+        item_id = str(item.get("id") or "")
+        if item_id and item_id in seen_ids:
+            continue
+        remaining = max_chars - used_chars
+        summary = str(item.get("summary") or "")
+        if len(summary) > remaining:
+            if remaining <= 12:
+                break
+            item = dict(item)
+            item["summary"] = summary[: remaining - 3].rstrip() + "..."
+        results.append(item)
+        if item_id:
+            seen_ids.add(item_id)
+        used_chars += len(str(item.get("summary") or ""))
+
+    return results[:limit]
 
 
 def export_blind_excerpt_packet(

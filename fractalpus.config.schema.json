@@ -118,8 +118,8 @@
         "yellow_context_pct": { "type": "number", "minimum": 0, "maximum": 1 },
         "red_context_pct": { "type": "number", "minimum": 0, "maximum": 1 },
         "context_window_tokens": { "type": "integer", "minimum": 1 },
-        "yellow_age_hours": { "type": "number", "minimum": 0 },
-        "red_age_hours": { "type": "number", "minimum": 0 },
+        "yellow_age_hours": { "type": "number", "minimum": 0, "deprecated": true },
+        "red_age_hours": { "type": "number", "minimum": 0, "deprecated": true },
         "yellow_transcript_mb": { "type": "number", "minimum": 0 },
         "red_transcript_mb": { "type": "number", "minimum": 0 },
         "pcp_rotation_compactions": { "type": "integer", "minimum": 1 },
@@ -155,8 +155,8 @@
                 "yellow_context_pct": { "type": "number", "minimum": 0, "maximum": 1 },
                 "red_context_pct": { "type": "number", "minimum": 0, "maximum": 1 },
                 "context_window_tokens": { "type": "integer", "minimum": 1 },
-                "yellow_age_hours": { "type": "number", "minimum": 0 },
-                "red_age_hours": { "type": "number", "minimum": 0 },
+                "yellow_age_hours": { "type": "number", "minimum": 0, "deprecated": true },
+                "red_age_hours": { "type": "number", "minimum": 0, "deprecated": true },
                 "yellow_transcript_mb": { "type": "number", "minimum": 0 },
                 "red_transcript_mb": { "type": "number", "minimum": 0 },
                 "pcp_rotation_compactions": { "type": "integer", "minimum": 1 },
@@ -346,21 +346,22 @@
         "sniper_max_files": {
           "type": "integer",
           "minimum": 1,
-          "default": 10,
-          "description": "Maximum number of target files allowed in 1-hop sniper mode (default 10)."
+          "default": 20,
+          "description": "Canonical SSOT maximum number of target files allowed in 1-hop sniper mode (default 20)."
         }
       }
     },
     "adaptive_topology": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Adaptive topology defaults (1-hop sniper file cap and direct L1 chief_of_staff ops).",
+      "description": "Adaptive topology defaults (direct L1 chief_of_staff ops).",
       "properties": {
         "sniper_max_files": {
           "type": "integer",
           "minimum": 1,
-          "default": 10,
-          "description": "Maximum number of target files allowed in 1-hop sniper mode (default 10)."
+          "default": 20,
+          "deprecated": true,
+          "description": "Deprecated duplicate of topology.sniper_max_files; retained as optional for external repos."
         },
         "direct_l1_cos_ops": {
           "type": "boolean",
@@ -624,7 +625,7 @@
           "properties": {
             "enabled": { "type": "boolean", "default": false },
             "cli": { "type": "string", "minLength": 1, "default": "codex" },
-            "default_model": { "type": "string", "minLength": 1, "default": "gpt-5.3-codex" },
+            "default_model": { "type": "string", "minLength": 1 },
             "effort": { "type": "string", "minLength": 1, "default": "auto" }
           }
         },
@@ -634,10 +635,67 @@
           "properties": {
             "enabled": { "type": "boolean", "default": false },
             "cli": { "type": "string", "minLength": 1, "default": "claude" },
-            "default_model": { "type": "string", "minLength": 1, "default": "claude-opus-4-6" },
+            "default_model": { "type": "string", "minLength": 1 },
             "effort": { "type": "string", "minLength": 1, "default": "auto" }
           }
         }
+      }
+    },
+    "autopilot": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Rev 41/42 Unified Nervous System autopilot subsystem defaults.",
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "merge_train_v2": { "type": "boolean", "default": true },
+        "heartbeat_supervisor": { "type": "boolean", "default": true },
+        "ci_triage_v2": { "type": "boolean", "default": true },
+        "cerebellum_daemon": { "type": "boolean", "default": true }
+      }
+    },
+    "stigmergic_board": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Rev 41/42 Unified Nervous System stigmergic pheromone board defaults.",
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "path": { "type": "string", "minLength": 1, "default": ".ops/stigmergic_board.jsonl" },
+        "default_ttl_hours": { "type": "number", "minimum": 0, "default": 24 }
+      }
+    },
+    "merkle_provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Rev 41/42 Unified Nervous System Merkle provenance ledger defaults.",
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "path": { "type": "string", "minLength": 1, "default": ".ops/merkle_provenance.jsonl" },
+        "verify_on_done": { "type": "boolean", "default": true }
+      }
+    },
+    "bon_mav": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Rev 41/42 Unified Nervous System Best-of-N / Multi-Agent Verification defaults.",
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "pr_verify_gate": { "type": "boolean", "default": true },
+        "neuro_pbt": { "type": "boolean", "default": true },
+        "epistemic_calibration": { "type": "boolean", "default": true },
+        "visual_pr_reflex": { "type": "boolean", "default": true }
+      }
+    },
+    "evolution": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Rev 41/42 Unified Nervous System RSI evolution loop defaults.",
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "e_value_threshold": { "type": "number", "minimum": 1, "default": 20.0 },
+        "map_elites": { "type": "boolean", "default": true },
+        "sleep_autophagy": { "type": "boolean", "default": true },
+        "immune_loop": { "type": "boolean", "default": true },
+        "signed_leaderboard": { "type": "boolean", "default": true }
       }
     }
   }

@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.1.0] - 2026-12-25
+
+Minor dogfooding & hardening release **Fractalpus v3.1.0** (Wave 4, 5 merged PRs since `v3.0.0` @ `cf9d9289093bc719e1c7be9a9c9c7075bb195de6` -> `917d9c4ef4e114f6685f1eb17656d1caf23174c1`: `45 files changed, +6,637 / -243` lines).
+
+### Added, Changed & Fixed (Wave 4)
+- **Adaptive Topology (`#1596`, `8cec55e`, closes `#1565`, `#1580`, `#1581`, `#1582`):** Direct `L1 chief_of_staff` merge/tag/release/upgrade/hook-sync operations + widened `<=10`-file 1-hop snipers (`topology.sniper_max_files`).
+- **Worktree Hygiene & CLI Ergonomics (`#1592`, `936572e`, closes `#1567`, `#1573`, `#1574`, `#1575`):** Pure-Python linked-worktree `.ops/` config inheritance (`resolve_primary_repo_root`), `ci_router` test isolation, harmonized `fractalpus bus` CLI flags (`--registry-out`, `--repo-root`), and `fractalpus board pr-closes`.
+- **Fast CI & `<3m` Release Pipeline (`#1594`, `627caa5`, closes `#1569`, `#1570`, `#1571`, `#1572`):** `120x` `memory_rollup` speedup, `.ops/fractalpus.json` test override isolation guard, and `release.yml` CI Fast-gate SHA reuse skipping redundant pytest on already-green commits.
+- **Live RSI, SmartScripts & `AGENTS.md` Lockstep (`#1599`, `a2bf0e8`, closes `#1568`, `#1576`, `#1577`, `#1578`, `#1579`, `#1587`, `#1588`, `#1589`, `#1590`):** Live RSI/SmartScripts/GEPA dogfood fixes (`reflective_mutator`, `retire`, `telemetry_miner`, `smartscripts` miner/recorder/compiler) and byte-exact `templates/AGENTS.project.md.tmpl` / `scripts/migrations.py` lockstep suite.
+- **`fractalpus status` Fast-Path Perf Fix (`#1636`, `917d9c4`, closes `#1625`):** Rejected dunder lookups (`__path__`) in `fractalpus/cli.py:__getattr__` (eliminating eager 403 KB `fractalpus_cli.py` compilation on `from fractalpus.cli import main`) and raised `fractalpus/status_reader.py` `THREADPOOL_MIN_FILES` from `4` to `64`, cutting `python -B -m fractalpus status` from `641.73 ms` down to `192.23 ms` (`~3.3x` faster).
+
+### Verified Fast Delta Gate Receipt (`14/14 PASS` in `64.57s` on `917d9c4`)
+- **`borax_stub_audit --strict`:** `99/99` `WIRED_LIVE`, `0` dead shelfware, `0` alarms.
+- **`anti_theater_guard --strict`:** `0` findings.
+- **`check_public_hygiene`:** `1,014` files scanned, `0` findings, `doc_sync_ok=true`.
+- **`immutable_rails --self-check`:** `32/32` PASS.
+- **Regression NCs:** All 5 (`NC-RSI-1`, `NC-RSI-2`, `NC-RAIL-02/03/05`, `NC-P5-01`, `NC-P5-02`) PASS.
+- **`clean_room_acceptance --strict-release-gate --live`:** `36.49s`, `gate_passed=true`, `pip_dir_pollution=false`.
+- **`capabilities --verify-live`:** `949.53 ms` warm (`447.2 ms` internal probes, `16 LIVE_VERIFIED`, `0 FAILED`, vs `1,447.6 ms` in `v3.0.0`).
+- **`status` SLA:** `192.23 ms` (`python -B -m fractalpus status`, `259.64 ms` warm script CLI; vs `267.08 ms` in `v3.0.0` and `641.73 ms` pre-`#1636`).
+- **Live Jev (`jev-1.16.0`):** text `152.44 ms`, 512x512 vision `156.28 ms`, `matches_raw_bytes=true`.
+- **Live `cul_cli.exe`:** `16.68 ms`, `windows_live=true`.
+- **Targeted Wave 4 `pytest`:** 15 test suites `487 passed` + `95 passed` on `#1636` suites.
+
 ## [3.0.0] - 2026-12-25
 
 SemVer-major release **Fractalpus v3.0.0 — The Collective Intelligence Singularity & Living RSI Organism** (Waves 1–3.1b, 17 merged PRs since `v2.15.0` @ `af637f6`: `#1513`–`#1518`, `#1535`–`#1538`, `#1556`–`#1558`, `#1560`–`#1563`).
@@ -710,7 +734,8 @@ Initial public MIT release of **Fractalpus** (*Octopus fractalis agenticus*), a 
   - Zero-dependency `pyproject.toml` packaging and MIT `LICENSE`.
   - Unit test suite in `tests/test_fractalpus_config_and_cli.py`.
 
-[Unreleased]: https://github.com/josh-p-dev/Fractalpus/compare/v3.0.0...HEAD
+[Unreleased]: https://github.com/josh-p-dev/Fractalpus/compare/v3.1.0...HEAD
+[3.1.0]: https://github.com/josh-p-dev/Fractalpus/compare/v3.0.0...v3.1.0
 [3.0.0]: https://github.com/josh-p-dev/Fractalpus/compare/v2.16.0...v3.0.0
 [1.4.0]: https://github.com/josh-p-dev/Fractalpus/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/josh-p-dev/Fractalpus/compare/v1.2.0...v1.3.0

@@ -391,10 +391,11 @@ def test_level_registry_parity_live_and_drift_detection(tmp_path: Path) -> None:
 def test_v140_version_and_docs_sync_consistency() -> None:
     plugin = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))
     meta = _parse_pyproject_metadata(REPO_ROOT / "pyproject.toml")
-    assert plugin["version"] == "3.0.0"
-    assert meta["version"] == "3.0.0"
+    assert plugin["version"] == "3.1.0"
+    assert meta["version"] == "3.1.0"
 
     changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert "## [3.1.0]" in changelog
     assert "## [3.0.0]" in changelog
     assert "## [2.16.0]" in changelog
     assert "## [2.15.0]" in changelog

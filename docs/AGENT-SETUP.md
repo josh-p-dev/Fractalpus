@@ -1,8 +1,8 @@
-# Fractalpus (`v3.0.0`) — Agent-Native Setup & Configuration Reference
+# Fractalpus (`v3.1.0`) — Agent-Native Setup & Configuration Reference
 
 **Plain-English intro:** If you've ever watched a single AI coding session lose the plot halfway through a big feature, overwrite its own work, or burn tokens re-explaining the repo, Fractalpus fixes that. It turns any repository into a coordinated multi-agent team with strict file ownership, automatic context recovery, built-in safety guardrails, and GitHub Issues as shared memory — using pure Python 3.10+ stdlib with zero third-party dependencies.
 
-This guide is for both human maintainers and autonomous AI agents (Antigravity, Codex, Claude Code, Cursor, or custom harnesses) installing, configuring, and verifying **Fractalpus `v3.0.0`** (*Octopus fractalis agenticus*).
+This guide is for both human maintainers and autonomous AI agents (Antigravity, Codex, Claude Code, Cursor, or custom harnesses) installing, configuring, and verifying **Fractalpus `v3.1.0`** (*Octopus fractalis agenticus*).
 
 > **For Agents Reading This Repo:** If a user asks you to set up, onboard, configure, tune, or upgrade Fractalpus in their repository, **follow [`AGENT-ONBOARDING-INTERVIEW.md`](AGENT-ONBOARDING-INTERVIEW.md) first**. It provides the Phase 0 auto-inspection checklist, Day-1 branching setup interview, and Day-2+ lifecycle routing table, linking back here only for deep schema/CLI details.
 
@@ -25,10 +25,10 @@ This guide is for both human maintainers and autonomous AI agents (Antigravity, 
 
 Fractalpus packages a collision-free `fractalpus/` Python namespace (`fractalpus.cli`, `fractalpus.org_bus`, `fractalpus.gh_board`, `fractalpus.config_loader`, `fractalpus.migrations`, `fractalpus.hooks`) with the complete plugin tree bundled inside `fractalpus/_plugin_root/` via the in-tree PEP 517 backend (`fractalpus/_build_backend.py`) and wheel data files including `share/fractalpus/assets/logo.svg` (sourced from `assets/logo.svg`). Top-level `scripts/` and `hooks/` packages are never installed into downstream `site-packages/`.
 
-**Option A — Pinned `v3.0.0` Release Wheel (One-Liner):**
+**Option A — Pinned `v3.1.0` Release Wheel (One-Liner):**
 
 ```bash
-pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v3.0.0/fractalpus-3.0.0-py3-none-any.whl
+pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v3.1.0/fractalpus-3.1.0-py3-none-any.whl
 fractalpus install --mode copy
 fractalpus doctor --repo /path/to/your-repo
 ```
@@ -114,6 +114,17 @@ Files stamped by `fractalpus init`:
 - **Capability discovery & bridges (`fractalpus discover`):** Probes agent harnesses, toolchains, and primitive gaps, and exports/checks idempotent cross-harness bridges (`--export-bridges [--harnesses codex,claude,cursor,generic] [--dry-run] [--check]`). See [`CROSS_HARNESS_DISCOVERY.md`](CROSS_HARNESS_DISCOVERY.md).
 - **Helium `eco` defaults:** Default `eco` gear tier routing locks `l1` and `l2` to `gemini-helium-medium` and `l3`, `l3_subagent`, `worker`, and `subagent` to `gemini-helium-low`.
 
+### What Shipped in `v3.1.0` ("Adaptive Topology, Worktree Hygiene, Fast CI/Release, Live RSI & Fast Status")
+
+5 merged Wave 4 PRs (`cf9d928..917d9c4`, `45 files changed, +6,637 / -243`):
+
+- **Adaptive Topology (`#1596`, `8cec55e`):** Direct `L1 chief_of_staff` merge/tag/release/upgrade/hook-sync operations and widened `<=10`-file 1-hop snipers (`topology.sniper_max_files`).
+- **Worktree Hygiene & CLI Ergonomics (`#1592`, `936572e`):** Pure-Python linked-worktree `.ops/` config inheritance (`resolve_primary_repo_root`), `ci_router` test isolation, harmonized `fractalpus bus` CLI flags (`--registry-out`, `--repo-root`), and `fractalpus board pr-closes`.
+- **Fast CI & `<3m` Release Pipeline (`#1594`, `627caa5`):** `120x` `memory_rollup` speedup, `.ops/fractalpus.json` test override isolation guard, and `release.yml` CI Fast-gate SHA reuse skipping redundant pytest on already-green commits.
+- **Live RSI, SmartScripts & `AGENTS.md` Lockstep (`#1599`, `a2bf0e8`):** Live RSI/SmartScripts/GEPA dogfood fixes (`reflective_mutator`, `retire`, `telemetry_miner`, `smartscripts` miner/recorder/compiler) and byte-exact `templates/AGENTS.project.md.tmpl` / `scripts/migrations.py` lockstep suite.
+- **`fractalpus status` Fast-Path Perf Fix (`#1636`, `917d9c4`):** Rejected dunder lookups (`__path__`) in `fractalpus/cli.py:__getattr__` and raised `fractalpus/status_reader.py` `THREADPOOL_MIN_FILES` from `4` to `64`, cutting `python -B -m fractalpus status` from `641.73 ms` down to `192.23 ms` (`~3.3x` faster).
+- **Fast Delta Gate Receipt (`14/14 PASS` in `64.57s` on `917d9c4`):** `borax_stub_audit` `99/99 WIRED_LIVE`, `anti_theater_guard` `0` findings, `check_public_hygiene` `1,014` files / `0` findings / `doc_sync_ok=true`, `immutable_rails` `32/32` PASS, `clean_room_acceptance --strict-release-gate --live` `36.49s` PASS, `capabilities --verify-live` `949.53 ms` warm (`16 LIVE_VERIFIED`, `0 FAILED`), `status` `192.23 ms`, live Jev `152.44 ms` text / `156.28 ms` vision, and live `cul_cli.exe` `16.68 ms`.
+
 ### What Shipped in `v3.0.0` ("The Collective Intelligence Singularity & Living RSI Organism")
 
 - **Hooks & Envelope Parity:** Synchronized lifecycle hook envelopes, safety rails, and topology hardening across harnesses.
@@ -170,9 +181,9 @@ Files stamped by `fractalpus init`:
 
 ---
 
-## 4. Native CLI Reference (All 59 Top-Level Commands — v3.0.0)
+## 4. Native CLI Reference (All 59 Top-Level Commands — v3.1.0)
 
-Fractalpus `v3.0.0` exposes **59 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
+Fractalpus `v3.1.0` exposes **59 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
 
 Key nested v3 surfaces:
 - **Dad-mode diagnostics:** `fractalpus v3-status`, `fractalpus v3-doctor`, `fractalpus live-probes`, `fractalpus capabilities --verify-live`

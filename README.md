@@ -13,7 +13,7 @@
       </p>
       <p>
         <a href="#license"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-8b5cf6.svg" /></a>
-        <img alt="Version: 3.0.0" src="https://img.shields.io/badge/version-3.0.0-a855f7.svg" />
+        <img alt="Version: 3.1.0" src="https://img.shields.io/badge/version-3.1.0-a855f7.svg" />
         <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-22d3ee.svg" />
         <img alt="Zero Dependencies" src="https://img.shields.io/badge/dependencies-zero-34d399.svg" />
         <a href="llms.txt"><img alt="Agent-Native: llms.txt" src="https://img.shields.io/badge/agent--native-llms.txt-c084fc.svg" /></a>
@@ -26,10 +26,10 @@
         <a href="#contributing--join-the-builders"><strong>Contribute</strong></a> &middot;
         <a href="#upgrading--auto-upgrading">Upgrading</a> &middot;
         <a href="#deep-tech-architecture">Architecture</a> &middot;
-        <a href="#control-plane--what-shipped-in-v300">v3.0.0</a> &middot;
+        <a href="#control-plane--what-shipped-in-v310">v3.1.0</a> &middot;
         <a href="#41-command-cli-reference">CLI</a>
       </p>
-      <pre><code>pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v3.0.0/fractalpus-3.0.0-py3-none-any.whl
+      <pre><code>pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v3.1.0/fractalpus-3.1.0-py3-none-any.whl
 # Or track main: pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
 fractalpus install --mode copy
 fractalpus init --auto  # zero-config setup in your current repo
@@ -56,7 +56,7 @@ Ever started a big coding session with an AI, felt unstoppable for 20 minutes, a
 | **Runaway loops drain API budgets** | **SQLite `BudgetLedger` reserve/commit/rollback API (`fractalpus/budget/ledger.py`, opt-in) + backoff breakers + a tiny live localhost dashboard** (`7,678 B` gzipped) so you can watch &amp; pause anything. |
 | **Can't see your UI without burning vision tokens** | **Built-in local desktop/UI visual QA** (`$0` local perception first, vision fallback only when needed). |
 
-> **Real-World Proof:** Fractalpus builds itself this way (`v3.0.0`). `v2.15.0` introduces battle-tested defaults from real long-running repos — stronger `L0` strategy (`gemini-4-neon-high`), smart tiered Helium execution below `L0`, unlimited default fan-out caps (`null`), and per-tier `shift_budgets.by_level` so `L0` stays coherent for `300` turns while lower tiers rotate cleanly at `150`.
+> **Real-World Proof:** Fractalpus builds itself this way (`v3.1.0`). `v2.15.0` introduces battle-tested defaults from real long-running repos — stronger `L0` strategy (`gemini-4-neon-high`), smart tiered Helium execution below `L0`, unlimited default fan-out caps (`null`), and per-tier `shift_budgets.by_level` so `L0` stays coherent for `300` turns while lower tiers rotate cleanly at `150`.
 
 ---
 
@@ -96,7 +96,7 @@ Fresh `fractalpus init --auto` setups now ship with sensible, field-tested defau
 
 **Fractalpus is finally ready for real projects — and we'd love other builders to use it, break it, and help shape what comes next.**
 
-- **Try it on a real repo:** Install `v3.0.0`, run `fractalpus init --auto`, and [open an issue](https://github.com/josh-p-dev/Fractalpus/issues) for anything that felt rough, confusing, or broken. Real friction reports from downstream repos are the highest-signal gift you can give us.
+- **Try it on a real repo:** Install `v3.1.0`, run `fractalpus init --auto`, and [open an issue](https://github.com/josh-p-dev/Fractalpus/issues) for anything that felt rough, confusing, or broken. Real friction reports from downstream repos are the highest-signal gift you can give us.
 - **Pick up a good contribution:**
   - Real-world cold-repo onboarding fixes & docs clarity
   - Better hooks, ergonomics, and cross-OS (Windows/macOS/Linux) polish
@@ -119,8 +119,8 @@ Fresh `fractalpus init --auto` setups now ship with sensible, field-tested defau
 ## 60-Second Quickstart
 
 ```bash
-# 1. Install the zero-dependency v3.0.0 wheel (Python 3.10+)
-pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v3.0.0/fractalpus-3.0.0-py3-none-any.whl
+# 1. Install the zero-dependency v3.1.0 wheel (Python 3.10+)
+pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v3.1.0/fractalpus-3.1.0-py3-none-any.whl
 # Or install directly from main:
 # pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
 fractalpus install --mode copy
@@ -218,13 +218,15 @@ Everything below explains *how* Fractalpus guarantees speed, safety, and honesty
 
 ---
 
-### 2. Control Plane & What Shipped in `v3.0.0`
+### 2. Control Plane & What Shipped in `v3.1.0`
 *Plain English: Opt-in SQLite budget caps, fast AST code maps, zero-stub enforcement, and a tiny live dashboard so you can keep runs bounded.*
 
 <p align="center">
   <img src="assets/control-plane-architecture-animated.svg" alt="Fractalpus Control Plane Architecture and Dogfood Singularity" width="100%" /><br/>
   <sub><em>Control Plane Architecture &amp; Dogfood Singularity — SQLite-WAL budgets, 3-class circuit breakers, sub-15ms AST symbol guard, and a <code>7,678 B</code> gzipped live SSE dashboard.</em></sub>
 </p>
+
+**`v3.1.0` ("Adaptive Topology, Worktree Hygiene, Fast CI/Release, Live RSI & 3.3x Faster Status")** ships 5 Wave 4 PRs (`cf9d928..917d9c4`, `45 files changed, +6,637 / -243`): Adaptive Topology allowing direct `L1 chief_of_staff` merge/tag/release/upgrade/hook-sync operations and widened `<=10`-file 1-hop snipers via `topology.sniper_max_files` (`#1596`, `8cec55e`); Worktree Hygiene & CLI Ergonomics with pure-Python linked-worktree `.ops/` inheritance (`resolve_primary_repo_root`), `ci_router` test isolation, harmonized `fractalpus bus` flags (`--registry-out`, `--repo-root`), and `fractalpus board pr-closes` (`#1592`, `936572e`); Fast CI & `<3m` Release Pipeline with a `120x` `memory_rollup` speedup, `.ops/fractalpus.json` test override isolation guard, and `release.yml` CI Fast-gate SHA reuse (`#1594`, `627caa5`); Live RSI, SmartScripts & `AGENTS.md` Lockstep fixes across `reflective_mutator`, `retire`, `telemetry_miner`, `smartscripts` miner/recorder/compiler, and byte-exact `templates/AGENTS.project.md.tmpl` / `scripts/migrations.py` lockstep (`#1599`, `a2bf0e8`); and a `fractalpus status` fast-path perf fix rejecting dunder lookups (`__path__`) in `fractalpus/cli.py:__getattr__` and raising `fractalpus/status_reader.py` `THREADPOOL_MIN_FILES` from `4` to `64`, cutting `python -B -m fractalpus status` from `641.73 ms` to `192.23 ms` (`~3.3x` faster, `#1636`, `917d9c4`). Fast Delta Gate receipt (`14/14 PASS` in `64.57s` on `917d9c4`): `borax_stub_audit` `99/99 WIRED_LIVE`, `anti_theater_guard` `0` findings, `check_public_hygiene` `1,014` files / `0` findings / `doc_sync_ok=true`, `immutable_rails` `32/32` PASS, `clean_room_acceptance --strict-release-gate --live` `36.49s` PASS, `capabilities --verify-live` `949.53 ms` warm (`16 LIVE_VERIFIED`, `0 FAILED`), `status` `192.23 ms`, live Jev `152.44 ms` text / `156.28 ms` vision, and live `cul_cli.exe` `16.68 ms`.
 
 **`v3.0.0` ("The Collective Intelligence Singularity & Living RSI Organism")** ships hooks/envelope parity, Living RSI Organism + bi-temporal Causal Graveyard v2 + SmartScripts JIT v3.0 + AST-backed `immutable_rails`, Collective IQ Singularity + `RoleBoundaryFirewall` + adaptive gears + unified S\* speculative races, MAX CUL + full Jeverage + hash-chained Jev receipts, Clean-Room UX + unified CLI hub, and the SemVer-major Borax Purge removing the Web Cockpit UI and legacy shims.
 
@@ -368,7 +370,7 @@ Every shift feeds telemetry into `scripts/rsi_metrics.py`, `scripts/graveyard_gr
 
 ---
 
-## 59-Command Unified CLI Reference (v3.0.0)
+## 59-Command Unified CLI Reference (v3.1.0)
 
 Key new nested v3 surfaces:
 - **Dad-mode diagnostics:** `fractalpus v3-status`, `fractalpus v3-doctor`, `fractalpus live-probes`, `fractalpus capabilities --verify-live`
@@ -406,7 +408,7 @@ Key new nested v3 surfaces:
 | `fractalpus profile` | `[--ledger <path>]`, `[--json]` | Inspect cognitive trace profiler ledger and spend summaries |
 | `fractalpus script` | `record`, `compile`, `run`, `list`, `inspect`, `heal`, `rollback`, `stats` | Record, compile, run, list, inspect, heal, rollback, and stat SmartScripts |
 | `fractalpus ship` | `[--repo <dir>]`, `[--json]`, `[options]` | End-to-end PR, verification, and release shipping workflow |
-| `fractalpus status` | `--repo <dir>`, `--json` | Report plugin version (`3.0.0`), install mode, repo schema, and conflicts |
+| `fractalpus status` | `--repo <dir>`, `--json` | Report plugin version (`3.1.0`), install mode, repo schema, and conflicts |
 | `fractalpus team` | `join`, `lease`, `renew`, `release`, `status`, `branch` | Multi-human co-swarm coordination with GitHub-native TTL leases, fencing tokens, and `swarm/<handle>/<slug>` branches ([`docs/W23E_MULTI_HUMAN_COSWARM.md`](docs/W23E_MULTI_HUMAN_COSWARM.md)) |
 | `fractalpus tablets` | `[--registry-dir <dir>]`, `[--json]` | Inspect `FederatedRegistry` tablets and bundle hygiene |
 | `fractalpus top` | `--ops-dir <dir>`, `--json` | Live supervisor & stall-recovery dashboard backed by `org_bus_supervisor.py` |
@@ -442,7 +444,7 @@ Key new nested v3 surfaces:
 | `fractalpus v3-status` | `[--json]` | v3.0.0 concise status summary |
 
 ### Self-Contained Packaging
-`fractalpus-3.0.0-py3-none-any.whl` is a zero-dependency wheel bundling `_plugin_root/` and `share/fractalpus/` (including `share/fractalpus/assets/logo.svg`).
+`fractalpus-3.1.0-py3-none-any.whl` is a zero-dependency wheel bundling `_plugin_root/` and `share/fractalpus/` (including `share/fractalpus/assets/logo.svg`).
 
 ---
 

@@ -149,14 +149,20 @@ class SearchBudget:
         max_requests: int = 16,
         max_tokens: int = 64000,
         max_seconds: float = DEFAULT_MAX_SECONDS,
+        max_workers: int | None = None,
     ) -> None:
         self.max_requests = max(0, int(max_requests))
         self.max_tokens = max(0, int(max_tokens))
         self.max_seconds = max(0.0, float(max_seconds))
+        self.max_workers = max(1, int(max_workers)) if max_workers is not None else None
         self._start = time.monotonic()
         self._lock = threading.Lock()
         self.requests_used = 0
         self.tokens_used = 0
+
+    def remaining_requests(self) -> int:
+        with self._lock:
+            return max(0, self.max_requests - self.requests_used)
 
     def elapsed_seconds(self) -> float:
         return time.monotonic() - self._start
@@ -540,6 +546,95 @@ def _call_ask_pack(
     return ask_fn(state, questions, **kwargs)
 
 
+class _RetryAfterPacer:
+    """Shared thread-safe backoff coordinator for 429 / Retry-After responses."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._backoff_until = 0.0
+
+    def wait_if_needed(self, *, deadline_mono: float | None = None) -> bool:
+        """Sleep until any active Retry-After deadline, bounded by ``deadline_mono``.
+
+        Returns False if ``deadline_mono`` would be reached before the call can proceed.
+        """
+        with self._lock:
+            until = self._backoff_until
+        now = time.monotonic()
+        if deadline_mono is not None and now >= deadline_mono:
+            return False
+        if until <= now:
+            return True
+        if deadline_mono is not None and until >= deadline_mono:
+            return False
+        sleep_s = until - now
+        if sleep_s > 0:
+            time.sleep(sleep_s)
+        return deadline_mono is None or time.monotonic() < deadline_mono
+
+    def note_retry_after(
+        self,
+        retry_after_s: float | None,
+        *,
+        default_backoff_s: float = 0.25,
+        deadline_mono: float | None = None,
+    ) -> None:
+        """Advance the shared backoff deadline after a 429 / Retry-After response."""
+        delay = (
+            float(retry_after_s)
+            if (retry_after_s is not None and math.isfinite(retry_after_s) and retry_after_s > 0)
+            else float(default_backoff_s)
+        )
+        target = time.monotonic() + delay
+        if deadline_mono is not None:
+            target = min(target, deadline_mono)
+        with self._lock:
+            if target > self._backoff_until:
+                self._backoff_until = target
+
+
+def _extract_retry_after_seconds(decision: Any) -> tuple[bool, float | None]:
+    """Inspect a Jev decision object for 429 rate-limit signals and Retry-After seconds."""
+    retry_after_s: float | None = None
+    for attr in ("retry_after_s", "retry_after"):
+        raw = getattr(decision, attr, None)
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            val = float(raw)
+            if math.isfinite(val) and val > 0:
+                retry_after_s = val
+                break
+
+    for status_attr in ("http_status", "status_code"):
+        code = getattr(decision, status_attr, None)
+        if code == 429:
+            return True, retry_after_s
+
+    for text_attr in ("fallback_reason", "error_code", "http_error_summary"):
+        raw_text = getattr(decision, text_attr, None)
+        if isinstance(raw_text, str):
+            lowered = raw_text.lower()
+            if "429" in lowered or "rate_limit" in lowered or "retry_after" in lowered:
+                return True, retry_after_s
+
+    return (retry_after_s is not None), retry_after_s
+
+
+def _resolve_max_workers(
+    tile_count: int,
+    budget: SearchBudget,
+    max_workers: int | None = None,
+) -> int:
+    """Derive Stage-1 worker concurrency from caller override, budget, and pending tiles."""
+    pending = max(1, int(tile_count))
+    explicit = max_workers if max_workers is not None else budget.max_workers
+    if explicit is not None:
+        return max(1, min(pending, int(explicit)))
+    rem_requests = budget.remaining_requests()
+    if rem_requests > 0:
+        return max(1, min(pending, rem_requests))
+    return pending
+
+
 def _screen_tile(
     tile: Tile,
     query: str,
@@ -553,9 +648,12 @@ def _screen_tile(
     receipt_ledger_path: Path | str | None = None,
     timeout_s: float | None = None,
     deadline_mono: float | None = None,
+    pacer: _RetryAfterPacer | None = None,
     stage: int = 1,
 ) -> tuple[Tile, float, bool, str | None]:
     """Screen a single tile with Jev noul questions while respecting SearchBudget."""
+    if pacer is not None and not pacer.wait_if_needed(deadline_mono=deadline_mono):
+        return tile, 0.0, True, "max_seconds_exhausted"
     if deadline_mono is not None and time.monotonic() >= deadline_mono:
         return tile, 0.0, True, "max_seconds_exhausted"
     if not budget.try_consume(requests=1, tokens=0):
@@ -592,6 +690,10 @@ def _screen_tile(
     status = getattr(decision, "status", None)
     answer = getattr(decision, "answer", None)
     if status != "ok" or answer is None:
+        if pacer is not None:
+            is_rate_limited, retry_after_s = _extract_retry_after_seconds(decision)
+            if is_rate_limited:
+                pacer.note_retry_after(retry_after_s, deadline_mono=deadline_mono)
         return tile, 0.0, False, getattr(decision, "fallback_reason", None) or status
     if not _has_valid_noul_answer(answer, "has_relevant_match"):
         return tile, 0.0, False, "invalid_response"
@@ -623,6 +725,7 @@ def search_haystack(
     top_k: int = 5,
     max_chars: int = DEFAULT_TILE_MAX_CHARS,
     overlap_chars: int = DEFAULT_TILE_OVERLAP_CHARS,
+    max_workers: int | None = None,
 ) -> TileSearchResult:
     """Run two-stage semantic needle-in-a-haystack search over ``text``.
 
@@ -699,8 +802,9 @@ def search_haystack(
     tiles_succeeded = 0
     failed_reasons: list[str] = []
 
-    max_workers = min(4, max(1, len(tiles)))
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+    pacer = _RetryAfterPacer()
+    resolved_max_workers = _resolve_max_workers(len(tiles), active_budget, max_workers=max_workers)
+    with ThreadPoolExecutor(max_workers=resolved_max_workers) as pool:
         futures = []
         for tile in tiles:
             if deadline_mono is not None and time.monotonic() >= deadline_mono:
@@ -735,6 +839,7 @@ def search_haystack(
                     receipt_ledger_path=receipt_ledger_path,
                     timeout_s=timeout_s,
                     deadline_mono=deadline_mono,
+                    pacer=pacer,
                     stage=1,
                 )
             )
@@ -903,6 +1008,7 @@ def search_haystack(
                 receipt_ledger_path=receipt_ledger_path,
                 timeout_s=timeout_s,
                 deadline_mono=deadline_mono,
+                pacer=pacer,
                 stage=2,
             )
             tiles_zoomed += 1

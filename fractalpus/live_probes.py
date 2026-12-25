@@ -32,7 +32,7 @@ HONESTY_LEVELS: tuple[str, ...] = (
 _HONESTY_SET: frozenset[str] = frozenset(HONESTY_LEVELS)
 
 DEFAULT_GLOBAL_BUDGET_MS: int = 1950
-DEFAULT_MAX_WORKERS: int = min(8, max(6, os.cpu_count() or 6))
+DEFAULT_MAX_WORKERS: int = max(1, os.cpu_count() or 4)
 _SUBPROCESS_CREATIONFLAGS: int = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 COMMAND_NAME: str = "fractalpus capabilities --verify-live"
 SCHEMA_VERSION: str = "1.0"

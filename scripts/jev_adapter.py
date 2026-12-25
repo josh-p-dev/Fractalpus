@@ -75,9 +75,49 @@ DEFAULT_VISION_MIN_DIM = 512
 DEFAULT_VISION_MAX_QUESTIONS_PER_BATCH = 4
 DEFAULT_VISION_MAX_INPUT_TOKENS = 4800
 
-TYPESAFE_STD_2027_INPUT_USD_PER_1M = 0.042
-TYPESAFE_STD_2027_OUTPUT_USD_PER_1M = 0.0
-HOSTED_JEV_PRICING_BASIS = "typesafe_std_2027_0.042_per_1M_in_0_out"
+_REQUIRED_LEDGER_ATTRS = (
+    "TYPESAFE_STD_2027_INPUT_USD_PER_1M",
+    "TYPESAFE_STD_2027_OUTPUT_USD_PER_1M",
+    "HOSTED_JEV_PRICING_BASIS",
+    "estimate_hosted_jev_cost_usd",
+)
+
+
+def _load_budget_ledger_module() -> Any:
+    """Lazily load `fractalpus.budget.ledger` without mutating `sys.path`."""
+    try:
+        import fractalpus.budget.ledger as ledger_mod
+
+        if all(hasattr(ledger_mod, attr) for attr in _REQUIRED_LEDGER_ATTRS):
+            return ledger_mod
+    except ImportError:
+        pass
+    existing = sys.modules.get("fractalpus.budget.ledger")
+    if existing is not None and all(hasattr(existing, attr) for attr in _REQUIRED_LEDGER_ATTRS):
+        return existing
+    ledger_path = Path(__file__).resolve().parent.parent / "fractalpus" / "budget" / "ledger.py"
+    spec = _importlib_util.spec_from_file_location("fractalpus.budget.ledger", ledger_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load BudgetLedger from {ledger_path}")
+    mod = _importlib_util.module_from_spec(spec)
+    prev = sys.modules.get("fractalpus.budget.ledger")
+    sys.modules["fractalpus.budget.ledger"] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        if prev is None:
+            sys.modules.pop("fractalpus.budget.ledger", None)
+        else:
+            sys.modules["fractalpus.budget.ledger"] = prev
+        raise
+    return mod
+
+
+_ledger_mod = _load_budget_ledger_module()
+TYPESAFE_STD_2027_INPUT_USD_PER_1M = _ledger_mod.TYPESAFE_STD_2027_INPUT_USD_PER_1M
+TYPESAFE_STD_2027_OUTPUT_USD_PER_1M = _ledger_mod.TYPESAFE_STD_2027_OUTPUT_USD_PER_1M
+HOSTED_JEV_PRICING_BASIS = _ledger_mod.HOSTED_JEV_PRICING_BASIS
+estimate_hosted_jev_cost_usd = _ledger_mod.estimate_hosted_jev_cost_usd
 DEFAULT_BUDGET_LEDGER_PATH = Path(".ops/budget_ledger.db")
 DEFAULT_DOGFOOD_RUN_CAP_USD = 0.50
 DEFAULT_DAILY_JEV_CAP_USD = 2.00
@@ -100,30 +140,6 @@ _DISALLOWED_CAPTURE_SOURCES = frozenset({
     "user_browser_tab",
     "live_user_tab",
 })
-
-
-def _load_budget_ledger_module() -> Any:
-    """Lazily load `fractalpus.budget.ledger` without mutating `sys.path`."""
-    try:
-        import fractalpus.budget.ledger as ledger_mod
-
-        return ledger_mod
-    except ImportError:
-        existing = sys.modules.get("fractalpus.budget.ledger")
-        if existing is not None:
-            return existing
-        ledger_path = Path(__file__).resolve().parent.parent / "fractalpus" / "budget" / "ledger.py"
-        spec = _importlib_util.spec_from_file_location("fractalpus.budget.ledger", ledger_path)
-        if spec is None or spec.loader is None:
-            raise ImportError(f"Unable to load BudgetLedger from {ledger_path}")
-        mod = _importlib_util.module_from_spec(spec)
-        sys.modules["fractalpus.budget.ledger"] = mod
-        try:
-            spec.loader.exec_module(mod)
-        except Exception:
-            sys.modules.pop("fractalpus.budget.ledger", None)
-            raise
-        return mod
 
 _NON_RETRYABLE_INVALID_STATUSES = frozenset({400, 413, 415, 422})
 _RETRYABLE_STATUSES = frozenset({429, 529})
@@ -1232,17 +1248,7 @@ def _estimate_cost_usd(
     cache_hit: bool = False,
 ) -> float | None:
     """Deterministic TypeSafe Std 2027 USD cost estimate from token counts."""
-    if cache_hit:
-        return 0.0
-    if input_tokens is None and output_tokens is None:
-        return None
-    in_tok = input_tokens or 0
-    out_tok = output_tokens or 0
-    return round(
-        (in_tok * TYPESAFE_STD_2027_INPUT_USD_PER_1M + out_tok * TYPESAFE_STD_2027_OUTPUT_USD_PER_1M)
-        / 1_000_000.0,
-        10,
-    )
+    return estimate_hosted_jev_cost_usd(input_tokens, output_tokens, cache_hit=cache_hit)
 
 
 def _sha256_json(obj: Any) -> str:

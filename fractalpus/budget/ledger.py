@@ -49,8 +49,8 @@ def estimate_hosted_jev_cost_usd(
     in_tok = 0 if input_tokens is None else _validate_int_non_negative("input_tokens", input_tokens)
     out_tok = 0 if output_tokens is None else _validate_int_non_negative("output_tokens", output_tokens)
     cost = (
-        Decimal(in_tok) * Decimal("0.042") / Decimal("1000000")
-        + Decimal(out_tok) * Decimal("0") / Decimal("1000000")
+        Decimal(in_tok) * Decimal(str(TYPESAFE_STD_2027_INPUT_USD_PER_1M)) / Decimal("1000000")
+        + Decimal(out_tok) * Decimal(str(TYPESAFE_STD_2027_OUTPUT_USD_PER_1M)) / Decimal("1000000")
     )
     return round(float(cost), 10)
 

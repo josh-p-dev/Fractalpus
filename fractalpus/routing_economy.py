@@ -25,12 +25,19 @@ logger = logging.getLogger(__name__)
 LAST_CONTEXT_FALLBACK_REASON: str | None = None
 CONTEXT_FALLBACK_COUNT: int = 0
 
+from fractalpus.budget.ledger import (
+    HOSTED_JEV_PRICING_BASIS,
+    TYPESAFE_STD_2027_INPUT_USD_PER_1M,
+    TYPESAFE_STD_2027_OUTPUT_USD_PER_1M,
+    estimate_hosted_jev_cost_usd,
+)
+
 JEV_HOSTED_MODEL_ID: str = "jev-1.16.0"
 JEV_PRICING_PROFILE_NAME: str = "TypeSafe Std 2027"
-JEV_INPUT_USD_PER_1M_TOKENS: float = 0.042
-JEV_INPUT_USD_PER_TOKEN: float = 0.042 / 1_000_000
-JEV_OUTPUT_USD_PER_1M_TOKENS: float = 0.0
-JEV_OUTPUT_USD_PER_TOKEN: float = 0.0
+JEV_INPUT_USD_PER_1M_TOKENS: float = TYPESAFE_STD_2027_INPUT_USD_PER_1M
+JEV_INPUT_USD_PER_TOKEN: float = TYPESAFE_STD_2027_INPUT_USD_PER_1M / 1_000_000
+JEV_OUTPUT_USD_PER_1M_TOKENS: float = TYPESAFE_STD_2027_OUTPUT_USD_PER_1M
+JEV_OUTPUT_USD_PER_TOKEN: float = TYPESAFE_STD_2027_OUTPUT_USD_PER_1M / 1_000_000
 JEV_TEXT_LATENCY_P50_MS: float = 134.5
 JEV_VISION_LATENCY_P50_MS: float = 402.0
 JEV_VISION_LATENCY_P95_MS: float = 2037.0
@@ -50,9 +57,12 @@ JEV_HOSTED_PROFILE: dict[str, Any] = {
 
 def estimate_jev_hosted_cost_usd(input_tokens: int, output_tokens: int = 0) -> float:
     """Estimate hosted TypeSafe Std 2027 cost in USD for `jev-1.16.0`."""
-    return (
-        max(0, int(input_tokens)) * JEV_INPUT_USD_PER_TOKEN
-        + max(0, int(output_tokens)) * JEV_OUTPUT_USD_PER_TOKEN
+    return float(
+        estimate_hosted_jev_cost_usd(
+            max(0, int(input_tokens)),
+            max(0, int(output_tokens)),
+        )
+        or 0.0
     )
 
 try:

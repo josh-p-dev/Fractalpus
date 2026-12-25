@@ -1070,5 +1070,115 @@ class TestJevAdapterV3Upgrades(_IsolatedEnvTestCase):
         self.assertFalse(res.receipt_emitted)
 
 
+class TestRawResponseSha256AndConfigWarnings(_IsolatedEnvTestCase):
+    def test_response_sha256_uses_raw_http_bytes_not_canonical_json(self):
+        import hashlib
+        import jev_receipts
+
+        ledger = self._tmp_home_path / "raw_sha.jsonl"
+        # Deliberately non-canonical formatting & key order
+        raw_pass1 = (
+            b'{\n  "usage": {  "input_tokens": 42 },\n'
+            b'  "model": "jev-1.16.0",\n'
+            b'  "answers": [\n'
+            b'    { "type": "noul", "probability": 0.85, "id": "q1" },\n'
+            b'    { "type": "choice", "probabilities": { "b": 0.2, "a": 0.8 }, "id": "q2" }\n'
+            b'  ]\n}\n'
+        )
+        raw_pass2 = (
+            b'{ "model" : "jev-1.16.0" , "answers" : ['
+            b' { "id": "q1", "probability": 0.85, "type": "noul" } ,'
+            b' { "id": "q2", "probabilities": { "b": 0.2, "a": 0.8 }, "type": "choice" } ],'
+            b' "usage": { "input_tokens" : 17 } }   '
+        )
+        expected_sha1 = hashlib.sha256(raw_pass1).hexdigest()
+        expected_sha2 = hashlib.sha256(raw_pass2).hexdigest()
+        canonical_sha1 = jev_adapter._sha256_json(json.loads(raw_pass1.decode("utf-8")))
+        canonical_sha2 = jev_adapter._sha256_json(json.loads(raw_pass2.decode("utf-8")))
+        self.assertNotEqual(expected_sha1, canonical_sha1)
+        self.assertNotEqual(expected_sha2, canonical_sha2)
+
+        responses = [raw_pass1, raw_pass2]
+        call_idx = {"n": 0}
+
+        def fake_opener(req, timeout=None):
+            body = responses[call_idx["n"]]
+            call_idx["n"] += 1
+            return _FakeHTTPResponse(body)
+
+        cache: dict[str, jev_adapter.JevDecision] = {}
+        questions = [
+            {"id": "q1", "type": "noul", "instructions": "yes?"},
+            {"id": "q2", "type": "choice", "instructions": "pick", "criteria": {"a": "A", "b": "B"}},
+        ]
+        with mock.patch.dict(os.environ, {"JEV_API_KEY": "fake-key"}, clear=True):
+            res = jev_adapter.ask_pack(
+                {"fc": 1},
+                questions,
+                verify_order=True,
+                cache=cache,
+                opener=fake_opener,
+                receipt_ledger_path=ledger,
+            )
+            cached_res = jev_adapter.ask_pack(
+                {"fc": 1},
+                questions,
+                verify_order=True,
+                cache=cache,
+                opener=fake_opener,
+                receipt_ledger_path=ledger,
+            )
+
+        self.assertEqual(res.status, "ok")
+        self.assertEqual(res.response_sha256, expected_sha1)
+        self.assertNotEqual(res.response_sha256, canonical_sha1)
+
+        # Cache hit preserves stored raw response_sha256 honestly
+        self.assertTrue(cached_res.cache_hit)
+        self.assertEqual(cached_res.response_sha256, expected_sha1)
+
+        # Verify ledger contents & chain integrity via jev_receipts
+        chain = jev_receipts.verify_receipt_chain(ledger)
+        self.assertTrue(chain["ok"], f"receipt chain invalid: {chain}")
+        rows = [json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(len(rows), 3)
+        pass2_row, pass1_row, hit_row = rows
+        self.assertEqual(pass2_row["response_sha256"], expected_sha2)
+        self.assertNotEqual(pass2_row["response_sha256"], canonical_sha2)
+        self.assertEqual(pass1_row["response_sha256"], expected_sha1)
+        self.assertEqual(hit_row["response_sha256"], expected_sha1)
+
+    def test_resolve_api_key_warns_on_malformed_local_config_without_secret_leak(self):
+        secret_like = "SECRET_SHOULD_NOT_APPEAR_123456"
+        local_cfg = self._tmp_home_path / "bad_local.json"
+        local_cfg.write_text(f'{{"jev_key_file": "{secret_like}"', encoding="utf-8")
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertLogs(jev_adapter.logger.name, level="WARNING") as cm:
+                key, source = jev_adapter.resolve_api_key(local_config_path=local_cfg)
+
+        self.assertIsNone(key)
+        self.assertEqual(source, "none")
+        joined = "\n".join(cm.output)
+        self.assertIn(str(local_cfg), joined)
+        self.assertIn("JSONDecodeError", joined)
+        self.assertNotIn(secret_like, joined)
+
+    def test_read_key_file_warns_on_oserror_without_secret_leak(self):
+        key_file = self._tmp_home_path / "unreadable_key.txt"
+        secret_like = "FAKE_KEY_CONTENT_NEVER_LOG_789"
+        key_file.write_text(secret_like, encoding="utf-8")
+
+        with mock.patch.object(Path, "read_text", side_effect=PermissionError("denied")):
+            with self.assertLogs(jev_adapter.logger.name, level="WARNING") as cm:
+                res = jev_adapter._read_key_file(key_file)
+
+        self.assertIsNone(res)
+        joined = "\n".join(cm.output)
+        self.assertIn(str(key_file), joined)
+        self.assertIn("PermissionError", joined)
+        self.assertNotIn(secret_like, joined)
+
+
 if __name__ == "__main__":
     unittest.main()

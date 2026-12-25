@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import hashlib
 import html
+import importlib.util
 import inspect
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from types import ModuleType
 from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import urlsplit
 
@@ -40,6 +42,24 @@ def _sha256_text(text: str) -> str:
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _load_url_guard() -> ModuleType:
+    """Lazy-load sibling ``cul_url_guard`` without mutating ``sys.path``."""
+    try:
+        from scripts._sibling_loader import load_sibling_module
+    except ImportError:
+        try:
+            from _sibling_loader import load_sibling_module  # type: ignore[no-redef]
+        except ImportError:
+            _loader_path = Path(__file__).resolve().parent / "_sibling_loader.py"
+            _loader_spec = importlib.util.spec_from_file_location("_sibling_loader", _loader_path)
+            if _loader_spec is None or _loader_spec.loader is None:
+                raise ImportError(f"Could not load _sibling_loader from {_loader_path}")
+            _loader_mod = importlib.util.module_from_spec(_loader_spec)
+            _loader_spec.loader.exec_module(_loader_mod)
+            load_sibling_module = _loader_mod.load_sibling_module
+    return load_sibling_module("cul_url_guard", base_dir=Path(__file__).resolve().parent)
 
 
 def _safe_http_url(raw_url: str | None) -> str | None:
@@ -561,7 +581,8 @@ def build_review_ux_report(
     mode: str = "mock",
 ) -> dict[str, Any]:
     """Build a Dad-Proof UX review report for a target URL."""
-    safe_url = _safe_http_url(url)
+    url_guard = _load_url_guard()
+    check = url_guard.validate_url(url)
     viewports: list[dict[str, Any]] = []
     if desktop:
         viewports.append(dict(DESKTOP_VIEWPORT))
@@ -581,43 +602,75 @@ def build_review_ux_report(
     highlights: list[str] = []
     issues: list[dict[str, str]] = []
     sources: list[dict[str, Any]] = []
+    metadata: dict[str, Any] = {
+        "url": url,
+        "safe_url": None,
+        "viewports": viewports,
+        "brief": brief,
+        "mode": mode,
+    }
 
-    if safe_url is None:
+    if not check.allowed:
+        safe_url: str | None = None
+        reason = str(check.reason or "BLOCKED_SSRF")
+        detail = str(check.detail or "ssrf_blocked")
         issues.append(
             {
-                "title": "Invalid URL scheme or host",
+                "title": f"Target URL blocked ({reason})",
                 "severity": "error",
-                "detail": f"Expected an http:// or https:// URL, received: {url!r}",
-                "fix_hint": "Pass a valid http:// or https:// URL to review-ux.",
+                "detail": f"Blocked target URL {url!r}: {reason} ({detail})",
+                "fix_hint": "Pass a valid public http:// or https:// URL; private, loopback, link-local, and non-http(s) URLs are blocked.",
             }
         )
-        summary = f"UX review could not validate target URL ({url!r}) for viewports: {vp_desc}."
-        sources.append({"title": f"Invalid target URL: {url}", "url": url, "snippet": "Blocked non-http(s) URL."})
-    else:
-        highlights.append(f"Target URL validated for safe scheme: {safe_url}")
-        highlights.append(f"Configured viewports: {vp_desc}")
-        if brief:
-            highlights.append(f"Review brief captured: {brief}")
-        summary = (
-            f"Prepared UX review plan in {mode!r} mode for {safe_url} covering {vp_desc}. "
-            "No live browser screenshot was fetched in mock/offline mode."
-        )
-        if mode == "live":
-            issues.append(
-                {
-                    "title": "Live UX capture not executed in offline report builder",
-                    "severity": "warning",
-                    "detail": "No live browser frame capture was attached to this report.",
-                    "fix_hint": "Run with culd/CDP capture hooks or attach frames via check-frames.",
-                }
-            )
+        summary = f"UX review blocked target URL ({url!r}) with {reason} ({detail}) for viewports: {vp_desc}."
         sources.append(
             {
-                "title": f"UX review target ({', '.join(vp_names)})",
-                "url": safe_url,
-                "snippet": brief or f"Viewports: {vp_desc}",
+                "title": f"Blocked target URL ({reason}): {url}",
+                "url": url,
+                "snippet": f"Blocked: {reason} ({detail})",
             }
         )
+        metadata["blocked_reason"] = reason
+        metadata["blocked_detail"] = detail
+    else:
+        safe_url = _safe_http_url(check.normalized_url or url)
+        metadata["safe_url"] = safe_url
+        if safe_url is None:
+            issues.append(
+                {
+                    "title": "Invalid URL scheme or host",
+                    "severity": "error",
+                    "detail": f"Expected an http:// or https:// URL, received: {url!r}",
+                    "fix_hint": "Pass a valid http:// or https:// URL to review-ux.",
+                }
+            )
+            summary = f"UX review could not validate target URL ({url!r}) for viewports: {vp_desc}."
+            sources.append({"title": f"Invalid target URL: {url}", "url": url, "snippet": "Blocked non-http(s) URL."})
+        else:
+            highlights.append(f"Target URL validated for safe scheme: {safe_url}")
+            highlights.append(f"Configured viewports: {vp_desc}")
+            if brief:
+                highlights.append(f"Review brief captured: {brief}")
+            summary = (
+                f"Prepared UX review plan in {mode!r} mode for {safe_url} covering {vp_desc}. "
+                "No live browser screenshot was fetched in mock/offline mode."
+            )
+            if mode == "live":
+                issues.append(
+                    {
+                        "title": "Live UX capture not executed in offline report builder",
+                        "severity": "warning",
+                        "detail": "No live browser frame capture was attached to this report.",
+                        "fix_hint": "Run with culd/CDP capture hooks or attach frames via check-frames.",
+                    }
+                )
+            sources.append(
+                {
+                    "title": f"UX review target ({', '.join(vp_names)})",
+                    "url": safe_url,
+                    "snippet": brief or f"Viewports: {vp_desc}",
+                }
+            )
 
     receipts = [
         {
@@ -642,13 +695,7 @@ def build_review_ux_report(
         sources=sources,
         receipts=receipts,
         honesty_label="unit_verified",
-        metadata={
-            "url": url,
-            "safe_url": safe_url,
-            "viewports": viewports,
-            "brief": brief,
-            "mode": mode,
-        },
+        metadata=metadata,
     )
 
 

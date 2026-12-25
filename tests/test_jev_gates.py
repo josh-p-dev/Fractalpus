@@ -513,5 +513,61 @@ class TestJevGatesFormatTable(unittest.TestCase):
         self.assertIn("jev_status", payload_default)
 
 
+class TestDefA403Diagnostics(unittest.TestCase):
+    def test_append_routing_ledger_record_logs_warning_on_oserror(self) -> None:
+        with mock.patch.object(Path, "open", side_effect=OSError("disk full")):
+            with self.assertLogs(jev_gates.logger.name, level="WARNING") as cm:
+                ok = jev_gates._append_routing_ledger_record(
+                    Path("nonexistent_dir") / "ledger.jsonl",
+                    {"record_type": "jev_gate_call"},
+                )
+        self.assertFalse(ok)
+        joined = "\n".join(cm.output)
+        self.assertIn("OSError", joined)
+        self.assertIn("ledger.jsonl", joined)
+
+    def test_append_routing_ledger_record_none_path_no_crash_no_warning(self) -> None:
+        with self.assertNoLogs(jev_gates.logger.name, level="WARNING"):
+            ok = jev_gates._append_routing_ledger_record(None, {"record_type": "jev_gate_call"})
+        self.assertFalse(ok)
+
+    def test_pr_gate_and_done_audit_log_warning_when_ledger_write_fails(self) -> None:
+        fake_ledger = Path("fake_dir") / "ledger.jsonl"
+        with mock.patch.object(jev_gates, "_append_routing_ledger_record", return_value=False):
+            with self.assertLogs(jev_gates.logger.name, level="WARNING") as cm_pr:
+                res_pr = jev_gates.evaluate_pr_gate(
+                    diff_text="+x = 1",
+                    files=["scripts/jev_gates.py"],
+                    live=False,
+                    ledger_path=fake_ledger,
+                )
+            with self.assertLogs(jev_gates.logger.name, level="WARNING") as cm_done:
+                res_done = jev_gates.audit_done_receipt(
+                    {"status": "done"},
+                    live=False,
+                    ledger_path=fake_ledger,
+                )
+        self.assertEqual(res_pr["gate"], "pr_gate")
+        self.assertEqual(res_done["gate"], "done_audit")
+        self.assertIn("pr_gate", "\n".join(cm_pr.output))
+        self.assertIn("done_audit", "\n".join(cm_done.output))
+
+    def test_resolve_active_gear_safe_logs_on_expected_exception(self) -> None:
+        fake_mod = mock.Mock()
+        fake_mod.resolve_gear.side_effect = RuntimeError("boom")
+        with mock.patch.dict(sys.modules, {"gear_shifting": fake_mod}):
+            with self.assertLogs(jev_gates.logger.name, level="WARNING") as cm:
+                gear = jev_gates._resolve_active_gear_safe(cfg={"a": 1})
+        self.assertEqual(gear, "cruise")
+        self.assertIn("RuntimeError", "\n".join(cm.output))
+
+    def test_resolve_active_gear_safe_does_not_swallow_unexpected_exception(self) -> None:
+        fake_mod = mock.Mock()
+        fake_mod.resolve_gear.side_effect = ZeroDivisionError("unexpected")
+        with mock.patch.dict(sys.modules, {"gear_shifting": fake_mod}):
+            with self.assertRaises(ZeroDivisionError):
+                jev_gates._resolve_active_gear_safe(cfg={"a": 1})
+
+
 if __name__ == "__main__":
     unittest.main()

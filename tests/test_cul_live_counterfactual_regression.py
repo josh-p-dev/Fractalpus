@@ -278,3 +278,81 @@ def test_cli_dead_self_test_flag_rejected() -> None:
         check=False,
     )
     assert proc.returncode == 2
+
+
+def test_default_allowed_origins_loopback_ports_and_rejections() -> None:
+    assert (
+        regression.is_origin_allowed(regression.DEFAULT_ALLOWED_ORIGINS, "http://127.0.0.1:8080")
+        is True
+    )
+    assert (
+        regression.is_origin_allowed(
+            regression.DEFAULT_ALLOWED_ORIGINS, "http://127.0.0.1:8080/health"
+        )
+        is True
+    )
+    assert (
+        regression.is_origin_allowed(regression.DEFAULT_ALLOWED_ORIGINS, "http://localhost:3000")
+        is True
+    )
+    assert (
+        regression.is_origin_allowed(
+            regression.DEFAULT_ALLOWED_ORIGINS, "http://localhost:3000/status"
+        )
+        is True
+    )
+    assert (
+        regression.is_origin_allowed(
+            regression.DEFAULT_ALLOWED_ORIGINS, "http://evil.example:8080"
+        )
+        is False
+    )
+    assert (
+        regression.is_origin_allowed(
+            regression.DEFAULT_ALLOWED_ORIGINS, "http://127.0.0.1.evil.example"
+        )
+        is False
+    )
+    assert (
+        regression.is_origin_allowed(
+            regression.DEFAULT_ALLOWED_ORIGINS, "http://127.0.0.1@evil.example"
+        )
+        is False
+    )
+    assert (
+        regression.is_origin_allowed(
+            regression.DEFAULT_ALLOWED_ORIGINS, "http://user:pass@127.0.0.1:8080"
+        )
+        is False
+    )
+    assert (
+        regression.is_origin_allowed(
+            regression.DEFAULT_ALLOWED_ORIGINS, "https://evil.example/blocked"
+        )
+        is False
+    )
+
+
+def test_deterministic_runner_sets_focus_theft_events_none() -> None:
+    receipt = regression.run_regression()
+    assert receipt.gauntlet_receipt["owned_pid_focus_theft_events"] is None
+    for variant in receipt.gauntlet_receipt["variants"]:
+        assert variant["focus_theft_events"] is None
+
+
+def test_require_live_fails_closed_when_unavailable() -> None:
+    receipt = regression.run_regression(require_live=True)
+    assert receipt.ok is False
+    assert receipt.verification_level != "live_verified"
+    assert receipt.reason == "live_verification_required_unavailable"
+
+    proc = subprocess.run(
+        [sys.executable, str(_SCRIPT_PATH), "--require-live", "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0
+    data = json.loads(proc.stdout)
+    assert data["ok"] is False
+    assert data["reason"] == "live_verification_required_unavailable"

@@ -14,11 +14,14 @@ from datetime import datetime, timezone
 import fnmatch
 import inspect
 import json
+import logging
 import math
 from pathlib import Path
 import re
 import sys
 from typing import Any, Callable
+
+logger = logging.getLogger(__name__)
 
 try:
     from scripts._sibling_loader import (
@@ -449,7 +452,7 @@ def evaluate_pr_gate(
             "needs_astra_sniper": heuristic["needs_astra_sniper"] >= 0.70,
             "has_secret_or_leak": heuristic["has_secret_or_leak"] >= 0.70,
         }
-        _append_routing_ledger_record(ledger_path, {
+        ledger_written = _append_routing_ledger_record(ledger_path, {
             "record_type": "jev_gate_call",
             "timestamp": _utc_now_iso(),
             "gate": "pr_gate",
@@ -465,6 +468,8 @@ def evaluate_pr_gate(
             "caught_defect": bool(caught_defect) if not shadow else False,
             "bytes_saved_verified": max(0, int(bytes_saved_verified)) if not shadow else 0,
         })
+        if ledger_path is not None and not ledger_written:
+            logger.warning("Routing ledger append failed for gate=pr_gate mode=%s path=%s", result["mode"], ledger_path)
         return result
 
     decision = _call_ask_pack(
@@ -499,7 +504,7 @@ def evaluate_pr_gate(
         }
         if call_id is not None:
             result["call_id"] = call_id
-        _append_routing_ledger_record(ledger_path, {
+        ledger_written = _append_routing_ledger_record(ledger_path, {
             "record_type": "jev_gate_call",
             "timestamp": _utc_now_iso(),
             "gate": "pr_gate",
@@ -515,6 +520,8 @@ def evaluate_pr_gate(
             "caught_defect": bool(caught_defect) if not shadow else False,
             "bytes_saved_verified": max(0, int(bytes_saved_verified)) if not shadow else 0,
         })
+        if ledger_path is not None and not ledger_written:
+            logger.warning("Routing ledger append failed for gate=pr_gate mode=%s path=%s", result["mode"], ledger_path)
         return result
 
     answers = _extract_answer_map(decision.answer)
@@ -555,7 +562,7 @@ def evaluate_pr_gate(
     }
     if call_id is not None:
         result["call_id"] = call_id
-    _append_routing_ledger_record(ledger_path, {
+    ledger_written = _append_routing_ledger_record(ledger_path, {
         "record_type": "jev_gate_call",
         "timestamp": _utc_now_iso(),
         "gate": "pr_gate",
@@ -571,6 +578,8 @@ def evaluate_pr_gate(
         "caught_defect": bool(caught_defect) if not shadow else False,
         "bytes_saved_verified": max(0, int(bytes_saved_verified)) if not shadow else 0,
     })
+    if ledger_path is not None and not ledger_written:
+        logger.warning("Routing ledger append failed for gate=pr_gate mode=%s path=%s", result["mode"], ledger_path)
     return result
 
 
@@ -661,7 +670,11 @@ def _resolve_active_gear_safe(
         resolved = gear_shifting.resolve_gear(cfg_dict)
         gear_val = str(resolved.get("gear") or "cruise").strip().lower()
         return gear_val or "cruise"
-    except Exception:
+    except (ImportError, OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError) as exc:
+        logger.warning(
+            "Failed to resolve active gear; falling back to 'cruise' (%s)",
+            type(exc).__name__,
+        )
         return "cruise"
 
 
@@ -678,7 +691,12 @@ def _append_routing_ledger_record(
         with target.open("a", encoding="utf-8", newline="\n") as handle:
             handle.write(json.dumps(dict(record), allow_nan=False, sort_keys=True) + "\n")
         return True
-    except OSError:
+    except OSError as exc:
+        logger.warning(
+            "Failed to append routing ledger record to %s (%s)",
+            target,
+            type(exc).__name__,
+        )
         return False
 
 
@@ -905,6 +923,8 @@ def resolve_proportional_effort(
         "verdicts": verdicts,
     }
     ledger_written = _append_routing_ledger_record(ledger_path, ledger_record)
+    if ledger_path is not None and not ledger_written:
+        logger.warning("Routing ledger append failed for gate=effort_route path=%s", ledger_path)
 
     return {
         "effort": effort,
@@ -1383,7 +1403,7 @@ def audit_done_receipt(
             "caught_defect": result_caught_defect,
             "decision_changed": result_decision_changed,
         }
-        _append_routing_ledger_record(ledger_path, {
+        ledger_written = _append_routing_ledger_record(ledger_path, {
             "record_type": "jev_gate_call",
             "timestamp": _utc_now_iso(),
             "gate": "done_audit",
@@ -1399,6 +1419,8 @@ def audit_done_receipt(
             "caught_defect": ledger_caught_defect,
             "bytes_saved_verified": max(0, int(bytes_saved_verified)) if not shadow else 0,
         })
+        if ledger_path is not None and not ledger_written:
+            logger.warning("Routing ledger append failed for gate=done_audit mode=%s path=%s", result["mode"], ledger_path)
         return result
 
     decision = _call_ask_pack(
@@ -1434,7 +1456,7 @@ def audit_done_receipt(
         }
         if call_id is not None:
             result["call_id"] = call_id
-        _append_routing_ledger_record(ledger_path, {
+        ledger_written = _append_routing_ledger_record(ledger_path, {
             "record_type": "jev_gate_call",
             "timestamp": _utc_now_iso(),
             "gate": "done_audit",
@@ -1450,6 +1472,8 @@ def audit_done_receipt(
             "caught_defect": bool(caught_defect) if not shadow else False,
             "bytes_saved_verified": max(0, int(bytes_saved_verified)) if not shadow else 0,
         })
+        if ledger_path is not None and not ledger_written:
+            logger.warning("Routing ledger append failed for gate=done_audit mode=%s path=%s", result["mode"], ledger_path)
         return result
 
     answers = _extract_answer_map(decision.answer)
@@ -1493,7 +1517,7 @@ def audit_done_receipt(
     }
     if call_id is not None:
         result["call_id"] = call_id
-    _append_routing_ledger_record(ledger_path, {
+    ledger_written = _append_routing_ledger_record(ledger_path, {
         "record_type": "jev_gate_call",
         "timestamp": _utc_now_iso(),
         "gate": "done_audit",
@@ -1509,6 +1533,8 @@ def audit_done_receipt(
         "caught_defect": bool(caught_defect) if not shadow else False,
         "bytes_saved_verified": max(0, int(bytes_saved_verified)) if not shadow else 0,
     })
+    if ledger_path is not None and not ledger_written:
+        logger.warning("Routing ledger append failed for gate=done_audit mode=%s path=%s", result["mode"], ledger_path)
     return result
 
 
@@ -1836,7 +1862,7 @@ def classify_ticket_topology(
 
     ledger_written = False
     if live and ledger_path is not None:
-        _append_routing_ledger_record(
+        ledger_written = _append_routing_ledger_record(
             ledger_path,
             {
                 "timestamp": _utc_now_iso(),
@@ -1857,7 +1883,8 @@ def classify_ticket_topology(
                 "state_digest": decision.state_digest,
             },
         )
-        ledger_written = True
+        if not ledger_written:
+            logger.warning("Routing ledger append failed for gate=ticket_route mode=live path=%s", ledger_path)
 
     res_ok = {
         "gate": "ticket_route",

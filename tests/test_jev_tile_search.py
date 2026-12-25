@@ -143,10 +143,26 @@ def test_offline_deterministic_search(tmp_path: Path) -> None:
     log_file = tmp_path / "run.log"
     log_file.write_text("ok line\nAssertionError: expected 200 got 500\nok line\n", encoding="utf-8")
     res = jts.search_file(log_file, "AssertionError 500", live=False)
-    assert res.status == "ok"
+    assert res.status != "ok"
+    assert res.status == "fallback_offline"
     assert res.fallback_reason == "offline_deterministic"
     assert res.citations
     assert ":L" in res.citations[0].format()
+
+
+def test_search_haystack_offline_returns_fallback_offline() -> None:
+    res = jts.search_haystack(
+        "ok line\nAssertionError: expected 200 got 500\nok line\n",
+        "AssertionError 500",
+        path="run.log",
+        live=False,
+    )
+    assert res.status != "ok"
+    assert res.status == "fallback_offline"
+    assert res.abstained is False
+    assert res.fallback_reason == "offline_deterministic"
+    assert res.citations
+    assert res.citations[0].format().startswith("run.log:L")
 
 
 def test_search_haystack_forwards_transport_scope_and_ledger(
@@ -372,7 +388,8 @@ def test_cli_repo_mode_offline_end_to_end(
     out = capsys.readouterr().out
     assert rc == 0
     payload = json.loads(out)
-    assert payload["status"] == "ok"
+    assert payload["status"] != "ok"
+    assert payload["status"] == "fallback_offline"
     assert payload["abstained"] is False
     assert payload["tiles_scanned"] >= 2
     assert payload["tiles_zoomed"] == 0

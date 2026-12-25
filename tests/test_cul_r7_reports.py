@@ -259,6 +259,24 @@ def test_build_review_ux_report_viewports_and_invalid_scheme():
     assert bad["receipts"][0]["confidence"] == 0.0
 
 
+@pytest.mark.parametrize(
+    "blocked_url",
+    [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://127.0.0.1:8080/admin",
+        "http://localhost/health",
+    ],
+)
+def test_build_review_ux_report_blocks_ssrf_in_mock_mode(blocked_url: str):
+    rep = r7.build_review_ux_report(blocked_url, mode="mock")
+    assert rep["workflow"] == "review-ux"
+    assert rep["metadata"]["blocked_reason"] == "BLOCKED_SSRF"
+    assert rep["metadata"]["safe_url"] is None
+    assert rep["issues"][0]["severity"] == "error"
+    assert "BLOCKED_SSRF" in rep["issues"][0]["title"]
+    assert rep["receipts"][0]["confidence"] == 0.0
+
+
 def test_build_check_frames_report_real_files_empty_and_missing(tmp_path: Path):
     frames_dir = tmp_path / "frames"
     frames_dir.mkdir()

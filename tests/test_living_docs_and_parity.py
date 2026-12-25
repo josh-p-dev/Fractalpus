@@ -13,8 +13,6 @@ import sys
 from pathlib import Path
 from types import ModuleType
 
-import pytest
-
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 REAL_MANIFEST_PATH = REPO_ROOT / "docs" / "LIVING_DOCS_MANIFEST.json"
@@ -469,3 +467,191 @@ def test_roadmap_milestones_reflect_v360_shipped_and_v370_planned(tmp_path: Path
     assert "Shipped (Current)" in v360_row
     assert "Shipped" not in v370_row
     assert ("In Progress" in v370_row) or ("Planned" in v370_row)
+
+
+def _build_parity_clean_synthetic_repo(tmp_path: Path) -> Path:
+    """Build a synthetic repo where full release parity starts at exit_code == 0."""
+    sync_mod = _load_script_module("sync_living_docs")
+    repo = _build_synthetic_repo(tmp_path)
+    # Create target docs referenced by autogen blocks so relative-link checks pass.
+    _write(repo / "docs" / "JEV-SETUP.md", "# Jev Setup\n")
+    _write(repo / "docs" / "PEER-REVIEWERS.md", "# Peer Reviewers\n")
+    # Sync README badge & wheel URL to the fixture version (sync_living_docs owns autogen/headings).
+    version = sync_mod.collect_canonical_facts(repo)["version"]
+    readme_path = repo / "README.md"
+    readme_text = readme_path.read_text(encoding="utf-8").replace("0.1.0", version)
+    readme_path.write_text(readme_text, encoding="utf-8", newline="\n")
+    assert sync_mod.sync_living_docs(repo, write=True)["exit_code"] == 0
+    return repo
+
+
+def test_long_architecture_snapshot_additive_module_count_advisory_and_strict(
+    tmp_path: Path,
+) -> None:
+    """Long (>600 char) docs/ARCHITECTURE.md autogen line downgrades additive count drift in PR mode."""
+    parity_mod = _load_script_module("check_release_parity")
+    repo = _build_parity_clean_synthetic_repo(tmp_path)
+
+    arch_text = (repo / "docs" / "ARCHITECTURE.md").read_text(encoding="utf-8")
+    snapshot_lines = [line for line in arch_text.splitlines() if "Synced Snapshot" in line]
+    assert len(snapshot_lines) == 1
+    assert len(snapshot_lines[0]) > 600
+
+    # Add 5 new fractalpus/*.py modules so the count past char 600 increases monotonically.
+    for idx in range(5):
+        _write(repo / "fractalpus" / f"extra_mod_{idx}.py", f"VALUE = {idx}\n")
+
+    default_res = parity_mod.check_release_parity(repo, strict=False)
+    assert default_res["exit_code"] == 0, default_res["mismatches"]
+    assert default_res["mismatches"] == []
+    arch_advisories = [
+        item for item in default_res["advisories"] if item["file"] == "docs/ARCHITECTURE.md"
+    ]
+    assert len(arch_advisories) == 1
+    assert arch_advisories[0]["code"] == parity_mod.ADVISORY_SYNC_PENDING
+    assert arch_advisories[0]["label"] == "living_doc.autogen.architecture_runtime_snapshot"
+    # Internal block comparison keys must not leak into public JSON output.
+    for bucket in (default_res["advisories"], default_res["mismatches"]):
+        for entry in bucket:
+            assert all(not key.startswith("_") for key in entry)
+
+    strict_res = parity_mod.check_release_parity(repo, strict=True)
+    assert strict_res["exit_code"] == 1
+    assert any(
+        item["file"] == "docs/ARCHITECTURE.md"
+        and item["label"] == "living_doc.autogen.architecture_runtime_snapshot"
+        for item in strict_res["mismatches"]
+    )
+
+
+def test_long_architecture_snapshot_regression_and_tail_prose_drift_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Count regressions and non-numeric prose drift past char 160 fail closed in both modes."""
+    sync_mod = _load_script_module("sync_living_docs")
+    parity_mod = _load_script_module("check_release_parity")
+    repo = _build_parity_clean_synthetic_repo(tmp_path)
+    for idx in range(5):
+        _write(repo / "fractalpus" / f"mod_{idx}.py", f"VALUE = {idx}\n")
+    assert sync_mod.sync_living_docs(repo, write=True)["exit_code"] == 0
+
+    # 1. Regression: remove a module so live_count < doc_count.
+    (repo / "fractalpus" / "mod_0.py").unlink()
+    for strict_flag in (False, True):
+        reg_res = parity_mod.check_release_parity(repo, strict=strict_flag)
+        assert reg_res["exit_code"] == 1
+        assert any(
+            item["file"] == "docs/ARCHITECTURE.md"
+            and item["label"] == "living_doc.autogen.architecture_runtime_snapshot"
+            for item in reg_res["mismatches"]
+        )
+
+    # Restore and re-sync, then mutate non-numeric prose past char 600 alongside an additive module.
+    _write(repo / "fractalpus" / "mod_0.py", "VALUE = 0\n")
+    assert sync_mod.sync_living_docs(repo, write=True)["exit_code"] == 0
+    _write(repo / "fractalpus" / "mod_extra.py", "VALUE = 99\n")
+    arch_path = repo / "docs" / "ARCHITECTURE.md"
+    arch_text = arch_path.read_text(encoding="utf-8")
+    assert "Deterministically synced via" in arch_text
+    assert arch_text.index("Deterministically synced via") > 600
+    arch_path.write_text(
+        arch_text.replace("Deterministically synced via", "Manually edited via"),
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    for strict_flag in (False, True):
+        prose_res = parity_mod.check_release_parity(repo, strict=strict_flag)
+        assert prose_res["exit_code"] == 1
+        assert any(
+            item["file"] == "docs/ARCHITECTURE.md"
+            and item["label"] == "living_doc.autogen.architecture_runtime_snapshot"
+            for item in prose_res["mismatches"]
+        )
+
+
+def test_multiline_autogen_block_line1_additive_line2_non_numeric_fails_closed(
+    tmp_path: Path,
+) -> None:
+    """Multi-line autogen block with additive line 1 and non-numeric drift on a later line fails."""
+    parity_mod = _load_script_module("check_release_parity")
+    repo = _build_parity_clean_synthetic_repo(tmp_path)
+
+    # Add a CLI command so an early table row in README.md has additive count drift,
+    # while corrupting non-numeric text on a later row in the same autogen block.
+    _write(
+        repo / "fractalpus" / "commands" / "extra_cmd.py",
+        "def CommandSpec(**kw):\n    return kw\nCOMMAND = CommandSpec(name='extra')\n",
+    )
+    readme_path = repo / "README.md"
+    readme_text = readme_path.read_text(encoding="utf-8")
+    assert "| **Core Python Modules** |" in readme_text
+    readme_path.write_text(
+        readme_text.replace("| **Core Python Modules** |", "| **Core Python Stuff** |"),
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    res = parity_mod.check_release_parity(repo, strict=False)
+    assert res["exit_code"] == 1
+    assert any(
+        item["file"] == "README.md" and item["label"] == "living_doc.autogen.readme_live_metrics"
+        for item in res["mismatches"]
+    )
+    assert not any(
+        item["file"] == "README.md" and item["label"] == "living_doc.autogen.readme_live_metrics"
+        for item in res["advisories"]
+    )
+
+
+def test_llms_additive_capability_counts_advisory_and_config_drift_fails_closed(
+    tmp_path: Path,
+) -> None:
+    """llms.txt additive cli/skill/script counts become advisory in PR mode; config drift still fails."""
+    parity_mod = _load_script_module("check_release_parity")
+    repo = _build_parity_clean_synthetic_repo(tmp_path)
+
+    # Add 1 CLI command, 1 bundled skill, and 1 script.
+    _write(
+        repo / "fractalpus" / "commands" / "extra_cmd.py",
+        "def CommandSpec(**kw):\n    return kw\nCOMMAND = CommandSpec(name='extra')\n",
+    )
+    _write(repo / "skills" / "extra" / "SKILL.md", "# Extra Skill\n")
+    _write(repo / "scripts" / "extra_helper.py", "# helper\n")
+
+    default_res = parity_mod.check_release_parity(repo, strict=False)
+    assert default_res["exit_code"] == 0, default_res["mismatches"]
+    assert default_res["mismatches"] == []
+    llms_advisory_labels = {
+        item["label"] for item in default_res["advisories"] if item["file"] == "llms.txt"
+    }
+    assert {
+        "living_doc.llms.top_level_cli_heading",
+        "living_doc.llms.bundled_skills_heading",
+        "living_doc.llms.live_scripts_count",
+    }.issubset(llms_advisory_labels)
+
+    strict_res = parity_mod.check_release_parity(repo, strict=True)
+    assert strict_res["exit_code"] == 1
+    llms_strict_labels = {
+        item["label"] for item in strict_res["mismatches"] if item["file"] == "llms.txt"
+    }
+    assert {
+        "living_doc.llms.top_level_cli_heading",
+        "living_doc.llms.bundled_skills_heading",
+        "living_doc.llms.live_scripts_count",
+    }.issubset(llms_strict_labels)
+
+    # Mutating pcp_rotation_compactions (even monotonically 1 -> 2) MUST still fail in default mode.
+    cfg_path = repo / "fractalpus.config.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg["shift_budgets"]["pcp_rotation_compactions"] = 2
+    _write(cfg_path, json.dumps(cfg, indent=2) + "\n")
+
+    cfg_res = parity_mod.check_release_parity(repo, strict=False)
+    assert cfg_res["exit_code"] == 1
+    assert any(
+        item["file"] == "llms.txt"
+        and item["label"] == "living_doc.llms.pcp_rotation_compactions"
+        for item in cfg_res["mismatches"]
+    )

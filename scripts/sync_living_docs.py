@@ -1469,16 +1469,17 @@ def _check_doc_content(
                 else:
                     found_snippet = f"{len(inner_actual)} chars"
                     expected_snippet = f"{len(inner_expected)} chars"
-                mismatches.append(
-                    _make_mismatch(
-                        rel_path,
-                        f"autogen.{block_id}",
-                        first_diff_line,
-                        found_snippet,
-                        expected_snippet,
-                        f"Autogen block '{block_id}' drifted in {rel_path}. Run: {REMEDIATION_COMMAND}",
-                    )
+                mismatch = _make_mismatch(
+                    rel_path,
+                    f"autogen.{block_id}",
+                    first_diff_line,
+                    found_snippet,
+                    expected_snippet,
+                    f"Autogen block '{block_id}' drifted in {rel_path}. Run: {REMEDIATION_COMMAND}",
                 )
+                mismatch["_actual_block"] = inner_actual
+                mismatch["_expected_block"] = inner_expected
+                mismatches.append(mismatch)
 
     # 4. forbidden_stale_live_headings
     stale_specs = doc_spec.get("forbidden_stale_live_headings")
@@ -1728,7 +1729,14 @@ def main(argv: list[str] | None = None) -> int:
         expected_version=args.expected_version,
     )
     if args.json:
-        sys.stdout.write(json.dumps(result, indent=2) + "\n")
+        public_result = dict(result)
+        public_result["mismatches"] = [
+            {k: v for k, v in item.items() if not str(k).startswith("_")}
+            if isinstance(item, dict)
+            else item
+            for item in result.get("mismatches", [])
+        ]
+        sys.stdout.write(json.dumps(public_result, indent=2) + "\n")
     else:
         sys.stdout.write(_format_text_report(result))
     return int(result["exit_code"])

@@ -42,6 +42,18 @@ DEFAULT_STATE_REL_PATH = Path(".ops") / "topology_bandit_state.json"
 
 FEATURE_DIM = 5  # 4 normalized features + 1 bias term
 
+# Honest hosted-Jev baseline constants (distinct from $0 offline deterministic heuristics in fractalpus.jev_features)
+HOSTED_JEV_MODEL_ID = "jev-1.16.0"
+HOSTED_JEV_PRICING_BASIS = "typesafe_std_2027_0.042_per_1M_in_0_out"
+TYPESAFE_STD_2027_INPUT_USD_PER_1M = 0.042
+TYPESAFE_STD_2027_OUTPUT_USD_PER_1M = 0.0
+HOSTED_JEV_LATENCY_BASELINE_MS = {
+    "text_p50_ms": 134.5,
+    "text_p95_ms": 220.7,
+    "vision_p50_ms": 402.0,
+    "vision_p95_ms": 2037.0,
+}
+
 # Dispatch-time topology router & calibration ledger constants
 TOPOLOGIES: tuple[str, ...] = (
     "flat_dag_successor",
@@ -488,7 +500,7 @@ def _compute_density_penalty(
 
 
 def _try_jev_features(task: dict[str, Any]) -> tuple[dict[str, float] | None, str | None]:
-    """Attempt System-1 Router feature extraction via local jev_features or jev_adapter."""
+    """Attempt $0 offline deterministic heuristic feature extraction via pure-stdlib jev_features (distinct from hosted jev-1.16.0 API)."""
     if "fractalpus.jev_adapter" in sys.modules and sys.modules["fractalpus.jev_adapter"] is None:
         return None, "jev_adapter_disabled"
     extractor = None
@@ -694,7 +706,7 @@ def _run_self_test() -> int:
     restored = LinUCBBandit.from_dict(updated.to_dict())
     assert restored.pulls["flat_peer_guild"] == 1
 
-    # 5. Jev local System-1 feature extraction (works offline without JEV_API_KEY)
+    # 5. $0 offline deterministic heuristic feature extraction (distinct from hosted jev-1.16.0 API; works offline without JEV_API_KEY)
     d_jev_small = route_topology({"file_count": 2, "title": "fix typo"}, use_jev=True)
     d_jev_large = route_topology(
         {

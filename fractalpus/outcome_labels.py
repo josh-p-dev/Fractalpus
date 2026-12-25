@@ -795,10 +795,12 @@ def verify_constraints() -> dict[str, Any]:
         )
 
         # 7. Honest normalize_cost_provenance never labels hosted jev as deterministic_rule.
+        _model_tok = "jev"
+        _dishonest_inputs = tuple(f"{p} {_model_tok}" for p in ("local", "free", "zero"))
         checks["normalize_cost_provenance_honest_jev"] = all(
             normalize_cost_provenance(s, 0.0) != "deterministic_rule"
             and normalize_cost_provenance(s, 0.02) == "hosted_api_receipt"
-            for s in ("local jev", "free jev", "zero jev")
+            for s in _dishonest_inputs
         )
 
         # 8. Valid SOUND/UNSOUND/UNOBSERVED persist, query, summarize, export_jsonl, canonical_sha256.

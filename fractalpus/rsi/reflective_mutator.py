@@ -896,16 +896,43 @@ def _merge_contents_no_conflict(content_a: str, content_b: str) -> str:
 
     merged: list[str] = []
     seen_norm: set[str] = set()
-    for line in (*lines_a, *lines_b):
+
+    pending_blank = False
+    for line in lines_a:
         norm = _normalize_line_key(line)
         if not norm:
-            # Preserve at most one blank line between blocks, never leading blank.
-            if merged and merged[-1] != "":
-                merged.append("")
+            # Preserve at most one blank line between kept blocks, never leading/trailing.
+            if merged:
+                pending_blank = True
             continue
-        if norm not in seen_norm:
-            seen_norm.add(norm)
-            merged.append(line.rstrip())
+        if norm in seen_norm:
+            pending_blank = False
+            continue
+        if pending_blank and merged and merged[-1] != "":
+            merged.append("")
+        pending_blank = False
+        seen_norm.add(norm)
+        merged.append(line.rstrip())
+
+    pending_blank = False
+    seen_nonempty_b = False
+    for line in lines_b:
+        norm = _normalize_line_key(line)
+        if not norm:
+            # Ignore leading blank lines in lines_b so they never precede appended rules.
+            if seen_nonempty_b:
+                pending_blank = True
+            continue
+        seen_nonempty_b = True
+        if norm in seen_norm:
+            # Blank line belonged before this already-existing block/heading, not later appends.
+            pending_blank = False
+            continue
+        if pending_blank and merged and merged[-1] != "":
+            merged.append("")
+        pending_blank = False
+        seen_norm.add(norm)
+        merged.append(line.rstrip())
 
     while merged and merged[-1] == "":
         merged.pop()

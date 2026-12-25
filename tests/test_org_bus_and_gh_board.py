@@ -2316,7 +2316,12 @@ def test_bus_launch_missing_issue_binding_returns_structured_bus_user_error(
     ops_dir = tmp_path / ".ops"
     ops_dir.mkdir(parents=True)
     (ops_dir / "fractalpus.json").write_text(
-        json.dumps({"github": {"repo": "acme/demo", "enforce_issue_binding": True}}),
+        json.dumps(
+            {
+                "antigravity_project_id": "proj-demo",
+                "github": {"repo": "acme/demo", "enforce_issue_binding": True},
+            }
+        ),
         encoding="utf-8",
     )
     brief = tmp_path / "brief.md"

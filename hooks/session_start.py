@@ -534,6 +534,84 @@ def build_ghost_hands_readiness_hint(ws_root: Path | None) -> str:
     return str(res or "").strip()
 
 
+_PORTAL_COMPOSER_MOD: Any = None
+
+
+def _load_portal_composer() -> Any:
+    """Lazy-load `fractalpus.portal_composer` without mutating `sys.path`."""
+    global _PORTAL_COMPOSER_MOD
+    if _PORTAL_COMPOSER_MOD is not None:
+        return _PORTAL_COMPOSER_MOD
+
+    existing_pkg = sys.modules.get("fractalpus.portal_composer")
+    if existing_pkg is not None:
+        _PORTAL_COMPOSER_MOD = existing_pkg
+        return existing_pkg
+
+    mod_name = "_fractalpus_portal_composer"
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        _PORTAL_COMPOSER_MOD = existing
+        return existing
+
+    mod_path = Path(__file__).resolve().parent.parent / "fractalpus" / "portal_composer.py"
+    if mod_path.is_file():
+        try:
+            spec = importlib.util.spec_from_file_location(mod_name, mod_path)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[mod_name] = mod
+                try:
+                    spec.loader.exec_module(mod)
+                except Exception:
+                    sys.modules.pop(mod_name, None)
+                    raise
+                _PORTAL_COMPOSER_MOD = mod
+                return mod
+        except Exception:  # noqa: BLE001
+            pass
+
+    try:
+        from fractalpus import portal_composer as _mod
+
+        _PORTAL_COMPOSER_MOD = _mod
+        return _mod
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def build_portal_skill_reflex_hint(ws_root: Path | None, task_context: str = "") -> str:
+    """Return a concise 1-line `[PORTAL-REFLEX]` hint (<15ms, zero network/subprocess) or `""`."""
+    if ws_root is None:
+        return ""
+    mod = _load_portal_composer()
+    if mod is None:
+        return ""
+    fn = getattr(mod, "select_autonomic_skill_reflexes", None)
+    if not callable(fn):
+        return ""
+    try:
+        capsule = fn(
+            repo_root=ws_root,
+            task_context=task_context,
+            evaluator=None,
+            max_skills=2,
+            max_combos=1,
+            max_chars=240,
+        )
+    except Exception:  # noqa: BLE001
+        return ""
+    skills = getattr(capsule, "active_skills", ()) or ()
+    if not skills:
+        return ""
+    skill_ids = ",".join(str(getattr(s, "skill_id", "")).strip() for s in skills[:2] if getattr(s, "skill_id", ""))
+    if not skill_ids:
+        return ""
+    reason = " ".join(str(getattr(skills[0], "trigger_reason", "") or "").split())
+    line = f"[PORTAL-REFLEX] {skill_ids}: {reason}" if reason else f"[PORTAL-REFLEX] {skill_ids}"
+    return line[:220]
+
+
 def _parse_semver(raw: Any) -> tuple[int, int, int, tuple[str, ...]] | None:
     """Parse strict SemVer 2.0.0 `MAJOR.MINOR.PATCH[-PRERELEASE][+BUILD]`; ignore build metadata."""
     if not isinstance(raw, str):
@@ -1849,6 +1927,9 @@ def _build_session_injection_with_pending(
     ghost_hands_hint = build_ghost_hands_readiness_hint(ws_root)
     if ghost_hands_hint:
         header_bits.append(ghost_hands_hint)
+    portal_reflex_hint = build_portal_skill_reflex_hint(ws_root)
+    if portal_reflex_hint:
+        header_bits.append(portal_reflex_hint)
 
     current_path, board_status = pcp_engine.resolve_validated_board_path(ws_root)
     if board_status == "board_path_escapes_workspace":

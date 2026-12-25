@@ -11,13 +11,15 @@ from __future__ import annotations
 import argparse
 import asyncio
 import functools
+import hashlib
 import http.server
 import json
+import math
 import re
 import sys
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -38,6 +40,7 @@ from fractalpus.cul.hybrid_dispatch import get_foreground_window, get_window_pid
 __all__ = [
     "COUNTERFACTUAL_VARIANTS",
     "RUBRIC_SCHEMA_DOC",
+    "CounterfactualABScore",
     "CounterfactualReceipt",
     "CounterfactualVariant",
     "VariantOutcome",
@@ -45,6 +48,8 @@ __all__ = [
     "load_external_rubric",
     "main",
     "run_counterfactual_harness",
+    "run_headless_deterministic_counterfactual",
+    "score_counterfactual_ab_regression",
 ]
 
 RUBRIC_SCHEMA_DOC = """Canonical strict external rubric JSON schema:
@@ -986,6 +991,465 @@ def run_counterfactual_harness(
         parallel_duration_s=par_s,
         sequential_receipt=seq_receipt,
         parallel_receipt=par_receipt,
+    )
+
+
+_VISUAL_DEFECT_CATEGORIES = frozenset({"low_contrast", "clipped_overflow", "hidden_control"})
+_FUNCTIONAL_DEFECT_CATEGORIES = frozenset(
+    {"disabled_control", "duplicate_id", "missing_aria_label", "unbalanced_script"}
+)
+
+
+def _validate_positive_finite_number(name: str, value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite positive number, got {value!r}.")
+    numeric = float(value)
+    if not math.isfinite(numeric) or numeric <= 0.0:
+        raise ValueError(f"{name} must be a finite positive number, got {value!r}.")
+    return numeric
+
+
+def _as_finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    numeric = float(value)
+    return numeric if math.isfinite(numeric) else None
+
+
+def _coerce_receipt_dict(
+    receipt: CounterfactualReceipt | Mapping[str, Any],
+    label: str,
+) -> dict[str, Any]:
+    if isinstance(receipt, CounterfactualReceipt):
+        return receipt.to_dict()
+    if isinstance(receipt, Mapping):
+        return dict(receipt)
+    raise TypeError(f"{label} must be a CounterfactualReceipt or Mapping, got {type(receipt).__name__}.")
+
+
+def _extract_variant_categories(row: Mapping[str, Any] | None) -> list[str]:
+    if not isinstance(row, Mapping):
+        return []
+    raw = row.get("categories")
+    if not isinstance(raw, (list, tuple)):
+        return []
+    return [str(cat) for cat in raw if cat]
+
+
+@dataclass(frozen=True)
+class CounterfactualABScore:
+    """Structured A/B regression verdict comparing candidate vs baseline receipts."""
+
+    schema_version: str
+    ok: bool
+    critical_checks_ok: bool
+    regressed: bool
+    monotonic_improvement: bool
+    false_positives: int
+    false_negatives: int
+    errors_count: int
+    total_variants: int
+    passed_variants: int
+    pass_rate: float
+    focus_theft_events: int
+    sequential_vs_parallel_speedup: float
+    visual_regression_count: int
+    functional_regression_count: int
+    variant_deltas: tuple[dict[str, Any], ...]
+    regressions: tuple[str, ...]
+    receipt_sha256: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "ok": bool(self.ok),
+            "critical_checks_ok": bool(self.critical_checks_ok),
+            "regressed": bool(self.regressed),
+            "monotonic_improvement": bool(self.monotonic_improvement),
+            "false_positives": int(self.false_positives),
+            "false_negatives": int(self.false_negatives),
+            "errors_count": int(self.errors_count),
+            "total_variants": int(self.total_variants),
+            "passed_variants": int(self.passed_variants),
+            "pass_rate": round(float(self.pass_rate), 6),
+            "focus_theft_events": int(self.focus_theft_events),
+            "sequential_vs_parallel_speedup": round(float(self.sequential_vs_parallel_speedup), 4),
+            "visual_regression_count": int(self.visual_regression_count),
+            "functional_regression_count": int(self.functional_regression_count),
+            "variant_deltas": [dict(delta) for delta in self.variant_deltas],
+            "regressions": list(self.regressions),
+            "receipt_sha256": str(self.receipt_sha256),
+        }
+
+
+def run_headless_deterministic_counterfactual(
+    *,
+    variants: Sequence[CounterfactualVariant] = COUNTERFACTUAL_VARIANTS,
+    rubric_path: Path | None = None,
+    injected_fn_ids: Sequence[str] = (),
+    injected_fp_ids: Sequence[str] = (),
+    simulated_focus_theft: int = 0,
+    parallel_speedup: float = 3.5,
+    kill_switch_active: bool = False,
+) -> CounterfactualReceipt:
+    """Run the counterfactual harness deterministically without Chromium or network."""
+    speedup_val = _validate_positive_finite_number("parallel_speedup", parallel_speedup)
+    if isinstance(simulated_focus_theft, bool) or not isinstance(simulated_focus_theft, int) or simulated_focus_theft < 0:
+        raise ValueError(
+            f"simulated_focus_theft must be a non-negative int, got {simulated_focus_theft!r}."
+        )
+
+    fn_set = set(injected_fn_ids)
+    fp_set = set(injected_fp_ids)
+
+    def _runner(
+        *,
+        variants: Sequence[CounterfactualVariant],
+        parallel: bool,
+        headless: bool,
+    ) -> tuple[list[VariantOutcome], float]:
+        del headless
+        count = max(len(variants), 1)
+        per_variant_seq_s = 0.05
+        seq_total_s = per_variant_seq_s * count
+        par_total_s = seq_total_s / speedup_val
+        per_variant_duration_s = (par_total_s / count) if parallel else per_variant_seq_s
+        total_duration_s = par_total_s if parallel else seq_total_s
+
+        outcomes: list[VariantOutcome] = []
+        for idx, variant in enumerate(variants):
+            if variant.id in fn_set:
+                categories: list[str] = []
+                predicted = "pass"
+            elif variant.id in fp_set:
+                base_categories = evaluate_variant_dom_defects(variant.html)
+                categories = sorted(set(base_categories) | {"injected_false_positive"})
+                predicted = "defect"
+            else:
+                categories = evaluate_variant_dom_defects(variant.html)
+                predicted = "defect" if categories else "pass"
+
+            focus_theft = int(simulated_focus_theft) if (parallel and idx == 0) else 0
+            outcomes.append(
+                VariantOutcome(
+                    id=variant.id,
+                    expected=variant.expected,
+                    predicted=predicted,
+                    passed=(predicted == variant.expected),
+                    duration_s=per_variant_duration_s,
+                    focus_theft_events=focus_theft,
+                    error=None,
+                    defect_count=len(categories),
+                    categories=categories,
+                )
+            )
+        return outcomes, total_duration_s
+
+    return run_counterfactual_harness(
+        mode="both",
+        rubric_path=rubric_path,
+        headless=True,
+        variants=variants,
+        runner=_runner,
+        kill_switch_active=kill_switch_active,
+    )
+
+
+def score_counterfactual_ab_regression(
+    baseline: CounterfactualReceipt | Mapping[str, Any],
+    candidate: CounterfactualReceipt | Mapping[str, Any],
+    *,
+    min_speedup: float = 1.0,
+    max_latency_ratio: float = 2.0,
+) -> CounterfactualABScore:
+    """Compare a candidate counterfactual receipt against a baseline with fail-closed gates."""
+    min_speedup_val = _validate_positive_finite_number("min_speedup", min_speedup)
+    max_latency_val = _validate_positive_finite_number("max_latency_ratio", max_latency_ratio)
+
+    base_dict = _coerce_receipt_dict(baseline, "baseline")
+    cand_dict = _coerce_receipt_dict(candidate, "candidate")
+
+    critical_checks_ok = True
+    regressed = False
+    regressions: list[str] = []
+    variant_deltas: list[dict[str, Any]] = []
+    visual_regression_count = 0
+    functional_regression_count = 0
+
+    # 1. Aborted check
+    if bool(cand_dict.get("aborted", False)):
+        regressions.append("counterfactual_candidate_aborted")
+        critical_checks_ok = False
+        regressed = True
+
+    # 2. Candidate ok flag
+    cand_ok = cand_dict.get("ok") is True
+    base_ok = base_dict.get("ok") is True
+    if not cand_ok:
+        regressions.append("counterfactual_candidate_not_ok")
+        critical_checks_ok = False
+        regressed = True
+
+    # 3. Errors count
+    raw_errors = cand_dict.get("errors_count", 0)
+    if isinstance(raw_errors, bool) or not isinstance(raw_errors, int):
+        errors_count = -1
+        regressions.append("counterfactual_errors_present")
+        critical_checks_ok = False
+        regressed = True
+    else:
+        errors_count = int(raw_errors)
+        if errors_count != 0:
+            regressions.append("counterfactual_errors_present")
+            critical_checks_ok = False
+            regressed = True
+
+    # 4. 0 False Negatives invariant
+    raw_fn = cand_dict.get("false_negatives", 0)
+    if isinstance(raw_fn, bool) or not isinstance(raw_fn, int):
+        false_negatives = -1
+        regressions.append("counterfactual_false_negative_detected")
+        critical_checks_ok = False
+        regressed = True
+    else:
+        false_negatives = int(raw_fn)
+        if false_negatives != 0:
+            regressions.append("counterfactual_false_negative_detected")
+            critical_checks_ok = False
+            regressed = True
+
+    # 5. False Positives invariant
+    raw_fp = cand_dict.get("false_positives", 0)
+    if isinstance(raw_fp, bool) or not isinstance(raw_fp, int):
+        false_positives = -1
+        regressions.append("counterfactual_false_positive_detected")
+        critical_checks_ok = False
+        regressed = True
+    else:
+        false_positives = int(raw_fp)
+        if false_positives != 0:
+            regressions.append("counterfactual_false_positive_detected")
+            critical_checks_ok = False
+            regressed = True
+
+    # 6. Focus theft invariant
+    raw_ft = cand_dict.get("owned_pid_focus_theft_events")
+    if raw_ft is None or isinstance(raw_ft, bool) or not isinstance(raw_ft, int):
+        focus_theft_events = -1
+        regressions.append("focus_theft_or_unverified")
+        critical_checks_ok = False
+        regressed = True
+    else:
+        focus_theft_events = int(raw_ft)
+        if focus_theft_events != 0:
+            regressions.append("focus_theft_or_unverified")
+            critical_checks_ok = False
+            regressed = True
+
+    # 7. Variants extraction and empty check
+    base_raw_variants = base_dict.get("variants")
+    cand_raw_variants = cand_dict.get("variants")
+    base_variants = [v for v in base_raw_variants if isinstance(v, Mapping)] if isinstance(base_raw_variants, (list, tuple)) else []
+    cand_variants = [v for v in cand_raw_variants if isinstance(v, Mapping)] if isinstance(cand_raw_variants, (list, tuple)) else []
+
+    total_variants = len(cand_variants)
+    passed_variants = sum(1 for row in cand_variants if row.get("pass") is True)
+    pass_rate = (passed_variants / total_variants) if total_variants > 0 else 0.0
+
+    base_total = len(base_variants)
+    base_passed_count = sum(1 for row in base_variants if row.get("pass") is True)
+    base_pass_rate = (base_passed_count / base_total) if base_total > 0 else 0.0
+
+    if total_variants == 0:
+        regressions.append("counterfactual_empty_variants")
+        critical_checks_ok = False
+        regressed = True
+
+    # 8 & 9. Missing baseline variants and per-variant pass->fail regression classification
+    base_by_id: dict[str, Mapping[str, Any]] = {}
+    for row in base_variants:
+        vid = row.get("id")
+        if vid is not None:
+            base_by_id[str(vid)] = row
+    cand_by_id: dict[str, Mapping[str, Any]] = {}
+    for row in cand_variants:
+        vid = row.get("id")
+        if vid is not None:
+            cand_by_id[str(vid)] = row
+
+    for vid in sorted(base_by_id.keys()):
+        base_row = base_by_id[vid]
+        base_pass = base_row.get("pass") is True
+        cand_row = cand_by_id.get(vid)
+        if cand_row is None:
+            regressions.append(f"missing_counterfactual_variant:{vid}")
+            critical_checks_ok = False
+            regressed = True
+            variant_deltas.append(
+                {
+                    "id": vid,
+                    "status": "missing",
+                    "baseline_pass": base_pass,
+                    "candidate_pass": False,
+                    "baseline_predicted": base_row.get("predicted"),
+                    "candidate_predicted": None,
+                    "expected": base_row.get("expected"),
+                    "categories": _extract_variant_categories(base_row),
+                    "classification": "missing",
+                    "error": "missing_variant",
+                }
+            )
+            continue
+
+        cand_pass = cand_row.get("pass") is True
+        if base_pass and not cand_pass:
+            cand_error = cand_row.get("error")
+            cand_cats = _extract_variant_categories(cand_row)
+            base_cats = _extract_variant_categories(base_row)
+            # False negatives suppress cand_cats to []; fall back to baseline defect categories.
+            cats_for_class = cand_cats if (cand_cats or cand_error is not None) else base_cats
+            has_visual = any(cat in _VISUAL_DEFECT_CATEGORIES for cat in cats_for_class)
+            has_functional = (
+                cand_error is not None
+                or any(cat in _FUNCTIONAL_DEFECT_CATEGORIES for cat in cats_for_class)
+                or any(cat not in _VISUAL_DEFECT_CATEGORIES for cat in cats_for_class)
+                or (not cats_for_class)
+            )
+            if has_visual:
+                visual_regression_count += 1
+            if has_functional:
+                functional_regression_count += 1
+            if has_visual and has_functional:
+                classification = "both"
+            elif has_visual:
+                classification = "visual"
+            else:
+                classification = "functional"
+            regressions.append(f"variant_regressed:{vid}")
+            regressed = True
+            variant_deltas.append(
+                {
+                    "id": vid,
+                    "status": "regressed",
+                    "baseline_pass": True,
+                    "candidate_pass": False,
+                    "baseline_predicted": base_row.get("predicted"),
+                    "candidate_predicted": cand_row.get("predicted"),
+                    "expected": cand_row.get("expected", base_row.get("expected")),
+                    "categories": cats_for_class,
+                    "classification": classification,
+                    "error": cand_error,
+                }
+            )
+        elif (not base_pass) and cand_pass:
+            variant_deltas.append(
+                {
+                    "id": vid,
+                    "status": "improved",
+                    "baseline_pass": False,
+                    "candidate_pass": True,
+                    "baseline_predicted": base_row.get("predicted"),
+                    "candidate_predicted": cand_row.get("predicted"),
+                    "expected": cand_row.get("expected", base_row.get("expected")),
+                    "categories": _extract_variant_categories(cand_row),
+                    "classification": "improvement",
+                    "error": None,
+                }
+            )
+
+    # 10. Pass-rate drop
+    if pass_rate + 1e-9 < base_pass_rate:
+        regressions.append("counterfactual_pass_rate_drop")
+        regressed = True
+
+    # 11. Speedup check in mode == "both"
+    cand_mode = str(cand_dict.get("mode") or "")
+    cand_speedup_raw = _as_finite_float(cand_dict.get("sequential_vs_parallel_speedup"))
+    base_speedup_raw = _as_finite_float(base_dict.get("sequential_vs_parallel_speedup"))
+    cand_speedup = 0.0 if cand_speedup_raw is None else cand_speedup_raw
+    base_speedup = 0.0 if base_speedup_raw is None else base_speedup_raw
+    if cand_mode == "both" and cand_speedup < min_speedup_val:
+        regressions.append("counterfactual_speedup_below_min")
+        regressed = True
+
+    # 12. Parallel latency ratio check
+    base_par_s = _as_finite_float(base_dict.get("parallel_duration_s"))
+    cand_par_s = _as_finite_float(cand_dict.get("parallel_duration_s"))
+    if (
+        base_par_s is not None
+        and cand_par_s is not None
+        and base_par_s > 0.0
+        and cand_par_s > 0.0
+        and (cand_par_s / base_par_s) > max_latency_val
+    ):
+        regressions.append("counterfactual_latency_ratio_exceeded")
+        regressed = True
+
+    ok = bool(critical_checks_ok and not regressed)
+    if not critical_checks_ok or regressed:
+        monotonic_improvement = False
+    else:
+        monotonic_improvement = bool(
+            (pass_rate > base_pass_rate + 1e-9)
+            or ((not base_ok) and cand_ok)
+            or (cand_mode == "both" and cand_speedup > base_speedup + 1e-9)
+            or (
+                base_par_s is not None
+                and cand_par_s is not None
+                and base_par_s > 0.0
+                and cand_par_s > 0.0
+                and cand_par_s < base_par_s - 1e-9
+                and cand_speedup >= base_speedup - 1e-9
+            )
+        )
+
+    rounded_pass_rate = round(float(pass_rate), 6)
+    rounded_speedup = round(float(cand_speedup), 4)
+    deltas_tuple = tuple(variant_deltas)
+    regressions_tuple = tuple(regressions)
+
+    canonical_payload: dict[str, Any] = {
+        "schema_version": "1.0",
+        "ok": ok,
+        "critical_checks_ok": critical_checks_ok,
+        "regressed": regressed,
+        "monotonic_improvement": monotonic_improvement,
+        "false_positives": false_positives,
+        "false_negatives": false_negatives,
+        "errors_count": errors_count,
+        "total_variants": total_variants,
+        "passed_variants": passed_variants,
+        "pass_rate": rounded_pass_rate,
+        "focus_theft_events": focus_theft_events,
+        "sequential_vs_parallel_speedup": rounded_speedup,
+        "visual_regression_count": visual_regression_count,
+        "functional_regression_count": functional_regression_count,
+        "variant_deltas": [dict(delta) for delta in deltas_tuple],
+        "regressions": list(regressions_tuple),
+    }
+    receipt_sha256 = hashlib.sha256(
+        json.dumps(canonical_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+    return CounterfactualABScore(
+        schema_version="1.0",
+        ok=ok,
+        critical_checks_ok=critical_checks_ok,
+        regressed=regressed,
+        monotonic_improvement=monotonic_improvement,
+        false_positives=false_positives,
+        false_negatives=false_negatives,
+        errors_count=errors_count,
+        total_variants=total_variants,
+        passed_variants=passed_variants,
+        pass_rate=rounded_pass_rate,
+        focus_theft_events=focus_theft_events,
+        sequential_vs_parallel_speedup=rounded_speedup,
+        visual_regression_count=visual_regression_count,
+        functional_regression_count=functional_regression_count,
+        variant_deltas=deltas_tuple,
+        regressions=regressions_tuple,
+        receipt_sha256=receipt_sha256,
     )
 
 

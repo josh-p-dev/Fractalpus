@@ -14,7 +14,7 @@ import urllib.error
 import urllib.request
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urljoin, urlsplit
 
 from fractalpus.cul.element_store import ElementStore
@@ -883,6 +883,12 @@ def _index_and_benchmark_elements(
         return len(elements), p99_ms, resolution_rate
 
 
+def _resolve_default_ask_pack() -> Callable[..., Any]:
+    from fractalpus.jev_adapter import ask_pack
+
+    return ask_pack
+
+
 def _run_vision_audit(
     vision_mode: str,
     screenshot_path: str | None,
@@ -914,7 +920,8 @@ def _run_vision_audit(
         )
 
     try:
-        pyramid = JevVisualPyramid()
+        ask_pack = _resolve_default_ask_pack()
+        pyramid = JevVisualPyramid(ask_pack_fn=ask_pack)
         result = pyramid.inspect_visual_defects(
             screenshot_path,
             rubric=(

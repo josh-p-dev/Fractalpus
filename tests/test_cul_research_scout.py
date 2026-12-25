@@ -73,8 +73,8 @@ def test_mock_concurrent_multitab_fetch():
 
 def test_max_concurrency_clamped_to_hard_cap():
     mod = _load_module()
-    assert mod.HARD_CAP_TABS == 16
-    assert mod._clamp_max_concurrency(99) == 16
+    assert mod.HARD_CAP_TABS is None
+    assert mod._clamp_max_concurrency(99) == 99
     assert mod._clamp_max_concurrency(0) == 1
 
     urls = [f"https://h{i}.example/p" for i in range(20)]
@@ -87,7 +87,18 @@ def test_max_concurrency_clamped_to_hard_cap():
     )
     assert result["urls_requested"] == 20
     assert result["urls_succeeded"] == 20
-    assert transport.max_in_flight <= mod.HARD_CAP_TABS
+    assert transport.max_in_flight > 16
+
+    adaptive_transport = mod.MockScoutCDPTransport(delay_s=0.02)
+    adaptive = mod.scout_urls(
+        urls,
+        mode="mock",
+        max_concurrency=None,
+        mock_transport=adaptive_transport,
+    )
+    assert adaptive["urls_requested"] == 20
+    assert adaptive["urls_succeeded"] == 20
+    assert adaptive_transport.max_in_flight >= 1
 
 
 def test_per_host_semaphore_caps_same_host_concurrency():

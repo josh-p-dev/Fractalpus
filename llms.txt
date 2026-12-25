@@ -27,7 +27,7 @@ fractalpus upgrade --all-repos
 
 ## Strict 4-Tier Architecture (`fractalpus.config.json`)
 
-- **Topology Law:** `L0` (`org_bus:L1`) -> `L1` (`org_bus:L2`) -> `L2` (`org_bus:L3`) -> `L3` (`swarm:subagent`, label `level:L3`, `--l3` / `--l3-subagent` model flags). `L4+` is rejected by `scripts/org_bus.py` and hard-blocked by `hooks/fractal_topology_guard.py`. Default concurrency caps are `null` (unlimited; bounded by disjoint ownership and backpressure).
+- **Topology Law:** `L0` (`org_bus:L1`) -> `L1` (`org_bus:L2`) -> `L2` (`org_bus:L3`) -> `L3` (`swarm:subagent`, label `level:L3`, `--l3` / `--l3-subagent` model flags). `L4+` is rejected by `scripts/org_bus.py` and hard-blocked by `hooks/fractal_topology_guard.py`. Default concurrency caps are `#unlimited` (`null`) across all tiers — zero arbitrary slot caps; bounded only by disjoint ownership and backpressure.
 - **L2 Rule:** Under strict mode (`l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`), L2 ONLY delegates execution to Top-Level Mode A L3 leads (or `<=10`-file 1-hop snipers via `adaptive_topology`).
 - **Hooks & Recovery:** `hooks.json` wires `hooks/session_start.py`, `hooks/fractal_topology_guard.py`, and `hooks/pcp_recovery_hook.py` (restores PCP on `CHECKPOINT #1`; emits `[SHIFT_ROTATION_TRIGGER]` at `pcp_rotation_compactions: 2`).
 
@@ -74,8 +74,9 @@ Aliases: `fractalpus init-org` -> `fractalpus init`, `fractalpus worktrees` -> `
 - `fractalpus blackboard` | `fractalpus pheromones` | `fractalpus stigmergy` — stigmergic blackboard, decay ledger, and compiler.
 - `fractalpus capsule` | `fractalpus tablets` — proof-carrying capsules and `FederatedRegistry` tablets.
 - `fractalpus discover` — capability discovery and cross-harness bridge export/drift check.
-- `fractalpus jev` (`receipts|calibrate`) | `fractalpus watch` — Jeverage `jev-1.16.0` receipts, calibration, and standing watches.
+- `fractalpus jev` (`receipts|calibrate`) | `fractalpus watch` — Jeverage hosted `jev-1.16.0` API (`https://api.typesafe.ai`, optional with deterministic offline parity) receipts, calibration, and standing watches.
 - `fractalpus cul` — fail-closed Computer Use Layer (`status`, `topology`, `web-rag`, `scout`, `multitab`, `probe`, `defect`, `visual-gate`, `cdp`, `modality`, `validate-trace`, `find`, `replay`, `auth`, `kill-switch`).
+- `fractalpus hands` — Ghost Hands universal OS Desktop Apps/GUIs (Isolated HDESKs, Virtual Desktops 2..N, Co-Pilot — FIRST/EQUAL) + Parallel Real Browsers; Tier-A auto / Tier-B human-gated (`status`, `desktop`, `act`, `windows`, `capture`, `browse`, `attach`, `policy`).
 - `fractalpus topology` | `fractalpus route` (`recommend|ledger|budget`) | `fractalpus race` | `fractalpus specialization` (`select|propose|eval|scorecard`) — adaptive routing, races, and scorecards.
 - `fractalpus autocurriculum` | `fractalpus jit` | `fractalpus profile` | `fractalpus quorum` | `fractalpus contribute` | `fractalpus wire` (`protocol|bridge`).
 
@@ -90,13 +91,16 @@ Evolved from v2.8.0's 5x8 (40-pair) PCP matrix to 5x9 (45-pair) with mutation_ve
 - **9 Core Roles (`pcp/roles/*.md`):** `architect`, `builder`, `chief_of_staff`, `coordinator`, `integrator`, `mutation_verifier`, `researcher`, `skeptic`, `verifier`.
 - **Composition:** `Base + Level + Role + Project + Pins`. `models.role_overrides` defaults `chief_of_staff`, `researcher`, `skeptic`, `verifier` -> `worker`.
 
-## Live `v3.3.0`, `v3.2.0`, `v3.1.0` & `v3.0.0` Capabilities
+<!-- FRACTALPUS:AUTOGEN:START -->
+## Live `v3.3.0` Capabilities & Parity Snapshot
 
-- **`v3.3.0`:** Sleep Consolidation & Living Brain Engine (`#1696`), always-on CI invariants & `<9s` `$0` `pre-pr-verify` SmartScript + `#1663`/`#1679` bus/L3 fixes (`#1716`), Auto-CUL Visual PR Gate & sub-200ms hosted Jev API (`jev-1.16.0`) triage + Light-Mode SVG polish (`#1713`), RepoGraph Co-Change Disjoint Wave Planner (`464ms`, `0` overlaps) & Box-A/Box-Z Speculative Patch Tournament (`6.43x`, `#1717`), Wave 6-4 Crucible cures (`#1675`–`#1680`) + truthful hosted Jev `cost_usd_est` & `$0` SmartScripts telemetry (`#1719`), bare-import CI gate (`#1744`), thread-safe `scripts/_sibling_loader.py` per-key `RLock` (`#1752`), `113/113 WIRED_LIVE`, `14/14` Fast Delta Gate PASS (`74.38s`), and live `SingularityArena` `13/13 = 100%` PASS (`d2_memory_rollup_rps` `+24%`).
-- **`v3.2.0`:** 11 modernized dark/light SVGs (`#1646`), Frontier Singularity Triad (`scripts/singularity_arena.py`, `scripts/friction_to_pr.py`, `#1664`/`#1674`), `<45s` AST-incremental & `<30s` docs/release PR CI (`#1669`), Living RSI & SmartScripts wheel/consult/miner fixes (`#1660`), bulletproof Bus Supervisor stall detection & wheel aliasing (`#1667`), 0-WARN `v3-doctor` / Dad-Mode `v3-status` / Playwright `cul visual-qa` + `95x+` `VisualPrGate` / public `fractalpus.jev_adapter` & `fractalpus.jev_receipts` (`#1666`), flagship `README.md` & `-58.5%` `llms.txt` (`#1681`), `104/104 WIRED_LIVE`, `14/14` Fast Delta Gate PASS (`65.71s`), and live `SingularityArena` `13/13` PASS.
-- **`v3.1.0`:** `adaptive_topology` (`sniper_max_files: 10`, `direct_l1_cos_ops: true`), linked-worktree `.ops/` inheritance (`resolve_primary_repo_root`), `120x` `memory_rollup` speedup, live RSI/SmartScripts/GEPA fixes, `~3.3x` faster `fractalpus status` (`192.23ms`), and `14/14` Fast Delta Gate PASS (`64.57s`).
-- **`v3.0.0`:** `99/99 WIRED_LIVE` Borax (`borax_stub_audit.py`), `0` anti-theater (`anti_theater_guard.py`), `32/32` AST `fractalpus.rsi.immutable_rails` (`exit 3`), Bi-temporal Causal Graveyard v2, SmartScripts JIT v3.0, MAX CUL Rust `cul_cli.exe` + `VisualPrGate` + `web-rag`, Full Jeverage `jev-1.16.0` text/vision raw-byte SHA receipts + `fractalpus/conformal_gate.py`, CoDel+AIMD+USL gears (`eco` default), and optional 1-pass cross-family peer reviewers (`codex`/`claude-code`, `enabled: false`).
-- **Release History:** Older `v1.x–v2.x` release notes live in [`CHANGELOG.md`](CHANGELOG.md).
+- **Parity & Sync:** `v3.3.0` · `59` top-level CLI commands · `5` PCP levels × `9` core PCP roles · `17` bundled skills · `65` scripts · synced via `scripts/sync_living_docs.py` (offline CI gate).
+- **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`), plus `adaptive_topology.sniper_max_files: 10`.
+- **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
+- **Capability Index (`fractalpus.capability_discovery`):** `smartscripts_count=0`, `enabled_capabilities_count=0`.
+- **`v3.3.0` Highlights (`CHANGELOG.md`):** **Sleep Consolidation & Living Brain Engine (`#1696`, `41fe18e`, `#1668/#1670-#1673`):** Shipped auto-graveyard antibody injection… · **Always-On CI Invariants & Bus/Hook Hardening (`#1716`, `7a5ae82`, `#1682/#1663/#1679/#1685/#1686`):** Pinned always-on CI invariants in… · **Auto-CUL Visual PR Gate, Sub-200ms Hosted Jev Triage & Light-Mode SVG Polish (`#1713`, `e629398`, `#1683/#1689-#1691`):** Shipped…
+- **Release History:** Older release notes live in [`CHANGELOG.md`](CHANGELOG.md).
+<!-- FRACTALPUS:AUTOGEN:END -->
 
 ## Core Engineering Laws & RSI Ethos
 

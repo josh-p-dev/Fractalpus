@@ -9,7 +9,7 @@ Wraps the CUL multi-tab, WebRAG, and R7 Dad-Proof report stack behind one CLI:
 - ``check-frames``: Build a self-contained R7 report over captured frame images.
 - ``compare``: Build a self-contained R7 A/B comparison report.
 - ``digest``: Build a self-contained R7 multi-tab research digest report.
-- ``web-swarm``: Run 1..32 concurrent tabs via ``fractalpus.cul.web_swarm``.
+- ``web-swarm``: Run concurrent tabs dynamically via ``fractalpus.cul.web_swarm``.
 - ``attach-browser``: Discover and attach to a user browser via CDP, or print launch hints.
 - ``bench-cdp``: Lazy-load and delegate to ``benchmarks/cul/cul_cdp_multitab_bench.py``.
 - ``bench-hwnd``: Lazy-load and delegate to ``benchmarks/cul/cul_hwnd_scaling_bench.py``.
@@ -48,6 +48,7 @@ try:
         attach_user_browser,
         discover_local_cdp_endpoints,
         generate_user_cdp_launch_hint,
+        redact_cdp_tokens,
     )
 except ImportError:
     DEFAULT_SWARM_TAB_GROUP_COLOR = "purple"
@@ -55,6 +56,14 @@ except ImportError:
     attach_user_browser = None  # type: ignore[assignment]
     discover_local_cdp_endpoints = None  # type: ignore[assignment]
     generate_user_cdp_launch_hint = None  # type: ignore[assignment]
+    import re as _re_redact
+
+    def redact_cdp_tokens(text: str) -> str:  # type: ignore[misc]
+        return _re_redact.sub(
+            r"(/devtools/(?:browser|page|target)/)[^\s\"'/]+",
+            r"\1<redacted>",
+            str(text),
+        )
 
 try:
     from scripts._sibling_loader import load_sibling_module
@@ -879,7 +888,12 @@ def main(argv: list[str] | None = None) -> int:
         help="JSON array of TabTaskSpec dicts or {'tasks': [...]} with optional steps.",
     )
     p_swarm.add_argument("--query", default="", help="Default query context for tasks.")
-    p_swarm.add_argument("--max-tabs", type=int, default=16, help="Maximum concurrent tabs (default: 16).")
+    p_swarm.add_argument(
+        "--max-tabs",
+        type=int,
+        default=None,
+        help="Optional concurrent tab target (default: None = live OS RAM-adaptive unbounded).",
+    )
     p_swarm.add_argument(
         "--max-per-domain",
         type=int,
@@ -888,9 +902,27 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_swarm.add_argument(
         "--mode",
-        choices=("auto", "attach", "persistent"),
-        default="auto",
-        help="Browser acquisition mode (default: auto).",
+        choices=("persistent_profile", "persistent", "profile", "attach", "attach_user", "auto"),
+        default="persistent_profile",
+        help="Browser acquisition mode (default: persistent_profile).",
+    )
+    p_swarm.add_argument(
+        "--allow-live-browser-attach",
+        action="store_true",
+        default=False,
+        help="Explicitly opt in to attaching to a live user browser profile.",
+    )
+    p_swarm.add_argument(
+        "--allow-public-https",
+        action="store_true",
+        default=False,
+        help="Allow public HTTPS origins beyond --allowed-origin entries.",
+    )
+    p_swarm.add_argument(
+        "--allowed-origin",
+        action="append",
+        default=[],
+        help="Repeatable explicit origin allowlist entry (e.g. https://example.com).",
     )
     p_swarm.add_argument("--cdp-port", type=int, default=None, help="Explicit CDP port.")
     p_swarm.add_argument("--cdp-url", default=None, help="Explicit CDP HTTP or WebSocket URL.")
@@ -905,6 +937,26 @@ def main(argv: list[str] | None = None) -> int:
     p_swarm.add_argument("--allow-loopback", action="store_true", help="Allow loopback target URLs.")
     p_swarm.add_argument("--allow-http", action="store_true", help="Allow plain public HTTP target URLs.")
     p_swarm.add_argument("--jev-distill", action="store_true", help="Distill extracted text via ultra-fast sub-penny hosted Jev System-1 API (jev-1.16.0, with $0 local deterministic fallback).")
+    p_swarm.add_argument(
+        "--jev-live",
+        action="store_true",
+        default=False,
+        help="Enable live hosted Jev API calls during distillation.",
+    )
+    p_swarm.add_argument("--ax-depth", type=int, default=8, help="Accessibility.getFullAXTree depth bound (default: 8).")
+    p_swarm.add_argument(
+        "--screenshot-format",
+        choices=("jpeg", "png", "webp"),
+        default="jpeg",
+        help="Default Page.captureScreenshot format (default: jpeg).",
+    )
+    p_swarm.add_argument("--screenshot-quality", type=int, default=75, help="JPEG/WebP screenshot quality (default: 75).")
+    p_swarm.add_argument(
+        "--min-free-ram-mb",
+        type=int,
+        default=1024,
+        help="Minimum free OS RAM headroom (MiB) before adaptive backpressure engages (default: 1024).",
+    )
     p_swarm.add_argument("--screenshot", action="store_true", help="Capture screenshots for tasks.")
     p_swarm.add_argument(
         "--measure-serial",
@@ -947,6 +999,12 @@ def main(argv: list[str] | None = None) -> int:
         "--hint-only",
         action="store_true",
         help="Print only the browser remote-debugging launch hint without connecting.",
+    )
+    p_attach.add_argument(
+        "--allow-live-browser-attach",
+        action="store_true",
+        default=False,
+        help="Explicitly opt in to attaching to a live user browser profile.",
     )
     p_attach.add_argument("--timeout", type=float, default=1.5, help="Discovery and attach timeout in seconds.")
     p_attach.add_argument("--json", action="store_true", help="Output JSON instead of Markdown.")
@@ -1063,18 +1121,27 @@ def main(argv: list[str] | None = None) -> int:
             max_tabs=args.max_tabs,
             max_per_domain=args.max_per_domain,
             browser_mode=args.mode,
+            allow_live_browser_attach=args.allow_live_browser_attach,
             cdp_port=args.cdp_port,
             cdp_url=args.cdp_url,
             profile_dir=args.profile_dir,
             visible=args.visible,
             offscreen=args.offscreen,
+            allow_public_https=args.allow_public_https,
             allow_public_http=args.allow_http,
             allow_loopback=args.allow_loopback,
+            allowed_origins=tuple(args.allowed_origin or ()),
+            ax_tree_depth=args.ax_depth,
+            screenshot_format=args.screenshot_format,
+            screenshot_quality=args.screenshot_quality,
+            jev_live=args.jev_live,
+            min_free_ram_mb=args.min_free_ram_mb,
             default_deadline_s=args.deadline,
         )
         report = orchestrator.run_tasks(
             tasks,
             jev_distill=args.jev_distill,
+            jev_live=args.jev_live,
             measure_serial=args.measure_serial,
         )
         fmt = "json" if args.json else args.format
@@ -1157,11 +1224,20 @@ def main(argv: list[str] | None = None) -> int:
                 cdp_url=args.cdp_url,
                 tab_group_name=args.tab_group,
                 tab_group_color=args.tab_group_color,
+                allow_live_browser_attach=args.allow_live_browser_attach,
                 timeout=args.timeout,
             )
             info = session.info() if hasattr(session, "info") else None
             initial_targets = getattr(session, "initial_user_target_ids", ())
             endpoint_obj = getattr(session, "endpoint", None)
+            raw_ws_url = str(
+                (
+                    getattr(info, "browser_ws_url", getattr(session, "browser_ws_url", ""))
+                    if info is not None
+                    else getattr(session, "browser_ws_url", "")
+                )
+                or ""
+            )
             payload = {
                 "status": "attached",
                 "browser": (
@@ -1174,11 +1250,7 @@ def main(argv: list[str] | None = None) -> int:
                     if info is not None
                     else getattr(session, "http_url", "")
                 ),
-                "browser_ws_url": (
-                    getattr(info, "browser_ws_url", getattr(session, "browser_ws_url", ""))
-                    if info is not None
-                    else getattr(session, "browser_ws_url", "")
-                ),
+                "browser_ws_url": redact_cdp_tokens(raw_ws_url) if raw_ws_url else "",
                 "port": (
                     args.port
                     if args.port is not None

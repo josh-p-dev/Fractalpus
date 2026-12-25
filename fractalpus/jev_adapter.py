@@ -45,6 +45,7 @@ def run_cli_jev_probe(
     image: str | _Path | None = None,
     model: str | None = None,
     receipts_path: str | _Path | None = None,
+    capture_provenance: str = "repo_static_asset",
 ) -> dict[str, _Any]:
     """Run a text or vision Jev probe and verify its appended receipt chain."""
     root = _Path(repo_root).resolve() if repo_root is not None else _Path.cwd().resolve()
@@ -188,6 +189,7 @@ def run_cli_jev_probe(
             model=effective_model,
             assets={img_path.name: raw_bytes},
             enable_images=True,
+            capture_provenance=capture_provenance,
             caller_scope="fractalpus.jev.probe.vision",
             receipt_ledger_path=ledger,
             emit_receipt=True,

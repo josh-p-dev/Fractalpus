@@ -13,10 +13,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+import ast
 import fnmatch
+import io
 import re
 import subprocess
-from typing import Any, Iterable, Mapping
+import textwrap
+import tokenize
+from typing import Any, Callable, Iterable, Mapping
 
 VERDICT_ALLOW = "ALLOW"
 VERDICT_REVIEW_REQUIRED = "REVIEW_REQUIRED"
@@ -268,6 +272,359 @@ def _is_workflow_path(path: str) -> bool:
     )
 
 
+def _is_python_test_path(path: str) -> bool:
+    """Return True strictly for repository-relative Python files under tests/."""
+    raw = path.strip().replace("\\", "/")
+    if not raw or raw.startswith("/") or raw.endswith("/"):
+        return False
+    norm = _normalize_posix_path(raw)
+    if not norm:
+        return False
+    parts = PurePosixPath(norm).parts
+    if ".." in parts:
+        return False
+    return len(parts) >= 2 and parts[0] == "tests" and norm.endswith(".py")
+
+
+_FSTRING_START_TOK: int | None = getattr(tokenize, "FSTRING_START", None)
+_FSTRING_MIDDLE_TOK: int | None = getattr(tokenize, "FSTRING_MIDDLE", None)
+_FSTRING_END_TOK: int | None = getattr(tokenize, "FSTRING_END", None)
+_NON_LF_LINEBREAK_RE = re.compile(r"\r(?!\n)|[\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
+_SUBPROCESS_MOD_NAME = "sub" + "process"
+_DANGEROUS_EXEC_BUILTINS: frozenset[str] = frozenset(
+    {"eval", "exec", "compile", "__" + "import" + "__"}
+)
+_DANGEROUS_EXEC_OWNERS: frozenset[str] = frozenset({"builtins", "__builtins__"})
+_DANGEROUS_EXEC_NAMES: frozenset[str] = (
+    _DANGEROUS_EXEC_BUILTINS | _DANGEROUS_EXEC_OWNERS | frozenset({_SUBPROCESS_MOD_NAME})
+)
+_DANGEROUS_EXEC_ATTRS: frozenset[str] = (
+    _DANGEROUS_EXEC_BUILTINS | frozenset({"system", "popen"})
+)
+
+
+def _attr_chain(node: ast.AST) -> list[str] | None:
+    """Return dotted name parts for a Name/Attribute chain, or None."""
+    parts: list[str] = []
+    cur: ast.AST = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+        parts.reverse()
+        return parts
+    return None
+
+
+def _is_dangerous_exec_node(node: ast.AST) -> bool:
+    """Return True if an AST node references or invokes a dynamic execution primitive."""
+    if isinstance(node, ast.Name):
+        return node.id in _DANGEROUS_EXEC_NAMES
+    if isinstance(node, ast.Attribute):
+        if node.attr in _DANGEROUS_EXEC_ATTRS:
+            return True
+        chain = _attr_chain(node)
+        if chain and chain[0] == _SUBPROCESS_MOD_NAME:
+            return True
+        return False
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            if (
+                alias.name == _SUBPROCESS_MOD_NAME
+                or alias.name.startswith(_SUBPROCESS_MOD_NAME + ".")
+                or alias.name == "builtins"
+            ):
+                return True
+        return False
+    if isinstance(node, ast.ImportFrom):
+        mod = node.module or ""
+        if mod == _SUBPROCESS_MOD_NAME or mod.startswith(_SUBPROCESS_MOD_NAME + "."):
+            return True
+        if mod == "os" and any(a.name in {"system", "popen", "*"} for a in node.names):
+            return True
+        if mod == "builtins" and any(
+            a.name in _DANGEROUS_EXEC_BUILTINS or a.name == "*" for a in node.names
+        ):
+            return True
+        return False
+    if isinstance(node, ast.Call):
+        if isinstance(node.func, ast.Name) and node.func.id == "getattr":
+            for arg in node.args:
+                if (
+                    isinstance(arg, ast.Constant)
+                    and isinstance(arg.value, str)
+                    and arg.value in _DANGEROUS_EXEC_ATTRS
+                ):
+                    return True
+    return False
+
+
+def _record_multiline_span(
+    spans_by_line: dict[int, list[tuple[int, int]]],
+    lines: list[str],
+    s_line: int,
+    s_col: int,
+    e_line: int,
+    e_col: int,
+) -> None:
+    if s_line == e_line:
+        if s_col <= e_col:
+            spans_by_line.setdefault(s_line, []).append((s_col, e_col))
+        return
+    if 1 <= s_line <= len(lines):
+        spans_by_line.setdefault(s_line, []).append((s_col, len(lines[s_line - 1])))
+    for ln in range(s_line + 1, e_line):
+        if 1 <= ln <= len(lines):
+            spans_by_line.setdefault(ln, []).append((0, len(lines[ln - 1])))
+    if 1 <= e_line <= len(lines):
+        spans_by_line.setdefault(e_line, []).append((0, max(0, e_col)))
+
+
+def _tokenize_string_spans(
+    text: str,
+    lines: list[str],
+    *,
+    allow_triple_quote_fixtures: bool = True,
+) -> dict[int, list[tuple[int, int]]] | None:
+    """Return per-line pure string-literal body spans, or None on token errors."""
+    spans_by_line: dict[int, list[tuple[int, int]]] = {}
+    fstring_is_triple_stack: list[bool] = []
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+            if tok.type == tokenize.ERRORTOKEN:
+                return None
+            if _FSTRING_START_TOK is not None and tok.type == _FSTRING_START_TOK:
+                fstring_is_triple_stack.append(
+                    '"""' in tok.string or "'''" in tok.string
+                )
+            elif _FSTRING_END_TOK is not None and tok.type == _FSTRING_END_TOK:
+                if fstring_is_triple_stack:
+                    fstring_is_triple_stack.pop()
+            elif _FSTRING_MIDDLE_TOK is not None and tok.type == _FSTRING_MIDDLE_TOK:
+                if not allow_triple_quote_fixtures and any(fstring_is_triple_stack):
+                    continue
+                _record_multiline_span(
+                    spans_by_line,
+                    lines,
+                    tok.start[0],
+                    tok.start[1],
+                    tok.end[0],
+                    tok.end[1],
+                )
+            elif tok.type == tokenize.STRING:
+                raw = tok.string
+                q_positions = [pos for pos in (raw.find("'"), raw.find('"')) if pos != -1]
+                if not q_positions:
+                    return None
+                prefix_len = min(q_positions)
+                # Fail closed on unsplit f-string tokens (Python < 3.12)
+                if "f" in raw[:prefix_len].lower():
+                    return None
+                qlen = 3 if raw[prefix_len : prefix_len + 3] in ('"""', "'''") else 1
+                if qlen == 3 and not allow_triple_quote_fixtures:
+                    continue
+                _record_multiline_span(
+                    spans_by_line,
+                    lines,
+                    tok.start[0],
+                    tok.start[1] + prefix_len + qlen,
+                    tok.end[0],
+                    tok.end[1] - qlen,
+                )
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        return None
+    return spans_by_line
+
+
+def _parse_python_ast(text: str) -> ast.Module | None:
+    """Parse Python source or dedented snippet into an AST, or return None."""
+    for candidate in (text, textwrap.dedent(text)):
+        try:
+            return ast.parse(candidate)
+        except (SyntaxError, IndentationError, ValueError):
+            continue
+    return None
+
+
+def _parse_single_line_ast(stripped: str) -> ast.Module | None:
+    """Parse a single dedented Python line (or tuple/list element) into an AST."""
+    for candidate in (stripped, f"(\n{stripped}\n)"):
+        try:
+            return ast.parse(candidate)
+        except (SyntaxError, IndentationError, ValueError):
+            continue
+    return None
+
+
+def _tokenize_single_line_spans(line: str) -> list[tuple[int, int]] | None:
+    """Strict fail-closed fallback for a single line in a partial diff snippet."""
+    if '"""' in line or "'''" in line:
+        return None
+    stripped = line.lstrip(" \t")
+    if not stripped:
+        return []
+    indent = len(line) - len(stripped)
+    if _parse_single_line_ast(stripped) is None:
+        return None
+    spans_map = _tokenize_string_spans(
+        stripped, [stripped], allow_triple_quote_fixtures=False
+    )
+    if spans_map is None:
+        return None
+    return [(s + indent, e + indent) for s, e in spans_map.get(1, [])]
+
+
+def _span_covered(start: int, end: int, spans: list[tuple[int, int]]) -> bool:
+    return any(s <= start and end <= e for s, e in spans)
+
+
+class _PythonTestFixtureContext:
+    """Fail-closed AST + tokenize context for Python test files under tests/."""
+
+    def __init__(
+        self,
+        text: str,
+        lines: list[str],
+        *,
+        allow_triple_quote_fixtures: bool = True,
+    ) -> None:
+        self.lines = lines
+        normalized = text.replace("\r\n", "\n")
+        self.full_spans = _tokenize_string_spans(
+            normalized,
+            lines,
+            allow_triple_quote_fixtures=allow_triple_quote_fixtures,
+        )
+        self.full_ast = _parse_python_ast(normalized)
+        self.dangerous_node_ranges: list[tuple[int, int]] = []
+        if self.full_ast is not None:
+            for node in ast.walk(self.full_ast):
+                if _is_dangerous_exec_node(node):
+                    start_ln = getattr(node, "lineno", None)
+                    end_ln = getattr(node, "end_lineno", None) or start_ln
+                    if start_ln is not None and end_ln is not None:
+                        self.dangerous_node_ranges.append((start_ln, end_ln))
+        self._line_span_cache: dict[int, list[tuple[int, int]] | None] = {}
+
+    def _line_spans(self, line_no: int) -> list[tuple[int, int]] | None:
+        if self.full_spans is not None:
+            return self.full_spans.get(line_no, [])
+        if line_no not in self._line_span_cache:
+            self._line_span_cache[line_no] = _tokenize_single_line_spans(
+                self.lines[line_no - 1]
+            )
+        return self._line_span_cache[line_no]
+
+    def all_line_matches_in_string(
+        self,
+        line_no: int,
+        pattern: re.Pattern[str],
+    ) -> bool:
+        spans = self._line_spans(line_no)
+        if spans is None:
+            return False
+        line = self.lines[line_no - 1]
+        matches = list(pattern.finditer(line))
+        if not matches:
+            return False
+        return all(_span_covered(m.start(), m.end(), spans) for m in matches)
+
+    def all_window_matches_in_string(
+        self,
+        start_idx: int,
+        end_idx: int,
+        pattern: re.Pattern[str],
+    ) -> bool:
+        window_lines = self.lines[start_idx:end_idx]
+        window_text = "\n".join(window_lines)
+        matches = list(pattern.finditer(window_text))
+        if not matches:
+            return False
+
+        # Compute (offset_start, offset_end, line_no_1based) for each window line
+        line_bounds: list[tuple[int, int, int]] = []
+        offset = 0
+        for rel_i, ln_text in enumerate(window_lines):
+            ln_end = offset + len(ln_text)
+            line_bounds.append((offset, ln_end, start_idx + rel_i + 1))
+            offset = ln_end + 1  # +1 for '\n'
+
+        for m in matches:
+            m_start, m_end = m.start(), m.end()
+            covered_any = False
+            for l_start, l_end, line_no in line_bounds:
+                if m_end <= l_start or m_start >= l_end:
+                    continue
+                covered_any = True
+                col_start = max(0, m_start - l_start)
+                col_end = min(l_end - l_start, m_end - l_start)
+                spans = self._line_spans(line_no)
+                if spans is None or not _span_covered(col_start, col_end, spans):
+                    return False
+            if not covered_any:
+                return False
+        return True
+
+    def has_no_live_dangerous_call_in_window(
+        self,
+        start_idx: int,
+        end_idx: int,
+    ) -> bool:
+        win_start = start_idx + 1
+        win_end = end_idx
+        if self.full_ast is not None:
+            return not any(
+                cs <= win_end and ce >= win_start
+                for cs, ce in self.dangerous_node_ranges
+            )
+
+        window_text = "\n".join(self.lines[start_idx:end_idx])
+        win_ast = _parse_python_ast(window_text)
+        if win_ast is not None:
+            return not any(_is_dangerous_exec_node(node) for node in ast.walk(win_ast))
+
+        # Strict per-line fallback for partial diff hunks (e.g. stray ')' from context)
+        for i in range(start_idx, end_idx):
+            stripped = self.lines[i].lstrip(" \t")
+            if not stripped or stripped.startswith("#"):
+                continue
+            line_ast = _parse_single_line_ast(stripped)
+            if line_ast is not None:
+                if any(_is_dangerous_exec_node(node) for node in ast.walk(line_ast)):
+                    return False
+                continue
+            # Unparseable line allowed ONLY if it is pure delimiter/punctuation
+            try:
+                for tok in tokenize.generate_tokens(io.StringIO(stripped).readline):
+                    if tok.type in (tokenize.ERRORTOKEN, tokenize.NAME):
+                        return False
+            except (tokenize.TokenError, IndentationError, SyntaxError):
+                return False
+        return True
+
+    def is_prompt_injection_fixture(
+        self,
+        line_no: int,
+        pattern: re.Pattern[str],
+    ) -> bool:
+        return self.all_line_matches_in_string(line_no, pattern)
+
+    def is_obfuscated_exec_fixture(
+        self,
+        line_idx: int,
+        start_idx: int,
+        end_idx: int,
+    ) -> bool:
+        return (
+            self.all_line_matches_in_string(line_idx + 1, _OBFUSCATED_DECODE_RE)
+            and self.all_window_matches_in_string(
+                start_idx, end_idx, _OBFUSCATED_EXEC_RE
+            )
+            and self.has_no_live_dangerous_call_in_window(start_idx, end_idx)
+        )
+
+
 @dataclass(frozen=True)
 class ShieldFinding:
     """A single security or prompt-injection finding."""
@@ -379,6 +736,7 @@ def scan_text(
     *,
     source: str = "text",
     allow_leading_bom: bool = False,
+    _allow_triple_quote_fixtures: bool = True,
 ) -> list[ShieldFinding]:
     """Scan raw text for hidden Unicode, prompt injection, exec obfuscation, and exfil."""
     if not text:
@@ -432,10 +790,24 @@ def scan_text(
                 )
         col_offset += 1
 
+    fixture_ctx: _PythonTestFixtureContext | None = (
+        _PythonTestFixtureContext(
+            text,
+            lines,
+            allow_triple_quote_fixtures=_allow_triple_quote_fixtures,
+        )
+        if _is_python_test_path(source) and not _NON_LF_LINEBREAK_RE.search(text)
+        else None
+    )
+
     # 2. Prompt injection & tag/tool-call spoofing
     for idx, line in enumerate(lines, start=1):
         for rule_id, severity, pattern, msg in _PROMPT_INJECTION_RULES:
             if pattern.search(line):
+                if fixture_ctx is not None and fixture_ctx.is_prompt_injection_fixture(
+                    idx, pattern
+                ):
+                    continue
                 findings.append(
                     ShieldFinding(
                         category="prompt_injection",
@@ -456,6 +828,10 @@ def scan_text(
             end = min(len(lines), idx + _WINDOW_RADIUS + 1)
             window = "\n".join(lines[start:end])
             if _OBFUSCATED_EXEC_RE.search(window) and (idx + 1) not in flagged_exec_lines:
+                if fixture_ctx is not None and fixture_ctx.is_obfuscated_exec_fixture(
+                    idx, start, end
+                ):
+                    continue
                 flagged_exec_lines.add(idx + 1)
                 findings.append(
                     ShieldFinding(
@@ -497,19 +873,56 @@ def scan_text(
     return findings
 
 
-def scan_diff(diff_text: str) -> tuple[list[ShieldFinding], list[str]]:
+def scan_diff(
+    diff_text: str,
+    *,
+    _file_content_resolver: Callable[[str], str | None] | None = None,
+) -> tuple[list[ShieldFinding], list[str]]:
     """Scan a unified git diff, returning (findings, sensitive_paths)."""
     findings: list[ShieldFinding] = []
     touched_paths: list[str] = []
     current_path = "diff"
+    current_is_new_file = False
     current_added_lines: list[tuple[int, str]] = []
     new_line_no = 0
 
     def _flush_file() -> None:
         if not current_added_lines:
             return
+        if (
+            _is_python_test_path(current_path)
+            and not current_is_new_file
+            and _file_content_resolver is not None
+        ):
+            full_content = _file_content_resolver(current_path)
+            if full_content is not None:
+                added_line_numbers = {ln for ln, _ in current_added_lines}
+                full_findings = scan_text(
+                    full_content,
+                    source=current_path,
+                    allow_leading_bom=(1 not in added_line_numbers),
+                    _allow_triple_quote_fixtures=True,
+                )
+                for f in full_findings:
+                    if f.line is None:
+                        findings.append(f)
+                    elif f.line in added_line_numbers:
+                        findings.append(f)
+                    elif f.category in ("obfuscated_exec", "secret_exfil") and any(
+                        abs(ln - f.line) <= _WINDOW_RADIUS
+                        for ln in added_line_numbers
+                    ):
+                        findings.append(f)
+                current_added_lines.clear()
+                return
+
         joined = "\n".join(text for _, text in current_added_lines)
-        file_findings = scan_text(joined, source=current_path, allow_leading_bom=False)
+        file_findings = scan_text(
+            joined,
+            source=current_path,
+            allow_leading_bom=False,
+            _allow_triple_quote_fixtures=current_is_new_file,
+        )
         for f in file_findings:
             mapped_line: int | None = f.line
             if f.line is not None and 1 <= f.line <= len(current_added_lines):
@@ -532,6 +945,7 @@ def scan_diff(diff_text: str) -> tuple[list[ShieldFinding], list[str]]:
     for line in diff_text.splitlines():
         if line.startswith("diff --git "):
             _flush_file()
+            current_is_new_file = False
             parts = line.split()
             if len(parts) >= 4:
                 b_path = parts[3]
@@ -539,6 +953,10 @@ def scan_diff(diff_text: str) -> tuple[list[ShieldFinding], list[str]]:
                     b_path = b_path[2:]
                 current_path = _normalize_posix_path(b_path) or "diff"
                 touched_paths.append(current_path)
+            continue
+        if line.startswith("--- "):
+            src_target = line[4:].strip()
+            current_is_new_file = src_target == "/dev/null"
             continue
         if line.startswith("+++ "):
             target = line[4:].strip()
@@ -672,11 +1090,17 @@ def scan_git_range(repo_root: Path, base: str, head: str) -> RiskVerdict:
     findings: list[ShieldFinding] = []
     sensitive_set: set[str] = set()
 
+    def _resolve_head_file(rel_path: str) -> str | None:
+        proc = _run_git(root, ["show", f"{head}:{rel_path}"])
+        if proc.returncode == 0:
+            return proc.stdout
+        return None
+
     diff_proc = _run_git(root, ["diff", "--no-color", "-U0", f"{base}...{head}"])
     if diff_proc.returncode != 0:
         diff_proc = _run_git(root, ["diff", "--no-color", "-U0", base, head])
     if diff_proc.returncode == 0 and diff_proc.stdout:
-        df, ds = scan_diff(diff_proc.stdout)
+        df, ds = scan_diff(diff_proc.stdout, _file_content_resolver=_resolve_head_file)
         findings.extend(df)
         sensitive_set.update(ds)
 

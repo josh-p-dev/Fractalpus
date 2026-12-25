@@ -18,10 +18,14 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import sys
 import tarfile
+import tempfile
+import time
 from typing import Any, Callable, Sequence
+import uuid
 
 SCHEMA_VERSION = "1.0"
 
@@ -108,17 +112,38 @@ def _parse_explicit_pid(value: Any) -> int | None:
     return None
 
 
+_ATOMIC_REPLACE_BACKOFF_S: tuple[float, ...] = (0.01, 0.02, 0.04, 0.08, 0.16)
+_ORPHAN_LOCKS_SAMPLE_CAP = 50
+
+
+def _unique_tmp_path(target: Path) -> Path:
+    """Build a collision-free same-directory temporary file path."""
+    return target.parent / f".{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+
+
+def _replace_with_retry(src: Path, dst: Path) -> None:
+    """Replace dst with src using bounded exponential backoff for transient OS locks."""
+    for attempt in range(len(_ATOMIC_REPLACE_BACKOFF_S) + 1):
+        try:
+            os.replace(src, dst)
+            return
+        except (PermissionError, OSError):
+            if attempt >= len(_ATOMIC_REPLACE_BACKOFF_S):
+                raise
+            time.sleep(_ATOMIC_REPLACE_BACKOFF_S[attempt])
+
+
 def _atomic_write_json(target: Path, payload: dict[str, Any]) -> None:
     """Atomically write JSON via same-directory temp file, flush, fsync, os.replace."""
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target.parent / f".{target.name}.{os.getpid()}.tmp"
+    tmp_path = _unique_tmp_path(target)
     encoded = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
     try:
         with open(tmp_path, "wb") as handle:
             handle.write(encoded)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, target)
+        _replace_with_retry(tmp_path, target)
     except Exception:
         try:
             if tmp_path.exists():
@@ -301,6 +326,7 @@ def compact_retired_shifts(
     *,
     archive_dir: Path | str | None = None,
     dry_run: bool = True,
+    lock_grace_seconds: float = 3600.0,
 ) -> dict[str, Any]:
     """Scan immediate *.json files in shifts_dir and safely archive retired shift cards."""
     shifts_path = Path(shifts_dir)
@@ -319,15 +345,30 @@ def compact_retired_shifts(
             "date_partitions": {},
             "bytes_reclaimable": 0,
             "archives_planned": [],
+            "subdirs_count": 0,
+            "lock_files_scanned": 0,
+            "orphan_lock_files_count": 0,
+            "orphan_locks_planned": [],
+            "orphan_locks_removed": 0,
+            "orphan_locks_skipped_busy": 0,
         }
 
-    candidates = sorted(
-        entry
-        for entry in shifts_path.iterdir()
-        if entry.is_file() and entry.suffix.lower() == ".json"
-    )
+    archive_resolved = archive_path.resolve()
+    candidates: list[Path] = []
+    lock_files: list[Path] = []
+    subdirs_count = 0
+    for entry in sorted(shifts_path.iterdir()):
+        if entry.is_dir():
+            if entry.resolve() != archive_resolved:
+                subdirs_count += 1
+        elif entry.is_file():
+            if entry.suffix.lower() == ".json":
+                candidates.append(entry)
+            elif entry.name.lower().endswith(".lock"):
+                lock_files.append(entry)
 
     partitions: dict[str, list[tuple[Path, dict[str, Any]]]] = {}
+    retired_target_names: set[str] = set()
     active_preserved_count = 0
     non_shift_preserved_count = 0
     bytes_reclaimable = 0
@@ -337,11 +378,30 @@ def compact_retired_shifts(
         if compactable:
             part = str(meta["date_partition"])
             partitions.setdefault(part, []).append((entry, meta))
+            retired_target_names.add(entry.name)
             bytes_reclaimable += int(meta["bytes"])
         elif meta["is_shift_card"]:
             active_preserved_count += 1
         else:
             non_shift_preserved_count += 1
+
+    now_ts = time.time()
+    eligible_orphan_locks: list[tuple[Path, str, bool]] = []
+    for lock_entry in lock_files:
+        target_name = lock_entry.name[:-5]
+        if not target_name:
+            continue
+        if target_name in retired_target_names:
+            eligible_orphan_locks.append((lock_entry, target_name, True))
+            continue
+        target_path = shifts_path / target_name
+        if not target_path.exists():
+            try:
+                lock_mtime = float(lock_entry.stat().st_mtime)
+            except OSError:
+                continue
+            if now_ts - lock_mtime >= float(lock_grace_seconds):
+                eligible_orphan_locks.append((lock_entry, target_name, False))
 
     sorted_parts = sorted(partitions.keys())
     date_partitions = {part: len(partitions[part]) for part in sorted_parts}
@@ -377,6 +437,14 @@ def compact_retired_shifts(
         "date_partitions": date_partitions,
         "bytes_reclaimable": bytes_reclaimable,
         "archives_planned": archives_planned,
+        "subdirs_count": subdirs_count,
+        "lock_files_scanned": len(lock_files),
+        "orphan_lock_files_count": len(eligible_orphan_locks),
+        "orphan_locks_planned": [
+            entry.name for entry, _tname, _is_ret in eligible_orphan_locks[:_ORPHAN_LOCKS_SAMPLE_CAP]
+        ],
+        "orphan_locks_removed": 0,
+        "orphan_locks_skipped_busy": 0,
     }
 
     if dry_run:
@@ -388,6 +456,7 @@ def compact_retired_shifts(
     unlinked_count = 0
     bytes_reclaimed = 0
     archives_written: list[dict[str, Any]] = []
+    actually_unlinked_names: set[str] = set()
 
     for part, target, items in planned_pairs:
         expected: dict[str, tuple[bytes, str, dict[str, Any]]] = {}
@@ -403,7 +472,7 @@ def compact_retired_shifts(
             expected[name] = (raw_bytes, sha, meta)
             member_order.append((src_path, name, raw_bytes, sha, mtime, meta))
 
-        tmp_path = archive_path / f".{target.name}.{os.getpid()}.tmp"
+        tmp_path = _unique_tmp_path(target)
         try:
             with open(tmp_path, "wb") as raw_fh:
                 with tarfile.open(fileobj=raw_fh, mode="w:gz") as tf:
@@ -415,7 +484,7 @@ def compact_retired_shifts(
                         tf.addfile(info, io.BytesIO(raw_bytes))
                 raw_fh.flush()
                 os.fsync(raw_fh.fileno())
-            os.replace(tmp_path, target)
+            _replace_with_retry(tmp_path, target)
         except Exception:
             try:
                 if tmp_path.exists():
@@ -449,8 +518,9 @@ def compact_retired_shifts(
             os.fsync(idx_fh.fileno())
 
         part_bytes = 0
-        for src_path, _name, raw_bytes, _sha, _mtime, _meta in member_order:
+        for src_path, name, raw_bytes, _sha, _mtime, _meta in member_order:
             src_path.unlink()
+            actually_unlinked_names.add(name)
             unlinked_count += 1
             part_bytes += len(raw_bytes)
 
@@ -466,6 +536,17 @@ def compact_retired_shifts(
             }
         )
 
+    orphan_locks_removed = 0
+    orphan_locks_skipped_busy = 0
+    for lock_entry, target_name, is_retired_card_lock in eligible_orphan_locks:
+        if is_retired_card_lock and target_name not in actually_unlinked_names:
+            continue
+        try:
+            lock_entry.unlink()
+            orphan_locks_removed += 1
+        except (PermissionError, OSError):
+            orphan_locks_skipped_busy += 1
+
     result.update(
         {
             "archived_count": archived_count,
@@ -474,6 +555,8 @@ def compact_retired_shifts(
             "archives_written": archives_written,
             "archive_index_path": str(index_path),
             "verified_integrity": True,
+            "orphan_locks_removed": orphan_locks_removed,
+            "orphan_locks_skipped_busy": orphan_locks_skipped_busy,
         }
     )
     return result
@@ -665,9 +748,29 @@ def _read_budget_ledger(db_path: Path) -> tuple[dict[str, Any], bool]:
         return receipt, False
 
     has_records = False
-    uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
+    wal_path = db_path.with_name(f"{db_path.name}-wal")
+    shm_path = db_path.with_name(f"{db_path.name}-shm")
     conn: sqlite3.Connection | None = None
+    temp_dir: tempfile.TemporaryDirectory[str] | None = None
     try:
+        has_active_wal = False
+        try:
+            has_active_wal = wal_path.is_file() and wal_path.stat().st_size > 0
+        except OSError:
+            has_active_wal = False
+
+        if has_active_wal:
+            temp_dir = tempfile.TemporaryDirectory(prefix="fractalpus_ro_db_")
+            temp_root = Path(temp_dir.name)
+            temp_db = temp_root / db_path.name
+            shutil.copy2(db_path, temp_db)
+            shutil.copy2(wal_path, temp_root / wal_path.name)
+            if shm_path.is_file():
+                shutil.copy2(shm_path, temp_root / shm_path.name)
+            uri = f"file:{temp_db.resolve().as_posix()}?mode=ro"
+        else:
+            uri = f"file:{db_path.resolve().as_posix()}?mode=ro&immutable=1"
+
         conn = sqlite3.connect(uri, uri=True)
         tables = {
             row[0]
@@ -725,11 +828,16 @@ def _read_budget_ledger(db_path: Path) -> tuple[dict[str, Any], bool]:
             receipt["scope_caps"] = {"row_count": cap_count}
             if cap_count > 0:
                 has_records = True
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, OSError) as exc:
         receipt["error"] = str(exc)
     finally:
         if conn is not None:
             conn.close()
+        if temp_dir is not None:
+            try:
+                temp_dir.cleanup()
+            except OSError:
+                pass
 
     return receipt, has_records
 

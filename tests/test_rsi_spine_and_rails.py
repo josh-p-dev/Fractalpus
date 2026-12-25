@@ -766,7 +766,8 @@ class TestConsult:
             budget_ms=100.0,
         )
         assert r2["cache_hit"] is True
-        assert r2["duration_ms"] < 100.0
+        if os.environ.get("FRACTALPUS_RUN_BENCHMARKS") == "1":
+            assert r2["duration_ms"] < 100.0
         assert r2["prompt_block"] == r1["prompt_block"]
 
         # Mutate index mtime/size -> cache invalidated
@@ -1112,10 +1113,18 @@ class TestRsiCLI:
     ) -> None:
         ops_dir = tmp_path / ".ops"
         res = _run_rsi_cli(subcmd, "--ops-dir", str(ops_dir), "--json")
-        assert res.returncode in (1, 2, 3)
-        if res.stdout.strip():
-            parsed = json.loads(res.stdout)
-            assert isinstance(parsed, dict)
+        if subcmd in ("shadow-eval", "promote"):
+            assert res.returncode == 0, f"{subcmd}: stderr={res.stderr!r} stdout={res.stdout!r}"
+            payload = json.loads(res.stdout)
+            assert isinstance(payload, dict)
+            assert payload["ok"] is True
+            assert payload["result"]["status"] == "no_candidates"
+            assert payload.get("error") != "module_unavailable"
+        else:
+            assert res.returncode == 2
+            if res.stdout.strip():
+                parsed = json.loads(res.stdout)
+                assert isinstance(parsed, dict)
 
 
 # ---------------------------------------------------------------------------

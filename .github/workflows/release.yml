@@ -21,8 +21,106 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  build-cul-windows:
+    name: Build Windows Ghost Hands Binaries (cul_cli & culd)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout tag ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            crates/fractalpus-cul/target
+          key: ${{ runner.os }}-cargo-cul-${{ hashFiles('crates/fractalpus-cul/Cargo.lock', 'crates/fractalpus-cul/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-cul-
+
+      - name: Build Windows Ghost Hands release binaries
+        run: cargo build --manifest-path crates/fractalpus-cul/Cargo.toml --release --features windows_live --bins
+
+      - name: Verify & package Windows Ghost Hands binaries
+        shell: bash
+        run: |
+          python -B - <<'PY'
+          import json
+          import pathlib
+          import shutil
+          import subprocess
+          import zipfile
+
+          _ZIP_DATE_TIME = (2020, 1, 1, 0, 0, 0)
+
+          release_dir = pathlib.Path("crates/fractalpus-cul/target/release")
+          cul_cli = release_dir / "cul_cli.exe"
+          culd = release_dir / "culd.exe"
+          assert cul_cli.is_file(), f"Missing built binary: {cul_cli}"
+          assert culd.is_file(), f"Missing built binary: {culd}"
+
+          smoke = subprocess.run(
+              [str(cul_cli.resolve()), "status", "--json"],
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          assert smoke.returncode == 0, (
+              f"cul_cli.exe status --json exited {smoke.returncode}: "
+              f"stdout={smoke.stdout!r}, stderr={smoke.stderr!r}"
+          )
+          payload = json.loads(smoke.stdout)
+          assert isinstance(payload, dict), (
+              f"Expected JSON object from cul_cli.exe status --json, got {type(payload).__name__}"
+          )
+
+          dist_win = pathlib.Path("dist-win")
+          dist_win.mkdir(parents=True, exist_ok=True)
+          shutil.copy2(cul_cli, dist_win / "cul_cli-windows-x86_64.exe")
+          shutil.copy2(culd, dist_win / "culd-windows-x86_64.exe")
+
+          zip_path = dist_win / "fractalpus-cul-windows-x86_64.zip"
+          with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for arcname, src in (("cul_cli.exe", cul_cli), ("culd.exe", culd)):
+                  zinfo = zipfile.ZipInfo(filename=arcname, date_time=_ZIP_DATE_TIME)
+                  zinfo.compress_type = zipfile.ZIP_DEFLATED
+                  zinfo.external_attr = 0o100755 << 16
+                  zf.writestr(zinfo, src.read_bytes())
+
+          with zipfile.ZipFile(zip_path, "r") as zf:
+              names = sorted(zf.namelist())
+              assert names == ["cul_cli.exe", "culd.exe"], (
+                  f"Unexpected entries in {zip_path.name}: {names}"
+              )
+
+          print(f"OK: verified and packaged {zip_path.name} and standalone .exe artifacts in dist-win/")
+          PY
+
+      - name: Upload Windows Ghost Hands binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: cul-windows-x86_64
+          path: dist-win/*
+          if-no-files-found: error
+
   release:
     name: Build, Verify & Publish Release
+    needs: [build-cul-windows]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -416,6 +514,10 @@ jobs:
               "examples/preset-balanced.json",
               "examples/preset-budget-fast.json",
               "examples/preset-frontier-heavy.json",
+              "docs/AGENT-SETUP.md",
+              "docs/CAPABILITIES-AND-ROADMAP.md",
+              "docs/ARCHITECTURE.md",
+              "docs/GHOST-HANDS-CUL.md",
           )
 
           # Wheel inspection
@@ -623,6 +725,15 @@ jobs:
               print("OK: live isolated-venv wheel install, copy install, init, doctor, bus & board passed")
           PY
 
+      - name: Run downstream transferability gate
+        run: python -B -m fractalpus.downstream_transfer_gate --json
+
+      - name: Download prebuilt Windows Ghost Hands binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: cul-windows-x86_64
+          path: dist
+
       - name: Generate and verify SHA256SUMS and SLSA provenance manifest
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -642,10 +753,26 @@ jobs:
           import subprocess
 
           dist = pathlib.Path("dist")
-          artifacts = sorted(
-              [*dist.glob("*.whl"), *dist.glob("*.tar.gz")],
-              key=lambda p: p.name,
+          required_win_names = (
+              "fractalpus-cul-windows-x86_64.zip",
+              "cul_cli-windows-x86_64.exe",
+              "culd-windows-x86_64.exe",
           )
+          win_artifacts = []
+          for req_name in required_win_names:
+              win_path = dist / req_name
+              assert win_path.is_file(), f"Missing required Windows artifact in dist/: {win_path}"
+              win_artifacts.append(win_path)
+
+          artifact_by_name = {
+              p.name: p
+              for p in [
+                  *dist.glob("*.whl"),
+                  *dist.glob("*.tar.gz"),
+                  *win_artifacts,
+              ]
+          }
+          artifacts = sorted(artifact_by_name.values(), key=lambda p: p.name)
           wheels = [p for p in artifacts if p.name.endswith(".whl")]
           sdists = [p for p in artifacts if p.name.endswith(".tar.gz")]
           assert len(wheels) >= 1, f"Expected at least 1 wheel in dist/, found: {wheels}"
@@ -719,7 +846,9 @@ jobs:
                           "startedOn": timestamp_utc,
                       },
                       "verificationReceipts": {
+                          "downstreamTransferGate": "PASS",
                           "isolatedVenvCanary": "PASS",
+                          "windowsGhostHandsBinaries": "PASS",
                           "zeroDependencyWheelAndSdist": "PASS",
                       },
                   },

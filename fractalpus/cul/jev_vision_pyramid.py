@@ -33,8 +33,12 @@ from typing import Any, Callable, Sequence
 from fractalpus.cul.errors import BudgetExhaustedError, KillSwitchError
 
 MAX_BODY_BYTES: int = 32 * 1024 * 1024
-DEFAULT_INPUT_USD_PER_MTOK: float = 0.04
-DEFAULT_OUTPUT_USD_PER_MTOK: float = 0.16
+DEFAULT_INPUT_USD_PER_MTOK: float = 0.042
+DEFAULT_OUTPUT_USD_PER_MTOK: float = 0.0
+ALLOWED_CAPTURE_PROVENANCES: frozenset[str] = frozenset(
+    {"isolated_hdesk_hwnd", "sandbox_browser_tab", "repo_static_asset"}
+)
+DEFAULT_WIRE_JPEG_QUALITY: int = 80
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
 
@@ -769,7 +773,7 @@ def _extract_provenance(raw: Any) -> dict[str, Any]:
 
 
 def _lazy_default_ask_pack(*args: Any, **kwargs: Any) -> Any:
-    from scripts.jev_adapter import ask_pack  # type: ignore[import-not-found]
+    from fractalpus.jev_adapter import ask_pack
 
     return ask_pack(*args, **kwargs)
 
@@ -780,12 +784,150 @@ def _derive_element_key(query: str, app_origin: str, route_pattern: str) -> str:
     return f"vis_{slug}_{digest}"
 
 
-def _encode_asset(png_bytes: bytes) -> dict[str, str]:
-    return {
-        "type": "image",
-        "format": "png",
-        "data_base64": base64.b64encode(png_bytes).decode("ascii"),
-    }
+_SENSITIVE_FIELD_TOKENS = ("password", "payment", "credit_card", "credit card", "cvv", "ssn")
+
+
+def _extract_rect_xywh(item: Any) -> tuple[int, int, int, int] | None:
+    """Extract an ``(x, y, w, h)`` rect from a tuple/list/dict/UI element dict."""
+    if isinstance(item, (tuple, list)) and len(item) == 4:
+        try:
+            x, y, w, h = int(item[0]), int(item[1]), int(item[2]), int(item[3])
+            return (x, y, w, h) if w > 0 and h > 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    if not isinstance(item, dict):
+        return None
+
+    # UI element sensitivity check when element metadata keys are present.
+    has_meta = any(
+        k in item
+        for k in ("IsPassword", "is_password", "type", "input_type", "kind", "role", "label")
+    )
+    if has_meta:
+        is_pw_flag = item.get("IsPassword") if "IsPassword" in item else item.get("is_password")
+        in_type = str(item.get("type") or item.get("input_type") or "").strip().lower()
+        desc = " ".join(
+            str(item.get(k) or "") for k in ("kind", "role", "label")
+        ).strip().lower()
+        is_payment_or_sensitive = any(
+            tok in desc for tok in ("payment", "credit_card", "credit card", "cvv", "ssn")
+        )
+        is_password = (is_pw_flag is True) or (in_type == "password") or ("password" in desc)
+        if is_pw_flag is False and not is_payment_or_sensitive and in_type != "password":
+            return None
+        if not (is_password or is_payment_or_sensitive):
+            return None
+
+    # Extract geometry from bbox / rect / direct coordinates.
+    geom = item.get("bbox") or item.get("rect") or item
+    if isinstance(geom, (tuple, list)) and len(geom) == 4:
+        return _extract_rect_xywh(geom)
+    if not isinstance(geom, dict):
+        return None
+
+    if all(k in geom for k in ("left", "top", "right", "bottom")):
+        try:
+            left = int(geom["left"])
+            top = int(geom["top"])
+            right = int(geom["right"])
+            bottom = int(geom["bottom"])
+            w, h = right - left, bottom - top
+            return (left, top, w, h) if w > 0 and h > 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    w_val = geom.get("w") if "w" in geom else geom.get("width")
+    h_val = geom.get("h") if "h" in geom else geom.get("height")
+    if "x" in geom and "y" in geom and w_val is not None and h_val is not None:
+        try:
+            x, y, w, h = int(geom["x"]), int(geom["y"]), int(w_val), int(h_val)
+            return (x, y, w, h) if w > 0 and h > 0 else None
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _mask_image_rects(
+    raw_png: bytes,
+    mask_rects: Sequence[Any] | None,
+    *,
+    force_stdlib: bool = False,
+) -> bytes:
+    """Paint ``#000000`` over sensitive rects BEFORE cropping tiles."""
+    if not mask_rects:
+        return raw_png
+
+    rects: list[tuple[int, int, int, int]] = []
+    for item in mask_rects:
+        parsed = _extract_rect_xywh(item)
+        if parsed is not None:
+            rects.append(parsed)
+    if not rects:
+        return raw_png
+
+    if not force_stdlib and _PILImage is not None:
+        with _PILImage.open(io.BytesIO(raw_png)) as im:
+            rgb_im = im.convert("RGB")
+            img_w, img_h = rgb_im.size
+            for x, y, w, h in rects:
+                x0 = max(0, min(img_w, x))
+                y0 = max(0, min(img_h, y))
+                x1 = max(0, min(img_w, x + w))
+                y1 = max(0, min(img_h, y + h))
+                if x1 > x0 and y1 > y0:
+                    rgb_im.paste((0, 0, 0), (x0, y0, x1, y1))
+            buf = io.BytesIO()
+            rgb_im.save(buf, format="PNG")
+            return buf.getvalue()
+
+    img_w, img_h, rgb = _load_png_rgb_stdlib(raw_png)
+    out = bytearray(rgb)
+    stride = img_w * 3
+    for x, y, w, h in rects:
+        x0 = max(0, min(img_w, x))
+        y0 = max(0, min(img_h, y))
+        x1 = max(0, min(img_w, x + w))
+        y1 = max(0, min(img_h, y + h))
+        if x1 > x0 and y1 > y0:
+            zero_row = bytes((x1 - x0) * 3)
+            for row in range(y0, y1):
+                off = row * stride + x0 * 3
+                out[off : off + len(zero_row)] = zero_row
+    return encode_png_rgb(img_w, img_h, bytes(out))
+
+
+def _encode_asset(
+    tile_bytes: bytes,
+    *,
+    wire_format: str | None = None,
+    jpeg_quality: int = DEFAULT_WIRE_JPEG_QUALITY,
+    force_stdlib: bool = False,
+) -> tuple[dict[str, str], bytes]:
+    fmt = (wire_format or "png").strip().lower()
+    if fmt in ("jpeg", "jpg") and not force_stdlib and _PILImage is not None:
+        q = max(1, min(95, int(jpeg_quality)))
+        with _PILImage.open(io.BytesIO(tile_bytes)) as im:
+            rgb_im = im.convert("RGB")
+            buf = io.BytesIO()
+            rgb_im.save(buf, format="JPEG", quality=q)
+            jpeg_bytes = buf.getvalue()
+        return (
+            {
+                "type": "image",
+                "format": "jpeg",
+                "data_base64": base64.b64encode(jpeg_bytes).decode("ascii"),
+            },
+            jpeg_bytes,
+        )
+    return (
+        {
+            "type": "image",
+            "format": "png",
+            "data_base64": base64.b64encode(tile_bytes).decode("ascii"),
+        },
+        tile_bytes,
+    )
 
 
 def _estimate_assets_bytes(assets: Sequence[dict[str, str]]) -> int:
@@ -819,6 +961,10 @@ class JevVisualPyramid:
         budget: VisionSearchBudget | None = None,
         raise_on_budget: bool = False,
         min_tile_side: int | None = None,
+        capture_provenance: str | None = None,
+        mask_rects: Sequence[Any] | None = None,
+        wire_format: str | None = None,
+        jpeg_quality: int = DEFAULT_WIRE_JPEG_QUALITY,
     ) -> None:
         self.model = model
         self.base_url = base_url
@@ -839,6 +985,10 @@ class JevVisualPyramid:
             self.min_tile_side = max(0, int(min_tile_side))
         else:
             self.min_tile_side = 512
+        self.capture_provenance = capture_provenance
+        self.mask_rects = mask_rects
+        self.wire_format = wire_format
+        self.jpeg_quality = max(1, min(95, int(jpeg_quality)))
 
     def _check_kill_switch(self) -> None:
         if self._kill_switch_fn is not None and bool(self._kill_switch_fn()):
@@ -854,6 +1004,8 @@ class JevVisualPyramid:
         start_time: float,
         next_requests: int = 1,
         next_tiles: int = 0,
+        next_image_sizes: Sequence[tuple[int, int]] | None = None,
+        next_text_tokens: int = 180,
     ) -> str | None:
         elapsed = time.monotonic() - start_time
         if elapsed > budget.max_seconds:
@@ -866,7 +1018,16 @@ class JevVisualPyramid:
             if estimated_cost_usd + next_requests * self.cost_per_request_usd > budget.max_cost_usd + 1e-12:
                 return f"max_cost_usd({budget.max_cost_usd})"
         else:
-            if budget.max_cost_usd <= 0.0 or estimated_cost_usd >= budget.max_cost_usd - 1e-12:
+            est_tokens = sum(
+                math.ceil(pw * ph / 160.0) for pw, ph in (next_image_sizes or ())
+            ) + max(0, int(next_text_tokens))
+            est_req_cost = est_tokens * DEFAULT_INPUT_USD_PER_MTOK / 1_000_000.0
+            if next_requests > 0 and est_req_cost == 0.0:
+                est_req_cost = 1e-8
+            if (
+                budget.max_cost_usd <= 0.0
+                or estimated_cost_usd + est_req_cost > budget.max_cost_usd + 1e-12
+            ):
                 return f"max_cost_usd({budget.max_cost_usd})"
         return None
 
@@ -880,6 +1041,7 @@ class JevVisualPyramid:
         caller_scope: str = "cul.visual_qa",
         parent_event_id: str | None = None,
         conversation_id: str | None = None,
+        capture_provenance: str | None = None,
     ) -> dict[str, Any]:
         self._check_kill_switch()
 
@@ -915,6 +1077,8 @@ class JevVisualPyramid:
             call_kwargs["parent_event_id"] = parent_event_id
         if conversation_id is not None and _accepts("conversation_id"):
             call_kwargs["conversation_id"] = conversation_id
+        if capture_provenance is not None and _accepts("capture_provenance"):
+            call_kwargs["capture_provenance"] = capture_provenance
 
         raw = self._ask_pack_fn(
             state,
@@ -929,7 +1093,7 @@ class JevVisualPyramid:
             self.cost_per_request_usd,
         )
 
-        # Unpack JevDecision objects returned by scripts.jev_adapter.ask_pack
+        # Unpack JevDecision objects returned by fractalpus.jev_adapter.ask_pack
         if hasattr(raw, "answer") and hasattr(raw, "status"):
             status = getattr(raw, "status", None)
             answered_model = getattr(raw, "answered_model", None)
@@ -1037,14 +1201,57 @@ class JevVisualPyramid:
         caller_scope: str = "cul.visual_qa",
         parent_event_id: str | None = None,
         conversation_id: str | None = None,
+        capture_provenance: str | None = None,
+        mask_rects: Sequence[Any] | None = None,
+        wire_format: str | None = None,
+        jpeg_quality: int | None = None,
     ) -> VisualPyramidResult:
         start_time = time.monotonic()
         active_budget = budget if budget is not None else self.default_budget
         should_raise = self.raise_on_budget if raise_on_budget is None else raise_on_budget
+        active_provenance = (
+            capture_provenance if capture_provenance is not None else self.capture_provenance
+        )
+        if active_provenance is not None and (
+            not isinstance(active_provenance, str)
+            or active_provenance.strip() not in ALLOWED_CAPTURE_PROVENANCES
+        ):
+            return VisualPyramidResult(
+                matches=[],
+                abstained=True,
+                abstain_reason="privacy_egress_blocked",
+                tiles_total=0,
+                tiles_pruned=0,
+                prune_ratio=0.0,
+                requests_made=0,
+                latency_ms=(time.monotonic() - start_time) * 1000.0,
+                estimated_cost_usd=0.0,
+                answered_model=None,
+                cache_written=False,
+                cost_usd_est=0.0,
+            )
+
+        active_mask_rects = mask_rects if mask_rects is not None else self.mask_rects
+        explicit_wire_format = wire_format if wire_format is not None else self.wire_format
+        if explicit_wire_format is not None:
+            active_wire_format = str(explicit_wire_format).strip().lower()
+        elif self._ask_pack_fn is _lazy_default_ask_pack and not force_stdlib:
+            active_wire_format = "jpeg"
+        else:
+            active_wire_format = "png"
+        active_jpeg_quality = (
+            max(1, min(95, int(jpeg_quality)))
+            if jpeg_quality is not None
+            else self.jpeg_quality
+        )
 
         self._check_kill_switch()
 
         raw_png = _read_png_bytes(image)
+        if active_mask_rects:
+            raw_png = _mask_image_rects(
+                raw_png, active_mask_rects, force_stdlib=force_stdlib
+            )
         if prev_image is not None:
             skip, skip_reason, skip_meta = should_short_circuit_frames(
                 prev_image,
@@ -1211,6 +1418,10 @@ class JevVisualPyramid:
                 start_time=start_time,
                 next_requests=1,
                 next_tiles=len(chunk),
+                next_image_sizes=[
+                    (tile_crops[t.tile_id][1], tile_crops[t.tile_id][2]) for t in chunk
+                ],
+                next_text_tokens=math.ceil(len(query) / 3.0) + 180 * max(1, len(chunk)),
             )
             if reason is not None:
                 return self._budget_fail_result(
@@ -1235,18 +1446,25 @@ class JevVisualPyramid:
             for t in chunk:
                 asset_key = f"tile_{t.tile_id}"
                 png_bytes, pw, ph = tile_crops[t.tile_id]
-                assets[asset_key] = _encode_asset(png_bytes)
-                image_digests.append(
-                    {
-                        "path_or_label": asset_key,
-                        "sha256": hashlib.sha256(png_bytes).hexdigest(),
-                        "width_px": pw,
-                        "height_px": ph,
-                        "bytes": len(png_bytes),
-                        "padded_from_px": [t.w, t.h] if (pw != t.w or ph != t.h) else None,
-                        "tile_bbox_px": [t.x, t.y, t.w, t.h],
-                    }
+                asset_dict, wire_bytes = _encode_asset(
+                    png_bytes,
+                    wire_format=active_wire_format,
+                    jpeg_quality=active_jpeg_quality,
+                    force_stdlib=force_stdlib,
                 )
+                assets[asset_key] = asset_dict
+                digest_entry: dict[str, Any] = {
+                    "path_or_label": asset_key,
+                    "sha256": hashlib.sha256(wire_bytes).hexdigest(),
+                    "width_px": pw,
+                    "height_px": ph,
+                    "bytes": len(wire_bytes),
+                    "padded_from_px": [t.w, t.h] if (pw != t.w or ph != t.h) else None,
+                    "tile_bbox_px": [t.x, t.y, t.w, t.h],
+                }
+                if wire_bytes != png_bytes:
+                    digest_entry["raw_sha256"] = hashlib.sha256(png_bytes).hexdigest()
+                image_digests.append(digest_entry)
                 if mode == "defect":
                     q_text = f"Does image {asset_key} contain a visual defect matching: {query}?"
                 else:
@@ -1272,6 +1490,7 @@ class JevVisualPyramid:
                 caller_scope=caller_scope,
                 parent_event_id=parent_event_id,
                 conversation_id=conversation_id,
+                capture_provenance=active_provenance,
             )
             requests_made += 1
             tiles_processed += len(chunk)
@@ -1328,6 +1547,10 @@ class JevVisualPyramid:
                 start_time=start_time,
                 next_requests=1,
                 next_tiles=1,
+                next_image_sizes=[
+                    (tile_crops[t.tile_id][1], tile_crops[t.tile_id][2])
+                ],
+                next_text_tokens=math.ceil(len(query) / 3.0) + 360,
             )
             if reason is not None:
                 return self._budget_fail_result(
@@ -1349,18 +1572,25 @@ class JevVisualPyramid:
 
             asset_key = f"zoom_{t.tile_id}"
             crop_bytes, padded_w, padded_h = tile_crops[t.tile_id]
-            zoom_assets = {asset_key: _encode_asset(crop_bytes)}
-            image_digests.append(
-                {
-                    "path_or_label": asset_key,
-                    "sha256": hashlib.sha256(crop_bytes).hexdigest(),
-                    "width_px": padded_w,
-                    "height_px": padded_h,
-                    "bytes": len(crop_bytes),
-                    "padded_from_px": [t.w, t.h] if (padded_w != t.w or padded_h != t.h) else None,
-                    "tile_bbox_px": [t.x, t.y, t.w, t.h],
-                }
+            zoom_asset_dict, zoom_wire_bytes = _encode_asset(
+                crop_bytes,
+                wire_format=active_wire_format,
+                jpeg_quality=active_jpeg_quality,
+                force_stdlib=force_stdlib,
             )
+            zoom_assets = {asset_key: zoom_asset_dict}
+            zoom_digest_entry: dict[str, Any] = {
+                "path_or_label": asset_key,
+                "sha256": hashlib.sha256(zoom_wire_bytes).hexdigest(),
+                "width_px": padded_w,
+                "height_px": padded_h,
+                "bytes": len(zoom_wire_bytes),
+                "padded_from_px": [t.w, t.h] if (padded_w != t.w or padded_h != t.h) else None,
+                "tile_bbox_px": [t.x, t.y, t.w, t.h],
+            }
+            if zoom_wire_bytes != crop_bytes:
+                zoom_digest_entry["raw_sha256"] = hashlib.sha256(crop_bytes).hexdigest()
+            image_digests.append(zoom_digest_entry)
             box_key = f"box_{t.tile_id}"
             noul_key = f"confirm_{t.tile_id}"
             questions = [
@@ -1397,6 +1627,7 @@ class JevVisualPyramid:
                 caller_scope=caller_scope,
                 parent_event_id=parent_event_id,
                 conversation_id=conversation_id,
+                capture_provenance=active_provenance,
             )
             requests_made += 1
             tiles_processed += 1
@@ -1594,6 +1825,10 @@ class JevVisualPyramid:
         caller_scope: str = "cul.visual_qa",
         parent_event_id: str | None = None,
         conversation_id: str | None = None,
+        capture_provenance: str | None = None,
+        mask_rects: Sequence[Any] | None = None,
+        wire_format: str | None = None,
+        jpeg_quality: int | None = None,
     ) -> VisualPyramidResult:
         """Locate ``query`` inside ``image_path`` using the 3-stage visual pyramid."""
         return self._run_pipeline(
@@ -1615,6 +1850,10 @@ class JevVisualPyramid:
             caller_scope=caller_scope,
             parent_event_id=parent_event_id,
             conversation_id=conversation_id,
+            capture_provenance=capture_provenance,
+            mask_rects=mask_rects,
+            wire_format=wire_format,
+            jpeg_quality=jpeg_quality,
         )
 
     def inspect_visual_defects(
@@ -1632,6 +1871,10 @@ class JevVisualPyramid:
         caller_scope: str = "cul.visual_qa",
         parent_event_id: str | None = None,
         conversation_id: str | None = None,
+        capture_provenance: str | None = None,
+        mask_rects: Sequence[Any] | None = None,
+        wire_format: str | None = None,
+        jpeg_quality: int | None = None,
     ) -> VisualPyramidResult:
         """Inspect ``image_path`` for visual defects described by ``rubric``."""
         return self._run_pipeline(
@@ -1648,6 +1891,10 @@ class JevVisualPyramid:
             caller_scope=caller_scope,
             parent_event_id=parent_event_id,
             conversation_id=conversation_id,
+            capture_provenance=capture_provenance,
+            mask_rects=mask_rects,
+            wire_format=wire_format,
+            jpeg_quality=jpeg_quality,
         )
 
     def escalate_changed_rois(
@@ -1664,6 +1911,7 @@ class JevVisualPyramid:
         caller_scope: str = "cul.visual_qa",
         parent_event_id: str | None = None,
         conversation_id: str | None = None,
+        capture_provenance: str | None = None,
     ) -> dict[str, Any]:
         """Selectively escalate ONLY mutated ROI tiles to Tier-3 VLM when budget-gated.
 
@@ -1844,6 +2092,22 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _classify_cli_error(exc: BaseException) -> str:
+    if isinstance(exc, FileNotFoundError):
+        return "file_not_found"
+    if isinstance(exc, PermissionError):
+        return "permission_denied"
+    if isinstance(exc, IsADirectoryError):
+        return "is_a_directory"
+    if isinstance(exc, TimeoutError):
+        return "timeout"
+    if isinstance(exc, OSError):
+        return "os_error"
+    if isinstance(exc, (json.JSONDecodeError, ValueError)):
+        return "invalid_input"
+    return "runtime_error"
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_cli_parser()
     args = parser.parse_args(argv)
@@ -1860,26 +2124,36 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     pyramid = JevVisualPyramid(ask_pack_fn=None if args.live else _dry_run_ask_pack)
 
-    if args.command == "find":
-        store = None
-        if args.db:
-            from fractalpus.cul.element_store import ElementStore
+    try:
+        if args.command == "find":
+            store = None
+            if args.db:
+                from fractalpus.cul.element_store import ElementStore
 
-            store = ElementStore(args.db)
-        try:
-            result = pyramid.find_target(
-                args.image,
-                args.query,
-                element_store=store,
-                app_origin=args.app_origin,
-                route_pattern=args.route,
-                viewport_hash=args.viewport_hash,
-            )
-        finally:
-            if store is not None:
-                store.close()
-    else:
-        result = pyramid.inspect_visual_defects(args.image, args.rubric)
+                store = ElementStore(args.db)
+            try:
+                result = pyramid.find_target(
+                    args.image,
+                    args.query,
+                    element_store=store,
+                    app_origin=args.app_origin,
+                    route_pattern=args.route,
+                    viewport_hash=args.viewport_hash,
+                )
+            finally:
+                if store is not None:
+                    store.close()
+        else:
+            result = pyramid.inspect_visual_defects(args.image, args.rubric)
+    except Exception as exc:
+        err_payload = {
+            "ok": False,
+            "verdict": "FAIL",
+            "error": _classify_cli_error(exc),
+            "detail": str(exc),
+        }
+        sys.stdout.write(json.dumps(err_payload) + "\n")
+        return 1
 
     payload = asdict(result)
     payload["dry_run"] = not args.live
@@ -1891,6 +2165,8 @@ __all__ = [
     "MAX_BODY_BYTES",
     "DEFAULT_INPUT_USD_PER_MTOK",
     "DEFAULT_OUTPUT_USD_PER_MTOK",
+    "ALLOWED_CAPTURE_PROVENANCES",
+    "DEFAULT_WIRE_JPEG_QUALITY",
     "VisionSearchBudget",
     "VisualMatch",
     "VisualPyramidResult",

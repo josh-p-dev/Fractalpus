@@ -55,6 +55,11 @@ PCP_REGRESSION_TESTS = (
     "tests/test_research_and_planning.py",
     "tests/test_wave6_l3_config_pcp.py",
 )
+ALWAYS_ON_INVARIANT_TESTS: tuple[str, ...] = (
+    "tests/test_no_sys_path_mutations.py",
+    "tests/test_no_bare_scripts_import.py",
+    "tests/test_packaging_and_hygiene.py",
+)
 DOCS_ASSET_TESTS = (
     "tests/test_svg_readme_showcase.py",
     "tests/test_packaging_and_hygiene.py",
@@ -1009,3 +1014,59 @@ def select_affected_tests(
         deleted_tests=deleted_tests,
         rationale=rationale,
     )
+
+
+def select_pre_pr_impacted_tests(
+    repo_root: Path,
+    base_ref: str = "origin/main",
+    *,
+    include_invariants: bool = True,
+) -> dict[str, Any]:
+    """Select impacted tests for pre-PR checks with always-on invariant tests first."""
+    changed_files, base_ref_error = discover_changed_files_checked(repo_root, base_ref=base_ref)
+    existing_invariants = (
+        [t for t in ALWAYS_ON_INVARIANT_TESTS if (repo_root / t).is_file()]
+        if include_invariants
+        else []
+    )
+
+    if not changed_files and not base_ref_error:
+        all_tests = _discover_all_tests(repo_root)
+        return {
+            "schema_version": "2.0",
+            "mode": "pre_pr",
+            "base_ref": base_ref,
+            "changed_files": [],
+            "invariants": list(existing_invariants),
+            "selected_tests": list(existing_invariants),
+            "total_tests": len(all_tests),
+            "selection_ratio": round(len(existing_invariants) / len(all_tests), 4) if all_tests else 0.0,
+            "fallback_full_suite": False,
+            "full_suite": False,
+            "fail_closed_reason": None,
+            "kill_switch_active": False,
+            "selection_reasons": {t: ["always_on_invariant"] for t in existing_invariants},
+            "deleted_tests": [],
+            "rationale": "No changed files; running always-on invariant tests only.",
+        }
+
+    selection = select_affected_tests(repo_root, changed_files, base_ref_error=base_ref_error)
+    inv_set = set(existing_invariants)
+    impacted = sorted({t for t in selection.get("selected_tests") or [] if t not in inv_set})
+    merged = list(existing_invariants) + impacted
+
+    selection["mode"] = "pre_pr"
+    selection["selected_tests"] = merged
+    selection["invariants"] = list(existing_invariants)
+    selection["base_ref"] = base_ref
+    total = int(selection.get("total_tests") or 0)
+    selection["selection_ratio"] = round(len(merged) / total, 4) if total else 0.0
+
+    reasons = dict(selection.get("selection_reasons") or {})
+    for inv in existing_invariants:
+        inv_reasons = list(reasons.get(inv) or [])
+        if "always_on_invariant" not in inv_reasons:
+            inv_reasons.append("always_on_invariant")
+        reasons[inv] = inv_reasons
+    selection["selection_reasons"] = reasons
+    return selection

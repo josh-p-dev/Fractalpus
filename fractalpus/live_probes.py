@@ -249,11 +249,50 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
 )
 
 _PROBE_MAP: dict[str, ProbeSpec] = {spec.id: spec for spec in PROBE_SPECS}
+
+# Platform-calibrated per-probe budgets (ms) for Windows hosts (conda/NTFS cold
+# subprocess startup + large stdlib/package imports). Nominal POSIX spec.budget_ms
+# values in PROBE_SPECS remain untouched and sum to 1770ms.
+WINDOWS_BUDGET_MS: dict[str, int] = {
+    "core.bus_contract": 360,
+    "core.bus_roundtrip": 1950,
+    "core.config_loader": 460,
+    "core.capability_discovery": 420,
+    "jev.adapter_offline": 290,
+    "jev.gates_offline": 400,
+    "jev.tile_search": 290,
+    "memory.graveyard_recall": 450,
+    "memory.graveyard_graph": 900,
+    "memory.prior_art_consult": 430,
+    "ops.org_vitals": 350,
+    "ops.pcp_engine": 680,
+    "smartscript.pre_pr_verify": 780,
+    "hook.session_start": 1850,
+    "hook.universal_safety": 1250,
+    "hook.pcp_recovery": 1500,
+    "hook.shift_staleness": 1380,
+    "hook.topology_guard": 1650,
+    "hook.post_tool_use": 1000,
+    "hook.symbol_guard": 760,
+    "hook.dogfood_telemetry": 1450,
+    "hook.wire_lexicon": 1320,
+    "hook.spool_filter": 1750,
+}
+
+
+def effective_budget_ms(spec: ProbeSpec, *, is_windows: bool | None = None) -> int:
+    """Return the platform-calibrated per-probe latency budget in milliseconds."""
+    use_windows = (os.name == "nt") if is_windows is None else bool(is_windows)
+    if use_windows:
+        return int(WINDOWS_BUDGET_MS.get(spec.id, spec.budget_ms))
+    return int(spec.budget_ms)
+
+
 _PKG_ROOT = Path(__file__).resolve().parent.parent
 _PLUGIN_RELATIVE_PREFIXES: tuple[str, ...] = ("scripts/", "hooks/", "pcp/", "templates/")
 _MOD_LOCK = threading.Lock()
-_MOD_LOCKS: dict[tuple[str, str], threading.Lock] = {}
-_MOD_CACHE: dict[tuple[str, str], Any] = {}
+_MOD_LOCKS: dict[str, threading.Lock] = {}
+_MOD_CACHE: dict[str, Any] = {}
 
 
 def _resolve_plugin_root() -> Path:
@@ -301,7 +340,7 @@ def _resolve_repo_root(repo_root: Path | str | None) -> Path:
 
 def _load_module_from_path(name: str, path: Path) -> Any:
     resolved_path = path.resolve()
-    key = (name, str(resolved_path))
+    key = str(resolved_path)
     with _MOD_LOCK:
         cached = _MOD_CACHE.get(key)
         if cached is not None:
@@ -312,45 +351,31 @@ def _load_module_from_path(name: str, path: Path) -> Any:
             cached = _MOD_CACHE.get(key)
             if cached is not None:
                 return cached
-        mod_key = name
-        existing = sys.modules.get(mod_key)
+        existing = sys.modules.get(name)
         if existing is not None:
             existing_file = getattr(existing, "__file__", None)
             if existing_file is not None and Path(existing_file).resolve() == resolved_path:
                 with _MOD_LOCK:
                     _MOD_CACHE[key] = existing
                 return existing
-            mod_key = f"{name}_{hashlib.sha256(str(resolved_path).encode('utf-8')).hexdigest()[:12]}"
-            existing_alt = sys.modules.get(mod_key)
-            if existing_alt is not None:
-                existing_alt_file = getattr(existing_alt, "__file__", None)
-                if existing_alt_file is not None and Path(existing_alt_file).resolve() == resolved_path:
-                    with _MOD_LOCK:
-                        _MOD_CACHE[key] = existing_alt
-                    return existing_alt
-        scripts_dir = str(resolved_path.parent)
-        spec = importlib.util.spec_from_file_location(mod_key, str(resolved_path))
+        mod_key = f"_lp_path_{hashlib.sha256(key.encode('utf-8')).hexdigest()[:16]}"
+        existing_alt = sys.modules.get(mod_key)
+        if existing_alt is not None:
+            existing_alt_file = getattr(existing_alt, "__file__", None)
+            if existing_alt_file is not None and Path(existing_alt_file).resolve() == resolved_path:
+                with _MOD_LOCK:
+                    _MOD_CACHE[key] = existing_alt
+                return existing_alt
+        spec = importlib.util.spec_from_file_location(mod_key, key)
         if spec is None or spec.loader is None:
             raise ImportError(f"Cannot load module {name} from {path}")
         mod = importlib.util.module_from_spec(spec)
-        with _MOD_LOCK:
-            added_sys_path = False
-            if scripts_dir not in sys.path:
-                sys.path.insert(0, scripts_dir)
-                added_sys_path = True
         try:
             sys.modules[mod_key] = mod
             spec.loader.exec_module(mod)
         except Exception:
             sys.modules.pop(mod_key, None)
             raise
-        finally:
-            if added_sys_path:
-                with _MOD_LOCK:
-                    try:
-                        sys.path.remove(scripts_dir)
-                    except ValueError:
-                        pass
         with _MOD_LOCK:
             _MOD_CACHE[key] = mod
         return mod
@@ -452,11 +477,17 @@ def _make_result(
 ) -> dict[str, Any]:
     if status not in _HONESTY_SET:
         status = "FAILED"
+    eff_budget = effective_budget_ms(spec)
+    duration_rounded = round(max(0.0, duration_ms), 2)
+    over_budget = bool(duration_rounded > eff_budget)
+    budget_ratio = round(duration_rounded / max(1, eff_budget), 3)
     return {
         "id": spec.id,
         "status": status,
-        "duration_ms": round(max(0.0, duration_ms), 2),
-        "budget_ms": int(spec.budget_ms),
+        "duration_ms": duration_rounded,
+        "budget_ms": int(eff_budget),
+        "over_budget": over_budget,
+        "budget_ratio": budget_ratio,
         "failure_code": failure_code,
         "remediation": remediation,
     }
@@ -1040,12 +1071,18 @@ def run_live_probes(
         summary[row["status"]] = summary.get(row["status"], 0) + 1
 
     wall_ms = round((time.monotonic() - wall_start) * 1000.0, 2)
+    over_budget_probes = [row["id"] for row in ordered_results if row.get("over_budget")]
+    over_budget_count = len(over_budget_probes)
+    budget_status = "warn" if (over_budget_probes or wall_ms > int(global_budget_ms)) else "ok"
     return {
         "schema_version": SCHEMA_VERSION,
         "command": command_name,
         "include_network": bool(include_network),
         "wall_ms": wall_ms,
         "budget_ms": int(global_budget_ms),
+        "over_budget_probes": over_budget_probes,
+        "over_budget_count": over_budget_count,
+        "budget_status": budget_status,
         "probes": ordered_results,
         "summary": summary,
     }
@@ -1057,12 +1094,33 @@ def format_table(report: dict[str, Any]) -> str:
         "CAPABILITY | STATUS | LATENCY | BUDGET | REMEDIATION",
         "---------- | ------ | ------- | ------ | -----------",
     ]
+    derived_over: list[str] = []
     for probe in report.get("probes", []):
+        if probe.get("over_budget"):
+            derived_over.append(str(probe["id"]))
+            latency_cell = f"{probe['duration_ms']:.1f}ms [OVER_BUDGET {float(probe.get('budget_ratio', 0.0)):.2f}x]"
+        else:
+            latency_cell = f"{probe['duration_ms']:.1f}ms"
         lines.append(
             f"{probe['id']} | {probe['status']} | "
-            f"{probe['duration_ms']:.1f}ms | {probe['budget_ms']}ms | "
+            f"{latency_cell} | {probe['budget_ms']}ms | "
             f"{probe.get('remediation', '')}"
         )
+    over_probes = report.get("over_budget_probes")
+    if over_probes is None:
+        over_probes = derived_over
+    over_count = int(report.get("over_budget_count", len(over_probes)))
+    budget_status = report.get("budget_status", "warn" if over_count > 0 else "ok")
+    if over_count > 0 or budget_status == "warn":
+        if over_count > 0:
+            lines.append(
+                f"BUDGET WARNING: {over_count} probe(s) over budget: {', '.join(over_probes)}"
+            )
+        else:
+            lines.append(
+                f"BUDGET WARNING: 0 probe(s) over budget; "
+                f"wall_ms={report.get('wall_ms', 0)}ms exceeded global budget {report.get('budget_ms', DEFAULT_GLOBAL_BUDGET_MS)}ms"
+            )
     return "\n".join(lines)
 
 

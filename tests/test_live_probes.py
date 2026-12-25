@@ -56,7 +56,7 @@ def _snapshot_dir(path: Path) -> dict[str, tuple[int, int]]:
 
 def test_probe_specs_ids_and_budget_sum() -> None:
     ids = tuple(spec.id for spec in live_probes.PROBE_SPECS)
-    assert len(ids) == 23
+    assert len(ids) >= 23
     assert ids == EXPECTED_PROBE_IDS
     total_budget = sum(spec.budget_ms for spec in live_probes.PROBE_SPECS)
     assert total_budget == 1770
@@ -72,6 +72,9 @@ def test_honesty_levels_and_schema() -> None:
         "include_network",
         "wall_ms",
         "budget_ms",
+        "over_budget_probes",
+        "over_budget_count",
+        "budget_status",
         "probes",
         "summary",
     }
@@ -79,17 +82,24 @@ def test_honesty_levels_and_schema() -> None:
     assert report["command"] == "fractalpus capabilities --verify-live"
     assert report["include_network"] is False
     assert report["budget_ms"] == 1950
+    assert isinstance(report["over_budget_probes"], list)
+    assert report["over_budget_count"] == len(report["over_budget_probes"])
+    assert report["budget_status"] in {"ok", "warn"}
     assert set(report["summary"].keys()) == set(EXPECTED_HONESTY_LEVELS)
-    assert len(report["probes"]) == 23
+    assert len(report["probes"]) == len(live_probes.PROBE_SPECS)
     for row in report["probes"]:
         assert set(row.keys()) == {
             "id",
             "status",
             "duration_ms",
             "budget_ms",
+            "over_budget",
+            "budget_ratio",
             "failure_code",
             "remediation",
         }
+        assert isinstance(row["over_budget"], bool)
+        assert isinstance(row["budget_ratio"], float)
         assert row["status"] in {"PRESENT_ONLY", "UNAVAILABLE"}
 
 
@@ -137,7 +147,7 @@ def test_run_live_probes_wall_budget_and_no_ops_writes(tmp_path: Path, monkeypat
     assert before == after
     # Allow CI shared-runner xdist jitter above the 1950ms target budget
     assert report["wall_ms"] < 2500
-    assert sum(report["summary"].values()) == 23
+    assert sum(report["summary"].values()) == len(live_probes.PROBE_SPECS)
 
 
 def test_format_table_and_cli_invalid_probe(capsys) -> None:
@@ -155,7 +165,7 @@ def test_format_table_and_cli_invalid_probe(capsys) -> None:
     rc_json = live_probes.main(["--skip-live", "--json"])
     assert rc_json == 0
     payload = json.loads(capsys.readouterr().out)
-    assert len(payload["probes"]) == 23
+    assert len(payload["probes"]) == len(live_probes.PROBE_SPECS)
 
 
 def test_smartscript_pre_pr_verify_consumer_repo_builtin_fallback(tmp_path: Path) -> None:
@@ -227,3 +237,74 @@ def test_command_name_and_live_network_flag(capsys) -> None:
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["include_network"] is True
+
+
+def test_over_budget_honesty_and_warning_footer(monkeypatch) -> None:
+    spec = live_probes.PROBE_SPECS[0]
+    eff_budget = live_probes.effective_budget_ms(spec)
+    assert live_probes.effective_budget_ms(spec, is_windows=False) == spec.budget_ms
+    assert live_probes.effective_budget_ms(spec, is_windows=True) >= spec.budget_ms
+
+    def _fake_slow_exec(
+        s: live_probes.ProbeSpec,
+        *,
+        repo_root: Path,
+        include_network: bool,
+        skip_live: bool,
+        deadline_mono: float,
+    ) -> dict:
+        return live_probes._make_result(s, "UNIT_VERIFIED", float(eff_budget) + 50.0)
+
+    monkeypatch.setattr(live_probes, "_execute_single_probe", _fake_slow_exec)
+    report = live_probes.run_live_probes(probe_ids=[spec.id])
+    assert set(report["summary"].keys()) == set(EXPECTED_HONESTY_LEVELS)
+    row = report["probes"][0]
+    assert row["over_budget"] is True
+    assert row["budget_ratio"] > 1.0
+    assert report["over_budget_count"] == 1
+    assert report["over_budget_probes"] == [spec.id]
+    assert report["budget_status"] == "warn"
+
+    table = live_probes.format_table(report)
+    assert "CAPABILITY | STATUS | LATENCY | BUDGET | REMEDIATION" in table
+    assert "OVER_BUDGET" in table
+    assert "BUDGET WARNING: 1 probe(s) over budget:" in table
+    assert spec.id in table
+
+
+def test_load_module_from_path_dedupes_by_canonical_path(tmp_path: Path) -> None:
+    counter_file = tmp_path / "exec_count.txt"
+    mod_file = tmp_path / "shared_probe_mod.py"
+    mod_file.write_text(
+        f"from pathlib import Path\n"
+        f"p = Path({str(counter_file)!r})\n"
+        f"count = int(p.read_text(encoding='utf-8')) if p.exists() else 0\n"
+        f"p.write_text(str(count + 1), encoding='utf-8')\n"
+        f"MARKER = count + 1\n",
+        encoding="utf-8",
+    )
+    unnormalized = tmp_path / "." / "shared_probe_mod.py"
+    canonical_key = str(mod_file.resolve())
+
+    saved_cache = dict(live_probes._MOD_CACHE)
+    saved_locks = dict(live_probes._MOD_LOCKS)
+    try:
+        m1 = live_probes._load_module_from_path("_lp_graveyard_recall", unnormalized)
+        m2 = live_probes._load_module_from_path("_lp_graveyard_graph", mod_file)
+        m3 = live_probes._load_module_from_path("_lp_prior_art", unnormalized)
+        assert m1 is m2 is m3
+        assert m1.MARKER == 1
+        assert int(counter_file.read_text(encoding="utf-8")) == 1
+        assert canonical_key in live_probes._MOD_CACHE
+        assert canonical_key in live_probes._MOD_LOCKS
+    finally:
+        with live_probes._MOD_LOCK:
+            for k in list(live_probes._MOD_CACHE.keys()):
+                if k not in saved_cache:
+                    live_probes._MOD_CACHE.pop(k, None)
+            for k in list(live_probes._MOD_LOCKS.keys()):
+                if k not in saved_locks:
+                    live_probes._MOD_LOCKS.pop(k, None)
+            for k in list(sys.modules.keys()):
+                if k.startswith("_lp_path_") and str(getattr(sys.modules.get(k), "__file__", "")) == canonical_key:
+                    sys.modules.pop(k, None)

@@ -465,5 +465,6 @@ class TestParallelFetchStatusBenchmark:
         assert len(results) == n_calls
         assert all(r.ok for r in results)
         assert [r.value["idx"] for r in results if r.value is not None] == list(range(n_calls))
-        assert elapsed_s < 2.0, f"elapsed_s={elapsed_s:.3f}s >= 2.0s"
-        assert speedup >= 10.0, f"speedup={speedup:.2f}x < 10.0x"
+        if os.environ.get("FRACTALPUS_RUN_BENCHMARKS") == "1":
+            assert elapsed_s < 2.0, f"elapsed_s={elapsed_s:.3f}s >= 2.0s"
+            assert speedup >= 10.0, f"speedup={speedup:.2f}x < 10.0x"

@@ -6,7 +6,10 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import importlib.util
+import inspect
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -1078,6 +1081,10 @@ class AutopilotEngine:
         max_bisect_depth: int = DEFAULT_MAX_BISECT_DEPTH,
         max_rebase_attempts: int = DEFAULT_MAX_REBASE_ATTEMPTS,
         auto_rebase: bool = False,
+        friction_radar: bool = False,
+        ops_dir: str | Path | None = None,
+        red_pr_threshold_s: float = 120.0,
+        green_pr_threshold_s: float = 300.0,
         gh_timeout: float = DEFAULT_GH_TIMEOUT,
         runner: CommandRunner | None = None,
         gh_runner: CommandRunner | None = None,
@@ -1098,6 +1105,10 @@ class AutopilotEngine:
         self.max_bisect_depth = max(0, int(max_bisect_depth))
         self.max_rebase_attempts = max(1, int(max_rebase_attempts))
         self.auto_rebase = auto_rebase
+        self.friction_radar = friction_radar
+        self.ops_dir = ops_dir
+        self.red_pr_threshold_s = float(red_pr_threshold_s)
+        self.green_pr_threshold_s = float(green_pr_threshold_s)
         self.gh_timeout = gh_timeout
         self.runner: CommandRunner = gh_runner or runner or _default_runner
         self.sleep_fn: Callable[[float], None] = sleep_fn or time.sleep
@@ -1124,6 +1135,8 @@ class AutopilotEngine:
 
     def fetch_candidate_prs(self) -> list[dict[str, Any]]:
         fields = "number,headRefOid,headRefName,isDraft,mergeable,mergeStateStatus,statusCheckRollup,files,body,state"
+        if self.friction_radar:
+            fields += ",updatedAt,createdAt"
         if self.pr_numbers:
             pr_nums = list(self.pr_numbers)
             max_workers = min(DEFAULT_PARALLEL_FETCH_WORKERS, max(1, len(pr_nums)))
@@ -1335,6 +1348,32 @@ class AutopilotEngine:
                             "pr": num,
                             "head_sha": ev.head_sha,
                             "error": res.stderr.strip() or res.stdout.strip(),
+                        }
+                    )
+                )
+        if self.friction_radar:
+            signals = evaluate_pr_friction_signals(
+                prs,
+                red_pr_threshold_s=self.red_pr_threshold_s,
+                green_pr_threshold_s=self.green_pr_threshold_s,
+                ops_dir=self.ops_dir,
+            )
+            for item in signals["red_pr_stalled"]:
+                events.append(
+                    self._emit(
+                        {
+                            "event": "FRICTION_RED_PR_STALLED",
+                            **item,
+                        }
+                    )
+                )
+            for item in signals["green_pr_starved"]:
+                events.append(
+                    self._emit(
+                        {
+                            "event": "FRICTION_GREEN_PR_STARVED",
+                            **item,
+                            "signal": "MERGE_STARVATION",
                         }
                     )
                 )
@@ -1651,6 +1690,144 @@ def build_speculative_stack(
                 result["error"] = result["cleanup_error"]
 
 
+def _parse_friction_timestamp(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+        return num if math.isfinite(num) else None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    return None
+
+
+def _extract_pr_latest_timestamp(pr: dict[str, Any]) -> float | None:
+    candidates: list[float] = []
+    for key in ("updatedAt", "committedDate", "completedAt", "headCommitDate"):
+        ts = _parse_friction_timestamp(pr.get(key))
+        if ts is not None:
+            candidates.append(ts)
+
+    commits = pr.get("commits")
+    if isinstance(commits, list) and commits:
+        last_commit = commits[-1]
+        if isinstance(last_commit, dict):
+            ts = _parse_friction_timestamp(last_commit.get("committedDate"))
+            if ts is not None:
+                candidates.append(ts)
+            nested_commit = last_commit.get("commit")
+            if isinstance(nested_commit, dict):
+                ts = _parse_friction_timestamp(nested_commit.get("committedDate"))
+                if ts is not None:
+                    candidates.append(ts)
+
+    for entry in pr.get("statusCheckRollup") or []:
+        if isinstance(entry, dict):
+            ts = _parse_friction_timestamp(entry.get("completedAt"))
+            if ts is not None:
+                candidates.append(ts)
+
+    if candidates:
+        return max(candidates)
+    return _parse_friction_timestamp(pr.get("createdAt"))
+
+
+def evaluate_pr_friction_signals(
+    prs: Sequence[dict[str, Any]],
+    *,
+    now_ts: float | None = None,
+    red_pr_threshold_s: float = 120.0,
+    green_pr_threshold_s: float = 300.0,
+    ops_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Evaluate open non-draft PRs for stalled red CI and starved green merges."""
+    current_now = time.time() if now_ts is None else float(now_ts)
+    red_threshold = float(red_pr_threshold_s)
+    green_threshold = float(green_pr_threshold_s)
+    red_stalled: list[dict[str, Any]] = []
+    green_starved: list[dict[str, Any]] = []
+
+    for pr in prs:
+        state = str(pr.get("state") or "OPEN").upper()
+        if state in {"CLOSED", "MERGED"} or bool(pr.get("isDraft")):
+            continue
+
+        latest_ts = _extract_pr_latest_timestamp(pr)
+        age_s = max(0.0, current_now - latest_ts) if latest_ts is not None else None
+        failing, pending, passing = _classify_rollup(pr.get("statusCheckRollup"))
+
+        num = int(pr["number"])
+        head_sha = str(pr.get("headRefOid") or "")
+        branch = str(pr.get("headRefName") or "")
+        mergeable = str(pr.get("mergeable") or "").upper()
+        merge_state = str(pr.get("mergeStateStatus") or "").upper()
+
+        if failing and age_s is not None and age_s > red_threshold:
+            red_stalled.append(
+                {
+                    "friction_class": "RED_PR_STALLED",
+                    "pr": num,
+                    "pr_number": num,
+                    "head_sha": head_sha,
+                    "branch": branch,
+                    "failing_checks": list(failing),
+                    "age_seconds": round(age_s, 2),
+                    "threshold_seconds": red_threshold,
+                }
+            )
+
+        is_merge_ready = merge_state in ("CLEAN", "HAS_HOOKS") or (
+            mergeable == "MERGEABLE" and merge_state != "DIRTY"
+        )
+        if (
+            is_merge_ready
+            and len(passing) >= 1
+            and len(failing) == 0
+            and len(pending) == 0
+            and age_s is not None
+            and age_s > green_threshold
+        ):
+            item: dict[str, Any] = {
+                "friction_class": "GREEN_PR_STARVED",
+                "signal": "MERGE_STARVATION",
+                "pr": num,
+                "pr_number": num,
+                "head_sha": head_sha,
+                "branch": branch,
+                "passing_checks": list(passing),
+                "age_seconds": round(age_s, 2),
+                "threshold_seconds": green_threshold,
+            }
+            if ops_dir is not None:
+                from fractalpus import train_state
+
+                blocker = train_state.detect_merge_starvation_blocker(
+                    ops_dir, now=current_now
+                )
+                item["blocker"] = blocker
+            green_starved.append(item)
+
+    return {
+        "red_pr_stalled": red_stalled,
+        "green_pr_starved": green_starved,
+        "counts": {
+            "red_pr_stalled": len(red_stalled),
+            "green_pr_starved": len(green_starved),
+        },
+    }
+
+
 class HeartbeatStallMonitor:
     """Detects active non-DONE child shifts with zero mtime progress."""
 
@@ -1696,16 +1873,20 @@ class HeartbeatStallMonitor:
                 continue
             idle = now - latest
             if idle > self.stall_seconds:
-                alerts.append(
-                    {
-                        "type": "STALL_HEARTBEAT",
-                        "child": str(child.get("name") or child.get("shift_id") or "unknown"),
-                        "status": status,
-                        "idle_seconds": round(idle, 2),
-                        "stall_seconds": self.stall_seconds,
-                        "last_activity_ts": latest,
-                    }
-                )
+                alert: dict[str, Any] = {
+                    "type": "STALL_HEARTBEAT",
+                    "friction_class": "STALLED_LANE_OR_SNIPER",
+                    "child": str(child.get("name") or child.get("shift_id") or "unknown"),
+                    "status": status,
+                    "idle_seconds": round(idle, 2),
+                    "stall_seconds": self.stall_seconds,
+                    "last_activity_ts": latest,
+                }
+                for opt_key in ("parent_conversation_id", "level", "role", "slot"):
+                    val = child.get(opt_key)
+                    if val is not None and (not isinstance(val, str) or val.strip()):
+                        alert[opt_key] = val
+                alerts.append(alert)
         return alerts
 
 
@@ -2100,6 +2281,214 @@ def run_stream_cli(argv: list[str] | None = None) -> int:
     return 1 if has_failure else 0
 
 
+def _load_org_vitals(repo_root: str | Path | None = None) -> Any | None:
+    existing = sys.modules.get("org_vitals") or sys.modules.get("scripts.org_vitals")
+    if existing is not None:
+        return existing
+
+    candidates: list[Path] = []
+    if repo_root is not None:
+        candidates.append(Path(repo_root).resolve() / "scripts" / "org_vitals.py")
+    candidates.append(Path(__file__).resolve().parent.parent / "scripts" / "org_vitals.py")
+
+    script_path = next((p for p in candidates if p.is_file()), None)
+    if script_path is None:
+        return None
+
+    spec = importlib.util.spec_from_file_location("org_vitals", script_path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["org_vitals"] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop("org_vitals", None)
+        return None
+    return module
+
+
+def _load_prs_json(prs_json_path: str | Path) -> list[dict[str, Any]]:
+    raw = json.loads(Path(prs_json_path).read_text(encoding="utf-8"))
+    if isinstance(raw, list):
+        return raw
+    if isinstance(raw, dict) and isinstance(raw.get("prs"), list):
+        return raw["prs"]
+    raise ValueError(f"Expected JSON list or {{'prs': [...]}} in {prs_json_path}")
+
+
+_NON_FRICTION_COUNT_KEYS: frozenset[str] = frozenset({
+    "emitted_alerts",
+    "suppressed_alerts",
+    "total",
+    "alerts_emitted",
+})
+
+
+def _count_friction_alerts(result: dict[str, Any]) -> int:
+    alerts = result.get("alerts")
+    if isinstance(alerts, list):
+        return len(alerts)
+    alarms = result.get("alarms")
+    if isinstance(alarms, list):
+        return len(alarms)
+    counts = result.get("counts")
+    if isinstance(counts, dict):
+        return sum(
+            int(v)
+            for k, v in counts.items()
+            if k not in _NON_FRICTION_COUNT_KEYS
+            and isinstance(v, (int, float))
+            and not isinstance(v, bool)
+        )
+    return len(result.get("red_pr_stalled") or []) + len(
+        result.get("green_pr_starved") or []
+    )
+
+
+def build_friction_radar_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="fractalpus.train_autopilot friction-radar",
+        description="Evaluate open PRs and ops state for friction radar alerts.",
+    )
+    parser.add_argument("--repo", default=None)
+    parser.add_argument("--repo-root", default=".")
+    parser.add_argument("--ops-dir", default=None)
+    parser.add_argument("--prs-json", default=None)
+    parser.add_argument("--red-pr-threshold", type=float, default=120.0)
+    parser.add_argument("--green-pr-threshold", type=float, default=300.0)
+    parser.add_argument("--emit-alerts", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--fail-on-friction", action="store_true")
+    parser.add_argument("--json", action="store_true")
+    return parser
+
+
+def run_friction_radar_cli(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for PR and org friction radar evaluation."""
+    parser = build_friction_radar_parser()
+    args = parser.parse_args(argv)
+    ops_dir = (
+        Path(args.ops_dir)
+        if args.ops_dir
+        else (Path(args.repo_root).resolve() / ".ops")
+    )
+    loaded_prs = _load_prs_json(args.prs_json) if args.prs_json else None
+
+    ov = _load_org_vitals(args.repo_root)
+    run_fn = getattr(ov, "run_friction_radar", None) if ov is not None else None
+    try:
+        if callable(run_fn):
+            sig = inspect.signature(run_fn)
+            candidate_kwargs: dict[str, Any] = {
+                "repo": args.repo,
+                "repo_root": args.repo_root,
+                "ops_dir": ops_dir,
+                "emit_alerts": bool(args.emit_alerts and not args.dry_run),
+                "dry_run": args.dry_run,
+                "fetch_live_prs": (loaded_prs is None),
+                "red_pr_threshold_s": args.red_pr_threshold,
+                "green_pr_threshold_s": args.green_pr_threshold,
+            }
+            if loaded_prs is not None:
+                candidate_kwargs["prs"] = loaded_prs
+            params = sig.parameters
+            accepts_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            call_kwargs = {
+                k: v
+                for k, v in candidate_kwargs.items()
+                if accepts_var_kw or k in params
+            }
+            result = run_fn(**call_kwargs)
+        else:
+            prs = (
+                loaded_prs
+                if loaded_prs is not None
+                else AutopilotEngine(
+                    repo=args.repo, friction_radar=True
+                ).fetch_candidate_prs()
+            )
+            result = evaluate_pr_friction_signals(
+                prs,
+                red_pr_threshold_s=args.red_pr_threshold,
+                green_pr_threshold_s=args.green_pr_threshold,
+                ops_dir=ops_dir,
+            )
+            if args.emit_alerts and not args.dry_run:
+                from fractalpus import train_state
+
+                emitted: list[dict[str, Any]] = []
+                for item in (*result["red_pr_stalled"], *result["green_pr_starved"]):
+                    dedup_key = (
+                        f"{item['friction_class']}:{item['pr_number']}"
+                        f":{item.get('head_sha', '')}"
+                    )
+                    emitted.append(
+                        train_state.append_friction_alert(
+                            ops_dir,
+                            item,
+                            dedup_key=dedup_key,
+                        )
+                    )
+                result["emitted_alerts"] = emitted
+    except RateLimitExceededError as exc:
+        print(
+            json.dumps(
+                {
+                    "error": str(exc),
+                    "exit_code": GH_RATE_LIMIT_EXIT_CODE,
+                    "attempts": exc.attempts,
+                },
+                indent=2,
+            ),
+            flush=True,
+        )
+        return GH_RATE_LIMIT_EXIT_CODE
+
+    total = _count_friction_alerts(result)
+    if args.json:
+        print(json.dumps(result, indent=2), flush=True)
+    else:
+        if isinstance(result.get("alerts"), list):
+            print(f"friction-radar: {total} alert(s)")
+            for alert in result["alerts"]:
+                if isinstance(alert, dict):
+                    fc = alert.get("friction_class") or alert.get("type") or "ALERT"
+                    pr_num = alert.get("pr_number")
+                    if pr_num is None:
+                        pr_num = alert.get("pr")
+                    suffix = f" PR #{pr_num}" if pr_num is not None else ""
+                    print(f"- {fc}{suffix}")
+        else:
+            red_items = result.get("red_pr_stalled") or []
+            green_items = result.get("green_pr_starved") or []
+            red_prs = [
+                f"#{i.get('pr_number', i.get('pr'))}"
+                for i in red_items
+                if isinstance(i, dict)
+            ]
+            green_prs = [
+                f"#{i.get('pr_number', i.get('pr'))}"
+                for i in green_items
+                if isinstance(i, dict)
+            ]
+            print(
+                f"friction-radar: {total} alert(s) "
+                f"(red_pr_stalled={len(red_items)}"
+                f"{' [' + ', '.join(red_prs) + ']' if red_prs else ''}, "
+                f"green_pr_starved={len(green_items)}"
+                f"{' [' + ', '.join(green_prs) + ']' if green_prs else ''})"
+            )
+
+    if args.dry_run:
+        return 0
+    if args.fail_on_friction and total > 0:
+        return 1
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="fractalpus.train_autopilot")
     parser.add_argument("--self-test", action="store_true", help="Run offline self-tests")
@@ -2148,6 +2537,21 @@ def main(argv: list[str] | None = None) -> int:
     p_stream.add_argument("--auto-rebase", action="store_true")
     p_stream.add_argument("--execute", action="store_true")
     p_stream.add_argument("--json", action="store_true")
+
+    p_fr = sub.add_parser(
+        "friction-radar",
+        help="Evaluate open PRs and ops state for friction radar alerts",
+    )
+    p_fr.add_argument("--repo", default=None)
+    p_fr.add_argument("--repo-root", default=".")
+    p_fr.add_argument("--ops-dir", default=None)
+    p_fr.add_argument("--prs-json", default=None)
+    p_fr.add_argument("--red-pr-threshold", type=float, default=120.0)
+    p_fr.add_argument("--green-pr-threshold", type=float, default=300.0)
+    p_fr.add_argument("--emit-alerts", action="store_true")
+    p_fr.add_argument("--dry-run", action="store_true")
+    p_fr.add_argument("--fail-on-friction", action="store_true")
+    p_fr.add_argument("--json", action="store_true")
 
     args = parser.parse_args(argv)
     if args.self_test:
@@ -2228,6 +2632,28 @@ def main(argv: list[str] | None = None) -> int:
         if args.json:
             fwd_stream.append("--json")
         return run_stream_cli(fwd_stream)
+
+    if args.command == "friction-radar":
+        fwd_fr: list[str] = []
+        if args.repo is not None:
+            fwd_fr.extend(["--repo", args.repo])
+        if args.repo_root is not None:
+            fwd_fr.extend(["--repo-root", args.repo_root])
+        if args.ops_dir is not None:
+            fwd_fr.extend(["--ops-dir", args.ops_dir])
+        if args.prs_json is not None:
+            fwd_fr.extend(["--prs-json", args.prs_json])
+        fwd_fr.extend(["--red-pr-threshold", str(args.red_pr_threshold)])
+        fwd_fr.extend(["--green-pr-threshold", str(args.green_pr_threshold)])
+        if args.emit_alerts:
+            fwd_fr.append("--emit-alerts")
+        if args.dry_run:
+            fwd_fr.append("--dry-run")
+        if args.fail_on_friction:
+            fwd_fr.append("--fail-on-friction")
+        if args.json:
+            fwd_fr.append("--json")
+        return run_friction_radar_cli(fwd_fr)
 
     parser.print_help()
     return 0

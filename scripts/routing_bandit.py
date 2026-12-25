@@ -45,9 +45,12 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fnmatch
+import importlib
+import importlib.util
 import json
 import math
 import os
+import random
 import re
 import sys
 import tempfile
@@ -121,6 +124,301 @@ def resolve_tier_model(tier: str, config: Mapping[str, Any] | None = None) -> st
     if isinstance(override, str) and override.strip():
         return override.strip()
     return DEFAULT_TIER_MODELS[normalized_tier]
+
+
+# ---------------------------------------------------------------------------
+# Clean module loader & config-driven model / ban helpers (zero sys.path edits)
+# ---------------------------------------------------------------------------
+
+_DEFAULT_UNIVERSAL_BANNED: tuple[str, ...] = (
+    "flash_lite",
+    "flash-lite",
+    "claude",
+    "anthropic",
+    "opus",
+    "sonnet",
+    "haiku",
+    "hydrogen",
+)
+_DEFAULT_CHILD_ONLY_BANNED: tuple[str, ...] = ("carbon", "neon-xhigh")
+
+
+def _load_module_clean(
+    module_name: str,
+    *,
+    base_dir: Path,
+    cache_name: str,
+) -> Any:
+    """Load a sibling or repo-local package module without mutating ``sys.path``.
+
+    Prefers ``base_dir`` over any installed wheel in ``site-packages`` when
+    the target file exists locally and its parent package is not yet loaded.
+    """
+    resolved_dir = base_dir.resolve()
+    target = resolved_dir / f"{module_name}.py"
+    existing = sys.modules.get(cache_name)
+    if existing is not None:
+        existing_file = getattr(existing, "__file__", None)
+        if not target.is_file() or not existing_file:
+            return existing
+        try:
+            if Path(existing_file).resolve().parent == resolved_dir:
+                return existing
+        except OSError:
+            return existing
+
+    if target.is_file() and "." in cache_name:
+        pkg_name = cache_name.rsplit(".", 1)[0]
+        if pkg_name not in sys.modules:
+            init_py = resolved_dir / "__init__.py"
+            if init_py.is_file():
+                pkg_spec = importlib.util.spec_from_file_location(
+                    pkg_name,
+                    init_py,
+                    submodule_search_locations=[str(resolved_dir)],
+                )
+                if pkg_spec is not None and pkg_spec.loader is not None:
+                    pkg_mod = importlib.util.module_from_spec(pkg_spec)
+                    sys.modules[pkg_name] = pkg_mod
+                    try:
+                        pkg_spec.loader.exec_module(pkg_mod)
+                    except BaseException:
+                        sys.modules.pop(pkg_name, None)
+                        raise
+                    try:
+                        return importlib.import_module(cache_name)
+                    except ImportError:
+                        pass
+
+    if not target.is_file():
+        return importlib.import_module(cache_name)
+
+    try:
+        from scripts._sibling_loader import (
+            load_sibling_module as _load_sibling_module,
+        )
+    except ImportError:
+        try:
+            from _sibling_loader import (  # type: ignore[no-redef]
+                load_sibling_module as _load_sibling_module,
+            )
+        except ImportError:
+            _sl_path = Path(__file__).resolve().parent / "_sibling_loader.py"
+            _sl_spec = importlib.util.spec_from_file_location("scripts._sibling_loader", _sl_path)
+            if _sl_spec is None or _sl_spec.loader is None:
+                raise ImportError(f"Unable to load _sibling_loader from {_sl_path}")
+            _sl_mod = importlib.util.module_from_spec(_sl_spec)
+            sys.modules.setdefault("scripts._sibling_loader", _sl_mod)
+            _sl_spec.loader.exec_module(_sl_mod)
+            _load_sibling_module = _sl_mod.load_sibling_module
+    return _load_sibling_module(
+        module_name,
+        base_dir=resolved_dir,
+        cache_name=cache_name,
+    )
+
+
+def _load_effective_config(config: Mapping[str, Any] | None) -> Mapping[str, Any]:
+    """Return ``config`` directly, or load via ``config_loader.load_config()``."""
+    if config is not None:
+        return config
+    try:
+        cfg_mod = _load_module_clean(
+            "config_loader",
+            base_dir=Path(__file__).resolve().parent,
+            cache_name="scripts.config_loader",
+        )
+        loader = getattr(cfg_mod, "load_config", None)
+        if callable(loader):
+            loaded = loader()
+            if isinstance(loaded, Mapping):
+                return loaded
+    except Exception:
+        pass
+    return {}
+
+
+def _resolve_model_alias_from_config(model_name: str, cfg: Mapping[str, Any]) -> str:
+    """Resolve ``models.aliases`` case-insensitively with cycle protection."""
+    raw = str(model_name or "").strip()
+    if not raw:
+        return raw
+    models_section = cfg.get("models")
+    if not isinstance(models_section, Mapping):
+        return raw
+    aliases = models_section.get("aliases")
+    if not isinstance(aliases, Mapping) or not aliases:
+        return raw
+    ci_map: dict[str, str] = {}
+    for k, v in aliases.items():
+        if isinstance(k, str) and isinstance(v, str):
+            ks = k.strip().lower()
+            vs = v.strip()
+            if ks and vs:
+                ci_map[ks] = vs
+    cur = raw
+    visited: set[str] = set()
+    while True:
+        low = cur.lower()
+        if low in visited:
+            return raw
+        visited.add(low)
+        nxt = ci_map.get(low)
+        if not nxt:
+            return cur
+        cur = nxt
+
+
+def _normalize_ban_str_list(raw: Any) -> list[str]:
+    """Normalize a list/tuple of substrings; never iterate characters of a string."""
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        cleaned = item.strip().lower()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+    return out
+
+
+def _resolve_ban_policy(
+    config: Mapping[str, Any] | None = None,
+    *,
+    is_child: bool = True,
+) -> dict[str, Any]:
+    """Compute effective ban substrings and allow overrides from config."""
+    cfg = _load_effective_config(config)
+    universal: list[str] = list(_DEFAULT_UNIVERSAL_BANNED)
+    child_only: list[str] = list(_DEFAULT_CHILD_ONLY_BANNED)
+    allow_global: set[str] = set()
+    allow_by_tier: dict[str, set[str]] = {}
+
+    banned_cfg = cfg.get("banned_models")
+    if isinstance(banned_cfg, (list, tuple)):
+        for sub in _normalize_ban_str_list(banned_cfg):
+            if sub not in universal:
+                universal.append(sub)
+    elif isinstance(banned_cfg, Mapping):
+        raw_mode = banned_cfg.get("mode", "merge")
+        mode = str(raw_mode or "merge").strip().lower() or "merge"
+        u_cfg = _normalize_ban_str_list(banned_cfg.get("universal_substrings"))
+        c_cfg = _normalize_ban_str_list(banned_cfg.get("child_only_substrings"))
+        if mode == "replace":
+            universal = list(u_cfg)
+            child_only = list(c_cfg)
+        else:
+            universal = list(dict.fromkeys(universal + u_cfg))
+            child_only = list(dict.fromkeys(child_only + c_cfg))
+
+        unban_all = set(_normalize_ban_str_list(banned_cfg.get("unban_substrings")))
+        if unban_all:
+            universal = [s for s in universal if s not in unban_all]
+            child_only = [s for s in child_only if s not in unban_all]
+
+        unban_child = set(_normalize_ban_str_list(banned_cfg.get("child_only_unban_substrings")))
+        if unban_child:
+            child_only = [s for s in child_only if s not in unban_child]
+
+        allow_raw = banned_cfg.get("allow_overrides")
+        if isinstance(allow_raw, (list, tuple)):
+            allow_global.update(_normalize_ban_str_list(allow_raw))
+        elif isinstance(allow_raw, Mapping):
+            for k, v in allow_raw.items():
+                tier_key = str(k).strip().lower()
+                entries = set(_normalize_ban_str_list(v))
+                if tier_key == "*":
+                    allow_global.update(entries)
+                elif tier_key:
+                    allow_by_tier.setdefault(tier_key, set()).update(entries)
+
+    effective_allow = set(allow_global)
+    if not is_child:
+        effective_allow.update(allow_by_tier.get("l0", set()))
+
+    substrings = tuple(dict.fromkeys(universal + (child_only if is_child else [])))
+    return {
+        "cfg": cfg,
+        "universal": tuple(universal),
+        "child_only": tuple(child_only),
+        "substrings": substrings,
+        "allow_set": effective_allow,
+    }
+
+
+def load_config_tier_models(
+    config: Mapping[str, Any] | None = None,
+    *,
+    is_child: bool = True,
+) -> dict[str, str]:
+    """Load tier-to-model mapping from ``config`` or ``config_loader.load_config()``."""
+    _ = is_child  # reserved for caller symmetry; ban checks happen in resolve_safe_tier_model
+    cfg = _load_effective_config(config)
+    models_section = cfg.get("models")
+    tier_models_section = cfg.get("tier_models")
+
+    resolved: dict[str, str] = {}
+    for tier in VALID_TIERS:
+        candidate: Any = None
+        if isinstance(models_section, Mapping) and tier in models_section:
+            candidate = models_section.get(tier)
+        if not (isinstance(candidate, str) and candidate.strip()):
+            if isinstance(tier_models_section, Mapping) and tier in tier_models_section:
+                candidate = tier_models_section.get(tier)
+        if not (isinstance(candidate, str) and candidate.strip()):
+            if tier in cfg:
+                candidate = cfg.get(tier)
+        if isinstance(candidate, str) and candidate.strip():
+            resolved[tier] = candidate.strip()
+        else:
+            resolved[tier] = DEFAULT_TIER_MODELS[tier]
+    return resolved
+
+
+def is_banned_model(
+    model_name: str,
+    config: Mapping[str, Any] | None = None,
+    *,
+    is_child: bool = True,
+) -> bool:
+    """Return True if ``model_name`` (or its configured alias) is banned."""
+    raw = str(model_name or "").strip()
+    if not raw:
+        return False
+    policy = _resolve_ban_policy(config, is_child=is_child)
+    canonical = _resolve_model_alias_from_config(raw, policy["cfg"])
+    raw_low = raw.lower()
+    canon_low = canonical.lower()
+    allow_set: set[str] = policy["allow_set"]
+    if raw_low in allow_set or canon_low in allow_set:
+        return False
+    candidates = (raw_low,) if canon_low == raw_low else (raw_low, canon_low)
+    for cand in candidates:
+        for sub in policy["substrings"]:
+            if sub and sub in cand:
+                return True
+    return False
+
+
+def resolve_safe_tier_model(
+    tier: str,
+    config: Mapping[str, Any] | None = None,
+    *,
+    is_child: bool = True,
+) -> str:
+    """Resolve ``tier`` via config and fail-closed raise ``ValueError`` if banned."""
+    normalized_tier = _validate_tier(tier)
+    tier_models = load_config_tier_models(config, is_child=is_child)
+    resolved = tier_models[normalized_tier]
+    if is_banned_model(resolved, config=config, is_child=is_child):
+        raise ValueError(
+            f"Resolved model {resolved!r} for tier {normalized_tier!r} is banned "
+            f"(is_child={is_child})."
+        )
+    return resolved
 
 
 # ---------------------------------------------------------------------------
@@ -660,6 +958,160 @@ def _feature_similarity(query: Mapping[str, Any], candidate: Mapping[str, Any]) 
     return max(0.05, min(1.0, score))
 
 
+_VALID_SAMPLING_MODES: frozenset[str] = frozenset({"deterministic", "thompson", "ucb"})
+_VALID_COMBO_ALGORITHMS: frozenset[str] = frozenset({"deterministic", "thompson", "ucb", "hybrid"})
+
+
+def _validate_decay_param(value: Any, name: str) -> float:
+    """Validate decay parameter strictly in ``(0.0, 1.0]``."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite float in (0.0, 1.0], got {type(value).__name__}")
+    fval = float(value)
+    if not math.isfinite(fval) or fval <= 0.0 or fval > 1.0:
+        raise ValueError(f"{name} must be in (0.0, 1.0], got {value!r}")
+    return fval
+
+
+def _sample_beta_stdlib(alpha: float, beta: float, rng: random.Random) -> float:
+    """Sample from ``Beta(alpha, beta)`` using pure-stdlib ``gammavariate``."""
+    a = max(1e-6, float(alpha))
+    b = max(1e-6, float(beta))
+    g1 = rng.gammavariate(a, 1.0)
+    g2 = rng.gammavariate(b, 1.0)
+    total = g1 + g2
+    if total <= 0.0 or not math.isfinite(total):
+        return a / (a + b)
+    return max(0.0, min(1.0, g1 / total))
+
+
+def _normalize_loose_tier(raw: Any) -> str | None:
+    """Normalize a loose tier/level string into ``VALID_TIERS`` or return ``None``."""
+    if not isinstance(raw, str):
+        return None
+    low = raw.strip().lower()
+    if low in _VALID_TIERS_SET:
+        return low
+    alias_map = {
+        "level0": "l0",
+        "level-0": "l0",
+        "0": "l0",
+        "level1": "l1",
+        "level-1": "l1",
+        "1": "l1",
+        "level2": "l2",
+        "level-2": "l2",
+        "2": "l2",
+        "level3": "l3",
+        "level-3": "l3",
+        "level_3": "l3",
+        "3": "l3",
+        "l3_subagent": "subagent",
+        "l3-subagent": "subagent",
+        "swarm": "worker",
+        "swarm_worker": "worker",
+        "specialist": "worker",
+    }
+    return alias_map.get(low)
+
+
+def _extract_outcome_pass(obj: Mapping[str, Any]) -> bool | None:
+    """Extract boolean pass outcome from a heterogeneous role_outcomes row."""
+    for key in ("pass_first_try", "passed", "success", "verified_pass"):
+        val = obj.get(key)
+        if isinstance(val, bool):
+            return val
+    reward = obj.get("reward")
+    if not isinstance(reward, bool) and isinstance(reward, (int, float)) and math.isfinite(float(reward)):
+        return float(reward) >= 0.5
+    status = obj.get("status")
+    if isinstance(status, str) and status.strip():
+        return status.strip().lower() in _TERMINAL_VERIFIED_STATUSES
+    return None
+
+
+def _read_role_outcome_observations(
+    role_outcomes_path: str | Path | None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Resiliently parse ``role_outcomes.jsonl`` into normalized observation dicts."""
+    if role_outcomes_path is None:
+        return [], 0
+    path = Path(role_outcomes_path)
+    if not path.is_file():
+        return [], 0
+
+    observations: list[dict[str, Any]] = []
+    skipped = 0
+    try:
+        with path.open("r", encoding="utf-8-sig", errors="replace") as handle:
+            for raw_line in handle:
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                try:
+                    decoded = json.loads(stripped, parse_constant=_reject_json_constant)
+                except (json.JSONDecodeError, ValueError, TypeError):
+                    skipped += 1
+                    continue
+                if not isinstance(decoded, dict):
+                    skipped += 1
+                    continue
+
+                tier = None
+                for tkey in ("model_tier", "tier", "level"):
+                    tier = _normalize_loose_tier(decoded.get(tkey))
+                    if tier is not None:
+                        break
+                passed = _extract_outcome_pass(decoded)
+                if tier is None or passed is None:
+                    skipped += 1
+                    continue
+
+                raw_steps = decoded.get("steps", decoded.get("coordination_overhead_steps", 0))
+                steps_val = _coerce_non_neg_float(raw_steps)
+                steps = steps_val if steps_val is not None else 0.0
+
+                raw_tokens = decoded.get("token_estimate", decoded.get("tokens", 0))
+                tokens_val = _coerce_non_neg_float(raw_tokens)
+                tokens = tokens_val if tokens_val is not None else 0.0
+
+                wave = _extract_str_field(decoded, "wave", "release_version")
+                raw_features = decoded.get("task_features")
+                if isinstance(raw_features, Mapping):
+                    try:
+                        features = _normalize_features(raw_features)
+                    except ValueError:
+                        features = _normalize_features({"domain": str(decoded.get("task_family") or "general")})
+                else:
+                    fam = _extract_str_field(decoded, "task_family", "domain") or "general"
+                    features = _normalize_features({"domain": fam})
+
+                role = _extract_str_field(decoded, "role", "role_id")
+                raw_overlays = decoded.get("overlay_ids")
+                if isinstance(raw_overlays, (list, tuple)):
+                    overlay_ids = tuple(str(x) for x in raw_overlays if str(x))
+                elif isinstance(raw_overlays, str) and raw_overlays.strip():
+                    overlay_ids = (raw_overlays.strip(),)
+                else:
+                    overlay_ids = ()
+
+                observations.append({
+                    "timestamp": _extract_str_field(decoded, "timestamp", "recorded_utc"),
+                    "task_features": features,
+                    "task_family": _extract_str_field(decoded, "task_family") or features["domain"],
+                    "model_tier": tier,
+                    "pass_first_try": passed,
+                    "steps": steps,
+                    "token_estimate": tokens,
+                    "wave": wave or None,
+                    "role": role,
+                    "overlay_ids": overlay_ids,
+                })
+    except OSError:
+        return [], skipped
+
+    return observations, skipped
+
+
 def recommend_tier(
     ledger_path: str | Path | None,
     task_features: Mapping[str, Any] | None,
@@ -667,18 +1119,50 @@ def recommend_tier(
     min_samples: int = 5,
     default_tier: str = "worker",
     use_jev: bool = False,
+    decay_gamma: float = 1.0,
+    release_decay: float = 0.85,
+    sampling_mode: str = "deterministic",
+    seed: int | None = None,
+    role_outcomes_path: str | Path | None = None,
+    config: Mapping[str, Any] | None = None,
+    is_child: bool = True,
 ) -> dict[str, Any]:
-    """Deterministically recommend a model tier in shadow mode.
+    """Recommend a model tier in shadow mode.
 
     Uses Beta-Binomial posterior scoring weighted by feature similarity with
     a bounded cost-efficiency adjustment and strict ``min_samples`` downgrade
     guard. Always returns ``shadow_mode: True``.
+
+    Preserves exact legacy behavior and return schema when called with
+    default ``decay_gamma=1.0``, ``sampling_mode="deterministic"``,
+    ``role_outcomes_path=None``, and ``config=None``.
     """
     validated_min_samples = _validate_non_negative_int(min_samples, "min_samples")
     fallback_tier = _validate_tier(default_tier)
     query_features = _normalize_features(task_features)
+    gamma = _validate_decay_param(decay_gamma, "decay_gamma")
+    rel_decay = _validate_decay_param(release_decay, "release_decay")
+    if not isinstance(sampling_mode, str):
+        raise ValueError(f"sampling_mode must be a str, got {type(sampling_mode).__name__}")
+    norm_sampling = sampling_mode.strip().lower()
+    if norm_sampling not in _VALID_SAMPLING_MODES:
+        allowed = ", ".join(sorted(_VALID_SAMPLING_MODES))
+        raise ValueError(f"Unknown sampling_mode {sampling_mode!r}; expected one of: {allowed}")
+
+    legacy_mode = (
+        gamma == 1.0
+        and norm_sampling == "deterministic"
+        and role_outcomes_path is None
+        and config is None
+    )
 
     records, _skipped, _exists = read_ledger(ledger_path)
+    role_obs: list[dict[str, Any]] = []
+    if role_outcomes_path is not None:
+        role_obs, _role_skipped = _read_role_outcome_observations(role_outcomes_path)
+    all_records: list[dict[str, Any]] = list(records)
+    if role_obs:
+        all_records.extend(role_obs)
 
     stats: dict[str, dict[str, float]] = {}
     for tier in VALID_TIERS:
@@ -691,17 +1175,46 @@ def recommend_tier(
             "w_tokens": 0.0,
         }
 
-    for rec in records:
+    apply_decay = gamma < 1.0
+    prev_wave: str | None = None
+    for rec in all_records:
         tier = rec["model_tier"]
+        if apply_decay:
+            cur_wave = _extract_str_field(rec, "wave", "release_version")
+            if cur_wave and prev_wave and cur_wave != prev_wave:
+                for t_entry in stats.values():
+                    t_entry["w_total"] *= rel_decay
+                    t_entry["w_pass"] *= rel_decay
+                    t_entry["w_steps"] *= rel_decay
+                    t_entry["w_tokens"] *= rel_decay
+            if cur_wave:
+                prev_wave = cur_wave
+
         weight = _feature_similarity(query_features, rec["task_features"])
         entry = stats[tier]
+        if apply_decay:
+            entry["w_total"] *= gamma
+            entry["w_pass"] *= gamma
+            entry["w_steps"] *= gamma
+            entry["w_tokens"] *= gamma
         entry["count"] += 1.0
         entry["w_total"] += weight
-        entry["w_steps"] += weight * rec["steps"]
-        entry["w_tokens"] += weight * rec["token_estimate"]
+        entry["w_steps"] += weight * float(rec["steps"])
+        entry["w_tokens"] += weight * float(rec["token_estimate"])
         if rec["pass_first_try"]:
             entry["pass_count"] += 1.0
             entry["w_pass"] += weight
+
+    tier_models_map: dict[str, str] | None = None
+    banned_tiers: set[str] = set()
+    if config is not None:
+        tier_models_map = load_config_tier_models(config, is_child=is_child)
+        for tier in VALID_TIERS:
+            if is_banned_model(tier_models_map[tier], config=config, is_child=is_child):
+                banned_tiers.add(tier)
+
+    rng = random.Random(seed) if norm_sampling == "thompson" else None
+    total_w_all = max(1.0, sum(stats[t]["w_total"] for t in VALID_TIERS))
 
     tier_scores: dict[str, dict[str, Any]] = {}
     eligible: list[tuple[float, int, int, str]] = []
@@ -723,34 +1236,71 @@ def recommend_tier(
         rank_penalty = _TIER_COST_RANK[tier] * 0.002
         adjusted_score = posterior_mean - step_penalty - token_penalty - rank_penalty
 
-        tier_scores[tier] = {
+        if norm_sampling == "thompson" and rng is not None:
+            alpha_post = _PRIOR_ALPHA + w_pass
+            beta_post = _PRIOR_BETA + max(0.0, w_total - w_pass)
+            sampled_val = _sample_beta_stdlib(alpha_post, beta_post, rng)
+            selection_score = sampled_val - step_penalty - token_penalty - rank_penalty
+        elif norm_sampling == "ucb":
+            ucb_bonus = min(0.35, 0.5 * math.sqrt(math.log(total_w_all + 1.0) / (w_total + 1.0)))
+            selection_score = posterior_mean + ucb_bonus - step_penalty - token_penalty - rank_penalty
+        else:
+            selection_score = adjusted_score
+
+        is_banned = tier in banned_tiers
+        is_eligible = (count >= validated_min_samples) and (not is_banned)
+
+        info: dict[str, Any] = {
             "count": count,
             "weighted_count": round(w_total, 4),
             "posterior_pass_rate": round(posterior_mean, 4),
             "avg_steps": round(avg_steps, 2),
             "avg_token_estimate": round(avg_tokens, 2),
             "adjusted_score": round(adjusted_score, 4),
-            "eligible": count >= validated_min_samples,
+            "eligible": is_eligible,
         }
+        if not legacy_mode:
+            info["sampling_score"] = round(selection_score, 4)
+            if config is not None and tier_models_map is not None:
+                info["resolved_model"] = tier_models_map[tier]
+                info["banned"] = is_banned
 
-        if count >= validated_min_samples:
-            # Sort key: highest adjusted_score, then lowest cost rank, then VALID_TIERS order.
-            eligible.append((adjusted_score, -_TIER_COST_RANK[tier], -idx, tier))
+        tier_scores[tier] = info
 
-    total_samples = len(records)
+        if is_eligible:
+            # Sort key: highest selection_score, then lowest cost rank, then VALID_TIERS order.
+            eligible.append((selection_score, -_TIER_COST_RANK[tier], -idx, tier))
+
+    total_samples = len(all_records)
     if not eligible:
+        effective_fallback = fallback_tier
+        if config is not None and effective_fallback in banned_tiers:
+            safe_tiers = [
+                t for t in sorted(VALID_TIERS, key=lambda name: _TIER_COST_RANK[name])
+                if t not in banned_tiers
+            ]
+            if not safe_tiers:
+                raise ValueError("All routing tiers are banned by configuration.")
+            effective_fallback = safe_tiers[0]
+
         confidence = round(min(0.25, 0.05 * total_samples), 4)
         result: dict[str, Any] = {
-            "recommended_tier": fallback_tier,
+            "recommended_tier": effective_fallback,
             "confidence": confidence,
             "sample_count": total_samples,
             "shadow_mode": True,
             "tier_scores": tier_scores,
             "reason": (
                 f"Insufficient empirical evidence: no tier has >= {validated_min_samples} samples "
-                f"(total_samples={total_samples}); keeping fallback tier '{fallback_tier}'."
+                f"(total_samples={total_samples}); keeping fallback tier '{effective_fallback}'."
             ),
         }
+        if not legacy_mode:
+            result["sampling_mode"] = norm_sampling
+            result["decay_gamma"] = gamma
+            result["release_decay"] = rel_decay
+            if role_outcomes_path is not None:
+                result["role_outcomes_count"] = len(role_obs)
         if use_jev:
             result["jev_shadow"] = _maybe_run_jev_shadow(
                 "recommend",
@@ -772,18 +1322,33 @@ def recommend_tier(
         4,
     )
 
+    if legacy_mode:
+        reason = (
+            f"Selected '{best_tier}' deterministically from {best_info['count']} samples "
+            f"(>= min_samples={validated_min_samples}, posterior_pass_rate={best_info['posterior_pass_rate']:.4f}, "
+            f"adjusted_score={best_info['adjusted_score']:.4f})."
+        )
+    else:
+        reason = (
+            f"Selected '{best_tier}' via {norm_sampling} from {best_info['count']} samples "
+            f"(>= min_samples={validated_min_samples}, posterior_pass_rate={best_info['posterior_pass_rate']:.4f}, "
+            f"adjusted_score={best_info['adjusted_score']:.4f}, decay_gamma={gamma})."
+        )
+
     result = {
         "recommended_tier": best_tier,
         "confidence": confidence,
         "sample_count": total_samples,
         "shadow_mode": True,
         "tier_scores": tier_scores,
-        "reason": (
-            f"Selected '{best_tier}' deterministically from {best_info['count']} samples "
-            f"(>= min_samples={validated_min_samples}, posterior_pass_rate={best_info['posterior_pass_rate']:.4f}, "
-            f"adjusted_score={best_info['adjusted_score']:.4f})."
-        ),
+        "reason": reason,
     }
+    if not legacy_mode:
+        result["sampling_mode"] = norm_sampling
+        result["decay_gamma"] = gamma
+        result["release_decay"] = rel_decay
+        if role_outcomes_path is not None:
+            result["role_outcomes_count"] = len(role_obs)
     if use_jev:
         result["jev_shadow"] = _maybe_run_jev_shadow(
             "recommend",
@@ -1265,35 +1830,12 @@ def get_discounted_linucb_kernel(
     arms: Sequence[Any] | None = None,
 ) -> Any:
     """Lazily construct a ``fractalpus.routing_economy.DiscountedLinUCB`` kernel."""
-    try:
-        from fractalpus.routing_economy import DiscountedLinUCB
-    except ImportError:
-        try:
-            from scripts._sibling_loader import (
-                load_sibling_module as _load_sibling_module,
-            )
-        except ImportError:
-            try:
-                from _sibling_loader import (  # type: ignore[no-redef]
-                    load_sibling_module as _load_sibling_module,
-                )
-            except ImportError:
-                import importlib.util
-
-                _sl_path = Path(__file__).resolve().parent / "_sibling_loader.py"
-                _sl_spec = importlib.util.spec_from_file_location("scripts._sibling_loader", _sl_path)
-                if _sl_spec is None or _sl_spec.loader is None:
-                    raise ImportError(f"Unable to load _sibling_loader from {_sl_path}")
-                _sl_mod = importlib.util.module_from_spec(_sl_spec)
-                sys.modules.setdefault("scripts._sibling_loader", _sl_mod)
-                _sl_spec.loader.exec_module(_sl_mod)
-                _load_sibling_module = _sl_mod.load_sibling_module
-        _routing_economy_mod = _load_sibling_module(
-            "routing_economy",
-            base_dir=Path(__file__).resolve().parents[1] / "fractalpus",
-            cache_name="fractalpus.routing_economy",
-        )
-        DiscountedLinUCB = _routing_economy_mod.DiscountedLinUCB
+    _routing_economy_mod = _load_module_clean(
+        "routing_economy",
+        base_dir=Path(__file__).resolve().parents[1] / "fractalpus",
+        cache_name="fractalpus.routing_economy",
+    )
+    DiscountedLinUCB = _routing_economy_mod.DiscountedLinUCB
     return DiscountedLinUCB(
         dim=dim,
         alpha=alpha,
@@ -2047,6 +2589,473 @@ def harvest_ops_outcomes(runs_root: str | Path, ledger_path: str | Path) -> dict
 
 
 # ---------------------------------------------------------------------------
+# 4c. Specialization Triple Ranking (role x overlay x model_tier)
+# ---------------------------------------------------------------------------
+
+_WORD_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+def _extract_overlay_ids_tuple(raw: Any) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        val = raw.strip()
+        return (val,) if val else ()
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        return tuple(str(x).strip() for x in raw if str(x).strip())
+    text = str(raw).strip()
+    return (text,) if text else ()
+
+
+def _local_triple_fit_score(
+    task_text: str,
+    task_family: str,
+    candidate: Mapping[str, Any],
+) -> float:
+    """Lightweight deterministic lexical fit score in ``[0.1, 1.0]``."""
+    query_tokens = {
+        tok for tok in _WORD_TOKEN_RE.findall(f"{task_text} {task_family}".lower())
+        if len(tok) >= 2
+    }
+    if not query_tokens:
+        return 0.5
+    parts: list[str] = [str(candidate.get("role", ""))]
+    parts.extend(_extract_overlay_ids_tuple(candidate.get("overlay_ids")))
+    for key in ("description", "domain", "task_family"):
+        val = candidate.get(key)
+        if isinstance(val, str) and val:
+            parts.append(val)
+    tags = candidate.get("tags")
+    if isinstance(tags, (list, tuple)):
+        parts.extend(str(t) for t in tags)
+    cand_tokens = {
+        tok for tok in _WORD_TOKEN_RE.findall(" ".join(parts).lower())
+        if len(tok) >= 2
+    }
+    if not cand_tokens:
+        return 0.5
+    overlap = len(query_tokens & cand_tokens)
+    if overlap == 0:
+        return 0.35
+    return min(1.0, 0.35 + 0.65 * (overlap / max(1, min(len(query_tokens), len(cand_tokens)))))
+
+
+def _rank_triples_local_fallback(
+    *,
+    normalized_features: Mapping[str, Any],
+    effective_family: str,
+    candidates: Sequence[Mapping[str, Any]],
+    task_text: str,
+    normalized_tiers: Sequence[str],
+    ledger_records: Sequence[Mapping[str, Any]],
+    role_obs: Sequence[Mapping[str, Any]],
+    algorithm: str,
+    decay_gamma: float,
+    release_decay: float,
+    seed: int | None,
+    config: Mapping[str, Any] | None,
+    is_child: bool,
+) -> list[dict[str, Any]]:
+    """Pure-stdlib Beta-Binomial + ban-enforced triple scorer fallback."""
+    tier_models = load_config_tier_models(config, is_child=is_child)
+    rng = random.Random(seed)
+
+    # Track decayed posteriors at both (role, overlay_ids, tier) and (tier,) levels.
+    triple_stats: dict[tuple[str, tuple[str, ...], str], dict[str, float]] = {}
+    tier_stats: dict[str, dict[str, float]] = {
+        t: {"n": 0.0, "eff_n": 0.0, "w_pass": 0.0} for t in VALID_TIERS
+    }
+
+    combined_obs: list[dict[str, Any]] = []
+    for rec in ledger_records:
+        combined_obs.append({
+            "role": str(rec.get("role") or ""),
+            "overlay_ids": _extract_overlay_ids_tuple(rec.get("overlay_ids")),
+            "model_tier": str(rec["model_tier"]),
+            "pass_first_try": bool(rec["pass_first_try"]),
+            "wave": _extract_str_field(rec, "wave", "release_version"),
+            "task_features": rec.get("task_features") or {},
+        })
+    for obs in role_obs:
+        combined_obs.append({
+            "role": str(obs.get("role") or ""),
+            "overlay_ids": _extract_overlay_ids_tuple(obs.get("overlay_ids")),
+            "model_tier": str(obs["model_tier"]),
+            "pass_first_try": bool(obs["pass_first_try"]),
+            "wave": _extract_str_field(obs, "wave", "release_version"),
+            "task_features": obs.get("task_features") or {},
+        })
+
+    prev_wave: str | None = None
+    for obs in combined_obs:
+        cur_wave = str(obs["wave"] or "").strip()
+        if decay_gamma < 1.0 and cur_wave and prev_wave and cur_wave != prev_wave:
+            for st in tier_stats.values():
+                st["eff_n"] *= release_decay
+                st["w_pass"] *= release_decay
+            for st in triple_stats.values():
+                st["eff_n"] *= release_decay
+                st["w_pass"] *= release_decay
+        if cur_wave:
+            prev_wave = cur_wave
+
+        tier = obs["model_tier"]
+        if tier not in tier_stats:
+            continue
+        weight = _feature_similarity(normalized_features, obs["task_features"])
+        passed_w = weight if obs["pass_first_try"] else 0.0
+
+        ts = tier_stats[tier]
+        if decay_gamma < 1.0:
+            ts["eff_n"] *= decay_gamma
+            ts["w_pass"] *= decay_gamma
+        ts["n"] += 1.0
+        ts["eff_n"] += weight
+        ts["w_pass"] += passed_w
+
+        role = obs["role"]
+        overlays = obs["overlay_ids"]
+        if role:
+            tkey = (role, overlays, tier)
+            st = triple_stats.setdefault(tkey, {"n": 0.0, "eff_n": 0.0, "w_pass": 0.0})
+            if decay_gamma < 1.0:
+                st["eff_n"] *= decay_gamma
+                st["w_pass"] *= decay_gamma
+            st["n"] += 1.0
+            st["eff_n"] += weight
+            st["w_pass"] += passed_w
+
+    total_eff = max(1.0, sum(st["eff_n"] for st in tier_stats.values()))
+    ranked: list[dict[str, Any]] = []
+
+    for cand in candidates:
+        if not isinstance(cand, Mapping):
+            continue
+        role = str(cand.get("role") or "").strip()
+        if not role:
+            continue
+        overlays = _extract_overlay_ids_tuple(cand.get("overlay_ids"))
+        fit_score = _local_triple_fit_score(task_text, effective_family, cand)
+        cand_model_override = str(cand.get("model") or "").strip()
+
+        for tier in normalized_tiers:
+            resolved_model = cand_model_override or tier_models[tier]
+            eligible = True
+            reject_reason = ""
+
+            if is_banned_model(resolved_model, config=config, is_child=is_child):
+                eligible = False
+                reject_reason = f"banned_model:{resolved_model}"
+            elif is_banned_model(tier, config=config, is_child=is_child):
+                eligible = False
+                reject_reason = f"banned_tier:{tier}"
+
+            st_exact = triple_stats.get((role, overlays, tier))
+            st_tier = tier_stats.get(tier, {"n": 0.0, "eff_n": 0.0, "w_pass": 0.0})
+            if st_exact is not None and st_exact["eff_n"] > 0.0:
+                n_obs = int(st_exact["n"])
+                eff_n = st_exact["eff_n"]
+                w_pass = st_exact["w_pass"]
+            else:
+                n_obs = int(st_tier["n"])
+                eff_n = st_tier["eff_n"]
+                w_pass = st_tier["w_pass"]
+
+            alpha_post = _PRIOR_ALPHA + w_pass
+            beta_post = _PRIOR_BETA + max(0.0, eff_n - w_pass)
+            posterior_mean = alpha_post / (alpha_post + beta_post)
+            epistemic_unc = min(1.0, 1.0 / math.sqrt(eff_n + 1.0))
+            thompson_val = _sample_beta_stdlib(alpha_post, beta_post, rng)
+            ucb_bonus = min(0.35, 0.5 * math.sqrt(math.log(total_eff + 1.0) / (eff_n + 1.0)))
+            ucb_val = min(1.0, posterior_mean + ucb_bonus)
+
+            rank_penalty = _TIER_COST_RANK[tier] * 0.01
+            if algorithm == "thompson":
+                base_score = 0.60 * thompson_val + 0.40 * fit_score
+            elif algorithm == "ucb":
+                base_score = 0.60 * ucb_val + 0.40 * fit_score
+            elif algorithm == "hybrid":
+                base_score = 0.30 * thompson_val + 0.30 * ucb_val + 0.40 * fit_score
+            else:
+                base_score = 0.60 * posterior_mean + 0.40 * fit_score
+
+            score = max(0.0, min(1.0, base_score - rank_penalty)) if eligible else 0.0
+            ranked.append({
+                "role": role,
+                "overlay_ids": list(overlays),
+                "model_tier": tier,
+                "resolved_model": resolved_model,
+                "task_family": effective_family,
+                "score": round(score, 6),
+                "thompson_sample": round(thompson_val, 6),
+                "ucb_score": round(ucb_val, 6),
+                "posterior_mean": round(posterior_mean, 6),
+                "epistemic_uncertainty": round(epistemic_unc, 6),
+                "expected_cost_usd": 0.0,
+                "cost_provenance": "unmeasured",
+                "n_observations": n_obs,
+                "effective_n": round(eff_n, 4),
+                "eligible": eligible,
+                "reject_reason": reject_reason,
+                "rationale": (
+                    f"local_fallback({algorithm}): fit={fit_score:.3f}, "
+                    f"post={posterior_mean:.3f}, n={n_obs}, tier={tier}"
+                    + (f", rejected={reject_reason}" if reject_reason else "")
+                ),
+            })
+
+    ranked.sort(
+        key=lambda row: (
+            0 if row["eligible"] else 1,
+            -float(row["score"]),
+            _TIER_COST_RANK.get(row["model_tier"], 99),
+            row["role"],
+            tuple(row["overlay_ids"]),
+        )
+    )
+    return ranked
+
+
+def rank_specialization_triples(
+    task_features: Mapping[str, Any] | None,
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    ledger_path: str | Path | None = None,
+    role_outcomes_path: str | Path | None = None,
+    task_text: str = "",
+    task_family: str = "",
+    model_tiers: Sequence[str] = ("worker", "l3", "l2"),
+    algorithm: str = "thompson",
+    decay_gamma: float = 0.96,
+    release_decay: float = 0.85,
+    seed: int | None = 42,
+    config: Mapping[str, Any] | None = None,
+    is_child: bool = True,
+) -> dict[str, Any]:
+    """Rank ``(role, overlay_ids, model_tier)`` specialization triples in shadow mode.
+
+    Fuses ``routing_ledger.jsonl`` and ``role_outcomes.jsonl`` via
+    ``fractalpus.specialization_selector`` and ``fractalpus.routing_economy``
+    when available, falling back cleanly to a pure-stdlib Beta-Binomial +
+    ban-enforced scorer if Wave 7 sibling symbols are unavailable.
+    """
+    if isinstance(candidates, (str, bytes)) or not isinstance(candidates, Sequence):
+        raise ValueError("candidates must be a sequence of candidate mappings")
+    gamma = _validate_decay_param(decay_gamma, "decay_gamma")
+    rel_decay = _validate_decay_param(release_decay, "release_decay")
+    if not isinstance(algorithm, str):
+        raise ValueError(f"algorithm must be a str, got {type(algorithm).__name__}")
+    norm_algo = algorithm.strip().lower()
+    if norm_algo not in _VALID_COMBO_ALGORITHMS:
+        allowed = ", ".join(sorted(_VALID_COMBO_ALGORITHMS))
+        raise ValueError(f"Unknown algorithm {algorithm!r}; expected one of: {allowed}")
+
+    normalized_features = _normalize_features(task_features)
+    effective_family = str(task_family or normalized_features.get("domain") or "general").strip() or "general"
+    normalized_tiers = tuple(_validate_tier(t) for t in model_tiers)
+
+    fractalpus_dir = Path(__file__).resolve().parents[1] / "fractalpus"
+    spec_mod: Any = None
+    econ_mod: Any = None
+    try:
+        spec_mod = _load_module_clean(
+            "specialization_selector",
+            base_dir=fractalpus_dir,
+            cache_name="fractalpus.specialization_selector",
+        )
+    except Exception:
+        spec_mod = None
+    try:
+        econ_mod = _load_module_clean(
+            "routing_economy",
+            base_dir=fractalpus_dir,
+            cache_name="fractalpus.routing_economy",
+        )
+    except Exception:
+        econ_mod = None
+
+    bandit_cls = getattr(spec_mod, "ContextualSpecializationBandit", None) if spec_mod is not None else None
+    rank_fn = getattr(spec_mod, "rank_role_overlay_tier_combos", None) if spec_mod is not None else None
+    econ_cls = getattr(econ_mod, "RoutingEconomy", None) if econ_mod is not None else None
+    build_arms_fn = getattr(econ_mod, "build_config_driven_arms", None) if econ_mod is not None else None
+
+    ingest_counts: dict[str, int] = {"ledger_ingested": 0, "role_outcomes_ingested": 0}
+    ranked: list[dict[str, Any]] | None = None
+    fusion_backend = "local_beta_binomial_fallback"
+
+    if callable(bandit_cls) and callable(rank_fn):
+        try:
+            bandit_algo = norm_algo if norm_algo in ("thompson", "ucb") else "thompson"
+            bandit = bandit_cls(
+                decay_gamma=gamma,
+                release_decay=rel_decay,
+                algorithm=bandit_algo,
+                seed=seed,
+                config=config,
+                is_child=is_child,
+            )
+            if ledger_path is not None and Path(ledger_path).is_file():
+                res = bandit.ingest_routing_ledger_jsonl(ledger_path)
+                if isinstance(res, Mapping):
+                    ingest_counts["ledger_ingested"] = int(
+                        res.get("ingested", res.get("loaded", res.get("rows", 0))) or 0
+                    )
+                if ingest_counts["ledger_ingested"] == 0:
+                    ledger_records, _skipped, _exists = read_ledger(ledger_path)
+                    fallback_ingested = 0
+                    for rec in ledger_records:
+                        bandit.observe(
+                            role=str(rec.get("role") or "builder"),
+                            reward=1.0 if rec["pass_first_try"] else 0.0,
+                            model_tier=rec["model_tier"],
+                            task_family=str(rec["task_features"].get("domain") or effective_family),
+                            release_version=rec.get("wave") or None,
+                        )
+                        fallback_ingested += 1
+                    ingest_counts["ledger_ingested"] = fallback_ingested
+            if role_outcomes_path is not None and Path(role_outcomes_path).is_file():
+                res = bandit.ingest_role_outcomes_jsonl(role_outcomes_path)
+                if isinstance(res, Mapping):
+                    ingest_counts["role_outcomes_ingested"] = int(
+                        res.get("ingested", res.get("loaded", res.get("rows", 0))) or 0
+                    )
+
+            combos = rank_fn(
+                task_text,
+                effective_family,
+                candidates,
+                model_tiers=normalized_tiers,
+                bandit=bandit,
+                config=config,
+                is_child=is_child,
+                algorithm=bandit_algo,
+            )
+            converted: list[dict[str, Any]] = []
+            for combo in combos:
+                row = combo.to_dict() if hasattr(combo, "to_dict") else dict(combo)
+                resolved_model = str(row.get("resolved_model") or "")
+                if resolved_model and is_banned_model(resolved_model, config=config, is_child=is_child):
+                    row["eligible"] = False
+                    if not row.get("reject_reason"):
+                        row["reject_reason"] = f"banned_model:{resolved_model}"
+                converted.append(row)
+
+            econ_used = False
+            if callable(econ_cls) and callable(build_arms_fn):
+                try:
+                    arms = build_arms_fn(config=config, is_child=is_child)
+                    econ = econ_cls(arms=arms)
+                    if ledger_path is not None and Path(ledger_path).is_file():
+                        econ_ingest = getattr(econ, "ingest_ledger_and_outcomes", None)
+                        if callable(econ_ingest):
+                            econ_ingest(ledger_path, role_outcomes_path=role_outcomes_path)
+                    econ_rank_fn = getattr(econ, "rank_role_overlay_tier", None)
+                    if callable(econ_rank_fn):
+                        econ_algo = "hybrid" if norm_algo == "hybrid" else bandit_algo
+                        econ_rows = econ_rank_fn(
+                            normalized_features,
+                            candidates,
+                            bandit=bandit,
+                            is_child=is_child,
+                            model_tiers=normalized_tiers,
+                            algorithm=econ_algo,
+                            config=config,
+                        )
+                        econ_by_key: dict[tuple[str, tuple[str, ...], str], Mapping[str, Any]] = {}
+                        for er in econ_rows:
+                            if not isinstance(er, Mapping):
+                                continue
+                            ekey = (
+                                str(er.get("role") or "").strip(),
+                                _extract_overlay_ids_tuple(er.get("overlay_ids")),
+                                str(er.get("model_tier") or "").strip().lower(),
+                            )
+                            econ_by_key[ekey] = er
+                        for row in converted:
+                            if not row.get("eligible"):
+                                continue
+                            rkey = (
+                                str(row.get("role") or "").strip(),
+                                _extract_overlay_ids_tuple(row.get("overlay_ids")),
+                                str(row.get("model_tier") or "").strip().lower(),
+                            )
+                            erow = econ_by_key.get(rkey)
+                            if erow is None:
+                                continue
+                            econ_used = True
+                            base_sc = float(row.get("score", 0.0))
+                            econ_util = float(erow.get("joint_utility", base_sc))
+                            row["score"] = round(max(0.0, min(1.0, 0.5 * base_sc + 0.5 * econ_util)), 6)
+                            row["linucb_score"] = round(float(erow.get("linucb_score", 0.0)), 6)
+                            row["joint_utility"] = round(econ_util, 6)
+                            row["arm_id"] = str(erow.get("arm_id") or "")
+                            if row.get("cost_provenance") in ("", "unmeasured") and erow.get("cost_provenance"):
+                                row["cost_provenance"] = str(erow["cost_provenance"])
+                            if erow.get("expected_cost") is not None:
+                                row["expected_cost_usd"] = round(float(erow["expected_cost"]), 6)
+                        if econ_used:
+                            converted.sort(
+                                key=lambda item: (
+                                    0 if item.get("eligible") else 1,
+                                    -float(item.get("score", 0.0)),
+                                    _TIER_COST_RANK.get(str(item.get("model_tier") or ""), 99),
+                                    str(item.get("role") or ""),
+                                    _extract_overlay_ids_tuple(item.get("overlay_ids")),
+                                )
+                            )
+                except Exception:
+                    econ_used = False
+
+            ranked = converted
+            fusion_backend = (
+                "specialization_selector+routing_economy"
+                if econ_used
+                else "specialization_selector"
+            )
+        except Exception:
+            ranked = None
+
+    if ranked is None:
+        ledger_records, _skipped, _exists = read_ledger(ledger_path) if ledger_path is not None else ([], 0, False)
+        role_obs, _role_skipped = _read_role_outcome_observations(role_outcomes_path)
+        ingest_counts = {
+            "ledger_ingested": len(ledger_records),
+            "role_outcomes_ingested": len(role_obs),
+        }
+        ranked = _rank_triples_local_fallback(
+            normalized_features=normalized_features,
+            effective_family=effective_family,
+            candidates=candidates,
+            task_text=task_text,
+            normalized_tiers=normalized_tiers,
+            ledger_records=ledger_records,
+            role_obs=role_obs,
+            algorithm=norm_algo,
+            decay_gamma=gamma,
+            release_decay=rel_decay,
+            seed=seed,
+            config=config,
+            is_child=is_child,
+        )
+        fusion_backend = "local_beta_binomial_fallback"
+
+    recommended = next((row for row in ranked if row.get("eligible")), None)
+    return {
+        "task_family": effective_family,
+        "task_features": dict(normalized_features),
+        "algorithm": norm_algo,
+        "decay_gamma": gamma,
+        "release_decay": rel_decay,
+        "seed": seed,
+        "shadow_mode": True,
+        "fusion_backend": fusion_backend,
+        "ingest_counts": ingest_counts,
+        "recommended": recommended,
+        "ranked": ranked,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Built-in self-test
 # ---------------------------------------------------------------------------
 
@@ -2183,7 +3192,151 @@ def _run_self_test() -> int:
             h_rows, h_skip, _ = read_dispatch_outcomes(shadow_ledger)
             assert h_skip == 0 and len(h_rows) == 1 and h_rows[0]["steps"] == 15
 
-        print("PASS: routing_bandit self-test succeeded (ledger, router, risk gate, summary, harvester).")
+            # Config-driven tier models & ban enforcement (universal, child-only, replace, unban, allow_overrides)
+            assert is_banned_model("gemini-hydrogen-test", config={}, is_child=True) is True
+            assert is_banned_model("gemini-hydrogen-test", config={}, is_child=False) is True
+            assert is_banned_model("gemini-carbon-test", config={}, is_child=True) is True
+            assert is_banned_model("gemini-carbon-test", config={}, is_child=False) is False
+            replace_cfg = {
+                "models": {
+                    "worker": "custom-safe-worker",
+                    "l2": "hydrogen-forbidden",
+                    "l0": "carbon-l0-model",
+                    "aliases": {"fast_alias": "flash-lite-hidden"},
+                },
+                "banned_models": {
+                    "mode": "merge",
+                    "universal_substrings": ["custom-ban"],
+                    "unban_substrings": [],
+                    "child_only_unban_substrings": [],
+                    "allow_overrides": {"l0": ["carbon-l0-model"]},
+                },
+            }
+            tm = load_config_tier_models(replace_cfg, is_child=True)
+            assert tm["worker"] == "custom-safe-worker"
+            assert resolve_safe_tier_model("worker", config=replace_cfg, is_child=True) == "custom-safe-worker"
+            assert is_banned_model("fast_alias", config=replace_cfg, is_child=True) is True
+            assert is_banned_model("custom-ban-v1", config=replace_cfg, is_child=False) is True
+            assert is_banned_model("carbon-l0-model", config=replace_cfg, is_child=False) is False
+            raised_banned = False
+            try:
+                resolve_safe_tier_model("l2", config=replace_cfg, is_child=True)
+            except ValueError:
+                raised_banned = True
+            assert raised_banned is True
+
+            rep_mode_cfg = {
+                "banned_models": {
+                    "mode": "replace",
+                    "universal_substrings": ["only-this"],
+                    "child_only_substrings": ["child-only-x"],
+                    "unban_substrings": ["only-this"],
+                    "child_only_unban_substrings": ["child-only-x"],
+                    "allow_overrides": ["exempt-model"],
+                }
+            }
+            assert is_banned_model("only-this-1", config=rep_mode_cfg, is_child=True) is False
+            assert is_banned_model("child-only-x-1", config=rep_mode_cfg, is_child=True) is False
+            assert is_banned_model("exempt-model", config=rep_mode_cfg, is_child=True) is False
+
+            # Non-stationary decay, wave release_decay, role_outcomes, Thompson/UCB, banned-tier filter
+            wave_ledger = Path(tmp) / "wave_ledger.jsonl"
+            for _ in range(5):
+                record_outcome(
+                    wave_ledger,
+                    task_features={"domain": "api", "complexity": "medium"},
+                    model_tier="l2",
+                    pass_first_try=True,
+                    steps=12,
+                    token_estimate=4000,
+                    wave="w1",
+                )
+            for _ in range(5):
+                record_outcome(
+                    wave_ledger,
+                    task_features={"domain": "api", "complexity": "medium"},
+                    model_tier="worker",
+                    pass_first_try=True,
+                    steps=8,
+                    token_estimate=2000,
+                    wave="w2",
+                )
+            role_outcomes = Path(tmp) / "role_outcomes.jsonl"
+            role_outcomes.write_text(
+                "\n".join([
+                    json.dumps({"role_id": "builder", "model_tier": "worker", "verified_pass": True, "steps": 6, "task_family": "api", "wave": "w2"}),
+                    "{malformed json line",
+                    json.dumps({"role_id": "verifier", "level": "l3", "passed": True, "steps": 10, "task_family": "api", "wave": "w2"}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            rec_th_1 = recommend_tier(
+                wave_ledger,
+                {"domain": "api", "complexity": "medium"},
+                min_samples=3,
+                decay_gamma=0.90,
+                release_decay=0.50,
+                sampling_mode="thompson",
+                seed=7,
+                role_outcomes_path=role_outcomes,
+            )
+            rec_th_2 = recommend_tier(
+                wave_ledger,
+                {"domain": "api", "complexity": "medium"},
+                min_samples=3,
+                decay_gamma=0.90,
+                release_decay=0.50,
+                sampling_mode="thompson",
+                seed=7,
+                role_outcomes_path=role_outcomes,
+            )
+            assert rec_th_1["recommended_tier"] == rec_th_2["recommended_tier"]
+            assert rec_th_1["role_outcomes_count"] == 2
+            assert rec_th_1["tier_scores"]["l2"]["weighted_count"] < rec_th_1["tier_scores"]["worker"]["weighted_count"]
+
+            rec_ucb = recommend_tier(
+                wave_ledger,
+                {"domain": "api", "complexity": "medium"},
+                min_samples=3,
+                decay_gamma=0.95,
+                sampling_mode="ucb",
+                config={"models": {"worker": "hydrogen-bad"}},
+                is_child=True,
+            )
+            assert rec_ucb["tier_scores"]["worker"]["eligible"] is False
+            assert rec_ucb["recommended_tier"] != "worker"
+
+            # Triple ranking (rank_specialization_triples)
+            triples_res = rank_specialization_triples(
+                {"domain": "api", "complexity": "medium"},
+                [
+                    {"role": "builder", "overlay_ids": ["py_strict"], "tags": ["api", "python"]},
+                    {"role": "verifier", "overlay_ids": ["audit"], "tags": ["review"]},
+                ],
+                ledger_path=wave_ledger,
+                role_outcomes_path=role_outcomes,
+                task_text="implement api handler",
+                task_family="api",
+                model_tiers=("worker", "l3", "l2"),
+                algorithm="thompson",
+                decay_gamma=0.96,
+                release_decay=0.85,
+                seed=42,
+                config={"models": {"l2": "hydrogen-blocked"}},
+                is_child=True,
+            )
+            assert triples_res["shadow_mode"] is True
+            assert triples_res["fusion_backend"]
+            assert triples_res["ingest_counts"]["ledger_ingested"] > 0, triples_res["ingest_counts"]
+            assert len(triples_res["ranked"]) == 6
+            assert triples_res["recommended"] is not None
+            if triples_res["fusion_backend"] == "specialization_selector+routing_economy":
+                assert "linucb_score" in triples_res["recommended"]
+                assert "joint_utility" in triples_res["recommended"]
+            l2_rows = [r for r in triples_res["ranked"] if r["model_tier"] == "l2"]
+            assert all(not r["eligible"] for r in l2_rows)
+
+        print("PASS: routing_bandit self-test succeeded (ledger, router, risk gate, summary, harvester, config/bans, triples).")
         return 0
     except AssertionError as exc:
         print(f"FAIL: routing_bandit self-test assertion failed: {exc}", file=sys.stderr)
@@ -2297,6 +3450,24 @@ def _build_parser() -> argparse.ArgumentParser:
     p_harv.add_argument("--ledger", default=DEFAULT_LEDGER_REL, help="Path to output shadow JSONL ledger.")
     p_harv.add_argument("--out", default=None, help="Optional path to write JSON harvest report atomically.")
     p_harv.add_argument("--json", action="store_true", help="Output harvest report as JSON.")
+
+    # rank-combos
+    p_rank = subparsers.add_parser(
+        "rank-combos",
+        help="Rank (role, overlay, model_tier) specialization triples in shadow mode.",
+    )
+    p_rank.add_argument("--features-json", default="{}", dest="features_json", help="JSON object of task features.")
+    p_rank.add_argument("--candidates-json", required=True, dest="candidates_json", help="JSON list of candidate dicts.")
+    p_rank.add_argument("--task-text", default="", dest="task_text", help="Optional task description text.")
+    p_rank.add_argument("--task-family", default="", dest="task_family", help="Optional task family label.")
+    p_rank.add_argument("--tiers", default="worker,l3,l2", help="Comma-separated model tiers.")
+    p_rank.add_argument("--ledger", default=DEFAULT_LEDGER_REL, help="Path to routing_ledger.jsonl.")
+    p_rank.add_argument("--role-outcomes", default=None, dest="role_outcomes", help="Optional path to role_outcomes.jsonl.")
+    p_rank.add_argument("--algorithm", default="thompson", help="Ranking algorithm (thompson|ucb|deterministic|hybrid).")
+    p_rank.add_argument("--decay-gamma", default="0.96", dest="decay_gamma", help="Exponential recency decay in (0, 1].")
+    p_rank.add_argument("--release-decay", default="0.85", dest="release_decay", help="Wave/release decay in (0, 1].")
+    p_rank.add_argument("--seed", default="42", help="Optional integer RNG seed.")
+    p_rank.add_argument("--json", action="store_true", help="Output ranked combos as JSON.")
 
     return parser
 
@@ -2444,6 +3615,46 @@ def main(argv: Sequence[str] | None = None) -> int:
             if not runs_root:
                 raise ValueError("harvest-runs requires --runs-root or --harvest-runs")
             return _handle_harvest_runs(runs_root, args.ledger, args.out, bool(args.json))
+
+        if args.command == "rank-combos":
+            features = _parse_features_json(args.features_json)
+            candidates_raw = json.loads(args.candidates_json, parse_constant=_reject_json_constant)
+            if not isinstance(candidates_raw, list):
+                raise ValueError("--candidates-json must decode to a JSON array")
+            tiers = tuple(t.strip() for t in str(args.tiers).split(",") if t.strip())
+            decay_gamma = float(args.decay_gamma)
+            release_decay = float(args.release_decay)
+            seed_val: int | None = None if args.seed is None or str(args.seed).strip().lower() == "none" else int(args.seed)
+            ranked_res = rank_specialization_triples(
+                features,
+                candidates_raw,
+                ledger_path=args.ledger,
+                role_outcomes_path=args.role_outcomes,
+                task_text=args.task_text,
+                task_family=args.task_family,
+                model_tiers=tiers,
+                algorithm=args.algorithm,
+                decay_gamma=decay_gamma,
+                release_decay=release_decay,
+                seed=seed_val,
+            )
+            if args.json:
+                print(json.dumps(ranked_res, indent=2, sort_keys=True, allow_nan=False))
+            else:
+                rec_top = ranked_res["recommended"]
+                if rec_top:
+                    print(
+                        f"Recommended combo: role={rec_top['role']} "
+                        f"overlays={rec_top.get('overlay_ids', [])} "
+                        f"tier={rec_top['model_tier']} score={rec_top['score']:.4f} "
+                        f"backend={ranked_res['fusion_backend']} shadow_mode=True"
+                    )
+                else:
+                    print(
+                        f"No eligible combo found (backend={ranked_res['fusion_backend']}, "
+                        f"total={len(ranked_res['ranked'])}, shadow_mode=True)"
+                    )
+            return 0
 
         parser.print_help(sys.stderr)
         return 2

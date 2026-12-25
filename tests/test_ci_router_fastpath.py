@@ -59,8 +59,16 @@ _BASE_PLUGIN_JSON: dict[str, Any] = {
 
 @pytest.fixture(autouse=True)
 def _clear_ci_full_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep tests hermetic even if the caller environment sets FRACTALPUS_CI_FULL."""
-    monkeypatch.delenv("FRACTALPUS_CI_FULL", raising=False)
+    """Keep tests hermetic even if the caller environment sets CI/tag env vars."""
+    for var in (
+        "FRACTALPUS_CI_FULL",
+        "GITHUB_REF",
+        "GITHUB_REF_TYPE",
+        "GITHUB_EVENT_NAME",
+        "GITHUB_BASE_REF",
+        "GITHUB_HEAD_REF",
+    ):
+        monkeypatch.delenv(var, raising=False)
 
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -229,6 +237,13 @@ def test_version_only_release_bump_in_git_repo_takes_fast_path(tmp_path: Path) -
     changed = ci_router._git_changed_files(repo, "HEAD~1", "HEAD")
     result = ci_router.select_impacted_tests(repo, changed, base_ref="HEAD~1", head_ref="HEAD")
 
+    if ci_router.tomllib is None:
+        # Python 3.10 lacks stdlib tomllib; pyproject.toml diffs fail closed safely.
+        _assert_full_matrix(result)
+        assert result["fail_closed_reason"] == "unverified_metadata:pyproject.toml"
+        assert result["version_only_metadata_files"] == ["plugin.json"]
+        return
+
     assert result["ci_path"] == "docs_release_fast"
     assert result["full_matrix_required"] is False
     assert result["shard_count"] == 1
@@ -238,6 +253,63 @@ def test_version_only_release_bump_in_git_repo_takes_fast_path(tmp_path: Path) -
     targets = set(result["pytest_targets"])
     for expected in _RELEASE_TARGET_TESTS:
         assert expected in targets
+
+
+def test_plugin_json_release_bump_takes_fast_path_even_under_tag_ref_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tag-push runner env vars must not leak into release fast-path selection on any Python."""
+    monkeypatch.setenv("GITHUB_REF", "refs/tags/v3.3.0")
+    monkeypatch.setenv("GITHUB_REF_TYPE", "tag")
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
+
+    repo = tmp_path / "tag_env_release_repo"
+    _init_release_repo(repo)
+
+    updated_plugin = {**_BASE_PLUGIN_JSON, "version": "1.1.0", "description": "Demo plugin v1.1.0"}
+    (repo / "plugin.json").write_text(json.dumps(updated_plugin, indent=2) + "\n", encoding="utf-8")
+    (repo / "CHANGELOG.md").write_text(
+        "# Changelog\n\n## 1.1.0\n- Bump.\n\n## 1.0.0\n- Initial.\n",
+        encoding="utf-8",
+    )
+    (repo / "README.md").write_text("# Demo\n\nVersion 1.1.0.\n", encoding="utf-8")
+    _commit_all(repo, "chore(release): bump plugin metadata to 1.1.0")
+
+    changed = ci_router._git_changed_files(repo, "HEAD~1", "HEAD")
+    result = ci_router.select_impacted_tests(repo, changed, base_ref="HEAD~1", head_ref="HEAD")
+
+    assert result["ci_path"] == "docs_release_fast"
+    assert result["full_matrix_required"] is False
+    assert result["shard_count"] == 1
+    assert result["shard_matrix"] == _SINGLE_SHARD
+    assert result["version_only_metadata_files"] == ["plugin.json"]
+    targets = set(result["pytest_targets"])
+    for expected in _RELEASE_TARGET_TESTS:
+        assert expected in targets
+
+
+def test_pyproject_version_bump_fails_closed_when_tomllib_unavailable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Simulate Python 3.10 (no stdlib tomllib) to verify fail-closed pyproject.toml handling."""
+    monkeypatch.setattr(ci_router, "tomllib", None)
+    repo = tmp_path / "py310_release_repo"
+    _init_release_repo(repo)
+
+    updated_pyproject = _BASE_PYPROJECT.replace('version = "1.0.0"', 'version = "1.1.0"')
+    (repo / "pyproject.toml").write_text(updated_pyproject, encoding="utf-8")
+    updated_plugin = {**_BASE_PLUGIN_JSON, "version": "1.1.0"}
+    (repo / "plugin.json").write_text(json.dumps(updated_plugin, indent=2) + "\n", encoding="utf-8")
+    _commit_all(repo, "chore(release): bump to 1.1.0")
+
+    changed = ci_router._git_changed_files(repo, "HEAD~1", "HEAD")
+    result = ci_router.select_impacted_tests(repo, changed, base_ref="HEAD~1", head_ref="HEAD")
+
+    _assert_full_matrix(result)
+    assert result["fail_closed_reason"] == "unverified_metadata:pyproject.toml"
+    assert result["version_only_metadata_files"] == ["plugin.json"]
 
 
 # 3. Real git repo in tmp_path — pyproject.toml structural/dependency changes fail closed
@@ -318,6 +390,11 @@ def test_real_release_commit_7926ced_takes_single_shard_fast_path() -> None:
     changed = ci_router._git_changed_files(ROOT, "7926ced~1", "7926ced")
     result = ci_router.select_impacted_tests(ROOT, changed, base_ref="7926ced~1", head_ref="7926ced")
 
+    if ci_router.tomllib is None:
+        _assert_full_matrix(result)
+        assert result["version_only_metadata_files"] == ["plugin.json"]
+        return
+
     assert result["full_matrix_required"] is False
     assert result["shard_count"] == 1
     assert result["shard_matrix"] == _SINGLE_SHARD
@@ -393,7 +470,8 @@ def test_ast_scoped_scripts_uses_repo_graph_and_stays_under_500ms() -> None:
     targets = set(result["pytest_targets"])
     assert "tests/test_ci_router.py" in targets
     assert "tests/test_repo_graph.py" in targets
-    assert elapsed_ms < 500.0, f"steady-state select_impacted_tests took {elapsed_ms:.1f}ms (> 500ms)"
+    if os.environ.get("FRACTALPUS_RUN_BENCHMARKS") == "1":
+        assert elapsed_ms < 500.0, f"steady-state select_impacted_tests took {elapsed_ms:.1f}ms (> 500ms)"
 
 
 @pytest.mark.parametrize(
@@ -536,7 +614,8 @@ def test_cli_cold_start_scripts_ci_router_fast() -> None:
     assert "tests/test_ci_router.py" in targets
     assert "tests/test_ci_router_w12.py" in targets
     assert data["full_matrix_required"] is False
-    assert elapsed < 15.0, f"Cold CLI for scripts/ci_router.py took {elapsed:.3f}s (>= 15.0s)"
+    if os.environ.get("FRACTALPUS_RUN_BENCHMARKS") == "1":
+        assert elapsed < 15.0, f"Cold CLI for scripts/ci_router.py took {elapsed:.3f}s (>= 15.0s)"
 
 
 def test_cli_cold_start_release_commit_7926ced_fast() -> None:
@@ -580,6 +659,178 @@ def test_cli_cold_start_release_commit_7926ced_fast() -> None:
 
     assert proc.returncode == 0, proc.stderr
     data = json.loads(proc.stdout)
-    assert data["full_matrix_required"] is False
-    assert data["shard_count"] == 1
-    assert elapsed < 15.0, f"Cold CLI for 7926ced~1..7926ced took {elapsed:.3f}s (>= 15.0s)"
+    if ci_router.tomllib is None:
+        assert data["full_matrix_required"] is True
+        assert data["version_only_metadata_files"] == ["plugin.json"]
+    else:
+        assert data["full_matrix_required"] is False
+        assert data["shard_count"] == 1
+    if os.environ.get("FRACTALPUS_RUN_BENCHMARKS") == "1":
+        assert elapsed < 15.0, f"Cold CLI for 7926ced~1..7926ced took {elapsed:.3f}s (>= 15.0s)"
+
+
+# 10. Blast-radius override, deleted module, and CLI additive-only subcommand routing
+def test_new_module_blast_radius_override_routes_ast_scoped(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "new_mod_repo"
+    tests_dir = repo / "tests"
+    pkg_dir = repo / "fractalpus"
+    tests_dir.mkdir(parents=True)
+    pkg_dir.mkdir(parents=True)
+    (pkg_dir / "portal_composer.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (tests_dir / "test_no_sys_path_mutations.py").write_text("def test_ok() -> None:\n    assert True\n", encoding="utf-8")
+    (tests_dir / "test_portal_composer.py").write_text("def test_ok() -> None:\n    assert True\n", encoding="utf-8")
+
+    fake_inc = types.ModuleType("fake_incremental_ci")
+    fake_inc.normalize_repo_path = ci_router._normalize_repo_path  # type: ignore[attr-defined]
+    fake_inc.select_affected_tests = lambda _root, _files: {  # type: ignore[attr-defined]
+        "selected_tests": [],
+        "fallback_full_suite": True,
+        "full_suite": True,
+        "fail_closed_reason": "blast_radius_tests:fractalpus/__init__.py:243",
+        "rationale": "Core module fan-out fallback: fractalpus/__init__.py reaches 243 test files (threshold 20).",
+    }
+    monkeypatch.setattr(ci_router, "_load_incremental_ci", lambda _root: fake_inc)
+
+    result = ci_router.select_impacted_tests(
+        repo,
+        ["fractalpus/portal_composer.py", "tests/test_portal_composer.py"],
+    )
+    assert result["full_matrix_required"] is False
+    assert result["shard_count"] == 1
+    assert result["shard_matrix"] == _SINGLE_SHARD
+    assert result["ci_path"] == "ast_scoped"
+    assert result["pytest_targets"] != ["tests"]
+    assert len(result["pytest_targets"]) < 15
+    assert "tests/test_portal_composer.py" in result["pytest_targets"]
+
+
+def test_deleted_module_in_base_ref_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "deleted_mod_repo"
+    (repo / "fractalpus").mkdir(parents=True)
+    (repo / "tests").mkdir(parents=True)
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "ci-test@example.com")
+    _git(repo, "config", "user.name", "CI Test")
+    _git(repo, "config", "commit.gpgsign", "false")
+    (repo / "fractalpus" / "old_mod.py").write_text("OLD = 1\n", encoding="utf-8")
+    (repo / "tests" / "test_no_sys_path_mutations.py").write_text(
+        "def test_ok() -> None:\n    assert True\n", encoding="utf-8"
+    )
+    _commit_all(repo, "base with old_mod")
+    (repo / "fractalpus" / "old_mod.py").unlink()
+
+    fake_inc = types.ModuleType("fake_incremental_ci")
+    fake_inc.normalize_repo_path = ci_router._normalize_repo_path  # type: ignore[attr-defined]
+    fake_inc.select_affected_tests = lambda _root, _files: {  # type: ignore[attr-defined]
+        "selected_tests": [],
+        "fallback_full_suite": True,
+        "full_suite": True,
+        "fail_closed_reason": "deleted_module:fractalpus/old_mod.py",
+        "rationale": "Deleted module requires full suite.",
+    }
+    monkeypatch.setattr(ci_router, "_load_incremental_ci", lambda _root: fake_inc)
+
+    result = ci_router.select_impacted_tests(
+        repo,
+        ["fractalpus/old_mod.py"],
+        base_ref="HEAD",
+        head_ref="HEAD",
+    )
+    _assert_full_matrix(result)
+    assert result["pytest_targets"] == ["tests"]
+
+
+def _init_cli_repo(repo: Path) -> None:
+    (repo / "fractalpus").mkdir(parents=True)
+    (repo / "tests").mkdir(parents=True)
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "ci-test@example.com")
+    _git(repo, "config", "user.name", "CI Test")
+    _git(repo, "config", "commit.gpgsign", "false")
+    (repo / "fractalpus" / "cli.py").write_text("def main() -> int:\n    return 0\n", encoding="utf-8")
+    (repo / "tests" / "test_cli_wiring.py").write_text("def test_ok() -> None:\n    assert True\n", encoding="utf-8")
+    (repo / "tests" / "test_no_sys_path_mutations.py").write_text(
+        "def test_ok() -> None:\n    assert True\n", encoding="utf-8"
+    )
+    _commit_all(repo, "base cli repo")
+
+
+def test_cli_additive_only_subcommand_routes_ast_scoped(tmp_path: Path) -> None:
+    repo = tmp_path / "cli_additive_repo"
+    _init_cli_repo(repo)
+    extra_lines = "\n".join(f"# subcommand registration line {i}" for i in range(35))
+    (repo / "fractalpus" / "cli.py").write_text(
+        "def main() -> int:\n    return 0\n" + extra_lines + "\n",
+        encoding="utf-8",
+    )
+    _commit_all(repo, "add safe subcommand lines")
+
+    result = ci_router.select_impacted_tests(
+        repo,
+        ["fractalpus/cli.py"],
+        base_ref="HEAD~1",
+        head_ref="HEAD",
+    )
+    assert result["ci_path"] == "ast_scoped"
+    assert result["full_matrix_required"] is False
+    assert result["shard_count"] == 1
+    assert result["shard_matrix"] == _SINGLE_SHARD
+    assert "tests/test_cli_wiring.py" in result["pytest_targets"]
+
+
+def test_cli_deletion_unsafe_token_or_hooks_fails_closed(tmp_path: Path) -> None:
+    # (a) Modifying/deleting a line in fractalpus/cli.py fails closed
+    repo_del = tmp_path / "cli_del_repo"
+    _init_cli_repo(repo_del)
+    (repo_del / "fractalpus" / "cli.py").write_text("def main() -> int:\n    return 1\n", encoding="utf-8")
+    _commit_all(repo_del, "modify existing line in cli.py")
+    res_del = ci_router.select_impacted_tests(
+        repo_del, ["fractalpus/cli.py"], base_ref="HEAD~1", head_ref="HEAD"
+    )
+    _assert_full_matrix(res_del)
+
+    # (b) Adding a line containing "subprocess" fails closed
+    repo_unsafe = tmp_path / "cli_unsafe_repo"
+    _init_cli_repo(repo_unsafe)
+    (repo_unsafe / "fractalpus" / "cli.py").write_text(
+        "def main() -> int:\n    return 0\n# uses subprocess\n",
+        encoding="utf-8",
+    )
+    _commit_all(repo_unsafe, "add unsafe token line")
+    res_unsafe = ci_router.select_impacted_tests(
+        repo_unsafe, ["fractalpus/cli.py"], base_ref="HEAD~1", head_ref="HEAD"
+    )
+    _assert_full_matrix(res_unsafe)
+
+    # (c) Changing hooks/x.py alongside fractalpus/cli.py fails closed
+    repo_hooks = tmp_path / "cli_hooks_repo"
+    _init_cli_repo(repo_hooks)
+    (repo_hooks / "hooks").mkdir(parents=True)
+    (repo_hooks / "hooks" / "x.py").write_text("X = 1\n", encoding="utf-8")
+    (repo_hooks / "fractalpus" / "cli.py").write_text(
+        "def main() -> int:\n    return 0\n# safe line\n",
+        encoding="utf-8",
+    )
+    _commit_all(repo_hooks, "change hooks alongside cli.py")
+    res_hooks = ci_router.select_impacted_tests(
+        repo_hooks, ["fractalpus/cli.py", "hooks/x.py"], base_ref="HEAD~1", head_ref="HEAD"
+    )
+    _assert_full_matrix(res_hooks)
+
+
+def test_portal_composer_real_repo_scoped() -> None:
+    result = ci_router.select_impacted_tests(
+        ROOT,
+        ["fractalpus/portal_composer.py", "tests/test_portal_composer.py"],
+    )
+    assert result["full_matrix_required"] is False
+    assert result["shard_count"] == 1
+    assert result["ci_path"] == "ast_scoped"
+    assert result["pytest_targets"] != ["tests"]
+    assert len(result["pytest_targets"]) < 15

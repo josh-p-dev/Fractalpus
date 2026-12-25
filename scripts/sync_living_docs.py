@@ -282,6 +282,43 @@ def _extract_cli_subcommands_ast(cli_path: Path) -> list[str]:
     return sorted(commands)
 
 
+def _extract_command_cell_subcommands_ast(commands_dir: Path) -> list[str]:
+    """Extract top-level CLI subcommand names from ``fractalpus/commands/*.py`` cells via AST."""
+    if not commands_dir.is_dir():
+        return []
+    commands: set[str] = set()
+    for cell_path in sorted(commands_dir.glob("*.py")):
+        if cell_path.name.startswith("_"):
+            continue
+        try:
+            source = cell_path.read_text(encoding="utf-8")
+            tree = ast.parse(source, filename=str(cell_path))
+        except (OSError, UnicodeDecodeError, SyntaxError):
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            func_name = (
+                func.id
+                if isinstance(func, ast.Name)
+                else (func.attr if isinstance(func, ast.Attribute) else None)
+            )
+            if func_name != "CommandSpec":
+                continue
+            cmd: str | None = None
+            if node.args:
+                first_arg = node.args[0]
+                if isinstance(first_arg, ast.Constant) and isinstance(first_arg.value, str):
+                    cmd = first_arg.value
+            for kw in node.keywords:
+                if kw.arg == "name" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                    cmd = kw.value.value
+            if cmd and not cmd.startswith("_"):
+                commands.add(cmd)
+    return sorted(commands)
+
+
 def _detect_cli_count_from_docs(repo_root: Path) -> int | None:
     for rel in ("docs/AGENT-SETUP.md", "llms.txt"):
         doc_path = repo_root / rel
@@ -704,7 +741,10 @@ def collect_canonical_facts(
     if not _SEMVER_RE.match(version):
         raise ValueError(f"Invalid SemVer version: {version!r}")
 
-    cli_commands = _extract_cli_subcommands_ast(root / "scripts" / "fractalpus_cli.py")
+    cli_commands = sorted(
+        set(_extract_cli_subcommands_ast(root / "scripts" / "fractalpus_cli.py"))
+        | set(_extract_command_cell_subcommands_ast(root / "fractalpus" / "commands"))
+    )
     if cli_commands:
         cli_count = len(cli_commands)
     else:

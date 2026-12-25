@@ -15,9 +15,9 @@ from .strangler_planner import (
 )
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def _build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="python -m fractalpus.architect",
+        prog=prog or "fractalpus architect",
         description="Polyglot contention radar and strangler modularization planner.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -60,7 +60,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     plan_parser.add_argument(
         "target_file",
-        help="Target file path to analyze.",
+        nargs="?",
+        default=None,
+        help="Target file path to analyze (defaults to top contention lock).",
     )
     plan_parser.add_argument(
         "--repo",
@@ -161,8 +163,8 @@ def _emit_error(message: str, use_json: bool) -> int:
     return 2
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = _build_parser()
+def main(argv: list[str] | None = None, prog: str | None = None) -> int:
+    parser = _build_parser(prog=prog)
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:
@@ -186,8 +188,15 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if (not isinstance(result, dict) or result.get("ok", True)) else 2
 
         if args.command == "plan":
+            target_file = args.target_file
+            if not target_file:
+                scan_result = scan_contention(repo_path=args.repo, top_n=1)
+                top_locks = scan_result.get("top_locks") or [] if isinstance(scan_result, dict) else []
+                if not top_locks:
+                    return _emit_error("No source files found to plan.", use_json)
+                target_file = top_locks[0]["path"]
             result = plan_strangler_split(
-                args.target_file,
+                target_file,
                 repo_path=args.repo,
                 cells_dir=args.cells_dir,
             )

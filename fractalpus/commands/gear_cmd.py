@@ -1,0 +1,524 @@
+"""Cellular CLI commands: ``fractalpus gear``, ``fractalpus models``, and ``fractalpus preset``."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+from typing import Any
+
+from fractalpus.commands import CommandSpec, register_command
+from fractalpus.commands._shared import get_cli_module
+
+BACKWARD_COMPAT_EXPORTS: tuple[str, ...] = (
+    "cmd_models_show",
+    "_build_ban_check_config",
+    "cmd_models_set",
+    "cmd_preset",
+    "_import_gear_shifting",
+    "_resolve_gear_ledger_path",
+    "cmd_gear_show",
+    "cmd_gear_set",
+)
+
+
+def cmd_models_show(args: argparse.Namespace) -> int:
+    cli = get_cli_module()
+    repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
+    cfg_path = Path(args.config).expanduser().resolve() if args.config else None
+    cfg = cli._load_effective_config(repo_dir=repo_dir, config_path=cfg_path)
+    plugin_root = cli.find_plugin_root()
+    config_loader_mod = cli._load_script_module("config_loader", plugin_root=plugin_root)
+    resolve_gear_models_fn = (
+        getattr(config_loader_mod, "resolve_active_gear_models", None)
+        if config_loader_mod is not None
+        else None
+    )
+    explicit_models = cli._get_models_dict(cfg)
+    if callable(resolve_gear_models_fn):
+        gear_info = resolve_gear_models_fn(repo_dir, cfg=cfg, plugin_root=plugin_root)
+        gear_models = gear_info.get("models") if isinstance(gear_info, dict) else None
+        if isinstance(gear_models, dict):
+            base_models = cli._get_models_dict(cli._load_base_config(plugin_root))
+            merged = dict(gear_models)
+            if explicit_models != base_models:
+                merged.update(
+                    {k: v for k, v in explicit_models.items() if isinstance(v, str) and v.strip()}
+                )
+            models = cli._with_l3_model_defaults(merged)
+        else:
+            models = cli._with_l3_model_defaults(explicit_models)
+    else:
+        models = cli._with_l3_model_defaults(explicit_models)
+    role_overrides = cli._get_resolved_role_overrides(cfg)
+    banned = cli._get_banned_list(cfg)
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "models": models,
+                    "role_overrides": role_overrides,
+                    "banned_models": cfg.get("banned_models", {}),
+                },
+                indent=2,
+            )
+        )
+        return 0
+    print("Effective Fractalpus model tiers:")
+    for tier, model in models.items():
+        print(f"  {tier:18s}: {model}")
+    print(f"  {'banned':18s}: {', '.join(banned) if banned else '(none)'}")
+    if role_overrides:
+        print("Role overrides:")
+        for role, model in role_overrides.items():
+            print(f"  {role:18s}-> {model}")
+    else:
+        print("Role overrides: (none)")
+    return 0
+
+
+def _build_ban_check_config(
+    plugin_root: Path,
+    target_cfg: dict[str, Any],
+    *,
+    target_path: Path | None = None,
+    include_effective: bool = True,
+) -> dict[str, Any]:
+    """Union plugin, user, optional effective, target, and env banned-model lists."""
+    cli = get_cli_module()
+    ban_sources: list[Any] = [
+        cli._load_base_config(plugin_root).get("banned_models"),
+    ]
+    user_cfg_env = os.environ.get("FRACTALPUS_USER_CONFIG", "").strip()
+    user_cfg_path = (
+        Path(user_cfg_env).expanduser()
+        if user_cfg_env
+        else (Path.home() / ".config" / "fractalpus" / "config.json")
+    )
+    if user_cfg_path.is_file():
+        try:
+            ban_sources.append(cli._read_json(user_cfg_path).get("banned_models"))
+        except Exception:
+            pass
+    if include_effective and target_path is not None:
+        inferred_repo = target_path.parent.parent if target_path.parent.name == ".ops" else target_path.parent
+        eff_cfg = cli._load_effective_config(
+            repo_dir=inferred_repo,
+            config_path=target_path if target_path.is_file() else None,
+        )
+        ban_sources.append(eff_cfg.get("banned_models"))
+    ban_sources.append(target_cfg.get("banned_models"))
+    env_bans = cli._get_env_banned_substrings()
+    if env_bans:
+        ban_sources.append({"universal_substrings": env_bans})
+    return {"banned_models": cli._merge_banned_models(*ban_sources)}
+
+
+def cmd_models_set(args: argparse.Namespace) -> int:
+    cli = get_cli_module()
+    target = cli._resolve_writable_or_error(config_arg=args.config, repo_arg=args.repo)
+    if target is None:
+        return 2
+    plugin_root = cli.find_plugin_root()
+    if target.is_file():
+        cfg = cli._read_json(target)
+    else:
+        cfg = cli._load_base_config(plugin_root)
+
+    models_key = "models" if isinstance(cfg.get("models"), dict) or "model_tiers" not in cfg else "model_tiers"
+    models = dict(cfg.get(models_key) or {})
+
+    changed = False
+    bm_raw = cfg.get("banned_models")
+    if args.clear_bans:
+        if isinstance(bm_raw, dict):
+            bm_new = dict(bm_raw)
+            bm_new["universal_substrings"] = []
+            cfg["banned_models"] = bm_new
+        else:
+            cfg["banned_models"] = {"universal_substrings": [], "child_only_substrings": []}
+        changed = True
+    if args.ban:
+        new_bans: list[str] = []
+        for entry in args.ban:
+            for item in entry.split(","):
+                cleaned = item.strip()
+                if cleaned and cleaned not in new_bans:
+                    new_bans.append(cleaned)
+        ban_mode = getattr(args, "ban_mode", None) or "replace"
+        if ban_mode == "merge" and isinstance(cfg.get("banned_models"), dict):
+            existing_u = [
+                str(x).strip()
+                for x in (cfg["banned_models"].get("universal_substrings") or [])
+                if str(x).strip()
+            ]
+            merged_u = list(existing_u)
+            for item in new_bans:
+                if item not in merged_u:
+                    merged_u.append(item)
+            bm_new = dict(cfg["banned_models"])
+            bm_new["universal_substrings"] = merged_u
+            cfg["banned_models"] = bm_new
+        elif isinstance(bm_raw, dict):
+            bm_new = dict(bm_raw)
+            bm_new["universal_substrings"] = new_bans
+            cfg["banned_models"] = bm_new
+        else:
+            cfg["banned_models"] = {"universal_substrings": new_bans, "child_only_substrings": []}
+        changed = True
+    unban_raw = getattr(args, "unban", None)
+    if unban_raw:
+        to_remove: set[str] = set()
+        for entry in unban_raw:
+            for item in entry.split(","):
+                cleaned = item.strip().lower()
+                if cleaned:
+                    to_remove.add(cleaned)
+        if to_remove:
+            cur_bm = cfg.get("banned_models")
+            if isinstance(cur_bm, dict):
+                bm_new = dict(cur_bm)
+                for key in ("universal_substrings", "child_only_substrings"):
+                    vals = bm_new.get(key)
+                    if isinstance(vals, list):
+                        bm_new[key] = [v for v in vals if str(v).strip().lower() not in to_remove]
+                cfg["banned_models"] = bm_new
+            changed = True
+
+    # P1-A4: Always union plugin/user/env bans with target config bans so partial repo dicts
+    # cannot wipe global or FRACTALPUS_BANNED_MODELS bans.
+    ban_check_cfg = _build_ban_check_config(
+        plugin_root,
+        cfg,
+        target_path=target,
+        include_effective=not bool(args.clear_bans),
+    )
+    config_loader_mod = cli._load_script_module("config_loader", plugin_root=plugin_root)
+    is_model_banned_fn = getattr(config_loader_mod, "is_model_banned", None) if config_loader_mod is not None else None
+
+    for cli_attr, cfg_key in cli._MODEL_KEY_MAP.items():
+        val = getattr(args, cli_attr, None)
+        if val is not None:
+            cleaned = val.strip()
+            if not cleaned:
+                print(
+                    f"error: --{cli_attr.replace('_', '-')} must be a non-empty model string",
+                    file=sys.stderr,
+                )
+                return 2
+            allow_l0 = cfg_key in ("l0", "peer_sniper")
+            if callable(is_model_banned_fn):
+                res = is_model_banned_fn(cleaned, allow_l0=allow_l0, cfg=ban_check_cfg)
+                if isinstance(res, tuple):
+                    banned, hit = bool(res[0]), res[1]
+                else:
+                    banned, hit = bool(res), None
+                if banned:
+                    if hit is not None:
+                        print(
+                            f"error: model {cleaned!r} for tier '{cfg_key}' matches banned substring {hit!r}",
+                            file=sys.stderr,
+                        )
+                    else:
+                        print(
+                            f"error: model {cleaned!r} for tier '{cfg_key}' is banned by effective config",
+                            file=sys.stderr,
+                        )
+                    return 1
+            else:
+                hit = cli._find_banned_substring(cleaned, ban_check_cfg, allow_l0=allow_l0)
+                if hit is not None:
+                    print(
+                        f"error: model {cleaned!r} for tier '{cfg_key}' matches banned substring {hit!r}",
+                        file=sys.stderr,
+                    )
+                    return 1
+            models[cfg_key] = cleaned
+            changed = True
+    cfg[models_key] = models
+
+    if not changed:
+        print(
+            "error: specify at least one tier flag (--l0/--l1/--l2/--l3/--l3-subagent/--worker/--subagent/--peer-sniper) or --ban/--clear-bans",
+            file=sys.stderr,
+        )
+        return 2
+
+    cli._atomic_write_json(target, cfg)
+    print(f"updated {target}")
+    for tier, model in cfg[models_key].items():
+        if isinstance(model, str):
+            print(f"  {tier:18s}: {model}")
+    banned = cli._get_banned_list(cfg)
+    print(f"  {'banned':18s}: {', '.join(banned) if banned else '(none)'}")
+    return 0
+
+
+def cmd_preset(args: argparse.Namespace) -> int:
+    cli = get_cli_module()
+    plugin_root = cli.find_plugin_root()
+    if args.list or not args.name:
+        presets = cli._list_presets(plugin_root)
+        if not presets:
+            print(f"No presets found in {plugin_root / 'examples'}")
+            return 0
+        print("Available presets:")
+        for p in presets:
+            label = p.stem
+            if label.startswith("preset-"):
+                short = label[len("preset-") :]
+                print(f"  - {short} ({p.name})")
+            else:
+                print(f"  - {label} ({p.name})")
+        return 0
+
+    preset_path = cli._resolve_preset_path(plugin_root, args.name)
+    target = cli._resolve_writable_or_error(config_arg=args.config, repo_arg=args.repo)
+    if target is None:
+        return 2
+    preset_data = cli._read_json(preset_path)
+    base = cli._read_json(target) if target.is_file() else cli._load_base_config(plugin_root)
+    merged = cli._deep_merge(base, preset_data)
+    preset_label = preset_path.stem
+    merged["preset"] = preset_label[len("preset-") :] if preset_label.startswith("preset-") else preset_label
+    ban_check_cfg = _build_ban_check_config(
+        plugin_root,
+        merged,
+        target_path=target,
+        include_effective=True,
+    )
+    # Honor an explicit preset-level child_only_substrings override (e.g. frontier-heavy)
+    # while ALWAYS enforcing unioned universal bans across plugin/user/target/env layers.
+    preset_bm = preset_data.get("banned_models")
+    if isinstance(preset_bm, dict) and isinstance(preset_bm.get("child_only_substrings"), list):
+        bm_override = dict(ban_check_cfg["banned_models"])
+        bm_override["child_only_substrings"] = [
+            str(s).strip() for s in preset_bm["child_only_substrings"] if str(s).strip()
+        ]
+        ban_check_cfg = {"banned_models": bm_override}
+    for tier, model in cli._get_models_dict(merged).items():
+        if tier in cli._MODEL_KEY_MAP or tier in ("l0", "l1", "l2", "l3", "l3_subagent", "worker", "subagent", "peer_sniper"):
+            allow_l0 = tier in ("l0", "peer_sniper")
+            hit = cli._find_banned_substring(model, ban_check_cfg, allow_l0=allow_l0)
+            if hit is not None:
+                print(
+                    f"error: preset {preset_path.name} sets model {model!r} for tier '{tier}' matching banned substring {hit!r}",
+                    file=sys.stderr,
+                )
+                return 1
+    cli._atomic_write_json(target, merged)
+    print(f"applied preset {preset_path.name} -> {target}")
+    models = cli._get_models_dict(merged)
+    for tier, model in models.items():
+        print(f"  {tier:12s}: {model}")
+    return 0
+
+
+def _import_gear_shifting() -> Any:
+    """Import ``scripts/gear_shifting.py`` via sibling loader without mutating ``sys.path``."""
+    cli = get_cli_module()
+    mod = cli._load_script_module("gear_shifting")
+    if mod is None:
+        raise ImportError("Could not load scripts/gear_shifting.py")
+    return mod
+
+
+def _resolve_gear_ledger_path(repo_arg: str | None, target: Path, cfg: dict[str, Any]) -> Path:
+    ar = cfg.get("adaptive_routing")
+    rel = ".ops/routing_ledger.jsonl"
+    if isinstance(ar, dict) and ar.get("ledger_path"):
+        rel = str(ar["ledger_path"])
+    base_dir = Path(repo_arg).resolve() if repo_arg else (
+        target.parent.parent if target.parent.name == ".ops" else target.parent
+    )
+    p = Path(rel)
+    return p if p.is_absolute() else (base_dir / p)
+
+
+def cmd_gear_show(args: argparse.Namespace) -> int:
+    """Show the active transmission gear, envelope, and safe model buckets."""
+    cli = get_cli_module()
+    gs = _import_gear_shifting()
+    target = cli._resolve_target_config_path(
+        config_arg=args.config,
+        repo_arg=args.repo,
+        create_if_missing=False,
+    )
+    cfg = cli._load_effective_config(
+        repo_dir=Path(args.repo).resolve() if args.repo else None,
+        config_path=target if target.is_file() else None,
+    )
+    scope = gs.normalize_scope(args.scope)
+    slot = epic = path = None
+    if scope.startswith("slot:"):
+        slot = scope.split(":", 1)[1]
+    elif scope.startswith("epic:"):
+        epic = scope.split(":", 1)[1]
+    elif scope.startswith("path:"):
+        path = scope.split(":", 1)[1]
+    resolved = gs.resolve_gear(cfg, slot=slot, epic=epic, path=path)
+    if args.json:
+        print(json.dumps(resolved, indent=2, sort_keys=True))
+        return 0
+    print(f"gear: {resolved['gear']} (scope={resolved['scope']}, envelope=[{resolved['min_gear']}, {resolved['max_gear']}])")
+    print(f"reason: {resolved['reason']}")
+    if resolved.get("rationale"):
+        print(f"rationale: {resolved['rationale']}")
+    for tier, models in resolved["models"].items():
+        print(f"  {tier:12s}: {', '.join(models) if models else '(none allowed)'}")
+    if resolved.get("dropped_banned"):
+        print(f"banned_dropped: {json.dumps(resolved['dropped_banned'], sort_keys=True)}")
+    if resolved.get("fallback_reason"):
+        print(f"fallback_reason: {json.dumps(resolved['fallback_reason'], sort_keys=True)}")
+    return 0
+
+
+def cmd_gear_set(args: argparse.Namespace) -> int:
+    """Set the transmission gear and/or ``[min_gear, max_gear]`` envelope."""
+    cli = get_cli_module()
+    gs = _import_gear_shifting()
+    plugin_root = cli.find_plugin_root()
+    target = cli._resolve_writable_or_error(
+        config_arg=args.config,
+        repo_arg=args.repo,
+        emit_json=bool(getattr(args, "json", False)),
+    )
+    if target is None:
+        return 2
+    cfg = cli._read_json(target) if target.is_file() else cli._load_base_config(plugin_root)
+    effective_cfg = cli._load_effective_config(
+        repo_dir=Path(args.repo).resolve() if args.repo else None,
+        config_path=target if target.is_file() else None,
+    )
+    validate_fn = getattr(gs, "validate_gear_name", None)
+    if callable(validate_fn):
+        for g_name in (args.gear, args.min_gear, args.max_gear):
+            if g_name is None:
+                continue
+            try:
+                try:
+                    validate_fn(g_name, cfg=effective_cfg)
+                except TypeError:
+                    validate_fn(g_name)
+            except ValueError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 2
+    ledger_path = _resolve_gear_ledger_path(args.repo, target, cfg)
+    try:
+        receipt = gs.apply_gear_set(
+            cfg,
+            gear=args.gear,
+            scope=args.scope,
+            min_gear=args.min_gear,
+            max_gear=args.max_gear,
+            override=bool(args.override),
+            actor_slot="human" if args.override else "cli",
+            reason="explicit human override" if args.override else "cli gear set",
+            ledger_path=ledger_path,
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    cli._atomic_write_json(target, cfg)
+    if args.json:
+        print(json.dumps(receipt, indent=2, sort_keys=True))
+        return 0
+    print(
+        f"set gear {receipt['to_gear']} for scope={receipt['scope']} "
+        f"(from={receipt['from_gear']}, envelope=[{receipt['min_gear']}, {receipt['max_gear']}], "
+        f"override={receipt['override']}, clamped={receipt['clamped']}) -> {target}"
+    )
+    return 0
+
+
+def register_models_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> argparse.ArgumentParser:
+    p_models = subparsers.add_parser("models", help="Inspect or update model tiers in one command.")
+    models_sub = p_models.add_subparsers(dest="models_command", required=True)
+
+    p_m_show = models_sub.add_parser("show", help="Show effective model tiers and bans.")
+    p_m_show.add_argument("--repo", help="Repository directory to read .ops/fractalpus.json from.")
+    p_m_show.add_argument("--config", help="Explicit config JSON path.")
+    p_m_show.add_argument("--json", action="store_true", help="Output JSON.")
+    p_m_show.set_defaults(func=cmd_models_show)
+
+    p_m_set = models_sub.add_parser("set", help="Atomically update model tiers and/or banned models.")
+    p_m_set.add_argument("--l0", help="Model ID for L0.")
+    p_m_set.add_argument("--l1", help="Model ID for L1.")
+    p_m_set.add_argument("--l2", help="Model ID for L2.")
+    p_m_set.add_argument("--l3", help="Model ID for L3.")
+    p_m_set.add_argument("--l3-subagent", dest="l3_subagent", help="Model ID for L3 leaf subagents.")
+    p_m_set.add_argument("--worker", help="Model ID for workers.")
+    p_m_set.add_argument("--subagent", help="Model ID for subagents.")
+    p_m_set.add_argument("--peer-sniper", dest="peer_sniper", help="Model ID for peer sniper / second-opinion reviewer.")
+    p_m_set.add_argument("--ban", action="append", help="Banned model name/substring (repeatable or comma-separated).")
+    p_m_set.add_argument("--ban-mode", dest="ban_mode", choices=("merge", "replace"), default=None, help="How --ban updates universal_substrings: merge or replace.")
+    p_m_set.add_argument("--unban", action="append", help="Remove banned model name/substring (repeatable or comma-separated).")
+    p_m_set.add_argument("--clear-bans", action="store_true", help="Clear banned_models list.")
+    p_m_set.add_argument("--repo", help="Repository directory whose .ops/fractalpus.json should be updated.")
+    p_m_set.add_argument("--config", help="Explicit config JSON path to update.")
+    p_m_set.set_defaults(func=cmd_models_set)
+    return p_models
+
+
+def register_preset_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> argparse.ArgumentParser:
+    p_preset = subparsers.add_parser("preset", help="List or apply a config preset from examples/.")
+    p_preset.add_argument("name", nargs="?", help="Preset name (e.g. balanced, frontier-heavy, budget-fast).")
+    p_preset.add_argument("--list", action="store_true", help="List available presets.")
+    p_preset.add_argument("--repo", help="Target repository directory.")
+    p_preset.add_argument("--config", help="Explicit target config JSON path.")
+    p_preset.set_defaults(func=cmd_preset)
+    return p_preset
+
+
+def register_gear_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> argparse.ArgumentParser:
+    p_gear = subparsers.add_parser("gear", help="Inspect or set automatic transmission gears (eco/cruise/high/overdrive).")
+    gear_sub = p_gear.add_subparsers(dest="gear_command", required=True)
+
+    p_g_show = gear_sub.add_parser("show", help="Show effective gear, envelope, and safe model buckets.")
+    p_g_show.add_argument("--scope", default="org", help="Scope: org, epic:<N>, slot:<name>, or path:<glob>.")
+    p_g_show.add_argument("--repo", help="Repository directory to read .ops/fractalpus.json from.")
+    p_g_show.add_argument("--config", help="Explicit config JSON path.")
+    p_g_show.add_argument("--json", action="store_true", help="Output JSON.")
+    p_g_show.set_defaults(func=cmd_gear_show)
+
+    p_g_set = gear_sub.add_parser("set", help="Set transmission gear and/or [min_gear, max_gear] envelope.")
+    p_g_set.add_argument("gear", help="Target gear.")
+    p_g_set.add_argument("--scope", default="org", help="Scope: org, epic:<N>, slot:<name>, or path:<glob>.")
+    p_g_set.add_argument("--min-gear", dest="min_gear", help="Minimum gear bound.")
+    p_g_set.add_argument("--max-gear", dest="max_gear", help="Maximum gear bound.")
+    p_g_set.add_argument("--override", action="store_true", help="Explicit human override (may expand envelope).")
+    p_g_set.add_argument("--repo", help="Repository directory whose .ops/fractalpus.json should be updated.")
+    p_g_set.add_argument("--config", help="Explicit target config JSON path.")
+    p_g_set.add_argument("--json", action="store_true", help="Output JSON.")
+    p_g_set.set_defaults(func=cmd_gear_set)
+    return p_gear
+
+
+register_command(
+    CommandSpec(
+        name="models",
+        help="Inspect or update model tiers in one command.",
+        register_parser=register_models_parser,
+        handler=None,
+        group="routing",
+    )
+)
+register_command(
+    CommandSpec(
+        name="preset",
+        help="List or apply a config preset from examples/.",
+        register_parser=register_preset_parser,
+        handler=cmd_preset,
+        group="routing",
+    )
+)
+
+COMMAND_SPEC = CommandSpec(
+    name="gear",
+    help="Inspect or set automatic transmission gears (eco/cruise/high/overdrive).",
+    register_parser=register_gear_parser,
+    handler=None,
+    group="routing",
+)

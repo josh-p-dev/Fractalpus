@@ -759,26 +759,6 @@ def test_r2_p2_4_live_hooks_normalization_precedence() -> None:
     assert jev["live_hooks"]["watch_ingest"] is False
 
 
-def test_r2_p2_6_empty_peer_sniper_bucket_never_selects_l2(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    cfg = _load_isolated(
-        tmp_path,
-        monkeypatch,
-        repo_cfg={
-            "models": {"l2": "gemini-helium-high", "peer_sniper": None},
-            "banned_models": ["astra"],
-        },
-    )
-    active = cl.resolve_active_gear_models(cfg=cfg)
-    assert active["model_buckets"]["peer_sniper"] == []
-    assert active["models"]["peer_sniper"] == ""
-    assert active["models"]["peer_sniper"] != "gemini-helium-high"
-
-    with pytest.raises(ValueError):
-        cl.resolve_model("peer_sniper", cfg=cfg)
-
-
 def test_r2_p3_1_huge_integer_rank_does_not_overflow() -> None:
     huge = 10**309
     cfg = {

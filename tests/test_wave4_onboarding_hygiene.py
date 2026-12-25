@@ -630,10 +630,26 @@ def test_live_build_wheel_and_sdist_bundle_logo_svg(tmp_path: Path) -> None:
     if importlib.util.find_spec("build") is None:
         pytest.skip("build package not installed")
 
+    repo_copy = tmp_path / "repo_copy"
+    shutil.copytree(
+        REPO_ROOT,
+        repo_copy,
+        ignore=shutil.ignore_patterns(
+            ".git",
+            ".ops",
+            ".pytest_cache",
+            "__pycache__",
+            "build",
+            "dist",
+            "*.egg-info",
+            "*.pyc",
+        ),
+    )
+
     dist_dir = tmp_path / "dist"
     proc = subprocess.run(
         [sys.executable, "-m", "build", "--no-isolation", "--sdist", "--wheel", "--outdir", str(dist_dir)],
-        cwd=str(REPO_ROOT),
+        cwd=str(repo_copy),
         capture_output=True,
         text=True,
         encoding="utf-8",

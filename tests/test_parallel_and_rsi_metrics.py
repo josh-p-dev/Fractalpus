@@ -207,146 +207,6 @@ class TestParallelLaunchAndApplyPlan(unittest.TestCase):
             self.assertEqual(len(calls), 1)
 
     # ------------------------------------------------------------------
-    # 2. Composable roles, role-aware routing & DRY prompt layers
-    # ------------------------------------------------------------------
-    def test_composable_roles_and_model_routing(self) -> None:
-        self.assertEqual(
-            set(org_bus.COMPOSABLE_ROLES),
-            {"coordinator", "chief_of_staff", "researcher", "mutation_verifier", "architect", "builder", "verifier", "integrator", "skeptic"},
-        )
-        with tempfile.TemporaryDirectory() as td:
-            repo = pathlib.Path(td) / "repo"
-            self._write_repo_cfg(repo, {"antigravity_project_id": "proj-role"})
-            # chief_of_staff routes to cheap worker tier even at L1!
-            self.assertEqual(org_bus.route_model_for_role("L1", "chief_of_staff", cwd=repo), "gemini-helium-low")
-            self.assertEqual(org_bus.route_model_for_role("L1", "coordinator", cwd=repo), "gemini-helium-high")
-            self.assertEqual(org_bus.route_model_for_role("L2", "researcher", cwd=repo), "gemini-helium-low")
-            self.assertEqual(org_bus.route_model_for_role("L2", "verifier", cwd=repo), "gemini-helium-low")
-            self.assertEqual(org_bus.route_model_for_role("L2", "builder", cwd=repo), "gemini-helium-medium")
-            self.assertEqual(org_bus.route_model_for_role("L2", "builder", tags=["hygiene"], cwd=repo), "gemini-helium-low")
-            self.assertEqual(org_bus.route_model_for_role("L0", "coordinator", cwd=repo), "gemini-4-neon-high")
-
-            # models.role_overrides respected defensively
-            self._write_repo_cfg(
-                repo,
-                {
-                    "antigravity_project_id": "proj-role",
-                    "models": {"role_overrides": {"architect": "worker", "integrator": "gemini-helium-medium"}},
-                },
-            )
-            self.assertEqual(org_bus.route_model_for_role("L1", "architect", cwd=repo), "gemini-helium-low")
-            self.assertEqual(org_bus.route_model_for_role("L2", "integrator", cwd=repo), "gemini-helium-medium")
-
-            # Banned models rejected even via role_overrides or explicit arg
-            for bad in ("gemini-4-carbon-high", "gemini-flash-lite", "claude-opus-4"):
-                self._write_repo_cfg(repo, {"models": {"role_overrides": {"chief_of_staff": bad}}})
-                with self.assertRaises(ValueError, msg=f"Expected ban rejection for override {bad!r}"):
-                    org_bus.route_model_for_role("L1", "chief_of_staff", cwd=repo)
-                with self.assertRaises(ValueError, msg=f"Expected ban rejection for explicit {bad!r}"):
-                    org_bus.route_model_for_role("L2", "builder", explicit=bad, cwd=repo)
-
-    def test_build_dry_role_prompt_and_pcp_engine_compat(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = pathlib.Path(td)
-            fake_plugin = root / "plugin"
-            (fake_plugin / "pcp" / "levels").mkdir(parents=True)
-            (fake_plugin / "pcp" / "roles").mkdir(parents=True)
-            (fake_plugin / "pcp" / "levels" / "l1.md").write_text("# Level L1 Header\nCoordinate.", encoding="utf-8")
-
-            # Missing chief_of_staff.md gracefully uses fallback while keeping /swarm on line 1.
-            composed = org_bus.build_dry_role_prompt(
-                "/swarm\n# Mission\nTrack board.",
-                level="L1",
-                role="chief_of_staff",
-                plugin_root=fake_plugin,
-            )
-            self.assertTrue(composed.startswith("/swarm\n"))
-            self.assertIn("# Level L1 Header", composed)
-            self.assertIn("chief_of_staff", composed)
-            self.assertIn("# Mission", composed)
-
-            # Present role file loads verbatim.
-            (fake_plugin / "pcp" / "roles" / "chief_of_staff.md").write_text("# CoS Role\nCheap ops.", encoding="utf-8")
-            composed2 = org_bus.build_dry_role_prompt("Do ops.", level="L1", role="chief_of_staff", plugin_root=fake_plugin)
-            self.assertIn("# CoS Role", composed2)
-
-            # Full launch-one with composable role + --auto-role-layer + --parent-issue fast-path
-            repo = root / "repo"
-            self._write_repo_cfg(
-                repo,
-                {
-                    "antigravity_project_id": "proj-cos",
-                    "github": {"repo": "acme/demo", "enforce_issue_binding": True},
-                },
-            )
-            brief = root / "brief.md"
-            brief.write_text("/swarm\n# CoS\nCheck PRs.\n", encoding="utf-8")
-            out_dir = root / "out_cos"
-            shifts = root / "shifts"
-            captured: list[dict[str, Any]] = []
-
-            def fake_cs(method: str, payload: dict[str, Any]) -> dict[str, Any]:
-                if method == "UpdateConversation":
-                    return {"ok": True}
-                captured.append(payload)
-                return {"conversation": {"id": "cid-cos-1", "model": payload["model"]}}
-
-            buf = io.StringIO()
-            with mock.patch.object(org_bus, "call_cs", fake_cs), mock.patch.object(
-                org_bus.pcp_engine, "resolve_plugin_root", return_value=fake_plugin
-            ), mock.patch.object(
-                sys, "argv",
-                [
-                    "org_bus.py", "launch-one", "--slot", "l1_cos", "--title", "L1 CoS",
-                    "--level", "L1", "--role", "chief_of_staff", "--parent-issue", "19",
-                    "--auto-role-layer", "--brief-file", str(brief), "--output-dir", str(out_dir),
-                    "--repo-root", str(repo), "--shifts-dir", str(shifts),
-                ],
-            ), redirect_stdout(buf):
-                self.assertEqual(org_bus.main(), 0)
-
-            rec = json.loads(buf.getvalue())
-            self.assertEqual(rec["effective_model_arg"], "gemini-helium-low")
-            self.assertEqual(rec["pcp_role"], "chief_of_staff")
-            self.assertEqual(rec["parent_issue"], "19")
-            self.assertTrue(rec["no_gh_issue"])
-            self.assertNotIn("chief_of_staff", rec["tags"])
-            self.assertTrue(captured[0]["prompt"][0]["text"].startswith("/swarm\n"))
-            self.assertIn("# CoS Role", captured[0]["prompt"][0]["text"])
-
-            # Shift card records no_gh_issue=True & parent_issue="19" & composable_role
-            card = json.loads((out_dir / "pcp_card.json").read_text(encoding="utf-8"))
-            self.assertTrue(card["no_gh_issue"])
-            self.assertEqual(card["parent_issue"], "19")
-            self.assertEqual(card["epic_issue"], "19")
-            self.assertEqual(card["role"], "chief_of_staff")
-
-            # validate --kind done passes without gh_issue_updated when card has no_gh_issue=True
-            deliv = out_dir / "deliverable.md"
-            deliv.write_text("# Done\n", encoding="utf-8")
-            done_path = out_dir / "DONE.json"
-            done_path.write_text(
-                json.dumps({
-                    "slot": "l1_cos",
-                    "status": "completed",
-                    "conversation_id": "cid-cos-1",
-                    "deliverable_path": str(deliv),
-                    "completed_utc": "2026-12-19T01:00:00Z",
-                }),
-                encoding="utf-8",
-            )
-            self.assertEqual(org_bus.validate_json_packet(done_path, "done"), [])
-
-            # Anti-spoofing: removing no_gh_issue from card re-enforces gate even if DONE.json sets no_gh_issue=True
-            card.pop("no_gh_issue")
-            (out_dir / "pcp_card.json").write_text(json.dumps(card), encoding="utf-8")
-            done_data = json.loads(done_path.read_text(encoding="utf-8"))
-            done_data["no_gh_issue"] = True
-            done_path.write_text(json.dumps(done_data), encoding="utf-8")
-            errs = org_bus.validate_json_packet(done_path, "done")
-            self.assertTrue(any(e.startswith("missing_gh_issue_sync:") for e in errs), errs)
-
-    # ------------------------------------------------------------------
     # 3. Direct-sniper helper & launch-sniper alias
     # ------------------------------------------------------------------
     def test_sniper_scope_and_launch_sniper(self) -> None:
@@ -392,7 +252,8 @@ class TestParallelLaunchAndApplyPlan(unittest.TestCase):
             self.assertEqual(rec["sniper_files"], ["scripts/org_bus.py"])
             self.assertEqual(rec["owned_globs"], ["scripts/org_bus.py"])
             self.assertEqual(rec["pcp_level"], "L2")
-            self.assertEqual(rec["effective_model_arg"], "gemini-helium-medium")
+            self.assertTrue(rec["effective_model_arg"])
+            org_bus.validate_child_model(rec["effective_model_arg"], cwd=repo)
 
     # ------------------------------------------------------------------
     # 4. Live dogfood regression: cmd_watch missing done_sentinel

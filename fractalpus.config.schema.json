@@ -518,7 +518,8 @@
       "properties": {
         "active_gear": { "type": "string" },
         "default_gear": { "type": "string" },
-        "auto_shift": { "type": "boolean" }
+        "auto_shift": { "type": "boolean" },
+        "auto_transmission": { "type": "boolean" }
       }
     },
     "jev": {
@@ -536,7 +537,8 @@
             "done_audit": { "type": "boolean" },
             "merge_train_pr_gate": { "type": "boolean" },
             "watch_ingest": { "type": "boolean" },
-            "routing_bandit": { "type": "boolean" }
+            "routing_bandit": { "type": "boolean" },
+            "route_model": { "type": "boolean" }
           }
         },
         "budget": {

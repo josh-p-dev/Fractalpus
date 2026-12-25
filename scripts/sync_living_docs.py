@@ -1410,6 +1410,30 @@ def _render_architecture_runtime_snapshot(facts: dict[str, Any]) -> str:
     )
 
 
+def _wrap_inventory_items(
+    prefix: str,
+    items: list[str],
+    *,
+    max_width: int = 220,
+    continuation_indent: str = "  ",
+    sep: str = " · ",
+) -> list[str]:
+    """Wrap backtick-quoted inventory items so every line stays under ``max_width`` chars."""
+    if not items:
+        return []
+    wrapped: list[str] = []
+    current = f"{prefix}{items[0]}"
+    for item in items[1:]:
+        candidate = f"{current}{sep}{item}"
+        if len(candidate) <= max_width:
+            current = candidate
+        else:
+            wrapped.append(current)
+            current = f"{continuation_indent}{item}"
+    wrapped.append(current)
+    return wrapped
+
+
 def _render_readme_live_metrics(facts: dict[str, Any]) -> str:
     ver = facts["version"]
     cli_count = facts["cli_count"]
@@ -1447,6 +1471,44 @@ def _render_readme_live_metrics(facts: dict[str, Any]) -> str:
         f"| **Gear & Auto-Transmission** | `{gear_default}` (`auto_transmission: {auto_tx}`) | `fractalpus.config.json` (`gear_state`) |",
         f"| **Topology & Sniper Fast Path** | `#unlimited` (`null` caps) · `sniper_max_files: {sniper_max_files}` | `fractalpus.config.json` (`topology`) |",
     ]
+    core_roles = sorted(
+        {str(r).strip() for r in (facts.get("core_roles") or []) if isinstance(r, str) and r.strip()}
+    )
+    skills = sorted(
+        {str(s).strip() for s in (facts.get("skills") or []) if isinstance(s, str) and s.strip()}
+    )
+    cli_commands = sorted(
+        {str(c).strip() for c in (facts.get("cli_commands") or []) if isinstance(c, str) and c.strip()}
+    )
+    if core_roles or skills or cli_commands:
+        lines.extend([
+            "",
+            "<details>",
+            f"<summary>Live Inventory ({cli_count} CLI commands · {role_count} PCP roles · {skill_count} skills)</summary>",
+            "",
+        ])
+        if core_roles:
+            lines.extend(
+                _wrap_inventory_items(
+                    f"- **PCP Roles ({len(core_roles)}):** ",
+                    [f"`{role}`" for role in core_roles],
+                )
+            )
+        if skills:
+            lines.extend(
+                _wrap_inventory_items(
+                    f"- **Skills ({len(skills)}):** ",
+                    [f"`/{skill}`" for skill in skills],
+                )
+            )
+        if cli_commands:
+            lines.extend(
+                _wrap_inventory_items(
+                    f"- **CLI Commands ({len(cli_commands)}):** ",
+                    [f"`fractalpus {cmd}`" for cmd in cli_commands],
+                )
+            )
+        lines.extend(["", "</details>"])
     return "\n".join(lines)
 
 

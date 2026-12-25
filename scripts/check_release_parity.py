@@ -807,6 +807,111 @@ def _check_additive_line_pair(found: str, expected: str) -> tuple[bool, bool]:
     return True, any(live > doc for doc, live in zip(doc_counts, live_counts))
 
 
+_DETAILS_SECTION_HEADER_RE = re.compile(r"^(-\s+\*\*[^*]+\*\*:?)\s+(.+)$")
+_INVENTORY_TOKEN_LIST_RE = re.compile(r"`[^`]+`(?:\s+·\s+`[^`]+`)*")
+_BACKTICK_TOKEN_RE = re.compile(r"`([^`]+)`")
+
+
+def _parse_details_inventory(
+    inner_lines: list[str],
+) -> tuple[str, list[tuple[str, set[str]]]] | None:
+    """Parse ``<details>...</details>`` inner lines into ``(summary, [(header, tokens), ...])``."""
+    summary: str | None = None
+    sections: list[tuple[str, set[str]]] = []
+
+    for raw_line in inner_lines:
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if summary is None:
+            if not (stripped.startswith("<summary>") and stripped.endswith("</summary>")):
+                return None
+            summary = stripped
+            continue
+
+        header_match = _DETAILS_SECTION_HEADER_RE.match(stripped)
+        if header_match:
+            header = header_match.group(1)
+            rest = header_match.group(2).strip()
+            if not _INVENTORY_TOKEN_LIST_RE.fullmatch(rest):
+                return None
+            tokens = set(_BACKTICK_TOKEN_RE.findall(rest))
+            if not tokens:
+                return None
+            sections.append((header, tokens))
+            continue
+
+        if sections and raw_line[:1].isspace() and _INVENTORY_TOKEN_LIST_RE.fullmatch(stripped):
+            tokens = set(_BACKTICK_TOKEN_RE.findall(stripped))
+            if not tokens:
+                return None
+            sections[-1][1].update(tokens)
+            continue
+
+        return None
+
+    if summary is None or not sections:
+        return None
+    return summary, sections
+
+
+def _check_additive_details_inner(
+    actual_inner: list[str],
+    expected_inner: list[str],
+) -> tuple[bool, bool]:
+    """Validate monotonic additive inventory updates inside a ``<details>`` block."""
+    actual_parsed = _parse_details_inventory(actual_inner)
+    expected_parsed = _parse_details_inventory(expected_inner)
+    if actual_parsed is None or expected_parsed is None:
+        return False, False
+
+    actual_summary, actual_sections = actual_parsed
+    expected_summary, expected_sections = expected_parsed
+
+    saw_increase = False
+    valid_summary, inc_summary = _check_additive_line_pair(actual_summary, expected_summary)
+    if not valid_summary:
+        return False, False
+    if inc_summary:
+        saw_increase = True
+
+    if len(actual_sections) != len(expected_sections):
+        return False, False
+
+    for (a_hdr, a_tokens), (e_hdr, e_tokens) in zip(actual_sections, expected_sections):
+        valid_hdr, inc_hdr = _check_additive_line_pair(a_hdr, e_hdr)
+        if not valid_hdr:
+            return False, False
+        if inc_hdr:
+            saw_increase = True
+        if not (a_tokens <= e_tokens):
+            return False, False
+        if len(e_tokens) > len(a_tokens):
+            saw_increase = True
+
+    return True, saw_increase
+
+
+def _split_details_block(
+    lines: list[str],
+) -> tuple[list[str], str, list[str], str, list[str]] | None:
+    """Split lines into ``(before, open_tag, inner, close_tag, after)`` if one ``<details>`` exists."""
+    start_indices = [idx for idx, line in enumerate(lines) if line.strip() == "<details>"]
+    end_indices = [idx for idx, line in enumerate(lines) if line.strip() == "</details>"]
+    if len(start_indices) != 1 or len(end_indices) != 1:
+        return None
+    start_idx, end_idx = start_indices[0], end_indices[0]
+    if end_idx <= start_idx:
+        return None
+    return (
+        lines[:start_idx],
+        lines[start_idx],
+        lines[start_idx + 1 : end_idx],
+        lines[end_idx],
+        lines[end_idx + 1 :],
+    )
+
+
 def _is_additive_capability_count_drift(item: dict[str, Any]) -> bool:
     """Return True iff *item* is a monotonic additive numeric count drift.
 
@@ -833,7 +938,36 @@ def _is_additive_capability_count_drift(item: dict[str, Any]) -> bool:
             return False
         actual_lines = actual_block.splitlines()
         expected_lines = expected_block.splitlines()
-        if not actual_lines or len(actual_lines) != len(expected_lines):
+        if not actual_lines or not expected_lines:
+            return False
+
+        actual_split = _split_details_block(actual_lines)
+        expected_split = _split_details_block(expected_lines)
+        if actual_split is not None and expected_split is not None:
+            a_before, a_open, a_inner, a_close, a_after = actual_split
+            e_before, e_open, e_inner, e_close, e_after = expected_split
+            if (
+                a_open != e_open
+                or a_close != e_close
+                or len(a_before) != len(e_before)
+                or len(a_after) != len(e_after)
+            ):
+                return False
+            saw_increase = False
+            for a_line, e_line in list(zip(a_before, e_before)) + list(zip(a_after, e_after)):
+                valid, increased = _check_additive_line_pair(a_line, e_line)
+                if not valid:
+                    return False
+                if increased:
+                    saw_increase = True
+            valid_inner, inc_inner = _check_additive_details_inner(a_inner, e_inner)
+            if not valid_inner:
+                return False
+            if inc_inner:
+                saw_increase = True
+            return saw_increase
+
+        if len(actual_lines) != len(expected_lines):
             return False
         saw_increase = False
         for a_line, e_line in zip(actual_lines, expected_lines):

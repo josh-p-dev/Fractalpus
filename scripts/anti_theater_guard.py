@@ -45,6 +45,11 @@ _JEV_SSOT_PREFIXES = (
     "docs/",
 )
 _JEV_SHADOW_RE = re.compile(r"api\.typesafe\.ai", re.IGNORECASE)
+_JEV_PRICING_SSOT_FILE = "fractalpus/budget/ledger.py"
+_JEV_PRICING_SHADOW_RE = re.compile(
+    r"^\s*[A-Za-z_]*TYPESAFE_STD_2027_[A-Za-z0-9_]*\s*(?::\s*[^=\n]+)?=\s*(?!=)",
+    re.IGNORECASE,
+)
 
 _MODEL_SSOT_FILES = {
     "fractalpus.config.json",
@@ -501,6 +506,20 @@ def _check_diff_ssot_shadows(
                     "line": lineno,
                     "message": "Added line duplicates Jev API URL literal ('api.typesafe.ai') outside canonical SSOT.",
                     "remediation": "Import Jev endpoint/pricing constants from scripts/jev_adapter.py or fractalpus/budget/ledger.py.",
+                }
+            )
+        if (
+            norm != _JEV_PRICING_SSOT_FILE
+            and not norm.startswith("tests/")
+            and _JEV_PRICING_SHADOW_RE.search(text)
+        ):
+            findings.append(
+                {
+                    "rule": "ssot_shadow_literal",
+                    "file": norm,
+                    "line": lineno,
+                    "message": "Added line duplicates TypeSafe 2027 hosted Jev pricing constant outside canonical SSOT.",
+                    "remediation": "Import from fractalpus.budget.ledger instead of duplicating SSOT pricing literals.",
                 }
             )
         if norm not in _MODEL_SSOT_FILES and _MODEL_SLUG_RE.search(text):

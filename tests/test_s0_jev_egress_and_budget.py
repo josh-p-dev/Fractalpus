@@ -117,7 +117,10 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
 
 
 def _make_fake_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("TYPESAFE_API_KEY", "ts" + "_" + "synthetic_offline_key")
+    synthetic_key = "ts" + "_" + "synthetic_offline_key"
+    monkeypatch.setenv("JEV_API_KEY", synthetic_key)
+    monkeypatch.delenv("JEV_API_KEY_FILE", raising=False)
+    monkeypatch.setenv("TYPESAFE_API_KEY", synthetic_key)
     monkeypatch.setenv("TYPESAFE_API_URL", "https://api.typesafe.ai/v1/systemone")
 
 

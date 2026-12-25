@@ -1508,9 +1508,9 @@ def _execute_post_with_retry(
                 return None, attempts, "unavailable", _redact_secrets(f"http_{code}", extra_secrets=extra), err_summary, None
             err_summary = _read_http_error_summary(exc, extra_secrets=extra)
             return None, attempts, "unavailable", _redact_secrets(f"http_{code}", extra_secrets=extra), err_summary, None
-        except http.client.IncompleteRead:
+        except (TimeoutError, http.client.IncompleteRead):
             return None, attempts, "unavailable", "network_error", None, None
-        except (TimeoutError, urllib.error.URLError, ConnectionError, OSError, http.client.RemoteDisconnected):
+        except (urllib.error.URLError, ConnectionError, OSError, http.client.RemoteDisconnected):
             if attempts < max_attempts:
                 backoff = min(4.0, 0.25 * (2 ** (attempts - 1)))
                 if backoff > 0:

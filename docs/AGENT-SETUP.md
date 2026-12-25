@@ -1,8 +1,8 @@
-# Fractalpus (`v3.4.0`) — Agent-Native Setup & Configuration Reference
+# Fractalpus (`v3.4.1`) — Agent-Native Setup & Configuration Reference
 
 **Plain-English intro:** If you've ever watched a single AI coding session lose the plot halfway through a big feature, overwrite its own work, or burn tokens re-explaining the repo, Fractalpus fixes that. It turns any repository into a coordinated multi-agent team with strict file ownership, automatic context recovery, built-in safety guardrails, and GitHub Issues as shared memory — using pure Python 3.10+ stdlib with zero third-party dependencies.
 
-This guide is for both human maintainers and autonomous AI agents (Antigravity, Codex, Claude Code, Cursor, or custom harnesses) installing, configuring, and verifying **Fractalpus `v3.4.0`** (*Octopus fractalis agenticus*).
+This guide is for both human maintainers and autonomous AI agents (Antigravity, Codex, Claude Code, Cursor, or custom harnesses) installing, configuring, and verifying **Fractalpus `v3.4.1`** (*Octopus fractalis agenticus*).
 
 > **For Agents Reading This Repo:** If a user asks you to set up, onboard, configure, tune, or upgrade Fractalpus in their repository, **follow [`AGENT-ONBOARDING-INTERVIEW.md`](AGENT-ONBOARDING-INTERVIEW.md) first**. It provides the Phase 0 auto-inspection checklist, Day-1 branching setup interview, and Day-2+ lifecycle routing table, linking back here only for deep schema/CLI details.
 
@@ -25,10 +25,10 @@ This guide is for both human maintainers and autonomous AI agents (Antigravity, 
 
 Fractalpus packages a collision-free `fractalpus/` Python namespace (`fractalpus.cli`, `fractalpus.org_bus`, `fractalpus.gh_board`, `fractalpus.config_loader`, `fractalpus.migrations`, `fractalpus.hooks`) with the complete plugin tree bundled inside `fractalpus/_plugin_root/` via the in-tree PEP 517 backend (`fractalpus/_build_backend.py`) and wheel data files including `share/fractalpus/assets/logo.svg` (sourced from `assets/logo.svg`). Top-level `scripts/` and `hooks/` packages are never installed into downstream `site-packages/`.
 
-**Option A — Pinned `v3.4.0` Release Wheel (One-Liner):**
+**Option A — Pinned `v3.4.1` Release Wheel (One-Liner):**
 
 ```bash
-pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v3.4.0/fractalpus-3.4.0-py3-none-any.whl
+pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v3.4.1/fractalpus-3.4.1-py3-none-any.whl
 fractalpus install --mode copy
 fractalpus doctor --repo /path/to/your-repo
 ```
@@ -115,15 +115,14 @@ Files stamped by `fractalpus init`:
 - **Helium `eco` defaults:** Default `eco` gear tier routing locks `l1` and `l2` to `gemini-helium-medium` and `l3`, `l3_subagent`, `worker`, and `subagent` to `gemini-helium-low`.
 
 <!-- FRACTALPUS:AUTOGEN:START -->
-> **Live Release Summary (`v3.4.0` — Auto-Synced):**
+> **Live Release Summary (`v3.4.1` — Auto-Synced):**
 > - **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`) — zero arbitrary slot caps; bounded only by disjoint file ownership and physical backpressure.
 > - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
 > - **Verified Surface Parity:** `59` top-level `fractalpus` CLI commands · `5` PCP levels × `9` core PCP roles · `18` bundled skills · `65` scripts.
-> - **Latest Highlights (`v3.4.0` from `CHANGELOG.md`):**
->   - **Project Ghost Hands (MAX CUL v4) (`#1746`, `#1747`, `#1760`, `#1861`, `#1838`, `#1894`, `#1895`, `#1897`, `#1889`):** Shipped the 3-tier Win32 Desktop Matrix (`cul_cli.exe`/`culd.exe` prebuilt Windows…
->   - **Hosted `jev-1.16.0` Automatic Transmission Default-ON Downstream (`#1877`/`#1900`, `#1858`/`#1890`):** Enabled live hosted `jev-1.16.0` (`https://api.typesafe.ai`) gearing (`eco|cruise|high|overdrive`)…
->   - **Runtime Organ-Wiring & Live-Activation Audit (`--strict`) + Rev-32 Halved Sub-L0 Shift Budgets (`#1888`/`#1893`, `#1877`/`#1900`):** Added fail-closed `python -B -m fractalpus.organ_activation_audit…
->   - **`fractalpus exorcise` (`/exorcise`) Brownfield Healing & Anti-Sandbagging / Anti-Meta-Substitution (`#1823`/`#1866`, `#1903`/`#1913`, `#1808`/`#1899`):** Shipped AI-native brownfield repo exorcism…
+> - **Latest Highlights (`v3.4.1` from `CHANGELOG.md`):**
+>   - **`<3-Min` Zero-Drag Release & CI Pipeline (`#1835`):** Switched `push: main` `--tdd-slop-guard` to diff-scoped checking, moved main verification to a fast 1-shard invariant gate, streamlined the Python…
+>   - **Full `v3.4.0` Batteries-Included Living Organism Payload:** Carries forward Project Ghost Hands (`MAX CUL v4`), hosted `jev-1.16.0` Auto-Transmission default-ON, Runtime Organ-Wiring Audit (`--strict`)…
+>   - **Pytest CI Env-Isolation & Clean-Checkout Organ Audit Parity:** Hardened `tests/conftest.py` CI environment isolation and ensured clean-checkout parity for `python -B -m fractalpus.organ_activation_audit…
 > - **Single-Source Sync Gate:** `python -B scripts/sync_living_docs.py --write` (deterministic, offline-safe CI parity check).
 <!-- FRACTALPUS:AUTOGEN:END -->
 
@@ -220,9 +219,9 @@ Files stamped by `fractalpus init`:
 
 ---
 
-## 4. Native CLI Reference (All 59 Top-Level Commands — v3.4.0)
+## 4. Native CLI Reference (All 59 Top-Level Commands — v3.4.1)
 
-Fractalpus `v3.4.0` exposes **59 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
+Fractalpus `v3.4.1` exposes **59 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
 
 Key nested v3 surfaces:
 - **Dad-mode diagnostics:** `fractalpus v3-status`, `fractalpus v3-doctor`, `fractalpus live-probes`, `fractalpus capabilities --verify-live`
@@ -295,7 +294,7 @@ Key nested v3 surfaces:
 
 > **Merge-train crosscheck:** `fractalpus train run --branches feature-a feature-b --crosscheck [--crosscheck-policy {advisory,gate,gate_p0}] [--crosscheck-cmd <cmd>]` runs the 4-variant behavioral crosscheck during train execution (`--branches` is required; defaults to enabled with `gate_p0` for 2+ branches, `advisory` otherwise) and attaches `crosscheck_result` to the receipt (see [`docs/wave11_cli.md`](wave11_cli.md)).
 
-### Fleet Lifecycle & Upgrade (`v3.4.0`)
+### Fleet Lifecycle & Upgrade (`v3.4.1`)
 
 See [`UPGRADING.md`](UPGRADING.md) or invoke `/upgrade` ([`skills/upgrade/SKILL.md`](../skills/upgrade/SKILL.md)) for full upgrade & `SessionStart` auto-sync details.
 
@@ -376,7 +375,7 @@ fractalpus board close --repo owner/name --issue <M> --comment "Merged in #<PR> 
 
 ## 5. Strict 4-Tier Topology, 5×9 PCP Matrix & 17 Bundled Skills
 
-Fractalpus `v3.4.0` enforces the **strict 4-tier architecture** (`l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`):
+Fractalpus `v3.4.1` enforces the **strict 4-tier architecture** (`l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`):
 
 ```text
 L0 (org_bus:L1) -> L1 (org_bus:L2) -> L2 (org_bus:L3) -> Top-Level Mode A L3 -> Native /swarm Atomic Subagents
@@ -503,7 +502,7 @@ Controls the strict 4-tier fan-out contract enforced by `hooks/fractal_topology_
 | `routing` | `mode` (`"balanced"` \| `"budget-fast"` \| `"frontier-heavy"`), `allow_fallback` (`true`), `respect_role_overrides` (`true`) |
 | `chief_of_staff` | `enabled` (`true`), `role` (`"chief_of_staff"`), `default_model_tier` (`"worker"`), `allow_at_levels` (`["L0", "L1", "L2", "L3"]`) |
 
-### Control Plane & Runtime Config Sections (Live in `v3.4.0`)
+### Control Plane & Runtime Config Sections (Live in `v3.4.1`)
 
 All six configuration sections below are schema-validated in `fractalpus.config.json` / `fractalpus.config.schema.json` and backed by live bundled modules in `scripts/` (`org_bus_supervisor.py`, `graveyard_graph.py`, `merge_train.py`, `routing_bandit.py`, `rsi_propose.py`, `org_vitals.py`, `ci_router.py`) and native CLI commands (`fractalpus top`, `fractalpus train`, `fractalpus crosscheck`, `fractalpus cul`, `fractalpus gear`, `fractalpus vitals`, `fractalpus watch`).
 

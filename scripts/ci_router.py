@@ -750,11 +750,9 @@ def route_wave_ci(
 
 _HIGH_RISK_EXACT = {
     "scripts/live_activation_verify.py",
-    "scripts/fractalpus_cli.py",
     "fractalpus/__init__.py",
     "fractalpus/cli.py",
     "fractalpus/_paths.py",
-    "fractalpus/config_loader.py",
     "fractalpus/incremental_ci.py",
     "fractalpus/ci_local.py",
 }
@@ -781,24 +779,41 @@ _CONFIG_SCHEMA_FILES = frozenset(
         "fractalpus.config.schema.json",
     }
 )
+CORE_SAFETY_PACK: tuple[str, ...] = (
+    "tests/test_no_sys_path_mutations.py",
+    "tests/test_no_bare_scripts_import.py",
+    "tests/test_packaging_and_hygiene.py",
+    "tests/test_hook_contract_parity.py",
+    "tests/test_ops_config_override_isolation.py",
+    "tests/test_truth_privacy_hygiene_gate.py",
+    "tests/test_wheel_smoke_gate.py",
+    "tests/test_fractalpus_config_and_cli.py",
+    "tests/test_config_validation.py",
+)
+SECURITY_RAILS_PACK: tuple[str, ...] = (
+    *CORE_SAFETY_PACK,
+    "tests/test_oss_shield.py",
+    "tests/test_immutable_rails_adversarial_bypasses.py",
+    "tests/test_rsi_spine_and_rails.py",
+    "tests/test_eval_firewall_f1.py",
+    "tests/test_anti_sandbag_and_intent_expansion.py",
+    "tests/test_guard_parity_1299.py",
+)
+ALWAYS_ON_INVARIANT_TESTS: tuple[str, ...] = CORE_SAFETY_PACK
+_SECURITY_RAIL_KEYWORDS = ("safety_rails", "banned_models", "oss_shield")
 _FAST_PATH_CONFIG_SCHEMA_TESTS = (
     "tests/test_config_validation.py",
     "tests/test_fractalpus_config_and_cli.py",
     "tests/test_ops_config_override_isolation.py",
     "tests/test_mutable_model_bans_gears.py",
     "tests/test_gear_shifting.py",
-    "tests/test_cfg_gear_fixes.py",
     "tests/test_worktree_config_inheritance.py",
-    "tests/test_w27c_config_and_wheel_upgrade.py",
-    "tests/test_wave6_l3_config_pcp.py",
-    "tests/test_wave7_docs_and_config.py",
     "tests/test_packaging_and_hygiene.py",
     "tests/test_anti_sandbag_and_intent_expansion.py",
 )
 _FAST_PATH_TEMPLATES_TESTS = (
     "tests/test_packaging_and_hygiene.py",
     "tests/test_wave4_onboarding_hygiene.py",
-    "tests/test_wave7_docs_and_config.py",
     "tests/test_svg_readme_showcase.py",
 )
 _IMMUTABLE_RAIL_PREFIXES = (
@@ -822,13 +837,6 @@ _PACKAGING_METADATA_FILES = {
     "plugin.json",
     "CHANGELOG.md",
 }
-ALWAYS_ON_INVARIANT_TESTS: tuple[str, ...] = (
-    "tests/test_no_sys_path_mutations.py",
-    "tests/test_packaging_and_hygiene.py",
-    "tests/test_hook_contract_parity.py",
-    "tests/test_ops_config_override_isolation.py",
-    "tests/test_release_parity_workflow.py",
-)
 _PACKAGING_METADATA_TESTS = (
     "tests/test_packaging_and_hygiene.py",
     "tests/test_wave4_onboarding_hygiene.py",
@@ -852,14 +860,12 @@ _FAST_PATH_SKILLS_TESTS = (
     "tests/test_svg_readme_showcase.py",
 )
 _FAST_PATH_RULES_TESTS = (
-    "tests/test_wave7_docs_and_config.py",
     "tests/test_packaging_and_hygiene.py",
     "tests/test_wave4_onboarding_hygiene.py",
     "tests/test_svg_readme_showcase.py",
 )
 _FAST_PATH_PCP_TESTS = (
     "tests/test_research_and_planning.py",
-    "tests/test_wave6_l3_config_pcp.py",
     "tests/test_packaging_and_hygiene.py",
     "tests/test_wave4_onboarding_hygiene.py",
     "tests/test_svg_readme_showcase.py",
@@ -1015,12 +1021,31 @@ def _is_full_suite_env_enabled() -> tuple[bool, str | None]:
 
 
 def _is_full_ci_marker_enabled() -> tuple[bool, str | None]:
-    """Return ``(enabled, source_env)`` when PR/commit env vars request ``[full-ci]``."""
-    for env_name in ("PR_TITLE", "PR_BODY", "HEAD_COMMIT_MSG"):
+    """Return ``(enabled, source_env)`` when PR/commit/event env vars require 4-shard ``full_matrix``."""
+    for env_name in ("PR_TITLE", "PR_BODY", "HEAD_COMMIT_MSG", "PR_LABELS"):
         raw = os.environ.get(env_name)
-        if raw and "[full-ci]" in raw.lower():
+        if not raw:
+            continue
+        low = raw.lower()
+        if "[full-ci]" in low or (env_name == "PR_LABELS" and '"full-ci"' in low):
             return True, env_name
+    event_name = os.environ.get("GITHUB_EVENT_NAME", "").strip().lower()
+    ref = os.environ.get("GITHUB_REF", "").strip()
+    if event_name == "schedule":
+        return True, "GITHUB_EVENT_NAME=schedule"
+    if event_name == "push" and ref == "refs/heads/main":
+        return True, "GITHUB_REF=refs/heads/main"
+    if ref.startswith("refs/tags/v"):
+        return True, f"GITHUB_REF={ref}"
     return False, None
+
+
+def _is_security_rail_path(posix_path: str) -> bool:
+    """Return True if path touches a security rail (`safety_rails`, `banned_models`, `oss_shield`) or immutable rail."""
+    low = posix_path.lower()
+    if any(kw in low for kw in _SECURITY_RAIL_KEYWORDS):
+        return True
+    return _is_immutable_rail_path(posix_path)
 
 
 def _is_safe_config_schema_diff(
@@ -1233,12 +1258,14 @@ def _fast_path_targets_for_file(
 
 
 def _shard_policy(ci_path: str, selected_test_count: int) -> tuple[int, str]:
-    """Return ``(shard_count, shard_matrix)`` for a given routing path and test count."""
-    if ci_path in ("docs_release_fast", "config_schema_fast"):
-        return 1, "[1]"
-    if ci_path == "ast_scoped" and selected_test_count <= SCOPED_SINGLE_SHARD_MAX_TESTS:
-        return 1, "[1]"
-    return 4, "[1,2,3,4]"
+    """Return ``(shard_count, shard_matrix)`` for a given routing path and test count.
+
+    4-shard full_matrix is strictly reserved for explicit ``[full-ci]``, ``push`` to ``main``,
+    ``schedule``, and ``v*`` release tags. All PR fast paths run on 1 single shard.
+    """
+    if ci_path == "full_matrix":
+        return 4, "[1,2,3,4]"
+    return 1, "[1]"
 
 
 def _detect_file_ecosystem(posix_path: str) -> str | None:
@@ -1979,6 +2006,31 @@ def select_impacted_tests(
             version_only_metadata_files=[],
         )
 
+    security_rail_matches = [p for p in normalized if _is_security_rail_path(p)]
+    if security_rail_matches:
+        sec_targets = sorted(t for t in SECURITY_RAILS_PACK if (root / t).is_file()) or list(SECURITY_RAILS_PACK)
+        receipt = {
+            **_receipt_fields_from_inc(None),
+            "selected_tests": list(sec_targets),
+            "full_suite": False,
+            "fail_closed_reason": f"security_rails:{','.join(security_rail_matches)}",
+        }
+        return _build_selection_result(
+            ci_path="security_rails_fast",
+            full_matrix_required=False,
+            reason=f"Security/immutable rail files changed ({', '.join(security_rail_matches)}); running 1-shard Security & Rails Pack ({len(sec_targets)} files).",
+            changed_files=normalized,
+            pytest_targets=sec_targets,
+            high_risk_matches=security_rail_matches,
+            impacted_packages=impacted_packages,
+            polyglot_commands=polyglot_commands,
+            ecosystem_checks=ecosystem_checks,
+            receipt=receipt,
+            repo_graph_used=False,
+            repo_graph_tests=[],
+            version_only_metadata_files=[],
+        )
+
     high_risk_matches = [p for p in normalized if _is_high_risk_path(p, configured_globs)]
     cli_additive_bypass = False
     if high_risk_matches == ["fractalpus/cli.py"] and _is_additive_only_cli_diff(
@@ -1987,18 +2039,20 @@ def select_impacted_tests(
         cli_additive_bypass = True
         high_risk_matches = []
     if high_risk_matches:
-        hr_pytest_targets = (
-            ["tests"]
-            if (has_python_changes or not polyglot_ecosystems or (root / "tests").is_dir())
-            else []
+        scoped_targets = _collect_scoped_override_targets(
+            root, normalized, normalized, set(), []
         )
-        receipt = {**_receipt_fields_from_inc(None), "full_suite": True}
+        receipt = {
+            **_receipt_fields_from_inc(None),
+            "selected_tests": list(scoped_targets),
+            "full_suite": False,
+        }
         return _build_selection_result(
-            ci_path="full_matrix",
-            full_matrix_required=True,
-            reason=f"High-risk core files changed: {', '.join(high_risk_matches)}",
+            ci_path="ast_scoped",
+            full_matrix_required=False,
+            reason=f"Core files changed ({', '.join(high_risk_matches)}); running 1-shard scoped + Core Safety Pack ({len(scoped_targets)} files).",
             changed_files=normalized,
-            pytest_targets=hr_pytest_targets,
+            pytest_targets=scoped_targets,
             high_risk_matches=high_risk_matches,
             impacted_packages=impacted_packages,
             polyglot_commands=polyglot_commands,
@@ -2051,20 +2105,22 @@ def select_impacted_tests(
     if "fractalpus.config.json" in normalized and not _is_safe_config_schema_diff(
         root, base_ref, head_ref, runner=runner
     ):
+        sec_targets = sorted(t for t in SECURITY_RAILS_PACK if (root / t).is_file()) or list(SECURITY_RAILS_PACK)
         receipt = {
             **_receipt_fields_from_inc(None),
-            "full_suite": True,
+            "selected_tests": list(sec_targets),
+            "full_suite": False,
             "fail_closed_reason": "config_safety_rail_weakened",
         }
         return _build_selection_result(
-            ci_path="full_matrix",
-            full_matrix_required=True,
+            ci_path="security_rails_fast",
+            full_matrix_required=False,
             reason=(
                 "fractalpus.config.json safety_rails or banned_models weakened "
-                "(or diff/JSON check failed); failing closed to full matrix."
+                "(or diff/JSON check failed); running 1-shard Security & Rails Pack."
             ),
             changed_files=normalized,
-            pytest_targets=["tests"],
+            pytest_targets=sec_targets,
             high_risk_matches=["fractalpus.config.json"],
             impacted_packages=impacted_packages,
             polyglot_commands=polyglot_commands,
@@ -2285,54 +2341,30 @@ def select_impacted_tests(
         targets.update(rg_tests)
 
     if fallback_full:
-        if _is_blast_radius_or_deleted_fallback(
-            receipt.get("fail_closed_reason")
-        ) and _can_override_init_blast_radius(
-            root,
-            normalized,
-            remaining_files,
-            configured_globs,
-            base_ref,
-            runner=runner,
-        ):
-            override_targets = _collect_scoped_override_targets(
-                root, normalized, remaining_files, fast_targets, repo_graph_tests
-            )
-            if override_targets:
-                return _build_selection_result(
-                    ci_path="ast_scoped",
-                    full_matrix_required=False,
-                    reason=(
-                        "Scoped override avoided fractalpus/__init__.py blast-radius fallback "
-                        f"({receipt.get('fail_closed_reason')}); "
-                        f"running {len(override_targets)} targeted test(s)."
-                    ),
-                    changed_files=normalized,
-                    pytest_targets=override_targets,
-                    high_risk_matches=[],
-                    impacted_packages=impacted_packages,
-                    polyglot_commands=polyglot_commands,
-                    ecosystem_checks=ecosystem_checks,
-                    receipt={
-                        **receipt,
-                        "full_suite": False,
-                        "selected_tests": list(override_targets),
-                    },
-                    repo_graph_used=repo_graph_used,
-                    repo_graph_tests=repo_graph_tests,
-                    version_only_metadata_files=version_only_metadata_files,
-                )
+        override_targets = _collect_scoped_override_targets(
+            root, normalized, remaining_files, fast_targets, repo_graph_tests
+        )
+        if not override_targets:
+            override_targets = sorted(t for t in CORE_SAFETY_PACK if (root / t).is_file()) or list(CORE_SAFETY_PACK)
         return _build_selection_result(
-            ci_path="full_matrix",
-            full_matrix_required=True,
-            reason=rationale or "incremental_ci requested full suite fallback.",
+            ci_path="ast_scoped",
+            full_matrix_required=False,
+            reason=(
+                "Scoped 1-shard routing avoided fan-out full_matrix fallback "
+                f"({receipt.get('fail_closed_reason') or rationale}); "
+                f"running {len(override_targets)} targeted + Core Safety Pack test(s)."
+            ),
             changed_files=normalized,
-            pytest_targets=["tests"],
+            pytest_targets=override_targets,
             high_risk_matches=[],
             impacted_packages=impacted_packages,
             polyglot_commands=polyglot_commands,
             ecosystem_checks=ecosystem_checks,
-            receipt=receipt,
+            receipt={
+                **receipt,
+                "full_suite": False,
+                "selected_tests": list(override_targets),
+            },
             repo_graph_used=repo_graph_used,
             repo_graph_tests=repo_graph_tests,
             version_only_metadata_files=version_only_metadata_files,

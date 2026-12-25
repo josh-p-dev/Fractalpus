@@ -61,6 +61,7 @@ jobs:
           INPUT_FULL: ${{ inputs.full_matrix }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
+          PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
         run: |
           emit_defaults() {
             {

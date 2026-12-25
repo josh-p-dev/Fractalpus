@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.8.2] - 2026-12-25
+
+Patch release **Fractalpus v3.8.2** (packaging P0 `#2220` / PR `#2222` fixes for immediate host upgrade ahead of the `v3.9.0` megaswarm).
+
+### Fixed & Changed
+- **Topology Guard — Ban L0/L1/L2 `research` Subagents (`#2220`, `#2222`):** Hard-banned `invoke_subagent(research)` from L0/L1/L2 in `hooks/fractal_topology_guard.py` (and `rules/AGENTS.md`, `pcp/levels/l0.md`, `pcp/levels/l1.md`, `skills/exorcise/SKILL.md`, `skills/research-plan/SKILL.md`) so investigation and council orchestration flows through `fractalpus bus`.
+- **Exorcist Bus Manifest Emission & Dogfood Harvest Fixes (`#2220`, `#2222`):** Auto-emitted ready-to-launch `fractalpus bus` council manifests from `fractalpus/exorcist.py` and fixed dogfood harvest bugs (false-positive TODO/empty-body scans and module-reference resolution).
+- **`bus_cells` Concurrent Lazy-Loading Race (`#2220`, `#2222`):** Fixed `fractalpus/bus_cells` concurrent lazy-cell loading race (`call_cs` in `fractalpus bus retire --all-completed --archive`).
+- **`fractalpus doctor` Stale `.egg-info` Skew False Positive (`#2220`, `#2222`):** Fixed `fractalpus doctor` / `doctor_caps_cell.py` `capabilities_skew` false positive when stale local `.egg-info` shadows installed `site-packages/*.dist-info`.
+
 ## [3.8.1] - 2026-12-25
 
 Patch release **Fractalpus v3.8.1** (append-only immutable SemVer patch release carrying the full `v3.8.0` 45-PR payload, matching `v3.4.1` immutable tag discipline — tag `v3.8.0` was never rewritten).

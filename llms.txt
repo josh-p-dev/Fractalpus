@@ -1,4 +1,4 @@
-# Fractalpus (`3.8.1`)
+# Fractalpus (`3.8.2`)
 
 > **Multi-level agent organization OS** (*Octopus fractalis agenticus*). Pure Python 3.10+ stdlib (`schema_version: "1.0"`). Strict 4-tier `L0 -> L1 -> L2 -> Mode A L3 -> Native /swarm` topology, `5x9` DRY PCP context recovery, GitHub Epics/Sub-Issues memory, lossless shift handoffs, and living RSI telemetry.
 > **Start here:** [`docs/AGENT-ONBOARDING-INTERVIEW.md`](docs/AGENT-ONBOARDING-INTERVIEW.md) | [`README.md`](README.md) | [`CHANGELOG.md`](CHANGELOG.md) | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
@@ -6,12 +6,12 @@
 ## Quickstart & Release Wheel
 
 ```bash
-pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v3.8.1/fractalpus-3.8.1-py3-none-any.whl
+pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v3.8.2/fractalpus-3.8.2-py3-none-any.whl
 # Track main: pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
 fractalpus install --mode copy
 fractalpus init --auto                        # zero-config Python/TS/Rust/Go discovery + github.repo auto-detect
 fractalpus doctor --repo .                    # validate config, git, gh, hooks.json, scripts, .ops/
-fractalpus status --repo .                    # version 3.8.1, install mode, schema, conflicts
+fractalpus status --repo .                    # version 3.8.2, install mode, schema, conflicts
 fractalpus vitals --assert-live               # anti-dormancy & borax_stub_audit gate
 fractalpus bus status --tree                  # hierarchy tree across active lanes
 fractalpus board board                        # GitHub Epics & Sub-Issues view
@@ -41,7 +41,7 @@ Aliases: `fractalpus init-org` -> `fractalpus init`, `fractalpus worktrees` -> `
 - `fractalpus init` — stamp `AGENTS.md`, `.ops/`, `.ops/fractalpus.lock.json`, and `github.repo` auto-detect (`init --auto`, `--interactive`, `--github-repo`, `--preset`, `--codex-hooks`, `--force`; alias `init-org`).
 - `fractalpus onboard` — guided repository onboarding and readiness verification (`--auto`, `--json`).
 - `fractalpus doctor` — validate config, `git`, `gh`, `hooks.json`, core scripts, `.ops/` (`--repo`, `--fix`, `--json`).
-- `fractalpus status` — version `3.8.1`, install mode, schema, and conflicts (`--repo`, `--json`).
+- `fractalpus status` — version `3.8.2`, install mode, schema, and conflicts (`--repo`, `--json`).
 - `fractalpus upgrade` — refresh wheel/plugin/lockfile across repos (`upgrade --all-repos`, 14 flags above).
 - `fractalpus fleet` — register/manage multi-repo fleets (`add`, `list`, `remove`).
 - `fractalpus models` — configure tiers & bans (`set --l0 --l1 --l2 --l3 --l3-subagent --worker --ban`, `show`).
@@ -95,13 +95,13 @@ Evolved from v2.8.0's 5x8 (40-pair) PCP matrix to 5x9 (45-pair) with mutation_ve
 - **Composition:** `Base + Level + Role + Project + Pins`. `models.role_overrides` defaults `chief_of_staff`, `researcher`, `skeptic`, `verifier` -> `worker`.
 
 <!-- FRACTALPUS:AUTOGEN:START -->
-## Live `v3.8.1` Capabilities & Parity Snapshot
+## Live `v3.8.2` Capabilities & Parity Snapshot
 
-- **Parity & Sync:** `v3.8.1` · `82` top-level CLI commands · `5` PCP levels × `9` core PCP roles · `18` bundled skills · `68` scripts · synced via `scripts/sync_living_docs.py` (offline CI gate).
+- **Parity & Sync:** `v3.8.2` · `82` top-level CLI commands · `5` PCP levels × `9` core PCP roles · `18` bundled skills · `68` scripts · synced via `scripts/sync_living_docs.py` (offline CI gate).
 - **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`), plus `adaptive_topology.sniper_max_files: 10`.
 - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
 - **Capability Index (`fractalpus.capability_discovery`):** `smartscripts_count=0`, `enabled_capabilities_count=0`.
-- **`v3.8.1` Highlights (`CHANGELOG.md`):** **Installed-Wheel `bus_cells` Probe Discovery (`#2218`):** Fixed installed-wheel `_plugin_root` `bus_cells` discovery in… · **Release Smoke-Gate Diagnostics (`#2218`):** Enhanced `.github/workflows/release.yml` to log full `fractalpus doctor` stdout/stderr…
+- **`v3.8.2` Highlights (`CHANGELOG.md`):** **Topology Guard — Ban L0/L1/L2 `research` Subagents (`#2220`, `#2222`):** Hard-banned `invoke_subagent(research)` from L0/L1/L2 in… · **Exorcist Bus Manifest Emission & Dogfood Harvest Fixes (`#2220`, `#2222`):** Auto-emitted ready-to-launch `fractalpus bus` council… · **`bus_cells` Concurrent Lazy-Loading Race (`#2220`, `#2222`):** Fixed `fractalpus/bus_cells` concurrent lazy-cell loading race (`call_cs`…
 - **Release History:** Older release notes live in [`CHANGELOG.md`](CHANGELOG.md).
 <!-- FRACTALPUS:AUTOGEN:END -->
 

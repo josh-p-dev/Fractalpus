@@ -1,11 +1,11 @@
-# Fractalpus Capabilities & Roadmap (v3.5.0)
+# Fractalpus Capabilities & Roadmap (v3.6.0)
 
-> **Single Source of Truth** for what is **Live Today in v3.5.0** versus what is **Planned on the Roadmap**. Deterministically synced via `python -B scripts/sync_living_docs.py --write` (zero network calls in CI).
+> **Single Source of Truth** for what is **Live Today in v3.6.0** versus what is **Planned on the Roadmap**. Deterministically synced via `python -B scripts/sync_living_docs.py --write` (zero network calls in CI).
 
 ---
 
 <!-- FRACTALPUS:AUTOGEN:START -->
-## Live Today (v3.5.0)
+## Live Today (v3.6.0)
 
 | Capability | What It Does & Why It's Powerful | Just Tell Your Agent... | Exact Command |
 | :--- | :--- | :--- | :--- |
@@ -27,9 +27,8 @@
 
 ## Planned Roadmap
 
-Items below are tracked in [ROADMAP.md](./ROADMAP.md) and open GitHub milestones — they are **not** yet shipped as default-on `v3.5.0` capabilities:
+Items below are tracked in [ROADMAP.md](./ROADMAP.md) and open GitHub milestones — they are **not** yet shipped as default-on `v3.6.0` capabilities:
 
-- **`v3.6.0` — Multi-App Swarm Choreography**: Coordinated multi-application workflows and a Cross-Desktop Stigmergic State Bus.
 - **`v3.7.0+` — Multi-Domain Holdout Arena Self-Evolution**: Continuous cross-domain holdout benchmarking and hash-sealed autonomous policy evolution.
 
 For full milestone details, Mermaid roadmap graph, and architectural invariants, see [ROADMAP.md](./ROADMAP.md).

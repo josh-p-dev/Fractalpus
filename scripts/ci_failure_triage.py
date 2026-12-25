@@ -51,6 +51,210 @@ SEVERITY_BY_FAILURE_CLASS: dict[str, str] = {
 }
 
 _GRAVEYARD_LOCK = threading.Lock()
+_FRICTION_FAMILIES_LOCK = threading.Lock()
+
+FRICTION_FAMILIES_RELPATH = Path(".ops") / "friction_families.jsonl"
+
+FAILURE_FAMILY_CATALOG: dict[str, dict[str, Any]] = {
+    "oss_shield_hit": {
+        "offending_gap": "OSS-Shield / PI-001 / policy or secret-scan violation reached CI before local pre-push screening caught it.",
+        "recommended_permanent_fix": "Add or tighten the offending pattern rule in scripts/oss_shield_check.py and run it automatically in local pre-push CI (fractalpus/ci_local.py).",
+        "target_files": ["scripts/oss_shield_check.py", "fractalpus/ci_local.py"],
+    },
+    "bare_scripts_import": {
+        "offending_gap": "An unguarded top-level `from scripts` / `import scripts` import failed outside repo-root sys.path context.",
+        "recommended_permanent_fix": "Replace bare `scripts` imports with package-safe sibling loading via scripts/_sibling_loader.py and enforce via tests/test_no_bare_scripts_import.py.",
+        "target_files": ["tests/test_no_bare_scripts_import.py", "scripts/_sibling_loader.py"],
+    },
+    "sys_path_mutation": {
+        "offending_gap": "Code or tests mutated `sys.path` via `insert`/`append`, violating process isolation hygiene.",
+        "recommended_permanent_fix": "Remove `sys.path.insert`/`sys.path.append` mutations in favor of scripts/_sibling_loader.py or importlib helpers and enforce via tests/test_no_sys_path_mutations.py.",
+        "target_files": ["tests/test_no_sys_path_mutations.py", "scripts/_sibling_loader.py"],
+    },
+    "missing_wheel_package": {
+        "offending_gap": "A runtime module or package is missing from the built wheel distribution under `PYTHONPATH=\"\"`.",
+        "recommended_permanent_fix": "Declare the missing package/module in pyproject.toml packaging configuration and assert wheel importability in tests/test_packaging_and_hygiene.py.",
+        "target_files": ["pyproject.toml", "tests/test_packaging_and_hygiene.py"],
+    },
+    "stale_worktree_lock": {
+        "offending_gap": "A stale git `index.lock`, active worktree lease, or `TrainLockHeldError` blocked merge-train or worktree operations.",
+        "recommended_permanent_fix": "Harden stale-lock detection, PID liveness checks, and lock cleanup in fractalpus/train_state.py and scripts/merge_train.py.",
+        "target_files": ["fractalpus/train_state.py", "scripts/merge_train.py"],
+    },
+    "lint_hygiene": {
+        "offending_gap": "Repository hygiene, anti-theater, stub audit, or lint/type checks reported a policy violation.",
+        "recommended_permanent_fix": "Fix the reported hygiene/lint rule and wire the failing check into local pre-push gates (scripts/check_public_hygiene.py, scripts/anti_theater_guard.py).",
+        "target_files": ["scripts/check_public_hygiene.py", "scripts/anti_theater_guard.py"],
+    },
+    "timeout_flake": {
+        "offending_gap": "A check timed out, hit a deadline, or suffered a transient connection reset / flake.",
+        "recommended_permanent_fix": "Identify the slow or nondeterministic step, bound retries or increase isolation timeouts in fractalpus/ci_local.py, and remove flaky external waits.",
+        "target_files": ["fractalpus/ci_local.py"],
+    },
+    "test_regression": {
+        "offending_gap": "A pytest test assertion or runtime check regressed on the branch.",
+        "recommended_permanent_fix": "Reproduce the failing nodeid(s) locally, fix the root-cause defect, and keep the regression test in tests/ green.",
+        "target_files": ["tests/"],
+    },
+    "unknown": {
+        "offending_gap": "CI failure did not match any known deterministic friction family signature.",
+        "recommended_permanent_fix": "Inspect the raw CI logs manually and add a deterministic signature to FAILURE_FAMILY_CATALOG once the root cause is identified.",
+        "target_files": [],
+    },
+}
+
+_FAILING_CHECK_STATES: frozenset[str] = frozenset(
+    {
+        "FAILURE",
+        "FAILED",
+        "ERROR",
+        "TIMED_OUT",
+        "STARTUP_FAILURE",
+        "ACTION_REQUIRED",
+        "CANCELLED",
+    }
+)
+
+# High-precision family patterns checked before generic classify_failure() fallback.
+_FAMILY_HIGH_PRECISION_RULES: tuple[tuple[str, float, str, re.Pattern[str]], ...] = (
+    (
+        "oss_shield_hit",
+        0.95,
+        "Detected OSS-Shield, PI-001, policy, or secret-scan violation.",
+        re.compile(
+            r"(?:\bPI-001\b|"
+            r"(?:\bOSS[-_\s]?Shield\b|\boss_shield\b)[^\r\n]*"
+            r"(?:\bfail\w*|\berror\b|\bviolat\w*|\bblock\w*|\bdetect\w*|\bhit\b|\bforbidden\b|"
+            r"\bsecret\s+scan\s+fail\w*|\bpolicy\s+violat\w*))",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "bare_scripts_import",
+        0.95,
+        "Detected unguarded bare `scripts` import or test_no_bare_scripts_import failure.",
+        re.compile(
+            r"(?:\btest_no_bare_scripts_import\b|"
+            r"\bbare\s+(?:`?from\s+scripts`?|`?scripts`?)\s+import\b|"
+            r"\bunguarded\s+(?:from|import)\s+scripts\b|"
+            r"No\s+module\s+named\s+['\"]scripts(?:\.[^'\"]*)?['\"]|"
+            r"(?:from\s+scripts(?:\.[A-Za-z0-9_]+)*\s+import\b|import\s+scripts(?:\.[A-Za-z0-9_]+)*\b)"
+            r"[^\r\n]*(?:unguarded|forbidden|violation|bare|ModuleNotFoundError|ImportError))",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "sys_path_mutation",
+        0.95,
+        "Detected forbidden sys.path mutation or test_no_sys_path_mutations failure.",
+        re.compile(
+            r"(?:\btest_no_sys_path_mutations\b|"
+            r"\bsys\.path\.(?:insert|append)\b|"
+            r"\bsys\.path\s+(?:was\s+)?(?:mutat\w*|leak\w*|pollut\w*))",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "missing_wheel_package",
+        0.92,
+        "Detected wheel packaging omission or missing packaged module under PYTHONPATH=\"\".",
+        re.compile(
+            r"(?:\btest_packaging_and_hygiene\b|"
+            r"\bpyproject\.toml\b[^\r\n]*(?:wheel|packag\w*|omit\w*|omission|missing|include)|"
+            r"\bwheel\b[^\r\n]*(?:missing|omit\w*|omission|fail\w*|error|packag\w*|not\s+found|import)|"
+            r"\bmissing\s+packaged\s+module\b|"
+            r"PYTHONPATH=[\"']{2}[^\r\n]*(?:ModuleNotFoundError|No\s+module\s+named|missing|fail\w*)|"
+            r"(?:ModuleNotFoundError|No\s+module\s+named)[^\r\n]*PYTHONPATH=[\"']{2})",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "stale_worktree_lock",
+        0.92,
+        "Detected stale git index.lock, worktree lock contention, or TrainLockHeldError.",
+        re.compile(
+            r"(?:\bindex\.lock\b|"
+            r"\bTrainLockHeldError\b|"
+            r"\bis\s+already\s+used\s+by\s+worktree\b|"
+            r"\bstale\s+(?:worktree\s+)?lock\b|"
+            r"\bworktree\s+lock\b[^\r\n]*(?:stale|held|exist\w*|fail\w*|error|cannot))",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "lint_hygiene",
+        0.90,
+        "Detected lint, typing, public hygiene, stub audit, or anti-theater guard failure.",
+        re.compile(
+            r"(?:(?:[A-Za-z0-9_./\\-]+\.[A-Za-z0-9]+:\d+(?::\d+)?\s*:?\s*\b[EFW]\d{3}\b)|"
+            r"(?:\bFAILED\b[^\r\n]*(?:check_public_hygiene|borax_stub_audit|anti_theater_guard|hygiene))|"
+            r"(?:\b(?:check_public_hygiene|borax_stub_audit|anti_theater_guard)\b[^\r\n]*"
+            r"(?:\bfail\w*|\berror\b|\bviolat\w*|\bforbidden\b|\bstub\w*|\btheater\b|\bdetect\w*|\bleak\w*|"
+            r"\bblock\w*|\bfound\s+[1-9]\d*\b|\bexit(?:ed)?\s+(?:with\s+)?(?:code\s+)?[1-9]\d*))|"
+            r"(?:\b(?:ruff|flake8|mypy|eslint|black|isort|hygiene)\b[^\r\n]*"
+            r"(?:\bfail\w*|\berror\b|\bviolat\w*|\bforbidden\b|\bfound\s+\d+\s+(?:error|issue|problem)s?\b)))",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_CHECK_NAME_FAMILY_RULES: tuple[tuple[str, float, str, re.Pattern[str]], ...] = (
+    (
+        "oss_shield_hit",
+        0.70,
+        "Failing check name indicates an OSS-Shield / secret-scan check.",
+        re.compile(r"(?:\boss[-_\s]?shield\b|\bpi-?001\b|\bsecret[-_\s]?scan\b)", re.IGNORECASE),
+    ),
+    (
+        "bare_scripts_import",
+        0.70,
+        "Failing check name indicates a bare scripts import check.",
+        re.compile(r"\bbare[-_\s]?scripts\b", re.IGNORECASE),
+    ),
+    (
+        "sys_path_mutation",
+        0.70,
+        "Failing check name indicates a sys.path mutation check.",
+        re.compile(r"\bsys[-_\s]?path\b", re.IGNORECASE),
+    ),
+    (
+        "missing_wheel_package",
+        0.70,
+        "Failing check name indicates a wheel or packaging check.",
+        re.compile(r"(?:\bpackag\w*|\bwheel\b)", re.IGNORECASE),
+    ),
+    (
+        "stale_worktree_lock",
+        0.70,
+        "Failing check name indicates a worktree or lock check.",
+        re.compile(r"(?:worktree[-_\s]?lock|index\.lock|train[-_\s]?lock)", re.IGNORECASE),
+    ),
+    (
+        "lint_hygiene",
+        0.70,
+        "Failing check name indicates a hygiene, lint, or static guard check.",
+        re.compile(
+            r"(?:\bhygiene\b|\blint\b|\bruff\b|\bflake8\b|\bmypy\b|\banti[-_\s]?theater\b|\bborax[-_\s]?stub\b)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "timeout_flake",
+        0.65,
+        "Failing check name indicates a timeout or flake condition.",
+        re.compile(r"(?:\btimeout\b|\bflake\b)", re.IGNORECASE),
+    ),
+)
+
+_BARE_SCRIPTS_FALLBACK_RE = re.compile(
+    r"No\s+module\s+named\s+['\"]scripts(?:\.[^'\"]*)?['\"]",
+    re.IGNORECASE,
+)
+_WHEEL_PACKAGING_FALLBACK_RE = re.compile(
+    r"(?:\bwheel\b|\bpackaging\b|\bpyproject\.toml\b|PYTHONPATH=[\"']{2}|"
+    r"No\s+module\s+named\s+['\"]fractalpus(?:\.[^'\"]*)?['\"])",
+    re.IGNORECASE,
+)
 
 # Priority-ordered rules: (failure_class, confidence, rule_name, reason, pattern)
 _CLASSIFICATION_RULES: tuple[tuple[str, float, str, str, re.Pattern[str]], ...] = (
@@ -982,6 +1186,402 @@ def classify_failure(text: str) -> dict[str, Any]:
         "verification_command": verification_command,
         "sniper_brief": sniper_brief,
     }
+
+
+def _copy_cure_template(family_id: str) -> dict[str, Any]:
+    raw = FAILURE_FAMILY_CATALOG.get(family_id, FAILURE_FAMILY_CATALOG["unknown"])
+    return {
+        "offending_gap": str(raw["offending_gap"]),
+        "recommended_permanent_fix": str(raw["recommended_permanent_fix"]),
+        "target_files": list(raw["target_files"]),
+    }
+
+
+def _coerce_pr_number(value: Any) -> int | Any:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.isdigit():
+            return int(stripped)
+        return stripped or None
+    return value
+
+
+def _parse_occurrence_timestamp(record: dict[str, Any]) -> float | None:
+    for key in ("observed_utc", "timestamp_utc", "observed_ts"):
+        raw = record.get(key)
+        if raw is None or isinstance(raw, bool):
+            continue
+        if isinstance(raw, (int, float)):
+            return float(raw)
+        if isinstance(raw, str):
+            text = raw.strip()
+            if not text:
+                continue
+            try:
+                return float(text)
+            except ValueError:
+                pass
+            try:
+                iso_text = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+                dt = datetime.fromisoformat(iso_text)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return dt.timestamp()
+            except ValueError:
+                continue
+    return None
+
+
+def classify_failure_family(text: str, *, check_name: str = "") -> dict[str, Any]:
+    """Classify a CI failure into a canonical friction family with cure template."""
+    raw_text = str(text or "")
+    check_label = str(check_name or "").strip()
+    searchable = _prepare_searchable_text(raw_text)
+    anchors = extract_anchors(searchable)
+    nodeids = parse_pytest_failures(searchable)["nodeids"]
+
+    family_id = "unknown"
+    confidence = 0.20
+    reason = "No deterministic friction family signature matched the provided CI output."
+    matched: re.Match[str] | None = None
+
+    for candidate_id, candidate_conf, candidate_reason, pattern in _FAMILY_HIGH_PRECISION_RULES:
+        m = pattern.search(searchable)
+        if m is not None:
+            family_id = candidate_id
+            confidence = candidate_conf
+            reason = candidate_reason
+            matched = m
+            break
+
+    legacy: dict[str, Any] | None = None
+    if family_id == "unknown":
+        legacy = classify_failure(raw_text)
+        legacy_class = str(legacy.get("failure_class") or "unknown")
+        if legacy_class == "oss_shield_pi001":
+            family_id = "oss_shield_hit"
+            confidence = float(legacy.get("confidence") or 0.95)
+            reason = str(legacy.get("reason") or "Detected OSS-Shield / PI-001 violation.")
+        elif legacy_class == "module_not_found":
+            if _BARE_SCRIPTS_FALLBACK_RE.search(searchable):
+                family_id = "bare_scripts_import"
+                confidence = 0.90
+                reason = "Detected missing `scripts` module import error."
+            elif _WHEEL_PACKAGING_FALLBACK_RE.search(searchable):
+                family_id = "missing_wheel_package"
+                confidence = 0.85
+                reason = "Detected missing packaged module under wheel/packaging/PYTHONPATH context."
+            else:
+                family_id = "module_not_found"
+                confidence = float(legacy.get("confidence") or 0.90)
+                reason = str(legacy.get("reason") or "Detected missing Python module or import failure.")
+        elif legacy_class in ("sys_path_mutation", "lint_hygiene", "timeout_flake", "test_regression"):
+            family_id = legacy_class
+            confidence = float(legacy.get("confidence") or 0.70)
+            reason = str(legacy.get("reason") or f"Mapped from failure class `{legacy_class}`.")
+
+    if family_id == "unknown" and check_label:
+        for candidate_id, candidate_conf, candidate_reason, pattern in _CHECK_NAME_FAMILY_RULES:
+            if pattern.search(check_label):
+                family_id = candidate_id
+                confidence = candidate_conf
+                reason = candidate_reason
+                break
+
+    if matched is not None:
+        symptom = _build_evidence_snippet(searchable, matched)
+    elif legacy is not None and str(legacy.get("evidence_snippet") or "").strip():
+        symptom = str(legacy["evidence_snippet"]).strip()
+    elif nodeids:
+        symptom = nodeids[0]
+    elif check_label:
+        symptom = check_label
+    else:
+        symptom = family_id
+
+    fingerprint = compute_fingerprint(
+        symptom,
+        file_globs=_extract_file_globs(anchors, nodeids),
+        tools=["ci_check"],
+        symbols=[family_id, *nodeids[:5]],
+        source="friction_family",
+    )
+
+    return {
+        "family_id": family_id,
+        "confidence": confidence,
+        "check_name": check_label,
+        "reason": reason,
+        "anchors": anchors,
+        "nodeids": nodeids,
+        "fingerprint": fingerprint,
+        "cure_template": _copy_cure_template(family_id),
+    }
+
+
+def _extract_failing_checks(pr_data: dict[str, Any]) -> list[dict[str, str]]:
+    raw_rollup = pr_data.get("statusCheckRollup")
+    if isinstance(raw_rollup, dict):
+        raw_checks = raw_rollup.get("nodes") or []
+    elif isinstance(raw_rollup, list):
+        raw_checks = raw_rollup
+    else:
+        raw_checks = []
+
+    failing: list[dict[str, str]] = []
+    for entry in raw_checks:
+        if not isinstance(entry, dict):
+            continue
+        conclusion_val = str(entry.get("conclusion") or "").strip().upper()
+        state_val = str(entry.get("state") or "").strip().upper()
+        status_val = str(entry.get("status") or "").strip().upper()
+        if not (
+            conclusion_val in _FAILING_CHECK_STATES
+            or state_val in _FAILING_CHECK_STATES
+            or status_val in _FAILING_CHECK_STATES
+        ):
+            continue
+        name = str(entry.get("name") or entry.get("context") or entry.get("workflowName") or "").strip()
+        outcome = conclusion_val or state_val or status_val
+        url = str(entry.get("detailsUrl") or entry.get("targetUrl") or "").strip()
+        title = str(entry.get("title") or "").strip()
+        summary = str(entry.get("summary") or "").strip()
+        text_field = str(entry.get("text") or "").strip()
+        failing.append(
+            {
+                "name": name,
+                "conclusion": outcome,
+                "url": url,
+                "title": title,
+                "summary": summary,
+                "text": text_field,
+            }
+        )
+    return failing
+
+
+def triage_pr_failure(pr_data: dict[str, Any], *, failed_log_text: str = "") -> dict[str, Any]:
+    """Triage a failing PR payload and optional check log into a friction-family report."""
+    pr_obj = pr_data if isinstance(pr_data, dict) else {}
+    failing_checks = _extract_failing_checks(pr_obj)
+    primary_check = failing_checks[0]["name"] if failing_checks else ""
+
+    raw_pr_num = pr_obj.get("number")
+    if raw_pr_num is None:
+        raw_pr_num = pr_obj.get("pr_number")
+    pr_number = _coerce_pr_number(raw_pr_num)
+
+    head_sha = str(pr_obj.get("headRefOid") or pr_obj.get("head_sha") or "").strip()
+    if not head_sha:
+        commits = pr_obj.get("commits")
+        if isinstance(commits, list) and commits:
+            last_commit = commits[-1]
+            if isinstance(last_commit, dict):
+                head_sha = str(last_commit.get("oid") or last_commit.get("sha") or "").strip()
+
+    branch = str(pr_obj.get("headRefName") or pr_obj.get("branch") or "").strip()
+
+    combined_parts: list[str] = []
+    if str(failed_log_text or "").strip():
+        combined_parts.append(str(failed_log_text).strip())
+    for chk in failing_checks:
+        for field in ("title", "summary", "text", "name"):
+            val = chk.get(field, "").strip()
+            if val:
+                combined_parts.append(val)
+    combined_text = "\n".join(combined_parts)
+
+    family_classification = classify_failure_family(combined_text, check_name=primary_check)
+    legacy_classification = classify_failure(combined_text)
+
+    family_id = str(family_classification["family_id"])
+    fingerprint = str(family_classification["fingerprint"])
+    anchors = list(family_classification["anchors"])
+    failed_nodeids = list(family_classification["nodeids"])
+    cure_template = _copy_cure_template(family_id)
+
+    raw_symptom = (
+        str(legacy_classification.get("evidence_snippet") or "").strip()
+        or (failed_nodeids[0] if failed_nodeids else "")
+        or primary_check
+        or family_id
+    )
+    symptom = _normalize_symptom_text(raw_symptom, max_len=300)
+
+    verify_cmd = str(legacy_classification.get("verification_command") or "pytest").strip()
+    perm_fix = str(cure_template.get("recommended_permanent_fix") or "").strip()
+    remediation = f"{perm_fix} Verify with `{verify_cmd}`." if perm_fix else f"Verify with `{verify_cmd}`."
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "pr_number": pr_number,
+        "head_sha": head_sha,
+        "branch": branch,
+        "family_id": family_id,
+        "failure_class": str(legacy_classification.get("failure_class") or "unknown"),
+        "confidence": family_classification["confidence"],
+        "reason": family_classification["reason"],
+        "primary_check": primary_check,
+        "failing_checks": failing_checks,
+        "anchors": anchors,
+        "failed_nodeids": failed_nodeids,
+        "fingerprint": fingerprint,
+        "root_cause_signature": f"{family_id}:{fingerprint}",
+        "symptom": symptom,
+        "remediation": remediation,
+        "cure_template": cure_template,
+        "family_classification": family_classification,
+        "legacy_classification": legacy_classification,
+    }
+
+
+def record_friction_family_occurrence(
+    repo_root: str | Path,
+    occurrence: dict[str, Any],
+) -> dict[str, Any]:
+    """Append a deduplicated friction family occurrence to `.ops/friction_families.jsonl`."""
+    path = Path(repo_root).resolve() / FRICTION_FAMILIES_RELPATH
+    occ = occurrence if isinstance(occurrence, dict) else {}
+
+    family_id = str(occ.get("family_id") or "unknown").strip() or "unknown"
+    pr_number = _coerce_pr_number(occ.get("pr_number"))
+    head_sha = str(occ.get("head_sha") or "").strip()
+    branch = str(occ.get("branch") or "").strip()
+    check_name = str(occ.get("check_name") or occ.get("primary_check") or "").strip()
+    anchors = [str(a).strip() for a in (occ.get("anchors") or []) if str(a).strip()]
+    symptom = str(occ.get("symptom") or "").strip()[:300]
+    owner_cid = str(occ.get("owner_cid") or "").strip()
+    observed_utc = str(occ.get("observed_utc") or _utc_now_iso()).strip()
+    fingerprint = str(occ.get("fingerprint") or "").strip()
+    default_key = f"{family_id}:{pr_number}:{head_sha}"
+    occurrence_key = str(occ.get("occurrence_key") or default_key).strip() or default_key
+
+    record: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "family_id": family_id,
+        "pr_number": pr_number,
+        "head_sha": head_sha,
+        "branch": branch,
+        "check_name": check_name,
+        "anchors": anchors,
+        "symptom": symptom,
+        "owner_cid": owner_cid,
+        "observed_utc": observed_utc,
+        "fingerprint": fingerprint,
+        "occurrence_key": occurrence_key,
+    }
+
+    with _FRICTION_FAMILIES_LOCK:
+        for existing in _load_graveyard_records_stdlib(path):
+            existing_family = str(existing.get("family_id") or "unknown").strip() or "unknown"
+            existing_pr = _coerce_pr_number(existing.get("pr_number"))
+            existing_sha = str(existing.get("head_sha") or "").strip()
+            existing_default_key = f"{existing_family}:{existing_pr}:{existing_sha}"
+            existing_key = str(existing.get("occurrence_key") or existing_default_key).strip()
+            if existing_key == occurrence_key:
+                return {
+                    "recorded": False,
+                    "deduplicated": True,
+                    "occurrence_key": occurrence_key,
+                    "record": existing,
+                    "path": str(path),
+                }
+
+        _append_jsonl_line(path, record)
+
+    return {
+        "recorded": True,
+        "deduplicated": False,
+        "occurrence_key": occurrence_key,
+        "record": record,
+        "path": str(path),
+    }
+
+
+def synthesize_systemic_cure_proposals(
+    repo_root: str | Path,
+    *,
+    min_occurrences: int = 2,
+    window_hours: float = 24.0,
+    now_ts: float | None = None,
+) -> list[dict[str, Any]]:
+    """Aggregate recent friction family occurrences and emit systemic cure proposals."""
+    path = Path(repo_root).resolve() / FRICTION_FAMILIES_RELPATH
+    reference_ts = float(time.time() if now_ts is None else now_ts)
+    cutoff_ts = reference_ts - (max(0.0, float(window_hours)) * 3600.0)
+    threshold = max(1, int(min_occurrences))
+
+    seen_keys: set[str] = set()
+    by_family: dict[str, list[dict[str, Any]]] = {}
+
+    for rec in _load_graveyard_records_stdlib(path):
+        ts = _parse_occurrence_timestamp(rec)
+        if ts is None or ts < cutoff_ts:
+            continue
+        family_id = str(rec.get("family_id") or "unknown").strip() or "unknown"
+        pr_number = _coerce_pr_number(rec.get("pr_number"))
+        head_sha = str(rec.get("head_sha") or "").strip()
+        occ_key = str(rec.get("occurrence_key") or f"{family_id}:{pr_number}:{head_sha}").strip()
+        if occ_key in seen_keys:
+            continue
+        seen_keys.add(occ_key)
+        by_family.setdefault(family_id, []).append(rec)
+
+    synthesized_utc = _utc_now_iso()
+    proposals: list[dict[str, Any]] = []
+    for family_id, occurrences in by_family.items():
+        count = len(occurrences)
+        if count < threshold:
+            continue
+
+        prs_set: set[Any] = set()
+        branches_set: set[str] = set()
+        checks_set: set[str] = set()
+        anchors_list: list[str] = []
+        anchors_seen: set[str] = set()
+
+        for rec in occurrences:
+            pr_val = _coerce_pr_number(rec.get("pr_number"))
+            if pr_val is not None:
+                prs_set.add(pr_val)
+            branch_val = str(rec.get("branch") or "").strip()
+            if branch_val:
+                branches_set.add(branch_val)
+            check_val = str(rec.get("check_name") or rec.get("primary_check") or "").strip()
+            if check_val:
+                checks_set.add(check_val)
+            for raw_anchor in rec.get("anchors") or []:
+                anchor = str(raw_anchor).strip()
+                if anchor and anchor not in anchors_seen:
+                    anchors_seen.add(anchor)
+                    anchors_list.append(anchor)
+
+        sorted_prs = sorted(prs_set, key=lambda x: (0, x) if isinstance(x, int) else (1, str(x)))
+        template = _copy_cure_template(family_id)
+        proposals.append(
+            {
+                "schema_version": SCHEMA_VERSION,
+                "systemic_cure_needed": True,
+                "family_id": family_id,
+                "occurrence_count": count,
+                "affected_prs": sorted_prs,
+                "affected_branches": sorted(branches_set),
+                "affected_checks": sorted(checks_set),
+                "sample_anchors": anchors_list[:10],
+                "offending_gap": template["offending_gap"],
+                "recommended_permanent_fix": template["recommended_permanent_fix"],
+                "target_files": list(template["target_files"]),
+                "suggested_ticket_title": f"[Meta-RSI] Eradicate recurring failure family: {family_id} ({count} hits)",
+                "synthesized_utc": synthesized_utc,
+            }
+        )
+
+    proposals.sort(key=lambda item: (-int(item["occurrence_count"]), str(item["family_id"])))
+    return proposals
 
 
 def format_markdown(result: dict[str, Any]) -> str:

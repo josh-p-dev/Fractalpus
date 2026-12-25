@@ -587,6 +587,36 @@ def _add_elegance_subparser(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_portals_subparser(parser: argparse.ArgumentParser) -> None:
+    import argparse
+
+    subparsers: argparse._SubParsersAction[Any] | None = None
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            subparsers = action
+            break
+    if subparsers is None:
+        subparsers = parser.add_subparsers(dest="command")
+
+    if "portals" in subparsers.choices:
+        return
+
+    portals_parser = subparsers.add_parser(
+        "portals",
+        help="Think With Portals: live organ graph, dormancy detector, combo synthesizer & skill reflex engine.",
+    )
+    portals_parser.add_argument("--repo", default=".", help="Repository root path (default: .)")
+    portals_parser.add_argument("--ops-dir", default=None, help="Explicit .ops directory path")
+    portals_parser.add_argument("--goal", default="", help="Goal context for portal combo synthesis")
+    portals_parser.add_argument("--task", default="", help="Task context for autonomic skill reflex selection")
+    portals_parser.add_argument("--reflex", action="store_true", help="Emit autonomic skill reflex capsule")
+    portals_parser.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON")
+    portals_parser.add_argument("--max-combos", type=int, default=8, help="Maximum combos to return")
+    portals_parser.add_argument("--stale-hours", type=float, default=72.0, help="Staleness threshold in hours")
+    portals_parser.add_argument("--max-chars", type=int, default=1800, help="Max chars for hook_injection_text")
+    portals_parser.add_argument("--use-jev", action="store_true", help="Opt into hosted jev-1.16.0 semantic ranking if configured")
+
+
 def _add_hands_subparser(parser: argparse.ArgumentParser) -> None:
     import argparse
 
@@ -1351,6 +1381,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_ci_local_subparser(parser)
     _add_elegance_subparser(parser)
     _add_hands_subparser(parser)
+    _add_portals_subparser(parser)
     return parser
 
 
@@ -1771,6 +1802,10 @@ def main(argv: list[str] | None = None) -> int:
         from fractalpus import elegance_gate
 
         return int(elegance_gate.main(effective_argv[1:]))
+    if effective_argv and effective_argv[0] == "portals":
+        from fractalpus import portal_composer
+
+        return int(portal_composer.main(effective_argv[1:]))
     if effective_argv and effective_argv[0] == "capsules":
         import argparse
 

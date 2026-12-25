@@ -46,6 +46,28 @@ _TRAIN_RUNS_SUBDIR = "train_runs"
 _WAL_FILENAME = "wal.jsonl"
 _CHECKPOINT_FILENAME = "checkpoint.json"
 
+FRICTION_FAMILIES_FILENAME = "friction_families.jsonl"
+FRICTION_ALERTS_FILENAME = "friction_radar_alerts.jsonl"
+FRICTION_RADAR_STATE_FILENAME = "friction_radar_state.json"
+DEFAULT_FRICTION_ALERT_COOLDOWN_SECONDS = 300.0
+
+_INACTIVE_HOLD_STATUSES = frozenset(
+    {"released", "inactive", "cleared", "done", "completed", "idle"}
+)
+_TERMINAL_TRAIN_STATES = frozenset(
+    {
+        "",
+        "IDLE",
+        "DONE",
+        "COMPLETED",
+        "ROLLED_BACK",
+        "RELEASED",
+        "NONE",
+        "INACTIVE",
+        "FAILED",
+    }
+)
+
 
 class TrainStateError(RuntimeError):
     """Base error for merge-train state operations."""
@@ -1110,3 +1132,265 @@ def run_lock_status_cli(argv: list[str] | None = None) -> int:
             f"stale={status['stale']} reason={status['reason']}"
         )
     return 0
+
+
+def _is_explicitly_inactive_hold(data: dict[str, Any]) -> bool:
+    if data.get("active") is False or data.get("held") is False:
+        return True
+    status = str(data.get("status") or "").strip().lower()
+    return status in _INACTIVE_HOLD_STATUSES
+
+
+def detect_merge_starvation_blocker(
+    ops_dir: str | Path,
+    *,
+    scope: str = "default",
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Classify why a merge-train or release queue appears starved."""
+    ops_path = Path(ops_dir)
+    lock_status = inspect_train_lock(ops_path, scope=scope, now=now)
+
+    for hold_name in ("release_hold", "release_hold.json"):
+        hold_path = ops_path / hold_name
+        if not hold_path.is_file():
+            continue
+        try:
+            ok, data = _read_json_file(hold_path)
+        except FileNotFoundError:
+            continue
+        if ok and isinstance(data, dict) and _is_explicitly_inactive_hold(data):
+            continue
+        status_note = ""
+        if ok and isinstance(data, dict):
+            raw_status = data.get("status")
+            if raw_status:
+                status_note = f" (status={raw_status})"
+        return {
+            "blocker_type": "release_hold",
+            "detail": f"Active release hold detected via {hold_name}{status_note}",
+            "lock_status": lock_status,
+            "release_hold": True,
+        }
+
+    train_state_path = ops_path / "release_train_state.json"
+    if train_state_path.is_file():
+        try:
+            ok, data = _read_json_file(train_state_path)
+        except FileNotFoundError:
+            ok, data = False, None
+        if ok and isinstance(data, dict):
+            active_flags = [
+                flag
+                for flag in ("release_hold", "hold", "in_progress")
+                if data.get(flag)
+            ]
+            raw_state = str(data.get("state") or data.get("status") or "").strip()
+            state_upper = raw_state.upper()
+            in_progress_state = bool(state_upper) and state_upper not in _TERMINAL_TRAIN_STATES
+            if active_flags or in_progress_state:
+                reasons: list[str] = []
+                if active_flags:
+                    reasons.append(",".join(f"{flag}=true" for flag in active_flags))
+                if in_progress_state:
+                    reasons.append(f"state={raw_state}")
+                return {
+                    "blocker_type": "release_hold",
+                    "detail": (
+                        "Active release hold/in-progress train detected via "
+                        f"release_train_state.json ({', '.join(reasons)})"
+                    ),
+                    "lock_status": lock_status,
+                    "release_hold": True,
+                }
+
+    if lock_status["held"] and not lock_status["stale"]:
+        payload = lock_status.get("payload") or {}
+        run_id = payload.get("run_id")
+        pid = payload.get("pid")
+        age_seconds = lock_status.get("age_seconds")
+        return {
+            "blocker_type": "train_lock_held",
+            "detail": (
+                f"Merge-train lock held by run_id={run_id} "
+                f"pid={pid} age_seconds={age_seconds}"
+            ),
+            "run_id": run_id,
+            "pid": pid,
+            "age_seconds": age_seconds,
+            "lock_status": lock_status,
+            "release_hold": False,
+        }
+
+    if lock_status["held"] and lock_status["stale"]:
+        reason = lock_status.get("reason")
+        age_seconds = lock_status.get("age_seconds")
+        return {
+            "blocker_type": "train_lock_stale",
+            "detail": (
+                f"Stale merge-train lock (reason={reason}, age_seconds={age_seconds}); "
+                "run `fractalpus train recover`"
+            ),
+            "reason": reason,
+            "age_seconds": age_seconds,
+            "recommended_command": "fractalpus train recover",
+            "lock_status": lock_status,
+            "release_hold": False,
+        }
+
+    return {
+        "blocker_type": "idle_train",
+        "detail": (
+            "No active merge-train lock or release hold; "
+            "standing merge-train appears idle"
+        ),
+        "lock_status": lock_status,
+        "release_hold": False,
+    }
+
+
+def _friction_radar_state_path(ops_dir: str | Path) -> Path:
+    return Path(ops_dir) / FRICTION_RADAR_STATE_FILENAME
+
+
+def _load_friction_radar_state(ops_dir: str | Path) -> dict[str, Any]:
+    path = _friction_radar_state_path(ops_dir)
+    if not path.exists():
+        return {"schema_version": "1.0", "emitted": {}}
+    try:
+        ok, data = _read_json_file(path)
+    except FileNotFoundError:
+        return {"schema_version": "1.0", "emitted": {}}
+    if (
+        not ok
+        or not isinstance(data, dict)
+        or not isinstance(data.get("emitted"), dict)
+    ):
+        return {"schema_version": "1.0", "emitted": {}}
+    return data
+
+
+def should_emit_friction_alert(
+    ops_dir: str | Path,
+    dedup_key: str,
+    *,
+    cooldown_seconds: float = DEFAULT_FRICTION_ALERT_COOLDOWN_SECONDS,
+    now: float | None = None,
+) -> bool:
+    """Return True if ``dedup_key`` may emit a friction alert now."""
+    cooldown = float(cooldown_seconds)
+    if cooldown <= 0:
+        return True
+
+    state = _load_friction_radar_state(ops_dir)
+    entry = state["emitted"].get(dedup_key)
+    if not isinstance(entry, dict):
+        return True
+
+    raw_ts = entry.get("last_emitted_ts")
+    last_ts: float | None = None
+    if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool):
+        candidate = float(raw_ts)
+        if candidate == candidate and candidate not in (float("inf"), float("-inf")):
+            last_ts = candidate
+    if last_ts is None:
+        last_ts = _parse_utc(entry.get("last_emitted_utc"))
+    if last_ts is None:
+        return True
+
+    return (_now_ts(now) - last_ts) >= cooldown
+
+
+def mark_friction_alert_emitted(
+    ops_dir: str | Path,
+    dedup_key: str,
+    *,
+    metadata: dict[str, Any] | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Atomically record emission metadata for ``dedup_key``."""
+    now_ts = _now_ts(now)
+    now_utc = _format_utc(now_ts)
+    state = _load_friction_radar_state(ops_dir)
+
+    prev = state["emitted"].get(dedup_key)
+    prev_count = 0
+    if isinstance(prev, dict):
+        raw_count = prev.get("count", 0)
+        if not isinstance(raw_count, bool):
+            try:
+                prev_count = int(raw_count)
+            except (TypeError, ValueError):
+                prev_count = 0
+
+    entry: dict[str, Any] = {
+        "dedup_key": dedup_key,
+        "last_emitted_ts": now_ts,
+        "last_emitted_utc": now_utc,
+        "count": prev_count + 1,
+        "metadata": dict(metadata) if metadata is not None else {},
+    }
+    state["schema_version"] = state.get("schema_version") or "1.0"
+    state["updated_utc"] = now_utc
+    state["emitted"][dedup_key] = entry
+    _atomic_write_json(_friction_radar_state_path(ops_dir), state)
+    return dict(entry)
+
+
+def append_friction_alert(
+    ops_dir: str | Path,
+    alert: dict[str, Any],
+    *,
+    dedup_key: str | None = None,
+    cooldown_seconds: float = DEFAULT_FRICTION_ALERT_COOLDOWN_SECONDS,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Append a friction radar alert JSONL record with optional cooldown dedup."""
+    if dedup_key and not should_emit_friction_alert(
+        ops_dir,
+        dedup_key,
+        cooldown_seconds=cooldown_seconds,
+        now=now,
+    ):
+        return {
+            "written": False,
+            "suppressed_by_cooldown": True,
+            "dedup_key": dedup_key,
+        }
+
+    ops_path = Path(ops_dir)
+    ops_path.mkdir(parents=True, exist_ok=True)
+
+    record = dict(alert)
+    record.setdefault("schema_version", "1.0")
+    record.setdefault("emitted_utc", _format_utc(now))
+    if dedup_key:
+        record.setdefault("dedup_key", dedup_key)
+
+    path = ops_path / FRICTION_ALERTS_FILENAME
+    line = json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
+    with open(path, "a", encoding="utf-8", newline="\n") as handle:
+        handle.write(line)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+    if dedup_key:
+        mark_friction_alert_emitted(
+            ops_path,
+            dedup_key,
+            metadata={
+                "friction_class": record.get("friction_class"),
+                "alert_id": record.get("alert_id"),
+            },
+            now=now,
+        )
+
+    result: dict[str, Any] = {
+        "written": True,
+        "suppressed_by_cooldown": False,
+        "path": str(path),
+        "alert": record,
+    }
+    if dedup_key:
+        result["dedup_key"] = dedup_key
+    return result

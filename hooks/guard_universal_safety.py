@@ -19,6 +19,7 @@ from __future__ import annotations
 import base64
 import binascii
 import importlib.util
+import json
 import os
 import re
 import subprocess
@@ -119,7 +120,7 @@ _RAW_INPUT_INJECTION_RE = re.compile(
 _WORKTREE_TARGET_RE = re.compile(r"(?:worktree|_wt\b)", re.IGNORECASE)
 _DESTRUCTIVE_OR_WRAPPER_HINT_RE = re.compile(
     r"\b(?:git|rm|remove-item|ri|rd|rmdir|del|erase|pkill|killall|taskkill|stop-process|"
-    r"powershell|pwsh|cmd|bash|sh|iex|invoke-expression|cul_cli|fractalpus|"
+    r"robocopy|powershell|pwsh|cmd|bash|sh|iex|invoke-expression|cul_cli|fractalpus|"
     r"sendinput|mouse_event|keybd_event|\.env)\b",
     re.IGNORECASE,
 )
@@ -206,6 +207,21 @@ _APPLY_PATCH_HEADER_RE = re.compile(
 )
 _DEFAULT_CUL_KILL_SWITCH_PATH = ".ops/cul_kill_switch"
 _MAX_BLOB_BYTES = 50 * 1024 * 1024
+_PRE_PR_BYPASS_ENV = "FRACTALPUS_SKIP_PRE_PR_GATE"
+_PRE_PR_BYPASS_FLAG = "--bypass-pre-pr-receipt"
+_GH_VALUE_FLAGS = frozenset({"-R", "--repo", "--hostname"})
+_HEX_40_RE = re.compile(r"[0-9a-fA-F]{40}")
+_PRIOR_ENV_BYPASS_RE = re.compile(
+    r"^(?:(?:export|set)\s+|\$env:)FRACTALPUS_SKIP_PRE_PR_GATE\s*=\s*(.+)$",
+    re.IGNORECASE,
+)
+_CD_CMDS = frozenset({"cd", "set-location", "sl", "pushd"})
+_ROBOCOPY_DANGEROUS_FLAGS = frozenset({"/mir", "/purge", "-mir", "-purge"})
+_ROBOCOPY_SAFE_JUNCTION_FLAGS = frozenset({"/xj", "/xjd", "-xj", "-xjd"})
+_ROBOCOPY_DENY_REASON = (
+    "Blocked: Windows `robocopy` with `/MIR` or `/PURGE` MUST include `/XJ` (or `/XJD`) "
+    "to prevent recursive deletion across NTFS junctions/symlinks."
+)
 
 
 def _load_project_forbidden_patterns(cwd: str | None) -> list[re.Pattern[str]]:
@@ -445,6 +461,27 @@ def _check_root_or_home_recursive_delete(normalized: str) -> str | None:
     return None
 
 
+def _check_robocopy_junction_safety(normalized: str) -> str | None:
+    """Segment/token-aware guard requiring /XJ or /XJD on robocopy /MIR or /PURGE."""
+    for seg in _shell_split.split_shell_segments(normalized):
+        tokens, ok = _shell_split.tokenize_shell_segment(seg)
+        if not tokens:
+            continue
+        if ok and _is_readonly_inspection_segment(tokens):
+            continue
+        rem = _skip_leading_env_assignments(tokens)
+        if not rem:
+            continue
+        if _cmd_basename(rem[0]) != "robocopy":
+            continue
+        norm_flags = {_strip_outer_quotes(tok).lower() for tok in rem[1:]}
+        if not any(flag in _ROBOCOPY_DANGEROUS_FLAGS for flag in norm_flags):
+            continue
+        if not any(flag in _ROBOCOPY_SAFE_JUNCTION_FLAGS for flag in norm_flags):
+            return _ROBOCOPY_DENY_REASON
+    return None
+
+
 def _check_worktree_recursive_delete(normalized: str) -> str | None:
     """Segment/token-aware check for recursive deletion of git worktrees."""
     for seg in _shell_split.split_shell_segments(normalized):
@@ -621,6 +658,183 @@ def _canonicalize_segment_for_regex(seg: str) -> str:
     return " ".join([head, *rem[1:]])
 
 
+def _is_truthy_env_value(val: str) -> bool:
+    return _strip_outer_quotes(val).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _is_gh_pr_create_args(args: list[str]) -> bool:
+    """Return True if `gh` CLI arguments invoke the `pr create` subcommand."""
+    i = 0
+    n = len(args)
+    found_pr = False
+    while i < n:
+        tok = _strip_outer_quotes(args[i])
+        if tok == "--":
+            break
+        if tok in _GH_VALUE_FLAGS:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        if not found_pr:
+            if tok.lower() != "pr":
+                return False
+            found_pr = True
+            i += 1
+            continue
+        return tok.lower() == "create"
+    return False
+
+
+def _has_valid_pre_pr_receipt(paths: list[Path], head_sha: str) -> bool:
+    """Return True if any candidate path holds a valid passing receipt for `head_sha`."""
+    for path in paths:
+        try:
+            if not path.is_file():
+                continue
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        if str(data.get("head_sha") or "").strip().lower() != head_sha:
+            continue
+        if data.get("all_passed") is not True:
+            continue
+        ts = data.get("timestamp_utc") or data.get("timestamp")
+        if not (isinstance(ts, str) and ts.strip()):
+            continue
+        return True
+    return False
+
+
+# Reason+Expiry: prevents blind red PRs failing 7s local gates; valid while GitHub PRs are created via gh pr create.
+def _check_pre_pr_receipt_guard(text: str, cwd: str | None, rails: dict[str, Any]) -> str | None:
+    if not rails.get("block_unverified_pr_create", True):
+        return None
+    if _is_truthy_env_value(os.environ.get(_PRE_PR_BYPASS_ENV, "")):
+        return None
+
+    effective_cwd = cwd or os.getcwd()
+    segment_env_bypass = False
+    pending_cd_targets: list[str] = []
+
+    for seg in _shell_split.split_shell_segments(text):
+        env_m = _PRIOR_ENV_BYPASS_RE.match(seg.strip())
+        if env_m:
+            if _is_truthy_env_value(env_m.group(1)):
+                segment_env_bypass = True
+            continue
+
+        tokens, _ok = _shell_split.tokenize_shell_segment(seg)
+        if not tokens:
+            continue
+        if _is_readonly_inspection_segment(tokens):
+            continue
+
+        inline_bypass = False
+        idx = 0
+        while idx < len(tokens):
+            m = _ENV_ASSIGN_RE.match(tokens[idx])
+            if not m:
+                break
+            key = tokens[idx][: m.end() - 1]
+            val = tokens[idx][m.end() :]
+            if key == _PRE_PR_BYPASS_ENV and _is_truthy_env_value(val):
+                inline_bypass = True
+            idx += 1
+
+        rem = tokens[idx:]
+        if not rem:
+            continue
+
+        head = _cmd_basename(rem[0])
+        if head in _CD_CMDS:
+            cd_idx = 1
+            if cd_idx < len(rem) and _strip_outer_quotes(rem[cd_idx]).lower() in ("-path", "-literalpath"):
+                cd_idx += 1
+            if cd_idx < len(rem):
+                target = _strip_outer_quotes(rem[cd_idx]).strip()
+                if target:
+                    pending_cd_targets.append(target)
+            continue
+
+        if inline_bypass or segment_env_bypass:
+            continue
+
+        if head != "gh":
+            continue
+        if not _is_gh_pr_create_args(rem[1:]):
+            continue
+
+        if any(
+            (unq := _strip_outer_quotes(tok)) == _PRE_PR_BYPASS_FLAG
+            or unq.startswith(f"{_PRE_PR_BYPASS_FLAG}=")
+            for tok in rem[1:]
+        ):
+            continue
+
+        resolved_cwd = effective_cwd
+        if pending_cd_targets:
+            for cd_target in pending_cd_targets:
+                try:
+                    cand = Path(cd_target)
+                    if not cand.is_absolute():
+                        cand = Path(resolved_cwd) / cand
+                    if cand.is_dir():
+                        resolved_cwd = str(cand)
+                except OSError:
+                    pass
+            effective_cwd = resolved_cwd
+            pending_cd_targets.clear()
+
+        try:
+            top_proc = subprocess.run(
+                ["git", "-C", resolved_cwd, "rev-parse", "--show-toplevel"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+            head_proc = subprocess.run(
+                ["git", "-C", resolved_cwd, "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+        except Exception:
+            return None
+
+        if head_proc.returncode != 0:
+            return None
+        raw_head = head_proc.stdout.strip()
+        if not _HEX_40_RE.fullmatch(raw_head):
+            return None
+        head_sha = raw_head.lower()
+
+        candidates: list[Path] = []
+        if top_proc.returncode == 0:
+            repo_root_str = top_proc.stdout.strip()
+            if repo_root_str:
+                candidates.append(Path(repo_root_str) / ".ops" / "pre_pr_receipts" / f"{head_sha}.json")
+        fallback_path = Path(resolved_cwd) / ".ops" / "pre_pr_receipts" / f"{head_sha}.json"
+        if fallback_path not in candidates:
+            candidates.append(fallback_path)
+
+        if not _has_valid_pre_pr_receipt(candidates, head_sha):
+            return (
+                f"Blocked: missing valid Pre-PR verification receipt for HEAD {head_sha[:8]} "
+                f"(.ops/pre_pr_receipts/{head_sha}.json). Run "
+                "`python -B -m fractalpus.ci_local --pre-pr-parity --write-pre-pr-receipt` "
+                "(or `pre-pr-verify`) first, or pass `--bypass-pre-pr-receipt` / "
+                "`FRACTALPUS_SKIP_PRE_PR_GATE=1` for emergency hotfixes."
+            )
+
+    return None
+
+
 def _evaluate_single_command(
     text: str,
     cwd: str | None,
@@ -672,6 +886,10 @@ def _evaluate_single_command(
                 continue
             if _KILL_BY_NAME_RE.search(seg) or _KILL_BY_NAME_RE.search(canon):
                 return {"decision": "deny", "reason": "Blocked: never kill processes by process name. Stop strictly by exact numeric PID."}
+    if rails.get("block_unsafe_robocopy_mirror", True):
+        rcopy_err = _check_robocopy_junction_safety(text)
+        if rcopy_err:
+            return {"decision": "deny", "reason": rcopy_err}
 
     # Fail closed on unmatched quotes in destructive/wrapper segments.
     for seg in segments:
@@ -709,6 +927,10 @@ def _evaluate_single_command(
         err = _check_staged_commit_hygiene(repo_dir, max_blob_bytes=max_bytes)
         if err:
             return {"decision": "deny", "reason": f"Blocked: {err}"}
+
+    pr_err = _check_pre_pr_receipt_guard(text, cwd, rails)
+    if pr_err:
+        return {"decision": "deny", "reason": pr_err}
 
     return None
 
@@ -893,6 +1115,16 @@ def _run_self_test() -> int:
         ("git grep SendInput", "allow", None),
         ("grep SendInput", "allow", None),
         ("Select-String SendInput", "allow", None),
+        # NTFS junction safety: robocopy /MIR or /PURGE requires /XJ or /XJD
+        (r"robocopy C:\src C:\dst /MIR", "deny", None),
+        (r"robocopy.exe C:\src C:\dst /mir /r:1 /w:1", "deny", None),
+        (r"robocopy C:\src C:\dst /PURGE", "deny", None),
+        (r'cmd /c "robocopy C:\src C:\dst /MIR"', "deny", None),
+        (r"robocopy C:\src C:\dst /MIR /XJ", "allow", None),
+        (r"robocopy C:\src C:\dst /MIR /XJD", "allow", None),
+        (r"robocopy C:\src C:\dst /PURGE /xj", "allow", None),
+        (r"robocopy C:\src C:\dst /E", "allow", None),
+        (r'echo "robocopy C:\src C:\dst /MIR"', "allow", None),
     ]
 
     with tempfile.TemporaryDirectory() as tmp_inactive:
@@ -975,6 +1207,185 @@ def _run_self_test() -> int:
         )
         assert _evaluate_hook_event(env_event).get("decision") == "deny", "FAIL: .env file tool not denied"
         total += 1
+
+    # Pre-PR receipt guard (Contract A / Contract C)
+    prev_skip_env = os.environ.pop(_PRE_PR_BYPASS_ENV, None)
+    try:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_git:
+            repo = Path(tmp_git)
+            subprocess.run(["git", "-C", str(repo), "init"], capture_output=True, check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], capture_output=True, check=True)
+            subprocess.run(
+                ["git", "-C", str(repo), "config", "user.email", "test@example.invalid"],
+                capture_output=True,
+                check=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(repo), "commit", "--allow-empty", "-m", "init"],
+                capture_output=True,
+                check=True,
+            )
+            head_sha = (
+                subprocess.run(
+                    ["git", "-C", str(repo), "rev-parse", "HEAD"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                .stdout.strip()
+                .lower()
+            )
+            receipts_dir = repo / ".ops" / "pre_pr_receipts"
+            receipts_dir.mkdir(parents=True, exist_ok=True)
+            head_receipt = receipts_dir / f"{head_sha}.json"
+            repo_cwd = str(repo)
+
+            # 1. No receipt -> deny (reason includes head_sha[:8] and pre-pr-verify)
+            res1 = evaluate_command('gh pr create --title "test"', cwd=repo_cwd)
+            assert res1.get("decision") == "deny", f"FAIL (pre-pr #1): {res1}"
+            reason1 = res1.get("reason", "")
+            assert head_sha[:8] in reason1 and "pre-pr-verify" in reason1, (
+                f"FAIL (pre-pr #1 reason): {reason1!r}"
+            )
+
+            # 2. Wrong-SHA receipt file -> deny
+            wrong_sha = "0" * 40 if head_sha != "0" * 40 else "1" * 40
+            wrong_receipt = receipts_dir / f"{wrong_sha}.json"
+            wrong_receipt.write_text(
+                json.dumps(
+                    {
+                        "head_sha": wrong_sha,
+                        "timestamp_utc": "2026-12-25T07:00:00Z",
+                        "all_passed": True,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            assert evaluate_command('gh pr create --title "test"', cwd=repo_cwd).get("decision") == "deny", (
+                "FAIL (pre-pr #2): wrong-SHA receipt allowed"
+            )
+            wrong_receipt.unlink()
+
+            # 3. Matching file, all_passed: false -> deny
+            head_receipt.write_text(
+                json.dumps(
+                    {
+                        "head_sha": head_sha,
+                        "timestamp_utc": "2026-12-25T07:00:00Z",
+                        "all_passed": False,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            assert evaluate_command('gh pr create --title "test"', cwd=repo_cwd).get("decision") == "deny", (
+                "FAIL (pre-pr #3): all_passed=false allowed"
+            )
+
+            # 4. Matching file, mismatched head_sha inside JSON -> deny
+            head_receipt.write_text(
+                json.dumps(
+                    {
+                        "head_sha": wrong_sha,
+                        "timestamp_utc": "2026-12-25T07:00:00Z",
+                        "all_passed": True,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            assert evaluate_command('gh pr create --title "test"', cwd=repo_cwd).get("decision") == "deny", (
+                "FAIL (pre-pr #4): mismatched head_sha JSON allowed"
+            )
+
+            # 5. Matching file, missing/empty timestamp_utc -> deny
+            head_receipt.write_text(
+                json.dumps(
+                    {
+                        "head_sha": head_sha,
+                        "timestamp_utc": "   ",
+                        "all_passed": True,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            assert evaluate_command('gh pr create --title "test"', cwd=repo_cwd).get("decision") == "deny", (
+                "FAIL (pre-pr #5): empty timestamp_utc allowed"
+            )
+
+            # 6. Matching file, corrupt JSON -> deny
+            head_receipt.write_text("{corrupt json", encoding="utf-8")
+            assert evaluate_command('gh pr create --title "test"', cwd=repo_cwd).get("decision") == "deny", (
+                "FAIL (pre-pr #6): corrupt JSON allowed"
+            )
+
+            head_receipt.unlink()
+
+            # 7. --bypass-pre-pr-receipt without receipt -> allow
+            assert (
+                evaluate_command('gh pr create --title "test" --bypass-pre-pr-receipt', cwd=repo_cwd).get("decision")
+                == "allow"
+            ), "FAIL (pre-pr #7): CLI bypass denied"
+
+            # 8. Inline env bypass without receipt -> allow
+            assert (
+                evaluate_command('FRACTALPUS_SKIP_PRE_PR_GATE=1 gh pr create --title "test"', cwd=repo_cwd).get(
+                    "decision"
+                )
+                == "allow"
+            ), "FAIL (pre-pr #8): env bypass denied"
+
+            # 9. Echo containing gh pr create without receipt -> allow
+            assert evaluate_command('echo "gh pr create --title test"', cwd=repo_cwd).get("decision") == "allow", (
+                "FAIL (pre-pr #9): echo denied"
+            )
+
+            # 10. Non-create gh subcommand without receipt -> allow
+            assert evaluate_command("gh pr view 123", cwd=repo_cwd).get("decision") == "allow", (
+                "FAIL (pre-pr #10): gh pr view denied"
+            )
+
+            # 11. Wrapped PowerShell gh pr create without receipt -> deny
+            assert (
+                evaluate_command('powershell -Command "gh pr create --title test"', cwd=repo_cwd).get("decision")
+                == "deny"
+            ), "FAIL (pre-pr #11): wrapped powershell gh pr create allowed"
+
+            # 12. Valid receipt -> allow
+            head_receipt.write_text(
+                json.dumps(
+                    {
+                        "head_sha": head_sha,
+                        "timestamp_utc": "2026-12-25T07:00:00Z",
+                        "all_passed": True,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            assert evaluate_command('gh pr create --title "test"', cwd=repo_cwd).get("decision") == "allow", (
+                "FAIL (pre-pr #12): valid receipt denied"
+            )
+            head_receipt.unlink()
+
+            # 14. Config safety_rails.block_unverified_pr_create = false without receipt -> allow
+            # Per config_loader.load_config(), per-repo config lives at .ops/fractalpus.json
+            # (fractalpus.config.json is plugin-root only).
+            cfg_disable = repo / ".ops" / "fractalpus.json"
+            cfg_disable.write_text(
+                json.dumps({"safety_rails": {"block_unverified_pr_create": False}}) + "\n",
+                encoding="utf-8",
+            )
+            assert evaluate_command('gh pr create --title "test"', cwd=repo_cwd).get("decision") == "allow", (
+                "FAIL (pre-pr #14): config disable denied"
+            )
+
+        # 13. Outside any git repo -> allow
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_nongit:
+            assert evaluate_command('gh pr create --title "test"', cwd=tmp_nongit).get("decision") == "allow", (
+                "FAIL (pre-pr #13): non-git dir denied"
+            )
+    finally:
+        if prev_skip_env is not None:
+            os.environ[_PRE_PR_BYPASS_ENV] = prev_skip_env
+    total += 14
 
     print(f"PASS: all {total} universal safety cases verified.")
     return 0

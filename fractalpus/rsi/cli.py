@@ -535,7 +535,7 @@ def _handle_propose(args: argparse.Namespace) -> int:
         "mutation_id": mutation_id,
         "surface": args.surface,
         "target": args.target,
-        "tier": str(args.tier),
+        "tier": int(args.tier),
         "rationale": args.rationale,
         "patch_file": args.patch_file,
         "ops_dir": str(ops_dir),
@@ -814,7 +814,7 @@ def _build_parser() -> _RsiArgumentParser:
     p_propose.add_argument("--ops-dir", default=None)
     p_propose.add_argument("--patch-file", default=None)
     p_propose.add_argument("--rationale", default="")
-    p_propose.add_argument("--tier", default="1")
+    p_propose.add_argument("--tier", type=int, default=1)
     p_propose.add_argument("--json", action="store_true")
     p_propose.set_defaults(handler=_handle_propose)
 

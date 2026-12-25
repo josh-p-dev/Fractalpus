@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from enum import Enum
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 from typing import Any, Mapping, Sequence
@@ -41,13 +42,61 @@ _KV_SECRET_RE = re.compile(
     r"(?i)\b(token|api_key|apikey|secret|password|passwd)\s*([=:])\s*([^\s,;\"']+)"
 )
 _MAX_PARSE_ERROR_SAMPLES = 20
+_PRUNED_DIR_NAMES = frozenset({
+    "pytest_tmp",
+    "tool_spools",
+    ".git",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    ".pytest_cache",
+})
+
+
+def _should_prune_dir(dirname: str) -> bool:
+    lower = dirname.lower()
+    return lower in _PRUNED_DIR_NAMES or lower.startswith("pytest-of-")
+
+
+def _resolve_git_config_path(repo_root: Path) -> Path | None:
+    git_entry = repo_root / ".git"
+    if git_entry.is_dir():
+        cfg = git_entry / "config"
+        return cfg if cfg.is_file() else None
+    if git_entry.is_file():
+        try:
+            text = git_entry.read_text(encoding="utf-8-sig", errors="ignore")
+        except OSError:
+            return None
+        match = re.search(r"^gitdir:\s*(.+?)\s*$", text, re.MULTILINE | re.IGNORECASE)
+        if not match:
+            return None
+        gitdir_raw = Path(match.group(1).strip())
+        gitdir_path = gitdir_raw if gitdir_raw.is_absolute() else (repo_root / gitdir_raw).resolve()
+        commondir_file = gitdir_path / "commondir"
+        if commondir_file.is_file():
+            try:
+                common_raw = commondir_file.read_text(encoding="utf-8-sig", errors="ignore").strip()
+                if common_raw:
+                    common_path = Path(common_raw)
+                    resolved_common = (
+                        common_path if common_path.is_absolute() else (gitdir_path / common_path).resolve()
+                    )
+                    common_cfg = resolved_common / "config"
+                    if common_cfg.is_file():
+                        return common_cfg
+            except OSError:
+                pass
+        gitdir_cfg = gitdir_path / "config"
+        return gitdir_cfg if gitdir_cfg.is_file() else None
+    return None
 
 
 def _derive_repo_name_from_root(repo_root: Path | None) -> str | None:
     if repo_root is None:
         return None
-    git_config = repo_root / ".git" / "config"
-    if git_config.is_file():
+    git_config = _resolve_git_config_path(repo_root)
+    if git_config is not None:
         try:
             text = git_config.read_text(encoding="utf-8", errors="ignore")
             match = re.search(
@@ -122,7 +171,7 @@ def _read_json_safe(
     error_sink: list[str] | None = None,
 ) -> dict[str, Any]:
     try:
-        raw = path.read_text(encoding="utf-8")
+        raw = path.read_text(encoding="utf-8-sig")
         data = json.loads(raw)
         if not isinstance(data, dict):
             if error_sink is not None:
@@ -662,10 +711,14 @@ class TelemetryMiner:
                 continue
             source_run_ids.append(self._sanitize_instance_text(raw_dir.name))
             candidate_dirs: set[Path] = set()
-            for pattern in ("DONE.json", "pcp_card.json", "manifest_telemetry_*.json"):
-                for match in raw_dir.rglob(pattern):
-                    if match.is_file():
-                        candidate_dirs.add(match.parent)
+            for dirpath, dirnames, filenames in os.walk(raw_dir):
+                dirnames[:] = sorted(d for d in dirnames if not _should_prune_dir(d))
+                for fname in sorted(filenames):
+                    if fname in ("DONE.json", "pcp_card.json") or (
+                        fname.startswith("manifest_telemetry_") and fname.endswith(".json")
+                    ):
+                        candidate_dirs.add(Path(dirpath))
+                        break
 
             for leaf_dir in sorted(candidate_dirs, key=lambda p: str(p)):
                 if len(records) >= max_records:

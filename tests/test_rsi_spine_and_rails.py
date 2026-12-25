@@ -1816,3 +1816,241 @@ class TestHeaderlessRawDiffFragments:
             repo_root=tmp_path,
             ops_dir=tmp_path / ".ops",
         )
+
+
+# ---------------------------------------------------------------------------
+# 17. Wave 4 Live Dogfood Regression Tests
+# ---------------------------------------------------------------------------
+
+
+class TestWave4LiveDogfoodFixes:
+    def test_retire_audit_accepts_live_smartscript_schema(self, tmp_path: Path) -> None:
+        from fractalpus.rsi.retire import audit_retirements
+
+        sb = tmp_path / "repo"
+        sb.mkdir(parents=True, exist_ok=True)
+        ops_dir = tmp_path / ".ops"
+
+        # Case A: active.json uses skill_id, exec_receipts.jsonl uses skill_id + timestamp_utc
+        _write_json(
+            ops_dir / "smartscripts" / "pre-pr-verify" / "active.json",
+            {"active_version": 1, "skill_id": "pre-pr-verify"},
+        )
+        _append_jsonl_raw(
+            ops_dir / "smartscripts" / "exec_receipts.jsonl",
+            [
+                {"skill_id": "pre-pr-verify", "timestamp_utc": "2026-12-20T14:36:23Z"},
+                {"skill_id": "pre-pr-verify", "timestamp_utc": "2026-12-24T20:50:55Z"},
+            ],
+        )
+
+        # Case B: no receipts; active.json lacks timestamps -> falls back to manifest compiled_at_utc
+        _write_json(
+            ops_dir / "smartscripts" / "manifest-only-ts" / "active.json",
+            {"active_version": 1, "skill_id": "manifest-only-ts"},
+        )
+        _write_json(
+            ops_dir / "smartscripts" / "manifest-only-ts" / "v1.manifest.json",
+            {"skill_id": "manifest-only-ts", "compiled_at_utc": "2026-12-10T00:00:00Z"},
+        )
+
+        res = audit_retirements(
+            repo_root=sb,
+            ops_dir=ops_dir,
+            dry_run=True,
+            stale_days=0,
+            now_utc="2026-12-25T02:00:00Z",
+        )
+        assert res["stale_smartscripts_count"] == 2
+        by_id = {c["script_id"]: c for c in res["candidates"]}
+        assert set(by_id.keys()) == {"pre-pr-verify", "manifest-only-ts"}
+        assert by_id["pre-pr-verify"]["last_activity_utc"].startswith("2026-12-24T20:50:55")
+        assert by_id["manifest-only-ts"]["last_activity_utc"].startswith("2026-12-10T00:00:00")
+
+    def test_telemetry_miner_prunes_noisy_dirs_handles_bom_and_git_worktree(
+        self, tmp_path: Path
+    ) -> None:
+        from fractalpus.rsi.telemetry_miner import (
+            TelemetryMiner,
+            _derive_repo_name_from_root,
+            _read_json_safe,
+        )
+
+        # Real leaf with UTF-8 BOM
+        run_dir = tmp_path / "wave3"
+        real_leaf = run_dir / "l2_real"
+        real_leaf.mkdir(parents=True, exist_ok=True)
+        (real_leaf / "DONE.json").write_text(
+            json.dumps({"conversation_id": "real-1", "status": "completed", "steps": 12}),
+            encoding="utf-8-sig",
+        )
+
+        # Noisy / fixture dirs that must be pruned
+        for noisy in (
+            "pytest_tmp/case1",
+            "pytest-of-tester/run1",
+            "tool_spools/spool1",
+            ".git/hooks",
+            "node_modules/pkg",
+            "__pycache__/mod",
+            ".venv/lib",
+            ".pytest_cache/v",
+        ):
+            noisy_dir = run_dir / noisy
+            noisy_dir.mkdir(parents=True, exist_ok=True)
+            (noisy_dir / "DONE.json").write_text("{corrupt fixture json", encoding="utf-8")
+
+        parsed = _read_json_safe(real_leaf / "DONE.json")
+        assert parsed["conversation_id"] == "real-1"
+
+        miner = TelemetryMiner(repo_root=tmp_path)
+        bundle = miner.mine_run_dirs([run_dir])
+        assert [r.trace_id for r in bundle.records] == ["real-1"]
+        assert bundle.parse_errors == 0
+
+        # Git worktree .git file -> gitdir -> commondir/config resolution
+        main_git = tmp_path / "main_repo" / ".git"
+        wt_gitdir = main_git / "worktrees" / "wt_branch"
+        wt_gitdir.mkdir(parents=True, exist_ok=True)
+        (main_git / "config").write_text(
+            '[remote "origin"]\n\turl = https://github.com/acme/sample-repo.git\n',
+            encoding="utf-8",
+        )
+        (wt_gitdir / "commondir").write_text("../..\n", encoding="utf-8")
+        wt_root = tmp_path / "wt_root"
+        wt_root.mkdir(parents=True, exist_ok=True)
+        (wt_root / ".git").write_text(f"gitdir: {wt_gitdir}\n", encoding="utf-8")
+        assert _derive_repo_name_from_root(wt_root) == "acme/sample-repo"
+
+    def test_reflective_mutator_miner_templates_and_self_consistent_merge(self) -> None:
+        from fractalpus.rsi.reflective_mutator import (
+            ReflectiveCandidate,
+            _MAST_RULE_TEMPLATES,
+            gepa_merge,
+            gepa_reflect,
+        )
+
+        miner_tags = (
+            "watch_stall",
+            "wasted_retry",
+            "gear_mismatch",
+            "step_budget_spike",
+            "compaction_churn",
+            "ci_failure",
+        )
+        for tag in miner_tags:
+            assert tag in _MAST_RULE_TEMPLATES
+            assert "Guard against recurrence" not in _MAST_RULE_TEMPLATES[tag]
+
+        base = ReflectiveCandidate(
+            candidate_id="base-dogfood",
+            parent_ids=(),
+            target_path="prompts/pcp_shift_guardrails.md",
+            content="# PCP Guardrails\nmax_ops_steps: 20\n",
+            metrics={"verified_pass_rate": 0.72, "coordinator_steps": 48.0},
+            diff_text="",
+            rationale="seed",
+            mast_codes=(),
+        )
+        raw_failures = [
+            {"mast_code": "step_budget_spike", "summary": "wave=wave1 level=L1 steps=95"},
+            {"mast_code": "step_budget_spike", "summary": "wave=wave1 level=L2 steps=108"},
+            {"mast_code": "gear_mismatch", "summary": "wave=wave1 level=L3 model=medium"},
+        ]
+        ref_raw = gepa_reflect(raw_failures, base, no_jev=True)
+        assert "Guard against recurrence" not in ref_raw.content
+        assert ref_raw.content.count("- [step_budget_spike]") == 1
+        assert ref_raw.content.count("- [gear_mismatch]") == 1
+        assert "Step-budget guard:" in ref_raw.content
+        assert "Gear-mismatch guard:" in ref_raw.content
+
+        # Iterative reflection with same tag stays self-consistent
+        ref_iter = gepa_reflect(
+            [{"mast_code": "step_budget_spike", "summary": "wave=wave2 steps=120"}],
+            ref_raw,
+            no_jev=True,
+        )
+        assert ref_iter.content.count("- [step_budget_spike]") == 1
+
+        ref_fm = gepa_reflect(
+            [{"mast_code": "FM-1.2", "summary": "Stay within owned files"}],
+            base,
+            no_jev=True,
+        )
+        merged = gepa_merge(ref_raw, ref_fm)
+        assert "- [step_budget_spike]" in merged.content
+        assert "- [gear_mismatch]" in merged.content
+        assert "- [FM-1.2]" in merged.content
+
+        # Explicit conflicting rule for same tag across candidates still raises ValueError
+        conflict_a = ReflectiveCandidate(
+            candidate_id="ca",
+            parent_ids=(),
+            target_path="prompts/pcp_shift_guardrails.md",
+            content="- [FM-1.2] Rule alpha.\n",
+            metrics={},
+            diff_text="",
+            rationale="",
+            mast_codes=("FM-1.2",),
+        )
+        conflict_b = ReflectiveCandidate(
+            candidate_id="cb",
+            parent_ids=(),
+            target_path="prompts/pcp_shift_guardrails.md",
+            content="- [FM-1.2] Rule beta.\n",
+            metrics={},
+            diff_text="",
+            rationale="",
+            mast_codes=("FM-1.2",),
+        )
+        with pytest.raises(ValueError, match="conflict"):
+            gepa_merge(conflict_a, conflict_b)
+
+    def test_harvest_distinct_snapshot_id_dry_run_vs_write(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from fractalpus.rsi import harvest
+
+        ops_dir = _seed_harvest_sandbox(tmp_path / ".ops")
+        fixed_ts = "2026-12-25T01:45:00Z"
+        monkeypatch.setattr(harvest, "utc_now_iso", lambda: fixed_ts)
+
+        dry = harvest.harvest_wave(ops_dir, wave_id="w-same-sec", dry_run=True)
+        real = harvest.harvest_wave(ops_dir, wave_id="w-same-sec", dry_run=False)
+        assert dry["dry_run"] is True
+        assert real["dry_run"] is False
+        assert dry["ts_utc"] == real["ts_utc"] == fixed_ts
+        assert dry["snapshot_id"] != real["snapshot_id"]
+
+    def test_cli_propose_emits_integer_tier(self, tmp_path: Path) -> None:
+        ops_dir = tmp_path / ".ops"
+        proc = _run_rsi_cli(
+            "propose",
+            "--surface",
+            "prompt_rule",
+            "--target",
+            ".ops/rsi/tier_check.md",
+            "--tier",
+            "2",
+            "--ops-dir",
+            str(ops_dir),
+            "--json",
+        )
+        assert proc.returncode == 0, proc.stderr
+        data = json.loads(proc.stdout)
+        assert data["tier"] == 2
+        assert isinstance(data["tier"], int)
+
+        bad_proc = _run_rsi_cli(
+            "propose",
+            "--surface",
+            "prompt_rule",
+            "--target",
+            ".ops/rsi/tier_check.md",
+            "--tier",
+            "not-an-int",
+            "--ops-dir",
+            str(ops_dir),
+            "--json",
+        )
+        assert bad_proc.returncode == 2

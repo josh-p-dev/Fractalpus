@@ -238,6 +238,7 @@ def harvest_wave(
         {
             "wave_id": wave_id or "",
             "ts_utc": ts_utc,
+            "dry_run": bool(dry_run),
             "deltas": deltas,
             "files": file_reports,
         }

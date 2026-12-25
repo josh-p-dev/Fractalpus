@@ -10,8 +10,11 @@ Covers all 4 A3 pillars without mocks or cement tests:
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
 import json
 import sys
+import types
 from pathlib import Path
 from typing import Any
 
@@ -38,13 +41,46 @@ from fractalpus.vitals.pareto_radar import (
     compute_pareto_radar,
     format_session_banner,
 )
-from hooks.guards import GuardContext, discover_guards
-from hooks.guards.pr_verify_gate import (
-    check_pr_verify_gate,
-    evaluate_pr_verification_gate,
-)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_hooks_guards() -> tuple[Any, Any]:
+    """Load hooks.guards and hooks.guards.pr_verify_gate without mutating sys.path."""
+    hooks_dir = REPO_ROOT / "hooks"
+    guards_dir = hooks_dir / "guards"
+
+    if "hooks" not in sys.modules:
+        hooks_pkg = types.ModuleType("hooks")
+        hooks_pkg.__path__ = [str(hooks_dir)]
+        hooks_pkg.__package__ = "hooks"
+        sys.modules["hooks"] = hooks_pkg
+
+    guards_mod = sys.modules.get("hooks.guards")
+    if guards_mod is None:
+        spec = importlib.util.spec_from_file_location(
+            "hooks.guards",
+            str(guards_dir / "__init__.py"),
+            submodule_search_locations=[str(guards_dir)],
+        )
+        assert spec is not None and spec.loader is not None, f"Cannot load {guards_dir}"
+        guards_mod = importlib.util.module_from_spec(spec)
+        sys.modules["hooks.guards"] = guards_mod
+        setattr(sys.modules["hooks"], "guards", guards_mod)
+        spec.loader.exec_module(guards_mod)
+
+    pr_verify_gate_mod = sys.modules.get("hooks.guards.pr_verify_gate")
+    if pr_verify_gate_mod is None:
+        pr_verify_gate_mod = importlib.import_module("hooks.guards.pr_verify_gate")
+
+    return guards_mod, pr_verify_gate_mod
+
+
+_hooks_guards, _pr_verify_gate = _load_hooks_guards()
+GuardContext = _hooks_guards.GuardContext
+discover_guards = _hooks_guards.discover_guards
+check_pr_verify_gate = _pr_verify_gate.check_pr_verify_gate
+evaluate_pr_verification_gate = _pr_verify_gate.evaluate_pr_verification_gate
 
 
 def _write_text(path: Path, text: str) -> Path:

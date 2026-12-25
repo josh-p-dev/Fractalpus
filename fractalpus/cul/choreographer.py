@@ -27,8 +27,11 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 import uuid
+
+if TYPE_CHECKING:
+    from fractalpus.cul.grounding_cascade import TieredGroundingCascade
 
 from fractalpus.cul.errors import (
     AuthGateError,
@@ -657,6 +660,7 @@ class GhostTraceStep:
     timestamp: float = 0.0
     status: str = "SUCCEEDED"
     provenance: str = PROVENANCE_SYNTHETIC
+    grounding_receipt: dict[str, Any] | None = None
 
     def to_trajectory_step(self, step_index: int = 0) -> TrajectoryStep:
         """Convert this step into a Procedural Cerebellum :class:`TrajectoryStep`."""
@@ -677,6 +681,14 @@ class GhostTraceStep:
             if modality == "cli"
             else None
         )
+        step_metadata: dict[str, Any] = {
+            "step_id": self.step_id,
+            "lane_id": self.lane_id,
+            "provenance": self.provenance,
+            "timestamp": self.timestamp,
+        }
+        if self.grounding_receipt is not None:
+            step_metadata["grounding_receipt"] = dict(self.grounding_receipt)
         return TrajectoryStep(
             step_index=step_index,
             modality=modality,
@@ -686,12 +698,7 @@ class GhostTraceStep:
             browser_anchor=browser_anchor,
             cli_anchor=cli_anchor,
             succeeded=(self.status == "SUCCEEDED"),
-            metadata={
-                "step_id": self.step_id,
-                "lane_id": self.lane_id,
-                "provenance": self.provenance,
-                "timestamp": self.timestamp,
-            },
+            metadata=step_metadata,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -705,10 +712,19 @@ class GhostTraceStep:
             "timestamp": self.timestamp,
             "status": self.status,
             "provenance": self.provenance,
+            "grounding_receipt": (
+                dict(self.grounding_receipt)
+                if self.grounding_receipt is not None
+                else None
+            ),
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> GhostTraceStep:
+        raw_receipt = data.get("grounding_receipt")
+        grounding_receipt = (
+            dict(raw_receipt) if isinstance(raw_receipt, Mapping) else None
+        )
         return cls(
             step_id=str(data["step_id"]),
             lane_id=str(data["lane_id"]),
@@ -719,6 +735,7 @@ class GhostTraceStep:
             timestamp=float(data.get("timestamp", 0.0)),
             status=str(data.get("status", "SUCCEEDED")),
             provenance=str(data.get("provenance", PROVENANCE_SYNTHETIC)),
+            grounding_receipt=grounding_receipt,
         )
 
 
@@ -743,6 +760,7 @@ class GhostTraceV2:
         status: str = "SUCCEEDED",
         step_id: str | None = None,
         timestamp: float | None = None,
+        grounding_receipt: Mapping[str, Any] | None = None,
     ) -> GhostTraceStep:
         step = GhostTraceStep(
             step_id=step_id or f"step-{len(self.steps) + 1}",
@@ -754,6 +772,9 @@ class GhostTraceV2:
             timestamp=time.time() if timestamp is None else float(timestamp),
             status=status,
             provenance=self.provenance,
+            grounding_receipt=(
+                dict(grounding_receipt) if grounding_receipt is not None else None
+            ),
         )
         self.steps.append(step)
         return step
@@ -875,6 +896,7 @@ class MultiAppChoreographer:
         tier_policy: TierPolicy | None = None,
         pool_scheduler: PoolScheduler | None = None,
         kill_switch_path: str | Path | None = None,
+        grounding_cascade: TieredGroundingCascade | None = None,
     ) -> None:
         self.repo_root = Path(repo_root) if repo_root is not None else Path.cwd()
         self.artifact_dir = (
@@ -890,6 +912,31 @@ class MultiAppChoreographer:
         self.pool_scheduler = pool_scheduler or PoolScheduler(
             ":memory:",
             kill_switch=self.tier_policy.is_kill_switch_engaged,
+        )
+        self.grounding_cascade: TieredGroundingCascade | None = grounding_cascade
+
+    def resolve_step_grounding(
+        self,
+        target: Any,
+        *,
+        ax_nodes: Any = None,
+        image_bytes: bytes | None = None,
+        force_tier: str | None = None,
+        visual_drift_detected: bool = False,
+    ) -> Any:
+        """Resolve element grounding via ``self.grounding_cascade`` (lazily created if None)."""
+        cascade = self.grounding_cascade
+        if cascade is None:
+            from fractalpus.cul.grounding_cascade import TieredGroundingCascade
+
+            cascade = TieredGroundingCascade()
+            self.grounding_cascade = cascade
+        return cascade.ground(
+            target,
+            ax_nodes=ax_nodes,
+            image_bytes=image_bytes,
+            force_tier=force_tier,
+            visual_drift_detected=visual_drift_detected,
         )
 
     def close(self) -> None:
@@ -1144,12 +1191,39 @@ class MultiAppChoreographer:
                     lid = in_flight.pop(fut)
                     res = fut.result()
                     results[lid] = res
+                    lane_spec = lanes_by_id[lid]
+                    raw_receipt: Any = None
+                    if isinstance(res.output, Mapping) and res.output.get("grounding_receipt") is not None:
+                        raw_receipt = res.output.get("grounding_receipt")
+                    elif lane_spec.context.get("grounding_receipt") is not None:
+                        raw_receipt = lane_spec.context.get("grounding_receipt")
+                    elif (
+                        lane_spec.context.get("grounding_target") is not None
+                        and self.grounding_cascade is not None
+                    ):
+                        raw_receipt = self.resolve_step_grounding(
+                            lane_spec.context["grounding_target"],
+                            ax_nodes=lane_spec.context.get("ax_nodes"),
+                            image_bytes=lane_spec.context.get("image_bytes"),
+                            force_tier=lane_spec.context.get("force_tier"),
+                            visual_drift_detected=bool(
+                                lane_spec.context.get("visual_drift_detected", False)
+                            ),
+                        )
+                    step_receipt: dict[str, Any] | None = None
+                    if isinstance(raw_receipt, Mapping):
+                        step_receipt = dict(raw_receipt)
+                    elif raw_receipt is not None and hasattr(raw_receipt, "to_dict"):
+                        converted = raw_receipt.to_dict()
+                        if isinstance(converted, Mapping):
+                            step_receipt = dict(converted)
                     trace.record_step(
                         lane_id=lid,
-                        modality=_modality_for_lane(lanes_by_id[lid]),
-                        action=lanes_by_id[lid].action,
-                        target=lanes_by_id[lid].target,
+                        modality=_modality_for_lane(lane_spec),
+                        action=lane_spec.action,
+                        target=lane_spec.target,
                         status=res.status,
+                        grounding_receipt=step_receipt,
                     )
                     if res.status == "HALTED_KILL_SWITCH":
                         kill_switch_tripped = True

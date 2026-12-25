@@ -29,6 +29,8 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from fractalpus.budget.ledger import (
+    HOSTED_JEV_ENDPOINT,
+    HOSTED_JEV_MODEL_ID,
     TYPESAFE_STD_2027_INPUT_USD_PER_1M,
     TYPESAFE_STD_2027_OUTPUT_USD_PER_1M,
     estimate_hosted_jev_cost_usd,
@@ -93,6 +95,7 @@ __all__ = [
     "StepExecutor",
     "detect_step_drift",
     "HostedJevVisionDriftResolver",
+    "GroundingCascadeDriftResolver",
     "ProceduralCerebellumEngine",
 ]
 
@@ -147,7 +150,7 @@ VALID_DRIFT_KINDS: frozenset[str] = frozenset(
     }
 )
 
-HOSTED_JEV_VISION_MODEL: str = "jev-1.16.0"
+HOSTED_JEV_VISION_MODEL: str = HOSTED_JEV_MODEL_ID
 HOSTED_JEV_VISION_EXECUTION_KIND: str = "hosted_api"
 JEV_INPUT_USD_PER_MTOK: float = TYPESAFE_STD_2027_INPUT_USD_PER_1M
 JEV_OUTPUT_USD_PER_MTOK: float = TYPESAFE_STD_2027_OUTPUT_USD_PER_1M
@@ -2334,8 +2337,18 @@ class DriftResolution:
     jev_call_id: str = ""
     jev_receipt_sha256: str = ""
     reason: str = ""
+    tier_used: str = ""
+    grounding_receipt: dict[str, Any] = field(default_factory=dict)
+    heal_provenance: HealProvenanceReceipt | dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
+        raw_prov = self.heal_provenance
+        if isinstance(raw_prov, HealProvenanceReceipt):
+            prov_dict: dict[str, Any] | None = raw_prov.to_dict()
+        elif isinstance(raw_prov, Mapping):
+            prov_dict = copy.deepcopy(dict(raw_prov))
+        else:
+            prov_dict = None
         return {
             "resolved": bool(self.resolved),
             "patched_step": self.patched_step.to_dict() if self.patched_step is not None else None,
@@ -2349,6 +2362,9 @@ class DriftResolution:
             "jev_call_id": str(self.jev_call_id),
             "jev_receipt_sha256": str(self.jev_receipt_sha256),
             "reason": str(self.reason),
+            "tier_used": str(self.tier_used),
+            "grounding_receipt": copy.deepcopy(self.grounding_receipt),
+            "heal_provenance": prov_dict,
         }
 
     @classmethod
@@ -2356,6 +2372,21 @@ class DriftResolution:
         if not isinstance(data, Mapping):
             raise CerebellumError("DriftResolution must be a mapping")
         raw_step = data.get("patched_step")
+        raw_grounding_receipt = data.get("grounding_receipt")
+        grounding_receipt = (
+            copy.deepcopy(dict(raw_grounding_receipt))
+            if isinstance(raw_grounding_receipt, Mapping)
+            else {}
+        )
+        raw_prov = data.get("heal_provenance")
+        heal_provenance: HealProvenanceReceipt | dict[str, Any] | None = None
+        if isinstance(raw_prov, HealProvenanceReceipt):
+            heal_provenance = raw_prov
+        elif isinstance(raw_prov, Mapping):
+            try:
+                heal_provenance = HealProvenanceReceipt.from_dict(raw_prov)
+            except (KeyError, ValueError, TypeError):
+                heal_provenance = copy.deepcopy(dict(raw_prov))
         return cls(
             resolved=bool(data.get("resolved", False)),
             patched_step=TrajectoryStep.from_dict(raw_step) if raw_step is not None else None,
@@ -2369,6 +2400,9 @@ class DriftResolution:
             jev_call_id=str(data.get("jev_call_id", "")),
             jev_receipt_sha256=str(data.get("jev_receipt_sha256", "")),
             reason=str(data.get("reason", "")),
+            tier_used=str(data.get("tier_used", "")),
+            grounding_receipt=grounding_receipt,
+            heal_provenance=heal_provenance,
         )
 
 
@@ -3205,6 +3239,419 @@ class HostedJevVisionDriftResolver:
             jev_call_id=call_id,
             jev_receipt_sha256=receipt_hash,
             reason=str(raw_resp.get("reason") or "anchor_patched"),
+        )
+
+
+def _lazy_import_grounding_cascade() -> tuple[dict[str, str], Any | None, Any | None, Exception | None]:
+    """Lazily import grounding cascade contract symbols with exact fallback constants."""
+    constants: dict[str, str] = {
+        "TIER_0_AXTREE": "tier0_axtree",
+        "TIER_1_VISUAL_LOCAL": "tier1_visual_local",
+        "TIER_2_HOSTED_JEV": "tier2_hosted_jev_vision",
+        "EXECUTION_KIND_LOCAL": "local_zero_cost",
+        "EXECUTION_KIND_HOSTED_JEV": "hosted_api",
+    }
+    try:
+        from fractalpus.cul import grounding_cascade as _gc
+
+        for key in list(constants.keys()):
+            val = getattr(_gc, key, None)
+            if isinstance(val, str) and val:
+                constants[key] = val
+        target_cls = getattr(_gc, "GroundingTarget", None)
+        cascade_cls = getattr(_gc, "TieredGroundingCascade", None)
+        return constants, target_cls, cascade_cls, None
+    except Exception as exc:
+        return constants, None, None, exc
+
+
+def _extract_result_field(obj: Any, *names: str, default: Any = None) -> Any:
+    for name in names:
+        if isinstance(obj, Mapping) and name in obj:
+            return obj[name]
+        if hasattr(obj, name):
+            return getattr(obj, name)
+    return default
+
+
+def _invoke_provider(
+    provider: Callable[..., Any] | None,
+    signal: DriftSignal,
+    step: TrajectoryStep,
+) -> Any:
+    if provider is None:
+        return None
+    try:
+        return provider(signal, step)
+    except TypeError:
+        return provider()
+
+
+class GroundingCascadeDriftResolver:
+    """Resolves single-step drift via the tiered grounding cascade (Tier 0/1 local -> Tier 2 hosted Jev)."""
+
+    def __init__(
+        self,
+        *,
+        cascade: Any | None = None,
+        ax_nodes_provider: Callable[..., Any] | None = None,
+        screenshot_provider: Callable[..., Any] | None = None,
+        vision_handler: Callable[..., Any] | None = None,
+        resolver_name: str = "grounding_cascade_drift_resolver",
+    ) -> None:
+        self._cascade = cascade
+        self._ax_nodes_provider = ax_nodes_provider
+        self._screenshot_provider = screenshot_provider
+        self._vision_handler = vision_handler
+        self.resolver_name = str(resolver_name)
+
+    def _build_target(
+        self,
+        target_cls: Any | None,
+        signal: DriftSignal,
+        step: TrajectoryStep,
+        playbook: CompiledPlaybook,
+    ) -> Any:
+        expected = signal.expected_anchor if isinstance(signal.expected_anchor, Mapping) else {}
+        desktop = step.desktop_anchor
+        browser = step.browser_anchor
+        params = step.params if isinstance(step.params, Mapping) else {}
+
+        name = str(
+            (desktop.uia_name if desktop and desktop.uia_name else "")
+            or (browser.ax_name if browser and browser.ax_name else "")
+            or expected.get("name")
+            or expected.get("uia_name")
+            or expected.get("ax_name")
+            or params.get("name")
+            or ""
+        )
+        label = str(
+            expected.get("label")
+            or (desktop.uia_name if desktop and desktop.uia_name else "")
+            or (browser.ax_name if browser and browser.ax_name else "")
+            or params.get("label")
+            or name
+        )
+        automation_id = str(
+            (desktop.uia_automation_id if desktop and desktop.uia_automation_id else "")
+            or expected.get("automation_id")
+            or expected.get("uia_automation_id")
+            or ""
+        )
+        css_selector = str(
+            (browser.css_selector if browser and browser.css_selector else "")
+            or expected.get("css_selector")
+            or ""
+        )
+        role = str(
+            (browser.ax_role if browser and browser.ax_role else "")
+            or (desktop.uia_control_type if desktop and desktop.uia_control_type else "")
+            or expected.get("role")
+            or expected.get("ax_role")
+            or expected.get("uia_control_type")
+            or ""
+        )
+        query = str(
+            expected.get("target_query")
+            or expected.get("query")
+            or label
+            or name
+            or css_selector
+            or automation_id
+            or ""
+        )
+        expected_bbox = (
+            expected.get("expected_bbox")
+            if expected.get("expected_bbox") is not None
+            else (
+                expected.get("bbox")
+                if expected.get("bbox") is not None
+                else (
+                    list(desktop.roi_norm_milli)
+                    if desktop is not None and desktop.roi_norm_milli is not None
+                    else params.get("expected_bbox")
+                )
+            )
+        )
+        expected_dhash_raw = (
+            expected.get("expected_dhash")
+            or expected.get("pixel_hash_anchor")
+            or (desktop.pixel_hash_anchor if desktop and desktop.pixel_hash_anchor else "")
+            or (browser.pixel_hash_anchor if browser and browser.pixel_hash_anchor else "")
+            or None
+        )
+        expected_dhash: int | str | None = expected_dhash_raw
+        if isinstance(expected_dhash_raw, str):
+            stripped_hash = expected_dhash_raw.strip()
+            if not stripped_hash:
+                expected_dhash = None
+            else:
+                try:
+                    expected_dhash = int(stripped_hash, 16)
+                except ValueError:
+                    expected_dhash = stripped_hash
+        target_id = str(expected.get("target_id") or f"{playbook.playbook_id}:s{step.step_index}")
+
+        candidates: dict[str, Any] = {
+            "target_id": target_id,
+            "name": name,
+            "label": label,
+            "query": query,
+            "role": role,
+            "automation_id": automation_id,
+            "css_selector": css_selector,
+            "expected_bbox": expected_bbox,
+            "expected_dhash": expected_dhash,
+        }
+
+        if target_cls is None:
+            return candidates
+
+        try:
+            sig = inspect.signature(target_cls)
+            accepts_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            if accepts_var_kw:
+                kwargs = candidates
+            else:
+                kwargs = {k: v for k, v in candidates.items() if k in sig.parameters}
+        except (TypeError, ValueError):
+            kwargs = candidates
+        return target_cls(**kwargs)
+
+    def _resolve_cascade(
+        self,
+        cascade_cls: Any | None,
+        import_exc: Exception | None,
+        local_kind: str,
+    ) -> tuple[Any | None, DriftResolution | None]:
+        if self._cascade is not None:
+            return self._cascade, None
+        if cascade_cls is None:
+            return None, DriftResolution(
+                resolved=False,
+                resolver_name=self.resolver_name,
+                resolver_kind=local_kind,
+                model_id="",
+                reason=f"grounding_cascade_unavailable: {import_exc}",
+            )
+        kwargs: dict[str, Any] = {}
+        if self._vision_handler is not None:
+            try:
+                sig = inspect.signature(cascade_cls)
+                accepts_var_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+                if accepts_var_kw or "vision_handler" in sig.parameters:
+                    kwargs["vision_handler"] = self._vision_handler
+            except (TypeError, ValueError):
+                kwargs["vision_handler"] = self._vision_handler
+        return cascade_cls(**kwargs), None
+
+    def __call__(
+        self,
+        signal: DriftSignal,
+        step: TrajectoryStep,
+        playbook: CompiledPlaybook,
+    ) -> DriftResolution:
+        constants, target_cls, cascade_cls, import_exc = _lazy_import_grounding_cascade()
+        tier_2_hosted_jev = constants["TIER_2_HOSTED_JEV"]
+        exec_kind_local = constants["EXECUTION_KIND_LOCAL"]
+        exec_kind_hosted_jev = constants["EXECUTION_KIND_HOSTED_JEV"]
+
+        if step.sensitive_redacted:
+            return DriftResolution(
+                resolved=False,
+                resolver_name=self.resolver_name,
+                resolver_kind=exec_kind_local,
+                model_id="",
+                reason="blocked_sensitive_redacted",
+            )
+
+        cascade, err_resolution = self._resolve_cascade(cascade_cls, import_exc, exec_kind_local)
+        if err_resolution is not None or cascade is None:
+            return err_resolution or DriftResolution(
+                resolved=False,
+                resolver_name=self.resolver_name,
+                resolver_kind=exec_kind_local,
+                model_id="",
+                reason="grounding_cascade_unavailable",
+            )
+
+        target = self._build_target(target_cls, signal, step, playbook)
+
+        observed = signal.observed_state if isinstance(signal.observed_state, Mapping) else {}
+        ax_nodes = observed.get("ax_nodes")
+        if ax_nodes is None:
+            ax_nodes = _invoke_provider(self._ax_nodes_provider, signal, step)
+
+        image_bytes = observed.get("image_bytes")
+        if image_bytes is None:
+            image_bytes = observed.get("screenshot_bytes")
+        if image_bytes is None:
+            image_bytes = _invoke_provider(self._screenshot_provider, signal, step)
+
+        is_visual_drift = (
+            signal.drift_kind in {"pixel_hash_delta", "visual_drift"}
+            or (signal.pixel_hamming_distance is not None and signal.pixel_hamming_distance > 0)
+        )
+        t0 = time.perf_counter()
+        raw_result = cascade.ground(
+            target,
+            ax_nodes=ax_nodes,
+            image_bytes=image_bytes,
+            visual_drift_detected=is_visual_drift,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        resolved = bool(
+            _extract_result_field(raw_result, "hit", "resolved", "found", "success", default=False)
+        )
+        tier_used = str(_extract_result_field(raw_result, "tier_used", default="") or "")
+        bbox = _extract_result_field(raw_result, "bbox", default=None)
+        center = _extract_result_field(raw_result, "center", default=None)
+        anchor = _extract_result_field(raw_result, "anchor", default=None)
+        raw_exec_kind = str(
+            _extract_result_field(raw_result, "execution_kind", "resolver_kind", default="") or ""
+        )
+        raw_model = str(_extract_result_field(raw_result, "model_id", default="") or "")
+        raw_call_id = str(_extract_result_field(raw_result, "call_id", "jev_call_id", default="") or "")
+        raw_cost = _extract_result_field(raw_result, "cost_usd_est", "estimated_cost_usd", default=None)
+        raw_in_tok = _extract_result_field(raw_result, "input_tokens", default=0)
+        raw_out_tok = _extract_result_field(raw_result, "output_tokens", default=0)
+        raw_total_tok = _extract_result_field(raw_result, "tokens_used", default=None)
+        raw_latency = _extract_result_field(raw_result, "latency_ms", default=None)
+        reason = str(_extract_result_field(raw_result, "reason", "fallback_reason", default="") or "")
+        receipt_sha256 = str(
+            _extract_result_field(raw_result, "receipt_sha256", "jev_receipt_sha256", default="") or ""
+        )
+
+        latency_ms = float(raw_latency) if raw_latency is not None else elapsed_ms
+        in_tok = int(raw_in_tok) if type(raw_in_tok) is int and raw_in_tok >= 0 else 0
+        out_tok = int(raw_out_tok) if type(raw_out_tok) is int and raw_out_tok >= 0 else 0
+
+        is_tier2 = (raw_exec_kind == exec_kind_hosted_jev) or (
+            tier_used == tier_2_hosted_jev and raw_exec_kind != exec_kind_local
+        )
+        if is_tier2:
+            resolver_kind = exec_kind_hosted_jev
+            model_id = str(raw_model or HOSTED_JEV_MODEL_ID)
+            jev_call_id = str(raw_call_id or f"jev-{uuid.uuid4().hex[:12]}")
+            if type(raw_total_tok) is int and raw_total_tok >= 0:
+                total_tokens = raw_total_tok
+            else:
+                total_tokens = in_tok + out_tok
+            if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) and float(raw_cost) >= 0.0:
+                cost_usd = float(raw_cost)
+            elif in_tok > 0 or out_tok > 0:
+                cost_usd = float(estimate_hosted_jev_cost_usd(in_tok, out_tok) or 0.0)
+            else:
+                cost_usd = float(estimate_hosted_jev_cost_usd(total_tokens, 0) or 0.0)
+        else:
+            resolver_kind = exec_kind_local
+            model_id = ""
+            jev_call_id = ""
+            total_tokens = 0
+            cost_usd = 0.0
+
+        patch_diff: dict[str, Any] = {}
+        patched_step: TrajectoryStep | None = None
+        if resolved:
+            if isinstance(anchor, Mapping):
+                patched_step, patch_diff = _apply_anchor_patch(step, anchor)
+            else:
+                patched_step = copy.deepcopy(step)
+            recovered_grounding: dict[str, Any] = {}
+            if bbox is not None:
+                norm_bbox = list(bbox) if isinstance(bbox, tuple) else copy.deepcopy(bbox)
+                patch_diff["bbox"] = {"old": None, "new": norm_bbox}
+                recovered_grounding["bbox"] = norm_bbox
+            if center is not None:
+                norm_center = list(center) if isinstance(center, tuple) else copy.deepcopy(center)
+                patch_diff["center"] = {"old": None, "new": norm_center}
+                recovered_grounding["center"] = norm_center
+            if recovered_grounding:
+                patched_step.metadata["recovered_grounding"] = recovered_grounding
+
+        if isinstance(raw_result, Mapping):
+            grounding_receipt = copy.deepcopy(dict(raw_result))
+        elif hasattr(raw_result, "to_dict") and callable(raw_result.to_dict):
+            raw_dict = raw_result.to_dict()
+            grounding_receipt = copy.deepcopy(dict(raw_dict)) if isinstance(raw_dict, Mapping) else {}
+        else:
+            grounding_receipt = {
+                "resolved": resolved,
+                "tier_used": tier_used,
+                "execution_kind": resolver_kind,
+                "model_id": model_id,
+                "call_id": jev_call_id,
+                "cost_usd_est": cost_usd,
+                "tokens_used": total_tokens,
+                "latency_ms": latency_ms,
+                "reason": reason,
+                "receipt_sha256": receipt_sha256,
+            }
+            if bbox is not None:
+                grounding_receipt["bbox"] = list(bbox) if isinstance(bbox, tuple) else copy.deepcopy(bbox)
+            if center is not None:
+                grounding_receipt["center"] = list(center) if isinstance(center, tuple) else copy.deepcopy(center)
+
+        if not receipt_sha256:
+            receipt_sha256 = _sha256_hex(
+                _canonical_json(
+                    {
+                        "call_id": jev_call_id,
+                        "model_id": model_id,
+                        "patch_diff": patch_diff,
+                        "playbook_id": playbook.playbook_id,
+                        "resolved": resolved,
+                        "step_index": step.step_index,
+                        "tier_used": tier_used,
+                    }
+                )
+            )
+
+        heal_provenance = HealProvenanceReceipt(
+            heal_id=f"heal-{uuid.uuid4().hex[:12]}",
+            playbook_id=playbook.playbook_id,
+            old_version=playbook.version,
+            new_version=playbook.version + 1,
+            old_playbook_sha256=playbook.playbook_sha256,
+            new_playbook_sha256="",
+            drifted_step_index=step.step_index,
+            drift_kind=signal.drift_kind,
+            drift_reason=signal.reason,
+            patch_diff=copy.deepcopy(patch_diff),
+            resolver_name=self.resolver_name,
+            resolver_kind=resolver_kind,
+            model_id=model_id,
+            jev_call_id=jev_call_id,
+            jev_receipt_sha256=receipt_sha256,
+            heal_latency_ms=latency_ms,
+            heal_tokens_used=total_tokens,
+            heal_cost_usd=cost_usd,
+            postconditions_reverified=False,
+            healed_at_utc=_utc_now_iso(),
+        )
+
+        return DriftResolution(
+            resolved=resolved,
+            patched_step=patched_step,
+            patch_diff=patch_diff,
+            resolver_name=self.resolver_name,
+            resolver_kind=resolver_kind,
+            model_id=model_id,
+            latency_ms=latency_ms,
+            tokens_used=total_tokens,
+            estimated_cost_usd=cost_usd,
+            jev_call_id=jev_call_id,
+            jev_receipt_sha256=receipt_sha256,
+            reason=reason or ("grounding_cascade_healed" if resolved else "grounding_cascade_unresolved"),
+            tier_used=tier_used,
+            grounding_receipt=grounding_receipt,
+            heal_provenance=heal_provenance,
         )
 
 

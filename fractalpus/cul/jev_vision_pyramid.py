@@ -29,9 +29,12 @@ import zlib
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Sequence
+from urllib.parse import urlsplit
 
 from fractalpus.cul.errors import BudgetExhaustedError, KillSwitchError
 from fractalpus.budget.ledger import (
+    HOSTED_JEV_ENDPOINT,
+    HOSTED_JEV_MODEL_ID,
     TYPESAFE_STD_2027_INPUT_USD_PER_1M,
     TYPESAFE_STD_2027_OUTPUT_USD_PER_1M,
     estimate_hosted_jev_cost_usd,
@@ -40,6 +43,8 @@ from fractalpus.budget.ledger import (
 MAX_BODY_BYTES: int = 32 * 1024 * 1024
 DEFAULT_INPUT_USD_PER_MTOK: float = TYPESAFE_STD_2027_INPUT_USD_PER_1M
 DEFAULT_OUTPUT_USD_PER_MTOK: float = TYPESAFE_STD_2027_OUTPUT_USD_PER_1M
+_parsed_jev_endpoint = urlsplit(HOSTED_JEV_ENDPOINT)
+_DEFAULT_JEV_BASE_URL: str = f"{_parsed_jev_endpoint.scheme}://{_parsed_jev_endpoint.netloc}"
 ALLOWED_CAPTURE_PROVENANCES: frozenset[str] = frozenset(
     {"isolated_hdesk_hwnd", "sandbox_browser_tab", "repo_static_asset"}
 )
@@ -850,6 +855,78 @@ def _extract_rect_xywh(item: Any) -> tuple[int, int, int, int] | None:
     return None
 
 
+def redact_png_regions(
+    png_bytes: bytes,
+    sensitive_regions: Sequence[tuple[int, int, int, int]] | None,
+    fill_rgb: tuple[int, int, int] = (0, 0, 0),
+    *,
+    force_stdlib: bool = False,
+) -> tuple[bytes, int]:
+    """Paint solid ``fill_rgb`` (default ``#000000``) over valid ``(x, y, w, h)`` regions.
+
+    Returns ``(redacted_png_bytes, redacted_count)``. When ``sensitive_regions`` is
+    empty or ``None``, returns ``(png_bytes, 0)``.
+    """
+    if not sensitive_regions:
+        return png_bytes, 0
+
+    rects: list[tuple[int, int, int, int]] = []
+    for item in sensitive_regions:
+        if isinstance(item, (tuple, list)) and len(item) == 4:
+            try:
+                x, y, w, h = int(item[0]), int(item[1]), int(item[2]), int(item[3])
+            except (TypeError, ValueError):
+                continue
+            if w > 0 and h > 0:
+                rects.append((x, y, w, h))
+    if not rects:
+        return png_bytes, 0
+
+    color = (
+        max(0, min(255, int(fill_rgb[0]))),
+        max(0, min(255, int(fill_rgb[1]))),
+        max(0, min(255, int(fill_rgb[2]))),
+    )
+
+    if not force_stdlib and _PILImage is not None:
+        with _PILImage.open(io.BytesIO(png_bytes)) as im:
+            rgb_im = im.convert("RGB")
+            img_w, img_h = rgb_im.size
+            redacted_count = 0
+            for x, y, w, h in rects:
+                x0 = max(0, min(img_w, x))
+                y0 = max(0, min(img_h, y))
+                x1 = max(0, min(img_w, x + w))
+                y1 = max(0, min(img_h, y + h))
+                if x1 > x0 and y1 > y0:
+                    rgb_im.paste(color, (x0, y0, x1, y1))
+                    redacted_count += 1
+            if redacted_count == 0:
+                return png_bytes, 0
+            buf = io.BytesIO()
+            rgb_im.save(buf, format="PNG")
+            return buf.getvalue(), redacted_count
+
+    img_w, img_h, rgb = _load_png_rgb_stdlib(png_bytes)
+    out = bytearray(rgb)
+    stride = img_w * 3
+    redacted_count = 0
+    for x, y, w, h in rects:
+        x0 = max(0, min(img_w, x))
+        y0 = max(0, min(img_h, y))
+        x1 = max(0, min(img_w, x + w))
+        y1 = max(0, min(img_h, y + h))
+        if x1 > x0 and y1 > y0:
+            fill_row = bytes(color) * (x1 - x0)
+            for row in range(y0, y1):
+                off = row * stride + x0 * 3
+                out[off : off + len(fill_row)] = fill_row
+            redacted_count += 1
+    if redacted_count == 0:
+        return png_bytes, 0
+    return encode_png_rgb(img_w, img_h, bytes(out)), redacted_count
+
+
 def _mask_image_rects(
     raw_png: bytes,
     mask_rects: Sequence[Any] | None,
@@ -868,35 +945,10 @@ def _mask_image_rects(
     if not rects:
         return raw_png
 
-    if not force_stdlib and _PILImage is not None:
-        with _PILImage.open(io.BytesIO(raw_png)) as im:
-            rgb_im = im.convert("RGB")
-            img_w, img_h = rgb_im.size
-            for x, y, w, h in rects:
-                x0 = max(0, min(img_w, x))
-                y0 = max(0, min(img_h, y))
-                x1 = max(0, min(img_w, x + w))
-                y1 = max(0, min(img_h, y + h))
-                if x1 > x0 and y1 > y0:
-                    rgb_im.paste((0, 0, 0), (x0, y0, x1, y1))
-            buf = io.BytesIO()
-            rgb_im.save(buf, format="PNG")
-            return buf.getvalue()
-
-    img_w, img_h, rgb = _load_png_rgb_stdlib(raw_png)
-    out = bytearray(rgb)
-    stride = img_w * 3
-    for x, y, w, h in rects:
-        x0 = max(0, min(img_w, x))
-        y0 = max(0, min(img_h, y))
-        x1 = max(0, min(img_w, x + w))
-        y1 = max(0, min(img_h, y + h))
-        if x1 > x0 and y1 > y0:
-            zero_row = bytes((x1 - x0) * 3)
-            for row in range(y0, y1):
-                off = row * stride + x0 * 3
-                out[off : off + len(zero_row)] = zero_row
-    return encode_png_rgb(img_w, img_h, bytes(out))
+    redacted, _count = redact_png_regions(
+        raw_png, rects, fill_rgb=(0, 0, 0), force_stdlib=force_stdlib
+    )
+    return redacted
 
 
 def _encode_asset(
@@ -947,8 +999,8 @@ class JevVisualPyramid:
     def __init__(
         self,
         *,
-        model: str = "jev-1.16.0",
-        base_url: str = "https://api.typesafe.ai",
+        model: str = HOSTED_JEV_MODEL_ID,
+        base_url: str = _DEFAULT_JEV_BASE_URL,
         coarse_grid: tuple[int, int] | None = None,
         overlap_ratio: float = 0.20,
         coarse_threshold: float = 0.35,
@@ -1205,6 +1257,7 @@ class JevVisualPyramid:
         conversation_id: str | None = None,
         capture_provenance: str | None = None,
         mask_rects: Sequence[Any] | None = None,
+        sensitive_regions: Sequence[tuple[int, int, int, int]] | None = None,
         wire_format: str | None = None,
         jpeg_quality: int | None = None,
     ) -> VisualPyramidResult:
@@ -1253,6 +1306,10 @@ class JevVisualPyramid:
         if active_mask_rects:
             raw_png = _mask_image_rects(
                 raw_png, active_mask_rects, force_stdlib=force_stdlib
+            )
+        if sensitive_regions:
+            raw_png, _redacted_count = redact_png_regions(
+                raw_png, sensitive_regions, force_stdlib=force_stdlib
             )
         if prev_image is not None:
             skip, skip_reason, skip_meta = should_short_circuit_frames(
@@ -1829,6 +1886,7 @@ class JevVisualPyramid:
         conversation_id: str | None = None,
         capture_provenance: str | None = None,
         mask_rects: Sequence[Any] | None = None,
+        sensitive_regions: Sequence[tuple[int, int, int, int]] | None = None,
         wire_format: str | None = None,
         jpeg_quality: int | None = None,
     ) -> VisualPyramidResult:
@@ -1854,8 +1912,25 @@ class JevVisualPyramid:
             conversation_id=conversation_id,
             capture_provenance=capture_provenance,
             mask_rects=mask_rects,
+            sensitive_regions=sensitive_regions,
             wire_format=wire_format,
             jpeg_quality=jpeg_quality,
+        )
+
+    def locate(
+        self,
+        image_path: bytes | str | Path,
+        query: str,
+        *,
+        sensitive_regions: Sequence[tuple[int, int, int, int]] | None = None,
+        **kwargs: Any,
+    ) -> VisualPyramidResult:
+        """Locate ``query`` inside ``image_path`` with optional ``#000000`` redaction."""
+        return self.find_target(
+            image_path,
+            query,
+            sensitive_regions=sensitive_regions,
+            **kwargs,
         )
 
     def inspect_visual_defects(
@@ -1875,6 +1950,7 @@ class JevVisualPyramid:
         conversation_id: str | None = None,
         capture_provenance: str | None = None,
         mask_rects: Sequence[Any] | None = None,
+        sensitive_regions: Sequence[tuple[int, int, int, int]] | None = None,
         wire_format: str | None = None,
         jpeg_quality: int | None = None,
     ) -> VisualPyramidResult:
@@ -1895,6 +1971,7 @@ class JevVisualPyramid:
             conversation_id=conversation_id,
             capture_provenance=capture_provenance,
             mask_rects=mask_rects,
+            sensitive_regions=sensitive_regions,
             wire_format=wire_format,
             jpeg_quality=jpeg_quality,
         )
@@ -2183,6 +2260,7 @@ __all__ = [
     "crop_png_bytes",
     "pad_png_min_size",
     "encode_png_rgb",
+    "redact_png_regions",
     "generate_overlapping_tiles",
     "project_bbox_to_full_frame",
 ]

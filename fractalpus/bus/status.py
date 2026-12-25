@@ -1,15 +1,636 @@
 """Bus command cell: status, metrics."""
 from __future__ import annotations
 
+import argparse
+import copy
+from datetime import datetime, timezone
+import json
+import os
+import pathlib
+import time
+from typing import Any
+
 from fractalpus.bus import BusCommandSpec, resolve_org_bus
 
 
-def _cmd_status(args):
-    return resolve_org_bus().cmd_status(args)
+def _load_shift_cards_map(
+    shifts_dir: pathlib.Path | None,
+    *,
+    repo_root: pathlib.Path | str | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Read all valid JSON shift cards across `shifts_dir` and `<repo_root>/.ops/shifts/`."""
+    ob = resolve_org_bus()
+    cards_by_cid: dict[str, dict[str, Any]] = {}
+    search_dirs: list[pathlib.Path] = []
+    seen_dirs: set[pathlib.Path] = set()
+    candidates: list[pathlib.Path | None] = [shifts_dir]
+    if repo_root is not None and str(repo_root).strip():
+        candidates.append(pathlib.Path(repo_root) / ".ops" / "shifts")
+    for cand in candidates:
+        if cand is None:
+            continue
+        try:
+            resolved_dir = cand.resolve()
+        except OSError:
+            resolved_dir = cand
+        if resolved_dir not in seen_dirs and cand.is_dir():
+            seen_dirs.add(resolved_dir)
+            search_dirs.append(cand)
+
+    seen_files: set[pathlib.Path] = set()
+    for sdir in search_dirs:
+        card_paths: list[pathlib.Path] = []
+        try:
+            card_paths.extend(sorted(sdir.glob("*.json")))
+        except OSError:
+            pass
+        try:
+            card_paths.extend(sorted(sdir.glob("*/pcp_card.json")))
+        except OSError:
+            pass
+        for cp in card_paths:
+            try:
+                resolved_cp = cp.resolve()
+            except OSError:
+                resolved_cp = cp
+            if resolved_cp in seen_files:
+                continue
+            seen_files.add(resolved_cp)
+            card = ob._read_json_dict_quiet(cp)
+            if card is None:
+                continue
+            raw_cid = str(card.get("conversation_id") or "").strip()
+            raw_slot = str(card.get("slot") or "").strip()
+            if not raw_cid and not raw_slot:
+                continue
+            if not raw_cid and cp.name != "pcp_card.json":
+                raw_cid = cp.stem.strip()
+            if raw_cid:
+                cards_by_cid[raw_cid] = card
+    return cards_by_cid
 
 
-def _cmd_metrics(args):
-    return resolve_org_bus().cmd_metrics(args)
+def _build_status_tree(
+    manifest: dict[str, Any],
+    *,
+    shifts_dir: pathlib.Path | None = None,
+    include_retired: bool = False,
+    max_age_hours: float | None = None,
+) -> dict[str, Any]:
+    """Build a hierarchical parent-child depth tree (L0 -> L1 -> L2 -> L3) iteratively from manifest + shift cards."""
+    ob = resolve_org_bus()
+    cards_by_cid = _load_shift_cards_map(shifts_dir)
+    manifest_d = ob._safe_dict(manifest)
+    now_dt = datetime.now(timezone.utc)
+
+    manifest_parent = str(
+        manifest_d.get("parent_conversation_id") or manifest_d.get("parent_cid") or ""
+    ).strip()
+
+    nodes: dict[str, dict[str, Any]] = {}
+    extra_nodes: list[dict[str, Any]] = []
+
+    def _fetch_node_rpc(item: tuple[str, dict[str, Any] | None, dict[str, Any] | None, bool]) -> tuple[str | None, int | None]:
+        req_cid, req_card, req_entry, need_state = item
+        fetched_state: str | None = None
+        if need_state and req_cid:
+            fetched_state = ob.get_conv_state(req_cid)
+        fetched_steps = ob._resolve_live_steps(req_cid, card=req_card, entry=req_entry)
+        return fetched_state, fetched_steps
+
+    # Pre-collect unique node CIDs requiring live RPC state / step resolution and fetch concurrently.
+    rpc_requests: dict[str, tuple[str, dict[str, Any] | None, dict[str, Any] | None, bool]] = {}
+    manifest_entries = [e for e in ob._safe_list(manifest_d.get("conversations")) if isinstance(e, dict)]
+    for e in manifest_entries:
+        e_cid = str(e.get("conversation_id") or "").strip()
+        if not e_cid or e_cid in rpc_requests:
+            continue
+        card = ob._safe_dict(cards_by_cid.get(e_cid))
+        is_retired = ob._is_retired_card(e) or ob._is_retired_card(card)
+        if is_retired and not include_retired:
+            continue
+        if not include_retired and max_age_hours is not None and max_age_hours > 0:
+            has_entry_ts = any(ob._is_nonempty_str(e.get(k)) for k in ("updated_utc", "launch_utc", "created_utc"))
+            age_src = e if has_entry_ts else card
+            if ob._is_stale_age_card(age_src, max_age_hours=max_age_hours, now_dt=now_dt):
+                continue
+        need_state = not bool(e.get("status")) and not bool(card.get("status"))
+        rpc_requests[e_cid] = (e_cid, card, e, need_state)
+
+    for card_cid, card in cards_by_cid.items():
+        if not card_cid or card_cid in rpc_requests or not isinstance(card, dict):
+            continue
+        is_retired = ob._is_retired_card(card)
+        if is_retired and not include_retired:
+            continue
+        if not include_retired and ob._is_stale_age_card(card, max_age_hours=max_age_hours, now_dt=now_dt):
+            continue
+        need_state = not bool(card.get("status"))
+        rpc_requests[card_cid] = (card_cid, card, None, need_state)
+
+    prefetched_rpc: dict[str, tuple[str | None, int | None]] = {}
+    if rpc_requests:
+        req_items = list(rpc_requests.values())
+        if ob.parallel_fetch_status is not None and len(req_items) > 1:
+            rpc_results = ob.parallel_fetch_status(
+                req_items,
+                _fetch_node_rpc,
+                max_workers=16,
+                timeout_s=10.0,
+            )
+            for res in rpc_results:
+                r_cid = res.item[0]
+                if res.ok and isinstance(res.value, tuple):
+                    prefetched_rpc[r_cid] = res.value
+                else:
+                    err_label = "ERR(TimeoutError)" if res.timed_out else "ERR(RpcError)"
+                    prefetched_rpc[r_cid] = (err_label, None)
+        else:
+            for req in req_items:
+                r_cid = req[0]
+                try:
+                    prefetched_rpc[r_cid] = _fetch_node_rpc(req)
+                except Exception as exc:
+                    prefetched_rpc[r_cid] = (f"ERR({type(exc).__name__})", None)
+
+    def _node_from_entry(e: dict[str, Any]) -> dict[str, Any] | None:
+        cid = str(e.get("conversation_id") or "").strip()
+        card = ob._safe_dict(cards_by_cid.get(cid)) if cid else {}
+        is_retired = ob._is_retired_card(e) or ob._is_retired_card(card)
+        if is_retired and not include_retired:
+            return None
+        if not include_retired and max_age_hours is not None and max_age_hours > 0:
+            # Prefer entry timestamp when present, otherwise fall back to card timestamp.
+            has_entry_ts = any(ob._is_nonempty_str(e.get(k)) for k in ("updated_utc", "launch_utc", "created_utc"))
+            age_src = e if has_entry_ts else card
+            if ob._is_stale_age_card(age_src, max_age_hours=max_age_hours, now_dt=now_dt):
+                return None
+        slot = str(e.get("slot") or card.get("slot") or "").strip()
+        tags = list(ob._safe_list(e.get("tags")))
+        title = str(e.get("title") or card.get("title") or "")
+        inf_lvl, inf_role = ob._infer_level_and_role(slot=slot, tags=tags, title=title)
+        raw_lvl = str(e.get("pcp_level") or e.get("level") or card.get("level") or inf_lvl).strip()
+        try:
+            lvl_disp = ob._format_level_display(ob.normalize_bus_level(raw_lvl))
+        except ValueError:
+            lvl_disp = raw_lvl
+        role = str(
+            e.get("composable_role")
+            or e.get("pcp_role")
+            or e.get("role")
+            or card.get("composable_role")
+            or card.get("role")
+            or inf_role
+        ).strip()
+        dp = pathlib.Path(e["done_sentinel"]) if e.get("done_sentinel") else (
+            pathlib.Path(card["done_sentinel"]) if card.get("done_sentinel") else None
+        )
+        done_ok, _ = (
+            ob._check_matching_done_sentinel(dp, expected_cid=cid, expected_slot=slot)
+            if (dp and cid)
+            else (False, "missing")
+        )
+        pf_state, pf_steps = prefetched_rpc.get(cid, (None, None)) if cid else (None, None)
+        if done_ok:
+            status = "DONE"
+        elif e.get("status"):
+            status = str(e["status"])
+        elif card.get("status"):
+            status = str(card["status"])
+        elif cid:
+            status = pf_state if pf_state is not None else ob.get_conv_state(cid)
+        else:
+            status = "UNLAUNCHED"
+        parent_cid = str(
+            e.get("parent_conversation_id")
+            or e.get("parent_cid")
+            or card.get("parent_conversation_id")
+            or manifest_parent
+            or ""
+        ).strip()
+        if parent_cid == cid:
+            parent_cid = ""
+        steps = pf_steps if cid in prefetched_rpc else ob._resolve_live_steps(cid, card=card, entry=e)
+        watchdog_zone = ob._compute_watchdog_zone(steps)
+        model = ob._resolve_entry_model(e, card)
+        issue = ob._extract_issue_label(e, card)
+        return {
+            "conversation_id": cid,
+            "slot": slot,
+            "level": lvl_disp,
+            "role": role,
+            "model": model,
+            "issue": issue,
+            "status": status,
+            "parent_conversation_id": parent_cid,
+            "parent_cid": parent_cid,
+            "steps": steps,
+            "watchdog_zone": watchdog_zone,
+            "retired": is_retired,
+            "depth": 0,
+            "children": [],
+        }
+
+    for e in manifest_entries:
+        node = _node_from_entry(e)
+        if node is None:
+            continue
+        cid = node["conversation_id"]
+        if cid and cid not in nodes:
+            nodes[cid] = node
+        else:
+            # Keep duplicate CIDs and anonymous entries instead of silently dropping them.
+            extra_nodes.append(node)
+
+    # Pull in descendant shift cards from shifts_dir (supports discovering L2/L3 cards under manifest L1/L2s).
+    added = True
+    while added:
+        added = False
+        for card_cid, card in cards_by_cid.items():
+            if card_cid in nodes or not isinstance(card, dict):
+                continue
+            is_retired = ob._is_retired_card(card)
+            if is_retired and not include_retired:
+                continue
+            if not include_retired and ob._is_stale_age_card(card, max_age_hours=max_age_hours, now_dt=now_dt):
+                continue
+            parent_cid = str(card.get("parent_conversation_id") or "").strip()
+            if parent_cid and parent_cid in nodes:
+                slot = str(card.get("slot") or "").strip()
+                title = str(card.get("title") or "")
+                inf_lvl, inf_role = ob._infer_level_and_role(slot=slot, title=title)
+                raw_lvl = str(card.get("level") or inf_lvl).strip()
+                try:
+                    lvl_disp = ob._format_level_display(ob.normalize_bus_level(raw_lvl))
+                except ValueError:
+                    lvl_disp = raw_lvl
+                role = str(card.get("composable_role") or card.get("role") or inf_role).strip()
+                dp = pathlib.Path(card["done_sentinel"]) if card.get("done_sentinel") else None
+                done_ok, _ = (
+                    ob._check_matching_done_sentinel(dp, expected_cid=card_cid, expected_slot=slot)
+                    if dp
+                    else (False, "missing")
+                )
+                pf_state, pf_steps = prefetched_rpc.get(card_cid, (None, None))
+                fallback_state = str(card.get("status") or (pf_state if pf_state is not None else ob.get_conv_state(card_cid)))
+                status = "DONE" if done_ok else fallback_state
+                eff_parent = parent_cid if parent_cid != card_cid else ""
+                steps = pf_steps if card_cid in prefetched_rpc else ob._resolve_live_steps(card_cid, card=card, entry=None)
+                watchdog_zone = ob._compute_watchdog_zone(steps)
+                model = ob._resolve_entry_model({}, card)
+                nodes[card_cid] = {
+                    "conversation_id": card_cid,
+                    "slot": slot,
+                    "level": lvl_disp,
+                    "role": role,
+                    "model": model,
+                    "issue": ob._extract_issue_label({}, card),
+                    "status": status,
+                    "parent_conversation_id": eff_parent,
+                    "parent_cid": eff_parent,
+                    "steps": steps,
+                    "watchdog_zone": watchdog_zone,
+                    "retired": is_retired,
+                    "depth": 0,
+                    "children": [],
+                }
+                added = True
+
+    all_nodes = list(nodes.values()) + extra_nodes
+    children_map: dict[str, list[dict[str, Any]]] = {}
+    roots: list[dict[str, Any]] = []
+    for node in all_nodes:
+        parent_cid = node["parent_conversation_id"]
+        if parent_cid and parent_cid in nodes and parent_cid != node["conversation_id"]:
+            children_map.setdefault(parent_cid, []).append(node)
+        else:
+            roots.append(node)
+
+    def _sort_key(n: dict[str, Any]) -> tuple[str, str]:
+        return (n["slot"], n["conversation_id"])
+
+    roots.sort(key=_sort_key)
+    max_depth = 0
+    total_nodes = 0
+    visited_obj_ids: set[int] = set()
+    expanded_parent_cids: set[str] = set()
+
+    def _assign_iterative(start_node: dict[str, Any], start_depth: int) -> None:
+        nonlocal max_depth, total_nodes
+        stack: list[tuple[dict[str, Any], int]] = [(start_node, start_depth)]
+        queued_obj_ids: set[int] = {id(start_node)}
+        while stack:
+            node, depth = stack.pop()
+            nid = id(node)
+            if nid in visited_obj_ids:
+                continue
+            visited_obj_ids.add(nid)
+            node["depth"] = depth
+            if depth > max_depth:
+                max_depth = depth
+            total_nodes += 1
+            cid = node["conversation_id"]
+            if cid and cid not in expanded_parent_cids:
+                expanded_parent_cids.add(cid)
+                kids = [
+                    k for k in sorted(children_map.get(cid, []), key=_sort_key)
+                    if id(k) not in visited_obj_ids and id(k) not in queued_obj_ids
+                ]
+            else:
+                kids = []
+            node["children"] = kids
+            for kid in reversed(kids):
+                queued_obj_ids.add(id(kid))
+                stack.append((kid, depth + 1))
+
+    for root in roots:
+        _assign_iterative(root, 0)
+
+    # Guard against pure parent cycles with no root: break any unvisited nodes into roots.
+    for node in sorted(all_nodes, key=_sort_key):
+        if id(node) not in visited_obj_ids:
+            roots.append(node)
+            _assign_iterative(node, 0)
+
+    return {
+        "roots": roots,
+        "max_depth": max_depth,
+        "total_nodes": total_nodes,
+    }
+
+
+def _load_and_merge_manifests(manifest_paths: list[str]) -> dict[str, Any]:
+    """Load one or more manifest JSON files and merge conversations cleanly."""
+    ob = resolve_org_bus()
+    merged_convs: list[dict[str, Any]] = []
+    seen_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    parents_seen: list[str] = []
+    merged_meta: dict[str, Any] = {}
+
+    for raw_path in manifest_paths:
+        loaded = json.loads(pathlib.Path(raw_path).resolve().read_text(encoding="utf-8-sig"))
+        if not isinstance(loaded, dict):
+            continue
+        for key in ("shifts_dir", "repo_root"):
+            val = str(loaded.get(key) or "").strip()
+            if val and key not in merged_meta:
+                merged_meta[key] = val
+        m_parent = str(
+            loaded.get("parent_conversation_id") or loaded.get("parent_cid") or ""
+        ).strip()
+        parents_seen.append(m_parent)
+        for item in ob._safe_list(loaded.get("conversations")):
+            if not isinstance(item, dict):
+                continue
+            entry = copy.deepcopy(item)
+            cid = str(entry.get("conversation_id") or "").strip()
+            if m_parent and cid != m_parent and not str(
+                entry.get("parent_conversation_id") or entry.get("parent_cid") or ""
+            ).strip():
+                entry["parent_conversation_id"] = m_parent
+                entry["parent_cid"] = m_parent
+            slot = str(entry.get("slot") or "").strip()
+            dedup_key = ("cid", cid) if cid else ("slot", slot)
+            existing = seen_by_key.get(dedup_key)
+            if existing is not None:
+                for field, value in entry.items():
+                    if value in (None, "", [], {}):
+                        continue
+                    cur = existing.get(field)
+                    if cur in (None, "", [], {}):
+                        existing[field] = value
+                continue
+            seen_by_key[dedup_key] = entry
+            merged_convs.append(entry)
+
+    unique_parents = list(dict.fromkeys(parents_seen))
+    merged: dict[str, Any] = dict(merged_meta)
+    if len(unique_parents) == 1 and unique_parents[0]:
+        merged["parent_conversation_id"] = unique_parents[0]
+    merged["conversations"] = merged_convs
+    return merged
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    ob = resolve_org_bus()
+    t0 = time.monotonic()
+    manifest_paths = ob._normalize_manifest_paths(getattr(args, "manifest", None))
+    only_active = bool(getattr(args, "only_active", False))
+    include_retired = False if only_active else bool(getattr(args, "include_retired", False) or getattr(args, "all", False))
+    max_age_arg = getattr(args, "max_age_hours", 24.0)
+    max_age_hours: float | None = None if include_retired else (float(max_age_arg) if max_age_arg is not None else 24.0)
+    if manifest_paths:
+        manifest = _load_and_merge_manifests(manifest_paths)
+    else:
+        manifest = {"conversations": []}
+    shifts_dir = ob._resolve_shifts_dir_for_manifest(
+        manifest,
+        shifts_dir=str(getattr(args, "shifts_dir", "") or ""),
+        repo_root=str(getattr(args, "repo_root", "") or ""),
+    )
+    cards_by_cid = _load_shift_cards_map(shifts_dir)
+    if not manifest_paths:
+        now_dt = datetime.now(timezone.utc)
+        entries = [
+            card for card in sorted(
+                cards_by_cid.values(),
+                key=lambda c: (str(c.get("slot") or ""), str(c.get("conversation_id") or "")),
+            )
+            if include_retired or (
+                not ob._is_retired_card(card)
+                and not ob._is_stale_age_card(card, max_age_hours=max_age_hours, now_dt=now_dt)
+            )
+        ]
+        manifest["conversations"] = entries
+    if bool(getattr(args, "tree", False)):
+        tree = _build_status_tree(
+            manifest,
+            shifts_dir=shifts_dir,
+            include_retired=include_retired,
+            max_age_hours=max_age_hours,
+        )
+        if bool(getattr(args, "json", False)) and not bool(getattr(args, "ascii", False)):
+            tree_payload = dict(tree)
+            tree_payload["control_plane"] = {
+                "budget_ledger": ob.get_budget_ledger_summary(),
+                "circuit_breakers": ob.get_cs_circuit_summary(),
+            }
+            print(json.dumps(tree_payload, indent=2), flush=True)
+        else:
+            print(ob._render_status_tree_ascii(tree), flush=True)
+        return 0
+    manifest_parent = str(
+        manifest.get("parent_conversation_id") or manifest.get("parent_cid") or ""
+    ).strip()
+    try:
+        status_budget_s = max(0.2, float(os.environ.get("FRACTALPUS_STATUS_TIMEOUT_S", "1.5")))
+    except (TypeError, ValueError):
+        status_budget_s = 1.5
+    status_deadline = time.monotonic() + status_budget_s
+    rpc_dead = False
+    rows = []
+    for e in ob._safe_list(manifest.get("conversations")):
+        if not isinstance(e, dict):
+            continue
+        cid = str(e.get("conversation_id") or "").strip()
+        card = ob._safe_dict(cards_by_cid.get(cid)) if cid else {}
+        is_retired = ob._is_retired_card(e) or ob._is_retired_card(card)
+        if is_retired and not include_retired:
+            continue
+        slot = str(e.get("slot") or card.get("slot") or "").strip()
+        if not cid and not slot:
+            continue
+        tags = list(ob._safe_list(e.get("tags")))
+        title = str(e.get("title") or card.get("title") or "")
+        inf_lvl, inf_role = ob._infer_level_and_role(slot=slot, tags=tags, title=title)
+        raw_lvl = str(e.get("pcp_level") or e.get("level") or card.get("level") or inf_lvl).strip()
+        try:
+            lvl_disp = ob._format_level_display(ob.normalize_bus_level(raw_lvl))
+        except ValueError:
+            lvl_disp = raw_lvl
+        role = str(
+            e.get("composable_role")
+            or e.get("pcp_role")
+            or e.get("role")
+            or card.get("composable_role")
+            or card.get("role")
+            or inf_role
+        ).strip()
+        dp = pathlib.Path(e["done_sentinel"]) if e.get("done_sentinel") else (
+            pathlib.Path(card["done_sentinel"]) if card.get("done_sentinel") else None
+        )
+        done_ok, done_state = (
+            ob._check_matching_done_sentinel(dp, expected_cid=cid, expected_slot=slot)
+            if (dp and cid)
+            else (False, "missing")
+        )
+        if done_ok:
+            status = "DONE"
+            run_state = "DONE"
+        elif e.get("status"):
+            status = str(e["status"])
+            run_state = status
+        elif card.get("status"):
+            status = str(card["status"])
+            run_state = status
+        elif cid:
+            remaining_s = status_deadline - time.monotonic()
+            if rpc_dead or remaining_s <= 0.05:
+                run_state = "UNKNOWN"
+            else:
+                try:
+                    run_state = ob.get_conv_state(cid, timeout=min(ob._status_cs_timeout_s(), remaining_s))
+                except TypeError:
+                    run_state = ob.get_conv_state(cid)
+                if run_state.startswith("ERR("):
+                    rpc_dead = True
+            status = run_state
+        else:
+            run_state = "UNLAUNCHED"
+            status = "UNLAUNCHED"
+        parent_cid = str(
+            e.get("parent_conversation_id")
+            or e.get("parent_cid")
+            or card.get("parent_conversation_id")
+            or manifest_parent
+            or ""
+        ).strip()
+        if parent_cid == cid:
+            parent_cid = ""
+        steps = ob._resolve_live_steps(cid, card=card, entry=e)
+        rows.append({
+            "slot": slot,
+            "conversation_id": cid,
+            "run_state": run_state,
+            "has_done": done_ok,
+            "done_state": done_state,
+            "model": ob._resolve_entry_model(e, card),
+            "parent_cid": parent_cid,
+            "level": lvl_disp,
+            "role": role,
+            "steps": steps,
+            "watchdog_zone": ob._compute_watchdog_zone(steps),
+            "status": status,
+            "retired": is_retired,
+        })
+    if bool(getattr(args, "summary", False)):
+        active_n = done_n = failed_n = retired_n = unresolved_n = 0
+        by_level: dict[str, int] = {}
+        for r in rows:
+            lvl = str(r.get("level") or "unknown")
+            by_level[lvl] = by_level.get(lvl, 0) + 1
+            if r.get("retired"):
+                retired_n += 1
+                continue
+            st_u = str(r.get("status") or r.get("run_state") or "").strip().upper()
+            if r.get("has_done") or st_u in ("DONE", "COMPLETED"):
+                done_n += 1
+            elif st_u.startswith("ERR") or st_u in ("FAILED", "ERROR", "CRASHED", "BLOCKED", "TIMED_OUT"):
+                failed_n += 1
+            elif st_u in ("UNKNOWN", "UNLAUNCHED", "MISSING", ""):
+                unresolved_n += 1
+            else:
+                active_n += 1
+        summary = {
+            "total": len(rows),
+            "active": active_n,
+            "done": done_n,
+            "failed": failed_n,
+            "retired": retired_n,
+            "unresolved": unresolved_n,
+            "by_level": by_level,
+            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
+            "control_plane": {
+                "budget_ledger": ob.get_budget_ledger_summary(),
+                "circuit_breakers": ob.get_cs_circuit_summary(),
+            },
+        }
+        print(json.dumps(summary, separators=(",", ":")), flush=True)
+        return 0
+    if str(getattr(args, "format", "json") or "json") == "table":
+        print(ob._render_status_table(rows), flush=True)
+        return 0
+    print(json.dumps(rows, indent=2), flush=True)
+    return 0
+
+
+def cmd_prune_cards(args: argparse.Namespace) -> int:
+    ob = resolve_org_bus()
+    return ob.org_bus_supervisor.cmd_prune_cards(
+        args,
+        resolve_shifts_dir_fn=ob._resolve_shifts_dir_for_manifest,
+        is_retired_card_fn=ob._is_retired_card,
+        atomic_write_json_fn=ob._atomic_write_json,
+    )
+
+
+def cmd_metrics(args: argparse.Namespace) -> int:
+    ob = resolve_org_bus()
+    scope_key = str(getattr(args, "scope_key", "org_bus") or "org_bus").strip() or "org_bus"
+    ops_dir_arg = str(getattr(args, "ops_dir", "") or "").strip() or None
+    payload = {
+        "budget_ledger": ob.get_budget_ledger_summary(ops_dir_arg, scope_key=scope_key),
+        "circuit_breakers": ob.get_cs_circuit_summary(),
+    }
+    print(json.dumps(payload, indent=2), flush=True)
+    return 0
+
+
+def cmd_blind_excerpt(args: argparse.Namespace) -> int:
+    ob = resolve_org_bus()
+    text = str(getattr(args, "text", "") or "")
+    file_arg = str(getattr(args, "file", "") or "").strip()
+    if file_arg:
+        text = pathlib.Path(file_arg).read_text(encoding="utf-8", errors="replace")
+    entry = ob.export_blind_excerpt_packet(
+        text,
+        queue_path=args.queue_path,
+        review_id=getattr(args, "review_id", None) or None,
+        ttl_seconds=int(getattr(args, "ttl_seconds", 3600)),
+        max_chars=int(getattr(args, "max_chars", 2000)),
+    )
+    print(json.dumps(entry, indent=2), flush=True)
+    return 0 if entry.get("available", True) is not False else 1
 
 
 def register_status_commands(subparsers, org_bus_mod=None):
@@ -29,12 +650,12 @@ def register_status_commands(subparsers, org_bus_mod=None):
     p_status.add_argument("--include-retired", action="store_true", help="Include retired/archived shift cards in output")
     p_status.add_argument("--only-active", "--active-only", dest="only_active", action="store_true", help="Hide retired/archived entries in both JSON and table status modes")
     p_status.add_argument("--all", action="store_true", help="Show full history (retired, [SHIFT-ENDED], and stale-age cards)")
-    p_status.set_defaults(func=_cmd_status)
+    p_status.set_defaults(func=cmd_status)
 
     p_metrics = subparsers.add_parser("metrics", allow_abbrev=False, help="Emit JSON control-plane metrics for BudgetLedger and CircuitRegistry")
     p_metrics.add_argument("--scope-key", default="org_bus", help="BudgetLedger scope_key to snapshot")
     p_metrics.add_argument("--ops-dir", default="", help="Optional .ops runtime directory for BudgetLedger resolution")
-    p_metrics.set_defaults(func=_cmd_metrics)
+    p_metrics.set_defaults(func=cmd_metrics)
 
 
 BUS_COMMAND_SPEC = BusCommandSpec(

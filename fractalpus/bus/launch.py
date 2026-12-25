@@ -1,17 +1,1407 @@
-"""Cellular registration for launch, launch-one, and launch-sniper subcommands."""
+"""Cellular implementation and registration for launch, launch-one, and launch-sniper subcommands."""
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
+import copy
+from datetime import datetime, timezone
+import json
+import os
+import pathlib
+import sys
+from typing import Any
 
 from fractalpus.bus import register_bus_command, resolve_org_bus
 
+__all__ = [
+    "_enforce_prelaunch_disk_guard",
+    "cmd_launch",
+    "cmd_launch_one",
+    "register_launch_commands",
+]
+
+
+def _enforce_prelaunch_disk_guard(
+    paths: list[str | pathlib.Path | None],
+    *,
+    warn_gb: float | None = None,
+    block_gb: float | None = None,
+    ignore_disk_guard: bool = False,
+    org_bus_mod=None,
+) -> tuple[bool, dict[str, Any] | None]:
+    ob = resolve_org_bus(org_bus_mod)
+    if ob._disk_guard is None:
+        return (True, None)
+    candidates: list[pathlib.Path] = []
+    for raw in paths:
+        if raw is None:
+            continue
+        if isinstance(raw, pathlib.Path):
+            s = os.fspath(raw).strip()
+            if s:
+                candidates.append(raw)
+        else:
+            s = str(raw).strip()
+            if s:
+                candidates.append(pathlib.Path(s))
+    if not candidates:
+        candidates = [pathlib.Path.cwd()]
+
+    seen_roots: set[str] = set()
+    unique_paths: list[pathlib.Path] = []
+    for cand in candidates:
+        key = ob._disk_root_dedup_key(cand)
+        if key in seen_roots:
+            continue
+        seen_roots.add(key)
+        unique_paths.append(cand)
+
+    last_report: dict[str, Any] | None = None
+    for p in unique_paths:
+        report = ob._disk_guard.check_disk_space(p, warn_gb=warn_gb, block_gb=block_gb)
+        last_report = report
+        status = str(report.get("status") or "").strip().lower()
+        if status == "block" and not ignore_disk_guard:
+            print(
+                json.dumps(
+                    {
+                        "error": "disk_space_below_block_threshold",
+                        "disk_guard": report,
+                        "recommended_cargo_target_dir": report.get("recommended_cargo_target_dir"),
+                    }
+                ),
+                file=sys.stderr,
+                flush=True,
+            )
+            return (False, report)
+        if status == "warn" or (status == "block" and ignore_disk_guard):
+            rec = report.get("recommended_cargo_target_dir")
+            rec_path = rec.get("path", "") if isinstance(rec, dict) else (rec or "")
+            checked = report.get("checked_path") or report.get("path") or str(p)
+            free_gb = report.get("free_gb")
+            w_gb = report.get("warn_gb")
+            b_gb = report.get("block_gb")
+            suffix = (
+                " (ignored via --ignore-disk-guard)"
+                if (status == "block" and ignore_disk_guard)
+                else ""
+            )
+            print(
+                f"[disk-guard] WARNING: {checked} has {free_gb} GB free "
+                f"(warn={w_gb} GB, block={b_gb} GB){suffix}; "
+                f"recommended CARGO_TARGET_DIR={rec_path}",
+                file=sys.stderr,
+                flush=True,
+            )
+    return (True, last_report)
+
+
+def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
+    ob = resolve_org_bus(org_bus_mod)
+    spec_path = pathlib.Path(args.manifest).resolve()
+    resolved_cwd = pathlib.Path(args.repo_root) if args.repo_root else None
+    _dg_ok, _ = _enforce_prelaunch_disk_guard(
+        [resolved_cwd, spec_path.parent, pathlib.Path.cwd()],
+        warn_gb=getattr(args, "disk_warn_gb", None),
+        block_gb=getattr(args, "disk_block_gb", None),
+        ignore_disk_guard=bool(getattr(args, "ignore_disk_guard", False)),
+        org_bus_mod=ob,
+    )
+    if not _dg_ok:
+        return 2
+    sniper_cap = ob.resolve_sniper_max_files(cwd=resolved_cwd)
+    cli_parent_cid = str(getattr(args, "parent_cid", "") or "").strip()
+    allow_unverified_parent = bool(getattr(args, "allow_unverified_parent", False))
+    if cli_parent_cid and cli_parent_cid.lower() != "human":
+        _repo_root = str(getattr(args, "repo_root", "") or "").strip()
+        _val_shifts_dir = ob.pcp_engine.resolve_shifts_dir(
+            ws_root=pathlib.Path(_repo_root) if _repo_root else None,
+            explicit_shifts_dir=str(getattr(args, "shifts_dir", "") or "") or None,
+        )
+        _ok_p, _err_p = ob._validate_explicit_parent_cid(
+            cli_parent_cid,
+            shifts_dir=_val_shifts_dir,
+            allow_unverified=allow_unverified_parent,
+        )
+        if not _ok_p:
+            print(_err_p, file=sys.stderr, flush=True)
+            return 2
+    allow_overlap = bool(getattr(args, "allow_glob_overlap", False))
+    force_relaunch = bool(getattr(args, "force_relaunch", False))
+    strict_topology = bool(getattr(args, "strict_topology", False))
+
+    skipped_slots: list[tuple[str, str]] = []
+    prepared_lanes: list[dict[str, Any]] = []
+    proj_id = ""
+    # Cache external GH preflight results across bounded retries so we never call `gh` under lock.
+    verified_preflight: dict[str, dict[str, Any]] = {}
+
+    for _attempt in range(3):
+        # Phase 1: read manifest snapshot without holding lock across external subprocesses.
+        snap_manifest = json.loads(spec_path.read_text(encoding="utf-8-sig"))
+        if _attempt == 0:
+            schema_err = ob._validate_launch_manifest_schema(snap_manifest)
+            if schema_err is not None:
+                print(json.dumps(schema_err), file=sys.stderr, flush=True)
+                return 2
+        snap_proj_id = ob.resolve_project_id(args.project_id, manifest=snap_manifest, cwd=resolved_cwd)
+        snap_now = datetime.now(timezone.utc)
+        snap_pruned = ob._prune_expired_reservations(ob._safe_list(snap_manifest.get("conversations")), now=snap_now)
+        _, snap_active_existing, snap_target_indices = ob._scan_manifest_entries(
+            snap_pruned,
+            target_slot=str(args.slot or ""),
+            force_relaunch=force_relaunch,
+        )
+
+        # Pre-check conflicts and strict topology before creating output dirs, reading briefs, or calling gh.
+        if _attempt == 0:
+            snap_candidates: list[dict[str, Any]] = []
+            for idx in snap_target_indices:
+                cand_entry = copy.deepcopy(snap_pruned[idx])
+                if cand_entry.get("sniper"):
+                    sfiles = ob.validate_sniper_scope(list(cand_entry.get("sniper_files") or []), max_files=sniper_cap)
+                    cand_entry["sniper_files"] = sfiles
+                    cand_entry["owned_globs"] = list(dict.fromkeys(list(cand_entry.get("owned_globs") or []) + sfiles))
+                elif cand_entry.get("owned_globs"):
+                    try:
+                        cand_entry["owned_globs"] = [
+                            ob.normalize_owned_glob(str(g)) for g in cand_entry["owned_globs"] if str(g).strip()
+                        ]
+                    except ValueError as exc:
+                        raise ob.BusUserError(
+                            str(exc),
+                            hint="Use repo-relative POSIX globs (no absolute paths or '..').",
+                        ) from exc
+                cand_entry["status"] = "reserving"
+                if not str(cand_entry.get("level") or "").strip():
+                    _inf_lvl, _ = ob._infer_level_and_role(
+                        slot=str(cand_entry.get("slot") or ""),
+                        tags=list(cand_entry.get("tags") or []),
+                        title=str(cand_entry.get("title") or ""),
+                    )
+                    cand_entry["level"] = ob._format_level_display(ob.normalize_bus_level(_inf_lvl))
+                if not str(cand_entry.get("parent_conversation_id") or cand_entry.get("parent_cid") or "").strip():
+                    _snap_pcid = str(
+                        cli_parent_cid
+                        or snap_manifest.get("parent_conversation_id")
+                        or snap_manifest.get("parent_cid")
+                        or ""
+                    ).strip()
+                    if _snap_pcid:
+                        cand_entry["parent_conversation_id"] = _snap_pcid
+                if not str(cand_entry.get("parent_issue") or "").strip():
+                    _snap_pi = str(snap_manifest.get("parent_issue") or "").strip()
+                    if _snap_pi:
+                        cand_entry["parent_issue"] = _snap_pi
+                snap_candidates.append(cand_entry)
+            ob._validate_reservation_conflicts(
+                snap_active_existing,
+                snap_candidates,
+                allow_overlap=allow_overlap,
+                reject_same_slot=False,
+                now=snap_now,
+            )
+            snap_topology_warnings = ob.evaluate_manifest_topology({
+                "epic_issue": snap_manifest.get("epic_issue", ""),
+                "parent_issue": snap_manifest.get("parent_issue", ""),
+                "conversations": snap_active_existing + snap_candidates,
+            })
+            if snap_topology_warnings and strict_topology:
+                print(json.dumps({"topology_warnings": snap_topology_warnings}), file=sys.stderr, flush=True)
+                return 2
+
+        # Phase 2: prepare candidate metadata and run GitHub binding/fairness checks OUTSIDE manifest lock.
+        snap_parent_cid = str(
+            snap_manifest.get("parent_conversation_id") or snap_manifest.get("parent_cid") or ""
+        )
+        for idx in snap_target_indices:
+            entry = copy.deepcopy(snap_pruned[idx])
+            slot_name = str(entry["slot"])
+            out_dir, done_sentinel_str = ob._validate_and_resolve_output_dir(
+                str(entry.get("output_dir") or ""),
+                slot=slot_name,
+                repo_root=resolved_cwd,
+                shifts_dir=str(getattr(args, "shifts_dir", "") or ""),
+                raw_done_sentinel=str(entry.get("done_sentinel") or ""),
+            )
+            out_dir.mkdir(parents=True, exist_ok=True)
+            entry["output_dir"] = str(out_dir)
+            entry["done_sentinel"] = done_sentinel_str
+            entry["deliverable_path"] = str(entry.get("deliverable_path") or (out_dir / "deliverable.md"))
+            brief_path_str = str(entry.get("brief_path") or entry.get("brief_file") or "").strip()
+            if not brief_path_str:
+                raise ValueError(f"Manifest entry {slot_name!r} is missing required brief_path/brief_file")
+            brief_text = pathlib.Path(brief_path_str).read_text(encoding="utf-8")
+
+            tags = list(entry.get("tags") or [])
+            inferred_lvl, inferred_role = ob._infer_level_and_role(
+                slot=slot_name, tags=tags, title=entry.get("title", ""),
+            )
+            raw_pcp_level = str(entry.get("level") or inferred_lvl)
+            norm_bus_lvl = ob.normalize_bus_level(raw_pcp_level)
+            pcp_level = ob._format_level_display(norm_bus_lvl)
+            pcp_role = ob.normalize_composable_role(str(entry.get("role") or inferred_role))
+            if entry.get("sniper"):
+                sfiles = ob.validate_sniper_scope(list(entry.get("sniper_files") or []), max_files=sniper_cap)
+                entry["sniper_files"] = sfiles
+                entry["owned_globs"] = list(dict.fromkeys(list(entry.get("owned_globs") or []) + sfiles))
+                if not entry.get("level"):
+                    norm_bus_lvl = "l2"
+                    pcp_level = "L2"
+                if not entry.get("role"):
+                    pcp_role = "builder"
+            elif entry.get("owned_globs"):
+                try:
+                    entry["owned_globs"] = [ob.normalize_owned_glob(str(g)) for g in entry["owned_globs"] if str(g).strip()]
+                except ValueError as exc:
+                    raise ob.BusUserError(
+                        str(exc),
+                        hint="Use repo-relative POSIX globs (no absolute paths or '..').",
+                    ) from exc
+
+            pcp_engine_role = ob._map_role_for_pcp_engine(pcp_role)
+            valid_pcp_roles = set(getattr(ob.pcp_engine, "VALID_ROLES", ("coordinator", "researcher", "builder", "skeptic")))
+            if pcp_role not in valid_pcp_roles and pcp_role not in {ob.normalize_composable_role(t) for t in tags}:
+                tags.append(pcp_role)
+                entry["tags"] = tags
+
+            parent_issue_val = str(entry.get("parent_issue") or snap_manifest.get("parent_issue") or "").strip()
+            raw_epic = str(entry.get("epic_issue") or snap_manifest.get("epic_issue") or "").strip()
+            ticket_val = str(entry.get("ticket_issue") or "").strip()
+            epic_val = raw_epic or parent_issue_val
+            is_l3 = norm_bus_lvl == "l3"
+            explicit_no_gh = bool(args.no_gh_issue or entry.get("no_gh_issue") or snap_manifest.get("no_gh_issue"))
+            no_gh = bool(explicit_no_gh or ((not is_l3) and parent_issue_val and not ticket_val))
+            allow_peer_takeover = bool(args.allow_peer_takeover or entry.get("allow_peer_takeover"))
+
+            gh_key = (pcp_level, epic_val, ticket_val, parent_issue_val, no_gh, allow_peer_takeover)
+            prev_pf = verified_preflight.get(slot_name)
+            if prev_pf is None or prev_pf["gh_key"] != gh_key:
+                ob._enforce_gh_issue_binding(
+                    slot=slot_name,
+                    level=pcp_level,
+                    epic_issue=epic_val,
+                    ticket_issue=ticket_val,
+                    parent_issue=parent_issue_val,
+                    no_gh_issue=no_gh,
+                    cwd=resolved_cwd,
+                )
+                ob._enforce_peer_swarm_fairness(
+                    slot=slot_name,
+                    level=pcp_level,
+                    ticket_issue=ticket_val,
+                    no_gh_issue=no_gh,
+                    allow_peer_takeover=allow_peer_takeover,
+                    cwd=resolved_cwd,
+                )
+
+            if bool(entry.get("auto_role_layer") or snap_manifest.get("auto_role_layer")):
+                brief_text = ob.build_dry_role_prompt(brief_text, level=pcp_level, role=pcp_role)
+            cap_header = ob._format_capability_hints_header(resolved_cwd, task_context=brief_text[:500])
+            if cap_header:
+                brief_text = f"{cap_header}\n\n{brief_text}"
+            _rsi_root = resolved_cwd or pathlib.Path.cwd()
+            brief_text = ob._enrich_brief_with_rsi(
+                repo_root=_rsi_root,
+                ops_dir=_rsi_root / ".ops",
+                slot=slot_name,
+                level=pcp_level,
+                role=pcp_role,
+                owned_globs=list(entry.get("owned_globs") or []),
+                tags=tags,
+                brief_text=brief_text,
+                wave_id=str(snap_manifest.get("wave_id") or "") or None,
+            )
+
+            resolved_model = ob.route_model_for_role(
+                pcp_level,
+                pcp_role,
+                explicit=str(entry.get("model") or ""),
+                tags=tags,
+                cwd=resolved_cwd,
+                title=str(entry.get("title") or ""),
+                brief_text=brief_text,
+                owned_globs=list(entry.get("owned_globs") or []),
+                slot=slot_name,
+                epic=epic_val,
+            )
+            entry["model"] = resolved_model
+            dispatch_policy = ob.get_last_dispatch_policy()
+            if dispatch_policy:
+                entry["dispatch_policy"] = dispatch_policy
+                at_info = dispatch_policy.get("auto_transmission")
+                if isinstance(at_info, dict):
+                    print(
+                        f"[auto-transmission] gear={at_info.get('gear')} model={at_info.get('selected_model')} via {at_info.get('source')}",
+                        file=sys.stderr,
+                    )
+                rec_c = dispatch_policy.get("recommended_concurrency")
+                if dispatch_policy.get("codel_drop") or (isinstance(rec_c, int) and rec_c >= 1):
+                    entry["effective_concurrency_cap"] = int(rec_c) if isinstance(rec_c, int) and rec_c >= 1 else 1
+
+            verified_preflight[slot_name] = {
+                "gh_key": gh_key,
+                "entry": entry,
+                "out_dir": out_dir,
+                "brief_path": brief_path_str,
+                "brief_text": brief_text,
+                "tags": tags,
+                "norm_bus_lvl": norm_bus_lvl,
+                "pcp_level": pcp_level,
+                "pcp_role": pcp_role,
+                "pcp_engine_role": pcp_engine_role,
+                "parent_issue_val": parent_issue_val,
+                "epic_val": epic_val,
+                "ticket_val": ticket_val,
+                "no_gh": no_gh,
+                "resolved_model": resolved_model,
+                "manifest_parent_cid": snap_parent_cid,
+            }
+
+        # Phase 3: short critical section — reload latest manifest, fresh now_dt, prune, re-validate, reserve.
+        needs_retry = False
+        with ob._manifest_file_lock(spec_path):
+            manifest = json.loads(spec_path.read_text(encoding="utf-8-sig"))
+            proj_id = ob.resolve_project_id(args.project_id, manifest=manifest, cwd=resolved_cwd) if not snap_proj_id else (
+                str(manifest.get("project_id") or "").strip() or snap_proj_id
+            )
+            if args.project_id:
+                proj_id = snap_proj_id
+            manifest["project_id"] = proj_id
+            now_dt = datetime.now(timezone.utc)
+            pruned_convs = ob._prune_expired_reservations(ob._safe_list(manifest.get("conversations")), now=now_dt)
+
+            skipped_slots, active_existing, target_indices = ob._scan_manifest_entries(
+                pruned_convs,
+                target_slot=str(args.slot or ""),
+                force_relaunch=force_relaunch,
+            )
+
+            candidate_entries: list[dict[str, Any]] = []
+            prepared_lanes = []
+            for idx in target_indices:
+                live_entry = pruned_convs[idx]
+                slot_name = str(live_entry["slot"])
+                tags = list(live_entry.get("tags") or [])
+                inferred_lvl, inferred_role = ob._infer_level_and_role(
+                    slot=slot_name, tags=tags, title=live_entry.get("title", ""),
+                )
+                raw_pcp_level = str(live_entry.get("level") or inferred_lvl)
+                norm_bus_lvl = ob.normalize_bus_level(raw_pcp_level)
+                pcp_level = ob._format_level_display(norm_bus_lvl)
+                if live_entry.get("sniper") and not live_entry.get("level"):
+                    norm_bus_lvl = "l2"
+                    pcp_level = "L2"
+                parent_issue_val = str(live_entry.get("parent_issue") or manifest.get("parent_issue") or "").strip()
+                raw_epic = str(live_entry.get("epic_issue") or manifest.get("epic_issue") or "").strip()
+                ticket_val = str(live_entry.get("ticket_issue") or "").strip()
+                epic_val = raw_epic or parent_issue_val
+                is_l3 = norm_bus_lvl == "l3"
+                explicit_no_gh = bool(args.no_gh_issue or live_entry.get("no_gh_issue") or manifest.get("no_gh_issue"))
+                no_gh = bool(explicit_no_gh or ((not is_l3) and parent_issue_val and not ticket_val))
+                allow_peer_takeover = bool(args.allow_peer_takeover or live_entry.get("allow_peer_takeover"))
+                live_gh_key = (pcp_level, epic_val, ticket_val, parent_issue_val, no_gh, allow_peer_takeover)
+
+                pf = verified_preflight.get(slot_name)
+                live_brief_path = str(live_entry.get("brief_path") or live_entry.get("brief_file") or "").strip()
+                if pf is None or pf["gh_key"] != live_gh_key or pf["brief_path"] != live_brief_path:
+                    needs_retry = True
+                    break
+
+                # Build fresh entry from latest live_entry merged with validated preflight fields.
+                entry = copy.deepcopy(live_entry)
+                pf_entry = pf["entry"]
+                for k in ("done_sentinel", "deliverable_path", "tags", "sniper_files", "owned_globs", "model"):
+                    if k in pf_entry:
+                        entry[k] = copy.deepcopy(pf_entry[k])
+
+                cand_entry = dict(entry)
+                cand_entry["status"] = "reserving"
+                cand_entry["level"] = pf["pcp_level"]
+                if pf["ticket_val"]:
+                    cand_entry["ticket_issue"] = pf["ticket_val"]
+                if pf["parent_issue_val"]:
+                    cand_entry["parent_issue"] = pf["parent_issue_val"]
+                _cand_pcid = str(
+                    cand_entry.get("parent_conversation_id")
+                    or cand_entry.get("parent_cid")
+                    or cli_parent_cid
+                    or manifest.get("parent_conversation_id")
+                    or manifest.get("parent_cid")
+                    or ""
+                ).strip()
+                if _cand_pcid:
+                    cand_entry["parent_conversation_id"] = _cand_pcid
+                if pf["out_dir"]:
+                    cand_entry["output_dir"] = str(pf["out_dir"])
+                candidate_entries.append(cand_entry)
+
+                prepared_lanes.append({
+                    "idx": idx,
+                    "original_entry": copy.deepcopy(live_entry),
+                    "entry": entry,
+                    "out_dir": pf["out_dir"],
+                    "brief_text": pf["brief_text"],
+                    "tags": list(pf["tags"]),
+                    "norm_bus_lvl": pf["norm_bus_lvl"],
+                    "pcp_level": pf["pcp_level"],
+                    "pcp_role": pf["pcp_role"],
+                    "pcp_engine_role": pf["pcp_engine_role"],
+                    "parent_issue_val": pf["parent_issue_val"],
+                    "epic_val": pf["epic_val"],
+                    "ticket_val": pf["ticket_val"],
+                    "no_gh": pf["no_gh"],
+                    "resolved_model": pf["resolved_model"],
+                    "manifest_parent_cid": str(
+                        manifest.get("parent_conversation_id") or manifest.get("parent_cid") or ""
+                    ),
+                })
+
+            if needs_retry:
+                continue
+
+            ob._validate_reservation_conflicts(
+                active_existing,
+                candidate_entries,
+                allow_overlap=allow_overlap,
+                reject_same_slot=False,
+                now=now_dt,
+            )
+
+            topology_warnings = ob.evaluate_manifest_topology({
+                "epic_issue": manifest.get("epic_issue", ""),
+                "parent_issue": manifest.get("parent_issue", ""),
+                "conversations": active_existing + candidate_entries,
+            })
+            if topology_warnings:
+                print(json.dumps({"topology_warnings": topology_warnings}), file=sys.stderr, flush=True)
+                if strict_topology:
+                    return 2
+
+            if not prepared_lanes:
+                if not skipped_slots:
+                    err_payload = {
+                        "ok": False,
+                        "manifest": str(spec_path),
+                        "error": "No lanes launched (0 launched, 0 skipped).",
+                        "slot": str(args.slot or ""),
+                        "launched_count": 0,
+                        "skipped_count": 0,
+                    }
+                    print(json.dumps(err_payload), file=sys.stderr, flush=True)
+                    return 2
+                skipped_records = [
+                    {"slot": slot_name, "conversation_id": cid_val, "status": "skipped"}
+                    for slot_name, cid_val in skipped_slots
+                ]
+                for slot_name, cid_val in skipped_slots:
+                    print(f"[skip] {slot_name} already active -> {cid_val}", flush=True)
+                print(f"[done] launched=0 manifest={spec_path}", flush=True)
+                summary_payload = {
+                    "ok": True,
+                    "manifest": str(spec_path),
+                    "launched_count": 0,
+                    "skipped_count": len(skipped_records),
+                    "failed_count": 0,
+                    "launched": [],
+                    "skipped": skipped_records,
+                    "failed": [],
+                }
+                print(json.dumps(summary_payload), flush=True)
+                return 0
+
+            # Persist pending reservations atomically in original manifest order before releasing lock.
+            reserved_convs = list(pruned_convs)
+            for lane in prepared_lanes:
+                _res_pcid = str(
+                    lane["entry"].get("parent_conversation_id")
+                    or lane["entry"].get("parent_cid")
+                    or cli_parent_cid
+                    or lane["manifest_parent_cid"]
+                    or ""
+                ).strip()
+                res_rec = ob._make_reservation_record(
+                    slot=lane["entry"]["slot"],
+                    owned_globs=list(lane["entry"].get("owned_globs") or []),
+                    ticket_issue=lane["ticket_val"],
+                    level=lane["pcp_level"],
+                    parent_conversation_id=_res_pcid,
+                    parent_issue=lane["parent_issue_val"],
+                    output_dir=str(lane["out_dir"]),
+                    done_sentinel=str(lane["entry"].get("done_sentinel") or (lane["out_dir"] / "DONE.json")),
+                    now=now_dt,
+                    base_entry=lane["original_entry"],
+                )
+                lane["reservation_token"] = res_rec["reservation_token"]
+                reserved_convs[lane["idx"]] = res_rec
+            manifest["conversations"] = reserved_convs
+            ob._atomic_write_json(spec_path, manifest)
+            break
+    else:
+        raise RuntimeError(f"Manifest {spec_path} changed concurrently during launch preflight; aborting.")
+
+    for slot_name, cid_val in skipped_slots:
+        print(f"[skip] {slot_name} already active -> {cid_val}", flush=True)
+
+    def _run_lane_rpc(lane: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None, str, BaseException | None]:
+        entry = lane["entry"]
+        try:
+            bridge = ob._make_stigmergic_bridge(
+                budget_ops_dir,
+                repo_id=proj_id or "fractalpus",
+                use_jev=not bool(getattr(args, "no_jev", False)),
+            )
+            if bridge is not None:
+                try:
+                    bridge.pre_launch_route_and_claim(
+                        {
+                            "slot": entry["slot"],
+                            "level": lane["pcp_level"],
+                            "role": lane.get("pcp_role", ""),
+                            "model": lane["resolved_model"],
+                            "owned_globs": list(entry.get("owned_globs") or []),
+                            "tags": list(lane.get("tags") or []),
+                        },
+                        task_key=str(entry["slot"]),
+                    )
+                except BaseException as exc:
+                    if ob._is_budget_or_leakage_error(exc):
+                        raise
+                    print(
+                        f"[stigmergic-bridge] warn: pre_launch_route_and_claim failed for {entry['slot']} ({exc})",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            active_ledger, b_handle = ob.budget_reserve_launch(
+                entry["slot"],
+                ops_runtime_dir=budget_ops_dir,
+                ledger=budget_ledger,
+            )
+            lane["budget_ledger"] = active_ledger
+            lane["budget_handle"] = b_handle
+            conv, used_model = ob.create_full_conversation(
+                project_id=proj_id,
+                title=entry["title"],
+                model=lane["resolved_model"],
+                tags=lane["tags"],
+                prompt_text=lane["brief_text"],
+                allow_l0=(lane["norm_bus_lvl"] == "l0"),
+                cwd=resolved_cwd,
+                level=lane["pcp_level"],
+                is_sniper=bool(entry.get("sniper")),
+            )
+            cid = conv.get("id")
+            if not cid:
+                return (
+                    lane,
+                    None,
+                    used_model,
+                    RuntimeError(f"CreateConversation returned no id for {entry['slot']}: {conv}"),
+                )
+            return lane, conv, used_model, None
+        except BaseException as exc:
+            return lane, None, "", exc
+
+    succeeded: list[tuple[dict[str, Any], dict[str, Any], str]] = []
+    failures: list[tuple[str, str, BaseException]] = []
+
+    budget_ops_dir = (resolved_cwd / ".ops") if resolved_cwd is not None else None
+    budget_ledger = ob.get_budget_ledger(budget_ops_dir)
+    try:
+        # Reserve each lane's budget lease inside _run_lane_rpc immediately before dispatch
+        # so queued lanes never expire before RPC execution (P1 #3).
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+            futures = [executor.submit(_run_lane_rpc, lane) for lane in prepared_lanes]
+            for fut in concurrent.futures.as_completed(futures):
+                lane, conv, used_model, exc = fut.result()
+                tok = lane["reservation_token"]
+                entry = lane["entry"]
+                lane_ledger = lane.get("budget_ledger") or budget_ledger
+                b_handle = lane.get("budget_handle")
+                b_res_id = str(getattr(b_handle, "reservation_id", "") or "").strip() if b_handle is not None else ""
+                if exc is not None or conv is None:
+                    failed_cid = str(getattr(exc, "conversation_id", "") or "").strip()
+                    if failed_cid:
+                        # Live conversation exists — keep its budget lease reserved for retire settlement.
+                        quarantine_entry = ob._strip_reservation_metadata(entry)
+                        quarantine_entry["conversation_id"] = failed_cid
+                        quarantine_entry["status"] = "failed_post_create"
+                        quarantine_entry["error"] = str(exc)
+                        quarantine_entry["launch_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                        if b_res_id:
+                            quarantine_entry["budget_reservation_id"] = b_res_id
+                        returned_model = str(getattr(exc, "returned_model", "") or "").strip()
+                        if returned_model:
+                            quarantine_entry["returned_model"] = returned_model
+                        try:
+                            ob._commit_reservation_record_locked(
+                                spec_path,
+                                proj_id=proj_id,
+                                slot=entry["slot"],
+                                reservation_token=tok,
+                                rec=quarantine_entry,
+                            )
+                        except BaseException as commit_exc:
+                            failures.append((entry["slot"], failed_cid, commit_exc))
+                        else:
+                            failures.append((entry["slot"], failed_cid, exc or RuntimeError(f"Launch failed for {entry['slot']}")))
+                    else:
+                        ob.budget_finalize_launch(lane_ledger, b_handle, ok=False, reason=str(exc or "launch_failed"))
+                        ob._remove_reservation_by_token_locked(spec_path, tok)
+                        failures.append((entry["slot"], "", exc or RuntimeError(f"Launch failed for {entry['slot']}")))
+                    if lane_ledger is not None and lane_ledger is not budget_ledger:
+                        try:
+                            lane_ledger.close()
+                        except Exception:
+                            pass
+                    continue
+
+                if lane_ledger is not None and lane_ledger is not budget_ledger:
+                    try:
+                        lane_ledger.close()
+                    except Exception:
+                        pass
+                # Leave reservation lease OPEN at launch so cmd_retire can settle (--actual-usd / --rollback-budget).
+                cid = str(conv["id"])
+                pcp_parent = str(
+                    entry.get("parent_conversation_id")
+                    or entry.get("parent_cid")
+                    or cli_parent_cid
+                    or lane["manifest_parent_cid"]
+                    or ob._resolve_env_parent_cid()
+                )
+                entry = ob._strip_reservation_metadata(entry)
+                for stale_key in ("pcp_card_path", "pcp_card_indices", "pcp_card_error"):
+                    entry.pop(stale_key, None)
+                entry["conversation_id"] = cid
+                entry["effective_model_arg"] = used_model
+                entry["launch_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                entry["status"] = "launched"
+                if b_res_id:
+                    entry["budget_reservation_id"] = b_res_id
+                if lane["ticket_val"]:
+                    entry["ticket_issue"] = lane["ticket_val"]
+                if pcp_parent:
+                    entry["parent_conversation_id"] = pcp_parent
+                if lane["parent_issue_val"]:
+                    entry["parent_issue"] = lane["parent_issue_val"]
+                if lane["no_gh"]:
+                    entry["no_gh_issue"] = True
+                lane["entry"] = entry
+                lane["pcp_parent"] = pcp_parent
+
+                try:
+                    ob._commit_reservation_record_locked(
+                        spec_path,
+                        proj_id=proj_id,
+                        slot=entry["slot"],
+                        reservation_token=tok,
+                        rec=entry,
+                    )
+                except BaseException as commit_exc:
+                    failures.append((entry["slot"], cid, commit_exc))
+                    continue
+
+                succeeded.append((lane, conv, used_model))
+    finally:
+        if budget_ledger is not None:
+            try:
+                budget_ledger.close()
+            except Exception:
+                pass
+
+    succeeded.sort(key=lambda item: item[0]["idx"])
+    skipped_records = [
+        {"slot": slot_name, "conversation_id": cid_val, "status": "skipped"}
+        for slot_name, cid_val in skipped_slots
+    ]
+    launched_records: list[dict[str, Any]] = []
+    launched = 0
+    for lane, conv, used_model in succeeded:
+        entry = lane["entry"]
+        cid = entry["conversation_id"]
+        out_dir = lane["out_dir"]
+        pcp_level = lane["pcp_level"]
+        pcp_role = lane["pcp_role"]
+        pcp_engine_role = lane["pcp_engine_role"]
+        norm_bus_lvl = lane["norm_bus_lvl"]
+        resolved_model = lane["resolved_model"]
+        pcp_parent = lane["pcp_parent"]
+        parent_issue_val = lane["parent_issue_val"]
+        no_gh = lane["no_gh"]
+
+        entry["pcp_level"] = pcp_level
+        entry["pcp_role"] = pcp_role
+        if pcp_role != pcp_engine_role:
+            entry["composable_role"] = pcp_role
+
+        try:
+            card_out = out_dir / "pcp_card.json"
+            card_obj, written_cards = ob.pcp_engine.mint_shift_card(
+                conversation_id=cid,
+                level=pcp_level,
+                role=pcp_engine_role,
+                slot=entry["slot"],
+                title=entry["title"],
+                parent_conversation_id=pcp_parent,
+                workspace_root=args.repo_root or None,
+                brief_file=str(pathlib.Path(str(entry.get("brief_path") or entry.get("brief_file") or "")).resolve()),
+                child_manifest=str(entry.get("child_manifest") or ""),
+                deliverable_path=entry["deliverable_path"],
+                done_sentinel=entry["done_sentinel"],
+                handoff_file=str(entry.get("handoff_file") or ""),
+                epic_issue=lane["epic_val"],
+                ticket_issue=lane["ticket_val"],
+                custom_layers=list(entry.get("custom_layers") or []),
+                custom_pins=list(entry.get("pcp_pins") or []),
+                output_card=card_out,
+                shifts_dir=args.shifts_dir or None,
+                strict_index=True,
+            )
+            written_cards = ob._index_shift_card_to_central_dir(
+                card_obj,
+                written_cards,
+                ws_root=resolved_cwd,
+                explicit_shifts_dir=str(args.shifts_dir or ""),
+                no_central_index=bool(getattr(args, "no_central_index", False)),
+            )
+            card_extra: dict[str, Any] = {
+                "model": used_model or resolved_model,
+                "requested_model": resolved_model,
+                "effective_model_arg": used_model,
+                "launch_utc": entry["launch_utc"],
+            }
+            if ob.pcp_engine.normalize_level(pcp_level) != norm_bus_lvl:
+                card_extra["level"] = pcp_level
+            if pcp_role != pcp_engine_role:
+                card_extra["composable_role"] = pcp_role
+            if parent_issue_val:
+                card_extra["parent_issue"] = parent_issue_val
+            if no_gh:
+                card_extra["no_gh_issue"] = True
+            if entry.get("budget_reservation_id"):
+                card_extra["budget_reservation_id"] = str(entry["budget_reservation_id"])
+            task_family_val = ob.normalize_task_family(entry.get("task_family") or lane["epic_val"])
+            effective_overlay, auto_overlay_id = ob._resolve_auto_specialist_overlay(
+                ops_dir=budget_ops_dir,
+                role=pcp_role,
+                task_family=task_family_val,
+                tags=lane["tags"],
+                explicit_overlay=entry.get("overlay"),
+                disabled=bool(getattr(args, "no_auto_overlay", False)),
+            )
+            pcp_hashes = ob._render_launch_pcp_hashes(
+                card=card_obj,
+                workspace_root=resolved_cwd,
+                overlay=effective_overlay,
+            )
+            card_extra.update(pcp_hashes)
+            if pcp_hashes.get("overlay_receipt_sha256") and auto_overlay_id:
+                card_extra["auto_overlay_id"] = auto_overlay_id
+            spec_info = ob._record_launch_specialization(
+                ops_dir=budget_ops_dir,
+                conversation_id=cid,
+                task_text=lane["brief_text"],
+                task_family=task_family_val,
+                level=pcp_level,
+                role=pcp_role,
+                tags=lane["tags"],
+                delivered_prompt_sha256=pcp_hashes.get("prompt_sha256", ""),
+                use_jev=not bool(getattr(args, "no_jev", False)),
+            )
+            card_extra.update(spec_info)
+            rdr = ob._emit_launch_routing_receipt(
+                ops_dir=budget_ops_dir,
+                conversation_id=cid,
+                budget_reservation_id=str(entry.get("budget_reservation_id") or ""),
+                slot=entry["slot"],
+                level=pcp_level,
+                role=pcp_role,
+                model=used_model or resolved_model,
+                tags=lane["tags"],
+            )
+            if isinstance(rdr, dict) and rdr.get("receipt_id"):
+                card_extra["routing_receipt_id"] = str(rdr["receipt_id"])
+            if entry.get("sniper"):
+                card_extra["sniper"] = True
+                if entry.get("sniper_files"):
+                    card_extra["sniper_files"] = list(entry["sniper_files"])
+            ob._patch_written_shift_cards(written_cards, card_extra)
+
+            entry.pop("pcp_card_error", None)
+            entry["pcp_card_path"] = str(card_out)
+            entry["pcp_card_indices"] = [str(p) for p in written_cards]
+
+            ob._update_manifest_record_locked(
+                spec_path,
+                proj_id=proj_id,
+                slot=entry["slot"],
+                rec=entry,
+                conversation_id=cid,
+                require_match=True,
+            )
+            launched += 1
+            run_state = ob._safe_dict(conv.get("state")).get("runState", "UNKNOWN")
+            launched_records.append({
+                "slot": entry["slot"],
+                "conversation_id": cid,
+                "model": used_model,
+                "level": pcp_level,
+                "role": pcp_role,
+                "run_state": run_state,
+                "status": "launched",
+            })
+            print(
+                f"[launched] {entry['slot']} | id={cid} | model={used_model} | pcp={pcp_level}/{pcp_role} | runState={run_state}",
+                flush=True,
+            )
+        except Exception as card_exc:
+            entry["pcp_card_error"] = str(card_exc)
+            try:
+                ob._update_manifest_record_locked(
+                    spec_path,
+                    proj_id=proj_id,
+                    slot=entry["slot"],
+                    rec=entry,
+                    conversation_id=cid,
+                    require_match=True,
+                )
+            except Exception:
+                pass
+            failures.append((
+                entry["slot"],
+                cid,
+                RuntimeError(f"Shift card failed for {entry['slot']} (id={cid}): {card_exc}"),
+            ))
+
+    failed_records = [
+        {"slot": s, "conversation_id": fcid, "status": "failed", "error": str(e)}
+        for s, fcid, e in failures
+    ]
+    summary_payload = {
+        "ok": not failures,
+        "manifest": str(spec_path),
+        "launched_count": launched,
+        "skipped_count": len(skipped_records),
+        "failed_count": len(failed_records),
+        "launched": launched_records,
+        "skipped": skipped_records,
+        "failed": failed_records,
+    }
+    registry_out = str(getattr(args, "registry_out", "") or "").strip()
+    if registry_out:
+        reg_out_path = pathlib.Path(registry_out).resolve()
+        reg_out_path.parent.mkdir(parents=True, exist_ok=True)
+        latest_manifest = json.loads(spec_path.read_text(encoding="utf-8-sig"))
+        reg_payload = {
+            "project_id": proj_id,
+            "manifest": str(spec_path),
+            "conversations": ob._safe_list(latest_manifest.get("conversations")),
+        }
+        reg_out_path.write_text(json.dumps(reg_payload, indent=2) + "\n", encoding="utf-8")
+
+    print(f"[done] launched={launched} manifest={spec_path}", flush=True)
+    print(json.dumps(summary_payload), flush=True)
+
+    if failures:
+        if len(failures) == 1:
+            raise failures[0][2]
+        summary = "; ".join(f"{s}: {e}" for s, _fcid, e in failures)
+        raise RuntimeError(f"Batch launch failed for {len(failures)} lane(s): {summary}")
+
+    return 0
+
+
+def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
+    ob = resolve_org_bus(org_bus_mod)
+    resolved_cwd = pathlib.Path(args.repo_root) if args.repo_root else None
+    _dg_ok, _ = _enforce_prelaunch_disk_guard(
+        [resolved_cwd, getattr(args, "output_dir", "") or None, pathlib.Path.cwd()],
+        warn_gb=getattr(args, "disk_warn_gb", None),
+        block_gb=getattr(args, "disk_block_gb", None),
+        ignore_disk_guard=bool(getattr(args, "ignore_disk_guard", False)),
+        org_bus_mod=ob,
+    )
+    if not _dg_ok:
+        return 2
+    cli_parent_cid = str(getattr(args, "parent_cid", "") or "").strip()
+    allow_unverified_parent = bool(getattr(args, "allow_unverified_parent", False))
+    if cli_parent_cid and cli_parent_cid.lower() != "human":
+        _repo_root = str(getattr(args, "repo_root", "") or "").strip()
+        _val_shifts_dir = ob.pcp_engine.resolve_shifts_dir(
+            ws_root=pathlib.Path(_repo_root) if _repo_root else None,
+            explicit_shifts_dir=str(getattr(args, "shifts_dir", "") or "") or None,
+        )
+        _ok_p, _err_p = ob._validate_explicit_parent_cid(
+            cli_parent_cid,
+            shifts_dir=_val_shifts_dir,
+            allow_unverified=allow_unverified_parent,
+        )
+        if not _ok_p:
+            print(_err_p, file=sys.stderr, flush=True)
+            return 2
+    proj_id = ob.resolve_project_id(args.project_id, cwd=resolved_cwd)
+    out_dir, _done_sentinel_str = ob._validate_and_resolve_output_dir(
+        str(getattr(args, "output_dir", "") or ""),
+        slot=args.slot,
+        repo_root=resolved_cwd,
+        shifts_dir=str(getattr(args, "shifts_dir", "") or ""),
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    brief_text = pathlib.Path(args.brief_file).read_text(encoding="utf-8")
+    tags = [t.strip() for t in args.tags.split(",") if t.strip()]
+
+    inferred_lvl, inferred_role = ob._infer_level_and_role(slot=args.slot, tags=tags, title=args.title)
+    is_sniper = bool(getattr(args, "sniper", False))
+    sniper_files: list[str] = []
+    raw_owned_globs = [str(g) for g in (getattr(args, "owned_glob", None) or []) if str(g).strip()]
+    try:
+        owned_globs = [ob.normalize_owned_glob(g) for g in raw_owned_globs]
+    except ValueError as exc:
+        raise ob.BusUserError(
+            str(exc),
+            hint="Use repo-relative POSIX globs (no absolute paths or '..').",
+        ) from exc
+
+    sniper_cap = ob.resolve_sniper_max_files(cwd=resolved_cwd)
+    if is_sniper:
+        sniper_files = ob.validate_sniper_scope(list(getattr(args, "sniper_file", None) or []), max_files=sniper_cap)
+        for sf in sniper_files:
+            if sf.lower() not in {g.lower() for g in owned_globs}:
+                owned_globs.append(sf)
+
+    raw_pcp_level = args.level or ("L2" if is_sniper else inferred_lvl)
+    norm_bus_lvl = ob.normalize_bus_level(raw_pcp_level)
+    pcp_level = ob._format_level_display(norm_bus_lvl)
+    pcp_role = ob.normalize_composable_role(args.role or ("builder" if is_sniper else inferred_role))
+    pcp_engine_role = ob._map_role_for_pcp_engine(pcp_role)
+    valid_pcp_roles = set(getattr(ob.pcp_engine, "VALID_ROLES", ("coordinator", "researcher", "builder", "skeptic")))
+    if pcp_role not in valid_pcp_roles and pcp_role not in {ob.normalize_composable_role(t) for t in tags}:
+        tags.append(pcp_role)
+
+    retire_old_cid = str(getattr(args, "retire_old_cid", "") or "").strip()
+    if retire_old_cid and norm_bus_lvl != "l0":
+        print(
+            json.dumps({"error": "--retire-old-cid is strictly restricted to L0 shift rotations (--level L0)."}),
+            file=sys.stderr,
+            flush=True,
+        )
+        return 2
+
+    if args.allow_l0_model and norm_bus_lvl != "l0":
+        raise ValueError("--allow-l0-model is strictly restricted to L0 shift rotations (--level L0).")
+
+    if bool(getattr(args, "auto_role_layer", False)):
+        brief_text = ob.build_dry_role_prompt(brief_text, level=pcp_level, role=pcp_role)
+    cap_header = ob._format_capability_hints_header(resolved_cwd, task_context=brief_text[:500])
+    if cap_header:
+        brief_text = f"{cap_header}\n\n{brief_text}"
+    scar_block = ob.format_scars_for_launch(
+        resolved_cwd or pathlib.Path.cwd(),
+        owned_globs=owned_globs,
+        tags=tags,
+    )
+    if scar_block:
+        brief_text = f"{brief_text}\n\n{scar_block}\n"
+    if is_sniper:
+        brief_text = (
+            f"{brief_text}\n\n"
+            "IMPORTANT (sniper closeout): Record your exact `conversation_id` in `DONE.json`.\n"
+        )
+    _rsi_root = resolved_cwd or pathlib.Path.cwd()
+    _capsule_inj = ob._load_verified_capsule_injection(
+        ops_dir=_rsi_root / ".ops",
+        repo_root=_rsi_root,
+        scope_id=str(getattr(args, "slot", "") or ""),
+    )
+    if _capsule_inj:
+        brief_text = f"{_capsule_inj}\n\n{brief_text}"
+    brief_text = ob._enrich_brief_with_rsi(
+        repo_root=_rsi_root,
+        ops_dir=_rsi_root / ".ops",
+        slot=args.slot,
+        level=pcp_level,
+        role=pcp_role,
+        owned_globs=owned_globs,
+        tags=tags,
+        brief_text=brief_text,
+        wave_id=str(getattr(args, "wave_id", "") or "") or None,
+    )
+
+    parent_issue_val = str(getattr(args, "parent_issue", "") or "").strip()
+    standalone_issue = str(getattr(args, "standalone_issue", "") or "").strip()
+    raw_epic = str(args.epic or "").strip()
+    raw_issue = str(args.issue or "").strip()
+    if standalone_issue and not raw_issue:
+        raw_issue = standalone_issue
+    epic_val = raw_epic or parent_issue_val or standalone_issue
+    is_l3 = norm_bus_lvl == "l3"
+    is_no_gh = bool(args.no_gh_issue or ((not is_l3) and parent_issue_val and not raw_issue))
+
+    resolved_model = ob.route_model_for_role(
+        pcp_level,
+        pcp_role,
+        explicit=args.model,
+        tags=tags,
+        cwd=resolved_cwd,
+        title=str(getattr(args, "title", "") or ""),
+        brief_text=brief_text,
+        owned_globs=list(getattr(args, "owned_glob", None) or []),
+        slot=args.slot,
+        epic=epic_val,
+    )
+    at_info = (ob.get_last_dispatch_policy() or {}).get("auto_transmission")
+    if isinstance(at_info, dict):
+        print(
+            f"[auto-transmission] gear={at_info.get('gear')} model={at_info.get('selected_model')} via {at_info.get('source')}",
+            file=sys.stderr,
+        )
+    ob._enforce_gh_issue_binding(
+        slot=args.slot,
+        level=pcp_level,
+        epic_issue=epic_val,
+        ticket_issue=raw_issue,
+        parent_issue=parent_issue_val,
+        no_gh_issue=is_no_gh,
+        cwd=resolved_cwd,
+    )
+    ob._enforce_peer_swarm_fairness(
+        slot=args.slot,
+        level=pcp_level,
+        ticket_issue=raw_issue,
+        no_gh_issue=is_no_gh,
+        allow_peer_takeover=bool(args.allow_peer_takeover),
+        cwd=resolved_cwd,
+    )
+
+    pcp_parent = str(args.parent_cid or ob._resolve_env_parent_cid()).strip()
+    reg_path: pathlib.Path | None = pathlib.Path(args.registry_json).resolve() if args.registry_json else None
+    reservation_token = ""
+    if reg_path is not None:
+        now_dt = datetime.now(timezone.utc)
+        with ob._manifest_file_lock(reg_path):
+            if reg_path.is_file():
+                loaded = json.loads(reg_path.read_text(encoding="utf-8-sig"))
+                reg = loaded if isinstance(loaded, dict) else {"project_id": proj_id, "conversations": []}
+            else:
+                reg = {"project_id": proj_id, "conversations": []}
+            if not reg.get("project_id") and proj_id:
+                reg["project_id"] = proj_id
+            convs = ob._prune_expired_reservations(ob._safe_list(reg.get("conversations")), now=now_dt)
+            candidate_entry: dict[str, Any] = {
+                "slot": args.slot,
+                "level": pcp_level,
+                "owned_globs": list(owned_globs),
+                "ticket_issue": raw_issue,
+                "output_dir": str(out_dir),
+                "done_sentinel": str(out_dir / "DONE.json"),
+                "status": "reserving",
+            }
+            if pcp_parent:
+                candidate_entry["parent_conversation_id"] = pcp_parent
+            if parent_issue_val:
+                candidate_entry["parent_issue"] = parent_issue_val
+            ob._validate_reservation_conflicts(
+                convs,
+                [candidate_entry],
+                allow_overlap=bool(getattr(args, "allow_glob_overlap", False)),
+                reject_same_slot=True,
+                now=now_dt,
+            )
+            res_rec = ob._make_reservation_record(
+                slot=args.slot,
+                owned_globs=owned_globs,
+                ticket_issue=raw_issue,
+                level=pcp_level,
+                parent_conversation_id=pcp_parent,
+                parent_issue=parent_issue_val,
+                output_dir=str(out_dir),
+                done_sentinel=str(out_dir / "DONE.json"),
+                now=now_dt,
+            )
+            reservation_token = res_rec["reservation_token"]
+            convs.append(res_rec)
+            reg["conversations"] = convs
+            ob._atomic_write_json(reg_path, reg)
+
+    budget_ops_dir = (resolved_cwd / ".ops") if resolved_cwd is not None else None
+    budget_ledger = ob.get_budget_ledger(budget_ops_dir)
+    budget_handle: Any | None = None
+    budget_receipt: dict[str, Any] | None = None
+    try:
+        try:
+            bridge = ob._make_stigmergic_bridge(
+                budget_ops_dir,
+                repo_id=proj_id or "fractalpus",
+                use_jev=not bool(getattr(args, "no_jev", False)),
+            )
+            if bridge is not None:
+                try:
+                    bridge.pre_launch_route_and_claim(
+                        {
+                            "slot": args.slot,
+                            "level": pcp_level,
+                            "role": pcp_role,
+                            "model": resolved_model,
+                            "owned_globs": owned_globs,
+                            "tags": tags,
+                        },
+                        task_key=str(args.slot),
+                    )
+                except BaseException as exc:
+                    if ob._is_budget_or_leakage_error(exc):
+                        raise
+                    print(
+                        f"[stigmergic-bridge] warn: pre_launch_route_and_claim failed ({exc})",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            active_ledger, budget_handle = ob.budget_reserve_launch(
+                args.slot,
+                ops_runtime_dir=budget_ops_dir,
+                ledger=budget_ledger,
+            )
+            if active_ledger is not None and active_ledger is not budget_ledger:
+                budget_ledger = active_ledger
+            conv, used_model = ob.create_full_conversation(
+                project_id=proj_id,
+                title=args.title,
+                model=resolved_model,
+                tags=tags,
+                prompt_text=brief_text,
+                allow_l0=(bool(args.allow_l0_model) or norm_bus_lvl == "l0"),
+                cwd=resolved_cwd,
+                level=pcp_level,
+                is_sniper=is_sniper,
+            )
+            cid = conv.get("id")
+            if not cid:
+                raise RuntimeError(f"CreateConversation returned no id: {conv}")
+        except BaseException as exc:
+            failed_cid = str(getattr(exc, "conversation_id", "") or "").strip()
+            b_res_id = str(getattr(budget_handle, "reservation_id", "") or "").strip() if budget_handle is not None else ""
+            if failed_cid:
+                if reg_path is not None and reservation_token:
+                    quarantine_rec: dict[str, Any] = {
+                        "status": "failed_post_create",
+                        "slot": args.slot,
+                        "title": args.title,
+                        "conversation_id": failed_cid,
+                        "error": str(exc),
+                        "launch_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    }
+                    if b_res_id:
+                        quarantine_rec["budget_reservation_id"] = b_res_id
+                    try:
+                        ob._commit_reservation_record_locked(
+                            reg_path,
+                            proj_id=proj_id,
+                            slot=args.slot,
+                            reservation_token=reservation_token,
+                            rec=quarantine_rec,
+                        )
+                    except Exception:
+                        pass
+            else:
+                ob.budget_finalize_launch(budget_ledger, budget_handle, ok=False, reason=str(exc))
+                if reg_path is not None and reservation_token:
+                    ob._remove_reservation_by_token_locked(reg_path, reservation_token)
+            raise
+        b_res_id = str(getattr(budget_handle, "reservation_id", "") or "").strip() if budget_handle is not None else ""
+        # Leave reservation lease OPEN at launch so cmd_retire can settle (--actual-usd / --rollback-budget).
+        budget_receipt = {"reservation_id": b_res_id} if b_res_id else None
+    finally:
+        if budget_ledger is not None:
+            try:
+                budget_ledger.close()
+            except Exception:
+                pass
+
+    # Persist conversation_id into registry_json IMMEDIATELY before shift-card minting (Astra P1 #11!)
+    launch_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    rec: dict[str, Any] = {
+        "status": "launched",
+        "slot": args.slot,
+        "level": pcp_level,
+        "title": args.title,
+        "model": used_model or resolved_model,
+        "requested_model": resolved_model,
+        "effective_model_arg": used_model,
+        "tags": tags,
+        "conversation_id": cid,
+        "output_dir": str(out_dir),
+        "done_sentinel": str(out_dir / "DONE.json"),
+        "deliverable_path": str(out_dir / "deliverable.md"),
+        "launch_utc": launch_utc,
+    }
+    if budget_receipt and budget_receipt.get("reservation_id"):
+        rec["budget_reservation_id"] = budget_receipt["reservation_id"]
+    if pcp_parent:
+        rec["parent_conversation_id"] = pcp_parent
+    if owned_globs:
+        rec["owned_globs"] = owned_globs
+    if raw_issue:
+        rec["ticket_issue"] = raw_issue
+    if is_sniper:
+        rec["sniper"] = True
+        rec["sniper_files"] = sniper_files
+    if parent_issue_val:
+        rec["parent_issue"] = parent_issue_val
+    if is_no_gh:
+        rec["no_gh_issue"] = True
+    if reg_path is not None:
+        ob._commit_reservation_record_locked(
+            reg_path,
+            proj_id=proj_id,
+            slot=args.slot,
+            reservation_token=reservation_token,
+            rec=rec,
+        )
+
+    card_out = out_dir / "pcp_card.json"
+    card_obj, written_cards = ob.pcp_engine.mint_shift_card(
+        conversation_id=cid,
+        level=pcp_level,
+        role=pcp_engine_role,
+        slot=args.slot,
+        title=args.title,
+        parent_conversation_id=pcp_parent,
+        workspace_root=args.repo_root or None,
+        brief_file=str(pathlib.Path(args.brief_file).resolve()),
+        child_manifest=args.child_manifest,
+        deliverable_path=str(out_dir / "deliverable.md"),
+        done_sentinel=str(out_dir / "DONE.json"),
+        handoff_file=args.handoff_file,
+        epic_issue=epic_val,
+        ticket_issue=raw_issue,
+        custom_layers=list(args.custom_layer or []),
+        custom_pins=list(args.pcp_pin or []),
+        output_card=card_out,
+        shifts_dir=args.shifts_dir or None,
+        strict_index=True,
+    )
+    written_cards = ob._index_shift_card_to_central_dir(
+        card_obj,
+        written_cards,
+        ws_root=resolved_cwd,
+        explicit_shifts_dir=str(args.shifts_dir or ""),
+        no_central_index=bool(getattr(args, "no_central_index", False)),
+    )
+    card_extra: dict[str, Any] = {
+        "model": used_model or resolved_model,
+        "requested_model": resolved_model,
+        "effective_model_arg": used_model,
+        "launch_utc": launch_utc,
+    }
+    if pcp_parent:
+        card_extra["parent_conversation_id"] = pcp_parent
+    if ob.pcp_engine.normalize_level(pcp_level) != norm_bus_lvl:
+        card_extra["level"] = pcp_level
+    if pcp_role != pcp_engine_role:
+        card_extra["composable_role"] = pcp_role
+    if parent_issue_val:
+        card_extra["parent_issue"] = parent_issue_val
+    if is_no_gh:
+        card_extra["no_gh_issue"] = True
+    if rec.get("budget_reservation_id"):
+        card_extra["budget_reservation_id"] = str(rec["budget_reservation_id"])
+    task_family_val = ob.normalize_task_family(epic_val)
+    effective_overlay, auto_overlay_id = ob._resolve_auto_specialist_overlay(
+        ops_dir=budget_ops_dir,
+        role=pcp_role,
+        task_family=task_family_val,
+        tags=tags,
+        explicit_overlay=getattr(args, "overlay", None),
+        disabled=bool(getattr(args, "no_auto_overlay", False)),
+    )
+    pcp_hashes = ob._render_launch_pcp_hashes(
+        card=card_obj,
+        workspace_root=resolved_cwd,
+        overlay=effective_overlay,
+    )
+    card_extra.update(pcp_hashes)
+    if pcp_hashes.get("overlay_receipt_sha256") and auto_overlay_id:
+        card_extra["auto_overlay_id"] = auto_overlay_id
+    spec_info = ob._record_launch_specialization(
+        ops_dir=budget_ops_dir,
+        conversation_id=cid,
+        task_text=brief_text,
+        task_family=task_family_val,
+        level=pcp_level,
+        role=pcp_role,
+        tags=tags,
+        delivered_prompt_sha256=pcp_hashes.get("prompt_sha256", ""),
+        use_jev=not bool(getattr(args, "no_jev", False)),
+    )
+    card_extra.update(spec_info)
+    rdr = ob._emit_launch_routing_receipt(
+        ops_dir=budget_ops_dir,
+        conversation_id=cid,
+        budget_reservation_id=str(rec.get("budget_reservation_id") or ""),
+        slot=args.slot,
+        level=pcp_level,
+        role=pcp_role,
+        model=used_model or resolved_model,
+        tags=tags,
+    )
+    if isinstance(rdr, dict) and rdr.get("receipt_id"):
+        card_extra["routing_receipt_id"] = str(rdr["receipt_id"])
+    if is_sniper:
+        card_extra["sniper"] = True
+        if sniper_files:
+            card_extra["sniper_files"] = list(sniper_files)
+    ob._patch_written_shift_cards(written_cards, card_extra)
+
+    rec["pcp_level"] = pcp_level
+    rec["pcp_role"] = pcp_role
+    if pcp_role != pcp_engine_role:
+        rec["composable_role"] = pcp_role
+    rec["pcp_card_path"] = str(card_out)
+    rec["pcp_card_indices"] = [str(p) for p in written_cards]
+    if reg_path is not None:
+        ob._update_manifest_record_locked(
+            reg_path,
+            proj_id=proj_id,
+            slot=args.slot,
+            rec=rec,
+            conversation_id=cid,
+            require_match=True,
+        )
+
+    if retire_old_cid:
+        try:
+            retire_res = ob.retire_conversation_tree(
+                retire_old_cid,
+                archive=True,
+                recursive=False,
+                shifts_dir=str(getattr(args, "shifts_dir", "") or ""),
+                repo_root=str(resolved_cwd or ""),
+            )
+            rec["retired_previous_l0"] = {
+                "conversation_id": retire_old_cid,
+                "ok": True,
+                "result": retire_res,
+            }
+        except Exception as exc:
+            rec["retired_previous_l0"] = {
+                "conversation_id": retire_old_cid,
+                "ok": False,
+                "error": str(exc),
+            }
+
+    if norm_bus_lvl == "l2" and 1 <= len(raw_owned_globs) <= sniper_cap and all("*" not in g for g in raw_owned_globs):
+        rec["warning"] = "SNIPER_FAST_PATH_RECOMMENDED"
+
+    print(json.dumps(rec), flush=True)
+    return 0
+
 
 def _cmd_launch(args):
-    return resolve_org_bus().cmd_launch(args)
+    return cmd_launch(args)
 
 
 def _cmd_launch_one(args):
-    return resolve_org_bus().cmd_launch_one(args)
+    return cmd_launch_one(args)
 
 
 @register_bus_command(

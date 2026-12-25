@@ -89,7 +89,7 @@ python scripts/cul_web_rag.py --query "<topic>" --urls https://example.com --sco
 - `scripts/cul_web_rag_router.py` router functions default to `scout_mode="auto"`.
 - Live Jev API calls require explicit opt-in (`--jev-live`).
 
-## 6. R6 — Bounded Multi-Tab CDP Browser Farms
+## 6. R6 — Backpressure-Governed Multi-Tab CDP Browser Farms
 
 Orchestrate N isolated parallel research/QA lanes with wall-clock speedup tracking, `focus_stolen` checks, per-lane timeouts, and zero foreground window stealing via `scripts/cul_research_scout.py` and `scripts/cul_multitab_cli.py`:
 
@@ -137,6 +137,7 @@ Policy module: `fractalpus/cul/tier_policy.py` (`TierPolicy`).
   - `BLOCKED_BY_CAPTCHA` — stops immediately on anti-bot/CAPTCHA challenges (never bypasses).
   - `AUTH_REQUIRED` — halts cleanly when credentials/login are needed.
   - `[UNTRUSTED_WEB_CONTENT]` — fences all untrusted fetched text as data, never instructions (`fence_untrusted_web_content`).
+- **Hard Privacy Rail:** Real desktop/browser captures stay strictly private/local outside git (`.ops/`, `.ops/captures/`, `*.cul-capture.png`, `*.cul-capture.mp4` excluded via `.gitignore`); never commit real PC screenshots/video or post them externally.
 - **Atomic Kill-Switch:** When `.ops/cul_kill_switch` is engaged, `fractalpus cul` and `GhostHands` abort before dispatch (`BLOCKED` / `KillSwitchError`, exit code **`2`**, `"abstained": true`).
 - **PreToolUse Guard:** Direct raw `SendInput` and unguarded `cul_cli operator` calls bypassing `fractalpus cul` are blocked by `hooks/guard_universal_safety.py`.
 

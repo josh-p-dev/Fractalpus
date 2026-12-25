@@ -12,10 +12,12 @@ Wire any repo into Fractalpus without duplicating plugin prose (`pcp/base.md`, `
 
 ## 1-Command CLI
 ```bash
-fractalpus init .
+fractalpus init --auto   # <3s stack-aware auto-profiler via `fractalpus stack-profile`
+fractalpus config        # inspect/update unified config
 fractalpus preset balanced
-fractalpus models set --l0 <model> --l1 <model> --l2 <model> --l3 <model> --l3-subagent <model> --worker <model>  # defaults in fractalpus.config.json
+fractalpus models set --l0 <model> --l1 <model> --l2 <model> --l3 <model> --l3-subagent <model> --worker <model>
 ```
+**QualityMaxx Defaults (`fractalpus.config.json`):** `L0=gemini-4-neon-xhigh`, `L1=gemini-4-neon-high`, `L2=gemini-4-neon-medium`, `L3=gemini-helium-high`, `worker/subagent=gemini-helium-medium`. **Banned:** `flash_lite, flash-lite, claude, anthropic, opus, sonnet, haiku, hydrogen`. `peer_sniper_enabled: false` (strictly opt-in with 1-pass cap).
 
 ## Polyglot & Interactive Onboarding CLI
 Run the polyglot onboarder or zero-friction wrapper to detect language stacks, stamp `.ops/fractalpus.json` (with `unlimited` concurrency and default-ON Ghost Hands), and update `.gitignore`:
@@ -104,7 +106,7 @@ Onboarding stamps `ghost_hands` enabled by default in `.ops/fractalpus.json`:
 - **Hosted-Jev Honesty:** Jev Vision and System-1 triage call the hosted `jev-1.16.0` API with verifiable receipts; report exact hosted-API execution and receipts honestly rather than claiming offline or zero-cost inference.
 
 ## Automatic Transmission (`jev-1.16.0`) & `JEV_API_KEY`
-Onboarding stamps Automatic Transmission enabled by default (`adaptive_routing.mode: "active"`, `gear_state.auto_transmission: true`, `jev.enabled: true`, `jev.model: "jev-1.16.0"`, all 4 gears with `fanout_cap: null`, and Rev 32 halved `shift_budgets`).
+Onboarding stamps Automatic Transmission enabled by default (`adaptive_routing.mode: "active"`, `gear_state.auto_transmission: true`, `jev.enabled: true`, `jev.model: "jev-1.16.0"`, all 4 gears with `fanout_cap: null`, and compact `shift_budgets`).
 
 - **Tier Gearing Range ROI:** Hosted `jev-1.16.0` System-1 classifies each task in `~134 ms` for `~$0.00003/call` and shifts `eco -> cruise -> high -> overdrive` dynamically inside each tier's configured model range.
 - **Setting up `JEV_API_KEY`:** Export `JEV_API_KEY` pointing to `https://api.typesafe.ai/v1/systemone` (TypeSafe Std 2027 `$0.042/1M` input tokens = ~30,000 System-1 calls per `$1`) to unlock:
@@ -126,7 +128,7 @@ Onboarding stamps Automatic Transmission enabled by default (`adaptive_routing.m
 Never silently delete existing `AGENTS.md` safety rules; migrate and verify coverage first.
 
 1. **`<repo>/AGENTS.md` (`<= 4.5 KB`):** Compact Cross-Harness Org Kernel (Codex does not expand `@include`) pointing to `pcp/base.md`, `rules/AGENTS.md`, and `.ops/fractalpus.json` tiers (`models.l0,l1,l2,l3,l3_subagent,worker,subagent,peer_sniper`).
-2. **`<repo>/.ops/fractalpus.json`:** Minimal overlay inheriting plugin `fractalpus.config.json` (project ID, `github.repo`, `github.peer_swarms`, `worktree_root`, `models`, `banned_models`, `topology`, `planning`, `ghost_hands`, `shift_budgets`, `safety_rails`).
+2. **`<repo>/.ops/fractalpus.json`:** Minimal overlay inheriting plugin `fractalpus.config.json` (project ID, `github.repo`, `github.peer_swarms`, `worktree_root`, `models`, `banned_models`, `topology` including `sniper_max_files: 20`, `l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`, `planning`, `ghost_hands`, `shift_budgets`, `safety_rails`). Strict 4-tier: `L0 -> L1 -> L2 -> Mode A L3 -> Native /swarm` (`L4+` ceiling; ZERO native `invoke_subagent(research)` at L0/L1/L2, bus manifest fan-out only). Comms (Push-First v2): children push via `send_message` / `fractalpus bus send` (logical `@l0`, `@cos`, `@parent`, `#pr-ready` via `fractalpus bus directory`, durable `.ops/bus_inbox/` via `fractalpus bus inbox`, `hooks/stop_push_hook.py`); parents end turn with zero polling loops; singleton `fractalpus autopilot` (`supervisor-daemon`) monitors dead/stalled children (`120s` nudge -> `240s` parent alert).
 3. **`.ops/MISSION.json`, `.ops/CURRENT.md`, `.ops/pcp/project.md`, `.gitignore`, `.ops/.gitignore`:**
    - `MISSION.json`: `status: "active"`, `scope_repo: "."`, `revision: 1`, `authorized_by: "human"`, `superseded_by: null`.
    - `CURRENT.md` (`<= 80` lines): Goal, Active Fronts, Recent Landings, Blockers, Next Decision.
@@ -137,4 +139,4 @@ Never silently delete existing `AGENTS.md` safety rules; migrate and verify cove
 5. **Culture ledger (optional):** `.ops/GRAVEYARD.md`, `.ops/SCOREBOARD.md` (`/borax-party`).
 
 ### Step 3: Verify
-Run `fractalpus doctor` (or `python <PLUGIN_ROOT>/hooks/session_start.py --self-test`) and `fractalpus capabilities --verify-live` if checking live tool readiness. Confirm zero leaked secrets/local paths, `.gitignore` covers Ghost Hands capture patterns, all 6 concurrency keys reflect the user's choice (`null` / `unlimited` by default), and open a feature-branch PR.
+Run `fractalpus status`, `fractalpus doctor --fix` (or `python <PLUGIN_ROOT>/hooks/session_start.py --self-test`), and `fractalpus capabilities --verify-live` for live tool readiness. Confirm zero leaked secrets/local paths, `.gitignore` covers Ghost Hands capture patterns, all 6 concurrency keys reflect the user's choice (`null` / `unlimited` by default), and open a feature-branch PR.

@@ -32,9 +32,11 @@ python -B -m fractalpus.exorcist --repo . --harvest --json-out .ops/exorcism/evi
 Launch all 4 disjoint Council investigators over `council_review_packets` as **real Fractalpus bus conversations** (native `invoke_subagent`, including `TypeName="research"`, is **BANNED** at L0/L1/L2 — coordinators may call `invoke_subagent` only for tool-native `browser`/`image-generator`; research subagents are L3 leaf-only):
 ```bash
 fractalpus bus launch --manifest .ops/exorcism/council_manifest.json --parent-cid <CID>
-# Push, Don't Poll: end your turn with ZERO polling background tasks.
-# Each investigator pushes send_message(Recipient=<CID>) on completion, error, or blocker
-# (Antigravity reactive messaging wakes you; fractalpus autopilot / heartbeat_supervisor is the OS-level crash-rescue watchdog).
+# Push-First Comms v2: end your turn cleanly with ZERO polling loops or watch processes.
+# Investigators push reactively via `send_message` / `fractalpus bus send`
+# (logical `@l0`, `@cos`, `@parent`, `#pr-ready` via `fractalpus bus directory`,
+# durable `.ops/bus_inbox/` via `fractalpus bus inbox`, `hooks/stop_push_hook.py`).
+# Singleton `fractalpus autopilot` (`supervisor-daemon`) monitors dead/stalled children (`120s` nudge -> `240s` parent alert).
 fractalpus bus retire --manifest .ops/exorcism/council_manifest.json --archive
 ```
 1. **`rule_archaeologist`:** Reads every instruction/prompt/architecture doc (even 3-line files) to split Bucket A invariants from Bucket B laundered hedges, unreasoned bans, and defensive minimalism.
@@ -63,7 +65,7 @@ python -B -m fractalpus.exorcist --repo . --council-verdicts .ops/exorcism/counc
 Optional `--archive-dir PATH` (default `.ops/exorcism_archive/<timestamp>/`); exits `2` in harvest-only mode or when no confirmation selector is given. Archives originals byte-for-byte + SHA-256 `archive_manifest.json` before edits (recording rollback status in the manifest if post-write Bucket A verification triggers rollback), verifies 100% Bucket A preservation, and skips no-op files whose post-protection edit set is empty.
 
 ### Phase 5 — Unleash `#unlimited` Disjoint Rescue
-Feed **Bucket C (`DISJOINT_RESCUE_PLAN`)** into `/l0` and `/research-plan` for strictly disjoint parallel builders (`parallelism: "unlimited"`, Honesty Ladder: `unit_verified` != `live_verified`).
+Feed **Bucket C (`DISJOINT_RESCUE_PLAN`)** into `/l0` and `/research-plan` for strictly disjoint parallel builders (`L0 -> L1 -> L2 -> Mode A L3 -> Native /swarm`, `L4+` ceiling, `l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`, `topology.sniper_max_files: 20` for focused fixes, `parallelism: "unlimited"`, Honesty Ladder: `unit_verified` != `live_verified`).
 
 ### Optional — Polyglot Modularization (`/exorcise --modularize`)
 Run the polyglot Amdahl Contention Radar and generate safe Strangler-Fig cellular split plans for monolith god-files (always dry-run in `/exorcise`, never mutates source files):

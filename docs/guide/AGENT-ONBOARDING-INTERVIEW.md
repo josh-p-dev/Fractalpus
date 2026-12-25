@@ -15,30 +15,38 @@
 3. **Git State:** `git remote get-url origin` (public vs private visibility, personal vs org GitHub account), and whether `main` is unborn (`git rev-parse --verify HEAD`).
 4. **GitHub CLI (`gh`):** `gh auth status` (authenticated account, repo/project scopes).
 5. **Installed Peer CLIs & Keys:** Check `claude --version`, `codex --version`, and whether `JEV_API_KEY` is already set in the environment (never print or log secret values).
-6. **Existing Fractalpus State:** Check for `.ops/fractalpus.json`, `.ops/fractalpus.lock.json`, and `fractalpus --version`.
+6. **Stack Profile & Live Organism State:** Run `<3s` repo profiling (`fractalpus stack-profile --summary`), `fractalpus status`, and `fractalpus doctor --json` (plus check `.ops/fractalpus.json`, `.ops/fractalpus.lock.json`, and `fractalpus --version`).
+
+---
+
+## `v3.9.0` Runtime Defaults (Orient Briefly, Don't Lecture)
+
+- **Unified Living CLI:** 15 crisp domain verbs (`fractalpus --help`: `init`, `status`, `doctor`, `bus`, `board`, `ship`, `hands`, `memory`, `evolve`, `autopilot`, `config`, `eval`, `architect`, `exorcise`, `upgrade`) plus `--all` for backward-compatible legacy commands.
+- **Rev 43 Push-First Comms v2:** Zero per-agent `bus watch` polling — children push via `send_message` / `fractalpus bus send` (`@l0`, `@cos`, `@parent`, `#pr-ready`), backed by durable `.ops/bus_inbox/` and ONE singleton `autopilot` heartbeat watchdog.
+- **Ghost Hands Default-ON + Hard Privacy Rail:** Tier-A runs autonomous browser/desktop actuation in isolated virtual desktops/tab groups; Tier-B auto-pauses for explicit human confirmation on payments, external posts/messages, destructive actions, or login/MFA/CAPTCHA walls; real captures stay strictly local outside git.
 
 ---
 
 ## Phase 1 — Day-1 Branching Interview
 
 Present a brief summary of what Phase 0 detected, then offer **3 clear paths**:
-- **A) Quick Recommended Setup** *(defaults to Balanced tiering, auto-detected GitHub board, and safe `.ops/` hygiene)*
+- **A) Quick Recommended Setup** *(defaults to Rev 40 QualityMaxx tiering, auto-detected GitHub board, and safe `.ops/` hygiene)*
 - **B) Customize Setup** *(walk through the 4 decisions below)*
 - **C) Explore Capabilities** *(point to [`CAPABILITIES-AND-ROADMAP.md`](../CAPABILITIES-AND-ROADMAP.md) and [`../fractalpus.config.json`](../../fractalpus.config.json) before committing)*
 
-### Decision 1: Model Tiering & Auto-Transmission Gearing (`v3.6.0`)
-Interview the user about their preferred **gearing ratio & budget**, and explain clearly why **atomized fast/low-cost workers** (`gemini-helium-low`) paired with **Neon/Helium coordinators** deliver massive uplift over burning frontier models everywhere. In `v3.6.0`, **Auto-Transmission** (`gear_state.auto_transmission: true`, default `"cruise"`, range `"eco"`..`"overdrive"`, `fanout_cap: null` across all 4 gears) and **`#unlimited` parallelism** (`topology.max_parallel_*: null`) are ON by default. Recommend the **Neon + Helium cascade** (`balanced` preset) as the default sweet spot:
-- `L0=gemini-4-neon-high`
-- `L1=gemini-helium-high`
-- `L2=gemini-helium-medium`
-- `L3=gemini-helium-medium`
-- `L3 subagent / worker / subagent=gemini-helium-low`
+### Decision 1: QualityMaxx Model Tiering & Auto-Transmission (`fractalpus config`)
+Interview the user about their preferred **gearing ratio & budget**, and explain clearly how **Rev 40 QualityMaxx** pairs frontier executive reasoning with high-throughput Helium leaf workers. In `v3.9.0`, **`#unlimited` parallelism** (`topology.max_parallel_*: null` across all tiers), `sniper_max_files: 20`, and **Auto-Transmission** (`gear_state.auto_transmission: true`, default `"cruise"`, range `"eco"`..`"overdrive"`) are ON by default and configured via `fractalpus config models|gear|preset`:
+- `L0 = gemini-4-neon-xhigh`
+- `L1 = gemini-4-neon-high`
+- `L2 = gemini-4-neon-medium` *(or `gemini-helium-high`)*
+- `L3 = gemini-helium-high`
+- `L3 subagent / worker / subagent = gemini-helium-medium`
 
 Offer these options:
-- **Balanced — Neon + Helium Cascade (Recommended):** `L0=gemini-4-neon-high`, `L1=gemini-helium-high`, `L2=gemini-helium-medium`, `L3=gemini-helium-medium`, `L4/workers=gemini-helium-low` (`balanced` preset, Auto-Transmission `cruise`).
-- **High-Throughput / Value:** Maximum worker parallelism at minimal token cost (`budget-fast` preset, Auto-Transmission `eco`).
-- **Frontier Research:** Frontier-heavy reasoning for complex architecture/research (`frontier-heavy` preset, Auto-Transmission `high`/`overdrive`).
-- **Custom:** User-specified tier slugs and gearing ratio in `.ops/fractalpus.json` (see [`AGENT-SETUP.md`](../AGENT-SETUP.md)).
+- **QualityMaxx Default (Recommended):** `L0=gemini-4-neon-xhigh`, `L1=gemini-4-neon-high`, `L2=gemini-4-neon-medium` (or `gemini-helium-high`), `L3=gemini-helium-high`, `L3 subagent / worker / subagent=gemini-helium-medium` (Auto-Transmission `cruise`, `#unlimited` parallelism, `sniper_max_files: 20`).
+- **High-Throughput / Value:** Maximum worker parallelism at lower token cost (`fractalpus config gear eco` or `fractalpus config preset`).
+- **Overdrive / Frontier Research:** Frontier-heavy reasoning for complex architecture/research (`fractalpus config gear high` / `overdrive`).
+- **Custom:** User-specified tier slugs and gearing ratio via `fractalpus config models` / `.ops/fractalpus.json` (see [`AGENT-SETUP.md`](../AGENT-SETUP.md)).
 
 ### Decision 2: Cross-Family Second-Opinion Peer Review (Optional)
 If Phase 0 detected `claude` or `codex` CLIs (or the user has those subscriptions), offer a **low-pressure pitch**:
@@ -62,13 +70,13 @@ Handle automatically based on Phase 0 findings, and link to [`AGENT-SETUP.md`](.
 
 Once the user confirms their path, execute end-to-end without making them copy-paste boilerplate:
 1. `pip install` (or upgrade) Fractalpus and sync the plugin (`fractalpus install --mode copy` on Windows).
-2. Run `fractalpus init-org` (or `fractalpus init --auto`) and apply `.ops/fractalpus.json` overrides (plus peer-reviewer enablement if chosen).
-3. Verify with `fractalpus doctor --json` and `fractalpus capabilities --json`.
+2. Run `fractalpus init --auto` and apply any `fractalpus config models|gear|preset` or `.ops/fractalpus.json` overrides (plus peer-reviewer enablement if chosen).
+3. Verify and self-heal with `fractalpus doctor --fix`, `fractalpus doctor --json`, and `fractalpus capabilities --verify-live`.
 4. Report a **crisp 5-line ready-to-roll summary** (installed version, active preset/models, board binding, doctor status, and next command).
 
 ### Final Step: "Session Zero" Handoff to First Official Pinned L0
 
-Once `fractalpus doctor --json` and `fractalpus capabilities --json` pass:
+Once `fractalpus doctor --json` and `fractalpus capabilities --verify-live` pass:
 1. **Spawn the first official pinned L0** (`fractalpus bus launch-one --level L0 ...`) with a **Session Zero (D&D-style campaign kickoff)** brief carrying the user's newly configured preferences (preset/models, board binding, peer-reviewers/Jev choices, and repo hygiene).
 2. **Open with requirements gathering:** That first L0 opens with a warm, open-ended **Session Zero** before launching any campaign — e.g., *"Your Fractalpus organization is ready! Welcome to Session Zero — what would you like us to build or tackle first? We can hunt bugs in your repo, run an architecture overhaul, build a new feature or app from scratch, or anything else you have in mind. Let's establish your goal, priorities, and guardrails before kicking off Campaign 1."*
 3. **Hand off & retire:** Once the pinned L0 is live, tell the user to switch to their new pinned `[L0]` chat and cleanly retire the onboarding chat (`fractalpus bus retire --archive` or equivalent).
@@ -82,7 +90,8 @@ When a returning user asks an ongoing operational question, route directly using
 | User Request | Agent Action & Canonical Target |
 | :--- | :--- |
 | *"What new features have been added since I installed this?"* | Compare installed version (`.ops/fractalpus.lock.json` / `fractalpus status`) against [`../CHANGELOG.md`](../../CHANGELOG.md) + [`CAPABILITIES-AND-ROADMAP.md`](../CAPABILITIES-AND-ROADMAP.md). |
-| *"Make my org cheaper without sacrificing quality"* | Inspect `.ops/fractalpus.json` + routing telemetry (`fractalpus metrics`); recommend atomized tiering (`l1`/`l2` medium, `worker`/`l3_subagent` low). |
+| *"Tune my models, gear, or spend without sacrificing quality"* | Inspect `.ops/fractalpus.json` + routing telemetry (`fractalpus status` / `fractalpus config models\|gear\|preset`); adjust gear (`eco`..`overdrive`) or tier slugs cleanly. |
+| *"Refresh my repo stack profile or pre-PR checks"* | Run `fractalpus stack-profile --summary` (or `--pre-pr-plan`) to re-detect languages, frameworks, and verification commands. |
 | *"Why does my executive keep rotating?"* | Inspect `shift_budgets` in `.ops/fractalpus.json` (and [`../fractalpus.config.json`](../../fractalpus.config.json)) + `hooks/shift_staleness_guard.py`; explain trigger thresholds and tune cleanly. |
-| *"What capabilities am I not taking advantage of?"* | Run `fractalpus capabilities --json`, diff against `.ops/fractalpus.json`, and offer 1-click enablement with links to [`CAPABILITIES-AND-ROADMAP.md`](../CAPABILITIES-AND-ROADMAP.md). |
-| *"Upgrade me and preserve my preferences"* | Follow [`UPGRADE-AND-MIGRATION.md`](../reference/UPGRADE-AND-MIGRATION.md) (`fractalpus upgrade` + `fractalpus doctor --json`). |
+| *"What capabilities am I not taking advantage of?"* | Run `fractalpus capabilities --verify-live`, diff against `.ops/fractalpus.json`, and offer 1-click enablement with links to [`CAPABILITIES-AND-ROADMAP.md`](../CAPABILITIES-AND-ROADMAP.md). |
+| *"Upgrade me and preserve my preferences"* | Follow [`UPGRADE-AND-MIGRATION.md`](../reference/UPGRADE-AND-MIGRATION.md) (`fractalpus upgrade --from-github` + `fractalpus doctor --fix`). |

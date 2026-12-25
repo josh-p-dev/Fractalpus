@@ -13,28 +13,28 @@ Universal laws live in `pcp/base.md` and `rules/AGENTS.md`.
 ## 1. Strict 4-Tier & Adaptive Topology
 `L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Native /swarm Atomic Workers & Subagents`
 - **ZERO native `/swarm` workers (`swarm{action:"add"}`) and ZERO direct product edits at L0.**
-- **Multi-Subsystem Epics (`> topology.sniper_max_files` files, default `20` in `fractalpus.config.json`):** L0 launches `L1` (`--level L1`); L1 launches `L2` (`--level L2`); L2 launches Mode A `L3` (`--level L3`); **ONLY L3** spawns native `/swarm` workers & `invoke_subagent` helpers (`l3_subagents_count >= 1`). **L4+ is forbidden.**
+- **Multi-Subsystem Epics (`> topology.sniper_max_files` files, default `20` in `fractalpus.config.json`):** L0 launches `L1` (`--level L1`); L1 launches `L2` (`--level L2`); L2 launches Mode A `L3` (`--level L3`, `l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`); **ONLY L3** spawns native `/swarm` workers & `invoke_subagent` helpers (`l3_subagents_count >= 1`). **L4+ is forbidden.** Parallelism defaults to `#unlimited` (`null`) — zero invented slot caps.
 - **Isolated / Focused Single-Subsystem Tasks (`<= topology.sniper_max_files` files, default `20` in `fractalpus.config.json`):** May use 1-hop `fractalpus bus launch-sniper`.
 - **Direct `L1 chief_of_staff` Ops:** Unblocked for direct repo ops (merge/tag/release/upgrade/hook-sync/hygiene) without `L1-EXEC GUARD`; direct source code edits remain blocked at L1 and L0 stays razor-thin.
 
 ## 2. Wake-Up Ground Truth
 1. `git status --short`, `git log -n 10 --oneline`, `gh pr list --state open --limit 15`, `fractalpus board board`.
-2. Dad-mode CLI health check: `fractalpus status`, `fractalpus doctor --fix`, and the capabilities command with --verify-live.
+2. Living CLI health check: `fractalpus status`, `fractalpus doctor --fix`, `fractalpus capabilities --verify-live` (and `fractalpus config` for tier/topology overrides; `fractalpus init --auto` for onboarding).
 3. Read `.ops/CURRENT.md` / `.ops/fractalpus.json` if present; never bulk-read `> 50 KB` indexes.
-4. Active tree: `fractalpus bus status --manifest <path> --tree`.
-5. **v3.0.0 Receipts & Living RSI:** Full Jeverage hash-chained receipts are enabled with `peer_sniper_enabled: false` by default (zero silent external Claude/Codex API calls). Living RSI covers Immutable Rails, Graveyard v2, SmartScripts JIT v3.0, and Empirical GEPA/AutoPR.
+4. Active tree: `fractalpus bus status --manifest <path> --tree` (`fractalpus bus inbox` for durable messages).
+5. **Receipts & Living RSI:** Full Jeverage hash-chained receipts are enabled with `peer_sniper_enabled: false` by default (strictly opt-in, 1-pass cap; zero silent external API calls). Living RSI covers Immutable Rails, Graveyard v2, SmartScripts JIT, and Empirical GEPA/AutoPR.
 
 ## 3. Dispatching L1s
 - Ops offload (`/chief-of-staff`, `/ops-delegate`): `fractalpus bus launch-one --level L1 --role chief_of_staff --auto-role-layer`.
 - Run Phase 1 read-only scouts (`/research-plan`) before builders on multi-L1 epics; fold friction via `/rsi-loop`.
-- **NEVER** use `invoke_subagent` for L1s; prompt line 1 = `/swarm`.
+- **NEVER** use `invoke_subagent` for L1s or research (`L0/L1/L2` ZERO native `invoke_subagent(research)` — bus manifest fan-out only); prompt line 1 = `/swarm`.
 - Track issues: `fractalpus board create --epic <N>`, `fractalpus board transition --issue <M> --status in-progress`.
-- Launch & end turn (**Push, Don't Poll** — ZERO polling background tasks, ZERO blind `schedule(DurationSeconds=...)` timers to poll children or `DONE.json`, blocked at L0/L1/L2 by `hooks/guards/schedule_guard.py`):
+- Launch & end turn (**Push-First Comms v2** — ZERO polling background tasks, ZERO blind `schedule(DurationSeconds=...)` timers to poll children or `DONE.json`, blocked at L0/L1/L2 by `hooks/guards/schedule_guard.py`):
   ```bash
   fractalpus bus launch --manifest "<ops_dir>/MANIFEST_L1.json"
   ```
-  - Children MUST push `send_message(Recipient=parent_cid)` on completion, error, or blocker.
-  - End your turn with zero polling tasks; Antigravity's native reactive messaging wakes L0 on push (`fractalpus autopilot` / `heartbeat_supervisor` is the single OS-level crash-rescue watchdog).
+  - Children push reactively via `send_message` / `fractalpus bus send` (logical `@l0`, `@cos`, `@parent`, `#pr-ready` directory via `fractalpus bus directory` + durable `.ops/bus_inbox/` via `fractalpus bus inbox` + `hooks/stop_push_hook.py` + `fractalpus bus done`).
+  - End your turn cleanly with zero polling processes; ONE singleton `autopilot` heartbeat supervisor (`fractalpus autopilot` / `supervisor-daemon`) monitors dead/stalled children (`120s` nudge -> `240s` parent alert).
 
 ## 4. Pipelined Velocity, Streaming Train & Shift Rotation
 - **Stream-Merge Green Disjoint PRs Immediately:** Never park CI-green disjoint PRs behind slower lanes; run `fractalpus train run --prs <green_prs> --crosscheck --crosscheck-policy gate` (omit `--astra-audit` when lanes already ran Pass 1) and batch-gate ONLY coupled branches sharing an integration probe.

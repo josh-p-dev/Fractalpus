@@ -40,7 +40,8 @@ fractalpus upgrade --all-repos
 ## 4. Verify After Upgrade
 
 ```bash
-fractalpus doctor --repo .
+fractalpus doctor --repo . --fix
+fractalpus capabilities --verify-live
 ```
 
-Confirm `fractalpus doctor` passes and `.ops/fractalpus.lock.json` is up to date. If `fractalpus` is not on `PATH`, run `python -m fractalpus.cli <command>`.
+Confirm `fractalpus doctor` passes and `.ops/fractalpus.lock.json` is up to date. Use `fractalpus init --auto` for fresh repos or `fractalpus config` to inspect/update active settings. If `fractalpus` is not on `PATH`, run `python -m fractalpus.cli <command>`.

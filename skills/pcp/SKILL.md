@@ -13,14 +13,14 @@ Compiled by `<PLUGIN_ROOT>/scripts/pcp_engine.py` with `fractalpus.config.json` 
 2. **Levels (`pcp/levels/{l0,l1,l2,l3,worker}.md`):**
    - `l0`: Executive; `launch-one --level L1`; cross-model triangulation.
    - `l1`: Coordinator; `launch-one --level L2`; `SHIFT_HANDOFF.md` + `DONE.json`.
-   - `l2`: Lead; `launch-one --level L3 --auto-role-layer`; zero direct product edits or native `/swarm` workers in strict 4-tier mode.
-   - `l3`: Deepest tier (hard `L4+` ceiling); Mode A (`{{MODEL_L3}}`, `--parent-issue`, `--owned-glob`); Mode B subagents (`{{MAX_SUBAGENTS_PER_L3}}`, `{{MODEL_L3_SUBAGENT}}`).
+   - `l2`: Lead; `launch-one --level L3 --auto-role-layer`; `l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0` (zero direct product edits, native `/swarm` workers, or `invoke_subagent(research)` at L0/L1/L2 — bus manifest fan-out only).
+   - `l3`: Deepest tier (hard `L4+` ceiling); Mode A (`{{MODEL_L3}}`, `--parent-issue`, `--owned-glob`); Mode B subagents (`{{MAX_SUBAGENTS_PER_L3}}`, `{{MODEL_L3_SUBAGENT}}`); `#unlimited` (`null`) default parallelism, `topology.sniper_max_files: 20`.
    - `worker`: `/swarm` specialist/subagent (spawned ONLY by L3); disjoint files; anti-monkey-paw.
 3. **Roles (`pcp/roles/*.md`, dynamically discovered)** + `.ops/pcp/{levels,roles}/*.md`.
-4. **Project (`<repo>/.ops/pcp/project.md`):** Stamped by `fractalpus init`.
+4. **Project (`<repo>/.ops/pcp/project.md`):** Stamped by `fractalpus init --auto` (config: `fractalpus config`).
 5. **Card (`pcp_card.json`):** Minted by `fractalpus bus launch`/`launch-one` in `<ops_runtime_dir>/shifts/<cid>.json` (override: `<artifactDirectoryPath>/scratch/pcp_card.json`; default: `L0/coordinator`).
 
-Fleet: `fractalpus bus status --manifest <p> --tree` | `rebind --manifest <p> --parent-cid <CID>` | `retire --conversation-id <CID> --archive`.
+Fleet (Push-First Comms v2): `fractalpus bus status --manifest <p> --tree` | `send` (`@l0`, `@cos`, `@parent`, `#pr-ready`) | `directory` | `inbox` | `done` | `rebind --manifest <p> --parent-cid <CID>` | `retire --conversation-id <CID> --archive`. Singleton watchdog: `fractalpus autopilot` / `supervisor-daemon` (`120s` nudge -> `240s` parent alert); `hooks/stop_push_hook.py` safety net.
 
 ## 2. Hook (`hooks/pcp_recovery_hook.py`)
 `PreInvocation`: O(1) offset check -> `{}` normally; injects PCP on `CHECKPOINT #1`; adds `[SHIFT_ROTATION_TRIGGER]` at `shift_budgets.pcp_rotation_compactions`+.

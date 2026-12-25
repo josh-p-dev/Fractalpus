@@ -29,6 +29,8 @@ __all__ = [
     "filter_claimable_tickets",
     "list_claimable_tickets",
     "load_offline_board_cache",
+    "LIVING_ROADMAP_MILESTONES",
+    "render_living_roadmap_block",
 ]
 
 GhRunner = Callable[..., str]
@@ -1114,3 +1116,223 @@ def load_offline_board_cache(
         "milestones": milestones,
         "dropped_entries": dropped,
     }
+
+
+LIVING_ROADMAP_MILESTONES: tuple[dict[str, str], ...] = (
+    {
+        "id": "M330",
+        "version": "v3.3.0",
+        "title": "Sleep Consolidation, RepoGraph & Living Docs Parity",
+        "default_status": "shipped/current",
+        "scope": (
+            "Sleep Consolidation & Living Brain, RepoGraph Co-Change Disjoint Wave Planner "
+            "& Box-A/Box-Z Patch Tournament, Auto-CUL Visual PR Gate, Unlimited Parallelism "
+            "(#unlimited / null default), Living Docs Auto-Sync & Fail-Closed Parity"
+        ),
+        "epic": "Living Docs Auto-Sync & Fail-Closed Parity",
+    },
+    {
+        "id": "M340",
+        "version": "v3.4.0",
+        "title": "Project Ghost Hands (MAX CUL v4)",
+        "default_status": "planned",
+        "scope": (
+            "3-tier Windows HDESK + Watchable Virtual Desktops + Dual-Mode Real Chrome/Edge "
+            "Swarm Bridge + Hard Privacy Rail (private local captures only; public repo "
+            "contains approved synthetic artwork/SVGs only)"
+        ),
+        "epic": "Project Ghost Hands (MAX CUL v4)",
+    },
+    {
+        "id": "M350",
+        "version": "v3.5.0",
+        "title": "Procedural Cerebellum",
+        "default_status": "planned",
+        "scope": (
+            "Trajectory compilation to `<50ms` `$0` local SmartScripts + hosted `jev-1.16.0` "
+            "API Vision drift self-healer (`https://api.typesafe.ai`, strictly optional with "
+            "deterministic offline parity)"
+        ),
+        "epic": "Procedural Cerebellum",
+    },
+    {
+        "id": "M360",
+        "version": "v3.6.0",
+        "title": "Multi-App Swarm Choreography",
+        "default_status": "planned",
+        "scope": (
+            "Multi-App Swarm Choreography & Cross-Desktop Stigmergic State Bus"
+        ),
+        "epic": "Multi-App Swarm Choreography & Cross-Desktop Stigmergic State Bus",
+    },
+    {
+        "id": "M370",
+        "version": "v3.7.0+",
+        "title": "Multi-Domain Holdout Arena Self-Evolution",
+        "default_status": "planned",
+        "scope": (
+            "Multi-Domain Holdout Arena Self-Evolution with falsification gates and "
+            "regression-checked promotion"
+        ),
+        "epic": "Multi-Domain Holdout Arena Self-Evolution",
+    },
+)
+
+
+def _normalize_semver_label(version: str) -> str:
+    """Normalize a SemVer string by stripping whitespace and a leading ``v``/``V``."""
+    raw = str(version or "").strip()
+    if raw.startswith(("v", "V")):
+        raw = raw[1:].strip()
+    return raw or "0.0.0"
+
+
+def _parse_semver_core(version: str) -> tuple[int, int, int] | None:
+    """Extract the leading ``(major, minor, patch)`` tuple if present."""
+    match = re.match(r"^[vV]?(\d+)\.(\d+)\.(\d+)", str(version or "").strip())
+    if not match:
+        return None
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
+def _resolve_milestone_status(ms_version: str, current_version: str, default_status: str) -> str:
+    """Resolve milestone status deterministically relative to ``current_version``."""
+    is_open_ended = ms_version.endswith("+")
+    ms_core = _parse_semver_core(ms_version)
+    cur_core = _parse_semver_core(current_version)
+    if ms_core is None or cur_core is None:
+        return default_status
+    if is_open_ended:
+        return "active/current" if cur_core >= ms_core else "planned"
+    if cur_core == ms_core:
+        return "shipped/current"
+    if cur_core > ms_core:
+        return "shipped"
+    return "planned"
+
+
+def _escape_md_cell(text: str) -> str:
+    """Flatten whitespace and escape Markdown table pipe characters."""
+    cleaned = re.sub(r"[\r\n]+", " ", str(text))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned.replace("|", "\\|")
+
+
+def render_living_roadmap_block(
+    version: str,
+    *,
+    repo: str = "josh-p-dev/Fractalpus",
+    repo_root: Path | None = None,
+    offline_cache: Mapping[str, Any] | None = None,
+) -> str:
+    """Render deterministic, zero-network Markdown for the ``docs/ROADMAP.md`` autogen block.
+
+    Makes zero subprocess calls, zero network calls, and emits no timestamps,
+    usernames, hostnames, or absolute host paths.
+    """
+    _ = repo_root  # Accepted for caller parity; never scanned or emitted to keep CI deterministic.
+    norm_version = _normalize_semver_label(version)
+    ver_tag = f"v{norm_version}"
+    safe_repo = _escape_md_cell(repo or "josh-p-dev/Fractalpus")
+
+    resolved_milestones: list[dict[str, str]] = []
+    for ms in LIVING_ROADMAP_MILESTONES:
+        status = _resolve_milestone_status(
+            ms["version"],
+            norm_version,
+            ms["default_status"],
+        )
+        resolved_milestones.append({**ms, "status": status})
+
+    lines: list[str] = [
+        "## Milestone Progress",
+        "",
+        f"Current release baseline: `{ver_tag}` | Repository: `{safe_repo}`",
+        "",
+        "| Milestone | Status | Focus | Scope |",
+        "| --- | --- | --- | --- |",
+    ]
+    for ms in resolved_milestones:
+        ms_ver = _escape_md_cell(ms["version"])
+        ms_status = _escape_md_cell(ms["status"])
+        ms_title = _escape_md_cell(ms["title"])
+        ms_scope = _escape_md_cell(ms["scope"])
+        lines.append(f"| `{ms_ver}` | `{ms_status}` | {ms_title} | {ms_scope} |")
+
+    lines.extend(["", "## Roadmap Graph", "", "```mermaid", "flowchart LR"])
+    prev_id: str | None = None
+    for ms in resolved_milestones:
+        node_id = ms["id"]
+        label = _sanitize_mermaid_label(f"{ms['version']} ({ms['status']}): {ms['title']}")
+        lines.append(f'    {node_id}["{label}"]')
+        if prev_id is not None:
+            lines.append(f"    {prev_id} --> {node_id}")
+        prev_id = node_id
+    lines.extend(["```", "", "## Active Strategic Epics & Offline Provenance", ""])
+
+    has_explicit_cache = isinstance(offline_cache, Mapping)
+    cache_issues: list[dict[str, Any]] = []
+    cache_milestones: list[dict[str, Any]] = []
+    if has_explicit_cache:
+        assert offline_cache is not None
+        raw_issues = offline_cache.get("issues")
+        if isinstance(raw_issues, list):
+            cache_issues = [dict(item) for item in raw_issues if isinstance(item, Mapping)]
+        raw_milestones = offline_cache.get("milestones")
+        if isinstance(raw_milestones, list):
+            cache_milestones = [
+                dict(item) for item in raw_milestones if isinstance(item, Mapping)
+            ]
+
+    if has_explicit_cache and (cache_issues or cache_milestones):
+        lines.append(
+            f"Provenance: explicit offline cache input (zero subprocess, zero network, "
+            f"zero `gh` calls; {len(cache_milestones)} cached milestone(s), "
+            f"{len(cache_issues)} cached issue(s))."
+        )
+        lines.append("")
+        sorted_issues = sorted(
+            cache_issues,
+            key=lambda item: (int(item.get("number") or 0), str(item.get("title") or "")),
+        )
+        epic_issues = [
+            item
+            for item in sorted_issues
+            if any(
+                lbl in ("type:mega-epic", "type:epic")
+                for lbl in _extract_label_names(item.get("labels"))
+            )
+        ]
+        selected_issues = (epic_issues if epic_issues else sorted_issues)[:12]
+        if selected_issues:
+            for item in selected_issues:
+                num = item.get("number")
+                title = _escape_md_cell(str(item.get("title") or "").strip())
+                if isinstance(num, int):
+                    ref = _format_issue_link(item)
+                    lines.append(f"- {ref} {title}" if title else f"- {ref}")
+                elif title:
+                    lines.append(f"- {title}")
+        else:
+            lines.append("- No cached strategic issues provided.")
+    else:
+        lines.append(
+            "Provenance: deterministic canonical offline roadmap defaults "
+            "(zero subprocess, zero network, zero `gh` calls)."
+        )
+        lines.append("")
+        for ms in resolved_milestones:
+            lines.append(f"- `{ms['version']}` (`{ms['status']}`): {ms['epic']}")
+
+    lines.extend(
+        [
+            "",
+            "### Operating Invariants",
+            "",
+            "- **Parallelism Default:** `#unlimited` (`null`) default across all tiers — zero arbitrary slot caps.",
+            "- **Hosted API vs Local Deterministic Tiers:** Hosted `jev-1.16.0` API (`https://api.typesafe.ai`, strictly optional with deterministic offline parity) is separate from `$0` local deterministic tiers (UIA/DXGI/DOM/SmartScripts).",
+            "- **Ghost Hands Hard Privacy Rail:** Private local captures only; public repo contains approved synthetic artwork/SVGs only.",
+        ]
+    )
+
+    return "\n".join(lines).rstrip() + "\n"

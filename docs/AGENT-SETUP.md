@@ -114,6 +114,19 @@ Files stamped by `fractalpus init`:
 - **Capability discovery & bridges (`fractalpus discover`):** Probes agent harnesses, toolchains, and primitive gaps, and exports/checks idempotent cross-harness bridges (`--export-bridges [--harnesses codex,claude,cursor,generic] [--dry-run] [--check]`). See [`CROSS_HARNESS_DISCOVERY.md`](CROSS_HARNESS_DISCOVERY.md).
 - **Helium `eco` defaults:** Default `eco` gear tier routing locks `l1` and `l2` to `gemini-helium-medium` and `l3`, `l3_subagent`, `worker`, and `subagent` to `gemini-helium-low`.
 
+<!-- FRACTALPUS:AUTOGEN:START -->
+> **Live Release Summary (`v3.3.0` — Auto-Synced):**
+> - **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`) — zero arbitrary slot caps; bounded only by disjoint file ownership and physical backpressure.
+> - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
+> - **Verified Surface Parity:** `59` top-level `fractalpus` CLI commands · `5` PCP levels × `9` core PCP roles · `17` bundled skills · `64` scripts.
+> - **Latest Highlights (`v3.3.0` from `CHANGELOG.md`):**
+>   - **Sleep Consolidation & Living Brain Engine (`#1696`, `41fe18e`, `#1668/#1670-#1673`):** Shipped auto-graveyard antibody injection, cognitive-trace to `$0` SmartScript mining, GEPA evolving specialization…
+>   - **Always-On CI Invariants & Bus/Hook Hardening (`#1716`, `7a5ae82`, `#1682/#1663/#1679/#1685/#1686`):** Pinned always-on CI invariants in `fast-gate-static`, shipped the `<9s` parallel `pre-pr-verify` `$0`…
+>   - **Auto-CUL Visual PR Gate, Sub-200ms Hosted Jev Triage & Light-Mode SVG Polish (`#1713`, `e629398`, `#1683/#1689-#1691`):** Shipped Auto-CUL Visual PR Gate, sub-200ms hosted Jev System-1…
+>   - **Frontier RepoGraph Co-Change Wave Planner & Speculative Patch Tournament (`#1717`, `b2df265`, `#1692/#1694/#1695`):** Shipped the RepoGraph Co-Change Disjoint Wave Planner (`464ms`, `0` overlaps) and…
+> - **Single-Source Sync Gate:** `python -B scripts/sync_living_docs.py --write` (deterministic, offline-safe CI parity check).
+<!-- FRACTALPUS:AUTOGEN:END -->
+
 ### What Shipped in `v3.3.0` ("Wave 6 Sleep Consolidation, Always-On Static Gates, Auto-CUL Visual Gate, RepoGraph Wave Planner & Crucible Cures")
 
 7 merged Wave 6 PRs (`0080b11..4988358`, `65 files changed, +29,611 / -962`):
@@ -276,12 +289,12 @@ Key nested v3 surfaces:
 | `fractalpus smartscripts` | `[args...]` | SmartScript catalog and lifecycle |
 | `fractalpus specialization` | `[select\|propose\|eval\|scorecard]` | Agent specialization selection & scorecards |
 | `fractalpus stigmergy` | `[args...]` | Stigmergic coordination compiler |
-| `fractalpus v3-doctor` | `[--json]` | v3.0.0 health and readiness diagnostics |
-| `fractalpus v3-status` | `[--json]` | v3.0.0 concise status summary |
+| `fractalpus v3-doctor` | `[--json]` | v3.3.0 health and readiness diagnostics |
+| `fractalpus v3-status` | `[--json]` | v3.3.0 concise status summary |
 
 > **Merge-train crosscheck:** `fractalpus train run --branches feature-a feature-b --crosscheck [--crosscheck-policy {advisory,gate,gate_p0}] [--crosscheck-cmd <cmd>]` runs the 4-variant behavioral crosscheck during train execution (`--branches` is required; defaults to enabled with `gate_p0` for 2+ branches, `advisory` otherwise) and attaches `crosscheck_result` to the receipt (see [`docs/wave11_cli.md`](wave11_cli.md)).
 
-### Fleet Lifecycle & Upgrade (`v2.3.0`)
+### Fleet Lifecycle & Upgrade (`v3.3.0`)
 
 See [`UPGRADING.md`](UPGRADING.md) or invoke `/upgrade` ([`skills/upgrade/SKILL.md`](../skills/upgrade/SKILL.md)) for full upgrade & `SessionStart` auto-sync details.
 
@@ -360,9 +373,9 @@ fractalpus board close --repo owner/name --issue <M> --comment "Merged in #<PR> 
 
 ---
 
-## 5. Strict 4-Tier Topology, 5×9 PCP Matrix & 15 Bundled Skills
+## 5. Strict 4-Tier Topology, 5×9 PCP Matrix & 17 Bundled Skills
 
-Fractalpus `v2.3.0` enforces the **strict 4-tier architecture** (`l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`):
+Fractalpus `v3.3.0` enforces the **strict 4-tier architecture** (`l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`):
 
 ```text
 L0 (org_bus:L1) -> L1 (org_bus:L2) -> L2 (org_bus:L3) -> Top-Level Mode A L3 -> Native /swarm Atomic Subagents
@@ -378,7 +391,7 @@ L0 (org_bus:L1) -> L1 (org_bus:L2) -> L2 (org_bus:L3) -> Top-Level Mode A L3 -> 
 - **5 PCP Levels:** `l0`, `l1`, `l2`, `l3`, `worker`
 - **9 PCP Roles:** `architect`, `builder`, `chief_of_staff`, `coordinator`, `integrator`, `mutation_verifier`, `researcher`, `skeptic`, `verifier`
 
-### 16 Bundled Skills (`skills/*/SKILL.md`)
+### 17 Bundled Skills (`skills/*/SKILL.md`)
 
 - **Core Orchestration & Tiers:** `init-org`, `upgrade`, `l0`, `l1`, `l2`, `l3`, `chief-of-staff`, `/ops-delegate`
 - **Planning, Board & Recovery:** `research-plan`, `gh-board`, `pcp`, `shift-handoff`, `rsi-loop`
@@ -445,13 +458,14 @@ Controls the strict 4-tier fan-out contract enforced by `hooks/fractal_topology_
 | `enforce_topology_hook` | `boolean` | `true` | Master toggle for `hooks/fractal_topology_guard.py` |
 | `forbid_direct_code_edits_at` | `string[]` | `["L0", "L1"]` | Levels prohibited from editing source code directly |
 | `allowed_coordinator_edit_globs` | `string[]` | `[".ops/**", "**/SHIFT_HANDOFF.*", "**/deliverable.md", "**/DONE.json", "**/*_brief.md"]` | Orchestration metadata globs coordinators may write |
-| `max_parallel_l1` | `integer \| null` | `null` | Uncapped by default (`null` / `0` = unlimited, physics-bounded by disjoint `--owned-glob` slices and host/budget backpressure); set a positive integer to enforce a custom cap |
-| `max_parallel_l2_per_l1` | `integer \| null` | `null` | Uncapped by default (`null` / `0` = unlimited); set a positive integer to cap concurrent L2 sub-branches per L1 arm |
-| `max_workers_per_l2` | `integer \| null` | `null` | Uncapped by default (`null` / `0` = unlimited); set a positive integer to cap concurrent worker slices per L2 branch |
-| `max_parallel_l3_per_l2` | `integer \| null` | `null` | Uncapped by default (`null` / `0` = unlimited); set a positive integer to cap concurrent Mode A `L3` conversations per `L2` |
-| `max_subagents_per_l3` | `integer \| null` | `null` | Uncapped by default (`null` / `0` = unlimited); set a positive integer to cap concurrent Mode B atomic subagents per `L3` |
+| `max_parallel_l1` | `integer \| null` | `null` | `#unlimited` default (`null` / `0` = unlimited, zero arbitrary slot caps; physics-bounded by disjoint `--owned-glob` slices and host/budget backpressure); set a positive integer to enforce a custom cap |
+| `max_parallel_l2_per_l1` | `integer \| null` | `null` | `#unlimited` default (`null` / `0` = unlimited); set a positive integer to cap concurrent L2 sub-branches per L1 arm |
+| `max_workers_per_l2` | `integer \| null` | `null` | `#unlimited` default (`null` / `0` = unlimited); set a positive integer to cap concurrent worker slices per L2 branch |
+| `max_parallel_l3_per_l2` | `integer \| null` | `null` | `#unlimited` default (`null` / `0` = unlimited); set a positive integer to cap concurrent Mode A `L3` conversations per `L2` |
+| `max_subagents_per_l3` | `integer \| null` | `null` | `#unlimited` default (`null` / `0` = unlimited); set a positive integer to cap concurrent Mode B atomic subagents per `L3` |
 | `l2_direct_edit_soft_limit` | `integer` | `0` | Direct-edit threshold before `L2 -> L3` strict enforcement triggers |
 | `l2_enforce_mode` | `string` | `"strict"` | `L2 -> L3` enforcement mode (`"strict"` default since `v1.4.0`; `"nudge"` supported as override) |
+| `sniper_max_files` *(under `adaptive_topology`)* | `integer` | `10` | Maximum disjoint file count eligible for the 1-hop sniper fast path (`fractalpus bus launch-sniper`) |
 
 ### `shift_budgets`
 
@@ -484,11 +498,11 @@ Controls the strict 4-tier fan-out contract enforced by `hooks/fractal_topology_
 
 | Section | Key Fields & Defaults |
 | :--- | :--- |
-| `planning` | `enabled` (`true`), `auto_research_before_plan` (`true`), `require_issue_plan` (`false`), `default_max_l2_per_l1` (`6`) |
+| `planning` | `enabled` (`true`), `auto_research_before_plan` (`true`), `require_issue_plan` (`false`), `default_max_l2_per_l1` (`null`, `#unlimited` default) |
 | `routing` | `mode` (`"balanced"` \| `"budget-fast"` \| `"frontier-heavy"`), `allow_fallback` (`true`), `respect_role_overrides` (`true`) |
 | `chief_of_staff` | `enabled` (`true`), `role` (`"chief_of_staff"`), `default_model_tier` (`"worker"`), `allow_at_levels` (`["L0", "L1", "L2", "L3"]`) |
 
-### Control Plane & Runtime Config Sections (Live in `v2.3.0`)
+### Control Plane & Runtime Config Sections (Live in `v3.3.0`)
 
 All six configuration sections below are schema-validated in `fractalpus.config.json` / `fractalpus.config.schema.json` and backed by live bundled modules in `scripts/` (`org_bus_supervisor.py`, `graveyard_graph.py`, `merge_train.py`, `routing_bandit.py`, `rsi_propose.py`, `org_vitals.py`, `ci_router.py`) and native CLI commands (`fractalpus top`, `fractalpus train`, `fractalpus crosscheck`, `fractalpus cul`, `fractalpus gear`, `fractalpus vitals`, `fractalpus watch`).
 

@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.3.0] - 2026-12-25
+
+Minor release **Fractalpus v3.3.0** (Wave 6 — Sleep Consolidation, Always-On Static Gates, Auto-CUL Visual PR Gate, RepoGraph Co-Change Wave Planner, Crucible Bug Eradication & Thread-Safe Sibling Loading; 7 merged PRs since `v3.2.0` @ `0080b119dfa3d968135156b41ce67c4180f11cd3` -> `49883581aef3782cace0b754caf20cbfa1ecc7c7`: `65 files changed, +29,611 / -962` lines).
+
+### Added, Changed & Fixed (Wave 6)
+- **Sleep Consolidation & Living Brain Engine (`#1696`, `41fe18e`, `#1668/#1670-#1673`):** Shipped auto-graveyard antibody injection, cognitive-trace to `$0` SmartScript mining, GEPA evolving specialization overlays, watch/shift compaction, and post-release sleep consolidation.
+- **Always-On CI Invariants & Bus/Hook Hardening (`#1716`, `7a5ae82`, `#1682/#1663/#1679/#1685/#1686`):** Pinned always-on CI invariants in `fast-gate-static`, shipped the `<9s` parallel `pre-pr-verify` `$0` SmartScript, cured the `#1663` bus watch leak, fixed `#1679` Mode A L3 sync, and hardened CoS and RED rotation guard ergonomics.
+- **Auto-CUL Visual PR Gate, Sub-200ms Hosted Jev Triage & Light-Mode SVG Polish (`#1713`, `e629398`, `#1683/#1689-#1691`):** Shipped Auto-CUL Visual PR Gate, sub-200ms hosted Jev System-1 (`https://api.typesafe.ai`, `jev-1.16.0`) pre-PR triage, and museum-grade Light-Mode SVG polish across `assets/`.
+- **Frontier RepoGraph Co-Change Wave Planner & Speculative Patch Tournament (`#1717`, `b2df265`, `#1692/#1694/#1695`):** Shipped the RepoGraph Co-Change Disjoint Wave Planner (`464ms`, `0` overlaps) and Box-A/Box-Z Speculative Patch Tournament (`6.43x` speedup).
+- **Wave 6-4 Crucible Bug Eradication & Live Cost Telemetry (`#1719`, `8571a1f`, `#1684/#1675-#1678/#1680`):** Fixed linked-worktree `.ops/` inheritance (`#1675`), CRLF SmartScripts integrity (`#1676`), `memory_rollup` tiny-cap & proxy (`#1677`), nested polyglot detection & wheel-safe `worktree_gc` (`#1678`), `gh_board` CLI polish (`#1680`), and truthful hosted Jev API `cost_usd_est` summation plus `$0` SmartScripts telemetry in `fractalpus/status_reader.py`.
+- **Static Bare-Import Gate & Hosted Jev Wording Hygiene (`#1744`, `b5ca362`, `#1739`):** Pinned `tests/test_no_bare_scripts_import.py` into always-on `fast-gate-static` and `pre-pr-verify` SmartScript, and scrubbed legacy offline/in-process Jev phrasing across `scripts/org_vitals.py`, `docs/JEV-SETUP.md`, `docs/JEV-SYSTEM1-ROUTER.md`, and `assets/fractalpus-cul-animated.svg`.
+- **Thread-Safe Parallel Sibling Module Loader (`#1752`, `4988358`, `#1748`):** Added a process-wide per-key `threading.RLock` registry in `scripts/_sibling_loader.py`, eliminating the parallel `sys.modules` partial-initialization race in `capabilities --verify-live` and raising `SingularityArena` Domain 1 pass rate from `0.800 -> 1.000` (`13/13 = 100%`).
+
+### Verified Fast Delta Gate & `SingularityArena` Receipts (`4988358`)
+- **Fast Delta Gate (`14/14 PASS` in `74.38s` on `4988358`):** `borax_stub_audit --strict` `113/113 WIRED_LIVE` (`0` alarms), `anti_theater_guard --strict` `0` findings, `check_public_hygiene` `1,072` files / `0` findings / `doc_sync_ok=true`, `immutable_rails --self-check` `32/32` PASS, all 5 regression NCs PASS, `clean_room_acceptance --strict-release-gate --live` `39.81s`, `capabilities --verify-live` `1900.1ms` (internal `1229.32ms`, `17 LIVE + 6 UNIT`, `0 FAILED`), `status` `237.86ms`, hosted Jev API (`jev-1.16.0`) text `153.43ms` / vision `183.66ms` (`matches_raw_bytes=true`), live `cul_cli.exe` `16.72ms`.
+- **Live `SingularityArena` (`v3.2.0 -> 4988358`):** `PASS` (`exit 0`, `e-value: 0.5`), Aggregate `0.923 -> 1.000` (`13/13`), Domain 1 `0.800 -> 1.000` (`0.99x`), `d2_memory_rollup_rps` `1742.56 -> 2160.27 rec/s` (`+24%`), Domain 3 `0.92x`, `0` Visual FP/FN.
+
 ## [3.2.0] - 2026-12-25
 
 Minor release **Fractalpus v3.2.0** (Wave 5 + README Mega Overhaul, 8 merged PRs since `v3.1.0` @ `917d9c4ef4e114f6685f1eb17656d1caf23174c1` -> `572799f0ad9c0824a3f4689a3436fb68ad48ad8f`: `90 files changed, +29,652 / -3,233` lines).
@@ -751,7 +768,8 @@ Initial public MIT release of **Fractalpus** (*Octopus fractalis agenticus*), a 
   - Zero-dependency `pyproject.toml` packaging and MIT `LICENSE`.
   - Unit test suite in `tests/test_fractalpus_config_and_cli.py`.
 
-[Unreleased]: https://github.com/josh-p-dev/Fractalpus/compare/v3.2.0...HEAD
+[Unreleased]: https://github.com/josh-p-dev/Fractalpus/compare/v3.3.0...HEAD
+[3.3.0]: https://github.com/josh-p-dev/Fractalpus/compare/v3.2.0...v3.3.0
 [3.2.0]: https://github.com/josh-p-dev/Fractalpus/compare/v3.1.0...v3.2.0
 [3.1.0]: https://github.com/josh-p-dev/Fractalpus/compare/v3.0.0...v3.1.0
 [3.0.0]: https://github.com/josh-p-dev/Fractalpus/compare/v2.16.0...v3.0.0

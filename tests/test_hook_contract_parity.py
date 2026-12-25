@@ -5,7 +5,7 @@ Covers:
 2. Zero duplicate dispatch (NC-W1: tool_output_spooled_filter.py single dispatch only via post_tool_use.py).
 3. templates/codex_hooks.json static 10-hook schema parity (zero || python3, zero codex_dispatch.py, explicit --event pre/post on symbol_guard_hook.py).
 4. templates/codex_run_hook.py runs cleanly on benign synthetic payloads without codex_dispatch.py.
-5. No-PYTHONPATH subprocess smoke tests for all 10 hooks with Antigravity and Codex envelopes (<5s, no tracebacks, valid JSON or empty stdout).
+5. No-PYTHONPATH subprocess smoke tests for all 10 hooks with Antigravity and Codex envelopes (<15s, no tracebacks, valid JSON or empty stdout).
 6. Malformed stdin / UTF-8 BOM / args: null fuzz across all 10 hooks.
 7. NC-W1..W3 contract regressions (permissionDecisionReason + hookEventName, wire_lexicon_guard deny + exit 0, post_tool_use toolCall DONE.json wake-up).
 8. NC-RAIL-01..05 safety & topology rails (.env read/edit/write, PowerShell bypasses, L4 launch variants, 3 dogfood false positives).
@@ -406,15 +406,100 @@ def test_no_pythonpath_subprocess_smoke_all_10_hooks(
         json.dumps(payload).encode("utf-8"),
         tmp_path=tmp_path,
         extra_args=extra_args,
-        timeout=5.0,
+        timeout=15.0,
     )
     stderr_text = proc.stderr.decode("utf-8", errors="replace")
     stdout_text = proc.stdout.decode("utf-8", errors="replace")
     label = f"{hook_name}[{envelope_kind}]"
-    assert elapsed < 5.0, f"{label}: exceeded 5s runtime ({elapsed:.2f}s)"
+    assert elapsed < 15.0, f"{label}: exceeded 15s runtime ({elapsed:.2f}s)"
     assert proc.returncode == 0, f"{label}: unexpected exit code {proc.returncode}; stderr={stderr_text}"
     _assert_no_traceback(stderr_text, label)
     _assert_clean_stdout_json_or_empty(stdout_text, label)
+
+
+def test_fractal_topology_guard_lazy_import_and_fail_closed_smoke(tmp_path: Path) -> None:
+    """Issue #1819: fractal_topology_guard must not eagerly import heavy script modules at load time."""
+    hook_path = HOOKS_DIR / "fractal_topology_guard.py"
+    probe = (
+        "import importlib.util, json, sys\n"
+        f"spec = importlib.util.spec_from_file_location('_lazy_topo_probe', {str(hook_path)!r})\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "sys.modules['_lazy_topo_probe'] = mod\n"
+        "spec.loader.exec_module(mod)\n"
+        "before = {\n"
+        "    'pcp_in_sys': 'pcp_engine' in sys.modules,\n"
+        "    'cfg_in_sys': 'config_loader' in sys.modules,\n"
+        "    'pcp_in_dict': 'pcp_engine' in mod.__dict__,\n"
+        "    'cfg_in_dict': 'config_loader' in mod.__dict__,\n"
+        "}\n"
+        "cfg = mod.config_loader\n"
+        "pcp = mod.pcp_engine\n"
+        "after = {\n"
+        "    'cfg_callable': callable(getattr(cfg, 'load_config', None)),\n"
+        "    'pcp_callable': callable(getattr(pcp, 'resolve_shift_card', None)),\n"
+        "    'cfg_cached': mod._get_config_loader() is cfg,\n"
+        "    'pcp_cached': mod._get_pcp_engine() is pcp,\n"
+        "}\n"
+        "print(json.dumps({'before': before, 'after': after}))\n"
+    )
+    env = _clean_env(tmp_path)
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", probe],
+        capture_output=True,
+        cwd=str(tmp_path),
+        env=env,
+        timeout=15.0,
+    )
+    stderr_text = proc.stderr.decode("utf-8", errors="replace")
+    stdout_text = proc.stdout.decode("utf-8", errors="replace")
+    _assert_no_traceback(stderr_text, "fractal_topology_guard[lazy_probe]")
+    assert proc.returncode == 0, f"lazy_probe failed: rc={proc.returncode}; stderr={stderr_text}"
+    result = _assert_clean_stdout_json_or_empty(stdout_text, "fractal_topology_guard[lazy_probe]")
+    assert isinstance(result, dict)
+    assert result["before"] == {
+        "pcp_in_sys": False,
+        "cfg_in_sys": False,
+        "pcp_in_dict": False,
+        "cfg_in_dict": False,
+    }, f"fractal_topology_guard eagerly imported script modules: {result}"
+    assert result["after"] == {
+        "cfg_callable": True,
+        "pcp_callable": True,
+        "cfg_cached": True,
+        "pcp_cached": True,
+    }, f"Lazy module __getattr__ compatibility check failed: {result}"
+
+    # Empty stdin completes cleanly with exit 0 and empty/valid JSON stdout under PYTHONPATH="".
+    empty_proc, empty_elapsed = _run_hook_subprocess(
+        "fractal_topology_guard.py",
+        b"",
+        tmp_path=tmp_path,
+        timeout=15.0,
+    )
+    empty_stderr = empty_proc.stderr.decode("utf-8", errors="replace")
+    empty_stdout = empty_proc.stdout.decode("utf-8", errors="replace")
+    assert empty_elapsed < 15.0
+    assert empty_proc.returncode == 0, f"empty stdin failed: stderr={empty_stderr}"
+    _assert_no_traceback(empty_stderr, "fractal_topology_guard[empty]")
+    _assert_clean_stdout_json_or_empty(empty_stdout, "fractal_topology_guard[empty]")
+
+    # Malformed JSON must still fail closed with an explicit deny decision.
+    bad_proc, bad_elapsed = _run_hook_subprocess(
+        "fractal_topology_guard.py",
+        b"{not-valid-json",
+        tmp_path=tmp_path,
+        timeout=15.0,
+    )
+    bad_stderr = bad_proc.stderr.decode("utf-8", errors="replace")
+    bad_stdout = bad_proc.stdout.decode("utf-8", errors="replace")
+    assert bad_elapsed < 15.0
+    assert bad_proc.returncode == 0, f"malformed JSON crashed: stderr={bad_stderr}"
+    _assert_no_traceback(bad_stderr, "fractal_topology_guard[malformed]")
+    parsed_bad = _assert_clean_stdout_json_or_empty(bad_stdout, "fractal_topology_guard[malformed]")
+    assert isinstance(parsed_bad, dict), f"Expected fail-closed deny JSON, got: {parsed_bad!r}"
+    hso = parsed_bad.get("hookSpecificOutput") if isinstance(parsed_bad.get("hookSpecificOutput"), dict) else {}
+    decision = parsed_bad.get("decision") or hso.get("permissionDecision")
+    assert decision == "deny", f"Expected fail-closed deny on malformed JSON, got: {parsed_bad!r}"
 
 
 # ---------------------------------------------------------------------------

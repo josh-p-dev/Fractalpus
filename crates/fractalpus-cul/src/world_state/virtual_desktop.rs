@@ -1,10 +1,13 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
+use std::str::FromStr;
 use std::sync::{Arc, RwLock};
 
+use serde::{Deserialize, Serialize};
+
 /// Identifier for a virtual desktop or isolated display space.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct DesktopId(String);
 
 impl DesktopId {
@@ -38,7 +41,7 @@ impl From<String> for DesktopId {
 }
 
 /// Rectangular screen bounds in virtual desktop coordinates.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ScreenBounds {
     pub x: i32,
     pub y: i32,
@@ -575,7 +578,7 @@ impl VirtualDesktopProbe {
 }
 
 /// Time-bounded Reason+Expiry lease policy required for isolated virtual desktops.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopLeasePolicy {
     pub reason: String,
     pub issued_at_ms: u64,
@@ -614,6 +617,184 @@ impl DesktopLeasePolicy {
     pub fn remaining_ms(&self, now_ms: u64) -> u64 {
         self.expires_at_ms.saturating_sub(now_ms)
     }
+}
+
+/// Execution tier for virtual desktop automation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopTier {
+    IsolatedHdesk,
+    WatchableOsDesktop,
+    ForegroundCopilot,
+}
+
+impl DesktopTier {
+    /// Returns the canonical snake_case identifier for this tier.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::IsolatedHdesk => "isolated_hdesk",
+            Self::WatchableOsDesktop => "watchable_os_desktop",
+            Self::ForegroundCopilot => "foreground_copilot",
+        }
+    }
+}
+
+impl fmt::Display for DesktopTier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for DesktopTier {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "isolated_hdesk" | "isolated" | "hdesk" | "tier1" => Ok(Self::IsolatedHdesk),
+            "watchable_os_desktop" | "watchable" | "tier2" => Ok(Self::WatchableOsDesktop),
+            "foreground_copilot" | "foreground" | "copilot" | "tier3" => Ok(Self::ForegroundCopilot),
+            other => Err(format!("unknown desktop tier: {other:?}")),
+        }
+    }
+}
+
+/// Default timeout in milliseconds when waiting for a spawned window to appear.
+pub const DEFAULT_WAIT_FOR_WINDOW_MS: u64 = 5_000;
+
+fn default_wait_for_window_ms() -> u64 {
+    DEFAULT_WAIT_FOR_WINDOW_MS
+}
+
+/// Specification for launching an application on a virtual desktop.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnAppSpec {
+    pub executable: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub working_dir: Option<String>,
+    #[serde(default = "default_wait_for_window_ms")]
+    pub wait_for_window_ms: u64,
+}
+
+impl SpawnAppSpec {
+    /// Creates a new `SpawnAppSpec` with default arguments, no working directory,
+    /// and `DEFAULT_WAIT_FOR_WINDOW_MS`.
+    pub fn new(executable: impl Into<String>) -> Self {
+        Self {
+            executable: executable.into(),
+            args: Vec::new(),
+            working_dir: None,
+            wait_for_window_ms: DEFAULT_WAIT_FOR_WINDOW_MS,
+        }
+    }
+
+    /// Replaces the command-line arguments.
+    pub fn with_args(mut self, args: Vec<String>) -> Self {
+        self.args = args;
+        self
+    }
+
+    /// Sets the working directory for the launched process.
+    pub fn with_working_dir(mut self, dir: impl Into<String>) -> Self {
+        self.working_dir = Some(dir.into());
+        self
+    }
+
+    /// Overrides the window-appearance timeout in milliseconds.
+    pub fn with_wait_for_window_ms(mut self, ms: u64) -> Self {
+        self.wait_for_window_ms = ms;
+        self
+    }
+}
+
+/// Metadata describing a top-level window discovered on a desktop.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopWindowInfo {
+    pub hwnd: u64,
+    pub pid: u32,
+    pub title: String,
+    pub class_name: String,
+    pub visible: bool,
+    pub bounds: ScreenBounds,
+}
+
+/// Watchability diagnostics for a Tier-2 OS virtual desktop window.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchableDesktopInfo {
+    pub supported: bool,
+    pub available_via: String,
+    pub window_desktop_guid: Option<String>,
+    pub on_current_desktop: bool,
+    pub watch_shortcut_forward: String,
+    pub watch_shortcut_back: String,
+    pub note: Option<String>,
+}
+
+/// Summary of an HWND-scoped pixel capture.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopCaptureSummary {
+    pub hwnd: u64,
+    pub width: u32,
+    pub height: u32,
+    pub pixel_hash: String,
+    pub byte_len: usize,
+    pub backend: String,
+    pub non_zero_pixels: usize,
+}
+
+/// Summary of a UI Automation element discovered in a window tree.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiaElementSummary {
+    pub name: String,
+    pub automation_id: String,
+    pub control_type: String,
+    pub hwnd: u64,
+}
+
+/// Capability report across all virtual desktop tiers on the current host.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopMatrixCapabilities {
+    pub os: String,
+    pub windows_live: bool,
+    pub tier1_isolated_hdesk: bool,
+    pub tier2_watchable_os_desktop: bool,
+    pub tier3_foreground_copilot: bool,
+    pub uia_available: bool,
+    pub notes: Vec<String>,
+}
+
+/// Formats and sanitizes a lease identifier into an isolated Win32 desktop name
+/// of the form `fractalpus_hd_<sanitized>`.
+pub fn format_isolated_desktop_name(lease_id: &str) -> Result<String, SurfaceError> {
+    if lease_id.trim().is_empty() {
+        return Err(SurfaceError::EmptyIdentifier("lease_id"));
+    }
+
+    let mut sanitized = String::with_capacity(lease_id.len().min(48));
+    let mut prev_underscore = false;
+    for ch in lease_id.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' {
+            sanitized.push(ch);
+            prev_underscore = false;
+        } else if !prev_underscore {
+            sanitized.push('_');
+            prev_underscore = true;
+        }
+    }
+
+    let trimmed = sanitized.trim_matches(|c| c == '_' || c == '-');
+    let truncated = if trimmed.len() > 48 {
+        trimmed[..48].trim_end_matches(|c| c == '_' || c == '-')
+    } else {
+        trimmed
+    };
+
+    if !truncated.chars().any(|c| c.is_ascii_alphanumeric()) {
+        return Err(SurfaceError::EmptyIdentifier("lease_id"));
+    }
+
+    Ok(format!("fractalpus_hd_{truncated}"))
 }
 
 #[cfg(test)]
@@ -660,5 +841,78 @@ mod tests {
         assert!(!lease.is_expired(u64::MAX - 1));
         assert!(lease.is_expired(u64::MAX));
         assert_eq!(lease.remaining_ms(u64::MAX - 5), 5);
+    }
+
+    #[test]
+    fn desktop_tier_display_parse_and_serde() {
+        for (input, expected) in [
+            ("isolated_hdesk", DesktopTier::IsolatedHdesk),
+            ("  ISOLATED ", DesktopTier::IsolatedHdesk),
+            ("hdesk", DesktopTier::IsolatedHdesk),
+            ("Tier1", DesktopTier::IsolatedHdesk),
+            ("watchable_os_desktop", DesktopTier::WatchableOsDesktop),
+            ("watchable", DesktopTier::WatchableOsDesktop),
+            ("tier2", DesktopTier::WatchableOsDesktop),
+            ("foreground_copilot", DesktopTier::ForegroundCopilot),
+            ("foreground", DesktopTier::ForegroundCopilot),
+            ("copilot", DesktopTier::ForegroundCopilot),
+            ("tier3", DesktopTier::ForegroundCopilot),
+        ] {
+            assert_eq!(input.parse::<DesktopTier>().unwrap(), expected);
+        }
+        assert!("invalid".parse::<DesktopTier>().is_err());
+
+        for tier in [
+            DesktopTier::IsolatedHdesk,
+            DesktopTier::WatchableOsDesktop,
+            DesktopTier::ForegroundCopilot,
+        ] {
+            assert_eq!(tier.to_string(), tier.as_str());
+            let json = serde_json::to_string(&tier).unwrap();
+            assert_eq!(json, format!("\"{}\"", tier.as_str()));
+            assert_eq!(serde_json::from_str::<DesktopTier>(&json).unwrap(), tier);
+        }
+    }
+
+    #[test]
+    fn format_isolated_desktop_name_sanitizes_and_rejects_empty() {
+        assert_eq!(
+            format_isolated_desktop_name("  "),
+            Err(SurfaceError::EmptyIdentifier("lease_id"))
+        );
+        assert_eq!(
+            format_isolated_desktop_name("///___---   "),
+            Err(SurfaceError::EmptyIdentifier("lease_id"))
+        );
+        assert_eq!(
+            format_isolated_desktop_name("alpha\\beta/gamma: delta-1"),
+            Ok("fractalpus_hd_alpha_beta_gamma_delta-1".to_string())
+        );
+        assert_eq!(
+            format_isolated_desktop_name("___lead--mid\0end___"),
+            Ok("fractalpus_hd_lead--mid_end".to_string())
+        );
+        let long = "a".repeat(60);
+        assert_eq!(
+            format_isolated_desktop_name(&long).unwrap(),
+            format!("fractalpus_hd_{}", "a".repeat(48))
+        );
+    }
+
+    #[test]
+    fn spawn_app_spec_builders_and_serde_defaults() {
+        let spec: SpawnAppSpec = serde_json::from_str(r#"{"executable":"notepad.exe"}"#).unwrap();
+        assert_eq!(spec.executable, "notepad.exe");
+        assert!(spec.args.is_empty());
+        assert_eq!(spec.working_dir, None);
+        assert_eq!(spec.wait_for_window_ms, DEFAULT_WAIT_FOR_WINDOW_MS);
+
+        let built = SpawnAppSpec::new("cmd.exe")
+            .with_args(vec!["/c".into(), "echo".into()])
+            .with_working_dir("C:\\temp")
+            .with_wait_for_window_ms(1234);
+        assert_eq!(built.args, vec!["/c", "echo"]);
+        assert_eq!(built.working_dir.as_deref(), Some("C:\\temp"));
+        assert_eq!(built.wait_for_window_ms, 1234);
     }
 }

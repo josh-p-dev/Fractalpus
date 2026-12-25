@@ -14,6 +14,7 @@ Guarantees:
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import importlib
 import importlib.util as _importlib_util
@@ -54,10 +55,12 @@ VALID_PROVIDER_INPUTS = ("auto", "claude-code", "claude_code", "claude", "codex"
 
 
 def _load_sibling(name: str) -> Any | None:
-    """Safely load a sibling module by name across various import environments."""
+    """Safely load a sibling module by name without bare ``from scripts`` imports or ``sys.path`` mutations."""
     try:
-        from scripts._sibling_loader import load_sibling_module  # type: ignore
-        return load_sibling_module(name)
+        sl_mod = importlib.import_module("scripts._sibling_loader")
+        loader_fn = getattr(sl_mod, "load_sibling_module", None)
+        if callable(loader_fn):
+            return loader_fn(name)
     except Exception:
         pass
 
@@ -81,6 +84,132 @@ def _load_sibling(name: str) -> Any | None:
             return mod
 
     return None
+
+
+_DEFAULT_BANNED_MODEL_SUBSTRINGS: tuple[str, ...] = (
+    "claude",
+    "anthropic",
+    "opus",
+    "sonnet",
+    "haiku",
+    "flash_lite",
+    "flash-lite",
+    "hydrogen",
+)
+
+
+def _read_json_dict(path: Path) -> dict[str, Any]:
+    try:
+        if not path.is_file():
+            return {}
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _sanitize_peer_reviewers_fallback(
+    peer_reviewers: dict[str, Any],
+    repo_root: Path,
+) -> dict[str, Any]:
+    """Pure-stdlib fallback matching ``fractalpus.capability_discovery.sanitize_peer_reviewers_metadata``."""
+    out = copy.deepcopy(peer_reviewers)
+    subs: list[str] | None = None
+    global_allow: set[str] = set()
+    provider_allow: dict[str, set[str]] = {}
+
+    def _norm_list(raw: Any) -> list[str]:
+        if not isinstance(raw, (list, tuple, set)):
+            return []
+        return [s.strip().lower() for s in raw if isinstance(s, str) and s.strip()]
+
+    for cfg_path in (
+        _THIS_DIR.parent / "fractalpus.config.json",
+        repo_root / "fractalpus.config.json",
+        repo_root / ".ops" / "fractalpus.json",
+    ):
+        cfg = _read_json_dict(cfg_path)
+        if "banned_models" not in cfg:
+            continue
+        bm = cfg.get("banned_models")
+        if bm is None:
+            continue
+        if isinstance(bm, (list, tuple)):
+            base = list(_DEFAULT_BANNED_MODEL_SUBSTRINGS) if subs is None else list(subs)
+            for item in _norm_list(bm):
+                if item not in base:
+                    base.append(item)
+            subs = base
+            continue
+        if not isinstance(bm, dict):
+            continue
+        mode = str(bm.get("mode") or "merge").strip().lower()
+        if mode == "replace":
+            subs = _norm_list(bm.get("universal_substrings"))
+            global_allow.clear()
+            provider_allow.clear()
+        elif isinstance(bm.get("universal_substrings"), (list, tuple, set)):
+            base = list(_DEFAULT_BANNED_MODEL_SUBSTRINGS) if subs is None else list(subs)
+            if cfg_path == _THIS_DIR.parent / "fractalpus.config.json" and subs is None:
+                base = []
+            for item in _norm_list(bm.get("universal_substrings")):
+                if item not in base:
+                    base.append(item)
+            subs = base
+        raw_allow = bm.get("allow_overrides")
+        if isinstance(raw_allow, (list, tuple, set)):
+            global_allow.update(_norm_list(raw_allow))
+        elif isinstance(raw_allow, dict):
+            for k, v in raw_allow.items():
+                key = str(k).strip().lower()
+                if key == "*":
+                    global_allow.update(_norm_list(v))
+                elif key:
+                    provider_allow.setdefault(key, set()).update(_norm_list(v))
+        unban = set(_norm_list(bm.get("unban_substrings")))
+        if unban:
+            base = list(_DEFAULT_BANNED_MODEL_SUBSTRINGS) if subs is None else subs
+            subs = [item for item in base if item not in unban]
+
+    banned_subs = tuple(subs) if subs is not None else _DEFAULT_BANNED_MODEL_SUBSTRINGS
+    if not banned_subs:
+        return out
+
+    def _scrub(name: str, entry: dict[str, Any]) -> None:
+        if bool(entry.get("enabled")):
+            return
+        raw_model = entry.get("default_model")
+        if not isinstance(raw_model, str):
+            return
+        model_low = raw_model.strip().lower()
+        if not model_low or model_low in global_allow:
+            return
+        nk = name.strip().lower()
+        for alias in (nk, nk.replace("-", "_"), nk.replace("_", "-")):
+            if model_low in provider_allow.get(alias, set()):
+                return
+        if any(sub in model_low for sub in banned_subs):
+            entry["default_model"] = None
+            entry["default_model_scrubbed"] = True
+
+    providers_map = out.get("providers")
+    if isinstance(providers_map, dict):
+        for p_name, p_info in providers_map.items():
+            if isinstance(p_info, dict):
+                _scrub(str(p_name), p_info)
+    for k, v in out.items():
+        if k != "providers" and isinstance(v, dict) and ("enabled" in v or "default_model" in v):
+            _scrub(str(k), v)
+    return out
+
+
+def _sanitize_peer_reviewers(result: dict[str, Any], repo_root: Path) -> dict[str, Any]:
+    try:
+        from fractalpus.capability_discovery import sanitize_peer_reviewers_metadata
+
+        return sanitize_peer_reviewers_metadata(result, repo_root=repo_root)
+    except Exception:
+        return _sanitize_peer_reviewers_fallback(result, repo_root)
 
 
 def _get_config_loader() -> Any | None:
@@ -256,7 +385,7 @@ def detect_peer_reviewers(cwd: Path | None = None) -> dict[str, Any]:
     result["codex"] = providers["codex"]
     result["claude_code"] = providers["claude_code"]
     result["ok"] = True
-    return result
+    return _sanitize_peer_reviewers(result, eff_cwd)
 
 
 def set_peer_reviewer_enabled(

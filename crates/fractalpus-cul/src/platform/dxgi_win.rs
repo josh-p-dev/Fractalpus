@@ -629,11 +629,76 @@ fn read_window_rect(hwnd: HWND) -> Result<CaptureRectKind, PlatformError> {
     Err(PlatformError::CaptureLost)
 }
 
+/// Capture an HWND directly via `PrintWindow` / GDI `BitBlt` without ever
+/// attempting DXGI Desktop Duplication.
+///
+/// On Windows 11 isolated `HDESK` desktops, `PW_RENDERFULLCONTENT` can yield an
+/// all-zero buffer for some windows; when that happens, a second pass using
+/// classic `PrintWindow(..., PRINT_WINDOW_FLAGS(0))` (with `BitBlt` fallback)
+/// is attempted and returned if it contains any non-zero byte.
+pub fn capture_hwnd_print_window_bgra(
+    hwnd: isize,
+) -> Result<(u32, u32, Vec<u8>, u64), PlatformError> {
+    if hwnd == 0 {
+        return Err(PlatformError::UnknownSurface(format!("{hwnd:#x}")));
+    }
+    let hwnd_val = HWND(hwnd as *mut c_void);
+    if !unsafe { IsWindow(hwnd_val).as_bool() } {
+        return Err(PlatformError::UnknownSurface(format!("{hwnd:#x}")));
+    }
+    if unsafe { IsIconic(hwnd_val).as_bool() } {
+        return Err(PlatformError::BackendUnavailable("hwnd_minimized_or_occluded"));
+    }
+
+    let rect_kind = read_window_rect(hwnd_val)?;
+    let win_rect = rect_kind.rect();
+    let width = (win_rect.right - win_rect.left) as u32;
+    let height = (win_rect.bottom - win_rect.top) as u32;
+    if width == 0 || height == 0 {
+        return Err(PlatformError::CaptureLost);
+    }
+
+    let use_window_dc = matches!(rect_kind, CaptureRectKind::Window(_));
+    let mut pixels = capture_via_print_window_or_bitblt(hwnd_val, width, height, use_window_dc)?;
+    if pixels.iter().all(|&b| b == 0) {
+        if let Ok(fallback) = capture_via_print_window_with_flags(
+            hwnd_val,
+            width,
+            height,
+            use_window_dc,
+            PRINT_WINDOW_FLAGS(0),
+        ) {
+            if fallback.iter().any(|&b| b != 0) {
+                pixels = fallback;
+            }
+        }
+    }
+
+    let hash = fnv1a_64(&pixels);
+    Ok((width, height, pixels, hash))
+}
+
 fn capture_via_print_window_or_bitblt(
     hwnd: HWND,
     width: u32,
     height: u32,
     use_window_dc: bool,
+) -> Result<Vec<u8>, PlatformError> {
+    capture_via_print_window_with_flags(
+        hwnd,
+        width,
+        height,
+        use_window_dc,
+        PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT),
+    )
+}
+
+fn capture_via_print_window_with_flags(
+    hwnd: HWND,
+    width: u32,
+    height: u32,
+    use_window_dc: bool,
+    pw_flags: PRINT_WINDOW_FLAGS,
 ) -> Result<Vec<u8>, PlatformError> {
     let hdc_win: HDC = if use_window_dc {
         unsafe { GetWindowDC(hwnd) }
@@ -663,7 +728,7 @@ fn capture_via_print_window_or_bitblt(
 
     let old_obj = unsafe { SelectObject(hdc_mem, hbmp) };
 
-    let printed = unsafe { PrintWindow(hwnd, hdc_mem, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)) };
+    let printed = unsafe { PrintWindow(hwnd, hdc_mem, pw_flags) };
     if !printed.as_bool() {
         let blt_res = unsafe {
             BitBlt(

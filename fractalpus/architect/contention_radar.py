@@ -69,7 +69,8 @@ TEST_FILE_PATTERNS: tuple[str, ...] = (
 
 # Linear regexes only (no nested quantifiers / catastrophic backtracking).
 _PY_DEF_RE = re.compile(r"^(?:(async\s+def)|def|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b")
-_PY_IMPORT_RE = re.compile(r"^(?:from\s+([A-Za-z0-9_.]+)\s+import|import\s+([A-Za-z0-9_.,\s]+))")
+_PY_IMPORT_RE = re.compile(r"^(?:from\s+([A-Za-z0-9_.]+)\s+import\s+(.*)|import\s+([A-Za-z0-9_.,\s]+))")
+_PY_IMPORTLIB_RE = re.compile(r"""importlib\.import_module\(\s*['"]([A-Za-z0-9_.]+)['"]\s*\)""")
 _PY_DICT_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(?:\s*:[^=]+)?\s*=\s*\{")
 
 _JS_DEF_RE = re.compile(
@@ -156,6 +157,30 @@ def _estimate_end_lines(symbols: list[dict[str, Any]], total_lines: int) -> list
     return symbols
 
 
+def _add_py_from_names(imports: set[str], pkg: str, names_fragment: str) -> None:
+    cleaned = names_fragment.split("#", 1)[0].replace("(", " ").replace(")", " ")
+    for raw_item in cleaned.split(","):
+        item = raw_item.strip()
+        if not item or item == "*":
+            continue
+        name = item.split()[0].rstrip("\\")
+        if not name or name == "*" or not name.isidentifier():
+            continue
+        if pkg:
+            imports.add(f"{pkg}.{name}")
+        imports.add(name)
+
+
+def _add_py_importlib_matches(imports: set[str], line: str) -> None:
+    if "importlib.import_module" not in line:
+        return
+    for mm in _PY_IMPORTLIB_RE.finditer(line):
+        mod = mm.group(1).lstrip(".")
+        if mod:
+            imports.add(mod)
+            imports.add(mod.split(".")[-1])
+
+
 def _analyze_python(text: str, lines: list[str]) -> tuple[list[dict[str, Any]], int, set[str], bool]:
     symbols: list[dict[str, Any]] = []
     imports: set[str] = set()
@@ -167,9 +192,21 @@ def _analyze_python(text: str, lines: list[str]) -> tuple[list[dict[str, Any]], 
     in_dict = False
     dict_is_dispatch_name = False
     dict_entries = 0
+    # Multiline parenthesized `from <pkg> import (...)` tracking.
+    from_import_pkg: str | None = None
 
     for idx, line in enumerate(lines, start=1):
         if not line:
+            continue
+
+        if from_import_pkg is not None:
+            stripped_imp = line.lstrip()
+            if not stripped_imp or stripped_imp[0] == "#":
+                continue
+            code_part = stripped_imp.split("#", 1)[0]
+            _add_py_from_names(imports, from_import_pkg, code_part)
+            if ")" in code_part:
+                from_import_pkg = None
             continue
 
         ch0 = line[0]
@@ -177,6 +214,7 @@ def _analyze_python(text: str, lines: list[str]) -> tuple[list[dict[str, Any]], 
             stripped = line.lstrip()
             if not stripped or stripped[0] == "#":
                 continue
+            _add_py_importlib_matches(imports, stripped)
             if stripped.startswith(("elif ", "switch ")) or (
                 stripped.startswith("case ") and ":" in stripped
             ):
@@ -190,6 +228,8 @@ def _analyze_python(text: str, lines: list[str]) -> tuple[list[dict[str, Any]], 
 
         if ch0 == "#":
             continue
+
+        _add_py_importlib_matches(imports, line)
 
         if in_dict:
             if ch0 == "}":
@@ -229,8 +269,12 @@ def _analyze_python(text: str, lines: list[str]) -> tuple[list[dict[str, Any]], 
                     if mod:
                         imports.add(mod)
                         imports.add(mod.split(".")[0])
+                    names_part = (im.group(2) or "").split("#", 1)[0]
+                    _add_py_from_names(imports, mod, names_part)
+                    if "(" in names_part and ")" not in names_part:
+                        from_import_pkg = mod
                 else:
-                    for part in im.group(2).split(","):
+                    for part in im.group(3).split(","):
                         mod = part.strip().split(" ")[0]
                         if mod:
                             imports.add(mod)
@@ -255,7 +299,7 @@ def _analyze_python(text: str, lines: list[str]) -> tuple[list[dict[str, Any]], 
     _estimate_end_lines(symbols, total_lines)
     if not is_hub and elif_count >= 8:
         is_hub = True
-    return symbols[:MAX_SYMBOLS_PER_FILE], len(symbols), imports, is_hub
+    return symbols, len(symbols), imports, is_hub
 
 
 def _analyze_js_ts(lines: list[str]) -> tuple[list[dict[str, Any]], int, set[str], bool]:
@@ -277,7 +321,7 @@ def _analyze_js_ts(lines: list[str]) -> tuple[list[dict[str, Any]], int, set[str
 
     _estimate_end_lines(symbols, len(lines))
     is_hub = switch_count >= 8
-    return symbols[:MAX_SYMBOLS_PER_FILE], len(symbols), imports, is_hub
+    return symbols, len(symbols), imports, is_hub
 
 
 def _analyze_rust(lines: list[str]) -> tuple[list[dict[str, Any]], int, set[str], bool]:
@@ -299,7 +343,7 @@ def _analyze_rust(lines: list[str]) -> tuple[list[dict[str, Any]], int, set[str]
 
     _estimate_end_lines(symbols, len(lines))
     is_hub = match_arms >= 10
-    return symbols[:MAX_SYMBOLS_PER_FILE], len(symbols), imports, is_hub
+    return symbols, len(symbols), imports, is_hub
 
 
 def _analyze_go(lines: list[str]) -> tuple[list[dict[str, Any]], int, set[str], bool]:
@@ -337,7 +381,7 @@ def _analyze_go(lines: list[str]) -> tuple[list[dict[str, Any]], int, set[str], 
 
     _estimate_end_lines(symbols, len(lines))
     is_hub = case_count >= 8
-    return symbols[:MAX_SYMBOLS_PER_FILE], len(symbols), imports, is_hub
+    return symbols, len(symbols), imports, is_hub
 
 
 def _build_module_index(rel_paths: list[str]) -> dict[str, set[str]]:
@@ -491,7 +535,7 @@ def _build_recommendation(rel_path: str, symbols: list[dict[str, Any]], total_li
         "facade_path": rel_path,
         "cells_dir": cells_dir,
         "suggested_cells": suggested_cells[:MAX_CELLS],
-        "command": f"python -m fractalpus.architect plan {rel_path}",
+        "command": f"fractalpus architect plan {rel_path}",
     }
 
 
@@ -562,6 +606,7 @@ def scan_contention(
     lang_counts: Counter[str] = Counter()
     records: list[dict[str, Any]] = []
     files_imports: dict[str, set[str]] = {}
+    full_symbols_by_path: dict[str, list[dict[str, Any]]] = {}
     rel_paths: list[str] = []
 
     for rel_posix, abs_path, lang in source_files:
@@ -582,6 +627,7 @@ def scan_contention(
             symbols, def_count, imports, is_hub = _analyze_go(lines)
 
         files_imports[rel_posix] = imports
+        full_symbols_by_path[rel_posix] = symbols
         records.append(
             {
                 "path": rel_posix,
@@ -596,7 +642,7 @@ def scan_contention(
                 "co_mod_density": 0.0,
                 "co_mod_partners": [],
                 "contention_score": 0.0,
-                "symbols": symbols,
+                "symbols": symbols[:MAX_SYMBOLS_PER_FILE],
                 "recommendation": {},
             }
         )
@@ -642,7 +688,9 @@ def scan_contention(
     records.sort(key=lambda r: (r["contention_score"], r["lines"]), reverse=True)
     top_locks = records[: max(0, top_n)]
     for rec in top_locks:
-        rec["recommendation"] = _build_recommendation(rec["path"], rec["symbols"], rec["lines"])
+        rec["recommendation"] = _build_recommendation(
+            rec["path"], full_symbols_by_path.get(rec["path"], rec["symbols"]), rec["lines"]
+        )
 
     if top_locks:
         peak = top_locks[0]["contention_score"]

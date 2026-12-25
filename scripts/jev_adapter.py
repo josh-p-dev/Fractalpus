@@ -23,6 +23,8 @@ import math
 import os
 from pathlib import Path
 import re
+import sqlite3
+import struct
 import subprocess
 import sys
 import time
@@ -30,6 +32,7 @@ from typing import Any, Callable, Literal
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 def _load_sibling_loader() -> Any:
     """Load `scripts/_sibling_loader.py` without mutating `sys.path` or adding non-stdlib imports."""
@@ -71,6 +74,56 @@ DEFAULT_VISION_MAX_DIM = 1024
 DEFAULT_VISION_MIN_DIM = 512
 DEFAULT_VISION_MAX_QUESTIONS_PER_BATCH = 4
 DEFAULT_VISION_MAX_INPUT_TOKENS = 4800
+
+TYPESAFE_STD_2027_INPUT_USD_PER_1M = 0.042
+TYPESAFE_STD_2027_OUTPUT_USD_PER_1M = 0.0
+HOSTED_JEV_PRICING_BASIS = "typesafe_std_2027_0.042_per_1M_in_0_out"
+DEFAULT_BUDGET_LEDGER_PATH = Path(".ops/budget_ledger.db")
+DEFAULT_DOGFOOD_RUN_CAP_USD = 0.50
+DEFAULT_DAILY_JEV_CAP_USD = 2.00
+EXIT_BUDGET_EXCEEDED = 6
+
+DEFAULT_WIRE_JPEG_QUALITY = 80
+ALLOWED_CAPTURE_PROVENANCES: frozenset[str] = frozenset({
+    "isolated_hdesk_hwnd",
+    "sandbox_browser_tab",
+    "repo_static_asset",
+})
+_DISALLOWED_CAPTURE_SOURCES = frozenset({
+    "desktop_1",
+    "desktop1",
+    "full_monitor",
+    "full_screen",
+    "fullscreen",
+    "full_monitor_desktop_1",
+    "user_tab",
+    "user_browser_tab",
+    "live_user_tab",
+})
+
+
+def _load_budget_ledger_module() -> Any:
+    """Lazily load `fractalpus.budget.ledger` without mutating `sys.path`."""
+    try:
+        import fractalpus.budget.ledger as ledger_mod
+
+        return ledger_mod
+    except ImportError:
+        existing = sys.modules.get("fractalpus.budget.ledger")
+        if existing is not None:
+            return existing
+        ledger_path = Path(__file__).resolve().parent.parent / "fractalpus" / "budget" / "ledger.py"
+        spec = _importlib_util.spec_from_file_location("fractalpus.budget.ledger", ledger_path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Unable to load BudgetLedger from {ledger_path}")
+        mod = _importlib_util.module_from_spec(spec)
+        sys.modules["fractalpus.budget.ledger"] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except Exception:
+            sys.modules.pop("fractalpus.budget.ledger", None)
+            raise
+        return mod
 
 _NON_RETRYABLE_INVALID_STATUSES = frozenset({400, 413, 415, 422})
 _RETRYABLE_STATUSES = frozenset({429, 529})
@@ -291,6 +344,132 @@ def _redact_secret(text: str, secret: str) -> str:
     return _redact_secrets(text, extra_secrets=(secret,) if secret else ())
 
 
+_SENSITIVE_KEY_NAMES: frozenset[str] = frozenset({
+    "cookie",
+    "cookies",
+    "set-cookie",
+    "set_cookie",
+    "authorization",
+    "api_key",
+    "apikey",
+    "secret",
+    "password",
+    "passwd",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "auth_token",
+    "jwt",
+    "bearer",
+})
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
+_COOKIE_LINE_RE = re.compile(r"(?i)\b(?:set-)?cookie\s*:[^\r\n]*")
+_API_KEY_PREFIX_RE = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{16,}|gho_[A-Za-z0-9]{16,}|"
+    r"github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|"
+    r"xox[baprs]-[A-Za-z0-9-]{10,})\b"
+)
+_KV_SECRET_RE = re.compile(
+    r"(?i)\b(token|secret|password|passwd|api_key|apikey)\s*=\s*([^\s\"'&;,\]\)]+)"
+)
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_WIN_USER_PATH_RE = re.compile(r"(?i)([A-Z]:[\\/]+Users[\\/]+)([^\\/\s\"'&;,]+)")
+_POSIX_USER_PATH_RE = re.compile(r"(/(?:Users|home)/)([^/\s\"'&;,]+)")
+
+
+def scrub_egress_text(text: str, *, extra_secrets: Sequence[str] = ()) -> str:
+    """Scrub PII, secrets, cookies, tokens, and local user paths from outbound text."""
+    if not text:
+        return text
+    out = _redact_secrets(text, extra_secrets=extra_secrets)
+    out = _JWT_RE.sub("[REDACTED_JWT]", out)
+    out = _COOKIE_LINE_RE.sub("[REDACTED_COOKIE]", out)
+    out = _API_KEY_PREFIX_RE.sub("[REDACTED]", out)
+    out = _KV_SECRET_RE.sub(lambda m: f"{m.group(1)}=[REDACTED]", out)
+    out = _EMAIL_RE.sub("[REDACTED_EMAIL]", out)
+
+    userprofile = os.environ.get("USERPROFILE", "")
+    if userprofile:
+        out = out.replace(userprofile, "<USERPROFILE>")
+        out = out.replace(userprofile.replace("\\", "/"), "<USERPROFILE>")
+    try:
+        home_str = str(Path.home())
+        if home_str:
+            out = out.replace(home_str, "<USERPROFILE>")
+            out = out.replace(home_str.replace("\\", "/"), "<USERPROFILE>")
+    except Exception:
+        pass
+    out = _WIN_USER_PATH_RE.sub(r"\1<user>", out)
+    out = _POSIX_USER_PATH_RE.sub(r"\1<user>", out)
+    return out
+
+
+def scrub_egress_payload(obj: Any, *, extra_secrets: Sequence[str] = ()) -> Any:
+    """Recursively scrub sensitive keys and PII/secret strings without mutating inputs."""
+    if isinstance(obj, str):
+        return scrub_egress_text(obj, extra_secrets=extra_secrets)
+    if isinstance(obj, Mapping):
+        cleaned: dict[Any, Any] = {}
+        for k, v in obj.items():
+            if isinstance(k, str) and k.strip().lower() in _SENSITIVE_KEY_NAMES:
+                cleaned[k] = "[REDACTED]"
+            else:
+                cleaned[k] = scrub_egress_payload(v, extra_secrets=extra_secrets)
+        return cleaned
+    if isinstance(obj, list):
+        return [scrub_egress_payload(item, extra_secrets=extra_secrets) for item in obj]
+    if isinstance(obj, tuple):
+        return tuple(scrub_egress_payload(item, extra_secrets=extra_secrets) for item in obj)
+    return copy.deepcopy(obj)
+
+
+def validate_capture_provenance(
+    capture_provenance: str | None,
+    *,
+    state: Mapping[str, Any] | None = None,
+    assets: Mapping[str, Any] | None = None,
+    require_explicit: bool = True,
+) -> tuple[bool, str | None, str | None]:
+    """Validate outbound capture provenance against ALLOWED_CAPTURE_PROVENANCES.
+
+    Returns ``(ok, error_code, detail)``.
+    """
+    explicit_values: list[str] = []
+    if capture_provenance is not None:
+        if not isinstance(capture_provenance, str) or capture_provenance not in ALLOWED_CAPTURE_PROVENANCES:
+            return False, "privacy_egress_blocked", f"disallowed capture_provenance: {capture_provenance!r}"
+        explicit_values.append(capture_provenance)
+
+    has_image_assets = False
+    if isinstance(state, Mapping):
+        if "capture_provenance" in state and state["capture_provenance"] is not None:
+            st_prov = state["capture_provenance"]
+            if not isinstance(st_prov, str) or st_prov not in ALLOWED_CAPTURE_PROVENANCES:
+                return False, "privacy_egress_blocked", f"disallowed state capture_provenance: {st_prov!r}"
+            explicit_values.append(st_prov)
+        for src_key in ("capture_source", "capture_scope"):
+            src_val = state.get(src_key)
+            if isinstance(src_val, str) and src_val.strip().lower() in _DISALLOWED_CAPTURE_SOURCES:
+                return False, "privacy_egress_blocked", f"disallowed {src_key}: {src_val!r}"
+
+    if isinstance(assets, Mapping) and assets:
+        for asset_id, spec in assets.items():
+            if isinstance(spec, (bytes, bytearray)):
+                has_image_assets = True
+            elif isinstance(spec, Mapping):
+                if spec.get("type") == "image":
+                    has_image_assets = True
+                if "capture_provenance" in spec and spec["capture_provenance"] is not None:
+                    a_prov = spec["capture_provenance"]
+                    if not isinstance(a_prov, str) or a_prov not in ALLOWED_CAPTURE_PROVENANCES:
+                        return False, "privacy_egress_blocked", f"disallowed asset {asset_id!r} capture_provenance: {a_prov!r}"
+                    explicit_values.append(a_prov)
+
+    if require_explicit and has_image_assets and not explicit_values:
+        return False, "privacy_egress_blocked", "missing required capture_provenance for image assets"
+    return True, None, None
+
+
 def _check_depth_and_finiteness(obj: Any, depth: int = 0) -> None:
     """Validate nesting depth and ensure all numeric values are finite."""
     if depth > MAX_NESTING_DEPTH:
@@ -454,54 +633,205 @@ def _parse_image_dimensions_stdlib(raw_bytes: bytes) -> tuple[int, int] | None:
     )
 
 
+_SENSITIVE_UI_TEXT_RE = re.compile(r"(?i)\b(?:password|passwd|payment|credit[_\s-]?card|cvv|ssn)\b")
+_PAYMENT_TEXT_RE = re.compile(r"(?i)\b(?:payment|credit[_\s-]?card|cvv|ssn)\b")
+
+
+def _normalize_mask_rects(mask_rects: Sequence[Any] | None) -> list[tuple[int, int, int, int]]:
+    """Normalize mask rectangles from tuples, xywh dicts, ltrb dicts, or UI element dicts."""
+    if not mask_rects:
+        return []
+    out: list[tuple[int, int, int, int]] = []
+    for item in mask_rects:
+        if isinstance(item, (tuple, list)) and len(item) == 4:
+            x, y, w, h = (int(item[0]), int(item[1]), int(item[2]), int(item[3]))
+            if w > 0 and h > 0:
+                out.append((x, y, x + w, y + h))
+            continue
+        if not isinstance(item, Mapping):
+            continue
+        has_ui_meta = any(
+            k in item for k in ("IsPassword", "is_password", "input_type", "kind", "role", "label", "name", "automation_id")
+        )
+        if has_ui_meta:
+            meta_text = " ".join(
+                str(item.get(k, "")) for k in ("kind", "role", "label", "name", "automation_id", "type", "input_type")
+            )
+            is_pw_flag = item.get("IsPassword") if "IsPassword" in item else item.get("is_password")
+            is_pw_type = str(item.get("type", "")).lower() == "password" or str(item.get("input_type", "")).lower() == "password"
+            is_payment = bool(_PAYMENT_TEXT_RE.search(meta_text))
+            if is_pw_flag is False and not is_payment:
+                continue
+            if not (is_pw_flag is True or is_pw_type or _SENSITIVE_UI_TEXT_RE.search(meta_text)):
+                continue
+        if all(k in item for k in ("left", "top", "right", "bottom")):
+            x0, y0, x1, y1 = int(item["left"]), int(item["top"]), int(item["right"]), int(item["bottom"])
+            if x1 > x0 and y1 > y0:
+                out.append((x0, y0, x1, y1))
+        elif all(k in item for k in ("x", "y")) and ("w" in item or "width" in item) and ("h" in item or "height" in item):
+            x0 = int(item["x"])
+            y0 = int(item["y"])
+            w = int(item.get("w", item.get("width", 0)))
+            h = int(item.get("h", item.get("height", 0)))
+            if w > 0 and h > 0:
+                out.append((x0, y0, x0 + w, y0 + h))
+    return out
+
+
+def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+
+def _mask_png_stdlib(raw_bytes: bytes, rects: Sequence[tuple[int, int, int, int]]) -> tuple[bytes, int]:
+    """Pure-stdlib PNG RGB/RGBA #000000 rectangle masking fallback."""
+    if not raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return raw_bytes, 0
+    pos = 8
+    width = height = bit_depth = color_type = 0
+    idat = bytearray()
+    while pos + 8 <= len(raw_bytes):
+        length = struct.unpack(">I", raw_bytes[pos : pos + 4])[0]
+        ctype = raw_bytes[pos + 4 : pos + 8]
+        cdata = raw_bytes[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if ctype == b"IHDR" and len(cdata) >= 13:
+            width, height, bit_depth, color_type = struct.unpack(">IIBB", cdata[:10])
+        elif ctype == b"IDAT":
+            idat.extend(cdata)
+        elif ctype == b"IEND":
+            break
+    if bit_depth != 8 or color_type not in (2, 6) or width <= 0 or height <= 0:
+        return raw_bytes, 0
+    bpp = 3 if color_type == 2 else 4
+    stride = width * bpp
+    raw = bytearray(zlib.decompress(bytes(idat)))
+    rows: list[bytearray] = []
+    idx = 0
+    for _y in range(height):
+        ftype = raw[idx]
+        idx += 1
+        if ftype != 0:
+            return raw_bytes, 0
+        rows.append(raw[idx : idx + stride])
+        idx += stride
+    masked = 0
+    for x0, y0, x1, y1 in rects:
+        cx0 = max(0, min(width, x0))
+        cx1 = max(0, min(width, x1))
+        cy0 = max(0, min(height, y0))
+        cy1 = max(0, min(height, y1))
+        if cx1 <= cx0 or cy1 <= cy0:
+            continue
+        masked += 1
+        for y in range(cy0, cy1):
+            row = rows[y]
+            for x in range(cx0, cx1):
+                off = x * bpp
+                row[off] = 0
+                row[off + 1] = 0
+                row[off + 2] = 0
+    if masked == 0:
+        return raw_bytes, 0
+    rebuilt = bytearray()
+    for row in rows:
+        rebuilt.append(0)
+        rebuilt.extend(row)
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0)
+    out = b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", zlib.compress(bytes(rebuilt))) + _png_chunk(b"IEND", b"")
+    return out, masked
+
+
+def mask_sensitive_image_rects(
+    raw_bytes: bytes,
+    mask_rects: Sequence[Any] | None,
+) -> tuple[bytes, int]:
+    """Fill matched sensitive rectangles with solid #000000 (RGB 0,0,0)."""
+    rects = _normalize_mask_rects(mask_rects)
+    if not rects:
+        return raw_bytes, 0
+    try:
+        from PIL import Image, ImageDraw  # type: ignore[import-not-found]
+    except ImportError:
+        return _mask_png_stdlib(raw_bytes, rects)
+
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            img.load()
+            rgb = img.convert("RGB")
+            draw = ImageDraw.Draw(rgb)
+            w, h = rgb.size
+            masked = 0
+            for x0, y0, x1, y1 in rects:
+                cx0 = max(0, min(w, x0))
+                cx1 = max(0, min(w, x1))
+                cy0 = max(0, min(h, y0))
+                cy1 = max(0, min(h, y1))
+                if cx1 <= cx0 or cy1 <= cy0:
+                    continue
+                draw.rectangle([cx0, cy0, cx1 - 1, cy1 - 1], fill=(0, 0, 0))
+                masked += 1
+            if masked == 0:
+                return raw_bytes, 0
+            buf = io.BytesIO()
+            rgb.save(buf, format="PNG")
+            return buf.getvalue(), masked
+    except Exception:
+        return _mask_png_stdlib(raw_bytes, rects)
+
+
 def prepare_vision_image_bytes(
     raw_bytes: bytes,
     *,
     max_width: int = DEFAULT_VISION_MAX_DIM,
     max_height: int = DEFAULT_VISION_MAX_DIM,
     min_dim_after_resize: int = DEFAULT_VISION_MIN_DIM,
+    wire_format: str | None = None,
+    jpeg_quality: int = DEFAULT_WIRE_JPEG_QUALITY,
+    mask_rects: Sequence[Any] | None = None,
 ) -> dict[str, Any]:
-    """Prepare raw image bytes for vision API calls with aspect-safe downscale & letterboxing.
-
-    In-bounds images (width <= max_width and height <= max_height) pass through
-    completely unmodified. Oversized images are downscaled with LANCZOS preserving
-    aspect ratio, composited onto a white RGB background if transparent, letterboxed
-    to at least ``min_dim_after_resize`` on each side for extreme aspect ratios, and
-    re-encoded as PNG. Falls back gracefully to passthrough when Pillow is absent or
-    bytes are not a full decodable image.
-    """
-    fmt = _detect_image_format(raw_bytes)
+    """Prepare raw image bytes for vision API calls with masking, downscale, letterboxing & JPEG q80."""
+    working_bytes = raw_bytes
+    masked_count = 0
+    if mask_rects:
+        working_bytes, masked_count = mask_sensitive_image_rects(working_bytes, mask_rects)
+    want_jpeg = wire_format is not None and wire_format.strip().lower() in ("jpeg", "jpg")
+    fmt = _detect_image_format(working_bytes)
     try:
         from PIL import Image  # type: ignore[import-not-found]
     except ImportError:
-        dims = _parse_image_dimensions_stdlib(raw_bytes)
+        dims = _parse_image_dimensions_stdlib(working_bytes)
         dims_list = [int(dims[0]), int(dims[1])] if dims is not None else None
         return {
-            "wire_bytes": raw_bytes,
+            "wire_bytes": working_bytes,
             "format": fmt,
             "resized": False,
+            "masked_rects_count": masked_count,
             "original_dimensions": dims_list,
             "sent_dimensions": list(dims_list) if dims_list is not None else None,
-            "transcoded_sha256": None,
+            "transcoded_sha256": hashlib.sha256(working_bytes).hexdigest() if masked_count > 0 else None,
         }
 
     try:
-        with Image.open(io.BytesIO(raw_bytes)) as img:
+        with Image.open(io.BytesIO(working_bytes)) as img:
             orig_w, orig_h = int(img.size[0]), int(img.size[1])
             if orig_w <= 0 or orig_h <= 0:
                 return {
-                    "wire_bytes": raw_bytes,
+                    "wire_bytes": working_bytes,
                     "format": fmt,
                     "resized": False,
+                    "masked_rects_count": masked_count,
                     "original_dimensions": None,
                     "sent_dimensions": None,
-                    "transcoded_sha256": None,
+                    "transcoded_sha256": hashlib.sha256(working_bytes).hexdigest() if masked_count > 0 else None,
                 }
-            if orig_w <= max_width and orig_h <= max_height:
+            needs_resize = orig_w > max_width or orig_h > max_height
+            if not needs_resize and not want_jpeg and masked_count == 0:
                 return {
                     "wire_bytes": raw_bytes,
                     "format": fmt,
                     "resized": False,
+                    "masked_rects_count": 0,
                     "original_dimensions": [orig_w, orig_h],
                     "sent_dimensions": [orig_w, orig_h],
                     "transcoded_sha256": None,
@@ -520,59 +850,64 @@ def prepare_vision_image_bytes(
             else:
                 rgb_img = img.convert("RGB")
 
-            scale = min(max_width / orig_w, max_height / orig_h)
-            scaled_w = max(1, min(max_width, int(round(orig_w * scale))))
-            scaled_h = max(1, min(max_height, int(round(orig_h * scale))))
-
-            resampling_ns = getattr(Image, "Resampling", Image)
-            resized_img = rgb_img.resize((scaled_w, scaled_h), resampling_ns.LANCZOS)
-
-            if scaled_w < min_dim_after_resize or scaled_h < min_dim_after_resize:
-                final_w = max(scaled_w, min_dim_after_resize)
-                final_h = max(scaled_h, min_dim_after_resize)
-                canvas = Image.new("RGB", (final_w, final_h), (255, 255, 255))
-                canvas.paste(resized_img, (0, 0))
-                out_img = canvas
+            if needs_resize:
+                scale = min(max_width / orig_w, max_height / orig_h)
+                scaled_w = max(1, min(max_width, int(round(orig_w * scale))))
+                scaled_h = max(1, min(max_height, int(round(orig_h * scale))))
+                resampling_ns = getattr(Image, "Resampling", Image)
+                resized_img = rgb_img.resize((scaled_w, scaled_h), resampling_ns.LANCZOS)
+                if scaled_w < min_dim_after_resize or scaled_h < min_dim_after_resize:
+                    final_w = max(scaled_w, min_dim_after_resize)
+                    final_h = max(scaled_h, min_dim_after_resize)
+                    canvas = Image.new("RGB", (final_w, final_h), (255, 255, 255))
+                    canvas.paste(resized_img, (0, 0))
+                    out_img = canvas
+                else:
+                    final_w, final_h = scaled_w, scaled_h
+                    out_img = resized_img
             else:
-                final_w, final_h = scaled_w, scaled_h
-                out_img = resized_img
+                final_w, final_h = orig_w, orig_h
+                out_img = rgb_img
 
             buf = io.BytesIO()
-            out_img.save(buf, format="PNG")
+            if want_jpeg:
+                out_img.save(buf, format="JPEG", quality=int(jpeg_quality))
+                out_fmt = "jpeg"
+            else:
+                out_img.save(buf, format="PNG")
+                out_fmt = "png"
             wire_bytes = buf.getvalue()
             return {
                 "wire_bytes": wire_bytes,
-                "format": "png",
-                "resized": True,
+                "format": out_fmt,
+                "resized": needs_resize,
+                "masked_rects_count": masked_count,
                 "original_dimensions": [orig_w, orig_h],
                 "sent_dimensions": [final_w, final_h],
                 "transcoded_sha256": hashlib.sha256(wire_bytes).hexdigest(),
             }
     except Exception:
-        dims = _parse_image_dimensions_stdlib(raw_bytes)
+        dims = _parse_image_dimensions_stdlib(working_bytes)
         dims_list = [int(dims[0]), int(dims[1])] if dims is not None else None
         return {
-            "wire_bytes": raw_bytes,
+            "wire_bytes": working_bytes,
             "format": fmt,
             "resized": False,
+            "masked_rects_count": masked_count,
             "original_dimensions": dims_list,
             "sent_dimensions": list(dims_list) if dims_list is not None else None,
-            "transcoded_sha256": None,
+            "transcoded_sha256": hashlib.sha256(working_bytes).hexdigest() if masked_count > 0 else None,
         }
 
 
 def _normalize_assets(
     assets: Mapping[str, Any] | None,
+    *,
+    wire_image_format: str | None = None,
+    jpeg_quality: int = DEFAULT_WIRE_JPEG_QUALITY,
+    mask_rects: Sequence[Any] | None = None,
 ) -> tuple[dict[str, Any] | None, tuple[dict[str, Any], ...]]:
-    """Normalize raw-bytes or mapping image assets into (wire_assets, image_digests).
-
-    Raw ``bytes``/``bytearray`` entries are digested from original raw bytes (never
-    base64), format-sniffed via magic bytes, auto-downscaled/letterboxed when oversized,
-    and base64-encoded for the live wire payload. Existing
-    ``{"type": "image", "format": ..., "data_base64": ...}`` mappings are decoded to
-    raw bytes for digest computation and auto-downscaled/letterboxed when oversized
-    while preserving original raw-byte digest fields.
-    """
+    """Normalize raw-bytes or mapping image assets into (wire_assets, image_digests)."""
     if assets is None:
         return None, ()
     if not isinstance(assets, Mapping):
@@ -583,12 +918,19 @@ def _normalize_assets(
         if isinstance(asset_val, (bytes, bytearray)):
             raw_bytes = bytes(asset_val)
             digest = compute_image_digest(raw_bytes, str(asset_id))
-            prep = prepare_vision_image_bytes(raw_bytes)
+            prep = prepare_vision_image_bytes(
+                raw_bytes,
+                wire_format=wire_image_format,
+                jpeg_quality=jpeg_quality,
+                mask_rects=mask_rects,
+            )
             if prep["original_dimensions"] is not None:
                 digest["original_dimensions"] = prep["original_dimensions"]
             if prep["sent_dimensions"] is not None:
                 digest["sent_dimensions"] = prep["sent_dimensions"]
-            if prep["resized"]:
+            if prep.get("masked_rects_count", 0) > 0:
+                digest["masked_rects_count"] = prep["masked_rects_count"]
+            if prep["transcoded_sha256"] is not None:
                 digest["transcoded_sha256"] = prep["transcoded_sha256"]
                 wire_fmt = prep["format"]
                 wire_b64 = base64.b64encode(prep["wire_bytes"]).decode("ascii")
@@ -623,12 +965,19 @@ def _normalize_assets(
                             padded_from_px=spec.get("padded_from_px"),
                             tile_bbox_px=spec.get("tile_bbox_px"),
                         )
-                        prep = prepare_vision_image_bytes(raw_bytes)
+                        prep = prepare_vision_image_bytes(
+                            raw_bytes,
+                            wire_format=wire_image_format,
+                            jpeg_quality=jpeg_quality,
+                            mask_rects=mask_rects,
+                        )
                         if prep["original_dimensions"] is not None:
                             digest["original_dimensions"] = prep["original_dimensions"]
                         if prep["sent_dimensions"] is not None:
                             digest["sent_dimensions"] = prep["sent_dimensions"]
-                        if prep["resized"]:
+                        if prep.get("masked_rects_count", 0) > 0:
+                            digest["masked_rects_count"] = prep["masked_rects_count"]
+                        if prep["transcoded_sha256"] is not None:
                             digest["transcoded_sha256"] = prep["transcoded_sha256"]
                             spec["format"] = prep["format"]
                             spec["data_base64"] = base64.b64encode(prep["wire_bytes"]).decode("ascii")
@@ -882,14 +1231,18 @@ def _estimate_cost_usd(
     *,
     cache_hit: bool = False,
 ) -> float | None:
-    """Deterministic USD cost estimate from token counts."""
+    """Deterministic TypeSafe Std 2027 USD cost estimate from token counts."""
     if cache_hit:
         return 0.0
     if input_tokens is None and output_tokens is None:
         return None
     in_tok = input_tokens or 0
     out_tok = output_tokens or 0
-    return round(in_tok * 4e-8 + out_tok * 1.6e-7, 8)
+    return round(
+        (in_tok * TYPESAFE_STD_2027_INPUT_USD_PER_1M + out_tok * TYPESAFE_STD_2027_OUTPUT_USD_PER_1M)
+        / 1_000_000.0,
+        10,
+    )
 
 
 def _sha256_json(obj: Any) -> str:
@@ -961,9 +1314,9 @@ def _build_systemone_payload(
     """Build the System-1 wire payload preserving exact dict insertion order."""
     payload: dict[str, Any] = {
         "model": model,
-        "state": copy.deepcopy(dict(state)),
+        "state": scrub_egress_payload(dict(state)),
         "questions": {
-            str(qid): _normalize_choice_criteria_body(q_body)
+            str(qid): scrub_egress_payload(_normalize_choice_criteria_body(q_body))
             for qid, q_body in normalized_questions.items()
         },
     }
@@ -1155,7 +1508,16 @@ def _execute_post_with_retry(
                 return None, attempts, "unavailable", _redact_secrets(f"http_{code}", extra_secrets=extra), err_summary, None
             err_summary = _read_http_error_summary(exc, extra_secrets=extra)
             return None, attempts, "unavailable", _redact_secrets(f"http_{code}", extra_secrets=extra), err_summary, None
-        except (TimeoutError, urllib.error.URLError, OSError, http.client.HTTPException):
+        except (TimeoutError, http.client.IncompleteRead):
+            return None, attempts, "unavailable", "network_error", None, None
+        except (urllib.error.URLError, ConnectionError, OSError, http.client.RemoteDisconnected):
+            if attempts < max_attempts:
+                backoff = min(4.0, 0.25 * (2 ** (attempts - 1)))
+                if backoff > 0:
+                    time.sleep(backoff)
+                continue
+            return None, attempts, "unavailable", "network_error", None, None
+        except http.client.HTTPException:
             return None, attempts, "unavailable", "network_error", None, None
         except (ValueError, json.JSONDecodeError) as exc:
             reason = _redact_secrets(str(exc), extra_secrets=extra)
@@ -1490,6 +1852,19 @@ def _emit_jev_receipt(
     if not emit_receipt or receipt_ledger_path is None:
         return False, None, error_code
     path_str = str(receipt_ledger_path)
+    safe_fallback = scrub_egress_text(fallback_reason) if isinstance(fallback_reason, str) else fallback_reason
+    safe_error_code = scrub_egress_text(error_code) if isinstance(error_code, str) else error_code
+    safe_http_summary = scrub_egress_text(http_error_summary) if isinstance(http_error_summary, str) else http_error_summary
+    safe_digests: list[dict[str, Any]] = []
+    for d in image_digests:
+        if isinstance(d, Mapping):
+            safe_digests.append({
+                k: scrub_egress_payload(v)
+                for k, v in d.items()
+                if not isinstance(v, (bytes, bytearray))
+                and str(k).strip().lower() not in _SENSITIVE_KEY_NAMES
+                and str(k).strip().lower() not in {"data_base64", "raw_bytes", "image_bytes", "screenshot_bytes"}
+            })
     receipt: dict[str, Any] = {
         "schema_version": RECEIPT_SCHEMA_VERSION,
         "call_id": call_id,
@@ -1513,10 +1888,10 @@ def _emit_jev_receipt(
         "response_sha256": response_sha256,
         "judgment_key": judgment_key,
         "verification_state": verification_state,
-        "image_digests": [dict(d) for d in image_digests],
-        "fallback_reason": fallback_reason,
-        "error_code": error_code,
-        "http_error_summary": http_error_summary,
+        "image_digests": safe_digests,
+        "fallback_reason": safe_fallback,
+        "error_code": safe_error_code,
+        "http_error_summary": safe_http_summary,
     }
     try:
         append_receipt(receipt, path=receipt_ledger_path)
@@ -1588,6 +1963,18 @@ def ask_pack(
     receipt_ledger_path: Path | str | None = DEFAULT_RECEIPT_LEDGER_PATH,
     emit_receipt: bool = True,
     require_receipt_ledger: bool = False,
+    budget_ledger: Any | None = None,
+    budget_ledger_path: Path | str | None = DEFAULT_BUDGET_LEDGER_PATH,
+    budget_run_scope: str = "dogfood_run",
+    budget_daily_scope: str = "daily_jev",
+    budget_run_cap_usd: float | None = None,
+    budget_daily_cap_usd: float | None = None,
+    enforce_budget: bool = True,
+    capture_provenance: str | None = None,
+    require_capture_provenance: bool | None = None,
+    wire_image_format: str | None = None,
+    jpeg_quality: int = DEFAULT_WIRE_JPEG_QUALITY,
+    mask_rects: Sequence[Any] | None = None,
 ) -> JevDecision:
     """Send a single batched structured evaluation request.
 
@@ -1610,10 +1997,142 @@ def ask_pack(
         bool(require_scope) and (caller_scope is None or not str(caller_scope).strip())
     )
 
+    effective_require_provenance = (
+        bool(require_capture_provenance)
+        if require_capture_provenance is not None
+        else (opener is None)
+    )
+    effective_wire_format = (
+        wire_image_format
+        if wire_image_format is not None
+        else ("jpeg" if (opener is None or capture_provenance is not None or bool(mask_rects)) else None)
+    )
+
     try:
         state_copy = copy.deepcopy(dict(state))
         questions_copy = copy.deepcopy(list(questions))
-        wire_assets, image_digests = _normalize_assets(assets)
+    except (TypeError, ValueError) as exc:
+        env_key = _strip_key_value(os.environ.get("JEV_API_KEY", ""))
+        redacted_exc = _redact_secrets(str(exc), extra_secrets=(env_key,) if env_key else ())
+        elapsed = int((time.monotonic() - t0) * 1000)
+        fallback_reason = f"invalid_state: {redacted_exc[:120]}"
+        emitted, rec_path, err_code = _emit_jev_receipt(
+            receipt_ledger_path=receipt_ledger_path,
+            emit_receipt=emit_receipt,
+            call_id=primary_call_id,
+            parent_event_id=parent_event_id,
+            conversation_id=conversation_id,
+            provider="typesafe",
+            requested_model=model,
+            answered_model=None,
+            endpoint_url=endpoint_url,
+            caller_scope=receipt_caller_scope,
+            modality="text",
+            status="invalid",
+            latency_ms=elapsed,
+            attempts=0,
+            input_tokens=None,
+            output_tokens=None,
+            cost_usd_est=None,
+            cache_hit=False,
+            state_digest="",
+            input_sha256=None,
+            response_sha256=None,
+            judgment_key="",
+            verification_state="not_requested",
+            image_digests=(),
+            fallback_reason=fallback_reason,
+            error_code="invalid_state",
+            http_error_summary=None,
+        )
+        return _finalize_decision(
+            JevDecision(
+                status="invalid",
+                answer=None,
+                requested_model=model,
+                answered_model=None,
+                state_digest="",
+                latency_ms=elapsed,
+                attempts=0,
+                input_tokens=None,
+                fallback_reason=fallback_reason,
+                caller_scope=effective_scope,
+                call_id=primary_call_id,
+                endpoint_url=endpoint_url,
+                receipt_path=rec_path,
+                receipt_emitted=emitted,
+                error_code=err_code,
+            ),
+            require_receipt_ledger=require_receipt_ledger,
+        )
+
+    prov_ok, prov_err, prov_detail = validate_capture_provenance(
+        capture_provenance,
+        state=state_copy,
+        assets=assets,
+        require_explicit=effective_require_provenance,
+    )
+    if not prov_ok:
+        elapsed = int((time.monotonic() - t0) * 1000)
+        safe_detail = scrub_egress_text(prov_detail or "privacy_egress_blocked")
+        emitted, rec_path, err_code = _emit_jev_receipt(
+            receipt_ledger_path=receipt_ledger_path,
+            emit_receipt=emit_receipt,
+            call_id=primary_call_id,
+            parent_event_id=parent_event_id,
+            conversation_id=conversation_id,
+            provider="typesafe",
+            requested_model=model,
+            answered_model=None,
+            endpoint_url=endpoint_url,
+            caller_scope=receipt_caller_scope,
+            modality="vision" if assets else "text",
+            status="unavailable",
+            latency_ms=elapsed,
+            attempts=0,
+            input_tokens=None,
+            output_tokens=None,
+            cost_usd_est=None,
+            cache_hit=False,
+            state_digest="",
+            input_sha256=None,
+            response_sha256=None,
+            judgment_key="",
+            verification_state="not_requested",
+            image_digests=(),
+            fallback_reason=prov_err or "privacy_egress_blocked",
+            error_code=prov_err or "privacy_egress_blocked",
+            http_error_summary=safe_detail,
+        )
+        return _finalize_decision(
+            JevDecision(
+                status="unavailable",
+                answer=None,
+                requested_model=model,
+                answered_model=None,
+                state_digest="",
+                latency_ms=elapsed,
+                attempts=0,
+                input_tokens=None,
+                fallback_reason=prov_err or "privacy_egress_blocked",
+                caller_scope=effective_scope,
+                call_id=primary_call_id,
+                endpoint_url=endpoint_url,
+                receipt_path=rec_path,
+                receipt_emitted=emitted,
+                error_code=err_code,
+                http_error_summary=safe_detail,
+            ),
+            require_receipt_ledger=require_receipt_ledger,
+        )
+
+    try:
+        wire_assets, image_digests = _normalize_assets(
+            assets,
+            wire_image_format=effective_wire_format,
+            jpeg_quality=jpeg_quality,
+            mask_rects=mask_rects,
+        )
         state_digest = compute_state_digest(state_copy, image_digests=image_digests)
     except (TypeError, ValueError) as exc:
         env_key = _strip_key_value(os.environ.get("JEV_API_KEY", ""))
@@ -1883,180 +2402,310 @@ def ask_pack(
             require_receipt_ledger=require_receipt_ledger,
         )
 
-    secret = _get_api_key()
-    url = f"{base_url.rstrip('/')}/v1/systemone"
-    headers: dict[str, str] = {
-        "Authorization": f"Bearer {secret}",
-        "Content-Type": "application/json",
-    }
-    if long_context:
-        headers["TypeSafe-Danger-Zone-Long-Context"] = "true"
-    has_box_question = any(
-        isinstance(q, Mapping) and q.get("type") == "box"
-        for q in questions_map.values()
-    )
-    if bool(enable_images) or bool(wire_assets) or has_box_question:
-        headers["TypeSafe-Danger-Zone-Images"] = "true"
+    # Fail-closed BudgetLedger reservation BEFORE any outbound HTTP call.
+    active_ledger: Any | None = None
+    owns_ledger = False
+    reserved_handles: list[Any] = []
+    pre_call_est_usd = 0.0
+    budget_committed_or_rolled_back = False
 
-    is_vision_proactive = (
-        modality == "vision" or (bool(enable_images) and bool(wire_assets))
-    ) and len(questions_map) > 1
-    pass1_batches: list[dict[str, dict[str, Any]]] = (
-        plan_vision_question_batches(state_copy, questions_map, image_digests)
-        if is_vision_proactive
-        else [questions_map]
-    )
+    def _rollback_budget(reason: str) -> None:
+        nonlocal budget_committed_or_rolled_back
+        if budget_committed_or_rolled_back or active_ledger is None or not reserved_handles:
+            return
+        budget_committed_or_rolled_back = True
+        try:
+            if hasattr(active_ledger, "rollback_scopes"):
+                active_ledger.rollback_scopes(reserved_handles, reason=reason)
+            else:
+                for h in reserved_handles:
+                    rid = getattr(h, "reservation_id", h)
+                    active_ledger.rollback(rid, reason=reason)
+        except Exception:
+            pass
 
-    pass1_ok, pass1_records = _execute_batches_with_bisection(
-        model=model,
-        state=state_copy,
-        batches=pass1_batches,
-        wire_assets=wire_assets,
-        url=url,
-        headers=headers,
-        timeout_s=timeout_s,
-        max_retries=max_retries,
-        secret=secret,
-        opener=opener,
-        single_prevalidated_bytes=body_bytes,
-    )
+    def _commit_budget(actual_usd: float) -> None:
+        nonlocal budget_committed_or_rolled_back
+        if budget_committed_or_rolled_back or active_ledger is None or not reserved_handles:
+            return
+        budget_committed_or_rolled_back = True
+        try:
+            if hasattr(active_ledger, "commit_scopes"):
+                active_ledger.commit_scopes(reserved_handles, actual_usd)
+            else:
+                for h in reserved_handles:
+                    rid = getattr(h, "reservation_id", h)
+                    active_ledger.commit(rid, actual_usd)
+        except Exception:
+            pass
 
-    sub_receipt_failed = False
-    if len(pass1_records) > 1:
-        sub_receipt_failed = _emit_sub_batch_receipts(
-            pass1_records,
-            parent_event_id=primary_call_id,
-            receipt_ledger_path=receipt_ledger_path,
-            emit_receipt=emit_receipt,
-            conversation_id=conversation_id,
-            requested_model=model,
-            endpoint_url=endpoint_url,
-            caller_scope=receipt_caller_scope,
-            modality=modality,
-            state_digest=state_digest,
-            judgment_key=judgment_key,
-            verification_state="not_requested",
-            image_digests=image_digests,
-            secret=secret,
+    if enforce_budget:
+        if modality == "vision":
+            pre_call_tokens = estimate_vision_request_tokens(state_copy, questions_map, image_digests)
+        else:
+            pre_call_tokens = math.ceil(len(body_bytes) / 3.0) + 180 * max(1, len(questions_map))
+        if verify_order:
+            pre_call_tokens *= 2
+        pre_call_est_usd = max(
+            1e-8,
+            round(pre_call_tokens * TYPESAFE_STD_2027_INPUT_USD_PER_1M / 1_000_000.0, 10),
         )
+        cap_overrides: dict[str, float] = {}
+        if budget_run_cap_usd is not None:
+            cap_overrides[budget_run_scope] = float(budget_run_cap_usd)
+        if budget_daily_cap_usd is not None:
+            cap_overrides[budget_daily_scope] = float(budget_daily_cap_usd)
+        scope_keys = (budget_run_scope, budget_daily_scope)
 
-    if not pass1_ok:
-        failed_rec = pass1_records[-1]
-        status: DecisionStatus = failed_rec["status"]
-        fallback_reason = failed_rec.get("fallback_reason")
-        http_error_summary = failed_rec.get("http_error_summary")
-        attempts = sum(int(r.get("attempts", 0)) for r in pass1_records)
-        elapsed = int((time.monotonic() - t0) * 1000)
-        safe_fallback = (
-            _redact_secrets(fallback_reason, extra_secrets=(secret,) if secret else ())
-            if fallback_reason is not None
-            else None
-        )
-        emitted, rec_path, err_code = _emit_jev_receipt(
-            receipt_ledger_path=receipt_ledger_path,
-            emit_receipt=emit_receipt,
-            call_id=primary_call_id,
-            parent_event_id=parent_event_id,
-            conversation_id=conversation_id,
-            provider="typesafe",
-            requested_model=model,
-            answered_model=None,
-            endpoint_url=endpoint_url,
-            caller_scope=receipt_caller_scope,
-            modality=modality,
-            status=status,
-            latency_ms=elapsed,
-            attempts=attempts,
-            input_tokens=None,
-            output_tokens=None,
-            cost_usd_est=None,
-            cache_hit=False,
-            state_digest=state_digest,
-            input_sha256=input_sha256,
-            response_sha256=None,
-            judgment_key=judgment_key,
-            verification_state="not_requested",
-            image_digests=image_digests,
-            fallback_reason=safe_fallback,
-            error_code="receipt_write_failed" if sub_receipt_failed else safe_fallback,
-            http_error_summary=http_error_summary,
-        )
-        return _finalize_decision(
-            JevDecision(
-                status=status,
-                answer=None,
+        insufficient_cls: tuple[type[BaseException], ...] = ()
+        try:
+            if budget_ledger is not None:
+                active_ledger = budget_ledger
+                owns_ledger = False
+            elif budget_ledger_path is None:
+                raise ValueError("budget_ledger_path is None")
+            else:
+                ledger_mod = _load_budget_ledger_module()
+                insufficient_cls = (ledger_mod.InsufficientBudgetError,)
+                active_ledger = ledger_mod.BudgetLedger(budget_ledger_path)
+                owns_ledger = True
+
+            if hasattr(active_ledger, "reserve_scopes"):
+                reserved_handles = list(
+                    active_ledger.reserve_scopes(
+                        agent_id=receipt_caller_scope,
+                        scope_keys=scope_keys,
+                        estimated_usd=pre_call_est_usd,
+                        cap_overrides=cap_overrides or None,
+                    )
+                )
+            else:
+                for sk in dict.fromkeys(scope_keys):
+                    h = active_ledger.reserve(
+                        agent_id=receipt_caller_scope,
+                        scope_key=sk,
+                        estimated_usd=pre_call_est_usd,
+                        cap_usd=cap_overrides.get(sk),
+                    )
+                    reserved_handles.append(h)
+        except Exception as exc:
+            _rollback_budget("budget_reserve_failed")
+            if owns_ledger and active_ledger is not None:
+                try:
+                    active_ledger.close()
+                except Exception:
+                    pass
+                active_ledger = None
+            is_insufficient = (
+                (insufficient_cls and isinstance(exc, insufficient_cls))
+                or type(exc).__name__ == "InsufficientBudgetError"
+            )
+            b_code = "budget_exceeded" if is_insufficient else "budget_ledger_unavailable"
+            elapsed = int((time.monotonic() - t0) * 1000)
+            emitted, rec_path, err_code = _emit_jev_receipt(
+                receipt_ledger_path=receipt_ledger_path,
+                emit_receipt=emit_receipt,
+                call_id=primary_call_id,
+                parent_event_id=parent_event_id,
+                conversation_id=conversation_id,
+                provider="typesafe",
                 requested_model=model,
                 answered_model=None,
+                endpoint_url=endpoint_url,
+                caller_scope=receipt_caller_scope,
+                modality=modality,
+                status="unavailable",
+                latency_ms=elapsed,
+                attempts=0,
+                input_tokens=None,
+                output_tokens=None,
+                cost_usd_est=None,
+                cache_hit=False,
                 state_digest=state_digest,
+                input_sha256=input_sha256,
+                response_sha256=None,
+                judgment_key=judgment_key,
+                verification_state="not_requested",
+                image_digests=image_digests,
+                fallback_reason=b_code,
+                error_code=b_code,
+                http_error_summary=scrub_egress_text(f"{type(exc).__name__}: {exc}")[:240],
+            )
+            return _finalize_decision(
+                JevDecision(
+                    status="unavailable",
+                    answer=None,
+                    requested_model=model,
+                    answered_model=None,
+                    state_digest=state_digest,
+                    latency_ms=elapsed,
+                    attempts=0,
+                    input_tokens=None,
+                    fallback_reason=b_code,
+                    judgment_key=judgment_key,
+                    caller_scope=effective_scope,
+                    call_id=primary_call_id,
+                    input_sha256=input_sha256,
+                    image_digests=image_digests,
+                    endpoint_url=endpoint_url,
+                    receipt_path=rec_path,
+                    receipt_emitted=emitted,
+                    error_code=err_code,
+                ),
+                require_receipt_ledger=require_receipt_ledger,
+            )
+
+    try:
+        secret = _get_api_key()
+        url = f"{base_url.rstrip('/')}/v1/systemone"
+        headers: dict[str, str] = {
+            "Authorization": f"Bearer {secret}",
+            "Content-Type": "application/json",
+        }
+        if long_context:
+            headers["TypeSafe-Danger-Zone-Long-Context"] = "true"
+        has_box_question = any(
+            isinstance(q, Mapping) and q.get("type") == "box"
+            for q in questions_map.values()
+        )
+        if bool(enable_images) or bool(wire_assets) or has_box_question:
+            headers["TypeSafe-Danger-Zone-Images"] = "true"
+
+        is_vision_proactive = (
+            modality == "vision" or (bool(enable_images) and bool(wire_assets))
+        ) and len(questions_map) > 1
+        pass1_batches: list[dict[str, dict[str, Any]]] = (
+            plan_vision_question_batches(state_copy, questions_map, image_digests)
+            if is_vision_proactive
+            else [questions_map]
+        )
+
+        pass1_ok, pass1_records = _execute_batches_with_bisection(
+            model=model,
+            state=state_copy,
+            batches=pass1_batches,
+            wire_assets=wire_assets,
+            url=url,
+            headers=headers,
+            timeout_s=timeout_s,
+            max_retries=max_retries,
+            secret=secret,
+            opener=opener,
+            single_prevalidated_bytes=body_bytes,
+        )
+
+        sub_receipt_failed = False
+        if len(pass1_records) > 1:
+            sub_receipt_failed = _emit_sub_batch_receipts(
+                pass1_records,
+                parent_event_id=primary_call_id,
+                receipt_ledger_path=receipt_ledger_path,
+                emit_receipt=emit_receipt,
+                conversation_id=conversation_id,
+                requested_model=model,
+                endpoint_url=endpoint_url,
+                caller_scope=receipt_caller_scope,
+                modality=modality,
+                state_digest=state_digest,
+                judgment_key=judgment_key,
+                verification_state="not_requested",
+                image_digests=image_digests,
+                secret=secret,
+            )
+
+        if not pass1_ok:
+            failed_rec = pass1_records[-1]
+            status: DecisionStatus = failed_rec["status"]
+            fallback_reason = failed_rec.get("fallback_reason")
+            http_error_summary = failed_rec.get("http_error_summary")
+            _rollback_budget(str(fallback_reason or status))
+            attempts = sum(int(r.get("attempts", 0)) for r in pass1_records)
+            elapsed = int((time.monotonic() - t0) * 1000)
+            safe_fallback = (
+                _redact_secrets(fallback_reason, extra_secrets=(secret,) if secret else ())
+                if fallback_reason is not None
+                else None
+            )
+            emitted, rec_path, err_code = _emit_jev_receipt(
+                receipt_ledger_path=receipt_ledger_path,
+                emit_receipt=emit_receipt,
+                call_id=primary_call_id,
+                parent_event_id=parent_event_id,
+                conversation_id=conversation_id,
+                provider="typesafe",
+                requested_model=model,
+                answered_model=None,
+                endpoint_url=endpoint_url,
+                caller_scope=receipt_caller_scope,
+                modality=modality,
+                status=status,
                 latency_ms=elapsed,
                 attempts=attempts,
                 input_tokens=None,
-                fallback_reason=safe_fallback,
-                judgment_key=judgment_key,
-                caller_scope=effective_scope,
-                call_id=primary_call_id,
+                output_tokens=None,
+                cost_usd_est=None,
+                cache_hit=False,
+                state_digest=state_digest,
                 input_sha256=input_sha256,
+                response_sha256=None,
+                judgment_key=judgment_key,
+                verification_state="not_requested",
                 image_digests=image_digests,
-                endpoint_url=endpoint_url,
-                receipt_path=rec_path,
-                receipt_emitted=emitted,
-                error_code=err_code,
+                fallback_reason=safe_fallback,
+                error_code="receipt_write_failed" if sub_receipt_failed else safe_fallback,
                 http_error_summary=http_error_summary,
-            ),
-            require_receipt_ledger=require_receipt_ledger,
-        )
+            )
+            return _finalize_decision(
+                JevDecision(
+                    status=status,
+                    answer=None,
+                    requested_model=model,
+                    answered_model=None,
+                    state_digest=state_digest,
+                    latency_ms=elapsed,
+                    attempts=attempts,
+                    input_tokens=None,
+                    fallback_reason=safe_fallback,
+                    judgment_key=judgment_key,
+                    caller_scope=effective_scope,
+                    call_id=primary_call_id,
+                    input_sha256=input_sha256,
+                    image_digests=image_digests,
+                    endpoint_url=endpoint_url,
+                    receipt_path=rec_path,
+                    receipt_emitted=emitted,
+                    error_code=err_code,
+                    http_error_summary=http_error_summary,
+                ),
+                require_receipt_ledger=require_receipt_ledger,
+            )
 
-    validated, attempts, pass1_tokens, pass1_output_tokens, raw_response_sha256 = _merge_batch_records(pass1_records)
-    answer_dict: dict[str, Any] = copy.deepcopy(validated)
-    total_attempts = attempts
-    total_tokens = pass1_tokens
-    total_output_tokens = pass1_output_tokens
-    response_sha256 = raw_response_sha256
-    verification_state: VerificationState = "not_requested"
-    decision_fallback_reason: str | None = None
-    decision_http_error_summary: str | None = None
-    verification_detail: dict[str, Any] | None = None
-    pass2_receipt_failed = sub_receipt_failed
+        validated, attempts, pass1_tokens, pass1_output_tokens, raw_response_sha256 = _merge_batch_records(pass1_records)
+        answer_dict: dict[str, Any] = copy.deepcopy(validated)
+        total_attempts = attempts
+        total_tokens = pass1_tokens
+        total_output_tokens = pass1_output_tokens
+        response_sha256 = raw_response_sha256
+        verification_state: VerificationState = "not_requested"
+        decision_fallback_reason: str | None = None
+        decision_http_error_summary: str | None = None
+        verification_detail: dict[str, Any] | None = None
+        pass2_receipt_failed = sub_receipt_failed
 
-    if verify_order:
-        rotated_questions, did_rotate, has_single_choice = _rotate_choice_questions(questions_copy)
-        rotated_seq_lengths: dict[str, int] = {}
-        for qid, q_body in questions_map.items():
-            if q_body.get("type") == "choice":
-                crit = q_body.get("criteria")
-                if isinstance(crit, Sequence) and not isinstance(crit, (str, bytes)) and len(crit) >= 2:
-                    rotated_seq_lengths[qid] = len(crit)
+        if verify_order:
+            rotated_questions, did_rotate, has_single_choice = _rotate_choice_questions(questions_copy)
+            rotated_seq_lengths: dict[str, int] = {}
+            for qid, q_body in questions_map.items():
+                if q_body.get("type") == "choice":
+                    crit = q_body.get("criteria")
+                    if isinstance(crit, Sequence) and not isinstance(crit, (str, bytes)) and len(crit) >= 2:
+                        rotated_seq_lengths[qid] = len(crit)
 
-        if has_single_choice and not did_rotate:
-            verification_state = "unverifiable_single_choice"
-            answer_dict["review_needed"] = True
-            answer_dict["verification_state"] = verification_state
-            decision_fallback_reason = "unverifiable_single_choice"
-            verification_detail = {
-                "passes_sent": 1,
-                "wire_orders_distinct": False,
-                "pass1_attempts": attempts,
-                "pass2_attempts": 0,
-                "pass1_tokens": pass1_tokens,
-                "pass2_tokens": None,
-                "second_status": None,
-                "second_fallback_reason": None,
-            }
-        elif did_rotate:
-            rot_questions_map = _normalize_questions_map(rotated_questions)
-            rot_payload = _build_systemone_payload(model, state_copy, rot_questions_map, assets=wire_assets)
-            try:
-                rot_bytes = validate_request_payload(rot_payload)
-            except (TypeError, ValueError) as exc:
-                verification_state = "second_response_invalid"
+            if has_single_choice and not did_rotate:
+                verification_state = "unverifiable_single_choice"
                 answer_dict["review_needed"] = True
                 answer_dict["verification_state"] = verification_state
-                extra = (secret,) if secret else ()
-                redacted_exc = _redact_secrets(str(exc), extra_secrets=extra)
-                decision_fallback_reason = _redact_secrets(
-                    f"second_response_invalid: {redacted_exc[:120]}",
-                    extra_secrets=extra,
-                )
+                decision_fallback_reason = "unverifiable_single_choice"
                 verification_detail = {
                     "passes_sent": 1,
                     "wire_orders_distinct": False,
@@ -2064,187 +2713,229 @@ def ask_pack(
                     "pass2_attempts": 0,
                     "pass1_tokens": pass1_tokens,
                     "pass2_tokens": None,
-                    "second_status": "invalid",
-                    "second_fallback_reason": decision_fallback_reason,
+                    "second_status": None,
+                    "second_fallback_reason": None,
                 }
-            else:
-                wire_orders_distinct = rot_bytes != body_bytes
-                pass2_batches: list[dict[str, dict[str, Any]]] = (
-                    plan_vision_question_batches(state_copy, rot_questions_map, image_digests)
-                    if is_vision_proactive
-                    else [rot_questions_map]
-                )
-                pass2_t0 = time.monotonic()
-                pass2_ok, pass2_records = _execute_batches_with_bisection(
-                    model=model,
-                    state=state_copy,
-                    batches=pass2_batches,
-                    wire_assets=wire_assets,
-                    url=url,
-                    headers=headers,
-                    timeout_s=timeout_s,
-                    max_retries=max_retries,
-                    secret=secret,
-                    opener=opener,
-                    single_prevalidated_bytes=rot_bytes,
-                )
-                pass2_elapsed = int((time.monotonic() - pass2_t0) * 1000)
-                pass2_call_id = generate_uuidv7()
-                if len(pass2_records) > 1:
-                    if _emit_sub_batch_receipts(
-                        pass2_records,
-                        parent_event_id=pass2_call_id,
+            elif did_rotate:
+                rot_questions_map = _normalize_questions_map(rotated_questions)
+                rot_payload = _build_systemone_payload(model, state_copy, rot_questions_map, assets=wire_assets)
+                try:
+                    rot_bytes = validate_request_payload(rot_payload)
+                except (TypeError, ValueError) as exc:
+                    verification_state = "second_response_invalid"
+                    answer_dict["review_needed"] = True
+                    answer_dict["verification_state"] = verification_state
+                    extra = (secret,) if secret else ()
+                    redacted_exc = _redact_secrets(str(exc), extra_secrets=extra)
+                    decision_fallback_reason = _redact_secrets(
+                        f"second_response_invalid: {redacted_exc[:120]}",
+                        extra_secrets=extra,
+                    )
+                    verification_detail = {
+                        "passes_sent": 1,
+                        "wire_orders_distinct": False,
+                        "pass1_attempts": attempts,
+                        "pass2_attempts": 0,
+                        "pass1_tokens": pass1_tokens,
+                        "pass2_tokens": None,
+                        "second_status": "invalid",
+                        "second_fallback_reason": decision_fallback_reason,
+                    }
+                else:
+                    wire_orders_distinct = rot_bytes != body_bytes
+                    pass2_batches: list[dict[str, dict[str, Any]]] = (
+                        plan_vision_question_batches(state_copy, rot_questions_map, image_digests)
+                        if is_vision_proactive
+                        else [rot_questions_map]
+                    )
+                    pass2_t0 = time.monotonic()
+                    pass2_ok, pass2_records = _execute_batches_with_bisection(
+                        model=model,
+                        state=state_copy,
+                        batches=pass2_batches,
+                        wire_assets=wire_assets,
+                        url=url,
+                        headers=headers,
+                        timeout_s=timeout_s,
+                        max_retries=max_retries,
+                        secret=secret,
+                        opener=opener,
+                        single_prevalidated_bytes=rot_bytes,
+                    )
+                    pass2_elapsed = int((time.monotonic() - pass2_t0) * 1000)
+                    pass2_call_id = generate_uuidv7()
+                    if len(pass2_records) > 1:
+                        if _emit_sub_batch_receipts(
+                            pass2_records,
+                            parent_event_id=pass2_call_id,
+                            receipt_ledger_path=receipt_ledger_path,
+                            emit_receipt=emit_receipt,
+                            conversation_id=conversation_id,
+                            requested_model=model,
+                            endpoint_url=endpoint_url,
+                            caller_scope=receipt_caller_scope,
+                            modality=modality,
+                            state_digest=state_digest,
+                            judgment_key=judgment_key,
+                            verification_state="verified" if pass2_ok else "second_transport_failed",
+                            image_digests=image_digests,
+                            secret=secret,
+                        ):
+                            pass2_receipt_failed = True
+
+                    if pass2_ok:
+                        rot_validated, rot_attempts, rot_tokens, rot_output_tokens, rot_raw_response_sha256 = _merge_batch_records(pass2_records)
+                        rot_status: DecisionStatus = "ok"
+                        rot_err: str | None = None
+                        rot_http_summary: str | None = None
+                    else:
+                        rot_failed = pass2_records[-1]
+                        rot_validated = None
+                        rot_attempts = sum(int(r.get("attempts", 0)) for r in pass2_records)
+                        rot_in_vals = [r["input_tokens"] for r in pass2_records if r.get("input_tokens") is not None]
+                        rot_out_vals = [r["output_tokens"] for r in pass2_records if r.get("output_tokens") is not None]
+                        rot_tokens = sum(rot_in_vals) if rot_in_vals else None
+                        rot_output_tokens = sum(rot_out_vals) if rot_out_vals else None
+                        rot_status = rot_failed["status"]
+                        rot_err = rot_failed.get("fallback_reason")
+                        rot_http_summary = rot_failed.get("http_error_summary")
+                        rot_raw_response_sha256 = None
+
+                    total_attempts += rot_attempts
+                    rot_resp_sha256 = rot_raw_response_sha256 if rot_status == "ok" else None
+                    if total_tokens is not None and rot_tokens is not None:
+                        total_tokens += rot_tokens
+                    elif rot_tokens is not None:
+                        total_tokens = rot_tokens
+                    if total_output_tokens is not None and rot_output_tokens is not None:
+                        total_output_tokens += rot_output_tokens
+                    elif rot_output_tokens is not None:
+                        total_output_tokens = rot_output_tokens
+
+                    safe_rot_err = (
+                        _redact_secrets(rot_err, extra_secrets=(secret,) if secret else ())
+                        if rot_err is not None
+                        else None
+                    )
+                    pass2_emitted, _pass2_path, pass2_err_code = _emit_jev_receipt(
                         receipt_ledger_path=receipt_ledger_path,
                         emit_receipt=emit_receipt,
+                        call_id=pass2_call_id,
+                        parent_event_id=primary_call_id,
                         conversation_id=conversation_id,
+                        provider="typesafe",
                         requested_model=model,
+                        answered_model=str(rot_validated["model"]) if isinstance(rot_validated, Mapping) and "model" in rot_validated else None,
                         endpoint_url=endpoint_url,
                         caller_scope=receipt_caller_scope,
                         modality=modality,
+                        status=rot_status,
+                        latency_ms=pass2_elapsed,
+                        attempts=rot_attempts,
+                        input_tokens=rot_tokens,
+                        output_tokens=rot_output_tokens,
+                        cost_usd_est=_estimate_cost_usd(rot_tokens, rot_output_tokens),
+                        cache_hit=False,
                         state_digest=state_digest,
+                        input_sha256=hashlib.sha256(rot_bytes).hexdigest(),
+                        response_sha256=rot_resp_sha256,
                         judgment_key=judgment_key,
-                        verification_state="verified" if pass2_ok else "second_transport_failed",
+                        verification_state="verified" if rot_status == "ok" else "second_transport_failed",
                         image_digests=image_digests,
-                        secret=secret,
-                    ):
+                        fallback_reason=safe_rot_err,
+                        error_code=safe_rot_err,
+                        http_error_summary=rot_http_summary,
+                    )
+                    if emit_receipt and receipt_ledger_path is not None and not pass2_emitted and pass2_err_code == "receipt_write_failed":
                         pass2_receipt_failed = True
 
-                if pass2_ok:
-                    rot_validated, rot_attempts, rot_tokens, rot_output_tokens, rot_raw_response_sha256 = _merge_batch_records(pass2_records)
-                    rot_status: DecisionStatus = "ok"
-                    rot_err: str | None = None
-                    rot_http_summary: str | None = None
-                else:
-                    rot_failed = pass2_records[-1]
-                    rot_validated = None
-                    rot_attempts = sum(int(r.get("attempts", 0)) for r in pass2_records)
-                    rot_in_vals = [r["input_tokens"] for r in pass2_records if r.get("input_tokens") is not None]
-                    rot_out_vals = [r["output_tokens"] for r in pass2_records if r.get("output_tokens") is not None]
-                    rot_tokens = sum(rot_in_vals) if rot_in_vals else None
-                    rot_output_tokens = sum(rot_out_vals) if rot_out_vals else None
-                    rot_status = rot_failed["status"]
-                    rot_err = rot_failed.get("fallback_reason")
-                    rot_http_summary = rot_failed.get("http_error_summary")
-                    rot_raw_response_sha256 = None
-
-                total_attempts += rot_attempts
-                rot_resp_sha256 = rot_raw_response_sha256 if rot_status == "ok" else None
-                if total_tokens is not None and rot_tokens is not None:
-                    total_tokens += rot_tokens
-                elif rot_tokens is not None:
-                    total_tokens = rot_tokens
-                if total_output_tokens is not None and rot_output_tokens is not None:
-                    total_output_tokens += rot_output_tokens
-                elif rot_output_tokens is not None:
-                    total_output_tokens = rot_output_tokens
-
-                safe_rot_err = (
-                    _redact_secrets(rot_err, extra_secrets=(secret,) if secret else ())
-                    if rot_err is not None
-                    else None
-                )
-                pass2_emitted, _pass2_path, pass2_err_code = _emit_jev_receipt(
-                    receipt_ledger_path=receipt_ledger_path,
-                    emit_receipt=emit_receipt,
-                    call_id=pass2_call_id,
-                    parent_event_id=primary_call_id,
-                    conversation_id=conversation_id,
-                    provider="typesafe",
-                    requested_model=model,
-                    answered_model=str(rot_validated["model"]) if isinstance(rot_validated, Mapping) and "model" in rot_validated else None,
-                    endpoint_url=endpoint_url,
-                    caller_scope=receipt_caller_scope,
-                    modality=modality,
-                    status=rot_status,
-                    latency_ms=pass2_elapsed,
-                    attempts=rot_attempts,
-                    input_tokens=rot_tokens,
-                    output_tokens=rot_output_tokens,
-                    cost_usd_est=_estimate_cost_usd(rot_tokens, rot_output_tokens),
-                    cache_hit=False,
-                    state_digest=state_digest,
-                    input_sha256=hashlib.sha256(rot_bytes).hexdigest(),
-                    response_sha256=rot_resp_sha256,
-                    judgment_key=judgment_key,
-                    verification_state="verified" if rot_status == "ok" else "second_transport_failed",
-                    image_digests=image_digests,
-                    fallback_reason=safe_rot_err,
-                    error_code=safe_rot_err,
-                    http_error_summary=rot_http_summary,
-                )
-                if emit_receipt and receipt_ledger_path is not None and not pass2_emitted and pass2_err_code == "receipt_write_failed":
-                    pass2_receipt_failed = True
-
-                if rot_status != "ok" or rot_validated is None:
-                    decision_http_error_summary = rot_http_summary
-                    if rot_err and "timeout" in rot_err.lower():
-                        verification_state = "timeout_or_budget"
-                        decision_fallback_reason = "timeout_or_budget"
-                    elif rot_status == "invalid":
-                        verification_state = "second_response_invalid"
-                        decision_fallback_reason = f"second_response_invalid: {rot_err or 'invalid'}"
+                    if rot_status != "ok" or rot_validated is None:
+                        decision_http_error_summary = rot_http_summary
+                        if rot_err and "timeout" in rot_err.lower():
+                            verification_state = "timeout_or_budget"
+                            decision_fallback_reason = "timeout_or_budget"
+                        elif rot_status == "invalid":
+                            verification_state = "second_response_invalid"
+                            decision_fallback_reason = f"second_response_invalid: {rot_err or 'invalid'}"
+                        else:
+                            verification_state = "second_transport_failed"
+                            decision_fallback_reason = f"second_transport_failed: {rot_err or 'unavailable'}"
+                        answer_dict["review_needed"] = True
+                        answer_dict["verification_state"] = verification_state
                     else:
-                        verification_state = "second_transport_failed"
-                        decision_fallback_reason = f"second_transport_failed: {rot_err or 'unavailable'}"
-                    answer_dict["review_needed"] = True
-                    answer_dict["verification_state"] = verification_state
-                else:
-                    orig_picks = _extract_choice_picks(validated.get("answers"))
-                    rot_picks = _extract_choice_picks(
-                        rot_validated.get("answers"),
-                        rotated_seq_lengths=rotated_seq_lengths,
-                    )
-                    choice_qids = {
-                        qid for qid, q_body in questions_map.items() if q_body.get("type") == "choice"
+                        orig_picks = _extract_choice_picks(validated.get("answers"))
+                        rot_picks = _extract_choice_picks(
+                            rot_validated.get("answers"),
+                            rotated_seq_lengths=rotated_seq_lengths,
+                        )
+                        choice_qids = {
+                            qid for qid, q_body in questions_map.items() if q_body.get("type") == "choice"
+                        }
+                        missing_in_either = any(
+                            qid not in orig_picks or qid not in rot_picks for qid in choice_qids
+                        )
+                        if missing_in_either:
+                            verification_state = "missing_choice"
+                            answer_dict["review_needed"] = True
+                            answer_dict["verification_state"] = verification_state
+                            decision_fallback_reason = "missing_choice"
+                        elif orig_picks != rot_picks:
+                            verification_state = "disagreed"
+                            answer_dict["review_needed"] = True
+                            answer_dict["verification_state"] = verification_state
+                            decision_fallback_reason = "order_verification_disagreed"
+                        else:
+                            verification_state = "verified"
+
+                    verification_detail = {
+                        "passes_sent": 2,
+                        "wire_orders_distinct": wire_orders_distinct,
+                        "pass1_attempts": attempts,
+                        "pass2_attempts": rot_attempts,
+                        "pass1_tokens": pass1_tokens,
+                        "pass2_tokens": rot_tokens,
+                        "second_status": rot_status,
+                        "second_fallback_reason": safe_rot_err,
+                        "pass2_call_id": pass2_call_id,
+                        "pass2_http_error_summary": rot_http_summary,
                     }
-                    missing_in_either = any(
-                        qid not in orig_picks or qid not in rot_picks for qid in choice_qids
-                    )
-                    if missing_in_either:
-                        verification_state = "missing_choice"
-                        answer_dict["review_needed"] = True
-                        answer_dict["verification_state"] = verification_state
-                        decision_fallback_reason = "missing_choice"
-                    elif orig_picks != rot_picks:
-                        verification_state = "disagreed"
-                        answer_dict["review_needed"] = True
-                        answer_dict["verification_state"] = verification_state
-                        decision_fallback_reason = "order_verification_disagreed"
-                    else:
-                        verification_state = "verified"
-
+            else:
+                verification_state = "not_requested"
                 verification_detail = {
-                    "passes_sent": 2,
-                    "wire_orders_distinct": wire_orders_distinct,
+                    "passes_sent": 1,
+                    "wire_orders_distinct": False,
                     "pass1_attempts": attempts,
-                    "pass2_attempts": rot_attempts,
+                    "pass2_attempts": 0,
                     "pass1_tokens": pass1_tokens,
-                    "pass2_tokens": rot_tokens,
-                    "second_status": rot_status,
-                    "second_fallback_reason": safe_rot_err,
-                    "pass2_call_id": pass2_call_id,
-                    "pass2_http_error_summary": rot_http_summary,
+                    "pass2_tokens": None,
+                    "second_status": None,
+                    "second_fallback_reason": None,
                 }
-        else:
-            verification_state = "not_requested"
-            verification_detail = {
-                "passes_sent": 1,
-                "wire_orders_distinct": False,
-                "pass1_attempts": attempts,
-                "pass2_attempts": 0,
-                "pass1_tokens": pass1_tokens,
-                "pass2_tokens": None,
-                "second_status": None,
-                "second_fallback_reason": None,
-            }
 
-    safe_decision_fallback = (
-        _redact_secrets(decision_fallback_reason, extra_secrets=(secret,) if secret else ())
-        if decision_fallback_reason is not None
-        else None
-    )
-    elapsed = int((time.monotonic() - t0) * 1000)
-    cost_usd_est = _estimate_cost_usd(total_tokens, total_output_tokens)
+        safe_decision_fallback = (
+            _redact_secrets(decision_fallback_reason, extra_secrets=(secret,) if secret else ())
+            if decision_fallback_reason is not None
+            else None
+        )
+        elapsed = int((time.monotonic() - t0) * 1000)
+        cost_usd_est = _estimate_cost_usd(total_tokens, total_output_tokens)
+        actual_commit_usd = (
+            cost_usd_est
+            if (cost_usd_est is not None and math.isfinite(cost_usd_est) and cost_usd_est > 0.0)
+            else pre_call_est_usd
+        )
+        _commit_budget(actual_commit_usd)
+    except Exception:
+        _rollback_budget("exception")
+        raise
+    finally:
+        if not budget_committed_or_rolled_back:
+            _rollback_budget("unhandled_exit")
+        if owns_ledger and active_ledger is not None:
+            try:
+                active_ledger.close()
+            except Exception:
+                pass
     emitted, rec_path, err_code = _emit_jev_receipt(
         receipt_ledger_path=receipt_ledger_path,
         emit_receipt=emit_receipt,
@@ -3084,7 +3775,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         _emit_summary(out)
     else:
         print(json.dumps(out, indent=2, sort_keys=True))
-    return 0 if decision.status == "ok" else 1
+    return 0 if decision.status == "ok" else (
+        EXIT_BUDGET_EXCEEDED
+        if decision.error_code == "budget_exceeded" or decision.fallback_reason == "budget_exceeded"
+        else 1
+    )
 
 
 def extract_topology_features(task: dict[str, Any]) -> dict[str, float]:

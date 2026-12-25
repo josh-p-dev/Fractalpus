@@ -118,7 +118,7 @@ Files stamped by `fractalpus init`:
 > **Live Release Summary (`v3.3.0` — Auto-Synced):**
 > - **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`) — zero arbitrary slot caps; bounded only by disjoint file ownership and physical backpressure.
 > - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
-> - **Verified Surface Parity:** `59` top-level `fractalpus` CLI commands · `5` PCP levels × `9` core PCP roles · `17` bundled skills · `64` scripts.
+> - **Verified Surface Parity:** `59` top-level `fractalpus` CLI commands · `5` PCP levels × `9` core PCP roles · `18` bundled skills · `65` scripts.
 > - **Latest Highlights (`v3.3.0` from `CHANGELOG.md`):**
 >   - **Sleep Consolidation & Living Brain Engine (`#1696`, `41fe18e`, `#1668/#1670-#1673`):** Shipped auto-graveyard antibody injection, cognitive-trace to `$0` SmartScript mining, GEPA evolving specialization…
 >   - **Always-On CI Invariants & Bus/Hook Hardening (`#1716`, `7a5ae82`, `#1682/#1663/#1679/#1685/#1686`):** Pinned always-on CI invariants in `fast-gate-static`, shipped the `<9s` parallel `pre-pr-verify` `$0`…
@@ -396,7 +396,7 @@ L0 (org_bus:L1) -> L1 (org_bus:L2) -> L2 (org_bus:L3) -> Top-Level Mode A L3 -> 
 
 - **Core Orchestration & Tiers:** `init-org`, `upgrade`, `l0`, `l1`, `l2`, `l3`, `chief-of-staff`, `/ops-delegate`
 - **Planning, Board & Recovery:** `research-plan`, `gh-board`, `pcp`, `shift-handoff`, `rsi-loop`
-- **Computer Use & Adversarial QA:** `cul`, `astra-sniper`, `borax-party`, `peer-reviewer`
+- **Computer Use & Adversarial QA:** `cul`, `astra-sniper`, `borax-party`, `exorcise`, `peer-reviewer`
 
 ### RSI Ethos
 

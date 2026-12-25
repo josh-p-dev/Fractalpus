@@ -45,3 +45,31 @@ tmp/
 # Rust build artifacts
 target/
 crates/**/target/
+
+# Media, browser profiles, DevTools port, and Jev/budget runtime state
+*.mp4
+*.webm
+*.gif
+*.png
+*.jpg
+*.jpeg
+*.bmp
+*.webp
+browser-profile/
+DevToolsActivePort
+.ops/jev_receipts.jsonl
+.ops/jev_receipts.*.jsonl
+.ops/jev_receipts.jsonl.lock
+.ops/budget_ledger.db
+.ops/budget_ledger.db-wal
+.ops/budget_ledger.db-shm
+.ops/*.db
+.ops/*.db-wal
+.ops/*.db-shm
+.ops/dogfood/
+
+# Approved tracked assets
+!assets/ghost-in-the-shell-swarm-hands.jpg
+!assets/fractalpus-hero.jpg
+!assets/lore/*.jpg
+!assets/*.svg

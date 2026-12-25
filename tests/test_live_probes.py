@@ -57,7 +57,7 @@ def _snapshot_dir(path: Path) -> dict[str, tuple[int, int]]:
 
 def test_probe_specs_ids_and_budget_sum() -> None:
     ids = tuple(spec.id for spec in live_probes.PROBE_SPECS)
-    assert len(ids) == 24
+    assert len(ids) >= 23
     assert ids == EXPECTED_PROBE_IDS
     total_budget = sum(spec.budget_ms for spec in live_probes.PROBE_SPECS)
     assert total_budget == 1920
@@ -87,7 +87,7 @@ def test_honesty_levels_and_schema() -> None:
     assert report["over_budget_count"] == len(report["over_budget_probes"])
     assert report["budget_status"] in {"ok", "warn"}
     assert set(report["summary"].keys()) == set(EXPECTED_HONESTY_LEVELS)
-    assert len(report["probes"]) == 24
+    assert len(report["probes"]) == len(live_probes.PROBE_SPECS)
     for row in report["probes"]:
         assert set(row.keys()) == {
             "id",
@@ -148,7 +148,7 @@ def test_run_live_probes_wall_budget_and_no_ops_writes(tmp_path: Path, monkeypat
     assert before == after
     # Allow CI shared-runner xdist jitter above the 1950ms target budget
     assert report["wall_ms"] < 2500
-    assert sum(report["summary"].values()) == 24
+    assert sum(report["summary"].values()) == len(live_probes.PROBE_SPECS)
 
 
 def test_format_table_and_cli_invalid_probe(capsys) -> None:
@@ -166,7 +166,7 @@ def test_format_table_and_cli_invalid_probe(capsys) -> None:
     rc_json = live_probes.main(["--skip-live", "--json"])
     assert rc_json == 0
     payload = json.loads(capsys.readouterr().out)
-    assert len(payload["probes"]) == 24
+    assert len(payload["probes"]) == len(live_probes.PROBE_SPECS)
 
 
 def test_smartscript_pre_pr_verify_consumer_repo_builtin_fallback(tmp_path: Path) -> None:

@@ -181,7 +181,9 @@ def test_live_repo_doc_sync_parity_passes() -> None:
     assert doc_sync["ok"] is True
     assert len(doc_sync["cli_commands"]) == 59, doc_sync["cli_commands"]
     assert len(doc_sync["pcp_roles"]) == 9, doc_sync["pcp_roles"]
-    assert len(doc_sync["skills"]) == 17, doc_sync["skills"]
+    disk_skills = sorted(p.parent.name for p in (REPO_ROOT / "skills").glob("*/SKILL.md"))
+    assert len(disk_skills) >= 18 and "exorcise" in disk_skills, disk_skills
+    assert doc_sync["skills"] == disk_skills, doc_sync["skills"]
     assert len(doc_sync["docs_checked"]) == 4, doc_sync["docs_checked"]
     assert doc_sync["docs_checked"] == [*CORE_DOCS, CHANGELOG_DOC]
 
@@ -196,13 +198,15 @@ def test_cli_json_and_human_outputs_include_doc_sync() -> None:
     assert payload["doc_sync"]["ok"] is True
     assert len(payload["doc_sync"]["cli_commands"]) == 59
     assert len(payload["doc_sync"]["pcp_roles"]) == 9
-    assert len(payload["doc_sync"]["skills"]) == 17
+    disk_skills = sorted(p.parent.name for p in (REPO_ROOT / "skills").glob("*/SKILL.md"))
+    assert len(disk_skills) >= 18 and "exorcise" in disk_skills, disk_skills
+    assert payload["doc_sync"]["skills"] == disk_skills
     assert len(payload["doc_sync"]["docs_checked"]) == 4
 
     human_proc = _run_hygiene_cli("--repo", str(REPO_ROOT))
     assert human_proc.returncode == 0, human_proc.stdout + human_proc.stderr
     assert "doc_sync:" in human_proc.stdout
-    assert "cli=59 roles=9 skills=17 docs=4" in human_proc.stdout
+    assert f"cli=59 roles=9 skills={len(disk_skills)} docs=4" in human_proc.stdout
 
 
 def test_doc_sync_detects_undocumented_cli_subcommand(tmp_path: Path) -> None:

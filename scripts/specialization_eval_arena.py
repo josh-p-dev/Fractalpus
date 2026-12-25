@@ -25,7 +25,7 @@ import re
 import sys
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -894,6 +894,844 @@ def evaluate_specialization_arena(
 
 
 # ---------------------------------------------------------------------------
+# Overlay Shadow A/B Evaluation & Closed-Loop Cycle
+# ---------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class OverlayShadowEvalResult:
+    """Immutable result of shadow A/B evaluation for an emergent specialist overlay."""
+
+    overlay_id: str
+    proposal_id: str
+    decision: str
+    reasons: tuple[str, ...]
+    char_budget_ok: bool
+    eprocess_statistic: float
+    negative_controls_passed: int
+    negative_controls_total: int
+    holdout_receipt_sha256: str
+    auto_retired: bool
+    arena_receipt: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable dictionary representation."""
+        return {
+            "overlay_id": self.overlay_id,
+            "proposal_id": self.proposal_id,
+            "decision": self.decision,
+            "reasons": list(self.reasons),
+            "char_budget_ok": self.char_budget_ok,
+            "eprocess_statistic": self.eprocess_statistic,
+            "negative_controls_passed": self.negative_controls_passed,
+            "negative_controls_total": self.negative_controls_total,
+            "holdout_receipt_sha256": self.holdout_receipt_sha256,
+            "auto_retired": self.auto_retired,
+            "arena_receipt": dict(self.arena_receipt),
+        }
+
+
+def compute_paired_eprocess(
+    specialist_wins: int,
+    specialist_trials: int,
+    generalist_wins: int,
+    generalist_trials: int,
+) -> float:
+    """Compute a one-sided Beta-Binomial vs pooled-Bernoulli Bayes-factor e-process."""
+    for name, value in (
+        ("specialist_wins", specialist_wins),
+        ("specialist_trials", specialist_trials),
+        ("generalist_wins", generalist_wins),
+        ("generalist_trials", generalist_trials),
+    ):
+        if not _is_strict_int(value) or value < 0:
+            raise ValueError(f"{name} must be a non-negative int, got {value!r}")
+    if specialist_wins > specialist_trials:
+        raise ValueError(
+            f"specialist_wins ({specialist_wins}) cannot exceed specialist_trials ({specialist_trials})"
+        )
+    if generalist_wins > generalist_trials:
+        raise ValueError(
+            f"generalist_wins ({generalist_wins}) cannot exceed generalist_trials ({generalist_trials})"
+        )
+
+    if specialist_trials == 0 or generalist_trials == 0:
+        return 1.0
+
+    p_spec = specialist_wins / specialist_trials
+    p_gen = generalist_wins / generalist_trials
+    if p_spec <= p_gen:
+        return 1.0
+
+    w_s, n_s = specialist_wins, specialist_trials
+    w_g, n_g = generalist_wins, generalist_trials
+    log_l1 = (
+        math.lgamma(w_s + 1) + math.lgamma(n_s - w_s + 1) - math.lgamma(n_s + 2)
+    ) + (
+        math.lgamma(w_g + 1) + math.lgamma(n_g - w_g + 1) - math.lgamma(n_g + 2)
+    )
+    w_tot = w_s + w_g
+    n_tot = n_s + n_g
+    p0 = w_tot / n_tot
+    log_l0 = (w_tot * math.log(p0) if w_tot > 0 else 0.0) + (
+        (n_tot - w_tot) * math.log(1.0 - p0) if w_tot < n_tot else 0.0
+    )
+    log_e = min(log_l1 - log_l0, 700.0)
+    return round(max(1.0, math.exp(log_e)), 6)
+
+
+def _extract_proposal_field(proposal_or_dict: Any, field: str, default: Any) -> Any:
+    if isinstance(proposal_or_dict, dict):
+        return proposal_or_dict.get(field, default)
+    return getattr(proposal_or_dict, field, default)
+
+
+def run_overlay_shadow_ab_eval(
+    proposal_or_dict: Any,
+    pack: dict[str, Any],
+    trials: Sequence[TrialRecord],
+    verifier_votes: Sequence[VerifierVote | dict[str, str]] | None,
+    *,
+    prev_delta: float = 0.0,
+    noise_floor: float = 0.0,
+    honesty_tag: str = "unit_verified",
+    external_run_receipt: dict[str, Any] | None = None,
+    min_eprocess: float = 40.0,
+    eprocess_statistic: float | None = None,
+    negative_controls_passed: int | None = None,
+    budget_tolerance: float = DEFAULT_BUDGET_PARITY_TOLERANCE,
+    verifier_votes_external: bool = False,
+) -> OverlayShadowEvalResult:
+    """Evaluate a candidate emergent overlay in shadow A/B mode with fail-closed gates."""
+    overlay_id = str(_extract_proposal_field(proposal_or_dict, "overlay_id", ""))
+    proposal_id = str(_extract_proposal_field(proposal_or_dict, "proposal_id", ""))
+    instructions = _extract_proposal_field(proposal_or_dict, "instructions", "")
+    max_chars = _extract_proposal_field(proposal_or_dict, "max_chars", 800)
+    state = str(_extract_proposal_field(proposal_or_dict, "state", "SHADOW_EVAL"))
+    raw_parent_sha = _extract_proposal_field(proposal_or_dict, "parent_overlay_sha256", "")
+    parent_overlay_sha256 = "" if raw_parent_sha is None else str(raw_parent_sha)
+
+    char_budget_ok = (
+        _is_strict_int(max_chars)
+        and 100 <= max_chars <= 1200
+        and isinstance(instructions, str)
+        and len(instructions) <= max_chars
+    )
+
+    if isinstance(min_eprocess, bool) or not isinstance(min_eprocess, (int, float)) or not math.isfinite(min_eprocess):
+        raise ValueError(f"min_eprocess must be a finite number, got {min_eprocess!r}")
+
+    arena_receipt = evaluate_specialization_arena(
+        suite_id=f"overlay-shadow-{overlay_id}",
+        pack=pack,
+        trials=trials,
+        verifier_votes=verifier_votes,
+        honesty_tag=honesty_tag,
+        external_run_receipt=external_run_receipt,
+        prev_delta=prev_delta,
+        noise_floor=noise_floor,
+        budget_tolerance=budget_tolerance,
+        allow_budget_skew=True,
+        verifier_votes_external=verifier_votes_external,
+    )
+
+    arms = arena_receipt["arms"]
+    spec_arm = arms["specialist"]
+    gen_arm = arms["generalist_matched_budget"]
+    spec_pass_rate = float(arena_receipt["specialist_pass_rate"])
+    negative_controls_total = 4
+
+    if negative_controls_passed is not None:
+        if not _is_strict_int(negative_controls_passed) or not (
+            0 <= negative_controls_passed <= negative_controls_total
+        ):
+            raise ValueError(
+                f"negative_controls_passed must be an int in 0..{negative_controls_total}, "
+                f"got {negative_controls_passed!r}"
+            )
+        nc_passed = negative_controls_passed
+    else:
+        nc_checks = (
+            spec_pass_rate > float(arms["wrong_role_control"]["pass_rate"]),
+            spec_pass_rate > float(arms["prompt_ablation_control"]["pass_rate"]),
+            spec_pass_rate > float(arms["stale_specialization_control"]["pass_rate"]),
+            bool(arena_receipt["witness_stripped"])
+            and float(arena_receipt["budget_parity_ratio"]) <= float(budget_tolerance),
+        )
+        nc_passed = sum(1 for passed in nc_checks if passed)
+
+    if eprocess_statistic is not None:
+        if (
+            isinstance(eprocess_statistic, bool)
+            or not isinstance(eprocess_statistic, (int, float))
+            or not math.isfinite(eprocess_statistic)
+        ):
+            raise ValueError(
+                f"eprocess_statistic must be a finite number, got {eprocess_statistic!r}"
+            )
+        eproc = float(eprocess_statistic)
+    else:
+        eproc = compute_paired_eprocess(
+            int(spec_arm["wins"]),
+            int(spec_arm["trials"]),
+            int(gen_arm["wins"]),
+            int(gen_arm["trials"]),
+        )
+
+    hard_fail_reasons: list[str] = []
+    if not char_budget_ok:
+        hard_fail_reasons.append("char_budget_exceeded")
+    if not bool(arena_receipt["monotonic_ok"]) or int(arena_receipt["regression_count"]) > 0:
+        hard_fail_reasons.append("monotonic_regression")
+    if not bool(arena_receipt["non_ceiling_ok"]):
+        hard_fail_reasons.append("non_ceiling_failed")
+    if nc_passed < negative_controls_total:
+        hard_fail_reasons.append(
+            f"negative_controls_failed:{nc_passed}/{negative_controls_total}"
+        )
+
+    if hard_fail_reasons:
+        if state == "ACTIVE" and bool(parent_overlay_sha256):
+            decision = "REVERT"
+        else:
+            decision = "RETIRE"
+        auto_retired = True
+        reasons = tuple(hard_fail_reasons)
+    elif bool(arena_receipt["specialist_beats_generalist"]) and eproc >= float(min_eprocess):
+        decision = "PROMOTE"
+        auto_retired = False
+        reasons = ("all_gates_passed",)
+    else:
+        hold_reasons: list[str] = []
+        if eproc < float(min_eprocess):
+            hold_reasons.append("eprocess_below_gate")
+        if not bool(arena_receipt["specialist_beats_generalist"]):
+            hold_reasons.append("specialist_does_not_beat_generalist")
+        decision = "HOLD"
+        auto_retired = False
+        reasons = tuple(hold_reasons)
+
+    return OverlayShadowEvalResult(
+        overlay_id=overlay_id,
+        proposal_id=proposal_id,
+        decision=decision,
+        reasons=reasons,
+        char_budget_ok=char_budget_ok,
+        eprocess_statistic=eproc,
+        negative_controls_passed=nc_passed,
+        negative_controls_total=negative_controls_total,
+        holdout_receipt_sha256=str(arena_receipt["provenance_sha256"]),
+        auto_retired=auto_retired,
+        arena_receipt=arena_receipt,
+    )
+
+
+def _load_role_overlay_module() -> ModuleType:
+    """Load sibling role_overlay.py without sys.path mutations or bare scripts imports."""
+    scripts_dir = Path(__file__).resolve().parent
+    loader_path = scripts_dir / "_sibling_loader.py"
+    if loader_path.is_file():
+        loader_mod = sys.modules.get("_sibling_loader")
+        if loader_mod is None:
+            loader_spec = importlib.util.spec_from_file_location(
+                "_sibling_loader", loader_path
+            )
+            if loader_spec is not None and loader_spec.loader is not None:
+                loader_mod = importlib.util.module_from_spec(loader_spec)
+                sys.modules["_sibling_loader"] = loader_mod
+                try:
+                    loader_spec.loader.exec_module(loader_mod)
+                except BaseException:
+                    sys.modules.pop("_sibling_loader", None)
+                    raise
+        if loader_mod is not None and hasattr(loader_mod, "load_sibling_module"):
+            return loader_mod.load_sibling_module("role_overlay", base_dir=scripts_dir)
+
+    cached = sys.modules.get("role_overlay")
+    if cached is not None:
+        return cached
+    target = scripts_dir / "role_overlay.py"
+    if not target.is_file():
+        raise ImportError(f"Could not locate sibling role_overlay module at {target}")
+    spec = importlib.util.spec_from_file_location("role_overlay", target)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load sibling role_overlay module from {target}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["role_overlay"] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop("role_overlay", None)
+        raise
+    return module
+
+
+def run_closed_loop_overlay_cycle(
+    outcomes_or_path: str | Path | Sequence[Any],
+    registry_path: str | Path,
+    pack: dict[str, Any],
+    trials_by_overlay: dict[str, Sequence[TrialRecord]],
+    verifier_votes: Sequence[VerifierVote | dict[str, str]] | None,
+    *,
+    negative_ledger_path: str | Path | None = None,
+    overlays_jsonl_path: str | Path | None = None,
+    min_cluster_size: int = 3,
+    prev_delta: float = 0.0,
+    noise_floor: float = 0.0,
+    honesty_tag: str = "unit_verified",
+    external_run_receipt: dict[str, Any] | None = None,
+    min_eprocess: float = 40.0,
+    verifier_votes_external: bool = False,
+) -> dict[str, Any]:
+    """Run cluster mining, shadow A/B evaluation, lifecycle decisions, and JSONL sync."""
+    role_overlay = _load_role_overlay_module()
+    controller = role_overlay.OverlayLifecycleController(
+        registry_path,
+        negative_ledger_path=negative_ledger_path,
+        overlays_jsonl_path=overlays_jsonl_path,
+    )
+    proposed = controller.propose_from_clusters(
+        outcomes_or_path,
+        min_cluster_size=min_cluster_size,
+        auto_enter_shadow=True,
+    )
+
+    promoted_ids: list[str] = []
+    held_ids: list[str] = []
+    retired_ids: list[str] = []
+    reverted_ids: list[str] = []
+    results: list[dict[str, Any]] = []
+
+    for entry in proposed:
+        overlay_id = str(_extract_proposal_field(entry, "overlay_id", ""))
+        families = _extract_proposal_field(entry, "applicability_task_families", ()) or ()
+        selected_trials: Sequence[TrialRecord] | None = None
+        if overlay_id in trials_by_overlay:
+            selected_trials = trials_by_overlay[overlay_id]
+        elif families and str(families[0]) in trials_by_overlay:
+            selected_trials = trials_by_overlay[str(families[0])]
+        elif "__default__" in trials_by_overlay:
+            selected_trials = trials_by_overlay["__default__"]
+
+        if selected_trials is None:
+            continue
+
+        shadow_res = run_overlay_shadow_ab_eval(
+            entry,
+            pack=pack,
+            trials=selected_trials,
+            verifier_votes=verifier_votes,
+            prev_delta=prev_delta,
+            noise_floor=noise_floor,
+            honesty_tag=honesty_tag,
+            external_run_receipt=external_run_receipt,
+            min_eprocess=min_eprocess,
+            verifier_votes_external=verifier_votes_external,
+        )
+        shadow_payload = shadow_res.to_dict()
+        shadow_payload.setdefault("receipt_sha256", shadow_res.holdout_receipt_sha256)
+        decision_res = controller.evaluate_and_decide(
+            overlay_id,
+            shadow_payload,
+            min_eprocess=min_eprocess,
+            eprocess_statistic=shadow_res.eprocess_statistic,
+            negative_controls_passed=shadow_res.negative_controls_passed,
+            negative_controls_total=shadow_res.negative_controls_total,
+            reason="; ".join(shadow_res.reasons),
+        )
+
+        effective_decision = str(
+            _extract_proposal_field(decision_res, "decision", shadow_res.decision)
+        )
+        if effective_decision == "PROMOTE":
+            promoted_ids.append(overlay_id)
+        elif effective_decision == "HOLD":
+            held_ids.append(overlay_id)
+        elif effective_decision == "REVERT":
+            reverted_ids.append(overlay_id)
+        else:
+            retired_ids.append(overlay_id)
+
+        if hasattr(decision_res, "to_dict"):
+            serialized_lifecycle = decision_res.to_dict()
+        elif dataclasses.is_dataclass(decision_res) and not isinstance(decision_res, type):
+            serialized_lifecycle = dataclasses.asdict(decision_res)
+        else:
+            serialized_lifecycle = decision_res
+
+        results.append(
+            {
+                "overlay_id": overlay_id,
+                "proposal_id": shadow_res.proposal_id,
+                "decision": effective_decision,
+                "reasons": list(shadow_res.reasons),
+                "eprocess_statistic": shadow_res.eprocess_statistic,
+                "negative_controls_passed": shadow_res.negative_controls_passed,
+                "negative_controls_total": shadow_res.negative_controls_total,
+                "holdout_receipt_sha256": shadow_res.holdout_receipt_sha256,
+                "auto_retired": shadow_res.auto_retired,
+                "shadow_eval": shadow_res.to_dict(),
+                "lifecycle_result": serialized_lifecycle,
+            }
+        )
+
+    if overlays_jsonl_path is not None:
+        controller.registry.sync_overlays_jsonl(overlays_jsonl_path)
+
+    active_overlays = [dict(item) for item in controller.registry.list_active()]
+    receipt_body: dict[str, Any] = {
+        "ok": True,
+        "pack_id": str(pack["pack_id"]),
+        "clusters_proposed": len(proposed),
+        "evaluated_count": len(results),
+        "promoted_ids": promoted_ids,
+        "held_ids": held_ids,
+        "retired_ids": retired_ids,
+        "reverted_ids": reverted_ids,
+        "active_overlays": active_overlays,
+        "results": results,
+        "overlays_jsonl_path": (
+            str(overlays_jsonl_path) if overlays_jsonl_path is not None else None
+        ),
+        "negative_ledger_path": (
+            str(negative_ledger_path) if negative_ledger_path is not None else None
+        ),
+    }
+    receipt_body["cycle_receipt_sha256"] = canonical_sha256(receipt_body)
+    return receipt_body
+
+
+# ---------------------------------------------------------------------------
+# Squad vs Solo vs Matched-Budget Generalist Arena
+# ---------------------------------------------------------------------------
+
+
+def _extract_mapping_or_attr(obj: Any, field: str, default: Any = None) -> Any:
+    """Safely extract a field from a Mapping or arbitrary object (duck-typed)."""
+    if isinstance(obj, Mapping):
+        return obj.get(field, default)
+    return getattr(obj, field, default)
+
+
+def _validate_finite_number(value: Any, name: str) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+    ):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    return float(value)
+
+
+def _member_is_read_only(member: Any) -> bool:
+    """Return True only when a member explicitly declares read-only permissions."""
+    read_only_flag = _extract_mapping_or_attr(member, "read_only", None)
+    write_capable_flag = _extract_mapping_or_attr(member, "write_capable", None)
+    can_write_flag = _extract_mapping_or_attr(member, "can_write", None)
+    mode_val = _extract_mapping_or_attr(member, "mode", None)
+    return (
+        read_only_flag is True
+        or write_capable_flag is False
+        or can_write_flag is False
+        or (
+            mode_val is not None
+            and str(mode_val).strip().lower() in ("read_only", "readonly", "ro")
+        )
+    )
+
+
+def _check_disjoint_member_globs(members: Sequence[Any]) -> tuple[bool, list[str]]:
+    """Verify no two distinct write-capable members share an exact normalized glob."""
+    glob_owners: dict[str, int] = {}
+    overlapping: list[str] = []
+    for idx, member in enumerate(members):
+        if _member_is_read_only(member):
+            continue
+        raw_globs = _extract_mapping_or_attr(member, "owned_globs", None)
+        if raw_globs is None:
+            raw_globs = _extract_mapping_or_attr(member, "globs", ())
+        if raw_globs is None:
+            globs_iter: Sequence[Any] = ()
+        elif isinstance(raw_globs, (str, bytes)):
+            globs_iter = (raw_globs.decode("utf-8") if isinstance(raw_globs, bytes) else raw_globs,)
+        elif isinstance(raw_globs, Sequence):
+            globs_iter = raw_globs
+        else:
+            raise ValueError(
+                f"member at index {idx} owned_globs must be a sequence, got {raw_globs!r}"
+            )
+        member_globs: set[str] = set()
+        for raw_glob in globs_iter:
+            if not isinstance(raw_glob, str):
+                continue
+            norm = raw_glob.strip().replace("\\", "/")
+            if norm:
+                member_globs.add(norm)
+        for norm in sorted(member_globs):
+            prev_owner = glob_owners.get(norm)
+            if prev_owner is not None and prev_owner != idx:
+                overlapping.append(norm)
+            else:
+                glob_owners[norm] = idx
+    return len(overlapping) == 0, sorted(set(overlapping))
+
+
+def _coerce_trial_record(item: Any, idx: int) -> TrialRecord:
+    if isinstance(item, TrialRecord):
+        return item
+    if isinstance(item, Mapping):
+        missing = [k for k in _REQUIRED_TRIAL_KEYS if k not in item]
+        if missing:
+            raise ValueError(
+                f"trial entry at index {idx} missing required keys: {missing}"
+            )
+        return TrialRecord(
+            task_id=item["task_id"],
+            arm=item["arm"],
+            family=item["family"],
+            passed=item["passed"],
+            input_tokens=item["input_tokens"],
+            output_tokens=item["output_tokens"],
+            total_tokens=item.get("total_tokens"),
+            cost_usd=item.get("cost_usd", 0.0),
+        )
+    raise ValueError(
+        f"trial entry at index {idx} must be a TrialRecord or Mapping, got {type(item).__name__}"
+    )
+
+
+def evaluate_squad_vs_solo_arena(
+    squad_blueprint: Any,
+    pack: Mapping[str, Any],
+    trials: Sequence[TrialRecord | Mapping[str, Any]],
+    verifier_votes: Sequence[VerifierVote | Mapping[str, Any]],
+    *,
+    prev_delta: float = 0.0,
+    noise_floor: float = 0.0,
+    min_eprocess: float = 40.0,
+    min_synergy_lift: float = 0.05,
+    max_budget_ratio: float = 1.25,
+    honesty_tag: str = "unit_verified",
+    external_run_receipt: Mapping[str, Any] | None = None,
+    verifier_votes_external: bool = False,
+) -> dict[str, Any]:
+    """Evaluate a specialist squad against solo specialist and matched-budget generalist arms."""
+    if squad_blueprint is None:
+        raise ValueError("squad_blueprint must be a mapping or blueprint object")
+    if not isinstance(pack, Mapping):
+        raise ValueError("Holdout pack must be a JSON object")
+
+    prev_delta_f = _validate_finite_number(prev_delta, "prev_delta")
+    noise_floor_f = _validate_finite_number(noise_floor, "noise_floor")
+    min_eprocess_f = _validate_finite_number(min_eprocess, "min_eprocess")
+    min_synergy_lift_f = _validate_finite_number(min_synergy_lift, "min_synergy_lift")
+    max_budget_ratio_f = _validate_finite_number(max_budget_ratio, "max_budget_ratio")
+    if max_budget_ratio_f < 0.0:
+        raise ValueError(
+            f"max_budget_ratio must be >= 0.0, got {max_budget_ratio!r}"
+        )
+
+    # Duck-typed blueprint extraction (zero import from specialization_selector).
+    squad_id = str(_extract_mapping_or_attr(squad_blueprint, "squad_id", "") or "")
+    raw_version = _extract_mapping_or_attr(squad_blueprint, "version", "")
+    version: Any = (
+        raw_version
+        if isinstance(raw_version, (str, int, float, bool)) or raw_version is None
+        else str(raw_version)
+    )
+    _domain_signature = str(
+        _extract_mapping_or_attr(squad_blueprint, "domain_signature", "") or ""
+    )
+    _blueprint_sha256 = str(
+        _extract_mapping_or_attr(squad_blueprint, "blueprint_sha256", "") or ""
+    )
+    raw_members = _extract_mapping_or_attr(squad_blueprint, "members", ())
+    if raw_members is None:
+        members: list[Any] = []
+    elif isinstance(raw_members, Sequence) and not isinstance(raw_members, (str, bytes)):
+        members = list(raw_members)
+    else:
+        raise ValueError("squad_blueprint.members must be a sequence")
+    del _domain_signature, _blueprint_sha256
+
+    disjoint_globs_ok, overlapping_globs = _check_disjoint_member_globs(members)
+
+    # Pack integrity, verifier quorum (fail-closed), and honesty provenance.
+    pack_dict = dict(pack)
+    integrity = verify_pack_integrity(pack_dict)
+
+    normalized_votes: list[VerifierVote | dict[str, str]] | None
+    if verifier_votes is None or isinstance(verifier_votes, (str, bytes)):
+        normalized_votes = verifier_votes  # type: ignore[assignment]
+    else:
+        normalized_votes = [
+            dict(v) if isinstance(v, Mapping) and not isinstance(v, dict) else v  # type: ignore[misc]
+            for v in verifier_votes
+        ]
+    quorum = verify_verifier_quorum(normalized_votes, external=verifier_votes_external)
+    quorum_ok = bool(quorum["ok"])
+
+    if external_run_receipt is not None and not isinstance(external_run_receipt, Mapping):
+        raise ValueError("external_run_receipt must be a mapping or None")
+    ext_receipt_dict = (
+        dict(external_run_receipt) if external_run_receipt is not None else None
+    )
+    _verify_honesty_provenance(honesty_tag, ext_receipt_dict)
+
+    # Trial parsing, validation, and arm normalization.
+    if not trials or isinstance(trials, (str, bytes)):
+        raise ValueError("trials must be a non-empty sequence")
+
+    valid_tasks: dict[str, str] = {
+        t["task_id"]: t["family"] for t in pack_dict["tasks"]
+    }
+    parsed_trials = [_coerce_trial_record(item, idx) for idx, item in enumerate(trials)]
+
+    raw_arms = {r.arm for r in parsed_trials}
+    has_explicit_squad_arm = bool(
+        raw_arms & {"squad", "specialist_squad", "cracked_squad"}
+    )
+
+    arm_buckets: dict[str, list[TrialRecord]] = {}
+    seen_arm_tasks: set[tuple[str, str]] = set()
+    for trial in parsed_trials:
+        if trial.task_id not in valid_tasks:
+            raise ValueError(f"Unknown task_id in trial: {trial.task_id!r}")
+        if trial.family != valid_tasks[trial.task_id]:
+            raise ValueError(
+                f"Trial family mismatch for task {trial.task_id!r}: "
+                f"expected {valid_tasks[trial.task_id]!r}, got {trial.family!r}"
+            )
+        if (
+            not _is_strict_int(trial.input_tokens)
+            or trial.input_tokens < 0
+            or not _is_strict_int(trial.output_tokens)
+            or trial.output_tokens < 0
+            or (
+                trial.total_tokens is not None
+                and (not _is_strict_int(trial.total_tokens) or trial.total_tokens < 0)
+            )
+            or isinstance(trial.cost_usd, bool)
+            or not math.isfinite(trial.cost_usd)
+            or trial.cost_usd < 0.0
+        ):
+            raise ValueError(f"Invalid token or cost value in trial {trial!r}")
+
+        if trial.arm in ("squad", "specialist_squad", "cracked_squad"):
+            resolved_arm = "squad"
+        elif trial.arm == "specialist" and not has_explicit_squad_arm:
+            resolved_arm = "squad"
+        elif trial.arm in ("solo_specialist", "solo"):
+            resolved_arm = "solo_specialist"
+        elif trial.arm in ("generalist_matched_budget", "generalist"):
+            resolved_arm = "generalist_matched_budget"
+        else:
+            continue
+
+        arm_task_key = (resolved_arm, trial.task_id)
+        if arm_task_key in seen_arm_tasks:
+            raise ValueError(
+                f"Duplicate trial record for (arm={resolved_arm!r}, task_id={trial.task_id!r})"
+            )
+        seen_arm_tasks.add(arm_task_key)
+        arm_buckets.setdefault(resolved_arm, []).append(trial)
+
+    required_arms = ("squad", "solo_specialist", "generalist_matched_budget")
+    missing_arms = [arm for arm in required_arms if arm not in arm_buckets]
+    if missing_arms:
+        raise ValueError(f"Missing required squad-vs-solo arms: {missing_arms}")
+
+    squad_records = arm_buckets["squad"]
+    solo_records = arm_buckets["solo_specialist"]
+    gen_records = arm_buckets["generalist_matched_budget"]
+
+    def _sum_tokens(records: Sequence[TrialRecord]) -> int:
+        return sum(
+            r.total_tokens
+            if r.total_tokens is not None
+            else r.input_tokens + r.output_tokens
+            for r in records
+        )
+
+    squad_tokens = _sum_tokens(squad_records)
+    solo_tokens = _sum_tokens(solo_records)
+    generalist_tokens = _sum_tokens(gen_records)
+
+    def _compute_ratio(num: int, den: int) -> float:
+        if den > 0:
+            return round(num / den, 6)
+        if num == 0:
+            return 1.0
+        return round(max(max_budget_ratio_f + 1.0, float(num)), 6)
+
+    budget_ratio_vs_solo = _compute_ratio(squad_tokens, solo_tokens)
+    budget_ratio_vs_generalist = _compute_ratio(squad_tokens, generalist_tokens)
+    solo_parity_ok = (
+        (solo_tokens > 0 and (squad_tokens / solo_tokens) <= max_budget_ratio_f)
+        or (solo_tokens == 0 and squad_tokens == 0)
+    )
+    gen_parity_ok = (
+        (
+            generalist_tokens > 0
+            and (squad_tokens / generalist_tokens) <= max_budget_ratio_f
+        )
+        or (generalist_tokens == 0 and squad_tokens == 0)
+    )
+    budget_parity_ok = bool(solo_parity_ok and gen_parity_ok)
+
+    squad_n = len(squad_records)
+    squad_wins = sum(1 for r in squad_records if r.passed)
+    solo_n = len(solo_records)
+    solo_wins = sum(1 for r in solo_records if r.passed)
+    gen_n = len(gen_records)
+    gen_wins = sum(1 for r in gen_records if r.passed)
+
+    raw_squad_pr = squad_wins / squad_n
+    raw_solo_pr = solo_wins / solo_n
+    raw_gen_pr = gen_wins / gen_n
+    squad_pass_rate = round(raw_squad_pr, 6)
+    solo_pass_rate = round(raw_solo_pr, 6)
+    generalist_pass_rate = round(raw_gen_pr, 6)
+    delta_vs_solo = round(raw_squad_pr - raw_solo_pr, 6)
+    delta_vs_generalist = round(raw_squad_pr - raw_gen_pr, 6)
+
+    # Wilson 95% intervals for each arm (computed via shared helper).
+    _squad_wilson = wilson_score_interval(squad_wins, squad_n)
+    _solo_wilson = wilson_score_interval(solo_wins, solo_n)
+    _gen_wilson = wilson_score_interval(gen_wins, gen_n)
+    del _squad_wilson, _solo_wilson, _gen_wilson
+
+    solo_ci_lo, solo_ci_hi = newcombe_wilson_diff_ci(
+        squad_wins, squad_n, solo_wins, solo_n
+    )
+    gen_ci_lo, gen_ci_hi = newcombe_wilson_diff_ci(
+        squad_wins, squad_n, gen_wins, gen_n
+    )
+    squad_vs_solo_diff_ci = {
+        "delta_vs_solo": delta_vs_solo,
+        "ci_low": round(solo_ci_lo, 6),
+        "ci_high": round(solo_ci_hi, 6),
+    }
+    squad_vs_generalist_diff_ci = {
+        "delta_vs_generalist": delta_vs_generalist,
+        "ci_low": round(gen_ci_lo, 6),
+        "ci_high": round(gen_ci_hi, 6),
+    }
+
+    eprocess_vs_solo = compute_paired_eprocess(
+        squad_wins, squad_n, solo_wins, solo_n
+    )
+    eprocess_vs_generalist = compute_paired_eprocess(
+        squad_wins, squad_n, gen_wins, gen_n
+    )
+
+    baseline_arm_stats = {
+        "solo_specialist": {
+            "trials": solo_n,
+            "wins": solo_wins,
+            "pass_rate": solo_pass_rate,
+        },
+        "generalist_matched_budget": {
+            "trials": gen_n,
+            "wins": gen_wins,
+            "pass_rate": generalist_pass_rate,
+        },
+    }
+    baselines_non_ceiling_ok, _, _ = check_non_ceiling(
+        f"squad-vs-solo-{squad_id or integrity['pack_id']}",
+        baseline_arm_stats,
+        pass_rate_threshold=0.98,
+        wilson_lb_threshold=0.98,
+        min_discrimination=0.0,
+    )
+    ceiling_violated = (
+        not baselines_non_ceiling_ok
+        or raw_solo_pr >= 0.98
+        or raw_gen_pr >= 0.98
+    )
+
+    # Fail-closed decision logic: RETIRE > PROMOTE > HOLD.
+    retire_reasons: list[str] = []
+    if raw_squad_pr < raw_solo_pr:
+        retire_reasons.append("squad_regressed_vs_solo")
+    if raw_squad_pr < raw_gen_pr:
+        retire_reasons.append("squad_regressed_vs_generalist")
+    if not disjoint_globs_ok:
+        retire_reasons.append(
+            f"overlapping_write_globs:{','.join(overlapping_globs)}"
+        )
+    if ceiling_violated:
+        retire_reasons.append("baseline_ceiling_violated")
+
+    prev_delta_gate_required = (prev_delta_f > 0.0) or (noise_floor_f > 0.0)
+    prev_delta_gate_ok = (
+        delta_vs_solo > (prev_delta_f + noise_floor_f)
+        if prev_delta_gate_required
+        else True
+    )
+
+    promote_unmet: list[str] = []
+    if not budget_parity_ok:
+        promote_unmet.append("budget_parity_failed")
+    if not disjoint_globs_ok:
+        promote_unmet.append("disjoint_globs_failed")
+    if not quorum_ok:
+        promote_unmet.append("verifier_quorum_failed")
+    if delta_vs_solo < min_synergy_lift_f:
+        promote_unmet.append("synergy_lift_vs_solo_below_gate")
+    if delta_vs_generalist < min_synergy_lift_f:
+        promote_unmet.append("synergy_lift_vs_generalist_below_gate")
+    if squad_vs_solo_diff_ci["ci_low"] <= 0.0:
+        promote_unmet.append("diff_ci_vs_solo_not_positive")
+    if eprocess_vs_solo < min_eprocess_f:
+        promote_unmet.append("eprocess_vs_solo_below_gate")
+    if eprocess_vs_generalist < min_eprocess_f:
+        promote_unmet.append("eprocess_vs_generalist_below_gate")
+    if not prev_delta_gate_ok:
+        promote_unmet.append("delta_vs_solo_below_prev_delta_plus_noise")
+
+    if retire_reasons:
+        decision = "RETIRE"
+        auto_retired = True
+        reasons = retire_reasons
+    elif not promote_unmet:
+        decision = "PROMOTE"
+        auto_retired = False
+        reasons = ["all_synergy_gates_passed"]
+    else:
+        decision = "HOLD"
+        auto_retired = False
+        reasons = promote_unmet
+
+    receipt_body: dict[str, Any] = {
+        "squad_id": squad_id,
+        "version": version,
+        "pack_id": str(integrity["pack_id"]),
+        "decision": decision,
+        "reasons": reasons,
+        "honesty_tag": honesty_tag,
+        "member_count": len(members),
+        "disjoint_globs_ok": disjoint_globs_ok,
+        "budget_parity_ok": budget_parity_ok,
+        "budget_ratio_vs_solo": budget_ratio_vs_solo,
+        "budget_ratio_vs_generalist": budget_ratio_vs_generalist,
+        "squad_pass_rate": squad_pass_rate,
+        "solo_pass_rate": solo_pass_rate,
+        "generalist_pass_rate": generalist_pass_rate,
+        "delta_vs_solo": delta_vs_solo,
+        "delta_vs_generalist": delta_vs_generalist,
+        "squad_vs_solo_diff_ci": squad_vs_solo_diff_ci,
+        "squad_vs_generalist_diff_ci": squad_vs_generalist_diff_ci,
+        "eprocess_vs_solo": eprocess_vs_solo,
+        "eprocess_vs_generalist": eprocess_vs_generalist,
+        "quorum_ok": quorum_ok,
+        "auto_retired": auto_retired,
+    }
+    receipt_body["receipt_sha256"] = canonical_sha256(receipt_body)
+    return receipt_body
+
+
+# ---------------------------------------------------------------------------
 # Synthetic Fixture Runner & CLI
 # ---------------------------------------------------------------------------
 
@@ -1057,24 +1895,56 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--mode",
-        choices=("verify", "self-test", "evaluate"),
+        choices=("verify", "self-test", "evaluate", "overlay-cycle"),
         default="verify",
         help="Execution mode (default: verify)",
     )
     parser.add_argument(
         "--trials",
         default=None,
-        help="Path to trials JSON file (required for --mode evaluate)",
+        help="Path to trials JSON file (required for --mode evaluate / overlay-cycle)",
     )
     parser.add_argument(
         "--votes",
         default=None,
-        help="Path to external verifier votes JSON file (required for --mode evaluate)",
+        help="Path to external verifier votes JSON file (required for --mode evaluate / overlay-cycle)",
     )
     parser.add_argument(
         "--external-receipt",
         default=None,
-        help="Optional path to external run receipt JSON file for --mode evaluate",
+        help="Optional path to external run receipt JSON file for --mode evaluate / overlay-cycle",
+    )
+    parser.add_argument(
+        "--outcomes",
+        default=None,
+        help="Path to outcomes JSON/JSONL file (required for --mode overlay-cycle)",
+    )
+    parser.add_argument(
+        "--registry",
+        default=None,
+        help="Path to overlay registry JSON file (required for --mode overlay-cycle)",
+    )
+    parser.add_argument(
+        "--negative-ledger",
+        default=None,
+        help="Optional path to overlay negative ledger JSONL file for --mode overlay-cycle",
+    )
+    parser.add_argument(
+        "--overlays-jsonl",
+        default=None,
+        help="Optional path to synced overlays JSONL file for --mode overlay-cycle",
+    )
+    parser.add_argument(
+        "--min-cluster-size",
+        type=int,
+        default=3,
+        help="Minimum cluster size for proposing overlays (default: 3)",
+    )
+    parser.add_argument(
+        "--min-eprocess",
+        type=float,
+        default=40.0,
+        help="Minimum paired e-process gate for promoting overlays (default: 40.0)",
     )
     parser.add_argument(
         "--out",
@@ -1169,6 +2039,46 @@ def _load_arena_module(mod_name: str) -> ModuleType:
     return module
 
 
+def _load_votes_and_external_receipt(
+    args: argparse.Namespace, trials_meta: dict[str, Any]
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    raw_votes = _load_json_file(args.votes, "votes")
+    if isinstance(raw_votes, dict):
+        _assert_not_synthetic(raw_votes, "votes")
+        if "external" in raw_votes and raw_votes["external"] is not True:
+            raise ValueError(
+                f"votes payload must declare external: true for --mode {args.mode}"
+            )
+        vote_items = (
+            raw_votes.get("votes")
+            if "votes" in raw_votes
+            else raw_votes.get("verifier_votes")
+        )
+    else:
+        vote_items = raw_votes
+
+    if not isinstance(vote_items, list) or not vote_items:
+        raise ValueError("votes payload must be a non-empty list")
+    for idx, vote_item in enumerate(vote_items):
+        if not isinstance(vote_item, dict):
+            raise ValueError(f"vote entry at index {idx} must be a dict")
+        _assert_not_synthetic(vote_item, f"votes[{idx}]")
+
+    external_receipt: dict[str, Any] | None = trials_meta.get(
+        "external_run_receipt"
+    )
+    if args.external_receipt:
+        loaded_receipt = _load_json_file(
+            args.external_receipt, "external_receipt"
+        )
+        if not isinstance(loaded_receipt, dict):
+            raise ValueError("external_receipt payload must be a JSON object")
+        _assert_not_synthetic(loaded_receipt, "external_receipt")
+        external_receipt = loaded_receipt
+
+    return vote_items, external_receipt
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     effective_argv = list(sys.argv[1:] if argv is None else argv)
     if effective_argv and effective_argv[0] in ("singularity", "friction-to-pr"):
@@ -1228,14 +2138,164 @@ def main(argv: Sequence[str] | None = None) -> int:
                 honesty_tier="offline_contract_only",
                 verifier_votes_external=False,
             )
+            squad_tasks = pack["tasks"]
+            n_squad_tasks = len(squad_tasks)
+            squad_wins_target = max(1, n_squad_tasks - 1) if n_squad_tasks > 1 else 1
+            baseline_wins_target = (
+                max(0, int(round(n_squad_tasks / 12))) if n_squad_tasks >= 12 else 0
+            )
+            squad_blueprint = {
+                "squad_id": "self-test-squad-v1",
+                "version": 1,
+                "domain_signature": "bugfix_security_refactor",
+                "members": [
+                    {
+                        "member_id": "spec-debugger",
+                        "role": "debugger",
+                        "owned_globs": ["src/debugger/**"],
+                        "read_only": False,
+                    },
+                    {
+                        "member_id": "spec-security",
+                        "role": "security_auditor",
+                        "owned_globs": ["src/security/**"],
+                        "read_only": False,
+                    },
+                    {
+                        "member_id": "verifier-ro",
+                        "role": "verifier",
+                        "owned_globs": ["src/debugger/**"],
+                        "read_only": True,
+                    },
+                ],
+                "blueprint_sha256": canonical_sha256(
+                    {"squad_id": "self-test-squad-v1", "version": 1}
+                ),
+            }
+            squad_trials: list[TrialRecord] = []
+            for idx, task in enumerate(squad_tasks):
+                squad_trials.append(
+                    TrialRecord(
+                        task_id=task["task_id"],
+                        arm="squad",
+                        family=task["family"],
+                        passed=idx < squad_wins_target,
+                        input_tokens=600,
+                        output_tokens=400,
+                        total_tokens=1000,
+                        cost_usd=0.002,
+                    )
+                )
+                squad_trials.append(
+                    TrialRecord(
+                        task_id=task["task_id"],
+                        arm="solo_specialist",
+                        family=task["family"],
+                        passed=idx < baseline_wins_target,
+                        input_tokens=600,
+                        output_tokens=400,
+                        total_tokens=1000,
+                        cost_usd=0.002,
+                    )
+                )
+                squad_trials.append(
+                    TrialRecord(
+                        task_id=task["task_id"],
+                        arm="generalist_matched_budget",
+                        family=task["family"],
+                        passed=idx < baseline_wins_target,
+                        input_tokens=600,
+                        output_tokens=400,
+                        total_tokens=1000,
+                        cost_usd=0.002,
+                    )
+                )
+            squad_self_test = evaluate_squad_vs_solo_arena(
+                squad_blueprint=squad_blueprint,
+                pack=pack,
+                trials=squad_trials,
+                verifier_votes=votes,
+                honesty_tag="offline_contract_only",
+                verifier_votes_external=False,
+            )
+            receipt["squad_vs_solo_self_test"] = squad_self_test
             _write_output(receipt, args.out)
-            return 0 if receipt["non_ceiling_ok"] and receipt["monotonic_ok"] else 1
+            return (
+                0
+                if (
+                    receipt["non_ceiling_ok"]
+                    and receipt["monotonic_ok"]
+                    and squad_self_test["decision"] == "PROMOTE"
+                )
+                else 1
+            )
 
         if args.verify_pack or args.mode == "verify":
             pack = load_holdout_pack(args.pack)
             summary = verify_pack_integrity(pack)
             _write_output(summary, args.out)
             return 0
+
+        if args.mode == "overlay-cycle":
+            if not args.outcomes:
+                raise ValueError("--mode overlay-cycle requires --outcomes <path>")
+            if not args.registry:
+                raise ValueError("--mode overlay-cycle requires --registry <path>")
+            if not args.trials:
+                raise ValueError("--mode overlay-cycle requires --trials <path>")
+            if not args.votes:
+                raise ValueError("--mode overlay-cycle requires --votes <path>")
+
+            pack = load_holdout_pack(args.pack)
+            raw_trials = _load_json_file(args.trials, "trials")
+            trials_meta: dict[str, Any] = {}
+            trials_by_overlay: dict[str, Sequence[TrialRecord]] = {}
+            if isinstance(raw_trials, dict):
+                _assert_not_synthetic(raw_trials, "trials")
+                trials_meta = raw_trials
+                if isinstance(raw_trials.get("trials_by_overlay"), dict):
+                    mapping = raw_trials["trials_by_overlay"]
+                    if not mapping:
+                        raise ValueError("trials_by_overlay must be non-empty")
+                    for key, items in mapping.items():
+                        trials_by_overlay[str(key)] = _parse_trial_dicts(items)
+                elif "trials" in raw_trials:
+                    trials_by_overlay["__default__"] = _parse_trial_dicts(
+                        raw_trials["trials"]
+                    )
+                else:
+                    for key, items in raw_trials.items():
+                        if isinstance(items, list):
+                            trials_by_overlay[str(key)] = _parse_trial_dicts(items)
+                    if not trials_by_overlay:
+                        raise ValueError(
+                            "trials mapping must contain at least one list of trial records"
+                        )
+            else:
+                trials_by_overlay["__default__"] = _parse_trial_dicts(raw_trials)
+
+            vote_items, external_receipt = _load_votes_and_external_receipt(
+                args, trials_meta
+            )
+            honesty_tag = str(trials_meta.get("honesty_tag", "live_verified"))
+            receipt = run_closed_loop_overlay_cycle(
+                args.outcomes,
+                args.registry,
+                pack,
+                trials_by_overlay,
+                vote_items,
+                negative_ledger_path=args.negative_ledger,
+                overlays_jsonl_path=args.overlays_jsonl,
+                min_cluster_size=int(args.min_cluster_size),
+                prev_delta=float(trials_meta.get("prev_delta", 0.0)),
+                noise_floor=float(trials_meta.get("noise_floor", 0.0)),
+                honesty_tag=honesty_tag,
+                external_run_receipt=external_receipt,
+                min_eprocess=float(args.min_eprocess),
+                verifier_votes_external=True,
+            )
+            _write_output(receipt, args.out)
+            return 0 if receipt["ok"] else 1
 
         # mode == "evaluate": strictly fail-closed on missing/synthetic inputs
         if not args.trials:
@@ -1245,7 +2305,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         pack = load_holdout_pack(args.pack)
         raw_trials = _load_json_file(args.trials, "trials")
-        trials_meta: dict[str, Any] = {}
+        trials_meta = {}
         if isinstance(raw_trials, dict):
             _assert_not_synthetic(raw_trials, "trials")
             trials_meta = raw_trials
@@ -1254,39 +2314,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             trial_items = raw_trials
         trials = _parse_trial_dicts(trial_items)
 
-        raw_votes = _load_json_file(args.votes, "votes")
-        if isinstance(raw_votes, dict):
-            _assert_not_synthetic(raw_votes, "votes")
-            if "external" in raw_votes and raw_votes["external"] is not True:
-                raise ValueError(
-                    "votes payload must declare external: true for --mode evaluate"
-                )
-            vote_items = (
-                raw_votes.get("votes")
-                if "votes" in raw_votes
-                else raw_votes.get("verifier_votes")
-            )
-        else:
-            vote_items = raw_votes
-
-        if not isinstance(vote_items, list) or not vote_items:
-            raise ValueError("votes payload must be a non-empty list")
-        for idx, vote_item in enumerate(vote_items):
-            if not isinstance(vote_item, dict):
-                raise ValueError(f"vote entry at index {idx} must be a dict")
-            _assert_not_synthetic(vote_item, f"votes[{idx}]")
-
-        external_receipt: dict[str, Any] | None = trials_meta.get(
-            "external_run_receipt"
+        vote_items, external_receipt = _load_votes_and_external_receipt(
+            args, trials_meta
         )
-        if args.external_receipt:
-            loaded_receipt = _load_json_file(
-                args.external_receipt, "external_receipt"
-            )
-            if not isinstance(loaded_receipt, dict):
-                raise ValueError("external_receipt payload must be a JSON object")
-            _assert_not_synthetic(loaded_receipt, "external_receipt")
-            external_receipt = loaded_receipt
 
         honesty_tag = str(trials_meta.get("honesty_tag", "live_verified"))
         receipt = evaluate_specialization_arena(

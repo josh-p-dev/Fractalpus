@@ -7,8 +7,10 @@ the persistent ``culd`` JSON-lines v1 RPC daemon or the ``cul_cli`` binary.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -24,7 +26,7 @@ from fractalpus.cul.errors import CulError, KillSwitchError, PermissionDeniedErr
 _VALID_INPUT_MODES = frozenset({"window_message", "isolated_desktop", "foreground_copilot"})
 _VALID_MOUSE_BUTTONS = frozenset({"left", "right", "middle"})
 _OWNED_DEMO_TARGET = "owned-demo"
-_MAX_DRAG_STEPS = 65_535
+_MAX_DRAG_STEPS = 65_535  # Reason: Rust wire u16::MAX protocol bound; Expiry: review if Rust Drag steps widens beyond u16
 _DEFAULT_KILL_SWITCH_RELATIVE_PATH = Path(".ops/cul_kill_switch")
 _DEFAULT_PROBE_TIMEOUT_SECONDS = 15
 _CULD_RPC_VERSION = 1
@@ -103,12 +105,68 @@ def _require_mapping(data: Any, name: str) -> Mapping[str, Any]:
     return data
 
 
-def _coerce_desktop_tier(value: DesktopTier | str) -> DesktopTier:
+_USER_HOME_PATTERNS = (
+    re.compile(r"[A-Za-z]:\\Users\\[^\\/:*?\"<>|\r\n]+", re.IGNORECASE),
+    re.compile(r"[A-Za-z]:/Users/[^\\/:*?\"<>|\r\n]+", re.IGNORECASE),
+    re.compile(r"/Users/[^/\\\r\n]+"),
+    re.compile(r"/home/[^/\\\r\n]+"),
+)
+_USERPROFILE_TOKEN_RE = re.compile(r"%USERPROFILE%", re.IGNORECASE)
+
+# Reason: "watchable_vd" alias remains until all v3.4.x callers migrate to "watchable_os_desktop"; Expiry: review at v3.6.0
+_DESKTOP_TIER_ALIASES: dict[str, DesktopTier] = {
+    "isolated_hdesk": DesktopTier.ISOLATED_HDESK,
+    "isolated": DesktopTier.ISOLATED_HDESK,
+    "hdesk": DesktopTier.ISOLATED_HDESK,
+    "tier1": DesktopTier.ISOLATED_HDESK,
+    "tier_1": DesktopTier.ISOLATED_HDESK,
+    "tier-1": DesktopTier.ISOLATED_HDESK,
+    "watchable_os_desktop": DesktopTier.WATCHABLE_OS_DESKTOP,
+    "watchable_vd": DesktopTier.WATCHABLE_OS_DESKTOP,
+    "watchable": DesktopTier.WATCHABLE_OS_DESKTOP,
+    "tier2": DesktopTier.WATCHABLE_OS_DESKTOP,
+    "tier_2": DesktopTier.WATCHABLE_OS_DESKTOP,
+    "tier-2": DesktopTier.WATCHABLE_OS_DESKTOP,
+    "foreground_copilot": DesktopTier.FOREGROUND_COPILOT,
+    "foreground": DesktopTier.FOREGROUND_COPILOT,
+    "copilot": DesktopTier.FOREGROUND_COPILOT,
+    "tier3": DesktopTier.FOREGROUND_COPILOT,
+    "tier_3": DesktopTier.FOREGROUND_COPILOT,
+    "tier-3": DesktopTier.FOREGROUND_COPILOT,
+}
+
+
+def _redact_user_paths(text: str) -> str:
+    if not text:
+        return text
+    redacted = text
+    for raw_home in (os.environ.get("USERPROFILE", ""), os.path.expanduser("~")):
+        home = raw_home.strip()
+        if home and home != "/" and home != "~":
+            redacted = redacted.replace(home, "<USER_HOME>")
+            fwd = home.replace("\\", "/")
+            if fwd != home:
+                redacted = redacted.replace(fwd, "<USER_HOME>")
+    redacted = _USERPROFILE_TOKEN_RE.sub("<USER_HOME>", redacted)
+    for pattern in _USER_HOME_PATTERNS:
+        redacted = pattern.sub("<USER_HOME>", redacted)
+    return redacted
+
+
+def normalize_desktop_tier(value: DesktopTier | str) -> DesktopTier:
+    """Normalize a ``DesktopTier`` or alias string to its canonical enum value."""
     if isinstance(value, DesktopTier):
         return value
     if isinstance(value, str):
-        return DesktopTier(value)
-    raise ValueError(f"tier must be a DesktopTier or str, got {value!r}")
+        key = value.strip().lower()
+        tier = _DESKTOP_TIER_ALIASES.get(key)
+        if tier is not None:
+            return tier
+    raise ValueError(f"unknown desktop tier: {value!r}")
+
+
+def _coerce_desktop_tier(value: DesktopTier | str) -> DesktopTier:
+    return normalize_desktop_tier(value)
 
 
 def _coerce_action_kind(value: InputActionKind | str) -> InputActionKind:
@@ -251,8 +309,7 @@ class DesktopLease:
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.desktop_name, "desktop_name")
-        if not isinstance(self.tier, DesktopTier):
-            raise ValueError(f"tier must be a DesktopTier, got {self.tier!r}")
+        object.__setattr__(self, "tier", normalize_desktop_tier(self.tier))
         if not isinstance(self.lease_id, str):
             raise ValueError(f"lease_id must be a str, got {self.lease_id!r}")
         if not isinstance(self.reason, str):
@@ -353,6 +410,8 @@ class DesktopCapture:
     byte_len: int
     backend: str
     non_zero_pixels: int = 0
+    non_black_rgb_pixels: int | None = None
+    output_png_path: str | None = None
 
     def __post_init__(self) -> None:
         _require_int(self.hwnd, "hwnd", min_value=0)
@@ -363,6 +422,8 @@ class DesktopCapture:
         _require_int(self.byte_len, "byte_len", min_value=0)
         _require_non_empty_str(self.backend, "backend")
         _require_int(self.non_zero_pixels, "non_zero_pixels", min_value=0)
+        _require_opt_int(self.non_black_rgb_pixels, "non_black_rgb_pixels", min_value=0)
+        _require_opt_non_empty_str(self.output_png_path, "output_png_path")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -373,6 +434,8 @@ class DesktopCapture:
             "byte_len": self.byte_len,
             "backend": self.backend,
             "non_zero_pixels": self.non_zero_pixels,
+            "non_black_rgb_pixels": self.non_black_rgb_pixels,
+            "output_png_path": self.output_png_path,
         }
 
     @classmethod
@@ -387,6 +450,14 @@ class DesktopCapture:
             backend=_require_non_empty_str(mapping["backend"], "backend"),
             non_zero_pixels=_require_int(
                 mapping.get("non_zero_pixels", 0), "non_zero_pixels", min_value=0
+            ),
+            non_black_rgb_pixels=_require_opt_int(
+                mapping.get("non_black_rgb_pixels"),
+                "non_black_rgb_pixels",
+                min_value=0,
+            ),
+            output_png_path=_require_opt_non_empty_str(
+                mapping.get("output_png_path"), "output_png_path"
             ),
         )
 
@@ -515,8 +586,7 @@ class InputActionSpec:
     def __post_init__(self) -> None:
         if not isinstance(self.action, InputActionKind):
             raise ValueError(f"action must be an InputActionKind, got {self.action!r}")
-        if not isinstance(self.tier, DesktopTier):
-            raise ValueError(f"tier must be a DesktopTier, got {self.tier!r}")
+        object.__setattr__(self, "tier", normalize_desktop_tier(self.tier))
         _validate_hwnd(self.hwnd, allow_owned_demo=True)
 
         if self.mode is not None and (
@@ -684,12 +754,12 @@ class DesktopActionReceipt:
         )
 
 
-def _binary_env_var_name(name: str) -> str:
+def _binary_env_var_names(name: str) -> tuple[str, ...]:
     if name == "cul_cli":
-        return "FRACTALPUS_CUL_CLI_PATH"
+        return ("FRACTALPUS_CUL_CLI_PATH", "FRACTALPUS_CUL_BIN")
     if name == "culd":
-        return "FRACTALPUS_CULD_PATH"
-    return f"FRACTALPUS_{name.upper()}_PATH"
+        return ("FRACTALPUS_CULD_PATH",)
+    return (f"FRACTALPUS_{name.upper()}_PATH",)
 
 
 def _candidate_filenames(name: str) -> tuple[str, ...]:
@@ -698,11 +768,59 @@ def _candidate_filenames(name: str) -> tuple[str, ...]:
     return (name, f"{name}.exe")
 
 
+def _select_cargo_candidate(
+    profile: str,
+    filenames: tuple[str, ...],
+    root: Path,
+    *,
+    prefer_freshest: bool,
+) -> Path | None:
+    target_roots: list[Path] = []
+    cargo_target_dir = os.environ.get("CARGO_TARGET_DIR")
+    if cargo_target_dir:
+        target_roots.append(Path(cargo_target_dir))
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        target_roots.append(Path(local_app_data) / "fractalpus-cargo-target")
+    target_roots.append(root / "crates" / "fractalpus-cul" / "target")
+
+    seen: set[Path] = set()
+    existing: list[tuple[int, int, Path]] = []
+    order = 0
+    for target_root in target_roots:
+        profile_dir = target_root / profile
+        for filename in filenames:
+            candidate = profile_dir / filename
+            if not candidate.is_file():
+                continue
+            try:
+                resolved = candidate.resolve()
+            except OSError:
+                resolved = candidate
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            try:
+                mtime_ns = candidate.stat().st_mtime_ns
+            except OSError:
+                mtime_ns = 0
+            existing.append((mtime_ns, -order, candidate))
+            order += 1
+
+    if not existing:
+        return None
+    if not prefer_freshest:
+        return existing[0][2]
+    existing.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return existing[0][2]
+
+
 def find_cul_binary(
     name: str = "cul_cli",
     *,
     explicit_path: str | Path | None = None,
     repo_root: Path | None = None,
+    prefer_freshest: bool = True,
 ) -> Path | None:
     """Locate a compiled ``cul_cli`` or ``culd`` binary across standard paths."""
     _require_non_empty_str(name, "name")
@@ -714,20 +832,24 @@ def find_cul_binary(
         if candidate.is_file():
             return candidate
 
-    env_val = os.environ.get(_binary_env_var_name(name))
-    if env_val:
-        env_candidate = Path(env_val)
-        if env_candidate.is_file():
-            return env_candidate
+    for env_var in _binary_env_var_names(name):
+        env_val = os.environ.get(env_var)
+        if env_val:
+            env_candidate = Path(env_val)
+            if env_candidate.is_file():
+                return env_candidate
 
     root = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[2]
     filenames = _candidate_filenames(name)
     for profile in ("release", "debug"):
-        profile_dir = root / "crates" / "fractalpus-cul" / "target" / profile
-        for filename in filenames:
-            candidate = profile_dir / filename
-            if candidate.is_file():
-                return candidate
+        selected = _select_cargo_candidate(
+            profile,
+            filenames,
+            root,
+            prefer_freshest=prefer_freshest,
+        )
+        if selected is not None:
+            return selected
 
     local_app_data = os.environ.get("LOCALAPPDATA")
     if local_app_data:
@@ -743,6 +865,144 @@ def find_cul_binary(
     return None
 
 
+def compute_binary_sha256(path: str | Path) -> str:
+    """Compute the lowercase hex SHA-256 digest of a binary file."""
+    target = Path(path)
+    if not target.is_file():
+        raise FileNotFoundError(
+            _redact_user_paths(f"binary not found or not a file: {target}")
+        )
+    digest = hashlib.sha256()
+    with target.open("rb") as handle:
+        while True:
+            chunk = handle.read(65_536)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest().lower()
+
+
+@dataclass(frozen=True)
+class BinaryVerificationReceipt:
+    """Integrity and version probe receipt for a ``cul_cli`` or ``culd`` binary."""
+
+    path: str
+    ok: bool
+    sha256: str | None = None
+    version_output: str | None = None
+    binary_name: str | None = None
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "path": self.path,
+            "ok": self.ok,
+            "sha256": self.sha256,
+            "version_output": self.version_output,
+            "binary_name": self.binary_name,
+            "error": self.error,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> BinaryVerificationReceipt:
+        mapping = _require_mapping(data, "BinaryVerificationReceipt")
+        return cls(
+            path=_require_non_empty_str(mapping["path"], "path"),
+            ok=_require_bool(mapping["ok"], "ok"),
+            sha256=mapping.get("sha256"),
+            version_output=mapping.get("version_output"),
+            binary_name=mapping.get("binary_name"),
+            error=mapping.get("error"),
+        )
+
+
+def verify_cul_binary(
+    path: str | Path,
+    *,
+    expected_sha256: str | None = None,
+    probe_version: bool = True,
+    timeout: float = 5.0,
+) -> BinaryVerificationReceipt:
+    """Verify a CUL binary's existence, optional SHA-256 digest, and ``--version``."""
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+        raise ValueError(f"timeout must be a positive number (not bool), got {timeout!r}")
+
+    target = Path(path)
+    if not target.is_file():
+        return BinaryVerificationReceipt(
+            path=str(target),
+            ok=False,
+            binary_name=target.stem or None,
+            error=_redact_user_paths(f"binary not found or not a file: {target}"),
+        )
+
+    sha256 = compute_binary_sha256(target)
+    if expected_sha256 is not None and sha256.lower() != expected_sha256.strip().lower():
+        return BinaryVerificationReceipt(
+            path=str(target),
+            ok=False,
+            sha256=sha256,
+            binary_name=target.stem,
+            error=_redact_user_paths(
+                f"SHA-256 mismatch for {target}: expected {expected_sha256.strip().lower()}, got {sha256}"
+            ),
+        )
+
+    out_redacted: str | None = None
+    if probe_version:
+        try:
+            proc = subprocess.run(
+                [str(target), "--version"],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return BinaryVerificationReceipt(
+                path=str(target),
+                ok=False,
+                sha256=sha256,
+                binary_name=target.stem,
+                error=_redact_user_paths(f"failed to run --version for {target}: {exc}"),
+            )
+
+        stdout = (proc.stdout or "").strip()
+        stderr = (proc.stderr or "").strip()
+        if proc.returncode != 0:
+            detail = stderr or stdout
+            suffix = f": {detail}" if detail else ""
+            return BinaryVerificationReceipt(
+                path=str(target),
+                ok=False,
+                sha256=sha256,
+                binary_name=target.stem,
+                error=_redact_user_paths(
+                    f"--version exited with code {proc.returncode} for {target}{suffix}"
+                ),
+            )
+        if not stdout or target.stem.lower() not in stdout.lower():
+            return BinaryVerificationReceipt(
+                path=str(target),
+                ok=False,
+                sha256=sha256,
+                version_output=_redact_user_paths(stdout) if stdout else None,
+                binary_name=target.stem,
+                error=_redact_user_paths(
+                    f"--version output did not contain binary name {target.stem!r}"
+                ),
+            )
+        out_redacted = _redact_user_paths(stdout)
+
+    return BinaryVerificationReceipt(
+        path=str(target),
+        ok=True,
+        sha256=sha256,
+        version_output=out_redacted,
+        binary_name=target.stem,
+    )
+
+
 def _degraded_capabilities(
     plat: str,
     note: str,
@@ -756,7 +1016,7 @@ def _degraded_capabilities(
         tier2_watchable_os_desktop=False,
         tier3_foreground_copilot=False,
         uia_available=False,
-        notes=(note,),
+        notes=(_redact_user_paths(note),),
         cul_cli_path=cul_cli_path,
     )
 
@@ -874,9 +1134,10 @@ def detect_desktop_capabilities(
 
 
 def _map_culd_error(op: str, error_text: str) -> CulError:
-    lowered = error_text.lower()
+    redacted = _redact_user_paths(error_text)
+    lowered = redacted.lower()
     if "kill_switch" in lowered or "kill switch" in lowered:
-        return KillSwitchError(error_text, details={"op": op})
+        return KillSwitchError(redacted, details={"op": op})
     if any(
         token in lowered
         for token in (
@@ -887,8 +1148,8 @@ def _map_culd_error(op: str, error_text: str) -> CulError:
             "denied",
         )
     ):
-        return PermissionDeniedError(error_text, details={"op": op})
-    return CulError(error_text, details={"op": op})
+        return PermissionDeniedError(redacted, details={"op": op})
+    return CulError(redacted, details={"op": op})
 
 
 def _resolve_kill_switch_path(kill_switch_path: str | Path | None) -> Path:
@@ -952,7 +1213,9 @@ class DesktopMatrix:
     def _check_kill_switch(self, operation: str) -> None:
         if self.kill_switch_path.exists():
             raise KillSwitchError(
-                f"CUL kill switch active at {self.kill_switch_path}; blocking {operation}",
+                _redact_user_paths(
+                    f"CUL kill switch active at {self.kill_switch_path}; blocking {operation}"
+                ),
                 details={"operation": operation, "kill_switch_path": str(self.kill_switch_path)},
             )
 
@@ -978,6 +1241,20 @@ class DesktopMatrix:
 
     def _call_culd(self, op: str, params: Mapping[str, Any]) -> dict[str, Any]:
         client = self._require_culd(op)
+        if hasattr(client, "call_v1"):
+            try:
+                result = client.call_v1(op, dict(params))
+            except CuldError as exc:
+                raise _map_culd_error(op, _redact_user_paths(str(exc))) from exc
+            if not isinstance(result, dict):
+                raise CulError(
+                    _redact_user_paths(
+                        f"expected dict result from culd for {op}, got {type(result).__name__}"
+                    ),
+                    details={"op": op},
+                )
+            return result
+
         req_id = self._next_rpc_id
         self._next_rpc_id += 1
         envelope = {
@@ -990,31 +1267,43 @@ class DesktopMatrix:
         try:
             raw_reply = client.send_command(line)
         except CuldError as exc:
-            raise CulError(f"culd transport error for {op}: {exc}", details={"op": op}) from exc
+            raise CulError(
+                _redact_user_paths(f"culd transport error for {op}: {exc}"),
+                details={"op": op},
+            ) from exc
 
         try:
             reply = json.loads(raw_reply)
         except json.JSONDecodeError as exc:
-            raise CulError(f"invalid JSON reply from culd for {op}: {exc}", details={"op": op}) from exc
+            raise CulError(
+                _redact_user_paths(f"invalid JSON reply from culd for {op}: {exc}"),
+                details={"op": op},
+            ) from exc
 
         if not isinstance(reply, dict):
             raise CulError(
-                f"expected JSON object reply from culd for {op}, got {type(reply).__name__}",
+                _redact_user_paths(
+                    f"expected JSON object reply from culd for {op}, got {type(reply).__name__}"
+                ),
                 details={"op": op},
             )
         if reply.get("id") != req_id:
             raise CulError(
-                f"mismatched culd reply id for {op}: expected {req_id!r}, got {reply.get('id')!r}",
+                _redact_user_paths(
+                    f"mismatched culd reply id for {op}: expected {req_id!r}, got {reply.get('id')!r}"
+                ),
                 details={"op": op},
             )
         if reply.get("ok") is not True:
             error_text = str(reply.get("error") or f"culd op {op!r} failed")
-            raise _map_culd_error(op, error_text)
+            raise _map_culd_error(op, _redact_user_paths(error_text))
 
         result = reply.get("result")
         if not isinstance(result, dict):
             raise CulError(
-                f"expected dict result from culd for {op}, got {type(result).__name__}",
+                _redact_user_paths(
+                    f"expected dict result from culd for {op}, got {type(result).__name__}"
+                ),
                 details={"op": op},
             )
         return result
@@ -1023,7 +1312,11 @@ class DesktopMatrix:
         if self._transport_runner is not None:
             data = self._transport_runner(cmd)
             if not isinstance(data, dict):
-                raise CulError(f"transport_runner returned {type(data).__name__}, expected dict")
+                raise CulError(
+                    _redact_user_paths(
+                        f"transport_runner returned {type(data).__name__}, expected dict"
+                    )
+                )
             return data
 
         try:
@@ -1035,13 +1328,14 @@ class DesktopMatrix:
                 check=False,
             )
         except (OSError, subprocess.SubprocessError) as exc:
-            raise CulError(f"failed to execute cul_cli: {exc}") from exc
+            raise CulError(_redact_user_paths(f"failed to execute cul_cli: {exc}")) from exc
 
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip()
             msg = f"cul_cli exited with code {proc.returncode}"
             if detail:
                 msg = f"{msg}: {detail}"
+            msg = _redact_user_paths(msg)
             lowered = msg.lower()
             if "kill_switch" in lowered or "kill switch" in lowered:
                 raise KillSwitchError(msg)
@@ -1052,9 +1346,15 @@ class DesktopMatrix:
         try:
             payload = json.loads(proc.stdout)
         except json.JSONDecodeError as exc:
-            raise CulError(f"invalid JSON output from cul_cli: {exc}") from exc
+            raise CulError(
+                _redact_user_paths(f"invalid JSON output from cul_cli: {exc}")
+            ) from exc
         if not isinstance(payload, dict):
-            raise CulError(f"expected JSON object from cul_cli, got {type(payload).__name__}")
+            raise CulError(
+                _redact_user_paths(
+                    f"expected JSON object from cul_cli, got {type(payload).__name__}"
+                )
+            )
         return payload
 
     def capabilities(self) -> DesktopCapabilities:
@@ -1225,37 +1525,71 @@ class DesktopMatrix:
             windows = [w for w in windows if w.pid == pid]
         return windows
 
-    def capture_desktop_window(self, desktop_name: str, hwnd: int) -> DesktopCapture:
+    def capture_desktop_window(
+        self,
+        desktop_name: str,
+        hwnd: int,
+        *,
+        output_png_path: str | Path | None = None,
+    ) -> DesktopCapture:
         """Capture an HWND-scoped window summary inside an isolated desktop."""
         _require_non_empty_str(desktop_name, "desktop_name")
         _require_int(hwnd, "hwnd", min_value=1)
-        result = self._call_culd(
-            "desktop_capture",
-            {"desktop_name": desktop_name, "hwnd": hwnd},
-        )
+        params: dict[str, Any] = {"desktop_name": desktop_name, "hwnd": hwnd}
+        if output_png_path is not None:
+            path_str = _require_non_empty_str(str(output_png_path), "output_png_path")
+            params["output_png_path"] = path_str
+        result = self._call_culd("desktop_capture", params)
         return DesktopCapture.from_dict(result)
+
+    def probe_desktop_uia_with_metadata(
+        self,
+        desktop_name: str,
+        hwnd: int,
+        *,
+        max_elements: int | None = None,
+        timeout_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Probe bounded UI Automation elements and return fallback metadata."""
+        _require_non_empty_str(desktop_name, "desktop_name")
+        _require_int(hwnd, "hwnd", min_value=1)
+        _require_opt_int(max_elements, "max_elements", min_value=1)
+        _require_opt_int(timeout_ms, "timeout_ms", min_value=1)
+        params: dict[str, Any] = {"desktop_name": desktop_name, "hwnd": hwnd}
+        if max_elements is not None:
+            params["max_elements"] = max_elements
+        if timeout_ms is not None:
+            params["timeout_ms"] = timeout_ms
+        result = self._call_culd("desktop_uia_probe", params)
+        raw_elements = result.get("elements")
+        if raw_elements is None:
+            elements: list[UiaElement] = []
+        elif isinstance(raw_elements, (str, bytes)) or not isinstance(raw_elements, Sequence):
+            raise CulError("desktop_uia_probe result field 'elements' must be a sequence")
+        else:
+            elements = [UiaElement.from_dict(item) for item in raw_elements]
+        return {
+            "elements": elements,
+            "uia_fallback_used": bool(result.get("uia_fallback_used", False)),
+            "uia_fallback_reason": result.get("uia_fallback_reason"),
+            "uia_timeout_ms": result.get("uia_timeout_ms"),
+        }
 
     def probe_desktop_uia(
         self,
         desktop_name: str,
         hwnd: int,
         *,
-        max_elements: int = 64,
+        max_elements: int | None = None,
+        timeout_ms: int | None = None,
     ) -> list[UiaElement]:
         """Probe bounded UI Automation elements inside an isolated desktop."""
-        _require_non_empty_str(desktop_name, "desktop_name")
-        _require_int(hwnd, "hwnd", min_value=1)
-        _require_int(max_elements, "max_elements", min_value=1)
-        result = self._call_culd(
-            "desktop_uia_probe",
-            {"desktop_name": desktop_name, "hwnd": hwnd, "max_elements": max_elements},
-        )
-        raw_elements = result.get("elements")
-        if raw_elements is None:
-            return []
-        if isinstance(raw_elements, (str, bytes)) or not isinstance(raw_elements, Sequence):
-            raise CulError("desktop_uia_probe result field 'elements' must be a sequence")
-        return [UiaElement.from_dict(item) for item in raw_elements]
+        return self.probe_desktop_uia_with_metadata(
+            desktop_name,
+            hwnd,
+            max_elements=max_elements,
+            timeout_ms=timeout_ms,
+        )["elements"]
 
     def close_desktop(self, desktop_name: str) -> dict[str, Any]:
         """Close an isolated desktop lease and stop tracking it."""
@@ -1474,7 +1808,7 @@ class DesktopMatrix:
         x: int,
         y: int,
         *,
-        tier: DesktopTier = DesktopTier.ISOLATED_HDESK,
+        tier: DesktopTier | str = DesktopTier.ISOLATED_HDESK,
         mode: str | None = None,
         desktop_name: str | None = None,
         arm_foreground_copilot: bool = False,
@@ -1483,7 +1817,7 @@ class DesktopMatrix:
             InputActionSpec(
                 action=InputActionKind.MOVE,
                 hwnd=hwnd,
-                tier=tier,
+                tier=normalize_desktop_tier(tier),
                 mode=mode,
                 desktop_name=desktop_name,
                 x=x,
@@ -1498,7 +1832,7 @@ class DesktopMatrix:
         x: int,
         y: int,
         *,
-        tier: DesktopTier = DesktopTier.ISOLATED_HDESK,
+        tier: DesktopTier | str = DesktopTier.ISOLATED_HDESK,
         mode: str | None = None,
         desktop_name: str | None = None,
         arm_foreground_copilot: bool = False,
@@ -1507,7 +1841,7 @@ class DesktopMatrix:
             InputActionSpec(
                 action=InputActionKind.LEFT_CLICK,
                 hwnd=hwnd,
-                tier=tier,
+                tier=normalize_desktop_tier(tier),
                 mode=mode,
                 desktop_name=desktop_name,
                 x=x,
@@ -1522,7 +1856,7 @@ class DesktopMatrix:
         x: int,
         y: int,
         *,
-        tier: DesktopTier = DesktopTier.ISOLATED_HDESK,
+        tier: DesktopTier | str = DesktopTier.ISOLATED_HDESK,
         mode: str | None = None,
         desktop_name: str | None = None,
         arm_foreground_copilot: bool = False,
@@ -1531,7 +1865,7 @@ class DesktopMatrix:
             InputActionSpec(
                 action=InputActionKind.RIGHT_CLICK,
                 hwnd=hwnd,
-                tier=tier,
+                tier=normalize_desktop_tier(tier),
                 mode=mode,
                 desktop_name=desktop_name,
                 x=x,
@@ -1546,7 +1880,7 @@ class DesktopMatrix:
         x: int,
         y: int,
         *,
-        tier: DesktopTier = DesktopTier.ISOLATED_HDESK,
+        tier: DesktopTier | str = DesktopTier.ISOLATED_HDESK,
         mode: str | None = None,
         desktop_name: str | None = None,
         arm_foreground_copilot: bool = False,
@@ -1555,7 +1889,7 @@ class DesktopMatrix:
             InputActionSpec(
                 action=InputActionKind.MIDDLE_CLICK,
                 hwnd=hwnd,
-                tier=tier,
+                tier=normalize_desktop_tier(tier),
                 mode=mode,
                 desktop_name=desktop_name,
                 x=x,
@@ -1570,7 +1904,7 @@ class DesktopMatrix:
         x: int,
         y: int,
         *,
-        tier: DesktopTier = DesktopTier.ISOLATED_HDESK,
+        tier: DesktopTier | str = DesktopTier.ISOLATED_HDESK,
         mode: str | None = None,
         desktop_name: str | None = None,
         arm_foreground_copilot: bool = False,
@@ -1579,7 +1913,7 @@ class DesktopMatrix:
             InputActionSpec(
                 action=InputActionKind.DOUBLE_CLICK,
                 hwnd=hwnd,
-                tier=tier,
+                tier=normalize_desktop_tier(tier),
                 mode=mode,
                 desktop_name=desktop_name,
                 x=x,
@@ -1597,7 +1931,7 @@ class DesktopMatrix:
         to_y: int,
         *,
         steps: int = 10,
-        tier: DesktopTier = DesktopTier.ISOLATED_HDESK,
+        tier: DesktopTier | str = DesktopTier.ISOLATED_HDESK,
         mode: str | None = None,
         desktop_name: str | None = None,
         arm_foreground_copilot: bool = False,
@@ -1606,7 +1940,7 @@ class DesktopMatrix:
             InputActionSpec(
                 action=InputActionKind.DRAG,
                 hwnd=hwnd,
-                tier=tier,
+                tier=normalize_desktop_tier(tier),
                 mode=mode,
                 desktop_name=desktop_name,
                 x=x,
@@ -1626,7 +1960,7 @@ class DesktopMatrix:
         delta_y: int | None = None,
         x: int | None = None,
         y: int | None = None,
-        tier: DesktopTier = DesktopTier.ISOLATED_HDESK,
+        tier: DesktopTier | str = DesktopTier.ISOLATED_HDESK,
         mode: str | None = None,
         desktop_name: str | None = None,
         arm_foreground_copilot: bool = False,
@@ -1635,7 +1969,7 @@ class DesktopMatrix:
             InputActionSpec(
                 action=InputActionKind.WHEEL_SCROLL,
                 hwnd=hwnd,
-                tier=tier,
+                tier=normalize_desktop_tier(tier),
                 mode=mode,
                 desktop_name=desktop_name,
                 x=x,
@@ -1651,7 +1985,7 @@ class DesktopMatrix:
         hwnd: int | str,
         vk: int | str,
         *,
-        tier: DesktopTier = DesktopTier.ISOLATED_HDESK,
+        tier: DesktopTier | str = DesktopTier.ISOLATED_HDESK,
         mode: str | None = None,
         desktop_name: str | None = None,
         arm_foreground_copilot: bool = False,
@@ -1660,7 +1994,7 @@ class DesktopMatrix:
             InputActionSpec(
                 action=InputActionKind.KEY_PRESS,
                 hwnd=hwnd,
-                tier=tier,
+                tier=normalize_desktop_tier(tier),
                 mode=mode,
                 desktop_name=desktop_name,
                 vk=vk,
@@ -1673,7 +2007,7 @@ class DesktopMatrix:
         hwnd: int | str,
         vk: int | str,
         *,
-        tier: DesktopTier = DesktopTier.ISOLATED_HDESK,
+        tier: DesktopTier | str = DesktopTier.ISOLATED_HDESK,
         mode: str | None = None,
         desktop_name: str | None = None,
         arm_foreground_copilot: bool = False,
@@ -1682,7 +2016,7 @@ class DesktopMatrix:
             InputActionSpec(
                 action=InputActionKind.KEY_DOWN,
                 hwnd=hwnd,
-                tier=tier,
+                tier=normalize_desktop_tier(tier),
                 mode=mode,
                 desktop_name=desktop_name,
                 vk=vk,
@@ -1695,7 +2029,7 @@ class DesktopMatrix:
         hwnd: int | str,
         vk: int | str,
         *,
-        tier: DesktopTier = DesktopTier.ISOLATED_HDESK,
+        tier: DesktopTier | str = DesktopTier.ISOLATED_HDESK,
         mode: str | None = None,
         desktop_name: str | None = None,
         arm_foreground_copilot: bool = False,
@@ -1704,7 +2038,7 @@ class DesktopMatrix:
             InputActionSpec(
                 action=InputActionKind.KEY_UP,
                 hwnd=hwnd,
-                tier=tier,
+                tier=normalize_desktop_tier(tier),
                 mode=mode,
                 desktop_name=desktop_name,
                 vk=vk,
@@ -1719,7 +2053,7 @@ class DesktopMatrix:
         y: int,
         button: str = "left",
         *,
-        tier: DesktopTier = DesktopTier.ISOLATED_HDESK,
+        tier: DesktopTier | str = DesktopTier.ISOLATED_HDESK,
         mode: str | None = None,
         desktop_name: str | None = None,
         arm_foreground_copilot: bool = False,
@@ -1728,7 +2062,7 @@ class DesktopMatrix:
             InputActionSpec(
                 action=InputActionKind.MOUSE_DOWN,
                 hwnd=hwnd,
-                tier=tier,
+                tier=normalize_desktop_tier(tier),
                 mode=mode,
                 desktop_name=desktop_name,
                 x=x,
@@ -1745,7 +2079,7 @@ class DesktopMatrix:
         y: int,
         button: str = "left",
         *,
-        tier: DesktopTier = DesktopTier.ISOLATED_HDESK,
+        tier: DesktopTier | str = DesktopTier.ISOLATED_HDESK,
         mode: str | None = None,
         desktop_name: str | None = None,
         arm_foreground_copilot: bool = False,
@@ -1754,7 +2088,7 @@ class DesktopMatrix:
             InputActionSpec(
                 action=InputActionKind.MOUSE_UP,
                 hwnd=hwnd,
-                tier=tier,
+                tier=normalize_desktop_tier(tier),
                 mode=mode,
                 desktop_name=desktop_name,
                 x=x,
@@ -1770,7 +2104,7 @@ class DesktopMatrix:
         vk: int | str,
         modifiers: Sequence[str | int],
         *,
-        tier: DesktopTier = DesktopTier.ISOLATED_HDESK,
+        tier: DesktopTier | str = DesktopTier.ISOLATED_HDESK,
         mode: str | None = None,
         desktop_name: str | None = None,
         arm_foreground_copilot: bool = False,
@@ -1779,7 +2113,7 @@ class DesktopMatrix:
             InputActionSpec(
                 action=InputActionKind.KEY_CHORD,
                 hwnd=hwnd,
-                tier=tier,
+                tier=normalize_desktop_tier(tier),
                 mode=mode,
                 desktop_name=desktop_name,
                 vk=vk,
@@ -1793,7 +2127,7 @@ class DesktopMatrix:
         hwnd: int | str,
         text: str,
         *,
-        tier: DesktopTier = DesktopTier.ISOLATED_HDESK,
+        tier: DesktopTier | str = DesktopTier.ISOLATED_HDESK,
         mode: str | None = None,
         desktop_name: str | None = None,
         arm_foreground_copilot: bool = False,
@@ -1802,7 +2136,7 @@ class DesktopMatrix:
             InputActionSpec(
                 action=InputActionKind.TYPE_UNICODE,
                 hwnd=hwnd,
-                tier=tier,
+                tier=normalize_desktop_tier(tier),
                 mode=mode,
                 desktop_name=desktop_name,
                 text=text,
@@ -1829,6 +2163,7 @@ class DesktopMatrix:
 
 __all__ = [
     "DesktopTier",
+    "normalize_desktop_tier",
     "InputActionKind",
     "DesktopCapabilities",
     "DesktopLease",
@@ -1838,6 +2173,9 @@ __all__ = [
     "UiaElement",
     "InputActionSpec",
     "DesktopActionReceipt",
+    "BinaryVerificationReceipt",
+    "compute_binary_sha256",
+    "verify_cul_binary",
     "find_cul_binary",
     "detect_desktop_capabilities",
     "DesktopMatrix",

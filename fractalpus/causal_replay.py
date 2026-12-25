@@ -33,7 +33,7 @@ _TOKEN_RE = re.compile(
 _KV_SECRET_RE = re.compile(
     r"(?i)\b(token|api_key|apikey|secret|password|passwd)\s*([=:])\s*([^\s,;\"']+)"
 )
-_PRIVATE_REPO_RE = re.compile(r"\bjosh-p-dev/Fractalpus(?:-[A-Za-z0-9_.-]+)?\b", re.IGNORECASE)
+_PRIVATE_REPO_RE = re.compile(r"josh-p-dev/Fractalpus(?:-[A-Za-z0-9_.-]+)?", re.IGNORECASE)
 
 
 def _utc_now_iso() -> str:
@@ -44,12 +44,13 @@ def sanitize_text(text: str) -> str:
     """Strip local paths, home directories, tokens, and private repo names."""
     if not isinstance(text, str):
         return ""
+    cleaned = text
     if _TelemetryMiner is not None and hasattr(_TelemetryMiner, "sanitize_text"):
         try:
-            return str(_TelemetryMiner.sanitize_text(text))
+            cleaned = str(_TelemetryMiner.sanitize_text(text))
         except Exception:
-            pass
-    cleaned = _WIN_HOME_RE.sub("<HOME>", text)
+            cleaned = text
+    cleaned = _WIN_HOME_RE.sub("<HOME>", cleaned)
     cleaned = _POSIX_HOME_RE.sub("<HOME>", cleaned)
     cleaned = _WORKSPACE_RE.sub("<WORKSPACE>", cleaned)
     cleaned = _TOKEN_RE.sub("<REDACTED_TOKEN>", cleaned)
@@ -864,6 +865,2026 @@ class VouchContract:
         )
 
 
+# ---------------------------------------------------------------------------
+# Wave Causal Replay Attribution Engine
+# ---------------------------------------------------------------------------
+
+_DEFAULT_PRIOR_WEIGHTS: dict[str, float] = {
+    "specialization_overlay": 0.35,
+    "decomposition_topology": 0.25,
+    "tool_reflex": 0.20,
+    "model_tier": 0.15,
+    "guard_policy": 0.05,
+}
+_DEFAULT_CUSTOM_PRIOR_WEIGHT = 0.15
+_EPSILON = 1e-9
+_VALID_RSI_ACTIONS = frozenset(
+    {
+        "promote_overlay",
+        "revert_overlay",
+        "tune_topology",
+        "quarantine_reflex",
+        "hold_inconclusive",
+    }
+)
+
+
+def _is_numeric(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _to_float(value: Any, default: float = 0.0) -> float:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return 1.0 if value else 0.0
+    if isinstance(value, (int, float)):
+        fval = float(value)
+        return fval if math.isfinite(fval) else default
+    if isinstance(value, str):
+        try:
+            fval = float(value.strip())
+            return fval if math.isfinite(fval) else default
+        except ValueError:
+            return default
+    return default
+
+
+def _values_equal(a: Any, b: Any) -> bool:
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if _is_numeric(a) and _is_numeric(b):
+        return abs(float(a) - float(b)) <= 1e-12
+    return bool(a == b)
+
+
+def _normalize_complexity(value: Any) -> float:
+    if value is None:
+        return 0.5
+    if isinstance(value, bool):
+        return 1.0 if value else 0.0
+    if _is_numeric(value):
+        return float(value)
+    if isinstance(value, str):
+        key = value.strip().lower()
+        mapping = {"low": 0.2, "medium": 0.5, "high": 0.8}
+        if key in mapping:
+            return mapping[key]
+        return _to_float(key, 0.5)
+    return 0.5
+
+
+def _normalize_overlay_value(value: Any) -> str:
+    if value is None:
+        return "none"
+    if isinstance(value, str):
+        stripped = value.strip()
+        return stripped if stripped else "none"
+    if isinstance(value, (set, frozenset)):
+        parts = sorted(str(x).strip() for x in value if str(x).strip())
+        return ",".join(parts) if parts else "none"
+    if isinstance(value, (list, tuple)):
+        parts = [str(x).strip() for x in value if str(x).strip()]
+        return ",".join(parts) if parts else "none"
+    return str(value)
+
+
+def _sanitize_value(obj: Any) -> Any:
+    if isinstance(obj, str):
+        return sanitize_text(obj)
+    if isinstance(obj, Mapping):
+        return {
+            (sanitize_text(k) if isinstance(k, str) else k): _sanitize_value(v)
+            for k, v in obj.items()
+        }
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_value(v) for v in obj]
+    if obj is None or isinstance(obj, (bool, int, float)):
+        return obj
+    return sanitize_text(str(obj))
+
+
+def _extract_outcome(record: Mapping[str, Any]) -> tuple[str, float]:
+    for key in ("outcome", "verified_pass", "pass_rate"):
+        if key in record and record[key] is not None:
+            return key, _to_float(record[key], 0.0)
+    return "outcome", 0.0
+
+
+def _pick_first(record: Mapping[str, Any], keys: Sequence[str], default: Any = None) -> Any:
+    for key in keys:
+        if key in record and record[key] is not None:
+            return record[key]
+    return default
+
+
+def _extract_spurious_factors(
+    wave_record: Mapping[str, Any],
+    baseline_values: Mapping[str, Any],
+    reserved_ids: set[str],
+) -> list[WaveExecutionFactor]:
+    extracted: list[WaveExecutionFactor] = []
+    seen_ids: set[str] = set()
+
+    def _add(fid: str, name: str, val: Any, bval: Any = None, meta: Mapping[str, Any] | None = None) -> None:
+        fid_clean = str(fid).strip()
+        if not fid_clean or fid_clean in reserved_ids or fid_clean in seen_ids:
+            return
+        seen_ids.add(fid_clean)
+        if bval is None:
+            if fid_clean in baseline_values:
+                bval = baseline_values[fid_clean]
+            else:
+                bval = CausalSCM._default_baseline(val)
+        extracted.append(
+            WaveExecutionFactor(
+                factor_id=fid_clean,
+                factor_kind="spurious_correlate",
+                name=str(name),
+                value=val,
+                baseline_value=bval,
+                parents=("task_complexity",),
+                metadata=dict(meta) if isinstance(meta, Mapping) else {},
+            )
+        )
+
+    for key in ("spurious_correlate", "spurious_covariate", "spurious_factors"):
+        if key not in wave_record or wave_record[key] is None:
+            continue
+        raw = wave_record[key]
+        if isinstance(raw, Mapping):
+            for k, v in raw.items():
+                _add(str(k), str(k), v)
+        elif isinstance(raw, (list, tuple)):
+            for idx, item in enumerate(raw):
+                if isinstance(item, WaveExecutionFactor):
+                    _add(
+                        item.factor_id,
+                        item.name,
+                        item.value,
+                        item.baseline_value,
+                        item.metadata,
+                    )
+                elif isinstance(item, Mapping):
+                    fid = str(item.get("factor_id") or item.get("name") or f"{key}_{idx}")
+                    name = str(item.get("name") or fid)
+                    val = item.get("value", 1.0)
+                    bval = item.get("baseline_value")
+                    _add(fid, name, val, bval, item.get("metadata"))
+                else:
+                    fid = str(item)
+                    _add(fid, fid, 1.0, 0.0)
+        else:
+            _add(key, key, raw)
+
+    return extracted
+
+
+def _coerce_wave_factor(item: WaveExecutionFactor | Mapping[str, Any]) -> WaveExecutionFactor:
+    if isinstance(item, WaveExecutionFactor):
+        return item
+    fid = str(item.get("factor_id") or item.get("name") or "")
+    fkind = str(item.get("factor_kind") or "custom")
+    name = str(item.get("name") or fid)
+    parents_raw = item.get("parents", ())
+    parents = tuple(str(p) for p in parents_raw) if isinstance(parents_raw, (list, tuple)) else ()
+    meta_raw = item.get("metadata")
+    meta = dict(meta_raw) if isinstance(meta_raw, Mapping) else {}
+    return WaveExecutionFactor(
+        factor_id=fid,
+        factor_kind=fkind,
+        name=name,
+        value=item.get("value"),
+        baseline_value=item.get("baseline_value"),
+        parents=parents,
+        metadata=meta,
+    )
+
+
+def _direction_from_shapley(shapley_value: float) -> str:
+    if shapley_value > _EPSILON:
+        return "win_driver"
+    if shapley_value < -_EPSILON:
+        return "regression_driver"
+    return "neutral"
+
+
+def _build_rsi_recommendation(
+    *,
+    factor_kind: str,
+    name: str,
+    shapley_value: float,
+    interventional_delta: float,
+    direction: str,
+    dr_ope_verdict: str | None = None,
+) -> dict[str, Any]:
+    low_magnitude = abs(shapley_value) < 0.02
+    ope_rejected = dr_ope_verdict == "REJECTED"
+
+    if direction == "neutral" or factor_kind == "spurious_correlate":
+        action = "hold_inconclusive"
+        mast_tag = "insufficient_causal_evidence"
+        rationale = (
+            f"Factor {factor_kind}={name} showed negligible causal effect "
+            f"(shapley={shapley_value:+.4f}, interventional_delta={interventional_delta:+.4f})."
+        )
+    elif factor_kind == "specialization_overlay":
+        if direction == "win_driver":
+            if low_magnitude or ope_rejected:
+                action = "hold_inconclusive"
+                mast_tag = "ope_rejected" if ope_rejected else "insufficient_causal_evidence"
+                reason = "DR-OPE rejected" if ope_rejected else "effect magnitude below 0.02"
+                rationale = (
+                    f"Overlay {name} appears positive (shapley={shapley_value:+.4f}) "
+                    f"but held inconclusive because {reason}."
+                )
+            else:
+                action = "promote_overlay"
+                mast_tag = "verified_overlay_gain"
+                rationale = (
+                    f"Overlay {name} drove positive outcome attribution "
+                    f"(shapley={shapley_value:+.4f}, interventional_delta={interventional_delta:+.4f})."
+                )
+        else:
+            action = "revert_overlay"
+            mast_tag = "overlay_regression"
+            rationale = (
+                f"Overlay {name} drove outcome regression "
+                f"(shapley={shapley_value:+.4f}, interventional_delta={interventional_delta:+.4f})."
+            )
+    elif factor_kind == "decomposition_topology":
+        action = "tune_topology"
+        mast_tag = "topology_gain" if direction == "win_driver" else "topology_regression"
+        rationale = (
+            f"Topology {name} acted as a {direction} "
+            f"(shapley={shapley_value:+.4f}, interventional_delta={interventional_delta:+.4f})."
+        )
+    elif factor_kind == "tool_reflex":
+        if direction == "regression_driver":
+            action = "quarantine_reflex"
+            mast_tag = "reflex_regression"
+            rationale = (
+                f"Tool reflex {name} caused outcome regression "
+                f"(shapley={shapley_value:+.4f}, interventional_delta={interventional_delta:+.4f}); quarantine recommended."
+            )
+        elif low_magnitude or ope_rejected:
+            action = "hold_inconclusive"
+            mast_tag = "ope_rejected" if ope_rejected else "insufficient_causal_evidence"
+            rationale = (
+                f"Tool reflex {name} showed modest positive attribution "
+                f"(shapley={shapley_value:+.4f}); holding pending stronger evidence."
+            )
+        else:
+            action = "tune_topology"
+            mast_tag = "reflex_gain"
+            rationale = (
+                f"Tool reflex {name} contributed positive outcome gain "
+                f"(shapley={shapley_value:+.4f}, interventional_delta={interventional_delta:+.4f})."
+            )
+    else:
+        if direction == "win_driver" and (low_magnitude or ope_rejected):
+            action = "hold_inconclusive"
+            mast_tag = "ope_rejected" if ope_rejected else "insufficient_causal_evidence"
+            rationale = (
+                f"Factor {factor_kind}={name} held inconclusive "
+                f"(shapley={shapley_value:+.4f}, ope={dr_ope_verdict or 'none'})."
+            )
+        else:
+            action = "tune_topology"
+            mast_tag = "factor_gain" if direction == "win_driver" else "factor_regression"
+            rationale = (
+                f"Factor {factor_kind}={name} acted as a {direction} "
+                f"(shapley={shapley_value:+.4f}, interventional_delta={interventional_delta:+.4f})."
+            )
+
+    assert action in _VALID_RSI_ACTIONS
+    return {
+        "action": sanitize_text(action),
+        "mast_tag": sanitize_text(mast_tag),
+        "factor_kind": sanitize_text(factor_kind),
+        "name": sanitize_text(name),
+        "shapley_value": float(shapley_value),
+        "interventional_delta": float(interventional_delta),
+        "direction": sanitize_text(direction),
+        "rationale": sanitize_text(rationale),
+    }
+
+
+def _normalize_historical_traces(
+    historical_traces: Iterable[Any],
+) -> list[LoggedTrace]:
+    raw_items = list(historical_traces)
+    if not raw_items:
+        return []
+
+    parsed: list[dict[str, Any]] = []
+    action_counts: dict[str, int] = {}
+
+    for idx, item in enumerate(raw_items):
+        if isinstance(item, LoggedTrace):
+            action_counts[item.action] = action_counts.get(item.action, 0) + 1
+            parsed.append({"trace": item})
+            continue
+        if not isinstance(item, Mapping):
+            continue
+
+        ctx = item.get("context")
+        if not isinstance(ctx, Mapping):
+            ctx = item.get("features") if isinstance(item.get("features"), Mapping) else {}
+
+        action_raw = _pick_first(
+            item,
+            (
+                "action",
+                "specialization_overlay",
+                "overlay",
+                "role",
+                "model_tier",
+                "tier",
+                "model",
+                "routed_model",
+                "selected_model",
+            ),
+            "",
+        )
+        if isinstance(action_raw, (list, tuple, set, frozenset)):
+            action = _normalize_overlay_value(action_raw)
+        else:
+            action = str(action_raw)
+
+        reward_raw = _pick_first(
+            item,
+            ("reward", "utility", "outcome", "verified_pass", "pass_rate"),
+            0.0,
+        )
+        reward = _to_float(reward_raw, 0.0)
+
+        prop_raw = _pick_first(item, ("propensity", "p_log", "prob"), None)
+        prop_val: float | None = None
+        if prop_raw is not None:
+            cand = _to_float(prop_raw, 0.0)
+            if cand > 0.0:
+                prop_val = cand
+
+        mu_raw = _pick_first(item, ("outcome_pred", "mu_hat", "q_hat"), None)
+        mu_val = _to_float(mu_raw, 0.0) if mu_raw is not None else None
+
+        meta = item.get("metadata")
+        trace_id = str(item.get("trace_id") or item.get("task_id") or f"hist-{idx}")
+
+        action_counts[action] = action_counts.get(action, 0) + 1
+        parsed.append(
+            {
+                "trace": None,
+                "trace_id": trace_id,
+                "context": dict(ctx),
+                "action": action,
+                "propensity": prop_val,
+                "reward": reward,
+                "outcome_pred": mu_val,
+                "metadata": dict(meta) if isinstance(meta, Mapping) else None,
+            }
+        )
+
+    total = max(1, len(parsed))
+    normalized: list[LoggedTrace] = []
+    for entry in parsed:
+        if entry["trace"] is not None:
+            tr: LoggedTrace = entry["trace"]
+            if tr.propensity <= 0.0 or not math.isfinite(tr.propensity):
+                emp = action_counts.get(tr.action, 1) / total
+                prop = min(0.95, max(0.05, emp))
+                normalized.append(
+                    LoggedTrace(
+                        trace_id=tr.trace_id,
+                        context=dict(tr.context),
+                        action=tr.action,
+                        propensity=prop,
+                        reward=tr.reward,
+                        outcome_pred=tr.outcome_pred,
+                        metadata=dict(tr.metadata) if tr.metadata is not None else None,
+                    )
+                )
+            else:
+                normalized.append(tr)
+            continue
+
+        prop = entry["propensity"]
+        if prop is None or prop <= 0.0:
+            emp = action_counts.get(entry["action"], 1) / total
+            prop = min(0.95, max(0.05, emp))
+
+        normalized.append(
+            LoggedTrace(
+                trace_id=entry["trace_id"],
+                context=entry["context"],
+                action=entry["action"],
+                propensity=float(prop),
+                reward=float(entry["reward"]),
+                outcome_pred=entry["outcome_pred"],
+                metadata=entry["metadata"],
+            )
+        )
+
+    return normalized
+
+
+@dataclass(frozen=True)
+class WaveExecutionFactor:
+    """A single causal or spurious factor in a wave execution record."""
+
+    factor_id: str
+    factor_kind: str
+    name: str
+    value: Any
+    baseline_value: Any
+    parents: tuple[str, ...] = ()
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "factor_id": self.factor_id,
+            "factor_kind": self.factor_kind,
+            "name": self.name,
+            "value": self.value,
+            "baseline_value": self.baseline_value,
+            "parents": list(self.parents),
+            "metadata": dict(self.metadata),
+        }
+
+
+@dataclass(frozen=True)
+class WaveAttributionEntry:
+    """Causal attribution score and counterfactual deltas for a single wave factor."""
+
+    factor_id: str
+    factor_kind: str
+    name: str
+    responsibility: float
+    shapley_value: float
+    interventional_delta: float
+    counterfactual_pass_delta: float
+    counterfactual_cost_delta: float
+    direction: str
+    is_root_cause: bool
+    confidence: float
+    evidence_count: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "factor_id": self.factor_id,
+            "factor_kind": self.factor_kind,
+            "name": self.name,
+            "responsibility": self.responsibility,
+            "shapley_value": self.shapley_value,
+            "interventional_delta": self.interventional_delta,
+            "counterfactual_pass_delta": self.counterfactual_pass_delta,
+            "counterfactual_cost_delta": self.counterfactual_cost_delta,
+            "direction": self.direction,
+            "is_root_cause": self.is_root_cause,
+            "confidence": self.confidence,
+            "evidence_count": self.evidence_count,
+        }
+
+
+@dataclass(frozen=True)
+class WaveCausalAttributionReport:
+    """Complete counterfactual attribution report for a single wave execution."""
+
+    wave_id: str
+    trace_id: str
+    outcome_metric: str
+    factual_outcome: float
+    baseline_outcome: float
+    net_delta: float
+    attributions: tuple[WaveAttributionEntry, ...]
+    top_win_drivers: tuple[str, ...]
+    top_regression_drivers: tuple[str, ...]
+    confounding_adjusted: bool
+    dr_ope_summary: dict[str, Any] | None
+    rsi_recommendations: tuple[dict[str, Any], ...]
+    report_sha256: str
+
+    def _payload_without_sha(self) -> dict[str, Any]:
+        return {
+            "wave_id": self.wave_id,
+            "trace_id": self.trace_id,
+            "outcome_metric": self.outcome_metric,
+            "factual_outcome": self.factual_outcome,
+            "baseline_outcome": self.baseline_outcome,
+            "net_delta": self.net_delta,
+            "attributions": [entry.to_dict() for entry in self.attributions],
+            "top_win_drivers": list(self.top_win_drivers),
+            "top_regression_drivers": list(self.top_regression_drivers),
+            "confounding_adjusted": self.confounding_adjusted,
+            "dr_ope_summary": dict(self.dr_ope_summary) if self.dr_ope_summary is not None else None,
+            "rsi_recommendations": [dict(rec) for rec in self.rsi_recommendations],
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = self._payload_without_sha()
+        payload["report_sha256"] = self.report_sha256
+        return payload
+
+    def canonical_sha256(self) -> str:
+        canonical = json.dumps(
+            self._payload_without_sha(),
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def to_rsi_evidence(self) -> dict[str, Any]:
+        sanitized = _sanitize_value(self.to_dict())
+        sanitized["report_sha256"] = self.report_sha256
+        return sanitized
+
+
+def build_wave_execution_dag(
+    wave_record: Mapping[str, Any],
+    *,
+    mechanism_weights: Mapping[str, float] | None = None,
+) -> ExecutionDAG:
+    """Build a structural ExecutionDAG from a wave or PR execution record."""
+    wave_id = str(wave_record.get("wave_id", ""))
+    trace_id = str(wave_record.get("trace_id") or wave_id or "wave-trace")
+    outcome_metric, factual_outcome = _extract_outcome(wave_record)
+    baseline_outcome = _to_float(wave_record.get("baseline_outcome"), 0.0)
+    cost_usd = _to_float(wave_record.get("cost_usd"), 0.0)
+    baseline_cost_usd = _to_float(wave_record.get("baseline_cost_usd"), cost_usd)
+    complexity = _normalize_complexity(wave_record.get("task_complexity", 0.5))
+
+    baseline_values_raw = wave_record.get("baseline_values")
+    baseline_values: dict[str, Any] = (
+        dict(baseline_values_raw) if isinstance(baseline_values_raw, Mapping) else {}
+    )
+
+    factor_cost_effects_raw = wave_record.get("factor_cost_effects")
+    factor_cost_effects: dict[str, float] = (
+        {str(k): _to_float(v, 0.0) for k, v in factor_cost_effects_raw.items()}
+        if isinstance(factor_cost_effects_raw, Mapping)
+        else {}
+    )
+
+    explicit_effects: dict[str, float] = {}
+    if isinstance(mechanism_weights, Mapping):
+        for k, v in mechanism_weights.items():
+            explicit_effects[str(k)] = _to_float(v, 0.0)
+    factor_effects_raw = wave_record.get("factor_effects")
+    if isinstance(factor_effects_raw, Mapping):
+        for k, v in factor_effects_raw.items():
+            explicit_effects[str(k)] = _to_float(v, 0.0)
+
+    topo_val = _pick_first(wave_record, ("decomposition_topology", "topology"), "default")
+    topo_str = str(topo_val)
+    topo_base = str(_pick_first(baseline_values, ("decomposition_topology", "topology"), "default"))
+
+    overlay_raw = _pick_first(
+        wave_record, ("specialization_overlay", "overlay", "overlay_ids"), "none"
+    )
+    overlay_str = _normalize_overlay_value(overlay_raw)
+    overlay_base_raw = _pick_first(
+        baseline_values, ("specialization_overlay", "overlay", "overlay_ids"), "none"
+    )
+    overlay_base = _normalize_overlay_value(overlay_base_raw)
+
+    reflex_val = _pick_first(wave_record, ("tool_reflex", "reflex_id"), "none")
+    reflex_str = str(reflex_val)
+    reflex_base = str(_pick_first(baseline_values, ("tool_reflex", "reflex_id"), "none"))
+
+    tier_val = wave_record.get("model_tier", "default")
+    tier_str = str(tier_val) if tier_val is not None else "default"
+    tier_base = str(baseline_values.get("model_tier", "default"))
+
+    causal_factors: list[WaveExecutionFactor] = [
+        WaveExecutionFactor(
+            factor_id="decomposition_topology",
+            factor_kind="decomposition_topology",
+            name=topo_str,
+            value=topo_str,
+            baseline_value=topo_base,
+            parents=("task_complexity",),
+        ),
+        WaveExecutionFactor(
+            factor_id="specialization_overlay",
+            factor_kind="specialization_overlay",
+            name=overlay_str,
+            value=overlay_str,
+            baseline_value=overlay_base,
+            parents=("task_complexity", "decomposition_topology"),
+        ),
+        WaveExecutionFactor(
+            factor_id="tool_reflex",
+            factor_kind="tool_reflex",
+            name=reflex_str,
+            value=reflex_str,
+            baseline_value=reflex_base,
+            parents=("task_complexity",),
+        ),
+        WaveExecutionFactor(
+            factor_id="model_tier",
+            factor_kind="model_tier",
+            name=tier_str,
+            value=tier_str,
+            baseline_value=tier_base,
+            parents=("task_complexity",),
+        ),
+    ]
+
+    if "guard_policy" in wave_record and wave_record["guard_policy"] is not None:
+        guard_str = str(wave_record["guard_policy"])
+        guard_base = str(baseline_values.get("guard_policy", "default"))
+        causal_factors.append(
+            WaveExecutionFactor(
+                factor_id="guard_policy",
+                factor_kind="guard_policy",
+                name=guard_str,
+                value=guard_str,
+                baseline_value=guard_base,
+                parents=("task_complexity",),
+            )
+        )
+
+    causal_ids = {f.factor_id for f in causal_factors}
+    spurious_factors: list[WaveExecutionFactor] = []
+
+    raw_extra = wave_record.get("factors")
+    if isinstance(raw_extra, (list, tuple)):
+        for item in raw_extra:
+            if not isinstance(item, (WaveExecutionFactor, Mapping)):
+                continue
+            factor = _coerce_wave_factor(item)
+            if not factor.factor_id or factor.factor_id in ("task_complexity", "outcome"):
+                continue
+            if factor.factor_kind == "spurious_correlate":
+                spurious_factors.append(
+                    WaveExecutionFactor(
+                        factor_id=factor.factor_id,
+                        factor_kind="spurious_correlate",
+                        name=factor.name,
+                        value=factor.value,
+                        baseline_value=(
+                            factor.baseline_value
+                            if factor.baseline_value is not None
+                            else baseline_values.get(
+                                factor.factor_id, CausalSCM._default_baseline(factor.value)
+                            )
+                        ),
+                        parents=("task_complexity",),
+                        metadata=dict(factor.metadata),
+                    )
+                )
+            elif factor.factor_id not in causal_ids:
+                parents = factor.parents if factor.parents else ("task_complexity",)
+                bval = (
+                    factor.baseline_value
+                    if factor.baseline_value is not None
+                    else baseline_values.get(
+                        factor.factor_id, CausalSCM._default_baseline(factor.value)
+                    )
+                )
+                causal_factors.append(
+                    WaveExecutionFactor(
+                        factor_id=factor.factor_id,
+                        factor_kind=factor.factor_kind,
+                        name=factor.name,
+                        value=factor.value,
+                        baseline_value=bval,
+                        parents=parents,
+                        metadata=dict(factor.metadata),
+                    )
+                )
+                causal_ids.add(factor.factor_id)
+
+    reserved_ids = set(causal_ids) | {"task_complexity", "outcome"} | {
+        f.factor_id for f in spurious_factors
+    }
+    spurious_factors.extend(
+        _extract_spurious_factors(wave_record, baseline_values, reserved_ids)
+    )
+
+    causal_parent_ids = [f.factor_id for f in causal_factors]
+    spurious_ids = [f.factor_id for f in spurious_factors]
+    all_node_ids = {"task_complexity", "outcome", *causal_parent_ids, *spurious_ids}
+
+    # Compute structural effects for each causal factor.
+    has_explicit_for_causal = any(pid in explicit_effects for pid in causal_parent_ids)
+    effects_map: dict[str, float] = {}
+    if has_explicit_for_causal:
+        for f in causal_factors:
+            effects_map[f.factor_id] = float(explicit_effects.get(f.factor_id, 0.0))
+    else:
+        net_delta = factual_outcome - baseline_outcome
+        active_factors = [f for f in causal_factors if not _values_equal(f.value, f.baseline_value)]
+        total_weight = sum(
+            _DEFAULT_PRIOR_WEIGHTS.get(f.factor_kind, _DEFAULT_CUSTOM_PRIOR_WEIGHT)
+            for f in active_factors
+        )
+        for f in causal_factors:
+            if not _values_equal(f.value, f.baseline_value) and total_weight > 0.0:
+                w = _DEFAULT_PRIOR_WEIGHTS.get(f.factor_kind, _DEFAULT_CUSTOM_PRIOR_WEIGHT)
+                effects_map[f.factor_id] = net_delta * (w / total_weight)
+            else:
+                effects_map[f.factor_id] = 0.0
+
+    nodes: dict[str, CausalNode] = {
+        "task_complexity": CausalNode(
+            node_id="task_complexity",
+            parents=(),
+            value=complexity,
+            metadata={
+                "factor_kind": "confounder",
+                "name": "task_complexity",
+                "baseline_value": 0.5,
+                "causal": False,
+            },
+        )
+    }
+
+    for f in causal_factors:
+        valid_parents = tuple(p for p in f.parents if p in all_node_ids and p != f.factor_id)
+        if not valid_parents:
+            valid_parents = ("task_complexity",)
+        factual_val = f.value
+
+        def _make_passthrough(default_val: Any, nid: str) -> Callable[[dict[str, Any], dict[str, Any]], Any]:
+            return lambda _pvals, noise: noise.get(nid, default_val)
+
+        meta = dict(f.metadata)
+        meta.update(
+            {
+                "factor_kind": f.factor_kind,
+                "name": f.name,
+                "baseline_value": f.baseline_value,
+                "effect": effects_map[f.factor_id],
+                "cost_effect": factor_cost_effects.get(f.factor_id),
+                "causal": True,
+            }
+        )
+        nodes[f.factor_id] = CausalNode(
+            node_id=f.factor_id,
+            parents=valid_parents,
+            mechanism=_make_passthrough(factual_val, f.factor_id),
+            value=factual_val,
+            metadata=meta,
+        )
+
+    for s in spurious_factors:
+        meta = dict(s.metadata)
+        meta.update(
+            {
+                "factor_kind": "spurious_correlate",
+                "name": s.name,
+                "baseline_value": s.baseline_value,
+                "effect": 0.0,
+                "cost_effect": 0.0,
+                "causal": False,
+            }
+        )
+        nodes[s.factor_id] = CausalNode(
+            node_id=s.factor_id,
+            parents=("task_complexity",),
+            mechanism=lambda _pvals, noise, _nid=s.factor_id, _v=s.value: noise.get(_nid, _v),
+            value=s.value,
+            metadata=meta,
+        )
+
+    custom_mechanism = wave_record.get("mechanism")
+    if callable(custom_mechanism):
+        outcome_mech = custom_mechanism
+    else:
+        factual_map = {f.factor_id: f.value for f in causal_factors}
+        baseline_map = {f.factor_id: f.baseline_value for f in causal_factors}
+        eff_snapshot = dict(effects_map)
+        pids_snapshot = tuple(causal_parent_ids)
+
+        def outcome_mech(parent_vals: dict[str, Any], noise: dict[str, Any]) -> float:
+            val = factual_outcome + float(noise.get("outcome", 0.0))
+            for pid in pids_snapshot:
+                ep = eff_snapshot[pid]
+                if ep == 0.0:
+                    continue
+                fp = factual_map[pid]
+                bp = baseline_map[pid]
+                pv = parent_vals.get(pid, fp)
+                if _values_equal(pv, fp):
+                    continue
+                if (
+                    _is_numeric(fp)
+                    and _is_numeric(pv)
+                    and _is_numeric(bp)
+                    and abs(float(fp) - float(bp)) > 1e-12
+                ):
+                    val += ep * ((float(pv) - float(fp)) / (float(fp) - float(bp)))
+                else:
+                    val -= ep
+            return float(val)
+
+    nodes["outcome"] = CausalNode(
+        node_id="outcome",
+        parents=tuple(causal_parent_ids),
+        mechanism=outcome_mech,
+        value=factual_outcome,
+        metadata={
+            "factor_kind": "outcome",
+            "name": outcome_metric,
+            "baseline_value": baseline_outcome,
+            "causal": False,
+        },
+    )
+
+    dag = ExecutionDAG(
+        nodes=nodes,
+        trace_id=trace_id,
+        metadata={
+            "wave_id": wave_id,
+            "outcome_metric": outcome_metric,
+            "factual_outcome": factual_outcome,
+            "baseline_outcome": baseline_outcome,
+            "cost_usd": cost_usd,
+            "baseline_cost_usd": baseline_cost_usd,
+            "rework_cycles": wave_record.get("rework_cycles"),
+            "wall_sec": wave_record.get("wall_sec"),
+            "causal_factors": list(causal_parent_ids),
+            "spurious_factors": list(spurious_ids),
+        },
+    )
+    # Validate acyclicity immediately.
+    dag.topological_order()
+    return dag
+
+
+def attribute_wave_outcome(
+    wave_record: Mapping[str, Any],
+    *,
+    baseline_record: Mapping[str, Any] | None = None,
+    outcome_node: str = "outcome",
+    historical_traces: Iterable[Any] | None = None,
+    min_ess: float = 20.0,
+) -> WaveCausalAttributionReport:
+    """Attribute a wave execution outcome across causal and spurious factors with optional DR-OPE."""
+    merged_record: dict[str, Any] = dict(wave_record)
+    merged_baselines: dict[str, Any] = (
+        dict(wave_record["baseline_values"])
+        if isinstance(wave_record.get("baseline_values"), Mapping)
+        else {}
+    )
+
+    if baseline_record is not None:
+        _, base_rec_outcome = _extract_outcome(baseline_record)
+        if "baseline_outcome" not in merged_record or merged_record["baseline_outcome"] is None:
+            merged_record["baseline_outcome"] = base_rec_outcome
+        if "baseline_cost_usd" not in merged_record or merged_record["baseline_cost_usd"] is None:
+            if "cost_usd" in baseline_record and baseline_record["cost_usd"] is not None:
+                merged_record["baseline_cost_usd"] = _to_float(baseline_record["cost_usd"], 0.0)
+        for key in (
+            "decomposition_topology",
+            "topology",
+            "specialization_overlay",
+            "overlay",
+            "overlay_ids",
+            "tool_reflex",
+            "reflex_id",
+            "model_tier",
+            "guard_policy",
+        ):
+            if key in baseline_record and baseline_record[key] is not None:
+                merged_baselines.setdefault(key, baseline_record[key])
+        for sp_key in ("spurious_correlate", "spurious_covariate", "spurious_factors"):
+            if sp_key in baseline_record and baseline_record[sp_key] is not None:
+                sp_val = baseline_record[sp_key]
+                if isinstance(sp_val, Mapping):
+                    for k, v in sp_val.items():
+                        merged_baselines.setdefault(str(k), v)
+                elif isinstance(sp_val, (list, tuple)):
+                    for idx, item in enumerate(sp_val):
+                        if isinstance(item, WaveExecutionFactor):
+                            merged_baselines.setdefault(item.factor_id, item.value)
+                        elif isinstance(item, Mapping):
+                            fid = str(item.get("factor_id") or item.get("name") or f"{sp_key}_{idx}")
+                            if "value" in item:
+                                merged_baselines.setdefault(fid, item["value"])
+                else:
+                    merged_baselines.setdefault(sp_key, sp_val)
+
+    merged_record["baseline_values"] = merged_baselines
+
+    dag = build_wave_execution_dag(merged_record)
+    dag_meta = dag.metadata or {}
+    wave_id = str(dag_meta.get("wave_id", ""))
+    outcome_metric = str(dag_meta.get("outcome_metric", "outcome"))
+    factual_outcome = _to_float(dag.nodes[outcome_node].value, 0.0)
+    baseline_outcome = _to_float(dag_meta.get("baseline_outcome"), 0.0)
+    net_delta = factual_outcome - baseline_outcome
+    factual_cost = _to_float(dag_meta.get("cost_usd"), 0.0)
+    baseline_cost = _to_float(dag_meta.get("baseline_cost_usd"), factual_cost)
+
+    causal_ids = [str(nid) for nid in dag_meta.get("causal_factors", []) if nid in dag.nodes]
+    spurious_ids = [str(nid) for nid in dag_meta.get("spurious_factors", []) if nid in dag.nodes]
+    candidates = causal_ids + spurious_ids
+
+    baselines: dict[str, Any] = {}
+    for nid in candidates:
+        meta = dag.nodes[nid].metadata or {}
+        if "baseline_value" in meta:
+            baselines[nid] = meta["baseline_value"]
+        else:
+            baselines[nid] = CausalSCM._default_baseline(dag.nodes[nid].value)
+
+    blame_scores = CausalSCM.attribute_causal_blame(
+        dag,
+        outcome_node=outcome_node,
+        candidate_nodes=candidates,
+        baseline_values=baselines,
+    )
+    score_by_id = {s.node_id: s for s in blame_scores}
+
+    # Confounding adjustment via DoublyRobustOPE when historical traces are provided.
+    confounding_adjusted = False
+    dr_ope_summary: dict[str, Any] | None = None
+    norm_traces: list[LoggedTrace] = []
+    if historical_traces is not None:
+        norm_traces = _normalize_historical_traces(historical_traces)
+        if norm_traces:
+            factual_overlay = str(dag.nodes["specialization_overlay"].value) if "specialization_overlay" in dag.nodes else "none"
+            factual_tier = str(dag.nodes["model_tier"].value) if "model_tier" in dag.nodes else "default"
+            if factual_overlay not in ("", "none", "default"):
+                primary_action = factual_overlay
+            elif factual_tier not in ("", "default"):
+                primary_action = factual_tier
+            else:
+                primary_action = "default"
+
+            ope_res = evaluate_routing_policy_dr_ope(
+                norm_traces,
+                {"default": primary_action},
+                baseline_value=baseline_outcome,
+                min_ess=min_ess,
+            )
+            confounding_adjusted = True
+            dr_ope_summary = {
+                "ips": ope_res.ips,
+                "snips": ope_res.snips,
+                "dm": ope_res.dm,
+                "dr": ope_res.dr,
+                "ess": ope_res.ess,
+                "ci_low": ope_res.ci_low,
+                "ci_high": ope_res.ci_high,
+                "standard_error": ope_res.standard_error,
+                "verdict": ope_res.verdict,
+                "n_traces": ope_res.n_traces,
+                "clipping_rate": ope_res.clipping_rate,
+                "reason": ope_res.reason,
+            }
+
+    evidence_count = max(1, len(norm_traces))
+    ope_verdict = dr_ope_summary["verdict"] if dr_ope_summary is not None else None
+
+    entries: list[WaveAttributionEntry] = []
+    for nid in candidates:
+        node = dag.nodes[nid]
+        meta = node.metadata or {}
+        score = score_by_id.get(
+            nid,
+            BlameScore(
+                node_id=nid,
+                responsibility=0.0,
+                shapley_value=0.0,
+                interventional_delta=0.0,
+                is_root_cause=False,
+            ),
+        )
+        cf_res = CausalSCM.counterfactual_replay(
+            dag,
+            do={nid: baselines[nid]},
+            outcome_node=outcome_node,
+            baseline_outcome=factual_outcome,
+        )
+        cf_pass_delta = (
+            float(cf_res["counterfactual_outcome"]) - factual_outcome
+            if cf_res["counterfactual_outcome"] is not None
+            else 0.0
+        )
+
+        is_causal = bool(meta.get("causal", False))
+        unchanged = _values_equal(node.value, baselines[nid])
+        cost_eff = meta.get("cost_effect")
+        if not is_causal or unchanged:
+            cf_cost_delta = 0.0
+        elif cost_eff is not None:
+            cf_cost_delta = -float(cost_eff)
+        else:
+            cf_cost_delta = (baseline_cost - factual_cost) * score.responsibility
+
+        direction = _direction_from_shapley(score.shapley_value)
+        if not is_causal or direction == "neutral":
+            confidence = 0.0
+        else:
+            mag = min(1.0, abs(score.shapley_value) / 0.25)
+            if confounding_adjusted:
+                sample_factor = min(1.0, 0.5 + 0.5 * (evidence_count / max(1.0, min_ess)))
+                if ope_verdict == "CONFIRMED":
+                    ope_factor = 1.0
+                elif ope_verdict == "REJECTED":
+                    ope_factor = 0.35 if direction == "win_driver" else 1.0
+                else:
+                    ope_factor = 0.65
+            else:
+                sample_factor = 0.6
+                ope_factor = 0.85
+            confidence = max(0.0, min(1.0, mag * sample_factor * ope_factor))
+
+        entries.append(
+            WaveAttributionEntry(
+                factor_id=nid,
+                factor_kind=str(meta.get("factor_kind", nid)),
+                name=str(meta.get("name", nid)),
+                responsibility=float(score.responsibility),
+                shapley_value=float(score.shapley_value),
+                interventional_delta=float(score.interventional_delta),
+                counterfactual_pass_delta=float(cf_pass_delta),
+                counterfactual_cost_delta=float(cf_cost_delta),
+                direction=direction,
+                is_root_cause=bool(score.is_root_cause and is_causal),
+                confidence=float(confidence),
+                evidence_count=evidence_count,
+            )
+        )
+
+    entries.sort(key=lambda e: (-e.responsibility, -abs(e.shapley_value), e.factor_id))
+
+    top_win_drivers = tuple(
+        e.name
+        for e in sorted(
+            (x for x in entries if x.direction == "win_driver"),
+            key=lambda x: (-x.shapley_value, x.factor_id),
+        )
+    )
+    top_regression_drivers = tuple(
+        e.name
+        for e in sorted(
+            (x for x in entries if x.direction == "regression_driver"),
+            key=lambda x: (x.shapley_value, x.factor_id),
+        )
+    )
+
+    recs: list[dict[str, Any]] = []
+    for e in sorted(entries, key=lambda x: (-abs(x.shapley_value), x.factor_id)):
+        if e.direction == "neutral" or e.factor_kind == "spurious_correlate":
+            continue
+        recs.append(
+            _build_rsi_recommendation(
+                factor_kind=e.factor_kind,
+                name=e.name,
+                shapley_value=e.shapley_value,
+                interventional_delta=e.interventional_delta,
+                direction=e.direction,
+                dr_ope_verdict=ope_verdict,
+            )
+        )
+    if not recs:
+        recs.append(
+            _build_rsi_recommendation(
+                factor_kind="wave",
+                name=wave_id or dag.trace_id,
+                shapley_value=0.0,
+                interventional_delta=0.0,
+                direction="neutral",
+                dr_ope_verdict=ope_verdict,
+            )
+        )
+
+    provisional = WaveCausalAttributionReport(
+        wave_id=wave_id,
+        trace_id=dag.trace_id,
+        outcome_metric=outcome_metric,
+        factual_outcome=factual_outcome,
+        baseline_outcome=baseline_outcome,
+        net_delta=net_delta,
+        attributions=tuple(entries),
+        top_win_drivers=top_win_drivers,
+        top_regression_drivers=top_regression_drivers,
+        confounding_adjusted=confounding_adjusted,
+        dr_ope_summary=dr_ope_summary,
+        rsi_recommendations=tuple(recs),
+        report_sha256="",
+    )
+    return WaveCausalAttributionReport(
+        wave_id=provisional.wave_id,
+        trace_id=provisional.trace_id,
+        outcome_metric=provisional.outcome_metric,
+        factual_outcome=provisional.factual_outcome,
+        baseline_outcome=provisional.baseline_outcome,
+        net_delta=provisional.net_delta,
+        attributions=provisional.attributions,
+        top_win_drivers=provisional.top_win_drivers,
+        top_regression_drivers=provisional.top_regression_drivers,
+        confounding_adjusted=provisional.confounding_adjusted,
+        dr_ope_summary=provisional.dr_ope_summary,
+        rsi_recommendations=provisional.rsi_recommendations,
+        report_sha256=provisional.canonical_sha256(),
+    )
+
+
+def attribute_wave_cohort(
+    wave_records: Sequence[Mapping[str, Any]],
+    *,
+    baseline_records: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
+    historical_traces: Iterable[Any] | None = None,
+    wave_id: str = "",
+) -> dict[str, Any]:
+    """Aggregate causal wave attribution across a cohort of execution records."""
+    trace_list = list(historical_traces) if historical_traces is not None else None
+    reports: list[WaveCausalAttributionReport] = []
+
+    for idx, rec in enumerate(wave_records):
+        if isinstance(baseline_records, Mapping):
+            base_rec: Mapping[str, Any] | None = baseline_records
+        elif isinstance(baseline_records, Sequence) and idx < len(baseline_records):
+            base_rec = baseline_records[idx]
+        else:
+            base_rec = None
+        reports.append(
+            attribute_wave_outcome(
+                rec,
+                baseline_record=base_rec,
+                historical_traces=trace_list,
+            )
+        )
+
+    record_count = len(reports)
+    if record_count == 0:
+        empty_rec = _build_rsi_recommendation(
+            factor_kind="cohort",
+            name=wave_id or "empty",
+            shapley_value=0.0,
+            interventional_delta=0.0,
+            direction="neutral",
+            dr_ope_verdict=None,
+        )
+        rsi_evidence = _sanitize_value(
+            {
+                "wave_id": wave_id,
+                "record_count": 0,
+                "mean_factual_outcome": 0.0,
+                "mean_baseline_outcome": 0.0,
+                "mean_net_delta": 0.0,
+                "top_win_drivers": [],
+                "top_regression_drivers": [],
+                "confounding_adjusted": False,
+                "dr_ope_summary": None,
+                "rsi_recommendations": [empty_rec],
+            }
+        )
+        return {
+            "wave_id": wave_id,
+            "record_count": 0,
+            "mean_factual_outcome": 0.0,
+            "mean_baseline_outcome": 0.0,
+            "mean_net_delta": 0.0,
+            "by_factor": [],
+            "top_win_drivers": [],
+            "top_regression_drivers": [],
+            "confounding_adjusted": False,
+            "dr_ope_summary": None,
+            "rsi_recommendations": [empty_rec],
+            "rsi_evidence": rsi_evidence,
+            "reports": [],
+        }
+
+    resolved_wave_id = wave_id or reports[0].wave_id
+    mean_factual = sum(r.factual_outcome for r in reports) / record_count
+    mean_baseline = sum(r.baseline_outcome for r in reports) / record_count
+    mean_net = sum(r.net_delta for r in reports) / record_count
+
+    grouped: dict[tuple[str, str], dict[str, Any]] = {}
+    for report in reports:
+        for entry in report.attributions:
+            key = (entry.factor_kind, entry.name)
+            bucket = grouped.get(key)
+            if bucket is None:
+                bucket = {
+                    "factor_kind": entry.factor_kind,
+                    "name": entry.name,
+                    "count": 0,
+                    "total_shapley": 0.0,
+                    "total_responsibility": 0.0,
+                    "total_interventional_delta": 0.0,
+                    "total_cf_pass_delta": 0.0,
+                    "total_cf_cost_delta": 0.0,
+                    "win_count": 0,
+                    "regression_count": 0,
+                    "neutral_count": 0,
+                }
+                grouped[key] = bucket
+            bucket["count"] += 1
+            bucket["total_shapley"] += entry.shapley_value
+            bucket["total_responsibility"] += entry.responsibility
+            bucket["total_interventional_delta"] += entry.interventional_delta
+            bucket["total_cf_pass_delta"] += entry.counterfactual_pass_delta
+            bucket["total_cf_cost_delta"] += entry.counterfactual_cost_delta
+            if entry.direction == "win_driver":
+                bucket["win_count"] += 1
+            elif entry.direction == "regression_driver":
+                bucket["regression_count"] += 1
+            else:
+                bucket["neutral_count"] += 1
+
+    by_factor: list[dict[str, Any]] = []
+    for key in sorted(grouped.keys()):
+        b = grouped[key]
+        cnt = b["count"]
+        mean_shapley = b["total_shapley"] / cnt
+        by_factor.append(
+            {
+                "factor_kind": b["factor_kind"],
+                "name": b["name"],
+                "count": cnt,
+                "mean_shapley": mean_shapley,
+                "total_shapley": b["total_shapley"],
+                "mean_responsibility": b["total_responsibility"] / cnt,
+                "mean_interventional_delta": b["total_interventional_delta"] / cnt,
+                "mean_counterfactual_pass_delta": b["total_cf_pass_delta"] / cnt,
+                "mean_counterfactual_cost_delta": b["total_cf_cost_delta"] / cnt,
+                "win_count": b["win_count"],
+                "regression_count": b["regression_count"],
+                "neutral_count": b["neutral_count"],
+                "direction": _direction_from_shapley(mean_shapley),
+            }
+        )
+
+    top_win_drivers = sorted(
+        (d for d in by_factor if d["mean_shapley"] > _EPSILON),
+        key=lambda d: (-d["mean_shapley"], d["factor_kind"], d["name"]),
+    )
+    top_regression_drivers = sorted(
+        (d for d in by_factor if d["mean_shapley"] < -_EPSILON),
+        key=lambda d: (d["mean_shapley"], d["factor_kind"], d["name"]),
+    )
+
+    confounding_adjusted = any(r.confounding_adjusted for r in reports)
+    dr_ope_summary = next(
+        (dict(r.dr_ope_summary) for r in reports if r.dr_ope_summary is not None),
+        None,
+    )
+    ope_verdict = dr_ope_summary["verdict"] if dr_ope_summary is not None else None
+
+    cohort_recs: list[dict[str, Any]] = []
+    for d in sorted(by_factor, key=lambda x: (-abs(x["mean_shapley"]), x["factor_kind"], x["name"])):
+        if d["direction"] == "neutral" or d["factor_kind"] == "spurious_correlate":
+            continue
+        cohort_recs.append(
+            _build_rsi_recommendation(
+                factor_kind=d["factor_kind"],
+                name=d["name"],
+                shapley_value=d["mean_shapley"],
+                interventional_delta=d["mean_interventional_delta"],
+                direction=d["direction"],
+                dr_ope_verdict=ope_verdict,
+            )
+        )
+    if not cohort_recs:
+        cohort_recs.append(
+            _build_rsi_recommendation(
+                factor_kind="cohort",
+                name=resolved_wave_id or "cohort",
+                shapley_value=0.0,
+                interventional_delta=0.0,
+                direction="neutral",
+                dr_ope_verdict=ope_verdict,
+            )
+        )
+
+    rsi_evidence = _sanitize_value(
+        {
+            "wave_id": resolved_wave_id,
+            "record_count": record_count,
+            "mean_factual_outcome": mean_factual,
+            "mean_baseline_outcome": mean_baseline,
+            "mean_net_delta": mean_net,
+            "top_win_drivers": top_win_drivers,
+            "top_regression_drivers": top_regression_drivers,
+            "confounding_adjusted": confounding_adjusted,
+            "dr_ope_summary": dr_ope_summary,
+            "rsi_recommendations": cohort_recs,
+        }
+    )
+
+    return {
+        "wave_id": resolved_wave_id,
+        "record_count": record_count,
+        "mean_factual_outcome": mean_factual,
+        "mean_baseline_outcome": mean_baseline,
+        "mean_net_delta": mean_net,
+        "by_factor": by_factor,
+        "top_win_drivers": top_win_drivers,
+        "top_regression_drivers": top_regression_drivers,
+        "confounding_adjusted": confounding_adjusted,
+        "dr_ope_summary": dr_ope_summary,
+        "rsi_recommendations": cohort_recs,
+        "rsi_evidence": rsi_evidence,
+        "reports": [r.to_dict() for r in reports],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Causal Squad Synergy Attribution Engine
+# ---------------------------------------------------------------------------
+
+_GENERALIST_ARM_LABELS = frozenset({"generalist", "generalist_matched_budget", "baseline"})
+_VALID_MEMBER_STATUSES = frozenset(
+    {"synergy_driver", "solid_contributor", "redundant", "regressing", "spurious_neutral"}
+)
+_VALID_SQUAD_RECOMMENDATIONS = frozenset(
+    {"promote_squad", "expand_squad", "prune_member", "retire_squad", "hold_inconclusive"}
+)
+
+
+def _to_bool(value: Any, default: bool = True) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("false", "0", "no", "off", "absent"):
+            return False
+        if low in ("true", "1", "yes", "on", "present"):
+            return True
+    return bool(value)
+
+
+@dataclass(frozen=True)
+class SquadMemberAttributionV1:
+    """Causal synergy attribution for a single member inside a squad."""
+
+    member_id: str
+    base_role: str
+    overlay_id: str
+    shapley_contribution: float
+    counterfactual_drop_delta: float
+    solo_pass_rate: float
+    marginal_synergy: float
+    status: str
+    evidence_count: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "member_id": self.member_id,
+            "base_role": self.base_role,
+            "overlay_id": self.overlay_id,
+            "shapley_contribution": self.shapley_contribution,
+            "counterfactual_drop_delta": self.counterfactual_drop_delta,
+            "solo_pass_rate": self.solo_pass_rate,
+            "marginal_synergy": self.marginal_synergy,
+            "status": self.status,
+            "evidence_count": self.evidence_count,
+        }
+
+
+@dataclass(frozen=True)
+class SquadSynergyAttributionV1:
+    """Complete causal synergy attribution report for a specialist squad."""
+
+    squad_id: str
+    squad_pass_rate: float
+    best_solo_pass_rate: float
+    generalist_pass_rate: float
+    synergy_delta: float
+    super_additive_synergy: float
+    member_attributions: tuple[SquadMemberAttributionV1, ...]
+    spurious_attributions: tuple[dict[str, Any], ...]
+    synergy_drivers: tuple[str, ...]
+    redundant_members: tuple[str, ...]
+    regressing_members: tuple[str, ...]
+    recommendation: str
+    confounding_adjusted: bool
+    dr_ope_summary: dict[str, Any] | None
+    evidence_count: int
+    report_sha256: str
+
+    def _payload_without_sha(self) -> dict[str, Any]:
+        return {
+            "squad_id": self.squad_id,
+            "squad_pass_rate": self.squad_pass_rate,
+            "best_solo_pass_rate": self.best_solo_pass_rate,
+            "generalist_pass_rate": self.generalist_pass_rate,
+            "synergy_delta": self.synergy_delta,
+            "super_additive_synergy": self.super_additive_synergy,
+            "member_attributions": [m.to_dict() for m in self.member_attributions],
+            "spurious_attributions": [dict(s) for s in self.spurious_attributions],
+            "synergy_drivers": list(self.synergy_drivers),
+            "redundant_members": list(self.redundant_members),
+            "regressing_members": list(self.regressing_members),
+            "recommendation": self.recommendation,
+            "confounding_adjusted": self.confounding_adjusted,
+            "dr_ope_summary": dict(self.dr_ope_summary) if self.dr_ope_summary is not None else None,
+            "evidence_count": self.evidence_count,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = self._payload_without_sha()
+        payload["report_sha256"] = self.report_sha256
+        return payload
+
+    def canonical_sha256(self) -> str:
+        canonical = json.dumps(
+            self._payload_without_sha(),
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def to_rsi_evidence(self) -> dict[str, Any]:
+        raw = {
+            "squad_id": self.squad_id,
+            "recommendation": self.recommendation,
+            "synergy_delta": self.synergy_delta,
+            "super_additive_synergy": self.super_additive_synergy,
+            "synergy_drivers": list(self.synergy_drivers),
+            "redundant_members": list(self.redundant_members),
+            "regressing_members": list(self.regressing_members),
+            "evidence_count": self.evidence_count,
+            "report_sha256": self.report_sha256,
+        }
+        sanitized = _sanitize_value(raw)
+        sanitized["report_sha256"] = self.report_sha256
+        return sanitized
+
+
+def attribute_squad_synergy(
+    squad_records: Sequence[Mapping[str, Any]],
+    solo_records: Sequence[Mapping[str, Any]],
+    *,
+    squad_id: str = "",
+    historical_traces: Iterable[Any] | None = None,
+    min_ess: float = 20.0,
+    min_synergy_lift: float = 0.05,
+    min_evidence: int = 3,
+) -> SquadSynergyAttributionV1:
+    """Attribute squad outcome synergy across members and spurious covariates via ExecutionDAG + CausalSCM."""
+    resolved_squad_id = str(squad_id).strip()
+    evidence_count = len(squad_records)
+
+    # 1. Parse squad records, members, ablation subsets, and spurious covariates.
+    member_order: list[str] = []
+    member_meta: dict[str, dict[str, Any]] = {}
+    member_contrib_scores: dict[str, list[float]] = {}
+    member_active_counts: dict[str, int] = {}
+    subset_outcomes: dict[frozenset[str], list[float]] = {}
+    squad_generalist_outcomes: list[float] = []
+    complexities: list[float] = []
+    spurious_by_id: dict[str, WaveExecutionFactor] = {}
+    reserved_spurious = {"task_complexity", "squad_interaction", "outcome"}
+
+    for rec in squad_records:
+        if not resolved_squad_id:
+            cand_sid = str(rec.get("squad_id") or "").strip()
+            if cand_sid:
+                resolved_squad_id = cand_sid
+
+        _, outcome = _extract_outcome(rec)
+        if "task_complexity" in rec and rec["task_complexity"] is not None:
+            complexities.append(_normalize_complexity(rec["task_complexity"]))
+
+        for gkey in ("generalist_outcome", "baseline_outcome"):
+            if gkey in rec and rec[gkey] is not None:
+                squad_generalist_outcomes.append(_to_float(rec[gkey], 0.0))
+                break
+
+        for sf in _extract_spurious_factors(rec, {}, reserved_spurious):
+            if sf.factor_id not in spurious_by_id:
+                spurious_by_id[sf.factor_id] = sf
+
+        raw_members = rec.get("members")
+        active_ids: set[str] = set()
+        if isinstance(raw_members, (list, tuple)):
+            for m in raw_members:
+                if isinstance(m, str):
+                    mid = m.strip()
+                    if not mid:
+                        continue
+                    if ":" in mid:
+                        base_role, overlay_id = mid.split(":", 1)
+                    else:
+                        base_role, overlay_id = mid, "none"
+                    is_active = True
+                    c_score: float | None = None
+                elif isinstance(m, Mapping):
+                    base_role = str(_pick_first(m, ("base_role", "role"), "")).strip()
+                    overlay_raw = _pick_first(m, ("overlay_id", "overlay"), None)
+                    overlay_id = (
+                        _normalize_overlay_value(overlay_raw) if overlay_raw is not None else "none"
+                    )
+                    mid_raw = _pick_first(m, ("member_id", "slot_suffix", "role_id"), None)
+                    if mid_raw is not None and str(mid_raw).strip():
+                        mid = str(mid_raw).strip()
+                    elif base_role:
+                        mid = f"{base_role}:{overlay_id}" if overlay_id != "none" else base_role
+                    else:
+                        mid = overlay_id
+                    if not mid:
+                        continue
+                    if not base_role:
+                        base_role = mid.split(":", 1)[0] if ":" in mid else mid
+                    if "active" in m and m["active"] is not None:
+                        is_active = _to_bool(m["active"], True)
+                    elif "present" in m and m["present"] is not None:
+                        is_active = _to_bool(m["present"], True)
+                    else:
+                        is_active = True
+                    c_raw = m.get("contribution_score")
+                    c_score = _to_float(c_raw, 0.0) if c_raw is not None else None
+                else:
+                    continue
+
+                if mid not in member_meta:
+                    member_order.append(mid)
+                    member_meta[mid] = {"base_role": base_role, "overlay_id": overlay_id}
+                    member_contrib_scores[mid] = []
+                    member_active_counts[mid] = 0
+                else:
+                    if not member_meta[mid]["base_role"] and base_role:
+                        member_meta[mid]["base_role"] = base_role
+                    if member_meta[mid]["overlay_id"] in ("", "none") and overlay_id not in ("", "none"):
+                        member_meta[mid]["overlay_id"] = overlay_id
+
+                if c_score is not None:
+                    member_contrib_scores[mid].append(c_score)
+                if is_active:
+                    active_ids.add(mid)
+
+        for mid in active_ids:
+            member_active_counts[mid] = member_active_counts.get(mid, 0) + 1
+
+        subset_key = frozenset(active_ids)
+        subset_outcomes.setdefault(subset_key, []).append(outcome)
+
+    full_member_set = frozenset(member_order)
+    subset_pass_rates: dict[frozenset[str], float] = {
+        s: (sum(vals) / len(vals)) for s, vals in subset_outcomes.items() if vals
+    }
+
+    if full_member_set in subset_pass_rates:
+        squad_pass_rate = subset_pass_rates[full_member_set]
+    elif subset_outcomes:
+        max_size = max(len(s) for s in subset_outcomes)
+        largest_vals: list[float] = []
+        for s, vals in subset_outcomes.items():
+            if len(s) == max_size:
+                largest_vals.extend(vals)
+        squad_pass_rate = (sum(largest_vals) / len(largest_vals)) if largest_vals else 0.0
+    else:
+        squad_pass_rate = 0.0
+
+    # 2. Parse solo records & generalist baseline.
+    generalist_solo_outcomes: list[float] = []
+    other_solo_outcomes: list[float] = []
+    solo_by_key: dict[str, list[float]] = {}
+
+    for rec in solo_records:
+        _, outcome = _extract_outcome(rec)
+        arm = str(rec.get("arm") or "").strip()
+        mid = str(rec.get("member_id") or "").strip()
+        slot = str(rec.get("slot_suffix") or "").strip()
+        rid = str(rec.get("role_id") or "").strip()
+        base_role = str(_pick_first(rec, ("base_role", "role"), "")).strip()
+        overlay_raw = _pick_first(rec, ("overlay_id", "overlay"), None)
+        overlay_id = _normalize_overlay_value(overlay_raw) if overlay_raw is not None else ""
+
+        is_generalist = any(
+            lbl.lower() in _GENERALIST_ARM_LABELS for lbl in (arm, mid, rid, base_role) if lbl
+        )
+        if is_generalist:
+            generalist_solo_outcomes.append(outcome)
+        else:
+            other_solo_outcomes.append(outcome)
+
+        keys_to_add: list[str] = []
+        if mid:
+            keys_to_add.append(mid)
+        if slot:
+            keys_to_add.append(slot)
+        if rid:
+            keys_to_add.append(rid)
+        if base_role and overlay_id and overlay_id != "none":
+            keys_to_add.append(f"{base_role}:{overlay_id}")
+        if base_role:
+            keys_to_add.append(base_role)
+        if overlay_id and overlay_id != "none":
+            keys_to_add.append(overlay_id)
+        if arm and not is_generalist:
+            keys_to_add.append(arm)
+
+        for key in set(keys_to_add):
+            solo_by_key.setdefault(key, []).append(outcome)
+
+    def _lookup_member_solo(mid: str) -> float | None:
+        meta = member_meta[mid]
+        base_role = str(meta["base_role"])
+        overlay_id = str(meta["overlay_id"])
+        candidates: list[str] = [mid]
+        if base_role and overlay_id and overlay_id != "none":
+            candidates.append(f"{base_role}:{overlay_id}")
+        if base_role:
+            candidates.append(base_role)
+        if overlay_id and overlay_id != "none":
+            candidates.append(overlay_id)
+        for key in candidates:
+            vals = solo_by_key.get(key)
+            if vals:
+                return sum(vals) / len(vals)
+        return None
+
+    matched_member_solo: dict[str, float] = {}
+    for mid in member_order:
+        found = _lookup_member_solo(mid)
+        if found is not None:
+            matched_member_solo[mid] = found
+
+    if generalist_solo_outcomes:
+        generalist_pass_rate = sum(generalist_solo_outcomes) / len(generalist_solo_outcomes)
+    elif squad_generalist_outcomes:
+        generalist_pass_rate = sum(squad_generalist_outcomes) / len(squad_generalist_outcomes)
+    elif matched_member_solo:
+        generalist_pass_rate = sum(matched_member_solo.values()) / len(matched_member_solo)
+    elif other_solo_outcomes:
+        generalist_pass_rate = sum(other_solo_outcomes) / len(other_solo_outcomes)
+    else:
+        generalist_pass_rate = 0.0
+
+    member_solo_rates: dict[str, float] = {
+        mid: matched_member_solo.get(mid, generalist_pass_rate) for mid in member_order
+    }
+
+    best_solo_candidates = [member_solo_rates[mid] for mid in member_order]
+    if generalist_solo_outcomes:
+        best_solo_candidates.append(generalist_pass_rate)
+    best_solo_pass_rate = max(best_solo_candidates) if best_solo_candidates else 0.0
+
+    synergy_delta = squad_pass_rate - best_solo_pass_rate
+    if member_order:
+        super_additive_synergy = squad_pass_rate - (
+            generalist_pass_rate
+            + sum(member_solo_rates[mid] - generalist_pass_rate for mid in member_order)
+        )
+    else:
+        super_additive_synergy = 0.0
+
+    # 3. Structural Causal ExecutionDAG + CausalSCM blame & counterfactual replay.
+    mean_complexity = (sum(complexities) / len(complexities)) if complexities else 0.5
+    member_node_ids = [f"member::{mid}" for mid in member_order]
+    member_node_map = {mid: f"member::{mid}" for mid in member_order}
+    spurious_order = sorted(spurious_by_id.keys())
+    spurious_node_ids = [f"spurious::{fid}" for fid in spurious_order]
+    spurious_node_map = {fid: f"spurious::{fid}" for fid in spurious_order}
+
+    full_set = frozenset(member_order)
+    main_effects: dict[str, float] = {}
+    eligible_interaction_members: set[str] = set()
+    for mid in member_order:
+        c_scores = member_contrib_scores.get(mid, [])
+        solo_gain = member_solo_rates[mid] - generalist_pass_rate
+        loo_subset = full_set - {mid}
+        loo_non_positive = (
+            loo_subset in subset_pass_rates
+            and subset_pass_rates[loo_subset] >= squad_pass_rate - 0.015
+        )
+        if c_scores:
+            c_mean = sum(c_scores) / len(c_scores)
+            if c_mean < -0.02 or abs(c_mean) <= 0.015:
+                main_effects[mid] = c_mean
+            else:
+                main_effects[mid] = solo_gain if mid in matched_member_solo else c_mean
+                if not loo_non_positive:
+                    eligible_interaction_members.add(mid)
+        else:
+            main_effects[mid] = solo_gain
+            if not loo_non_positive:
+                eligible_interaction_members.add(mid)
+
+    interaction_total = squad_pass_rate - (
+        generalist_pass_rate + sum(main_effects[mid] for mid in member_order)
+    )
+
+    def _active_from_pvals(pvals: Mapping[str, Any]) -> frozenset[str]:
+        return frozenset(
+            mid
+            for mid, nid in member_node_map.items()
+            if _to_float(pvals.get(nid, 0.0), 0.0) > 0.5
+        )
+
+    def _interaction_mech(pvals: dict[str, Any], _noise: dict[str, Any]) -> float:
+        active = _active_from_pvals(pvals)
+        if active in subset_pass_rates:
+            return float(
+                subset_pass_rates[active]
+                - (generalist_pass_rate + sum(main_effects[mid] for mid in active))
+            )
+        if len(active) <= 1:
+            return 0.0
+        k = len(active & eligible_interaction_members)
+        cap_k = len(eligible_interaction_members)
+        if k < 2 or cap_k < 2:
+            return 0.0
+        return float(interaction_total * (k * (k - 1)) / (cap_k * (cap_k - 1)))
+
+    def _outcome_mech(pvals: dict[str, Any], noise: dict[str, Any]) -> float:
+        active = _active_from_pvals(pvals)
+        return float(
+            generalist_pass_rate
+            + sum(main_effects[mid] for mid in active)
+            + _to_float(pvals.get("squad_interaction", 0.0), 0.0)
+            + _to_float(noise.get("outcome", 0.0), 0.0)
+        )
+
+    dag_nodes: dict[str, CausalNode] = {
+        "task_complexity": CausalNode(
+            node_id="task_complexity",
+            parents=(),
+            value=mean_complexity,
+            metadata={"factor_kind": "confounder", "causal": False},
+        )
+    }
+
+    baselines: dict[str, Any] = {}
+    for mid in member_order:
+        nid = member_node_map[mid]
+        baselines[nid] = 0.0
+        dag_nodes[nid] = CausalNode(
+            node_id=nid,
+            parents=("task_complexity",),
+            mechanism=lambda _pvals, noise, _nid=nid: noise.get(_nid, 1.0),
+            value=1.0,
+            metadata={
+                "factor_kind": "squad_member",
+                "member_id": mid,
+                "baseline_value": 0.0,
+                "causal": True,
+            },
+        )
+
+    dag_nodes["squad_interaction"] = CausalNode(
+        node_id="squad_interaction",
+        parents=tuple(member_node_ids),
+        mechanism=_interaction_mech,
+        value=interaction_total,
+        metadata={"factor_kind": "squad_interaction", "causal": True},
+    )
+
+    for fid in spurious_order:
+        sf = spurious_by_id[fid]
+        nid = spurious_node_map[fid]
+        bval = (
+            sf.baseline_value
+            if sf.baseline_value is not None
+            else CausalSCM._default_baseline(sf.value)
+        )
+        baselines[nid] = bval
+        dag_nodes[nid] = CausalNode(
+            node_id=nid,
+            parents=("task_complexity",),
+            mechanism=lambda _pvals, noise, _nid=nid, _v=sf.value: noise.get(_nid, _v),
+            value=sf.value,
+            metadata={
+                "factor_kind": "spurious_correlate",
+                "factor_id": sf.factor_id,
+                "name": sf.name,
+                "baseline_value": bval,
+                "causal": False,
+            },
+        )
+
+    dag_nodes["outcome"] = CausalNode(
+        node_id="outcome",
+        parents=tuple(member_node_ids) + ("squad_interaction",),
+        mechanism=_outcome_mech,
+        value=squad_pass_rate,
+        metadata={"factor_kind": "outcome", "causal": False},
+    )
+
+    dag = ExecutionDAG(
+        nodes=dag_nodes,
+        trace_id=resolved_squad_id or "squad-synergy",
+        metadata={
+            "squad_id": resolved_squad_id,
+            "squad_pass_rate": squad_pass_rate,
+            "best_solo_pass_rate": best_solo_pass_rate,
+            "generalist_pass_rate": generalist_pass_rate,
+            "evidence_count": evidence_count,
+        },
+    )
+    dag.topological_order()
+
+    candidate_nodes = member_node_ids + spurious_node_ids
+    blame_scores = CausalSCM.attribute_causal_blame(
+        dag,
+        outcome_node="outcome",
+        candidate_nodes=candidate_nodes,
+        baseline_values=baselines,
+    )
+    score_by_id = {s.node_id: s for s in blame_scores}
+
+    member_attributions_list: list[SquadMemberAttributionV1] = []
+    for mid in member_order:
+        nid = member_node_map[mid]
+        score = score_by_id.get(nid)
+        shapley_val = float(score.shapley_value) if score is not None else 0.0
+        if abs(shapley_val) < 1e-12:
+            shapley_val = 0.0
+
+        cf = CausalSCM.counterfactual_replay(
+            dag,
+            do={nid: baselines[nid]},
+            outcome_node="outcome",
+            baseline_outcome=squad_pass_rate,
+        )
+        cf_drop_delta = float(cf["delta"]) if cf["delta"] is not None else 0.0
+        if abs(cf_drop_delta) < 1e-12:
+            cf_drop_delta = 0.0
+
+        solo_rate = member_solo_rates[mid]
+        marginal_synergy = shapley_val - (solo_rate - generalist_pass_rate)
+        if abs(marginal_synergy) < 1e-12:
+            marginal_synergy = 0.0
+
+        if shapley_val < -0.02 or cf_drop_delta > 0.02:
+            status = "regressing"
+        elif abs(shapley_val) <= 0.015 and abs(cf_drop_delta) <= 0.015:
+            status = "redundant"
+        elif shapley_val >= 0.04 and (marginal_synergy > 0.0 or synergy_delta > 0.0):
+            status = "synergy_driver"
+        else:
+            status = "solid_contributor"
+        assert status in _VALID_MEMBER_STATUSES
+
+        member_attributions_list.append(
+            SquadMemberAttributionV1(
+                member_id=mid,
+                base_role=str(member_meta[mid]["base_role"]),
+                overlay_id=str(member_meta[mid]["overlay_id"]),
+                shapley_contribution=shapley_val,
+                counterfactual_drop_delta=cf_drop_delta,
+                solo_pass_rate=solo_rate,
+                marginal_synergy=marginal_synergy,
+                status=status,
+                evidence_count=member_active_counts.get(mid, 0),
+            )
+        )
+
+    member_attributions_list.sort(key=lambda m: (-m.shapley_contribution, m.member_id))
+    member_attributions = tuple(member_attributions_list)
+
+    spurious_attributions_list: list[dict[str, Any]] = []
+    for fid in spurious_order:
+        sf = spurious_by_id[fid]
+        nid = spurious_node_map[fid]
+        score = score_by_id.get(nid)
+        sp_shapley = float(score.shapley_value) if score is not None else 0.0
+        if abs(sp_shapley) < 1e-12:
+            sp_shapley = 0.0
+        sp_cf = CausalSCM.counterfactual_replay(
+            dag,
+            do={nid: baselines[nid]},
+            outcome_node="outcome",
+            baseline_outcome=squad_pass_rate,
+        )
+        sp_drop = float(sp_cf["delta"]) if sp_cf["delta"] is not None else 0.0
+        if abs(sp_drop) < 1e-12:
+            sp_drop = 0.0
+        spurious_attributions_list.append(
+            {
+                "factor_id": sf.factor_id,
+                "name": sf.name,
+                "shapley_contribution": sp_shapley,
+                "counterfactual_drop_delta": sp_drop,
+                "status": "spurious_neutral",
+            }
+        )
+    spurious_attributions = tuple(spurious_attributions_list)
+
+    synergy_drivers = tuple(
+        m.member_id
+        for m in sorted(
+            (x for x in member_attributions if x.status == "synergy_driver"),
+            key=lambda x: (-x.shapley_contribution, x.member_id),
+        )
+    )
+    redundant_members = tuple(
+        m.member_id
+        for m in sorted(
+            (x for x in member_attributions if x.status == "redundant"),
+            key=lambda x: (abs(x.shapley_contribution), x.member_id),
+        )
+    )
+    regressing_members = tuple(
+        m.member_id
+        for m in sorted(
+            (x for x in member_attributions if x.status == "regressing"),
+            key=lambda x: (x.shapley_contribution, x.member_id),
+        )
+    )
+
+    # 4. Optional confounding adjustment via DoublyRobustOPE.
+    confounding_adjusted = False
+    dr_ope_summary: dict[str, Any] | None = None
+    if historical_traces is not None:
+        norm_traces = _normalize_historical_traces(historical_traces)
+        if norm_traces:
+            trace_actions = {tr.action for tr in norm_traces}
+            if resolved_squad_id and resolved_squad_id in trace_actions:
+                target_action = resolved_squad_id
+            elif "squad" in trace_actions:
+                target_action = "squad"
+            else:
+                target_action = resolved_squad_id
+
+            ope_res = evaluate_routing_policy_dr_ope(
+                norm_traces,
+                {"default": target_action},
+                baseline_value=best_solo_pass_rate,
+                min_ess=min_ess,
+            )
+            confounding_adjusted = True
+            dr_ope_summary = {
+                "ips": ope_res.ips,
+                "snips": ope_res.snips,
+                "dm": ope_res.dm,
+                "dr": ope_res.dr,
+                "ess": ope_res.ess,
+                "ci_low": ope_res.ci_low,
+                "ci_high": ope_res.ci_high,
+                "standard_error": ope_res.standard_error,
+                "verdict": ope_res.verdict,
+                "n_traces": ope_res.n_traces,
+                "clipping_rate": ope_res.clipping_rate,
+                "reason": ope_res.reason,
+            }
+
+    # 5. Surgical recommendation.
+    if evidence_count < min_evidence:
+        recommendation = "hold_inconclusive"
+    elif synergy_delta < -0.02:
+        recommendation = "retire_squad"
+    elif regressing_members:
+        recommendation = "retire_squad" if synergy_delta <= 0.0 else "prune_member"
+    elif synergy_delta >= min_synergy_lift and not redundant_members:
+        if (
+            confounding_adjusted
+            and dr_ope_summary is not None
+            and dr_ope_summary.get("verdict") == "REJECTED"
+        ):
+            recommendation = "hold_inconclusive"
+        else:
+            recommendation = "promote_squad"
+    elif synergy_delta > 0.0 and redundant_members:
+        recommendation = "prune_member"
+    elif 0.0 < synergy_delta < min_synergy_lift and squad_pass_rate < 0.85:
+        recommendation = "expand_squad"
+    else:
+        recommendation = "hold_inconclusive"
+    assert recommendation in _VALID_SQUAD_RECOMMENDATIONS
+
+    provisional = SquadSynergyAttributionV1(
+        squad_id=resolved_squad_id,
+        squad_pass_rate=squad_pass_rate,
+        best_solo_pass_rate=best_solo_pass_rate,
+        generalist_pass_rate=generalist_pass_rate,
+        synergy_delta=synergy_delta,
+        super_additive_synergy=super_additive_synergy,
+        member_attributions=member_attributions,
+        spurious_attributions=spurious_attributions,
+        synergy_drivers=synergy_drivers,
+        redundant_members=redundant_members,
+        regressing_members=regressing_members,
+        recommendation=recommendation,
+        confounding_adjusted=confounding_adjusted,
+        dr_ope_summary=dr_ope_summary,
+        evidence_count=evidence_count,
+        report_sha256="",
+    )
+    return SquadSynergyAttributionV1(
+        squad_id=provisional.squad_id,
+        squad_pass_rate=provisional.squad_pass_rate,
+        best_solo_pass_rate=provisional.best_solo_pass_rate,
+        generalist_pass_rate=provisional.generalist_pass_rate,
+        synergy_delta=provisional.synergy_delta,
+        super_additive_synergy=provisional.super_additive_synergy,
+        member_attributions=provisional.member_attributions,
+        spurious_attributions=provisional.spurious_attributions,
+        synergy_drivers=provisional.synergy_drivers,
+        redundant_members=provisional.redundant_members,
+        regressing_members=provisional.regressing_members,
+        recommendation=provisional.recommendation,
+        confounding_adjusted=provisional.confounding_adjusted,
+        dr_ope_summary=provisional.dr_ope_summary,
+        evidence_count=provisional.evidence_count,
+        report_sha256=provisional.canonical_sha256(),
+    )
+
+
 def _run_self_test() -> int:
     # 1. sanitize_text
     sanitized = sanitize_text(
@@ -941,6 +2962,206 @@ def _run_self_test() -> int:
     )
     tamper_receipt = VouchContract.audit_contract(tampered, {"delta_pass_rate": 0.2})
     assert not tamper_receipt.hash_verified and tamper_receipt.status == "TAMPERED"
+
+    # 6. Wave Causal Replay Attribution Engine
+    tok = "ghp_" + "1234567890abcdef"
+    win_path = "C:\\" + "Users\\alice\\repo"
+    wave_rec = {
+        "wave_id": f"w7-{win_path}",
+        "trace_id": "wave-tr-1",
+        "task_complexity": "high",
+        "decomposition_topology": "sharded_l3",
+        "specialization_overlay": ["overlay_alpha", "overlay_beta"],
+        "tool_reflex": "bad_reflex_x",
+        "model_tier": "tier_high",
+        "guard_policy": "strict_guard",
+        "spurious_correlate": {"coffee_cups": 7, "weekday": "friday"},
+        "outcome": 0.85,
+        "baseline_outcome": 0.60,
+        "cost_usd": 1.20,
+        "baseline_cost_usd": 1.50,
+        "factor_effects": {
+            "specialization_overlay": 0.40,
+            "decomposition_topology": 0.05,
+            "tool_reflex": -0.20,
+            "model_tier": 0.0,
+            "guard_policy": 0.0,
+        },
+        "baseline_values": {
+            "specialization_overlay": "none",
+            "decomposition_topology": "default",
+            "tool_reflex": "none",
+            "model_tier": "tier_high",
+            "guard_policy": "strict_guard",
+            "coffee_cups": 0,
+            "weekday": "monday",
+        },
+    }
+    wave_dag = build_wave_execution_dag(wave_rec)
+    topo_order = wave_dag.topological_order()
+    assert topo_order.index("task_complexity") < topo_order.index("decomposition_topology")
+    assert topo_order.index("decomposition_topology") < topo_order.index("specialization_overlay")
+    assert topo_order.index("specialization_overlay") < topo_order.index("outcome")
+    assert "coffee_cups" not in wave_dag.nodes["outcome"].parents
+    assert "weekday" not in wave_dag.nodes["outcome"].parents
+    # Verify zero indirect path from spurious correlates to outcome.
+    cf_spurious = CausalSCM.counterfactual_replay(wave_dag, do={"coffee_cups": 0}, outcome_node="outcome")
+    assert abs(float(cf_spurious["counterfactual_outcome"]) - 0.85) < 1e-9
+
+    report = attribute_wave_outcome(wave_rec)
+    assert report.report_sha256 == report.canonical_sha256()
+    by_fid = {e.factor_id: e for e in report.attributions}
+    assert by_fid["specialization_overlay"].direction == "win_driver"
+    assert abs(by_fid["specialization_overlay"].shapley_value - 0.40) < 1e-9
+    assert by_fid["tool_reflex"].direction == "regression_driver"
+    assert abs(by_fid["tool_reflex"].shapley_value - (-0.20)) < 1e-9
+    assert abs(by_fid["coffee_cups"].shapley_value) < 1e-9
+    assert by_fid["coffee_cups"].direction == "neutral"
+    assert abs(by_fid["weekday"].shapley_value) < 1e-9
+    assert by_fid["weekday"].direction == "neutral"
+    assert "overlay_alpha,overlay_beta" in report.top_win_drivers
+    assert "bad_reflex_x" in report.top_regression_drivers
+    rec_actions = {r["factor_kind"]: r["action"] for r in report.rsi_recommendations}
+    assert rec_actions.get("specialization_overlay") == "promote_overlay"
+    assert rec_actions.get("tool_reflex") == "quarantine_reflex"
+
+    # Verify sanitization in to_rsi_evidence().
+    private_repo = "josh-p-dev/" + "Fractalpus-private"
+    dirty_rec = dict(wave_rec)
+    dirty_rec["wave_id"] = f"wave-{win_path}-{tok}-{private_repo}"
+    dirty_rec["specialization_overlay"] = f"ov-{tok}-{private_repo}"
+    dirty_report = attribute_wave_outcome(dirty_rec)
+    evidence = dirty_report.to_rsi_evidence()
+    evidence_json = json.dumps(evidence)
+    assert "alice" not in evidence_json
+    assert tok not in evidence_json
+    assert private_repo not in evidence_json
+    assert "<PRIVATE_REPO>" in evidence_json
+
+    # Verify attribute_wave_cohort aggregation.
+    wave_rec_2 = dict(wave_rec)
+    wave_rec_2["trace_id"] = "wave-tr-2"
+    wave_rec_2["outcome"] = 0.90
+    wave_rec_2["factor_effects"] = {
+        "specialization_overlay": 0.30,
+        "decomposition_topology": 0.10,
+        "tool_reflex": -0.10,
+        "model_tier": 0.0,
+        "guard_policy": 0.0,
+    }
+    cohort = attribute_wave_cohort([wave_rec, wave_rec_2], wave_id="cohort-w7")
+    assert cohort["record_count"] == 2
+    assert cohort["wave_id"] == "cohort-w7"
+    assert len(cohort["reports"]) == 2
+    assert cohort["top_win_drivers"]
+    assert cohort["top_regression_drivers"]
+    assert cohort["top_win_drivers"][0]["name"] == "overlay_alpha,overlay_beta"
+    assert abs(cohort["top_win_drivers"][0]["mean_shapley"] - 0.35) < 1e-9
+    assert cohort["top_regression_drivers"][0]["name"] == "bad_reflex_x"
+    assert abs(cohort["top_regression_drivers"][0]["mean_shapley"] - (-0.15)) < 1e-9
+
+    # 7. Causal Squad Synergy Attribution
+    solo_base = [
+        {"arm": "generalist_matched_budget", "outcome": 0.50},
+        {"arm": "generalist_matched_budget", "outcome": 0.50},
+        {"member_id": "m_arch", "base_role": "architect", "overlay_id": "ov_arch", "outcome": 0.60},
+        {"member_id": "m_impl", "base_role": "implementer", "overlay_id": "ov_impl", "outcome": 0.60},
+    ]
+    synergy_squad_recs = [
+        {
+            "squad_id": "squad-alpha",
+            "outcome": 0.90,
+            "members": [
+                {"member_id": "m_arch", "base_role": "architect", "overlay_id": "ov_arch"},
+                {"member_id": "m_impl", "base_role": "implementer", "overlay_id": "ov_impl"},
+            ],
+            "spurious_covariate": {"coffee_cups": 5},
+        }
+        for _ in range(3)
+    ]
+    syn_rep = attribute_squad_synergy(synergy_squad_recs, solo_base)
+    assert syn_rep.squad_id == "squad-alpha"
+    assert syn_rep.recommendation == "promote_squad"
+    assert abs(syn_rep.synergy_delta - 0.30) < 1e-9
+    assert abs(syn_rep.super_additive_synergy - 0.20) < 1e-9
+    assert syn_rep.report_sha256 == syn_rep.canonical_sha256()
+    assert set(syn_rep.synergy_drivers) == {"m_arch", "m_impl"}
+    assert len(syn_rep.spurious_attributions) == 1
+    assert syn_rep.spurious_attributions[0]["shapley_contribution"] == 0.0
+    assert syn_rep.spurious_attributions[0]["counterfactual_drop_delta"] == 0.0
+    assert syn_rep.spurious_attributions[0]["status"] == "spurious_neutral"
+
+    # Regressing member -> prune_member
+    solo_reg = solo_base + [
+        {"member_id": "m_bad", "base_role": "critic", "overlay_id": "ov_bad", "outcome": 0.55},
+    ]
+    reg_squad_recs = [
+        {
+            "squad_id": "squad-beta",
+            "outcome": 0.80,
+            "members": [
+                {"member_id": "m_arch", "base_role": "architect", "overlay_id": "ov_arch", "contribution_score": 0.25},
+                {"member_id": "m_impl", "base_role": "implementer", "overlay_id": "ov_impl", "contribution_score": 0.20},
+                {"member_id": "m_bad", "base_role": "critic", "overlay_id": "ov_bad", "contribution_score": -0.10},
+            ],
+        }
+        for _ in range(3)
+    ]
+    reg_rep = attribute_squad_synergy(reg_squad_recs, solo_reg)
+    assert reg_rep.recommendation == "prune_member"
+    assert "m_bad" in reg_rep.regressing_members
+    reg_by_id = {m.member_id: m for m in reg_rep.member_attributions}
+    assert reg_by_id["m_bad"].status == "regressing"
+    assert reg_by_id["m_bad"].shapley_contribution < -0.02
+    assert reg_by_id["m_bad"].counterfactual_drop_delta > 0.02
+
+    # Underperforming squad -> retire_squad
+    under_recs = [
+        {
+            "squad_id": "squad-gamma",
+            "outcome": 0.45,
+            "members": [
+                {"member_id": "m_arch", "base_role": "architect", "overlay_id": "ov_arch"},
+                {"member_id": "m_impl", "base_role": "implementer", "overlay_id": "ov_impl"},
+            ],
+        }
+        for _ in range(3)
+    ]
+    under_rep = attribute_squad_synergy(under_recs, solo_base)
+    assert under_rep.recommendation == "retire_squad"
+    assert under_rep.synergy_delta < -0.02
+
+    # Sanitized to_rsi_evidence() redaction
+    dirty_squad_recs = [
+        {
+            "squad_id": f"sq-{win_path}-{tok}-{private_repo}",
+            "outcome": 0.90,
+            "members": [
+                {"member_id": f"m-{tok}", "base_role": "architect", "overlay_id": "ov_arch"},
+                {"member_id": f"m-{private_repo}", "base_role": "implementer", "overlay_id": "ov_impl"},
+            ],
+        }
+        for _ in range(3)
+    ]
+    dirty_syn = attribute_squad_synergy(dirty_squad_recs, solo_base)
+    rsi_ev = dirty_syn.to_rsi_evidence()
+    assert set(rsi_ev.keys()) == {
+        "squad_id",
+        "recommendation",
+        "synergy_delta",
+        "super_additive_synergy",
+        "synergy_drivers",
+        "redundant_members",
+        "regressing_members",
+        "evidence_count",
+        "report_sha256",
+    }
+    rsi_ev_json = json.dumps(rsi_ev)
+    assert "alice" not in rsi_ev_json
+    assert tok not in rsi_ev_json
+    assert private_repo not in rsi_ev_json
+    assert "<PRIVATE_REPO>" in rsi_ev_json
+    assert rsi_ev["report_sha256"] == dirty_syn.report_sha256
     return 0
 
 

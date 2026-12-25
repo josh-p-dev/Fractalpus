@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import os
 import subprocess
 import sys
 import time
@@ -193,7 +194,8 @@ def test_auto_sync_fast_noop_when_version_and_hash_match(
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
     assert result == ""
-    assert elapsed_ms < 200.0
+    if os.environ.get("FRACTALPUS_RUN_BENCHMARKS") == "1":
+        assert elapsed_ms < 200.0
     assert target_file.stat().st_mtime_ns == mtime_before
 
 

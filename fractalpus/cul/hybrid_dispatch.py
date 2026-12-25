@@ -65,8 +65,62 @@ else:
     _HAS_WINFUNCTYPE = False
 
 DEFAULT_VISION_BASELINE_TOKENS = 1200
+DEFAULT_AX_TREE_DEPTH = 8
+DEFAULT_SCREENSHOT_FORMAT = "jpeg"
+DEFAULT_SCREENSHOT_QUALITY = 75
 DEFAULT_CDP_URL = "http://127.0.0.1:9222"
 STATUS_HUMAN_HANDOFF_REQUIRED = "HUMAN_HANDOFF_REQUIRED"
+
+
+def _to_finite_float(val: Any) -> float | None:
+    if isinstance(val, bool):
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _unpack_bbox_xywh(bbox_px: Any) -> tuple[float, float, float, float] | None:
+    """Normalize a ``(x, y, w, h)`` sequence or mapping bbox into ``(x, y, w, h)``."""
+    if isinstance(bbox_px, (tuple, list)) and len(bbox_px) == 4:
+        nums = [_to_finite_float(v) for v in bbox_px]
+        if any(n is None for n in nums):
+            return None
+        bx, by, bw, bh = (float(n) for n in nums if n is not None)
+        return (bx, by, max(0.0, bw), max(0.0, bh))
+
+    if isinstance(bbox_px, dict):
+        if "x" in bbox_px and "y" in bbox_px:
+            w_raw = bbox_px.get("w", bbox_px.get("width"))
+            h_raw = bbox_px.get("h", bbox_px.get("height"))
+            bx = _to_finite_float(bbox_px.get("x"))
+            by = _to_finite_float(bbox_px.get("y"))
+            bw = _to_finite_float(w_raw)
+            bh = _to_finite_float(h_raw)
+            if None not in (bx, by, bw, bh):
+                assert bx is not None and by is not None and bw is not None and bh is not None
+                return (bx, by, max(0.0, bw), max(0.0, bh))
+
+        if all(k in bbox_px for k in ("x1", "y1", "x2", "y2")):
+            x1 = _to_finite_float(bbox_px.get("x1"))
+            y1 = _to_finite_float(bbox_px.get("y1"))
+            x2 = _to_finite_float(bbox_px.get("x2"))
+            y2 = _to_finite_float(bbox_px.get("y2"))
+            if None not in (x1, y1, x2, y2):
+                assert x1 is not None and y1 is not None and x2 is not None and y2 is not None
+                return (x1, y1, max(0.0, x2 - x1), max(0.0, y2 - y1))
+
+        if all(k in bbox_px for k in ("left", "top", "right", "bottom")):
+            x1 = _to_finite_float(bbox_px.get("left"))
+            y1 = _to_finite_float(bbox_px.get("top"))
+            x2 = _to_finite_float(bbox_px.get("right"))
+            y2 = _to_finite_float(bbox_px.get("bottom"))
+            if None not in (x1, y1, x2, y2):
+                assert x1 is not None and y1 is not None and x2 is not None and y2 is not None
+                return (x1, y1, max(0.0, x2 - x1), max(0.0, y2 - y1))
+
+    return None
 
 _INTERSTITIAL_MAX_TEXT_CHARS = 2500
 
@@ -1022,9 +1076,16 @@ class UniversalWebGrounder:
         self,
         vision_pyramid: JevVisualPyramid | None = None,
         element_store: ElementStore | None = None,
+        *,
+        ax_tree_depth: int = DEFAULT_AX_TREE_DEPTH,
+        screenshot_format: str = DEFAULT_SCREENSHOT_FORMAT,
+        screenshot_quality: int = DEFAULT_SCREENSHOT_QUALITY,
     ) -> None:
         self.vision_pyramid = vision_pyramid
         self.element_store = element_store
+        self.ax_tree_depth = max(1, int(ax_tree_depth))
+        self.screenshot_format = str(screenshot_format or DEFAULT_SCREENSHOT_FORMAT).strip().lower()
+        self.screenshot_quality = int(screenshot_quality)
 
     async def _fetch_ax_tree_best_effort(
         self,
@@ -1039,9 +1100,8 @@ class UniversalWebGrounder:
         except Exception:
             pass
         try:
-            params: dict[str, Any] = {}
-            if depth is not None:
-                params["depth"] = int(depth)
+            effective_depth = self.ax_tree_depth if depth is None else int(depth)
+            params: dict[str, Any] = {"depth": max(1, effective_depth)}
             resp = await manager.send_command(
                 session_id,
                 "Accessibility.getFullAXTree",
@@ -1103,10 +1163,13 @@ class UniversalWebGrounder:
         target: str,
         selector: str | None = None,
         origin: str = "",
+        route_pattern: str = "/",
+        viewport_hash: str | None = None,
+        min_tier0_confidence: float = 0.80,
         force_vision: bool = False,
         timeout: float = 10.0,
     ) -> GroundedElement | None:
-        """Locate *target* using Tier 0 AXTree+DOM, Tier 1 text/selector, then Tier 2 vision."""
+        """Locate *target* using Tier 0 ElementStore/AXTree+DOM, Tier 1 text/selector, then Tier 2 vision."""
         start_ns = time.perf_counter_ns()
         role, name = parse_target(target)
         role_l = role.strip().lower()
@@ -1142,6 +1205,48 @@ class UniversalWebGrounder:
             )
 
         if not force_vision:
+            # Tier 0 fast path: ElementStore.lookup_tier0 (<5ms, $0, zero CDP/vision calls)
+            if self.element_store is not None and hasattr(self.element_store, "lookup_tier0"):
+                try:
+                    t0_hit = self.element_store.lookup_tier0(
+                        name or target,
+                        app_origin=origin,
+                        route_pattern=route_pattern,
+                        viewport_hash=viewport_hash or "",
+                        min_confidence=min_tier0_confidence,
+                    )
+                except Exception:
+                    t0_hit = None
+                if t0_hit is not None:
+                    unpacked = _unpack_bbox_xywh(getattr(t0_hit.record, "bbox", None))
+                    if unpacked is not None:
+                        bx, by, bw, bh = unpacked
+                        rec_locator = dict(getattr(t0_hit.record, "locator", None) or {})
+                        rec_selector = str(rec_locator.get("selector") or selector or "")
+                        return GroundedElement(
+                            tier="tier0_element_store",
+                            x=bx + bw / 2.0,
+                            y=by + bh / 2.0,
+                            bbox=(bx, by, bw, bh),
+                            role=str(getattr(t0_hit.record, "role_tag", "") or role_l or ""),
+                            name=str(
+                                getattr(t0_hit.record, "visible_text", "")
+                                or getattr(t0_hit.record, "element_key", "")
+                                or name
+                                or target
+                            ),
+                            selector=rec_selector,
+                            confidence=float(t0_hit.confidence),
+                            latency_ms=_elapsed_ms(),
+                            vlm_tokens_used=0,
+                            details={
+                                "source": "element_store.lookup_tier0",
+                                "element_key": getattr(t0_hit.record, "element_key", ""),
+                                "locator": rec_locator,
+                                "viewport_hash": getattr(t0_hit.record, "viewport_hash", ""),
+                            },
+                        )
+
             ax_nodes = await self._fetch_ax_tree_best_effort(manager, session_id, timeout=timeout)
             ax_pairs = {
                 (
@@ -1288,18 +1393,21 @@ class UniversalWebGrounder:
 
         # Tier 2: Jev visual pyramid fallback
         if self.vision_pyramid is not None and hasattr(self.vision_pyramid, "find_target"):
+            shot_params: dict[str, Any] = {"format": self.screenshot_format}
+            if self.screenshot_format != "png" and self.screenshot_quality is not None:
+                shot_params["quality"] = int(self.screenshot_quality)
             shot_resp = await manager.send_command(
                 session_id,
                 "Page.captureScreenshot",
-                {"format": "png"},
+                shot_params,
                 timeout=timeout,
             )
-            png_b64 = str((shot_resp.get("result") or {}).get("data") or "")
-            if not png_b64:
+            shot_b64 = str((shot_resp.get("result") or {}).get("data") or "")
+            if not shot_b64:
                 return None
-            png_bytes = base64.b64decode(png_b64)
+            shot_bytes = base64.b64decode(shot_b64)
             vis_res = self.vision_pyramid.find_target(
-                png_bytes,
+                shot_bytes,
                 target,
                 element_store=self.element_store,
                 app_origin=origin,
@@ -1310,17 +1418,15 @@ class UniversalWebGrounder:
             if abstained or not matches:
                 return None
             top = matches[0]
-            bbox_px = getattr(top, "bbox_px", None)
-            if not isinstance(bbox_px, (tuple, list)) or len(bbox_px) != 4:
+            unpacked = _unpack_bbox_xywh(getattr(top, "bbox_px", None))
+            if unpacked is None:
                 return None
-            x1, y1, x2, y2 = (float(v) for v in bbox_px)
-            cx = (x1 + x2) / 2.0
-            cy = (y1 + y2) / 2.0
-            bw = max(0.0, x2 - x1)
-            bh = max(0.0, y2 - y1)
+            bx, by, bw, bh = unpacked
+            cx = bx + bw / 2.0
+            cy = by + bh / 2.0
             details: dict[str, Any] = {
                 "source": "vision_pyramid",
-                "bbox_px": [x1, y1, x2, y2],
+                "bbox_px": [bx, by, bw, bh],
                 "requests_made": int(getattr(vis_res, "requests_made", 0) or 0),
                 "estimated_cost_usd": getattr(vis_res, "estimated_cost_usd", None),
                 "answered_model": getattr(vis_res, "answered_model", None),
@@ -1331,7 +1437,7 @@ class UniversalWebGrounder:
                 tier="tier2_jev_vision",
                 x=cx,
                 y=cy,
-                bbox=(x1, y1, bw, bh),
+                bbox=(bx, by, bw, bh),
                 role=role_l or "visual",
                 name=name or target,
                 selector="",
@@ -1974,7 +2080,7 @@ class LiveCDPActuator:
     async def get_full_ax_tree(
         self,
         *,
-        depth: int | None = None,
+        depth: int | None = DEFAULT_AX_TREE_DEPTH,
         timeout: float = 10.0,
     ) -> list[dict[str, Any]]:
         """Return the full CDP accessibility node list for the attached page."""
@@ -2000,15 +2106,16 @@ class LiveCDPActuator:
     async def capture_screenshot(
         self,
         *,
-        fmt: str = "png",
-        quality: int | None = None,
+        fmt: str = DEFAULT_SCREENSHOT_FORMAT,
+        quality: int | None = DEFAULT_SCREENSHOT_QUALITY,
         full_page: bool = False,
         timeout: float = 10.0,
     ) -> bytes:
         """Capture a screenshot via ``Page.captureScreenshot`` and return decoded bytes."""
         manager, session_id = self._require_ready()
-        params: dict[str, Any] = {"format": fmt}
-        if quality is not None:
+        norm_fmt = str(fmt or DEFAULT_SCREENSHOT_FORMAT).strip().lower()
+        params: dict[str, Any] = {"format": norm_fmt}
+        if quality is not None and norm_fmt != "png":
             params["quality"] = int(quality)
         if full_page:
             params["captureBeyondViewport"] = True
@@ -2149,14 +2256,49 @@ class HybridDispatcher:
             details=dict(details or {}),
         )
 
-    def _try_a11y_ref(self, tab: str, target: str, role: str, name: str, origin: str) -> Any:
+    def _try_a11y_ref(
+        self,
+        tab: str,
+        target: str,
+        role: str,
+        name: str,
+        origin: str,
+        *,
+        route_pattern: str = "/",
+        viewport_hash: str | None = None,
+        min_tier0_confidence: float = 0.80,
+    ) -> Any:
         if self.a11y_ref_lookup is not None:
             return self.a11y_ref_lookup(tab=tab, target=target, role=role, name=name, origin=origin)
-        if self.element_store is not None and hasattr(self.element_store, "search"):
+        if self.element_store is not None:
             query = name or target
-            hits = self.element_store.search(query, app_origin=origin, limit=1)
-            if hits:
-                return {"hit": hits[0].record.element_key, "confidence": hits[0].confidence}
+            if hasattr(self.element_store, "lookup_tier0"):
+                hit = self.element_store.lookup_tier0(
+                    query,
+                    app_origin=origin,
+                    route_pattern=route_pattern,
+                    viewport_hash=viewport_hash or "",
+                    min_confidence=min_tier0_confidence,
+                )
+                if hit is not None:
+                    return {
+                        "hit": hit.record.element_key,
+                        "confidence": hit.confidence,
+                        "tier": "tier0_element_store",
+                        "bbox": hit.record.bbox,
+                        "locator": hit.record.locator,
+                    }
+                if viewport_hash is not None:
+                    return None
+            if hasattr(self.element_store, "search"):
+                hits = self.element_store.search(
+                    query,
+                    app_origin=origin,
+                    limit=1,
+                    include_demoted=False,
+                )
+                if hits:
+                    return {"hit": hits[0].record.element_key, "confidence": hits[0].confidence}
         return None
 
     def _try_cdp_invoke(
@@ -2262,6 +2404,9 @@ class HybridDispatcher:
         tab: str,
         target: str,
         origin: str = "http://127.0.0.1",
+        route_pattern: str = "/",
+        viewport_hash: str | None = None,
+        min_tier0_confidence: float = 0.80,
         image: bytes | str | Path | None = None,
         force_vision: bool = False,
         occluded: bool = False,
@@ -2288,7 +2433,16 @@ class HybridDispatcher:
             # 1. a11y_ref lookup
             a11y_hit: Any = None
             try:
-                a11y_hit = self._try_a11y_ref(tab, target, role, name, origin)
+                a11y_hit = self._try_a11y_ref(
+                    tab,
+                    target,
+                    role,
+                    name,
+                    origin,
+                    route_pattern=route_pattern,
+                    viewport_hash=viewport_hash,
+                    min_tier0_confidence=min_tier0_confidence,
+                )
             except Exception as exc:
                 errors.append(f"a11y_ref: {exc}")
 

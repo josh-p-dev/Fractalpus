@@ -3107,16 +3107,35 @@ def _derive_health_state(
     return "no_opportunity"
 
 
-def _check_organ_activation(root: Path) -> tuple[dict[str, Any], list[dict[str, str]]]:
+def _check_organ_activation(
+    root: Path,
+    *,
+    fast_local_only: bool = False,
+) -> tuple[dict[str, Any], list[dict[str, str]]]:
     """Run runtime organ-activation audit and return (check_dict, alarms)."""
-    if (
-        not (root / "fractalpus.config.json").is_file()
-        and not (root / ".ops" / "fractalpus.json").is_file()
-    ):
+    if fast_local_only:
         return (
             {
                 "status": "skipped",
-                "ok": None,
+                "available": True,
+                "ok": True,
+                "reason": "fast_local_only",
+                "summary": {},
+                "failing_organs": [],
+                "dormant_organs": [],
+            },
+            [],
+        )
+
+    root_cfg_exists = (root / "fractalpus.config.json").is_file()
+    ops_cfg_path = root / ".ops" / "fractalpus.json"
+    ops_cfg_exists = ops_cfg_path.is_file()
+    if not root_cfg_exists and not ops_cfg_exists:
+        return (
+            {
+                "status": "skipped",
+                "available": True,
+                "ok": True,
                 "reason": "fractalpus.config.json not present",
                 "summary": {},
                 "failing_organs": [],
@@ -3124,6 +3143,49 @@ def _check_organ_activation(root: Path) -> tuple[dict[str, Any], list[dict[str, 
             },
             [],
         )
+
+    if ops_cfg_exists:
+        try:
+            ops_cfg = json.loads(ops_cfg_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            ops_cfg = None
+        if isinstance(ops_cfg, Mapping):
+            oa_cfg = ops_cfg.get("organ_activation_audit")
+            if oa_cfg is False or (
+                isinstance(oa_cfg, Mapping)
+                and (
+                    oa_cfg.get("enabled") is False
+                    or oa_cfg.get("retired") is True
+                    or str(oa_cfg.get("status") or "").strip().lower() in {"disabled", "retired"}
+                )
+            ):
+                return (
+                    {
+                        "status": "skipped",
+                        "available": True,
+                        "ok": True,
+                        "reason": "disabled_in_config",
+                        "summary": {},
+                        "failing_organs": [],
+                        "dormant_organs": [],
+                    },
+                    [],
+                )
+            if not root_cfg_exists and not any(
+                k in ops_cfg for k in ("adaptive_routing", "shift_budgets", "models")
+            ):
+                return (
+                    {
+                        "status": "skipped",
+                        "available": True,
+                        "ok": True,
+                        "reason": "not_full_fractalpus_config",
+                        "summary": {},
+                        "failing_organs": [],
+                        "dormant_organs": [],
+                    },
+                    [],
+                )
 
     organ_activation_audit: Any | None = None
     try:
@@ -5111,7 +5173,10 @@ def run_vitals(
     borax_stub_audit_check, borax_stub_alarms = _check_borax_stub_audit(root)
     alarms.extend(borax_stub_alarms)
 
-    organ_activation_check, organ_activation_alarms = _check_organ_activation(root)
+    organ_activation_check, organ_activation_alarms = _check_organ_activation(
+        root,
+        fast_local_only=fast_local_only,
+    )
     alarms.extend(organ_activation_alarms)
 
     hygiene_check = check_registry_worktree_hygiene(

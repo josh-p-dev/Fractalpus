@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="#license"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-6d28d9?style=flat-square&amp;labelColor=0f172a" /></a>
-  <img alt="Version: 3.6.0" src="https://img.shields.io/badge/version-3.6.0-7e22ce?style=flat-square&amp;labelColor=0f172a" />
+  <img alt="Version: 3.7.0" src="https://img.shields.io/badge/version-3.7.0-7e22ce?style=flat-square&amp;labelColor=0f172a" />
   <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-0e7490?style=flat-square&amp;labelColor=0f172a" />
   <img alt="Dependencies: zero" src="https://img.shields.io/badge/dependencies-zero-047857?style=flat-square&amp;labelColor=0f172a" />
   <a href="llms.txt"><img alt="Agent-Native: llms.txt" src="https://img.shields.io/badge/agent--native-llms.txt-6b21a8?style=flat-square&amp;labelColor=0f172a" /></a>
@@ -25,7 +25,7 @@
 
 ```bash
 pip install \
-  https://github.com/josh-p-dev/Fractalpus/releases/download/v3.6.0/fractalpus-3.6.0-py3-none-any.whl
+  https://github.com/josh-p-dev/Fractalpus/releases/download/v3.7.0/fractalpus-3.7.0-py3-none-any.whl
 fractalpus install --mode copy
 fractalpus init --auto
 fractalpus v3-status
@@ -40,7 +40,7 @@ fractalpus v3-status
 
 Single-thread AI chat feels fast for twenty minutes — then context rots, edits collide on the same files, and frontier quota burns down on boilerplate. **Fractalpus turns one chat into a self-verifying, parallel engineering org inside your repository.**
 
-| Normal AI Chat | Fractalpus `v3.6.0` |
+| Normal AI Chat | Fractalpus `v3.7.0` |
 | :--- | :--- |
 | **Context rot degrades long runs** — requirements fade as the window fills. | **Lossless `/pcp` shift relay** — auto-rotates before compaction using a compiled `5×9` DRY PCP matrix and digest-verified `ShiftCapsuleV1` handoffs. |
 | **One slow sequential loop** editing one file at a time. | **Strictly disjoint parallel arms** — `L0 → L1 → L2 → L3 → /swarm` fans out behind mechanical `owned_globs` locks, while `<=10`-file fixes take the 1-hop sniper fast path. |
@@ -66,16 +66,30 @@ Single-thread AI chat feels fast for twenty minutes — then context rots, edits
   <sub><em>Octopus fractalis agenticus</em> — two-thirds of the neurons live in the arms.</sub>
 </p>
 
-The medium is the message. Fractalpus built, audited, released, and self-upgraded `v3.0.0` and `v3.1.0` — and authored this README overhaul — through its own disjoint multi-tier swarms. Every claim below maps to a concrete command receipt and an explicit Honesty Ladder tier.
+The medium is the message. Fractalpus builds, audits, releases, and self-upgrades itself through its own disjoint multi-tier swarms. Every claim below maps to a concrete `v3.7.0` command receipt and an explicit Honesty Ladder tier.
 
 | Proof Surface | Verified Evidence | Honesty Tier |
 | :--- | :--- | :---: |
-| **Self-Built `v3.0.0` + `v3.1.0` Releases** | **`v3.0.0`:** `17` PRs (`#1513`–`#1563`), `540` files, `+112,837 / -58,941`, net prod Python modules **`205 → 178` (`-27` Borax purge)** while test suites grew **`386 → 413` (`+27`)**. **`v3.1.0` Wave 4:** `5` PRs (`#1596`, `#1592`, `#1594`, `#1599`, `#1636`), `45` files, `+6,637 / -243` (`cf9d928..917d9c4`). | `LIVE_VERIFIED` |
-| **Fast Delta Gate & Clean-Room Release** | `v3.1.0` Fast Delta Gate (`917d9c4`): **`14/14` PASS in `64.57s`** (`check_public_hygiene`: `1,014` files, `0` findings, `doc_sync_ok=true`; `5/5` regression NCs PASS; `487 + 95` targeted Wave 4 `pytest` passes)<br/>`clean_room_acceptance --strict-release-gate --live`: **`36.49s`** (`gate_passed=true`, `pip_dir_pollution=false`)<br/>`51s` `release.yml` publish & `23s` host `fractalpus upgrade --from-github --latest` (`12/12` hooks SHA-256 synced, `v3.0.0` host receipt `cf9d928`). | `LIVE_VERIFIED` |
-| **Zero-Stub, Zero-Theater & Immutable Rails** | **`99/99 WIRED_LIVE`** (`borax_stub_audit.py --strict`, `0` dead shelfware, `0` alarms, `LIVE_VERIFIED`)<br/>**`0` AST anti-theater findings** (`219` files, `LIVE_VERIFIED`)<br/>**`32/32` AST-backed `immutable_rails`** (`python -B -m fractalpus.rsi.immutable_rails --self-check`, `exit 3`, `UNIT_VERIFIED`). | `LIVE_VERIFIED` *(rails: `UNIT_VERIFIED`)* |
-| **Live Cryptographic Runtime Probes (`v3.1.0`)** | `fractalpus status`: **`192.23ms`** (`~3.3×` faster vs `641.73ms` pre-`#1636`; `259.64ms` warm script CLI vs `267.08ms` in `v3.0.0`)<br/>`capabilities --verify-live`: **`949.53ms` warm** (`447.2ms` internal probes, `16 LIVE_VERIFIED`, `0 FAILED`; `743.18ms` / `23/23` on installed `v3.0.0`)<br/>Live `jev-1.16.0`: text **`152.44ms`** / `512×512` vision **`156.28ms`** (`matches_raw_bytes=true` SHA-256)<br/>Live Rust DXGI `cul_cli.exe`: **`16.68ms`** (`windows_live=true`, `8` backends). | `LIVE_VERIFIED` |
-| **Self-Caught Live Dogfood Brakes** | Dogfooding publicly filed `v3-doctor` defect **`#1602`** AND halted the initial Wave 4 `v3.1.0` RC at **`13/14`** (`BLOCKED_STATUS_SLA`, **`#1625`**) — triggering **`#1636`** (`917d9c4`), cutting `status` **`~3.3×`** to `192.23ms`, and flipping the gate **`14/14` GREEN**. | `NEGATIVE` *(brakes working)* |
-| **11-SVG Visual Suite & Rendered README QA** | **11/11 SVGs** (`#1610` / PR `#1646`): `11/11` `VisualPrGate` PASS at `$0.00`, `139/139` `pytest`, Playwright Dark/Light SVG QA mean `9.59/10`<br/>**Full Rendered `README.md` QA (`#1639`):** Headless Chromium Dark (`#0d1117`) & Light (`#ffffff`) at `1280px` & `820px` — `15/15` local assets, `17/17` anchors, `244/244` relative links, `0` table overflows, `298/298` `pytest` across 13 suites, `0` P0/P1 in-scope defects | `LIVE_VERIFIED` |
+| **Self-Built `v3.7.0` Release** | **`v3.7.0` LIVE on `main`**, **`90+` PRs merged**, **`24/24` live probes** (`capabilities --verify-live`), and **`9/9` active-default organs** (`organ_activation_audit --strict`). | `LIVE_VERIFIED` |
+| **Cellular Monolith Surgery** | **`-24,000+` net monolith LOC eliminated** via self-dogfooded cellular surgery (`-12,089+` LOC in `v3.6.0` across `specialization_selector.py`, `fractalpus_cli.py`, and `org_bus.py` + `-12,197` LOC in Wave 11 across `org_bus_supervisor.py` & `org_vitals.py`). | `LIVE_VERIFIED` |
+| **Nuclear Test Diet & 1-Shard CI** | Down to **~29 lean behavioral/security/packaging invariant suites** (`<60s` 1-shard CI) with zero wave-snapshot slop. | `LIVE_VERIFIED` |
+| **Signed Release & Zero-Rust Binaries** | **`2m13s` GitHub Release** with **7 SHA-256 + SLSA v1 provenance assets**, including prebuilt zero-Rust Windows `cul_cli.exe` / `culd.exe` binaries. | `LIVE_VERIFIED` |
+| **Auto-Transmission, Healing & Autonomy** | Hosted **`jev-1.16.0` HTTPS API** (`https://api.typesafe.ai`, strictly optional via `JEV_API_KEY` with deterministic offline parity) powering Auto-Transmission default-ON (`cruise`), `fractalpus architect` + `init` Amdahl Contention Scan, `fractalpus exorcise`, Procedural Cerebellum Auto-Compiler, Live Emergent Cracked Squads, Layer-4 Sleep Autophagy, and 3-Axis Non-Ceiling Frontier Eval Arena (`SingularityArena`). | `LIVE_VERIFIED` |
+| **Immutable Safety Rails & Anti-Slop** | **`32/32` AST-backed `immutable_rails`** (`python -B -m fractalpus.rsi.immutable_rails --self-check`, `exit 3`), `borax_stub_audit.py --strict`, and `anti_theater_guard.py --strict`. | `LIVE_VERIFIED` *(rails: `UNIT_VERIFIED`)* |
+
+<!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:START -->
+| Metric | Live Value | Source |
+| :--- | :--- | :--- |
+| **Version** | `v3.7.0` | `pyproject.toml` |
+| **Top-Level CLI Commands** | `62` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
+| **Bundled Skills** | `18` | `skills/*/SKILL.md` |
+| **PCP Matrix** | `5 × 9` (`5` levels × `9` core roles) | `pcp/levels/` × `pcp/roles/` |
+| **Live Scripts** | `68` | `scripts/*.py` |
+| **Core Python Modules** | `251` | `fractalpus/**/*.py` |
+| **Shift Budgets (Turns)** | L0 `50/60` · L1–L3 `15/20` | `fractalpus.config.json` (`shift_budgets`) |
+| **Gear & Auto-Transmission** | `cruise` (`auto_transmission: true`) | `fractalpus.config.json` (`gear_state`) |
+| **Parallelism Default** | `#unlimited` (`null` caps across all tiers) | `fractalpus.config.json` (`topology`) |
+<!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:END -->
 
 > [!IMPORTANT]
 > **Honesty Ladder Discipline:** `UNIT_VERIFIED` != `LIVE_VERIFIED`, and unverified claims never ship. Inconclusive trials, ceiling effects, and negative live runs are published openly in [Brutal Scientific Honesty & Prior-Art Pyramid](#brutal-scientific-honesty--prior-art-pyramid).
@@ -89,7 +103,7 @@ Zero runtime dependencies. Python `3.10+`. Works inside any existing repository 
 ### Step 1 — Install & Initialize
 
 ```bash
-pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v3.6.0/fractalpus-3.6.0-py3-none-any.whl
+pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v3.7.0/fractalpus-3.7.0-py3-none-any.whl
 # Or track main: pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
 fractalpus install --mode copy
 fractalpus init --auto
@@ -145,13 +159,27 @@ Prefer pinned releases? Run `fractalpus upgrade --from-github --latest` to pull 
 
 ## What's New in v3.x
 
-### `v3.6.0` — Latest, Live on `main`
+### `v3.7.0` — Latest, Live on `main`
+
+Minor release shipping **Box A+Z Frontier Singularity** (`research_swarm` Main-Content Extractor & Bi-Temporal Prior-Art Pyramid, Ghost Hands 3-Tier Visual Grounding Cascade & Live Procedural Cerebellum Compilation, Non-Ceiling Self-Evolving Pareto Archive Loop), **Wave 11 Monolith Surgery (`-12,197` Net LOC)**, **Crucible & Arena Cures**, and the **Fail-Closed Living-Docs Parity Gate**:
+
+- **Box A-1+Z-2 `research_swarm` & Bi-Temporal Prior-Art Pyramid (`#2065`/`#2055`):** Stdlib Main-Content Extractor and Stigmergic Bi-Temporal Prior-Art Pyramid with hosted `jev-1.16.0` claim supersession.
+- **Box A-2+A-3 Ghost Hands 3-Tier Grounding & Live Procedural Cerebellum (`#2128`/`#2057`):** 3-tier universal visual grounding cascade (`1.00` vs `0.40` synthetic ScreenSpot hit rate) and live Procedural Cerebellum compilation (`39.52x` replay speedup).
+- **Box Z-1 Self-Evolving Pareto Archive Loop (`#2136`/`#2056`):** GEPA + Darwin Gödel Machine + AlphaEvolve Pareto archive loop with live hosted `jev-1.16.0` reflection, `AUTO_REVERT`, and immutable rail firewall.
+- **Wave 11 Monolith Surgery (`-12,197` Net LOC) & 4 RSI Cures (`#2072`/`#2058`, `#2025`):** Split `org_bus_supervisor` and `org_vitals` into 19 acyclic cells alongside Jev SSOT drift, `rebind.py`, `reap_orphans.py`, and `architect scan .` cures.
+- **Crucible Polish, Frontier Arena & Living-Docs Parity (`#2073`, `#2134`, `#2135`, `#2161`):** `<1s` `doctor --fix --dry-run` (`717ms`) with warn-only exit `0`, `exorcise --live-jev` JSON receipts, `singularity_arena --frontier` Axis 3 (`PROMOTE`), fresh-clone `organ_activation_audit --strict` (`9/9`) & `capabilities --verify-live` (`24/24`), and fail-closed Living-Docs Parity Gate (`cli=62`, `skills=18`, `roles=9`).
+
+> [!NOTE]
+> **Next Horizon:** `v3.8.0+` milestones are tracked on [`docs/ROADMAP.md`](docs/ROADMAP.md).
+
+### `v3.6.0` — Self-Dogfooded Cellular Monolith Surgery & Procedural Cerebellum
 
 Minor release shipping **Self-Dogfooded Cellular Monolith Surgery (`-12,089+` Net LOC across 3 God-Files)**, the **Procedural Cerebellum Auto-Compiler & Layer-4 Sleep Autophagy**, and **100% Cure of `v3.5.0` Crucible, Arena & Public-Surface Audit Defects**:
 
 - **Self-Dogfooded Cellular Monolith Surgery (`-12,089+` Net LOC across 3 God-Files):** Split `fractalpus/specialization_selector.py` (`5,861 -> 140 LOC`, `-5,721` LOC across 18 cells + live emergent squads + hosted `jev-1.16.0` candidate scorer + zero-config polyglot domain synthesis, `#2003`/`#2048`), split `scripts/fractalpus_cli.py` (`10,278 -> 7,234 LOC`, `-3,044` LOC via self-dogfooded `fractalpus architect` + live `fractalpus architect` CLI `#2027` + single-class method-group splits `#2031` + AST command discovery in `sync_living_docs.py`, `#1997`/`#2049`), and split `scripts/org_bus.py` (`-3,324` LOC into 24 dynamic bus cells + unified `org_bus`/`scripts.org_bus` module alias eliminating dual-import xdist CI hangs, `#2036`/`#2046`/`#2051`/`#2052`).
 - **Procedural Cerebellum, Ghost Hands Choreography & Layer-4 Autophagy:** Shipped the `v3.6.0` Procedural Cerebellum Auto-Compiler (`#1996`/`#2039`), verified `v3.5.0` Ghost Hands Multi-App Choreographer + private `GhostTraceV2` + 28-tab SOTA Prior-Art Research Swarm with hosted `jev-1.16.0` receipts (`#1995`/`#2035`), cured Layer-4 Sleep Autophagy precision/latency & `<5s` Ops Autopilot hosted `jev-1.16.0` receipts (`#1993`/`#2037`), and converted `fractalpus/smartscripts/__init__.py` to PEP 562 lazy `__getattr__` (`#2024`/`#2047`).
 - **100% of `v3.5.0` Crucible, Arena & Public-Surface Audit Defects Cured:** Fixed all public-surface audit drifts + permanent `README.md` link gate + dynamic `llms.txt` counts (`#2015`, `#2016`, `#2017`/`#2043`), cured standalone plugin install issues (`#2018`/`#2034`, `#2038`/`#2041`), added `fractalpus init` fail-open `<5s` Amdahl Contention Scan stdout (`#2028`/`#2050`), hardened Arena `d1_capabilities_live` clean git-archive tarball probes (`24/24 PASS`) & `3.26×` faster deduplicated parallel `doctor` (`45 -> 22` checks, `#2029`, `#2032`/`#2045`), and cured `exorcise` README/VISION Bucket B exclusion + `CLAUDE.md` H1 preservation + daemon-threaded `<5s` contention radar guard (`#2030`/`#2042`).
+- **Core `v3.6.0` Platform Highlights:** `fractalpus architect` (Polyglot Amdahl Contention Radar + Strangler-Fig Cellular Splitter + `<5s` scan in `init`), `fractalpus exorcise` (5-phase brownfield healing & rule-slop composting), **Hosted `jev-1.16.0` Auto-Transmission** (`https://api.typesafe.ai`, strictly optional via `JEV_API_KEY` with deterministic offline parity; `cruise` default-ON), **Project Ghost Hands (`MAX CUL v4`)** with zero-Rust prebuilt SHA-256 `cul_cli.exe`/`culd.exe`, **Live Emergent Cracked Squads**, **Procedural Cerebellum Auto-Compiler & SmartScripts v2 Hybrid DAG**, **Layer-4 Sleep Autophagy & 4-Layer Anti-Fossilization Reflex**, and the **3-Axis Non-Ceiling Frontier Eval Arena (`SingularityArena`)**.
 
 ### `v3.5.0` — 2027 Swarm-Native Cellular Architecture & Living Organism
 
@@ -421,25 +449,22 @@ Unconstrained parallelism degrades into queue blowup, sycophantic debate, and ru
 
 ## Brutal Scientific Honesty & Prior-Art Pyramid
 
-### Live-Verified `v3.1.0` / `v3.0.0` Engineering Scoreboard
+### Live-Verified `v3.6.0` Engineering Scoreboard
 
-Every figure below maps to a concrete receipt on `v3.1.0` (`917d9c4`) or `v3.0.0` (`cf9d928` / `fbcf34e`). Script commands run with `python -B` from repo root. Full ledger: [`CHANGELOG.md`](CHANGELOG.md).
+Every figure below maps to a concrete `v3.6.0` receipt on `main` (with historical `v3.1.0` / `v3.0.0` baselines preserved for comparison). Script commands run with `python -B` from repo root. Full ledger: [`CHANGELOG.md`](CHANGELOG.md).
 
-| Gate / Telemetry Metric | `v3.1.0` (`917d9c4`) vs `v3.0.0` | Tier | Verification Command |
+| Gate / Telemetry Metric | `v3.6.0` Live Receipt | Tier | Verification Command |
 | :--- | :--- | :---: | :--- |
-| **Borax Stub Audit (`--strict`)** | **`99/99 WIRED_LIVE`**, `0` dead shelfware, `0` alarms<br/>*(`v3.0.0`: `99/99 WIRED_LIVE`, `0` alarms)* | `LIVE_VERIFIED` | [`borax_stub_audit.py`](scripts/borax_stub_audit.py) `--strict` |
-| **Anti-Theater Guard (`--strict`)** | **`0` findings** (`219` files scanned)<br/>*(`v3.0.0`: `0` findings)* | `LIVE_VERIFIED` | [`anti_theater_guard.py`](scripts/anti_theater_guard.py) `--strict` |
-| **Public Hygiene & Doc Sync** | **`1,014` files**, `0` findings, `doc_sync_ok=true`<br/>*(`v3.0.0`: `1,008` files, `0` findings)* | `LIVE_VERIFIED` | [`check_public_hygiene.py`](scripts/check_public_hygiene.py) `--json` |
-| **Immutable Safety Rails (`exit 3`)** | **`32/32` PASS**<br/>*(`v3.0.0`: `32/32` PASS, `153.94 ms`)* | `UNIT_VERIFIED` | [`immutable_rails.py`](fractalpus/rsi/immutable_rails.py) `--self-check` |
-| **Targeted Delta Gate** | **`14/14` PASS** in `64.57 s` *(after `#1636`; pre-fix `a2bf0e8` halted honestly at `13/14` on `BLOCKED_STATUS_SLA`)*<br/>*(`v3.0.0`: `14/14` PASS in `60.65 s`, `25/25` `MAG-01` NCs)* | `LIVE_VERIFIED` | Delta gate (`917d9c4` / `fbcf34e`) |
-| **`fractalpus status` Latency** | **`192.23 ms`** module (`259.64 ms` warm CLI; **`~3.3×` faster** than `641.73 ms` pre-`#1636`)<br/>*(`v3.0.0`: `183.43 ms` installed host / `267.08 ms` gate)* | `LIVE_VERIFIED` | `python -B -m fractalpus status` |
-| **`capabilities --verify-live`** | **`949.53 ms` warm** (`447.2 ms` internal, `16 LIVE_VERIFIED`, `0 FAILED`)<br/>*(`v3.0.0`: `743.18 ms` installed, `23/23` probes, `26.3×` vs `19.52 s` baseline)* | `LIVE_VERIFIED` | `fractalpus capabilities --verify-live` |
-| **Live Jev (`jev-1.16.0`)** | **`152.44 ms`** text · **`156.28 ms`** `512×512` vision (`matches_raw_bytes=true`)<br/>*(`v3.0.0`: `157.21 ms` text · `144.42 ms` vision, `matches_raw_bytes=true`)* | `LIVE_VERIFIED` | `fractalpus jev receipts verify` |
-| **Live Rust DXGI `cul_cli.exe`** | **`16.68 ms`** (`windows_live=true`, `8` backends)<br/>*(`v3.0.0`: `10.74 ms`, `windows_live=true`, `8` backends)* | `LIVE_VERIFIED` | `cul_cli.exe status --json` |
-| **Clean-Room Release Gate** | **`36.49 s`**, `gate_passed=true`, `pip_dir_pollution=false`<br/>*(`v3.0.0`: `31.78 s`, `gate_passed=true`, `pip_dir_pollution=false`)* | `INTEGRATION_VERIFIED` | [`clean_room_acceptance.py`](scripts/clean_room_acceptance.py) `--live` |
-| **ReDoS-Hardened Hook Extractor** | **Retained** (`15.20 ms` on 60 KB payload)<br/>*(`v3.0.0`: `15.20 ms` down from `53,411.7 ms`, **`3,514×` faster**)* | `INTEGRATION_VERIFIED` | `pytest -k no_redos` |
-| **`memory_rollup` Compaction** | **`>120×` speedup** (`>30 s → 0.25 s`, PR `#1594`)<br/>*(`v3.0.0`: `>30 s` baseline)* | `INTEGRATION_VERIFIED` | `pytest -k memory_rollup` |
-| **Release Publish & Self-Upgrade** | **`release.yml` SHA-reuse fast gate (`#1594`)** + `487 + 95` Wave 4 tests PASS<br/>*(`v3.0.0`: `51 s` publish, `4.34 MB` wheel · `23 s` host upgrade)* | `LIVE_VERIFIED` | `fractalpus upgrade --from-github --latest` |
+| **Release & Merged PR Velocity** | **`v3.6.0` LIVE on `main`**, **`82+` PRs merged**, **`2m13s` GitHub Release** with **7 SHA-256 + SLSA v1 provenance assets** | `LIVE_VERIFIED` | `fractalpus upgrade --from-github --latest` |
+| **Live Capability Probes** | **`24/24` PASS** (`capabilities --verify-live`) | `LIVE_VERIFIED` | `fractalpus capabilities --verify-live` |
+| **Active-Default Organ Wiring** | **`9/9` active-default organs PASS** (`organ_activation_audit --strict`) | `LIVE_VERIFIED` | `python -B -m fractalpus.organ_activation_audit --strict` |
+| **Cellular Monolith Surgery** | **`-24,000+` net monolith LOC eliminated** (`-12,089+` LOC in `v3.6.0` + `-12,197` LOC in Wave 11 across `org_bus_supervisor.py` & `org_vitals.py`) | `LIVE_VERIFIED` | `git diff --stat` |
+| **Nuclear Test Diet & 1-Shard CI** | **~29 lean behavioral/security/packaging invariant suites** (`<60s` 1-shard CI) | `LIVE_VERIFIED` | `python -B -m pytest -q` |
+| **Hosted Jev (`jev-1.16.0`)** | **Hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional via `JEV_API_KEY` with deterministic offline parity); hash-chained SHA-256 receipts (`matches_raw_bytes=true`) | `LIVE_VERIFIED` | `fractalpus jev receipts verify` |
+| **Zero-Rust Ghost Hands Binaries** | Prebuilt SHA-256 Windows **`cul_cli.exe` / `culd.exe`** (`windows_live=true`, `8` backends) | `LIVE_VERIFIED` | `cul_cli.exe status --json` |
+| **Immutable Safety Rails (`exit 3`)** | **`32/32` PASS** | `UNIT_VERIFIED` | [`immutable_rails.py`](fractalpus/rsi/immutable_rails.py) `--self-check` |
+| **Public Hygiene & Doc Sync** | `0` findings, `doc_sync_ok=true`, dynamic `llms.txt` counts | `LIVE_VERIFIED` | [`check_public_hygiene.py`](scripts/check_public_hygiene.py) `--json` |
+| **Parallel `doctor` Speedup** | **`3.26×` faster** deduplicated parallel checks (`45 -> 22` checks) | `LIVE_VERIFIED` | `fractalpus doctor --json` |
 
 ---
 
@@ -497,25 +522,26 @@ Override any field per repo in `.ops/fractalpus.json`, machine-locally in `.ops/
 
 | Tier / Key | Shipped Default | Default Fan-Out | Default Yellow / Red Turns |
 | :--- | :--- | :---: | :---: |
-| **`L0` (Central Mantle)** | `gemini-4-neon-high` | `null` (**unlimited**) | **`300` / `450`** (`shift_budgets.by_level.L0`) |
-| **`L1` (Primary Arms)** | `gemini-helium-high` | `null` (**unlimited**) | **`150` / `240`** |
-| **`L2` / `L3` (Branches & Mode A Leads)** | `gemini-helium-medium` | `null` (**unlimited**) | **`150` / `240`** |
-| **`l3_subagent` / `worker` / `subagent`** | `gemini-helium-low` | `null` (**unlimited**) | **`150` / `240`** |
-| **`models.role_overrides`** | `chief_of_staff`, `researcher`, `skeptic`, `verifier` → `worker` | — | — |
-| **`gear_state.default`** | `eco` (`min_gear: "eco"`, `max_gear: "high"`) | — | — |
+| **`L0` (Central Mantle)** | `gemini-4-neon-high` | `null` (**`#unlimited`**) | **`50` / `60`** (`shift_budgets.by_level.L0`) |
+| **`L1` (Primary Arms)** | `gemini-helium-high` | `null` (**`#unlimited`**) | **`15` / `20`** |
+| **`L2` / `L3` (Branches & Mode A Leads)** | `gemini-helium-medium` | `null` (**`#unlimited`**) | **`15` / `20`** |
+| **`l3_subagent` / `worker` / `subagent`** | `gemini-helium-low` | `null` (**`#unlimited`**) | **`15` / `20`** |
+| **`shift_budgets`** | `yellow_steps: 75`, `red_steps: 100`, `yellow_context_pct: 0.25`, `red_context_pct: 0.40`, `yellow_age_hours: 1.0`, `red_age_hours: 2.0`, `yellow_transcript_mb: 1.0`, `red_transcript_mb: 2.5`, `pcp_rotation_compactions: 1`, `red_compactions: 2` | — | — |
+| **`models.role_overrides`** | `{}` *(empty default in shipped config; roles such as `chief_of_staff`, `researcher`, `skeptic`, `verifier` can be overridden)* | — | — |
+| **`gear_state`** | `auto_transmission: true`, `default: "cruise"`, `min_gear: "eco"`, `max_gear: "overdrive"` | — | — |
 | **`adaptive_topology`** | `sniper_max_files: 10`, `direct_l1_cos_ops: true` | — | — |
 | **`banned_models`** | Universal: `flash_lite`, `flash-lite`, `claude`, `anthropic`, `opus`, `sonnet`, `haiku`, `hydrogen` · Child-only: `carbon`, `neon-xhigh` | — | — |
 
 ### Gears & Shipped Presets
 
 | Gear | `fanout_cap` | `max_escalation_pct` | `intelligence_range` | Model Buckets (`l0` / `l1` / `l2` / `l3` / `worker` / `native_verifier`) |
-| :--- | ---: | ---: | :--- | :--- |
-| **`eco`** *(default)* | `3` | `5%` | `["low", "medium"]` | <code>neon&#8209;high</code> / <code>helium&#8209;high</code> / <code>helium&#8209;medium</code> / <code>helium&#8209;low</code> / <code>helium&#8209;low</code> / <code>helium&#8209;medium</code> |
-| **`cruise`** | `5` | `15%` | `["low", "medium"]` | <code>neon&#8209;high</code> / <code>helium&#8209;high</code> / <code>helium&#8209;medium</code> / <code>helium&#8209;medium</code> / <code>helium&#8209;low</code> / <code>helium&#8209;high</code> |
-| **`high`** | `8` | `35%` | `["medium", "high"]` | <code>neon&#8209;xhigh</code> / <code>neon&#8209;high</code> / <code>helium&#8209;high</code> / <code>helium&#8209;medium</code> / <code>helium&#8209;medium</code> / <code>neon&#8209;high</code> |
-| **`overdrive`** *(opt-in)* | `10` | `100%` | `["high", "high"]` | <code>neon&#8209;xhigh</code> / <code>neon&#8209;high</code> / <code>neon&#8209;high</code> / <code>helium&#8209;high</code> / <code>helium&#8209;medium</code> / <code>neon&#8209;high</code> |
+| :--- | :---: | ---: | :--- | :--- |
+| **`eco`** | `null` (`#unlimited`) | `5%` | `["low", "medium"]` | <code>neon&#8209;high</code> / <code>helium&#8209;medium</code> / <code>helium&#8209;low</code> / <code>helium&#8209;low</code> / <code>helium&#8209;low</code> / <code>helium&#8209;medium</code> |
+| **`cruise`** *(default)* | `null` (`#unlimited`) | `15%` | `["low", "medium"]` | <code>neon&#8209;high</code> / <code>helium&#8209;high / helium&#8209;medium</code> / <code>helium&#8209;medium / helium&#8209;low</code> / <code>helium&#8209;low / helium&#8209;medium</code> / <code>helium&#8209;low</code> / <code>helium&#8209;high</code> |
+| **`high`** | `null` (`#unlimited`) | `35%` | `["medium", "high"]` | <code>neon&#8209;high</code> / <code>neon&#8209;high / helium&#8209;high</code> / <code>neon&#8209;low / helium&#8209;medium</code> / <code>helium&#8209;medium</code> / <code>helium&#8209;low</code> / <code>neon&#8209;high</code> |
+| **`overdrive`** *(opt-in)* | `null` (`#unlimited`) | `100%` | `["high", "high"]` | <code>neon&#8209;high</code> / <code>neon&#8209;high</code> / <code>neon&#8209;low</code> / <code>helium&#8209;medium</code> / <code>helium&#8209;low</code> / <code>neon&#8209;high</code> |
 
-*(Short IDs expand to `gemini-4-neon-*` and `gemini-helium-*`; escalation targets `peer_sniper: ["gpt-6.3-astra"]`, `peer_sniper_enabled: false` by default.)*
+*(Short IDs expand to `gemini-4-neon-*` and `gemini-helium-*`; `auto_transmission: true` is enabled by default via the hosted `jev-1.16.0` API with deterministic offline parity; escalation targets `peer_sniper: ["gpt-6.3-astra"]`, `peer_sniper_enabled: false` by default.)*
 
 Shipped config presets: [`examples/preset-balanced.json`](examples/preset-balanced.json) (`balanced`), [`examples/preset-budget-fast.json`](examples/preset-budget-fast.json) (`budget-fast`), and [`examples/preset-frontier-heavy.json`](examples/preset-frontier-heavy.json) (`frontier-heavy`).
 
@@ -587,19 +613,21 @@ Fractalpus grew from two `@joshpdev` founder insights — **¿Por Qué No Los Do
 Exhaustive CLI, skill, PCP matrix, configuration, experiment ledger, and verification tables live in collapsed vaults below so the main scroll stays tight while 100% of machine-checked documentation remains intact and searchable.
 
 <details>
-<summary><strong>59-Command Unified CLI Reference (<code>v3.4.1</code>)</strong> — grouped by workflow (AST-verified against <code>scripts/fractalpus_cli.py</code>)</summary>
+<summary><strong>62-Command Unified CLI Reference (<code>v3.6.0</code>)</strong> — grouped by workflow (AST-verified against <code>scripts/fractalpus_cli.py</code>)</summary>
 
 Common high-signal invocations: `fractalpus init --auto` · `fractalpus upgrade --all-repos` · `fractalpus board pr-closes` · `fractalpus bus status --tree` · `fractalpus models set --l3 <model> --l3-subagent <model>` · `fractalpus fleet list` · `fractalpus metrics`.
 
-#### Core & Repo Lifecycle (7 commands)
+#### Core & Repo Lifecycle (9 commands)
 
 | Command | Key Subcommands / Flags | Purpose |
 | :--- | :--- | :--- |
-| `fractalpus init` | `[repo_dir]`, `--auto`, `--interactive`, `--project`, `--mission`, `--github-repo`, `--worktree-root`, `--ops-runtime-dir`, `--preset`, `--codex-hooks`, `--airgap`, `--bootstrap-main`, `--force` *(alias: `fractalpus init-org`)* | Stamp `.ops/` (incl. `.ops/fractalpus.lock.json`), `AGENTS.md`, and optional `.codex/` hooks (`init --auto` auto-detects repo defaults) |
+| `fractalpus init` | `[repo_dir]`, `--auto`, `--interactive`, `--project`, `--mission`, `--github-repo`, `--worktree-root`, `--ops-runtime-dir`, `--preset`, `--codex-hooks`, `--airgap`, `--bootstrap-main`, `--force` *(alias: `fractalpus init-org`)* | Stamp `.ops/` (incl. `.ops/fractalpus.lock.json`), `AGENTS.md`, and optional `.codex/` hooks (`init --auto` auto-detects repo defaults and runs a fail-open `<5s` Amdahl Contention Scan) |
+| `fractalpus architect` | `[repo_dir]`, `--json`, `[options]` | Polyglot Amdahl Contention Radar + Strangler-Fig Cellular Splitter recommendations |
+| `fractalpus exorcise` | `[repo_dir]`, `--modularize`, `--json`, `[options]` | 5-phase brownfield repo healing, rule-slop composting, and invariant protection |
 | `fractalpus onboard` | `[repo_dir]`, `--auto`, `--json` | Guided repository onboarding and readiness checks |
 | `fractalpus install` | `--target <dir>`, `--mode symlink\|junction\|copy`, `--force` | Link or copy Fractalpus into the Antigravity plugins directory |
-| `fractalpus status` | `--repo <dir>`, `--json` | Inspect plugin version (`3.4.1`), install mode/target, repo schema, and legacy conflicts |
-| `fractalpus v3-status` | `[--json]` | Fast `v3.4.1` status summary via `fractalpus.status_reader` |
+| `fractalpus status` | `--repo <dir>`, `--json` | Inspect plugin version (`3.6.0`), install mode/target, repo schema, and legacy conflicts |
+| `fractalpus v3-status` | `[--json]` | Fast `v3.6.0` status summary via `fractalpus.status_reader` |
 | `fractalpus preset` | `[name]`, `--list`, `--repo <dir>`, `--config <path>` | List or apply `balanced`, `budget-fast`, or `frontier-heavy` presets from `examples/` |
 | `fractalpus top` | `--ops-dir <dir>`, `--json` | Live ASCII tree of active agent conversations (`org_bus_supervisor.py`) |
 
@@ -677,7 +705,7 @@ Common high-signal invocations: `fractalpus init --auto` · `fractalpus upgrade 
 | `fractalpus models` | `set` (`--l0`, `--l1`, `--l2`, `--l3`, `--l3-subagent`, `--worker`, `--ban`), `show` | Inspect or atomically update model tiers, overrides, and bans |
 | `fractalpus gear` | `show\|set <eco\|cruise\|high\|overdrive>`, `--scope`, `--min-gear`, `--max-gear`, `--override` | Inspect or set automatic transmission gears ([`docs/GEAR_SHIFTING.md`](docs/GEAR_SHIFTING.md)) |
 | `fractalpus doctor` | `--repo <dir>`, `--json`, `--fix` | Validate config, `git`, `gh` CLI, hooks, repo state, and advisory vitals (`--fix` repairs drift) |
-| `fractalpus v3-doctor` | `--fix`, `--json` | `v3.4.1` health and readiness diagnostics via `fractalpus.doctor` |
+| `fractalpus v3-doctor` | `--fix`, `--json` | `v3.6.0` health and readiness diagnostics via `fractalpus.doctor` |
 | `fractalpus capabilities` | `[--repo <dir>]`, `--verify-live`, `--json`, `--out <path>` | Machine-readable CLI & runtime capability manifest (`--out` writes UTF-8 without BOM) |
 | `fractalpus live-probes` | `[--json]` | Run live capability probes via `fractalpus.live_probes` |
 | `fractalpus metrics` | `--ops-dir <dir>`, `--json`, `--markdown`, `--out <path>` | Aggregate empirical cross-wave RSI telemetry from ops artifacts |
@@ -686,16 +714,16 @@ Common high-signal invocations: `fractalpus init --auto` · `fractalpus upgrade 
 | `fractalpus discover` | `[--repo <dir>]`, `--export-bridges`, `--harnesses <list>`, `--dry-run`, `--check`, `--json`, `--out <path>` | Probe installed harnesses, analyze primitive gaps, or export/drift-check cross-harness bridges |
 | `fractalpus upgrade` | `--repo`, `--all-repos`, `--dry-run`, `--migrate-legacy`, `--plugins-dir`, `--from-github`, `--auto-upgrade`, `--ref`, `--mode`, `--force`, `--check`, `--latest`, `--allow-downgrade`, `--json` | Refresh plugin install, check/pull GitHub Releases, update `.ops/fractalpus.lock.json`, and run idempotent migrations (`upgrade --all-repos` updates every fleet repo) |
 
-> **Namespace note:** `fractalpus init-org` aliases `fractalpus init`; `fractalpus worktrees` aliases `fractalpus worktree`. The installed console script (`fractalpus/cli.py`) additionally mounts `evolve` (`propose`, `shadow-run`, `prune`, `status`) and `elegance` outside the 59 AST commands in [`scripts/fractalpus_cli.py`](scripts/fractalpus_cli.py).
+> **Namespace note:** `fractalpus init-org` aliases `fractalpus init`; `fractalpus worktrees` aliases `fractalpus worktree`. The installed console script (`fractalpus/cli.py`) additionally mounts `evolve` (`propose`, `shadow-run`, `prune`, `status`) and `elegance` outside the 62 AST commands in [`scripts/fractalpus_cli.py`](scripts/fractalpus_cli.py).
 
 </details>
 
 <details>
-<summary><strong>17 Bundled Skills &amp; 5&times;9 DRY PCP Matrix</strong> — 5 levels &times; 9 composable roles (45 pairs)</summary>
+<summary><strong>18 Bundled Skills &amp; 5&times;9 DRY PCP Matrix</strong> — 5 levels &times; 9 composable roles (45 pairs)</summary>
 
 *Evolved from `v2.8.0`'s `5×8` (`40`-pair) PCP matrix to `5×9` (`45`-pair) with `mutation_verifier`.*
 
-#### 17 Bundled Skills (`skills/*/SKILL.md`)
+#### 18 Bundled Skills (`skills/*/SKILL.md`)
 
 | Skill | Purpose | Spec |
 | :--- | :--- | :--- |
@@ -720,7 +748,7 @@ Common high-signal invocations: `fractalpus init --auto` · `fractalpus upgrade 
 
 #### 5&times;9 DRY PCP Matrix (`scripts/pcp_engine.py` — 45 Composable Pairs)
 
-Compiled deterministically by [`scripts/pcp_engine.py`](scripts/pcp_engine.py) as `Base + Level + Role + Project + RoleOverlay + Pins` (`max_pcp_chars = 8192`, `pcp_rotation_compactions = 2`). Topology ceilings are enforced by [`hooks/fractal_topology_guard.py`](hooks/fractal_topology_guard.py); post-compaction injection runs via [`hooks/pcp_recovery_hook.py`](hooks/pcp_recovery_hook.py). `models.role_overrides` defaults map `chief_of_staff`, `researcher`, `skeptic`, and `verifier` &rarr; `worker`.
+Compiled deterministically by [`scripts/pcp_engine.py`](scripts/pcp_engine.py) as `Base + Level + Role + Project + RoleOverlay + Pins` (`max_pcp_chars = 8192`, `pcp_rotation_compactions = 1`). Topology ceilings are enforced by [`hooks/fractal_topology_guard.py`](hooks/fractal_topology_guard.py); post-compaction injection runs via [`hooks/pcp_recovery_hook.py`](hooks/pcp_recovery_hook.py). `models.role_overrides` ships empty (`{}`) by default and can override roles such as `chief_of_staff`, `researcher`, `skeptic`, and `verifier`.
 
 | Level (5 — `pcp/levels/*.md`) | Scope |
 | :--- | :--- |
@@ -769,7 +797,7 @@ Keep `.ops/fractalpus.json` portable for public repos (set `github.repo` or let 
   "org_name": "MyProject",
   "github": { "repo": "your-org/your-repo", "enforce_issue_binding": true, "require_sub_issues_per_wave": true },
   "models": { "l0": "gemini-4-neon-high", "l1": "gemini-helium-high", "l2": "gemini-helium-medium", "l3": "gemini-helium-medium", "worker": "gemini-helium-low" },
-  "gear_state": { "default": "eco" },
+  "gear_state": { "auto_transmission": true, "default": "cruise" },
   "topology": { "max_parallel_l2_per_l1": null, "l2_enforce_mode": "strict", "l2_direct_edit_soft_limit": 0 }
 }
 ```
@@ -782,7 +810,7 @@ Keep `.ops/fractalpus.json` portable for public repos (set `github.repo` or let 
 | `budget-fast` | [`examples/preset-budget-fast.json`](examples/preset-budget-fast.json) | `neon-medium` / `helium-high` / `helium-medium` / `helium-medium` / `helium-medium` | High-throughput refactors, sweeps, and migrations |
 | `frontier-heavy` | [`examples/preset-frontier-heavy.json`](examples/preset-frontier-heavy.json) | `neon-high` / `neon-high` / `neon-medium` / `helium-high` / `helium-high` | Architecture redesigns, proofs, and root-cause forensics (`peer_sniper_effort: "xhigh"`) |
 
-**Self-Contained Packaging:** `fractalpus-3.4.1-py3-none-any.whl` is a zero-dependency pure Python `>=3.10` stdlib wheel (`dependencies = []`) bundling plugin assets and hooks inside `_plugin_root/` (for `SessionStart` auto-sync) and shared data files under `share/fractalpus/` — including `assets/logo.svg` &rarr; `share/fractalpus/assets/logo.svg`.
+**Self-Contained Packaging:** `fractalpus-3.6.0-py3-none-any.whl` is a zero-dependency pure Python `>=3.10` stdlib wheel (`dependencies = []`) bundling plugin assets and hooks inside `_plugin_root/` (for `SessionStart` auto-sync) and shared data files under `share/fractalpus/` — including `assets/logo.svg` &rarr; `share/fractalpus/assets/logo.svg`.
 
 </details>
 
@@ -852,7 +880,7 @@ Keep `.ops/fractalpus.json` portable for public repos (set `github.repo` or let 
 </details>
 
 <details>
-<summary><strong>Verification Gates &amp; Live Repository Scripts</strong> — 56 live modules in <code>scripts/*.py</code></summary>
+<summary><strong>Verification Gates &amp; Live Repository Scripts</strong> — 68 live modules in <code>scripts/*.py</code></summary>
 
 #### Deterministic Local Verification Gates
 
@@ -882,18 +910,18 @@ python -B -m pytest -q
 fractalpus capabilities --verify-live
 ```
 
-#### Live Scripts Catalog (56 modules in `scripts/*.py`)
+#### Live Scripts Catalog (68 modules in `scripts/*.py`)
 
 Every `.py` file live on disk under `scripts/` (benchmark runners live separately under `benchmarks/`; historical release notes live in [`CHANGELOG.md`](CHANGELOG.md)):
 
 | Category | Live Scripts (`scripts/*.py`) |
 | :--- | :--- |
-| **CLI, Config, Setup & Migrations (`8`)** | [`_sibling_loader.py`](scripts/_sibling_loader.py), [`config_loader.py`](scripts/config_loader.py), [`fractalpus_cli.py`](scripts/fractalpus_cli.py), [`migrations.py`](scripts/migrations.py), [`quick_onboard.py`](scripts/quick_onboard.py), [`repo_profiler.py`](scripts/repo_profiler.py), [`summary_emitter.py`](scripts/summary_emitter.py), [`upgrade_lock.py`](scripts/upgrade_lock.py) |
-| **Orchestration, Bus, Board, PCP & Roles (`11`)** | [`gear_shifting.py`](scripts/gear_shifting.py), [`gh_board.py`](scripts/gh_board.py), [`memory_rollup.py`](scripts/memory_rollup.py), [`merge_train.py`](scripts/merge_train.py), [`ops_lease.py`](scripts/ops_lease.py), [`org_bus.py`](scripts/org_bus.py), [`org_bus_supervisor.py`](scripts/org_bus_supervisor.py), [`pcp_engine.py`](scripts/pcp_engine.py), [`role_overlay.py`](scripts/role_overlay.py), [`routing_bandit.py`](scripts/routing_bandit.py), [`speculative_race.py`](scripts/speculative_race.py) |
-| **Hygiene, Verification, CI & Security Gates (`15`)** | [`anti_theater_guard.py`](scripts/anti_theater_guard.py), [`behavioral_crosscheck.py`](scripts/behavioral_crosscheck.py), [`blind_excerpt.py`](scripts/blind_excerpt.py), [`borax_stub_audit.py`](scripts/borax_stub_audit.py), [`check_public_hygiene.py`](scripts/check_public_hygiene.py), [`check_release_parity.py`](scripts/check_release_parity.py), [`ci_failure_triage.py`](scripts/ci_failure_triage.py), [`ci_router.py`](scripts/ci_router.py), [`clean_room_acceptance.py`](scripts/clean_room_acceptance.py), [`invoke_astra_portable.py`](scripts/invoke_astra_portable.py), [`live_activation_verify.py`](scripts/live_activation_verify.py), [`oss_shield_check.py`](scripts/oss_shield_check.py), [`peer_reviewer.py`](scripts/peer_reviewer.py), [`repo_graph.py`](scripts/repo_graph.py), [`symbol_guard.py`](scripts/symbol_guard.py) |
-| **Living RSI, Graveyard, Vitals & Eval (`7`)** | [`closed_loop_org_benchmark.py`](scripts/closed_loop_org_benchmark.py), [`graveyard_graph.py`](scripts/graveyard_graph.py), [`org_vitals.py`](scripts/org_vitals.py), [`rsi_metrics.py`](scripts/rsi_metrics.py), [`rsi_propose.py`](scripts/rsi_propose.py), [`scar_harvester.py`](scripts/scar_harvester.py), [`specialization_eval_arena.py`](scripts/specialization_eval_arena.py) |
-| **Jev System-1 Reflex Engine (`5`)** | [`jev_adapter.py`](scripts/jev_adapter.py), [`jev_gates.py`](scripts/jev_gates.py), [`jev_receipts.py`](scripts/jev_receipts.py), [`jev_tile_search.py`](scripts/jev_tile_search.py), [`jev_watch.py`](scripts/jev_watch.py) |
-| **MAX CUL & Web RAG Pipeline (`10`)** | [`cul_http_fetcher.py`](scripts/cul_http_fetcher.py), [`cul_jev_parser.py`](scripts/cul_jev_parser.py), [`cul_live_counterfactual_regression.py`](scripts/cul_live_counterfactual_regression.py), [`cul_multitab_cli.py`](scripts/cul_multitab_cli.py), [`cul_r7_reports.py`](scripts/cul_r7_reports.py), [`cul_research_scout.py`](scripts/cul_research_scout.py), [`cul_scout_cache.py`](scripts/cul_scout_cache.py), [`cul_url_guard.py`](scripts/cul_url_guard.py), [`cul_web_rag.py`](scripts/cul_web_rag.py), [`cul_web_rag_router.py`](scripts/cul_web_rag_router.py) |
+| **CLI, Config, Setup & Migrations (`9`)** | [`_sibling_loader.py`](scripts/_sibling_loader.py), [`config_loader.py`](scripts/config_loader.py), [`fractalpus_cli.py`](scripts/fractalpus_cli.py), [`migrations.py`](scripts/migrations.py), [`quick_onboard.py`](scripts/quick_onboard.py), [`repo_profiler.py`](scripts/repo_profiler.py), [`summary_emitter.py`](scripts/summary_emitter.py), [`sync_living_docs.py`](scripts/sync_living_docs.py), [`upgrade_lock.py`](scripts/upgrade_lock.py) |
+| **Orchestration, Bus, Board, PCP & Roles (`12`)** | [`gear_shifting.py`](scripts/gear_shifting.py), [`gh_board.py`](scripts/gh_board.py), [`memory_rollup.py`](scripts/memory_rollup.py), [`merge_train.py`](scripts/merge_train.py), [`ops_lease.py`](scripts/ops_lease.py), [`org_bus.py`](scripts/org_bus.py), [`org_bus_supervisor.py`](scripts/org_bus_supervisor.py), [`pcp_engine.py`](scripts/pcp_engine.py), [`role_overlay.py`](scripts/role_overlay.py), [`routing_bandit.py`](scripts/routing_bandit.py), [`shift_compactor.py`](scripts/shift_compactor.py), [`speculative_race.py`](scripts/speculative_race.py) |
+| **Hygiene, Verification, CI & Security Gates (`17`)** | [`anti_theater_guard.py`](scripts/anti_theater_guard.py), [`auto_pr_visual_reflex.py`](scripts/auto_pr_visual_reflex.py), [`behavioral_crosscheck.py`](scripts/behavioral_crosscheck.py), [`blind_excerpt.py`](scripts/blind_excerpt.py), [`borax_stub_audit.py`](scripts/borax_stub_audit.py), [`check_public_hygiene.py`](scripts/check_public_hygiene.py), [`check_release_parity.py`](scripts/check_release_parity.py), [`ci_failure_triage.py`](scripts/ci_failure_triage.py), [`ci_router.py`](scripts/ci_router.py), [`clean_room_acceptance.py`](scripts/clean_room_acceptance.py), [`invoke_astra_portable.py`](scripts/invoke_astra_portable.py), [`live_activation_verify.py`](scripts/live_activation_verify.py), [`oss_shield_check.py`](scripts/oss_shield_check.py), [`peer_reviewer.py`](scripts/peer_reviewer.py), [`repo_graph.py`](scripts/repo_graph.py), [`symbol_guard.py`](scripts/symbol_guard.py), [`wheel_smoke_gate.py`](scripts/wheel_smoke_gate.py) |
+| **Living RSI, Graveyard, Vitals & Eval (`11`)** | [`closed_loop_org_benchmark.py`](scripts/closed_loop_org_benchmark.py), [`friction_to_pr.py`](scripts/friction_to_pr.py), [`frontier_tournament.py`](scripts/frontier_tournament.py), [`graveyard_graph.py`](scripts/graveyard_graph.py), [`org_vitals.py`](scripts/org_vitals.py), [`rsi_metrics.py`](scripts/rsi_metrics.py), [`rsi_propose.py`](scripts/rsi_propose.py), [`scar_harvester.py`](scripts/scar_harvester.py), [`singularity_arena.py`](scripts/singularity_arena.py), [`sleep_consolidation.py`](scripts/sleep_consolidation.py), [`specialization_eval_arena.py`](scripts/specialization_eval_arena.py) |
+| **Jev System-1 Reflex Engine (`6`)** | [`jev_adapter.py`](scripts/jev_adapter.py), [`jev_gates.py`](scripts/jev_gates.py), [`jev_receipts.py`](scripts/jev_receipts.py), [`jev_tile_search.py`](scripts/jev_tile_search.py), [`jev_triage_reflex.py`](scripts/jev_triage_reflex.py), [`jev_watch.py`](scripts/jev_watch.py) |
+| **MAX CUL & Web RAG Pipeline (`13`)** | [`cul_dogfood_browser.py`](scripts/cul_dogfood_browser.py), [`cul_dogfood_native.py`](scripts/cul_dogfood_native.py), [`cul_dogfood_triage.py`](scripts/cul_dogfood_triage.py), [`cul_http_fetcher.py`](scripts/cul_http_fetcher.py), [`cul_jev_parser.py`](scripts/cul_jev_parser.py), [`cul_live_counterfactual_regression.py`](scripts/cul_live_counterfactual_regression.py), [`cul_multitab_cli.py`](scripts/cul_multitab_cli.py), [`cul_r7_reports.py`](scripts/cul_r7_reports.py), [`cul_research_scout.py`](scripts/cul_research_scout.py), [`cul_scout_cache.py`](scripts/cul_scout_cache.py), [`cul_url_guard.py`](scripts/cul_url_guard.py), [`cul_web_rag.py`](scripts/cul_web_rag.py), [`cul_web_rag_router.py`](scripts/cul_web_rag_router.py) |
 
 </details>
 
@@ -901,9 +929,9 @@ Every `.py` file live on disk under `scripts/` (benchmark runners live separatel
 
 ## Contributing & Join the Builders
 
-Fractalpus builds itself with `v3.4.1` — run it on real repositories, file honest friction reports, and help sharpen `v3.x`.
+Fractalpus builds itself with `v3.6.0` — run it on real repositories, file honest friction reports, and help sharpen `v3.x`.
 
-- **Real-repo dogfooding:** Install `v3.4.1`, run `fractalpus init --auto` on a real project, and [open an issue](https://github.com/josh-p-dev/Fractalpus/issues) for anything rough, confusing, or silently wrong.
+- **Real-repo dogfooding:** Install `v3.6.0`, run `fractalpus init --auto` on a real project, and [open an issue](https://github.com/josh-p-dev/Fractalpus/issues) for anything rough, confusing, or silently wrong.
 - **Cross-OS hooks & ergonomics:** Windows PowerShell, macOS, and Linux edge cases across `hooks/`, `install`, `upgrade`, linked worktrees, and CLI output.
 - **MAX CUL & Jev recipes:** Practical visual QA gates, `jev` System-1 tile/gate recipes, and deterministic replay fixtures.
 - **Verification & anti-theater rigor:** Minimal repros, regression tests, and mutation checks that expose hollow passes.

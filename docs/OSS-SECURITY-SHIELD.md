@@ -111,4 +111,5 @@ The OSS Security Shield builds directly on established security research and Fra
 3. **GitHub Security Lab — `pull_request_target` ("Pwn-Request") Guidance:** Documents how checking out untrusted fork code in privileged workflow contexts leads to token and secret exfiltration.
 4. **Fractalpus Internal Guardrails:**
    - `scripts/check_public_hygiene.py`: Enforces public-repo hygiene by blocking secret token families, private key headers, local filesystem paths, and RFC1918 private IPs.
+   - **Hard Privacy Rail:** Real desktop/browser captures stay strictly local/private outside git (`.ops/`, `.ops/captures/`, `*.cul-capture.png`, `*.cul-capture.mp4` excluded via `.gitignore`); the public repo contains approved synthetic artwork/SVGs only.
    - `hooks/guard_universal_safety.py`: Provides runtime command and safety guards for agentic execution.

@@ -1,6 +1,6 @@
 # AnytimeScientist
 
-Pure Python 3.10+ standard-library (`python -I` compatible) sequential hypothesis-testing and closed-loop mutation evaluation engine in [`fractalpus/anytime_scientist.py`](../fractalpus/anytime_scientist.py).
+Pure Python 3.10+ standard-library (`python -I` compatible) sequential hypothesis-testing and closed-loop mutation evaluation engine in `fractalpus/anytime_scientist.py` (historical/archived reference; module is no longer present at that path — see `benchmarks/anytime_scientist_w22b.py` if relevant).
 
 ## 1. Architecture
 

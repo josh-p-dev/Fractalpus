@@ -1,6 +1,6 @@
-# Upgrading Fractalpus
+# Upgrading Fractalpus (`v3.6.0`)
 
-This guide covers upgrading Fractalpus in single repositories, across multi-repo fleets, and via the automatic `SessionStart` hook.
+This guide covers upgrading Fractalpus in single repositories, across multi-repo fleets, and via the automatic `SessionStart` hook. In `v3.6.0`, `--from-github` automatically downloads the prebuilt **zero-Rust Ghost Hands** (`cul_cli`) binary (no local Rust toolchain required), enables **Auto-Transmission** (`gear_state.auto_transmission: true`, default `"cruise"`) and **`#unlimited` parallelism** (`max_parallel_*: null`), and aligns `shift_budgets` to **Rev-32** (`yellow_steps: 75`, `red_steps: 100`, `pcp_rotation_compactions: 1`).
 
 ---
 

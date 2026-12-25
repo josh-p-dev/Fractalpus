@@ -898,104 +898,45 @@ def _doc_sync_finding(rule: str, rel_path: str, message: str) -> dict[str, Any]:
     }
 
 
-def _extract_cli_subcommands_ast(cli_path: Path) -> tuple[list[str], str | None]:
-    """Extract top-level CLI subcommand names from build_parser() using stdlib AST."""
+def _load_sync_living_docs_module() -> Any:
+    """Load sibling ``scripts/sync_living_docs.py`` without mutating ``sys.path``."""
+    return _load_sibling_loader().load_sibling_module(
+        "sync_living_docs",
+        base_dir=Path(__file__).resolve().parent,
+    )
+
+
+def _discover_cli_subcommands(repo_root: Path) -> tuple[list[str], str | None]:
+    """Discover top-level CLI subcommands via ``sync_living_docs.discover_top_level_cli_commands``."""
+    cli_path = repo_root / "scripts" / "fractalpus_cli.py"
     if not cli_path.is_file():
         return [], f"Missing {cli_path.name}."
     try:
-        source = cli_path.read_text(encoding="utf-8")
-        tree = ast.parse(source, filename=str(cli_path))
-    except (OSError, UnicodeDecodeError, SyntaxError) as exc:
-        return [], f"Failed to parse {cli_path.name}: {exc}"
-
-    build_fn: ast.FunctionDef | None = None
-    for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and node.name == "build_parser":
-            build_fn = node
-            break
-    if build_fn is None:
-        return [], f"Missing build_parser() in {cli_path.name}."
-
-    nodes: list[ast.AST] = []
-    stack: list[ast.AST] = list(build_fn.body)
-    while stack:
-        cur = stack.pop()
-        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            continue
-        nodes.append(cur)
-        stack.extend(ast.iter_child_nodes(cur))
-
-    parser_vars: set[str] = set()
-    nested_parser_vars: set[str] = set()
-    for node in nodes:
-        if isinstance(node, ast.Assign):
-            val = node.value
-            targets = node.targets
-        elif isinstance(node, ast.AnnAssign) and node.value is not None:
-            val = node.value
-            targets = [node.target]
-        else:
-            continue
-        if not isinstance(val, ast.Call):
-            continue
-        func = val.func
-        is_arg_parser = (
-            (isinstance(func, ast.Name) and func.id == "ArgumentParser")
-            or (isinstance(func, ast.Attribute) and func.attr == "ArgumentParser")
-        )
-        is_add_parser = isinstance(func, ast.Attribute) and func.attr == "add_parser"
-        for target in targets:
-            if isinstance(target, ast.Name):
-                if is_arg_parser:
-                    parser_vars.add(target.id)
-                elif is_add_parser:
-                    nested_parser_vars.add(target.id)
-
-    subparsers_vars: set[str] = set()
-    for node in nodes:
-        if isinstance(node, ast.Assign):
-            val = node.value
-            targets = node.targets
-        elif isinstance(node, ast.AnnAssign) and node.value is not None:
-            val = node.value
-            targets = [node.target]
-        else:
-            continue
-        if (
-            isinstance(val, ast.Call)
-            and isinstance(val.func, ast.Attribute)
-            and val.func.attr == "add_subparsers"
-            and isinstance(val.func.value, ast.Name)
-        ):
-            caller_name = val.func.value.id
-            if parser_vars:
-                if caller_name not in parser_vars:
-                    continue
-            elif caller_name in nested_parser_vars:
-                continue
-            for target in targets:
-                if isinstance(target, ast.Name):
-                    subparsers_vars.add(target.id)
-
-    commands: set[str] = set()
-    for node in nodes:
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "add_parser"
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id in subparsers_vars
-            and node.args
-        ):
-            first_arg = node.args[0]
-            if isinstance(first_arg, ast.Constant) and isinstance(first_arg.value, str):
-                cmd = first_arg.value
-                if cmd and not cmd.startswith("_"):
-                    commands.add(cmd)
-
-    if not commands:
+        sync_mod = _load_sync_living_docs_module()
+    except Exception as exc:
+        return [], f"Failed to import sync_living_docs: {exc}"
+    discover_fn = getattr(sync_mod, "discover_top_level_cli_commands", None)
+    if not callable(discover_fn):
+        return [], "sync_living_docs.discover_top_level_cli_commands is unavailable."
+    try:
+        commands = discover_fn(repo_root)
+    except Exception as exc:
+        return [], f"Failed to discover CLI subcommands from {cli_path.name}: {exc}"
+    cleaned = sorted({
+        cmd
+        for cmd in commands
+        if isinstance(cmd, str) and cmd and not cmd.startswith("_")
+    })
+    if not cleaned:
         return [], f"No CLI subcommands found in build_parser() of {cli_path.name}."
-    return sorted(commands), None
+    return cleaned, None
+
+
+def _extract_cli_subcommands_ast(cli_path: Path) -> tuple[list[str], str | None]:
+    """Compatibility wrapper delegating CLI discovery to ``sync_living_docs``."""
+    if not cli_path.is_file():
+        return [], f"Missing {cli_path.name}."
+    return _discover_cli_subcommands(cli_path.parent.parent)
 
 
 def _extract_tuple_constant_ast(py_path: Path, name: str) -> tuple[list[str] | None, str | None]:
@@ -1214,7 +1155,7 @@ def _evaluate_doc_sync(repo_root: Path, version: str | None) -> tuple[dict[str, 
     docs_checked: list[str] = []
 
     cli_rel = "scripts/fractalpus_cli.py"
-    cli_commands, cli_err = _extract_cli_subcommands_ast(repo_root / cli_rel)
+    cli_commands, cli_err = _discover_cli_subcommands(repo_root)
     if cli_err:
         findings.append(_doc_sync_finding("missing_or_invalid_cli_source", cli_rel, cli_err))
 

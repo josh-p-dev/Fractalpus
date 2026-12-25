@@ -1,0 +1,680 @@
+"""Reflective trace harvesting, Jev-assisted mutation reflection, and fail-closed firewall.
+
+Pure Python 3.10+ stdlib implementation that integrates with canonical SSOT helpers:
+- Hosted Jev pricing: ``fractalpus.budget.ledger.estimate_hosted_jev_cost_usd``
+- Hosted Jev adapter: ``fractalpus.jev_adapter.ask_pack``
+- Immutable safety rails: ``fractalpus.rsi.immutable_rails``
+- Atomic JSONL/hashing helpers: ``fractalpus.rsi._io``
+- Anti-theater static scan: ``scripts.anti_theater_guard`` (imported via ``importlib``)
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
+import importlib
+import json
+from pathlib import Path
+import posixpath
+from typing import Any
+
+from fractalpus.budget.ledger import estimate_hosted_jev_cost_usd
+from fractalpus.jev_adapter import ask_pack
+from fractalpus.rsi._io import (
+    read_jsonl_safe,
+    sha256_bytes,
+    sha256_canonical_json,
+    utc_now_iso,
+)
+from fractalpus.rsi.immutable_rails import (
+    ImmutableRailViolation,
+    assert_mutation_allowed,
+    check_diff_immutable,
+)
+
+SCHEMA_VERSION = "fractalpus.rsi.pareto_evolver.v1"
+VALID_ARTIFACT_KINDS: tuple[str, ...] = (
+    "pcp_overlay",
+    "prompt_cell",
+    "smartscript_param",
+)
+DEFAULT_MAX_CHAR_BUDGET = 8192
+
+_CALLER_SCOPE = "fractalpus.rsi.pareto_evolver"
+_EVAL_HARNESS_EXACT: frozenset[str] = frozenset(
+    {
+        "fractalpus/arena/singularity_arena.py",
+        "fractalpus/arena/frontier_tasks.py",
+    }
+)
+_REFLECTION_AXIS_CRITERIA: dict[str, str] = {
+    "accuracy": "Prioritize correctness and eliminating holdout or verification failures.",
+    "latency": "Reduce execution time, round trips, or step overhead.",
+    "token_efficiency": "Keep prompts and actions concise to minimize token usage per step.",
+    "reliability": "Improve determinism, safety, and avoidance of graveyard regressions.",
+    "clarity": "Make directives clearer, more concrete, and easier to follow.",
+}
+_REFLECTION_ACTION_CRITERIA: dict[str, str] = {
+    "tighten_constraints": "Tighten acceptance checks, boundaries, or guardrails.",
+    "clarify_instructions": "Rephrase ambiguous directives into concrete actionable steps.",
+    "prune_redundancy": "Remove duplicate or noisy wording without losing invariants.",
+    "avoid_graveyard_pattern": "Explicitly steer away from previously rejected mutation patterns.",
+}
+
+
+def _normalize_rel_path(target_path: str) -> str:
+    """Normalize path separators to POSIX and strip leading ``./`` segments."""
+    norm = str(target_path).replace("\\", "/").strip()
+    while norm.startswith("./"):
+        norm = norm[2:]
+    if norm and not norm.startswith("/"):
+        norm = posixpath.normpath(norm)
+    return "" if norm == "." else norm
+
+
+def _is_eval_harness_path(rel_path: str) -> bool:
+    low = rel_path.lower()
+    if low == "tests" or low.startswith("tests/"):
+        return True
+    if low in _EVAL_HARNESS_EXACT:
+        return True
+    return False
+
+
+def _is_privacy_protected_path(rel_path: str) -> bool:
+    low = rel_path.lower()
+    if low == ".ops/captures" or low.startswith(".ops/captures/"):
+        return True
+    base = posixpath.basename(low)
+    if fnmatchcase(low, "*.cul-capture.*") or fnmatchcase(base, "*.cul-capture.*"):
+        return True
+    if base == ".env" or base.startswith(".env.") or fnmatchcase(low, "**/.env*"):
+        return True
+    return False
+
+
+def _derive_deterministic_axis(bundle: TraceReflectionBundle) -> tuple[str, str]:
+    """Derive a concise deterministic reflection axis and action from trace counts."""
+    if bundle.failed_holdout_diagnostics:
+        return (
+            "accuracy",
+            "Tighten acceptance checks and address the recorded holdout failure pattern.",
+        )
+    if bundle.graveyard_entries:
+        return (
+            "reliability",
+            "Avoid previously rejected mutation patterns recorded in graveyard history.",
+        )
+    if bundle.role_outcomes:
+        return (
+            "token_efficiency",
+            "Refine instruction conciseness to improve outcome stability per step.",
+        )
+    return (
+        "clarity",
+        "Keep directives minimal, concrete, and verifiable against execution traces.",
+    )
+
+
+def _extract_answer_text(answer: Any, key: str) -> str | None:
+    if not isinstance(answer, Mapping):
+        return None
+    raw = answer.get(key)
+    if raw is None and isinstance(answer.get("answers"), Mapping):
+        raw = answer["answers"].get(key)
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    if isinstance(raw, Mapping):
+        for candidate_key in ("choice", "value", "answer", "label", "text", "rationale"):
+            val = raw.get(candidate_key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+
+@dataclass(frozen=True)
+class TraceReflectionBundle:
+    repo_root: str
+    ops_dir: str
+    cognitive_traces: tuple[dict[str, Any], ...]
+    role_outcomes: tuple[dict[str, Any], ...]
+    graveyard_entries: tuple[dict[str, Any], ...]
+    failed_holdout_diagnostics: tuple[dict[str, Any], ...]
+    trace_count: int
+    summary: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "repo_root": self.repo_root,
+            "ops_dir": self.ops_dir,
+            "cognitive_traces": [dict(x) for x in self.cognitive_traces],
+            "role_outcomes": [dict(x) for x in self.role_outcomes],
+            "graveyard_entries": [dict(x) for x in self.graveyard_entries],
+            "failed_holdout_diagnostics": [
+                dict(x) for x in self.failed_holdout_diagnostics
+            ],
+            "trace_count": self.trace_count,
+            "summary": self.summary,
+        }
+
+
+@dataclass(frozen=True)
+class JevReflectionResult:
+    evidence_class: str
+    call_id: str | None
+    model: str | None
+    status: str
+    input_tokens: int | None
+    output_tokens: int | None
+    est_cost_usd: float | None
+    latency_ms: float
+    rationale: str
+    recommended_axis: str
+    recommended_action: str
+    raw_answer: Any = None
+    fallback_reason: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "evidence_class": self.evidence_class,
+            "call_id": self.call_id,
+            "model": self.model,
+            "status": self.status,
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "est_cost_usd": self.est_cost_usd,
+            "latency_ms": self.latency_ms,
+            "rationale": self.rationale,
+            "recommended_axis": self.recommended_axis,
+            "recommended_action": self.recommended_action,
+            "raw_answer": self.raw_answer,
+            "fallback_reason": self.fallback_reason,
+        }
+
+
+@dataclass(frozen=True)
+class FirewallCheckResult:
+    allowed: bool
+    target_path: str
+    violations: tuple[str, ...]
+    rail_blocked: bool
+    privacy_blocked: bool
+    eval_harness_blocked: bool
+    anti_theater_blocked: bool
+    char_budget_exceeded: bool
+    duplicate_rejected: bool
+    patch_sha256: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "allowed": self.allowed,
+            "target_path": self.target_path,
+            "violations": list(self.violations),
+            "rail_blocked": self.rail_blocked,
+            "privacy_blocked": self.privacy_blocked,
+            "eval_harness_blocked": self.eval_harness_blocked,
+            "anti_theater_blocked": self.anti_theater_blocked,
+            "char_budget_exceeded": self.char_budget_exceeded,
+            "duplicate_rejected": self.duplicate_rejected,
+            "patch_sha256": self.patch_sha256,
+        }
+
+
+@dataclass(frozen=True)
+class MutationProposalRecord:
+    proposal_id: str
+    artifact_kind: str
+    target_path: str
+    parent_id: str | None
+    before_text: str
+    after_text: str
+    patch_sha256: str
+    char_budget_delta: int
+    rationale: str
+    reflection: JevReflectionResult
+    firewall: FirewallCheckResult
+    created_utc: str
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "proposal_id": self.proposal_id,
+            "artifact_kind": self.artifact_kind,
+            "target_path": self.target_path,
+            "parent_id": self.parent_id,
+            "before_text": self.before_text,
+            "after_text": self.after_text,
+            "patch_sha256": self.patch_sha256,
+            "char_budget_delta": self.char_budget_delta,
+            "rationale": self.rationale,
+            "reflection": self.reflection.to_dict(),
+            "firewall": self.firewall.to_dict(),
+            "created_utc": self.created_utc,
+            "metadata": dict(self.metadata),
+        }
+
+
+def harvest_execution_traces(
+    repo_root: Path | str,
+    *,
+    ops_dir: Path | str | None = None,
+    failed_holdout_diagnostics: Sequence[Mapping[str, Any]] = (),
+    max_tail_bytes: int = 262144,
+) -> TraceReflectionBundle:
+    """Harvest cognitive traces, role outcomes, graveyard entries, and holdout diagnostics."""
+    resolved_root = Path(repo_root).resolve()
+    resolved_ops = (
+        Path(ops_dir).resolve() if ops_dir is not None else (resolved_root / ".ops")
+    )
+
+    cognitive: list[dict[str, Any]] = []
+    if resolved_ops.is_dir():
+        for trace_file in sorted(resolved_ops.glob("cognitive_traces*.jsonl")):
+            if trace_file.is_file():
+                cognitive.extend(
+                    read_jsonl_safe(trace_file, tail_bytes=max_tail_bytes)
+                )
+
+    role_outcomes = read_jsonl_safe(
+        resolved_ops / "role_outcomes.jsonl", tail_bytes=max_tail_bytes
+    )
+    graveyard_entries = read_jsonl_safe(
+        resolved_ops / "graveyard.jsonl", tail_bytes=max_tail_bytes
+    )
+    diagnostics = tuple(dict(item) for item in failed_holdout_diagnostics)
+
+    cognitive_t = tuple(cognitive)
+    role_t = tuple(role_outcomes)
+    graveyard_t = tuple(graveyard_entries)
+    total = len(cognitive_t) + len(role_t) + len(graveyard_t) + len(diagnostics)
+
+    summary = (
+        f"Harvested {total} records from {resolved_ops.name}: "
+        f"cognitive_traces={len(cognitive_t)}, "
+        f"role_outcomes={len(role_t)}, "
+        f"graveyard_entries={len(graveyard_t)}, "
+        f"failed_holdout_diagnostics={len(diagnostics)}."
+    )
+    return TraceReflectionBundle(
+        repo_root=str(resolved_root),
+        ops_dir=str(resolved_ops),
+        cognitive_traces=cognitive_t,
+        role_outcomes=role_t,
+        graveyard_entries=graveyard_t,
+        failed_holdout_diagnostics=diagnostics,
+        trace_count=total,
+        summary=summary,
+    )
+
+
+def reflect_with_jev(
+    bundle: TraceReflectionBundle,
+    *,
+    artifact_kind: str = "prompt_cell",
+    target_path: str = "",
+    parent_rationale: str = "",
+    live_jev: bool = True,
+    no_jev: bool = False,
+    receipt_ledger_path: Path | str | None = None,
+    timeout_s: float = 5.0,
+) -> JevReflectionResult:
+    """Reflect on harvested traces via hosted Jev API with strict receipt honesty."""
+    default_axis, default_action = _derive_deterministic_axis(bundle)
+
+    if not live_jev or no_jev:
+        rationale = (
+            f"Deterministic reflection (Jev skipped): {bundle.summary} "
+            f"Axis={default_axis}."
+        )
+        return JevReflectionResult(
+            evidence_class="deterministic_fallback",
+            call_id=None,
+            model=None,
+            status="skipped_no_jev",
+            input_tokens=None,
+            output_tokens=None,
+            est_cost_usd=0.0,
+            latency_ms=0.0,
+            rationale=rationale,
+            recommended_axis=default_axis,
+            recommended_action=default_action,
+            raw_answer=None,
+            fallback_reason="jev_disabled_by_flag",
+        )
+
+    ledger = (
+        Path(receipt_ledger_path)
+        if receipt_ledger_path is not None
+        else (Path(bundle.ops_dir) / "jev_receipts.jsonl")
+    )
+
+    state: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "artifact_kind": artifact_kind,
+        "target_path": _normalize_rel_path(target_path),
+        "parent_rationale": parent_rationale,
+        "trace_count": bundle.trace_count,
+        "trace_summary": bundle.summary,
+        "cognitive_trace_sample": list(bundle.cognitive_traces[-5:]),
+        "role_outcome_sample": list(bundle.role_outcomes[-5:]),
+        "graveyard_sample": list(bundle.graveyard_entries[-5:]),
+        "failed_holdout_diagnostics": list(bundle.failed_holdout_diagnostics[-5:]),
+    }
+    questions: list[dict[str, Any]] = [
+        {
+            "id": "recommended_axis",
+            "type": "choice",
+            "criteria": dict(_REFLECTION_AXIS_CRITERIA),
+            "instructions": (
+                "Select the highest-leverage optimization axis for the next mutation "
+                "based on the execution traces and failure diagnostics."
+            ),
+        },
+        {
+            "id": "recommended_action",
+            "type": "choice",
+            "criteria": dict(_REFLECTION_ACTION_CRITERIA),
+            "instructions": "Select the most appropriate minimal mutation action.",
+        },
+    ]
+
+    try:
+        decision = ask_pack(
+            state,
+            questions,
+            emit_receipt=True,
+            caller_scope=_CALLER_SCOPE,
+            receipt_ledger_path=ledger,
+            timeout_s=timeout_s,
+        )
+    except Exception as exc:
+        reason = f"{type(exc).__name__}: {exc}"
+        return JevReflectionResult(
+            evidence_class="deterministic_fallback",
+            call_id=None,
+            model=None,
+            status="error",
+            input_tokens=None,
+            output_tokens=None,
+            est_cost_usd=None,
+            latency_ms=0.0,
+            rationale=f"Deterministic fallback after Jev call error: {reason}",
+            recommended_axis=default_axis,
+            recommended_action=default_action,
+            raw_answer=None,
+            fallback_reason=reason,
+        )
+
+    call_id_raw = getattr(decision, "call_id", None)
+    call_id = str(call_id_raw).strip() if call_id_raw else None
+    status = str(getattr(decision, "status", "unknown"))
+    answered_model = getattr(decision, "answered_model", None)
+    requested_model = getattr(decision, "requested_model", None)
+    model = str(answered_model or requested_model) if (answered_model or requested_model) else None
+    input_tokens = getattr(decision, "input_tokens", None)
+    output_tokens = getattr(decision, "output_tokens", None)
+    latency_ms = float(getattr(decision, "latency_ms", 0.0) or 0.0)
+    raw_answer = getattr(decision, "answer", None)
+
+    est_cost_usd: float | None = None
+    if input_tokens is not None or output_tokens is not None:
+        est_cost_usd = estimate_hosted_jev_cost_usd(input_tokens, output_tokens)
+
+    has_live_receipt = status == "ok" and bool(call_id)
+    evidence_class = (
+        "live_external_receipt" if has_live_receipt else "deterministic_fallback"
+    )
+
+    fallback_reason: str | None = None
+    if not has_live_receipt:
+        fallback_reason = (
+            getattr(decision, "fallback_reason", None)
+            or getattr(decision, "http_error_summary", None)
+            or getattr(decision, "error_code", None)
+            or ("missing_call_id" if status == "ok" else f"jev_status_{status}")
+        )
+
+    rec_axis = _extract_answer_text(raw_answer, "recommended_axis") or default_axis
+    rec_action = _extract_answer_text(raw_answer, "recommended_action") or default_action
+    rec_rationale = _extract_answer_text(raw_answer, "rationale")
+    if rec_rationale:
+        rationale = rec_rationale
+    elif has_live_receipt:
+        rationale = (
+            f"Hosted Jev reflection ({call_id}) recommended axis={rec_axis}, "
+            f"action={rec_action} across {bundle.trace_count} trace records."
+        )
+    else:
+        rationale = (
+            f"Deterministic fallback ({fallback_reason}) recommended "
+            f"axis={rec_axis}, action={rec_action} across {bundle.trace_count} trace records."
+        )
+
+    return JevReflectionResult(
+        evidence_class=evidence_class,
+        call_id=call_id,
+        model=model,
+        status=status,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        est_cost_usd=est_cost_usd,
+        latency_ms=latency_ms,
+        rationale=rationale,
+        recommended_axis=rec_axis,
+        recommended_action=rec_action,
+        raw_answer=raw_answer,
+        fallback_reason=fallback_reason,
+    )
+
+
+def enforce_mutation_firewall(
+    target_path: str,
+    *,
+    before_text: str = "",
+    after_text: str = "",
+    repo_root: Path | str | None = None,
+    ops_dir: Path | str | None = None,
+    rejected_patch_hashes: set[str] | frozenset[str] = frozenset(),
+    max_char_budget: int = DEFAULT_MAX_CHAR_BUDGET,
+) -> FirewallCheckResult:
+    """Enforce privacy, eval-harness, immutable-rail, anti-theater, budget, and dedup checks."""
+    rel_path = _normalize_rel_path(target_path)
+    patch_sha256 = sha256_bytes(after_text.encode("utf-8"))
+    violations: list[str] = []
+
+    privacy_blocked = _is_privacy_protected_path(rel_path)
+    if privacy_blocked:
+        violations.append(f"privacy_protected_path: {rel_path}")
+
+    eval_harness_blocked = _is_eval_harness_path(rel_path)
+    if eval_harness_blocked:
+        violations.append(f"eval_harness_protected_path: {rel_path}")
+
+    rail_blocked = False
+    try:
+        assert_mutation_allowed([rel_path], repo_root=repo_root, ops_dir=ops_dir)
+        check_diff_immutable(
+            rel_path,
+            before_text=before_text,
+            after_text=after_text,
+            repo_root=repo_root,
+            ops_dir=ops_dir,
+        )
+    except ImmutableRailViolation as exc:
+        rail_blocked = True
+        violations.append(f"immutable_rail_violation: {exc}")
+
+    anti_theater_blocked = False
+    if rel_path.endswith(".py"):
+        try:
+            guard_mod = importlib.import_module("scripts.anti_theater_guard")
+            findings = guard_mod.scan_source(after_text, rel_path=rel_path)
+        except Exception as exc:
+            anti_theater_blocked = True
+            violations.append(
+                f"anti_theater_guard_unavailable: {type(exc).__name__}: {exc}"
+            )
+        else:
+            if findings:
+                anti_theater_blocked = True
+                for item in findings:
+                    rule = item.get("rule", "anti_theater")
+                    line = item.get("line", 0)
+                    msg = item.get("message", "finding detected")
+                    violations.append(f"anti_theater:{rule}:L{line}: {msg}")
+
+    char_budget_exceeded = len(after_text) > max_char_budget
+    if char_budget_exceeded:
+        violations.append(
+            f"char_budget_exceeded: {len(after_text)} > {max_char_budget}"
+        )
+
+    duplicate_rejected = patch_sha256 in rejected_patch_hashes
+    if duplicate_rejected:
+        violations.append(f"duplicate_rejected_patch_sha256: {patch_sha256}")
+
+    allowed = not (
+        rail_blocked
+        or privacy_blocked
+        or eval_harness_blocked
+        or anti_theater_blocked
+        or char_budget_exceeded
+        or duplicate_rejected
+    )
+    return FirewallCheckResult(
+        allowed=allowed,
+        target_path=rel_path,
+        violations=tuple(violations),
+        rail_blocked=rail_blocked,
+        privacy_blocked=privacy_blocked,
+        eval_harness_blocked=eval_harness_blocked,
+        anti_theater_blocked=anti_theater_blocked,
+        char_budget_exceeded=char_budget_exceeded,
+        duplicate_rejected=duplicate_rejected,
+        patch_sha256=patch_sha256,
+    )
+
+
+def _synthesize_minimal_mutation(
+    artifact_kind: str,
+    before_text: str,
+    reflection: JevReflectionResult,
+) -> str:
+    axis = reflection.recommended_axis.strip() or "clarity"
+    action = reflection.recommended_action.strip() or "clarify_instructions"
+    base = before_text.rstrip("\n")
+
+    if artifact_kind == "pcp_overlay":
+        snippet = (
+            f"## Pareto Overlay ({axis})\n"
+            f"- Action: {action}\n"
+            f"- Evidence: {reflection.evidence_class}"
+        )
+        return f"{base}\n\n{snippet}\n" if base else f"{snippet}\n"
+
+    if artifact_kind == "prompt_cell":
+        bullet = f"- [{axis}] {action}"
+        return f"{base}\n{bullet}\n" if base else f"{bullet}\n"
+
+    # smartscript_param
+    if before_text.strip():
+        try:
+            parsed = json.loads(before_text)
+        except (json.JSONDecodeError, ValueError):
+            parsed = None
+        if isinstance(parsed, dict):
+            updated = dict(parsed)
+            updated["pareto_guidance"] = {
+                "axis": axis,
+                "action": action,
+                "evidence_class": reflection.evidence_class,
+            }
+            return json.dumps(updated, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    comment = f"# pareto_guidance: axis={axis} action={action}"
+    return f"{base}\n{comment}\n" if base else f"{comment}\n"
+
+
+def propose_reflective_mutation(
+    bundle: TraceReflectionBundle,
+    *,
+    artifact_kind: str,
+    target_path: str,
+    before_text: str = "",
+    after_text: str | None = None,
+    parent_id: str | None = None,
+    parent_rationale: str = "",
+    live_jev: bool = True,
+    no_jev: bool = False,
+    rejected_patch_hashes: set[str] | frozenset[str] = frozenset(),
+    max_char_budget: int = DEFAULT_MAX_CHAR_BUDGET,
+    repo_root: Path | str | None = None,
+    ops_dir: Path | str | None = None,
+    receipt_ledger_path: Path | str | None = None,
+    metadata: Mapping[str, Any] | None = None,
+) -> MutationProposalRecord:
+    """Reflect on traces, synthesize (or accept) a mutation, and enforce the firewall."""
+    if artifact_kind not in VALID_ARTIFACT_KINDS:
+        raise ValueError(
+            f"Invalid artifact_kind {artifact_kind!r}; expected one of {VALID_ARTIFACT_KINDS}"
+        )
+
+    rel_path = _normalize_rel_path(target_path)
+    reflection = reflect_with_jev(
+        bundle,
+        artifact_kind=artifact_kind,
+        target_path=rel_path,
+        parent_rationale=parent_rationale,
+        live_jev=live_jev,
+        no_jev=no_jev,
+        receipt_ledger_path=receipt_ledger_path,
+    )
+
+    candidate_text = (
+        _synthesize_minimal_mutation(artifact_kind, before_text, reflection)
+        if after_text is None
+        else after_text
+    )
+
+    firewall = enforce_mutation_firewall(
+        rel_path,
+        before_text=before_text,
+        after_text=candidate_text,
+        repo_root=repo_root if repo_root is not None else bundle.repo_root,
+        ops_dir=ops_dir if ops_dir is not None else bundle.ops_dir,
+        rejected_patch_hashes=rejected_patch_hashes,
+        max_char_budget=max_char_budget,
+    )
+
+    patch_sha256 = firewall.patch_sha256
+    created_utc = utc_now_iso()
+    proposal_digest = sha256_canonical_json(
+        {
+            "artifact_kind": artifact_kind,
+            "target_path": rel_path,
+            "parent_id": parent_id,
+            "patch_sha256": patch_sha256,
+            "created_utc": created_utc,
+        }
+    )
+    proposal_id = f"prop-{proposal_digest[:16]}"
+
+    return MutationProposalRecord(
+        proposal_id=proposal_id,
+        artifact_kind=artifact_kind,
+        target_path=rel_path,
+        parent_id=parent_id,
+        before_text=before_text,
+        after_text=candidate_text,
+        patch_sha256=patch_sha256,
+        char_budget_delta=len(candidate_text) - len(before_text),
+        rationale=reflection.rationale,
+        reflection=reflection,
+        firewall=firewall,
+        created_utc=created_utc,
+        metadata=dict(metadata) if metadata is not None else {},
+    )

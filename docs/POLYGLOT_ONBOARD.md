@@ -1,6 +1,6 @@
-# Cold Polyglot Onboarding
+# Cold Polyglot Onboarding (`v3.6.0`)
 
-This document describes the **Cold Polyglot Onboarding** pipeline (`fractalpus/polyglot_onboard.py` and `scripts/repo_profiler.py`).
+This document describes the **Cold Polyglot Onboarding** pipeline (`fractalpus/polyglot_onboard.py` and `scripts/repo_profiler.py`), powering `fractalpus init --auto` (`<5s` Amdahl Contention Scan, Auto-Transmission default-ON, `#unlimited` default parallelism, and zero-Rust Ghost Hands readiness).
 
 ## 1. Supported Stacks
 

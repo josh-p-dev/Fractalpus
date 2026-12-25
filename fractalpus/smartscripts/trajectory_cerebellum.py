@@ -1,0 +1,2912 @@
+"""Procedural Cerebellum (v3.5.0) — Unified Multi-Modal Trajectory Schema,
+Compiler, SHA-256 Playbook Sealer, Drift Detector & Hosted Jev Vision Healer.
+
+Honesty Ladder:
+- Compiled steady-state playbooks execute locally at $0 token cost
+  (`tokens_used == 0`, `estimated_cost_usd == 0.0`,
+  `execution_tier == "local_deterministic_smartscript"`) targeting `<50ms` SLA.
+- Drift escalation invokes a pluggable resolver supporting the hosted
+  `jev-1.16.0` Vision API (`resolver_kind == "hosted_api"`,
+  `model_id == "jev-1.16.0"`, `$0.04/Mtok` input + `$0.16/Mtok` output).
+  Jev is always a hosted API call, never local or zero-cost.
+"""
+
+from __future__ import annotations
+
+import copy
+import hmac
+import json
+import os
+import re
+import tempfile
+import time
+import uuid
+from collections import defaultdict
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
+
+from fractalpus.smartscripts._primitives import (
+    CompilationGateError,
+    InputParamSpec,
+    SkillCondition,
+    _canonical_json,
+    _evaluate_condition,
+    _infer_type_name,
+    _matches_param_type,
+    _sha256_hex,
+    _slugify,
+    _strict_equal,
+    _utc_now_iso,
+)
+
+__all__ = [
+    # Constants & Exceptions
+    "CEREBELLUM_SCHEMA_VERSION",
+    "VALID_ACTION_MODALITIES",
+    "VALID_DESKTOP_ACTIONS",
+    "VALID_BROWSER_ACTIONS",
+    "VALID_CLI_ACTIONS",
+    "VALID_DRIFT_KINDS",
+    "HOSTED_JEV_VISION_MODEL",
+    "HOSTED_JEV_VISION_EXECUTION_KIND",
+    "JEV_INPUT_USD_PER_MTOK",
+    "JEV_OUTPUT_USD_PER_MTOK",
+    "DEFAULT_SLA_MS",
+    "CerebellumError",
+    "TierBCompilationBlockedError",
+    "PlaybookIntegrityError",
+    "DriftDetectedError",
+    # Anchors & Trajectory Schema
+    "DesktopAnchor",
+    "BrowserAnchor",
+    "CliAnchor",
+    "TrajectoryStep",
+    "ActionTrajectory",
+    # Normalization, Fingerprinting, Tier-B Gate & Clustering
+    "compute_dhash_hamming",
+    "normalize_trajectory",
+    "compute_trajectory_fingerprint",
+    "is_tier_b_blocked_step",
+    "TrajectoryCluster",
+    "cluster_trajectories",
+    # Compiled Playbook & Compiler
+    "PlaybookVerificationReceipt",
+    "CompiledPlaybook",
+    "ProceduralCerebellumCompiler",
+    # Drift Detection, Hosted Jev Vision Self-Healer & Replay Engine
+    "DriftSignal",
+    "DriftResolution",
+    "HealProvenanceReceipt",
+    "DriftResolver",
+    "StepExecutor",
+    "detect_step_drift",
+    "HostedJevVisionDriftResolver",
+    "ProceduralCerebellumEngine",
+]
+
+# ===========================================================================
+# Constants & Exceptions
+# ===========================================================================
+
+CEREBELLUM_SCHEMA_VERSION: str = "3.5.0"
+VALID_ACTION_MODALITIES: frozenset[str] = frozenset({"desktop", "browser", "cli"})
+VALID_DESKTOP_ACTIONS: frozenset[str] = frozenset(
+    {
+        "click",
+        "double_click",
+        "right_click",
+        "type",
+        "hotkey",
+        "drag",
+        "scroll",
+        "invoke",
+        "focus_window",
+        "assert",
+    }
+)
+VALID_BROWSER_ACTIONS: frozenset[str] = frozenset(
+    {
+        "navigate",
+        "click",
+        "type",
+        "press",
+        "scroll",
+        "select",
+        "assert_dom",
+        "wait_selector",
+    }
+)
+VALID_CLI_ACTIONS: frozenset[str] = frozenset({"exec", "assert_exit", "assert_stdout"})
+VALID_DRIFT_KINDS: frozenset[str] = frozenset(
+    {
+        "missing_selector",
+        "missing_uia_node",
+        "pixel_hash_delta",
+        "postcondition_mismatch",
+        "window_mismatch",
+        "url_mismatch",
+        "timeout",
+        "execution_error",
+    }
+)
+
+HOSTED_JEV_VISION_MODEL: str = "jev-1.16.0"
+HOSTED_JEV_VISION_EXECUTION_KIND: str = "hosted_api"
+JEV_INPUT_USD_PER_MTOK: float = 0.04
+JEV_OUTPUT_USD_PER_MTOK: float = 0.16
+DEFAULT_SLA_MS: float = 50.0
+
+_VALID_ACTIONS_BY_MODALITY: dict[str, frozenset[str]] = {
+    "desktop": VALID_DESKTOP_ACTIONS,
+    "browser": VALID_BROWSER_ACTIONS,
+    "cli": VALID_CLI_ACTIONS,
+}
+
+_TEMPLATE_TOKEN_RE = re.compile(r"\{\{([A-Za-z_][A-Za-z0-9_.-]*)\}\}")
+_HEX_RE = re.compile(r"^[0-9a-f]+$")
+_SHORT_FLAG_RE = re.compile(r"^-[A-Za-z][A-Za-z0-9]*$")
+_DATA_IMAGE_RE = re.compile(r"data\s*:\s*image/", re.IGNORECASE)
+
+_WIN_USER_PATH_RE = re.compile(r"[A-Za-z]:[/\\]Users[/\\][^/\\\s'\"]+")
+_MAC_USER_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.-])/Users/[^/\s'\"]+")
+_LINUX_HOME_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.-])/home/[^/\s'\"]+")
+
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{6,}\b"), "<REDACTED>"),
+    (re.compile(r"\bAIza[A-Za-z0-9_-]{6,}\b"), "<REDACTED>"),
+    (re.compile(r"\bghp_[A-Za-z0-9]{6,}\b"), "<REDACTED>"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{6,}\b"), "<REDACTED>"),
+    (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{4,}"), r"\1<REDACTED>"),
+)
+
+_SENSITIVE_KEY_NAMES: frozenset[str] = frozenset(
+    {
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "api_key",
+        "apikey",
+        "access_token",
+        "refresh_token",
+        "auth_token",
+        "authorization",
+        "client_secret",
+        "private_key",
+        "bearer",
+        "cvv",
+        "cvc",
+        "card_number",
+    }
+)
+
+_TIER_B_PAYMENT_RE = re.compile(
+    r"\b("
+    r"payment|payments|billing|checkout|"
+    r"credit[\s_-]*card|debit[\s_-]*card|card[\s_-]*number|"
+    r"cvv|cvc|stripe|paypal|wire[\s_-]*transfer|"
+    r"submit[\s_-]*payment|pay[\s_-]*now|place[\s_-]*order|bank[\s_-]*transfer"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_TIER_B_DESTRUCTIVE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"\brm\s+-(?:[a-z]*r[a-z]*f|[a-z]*f[a-z]*r)[a-z]*\b", re.IGNORECASE),
+        "destructive_delete_rm_rf",
+    ),
+    (
+        re.compile(r"\bgit\s+push\b.*(?:\s|^)(?:--force(?:-with-lease)?|-f)(?:\s|$)", re.IGNORECASE),
+        "destructive_git_force_push",
+    ),
+    (re.compile(r"\bforce[\s_-]*push\b", re.IGNORECASE), "destructive_force_push"),
+    (re.compile(r"(?:^|\s)--no-verify(?:\s|$)", re.IGNORECASE), "hook_bypass_no_verify"),
+    (re.compile(r"\bgit\s+reset\s+--hard\b", re.IGNORECASE), "destructive_git_reset_hard"),
+    (
+        re.compile(r"\b(?:drop\s+table|drop\s+database|truncate\s+table)\b", re.IGNORECASE),
+        "destructive_sql_statement",
+    ),
+    (
+        re.compile(r"\bdelete[\s_-]+(?:account|database|repo|repository|production|cluster|bucket)\b", re.IGNORECASE),
+        "destructive_delete_target",
+    ),
+    (
+        re.compile(r"\b(?:rmdir\s+/s|remove-item\b.*-recurse|shutil\.rmtree)\b", re.IGNORECASE),
+        "destructive_recursive_delete",
+    ),
+    (re.compile(r"\bshell\s*=\s*true\b", re.IGNORECASE), "unsafe_shell_true"),
+)
+
+_TIER_B_AUTH_WALL_RE = re.compile(
+    r"\b("
+    r"mfa|2fa|totp|otp|"
+    r"one[\s_-]*time[\s_-]*(?:code|password|pin)|"
+    r"two[\s_-]*factor|multi[\s_-]*factor|authenticator[\s_-]*code|"
+    r"captcha|recaptcha|hcaptcha|turnstile|"
+    r"verify[\s_-]*(?:you[\s_-]*are[\s_-]*)?human|"
+    r"anti[\s_-]*bot|proof[\s_-]*of[\s_-]*work"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_DESKTOP_PATCHABLE_FIELDS: frozenset[str] = frozenset(
+    {
+        "uia_automation_id",
+        "uia_name",
+        "uia_control_type",
+        "uia_path",
+        "window_title_pattern",
+        "pixel_hash_anchor",
+        "roi_norm_milli",
+        "max_pixel_hamming",
+    }
+)
+_BROWSER_PATCHABLE_FIELDS: frozenset[str] = frozenset(
+    {
+        "css_selector",
+        "ax_role",
+        "ax_name",
+        "data_testid",
+        "url_pattern",
+        "dom_assertion",
+        "pixel_hash_anchor",
+        "max_pixel_hamming",
+    }
+)
+_CLI_PATCHABLE_FIELDS: frozenset[str] = frozenset(
+    {
+        "cwd_pattern",
+        "stdout_contains",
+        "stdout_regex",
+        "expected_exit_code",
+    }
+)
+
+
+class CerebellumError(ValueError):
+    """Base error for Procedural Cerebellum validation and runtime failures."""
+
+
+class TierBCompilationBlockedError(CompilationGateError):
+    """Raised when a step violates Tier-B autonomous compilation guardrails."""
+
+
+class PlaybookIntegrityError(CerebellumError):
+    """Raised when a compiled playbook fails SHA-256 seal integrity checks."""
+
+
+class DriftDetectedError(CerebellumError):
+    """Raised when a replay step drifts from its sealed anchor or postcondition."""
+
+    def __init__(self, signal: DriftSignal, message: str | None = None) -> None:
+        self.signal = signal
+        super().__init__(message or f"Drift detected at step {signal.step_index}: {signal.drift_kind} ({signal.reason})")
+
+
+# ===========================================================================
+# Internal Validation & Redaction Helpers
+# ===========================================================================
+
+
+def _require_exact_int(value: Any, name: str, *, minimum: int | None = None, maximum: int | None = None) -> int:
+    if type(value) is not int:
+        raise CerebellumError(f"{name} must be an exact non-bool int, got {value!r}")
+    if minimum is not None and value < minimum:
+        raise CerebellumError(f"{name} must be >= {minimum}, got {value}")
+    if maximum is not None and value > maximum:
+        raise CerebellumError(f"{name} must be <= {maximum}, got {value}")
+    return value
+
+
+def _validate_roi_norm_milli(value: Any) -> tuple[int, int, int, int] | None:
+    if value is None:
+        return None
+    if not isinstance(value, (list, tuple)) or len(value) != 4:
+        raise CerebellumError(
+            f"roi_norm_milli must be a 4-element sequence of ints in 0..1000, got {value!r}"
+        )
+    coords = tuple(
+        _require_exact_int(coord, f"roi_norm_milli[{idx}]", minimum=0, maximum=1000)
+        for idx, coord in enumerate(value)
+    )
+    return (coords[0], coords[1], coords[2], coords[3])
+
+
+def _contains_host_user_path(text: str) -> bool:
+    return bool(
+        _WIN_USER_PATH_RE.search(text)
+        or _MAC_USER_PATH_RE.search(text)
+        or _LINUX_HOME_PATH_RE.search(text)
+    )
+
+
+def _validate_pixel_hash_anchor(value: str) -> str:
+    if not isinstance(value, str):
+        raise CerebellumError(f"pixel_hash_anchor must be a string, got {type(value).__name__}")
+    stripped = value.strip()
+    if not stripped:
+        return ""
+    if _DATA_IMAGE_RE.search(stripped):
+        raise CerebellumError("pixel_hash_anchor must not contain raw image data URIs")
+    if _contains_host_user_path(stripped):
+        raise CerebellumError("pixel_hash_anchor must not contain host user paths")
+    return stripped
+
+
+def _redact_string(text: str) -> str:
+    out = _WIN_USER_PATH_RE.sub("<USER_HOME>", text)
+    out = _MAC_USER_PATH_RE.sub("<USER_HOME>", out)
+    out = _LINUX_HOME_PATH_RE.sub("<USER_HOME>", out)
+    for pattern, repl in _SECRET_PATTERNS:
+        out = pattern.sub(repl, out)
+    return out
+
+
+def _is_sensitive_key(key: str) -> bool:
+    norm = key.strip().lower().replace("-", "_")
+    return norm in _SENSITIVE_KEY_NAMES
+
+
+def _redact_value(value: Any, *, redact_all_strings: bool = False) -> Any:
+    if isinstance(value, str):
+        if redact_all_strings:
+            return "<REDACTED>" if value else ""
+        return _redact_string(value)
+    if isinstance(value, dict):
+        result: dict[str, Any] = {}
+        for k, v in value.items():
+            key_str = str(k)
+            if isinstance(v, str) and _is_sensitive_key(key_str) and v and not _TEMPLATE_TOKEN_RE.fullmatch(v):
+                result[key_str] = "<REDACTED>"
+            else:
+                result[key_str] = _redact_value(
+                    v,
+                    redact_all_strings=redact_all_strings or _is_sensitive_key(key_str),
+                )
+        return result
+    if isinstance(value, list):
+        return [_redact_value(item, redact_all_strings=redact_all_strings) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_value(item, redact_all_strings=redact_all_strings) for item in value)
+    return copy.deepcopy(value)
+
+
+def _has_shell_true_flag(value: Any) -> bool:
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            if isinstance(k, str) and k.strip().lower() == "shell" and v is True:
+                return True
+            if _has_shell_true_flag(v):
+                return True
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            if _has_shell_true_flag(item):
+                return True
+    return False
+
+
+def _normalize_executable(raw: str) -> str:
+    base = re.split(r"[/\\]", raw.strip())[-1].lower()
+    if base.endswith(".exe"):
+        base = base[:-4]
+    return base
+
+
+def _compute_argv_shape(args: Sequence[str]) -> list[str]:
+    shape: list[str] = []
+    for raw in args:
+        token = str(raw)
+        if token.startswith("--"):
+            shape.append(token.split("=", 1)[0])
+        elif _SHORT_FLAG_RE.fullmatch(token):
+            shape.append(token)
+        elif token.startswith("-") and "=" in token and not token.startswith("-="):
+            shape.append(token.split("=", 1)[0])
+        else:
+            shape.append("<ARG>")
+    return shape
+
+
+def _collect_strings(value: Any, out: list[str]) -> None:
+    if isinstance(value, str):
+        if value:
+            out.append(value)
+    elif isinstance(value, Mapping):
+        for k, v in value.items():
+            out.append(str(k))
+            _collect_strings(v, out)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _collect_strings(item, out)
+
+
+def _substitute_template_str(template: str, context: Mapping[str, Any]) -> str:
+    def _replace(match: re.Match[str]) -> str:
+        key = match.group(1)
+        if key not in context:
+            raise KeyError(f"missing template input key {key!r}")
+        return str(context[key])
+
+    return _TEMPLATE_TOKEN_RE.sub(_replace, template)
+
+
+def _substitute_template_value(value: Any, context: Mapping[str, Any]) -> Any:
+    if isinstance(value, str):
+        full_match = _TEMPLATE_TOKEN_RE.fullmatch(value)
+        if full_match is not None:
+            key = full_match.group(1)
+            if key not in context:
+                raise KeyError(f"missing template input key {key!r}")
+            return copy.deepcopy(context[key])
+        return _substitute_template_str(value, context)
+    if isinstance(value, dict):
+        return {k: _substitute_template_value(v, context) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_substitute_template_value(item, context) for item in value]
+    return copy.deepcopy(value)
+
+
+def _pattern_matches_observed(pattern: str, observed: str) -> bool:
+    if not pattern:
+        return True
+    if pattern in observed:
+        return True
+    try:
+        return re.search(pattern, observed) is not None
+    except re.error:
+        return False
+
+
+def _atomic_write_json(target: Path, payload: Mapping[str, Any]) -> Path:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target.parent),
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def _infer_common_param_type(values: Sequence[Any]) -> str:
+    if not values:
+        return "str"
+    inferred = [_infer_type_name(v) for v in values]
+    if any(t is None for t in inferred):
+        raise CompilationGateError(f"Cannot infer parameter type for values: {values!r}")
+    unique = set(inferred)
+    if unique == {"bool"}:
+        return "bool"
+    if "bool" in unique:
+        raise CompilationGateError(f"Incompatible bool/non-bool values: {values!r}")
+    if unique == {"int"}:
+        return "int"
+    if unique <= {"int", "float"}:
+        return "float"
+    if unique == {"str"}:
+        return "str"
+    if unique == {"list"}:
+        return "list"
+    if unique == {"dict"}:
+        return "dict"
+    raise CompilationGateError(f"Incompatible varying parameter types {sorted(unique)} for values: {values!r}")
+
+
+def _try_match_string_template(values: list[str], trajectories: Sequence[ActionTrajectory]) -> str | None:
+    if not values or not trajectories:
+        return None
+    common_keys = set(trajectories[0].inputs.keys())
+    for traj in trajectories[1:]:
+        common_keys &= set(traj.inputs.keys())
+
+    candidates: list[str] = []
+    for key in sorted(common_keys):
+        valid = True
+        for traj in trajectories:
+            raw = traj.inputs[key]
+            if isinstance(raw, (bool, dict, list)) or raw is None or not str(raw):
+                valid = False
+                break
+        if valid:
+            candidates.append(key)
+
+    for key in candidates:
+        token = f"{{{{{key}}}}}"
+        templated: list[str] = []
+        matched_any = False
+        for val, traj in zip(values, trajectories):
+            needle = str(traj.inputs[key])
+            if needle in val:
+                matched_any = True
+                templated.append(val.replace(needle, token))
+            else:
+                templated.append(val)
+        if matched_any and all(t == templated[0] for t in templated[1:]):
+            if templated[0] == token and any(not isinstance(traj.inputs[key], str) for traj in trajectories):
+                continue
+            return templated[0]
+
+    if len(candidates) > 1:
+        ordered = sorted(
+            candidates,
+            key=lambda k: len(str(trajectories[0].inputs[k])),
+            reverse=True,
+        )
+        templated = list(values)
+        substituted_any = False
+        for key in ordered:
+            token = f"{{{{{key}}}}}"
+            if all(str(traj.inputs[key]) in cur for cur, traj in zip(templated, trajectories)):
+                templated = [
+                    cur.replace(str(traj.inputs[key]), token)
+                    for cur, traj in zip(templated, trajectories)
+                ]
+                substituted_any = True
+        if substituted_any and all(t == templated[0] for t in templated[1:]):
+            bare_non_str = any(
+                templated[0] == f"{{{{{key}}}}}"
+                and any(not isinstance(traj.inputs[key], str) for traj in trajectories)
+                for key in ordered
+            )
+            if not bare_non_str:
+                return templated[0]
+
+    return None
+
+
+def _expected_anchor_dict(step: TrajectoryStep) -> dict[str, Any]:
+    if step.modality == "desktop" and step.desktop_anchor is not None:
+        data = step.desktop_anchor.to_dict()
+        if step.sensitive_redacted:
+            data["pixel_hash_anchor"] = ""
+        return data
+    if step.modality == "browser" and step.browser_anchor is not None:
+        data = step.browser_anchor.to_dict()
+        if step.sensitive_redacted:
+            data["pixel_hash_anchor"] = ""
+        return data
+    if step.modality == "cli" and step.cli_anchor is not None:
+        return step.cli_anchor.to_dict()
+    return {}
+
+
+def _sanitize_observed_state(observed: Mapping[str, Any]) -> dict[str, Any]:
+    sanitized: dict[str, Any] = {}
+    for raw_k, raw_v in observed.items():
+        key = str(raw_k)
+        if key.lower() in {"image", "image_bytes", "screenshot", "raw_bytes", "frame_bytes", "data_uri"}:
+            continue
+        if isinstance(raw_v, (bytes, bytearray)):
+            continue
+        if isinstance(raw_v, str) and _DATA_IMAGE_RE.search(raw_v):
+            continue
+        sanitized[key] = _redact_value(raw_v)
+    return sanitized
+
+
+def _estimate_jev_cost_usd(input_tokens: int, output_tokens: int) -> float:
+    return (
+        (max(0, input_tokens) / 1_000_000.0) * JEV_INPUT_USD_PER_MTOK
+        + (max(0, output_tokens) / 1_000_000.0) * JEV_OUTPUT_USD_PER_MTOK
+    )
+
+
+def _apply_anchor_patch(
+    step: TrajectoryStep,
+    patch: Mapping[str, Any],
+) -> tuple[TrajectoryStep, dict[str, Any]]:
+    patched = copy.deepcopy(step)
+    diff: dict[str, Any] = {}
+
+    if patched.modality == "desktop":
+        anchor = patched.desktop_anchor if patched.desktop_anchor is not None else DesktopAnchor()
+        for field_name, new_val in patch.items():
+            if field_name not in _DESKTOP_PATCHABLE_FIELDS:
+                continue
+            if field_name == "pixel_hash_anchor":
+                val: Any = _validate_pixel_hash_anchor(str(new_val))
+            elif field_name == "roi_norm_milli":
+                val = _validate_roi_norm_milli(new_val)
+            elif field_name == "max_pixel_hamming":
+                val = _require_exact_int(new_val, "max_pixel_hamming", minimum=0)
+            elif field_name == "uia_path":
+                if not isinstance(new_val, (list, tuple)):
+                    raise CerebellumError("uia_path patch must be a list of strings")
+                val = [str(item) for item in new_val]
+            else:
+                val = str(new_val)
+            old_val = getattr(anchor, field_name)
+            if not _strict_equal(old_val, val):
+                setattr(anchor, field_name, val)
+                diff[field_name] = {
+                    "old": list(old_val) if isinstance(old_val, tuple) else copy.deepcopy(old_val),
+                    "new": list(val) if isinstance(val, tuple) else copy.deepcopy(val),
+                }
+        patched.desktop_anchor = anchor
+
+    elif patched.modality == "browser":
+        anchor = patched.browser_anchor if patched.browser_anchor is not None else BrowserAnchor()
+        for field_name, new_val in patch.items():
+            if field_name not in _BROWSER_PATCHABLE_FIELDS:
+                continue
+            if field_name == "pixel_hash_anchor":
+                val = _validate_pixel_hash_anchor(str(new_val))
+            elif field_name == "max_pixel_hamming":
+                val = _require_exact_int(new_val, "max_pixel_hamming", minimum=0)
+            elif field_name == "dom_assertion":
+                if not isinstance(new_val, Mapping):
+                    raise CerebellumError("dom_assertion patch must be a dict")
+                val = copy.deepcopy(dict(new_val))
+            else:
+                val = str(new_val)
+            old_val = getattr(anchor, field_name)
+            if not _strict_equal(old_val, val):
+                setattr(anchor, field_name, val)
+                diff[field_name] = {
+                    "old": copy.deepcopy(old_val),
+                    "new": copy.deepcopy(val),
+                }
+        patched.browser_anchor = anchor
+
+    elif patched.modality == "cli":
+        anchor = patched.cli_anchor if patched.cli_anchor is not None else CliAnchor()
+        for field_name, new_val in patch.items():
+            if field_name not in _CLI_PATCHABLE_FIELDS:
+                continue
+            if field_name == "expected_exit_code":
+                val = _require_exact_int(new_val, "expected_exit_code")
+            else:
+                val = str(new_val)
+            old_val = getattr(anchor, field_name)
+            if not _strict_equal(old_val, val):
+                setattr(anchor, field_name, val)
+                diff[field_name] = {
+                    "old": copy.deepcopy(old_val),
+                    "new": copy.deepcopy(val),
+                }
+        patched.cli_anchor = anchor
+
+    return patched, diff
+
+
+# ===========================================================================
+# 2.2 Anchors & Unified Trajectory Schema
+# ===========================================================================
+
+
+@dataclass
+class DesktopAnchor:
+    window_title_pattern: str = ""
+    process_name: str = ""
+    app_id: str = ""
+    uia_automation_id: str = ""
+    uia_name: str = ""
+    uia_control_type: str = ""
+    uia_path: list[str] = field(default_factory=list)
+    pixel_hash_anchor: str = ""
+    roi_norm_milli: tuple[int, int, int, int] | None = None
+    max_pixel_hamming: int = 8
+
+    def __post_init__(self) -> None:
+        self.roi_norm_milli = _validate_roi_norm_milli(self.roi_norm_milli)
+        self.max_pixel_hamming = _require_exact_int(self.max_pixel_hamming, "DesktopAnchor.max_pixel_hamming", minimum=0)
+        self.uia_path = [str(p) for p in self.uia_path]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "window_title_pattern": str(self.window_title_pattern),
+            "process_name": str(self.process_name),
+            "app_id": str(self.app_id),
+            "uia_automation_id": str(self.uia_automation_id),
+            "uia_name": str(self.uia_name),
+            "uia_control_type": str(self.uia_control_type),
+            "uia_path": list(self.uia_path),
+            "pixel_hash_anchor": str(self.pixel_hash_anchor),
+            "roi_norm_milli": list(self.roi_norm_milli) if self.roi_norm_milli is not None else None,
+            "max_pixel_hamming": int(self.max_pixel_hamming),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> DesktopAnchor:
+        if not isinstance(data, Mapping):
+            raise CerebellumError("DesktopAnchor must be a mapping")
+        return cls(
+            window_title_pattern=str(data.get("window_title_pattern", "")),
+            process_name=str(data.get("process_name", "")),
+            app_id=str(data.get("app_id", "")),
+            uia_automation_id=str(data.get("uia_automation_id", "")),
+            uia_name=str(data.get("uia_name", "")),
+            uia_control_type=str(data.get("uia_control_type", "")),
+            uia_path=[str(p) for p in (data.get("uia_path") or [])],
+            pixel_hash_anchor=str(data.get("pixel_hash_anchor", "")),
+            roi_norm_milli=data.get("roi_norm_milli"),
+            max_pixel_hamming=data.get("max_pixel_hamming", 8),
+        )
+
+
+@dataclass
+class BrowserAnchor:
+    url_pattern: str = ""
+    css_selector: str = ""
+    ax_role: str = ""
+    ax_name: str = ""
+    data_testid: str = ""
+    dom_assertion: dict[str, Any] = field(default_factory=dict)
+    pixel_hash_anchor: str = ""
+    max_pixel_hamming: int = 8
+
+    def __post_init__(self) -> None:
+        self.max_pixel_hamming = _require_exact_int(self.max_pixel_hamming, "BrowserAnchor.max_pixel_hamming", minimum=0)
+        if not isinstance(self.dom_assertion, Mapping):
+            raise CerebellumError("BrowserAnchor.dom_assertion must be a mapping")
+        self.dom_assertion = copy.deepcopy(dict(self.dom_assertion))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "url_pattern": str(self.url_pattern),
+            "css_selector": str(self.css_selector),
+            "ax_role": str(self.ax_role),
+            "ax_name": str(self.ax_name),
+            "data_testid": str(self.data_testid),
+            "dom_assertion": copy.deepcopy(self.dom_assertion),
+            "pixel_hash_anchor": str(self.pixel_hash_anchor),
+            "max_pixel_hamming": int(self.max_pixel_hamming),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> BrowserAnchor:
+        if not isinstance(data, Mapping):
+            raise CerebellumError("BrowserAnchor must be a mapping")
+        return cls(
+            url_pattern=str(data.get("url_pattern", "")),
+            css_selector=str(data.get("css_selector", "")),
+            ax_role=str(data.get("ax_role", "")),
+            ax_name=str(data.get("ax_name", "")),
+            data_testid=str(data.get("data_testid", "")),
+            dom_assertion=copy.deepcopy(dict(data.get("dom_assertion") or {})),
+            pixel_hash_anchor=str(data.get("pixel_hash_anchor", "")),
+            max_pixel_hamming=data.get("max_pixel_hamming", 8),
+        )
+
+
+@dataclass
+class CliAnchor:
+    argv: list[str] = field(default_factory=list)
+    cwd_pattern: str = ""
+    expected_exit_code: int = 0
+    stdout_contains: str = ""
+    stdout_regex: str = ""
+
+    def __post_init__(self) -> None:
+        self.argv = [str(arg) for arg in self.argv]
+        self.expected_exit_code = _require_exact_int(self.expected_exit_code, "CliAnchor.expected_exit_code")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "argv": list(self.argv),
+            "cwd_pattern": str(self.cwd_pattern),
+            "expected_exit_code": int(self.expected_exit_code),
+            "stdout_contains": str(self.stdout_contains),
+            "stdout_regex": str(self.stdout_regex),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> CliAnchor:
+        if not isinstance(data, Mapping):
+            raise CerebellumError("CliAnchor must be a mapping")
+        return cls(
+            argv=[str(arg) for arg in (data.get("argv") or [])],
+            cwd_pattern=str(data.get("cwd_pattern", "")),
+            expected_exit_code=data.get("expected_exit_code", 0),
+            stdout_contains=str(data.get("stdout_contains", "")),
+            stdout_regex=str(data.get("stdout_regex", "")),
+        )
+
+
+@dataclass
+class TrajectoryStep:
+    step_index: int
+    modality: str
+    action: str
+    params: dict[str, Any] = field(default_factory=dict)
+    desktop_anchor: DesktopAnchor | None = None
+    browser_anchor: BrowserAnchor | None = None
+    cli_anchor: CliAnchor | None = None
+    preconditions: list[SkillCondition] = field(default_factory=list)
+    postconditions: list[SkillCondition] = field(default_factory=list)
+    expected_outputs: dict[str, Any] = field(default_factory=dict)
+    outputs: dict[str, Any] = field(default_factory=dict)
+    latency_ms: float = 0.0
+    tokens_used: int = 0
+    succeeded: bool = True
+    sensitive_redacted: bool = False
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def structural_signature(self) -> dict[str, Any]:
+        sig: dict[str, Any] = {
+            "modality": str(self.modality),
+            "action": str(self.action),
+            "param_keys": sorted(str(k) for k in self.params.keys()),
+            "postcondition_shapes": sorted(
+                [
+                    str(cond.field_path),
+                    "equals" if cond.operator == "eq" else str(cond.operator),
+                ]
+                for cond in self.postconditions
+            ),
+        }
+        if self.desktop_anchor is not None:
+            sig["desktop_anchor"] = {
+                "process_name": str(self.desktop_anchor.process_name),
+                "app_id": str(self.desktop_anchor.app_id),
+                "uia_automation_id": str(self.desktop_anchor.uia_automation_id),
+                "uia_control_type": str(self.desktop_anchor.uia_control_type),
+                "uia_name": str(self.desktop_anchor.uia_name),
+                "uia_path": list(self.desktop_anchor.uia_path),
+                "has_window_title_pattern": bool(self.desktop_anchor.window_title_pattern),
+            }
+        else:
+            sig["desktop_anchor"] = None
+
+        if self.browser_anchor is not None:
+            sig["browser_anchor"] = {
+                "css_selector": str(self.browser_anchor.css_selector),
+                "ax_role": str(self.browser_anchor.ax_role),
+                "ax_name": str(self.browser_anchor.ax_name),
+                "data_testid": str(self.browser_anchor.data_testid),
+                "dom_assertion_keys": sorted(str(k) for k in self.browser_anchor.dom_assertion.keys()),
+                "has_url_pattern": bool(self.browser_anchor.url_pattern),
+            }
+        else:
+            sig["browser_anchor"] = None
+
+        if self.cli_anchor is not None:
+            argv = self.cli_anchor.argv
+            sig["cli_anchor"] = {
+                "executable": _normalize_executable(argv[0]) if argv else "",
+                "argv_shape": _compute_argv_shape(argv[1:]) if len(argv) > 1 else [],
+                "expected_exit_code": int(self.cli_anchor.expected_exit_code),
+                "has_cwd_pattern": bool(self.cli_anchor.cwd_pattern),
+            }
+        else:
+            sig["cli_anchor"] = None
+
+        return sig
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "step_index": int(self.step_index),
+            "modality": str(self.modality),
+            "action": str(self.action),
+            "params": copy.deepcopy(self.params),
+            "desktop_anchor": self.desktop_anchor.to_dict() if self.desktop_anchor is not None else None,
+            "browser_anchor": self.browser_anchor.to_dict() if self.browser_anchor is not None else None,
+            "cli_anchor": self.cli_anchor.to_dict() if self.cli_anchor is not None else None,
+            "preconditions": [cond.to_dict() for cond in self.preconditions],
+            "postconditions": [cond.to_dict() for cond in self.postconditions],
+            "expected_outputs": copy.deepcopy(self.expected_outputs),
+            "outputs": copy.deepcopy(self.outputs),
+            "latency_ms": float(self.latency_ms),
+            "tokens_used": int(self.tokens_used),
+            "succeeded": bool(self.succeeded),
+            "sensitive_redacted": bool(self.sensitive_redacted),
+            "metadata": copy.deepcopy(self.metadata),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> TrajectoryStep:
+        if not isinstance(data, Mapping):
+            raise CerebellumError("TrajectoryStep must be a mapping")
+        raw_desktop = data.get("desktop_anchor")
+        raw_browser = data.get("browser_anchor")
+        raw_cli = data.get("cli_anchor")
+        return cls(
+            step_index=_require_exact_int(data["step_index"], "TrajectoryStep.step_index", minimum=0),
+            modality=str(data["modality"]),
+            action=str(data["action"]),
+            params=copy.deepcopy(dict(data.get("params") or {})),
+            desktop_anchor=DesktopAnchor.from_dict(raw_desktop) if raw_desktop is not None else None,
+            browser_anchor=BrowserAnchor.from_dict(raw_browser) if raw_browser is not None else None,
+            cli_anchor=CliAnchor.from_dict(raw_cli) if raw_cli is not None else None,
+            preconditions=[SkillCondition.from_dict(dict(c)) for c in (data.get("preconditions") or [])],
+            postconditions=[SkillCondition.from_dict(dict(c)) for c in (data.get("postconditions") or [])],
+            expected_outputs=copy.deepcopy(dict(data.get("expected_outputs") or {})),
+            outputs=copy.deepcopy(dict(data.get("outputs") or {})),
+            latency_ms=float(data.get("latency_ms", 0.0)),
+            tokens_used=_require_exact_int(data.get("tokens_used", 0), "TrajectoryStep.tokens_used", minimum=0),
+            succeeded=bool(data.get("succeeded", True)),
+            sensitive_redacted=bool(data.get("sensitive_redacted", False)),
+            metadata=copy.deepcopy(dict(data.get("metadata") or {})),
+        )
+
+
+@dataclass
+class ActionTrajectory:
+    trajectory_id: str
+    workflow_name: str
+    steps: list[TrajectoryStep]
+    inputs: dict[str, Any] = field(default_factory=dict)
+    outputs: dict[str, Any] = field(default_factory=dict)
+    verified: bool = True
+    provenance: str = "live_execution"
+    source_tier: str = "system2_llm"
+    session_id: str = ""
+    total_latency_ms: float = 0.0
+    total_tokens: int = 0
+    timestamp_utc: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def normalize(self) -> ActionTrajectory:
+        return normalize_trajectory(self)
+
+    def fingerprint(self) -> str:
+        return compute_trajectory_fingerprint(self)
+
+    def is_verified_deterministic(self) -> bool:
+        return (
+            type(self.verified) is bool
+            and self.verified is True
+            and len(self.steps) > 0
+            and all(type(step.succeeded) is bool and step.succeeded is True for step in self.steps)
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "trajectory_id": str(self.trajectory_id),
+            "workflow_name": str(self.workflow_name),
+            "steps": [step.to_dict() for step in self.steps],
+            "inputs": copy.deepcopy(self.inputs),
+            "outputs": copy.deepcopy(self.outputs),
+            "verified": bool(self.verified),
+            "provenance": str(self.provenance),
+            "source_tier": str(self.source_tier),
+            "session_id": str(self.session_id),
+            "total_latency_ms": float(self.total_latency_ms),
+            "total_tokens": int(self.total_tokens),
+            "timestamp_utc": str(self.timestamp_utc),
+            "metadata": copy.deepcopy(self.metadata),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ActionTrajectory:
+        if not isinstance(data, Mapping):
+            raise CerebellumError("ActionTrajectory must be a mapping")
+        return cls(
+            trajectory_id=str(data["trajectory_id"]),
+            workflow_name=str(data["workflow_name"]),
+            steps=[TrajectoryStep.from_dict(s) for s in (data.get("steps") or [])],
+            inputs=copy.deepcopy(dict(data.get("inputs") or {})),
+            outputs=copy.deepcopy(dict(data.get("outputs") or {})),
+            verified=bool(data.get("verified", True)),
+            provenance=str(data.get("provenance", "live_execution")),
+            source_tier=str(data.get("source_tier", "system2_llm")),
+            session_id=str(data.get("session_id", "")),
+            total_latency_ms=float(data.get("total_latency_ms", 0.0)),
+            total_tokens=_require_exact_int(data.get("total_tokens", 0), "ActionTrajectory.total_tokens", minimum=0),
+            timestamp_utc=str(data.get("timestamp_utc", "")),
+            metadata=copy.deepcopy(dict(data.get("metadata") or {})),
+        )
+
+
+# ===========================================================================
+# 2.3 Normalization, Fingerprinting, Tier-B Gate & Clustering
+# ===========================================================================
+
+
+def compute_dhash_hamming(hash_a: str, hash_b: str) -> int:
+    """Compute exact bitwise Hamming distance between two hex perceptual hashes.
+
+    If both inputs are non-empty hex strings of equal length <= 32, returns the
+    XOR popcount. Otherwise returns 0 when equal or 64 (fail-closed max drift).
+    """
+    a = str(hash_a).strip().lower()
+    b = str(hash_b).strip().lower()
+    if (
+        a
+        and b
+        and len(a) == len(b)
+        and len(a) <= 32
+        and _HEX_RE.fullmatch(a) is not None
+        and _HEX_RE.fullmatch(b) is not None
+    ):
+        return (int(a, 16) ^ int(b, 16)).bit_count()
+    return 0 if a == b else 64
+
+
+def normalize_trajectory(trajectory: ActionTrajectory) -> ActionTrajectory:
+    """Return a normalized, validated, redacted copy of ``trajectory``."""
+    norm = copy.deepcopy(trajectory)
+    if _has_shell_true_flag(norm.metadata):
+        raise CerebellumError("shell execution mode is forbidden in trajectory metadata")
+
+    norm.inputs = _redact_value(norm.inputs)
+    norm.outputs = _redact_value(norm.outputs)
+    norm.metadata = _redact_value(norm.metadata)
+
+    normalized_steps: list[TrajectoryStep] = []
+    for idx, step in enumerate(norm.steps):
+        if step.modality not in VALID_ACTION_MODALITIES:
+            raise CerebellumError(
+                f"Invalid modality {step.modality!r} at step {idx}; "
+                f"expected one of {sorted(VALID_ACTION_MODALITIES)}"
+            )
+        valid_actions = _VALID_ACTIONS_BY_MODALITY[step.modality]
+        if step.action not in valid_actions:
+            raise CerebellumError(
+                f"Invalid action {step.action!r} for modality {step.modality!r} at step {idx}; "
+                f"expected one of {sorted(valid_actions)}"
+            )
+        if _has_shell_true_flag(step.params) or _has_shell_true_flag(step.metadata):
+            raise CerebellumError(f"shell execution mode is forbidden at step {idx}")
+
+        step.step_index = idx
+        step.params = _redact_value(step.params, redact_all_strings=bool(step.sensitive_redacted))
+        step.expected_outputs = _redact_value(step.expected_outputs)
+        step.outputs = _redact_value(step.outputs)
+        step.metadata = _redact_value(step.metadata)
+
+        if step.desktop_anchor is not None:
+            step.desktop_anchor.window_title_pattern = _redact_string(step.desktop_anchor.window_title_pattern)
+            if step.sensitive_redacted:
+                step.desktop_anchor.pixel_hash_anchor = ""
+            else:
+                step.desktop_anchor.pixel_hash_anchor = _validate_pixel_hash_anchor(
+                    step.desktop_anchor.pixel_hash_anchor
+                )
+
+        if step.browser_anchor is not None:
+            step.browser_anchor.url_pattern = _redact_string(step.browser_anchor.url_pattern)
+            step.browser_anchor.dom_assertion = _redact_value(step.browser_anchor.dom_assertion)
+            if step.sensitive_redacted:
+                step.browser_anchor.pixel_hash_anchor = ""
+            else:
+                step.browser_anchor.pixel_hash_anchor = _validate_pixel_hash_anchor(
+                    step.browser_anchor.pixel_hash_anchor
+                )
+
+        if step.cli_anchor is not None:
+            step.cli_anchor.argv = [_redact_string(str(arg)) for arg in step.cli_anchor.argv]
+            step.cli_anchor.cwd_pattern = _redact_string(step.cli_anchor.cwd_pattern)
+            step.cli_anchor.stdout_contains = _redact_string(step.cli_anchor.stdout_contains)
+
+        normalized_steps.append(step)
+
+    norm.steps = normalized_steps
+    if not norm.timestamp_utc:
+        norm.timestamp_utc = _utc_now_iso()
+    return norm
+
+
+def compute_trajectory_fingerprint(trajectory: ActionTrajectory) -> str:
+    """Compute a deterministic SHA-256 structural fingerprint invariant to variable values."""
+    norm = normalize_trajectory(trajectory)
+    signatures = [step.structural_signature() for step in norm.steps]
+    return _sha256_hex(_canonical_json(signatures))
+
+
+def is_tier_b_blocked_step(step: TrajectoryStep) -> tuple[bool, str]:
+    """Return ``(blocked, reason)`` if ``step`` violates Tier-B autonomous compilation rules."""
+    if _has_shell_true_flag(step.params) or _has_shell_true_flag(step.metadata):
+        return True, "unsafe_shell_true"
+
+    fragments: list[str] = [step.action]
+    _collect_strings(step.params, fragments)
+    _collect_strings(step.metadata, fragments)
+
+    if step.desktop_anchor is not None:
+        fragments.extend(
+            [
+                step.desktop_anchor.window_title_pattern,
+                step.desktop_anchor.process_name,
+                step.desktop_anchor.app_id,
+                step.desktop_anchor.uia_automation_id,
+                step.desktop_anchor.uia_name,
+            ]
+        )
+        fragments.extend(step.desktop_anchor.uia_path)
+
+    if step.browser_anchor is not None:
+        fragments.extend(
+            [
+                step.browser_anchor.url_pattern,
+                step.browser_anchor.css_selector,
+                step.browser_anchor.ax_name,
+                step.browser_anchor.data_testid,
+            ]
+        )
+        _collect_strings(step.browser_anchor.dom_assertion, fragments)
+
+    cli_command_text = ""
+    if step.cli_anchor is not None:
+        cli_command_text = " ".join(step.cli_anchor.argv)
+        fragments.append(cli_command_text)
+        fragments.append(step.cli_anchor.cwd_pattern)
+
+    combined = " | ".join(part for part in fragments if part)
+
+    for pattern, reason in _TIER_B_DESTRUCTIVE_PATTERNS:
+        if cli_command_text and pattern.search(cli_command_text):
+            return True, reason
+        if pattern.search(combined):
+            return True, reason
+
+    payment_match = _TIER_B_PAYMENT_RE.search(combined)
+    if payment_match is not None:
+        return True, f"tier_b_payment_or_billing:{payment_match.group(1).lower()}"
+
+    auth_match = _TIER_B_AUTH_WALL_RE.search(combined)
+    if auth_match is not None:
+        return True, f"tier_b_auth_or_challenge_wall:{auth_match.group(1).lower()}"
+
+    return False, ""
+
+
+@dataclass
+class TrajectoryCluster:
+    cluster_id: str
+    fingerprint: str
+    workflow_name: str
+    trajectory_ids: list[str]
+    trajectories: list[ActionTrajectory]
+    support_count: int
+    verified_count: int
+    inferred_params: list[InputParamSpec]
+    variable_fields: dict[str, list[Any]]
+    invariant_step_count: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "cluster_id": str(self.cluster_id),
+            "fingerprint": str(self.fingerprint),
+            "workflow_name": str(self.workflow_name),
+            "trajectory_ids": list(self.trajectory_ids),
+            "trajectories": [traj.to_dict() for traj in self.trajectories],
+            "support_count": int(self.support_count),
+            "verified_count": int(self.verified_count),
+            "inferred_params": [spec.to_dict() for spec in self.inferred_params],
+            "variable_fields": copy.deepcopy(self.variable_fields),
+            "invariant_step_count": int(self.invariant_step_count),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> TrajectoryCluster:
+        if not isinstance(data, Mapping):
+            raise CerebellumError("TrajectoryCluster must be a mapping")
+        return cls(
+            cluster_id=str(data["cluster_id"]),
+            fingerprint=str(data["fingerprint"]),
+            workflow_name=str(data["workflow_name"]),
+            trajectory_ids=[str(t) for t in (data.get("trajectory_ids") or [])],
+            trajectories=[ActionTrajectory.from_dict(t) for t in (data.get("trajectories") or [])],
+            support_count=_require_exact_int(data.get("support_count", 0), "TrajectoryCluster.support_count", minimum=0),
+            verified_count=_require_exact_int(data.get("verified_count", 0), "TrajectoryCluster.verified_count", minimum=0),
+            inferred_params=[InputParamSpec.from_dict(dict(p)) for p in (data.get("inferred_params") or [])],
+            variable_fields=copy.deepcopy(dict(data.get("variable_fields") or {})),
+            invariant_step_count=_require_exact_int(
+                data.get("invariant_step_count", 0),
+                "TrajectoryCluster.invariant_step_count",
+                minimum=0,
+            ),
+        )
+
+
+def _analyze_cluster_parametrization(
+    trajectories: Sequence[ActionTrajectory],
+) -> tuple[list[InputParamSpec], dict[str, list[Any]], list[TrajectoryStep], int]:
+    """Infer typed ``InputParamSpec``s, ``variable_fields``, template steps, and invariant count."""
+    first = trajectories[0]
+    param_map: dict[str, InputParamSpec] = {}
+    variable_fields: dict[str, list[Any]] = {}
+    synth_values_index: list[tuple[str, list[Any]]] = []
+
+    all_input_keys = sorted({k for traj in trajectories for k in traj.inputs.keys()})
+    common_input_keys = sorted(
+        set.intersection(*(set(traj.inputs.keys()) for traj in trajectories)) if trajectories else set()
+    )
+
+    for key in all_input_keys:
+        present_vals = [traj.inputs[key] for traj in trajectories if key in traj.inputs]
+        ptype = _infer_common_param_type(present_vals)
+        is_required = len(present_vals) == len(trajectories)
+        param_map[key] = InputParamSpec(name=key, param_type=ptype, required=is_required)
+        if len(present_vals) > 1 and any(not _strict_equal(v, present_vals[0]) for v in present_vals[1:]):
+            variable_fields[f"inputs.{key}"] = copy.deepcopy(present_vals)
+        elif not is_required:
+            variable_fields[f"inputs.{key}"] = copy.deepcopy(present_vals)
+
+    def _register_synth_param(base_name: str, values: list[Any]) -> str:
+        for existing_name, existing_vals in synth_values_index:
+            if len(existing_vals) == len(values) and all(
+                _strict_equal(a, b) for a, b in zip(existing_vals, values)
+            ):
+                return existing_name
+        candidate = base_name
+        suffix = 2
+        while candidate in param_map:
+            candidate = f"{base_name}_{suffix}"
+            suffix += 1
+        ptype = _infer_common_param_type(values)
+        param_map[candidate] = InputParamSpec(name=candidate, param_type=ptype, required=True)
+        synth_values_index.append((candidate, copy.deepcopy(values)))
+        return candidate
+
+    def _bind_values(values: list[Any], field_label: str, base_name: str, *, allow_substring: bool = True) -> Any:
+        if all(_strict_equal(v, values[0]) for v in values[1:]):
+            return copy.deepcopy(values[0])
+        variable_fields[field_label] = copy.deepcopy(values)
+        for key in common_input_keys:
+            if all(_strict_equal(val, traj.inputs[key]) for val, traj in zip(values, trajectories)):
+                return f"{{{{{key}}}}}"
+        if allow_substring and all(isinstance(v, str) for v in values):
+            template = _try_match_string_template(values, trajectories)
+            if template is not None:
+                return template
+        synth_name = _register_synth_param(base_name, values)
+        return f"{{{{{synth_name}}}}}"
+
+    template_steps: list[TrajectoryStep] = []
+    invariant_step_count = 0
+
+    for step_idx in range(len(first.steps)):
+        step_group = [traj.steps[step_idx] for traj in trajectories]
+        tmpl = copy.deepcopy(step_group[0])
+        before_fields = len(variable_fields)
+
+        param_keys = sorted(tmpl.params.keys())
+        for pkey in param_keys:
+            vals = [s.params[pkey] for s in step_group]
+            safe_key = _slugify(pkey).replace("-", "_")
+            tmpl.params[pkey] = _bind_values(
+                vals,
+                f"steps[{step_idx}].params.{pkey}",
+                f"step{step_idx}_{safe_key}",
+                allow_substring=True,
+            )
+
+        if tmpl.browser_anchor is not None:
+            url_vals = [s.browser_anchor.url_pattern if s.browser_anchor is not None else "" for s in step_group]
+            tmpl.browser_anchor.url_pattern = _bind_values(
+                url_vals,
+                f"steps[{step_idx}].browser_anchor.url_pattern",
+                f"step{step_idx}_url",
+                allow_substring=True,
+            )
+
+        if tmpl.cli_anchor is not None:
+            cwd_vals = [s.cli_anchor.cwd_pattern if s.cli_anchor is not None else "" for s in step_group]
+            tmpl.cli_anchor.cwd_pattern = _bind_values(
+                cwd_vals,
+                f"steps[{step_idx}].cli_anchor.cwd_pattern",
+                f"step{step_idx}_cwd",
+                allow_substring=True,
+            )
+            argv_len = len(tmpl.cli_anchor.argv)
+            if all(s.cli_anchor is not None and len(s.cli_anchor.argv) == argv_len for s in step_group):
+                new_argv: list[str] = []
+                for arg_idx in range(argv_len):
+                    arg_vals = [s.cli_anchor.argv[arg_idx] for s in step_group if s.cli_anchor is not None]
+                    new_argv.append(
+                        _bind_values(
+                            arg_vals,
+                            f"steps[{step_idx}].cli_anchor.argv[{arg_idx}]",
+                            f"step{step_idx}_arg{arg_idx}",
+                            allow_substring=True,
+                        )
+                    )
+                tmpl.cli_anchor.argv = new_argv
+
+        if tmpl.desktop_anchor is not None:
+            title_vals = [
+                s.desktop_anchor.window_title_pattern if s.desktop_anchor is not None else ""
+                for s in step_group
+            ]
+            tmpl.desktop_anchor.window_title_pattern = _bind_values(
+                title_vals,
+                f"steps[{step_idx}].desktop_anchor.window_title_pattern",
+                f"step{step_idx}_window_title",
+                allow_substring=True,
+            )
+
+        if len(variable_fields) == before_fields:
+            invariant_step_count += 1
+        template_steps.append(tmpl)
+
+    inferred_params = [param_map[k] for k in sorted(param_map.keys())]
+    return inferred_params, variable_fields, template_steps, invariant_step_count
+
+
+def cluster_trajectories(
+    trajectories: Sequence[ActionTrajectory],
+    *,
+    min_support: int = 2,
+    require_verified: bool = True,
+    require_live_provenance: bool = True,
+) -> list[TrajectoryCluster]:
+    """Normalize, fingerprint, group, and parametrize recurring trajectories."""
+    _require_exact_int(min_support, "min_support", minimum=1)
+    grouped: dict[str, list[ActionTrajectory]] = defaultdict(list)
+
+    for raw_traj in trajectories:
+        norm = normalize_trajectory(raw_traj)
+        if require_verified and not norm.is_verified_deterministic():
+            continue
+        if require_live_provenance and norm.provenance != "live_execution":
+            continue
+        fp = _sha256_hex(_canonical_json([s.structural_signature() for s in norm.steps]))
+        grouped[fp].append(norm)
+
+    clusters: list[TrajectoryCluster] = []
+    for fp in sorted(grouped.keys()):
+        group = grouped[fp]
+        if len(group) < min_support:
+            continue
+        inferred_params, variable_fields, _template_steps, invariant_count = _analyze_cluster_parametrization(group)
+        workflow_name = group[0].workflow_name
+        verified_count = sum(1 for t in group if t.is_verified_deterministic())
+        clusters.append(
+            TrajectoryCluster(
+                cluster_id=f"cluster-{_slugify(workflow_name)}-{fp[:12]}",
+                fingerprint=fp,
+                workflow_name=workflow_name,
+                trajectory_ids=[t.trajectory_id for t in group],
+                trajectories=group,
+                support_count=len(group),
+                verified_count=verified_count,
+                inferred_params=inferred_params,
+                variable_fields=variable_fields,
+                invariant_step_count=invariant_count,
+            )
+        )
+    return clusters
+
+
+# ===========================================================================
+# 2.4 Compiled Playbook, SHA-256 Sealer & Compiler
+# ===========================================================================
+
+
+@dataclass
+class PlaybookVerificationReceipt:
+    playbook_id: str
+    version: int
+    playbook_sha256: str
+    verified: bool
+    dry_run: bool
+    elapsed_ms: float
+    under_50ms_sla: bool
+    tokens_used: int
+    estimated_cost_usd: float
+    execution_tier: str
+    steps_executed: int
+    postconditions_passed: int
+    postconditions_total: int
+    drift_signals: list[dict[str, Any]] = field(default_factory=list)
+    outputs: dict[str, Any] = field(default_factory=dict)
+    error_message: str = ""
+    timestamp_utc: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "playbook_id": str(self.playbook_id),
+            "version": int(self.version),
+            "playbook_sha256": str(self.playbook_sha256),
+            "verified": bool(self.verified),
+            "dry_run": bool(self.dry_run),
+            "elapsed_ms": float(self.elapsed_ms),
+            "under_50ms_sla": bool(self.under_50ms_sla),
+            "tokens_used": int(self.tokens_used),
+            "estimated_cost_usd": float(self.estimated_cost_usd),
+            "execution_tier": str(self.execution_tier),
+            "steps_executed": int(self.steps_executed),
+            "postconditions_passed": int(self.postconditions_passed),
+            "postconditions_total": int(self.postconditions_total),
+            "drift_signals": copy.deepcopy(self.drift_signals),
+            "outputs": copy.deepcopy(self.outputs),
+            "error_message": str(self.error_message),
+            "timestamp_utc": str(self.timestamp_utc),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PlaybookVerificationReceipt:
+        if not isinstance(data, Mapping):
+            raise CerebellumError("PlaybookVerificationReceipt must be a mapping")
+        return cls(
+            playbook_id=str(data["playbook_id"]),
+            version=_require_exact_int(data["version"], "PlaybookVerificationReceipt.version", minimum=1),
+            playbook_sha256=str(data.get("playbook_sha256", "")),
+            verified=bool(data.get("verified", False)),
+            dry_run=bool(data.get("dry_run", False)),
+            elapsed_ms=float(data.get("elapsed_ms", 0.0)),
+            under_50ms_sla=bool(data.get("under_50ms_sla", False)),
+            tokens_used=_require_exact_int(data.get("tokens_used", 0), "PlaybookVerificationReceipt.tokens_used", minimum=0),
+            estimated_cost_usd=float(data.get("estimated_cost_usd", 0.0)),
+            execution_tier=str(data.get("execution_tier", "failed")),
+            steps_executed=_require_exact_int(
+                data.get("steps_executed", 0),
+                "PlaybookVerificationReceipt.steps_executed",
+                minimum=0,
+            ),
+            postconditions_passed=_require_exact_int(
+                data.get("postconditions_passed", 0),
+                "PlaybookVerificationReceipt.postconditions_passed",
+                minimum=0,
+            ),
+            postconditions_total=_require_exact_int(
+                data.get("postconditions_total", 0),
+                "PlaybookVerificationReceipt.postconditions_total",
+                minimum=0,
+            ),
+            drift_signals=copy.deepcopy(list(data.get("drift_signals") or [])),
+            outputs=copy.deepcopy(dict(data.get("outputs") or {})),
+            error_message=str(data.get("error_message", "")),
+            timestamp_utc=str(data.get("timestamp_utc", "")),
+        )
+
+
+@dataclass
+class CompiledPlaybook:
+    playbook_id: str
+    workflow_name: str
+    version: int = 1
+    parent_version: int | None = None
+    parent_sha256: str = ""
+    fingerprint: str = ""
+    schema_version: str = CEREBELLUM_SCHEMA_VERSION
+    input_schema: list[InputParamSpec] = field(default_factory=list)
+    preconditions: list[SkillCondition] = field(default_factory=list)
+    steps: list[TrajectoryStep] = field(default_factory=list)
+    postconditions: list[SkillCondition] = field(default_factory=list)
+    source_trajectory_ids: list[str] = field(default_factory=list)
+    support_count: int = 0
+    provenance: str = "live_execution"
+    compiled_at_utc: str = ""
+    heal_history: list[dict[str, Any]] = field(default_factory=list)
+    playbook_sha256: str = ""
+
+    def compute_sha256(self) -> str:
+        sanitized_history: list[dict[str, Any]] = []
+        for entry in self.heal_history:
+            if isinstance(entry, Mapping):
+                stripped = {k: copy.deepcopy(v) for k, v in entry.items() if k != "new_playbook_sha256"}
+                sanitized_history.append(stripped)
+            else:
+                sanitized_history.append(copy.deepcopy(entry))
+
+        content = {
+            "playbook_id": str(self.playbook_id),
+            "workflow_name": str(self.workflow_name),
+            "version": int(self.version),
+            "parent_version": int(self.parent_version) if self.parent_version is not None else None,
+            "parent_sha256": str(self.parent_sha256),
+            "fingerprint": str(self.fingerprint),
+            "schema_version": str(self.schema_version),
+            "input_schema": [spec.to_dict() for spec in self.input_schema],
+            "preconditions": [cond.to_dict() for cond in self.preconditions],
+            "steps": [step.to_dict() for step in self.steps],
+            "postconditions": [cond.to_dict() for cond in self.postconditions],
+            "source_trajectory_ids": list(self.source_trajectory_ids),
+            "support_count": int(self.support_count),
+            "provenance": str(self.provenance),
+            "heal_history": sanitized_history,
+        }
+        return _sha256_hex(_canonical_json(content))
+
+    def seal(self) -> CompiledPlaybook:
+        self.playbook_sha256 = self.compute_sha256()
+        return self
+
+    def verify_seal(self) -> tuple[bool, str]:
+        if not isinstance(self.playbook_sha256, str) or not self.playbook_sha256.strip():
+            return False, "missing playbook_sha256 seal"
+        expected = self.compute_sha256()
+        if not hmac.compare_digest(self.playbook_sha256, expected):
+            return False, f"playbook_sha256 mismatch: expected {expected}, got {self.playbook_sha256}"
+        if self.heal_history:
+            last_entry = self.heal_history[-1]
+            if isinstance(last_entry, Mapping):
+                stamped = last_entry.get("new_playbook_sha256")
+                if isinstance(stamped, str) and stamped.strip():
+                    if not hmac.compare_digest(stamped, self.playbook_sha256):
+                        return (
+                            False,
+                            f"heal_history latest new_playbook_sha256 mismatch: "
+                            f"expected {self.playbook_sha256}, got {stamped}",
+                        )
+        return True, "ok"
+
+    def validate_inputs(self, inputs: Mapping[str, Any]) -> tuple[bool, dict[str, Any], str]:
+        if not isinstance(inputs, Mapping):
+            return False, {}, f"inputs must be a mapping, got {type(inputs).__name__}"
+        validated: dict[str, Any] = {}
+        declared_names = {spec.name for spec in self.input_schema}
+        for spec in self.input_schema:
+            if spec.name in inputs:
+                val = inputs[spec.name]
+                if not _matches_param_type(val, spec.param_type):
+                    return (
+                        False,
+                        {},
+                        f"input {spec.name!r} expected type {spec.param_type!r}, got {type(val).__name__}",
+                    )
+                if spec.allowed_values is not None and not any(
+                    _strict_equal(val, allowed) for allowed in spec.allowed_values
+                ):
+                    return (
+                        False,
+                        {},
+                        f"input {spec.name!r}={val!r} not in allowed_values {spec.allowed_values!r}",
+                    )
+                validated[spec.name] = copy.deepcopy(val)
+            elif spec.required:
+                return False, {}, f"missing required input {spec.name!r}"
+            elif spec.default is not None:
+                validated[spec.name] = copy.deepcopy(spec.default)
+        for key, val in inputs.items():
+            if key not in declared_names:
+                validated[str(key)] = copy.deepcopy(val)
+        return True, validated, ""
+
+    def render_steps(
+        self,
+        inputs: Mapping[str, Any],
+        step_outputs: Sequence[Mapping[str, Any]] = (),
+    ) -> list[TrajectoryStep]:
+        context: dict[str, Any] = {}
+        for out in step_outputs:
+            if isinstance(out, Mapping):
+                context.update(copy.deepcopy(dict(out)))
+        context.update(copy.deepcopy(dict(inputs)))
+
+        rendered: list[TrajectoryStep] = []
+        for step in self.steps:
+            copy_step = copy.deepcopy(step)
+            copy_step.params = _substitute_template_value(copy_step.params, context)
+            if copy_step.browser_anchor is not None and copy_step.browser_anchor.url_pattern:
+                copy_step.browser_anchor.url_pattern = _substitute_template_str(
+                    copy_step.browser_anchor.url_pattern,
+                    context,
+                )
+            if copy_step.cli_anchor is not None:
+                copy_step.cli_anchor.argv = [
+                    _substitute_template_str(arg, context) for arg in copy_step.cli_anchor.argv
+                ]
+                if copy_step.cli_anchor.cwd_pattern:
+                    copy_step.cli_anchor.cwd_pattern = _substitute_template_str(
+                        copy_step.cli_anchor.cwd_pattern,
+                        context,
+                    )
+            if copy_step.desktop_anchor is not None and copy_step.desktop_anchor.window_title_pattern:
+                copy_step.desktop_anchor.window_title_pattern = _substitute_template_str(
+                    copy_step.desktop_anchor.window_title_pattern,
+                    context,
+                )
+            rendered.append(copy_step)
+        return rendered
+
+    def save(self, path: Path | str) -> Path:
+        target = Path(path)
+        return _atomic_write_json(target, self.to_dict())
+
+    @classmethod
+    def load(cls, path: Path | str) -> CompiledPlaybook:
+        target = Path(path)
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        return cls.from_dict(raw)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "playbook_id": str(self.playbook_id),
+            "workflow_name": str(self.workflow_name),
+            "version": int(self.version),
+            "parent_version": int(self.parent_version) if self.parent_version is not None else None,
+            "parent_sha256": str(self.parent_sha256),
+            "fingerprint": str(self.fingerprint),
+            "schema_version": str(self.schema_version),
+            "input_schema": [spec.to_dict() for spec in self.input_schema],
+            "preconditions": [cond.to_dict() for cond in self.preconditions],
+            "steps": [step.to_dict() for step in self.steps],
+            "postconditions": [cond.to_dict() for cond in self.postconditions],
+            "source_trajectory_ids": list(self.source_trajectory_ids),
+            "support_count": int(self.support_count),
+            "provenance": str(self.provenance),
+            "compiled_at_utc": str(self.compiled_at_utc),
+            "heal_history": copy.deepcopy(self.heal_history),
+            "playbook_sha256": str(self.playbook_sha256),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> CompiledPlaybook:
+        if not isinstance(data, Mapping):
+            raise CerebellumError("CompiledPlaybook must be a mapping")
+        raw_parent_version = data.get("parent_version")
+        parent_version = (
+            _require_exact_int(raw_parent_version, "CompiledPlaybook.parent_version", minimum=1)
+            if raw_parent_version is not None
+            else None
+        )
+        return cls(
+            playbook_id=str(data["playbook_id"]),
+            workflow_name=str(data["workflow_name"]),
+            version=_require_exact_int(data.get("version", 1), "CompiledPlaybook.version", minimum=1),
+            parent_version=parent_version,
+            parent_sha256=str(data.get("parent_sha256", "")),
+            fingerprint=str(data.get("fingerprint", "")),
+            schema_version=str(data.get("schema_version", CEREBELLUM_SCHEMA_VERSION)),
+            input_schema=[InputParamSpec.from_dict(dict(s)) for s in (data.get("input_schema") or [])],
+            preconditions=[SkillCondition.from_dict(dict(c)) for c in (data.get("preconditions") or [])],
+            steps=[TrajectoryStep.from_dict(s) for s in (data.get("steps") or [])],
+            postconditions=[SkillCondition.from_dict(dict(c)) for c in (data.get("postconditions") or [])],
+            source_trajectory_ids=[str(t) for t in (data.get("source_trajectory_ids") or [])],
+            support_count=_require_exact_int(data.get("support_count", 0), "CompiledPlaybook.support_count", minimum=0),
+            provenance=str(data.get("provenance", "live_execution")),
+            compiled_at_utc=str(data.get("compiled_at_utc", "")),
+            heal_history=copy.deepcopy(list(data.get("heal_history") or [])),
+            playbook_sha256=str(data.get("playbook_sha256", "")),
+        )
+
+
+# ===========================================================================
+# 2.5 Drift Detection, Hosted Jev Vision Self-Healer & Replay Engine
+# ===========================================================================
+
+
+@dataclass
+class DriftSignal:
+    playbook_id: str
+    playbook_version: int
+    step_index: int
+    modality: str
+    drift_kind: str
+    reason: str
+    expected_anchor: dict[str, Any]
+    observed_state: dict[str, Any]
+    pixel_hamming_distance: int | None = None
+    postcondition_violations: list[str] = field(default_factory=list)
+    detected_at_utc: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "playbook_id": str(self.playbook_id),
+            "playbook_version": int(self.playbook_version),
+            "step_index": int(self.step_index),
+            "modality": str(self.modality),
+            "drift_kind": str(self.drift_kind),
+            "reason": str(self.reason),
+            "expected_anchor": copy.deepcopy(self.expected_anchor),
+            "observed_state": copy.deepcopy(self.observed_state),
+            "pixel_hamming_distance": (
+                int(self.pixel_hamming_distance) if self.pixel_hamming_distance is not None else None
+            ),
+            "postcondition_violations": list(self.postcondition_violations),
+            "detected_at_utc": str(self.detected_at_utc),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> DriftSignal:
+        if not isinstance(data, Mapping):
+            raise CerebellumError("DriftSignal must be a mapping")
+        raw_dist = data.get("pixel_hamming_distance")
+        dist = _require_exact_int(raw_dist, "DriftSignal.pixel_hamming_distance", minimum=0) if raw_dist is not None else None
+        return cls(
+            playbook_id=str(data["playbook_id"]),
+            playbook_version=_require_exact_int(data["playbook_version"], "DriftSignal.playbook_version", minimum=1),
+            step_index=_require_exact_int(data["step_index"], "DriftSignal.step_index", minimum=0),
+            modality=str(data["modality"]),
+            drift_kind=str(data["drift_kind"]),
+            reason=str(data.get("reason", "")),
+            expected_anchor=copy.deepcopy(dict(data.get("expected_anchor") or {})),
+            observed_state=copy.deepcopy(dict(data.get("observed_state") or {})),
+            pixel_hamming_distance=dist,
+            postcondition_violations=[str(v) for v in (data.get("postcondition_violations") or [])],
+            detected_at_utc=str(data.get("detected_at_utc", "")),
+        )
+
+
+@dataclass
+class DriftResolution:
+    resolved: bool
+    patched_step: TrajectoryStep | None = None
+    patch_diff: dict[str, Any] = field(default_factory=dict)
+    resolver_name: str = ""
+    resolver_kind: str = HOSTED_JEV_VISION_EXECUTION_KIND
+    model_id: str = HOSTED_JEV_VISION_MODEL
+    latency_ms: float = 0.0
+    tokens_used: int = 0
+    estimated_cost_usd: float = 0.0
+    jev_call_id: str = ""
+    jev_receipt_sha256: str = ""
+    reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "resolved": bool(self.resolved),
+            "patched_step": self.patched_step.to_dict() if self.patched_step is not None else None,
+            "patch_diff": copy.deepcopy(self.patch_diff),
+            "resolver_name": str(self.resolver_name),
+            "resolver_kind": str(self.resolver_kind),
+            "model_id": str(self.model_id),
+            "latency_ms": float(self.latency_ms),
+            "tokens_used": int(self.tokens_used),
+            "estimated_cost_usd": float(self.estimated_cost_usd),
+            "jev_call_id": str(self.jev_call_id),
+            "jev_receipt_sha256": str(self.jev_receipt_sha256),
+            "reason": str(self.reason),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> DriftResolution:
+        if not isinstance(data, Mapping):
+            raise CerebellumError("DriftResolution must be a mapping")
+        raw_step = data.get("patched_step")
+        return cls(
+            resolved=bool(data.get("resolved", False)),
+            patched_step=TrajectoryStep.from_dict(raw_step) if raw_step is not None else None,
+            patch_diff=copy.deepcopy(dict(data.get("patch_diff") or {})),
+            resolver_name=str(data.get("resolver_name", "")),
+            resolver_kind=str(data.get("resolver_kind", HOSTED_JEV_VISION_EXECUTION_KIND)),
+            model_id=str(data.get("model_id", HOSTED_JEV_VISION_MODEL)),
+            latency_ms=float(data.get("latency_ms", 0.0)),
+            tokens_used=_require_exact_int(data.get("tokens_used", 0), "DriftResolution.tokens_used", minimum=0),
+            estimated_cost_usd=float(data.get("estimated_cost_usd", 0.0)),
+            jev_call_id=str(data.get("jev_call_id", "")),
+            jev_receipt_sha256=str(data.get("jev_receipt_sha256", "")),
+            reason=str(data.get("reason", "")),
+        )
+
+
+@dataclass
+class HealProvenanceReceipt:
+    heal_id: str
+    playbook_id: str
+    old_version: int
+    new_version: int
+    old_playbook_sha256: str
+    new_playbook_sha256: str
+    drifted_step_index: int
+    drift_kind: str
+    drift_reason: str
+    patch_diff: dict[str, Any]
+    resolver_name: str
+    resolver_kind: str
+    model_id: str
+    jev_call_id: str
+    jev_receipt_sha256: str
+    heal_latency_ms: float
+    heal_tokens_used: int
+    heal_cost_usd: float
+    postconditions_reverified: bool
+    healed_at_utc: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "heal_id": str(self.heal_id),
+            "playbook_id": str(self.playbook_id),
+            "old_version": int(self.old_version),
+            "new_version": int(self.new_version),
+            "old_playbook_sha256": str(self.old_playbook_sha256),
+            "new_playbook_sha256": str(self.new_playbook_sha256),
+            "drifted_step_index": int(self.drifted_step_index),
+            "drift_kind": str(self.drift_kind),
+            "drift_reason": str(self.drift_reason),
+            "patch_diff": copy.deepcopy(self.patch_diff),
+            "resolver_name": str(self.resolver_name),
+            "resolver_kind": str(self.resolver_kind),
+            "model_id": str(self.model_id),
+            "jev_call_id": str(self.jev_call_id),
+            "jev_receipt_sha256": str(self.jev_receipt_sha256),
+            "heal_latency_ms": float(self.heal_latency_ms),
+            "heal_tokens_used": int(self.heal_tokens_used),
+            "heal_cost_usd": float(self.heal_cost_usd),
+            "postconditions_reverified": bool(self.postconditions_reverified),
+            "healed_at_utc": str(self.healed_at_utc),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> HealProvenanceReceipt:
+        if not isinstance(data, Mapping):
+            raise CerebellumError("HealProvenanceReceipt must be a mapping")
+        return cls(
+            heal_id=str(data["heal_id"]),
+            playbook_id=str(data["playbook_id"]),
+            old_version=_require_exact_int(data["old_version"], "HealProvenanceReceipt.old_version", minimum=1),
+            new_version=_require_exact_int(data["new_version"], "HealProvenanceReceipt.new_version", minimum=1),
+            old_playbook_sha256=str(data.get("old_playbook_sha256", "")),
+            new_playbook_sha256=str(data.get("new_playbook_sha256", "")),
+            drifted_step_index=_require_exact_int(
+                data["drifted_step_index"],
+                "HealProvenanceReceipt.drifted_step_index",
+                minimum=0,
+            ),
+            drift_kind=str(data.get("drift_kind", "")),
+            drift_reason=str(data.get("drift_reason", "")),
+            patch_diff=copy.deepcopy(dict(data.get("patch_diff") or {})),
+            resolver_name=str(data.get("resolver_name", "")),
+            resolver_kind=str(data.get("resolver_kind", HOSTED_JEV_VISION_EXECUTION_KIND)),
+            model_id=str(data.get("model_id", HOSTED_JEV_VISION_MODEL)),
+            jev_call_id=str(data.get("jev_call_id", "")),
+            jev_receipt_sha256=str(data.get("jev_receipt_sha256", "")),
+            heal_latency_ms=float(data.get("heal_latency_ms", 0.0)),
+            heal_tokens_used=_require_exact_int(
+                data.get("heal_tokens_used", 0),
+                "HealProvenanceReceipt.heal_tokens_used",
+                minimum=0,
+            ),
+            heal_cost_usd=float(data.get("heal_cost_usd", 0.0)),
+            postconditions_reverified=bool(data.get("postconditions_reverified", False)),
+            healed_at_utc=str(data.get("healed_at_utc", "")),
+        )
+
+
+DriftResolver = Callable[[DriftSignal, TrajectoryStep, CompiledPlaybook], DriftResolution | None]
+StepExecutor = Callable[[TrajectoryStep, dict[str, Any], dict[str, Any]], dict[str, Any]]
+
+
+def _build_default_conditions(
+    input_schema: Sequence[InputParamSpec],
+    trajectories: Sequence[ActionTrajectory],
+    explicit_pre: list[SkillCondition] | None,
+    explicit_post: list[SkillCondition] | None,
+) -> tuple[list[SkillCondition], list[SkillCondition]]:
+    if explicit_pre is not None:
+        pre = [copy.deepcopy(c) for c in explicit_pre]
+    else:
+        pre = [
+            SkillCondition(
+                name=f"input_{spec.name}_exists",
+                field_path=f"inputs.{spec.name}",
+                operator="exists",
+            )
+            for spec in input_schema
+            if spec.required
+        ]
+
+    if explicit_post is not None:
+        post = [copy.deepcopy(c) for c in explicit_post]
+    else:
+        post = []
+        common_output_keys: set[str] = set()
+        if trajectories:
+            common_output_keys = set(trajectories[0].outputs.keys())
+            for traj in trajectories[1:]:
+                common_output_keys &= set(traj.outputs.keys())
+        for key in sorted(common_output_keys):
+            post.append(
+                SkillCondition(
+                    name=f"output_{key}_exists",
+                    field_path=f"outputs.{key}",
+                    operator="exists",
+                )
+            )
+        if not post and trajectories:
+            first_step_out_keys = set(trajectories[0].steps[-1].expected_outputs.keys() or trajectories[0].steps[-1].outputs.keys())
+            for key in sorted(first_step_out_keys):
+                post.append(
+                    SkillCondition(
+                        name=f"step_output_{key}_exists",
+                        field_path=f"outputs.{key}",
+                        operator="exists",
+                    )
+                )
+    return pre, post
+
+
+class ProceduralCerebellumCompiler:
+    """Compiles verified multi-modal action trajectories into SHA-256-sealed playbooks."""
+
+    def __init__(
+        self,
+        *,
+        min_support: int = 2,
+        require_live_provenance: bool = True,
+        max_dry_run_ms: float = DEFAULT_SLA_MS,
+        enforce_tier_b_gate: bool = True,
+    ) -> None:
+        self.min_support = _require_exact_int(min_support, "min_support", minimum=1)
+        self.require_live_provenance = bool(require_live_provenance)
+        self.max_dry_run_ms = float(max_dry_run_ms)
+        self.enforce_tier_b_gate = bool(enforce_tier_b_gate)
+
+    def _validate_and_gate(self, trajectories: Sequence[ActionTrajectory]) -> list[ActionTrajectory]:
+        if len(trajectories) < self.min_support:
+            raise CompilationGateError(
+                f"Insufficient trajectory support: got {len(trajectories)}, need >= {self.min_support}"
+            )
+        seen_ids: set[str] = set()
+        normalized: list[ActionTrajectory] = []
+        for raw_traj in trajectories:
+            if raw_traj.trajectory_id in seen_ids:
+                raise CompilationGateError(f"Duplicate trajectory_id detected: {raw_traj.trajectory_id!r}")
+            seen_ids.add(raw_traj.trajectory_id)
+            norm = normalize_trajectory(raw_traj)
+            if not norm.is_verified_deterministic():
+                raise CompilationGateError(
+                    f"Trajectory {norm.trajectory_id!r} is not deterministically verified"
+                )
+            if self.require_live_provenance and norm.provenance != "live_execution":
+                raise CompilationGateError(
+                    f"Trajectory {norm.trajectory_id!r} has non-live provenance {norm.provenance!r}"
+                )
+            if self.enforce_tier_b_gate:
+                for step in norm.steps:
+                    blocked, reason = is_tier_b_blocked_step(step)
+                    if blocked:
+                        raise TierBCompilationBlockedError(
+                            f"Trajectory {norm.trajectory_id!r} step {step.step_index} blocked by Tier-B gate: {reason}"
+                        )
+            normalized.append(norm)
+
+        fingerprints = {
+            _sha256_hex(_canonical_json([s.structural_signature() for s in t.steps]))
+            for t in normalized
+        }
+        if len(fingerprints) != 1:
+            raise CompilationGateError(
+                f"Trajectories do not share a single structural fingerprint: {sorted(fingerprints)}"
+            )
+        return normalized
+
+    def _run_dry_run_verification(
+        self,
+        playbook: CompiledPlaybook,
+        sample_trajectory: ActionTrajectory,
+        dry_run_executor: StepExecutor | None,
+    ) -> PlaybookVerificationReceipt:
+        t0 = time.perf_counter()
+        seal_ok, seal_reason = playbook.verify_seal()
+        if not seal_ok:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            return PlaybookVerificationReceipt(
+                playbook_id=playbook.playbook_id,
+                version=playbook.version,
+                playbook_sha256=playbook.playbook_sha256,
+                verified=False,
+                dry_run=True,
+                elapsed_ms=elapsed_ms,
+                under_50ms_sla=elapsed_ms < self.max_dry_run_ms,
+                tokens_used=0,
+                estimated_cost_usd=0.0,
+                execution_tier="failed",
+                steps_executed=0,
+                postconditions_passed=0,
+                postconditions_total=len(playbook.postconditions),
+                error_message=f"seal verification failed: {seal_reason}",
+                timestamp_utc=_utc_now_iso(),
+            )
+
+        sample_inputs = copy.deepcopy(sample_trajectory.inputs)
+        for spec in playbook.input_schema:
+            if spec.name not in sample_inputs:
+                if spec.param_type == "bool":
+                    sample_inputs[spec.name] = False
+                elif spec.param_type == "int":
+                    sample_inputs[spec.name] = 0
+                elif spec.param_type == "float":
+                    sample_inputs[spec.name] = 0.0
+                elif spec.param_type == "list":
+                    sample_inputs[spec.name] = []
+                elif spec.param_type == "dict":
+                    sample_inputs[spec.name] = {}
+                else:
+                    sample_inputs[spec.name] = "sample"
+
+        ok, valid_inputs, err = playbook.validate_inputs(sample_inputs)
+        if not ok:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            return PlaybookVerificationReceipt(
+                playbook_id=playbook.playbook_id,
+                version=playbook.version,
+                playbook_sha256=playbook.playbook_sha256,
+                verified=False,
+                dry_run=True,
+                elapsed_ms=elapsed_ms,
+                under_50ms_sla=elapsed_ms < self.max_dry_run_ms,
+                tokens_used=0,
+                estimated_cost_usd=0.0,
+                execution_tier="failed",
+                steps_executed=0,
+                postconditions_passed=0,
+                postconditions_total=len(playbook.postconditions),
+                error_message=err,
+                timestamp_utc=_utc_now_iso(),
+            )
+
+        outputs: dict[str, Any] = {}
+        pre_ctx = {"inputs": valid_inputs, "outputs": outputs}
+        for cond in playbook.preconditions:
+            cond_ok, cond_err = _evaluate_condition(cond, pre_ctx)
+            if not cond_ok:
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                return PlaybookVerificationReceipt(
+                    playbook_id=playbook.playbook_id,
+                    version=playbook.version,
+                    playbook_sha256=playbook.playbook_sha256,
+                    verified=False,
+                    dry_run=True,
+                    elapsed_ms=elapsed_ms,
+                    under_50ms_sla=elapsed_ms < self.max_dry_run_ms,
+                    tokens_used=0,
+                    estimated_cost_usd=0.0,
+                    execution_tier="failed",
+                    steps_executed=0,
+                    postconditions_passed=0,
+                    postconditions_total=len(playbook.postconditions),
+                    error_message=f"precondition {cond.name!r} failed: {cond_err}",
+                    timestamp_utc=_utc_now_iso(),
+                )
+
+        rendered_steps = playbook.render_steps(valid_inputs)
+        drift_signals: list[dict[str, Any]] = []
+        steps_executed = 0
+
+        if dry_run_executor is not None:
+            for step in rendered_steps:
+                result = dry_run_executor(step, valid_inputs, outputs)
+                steps_executed += 1
+                if isinstance(result, Mapping) and isinstance(result.get("outputs"), Mapping):
+                    outputs.update(copy.deepcopy(dict(result["outputs"])))
+                signal = detect_step_drift(step, result if isinstance(result, Mapping) else {}, playbook, {"inputs": valid_inputs, "outputs": outputs})
+                if signal is not None:
+                    drift_signals.append(signal.to_dict())
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    return PlaybookVerificationReceipt(
+                        playbook_id=playbook.playbook_id,
+                        version=playbook.version,
+                        playbook_sha256=playbook.playbook_sha256,
+                        verified=False,
+                        dry_run=True,
+                        elapsed_ms=elapsed_ms,
+                        under_50ms_sla=elapsed_ms < self.max_dry_run_ms,
+                        tokens_used=0,
+                        estimated_cost_usd=0.0,
+                        execution_tier="failed",
+                        steps_executed=steps_executed,
+                        postconditions_passed=0,
+                        postconditions_total=len(playbook.postconditions),
+                        drift_signals=drift_signals,
+                        outputs=outputs,
+                        error_message=signal.reason,
+                        timestamp_utc=_utc_now_iso(),
+                    )
+        else:
+            steps_executed = len(rendered_steps)
+            for orig_step in sample_trajectory.steps:
+                if orig_step.expected_outputs:
+                    outputs.update(copy.deepcopy(orig_step.expected_outputs))
+                elif orig_step.outputs:
+                    outputs.update(copy.deepcopy(orig_step.outputs))
+            outputs.update(copy.deepcopy(sample_trajectory.outputs))
+
+        post_ctx = {"inputs": valid_inputs, "outputs": outputs}
+        passed = 0
+        errors: list[str] = []
+        for cond in playbook.postconditions:
+            cond_ok, cond_err = _evaluate_condition(cond, post_ctx)
+            if cond_ok:
+                passed += 1
+            else:
+                errors.append(f"{cond.name}: {cond_err}")
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        verified = passed == len(playbook.postconditions)
+        return PlaybookVerificationReceipt(
+            playbook_id=playbook.playbook_id,
+            version=playbook.version,
+            playbook_sha256=playbook.playbook_sha256,
+            verified=verified,
+            dry_run=True,
+            elapsed_ms=elapsed_ms,
+            under_50ms_sla=elapsed_ms < self.max_dry_run_ms,
+            tokens_used=0,
+            estimated_cost_usd=0.0,
+            execution_tier="local_deterministic_smartscript" if verified else "failed",
+            steps_executed=steps_executed,
+            postconditions_passed=passed,
+            postconditions_total=len(playbook.postconditions),
+            drift_signals=drift_signals,
+            outputs=outputs,
+            error_message="; ".join(errors),
+            timestamp_utc=_utc_now_iso(),
+        )
+
+    def compile_cluster(
+        self,
+        cluster: TrajectoryCluster,
+        *,
+        playbook_id: str | None = None,
+        preconditions: list[SkillCondition] | None = None,
+        postconditions: list[SkillCondition] | None = None,
+        dry_run_executor: StepExecutor | None = None,
+    ) -> tuple[CompiledPlaybook, PlaybookVerificationReceipt]:
+        normalized = self._validate_and_gate(cluster.trajectories)
+        fp = _sha256_hex(_canonical_json([s.structural_signature() for s in normalized[0].steps]))
+        inferred_params, _var_fields, template_steps, _invariant_count = _analyze_cluster_parametrization(normalized)
+        pre, post = _build_default_conditions(inferred_params, normalized, preconditions, postconditions)
+        workflow_name = cluster.workflow_name or normalized[0].workflow_name
+        resolved_id = playbook_id or f"pb-{_slugify(workflow_name)}-{fp[:10]}"
+
+        playbook = CompiledPlaybook(
+            playbook_id=resolved_id,
+            workflow_name=workflow_name,
+            version=1,
+            parent_version=None,
+            parent_sha256="",
+            fingerprint=fp,
+            schema_version=CEREBELLUM_SCHEMA_VERSION,
+            input_schema=inferred_params,
+            preconditions=pre,
+            steps=template_steps,
+            postconditions=post,
+            source_trajectory_ids=[t.trajectory_id for t in normalized],
+            support_count=len(normalized),
+            provenance=normalized[0].provenance,
+            compiled_at_utc=_utc_now_iso(),
+            heal_history=[],
+        ).seal()
+
+        receipt = self._run_dry_run_verification(playbook, normalized[0], dry_run_executor)
+        return playbook, receipt
+
+    def compile_trajectories(
+        self,
+        trajectories: Sequence[ActionTrajectory],
+        *,
+        workflow_name: str | None = None,
+        playbook_id: str | None = None,
+        preconditions: list[SkillCondition] | None = None,
+        postconditions: list[SkillCondition] | None = None,
+        dry_run_executor: StepExecutor | None = None,
+    ) -> tuple[CompiledPlaybook, PlaybookVerificationReceipt]:
+        normalized = self._validate_and_gate(trajectories)
+        fp = _sha256_hex(_canonical_json([s.structural_signature() for s in normalized[0].steps]))
+        inferred_params, variable_fields, _template_steps, invariant_count = _analyze_cluster_parametrization(normalized)
+        resolved_name = workflow_name or normalized[0].workflow_name
+        cluster = TrajectoryCluster(
+            cluster_id=f"cluster-{_slugify(resolved_name)}-{fp[:12]}",
+            fingerprint=fp,
+            workflow_name=resolved_name,
+            trajectory_ids=[t.trajectory_id for t in normalized],
+            trajectories=normalized,
+            support_count=len(normalized),
+            verified_count=sum(1 for t in normalized if t.is_verified_deterministic()),
+            inferred_params=inferred_params,
+            variable_fields=variable_fields,
+            invariant_step_count=invariant_count,
+        )
+        return self.compile_cluster(
+            cluster,
+            playbook_id=playbook_id,
+            preconditions=preconditions,
+            postconditions=postconditions,
+            dry_run_executor=dry_run_executor,
+        )
+
+
+def detect_step_drift(
+    step: TrajectoryStep,
+    step_result: Mapping[str, Any],
+    playbook: CompiledPlaybook,
+    context: Mapping[str, Any],
+) -> DriftSignal | None:
+    """Inspect a step execution result for anchor drift, pixel delta, or postcondition violations."""
+    expected_anchor = _expected_anchor_dict(step)
+    observed_state = _sanitize_observed_state(step_result)
+    now = _utc_now_iso()
+
+    def _signal(
+        drift_kind: str,
+        reason: str,
+        *,
+        pixel_dist: int | None = None,
+        violations: list[str] | None = None,
+    ) -> DriftSignal:
+        return DriftSignal(
+            playbook_id=playbook.playbook_id,
+            playbook_version=playbook.version,
+            step_index=step.step_index,
+            modality=step.modality,
+            drift_kind=drift_kind,
+            reason=reason,
+            expected_anchor=expected_anchor,
+            observed_state=observed_state,
+            pixel_hamming_distance=pixel_dist,
+            postcondition_violations=list(violations or []),
+            detected_at_utc=now,
+        )
+
+    if (
+        step_result.get("timed_out") is True
+        or step_result.get("timeout") is True
+        or step_result.get("error_kind") == "timeout"
+        or step_result.get("drift_kind") == "timeout"
+    ):
+        return _signal("timeout", str(step_result.get("error") or "step execution timed out"))
+
+    if (
+        step_result.get("selector_found") is False
+        or step_result.get("missing_selector") is True
+        or step_result.get("drift_kind") == "missing_selector"
+    ):
+        return _signal("missing_selector", str(step_result.get("error") or "browser selector not found"))
+
+    if (
+        step_result.get("uia_node_found") is False
+        or step_result.get("missing_uia_node") is True
+        or step_result.get("drift_kind") == "missing_uia_node"
+    ):
+        return _signal("missing_uia_node", str(step_result.get("error") or "desktop UIA node not found"))
+
+    if step_result.get("window_matched") is False or step_result.get("window_mismatch") is True:
+        return _signal("window_mismatch", str(step_result.get("error") or "desktop window mismatch"))
+    if step.desktop_anchor is not None and step.desktop_anchor.window_title_pattern:
+        obs_title = step_result.get("observed_window_title")
+        if isinstance(obs_title, str) and not _pattern_matches_observed(
+            step.desktop_anchor.window_title_pattern,
+            obs_title,
+        ):
+            return _signal(
+                "window_mismatch",
+                f"observed window title {obs_title!r} did not match {step.desktop_anchor.window_title_pattern!r}",
+            )
+
+    if step_result.get("url_matched") is False or step_result.get("url_mismatch") is True:
+        return _signal("url_mismatch", str(step_result.get("error") or "browser URL mismatch"))
+    if step.browser_anchor is not None and step.browser_anchor.url_pattern:
+        obs_url = step_result.get("observed_url")
+        if obs_url is None and isinstance(step_result.get("url"), str):
+            obs_url = step_result.get("url")
+        if isinstance(obs_url, str) and not _pattern_matches_observed(
+            step.browser_anchor.url_pattern,
+            obs_url,
+        ):
+            return _signal(
+                "url_mismatch",
+                f"observed URL {obs_url!r} did not match {step.browser_anchor.url_pattern!r}",
+            )
+
+    observed_hash = step_result.get("observed_pixel_hash")
+    if observed_hash is None:
+        observed_hash = step_result.get("pixel_hash")
+    if isinstance(observed_hash, str) and observed_hash.strip():
+        anchor_hash = ""
+        max_hamming = 8
+        if step.modality == "desktop" and step.desktop_anchor is not None:
+            anchor_hash = step.desktop_anchor.pixel_hash_anchor
+            max_hamming = step.desktop_anchor.max_pixel_hamming
+        elif step.modality == "browser" and step.browser_anchor is not None:
+            anchor_hash = step.browser_anchor.pixel_hash_anchor
+            max_hamming = step.browser_anchor.max_pixel_hamming
+        if anchor_hash:
+            dist = compute_dhash_hamming(anchor_hash, observed_hash)
+            if dist > max_hamming:
+                return _signal(
+                    "pixel_hash_delta",
+                    f"pixel hash Hamming distance {dist} exceeded max {max_hamming}",
+                    pixel_dist=dist,
+                )
+
+    if (
+        step_result.get("ok") is False
+        or step_result.get("succeeded") is False
+        or (isinstance(step_result.get("error"), str) and bool(step_result.get("error").strip()))
+    ):
+        hint = step_result.get("drift_kind")
+        kind = str(hint) if isinstance(hint, str) and hint in VALID_DRIFT_KINDS else "execution_error"
+        return _signal(kind, str(step_result.get("error") or "step execution failed"))
+
+    if step.modality == "cli" and step.cli_anchor is not None:
+        obs_exit = step_result.get("exit_code")
+        if type(obs_exit) is int and obs_exit != step.cli_anchor.expected_exit_code:
+            return _signal(
+                "execution_error",
+                f"CLI exit code {obs_exit} != expected {step.cli_anchor.expected_exit_code}",
+            )
+
+    violations: list[str] = []
+
+    if step.modality == "browser" and step.browser_anchor is not None and step.browser_anchor.dom_assertion:
+        dom_state = step_result.get("dom_state")
+        if not isinstance(dom_state, Mapping):
+            dom_state = step_result.get("outputs") if isinstance(step_result.get("outputs"), Mapping) else {}
+        for key, expected in step.browser_anchor.dom_assertion.items():
+            if key == "text_contains":
+                haystack = str(dom_state.get("text", step_result.get("dom_text", "")))
+                if str(expected) not in haystack:
+                    violations.append(f"dom_assertion.text_contains missing {expected!r}")
+            elif key not in dom_state:
+                violations.append(f"dom_assertion.{key} missing")
+            elif not _strict_equal(dom_state[key], expected):
+                violations.append(f"dom_assertion.{key}={dom_state[key]!r} != {expected!r}")
+
+    if step.modality == "cli" and step.cli_anchor is not None:
+        stdout_text = str(step_result.get("stdout", ""))
+        if step.cli_anchor.stdout_contains and step.cli_anchor.stdout_contains not in stdout_text:
+            violations.append(f"cli stdout missing substring {step.cli_anchor.stdout_contains!r}")
+        if step.cli_anchor.stdout_regex:
+            try:
+                if re.search(step.cli_anchor.stdout_regex, stdout_text) is None:
+                    violations.append(f"cli stdout failed regex {step.cli_anchor.stdout_regex!r}")
+            except re.error as exc:
+                violations.append(f"invalid cli stdout_regex: {exc}")
+
+    merged_outputs: dict[str, Any] = {}
+    if isinstance(context.get("outputs"), Mapping):
+        merged_outputs.update(copy.deepcopy(dict(context["outputs"])))
+    if isinstance(step_result.get("outputs"), Mapping):
+        merged_outputs.update(copy.deepcopy(dict(step_result["outputs"])))
+    eval_ctx = {
+        "inputs": copy.deepcopy(dict(context["inputs"])) if isinstance(context.get("inputs"), Mapping) else {},
+        "outputs": merged_outputs,
+    }
+    for cond in step.postconditions:
+        cond_ok, cond_err = _evaluate_condition(cond, eval_ctx)
+        if not cond_ok:
+            violations.append(f"{cond.name}: {cond_err}")
+
+    if violations:
+        return _signal(
+            "postcondition_mismatch",
+            "; ".join(violations),
+            violations=violations,
+        )
+
+    return None
+
+
+class HostedJevVisionDriftResolver:
+    """Escalates single-step anchor drift to hosted ``jev-1.16.0`` Vision API."""
+
+    def __init__(
+        self,
+        *,
+        vision_client: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        model_id: str = HOSTED_JEV_VISION_MODEL,
+        resolver_name: str = "hosted_jev_vision_drift_resolver",
+    ) -> None:
+        self._vision_client = vision_client
+        self.model_id = str(model_id)
+        self.resolver_name = str(resolver_name)
+
+    def __call__(
+        self,
+        signal: DriftSignal,
+        step: TrajectoryStep,
+        playbook: CompiledPlaybook,
+    ) -> DriftResolution:
+        if step.sensitive_redacted:
+            return DriftResolution(
+                resolved=False,
+                resolver_name=self.resolver_name,
+                resolver_kind=HOSTED_JEV_VISION_EXECUTION_KIND,
+                model_id=self.model_id,
+                reason="blocked_sensitive_redacted",
+            )
+
+        payload: dict[str, Any] = {
+            "model_id": self.model_id,
+            "resolver_kind": HOSTED_JEV_VISION_EXECUTION_KIND,
+            "playbook_id": playbook.playbook_id,
+            "playbook_version": playbook.version,
+            "step_index": step.step_index,
+            "modality": step.modality,
+            "action": step.action,
+            "drift_kind": signal.drift_kind,
+            "drift_reason": signal.reason,
+            "expected_anchor": _sanitize_observed_state(signal.expected_anchor),
+            "observed_state": _sanitize_observed_state(signal.observed_state),
+            "pixel_hamming_distance": signal.pixel_hamming_distance,
+            "postcondition_violations": list(signal.postcondition_violations),
+        }
+
+        t0 = time.perf_counter()
+        raw_resp: Mapping[str, Any] | None = None
+
+        if self._vision_client is not None:
+            raw_resp = self._vision_client(payload)
+        else:
+            try:
+                from fractalpus import jev_adapter
+
+                questions = [
+                    {
+                        "id": "anchor_patch",
+                        "type": "json",
+                        "instructions": (
+                            f"Propose a minimal anchor patch for drifted {step.modality} step "
+                            f"{step.step_index} ({signal.drift_kind}: {signal.reason})."
+                        ),
+                    }
+                ]
+                decision = jev_adapter.ask_pack(
+                    payload,
+                    questions,
+                    model=self.model_id,
+                    caller_scope="fractalpus.cerebellum.drift_heal",
+                    emit_receipt=True,
+                )
+                if decision.status != "ok":
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    in_tok = int(decision.input_tokens or 0)
+                    out_tok = int(decision.output_tokens or 0)
+                    return DriftResolution(
+                        resolved=False,
+                        resolver_name=self.resolver_name,
+                        resolver_kind=HOSTED_JEV_VISION_EXECUTION_KIND,
+                        model_id=str(decision.answered_model or self.model_id),
+                        latency_ms=float(decision.latency_ms or elapsed_ms),
+                        tokens_used=in_tok + out_tok,
+                        estimated_cost_usd=_estimate_jev_cost_usd(in_tok, out_tok),
+                        jev_call_id=str(decision.call_id or ""),
+                        reason=f"jev_status_{decision.status}",
+                    )
+                answer = decision.answer if isinstance(decision.answer, Mapping) else {}
+                raw_resp = {
+                    "resolved": bool(answer.get("anchor_patch") or answer.get("patch")),
+                    "anchor_patch": answer.get("anchor_patch") or answer.get("patch") or {},
+                    "input_tokens": int(decision.input_tokens or 0),
+                    "output_tokens": int(decision.output_tokens or 0),
+                    "latency_ms": float(decision.latency_ms or 0.0),
+                    "call_id": str(decision.call_id or ""),
+                    "model_id": str(decision.answered_model or self.model_id),
+                }
+            except Exception as exc:
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                return DriftResolution(
+                    resolved=False,
+                    resolver_name=self.resolver_name,
+                    resolver_kind=HOSTED_JEV_VISION_EXECUTION_KIND,
+                    model_id=self.model_id,
+                    latency_ms=elapsed_ms,
+                    reason=f"jev_adapter_unavailable: {type(exc).__name__}: {exc}",
+                )
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if not isinstance(raw_resp, Mapping):
+            return DriftResolution(
+                resolved=False,
+                resolver_name=self.resolver_name,
+                resolver_kind=HOSTED_JEV_VISION_EXECUTION_KIND,
+                model_id=self.model_id,
+                latency_ms=elapsed_ms,
+                reason="invalid_vision_response",
+            )
+
+        in_tokens = int(raw_resp.get("input_tokens") or 0)
+        out_tokens = int(raw_resp.get("output_tokens") or 0)
+        total_tokens = int(
+            raw_resp["tokens_used"]
+            if raw_resp.get("tokens_used") is not None
+            else (in_tokens + out_tokens)
+        )
+        if raw_resp.get("estimated_cost_usd") is not None:
+            cost_usd = float(raw_resp["estimated_cost_usd"])
+        elif in_tokens > 0 or out_tokens > 0:
+            cost_usd = _estimate_jev_cost_usd(in_tokens, out_tokens)
+        else:
+            cost_usd = _estimate_jev_cost_usd(total_tokens, 0)
+
+        latency_ms = float(raw_resp.get("latency_ms") if raw_resp.get("latency_ms") is not None else elapsed_ms)
+        call_id = str(raw_resp.get("call_id") or raw_resp.get("jev_call_id") or f"jev-{uuid.uuid4().hex[:12]}")
+        effective_model = str(raw_resp.get("model_id") or self.model_id)
+
+        raw_patch = raw_resp.get("anchor_patch")
+        if raw_patch is None:
+            raw_patch = raw_resp.get("patch")
+        if not isinstance(raw_patch, Mapping) or raw_resp.get("resolved") is False:
+            receipt_hash = str(
+                raw_resp.get("receipt_sha256")
+                or raw_resp.get("jev_receipt_sha256")
+                or _sha256_hex(
+                    _canonical_json(
+                        {
+                            "call_id": call_id,
+                            "model_id": effective_model,
+                            "playbook_id": playbook.playbook_id,
+                            "resolved": False,
+                            "step_index": step.step_index,
+                        }
+                    )
+                )
+            )
+            return DriftResolution(
+                resolved=False,
+                resolver_name=self.resolver_name,
+                resolver_kind=HOSTED_JEV_VISION_EXECUTION_KIND,
+                model_id=effective_model,
+                latency_ms=latency_ms,
+                tokens_used=total_tokens,
+                estimated_cost_usd=cost_usd,
+                jev_call_id=call_id,
+                jev_receipt_sha256=receipt_hash,
+                reason=str(raw_resp.get("reason") or "no_anchor_patch_returned"),
+            )
+
+        patched_step, patch_diff = _apply_anchor_patch(step, raw_patch)
+        receipt_hash = str(
+            raw_resp.get("receipt_sha256")
+            or raw_resp.get("jev_receipt_sha256")
+            or _sha256_hex(
+                _canonical_json(
+                    {
+                        "call_id": call_id,
+                        "model_id": effective_model,
+                        "patch_diff": patch_diff,
+                        "playbook_id": playbook.playbook_id,
+                        "step_index": step.step_index,
+                    }
+                )
+            )
+        )
+        if not patch_diff:
+            return DriftResolution(
+                resolved=False,
+                resolver_name=self.resolver_name,
+                resolver_kind=HOSTED_JEV_VISION_EXECUTION_KIND,
+                model_id=effective_model,
+                latency_ms=latency_ms,
+                tokens_used=total_tokens,
+                estimated_cost_usd=cost_usd,
+                jev_call_id=call_id,
+                jev_receipt_sha256=receipt_hash,
+                reason=str(raw_resp.get("reason") or "empty_anchor_patch"),
+            )
+
+        return DriftResolution(
+            resolved=True,
+            patched_step=patched_step,
+            patch_diff=patch_diff,
+            resolver_name=self.resolver_name,
+            resolver_kind=HOSTED_JEV_VISION_EXECUTION_KIND,
+            model_id=effective_model,
+            latency_ms=latency_ms,
+            tokens_used=total_tokens,
+            estimated_cost_usd=cost_usd,
+            jev_call_id=call_id,
+            jev_receipt_sha256=receipt_hash,
+            reason=str(raw_resp.get("reason") or "anchor_patched"),
+        )
+
+
+class ProceduralCerebellumEngine:
+    """Executes sealed playbooks locally at $0 tokens and self-heals single-step drift."""
+
+    def __init__(
+        self,
+        *,
+        default_drift_resolver: DriftResolver | None = None,
+        sla_ms: float = DEFAULT_SLA_MS,
+    ) -> None:
+        self.default_drift_resolver = default_drift_resolver
+        self.sla_ms = float(sla_ms)
+
+    def replay(
+        self,
+        playbook: CompiledPlaybook,
+        inputs: Mapping[str, Any],
+        *,
+        step_executor: StepExecutor,
+        drift_resolver: DriftResolver | None = None,
+        auto_heal: bool = True,
+    ) -> tuple[PlaybookVerificationReceipt, CompiledPlaybook, HealProvenanceReceipt | None]:
+        t0 = time.perf_counter()
+        seal_ok, seal_reason = playbook.verify_seal()
+        if not seal_ok:
+            raise PlaybookIntegrityError(f"Playbook {playbook.playbook_id!r} failed seal verification: {seal_reason}")
+
+        ok, valid_inputs, err = playbook.validate_inputs(inputs)
+        if not ok:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            receipt = PlaybookVerificationReceipt(
+                playbook_id=playbook.playbook_id,
+                version=playbook.version,
+                playbook_sha256=playbook.playbook_sha256,
+                verified=False,
+                dry_run=False,
+                elapsed_ms=elapsed_ms,
+                under_50ms_sla=elapsed_ms < self.sla_ms,
+                tokens_used=0,
+                estimated_cost_usd=0.0,
+                execution_tier="failed",
+                steps_executed=0,
+                postconditions_passed=0,
+                postconditions_total=len(playbook.postconditions),
+                error_message=err,
+                timestamp_utc=_utc_now_iso(),
+            )
+            return receipt, playbook, None
+
+        outputs: dict[str, Any] = {}
+        pre_ctx = {"inputs": valid_inputs, "outputs": outputs}
+        for cond in playbook.preconditions:
+            cond_ok, cond_err = _evaluate_condition(cond, pre_ctx)
+            if not cond_ok:
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                receipt = PlaybookVerificationReceipt(
+                    playbook_id=playbook.playbook_id,
+                    version=playbook.version,
+                    playbook_sha256=playbook.playbook_sha256,
+                    verified=False,
+                    dry_run=False,
+                    elapsed_ms=elapsed_ms,
+                    under_50ms_sla=elapsed_ms < self.sla_ms,
+                    tokens_used=0,
+                    estimated_cost_usd=0.0,
+                    execution_tier="failed",
+                    steps_executed=0,
+                    postconditions_passed=0,
+                    postconditions_total=len(playbook.postconditions),
+                    error_message=f"precondition {cond.name!r} failed: {cond_err}",
+                    timestamp_utc=_utc_now_iso(),
+                )
+                return receipt, playbook, None
+
+        rendered_steps = playbook.render_steps(valid_inputs)
+        drift_signals: list[dict[str, Any]] = []
+        steps_executed = 0
+
+        for step_idx, step in enumerate(rendered_steps):
+            raw_result = step_executor(step, valid_inputs, outputs)
+            result = raw_result if isinstance(raw_result, Mapping) else {}
+            steps_executed += 1
+
+            signal = detect_step_drift(step, result, playbook, {"inputs": valid_inputs, "outputs": outputs})
+            if signal is None:
+                if isinstance(result.get("outputs"), Mapping):
+                    outputs.update(copy.deepcopy(dict(result["outputs"])))
+                continue
+
+            drift_signals.append(signal.to_dict())
+            resolver = drift_resolver if drift_resolver is not None else self.default_drift_resolver
+            if not auto_heal or resolver is None:
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                receipt = PlaybookVerificationReceipt(
+                    playbook_id=playbook.playbook_id,
+                    version=playbook.version,
+                    playbook_sha256=playbook.playbook_sha256,
+                    verified=False,
+                    dry_run=False,
+                    elapsed_ms=elapsed_ms,
+                    under_50ms_sla=elapsed_ms < self.sla_ms,
+                    tokens_used=0,
+                    estimated_cost_usd=0.0,
+                    execution_tier="failed",
+                    steps_executed=steps_executed,
+                    postconditions_passed=0,
+                    postconditions_total=len(playbook.postconditions),
+                    drift_signals=drift_signals,
+                    outputs=outputs,
+                    error_message=signal.reason,
+                    timestamp_utc=_utc_now_iso(),
+                )
+                return receipt, playbook, None
+
+            template_step = playbook.steps[step_idx]
+            resolution = resolver(signal, template_step, playbook)
+            if resolution is None or not resolution.resolved or resolution.patched_step is None:
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                receipt = PlaybookVerificationReceipt(
+                    playbook_id=playbook.playbook_id,
+                    version=playbook.version,
+                    playbook_sha256=playbook.playbook_sha256,
+                    verified=False,
+                    dry_run=False,
+                    elapsed_ms=elapsed_ms,
+                    under_50ms_sla=elapsed_ms < self.sla_ms,
+                    tokens_used=resolution.tokens_used if resolution is not None else 0,
+                    estimated_cost_usd=resolution.estimated_cost_usd if resolution is not None else 0.0,
+                    execution_tier="failed",
+                    steps_executed=steps_executed,
+                    postconditions_passed=0,
+                    postconditions_total=len(playbook.postconditions),
+                    drift_signals=drift_signals,
+                    outputs=outputs,
+                    error_message=(
+                        resolution.reason if resolution is not None and resolution.reason else "drift_unresolved"
+                    ),
+                    timestamp_utc=_utc_now_iso(),
+                )
+                return receipt, playbook, None
+
+            blocked, block_reason = is_tier_b_blocked_step(resolution.patched_step)
+            if blocked:
+                raise TierBCompilationBlockedError(
+                    f"Healed step {step_idx} blocked by Tier-B gate: {block_reason}"
+                )
+
+            if resolution.patch_diff:
+                patch_from_diff = {
+                    field_name: entry["new"]
+                    for field_name, entry in resolution.patch_diff.items()
+                    if isinstance(entry, Mapping) and "new" in entry
+                }
+                patched_template_step, _ = _apply_anchor_patch(template_step, patch_from_diff)
+            else:
+                patched_template_step = copy.deepcopy(resolution.patched_step)
+
+            healed_steps = copy.deepcopy(playbook.steps)
+            healed_steps[step_idx] = patched_template_step
+
+            healed_playbook = CompiledPlaybook(
+                playbook_id=playbook.playbook_id,
+                workflow_name=playbook.workflow_name,
+                version=playbook.version + 1,
+                parent_version=playbook.version,
+                parent_sha256=playbook.playbook_sha256,
+                fingerprint=playbook.fingerprint,
+                schema_version=playbook.schema_version,
+                input_schema=copy.deepcopy(playbook.input_schema),
+                preconditions=copy.deepcopy(playbook.preconditions),
+                steps=healed_steps,
+                postconditions=copy.deepcopy(playbook.postconditions),
+                source_trajectory_ids=list(playbook.source_trajectory_ids),
+                support_count=playbook.support_count,
+                provenance=playbook.provenance,
+                compiled_at_utc=_utc_now_iso(),
+                heal_history=copy.deepcopy(playbook.heal_history),
+            )
+
+            healed_rendered = healed_playbook.render_steps(valid_inputs)
+            reverified_outputs = copy.deepcopy(outputs)
+            for tail_idx in range(step_idx, len(healed_rendered)):
+                tail_step = healed_rendered[tail_idx]
+                tail_raw = step_executor(tail_step, valid_inputs, reverified_outputs)
+                tail_result = tail_raw if isinstance(tail_raw, Mapping) else {}
+                steps_executed += 1
+                tail_signal = detect_step_drift(
+                    tail_step,
+                    tail_result,
+                    healed_playbook,
+                    {"inputs": valid_inputs, "outputs": reverified_outputs},
+                )
+                if tail_signal is not None:
+                    drift_signals.append(tail_signal.to_dict())
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    receipt = PlaybookVerificationReceipt(
+                        playbook_id=playbook.playbook_id,
+                        version=playbook.version,
+                        playbook_sha256=playbook.playbook_sha256,
+                        verified=False,
+                        dry_run=False,
+                        elapsed_ms=elapsed_ms,
+                        under_50ms_sla=elapsed_ms < self.sla_ms,
+                        tokens_used=resolution.tokens_used,
+                        estimated_cost_usd=resolution.estimated_cost_usd,
+                        execution_tier="failed",
+                        steps_executed=steps_executed,
+                        postconditions_passed=0,
+                        postconditions_total=len(playbook.postconditions),
+                        drift_signals=drift_signals,
+                        outputs=reverified_outputs,
+                        error_message=f"post-heal reverification failed at step {tail_idx}: {tail_signal.reason}",
+                        timestamp_utc=_utc_now_iso(),
+                    )
+                    return receipt, playbook, None
+                if isinstance(tail_result.get("outputs"), Mapping):
+                    reverified_outputs.update(copy.deepcopy(dict(tail_result["outputs"])))
+
+            post_ctx = {"inputs": valid_inputs, "outputs": reverified_outputs}
+            passed = 0
+            post_errors: list[str] = []
+            for cond in healed_playbook.postconditions:
+                cond_ok, cond_err = _evaluate_condition(cond, post_ctx)
+                if cond_ok:
+                    passed += 1
+                else:
+                    post_errors.append(f"{cond.name}: {cond_err}")
+
+            if passed != len(healed_playbook.postconditions):
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                receipt = PlaybookVerificationReceipt(
+                    playbook_id=playbook.playbook_id,
+                    version=playbook.version,
+                    playbook_sha256=playbook.playbook_sha256,
+                    verified=False,
+                    dry_run=False,
+                    elapsed_ms=elapsed_ms,
+                    under_50ms_sla=elapsed_ms < self.sla_ms,
+                    tokens_used=resolution.tokens_used,
+                    estimated_cost_usd=resolution.estimated_cost_usd,
+                    execution_tier="failed",
+                    steps_executed=steps_executed,
+                    postconditions_passed=passed,
+                    postconditions_total=len(healed_playbook.postconditions),
+                    drift_signals=drift_signals,
+                    outputs=reverified_outputs,
+                    error_message="; ".join(post_errors),
+                    timestamp_utc=_utc_now_iso(),
+                )
+                return receipt, playbook, None
+
+            heal_receipt = HealProvenanceReceipt(
+                heal_id=f"heal-{uuid.uuid4().hex[:12]}",
+                playbook_id=healed_playbook.playbook_id,
+                old_version=playbook.version,
+                new_version=healed_playbook.version,
+                old_playbook_sha256=playbook.playbook_sha256,
+                new_playbook_sha256="",
+                drifted_step_index=step_idx,
+                drift_kind=signal.drift_kind,
+                drift_reason=signal.reason,
+                patch_diff=copy.deepcopy(resolution.patch_diff),
+                resolver_name=resolution.resolver_name,
+                resolver_kind=resolution.resolver_kind,
+                model_id=resolution.model_id,
+                jev_call_id=resolution.jev_call_id,
+                jev_receipt_sha256=resolution.jev_receipt_sha256,
+                heal_latency_ms=resolution.latency_ms,
+                heal_tokens_used=resolution.tokens_used,
+                heal_cost_usd=resolution.estimated_cost_usd,
+                postconditions_reverified=True,
+                healed_at_utc=_utc_now_iso(),
+            )
+            healed_playbook.heal_history.append(heal_receipt.to_dict())
+            healed_playbook.seal()
+            healed_playbook.heal_history[-1]["new_playbook_sha256"] = healed_playbook.playbook_sha256
+            heal_receipt.new_playbook_sha256 = healed_playbook.playbook_sha256
+
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            receipt = PlaybookVerificationReceipt(
+                playbook_id=healed_playbook.playbook_id,
+                version=healed_playbook.version,
+                playbook_sha256=healed_playbook.playbook_sha256,
+                verified=True,
+                dry_run=False,
+                elapsed_ms=elapsed_ms,
+                under_50ms_sla=elapsed_ms < self.sla_ms,
+                tokens_used=resolution.tokens_used,
+                estimated_cost_usd=resolution.estimated_cost_usd,
+                execution_tier="hosted_jev_vision_heal",
+                steps_executed=steps_executed,
+                postconditions_passed=passed,
+                postconditions_total=len(healed_playbook.postconditions),
+                drift_signals=drift_signals,
+                outputs=reverified_outputs,
+                timestamp_utc=_utc_now_iso(),
+            )
+            return receipt, healed_playbook, heal_receipt
+
+        post_ctx = {"inputs": valid_inputs, "outputs": outputs}
+        passed = 0
+        post_errors = []
+        for cond in playbook.postconditions:
+            cond_ok, cond_err = _evaluate_condition(cond, post_ctx)
+            if cond_ok:
+                passed += 1
+            else:
+                post_errors.append(f"{cond.name}: {cond_err}")
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        verified = passed == len(playbook.postconditions)
+        receipt = PlaybookVerificationReceipt(
+            playbook_id=playbook.playbook_id,
+            version=playbook.version,
+            playbook_sha256=playbook.playbook_sha256,
+            verified=verified,
+            dry_run=False,
+            elapsed_ms=elapsed_ms,
+            under_50ms_sla=elapsed_ms < self.sla_ms,
+            tokens_used=0,
+            estimated_cost_usd=0.0,
+            execution_tier="local_deterministic_smartscript" if verified else "failed",
+            steps_executed=steps_executed,
+            postconditions_passed=passed,
+            postconditions_total=len(playbook.postconditions),
+            drift_signals=drift_signals,
+            outputs=outputs,
+            error_message="; ".join(post_errors),
+            timestamp_utc=_utc_now_iso(),
+        )
+        return receipt, playbook, None

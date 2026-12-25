@@ -17,7 +17,7 @@ import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterator, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Sequence
 
 from fractalpus.smartscripts._primitives import _evaluate_condition, _utc_now_iso
 from fractalpus.smartscripts.compiler import (
@@ -36,9 +36,34 @@ __all__ = [
     "HealResult",
     "RepairStrategy",
     "propose_deterministic_repair",
+    "build_hosted_jev_drift_resolver",
     "SelfHealingEngine",
     "main",
 ]
+
+_BROWSER_DETECT_KEYS: frozenset[str] = frozenset(
+    {
+        "url_pattern",
+        "css_selector",
+        "ax_role",
+        "ax_name",
+        "data_testid",
+        "dom_assertion",
+        "selector",
+    }
+)
+_VALID_DRIFT_KINDS: frozenset[str] = frozenset(
+    {
+        "missing_selector",
+        "missing_uia_node",
+        "pixel_hash_delta",
+        "postcondition_mismatch",
+        "window_mismatch",
+        "url_mismatch",
+        "timeout",
+        "execution_error",
+    }
+)
 
 _TIMEOUT_HINTS: tuple[str, ...] = ("timeout", "timed out", "timeoutexpired")
 _TRANSIENT_HINTS: tuple[str, ...] = (
@@ -209,6 +234,51 @@ def _save_health_atomic(skill_dir: Path, payload: dict[str, Any]) -> None:
         except OSError:
             pass
         raise
+
+
+def _write_json_atomic(target: Path, payload: dict[str, Any]) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    raw = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=str(target.parent),
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _coerce_roi_norm_milli(value: Any) -> tuple[int, int, int, int] | None:
+    if isinstance(value, (list, tuple)) and len(value) == 4:
+        if all(isinstance(v, int) and not isinstance(v, bool) for v in value):
+            return (value[0], value[1], value[2], value[3])
+    return None
+
+
+def build_hosted_jev_drift_resolver(
+    *,
+    vision_client: Any = None,
+    model_id: str = "jev-1.16.0",
+) -> Any:
+    """Build a HostedJevVisionDriftResolver for hosted jev-1.16.0 Vision drift repair."""
+    from fractalpus.smartscripts.trajectory_cerebellum import (
+        HostedJevVisionDriftResolver,
+    )
+
+    return HostedJevVisionDriftResolver(
+        vision_client=vision_client,
+        model_id=model_id,
+    )
 
 
 def _apply_flag_hints_to_params(
@@ -384,10 +454,12 @@ class SelfHealingEngine:
         repair_callback: RepairStrategy | None = None,
         max_consecutive_failures: int = 3,
         flag_hints: dict[str, str] | None = None,
+        drift_resolver: Any = None,
     ) -> None:
         self.repair_callback = repair_callback
         self.max_consecutive_failures = max(1, int(max_consecutive_failures))
         self.flag_hints: dict[str, str] = dict(flag_hints) if flag_hints else {}
+        self.drift_resolver = drift_resolver
 
     def _record_failure(
         self,
@@ -521,6 +593,355 @@ class SelfHealingEngine:
             strategy_name="deterministic_flag_hint",
         )
 
+    def _propose_cerebellum_anchor_repair(
+        self,
+        failure_ctx: StepFailureContext,
+        manifest: SmartScriptManifest,
+    ) -> RepairProposal | None:
+        if self.drift_resolver is None:
+            return None
+        step = failure_ctx.failed_step
+        step_modality_raw = str(step.modality or "").strip().lower()
+        if step.step_kind != "cul_action" and step_modality_raw not in {
+            "desktop",
+            "browser",
+            "cul",
+        }:
+            return None
+
+        from fractalpus.smartscripts.trajectory_cerebellum import (
+            BrowserAnchor,
+            CompiledPlaybook,
+            DesktopAnchor,
+            DriftSignal,
+            TrajectoryStep,
+            is_tier_b_blocked_step,
+        )
+
+        step_params = step.params if isinstance(step.params, dict) else {}
+        cereb_raw = step_params.get("cerebellum")
+        cereb_meta = cereb_raw if isinstance(cereb_raw, dict) else {}
+
+        cereb_modality = str(cereb_meta.get("modality") or "").strip().lower()
+        browser_nested_raw = cereb_meta.get("browser_anchor")
+        browser_nested = (
+            browser_nested_raw if isinstance(browser_nested_raw, dict) else {}
+        )
+        desktop_nested_raw = cereb_meta.get("desktop_anchor")
+        desktop_nested = (
+            desktop_nested_raw if isinstance(desktop_nested_raw, dict) else {}
+        )
+
+        if cereb_modality in {"desktop", "browser"}:
+            modality = cereb_modality
+        elif step_modality_raw in {"desktop", "browser"}:
+            modality = step_modality_raw
+        elif any(
+            k in browser_nested or k in cereb_meta or k in step_params
+            for k in _BROWSER_DETECT_KEYS
+        ):
+            modality = "browser"
+        else:
+            modality = "desktop"
+
+        nested_key = "browser_anchor" if modality == "browser" else "desktop_anchor"
+        nested = browser_nested if modality == "browser" else desktop_nested
+
+        def _pick(key: str, default: Any = None) -> tuple[bool, Any]:
+            for src in (nested, cereb_meta, step_params):
+                if key in src and src[key] is not None:
+                    return True, src[key]
+            return False, default
+
+        sensitive_redacted = bool(
+            cereb_meta.get(
+                "sensitive_redacted",
+                step_params.get("sensitive_redacted", False),
+            )
+        )
+
+        _, raw_hamming = _pick("max_pixel_hamming", 8)
+        max_pixel_hamming = (
+            raw_hamming
+            if isinstance(raw_hamming, int) and not isinstance(raw_hamming, bool)
+            else 8
+        )
+        _, raw_pixel_hash = _pick("pixel_hash_anchor", "")
+        pixel_hash_anchor = "" if sensitive_redacted else str(raw_pixel_hash or "")
+
+        browser_anchor: Any = None
+        desktop_anchor: Any = None
+        if modality == "browser":
+            found_css, css_val = _pick("css_selector", "")
+            css_selector = str(css_val or "") if found_css else ""
+            if not css_selector:
+                found_sel, sel_val = _pick("selector", "")
+                if found_sel and sel_val is not None:
+                    css_selector = str(sel_val)
+            _, url_pattern = _pick("url_pattern", "")
+            _, ax_role = _pick("ax_role", "")
+            _, ax_name = _pick("ax_name", "")
+            _, data_testid = _pick("data_testid", "")
+            _, dom_assertion_raw = _pick("dom_assertion", {})
+            dom_assertion = (
+                copy.deepcopy(dom_assertion_raw)
+                if isinstance(dom_assertion_raw, dict)
+                else {}
+            )
+            browser_anchor = BrowserAnchor(
+                url_pattern=str(url_pattern or ""),
+                css_selector=css_selector,
+                ax_role=str(ax_role or ""),
+                ax_name=str(ax_name or ""),
+                data_testid=str(data_testid or ""),
+                dom_assertion=dom_assertion,
+                pixel_hash_anchor=pixel_hash_anchor,
+                max_pixel_hamming=max_pixel_hamming,
+            )
+            expected_anchor = browser_anchor.to_dict()
+        else:
+            _, window_title_pattern = _pick("window_title_pattern", "")
+            _, process_name = _pick("process_name", "")
+            _, app_id = _pick("app_id", "")
+            _, uia_automation_id = _pick("uia_automation_id", "")
+            _, uia_name = _pick("uia_name", "")
+            _, uia_control_type = _pick("uia_control_type", "")
+            _, uia_path_raw = _pick("uia_path", [])
+            uia_path = (
+                [str(p) for p in uia_path_raw]
+                if isinstance(uia_path_raw, (list, tuple))
+                else []
+            )
+            _, roi_raw = _pick("roi_norm_milli", None)
+            roi_norm_milli = _coerce_roi_norm_milli(roi_raw)
+            desktop_anchor = DesktopAnchor(
+                window_title_pattern=str(window_title_pattern or ""),
+                process_name=str(process_name or ""),
+                app_id=str(app_id or ""),
+                uia_automation_id=str(uia_automation_id or ""),
+                uia_name=str(uia_name or ""),
+                uia_control_type=str(uia_control_type or ""),
+                uia_path=uia_path,
+                pixel_hash_anchor=pixel_hash_anchor,
+                roi_norm_milli=roi_norm_milli,
+                max_pixel_hamming=max_pixel_hamming,
+            )
+            expected_anchor = desktop_anchor.to_dict()
+
+        err_haystack = f"{failure_ctx.error_message}\n{failure_ctx.stderr}".lower()
+        if failure_ctx.postcondition_violations:
+            drift_kind = "postcondition_mismatch"
+        elif any(
+            h in err_haystack
+            for h in ("pixel", "hamming", "dhash", "visual delta", "pixel_hash")
+        ):
+            drift_kind = "pixel_hash_delta"
+        elif any(h in err_haystack for h in _TIMEOUT_HINTS):
+            drift_kind = "timeout"
+        elif modality == "browser" and any(
+            h in err_haystack
+            for h in ("url_mismatch", "url mismatch", "wrong url", "unexpected url")
+        ):
+            drift_kind = "url_mismatch"
+        elif modality == "desktop" and any(
+            h in err_haystack
+            for h in (
+                "window_mismatch",
+                "window mismatch",
+                "wrong window",
+                "window not found",
+                "focus",
+            )
+        ):
+            drift_kind = "window_mismatch"
+        elif modality == "browser" and any(
+            h in err_haystack
+            for h in (
+                "selector",
+                "element not found",
+                "no such element",
+                "missing_selector",
+                "dom",
+                "locator",
+            )
+        ):
+            drift_kind = "missing_selector"
+        elif modality == "desktop" and any(
+            h in err_haystack
+            for h in (
+                "uia",
+                "automation_id",
+                "automationid",
+                "missing_uia",
+                "control not found",
+                "node not found",
+            )
+        ):
+            drift_kind = "missing_uia_node"
+        else:
+            drift_kind = "execution_error"
+
+        if drift_kind not in _VALID_DRIFT_KINDS:
+            drift_kind = "execution_error"
+
+        if sensitive_redacted:
+            traj_step_params: dict[str, Any] = {}
+            observed_state: dict[str, Any] = {
+                "exit_code": failure_ctx.exit_code,
+                "sensitive_redacted": True,
+                "postcondition_violation_count": len(
+                    failure_ctx.postcondition_violations
+                ),
+            }
+            signal_reason = f"drift detected ({drift_kind}); payload redacted"
+            signal_violations: list[str] = []
+        else:
+            traj_step_params = {
+                k: copy.deepcopy(v)
+                for k, v in step_params.items()
+                if k != "cerebellum"
+            }
+            observed_state = {
+                "exit_code": failure_ctx.exit_code,
+                "error_message": str(failure_ctx.error_message or ""),
+                "stderr": str(failure_ctx.stderr or ""),
+                "stdout": str(failure_ctx.stdout or ""),
+                "resolved_params": (
+                    copy.deepcopy(failure_ctx.resolved_params)
+                    if isinstance(failure_ctx.resolved_params, dict)
+                    else {}
+                ),
+            }
+            signal_reason = str(
+                failure_ctx.error_message
+                or failure_ctx.stderr
+                or f"drift detected ({drift_kind})"
+            )
+            signal_violations = list(failure_ctx.postcondition_violations)
+
+        traj_step = TrajectoryStep(
+            step_index=failure_ctx.failed_step_index,
+            modality=modality,
+            action=step.action,
+            params=traj_step_params,
+            desktop_anchor=desktop_anchor,
+            browser_anchor=browser_anchor,
+            sensitive_redacted=sensitive_redacted,
+        )
+        proxy_playbook = CompiledPlaybook(
+            playbook_id=manifest.skill_id,
+            workflow_name=manifest.workflow_name,
+            version=int(manifest.version),
+            parent_version=manifest.parent_version,
+            steps=[traj_step],
+            source_trajectory_ids=list(manifest.source_trajectory_ids),
+            provenance=manifest.provenance,
+        )
+        signal = DriftSignal(
+            playbook_id=manifest.skill_id,
+            playbook_version=int(manifest.version),
+            step_index=failure_ctx.failed_step_index,
+            modality=modality,
+            drift_kind=drift_kind,
+            reason=signal_reason,
+            expected_anchor=expected_anchor,
+            observed_state=observed_state,
+            postcondition_violations=signal_violations,
+            detected_at_utc=_utc_now_iso(),
+        )
+
+        resolution = self.drift_resolver(signal, traj_step, proxy_playbook)
+        if (
+            resolution is None
+            or not getattr(resolution, "resolved", False)
+            or getattr(resolution, "patched_step", None) is None
+        ):
+            return None
+
+        blocked, _ = is_tier_b_blocked_step(resolution.patched_step)
+        if blocked:
+            return None
+
+        patched = copy.deepcopy(step)
+        if not isinstance(patched.params, dict):
+            patched.params = {}
+        patched_cereb = copy.deepcopy(cereb_meta)
+        patched_cereb["modality"] = modality
+
+        resolved_anchor = (
+            resolution.patched_step.browser_anchor
+            if modality == "browser"
+            else resolution.patched_step.desktop_anchor
+        )
+        if resolved_anchor is not None:
+            new_anchor_dict = resolved_anchor.to_dict()
+            if sensitive_redacted:
+                new_anchor_dict["pixel_hash_anchor"] = ""
+            patched_cereb[nested_key] = copy.deepcopy(new_anchor_dict)
+            for key, val in new_anchor_dict.items():
+                if key in cereb_meta:
+                    patched_cereb[key] = copy.deepcopy(val)
+            if (
+                modality == "browser"
+                and "selector" in cereb_meta
+                and "css_selector" in new_anchor_dict
+            ):
+                patched_cereb["selector"] = new_anchor_dict["css_selector"]
+            if sensitive_redacted and "pixel_hash_anchor" in patched_cereb:
+                patched_cereb["pixel_hash_anchor"] = ""
+
+            for key, val in new_anchor_dict.items():
+                if key in patched.params:
+                    patched.params[key] = copy.deepcopy(val)
+            if (
+                modality == "browser"
+                and "selector" in patched.params
+                and "css_selector" in new_anchor_dict
+            ):
+                patched.params["selector"] = new_anchor_dict["css_selector"]
+            if sensitive_redacted and "pixel_hash_anchor" in patched.params:
+                patched.params["pixel_hash_anchor"] = ""
+
+        patched.params["cerebellum"] = patched_cereb
+        if resolution.patched_step.action != traj_step.action:
+            patched.action = resolution.patched_step.action
+
+        raw_diff = getattr(resolution, "patch_diff", None)
+        patch_diff: dict[str, Any] = (
+            copy.deepcopy(raw_diff) if isinstance(raw_diff, dict) else {}
+        )
+        patch_diff.update(
+            {
+                "drift_kind": drift_kind,
+                "resolver_name": str(getattr(resolution, "resolver_name", "") or ""),
+                "resolver_kind": str(getattr(resolution, "resolver_kind", "") or ""),
+                "model_id": str(getattr(resolution, "model_id", "") or ""),
+                "jev_call_id": str(getattr(resolution, "jev_call_id", "") or ""),
+                "jev_receipt_sha256": str(
+                    getattr(resolution, "jev_receipt_sha256", "") or ""
+                ),
+                "estimated_cost_usd": float(
+                    getattr(resolution, "estimated_cost_usd", 0.0) or 0.0
+                ),
+                "latency_ms": float(getattr(resolution, "latency_ms", 0.0) or 0.0),
+            }
+        )
+
+        reason = str(getattr(resolution, "reason", "") or "").strip()
+        if not reason:
+            resolver_label = patch_diff["resolver_name"] or "drift_resolver"
+            reason = (
+                f"Repaired {modality} anchor after {drift_kind} via {resolver_label}"
+            )
+
+        return RepairProposal(
+            patched_step=patched,
+            reason=reason,
+            patch_diff=patch_diff,
+            repair_tokens_used=int(getattr(resolution, "tokens_used", 0) or 0),
+            strategy_name="hosted_jev_vision_drift_repair",
+        )
+
     def _propose_repair(
         self,
         failure_ctx: StepFailureContext,
@@ -535,6 +956,13 @@ class SelfHealingEngine:
             if proposal is not None:
                 return proposal, ""
 
+        try:
+            proposal = self._propose_cerebellum_anchor_repair(failure_ctx, manifest)
+        except Exception as exc:
+            return None, f"cerebellum_drift_resolver raised {type(exc).__name__}: {exc}"
+        if proposal is not None:
+            return proposal, ""
+
         if self.repair_callback is not None:
             try:
                 proposal = self.repair_callback(failure_ctx, manifest)
@@ -544,6 +972,154 @@ class SelfHealingEngine:
                 return proposal, ""
 
         return None, "no applicable repair proposal found"
+
+    def heal_playbook_drift(
+        self,
+        playbook: Any,
+        inputs: Mapping[str, Any],
+        *,
+        step_executor: Any,
+        drift_resolver: Any = None,
+        out_dir: Path | str | None = None,
+    ) -> tuple[Any, Any, Any]:
+        """Replay a CompiledPlaybook with automatic drift healing and optional persistence."""
+        from fractalpus.smartscripts.trajectory_cerebellum import (
+            ProceduralCerebellumEngine,
+        )
+
+        engine = ProceduralCerebellumEngine(
+            default_drift_resolver=drift_resolver or self.drift_resolver,
+        )
+        receipt, updated_playbook, heal_receipt = engine.replay(
+            playbook,
+            inputs,
+            step_executor=step_executor,
+            auto_heal=True,
+        )
+
+        if out_dir is not None:
+            playbook_id = str(getattr(updated_playbook, "playbook_id", "") or "")
+            if (
+                not playbook_id
+                or "/" in playbook_id
+                or "\\" in playbook_id
+                or ".." in playbook_id
+            ):
+                raise ValueError(
+                    f"Invalid playbook_id for persistence: {playbook_id!r}"
+                )
+            playbook_dir = Path(out_dir) / playbook_id
+            new_version = int(updated_playbook.version)
+            if heal_receipt is not None and bool(getattr(receipt, "verified", False)):
+                playbook_dir.mkdir(parents=True, exist_ok=True)
+                active_file = f"v{new_version}.playbook.json"
+                updated_playbook.save(playbook_dir / active_file)
+
+                active_path = playbook_dir / "active_playbook.json"
+                prior_active: dict[str, Any] = {}
+                if active_path.exists():
+                    try:
+                        loaded = json.loads(active_path.read_text(encoding="utf-8"))
+                        if isinstance(loaded, dict):
+                            prior_active = loaded
+                    except (OSError, json.JSONDecodeError):
+                        prior_active = {}
+
+                version_set: set[int] = {int(playbook.version), new_version}
+                prior_versions_raw = prior_active.get("versions")
+                if isinstance(prior_versions_raw, list):
+                    for v in prior_versions_raw:
+                        if type(v) is int:
+                            version_set.add(v)
+                        elif isinstance(v, dict) and type(v.get("version")) is int:
+                            version_set.add(v["version"])
+                raw_active = prior_active.get("active_version")
+                if type(raw_active) is int:
+                    version_set.add(raw_active)
+                versions: list[int] = sorted(version_set)
+
+                prior_history_raw = prior_active.get("history")
+                history: list[dict[str, Any]] = (
+                    [dict(e) for e in prior_history_raw if isinstance(e, dict)]
+                    if isinstance(prior_history_raw, list)
+                    else []
+                )
+
+                active_sha256 = str(
+                    getattr(updated_playbook, "playbook_sha256", "") or ""
+                )
+                now_utc = _utc_now_iso()
+                previous_version = prior_active.get("active_version")
+                if previous_version is None:
+                    previous_version = int(playbook.version)
+
+                heal_history_entry: dict[str, Any] = {
+                    "version": new_version,
+                    "parent_version": int(playbook.version),
+                    "playbook_sha256": active_sha256,
+                    "filename": active_file,
+                    "reason": "healed",
+                    "timestamp_utc": now_utc,
+                    "event": "heal",
+                    "old_version": int(
+                        getattr(heal_receipt, "old_version", playbook.version)
+                    ),
+                    "new_version": new_version,
+                    "old_playbook_sha256": str(
+                        getattr(heal_receipt, "old_playbook_sha256", "") or ""
+                    ),
+                    "new_playbook_sha256": str(
+                        getattr(heal_receipt, "new_playbook_sha256", active_sha256)
+                        or ""
+                    ),
+                    "drift_kind": str(getattr(heal_receipt, "drift_kind", "") or ""),
+                    "resolver_name": str(
+                        getattr(heal_receipt, "resolver_name", "") or ""
+                    ),
+                    "resolver_kind": str(
+                        getattr(heal_receipt, "resolver_kind", "") or ""
+                    ),
+                    "model_id": str(getattr(heal_receipt, "model_id", "") or ""),
+                    "heal_id": str(getattr(heal_receipt, "heal_id", "") or ""),
+                }
+                history.append(heal_history_entry)
+
+                active_payload: dict[str, Any] = {
+                    "playbook_id": playbook_id,
+                    "workflow_name": str(
+                        getattr(updated_playbook, "workflow_name", "") or ""
+                    ),
+                    "active_version": new_version,
+                    "previous_version": previous_version,
+                    "active_filename": active_file,
+                    "active_file": active_file,
+                    "active_sha256": active_sha256,
+                    "versions": versions,
+                    "history": history,
+                    "updated_utc": now_utc,
+                }
+                _write_json_atomic(active_path, active_payload)
+
+                self._reset_health(playbook_dir, playbook_id, new_version)
+                old_version = int(playbook.version)
+                if old_version != new_version:
+                    health_file = _health_path(playbook_dir)
+                    if health_file.exists():
+                        health_data = _load_health(playbook_dir, playbook_id)
+                        if str(old_version) in health_data.get("versions", {}):
+                            self._reset_health(playbook_dir, playbook_id, old_version)
+            elif not bool(getattr(receipt, "verified", False)):
+                self._record_failure(
+                    playbook_dir,
+                    playbook_id,
+                    new_version,
+                    str(
+                        getattr(receipt, "error_message", "")
+                        or "playbook_drift_heal_failed"
+                    ),
+                )
+
+        return (receipt, updated_playbook, heal_receipt)
 
     def heal_and_resume(
         self,

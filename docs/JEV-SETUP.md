@@ -6,7 +6,7 @@
 
 ## What It Does & Why It's Powerful
 
-**Jev System-1** is Fractalpus's sub-second reflex engine (`jev_gates.py`, `jev_watch.py`). While your primary coding agents (L0–L3) handle deep reasoning and implementation, Jev runs lightweight, low-latency checks in the background:
+**Jev System-1** is Fractalpus's sub-second reflex engine (`jev_gates.py`, `jev_watch.py`), powered by the **hosted Typesafe AI API** (`https://api.typesafe.ai`, model `jev-1.16.0`, with estimated per-call API cost logged as `cost_usd_est` in `.ops/jev_receipts.jsonl`). While your primary coding agents (L0–L3) handle deep reasoning and implementation, Jev runs lightweight, low-latency checks in the background:
 
 - **Fast-Path Triage**: Classifies incoming issues, diffs, and alerts in under a second.
 - **Deliverable Auditing**: Sanity-checks agent outputs against acceptance criteria before handoff.
@@ -20,7 +20,7 @@
 
 ## Step-by-Step: Getting & Setting `JEV_API_KEY`
 
-Jev System-1 (`scripts/jev_adapter.py`) calls **Typesafe AI** (`https://api.typesafe.ai`, model `jev-1.16.0`) using **`JEV_API_KEY`** — it is **not** a Gemini API / Google AI Studio service.
+Jev System-1 (`scripts/jev_adapter.py`) calls the **hosted Typesafe AI API** (`https://api.typesafe.ai`, model `jev-1.16.0`) using **`JEV_API_KEY`**, logging estimated per-call cost as `cost_usd_est` in `.ops/jev_receipts.jsonl` — it is **not** a local model and **not** a Gemini API / Google AI Studio service.
 
 1. **Get a Jev API Key**:
    - Obtain a `JEV_API_KEY` for Typesafe AI (`https://api.typesafe.ai`).
@@ -64,7 +64,7 @@ Confirm that `jev` reports `ready` (healthy/ready).
 ### Cleanly Skip Jev (Offline-Safe Fail-Open)
 Jev System-1 is **strictly optional** and designed for **deterministic offline-safe fail-open** behavior:
 - If `JEV_API_KEY` is not set (or you are offline / air-gapped), Jev gates cleanly skip without blocking your agents, hooks, or CI.
-- No extra flags are required—Fractalpus automatically falls back to deterministic local checks (`jev.adapter_offline` and `jev.gates_offline` probes in `fractalpus/live_probes.py`).
+- No extra flags are required—Fractalpus automatically falls back to deterministic offline heuristics (`jev.adapter_offline` and `jev.gates_offline` probes in `fractalpus/live_probes.py`), **not** a local Jev model.
 
 ## Full Jeverage Receipts & Offline Parity
 

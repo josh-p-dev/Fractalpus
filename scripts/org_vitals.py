@@ -1004,7 +1004,7 @@ def _count_jev_live_receipts(
     now_ts: float | None = None,
     max_age_s: float = 86400.0,
 ) -> int:
-    """Count validated, recent local Jev live traffic receipts under ``.ops``."""
+    """Count validated, recent hosted Jev API live traffic receipts recorded under ``.ops``."""
     if not ops_dir.is_dir():
         return 0
 
@@ -1073,7 +1073,7 @@ def _check_jev_live(
     cold_day1_repo: bool = False,
     ephemeral_worktree: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, str]]]:
-    """Check whether enabled Jev engines have recorded any local live traffic."""
+    """Check whether enabled hosted Jev API engines have recorded any live traffic receipts under ``.ops``."""
     enabled_hooks: list[str] = []
     raw_hooks = jev_cfg.get("live_hooks")
     if isinstance(raw_hooks, Mapping):
@@ -1117,9 +1117,9 @@ def _check_jev_live(
                 "code": "JEV_COVERAGE_ADVISORY",
                 "severity": _ADVISORY_SEVERITY,
                 "detail": (
-                    f"Zero local Jev live receipts found under .ops while active "
+                    f"Zero hosted Jev API live receipts recorded under .ops while active "
                     f"(gear={active_gear}, enabled_hooks=[{hooks_summary}]) "
-                    f"(clean ephemeral worktree without local Jev history)."
+                    f"(clean ephemeral worktree without .ops Jev receipt history)."
                 ),
             }
             return (
@@ -1138,7 +1138,7 @@ def _check_jev_live(
             "code": "SUBSYSTEM_DORMANT",
             "severity": "alarm",
             "detail": (
-                f"Zero local Jev live receipts found under .ops while active "
+                f"Zero hosted Jev API live receipts recorded under .ops while active "
                 f"(gear={active_gear}, enabled_hooks=[{hooks_summary}])."
             ),
         }

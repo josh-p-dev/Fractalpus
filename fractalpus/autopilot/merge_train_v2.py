@@ -1,0 +1,796 @@
+"""Deterministic <5s Merge-Train v2 daemon and Never-Freeze Branch-Cut Release engine."""
+
+from __future__ import annotations
+
+import dataclasses
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import fnmatch
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+from typing import Any, Callable, Sequence
+
+CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
+
+DEFAULT_FORBIDDEN_PATH_PATTERNS: tuple[str, ...] = (
+    ".env",
+    ".env.*",
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "*id_rsa*",
+    "*id_ed25519*",
+    "secrets/*",
+    "*/secrets/*",
+    "*credentials*.json",
+    ".ops/captures/*",
+    "*.cul-capture.*",
+    "*.cul-capture.png",
+    "*.cul-capture.mp4",
+)
+
+SAFETY_CHECK_KEYWORDS: tuple[str, ...] = (
+    "anti_theater_guard",
+    "anti-theater",
+    "check_public_hygiene",
+    "public_hygiene",
+    "public-hygiene",
+)
+
+GREEN_CHECK_CONCLUSIONS: frozenset[str] = frozenset({"SUCCESS", "SKIPPED", "NEUTRAL"})
+FAILED_CHECK_CONCLUSIONS: frozenset[str] = frozenset(
+    {"FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE", "ERROR"}
+)
+ELIGIBLE_MERGE_STATES: frozenset[str] = frozenset({"CLEAN", "HAS_HOOKS"})
+CONFLICT_MERGE_STATES: frozenset[str] = frozenset({"DIRTY", "CONFLICTING"})
+
+_LINKED_ISSUE_RE = re.compile(
+    r"(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)",
+    re.IGNORECASE,
+)
+_SEMVER_RE = re.compile(r"^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$")
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _default_runner(
+    cmd: Sequence[str],
+    *,
+    cwd: Path | str | None = None,
+    timeout: float = 60.0,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        list(cmd),
+        cwd=str(cwd) if cwd is not None else None,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def _append_jsonl(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(payload, sort_keys=True) + "\n")
+
+
+def _load_repo_forbidden_patterns(repo_dir: Path) -> tuple[str, ...]:
+    patterns: list[str] = list(DEFAULT_FORBIDDEN_PATH_PATTERNS)
+    for rel in ("fractalpus.config.json", ".ops/fractalpus.json"):
+        cfg_path = repo_dir / rel
+        if not cfg_path.is_file():
+            continue
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        extra = (data.get("safety_rails") or {}).get("forbidden_path_patterns") or []
+        for pat in extra:
+            if isinstance(pat, str) and pat.strip() and pat not in patterns:
+                patterns.append(pat.strip())
+    return tuple(patterns)
+
+
+def _extract_pr_files(pr: dict[str, Any]) -> list[str]:
+    raw_files = pr.get("files") or []
+    result: list[str] = []
+    for item in raw_files:
+        if isinstance(item, str):
+            result.append(item.replace("\\", "/"))
+        elif isinstance(item, dict) and item.get("path"):
+            result.append(str(item["path"]).replace("\\", "/"))
+    return sorted(set(result))
+
+
+def _check_name(check: dict[str, Any]) -> str:
+    return str(check.get("name") or check.get("context") or "").strip()
+
+
+def _classify_status_check(check: dict[str, Any]) -> str:
+    """Return 'green', 'pending', or 'failed' for a GitHub statusCheckRollup entry."""
+    # StatusContext uses 'state'; CheckRun uses 'status' + 'conclusion'
+    if "state" in check and "conclusion" not in check:
+        state = str(check.get("state") or "").upper()
+        if state == "SUCCESS":
+            return "green"
+        if state in ("PENDING", "EXPECTED", ""):
+            return "pending"
+        return "failed"
+
+    status = str(check.get("status") or "").upper()
+    conclusion = str(check.get("conclusion") or "").upper()
+    if status and status != "COMPLETED":
+        return "pending"
+    if conclusion in GREEN_CHECK_CONCLUSIONS:
+        return "green"
+    if not conclusion:
+        return "pending"
+    return "failed"
+
+
+def check_immutable_safety_rails(
+    files: Sequence[str],
+    status_checks: Sequence[dict[str, Any]],
+    forbidden_patterns: Sequence[str] | None = None,
+) -> list[str]:
+    """Verify PR files and required safety checks against immutable safety rails."""
+    patterns = tuple(forbidden_patterns) if forbidden_patterns is not None else DEFAULT_FORBIDDEN_PATH_PATTERNS
+    violations: list[str] = []
+
+    for raw_path in files:
+        norm = raw_path.replace("\\", "/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        basename = Path(norm).name
+        for pat in patterns:
+            if fnmatch.fnmatch(norm, pat) or fnmatch.fnmatch(basename, pat):
+                violations.append(f"forbidden_path:{norm} (matched {pat})")
+                break
+
+    for check in status_checks:
+        name = _check_name(check).lower()
+        if any(kw in name for kw in SAFETY_CHECK_KEYWORDS):
+            if _classify_status_check(check) == "failed":
+                violations.append(f"safety_check_failed:{_check_name(check)}")
+
+    return violations
+
+
+@dataclass(frozen=True)
+class PREligibilityResult:
+    """Evaluation outcome for a single open pull request."""
+
+    pr_number: int
+    head_ref: str
+    eligible: bool
+    reason: str
+    escalate: bool = False
+    violations: tuple[str, ...] = field(default_factory=tuple)
+    files: tuple[str, ...] = field(default_factory=tuple)
+    created_at: str = ""
+    title: str = ""
+    body: str = ""
+
+
+def evaluate_pr_eligibility(
+    pr: dict[str, Any],
+    forbidden_patterns: Sequence[str] | None = None,
+) -> PREligibilityResult:
+    """Evaluate whether a PR is eligible for deterministic autonomous merge."""
+    pr_number = int(pr["number"])
+    head_ref = str(pr.get("headRefName") or "")
+    files = tuple(_extract_pr_files(pr))
+    created_at = str(pr.get("createdAt") or "")
+    title = str(pr.get("title") or "")
+    body = str(pr.get("body") or "")
+    checks = list(pr.get("statusCheckRollup") or [])
+
+    if pr.get("isDraft"):
+        return PREligibilityResult(
+            pr_number=pr_number,
+            head_ref=head_ref,
+            eligible=False,
+            reason="draft",
+            escalate=False,
+            files=files,
+            created_at=created_at,
+            title=title,
+            body=body,
+        )
+
+    violations = tuple(check_immutable_safety_rails(files, checks, forbidden_patterns))
+    if violations:
+        return PREligibilityResult(
+            pr_number=pr_number,
+            head_ref=head_ref,
+            eligible=False,
+            reason="safety_rail_violation",
+            escalate=True,
+            violations=violations,
+            files=files,
+            created_at=created_at,
+            title=title,
+            body=body,
+        )
+
+    mergeable = str(pr.get("mergeable") or "").upper()
+    merge_state = str(pr.get("mergeStateStatus") or "").upper()
+    if mergeable == "CONFLICTING" or merge_state in CONFLICT_MERGE_STATES:
+        return PREligibilityResult(
+            pr_number=pr_number,
+            head_ref=head_ref,
+            eligible=False,
+            reason="merge_conflict",
+            escalate=True,
+            files=files,
+            created_at=created_at,
+            title=title,
+            body=body,
+        )
+    if mergeable != "MERGEABLE":
+        return PREligibilityResult(
+            pr_number=pr_number,
+            head_ref=head_ref,
+            eligible=False,
+            reason=f"not_mergeable:{mergeable or 'UNKNOWN'}",
+            escalate=False,
+            files=files,
+            created_at=created_at,
+            title=title,
+            body=body,
+        )
+    if merge_state not in ELIGIBLE_MERGE_STATES:
+        return PREligibilityResult(
+            pr_number=pr_number,
+            head_ref=head_ref,
+            eligible=False,
+            reason=f"merge_state_blocked:{merge_state or 'UNKNOWN'}",
+            escalate=False,
+            files=files,
+            created_at=created_at,
+            title=title,
+            body=body,
+        )
+
+    pending_checks: list[str] = []
+    failed_checks: list[str] = []
+    for check in checks:
+        cls = _classify_status_check(check)
+        if cls == "pending":
+            pending_checks.append(_check_name(check) or "unnamed")
+        elif cls == "failed":
+            failed_checks.append(_check_name(check) or "unnamed")
+
+    if failed_checks:
+        return PREligibilityResult(
+            pr_number=pr_number,
+            head_ref=head_ref,
+            eligible=False,
+            reason=f"checks_failed:{','.join(failed_checks)}",
+            escalate=True,
+            files=files,
+            created_at=created_at,
+            title=title,
+            body=body,
+        )
+    if pending_checks:
+        return PREligibilityResult(
+            pr_number=pr_number,
+            head_ref=head_ref,
+            eligible=False,
+            reason=f"checks_pending:{','.join(pending_checks)}",
+            escalate=False,
+            files=files,
+            created_at=created_at,
+            title=title,
+            body=body,
+        )
+
+    return PREligibilityResult(
+        pr_number=pr_number,
+        head_ref=head_ref,
+        eligible=True,
+        reason="eligible",
+        escalate=False,
+        files=files,
+        created_at=created_at,
+        title=title,
+        body=body,
+    )
+
+
+def order_disjoint_prs(
+    eligible_prs: Sequence[PREligibilityResult],
+) -> tuple[list[PREligibilityResult], list[tuple[PREligibilityResult, list[str]]]]:
+    """Order oldest green PRs first, deferring PRs that overlap already-selected file sets."""
+    ordered = sorted(eligible_prs, key=lambda item: (item.created_at, item.pr_number))
+    selected: list[PREligibilityResult] = []
+    deferred: list[tuple[PREligibilityResult, list[str]]] = []
+    claimed_files: set[str] = set()
+
+    for pr in ordered:
+        pr_files = set(pr.files)
+        overlap = sorted(claimed_files & pr_files)
+        if overlap:
+            deferred.append((pr, overlap))
+            continue
+        selected.append(pr)
+        claimed_files.update(pr_files)
+
+    return selected, deferred
+
+
+def match_worktree_for_branch(
+    worktree_porcelain: str,
+    branch_name: str,
+    repo_root: Path | None = None,
+) -> list[Path]:
+    """Return non-main worktree paths checked out to ``branch_name``."""
+    target_ref = f"refs/heads/{branch_name}"
+    resolved_root = repo_root.resolve() if repo_root is not None else None
+    matches: list[Path] = []
+
+    current_path: Path | None = None
+    current_branch: str | None = None
+
+    def _flush() -> None:
+        if current_path is None or current_branch != target_ref:
+            return
+        if resolved_root is not None and current_path.resolve() == resolved_root:
+            return
+        matches.append(current_path)
+
+    for raw_line in worktree_porcelain.splitlines():
+        line = raw_line.strip()
+        if not line:
+            _flush()
+            current_path = None
+            current_branch = None
+            continue
+        if line.startswith("worktree "):
+            current_path = Path(line[len("worktree ") :].strip())
+        elif line.startswith("branch "):
+            current_branch = line[len("branch ") :].strip()
+    _flush()
+    return matches
+
+
+def extract_linked_issues(body: str) -> list[int]:
+    """Extract unique issue numbers referenced by Closes/Fixes/Resolves #N."""
+    seen: set[int] = set()
+    issues: list[int] = []
+    for match in _LINKED_ISSUE_RE.finditer(body or ""):
+        num = int(match.group(1))
+        if num not in seen:
+            seen.add(num)
+            issues.append(num)
+    return issues
+
+
+def normalize_release_version(version: str) -> tuple[str, str]:
+    """Return ``(tag, bare_semver)`` such as ``('v3.9.0', '3.9.0')``."""
+    match = _SEMVER_RE.match(version.strip())
+    if not match:
+        raise ValueError(f"Invalid semantic version: {version!r} (expected vX.Y.Z)")
+    bare = match.group(1)
+    return f"v{bare}", bare
+
+
+@dataclass
+class MergeCycleResult:
+    """Structured receipt for a single MergeTrainDaemonV2 polling cycle."""
+
+    timestamp: str
+    duration_ms: float
+    dry_run: bool
+    scanned_count: int
+    merged_prs: list[int] = field(default_factory=list)
+    planned_prs: list[int] = field(default_factory=list)
+    skipped_prs: list[dict[str, Any]] = field(default_factory=list)
+    escalations: list[dict[str, Any]] = field(default_factory=list)
+    worktrees_removed: list[str] = field(default_factory=list)
+    issues_closed: list[int] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+
+class MergeTrainDaemonV2:
+    """Deterministic background merge-train daemon targeting <5s per cycle."""
+
+    def __init__(
+        self,
+        repo_dir: Path | str | None = None,
+        *,
+        dry_run: bool = False,
+        interval_seconds: float = 5.0,
+        audit_log_path: Path | None = None,
+        escalations_log_path: Path | None = None,
+        runner: CommandRunner | None = None,
+    ) -> None:
+        self.repo_dir = Path(repo_dir).resolve() if repo_dir is not None else Path.cwd().resolve()
+        self.dry_run = dry_run
+        self.interval_seconds = float(interval_seconds)
+        self.audit_log_path = audit_log_path or (self.repo_dir / ".ops" / "autopilot" / "merge_train_v2.jsonl")
+        self.escalations_log_path = escalations_log_path or (
+            self.repo_dir / ".ops" / "autopilot" / "escalations.jsonl"
+        )
+        self.runner: CommandRunner = runner or _default_runner
+
+    def _poll_open_prs(self) -> list[dict[str, Any]]:
+        fields = (
+            "number,title,isDraft,mergeable,mergeStateStatus,"
+            "statusCheckRollup,headRefName,files,createdAt,body"
+        )
+        proc = self.runner(
+            ["gh", "pr", "list", "--state", "open", "--json", fields],
+            cwd=self.repo_dir,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"gh pr list failed ({proc.returncode}): {proc.stderr.strip()}")
+        raw = proc.stdout.strip() or "[]"
+        data = json.loads(raw)
+        if not isinstance(data, list):
+            raise RuntimeError("gh pr list returned non-list JSON")
+        return data
+
+    def _cleanup_worktrees_for_branch(self, branch_name: str) -> list[str]:
+        if not branch_name:
+            return []
+        proc = self.runner(["git", "worktree", "list", "--porcelain"], cwd=self.repo_dir)
+        if proc.returncode != 0:
+            return []
+        removed: list[str] = []
+        for wt_path in match_worktree_for_branch(proc.stdout, branch_name, repo_root=self.repo_dir):
+            rm_proc = self.runner(
+                ["git", "worktree", "remove", "--force", str(wt_path)],
+                cwd=self.repo_dir,
+            )
+            if rm_proc.returncode == 0:
+                removed.append(str(wt_path))
+        return removed
+
+    def _ensure_linked_issues_closed(self, body: str) -> list[int]:
+        closed: list[int] = []
+        for issue_num in extract_linked_issues(body):
+            view_proc = self.runner(
+                ["gh", "issue", "view", str(issue_num), "--json", "state"],
+                cwd=self.repo_dir,
+            )
+            if view_proc.returncode != 0:
+                continue
+            try:
+                state = str(json.loads(view_proc.stdout or "{}").get("state") or "").upper()
+            except Exception:
+                continue
+            if state == "OPEN":
+                close_proc = self.runner(
+                    ["gh", "issue", "close", str(issue_num)],
+                    cwd=self.repo_dir,
+                )
+                if close_proc.returncode == 0:
+                    closed.append(issue_num)
+        return closed
+
+    def run_once(self) -> MergeCycleResult:
+        started = time.perf_counter()
+        ts = _utc_now_iso()
+        result = MergeCycleResult(
+            timestamp=ts,
+            duration_ms=0.0,
+            dry_run=self.dry_run,
+            scanned_count=0,
+        )
+
+        try:
+            open_prs = self._poll_open_prs()
+        except Exception as exc:
+            result.errors.append(str(exc))
+            result.duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            _append_jsonl(self.audit_log_path, {"event": "merge_train_cycle", **result.to_dict()})
+            return result
+
+        result.scanned_count = len(open_prs)
+        forbidden_patterns = _load_repo_forbidden_patterns(self.repo_dir)
+
+        eligible: list[PREligibilityResult] = []
+        for pr in open_prs:
+            ev = evaluate_pr_eligibility(pr, forbidden_patterns=forbidden_patterns)
+            if ev.eligible:
+                eligible.append(ev)
+                continue
+            result.skipped_prs.append(
+                {
+                    "pr_number": ev.pr_number,
+                    "head_ref": ev.head_ref,
+                    "reason": ev.reason,
+                    "violations": list(ev.violations),
+                }
+            )
+            if ev.escalate:
+                alert = {
+                    "event": "merge_train_escalation",
+                    "timestamp": ts,
+                    "pr_number": ev.pr_number,
+                    "head_ref": ev.head_ref,
+                    "reason": ev.reason,
+                    "violations": list(ev.violations),
+                    "dry_run": self.dry_run,
+                }
+                result.escalations.append(alert)
+                _append_jsonl(self.escalations_log_path, alert)
+
+        selected, deferred = order_disjoint_prs(eligible)
+        for pr_ev, overlap in deferred:
+            result.skipped_prs.append(
+                {
+                    "pr_number": pr_ev.pr_number,
+                    "head_ref": pr_ev.head_ref,
+                    "reason": "disjoint_overlap_deferred",
+                    "overlapping_files": overlap,
+                }
+            )
+
+        for pr_ev in selected:
+            if self.dry_run:
+                result.planned_prs.append(pr_ev.pr_number)
+                continue
+
+            merge_proc = self.runner(
+                ["gh", "pr", "merge", str(pr_ev.pr_number), "--squash", "--delete-branch"],
+                cwd=self.repo_dir,
+            )
+            if merge_proc.returncode != 0:
+                err_msg = f"gh pr merge #{pr_ev.pr_number} failed: {merge_proc.stderr.strip()}"
+                result.errors.append(err_msg)
+                alert = {
+                    "event": "merge_train_escalation",
+                    "timestamp": ts,
+                    "pr_number": pr_ev.pr_number,
+                    "head_ref": pr_ev.head_ref,
+                    "reason": "merge_command_failed",
+                    "detail": err_msg,
+                    "dry_run": False,
+                }
+                result.escalations.append(alert)
+                _append_jsonl(self.escalations_log_path, alert)
+                continue
+
+            result.merged_prs.append(pr_ev.pr_number)
+
+            pull_proc = self.runner(["git", "pull", "--ff-only", "origin", "main"], cwd=self.repo_dir)
+            if pull_proc.returncode != 0:
+                result.errors.append(f"git pull --ff-only origin main failed: {pull_proc.stderr.strip()}")
+
+            result.worktrees_removed.extend(self._cleanup_worktrees_for_branch(pr_ev.head_ref))
+            result.issues_closed.extend(self._ensure_linked_issues_closed(pr_ev.body))
+
+        result.duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        _append_jsonl(self.audit_log_path, {"event": "merge_train_cycle", **result.to_dict()})
+        return result
+
+    def run_daemon(self, *, max_cycles: int | None = None) -> list[MergeCycleResult]:
+        cycles: list[MergeCycleResult] = []
+        count = 0
+        try:
+            while max_cycles is None or count < max_cycles:
+                t0 = time.perf_counter()
+                cycles.append(self.run_once())
+                count += 1
+                if max_cycles is not None and count >= max_cycles:
+                    break
+                elapsed = time.perf_counter() - t0
+                sleep_s = max(0.0, self.interval_seconds - elapsed)
+                if sleep_s > 0:
+                    time.sleep(sleep_s)
+        except KeyboardInterrupt:
+            pass
+        return cycles
+
+
+@dataclass
+class BranchCutReleaseResult:
+    """Structured receipt for a Never-Freeze release/vX.Y.Z branch-cut."""
+
+    timestamp: str
+    version_tag: str
+    bare_version: str
+    branch_name: str
+    worktree_path: str
+    base_ref: str
+    dry_run: bool
+    pushed: bool = False
+    tag_created: bool = False
+    backport_pr_url: str = ""
+    steps: list[dict[str, Any]] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+
+class NeverFreezeBranchCutRelease:
+    """Cut an isolated release/vX.Y.Z worktree & branch without freezing main."""
+
+    def __init__(
+        self,
+        repo_dir: Path | str | None = None,
+        *,
+        audit_log_path: Path | None = None,
+        runner: CommandRunner | None = None,
+    ) -> None:
+        self.repo_dir = Path(repo_dir).resolve() if repo_dir is not None else Path.cwd().resolve()
+        self.audit_log_path = audit_log_path or (self.repo_dir / ".ops" / "autopilot" / "merge_train_v2.jsonl")
+        self.runner: CommandRunner = runner or _default_runner
+
+    def _resolve_base_ref(self) -> str:
+        proc = self.runner(["git", "rev-parse", "--verify", "origin/main"], cwd=self.repo_dir)
+        if proc.returncode == 0:
+            return "origin/main"
+        return "main"
+
+    def execute(
+        self,
+        version: str,
+        *,
+        dry_run: bool = False,
+        push: bool = True,
+        open_backport_pr: bool = False,
+        worktree_base: Path | str | None = None,
+    ) -> BranchCutReleaseResult:
+        tag, bare = normalize_release_version(version)
+        branch_name = f"release/{tag}"
+        base_dir = (
+            Path(worktree_base).resolve()
+            if worktree_base is not None
+            else (self.repo_dir.parent / ".release-worktrees").resolve()
+        )
+        wt_path = base_dir / f"release-{tag}"
+        base_ref = self._resolve_base_ref()
+
+        result = BranchCutReleaseResult(
+            timestamp=_utc_now_iso(),
+            version_tag=tag,
+            bare_version=bare,
+            branch_name=branch_name,
+            worktree_path=str(wt_path),
+            base_ref=base_ref,
+            dry_run=dry_run,
+        )
+
+        planned_steps = [
+            {"step": "worktree_add", "cmd": ["git", "worktree", "add", "-b", branch_name, str(wt_path), base_ref]},
+            {"step": "sync_living_docs", "cmd": [sys.executable, "scripts/sync_living_docs.py"]},
+            {"step": "check_release_parity", "cmd": [sys.executable, "scripts/check_release_parity.py", "--dry-run"]},
+            {"step": "check_public_hygiene", "cmd": [sys.executable, "scripts/check_public_hygiene.py"]},
+            {"step": "commit_release", "cmd": ["git", "commit", "-m", f"chore(release): cut {tag}"]},
+            {"step": "tag_release", "cmd": ["git", "tag", "-a", tag, "-m", f"Release {tag}"]},
+        ]
+        if push:
+            planned_steps.append({"step": "push_release", "cmd": ["git", "push", "origin", branch_name, tag]})
+        if open_backport_pr:
+            planned_steps.append(
+                {
+                    "step": "backport_pr",
+                    "cmd": [
+                        "gh",
+                        "pr",
+                        "create",
+                        "--base",
+                        "main",
+                        "--head",
+                        branch_name,
+                        "--title",
+                        f"chore(release): backport {tag} changelog & version files",
+                        "--body",
+                        f"Automated never-freeze backport from `{branch_name}`.",
+                    ],
+                }
+            )
+
+        if dry_run:
+            result.steps = [{**s, "status": "planned"} for s in planned_steps]
+            _append_jsonl(self.audit_log_path, {"event": "branch_cut_release", **result.to_dict()})
+            return result
+
+        wt_path.parent.mkdir(parents=True, exist_ok=True)
+        add_proc = self.runner(
+            ["git", "worktree", "add", "-b", branch_name, str(wt_path), base_ref],
+            cwd=self.repo_dir,
+        )
+        result.steps.append({"step": "worktree_add", "returncode": add_proc.returncode})
+        if add_proc.returncode != 0:
+            result.errors.append(f"git worktree add failed: {add_proc.stderr.strip()}")
+            _append_jsonl(self.audit_log_path, {"event": "branch_cut_release", **result.to_dict()})
+            return result
+
+        # Run optional release-prep scripts inside the isolated worktree (never touching main)
+        for step_name, rel_script, extra_args in (
+            ("sync_living_docs", "scripts/sync_living_docs.py", []),
+            ("check_release_parity", "scripts/check_release_parity.py", ["--dry-run"]),
+            ("check_public_hygiene", "scripts/check_public_hygiene.py", []),
+        ):
+            script_path = wt_path / rel_script
+            if not script_path.is_file():
+                result.steps.append({"step": step_name, "status": "skipped_missing"})
+                continue
+            proc = self.runner([sys.executable, str(script_path), *extra_args], cwd=wt_path)
+            result.steps.append({"step": step_name, "returncode": proc.returncode})
+            if proc.returncode != 0:
+                result.errors.append(f"{step_name} failed ({proc.returncode}): {proc.stderr.strip()}")
+                _append_jsonl(self.audit_log_path, {"event": "branch_cut_release", **result.to_dict()})
+                return result
+
+        # Stage and commit any generated release changes on release/vX.Y.Z
+        status_proc = self.runner(["git", "status", "--porcelain"], cwd=wt_path)
+        if status_proc.returncode == 0 and status_proc.stdout.strip():
+            self.runner(["git", "add", "-A"], cwd=wt_path)
+            commit_proc = self.runner(
+                ["git", "commit", "-m", f"chore(release): cut {tag}"],
+                cwd=wt_path,
+            )
+            result.steps.append({"step": "commit_release", "returncode": commit_proc.returncode})
+            if commit_proc.returncode != 0:
+                result.errors.append(f"git commit failed: {commit_proc.stderr.strip()}")
+                _append_jsonl(self.audit_log_path, {"event": "branch_cut_release", **result.to_dict()})
+                return result
+        else:
+            result.steps.append({"step": "commit_release", "status": "clean_no_changes"})
+
+        tag_proc = self.runner(
+            ["git", "tag", "-a", tag, "-m", f"Release {tag}"],
+            cwd=wt_path,
+        )
+        result.steps.append({"step": "tag_release", "returncode": tag_proc.returncode})
+        if tag_proc.returncode != 0:
+            result.errors.append(f"git tag failed: {tag_proc.stderr.strip()}")
+            _append_jsonl(self.audit_log_path, {"event": "branch_cut_release", **result.to_dict()})
+            return result
+        result.tag_created = True
+
+        if push:
+            push_proc = self.runner(
+                ["git", "push", "origin", branch_name, tag],
+                cwd=wt_path,
+            )
+            result.steps.append({"step": "push_release", "returncode": push_proc.returncode})
+            if push_proc.returncode != 0:
+                result.errors.append(f"git push failed: {push_proc.stderr.strip()}")
+                _append_jsonl(self.audit_log_path, {"event": "branch_cut_release", **result.to_dict()})
+                return result
+            result.pushed = True
+
+        if open_backport_pr:
+            pr_proc = self.runner(
+                [
+                    "gh",
+                    "pr",
+                    "create",
+                    "--base",
+                    "main",
+                    "--head",
+                    branch_name,
+                    "--title",
+                    f"chore(release): backport {tag} changelog & version files",
+                    "--body",
+                    f"Automated never-freeze backport from `{branch_name}`.",
+                ],
+                cwd=wt_path,
+            )
+            result.steps.append({"step": "backport_pr", "returncode": pr_proc.returncode})
+            if pr_proc.returncode == 0:
+                result.backport_pr_url = pr_proc.stdout.strip()
+            else:
+                result.errors.append(f"gh pr create failed: {pr_proc.stderr.strip()}")
+
+        _append_jsonl(self.audit_log_path, {"event": "branch_cut_release", **result.to_dict()})
+        return result

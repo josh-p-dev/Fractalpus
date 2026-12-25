@@ -226,16 +226,20 @@ class ProposalSynthesizer:
     def __init__(
         self,
         repo_root: str | Path,
+        ops_dir: str | Path | None = None,
         *,
         ttl_seconds: float = 86400.0,
     ) -> None:
         self.repo_root = Path(repo_root).resolve()
-        self.proposals_dir = self.repo_root / ".ops" / "rsi_proposals"
+        self._explicit_ops_dir: bool = ops_dir is not None
+        self.ops_dir: Path = (
+            Path(ops_dir) if ops_dir is not None else (self.repo_root / ".ops")
+        )
+        self.proposals_dir = self.ops_dir / "rsi_proposals"
         self.ttl_seconds = float(ttl_seconds)
 
     def _resolve_and_verify_proposals_dir(self, *, create: bool) -> Path:
-        ops_dir = self.repo_root / ".ops"
-        for comp in (ops_dir, self.proposals_dir):
+        for comp in (self.ops_dir, self.proposals_dir):
             if _is_symlink_or_junction(comp):
                 raise ValueError(
                     f"Refusing to use symlink/junction proposals path: {comp}"
@@ -246,17 +250,22 @@ class ProposalSynthesizer:
         elif not self.proposals_dir.exists():
             return self.proposals_dir
 
-        for comp in (ops_dir, self.proposals_dir):
+        for comp in (self.ops_dir, self.proposals_dir):
             if _is_symlink_or_junction(comp):
                 raise ValueError(
                     f"Refusing to use symlink/junction proposals path: {comp}"
                 )
 
+        ops_root = self.ops_dir.resolve()
         proposals_root = self.proposals_dir.resolve()
-        expected = (self.repo_root / ".ops" / "rsi_proposals").resolve()
+        expected = (ops_root / "rsi_proposals").resolve()
         if (
-            not proposals_root.is_relative_to(self.repo_root)
+            not proposals_root.is_relative_to(ops_root)
             or proposals_root != expected
+            or (
+                not self._explicit_ops_dir
+                and not proposals_root.is_relative_to(self.repo_root)
+            )
         ):
             raise ValueError(
                 f"Proposals directory {proposals_root} escapes expected path {expected}"
@@ -372,11 +381,10 @@ class ProposalSynthesizer:
         return target_path
 
     def list_proposals(self, *, include_expired: bool = False) -> list[dict[str, Any]]:
-        ops_dir = self.repo_root / ".ops"
         if (
             not self.proposals_dir.exists()
             and not _is_symlink_or_junction(self.proposals_dir)
-            and not _is_symlink_or_junction(ops_dir)
+            and not _is_symlink_or_junction(self.ops_dir)
         ):
             return []
 
@@ -415,11 +423,10 @@ class ProposalSynthesizer:
         return [data for _, data in items]
 
     def prune_expired(self, *, now: float | None = None) -> int:
-        ops_dir = self.repo_root / ".ops"
         if (
             not self.proposals_dir.exists()
             and not _is_symlink_or_junction(self.proposals_dir)
-            and not _is_symlink_or_junction(ops_dir)
+            and not _is_symlink_or_junction(self.ops_dir)
         ):
             return 0
 

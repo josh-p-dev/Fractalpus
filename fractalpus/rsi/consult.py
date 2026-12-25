@@ -22,6 +22,11 @@ SMARTSCRIPTS_CHAR_BUDGET = 250
 PRIOR_ART_CHAR_BUDGET = 200
 DEFAULT_CACHE_TTL_S = 1800
 DEFAULT_BUDGET_MS = 100.0
+_MAX_SMARTSCRIPTS_FALLBACK_DIRS = 64
+_MAX_GRAVEYARD_FALLBACK_RECORDS = 128
+_GRAVEYARD_FALLBACK_TAIL_BYTES = 65536
+_VERSION_MANIFEST_DOT_RE = re.compile(r"^v(\d+)\.manifest\.json$")
+_VERSION_DIR_RE = re.compile(r"^v(\d+)$")
 
 _HEADER = "## Pre-Flight Organism Context\n"
 _TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{1,}", re.IGNORECASE)
@@ -84,6 +89,7 @@ _UNHEALTHY_SCRIPT_STATES = frozenset(
         "inactive",
         "broken",
         "failed",
+        "unhealthy",
     }
 )
 
@@ -134,10 +140,299 @@ def _stat_sig(path: Path) -> dict[str, int] | None:
     return {"mtime_ns": int(st.st_mtime_ns), "size": int(st.st_size)}
 
 
-def _index_sig(ops_dir: Path) -> dict[str, dict[str, int] | None]:
+def _resolve_skill_manifest_path(
+    skill_dir: Path,
+    active_data: dict[str, Any] | None = None,
+) -> Path | None:
+    """Resolve the manifest path for a skill directory deterministically."""
+    if isinstance(active_data, dict):
+        ver = active_data.get("active_version")
+        if ver is not None and not isinstance(ver, bool):
+            ver_str = str(ver).strip()
+            if (
+                ver_str
+                and "/" not in ver_str
+                and "\\" not in ver_str
+                and ".." not in ver_str
+            ):
+                for candidate in (
+                    skill_dir / f"v{ver_str}.manifest.json",
+                    skill_dir / f"v{ver_str}" / "manifest.json",
+                    skill_dir / "manifest.json",
+                ):
+                    if candidate.is_file():
+                        return candidate
+                return None
+
+    direct = skill_dir / "manifest.json"
+    if direct.is_file():
+        return direct
+
+    try:
+        entries = list(skill_dir.iterdir())
+    except OSError:
+        return None
+
+    dot_candidates: list[tuple[int, Path]] = []
+    dir_candidates: list[tuple[int, Path]] = []
+    for entry in entries:
+        if entry.is_file():
+            match = _VERSION_MANIFEST_DOT_RE.match(entry.name)
+            if match:
+                dot_candidates.append((int(match.group(1)), entry))
+        elif entry.is_dir():
+            match = _VERSION_DIR_RE.match(entry.name)
+            if match:
+                mpath = entry / "manifest.json"
+                if mpath.is_file():
+                    dir_candidates.append((int(match.group(1)), mpath))
+
+    if dot_candidates:
+        dot_candidates.sort(key=lambda item: (item[0], item[1].name))
+        return dot_candidates[-1][1]
+    if dir_candidates:
+        dir_candidates.sort(key=lambda item: (item[0], item[1].parent.name))
+        return dir_candidates[-1][1]
+    return None
+
+
+def _is_active_scar(entry: dict[str, Any]) -> bool:
+    if entry.get("active") is False:
+        return False
+    if entry.get("receipt_verified") is False:
+        return False
+    trust_tier = str(entry.get("trust_tier") or "").strip().lower()
+    if trust_tier == "unverified_note":
+        return False
+    if str(entry.get("superseded_by") or "").strip():
+        return False
+    if str(entry.get("invalid_at") or "").strip():
+        return False
+    status = str(entry.get("status") or entry.get("state") or "active").strip().lower()
+    return status not in _INACTIVE_SCAR_STATES
+
+
+def _load_graveyard_scars(
+    ops_dir: Path,
+    *,
+    tail_bytes: int = _GRAVEYARD_FALLBACK_TAIL_BYTES,
+    max_records: int | None = None,
+) -> list[tuple[str, dict[str, Any]]]:
+    """Read `graveyard.jsonl` and deduplicate by `id`/`scar_id` keeping latest state."""
+    gy_path = ops_dir / "graveyard.jsonl"
+    if not gy_path.is_file():
+        return []
+    records = read_jsonl_safe(gy_path, tail_bytes=tail_bytes)
+    if max_records is not None and max_records > 0:
+        records = records[-max_records:]
+    dedup: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for idx, rec in enumerate(records):
+        rec_id = str(rec.get("id") or rec.get("scar_id") or "").strip()
+        key = rec_id if rec_id else f"gy-{idx}"
+        if key not in dedup:
+            order.append(key)
+        dedup[key] = rec
+    return [(key, dedup[key]) for key in order]
+
+
+def _is_unhealthy_script(entry: dict[str, Any]) -> bool:
+    health = str(
+        entry.get("health")
+        or entry.get("health_state")
+        or entry.get("status")
+        or "healthy"
+    ).strip().lower()
+    if health in _UNHEALTHY_SCRIPT_STATES:
+        return True
+    if (
+        entry.get("quarantined") is True
+        or entry.get("degraded") is True
+        or entry.get("enabled") is False
+        or entry.get("rollback_disabled") is True
+    ):
+        return True
+    return False
+
+
+def _load_skill_entry_from_dir(skill_dir: Path) -> dict[str, Any] | None:
+    """Build a normalized capability entry from `<skill_dir>`, skipping unhealthy skills."""
+    active_raw = _safe_load_json(skill_dir / "active.json")
+    active = active_raw if isinstance(active_raw, dict) else None
+    manifest_path = _resolve_skill_manifest_path(skill_dir, active)
+    manifest_raw = _safe_load_json(manifest_path) if manifest_path is not None else None
+    if manifest_path is not None and not isinstance(manifest_raw, dict):
+        return None
+    manifest = manifest_raw if isinstance(manifest_raw, dict) else None
+    if active is None and manifest is None:
+        return None
+
+    health_raw = _safe_load_json(skill_dir / "health.json")
+    health = health_raw if isinstance(health_raw, dict) else {}
+
+    if (
+        (active is not None and _is_unhealthy_script(active))
+        or (manifest is not None and _is_unhealthy_script(manifest))
+        or _is_unhealthy_script(health)
+    ):
+        return None
+
+    a = active or {}
+    m = manifest or {}
+
+    skill_id = str(
+        m.get("skill_id")
+        or a.get("skill_id")
+        or m.get("id")
+        or a.get("id")
+        or skill_dir.name
+    ).strip() or skill_dir.name
+
+    workflow_name = str(
+        m.get("workflow_name")
+        or a.get("workflow_name")
+        or m.get("title")
+        or a.get("title")
+        or m.get("name")
+        or a.get("name")
+        or skill_id
+    ).strip() or skill_id
+
+    active_version = a.get("active_version")
+    if active_version is None or isinstance(active_version, bool):
+        active_version = m.get("version")
+        if isinstance(active_version, bool):
+            active_version = None
+
+    steps_raw = m.get("steps")
+    if not isinstance(steps_raw, list):
+        steps_raw = a.get("steps") if isinstance(a.get("steps"), list) else []
+    steps = [s for s in steps_raw if isinstance(s, dict)]
+
+    raw_tags = m.get("tags") if isinstance(m.get("tags"), list) else a.get("tags")
+    tags = [
+        str(t).strip()
+        for t in (raw_tags or [])
+        if isinstance(t, (str, int, float)) and str(t).strip()
+    ]
+
+    script_filename = str(
+        m.get("script_filename") or a.get("script_filename") or ""
+    ).strip()
+    entrypoint = str(
+        m.get("command")
+        or m.get("entrypoint")
+        or a.get("command")
+        or a.get("entrypoint")
+        or script_filename
+        or ""
+    ).strip()
+    if not entrypoint and steps:
+        entrypoint = str(steps[0].get("action") or "").strip()
+
+    health_state = str(
+        health.get("health_state")
+        or health.get("health")
+        or health.get("status")
+        or a.get("health_state")
+        or a.get("health")
+        or a.get("status")
+        or m.get("health_state")
+        or m.get("health")
+        or "healthy"
+    ).strip().lower()
+
+    desc = str(
+        m.get("description")
+        or m.get("summary")
+        or m.get("capability")
+        or a.get("description")
+        or a.get("summary")
+        or a.get("capability")
+        or workflow_name
+        or ""
+    ).strip()
+
+    provenance = str(m.get("provenance") or a.get("provenance") or "").strip()
+
+    return {
+        "skill_id": skill_id,
+        "name": skill_id,
+        "workflow_name": workflow_name,
+        "description": desc,
+        "active_version": active_version,
+        "provenance": provenance,
+        "step_count": len(steps),
+        "steps": steps,
+        "tags": tags,
+        "script_filename": script_filename,
+        "command": entrypoint,
+        "entrypoint": entrypoint,
+        "health_state": health_state,
+        "status": health_state,
+        "degraded": False,
+        "quarantined": False,
+        "enabled": True,
+        "rollback_disabled": False,
+    }
+
+
+def _scan_smartscripts_fallback(ops_dir: Path) -> list[tuple[str, dict[str, Any]]]:
+    ss_dir = ops_dir / "smartscripts"
+    if not ss_dir.is_dir():
+        return []
+    try:
+        subdirs = [p for p in sorted(ss_dir.iterdir(), key=lambda p: p.name) if p.is_dir()]
+    except OSError:
+        return []
+    items: list[tuple[str, dict[str, Any]]] = []
+    for sdir in subdirs[:_MAX_SMARTSCRIPTS_FALLBACK_DIRS]:
+        entry = _load_skill_entry_from_dir(sdir)
+        if entry is not None:
+            items.append((str(entry["skill_id"]), entry))
+    return items
+
+
+def _smartscripts_fallback_sig(ops_dir: Path) -> dict[str, Any] | None:
+    ss_dir = ops_dir / "smartscripts"
+    if not ss_dir.is_dir():
+        return None
+    dir_sig = _stat_sig(ss_dir)
+    try:
+        subdirs = [p for p in sorted(ss_dir.iterdir(), key=lambda p: p.name) if p.is_dir()]
+    except OSError:
+        return {"dir": dir_sig, "skills": {}}
+    skills_sig: dict[str, dict[str, Any]] = {}
+    for sdir in subdirs[:_MAX_SMARTSCRIPTS_FALLBACK_DIRS]:
+        active_path = sdir / "active.json"
+        active_sig = _stat_sig(active_path)
+        active_data = _safe_load_json(active_path) if active_sig is not None else None
+        manifest_path = _resolve_skill_manifest_path(
+            sdir, active_data if isinstance(active_data, dict) else None
+        )
+        manifest_rel = (
+            manifest_path.relative_to(sdir).as_posix()
+            if manifest_path is not None
+            else None
+        )
+        manifest_sig = _stat_sig(manifest_path) if manifest_path is not None else None
+        health_sig = _stat_sig(sdir / "health.json")
+        if active_sig is not None or manifest_sig is not None or health_sig is not None:
+            skills_sig[sdir.name] = {
+                "active": active_sig,
+                "manifest": manifest_rel,
+                "manifest_sig": manifest_sig,
+                "health": health_sig,
+            }
+    return {"dir": dir_sig, "skills": skills_sig}
+
+
+def _index_sig(ops_dir: Path) -> dict[str, Any]:
     return {
         "scars": _stat_sig(ops_dir / "graveyard_scars_index.json"),
         "smartscripts": _stat_sig(ops_dir / "smartscripts" / "capability_index.json"),
+        "graveyard_jsonl": _stat_sig(ops_dir / "graveyard.jsonl"),
+        "smartscripts_fallback": _smartscripts_fallback_sig(ops_dir),
     }
 
 
@@ -209,9 +504,9 @@ def _collect_scars(
     tags: list[str],
     budget: int,
 ) -> str:
-    data = _safe_load_json(ops_dir / "graveyard_scars_index.json")
-    if data is None or budget <= 0:
+    if budget <= 0:
         return ""
+    data = _safe_load_json(ops_dir / "graveyard_scars_index.json")
 
     raw_items: list[tuple[str, dict[str, Any]]] = []
     if isinstance(data, dict):
@@ -235,13 +530,19 @@ def _collect_scars(
             if isinstance(v, dict):
                 raw_items.append((str(v.get("id") or v.get("scar_id") or f"scar-{i}"), v))
 
+    if data is None or not raw_items:
+        raw_items = _load_graveyard_scars(
+            ops_dir,
+            tail_bytes=_GRAVEYARD_FALLBACK_TAIL_BYTES,
+            max_records=_MAX_GRAVEYARD_FALLBACK_RECORDS,
+        )
+    if not raw_items:
+        return ""
+
     has_query = bool(query_tokens or owned_globs or role or tags)
     scored: list[tuple[int, str]] = []
     for key, entry in raw_items:
-        if entry.get("active") is False:
-            continue
-        status = str(entry.get("status") or entry.get("state") or "active").strip().lower()
-        if status in _INACTIVE_SCAR_STATES:
+        if not _is_active_scar(entry):
             continue
 
         advice = str(entry.get("antibody_advice") or entry.get("advice") or "").strip()
@@ -306,15 +607,18 @@ def _collect_smartscripts(
     tags: list[str],
     budget: int,
 ) -> str:
-    data = _safe_load_json(ops_dir / "smartscripts" / "capability_index.json")
-    if data is None or budget <= 0:
+    if budget <= 0:
         return ""
+    data = _safe_load_json(ops_dir / "smartscripts" / "capability_index.json")
 
     raw_items: list[tuple[str, dict[str, Any]]] = []
     if isinstance(data, dict):
-        container = data.get("scripts")
-        if container is None:
-            container = data.get("capabilities")
+        container: Any = None
+        for ckey in ("scripts", "capabilities", "skills"):
+            val = data.get(ckey)
+            if isinstance(val, (dict, list)):
+                container = val
+                break
         if isinstance(container, dict):
             for k, v in container.items():
                 if isinstance(v, dict):
@@ -323,7 +627,15 @@ def _collect_smartscripts(
             for i, v in enumerate(container):
                 if isinstance(v, dict):
                     raw_items.append(
-                        (str(v.get("id") or v.get("name") or f"script-{i}"), v)
+                        (
+                            str(
+                                v.get("id")
+                                or v.get("skill_id")
+                                or v.get("name")
+                                or f"script-{i}"
+                            ),
+                            v,
+                        )
                     )
         else:
             for k, v in data.items():
@@ -332,33 +644,58 @@ def _collect_smartscripts(
     elif isinstance(data, list):
         for i, v in enumerate(data):
             if isinstance(v, dict):
-                raw_items.append((str(v.get("id") or v.get("name") or f"script-{i}"), v))
+                raw_items.append(
+                    (
+                        str(
+                            v.get("id")
+                            or v.get("skill_id")
+                            or v.get("name")
+                            or f"script-{i}"
+                        ),
+                        v,
+                    )
+                )
+
+    if data is None or not raw_items:
+        raw_items = _scan_smartscripts_fallback(ops_dir)
+    if not raw_items:
+        return ""
 
     has_query = bool(query_tokens or owned_globs or role or tags)
     scored: list[tuple[int, str]] = []
     for key, entry in raw_items:
-        health = str(
-            entry.get("health")
-            or entry.get("health_state")
-            or entry.get("status")
-            or "healthy"
-        ).strip().lower()
-        if health in _UNHEALTHY_SCRIPT_STATES:
-            continue
-        if entry.get("quarantined") is True or entry.get("degraded") is True:
+        if _is_unhealthy_script(entry):
             continue
 
-        name = str(entry.get("name") or entry.get("id") or key).strip()
+        name = str(
+            entry.get("name") or entry.get("id") or entry.get("skill_id") or key
+        ).strip()
         desc = str(
             entry.get("description")
             or entry.get("summary")
             or entry.get("capability")
+            or entry.get("workflow_name")
+            or entry.get("title")
             or ""
         ).strip()
         entry_tags = " ".join(
             str(x) for x in (entry.get("tags") or []) if isinstance(x, str)
         )
-        cmd = str(entry.get("command") or entry.get("entrypoint") or "").strip()
+        cmd_parts: list[str] = []
+        base_cmd = str(
+            entry.get("command")
+            or entry.get("entrypoint")
+            or entry.get("script_filename")
+            or ""
+        ).strip()
+        if base_cmd:
+            cmd_parts.append(base_cmd)
+        steps = entry.get("steps")
+        if isinstance(steps, list) and steps and isinstance(steps[0], dict):
+            first_action = str(steps[0].get("action") or "").strip()
+            if first_action and first_action != base_cmd:
+                cmd_parts.append(first_action)
+        cmd = " ".join(cmd_parts)
         haystack = f"{name} {desc} {entry_tags} {cmd}".strip()
         score = _score_entry(haystack, query_tokens, owned_globs, role, tags)
         if has_query and score <= 0:
@@ -426,10 +763,11 @@ def _collect_prior_art(
     if pcp_dir.is_dir() and time.monotonic() < deadline:
         count = 0
         try:
-            for dirpath, _dirnames, filenames in os.walk(pcp_dir):
+            for dirpath, dirnames, filenames in os.walk(pcp_dir):
+                dirnames[:] = sorted(dirnames)
                 if time.monotonic() >= deadline or count >= 120:
                     break
-                for fname in filenames:
+                for fname in sorted(filenames):
                     count += 1
                     if count > 120 or time.monotonic() >= deadline:
                         break
@@ -498,6 +836,7 @@ def consult_context(
     budget_ms: float = DEFAULT_BUDGET_MS,
     cache_ttl_s: float = DEFAULT_CACHE_TTL_S,
     use_cache: bool = True,
+    include_scars: bool = True,
 ) -> dict[str, Any]:
     """Build a bounded, wave-cached pre-flight context block. Fail-open."""
     t0 = time.monotonic()
@@ -521,6 +860,7 @@ def consult_context(
                 "tags": sorted(tags_list),
                 "brief_text": brief_text,
                 "max_chars": effective_cap,
+                "include_scars": bool(include_scars),
             }
         )[:12]
         cache_path = ops_path / "rsi" / "consult_cache" / f"{safe_wave_id}_{digest}.json"
@@ -556,8 +896,12 @@ def consult_context(
                     }
 
         query_tokens = _tokenize(slot, level, role, *globs_list, *tags_list, brief_text)
-        scars = _collect_scars(
-            ops_path, query_tokens, globs_list, role, tags_list, SCARS_CHAR_BUDGET
+        scars = (
+            _collect_scars(
+                ops_path, query_tokens, globs_list, role, tags_list, SCARS_CHAR_BUDGET
+            )
+            if include_scars
+            else ""
         )
         smartscripts = _collect_smartscripts(
             ops_path, query_tokens, globs_list, role, tags_list, SMARTSCRIPTS_CHAR_BUDGET
@@ -627,6 +971,7 @@ def enrich_launch_brief(
 ) -> str:
     """Append bounded organism context to a launch brief. Fail-open."""
     try:
+        already_has_scars = "## Relevant Graveyard Scars" in brief_text
         result = consult_context(
             repo_root=repo_root,
             ops_dir=ops_dir,
@@ -637,6 +982,7 @@ def enrich_launch_brief(
             tags=tags,
             brief_text=brief_text,
             wave_id=wave_id,
+            include_scars=not already_has_scars,
         )
         block = str(result.get("prompt_block") or "")
         if not block:

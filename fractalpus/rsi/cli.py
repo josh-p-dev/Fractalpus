@@ -529,6 +529,26 @@ def _handle_propose(args: argparse.Namespace) -> int:
     ).encode("utf-8")
     mutation_id = "mut-" + hashlib.sha256(digest_input).hexdigest()[:12]
 
+    audit_event_emitted = False
+    if args.ops_dir is not None and not args.dry_run:
+        from .events import emit_event
+
+        emit_event(
+            ops_dir,
+            "rsi.mutation_proposed",
+            source="rsi.cli.propose",
+            payload={
+                "mutation_id": mutation_id,
+                "surface": args.surface,
+                "target": args.target,
+                "tier": int(args.tier),
+                "rationale": args.rationale,
+                "patch_file": args.patch_file,
+                "immutable_check": "allowed",
+            },
+        )
+        audit_event_emitted = True
+
     payload = {
         "ok": True,
         "command": "propose",
@@ -541,6 +561,8 @@ def _handle_propose(args: argparse.Namespace) -> int:
         "ops_dir": str(ops_dir),
         "repo_root": str(repo_root),
         "immutable_check": "allowed",
+        "dry_run": bool(args.dry_run),
+        "audit_event_emitted": audit_event_emitted,
     }
     _emit_output(payload, as_json=args.json, text=f"proposal allowed | mutation_id={mutation_id} target={args.target}")
     return EXIT_OK
@@ -752,7 +774,17 @@ def _handle_cycle(args: argparse.Namespace) -> int:
                 _emit_output(payload, as_json=args.json, text=str(exc), stream=sys.stderr if not args.json else sys.stdout)
                 return EXIT_FAILURE
             payload = {"ok": True, "command": "cycle", "result": result}
-            _emit_output(payload, as_json=args.json)
+            if isinstance(result, Mapping):
+                text = (
+                    f"cycle {result.get('status', 'ok')} | "
+                    f"cycle_id={result.get('cycle_id', '')} "
+                    f"snapshot_id={result.get('snapshot_id', '')} "
+                    f"proposals={result.get('proposals_count', 0)} "
+                    f"dry_run={bool(result.get('dry_run', args.dry_run))}"
+                )
+            else:
+                text = f"cycle ok | dry_run={bool(args.dry_run)}"
+            _emit_output(payload, as_json=args.json, text=text)
             return EXIT_OK
 
     harvest_result: dict[str, Any] | None = None
@@ -815,6 +847,7 @@ def _build_parser() -> _RsiArgumentParser:
     p_propose.add_argument("--patch-file", default=None)
     p_propose.add_argument("--rationale", default="")
     p_propose.add_argument("--tier", type=int, default=1)
+    p_propose.add_argument("--dry-run", action="store_true")
     p_propose.add_argument("--json", action="store_true")
     p_propose.set_defaults(handler=_handle_propose)
 

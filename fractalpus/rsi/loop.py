@@ -63,6 +63,7 @@ __all__ = [
     "ShadowPRProposalPacket",
     "MetaRSICycleReport",
     "MetaRSILoop",
+    "run_cycle",
     "compute_policy_sha256",
     "AnchoredCoevolutionForge",
     "AnchorOracleSpec",
@@ -112,14 +113,22 @@ def _emit_rsi_event(
     ops_dir: Path | None,
     event_type: str,
     payload: Mapping[str, Any],
+    *,
+    source: str = "rsi.loop",
+    idempotency_key: str | None = None,
 ) -> None:
     if ops_dir is None:
         return
     try:
-        from fractalpus.rsi.events import emit_event, make_event
+        from fractalpus.rsi.events import emit_event
 
-        event = make_event(event_type, dict(payload))
-        emit_event(ops_dir, event)
+        emit_event(
+            ops_dir,
+            event_type,
+            source=source,
+            payload=dict(payload),
+            idempotency_key=idempotency_key,
+        )
     except Exception:
         return
 
@@ -1087,6 +1096,77 @@ class MetaRSILoop:
             "allowlisted": allowlisted,
             "gate": gate,
         }
+
+
+def run_cycle(
+    ops_dir: Path | str = Path(".ops"),
+    repo_root: Path | str = Path("."),
+    *,
+    wave_id: str | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Run one closed-loop RSI harvest + MetaRSILoop cycle.
+
+    Works in both development repos and freshly initialized / empty consumer
+    repos where ``ops_dir`` may not yet exist. When ``dry_run=True``, no files
+    are created or mutated under ``ops_dir``.
+    """
+    ops_path = Path(ops_dir)
+    repo_path = Path(repo_root)
+
+    from fractalpus.rsi.harvest import harvest_wave
+
+    harvest_result = harvest_wave(ops_path, wave_id=wave_id, dry_run=dry_run)
+    snapshot_id = harvest_result.get("snapshot_id")
+    cycle_id = f"cycle-{snapshot_id or wave_id or 'default'}"
+
+    cfg = MetaRSIConfig(cycle_id=cycle_id, auto_merge=False, no_jev=True)
+    loop = MetaRSILoop(config=cfg, ops_dir=None if dry_run else ops_path)
+    report = loop.run_cycle([])
+
+    proposals_count = 1 if report.proposal_packet is not None else 0
+    status = (
+        "dry_run"
+        if dry_run
+        else ("rollback_triggered" if report.rollback_trigger else "completed")
+    )
+
+    result: dict[str, Any] = {
+        "cycle_id": report.cycle_id,
+        "snapshot_id": snapshot_id,
+        "wave_id": wave_id,
+        "dry_run": bool(dry_run),
+        "ops_dir": str(ops_path),
+        "repo_root": str(repo_path),
+        "harvest": harvest_result,
+        "proposals_count": proposals_count,
+        "status": status,
+        "auto_merge": False,
+        "report": report.to_dict(),
+    }
+
+    if not dry_run:
+        _emit_rsi_event(
+            ops_path,
+            "rsi.cycle_completed",
+            {
+                "cycle_id": report.cycle_id,
+                "snapshot_id": snapshot_id,
+                "wave_id": wave_id,
+                "repo_root": str(repo_path),
+                "status": status,
+                "proposals_count": proposals_count,
+                "auto_merge": False,
+                "scientist_verdict": report.scientist_verdict,
+                "rollback_trigger": report.rollback_trigger,
+                "rollback_reason": report.rollback_reason,
+                "provenance_sha256": report.provenance_sha256,
+            },
+            source="rsi.loop.run_cycle",
+            idempotency_key=f"cycle:{snapshot_id}",
+        )
+
+    return result
 
 
 def _build_parser() -> argparse.ArgumentParser:

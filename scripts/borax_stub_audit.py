@@ -237,6 +237,88 @@ def _is_type_checking_if(node: ast.If) -> bool:
     return False
 
 
+_SCRIPT_LOADER_NAMES: frozenset[str] = frozenset(
+    {
+        "_load_script_module",
+        "load_plugin_script",
+        "_dispatch_script_main",
+    }
+)
+_FRACTALPUS_LOADER_NAMES: frozenset[str] = frozenset(
+    {
+        "_import_fractalpus_module",
+    }
+)
+_KNOWN_LOADER_NAMES: frozenset[str] = (
+    _SCRIPT_LOADER_NAMES | _FRACTALPUS_LOADER_NAMES | frozenset({"import_module"})
+)
+_ATTR_RESOLVER_NAMES: frozenset[str] = frozenset(
+    {
+        "_cli_attr",
+        "_pt_attr",
+        "_lazy_passthrough_attr",
+        "getattr",
+    }
+)
+
+
+def _extract_attr_resolved_name(call: ast.Call) -> str | None:
+    """Return the constant attribute name from `_cli_attr('x', ...)` / `getattr(obj, 'x')`."""
+    func = call.func
+    resolver_name: str | None = None
+    if isinstance(func, ast.Name):
+        resolver_name = func.id
+    elif isinstance(func, ast.Attribute):
+        resolver_name = func.attr
+    if resolver_name not in _ATTR_RESOLVER_NAMES:
+        return None
+    arg_idx = 1 if resolver_name == "getattr" else 0
+    if len(call.args) <= arg_idx:
+        return None
+    arg = call.args[arg_idx]
+    if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value:
+        return arg.value
+    return None
+
+
+def _resolve_loader_ref(expr: ast.AST, aliases: dict[str, str]) -> str | None:
+    """Resolve a loader callable expression to a canonical loader name, if known."""
+    if isinstance(expr, ast.Name):
+        resolved = aliases.get(expr.id, expr.id)
+        return resolved if resolved in _KNOWN_LOADER_NAMES else None
+    if isinstance(expr, ast.Attribute):
+        return expr.attr if expr.attr in _KNOWN_LOADER_NAMES else None
+    if isinstance(expr, ast.Call):
+        resolved = _extract_attr_resolved_name(expr)
+        if resolved is not None and resolved in _KNOWN_LOADER_NAMES:
+            return resolved
+    return None
+
+
+def _collect_loader_wrappers(tree: ast.Module) -> dict[str, str]:
+    """Find top-level single-return wrappers forwarding their first arg to a known loader."""
+    wrappers: dict[str, str] = {}
+    for stmt in tree.body:
+        if not isinstance(stmt, ast.FunctionDef):
+            continue
+        pos_args = stmt.args.posonlyargs + stmt.args.args
+        if len(pos_args) != 1 or len(stmt.body) != 1:
+            continue
+        body_stmt = stmt.body[0]
+        if not isinstance(body_stmt, ast.Return) or not isinstance(body_stmt.value, ast.Call):
+            continue
+        ret_call = body_stmt.value
+        if (
+            len(ret_call.args) == 1
+            and isinstance(ret_call.args[0], ast.Name)
+            and ret_call.args[0].id == pos_args[0].arg
+        ):
+            target = _resolve_loader_ref(ret_call.func, wrappers)
+            if target is not None:
+                wrappers[stmt.name] = target
+    return wrappers
+
+
 def _collect_non_type_checking_imports(
     tree: ast.Module,
     current_module: str | None,
@@ -248,14 +330,37 @@ def _collect_non_type_checking_imports(
     Also traces dynamic loader calls using constant string module names:
     `_load_script_module`, `load_plugin_script`, `_dispatch_script_main`
     (resolved under `scripts.`), `_import_fractalpus_module` (resolved under
-    `fractalpus.`), and `import_module`.
+    `fractalpus.`), and `import_module`, including curried attr-resolver calls
+    (e.g. `_pt_attr("_dispatch_script_main")("...")`), local alias bindings
+    (e.g. `dispatch_script = _cli_attr("_dispatch_script_main", ...)`), and
+    top-level single-return wrapper functions.
     """
     imports: set[str] = set()
+    top_aliases = _collect_loader_wrappers(tree)
 
-    def walk(node: ast.AST) -> None:
+    def walk(node: ast.AST, aliases: dict[str, str]) -> None:
         if isinstance(node, ast.If) and _is_type_checking_if(node):
             for stmt in node.orelse:
-                walk(stmt)
+                walk(stmt, aliases)
+            return
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            fn_aliases = dict(aliases)
+            for child in ast.iter_child_nodes(node):
+                walk(child, fn_aliases)
+            return
+        if isinstance(node, ast.Assign):
+            resolved = _resolve_loader_ref(node.value, aliases)
+            if resolved is not None:
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        aliases[target.id] = resolved
+            walk(node.value, aliases)
+            return
+        if isinstance(node, ast.AnnAssign) and node.value is not None:
+            resolved = _resolve_loader_ref(node.value, aliases)
+            if resolved is not None and isinstance(node.target, ast.Name):
+                aliases[node.target.id] = resolved
+            walk(node.value, aliases)
             return
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -290,16 +395,8 @@ def _collect_non_type_checking_imports(
                         imports.add(f"{node.module}.{alias.name}")
             return
         if isinstance(node, ast.Call):
-            func = node.func
-            loader_name: str | None = None
-            if isinstance(func, ast.Name):
-                loader_name = func.id
-            elif isinstance(func, ast.Attribute):
-                loader_name = func.attr
-            if (
-                loader_name in ("_load_script_module", "load_plugin_script", "_dispatch_script_main")
-                and node.args
-            ):
+            loader_name = _resolve_loader_ref(node.func, aliases)
+            if loader_name in _SCRIPT_LOADER_NAMES and node.args:
                 first_arg = node.args[0]
                 if (
                     isinstance(first_arg, ast.Constant)
@@ -307,7 +404,7 @@ def _collect_non_type_checking_imports(
                     and first_arg.value
                 ):
                     imports.add(f"scripts.{first_arg.value}")
-            elif loader_name == "_import_fractalpus_module" and node.args:
+            elif loader_name in _FRACTALPUS_LOADER_NAMES and node.args:
                 first_arg = node.args[0]
                 if (
                     isinstance(first_arg, ast.Constant)
@@ -328,9 +425,9 @@ def _collect_non_type_checking_imports(
                 ):
                     imports.add(first_arg.value)
         for child in ast.iter_child_nodes(node):
-            walk(child)
+            walk(child, aliases)
 
-    walk(tree)
+    walk(tree, dict(top_aliases))
     return imports
 
 
@@ -669,11 +766,29 @@ def _discover_entrypoints(repo_root: Path) -> list[Path]:
 
     # Self-registering drop-in cellular registries discovered dynamically at runtime
     # (all skip underscore-prefixed private helpers like __init__.py / _common.py).
-    for cell_subdir in ("commands", "bus", "organ_probes"):
+    for cell_subdir in (
+        "commands",
+        "commands/cli_cells",
+        "bus",
+        "bus_cells",
+        "organ_probes",
+    ):
         cell_dir = repo_root / "fractalpus" / cell_subdir
         if cell_dir.is_dir() and (cell_dir / "__init__.py").is_file():
             for p in sorted(cell_dir.glob("*.py"), key=lambda path: path.name):
                 if p.stem.startswith("_"):
+                    continue
+                rel = _rel_posix(repo_root, p)
+                if not _is_test_path(rel):
+                    add(p)
+
+    # Self-registering guard cells discovered by hooks/fractal_topology_guard.py
+    # via hooks.guards.discover_guards() (skips underscore helpers and self_test).
+    if "fractal_topology_guard" in registered_hooks:
+        guards_dir = repo_root / "hooks" / "guards"
+        if guards_dir.is_dir() and (guards_dir / "__init__.py").is_file():
+            for p in sorted(guards_dir.glob("*.py"), key=lambda path: path.name):
+                if p.stem.startswith("_") or p.stem == "self_test":
                     continue
                 rel = _rel_posix(repo_root, p)
                 if not _is_test_path(rel):

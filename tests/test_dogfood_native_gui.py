@@ -199,11 +199,13 @@ def test_ring_buffer_fails_closed_below_disk_floor(tmp_path: Path) -> None:
 
 def test_cli_help_exits_zero() -> None:
     assert CLI_SCRIPT.exists()
+    env = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
     proc = subprocess.run(
         [sys.executable, "-B", str(CLI_SCRIPT), "--help"],
         capture_output=True,
         text=True,
         timeout=30,
+        env=env,
     )
     assert proc.returncode == 0
     assert "usage" in (proc.stdout + proc.stderr).lower()

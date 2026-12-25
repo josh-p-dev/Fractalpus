@@ -26,13 +26,14 @@ def is_msix_or_reparse_stub(exe_path: str) -> tuple[bool, str]:
     if not exe_path:
         return True, "Empty executable path"
 
-    normalized = exe_path.strip()
-    basename = os.path.basename(normalized).lower()
+    normalized = str(exe_path).strip()
+    posix_normalized = normalized.replace("\\", "/")
+    basename = posix_normalized.rsplit("/", 1)[-1].lower()
     if basename in BANNED_MSIX_STUBS:
         return True, f"Banned MSIX stub executable: {basename}"
 
-    lower_path = normalized.lower()
-    if "\\windowsapps\\" in lower_path or "/windowsapps/" in lower_path:
+    lower_path = posix_normalized.lower()
+    if "/windowsapps/" in lower_path:
         return True, f"Executable resides in WindowsApps MSIX directory: {normalized}"
 
     if sys.platform == "win32" and os.path.exists(normalized):

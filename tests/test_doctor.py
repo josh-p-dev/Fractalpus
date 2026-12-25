@@ -91,7 +91,7 @@ def test_exact_check_ids_and_schema(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert doctor.CHECK_IDS == EXPECTED_CHECK_IDS
     assert set(report.keys()) == EXPECTED_TOP_KEYS
     assert set(report["summary"].keys()) == EXPECTED_SUMMARY_KEYS
-    assert len(report["checks"]) == 21
+    assert len(report["checks"]) == len(doctor.CHECK_IDS)
     assert tuple(c["id"] for c in report["checks"]) == EXPECTED_CHECK_IDS
     for chk in report["checks"]:
         assert set(chk.keys()) == EXPECTED_CHECK_KEYS

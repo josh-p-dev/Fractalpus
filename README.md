@@ -663,6 +663,7 @@ Common high-signal invocations: `fractalpus init --auto` · `fractalpus upgrade 
 | :--- | :--- | :--- |
 | `/astra-sniper` | Scoped 1-pass cross-family read-only peer red-team & multimodal judge (`models.peer_sniper`, opt-in) | [`SKILL.md`](skills/astra-sniper/SKILL.md) |
 | `/borax-party` | Anti-slop Borax hunts, Prior-Art Pyramid ascension, honest falsification rituals, and Swarm Cup culture | [`SKILL.md`](skills/borax-party/SKILL.md) |
+| `/exorcise` | AI-native 5-phase brownfield repo exorcism council: harvest facts, protect real invariants, challenge AI dogma, losslessly compost cruft & unleash rescue lanes | [`SKILL.md`](skills/exorcise/SKILL.md) |
 | `/chief-of-staff` | Standing DRY ops charter reusable across `L0`–`L3` (board sync, verbatim dumps, worktrees, PR prep) | [`SKILL.md`](skills/chief-of-staff/SKILL.md) |
 | `/cul` | Safe Computer Use Layer (`fractalpus cul`) owned-window workflow, kill-switch, and telemetry | [`SKILL.md`](skills/cul/SKILL.md) |
 | `/gh-board` | GitHub Epics, native Sub-Issues, `level:L0`..`level:L3` labels, `apply-plan`, and ticket transitions | [`SKILL.md`](skills/gh-board/SKILL.md) |

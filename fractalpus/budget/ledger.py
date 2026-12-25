@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
@@ -18,6 +18,41 @@ _T = TypeVar("_T")
 
 _BUSY_ERROR_CODES = frozenset({5, 6, 261, 262, 517, 773})
 _ZERO = Decimal("0")
+
+HOSTED_JEV_MODEL_ID: str = "jev-1.16.0"
+HOSTED_JEV_ENDPOINT: str = "https://api.typesafe.ai/v1/systemone"
+HOSTED_JEV_PRICING_BASIS: str = "typesafe_std_2027_0.042_per_1M_in_0_out"
+TYPESAFE_STD_2027_INPUT_USD_PER_1M: float = 0.042
+TYPESAFE_STD_2027_OUTPUT_USD_PER_1M: float = 0.0
+DEFAULT_DOGFOOD_RUN_SCOPE: str = "dogfood_run"
+DEFAULT_DAILY_JEV_SCOPE: str = "daily_jev"
+DEFAULT_DOGFOOD_RUN_CAP_USD: float = 0.50
+DEFAULT_DAILY_JEV_CAP_USD: float = 2.00
+DEFAULT_DAILY_JEV_WINDOW_SECONDS: float = 86400.0
+DEFAULT_JEV_SCOPE_CAPS: dict[str, tuple[float, float | None]] = {
+    DEFAULT_DOGFOOD_RUN_SCOPE: (DEFAULT_DOGFOOD_RUN_CAP_USD, None),
+    DEFAULT_DAILY_JEV_SCOPE: (DEFAULT_DAILY_JEV_CAP_USD, DEFAULT_DAILY_JEV_WINDOW_SECONDS),
+}
+
+
+def estimate_hosted_jev_cost_usd(
+    input_tokens: int | None,
+    output_tokens: int | None = 0,
+    *,
+    cache_hit: bool = False,
+) -> float | None:
+    """Estimate hosted jev-1.16.0 cost under TypeSafe Std 2027 pricing."""
+    if cache_hit:
+        return 0.0
+    if input_tokens is None and output_tokens is None:
+        return None
+    in_tok = 0 if input_tokens is None else _validate_int_non_negative("input_tokens", input_tokens)
+    out_tok = 0 if output_tokens is None else _validate_int_non_negative("output_tokens", output_tokens)
+    cost = (
+        Decimal(in_tok) * Decimal("0.042") / Decimal("1000000")
+        + Decimal(out_tok) * Decimal("0") / Decimal("1000000")
+    )
+    return round(float(cost), 10)
 
 _SCHEMA_SQL = (
     """
@@ -222,6 +257,7 @@ class BudgetLedger:
         window_seconds: float | None = None,
         busy_timeout_ms: int = 30000,
         max_busy_retries: int = 120,
+        seed_default_caps: bool = True,
     ) -> None:
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -238,6 +274,7 @@ class BudgetLedger:
         )
         self._busy_timeout_ms = _validate_int_non_negative("busy_timeout_ms", busy_timeout_ms)
         self._max_busy_retries = _validate_int_non_negative("max_busy_retries", max_busy_retries)
+        self._seed_default_caps = bool(seed_default_caps)
 
         self._local = threading.local()
         self._conns_lock = threading.Lock()
@@ -282,6 +319,8 @@ class BudgetLedger:
                 conn.execute("PRAGMA synchronous=NORMAL;")
                 for stmt in _SCHEMA_SQL:
                     conn.execute(stmt)
+                if self._seed_default_caps:
+                    self._seed_default_scope_caps_in_conn(conn, DEFAULT_JEV_SCOPE_CAPS)
                 return
             except sqlite3.OperationalError as exc:
                 if _is_busy_error(exc) and attempt < self._max_busy_retries:
@@ -409,6 +448,56 @@ class BudgetLedger:
             return _ZERO
         return Decimal(row["spent_usd"])
 
+    def _seed_default_scope_caps_in_conn(
+        self,
+        conn: sqlite3.Connection,
+        caps: Mapping[str, tuple[float, float | None]],
+    ) -> int:
+        inserted = 0
+        for scope_key, (cap_usd, window_seconds) in caps.items():
+            _validate_non_empty_str("scope_key", scope_key)
+            cap = _to_decimal("cap_usd", cap_usd)
+            win_str = "global"
+            if window_seconds is not None:
+                win = Decimal(str(_validate_float("window_seconds", window_seconds, allow_zero=False)))
+                win_str = _format_decimal(win)
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO scope_caps (scope_key, cap_usd, window_seconds)
+                VALUES (?, ?, ?)
+                """,
+                (scope_key, _format_decimal(cap), win_str),
+            )
+            if cur.rowcount > 0:
+                inserted += cur.rowcount
+        return inserted
+
+    def seed_default_scope_caps(
+        self,
+        caps: Mapping[str, tuple[float, float | None]] | None = None,
+    ) -> int:
+        """Idempotently insert missing scope caps without overwriting existing ones."""
+        target = DEFAULT_JEV_SCOPE_CAPS if caps is None else caps
+        return self._run_write_txn(
+            lambda conn: self._seed_default_scope_caps_in_conn(conn, target)
+        )
+
+    def list_scope_caps(self) -> dict[str, tuple[float, float | None]]:
+        """Return all persisted scope caps as {scope_key: (cap_usd, window_seconds_or_None)}."""
+
+        def _op(conn: sqlite3.Connection) -> dict[str, tuple[float, float | None]]:
+            rows = conn.execute(
+                "SELECT scope_key, cap_usd, window_seconds FROM scope_caps ORDER BY scope_key"
+            ).fetchall()
+            out: dict[str, tuple[float, float | None]] = {}
+            for row in rows:
+                raw_win = row["window_seconds"]
+                win = None if (raw_win is None or raw_win == "global") else float(raw_win)
+                out[row["scope_key"]] = (float(row["cap_usd"]), win)
+            return out
+
+        return self._run_read(_op)
+
     def set_cap(
         self,
         scope_key: str,
@@ -470,7 +559,9 @@ class BudgetLedger:
             self._reap_expired_in_txn(conn, scope_key, now_ts)
             eff_cap, eff_win = self._resolve_scope_config(conn, scope_key, cap_override)
             if eff_cap is None:
-                raise ValueError(f"No budget cap configured for scope_key={scope_key!r}")
+                raise InsufficientBudgetError(
+                    f"No budget cap configured for scope_key={scope_key!r}"
+                )
             window_id = _window_id_for(now_ts, eff_win)
             spent = self._get_window_spend(conn, scope_key, window_id)
             active = self._sum_active_reserved(conn, scope_key, window_id)
@@ -509,6 +600,247 @@ class BudgetLedger:
                 expires_at=expires_at,
                 window_id=window_id,
             )
+
+        return self._run_write_txn(_op)
+
+    def reserve_scopes(
+        self,
+        agent_id: str,
+        scope_keys: Sequence[str],
+        estimated_usd: float,
+        lease_ttl_s: float = 60.0,
+        *,
+        cap_overrides: Mapping[str, float] | None = None,
+        now: float | None = None,
+        allow_zero: bool = False,
+    ) -> list[ReservationHandle]:
+        """Atomically reserve budget across multiple scopes in a single transaction."""
+        _validate_non_empty_str("agent_id", agent_id)
+        if not scope_keys:
+            raise ValueError("scope_keys must be a non-empty sequence")
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for sk in scope_keys:
+            _validate_non_empty_str("scope_key", sk)
+            if sk not in seen:
+                seen.add(sk)
+                deduped.append(sk)
+        if estimated_usd is None:
+            raise ValueError("estimated_usd must be a finite number")
+        est = Decimal(str(_validate_float("estimated_usd", estimated_usd, allow_zero=allow_zero)))
+        ttl = _validate_float("lease_ttl_s", lease_ttl_s, allow_zero=False)
+        parsed_overrides: dict[str, Decimal] = {}
+        if cap_overrides is not None:
+            for sk, cap_val in cap_overrides.items():
+                parsed_overrides[sk] = _to_decimal(f"cap_overrides[{sk!r}]", cap_val)
+        fixed_now = None if now is None else _validate_float("now", now, allow_zero=True)
+
+        def _op(conn: sqlite3.Connection) -> list[ReservationHandle]:
+            now_ts = time.time() if fixed_now is None else fixed_now
+            checks: list[tuple[str, str]] = []
+            for sk in deduped:
+                self._reap_expired_in_txn(conn, sk, now_ts)
+                cap_override = parsed_overrides.get(sk)
+                eff_cap, eff_win = self._resolve_scope_config(conn, sk, cap_override)
+                if eff_cap is None:
+                    raise InsufficientBudgetError(
+                        f"No budget cap configured for scope_key={sk!r}"
+                    )
+                window_id = _window_id_for(now_ts, eff_win)
+                spent = self._get_window_spend(conn, sk, window_id)
+                active = self._sum_active_reserved(conn, sk, window_id)
+                if spent + active + est > eff_cap:
+                    raise InsufficientBudgetError(
+                        f"Insufficient budget for scope={sk!r} window={window_id!r}: "
+                        f"spent={float(spent)}, active_reserved={float(active)}, "
+                        f"requested={float(est)}, cap={float(eff_cap)}"
+                    )
+                checks.append((sk, window_id))
+
+            handles: list[ReservationHandle] = []
+            expires_at = now_ts + ttl
+            est_str = _format_decimal(est)
+            for sk, window_id in checks:
+                reservation_id = uuid.uuid4().hex
+                conn.execute(
+                    """
+                    INSERT INTO reservations (
+                        reservation_id, agent_id, scope_key, window_id,
+                        estimated_usd, state, lease_ttl_s, created_at, expires_at
+                    ) VALUES (?, ?, ?, ?, ?, 'RESERVED', ?, ?, ?)
+                    """,
+                    (
+                        reservation_id,
+                        agent_id,
+                        sk,
+                        window_id,
+                        est_str,
+                        ttl,
+                        now_ts,
+                        expires_at,
+                    ),
+                )
+                handles.append(
+                    ReservationHandle(
+                        reservation_id=reservation_id,
+                        agent_id=agent_id,
+                        scope_key=sk,
+                        estimated_usd=float(est),
+                        lease_ttl_s=ttl,
+                        expires_at=expires_at,
+                        window_id=window_id,
+                    )
+                )
+            return handles
+
+        return self._run_write_txn(_op)
+
+    def commit_scopes(
+        self,
+        handles: Sequence[ReservationHandle | str],
+        actual_usd: float,
+        *,
+        now: float | None = None,
+    ) -> list[CommitReceipt]:
+        """Atomically commit multiple reservations in a single transaction."""
+        actual = _to_decimal("actual_usd", actual_usd)
+        fixed_now = None if now is None else _validate_float("now", now, allow_zero=True)
+        res_ids = [
+            h.reservation_id if isinstance(h, ReservationHandle) else _validate_non_empty_str("reservation_id", h)
+            for h in handles
+        ]
+        if not res_ids:
+            return []
+
+        def _op(conn: sqlite3.Connection) -> list[CommitReceipt]:
+            now_ts = time.time() if fixed_now is None else fixed_now
+            receipts: list[CommitReceipt] = []
+            for reservation_id in res_ids:
+                row = conn.execute(
+                    """
+                    SELECT reservation_id, scope_key, window_id, estimated_usd, state, expires_at
+                    FROM reservations
+                    WHERE reservation_id = ?
+                    """,
+                    (reservation_id,),
+                ).fetchone()
+                if row is None:
+                    raise ReservationNotFoundError(f"Reservation not found: {reservation_id!r}")
+                state = row["state"]
+                if state != "RESERVED":
+                    raise ReservationStateError(
+                        f"Cannot commit reservation {reservation_id!r} in state {state!r}"
+                    )
+                if float(row["expires_at"]) <= now_ts:
+                    raise ReservationStateError(
+                        f"Cannot commit expired reservation {reservation_id!r}"
+                    )
+                scope_key = row["scope_key"]
+                window_id = row["window_id"]
+                est = Decimal(row["estimated_usd"])
+                overage = max(_ZERO, actual - est)
+                refund = max(_ZERO, est - actual)
+                if overage > _ZERO:
+                    eff_cap, _ = self._resolve_scope_config(conn, scope_key, None)
+                    existing = self._get_window_spend(conn, scope_key, window_id)
+                    new_spent = existing + actual
+                    if eff_cap is not None and new_spent > eff_cap:
+                        raise InsufficientBudgetError(
+                            f"Commit overage would exceed cap for {scope_key!r}: "
+                            f"new_spent={_format_decimal(new_spent)} > cap={_format_decimal(eff_cap)}"
+                        )
+                cur = conn.execute(
+                    """
+                    UPDATE reservations
+                    SET state = 'COMMITTED',
+                        actual_usd = ?,
+                        overage_usd = ?,
+                        refund_usd = ?,
+                        committed_at = ?
+                    WHERE reservation_id = ? AND state = 'RESERVED' AND expires_at > ?
+                    """,
+                    (
+                        _format_decimal(actual),
+                        _format_decimal(overage),
+                        _format_decimal(refund),
+                        now_ts,
+                        reservation_id,
+                        now_ts,
+                    ),
+                )
+                if cur.rowcount != 1:
+                    raise ReservationStateError(
+                        f"Concurrent state change while committing reservation {reservation_id!r}"
+                    )
+                existing = self._get_window_spend(conn, scope_key, window_id)
+                new_spent = existing + actual
+                conn.execute(
+                    """
+                    INSERT INTO window_spend (scope_key, window_id, spent_usd)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(scope_key, window_id) DO UPDATE SET
+                        spent_usd = excluded.spent_usd
+                    """,
+                    (scope_key, window_id, _format_decimal(new_spent)),
+                )
+                receipts.append(
+                    CommitReceipt(
+                        reservation_id=reservation_id,
+                        scope_key=scope_key,
+                        estimated_usd=float(est),
+                        actual_usd=float(actual),
+                        overage_usd=float(overage),
+                        refund_usd=float(refund),
+                        spent_usd_after=float(new_spent),
+                        window_id=window_id,
+                    )
+                )
+            return receipts
+
+        return self._run_write_txn(_op)
+
+    def rollback_scopes(
+        self,
+        handles: Sequence[ReservationHandle | str],
+        reason: str = "",
+    ) -> int:
+        """Roll back all un-committed handles in a single transaction."""
+        res_ids = [
+            h.reservation_id if isinstance(h, ReservationHandle) else _validate_non_empty_str("reservation_id", h)
+            for h in handles
+        ]
+        if not res_ids:
+            return 0
+
+        def _op(conn: sqlite3.Connection) -> int:
+            now_ts = time.time()
+            rolled = 0
+            for reservation_id in res_ids:
+                row = conn.execute(
+                    "SELECT state FROM reservations WHERE reservation_id = ?",
+                    (reservation_id,),
+                ).fetchone()
+                if row is None:
+                    raise ReservationNotFoundError(f"Reservation not found: {reservation_id!r}")
+                state = row["state"]
+                if state == "COMMITTED":
+                    raise ReservationStateError(
+                        f"Cannot rollback committed reservation {reservation_id!r}"
+                    )
+                if state in ("ROLLED_BACK", "EXPIRED"):
+                    continue
+                cur = conn.execute(
+                    """
+                    UPDATE reservations
+                    SET state = 'ROLLED_BACK',
+                        rolled_back_at = ?,
+                        rollback_reason = ?
+                    WHERE reservation_id = ? AND state = 'RESERVED'
+                    """,
+                    (now_ts, reason, reservation_id),
+                )
+                rolled += cur.rowcount
+            return rolled
 
         return self._run_write_txn(_op)
 
@@ -728,7 +1060,9 @@ class BudgetLedger:
             self._reap_expired_in_txn(conn, scope_key, now_ts)
             eff_cap, eff_win = self._resolve_scope_config(conn, scope_key, cap_override)
             if eff_cap is None:
-                raise ValueError(f"No budget cap configured for scope_key={scope_key!r}")
+                raise InsufficientBudgetError(
+                    f"No budget cap configured for scope_key={scope_key!r}"
+                )
             window_id = _window_id_for(now_ts, eff_win)
             spent = self._get_window_spend(conn, scope_key, window_id)
             active = self._sum_active_reserved(conn, scope_key, window_id)

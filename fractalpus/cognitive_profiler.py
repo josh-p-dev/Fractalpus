@@ -21,7 +21,30 @@ from typing import Any, Callable, Mapping, Sequence
 SCHEMA_VERSION = "1.0"
 VALID_TIERS = ("T1", "T2", "T3", "T4")
 VALID_GUARD_RESULTS = ("pass", "bailout", "not_applicable")
+VALID_ATTRIBUTION_DIMENSIONS = ("overlay", "topology", "reflex", "role")
+VALID_CAUSAL_DIRECTIONS = ("win_driver", "regression_driver", "neutral")
 DEFAULT_LEDGER_RELPATH = Path(".ops") / "cognitive_traces.jsonl"
+
+_HOOK_PASS_STATUSES = frozenset({"ok", "pass", "passed", "success", "succeeded"})
+_HOOK_BAILOUT_STATUSES = frozenset({"bailout", "error", "fail", "failed"})
+_OPTIONAL_ATTRIBUTION_STR_FIELDS = ("role_id", "topology", "reflex_id", "wave_id")
+_FACTOR_KIND_TO_DIMENSION = {
+    "specialization_overlay": "overlay",
+    "overlay": "overlay",
+    "decomposition_topology": "topology",
+    "topology": "topology",
+    "tool_reflex": "reflex",
+    "reflex": "reflex",
+    "role": "role",
+    "model_tier": "role",
+}
+_SIGNAL_PRIORITY = {
+    "revert_overlay": 0,
+    "quarantine_reflex": 0,
+    "promote_overlay": 1,
+    "tune_topology": 1,
+    "hold_inconclusive": 2,
+}
 
 PROMOTION_MIN_COUNT = 5
 PROMOTION_MIN_PASS_RATE = 0.95
@@ -134,6 +157,61 @@ def _require_non_negative_float(value: Any, name: str) -> float:
     return result
 
 
+def _require_finite_float(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a finite number")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"{name} must be finite")
+    return result
+
+
+def _safe_non_neg_float(value: Any, default: float = 0.0) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    result = float(value)
+    if not math.isfinite(result) or result < 0.0:
+        return default
+    return result
+
+
+def _safe_optional_duration_ms(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    result = float(value)
+    if not math.isfinite(result) or result < 0.0:
+        return None
+    return result
+
+
+def _first_non_empty_str(*candidates: Any) -> str:
+    for value in candidates:
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped:
+                return stripped
+    return ""
+
+
+def _extract_clean_str_tuple(value: Any, *, drop_none: bool = True) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped or (drop_none and stripped == "none"):
+            return ()
+        return (stripped,)
+    if isinstance(value, (list, tuple)):
+        out: list[str] = []
+        for item in value:
+            if isinstance(item, str):
+                stripped = item.strip()
+                if stripped and not (drop_none and stripped == "none"):
+                    out.append(stripped)
+        return tuple(out)
+    return ()
+
+
 def _to_non_negative_microdollars(value: int | Decimal, name: str) -> int:
     if isinstance(value, bool) or isinstance(value, float):
         raise TypeError(f"{name} must be int or Decimal, not {type(value).__name__}")
@@ -208,6 +286,11 @@ class CognitiveTraceRecord:
     timestamp_utc: str = field(default_factory=utc_now_iso)
     schema_version: str = SCHEMA_VERSION
     mast_tags: tuple[str, ...] = ()
+    role_id: str = ""
+    overlay_ids: tuple[str, ...] = ()
+    topology: str = ""
+    reflex_id: str = ""
+    wave_id: str = ""
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.trace_signature_hash, "trace_signature_hash")
@@ -237,10 +320,15 @@ class CognitiveTraceRecord:
         _require_non_empty_str(self.schema_version, "schema_version")
         mast_tuple = tuple(_require_str_list(self.mast_tags, "mast_tags"))
         object.__setattr__(self, "mast_tags", mast_tuple)
+        for attr_name in _OPTIONAL_ATTRIBUTION_STR_FIELDS:
+            if not isinstance(getattr(self, attr_name), str):
+                raise TypeError(f"{attr_name} must be a string")
+        overlay_tuple = tuple(_require_str_list(self.overlay_ids, "overlay_ids"))
+        object.__setattr__(self, "overlay_ids", overlay_tuple)
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to a JSON-serializable dictionary."""
-        return {
+        payload: dict[str, Any] = {
             "trace_signature_hash": self.trace_signature_hash,
             "tier": self.tier,
             "perception_input_hash": self.perception_input_hash,
@@ -257,6 +345,17 @@ class CognitiveTraceRecord:
             "schema_version": self.schema_version,
             "mast_tags": list(self.mast_tags),
         }
+        if self.role_id:
+            payload["role_id"] = self.role_id
+        if self.overlay_ids:
+            payload["overlay_ids"] = list(self.overlay_ids)
+        if self.topology:
+            payload["topology"] = self.topology
+        if self.reflex_id:
+            payload["reflex_id"] = self.reflex_id
+        if self.wave_id:
+            payload["wave_id"] = self.wave_id
+        return payload
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> CognitiveTraceRecord:
@@ -269,6 +368,8 @@ class CognitiveTraceRecord:
             if isinstance(binding_raw, BindingClassification)
             else BindingClassification.from_dict(binding_raw)
         )
+        overlay_raw = data.get("overlay_ids")
+        overlay_ids: Any = () if overlay_raw is None else overlay_raw
         return cls(
             trace_signature_hash=data["trace_signature_hash"],
             tier=data["tier"],
@@ -285,7 +386,183 @@ class CognitiveTraceRecord:
             timestamp_utc=data.get("timestamp_utc", utc_now_iso()),
             schema_version=data.get("schema_version", SCHEMA_VERSION),
             mast_tags=tuple(data.get("mast_tags", ())),
+            role_id=data.get("role_id", ""),
+            overlay_ids=overlay_ids,
+            topology=data.get("topology", ""),
+            reflex_id=data.get("reflex_id", ""),
+            wave_id=data.get("wave_id", ""),
         )
+
+
+@dataclass(frozen=True)
+class AttributionSlice:
+    """Per-slice performance and causal attribution summary."""
+
+    dimension: str  # "overlay" | "topology" | "reflex" | "role"
+    key: str
+    trace_count: int
+    verified_count: int
+    pass_rate: float
+    bailout_rate: float
+    mean_tokens: float
+    mean_wall_clock_ms: float
+    lift_vs_baseline: float
+    causal_shapley: float
+    causal_direction: str  # "win_driver" | "regression_driver" | "neutral"
+    mast_tags: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.dimension not in VALID_ATTRIBUTION_DIMENSIONS:
+            raise ValueError(
+                f"dimension must be one of {VALID_ATTRIBUTION_DIMENSIONS}, got {self.dimension!r}"
+            )
+        _require_non_empty_str(self.key, "key")
+        _require_non_negative_int(self.trace_count, "trace_count")
+        _require_non_negative_int(self.verified_count, "verified_count")
+        object.__setattr__(
+            self, "pass_rate", _require_non_negative_float(self.pass_rate, "pass_rate")
+        )
+        object.__setattr__(
+            self,
+            "bailout_rate",
+            _require_non_negative_float(self.bailout_rate, "bailout_rate"),
+        )
+        object.__setattr__(
+            self,
+            "mean_tokens",
+            _require_non_negative_float(self.mean_tokens, "mean_tokens"),
+        )
+        object.__setattr__(
+            self,
+            "mean_wall_clock_ms",
+            _require_non_negative_float(self.mean_wall_clock_ms, "mean_wall_clock_ms"),
+        )
+        object.__setattr__(
+            self,
+            "lift_vs_baseline",
+            _require_finite_float(self.lift_vs_baseline, "lift_vs_baseline"),
+        )
+        object.__setattr__(
+            self,
+            "causal_shapley",
+            _require_finite_float(self.causal_shapley, "causal_shapley"),
+        )
+        if self.causal_direction not in VALID_CAUSAL_DIRECTIONS:
+            raise ValueError(
+                f"causal_direction must be one of {VALID_CAUSAL_DIRECTIONS}, got {self.causal_direction!r}"
+            )
+        mast_tuple = tuple(_require_str_list(self.mast_tags, "mast_tags"))
+        object.__setattr__(self, "mast_tags", mast_tuple)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert to a JSON-serializable dictionary."""
+        return {
+            "dimension": self.dimension,
+            "key": self.key,
+            "trace_count": self.trace_count,
+            "verified_count": self.verified_count,
+            "pass_rate": self.pass_rate,
+            "bailout_rate": self.bailout_rate,
+            "mean_tokens": self.mean_tokens,
+            "mean_wall_clock_ms": self.mean_wall_clock_ms,
+            "lift_vs_baseline": self.lift_vs_baseline,
+            "causal_shapley": self.causal_shapley,
+            "causal_direction": self.causal_direction,
+            "mast_tags": list(self.mast_tags),
+        }
+
+
+def load_mixed_trace_events(path: str | Path) -> list[dict[str, Any]]:
+    """Load mixed CognitiveTraceRecord and hook events from a JSONL ledger safely."""
+    resolved = Path(path)
+    if not resolved.exists() or resolved.is_dir():
+        return []
+
+    events: list[dict[str, Any]] = []
+    with resolved.open("rb") as handle:
+        for line_no, raw_bytes in enumerate(handle, start=1):
+            if line_no == 1 and raw_bytes.startswith(b"\xef\xbb\xbf"):
+                raw_bytes = raw_bytes[3:]
+            try:
+                raw_line = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(parsed, dict):
+                continue
+
+            try:
+                rec = CognitiveTraceRecord.from_dict(parsed)
+                events.append({**rec.to_dict(), "record_kind": "cognitive_trace"})
+                continue
+            except (KeyError, TypeError, ValueError):
+                pass
+
+            event_type_raw = parsed.get("event_type")
+            tool_name_raw = parsed.get("tool_name")
+            signature_raw = parsed.get("signature")
+            has_hook_key = any(
+                isinstance(val, str) and bool(val.strip())
+                for val in (event_type_raw, tool_name_raw, signature_raw)
+            )
+            if not has_hook_key:
+                continue
+
+            meta_raw = parsed.get("metadata")
+            metadata = dict(meta_raw) if isinstance(meta_raw, Mapping) else {}
+            status_raw = parsed.get("status")
+            status = (
+                status_raw
+                if isinstance(status_raw, str) and status_raw.strip()
+                else "unknown"
+            )
+            schema_raw = parsed.get("schema_version")
+            schema_version = (
+                schema_raw
+                if isinstance(schema_raw, str) and schema_raw.strip()
+                else SCHEMA_VERSION
+            )
+            ts_utc = _first_non_empty_str(
+                parsed.get("ts_utc"), parsed.get("timestamp_utc")
+            )
+
+            normalized: dict[str, Any] = {
+                "record_kind": "hook_event",
+                "event_type": event_type_raw if isinstance(event_type_raw, str) else "",
+                "tool_name": tool_name_raw if isinstance(tool_name_raw, str) else "",
+                "signature": signature_raw if isinstance(signature_raw, str) else "",
+                "duration_ms": _safe_optional_duration_ms(parsed.get("duration_ms")),
+                "status": status,
+                "ts_utc": ts_utc,
+                "schema_version": schema_version,
+                "metadata": metadata,
+            }
+
+            for attr_name in _OPTIONAL_ATTRIBUTION_STR_FIELDS:
+                attr_val = _first_non_empty_str(
+                    parsed.get(attr_name), metadata.get(attr_name)
+                )
+                if attr_val:
+                    normalized[attr_name] = attr_val
+
+            overlay_source = (
+                parsed.get("overlay_ids")
+                if parsed.get("overlay_ids") is not None
+                else metadata.get("overlay_ids")
+            )
+            overlay_tuple = _extract_clean_str_tuple(overlay_source)
+            if overlay_tuple:
+                normalized["overlay_ids"] = list(overlay_tuple)
+
+            events.append(normalized)
+
+    return events
 
 
 @dataclass(frozen=True)
@@ -752,3 +1029,807 @@ class CognitiveProfiler:
             )
         )
         return summaries
+
+    @staticmethod
+    def _normalize_record_entry(
+        item: CognitiveTraceRecord | Mapping[str, Any],
+        index: int,
+    ) -> dict[str, Any] | None:
+        if isinstance(item, CognitiveTraceRecord):
+            rec = item
+            tags = list(_extract_clean_str_tuple(rec.mast_tags))
+            if not tags:
+                if rec.guard_result == "bailout" or rec.bailout_reason:
+                    tags.append("guard_bailout")
+                if rec.wall_clock_ms >= 5000.0:
+                    tags.append("high_latency")
+            is_verified = bool(rec.outcome_verified and rec.guard_result != "bailout")
+            return {
+                "entry_kind": "cognitive_trace",
+                "trace_id": f"{rec.trace_signature_hash}:{rec.timestamp_utc}",
+                "wave_id": rec.wave_id,
+                "role_id": rec.role_id,
+                "overlay_ids": _extract_clean_str_tuple(rec.overlay_ids),
+                "topology": rec.topology,
+                "reflex_id": rec.reflex_id
+                if rec.reflex_id
+                else f"{rec.tier}:{rec.trace_signature_hash}",
+                "tier": rec.tier or "default",
+                "verified": 1.0 if is_verified else 0.0,
+                "is_verified_bool": is_verified,
+                "bailout": 1.0 if rec.guard_result == "bailout" else 0.0,
+                "tokens": float(rec.tokens_in + rec.tokens_out),
+                "wall_clock_ms": float(rec.wall_clock_ms),
+                "cost_usd": 0.0,
+                "mast_tags": tags,
+                "has_spurious": False,
+                "spurious_correlate": None,
+            }
+
+        if not isinstance(item, Mapping):
+            return None
+
+        try:
+            rec = CognitiveTraceRecord.from_dict(item)
+        except (KeyError, TypeError, ValueError):
+            rec = None
+        if rec is not None:
+            return CognitiveProfiler._normalize_record_entry(rec, index)
+
+        meta_raw = item.get("metadata")
+        meta = dict(meta_raw) if isinstance(meta_raw, Mapping) else {}
+        is_hook = item.get("record_kind") == "hook_event" or any(
+            isinstance(item.get(k), str) and bool(item[k].strip())
+            for k in ("event_type", "tool_name", "signature")
+        )
+        if is_hook:
+            status = str(item.get("status") or "unknown").strip().lower()
+            if status in _HOOK_PASS_STATUSES:
+                verified = 1.0
+                is_verified = True
+                bailout = 0.0
+            elif status in _HOOK_BAILOUT_STATUSES:
+                verified = 0.0
+                is_verified = False
+                bailout = 1.0
+            else:
+                verified = 0.0
+                is_verified = False
+                bailout = 0.0
+            wall_ms = _safe_optional_duration_ms(item.get("duration_ms")) or 0.0
+            reflex_id = _first_non_empty_str(
+                item.get("reflex_id"),
+                meta.get("reflex_id"),
+                item.get("tool_reflex"),
+                meta.get("tool_reflex"),
+                item.get("signature"),
+                item.get("tool_name"),
+            )
+            trace_id = (
+                _first_non_empty_str(
+                    item.get("trace_id"), item.get("signature"), item.get("tool_name")
+                )
+                or f"hook-{index}"
+            )
+            entry_kind = "hook_event"
+        else:
+            return CognitiveProfiler._normalize_role_outcome(item, index)
+
+        tokens_total = item.get("total_tokens", meta.get("total_tokens"))
+        if not isinstance(tokens_total, bool) and isinstance(tokens_total, (int, float)):
+            tokens = _safe_non_neg_float(tokens_total, 0.0)
+        else:
+            tokens = _safe_non_neg_float(item.get("tokens_in"), 0.0) + _safe_non_neg_float(
+                item.get("tokens_out"), 0.0
+            )
+
+        overlay_raw = (
+            item.get("overlay_ids")
+            if item.get("overlay_ids") is not None
+            else item.get("overlay")
+            if item.get("overlay") is not None
+            else item.get("specialization_overlay")
+            if item.get("specialization_overlay") is not None
+            else meta.get("overlay_ids")
+            if meta.get("overlay_ids") is not None
+            else meta.get("overlay")
+            if meta.get("overlay") is not None
+            else meta.get("specialization_overlay")
+        )
+        has_spurious = "spurious_correlate" in item or "spurious_correlate" in meta
+        spurious_val = (
+            item.get("spurious_correlate")
+            if "spurious_correlate" in item
+            else meta.get("spurious_correlate")
+        )
+        mast_source = (
+            item.get("mast_tags")
+            if item.get("mast_tags") is not None
+            else meta.get("mast_tags")
+        )
+
+        return {
+            "entry_kind": entry_kind,
+            "trace_id": trace_id,
+            "wave_id": _first_non_empty_str(item.get("wave_id"), meta.get("wave_id")),
+            "role_id": _first_non_empty_str(
+                item.get("role_id"),
+                meta.get("role_id"),
+                item.get("role"),
+                meta.get("role"),
+            ),
+            "overlay_ids": _extract_clean_str_tuple(overlay_raw),
+            "topology": _first_non_empty_str(
+                item.get("topology"),
+                meta.get("topology"),
+                item.get("decomposition_topology"),
+                meta.get("decomposition_topology"),
+            ),
+            "reflex_id": reflex_id,
+            "tier": _first_non_empty_str(
+                item.get("tier"),
+                meta.get("tier"),
+                item.get("model_tier"),
+                meta.get("model_tier"),
+            )
+            or "default",
+            "verified": verified,
+            "is_verified_bool": is_verified,
+            "bailout": bailout,
+            "tokens": tokens,
+            "wall_clock_ms": wall_ms,
+            "cost_usd": _safe_non_neg_float(
+                item.get("cost_usd", meta.get("cost_usd")), 0.0
+            ),
+            "mast_tags": list(_extract_clean_str_tuple(mast_source)),
+            "has_spurious": has_spurious,
+            "spurious_correlate": spurious_val,
+        }
+
+    @staticmethod
+    def _normalize_role_outcome(
+        item: Mapping[str, Any],
+        index: int,
+    ) -> dict[str, Any] | None:
+        if not isinstance(item, Mapping):
+            return None
+        meta_raw = item.get("metadata")
+        meta = dict(meta_raw) if isinstance(meta_raw, Mapping) else {}
+
+        role_id = _first_non_empty_str(
+            item.get("role_id"),
+            meta.get("role_id"),
+            item.get("role"),
+            meta.get("role"),
+        )
+        overlay_raw = (
+            item.get("overlay_ids")
+            if item.get("overlay_ids") is not None
+            else item.get("overlay")
+            if item.get("overlay") is not None
+            else item.get("specialization_overlay")
+            if item.get("specialization_overlay") is not None
+            else meta.get("overlay_ids")
+            if meta.get("overlay_ids") is not None
+            else meta.get("overlay")
+            if meta.get("overlay") is not None
+            else meta.get("specialization_overlay")
+        )
+        topology = _first_non_empty_str(
+            item.get("topology"),
+            meta.get("topology"),
+            item.get("decomposition_topology"),
+            meta.get("decomposition_topology"),
+        )
+        reflex_id = _first_non_empty_str(
+            item.get("reflex_id"),
+            meta.get("reflex_id"),
+            item.get("tool_reflex"),
+            meta.get("tool_reflex"),
+        )
+
+        if (
+            "pass_rate" in item
+            and not isinstance(item["pass_rate"], bool)
+            and isinstance(item["pass_rate"], (int, float))
+            and math.isfinite(float(item["pass_rate"]))
+        ):
+            verified = max(0.0, min(1.0, float(item["pass_rate"])))
+            is_verified = verified >= 0.5
+        elif "verified_pass" in item:
+            is_verified = bool(item["verified_pass"])
+            verified = 1.0 if is_verified else 0.0
+        elif "outcome_verified" in item:
+            is_verified = bool(item["outcome_verified"])
+            verified = 1.0 if is_verified else 0.0
+        elif (
+            "outcome" in item
+            and not isinstance(item["outcome"], bool)
+            and isinstance(item["outcome"], (int, float))
+            and math.isfinite(float(item["outcome"]))
+        ):
+            verified = max(0.0, min(1.0, float(item["outcome"])))
+            is_verified = verified >= 0.5
+        else:
+            verified = 0.0
+            is_verified = False
+
+        if "bailout" in item:
+            bailout = 1.0 if bool(item["bailout"]) else 0.0
+        elif item.get("guard_result") == "bailout":
+            bailout = 1.0
+        elif (
+            "bailout_rate" in item
+            and not isinstance(item["bailout_rate"], bool)
+            and isinstance(item["bailout_rate"], (int, float))
+            and math.isfinite(float(item["bailout_rate"]))
+        ):
+            bailout = max(0.0, min(1.0, float(item["bailout_rate"])))
+        else:
+            bailout = 0.0
+
+        tokens_total = item.get("total_tokens")
+        if not isinstance(tokens_total, bool) and isinstance(tokens_total, (int, float)):
+            tokens = _safe_non_neg_float(tokens_total, 0.0)
+        else:
+            tokens = _safe_non_neg_float(item.get("tokens_in"), 0.0) + _safe_non_neg_float(
+                item.get("tokens_out"), 0.0
+            )
+
+        wall_ms_raw = item.get("wall_clock_ms")
+        if not isinstance(wall_ms_raw, bool) and isinstance(wall_ms_raw, (int, float)):
+            wall_ms = _safe_non_neg_float(wall_ms_raw, 0.0)
+        else:
+            wall_sec = item.get("wall_sec")
+            if not isinstance(wall_sec, bool) and isinstance(wall_sec, (int, float)):
+                wall_ms = _safe_non_neg_float(float(wall_sec) * 1000.0, 0.0)
+            else:
+                wall_ms = 0.0
+
+        has_spurious = "spurious_correlate" in item or "spurious_correlate" in meta
+        spurious_val = (
+            item.get("spurious_correlate")
+            if "spurious_correlate" in item
+            else meta.get("spurious_correlate")
+        )
+        mast_source = (
+            item.get("mast_tags")
+            if item.get("mast_tags") is not None
+            else meta.get("mast_tags")
+        )
+        trace_id = (
+            _first_non_empty_str(item.get("trace_id"))
+            or f"role-{role_id or index}-{index}"
+        )
+
+        return {
+            "entry_kind": "role_outcome",
+            "trace_id": trace_id,
+            "wave_id": _first_non_empty_str(item.get("wave_id"), meta.get("wave_id")),
+            "role_id": role_id,
+            "overlay_ids": _extract_clean_str_tuple(overlay_raw),
+            "topology": topology,
+            "reflex_id": reflex_id,
+            "tier": _first_non_empty_str(
+                item.get("tier"),
+                meta.get("tier"),
+                item.get("model_tier"),
+                meta.get("model_tier"),
+            )
+            or "default",
+            "verified": verified,
+            "is_verified_bool": is_verified,
+            "bailout": bailout,
+            "tokens": tokens,
+            "wall_clock_ms": wall_ms,
+            "cost_usd": _safe_non_neg_float(
+                item.get("cost_usd", meta.get("cost_usd")), 0.0
+            ),
+            "mast_tags": list(_extract_clean_str_tuple(mast_source)),
+            "has_spurious": has_spurious,
+            "spurious_correlate": spurious_val,
+        }
+
+    @staticmethod
+    def _extract_causal_entry(
+        entry: Any,
+    ) -> tuple[float, str | None] | None:
+        if isinstance(entry, Mapping):
+            shap_raw = None
+            for field_name in ("shapley_value", "mean_shapley", "shapley"):
+                cand = entry.get(field_name)
+                if (
+                    not isinstance(cand, bool)
+                    and isinstance(cand, (int, float))
+                    and math.isfinite(float(cand))
+                ):
+                    shap_raw = float(cand)
+                    break
+            dir_raw = entry.get("direction") or entry.get("causal_direction")
+        else:
+            shap_raw = None
+            for field_name in ("shapley_value", "mean_shapley", "shapley"):
+                cand = getattr(entry, field_name, None)
+                if (
+                    not isinstance(cand, bool)
+                    and isinstance(cand, (int, float))
+                    and math.isfinite(float(cand))
+                ):
+                    shap_raw = float(cand)
+                    break
+            dir_raw = getattr(entry, "direction", None) or getattr(
+                entry, "causal_direction", None
+            )
+
+        if shap_raw is None:
+            return None
+        direction = (
+            dir_raw
+            if isinstance(dir_raw, str) and dir_raw in VALID_CAUSAL_DIRECTIONS
+            else None
+        )
+        return (shap_raw, direction)
+
+    @classmethod
+    def _extract_causal_lookups(
+        cls,
+        causal_report: Mapping[str, Any],
+    ) -> tuple[
+        dict[tuple[str, str], tuple[float, str | None]],
+        dict[tuple[str, str], tuple[float, str | None]],
+    ]:
+        by_factor_lookup: dict[tuple[str, str], tuple[float, str | None]] = {}
+        report_accum: dict[tuple[str, str], list[float]] = defaultdict(list)
+        report_dirs: dict[tuple[str, str], str] = {}
+
+        def _record_lookup(
+            target: dict[tuple[str, str], tuple[float, str | None]],
+            dim: str,
+            raw_key: str,
+            val: tuple[float, str | None],
+        ) -> None:
+            if not raw_key:
+                return
+            target[(dim, raw_key)] = val
+            if dim == "overlay" and "," in raw_key:
+                for part in raw_key.split(","):
+                    part_clean = part.strip()
+                    if part_clean and part_clean != "none" and (dim, part_clean) not in target:
+                        target[(dim, part_clean)] = val
+
+        by_factor = causal_report.get("by_factor")
+        if isinstance(by_factor, Mapping):
+            for k, v in by_factor.items():
+                k_str = str(k)
+                if isinstance(v, Mapping):
+                    extracted = cls._extract_causal_entry(v)
+                    if extracted is not None:
+                        if ":" in k_str:
+                            fk, name = k_str.split(":", 1)
+                            dim = _FACTOR_KIND_TO_DIMENSION.get(fk, fk)
+                            _record_lookup(by_factor_lookup, dim, name, extracted)
+                        else:
+                            _record_lookup(by_factor_lookup, "*", k_str, extracted)
+                    else:
+                        dim = _FACTOR_KIND_TO_DIMENSION.get(k_str, k_str)
+                        for sub_k, sub_v in v.items():
+                            sub_extracted = cls._extract_causal_entry(sub_v)
+                            if sub_extracted is not None:
+                                _record_lookup(
+                                    by_factor_lookup, dim, str(sub_k), sub_extracted
+                                )
+                elif isinstance(v, (list, tuple)):
+                    dim = _FACTOR_KIND_TO_DIMENSION.get(k_str, k_str)
+                    for item in v:
+                        item_extracted = cls._extract_causal_entry(item)
+                        if item_extracted is None:
+                            continue
+                        name = (
+                            item.get("name") or item.get("key")
+                            if isinstance(item, Mapping)
+                            else getattr(item, "name", None)
+                        )
+                        if isinstance(name, str) and name:
+                            _record_lookup(by_factor_lookup, dim, name, item_extracted)
+        elif isinstance(by_factor, (list, tuple)):
+            for item in by_factor:
+                item_extracted = cls._extract_causal_entry(item)
+                if item_extracted is None:
+                    continue
+                if isinstance(item, Mapping):
+                    fk = str(item.get("factor_kind") or item.get("dimension") or "")
+                    name = str(item.get("name") or item.get("key") or "")
+                else:
+                    fk = str(getattr(item, "factor_kind", "") or "")
+                    name = str(getattr(item, "name", "") or "")
+                dim = _FACTOR_KIND_TO_DIMENSION.get(fk, fk or "*")
+                _record_lookup(by_factor_lookup, dim, name, item_extracted)
+
+        reports_raw = causal_report.get("reports")
+        if isinstance(reports_raw, (list, tuple)):
+            for rep in reports_raw:
+                attrs = (
+                    rep.get("attributions")
+                    if isinstance(rep, Mapping)
+                    else getattr(rep, "attributions", None)
+                )
+                if not isinstance(attrs, (list, tuple)):
+                    continue
+                for attr in attrs:
+                    extracted = cls._extract_causal_entry(attr)
+                    if extracted is None:
+                        continue
+                    if isinstance(attr, Mapping):
+                        fk = str(attr.get("factor_kind") or "")
+                        name = str(attr.get("name") or "")
+                    else:
+                        fk = str(getattr(attr, "factor_kind", "") or "")
+                        name = str(getattr(attr, "name", "") or "")
+                    dim = _FACTOR_KIND_TO_DIMENSION.get(fk, fk)
+                    if not name:
+                        continue
+                    shap, direction = extracted
+                    report_accum[(dim, name)].append(shap)
+                    if direction is not None and (dim, name) not in report_dirs:
+                        report_dirs[(dim, name)] = direction
+                    if dim == "overlay" and "," in name:
+                        for part in name.split(","):
+                            part_clean = part.strip()
+                            if part_clean and part_clean != "none":
+                                report_accum[(dim, part_clean)].append(shap)
+                                if (
+                                    direction is not None
+                                    and (dim, part_clean) not in report_dirs
+                                ):
+                                    report_dirs[(dim, part_clean)] = direction
+
+        reports_lookup: dict[tuple[str, str], tuple[float, str | None]] = {
+            key: (sum(vals) / len(vals), report_dirs.get(key))
+            for key, vals in report_accum.items()
+            if vals
+        }
+        return by_factor_lookup, reports_lookup
+
+    @staticmethod
+    def _build_rsi_signals(
+        slices: Sequence[AttributionSlice],
+        baseline: float,
+        sanitize_fn: Callable[[str], str],
+    ) -> list[dict[str, Any]]:
+        signals: list[dict[str, Any]] = []
+        for s in slices:
+            if s.dimension == "overlay" and (
+                s.causal_direction == "regression_driver" or s.lift_vs_baseline < -0.05
+            ):
+                action = "revert_overlay"
+            elif s.dimension == "overlay" and (
+                s.causal_direction == "win_driver"
+                and s.pass_rate >= baseline
+                and s.bailout_rate <= DEMOTION_MAX_BAILOUT_RATE
+            ):
+                action = "promote_overlay"
+            elif s.dimension == "reflex" and (
+                s.causal_direction == "regression_driver"
+                or s.lift_vs_baseline < -0.05
+                or s.bailout_rate > DEMOTION_MAX_BAILOUT_RATE
+            ):
+                action = "quarantine_reflex"
+            elif s.dimension == "topology" and (
+                s.causal_direction in ("regression_driver", "win_driver")
+                or abs(s.lift_vs_baseline) >= 0.05
+            ):
+                action = "tune_topology"
+            elif s.dimension == "role" and (
+                s.causal_direction == "regression_driver" or s.lift_vs_baseline < -0.05
+            ):
+                action = "tune_topology"
+            else:
+                action = "hold_inconclusive"
+
+            raw_rationale = (
+                f"{s.dimension}={s.key}: action={action}, direction={s.causal_direction}, "
+                f"shapley={s.causal_shapley:+.4f}, lift={s.lift_vs_baseline:+.4f}, "
+                f"pass_rate={s.pass_rate:.4f}, bailout_rate={s.bailout_rate:.4f}, "
+                f"n={s.trace_count}"
+            )
+            signals.append(
+                {
+                    "action": action,
+                    "dimension": s.dimension,
+                    "key": s.key,
+                    "causal_shapley": s.causal_shapley,
+                    "lift_vs_baseline": s.lift_vs_baseline,
+                    "bailout_rate": s.bailout_rate,
+                    "mast_tags": list(s.mast_tags),
+                    "evidence_count": s.trace_count,
+                    "rationale": sanitize_fn(raw_rationale),
+                }
+            )
+
+        signals.sort(
+            key=lambda sig: (
+                _SIGNAL_PRIORITY[sig["action"]],
+                -abs(sig["causal_shapley"]),
+                -sig["evidence_count"],
+                sig["dimension"],
+                sig["key"],
+            )
+        )
+        return signals
+
+    def attribute_wave_performance(
+        self,
+        records: Sequence[CognitiveTraceRecord | Mapping[str, Any]] | None = None,
+        *,
+        role_outcomes: Sequence[Mapping[str, Any]] | None = None,
+        wave_id: str = "",
+        baseline_pass_rate: float | None = None,
+        historical_traces: Sequence[Any] | None = None,
+    ) -> dict[str, Any]:
+        """Compute per-dimension performance slices and causal attribution for a wave."""
+        from fractalpus.causal_replay import (
+            attribute_wave_cohort,
+            attribute_wave_outcome,  # noqa: F401
+            sanitize_text,
+        )
+
+        if baseline_pass_rate is not None:
+            baseline_override = _require_non_negative_float(
+                baseline_pass_rate, "baseline_pass_rate"
+            )
+        else:
+            baseline_override = None
+
+        raw_records = (
+            list(records) if records is not None else list(self._ledger.read_records())
+        )
+        entries: list[dict[str, Any]] = []
+        for idx, item in enumerate(raw_records):
+            normalized = self._normalize_record_entry(item, idx)
+            if normalized is not None:
+                entries.append(normalized)
+
+        if role_outcomes is not None:
+            offset = len(entries)
+            for idx, ro in enumerate(role_outcomes):
+                normalized = self._normalize_role_outcome(ro, offset + idx)
+                if normalized is not None:
+                    entries.append(normalized)
+
+        if wave_id:
+            entries = [
+                e for e in entries if not e["wave_id"] or e["wave_id"] == wave_id
+            ]
+
+        if wave_id:
+            effective_wave_id = wave_id
+        else:
+            effective_wave_id = next(
+                (e["wave_id"] for e in entries if e["wave_id"]), ""
+            )
+
+        total_records = len(entries)
+        verified_count = sum(1 for e in entries if e["is_verified_bool"])
+        overall_pass_rate = (
+            sum(e["verified"] for e in entries) / total_records
+            if total_records > 0
+            else 0.0
+        )
+        baseline = (
+            baseline_override if baseline_override is not None else overall_pass_rate
+        )
+        overall_bailout_rate = (
+            sum(e["bailout"] for e in entries) / total_records
+            if total_records > 0
+            else 0.0
+        )
+        mean_tokens = (
+            sum(e["tokens"] for e in entries) / total_records
+            if total_records > 0
+            else 0.0
+        )
+        mean_wall_clock_ms = (
+            sum(e["wall_clock_ms"] for e in entries) / total_records
+            if total_records > 0
+            else 0.0
+        )
+        hook_event_count = sum(1 for e in entries if e["entry_kind"] == "hook_event")
+        role_outcome_count = sum(
+            1 for e in entries if e["entry_kind"] == "role_outcome"
+        )
+
+        grouped: dict[str, dict[str, list[dict[str, Any]]]] = {
+            dim: defaultdict(list) for dim in VALID_ATTRIBUTION_DIMENSIONS
+        }
+        tier_groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+
+        for entry in entries:
+            for ov in entry["overlay_ids"]:
+                if ov and ov != "none":
+                    grouped["overlay"][ov].append(entry)
+            if entry["topology"]:
+                grouped["topology"][entry["topology"]].append(entry)
+            if entry["reflex_id"]:
+                grouped["reflex"][entry["reflex_id"]].append(entry)
+            if entry["role_id"]:
+                grouped["role"][entry["role_id"]].append(entry)
+            tier = entry["tier"]
+            if tier and tier != "default":
+                tier_groups[tier].append(entry)
+
+        def _group_lift(dim: str, key: str) -> float:
+            grp = grouped[dim].get(key)
+            if not grp:
+                return 0.0
+            return (sum(e["verified"] for e in grp) / len(grp)) - baseline
+
+        wave_records: list[dict[str, Any]] = []
+        for entry in entries:
+            overlay_ids = entry["overlay_ids"]
+            overlay_val = ",".join(overlay_ids) if overlay_ids else "none"
+            topo_val = entry["topology"] or "default"
+            reflex_val = entry["reflex_id"] or "none"
+            tier_val = entry["tier"] or "default"
+
+            factor_effects: dict[str, float] = {}
+            if overlay_ids:
+                factor_effects["specialization_overlay"] = sum(
+                    _group_lift("overlay", ov) for ov in overlay_ids
+                ) / len(overlay_ids)
+            if entry["topology"]:
+                factor_effects["decomposition_topology"] = _group_lift(
+                    "topology", topo_val
+                )
+            if entry["reflex_id"]:
+                factor_effects["tool_reflex"] = _group_lift("reflex", reflex_val)
+            if tier_val != "default" and tier_val in tier_groups:
+                t_grp = tier_groups[tier_val]
+                factor_effects["model_tier"] = (
+                    sum(e["verified"] for e in t_grp) / len(t_grp)
+                ) - baseline
+
+            abs_sum = sum(abs(v) for v in factor_effects.values())
+            if abs_sum > 1.0:
+                factor_effects = {k: v / abs_sum for k, v in factor_effects.items()}
+
+            wave_record: dict[str, Any] = {
+                "wave_id": effective_wave_id,
+                "trace_id": entry["trace_id"],
+                "specialization_overlay": overlay_val,
+                "decomposition_topology": topo_val,
+                "tool_reflex": reflex_val,
+                "model_tier": tier_val,
+                "outcome": float(entry["verified"]),
+                "baseline_outcome": baseline,
+                "cost_usd": float(entry["cost_usd"]),
+                "factor_effects": factor_effects,
+            }
+            if entry["has_spurious"]:
+                wave_record["spurious_correlate"] = entry["spurious_correlate"]
+            wave_records.append(wave_record)
+
+        baseline_record = {
+            "outcome": baseline,
+            "specialization_overlay": "none",
+            "decomposition_topology": "default",
+            "tool_reflex": "none",
+            "model_tier": "default",
+        }
+        causal_report = attribute_wave_cohort(
+            wave_records,
+            baseline_records=baseline_record,
+            historical_traces=historical_traces,
+            wave_id=effective_wave_id,
+        )
+
+        by_factor_lookup, reports_lookup = self._extract_causal_lookups(causal_report)
+
+        slices_by_dim: dict[str, list[AttributionSlice]] = {
+            dim: [] for dim in VALID_ATTRIBUTION_DIMENSIONS
+        }
+        all_slices: list[AttributionSlice] = []
+
+        for dim in VALID_ATTRIBUTION_DIMENSIONS:
+            for key, grp in grouped[dim].items():
+                trace_count = len(grp)
+                grp_verified_count = sum(1 for e in grp if e["is_verified_bool"])
+                pass_rate = sum(e["verified"] for e in grp) / trace_count
+                bailout_rate = sum(e["bailout"] for e in grp) / trace_count
+                grp_mean_tokens = sum(e["tokens"] for e in grp) / trace_count
+                grp_mean_wall_ms = sum(e["wall_clock_ms"] for e in grp) / trace_count
+                lift_vs_baseline = pass_rate - baseline
+                mast_tags = tuple(
+                    sorted(
+                        {
+                            t
+                            for e in grp
+                            for t in e["mast_tags"]
+                            if t and t != "none"
+                        }
+                    )
+                )
+
+                match = (
+                    by_factor_lookup.get((dim, key))
+                    or by_factor_lookup.get(("*", key))
+                    or reports_lookup.get((dim, key))
+                )
+                if match is not None:
+                    causal_shapley, explicit_dir = match
+                    if explicit_dir is not None:
+                        causal_direction = explicit_dir
+                    elif causal_shapley > 0.01 or lift_vs_baseline > 0.05:
+                        causal_direction = "win_driver"
+                    elif causal_shapley < -0.01 or lift_vs_baseline < -0.05:
+                        causal_direction = "regression_driver"
+                    else:
+                        causal_direction = "neutral"
+                else:
+                    causal_shapley = lift_vs_baseline
+                    if causal_shapley > 0.01 or lift_vs_baseline > 0.05:
+                        causal_direction = "win_driver"
+                    elif causal_shapley < -0.01 or lift_vs_baseline < -0.05:
+                        causal_direction = "regression_driver"
+                    else:
+                        causal_direction = "neutral"
+
+                slice_obj = AttributionSlice(
+                    dimension=dim,
+                    key=key,
+                    trace_count=trace_count,
+                    verified_count=grp_verified_count,
+                    pass_rate=pass_rate,
+                    bailout_rate=bailout_rate,
+                    mean_tokens=grp_mean_tokens,
+                    mean_wall_clock_ms=grp_mean_wall_ms,
+                    lift_vs_baseline=lift_vs_baseline,
+                    causal_shapley=causal_shapley,
+                    causal_direction=causal_direction,
+                    mast_tags=mast_tags,
+                )
+                slices_by_dim[dim].append(slice_obj)
+                all_slices.append(slice_obj)
+
+            slices_by_dim[dim].sort(
+                key=lambda s: (-abs(s.causal_shapley), -s.trace_count, s.key)
+            )
+
+        rsi_signals = self._build_rsi_signals(all_slices, baseline, sanitize_text)
+
+        return {
+            "wave_id": effective_wave_id,
+            "summary": {
+                "total_records": total_records,
+                "verified_count": verified_count,
+                "overall_pass_rate": overall_pass_rate,
+                "baseline_pass_rate": baseline,
+                "overall_bailout_rate": overall_bailout_rate,
+                "mean_tokens": mean_tokens,
+                "mean_wall_clock_ms": mean_wall_clock_ms,
+                "hook_event_count": hook_event_count,
+                "role_outcome_count": role_outcome_count,
+            },
+            "by_overlay": [s.to_dict() for s in slices_by_dim["overlay"]],
+            "by_topology": [s.to_dict() for s in slices_by_dim["topology"]],
+            "by_reflex": [s.to_dict() for s in slices_by_dim["reflex"]],
+            "by_role": [s.to_dict() for s in slices_by_dim["role"]],
+            "causal_report": causal_report,
+            "rsi_signals": rsi_signals,
+        }
+
+    def export_rsi_causal_signals(
+        self,
+        records: Sequence[CognitiveTraceRecord | Mapping[str, Any]] | None = None,
+        *,
+        role_outcomes: Sequence[Mapping[str, Any]] | None = None,
+        wave_id: str = "",
+        baseline_pass_rate: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return prioritized /rsi-loop causal action signals for wave records."""
+        report = self.attribute_wave_performance(
+            records,
+            role_outcomes=role_outcomes,
+            wave_id=wave_id,
+            baseline_pass_rate=baseline_pass_rate,
+        )
+        return list(report["rsi_signals"])

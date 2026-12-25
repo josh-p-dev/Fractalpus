@@ -424,7 +424,11 @@ class TestRealBrowserBridge:
             {"id": "user-2", "type": "page", "url": "https://docs.python.org"},
         ]
         with _LocalMockCDPServer(targets=mock_targets) as server:
-            session = attach_user_browser(port=server.port, timeout=2.0)
+            session = attach_user_browser(
+                port=server.port,
+                allow_live_browser_attach=True,
+                timeout=2.0,
+            )
             assert session.pid is None
             assert session.initial_user_target_ids == frozenset({"user-1", "user-2"})
             assert session.info().mode == "attach_user"
@@ -462,6 +466,14 @@ class TestRealBrowserBridge:
                     self.pid = 54321
                     self.returncode: int | None = None
                     self.stderr = None
+                    for arg in args:
+                        if arg.startswith("--user-data-dir="):
+                            ud = Path(arg.split("=", 1)[1])
+                            (ud / "DevToolsActivePort").write_text(
+                                f"{server.port}\n/devtools/browser/mock-browser-id\n",
+                                encoding="utf-8",
+                            )
+                            break
 
                 def poll(self) -> int | None:
                     return self.returncode
@@ -879,7 +891,7 @@ class TestLiveCDPActuatorAndGrounding:
             assert el2 is not None
             assert el2.tier == "tier2_jev_vision"
             assert el2.vlm_tokens_used == 180
-            assert el2.x == 100.0 and el2.y == 80.0
+            assert el2.x == 125.0 and el2.y == 110.0
 
         asyncio.run(_run())
 

@@ -629,6 +629,14 @@ fn read_window_rect(hwnd: HWND) -> Result<CaptureRectKind, PlatformError> {
     Err(PlatformError::CaptureLost)
 }
 
+/// Count BGRA pixels with at least one non-zero RGB channel (`B != 0 || G != 0 || R != 0`),
+/// ignoring the alpha byte (`p[3]`) so opaque-black `[0, 0, 0, 255]` frames return `0`.
+pub fn count_non_black_rgb_pixels(bgra: &[u8]) -> usize {
+    bgra.chunks_exact(4)
+        .filter(|p| p[0] != 0 || p[1] != 0 || p[2] != 0)
+        .count()
+}
+
 /// Capture an HWND directly via `PrintWindow` / GDI `BitBlt` without ever
 /// attempting DXGI Desktop Duplication.
 ///
@@ -660,7 +668,7 @@ pub fn capture_hwnd_print_window_bgra(
 
     let use_window_dc = matches!(rect_kind, CaptureRectKind::Window(_));
     let mut pixels = capture_via_print_window_or_bitblt(hwnd_val, width, height, use_window_dc)?;
-    if pixels.iter().all(|&b| b == 0) {
+    if count_non_black_rgb_pixels(&pixels) == 0 {
         if let Ok(fallback) = capture_via_print_window_with_flags(
             hwnd_val,
             width,
@@ -668,7 +676,7 @@ pub fn capture_hwnd_print_window_bgra(
             use_window_dc,
             PRINT_WINDOW_FLAGS(0),
         ) {
-            if fallback.iter().any(|&b| b != 0) {
+            if count_non_black_rgb_pixels(&fallback) > 0 {
                 pixels = fallback;
             }
         }
@@ -875,5 +883,27 @@ fn compute_dirty_rects(
             width: (max_x - min_x) + 1,
             height: (max_y - min_y) + 1,
         }]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::count_non_black_rgb_pixels;
+
+    #[test]
+    fn opaque_black_returns_zero() {
+        assert_eq!(count_non_black_rgb_pixels(&[0, 0, 0, 255, 0, 0, 0, 255]), 0);
+    }
+
+    #[test]
+    fn single_non_black_rgb_channel_counts_as_one() {
+        assert_eq!(count_non_black_rgb_pixels(&[1, 0, 0, 255, 0, 0, 0, 255]), 1);
+        assert_eq!(count_non_black_rgb_pixels(&[0, 2, 0, 255, 0, 0, 0, 255]), 1);
+        assert_eq!(count_non_black_rgb_pixels(&[0, 0, 3, 255, 0, 0, 0, 255]), 1);
+    }
+
+    #[test]
+    fn partial_tail_bytes_are_ignored() {
+        assert_eq!(count_non_black_rgb_pixels(&[0, 0, 0, 255, 9, 9]), 0);
     }
 }

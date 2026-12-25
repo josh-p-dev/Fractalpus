@@ -9,6 +9,8 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use windows::core::{BSTR, HRESULT, VARIANT};
 use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
@@ -34,6 +36,30 @@ extern "system" {
     fn SafeArrayAccessData(psa: *mut SAFEARRAY, ppv_data: *mut *mut c_void) -> i32;
     fn SafeArrayUnaccessData(psa: *mut SAFEARRAY) -> i32;
     fn SafeArrayDestroy(psa: *mut SAFEARRAY) -> i32;
+}
+
+pub const UIA_PROBE_TIMEOUT_MS: u64 = 1_500;
+
+/// Run a UIA operation on a detached worker thread with a bounded timeout so a
+/// hung COM call never blocks the caller indefinitely.
+pub fn run_uia_op_bounded<T, F>(timeout_ms: u64, op: F) -> Result<T, PlatformError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, PlatformError> + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(op());
+    });
+    match rx.recv_timeout(Duration::from_millis(timeout_ms.max(1))) {
+        Ok(res) => res,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            Err(PlatformError::BackendUnavailable("uia_timeout"))
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(PlatformError::BackendUnavailable("uia_worker_disconnected"))
+        }
+    }
 }
 
 /// RAII guard for COM apartment initialization on the current thread.
@@ -203,6 +229,70 @@ impl WinUiaBackend {
     /// Execute `IUIAutomationTogglePattern::Toggle` on `hwnd` without moving the cursor.
     pub fn toggle_hwnd(&self, hwnd: isize) -> Result<(), PlatformError> {
         let elem = self.element_from_hwnd(hwnd)?;
+        let pattern: IUIAutomationTogglePattern =
+            unsafe { elem.GetCurrentPatternAs(UIA_TogglePatternId) }
+                .map_err(|_| PlatformError::BackendUnavailable("uia_toggle_pattern_unavailable"))?;
+        unsafe { pattern.Toggle() }
+            .map_err(|_| PlatformError::BackendUnavailable("uia_toggle_failed"))
+    }
+
+    /// Resolve a target element under `hwnd` by `automation_id`, then `name`,
+    /// falling back to the root HWND element when neither is provided.
+    pub fn resolve_target_element(
+        &self,
+        hwnd: isize,
+        automation_id: Option<&str>,
+        name: Option<&str>,
+    ) -> Result<IUIAutomationElement, PlatformError> {
+        if let Some(id) = automation_id.filter(|s| !s.trim().is_empty()) {
+            self.find_by_automation_id(hwnd, id)
+        } else if let Some(n) = name.filter(|s| !s.trim().is_empty()) {
+            self.find_by_name(hwnd, n)
+        } else {
+            self.element_from_hwnd(hwnd)
+        }
+    }
+
+    /// Execute `IUIAutomationInvokePattern::Invoke` on a resolved target element.
+    pub fn invoke_target(
+        &self,
+        hwnd: isize,
+        automation_id: Option<&str>,
+        name: Option<&str>,
+    ) -> Result<(), PlatformError> {
+        let elem = self.resolve_target_element(hwnd, automation_id, name)?;
+        let pattern: IUIAutomationInvokePattern =
+            unsafe { elem.GetCurrentPatternAs(UIA_InvokePatternId) }
+                .map_err(|_| PlatformError::BackendUnavailable("uia_invoke_pattern_unavailable"))?;
+        unsafe { pattern.Invoke() }
+            .map_err(|_| PlatformError::BackendUnavailable("uia_invoke_failed"))
+    }
+
+    /// Execute `IUIAutomationValuePattern::SetValue` on a resolved target element.
+    pub fn set_value_target(
+        &self,
+        hwnd: isize,
+        value: &str,
+        automation_id: Option<&str>,
+        name: Option<&str>,
+    ) -> Result<(), PlatformError> {
+        let elem = self.resolve_target_element(hwnd, automation_id, name)?;
+        let pattern: IUIAutomationValuePattern =
+            unsafe { elem.GetCurrentPatternAs(UIA_ValuePatternId) }
+                .map_err(|_| PlatformError::BackendUnavailable("uia_value_pattern_unavailable"))?;
+        let bstr = BSTR::from(value);
+        unsafe { pattern.SetValue(&bstr) }
+            .map_err(|_| PlatformError::BackendUnavailable("uia_set_value_failed"))
+    }
+
+    /// Execute `IUIAutomationTogglePattern::Toggle` on a resolved target element.
+    pub fn toggle_target(
+        &self,
+        hwnd: isize,
+        automation_id: Option<&str>,
+        name: Option<&str>,
+    ) -> Result<(), PlatformError> {
+        let elem = self.resolve_target_element(hwnd, automation_id, name)?;
         let pattern: IUIAutomationTogglePattern =
             unsafe { elem.GetCurrentPatternAs(UIA_TogglePatternId) }
                 .map_err(|_| PlatformError::BackendUnavailable("uia_toggle_pattern_unavailable"))?;
@@ -398,4 +488,26 @@ fn read_runtime_id(elem: &IUIAutomationElement) -> Option<Vec<i32>> {
         out
     };
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run_uia_op_bounded;
+    use crate::platform::PlatformError;
+    use std::time::Duration;
+
+    #[test]
+    fn bounded_op_returns_ok_before_timeout() {
+        let res = run_uia_op_bounded(500, || Ok(42usize));
+        assert_eq!(res, Ok(42usize));
+    }
+
+    #[test]
+    fn bounded_op_returns_timeout_when_worker_sleeps_past_deadline() {
+        let res: Result<(), PlatformError> = run_uia_op_bounded(20, || {
+            std::thread::sleep(Duration::from_millis(200));
+            Ok(())
+        });
+        assert_eq!(res, Err(PlatformError::BackendUnavailable("uia_timeout")));
+    }
 }

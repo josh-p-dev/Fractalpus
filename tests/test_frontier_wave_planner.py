@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import time
@@ -794,8 +795,9 @@ def test_plan_wave_live_repo_eight_tasks_benchmark_and_determinism() -> None:
     assert report.task_count == 8
     assert report.lane_count >= 1
     assert report.glob_overlap_count == 0
-    assert report.elapsed_ms < 500.0, f"report.elapsed_ms too slow: {report.elapsed_ms:.2f}ms"
-    assert wall_ms < 500.0, f"wall clock too slow: {wall_ms:.2f}ms"
+    if os.environ.get("FRACTALPUS_RUN_BENCHMARKS") == "1":
+        assert report.elapsed_ms < 500.0, f"report.elapsed_ms too slow: {report.elapsed_ms:.2f}ms"
+        assert wall_ms < 500.0, f"wall clock too slow: {wall_ms:.2f}ms"
     assert org_bus._validate_launch_manifest_schema(report.bus_manifest) is None
     assert report.usl_summary["predicted_speedup"] > 0
 

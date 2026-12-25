@@ -9,6 +9,8 @@ use crate::world_state::{
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;
 pub const WM_CHAR: u32 = 0x0102;
+pub const WM_SYSKEYDOWN: u32 = 0x0104;
+pub const WM_SYSKEYUP: u32 = 0x0105;
 pub const WM_LBUTTONDOWN: u32 = 0x0201;
 pub const WM_LBUTTONUP: u32 = 0x0202;
 pub const WM_LBUTTONDBLCLK: u32 = 0x0203;
@@ -39,11 +41,12 @@ pub fn pack_client_coords(x: i32, y: i32) -> isize {
     ((hi << 16) | lo) as isize
 }
 
-/// Pack Win32 `WM_KEYDOWN` / `WM_KEYUP` flags into an `LPARAM`.
-pub fn pack_key_lparam(
+/// Pack Win32 `WM_KEYDOWN` / `WM_KEYUP` / `WM_SYSKEYDOWN` / `WM_SYSKEYUP` flags into an `LPARAM`.
+pub fn pack_key_lparam_with_context(
     repeat_count: u16,
     scan_code: u8,
     extended: bool,
+    alt_down: bool,
     prev_down: bool,
     transition_up: bool,
 ) -> isize {
@@ -52,6 +55,9 @@ pub fn pack_key_lparam(
     if extended {
         val |= 1 << 24;
     }
+    if alt_down {
+        val |= 1 << 29;
+    }
     if prev_down {
         val |= 1 << 30;
     }
@@ -59,6 +65,104 @@ pub fn pack_key_lparam(
         val |= 1 << 31;
     }
     val as isize
+}
+
+/// Pack Win32 `WM_KEYDOWN` / `WM_KEYUP` flags into an `LPARAM`.
+pub fn pack_key_lparam(
+    repeat_count: u16,
+    scan_code: u8,
+    extended: bool,
+    prev_down: bool,
+    transition_up: bool,
+) -> isize {
+    pack_key_lparam_with_context(repeat_count, scan_code, extended, false, prev_down, transition_up)
+}
+
+/// Resolve a hardware scan code for a virtual key.
+///
+/// Under `windows_live`, queries `MapVirtualKeyW(vk, MAPVK_VK_TO_VSC)` first and
+/// falls back to a deterministic US-QWERTY table on zero/failure or non-Windows builds.
+pub fn default_scan_code_for_vk(vk: u16) -> u8 {
+    #[cfg(all(windows, feature = "windows_live"))]
+    {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, MAPVK_VK_TO_VSC};
+        let mapped = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) };
+        if mapped != 0 {
+            return mapped as u8;
+        }
+    }
+    match vk {
+        // Letters A-Z (US-QWERTY Set 1)
+        0x41 => 0x1E, // A
+        0x42 => 0x30, // B
+        0x43 => 0x2E, // C
+        0x44 => 0x20, // D
+        0x45 => 0x12, // E
+        0x46 => 0x21, // F
+        0x47 => 0x22, // G
+        0x48 => 0x23, // H
+        0x49 => 0x17, // I
+        0x4A => 0x24, // J
+        0x4B => 0x25, // K
+        0x4C => 0x26, // L
+        0x4D => 0x32, // M
+        0x4E => 0x31, // N
+        0x4F => 0x18, // O
+        0x50 => 0x19, // P
+        0x51 => 0x10, // Q
+        0x52 => 0x13, // R
+        0x53 => 0x1F, // S
+        0x54 => 0x14, // T
+        0x55 => 0x16, // U
+        0x56 => 0x2F, // V
+        0x57 => 0x11, // W
+        0x58 => 0x2D, // X
+        0x59 => 0x15, // Y
+        0x5A => 0x2C, // Z
+        // Digits 0-9
+        0x31 => 0x02, // 1
+        0x32 => 0x03, // 2
+        0x33 => 0x04, // 3
+        0x34 => 0x05, // 4
+        0x35 => 0x06, // 5
+        0x36 => 0x07, // 6
+        0x37 => 0x08, // 7
+        0x38 => 0x09, // 8
+        0x39 => 0x0A, // 9
+        0x30 => 0x0B, // 0
+        // Modifiers
+        0x11 | 0xA2 | 0xA3 => 0x1D, // Ctrl / LCtrl / RCtrl
+        0x10 | 0xA0 => 0x2A,        // Shift / LShift
+        0xA1 => 0x36,               // RShift
+        0x12 | 0xA4 | 0xA5 => 0x38, // Alt / LAlt / RAlt
+        0x5B => 0x5B,               // LWin
+        0x5C => 0x5C,               // RWin
+        // Common control keys
+        0x0D => 0x1C, // Enter
+        0x09 => 0x0F, // Tab
+        0x1B => 0x01, // Esc
+        0x20 => 0x39, // Space
+        0x08 => 0x0E, // Backspace
+        // Function keys F1-F12
+        0x70 => 0x3B, // F1
+        0x71 => 0x3C, // F2
+        0x72 => 0x3D, // F3
+        0x73 => 0x3E, // F4
+        0x74 => 0x3F, // F5
+        0x75 => 0x40, // F6
+        0x76 => 0x41, // F7
+        0x77 => 0x42, // F8
+        0x78 => 0x43, // F9
+        0x79 => 0x44, // F10
+        0x7A => 0x57, // F11
+        0x7B => 0x58, // F12
+        // Arrows
+        0x25 => 0x4B, // Left
+        0x26 => 0x48, // Up
+        0x27 => 0x4D, // Right
+        0x28 => 0x50, // Down
+        _ => 0,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,6 +210,10 @@ pub enum WindowMessageAction {
         vk: u16,
         scan_code: u8,
         extended: bool,
+    },
+    KeyChord {
+        modifiers: Vec<u16>,
+        vk: u16,
     },
     TextBurst {
         text: String,
@@ -239,6 +347,67 @@ pub fn encode_action(action: &WindowMessageAction) -> Vec<EncodedWindowMessage> 
             wparam: *vk as usize,
             lparam: pack_key_lparam(1, *scan_code, *extended, true, true),
         }],
+        WindowMessageAction::KeyChord { modifiers, vk } => {
+            let is_alt = |m: u16| matches!(m, 0x12 | 0xA4 | 0xA5);
+            let mut dedup_mods = Vec::with_capacity(modifiers.len());
+            for &m in modifiers {
+                if m != 0 && m != *vk && !dedup_mods.contains(&m) {
+                    dedup_mods.push(m);
+                }
+            }
+            let has_alt = dedup_mods.iter().copied().any(is_alt);
+            let mut msgs = Vec::with_capacity(dedup_mods.len() * 2 + 2);
+            for &m in &dedup_mods {
+                let alt_mod = is_alt(m);
+                msgs.push(EncodedWindowMessage {
+                    msg: if has_alt && alt_mod {
+                        WM_SYSKEYDOWN
+                    } else {
+                        WM_KEYDOWN
+                    },
+                    wparam: m as usize,
+                    lparam: pack_key_lparam_with_context(
+                        1,
+                        default_scan_code_for_vk(m),
+                        false,
+                        has_alt && !alt_mod,
+                        false,
+                        false,
+                    ),
+                });
+            }
+            let primary_sc = default_scan_code_for_vk(*vk);
+            msgs.push(EncodedWindowMessage {
+                msg: if has_alt { WM_SYSKEYDOWN } else { WM_KEYDOWN },
+                wparam: *vk as usize,
+                lparam: pack_key_lparam_with_context(1, primary_sc, false, has_alt, false, false),
+            });
+            msgs.push(EncodedWindowMessage {
+                msg: if has_alt { WM_SYSKEYUP } else { WM_KEYUP },
+                wparam: *vk as usize,
+                lparam: pack_key_lparam_with_context(1, primary_sc, false, has_alt, true, true),
+            });
+            for &m in dedup_mods.iter().rev() {
+                let alt_mod = is_alt(m);
+                msgs.push(EncodedWindowMessage {
+                    msg: if has_alt && alt_mod {
+                        WM_SYSKEYUP
+                    } else {
+                        WM_KEYUP
+                    },
+                    wparam: m as usize,
+                    lparam: pack_key_lparam_with_context(
+                        1,
+                        default_scan_code_for_vk(m),
+                        false,
+                        has_alt && !alt_mod,
+                        true,
+                        true,
+                    ),
+                });
+            }
+            msgs
+        }
         WindowMessageAction::TextBurst { text } => {
             let lparam = pack_key_lparam(1, 0, false, false, false);
             text.encode_utf16()
@@ -419,6 +588,40 @@ pub fn parse_action_kind(kind: &str) -> Result<WindowMessageAction, PlatformErro
             extended: false,
         });
     }
+    if let Some(rest) = kind.strip_prefix("key_chord:") {
+        let mut tokens = Vec::new();
+        for raw in rest.split('+') {
+            let tok = raw.trim();
+            if tok.is_empty() {
+                return Err(PlatformError::PermissionDenied(
+                    "invalid_window_message_key_chord",
+                ));
+            }
+            let vk = tok
+                .parse::<u16>()
+                .ok()
+                .or_else(|| crate::platform::input_boundary::parse_vk_name(tok))
+                .ok_or(PlatformError::PermissionDenied(
+                    "invalid_window_message_key_chord",
+                ))?;
+            if vk == 0 {
+                return Err(PlatformError::PermissionDenied(
+                    "invalid_window_message_key_chord",
+                ));
+            }
+            tokens.push(vk);
+        }
+        if tokens.len() < 2 {
+            return Err(PlatformError::PermissionDenied(
+                "invalid_window_message_key_chord",
+            ));
+        }
+        let vk = tokens.pop().unwrap();
+        return Ok(WindowMessageAction::KeyChord {
+            modifiers: tokens,
+            vk,
+        });
+    }
     Err(PlatformError::PermissionDenied(
         "invalid_window_message_action",
     ))
@@ -500,6 +703,18 @@ impl WindowMessageAdapter {
         let encoded = encode_action(action);
         let mut dispatched = Vec::with_capacity(encoded.len());
 
+        #[cfg(all(windows, feature = "windows_live"))]
+        let _chord_guard = match (self.dry_run, action) {
+            (false, WindowMessageAction::KeyChord { modifiers, vk }) => {
+                Some(ThreadKeyboardChordGuard::attach(
+                    surface_id.0,
+                    modifiers,
+                    *vk,
+                ))
+            }
+            _ => None,
+        };
+
         for item in encoded {
             if self.kill_switch.is_engaged() {
                 return Err(DispatchError::KillSwitchEngaged);
@@ -561,6 +776,70 @@ impl ActionChannel for WindowMessageAdapter {
                 req.surface_id.0
             ),
         })
+    }
+}
+
+#[cfg(all(windows, feature = "windows_live"))]
+struct ThreadKeyboardChordGuard {
+    current_tid: u32,
+    target_tid: u32,
+    attached: bool,
+    original_state: Option<[u8; 256]>,
+}
+
+#[cfg(all(windows, feature = "windows_live"))]
+impl ThreadKeyboardChordGuard {
+    fn attach(hwnd: u64, modifiers: &[u16], vk: u16) -> Self {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardState, SetKeyboardState};
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+        let target = HWND(hwnd as *mut core::ffi::c_void);
+        let current_tid = unsafe { GetCurrentThreadId() };
+        let target_tid = unsafe { GetWindowThreadProcessId(target, None) };
+        let attached = if target_tid != 0 && target_tid != current_tid {
+            unsafe { AttachThreadInput(current_tid, target_tid, true).as_bool() }
+        } else {
+            false
+        };
+
+        let mut original_state = None;
+        if attached || (target_tid != 0 && target_tid == current_tid) {
+            let mut state = [0u8; 256];
+            if unsafe { GetKeyboardState(&mut state) }.is_ok() {
+                let mut next = state;
+                for &m in modifiers {
+                    if m != 0 && m != vk && (m as usize) < 256 {
+                        next[m as usize] |= 0x80;
+                    }
+                }
+                let _ = unsafe { SetKeyboardState(&next) };
+                original_state = Some(state);
+            }
+        }
+
+        Self {
+            current_tid,
+            target_tid,
+            attached,
+            original_state,
+        }
+    }
+}
+
+#[cfg(all(windows, feature = "windows_live"))]
+impl Drop for ThreadKeyboardChordGuard {
+    fn drop(&mut self) {
+        use windows::Win32::System::Threading::AttachThreadInput;
+        use windows::Win32::UI::Input::KeyboardAndMouse::SetKeyboardState;
+
+        if let Some(ref original) = self.original_state {
+            let _ = unsafe { SetKeyboardState(original) };
+        }
+        if self.attached && self.target_tid != 0 && self.target_tid != self.current_tid {
+            let _ = unsafe { AttachThreadInput(self.current_tid, self.target_tid, false) };
+        }
     }
 }
 
@@ -653,6 +932,73 @@ mod tests {
                 assert!(msg.contains("0x100"));
             }
             other => panic!("unexpected error variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn key_chord_parse_and_encode_ctrl_c_and_alt_f4() {
+        let ctrl_c = parse_action_kind("key_chord:ctrl+c").expect("parse ctrl+c");
+        assert_eq!(
+            ctrl_c,
+            WindowMessageAction::KeyChord {
+                modifiers: vec![0x11],
+                vk: 0x43,
+            }
+        );
+        let enc_ctrl_c = encode_action(&ctrl_c);
+        assert_eq!(enc_ctrl_c.len(), 4);
+        assert_eq!(enc_ctrl_c[0].msg, WM_KEYDOWN);
+        assert_eq!(enc_ctrl_c[0].wparam, 0x11);
+        assert_ne!((enc_ctrl_c[0].lparam >> 16) & 0xFF, 0);
+        assert_eq!(enc_ctrl_c[0].lparam & (1 << 29), 0);
+        assert_eq!(enc_ctrl_c[1].msg, WM_KEYDOWN);
+        assert_eq!(enc_ctrl_c[1].wparam, 0x43);
+        assert_ne!((enc_ctrl_c[1].lparam >> 16) & 0xFF, 0);
+        assert_eq!(enc_ctrl_c[2].msg, WM_KEYUP);
+        assert_eq!(enc_ctrl_c[2].wparam, 0x43);
+        assert_eq!(enc_ctrl_c[3].msg, WM_KEYUP);
+        assert_eq!(enc_ctrl_c[3].wparam, 0x11);
+
+        let alt_f4 = parse_action_kind("key_chord:alt+f4").expect("parse alt+f4");
+        assert_eq!(
+            alt_f4,
+            WindowMessageAction::KeyChord {
+                modifiers: vec![0x12],
+                vk: 0x73,
+            }
+        );
+        let enc_alt_f4 = encode_action(&alt_f4);
+        assert_eq!(enc_alt_f4.len(), 4);
+        assert_eq!(enc_alt_f4[0].msg, WM_SYSKEYDOWN);
+        assert_eq!(enc_alt_f4[0].wparam, 0x12);
+        assert_ne!((enc_alt_f4[0].lparam >> 16) & 0xFF, 0);
+        assert_eq!(enc_alt_f4[0].lparam & (1 << 29), 0);
+        assert_eq!(enc_alt_f4[1].msg, WM_SYSKEYDOWN);
+        assert_eq!(enc_alt_f4[1].wparam, 0x73);
+        assert_ne!((enc_alt_f4[1].lparam >> 16) & 0xFF, 0);
+        assert_ne!(enc_alt_f4[1].lparam & (1 << 29), 0);
+        assert_eq!(enc_alt_f4[2].msg, WM_SYSKEYUP);
+        assert_eq!(enc_alt_f4[2].wparam, 0x73);
+        assert_ne!(enc_alt_f4[2].lparam & (1 << 29), 0);
+        assert_eq!(enc_alt_f4[3].msg, WM_SYSKEYUP);
+        assert_eq!(enc_alt_f4[3].wparam, 0x12);
+        assert_eq!(enc_alt_f4[3].lparam & (1 << 29), 0);
+
+        for bad in [
+            "key_chord:",
+            "key_chord:ctrl",
+            "key_chord:+c",
+            "key_chord:0+c",
+            "key_chord:ctrl+0",
+            "key_chord:ctrl+not_a_key",
+        ] {
+            assert_eq!(
+                parse_action_kind(bad),
+                Err(PlatformError::PermissionDenied(
+                    "invalid_window_message_key_chord"
+                )),
+                "expected error for {bad:?}"
+            );
         }
     }
 

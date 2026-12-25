@@ -373,16 +373,86 @@ impl WinSendInputAdapter {
         self.dispatch_action_inner(action, actual_incarnation, Some(expected_modifiers), false)
     }
 
-    /// Dispatch any `WinInputAction` for a Tier-1 isolated `HDESK` worker thread.
+    fn is_current_thread_on_input_desktop() -> bool {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::StationsAndDesktops::{
+            CloseDesktop, GetThreadDesktop, GetUserObjectInformationW, OpenInputDesktop,
+            DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, UOI_NAME,
+        };
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+
+        unsafe fn desktop_name(
+            hdesk: windows::Win32::System::StationsAndDesktops::HDESK,
+        ) -> Option<String> {
+            let mut needed: u32 = 0;
+            let _ = GetUserObjectInformationW(
+                HANDLE(hdesk.0),
+                UOI_NAME,
+                None,
+                0,
+                Some(&mut needed),
+            );
+            if needed == 0 {
+                return None;
+            }
+            let mut buf = vec![0u16; (needed as usize).div_ceil(2)];
+            if GetUserObjectInformationW(
+                HANDLE(hdesk.0),
+                UOI_NAME,
+                Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+                needed,
+                Some(&mut needed),
+            )
+            .is_err()
+            {
+                return None;
+            }
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            Some(String::from_utf16_lossy(&buf[..len]))
+        }
+
+        unsafe {
+            let input_desk = match OpenInputDesktop(
+                DESKTOP_CONTROL_FLAGS(0),
+                false,
+                DESKTOP_ACCESS_FLAGS(0x0001),
+            ) {
+                Ok(d) => d,
+                Err(_) => return true,
+            };
+            let thread_desk = match GetThreadDesktop(GetCurrentThreadId()) {
+                Ok(d) => d,
+                Err(_) => {
+                    let _ = CloseDesktop(input_desk);
+                    return true;
+                }
+            };
+            let input_name = desktop_name(input_desk);
+            let thread_name = desktop_name(thread_desk);
+            let _ = CloseDesktop(input_desk);
+            match (input_name, thread_name) {
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(&b),
+                _ => true,
+            }
+        }
+    }
+
+    /// Dispatch a `WinInputAction` when the current thread is on the active interactive input desktop.
     ///
-    /// Enforces kill-switch, armed state, `IsWindow(hwnd)`, incarnation match, and
-    /// client/window bounds checks without querying Desktop-1 `GetForegroundWindow`,
-    /// Desktop-1 `GetLastInputInfo` preemption, or cross-desktop `WindowFromPoint`.
+    /// NOTE: Win32 `SendInput` always targets the active interactive input desktop and cannot
+    /// actuate an off-screen `HDESK` without `SwitchDesktop`. This path is therefore reserved for
+    /// armed Watchable OS Virtual Desktop / Foreground Co-Pilot workflows; off-screen `HDESK`
+    /// surfaces must use `PostMessageW` / `KeyChord` / UIA instead.
     pub fn dispatch_action_in_isolated_desktop(
         &mut self,
         action: WinInputAction,
         actual_incarnation: u64,
     ) -> Result<(), PlatformError> {
+        if !Self::is_current_thread_on_input_desktop() {
+            return Err(PlatformError::PermissionDenied(
+                "sendinput_offscreen_hdesk_unsupported",
+            ));
+        }
         self.dispatch_action_inner(action, actual_incarnation, None, true)
     }
 

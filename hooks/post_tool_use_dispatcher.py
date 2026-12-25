@@ -9,11 +9,14 @@ Reads stdin once and runs active PostToolUse hooks in deterministic order:
 from __future__ import annotations
 
 from contextlib import redirect_stdout
+from datetime import datetime, timezone
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import sys
+import tempfile
 import types
 from typing import Any
 
@@ -148,6 +151,286 @@ _TELEMETRY_TOOLS: frozenset[str] = frozenset({
     "exec_command",
     "terminal",
 })
+
+
+_URGENT_PRIORITIES: frozenset[str] = frozenset({"urgent", "high"})
+_URGENT_KINDS: frozenset[str] = frozenset({"HEARTBEAT_ALERT", "BLOCKED"})
+_LEGACY_URGENT_SUBJECT_TOKENS: tuple[str, ...] = ("urgent", "heartbeat", "escalat", "blocked")
+_INBOX_CONTEXT_MAX_CHARS: int = 2500
+
+
+def _extract_inbox_conv_id(payload: dict[str, Any], event: Any) -> str:
+    """Extract conversation/session ID from payload or parsed HookEvent."""
+    for candidate in (
+        getattr(event, "conversation_id", ""),
+        getattr(event, "session_id", ""),
+        payload.get("conversation_id"),
+        payload.get("conversationId"),
+        payload.get("session_id"),
+        payload.get("sessionId"),
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    for container_key in ("metadata", "context"):
+        sub = payload.get(container_key)
+        if isinstance(sub, dict):
+            for key in ("conversation_id", "conversationId", "session_id", "sessionId"):
+                val = sub.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+    return ""
+
+
+def _resolve_inbox_dir(payload: dict[str, Any], event: Any) -> Path | None:
+    """Resolve `<workspace>/.ops/bus_inbox` with zero heavy imports; returns None if absent."""
+    candidates: list[str] = []
+    for key in ("cwd", "workspace_root", "repo_root"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            candidates.append(val.strip())
+    for list_key in ("workspacePaths", "workspace_paths"):
+        vals = payload.get(list_key)
+        if isinstance(vals, list):
+            for item in vals:
+                if isinstance(item, str) and item.strip():
+                    candidates.append(item.strip())
+    ev_cwd = getattr(event, "cwd", "")
+    if isinstance(ev_cwd, str) and ev_cwd.strip():
+        candidates.append(ev_cwd.strip())
+    for item in getattr(event, "workspace_paths", ()) or ():
+        if isinstance(item, str) and item.strip():
+            candidates.append(item.strip())
+
+    seen: set[str] = set()
+    for raw in candidates:
+        if raw in seen:
+            continue
+        seen.add(raw)
+        base = Path(raw)
+        direct = base / ".ops" / "bus_inbox"
+        if direct.is_dir():
+            return direct
+        # Walk up at most 4 levels if cwd is a nested subdirectory inside a repo.
+        cur = base
+        for _ in range(4):
+            parent = cur.parent
+            if parent == cur:
+                break
+            cur = parent
+            up = cur / ".ops" / "bus_inbox"
+            if up.is_dir():
+                return up
+    return None
+
+
+def _is_urgent_jsonl_record(record: dict[str, Any]) -> bool:
+    env_obj = record.get("envelope") if isinstance(record.get("envelope"), dict) else record
+    prio = str(env_obj.get("priority") or record.get("priority") or "").strip().lower()
+    if prio in _URGENT_PRIORITIES:
+        return True
+    if not prio:
+        kind = str(env_obj.get("kind") or record.get("kind") or "").strip().upper()
+        if kind in _URGENT_KINDS:
+            return True
+    return False
+
+
+def _is_urgent_legacy_message(data: dict[str, Any]) -> bool:
+    status = str(data.get("status") or "").strip().lower()
+    if status in {"delivered", "acknowledged"}:
+        return False
+    prio = str(data.get("priority") or "").strip().lower()
+    if prio in _URGENT_PRIORITIES:
+        return True
+    kind = str(data.get("kind") or "").strip().upper()
+    if kind in _URGENT_KINDS:
+        return True
+    subj = str(data.get("subject") or "").strip().lower()
+    if subj and any(tok in subj for tok in _LEGACY_URGENT_SUBJECT_TOKENS):
+        return True
+    return False
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    data = text.encode("utf-8")
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = tf.name
+            tf.write(data)
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.replace(tmp_path, str(path))
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _format_urgent_jsonl_entry(record: dict[str, Any]) -> str:
+    env_obj = record.get("envelope") if isinstance(record.get("envelope"), dict) else record
+    prio = str(env_obj.get("priority") or record.get("priority") or "URGENT").strip().upper()
+    kind = str(env_obj.get("kind") or record.get("kind") or "ALERT").strip().upper()
+    sender_parts = [
+        str(env_obj.get(k) or "").strip()
+        for k in ("sender_role", "sender_slot", "sender_cid")
+        if str(env_obj.get(k) or "").strip()
+    ]
+    sender = "/".join(sender_parts) if sender_parts else "bus"
+    env_id = str(env_obj.get("envelope_id") or record.get("idempotency_key") or "").strip()
+    msg = str(env_obj.get("message") or record.get("message") or "").strip()
+    header = f"[COMMS:{prio}:{kind}] from={sender}" + (f" id={env_id}" if env_id else "")
+    parts = [header]
+    if msg:
+        parts.append(msg)
+    payload_obj = env_obj.get("payload")
+    if isinstance(payload_obj, dict) and payload_obj:
+        compact = json.dumps(payload_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+        if len(compact) > 320:
+            compact = compact[:317] + "..."
+        parts.append(f"payload={compact}")
+    return " | ".join(parts)
+
+
+def drain_urgent_bus_inbox(payload: dict[str, Any], event: Any | None = None) -> str:
+    """Fast-path (<5ms no-op) mid-session drainer for URGENT/HIGH bus inbox envelopes.
+
+    Drains ONLY URGENT/HIGH records from `.ops/bus_inbox/<safe_cid>.jsonl` (preserving
+    NORMAL/DIGEST records intact for SessionStart/digest drain) and marks urgent legacy
+    `.ops/bus_inbox/<safe_cid>_*.json` files as delivered. Fail-open on all errors.
+    """
+    try:
+        env = _get_envelope()
+        if event is None:
+            event = env.parse_hook_event(payload, default_event=env.EventType.POST_TOOL_USE)
+        conv_id = _extract_inbox_conv_id(payload, event)
+        if not conv_id:
+            return ""
+        inbox_dir = _resolve_inbox_dir(payload, event)
+        if inbox_dir is None:
+            return ""
+
+        safe_id = env.safe_cid(conv_id)
+        jsonl_path = inbox_dir / f"{safe_id}.jsonl"
+        has_jsonl = False
+        try:
+            st = jsonl_path.stat()
+            has_jsonl = st.st_size > 0
+        except OSError:
+            has_jsonl = False
+
+        legacy_prefix = f"{safe_id}_"
+        legacy_files: list[Path] = []
+        try:
+            with os.scandir(inbox_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    if name.startswith(legacy_prefix) and name.endswith(".json") and entry.is_file():
+                        legacy_files.append(Path(entry.path))
+        except OSError:
+            legacy_files = []
+
+        if not has_jsonl and not legacy_files:
+            return ""
+
+        rendered_entries: list[str] = []
+
+        # 1. Comms v2 JSONL spool: drain ONLY URGENT/HIGH, preserve NORMAL/DIGEST.
+        if has_jsonl:
+            lock_path = inbox_dir / f".{jsonl_path.name}.lock"
+            with env.file_lock(lock_path, timeout_s=0.5):
+                try:
+                    raw_text = jsonl_path.read_text(encoding="utf-8-sig")
+                except OSError:
+                    raw_text = ""
+                if raw_text:
+                    urgent_recs: list[dict[str, Any]] = []
+                    remaining_lines: list[str] = []
+                    seen_idem: set[str] = set()
+                    for line in raw_text.splitlines():
+                        stripped = line.strip()
+                        if not stripped:
+                            continue
+                        try:
+                            obj = json.loads(stripped)
+                        except (json.JSONDecodeError, ValueError):
+                            remaining_lines.append(line)
+                            continue
+                        if isinstance(obj, dict) and _is_urgent_jsonl_record(obj):
+                            idem = str(
+                                obj.get("idempotency_key")
+                                or (
+                                    obj.get("envelope", {}).get("idempotency_key")
+                                    if isinstance(obj.get("envelope"), dict)
+                                    else ""
+                                )
+                                or ""
+                            )
+                            if idem:
+                                if idem in seen_idem:
+                                    continue
+                                seen_idem.add(idem)
+                            urgent_recs.append(obj)
+                        else:
+                            remaining_lines.append(line)
+                    if urgent_recs:
+                        if remaining_lines:
+                            _atomic_write_text(jsonl_path, "\n".join(remaining_lines) + "\n")
+                        else:
+                            try:
+                                jsonl_path.unlink()
+                            except OSError:
+                                with open(jsonl_path, "wb") as fh:
+                                    fh.truncate(0)
+                        for rec in urgent_recs:
+                            rendered_entries.append(_format_urgent_jsonl_entry(rec))
+
+        # 2. Legacy `<safe_cid>_*.json` urgent messages.
+        if legacy_files:
+            legacy_files.sort(key=lambda p: p.name)
+            now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            lock_path = inbox_dir / f".{safe_id}.lock"
+            with env.file_lock(lock_path, timeout_s=0.5):
+                for msg_path in legacy_files:
+                    data = env.read_json_file(msg_path, default=None)
+                    if not isinstance(data, dict) or not _is_urgent_legacy_message(data):
+                        continue
+                    sender = str(data.get("from") or data.get("sender") or "bus").strip()
+                    subj = str(data.get("subject") or data.get("kind") or msg_path.name).strip()
+                    body = str(data.get("body") or data.get("message") or "").strip()
+                    entry_line = f"- [{sender}] {subj}: {body}" if body else f"- [{sender}] {subj}"
+                    data["status"] = "delivered"
+                    data["delivered_utc"] = now_utc
+                    data["delivery_attempts"] = int(data.get("delivery_attempts") or 0) + 1
+                    data["last_surfaced_utc"] = now_utc
+                    data["last_surfaced_by"] = "post_tool_use_dispatcher"
+                    try:
+                        env.atomic_write_json(msg_path, data)
+                    except OSError:
+                        continue
+                    rendered_entries.append(entry_line)
+
+        if not rendered_entries:
+            return ""
+
+        prefix = "[COMMS-V2-INBOX]\n"
+        body_text = "\n".join(rendered_entries)
+        redacted_body = str(
+            env.redact_secret_text(body_text, max_len=max(64, _INBOX_CONTEXT_MAX_CHARS - len(prefix)))
+        )
+        return prefix + redacted_body
+    except Exception as exc:
+        _warn_degraded("urgent_bus_inbox", exc)
+        return ""
 
 
 def _collect_post_output(
@@ -285,6 +568,11 @@ def dispatch_post_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
                                 extras[key] = val
             except Exception as exc:
                 _warn_degraded("stop_push_hook", exc)
+
+    # 5. Durable file-inbox mid-session URGENT/HIGH drain (all tools, <5ms no-op fast path)
+    urgent_inbox_ctx = drain_urgent_bus_inbox(payload, event=event)
+    if urgent_inbox_ctx and urgent_inbox_ctx not in additional_contexts:
+        additional_contexts.append(urgent_inbox_ctx)
 
     resp: dict[str, Any] = {}
     merged_ac = "\n".join(additional_contexts)

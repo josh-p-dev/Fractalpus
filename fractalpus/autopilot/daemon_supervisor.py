@@ -210,6 +210,8 @@ class DaemonTickResult:
     backpressure: dict[str, Any]
     subsystems: dict[str, dict[str, Any]]
     last_errors: list[str] = field(default_factory=list)
+    active_subsystems: list[str] = field(default_factory=list)
+    shifts_dir: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -623,6 +625,8 @@ class AutopilotDaemonSupervisor:
             backpressure=backpressure,
             subsystems=subsystems_out,
             last_errors=errors,
+            active_subsystems=list(self.active_subsystems),
+            shifts_dir=str(self.shifts_dir),
         )
         payload = result.to_dict()
         self._write_status(payload)
@@ -687,6 +691,8 @@ class AutopilotDaemonSupervisor:
                 last_status.setdefault("backpressure", self.evaluate_backpressure())
                 last_status.setdefault("subsystems", dict(self._last_receipts))
                 last_status.setdefault("last_errors", [])
+                last_status.setdefault("active_subsystems", list(self.active_subsystems))
+                last_status.setdefault("shifts_dir", str(self.shifts_dir))
                 self._write_status(last_status)
                 try:
                     self.stop_path.unlink(missing_ok=True)
@@ -744,11 +750,14 @@ class AutopilotDaemonSupervisor:
             if max_ticks is not None:
                 cmd.extend(["--max-ticks", str(max_ticks)])
 
+            log_path = self.repo_dir / ".ops" / "autopilot_daemon.log"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            stderr_fh = log_path.open("a", encoding="utf-8")
             popen_kwargs: dict[str, Any] = {
                 "cwd": str(self.repo_dir),
                 "stdin": subprocess.DEVNULL,
                 "stdout": subprocess.DEVNULL,
-                "stderr": subprocess.DEVNULL,
+                "stderr": stderr_fh,
             }
             if os.name == "nt":
                 creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
@@ -758,10 +767,16 @@ class AutopilotDaemonSupervisor:
             else:
                 popen_kwargs["start_new_session"] = True
 
-            proc = subprocess.Popen(cmd, **popen_kwargs)
+            try:
+                proc = subprocess.Popen(cmd, **popen_kwargs)
+            finally:
+                stderr_fh.close()
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline:
-                if self.pid_path.is_file() or self.status_path.is_file():
+                lock_data = self._read_pid_lock()
+                if lock_data is not None and int(lock_data["pid"]) == proc.pid:
+                    break
+                if proc.poll() is not None:
                     break
                 time.sleep(0.05)
             return {
@@ -772,6 +787,7 @@ class AutopilotDaemonSupervisor:
                 "status": "running",
                 "pid_path": str(self.pid_path),
                 "status_path": str(self.status_path),
+                "log_path": str(log_path),
                 "active_subsystems": list(self.active_subsystems),
                 "shifts_dir": str(self.shifts_dir),
             }
@@ -843,6 +859,8 @@ class AutopilotDaemonSupervisor:
             "backpressure": prev_status.get("backpressure") or self.evaluate_backpressure(),
             "subsystems": prev_status.get("subsystems") or {name: {} for name in SUBSYSTEM_NAMES},
             "last_errors": list(prev_status.get("last_errors") or []),
+            "active_subsystems": list(prev_status.get("active_subsystems") or self.active_subsystems),
+            "shifts_dir": str(prev_status.get("shifts_dir") or self.shifts_dir),
         }
         self._write_status(updated_status)
 
@@ -875,6 +893,18 @@ class AutopilotDaemonSupervisor:
         if lock_pid is not None and not alive and effective_status == "running":
             effective_status = "stopped"
 
+        persisted_subsystems = status_data.get("active_subsystems")
+        persisted_shifts_dir = status_data.get("shifts_dir")
+        is_live = alive or effective_status == "running"
+        if is_live and isinstance(persisted_subsystems, list) and persisted_subsystems:
+            active_subsystems = [str(item) for item in persisted_subsystems]
+        else:
+            active_subsystems = list(self.active_subsystems)
+        if is_live and isinstance(persisted_shifts_dir, str) and persisted_shifts_dir.strip():
+            shifts_dir = persisted_shifts_dir
+        else:
+            shifts_dir = str(self.shifts_dir)
+
         return {
             "pid": lock_pid or status_data.get("pid"),
             "alive": alive,
@@ -887,8 +917,8 @@ class AutopilotDaemonSupervisor:
             "last_errors": list(status_data.get("last_errors") or []),
             "pid_path": str(self.pid_path),
             "status_path": str(self.status_path),
-            "active_subsystems": list(self.active_subsystems),
-            "shifts_dir": str(self.shifts_dir),
+            "active_subsystems": active_subsystems,
+            "shifts_dir": shifts_dir,
         }
 
     def run_chaos_suite(

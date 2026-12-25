@@ -142,6 +142,7 @@ _TIER_A_DESKTOP_ACTIONS = frozenset(
         "key_chord",
         "capture",
         "windows",
+        "list_windows",
         "uia_probe",
         "vision_probe",
         "inspect",
@@ -173,6 +174,7 @@ _READ_ONLY_ACTIONS = frozenset(
         "read",
         "capture",
         "windows",
+        "list_windows",
         "uia_probe",
         "vision_probe",
         "snapshot",
@@ -882,6 +884,28 @@ def _normalize_delegated_policy(
     }
 
 
+_BROWSER_MODE_TO_GH3: dict[str, str] = {
+    "auto": "auto_dual",
+    "attach": "attach_user",
+    "swarm": "persistent_swarm",
+}
+
+
+def _instantiate_ghost_hands(gh_mod: Any, root: Path) -> Any:
+    import inspect
+
+    gh_cls = getattr(gh_mod, "GhostHands", None)
+    if gh_cls is None:
+        return None
+    params = inspect.signature(gh_cls).parameters
+    gh_cfg = getattr(gh_mod, "GhostHandsConfig", None)
+    if gh_cfg is not None and "config" in params:
+        return gh_cls(config=gh_cfg(repo_root=root))
+    if "repo_root" in params:
+        return gh_cls(repo_root=root)
+    return gh_cls()
+
+
 def _delegate_tier_policy(
     *,
     action: str,
@@ -917,14 +941,22 @@ def _delegate_tier_policy(
     try:
         import inspect
 
+        delegated_ctx = dict(context)
+        delegated_ctx.setdefault("desktop_tier", desktop_tier)
+        delegated_action = (
+            "list_windows"
+            if (action or "").strip().lower() == "windows"
+            and (surface or "").strip().lower() in {"desktop", "computer"}
+            else action
+        )
         sig = inspect.signature(evaluate_fn)
         all_kwargs: dict[str, Any] = {
-            "action": action,
+            "action": delegated_action,
             "target": target,
             "surface": surface,
             "desktop_tier": desktop_tier,
             "repo_root": root,
-            "context": context,
+            "context": delegated_ctx,
         }
         accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
         filtered = (
@@ -1433,23 +1465,30 @@ def dispatch_hands_desktop(
         }
 
     gh_mod = _try_import_optional("fractalpus.cul.ghost_hands")
-    gh_cls = getattr(gh_mod, "GhostHands", None) if gh_mod is not None else None
-    if gh_cls is not None:
+    if gh_mod is not None:
         try:
             import inspect
 
-            runner = gh_cls(repo_root=root) if "repo_root" in inspect.signature(gh_cls).parameters else gh_cls()
-            desktop_do = getattr(runner, "desktop_do", None)
+            runner = _instantiate_ghost_hands(gh_mod, root)
+            desktop_do = getattr(runner, "desktop_do", None) if runner is not None else None
             if callable(desktop_do):
                 sig = inspect.signature(desktop_do)
-                kwargs = {
-                    "app": app,
-                    "actions": action_list,
-                    "desktop_tier": desktop_tier,
-                    "copilot_armed": copilot_armed,
-                }
-                filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
-                res = desktop_do(**filtered)
+                if "app_or_hwnd" in sig.parameters:
+                    res = desktop_do(
+                        app_or_hwnd=app,
+                        actions=action_list,
+                        desktop_tier=desktop_tier,
+                        context={"copilot_armed": copilot_armed, "desktop_tier": desktop_tier},
+                    )
+                else:
+                    kwargs = {
+                        "app": app,
+                        "actions": action_list,
+                        "desktop_tier": desktop_tier,
+                        "copilot_armed": copilot_armed,
+                    }
+                    filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
+                    res = desktop_do(**filtered)
                 if isinstance(res, dict):
                     res.setdefault("ok", True)
                     res.setdefault("surface", "desktop")
@@ -1658,23 +1697,30 @@ def dispatch_hands_browse(
         }
 
     gh_mod = _try_import_optional("fractalpus.cul.ghost_hands")
-    gh_cls = getattr(gh_mod, "GhostHands", None) if gh_mod is not None else None
-    if gh_cls is not None:
+    if gh_mod is not None:
         try:
             import inspect
 
-            runner = gh_cls(repo_root=root) if "repo_root" in inspect.signature(gh_cls).parameters else gh_cls()
-            browse_swarm = getattr(runner, "browse_swarm", None)
+            runner = _instantiate_ghost_hands(gh_mod, root)
+            browse_swarm = getattr(runner, "browse_swarm", None) if runner is not None else None
             if callable(browse_swarm):
                 sig = inspect.signature(browse_swarm)
-                kwargs = {
-                    "urls": allowed_targets,
-                    "query": query,
-                    "max_tabs": clamped_tabs,
-                    "mode": mode,
-                }
-                filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
-                res = browse_swarm(**filtered)
+                if "targets_or_query" in sig.parameters:
+                    gh_mode = _BROWSER_MODE_TO_GH3.get(mode, mode)
+                    res = browse_swarm(
+                        targets_or_query=(allowed_targets if allowed_targets else query),
+                        max_tabs=clamped_tabs,
+                        mode=gh_mode,
+                    )
+                else:
+                    kwargs = {
+                        "urls": allowed_targets,
+                        "query": query,
+                        "max_tabs": clamped_tabs,
+                        "mode": mode,
+                    }
+                    filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
+                    res = browse_swarm(**filtered)
                 if isinstance(res, dict):
                     res.setdefault("ok", True)
                     res.setdefault("surface", "browser")
@@ -1823,7 +1869,11 @@ def dispatch_hands_act(
         repo_root=root,
         context=ctx,
     )
-    if policy.get("rule_id") == "FAIL_CLOSED_UNKNOWN_MUTATION":
+    if policy.get("rule_id") in {
+        "FAIL_CLOSED_UNKNOWN_MUTATION",
+        "FAIL_CLOSED_EXTERNAL_MUTATION",
+        "DESKTOP_UNKNOWN_FAIL_CLOSED",
+    }:
         goal_verb = _extract_tier_a_goal_verb(goal, resolved_surface)
         if goal_verb is not None:
             policy = evaluate_hands_policy(
@@ -1851,27 +1901,44 @@ def dispatch_hands_act(
 
     if not dry_run:
         gh_mod = _try_import_optional("fractalpus.cul.ghost_hands")
-        gh_cls = getattr(gh_mod, "GhostHands", None) if gh_mod is not None else None
-        if gh_cls is not None:
+        if gh_mod is not None:
             try:
                 import inspect
 
-                runner = gh_cls(repo_root=root) if "repo_root" in inspect.signature(gh_cls).parameters else gh_cls()
-                act_fn = getattr(runner, "act_universal", None)
+                runner = _instantiate_ghost_hands(gh_mod, root)
+                act_fn = getattr(runner, "act_universal", None) if runner is not None else None
                 if callable(act_fn):
                     sig = inspect.signature(act_fn)
-                    kwargs = {
-                        "goal": goal,
-                        "surface": resolved_surface,
-                        "app": app,
-                        "urls": urls,
-                        "desktop_tier": desktop_tier,
-                        "mode": mode,
-                        "max_tabs": max_tabs,
-                        "copilot_armed": copilot_armed,
-                    }
-                    filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
-                    res = act_fn(**filtered)
+                    if "goal_spec" in sig.parameters:
+                        gh_mode = _BROWSER_MODE_TO_GH3.get(mode, mode)
+                        res = act_fn(
+                            goal_spec={
+                                "goal": goal,
+                                "surface": resolved_surface,
+                                "app": app,
+                                "urls": urls,
+                                "desktop_tier": desktop_tier,
+                                "mode": gh_mode,
+                                "max_tabs": max_tabs,
+                                "context": {
+                                    "copilot_armed": copilot_armed,
+                                    "desktop_tier": desktop_tier,
+                                },
+                            }
+                        )
+                    else:
+                        kwargs = {
+                            "goal": goal,
+                            "surface": resolved_surface,
+                            "app": app,
+                            "urls": urls,
+                            "desktop_tier": desktop_tier,
+                            "mode": mode,
+                            "max_tabs": max_tabs,
+                            "copilot_armed": copilot_armed,
+                        }
+                        filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
+                        res = act_fn(**filtered)
                     if isinstance(res, dict):
                         res.setdefault("ok", True)
                         res.setdefault("goal", goal)

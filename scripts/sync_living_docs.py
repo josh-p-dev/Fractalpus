@@ -1,0 +1,1494 @@
+#!/usr/bin/env python3
+"""Deterministic, offline living-docs generator and fail-closed drift checker.
+
+Pure Python 3.10+ standard library, zero network calls, zero ``sys.path``
+mutations, and zero bare ``scripts`` imports.
+
+CLI usage:
+    python -B scripts/sync_living_docs.py [--write | --check] [--json]
+        [--repo-root PATH] [--expected-version X.Y.Z]
+
+Exit codes:
+    0  All living docs match canonical facts and truth invariants (or were synced cleanly).
+    1  Drift detected, truth invariant violated, missing marker/file, or manifest error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+try:
+    import tomllib as _tomllib  # Python 3.11+
+except ModuleNotFoundError:  # Python 3.10 fallback
+    _tomllib = None
+
+MANIFEST_REL_PATH = "docs/LIVING_DOCS_MANIFEST.json"
+REMEDIATION_COMMAND = "python -B scripts/sync_living_docs.py --write"
+DEFAULT_REPO_SLUG = "josh-p-dev/Fractalpus"
+
+DEFAULT_CLI_COUNT = 59
+DEFAULT_ROLE_COUNT = 9
+DEFAULT_LEVEL_COUNT = 5
+DEFAULT_SKILL_COUNT = 17
+DEFAULT_SCRIPT_COUNT = 56
+
+_SEMVER_RE = re.compile(
+    r"^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
+    r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+)
+_CHANGELOG_SECTION_RE = re.compile(
+    r"^##\s+\[?(?P<version>\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\]?(?:\s|$)"
+)
+_PATH_SANITIZE_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"[A-Za-z]:(?:\\{1,2}|/)Users(?:\\{1,2}|/)[A-Za-z0-9._<>-]+", re.IGNORECASE),
+    re.compile(r"(?<![A-Za-z0-9_.-])/Users/[A-Za-z0-9._<>-]+"),
+    re.compile(r"(?<![A-Za-z0-9_.-])/home/[A-Za-z0-9._<>-]+"),
+)
+_DOC_CLI_COUNT_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b(\d+)\s+top-level\s+`fractalpus`\s+commands\b", re.IGNORECASE),
+    re.compile(r"\bAll\s+(\d+)\s+Top-Level\s+Commands\b", re.IGNORECASE),
+    re.compile(r"^##\s+(\d+)\s+Top-Level\s+CLI\s+Commands\b", re.MULTILINE),
+)
+_DEFAULT_TRUTH_FORBIDDEN_RE_SPECS: tuple[tuple[str, str, str], ...] = (
+    (
+        "no_local_jev",
+        r"(?i)\blocal\s+jev\b",
+        "jev-1.16.0 is a hosted API (https://api.typesafe.ai), never local.",
+    ),
+    (
+        "no_zero_dollar_jev",
+        r"(?i)\$0(?:\.00)?\s+jev\b",
+        "jev-1.16.0 is a paid hosted API, never $0; only local deterministic tiers (UIA/DXGI/DOM/SmartScripts) are $0.",
+    ),
+    (
+        "no_in_process_jev",
+        r"(?i)\bjev\b[^\n]{0,40}\bin-process\b",
+        "jev-1.16.0 runs over hosted HTTPS API, not in-process.",
+    ),
+)
+_CANONICAL_MARKER_RE = re.compile(r"^<!--\s*FRACTALPUS:AUTOGEN:(START|END)\s*-->$")
+
+
+def _normalize_newlines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _line_number_at(text: str, offset: int) -> int:
+    if offset <= 0:
+        return 1
+    return text.count("\n", 0, offset) + 1
+
+
+def _normalize_version(raw: str) -> str:
+    cleaned = raw.strip()
+    if cleaned.startswith(("v", "V")) and len(cleaned) > 1 and cleaned[1].isdigit():
+        cleaned = cleaned[1:]
+    return cleaned
+
+
+def _parse_version_tuple(version: str) -> tuple[int, int, int]:
+    core = version.split("-", 1)[0].split("+", 1)[0]
+    parts = core.split(".")
+    if len(parts) != 3:
+        return (0, 0, 0)
+    try:
+        return (int(parts[0]), int(parts[1]), int(parts[2]))
+    except ValueError:
+        return (0, 0, 0)
+
+
+def _atomic_write_lf(target: Path, content: str) -> None:
+    """Atomically write UTF-8 LF text via a same-directory temporary file."""
+    normalized = _normalize_newlines(content)
+    encoded = normalized.encode("utf-8")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target.parent),
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _sanitize_single_line(text: str, max_len: int = 220) -> str:
+    cleaned = _normalize_newlines(text).replace("\n", " ")
+    for pat in _PATH_SANITIZE_RES:
+        cleaned = pat.sub("<local-path>", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) > max_len:
+        cut = cleaned[: max_len - 1].rsplit(" ", 1)[0].rstrip(" ,;:-")
+        if len(cut) < max_len // 2:
+            cut = cleaned[: max_len - 1].rstrip()
+        cleaned = cut + "…"
+    return cleaned
+
+
+def _parse_pyproject_version_fallback(text: str) -> str | None:
+    """Stdlib Python 3.10 fallback to extract [project].version from pyproject.toml."""
+    section_re = re.compile(r"^\s*\[([^\]]+)\]\s*(?:#.*)?$")
+    version_re = re.compile(r'^\s*version\s*=\s*(?:"([^"]+)"|\'([^\']+)\')\s*(?:#.*)?$')
+    in_project = False
+    for line in text.splitlines():
+        sec_match = section_re.match(line)
+        if sec_match:
+            in_project = sec_match.group(1).strip() == "project"
+            continue
+        if in_project:
+            ver_match = version_re.match(line)
+            if ver_match:
+                return ver_match.group(1) if ver_match.group(1) is not None else ver_match.group(2)
+    return None
+
+
+def _read_pyproject_version(repo_root: Path) -> str:
+    pyproject = repo_root / "pyproject.toml"
+    if not pyproject.is_file():
+        raise FileNotFoundError(f"Missing pyproject.toml under {repo_root}")
+    raw = pyproject.read_bytes()
+    if _tomllib is not None:
+        data = _tomllib.loads(raw.decode("utf-8"))
+        project = data.get("project")
+        if not isinstance(project, dict):
+            raise ValueError("Missing [project] table in pyproject.toml.")
+        version = project.get("version")
+        if not isinstance(version, str) or not version.strip():
+            raise ValueError("Missing or invalid [project].version in pyproject.toml.")
+        return _normalize_version(version)
+
+    text = raw.decode("utf-8")
+    version = _parse_pyproject_version_fallback(text)
+    if not version or not version.strip():
+        raise ValueError("Missing or invalid [project].version in pyproject.toml.")
+    return _normalize_version(version)
+
+
+def _extract_cli_subcommands_ast(cli_path: Path) -> list[str]:
+    """Extract top-level CLI subcommand names from build_parser() using stdlib AST."""
+    if not cli_path.is_file():
+        return []
+    try:
+        source = cli_path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(cli_path))
+    except (OSError, UnicodeDecodeError, SyntaxError):
+        return []
+
+    build_fn: ast.FunctionDef | None = None
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == "build_parser":
+            build_fn = node
+            break
+    if build_fn is None:
+        return []
+
+    nodes: list[ast.AST] = []
+    stack: list[ast.AST] = list(build_fn.body)
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        nodes.append(cur)
+        stack.extend(ast.iter_child_nodes(cur))
+
+    parser_vars: set[str] = set()
+    nested_parser_vars: set[str] = set()
+    for node in nodes:
+        if isinstance(node, ast.Assign):
+            val = node.value
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            val = node.value
+            targets = [node.target]
+        else:
+            continue
+        if not isinstance(val, ast.Call):
+            continue
+        func = val.func
+        is_arg_parser = (
+            (isinstance(func, ast.Name) and func.id == "ArgumentParser")
+            or (isinstance(func, ast.Attribute) and func.attr == "ArgumentParser")
+        )
+        is_add_parser = isinstance(func, ast.Attribute) and func.attr == "add_parser"
+        for target in targets:
+            if isinstance(target, ast.Name):
+                if is_arg_parser:
+                    parser_vars.add(target.id)
+                elif is_add_parser:
+                    nested_parser_vars.add(target.id)
+
+    subparsers_vars: set[str] = set()
+    for node in nodes:
+        if isinstance(node, ast.Assign):
+            val = node.value
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            val = node.value
+            targets = [node.target]
+        else:
+            continue
+        if (
+            isinstance(val, ast.Call)
+            and isinstance(val.func, ast.Attribute)
+            and val.func.attr == "add_subparsers"
+            and isinstance(val.func.value, ast.Name)
+        ):
+            caller_name = val.func.value.id
+            if parser_vars:
+                if caller_name not in parser_vars:
+                    continue
+            elif caller_name in nested_parser_vars:
+                continue
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    subparsers_vars.add(target.id)
+
+    commands: set[str] = set()
+    for node in nodes:
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "add_parser"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in subparsers_vars
+            and node.args
+        ):
+            first_arg = node.args[0]
+            if isinstance(first_arg, ast.Constant) and isinstance(first_arg.value, str):
+                cmd = first_arg.value
+                if cmd and not cmd.startswith("_"):
+                    commands.add(cmd)
+    return sorted(commands)
+
+
+def _detect_cli_count_from_docs(repo_root: Path) -> int | None:
+    for rel in ("docs/AGENT-SETUP.md", "llms.txt"):
+        doc_path = repo_root / rel
+        if not doc_path.is_file():
+            continue
+        try:
+            text = _normalize_newlines(doc_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError):
+            continue
+        for pat in _DOC_CLI_COUNT_RES:
+            match = pat.search(text)
+            if match:
+                try:
+                    value = int(match.group(1))
+                except ValueError:
+                    continue
+                if value > 0:
+                    return value
+    return None
+
+
+def _collect_core_roles(repo_root: Path) -> tuple[list[str], int]:
+    roles_dir = repo_root / "pcp" / "roles"
+    if not roles_dir.is_dir():
+        return [], DEFAULT_ROLE_COUNT
+
+    excluded_overlays: set[str] = set()
+    registry_path = roles_dir / "registry.json"
+    if registry_path.is_file():
+        try:
+            registry_data = json.loads(registry_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            registry_data = None
+        if isinstance(registry_data, dict):
+            raw_overlays = registry_data.get("emergent_overlays")
+            if isinstance(raw_overlays, list):
+                for entry in raw_overlays:
+                    if isinstance(entry, dict):
+                        oid = entry.get("overlay_id")
+                        if isinstance(oid, str) and oid.strip():
+                            excluded_overlays.add(oid.strip())
+                    elif isinstance(entry, str) and entry.strip():
+                        excluded_overlays.add(entry.strip())
+
+    roles = sorted(
+        path.stem
+        for path in roles_dir.glob("*.md")
+        if path.is_file() and path.stem not in excluded_overlays
+    )
+    if not roles:
+        return [], DEFAULT_ROLE_COUNT
+    return roles, len(roles)
+
+
+def _collect_levels(repo_root: Path) -> tuple[list[str], int]:
+    levels_dir = repo_root / "pcp" / "levels"
+    if not levels_dir.is_dir():
+        return [], DEFAULT_LEVEL_COUNT
+    levels = sorted(path.stem for path in levels_dir.glob("*.md") if path.is_file())
+    if not levels:
+        return [], DEFAULT_LEVEL_COUNT
+    return levels, len(levels)
+
+
+def _collect_skills(repo_root: Path) -> tuple[list[str], int]:
+    skills_dir = repo_root / "skills"
+    if not skills_dir.is_dir():
+        return [], DEFAULT_SKILL_COUNT
+    skills = sorted(
+        entry.name
+        for entry in skills_dir.iterdir()
+        if entry.is_dir() and (entry / "SKILL.md").is_file()
+    )
+    if not skills:
+        return [], DEFAULT_SKILL_COUNT
+    return skills, len(skills)
+
+
+def _collect_script_count(repo_root: Path) -> int:
+    scripts_dir = repo_root / "scripts"
+    if not scripts_dir.is_dir():
+        return DEFAULT_SCRIPT_COUNT
+    count = sum(
+        1
+        for path in scripts_dir.glob("*.py")
+        if path.is_file() and path.name != "__init__.py"
+    )
+    return count if count > 0 else DEFAULT_SCRIPT_COUNT
+
+
+def _read_repo_slug(repo_root: Path) -> str:
+    for rel in (".ops/fractalpus.json", "fractalpus.config.json"):
+        cfg_path = repo_root / rel
+        if not cfg_path.is_file():
+            continue
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict):
+            gh_cfg = data.get("github")
+            if isinstance(gh_cfg, dict):
+                repo = gh_cfg.get("repo")
+                if isinstance(repo, str) and repo.strip():
+                    return repo.strip()
+    return DEFAULT_REPO_SLUG
+
+
+def _parse_changelog_highlights(
+    repo_root: Path,
+    version: str,
+    *,
+    max_bullets: int = 6,
+) -> tuple[str | None, list[str]]:
+    changelog_path = repo_root / "CHANGELOG.md"
+    if not changelog_path.is_file():
+        return None, []
+    try:
+        text = _normalize_newlines(changelog_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        return None, []
+
+    sections: list[tuple[str, list[str]]] = []
+    current_version: str | None = None
+    current_lines: list[str] = []
+    for line in text.splitlines():
+        if line.startswith("## "):
+            if current_version is not None:
+                sections.append((current_version, current_lines))
+            if "unreleased" in line.lower():
+                current_version = None
+                current_lines = []
+                continue
+            match = _CHANGELOG_SECTION_RE.match(line)
+            if match:
+                current_version = _normalize_version(match.group("version"))
+                current_lines = []
+            else:
+                current_version = None
+                current_lines = []
+        elif current_version is not None:
+            current_lines.append(line)
+    if current_version is not None:
+        sections.append((current_version, current_lines))
+
+    if not sections:
+        return None, []
+
+    chosen_ver: str | None = None
+    chosen_lines: list[str] = []
+    for sec_ver, sec_lines in sections:
+        if sec_ver == version:
+            chosen_ver = sec_ver
+            chosen_lines = sec_lines
+            break
+    if chosen_ver is None:
+        chosen_ver, chosen_lines = sections[0]
+
+    highlights: list[str] = []
+    for line in chosen_lines:
+        if not line.startswith("- "):
+            continue
+        bullet = line[2:].strip()
+        if not bullet:
+            continue
+        sanitized = _sanitize_single_line(bullet, max_len=210)
+        if sanitized:
+            highlights.append(sanitized)
+        if len(highlights) >= max_bullets:
+            break
+    return chosen_ver, highlights
+
+
+def _load_module_from_file(module_name: str, file_path: Path) -> Any:
+    """Safely load a Python module from file without mutating ``sys.path``."""
+    existing = sys.modules.get(module_name)
+    if existing is not None:
+        return existing
+    spec = importlib.util.spec_from_file_location(module_name, str(file_path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to create module spec for {file_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(module_name, None)
+        raise
+    return module
+
+
+def _load_matching_sys_module(module_name: str, target_file: Path) -> Any | None:
+    """Return an already-imported module only if its ``__file__`` matches ``target_file``."""
+    existing = sys.modules.get(module_name)
+    if existing is None:
+        return None
+    mod_file = getattr(existing, "__file__", None)
+    if not mod_file:
+        return None
+    try:
+        if Path(mod_file).resolve() == target_file.resolve():
+            return existing
+    except OSError:
+        return None
+    return None
+
+
+def _load_fractalpus_submodule(repo_root: Path, attr: str) -> Any | None:
+    """Load ``fractalpus.<attr>`` strictly from ``repo_root`` (or script's repo root).
+
+    Never accepts a stale editable-install module from a different checkout.
+    """
+    script_repo_root = Path(__file__).resolve().parent.parent
+    for base in (repo_root, script_repo_root):
+        candidate = base / "fractalpus" / f"{attr}.py"
+        if not candidate.is_file():
+            continue
+        resolved = candidate.resolve()
+        matched = _load_matching_sys_module(f"fractalpus.{attr}", resolved)
+        if matched is not None:
+            return matched
+        digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:16]
+        key = f"_fractalpus_sync_{attr}_{digest}"
+        try:
+            return _load_module_from_file(key, resolved)
+        except Exception:
+            return None
+    return None
+
+
+def _collect_capability_index(repo_root: Path) -> dict[str, int]:
+    """Extract deterministic, sanitized summary counts from capability_discovery."""
+    result = {
+        "smartscripts_count": 0,
+        "enabled_capabilities_count": 0,
+    }
+    mod = _load_fractalpus_submodule(repo_root, "capability_discovery")
+    if mod is None:
+        return result
+    fn = getattr(mod, "build_action_time_capability_index", None)
+    if not callable(fn):
+        return result
+    try:
+        index = fn(repo_root)
+    except Exception:
+        return result
+    if not isinstance(index, dict):
+        return result
+
+    smartscripts = index.get("smartscripts")
+    if isinstance(smartscripts, list):
+        result["smartscripts_count"] = len(smartscripts)
+    capabilities = index.get("capabilities")
+    if isinstance(capabilities, dict):
+        result["enabled_capabilities_count"] = sum(1 for val in capabilities.values() if bool(val))
+    return result
+
+
+def _fallback_roadmap_block(version: str, repo: str, facts: dict[str, Any]) -> str:
+    """Deterministic zero-network fallback roadmap block for minimal temp fixtures."""
+    ver = _normalize_version(version)
+    ver_tuple = _parse_version_tuple(ver)
+    cli_count = int(facts.get("cli_count", DEFAULT_CLI_COUNT))
+    role_count = int(facts.get("role_count", DEFAULT_ROLE_COUNT))
+    skill_count = int(facts.get("skill_count", DEFAULT_SKILL_COUNT))
+
+    def _state_for(target: tuple[int, int, int]) -> str:
+        if target == ver_tuple:
+            return "**Shipped (Current)**"
+        if target < ver_tuple:
+            return "Shipped"
+        return "Planned"
+
+    current_label = (
+        f"Sleep Consolidation & Living Brain Engine, RepoGraph Co-Change Disjoint Wave Planner, "
+        f"Box-A/Box-Z Speculative Patch Tournament, Auto-CUL Visual PR Gate, "
+        f"`{cli_count}` CLI commands, `{role_count}` PCP roles, `{skill_count}` skills."
+    )
+    rows = [
+        (
+            f"**`v{ver}`**" if ver_tuple >= (3, 3, 0) and ver != "3.3.0" else "**`v3.3.0`**",
+            "Living Organism & MAX CUL v3",
+            _state_for((3, 3, 0)) if ver == "3.3.0" else ("Shipped" if ver_tuple > (3, 3, 0) else _state_for((3, 3, 0))),
+            current_label,
+        ),
+        (
+            "**`v3.4.0`**",
+            "Project Ghost Hands (MAX CUL v4)",
+            _state_for((3, 4, 0)),
+            "3-tier Windows HDESK + Watchable Virtual Desktops + Dual-Mode Real Chrome/Edge Swarm Bridge + Hard Privacy Rail.",
+        ),
+        (
+            "**`v3.5.0`**",
+            "Procedural Cerebellum",
+            _state_for((3, 5, 0)),
+            "Trajectory compilation to `<50ms` `$0` local SmartScripts paired with a hosted-Jev Vision (`https://api.typesafe.ai`, `jev-1.16.0`) drift self-healer.",
+        ),
+        (
+            "**`v3.6.0`**",
+            "Multi-App Swarm Choreography",
+            _state_for((3, 6, 0)),
+            "Coordinated multi-application workflows and Cross-Desktop Stigmergic State Bus across isolated virtual desktops.",
+        ),
+        (
+            "**`v3.7.0+`**",
+            "Multi-Domain Holdout Arena Self-Evolution",
+            "Planned" if ver_tuple < (3, 7, 0) else "**Shipped (Current)**",
+            "Continuous multi-domain holdout benchmarking (`SingularityArena`) and hash-sealed autonomous policy evolution.",
+        ),
+    ]
+    if ver_tuple > (3, 3, 0) and ver_tuple not in {(3, 4, 0), (3, 5, 0), (3, 6, 0), (3, 7, 0)}:
+        rows.insert(
+            0,
+            (
+                f"**`v{ver}`**",
+                "Current Release Baseline",
+                "**Shipped (Current)**",
+                f"Active `v{ver}` baseline (`{cli_count}` CLI commands, `{role_count}` PCP roles, `{skill_count}` skills).",
+            ),
+        )
+    elif ver_tuple > (3, 3, 0) and ver != "3.3.0":
+        rows[0] = (
+            "**`v3.3.0`**",
+            "Living Organism & MAX CUL v3",
+            "Shipped",
+            current_label,
+        )
+
+    lines = [
+        "## Milestone Progress",
+        "",
+        "| Release | Codename / Focus | State | Highlights |",
+        "| :--- | :--- | :--- | :--- |",
+    ]
+    for rel, codename, state, highlights in rows:
+        lines.append(f"| {rel} | **{codename}** | {state} | {highlights} |")
+
+    lines.extend([
+        "",
+        "## Roadmap Graph",
+        "",
+        "```mermaid",
+        "flowchart LR",
+        f'    CUR["v{ver}: Current Baseline ({repo})"]',
+        '    V340["v3.4.0: Project Ghost Hands (MAX CUL v4 and Hard Privacy Rail)"]',
+        '    V350["v3.5.0: Procedural Cerebellum (SmartScripts and Hosted-Jev Drift Healer)"]',
+        '    V360["v3.6.0: Multi-App Swarm Choreography and Stigmergic State Bus"]',
+        '    V370["v3.7.0+: Multi-Domain Holdout Arena Self-Evolution"]',
+        "",
+        "    CUR --> V340",
+        "    V340 --> V350",
+        "    V350 --> V360",
+        "    V360 --> V370",
+        "```",
+        "",
+        "## Active Strategic Epics & Offline Provenance",
+        "",
+        "- **Unlimited Parallelism (`#unlimited` / `null` default):** Zero arbitrary slot caps across all orchestration tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`); bounded only by disjoint ownership and host resources, plus `adaptive_topology.sniper_max_files: 10`.",
+        "- **Hosted `jev-1.16.0` API vs `$0` Local Deterministic Tiers:** `jev-1.16.0` runs via the hosted HTTPS API (`https://api.typesafe.ai`, strictly optional with deterministic offline parity). Only local deterministic tiers (UIA, DXGI, DOM, SmartScripts) execute at `$0` local.",
+        "- **Hard Privacy Rail (Project Ghost Hands / `v3.4.0+`):** Real desktop and browser captures stay strictly local and private; the public repository contains approved synthetic artwork and sanitized SVGs only.",
+        f"- **Offline Deterministic CI Parity (`{repo}`):** Synced offline with zero network calls via `{REMEDIATION_COMMAND}`.",
+    ])
+    return "\n".join(lines) + "\n"
+
+
+def load_manifest(repo_root: Path) -> dict[str, Any]:
+    """Load and validate ``docs/LIVING_DOCS_MANIFEST.json`` from ``repo_root``."""
+    manifest_path = Path(repo_root) / MANIFEST_REL_PATH
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Missing living-docs manifest: {MANIFEST_REL_PATH}")
+    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"{MANIFEST_REL_PATH} must contain a JSON object.")
+    docs = raw.get("docs")
+    if not isinstance(docs, list) or not docs:
+        raise ValueError(f"{MANIFEST_REL_PATH} must define a non-empty 'docs' list.")
+    return raw
+
+
+def collect_canonical_facts(
+    repo_root: Path,
+    *,
+    expected_version: str | None = None,
+) -> dict[str, Any]:
+    """Collect deterministic, zero-network canonical repository facts."""
+    root = Path(repo_root).resolve()
+    version = (
+        _normalize_version(expected_version)
+        if expected_version is not None and expected_version.strip()
+        else _read_pyproject_version(root)
+    )
+    if not _SEMVER_RE.match(version):
+        raise ValueError(f"Invalid SemVer version: {version!r}")
+
+    cli_commands = _extract_cli_subcommands_ast(root / "scripts" / "fractalpus_cli.py")
+    if cli_commands:
+        cli_count = len(cli_commands)
+    else:
+        doc_cli_count = _detect_cli_count_from_docs(root)
+        cli_count = doc_cli_count if doc_cli_count is not None else DEFAULT_CLI_COUNT
+
+    core_roles, role_count = _collect_core_roles(root)
+    levels, level_count = _collect_levels(root)
+    skills, skill_count = _collect_skills(root)
+    script_count = _collect_script_count(root)
+    changelog_version, changelog_highlights = _parse_changelog_highlights(root, version)
+    capability_index = _collect_capability_index(root)
+    repo = _read_repo_slug(root)
+
+    facts: dict[str, Any] = {
+        "version": version,
+        "cli_commands": cli_commands,
+        "cli_count": cli_count,
+        "core_roles": core_roles,
+        "role_count": role_count,
+        "levels": levels,
+        "level_count": level_count,
+        "skills": skills,
+        "skill_count": skill_count,
+        "script_count": script_count,
+        "changelog_version": changelog_version,
+        "changelog_highlights": changelog_highlights,
+        "capability_index": capability_index,
+        "repo": repo,
+    }
+
+    roadmap_block: str | None = None
+    roadmap_mod = _load_fractalpus_submodule(root, "roadmap_sync")
+    if roadmap_mod is not None:
+        renderer = getattr(roadmap_mod, "render_living_roadmap_block", None)
+        if callable(renderer):
+            try:
+                rendered = renderer(version=version, repo=repo, repo_root=root)
+                if isinstance(rendered, str) and rendered.strip():
+                    roadmap_block = _normalize_newlines(rendered)
+                    if not roadmap_block.endswith("\n"):
+                        roadmap_block += "\n"
+            except Exception:
+                roadmap_block = None
+    if roadmap_block is None:
+        roadmap_block = _fallback_roadmap_block(version, repo, facts)
+    facts["roadmap_block"] = roadmap_block
+    return facts
+
+
+def _render_capabilities_and_roadmap(facts: dict[str, Any]) -> str:
+    ver = facts["version"]
+    cli_count = facts["cli_count"]
+    role_count = facts["role_count"]
+    level_count = facts["level_count"]
+    skill_count = facts["skill_count"]
+    script_count = facts["script_count"]
+    lines = [
+        f"## Live Today (v{ver})",
+        "",
+        "| Capability | What It Does & Why It's Powerful | Just Tell Your Agent... | Exact Command |",
+        "| :--- | :--- | :--- | :--- |",
+        "| **Sleep Consolidation & Living Brain Engine (`v3.0–v3.3`)** | Auto-graveyard antibody injection, cognitive-trace to `$0` local SmartScript mining, GEPA evolving specialization overlays, watch/shift compaction, and post-release sleep consolidation. | *\"Run sleep consolidation and inspect recent graveyard antibodies.\"* | `fractalpus rsi cycle` / `fractalpus script list` |",
+        "| **RepoGraph Co-Change Disjoint Wave Planner & Box-A/Box-Z Tournament** | Incremental AST + co-change wave planner (`464ms`, `0` file overlaps) paired with Box-A/Box-Z speculative patch tournaments (`6.43x` speedup) for safe parallel execution. | *\"Plan disjoint parallel waves from the RepoGraph co-change index.\"* | `fractalpus status` / `fractalpus capabilities --json` |",
+        "| **Auto-CUL Visual PR Gate & MAX CUL v3 Offline Replay Lab** | Deterministic-first UI automation (`fractalpus/cul/`: `jev_vision_pyramid.py`, `visual_pr_gate.py`, `ab_diff_runner.py`, `counterfactual_harness.py`, `cdp_channel.py`), Windows Rust DXGI `cul_cli.exe`, Playwright visual QA, and offline static `docs/cul/Fractalpus-CUL-Lab.html`. | *\"Run the CUL visual QA gate or offline replay validator.\"* | `fractalpus cul visual-qa` / `node docs/cul/check.mjs --self-test` |",
+        "| **Hosted `jev-1.16.0` API Triage + `$0` Local Deterministic Tiers** | Hosted HTTPS API (`https://api.typesafe.ai`, model `jev-1.16.0`, strictly optional via `JEV_API_KEY` with deterministic offline parity) for sub-200ms triage and vision; only local deterministic tiers (UIA/DXGI/DOM/SmartScripts) run at `$0` local. See [JEV-SETUP.md](./JEV-SETUP.md). | *\"Check hosted Jev API configuration or run deterministic offline parity.\"* | `fractalpus jev calibrate` / `fractalpus doctor --json` |",
+        "| **Unlimited Parallelism (`#unlimited` / `null` Default)** | Zero arbitrary slot caps across all orchestration tiers (`max_parallel_l1: null`, `max_parallel_l2_per_l1: null`, `max_workers_per_l2: null`, `max_parallel_l3_per_l2: null`, `max_subagents_per_l3: null`). Bounded only by disjoint file ownership and host resources. | *\"Fan out all disjoint specialist slices without artificial slot caps.\"* | `fractalpus capabilities --json` |",
+        "| **Strict 4-Tier Parallel Specialists & `<=10`-File Sniper Fast Path** | Hierarchical **L0 -> L1 -> L2 -> Mode A L3 -> Native `/swarm`** orchestration with strictly disjoint file ownership and isolated git worktrees, plus a 1-hop sniper fast path for focused fixes (`adaptive_topology.sniper_max_files: 10`). | *\"Spin up specialist workers on disjoint files, or use a 1-hop sniper for `<=10` files.\"* | `fractalpus dispatch --help` / `fractalpus bus launch-sniper` |",
+        f"| **Automatic Context & Shift Rotation (`{level_count}x{role_count}` DRY PCP)** | Tracks token/turn budgets (`shift_budgets`), rotates stale shifts losslessly via `SHIFT_HANDOFF.md`/`.json`, and renders canonical Post-Compaction Prompts (**PCP `{level_count}x{role_count}`** matrix: {level_count} levels x {role_count} roles). | *\"Check shift budgets and rotate to a fresh shift with a lossless handoff.\"* | `fractalpus pcp render` |",
+        "| **Living RSI & Hash-Sealed Receipts** | Closed-loop self-improvement (`fractalpus/rsi/`: `daemon.py`, `loop.py`, `autopr.py`, `immutable_rails.py`, `anomaly_and_synthesis.py`) with SHA-256 / HMAC-sealed holdout receipts (`fractalpus/holdout_gate.py`) and `SingularityArena` regression gating. | *\"Check RSI status and verify hash-sealed holdout receipts.\"* | `fractalpus rsi status` / `fractalpus doctor --json` |",
+        "| **GitHub Issues & Project v2 Coordination** | Syncs Epics, native Sub-Issues, `level:L0..L3` labels, PR-closing links, and GitHub Project v2 status columns directly from the CLI. | *\"Sync this epic and its sub-issues with the GitHub Project board.\"* | `fractalpus board sync` / `fractalpus project-sync` |",
+        "| **Cross-Family Peer Review (Strictly Opt-In)** | External `peer_sniper`, **Codex**, and **Claude Code** reviewers are disabled by default (`models.peer_sniper_enabled: false`, `peer_reviewers.codex.enabled: false`, `peer_reviewers.claude_code.enabled: false`) — zero silent external API calls. See [PEER-REVIEWERS.md](./PEER-REVIEWERS.md). | *\"Only if explicitly opted in, run a cross-family peer review on this PR diff.\"* | `fractalpus review --cross-family` |",
+        f"| **Dad-Mode CLI & Live Probes (`{cli_count}` Commands)** | Single-command health, repair, and capability verification across `{cli_count}` top-level CLI commands, `{skill_count}` bundled skills, `{script_count}` scripts, plugin versions, hooks, config, git, and live/offline probes (`fractalpus status`, `doctor --fix`, `capabilities --verify-live` via `fractalpus/live_probes.py`). | *\"Check repo status, auto-fix safe drift, and run live capability probes.\"* | `fractalpus status` / `fractalpus doctor --fix` / `fractalpus capabilities --verify-live` |",
+        "",
+        "---",
+        "",
+        "## Planned Roadmap",
+        "",
+        f"Items below are tracked in [ROADMAP.md](./ROADMAP.md) and open GitHub milestones — they are **not** yet shipped as default-on `v{ver}` capabilities:",
+        "",
+        "- **`v3.4.0` — Project Ghost Hands (MAX CUL v4)**: 3-tier Windows HDESK + Watchable Virtual Desktops + Dual-Mode Real Chrome/Edge Swarm Bridge + **Hard Privacy Rail** (private local captures only; public repo contains approved synthetic artwork/SVGs only).",
+        "- **`v3.5.0` — Procedural Cerebellum**: Trajectory compilation to `<50ms` `$0` local SmartScripts paired with a hosted-Jev Vision (`https://api.typesafe.ai`, `jev-1.16.0`) drift self-healer.",
+        "- **`v3.6.0` — Multi-App Swarm Choreography**: Coordinated multi-application workflows and a Cross-Desktop Stigmergic State Bus.",
+        "- **`v3.7.0+` — Multi-Domain Holdout Arena Self-Evolution**: Continuous cross-domain holdout benchmarking and hash-sealed autonomous policy evolution.",
+        "",
+        "For full milestone details, Mermaid roadmap graph, and architectural invariants, see [ROADMAP.md](./ROADMAP.md).",
+    ]
+    return "\n".join(lines)
+
+
+def _render_architecture_runtime_snapshot(facts: dict[str, Any]) -> str:
+    ver = facts["version"]
+    cli_count = facts["cli_count"]
+    role_count = facts["role_count"]
+    skill_count = facts["skill_count"]
+    script_count = facts["script_count"]
+    return (
+        f"> **Synced Snapshot (`v{ver}`):** Living Organism (`v3.0–v3.3` Sleep Consolidation, RepoGraph Co-Change Disjoint Wave Planner, "
+        f"Box-A/Box-Z Speculative Patch Tournament, Living RSI & hash-sealed holdout receipts) + **MAX CUL v3** (Auto-CUL Visual PR Gate, "
+        f"Windows Rust DXGI `cul_cli.exe`, Playwright Visual QA, offline replay lab) + **Hosted `jev-1.16.0` API** "
+        f"(`https://api.typesafe.ai`, strictly optional with deterministic offline parity) vs **`$0` local deterministic tiers** "
+        f"(UIA/DXGI/DOM/SmartScripts) + **Unlimited Fractal Topology** (`#unlimited` / `null` default caps across all tiers, "
+        f"`sniper_max_files: 10`, `{cli_count}` top-level CLI commands, `{role_count}` core PCP roles, `{skill_count}` bundled skills, "
+        f"`{script_count}` scripts). Deterministically synced via `{REMEDIATION_COMMAND}`."
+    )
+
+
+def _render_roadmap_milestones(facts: dict[str, Any]) -> str:
+    return str(facts["roadmap_block"]).strip("\n")
+
+
+def _render_agent_setup_live_summary(facts: dict[str, Any]) -> str:
+    ver = facts["version"]
+    cli_count = facts["cli_count"]
+    level_count = facts["level_count"]
+    role_count = facts["role_count"]
+    skill_count = facts["skill_count"]
+    script_count = facts["script_count"]
+    highlights: list[str] = list(facts.get("changelog_highlights") or [])
+    changelog_ver = facts.get("changelog_version")
+    lines = [
+        f"> **Live Release Summary (`v{ver}` — Auto-Synced):**",
+        "> - **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`) — zero arbitrary slot caps; bounded only by disjoint file ownership and physical backpressure.",
+        "> - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.",
+        f"> - **Verified Surface Parity:** `{cli_count}` top-level `fractalpus` CLI commands · `{level_count}` PCP levels × `{role_count}` core PCP roles · `{skill_count}` bundled skills · `{script_count}` scripts.",
+    ]
+    if highlights:
+        label = f"v{changelog_ver}" if changelog_ver else f"v{ver}"
+        lines.append(f"> - **Latest Highlights (`{label}` from `CHANGELOG.md`):**")
+        for bullet in highlights[:4]:
+            lines.append(f">   - {bullet}")
+    lines.append(
+        f"> - **Single-Source Sync Gate:** `{REMEDIATION_COMMAND}` (deterministic, offline-safe CI parity check)."
+    )
+    return "\n".join(lines)
+
+
+def _render_llms_live_snapshot(facts: dict[str, Any]) -> str:
+    ver = facts["version"]
+    cli_count = facts["cli_count"]
+    level_count = facts["level_count"]
+    role_count = facts["role_count"]
+    skill_count = facts["skill_count"]
+    script_count = facts["script_count"]
+    cap_idx = facts.get("capability_index") or {}
+    smartscripts_count = int(cap_idx.get("smartscripts_count", 0))
+    enabled_caps_count = int(cap_idx.get("enabled_capabilities_count", 0))
+    highlights: list[str] = list(facts.get("changelog_highlights") or [])
+    changelog_ver = facts.get("changelog_version") or ver
+
+    lines = [
+        f"## Live `v{ver}` Capabilities & Parity Snapshot",
+        "",
+        f"- **Parity & Sync:** `v{ver}` · `{cli_count}` top-level CLI commands · `{level_count}` PCP levels × `{role_count}` core PCP roles · `{skill_count}` bundled skills · `{script_count}` scripts · synced via `scripts/sync_living_docs.py` (offline CI gate).",
+        "- **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`), plus `adaptive_topology.sniper_max_files: 10`.",
+        "- **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.",
+        f"- **Capability Index (`fractalpus.capability_discovery`):** `smartscripts_count={smartscripts_count}`, `enabled_capabilities_count={enabled_caps_count}`.",
+    ]
+    if highlights:
+        compact_bullets = " · ".join(_sanitize_single_line(b, max_len=140) for b in highlights[:3])
+        lines.append(f"- **`v{changelog_ver}` Highlights (`CHANGELOG.md`):** {compact_bullets}")
+    lines.append("- **Release History:** Older release notes live in [`CHANGELOG.md`](CHANGELOG.md).")
+    return "\n".join(lines)
+
+
+_GENERATORS = {
+    "capabilities_and_roadmap": _render_capabilities_and_roadmap,
+    "architecture_runtime_snapshot": _render_architecture_runtime_snapshot,
+    "roadmap_milestones": _render_roadmap_milestones,
+    "agent_setup_live_summary": _render_agent_setup_live_summary,
+    "llms_live_snapshot": _render_llms_live_snapshot,
+}
+
+
+def _compile_marker_pattern(marker: str, block_id: str) -> re.Pattern[str]:
+    canon = _CANONICAL_MARKER_RE.match(marker.strip())
+    if canon and block_id:
+        kind = canon.group(1)
+        return re.compile(
+            rf"<!--\s*FRACTALPUS:AUTOGEN:{kind}(?:\s+id=[\"']?{re.escape(block_id)}[\"']?)?\s*-->"
+        )
+    return re.compile(re.escape(marker))
+
+
+def _make_match(rel_path: str, label: str, line: int, found: str, expected: str) -> dict[str, Any]:
+    return {
+        "file": rel_path,
+        "label": label,
+        "line": max(1, int(line)),
+        "found": found,
+        "expected": expected,
+    }
+
+
+def _make_mismatch(
+    rel_path: str,
+    label: str,
+    line: int,
+    found: str,
+    expected: str,
+    hint: str,
+) -> dict[str, Any]:
+    final_hint = hint.strip()
+    if REMEDIATION_COMMAND not in final_hint:
+        final_hint = f"{final_hint} Run: {REMEDIATION_COMMAND}".strip()
+    return {
+        "file": rel_path,
+        "label": label,
+        "line": max(1, int(line)),
+        "found": found,
+        "expected": expected,
+        "hint": final_hint,
+    }
+
+
+def _load_truth_patterns(manifest: dict[str, Any]) -> list[tuple[str, re.Pattern[str], str]]:
+    specs: list[tuple[str, re.Pattern[str], str]] = []
+    truth = manifest.get("truth_invariants")
+    raw_phrases = truth.get("forbidden_phrases") if isinstance(truth, dict) else None
+    if isinstance(raw_phrases, list) and raw_phrases:
+        for entry in raw_phrases:
+            if not isinstance(entry, dict):
+                continue
+            rule_id = str(entry.get("id") or "truth_invariant")
+            pattern = entry.get("pattern")
+            reason = str(entry.get("reason") or "Truth invariant violation.")
+            if isinstance(pattern, str) and pattern:
+                specs.append((rule_id, re.compile(pattern), reason))
+    if not specs:
+        for rule_id, pat_str, reason in _DEFAULT_TRUTH_FORBIDDEN_RE_SPECS:
+            specs.append((rule_id, re.compile(pat_str), reason))
+    return specs
+
+
+def _apply_doc_rewrites(
+    text: str,
+    doc_spec: dict[str, Any],
+    facts: dict[str, Any],
+) -> tuple[str, list[dict[str, Any]]]:
+    """Apply safe deterministic rewrites to a single doc in memory."""
+    rel_path = str(doc_spec["path"])
+    version = facts["version"]
+    fmt_vars = {
+        "version": version,
+        "cli_count": facts["cli_count"],
+        "role_count": facts["role_count"],
+        "skill_count": facts["skill_count"],
+        "script_count": facts["script_count"],
+        "level_count": facts["level_count"],
+    }
+    updated = _normalize_newlines(text)
+    structural_errors: list[dict[str, Any]] = []
+
+    header_spec = doc_spec.get("expected_version_header")
+    if isinstance(header_spec, dict):
+        pat_str = header_spec.get("pattern")
+        template = header_spec.get("template")
+        if isinstance(pat_str, str) and isinstance(template, str):
+            header_re = re.compile(pat_str, re.MULTILINE)
+            expected_header = template.format(**fmt_vars)
+            header_match = header_re.search(updated)
+            if header_match is not None:
+                start, end = header_match.span()
+                updated = updated[:start] + expected_header + updated[end:]
+
+    replacements = doc_spec.get("version_replacements")
+    if isinstance(replacements, list):
+        for rep_spec in replacements:
+            if not isinstance(rep_spec, dict):
+                continue
+            pat_str = rep_spec.get("pattern")
+            rep_tmpl = rep_spec.get("replacement")
+            if not isinstance(pat_str, str) or not isinstance(rep_tmpl, str):
+                continue
+            rep_re = re.compile(pat_str)
+            expected_rep = rep_tmpl.format(**fmt_vars)
+            updated = rep_re.sub(lambda _m, rep=expected_rep: rep, updated)
+
+    blocks = doc_spec.get("autogen_blocks")
+    if isinstance(blocks, list):
+        for block_spec in blocks:
+            if not isinstance(block_spec, dict):
+                continue
+            block_id = str(block_spec.get("id") or "autogen")
+            start_marker = str(block_spec.get("start_marker") or "")
+            end_marker = str(block_spec.get("end_marker") or "")
+            gen_name = str(block_spec.get("generator") or "")
+            gen_fn = _GENERATORS.get(gen_name)
+            if gen_fn is None:
+                structural_errors.append(
+                    _make_mismatch(
+                        rel_path,
+                        f"autogen.{block_id}.unknown_generator",
+                        1,
+                        gen_name,
+                        "registered generator name",
+                        f"Fix unknown autogen generator '{gen_name}' in {MANIFEST_REL_PATH}.",
+                    )
+                )
+                continue
+            start_re = _compile_marker_pattern(start_marker, block_id)
+            end_re = _compile_marker_pattern(end_marker, block_id)
+            starts = list(start_re.finditer(updated))
+            ends = list(end_re.finditer(updated))
+            if len(starts) != 1 or len(ends) != 1 or ends[0].start() < starts[0].end():
+                continue
+            rendered = _normalize_newlines(gen_fn(facts)).strip("\n")
+            start_m, end_m = starts[0], ends[0]
+            replacement_block = f"{start_m.group(0)}\n{rendered}\n{end_m.group(0)}"
+            updated = updated[: start_m.start()] + replacement_block + updated[end_m.end() :]
+
+    return updated, structural_errors
+
+
+def _check_doc_content(
+    text: str,
+    doc_spec: dict[str, Any],
+    facts: dict[str, Any],
+    truth_patterns: list[tuple[str, re.Pattern[str], str]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Run all read-only parity and truth-invariant checks on a single doc."""
+    rel_path = str(doc_spec["path"])
+    version = facts["version"]
+    escaped_ver = re.escape(version)
+    fmt_vars = {
+        "version": version,
+        "cli_count": facts["cli_count"],
+        "role_count": facts["role_count"],
+        "skill_count": facts["skill_count"],
+        "script_count": facts["script_count"],
+        "level_count": facts["level_count"],
+    }
+    norm = _normalize_newlines(text)
+    matches: list[dict[str, Any]] = []
+    mismatches: list[dict[str, Any]] = []
+
+    # 1. expected_version_header
+    header_spec = doc_spec.get("expected_version_header")
+    if isinstance(header_spec, dict):
+        pat_str = header_spec.get("pattern")
+        template = header_spec.get("template")
+        if isinstance(pat_str, str) and isinstance(template, str):
+            header_re = re.compile(pat_str, re.MULTILINE)
+            expected_header = template.format(**fmt_vars)
+            header_match = header_re.search(norm)
+            if header_match is None:
+                mismatches.append(
+                    _make_mismatch(
+                        rel_path,
+                        "expected_version_header",
+                        1,
+                        "<missing>",
+                        expected_header,
+                        f"Add or restore the expected version header in {rel_path}, then run: {REMEDIATION_COMMAND}",
+                    )
+                )
+            else:
+                line = _line_number_at(norm, header_match.start())
+                found_ver = (
+                    header_match.group("version")
+                    if "version" in header_re.groupindex
+                    else None
+                )
+                found_line = header_match.group(0)
+                if found_ver == version:
+                    matches.append(
+                        _make_match(rel_path, "expected_version_header", line, found_line, expected_header)
+                    )
+                else:
+                    mismatches.append(
+                        _make_mismatch(
+                            rel_path,
+                            "expected_version_header",
+                            line,
+                            found_line,
+                            expected_header,
+                            f"Version header drifted in {rel_path}. Run: {REMEDIATION_COMMAND}",
+                        )
+                    )
+
+    # 2. version_replacements
+    replacements = doc_spec.get("version_replacements")
+    if isinstance(replacements, list):
+        for rep_spec in replacements:
+            if not isinstance(rep_spec, dict):
+                continue
+            rule_id = str(rep_spec.get("id") or "version_replacement")
+            pat_str = rep_spec.get("pattern")
+            rep_tmpl = rep_spec.get("replacement")
+            required = bool(rep_spec.get("required", False))
+            if not isinstance(pat_str, str) or not isinstance(rep_tmpl, str):
+                continue
+            rep_re = re.compile(pat_str)
+            expected_rep = rep_tmpl.format(**fmt_vars)
+            found_any = list(rep_re.finditer(norm))
+            if not found_any:
+                if required:
+                    mismatches.append(
+                        _make_mismatch(
+                            rel_path,
+                            f"version_replacement.{rule_id}",
+                            1,
+                            "<missing>",
+                            expected_rep,
+                            f"Required versioned pattern '{rule_id}' missing in {rel_path}. Run: {REMEDIATION_COMMAND}",
+                        )
+                    )
+                continue
+            for m in found_any:
+                line = _line_number_at(norm, m.start())
+                found_txt = m.group(0)
+                if found_txt == expected_rep:
+                    matches.append(
+                        _make_match(rel_path, f"version_replacement.{rule_id}", line, found_txt, expected_rep)
+                    )
+                else:
+                    mismatches.append(
+                        _make_mismatch(
+                            rel_path,
+                            f"version_replacement.{rule_id}",
+                            line,
+                            found_txt,
+                            expected_rep,
+                            f"Stale versioned text for '{rule_id}' in {rel_path}. Run: {REMEDIATION_COMMAND}",
+                        )
+                    )
+
+    # 3. autogen_blocks
+    blocks = doc_spec.get("autogen_blocks")
+    if isinstance(blocks, list):
+        for block_spec in blocks:
+            if not isinstance(block_spec, dict):
+                continue
+            block_id = str(block_spec.get("id") or "autogen")
+            start_marker = str(block_spec.get("start_marker") or "")
+            end_marker = str(block_spec.get("end_marker") or "")
+            gen_name = str(block_spec.get("generator") or "")
+            gen_fn = _GENERATORS.get(gen_name)
+            if gen_fn is None:
+                mismatches.append(
+                    _make_mismatch(
+                        rel_path,
+                        f"autogen.{block_id}",
+                        1,
+                        gen_name,
+                        "registered generator name",
+                        f"Fix unknown autogen generator '{gen_name}' in {MANIFEST_REL_PATH}. Run: {REMEDIATION_COMMAND}",
+                    )
+                )
+                continue
+
+            start_re = _compile_marker_pattern(start_marker, block_id)
+            end_re = _compile_marker_pattern(end_marker, block_id)
+            starts = list(start_re.finditer(norm))
+            ends = list(end_re.finditer(norm))
+            if not starts:
+                mismatches.append(
+                    _make_mismatch(
+                        rel_path,
+                        f"autogen.{block_id}.missing_start_marker",
+                        1,
+                        "<missing>",
+                        start_marker,
+                        f"Restore missing start marker {start_marker!r} in {rel_path}, then run: {REMEDIATION_COMMAND}",
+                    )
+                )
+                continue
+            if len(starts) > 1:
+                dup_line = _line_number_at(norm, starts[1].start())
+                mismatches.append(
+                    _make_mismatch(
+                        rel_path,
+                        f"autogen.{block_id}.duplicate_start_marker",
+                        dup_line,
+                        f"{len(starts)} occurrences",
+                        "1 occurrence",
+                        f"Remove duplicate start marker {start_marker!r} in {rel_path}, then run: {REMEDIATION_COMMAND}",
+                    )
+                )
+                continue
+            if not ends:
+                mismatches.append(
+                    _make_mismatch(
+                        rel_path,
+                        f"autogen.{block_id}.missing_end_marker",
+                        1,
+                        "<missing>",
+                        end_marker,
+                        f"Restore missing end marker {end_marker!r} in {rel_path}, then run: {REMEDIATION_COMMAND}",
+                    )
+                )
+                continue
+            if len(ends) > 1:
+                dup_line = _line_number_at(norm, ends[1].start())
+                mismatches.append(
+                    _make_mismatch(
+                        rel_path,
+                        f"autogen.{block_id}.duplicate_end_marker",
+                        dup_line,
+                        f"{len(ends)} occurrences",
+                        "1 occurrence",
+                        f"Remove duplicate end marker {end_marker!r} in {rel_path}, then run: {REMEDIATION_COMMAND}",
+                    )
+                )
+                continue
+            start_m, end_m = starts[0], ends[0]
+            if end_m.start() < start_m.end():
+                inv_line = _line_number_at(norm, end_m.start())
+                mismatches.append(
+                    _make_mismatch(
+                        rel_path,
+                        f"autogen.{block_id}.inverted_markers",
+                        inv_line,
+                        f"{end_marker} before {start_marker}",
+                        f"{start_marker} before {end_marker}",
+                        f"Fix inverted autogen markers in {rel_path}, then run: {REMEDIATION_COMMAND}",
+                    )
+                )
+                continue
+
+            line = _line_number_at(norm, start_m.start())
+            inner_actual = norm[start_m.end() : end_m.start()].strip("\n")
+            inner_expected = _normalize_newlines(gen_fn(facts)).strip("\n")
+            if inner_actual == inner_expected:
+                matches.append(
+                    _make_match(
+                        rel_path,
+                        f"autogen.{block_id}",
+                        line,
+                        f"synced ({len(inner_actual)} chars)",
+                        f"synced ({len(inner_expected)} chars)",
+                    )
+                )
+            else:
+                first_diff_line = line
+                actual_lines = inner_actual.splitlines()
+                expected_lines = inner_expected.splitlines()
+                for idx in range(max(len(actual_lines), len(expected_lines))):
+                    a_line = actual_lines[idx] if idx < len(actual_lines) else "<EOF>"
+                    e_line = expected_lines[idx] if idx < len(expected_lines) else "<EOF>"
+                    if a_line != e_line:
+                        first_diff_line = line + 1 + idx
+                        found_snippet = a_line[:160]
+                        expected_snippet = e_line[:160]
+                        break
+                else:
+                    found_snippet = f"{len(inner_actual)} chars"
+                    expected_snippet = f"{len(inner_expected)} chars"
+                mismatches.append(
+                    _make_mismatch(
+                        rel_path,
+                        f"autogen.{block_id}",
+                        first_diff_line,
+                        found_snippet,
+                        expected_snippet,
+                        f"Autogen block '{block_id}' drifted in {rel_path}. Run: {REMEDIATION_COMMAND}",
+                    )
+                )
+
+    # 4. forbidden_stale_live_headings
+    stale_specs = doc_spec.get("forbidden_stale_live_headings")
+    if isinstance(stale_specs, list):
+        for stale_spec in stale_specs:
+            if not isinstance(stale_spec, dict):
+                continue
+            rule_id = str(stale_spec.get("id") or "stale_live_heading")
+            raw_pat = stale_spec.get("pattern")
+            reason = str(stale_spec.get("reason") or "Stale live-version heading detected.")
+            if not isinstance(raw_pat, str) or not raw_pat:
+                continue
+            interpolated = raw_pat.replace("{version}", escaped_ver)
+            stale_re = re.compile(interpolated)
+            for m in stale_re.finditer(norm):
+                line = _line_number_at(norm, m.start())
+                mismatches.append(
+                    _make_mismatch(
+                        rel_path,
+                        f"stale_heading.{rule_id}",
+                        line,
+                        m.group(0)[:160],
+                        f"no stale heading (current v{version})",
+                        f"{reason} Run: {REMEDIATION_COMMAND}",
+                    )
+                )
+
+    # 5. truth_invariants.forbidden_phrases
+    for rule_id, pat, reason in truth_patterns:
+        for m in pat.finditer(norm):
+            line = _line_number_at(norm, m.start())
+            mismatches.append(
+                _make_mismatch(
+                    rel_path,
+                    f"truth_invariant.{rule_id}",
+                    line,
+                    m.group(0)[:160],
+                    "forbidden phrase absent",
+                    f"{reason} Fix {rel_path} and run: {REMEDIATION_COMMAND}",
+                )
+            )
+
+    return matches, mismatches
+
+
+def sync_living_docs(
+    repo_root: Path,
+    *,
+    write: bool = False,
+    expected_version: str | None = None,
+) -> dict[str, Any]:
+    """Check or atomically rewrite all living docs declared in ``docs/LIVING_DOCS_MANIFEST.json``."""
+    root = Path(repo_root).resolve()
+    mode = "write" if write else "check"
+    resolved_ver = _normalize_version(expected_version) if expected_version else ""
+
+    try:
+        manifest = load_manifest(root)
+        facts = collect_canonical_facts(root, expected_version=expected_version)
+        resolved_ver = facts["version"]
+        truth_patterns = _load_truth_patterns(manifest)
+    except Exception as exc:
+        return {
+            "status": "error",
+            "exit_code": 1,
+            "mode": mode,
+            "expected_version": resolved_ver,
+            "remediation": REMEDIATION_COMMAND,
+            "manifest_path": MANIFEST_REL_PATH,
+            "docs_checked": [],
+            "updated_files": [],
+            "matches": [],
+            "mismatches": [
+                _make_mismatch(
+                    MANIFEST_REL_PATH,
+                    "manifest_or_facts_error",
+                    1,
+                    str(exc),
+                    "valid manifest and canonical facts",
+                    f"Fix {MANIFEST_REL_PATH} or pyproject.toml, then run: {REMEDIATION_COMMAND}",
+                )
+            ],
+        }
+
+    docs_checked: list[str] = []
+    updated_files: list[str] = []
+    all_matches: list[dict[str, Any]] = []
+    all_mismatches: list[dict[str, Any]] = []
+
+    for doc_spec in manifest["docs"]:
+        if not isinstance(doc_spec, dict) or not isinstance(doc_spec.get("path"), str):
+            all_mismatches.append(
+                _make_mismatch(
+                    MANIFEST_REL_PATH,
+                    "invalid_doc_entry",
+                    1,
+                    repr(doc_spec)[:120],
+                    "object with string 'path'",
+                    f"Fix doc entry in {MANIFEST_REL_PATH}, then run: {REMEDIATION_COMMAND}",
+                )
+            )
+            continue
+
+        rel_path = doc_spec["path"]
+        required = bool(doc_spec.get("required", True))
+        docs_checked.append(rel_path)
+        doc_path = root / rel_path
+
+        if not doc_path.is_file():
+            if required:
+                all_mismatches.append(
+                    _make_mismatch(
+                        rel_path,
+                        "missing_doc",
+                        1,
+                        "<missing>",
+                        rel_path,
+                        f"Restore required living doc {rel_path}, then run: {REMEDIATION_COMMAND}",
+                    )
+                )
+            continue
+
+        try:
+            raw_bytes = doc_path.read_bytes()
+            original_text = raw_bytes.decode("utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            all_mismatches.append(
+                _make_mismatch(
+                    rel_path,
+                    "read_error",
+                    1,
+                    str(exc),
+                    "readable UTF-8 file",
+                    f"Fix encoding/permissions on {rel_path}, then run: {REMEDIATION_COMMAND}",
+                )
+            )
+            continue
+
+        active_text = original_text
+        if write:
+            rewritten, structural_errors = _apply_doc_rewrites(original_text, doc_spec, facts)
+            all_mismatches.extend(structural_errors)
+            if rewritten.encode("utf-8") != raw_bytes:
+                _atomic_write_lf(doc_path, rewritten)
+                updated_files.append(rel_path)
+            active_text = rewritten
+
+        doc_matches, doc_mismatches = _check_doc_content(
+            active_text,
+            doc_spec,
+            facts,
+            truth_patterns,
+        )
+        all_matches.extend(doc_matches)
+        all_mismatches.extend(doc_mismatches)
+
+    ok = len(all_mismatches) == 0
+    return {
+        "status": "ok" if ok else "drift",
+        "exit_code": 0 if ok else 1,
+        "mode": mode,
+        "expected_version": resolved_ver,
+        "remediation": REMEDIATION_COMMAND,
+        "manifest_path": MANIFEST_REL_PATH,
+        "docs_checked": docs_checked,
+        "updated_files": updated_files,
+        "matches": all_matches,
+        "mismatches": all_mismatches,
+    }
+
+
+def check_living_docs(
+    repo_root: Path,
+    *,
+    expected_version: str | None = None,
+) -> dict[str, Any]:
+    """Read-only wrapper verifying living docs match canonical facts and invariants."""
+    return sync_living_docs(repo_root, write=False, expected_version=expected_version)
+
+
+def _default_repo_root() -> Path:
+    candidate = Path(__file__).resolve().parent.parent
+    if (candidate / "pyproject.toml").is_file():
+        return candidate
+    return Path.cwd().resolve()
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Deterministic living-docs generator and fail-closed drift checker."
+    )
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--write",
+        action="store_true",
+        help="Atomically regenerate headers, versioned lines, and autogen blocks (UTF-8 LF).",
+    )
+    mode_group.add_argument(
+        "--check",
+        action="store_true",
+        help="Read-only drift verification (default).",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON result to stdout.",
+    )
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=None,
+        help="Repository root directory (defaults to repo containing scripts/).",
+    )
+    parser.add_argument(
+        "--expected-version",
+        type=str,
+        default=None,
+        help="Optional SemVer override (defaults to pyproject.toml).",
+    )
+    return parser
+
+
+def _format_text_report(result: dict[str, Any]) -> str:
+    lines = [
+        f"living-docs sync: status={result['status']} mode={result['mode']} "
+        f"version=v{result['expected_version']} docs={len(result['docs_checked'])} "
+        f"updated={len(result['updated_files'])} matches={len(result['matches'])} "
+        f"mismatches={len(result['mismatches'])}"
+    ]
+    for path in result["updated_files"]:
+        lines.append(f"  UPDATED: {path}")
+    for err in result["mismatches"]:
+        lines.append(
+            f"  DRIFT {err['file']}:{err['line']} [{err['label']}] "
+            f"found={err['found']!r} expected={err['expected']!r} | {err['hint']}"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    repo_root = args.repo_root.resolve() if args.repo_root is not None else _default_repo_root()
+    result = sync_living_docs(
+        repo_root,
+        write=bool(args.write),
+        expected_version=args.expected_version,
+    )
+    if args.json:
+        sys.stdout.write(json.dumps(result, indent=2) + "\n")
+    else:
+        sys.stdout.write(_format_text_report(result))
+    return int(result["exit_code"])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

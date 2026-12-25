@@ -3189,6 +3189,41 @@ def _check_organ_activation(
                 )
 
     organ_activation_audit: Any | None = None
+    _local_pkg_dir = Path(__file__).resolve().parent.parent / "fractalpus"
+    _local_pkg_init = _local_pkg_dir / "__init__.py"
+    if _local_pkg_init.is_file() and (_local_pkg_dir / "organ_activation_audit.py").is_file():
+        _existing_pkg = sys.modules.get("fractalpus")
+        _existing_file = getattr(_existing_pkg, "__file__", None) if _existing_pkg is not None else None
+        _matches_local = False
+        if _existing_file:
+            try:
+                _matches_local = Path(_existing_file).resolve() == _local_pkg_init.resolve()
+            except OSError:
+                _matches_local = False
+        elif _existing_pkg is None:
+            _pkg_spec = importlib.util.find_spec("fractalpus")
+            if _pkg_spec is not None and _pkg_spec.origin:
+                try:
+                    _matches_local = Path(_pkg_spec.origin).resolve() == _local_pkg_init.resolve()
+                except OSError:
+                    _matches_local = False
+        if not _matches_local:
+            for _k in list(sys.modules.keys()):
+                if _k == "fractalpus" or _k.startswith("fractalpus."):
+                    sys.modules.pop(_k, None)
+            _local_spec = importlib.util.spec_from_file_location(
+                "fractalpus",
+                _local_pkg_init,
+                submodule_search_locations=[str(_local_pkg_dir)],
+            )
+            if _local_spec is not None and _local_spec.loader is not None:
+                _local_pkg_mod = importlib.util.module_from_spec(_local_spec)
+                sys.modules["fractalpus"] = _local_pkg_mod
+                try:
+                    _local_spec.loader.exec_module(_local_pkg_mod)
+                except BaseException:
+                    sys.modules.pop("fractalpus", None)
+                    raise
     try:
         from fractalpus import organ_activation_audit as _mod
 
@@ -3196,7 +3231,7 @@ def _check_organ_activation(
     except ImportError:
         organ_activation_audit = _load_sibling_loader().try_load_sibling_module(
             "organ_activation_audit",
-            base_dir=Path(__file__).resolve().parent.parent / "fractalpus",
+            base_dir=_local_pkg_dir,
             cache_name="fractalpus.organ_activation_audit",
         )
 
@@ -3263,7 +3298,7 @@ def _check_organ_activation(
                 alarms.append(
                     {
                         "code": "ORGAN_DORMANT",
-                        "severity": "warning",
+                        "severity": _ADVISORY_SEVERITY,
                         "detail": f"Organ '{organ_id}' verdict=DORMANT{suffix}",
                     }
                 )
@@ -5268,7 +5303,7 @@ def run_vitals(
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
     report: dict[str, Any] = {
-        "status": "alarm" if alarms else "ok",
+        "status": "alarm" if _has_failing_alarm(alarms) else "ok",
         "health_state": health_state,
         "alarms": alarms,
         "remediation_hints": dict(sorted(remediation_hints.items())),

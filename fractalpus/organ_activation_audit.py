@@ -155,8 +155,17 @@ _ORGANS_BY_ID: dict[str, dict[str, Any]] = {spec["id"]: spec for spec in ORGANS_
 # Internal helpers
 # ---------------------------------------------------------------------------
 
-def _package_root() -> Path:
+def _code_root() -> Path:
     return Path(__file__).resolve().parent.parent
+
+
+def _package_root() -> Path:
+    try:
+        from ._paths import get_plugin_root
+
+        return get_plugin_root().resolve()
+    except Exception:
+        return _code_root()
 
 
 def _resolve_repo_root(repo_root: Path | str | None) -> Path:
@@ -277,6 +286,11 @@ def _find_repo_file(repo_root: Path, package_root: Path, rel: str) -> Path | Non
         fallback = package_root / rel
         if fallback.is_file():
             return fallback
+    code_root = _code_root()
+    if code_root != repo_root and code_root != package_root:
+        code_fallback = code_root / rel
+        if code_fallback.is_file():
+            return code_fallback
     return None
 
 
@@ -657,7 +671,12 @@ def _audit_auto_transmission(
         added_pkg = _ensure_import_path(package_root)
         added_repo = False if repo_root == package_root else _ensure_import_path(repo_root)
         try:
-            org_bus = importlib.import_module("scripts.org_bus")
+            try:
+                org_bus = importlib.import_module("scripts.org_bus")
+            except ImportError:
+                from ._paths import load_plugin_script
+
+                org_bus = load_plugin_script("org_bus", alias="scripts.org_bus")
             route_fn = getattr(org_bus, "route_model_for_role", None)
             if not callable(route_fn):
                 l2_verdict = "HALF_WIRED"

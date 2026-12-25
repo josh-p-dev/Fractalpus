@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::platform::human_interrupt::HumanInterruptSource;
 use crate::platform::input_boundary::{
     encode_utf16_units, interpolate_drag_points, InputBoundary, InputCommand, ModifierState,
-    UniversalInputAction,
+    MouseButton, UniversalInputAction,
 };
 use crate::platform::interrupt_win::WinHumanInterruptSource;
 use crate::platform::PlatformError;
@@ -82,6 +82,22 @@ pub enum WinInputAction {
     KeyPress {
         vk: u16,
     },
+    KeyDown {
+        vk: u16,
+    },
+    KeyUp {
+        vk: u16,
+    },
+    MouseDown {
+        button: MouseButton,
+        client_x: i32,
+        client_y: i32,
+    },
+    MouseUp {
+        button: MouseButton,
+        client_x: i32,
+        client_y: i32,
+    },
     KeyChord {
         modifiers: Vec<u16>,
         vk: u16,
@@ -134,6 +150,26 @@ impl WinInputAction {
                 delta_y,
             },
             UniversalInputAction::KeyPress { vk } => Self::KeyPress { vk },
+            UniversalInputAction::KeyDown { vk } => Self::KeyDown { vk },
+            UniversalInputAction::KeyUp { vk } => Self::KeyUp { vk },
+            UniversalInputAction::MouseDown {
+                button,
+                client_x,
+                client_y,
+            } => Self::MouseDown {
+                button,
+                client_x,
+                client_y,
+            },
+            UniversalInputAction::MouseUp {
+                button,
+                client_x,
+                client_y,
+            } => Self::MouseUp {
+                button,
+                client_x,
+                client_y,
+            },
             UniversalInputAction::KeyChord { modifiers, vk } => Self::KeyChord { modifiers, vk },
             UniversalInputAction::TypeUnicode { text } => Self::TypeUnicode { text },
         }
@@ -505,6 +541,52 @@ impl WinSendInputAdapter {
                 send_inputs(&[
                     key_input(vk, 0, Default::default()),
                     key_input(vk, 0, KEYEVENTF_KEYUP),
+                ])?;
+            }
+            WinInputAction::KeyDown { vk } => {
+                if vk == 0 {
+                    return Err(PlatformError::PermissionDenied("invalid_virtual_key"));
+                }
+                send_inputs(&[key_input(vk, 0, Default::default())])?;
+            }
+            WinInputAction::KeyUp { vk } => {
+                if vk == 0 {
+                    return Err(PlatformError::PermissionDenied("invalid_virtual_key"));
+                }
+                send_inputs(&[key_input(vk, 0, KEYEVENTF_KEYUP)])?;
+            }
+            WinInputAction::MouseDown {
+                button,
+                client_x,
+                client_y,
+            } => {
+                let (nx, ny) =
+                    resolve_normalized_point(hwnd, client_x, client_y, check_foreground)?;
+                let button_flag = match button {
+                    MouseButton::Left => ABS_VIRTUAL_LEFTDOWN,
+                    MouseButton::Right => ABS_VIRTUAL_RIGHTDOWN,
+                    MouseButton::Middle => ABS_VIRTUAL_MIDDLEDOWN,
+                };
+                send_inputs(&[
+                    mouse_input(nx, ny, 0, ABS_VIRTUAL_MOVE),
+                    mouse_input(nx, ny, 0, button_flag),
+                ])?;
+            }
+            WinInputAction::MouseUp {
+                button,
+                client_x,
+                client_y,
+            } => {
+                let (nx, ny) =
+                    resolve_normalized_point(hwnd, client_x, client_y, check_foreground)?;
+                let button_flag = match button {
+                    MouseButton::Left => ABS_VIRTUAL_LEFTUP,
+                    MouseButton::Right => ABS_VIRTUAL_RIGHTUP,
+                    MouseButton::Middle => ABS_VIRTUAL_MIDDLEUP,
+                };
+                send_inputs(&[
+                    mouse_input(nx, ny, 0, ABS_VIRTUAL_MOVE),
+                    mouse_input(nx, ny, 0, button_flag),
                 ])?;
             }
             WinInputAction::KeyChord { modifiers, vk } => {

@@ -97,6 +97,16 @@ pub enum WindowMessageAction {
         scan_code: u8,
         extended: bool,
     },
+    KeyDown {
+        vk: u16,
+        scan_code: u8,
+        extended: bool,
+    },
+    KeyUp {
+        vk: u16,
+        scan_code: u8,
+        extended: bool,
+    },
     TextBurst {
         text: String,
     },
@@ -211,6 +221,24 @@ pub fn encode_action(action: &WindowMessageAction) -> Vec<EncodedWindowMessage> 
                 },
             ]
         }
+        WindowMessageAction::KeyDown {
+            vk,
+            scan_code,
+            extended,
+        } => vec![EncodedWindowMessage {
+            msg: WM_KEYDOWN,
+            wparam: *vk as usize,
+            lparam: pack_key_lparam(1, *scan_code, *extended, false, false),
+        }],
+        WindowMessageAction::KeyUp {
+            vk,
+            scan_code,
+            extended,
+        } => vec![EncodedWindowMessage {
+            msg: WM_KEYUP,
+            wparam: *vk as usize,
+            lparam: pack_key_lparam(1, *scan_code, *extended, true, true),
+        }],
         WindowMessageAction::TextBurst { text } => {
             let lparam = pack_key_lparam(1, 0, false, false, false);
             text.encode_utf16()
@@ -283,6 +311,29 @@ fn parse_wheel(
     })
 }
 
+fn parse_key_spec(rest: &str) -> Result<(u16, u8), PlatformError> {
+    let mut parts = rest.split(':');
+    let vk = parts
+        .next()
+        .ok_or(PlatformError::PermissionDenied("invalid_window_message_key"))?
+        .trim()
+        .parse::<u16>()
+        .map_err(|_| PlatformError::PermissionDenied("invalid_window_message_vk"))?;
+    let scan_code = match parts.next() {
+        Some(s) => s
+            .trim()
+            .parse::<u8>()
+            .map_err(|_| PlatformError::PermissionDenied("invalid_window_message_scan_code"))?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return Err(PlatformError::PermissionDenied(
+            "invalid_window_message_key_extra",
+        ));
+    }
+    Ok((vk, scan_code))
+}
+
 /// Parse an `ActionRequest::kind` string into a `WindowMessageAction`.
 ///
 /// Supported formats:
@@ -293,6 +344,8 @@ fn parse_wheel(
 /// - `"wheel:<x>,<y>,<delta>"`
 /// - `"hwheel:<x>,<y>,<delta>"`
 /// - `"key:<vk>"` or `"key:<vk>:<scan_code>"`
+/// - `"key_down:<vk>"` or `"key_down:<vk>:<scan_code>"`
+/// - `"key_up:<vk>"` or `"key_up:<vk>:<scan_code>"`
 /// - `"text:<utf8>"` (verbatim, untrimmed)
 pub fn parse_action_kind(kind: &str) -> Result<WindowMessageAction, PlatformError> {
     if let Some(rest) = kind.strip_prefix("click:") {
@@ -343,26 +396,24 @@ pub fn parse_action_kind(kind: &str) -> Result<WindowMessageAction, PlatformErro
         });
     }
     if let Some(rest) = kind.strip_prefix("key:") {
-        let mut parts = rest.split(':');
-        let vk = parts
-            .next()
-            .ok_or(PlatformError::PermissionDenied("invalid_window_message_key"))?
-            .trim()
-            .parse::<u16>()
-            .map_err(|_| PlatformError::PermissionDenied("invalid_window_message_vk"))?;
-        let scan_code = match parts.next() {
-            Some(s) => s
-                .trim()
-                .parse::<u8>()
-                .map_err(|_| PlatformError::PermissionDenied("invalid_window_message_scan_code"))?,
-            None => 0,
-        };
-        if parts.next().is_some() {
-            return Err(PlatformError::PermissionDenied(
-                "invalid_window_message_key_extra",
-            ));
-        }
+        let (vk, scan_code) = parse_key_spec(rest)?;
         return Ok(WindowMessageAction::Key {
+            vk,
+            scan_code,
+            extended: false,
+        });
+    }
+    if let Some(rest) = kind.strip_prefix("key_down:") {
+        let (vk, scan_code) = parse_key_spec(rest)?;
+        return Ok(WindowMessageAction::KeyDown {
+            vk,
+            scan_code,
+            extended: false,
+        });
+    }
+    if let Some(rest) = kind.strip_prefix("key_up:") {
+        let (vk, scan_code) = parse_key_spec(rest)?;
+        return Ok(WindowMessageAction::KeyUp {
             vk,
             scan_code,
             extended: false,

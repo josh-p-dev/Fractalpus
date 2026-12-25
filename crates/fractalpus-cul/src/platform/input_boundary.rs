@@ -159,6 +159,22 @@ pub enum UniversalInputAction {
     TypeUnicode {
         text: String,
     },
+    KeyDown {
+        vk: u16,
+    },
+    KeyUp {
+        vk: u16,
+    },
+    MouseDown {
+        button: MouseButton,
+        client_x: i32,
+        client_y: i32,
+    },
+    MouseUp {
+        button: MouseButton,
+        client_x: i32,
+        client_y: i32,
+    },
 }
 
 /// Linearly interpolate drag coordinates from `(from_x, from_y)` to `(to_x, to_y)`.

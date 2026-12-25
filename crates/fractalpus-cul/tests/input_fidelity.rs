@@ -17,8 +17,8 @@ use fractalpus_cul::platform::input_boundary::{
 use fractalpus_cul::platform::window_message::{
     encode_action, pack_client_coords, pack_key_lparam, parse_action_kind, EncodedWindowMessage,
     WindowMessageAction, WindowMessageAdapter, MK_LBUTTON, MK_MBUTTON, MK_RBUTTON, WHEEL_DELTA,
-    WM_CHAR, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 use fractalpus_cul::world_state::{
     ActionChannel, ActionChannelKind, ActionRequest, DispatchError, KillSwitch, StaticAllowlist,
@@ -317,6 +317,38 @@ fn offline_serde_roundtrip_universal_types() {
             delta_y: 240,
         },
         UniversalInputAction::KeyPress { vk: 0x41 },
+        UniversalInputAction::KeyDown { vk: 0x41 },
+        UniversalInputAction::KeyUp { vk: 0x41 },
+        UniversalInputAction::MouseDown {
+            button: MouseButton::Left,
+            client_x: 13,
+            client_y: 14,
+        },
+        UniversalInputAction::MouseDown {
+            button: MouseButton::Right,
+            client_x: 15,
+            client_y: 16,
+        },
+        UniversalInputAction::MouseDown {
+            button: MouseButton::Middle,
+            client_x: 17,
+            client_y: 18,
+        },
+        UniversalInputAction::MouseUp {
+            button: MouseButton::Left,
+            client_x: 19,
+            client_y: 20,
+        },
+        UniversalInputAction::MouseUp {
+            button: MouseButton::Right,
+            client_x: 21,
+            client_y: 22,
+        },
+        UniversalInputAction::MouseUp {
+            button: MouseButton::Middle,
+            client_x: 23,
+            client_y: 24,
+        },
         UniversalInputAction::KeyChord {
             modifiers: vec![0x11, 0x10],
             vk: 0x42,
@@ -347,6 +379,80 @@ fn offline_window_message_encode_and_parse_all_variants() {
             scan_code: 30,
             extended: false,
         }
+    );
+
+    // KeyDown (default scan_code and explicit scan_code)
+    let kd_default = parse_action_kind("key_down:65").unwrap();
+    assert_eq!(
+        kd_default,
+        WindowMessageAction::KeyDown {
+            vk: 65,
+            scan_code: 0,
+            extended: false,
+        }
+    );
+    assert_eq!(
+        encode_action(&kd_default),
+        vec![EncodedWindowMessage {
+            msg: WM_KEYDOWN,
+            wparam: 65,
+            lparam: pack_key_lparam(1, 0, false, false, false),
+        }]
+    );
+
+    let kd_scan = parse_action_kind("key_down:65:30").unwrap();
+    assert_eq!(
+        kd_scan,
+        WindowMessageAction::KeyDown {
+            vk: 65,
+            scan_code: 30,
+            extended: false,
+        }
+    );
+    assert_eq!(
+        encode_action(&kd_scan),
+        vec![EncodedWindowMessage {
+            msg: WM_KEYDOWN,
+            wparam: 65,
+            lparam: pack_key_lparam(1, 30, false, false, false),
+        }]
+    );
+
+    // KeyUp (default scan_code and explicit scan_code)
+    let ku_default = parse_action_kind("key_up:65").unwrap();
+    assert_eq!(
+        ku_default,
+        WindowMessageAction::KeyUp {
+            vk: 65,
+            scan_code: 0,
+            extended: false,
+        }
+    );
+    assert_eq!(
+        encode_action(&ku_default),
+        vec![EncodedWindowMessage {
+            msg: WM_KEYUP,
+            wparam: 65,
+            lparam: pack_key_lparam(1, 0, false, true, true),
+        }]
+    );
+
+    let ku_scan = parse_action_kind("key_up:65:30").unwrap();
+    assert_eq!(
+        ku_scan,
+        WindowMessageAction::KeyUp {
+            vk: 65,
+            scan_code: 30,
+            extended: false,
+        }
+    );
+    assert_eq!(
+        encode_action(&ku_scan),
+        vec![EncodedWindowMessage {
+            msg: WM_KEYUP,
+            wparam: 65,
+            lparam: pack_key_lparam(1, 30, false, true, true),
+        }]
     );
 
     // RightClick
@@ -490,6 +596,8 @@ fn offline_window_message_encode_and_parse_all_variants() {
         "hwheel:10",
         "unknown:1,2",
         "wheel:1,2,3,4",
+        "key_down:abc",
+        "key_up:65:1:extra",
     ] {
         assert!(
             parse_action_kind(bad).is_err(),
@@ -613,12 +721,13 @@ mod windows_live_tests {
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
-    use fractalpus_cul::platform::input_boundary::UniversalInputAction;
+    use fractalpus_cul::platform::input_boundary::{MouseButton, UniversalInputAction};
     use fractalpus_cul::platform::input_win::{WinInputAction, WinInputLease, WinSendInputAdapter};
     use fractalpus_cul::platform::window_message::{
-        WindowMessageAction, WindowMessageAdapter, WHEEL_DELTA, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
-        WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-        WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+        pack_key_lparam, parse_action_kind, WindowMessageAction, WindowMessageAdapter,
+        WHEEL_DELTA, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
+        WM_RBUTTONUP,
     };
     use fractalpus_cul::platform::{PlatformError, WinHumanInterruptSource, WinInterruptConfig};
     use fractalpus_cul::world_state::{StaticAllowlist, SurfaceId};
@@ -650,6 +759,8 @@ mod windows_live_tests {
     const GWLP_USERDATA: i32 = -21;
 
     const VK_LBUTTON: i32 = 0x01;
+    const VK_RBUTTON: i32 = 0x02;
+    const VK_MBUTTON: i32 = 0x04;
     const VK_SHIFT: u16 = 0x10;
     const VK_CONTROL: u16 = 0x11;
     const VK_MENU: u16 = 0x12;
@@ -1060,6 +1171,38 @@ mod windows_live_tests {
             (
                 UniversalInputAction::KeyPress { vk: 0x41 },
                 WinInputAction::KeyPress { vk: 0x41 },
+            ),
+            (
+                UniversalInputAction::KeyDown { vk: 0x41 },
+                WinInputAction::KeyDown { vk: 0x41 },
+            ),
+            (
+                UniversalInputAction::KeyUp { vk: 0x41 },
+                WinInputAction::KeyUp { vk: 0x41 },
+            ),
+            (
+                UniversalInputAction::MouseDown {
+                    button: MouseButton::Left,
+                    client_x: 13,
+                    client_y: 14,
+                },
+                WinInputAction::MouseDown {
+                    button: MouseButton::Left,
+                    client_x: 13,
+                    client_y: 14,
+                },
+            ),
+            (
+                UniversalInputAction::MouseUp {
+                    button: MouseButton::Right,
+                    client_x: 15,
+                    client_y: 16,
+                },
+                WinInputAction::MouseUp {
+                    button: MouseButton::Right,
+                    client_x: 15,
+                    client_y: 16,
+                },
             ),
             (
                 UniversalInputAction::KeyChord {
@@ -1563,6 +1706,190 @@ mod windows_live_tests {
         assert!(
             !win.events().iter().any(|e| e.msg == WM_MBUTTONDOWN),
             "human preemption abort must emit ZERO WM_MBUTTONDOWN"
+        );
+    }
+
+    #[test]
+    fn live_sendinput_sustained_hold_and_bg_key_edges() {
+        let _guard = live_window_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let win = OwnedTestWindow::new("Fractalpus CUL Fidelity Hold", 120, 120, 360, 280);
+        win.focus();
+
+        let mut adapter = make_adapter(win.hwnd());
+        let live_mods = WinSendInputAdapter::current_modifier_state();
+
+        // 1. KeyDown / KeyUp validation: vk == 0 rejected with PermissionDenied("invalid_virtual_key").
+        assert_eq!(
+            adapter.dispatch_action(WinInputAction::KeyDown { vk: 0 }, 1, live_mods),
+            Err(PlatformError::PermissionDenied("invalid_virtual_key"))
+        );
+        assert_eq!(
+            adapter.dispatch_action(WinInputAction::KeyUp { vk: 0 }, 1, live_mods),
+            Err(PlatformError::PermissionDenied("invalid_virtual_key"))
+        );
+
+        // 2. KeyDown + KeyUp (always release KeyUp BEFORE asserting).
+        win.clear_events();
+        let kd_res = adapter.dispatch_action(WinInputAction::KeyDown { vk: 0x41 }, 1, live_mods);
+        let ku_res = adapter.dispatch_action(WinInputAction::KeyUp { vk: 0x41 }, 1, live_mods);
+        win.pump_messages(80);
+        kd_res.expect("KeyDown should succeed");
+        ku_res.expect("KeyUp should succeed");
+        let evs = win.events();
+        assert!(
+            evs.iter().any(|e| e.msg == WM_KEYDOWN && e.vk() == 0x41),
+            "expected WM_KEYDOWN for 0x41, got {evs:?}"
+        );
+        assert!(
+            evs.iter().any(|e| e.msg == WM_KEYUP && e.vk() == 0x41),
+            "expected WM_KEYUP for 0x41, got {evs:?}"
+        );
+        assert!(!key_is_down(0x41), "key 0x41 must not remain stuck");
+
+        // 3. MouseDown out-of-bounds rejected with OutOfBounds.
+        assert_eq!(
+            adapter.dispatch_action(
+                WinInputAction::MouseDown {
+                    button: MouseButton::Left,
+                    client_x: 9999,
+                    client_y: 9999,
+                },
+                1,
+                live_mods,
+            ),
+            Err(PlatformError::OutOfBounds)
+        );
+
+        // 4. MouseDown + MouseUp for all three buttons (always send MouseUp BEFORE asserting).
+        let mouse_cases = [
+            (
+                MouseButton::Left,
+                WM_LBUTTONDOWN,
+                WM_LBUTTONUP,
+                VK_LBUTTON,
+                90,
+                70,
+            ),
+            (
+                MouseButton::Right,
+                WM_RBUTTONDOWN,
+                WM_RBUTTONUP,
+                VK_RBUTTON,
+                110,
+                80,
+            ),
+            (
+                MouseButton::Middle,
+                WM_MBUTTONDOWN,
+                WM_MBUTTONUP,
+                VK_MBUTTON,
+                130,
+                90,
+            ),
+        ];
+        for (button, down_msg, up_msg, vk_btn, x, y) in mouse_cases {
+            win.clear_events();
+            let md_res = adapter.dispatch_action(
+                WinInputAction::MouseDown {
+                    button,
+                    client_x: x,
+                    client_y: y,
+                },
+                1,
+                live_mods,
+            );
+            let mu_res = adapter.dispatch_action(
+                WinInputAction::MouseUp {
+                    button,
+                    client_x: x,
+                    client_y: y,
+                },
+                1,
+                live_mods,
+            );
+            win.pump_messages(80);
+            md_res.unwrap_or_else(|e| panic!("MouseDown({button:?}) failed: {e:?}"));
+            mu_res.unwrap_or_else(|e| panic!("MouseUp({button:?}) failed: {e:?}"));
+            let evs = win.events();
+            assert!(
+                evs.iter().any(|e| e.msg == down_msg),
+                "expected down msg {down_msg:#x} for {button:?}, got {evs:?}"
+            );
+            assert!(
+                evs.iter().any(|e| e.msg == up_msg),
+                "expected up msg {up_msg:#x} for {button:?}, got {evs:?}"
+            );
+            assert!(
+                !key_is_down(vk_btn),
+                "mouse button {button:?} (vk={vk_btn:#x}) must not remain stuck"
+            );
+        }
+
+        // 5. dispatch_action_in_isolated_desktop with KeyDown + KeyUp (always paired).
+        let iso_down = adapter.dispatch_action_in_isolated_desktop(
+            WinInputAction::KeyDown { vk: 0x43 },
+            1,
+        );
+        let iso_up = adapter.dispatch_action_in_isolated_desktop(
+            WinInputAction::KeyUp { vk: 0x43 },
+            1,
+        );
+        win.pump_messages(60);
+        iso_down.expect("isolated desktop KeyDown should succeed");
+        iso_up.expect("isolated desktop KeyUp should succeed");
+        assert!(!key_is_down(0x43), "key 0x43 must not remain stuck");
+
+        // 6. WindowMessageAdapter::new_live background KeyDown + KeyUp with zero focus steal.
+        let bg_win = OwnedTestWindow::new("Fractalpus CUL BG Key Edges", 480, 120, 300, 220);
+        win.focus();
+        let fg_before = unsafe { GetForegroundWindow() };
+        assert_eq!(fg_before, win.hwnd(), "fg window must hold focus");
+
+        let bg_id = SurfaceId(bg_win.hwnd() as u64);
+        let mut allowlist = StaticAllowlist::new();
+        allowlist.allow(bg_id);
+        let bg_adapter = WindowMessageAdapter::new_live(
+            Arc::new(ToggleKillSwitch::new(false)),
+            Arc::new(allowlist),
+            true,
+        );
+
+        let kd_action = parse_action_kind("key_down:66:30").expect("parse key_down:66:30");
+        let ku_action = parse_action_kind("key_up:66:30").expect("parse key_up:66:30");
+
+        bg_win.clear_events();
+        bg_adapter
+            .dispatch_raw(bg_id, &kd_action)
+            .expect("background key_down should succeed");
+        bg_adapter
+            .dispatch_raw(bg_id, &ku_action)
+            .expect("background key_up should succeed");
+        bg_win.pump_messages(60);
+        win.pump_messages(40);
+
+        let bg_evs = bg_win.events();
+        assert!(
+            bg_evs.iter().any(|e| {
+                e.msg == WM_KEYDOWN
+                    && e.vk() == 66
+                    && e.lparam == pack_key_lparam(1, 30, false, false, false)
+            }),
+            "bg_win missing WM_KEYDOWN with expected lparam, got {bg_evs:?}"
+        );
+        assert!(
+            bg_evs.iter().any(|e| {
+                e.msg == WM_KEYUP
+                    && e.vk() == 66
+                    && e.lparam == pack_key_lparam(1, 30, false, true, true)
+            }),
+            "bg_win missing WM_KEYUP with expected lparam, got {bg_evs:?}"
+        );
+
+        let fg_after = unsafe { GetForegroundWindow() };
+        assert_eq!(
+            fg_after,
+            win.hwnd(),
+            "background key_down/key_up delivery must NEVER steal foreground focus"
         );
     }
 }

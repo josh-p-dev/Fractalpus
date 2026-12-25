@@ -11,7 +11,7 @@
 | **`v3.5.0`** | **2027 Swarm-Native Cellular Architecture** | Shipped | `fractalpus architect`, Rev 37/38 Autonomic Anti-Fossilization & Layer-4 Sleep Autophagy, SmartScripts v2 Hybrid DAG, Multi-App Ghost Hands Choreographer + 3-Axis Frontier Eval Arena. |
 | **`v3.6.0`** | **Self-Dogfooded Cellular Monolith Surgery** | Shipped | Cellular Monolith Surgery (`-12,089+` LOC across `specialization_selector.py`, `fractalpus_cli.py`, `org_bus.py`), Procedural Cerebellum Auto-Compiler, Live Emergent Cracked Squads + Hosted Jev Scorer, `fractalpus architect` CLI + `init` Amdahl Scan, `v3.5.0` Crucible/Arena/Public-Audit Cures. |
 | **`v3.7.0`** | **Box A+Z Frontier Singularity** | Shipped | `research_swarm` Main-Content Extractor & Bi-Temporal Prior-Art Pyramid, Non-Ceiling Self-Evolving Pareto Archive Loop (GEPA + Darwin Gödel Machine + AlphaEvolve), Ghost Hands 3-Tier Visual Grounding Cascade + Live E2E Cerebellum, Wave 11 Monolith Surgery (`org_bus_supervisor.py` & `org_vitals.py`, `-12,197` LOC). |
-| **`v3.8.2`** | **Current Release Baseline** | **Shipped (Current)** | Active `v3.8.2` baseline (`82` CLI commands, `9` PCP roles, `18` skills). |
+| **`v3.8.2`** | **Current Release Baseline** | **Shipped (Current)** | Active `v3.8.2` baseline (`83` CLI commands, `9` PCP roles, `18` skills). |
 
 ## Roadmap Graph
 

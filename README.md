@@ -81,11 +81,11 @@ The medium is the message. Fractalpus builds, audits, releases, and self-upgrade
 | Metric | Live Value | Source |
 | :--- | :--- | :--- |
 | **Version** | `v3.8.2` | `pyproject.toml` |
-| **Top-Level CLI Commands** | `82` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
+| **Top-Level CLI Commands** | `83` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
 | **Bundled Skills** | `18` | `skills/*/SKILL.md` |
 | **PCP Matrix** | `5 × 9` (`5` levels × `9` core roles) | `pcp/levels/` × `pcp/roles/` |
 | **Live Scripts** | `68` | `scripts/*.py` |
-| **Core Python Modules** | `376` | `fractalpus/**/*.py` |
+| **Core Python Modules** | `380` | `fractalpus/**/*.py` |
 | **Shift Budgets (Turns)** | L0 `50/60` · L1–L3 `15/20` | `fractalpus.config.json` (`shift_budgets`) |
 | **Gear & Auto-Transmission** | `cruise` (`auto_transmission: true`) | `fractalpus.config.json` (`gear_state`) |
 | **Parallelism Default** | `#unlimited` (`null` caps across all tiers) | `fractalpus.config.json` (`topology`) |
@@ -506,7 +506,7 @@ Every mechanism traces to published systems, statistics, or multi-agent research
 | **5** | **Brooks's Law & Disjoint Scaling** | Brooks (1975); `arXiv:2512.08296` (2025) | [`scripts/org_bus.py`](scripts/org_bus.py) (`find_owned_glob_overlaps`, `evaluate_manifest_topology`) |
 | **6** | **MAST Failure Taxonomy** | Cemri et al. (`arXiv:2503.13657`, 2025) | [`scripts/rsi_propose.py`](scripts/rsi_propose.py), [`fractalpus/rsi/telemetry_miner.py`](fractalpus/rsi/telemetry_miner.py) |
 | **7** | **GEPA Reflective Prompt Evolution** | Agrawal et al. (2025) | [`fractalpus/rsi/reflective_mutator.py`](fractalpus/rsi/reflective_mutator.py), [`fractalpus/rsi/loop.py`](fractalpus/rsi/loop.py) |
-| **8** | **CEGIS / SyGuS Synthesis** | Solar-Lezama (2008); Alur et al. (2013) | [`fractalpus/invention_synthesizer.py`](fractalpus/invention_synthesizer.py), [`fractalpus/hierarchical_cegis.py`](fractalpus/hierarchical_cegis.py) |
+| **8** | **CEGIS / SyGuS Synthesis** | Solar-Lezama (2008); Alur et al. (2013) | [`fractalpus/invention_synthesizer.py`](fractalpus/invention_synthesizer.py) |
 | **9** | **Anytime-Valid E-Processes & e-BH** | Shafer (2021); Ramdas et al. (2023) | [`fractalpus/rsi/experiment.py`](fractalpus/rsi/experiment.py), [`fractalpus/eval_firewall.py`](fractalpus/eval_firewall.py) |
 | **10** | **ColMAD 1-Pass Debate** | `arXiv:2510.20963` & `arXiv:2508.17536` (2025) | [`fractalpus/blackboard_g1.py`](fractalpus/blackboard_g1.py), [`fractalpus/rsi/autopr.py`](fractalpus/rsi/autopr.py) |
 | **11** | **Bi-Temporal Episodic Memory** | Zep (`arXiv:2501.13956`, 2025); ReasoningBank (2025) | [`scripts/graveyard_graph.py`](scripts/graveyard_graph.py), [`fractalpus/blackboard_g1.py`](fractalpus/blackboard_g1.py) |

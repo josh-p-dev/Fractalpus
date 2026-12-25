@@ -22,12 +22,12 @@ flowchart TD
     L1 --> L2["L2: Feature Coordinator<br/>(unpinned, zero /swarm workers,<br/>l2_enforce_mode: strict)"]
     L2 --> L3["L3: Mode A Scoped Shift Executor<br/>(unpinned, hard L4 ceiling)"]
     L3 --> W["Atomic Subagents &amp; /swarm Workers<br/>(disjoint file ownership)"]
-    L0 -. "1-hop hotfix (&lt;= 10 files)" .-> S["Sniper Fast Path<br/>(auto-archived on push)"]
+    L0 -. "1-hop hotfix (&lt;= 20 files)" .-> S["Sniper Fast Path<br/>(auto-archived on push)"]
 ```
 
 - **Zero native `/swarm` workers at `L0`–`L2`:** Under default `l2_enforce_mode: "strict"` and `l2_direct_edit_soft_limit: 0`, `L0`, `L1`, and `L2` delegate exclusively via `fractalpus bus launch-one` and never edit product code or spawn native `/swarm` workers directly. Only Mode A `L3` spawns atomic `/swarm` workers and leaf subagents for disjoint slices.
 - **Unlimited parallelism (`#unlimited` / `null` default):** All orchestration tier caps (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`) default to `null` (unlimited) — zero arbitrary slot caps; concurrency is bounded only by strictly disjoint file ownership and host resources.
-- **1-hop sniper fast path (`<= 10` files):** Deterministic CI/test fixups affecting up to 10 files (`adaptive_topology.sniper_max_files: 10`) use `fractalpus bus launch-sniper` (single boot, auto-archived immediately on push) instead of multi-tier `L2 -> L3 -> worker` chains.
+- **1-hop sniper fast path (`<= 20` files):** Deterministic CI/test fixups affecting up to 20 files (`topology.sniper_max_files: 20`, `adaptive_topology.sniper_max_files: 20`) use `fractalpus bus launch-sniper` (single boot, auto-archived immediately on push) instead of multi-tier `L2 -> L3 -> worker` chains.
 - **Hard `L4` ceiling:** `L3` is the deepest orchestration tier (`MAX_ORG_DEPTH = 3`); `L4` conversations are never launched.
 - **Sidebar pinning & recursive auto-archive hygiene:** Only active `L0` and `L1` conversations are pinned. Every completion, retirement, or shift rotation recursively unpins and archives the conversation and all descendant `L2`/`L3`/sniper chats.
 - **Disjoint ownership & shift-relay continuity:** Parallel authors never share a file. Long-running work rotates cleanly across bounded shifts rather than drifting inside a bloated context window.
@@ -103,16 +103,16 @@ All core governance, budget, code-graph, and memory primitives run on **pure Pyt
 ### 3.5 `v3.6.0` Swarm-Native Cellular Kernel & Living Brain
 
 - **2027 Swarm-Native Cellular Kernel:** Drop-in, self-registering subsystems replace monolithic registries across:
-  - `fractalpus/commands/` — modular CLI cells (`architect_cmd.py`, `board_cmd.py`, `bus_cmd.py`, `cul_cmd.py`, `doctor_cmd.py`, `exorcise_cmd.py`, `gear_cmd.py`, `profile_cmd.py`, `smartscripts_cmd.py`, `status_cmd.py`, `upgrade_cmd.py`) powering all `62` top-level CLI commands.
+  - `fractalpus/commands/` — modular CLI cells (`architect_cmd.py`, `board_cmd.py`, `bus_cmd.py`, `cul_cmd.py`, `doctor_cmd.py`, `exorcise_cmd.py`, `gear_cmd.py`, `profile_cmd.py`, `smartscripts_cmd.py`, `status_cmd.py`, `upgrade_cmd.py`) powering the top-level CLI command surface (see Synced Snapshot above).
   - `fractalpus/architect/` — polyglot Amdahl Contention Radar (`contention_radar.py`) and Strangler-Fig god-file decomposer (`strangler_planner.py`).
   - `fractalpus/bus/` — independent conversation bus (`launch.py`, `watch.py`, `retire.py`, `rebind.py`, `reap_orphans.py`, `status.py`, `worktrees.py`).
   - `fractalpus/vitals/` — modular health & hygiene checks (`checks_core.py`, `checks_topology.py`, `checks_hygiene.py`, `checks_astra.py`, `friction_radar.py`, `calibration.py`, `runner.py`).
   - `fractalpus/specialization/` — evolving role overlays, bandit selector, squads, and firewall (`archetypes.py`, `auto_evolver.py`, `bandit.py`, `overlays.py`, `squads.py`, `firewall.py`, `jev_scorer.py`).
 - **Procedural Cerebellum & SmartScripts v2 Hybrid DAG (`fractalpus/smartscripts/`):** Compiles verified action trajectories (`trajectory_cerebellum.py`, `cerebellum_compiler.py`) into deterministic local replay graphs (`dag.py`, `dag_executor.py`, `healer.py`, `breakers.py`, `jev_s1_adapter.py`). Deterministic tiers execute locally at `$0`, escalating only on drift to optional hosted `jev-1.16.0` API vision healing.
-- **Hosted `jev-1.16.0` Auto-Transmission & Active Defaults:** Configured in `fractalpus.config.json` with `gear_state.auto_transmission: true`, `default: "cruise"`, `fanout_cap: null`, `adaptive_routing.mode: "active"`, `cul.enabled: true`, `jev.enabled: true`, `jev.model: "jev-1.16.0"`, and `#unlimited` (`null`) topology caps (`sniper_max_files: 10`). Canonical models: `l0: gemini-4-neon-high`, `l1: gemini-helium-high`, `l2/l3: gemini-helium-medium`, `worker/subagent/l3_subagent: gemini-helium-low`, `peer_sniper: gpt-6.3-astra` (`peer_sniper_enabled: false`). Hosted `jev-1.16.0` (`https://api.typesafe.ai`) is strictly optional with deterministic offline parity.
+- **Hosted `jev-1.16.0` Auto-Transmission & Active Defaults:** Configured in `fractalpus.config.json` with `gear_state.auto_transmission: true`, `default: "cruise"`, `fanout_cap: null`, `adaptive_routing.mode: "active"`, `cul.enabled: true`, `jev.enabled: true`, `jev.model: "jev-1.16.0"`, and `#unlimited` (`null`) topology caps (`sniper_max_files: 20`). Canonical Rev 40 QualityMaxx models: `l0: gemini-4-neon-xhigh`, `l1: gemini-4-neon-high`, `l2: gemini-4-neon-medium`, `l3: gemini-helium-high`, `worker/subagent/l3_subagent: gemini-helium-medium`, `peer_sniper: gemini-4-neon-medium` (`peer_sniper_enabled: false`). Hosted `jev-1.16.0` (`https://api.typesafe.ai`) is strictly optional with deterministic offline parity.
 - **Layer-4 Sleep Autophagy (`fractalpus/consolidation/`):** Post-release sleep consolidation (`sleep_engine.py`), entropy reaping (`autophagy.py`), evolving overlays (`overlay_evolver.py`), reflex harvesting (`reflex_harvester.py`), and shift compaction (`shift_compactor.py`).
 - **3-Axis Non-Ceiling Frontier Eval Arena (`fractalpus/arena/`, `fractalpus/frontier_arena_v2.py`):** Continuous regression and falsification gating across `frontier_tasks.py`, `ghost_hands_arena.py`, `singularity_arena.py`, and `friction_to_pr.py`.
-- **Canonical Org Matrix:** `5` levels × `9` core roles, `18` bundled skills, and `62` top-level CLI commands.
+- **Canonical Org Matrix:** `5` levels × `9` core roles and `18` bundled skills (see Synced Snapshot above for current CLI/script/module counts).
 - **Mechanical Anti-Stub & Anti-Theater Enforcer:** `scripts/borax_stub_audit.py --fail-on-p0` runs in `org_vitals --assert-live` + CI alongside `fractalpus/self_host_dogfood.py` and automatic wheel-to-plugin `SessionStart` upgrades.
 
 ---

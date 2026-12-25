@@ -1,7 +1,7 @@
 # Fractalpus (`3.8.2`)
 
 > **Multi-level agent organization OS** (*Octopus fractalis agenticus*). Pure Python 3.10+ stdlib (`schema_version: "1.0"`). Strict 4-tier `L0 -> L1 -> L2 -> Mode A L3 -> Native /swarm` topology, `5x9` DRY PCP context recovery, GitHub Epics/Sub-Issues memory, lossless shift handoffs, and living RSI telemetry.
-> **Start here:** [`docs/AGENT-ONBOARDING-INTERVIEW.md`](docs/AGENT-ONBOARDING-INTERVIEW.md) | [`README.md`](README.md) | [`CHANGELOG.md`](CHANGELOG.md) | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
+> **Start here:** [`docs/AGENT-ONBOARDING-INTERVIEW.md`](docs/AGENT-ONBOARDING-INTERVIEW.md) | [`docs/README.md`](docs/README.md) | [`README.md`](README.md) | [`CHANGELOG.md`](CHANGELOG.md) | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md)
 
 ## Quickstart & Release Wheel
 
@@ -28,11 +28,11 @@ fractalpus upgrade --all-repos
 ## Strict 4-Tier Architecture (`fractalpus.config.json`)
 
 - **Topology Law:** `L0` (`org_bus:L1`) -> `L1` (`org_bus:L2`) -> `L2` (`org_bus:L3`) -> `L3` (`swarm:subagent`, label `level:L3`, `--l3` / `--l3-subagent` model flags). `L4+` is rejected by `scripts/org_bus.py` and hard-blocked by `hooks/fractal_topology_guard.py`. Default concurrency caps are `#unlimited` (`null`) across all tiers — zero arbitrary slot caps; bounded only by disjoint ownership and backpressure.
-- **L2 Rule:** Under strict mode (`l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`), L2 ONLY delegates execution to Top-Level Mode A L3 leads (or `<=10`-file 1-hop snipers via `adaptive_topology`).
+- **L2 Rule:** Under strict mode (`l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`), L2 ONLY delegates execution to Top-Level Mode A L3 leads (or `<=20`-file 1-hop snipers via `topology.sniper_max_files` / `adaptive_topology.sniper_max_files`).
 - **Hooks & Recovery:** `hooks.json` wires `hooks/session_start.py`, `hooks/fractal_topology_guard.py`, and `hooks/pcp_recovery_hook.py` (restores PCP on `CHECKPOINT #1`; emits `[SHIFT_ROTATION_TRIGGER]` at `pcp_rotation_compactions: 1`).
 - **Rev-32 Shift Budgets & `gear_state`:** Shift limits are `50/60` L0, `15/20` L1–L3, `75/100` steps, `0.25/0.40` context, `pcp_rotation_compactions: 1`. `gear_state` defaults to `auto_transmission: true`, `default: "cruise"`, `min_gear: "eco"`, `max_gear: "overdrive"`, `fanout_cap: null` across all 4 gears.
 
-## 62 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)
+## 82 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)
 
 Aliases: `fractalpus init-org` -> `fractalpus init`, `fractalpus worktrees` -> `fractalpus worktree`. `fractalpus/cli.py` also exposes `evolve` and `elegance`.
 
@@ -92,7 +92,7 @@ Aliases: `fractalpus init-org` -> `fractalpus init`, `fractalpus worktrees` -> `
 Evolved from v2.8.0's 5x8 (40-pair) PCP matrix to 5x9 (45-pair) with mutation_verifier.
 - **5 Levels (`pcp/levels/*.md`):** `l0`, `l1`, `l2`, `l3`, `worker`.
 - **9 Core Roles (`pcp/roles/*.md`):** `architect`, `builder`, `chief_of_staff`, `coordinator`, `integrator`, `mutation_verifier`, `researcher`, `skeptic`, `verifier`.
-- **Composition:** `Base + Level + Role + Project + Pins`. `models.role_overrides` defaults `chief_of_staff`, `researcher`, `skeptic`, `verifier` -> `worker`.
+- **Composition:** `Base + Level + Role + Project + Pins`. `models.role_overrides` defaults to `{}` (Rev 40 QualityMaxx defaults: `l0=gemini-4-neon-xhigh`, `l1=gemini-4-neon-high`, `l2=gemini-4-neon-medium`, `l3=gemini-helium-high`, `l3_subagent`/`worker`/`subagent=gemini-helium-medium`, `peer_sniper=gemini-4-neon-medium`; banned universal: `flash_lite, flash-lite, claude, anthropic, opus, sonnet, haiku, hydrogen`).
 
 <!-- FRACTALPUS:AUTOGEN:START -->
 ## Live `v3.8.2` Capabilities & Parity Snapshot
@@ -124,7 +124,7 @@ Deterministic 6-layer precedence (lowest to highest):
 
 ## Docs Index
 
-- **Onboarding & Ops:** [`README.md`](README.md), [`CHANGELOG.md`](CHANGELOG.md), [`LICENSE`](LICENSE), [`docs/AGENT-ONBOARDING-INTERVIEW.md`](docs/AGENT-ONBOARDING-INTERVIEW.md), [`docs/AGENT-SETUP.md`](docs/AGENT-SETUP.md), [`docs/UPGRADING.md`](docs/UPGRADING.md), [`docs/UPGRADE-AND-MIGRATION.md`](docs/UPGRADE-AND-MIGRATION.md)
-- **Architecture & Philosophy:** [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/ORIGIN_AND_PHILOSOPHY.md`](docs/ORIGIN_AND_PHILOSOPHY.md), [`docs/CAPABILITIES-AND-ROADMAP.md`](docs/CAPABILITIES-AND-ROADMAP.md), [`docs/FRONTIER-RESEARCH.md`](docs/FRONTIER-RESEARCH.md)
+- **Onboarding & Ops:** [`README.md`](README.md), [`docs/README.md`](docs/README.md), [`CHANGELOG.md`](CHANGELOG.md), [`LICENSE`](LICENSE), [`docs/AGENT-ONBOARDING-INTERVIEW.md`](docs/AGENT-ONBOARDING-INTERVIEW.md), [`docs/AGENT-SETUP.md`](docs/AGENT-SETUP.md), [`docs/UPGRADING.md`](docs/UPGRADING.md), [`docs/UPGRADE-AND-MIGRATION.md`](docs/UPGRADE-AND-MIGRATION.md)
+- **Architecture & Philosophy:** [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/ORIGIN_AND_PHILOSOPHY.md`](docs/ORIGIN_AND_PHILOSOPHY.md), [`docs/CAPABILITIES-AND-ROADMAP.md`](docs/CAPABILITIES-AND-ROADMAP.md), [`docs/FRONTIER-RESEARCH.md`](docs/FRONTIER-RESEARCH.md), [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md)
 - **Gearing, Reviewers & Co-Swarm:** [`docs/GEAR_SHIFTING.md`](docs/GEAR_SHIFTING.md), [`docs/MODEL_GEARING_CONFIG.md`](docs/MODEL_GEARING_CONFIG.md), [`docs/PEER-REVIEWERS.md`](docs/PEER-REVIEWERS.md), [`docs/W23E_MULTI_HUMAN_COSWARM.md`](docs/W23E_MULTI_HUMAN_COSWARM.md), [`docs/wave11_cli.md`](docs/wave11_cli.md)
 - **Vitals, Jev & CUL:** [`docs/META_RSI_VITALS.md`](docs/META_RSI_VITALS.md), [`docs/borax_anti_stub_enforcer.md`](docs/borax_anti_stub_enforcer.md), [`docs/JEV-SETUP.md`](docs/JEV-SETUP.md), [`docs/JEV_HOT_LOOP.md`](docs/JEV_HOT_LOOP.md), [`docs/JEV_LIVE_INTEGRATION.md`](docs/JEV_LIVE_INTEGRATION.md), [`docs/cul/README.md`](docs/cul/README.md)

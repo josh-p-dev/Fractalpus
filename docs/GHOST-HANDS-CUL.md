@@ -4,7 +4,11 @@
 
 *Founder inspiration — **Ghost in the Shell**: thousands of dexterous hands typing, navigating, clicking, and verifying in parallel behind the glass, seamlessly executing work across the entire computer without ever fighting the human operator for one cursor.*
 
-![Project Ghost Hands MAX CUL v4 — 40,000x Universal Computer Use Architecture](../assets/ghost-hands-40000x-animated.svg)
+> [!NOTE]
+> **North Star & Honesty Ladder Status:** Project Ghost Hands (`MAX CUL v4`) targets universal, non-intrusive keyboard-and-mouse actuation across **any** desktop application plus parallel real browser tabs without stealing focus.
+> - **Deterministic local actuation & replay (`$0.00` local):** Cached `ElementStore`, native Windows `UIA`, `DXGI`/`PrintWindow` pixel diff, `DOM`/`AXTree` over loopback CDP, and compiled SmartScripts execute locally at `$0` (live Win32/DXGI/CDP paths require the host binary/browser runtime).
+> - **Hosted System-1 Vision API (optional paid API):** Tier 3 visual grounding invokes the optional hosted **`jev-1.16.0`** API (`https://api.typesafe.ai/v1/systemone`, billed per input token; deterministic offline parity when unconfigured). Never treat hosted Jev calls as local-only or zero-cost.
+> - **Verification split:** Policy classification, `.ops/cul_kill_switch`, `[UNTRUSTED_WEB_CONTENT]` fencing, per-tab isolation, receipt logging, and modality/pyramid unit paths are **`UNIT_VERIFIED`** across Linux and Windows CI. Live Win32/DXGI/UIA binaries, local `attach_user` browser sessions, and hosted `jev-1.16.0` API calls are host-/API-dependent runtime surfaces (see the [Honesty Ladder Verification Matrix](#honesty-ladder-verification-matrix) below for exact receipts).
 
 Most "computer use" agents serialize an entire workflow through a single visible mouse cursor and hijack your foreground window — or worse, only work inside a browser DOM. **Project Ghost Hands (`MAX CUL v4`)** controls **ANY program that runs on a computer and can be operated with a keyboard and mouse**: IDEs, CAD/3D suites (Blender, AutoCAD, Unity), audio/video/creative apps, Excel/Office, games and DirectX/OpenGL/canvas apps with **zero accessibility tree**, native Win32/Electron/Qt tools, and OS dialogs — while treating hyper-parallel real browsers (dynamic/unbounded tabs, `--max-tabs` defaults to `None`) as **one powerful surface among all apps on the machine**.
 

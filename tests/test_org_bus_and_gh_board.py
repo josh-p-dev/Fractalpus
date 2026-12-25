@@ -1298,8 +1298,10 @@ def test_org_bus_l3_routing_and_hard_l4_reject(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _clear_org_env(monkeypatch)
+    monkeypatch.setenv("FRACTALPUS_DISABLE_WORKTREE_CONFIG_INHERIT", "1")
     repo = tmp_path / "repo"
     _write_repo_config(repo, {"antigravity_project_id": "proj-l3"})
+    monkeypatch.chdir(repo)
 
     # Default L3 model routing (v2.14.0 canonical default)
     import importlib

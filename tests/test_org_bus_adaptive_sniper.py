@@ -193,7 +193,7 @@ def _isolate_env(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 def test_default_sniper_max_files_and_resolve_defaults(tmp_path: pathlib.Path) -> None:
-    assert org_bus.MAX_SNIPER_FILES == 3
+    assert org_bus.MAX_SNIPER_FILES == 10
     assert org_bus.DEFAULT_SNIPER_MAX_FILES == 10
 
     # Absent .ops/fractalpus.json -> default 10
@@ -207,10 +207,10 @@ def test_default_sniper_max_files_and_resolve_defaults(tmp_path: pathlib.Path) -
     _write_ops_config(tmp_path, {"topology": {"sniper_max_files": 10}})
     assert org_bus.resolve_sniper_max_files(cwd=tmp_path) == 10
 
-    # Bare legacy validate_sniper_scope (no cwd / no max_files) keeps MAX_SNIPER_FILES (3)
-    assert org_bus.validate_sniper_scope(_make_files(3)) == _make_files(3)
-    with pytest.raises(ValueError, match="<=3 files"):
-        org_bus.validate_sniper_scope(_make_files(4))
+    # Bare validate_sniper_scope (no cwd / no max_files) uses MAX_SNIPER_FILES (10)
+    assert org_bus.validate_sniper_scope(_make_files(10)) == _make_files(10)
+    with pytest.raises(ValueError, match="<=10 files"):
+        org_bus.validate_sniper_scope(_make_files(11))
 
 
 def test_validate_sniper_scope_default_cap_with_cwd(tmp_path: pathlib.Path) -> None:

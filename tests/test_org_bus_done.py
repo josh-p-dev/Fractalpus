@@ -307,11 +307,12 @@ def test_cs_backpressure_persistence(tmp_path: pathlib.Path) -> None:
     assert 15.0 <= remaining <= 20.5
 
 
-def test_max_sniper_files_is_three() -> None:
-    assert org_bus.MAX_SNIPER_FILES == 3
-    assert org_bus.validate_sniper_scope(["a.py", "b.py", "c.py"]) == ["a.py", "b.py", "c.py"]
+def test_max_sniper_files_is_ten() -> None:
+    assert org_bus.MAX_SNIPER_FILES == 10
+    ten_files = [f"f{i}.py" for i in range(10)]
+    assert org_bus.validate_sniper_scope(ten_files) == ten_files
     with pytest.raises(ValueError):
-        org_bus.validate_sniper_scope(["a.py", "b.py", "c.py", "d.py"])
+        org_bus.validate_sniper_scope([*ten_files, "f10.py"])
 
 
 def test_default_sniper_max_files_is_ten() -> None:

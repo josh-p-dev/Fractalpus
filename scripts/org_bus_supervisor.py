@@ -219,6 +219,7 @@ _TELEMETRY_BOOL_KEYS: tuple[str, ...] = ("ci_caught", "ci_failed", "ci_passed")
 _STEPS_REASON_RE = re.compile(r"\bsteps\s*=\s*(\d+)\b", re.IGNORECASE)
 
 EVENT_STALL_IDLE = "STALL_IDLE"
+EVENT_STALL_SUBTREE = "STALL_SUBTREE"
 TERMINAL_DONE_STATUSES = frozenset({
     "completed",
     "partial",
@@ -412,6 +413,7 @@ EVENT_RESTART_EXHAUSTED = "RESTART_EXHAUSTED"
 
 VALID_SUPERVISOR_EVENTS: frozenset[str] = frozenset({
     EVENT_STALL_IDLE,
+    EVENT_STALL_SUBTREE,
     EVENT_LOOP_SIGNATURE,
     EVENT_BLAST_QUARANTINE,
     EVENT_RESTART_TRIGGERED,
@@ -421,7 +423,8 @@ VALID_SUPERVISOR_EVENTS: frozenset[str] = frozenset({
 
 DEFAULT_RING_BUFFER_SIZE = 12
 DEFAULT_LOOP_THRESHOLD = 3
-DEFAULT_STALL_SECONDS = 300.0
+DEFAULT_STALL_SECONDS = 180.0
+DEFAULT_SUBTREE_STALL_SECONDS = 180.0
 DEFAULT_SWARM_IDLE_GRACE = 900.0
 
 ToolSignature = tuple[str, str, str]  # (tool, target_hash, error_hash)
@@ -435,6 +438,7 @@ __all__ = [
     "classify_terminal_status",
     "restore_persisted_watches",
     "EVENT_STALL_IDLE",
+    "EVENT_STALL_SUBTREE",
     "EVENT_LOOP_SIGNATURE",
     "EVENT_BLAST_QUARANTINE",
     "EVENT_RESTART_TRIGGERED",
@@ -443,6 +447,7 @@ __all__ = [
     "DEFAULT_RING_BUFFER_SIZE",
     "DEFAULT_LOOP_THRESHOLD",
     "DEFAULT_STALL_SECONDS",
+    "DEFAULT_SUBTREE_STALL_SECONDS",
     "DEFAULT_SWARM_IDLE_GRACE",
     "ToolSignature",
     # Pure helpers
@@ -459,7 +464,10 @@ __all__ = [
     "SignatureRingBuffer",
     "extract_transcript_signatures",
     "find_child_transcript_paths",
+    "detect_active_background_tasks",
+    "snapshot_subtree_progress",
     "evaluate_stall_idle",
+    "evaluate_stall_subtree",
     "evaluate_blast_quarantine",
     "RestartBudget",
     "attempt_one_for_one_restart",
@@ -1033,6 +1041,316 @@ def _load_shift_cards_map(shifts_dir: pathlib.Path | None) -> dict[str, dict[str
 # Extracted telemetry & liveness helpers (org_bus.py lines 1735–2005)
 # ---------------------------------------------------------------------------
 
+_BG_TASK_START_RE = re.compile(
+    r'background\s+task\s+with\s+task\s+id:\s*(?:\\"|["\'`])?([A-Za-z0-9._:/-]+)',
+    re.IGNORECASE,
+)
+_BG_TASK_FINISH_RE = re.compile(
+    r'Task\s+id\s*(?:\\"|["\'`])?([A-Za-z0-9._:/-]+)(?:\\"|["\'`])?\s+'
+    r'(?:finished|completed|failed|cancelled|canceled|killed|terminated|exited|stopped)',
+    re.IGNORECASE,
+)
+
+
+def _clean_task_id(raw_tid: Any) -> str:
+    return str(raw_tid or "").strip().strip("\"'").rstrip(".,;").strip("\"'")
+
+
+def _extract_bg_record_texts(rec: Mapping[str, Any] | None, raw_line: str) -> list[str]:
+    texts: list[str] = []
+    if isinstance(rec, Mapping):
+        content = rec.get("content")
+        if isinstance(content, str) and content:
+            texts.append(content)
+        elif content is not None:
+            try:
+                texts.append(json.dumps(content, ensure_ascii=True))
+            except (TypeError, ValueError):
+                texts.append(str(content))
+    if not texts and raw_line:
+        texts.append(raw_line)
+    elif raw_line and not isinstance(rec, Mapping):
+        texts.append(raw_line)
+    return texts
+
+
+def _extract_killed_task_ids(obj: Any) -> list[str]:
+    found: list[str] = []
+    if not isinstance(obj, dict):
+        return found
+    for container_key in ("tool_calls", "calls", "events"):
+        nested = obj.get(container_key)
+        if isinstance(nested, list):
+            for item in nested:
+                found.extend(_extract_killed_task_ids(item))
+    tool = ""
+    for key in ("tool", "tool_name", "toolName", "name", "function"):
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip():
+            tool = val.strip().lower()
+            break
+    if tool == "manage_task":
+        sources: list[dict[str, Any]] = [obj]
+        for ak in ("args", "arguments", "input"):
+            av = obj.get(ak)
+            if isinstance(av, dict):
+                sources.append(av)
+            elif isinstance(av, str) and av.strip().startswith("{"):
+                try:
+                    parsed = json.loads(av)
+                except ValueError:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    sources.append(parsed)
+        action = ""
+        tid = ""
+        for src in sources:
+            if not action:
+                av = src.get("Action") if src.get("Action") is not None else src.get("action")
+                if av is not None:
+                    action = str(av).strip().strip("\"'").lower()
+            if not tid:
+                tv = src.get("TaskId") if src.get("TaskId") is not None else src.get("task_id")
+                if tv is not None:
+                    tid = _clean_task_id(tv)
+        if action == "kill" and tid:
+            found.append(tid)
+    return found
+
+
+def detect_active_background_tasks(
+    cid: str,
+    *,
+    brain_roots: list[pathlib.Path] | None = None,
+    active_window_s: float = DEFAULT_SWARM_IDLE_GRACE,
+    max_task_age_s: float = 3600.0,
+    entry: dict[str, Any] | None = None,
+    now_s: float | None = None,
+) -> tuple[bool, dict[str, Any]]:
+    """Detect active background tasks via tasks dir mtimes, unresolved transcript IDs, and tail RUNNING steps."""
+    if not str(cid or "").strip():
+        return False, {}
+    safe_cid = _safe_cid(cid)
+    if not safe_cid:
+        return False, {}
+
+    roots = list(brain_roots) if brain_roots is not None else _default_brain_roots()
+    ref_now = time.time() if now_s is None else float(now_s)
+    effective_max_age = max(float(max_task_age_s), float(active_window_s), 60.0)
+
+    tasks_dirs: list[pathlib.Path] = []
+    seen_task_dirs: set[str] = set()
+    tx_paths: list[pathlib.Path] = []
+    seen_tx_paths: set[str] = set()
+
+    def _add_tasks_dir(p: pathlib.Path) -> None:
+        key = os.path.normcase(os.path.abspath(str(p)))
+        if key in seen_task_dirs:
+            return
+        seen_task_dirs.add(key)
+        if p.is_dir():
+            tasks_dirs.append(p)
+
+    def _add_tx_path(p: pathlib.Path) -> None:
+        key = os.path.normcase(os.path.abspath(str(p)))
+        if key in seen_tx_paths:
+            return
+        seen_tx_paths.add(key)
+        if p.is_file():
+            tx_paths.append(p)
+
+    for root in roots:
+        _add_tasks_dir(root / "brain" / safe_cid / ".system_generated" / "tasks")
+        _add_tasks_dir(root / safe_cid / ".system_generated" / "tasks")
+        _add_tx_path(root / "brain" / safe_cid / ".system_generated" / "logs" / "transcript.jsonl")
+        _add_tx_path(root / safe_cid / ".system_generated" / "logs" / "transcript.jsonl")
+
+    for extra_tx in find_child_transcript_paths(cid, entry=entry, brain_roots=brain_roots):
+        if extra_tx.suffix.lower() == ".jsonl":
+            _add_tx_path(extra_tx)
+
+    # Collect task log files upfront so Signal B can fall back to task log mtimes.
+    task_files: list[tuple[pathlib.Path, float]] = []
+    task_file_mtimes_by_key: dict[str, float] = {}
+    for tdir in tasks_dirs:
+        try:
+            dir_entries = list(tdir.iterdir())
+        except OSError:
+            continue
+        for f in dir_entries:
+            try:
+                if not f.is_file():
+                    continue
+                mtime = float(f.stat().st_mtime)
+            except OSError:
+                continue
+            task_files.append((f, mtime))
+            prev_stem = task_file_mtimes_by_key.get(f.stem)
+            if prev_stem is None or mtime > prev_stem:
+                task_file_mtimes_by_key[f.stem] = mtime
+            prev_name = task_file_mtimes_by_key.get(f.name)
+            if prev_name is None or mtime > prev_name:
+                task_file_mtimes_by_key[f.name] = mtime
+
+    # Pass 1: parse transcript tails chronologically for active/finished task IDs and last non-hook steps.
+    active_tasks: dict[str, dict[str, Any]] = {}
+    finished_task_ids: set[str] = set()
+    last_non_hook_entries: list[tuple[dict[str, Any], float]] = []
+
+    def _mark_task_started(tid: str, *, created_ts: float | None, tx_mtime: float) -> None:
+        active_tasks[tid] = {
+            "created_ts": created_ts,
+            "tx_mtime": tx_mtime,
+        }
+        finished_task_ids.discard(tid)
+
+    def _mark_task_finished(tid: str) -> None:
+        active_tasks.pop(tid, None)
+        finished_task_ids.add(tid)
+        if "/" not in tid:
+            for k in list(active_tasks):
+                if k.rsplit("/", 1)[-1] == tid:
+                    active_tasks.pop(k, None)
+
+    for tx_path in tx_paths:
+        try:
+            tx_mtime = float(tx_path.stat().st_mtime)
+        except OSError:
+            continue
+        text = _read_tail_text(tx_path, tail_bytes=524288)
+        if not text:
+            continue
+        last_non_hook: dict[str, Any] | None = None
+        for raw_line in text.splitlines():
+            stripped = raw_line.strip().lstrip("\ufeff")
+            if not stripped:
+                continue
+            rec: dict[str, Any] | None = None
+            if stripped.startswith("{"):
+                try:
+                    parsed = json.loads(stripped)
+                    if isinstance(parsed, dict):
+                        rec = parsed
+                except ValueError:
+                    rec = None
+
+            texts = _extract_bg_record_texts(rec, stripped)
+            rec_created_at = rec.get("created_at") if isinstance(rec, dict) else None
+            rec_ts = _parse_iso_utc_ts(rec_created_at) if rec_created_at is not None else None
+            rec_status = str(rec.get("status") or "").strip().upper() if isinstance(rec, dict) else ""
+
+            for txt in texts:
+                for m in _BG_TASK_START_RE.finditer(txt):
+                    tid = _clean_task_id(m.group(1))
+                    if tid:
+                        _mark_task_started(tid, created_ts=rec_ts, tx_mtime=tx_mtime)
+            if isinstance(rec, dict) and rec_status in {"RUNNING", "IN_PROGRESS"}:
+                for fk in ("task_id", "background_task_id"):
+                    fv = _clean_task_id(rec.get(fk))
+                    if fv:
+                        _mark_task_started(fv, created_ts=rec_ts, tx_mtime=tx_mtime)
+
+            for txt in texts:
+                for m in _BG_TASK_FINISH_RE.finditer(txt):
+                    tid = _clean_task_id(m.group(1))
+                    if tid:
+                        _mark_task_finished(tid)
+
+            if isinstance(rec, dict):
+                for ktid in _extract_killed_task_ids(rec):
+                    _mark_task_finished(ktid)
+
+                type_up = str(rec.get("type") or "").strip().upper()
+                if type_up != "SYSTEM_MESSAGE":
+                    last_non_hook = rec
+
+        if last_non_hook is not None:
+            last_non_hook_entries.append((last_non_hook, tx_mtime))
+
+    active_short_ids = {k.rsplit("/", 1)[-1] for k in active_tasks}
+    finished_short_ids = {k.rsplit("/", 1)[-1] for k in finished_task_ids}
+    bare_finished_ids = {k for k in finished_task_ids if "/" not in k}
+
+    # Signal B: unresolved background task IDs within effective_max_age.
+    unresolved_tasks: list[str] = []
+    for tid, meta in active_tasks.items():
+        short_tid = tid.rsplit("/", 1)[-1]
+        start_ts = meta.get("created_ts")
+        if start_ts is None:
+            start_ts = task_file_mtimes_by_key.get(short_tid)
+        if start_ts is None:
+            start_ts = task_file_mtimes_by_key.get(f"{short_tid}.log")
+        if start_ts is None:
+            start_ts = meta.get("tx_mtime")
+        if start_ts is not None and (ref_now - float(start_ts)) <= effective_max_age:
+            unresolved_tasks.append(tid)
+
+    # Signal C: last non-hook step in transcript is RUNNING / IN_PROGRESS.
+    running_tail_step: dict[str, Any] | None = None
+    for last_rec, tx_mtime in last_non_hook_entries:
+        st_up = str(last_rec.get("status") or "").strip().upper()
+        if st_up not in {"RUNNING", "IN_PROGRESS"}:
+            continue
+        step_tids: list[str] = []
+        for fk in ("task_id", "background_task_id"):
+            fv = _clean_task_id(last_rec.get(fk))
+            if fv:
+                step_tids.append(fv)
+        for txt in _extract_bg_record_texts(last_rec, ""):
+            for m in _BG_TASK_START_RE.finditer(txt):
+                mtid = _clean_task_id(m.group(1))
+                if mtid:
+                    step_tids.append(mtid)
+        if any(
+            t in finished_task_ids
+            or ("/" not in t and t in finished_short_ids and t not in active_short_ids)
+            or (t not in active_tasks and t.rsplit("/", 1)[-1] in bare_finished_ids)
+            for t in step_tids
+        ):
+            continue
+        rec_ts = _parse_iso_utc_ts(last_rec.get("created_at"))
+        step_ts = rec_ts if rec_ts is not None else tx_mtime
+        if (ref_now - float(step_ts)) <= effective_max_age:
+            running_tail_step = {
+                "status": st_up,
+                "type": str(last_rec.get("type") or ""),
+                "created_at": str(last_rec.get("created_at") or ""),
+            }
+            break
+
+    # Signal A: recently modified non-finished files in .system_generated/tasks/.
+    recent_task_files: list[str] = []
+    best_age: float | None = None
+    for f, mtime in task_files:
+        if (f.stem in finished_short_ids or f.name in finished_short_ids) and (
+            f.stem not in active_short_ids
+        ):
+            continue
+        age_s = ref_now - mtime
+        if age_s <= active_window_s:
+            recent_task_files.append(f.name)
+            if best_age is None or age_s < best_age:
+                best_age = age_s
+
+    if recent_task_files or unresolved_tasks or running_tail_step is not None:
+        signals: list[str] = []
+        if recent_task_files:
+            signals.append("tasks_dir_mtime")
+        if unresolved_tasks:
+            signals.append("transcript_unresolved_task")
+        if running_tail_step is not None:
+            signals.append("transcript_running_step")
+        return True, {
+            "reason": "active_background_task",
+            "signals": signals,
+            "active_task_files": sorted(set(recent_task_files)),
+            "unresolved_task_ids": sorted(set(unresolved_tasks)),
+            "running_step": running_tail_step,
+            "latest_mtime_age_s": round(best_age, 2) if best_age is not None else None,
+        }
+    return False, {}
+
+
 def _has_recent_brain_or_swarm_activity(
     cid: str,
     *,
@@ -1042,24 +1360,24 @@ def _has_recent_brain_or_swarm_activity(
     """Detect active `/swarm` workers, subagents, or background tasks under `brain/<cid>`."""
     if not cid:
         return False
+    bg_active, _ = detect_active_background_tasks(
+        cid,
+        brain_roots=brain_roots,
+        active_window_s=grace_seconds,
+    )
+    if bg_active:
+        return True
     safe_cid = _safe_cid(cid)
     roots = list(brain_roots) if brain_roots is not None else _default_brain_roots()
     now = time.time()
     for root in roots:
-        bg_active, _ = has_active_background_task(
-            safe_cid,
-            brain_root=root / "brain",
-            active_window_s=grace_seconds,
-        )
-        if bg_active:
-            return True
         brain_dir = root / "brain" / safe_cid / ".system_generated"
         swarm_dir = brain_dir / "swarm"
         subagents_dir = brain_dir / "subagents"
         if not swarm_dir.is_dir() and not subagents_dir.is_dir():
             continue
         newest = 0.0
-        for sub in (swarm_dir, subagents_dir, brain_dir / "logs", brain_dir / "tasks"):
+        for sub in (swarm_dir, subagents_dir):
             if not sub.is_dir():
                 continue
             try:
@@ -1510,6 +1828,7 @@ def check_child_liveness(
     shifts_dir: pathlib.Path | None = None,
     *,
     grace_seconds: float = DEFAULT_SWARM_IDLE_GRACE,
+    max_task_age_s: float = 3600.0,
     has_recent_activity_fn: Callable[..., bool] | None = None,
     active_children_fn: Callable[[str, pathlib.Path | None], list[str]] | None = None,
     check_done_fn: Callable[..., tuple[bool, str]] | None = None,
@@ -1521,25 +1840,19 @@ def check_child_liveness(
         if entry is None:
             entry = cid
         cid = str(cid.get("conversation_id") or cid.get("cid") or "").strip()
-    background_task_busy = False
-    background_task_info: dict[str, Any] = {}
-    if has_recent_activity_fn is not None:
+    background_task_busy, background_task_info = detect_active_background_tasks(
+        cid,
+        brain_roots=brain_roots,
+        active_window_s=grace_seconds,
+        max_task_age_s=max_task_age_s,
+        entry=entry,
+    )
+    if background_task_busy:
+        swarm_busy = True
+    elif has_recent_activity_fn is not None:
         swarm_busy = bool(has_recent_activity_fn(cid, grace_seconds=grace_seconds))
     else:
-        safe_cid = _safe_cid(cid) if cid else ""
-        if safe_cid:
-            roots = list(brain_roots) if brain_roots is not None else _default_brain_roots()
-            for root in roots:
-                bg_active, bg_info = has_active_background_task(
-                    safe_cid,
-                    brain_root=root / "brain",
-                    active_window_s=grace_seconds,
-                )
-                if bg_active:
-                    background_task_busy = True
-                    background_task_info = dict(bg_info) if isinstance(bg_info, Mapping) else {}
-                    break
-        swarm_busy = background_task_busy or bool(
+        swarm_busy = bool(
             _has_recent_brain_or_swarm_activity(
                 cid, grace_seconds=grace_seconds, brain_roots=brain_roots
             )
@@ -1561,6 +1874,7 @@ def check_child_liveness(
         else ("swarm_active" if swarm_busy else ("children_active" if children_busy else "idle"))
     )
     out: dict[str, Any] = {
+        "background_task_busy": background_task_busy,
         "swarm_busy": swarm_busy,
         "children_busy": children_busy,
         "has_active_descendants": children_busy,
@@ -1569,10 +1883,8 @@ def check_child_liveness(
         "busy": swarm_busy or children_busy,
         "reason": reason,
     }
-    if background_task_busy:
-        out["background_task_busy"] = True
-        if background_task_info:
-            out["active_background_task"] = background_task_info
+    if background_task_busy and background_task_info:
+        out["active_background_task"] = background_task_info
     return out
 
 
@@ -1713,7 +2025,8 @@ def _read_tail_text(path: pathlib.Path, tail_bytes: int = 131072, *, start_offse
             nl = raw.find(b"\n")
             if nl >= 0:
                 raw = raw[nl + 1 :]
-        return raw.decode("utf-8", errors="replace")
+        text = raw.decode("utf-8", errors="replace")
+        return text.lstrip("\ufeff") if read_from == 0 else text
     except OSError:
         return ""
 
@@ -1811,6 +2124,201 @@ def find_child_transcript_paths(
     return found
 
 
+def snapshot_subtree_progress(
+    cid: str,
+    active_descendants: list[str],
+    *,
+    entry: dict[str, Any] | None = None,
+    shifts_dir: pathlib.Path | None = None,
+    brain_roots: list[pathlib.Path] | None = None,
+    done_state: str = "",
+) -> dict[str, Any]:
+    """Capture a lightweight deterministic watermark over `cid` and its active descendants."""
+    subtree_cids: list[str] = [cid]
+    seen_mcids: set[str] = {cid}
+    for d in active_descendants:
+        if d and d not in seen_mcids:
+            seen_mcids.add(d)
+            subtree_cids.append(d)
+
+    cards_map: dict[str, dict[str, Any]] = {}
+    for sd in _collect_candidate_shifts_dirs(shifts_dir, entry=entry):
+        cards_map.update(_load_shift_cards_map(sd))
+
+    roots = list(brain_roots) if brain_roots is not None else _default_brain_roots()
+    member_latest_mtime: dict[str, float | None] = {}
+    member_slots: dict[str, str] = {}
+    member_fps: list[tuple[Any, ...]] = []
+
+    for mcid in subtree_cids:
+        card = cards_map.get(mcid) or {}
+        if mcid == cid and isinstance(entry, dict):
+            member_entry: dict[str, Any] | None = entry
+            member_slot = str(entry.get("slot") or card.get("slot") or "").strip()
+        else:
+            member_entry = card if isinstance(card, dict) else None
+            member_slot = str(card.get("slot") or "").strip()
+        member_slots[mcid] = member_slot
+
+        safe_mcid = _safe_cid(mcid)
+        max_mtime_ns = -1
+
+        # 1. Transcript & sidecar files.
+        tx_candidates: list[pathlib.Path] = list(
+            find_child_transcript_paths(mcid, entry=member_entry, brain_roots=brain_roots)
+        )
+        for root in roots:
+            tx_candidates.append(root / "brain" / safe_mcid / ".system_generated" / "logs" / "transcript.jsonl")
+            tx_candidates.append(root / safe_mcid / ".system_generated" / "logs" / "transcript.jsonl")
+        seen_tx: set[str] = set()
+        tx_fp: list[tuple[str, int, int]] = []
+        for p in tx_candidates:
+            np = os.path.normcase(os.path.abspath(str(p)))
+            if np in seen_tx:
+                continue
+            seen_tx.add(np)
+            try:
+                if not p.is_file():
+                    continue
+                stt = p.stat()
+            except OSError:
+                continue
+            mtime_ns = int(stt.st_mtime_ns)
+            if mtime_ns > max_mtime_ns:
+                max_mtime_ns = mtime_ns
+            tx_fp.append((np, int(stt.st_size), mtime_ns))
+        tx_fp.sort()
+
+        # 2. Steps directory fingerprint.
+        step_names: list[str] = []
+        step_count = 0
+        step_max_mtime_ns = -1
+        seen_step_dirs: set[str] = set()
+        for root in roots:
+            for sdir in (
+                root / "brain" / safe_mcid / ".system_generated" / "steps",
+                root / safe_mcid / ".system_generated" / "steps",
+            ):
+                nsd = os.path.normcase(os.path.abspath(str(sdir)))
+                if nsd in seen_step_dirs or not sdir.is_dir():
+                    continue
+                seen_step_dirs.add(nsd)
+                try:
+                    entries = list(sdir.iterdir())
+                except OSError:
+                    continue
+                for se in entries:
+                    step_count += 1
+                    step_names.append(se.name)
+                    try:
+                        sm = int(se.stat().st_mtime_ns)
+                    except OSError:
+                        continue
+                    if sm > step_max_mtime_ns:
+                        step_max_mtime_ns = sm
+                    if sm > max_mtime_ns:
+                        max_mtime_ns = sm
+        step_names.sort()
+        steps_fp = (step_count, step_max_mtime_ns, stable_hash(",".join(step_names)))
+
+        # 3. Brain/swarm/subagents/tasks/scratch directories (non-recursive 1-level scan).
+        b_count = 0
+        b_size = 0
+        b_max_mtime_ns = -1
+        seen_b_files: set[str] = set()
+        seen_b_dirs: set[str] = set()
+        for root in roots:
+            for base in (root / "brain" / safe_mcid, root / safe_mcid):
+                for bdir in (
+                    base,
+                    base / ".system_generated" / "swarm",
+                    base / ".system_generated" / "subagents",
+                    base / ".system_generated" / "tasks",
+                    base / "scratch",
+                ):
+                    nbd = os.path.normcase(os.path.abspath(str(bdir)))
+                    if nbd in seen_b_dirs or not bdir.is_dir():
+                        continue
+                    seen_b_dirs.add(nbd)
+                    try:
+                        dir_items = list(bdir.iterdir())
+                    except OSError:
+                        continue
+                    for item in dir_items:
+                        nbf = os.path.normcase(os.path.abspath(str(item)))
+                        if nbf in seen_b_files:
+                            continue
+                        try:
+                            if not item.is_file():
+                                continue
+                            stt = item.stat()
+                        except OSError:
+                            continue
+                        seen_b_files.add(nbf)
+                        b_count += 1
+                        b_size += int(stt.st_size)
+                        bm = int(stt.st_mtime_ns)
+                        if bm > b_max_mtime_ns:
+                            b_max_mtime_ns = bm
+                        if bm > max_mtime_ns:
+                            max_mtime_ns = bm
+        brain_fp = (b_count, b_size, b_max_mtime_ns)
+
+        # 4. Member output_dir (direct files only).
+        raw_out_dir = ""
+        if mcid == cid and isinstance(entry, dict):
+            raw_out_dir = str(entry.get("output_dir") or "").strip()
+            if not raw_out_dir:
+                raw_ds = str(entry.get("done_sentinel") or "").strip()
+                if raw_ds:
+                    raw_out_dir = str(pathlib.Path(raw_ds).parent)
+        if not raw_out_dir and isinstance(card, dict):
+            raw_out_dir = str(card.get("output_dir") or "").strip()
+            if not raw_out_dir:
+                raw_ds = str(card.get("done_sentinel") or "").strip()
+                if raw_ds:
+                    raw_out_dir = str(pathlib.Path(raw_ds).parent)
+
+        o_count = 0
+        o_size = 0
+        o_max_mtime_ns = -1
+        if raw_out_dir:
+            out_path = pathlib.Path(raw_out_dir)
+            if out_path.is_dir():
+                try:
+                    out_items = list(out_path.iterdir())
+                except OSError:
+                    out_items = []
+                for oi in out_items:
+                    try:
+                        if not oi.is_file():
+                            continue
+                        stt = oi.stat()
+                    except OSError:
+                        continue
+                    o_count += 1
+                    o_size += int(stt.st_size)
+                    om = int(stt.st_mtime_ns)
+                    if om > o_max_mtime_ns:
+                        o_max_mtime_ns = om
+                    if om > max_mtime_ns:
+                        max_mtime_ns = om
+        out_fp = (o_count, o_size, o_max_mtime_ns)
+
+        member_latest_mtime[mcid] = (max_mtime_ns / 1e9) if max_mtime_ns >= 0 else None
+        member_fps.append((mcid, tuple(tx_fp), steps_fp, brain_fp, out_fp))
+
+    member_fps.sort(key=lambda item: item[0])
+    watermark = (tuple(sorted(active_descendants)), str(done_state or ""), tuple(member_fps))
+    return {
+        "watermark": watermark,
+        "subtree_cids": subtree_cids,
+        "active_descendants": list(active_descendants),
+        "member_latest_mtime": member_latest_mtime,
+        "member_slots": member_slots,
+    }
+
+
 def evaluate_stall_idle(
     slot: str,
     cid: str,
@@ -1839,6 +2347,73 @@ def evaluate_stall_idle(
             "idle_seconds": round(idle_for, 3),
             "stall_seconds": threshold,
             "liveness": dict(liveness) if isinstance(liveness, dict) else {"busy": False},
+        },
+    )
+
+
+def evaluate_stall_subtree(
+    slot: str,
+    cid: str,
+    *,
+    conv_state: str,
+    last_subtree_progress_ts: float,
+    now_ts: float,
+    stall_seconds: float = DEFAULT_SUBTREE_STALL_SECONDS,
+    liveness: dict[str, Any] | None = None,
+    subtree_snapshot: dict[str, Any] | None = None,
+    only_done: bool = False,
+    subtree_bg_task_busy: bool = False,
+) -> dict[str, Any] | None:
+    """Emit a typed `STALL_SUBTREE` event when a busy subtree makes zero progress beyond `stall_seconds`."""
+    if conv_state != "IDLE":
+        return None
+    live = liveness or {}
+    if subtree_bg_task_busy or bool(live.get("background_task_busy")):
+        return None
+    if not (bool(live.get("children_busy")) or bool(live.get("swarm_busy"))):
+        return None
+    idle_age_s = float(now_ts) - float(last_subtree_progress_ts)
+    threshold = max(0.0, float(stall_seconds))
+    if idle_age_s < threshold:
+        return None
+
+    active_desc = list(live.get("active_descendants") or [])
+    snap = subtree_snapshot or {}
+    member_mtimes = dict(snap.get("member_latest_mtime") or {})
+    member_slots = dict(snap.get("member_slots") or {})
+    if active_desc:
+        known = [
+            (float(member_mtimes[d]), -idx, d)
+            for idx, d in enumerate(active_desc)
+            if member_mtimes.get(d) is not None
+        ]
+        offending_cid = min(known)[2] if known else active_desc[-1]
+    else:
+        offending_cid = cid
+    offending_slot = member_slots.get(offending_cid) or (slot if offending_cid == cid else "")
+    subtree_cids = list(snap.get("subtree_cids") or ([cid] + active_desc))
+    liveness_reason = str(live.get("reason") or "")
+
+    return build_supervisor_event(
+        EVENT_STALL_SUBTREE,
+        slot=slot,
+        conversation_id=cid,
+        detail=(
+            f"Subtree stalled for {idle_age_s:.1f}s >= stall_seconds={threshold:.1f}s "
+            f"(offending_cid={offending_cid}, reason={liveness_reason})"
+        ),
+        data={
+            "slot": slot,
+            "conversation_id": cid,
+            "offending_cid": offending_cid,
+            "offending_slot": offending_slot,
+            "last_activity_age_s": round(max(0.0, idle_age_s), 3),
+            "stall_seconds": threshold,
+            "active_descendants": active_desc,
+            "subtree_cids": subtree_cids,
+            "subtree_step_delta": 0,
+            "only_done": bool(only_done),
+            "liveness_reason": liveness_reason,
         },
     )
 
@@ -2410,7 +2985,7 @@ def add_watch_cli_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--only-done", action="store_true", help="Suppress IDLE_NO_DONE early exits and wait until valid DONE.json or --max-wait")
     parser.add_argument("--include-retired", action="store_true", help="Include entries marked retired:true in manifest/registry or shift card")
     parser.add_argument("--max-restarts", type=int, default=0, help="Budgeted one_for_one restart cap per slot (default: 0; e.g. --max-restarts 1)")
-    parser.add_argument("--stall-seconds", type=float, default=DEFAULT_STALL_SECONDS, help="Seconds idle without active descendants before emitting STALL_IDLE")
+    parser.add_argument("--stall-seconds", type=float, default=DEFAULT_STALL_SECONDS, help=f"Seconds idle without active progress before emitting STALL_IDLE or STALL_SUBTREE (default: {DEFAULT_STALL_SECONDS})")
     parser.add_argument("--loop-threshold", type=int, default=DEFAULT_LOOP_THRESHOLD, help="Identical (tool,target_hash,error_hash) repeat count for LOOP_SIGNATURE")
     parser.add_argument("--ring-buffer-size", type=int, default=DEFAULT_RING_BUFFER_SIZE, help="Capacity of per-child tool signature ring buffer")
     parser.add_argument("--events-out", default="", help="Optional JSONL path to persist typed supervisor events")
@@ -2530,7 +3105,9 @@ def cmd_watch(
 
     only_done = bool(getattr(args, "only_done", False))
     swarm_grace = float(getattr(args, "swarm_idle_grace", DEFAULT_SWARM_IDLE_GRACE))
-    stall_seconds = float(getattr(args, "stall_seconds", DEFAULT_STALL_SECONDS))
+    raw_stall_seconds = getattr(args, "stall_seconds", None)
+    stall_seconds = float(DEFAULT_STALL_SECONDS if raw_stall_seconds is None else raw_stall_seconds)
+    subtree_stall_seconds = float(DEFAULT_SUBTREE_STALL_SECONDS if raw_stall_seconds is None else raw_stall_seconds)
     loop_threshold = int(getattr(args, "loop_threshold", DEFAULT_LOOP_THRESHOLD))
     ring_size = int(getattr(args, "ring_buffer_size", DEFAULT_RING_BUFFER_SIZE))
     max_restarts = int(getattr(args, "max_restarts", 0))
@@ -2612,6 +3189,8 @@ def cmd_watch(
         (e["slot"], e["conversation_id"]): 0 for e in entries
     }
     last_progress: dict[tuple[str, str], float] = {}
+    last_subtree_progress: dict[tuple[str, str], float] = {}
+    prev_subtree_watermarks: dict[tuple[str, str], Any] = {}
     emitted_event_keys: set[tuple[str, str, str, str]] = set()
     stall_notified_keys: set[tuple[str, str]] = set()
     stall_recovery_notified_keys: set[tuple[str, str]] = set()
@@ -2693,6 +3272,7 @@ def cmd_watch(
         now_t = _monotonic()
         elapsed = now_t - t0
         parts, newly_settled, finished_count, idle_no_done = [], [], 0, []
+        stalled_subtrees: list[dict[str, Any]] = []
         settled_keys: set[tuple[str, str]] = set()
         dp_by_key: dict[tuple[str, str], pathlib.Path | None] = {}
         done_by_key: dict[tuple[str, str], tuple[bool, str]] = {}
@@ -2837,6 +3417,7 @@ def cmd_watch(
                     cid,
                     shifts_dir,
                     grace_seconds=swarm_grace,
+                    max_task_age_s=max(float(args.max_wait), 3600.0),
                     has_recent_activity_fn=has_recent_activity_fn,
                     active_children_fn=active_children_fn,
                     check_done_fn=done_fn,
@@ -2846,11 +3427,45 @@ def cmd_watch(
 
             swarm_busy = bool(liveness["swarm_busy"])
             children_busy = bool(liveness["children_busy"])
-            if st == "RUNNING" or swarm_busy or children_busy:
+            background_task_busy = bool(liveness.get("background_task_busy"))
+            subtree_bg_task_busy = background_task_busy
+            if st == "IDLE" and not subtree_bg_task_busy and liveness.get("active_descendants"):
+                desc_cards_map = _load_shift_cards_map(shifts_dir)
+                for dcid in liveness["active_descendants"]:
+                    if detect_active_background_tasks(
+                        dcid,
+                        brain_roots=brain_roots,
+                        active_window_s=swarm_grace,
+                        max_task_age_s=max(float(args.max_wait), 3600.0),
+                        entry=desc_cards_map.get(dcid),
+                    )[0]:
+                        subtree_bg_task_busy = True
+                        break
+
+            subtree_snap: dict[str, Any] | None = None
+            if st == "IDLE" and (children_busy or swarm_busy):
+                subtree_snap = snapshot_subtree_progress(
+                    cid,
+                    list(liveness.get("active_descendants") or []),
+                    entry=e,
+                    shifts_dir=shifts_dir,
+                    brain_roots=brain_roots,
+                    done_state=done_state,
+                )
+
+            if st == "RUNNING" or subtree_bg_task_busy:
+                last_progress[key] = now_t
+                last_subtree_progress[key] = now_t
                 if st == "RUNNING":
                     seen_running[key] = True
                 idle_streaks[key] = 0
-                last_progress[key] = now_t
+            elif st == "IDLE" and (children_busy or swarm_busy):
+                idle_streaks[key] = 0
+                cur_wm = subtree_snap["watermark"] if subtree_snap is not None else None
+                if key not in prev_subtree_watermarks or prev_subtree_watermarks[key] != cur_wm:
+                    prev_subtree_watermarks[key] = cur_wm
+                    last_subtree_progress[key] = now_t
+                    last_progress[key] = now_t
             elif st == "IDLE" and (seen_running[key] or elapsed >= 20.0):
                 idle_streaks[key] += 1
 
@@ -2935,9 +3550,24 @@ def cmd_watch(
                 else:
                     stall_notified_keys.discard(key)
 
+                subtree_stall_evt = evaluate_stall_subtree(
+                    slot,
+                    cid,
+                    conv_state=st,
+                    last_subtree_progress_ts=last_subtree_progress.get(key, now_t),
+                    now_ts=now_t,
+                    stall_seconds=subtree_stall_seconds,
+                    liveness=liveness,
+                    subtree_snapshot=subtree_snap,
+                    only_done=only_done,
+                    subtree_bg_task_busy=subtree_bg_task_busy,
+                )
+                if subtree_stall_evt is not None:
+                    stalled_subtrees.append(subtree_stall_evt)
+
                 unread_wakes = inbox_index.get(cid) or []
                 idle_for_s = now_t - last_progress.get(key, t0)
-                if st == "IDLE" and idle_for_s >= stall_seconds and (children_busy or unread_wakes):
+                if st == "IDLE" and idle_for_s >= stall_seconds and (children_busy or unread_wakes) and subtree_stall_evt is None:
                     if key not in stall_recovery_notified_keys:
                         stall_recovery_notified_keys.add(key)
                         rec_evt = build_supervisor_event(
@@ -3022,6 +3652,8 @@ def cmd_watch(
                             seen_running.pop(old_key, None)
                             idle_streaks.pop(old_key, None)
                             last_progress.pop(old_key, None)
+                            last_subtree_progress.pop(old_key, None)
+                            prev_subtree_watermarks.pop(old_key, None)
                             restarted_tx_watermarks.pop(old_key, None)
                             cid = e["conversation_id"]
                             key = (slot, cid)
@@ -3074,6 +3706,8 @@ def cmd_watch(
             else:
                 if done_state == "STALE_DONE" or done_state.startswith("INVALID_DONE"):
                     tag = done_state
+                elif background_task_busy:
+                    tag = "bg_task_active"
                 elif swarm_busy:
                     tag = "swarm_active"
                 elif children_busy:
@@ -3153,6 +3787,21 @@ def cmd_watch(
             )
             print(f"[TIMEOUT] Reached max_wait={args.max_wait}s ({finished_count}/{len(entries)} settled)", flush=True)
             return 2
+        if stalled_subtrees:
+            for sevt in stalled_subtrees:
+                _emit(sevt)
+                print(f"[STALL_SUBTREE] {json.dumps(sevt['data'], sort_keys=True)}", flush=True)
+                record_supervisor_outcome(
+                    cal_store,
+                    evaluator_id=f"org_bus_supervisor:{sevt['slot'] or sevt['conversation_id']}",
+                    raw_output=EVENT_STALL_SUBTREE,
+                    confidence=0.95,
+                    outcome=OutcomeLabel.TP,
+                    metadata=dict(sevt["data"]),
+                )
+            _persist_watch_status("stalled")
+            print(f"[WAKE_STALL_SUBTREE] {json.dumps([s['data'] for s in stalled_subtrees], sort_keys=True)}", flush=True)
+            return 4
         if heartbeat_sec > 0.0 and (now_t - last_heartbeat_ts) >= heartbeat_sec:
             hb_elapsed = now_t - t0
             print(f"[HEARTBEAT] elapsed={hb_elapsed:.1f}s watching={len(entries)}", flush=True)

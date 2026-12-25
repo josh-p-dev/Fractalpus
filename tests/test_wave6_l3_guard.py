@@ -348,7 +348,7 @@ class TestL2SidecarTrackerAndModes:
         msg = _extract_system_message(rem)
         assert msg == (
             "[FRACTAL-TOPOLOGY GUARD] L2 | GREEN | "
-            ">=4 files: launch-one --level L3 | 1-3 files: launch-sniper --sniper-file <f>"
+            ">=11 files: launch-one --level L3 | 1-10 files: launch-sniper --sniper-file <f>"
         )
         assert "\n" not in msg
 

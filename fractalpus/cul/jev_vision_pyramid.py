@@ -49,6 +49,10 @@ ALLOWED_CAPTURE_PROVENANCES: frozenset[str] = frozenset(
     {"isolated_hdesk_hwnd", "sandbox_browser_tab", "repo_static_asset"}
 )
 DEFAULT_WIRE_JPEG_QUALITY: int = 80
+BORDERLINE_CONF_LOW: float = 0.45
+BORDERLINE_CONF_HIGH: float = 0.75
+DEFAULT_RECURSIVE_ZOOM_LEVELS: int = 2
+DEFAULT_CANDIDATE_JUDGE_K: int = 3
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
 
@@ -85,6 +89,11 @@ class VisualMatch:
     tile_id: str
     severity: str | None = None
     label: str | None = None
+    roi_norm_milli: tuple[int, int, int, int] | None = None
+    zoom_level: int = 0
+    judge_score: float | None = None
+    judge_method: str | None = None
+    candidate_count: int = 1
 
 
 @dataclass(frozen=True)
@@ -658,6 +667,241 @@ def compute_iou(
     return inter / union
 
 
+def normalize_roi_milli(
+    bbox_px: tuple[int, int, int, int],
+    frame_size: tuple[int, int],
+    *,
+    dpi_scale: float = 1.0,
+) -> tuple[int, int, int, int]:
+    """Project pixel bbox ``(x, y, w, h)`` to DPI-independent ``(x0, y0, x1, y1)`` in ``0..1000``.
+
+    Both ``bbox_px`` and ``frame_size`` should be in the same pixel space (e.g. physical
+    pixels at ``dpi_scale``). When ``dpi_scale`` differs from ``1.0``, the scale ratio
+    cancels out cleanly so equivalent UI controls at 100%/125%/150%/200% Windows DPI
+    yield identical ``roi_norm_milli`` coordinates.
+    """
+    fw, fh = int(frame_size[0]), int(frame_size[1])
+    if fw <= 0 or fh <= 0:
+        return (0, 0, 0, 0)
+    scale = float(dpi_scale) if dpi_scale and dpi_scale > 0 else 1.0
+    x, y, w, h = bbox_px
+    eff_fw = fw / scale
+    eff_fh = fh / scale
+    lx0 = float(x) / scale
+    ly0 = float(y) / scale
+    lx1 = float(x + w) / scale
+    ly1 = float(y + h) / scale
+    x0_m = max(0, min(1000, int(round((lx0 / eff_fw) * 1000.0))))
+    y0_m = max(0, min(1000, int(round((ly0 / eff_fh) * 1000.0))))
+    x1_m = max(x0_m, min(1000, int(round((lx1 / eff_fw) * 1000.0))))
+    y1_m = max(y0_m, min(1000, int(round((ly1 / eff_fh) * 1000.0))))
+    return (x0_m, y0_m, x1_m, y1_m)
+
+
+def denormalize_roi_milli(
+    roi_norm_milli: tuple[int, int, int, int],
+    frame_size: tuple[int, int],
+) -> tuple[int, int, int, int]:
+    """Convert ``(x0, y0, x1, y1)`` milliratio coords back to ``(x, y, w, h)`` pixels."""
+    fw, fh = int(frame_size[0]), int(frame_size[1])
+    if fw <= 0 or fh <= 0:
+        return (0, 0, 0, 0)
+    x0_m, y0_m, x1_m, y1_m = roi_norm_milli
+    x0 = max(0, min(fw - 1, int(round((x0_m / 1000.0) * fw))))
+    y0 = max(0, min(fh - 1, int(round((y0_m / 1000.0) * fh))))
+    x1 = max(x0 + 1, min(fw, int(round((x1_m / 1000.0) * fw))))
+    y1 = max(y0 + 1, min(fh, int(round((y1_m / 1000.0) * fh))))
+    return (x0, y0, x1 - x0, y1 - y0)
+
+
+def scale_bbox_for_dpi(
+    bbox_px: tuple[int, int, int, int],
+    src_dpi_scale: float,
+    dst_dpi_scale: float,
+) -> tuple[int, int, int, int]:
+    """Convert ``(x, y, w, h)`` pixel bbox from ``src_dpi_scale`` to ``dst_dpi_scale``."""
+    src = float(src_dpi_scale) if src_dpi_scale and src_dpi_scale > 0 else 1.0
+    dst = float(dst_dpi_scale) if dst_dpi_scale and dst_dpi_scale > 0 else 1.0
+    ratio = dst / src
+    x, y, w, h = bbox_px
+    nx = int(round(x * ratio))
+    ny = int(round(y * ratio))
+    nw = max(1, int(round(w * ratio)))
+    nh = max(1, int(round(h * ratio)))
+    return (nx, ny, nw, nh)
+
+
+def compute_zoom_crop_bbox(
+    bbox_px: tuple[int, int, int, int],
+    frame_size: tuple[int, int],
+    *,
+    pad_ratio: float = 0.65,
+    min_side: int = 32,
+    parent_crop_bbox: tuple[int, int, int, int] | None = None,
+) -> tuple[int, int, int, int]:
+    """Compute a tight ScreenSeekeR crop window centered on ``bbox_px``.
+
+    Expands ``bbox_px`` by ``pad_ratio`` on each side for local context while
+    staying strictly within ``frame_size`` (and ``parent_crop_bbox`` if given).
+    """
+    fw, fh = max(1, int(frame_size[0])), max(1, int(frame_size[1]))
+    x, y, w, h = bbox_px
+    cx = x + w / 2.0
+    cy = y + h / 2.0
+    pad = max(0.15, float(pad_ratio))
+    target_w = max(int(min_side), int(round(w * (1.0 + 2.0 * pad))))
+    target_h = max(int(min_side), int(round(h * (1.0 + 2.0 * pad))))
+
+    if parent_crop_bbox is not None:
+        px, py, pw, ph = parent_crop_bbox
+        min_x, min_y = max(0, px), max(0, py)
+        max_x, max_y = min(fw, px + pw), min(fh, py + ph)
+        avail_w = max(1, max_x - min_x)
+        avail_h = max(1, max_y - min_y)
+        # Ensure recursive zoom actually narrows when possible.
+        if avail_w > int(min_side) and target_w >= avail_w:
+            target_w = max(int(min_side), int(round(avail_w * 0.72)))
+        if avail_h > int(min_side) and target_h >= avail_h:
+            target_h = max(int(min_side), int(round(avail_h * 0.72)))
+        target_w = min(target_w, avail_w)
+        target_h = min(target_h, avail_h)
+    else:
+        min_x, min_y, max_x, max_y = 0, 0, fw, fh
+        target_w = min(target_w, fw)
+        target_h = min(target_h, fh)
+
+    x0 = int(round(cx - target_w / 2.0))
+    y0 = int(round(cy - target_h / 2.0))
+    x0 = max(min_x, min(max_x - target_w, x0))
+    y0 = max(min_y, min(max_y - target_h, y0))
+    return (x0, y0, max(1, target_w), max(1, target_h))
+
+
+def is_borderline_confidence(
+    confidence: float,
+    *,
+    low: float = BORDERLINE_CONF_LOW,
+    high: float = BORDERLINE_CONF_HIGH,
+) -> bool:
+    """Return True when ``confidence`` sits in the ScreenSeekeR crop-zoom band."""
+    return float(low) <= float(confidence) <= float(high)
+
+
+def score_proposal_local(
+    proposal: VisualMatch,
+    *,
+    rgb: bytes | None = None,
+    frame_size: tuple[int, int] | None = None,
+) -> float:
+    """Deterministic local visual/structural verification scorer for GTA1 candidate judging."""
+    base = 0.50 * max(0.0, min(1.0, proposal.confidence)) + 0.30 * max(0.0, min(1.0, proposal.noul))
+    zoom_bonus = min(0.08, 0.04 * max(0, int(proposal.zoom_level)))
+    struct_score = 0.5
+    if rgb is not None and frame_size is not None:
+        fw, fh = frame_size
+        x, y, w, h = proposal.bbox_px
+        x0 = max(0, min(fw - 1, int(x)))
+        y0 = max(0, min(fh - 1, int(y)))
+        x1 = max(x0 + 1, min(fw, int(x + w)))
+        y1 = max(y0 + 1, min(fh, int(y + h)))
+        stride = fw * 3
+        min_luma = 255
+        max_luma = 0
+        edge_hits = 0
+        samples = 0
+        step_x = max(1, (x1 - x0) // 16)
+        step_y = max(1, (y1 - y0) // 16)
+        for py in range(y0, y1, step_y):
+            row_off = py * stride
+            prev_luma: int | None = None
+            for px in range(x0, x1, step_x):
+                idx = row_off + px * 3
+                luma = (77 * rgb[idx] + 150 * rgb[idx + 1] + 29 * rgb[idx + 2]) >> 8
+                if luma < min_luma:
+                    min_luma = luma
+                if luma > max_luma:
+                    max_luma = luma
+                if prev_luma is not None and abs(luma - prev_luma) >= 24:
+                    edge_hits += 1
+                prev_luma = luma
+                samples += 1
+        if samples > 0:
+            contrast = (max_luma - min_luma) / 255.0
+            edge_density = min(1.0, edge_hits / samples)
+            struct_score = 0.65 * contrast + 0.35 * edge_density
+    return round(min(1.0, base + zoom_bonus + 0.12 * struct_score), 6)
+
+
+def generate_candidate_proposals(
+    matches: Sequence[VisualMatch],
+    *,
+    frame_size: tuple[int, int],
+    k: int = DEFAULT_CANDIDATE_JUDGE_K,
+    jitter_px: int = 2,
+    nms_iou_threshold: float = 0.50,
+    dpi_scale: float = 1.0,
+) -> list[VisualMatch]:
+    """Generate up to ``K`` deduplicated candidate proposals (top-K + bounded jitter)."""
+    target_k = max(1, int(k))
+    ordered = nms_matches(matches, iou_threshold=nms_iou_threshold)
+    if not ordered:
+        return []
+    proposals: list[VisualMatch] = []
+    for m in ordered[:target_k]:
+        roi = m.roi_norm_milli or normalize_roi_milli(m.bbox_px, frame_size, dpi_scale=dpi_scale)
+        proposals.append(
+            VisualMatch(
+                query=m.query,
+                bbox_px=m.bbox_px,
+                bbox_norm=m.bbox_norm,
+                confidence=m.confidence,
+                noul=m.noul,
+                tile_id=m.tile_id,
+                severity=m.severity,
+                label=m.label,
+                roi_norm_milli=roi,
+                zoom_level=m.zoom_level,
+                judge_score=m.judge_score,
+                judge_method=m.judge_method,
+                candidate_count=m.candidate_count,
+            )
+        )
+    if len(proposals) < target_k and jitter_px > 0:
+        fw, fh = max(1, int(frame_size[0])), max(1, int(frame_size[1]))
+        seed = proposals[0]
+        sx, sy, sw, sh = seed.bbox_px
+        offsets = ((jitter_px, 0), (-jitter_px, 0), (0, jitter_px), (0, -jitter_px))
+        for jidx, (dx, dy) in enumerate(offsets):
+            if len(proposals) >= target_k:
+                break
+            jx = max(0, min(fw - max(1, sw), sx + dx))
+            jy = max(0, min(fh - max(1, sh), sy + dy))
+            if (jx, jy) == (sx, sy):
+                continue
+            jbox = (jx, jy, sw, sh)
+            jnorm = (
+                max(0.0, min(1.0, jy / fh)),
+                max(0.0, min(1.0, (jy + sh) / fh)),
+                max(0.0, min(1.0, jx / fw)),
+                max(0.0, min(1.0, (jx + sw) / fw)),
+            )
+            proposals.append(
+                VisualMatch(
+                    query=seed.query,
+                    bbox_px=jbox,
+                    bbox_norm=jnorm,
+                    confidence=max(0.0, round(seed.confidence - 0.02 * (jidx + 1), 6)),
+                    noul=seed.noul,
+                    tile_id=f"{seed.tile_id}_j{jidx}",
+                    severity=seed.severity,
+                    label=seed.label,
+                    roi_norm_milli=normalize_roi_milli(jbox, frame_size, dpi_scale=dpi_scale),
+                    zoom_level=seed.zoom_level,
+                )
+            )
+    return proposals[:target_k]
+
+
 def nms_matches(
     matches: Sequence[VisualMatch],
     iou_threshold: float = 0.50,
@@ -1019,6 +1263,13 @@ class JevVisualPyramid:
         mask_rects: Sequence[Any] | None = None,
         wire_format: str | None = None,
         jpeg_quality: int = DEFAULT_WIRE_JPEG_QUALITY,
+        borderline_conf_low: float = BORDERLINE_CONF_LOW,
+        borderline_conf_high: float = BORDERLINE_CONF_HIGH,
+        recursive_zoom_levels: int = DEFAULT_RECURSIVE_ZOOM_LEVELS,
+        zoom_pad_ratio: float = 0.65,
+        candidate_judge_k: int = DEFAULT_CANDIDATE_JUDGE_K,
+        enable_candidate_judge: bool = True,
+        dpi_scale: float = 1.0,
     ) -> None:
         self.model = model
         self.base_url = base_url
@@ -1043,6 +1294,13 @@ class JevVisualPyramid:
         self.mask_rects = mask_rects
         self.wire_format = wire_format
         self.jpeg_quality = max(1, min(95, int(jpeg_quality)))
+        self.borderline_conf_low = float(borderline_conf_low)
+        self.borderline_conf_high = float(borderline_conf_high)
+        self.recursive_zoom_levels = max(0, int(recursive_zoom_levels))
+        self.zoom_pad_ratio = max(0.15, float(zoom_pad_ratio))
+        self.candidate_judge_k = max(1, int(candidate_judge_k))
+        self.enable_candidate_judge = bool(enable_candidate_judge)
+        self.dpi_scale = float(dpi_scale) if dpi_scale and dpi_scale > 0 else 1.0
 
     def _check_kill_switch(self) -> None:
         if self._kill_switch_fn is not None and bool(self._kill_switch_fn()):
@@ -1346,7 +1604,7 @@ class JevVisualPyramid:
                     cost_usd_est=0.0,
                 )
 
-        width, height, _rgb = load_png_rgb(raw_png, force_stdlib=force_stdlib)
+        width, height, rgb_full = load_png_rgb(raw_png, force_stdlib=force_stdlib)
         grid = coarse_grid if coarse_grid is not None else self.coarse_grid
         raw_tiles = generate_overlapping_tiles(width, height, grid=grid, overlap_ratio=self.overlap_ratio)
         all_tiles = [_TileSpec(*t) for t in raw_tiles]
@@ -1772,6 +2030,165 @@ class JevVisualPyramid:
             )
             severity = box_dict.get("severity")
             label = box_dict.get("label")
+            zoom_level_used = 0
+            cur_parent_crop = (t.x, t.y, t.w, t.h)
+
+            # ScreenSeekeR 2-level recursive crop-zoom for borderline detections (0.45..0.75)
+            for zlevel in range(1, self.recursive_zoom_levels + 1):
+                if not is_borderline_confidence(
+                    box_conf,
+                    low=self.borderline_conf_low,
+                    high=self.borderline_conf_high,
+                ):
+                    break
+                reason = self._check_budget(
+                    active_budget,
+                    requests_made=requests_made,
+                    tiles_processed=tiles_processed,
+                    estimated_cost_usd=estimated_cost_usd,
+                    start_time=start_time,
+                    next_requests=1,
+                    next_tiles=1,
+                    next_image_sizes=[(max(32, bbox_px[2]), max(32, bbox_px[3]))],
+                    next_text_tokens=math.ceil(len(query) / 3.0) + 320,
+                )
+                if reason is not None:
+                    break
+
+                rcrop_box = compute_zoom_crop_bbox(
+                    bbox_px,
+                    (width, height),
+                    pad_ratio=self.zoom_pad_ratio,
+                    min_side=32,
+                    parent_crop_bbox=cur_parent_crop,
+                )
+                rcx, rcy, rcw, rch = rcrop_box
+                rcrop_raw = crop_png_bytes(raw_png, rcrop_box, force_stdlib=force_stdlib)
+                if self.min_tile_side > 0:
+                    rcrop_bytes, rpw, rph = pad_png_min_size(
+                        rcrop_raw,
+                        min_side=self.min_tile_side,
+                        force_stdlib=force_stdlib,
+                    )
+                else:
+                    rcrop_bytes, rpw, rph = rcrop_raw, rcw, rch
+
+                r_asset_key = f"zoom_l{zlevel}_{t.tile_id}"
+                r_asset_dict, r_wire_bytes = _encode_asset(
+                    rcrop_bytes,
+                    wire_format=active_wire_format,
+                    jpeg_quality=active_jpeg_quality,
+                    force_stdlib=force_stdlib,
+                )
+                r_digest_entry: dict[str, Any] = {
+                    "path_or_label": r_asset_key,
+                    "sha256": hashlib.sha256(r_wire_bytes).hexdigest(),
+                    "width_px": rpw,
+                    "height_px": rph,
+                    "bytes": len(r_wire_bytes),
+                    "padded_from_px": [rcw, rch] if (rpw != rcw or rph != rch) else None,
+                    "tile_bbox_px": [rcx, rcy, rcw, rch],
+                    "zoom_level": zlevel,
+                }
+                if r_wire_bytes != rcrop_bytes:
+                    r_digest_entry["raw_sha256"] = hashlib.sha256(rcrop_bytes).hexdigest()
+                image_digests.append(r_digest_entry)
+
+                r_box_key = f"box_l{zlevel}_{t.tile_id}"
+                r_noul_key = f"confirm_l{zlevel}_{t.tile_id}"
+                r_questions = [
+                    {
+                        "id": r_box_key,
+                        "type": "box",
+                        "instructions": (
+                            f"Tightly localize the visual defect matching: {query} in zoomed image {r_asset_key}."
+                            if mode == "defect"
+                            else f"Tightly localize the bounding box for: {query} in zoomed image {r_asset_key}."
+                        ),
+                    },
+                    {
+                        "id": r_noul_key,
+                        "type": "noul",
+                        "instructions": (
+                            f"Is the visual defect '{query}' confirmed in zoomed image {r_asset_key}?"
+                            if mode == "defect"
+                            else f"Is '{query}' confirmed in zoomed image {r_asset_key}?"
+                        ),
+                    },
+                ]
+                r_state = {
+                    "description": f"Recursive zoom level {zlevel} refinement for: {query}",
+                    "image": r_asset_key,
+                    "zoom_level": zlevel,
+                }
+                remaining_s = max(0.001, active_budget.max_seconds - (time.monotonic() - start_time))
+                r_resp = self._call_ask_pack(
+                    r_state,
+                    r_questions,
+                    {r_asset_key: r_asset_dict},
+                    timeout_s=remaining_s,
+                    caller_scope=caller_scope,
+                    parent_event_id=parent_event_id,
+                    conversation_id=conversation_id,
+                    capture_provenance=active_provenance,
+                )
+                requests_made += 1
+                tiles_processed += 1
+                self._check_kill_switch()
+                r_answers, r_m_name = self._extract_answers_and_model(r_resp)
+                if r_m_name is not None:
+                    answered_model = r_m_name
+                _record_call(f"zoom_l{zlevel}", r_resp, r_m_name, [r_asset_key])
+
+                r_noul = _extract_noul(r_answers.get(r_noul_key))
+                r_box_dict = _extract_box_dict(r_answers.get(r_box_key))
+                if r_box_dict is None or (r_noul is not None and r_noul < self.confirm_threshold):
+                    break
+                r_raw_conf = r_box_dict.get("confidence")
+                r_conf = (
+                    max(0.0, min(1.0, float(r_raw_conf)))
+                    if isinstance(r_raw_conf, (int, float)) and not isinstance(r_raw_conf, bool)
+                    else (r_noul if r_noul is not None else box_conf)
+                )
+                if r_conf < self.min_box_confidence:
+                    break
+                r_top = max(0.0, min(1.0, float(r_box_dict["top"])))
+                r_bot = max(0.0, min(1.0, float(r_box_dict["bottom"])))
+                r_left = max(0.0, min(1.0, float(r_box_dict["left"])))
+                r_right = max(0.0, min(1.0, float(r_box_dict["right"])))
+                if r_bot < r_top:
+                    r_top, r_bot = r_bot, r_top
+                if r_right < r_left:
+                    r_left, r_right = r_right, r_left
+                nx0 = max(max(0, rcx), int(round(rcx + r_left * rpw)))
+                ny0 = max(max(0, rcy), int(round(rcy + r_top * rph)))
+                nx1 = min(min(width, rcx + rcw), int(round(rcx + r_right * rpw)))
+                ny1 = min(min(height, rcy + rch), int(round(rcy + r_bot * rph)))
+                if nx1 <= nx0 or ny1 <= ny0:
+                    break
+                if r_conf >= box_conf or (r_noul is not None and r_noul > confirm_noul):
+                    bbox_px = (nx0, ny0, nx1 - nx0, ny1 - ny0)
+                    bbox_norm = (
+                        max(0.0, min(1.0, ny0 / height)),
+                        max(0.0, min(1.0, ny1 / height)),
+                        max(0.0, min(1.0, nx0 / width)),
+                        max(0.0, min(1.0, nx1 / width)),
+                    )
+                    box_conf = r_conf
+                    if r_noul is not None:
+                        confirm_noul = r_noul
+                    if r_box_dict.get("severity") is not None:
+                        severity = r_box_dict.get("severity")
+                    if r_box_dict.get("label") is not None:
+                        label = r_box_dict.get("label")
+                    zoom_level_used = zlevel
+                    cur_parent_crop = rcrop_box
+                else:
+                    break
+
+            roi_milli = normalize_roi_milli(
+                bbox_px, (width, height), dpi_scale=self.dpi_scale
+            )
             raw_matches.append(
                 VisualMatch(
                     query=query,
@@ -1782,6 +2199,8 @@ class JevVisualPyramid:
                     tile_id=t.tile_id,
                     severity=str(severity) if severity is not None else None,
                     label=str(label) if label is not None else None,
+                    roi_norm_milli=roi_milli,
+                    zoom_level=zoom_level_used,
                 )
             )
 
@@ -1805,6 +2224,130 @@ class JevVisualPyramid:
             )
 
         final_matches = nms_matches(raw_matches, iou_threshold=self.nms_iou_threshold)
+
+        # GTA1-style K-candidate test-time verification judge
+        if self.enable_candidate_judge and final_matches and len(final_matches) > 1:
+            proposals = generate_candidate_proposals(
+                final_matches,
+                frame_size=(width, height),
+                k=self.candidate_judge_k,
+                dpi_scale=self.dpi_scale,
+            )
+            scored: list[tuple[float, VisualMatch]] = []
+            for p in proposals:
+                j_score = score_proposal_local(p, rgb=rgb_full, frame_size=(width, height))
+                scored.append((j_score, p))
+            judge_method = "local_deterministic"
+            judge_budget_ok = (
+                self._check_budget(
+                    active_budget,
+                    requests_made=requests_made,
+                    tiles_processed=tiles_processed,
+                    estimated_cost_usd=estimated_cost_usd,
+                    start_time=start_time,
+                    next_requests=1,
+                    next_tiles=len(proposals),
+                    next_image_sizes=[(max(32, p.bbox_px[2]), max(32, p.bbox_px[3])) for p in proposals],
+                    next_text_tokens=math.ceil(len(query) / 3.0) + 200,
+                )
+                is None
+            )
+            if judge_budget_ok and self._ask_pack_fn is not _lazy_default_ask_pack:
+                j_assets: dict[str, dict[str, str]] = {}
+                j_options: list[str] = []
+                for idx, p in enumerate(proposals):
+                    j_key = f"cand_{idx}"
+                    j_crop_box = compute_zoom_crop_bbox(p.bbox_px, (width, height), pad_ratio=0.35, min_side=32)
+                    j_crop = crop_png_bytes(raw_png, j_crop_box, force_stdlib=force_stdlib)
+                    if self.min_tile_side > 0:
+                        j_crop, _, _ = pad_png_min_size(j_crop, min_side=self.min_tile_side, force_stdlib=force_stdlib)
+                    j_dict, _j_wire = _encode_asset(
+                        j_crop,
+                        wire_format=active_wire_format,
+                        jpeg_quality=active_jpeg_quality,
+                        force_stdlib=force_stdlib,
+                    )
+                    j_assets[j_key] = j_dict
+                    j_options.append(j_key)
+                j_state = {
+                    "description": f"GTA1 K={len(proposals)} candidate verification judge for: {query}",
+                    "candidates": [
+                        {
+                            "id": f"cand_{idx}",
+                            "bbox_px": list(p.bbox_px),
+                            "roi_norm_milli": list(p.roi_norm_milli or (0, 0, 0, 0)),
+                            "confidence": p.confidence,
+                            "zoom_level": p.zoom_level,
+                        }
+                        for idx, p in enumerate(proposals)
+                    ],
+                }
+                j_questions = [
+                    {
+                        "id": "gta1_winner",
+                        "type": "choice",
+                        "options": j_options,
+                        "instructions": f"Select the highest-precision candidate crop matching: {query}.",
+                    }
+                ]
+                remaining_s = max(0.001, active_budget.max_seconds - (time.monotonic() - start_time))
+                j_resp = self._call_ask_pack(
+                    j_state,
+                    j_questions,
+                    j_assets,
+                    timeout_s=remaining_s,
+                    caller_scope=caller_scope,
+                    parent_event_id=parent_event_id,
+                    conversation_id=conversation_id,
+                    capture_provenance=active_provenance,
+                )
+                requests_made += 1
+                self._check_kill_switch()
+                j_answers, j_m_name = self._extract_answers_and_model(j_resp)
+                if j_m_name is not None:
+                    answered_model = j_m_name
+                _record_call("gta1_judge", j_resp, j_m_name, list(j_assets.keys()))
+                raw_winner = j_answers.get("gta1_winner")
+                winner_id = (
+                    raw_winner.get("choice") or raw_winner.get("answer")
+                    if isinstance(raw_winner, dict)
+                    else (str(raw_winner) if raw_winner is not None else None)
+                )
+                if winner_id in j_options:
+                    w_idx = j_options.index(winner_id)
+                    scored = [
+                        (min(1.0, s + (0.25 if idx == w_idx else 0.0)), p)
+                        for idx, (s, p) in enumerate(scored)
+                    ]
+                    judge_method = "hosted_jev"
+
+            scored.sort(key=lambda pair: (-pair[0], -pair[1].confidence, -pair[1].noul, pair[1].tile_id))
+            judged_matches: list[VisualMatch] = []
+            seen_ids: set[tuple[str, tuple[int, int, int, int]]] = set()
+            for j_score, p in scored:
+                seen_ids.add((p.tile_id, p.bbox_px))
+                judged_matches.append(
+                    VisualMatch(
+                        query=p.query,
+                        bbox_px=p.bbox_px,
+                        bbox_norm=p.bbox_norm,
+                        confidence=p.confidence,
+                        noul=p.noul,
+                        tile_id=p.tile_id,
+                        severity=p.severity,
+                        label=p.label,
+                        roi_norm_milli=p.roi_norm_milli,
+                        zoom_level=p.zoom_level,
+                        judge_score=round(j_score, 6),
+                        judge_method=judge_method,
+                        candidate_count=len(proposals),
+                    )
+                )
+            for m in final_matches:
+                if (m.tile_id, m.bbox_px) not in seen_ids:
+                    judged_matches.append(m)
+            final_matches = judged_matches
+
         abstained = len(final_matches) == 0
         abstain_reason = None if not abstained else (last_abstain_reason or "no_confirmed_matches")
 
@@ -1828,6 +2371,8 @@ class JevVisualPyramid:
                 "source": "jev_visual_pyramid",
                 "bbox_px": list(top_match.bbox_px),
                 "bbox_norm": list(top_match.bbox_norm),
+                "roi_norm_milli": list(top_match.roi_norm_milli) if top_match.roi_norm_milli else None,
+                "zoom_level": top_match.zoom_level,
                 "tile_id": top_match.tile_id,
             }
             element_store.upsert(
@@ -2246,6 +2791,10 @@ __all__ = [
     "DEFAULT_OUTPUT_USD_PER_MTOK",
     "ALLOWED_CAPTURE_PROVENANCES",
     "DEFAULT_WIRE_JPEG_QUALITY",
+    "BORDERLINE_CONF_LOW",
+    "BORDERLINE_CONF_HIGH",
+    "DEFAULT_RECURSIVE_ZOOM_LEVELS",
+    "DEFAULT_CANDIDATE_JUDGE_K",
     "VisionSearchBudget",
     "VisualMatch",
     "VisualPyramidResult",
@@ -2256,6 +2805,13 @@ __all__ = [
     "should_short_circuit_frames",
     "compute_iou",
     "nms_matches",
+    "normalize_roi_milli",
+    "denormalize_roi_milli",
+    "scale_bbox_for_dpi",
+    "compute_zoom_crop_bbox",
+    "is_borderline_confidence",
+    "score_proposal_local",
+    "generate_candidate_proposals",
     "load_png_rgb",
     "crop_png_bytes",
     "pad_png_min_size",

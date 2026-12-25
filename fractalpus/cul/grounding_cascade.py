@@ -31,10 +31,18 @@ from fractalpus.budget.ledger import (
     estimate_hosted_jev_cost_usd,
 )
 from fractalpus.cul.jev_vision_pyramid import (
+    BORDERLINE_CONF_HIGH,
+    BORDERLINE_CONF_LOW,
+    DEFAULT_CANDIDATE_JUDGE_K,
+    DEFAULT_RECURSIVE_ZOOM_LEVELS,
     DEFAULT_WIRE_JPEG_QUALITY,
     JevVisualPyramid,
+    compute_zoom_crop_bbox,
+    crop_png_bytes,
     encode_png_rgb,
+    is_borderline_confidence,
     load_png_rgb,
+    normalize_roi_milli,
     redact_png_regions,
 )
 
@@ -57,11 +65,14 @@ __all__ = [
     "AXNode",
     "GroundingTarget",
     "VisualRegionCandidate",
+    "CandidateProposal",
     "GroundingReceipt",
     "decode_image_rgb",
     "redact_sensitive_regions",
     "resolve_tier0_axtree",
     "parse_dense_ui_regions",
+    "generate_k_candidate_proposals",
+    "judge_k_candidates",
     "resolve_tier1_visual_local",
     "resolve_tier2_hosted_jev",
     "TieredGroundingCascade",
@@ -100,6 +111,9 @@ class GroundingTarget:
     relative_anchor: tuple[float, float] | None = None
     visual_hint: str = ""
     sensitive_regions: tuple[tuple[int, int, int, int], ...] = ()
+    dpi_scale: float = 1.0
+    frame_size: tuple[int, int] | None = None
+    roi_norm_milli: tuple[int, int, int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -114,6 +128,21 @@ class VisualRegionCandidate:
     edge_density: float
     relative_pos: tuple[float, float]
     kind_hint: str
+
+
+@dataclass(frozen=True)
+class CandidateProposal:
+    """GTA1-style candidate grounding proposal with DPI-normalized coordinates."""
+
+    proposal_id: str
+    bbox: tuple[int, int, int, int]
+    center: tuple[int, int]
+    roi_norm_milli: tuple[int, int, int, int]
+    score: float
+    dhash_64: int | None = None
+    contrast_score: float = 0.0
+    edge_density: float = 0.0
+    source: str = "cv_topk"
 
 
 @dataclass(frozen=True)
@@ -133,6 +162,12 @@ class GroundingReceipt:
     model_id: str | None = None
     redacted_regions_count: int = 0
     candidate_count: int = 0
+    roi_norm_milli: tuple[int, int, int, int] | None = None
+    zoom_level: int = 0
+    dpi_scale: float = 1.0
+    judge_method: str | None = None
+    judge_score: float | None = None
+    proposals_evaluated: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -149,6 +184,12 @@ class GroundingReceipt:
             "model_id": self.model_id,
             "redacted_regions_count": int(self.redacted_regions_count),
             "candidate_count": int(self.candidate_count),
+            "roi_norm_milli": list(self.roi_norm_milli) if self.roi_norm_milli is not None else None,
+            "zoom_level": int(self.zoom_level),
+            "dpi_scale": float(self.dpi_scale),
+            "judge_method": self.judge_method,
+            "judge_score": float(self.judge_score) if self.judge_score is not None else None,
+            "proposals_evaluated": int(self.proposals_evaluated),
         }
 
     @classmethod
@@ -165,6 +206,13 @@ class GroundingReceipt:
             if isinstance(raw_center, (list, tuple)) and len(raw_center) == 2
             else None
         )
+        raw_roi = data.get("roi_norm_milli")
+        roi_norm_milli = (
+            (int(raw_roi[0]), int(raw_roi[1]), int(raw_roi[2]), int(raw_roi[3]))
+            if isinstance(raw_roi, (list, tuple)) and len(raw_roi) == 4
+            else None
+        )
+        raw_judge_score = data.get("judge_score")
         return cls(
             tier_used=str(data["tier_used"]),
             latency_ms=float(data.get("latency_ms", 0.0)),
@@ -179,6 +227,12 @@ class GroundingReceipt:
             model_id=data.get("model_id"),
             redacted_regions_count=int(data.get("redacted_regions_count", 0)),
             candidate_count=int(data.get("candidate_count", 0)),
+            roi_norm_milli=roi_norm_milli,
+            zoom_level=int(data.get("zoom_level", 0)),
+            dpi_scale=float(data.get("dpi_scale", 1.0)),
+            judge_method=data.get("judge_method"),
+            judge_score=float(raw_judge_score) if raw_judge_score is not None else None,
+            proposals_evaluated=int(data.get("proposals_evaluated", 0)),
         )
 
 
@@ -523,6 +577,11 @@ def resolve_tier0_axtree(
             candidate_count=len(ax_nodes),
         )
 
+    roi_milli = (
+        normalize_roi_milli(best_node.bbox, target.frame_size, dpi_scale=target.dpi_scale)
+        if target.frame_size is not None
+        else None
+    )
     return GroundingReceipt(
         tier_used=TIER_0_AXTREE,
         latency_ms=latency_ms,
@@ -533,6 +592,8 @@ def resolve_tier0_axtree(
         cost_usd_est=0.0,
         execution_kind=EXECUTION_KIND_LOCAL,
         candidate_count=len(ax_nodes),
+        roi_norm_milli=roi_milli,
+        dpi_scale=target.dpi_scale,
     )
 
 
@@ -690,6 +751,220 @@ def parse_dense_ui_regions(
     return candidates
 
 
+def _score_tier1_candidate(
+    target: GroundingTarget,
+    cand: VisualRegionCandidate,
+    *,
+    max_hamming_distance: int = 16,
+) -> float | None:
+    """Return weighted visual/structural score for ``cand``, or ``None`` if rejected."""
+    has_dhash = target.expected_dhash is not None
+    has_anchor = target.relative_anchor is not None or target.roi_norm_milli is not None
+    has_bbox = target.expected_bbox is not None and _valid_bbox(target.expected_bbox)
+
+    weighted_sum = 0.0
+    total_weight = 0.0
+
+    if has_dhash and target.expected_dhash is not None:
+        dist = _hamming_distance_64(target.expected_dhash, cand.dhash_64)
+        if dist > max_hamming_distance:
+            return None
+        dhash_score = max(0.0, 1.0 - (dist / 64.0))
+        weighted_sum += 0.60 * dhash_score
+        total_weight += 0.60
+
+    if has_bbox and target.expected_bbox is not None:
+        _, _, ew, eh = target.expected_bbox
+        _, _, cw, ch = cand.bbox
+        w_sim = min(cw, ew) / max(cw, ew)
+        h_sim = min(ch, eh) / max(ch, eh)
+        ea = ew / eh
+        ca = cw / ch
+        a_sim = min(ca, ea) / max(ca, ea)
+        shape_score = 0.70 * (0.5 * (w_sim + h_sim)) + 0.30 * a_sim
+        weighted_sum += 0.25 * shape_score
+        total_weight += 0.25
+
+    if has_anchor:
+        if target.relative_anchor is not None:
+            ax, ay = target.relative_anchor
+        else:
+            rx0, ry0, rx1, ry1 = target.roi_norm_milli  # type: ignore[misc]
+            ax = ((rx0 + rx1) / 2.0) / 1000.0
+            ay = ((ry0 + ry1) / 2.0) / 1000.0
+        rdist = math.hypot(cand.relative_pos[0] - ax, cand.relative_pos[1] - ay)
+        geom_score = max(0.0, 1.0 - (rdist / 0.75))
+        weighted_sum += 0.15 * geom_score
+        total_weight += 0.15
+
+    if total_weight <= 0.0:
+        return None
+    return weighted_sum / total_weight
+
+
+def generate_k_candidate_proposals(
+    target: GroundingTarget,
+    candidates: Sequence[VisualRegionCandidate],
+    *,
+    frame_size: tuple[int, int],
+    k: int = DEFAULT_CANDIDATE_JUDGE_K,
+    jitter_px: int = 2,
+    max_hamming_distance: int = 16,
+    nms_iou_threshold: float = 0.50,
+    dpi_scale: float = 1.0,
+) -> list[CandidateProposal]:
+    """Generate top-``K`` candidate proposals (local CV + IoU NMS + bounded jitter)."""
+    target_k = max(1, int(k))
+    scored: list[tuple[float, VisualRegionCandidate]] = []
+    for cand in candidates:
+        sc = _score_tier1_candidate(target, cand, max_hamming_distance=max_hamming_distance)
+        if sc is None:
+            continue
+        scored.append((sc, cand))
+    scored.sort(key=lambda pair: (-pair[0], -pair[1].contrast_score, pair[1].region_id))
+
+    selected: list[CandidateProposal] = []
+    kept_boxes: list[tuple[int, int, int, int]] = []
+    for sc, cand in scored:
+        if any(_compute_iou(cand.bbox, prev) >= nms_iou_threshold for prev in kept_boxes):
+            continue
+        kept_boxes.append(cand.bbox)
+        selected.append(
+            CandidateProposal(
+                proposal_id=f"p{len(selected)}_{cand.region_id}",
+                bbox=cand.bbox,
+                center=cand.center,
+                roi_norm_milli=normalize_roi_milli(cand.bbox, frame_size, dpi_scale=dpi_scale),
+                score=round(sc, 6),
+                dhash_64=cand.dhash_64,
+                contrast_score=cand.contrast_score,
+                edge_density=cand.edge_density,
+                source="cv_topk",
+            )
+        )
+        if len(selected) >= target_k:
+            break
+
+    if selected and len(selected) < target_k and jitter_px > 0:
+        fw, fh = max(1, int(frame_size[0])), max(1, int(frame_size[1]))
+        seed = selected[0]
+        sx, sy, sw, sh = seed.bbox
+        offsets = ((jitter_px, 0), (-jitter_px, 0), (0, jitter_px), (0, -jitter_px))
+        for jidx, (dx, dy) in enumerate(offsets):
+            if len(selected) >= target_k:
+                break
+            jx = max(0, min(fw - max(1, sw), sx + dx))
+            jy = max(0, min(fh - max(1, sh), sy + dy))
+            if (jx, jy) == (sx, sy):
+                continue
+            jbox = (jx, jy, sw, sh)
+            selected.append(
+                CandidateProposal(
+                    proposal_id=f"pj{jidx}_{seed.proposal_id}",
+                    bbox=jbox,
+                    center=_bbox_center(jbox),
+                    roi_norm_milli=normalize_roi_milli(jbox, frame_size, dpi_scale=dpi_scale),
+                    score=max(0.0, round(seed.score - 0.02 * (jidx + 1), 6)),
+                    dhash_64=seed.dhash_64,
+                    contrast_score=seed.contrast_score,
+                    edge_density=seed.edge_density,
+                    source="jitter_refine",
+                )
+            )
+    return selected[:target_k]
+
+
+def judge_k_candidates(
+    target: GroundingTarget,
+    proposals: Sequence[CandidateProposal],
+    *,
+    image_bytes: bytes | None = None,
+    judge_handler: Callable[..., Any] | None = None,
+) -> tuple[CandidateProposal, float, str, float, str | None]:
+    """GTA1-style test-time verification judge over up to ``K`` candidate proposals.
+
+    Returns ``(winner, judge_score, judge_method, cost_usd_est, jev_call_id)``.
+    Always redacts ``target.sensitive_regions`` to ``#000000`` before invoking any
+    external ``judge_handler``, and deterministically falls back to local visual/
+    structural scoring when unkeyed or when the hosted call abstains.
+    """
+    if not proposals:
+        raise ValueError("judge_k_candidates requires at least one proposal")
+
+    # Local deterministic structural verification baseline
+    local_scores: list[tuple[float, CandidateProposal]] = []
+    for p in proposals:
+        struct_bonus = 0.08 * (0.6 * p.contrast_score + 0.4 * p.edge_density)
+        source_bonus = 0.02 if p.source == "cv_topk" else 0.0
+        j_score = min(1.0, p.score + struct_bonus + source_bonus)
+        local_scores.append((round(j_score, 6), p))
+
+    if judge_handler is not None and image_bytes:
+        redacted_png, _rcount = redact_sensitive_regions(
+            image_bytes, target.sensitive_regions, fill_rgb=(0, 0, 0)
+        )
+        width, height, _ = decode_image_rgb(redacted_png)
+        crops: list[dict[str, Any]] = []
+        for p in proposals:
+            crop_box = compute_zoom_crop_bbox(p.bbox, (width, height), pad_ratio=0.35, min_side=32)
+            crop_png = crop_png_bytes(redacted_png, crop_box)
+            crops.append(
+                {
+                    "proposal_id": p.proposal_id,
+                    "bbox": list(p.bbox),
+                    "roi_norm_milli": list(p.roi_norm_milli),
+                    "score": p.score,
+                    "crop_bytes": crop_png,
+                }
+            )
+        raw = judge_handler(
+            target=target,
+            proposals=list(proposals),
+            crops=crops,
+            image_bytes=redacted_png,
+            endpoint=HOSTED_JEV_ENDPOINT,
+            model_id=HOSTED_JEV_MODEL_ID,
+        )
+        if isinstance(raw, Mapping):
+            winner_id = raw.get("winner_id") or raw.get("proposal_id")
+            raw_cost = raw.get("cost_usd_est")
+            in_tok = raw.get("input_tokens")
+            out_tok = raw.get("output_tokens", 0)
+            if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) and math.isfinite(raw_cost):
+                cost_usd = float(raw_cost)
+            else:
+                est_in = (
+                    int(in_tok)
+                    if isinstance(in_tok, int) and not isinstance(in_tok, bool) and in_tok >= 0
+                    else _estimate_tokens_for_image(64, 64) * len(proposals)
+                )
+                est_out = (
+                    int(out_tok)
+                    if isinstance(out_tok, int) and not isinstance(out_tok, bool) and out_tok >= 0
+                    else 0
+                )
+                cost_usd = float(estimate_hosted_jev_cost_usd(est_in, est_out) or 0.0)
+            call_id = str(
+                raw.get("jev_call_id")
+                or raw.get("call_id")
+                or _make_call_id(f"{HOSTED_JEV_ENDPOINT}:judge:{target.target_id}")
+            )
+            matched = next((pair for pair in local_scores if pair[1].proposal_id == winner_id), None)
+            if matched is not None:
+                raw_jscore = raw.get("judge_score", matched[0])
+                return (
+                    matched[1],
+                    round(max(0.0, min(1.0, float(raw_jscore))), 6),
+                    "hosted_jev",
+                    cost_usd,
+                    call_id,
+                )
+
+    local_scores.sort(key=lambda pair: (-pair[0], -pair[1].score, pair[1].proposal_id))
+    best_score, best_prop = local_scores[0]
+    return (best_prop, best_score, "local_deterministic", 0.0, None)
+
+
 def resolve_tier1_visual_local(
     target: GroundingTarget,
     image_bytes: bytes | None,
@@ -731,7 +1006,7 @@ def resolve_tier1_visual_local(
         )
 
     has_dhash = target.expected_dhash is not None
-    has_anchor = target.relative_anchor is not None
+    has_anchor = target.relative_anchor is not None or target.roi_norm_milli is not None
     has_bbox = target.expected_bbox is not None and _valid_bbox(target.expected_bbox)
     if not (has_dhash or has_anchor or has_bbox):
         latency_ms = (time.perf_counter() - t0) * 1000.0
@@ -744,6 +1019,7 @@ def resolve_tier1_visual_local(
             cost_usd_est=0.0,
             execution_kind=EXECUTION_KIND_LOCAL,
             candidate_count=len(resolved_candidates),
+            dpi_scale=target.dpi_scale,
         )
 
     best_candidate: VisualRegionCandidate | None = None
@@ -751,42 +1027,12 @@ def resolve_tier1_visual_local(
     any_within_hamming = False
 
     for cand in resolved_candidates:
-        weighted_sum = 0.0
-        total_weight = 0.0
-
-        if has_dhash and target.expected_dhash is not None:
-            dist = _hamming_distance_64(target.expected_dhash, cand.dhash_64)
-            if dist > max_hamming_distance:
-                continue
-            any_within_hamming = True
-            dhash_score = max(0.0, 1.0 - (dist / 64.0))
-            weighted_sum += 0.60 * dhash_score
-            total_weight += 0.60
-        else:
-            any_within_hamming = True
-
-        if has_bbox and target.expected_bbox is not None:
-            _, _, ew, eh = target.expected_bbox
-            _, _, cw, ch = cand.bbox
-            w_sim = min(cw, ew) / max(cw, ew)
-            h_sim = min(ch, eh) / max(ch, eh)
-            ea = ew / eh
-            ca = cw / ch
-            a_sim = min(ca, ea) / max(ca, ea)
-            shape_score = 0.70 * (0.5 * (w_sim + h_sim)) + 0.30 * a_sim
-            weighted_sum += 0.25 * shape_score
-            total_weight += 0.25
-
-        if has_anchor and target.relative_anchor is not None:
-            ax, ay = target.relative_anchor
-            rdist = math.hypot(cand.relative_pos[0] - ax, cand.relative_pos[1] - ay)
-            geom_score = max(0.0, 1.0 - (rdist / 0.75))
-            weighted_sum += 0.15 * geom_score
-            total_weight += 0.15
-
-        if total_weight <= 0.0:
+        score = _score_tier1_candidate(
+            target, cand, max_hamming_distance=max_hamming_distance
+        )
+        if score is None:
             continue
-        score = weighted_sum / total_weight
+        any_within_hamming = True
         if score > best_score:
             best_score = score
             best_candidate = cand
@@ -802,6 +1048,7 @@ def resolve_tier1_visual_local(
             cost_usd_est=0.0,
             execution_kind=EXECUTION_KIND_LOCAL,
             candidate_count=len(resolved_candidates),
+            dpi_scale=target.dpi_scale,
         )
 
     if best_score < min_confidence:
@@ -814,7 +1061,18 @@ def resolve_tier1_visual_local(
             cost_usd_est=0.0,
             execution_kind=EXECUTION_KIND_LOCAL,
             candidate_count=len(resolved_candidates),
+            dpi_scale=target.dpi_scale,
         )
+
+    frame_size = target.frame_size
+    if frame_size is None and image_bytes:
+        fw, fh, _ = decode_image_rgb(image_bytes)
+        frame_size = (fw, fh)
+    roi_milli = (
+        normalize_roi_milli(best_candidate.bbox, frame_size, dpi_scale=target.dpi_scale)
+        if frame_size is not None
+        else None
+    )
 
     return GroundingReceipt(
         tier_used=TIER_1_VISUAL_LOCAL,
@@ -826,6 +1084,8 @@ def resolve_tier1_visual_local(
         cost_usd_est=0.0,
         execution_kind=EXECUTION_KIND_LOCAL,
         candidate_count=len(resolved_candidates),
+        roi_norm_milli=roi_milli,
+        dpi_scale=target.dpi_scale,
     )
 
 
@@ -841,6 +1101,9 @@ def resolve_tier2_hosted_jev(
     vision_handler: Callable[..., Any] | None = None,
     pyramid: JevVisualPyramid | None = None,
     jpeg_quality: int = DEFAULT_WIRE_JPEG_QUALITY,
+    recursive_zoom_levels: int = DEFAULT_RECURSIVE_ZOOM_LEVELS,
+    borderline_conf_low: float = BORDERLINE_CONF_LOW,
+    borderline_conf_high: float = BORDERLINE_CONF_HIGH,
 ) -> GroundingReceipt:
     """Escalate to hosted Jev Vision after ``#000000`` redaction of sensitive regions."""
     t0 = time.perf_counter()
@@ -949,6 +1212,108 @@ def resolve_tier2_hosted_jev(
             )
             cost_usd = float(estimate_hosted_jev_cost_usd(est_in, est_out) or 0.0)
 
+        # ScreenSeekeR 2-level recursive crop-zoom for borderline Tier-2 detections (0.45..0.75)
+        zoom_level_used = 0
+        cur_parent_crop = (0, 0, width, height)
+        for zlevel in range(1, max(0, int(recursive_zoom_levels)) + 1):
+            if (
+                not hit
+                or bbox is None
+                or not is_borderline_confidence(
+                    confidence,
+                    low=borderline_conf_low,
+                    high=borderline_conf_high,
+                )
+            ):
+                break
+            crop_box = compute_zoom_crop_bbox(
+                bbox,
+                (width, height),
+                pad_ratio=0.65,
+                min_side=32,
+                parent_crop_bbox=cur_parent_crop,
+            )
+            cx, cy, cw, ch = crop_box
+            crop_redacted_png = crop_png_bytes(redacted_png, crop_box)
+            z_raw = vision_handler(
+                target=target,
+                image_bytes=crop_redacted_png,
+                query=f"{query} [zoom_l{zlevel}]",
+                jpeg_quality=jpeg_quality,
+                endpoint=HOSTED_JEV_ENDPOINT,
+                model_id=HOSTED_JEV_MODEL_ID,
+            )
+            if not isinstance(z_raw, Mapping):
+                break
+            z_in_tok = z_raw.get("input_tokens")
+            z_out_tok = z_raw.get("output_tokens", 0)
+            z_cost_raw = z_raw.get("cost_usd_est")
+            if (
+                isinstance(z_cost_raw, (int, float))
+                and not isinstance(z_cost_raw, bool)
+                and math.isfinite(z_cost_raw)
+            ):
+                cost_usd += float(z_cost_raw)
+            else:
+                z_est_in = (
+                    int(z_in_tok)
+                    if isinstance(z_in_tok, int) and not isinstance(z_in_tok, bool) and z_in_tok >= 0
+                    else _estimate_tokens_for_image(cw, ch)
+                )
+                z_est_out = (
+                    int(z_out_tok)
+                    if isinstance(z_out_tok, int) and not isinstance(z_out_tok, bool) and z_out_tok >= 0
+                    else 0
+                )
+                cost_usd += float(estimate_hosted_jev_cost_usd(z_est_in, z_est_out) or 0.0)
+            latency_ms += float(z_raw.get("latency_ms", 0.0))
+            if not bool(z_raw.get("hit", z_raw.get("bbox") is not None)):
+                break
+            z_bbox_raw = z_raw.get("bbox")
+            if not (isinstance(z_bbox_raw, (list, tuple)) and len(z_bbox_raw) == 4):
+                break
+            zx, zy, zw, zh = int(z_bbox_raw[0]), int(z_bbox_raw[1]), int(z_bbox_raw[2]), int(z_bbox_raw[3])
+            if zw <= 0 or zh <= 0:
+                break
+            # Project crop-local coordinates back to full-frame when inside crop dimensions.
+            if z_raw.get("coordinate_space") == "full_frame":
+                proj_bbox = (
+                    max(0, min(width - 1, zx)),
+                    max(0, min(height - 1, zy)),
+                    min(width, max(1, zw)),
+                    min(height, max(1, zh)),
+                )
+            elif zx + zw <= cw and zy + zh <= ch:
+                proj_bbox = (
+                    max(0, min(width - 1, cx + zx)),
+                    max(0, min(height - 1, cy + zy)),
+                    max(1, min(width - max(0, min(width - 1, cx + zx)), zw)),
+                    max(1, min(height - max(0, min(height - 1, cy + zy)), zh)),
+                )
+            else:
+                proj_bbox = (
+                    max(0, min(width - 1, zx)),
+                    max(0, min(height - 1, zy)),
+                    max(1, min(width, zw)),
+                    max(1, min(height, zh)),
+                )
+            z_conf = float(z_raw.get("confidence", confidence))
+            if z_conf >= confidence:
+                bbox = proj_bbox
+                center = _bbox_center(bbox)
+                confidence = z_conf
+                zoom_level_used = zlevel
+                cur_parent_crop = crop_box
+                if z_raw.get("jev_call_id") or z_raw.get("call_id"):
+                    call_id = str(z_raw.get("jev_call_id") or z_raw.get("call_id"))
+            else:
+                break
+
+        roi_milli = (
+            normalize_roi_milli(bbox, (width, height), dpi_scale=target.dpi_scale)
+            if bbox is not None
+            else None
+        )
         return GroundingReceipt(
             tier_used=TIER_2_HOSTED_JEV,
             latency_ms=latency_ms,
@@ -958,10 +1323,13 @@ def resolve_tier2_hosted_jev(
             center=center,
             fallback_reason=fallback_reason,
             jev_call_id=str(call_id),
-            cost_usd_est=cost_usd,
+            cost_usd_est=round(cost_usd, 10),
             execution_kind=EXECUTION_KIND_HOSTED_JEV,
             model_id=model_id,
             redacted_regions_count=redacted_count,
+            roi_norm_milli=roi_milli,
+            zoom_level=zoom_level_used,
+            dpi_scale=target.dpi_scale,
         )
 
     active_pyramid = pyramid or JevVisualPyramid(
@@ -1008,6 +1376,15 @@ def resolve_tier2_hosted_jev(
         )
         cost_usd = float(estimate_hosted_jev_cost_usd(est_in, est_out) or 0.0)
 
+    roi_milli = (
+        top.roi_norm_milli
+        if (top is not None and getattr(top, "roi_norm_milli", None) is not None)
+        else (
+            normalize_roi_milli(bbox, (width, height), dpi_scale=target.dpi_scale)
+            if bbox is not None
+            else None
+        )
+    )
     return GroundingReceipt(
         tier_used=TIER_2_HOSTED_JEV,
         latency_ms=float(getattr(result, "latency_ms", 0.0) or measured_ms),
@@ -1022,6 +1399,12 @@ def resolve_tier2_hosted_jev(
         model_id=str(getattr(result, "answered_model", None) or HOSTED_JEV_MODEL_ID),
         redacted_regions_count=redacted_count,
         candidate_count=len(matches),
+        roi_norm_milli=roi_milli,
+        zoom_level=int(getattr(top, "zoom_level", 0)) if top is not None else 0,
+        dpi_scale=target.dpi_scale,
+        judge_method=getattr(top, "judge_method", None) if top is not None else None,
+        judge_score=getattr(top, "judge_score", None) if top is not None else None,
+        proposals_evaluated=int(getattr(top, "candidate_count", 0)) if top is not None else 0,
     )
 
 
@@ -1037,20 +1420,32 @@ class TieredGroundingCascade:
         self,
         *,
         vision_handler: Callable[..., Any] | None = None,
+        judge_handler: Callable[..., Any] | None = None,
         pyramid: JevVisualPyramid | None = None,
         max_hamming_distance: int = 16,
         min_visual_confidence: float = 0.55,
         min_box_px: int = 6,
         edge_threshold: int = 28,
         jpeg_quality: int = DEFAULT_WIRE_JPEG_QUALITY,
+        enable_candidate_judge: bool = True,
+        candidate_judge_k: int = DEFAULT_CANDIDATE_JUDGE_K,
+        recursive_zoom_levels: int = DEFAULT_RECURSIVE_ZOOM_LEVELS,
+        borderline_conf_low: float = BORDERLINE_CONF_LOW,
+        borderline_conf_high: float = BORDERLINE_CONF_HIGH,
     ) -> None:
         self.vision_handler = vision_handler
+        self.judge_handler = judge_handler
         self.pyramid = pyramid
         self.max_hamming_distance = int(max_hamming_distance)
         self.min_visual_confidence = float(min_visual_confidence)
         self.min_box_px = int(min_box_px)
         self.edge_threshold = int(edge_threshold)
         self.jpeg_quality = int(jpeg_quality)
+        self.enable_candidate_judge = bool(enable_candidate_judge)
+        self.candidate_judge_k = max(1, int(candidate_judge_k))
+        self.recursive_zoom_levels = max(0, int(recursive_zoom_levels))
+        self.borderline_conf_low = float(borderline_conf_low)
+        self.borderline_conf_high = float(borderline_conf_high)
         self.receipts: list[GroundingReceipt] = []
 
     def ground(
@@ -1094,6 +1489,9 @@ class TieredGroundingCascade:
                 vision_handler=self.vision_handler,
                 pyramid=self.pyramid,
                 jpeg_quality=self.jpeg_quality,
+                recursive_zoom_levels=self.recursive_zoom_levels,
+                borderline_conf_low=self.borderline_conf_low,
+                borderline_conf_high=self.borderline_conf_high,
             )
             self.receipts.append(receipt)
             return receipt
@@ -1134,17 +1532,68 @@ class TieredGroundingCascade:
         )
         cumulative_latency_ms += r1.latency_ms
         if r1.hit:
+            judge_method = None
+            judge_score = None
+            proposals_evaluated = 0
+            winner_bbox = r1.bbox
+            winner_center = r1.center
+            winner_roi = r1.roi_norm_milli
+            judge_cost = 0.0
+            judge_call_id = None
+            if (
+                self.enable_candidate_judge
+                and candidates
+                and image_bytes
+                and (
+                    is_borderline_confidence(
+                        r1.confidence,
+                        low=self.borderline_conf_low,
+                        high=self.borderline_conf_high,
+                    )
+                    or len(candidates) > 1
+                )
+            ):
+                fw, fh, _ = decode_image_rgb(image_bytes)
+                proposals = generate_k_candidate_proposals(
+                    target,
+                    candidates,
+                    frame_size=(fw, fh),
+                    k=self.candidate_judge_k,
+                    max_hamming_distance=self.max_hamming_distance,
+                    dpi_scale=target.dpi_scale,
+                )
+                if proposals:
+                    win_prop, j_score, j_method, j_cost, j_cid = judge_k_candidates(
+                        target,
+                        proposals,
+                        image_bytes=image_bytes,
+                        judge_handler=self.judge_handler,
+                    )
+                    winner_bbox = win_prop.bbox
+                    winner_center = win_prop.center
+                    winner_roi = win_prop.roi_norm_milli
+                    judge_method = j_method
+                    judge_score = j_score
+                    proposals_evaluated = len(proposals)
+                    judge_cost = j_cost
+                    judge_call_id = j_cid
             final = GroundingReceipt(
                 tier_used=TIER_1_VISUAL_LOCAL,
                 latency_ms=cumulative_latency_ms,
                 hit=True,
                 confidence=r1.confidence,
-                bbox=r1.bbox,
-                center=r1.center,
+                bbox=winner_bbox,
+                center=winner_center,
                 fallback_reason=fallback_reason,
-                cost_usd_est=0.0,
-                execution_kind=EXECUTION_KIND_LOCAL,
+                jev_call_id=judge_call_id,
+                cost_usd_est=judge_cost,
+                execution_kind=EXECUTION_KIND_LOCAL if judge_cost == 0.0 else EXECUTION_KIND_HOSTED_JEV,
                 candidate_count=r1.candidate_count,
+                roi_norm_milli=winner_roi,
+                dpi_scale=target.dpi_scale,
+                judge_method=judge_method,
+                judge_score=judge_score,
+                proposals_evaluated=proposals_evaluated,
             )
             self.receipts.append(final)
             return final
@@ -1156,6 +1605,9 @@ class TieredGroundingCascade:
             vision_handler=self.vision_handler,
             pyramid=self.pyramid,
             jpeg_quality=self.jpeg_quality,
+            recursive_zoom_levels=self.recursive_zoom_levels,
+            borderline_conf_low=self.borderline_conf_low,
+            borderline_conf_high=self.borderline_conf_high,
         )
         cumulative_latency_ms += r2.latency_ms
         final = GroundingReceipt(
@@ -1172,6 +1624,12 @@ class TieredGroundingCascade:
             model_id=r2.model_id,
             redacted_regions_count=r2.redacted_regions_count,
             candidate_count=r2.candidate_count,
+            roi_norm_milli=r2.roi_norm_milli,
+            zoom_level=r2.zoom_level,
+            dpi_scale=r2.dpi_scale,
+            judge_method=r2.judge_method,
+            judge_score=r2.judge_score,
+            proposals_evaluated=r2.proposals_evaluated,
         )
         self.receipts.append(final)
         return final

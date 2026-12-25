@@ -7,17 +7,13 @@ description: Detect shift staleness (shift_budgets) and run lossless Shift N -> 
 
 Shared rules (Honesty Ladder, safety, human supremacy): `pcp/base.md`, `rules/AGENTS.md`.
 
-## 1. Staleness (`shift_budgets` defaults)
-Override in `.ops/fractalpus.json` or `fractalpus preset <name>`.
-| Signal | GREEN | YELLOW (Prep) | RED (Rotate) |
-| :--- | :--- | :--- | :--- |
-| Steps | `<160` | `160–279` | `>=280` |
-| Compactions | `<2` | `2–3` | `>=4` |
-| Transcript | `<4 MB` | `4–10 MB` | `>=10 MB` |
-| Boundary | Mid-task | Phase seam | Scope mutated |
-| Error Loop | Fresh | `>=2x` re-read/`>=3` fixes | Re-arguing/`>=4` fails |
-
-Never rotate in GREEN to save quota or dodge a bug.
+## 1. Staleness (`shift_budgets` SSOT)
+Thresholds are defined once in `fractalpus.config.json` under `shift_budgets` (override in `.ops/fractalpus.json` or `fractalpus preset <name>`):
+- **Numeric thresholds (SSOT keys in `shift_budgets`):** `yellow_steps`, `red_steps`, `yellow_turns`, `red_turns`, `yellow_transcript_mb`, `red_transcript_mb`, `pcp_rotation_compactions`, and per-tier overrides in `by_level`.
+- **Qualitative signals:**
+  - `GREEN`: mid-task and fresh (never rotate in GREEN to save quota or dodge a bug).
+  - `YELLOW` (Prep): phase seam or repeated re-reads/fix attempts.
+  - `RED` (Rotate): scope mutated or re-arguing / repeated failures.
 
 **Automatic Rotation Policy:** On the **yellow threshold** (`shift_budgets`), rotate shifts **automatically** via `fractalpus bus launch-one --level L0` (for L0 shifts) or the parent tier's `fractalpus bus launch-one`. Never ask the human to copy-paste a boot prompt to rotate shifts.
 

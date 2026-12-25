@@ -1,11 +1,11 @@
 ---
 name: ops-delegate
-description: Razor-thin coordinator delegation (<30 steps/wave) offloading ops, board sync, dumps, briefs, and PR prep to chief_of_staff.
+description: Razor-thin coordinator delegation offloading bulk/mechanical ops, board sync, dumps, briefs, and PR prep to chief_of_staff.
 ---
 
 # `/ops-delegate` — Coordinator Delegation
 
-Target **`<30` steps/wave** across `L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Native /swarm Atomic Workers & Subagents`. Shared rules: `pcp/base.md`, `rules/AGENTS.md`.
+Keep coordinators razor-thin by offloading bulk/mechanical ops to `chief_of_staff` across `L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Native /swarm Atomic Workers & Subagents`. Shared rules: `pcp/base.md`, `rules/AGENTS.md`.
 
 ## 1. Delegate vs. Keep
 | Delegate (`chief_of_staff`) | Keep (`L0`–`L3`) |
@@ -17,8 +17,8 @@ Target **`<30` steps/wave** across `L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Nat
 | PR body, SHA rollups, hygiene | Human alignment & rotations |
 
 ## 2. Level-Matched Launch (Adaptive 4-Tier)
-- **Large Multi-Subsystem Waves (`> 10` files):** Keep strict 4-tier (`L0 -> L1 -> L2 -> Mode A L3 -> native /swarm`), zero native `/swarm` workers at L0/L1/L2, hard `L4+` ceiling.
-- **Focused PRs / Release Bumps / Bugfixes (`<= 10` files, `topology.sniper_max_files: 10`):** Use 1-hop `fractalpus bus launch-sniper`.
+- **Multi-Subsystem Epics (`> topology.sniper_max_files` files, default `20` in `fractalpus.config.json`):** Keep strict 4-tier (`L0 -> L1 -> L2 -> Mode A L3 -> native /swarm`), zero native `/swarm` workers at L0/L1/L2, hard `L4+` ceiling.
+- **Isolated / Focused Single-Subsystem Tasks (`<= topology.sniper_max_files` files, default `20` in `fractalpus.config.json`):** May use 1-hop `fractalpus bus launch-sniper`.
 - **Direct `L1 chief_of_staff` Ops:** Unblocked for direct repo ops (merge/tag/release/upgrade/hook-sync/hygiene: `gh pr merge`, `git pull --ff-only`, `git tag`, `git push origin v*`, `git worktree remove/prune`, `fractalpus upgrade`, `borax_stub_audit`, `anti_theater_guard`, `check_public_hygiene`) without `L1-EXEC GUARD`; direct source code edits remain blocked at L1 and L0 stays razor-thin.
 
 `pcp/roles/chief_of_staff.md` (`allow_at_levels`: `["L0","L1","L2","L3"]`):
@@ -46,9 +46,10 @@ Follow `/chief-of-staff`. Parent: `<PARENT_CID>`.
 - Boundary: Read-only on source code (ops dir only; L1 `chief_of_staff` repo ops unblocked without `L1-EXEC GUARD`).
 ```
 
-## 4. Wait, Tree & Rebind
+## 4. Push-Based Wait, Tree & Rebind
+Children MUST push `send_message(Recipient=parent_cid)` on completion, error, or blocker. Parents simply end their turn with **zero polling background tasks** (Antigravity's native reactive messaging wakes them on push; `fractalpus autopilot` / `heartbeat_supervisor` is the single OS-level crash-rescue watchdog). NEVER use blind `schedule(DurationSeconds=...)` timers to poll children or `DONE.json` (blocked at L0/L1/L2 by `hooks/guards/schedule_guard.py`).
+
 ```powershell
-fractalpus bus watch --manifest <m> --wake-mode any --interval 15 --max-wait 1800
 fractalpus bus status --manifest <m> --tree
 fractalpus bus rebind --manifest <m> --parent-cid <NEW_CID>
 ```

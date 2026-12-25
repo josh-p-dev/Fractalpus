@@ -31,7 +31,7 @@ Universal laws live in `pcp/base.md` and `rules/AGENTS.md`.
 
 ## 4. Closeout Sequence
 1. Check real receipts (`git status`, `git diff --stat`, exit codes, verifier output with `PYTHONPATH="" JEV_API_KEY=""` verifier parity).
-2. Write `deliverable.md` FIRST (changed files, Jeverage hash-chained receipts, open tensions, `/rsi-loop` notes; `peer_sniper_enabled: false` default — `/astra-sniper` strictly opt-in).
+2. Write `deliverable.md` FIRST (changed files, Jeverage hash-chained receipts, open tensions, `/rsi-loop` notes; `peer_sniper_enabled: false` default).
 3. Kill all workers: `swarm{action:"kill"}`.
 4. Write atomic `DONE.json` SECOND (`slot`, `status`, `conversation_id`, `deliverable_path`, `completed_utc`, `l3_children_count: 0`, `l3_subagents_count >= 1`, `independent_verifier_used`, `delegation_mode`, `done_sentinel`, `verification_tier`, `open_tensions`; `"gh_issue_updated": true` if bound):
    - `delegation_mode: "mode_b"` (allowed values: `direct_sniper|mode_a|mode_b|hybrid|none`)

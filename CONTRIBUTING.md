@@ -1,8 +1,8 @@
 # Contributing to Fractalpus
 
-Thank you for contributing to **Fractalpus** (*Octopus fractalis agenticus*), a [MITNC-1.0](LICENSE)-licensed, zero-dependency multi-level agent organization OS (`v1.11.0`).
+Thank you for contributing to **Fractalpus** (*Octopus fractalis agenticus*), a [MITNC-1.0](LICENSE)-licensed, zero-dependency multi-level agent organization OS.
 
-For full installation, CLI reference, 4-tier topology, configuration schema, and Wave 7 details, see [`docs/AGENT-SETUP.md`](docs/AGENT-SETUP.md).
+For full installation, CLI reference, 4-tier topology, and configuration schema, see [`docs/AGENT-SETUP.md`](docs/AGENT-SETUP.md).
 
 ## Prerequisites
 
@@ -46,7 +46,7 @@ python -B scripts/check_public_hygiene.py
 
 ## Strict 4-Tier Topology & Worktree Discipline
 
-Fractalpus `v1.11.0` enforces a strict 4-tier architecture by default (`l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`):
+Fractalpus enforces a strict 4-tier architecture by default (`l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`):
 
 ```text
 L0 (org_bus:L1) -> L1 (org_bus:L2) -> L2 (org_bus:L3) -> Top-Level Mode A L3 -> Native /swarm Atomic Subagents
@@ -87,8 +87,8 @@ fractalpus bus status --tree
 # Bind shifts to an open Epic/Sub-Issue and validate DONE.json before closeout
 fractalpus bus validate --kind done --file <path>/DONE.json
 
-# Wait reactively instead of polling loops
-fractalpus bus watch
+# Push, Don't Poll: children push send_message(Recipient=parent_cid) on completion/error/blocker;
+# parents end their turn with zero polling tasks (native reactive messaging + `fractalpus autopilot` / `heartbeat_supervisor` crash-rescue)
 ```
 
 ## Good-First-Swarm & Dogfooding Workflow
@@ -122,7 +122,7 @@ External fork PRs are welcome and protected by Fractalpus's **OSS Security Shiel
 - Branch from the latest `origin/main` using a descriptive name (e.g., `feat/<topic>`, `fix/<topic>`, `docs/<topic>`).
 - Keep PRs focused on a single issue or cohesive change.
 - Link the issue in your PR description using `Closes #<issue>` (or `Part of #<epic>`).
-- Ensure all CI matrix checks (`ubuntu-latest`, `windows-latest`, `macos-latest` across Python `3.10`, `3.12`, and `3.13`) pass before merge.
+- Ensure all CI matrix checks (`ubuntu-latest`, `windows-latest`, `macos-latest` across the configured Python versions in `.github/workflows/ci.yml`) pass before merge.
 - After merge, fast-forward your local `main` branch (`git pull --ff-only origin main`) and remove merged worktrees with `git worktree remove <path>`.
 
 ## Pre-PR Hygiene, Parity & Doc-Sync Checklist

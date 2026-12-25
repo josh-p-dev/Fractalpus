@@ -2,12 +2,12 @@
 
 Fractalpus is a local-first organizational operating system for multi-agent engineering. It separates durable repository-level governance from runtime harnesses so teams can scale from a single focused shift to a coordinated swarm with deterministic gates, mutable model gearing, zero-trust knowledge exchange, and authorized, replayable computer-use automation.
 
-For the motivation and design principles behind this model, see [ORIGIN_AND_PHILOSOPHY.md](ORIGIN_AND_PHILOSOPHY.md).
+For the motivation and design principles behind this model, see [ORIGIN_AND_PHILOSOPHY.md](reference/ORIGIN_AND_PHILOSOPHY.md).
 
 ![Fractalpus Topology](../assets/fractal-topology-animated.svg)
 
 <!-- FRACTALPUS:AUTOGEN:START -->
-> **Synced Snapshot (`v3.8.2`):** Self-Dogfooded Cellular Monolith Surgery (`-12,089+` LOC), Procedural Cerebellum Auto-Compiler, Live Emergent Cracked Squads + Hosted Jev Scorer, `fractalpus architect` + `init` Amdahl Scan, `fractalpus exorcise`, and 3-Axis Non-Ceiling Frontier Eval Arena + **Project Ghost Hands (`MAX CUL v4`)** (zero-Rust Windows binaries, Auto-CUL Visual PR Gate, Playwright Visual QA, offline replay lab) + **Hosted `jev-1.16.0` Auto-Transmission** (`https://api.typesafe.ai`, default-ON, deterministic offline parity) vs **`$0` local deterministic tiers** (UIA/DXGI/DOM/SmartScripts) + **Rev-32 Shift Budgets** (`15/20` turns sub-L0, `50/60` turns L0) + **Unlimited Fractal Topology** (`#unlimited` / `null` default caps across all tiers, `sniper_max_files: 10`, `84` top-level CLI commands, `9` core PCP roles, `18` bundled skills, `65` scripts, `433` `fractalpus/` Python modules). Deterministically synced via `python -B scripts/sync_living_docs.py --write`.
+> **Synced Snapshot (`v3.8.2`):** Self-registering Cellular Kernel (`10` registered organ probes, Honesty Ladder `LIVE_VERIFIED` receipts via `fractalpus capabilities --verify-live`), Procedural Cerebellum Auto-Compiler, `fractalpus architect` Amdahl Scan, `fractalpus exorcise`, and Rev 40 QualityMaxx model routing (L0 `gemini-4-neon-xhigh`, L1 `gemini-4-neon-high`, L2 `gemini-4-neon-medium`, L3 `gemini-helium-high`, Worker `gemini-helium-medium`) + **Project Ghost Hands (`MAX CUL v4`)** (zero-Rust Windows binaries, Auto-CUL Visual PR Gate, Playwright Visual QA, offline replay lab) + **Hosted `jev-1.16.0` Auto-Transmission** (`https://api.typesafe.ai`, default-ON, deterministic offline parity) vs **`$0` local deterministic tiers** (UIA/DXGI/DOM/SmartScripts) + **Shift Budgets** (`15/20` turns sub-L0, `50/60` turns L0) + **Unlimited Fractal Topology** (`#unlimited` / `null` default caps across all tiers, `sniper_max_files: 20`, `84` top-level CLI commands, `9` core PCP roles, `18` bundled skills, `65` scripts, `433` `fractalpus/` Python modules). Deterministically synced via `python -B scripts/sync_living_docs.py --write`.
 <!-- FRACTALPUS:AUTOGEN:END -->
 
 ---
@@ -22,12 +22,12 @@ flowchart TD
     L1 --> L2["L2: Feature Coordinator<br/>(unpinned, zero /swarm workers,<br/>l2_enforce_mode: strict)"]
     L2 --> L3["L3: Mode A Scoped Shift Executor<br/>(unpinned, hard L4 ceiling)"]
     L3 --> W["Atomic Subagents &amp; /swarm Workers<br/>(disjoint file ownership)"]
-    L0 -. "1-hop hotfix (&lt;= 10 files)" .-> S["Sniper Fast Path<br/>(auto-archived on push)"]
+    L0 -. "1-hop hotfix (&lt;= 20 files)" .-> S["Sniper Fast Path<br/>(auto-archived on push)"]
 ```
 
 - **Zero native `/swarm` workers at `L0`–`L2`:** Under default `l2_enforce_mode: "strict"` and `l2_direct_edit_soft_limit: 0`, `L0`, `L1`, and `L2` delegate exclusively via `fractalpus bus launch-one` and never edit product code or spawn native `/swarm` workers directly. Only Mode A `L3` spawns atomic `/swarm` workers and leaf subagents for disjoint slices.
 - **Unlimited parallelism (`#unlimited` / `null` default):** All orchestration tier caps (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`) default to `null` (unlimited) — zero arbitrary slot caps; concurrency is bounded only by strictly disjoint file ownership and host resources.
-- **1-hop sniper fast path (`<= 10` files):** Deterministic CI/test fixups affecting up to 10 files (`adaptive_topology.sniper_max_files: 10`) use `fractalpus bus launch-sniper` (single boot, auto-archived immediately on push) instead of multi-tier `L2 -> L3 -> worker` chains.
+- **1-hop sniper fast path (`<= 20` files):** Deterministic CI/test fixups affecting up to 20 files (`topology.sniper_max_files: 20`, `adaptive_topology.sniper_max_files: 20`) use `fractalpus bus launch-sniper` (single boot, auto-archived immediately on push) instead of multi-tier `L2 -> L3 -> worker` chains.
 - **Hard `L4` ceiling:** `L3` is the deepest orchestration tier (`MAX_ORG_DEPTH = 3`); `L4` conversations are never launched.
 - **Sidebar pinning & recursive auto-archive hygiene:** Only active `L0` and `L1` conversations are pinned. Every completion, retirement, or shift rotation recursively unpins and archives the conversation and all descendant `L2`/`L3`/sniper chats.
 - **Disjoint ownership & shift-relay continuity:** Parallel authors never share a file. Long-running work rotates cleanly across bounded shifts rather than drifting inside a bloated context window.
@@ -40,8 +40,8 @@ Model routing is decoupled from role definitions and stored in user-level config
 
 ![Model Gearing Engine](../assets/model-gearing-engine-animated.svg)
 
-- **Gear switching & policy:** [GEAR_SHIFTING.md](GEAR_SHIFTING.md) · [MODEL_GEARING_CONFIG.md](MODEL_GEARING_CONFIG.md)
-- **CLI surface & ops lifecycle:** [wave11_cli.md](wave11_cli.md) · [OPS_LIFECYCLE.md](OPS_LIFECYCLE.md) · [STRATEGIC_CONTINUITY.md](STRATEGIC_CONTINUITY.md)
+- **Gear switching & policy:** [GEAR_SHIFTING.md](guide/GEAR_SHIFTING.md) · [MODEL_GEARING_CONFIG.md](reference/MODEL_GEARING_CONFIG.md)
+- **CLI surface & ops lifecycle:** [wave11_cli.md](archive/research/wave11_cli.md) · [OPS_LIFECYCLE.md](reference/OPS_LIFECYCLE.md) · [STRATEGIC_CONTINUITY.md](reference/STRATEGIC_CONTINUITY.md)
 
 ---
 
@@ -55,8 +55,8 @@ Fractalpus coordinates up to three complementary runtimes inside one governed wo
 
 ![Cross-Harness Triad](../assets/cross-harness-triad-animated.svg)
 
-- **Hot-loop & gates:** [JEV_HOT_LOOP.md](JEV_HOT_LOOP.md) · [JEV_SYSTEM1_GATES.md](JEV_SYSTEM1_GATES.md) · [jev_watch.md](jev_watch.md) · [JEV_LIVE_INTEGRATION.md](JEV_LIVE_INTEGRATION.md)
-- **Cross-checks & merge train:** [behavioral_crosscheck.md](behavioral_crosscheck.md) · [MERGE_TRAIN_ASTRA.md](MERGE_TRAIN_ASTRA.md)
+- **Hot-loop & gates:** [JEV_HOT_LOOP.md](reference/JEV_HOT_LOOP.md) · [JEV_SYSTEM1_GATES.md](reference/JEV_SYSTEM1_GATES.md) · [jev_watch.md](reference/jev_watch.md) · [JEV_LIVE_INTEGRATION.md](reference/JEV_LIVE_INTEGRATION.md)
+- **Cross-checks & merge train:** [behavioral_crosscheck.md](reference/behavioral_crosscheck.md) · [MERGE_TRAIN_ASTRA.md](reference/MERGE_TRAIN_ASTRA.md)
 
 ---
 
@@ -71,14 +71,14 @@ All core governance, budget, code-graph, and memory primitives run on **pure Pyt
   - `TRANSIENT`: increments `consecutive_failures` toward `failure_threshold` (default `5`); auto-recovers via atomic epoch-stamped `HALF_OPEN` probes (`half_open_max_calls`).
   - `RATE_LIMIT`: applies exponential backoff with jitter (`rate_limit_base_backoff_s=1.0`, `rate_limit_max_backoff_s=60.0`) per key without permanent quarantine.
   - `PERMANENT`: immediately quarantines the specific key or circuit (`401`/`402`/`403`, billing/quota errors) until `reset()`.
-- **Deep dive:** [budget_ledger_and_resilience.md](budget_ledger_and_resilience.md)
+- **Deep dive:** [budget_ledger_and_resilience.md](reference/budget_ledger_and_resilience.md)
 
 ### 3.2 Incremental AST `RepoGraph`, `SymbolGuard` & `FactCard`
 
 - **`RepoGraph` (`scripts/repo_graph.py`):** Per-repo SQLite WAL + FTS5 code graph at `<repo_root>/.ops/cache/code_graph.db` using `tokenize="unicode61 tokenchars '_'"` so snake_case identifiers stay intact. `update_incremental()` skips files whose `(mtime_ns, content_sha256)` are unchanged. `search_bm25f()` applies column weights `(name: 10.0, signature: 3.0, rel_path: 2.0, kind: 1.0)` with tie-break boosts and clarity confidence scoring.
 - **`SymbolGuard` (`scripts/symbol_guard.py`):** Symlink-loop-safe containment (`_MAX_SYMLINK_HOPS = 16`), AST definition checks, and line-range validation returning a 5-value status taxonomy (`VALID`, `HALLUCINATED_PATH`, `HALLUCINATED_SYMBOL`, `IMPORTED_NOT_DEFINED`, `LINE_OUT_OF_RANGE`) with deterministic top-5 Levenshtein suggestions.
 - **`FactCard` (`scripts/fact_card.py`):** Extracts canonical `ast_sha256` (without line/column attributes), enforces a sparsity guardrail (`sparse_mode = symbol_count < 3` -> `"docstring_only"`), classifies symbols into 5 `semantic_role` values (`threshold`, `limit`, `config`, `model`, `internal`), and verifies prose ownership claims via `check_grounding()`.
-- **Deep dive:** [repo_graph_and_symbol_guard.md](repo_graph_and_symbol_guard.md)
+- **Deep dive:** [repo_graph_and_symbol_guard.md](reference/repo_graph_and_symbol_guard.md)
 
 ### 3.3 World Contract, Pivot Controller, Quorum Policy & Calibration
 
@@ -90,7 +90,7 @@ All core governance, budget, code-graph, and memory primitives run on **pure Pyt
   - `PolicyGate`: immediately discards free-text `context` (`del context`) and validates only structured paths and `argv` sequences.
   - `IntegrityCheck`: AST-aware stub/TODO scanner (exempting `Protocol`, `@overload`, `@abstractmethod`) plus strict ISO-8601 UTC timestamp validation.
 - **`CalibrationStore` (`fractalpus.evolve_calibration`):** Append-only RFC-8259-safe JSONL store (`allow_nan=False`, quarantining non-finite confidences as `SUSPICIOUS`) with `min_samples = 20` gating and deterministic F1 / Youden's *J* threshold selection.
-- **Deep dive:** [world_contract_pivot_quorum.md](world_contract_pivot_quorum.md)
+- **Deep dive:** [world_contract_pivot_quorum.md](reference/world_contract_pivot_quorum.md)
 
 ### 3.4 Role Overlays, `O(1)` Memory Rollups & Blind Review
 
@@ -98,21 +98,21 @@ All core governance, budget, code-graph, and memory primitives run on **pure Pyt
 - **`MemoryRollup` (`scripts/memory_rollup.py`):** `O(1)` delta compaction seeking directly to authoritative `rollup.json["byte_offset"]` over newline-terminated UTF-8 JSONL, with case-safe `<scope_id>__<sha256[:8]>` isolation, `45` daily / `16` weekly retention, `MAX_ROLLUP_BYTES = 20480`, and dual-budget `recall_budgeted()` (`DEFAULT_RECALL_MAX_CHARS = 700`).
 - **`BaselineScorer` (`scripts/baseline_scorer.py`):** Strict leave-one-out scorer excluding the target sample before slicing `prior[-window:]`.
 - **`BlindExcerpt` (`scripts/blind_excerpt.py`):** Clean-room secret/email/path redaction, cross-platform lock-file queue transactions, finite positive TTLs, and hard deletion of `excerpt` and `metadata["excerpt"]` on finalization or expiry.
-- **Deep dive:** [overlays_rollups_and_blind_review.md](overlays_rollups_and_blind_review.md)
+- **Deep dive:** [overlays_rollups_and_blind_review.md](reference/overlays_rollups_and_blind_review.md)
 
 ### 3.5 `v3.6.0` Swarm-Native Cellular Kernel & Living Brain
 
 - **2027 Swarm-Native Cellular Kernel:** Drop-in, self-registering subsystems replace monolithic registries across:
-  - `fractalpus/commands/` — modular CLI cells (`architect_cmd.py`, `board_cmd.py`, `bus_cmd.py`, `cul_cmd.py`, `doctor_cmd.py`, `exorcise_cmd.py`, `gear_cmd.py`, `profile_cmd.py`, `smartscripts_cmd.py`, `status_cmd.py`, `upgrade_cmd.py`) powering all `62` top-level CLI commands.
+  - `fractalpus/commands/` — modular CLI cells (`architect_cmd.py`, `board_cmd.py`, `bus_cmd.py`, `cul_cmd.py`, `doctor_cmd.py`, `exorcise_cmd.py`, `gear_cmd.py`, `profile_cmd.py`, `smartscripts_cmd.py`, `status_cmd.py`, `upgrade_cmd.py`) powering the top-level CLI command surface (see Synced Snapshot above).
   - `fractalpus/architect/` — polyglot Amdahl Contention Radar (`contention_radar.py`) and Strangler-Fig god-file decomposer (`strangler_planner.py`).
   - `fractalpus/bus/` — independent conversation bus (`launch.py`, `watch.py`, `retire.py`, `rebind.py`, `reap_orphans.py`, `status.py`, `worktrees.py`).
   - `fractalpus/vitals/` — modular health & hygiene checks (`checks_core.py`, `checks_topology.py`, `checks_hygiene.py`, `checks_astra.py`, `friction_radar.py`, `calibration.py`, `runner.py`).
   - `fractalpus/specialization/` — evolving role overlays, bandit selector, squads, and firewall (`archetypes.py`, `auto_evolver.py`, `bandit.py`, `overlays.py`, `squads.py`, `firewall.py`, `jev_scorer.py`).
 - **Procedural Cerebellum & SmartScripts v2 Hybrid DAG (`fractalpus/smartscripts/`):** Compiles verified action trajectories (`trajectory_cerebellum.py`, `cerebellum_compiler.py`) into deterministic local replay graphs (`dag.py`, `dag_executor.py`, `healer.py`, `breakers.py`, `jev_s1_adapter.py`). Deterministic tiers execute locally at `$0`, escalating only on drift to optional hosted `jev-1.16.0` API vision healing.
-- **Hosted `jev-1.16.0` Auto-Transmission & Active Defaults:** Configured in `fractalpus.config.json` with `gear_state.auto_transmission: true`, `default: "cruise"`, `fanout_cap: null`, `adaptive_routing.mode: "active"`, `cul.enabled: true`, `jev.enabled: true`, `jev.model: "jev-1.16.0"`, and `#unlimited` (`null`) topology caps (`sniper_max_files: 10`). Canonical models: `l0: gemini-4-neon-high`, `l1: gemini-helium-high`, `l2/l3: gemini-helium-medium`, `worker/subagent/l3_subagent: gemini-helium-low`, `peer_sniper: gpt-6.3-astra` (`peer_sniper_enabled: false`). Hosted `jev-1.16.0` (`https://api.typesafe.ai`) is strictly optional with deterministic offline parity.
+- **Hosted `jev-1.16.0` Auto-Transmission & Active Defaults:** Configured in `fractalpus.config.json` with `gear_state.auto_transmission: true`, `default: "cruise"`, `fanout_cap: null`, `adaptive_routing.mode: "active"`, `cul.enabled: true`, `jev.enabled: true`, `jev.model: "jev-1.16.0"`, and `#unlimited` (`null`) topology caps (`sniper_max_files: 20`). Canonical Rev 40 QualityMaxx models: `l0: gemini-4-neon-xhigh`, `l1: gemini-4-neon-high`, `l2: gemini-4-neon-medium`, `l3: gemini-helium-high`, `worker/subagent/l3_subagent: gemini-helium-medium`, `peer_sniper: gemini-4-neon-medium` (`peer_sniper_enabled: false`). Hosted `jev-1.16.0` (`https://api.typesafe.ai`) is strictly optional with deterministic offline parity.
 - **Layer-4 Sleep Autophagy (`fractalpus/consolidation/`):** Post-release sleep consolidation (`sleep_engine.py`), entropy reaping (`autophagy.py`), evolving overlays (`overlay_evolver.py`), reflex harvesting (`reflex_harvester.py`), and shift compaction (`shift_compactor.py`).
 - **3-Axis Non-Ceiling Frontier Eval Arena (`fractalpus/arena/`, `fractalpus/frontier_arena_v2.py`):** Continuous regression and falsification gating across `frontier_tasks.py`, `ghost_hands_arena.py`, `singularity_arena.py`, and `friction_to_pr.py`.
-- **Canonical Org Matrix:** `5` levels × `9` core roles, `18` bundled skills, and `62` top-level CLI commands.
+- **Canonical Org Matrix:** `5` levels × `9` core roles and `18` bundled skills (see Synced Snapshot above for current CLI/script/module counts).
 - **Mechanical Anti-Stub & Anti-Theater Enforcer:** `scripts/borax_stub_audit.py --fail-on-p0` runs in `org_vitals --assert-live` + CI alongside `fractalpus/self_host_dogfood.py` and automatic wheel-to-plugin `SessionStart` upgrades.
 
 ---
@@ -129,7 +129,7 @@ In `v3.8.2`, Fractalpus provides **pure CLI / local-file observability and Livin
 - **Living RSI Runtime (`fractalpus/rsi/`):** Includes `daemon.py`, `loop.py`, `autopr.py`, `immutable_rails.py`, `telemetry_miner.py`, `policy_mutator.py`, `reflective_mutator.py`, `ephemeral_promoter.py`, and `anomaly_and_synthesis.py`.
 - **Warm-up Adaptive Anomaly Detector:** `AdaptiveAnomalyDetector` transitions from `fallback` (`fallback_rate_threshold=5`) to `adaptive` z-score (`adaptive_z_threshold=3.0`) after dual-criteria warm-up (`warmup_min_samples=100` or `warmup_min_seconds=86400.0`), guarded by `min_count_floor=3` and `cooldown_seconds=60.0`. `ProposalSynthesizer` writes strictly advisory proposals (`advisory_only: true`, `auto_commit: false`) into `.ops/rsi_proposals/`.
 - **Full Jeverage SHA-256 / Hash-Sealed Receipts:** Holdout gates (`fractalpus/holdout_gate.py`) and AutoPR pipelines (`fractalpus/rsi/autopr.py`) seal artifacts with canonical SHA-256 digests (`receipt_sha256`, `payload_sha256`, `receipt_sha256s`) and optional HMAC signatures (`hmac_signature`), with `JEV_API_KEY` strictly optional for deterministic offline-safe parity.
-- **Deep dives:** [SHADOW-RSI-DAEMON.md](SHADOW-RSI-DAEMON.md) · [W23C_META_RSI_AND_MEGA_M.md](W23C_META_RSI_AND_MEGA_M.md) · [W24C_FRONTIER_ARENA_V2.md](W24C_FRONTIER_ARENA_V2.md)
+- **Deep dives:** [SHADOW-RSI-DAEMON.md](reference/SHADOW-RSI-DAEMON.md) · [W23C_META_RSI_AND_MEGA_M.md](archive/research/W23C_META_RSI_AND_MEGA_M.md) · [W24C_FRONTIER_ARENA_V2.md](archive/research/W24C_FRONTIER_ARENA_V2.md)
 
 ---
 
@@ -152,7 +152,7 @@ Fractalpus combines the Rust `fractalpus-cul` crate (`O v1` NDJSON Replay Lab) w
   - **Multi-App Choreographer & Procedural Cerebellum:** `choreographer.py` + `swarm_choreographer.py` (`ChoreographyGraph` DAG orchestration) compose with `fractalpus/smartscripts/trajectory_cerebellum.py` for deterministic local replay with optional hosted `jev-1.16.0` API drift healing.
   - **Tier A/B Safety & Hard Privacy Rail:** `tier_policy.py` enforces autonomous reversible Tier A vs fail-closed per-surface Tier B pauses and `.ops/cul_kill_switch`. Real desktop/browser captures stay strictly local/private outside git (`.ops/`, `.ops/captures/`, `*.cul-capture.png`, `*.cul-capture.mp4` gitignored); the public repo contains approved synthetic artwork/SVGs only.
   - **Visual QA & Offline Lab:** `fractalpus/cul/` retains `jev_vision_pyramid.py`, `visual_pr_gate.py`, `ab_diff_runner.py`, `counterfactual_harness.py`, and `culd_client.py`. The offline static replay viewer (`docs/cul/Fractalpus-CUL-Lab.html`) is preserved with strict zero-network CSP.
-- **Deep dives:** [GHOST-HANDS-CUL.md](GHOST-HANDS-CUL.md) · [cul/README.md](cul/README.md) · [cul_element_store_and_bridge.md](cul_element_store_and_bridge.md) · [cul_multi_agent_pool_b2.md](cul_multi_agent_pool_b2.md) · [W23D_CUL_VISUAL_PR_GATE.md](W23D_CUL_VISUAL_PR_GATE.md)
+- **Deep dives:** [GHOST-HANDS-CUL.md](GHOST-HANDS-CUL.md) · [cul/README.md](cul/README.md) · [cul_element_store_and_bridge.md](reference/cul_element_store_and_bridge.md) · [cul_multi_agent_pool_b2.md](archive/research/cul_multi_agent_pool_b2.md) · [W23D_CUL_VISUAL_PR_GATE.md](archive/research/W23D_CUL_VISUAL_PR_GATE.md)
 
 ---
 
@@ -174,7 +174,7 @@ flowchart LR
 - **Honest offline benchmark (`tiktoken:cl100k_base`, 16 messages, `live_llm_mode: false`):**
   - Generation-time primed: `C3` achieves **`+91.6%` payload / `+90.4%` E2E token reduction** vs. `B0` (`267` vs. `2782` total tokens, `5/16` messages eliminated at `0` tokens, `100.0%` fidelity).
   - Post-hoc `25%` hook retry rate: `C1` (`-4.5%`) and `C2` (`-12.9%`) turn net negative, while `C3` retains **`+76.4%` E2E reduction** (`656` vs. `2782`). Prefer generation-time priming (`FRACTALPUS_WIRE_ENFORCE=audit`) over post-hoc retry blocking.
-- **Deep dive:** [fractalwire_agent_comms.md](fractalwire_agent_comms.md)
+- **Deep dive:** [fractalwire_agent_comms.md](reference/fractalwire_agent_comms.md)
 
 ---
 
@@ -199,7 +199,7 @@ The **self-hosting dogfood loop** (`fractalpus/self_host_dogfood.py` + `hooks/do
 
 - **Observer hook:** `hooks/dogfood_telemetry_hook.py` is a stdlib-only, strictly fail-open, **`< 5 ms` hot-path** observer (`< 1 ms` target in-process) that sanitizes secrets and local home paths before appending to `.ops/cognitive_traces.jsonl` and emitting compact non-blocking `[GRAVEYARD SCAR]` advisories.
 - **Honesty invariant:** `unit_verified != live_verified`. Modeled token savings are labeled separately from measured outcomes, and policy changes revert automatically on negative or contaminated held-out runs.
-- **Deep dives:** [self_host_dogfood_loop.md](self_host_dogfood_loop.md) · [SELF_HOST_LOOP.md](SELF_HOST_LOOP.md) · [META_RSI_VITALS.md](META_RSI_VITALS.md) · [MUTATION_GATE.md](MUTATION_GATE.md) · [RSI_ASTRA_LOOP.md](RSI_ASTRA_LOOP.md) · [RSI_NORTH_STAR.md](RSI_NORTH_STAR.md) · [RSI_WAVE11_TRANSFER.md](RSI_WAVE11_TRANSFER.md)
+- **Deep dives:** [self_host_dogfood_loop.md](archive/research/self_host_dogfood_loop.md) · [SELF_HOST_LOOP.md](reference/SELF_HOST_LOOP.md) · [META_RSI_VITALS.md](reference/META_RSI_VITALS.md) · [MUTATION_GATE.md](reference/MUTATION_GATE.md) · [RSI_ASTRA_LOOP.md](reference/RSI_ASTRA_LOOP.md) · [RSI_NORTH_STAR.md](reference/RSI_NORTH_STAR.md) · [RSI_WAVE11_TRANSFER.md](archive/research/RSI_WAVE11_TRANSFER.md)
 
 ---
 
@@ -207,11 +207,11 @@ The **self-hosting dogfood loop** (`fractalpus/self_host_dogfood.py` + `hooks/do
 
 | Area | Document |
 | :--- | :--- |
-| Cognitive Profiler & Trace-JIT | [cognitive_profiler_trace_jit.md](cognitive_profiler_trace_jit.md) |
-| Blackboard & Collective IQ | [blackboard_collective_iq.md](blackboard_collective_iq.md) |
-| Federated Swarm Protocol | [federated_swarm_protocol_e2.md](federated_swarm_protocol_e2.md) |
-| Shadow Evolution & Eval Firewall | [shadow_evolution_f2.md](shadow_evolution_f2.md) · [eval_firewall_shadow_rsi.md](eval_firewall_shadow_rsi.md) |
-| Active Executable Tablets & Mechanisms | [active_executable_tablets_j3.md](active_executable_tablets_j3.md) · [mechanism_index_h1.md](mechanism_index_h1.md) |
-| BOED Scientist & Second-Order Recursion | [boed_scientist_i1.md](boed_scientist_i1.md) · [second_order_recursion_k1.md](second_order_recursion_k1.md) |
-| Topology Arena & Tile Search | [topology_arena_l1.md](topology_arena_l1.md) · [JEV_TILE_SEARCH_AND_SPOOL.md](JEV_TILE_SEARCH_AND_SPOOL.md) |
-| Setup & Frontier Research | [AGENT-SETUP.md](AGENT-SETUP.md) · [FRONTIER-RESEARCH.md](FRONTIER-RESEARCH.md) |
+| Cognitive Profiler & Trace-JIT | [cognitive_profiler_trace_jit.md](reference/cognitive_profiler_trace_jit.md) |
+| Blackboard & Collective IQ | [blackboard_collective_iq.md](reference/blackboard_collective_iq.md) |
+| Federated Swarm Protocol | [federated_swarm_protocol_e2.md](archive/research/federated_swarm_protocol_e2.md) |
+| Shadow Evolution & Eval Firewall | [shadow_evolution_f2.md](archive/research/shadow_evolution_f2.md) · [eval_firewall_shadow_rsi.md](archive/research/eval_firewall_shadow_rsi.md) |
+| Active Executable Tablets & Mechanisms | [active_executable_tablets_j3.md](archive/research/active_executable_tablets_j3.md) · [mechanism_index_h1.md](archive/research/mechanism_index_h1.md) |
+| BOED Scientist & Second-Order Recursion | [boed_scientist_i1.md](archive/research/boed_scientist_i1.md) · [second_order_recursion_k1.md](archive/research/second_order_recursion_k1.md) |
+| Topology Arena & Tile Search | [topology_arena_l1.md](archive/research/topology_arena_l1.md) · [JEV_TILE_SEARCH_AND_SPOOL.md](reference/JEV_TILE_SEARCH_AND_SPOOL.md) |
+| Setup & Frontier Research | [AGENT-SETUP.md](AGENT-SETUP.md) · [FRONTIER-RESEARCH.md](reference/FRONTIER-RESEARCH.md) |

@@ -1,0 +1,720 @@
+"""Contextual Thompson Sampling bandit for Fractalpus gear routing.
+
+Pure Python 3.10+ stdlib implementation with:
+- Hierarchical backoff over ``(level, role, complexity_bucket, repo_stack)``.
+- Beta(alpha, beta) pass@1 posteriors and Welford online cost/latency tracking.
+- Pareto dominance pruning over candidate gears with sufficient observations.
+- Ingestion from ``.ops/budget_ledger.db``, ``.ops/tier_outcomes.jsonl``,
+  ``.ops/specialization/role_outcomes.jsonl``, and ``.ops/role_outcomes.jsonl``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+import json
+import math
+from pathlib import Path
+import random
+import sqlite3
+from typing import Any
+
+from fractalpus.budget.ledger import (
+    HOSTED_JEV_ENDPOINT,
+    HOSTED_JEV_MODEL_ID,
+    TYPESAFE_STD_2027_INPUT_USD_PER_1M,
+    TYPESAFE_STD_2027_OUTPUT_USD_PER_1M,
+    estimate_hosted_jev_cost_usd,
+)
+
+BANDIT_GEARS: tuple[str, ...] = ("eco", "cruise", "high", "overdrive")
+
+_DEFAULT_GEAR_PRIORS: dict[str, tuple[float, float]] = {
+    "eco": (0.02, 20.0),
+    "cruise": (0.05, 35.0),
+    "high": (0.12, 55.0),
+    "overdrive": (0.25, 80.0),
+}
+
+_COMPLEXITY_MAP: dict[str, str] = {
+    "eco": "low",
+    "low": "low",
+    "cruise": "medium",
+    "medium": "medium",
+    "med": "medium",
+    "high": "high",
+    "overdrive": "critical",
+    "critical": "critical",
+}
+
+_EXT_TO_STACK: dict[str, str] = {
+    ".py": "python",
+    ".pyi": "python",
+    ".rs": "rust",
+    ".ts": "ts",
+    ".tsx": "ts",
+    ".mts": "ts",
+    ".cts": "ts",
+    ".js": "ts",
+    ".jsx": "ts",
+    ".mjs": "ts",
+    ".cjs": "ts",
+}
+
+_MARKER_TO_STACK: tuple[tuple[str, str], ...] = (
+    ("pyproject.toml", "python"),
+    ("setup.py", "python"),
+    ("setup.cfg", "python"),
+    ("requirements.txt", "python"),
+    ("Cargo.toml", "rust"),
+    ("tsconfig.json", "ts"),
+    ("package.json", "ts"),
+)
+
+
+def normalize_complexity_bucket(value: str | None) -> str:
+    """Normalize a complexity/gear label to ``low|medium|high|critical``."""
+    if value is None:
+        return "medium"
+    norm = str(value).strip().lower()
+    return _COMPLEXITY_MAP.get(norm, "medium")
+
+
+def _norm_token(value: str | None, default: str = "*") -> str:
+    if value is None:
+        return default
+    norm = str(value).strip().lower()
+    return norm if norm else default
+
+
+def infer_repo_stack(
+    owned_globs: Sequence[str] | str | None = None,
+    cwd: str | Path | None = None,
+) -> str:
+    """Lightweight stack inference returning ``python|rust|ts|polyglot|unknown``.
+
+    Checks file extensions in *owned_globs* first, then top-level marker files
+    in *cwd*. Avoids full-tree walks.
+    """
+    stacks: set[str] = set()
+
+    if owned_globs:
+        globs: Sequence[str] = (owned_globs,) if isinstance(owned_globs, str) else owned_globs
+        for raw in globs:
+            text = str(raw or "").strip().lower()
+            if not text:
+                continue
+            for ext, stack in _EXT_TO_STACK.items():
+                if text.endswith(ext) or f"{ext} " in text or f"{ext}," in text:
+                    stacks.add(stack)
+
+    if not stacks and cwd is not None:
+        root = Path(cwd)
+        if root.is_dir():
+            for marker, stack in _MARKER_TO_STACK:
+                try:
+                    if (root / marker).exists():
+                        stacks.add(stack)
+                except OSError:
+                    continue
+
+    if not stacks:
+        return "unknown"
+    if len(stacks) == 1:
+        return next(iter(stacks))
+    return "polyglot"
+
+
+@dataclass(frozen=True)
+class BanditContextKey:
+    """Four-part routing context key with hierarchical backoff."""
+
+    level: str
+    role: str
+    complexity_bucket: str
+    repo_stack: str
+
+    def as_str(self) -> str:
+        return f"{self.level}|{self.role}|{self.complexity_bucket}|{self.repo_stack}"
+
+    def as_tuple(self) -> tuple[str, str, str, str]:
+        return (self.level, self.role, self.complexity_bucket, self.repo_stack)
+
+    def backoff_chain(self) -> tuple[BanditContextKey, ...]:
+        """Return ordered backoff keys from most specific to most general."""
+        candidates = (
+            BanditContextKey(self.level, self.role, self.complexity_bucket, self.repo_stack),
+            BanditContextKey(self.level, self.role, self.complexity_bucket, "*"),
+            BanditContextKey(self.level, "*", self.complexity_bucket, "*"),
+            BanditContextKey("*", "*", self.complexity_bucket, "*"),
+        )
+        seen: set[tuple[str, str, str, str]] = set()
+        out: list[BanditContextKey] = []
+        for key in candidates:
+            t = key.as_tuple()
+            if t not in seen:
+                seen.add(t)
+                out.append(key)
+        return tuple(out)
+
+
+@dataclass
+class GearPosterior:
+    """Beta pass@1 posterior and Welford online stats for cost and latency."""
+
+    gear: str
+    alpha: float = 2.0
+    beta: float = 1.0
+    observations: int = 0
+    cost_count: int = 0
+    mean_cost_usd: float = 0.0
+    m2_cost: float = 0.0
+    latency_count: int = 0
+    mean_latency_s: float = 0.0
+    m2_latency: float = 0.0
+
+    @property
+    def mean_pass_prob(self) -> float:
+        denom = self.alpha + self.beta
+        return self.alpha / denom if denom > 0.0 else 0.5
+
+    @property
+    def std_cost_usd(self) -> float:
+        if self.cost_count < 2:
+            return 0.0
+        return math.sqrt(max(0.0, self.m2_cost / (self.cost_count - 1)))
+
+    @property
+    def std_latency_s(self) -> float:
+        if self.latency_count < 2:
+            return 0.0
+        return math.sqrt(max(0.0, self.m2_latency / (self.latency_count - 1)))
+
+    def update(
+        self,
+        *,
+        pass_at_1: bool,
+        cost_usd: float | None = None,
+        latency_s: float | None = None,
+    ) -> None:
+        self.observations += 1
+        if pass_at_1:
+            self.alpha += 1.0
+        else:
+            self.beta += 1.0
+
+        if cost_usd is not None and math.isfinite(cost_usd) and cost_usd >= 0.0:
+            self.cost_count += 1
+            delta = cost_usd - self.mean_cost_usd
+            self.mean_cost_usd += delta / self.cost_count
+            delta2 = cost_usd - self.mean_cost_usd
+            self.m2_cost += delta * delta2
+
+        if latency_s is not None and math.isfinite(latency_s) and latency_s >= 0.0:
+            self.latency_count += 1
+            delta = latency_s - self.mean_latency_s
+            self.mean_latency_s += delta / self.latency_count
+            delta2 = latency_s - self.mean_latency_s
+            self.m2_latency += delta * delta2
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "gear": self.gear,
+            "alpha": round(self.alpha, 6),
+            "beta": round(self.beta, 6),
+            "observations": self.observations,
+            "mean_pass_prob": round(self.mean_pass_prob, 6),
+            "mean_cost_usd": round(self.mean_cost_usd, 6),
+            "m2_cost": round(self.m2_cost, 6),
+            "mean_latency_s": round(self.mean_latency_s, 6),
+            "m2_latency": round(self.m2_latency, 6),
+            "std_cost_usd": round(self.std_cost_usd, 6),
+            "std_latency_s": round(self.std_latency_s, 6),
+        }
+
+
+@dataclass
+class BanditObservation:
+    """Single empirical outcome fed into ``ContextualThompsonBandit``."""
+
+    gear: str
+    level: str
+    role: str
+    complexity_bucket: str
+    repo_stack: str
+    pass_at_1: bool
+    cost_usd: float | None = None
+    latency_s: float | None = None
+    source: str = "manual"
+    conversation_id: str | None = None
+    budget_reservation_id: str | None = None
+
+
+@dataclass
+class BanditSelection:
+    """Result of a Thompson Sampling gear selection."""
+
+    context_key: str
+    selected_gear: str
+    posterior_mean: float
+    sampled_pass_prob: float
+    sampled_utility: float
+    est_cost_usd: float
+    est_latency_s: float
+    observations: int
+    has_empirical_evidence: bool
+    pareto_frontier: list[str]
+    dominated_gears: list[str]
+    gear_posteriors: dict[str, dict[str, Any]]
+    source: str
+    resolved_backoff_key: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "context_key": self.context_key,
+            "selected_gear": self.selected_gear,
+            "posterior_mean": round(self.posterior_mean, 6),
+            "sampled_pass_prob": round(self.sampled_pass_prob, 6),
+            "sampled_utility": round(self.sampled_utility, 6),
+            "est_cost_usd": round(self.est_cost_usd, 6),
+            "est_latency_s": round(self.est_latency_s, 6),
+            "observations": self.observations,
+            "has_empirical_evidence": self.has_empirical_evidence,
+            "pareto_frontier": list(self.pareto_frontier),
+            "dominated_gears": list(self.dominated_gears),
+            "gear_posteriors": {k: dict(v) for k, v in self.gear_posteriors.items()},
+            "source": self.source,
+            "resolved_backoff_key": self.resolved_backoff_key,
+        }
+
+
+def _safe_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(out) or out < 0.0:
+        return None
+    return out
+
+
+def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    rows: list[dict[str, Any]] = []
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                raw = line.strip()
+                if not raw:
+                    continue
+                try:
+                    obj = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(obj, dict):
+                    rows.append(obj)
+    except OSError:
+        return []
+    return rows
+
+
+def _load_budget_actuals(db_path: Path) -> dict[str, float]:
+    """Read ``reservation_id -> actual_usd`` from SQLite in read-only mode."""
+    if not db_path.is_file():
+        return {}
+    actuals: dict[str, float] = {}
+    conn: sqlite3.Connection | None = None
+    try:
+        uri = f"{db_path.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+    except (sqlite3.Error, ValueError, OSError):
+        try:
+            conn = sqlite3.connect(str(db_path), timeout=2.0)
+        except sqlite3.Error:
+            return {}
+    try:
+        cur = conn.execute(
+            "SELECT reservation_id, actual_usd FROM reservations WHERE actual_usd IS NOT NULL"
+        )
+        for res_id, raw_actual in cur.fetchall():
+            if not res_id:
+                continue
+            val = _safe_float(raw_actual)
+            if val is not None:
+                actuals[str(res_id)] = val
+    except sqlite3.Error:
+        return {}
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+    return actuals
+
+
+class ContextualThompsonBandit:
+    """Contextual Thompson Sampling bandit with hierarchical backoff and Pareto pruning."""
+
+    def __init__(
+        self,
+        *,
+        prior_alpha: float = 2.0,
+        prior_beta: float = 1.0,
+        min_obs_for_dominance: int = 3,
+        min_obs_for_context: int = 1,
+        cost_floor: float = 0.001,
+        latency_floor: float = 1.0,
+        utility_floor: float = 1e-6,
+        cost_weight: float = 1.0,
+        latency_weight: float = 0.01,
+        default_gears: Sequence[str] = BANDIT_GEARS,
+    ) -> None:
+        self.prior_alpha = float(prior_alpha)
+        self.prior_beta = float(prior_beta)
+        self.min_obs_for_dominance = int(min_obs_for_dominance)
+        self.min_obs_for_context = int(min_obs_for_context)
+        self.cost_floor = float(cost_floor)
+        self.latency_floor = float(latency_floor)
+        self.utility_floor = float(utility_floor)
+        self.cost_weight = float(cost_weight)
+        self.latency_weight = float(latency_weight)
+        self.default_gears: tuple[str, ...] = tuple(str(g).strip().lower() for g in default_gears)
+        self._posteriors: dict[BanditContextKey, dict[str, GearPosterior]] = {}
+        self._total_observations: int = 0
+
+    def _gear_prior(self, gear: str) -> tuple[float, float]:
+        if gear in _DEFAULT_GEAR_PRIORS:
+            return _DEFAULT_GEAR_PRIORS[gear]
+        return (0.05, 35.0)
+
+    def _get_or_create_posterior(self, key: BanditContextKey, gear: str) -> GearPosterior:
+        bucket = self._posteriors.setdefault(key, {})
+        post = bucket.get(gear)
+        if post is None:
+            post = GearPosterior(gear=gear, alpha=self.prior_alpha, beta=self.prior_beta)
+            bucket[gear] = post
+        return post
+
+    def observe(self, obs: BanditObservation) -> None:
+        gear = str(obs.gear or "").strip().lower()
+        if gear not in self.default_gears:
+            raise ValueError(
+                f"invalid gear {obs.gear!r}; expected one of: {', '.join(self.default_gears)}"
+            )
+        ctx = BanditContextKey(
+            level=_norm_token(obs.level, "*"),
+            role=_norm_token(obs.role, "*"),
+            complexity_bucket=normalize_complexity_bucket(obs.complexity_bucket),
+            repo_stack=_norm_token(obs.repo_stack, "unknown"),
+        )
+        cost_usd = _safe_float(obs.cost_usd)
+        latency_s = _safe_float(obs.latency_s)
+        for key in ctx.backoff_chain():
+            post = self._get_or_create_posterior(key, gear)
+            post.update(pass_at_1=bool(obs.pass_at_1), cost_usd=cost_usd, latency_s=latency_s)
+        self._total_observations += 1
+
+    def ingest_ops_dir(self, ops_dir: str | Path) -> int:
+        """Ingest outcomes from an ``.ops`` directory, gracefully skipping missing/corrupt data."""
+        root = Path(ops_dir)
+        if not root.is_dir():
+            return 0
+
+        budget_actuals = _load_budget_actuals(root / "budget_ledger.db")
+        ingested = 0
+        tier_by_conv: dict[str, dict[str, Any]] = {}
+
+        # 1. .ops/tier_outcomes.jsonl
+        for row in _read_jsonl(root / "tier_outcomes.jsonl"):
+            conv_id = row.get("conversation_id")
+            if conv_id:
+                tier_by_conv[str(conv_id)] = row
+            gear = str(row.get("active_gear") or row.get("gear") or "").strip().lower()
+            if gear not in self.default_gears:
+                continue
+            first_pass = row.get("first_pass_ci")
+            if first_pass is None:
+                first_pass = row.get("merged")
+            if first_pass is None:
+                continue
+            res_id = row.get("budget_reservation_id")
+            cost_usd = (
+                budget_actuals.get(str(res_id))
+                if res_id and str(res_id) in budget_actuals
+                else _safe_float(row.get("actual_usd"))
+            )
+            if cost_usd is None:
+                cost_usd = _safe_float(row.get("cost_per_merged_pr_usd"))
+            latency_s = _safe_float(row.get("wall_seconds") or row.get("latency_s"))
+            self.observe(
+                BanditObservation(
+                    gear=gear,
+                    level=str(row.get("level") or "worker"),
+                    role=str(row.get("role") or "worker"),
+                    complexity_bucket=normalize_complexity_bucket(
+                        row.get("complexity_bucket") or row.get("risk_tier") or gear
+                    ),
+                    repo_stack=str(row.get("repo_stack") or "unknown"),
+                    pass_at_1=bool(first_pass),
+                    cost_usd=cost_usd,
+                    latency_s=latency_s,
+                    source="tier_outcomes",
+                    conversation_id=str(conv_id) if conv_id else None,
+                    budget_reservation_id=str(res_id) if res_id else None,
+                )
+            )
+            ingested += 1
+
+        # 2. .ops/specialization/role_outcomes.jsonl
+        for row in _read_jsonl(root / "specialization" / "role_outcomes.jsonl"):
+            conv_id = str(row.get("conversation_id") or "")
+            linked = tier_by_conv.get(conv_id) if conv_id else None
+            gear = str(
+                row.get("active_gear")
+                or row.get("gear")
+                or (linked.get("active_gear") if linked else "")
+                or ""
+            ).strip().lower()
+            if gear not in self.default_gears:
+                continue
+            pass_val = row.get("first_pass_merge")
+            if pass_val is None:
+                pass_val = row.get("verified_pass")
+            if pass_val is None:
+                pass_val = row.get("ci_passed")
+            if pass_val is None:
+                continue
+            cost_usd = _safe_float(row.get("token_cost_usd") or row.get("cost_usd"))
+            if cost_usd is None and linked is not None:
+                cost_usd = _safe_float(linked.get("actual_usd"))
+            latency_s = _safe_float(row.get("latency_sec") or row.get("latency_s"))
+            if latency_s is None and linked is not None:
+                latency_s = _safe_float(linked.get("wall_seconds"))
+            self.observe(
+                BanditObservation(
+                    gear=gear,
+                    level=str(row.get("level") or (linked.get("level") if linked else "worker")),
+                    role=str(row.get("role_id") or row.get("role") or "worker"),
+                    complexity_bucket=normalize_complexity_bucket(
+                        row.get("complexity_bucket") or row.get("task_family") or gear
+                    ),
+                    repo_stack=str(row.get("repo_stack") or "unknown"),
+                    pass_at_1=bool(pass_val),
+                    cost_usd=cost_usd,
+                    latency_s=latency_s,
+                    source="specialization_role_outcomes",
+                    conversation_id=conv_id or None,
+                )
+            )
+            ingested += 1
+
+        # 3. .ops/role_outcomes.jsonl
+        for row in _read_jsonl(root / "role_outcomes.jsonl"):
+            gear = str(row.get("gear") or row.get("active_gear") or "").strip().lower()
+            if gear not in self.default_gears:
+                continue
+            pass_val = row.get("pass_at_1")
+            if pass_val is None:
+                pass_val = row.get("first_pass_ci")
+            if pass_val is None:
+                pass_val = row.get("verified_pass")
+            if pass_val is None:
+                pass_val = row.get("ci_passed")
+            if pass_val is None:
+                continue
+            cost_usd = _safe_float(row.get("cost_usd") or row.get("token_cost_usd") or row.get("actual_usd"))
+            latency_s = _safe_float(row.get("wall_seconds") or row.get("latency_sec") or row.get("latency_s"))
+            self.observe(
+                BanditObservation(
+                    gear=gear,
+                    level=str(row.get("level") or "worker"),
+                    role=str(row.get("role") or row.get("role_id") or "worker"),
+                    complexity_bucket=normalize_complexity_bucket(
+                        row.get("complexity_bucket") or row.get("task_family") or gear
+                    ),
+                    repo_stack=str(row.get("repo_stack") or "unknown"),
+                    pass_at_1=bool(pass_val),
+                    cost_usd=cost_usd,
+                    latency_s=latency_s,
+                    source="role_outcomes",
+                    conversation_id=str(row["conversation_id"]) if row.get("conversation_id") else None,
+                )
+            )
+            ingested += 1
+
+        return ingested
+
+    @classmethod
+    def from_ops_dir(cls, ops_dir: str | Path, **kwargs: Any) -> ContextualThompsonBandit:
+        bandit = cls(**kwargs)
+        bandit.ingest_ops_dir(ops_dir)
+        return bandit
+
+    def _candidate_gears(
+        self,
+        *,
+        min_gear: str,
+        max_gear: str,
+        gear_order: Sequence[str] | None,
+    ) -> list[str]:
+        order = tuple(str(g).strip().lower() for g in (gear_order or self.default_gears))
+        lo_raw = str(min_gear or order[0]).strip().lower()
+        hi_raw = str(max_gear or order[-1]).strip().lower()
+        lo_idx = order.index(lo_raw) if lo_raw in order else 0
+        hi_idx = order.index(hi_raw) if hi_raw in order else len(order) - 1
+        if lo_idx > hi_idx:
+            lo_idx, hi_idx = hi_idx, lo_idx
+        return list(order[lo_idx : hi_idx + 1])
+
+    def _est_cost_latency(self, post: GearPosterior) -> tuple[float, float]:
+        prior_cost, prior_lat = self._gear_prior(post.gear)
+        est_cost = post.mean_cost_usd if post.cost_count > 0 else prior_cost
+        est_lat = post.mean_latency_s if post.latency_count > 0 else prior_lat
+        return est_cost, est_lat
+
+    def _pareto_prune(
+        self,
+        candidates: list[str],
+        posteriors: dict[str, GearPosterior],
+    ) -> tuple[list[str], list[str]]:
+        dominated: set[str] = set()
+        for a in candidates:
+            pa = posteriors[a]
+            if pa.observations < self.min_obs_for_dominance:
+                continue
+            cost_a, lat_a = self._est_cost_latency(pa)
+            pass_a = pa.mean_pass_prob
+            for b in candidates:
+                if a == b or b in dominated:
+                    continue
+                pb = posteriors[b]
+                if pb.observations < self.min_obs_for_dominance:
+                    continue
+                cost_b, lat_b = self._est_cost_latency(pb)
+                pass_b = pb.mean_pass_prob
+                ge_all = pass_a >= pass_b and cost_a <= cost_b and lat_a <= lat_b
+                strict = pass_a > pass_b or cost_a < cost_b or lat_a < lat_b
+                if ge_all and strict:
+                    dominated.add(b)
+        frontier = [g for g in candidates if g not in dominated]
+        if not frontier:
+            frontier = list(candidates)
+            dominated.clear()
+        return frontier, [g for g in candidates if g in dominated]
+
+    def select(
+        self,
+        *,
+        level: str,
+        role: str,
+        complexity_bucket: str,
+        repo_stack: str = "unknown",
+        min_gear: str = "eco",
+        max_gear: str = "overdrive",
+        seed: int | None = None,
+        cost_weight: float | None = None,
+        latency_weight: float | None = None,
+        gear_order: Sequence[str] | None = None,
+        cfg: dict[str, Any] | None = None,
+    ) -> BanditSelection:
+        _ = cfg  # Reserved for future catalog-driven overrides.
+        candidates = self._candidate_gears(
+            min_gear=min_gear,
+            max_gear=max_gear,
+            gear_order=gear_order,
+        )
+        ctx = BanditContextKey(
+            level=_norm_token(level, "*"),
+            role=_norm_token(role, "*"),
+            complexity_bucket=normalize_complexity_bucket(complexity_bucket),
+            repo_stack=_norm_token(repo_stack, "unknown"),
+        )
+
+        resolved_key: BanditContextKey = ctx
+        resolved_bucket: dict[str, GearPosterior] = {}
+        total_obs = 0
+        for key in ctx.backoff_chain():
+            bucket = self._posteriors.get(key)
+            if not bucket:
+                continue
+            obs_sum = sum(bucket[g].observations for g in candidates if g in bucket)
+            if obs_sum >= self.min_obs_for_context:
+                resolved_key = key
+                resolved_bucket = bucket
+                total_obs = obs_sum
+                break
+
+        has_empirical = total_obs > 0
+        posteriors: dict[str, GearPosterior] = {
+            g: resolved_bucket[g]
+            if g in resolved_bucket
+            else GearPosterior(gear=g, alpha=self.prior_alpha, beta=self.prior_beta)
+            for g in candidates
+        }
+
+        frontier, dominated = self._pareto_prune(candidates, posteriors)
+        cost_w = self.cost_weight if cost_weight is None else float(cost_weight)
+        lat_w = self.latency_weight if latency_weight is None else float(latency_weight)
+        rng = random.Random(seed)
+
+        best_gear = frontier[0]
+        best_utility = -1.0
+        best_sampled_p = 0.0
+        best_est_cost = 0.0
+        best_est_lat = 0.0
+
+        for gear in frontier:
+            post = posteriors[gear]
+            p_hat = rng.betavariate(post.alpha, post.beta)
+            est_cost, est_lat = self._est_cost_latency(post)
+            denom = (
+                cost_w * max(est_cost, self.cost_floor)
+                + lat_w * max(est_lat, self.latency_floor)
+                + self.utility_floor
+            )
+            utility = p_hat / denom
+            if utility > best_utility:
+                best_utility = utility
+                best_gear = gear
+                best_sampled_p = p_hat
+                best_est_cost = est_cost
+                best_est_lat = est_lat
+
+        best_post = posteriors[best_gear]
+        return BanditSelection(
+            context_key=ctx.as_str(),
+            selected_gear=best_gear,
+            posterior_mean=best_post.mean_pass_prob,
+            sampled_pass_prob=best_sampled_p,
+            sampled_utility=best_utility,
+            est_cost_usd=best_est_cost,
+            est_latency_s=best_est_lat,
+            observations=total_obs,
+            has_empirical_evidence=has_empirical,
+            pareto_frontier=frontier,
+            dominated_gears=dominated,
+            gear_posteriors={g: posteriors[g].to_dict() for g in candidates},
+            source="thompson_empirical" if has_empirical else "thompson_prior",
+            resolved_backoff_key=resolved_key.as_str() if has_empirical else "prior",
+        )
+
+
+__all__ = [
+    "BANDIT_GEARS",
+    "HOSTED_JEV_ENDPOINT",
+    "HOSTED_JEV_MODEL_ID",
+    "TYPESAFE_STD_2027_INPUT_USD_PER_1M",
+    "TYPESAFE_STD_2027_OUTPUT_USD_PER_1M",
+    "BanditContextKey",
+    "BanditObservation",
+    "BanditSelection",
+    "ContextualThompsonBandit",
+    "GearPosterior",
+    "estimate_hosted_jev_cost_usd",
+    "infer_repo_stack",
+    "normalize_complexity_bucket",
+]

@@ -195,14 +195,28 @@ def test_bus_resolve_org_bus_preserves_monkeypatch(monkeypatch: pytest.MonkeyPat
         called.append("patched")
         return 0
 
+    prior_mod = types.ModuleType("org_bus")
+    prior_mod.cmd_status = lambda args: 1  # type: ignore[attr-defined]
     fake_mod = types.ModuleType("scripts.org_bus")
     fake_mod.cmd_status = _fake_cmd_status  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "scripts.org_bus", fake_mod)
 
-    resolved = bus_pkg.resolve_org_bus()
-    assert resolved is fake_mod
-    assert resolved.cmd_status(argparse.Namespace()) == 0
-    assert called == ["patched"]
+    prev = bus_pkg.set_org_bus_module(prior_mod)
+    try:
+        # (a) sys.modules["scripts.org_bus"] wins over both _ORG_BUS_MODULE and sys.modules["org_bus"]
+        monkeypatch.setitem(sys.modules, "org_bus", prior_mod)
+        monkeypatch.setitem(sys.modules, "scripts.org_bus", fake_mod)
+        resolved = bus_pkg.resolve_org_bus()
+        assert resolved is fake_mod
+        assert resolved.cmd_status(argparse.Namespace()) == 0
+        assert called == ["patched"]
+
+        # (b) When neither key is in sys.modules, fall back to _ORG_BUS_MODULE (wheel / __main__ contract)
+        monkeypatch.delitem(sys.modules, "scripts.org_bus", raising=False)
+        monkeypatch.delitem(sys.modules, "org_bus", raising=False)
+        assert bus_pkg.resolve_org_bus() is prior_mod
+    finally:
+        # (c) Restore global _ORG_BUS_MODULE so zero state leaks between tests
+        bus_pkg.set_org_bus_module(prev)
 
 
 # ---------------------------------------------------------------------------

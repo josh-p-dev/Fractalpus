@@ -52,11 +52,14 @@ except ImportError:
 
 try:
     from scripts import jev_adapter
-except ImportError:
+except (ImportError, OSError):
     try:
         import jev_adapter  # type: ignore[no-redef]
-    except ImportError:
-        jev_adapter = _load_sibling_module("jev_adapter")  # type: ignore[assignment]
+    except (ImportError, OSError):
+        try:
+            jev_adapter = _load_sibling_module("jev_adapter")  # type: ignore[assignment]
+        except (ImportError, OSError):
+            jev_adapter = None  # type: ignore[assignment]
 
 try:
     from scripts.summary_emitter import emit_summary
@@ -71,33 +74,49 @@ except ImportError:
             def emit_summary(payload: Any, stream: Any = None) -> None:  # type: ignore[misc]
                 (stream or sys.stdout).write(json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n")
 
-DEFAULT_MODEL = jev_adapter.DEFAULT_MODEL
+DEFAULT_MODEL = (
+    getattr(jev_adapter, "DEFAULT_MODEL", "jev-1.16.0")
+    if jev_adapter is not None
+    else "jev-1.16.0"
+)
 DEFAULT_LEDGER_PATH = Path(".ops") / "routing_ledger.jsonl"
+TYPESAFE_STD_2027_INPUT_USD_PER_1M: float | None = None
 try:
-    from fractalpus.budget.ledger import TYPESAFE_STD_2027_INPUT_USD_PER_1M
+    from fractalpus.budget.ledger import (
+        TYPESAFE_STD_2027_INPUT_USD_PER_1M as _LEDGER_INPUT_USD_PER_1M,
+    )
+    TYPESAFE_STD_2027_INPUT_USD_PER_1M = _LEDGER_INPUT_USD_PER_1M
 except ImportError:
     _ledger_mod = sys.modules.get("fractalpus.budget.ledger")
-    if _ledger_mod is None or not hasattr(_ledger_mod, "TYPESAFE_STD_2027_INPUT_USD_PER_1M"):
-        import importlib.util as _importlib_util
-
+    if _ledger_mod is not None and hasattr(_ledger_mod, "TYPESAFE_STD_2027_INPUT_USD_PER_1M"):
+        TYPESAFE_STD_2027_INPUT_USD_PER_1M = getattr(_ledger_mod, "TYPESAFE_STD_2027_INPUT_USD_PER_1M")
+    else:
         _ledger_path = Path(__file__).resolve().parent.parent / "fractalpus" / "budget" / "ledger.py"
-        _ledger_spec = _importlib_util.spec_from_file_location("fractalpus.budget.ledger", _ledger_path)
-        if _ledger_spec is None or _ledger_spec.loader is None:
-            raise ImportError(f"Unable to load fractalpus.budget.ledger from {_ledger_path}")
-        _prev_ledger_mod = sys.modules.get("fractalpus.budget.ledger")
-        _ledger_mod = _importlib_util.module_from_spec(_ledger_spec)
-        sys.modules["fractalpus.budget.ledger"] = _ledger_mod
-        try:
-            _ledger_spec.loader.exec_module(_ledger_mod)
-        except Exception:
-            if _prev_ledger_mod is None:
-                sys.modules.pop("fractalpus.budget.ledger", None)
-            else:
-                sys.modules["fractalpus.budget.ledger"] = _prev_ledger_mod
-            raise
-    TYPESAFE_STD_2027_INPUT_USD_PER_1M = _ledger_mod.TYPESAFE_STD_2027_INPUT_USD_PER_1M
+        if _ledger_path.is_file():
+            import importlib.util as _importlib_util
 
-DEFAULT_INPUT_USD_PER_MTOK = TYPESAFE_STD_2027_INPUT_USD_PER_1M
+            _ledger_spec = _importlib_util.spec_from_file_location("fractalpus.budget.ledger", _ledger_path)
+            if _ledger_spec is not None and _ledger_spec.loader is not None:
+                _prev_ledger_mod = sys.modules.get("fractalpus.budget.ledger")
+                _ledger_mod = _importlib_util.module_from_spec(_ledger_spec)
+                sys.modules["fractalpus.budget.ledger"] = _ledger_mod
+                try:
+                    _ledger_spec.loader.exec_module(_ledger_mod)
+                    TYPESAFE_STD_2027_INPUT_USD_PER_1M = getattr(
+                        _ledger_mod, "TYPESAFE_STD_2027_INPUT_USD_PER_1M", None
+                    )
+                except Exception:
+                    if _prev_ledger_mod is None:
+                        sys.modules.pop("fractalpus.budget.ledger", None)
+                    else:
+                        sys.modules["fractalpus.budget.ledger"] = _prev_ledger_mod
+                    TYPESAFE_STD_2027_INPUT_USD_PER_1M = None
+    if TYPESAFE_STD_2027_INPUT_USD_PER_1M is None and jev_adapter is not None:
+        TYPESAFE_STD_2027_INPUT_USD_PER_1M = getattr(
+            jev_adapter, "TYPESAFE_STD_2027_INPUT_USD_PER_1M", None
+        )
+
+DEFAULT_INPUT_USD_PER_MTOK: float | None = TYPESAFE_STD_2027_INPUT_USD_PER_1M
 DEFAULT_MAX_SECONDS = 2.5
 DEFAULT_CALLER_SCOPE = "jev_tile_search"
 MAX_QUESTION_CONTEXT_CHARS = 24000
@@ -648,7 +667,14 @@ def search_haystack(
         )
 
     tiles = tile_text(text, path=path, max_chars=max_chars, overlap_chars=overlap_chars)
-    should_call = bool(live) if live is not None else (effective_opener is not None or jev_adapter.is_configured())
+    should_call = (
+        jev_adapter is not None
+        and (
+            bool(live)
+            if live is not None
+            else (effective_opener is not None or jev_adapter.is_configured())
+        )
+    )
 
     if not should_call:
         det = extract_deterministic_matches(text, query, path=path, top_k=top_k)
@@ -960,10 +986,12 @@ def search_file(
 def estimate_usd_cost(
     input_tokens: int | None,
     *,
-    usd_per_mtok: float = DEFAULT_INPUT_USD_PER_MTOK,
+    usd_per_mtok: float | None = DEFAULT_INPUT_USD_PER_MTOK,
 ) -> float:
     """Deterministically estimate USD input cost for a tile-search run."""
     if input_tokens is None or isinstance(input_tokens, bool) or input_tokens <= 0:
+        return 0.0
+    if usd_per_mtok is None:
         return 0.0
     return round((int(input_tokens) / 1_000_000.0) * float(usd_per_mtok), 8)
 

@@ -330,7 +330,7 @@ def _run_shared_downstream_init(package_root: Path) -> dict[str, Any]:
         env["PYTHONPATH"] = f"{pkg_str}{os.pathsep}{existing_pp}" if existing_pp else pkg_str
 
         proc = subprocess.run(
-            [sys.executable, "-m", "fractalpus", "init", str(tmp_dir)],
+            [sys.executable, "-B", "-m", "fractalpus", "init", str(tmp_dir)],
             cwd=str(package_root),
             env=env,
             capture_output=True,

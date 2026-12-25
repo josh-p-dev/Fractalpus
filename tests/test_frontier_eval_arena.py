@@ -506,3 +506,62 @@ def test_compare_release_receipts_promotes_frontier_strict_improvement() -> None
     assert cmp_res.verdict == "PROMOTE"
     assert cmp_res.monotonic_improvement is True
     assert cmp_res.pareto_dominates is True
+
+
+def test_frontier_env_hygiene_and_path_scrubbing(tmp_path: Path) -> None:
+    env_empty = ft._scrubbed_env()
+    assert env_empty["PYTHONPATH"] == ""
+    assert env_empty["PYTHONNOUSERSITE"] == "1"
+    assert env_empty["PYTHONIOENCODING"] == "utf-8"
+
+    env_scoped = ft._scrubbed_env(tmp_path)
+    assert env_scoped["PYTHONPATH"] == str(tmp_path.resolve())
+    assert env_scoped["PYTHONNOUSERSITE"] == "1"
+
+    home = Path.home()
+    scrubbed = ft._scrub_path_for_receipt(home / "sandbox" / "repo")
+    assert str(home).lower() not in scrubbed.lower()
+    assert scrubbed.startswith("<USERPROFILE>")
+
+
+def test_compare_frontier_receipts_fails_closed_on_both_false_axis_critical() -> None:
+    base = _make_frontier_receipt(
+        scores=(0.70, 0.70, 0.70),
+        all_critical_ok=True,
+        critical_flags=(True, False, True),
+    )
+    cand = _make_frontier_receipt(
+        scores=(0.90, 0.90, 0.90),
+        all_critical_ok=True,
+        critical_flags=(True, False, True),
+    )
+    res = ft.compare_frontier_receipts(base, cand)
+    assert res["verdict"] == "AUTO_REVERT"
+    assert res["monotonic_improvement"] is False
+    assert any("critical_regression:2:" in r for r in res["critical_regressions"])
+
+
+def test_loopback_server_instances_have_isolated_stores() -> None:
+    s1 = ft._LoopbackServer(("127.0.0.1", 0), ft._LoopbackHandler)
+    s2 = ft._LoopbackServer(("127.0.0.1", 0), ft._LoopbackHandler)
+    try:
+        s1.payload_store["last"] = {"id": 1}
+        assert "last" not in s2.payload_store
+    finally:
+        s1.server_close()
+        s2.server_close()
+
+
+def test_singularity_arena_module_entrypoint_executes_cli() -> None:
+    proc = subprocess.run(
+        [sys.executable, "-B", "-m", "fractalpus.arena.singularity_arena", "--help"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0
+    assert "--frontier" in proc.stdout

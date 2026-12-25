@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from fractalpus.smartscripts import ops_autopilot
+from fractalpus.smartscripts.jev_s1_adapter import JevS1Decision
 from fractalpus.smartscripts.ops_pack import (
     _assert_no_delete_branch,
     resolve_repo_slug,
@@ -535,3 +536,381 @@ def test_milestone_release_refuses_retag_and_never_forces(tmp_path: Path) -> Non
         if cmd[:2] == ["git", "tag"]:
             assert "--force" not in cmd
             assert "-f" not in cmd
+
+
+# ---------------------------------------------------------------------------
+# 6. w10-1b behavioral regressions
+# ---------------------------------------------------------------------------
+
+
+def test_ci_triage_jev_s1_decision_schema_and_receipt_propagation(
+    tmp_path: Path,
+) -> None:
+    repo = _init_git_repo(
+        tmp_path / "ci_jev_ok",
+        remote_url="https://github.com/org/repo.git",
+    )
+    captured: dict[str, Any] = {}
+
+    def fake_jev(
+        *,
+        state: dict[str, Any],
+        questions: list[dict[str, Any]],
+        caller_scope: str,
+    ) -> JevS1Decision:
+        captured["state"] = state
+        captured["questions"] = questions
+        captured["caller_scope"] = caller_scope
+        return JevS1Decision(
+            status="ok",
+            answer={"answers": {"ci_triage_class": {"choice": "flake_infra"}}},
+            call_id="call-test-001",
+            answered_model="jev-1.16.0",
+            latency_ms=142.5,
+            input_tokens=120,
+            output_tokens=12,
+            estimated_cost_usd=0.00042,
+        )
+
+    result = run_ci_triage_sniper(
+        repo_root=repo,
+        apply=False,
+        use_jev=True,
+        jev_fn=fake_jev,
+        runner=_make_ci_runner("Connection reset by peer", files=["src/net.py"]),
+    )
+
+    assert captured["caller_scope"] == "fractalpus.smartscripts.ci_triage"
+    assert isinstance(captured["state"], dict)
+    assert "snippet" in captured["state"]
+    assert captured["state"]["files"] == ["src/net.py"]
+
+    q = captured["questions"][0]
+    assert q["id"] == "ci_triage_class"
+    assert q["type"] == "choice"
+    assert isinstance(q["instructions"], str) and q["instructions"].strip()
+    assert isinstance(q["criteria"], dict)
+    assert "trivial_single_file_fix" in q["criteria"]
+    assert "flake_infra" in q["criteria"]
+
+    assert result["jev_used"] is True
+    assert result["jev_fallback_used"] is False
+    assert result["total_jev_cost_usd"] == pytest.approx(0.00042)
+    assert result["jev_receipts"]
+
+    item = result["triaged"][0]
+    assert item["classification"] == "flake_infra"
+    receipt = item["jev_receipt"]
+    assert receipt["call_id"] == "call-test-001"
+    assert receipt["answered_model"] == "jev-1.16.0"
+    assert receipt["status"] == "ok"
+    assert receipt["error_reason"] is None
+    assert receipt["estimated_cost_usd"] == pytest.approx(0.00042)
+    assert receipt["pricing_basis"]
+
+
+def test_ci_triage_jev_fallback_records_explicit_error_reason(tmp_path: Path) -> None:
+    repo = _init_git_repo(
+        tmp_path / "ci_jev_err",
+        remote_url="https://github.com/org/repo.git",
+    )
+
+    def raising_jev(*, state: Any, questions: Any, caller_scope: str) -> Any:
+        raise TimeoutError("hosted jev timed out")
+
+    r_exc = run_ci_triage_sniper(
+        repo_root=repo,
+        apply=False,
+        use_jev=True,
+        jev_fn=raising_jev,
+        runner=_make_ci_runner("ERROR boom", files=["src/a.py"]),
+    )
+    exc_receipt = r_exc["triaged"][0]["jev_receipt"]
+    assert r_exc["triaged"][0]["jev_fallback_used"] is True
+    assert exc_receipt["status"] == "error"
+    assert exc_receipt["error_reason"]
+    assert "TimeoutError" in exc_receipt["error_reason"]
+
+    def status_err_jev(*, state: Any, questions: Any, caller_scope: str) -> JevS1Decision:
+        return JevS1Decision(
+            status="error",
+            answer=None,
+            skipped_reason="http_503",
+            answered_model="jev-1.16.0",
+        )
+
+    r_status = run_ci_triage_sniper(
+        repo_root=repo,
+        apply=False,
+        use_jev=True,
+        jev_fn=status_err_jev,
+        runner=_make_ci_runner("ERROR boom", files=["src/a.py"]),
+    )
+    st_receipt = r_status["triaged"][0]["jev_receipt"]
+    assert r_status["triaged"][0]["jev_fallback_used"] is True
+    assert st_receipt["status"] == "error"
+    assert st_receipt["error_reason"] == "http_503"
+
+
+def test_shift_hygiene_resolves_shifts_dir_relative_and_absolute(tmp_path: Path) -> None:
+    # Relative paths.shifts_dir
+    rel_repo = _init_git_repo(tmp_path / "rel_cfg_repo")
+    rel_shifts = rel_repo / "custom" / "my-shifts"
+    (rel_repo / ".ops").mkdir(parents=True, exist_ok=True)
+    (rel_repo / ".ops" / "fractalpus.json").write_text(
+        json.dumps({"paths": {"shifts_dir": "custom/my-shifts"}}),
+        encoding="utf-8",
+    )
+    rel_done = _write_shift_card(
+        rel_shifts, "done.json", {"id": "d1", "tier": "L3", "status": "completed"}
+    )
+    rel_res = run_shift_hygiene_reaper(repo_root=rel_repo, apply=False)
+    assert str(rel_done) in rel_res["would_archive_cards"]
+
+    # Absolute paths.shifts_dir
+    abs_repo = _init_git_repo(tmp_path / "abs_cfg_repo")
+    abs_shifts = tmp_path / "external_shifts_dir"
+    (abs_repo / ".ops").mkdir(parents=True, exist_ok=True)
+    (abs_repo / ".ops" / "fractalpus.json").write_text(
+        json.dumps({"paths": {"shifts_dir": str(abs_shifts)}}),
+        encoding="utf-8",
+    )
+    abs_done = _write_shift_card(
+        abs_shifts, "done_abs.json", {"id": "d2", "tier": "L3", "status": "completed"}
+    )
+    abs_res = run_shift_hygiene_reaper(repo_root=abs_repo, apply=False)
+    assert str(abs_done) in abs_res["would_archive_cards"]
+
+
+def test_shift_hygiene_protects_level_tier_and_annotations_pinned(
+    tmp_path: Path,
+) -> None:
+    repo = _init_git_repo(tmp_path / "protect_repo")
+    shifts_dir = repo / ".ops" / "shifts"
+
+    tier_active = _write_shift_card(
+        shifts_dir, "tier_l1.json", {"id": "t1", "tier": "L1", "status": "running"}
+    )
+    level_active = _write_shift_card(
+        shifts_dir, "level_l0.json", {"id": "l0", "level": "L0", "status": "active"}
+    )
+    ann_pinned = _write_shift_card(
+        shifts_dir,
+        "ann_pinned.json",
+        {
+            "id": "p1",
+            "tier": "L3",
+            "status": "completed",
+            "annotations": {"pinned": True},
+        },
+    )
+    normal_done = _write_shift_card(
+        shifts_dir, "normal_done.json", {"id": "nd", "tier": "L3", "status": "completed"}
+    )
+
+    res = run_shift_hygiene_reaper(repo_root=repo, shifts_dir=shifts_dir, apply=False)
+    protected = set(res["protected_active_cards"])
+    would_archive = set(res["would_archive_cards"])
+    assert str(tier_active) in protected
+    assert str(level_active) in protected
+    assert str(ann_pinned) in protected
+    assert str(normal_done) in would_archive
+
+
+def test_shift_hygiene_excludes_open_type_epic_from_stale_issues(
+    tmp_path: Path,
+) -> None:
+    repo = _init_git_repo(
+        tmp_path / "stale_repo",
+        remote_url="https://github.com/org/repo.git",
+    )
+    closed_epics = [{"number": 100, "title": "Old Epic"}]
+    open_issues = [
+        {
+            "number": 201,
+            "title": "New Epic (dict label)",
+            "labels": [{"name": "type:epic"}],
+            "body": "Follows #100",
+        },
+        {
+            "number": 202,
+            "title": "New Epic (str label)",
+            "labels": ["TYPE:EPIC"],
+            "body": "Follows #100",
+        },
+        {
+            "number": 203,
+            "title": "Orphan task",
+            "labels": [{"name": "area:ops"}],
+            "body": "Tracking work for #100",
+        },
+    ]
+
+    def runner(cmd: list[str], **kwargs: Any) -> tuple[int, str, str]:
+        if cmd[:3] == ["gh", "issue", "list"]:
+            if "closed" in cmd:
+                return 0, json.dumps(closed_epics), ""
+            if "open" in cmd:
+                return 0, json.dumps(open_issues), ""
+        if cmd[:2] == ["git", "-C"] and "worktree" in cmd:
+            return 0, "", ""
+        return 0, "", ""
+
+    res = run_shift_hygiene_reaper(repo_root=repo, apply=False, runner=runner)
+    stale_nums = {entry["number"] for entry in res["stale_issues"]}
+    assert 203 in stale_nums
+    assert 201 not in stale_nums
+    assert 202 not in stale_nums
+
+
+def test_merge_train_head_ref_oid_guard(tmp_path: Path) -> None:
+    repo = _init_git_repo(
+        tmp_path / "mt_oid",
+        remote_url="https://github.com/org/repo.git",
+    )
+    prs = [
+        {
+            "number": 11,
+            "title": "feat: no oid",
+            "body": "",
+            "headRefName": "feat/no-oid",
+            "headRefOid": "",
+            "isDraft": False,
+            "mergeable": "MERGEABLE",
+            "statusCheckRollup": [{"conclusion": "SUCCESS", "state": "SUCCESS"}],
+            "files": [{"path": "src/no_oid.py"}],
+        },
+        {
+            "number": 12,
+            "title": "feat: with oid",
+            "body": "",
+            "headRefName": "feat/with-oid",
+            "headRefOid": "abc123def456",
+            "isDraft": False,
+            "mergeable": "MERGEABLE",
+            "statusCheckRollup": [{"conclusion": "SUCCESS", "state": "SUCCESS"}],
+            "files": [{"path": "src/with_oid.py"}],
+        },
+    ]
+    recorded: list[list[str]] = []
+    res = run_merge_train_autopilot(
+        repo_root=repo,
+        apply=False,
+        runner=_make_merge_runner(prs, recorded),
+    )
+    by_num = {entry["number"]: entry["command"] for entry in res["would_merge"]}
+    assert "--match-head-commit" not in by_num[11]
+    assert "--match-head-commit" in by_num[12]
+    idx = by_num[12].index("--match-head-commit")
+    assert by_num[12][idx + 1] == "abc123def456"
+
+
+def test_ops_autopilot_dry_run_all_runs_steps_concurrently(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    from fractalpus.smartscripts import ops_pack
+
+    repo = _init_git_repo(
+        tmp_path / "concurrent_repo",
+        remote_url="https://github.com/org/repo.git",
+    )
+    barrier = threading.Barrier(3, timeout=3.0)
+    entered: list[str] = []
+    lock = threading.Lock()
+
+    def _make_step(name: str) -> Any:
+        def _step(**kwargs: Any) -> dict[str, Any]:
+            with lock:
+                entered.append(name)
+            barrier.wait()
+            return {"mode": "dry_run", "errors": []}
+
+        return _step
+
+    monkeypatch.setattr(ops_pack, "run_merge_train_autopilot", _make_step("merge-train"))
+    monkeypatch.setattr(ops_pack, "run_ci_triage_sniper", _make_step("ci-triage"))
+    monkeypatch.setattr(ops_pack, "run_shift_hygiene_reaper", _make_step("hygiene-reap"))
+
+    report = ops_autopilot.run_autopilot_cycle(
+        mode="all",
+        repo_root=repo,
+        apply=False,
+    )
+    assert set(entered) == {"merge-train", "ci-triage", "hygiene-reap"}
+    assert report["within_5s_budget"] is True
+    assert report["errors"] == []
+
+
+def test_shift_hygiene_protects_omitted_status_bus_cards_and_archives_retired_flag(
+    tmp_path: Path,
+) -> None:
+    repo = _init_git_repo(tmp_path / "bus_cards_repo")
+    shifts_dir = repo / ".ops" / "shifts"
+
+    l0_bus = _write_shift_card(
+        shifts_dir, "l0_bus.json", {"id": "l0-bus", "level": "L0"}
+    )
+    l1_bus = _write_shift_card(
+        shifts_dir, "l1_bus.json", {"id": "l1-bus", "level": "L1"}
+    )
+    l3_retired = _write_shift_card(
+        shifts_dir, "l3_retired.json", {"id": "l3-ret", "level": "L3", "retired": True}
+    )
+
+    dry = run_shift_hygiene_reaper(repo_root=repo, shifts_dir=shifts_dir, apply=False)
+    assert str(l0_bus) in dry["protected_active_cards"]
+    assert str(l1_bus) in dry["protected_active_cards"]
+    assert str(l0_bus) not in dry["would_archive_cards"]
+    assert str(l1_bus) not in dry["would_archive_cards"]
+    assert str(l3_retired) in dry["would_archive_cards"]
+
+    applied = run_shift_hygiene_reaper(repo_root=repo, shifts_dir=shifts_dir, apply=True)
+    assert str(l0_bus) in applied["protected_active_cards"]
+    assert str(l1_bus) in applied["protected_active_cards"]
+    assert l0_bus.exists()
+    assert l1_bus.exists()
+    assert not l3_retired.exists()
+    assert (shifts_dir / "archive" / "l3_retired.json").exists()
+
+
+def test_smartscripts_module_invocation_has_no_runpy_runtime_warning() -> None:
+    import sys
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-W",
+            "error::RuntimeWarning",
+            "-m",
+            "fractalpus.smartscripts.ops_autopilot",
+            "--help",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    assert "RuntimeWarning" not in proc.stderr
+
+
+def test_smartscripts_pep562_lazy_exports_resolve() -> None:
+    import fractalpus.smartscripts as ss
+    from fractalpus.smartscripts import (
+        CerebellumAutoCompiler,
+        HybridDagExecutor,
+        SmartScriptCompiler,
+        ops_autopilot as imported_ops_autopilot,
+    )
+
+    assert ss.ops_autopilot is imported_ops_autopilot
+    assert ss.SmartScriptCompiler is SmartScriptCompiler
+    assert ss.HybridDagExecutor is HybridDagExecutor
+    assert ss.CerebellumAutoCompiler is CerebellumAutoCompiler
+    assert "ops_autopilot" in dir(ss)
+    with pytest.raises(AttributeError):
+        _ = getattr(ss, "does_not_exist_symbol_xyz")

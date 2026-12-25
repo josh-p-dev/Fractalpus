@@ -9,6 +9,8 @@
 
 | Capability | What It Does & Why It's Powerful | Just Tell Your Agent... | Exact Command |
 | :--- | :--- | :--- | :--- |
+| **Cellular Kernel, Anti-Fossilization, SmartScripts v2 & Layer-4 Sleep Autophagy (`v3.5.0+`)** | Self-registering cellular CLI/bus/organ-probe kernel, Polyglot `fractalpus architect` Amdahl Contention Radar, SmartScript v2 Hybrid DAG Executor, Layer-4 Sleep Autophagy & Entropy Reaper, and 3-Axis Non-Ceiling Frontier Eval Arena. | *"Run the cellular architecture audit or SmartScripts v2 DAG pipeline."* | `fractalpus architect` / `fractalpus script list` |
+| **Project Ghost Hands (MAX CUL v4, `v3.4.0+`)** | 3-tier Windows HDESK + Watchable Virtual Desktops + Dual-Mode Real Chrome/Edge Swarm Bridge + Autonomic Tier A/B policy + **Hard Privacy Rail** (private local captures only; public repo contains approved synthetic artwork/SVGs only). | *"Drive desktop apps or parallel browsers with Ghost Hands under Tier A/B safety rails."* | `fractalpus hands status` / `fractalpus cul status` |
 | **Sleep Consolidation & Living Brain Engine (`v3.0–v3.3`)** | Auto-graveyard antibody injection, cognitive-trace to `$0` local SmartScript mining, GEPA evolving specialization overlays, watch/shift compaction, and post-release sleep consolidation. | *"Run sleep consolidation and inspect recent graveyard antibodies."* | `fractalpus rsi cycle` / `fractalpus script list` |
 | **RepoGraph Co-Change Disjoint Wave Planner & Box-A/Box-Z Tournament** | Incremental AST + co-change wave planner (`464ms`, `0` file overlaps) paired with Box-A/Box-Z speculative patch tournaments (`6.43x` speedup) for safe parallel execution. | *"Plan disjoint parallel waves from the RepoGraph co-change index."* | `fractalpus status` / `fractalpus capabilities --json` |
 | **Auto-CUL Visual PR Gate & MAX CUL v3 Offline Replay Lab** | Deterministic-first UI automation (`fractalpus/cul/`: `jev_vision_pyramid.py`, `visual_pr_gate.py`, `ab_diff_runner.py`, `counterfactual_harness.py`, `cdp_channel.py`), Windows Rust DXGI `cul_cli.exe`, Playwright visual QA, and offline static `docs/cul/Fractalpus-CUL-Lab.html`. | *"Run the CUL visual QA gate or offline replay validator."* | `fractalpus cul visual-qa` / `node docs/cul/check.mjs --self-test` |
@@ -27,8 +29,6 @@
 
 Items below are tracked in [ROADMAP.md](./ROADMAP.md) and open GitHub milestones — they are **not** yet shipped as default-on `v3.5.0` capabilities:
 
-- **`v3.4.0` — Project Ghost Hands (MAX CUL v4)**: 3-tier Windows HDESK + Watchable Virtual Desktops + Dual-Mode Real Chrome/Edge Swarm Bridge + **Hard Privacy Rail** (private local captures only; public repo contains approved synthetic artwork/SVGs only).
-- **`v3.5.0` — Procedural Cerebellum**: Trajectory compilation to `<50ms` `$0` local SmartScripts paired with a hosted-Jev Vision (`https://api.typesafe.ai`, `jev-1.16.0`) drift self-healer.
 - **`v3.6.0` — Multi-App Swarm Choreography**: Coordinated multi-application workflows and a Cross-Desktop Stigmergic State Bus.
 - **`v3.7.0+` — Multi-Domain Holdout Arena Self-Evolution**: Continuous cross-domain holdout benchmarking and hash-sealed autonomous policy evolution.
 

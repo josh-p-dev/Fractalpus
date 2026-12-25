@@ -44,22 +44,65 @@ except ImportError:
         _env_spec.loader.exec_module(_env)
 
 
+_SCRIPT_LOAD_ERRORS: dict[str, str] = {}
+
+
 def _load_script_module(module_name: str, *, required: bool = False):
+    errors: list[str] = []
     try:
-        return __import__(f"scripts.{module_name}", fromlist=[module_name])
-    except ImportError:
-        pass
+        mod = __import__(f"scripts.{module_name}", fromlist=[module_name])
+        _SCRIPT_LOAD_ERRORS.pop(module_name, None)
+        return mod
+    except (ImportError, OSError) as exc:
+        errors.append(f"pkg:{type(exc).__name__}:{exc}")
     cached = sys.modules.get(module_name)
     if cached is not None:
+        _SCRIPT_LOAD_ERRORS.pop(module_name, None)
         return cached
     try:
         mod = _env.load_script_module(module_name)
         sys.modules.setdefault(module_name, mod)
+        _SCRIPT_LOAD_ERRORS.pop(module_name, None)
         return mod
-    except (ImportError, OSError):
-        if required:
-            raise
-        return None
+    except (ImportError, OSError) as exc:
+        errors.append(f"env:{type(exc).__name__}:{exc}")
+    script_path = _REPO_ROOT / "scripts" / f"{module_name}.py"
+    if script_path.is_file():
+        import importlib.util as _importlib_util
+
+        spec_name = f"scripts.{module_name}"
+        prev_pkg_mod = sys.modules.get(spec_name)
+        prev_bare_mod = sys.modules.get(module_name)
+        try:
+            spec = _importlib_util.spec_from_file_location(spec_name, script_path)
+            if spec is None or spec.loader is None:
+                raise ImportError(f"Unable to load {module_name} from {script_path}")
+            mod = _importlib_util.module_from_spec(spec)
+            sys.modules[spec_name] = mod
+            sys.modules.setdefault(module_name, mod)
+            spec.loader.exec_module(mod)
+            _SCRIPT_LOAD_ERRORS.pop(module_name, None)
+            return mod
+        except (ImportError, OSError) as exc:
+            if prev_pkg_mod is None:
+                sys.modules.pop(spec_name, None)
+            else:
+                sys.modules[spec_name] = prev_pkg_mod
+            if prev_bare_mod is None:
+                sys.modules.pop(module_name, None)
+            else:
+                sys.modules[module_name] = prev_bare_mod
+            errors.append(f"file:{type(exc).__name__}:{exc}")
+            _SCRIPT_LOAD_ERRORS[module_name] = errors[-1][:240]
+            if required:
+                raise
+            return None
+    _SCRIPT_LOAD_ERRORS[module_name] = (errors[-1] if errors else f"missing:{script_path}")[:240]
+    if required:
+        raise ImportError(
+            f"Could not load script module {module_name!r}: {_SCRIPT_LOAD_ERRORS[module_name]}"
+        )
+    return None
 
 
 jev_tile_search = _load_script_module("jev_tile_search", required=False)
@@ -568,7 +611,11 @@ def classify_keep_filter(
 
     search_fn = getattr(jev_tile_search, "search_haystack", None) if jev_tile_search is not None else None
     if not callable(search_fn):
-        return _offline_fallback("jev_unavailable", ["jev_tile_search_unavailable"])
+        reasons = ["jev_tile_search_unavailable"]
+        load_err = _SCRIPT_LOAD_ERRORS.get("jev_tile_search")
+        if load_err:
+            reasons.append(load_err)
+        return _offline_fallback("jev_unavailable", reasons)
 
     search_kwargs: dict[str, Any] = {
         "path": spool_path,

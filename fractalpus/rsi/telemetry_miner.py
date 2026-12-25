@@ -51,6 +51,22 @@ _PRUNED_DIR_NAMES = frozenset({
     ".venv",
     ".pytest_cache",
 })
+_FRACTION_RE = re.compile(r"^\s*(\d+)\s*/\s*(\d+)\s*$")
+_MERGE_SHA_KEYS = (
+    "merged_sha",
+    "merge_sha",
+    "merge_commit_sha",
+    "merged_main_sha",
+    "merged_origin_main_sha",
+    "merged_at",
+)
+_MERGE_LIST_KEYS = ("merged_prs", "wave4_prs_merged", "prs_merged")
+_NESTED_PR_KEYS = ("ci", "verification", "verification_gate", "pr")
+_NESTED_CI_KEYS = ("ci", "ci_receipt", "verification", "verification_gate")
+_NESTED_CI_UNPREFIXED_KEYS = frozenset({"ci", "ci_receipt"})
+_CI_STATUS_PASS_VALUES = frozenset({"pass", "passed", "green", "ok", "success"})
+_CI_STATUS_FAIL_VALUES = frozenset({"fail", "failed", "red", "error", "failing"})
+_CI_STATUS_FAIL_PREFIXES = ("fail", "error")
 
 
 def _should_prune_dir(dirname: str) -> bool:
@@ -164,6 +180,262 @@ def _safe_float(value: Any, default: float = 0.0) -> float:
         except ValueError:
             return default
     return default
+
+
+def _safe_bool_or_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool):
+        return 1 if value else 0
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    if isinstance(value, str):
+        raw = value.strip().lower()
+        if raw == "true":
+            return 1
+        if raw == "false":
+            return 0
+        try:
+            return int(raw)
+        except ValueError:
+            return default
+    return default
+
+
+def _parse_fraction_str(value: Any) -> tuple[int, int] | None:
+    if not isinstance(value, str):
+        return None
+    match = _FRACTION_RE.match(value)
+    if not match:
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
+def _first_non_empty_str(*values: Any) -> str:
+    for value in values:
+        if isinstance(value, str):
+            cleaned = value.strip()
+            if cleaned:
+                return cleaned
+    return ""
+
+
+def _pick_value(keys: Sequence[str], *mappings: Mapping[str, Any]) -> Any:
+    for mapping in mappings:
+        for key in keys:
+            if key in mapping and mapping[key] is not None:
+                return mapping[key]
+    return None
+
+
+def _pick_first_iso_utc(keys: Sequence[str], *mappings: Mapping[str, Any]) -> datetime | None:
+    for mapping in mappings:
+        for key in keys:
+            dt = _parse_iso_utc(mapping.get(key))
+            if dt is not None:
+                return dt
+    return None
+
+
+def _classify_ci_status(value: Any) -> tuple[int, int] | None:
+    if not isinstance(value, str):
+        return None
+    lower = value.strip().lower()
+    if not lower:
+        return None
+    if lower in _CI_STATUS_PASS_VALUES:
+        return (1, 0)
+    if lower in _CI_STATUS_FAIL_VALUES or lower.startswith(_CI_STATUS_FAIL_PREFIXES):
+        return (0, 1)
+    return None
+
+
+def _has_merge_signal(mapping: Mapping[str, Any], *, include_lists: bool = True) -> bool:
+    if mapping.get("pr_merged") is True or mapping.get("merged") is True:
+        return True
+    for key in _MERGE_SHA_KEYS:
+        if _first_non_empty_str(mapping.get(key)):
+            return True
+    pr_status = _first_non_empty_str(mapping.get("pr_status"), mapping.get("pr_state")).lower()
+    if pr_status == "merged":
+        return True
+    if include_lists:
+        for key in _MERGE_LIST_KEYS:
+            val = mapping.get(key)
+            if isinstance(val, list) and len(val) > 0:
+                return True
+    return False
+
+
+def _extract_pr_merged(done_data: Mapping[str, Any]) -> bool:
+    if _has_merge_signal(done_data, include_lists=True):
+        return True
+    for nested_key in _NESTED_PR_KEYS:
+        nested = done_data.get(nested_key)
+        if isinstance(nested, Mapping) and _has_merge_signal(nested, include_lists=False):
+            return True
+    return False
+
+
+def _extract_ci_from_mapping(
+    data: Mapping[str, Any],
+    *,
+    allow_unprefixed: bool = False,
+) -> tuple[int, int, bool, bool]:
+    ci_passed = 0
+    ci_failed = 0
+    saw_signal = False
+    explicit_ci_passed_false = False
+
+    passed_keys = ("ci_passed", "passed") if allow_unprefixed else ("ci_passed",)
+    for key in passed_keys:
+        raw = data.get(key)
+        if raw is None:
+            continue
+        saw_signal = True
+        if raw is False:
+            explicit_ci_passed_false = True
+            continue
+        frac = _parse_fraction_str(raw)
+        if frac is not None:
+            num, den = frac
+            ci_passed = max(ci_passed, num)
+            if den > num:
+                ci_failed = max(ci_failed, den - num)
+        else:
+            ci_passed = max(ci_passed, max(0, _safe_bool_or_int(raw)))
+
+    green_keys = (
+        ("ci_green", "ci_checks_all_green", "green", "all_green")
+        if allow_unprefixed
+        else ("ci_green", "ci_checks_all_green")
+    )
+    for key in green_keys:
+        raw = data.get(key)
+        if raw is None:
+            continue
+        saw_signal = True
+        if raw is False:
+            explicit_ci_passed_false = True
+        else:
+            ci_passed = max(ci_passed, max(0, _safe_bool_or_int(raw)))
+
+    failed_keys = ("ci_failed", "failed") if allow_unprefixed else ("ci_failed",)
+    for key in failed_keys:
+        raw = data.get(key)
+        if raw is None:
+            continue
+        saw_signal = True
+        ci_failed = max(ci_failed, max(0, _safe_bool_or_int(raw)))
+
+    caught_keys = ("ci_caught", "caught") if allow_unprefixed else ("ci_caught",)
+    for key in caught_keys:
+        raw = data.get(key)
+        if raw is None:
+            continue
+        saw_signal = True
+        ci_failed = max(ci_failed, max(0, _safe_bool_or_int(raw)))
+
+    status_keys = ("ci_status", "status") if allow_unprefixed else ("ci_status",)
+    for key in status_keys:
+        classified = _classify_ci_status(data.get(key))
+        if classified is not None:
+            saw_signal = True
+            sp, sf = classified
+            ci_passed = max(ci_passed, sp)
+            ci_failed = max(ci_failed, sf)
+
+    checks_passed_keys = (
+        ("ci_checks_passed", "checks_passed")
+        if allow_unprefixed
+        else ("ci_checks_passed",)
+    )
+    for key in checks_passed_keys:
+        raw = data.get(key)
+        if raw is None:
+            continue
+        saw_signal = True
+        frac = _parse_fraction_str(raw)
+        if frac is not None:
+            num, den = frac
+            ci_passed = max(ci_passed, num)
+            if den > num:
+                ci_failed = max(ci_failed, den - num)
+        else:
+            ci_passed = max(ci_passed, max(0, _safe_bool_or_int(raw)))
+
+    checks_failed_keys = (
+        ("ci_checks_failed", "checks_failed")
+        if allow_unprefixed
+        else ("ci_checks_failed",)
+    )
+    for key in checks_failed_keys:
+        raw = data.get(key)
+        if raw is None:
+            continue
+        saw_signal = True
+        ci_failed = max(ci_failed, max(0, _safe_bool_or_int(raw)))
+
+    failure_count_keys = (
+        ("ci_failures", "ci_failed_jobs", "failures", "failed_jobs")
+        if allow_unprefixed
+        else ("ci_failures", "ci_failed_jobs")
+    )
+    for key in failure_count_keys:
+        raw = data.get(key)
+        if isinstance(raw, list):
+            saw_signal = True
+            ci_failed = max(ci_failed, len(raw))
+        elif raw is not None:
+            saw_signal = True
+            ci_failed = max(ci_failed, max(0, _safe_bool_or_int(raw)))
+
+    return ci_passed, ci_failed, saw_signal, explicit_ci_passed_false
+
+
+def _extract_ci_counts(
+    done_data: Mapping[str, Any],
+    conv_entries: Sequence[Mapping[str, Any]],
+) -> tuple[int, int]:
+    ci_passed, ci_failed, saw_signal, explicit_false = _extract_ci_from_mapping(
+        done_data,
+        allow_unprefixed=False,
+    )
+    for nested_key in _NESTED_CI_KEYS:
+        nested = done_data.get(nested_key)
+        if not isinstance(nested, Mapping):
+            continue
+        np, nf, n_saw, n_false = _extract_ci_from_mapping(
+            nested,
+            allow_unprefixed=nested_key in _NESTED_CI_UNPREFIXED_KEYS,
+        )
+        ci_passed = max(ci_passed, np)
+        ci_failed = max(ci_failed, nf)
+        saw_signal = saw_signal or n_saw
+        explicit_false = explicit_false or n_false
+
+    if not saw_signal and conv_entries:
+        conv_passed = 0
+        conv_failed = 0
+        conv_caught = 0
+        for entry in conv_entries:
+            cp_raw = entry.get("ci_passed")
+            cf_raw = entry.get("ci_failed")
+            cc_raw = entry.get("ci_caught")
+            cp_val = max(0, _safe_bool_or_int(cp_raw, 0)) if cp_raw is not None else 0
+            cf_val = max(0, _safe_bool_or_int(cf_raw, 0)) if cf_raw is not None else 0
+            cc_val = max(0, _safe_bool_or_int(cc_raw, 0)) if cc_raw is not None else 0
+            if cp_raw is False and cf_val == 0:
+                cf_val = 1
+            conv_passed += cp_val
+            conv_failed += cf_val
+            conv_caught += cc_val
+        ci_passed = conv_passed
+        ci_failed = max(conv_failed, conv_caught)
+    elif explicit_false and ci_failed == 0:
+        ci_failed = 1
+
+    return ci_passed, ci_failed
 
 
 def _read_json_safe(
@@ -624,36 +896,124 @@ class TelemetryMiner:
             or first_conv.get("conversation_id")
             or leaf_dir.name
         )
+        metrics_data = (
+            done_data.get("metrics")
+            if isinstance(done_data.get("metrics"), Mapping)
+            else {}
+        )
         trace_id = self._sanitize_instance_text(str(conv_id))
         wave = self._sanitize_instance_text(wave_name)
-        level = self._sanitize_instance_text(str(done_data.get("level") or pcp_data.get("level") or "unknown"))
-        role = self._sanitize_instance_text(str(done_data.get("role") or pcp_data.get("role") or "unknown"))
-        model_tier = self._sanitize_instance_text(str(done_data.get("model") or pcp_data.get("model") or "unknown"))
-        status = self._sanitize_instance_text(str(done_data.get("status") or "unknown"))
-        gear = self._sanitize_instance_text(str(done_data.get("gear") or pcp_data.get("gear") or "default"))
+        level = self._sanitize_instance_text(
+            _first_non_empty_str(done_data.get("level"), pcp_data.get("level")) or "unknown"
+        )
+        role = self._sanitize_instance_text(
+            _first_non_empty_str(done_data.get("role"), pcp_data.get("role")) or "unknown"
+        )
+        model_tier = self._sanitize_instance_text(
+            _first_non_empty_str(
+                done_data.get("model"),
+                done_data.get("model_tier"),
+                pcp_data.get("model"),
+                pcp_data.get("model_tier"),
+                pcp_data.get("effective_model_arg"),
+                pcp_data.get("requested_model"),
+                first_conv.get("model"),
+                first_conv.get("model_tier"),
+            )
+            or "unknown"
+        )
+        status = self._sanitize_instance_text(
+            _first_non_empty_str(done_data.get("status")) or "unknown"
+        )
+        gear = self._sanitize_instance_text(
+            _first_non_empty_str(
+                done_data.get("gear"),
+                pcp_data.get("gear"),
+                metrics_data.get("gear"),
+                done_data.get("effort"),
+                pcp_data.get("effort"),
+                metrics_data.get("effort"),
+            )
+            or "default"
+        )
+
+        done_steps = _safe_int(done_data.get("steps", 0)) or _safe_int(metrics_data.get("steps", 0))
+        done_ops = _safe_int(done_data.get("ops_steps", 0)) or _safe_int(metrics_data.get("ops_steps", 0))
+        done_strat = _safe_int(done_data.get("strategy_steps", 0)) or _safe_int(
+            metrics_data.get("strategy_steps", 0)
+        )
+        done_comp = (
+            _safe_int(done_data.get("compactions", 0))
+            or _safe_int(done_data.get("compaction_count", 0))
+            or _safe_int(metrics_data.get("compactions", 0))
+            or _safe_int(metrics_data.get("compaction_count", 0))
+        )
 
         if conv_entries:
-            steps = sum(_safe_int(c.get("steps", 0)) for c in conv_entries)
-            ops_steps = sum(_safe_int(c.get("ops_steps", 0)) for c in conv_entries)
-            strategy_steps = sum(_safe_int(c.get("strategy_steps", 0)) for c in conv_entries)
-            compactions = sum(_safe_int(c.get("compactions", 0)) for c in conv_entries)
+            conv_steps = sum(_safe_int(c.get("steps", 0)) for c in conv_entries)
+            conv_ops = sum(_safe_int(c.get("ops_steps", 0)) for c in conv_entries)
+            conv_strat = sum(_safe_int(c.get("strategy_steps", 0)) for c in conv_entries)
+            conv_comp = sum(
+                _safe_int(
+                    c.get("compactions")
+                    if c.get("compactions") is not None
+                    else c.get("compaction_count", 0)
+                )
+                for c in conv_entries
+            )
+            steps = conv_steps if conv_steps > 0 else done_steps
+            ops_steps = conv_ops if conv_ops > 0 else done_ops
+            strategy_steps = conv_strat if conv_strat > 0 else done_strat
+            compactions = conv_comp if conv_comp > 0 else done_comp
         else:
-            steps = _safe_int(done_data.get("steps", 0))
-            ops_steps = _safe_int(done_data.get("ops_steps", 0))
-            strategy_steps = _safe_int(done_data.get("strategy_steps", 0))
-            compactions = _safe_int(done_data.get("compactions", 0))
+            steps = done_steps
+            ops_steps = done_ops
+            strategy_steps = done_strat
+            compactions = done_comp
 
-        ci_passed = _safe_int(done_data.get("ci_passed", 0))
-        ci_failed = _safe_int(done_data.get("ci_failed", 0))
-        pr_merged = bool(done_data.get("pr_merged", False))
-        stall_seconds = _safe_float(done_data.get("stall_seconds", 0.0))
-        retry_count = _safe_int(done_data.get("retry_count", 0))
-        budget_utilization = _safe_float(done_data.get("budget_utilization", 0.0))
+        ci_passed, ci_failed = _extract_ci_counts(done_data, conv_entries)
+        pr_merged = _extract_pr_merged(done_data)
+        stall_seconds = _safe_float(
+            _pick_value(("stall_seconds", "stall_s", "max_stall_seconds"), done_data, metrics_data),
+            0.0,
+        )
+        explicit_retry = _pick_value(("retry_count", "retries"), done_data, metrics_data)
+        if explicit_retry is not None:
+            retry_count = max(0, _safe_int(explicit_retry, 0))
+        else:
+            attempts_raw = _pick_value(("attempts", "ci_attempts"), done_data, metrics_data)
+            attempts_val = _safe_int(attempts_raw, 0)
+            retry_count = max(0, attempts_val - 1) if attempts_val > 1 else 0
 
-        duration_s = _safe_float(done_data.get("duration_s", 0.0))
+        explicit_bu = _pick_value(("budget_utilization",), done_data, metrics_data)
+        if explicit_bu is not None:
+            budget_utilization = _safe_float(explicit_bu, 0.0)
+        else:
+            step_budget = _safe_int(
+                _pick_value(("step_budget",), done_data, pcp_data, metrics_data),
+                0,
+            )
+            budget_utilization = (steps / float(step_budget)) if step_budget > 0 else 0.0
+
+        duration_s = 0.0
+        for dur_src in (done_data, metrics_data):
+            for dur_key in ("duration_s", "elapsed_s", "wall_seconds", "duration_seconds"):
+                candidate = _safe_float(dur_src.get(dur_key, 0.0), 0.0)
+                if candidate > 0.0:
+                    duration_s = candidate
+                    break
+            if duration_s > 0.0:
+                break
         if duration_s <= 0.0:
-            start_dt = _parse_iso_utc(pcp_data.get("launch_utc"))
-            end_dt = _parse_iso_utc(done_data.get("completed_utc"))
+            start_dt = _pick_first_iso_utc(
+                ("launch_utc", "started_utc", "created_utc"),
+                pcp_data,
+                done_data,
+            )
+            end_dt = _pick_first_iso_utc(
+                ("completed_utc", "finished_utc", "updated_utc", "timestamp_utc", "ts_utc"),
+                done_data,
+            ) or _pick_first_iso_utc(("retired_utc",), pcp_data)
             if start_dt is not None and end_dt is not None:
                 duration_s = max(0.0, (end_dt - start_dt).total_seconds())
 

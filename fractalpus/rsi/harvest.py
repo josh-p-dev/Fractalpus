@@ -15,9 +15,16 @@ from typing import Any
 from ._io import (
     append_jsonl_locked,
     atomic_write_json,
+    read_jsonl_safe,
     sha256_bytes,
     sha256_canonical_json,
     utc_now_iso,
+)
+from .consult import (
+    _is_active_scar,
+    _load_skill_entry_from_dir,
+    _resolve_skill_manifest_path,
+    _safe_load_json,
 )
 from .events import emit_event
 
@@ -25,6 +32,7 @@ CURSOR_REL = Path("rsi") / "harvest_cursor.json"
 SNAPSHOTS_REL = Path("rsi") / "wave_snapshots.jsonl"
 SNAPSHOT_MAX_LINE_BYTES = 65536
 HASH_WINDOW_BYTES = 256
+_GRAVEYARD_INDEX_TAIL_BYTES = 262144
 
 _TRACKED_JSONL: tuple[tuple[str, Path], ...] = (
     ("routing_events", Path("routing_ledger.jsonl")),
@@ -171,6 +179,111 @@ def _read_budget_db_ro(ops_path: Path) -> dict[str, Any]:
                 pass
 
 
+def _refresh_consult_indexes(ops_path: Path, ts_utc: str) -> None:
+    """Fail-open refresh of graveyard and SmartScripts consult indexes when stale."""
+    try:
+        gy_path = ops_path / "graveyard.jsonl"
+        scars_idx = ops_path / "graveyard_scars_index.json"
+        if gy_path.is_file():
+            stale = (not scars_idx.is_file()) or (
+                not isinstance(_safe_load_json(scars_idx), dict)
+            )
+            if not stale:
+                stale = int(scars_idx.stat().st_mtime_ns) < int(gy_path.stat().st_mtime_ns)
+            if stale:
+                records = read_jsonl_safe(gy_path, tail_bytes=_GRAVEYARD_INDEX_TAIL_BYTES)
+                dedup: dict[str, dict[str, Any]] = {}
+                order: list[str] = []
+                for idx, rec in enumerate(records):
+                    rec_id = str(rec.get("id") or rec.get("scar_id") or "").strip()
+                    key = rec_id if rec_id else f"gy-{idx}"
+                    if key not in dedup:
+                        order.append(key)
+                    dedup[key] = rec
+                active_scars = [dedup[k] for k in order if _is_active_scar(dedup[k])]
+                atomic_write_json(
+                    scars_idx,
+                    {
+                        "schema_version": "1.0",
+                        "updated_utc": ts_utc,
+                        "scars": active_scars,
+                    },
+                )
+    except Exception:
+        pass
+
+    try:
+        ss_dir = ops_path / "smartscripts"
+        cap_idx = ss_dir / "capability_index.json"
+        if ss_dir.is_dir():
+            skill_dirs = [
+                p
+                for p in sorted(ss_dir.iterdir(), key=lambda p: p.name)
+                if p.is_dir()
+                and ((p / "active.json").is_file() or (p / "manifest.json").is_file())
+            ]
+            if skill_dirs:
+                idx_corrupt = cap_idx.is_file() and not isinstance(
+                    _safe_load_json(cap_idx), dict
+                )
+                stale = (not cap_idx.is_file()) or idx_corrupt
+                idx_mtime_ns = int(cap_idx.stat().st_mtime_ns) if not stale else None
+                if idx_mtime_ns is not None:
+                    for sdir in skill_dirs:
+                        active_path = sdir / "active.json"
+                        active_raw = _safe_load_json(active_path)
+                        active_dict = active_raw if isinstance(active_raw, dict) else None
+                        manifest_path = _resolve_skill_manifest_path(sdir, active_dict)
+                        health_path = sdir / "health.json"
+                        for candidate in (active_path, manifest_path, health_path):
+                            if (
+                                candidate is not None
+                                and candidate.is_file()
+                                and int(candidate.stat().st_mtime_ns) > idx_mtime_ns
+                            ):
+                                stale = True
+                                break
+                        if stale:
+                            break
+                if stale:
+                    skills: list[dict[str, Any]] = []
+                    for sdir in skill_dirs:
+                        entry = _load_skill_entry_from_dir(sdir)
+                        if entry is None:
+                            continue
+                        item: dict[str, Any] = {
+                            "skill_id": entry["skill_id"],
+                            "workflow_name": entry["workflow_name"],
+                            "active_version": entry["active_version"],
+                            "provenance": entry["provenance"],
+                            "step_count": entry["step_count"],
+                            "health_state": entry["health_state"],
+                        }
+                        if entry.get("tags"):
+                            item["tags"] = entry["tags"]
+                        if (
+                            entry.get("description")
+                            and entry["description"] != entry["workflow_name"]
+                        ):
+                            item["description"] = entry["description"]
+                        if entry.get("script_filename"):
+                            item["script_filename"] = entry["script_filename"]
+                        if entry.get("command"):
+                            item["command"] = entry["command"]
+                        skills.append(item)
+                    atomic_write_json(
+                        cap_idx,
+                        {
+                            "schema_version": "1.0",
+                            "fractalpus_version": "3.0.0",
+                            "updated_utc": ts_utc,
+                            "skills": skills,
+                        },
+                    )
+    except Exception:
+        pass
+
+
 def load_cursor(ops_dir: Path | str) -> dict[str, Any]:
     """Load persisted harvest cursor from `<ops_dir>/rsi/harvest_cursor.json`."""
     cursor_path = Path(ops_dir) / CURSOR_REL
@@ -295,5 +408,6 @@ def harvest_wave(
             max_line_bytes=SNAPSHOT_MAX_LINE_BYTES,
             idempotency_key=snapshot["snapshot_id"],
         )
+        _refresh_consult_indexes(ops_path, ts_utc)
 
     return snapshot

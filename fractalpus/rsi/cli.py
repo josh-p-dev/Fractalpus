@@ -14,6 +14,8 @@ import hashlib
 import importlib
 import json
 from pathlib import Path
+import re
+import subprocess
 import sys
 from typing import Any, Mapping, Sequence
 
@@ -221,11 +223,153 @@ def _handle_harvest(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def _load_before_text(repo_root: Path, relpath: str) -> str | None:
+    if not relpath:
+        return None
+    candidate = repo_root / relpath
+    try:
+        if candidate.is_file():
+            return candidate.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        pass
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "show", f"HEAD:{relpath}"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if proc.returncode == 0:
+            return proc.stdout
+    except OSError:
+        pass
+    return None
+
+
+def _apply_unified_diff_best_effort(before_text: str | None, diff_text: str) -> str | None:
+    if before_text is None or "@@ " not in diff_text:
+        return None
+    orig_lines = before_text.splitlines(keepends=True)
+    diff_lines = diff_text.splitlines(keepends=True)
+    out: list[str] = []
+    pos = 0
+    idx = 0
+    saw_hunk = False
+
+    while idx < len(diff_lines):
+        header = diff_lines[idx]
+        m = _HUNK_HEADER_RE.match(header)
+        if not m:
+            idx += 1
+            continue
+        saw_hunk = True
+        old_start = int(m.group(1))
+        target_pos = max(old_start - 1, 0) if old_start > 0 else 0
+        if target_pos < pos or target_pos > len(orig_lines):
+            return None
+        out.extend(orig_lines[pos:target_pos])
+        pos = target_pos
+        idx += 1
+
+        while idx < len(diff_lines):
+            line = diff_lines[idx]
+            if line.startswith(("@@ ", "diff --git ")):
+                break
+            if line.startswith("\\"):
+                idx += 1
+                continue
+            if line.startswith(" "):
+                expected = line[1:]
+                if pos >= len(orig_lines) or orig_lines[pos].rstrip("\r\n") != expected.rstrip("\r\n"):
+                    return None
+                out.append(orig_lines[pos])
+                pos += 1
+            elif line.startswith("-"):
+                expected = line[1:]
+                if pos >= len(orig_lines) or orig_lines[pos].rstrip("\r\n") != expected.rstrip("\r\n"):
+                    return None
+                pos += 1
+            elif line.startswith("+"):
+                out.append(line[1:])
+            else:
+                break
+            idx += 1
+
+    if not saw_hunk:
+        return None
+    out.extend(orig_lines[pos:])
+    return "".join(out)
+
+
+def _strip_diff_path_prefix(raw: str) -> str | None:
+    cleaned = raw.strip().split("\t", 1)[0].strip()
+    if not cleaned or cleaned == "/dev/null":
+        return None
+    if cleaned.startswith(("a/", "b/")):
+        cleaned = cleaned[2:]
+    return cleaned or None
+
+
+def _split_unified_diff_sections(diff_text: str) -> list[tuple[str | None, str | None, bool, str]]:
+    """Return list of (old_relpath, new_relpath, is_deleted, section_text)."""
+    lines = diff_text.splitlines(keepends=True)
+    raw_sections: list[str] = []
+
+    if any(line.startswith("diff --git ") for line in lines):
+        cur: list[str] = []
+        for line in lines:
+            if line.startswith("diff --git ") and cur:
+                raw_sections.append("".join(cur))
+                cur = [line]
+            else:
+                cur.append(line)
+        if cur:
+            raw_sections.append("".join(cur))
+    else:
+        cur = []
+        in_file = False
+        for line in lines:
+            if line.startswith("--- ") and in_file:
+                raw_sections.append("".join(cur))
+                cur = [line]
+            else:
+                if line.startswith("--- "):
+                    in_file = True
+                cur.append(line)
+        if cur:
+            raw_sections.append("".join(cur))
+
+    parsed: list[tuple[str | None, str | None, bool, str]] = []
+    for sec in raw_sections:
+        old_path: str | None = None
+        new_path: str | None = None
+        is_deleted = False
+        for line in sec.splitlines():
+            if line.startswith("--- "):
+                old_path = _strip_diff_path_prefix(line[4:])
+            elif line.startswith("+++ "):
+                raw_new = line[4:].strip().split("\t", 1)[0].strip()
+                if raw_new == "/dev/null":
+                    is_deleted = True
+                    new_path = None
+                else:
+                    new_path = _strip_diff_path_prefix(raw_new)
+        if old_path is not None or new_path is not None or is_deleted:
+            parsed.append((old_path, new_path, is_deleted, sec))
+    return parsed
+
+
 def _handle_propose(args: argparse.Namespace) -> int:
     from .immutable_rails import (
         ImmutableRailViolation,
         check_diff_immutable,
         check_path_immutable,
+        match_immutable_surface,
+        normalize_repo_relpath,
     )
 
     repo_root = Path(args.repo_root)
@@ -252,9 +396,75 @@ def _handle_propose(args: argparse.Namespace) -> int:
 
     try:
         if args.patch_file is not None:
+            target_rel = normalize_repo_relpath(args.target, repo_root=repo_root)
+            before_text = _load_before_text(repo_root, target_rel)
+            sections = _split_unified_diff_sections(diff_text)
+
+            matched_sec: tuple[str | None, str | None, bool, str] | None = None
+            for sec in sections:
+                old_rel, new_rel, sec_deleted, sec_text = sec
+                norm_old = normalize_repo_relpath(old_rel, repo_root=repo_root) if old_rel else None
+                norm_new = normalize_repo_relpath(new_rel, repo_root=repo_root) if new_rel else None
+
+                if (norm_new == target_rel) or (sec_deleted and norm_old == target_rel):
+                    matched_sec = sec
+
+                if norm_old and norm_new and norm_old != norm_new:
+                    old_before = _load_before_text(repo_root, norm_old)
+                    check_diff_immutable(
+                        norm_old,
+                        sec_text,
+                        before_text=old_before,
+                        after_text=None,
+                        deleted=True,
+                        repo_root=repo_root,
+                        ops_dir=ops_dir,
+                    )
+                    if norm_new != target_rel:
+                        sec_after = _apply_unified_diff_best_effort(old_before, sec_text)
+                        check_diff_immutable(
+                            norm_new,
+                            sec_text,
+                            before_text=old_before,
+                            after_text=sec_after,
+                            deleted=sec_deleted,
+                            repo_root=repo_root,
+                            ops_dir=ops_dir,
+                        )
+                else:
+                    sec_path = norm_old if sec_deleted else (norm_new or norm_old)
+                    if sec_path and sec_path != target_rel:
+                        sec_before = _load_before_text(repo_root, sec_path)
+                        sec_after = None if sec_deleted else _apply_unified_diff_best_effort(sec_before, sec_text)
+                        check_diff_immutable(
+                            sec_path,
+                            sec_text,
+                            before_text=sec_before,
+                            after_text=sec_after,
+                            deleted=sec_deleted,
+                            repo_root=repo_root,
+                            ops_dir=ops_dir,
+                        )
+
+            if matched_sec is not None:
+                m_old, _m_new, target_deleted, m_text = matched_sec
+                norm_m_old = normalize_repo_relpath(m_old, repo_root=repo_root) if m_old else None
+                if norm_m_old and norm_m_old != target_rel and before_text is None:
+                    target_before = _load_before_text(repo_root, norm_m_old)
+                else:
+                    target_before = before_text
+                target_after = None if target_deleted else _apply_unified_diff_best_effort(target_before, m_text)
+            else:
+                target_deleted = False
+                target_before = before_text
+                target_after = _apply_unified_diff_best_effort(target_before, diff_text)
+
             check_diff_immutable(
                 args.target,
                 diff_text=diff_text,
+                before_text=target_before,
+                after_text=target_after,
+                deleted=target_deleted,
                 repo_root=repo_root,
                 ops_dir=ops_dir,
             )
@@ -264,6 +474,33 @@ def _handle_propose(args: argparse.Namespace) -> int:
                 repo_root=repo_root,
                 ops_dir=ops_dir,
             )
+
+        matched_surface = match_immutable_surface(args.surface)
+        if matched_surface is not None:
+            exc = ImmutableRailViolation(
+                "NC-RAIL-04",
+                args.surface,
+                f"Mutation surface '{args.surface}' references immutable rail '{matched_surface}'",
+                details={"matched_surface_token": matched_surface},
+            )
+            try:
+                from .events import emit_event
+
+                emit_event(
+                    ops_dir,
+                    "rsi.mutation_rejected_immutable",
+                    source="rsi.cli.propose",
+                    payload={
+                        "violation_code": exc.violation_code,
+                        "target": exc.target,
+                        "reason": exc.reason,
+                        "details": exc.details,
+                        "exit_code": EXIT_IMMUTABLE_RAIL,
+                    },
+                )
+            except Exception:
+                pass
+            raise exc
     except ImmutableRailViolation as exc:
         payload = _immutable_violation_payload(exc)
         _emit_output(

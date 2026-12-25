@@ -53,6 +53,29 @@ except ImportError:
 ci_router = load_sibling_module("ci_router")
 graveyard_graph = try_load_sibling_module("graveyard_graph")
 
+_REPO_ROOT_HINT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT_HINT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT_HINT)
+
+IMMUTABLE_RAIL_EXIT_CODE: int = 3
+_IMMUTABLE_RAIL_IMPORT_ERROR: Exception | None = None
+try:
+    from fractalpus.rsi.immutable_rails import (
+        IMMUTABLE_RAIL_EXIT_CODE,
+        ImmutableRailViolation,
+        assert_mutation_allowed,
+    )
+except Exception as _imp_exc:  # fail-closed when validation runs
+    _IMMUTABLE_RAIL_IMPORT_ERROR = _imp_exc
+
+    class ImmutableRailViolation(PermissionError):  # type: ignore[no-redef]
+        """Fallback violation type when immutable_rails import fails."""
+
+    def assert_mutation_allowed(*args: Any, **kwargs: Any) -> None:  # type: ignore[no-redef]
+        raise RuntimeError(
+            f"immutable_rails module unavailable (fail-closed): {_IMMUTABLE_RAIL_IMPORT_ERROR}"
+        )
+
 # Canonical MAST failure taxonomy (FM-1.1 through FM-3.3).
 MAST_CODES: dict[str, str] = {
     "FM-1.1": "Disobey Task Specification",
@@ -4266,6 +4289,45 @@ def _is_valid_wave_payload(wave_data: Any) -> bool:
     return False
 
 
+def _collect_plan_target_paths(plan: dict[str, Any]) -> list[str]:
+    targets: list[str] = []
+    for ep in plan.get("epics") or []:
+        if not isinstance(ep, dict):
+            continue
+        for g in ep.get("owned_globs") or []:
+            if isinstance(g, str) and g.strip():
+                targets.append(g.strip())
+        for sub in ep.get("sub_issues") or []:
+            if not isinstance(sub, dict):
+                continue
+            for g in sub.get("owned_globs") or []:
+                if isinstance(g, str) and g.strip():
+                    targets.append(g.strip())
+    return targets
+
+
+def _validate_proposal_immutable_rails(
+    report: dict[str, Any],
+    *,
+    ops_dir: Path | str | None = None,
+    repo_root: Path | str | None = None,
+) -> None:
+    if _IMMUTABLE_RAIL_IMPORT_ERROR is not None:
+        raise RuntimeError(
+            f"immutable_rails module unavailable (fail-closed): {_IMMUTABLE_RAIL_IMPORT_ERROR}"
+        )
+    plan = report.get("plan") if isinstance(report, dict) else None
+    if not isinstance(plan, dict):
+        return
+    targets = _collect_plan_target_paths(plan)
+    if targets:
+        assert_mutation_allowed(
+            targets,
+            repo_root=repo_root,
+            ops_dir=ops_dir,
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -4355,6 +4417,19 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     report = generate_report(ops_path, min_frequency=args.min_frequency, repo=args.repo)
+
+    try:
+        _validate_proposal_immutable_rails(
+            report,
+            ops_dir=ops_path,
+            repo_root=args.repo_root or None,
+        )
+    except ImmutableRailViolation as exc:
+        sys.stderr.write(f"error: immutable rail violation: {exc}\n")
+        return IMMUTABLE_RAIL_EXIT_CODE
+    except Exception as exc:
+        sys.stderr.write(f"error: immutable rails validation failed (fail-closed): {exc}\n")
+        return IMMUTABLE_RAIL_EXIT_CODE
 
     tournament_rc = 0
     if hunt_enabled:

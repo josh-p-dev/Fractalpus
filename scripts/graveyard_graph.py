@@ -155,6 +155,13 @@ _GRAVEYARD_APPEND_LOCK = threading.Lock()
 
 _HEX_PREFIX_RE = re.compile(r"0x[0-9a-fA-F]+")
 _LONG_HEX_RE = re.compile(r"\b[0-9a-fA-F]{8,}\b")
+_SHA256_HEX_RE = re.compile(r"^(?:sha256:)?[0-9a-fA-F]{64}$")
+_RECEIPT_EXIT_RE = re.compile(r"\b(?:exit(?:[_\s-]?code)?|rc)\s*[=:]?\s*\d+\b", re.IGNORECASE)
+_RECEIPT_CMD_FAIL_RE = re.compile(
+    r"\b(?:pytest|unittest|cargo\s+test|go\s+test|npm\s+test)\b.*\b(?:fail(?:ed|ure)?|error|exit|rc)\b",
+    re.IGNORECASE,
+)
+_RECEIPT_JSON_KEY_HINTS = ("receipt", "exit", "sha", "digest", "command", "cmd", "rc")
 _LINE_COLON_RE = re.compile(r":\d+")
 _LINE_WORD_RE = re.compile(r"\bline\s+\d+\b", re.IGNORECASE)
 _DIGITS_4PLUS_RE = re.compile(r"\b\d{4,}\b")
@@ -415,14 +422,27 @@ def _assert_within_dir(target: pathlib.Path, root: pathlib.Path, *, label: str =
     return resolved_target
 
 
-def _normalize_glob_pattern(pattern: str) -> str:
-    """Convert backslashes to '/', strip leading './', collapse duplicate '/', reject absolute paths & '..'."""
+def _normalize_glob_pattern(pattern: str, *, repo_root: str | pathlib.Path | None = None) -> str:
+    """Convert backslashes to '/', strip leading './', collapse duplicate '/', reject traversal & external absolute paths."""
     raw = str(pattern or "").strip()
     if not raw:
         raise ValueError("owned_glob pattern cannot be empty.")
     posix = raw.replace("\\", "/")
     if posix.startswith("/") or re.match(r"^[a-zA-Z]:(/|$)", posix):
-        raise ValueError(f"owned_glob {pattern!r} must be relative (absolute paths are not allowed).")
+        if repo_root is not None:
+            resolved_root = _canonical_path(repo_root)
+            resolved_target = _canonical_path(raw)
+            if resolved_target.is_relative_to(resolved_root):
+                rel = resolved_target.relative_to(resolved_root).as_posix()
+                if not rel or rel == ".":
+                    raise ValueError(f"owned_glob {pattern!r} normalized to an empty path.")
+                posix = rel
+            else:
+                raise ValueError(
+                    f"owned_glob {pattern!r} must be relative (absolute path outside repo_root {resolved_root})."
+                )
+        else:
+            raise ValueError(f"owned_glob {pattern!r} must be relative (absolute paths are not allowed).")
     parts: list[str] = []
     for seg in posix.split("/"):
         if not seg or seg == ".":
@@ -506,9 +526,100 @@ def _stamp_now() -> tuple[int, int, str, str]:
     )
 
 
+def _is_valid_sha256_digest(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    return bool(_SHA256_HEX_RE.match(value.strip()))
+
+
+def _normalize_sha256_digest(value: str) -> str:
+    if not _is_valid_sha256_digest(value):
+        return ""
+    raw = value.strip()
+    if raw.lower().startswith("sha256:"):
+        raw = raw[len("sha256:"):]
+    return f"sha256:{raw.lower()}"
+
+
+def _validate_falsifying_receipt_sha256(value: Any) -> tuple[bool, str]:
+    if _is_valid_sha256_digest(value):
+        return True, _normalize_sha256_digest(value)
+    return (
+        False,
+        "Invalid falsifying_receipt_sha256: expected 64-hex SHA-256 digest (optional 'sha256:' prefix).",
+    )
+
+
+def _is_valid_receipt_value(val: str) -> bool:
+    s = str(val or "").strip()
+    if not s:
+        return False
+    if _SHA256_HEX_RE.match(s):
+        return True
+    if s.startswith("{"):
+        try:
+            parsed = json.loads(s)
+        except (ValueError, TypeError):
+            parsed = None
+        if isinstance(parsed, dict):
+            if any(
+                any(hint in str(k).lower() for hint in _RECEIPT_JSON_KEY_HINTS)
+                for k in parsed.keys()
+            ):
+                return True
+    try:
+        if len(s) < 1024 and pathlib.Path(s).is_file():
+            return True
+    except (OSError, ValueError):
+        pass
+    if _RECEIPT_EXIT_RE.search(s) or _RECEIPT_CMD_FAIL_RE.search(s):
+        return True
+    return False
+
+
+def _iter_receipt_strings(rec: dict[str, Any]) -> list[str]:
+    items: list[str] = []
+    for k in ("falsifying_receipt", "falsified_by"):
+        v = rec.get(k)
+        if isinstance(v, str) and v.strip():
+            items.append(v.strip())
+        elif isinstance(v, list):
+            for item in v:
+                if isinstance(item, str) and item.strip():
+                    items.append(item.strip())
+    return items
+
+
+def _is_verifiable_graveyard_receipt(rec: dict[str, Any]) -> tuple[bool, str]:
+    if not isinstance(rec, dict):
+        return False, "record is not a dict"
+    if "falsifying_receipt_sha256" in rec and rec["falsifying_receipt_sha256"] is not None:
+        ok, info = _validate_falsifying_receipt_sha256(rec["falsifying_receipt_sha256"])
+        if not ok:
+            return False, info
+        return True, "falsifying_receipt_sha256"
+    for item in _iter_receipt_strings(rec):
+        if _is_valid_receipt_value(item):
+            return True, "receipt_value"
+    return False, "missing or unverifiable falsifying_receipt (NC-RSI-1)"
+
+
+def _has_invalid_receipt_sha256(scar: dict[str, Any]) -> bool:
+    if str(scar.get("trust_tier") or "").strip().lower() == "receipt_verified":
+        if "falsifying_receipt_sha256" in scar and scar["falsifying_receipt_sha256"] is not None:
+            if not _is_valid_sha256_digest(scar["falsifying_receipt_sha256"]):
+                return True
+            return False
+        if not any(_is_valid_receipt_value(item) for item in _iter_receipt_strings(scar)):
+            return True
+    return False
+
+
 def _has_graveyard_receipt(payload: dict[str, Any] | None) -> bool:
     if not isinstance(payload, dict):
         return False
+    if _is_valid_sha256_digest(payload.get("falsifying_receipt_sha256")):
+        return True
     for k in ("falsifying_receipt", "falsified_by"):
         v = payload.get(k)
         if isinstance(v, str) and v.strip():
@@ -1153,7 +1264,11 @@ def _clean_str_list(values: Sequence[str] | None) -> list[str]:
     return cleaned
 
 
-def _clean_owned_globs(owned_globs: Sequence[str] | None) -> list[str]:
+def _clean_owned_globs(
+    owned_globs: Sequence[str] | None,
+    *,
+    repo_root: str | pathlib.Path | None = None,
+) -> list[str]:
     if not owned_globs:
         return []
     seen: set[str] = set()
@@ -1161,7 +1276,7 @@ def _clean_owned_globs(owned_globs: Sequence[str] | None) -> list[str]:
     for raw in owned_globs:
         if not isinstance(raw, str):
             raise ValueError(f"owned_glob must be a string (got {type(raw).__name__}).")
-        norm = _normalize_glob_pattern(raw)
+        norm = _normalize_glob_pattern(raw, repo_root=repo_root)
         nl = norm.lower()
         if nl not in seen:
             seen.add(nl)
@@ -1240,6 +1355,7 @@ def _normalize_trigger_matcher(
     *,
     fallback_globs: Sequence[str] = (),
     fallback_symbols: Sequence[str] = (),
+    repo_root: str | pathlib.Path | None = None,
 ) -> dict[str, Any]:
     tm = trigger_matcher if isinstance(trigger_matcher, dict) else {}
     raw_tools = tm.get("tools")
@@ -1247,9 +1363,9 @@ def _normalize_trigger_matcher(
     cmd_regex = str(tm.get("command_regex") or "").strip()
     raw_globs = tm.get("file_globs")
     if isinstance(raw_globs, (list, tuple)) and raw_globs:
-        globs = _clean_owned_globs(raw_globs)
+        globs = _clean_owned_globs(raw_globs, repo_root=repo_root)
     else:
-        globs = _clean_owned_globs(fallback_globs)
+        globs = _clean_owned_globs(fallback_globs, repo_root=repo_root)
     raw_symbols = tm.get("symbols")
     if isinstance(raw_symbols, (list, tuple)) and raw_symbols:
         symbols = _clean_str_list(raw_symbols)
@@ -1300,6 +1416,8 @@ def _is_active_verified_scar(scar: dict[str, Any], *, now_dt: datetime) -> bool:
     if scar.get("receipt_verified") is not True:
         return False
     if not _has_graveyard_receipt(scar):
+        return False
+    if _has_invalid_receipt_sha256(scar):
         return False
     if scar.get("quarantined") is True:
         return False
@@ -1625,6 +1743,7 @@ def _record_graveyard_scar_unlocked(
     trust_tier: str = "receipt_verified",
     receipt_verified: bool | None = None,
     falsifying_receipt: str | list[str] | tuple[str, ...] = "",
+    falsifying_receipt_sha256: str = "",
     owned_globs: Sequence[str] | None = None,
     tags: Sequence[str] | None = None,
     valid_from: str = "",
@@ -1658,6 +1777,7 @@ def _record_graveyard_scar_unlocked(
     mast_code: str = "",
     ttl_days: int | float | None = None,
     fingerprint: str = "",
+    repo_root: str | pathlib.Path | None = None,
 ) -> dict[str, Any]:
     eff_symptom = str(symptom_pattern or summary or "").strip()
     if not eff_symptom:
@@ -1669,8 +1789,25 @@ def _record_graveyard_scar_unlocked(
             f"Invalid graveyard trust_tier {trust_tier!r}; expected one of {sorted(VALID_GRAVEYARD_TRUST_TIERS)}."
         )
 
+    raw_receipt_sha = "" if falsifying_receipt_sha256 is None else falsifying_receipt_sha256
+    if not isinstance(raw_receipt_sha, str):
+        raise ValueError(
+            "Invalid falsifying_receipt_sha256: expected 64-hex SHA-256 digest (optional 'sha256:' prefix)."
+        )
+    eff_receipt_sha256 = ""
+    if raw_receipt_sha.strip():
+        ok_sha, sha_or_err = _validate_falsifying_receipt_sha256(raw_receipt_sha)
+        if not ok_sha:
+            raise ValueError(sha_or_err)
+        eff_receipt_sha256 = sha_or_err
+
     clean_receipt = _clean_falsifying_receipt(falsifying_receipt)
-    has_receipt = _has_graveyard_receipt({"falsifying_receipt": clean_receipt})
+    has_receipt = _has_graveyard_receipt(
+        {
+            "falsifying_receipt": clean_receipt,
+            "falsifying_receipt_sha256": eff_receipt_sha256 or None,
+        }
+    )
     if norm_tier == "receipt_verified" and not has_receipt:
         raise ValueError(
             "Graveyard scar requires non-empty `falsifying_receipt` when trust_tier='receipt_verified'."
@@ -1679,6 +1816,25 @@ def _record_graveyard_scar_unlocked(
         raise ValueError(
             "Conflicting provenance (NC-RSI-1): trust_tier='receipt_verified' cannot have receipt_verified=False."
         )
+    if norm_tier == "receipt_verified" and not eff_receipt_sha256:
+        receipt_items = [clean_receipt] if isinstance(clean_receipt, str) else list(clean_receipt)
+        if not any(_is_valid_receipt_value(item) for item in receipt_items):
+            raise ValueError(
+                "NC-RSI-1: `falsifying_receipt` for trust_tier='receipt_verified' must be a verifiable SHA-256 digest, JSON receipt, existing file path, or structured command-exit receipt."
+            )
+        for item in receipt_items:
+            if _is_valid_sha256_digest(item):
+                eff_receipt_sha256 = _normalize_sha256_digest(item)
+                break
+        if not eff_receipt_sha256:
+            for item in receipt_items:
+                try:
+                    p = pathlib.Path(item)
+                    if len(item) < 1024 and p.is_file():
+                        eff_receipt_sha256 = _sha256_file(p)
+                        break
+                except (OSError, ValueError):
+                    continue
 
     norm_source = str(source or "manual").strip().lower()
     if norm_source not in VALID_GRAVEYARD_SOURCES:
@@ -1720,12 +1876,13 @@ def _record_graveyard_scar_unlocked(
 
     clean_sb = str(superseded_by or "").strip() or None
     clean_supersedes = str(supersedes or "").strip()
-    clean_globs = _clean_owned_globs(owned_globs)
+    clean_globs = _clean_owned_globs(owned_globs, repo_root=repo_root)
     clean_tags = _clean_tags(tags)
     tm = _normalize_trigger_matcher(
         trigger_matcher,
         fallback_globs=clean_globs,
         fallback_symbols=clean_tags,
+        repo_root=repo_root,
     )
     eff_globs = list(tm["file_globs"])
     eff_advice = _truncate_text(str(antibody_advice or do_instead or ""), MAX_ANTIBODY_ADVICE_CHARS)
@@ -1813,6 +1970,8 @@ def _record_graveyard_scar_unlocked(
     }
     if eff_advice:
         record["do_instead"] = eff_advice
+    if eff_receipt_sha256:
+        record["falsifying_receipt_sha256"] = eff_receipt_sha256
     if _is_nonempty_str(boundary_conditions):
         record["boundary_conditions"] = str(boundary_conditions).strip()
     if _is_nonempty_str(author):
@@ -1831,6 +1990,7 @@ def record_graveyard_scar(
     trust_tier: str = "receipt_verified",
     receipt_verified: bool | None = None,
     falsifying_receipt: str | list[str] | tuple[str, ...] = "",
+    falsifying_receipt_sha256: str = "",
     owned_globs: Sequence[str] | None = None,
     tags: Sequence[str] | None = None,
     valid_from: str = "",
@@ -1876,6 +2036,7 @@ def record_graveyard_scar(
                 trust_tier=trust_tier,
                 receipt_verified=receipt_verified,
                 falsifying_receipt=falsifying_receipt,
+                falsifying_receipt_sha256=falsifying_receipt_sha256,
                 owned_globs=owned_globs,
                 tags=tags,
                 valid_from=valid_from,
@@ -1909,6 +2070,7 @@ def record_graveyard_scar(
                 mast_code=mast_code,
                 ttl_days=ttl_days,
                 fingerprint=fingerprint,
+                repo_root=repo_root,
             )
 
 
@@ -2190,6 +2352,36 @@ def _compile_graveyard_index_unlocked(
 
     cap = max(0, int(max_active))
     materialized = _materialize_graveyard_scars(gy_path, now_dt=now_dt)
+    invalid_receipt_ids: list[str] = []
+    for s in materialized:
+        if str(s.get("trust_tier") or "").strip().lower() != "receipt_verified":
+            continue
+        has_explicit_sha = "falsifying_receipt_sha256" in s and s["falsifying_receipt_sha256"] is not None
+        if has_explicit_sha and not _is_valid_sha256_digest(s["falsifying_receipt_sha256"]):
+            invalid_receipt_ids.append(_extract_scar_id(s))
+            continue
+        if _has_invalid_receipt_sha256(s):
+            state = str(s.get("antibody_state") or "").strip().lower()
+            status = str(s.get("status") or "").strip().lower()
+            if (
+                s.get("quarantined") is True
+                or status in ("superseded", "quarantined", "expired", "hardened_by_test")
+                or state in ("superseded", "expired", "hardened_by_test")
+                or _is_nonempty_str(s.get("superseded_by"))
+                or _is_nonempty_str(s.get("invalid_at"))
+            ):
+                continue
+            raw_vt = s.get("valid_to") or s.get("expires_utc")
+            if _is_nonempty_str(raw_vt):
+                vt_dt = _parse_iso_utc(raw_vt)
+                if vt_dt is not None and vt_dt <= now_dt:
+                    continue
+            firing = int(s.get("firing_count") or 0)
+            overrides = int(s.get("override_count") or 0)
+            if firing >= TREG_MIN_FIRINGS and (overrides / firing) > TREG_MAX_OVERRIDE_RATIO:
+                continue
+            invalid_receipt_ids.append(_extract_scar_id(s))
+
     active: list[dict[str, Any]] = [
         s for s in materialized if _is_active_verified_scar(s, now_dt=now_dt)
     ]
@@ -2236,14 +2428,23 @@ def _compile_graveyard_index_unlocked(
         tm = scar.get("trigger_matcher") if isinstance(scar.get("trigger_matcher"), dict) else {}
         cmd_regex = str(tm.get("command_regex") or "").strip()
         advice = _truncate_text(
-            str(scar.get("antibody_advice") or scar.get("do_instead") or ""),
+            str(
+                scar.get("antibody_advice")
+                or scar.get("do_instead")
+                or scar.get("advice")
+                or scar.get("symptom_pattern")
+                or scar.get("summary")
+                or ""
+            ),
             MAX_ANTIBODY_ADVICE_CHARS,
         )
         scars_map[sid] = {
             "severity": str(scar.get("severity") or "P1").upper(),
             "source": str(scar.get("source") or "manual").lower(),
             "advice": advice,
+            "antibody_advice": advice,
             "cmd_regex": cmd_regex,
+            "regex": cmd_regex,
             "prevented_count": int(scar.get("prevented_count") or 0),
             "hit_count": int(scar.get("hit_count") or 0),
         }
@@ -2260,7 +2461,7 @@ def _compile_graveyard_index_unlocked(
         for tok in _extract_tokens(scar):
             by_token.setdefault(tok, []).append(sid)
         if cmd_regex:
-            regex_candidates.append({"scar_id": sid, "cmd_regex": cmd_regex})
+            regex_candidates.append({"scar_id": sid, "cmd_regex": cmd_regex, "regex": cmd_regex})
 
     for m in (by_tool, by_glob_prefix, by_token):
         for k in list(m.keys()):
@@ -2275,6 +2476,7 @@ def _compile_graveyard_index_unlocked(
         "max_active_cap": cap,
         "build_ms": round(build_ms, 3),
         "evicted_ids": evicted_ids,
+        "invalid_receipt_ids": sorted(set(invalid_receipt_ids)),
         "scars": scars_map,
         "by_tool": dict(sorted(by_tool.items())),
         "by_glob_prefix": dict(sorted(by_glob_prefix.items())),
@@ -3930,6 +4132,7 @@ def _cmd_record(args: argparse.Namespace) -> int:
         severity=args.severity,
         trust_tier=args.trust_tier,
         falsifying_receipt=args.receipt or "",
+        falsifying_receipt_sha256=args.falsifying_receipt_sha256 or "",
         ttl_days=args.ttl_days,
         mast_code=args.mast_code or "",
         graveyard_path=args.graveyard_path,
@@ -4005,6 +4208,8 @@ def _cmd_compile_index(args: argparse.Namespace) -> int:
         index_path=args.index_path,
     )
     _emit_json(res)
+    if res.get("invalid_receipt_ids"):
+        return 2
     return 0
 
 
@@ -4102,6 +4307,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--severity", default="P1")
     p_rec.add_argument("--trust-tier", default="receipt_verified")
     p_rec.add_argument("--receipt", default="")
+    p_rec.add_argument("--falsifying-receipt-sha256", default="")
     p_rec.add_argument("--ttl-days", type=float, default=None)
     p_rec.add_argument("--mast-code", default="")
     p_rec.add_argument("--graveyard-path", default=None)

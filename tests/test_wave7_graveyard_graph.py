@@ -749,7 +749,7 @@ def test_org_bus_launch_one_injects_bounded_verified_graveyard_scars(
         scar_id="scar-non-matching",
         summary="Unrelated UI CSS spacing scar",
         trust_tier="receipt_verified",
-        falsifying_receipt="visual check failed",
+        falsifying_receipt="sha256:" + "9" * 64,
         owned_globs=["web/styles/theme.css"],
         tags=["css"],
     )

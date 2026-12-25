@@ -18,6 +18,7 @@ from ._io import atomic_write_json, file_lock, sha256_canonical_json, utc_now_is
 from .events import emit_event
 from .immutable_rails import (
     IMMUTABLE_RAIL_EXIT_CODE,
+    IMMUTABLE_SURFACE_NAMES,
     ImmutableRailViolation,
     assert_mutation_allowed,
     check_config_mutation,
@@ -57,7 +58,14 @@ TIER2_ALLOWLISTED_PREFIXES: tuple[str, ...] = (
 
 _EXCLUDED_EXACT_PATHS: frozenset[str] = frozenset(
     {
+        "fractalpus/rsi/autopr.py",
+        "fractalpus/rsi/cli.py",
+        "fractalpus/rsi/loop.py",
+        "fractalpus/rsi/daemon.py",
+        "fractalpus/rsi/reflective_mutator.py",
+        "fractalpus/rsi/ephemeral_promoter.py",
         "fractalpus/rsi/immutable_rails.py",
+        "fractalpus/rsi/policy_mutator.py",
     }
 )
 
@@ -65,17 +73,6 @@ _EXCLUDED_TEST_TOKENS: tuple[str, ...] = (
     "guard",
     "safety",
     "topology",
-)
-
-IMMUTABLE_SURFACE_NAMES: frozenset[str] = frozenset(
-    {
-        "safety_rails",
-        "banned_models",
-        "forbidden_path_patterns",
-        "enforce_topology_hook",
-        "forbid_direct_code_edits_at",
-        "immutable_rails",
-    }
 )
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -163,13 +160,19 @@ def _emit_immutable_rejection(
 
 def _check_surface_immutable(surface: str, *, ops_dir: Path | str | None = None) -> None:
     lowered = surface.strip().lower()
-    for token in IMMUTABLE_SURFACE_NAMES:
-        if lowered == token or token in lowered:
+    tokens = set(re.split(r"[^a-z0-9]+", lowered))
+    for tok in sorted(IMMUTABLE_SURFACE_NAMES):
+        matched = (
+            lowered == tok
+            or ("_" in tok and tok in lowered)
+            or ("_" not in tok and (tok in tokens or (tok.endswith("s") and tok[:-1] in tokens)))
+        )
+        if matched:
             exc = ImmutableRailViolation(
                 "NC-RAIL-04",
                 surface,
-                f"Tier-1 overlay surface '{surface}' references immutable rail '{token}'",
-                details={"matched_surface_token": token},
+                f"Tier-1 overlay surface '{surface}' references immutable rail '{tok}'",
+                details={"matched_surface_token": tok},
             )
             _emit_immutable_rejection(ops_dir, "autopr.tier1", exc)
             raise exc

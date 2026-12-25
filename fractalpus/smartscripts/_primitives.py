@@ -225,7 +225,7 @@ def _resolve_dot_path(context: dict[str, Any], field_path: str) -> tuple[bool, A
 
 def _evaluate_condition(cond: SkillCondition, context: dict[str, Any]) -> tuple[bool, str]:
     """Evaluate a single ``SkillCondition`` against ``{"inputs": ..., "outputs": ...}``."""
-    op = cond.operator
+    op = "equals" if cond.operator == "eq" else cond.operator
     if op not in VALID_OPERATORS:
         return False, f"unsupported operator {op!r}"
     found, value = _resolve_dot_path(context, cond.field_path)

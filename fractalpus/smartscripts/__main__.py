@@ -55,11 +55,13 @@ def _parse_conditions(raw_items: Sequence[str] | None) -> list[Any]:
             if not isinstance(data, dict):
                 raise ValueError(f"Invalid condition JSON: expected object, got {type(data).__name__}")
             field_path = str(data["field_path"])
+            raw_op = str(data.get("operator", data.get("op", "equals")))
+            op = "equals" if raw_op == "eq" else raw_op
             result.append(
                 SkillCondition(
                     name=str(data.get("name", field_path)),
                     field_path=field_path,
-                    operator=str(data.get("operator", data.get("op", "eq"))),
+                    operator=op,
                     expected=data.get("expected", data.get("value")),
                 )
             )
@@ -70,7 +72,7 @@ def _parse_conditions(raw_items: Sequence[str] | None) -> list[Any]:
                 SkillCondition(
                     name=fp,
                     field_path=fp,
-                    operator="eq",
+                    operator="equals",
                     expected=_parse_typed_value(val.strip()),
                 )
             )
@@ -550,25 +552,24 @@ def _cmd_reverify(args: argparse.Namespace) -> int:
 def _cmd_graduate(args: argparse.Namespace) -> int:
     store_dir = _resolve_store_dir(args.store_dir, getattr(args, "sandbox", None))
     try:
-        from . import graduation as grad_mod  # type: ignore[attr-defined]
+        from . import graduation as grad_mod
     except ImportError as exc:
         _emit_error(f"graduation unavailable: {exc}", as_json=args.json)
         return 1
 
-    grad_fn = getattr(grad_mod, "graduate_skill", None) or getattr(grad_mod, "graduate", None)
-    if grad_fn is None:
-        _emit_error("graduation module does not expose graduate_skill or graduate", as_json=args.json)
-        return 1
-
-    result = grad_fn(
+    result = grad_mod.prepare_graduation(
         args.skill_id,
         store_dir=store_dir,
         dry_run=args.dry_run,
         open_pr=args.open_pr,
     )
-    summary = f"graduate skill_id={args.skill_id} dry_run={args.dry_run} open_pr={args.open_pr}"
+    eligible = bool(result.get("eligible", False))
+    summary = (
+        f"graduate skill_id={args.skill_id} eligible={eligible} "
+        f"dry_run={args.dry_run} open_pr={args.open_pr}"
+    )
     _emit_output(result, as_json=args.json, summary=summary)
-    return 0
+    return 0 if eligible else 1
 
 
 def _cmd_retire(args: argparse.Namespace) -> int:
@@ -641,6 +642,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         version=args.version,
         auto_heal=args.auto_heal,
         dry_run=dry_run,
+        require_live_provenance=not bool(getattr(args, "allow_synthetic", False)),
     )
     payload = receipt.to_dict()
     deopt_obj = payload.get("deopt_payload") if isinstance(payload.get("deopt_payload"), dict) else {}
@@ -1043,6 +1045,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Specific version number (defaults to active version).",
+    )
+    p_run.add_argument(
+        "--allow-synthetic",
+        action="store_true",
+        default=False,
+        help="Allow synthetic_test provenance (unit tests only).",
     )
     p_run.set_defaults(func=_cmd_run)
 

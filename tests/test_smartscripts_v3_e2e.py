@@ -711,3 +711,318 @@ def test_cli_oracle2_oracle4_e2e_subprocess(tmp_path: Path) -> None:
     assert p_promote.returncode == 0, f"promote failed: stdout={p_promote.stdout} stderr={p_promote.stderr}"
     promote_data = json.loads(p_promote.stdout)
     assert promote_data.get("promoted_count", 0) >= 1 or (tmp_path / ".ops" / "graveyard.jsonl").is_file()
+
+
+# ---------------------------------------------------------------------------
+# 16. Gauntlet regression tests for all 6 closed defects
+# ---------------------------------------------------------------------------
+
+
+def _run_cli(args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-B", "-m", "fractalpus.smartscripts", *args],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+def _register_active_skill(
+    store_dir: Path,
+    skill_id: str,
+    version: int = 1,
+    *,
+    provenance: Any = "live_execution",
+    include_provenance: bool = True,
+    verified_run_count: int = 12,
+    consecutive_failures: int = 0,
+    include_in_capability_index: bool = False,
+) -> None:
+    store_dir.mkdir(parents=True, exist_ok=True)
+    active_path = store_dir / "active.json"
+    if active_path.is_file():
+        active = json.loads(active_path.read_text(encoding="utf-8"))
+    else:
+        active = {"schema_version": 1, "skills": {}}
+
+    meta: dict[str, Any] = {
+        "skill_id": skill_id,
+        "version": version,
+        "status": "active",
+        "verified_run_count": verified_run_count,
+        "live_pass_count": verified_run_count,
+        "distinct_sessions": 3,
+        "pass_rate": 1.0,
+        "tokens_saved_est": 500.0,
+        "consecutive_failures": consecutive_failures,
+        "health_state": "healthy",
+    }
+    if include_provenance:
+        meta["provenance"] = provenance
+    active.setdefault("skills", {})[skill_id] = meta
+    active_path.write_text(json.dumps(active, indent=2, sort_keys=True), encoding="utf-8")
+
+    if include_in_capability_index:
+        cap_path = store_dir / "capability_index.json"
+        if cap_path.is_file():
+            cap = json.loads(cap_path.read_text(encoding="utf-8"))
+        else:
+            cap = {"schema_version": 1, "skills": []}
+        cap["skills"] = [e for e in cap.get("skills", []) if e.get("skill_id") != skill_id]
+        cap["skills"].append({"skill_id": skill_id, "version": version, "status": "active"})
+        cap_path.write_text(json.dumps(cap, indent=2, sort_keys=True), encoding="utf-8")
+
+
+def test_o2_d_run_synthetic_allowed_and_def_nc_rsi_2a(tmp_path: Path) -> None:
+    """O2-D-RUN-SYNTHETIC-ALLOWED & DEF-NC-RSI-2A: reject synthetic_test by default, allow explicitly."""
+    store_dir = tmp_path / ".ops" / "smartscripts"
+    ok_script = tmp_path / "ok.py"
+    ok_script.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+
+    steps = [
+        SmartScriptStep(
+            0,
+            "shell",
+            "cli",
+            sys.executable,
+            params={"argv": [sys.executable, str(ok_script)]},
+            avg_tokens_used=100,
+        ),
+        SmartScriptStep(
+            1,
+            "shell",
+            "cli",
+            sys.executable,
+            params={"argv": [sys.executable, str(ok_script)]},
+            avg_tokens_used=100,
+        ),
+    ]
+    _materialize_custom_skill(store_dir, "synthetic-wf", steps, provenance=PROVENANCE_SYNTHETIC)
+
+    runtime = SmartScriptRuntime(store_dir=store_dir)
+
+    # Default run rejects synthetic_test provenance
+    rej = runtime.run("synthetic-wf", {"ready": True})
+    assert rej.success is False
+    assert rej.fallback_reason == "synthetic_provenance_rejected"
+
+    # Explicit opt-in allows synthetic execution for unit tests
+    ok = runtime.run("synthetic-wf", {"ready": True}, require_live_provenance=False)
+    assert ok.success is True
+
+    # CLI rejects synthetic_test by default (exit 1)
+    p_rej = _run_cli(["run", "synthetic-wf", "--store-dir", str(store_dir), "--input", "ready=true", "--json"])
+    assert p_rej.returncode == 1, f"expected exit 1: stdout={p_rej.stdout} stderr={p_rej.stderr}"
+    rej_data = json.loads(p_rej.stdout)
+    assert rej_data.get("fallback_reason") == "synthetic_provenance_rejected" or rej_data.get("success") is False
+
+    # CLI --allow-synthetic permits synthetic execution (exit 0)
+    p_ok = _run_cli([
+        "run",
+        "synthetic-wf",
+        "--store-dir",
+        str(store_dir),
+        "--input",
+        "ready=true",
+        "--allow-synthetic",
+        "--json",
+    ])
+    assert p_ok.returncode == 0, f"expected exit 0: stdout={p_ok.stdout} stderr={p_ok.stderr}"
+    ok_data = json.loads(p_ok.stdout)
+    assert ok_data.get("success") is True
+
+
+def test_def_nc_rsi_2b_prepare_graduation_provenance(tmp_path: Path) -> None:
+    """DEF-NC-RSI-2B: prepare_graduation strictly enforces live provenance."""
+    grad = pytest.importorskip("fractalpus.smartscripts.graduation")
+    store_dir = tmp_path / ".ops" / "smartscripts"
+    steps = [
+        SmartScriptStep(0, "python_callable", "python", "step_a", avg_tokens_used=100),
+        SmartScriptStep(1, "python_callable", "python", "step_b", avg_tokens_used=100),
+    ]
+
+    # 1. synthetic_test in active.json
+    _materialize_custom_skill(store_dir, "syn-active", steps, provenance=PROVENANCE_SYNTHETIC)
+    _register_active_skill(store_dir, "syn-active", provenance=PROVENANCE_SYNTHETIC, verified_run_count=15)
+    res_syn_active = grad.prepare_graduation("syn-active", store_dir=store_dir, dry_run=True)
+    assert res_syn_active["eligible"] is False
+    assert "synthetic_provenance_rejected" in res_syn_active["blocking_reasons"]
+
+    # 2. synthetic_test only in manifest file (omitted from active.json)
+    _materialize_custom_skill(store_dir, "syn-manifest", steps, provenance=PROVENANCE_SYNTHETIC)
+    _register_active_skill(store_dir, "syn-manifest", include_provenance=False, verified_run_count=15)
+    res_syn_manifest = grad.prepare_graduation("syn-manifest", store_dir=store_dir, dry_run=True)
+    assert res_syn_manifest["eligible"] is False
+    assert "synthetic_provenance_rejected" in res_syn_manifest["blocking_reasons"]
+
+    # 3. dict-shaped {"provenance": "synthetic_test"}
+    _materialize_custom_skill(store_dir, "syn-dict", steps, provenance="live_execution")
+    _register_active_skill(store_dir, "syn-dict", provenance={"provenance": "synthetic_test"}, verified_run_count=15)
+    res_syn_dict = grad.prepare_graduation("syn-dict", store_dir=store_dir, dry_run=True)
+    assert res_syn_dict["eligible"] is False
+    assert "synthetic_provenance_rejected" in res_syn_dict["blocking_reasons"]
+
+    # 4. missing / unknown non-live provenance
+    _materialize_custom_skill(store_dir, "unknown-prov", steps, provenance="unknown_source")
+    _register_active_skill(store_dir, "unknown-prov", provenance="unknown_source", verified_run_count=15)
+    res_unknown = grad.prepare_graduation("unknown-prov", store_dir=store_dir, dry_run=True)
+    assert res_unknown["eligible"] is False
+    assert "synthetic_provenance_rejected" in res_unknown["blocking_reasons"]
+
+    # 5. live_execution meeting all thresholds -> eligible=True
+    _materialize_custom_skill(store_dir, "live-eligible", steps, provenance="live_execution")
+    _register_active_skill(store_dir, "live-eligible", provenance="live_execution", verified_run_count=15)
+    res_live = grad.prepare_graduation("live-eligible", store_dir=store_dir, dry_run=True)
+    assert "synthetic_provenance_rejected" not in res_live["blocking_reasons"]
+    assert res_live["eligible"] is True
+
+
+def test_def_nc_rsi_2c_cli_graduate_dispatch(tmp_path: Path) -> None:
+    """DEF-NC-RSI-2C: CLI graduate dispatches to prepare_graduation with valid JSON & exit code."""
+    store_dir = tmp_path / ".ops" / "smartscripts"
+    steps = [
+        SmartScriptStep(0, "python_callable", "python", "step_a", avg_tokens_used=100),
+        SmartScriptStep(1, "python_callable", "python", "step_b", avg_tokens_used=100),
+    ]
+
+    _materialize_custom_skill(store_dir, "cli-grad-syn", steps, provenance=PROVENANCE_SYNTHETIC)
+    _register_active_skill(store_dir, "cli-grad-syn", provenance=PROVENANCE_SYNTHETIC, verified_run_count=15)
+    p_syn = _run_cli(["graduate", "cli-grad-syn", "--store-dir", str(store_dir), "--dry-run", "--json"])
+    assert p_syn.returncode == 1, f"expected exit 1: stdout={p_syn.stdout} stderr={p_syn.stderr}"
+    syn_data = json.loads(p_syn.stdout)
+    assert syn_data["eligible"] is False
+    assert "blocking_reasons" in syn_data
+    assert "synthetic_provenance_rejected" in syn_data["blocking_reasons"]
+
+    _materialize_custom_skill(store_dir, "cli-grad-live", steps, provenance="live_execution")
+    _register_active_skill(store_dir, "cli-grad-live", provenance="live_execution", verified_run_count=15)
+    p_live = _run_cli(["graduate", "cli-grad-live", "--store-dir", str(store_dir), "--dry-run", "--json"])
+    assert p_live.returncode == 0, f"expected exit 0: stdout={p_live.stdout} stderr={p_live.stderr}"
+    live_data = json.loads(p_live.stdout)
+    assert live_data["eligible"] is True
+    assert "blocking_reasons" in live_data
+
+
+def test_o2_d_cli_eq_parse_conditions_and_cli_flags(tmp_path: Path) -> None:
+    """O2-D-CLI-EQ: _parse_conditions normalizes 'eq' -> 'equals' and CLI flags parse cleanly."""
+    from fractalpus.smartscripts.__main__ import _parse_conditions
+
+    kv_conds = _parse_conditions(["ready=true", "exit_code=0"])
+    assert len(kv_conds) == 2
+    assert kv_conds[0].operator == "equals"
+    assert kv_conds[1].operator == "equals"
+
+    json_conds = _parse_conditions(['{"field_path":"inputs.ready","operator":"eq","expected":true}'])
+    assert len(json_conds) == 1
+    assert json_conds[0].operator == "equals"
+    assert json_conds[0].expected is True
+
+    # Ensure CLI --precondition=ready=true / --precondition ready=true / --postcondition exit_code=0 parse
+    p_help = _run_cli(["compile", "--help"])
+    assert p_help.returncode == 0
+    assert "--precondition" in p_help.stdout
+    assert "--postcondition" in p_help.stdout
+
+
+def test_o2_d_receipt_provenance_not_null(tmp_path: Path) -> None:
+    """O2-D-RECEIPT-PROVENANCE-NULL: passing run sets receipt.provenance == 'live_execution'."""
+    store_dir = tmp_path / ".ops" / "smartscripts"
+    ok_script = tmp_path / "ok.py"
+    ok_script.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+
+    steps = [
+        SmartScriptStep(
+            0,
+            "shell",
+            "cli",
+            sys.executable,
+            params={"argv": [sys.executable, str(ok_script)]},
+            avg_tokens_used=100,
+        ),
+        SmartScriptStep(
+            1,
+            "shell",
+            "cli",
+            sys.executable,
+            params={"argv": [sys.executable, str(ok_script)]},
+            avg_tokens_used=100,
+        ),
+    ]
+    _materialize_custom_skill(store_dir, "live-prov-wf", steps, provenance="live_execution")
+
+    runtime = SmartScriptRuntime(store_dir=store_dir)
+    receipt = runtime.run("live-prov-wf", {})
+    assert receipt.success is True
+    assert receipt.provenance == "live_execution"
+
+    p_run = _run_cli(["run", "live-prov-wf", "--store-dir", str(store_dir), "--json"])
+    assert p_run.returncode == 0, f"run failed: stdout={p_run.stdout} stderr={p_run.stderr}"
+    run_data = json.loads(p_run.stdout)
+    assert run_data["success"] is True
+    assert run_data["provenance"] == "live_execution"
+
+
+def test_o2_d_postcond_no_deopt(tmp_path: Path) -> None:
+    """O2-D-POSTCOND-NO-DEOPT: postcondition failure emits DEOPT_BAILOUT, strips capability_index, logs event."""
+    from fractalpus.smartscripts._primitives import SkillCondition
+
+    store_dir = tmp_path / ".ops" / "smartscripts"
+    ok_script = tmp_path / "ok.py"
+    ok_script.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+
+    steps = [
+        SmartScriptStep(
+            0,
+            "shell",
+            "cli",
+            sys.executable,
+            params={"argv": [sys.executable, str(ok_script)]},
+            avg_tokens_used=100,
+        ),
+        SmartScriptStep(
+            1,
+            "shell",
+            "cli",
+            sys.executable,
+            params={"argv": [sys.executable, str(ok_script)]},
+            avg_tokens_used=100,
+        ),
+    ]
+    bad_post = [SkillCondition(name="exit_code_99", field_path="steps.0.exit_code", operator="equals", expected=99)]
+    _materialize_custom_skill(
+        store_dir,
+        "postcond-fail-wf",
+        steps,
+        provenance="live_execution",
+        postconditions=bad_post,
+    )
+    _register_active_skill(
+        store_dir,
+        "postcond-fail-wf",
+        provenance="live_execution",
+        include_in_capability_index=True,
+    )
+
+    runtime = SmartScriptRuntime(store_dir=store_dir)
+    receipt = runtime.run("postcond-fail-wf", {})
+    assert receipt.success is False
+    assert receipt.fallback_to_system2 is True
+    assert receipt.fallback_reason == "postcondition_failed"
+    assert isinstance(receipt.deopt_payload, dict)
+    assert receipt.deopt_payload.get("deopt_code") in ("DEOPT_BAILOUT", "POST_COMMIT_DEOPT")
+    assert receipt.deopt_payload.get("fallback_triggered") is True
+
+    cap_path = store_dir / "capability_index.json"
+    cap_after = json.loads(cap_path.read_text(encoding="utf-8"))
+    assert not any(e.get("skill_id") == "postcond-fail-wf" for e in cap_after.get("skills", []))
+
+    events_path = tmp_path / ".ops" / "rsi" / "events.jsonl"
+    assert events_path.is_file()
+    rsi_events = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert any(ev.get("event") in ("smartscript.deopt_bailout", "smartscript.post_commit_deopt") for ev in rsi_events)
+
+    # CLI run also exits 1 with event in ("DEOPT_BAILOUT", "POST_COMMIT_DEOPT")
+    p_fail = _run_cli(["run", "postcond-fail-wf", "--store-dir", str(store_dir), "--json"])
+    assert p_fail.returncode == 1, f"expected exit 1: stdout={p_fail.stdout} stderr={p_fail.stderr}"
+    fail_data = json.loads(p_fail.stdout)
+    assert fail_data.get("event") in ("DEOPT_BAILOUT", "POST_COMMIT_DEOPT")

@@ -244,7 +244,10 @@ def _collect_scars(
         if status in _INACTIVE_SCAR_STATES:
             continue
 
-        title = str(
+        advice = str(entry.get("antibody_advice") or entry.get("advice") or "").strip()
+        symptom = str(entry.get("symptom") or "").strip()
+        cmd_regex = str(entry.get("cmd_regex") or entry.get("regex") or "").strip()
+        primary_title = str(
             entry.get("title")
             or entry.get("rule")
             or entry.get("summary")
@@ -252,6 +255,7 @@ def _collect_scars(
             or entry.get("reason")
             or ""
         ).strip()
+        title = primary_title or advice or symptom
         scope = " ".join(
             str(x)
             for x in (
@@ -262,12 +266,15 @@ def _collect_scars(
         entry_tags = " ".join(
             str(x) for x in (entry.get("tags") or []) if isinstance(x, str)
         )
-        haystack = f"{key} {title} {scope} {entry_tags}".strip()
+        haystack = f"{key} {title} {symptom} {advice} {cmd_regex} {scope} {entry_tags}".strip()
         score = _score_entry(haystack, query_tokens, owned_globs, role, tags)
         if has_query and score <= 0:
             continue
         label = str(entry.get("id") or entry.get("scar_id") or key).strip()
-        snippet = title if title else haystack
+        if primary_title and advice and primary_title != advice:
+            snippet = f"{title} — {advice}"
+        else:
+            snippet = title if title else haystack
         line = f"- [{label}] {snippet}".strip()
         line = " ".join(line.split())
         scored.append((score, _truncate_text(line, 180)))

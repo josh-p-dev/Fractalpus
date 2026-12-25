@@ -12,12 +12,14 @@ import importlib
 import importlib.util
 import pathlib
 import sys
+import threading
 from types import ModuleType
 from typing import Any
 
 from ._shared import get_org_bus, set_org_bus_module
 
 _CELLS_DIR = pathlib.Path(__file__).resolve().parent
+_CELL_LOCK = threading.RLock()
 _LOADED_CELLS: dict[str, ModuleType] = {}
 _SYMBOL_INDEX: dict[str, str] | None = None
 _SHARED_SYMBOLS: set[str] | None = None
@@ -74,28 +76,34 @@ def _ensure_index() -> dict[str, str]:
     global _SYMBOL_INDEX, _REGISTER_CELLS
     if _SYMBOL_INDEX is not None:
         return _SYMBOL_INDEX
-    index: dict[str, str] = {}
-    reg_cells: list[str] = []
-    for stem in discover_cell_names():
-        cell_path = _CELLS_DIR / f"{stem}.py"
-        names, has_register = _extract_top_level_symbols(cell_path)
-        for name in names:
-            if name != "register_subparser":
-                index.setdefault(name, stem)
-        if has_register:
-            reg_cells.append(stem)
-    _SYMBOL_INDEX = index
-    _REGISTER_CELLS = reg_cells
-    return _SYMBOL_INDEX
+    with _CELL_LOCK:
+        if _SYMBOL_INDEX is not None:
+            return _SYMBOL_INDEX
+        index: dict[str, str] = {}
+        reg_cells: list[str] = []
+        for stem in discover_cell_names():
+            cell_path = _CELLS_DIR / f"{stem}.py"
+            names, has_register = _extract_top_level_symbols(cell_path)
+            for name in names:
+                if name != "register_subparser":
+                    index.setdefault(name, stem)
+            if has_register:
+                reg_cells.append(stem)
+        _REGISTER_CELLS = reg_cells
+        _SYMBOL_INDEX = index
+        return _SYMBOL_INDEX
 
 
 def _ensure_shared_symbols() -> set[str]:
     global _SHARED_SYMBOLS
-    if _SHARED_SYMBOLS is None:
-        from . import _shared
+    if _SHARED_SYMBOLS is not None:
+        return _SHARED_SYMBOLS
+    with _CELL_LOCK:
+        if _SHARED_SYMBOLS is None:
+            from . import _shared
 
-        _SHARED_SYMBOLS = set(dir(_shared))
-    return _SHARED_SYMBOLS
+            _SHARED_SYMBOLS = set(dir(_shared))
+        return _SHARED_SYMBOLS
 
 
 def load_cell(stem: str) -> ModuleType:
@@ -103,38 +111,44 @@ def load_cell(stem: str) -> ModuleType:
     cached = _LOADED_CELLS.get(stem)
     if cached is not None:
         return cached
-    full_name = f"fractalpus.bus_cells.{stem}"
-    existing = sys.modules.get(full_name)
-    if existing is not None:
-        _LOADED_CELLS[stem] = existing
-        return existing
-    cell_path = _CELLS_DIR / f"{stem}.py"
-    if not cell_path.is_file():
-        raise ImportError(f"Bus cell not found: {cell_path}")
-    try:
-        mod = importlib.import_module(f".{stem}", package=__name__)
-    except Exception:
-        spec = importlib.util.spec_from_file_location(full_name, str(cell_path))
-        if spec is None or spec.loader is None:
-            raise ImportError(f"Cannot load bus cell {full_name} from {cell_path}")
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules[full_name] = mod
+    with _CELL_LOCK:
+        cached = _LOADED_CELLS.get(stem)
+        if cached is not None:
+            return cached
+        full_name = f"fractalpus.bus_cells.{stem}"
+        existing = sys.modules.get(full_name)
+        if existing is not None:
+            _LOADED_CELLS[stem] = existing
+            return existing
+        cell_path = _CELLS_DIR / f"{stem}.py"
+        if not cell_path.is_file():
+            raise ImportError(f"Bus cell not found: {cell_path}")
         try:
-            spec.loader.exec_module(mod)
-        except BaseException:
-            sys.modules.pop(full_name, None)
-            raise
-    _LOADED_CELLS[stem] = mod
-    return mod
+            mod = importlib.import_module(f".{stem}", package=__name__)
+        except Exception:
+            spec = importlib.util.spec_from_file_location(full_name, str(cell_path))
+            if spec is None or spec.loader is None:
+                raise ImportError(f"Cannot load bus cell {full_name} from {cell_path}")
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[full_name] = mod
+            try:
+                spec.loader.exec_module(mod)
+            except BaseException:
+                sys.modules.pop(full_name, None)
+                raise
+        _LOADED_CELLS[stem] = mod
+        return mod
 
 
 def register_all_bus_cell_commands(subparsers: Any, org_bus_mod: Any = None) -> list[str]:
     """Call ``register_subparser(subparsers, org_bus_mod)`` on every cell that defines it."""
-    if org_bus_mod is not None:
-        set_org_bus_module(org_bus_mod)
-    _ensure_index()
+    with _CELL_LOCK:
+        if org_bus_mod is not None:
+            set_org_bus_module(org_bus_mod)
+        _ensure_index()
+        stems = list(_REGISTER_CELLS or [])
     registered: list[str] = []
-    for stem in (_REGISTER_CELLS or []):
+    for stem in stems:
         mod = load_cell(stem)
         fn = getattr(mod, "register_subparser", None)
         if callable(fn):

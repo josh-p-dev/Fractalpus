@@ -15,6 +15,8 @@ Preflight via dad-mode CLI: `fractalpus status`, `fractalpus doctor --fix`, and 
 - **Escape hatch (`< 3` coupled files / 1 loop):** One sniper (`fractalpus bus launch-sniper`).
 
 ## 2. Phase 1 — Read-Only Scouts (`<ops_dir>`, zero repo edits)
+**Bus-Only Fan-Out at L0/L1/L2:** Phase 1 scouts at L0/L1/L2 **MUST** launch as real Fractalpus bus conversations via `fractalpus bus launch --manifest <manifest.json>` — **NEVER** native `invoke_subagent(TypeName="research")` (L3 leaf-only; coordinators may call `invoke_subagent` only for tool-native `browser`/`image-generator`).
+
 | Role | Artifact | Output |
 | :--- | :--- | :--- |
 | `@researcher` | `research.md` | Prior-Art Pyramid, `file:line`, bi-temporal graveyard (`valid_from`, `invalid_at`, `superseded_by`, receipt-verified), tests, and `GhostHands` universal full-computer actuation capsules (native desktop apps + parallel real browsers). |

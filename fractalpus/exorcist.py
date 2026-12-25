@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import difflib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -31,6 +32,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import tokenize
 from typing import Any, Protocol
 
 try:
@@ -674,7 +676,7 @@ def _classify_instruction_doc(rel_posix: str) -> str | None:
     if name == "architecture.md":
         return "architecture_doc"
     if parts[0] == "docs" and name.endswith(".md"):
-        return "architecture_doc"
+        return "reference_doc"
     if parts[0] == "prompts" and name.endswith(".md"):
         return "prompt_doc"
     if parts[0] == "pcp" and name.endswith(".md"):
@@ -996,6 +998,31 @@ def _harvest_instruction_docs(
             continue
         line_count = len(content.splitlines()) if content else 0
         sections = _split_markdown_sections(content)
+        if doc_kind == "reference_doc":
+            compact_sections = tuple(
+                {
+                    "heading": s.get("heading", ""),
+                    "level": s.get("level", 0),
+                    "start_line": s.get("start_line", 1),
+                    "end_line": s.get("end_line", 1),
+                }
+                for s in sections[:20]
+            )
+            docs.append(
+                InstructionDocFact(
+                    path=rel,
+                    doc_kind=doc_kind,
+                    byte_size=byte_size,
+                    line_count=line_count,
+                    sha256=digest,
+                    content="",
+                    truncated=truncated,
+                    omitted_chars=omitted,
+                    sections=compact_sections,
+                    units=(),
+                )
+            )
+            continue
         units = _extract_doc_units(rel, sections)
         docs.append(
             InstructionDocFact(
@@ -1068,16 +1095,40 @@ def _find_current_readme_path(
     return candidates[0][2], candidates[0][1]
 
 
+_DOC_TEXT_EXTENSIONS: frozenset[str] = frozenset({".md", ".rst", ".txt"})
+
+
 def _harvest_todo_comments(
     files: Sequence[tuple[Path, str]], *, max_doc_chars: int
 ) -> tuple[dict[str, Any], ...]:
     hits: list[dict[str, Any]] = []
     for fpath, rel in files:
-        if fpath.suffix.lower() not in _CODE_EXTENSIONS:
+        suffix = fpath.suffix.lower()
+        if suffix not in _CODE_EXTENSIONS or suffix in _DOC_TEXT_EXTENSIONS:
             continue
         try:
             text, _b, _s, _t, _o = _read_bounded_text(fpath, max_chars=max_doc_chars)
         except OSError:
+            continue
+        if suffix == ".py":
+            try:
+                for tok_type, tok_str, (start_line, _), _, _ in tokenize.generate_tokens(
+                    io.StringIO(text).readline
+                ):
+                    if tok_type != tokenize.COMMENT:
+                        continue
+                    m = _TODO_TAG_RE.search(tok_str)
+                    if m:
+                        hits.append(
+                            {
+                                "path": rel,
+                                "line": start_line,
+                                "tag": m.group(1),
+                                "text": tok_str.strip(),
+                            }
+                        )
+            except (tokenize.TokenError, IndentationError):
+                pass
             continue
         for line_no, line in enumerate(text.splitlines(), start=1):
             m = _TODO_TAG_RE.search(line)
@@ -1581,6 +1632,52 @@ def _harvest_structural_inventory(
 
     prod_py_modules: dict[str, str] = {}  # module_name -> rel_path
     prod_py_imports: dict[str, list[str]] = {}  # rel_path -> imports
+    dynamic_loader_packages: set[str] = set()
+    self_registering_modules: set[str] = set()
+
+    def _has_dynamic_loader_pattern(py_tree: ast.AST) -> bool:
+        for sub in ast.walk(py_tree):
+            if not isinstance(sub, ast.Call):
+                continue
+            func = sub.func
+            if isinstance(func, ast.Attribute):
+                if func.attr in {"glob", "rglob", "iterdir", "iter_modules", "import_module"}:
+                    return True
+            elif isinstance(func, ast.Name):
+                if func.id in {"iter_modules", "import_module", "__import__"}:
+                    return True
+        return False
+
+    def _is_self_registering_module(py_tree: ast.Module) -> bool:
+        for stmt in py_tree.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                for dec in stmt.decorator_list:
+                    target = dec.func if isinstance(dec, ast.Call) else dec
+                    dec_name = ""
+                    if isinstance(target, ast.Name):
+                        dec_name = target.id
+                    elif isinstance(target, ast.Attribute):
+                        dec_name = target.attr
+                    if dec_name == "register" or dec_name.startswith("register_"):
+                        return True
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name in {
+                    "register_subparser",
+                    "register_parser",
+                    "register",
+                }:
+                    return True
+        return False
+
+    def _is_standard_cellular_plugin_path(rel_path: str) -> bool:
+        parts = rel_path.split("/")
+        fname = parts[-1] if parts else ""
+        if any(p in {"bus_cells", "cli_cells", "organ_probes"} for p in parts[:-1]):
+            return True
+        if len(parts) >= 3 and "hooks" in parts[:-2] and "guards" in parts[:-1]:
+            return True
+        if len(parts) >= 2 and "commands" in parts[:-1] and fname.endswith("_cmd.py"):
+            return True
+        return False
 
     for fpath, rel in files:
         suffix = fpath.suffix.lower()
@@ -1730,6 +1827,11 @@ def _harvest_structural_inventory(
         if fpath.stem not in {"__init__", "__main__"} and module_name:
             prod_py_modules[module_name] = rel
         prod_py_imports[rel] = local_imports
+        pkg_dir = rel.rsplit("/", 1)[0] if "/" in rel else ""
+        if _has_dynamic_loader_pattern(tree):
+            dynamic_loader_packages.add(pkg_dir)
+        if _is_self_registering_module(tree):
+            self_registering_modules.add(rel)
 
         def _cap_const_name(expr: ast.AST) -> str | None:
             if isinstance(expr, ast.Name) and _UPPER_CONST_RE.match(expr.id):
@@ -1770,7 +1872,7 @@ def _harvest_structural_inventory(
                 )
                 is_abs = in_abstract_cls or _has_abstract_decorator(node)
                 empty_kind = _classify_empty_body(node.body)
-                if empty_kind is not None:
+                if empty_kind is not None and not is_abs:
                     empty_bodies.append(
                         {
                             "path": rel,
@@ -1955,6 +2057,13 @@ def _harvest_structural_inventory(
     # Neutral local import graph across non-test .py modules
     unreferenced: list[dict[str, Any]] = []
     for mod_name, rel_path in sorted(prod_py_modules.items(), key=lambda kv: kv[1]):
+        pkg_dir = rel_path.rsplit("/", 1)[0] if "/" in rel_path else ""
+        if (
+            pkg_dir in dynamic_loader_packages
+            or rel_path in self_registering_modules
+            or _is_standard_cellular_plugin_path(rel_path)
+        ):
+            continue
         stem = mod_name.split(".")[-1]
         importer_count = 0
         for other_rel, other_imports in prod_py_imports.items():
@@ -1998,7 +2107,22 @@ def _build_council_review_packets(
     git_arch: GitArchaeology,
     structural: StructuralInventory,
 ) -> tuple[dict[str, Any], ...]:
-    all_units = [u for d in instruction_docs for u in d.units]
+    core_docs = [d for d in instruction_docs if d.doc_kind != "reference_doc"]
+    ref_docs = [d for d in instruction_docs if d.doc_kind == "reference_doc"]
+    core_units = [u for d in core_docs for u in d.units]
+    reference_doc_index = [
+        {
+            "path": d.path,
+            "line_count": d.line_count,
+            "byte_size": d.byte_size,
+            "top_headings": [
+                str(s.get("heading", ""))
+                for s in d.sections[:10]
+                if str(s.get("heading", "")).strip()
+            ],
+        }
+        for d in ref_docs
+    ]
     return (
         {
             "investigator": "rule_archaeologist",
@@ -2006,9 +2130,11 @@ def _build_council_review_packets(
                 "Distinguish real security/safety invariants (Bucket A) from "
                 "laundered hedges, unjustified AI caps, and bureaucratic theater (Bucket B)."
             ),
-            "instruction_doc_paths": [d.path for d in instruction_docs],
-            "unit_count": len(all_units),
-            "units": all_units,
+            "instruction_doc_paths": [d.path for d in core_docs],
+            "unit_count": len(core_units),
+            "units": core_units,
+            "reference_doc_count": len(ref_docs),
+            "reference_doc_index": reference_doc_index,
         },
         {
             "investigator": "vision_detective",
@@ -3478,6 +3604,33 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional explicit target file(s) to plan for modularization (repeatable).",
     )
+    parser.add_argument(
+        "--council-manifest-out",
+        default=None,
+        help="Emit a Fractalpus bus launch manifest JSON and 4 per-investigator council briefs.",
+    )
+    parser.add_argument(
+        "--council-briefs-dir",
+        default=None,
+        help="Directory for per-investigator council brief .md files (default: sibling briefs/ next to manifest).",
+    )
+    parser.add_argument(
+        "--parent-cid",
+        default=None,
+        help="Optional parent conversation ID to embed in the emitted council bus manifest.",
+    )
+    parser.add_argument(
+        "--council-level",
+        choices=["L1", "L2"],
+        default="L1",
+        help="Org level for emitted council investigator conversations (default: L1).",
+    )
+    parser.add_argument(
+        "--council-no-gh-issue",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Allow read-only council scouts without requiring a GitHub issue (default: True).",
+    )
     return parser
 
 
@@ -3543,11 +3696,202 @@ def _count_ops_path_hits(assessment: ExorcismAssessment) -> int:
     return hits
 
 
+_COUNCIL_INVESTIGATOR_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("rule_archaeologist", "researcher", "Exorcise Council: Rule Archaeologist"),
+    ("vision_detective", "researcher", "Exorcise Council: Vision Detective"),
+    ("theater_surgeon", "researcher", "Exorcise Council: Theater Surgeon"),
+    ("dual_blade_skeptic", "skeptic", "Exorcise Council: Dual-Blade Skeptic"),
+)
+
+
+def _format_council_brief(
+    slot: str,
+    title: str,
+    packet: Mapping[str, Any],
+    *,
+    repo_root: Path,
+    output_dir: Path,
+    evidence_json_path: Path | None,
+) -> str:
+    focus = str(packet.get("focus", "")).strip()
+    evidence_ref = (
+        str(evidence_json_path.resolve())
+        if evidence_json_path is not None
+        else "(run with --json-out to persist full evidence packet)"
+    )
+    summary_lines: list[str] = []
+    if slot == "rule_archaeologist":
+        summary_lines.append(
+            f"- Core instruction docs: {len(packet.get('instruction_doc_paths') or [])} "
+            f"({packet.get('unit_count', 0)} units)"
+        )
+        summary_lines.append(
+            f"- Bulk reference docs indexed: {packet.get('reference_doc_count', 0)}"
+        )
+        for p in (packet.get("instruction_doc_paths") or [])[:15]:
+            summary_lines.append(f"  - `{p}`")
+    elif slot == "vision_detective":
+        summary_lines.append(f"- Git repo: `{packet.get('is_git_repo', False)}`")
+        summary_lines.append(
+            f"- Earliest commits: {len(packet.get('earliest_commits') or [])}, "
+            f"Recent commits: {len(packet.get('recent_commits') or [])}, "
+            f"Abandoned branches: {len(packet.get('abandoned_branches') or [])}"
+        )
+    elif slot == "theater_surgeon":
+        summary_lines.append(
+            f"- NotImplemented raises: {len(packet.get('not_implemented_raises') or [])}, "
+            f"Empty bodies: {len(packet.get('empty_bodies') or [])}, "
+            f"Silent excepts: {len(packet.get('silent_except_blocks') or [])}"
+        )
+        summary_lines.append(
+            f"- Stub return dicts: {len(packet.get('stub_like_return_dicts') or [])}, "
+            f"TODO comments: {len(packet.get('todo_comments') or [])}, "
+            f"Unreferenced modules: {len(packet.get('unreferenced_modules') or [])}"
+        )
+    else:
+        summary_lines.append(
+            f"- Hardcoded numeric constants: {len(packet.get('hardcoded_numeric_constants') or [])}, "
+            f"Silent clamping patterns: {len(packet.get('silent_clamping_patterns') or [])}, "
+            f"Test file ratios: {len(packet.get('test_file_ratios') or [])}"
+        )
+
+    summary_block = "\n".join(summary_lines)
+    return (
+        f"# {title}\n\n"
+        f"- **Repository:** `{repo_root.resolve()}`\n"
+        f"- **Investigator Slot:** `{slot}`\n"
+        f"- **Evidence Packet:** `{evidence_ref}`\n"
+        f"- **Output Directory:** `{output_dir}`\n\n"
+        f"## Mission Focus\n{focus}\n\n"
+        f"## Harvested Evidence Snapshot\n{summary_block}\n\n"
+        "## Required `SemanticJudgment` JSON Output Contract\n"
+        "Produce a JSON list of `SemanticJudgment` objects (in `verdicts.json` inside your output directory) "
+        "where each object contains:\n"
+        "```json\n"
+        "{\n"
+        '  "judgment_id": "unique-id",\n'
+        '  "source_kind": "instruction_unit | structural_fact | git_vision_delta | test_ratio | unreferenced_module",\n'
+        '  "path": "relative/posix/path",\n'
+        '  "start_line": 1,\n'
+        '  "end_line": 1,\n'
+        '  "excerpt": "exact line-anchored excerpt",\n'
+        '  "is_real_security_invariant": false,\n'
+        '  "security_invariant_confidence": 0.0,\n'
+        '  "is_laundered_hedge": false,\n'
+        '  "is_unjustified_ai_cap": false,\n'
+        '  "is_bureaucratic_theater": false,\n'
+        '  "intent_erosion_summary": "",\n'
+        '  "rationale": "evidence-backed reasoning",\n'
+        '  "interview_question": "question for human if Bucket B",\n'
+        '  "rescue_objective": "concrete rescue action if Bucket C",\n'
+        '  "confidence": 0.85,\n'
+        f'  "evaluator_source": "council:{slot}"\n'
+        "}\n"
+        "```\n\n"
+        "## Deliverables & Completion Protocol\n"
+        f"1. Read-only investigation: do NOT mutate source files in `{repo_root.resolve()}`.\n"
+        f"2. Write `{output_dir / 'deliverable.md'}` with your findings and `verdicts.json` with your `SemanticJudgment` list.\n"
+        f"3. Write `{output_dir / 'DONE.json'}` with `{{\"status\": \"done\", \"slot\": \"{slot}\", \"deliverable\": \"deliverable.md\"}}` when complete.\n"
+    )
+
+
+def emit_council_manifest(
+    repo_root: Path,
+    evidence: EvidencePacket,
+    manifest_out: str | Path,
+    *,
+    briefs_dir: str | Path | None = None,
+    parent_cid: str | None = None,
+    council_level: str = "L1",
+    no_gh_issue: bool = True,
+    evidence_json_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Write 4 per-investigator council briefs and a valid Fractalpus bus launch manifest JSON."""
+    manifest_path = Path(manifest_out).resolve()
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    resolved_briefs_dir = (
+        Path(briefs_dir).resolve()
+        if briefs_dir is not None
+        else (manifest_path.parent / "briefs").resolve()
+    )
+    resolved_briefs_dir.mkdir(parents=True, exist_ok=True)
+    ev_path = Path(evidence_json_path).resolve() if evidence_json_path else None
+
+    packets_by_slot: dict[str, Mapping[str, Any]] = {
+        str(p.get("investigator", "")): p for p in evidence.council_review_packets
+    }
+    conversations: list[dict[str, Any]] = []
+    brief_files: dict[str, str] = {}
+
+    for slot, role, title in _COUNCIL_INVESTIGATOR_SPECS:
+        brief_path = resolved_briefs_dir / f"{slot}.md"
+        out_dir = (resolved_briefs_dir.parent / "outputs" / slot).resolve()
+        brief_md = _format_council_brief(
+            slot,
+            title,
+            packets_by_slot.get(slot, {}),
+            repo_root=repo_root,
+            output_dir=out_dir,
+            evidence_json_path=ev_path,
+        )
+        brief_path.write_text(brief_md, encoding="utf-8")
+        brief_files[slot] = str(brief_path)
+
+        conv_entry: dict[str, Any] = {
+            "slot": slot,
+            "title": title,
+            "role": role,
+            "level": council_level,
+            "auto_role_layer": True,
+            "brief_file": str(brief_path),
+            "output_dir": str(out_dir),
+            "tags": ["exorcise", "council", slot],
+        }
+        if no_gh_issue:
+            conv_entry["no_gh_issue"] = True
+        if parent_cid:
+            conv_entry["parent_conversation_id"] = str(parent_cid)
+        conversations.append(conv_entry)
+
+    manifest: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "repo_root": str(repo_root.resolve()),
+        "conversations": conversations,
+        "no_gh_issue": bool(no_gh_issue),
+        "auto_role_layer": True,
+        "tags": ["exorcise", "council", "read-only"],
+        "metadata": {
+            "generator": "fractalpus.exorcist",
+            "repo_name": evidence.repo_name,
+            "harvested_utc": evidence.harvested_utc,
+            "briefs_dir": str(resolved_briefs_dir),
+            "evidence_json_path": str(ev_path) if ev_path is not None else None,
+        },
+    }
+    if parent_cid:
+        manifest["parent_conversation_id"] = str(parent_cid)
+
+    manifest_path.write_text(
+        json.dumps(manifest, indent=2, sort_keys=False) + "\n",
+        encoding="utf-8",
+    )
+    return {
+        "manifest_path": str(manifest_path),
+        "briefs_dir": str(resolved_briefs_dir),
+        "brief_files": brief_files,
+        "council_level": council_level,
+        "no_gh_issue": bool(no_gh_issue),
+        "parent_conversation_id": str(parent_cid) if parent_cid else None,
+        "conversation_count": len(conversations),
+    }
+
+
 def _build_exorcism_receipt(
     assessment: ExorcismAssessment,
     *,
     jev_model: str = DEFAULT_JEV_MODEL,
     compost_result: CompostResult | None = None,
+    council_manifest: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a sanitized, secret-free JSON receipt for ``.ops/exorcism_receipt.json``."""
     pricing_basis = "TypeSafe Std 2027"
@@ -3638,6 +3982,11 @@ def _build_exorcism_receipt(
             "bucket_c_lanes": int(summary.get("bucket_c_lanes", 0) or 0),
         },
         "dry_run": compost_result is None or compost_result.dry_run,
+        **(
+            {"council_manifest": dict(council_manifest)}
+            if council_manifest is not None
+            else {}
+        ),
     }
 
 
@@ -3747,6 +4096,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 dry_run=True,
                 top_n=args.modularize_top_n,
             )
+        council_manifest_meta: dict[str, Any] | None = None
+        if args.council_manifest_out:
+            council_manifest_meta = emit_council_manifest(
+                repo_root,
+                evidence,
+                args.council_manifest_out,
+                briefs_dir=args.council_briefs_dir,
+                parent_cid=args.parent_cid,
+                council_level=args.council_level,
+                no_gh_issue=bool(args.council_no_gh_issue),
+                evidence_json_path=args.json_out,
+            )
     except (ValueError, RuntimeError, FileNotFoundError) as exc:
         sys.stderr.write(f"error: {exc}\n")
         return 2
@@ -3760,6 +4121,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         assessment,
         jev_model=args.jev_model,
         compost_result=compost_result,
+        council_manifest=council_manifest_meta,
     )
     _persist_exorcism_receipt(repo_root, receipt)
 
@@ -3769,6 +4131,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         payload["compost_result"] = compost_result.to_dict()
     if modularize_plan is not None:
         payload["modularize_plan"] = modularize_plan
+    if council_manifest_meta is not None:
+        payload["council_manifest"] = council_manifest_meta
 
     if args.report_out:
         out_path = Path(args.report_out)

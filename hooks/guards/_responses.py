@@ -5,8 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from ._context import _get_pcp_engine, _hook_envelope
-from ._topology import _DEFAULT_TOPOLOGY, _normalize_level
+from ._context import _hook_envelope
+from ._topology import _normalize_level
 
 
 def _build_pre_invocation_pulse(
@@ -57,7 +57,9 @@ def _build_l2_strict_swarm_add_block_message(topo: dict[str, Any]) -> str:
         "  fractalpus bus launch-one --level L3 --role builder --auto-role-layer "
         '--slot <slot> --title "<title>" --epic <N> --issue <M> --brief-file <brief.md> --output-dir <dir> '
         f"{_format_max_suffix(max_l3, 'per L2')}\n"
-        "`invoke_subagent` remains available for read-only lookups."
+        "`invoke_subagent` for research/subagents is L3 leaf-only "
+        "(only tool-native `browser`/`image-generator` are allowed at coordinators; "
+        "use `fractalpus bus launch --manifest` or `fractalpus bus launch-one` for research scouts)."
     )
 
 

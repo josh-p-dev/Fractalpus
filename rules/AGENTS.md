@@ -12,7 +12,7 @@ Always-on rules. Config: `fractalpus.config.json` (overrides: `~/.config/fractal
 - **Bootstrap-to-Official-L0:** If missing a bus L0 card (`[BOOTSTRAP-TO-OFFICIAL-L0]`), on substantive missions reply `"Got it — spawning an official pinned [L0] to own this mission"`, launch `--level L0`, archive after `[HANDOFF_ACK]`.
 - **Pinning & Auto-Archive:** Pin **ONLY** active `L0`/`L1` (`annotations.pinned=true`); unpin/archive descendants on completion; ephemeral runners in `try/finally`.
 - **DRY Roles:** Define once in `pcp/roles/<role>.md`; compose at any level (`--level <L1|L2|L3> --role <role>` or L3 workers).
-- **Leaf Subagents & 1-Pass Peer Sniper:** `invoke_subagent` (`models.subagent`): read-only/browser/image. Cap `scripts/invoke_astra_portable.py` (`/astra-sniper`, `models.peer_sniper`) at **1 pass/PR** (`max_astra_audits_per_pr=1`); once P0/P1s pass, don't block on nits or re-run in `fractalpus train` *(re-audit on P0 rewrite only)*.
+- **Leaf Subagents & 1-Pass Peer Sniper:** `invoke_subagent` (`research`/subagents, `models.subagent`) is **L3 leaf-only**; coordinators (L0/L1/L2) may call `invoke_subagent` ONLY for tool-native `browser`/`image-generator` and must fan out research/council scouts via `fractalpus bus launch --manifest`. Cap `scripts/invoke_astra_portable.py` (`/astra-sniper`, `models.peer_sniper`) at **1 pass/PR** (`max_astra_audits_per_pr=1`); once P0/P1s pass, don't block on nits or re-run in `fractalpus train` *(re-audit on P0 rewrite only)*.
 
 ## 2. Config-Driven Model & Proportional Effort Routing
 Resolve models via `scripts/config_loader.py` (no hardcoded IDs/`--effort xhigh`); route `peer_sniper` via `--effort auto` (`jev_gates.py`+`gear_shifting.py`+`pass_index`). Enforce `banned_models` in `fractalpus bus`.

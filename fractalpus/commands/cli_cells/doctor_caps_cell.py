@@ -56,13 +56,50 @@ def _check_unborn_head(repo_dir: Path) -> tuple[bool, str]:
         return False, f"git check failed: {exc}"
 
 
+def _resolve_installed_wheel_version() -> str:
+    """Resolve installed ``fractalpus`` wheel version, preferring ``.dist-info`` over stale ``.egg-info``."""
+    site_dist_info_vers: list[str] = []
+    any_dist_info_vers: list[str] = []
+    try:
+        for dist in _ilm.distributions():
+            name = ""
+            try:
+                meta = dist.metadata
+                if meta is not None:
+                    name = str(meta["Name"] or "").strip()
+            except Exception:
+                pass
+            if not name:
+                name = str(getattr(dist, "name", "") or "").strip()
+            if name.lower() != "fractalpus":
+                continue
+            ver = str(getattr(dist, "version", "") or "").strip()
+            if not ver:
+                continue
+            raw_path = getattr(dist, "_path", None)
+            path_str = str(raw_path).replace("\\", "/").lower() if raw_path is not None else ""
+            if ".dist-info" in path_str:
+                if "site-packages" in path_str or "dist-packages" in path_str:
+                    site_dist_info_vers.append(ver)
+                else:
+                    any_dist_info_vers.append(ver)
+    except Exception:
+        pass
+
+    if site_dist_info_vers:
+        return site_dist_info_vers[0]
+    if any_dist_info_vers:
+        return any_dist_info_vers[0]
+    try:
+        return _ilm.version("fractalpus")
+    except Exception:
+        return ""
+
+
 def _collect_capabilities(repo_dir: Path, plugin_root: Path) -> dict[str, Any]:
     """Collect installed/repo versions, stale-checkout status, subsystems, and Windows env."""
     load_script = _cli_attr("_load_script_module", _load_script_module)
-    try:
-        wheel_ver = _ilm.version("fractalpus")
-    except Exception:
-        wheel_ver = ""
+    wheel_ver = _resolve_installed_wheel_version()
     plugin_ver = _cli_attr("get_plugin_version", get_plugin_version)(plugin_root)
 
     cfg_ops_dir = repo_dir / ".ops"

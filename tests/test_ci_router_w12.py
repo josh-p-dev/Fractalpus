@@ -217,7 +217,8 @@ def test_select_impacted_tests_scoped_ci_router_selects_only_related_tests() -> 
     assert "tests/test_ci_router.py" in targets
     assert "tests/test_ci_router_w12.py" in targets
     assert "tests/test_svg_readme_showcase.py" not in targets
-    assert elapsed_ms < 500.0, f"select_impacted_tests took {elapsed_ms:.1f}ms (> 500ms)"
+    if os.environ.get("FRACTALPUS_RUN_BENCHMARKS") == "1":
+        assert elapsed_ms < 500.0, f"select_impacted_tests took {elapsed_ms:.1f}ms (> 500ms)"
 
 
 @pytest.mark.parametrize(

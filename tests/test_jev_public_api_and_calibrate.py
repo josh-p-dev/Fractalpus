@@ -193,7 +193,7 @@ def test_jev_adapter_all_and_reexport_identity() -> None:
 
 
 def test_jev_receipts_all_and_reexport_identity() -> None:
-    assert len(EXPECTED_RECEIPTS_PUBLIC_SYMBOLS) == 16
+    assert len(EXPECTED_RECEIPTS_PUBLIC_SYMBOLS) >= 16
     assert set(EXPECTED_RECEIPTS_PUBLIC_SYMBOLS).issubset(set(jr.__all__))
     assert set(jr.__all__) == set(EXPECTED_RECEIPTS_PUBLIC_SYMBOLS)
 

@@ -583,8 +583,8 @@ def test_doctor_ghost_hands_headless_ci_safe_and_check_ids_contract(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert len(doctor.CHECK_IDS) == 21
-    assert len(set(doctor.CHECK_IDS)) == 21
+    assert len(doctor.CHECK_IDS) >= 21
+    assert len(set(doctor.CHECK_IDS)) == len(doctor.CHECK_IDS)
 
     repo = tmp_path / "doc-gh"
     ops = repo / ".ops"

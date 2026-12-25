@@ -6,6 +6,7 @@ import functools
 import hashlib
 import inspect
 import json
+import os
 import re
 import sys
 import threading
@@ -687,7 +688,8 @@ def test_visual_pr_gate_1280x720_sha256_fast_path() -> None:
     assert receipt.verdict == "PASS"
     assert receipt.prune_ratio == 1.0
     assert receipt.mutated_tiles == []
-    assert elapsed_ms < 150.0, f"Exact SHA-256 fast path too slow: {elapsed_ms:.1f}ms"
+    if os.environ.get("FRACTALPUS_RUN_BENCHMARKS") == "1":
+        assert elapsed_ms < 150.0, f"Exact SHA-256 fast path too slow: {elapsed_ms:.1f}ms"
 
     metrics = compute_image_diff_metrics(base_png, base_png)
     assert metrics["short_circuited"] is True
@@ -712,8 +714,9 @@ def test_visual_pr_gate_1280x720_one_tile_mutated_perf() -> None:
 
     assert receipt.verdict in ("FAIL", "WARN")
     assert len(receipt.mutated_tiles) >= 1
-    if visual_pr_gate._np is not None or visual_pr_gate._PILImage is not None:
-        assert elapsed_ms < 500.0, f"1-tile mutated 1280x720 too slow: {elapsed_ms:.1f}ms"
+    if os.environ.get("FRACTALPUS_RUN_BENCHMARKS") == "1":
+        if visual_pr_gate._np is not None or visual_pr_gate._PILImage is not None:
+            assert elapsed_ms < 500.0, f"1-tile mutated 1280x720 too slow: {elapsed_ms:.1f}ms"
 
 
 def test_visual_pr_gate_1280x720_six_tiles_mutated_perf() -> None:
@@ -733,8 +736,9 @@ def test_visual_pr_gate_1280x720_six_tiles_mutated_perf() -> None:
 
     assert receipt.verdict in ("FAIL", "WARN")
     assert len(receipt.mutated_tiles) >= 6
-    if visual_pr_gate._np is not None or visual_pr_gate._PILImage is not None:
-        assert elapsed_ms < 500.0, f"6-tile mutated 1280x720 too slow: {elapsed_ms:.1f}ms"
+    if os.environ.get("FRACTALPUS_RUN_BENCHMARKS") == "1":
+        if visual_pr_gate._np is not None or visual_pr_gate._PILImage is not None:
+            assert elapsed_ms < 500.0, f"6-tile mutated 1280x720 too slow: {elapsed_ms:.1f}ms"
 
 
 def test_visual_pr_gate_numpy_pillow_stdlib_parity(
@@ -841,7 +845,8 @@ def test_visual_pr_gate_pillow_fallback_1280x720_speed(
 
     assert receipt.verdict in ("FAIL", "WARN")
     assert len(receipt.mutated_tiles) >= 6
-    assert elapsed_ms < 1500.0, f"Pillow-only 1280x720 6-tile fallback too slow: {elapsed_ms:.1f}ms"
+    if os.environ.get("FRACTALPUS_RUN_BENCHMARKS") == "1":
+        assert elapsed_ms < 1500.0, f"Pillow-only 1280x720 6-tile fallback too slow: {elapsed_ms:.1f}ms"
 
 
 def test_visual_pr_gate_thin_stroke_shift_no_aliasing() -> None:

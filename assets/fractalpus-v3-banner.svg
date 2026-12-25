@@ -1,0 +1,608 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 260" role="img" aria-labelledby="banner-title banner-desc">
+  <title id="banner-title">Fractalpus v3 — Living Agentic Org OS</title>
+  <desc id="banner-desc">Obsidian bioluminescent hero banner featuring the Octopus fractalis agenticus emblem, neural tentacle signal filaments, and the five core v3 capabilities: 4-Tier Fractal Bus, Living RSI Organism, MAX CUL Eyes and Hands, Full Jeverage under 200ms, and 99/99 WIRED_LIVE.</desc>
+
+  <style>
+    .sans {
+      font-family: system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    }
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
+    }
+    .banner-frame {
+      stroke: #4c1d95;
+    }
+    .eyebrow-box {
+      fill: #0d1629;
+      stroke: #34d399;
+      stroke-opacity: 0.48;
+    }
+    .pill-card {
+      fill: url(#pill-bg);
+    }
+
+    @media (prefers-color-scheme: light) {
+      .banner-frame {
+        stroke: #3b0764;
+      }
+      .frame-inner {
+        stroke: #94a3b8;
+        stroke-opacity: 0.28;
+      }
+    }
+
+    @media (prefers-color-scheme: dark) {
+      .banner-frame {
+        stroke: url(#frame-rim-dark);
+      }
+      .frame-inner {
+        stroke: #a855f7;
+        stroke-opacity: 0.22;
+      }
+    }
+
+    @keyframes signal-flow-a {
+      from { stroke-dashoffset: 48; }
+      to   { stroke-dashoffset: 0; }
+    }
+    @keyframes signal-flow-b {
+      from { stroke-dashoffset: 56; }
+      to   { stroke-dashoffset: 0; }
+    }
+    @keyframes signal-flow-c {
+      from { stroke-dashoffset: 0; }
+      to   { stroke-dashoffset: 48; }
+    }
+    @keyframes aura-breathe {
+      0%, 100% { opacity: 0.58; }
+      50%      { opacity: 0.92; }
+    }
+    @keyframes status-pulse {
+      0%, 100% { opacity: 0.95; }
+      50%      { opacity: 0.45; }
+    }
+    @keyframes ring-pulse {
+      0%   { r: 3.5; opacity: 0.72; }
+      100% { r: 9.5; opacity: 0; }
+    }
+    @keyframes spark-twinkle {
+      0%, 100% { opacity: 0.35; }
+      50%      { opacity: 1; }
+    }
+
+    .sig-a {
+      stroke-dasharray: 10 14;
+      animation: signal-flow-a 4.8s linear infinite;
+    }
+    .sig-b {
+      stroke-dasharray: 8 20;
+      animation: signal-flow-b 6.4s linear infinite;
+    }
+    .sig-c {
+      stroke-dasharray: 6 18;
+      animation: signal-flow-c 5.6s linear infinite;
+    }
+    .aura-pulse {
+      animation: aura-breathe 5.2s ease-in-out infinite;
+    }
+    .dot-pulse {
+      animation: status-pulse 2.4s ease-in-out infinite;
+    }
+    .ping-ring {
+      animation: ring-pulse 2.4s ease-out infinite;
+    }
+    .twinkle-a {
+      animation: spark-twinkle 3.8s ease-in-out infinite;
+    }
+    .twinkle-b {
+      animation: spark-twinkle 5.1s ease-in-out infinite;
+      animation-delay: 1.4s;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation: none !important;
+        transition: none !important;
+      }
+      .motion-only {
+        display: none !important;
+      }
+    }
+  </style>
+
+  <defs>
+    <!-- Clipped card viewport -->
+    <clipPath id="card-clip">
+      <rect x="1" y="1" width="1198" height="258" rx="18"/>
+    </clipPath>
+
+    <!-- Primary obsidian canvas gradient -->
+    <linearGradient id="banner-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#060a14"/>
+      <stop offset="48%" stop-color="#0a1122"/>
+      <stop offset="100%" stop-color="#0d1526"/>
+    </linearGradient>
+
+    <!-- Dark-mode luminous rim stroke -->
+    <linearGradient id="frame-rim-dark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.82"/>
+      <stop offset="35%" stop-color="#a855f7" stop-opacity="0.72"/>
+      <stop offset="72%" stop-color="#38bdf8" stop-opacity="0.48"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0.70"/>
+    </linearGradient>
+
+    <!-- Top glass specular highlight -->
+    <linearGradient id="top-sheen" gradientUnits="userSpaceOnUse" x1="120" y1="2" x2="1080" y2="2">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0"/>
+      <stop offset="20%" stop-color="#22d3ee" stop-opacity="0.72"/>
+      <stop offset="48%" stop-color="#c084fc" stop-opacity="0.88"/>
+      <stop offset="76%" stop-color="#38bdf8" stop-opacity="0.62"/>
+      <stop offset="92%" stop-color="#34d399" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Atmospheric radial nebulas -->
+    <radialGradient id="nebula-left" cx="11%" cy="39%" r="28%">
+      <stop offset="0%" stop-color="#a855f7" stop-opacity="0.28"/>
+      <stop offset="50%" stop-color="#6d28d9" stop-opacity="0.11"/>
+      <stop offset="100%" stop-color="#060a14" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="nebula-center" cx="46%" cy="34%" r="34%">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.11"/>
+      <stop offset="55%" stop-color="#312e81" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#060a14" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="nebula-right" cx="88%" cy="42%" r="30%">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.18"/>
+      <stop offset="48%" stop-color="#a855f7" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#060a14" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="nebula-emerald" cx="84%" cy="88%" r="24%">
+      <stop offset="0%" stop-color="#34d399" stop-opacity="0.13"/>
+      <stop offset="100%" stop-color="#060a14" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Precision coordinate dot grid -->
+    <pattern id="coord-grid" x="0" y="0" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r="0.9" fill="#cbd5e1"/>
+    </pattern>
+
+    <!-- Hero title horizontal gradient -->
+    <linearGradient id="title-grad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#f8fafc"/>
+      <stop offset="42%" stop-color="#f1f5f9"/>
+      <stop offset="68%" stop-color="#c084fc"/>
+      <stop offset="100%" stop-color="#22d3ee"/>
+    </linearGradient>
+
+    <!-- Subtle divider rule gradient -->
+    <linearGradient id="rule-grad" gradientUnits="userSpaceOnUse" x1="238" y1="119" x2="624" y2="119">
+      <stop offset="0%" stop-color="#a855f7" stop-opacity="0.86"/>
+      <stop offset="48%" stop-color="#22d3ee" stop-opacity="0.62"/>
+      <stop offset="82%" stop-color="#38bdf8" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#22d3ee" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Neural filament gradients (quiet behind headline, vibrant across right showcase field) -->
+    <linearGradient id="tentacle-cyan" gradientUnits="userSpaceOnUse" x1="190" y1="0" x2="1186" y2="0">
+      <stop offset="0%" stop-color="#a855f7" stop-opacity="0.34"/>
+      <stop offset="10%" stop-color="#22d3ee" stop-opacity="0.10"/>
+      <stop offset="42%" stop-color="#22d3ee" stop-opacity="0.10"/>
+      <stop offset="56%" stop-color="#22d3ee" stop-opacity="0.92"/>
+      <stop offset="82%" stop-color="#38bdf8" stop-opacity="0.85"/>
+      <stop offset="100%" stop-color="#22d3ee" stop-opacity="0.12"/>
+    </linearGradient>
+    <linearGradient id="tentacle-violet" gradientUnits="userSpaceOnUse" x1="190" y1="0" x2="1186" y2="0">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.28"/>
+      <stop offset="10%" stop-color="#a855f7" stop-opacity="0.09"/>
+      <stop offset="42%" stop-color="#a855f7" stop-opacity="0.09"/>
+      <stop offset="56%" stop-color="#a855f7" stop-opacity="0.95"/>
+      <stop offset="84%" stop-color="#c084fc" stop-opacity="0.82"/>
+      <stop offset="100%" stop-color="#a855f7" stop-opacity="0.10"/>
+    </linearGradient>
+    <linearGradient id="tentacle-emerald" gradientUnits="userSpaceOnUse" x1="190" y1="0" x2="1186" y2="0">
+      <stop offset="0%" stop-color="#a855f7" stop-opacity="0.26"/>
+      <stop offset="12%" stop-color="#34d399" stop-opacity="0.14"/>
+      <stop offset="46%" stop-color="#34d399" stop-opacity="0.22"/>
+      <stop offset="62%" stop-color="#34d399" stop-opacity="0.90"/>
+      <stop offset="86%" stop-color="#22d3ee" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0.10"/>
+    </linearGradient>
+
+    <!-- Pulse gradients for animated signal dashes (faded cleanly behind hero wordmark) -->
+    <linearGradient id="pulse-cyan" gradientUnits="userSpaceOnUse" x1="190" y1="0" x2="1186" y2="0">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.18"/>
+      <stop offset="44%" stop-color="#22d3ee" stop-opacity="0.08"/>
+      <stop offset="58%" stop-color="#67e8f9" stop-opacity="0.95"/>
+      <stop offset="88%" stop-color="#22d3ee" stop-opacity="0.85"/>
+      <stop offset="100%" stop-color="#22d3ee" stop-opacity="0.12"/>
+    </linearGradient>
+    <linearGradient id="pulse-violet" gradientUnits="userSpaceOnUse" x1="190" y1="0" x2="1186" y2="0">
+      <stop offset="0%" stop-color="#c084fc" stop-opacity="0.16"/>
+      <stop offset="44%" stop-color="#c084fc" stop-opacity="0.08"/>
+      <stop offset="58%" stop-color="#e879f9" stop-opacity="0.95"/>
+      <stop offset="88%" stop-color="#a855f7" stop-opacity="0.82"/>
+      <stop offset="100%" stop-color="#a855f7" stop-opacity="0.10"/>
+    </linearGradient>
+    <linearGradient id="pulse-emerald" gradientUnits="userSpaceOnUse" x1="190" y1="0" x2="1186" y2="0">
+      <stop offset="0%" stop-color="#34d399" stop-opacity="0.20"/>
+      <stop offset="48%" stop-color="#34d399" stop-opacity="0.26"/>
+      <stop offset="64%" stop-color="#6ee7b7" stop-opacity="0.92"/>
+      <stop offset="90%" stop-color="#34d399" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0.10"/>
+    </linearGradient>
+
+    <!-- Subtle orbital glow behind right-field neural hub -->
+    <radialGradient id="hub-glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.22"/>
+      <stop offset="42%" stop-color="#a855f7" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#060a14" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Emblem brand DNA gradients (derived from assets/logo.svg) -->
+    <radialGradient id="cosmos-bg" cx="50%" cy="42%" r="64%">
+      <stop offset="0%" stop-color="#1e144a"/>
+      <stop offset="56%" stop-color="#0a0e24"/>
+      <stop offset="100%" stop-color="#040610"/>
+    </radialGradient>
+    <linearGradient id="ring-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#22d3ee"/>
+      <stop offset="48%" stop-color="#a855f7"/>
+      <stop offset="100%" stop-color="#e879f9"/>
+    </linearGradient>
+    <radialGradient id="mantle-grad" cx="46%" cy="30%" r="66%">
+      <stop offset="0%" stop-color="#c084fc"/>
+      <stop offset="38%" stop-color="#6d28d9"/>
+      <stop offset="78%" stop-color="#2e1065"/>
+      <stop offset="100%" stop-color="#140c2e"/>
+    </radialGradient>
+    <linearGradient id="arm-grad-l" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#22d3ee"/>
+      <stop offset="48%" stop-color="#a855f7"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <linearGradient id="arm-grad-r" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#22d3ee"/>
+      <stop offset="48%" stop-color="#a855f7"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <radialGradient id="emblem-aura-grad" cx="50%" cy="48%" r="50%">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.34"/>
+      <stop offset="44%" stop-color="#a855f7" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#060a14" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="eye-iris" cx="44%" cy="38%" r="56%">
+      <stop offset="0%" stop-color="#fef08a"/>
+      <stop offset="52%" stop-color="#fbbf24"/>
+      <stop offset="100%" stop-color="#92400e"/>
+    </radialGradient>
+
+    <!-- Elevated glassmorphic pill surface -->
+    <linearGradient id="pill-bg" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#142038" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#0c1425" stop-opacity="0.96"/>
+    </linearGradient>
+
+    <!-- Soft bioluminescent filters -->
+    <filter id="glow-soft" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="2.6" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="title-glow" x="-6%" y="-24%" width="112%" height="148%">
+      <feGaussianBlur stdDeviation="3.2" result="tblur"/>
+      <feColorMatrix in="tblur" type="matrix" values="0.72 0 0 0 0.08  0 0.45 0 0 0.05  0 0 1 0 0.14  0 0 0 0.36 0" result="tcolor"/>
+      <feMerge>
+        <feMergeNode in="tcolor"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="dot-glow" x="-120%" y="-120%" width="340%" height="340%">
+      <feGaussianBlur stdDeviation="2.2" result="dblur"/>
+      <feMerge>
+        <feMergeNode in="dblur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <!-- Motion filament paths (routed strictly clear of FRACTALPUS wordmark and top-right label) -->
+    <path id="filament-upper" d="M 672 58 C 796 18, 926 110, 1062 94 C 1114 88, 1152 72, 1184 68"/>
+    <path id="filament-mid" d="M 664 114 C 792 152, 924 60, 1062 94 C 1114 108, 1152 126, 1186 118"/>
+    <path id="filament-lower" d="M 218 164 C 420 174, 622 156, 788 148 C 934 140, 1054 166, 1184 146"/>
+  </defs>
+
+  <!-- 1. Full-bleed opaque dark obsidian hero frame -->
+  <rect x="1" y="1" width="1198" height="258" rx="18" fill="url(#banner-bg)" class="banner-frame" stroke-width="1.8"/>
+
+  <!-- Interior artwork clipped neatly to rounded frame -->
+  <g clip-path="url(#card-clip)">
+    <!-- Radial atmospheric nebulas -->
+    <rect x="0" y="0" width="1200" height="260" fill="url(#nebula-left)"/>
+    <rect x="0" y="0" width="1200" height="260" fill="url(#nebula-center)"/>
+    <rect x="0" y="0" width="1200" height="260" fill="url(#nebula-right)"/>
+    <rect x="0" y="0" width="1200" height="260" fill="url(#nebula-emerald)"/>
+
+    <!-- Ultra-subtle precision coordinate dot grid -->
+    <rect x="0" y="0" width="1200" height="260" fill="url(#coord-grid)" opacity="0.06"/>
+
+    <!-- Subtle inner framing bezel and top specular highlight -->
+    <rect x="2.5" y="2.5" width="1195" height="255" rx="16.5" fill="none" class="frame-inner" stroke-width="1"/>
+    <line x1="120" y1="2" x2="1080" y2="2" stroke="url(#top-sheen)" stroke-width="1.6"/>
+
+    <!-- Quiet concentric orbital geometry behind emblem -->
+    <g fill="none" stroke-linecap="round">
+      <circle cx="122" cy="102" r="88" stroke="#a855f7" stroke-opacity="0.14" stroke-width="1"/>
+      <circle cx="122" cy="102" r="108" stroke="#22d3ee" stroke-opacity="0.09" stroke-width="1" stroke-dasharray="4 8"/>
+      <circle cx="122" cy="102" r="134" stroke="#38bdf8" stroke-opacity="0.06" stroke-width="1"/>
+      <!-- Precision quadrant ticks on emblem ring -->
+      <line x1="122" y1="10" x2="122" y2="18" stroke="#22d3ee" stroke-opacity="0.28" stroke-width="1"/>
+      <line x1="30" y1="102" x2="38" y2="102" stroke="#a855f7" stroke-opacity="0.28" stroke-width="1"/>
+      <line x1="206" y1="102" x2="214" y2="102" stroke="#22d3ee" stroke-opacity="0.28" stroke-width="1"/>
+    </g>
+
+    <!-- Architectural right-field orbital focal cluster (x=940..1180, subordinate to hero title) -->
+    <g>
+      <circle cx="1062" cy="96" r="84" fill="url(#hub-glow)"/>
+      <g fill="none" stroke-linecap="round">
+        <circle cx="1062" cy="96" r="38" stroke="#22d3ee" stroke-opacity="0.18" stroke-width="0.9"/>
+        <circle cx="1062" cy="96" r="60" stroke="#a855f7" stroke-opacity="0.14" stroke-width="0.9" stroke-dasharray="3 7"/>
+        <circle cx="1062" cy="96" r="86" stroke="#38bdf8" stroke-opacity="0.08" stroke-width="0.8"/>
+        <!-- Subtle reticle crosshair ticks -->
+        <line x1="1062" y1="54" x2="1062" y2="62" stroke="#22d3ee" stroke-opacity="0.30" stroke-width="0.9"/>
+        <line x1="1062" y1="130" x2="1062" y2="138" stroke="#34d399" stroke-opacity="0.26" stroke-width="0.9"/>
+        <line x1="1020" y1="96" x2="1028" y2="96" stroke="#a855f7" stroke-opacity="0.26" stroke-width="0.9"/>
+        <line x1="1096" y1="96" x2="1104" y2="96" stroke="#22d3ee" stroke-opacity="0.26" stroke-width="0.9"/>
+        <!-- Micro precision + markers -->
+        <path d="M 936 150 h 6 M 939 147 v 6" stroke="#94a3b8" stroke-opacity="0.22" stroke-width="0.8"/>
+        <path d="M 806 38 h 6 M 809 35 v 6" stroke="#22d3ee" stroke-opacity="0.22" stroke-width="0.8"/>
+        <path d="M 1152 152 h 6 M 1155 149 v 6" stroke="#34d399" stroke-opacity="0.24" stroke-width="0.8"/>
+      </g>
+    </g>
+
+    <!-- 2. Sweeping sinusoidal neural tentacle curves (quiet behind title, luminous across right showcase) -->
+    <g fill="none" stroke-linecap="round">
+      <!-- Full-span base organic filaments -->
+      <path d="M 190 66 C 360 22, 518 96, 672 58 C 796 18, 926 110, 1062 94 C 1114 88, 1152 72, 1184 68" stroke="url(#tentacle-cyan)" stroke-width="1.75" opacity="0.34"/>
+      <path d="M 190 104 C 352 138, 512 88, 664 114 C 792 152, 924 60, 1062 94 C 1114 108, 1152 126, 1186 118" stroke="url(#tentacle-violet)" stroke-width="2.0" opacity="0.34"/>
+      <path d="M 190 156 C 378 176, 618 156, 788 148 C 934 140, 1054 166, 1184 146" stroke="url(#tentacle-emerald)" stroke-width="1.5" opacity="0.30"/>
+
+      <!-- Secondary harmonic curls (far right depth) -->
+      <path d="M 690 22 C 824 84, 948 34, 1062 96 C 1112 72, 1148 56, 1178 82" stroke="url(#tentacle-violet)" stroke-width="1.1" opacity="0.26"/>
+      <path d="M 738 166 C 864 112, 964 138, 1062 96 C 1112 118, 1146 138, 1176 106" stroke="url(#tentacle-cyan)" stroke-width="1.1" opacity="0.26"/>
+      <path d="M 886 24 C 958 58, 1018 44, 1062 96" stroke="#a855f7" stroke-width="0.9" opacity="0.20"/>
+
+      <!-- Animated luminous signal pulses (M263-1 exact divisibility, faded quietly behind title) -->
+      <path d="M 190 66 C 360 22, 518 96, 672 58 C 796 18, 926 110, 1062 94 C 1114 88, 1152 72, 1184 68" stroke="url(#pulse-cyan)" stroke-width="1.8" opacity="0.62" class="sig-a"/>
+      <path d="M 190 104 C 352 138, 512 88, 664 114 C 792 152, 924 60, 1062 94 C 1114 108, 1152 126, 1186 118" stroke="url(#pulse-violet)" stroke-width="1.9" opacity="0.62" class="sig-b"/>
+      <path d="M 190 156 C 378 176, 618 156, 788 148 C 934 140, 1054 166, 1184 146" stroke="url(#pulse-emerald)" stroke-width="1.5" opacity="0.54" class="sig-c"/>
+    </g>
+
+    <!-- Subtle right-field synaptic node constellation -->
+    <g stroke="#38bdf8" stroke-width="0.75" opacity="0.22" fill="none">
+      <line x1="912" y1="62" x2="972" y2="82"/>
+      <line x1="972" y1="82" x2="1062" y2="96"/>
+      <line x1="972" y1="82" x2="1014" y2="128"/>
+      <line x1="1014" y1="128" x2="1062" y2="96"/>
+      <line x1="1062" y1="96" x2="1116" y2="74"/>
+      <line x1="1062" y1="96" x2="1122" y2="132"/>
+      <line x1="1116" y1="74" x2="1154" y2="102"/>
+      <line x1="1154" y1="102" x2="1122" y2="132"/>
+      <line x1="912" y1="62" x2="862" y2="48"/>
+      <line x1="1014" y1="128" x2="958" y2="152"/>
+    </g>
+    <g fill="#22d3ee">
+      <circle cx="862" cy="48" r="1.8" fill="#67e8f9" opacity="0.46" class="twinkle-b"/>
+      <circle cx="912" cy="62" r="2.2" opacity="0.52" class="twinkle-a"/>
+      <circle cx="972" cy="82" r="1.9" fill="#c084fc" opacity="0.54" class="twinkle-b"/>
+      <circle cx="1014" cy="128" r="2.0" fill="#34d399" opacity="0.50" class="twinkle-a"/>
+      <circle cx="958" cy="152" r="1.6" fill="#38bdf8" opacity="0.40"/>
+      <circle cx="1116" cy="74" r="2.3" fill="#38bdf8" opacity="0.58" class="twinkle-a"/>
+      <circle cx="1122" cy="132" r="2.0" fill="#34d399" opacity="0.52" class="twinkle-b"/>
+      <circle cx="1154" cy="102" r="1.8" fill="#e879f9" opacity="0.50"/>
+      <!-- Central right-field synaptic core node -->
+      <circle cx="1062" cy="96" r="10.5" fill="none" stroke="#22d3ee" stroke-opacity="0.30" stroke-width="0.9"/>
+      <circle cx="1062" cy="96" r="5.8" fill="#0d1526" stroke="#c084fc" stroke-opacity="0.65" stroke-width="1.1"/>
+      <circle cx="1062" cy="96" r="2.8" fill="#67e8f9" filter="url(#dot-glow)" class="dot-pulse"/>
+    </g>
+
+    <!-- Gliding bioluminescent signal orbs (hidden under reduced motion, routed cleanly clear of hero text) -->
+    <g class="motion-only" filter="url(#glow-soft)">
+      <circle r="2.8" fill="#67e8f9" opacity="0.90">
+        <animateMotion dur="7.6s" repeatCount="indefinite">
+          <mpath href="#filament-upper"/>
+        </animateMotion>
+      </circle>
+      <circle r="3.0" fill="#e879f9" opacity="0.86">
+        <animateMotion dur="8.8s" begin="-2.6s" repeatCount="indefinite">
+          <mpath href="#filament-mid"/>
+        </animateMotion>
+      </circle>
+      <circle r="2.4" fill="#34d399" opacity="0.80">
+        <animateMotion dur="11.2s" begin="-5.2s" repeatCount="indefinite">
+          <mpath href="#filament-lower"/>
+        </animateMotion>
+      </circle>
+    </g>
+
+    <!-- Ambient breathing aura behind left focal emblem -->
+    <circle cx="122" cy="102" r="78" fill="url(#emblem-aura-grad)" class="aura-pulse"/>
+
+    <!-- Subtle decorative right-edge coordinate accent (clear open sky above filaments) -->
+    <g class="mono" font-size="9.5" letter-spacing="1.8" fill="#94a3b8" opacity="0.62" text-anchor="end">
+      <text x="1162" y="31">OCTOPUS FRACTALIS</text>
+      <line x1="1162" y1="38" x2="1084" y2="38" stroke="#22d3ee" stroke-opacity="0.46" stroke-width="0.9"/>
+      <circle cx="1078" cy="38" r="1.6" fill="#22d3ee" opacity="0.72"/>
+    </g>
+
+    <!-- 3. Left Focal Emblem — Stylized Octopus fractalis agenticus (echoing assets/logo.svg) -->
+    <g transform="translate(54, 34) scale(1.0625)">
+      <!-- Cosmic medallion squircle -->
+      <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#cosmos-bg)" stroke="url(#ring-grad)" stroke-width="2.4"/>
+      <rect x="8" y="8" width="112" height="112" rx="24" fill="none" stroke="#c084fc" stroke-opacity="0.18" stroke-width="0.9"/>
+      <circle cx="64" cy="60" r="50" fill="url(#emblem-aura-grad)"/>
+
+      <!-- Subtle medallion starfield -->
+      <g fill="#cffafe" opacity="0.60">
+        <circle cx="22" cy="24" r="1.0"/>
+        <circle cx="105" cy="22" r="1.2"/>
+        <circle cx="18" cy="96" r="0.9"/>
+        <circle cx="109" cy="98" r="1.1"/>
+        <circle cx="34" cy="18" r="0.7" fill="#c084fc"/>
+        <circle cx="94" cy="16" r="0.7" fill="#c084fc"/>
+        <circle cx="16" cy="58" r="0.8"/>
+        <circle cx="112" cy="56" r="0.8" fill="#e879f9"/>
+        <circle cx="64" cy="14" r="0.8"/>
+      </g>
+
+      <!-- Fractal tentacle arcs (L1 -> L2 -> L3 curls) -->
+      <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+        <!-- Left upper arm -->
+        <path d="M52 63 C38 56 26 49 21 37 C18 30 22 25 27 28 C30 30 29 35 25 35" stroke="url(#arm-grad-l)" stroke-width="4.2"/>
+        <path d="M36 53 C30 44 33 35 39 34" stroke="#67e8f9" stroke-width="1.8" opacity="0.88"/>
+        <path d="M30 46 C22 47 17 44 17 39" stroke="#c084fc" stroke-width="1.6" opacity="0.85"/>
+
+        <!-- Right upper arm -->
+        <path d="M76 63 C90 56 102 49 107 37 C110 30 106 25 101 28 C98 30 99 35 103 35" stroke="url(#arm-grad-r)" stroke-width="4.2"/>
+        <path d="M92 53 C98 44 95 35 89 34" stroke="#67e8f9" stroke-width="1.8" opacity="0.88"/>
+        <path d="M98 46 C106 47 111 44 111 39" stroke="#c084fc" stroke-width="1.6" opacity="0.85"/>
+
+        <!-- Left mid arm -->
+        <path d="M50 67 C34 69 20 67 16 77 C14 83 18 88 23 85 C26 83 24 78 20 79" stroke="url(#arm-grad-l)" stroke-width="4.5"/>
+        <path d="M33 69 C28 60 22 57 18 61" stroke="#c084fc" stroke-width="1.7" opacity="0.85"/>
+        <path d="M29 70 C27 78 30 85 35 86" stroke="#67e8f9" stroke-width="1.6" opacity="0.88"/>
+
+        <!-- Right mid arm -->
+        <path d="M78 67 C94 69 108 67 112 77 C114 83 110 88 105 85 C102 83 104 78 108 79" stroke="url(#arm-grad-r)" stroke-width="4.5"/>
+        <path d="M95 69 C100 60 106 57 110 61" stroke="#c084fc" stroke-width="1.7" opacity="0.85"/>
+        <path d="M99 70 C101 78 98 85 93 86" stroke="#67e8f9" stroke-width="1.6" opacity="0.88"/>
+
+        <!-- Left lower arm -->
+        <path d="M55 71 C46 84 35 93 34 104 C33 110 38 113 42 109 C45 106 42 101 38 103" stroke="url(#arm-grad-l)" stroke-width="4.2"/>
+        <path d="M44 85 C35 87 28 92 27 97" stroke="#c084fc" stroke-width="1.6" opacity="0.85"/>
+        <path d="M43 87 C45 94 49 99 53 100" stroke="#67e8f9" stroke-width="1.6" opacity="0.88"/>
+
+        <!-- Right lower arm -->
+        <path d="M73 71 C82 84 93 93 94 104 C95 110 90 113 86 109 C83 106 86 101 90 103" stroke="url(#arm-grad-r)" stroke-width="4.2"/>
+        <path d="M84 85 C93 87 100 92 101 97" stroke="#c084fc" stroke-width="1.6" opacity="0.85"/>
+        <path d="M85 87 C83 94 79 99 75 100" stroke="#67e8f9" stroke-width="1.6" opacity="0.88"/>
+
+        <!-- Center twin inner arms -->
+        <path d="M60 72 C57 86 52 96 54 107 C55 112 60 113 61 108" stroke="#67e8f9" stroke-width="3.2" opacity="0.95"/>
+        <path d="M68 72 C71 86 76 96 74 107 C73 112 68 113 67 108" stroke="#67e8f9" stroke-width="3.2" opacity="0.95"/>
+      </g>
+
+      <!-- Mantle silhouette -->
+      <path d="M64 23 C54 23 44 31 44 45 C44 52 46 57 48 61 C47 67 52 72 64 72 C76 72 81 67 80 61 C82 57 84 52 84 45 C84 31 74 23 64 23 Z" fill="url(#mantle-grad)" stroke="#a855f7" stroke-width="1.4"/>
+
+      <!-- Glowing bioluminescent neural veins inside mantle -->
+      <g fill="none" stroke-linecap="round">
+        <path d="M64 27 C62 36 58 41 56 50" stroke="#67e8f9" stroke-width="1.5" opacity="0.90"/>
+        <path d="M64 27 C66 36 70 41 72 50" stroke="#e879f9" stroke-width="1.4" opacity="0.84"/>
+        <path d="M51 35 C56 39 59 44 64 49 C69 44 72 39 77 35" stroke="#22d3ee" stroke-width="1.2" opacity="0.78"/>
+        <path d="M64 49 L64 67" stroke="#cffafe" stroke-width="1.55" opacity="0.94"/>
+        <path d="M64 61 L52 67" stroke="#22d3ee" stroke-width="1.2" opacity="0.88"/>
+        <path d="M64 61 L76 67" stroke="#22d3ee" stroke-width="1.2" opacity="0.88"/>
+        <path d="M64 61 L59 71" stroke="#67e8f9" stroke-width="1.15" opacity="0.88"/>
+        <path d="M64 61 L69 71" stroke="#67e8f9" stroke-width="1.15" opacity="0.88"/>
+      </g>
+
+      <!-- Signature golden-amber eyes -->
+      <g>
+        <circle cx="51" cy="54" r="6.2" fill="#0f0a24" stroke="#a78bfa" stroke-width="1.2"/>
+        <circle cx="51" cy="54" r="4.6" fill="url(#eye-iris)"/>
+        <ellipse cx="51" cy="54" rx="2.0" ry="2.6" fill="#05060f"/>
+        <circle cx="49.4" cy="52.4" r="1.15" fill="#ffffff"/>
+
+        <circle cx="77" cy="54" r="6.2" fill="#0f0a24" stroke="#a78bfa" stroke-width="1.2"/>
+        <circle cx="77" cy="54" r="4.6" fill="url(#eye-iris)"/>
+        <ellipse cx="77" cy="54" rx="2.0" ry="2.6" fill="#05060f"/>
+        <circle cx="75.4" cy="52.4" r="1.15" fill="#ffffff"/>
+      </g>
+
+      <!-- Bioluminescent fractal tip sparks -->
+      <g fill="#cffafe">
+        <circle cx="39" cy="34" r="1.8"/>
+        <circle cx="89" cy="34" r="1.8"/>
+        <circle cx="17" cy="39" r="1.6" fill="#e879f9"/>
+        <circle cx="111" cy="39" r="1.6" fill="#e879f9"/>
+        <circle cx="18" cy="61" r="1.6" fill="#e879f9"/>
+        <circle cx="110" cy="61" r="1.6" fill="#e879f9"/>
+        <circle cx="35" cy="86" r="1.6"/>
+        <circle cx="93" cy="86" r="1.6"/>
+        <circle cx="27" cy="97" r="1.5" fill="#e879f9"/>
+        <circle cx="101" cy="97" r="1.5" fill="#e879f9"/>
+        <circle cx="53" cy="100" r="1.5"/>
+        <circle cx="75" cy="100" r="1.5"/>
+      </g>
+    </g>
+
+    <!-- 4. Hero Typography Zone (x=236..1160) -->
+    <!-- Eyebrow status pill -->
+    <rect x="236" y="28" width="238" height="26" rx="13" class="eyebrow-box" stroke-width="1.1"/>
+    <circle cx="255" cy="41" r="3.5" fill="none" stroke="#34d399" stroke-width="1.3" class="ping-ring motion-only"/>
+    <circle cx="255" cy="41" r="3.5" fill="#34d399" filter="url(#dot-glow)" class="dot-pulse"/>
+    <text x="268" y="45" class="mono" font-size="11.2" font-weight="600" letter-spacing="1.15" fill="#d1fae5">v3 · LIVING AGENTIC ORG OS</text>
+
+    <!-- Primary Hero Title -->
+    <text x="236" y="106" class="sans" font-size="56" font-weight="800" letter-spacing="5" fill="url(#title-grad)" filter="url(#title-glow)">FRACTALPUS</text>
+
+    <!-- Hairline luminous accent rule -->
+    <line x1="238" y1="119" x2="624" y2="119" stroke="url(#rule-grad)" stroke-width="1.2"/>
+
+    <!-- Subtitle -->
+    <text x="236" y="142" class="sans" font-size="15.5" font-weight="400" fill="#cbd5e1"><tspan fill="#f8fafc" font-style="italic" font-weight="600">Octopus fractalis agenticus</tspan> — Autonomous 4-Tier Swarm OS with Living RSI, MAX CUL &amp; Full Jeverage</text>
+
+    <!-- 5. Bottom 5-Pill Capability Bar (y=184..226, height=42, width=214, gap=14) -->
+    <!-- Pill 1: 4-Tier Fractal Bus -->
+    <g>
+      <rect x="36" y="184" width="214" height="42" rx="11" class="pill-card" stroke="#a855f7" stroke-opacity="0.38" stroke-width="1.15"/>
+      <line x1="56" y1="184.6" x2="230" y2="184.6" stroke="#a855f7" stroke-opacity="0.52" stroke-width="0.9"/>
+      <line x1="52" y1="185.7" x2="234" y2="185.7" stroke="#ffffff" stroke-opacity="0.09" stroke-width="0.7"/>
+      <circle cx="90" cy="205" r="7.2" fill="#a855f7" opacity="0.22"/>
+      <circle cx="90" cy="205" r="3.6" fill="#a855f7" filter="url(#dot-glow)"/>
+      <text x="103" y="209.5" class="sans" font-size="12.5" font-weight="600" fill="#f1f5f9">4-Tier Fractal Bus</text>
+    </g>
+
+    <!-- Pill 2: Living RSI Organism -->
+    <g>
+      <rect x="264" y="184" width="214" height="42" rx="11" class="pill-card" stroke="#c084fc" stroke-opacity="0.38" stroke-width="1.15"/>
+      <line x1="284" y1="184.6" x2="458" y2="184.6" stroke="#c084fc" stroke-opacity="0.52" stroke-width="0.9"/>
+      <line x1="280" y1="185.7" x2="462" y2="185.7" stroke="#ffffff" stroke-opacity="0.09" stroke-width="0.7"/>
+      <circle cx="310" cy="205" r="7.2" fill="#c084fc" opacity="0.22"/>
+      <circle cx="310" cy="205" r="3.6" fill="#c084fc" filter="url(#dot-glow)"/>
+      <text x="323" y="209.5" class="sans" font-size="12.5" font-weight="600" fill="#f1f5f9">Living RSI Organism</text>
+    </g>
+
+    <!-- Pill 3: MAX CUL Eyes & Hands -->
+    <g>
+      <rect x="492" y="184" width="214" height="42" rx="11" class="pill-card" stroke="#22d3ee" stroke-opacity="0.40" stroke-width="1.15"/>
+      <line x1="512" y1="184.6" x2="686" y2="184.6" stroke="#22d3ee" stroke-opacity="0.56" stroke-width="0.9"/>
+      <line x1="508" y1="185.7" x2="690" y2="185.7" stroke="#ffffff" stroke-opacity="0.09" stroke-width="0.7"/>
+      <circle cx="528" cy="205" r="7.2" fill="#22d3ee" opacity="0.24"/>
+      <circle cx="528" cy="205" r="3.6" fill="#22d3ee" filter="url(#dot-glow)"/>
+      <text x="541" y="209.5" class="sans" font-size="12.5" font-weight="600" fill="#f1f5f9">MAX CUL Eyes &amp; Hands</text>
+    </g>
+
+    <!-- Pill 4: Full Jeverage <200ms -->
+    <g>
+      <rect x="720" y="184" width="214" height="42" rx="11" class="pill-card" stroke="#38bdf8" stroke-opacity="0.40" stroke-width="1.15"/>
+      <line x1="740" y1="184.6" x2="914" y2="184.6" stroke="#38bdf8" stroke-opacity="0.56" stroke-width="0.9"/>
+      <line x1="736" y1="185.7" x2="918" y2="185.7" stroke="#ffffff" stroke-opacity="0.09" stroke-width="0.7"/>
+      <circle cx="762" cy="205" r="7.2" fill="#38bdf8" opacity="0.24"/>
+      <circle cx="762" cy="205" r="3.6" fill="#38bdf8" filter="url(#dot-glow)"/>
+      <text x="775" y="209.5" class="sans" font-size="12.5" font-weight="600" fill="#f1f5f9">Full Jeverage &lt;200ms</text>
+    </g>
+
+    <!-- Pill 5: 99/99 WIRED_LIVE -->
+    <g>
+      <rect x="948" y="184" width="214" height="42" rx="11" class="pill-card" stroke="#34d399" stroke-opacity="0.50" stroke-width="1.2"/>
+      <line x1="968" y1="184.6" x2="1142" y2="184.6" stroke="#34d399" stroke-opacity="0.64" stroke-width="0.95"/>
+      <line x1="964" y1="185.7" x2="1146" y2="185.7" stroke="#ecfdf5" stroke-opacity="0.11" stroke-width="0.7"/>
+      <circle cx="999" cy="205" r="7.2" fill="#34d399" opacity="0.26"/>
+      <circle cx="999" cy="205" r="3.6" fill="#34d399" filter="url(#dot-glow)" class="dot-pulse"/>
+      <text x="1012" y="209.5" class="sans" font-size="12.5" font-weight="600" fill="#ecfdf5">99/99 WIRED_LIVE</text>
+    </g>
+  </g>
+</svg>

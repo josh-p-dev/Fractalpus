@@ -1,79 +1,68 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1280 580" width="1280" height="580" role="img" aria-labelledby="svg-title svg-desc">
-  <title id="svg-title">Fractalpus v2.10.1+ Lossless Shift Relay &amp; RSI Flywheel</title>
-  <desc id="svg-desc">Animated diagram of the v2.10.1+ lossless shift relay and RSI flywheel featuring O(1)-delta bounded MemoryRollup, automated CHECKPOINT #1 and CHECKPOINT #2+ handoff validation, self-loop-safe parent cutover, and recursive archive hygiene via fractalpus bus retire --archive with auto-unpin and 0 zombies.</desc>
+  <title id="svg-title">Fractalpus v3 — Lossless Shift Relay &amp; /pcp</title>
+  <desc id="svg-desc">Animated dual-theme diagram of the Fractalpus v3 lossless shift relay and RSI flywheel featuring 5x9 DRY /pcp, O(1)-delta bounded MemoryRollup, ShiftCapsuleV1 schema-validated CHECKPOINT #1 and CHECKPOINT #2+ handoff gates, self-loop-safe parent cutover, and recursive archive hygiene via fractalpus bus retire --archive with auto-unpin and 0 zombies.</desc>
   <defs>
-    <!-- Outer slate canvas & ambient glows -->
-    <linearGradient id="bgSlate" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#0b1020"/>
-      <stop offset="52%" stop-color="#0f172a"/>
-      <stop offset="100%" stop-color="#060914"/>
+    <!-- Dual-theme gradient accents (stop colors driven by CSS variables) -->
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" class="stop-bg-a"/>
+      <stop offset="52%" class="stop-bg-b"/>
+      <stop offset="100%" class="stop-bg-c"/>
     </linearGradient>
     <linearGradient id="outerBorder" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.55"/>
-      <stop offset="48%" stop-color="#8b5cf6" stop-opacity="0.45"/>
-      <stop offset="100%" stop-color="#34d399" stop-opacity="0.55"/>
-    </linearGradient>
-    <radialGradient id="glowCyan" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.18"/>
-      <stop offset="100%" stop-color="#060914" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="glowViolet" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#8b5cf6" stop-opacity="0.18"/>
-      <stop offset="100%" stop-color="#060914" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="glowEmerald" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#34d399" stop-opacity="0.20"/>
-      <stop offset="100%" stop-color="#060914" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="glowAmber" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.16"/>
-      <stop offset="100%" stop-color="#060914" stop-opacity="0"/>
-    </radialGradient>
-
-    <!-- Card surfaces -->
-    <linearGradient id="cardSurface" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#131c36" stop-opacity="0.96"/>
-      <stop offset="100%" stop-color="#0a1022" stop-opacity="0.98"/>
-    </linearGradient>
-    <linearGradient id="heroCardSurface" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#0f2537" stop-opacity="0.97"/>
-      <stop offset="55%" stop-color="#0d1b31" stop-opacity="0.98"/>
-      <stop offset="100%" stop-color="#0b2422" stop-opacity="0.98"/>
+      <stop offset="0%" class="stop-border-cyan"/>
+      <stop offset="50%" class="stop-border-violet"/>
+      <stop offset="100%" class="stop-border-emerald"/>
     </linearGradient>
     <linearGradient id="heroBorder" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#22d3ee"/>
-      <stop offset="55%" stop-color="#67e8f9"/>
-      <stop offset="100%" stop-color="#34d399"/>
+      <stop offset="0%" class="stop-hero-cyan"/>
+      <stop offset="52%" class="stop-hero-mid"/>
+      <stop offset="100%" class="stop-hero-emerald"/>
     </linearGradient>
-
-    <!-- Conduit gradients -->
     <linearGradient id="serpentineGrad" x1="100%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#38bdf8"/>
-      <stop offset="50%" stop-color="#818cf8"/>
-      <stop offset="100%" stop-color="#34d399"/>
+      <stop offset="0%" class="stop-serp-a"/>
+      <stop offset="50%" class="stop-serp-b"/>
+      <stop offset="100%" class="stop-serp-c"/>
     </linearGradient>
     <linearGradient id="flywheelGrad" x1="100%" y1="100%" x2="0%" y2="0%">
-      <stop offset="0%" stop-color="#34d399"/>
-      <stop offset="45%" stop-color="#22d3ee"/>
-      <stop offset="78%" stop-color="#a78bfa"/>
-      <stop offset="100%" stop-color="#fbbf24"/>
+      <stop offset="0%" class="stop-fly-a"/>
+      <stop offset="42%" class="stop-fly-b"/>
+      <stop offset="76%" class="stop-fly-c"/>
+      <stop offset="100%" class="stop-fly-d"/>
     </linearGradient>
+
+    <!-- Soft ambient radial glows -->
+    <radialGradient id="glowCyan" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" class="stop-glow-cyan"/>
+      <stop offset="100%" class="stop-glow-fade"/>
+    </radialGradient>
+    <radialGradient id="glowViolet" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" class="stop-glow-violet"/>
+      <stop offset="100%" class="stop-glow-fade"/>
+    </radialGradient>
+    <radialGradient id="glowEmerald" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" class="stop-glow-emerald"/>
+      <stop offset="100%" class="stop-glow-fade"/>
+    </radialGradient>
+    <radialGradient id="glowAmber" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" class="stop-glow-amber"/>
+      <stop offset="100%" class="stop-glow-fade"/>
+    </radialGradient>
 
     <!-- Subtle background dot pattern -->
     <pattern id="dotGrid" width="24" height="24" patternUnits="userSpaceOnUse">
-      <circle cx="2" cy="2" r="0.8" fill="#64748b" opacity="0.18"/>
+      <circle cx="2" cy="2" r="0.85" class="dot-grid-dot"/>
     </pattern>
 
     <!-- Crisp glow filters -->
     <filter id="softGlow" x="-25%" y="-25%" width="150%" height="150%">
-      <feGaussianBlur stdDeviation="3.2" result="blur"/>
+      <feGaussianBlur stdDeviation="3.0" result="blur"/>
       <feMerge>
         <feMergeNode in="blur"/>
         <feMergeNode in="SourceGraphic"/>
       </feMerge>
     </filter>
     <filter id="tightGlow" x="-20%" y="-20%" width="140%" height="140%">
-      <feGaussianBlur stdDeviation="1.8" result="blur"/>
+      <feGaussianBlur stdDeviation="1.6" result="blur"/>
       <feMerge>
         <feMergeNode in="blur"/>
         <feMergeNode in="SourceGraphic"/>
@@ -85,20 +74,299 @@
     <path id="flywheelPath" d="M 1025 470 L 1025 480 Q 1025 494 1011 494 L 36 494 Q 22 494 22 480 L 22 241 Q 22 227 36 227 L 38 227"/>
 
     <style><![CDATA[
-      .title { font: 700 21px ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif; letter-spacing: 0.08em; fill: #f8fafc; }
-      .subtitle { font: 400 12px ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif; letter-spacing: 0.02em; fill: #94a3b8; }
-      .strip-label { font: 700 10px ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif; letter-spacing: 0.09em; fill: #94a3b8; }
-      .stage-num { font: 700 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: 0.05em; }
-      .stage-tag { font: 700 9.2px ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif; letter-spacing: 0.07em; }
-      .card-title-sans { font: 700 14.5px ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif; fill: #f8fafc; }
-      .card-title-mono { font: 700 12.2px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-      .card-title-mono-sm { font: 700 11.4px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-      .card-sub-mono { font: 600 10.2px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-      .card-body { font: 400 11px ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif; fill: #cbd5e1; }
-      .card-note { font: 400 10.2px ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif; fill: #94a3b8; }
-      .mono-xs { font: 600 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-      .pill-text { font: 600 11px ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif; fill: #e2e8f0; }
+      :root {
+        --bg-canvas: #070b14;
+        --bg-elevated: #0d1526;
+        --bg-card: #0f172a;
+        --bg-hero: #0c1f2e;
+        --border-subtle: #1e293b;
+        --border-strip: #26344f;
+        --track-bg: #1e293b;
+        --track-fly: #17223a;
+        --ink-primary: #f8fafc;
+        --ink-body: #cbd5e1;
+        --ink-secondary: #94a3b8;
+        --ink-pill: #f1f5f9;
+        --dot-color: #64748b;
+        --dot-opacity: 0.22;
+        --star-opacity: 0.85;
+        --glow-strength: 0.16;
+        --bg-stop-a: #0a1020;
+        --bg-stop-b: #0d1526;
+        --bg-stop-c: #070b14;
+        --border-stop-op: 0.55;
+        --hero-aura-op: 0.6;
+        --filter-orb: url(#softGlow);
+        --filter-dot: url(#tightGlow);
 
+        --acc-violet: #a855f7;
+        --acc-cyan: #22d3ee;
+        --acc-emerald: #34d399;
+        --acc-amber: #fbbf24;
+        --acc-rose: #fb7185;
+        --acc-sky: #38bdf8;
+        --acc-indigo: #818cf8;
+        --acc-fuchsia: #e879f9;
+
+        --ink-violet: #d8b4fe;
+        --ink-violet-hi: #e9d5ff;
+        --ink-cyan: #67e8f9;
+        --ink-emerald: #6ee7b7;
+        --ink-emerald-soft: #a7f3d0;
+        --ink-amber: #fcd34d;
+        --ink-amber-soft: #fde68a;
+        --ink-rose: #fda4af;
+        --ink-sky: #bae6fd;
+        --ink-indigo: #a5b4fc;
+        --ink-fuchsia: #f0abfc;
+
+        --badge-amber-bg: #2a1a0a;
+        --badge-violet-bg: #22133d;
+        --badge-cyan-bg: #082436;
+        --badge-indigo-bg: #132044;
+        --badge-emerald-bg: #072820;
+        --badge-fuchsia-bg: #2a1239;
+        --badge-hero-num-bg: #092c34;
+        --badge-hero-tag-bg: #072a25;
+        --badge-status-bg: #06251e;
+        --pill-bg: #0d1526;
+        --label-pill-bg: #0d1526;
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg-canvas: #070b14;
+          --bg-elevated: #0d1526;
+          --bg-card: #0f172a;
+          --bg-hero: #0c1f2e;
+          --border-subtle: #1e293b;
+          --border-strip: #26344f;
+          --track-bg: #1e293b;
+          --track-fly: #17223a;
+          --ink-primary: #f8fafc;
+          --ink-body: #cbd5e1;
+          --ink-secondary: #94a3b8;
+          --ink-pill: #f1f5f9;
+          --dot-color: #64748b;
+          --dot-opacity: 0.22;
+          --star-opacity: 0.85;
+          --glow-strength: 0.16;
+          --bg-stop-a: #0a1020;
+          --bg-stop-b: #0d1526;
+          --bg-stop-c: #070b14;
+          --border-stop-op: 0.55;
+          --hero-aura-op: 0.6;
+          --filter-orb: url(#softGlow);
+          --filter-dot: url(#tightGlow);
+
+          --acc-violet: #a855f7;
+          --acc-cyan: #22d3ee;
+          --acc-emerald: #34d399;
+          --acc-amber: #fbbf24;
+          --acc-rose: #fb7185;
+          --acc-sky: #38bdf8;
+          --acc-indigo: #818cf8;
+          --acc-fuchsia: #e879f9;
+
+          --ink-violet: #d8b4fe;
+          --ink-violet-hi: #e9d5ff;
+          --ink-cyan: #67e8f9;
+          --ink-emerald: #6ee7b7;
+          --ink-emerald-soft: #a7f3d0;
+          --ink-amber: #fcd34d;
+          --ink-amber-soft: #fde68a;
+          --ink-rose: #fda4af;
+          --ink-sky: #bae6fd;
+          --ink-indigo: #a5b4fc;
+          --ink-fuchsia: #f0abfc;
+
+          --badge-amber-bg: #2a1a0a;
+          --badge-violet-bg: #22133d;
+          --badge-cyan-bg: #082436;
+          --badge-indigo-bg: #132044;
+          --badge-emerald-bg: #072820;
+          --badge-fuchsia-bg: #2a1239;
+          --badge-hero-num-bg: #092c34;
+          --badge-hero-tag-bg: #072a25;
+          --badge-status-bg: #06251e;
+          --pill-bg: #0d1526;
+          --label-pill-bg: #0d1526;
+        }
+      }
+
+      @media (prefers-color-scheme: light) {
+        :root {
+          --bg-canvas: #f8fafc;
+          --bg-elevated: #f1f5f9;
+          --bg-card: #ffffff;
+          --bg-hero: #f0fdfa;
+          --border-subtle: #cbd5e1;
+          --border-strip: #cbd5e1;
+          --track-bg: #e2e8f0;
+          --track-fly: #e2e8f0;
+          --ink-primary: #0f172a;
+          --ink-body: #334155;
+          --ink-secondary: #475569;
+          --ink-pill: #0f172a;
+          --dot-color: #94a3b8;
+          --dot-opacity: 0.25;
+          --star-opacity: 0;
+          --glow-strength: 0.06;
+          --bg-stop-a: #f8fafc;
+          --bg-stop-b: #f1f5f9;
+          --bg-stop-c: #f8fafc;
+          --border-stop-op: 0.45;
+          --hero-aura-op: 0.2;
+          --filter-orb: none;
+          --filter-dot: none;
+
+          --acc-violet: #7c3aed;
+          --acc-cyan: #0891b2;
+          --acc-emerald: #059669;
+          --acc-amber: #b45309;
+          --acc-rose: #be123c;
+          --acc-sky: #0284c7;
+          --acc-indigo: #4f46e5;
+          --acc-fuchsia: #9333ea;
+
+          --ink-violet: #6d28d9;
+          --ink-violet-hi: #5b21b6;
+          --ink-cyan: #0e7490;
+          --ink-emerald: #047857;
+          --ink-emerald-soft: #065f46;
+          --ink-amber: #92400e;
+          --ink-amber-soft: #78350f;
+          --ink-rose: #be123c;
+          --ink-sky: #0369a1;
+          --ink-indigo: #4338ca;
+          --ink-fuchsia: #7e22ce;
+
+          --badge-amber-bg: #fffbeb;
+          --badge-violet-bg: #f5f3ff;
+          --badge-cyan-bg: #ecfeff;
+          --badge-indigo-bg: #eef2ff;
+          --badge-emerald-bg: #ecfdf5;
+          --badge-fuchsia-bg: #faf5ff;
+          --badge-hero-num-bg: #ecfeff;
+          --badge-hero-tag-bg: #ecfdf5;
+          --badge-status-bg: #ecfdf5;
+          --pill-bg: #ffffff;
+          --label-pill-bg: #ffffff;
+        }
+      }
+
+      /* Surface & structural classes */
+      .canvas-bg { fill: var(--bg-canvas); }
+      .canvas-sheen { fill: url(#bgGrad); opacity: 0.72; }
+      .strip-bg { fill: var(--bg-elevated); stroke: var(--border-strip); }
+      .strip-divider { stroke: var(--border-strip); }
+      .card-surface { fill: var(--bg-card); }
+      .hero-card-surface { fill: var(--bg-hero); }
+      .pill-surface { fill: var(--pill-bg); }
+      .label-pill-bg { fill: var(--label-pill-bg); }
+      .dot-grid-dot { fill: var(--dot-color); opacity: var(--dot-opacity); }
+      .star-group { opacity: var(--star-opacity); }
+      .track-line { stroke: var(--track-bg); }
+      .track-fly { stroke: var(--track-fly); }
+
+      /* Gradient stop classes */
+      .stop-bg-a { stop-color: var(--bg-stop-a); }
+      .stop-bg-b { stop-color: var(--bg-stop-b); }
+      .stop-bg-c { stop-color: var(--bg-stop-c); }
+      .stop-border-cyan { stop-color: var(--acc-cyan); stop-opacity: var(--border-stop-op); }
+      .stop-border-violet { stop-color: var(--acc-violet); stop-opacity: var(--border-stop-op); }
+      .stop-border-emerald { stop-color: var(--acc-emerald); stop-opacity: var(--border-stop-op); }
+      .stop-hero-cyan { stop-color: var(--acc-cyan); }
+      .stop-hero-mid { stop-color: var(--acc-violet); }
+      .stop-hero-emerald { stop-color: var(--acc-emerald); }
+      .stop-serp-a { stop-color: var(--acc-sky); }
+      .stop-serp-b { stop-color: var(--acc-indigo); }
+      .stop-serp-c { stop-color: var(--acc-emerald); }
+      .stop-fly-a { stop-color: var(--acc-emerald); }
+      .stop-fly-b { stop-color: var(--acc-cyan); }
+      .stop-fly-c { stop-color: var(--acc-violet); }
+      .stop-fly-d { stop-color: var(--acc-amber); }
+      .stop-glow-cyan { stop-color: var(--acc-cyan); stop-opacity: var(--glow-strength); }
+      .stop-glow-violet { stop-color: var(--acc-violet); stop-opacity: var(--glow-strength); }
+      .stop-glow-emerald { stop-color: var(--acc-emerald); stop-opacity: var(--glow-strength); }
+      .stop-glow-amber { stop-color: var(--acc-amber); stop-opacity: var(--glow-strength); }
+      .stop-glow-fade { stop-color: var(--bg-canvas); stop-opacity: 0; }
+
+      /* Typography */
+      .title { font: 700 22.5px ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif; letter-spacing: 0.055em; fill: var(--ink-primary); }
+      .subtitle { font: 500 12.6px ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif; letter-spacing: 0.01em; fill: var(--ink-secondary); }
+      .strip-label { font: 700 10.6px ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif; letter-spacing: 0.06em; fill: var(--ink-secondary); }
+      .stage-num { font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: 0.05em; }
+      .stage-tag { font: 700 10.5px ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif; letter-spacing: 0.05em; }
+      .card-title-sans { font: 700 16px ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif; fill: var(--ink-primary); }
+      .card-title-mono { font: 700 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .card-title-mono-sm { font: 700 12.2px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .card-sub-mono { font: 600 11.2px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .card-body { font: 400 12px ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif; fill: var(--ink-body); }
+      .card-note { font: 400 10.9px ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif; fill: var(--ink-secondary); }
+      .mono-xs { font: 600 10.8px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .mono-badge { font: 600 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .pill-text { font: 600 11.6px ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif; fill: var(--ink-pill); }
+
+      /* Semantic accent helpers */
+      .ink-primary { fill: var(--ink-primary); }
+      .ink-secondary { fill: var(--ink-secondary); }
+      .ink-cyan { fill: var(--ink-cyan); }
+      .ink-violet { fill: var(--ink-violet); }
+      .ink-violet-hi { fill: var(--ink-violet-hi); }
+      .ink-emerald { fill: var(--ink-emerald); }
+      .ink-emerald-soft { fill: var(--ink-emerald-soft); }
+      .ink-amber { fill: var(--ink-amber); }
+      .ink-amber-soft { fill: var(--ink-amber-soft); }
+      .ink-rose { fill: var(--ink-rose); }
+      .ink-sky { fill: var(--ink-sky); }
+      .ink-indigo { fill: var(--ink-indigo); }
+      .ink-fuchsia { fill: var(--ink-fuchsia); }
+
+      .dot-cyan { fill: var(--acc-cyan); }
+      .dot-violet { fill: var(--acc-violet); }
+      .dot-emerald { fill: var(--acc-emerald); }
+      .dot-amber { fill: var(--acc-amber); }
+      .dot-rose { fill: var(--acc-rose); }
+      .dot-sky { fill: var(--acc-sky); }
+      .dot-fuchsia { fill: var(--acc-fuchsia); }
+
+      .bar-amber { fill: var(--acc-amber); opacity: 0.9; }
+      .bar-violet { fill: var(--acc-violet); opacity: 0.9; }
+      .bar-cyan { fill: var(--acc-cyan); opacity: 0.9; }
+      .bar-indigo { fill: var(--acc-indigo); opacity: 0.9; }
+      .bar-emerald { fill: var(--acc-emerald); opacity: 0.9; }
+      .bar-fuchsia { fill: var(--acc-fuchsia); opacity: 0.9; }
+
+      .stroke-amber { stroke: var(--acc-amber); }
+      .stroke-violet { stroke: var(--acc-violet); }
+      .stroke-cyan { stroke: var(--acc-cyan); }
+      .stroke-sky { stroke: var(--acc-sky); }
+      .stroke-indigo { stroke: var(--acc-indigo); }
+      .stroke-emerald { stroke: var(--acc-emerald); }
+      .stroke-fuchsia { stroke: var(--acc-fuchsia); }
+
+      .badge-amber { fill: var(--badge-amber-bg); stroke: var(--acc-amber); }
+      .badge-violet { fill: var(--badge-violet-bg); stroke: var(--acc-violet); }
+      .badge-cyan { fill: var(--badge-cyan-bg); stroke: var(--acc-cyan); }
+      .badge-indigo { fill: var(--badge-indigo-bg); stroke: var(--acc-indigo); }
+      .badge-indigo-sky { fill: var(--badge-indigo-bg); stroke: var(--acc-sky); }
+      .badge-emerald { fill: var(--badge-emerald-bg); stroke: var(--acc-emerald); }
+      .badge-fuchsia { fill: var(--badge-fuchsia-bg); stroke: var(--acc-fuchsia); }
+      .badge-hero-num { fill: var(--badge-hero-num-bg); stroke: var(--acc-cyan); }
+      .badge-hero-tag { fill: var(--badge-hero-tag-bg); stroke: var(--acc-emerald); }
+      .badge-status { fill: var(--badge-status-bg); stroke: var(--acc-emerald); }
+
+      .glow-dot { filter: var(--filter-dot); }
+      .motion-orb { filter: var(--filter-orb); }
+
+      .flow-head-amber { fill: var(--acc-amber); }
+      .flow-head-violet { fill: var(--acc-violet); }
+      .flow-head-cyan { fill: var(--acc-cyan); }
+      .flow-head-emerald { fill: var(--acc-emerald); }
+      .flow-head-fuchsia { fill: var(--acc-fuchsia); }
+
+      /* Animations (Dashoffset Period Law M263-1: 72 % sum(dasharray) == 0) */
       .flow-short {
         stroke-dasharray: 7 11;
         animation: dashMove 1.8s linear infinite;
@@ -115,6 +383,8 @@
         animation: breathe 2.4s ease-in-out infinite;
       }
       .hero-aura {
+        stroke-opacity: var(--hero-aura-op);
+        filter: var(--filter-orb);
         animation: auraPulse 3.6s ease-in-out infinite;
       }
       .twinkle-a {
@@ -134,26 +404,14 @@
         50% { opacity: 1; }
       }
       @keyframes auraPulse {
-        0%, 100% { opacity: 0.35; }
-        50% { opacity: 0.78; }
+        0%, 100% { opacity: 0.45; }
+        50% { opacity: 1; }
       }
       @keyframes twinkle {
         0%, 100% { opacity: 0.22; }
         50% { opacity: 0.85; }
       }
 
-      @media (prefers-color-scheme: dark) {
-        .title, .card-title-sans { fill: #f8fafc; }
-        .subtitle, .strip-label, .card-note { fill: #94a3b8; }
-        .card-body { fill: #cbd5e1; }
-        .pill-text { fill: #e2e8f0; }
-      }
-      @media (prefers-color-scheme: light) {
-        .title, .card-title-sans { fill: #f8fafc; }
-        .subtitle, .strip-label, .card-note { fill: #94a3b8; }
-        .card-body { fill: #cbd5e1; }
-        .pill-text { fill: #e2e8f0; }
-      }
       @media (prefers-reduced-motion: reduce) {
         .flow-short, .flow-long, .flow-flywheel, .pulse-dot, .hero-aura, .twinkle-a, .twinkle-b {
           animation: none !important;
@@ -165,210 +423,210 @@
     ]]></style>
   </defs>
 
-  <!-- Outer Card Shell -->
-  <rect x="1" y="1" width="1278" height="578" rx="20" fill="url(#bgSlate)" stroke="url(#outerBorder)" stroke-width="1.6"/>
+  <!-- Outer Card Shell (explicit opaque fallback attrs for static validators) -->
+  <rect class="canvas-bg" x="1" y="1" width="1278" height="578" rx="20" fill="#070b14" fill-opacity="1" opacity="1" stroke="url(#outerBorder)" stroke-width="1.6"/>
+  <rect class="canvas-sheen" x="2" y="2" width="1276" height="576" rx="19"/>
   <rect x="2" y="2" width="1276" height="576" rx="19" fill="url(#dotGrid)"/>
 
-  <!-- Ambient cosmic radial glows -->
+  <!-- Ambient radial glows -->
   <ellipse cx="176" cy="226" rx="210" ry="118" fill="url(#glowAmber)"/>
   <ellipse cx="490" cy="226" rx="200" ry="110" fill="url(#glowViolet)"/>
   <ellipse cx="1090" cy="220" rx="200" ry="115" fill="url(#glowCyan)"/>
   <ellipse cx="640" cy="408" rx="210" ry="100" fill="url(#glowViolet)"/>
   <ellipse cx="1025" cy="409" rx="215" ry="108" fill="url(#glowEmerald)"/>
 
-  <!-- Restrained starfield dots -->
-  <g fill="#cffafe">
-    <circle class="twinkle-a" cx="62" cy="24" r="1.0"/>
-    <circle class="twinkle-b" cx="422" cy="22" r="0.85" fill="#c084fc"/>
-    <circle class="twinkle-a" cx="890" cy="26" r="0.95"/>
-    <circle class="twinkle-b" cx="1226" cy="84" r="1.0" fill="#e879f9"/>
-    <circle class="twinkle-a" cx="56" cy="542" r="0.9" fill="#c084fc"/>
-    <circle class="twinkle-b" cx="1228" cy="542" r="1.1"/>
-    <circle class="twinkle-a" cx="1248" cy="316" r="0.9" fill="#67e8f9"/>
-    <circle class="twinkle-b" cx="348" cy="336" r="0.85" fill="#a78bfa"/>
+  <!-- Restrained dark-mode starfield accents -->
+  <g class="star-group">
+    <circle class="twinkle-a dot-cyan" cx="62" cy="24" r="1.0"/>
+    <circle class="twinkle-b dot-violet" cx="422" cy="22" r="0.85"/>
+    <circle class="twinkle-a dot-cyan" cx="890" cy="26" r="0.95"/>
+    <circle class="twinkle-b dot-fuchsia" cx="1226" cy="84" r="1.0"/>
+    <circle class="twinkle-a dot-violet" cx="56" cy="542" r="0.9"/>
+    <circle class="twinkle-b dot-cyan" cx="1228" cy="542" r="1.1"/>
+    <circle class="twinkle-a dot-cyan" cx="1248" cy="316" r="0.9"/>
+    <circle class="twinkle-b dot-violet" cx="348" cy="336" r="0.85"/>
   </g>
 
   <!-- ==================== HEADER ==================== -->
   <g>
-    <!-- Small brand diamond accent -->
     <rect x="42" y="34" width="6" height="36" rx="3" fill="url(#heroBorder)"/>
-    <text x="60" y="51" class="title">LOSSLESS SHIFT RELAY &amp; RSI FLYWHEEL</text>
-    <text x="60" y="71" class="subtitle">v2.10.1+  ·  O(1)-Delta MemoryRollup  ·  CHECKPOINT #1/#2+ Gate  ·  Recursive Archive Hygiene</text>
+    <text x="60" y="51" class="title">FRACTALPUS v3 · LOSSLESS SHIFT RELAY &amp; /pcp</text>
+    <text x="60" y="71" class="subtitle">5x9 DRY /pcp  ·  O(1)-Delta MemoryRollup  ·  CHECKPOINT #1/#2+ Gate  ·  Recursive Archive Hygiene</text>
 
     <!-- Right status badge -->
-    <rect x="1082" y="36" width="158" height="32" rx="16" fill="#06241f" stroke="#34d399" stroke-width="1.2"/>
-    <circle class="pulse-dot" cx="1102" cy="52" r="4.2" fill="#34d399" filter="url(#tightGlow)"/>
-    <text x="1115" y="56" class="mono-xs" fill="#6ee7b7" font-size="11">0 Dropped Work</text>
+    <rect class="badge-status" x="1092" y="36" width="148" height="32" rx="16" stroke-width="1.2"/>
+    <circle class="pulse-dot dot-emerald glow-dot" cx="1113" cy="52" r="4.2"/>
+    <text x="1126" y="56" class="mono-badge ink-emerald">0 Dropped Work</text>
   </g>
 
-  <!-- ==================== TOP MINI-STRIP: PCP & STALENESS ==================== -->
+  <!-- ==================== TOP MINI-STRIP: CHECKPOINTS & RUBRIC ==================== -->
   <g>
-    <rect x="40" y="92" width="1200" height="42" rx="11" fill="#0b1224" stroke="#253252" stroke-width="1"/>
-    <text x="58" y="117" class="strip-label">CHECKPOINTS</text>
+    <rect class="strip-bg" x="40" y="92" width="1200" height="42" rx="11" stroke-width="1"/>
+    <text x="54" y="117" class="strip-label">CHECKPOINTS</text>
 
     <!-- Checkpoint #1 -->
-    <rect x="166" y="100" width="292" height="26" rx="13" fill="#0a2034" stroke="#22d3ee" stroke-width="1.1"/>
-    <circle cx="182" cy="113" r="3.6" fill="#22d3ee"/>
-    <text x="193" y="117" class="mono-xs">
-      <tspan fill="#67e8f9">CHECKPOINT #1</tspan>
-      <tspan fill="#64748b"> → </tspan>
-      <tspan fill="#e2e8f0">Validate + Restore PCP</tspan>
+    <rect class="badge-cyan" x="152" y="99" width="284" height="28" rx="14" stroke-width="1.1"/>
+    <circle class="dot-cyan" cx="170" cy="113" r="3.6"/>
+    <text x="182" y="117" class="mono-xs">
+      <tspan class="ink-cyan">CHECKPOINT #1</tspan>
+      <tspan class="ink-secondary"> → </tspan>
+      <tspan class="ink-primary">Restore 5x9 DRY /pcp</tspan>
     </text>
 
     <!-- Mini connector -->
-    <line x1="464" y1="113" x2="492" y2="113" stroke="#334155" stroke-width="1.6"/>
-    <line class="flow-short" x1="464" y1="113" x2="492" y2="113" stroke="#fbbf24" stroke-width="1.8"/>
-    <polygon points="490,109 498,113 490,117" fill="#fbbf24"/>
+    <line class="track-line" x1="442" y1="113" x2="472" y2="113" stroke-width="1.6"/>
+    <line class="flow-short stroke-amber" x1="442" y1="113" x2="472" y2="113" stroke-width="1.8"/>
+    <polygon class="flow-head-amber" points="470,109 478,113 470,117"/>
 
     <!-- Checkpoint #2+ -->
-    <rect x="504" y="100" width="318" height="26" rx="13" fill="#25180d" stroke="#fbbf24" stroke-width="1.1"/>
-    <circle class="pulse-dot" cx="520" cy="113" r="3.6" fill="#fbbf24"/>
-    <text x="531" y="117" class="mono-xs">
-      <tspan fill="#fcd34d">CHECKPOINT #2+</tspan>
-      <tspan fill="#94a3b8"> → </tspan>
-      <tspan fill="#fde68a">[SHIFT_ROTATION_TRIGGER]</tspan>
+    <rect class="badge-amber" x="484" y="99" width="312" height="28" rx="14" stroke-width="1.1"/>
+    <circle class="pulse-dot dot-amber" cx="502" cy="113" r="3.6"/>
+    <text x="514" y="117" class="mono-xs">
+      <tspan class="ink-amber">CHECKPOINT #2+</tspan>
+      <tspan class="ink-secondary"> → </tspan>
+      <tspan class="ink-amber-soft">[SHIFT_ROTATION_TRIGGER]</tspan>
     </text>
 
     <!-- Divider -->
-    <line x1="842" y1="101" x2="842" y2="125" stroke="#253252" stroke-width="1"/>
+    <line class="strip-divider" x1="816" y1="101" x2="816" y2="125" stroke-width="1"/>
 
-    <!-- Rubric dots -->
-    <text x="860" y="117" class="strip-label">RUBRIC</text>
-    <circle cx="928" cy="113" r="4" fill="#34d399"/>
-    <text x="938" y="117" class="mono-xs" fill="#6ee7b7">GREEN &lt;160</text>
-    <circle cx="1032" cy="113" r="4" fill="#fbbf24"/>
-    <text x="1042" y="117" class="mono-xs" fill="#fcd34d">YELLOW 160+</text>
-    <circle cx="1142" cy="113" r="4" fill="#f43f5e"/>
-    <text x="1152" y="117" class="mono-xs" fill="#fda4af">RED 280+</text>
+    <!-- Rubric dots (budget in steps) -->
+    <text x="832" y="117" class="strip-label">RUBRIC</text>
+    <circle class="dot-emerald" cx="898" cy="113" r="4"/>
+    <text x="909" y="117" class="mono-xs ink-emerald">GREEN &lt;160 steps</text>
+    <circle class="dot-amber" cx="1038" cy="113" r="4"/>
+    <text x="1049" y="117" class="mono-xs ink-amber">YELLOW 160+</text>
+    <circle class="dot-rose" cx="1144" cy="113" r="4"/>
+    <text x="1155" y="117" class="mono-xs ink-rose">RED 280+</text>
   </g>
 
   <!-- ==================== ROW 1 CONDUITS (01 -> 02 -> 03 -> 04) ==================== -->
   <g fill="none" stroke-linecap="round">
     <!-- 01 -> 02 -->
-    <line x1="313" y1="227" x2="343" y2="227" stroke="#1e293b" stroke-width="5"/>
-    <line x1="313" y1="227" x2="343" y2="227" stroke="#fbbf24" stroke-width="1.6" opacity="0.5"/>
-    <line class="flow-short" x1="313" y1="227" x2="343" y2="227" stroke="#fcd34d" stroke-width="2.4"/>
+    <line class="track-line" x1="313" y1="227" x2="343" y2="227" stroke-width="5"/>
+    <line class="stroke-amber" x1="313" y1="227" x2="343" y2="227" stroke-width="1.6" opacity="0.45"/>
+    <line class="flow-short stroke-amber" x1="313" y1="227" x2="343" y2="227" stroke-width="2.4"/>
     <!-- 02 -> 03 -->
-    <line x1="622" y1="227" x2="652" y2="227" stroke="#1e293b" stroke-width="5"/>
-    <line x1="622" y1="227" x2="652" y2="227" stroke="#a78bfa" stroke-width="1.6" opacity="0.5"/>
-    <line class="flow-short" x1="622" y1="227" x2="652" y2="227" stroke="#c084fc" stroke-width="2.4"/>
+    <line class="track-line" x1="622" y1="227" x2="652" y2="227" stroke-width="5"/>
+    <line class="stroke-violet" x1="622" y1="227" x2="652" y2="227" stroke-width="1.6" opacity="0.45"/>
+    <line class="flow-short stroke-violet" x1="622" y1="227" x2="652" y2="227" stroke-width="2.4"/>
     <!-- 03 -> 04 -->
-    <line x1="931" y1="227" x2="961" y2="227" stroke="#1e293b" stroke-width="5"/>
-    <line x1="931" y1="227" x2="961" y2="227" stroke="#22d3ee" stroke-width="1.6" opacity="0.5"/>
-    <line class="flow-short" x1="931" y1="227" x2="961" y2="227" stroke="#67e8f9" stroke-width="2.4"/>
+    <line class="track-line" x1="931" y1="227" x2="961" y2="227" stroke-width="5"/>
+    <line class="stroke-cyan" x1="931" y1="227" x2="961" y2="227" stroke-width="1.6" opacity="0.45"/>
+    <line class="flow-short stroke-cyan" x1="931" y1="227" x2="961" y2="227" stroke-width="2.4"/>
   </g>
-  <polygon points="341,222 349,227 341,232" fill="#fcd34d"/>
-  <polygon points="650,222 658,227 650,232" fill="#c084fc"/>
-  <polygon points="959,222 967,227 959,232" fill="#67e8f9"/>
+  <polygon class="flow-head-amber" points="341,222 349,227 341,232"/>
+  <polygon class="flow-head-violet" points="650,222 658,227 650,232"/>
+  <polygon class="flow-head-cyan" points="959,222 967,227 959,232"/>
 
   <!-- ==================== SERPENTINE S-TURN (04 -> 05) ==================== -->
   <g fill="none" stroke-linecap="round" stroke-linejoin="round">
-    <use href="#serpentinePath" xlink:href="#serpentinePath" stroke="#1e293b" stroke-width="6.5"/>
+    <use href="#serpentinePath" xlink:href="#serpentinePath" class="track-line" stroke-width="6.5"/>
     <use href="#serpentinePath" xlink:href="#serpentinePath" stroke="url(#serpentineGrad)" stroke-width="1.8" opacity="0.65"/>
-    <use href="#serpentinePath" xlink:href="#serpentinePath" class="flow-long" stroke="#67e8f9" stroke-width="2.5" filter="url(#tightGlow)"/>
+    <use href="#serpentinePath" xlink:href="#serpentinePath" class="flow-long stroke-cyan" stroke-width="2.5"/>
   </g>
-  <polygon points="250,340 255,348 260,340" fill="#34d399"/>
+  <polygon class="flow-head-emerald" points="250,340 255,348 260,340"/>
 
   <!-- Animated orb riding S-turn -->
-  <circle class="motion-orb" r="4.2" fill="#67e8f9" filter="url(#softGlow)">
+  <circle class="motion-orb dot-cyan" r="4.2">
     <animateMotion dur="3.4s" repeatCount="indefinite" rotate="auto">
       <mpath href="#serpentinePath" xlink:href="#serpentinePath"/>
     </animateMotion>
   </circle>
 
   <!-- S-turn label pill -->
-  <rect x="526" y="306" width="290" height="24" rx="12" fill="#0b1328" stroke="#38bdf8" stroke-width="1"/>
-  <text x="671" y="322" text-anchor="middle" class="mono-xs" fill="#bae6fd">Atomic Parent Cutover  →  Fresh Shift N+1</text>
+  <rect class="label-pill-bg stroke-sky" x="527" y="305" width="288" height="26" rx="13" stroke-width="1"/>
+  <text x="671" y="322" text-anchor="middle" class="mono-xs ink-sky">Atomic Parent Cutover  →  Fresh Shift N+1</text>
 
   <!-- ==================== ROW 2 CONDUITS (05 -> 06 -> 07) ==================== -->
   <g fill="none" stroke-linecap="round">
     <!-- 05 -> 06 -->
-    <line x1="414" y1="409" x2="475" y2="409" stroke="#1e293b" stroke-width="5"/>
-    <line x1="414" y1="409" x2="475" y2="409" stroke="#34d399" stroke-width="1.6" opacity="0.5"/>
-    <line class="flow-short" x1="414" y1="409" x2="475" y2="409" stroke="#6ee7b7" stroke-width="2.4"/>
+    <line class="track-line" x1="414" y1="409" x2="475" y2="409" stroke-width="5"/>
+    <line class="stroke-emerald" x1="414" y1="409" x2="475" y2="409" stroke-width="1.6" opacity="0.45"/>
+    <line class="flow-short stroke-emerald" x1="414" y1="409" x2="475" y2="409" stroke-width="2.4"/>
     <!-- 06 -> 07 -->
-    <line x1="799" y1="409" x2="860" y2="409" stroke="#1e293b" stroke-width="5"/>
-    <line x1="799" y1="409" x2="860" y2="409" stroke="#e879f9" stroke-width="1.6" opacity="0.5"/>
-    <line class="flow-short" x1="799" y1="409" x2="860" y2="409" stroke="#f0abfc" stroke-width="2.4"/>
+    <line class="track-line" x1="799" y1="409" x2="860" y2="409" stroke-width="5"/>
+    <line class="stroke-fuchsia" x1="799" y1="409" x2="860" y2="409" stroke-width="1.6" opacity="0.45"/>
+    <line class="flow-short stroke-fuchsia" x1="799" y1="409" x2="860" y2="409" stroke-width="2.4"/>
   </g>
-  <polygon points="472,404 481,409 472,414" fill="#6ee7b7"/>
-  <polygon points="857,404 866,409 857,414" fill="#f0abfc"/>
+  <polygon class="flow-head-emerald" points="472,404 481,409 472,414"/>
+  <polygon class="flow-head-fuchsia" points="857,404 866,409 857,414"/>
 
   <!-- ==================== RSI RETURN FLYWHEEL ARC (07 -> 01) ==================== -->
   <g fill="none" stroke-linecap="round" stroke-linejoin="round">
-    <use href="#flywheelPath" xlink:href="#flywheelPath" stroke="#172038" stroke-width="5"/>
+    <use href="#flywheelPath" xlink:href="#flywheelPath" class="track-fly" stroke-width="5"/>
     <use href="#flywheelPath" xlink:href="#flywheelPath" stroke="url(#flywheelGrad)" stroke-width="1.5" opacity="0.55"/>
     <use href="#flywheelPath" xlink:href="#flywheelPath" class="flow-flywheel" stroke="url(#flywheelGrad)" stroke-width="2.2"/>
   </g>
-  <polygon points="32,222 40,227 32,232" fill="#fbbf24"/>
+  <polygon class="flow-head-amber" points="32,222 40,227 32,232"/>
 
   <!-- Animated orb riding RSI flywheel -->
-  <circle class="motion-orb" r="4" fill="#34d399" filter="url(#softGlow)">
+  <circle class="motion-orb dot-emerald" r="4">
     <animateMotion dur="6.8s" repeatCount="indefinite" rotate="auto">
       <mpath href="#flywheelPath" xlink:href="#flywheelPath"/>
     </animateMotion>
   </circle>
 
   <!-- Flywheel label pill -->
-  <rect x="444" y="482" width="392" height="24" rx="12" fill="#0c1528" stroke="#34d399" stroke-width="1.1"/>
-  <circle class="pulse-dot" cx="461" cy="494" r="3.4" fill="#34d399"/>
-  <text x="647" y="498" text-anchor="middle" class="mono-xs" fill="#a7f3d0">RSI Flywheel · Friction → Better Rules → Next Wave</text>
+  <rect class="label-pill-bg stroke-emerald" x="462" y="481" width="362" height="26" rx="13" stroke-width="1.1"/>
+  <circle class="pulse-dot dot-emerald" cx="482" cy="494" r="3.4"/>
+  <text x="647" y="498" text-anchor="middle" class="mono-xs ink-emerald-soft">RSI Flywheel · Friction → Better Rules → Next Wave</text>
 
   <!-- ==================== ROW 1 CARDS (01 .. 04) ==================== -->
 
   <!-- Stage 01: Shift N -->
   <g transform="translate(40, 166)">
-    <rect width="273" height="122" rx="14" fill="url(#cardSurface)" stroke="#f59e0b" stroke-width="1.5"/>
-    <rect x="0" y="0" width="273" height="4" rx="2" fill="#fbbf24" opacity="0.85"/>
-    <rect x="16" y="16" width="30" height="20" rx="6" fill="#2a1c0c" stroke="#fbbf24" stroke-width="1"/>
-    <text x="31" y="30" text-anchor="middle" class="stage-num" fill="#fcd34d">01</text>
-    <rect x="195" y="16" width="62" height="20" rx="10" fill="#2a1c0c" stroke="#f59e0b" stroke-width="0.9"/>
-    <text x="226" y="29" text-anchor="middle" class="stage-tag" fill="#fcd34d">TRIGGER</text>
+    <rect class="card-surface stroke-amber" width="273" height="122" rx="14" stroke-width="1.5"/>
+    <rect class="bar-amber" x="0" y="0" width="273" height="4" rx="2"/>
+    <rect class="badge-amber" x="16" y="15" width="32" height="22" rx="6" stroke-width="1"/>
+    <text x="32" y="30" text-anchor="middle" class="stage-num ink-amber">01</text>
+    <rect class="badge-amber" x="183" y="15" width="74" height="22" rx="11" stroke-width="0.9"/>
+    <text x="220" y="30" text-anchor="middle" class="stage-tag ink-amber">TRIGGER</text>
     <text x="16" y="59" class="card-title-sans">Shift N</text>
-    <text x="16" y="79" class="card-sub-mono" fill="#fcd34d">YELLOW/RED watchdog</text>
-    <text x="16" y="96" class="card-body">or Compaction #2 · freeze writes</text>
-    <text x="16" y="112" class="card-note">Retire leaf workers before snapshot</text>
+    <text x="16" y="79" class="card-sub-mono ink-amber">YELLOW/RED watchdog</text>
+    <text x="16" y="96" class="card-body">Compaction #2 · freeze writes</text>
+    <text x="16" y="112" class="card-note">Retire leaf workers pre-snapshot</text>
   </g>
 
   <!-- Stage 02: SHIFT_HANDOFF.json -->
   <g transform="translate(349, 166)">
-    <rect width="273" height="122" rx="14" fill="url(#cardSurface)" stroke="#8b5cf6" stroke-width="1.5"/>
-    <rect x="0" y="0" width="273" height="4" rx="2" fill="#a78bfa" opacity="0.85"/>
-    <rect x="16" y="16" width="30" height="20" rx="6" fill="#1e1438" stroke="#a78bfa" stroke-width="1"/>
-    <text x="31" y="30" text-anchor="middle" class="stage-num" fill="#d8b4fe">02</text>
-    <rect x="187" y="16" width="70" height="20" rx="10" fill="#1e1438" stroke="#8b5cf6" stroke-width="0.9"/>
-    <text x="222" y="29" text-anchor="middle" class="stage-tag" fill="#d8b4fe">SNAPSHOT</text>
-    <text x="16" y="59" class="card-title-mono" fill="#e9d5ff">SHIFT_HANDOFF.json</text>
+    <rect class="card-surface stroke-violet" width="273" height="122" rx="14" stroke-width="1.5"/>
+    <rect class="bar-violet" x="0" y="0" width="273" height="4" rx="2"/>
+    <rect class="badge-violet" x="16" y="15" width="32" height="22" rx="6" stroke-width="1"/>
+    <text x="32" y="30" text-anchor="middle" class="stage-num ink-violet">02</text>
+    <rect class="badge-violet" x="175" y="15" width="82" height="22" rx="11" stroke-width="0.9"/>
+    <text x="216" y="30" text-anchor="middle" class="stage-tag ink-violet">SNAPSHOT</text>
+    <text x="16" y="59" class="card-title-mono ink-violet-hi">SHIFT_HANDOFF.json</text>
     <text x="16" y="79" class="card-body">Atomic state + O(1)-delta rollup</text>
-    <text x="16" y="96" class="card-body">MemoryRollup bounded · active PIDs</text>
-    <text x="16" y="112" class="card-note">Schema-validated before relay</text>
+    <text x="16" y="96" class="card-body">Bounded MemoryRollup · active PIDs</text>
+    <text x="16" y="112" class="card-note">ShiftCapsuleV1 · schema-validated</text>
   </g>
 
   <!-- Stage 03: fractalpus bus launch-one -->
   <g transform="translate(658, 166)">
-    <rect width="273" height="122" rx="14" fill="url(#cardSurface)" stroke="#22d3ee" stroke-width="1.5"/>
-    <rect x="0" y="0" width="273" height="4" rx="2" fill="#67e8f9" opacity="0.85"/>
-    <rect x="16" y="16" width="30" height="20" rx="6" fill="#0b2436" stroke="#22d3ee" stroke-width="1"/>
-    <text x="31" y="30" text-anchor="middle" class="stage-num" fill="#67e8f9">03</text>
-    <rect x="199" y="16" width="58" height="20" rx="10" fill="#0b2436" stroke="#22d3ee" stroke-width="0.9"/>
-    <text x="228" y="29" text-anchor="middle" class="stage-tag" fill="#67e8f9">LAUNCH</text>
-    <text x="16" y="59" class="card-title-mono-sm" fill="#67e8f9">fractalpus bus launch-one</text>
-    <text x="16" y="79" class="card-body">Shift N+1 · isolated conversation</text>
-    <text x="16" y="96" class="card-body">Fresh context window &amp; full vigor</text>
+    <rect class="card-surface stroke-cyan" width="273" height="122" rx="14" stroke-width="1.5"/>
+    <rect class="bar-cyan" x="0" y="0" width="273" height="4" rx="2"/>
+    <rect class="badge-cyan" x="16" y="15" width="32" height="22" rx="6" stroke-width="1"/>
+    <text x="32" y="30" text-anchor="middle" class="stage-num ink-cyan">03</text>
+    <rect class="badge-cyan" x="189" y="15" width="68" height="22" rx="11" stroke-width="0.9"/>
+    <text x="223" y="30" text-anchor="middle" class="stage-tag ink-cyan">LAUNCH</text>
+    <text x="16" y="59" class="card-title-mono-sm ink-cyan">fractalpus bus launch-one</text>
+    <text x="16" y="79" class="card-body">Shift N+1 · isolated session</text>
+    <text x="16" y="96" class="card-body">Loads 5x9 DRY /pcp · full vigor</text>
     <text x="16" y="112" class="card-note">Inherits role, level &amp; epic binding</text>
   </g>
 
   <!-- Stage 04: fractalpus bus rebind -->
   <g transform="translate(967, 166)">
-    <rect width="273" height="122" rx="14" fill="url(#cardSurface)" stroke="#38bdf8" stroke-width="1.5"/>
-    <rect x="0" y="0" width="273" height="4" rx="2" fill="#818cf8" opacity="0.85"/>
-    <rect x="16" y="16" width="30" height="20" rx="6" fill="#131f3f" stroke="#818cf8" stroke-width="1"/>
-    <text x="31" y="30" text-anchor="middle" class="stage-num" fill="#a5b4fc">04</text>
-    <rect x="191" y="16" width="66" height="20" rx="10" fill="#131f3f" stroke="#38bdf8" stroke-width="0.9"/>
-    <text x="224" y="29" text-anchor="middle" class="stage-tag" fill="#bae6fd">CUTOVER</text>
-    <text x="16" y="58" class="card-title-mono" fill="#bae6fd">fractalpus bus rebind</text>
-    <text x="16" y="76" class="card-sub-mono" fill="#a5b4fc">--from-parent</text>
-    <text x="16" y="95" class="card-body">Self-loop-safe CID cutover</text>
+    <rect class="card-surface stroke-sky" width="273" height="122" rx="14" stroke-width="1.5"/>
+    <rect class="bar-indigo" x="0" y="0" width="273" height="4" rx="2"/>
+    <rect class="badge-indigo" x="16" y="15" width="32" height="22" rx="6" stroke-width="1"/>
+    <text x="32" y="30" text-anchor="middle" class="stage-num ink-indigo">04</text>
+    <rect class="badge-indigo-sky" x="181" y="15" width="76" height="22" rx="11" stroke-width="0.9"/>
+    <text x="219" y="30" text-anchor="middle" class="stage-tag ink-sky">CUTOVER</text>
+    <text x="16" y="58" class="card-title-mono ink-sky">fractalpus bus rebind</text>
+    <text x="16" y="77" class="card-sub-mono ink-indigo">--from-parent</text>
+    <text x="16" y="96" class="card-body">Self-loop-safe CID cutover</text>
     <text x="16" y="112" class="card-note">Atomic parent bus route swap</text>
   </g>
 
@@ -376,27 +634,27 @@
 
   <!-- Stage 05: [HANDOFF_ACK] -->
   <g transform="translate(96, 348)">
-    <rect width="318" height="122" rx="14" fill="url(#cardSurface)" stroke="#34d399" stroke-width="1.5"/>
-    <rect x="0" y="0" width="318" height="4" rx="2" fill="#34d399" opacity="0.85"/>
-    <rect x="18" y="16" width="30" height="20" rx="6" fill="#072721" stroke="#34d399" stroke-width="1"/>
-    <text x="33" y="30" text-anchor="middle" class="stage-num" fill="#6ee7b7">05</text>
-    <rect x="220" y="16" width="80" height="20" rx="10" fill="#072721" stroke="#34d399" stroke-width="0.9"/>
-    <text x="260" y="29" text-anchor="middle" class="stage-tag" fill="#6ee7b7">HANDSHAKE</text>
-    <text x="18" y="59" class="card-title-mono" fill="#6ee7b7">[HANDOFF_ACK]</text>
-    <text x="18" y="79" class="card-body">Handshake confirmed · zero dropped work</text>
-    <text x="18" y="96" class="card-body">Cold-start audit verifies diffs &amp; receipts</text>
+    <rect class="card-surface stroke-emerald" width="318" height="122" rx="14" stroke-width="1.5"/>
+    <rect class="bar-emerald" x="0" y="0" width="318" height="4" rx="2"/>
+    <rect class="badge-emerald" x="18" y="15" width="32" height="22" rx="6" stroke-width="1"/>
+    <text x="34" y="30" text-anchor="middle" class="stage-num ink-emerald">05</text>
+    <rect class="badge-emerald" x="208" y="15" width="92" height="22" rx="11" stroke-width="0.9"/>
+    <text x="254" y="30" text-anchor="middle" class="stage-tag ink-emerald">HANDSHAKE</text>
+    <text x="18" y="59" class="card-title-mono ink-emerald">[HANDOFF_ACK]</text>
+    <text x="18" y="79" class="card-body">Handshake OK · zero dropped work</text>
+    <text x="18" y="96" class="card-body">Cold-start audit checks diffs &amp; receipts</text>
     <text x="18" y="112" class="card-note">Flags [DISCREPANCY] immediately on drift</text>
   </g>
 
   <!-- Stage 06: fractalpus bus retire (archive) -->
   <g transform="translate(481, 348)">
-    <rect width="318" height="122" rx="14" fill="url(#cardSurface)" stroke="#c084fc" stroke-width="1.5"/>
-    <rect x="0" y="0" width="318" height="4" rx="2" fill="#e879f9" opacity="0.85"/>
-    <rect x="18" y="16" width="30" height="20" rx="6" fill="#251335" stroke="#e879f9" stroke-width="1"/>
-    <text x="33" y="30" text-anchor="middle" class="stage-num" fill="#f0abfc">06</text>
-    <rect x="234" y="16" width="66" height="20" rx="10" fill="#251335" stroke="#c084fc" stroke-width="0.9"/>
-    <text x="267" y="29" text-anchor="middle" class="stage-tag" fill="#e9d5ff">ARCHIVE</text>
-    <text x="18" y="59" class="card-title-mono-sm" fill="#f0abfc">fractalpus bus retire --archive</text>
+    <rect class="card-surface stroke-fuchsia" width="318" height="122" rx="14" stroke-width="1.5"/>
+    <rect class="bar-fuchsia" x="0" y="0" width="318" height="4" rx="2"/>
+    <rect class="badge-fuchsia" x="18" y="15" width="32" height="22" rx="6" stroke-width="1"/>
+    <text x="34" y="30" text-anchor="middle" class="stage-num ink-fuchsia">06</text>
+    <rect class="badge-fuchsia" x="222" y="15" width="78" height="22" rx="11" stroke-width="0.9"/>
+    <text x="261" y="30" text-anchor="middle" class="stage-tag ink-fuchsia">ARCHIVE</text>
+    <text x="18" y="59" class="card-title-mono-sm ink-fuchsia">fractalpus bus retire --archive</text>
     <text x="18" y="79" class="card-body">Auto-unpin + recursive archive</text>
     <text x="18" y="96" class="card-body">Descendants archived · 0 zombies</text>
     <text x="18" y="112" class="card-note">Dual-stamped transcript &amp; PID teardown</text>
@@ -404,15 +662,15 @@
 
   <!-- Stage 07: Self-Upgrade & Next Wave (Hero) -->
   <g transform="translate(866, 348)">
-    <rect class="hero-aura" x="-5" y="-5" width="328" height="132" rx="18" fill="none" stroke="url(#heroBorder)" stroke-width="2" filter="url(#softGlow)"/>
-    <rect width="318" height="122" rx="14" fill="url(#heroCardSurface)" stroke="url(#heroBorder)" stroke-width="1.9"/>
+    <rect class="hero-aura" x="-5" y="-5" width="328" height="132" rx="18" fill="none" stroke="url(#heroBorder)" stroke-width="2"/>
+    <rect class="hero-card-surface" width="318" height="122" rx="14" stroke="url(#heroBorder)" stroke-width="1.9"/>
     <rect x="0" y="0" width="318" height="4" rx="2" fill="url(#heroBorder)"/>
-    <rect x="18" y="16" width="30" height="20" rx="6" fill="#092a32" stroke="#22d3ee" stroke-width="1"/>
-    <text x="33" y="30" text-anchor="middle" class="stage-num" fill="#67e8f9">07</text>
-    <rect x="224" y="16" width="76" height="20" rx="10" fill="#072826" stroke="#34d399" stroke-width="0.9"/>
-    <text x="262" y="29" text-anchor="middle" class="stage-tag" fill="#6ee7b7">FLYWHEEL</text>
+    <rect class="badge-hero-num" x="18" y="15" width="32" height="22" rx="6" stroke-width="1"/>
+    <text x="34" y="30" text-anchor="middle" class="stage-num ink-cyan">07</text>
+    <rect class="badge-hero-tag" x="214" y="15" width="86" height="22" rx="11" stroke-width="0.9"/>
+    <text x="257" y="30" text-anchor="middle" class="stage-tag ink-emerald">FLYWHEEL</text>
     <text x="18" y="59" class="card-title-sans">Self-Upgrade &amp; Next Wave</text>
-    <text x="18" y="79" class="card-sub-mono" fill="#67e8f9">RSI Flywheel → v2.10.1+</text>
+    <text x="18" y="79" class="card-sub-mono ink-cyan">RSI Flywheel → v3</text>
     <text x="18" y="96" class="card-body">Fold wave friction into sharper rules</text>
     <text x="18" y="112" class="card-note">Stage-gated; revert on regress</text>
   </g>
@@ -420,28 +678,28 @@
   <!-- ==================== BOTTOM BAND: GUARANTEE PILLS ==================== -->
   <g>
     <!-- Pill 1: Zero-Drop State -->
-    <rect x="129" y="526" width="190" height="30" rx="15" fill="#0a1628" stroke="#34d399" stroke-width="1" stroke-opacity="0.75"/>
-    <circle cx="151" cy="541" r="4" fill="#34d399" filter="url(#tightGlow)"/>
-    <text x="165" y="545" class="pill-text">Zero-Drop State</text>
+    <rect class="pill-surface stroke-emerald" x="87" y="525" width="210" height="32" rx="16" stroke-width="1" stroke-opacity="0.8"/>
+    <circle class="dot-emerald glow-dot" cx="109" cy="541" r="4"/>
+    <text x="123" y="545" class="pill-text">Zero-Drop State</text>
 
     <!-- Pill 2: O(1)-Delta Rollup -->
-    <rect x="337" y="526" width="190" height="30" rx="15" fill="#0a1628" stroke="#22d3ee" stroke-width="1" stroke-opacity="0.75"/>
-    <circle cx="359" cy="541" r="4" fill="#22d3ee" filter="url(#tightGlow)"/>
-    <text x="373" y="545" class="pill-text">O(1)-Delta Rollup</text>
+    <rect class="pill-surface stroke-cyan" x="311" y="525" width="210" height="32" rx="16" stroke-width="1" stroke-opacity="0.8"/>
+    <circle class="dot-cyan glow-dot" cx="333" cy="541" r="4"/>
+    <text x="347" y="545" class="pill-text">O(1)-Delta Rollup</text>
 
-    <!-- Pill 3: Auto-Unpin Archive -->
-    <rect x="545" y="526" width="190" height="30" rx="15" fill="#0a1628" stroke="#a78bfa" stroke-width="1" stroke-opacity="0.75"/>
-    <circle cx="567" cy="541" r="4" fill="#a78bfa" filter="url(#tightGlow)"/>
-    <text x="581" y="545" class="pill-text">Auto-Unpin Archive</text>
+    <!-- Pill 3: 5x9 DRY /pcp -->
+    <rect class="pill-surface stroke-violet" x="535" y="525" width="210" height="32" rx="16" stroke-width="1" stroke-opacity="0.8"/>
+    <circle class="dot-violet glow-dot" cx="557" cy="541" r="4"/>
+    <text x="571" y="545" class="pill-text">5x9 DRY /pcp</text>
 
-    <!-- Pill 4: Recursive Hygiene -->
-    <rect x="753" y="526" width="190" height="30" rx="15" fill="#0a1628" stroke="#fbbf24" stroke-width="1" stroke-opacity="0.75"/>
-    <circle cx="775" cy="541" r="4" fill="#fbbf24" filter="url(#tightGlow)"/>
-    <text x="789" y="545" class="pill-text">Recursive Hygiene</text>
+    <!-- Pill 4: Auto-Unpin · 0 Zombies -->
+    <rect class="pill-surface stroke-amber" x="759" y="525" width="210" height="32" rx="16" stroke-width="1" stroke-opacity="0.8"/>
+    <circle class="dot-amber glow-dot" cx="781" cy="541" r="4"/>
+    <text x="795" y="545" class="pill-text">Auto-Unpin · 0 Zombies</text>
 
     <!-- Pill 5: CHECKPOINT #1/#2+ -->
-    <rect x="961" y="526" width="190" height="30" rx="15" fill="#0a1628" stroke="#38bdf8" stroke-width="1" stroke-opacity="0.75"/>
-    <circle cx="983" cy="541" r="4" fill="#38bdf8" filter="url(#tightGlow)"/>
-    <text x="997" y="545" class="pill-text">CHECKPOINT #1/#2+</text>
+    <rect class="pill-surface stroke-sky" x="983" y="525" width="210" height="32" rx="16" stroke-width="1" stroke-opacity="0.8"/>
+    <circle class="dot-sky glow-dot" cx="1005" cy="541" r="4"/>
+    <text x="1019" y="545" class="pill-text">CHECKPOINT #1/#2+</text>
   </g>
 </svg>

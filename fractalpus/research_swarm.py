@@ -556,6 +556,8 @@ def _synthesize_with_jev(
         return {
             "synthesis_mode": "deterministic_fallback",
             "jev_calls": 0,
+            "jev_call_id": None,
+            "jev_call_ids": [],
             "jev_fallback_reason": "disabled_by_flag",
             "estimated_cost_usd": 0.0,
             "box_a": {},
@@ -567,6 +569,8 @@ def _synthesize_with_jev(
         return {
             "synthesis_mode": "deterministic_fallback",
             "jev_calls": 0,
+            "jev_call_id": None,
+            "jev_call_ids": [],
             "jev_fallback_reason": "missing_JEV_API_KEY",
             "estimated_cost_usd": 0.0,
             "box_a": {},
@@ -578,14 +582,14 @@ def _synthesize_with_jev(
         return {
             "synthesis_mode": "deterministic_fallback",
             "jev_calls": 0,
+            "jev_call_id": None,
+            "jev_call_ids": [],
             "jev_fallback_reason": "no_ok_sources_to_synthesize",
             "estimated_cost_usd": 0.0,
             "box_a": {},
             "box_z": {},
         }
 
-    est_input_tokens = max(256, sum(len(str(r.get("fenced_excerpt", ""))) // 4 for r in ok_items) + 128)
-    est_cost = float(estimate_hosted_jev_cost_usd(est_input_tokens, 64) or 0.0)
     db_path = ledger_db_path if ledger_db_path is not None else Path(".ops") / "research" / "jev_budget.sqlite3"
     db_path.parent.mkdir(parents=True, exist_ok=True)
     ledger = BudgetLedger(
@@ -594,29 +598,54 @@ def _synthesize_with_jev(
         seed_default_caps=False,
     )
 
-    state = {
-        "topic": topic,
-        "endpoint": HOSTED_JEV_ENDPOINT,
-        "sources": [
-            {
-                "url": r.get("url", ""),
-                "title": r.get("title", ""),
-                "excerpt": r.get("fenced_excerpt", ""),
-            }
-            for r in ok_items[:16]
-        ],
-    }
+    # Chunk all ok_items dynamically by payload character budget so no source is ever dropped.
+    batch_char_budget = 12000
+    batches: list[list[dict[str, Any]]] = []
+    current_batch: list[dict[str, Any]] = []
+    current_chars = 0
+    for r in ok_items:
+        entry = {
+            "url": r.get("url", ""),
+            "title": r.get("title", ""),
+            "excerpt": r.get("fenced_excerpt", ""),
+        }
+        entry_chars = (
+            len(str(entry["url"]))
+            + len(str(entry["title"]))
+            + len(str(entry["excerpt"]))
+            + 32
+        )
+        if current_batch and (current_chars + entry_chars) > batch_char_budget:
+            batches.append(current_batch)
+            current_batch = []
+            current_chars = 0
+        current_batch.append(entry)
+        current_chars += entry_chars
+    if current_batch:
+        batches.append(current_batch)
+
     questions = [
         {
             "id": "prior_art_relevance",
             "type": "score",
             "instructions": f"Score overall relevance of the gathered sources to topic: {topic}",
+            "criteria": [
+                "0: Off-topic; sources do not address the research topic.",
+                "1: Weak relevance; mostly tangential or boilerplate snippets.",
+                "2: Moderate relevance; covers some relevant papers or repositories.",
+                "3: High relevance; directly covers core prior art for the topic.",
+                "4: Very high relevance; authoritative primary papers and repos across the topic.",
+            ],
         },
         {
             "id": "box_a_status",
             "type": "choice",
-            "choices": ["strong_consensus", "mixed_tradeoffs", "thin_evidence"],
             "instructions": "Classify the strength of prior-art evidence for Box-A synthesis.",
+            "criteria": {
+                "strong_consensus": "Multiple authoritative primary sources converge on clear patterns and benchmarks.",
+                "mixed_tradeoffs": "Sources cover relevant approaches with notable tradeoffs or open debates.",
+                "thin_evidence": "Sources are sparse, mostly boilerplate, or insufficient to establish consensus.",
+            },
         },
         {
             "id": "box_z_ready",
@@ -625,61 +654,127 @@ def _synthesize_with_jev(
         },
     ]
 
-    try:
-        decision = ask_s1_pack(
-            state,
-            questions,
-            model=HOSTED_JEV_MODEL_ID,
-            caller_scope="research_swarm",
-            budget_ledger=ledger,
-            budget_scope="research_swarm",
+    jev_call_ids: list[str] = []
+    batch_answers: list[dict[str, Any]] = []
+    total_cost_used = 0.0
+    jev_calls = 0
+    last_tri_state: str | None = None
+    partial_error: str | None = None
+    sources_synthesized = 0
+
+    for batch_idx, batch in enumerate(batches, start=1):
+        est_input_tokens = max(
+            256,
+            sum(len(str(s.get("excerpt", ""))) // 4 for s in batch) + 128,
         )
-    except InsufficientBudgetError as exc:
-        return {
-            "synthesis_mode": "deterministic_fallback",
-            "jev_calls": 0,
-            "jev_fallback_reason": f"insufficient_budget: {exc}",
-            "estimated_cost_usd": 0.0,
-            "box_a": {},
-            "box_z": {},
+        batch_est_cost = float(estimate_hosted_jev_cost_usd(est_input_tokens, 64) or 0.0)
+        state = {
+            "topic": topic,
+            "endpoint": HOSTED_JEV_ENDPOINT,
+            "batch_index": batch_idx,
+            "batch_count": len(batches),
+            "sources": batch,
         }
-    except Exception as exc:
-        return {
-            "synthesis_mode": "deterministic_fallback",
-            "jev_calls": 0,
-            "jev_fallback_reason": f"jev_call_error: {type(exc).__name__}: {exc}",
-            "estimated_cost_usd": 0.0,
-            "box_a": {},
-            "box_z": {},
-        }
+        try:
+            decision = ask_s1_pack(
+                state,
+                questions,
+                model=HOSTED_JEV_MODEL_ID,
+                caller_scope="research_swarm",
+                budget_ledger=ledger,
+                budget_scope="research_swarm",
+            )
+        except InsufficientBudgetError as exc:
+            partial_error = f"insufficient_budget: {exc}"
+            if jev_calls == 0:
+                return {
+                    "synthesis_mode": "deterministic_fallback",
+                    "jev_calls": 0,
+                    "jev_call_id": None,
+                    "jev_call_ids": [],
+                    "jev_fallback_reason": partial_error,
+                    "estimated_cost_usd": 0.0,
+                    "box_a": {},
+                    "box_z": {},
+                }
+            break
+        except Exception as exc:
+            partial_error = f"jev_call_error: {type(exc).__name__}: {exc}"
+            if jev_calls == 0:
+                return {
+                    "synthesis_mode": "deterministic_fallback",
+                    "jev_calls": 0,
+                    "jev_call_id": None,
+                    "jev_call_ids": [],
+                    "jev_fallback_reason": partial_error,
+                    "estimated_cost_usd": 0.0,
+                    "box_a": {},
+                    "box_z": {},
+                }
+            break
 
-    if decision.status not in ("ok", "OK", "completed", "answered"):
-        return {
-            "synthesis_mode": "deterministic_fallback",
-            "jev_calls": 0,
-            "jev_fallback_reason": f"jev_status_{decision.status}:{decision.skipped_reason or ''}",
-            "estimated_cost_usd": 0.0,
-            "box_a": {},
-            "box_z": {},
-        }
+        if decision.status not in ("ok", "OK", "completed", "answered"):
+            partial_error = f"jev_status_{decision.status}:{decision.skipped_reason or ''}"
+            if jev_calls == 0:
+                return {
+                    "synthesis_mode": "deterministic_fallback",
+                    "jev_calls": 0,
+                    "jev_call_id": None,
+                    "jev_call_ids": [],
+                    "jev_fallback_reason": partial_error,
+                    "estimated_cost_usd": 0.0,
+                    "box_a": {},
+                    "box_z": {},
+                }
+            break
 
-    cost_used = float(decision.estimated_cost_usd if decision.estimated_cost_usd is not None else est_cost)
-    ans = decision.answer if isinstance(decision.answer, Mapping) else {"raw": decision.answer}
+        jev_calls += 1
+        sources_synthesized += len(batch)
+        call_id_raw = getattr(decision, "call_id", None)
+        if call_id_raw is not None:
+            call_id_str = str(call_id_raw).strip()
+            if call_id_str:
+                jev_call_ids.append(call_id_str)
+        batch_cost = float(
+            decision.estimated_cost_usd
+            if decision.estimated_cost_usd is not None
+            else batch_est_cost
+        )
+        total_cost_used += batch_cost
+        ans = (
+            dict(decision.answer)
+            if isinstance(decision.answer, Mapping)
+            else {"raw": decision.answer}
+        )
+        batch_answers.append(ans)
+        last_tri_state = decision.tri_state
+
+    primary_call_id = jev_call_ids[0] if jev_call_ids else None
+    box_a: dict[str, Any] = {
+        "model": HOSTED_JEV_MODEL_ID,
+        "answer": dict(batch_answers[-1]) if batch_answers else {},
+        "tri_state": last_tri_state,
+        "sources_synthesized": sources_synthesized,
+        "batches": len(batch_answers),
+    }
+    if len(batch_answers) > 1:
+        box_a["batch_answers"] = batch_answers
+    box_z: dict[str, Any] = {
+        "model": HOSTED_JEV_MODEL_ID,
+        "pricing_basis": HOSTED_JEV_PRICING_BASIS,
+        "tri_state": last_tri_state,
+        "sources_synthesized": sources_synthesized,
+        "batches": len(batch_answers),
+    }
     return {
         "synthesis_mode": "hosted_jev",
-        "jev_calls": 1,
-        "jev_fallback_reason": None,
-        "estimated_cost_usd": cost_used,
-        "box_a": {
-            "model": HOSTED_JEV_MODEL_ID,
-            "answer": dict(ans),
-            "tri_state": decision.tri_state,
-        },
-        "box_z": {
-            "model": HOSTED_JEV_MODEL_ID,
-            "pricing_basis": HOSTED_JEV_PRICING_BASIS,
-            "tri_state": decision.tri_state,
-        },
+        "jev_calls": jev_calls,
+        "jev_call_id": primary_call_id,
+        "jev_call_ids": jev_call_ids,
+        "jev_fallback_reason": partial_error,
+        "estimated_cost_usd": total_cost_used,
+        "box_a": box_a,
+        "box_z": box_z,
     }
 
 
@@ -721,22 +816,54 @@ def _render_prior_art_markdown(receipt: Mapping[str, Any]) -> str:
         fenced = str(r.get("fenced_excerpt") or r.get("error") or "").replace("\n", " ").replace("|", "\\|")
         lines.append(f"| {url} | `{status}` | `{code}` | {fenced} |")
 
+    box_a = receipt.get("box_a") or {}
+    box_z = receipt.get("box_z") or {}
+    jev_call_ids = list(receipt.get("jev_call_ids") or [])
+
     lines.extend(
         [
             "",
             "## Box-A Synthesis Card",
             f"- **Synthesis Mode:** `{receipt.get('synthesis_mode')}`",
             f"- **Sources Included:** `{receipt.get('tabs_succeeded')}` OK / `{receipt.get('tabs_requested')}` requested",
+        ]
+    )
+    if box_a:
+        lines.extend(
+            [
+                "```json",
+                json.dumps(box_a, indent=2),
+                "```",
+            ]
+        )
+
+    lines.extend(
+        [
             "",
             "## Box-Z Synthesis Card",
             f"- **Actionable Status:** `{receipt.get('tabs_succeeded')} succeeded, {receipt.get('tabs_handoff_required')} paused for human handoff, {receipt.get('tabs_failed')} failed`",
             f"- **Elapsed:** `{receipt.get('elapsed_s')}s`",
+        ]
+    )
+    if box_z:
+        lines.extend(
+            [
+                "```json",
+                json.dumps(box_z, indent=2),
+                "```",
+            ]
+        )
+
+    lines.extend(
+        [
             "",
             "## Honesty & Synthesis Metadata",
             f"- **Jev Model:** `{receipt.get('jev_model')}`",
             f"- **Pricing Basis:** `{receipt.get('jev_pricing_basis')}`",
             f"- **Synthesis Mode:** `{receipt.get('synthesis_mode')}`",
             f"- **Jev Calls:** `{receipt.get('jev_calls')}`",
+            f"- **Jev Call ID:** `{receipt.get('jev_call_id')}`",
+            f"- **Jev Call IDs:** `{json.dumps(jev_call_ids)}`",
             f"- **Fallback Reason:** `{receipt.get('jev_fallback_reason')}`",
             f"- **Estimated Cost (USD):** `{receipt.get('estimated_cost_usd')}`",
         ]
@@ -807,6 +934,18 @@ def run_research_swarm(
                 )
             )
             mode_used = "browser"
+            browser_ok = sum(1 for r in results if r.get("status") == STATUS_OK)
+            if clean_urls and browser_ok == 0:
+                results, retry_after_events = asyncio.run(
+                    _run_http_swarm(
+                        clean_urls,
+                        max_per_domain=max_per_domain,
+                        allow_public_https=allow_public_https,
+                        allow_loopback=allow_loopback,
+                        domain_min_intervals_s=domain_min_intervals_s,
+                    )
+                )
+                mode_used = "http"
         except Exception:
             results, retry_after_events = asyncio.run(
                 _run_http_swarm(
@@ -863,8 +1002,12 @@ def run_research_swarm(
         "jev_model": HOSTED_JEV_MODEL_ID,
         "jev_pricing_basis": HOSTED_JEV_PRICING_BASIS,
         "jev_calls": synth["jev_calls"],
+        "jev_call_id": synth.get("jev_call_id"),
+        "jev_call_ids": list(synth.get("jev_call_ids") or []),
         "jev_fallback_reason": synth["jev_fallback_reason"],
         "estimated_cost_usd": synth["estimated_cost_usd"],
+        "box_a": synth.get("box_a", {}),
+        "box_z": synth.get("box_z", {}),
         "captures_dir": str(captures_path),
         "artifacts": {
             "prior_art_pyramid": str(pyramid_path),

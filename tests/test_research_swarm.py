@@ -11,8 +11,8 @@ from typing import Any
 
 import pytest
 
-from fractalpus.cul.web_swarm import STATUS_HUMAN_HANDOFF_REQUIRED
-from fractalpus.smartscripts.jev_s1_adapter import HOSTED_JEV_MODEL_ID
+from fractalpus.cul.web_swarm import STATUS_ERROR, STATUS_HUMAN_HANDOFF_REQUIRED, STATUS_OK
+from fractalpus.smartscripts.jev_s1_adapter import HOSTED_JEV_MODEL_ID, JevS1Decision
 
 
 class _TestServerState:
@@ -264,3 +264,150 @@ def test_cli_invocation(local_server, tmp_path: Path) -> None:
     assert payload["tabs_succeeded"] == 1
     assert (out_dir / "PRIOR_ART_PYRAMID.md").is_file()
     assert (out_dir / "research_receipt.json").is_file()
+
+
+def test_jev_call_ids_and_box_az_surfaced_in_receipt_and_markdown(
+    local_server, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fractalpus.research_swarm as rs
+
+    base_url, _ = local_server
+    out_dir = tmp_path / "jev_surface"
+    monkeypatch.setenv("JEV_API_KEY", "test-key-for-stub")
+
+    def _fake_ask_s1_pack(state, questions, **kwargs):
+        return JevS1Decision(
+            status="ok",
+            answer={
+                "prior_art_relevance": 0.91,
+                "box_a_status": "strong_consensus",
+                "box_z_ready": True,
+            },
+            answered_model=HOSTED_JEV_MODEL_ID,
+            estimated_cost_usd=0.0012,
+            call_id="call_test_123",
+            tri_state="act",
+        )
+
+    monkeypatch.setattr(rs, "ask_s1_pack", _fake_ask_s1_pack)
+
+    receipt = rs.run_research_swarm(
+        topic="jev surface test",
+        urls=[f"{base_url}/normal"],
+        out_dir=out_dir,
+        mode="http",
+        allow_loopback=True,
+        allow_public_https=False,
+        no_jev=False,
+    )
+
+    assert receipt["synthesis_mode"] == "hosted_jev"
+    assert receipt["jev_call_id"] == "call_test_123"
+    assert "call_test_123" in receipt["jev_call_ids"]
+    assert receipt["box_a"]["sources_synthesized"] == 1
+    assert receipt["box_a"]["answer"]["box_a_status"] == "strong_consensus"
+    assert receipt["box_z"]["sources_synthesized"] == 1
+    assert receipt["box_z"]["tri_state"] == "act"
+
+    pyramid_text = (out_dir / "PRIOR_ART_PYRAMID.md").read_text(encoding="utf-8")
+    assert "call_test_123" in pyramid_text
+    assert "strong_consensus" in pyramid_text
+    assert '"sources_synthesized": 1' in pyramid_text
+    assert "local jev" not in pyramid_text.lower()
+    assert "$0" not in pyramid_text
+
+
+def test_synthesize_all_sources_beyond_16_without_truncation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fractalpus.research_swarm as rs
+
+    monkeypatch.setenv("JEV_API_KEY", "test-key-for-stub")
+    captured_urls: list[str] = []
+    call_counter = 0
+
+    def _capturing_ask_s1_pack(state, questions, **kwargs):
+        nonlocal call_counter
+        call_counter += 1
+        for src in state.get("sources", []):
+            captured_urls.append(src["url"])
+        return JevS1Decision(
+            status="ok",
+            answer={"prior_art_relevance": 0.85, "box_a_status": "strong_consensus"},
+            answered_model=HOSTED_JEV_MODEL_ID,
+            estimated_cost_usd=0.0005,
+            call_id=f"call_batch_{call_counter}",
+            tri_state="act",
+        )
+
+    monkeypatch.setattr(rs, "ask_s1_pack", _capturing_ask_s1_pack)
+
+    urls = [f"https://example.com/paper/{i}" for i in range(20)]
+    items = [
+        {
+            "url": u,
+            "status": STATUS_OK,
+            "title": f"Paper {i}",
+            "fenced_excerpt": f"[UNTRUSTED_WEB_CONTENT] Summary {i} " + ("x" * 700),
+        }
+        for i, u in enumerate(urls)
+    ]
+
+    synth = rs._synthesize_with_jev(
+        topic="beyond 16 sources",
+        results=items,
+        budget_usd=0.25,
+        no_jev=False,
+        ledger_db_path=tmp_path / "ledger.sqlite3",
+    )
+
+    assert synth["synthesis_mode"] == "hosted_jev"
+    assert len(captured_urls) == 20
+    assert set(captured_urls) == set(urls)
+    assert len(synth["jev_call_ids"]) == call_counter
+    assert synth["jev_call_id"] == synth["jev_call_ids"][0]
+    assert synth["box_a"]["sources_synthesized"] == 20
+    assert synth["box_z"]["sources_synthesized"] == 20
+
+
+def test_auto_mode_falls_back_to_http_when_browser_returns_zero_ok(
+    local_server, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fractalpus.research_swarm as rs
+
+    base_url, _ = local_server
+    urls = [f"{base_url}/normal", f"{base_url}/slow/1"]
+    out_dir = tmp_path / "auto_fallback"
+
+    async def _empty_browser_swarm(*args, **kwargs):
+        return (
+            [
+                {
+                    "url": urls[0],
+                    "status": STATUS_ERROR,
+                    "status_code": None,
+                    "title": "",
+                    "excerpt": "",
+                    "fenced_excerpt": "",
+                    "error": "chrome_unavailable",
+                    "handoff": None,
+                    "attempts": 1,
+                }
+            ],
+            [],
+        )
+
+    monkeypatch.setattr(rs, "_run_browser_swarm", _empty_browser_swarm)
+
+    receipt = rs.run_research_swarm(
+        topic="auto mode fallback",
+        urls=urls,
+        out_dir=out_dir,
+        mode="auto",
+        allow_loopback=True,
+        allow_public_https=False,
+        no_jev=True,
+    )
+
+    assert receipt["mode_used"] == "http"
+    assert receipt["tabs_succeeded"] == len(urls)

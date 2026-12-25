@@ -59,8 +59,16 @@ _BASE_PLUGIN_JSON: dict[str, Any] = {
 
 @pytest.fixture(autouse=True)
 def _clear_ci_full_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep tests hermetic even if the caller environment sets FRACTALPUS_CI_FULL."""
-    monkeypatch.delenv("FRACTALPUS_CI_FULL", raising=False)
+    """Keep tests hermetic even if the caller environment sets CI/tag env vars."""
+    for var in (
+        "FRACTALPUS_CI_FULL",
+        "GITHUB_REF",
+        "GITHUB_REF_TYPE",
+        "GITHUB_EVENT_NAME",
+        "GITHUB_BASE_REF",
+        "GITHUB_HEAD_REF",
+    ):
+        monkeypatch.delenv(var, raising=False)
 
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -229,6 +237,13 @@ def test_version_only_release_bump_in_git_repo_takes_fast_path(tmp_path: Path) -
     changed = ci_router._git_changed_files(repo, "HEAD~1", "HEAD")
     result = ci_router.select_impacted_tests(repo, changed, base_ref="HEAD~1", head_ref="HEAD")
 
+    if ci_router.tomllib is None:
+        # Python 3.10 lacks stdlib tomllib; pyproject.toml diffs fail closed safely.
+        _assert_full_matrix(result)
+        assert result["fail_closed_reason"] == "unverified_metadata:pyproject.toml"
+        assert result["version_only_metadata_files"] == ["plugin.json"]
+        return
+
     assert result["ci_path"] == "docs_release_fast"
     assert result["full_matrix_required"] is False
     assert result["shard_count"] == 1
@@ -238,6 +253,63 @@ def test_version_only_release_bump_in_git_repo_takes_fast_path(tmp_path: Path) -
     targets = set(result["pytest_targets"])
     for expected in _RELEASE_TARGET_TESTS:
         assert expected in targets
+
+
+def test_plugin_json_release_bump_takes_fast_path_even_under_tag_ref_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tag-push runner env vars must not leak into release fast-path selection on any Python."""
+    monkeypatch.setenv("GITHUB_REF", "refs/tags/v3.3.0")
+    monkeypatch.setenv("GITHUB_REF_TYPE", "tag")
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
+
+    repo = tmp_path / "tag_env_release_repo"
+    _init_release_repo(repo)
+
+    updated_plugin = {**_BASE_PLUGIN_JSON, "version": "1.1.0", "description": "Demo plugin v1.1.0"}
+    (repo / "plugin.json").write_text(json.dumps(updated_plugin, indent=2) + "\n", encoding="utf-8")
+    (repo / "CHANGELOG.md").write_text(
+        "# Changelog\n\n## 1.1.0\n- Bump.\n\n## 1.0.0\n- Initial.\n",
+        encoding="utf-8",
+    )
+    (repo / "README.md").write_text("# Demo\n\nVersion 1.1.0.\n", encoding="utf-8")
+    _commit_all(repo, "chore(release): bump plugin metadata to 1.1.0")
+
+    changed = ci_router._git_changed_files(repo, "HEAD~1", "HEAD")
+    result = ci_router.select_impacted_tests(repo, changed, base_ref="HEAD~1", head_ref="HEAD")
+
+    assert result["ci_path"] == "docs_release_fast"
+    assert result["full_matrix_required"] is False
+    assert result["shard_count"] == 1
+    assert result["shard_matrix"] == _SINGLE_SHARD
+    assert result["version_only_metadata_files"] == ["plugin.json"]
+    targets = set(result["pytest_targets"])
+    for expected in _RELEASE_TARGET_TESTS:
+        assert expected in targets
+
+
+def test_pyproject_version_bump_fails_closed_when_tomllib_unavailable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Simulate Python 3.10 (no stdlib tomllib) to verify fail-closed pyproject.toml handling."""
+    monkeypatch.setattr(ci_router, "tomllib", None)
+    repo = tmp_path / "py310_release_repo"
+    _init_release_repo(repo)
+
+    updated_pyproject = _BASE_PYPROJECT.replace('version = "1.0.0"', 'version = "1.1.0"')
+    (repo / "pyproject.toml").write_text(updated_pyproject, encoding="utf-8")
+    updated_plugin = {**_BASE_PLUGIN_JSON, "version": "1.1.0"}
+    (repo / "plugin.json").write_text(json.dumps(updated_plugin, indent=2) + "\n", encoding="utf-8")
+    _commit_all(repo, "chore(release): bump to 1.1.0")
+
+    changed = ci_router._git_changed_files(repo, "HEAD~1", "HEAD")
+    result = ci_router.select_impacted_tests(repo, changed, base_ref="HEAD~1", head_ref="HEAD")
+
+    _assert_full_matrix(result)
+    assert result["fail_closed_reason"] == "unverified_metadata:pyproject.toml"
+    assert result["version_only_metadata_files"] == ["plugin.json"]
 
 
 # 3. Real git repo in tmp_path — pyproject.toml structural/dependency changes fail closed
@@ -317,6 +389,11 @@ def test_real_release_commit_7926ced_takes_single_shard_fast_path() -> None:
 
     changed = ci_router._git_changed_files(ROOT, "7926ced~1", "7926ced")
     result = ci_router.select_impacted_tests(ROOT, changed, base_ref="7926ced~1", head_ref="7926ced")
+
+    if ci_router.tomllib is None:
+        _assert_full_matrix(result)
+        assert result["version_only_metadata_files"] == ["plugin.json"]
+        return
 
     assert result["full_matrix_required"] is False
     assert result["shard_count"] == 1
@@ -580,6 +657,10 @@ def test_cli_cold_start_release_commit_7926ced_fast() -> None:
 
     assert proc.returncode == 0, proc.stderr
     data = json.loads(proc.stdout)
-    assert data["full_matrix_required"] is False
-    assert data["shard_count"] == 1
+    if ci_router.tomllib is None:
+        assert data["full_matrix_required"] is True
+        assert data["version_only_metadata_files"] == ["plugin.json"]
+    else:
+        assert data["full_matrix_required"] is False
+        assert data["shard_count"] == 1
     assert elapsed < 15.0, f"Cold CLI for 7926ced~1..7926ced took {elapsed:.3f}s (>= 15.0s)"

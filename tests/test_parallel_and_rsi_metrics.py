@@ -156,9 +156,9 @@ class TestParallelLaunchAndApplyPlan(unittest.TestCase):
             self.assertEqual(len(calls), 2)
             updated = json.loads(manifest.read_text(encoding="utf-8"))
             for conv in updated["conversations"]:
-                out_p = pathlib.Path(conv["output_dir"])
-                self.assertEqual(pathlib.Path(conv["done_sentinel"]), out_p / "DONE.json")
-                self.assertEqual(pathlib.Path(conv["deliverable_path"]), out_p / "deliverable.md")
+                out_p = pathlib.Path(conv["output_dir"]).resolve()
+                self.assertEqual(pathlib.Path(conv["done_sentinel"]).resolve(), out_p / "DONE.json")
+                self.assertEqual(pathlib.Path(conv["deliverable_path"]).resolve(), out_p / "deliverable.md")
 
     def test_cmd_launch_one_blocks_overlap_with_registry(self) -> None:
         with tempfile.TemporaryDirectory() as td:

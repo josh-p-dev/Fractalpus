@@ -49,13 +49,19 @@ def audit_budget_ledger_privacy(ctx: OrganProbeContext) -> dict[str, Any]:
             gi_text = gi_path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             gi_text = ""
+    is_installed_pkg_root = (
+        repo_root == package_root
+        and not (repo_root / ".git").exists()
+        and not (repo_root / "pyproject.toml").is_file()
+    )
     gi_missing: list[str] = []
-    if ".env" not in gi_text:
-        gi_missing.append(".env")
-    if "*.local.json" not in gi_text:
-        gi_missing.append("*.local.json")
-    if ".ops/" not in gi_text and ".ops/captures/" not in gi_text:
-        gi_missing.append(".ops/ (or .ops/captures/)")
+    if not (gi_path is None and is_installed_pkg_root):
+        if ".env" not in gi_text:
+            gi_missing.append(".env")
+        if "*.local.json" not in gi_text:
+            gi_missing.append("*.local.json")
+        if ".ops/" not in gi_text and ".ops/captures/" not in gi_text:
+            gi_missing.append(".ops/ (or .ops/captures/)")
 
     l1_verdict: str | None = None
     if bad_rails:

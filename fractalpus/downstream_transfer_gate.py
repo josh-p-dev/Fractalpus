@@ -688,11 +688,26 @@ def _check_release_workflow_windows_binaries_parity(repo_root: Path) -> dict[str
     try:
         wf_path = repo_root / ".github" / "workflows" / "release.yml"
         if not wf_path.is_file():
+            is_source_checkout = (
+                (repo_root / "pyproject.toml").is_file()
+                and (repo_root / "fractalpus" / "_build_backend.py").is_file()
+            )
+            is_site_packages = any(
+                part.lower() in {"site-packages", "dist-packages"}
+                for part in repo_root.parts
+            )
+            if is_site_packages or not is_source_checkout:
+                return _make_check(
+                    name,
+                    True,
+                    "N/A (source-repo-only check: installed wheel does not ship .github/workflows/release.yml)",
+                    {"workflow_exists": False, "skipped": True, "mode": "installed_wheel"},
+                )
             return _make_check(
                 name,
                 False,
                 f"Missing release workflow file: {wf_path}",
-                {"workflow_exists": False},
+                {"workflow_exists": False, "mode": "repo_checkout"},
             )
 
         text = wf_path.read_text(encoding="utf-8")

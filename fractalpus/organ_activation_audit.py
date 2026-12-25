@@ -310,6 +310,16 @@ def _audit_holdout_arena_shift_budgets(
 # Public API
 # ---------------------------------------------------------------------------
 
+def _resolve_default_repo_root(repo_root: Path | str | None) -> Path:
+    """Resolve target repo root: explicit ``--repo`` > repo-like ``cwd`` > package root."""
+    if repo_root is not None:
+        return Path(repo_root).resolve()
+    cwd = Path.cwd().resolve()
+    if (cwd / ".git").exists() or (cwd / ".ops").is_dir() or (cwd / "AGENTS.md").is_file():
+        return cwd
+    return _resolve_repo_root(None)
+
+
 def run_organ_activation_audit(
     repo_root: Path | str | None = None,
     *,
@@ -323,7 +333,7 @@ def run_organ_activation_audit(
     """Run the 4-level Runtime Organ-Wiring & Live-Activation Audit."""
     t0 = time.perf_counter()
     pkg_root = _package_root()
-    root = _resolve_repo_root(repo_root)
+    root = _resolve_default_repo_root(repo_root)
 
     shipped_cfg, active_cfg, _sources = _load_configs(
         root,

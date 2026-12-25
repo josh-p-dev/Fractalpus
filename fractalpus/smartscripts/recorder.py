@@ -121,6 +121,21 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
+def _parse_iso_utc(ts: str) -> datetime | None:
+    if not isinstance(ts, str) or not ts.strip():
+        return None
+    raw = ts.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
 
@@ -710,12 +725,16 @@ class TrajectoryRecorder:
         verified: bool | None = None,
         outputs: dict[str, Any] | None = None,
         abstained: bool = False,
+        total_latency_ms: float | None = None,
     ) -> RecordedTrajectory:
         if self._finished and self._trajectory is not None:
             return self._trajectory
 
         ended_utc = _utc_now_iso()
-        total_latency_ms = round((time.perf_counter() - self._start_perf) * 1000.0, 3)
+        if total_latency_ms is None:
+            computed_latency_ms = round((time.perf_counter() - self._start_perf) * 1000.0, 3)
+        else:
+            computed_latency_ms = round(max(0.0, float(total_latency_ms)), 3)
         total_tokens = sum(int(s.tokens_used) for s in self.steps)
 
         assertions = [s for s in self.steps if s.step_kind == "assertion"]
@@ -776,7 +795,7 @@ class TrajectoryRecorder:
             source_tier=self.source_tier,
             started_at_utc=self.started_at_utc,
             ended_at_utc=ended_utc,
-            total_latency_ms=total_latency_ms,
+            total_latency_ms=computed_latency_ms,
             total_tokens=total_tokens,
             timestamp_utc=ended_utc,
         )
@@ -906,7 +925,14 @@ def finish_session(
     )
     recorder.started_at_utc = data.get("started_at_utc", recorder.started_at_utc)
     recorder.steps = [RecordedStep.from_dict(s) for s in data.get("steps") or []]
-    trajectory = recorder.finish(verified=verified)
+    step_sum_ms = sum(max(0.0, float(s.latency_ms)) for s in recorder.steps)
+    wall_ms = 0.0
+    started_dt = _parse_iso_utc(str(recorder.started_at_utc or ""))
+    ended_dt = _parse_iso_utc(_utc_now_iso())
+    if started_dt is not None and ended_dt is not None:
+        wall_ms = max(0.0, (ended_dt - started_dt).total_seconds() * 1000.0)
+    total_latency_ms = round(max(wall_ms, step_sum_ms), 3)
+    trajectory = recorder.finish(verified=verified, total_latency_ms=total_latency_ms)
     session_path = _session_file_path(session_dir, session_id)
     try:
         session_path.unlink(missing_ok=True)

@@ -376,6 +376,7 @@ def _cmd_compile(args: argparse.Namespace) -> int:
                 script_path.write_text(script_result, encoding="utf-8")
 
     payload = {
+        "skill_id": manifest.skill_id,
         "manifest": manifest.to_dict(),
         "script_path": str(script_path),
     }

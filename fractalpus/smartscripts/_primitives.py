@@ -199,11 +199,11 @@ def _is_strict_number(value: Any) -> bool:
 
 
 def _resolve_dot_path(context: dict[str, Any], field_path: str) -> tuple[bool, Any]:
-    """Resolve a dot-path rooted at ``inputs.<k>`` or ``outputs.<k>``."""
+    """Resolve a dot-path rooted at ``inputs``, ``outputs``, ``inputs.<k>``, or ``outputs.<k>``."""
     if not isinstance(field_path, str) or not field_path.strip():
         return False, None
     parts = field_path.split(".")
-    if parts[0] not in {"inputs", "outputs"} or len(parts) < 2:
+    if parts[0] not in {"inputs", "outputs"}:
         return False, None
     current: Any = context
     for part in parts:

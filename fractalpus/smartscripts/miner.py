@@ -26,10 +26,12 @@ try:
 except Exception:  # pragma: no cover - fallback when _primitives is absent
     _ext_compute_behavior_freedom = None
 
+_jev_import_error: str = ""
 try:
     from scripts.jev_adapter import ask_pack as _jev_ask_pack
-except Exception:  # pragma: no cover - optional Jev integration
+except Exception as _exc:  # pragma: no cover - optional Jev integration
     _jev_ask_pack = None
+    _jev_import_error = f"{type(_exc).__name__}: {_exc}"
 
 CURSOR_FILENAME = ".miner_cursor.json"
 MOTIFS_FILENAME = "motifs.json"
@@ -231,17 +233,101 @@ def _classify_side_effect(steps: list[dict[str, Any]]) -> tuple[str, list[str]]:
     return "read_only", []
 
 
-def _label_motif(
+def _is_wal_trajectory_row(raw: dict[str, Any]) -> bool:
+    """Return True if ``raw`` looks like a ``RecordedTrajectory`` WAL row."""
+    return (
+        isinstance(raw.get("steps"), list)
+        and bool(raw.get("trajectory_id") or raw.get("workflow_name"))
+    )
+
+
+def _normalize_wal_trajectory(raw: dict[str, Any]) -> list[dict[str, Any]]:
+    """Expand a ``RecordedTrajectory`` WAL row into normalized step events."""
+    session_id = str(raw.get("trajectory_id") or UNGROUPED_SESSION)
+    workflow_name = str(raw.get("workflow_name") or "")
+    provenance = str(raw.get("provenance") or "")
+    traj_ts = str(raw.get("started_at_utc") or raw.get("timestamp_utc") or "")
+    events: list[dict[str, Any]] = []
+
+    for step in raw.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
+        step_kind = str(step.get("step_kind") or "shell").strip() or "shell"
+        if step_kind == "assertion":
+            continue
+        params = step.get("params") if isinstance(step.get("params"), dict) else {}
+        raw_argv = params.get("argv")
+        argv_template = [str(a) for a in raw_argv] if isinstance(raw_argv, list) else []
+        action = str(step.get("action") or step_kind).strip() or step_kind
+        if step_kind == "shell" and argv_template:
+            command_skeleton = " ".join(argv_template)
+            signature = command_skeleton
+        else:
+            command_skeleton = " ".join(argv_template) if argv_template else action
+            signature = action
+
+        exit_code_raw = step.get("exit_code")
+        exit_code_int: int | None
+        try:
+            exit_code_int = int(exit_code_raw) if exit_code_raw is not None else None
+        except (TypeError, ValueError):
+            exit_code_int = None
+
+        succeeded_raw = step.get("succeeded")
+        if succeeded_raw is not None:
+            is_ok = bool(succeeded_raw)
+        elif exit_code_int is not None:
+            is_ok = exit_code_int == 0
+        else:
+            is_ok = False
+
+        latency_ms = step.get("latency_ms")
+        cwd_rel = str(params.get("cwd") or "")
+        events.append(
+            {
+                "schema_version": "wal.1.0",
+                "ts_utc": str(step.get("started_at_utc") or traj_ts),
+                "event_type": step_kind,
+                "conversation_id": "",
+                "session_id": session_id,
+                "tool_name": step_kind,
+                "signature": signature,
+                "cwd_rel": cwd_rel,
+                "target_path_rel": "",
+                "argv_template": argv_template,
+                "command_skeleton": command_skeleton,
+                "exit_code": exit_code_int,
+                "duration_ms": latency_ms,
+                "latency_ms": latency_ms,
+                "status": "ok" if is_ok else "error",
+                "is_ok": is_ok,
+                "fingerprint": str(step.get("stdout_sha256") or ""),
+                "provenance": provenance,
+                "metadata": {
+                    "provenance": provenance,
+                    "workflow_name": workflow_name,
+                    "step_index": step.get("step_index"),
+                    "step_kind": step_kind,
+                },
+            }
+        )
+    return events
+
+
+def _label_motif_with_reason(
     motif_id: str,
     step_signatures: list[str],
     *,
     use_jev: bool = False,
     no_jev: bool = True,
-) -> tuple[str, str]:
-    """Return ``(label, label_source)`` using Jev if enabled, else deterministic slug."""
+) -> tuple[str, str, str]:
+    """Return ``(label, label_source, jev_fallback_reason)``."""
     det_label = _slugify("-".join(sig.split(":")[0] for sig in step_signatures[:4]))
-    if no_jev or not use_jev or _jev_ask_pack is None:
-        return det_label, "deterministic"
+    if no_jev or not use_jev:
+        return det_label, "deterministic", ""
+    if _jev_ask_pack is None:
+        reason = f"jev_adapter_unavailable: {_jev_import_error or 'ask_pack is None'}"
+        return det_label, "deterministic_fallback", reason
 
     try:
         prompt = (
@@ -261,10 +347,29 @@ def _label_motif(
             candidate = resp
         slug = _slugify(candidate)
         if slug and slug != "motif":
-            return slug, "jev"
-    except Exception:
-        pass
-    return det_label, "deterministic_fallback"
+            return slug, "jev", ""
+        if isinstance(resp, dict) and resp.get("error"):
+            return det_label, "deterministic_fallback", f"jev_error_response: {resp.get('error')}"
+        return det_label, "deterministic_fallback", f"jev_invalid_label: {candidate!r}"
+    except Exception as exc:
+        return det_label, "deterministic_fallback", f"{type(exc).__name__}: {exc}"
+
+
+def _label_motif(
+    motif_id: str,
+    step_signatures: list[str],
+    *,
+    use_jev: bool = False,
+    no_jev: bool = True,
+) -> tuple[str, str]:
+    """Return ``(label, label_source)`` using Jev if enabled, else deterministic slug."""
+    label, label_source, _reason = _label_motif_with_reason(
+        motif_id,
+        step_signatures,
+        use_jev=use_jev,
+        no_jev=no_jev,
+    )
+    return label, label_source
 
 
 def _load_motifs_store(store_dir: Path) -> dict[str, Any]:
@@ -312,8 +417,13 @@ def mine_traces(
 ) -> dict[str, Any]:
     """Incrementally mine ``cognitive_traces.jsonl`` using an atomic cursor."""
     traces_p = Path(traces_path)
-    cursor_p = Path(cursor_path) if cursor_path is not None else traces_p.parent / CURSOR_FILENAME
     store_p = Path(store_dir) if store_dir is not None else None
+    if cursor_path is not None:
+        cursor_p = Path(cursor_path)
+    elif store_p is not None:
+        cursor_p = store_p / CURSOR_FILENAME
+    else:
+        cursor_p = traces_p.parent / CURSOR_FILENAME
 
     if not traces_p.is_file():
         raise FileNotFoundError(f"Traces file not found: {traces_p}")
@@ -368,7 +478,10 @@ def mine_traces(
                 skipped_lines += 1
                 new_offset = fh.tell()
                 continue
-            events.append(_normalize_event(parsed))
+            if _is_wal_trajectory_row(parsed):
+                events.extend(_normalize_wal_trajectory(parsed))
+            else:
+                events.append(_normalize_event(parsed))
             tail_line_sha256 = _sha256_bytes(raw_line.rstrip(b"\r\n"))
             new_offset = fh.tell()
 
@@ -449,13 +562,29 @@ def mine_traces(
             )
             continue
 
-        label, label_source = _label_motif(
+        label, label_source, jev_fallback_reason = _label_motif_with_reason(
             motif_id,
             list(sig_tuple),
             use_jev=use_jev,
             no_jev=no_jev,
         )
-        motif_record = {
+        exec_provenances = sorted(
+            {
+                str(ev.get("provenance") or "")
+                for occ in occurrences
+                for ev in occ
+                if ev.get("provenance")
+            }
+        )
+        motif_provenance: dict[str, Any] = {
+            "source_traces": str(traces_p),
+            "mined_utc": _utc_now(),
+            "cursor_byte_offset": new_offset,
+            "schema_versions": sorted({ev["schema_version"] for occ in occurrences for ev in occ}),
+        }
+        if exec_provenances:
+            motif_provenance["execution_provenances"] = exec_provenances
+        motif_record: dict[str, Any] = {
             "motif_id": motif_id,
             "label": label,
             "label_source": label_source,
@@ -467,13 +596,10 @@ def mine_traces(
             "behavior_freedom": behavior_freedom,
             "side_effect_class": side_effect_class,
             "session_ids": sorted({occ[0]["session_id"] for occ in occurrences}),
-            "provenance": {
-                "source_traces": str(traces_p),
-                "mined_utc": _utc_now(),
-                "cursor_byte_offset": new_offset,
-                "schema_versions": sorted({ev["schema_version"] for occ in occurrences for ev in occ}),
-            },
+            "provenance": motif_provenance,
         }
+        if jev_fallback_reason:
+            motif_record["jev_fallback_reason"] = jev_fallback_reason
         admitted_motifs.append(motif_record)
 
     motifs_store_path: str | None = None

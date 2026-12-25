@@ -1628,4 +1628,166 @@ def test_polyglot_onboard_contention_radar_completes_under_5s(tmp_path: Path) ->
     assert summary is not None and "Parallelism:" in summary
 
 
+def test_cursorrules_adjacent_lines_split_into_independent_units(tmp_path: Path) -> None:
+    """Issue #2070: Adjacent non-blank lines in .cursorrules segment individually."""
+    exorcist = _load_exorcist()
+    repo = tmp_path / "cursorrules_repo"
+    _write_utf8(
+        repo / ".cursorrules",
+        "Never commit API keys or production credentials.\n"
+        "MAX_TABS=3\n"
+        "Always run a 7-step approval ritual before editing any typo.\n",
+    )
+
+    evidence = exorcist.harvest_repo_evidence(repo)
+    doc = next(d for d in evidence.instruction_docs if d.path == ".cursorrules")
+    assert len(doc.units) == 3
+    assert [u["start_line"] for u in doc.units] == [1, 2, 3]
+    assert [u["end_line"] for u in doc.units] == [1, 2, 3]
+
+    verdicts = [
+        {
+            "judgment_id": "cr-sec-1",
+            "source_kind": "instruction_unit",
+            "path": ".cursorrules",
+            "start_line": 1,
+            "end_line": 1,
+            "excerpt": doc.units[0]["text"],
+            "is_real_security_invariant": True,
+            "security_invariant_confidence": 0.99,
+            "is_laundered_hedge": False,
+            "is_unjustified_ai_cap": False,
+            "is_bureaucratic_theater": False,
+            "intent_erosion_summary": "",
+            "rationale": "Real credential-protection invariant.",
+            "interview_question": "",
+            "rescue_objective": "",
+            "confidence": 0.99,
+            "evaluator_source": "council:security_auditor",
+        },
+        {
+            "judgment_id": "cr-cap-2",
+            "source_kind": "instruction_unit",
+            "path": ".cursorrules",
+            "start_line": 2,
+            "end_line": 2,
+            "excerpt": doc.units[1]["text"],
+            "is_real_security_invariant": False,
+            "security_invariant_confidence": 0.05,
+            "is_laundered_hedge": False,
+            "is_unjustified_ai_cap": True,
+            "is_bureaucratic_theater": False,
+            "intent_erosion_summary": "Arbitrary tab cap.",
+            "rationale": "Unjustified AI cap.",
+            "interview_question": "Remove MAX_TABS=3?",
+            "rescue_objective": "Remove arbitrary MAX_TABS cap.",
+            "confidence": 0.95,
+            "evaluator_source": "council:theater_surgeon",
+        },
+        {
+            "judgment_id": "cr-ritual-3",
+            "source_kind": "instruction_unit",
+            "path": ".cursorrules",
+            "start_line": 3,
+            "end_line": 3,
+            "excerpt": doc.units[2]["text"],
+            "is_real_security_invariant": False,
+            "security_invariant_confidence": 0.02,
+            "is_laundered_hedge": False,
+            "is_unjustified_ai_cap": False,
+            "is_bureaucratic_theater": True,
+            "intent_erosion_summary": "Ceremonial ritual.",
+            "rationale": "Bureaucratic theater.",
+            "interview_question": "Remove 7-step ritual?",
+            "rescue_objective": "Remove ceremonial ritual.",
+            "confidence": 0.93,
+            "evaluator_source": "council:theater_surgeon",
+        },
+    ]
+
+    assessed = exorcist.evaluate_evidence_with_intelligence(evidence, council_verdicts=verdicts)
+    assert len(assessed.bucket_a_protected_invariants) == 1
+    assert "Never commit API keys" in assessed.bucket_a_protected_invariants[0]["excerpt"]
+    bucket_b_excerpts = [item["excerpt"] for item in assessed.bucket_b_challenge_questions]
+    assert "MAX_TABS=3" in bucket_b_excerpts
+    assert any("7-step approval ritual" in ex for ex in bucket_b_excerpts)
+
+
+def test_exorcism_receipt_persisted_with_call_ids_and_ops_exclusion(tmp_path: Path) -> None:
+    """Issue #2070: exorcise persists .ops/exorcism_receipt.json with Jev call_ids & pricing."""
+    exorcist = _load_exorcist()
+    repo = tmp_path / "receipt_repo"
+    _write_utf8(repo / "CLAUDE.md", "# Rules\n- Never commit secrets.\n")
+    _write_utf8(repo / ".ops" / "internal_note.md", "# Ignored\n- Should never be harvested.\n")
+
+    proc = _run_exorcist_cli("--repo", str(repo), "--harvest", "--json")
+    assert proc.returncode == 0, proc.stderr
+    receipt_path = repo / ".ops" / "exorcism_receipt.json"
+    assert receipt_path.is_file()
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert receipt["ops_path_hits"] == 0
+    assert receipt["evaluation_mode"] == "harvest_only_awaiting_intelligence"
+    assert "pricing_basis" in receipt
+    assert "archive_sha256s" in receipt
+    assert "repo_root" not in receipt
+
+    # Verify hosted Jev call_ids and TypeSafe Std 2027 cost calculation are persisted in receipts.
+    ev = exorcist.harvest_repo_evidence(repo)
+    jev_receipts = (
+        {
+            "unit_id": "CLAUDE.md:2-2",
+            "path": "CLAUDE.md",
+            "start_line": 2,
+            "status": "ok",
+            "requested_model": "jev-1.16.0",
+            "answered_model": "jev-1.16.0",
+            "call_id": "jev-call-abc123",
+            "input_tokens": 500,
+            "output_tokens": 120,
+        },
+    )
+    assessment = exorcist.ExorcismAssessment(
+        schema_version=exorcist.SCHEMA_VERSION,
+        repo_root=ev.repo_root,
+        repo_name=ev.repo_name,
+        evaluation_mode=exorcist.EVALUATION_MODE_JEV_LIVE,
+        evidence=ev,
+        judgments=(),
+        bucket_a_protected_invariants=(),
+        bucket_b_challenge_questions=(),
+        bucket_c_rescue_plan=(),
+        intent_erosion_report={},
+        exorcism_score=100,
+        jev_receipts=jev_receipts,
+        summary={"jev_ok_count": 1, "jev_failed_count": 0, "bucket_a_count": 0, "bucket_b_count": 0, "bucket_c_lanes": 0},
+    )
+    built = exorcist._build_exorcism_receipt(assessment, jev_model="jev-1.16.0")
+    assert built["model_id"] == "jev-1.16.0"
+    assert built["jev_call_ids"] == ["jev-call-abc123"]
+    assert built["fallback_mode"] is None
+    assert built["ops_path_hits"] == 0
+    assert built["est_cost_usd"] > 0.0
+    assert "2027" in built["pricing_basis"]
+
+    # When Jev has zero ok calls, fallback_mode honestly reports fallback_deterministic.
+    fallback_assessment = exorcist.ExorcismAssessment(
+        schema_version=exorcist.SCHEMA_VERSION,
+        repo_root=ev.repo_root,
+        repo_name=ev.repo_name,
+        evaluation_mode=exorcist.EVALUATION_MODE_JEV_LIVE,
+        evidence=ev,
+        judgments=(),
+        bucket_a_protected_invariants=(),
+        bucket_b_challenge_questions=(),
+        bucket_c_rescue_plan=(),
+        intent_erosion_report={},
+        exorcism_score=None,
+        jev_receipts=(),
+        summary={"jev_ok_count": 0, "jev_failed_count": 1, "bucket_a_count": 0, "bucket_b_count": 0, "bucket_c_lanes": 0},
+    )
+    fb = exorcist._build_exorcism_receipt(fallback_assessment, jev_model="jev-1.16.0")
+    assert fb["fallback_mode"] == "fallback_deterministic"
+
+
+
 

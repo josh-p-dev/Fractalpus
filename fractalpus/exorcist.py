@@ -90,6 +90,16 @@ _AGENT_INSTRUCTION_BASENAMES_LOWER: frozenset[str] = frozenset(
     }
 )
 
+_LINE_DIRECTIVE_BASENAMES_LOWER: frozenset[str] = frozenset(
+    {
+        ".cursorrules",
+        ".windsurfrules",
+        ".clinerules",
+    }
+)
+
+DEFAULT_RECEIPT_REL_PATH = ".ops/exorcism_receipt.json"
+
 _README_BASENAMES_LOWER: frozenset[str] = frozenset(
     {
         "readme.md",
@@ -865,8 +875,10 @@ def _split_markdown_sections(content: str) -> tuple[dict[str, Any], ...]:
 def _extract_doc_units(
     rel_path: str, sections: Sequence[Mapping[str, Any]]
 ) -> tuple[dict[str, Any], ...]:
-    """Harvest EVERY non-empty bullet, numbered item, fenced block, or paragraph."""
+    """Harvest EVERY non-empty bullet, numbered item, fenced block, directive line, or paragraph."""
     units: list[dict[str, Any]] = []
+    base_lower = rel_path.rsplit("/", 1)[-1].lower()
+    line_per_directive = base_lower in _LINE_DIRECTIVE_BASENAMES_LOWER
 
     def _append_unit(start_ln: int, end_ln: int, buf: list[str], heading: str) -> None:
         text = "\n".join(buf).strip()
@@ -948,6 +960,11 @@ def _extract_doc_units(
                     cur_end = line_no
                     continue
                 _flush()
+
+            if line_per_directive:
+                _flush()
+                _append_unit(line_no, line_no, [line], heading)
+                continue
 
             if not cur_buf:
                 cur_start = line_no
@@ -3488,6 +3505,152 @@ def _load_confirmed_ids_file(path_str: str) -> list[str]:
     ]
 
 
+def _count_ops_path_hits(assessment: ExorcismAssessment) -> int:
+    """Count any harvested or classified paths that live inside ``.ops/``."""
+    hits = 0
+    seen: set[str] = set()
+
+    def _check(raw_path: Any) -> None:
+        nonlocal hits
+        p = str(raw_path or "").replace("\\", "/").lstrip("./")
+        if not p:
+            return
+        if p == ".ops" or p.startswith(".ops/"):
+            if p not in seen:
+                seen.add(p)
+                hits += 1
+
+    for doc in assessment.evidence.instruction_docs:
+        _check(doc.path)
+    inv = assessment.evidence.structural_inventory
+    for group in (
+        inv.not_implemented_raises,
+        inv.empty_bodies,
+        inv.silent_except_blocks,
+        inv.hardcoded_numeric_constants,
+        inv.stub_like_return_dicts,
+        inv.test_file_ratios,
+        inv.silent_clamping_patterns,
+    ):
+        for item in group:
+            _check(item.get("path"))
+    for mod in inv.unreferenced_modules:
+        _check(mod.get("path") if isinstance(mod, Mapping) else mod)
+    for item in assessment.bucket_a_protected_invariants:
+        _check(item.get("path"))
+    for item in assessment.bucket_b_challenge_questions:
+        _check(item.get("path"))
+    return hits
+
+
+def _build_exorcism_receipt(
+    assessment: ExorcismAssessment,
+    *,
+    jev_model: str = DEFAULT_JEV_MODEL,
+    compost_result: CompostResult | None = None,
+) -> dict[str, Any]:
+    """Build a sanitized, secret-free JSON receipt for ``.ops/exorcism_receipt.json``."""
+    pricing_basis = "TypeSafe Std 2027"
+    est_cost_fn: Callable[[int, int], float] | None = None
+    try:
+        from fractalpus.budget.ledger import (
+            HOSTED_JEV_PRICING_BASIS,
+            estimate_hosted_jev_cost_usd,
+        )
+
+        pricing_basis = str(HOSTED_JEV_PRICING_BASIS)
+        est_cost_fn = estimate_hosted_jev_cost_usd
+    except ImportError:
+        est_cost_fn = None
+
+    jev_call_ids: list[str] = []
+    total_input_tokens = 0
+    total_output_tokens = 0
+    est_cost_usd = 0.0
+    answered_models: list[str] = []
+
+    for rec in assessment.jev_receipts:
+        cid = rec.get("call_id")
+        if cid:
+            jev_call_ids.append(str(cid))
+        am = rec.get("answered_model")
+        if am and str(am) not in answered_models:
+            answered_models.append(str(am))
+        in_tok = rec.get("input_tokens")
+        out_tok = rec.get("output_tokens")
+        if isinstance(in_tok, int) and in_tok > 0:
+            total_input_tokens += in_tok
+        if isinstance(out_tok, int) and out_tok > 0:
+            total_output_tokens += out_tok
+        if est_cost_fn is not None and (
+            (isinstance(in_tok, int) and in_tok > 0)
+            or (isinstance(out_tok, int) and out_tok > 0)
+        ):
+            est_cost_usd += float(
+                est_cost_fn(
+                    in_tok if isinstance(in_tok, int) and in_tok > 0 else 0,
+                    out_tok if isinstance(out_tok, int) and out_tok > 0 else 0,
+                )
+            )
+
+    summary = assessment.summary
+    jev_ok = int(summary.get("jev_ok_count", 0) or 0)
+    jev_failed = int(summary.get("jev_failed_count", 0) or 0)
+    is_jev_mode = assessment.evaluation_mode == EVALUATION_MODE_JEV_LIVE
+    fallback_mode: str | None = None
+    if is_jev_mode and jev_ok == 0:
+        fallback_mode = "fallback_deterministic"
+
+    archive_sha256s: dict[str, str] = {}
+    if compost_result is not None:
+        for entry in compost_result.archived_files:
+            orig = str(entry.get("original_path", "")).replace("\\", "/")
+            sha = str(entry.get("sha256", ""))
+            if orig and sha:
+                archive_sha256s[orig] = sha
+
+    model_id: str | None
+    if is_jev_mode:
+        model_id = answered_models[0] if answered_models else jev_model
+    else:
+        model_id = None
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "timestamp_utc": _utc_now_iso(),
+        "repo_name": assessment.repo_name,
+        "evaluation_mode": assessment.evaluation_mode,
+        "model_id": model_id,
+        "pricing_basis": pricing_basis,
+        "est_cost_usd": round(est_cost_usd, 8),
+        "total_input_tokens": total_input_tokens,
+        "total_output_tokens": total_output_tokens,
+        "jev_call_ids": jev_call_ids,
+        "jev_receipts_count": len(assessment.jev_receipts),
+        "jev_ok_count": jev_ok,
+        "jev_failed_count": jev_failed,
+        "fallback_mode": fallback_mode,
+        "ops_path_hits": _count_ops_path_hits(assessment),
+        "archive_sha256s": archive_sha256s,
+        "bucket_counts": {
+            "bucket_a": int(summary.get("bucket_a_count", 0) or 0),
+            "bucket_b": int(summary.get("bucket_b_count", 0) or 0),
+            "bucket_c_lanes": int(summary.get("bucket_c_lanes", 0) or 0),
+        },
+        "dry_run": compost_result is None or compost_result.dry_run,
+    }
+
+
+def _persist_exorcism_receipt(repo_root: Path, receipt: dict[str, Any]) -> Path:
+    receipt_path = repo_root / DEFAULT_RECEIPT_REL_PATH
+    receipt_path.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write_bytes(
+        receipt_path,
+        (json.dumps(receipt, indent=2, sort_keys=False) + "\n").encode("utf-8"),
+    )
+    return receipt_path
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for ``python -B -m fractalpus.exorcist``."""
     parser = _build_parser()
@@ -3593,7 +3756,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         compost_result=compost_result,
         modularize_plan=modularize_plan,
     )
+    receipt = _build_exorcism_receipt(
+        assessment,
+        jev_model=args.jev_model,
+        compost_result=compost_result,
+    )
+    _persist_exorcism_receipt(repo_root, receipt)
+
     payload = assessment.to_dict()
+    payload["exorcism_receipt"] = receipt
     if compost_result is not None:
         payload["compost_result"] = compost_result.to_dict()
     if modularize_plan is not None:

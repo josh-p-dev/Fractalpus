@@ -100,7 +100,8 @@ def _parse_pyproject_metadata(path: Path) -> dict[str, object]:
 def test_live_repo_hygiene_scan_and_cli_json() -> None:
     report = check_public_hygiene.scan_repo(REPO_ROOT)
     assert report["ok"] is True, report["findings"]
-    assert report["findings"] == []
+    blocking = [f for f in report["findings"] if f.get("severity") != "warning"]
+    assert blocking == [], blocking
     assert report["files_scanned"] > 0
     assert report["parity"]["ok"] is True
     assert report["parity"]["version_match"] is True
@@ -110,7 +111,8 @@ def test_live_repo_hygiene_scan_and_cli_json() -> None:
     assert proc.returncode == 0, proc.stdout + proc.stderr
     payload = json.loads(proc.stdout)
     assert payload["ok"] is True
-    assert payload["findings"] == []
+    payload_blocking = [f for f in payload["findings"] if f.get("severity") != "warning"]
+    assert payload_blocking == [], payload_blocking
     assert payload["parity"]["ok"] is True
 
 

@@ -1416,6 +1416,7 @@ _FORBIDDEN_CAPTURE_PATTERNS: tuple[str, ...] = (
     "screenshot",
     "screen_capture",
     "desktop_capture",
+    ".cul-capture.",
 )
 
 _JEV_HONESTY_SELF_EXEMPT_PATHS: frozenset[str] = frozenset({

@@ -1,7 +1,7 @@
 """Standalone hosted Jev candidate scorer for polyglot specialization routing.
 
 Pure Python 3.10+ standard library plus SSOT pricing import from
-``fractalpus.budget.ledger`` (with safe fallback constants if unavailable).
+``fractalpus.budget.ledger``.
 Zero imports from ``scripts.*`` or other ``fractalpus.specialization.*`` modules.
 """
 
@@ -10,7 +10,6 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from decimal import Decimal
 import hashlib
 import json
 import math
@@ -24,40 +23,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-try:
-    from fractalpus.budget.ledger import (
-        HOSTED_JEV_ENDPOINT,
-        HOSTED_JEV_MODEL_ID,
-        HOSTED_JEV_PRICING_BASIS,
-        TYPESAFE_STD_2027_INPUT_USD_PER_1M,
-        TYPESAFE_STD_2027_OUTPUT_USD_PER_1M,
-        estimate_hosted_jev_cost_usd,
-    )
-except ImportError:
-    HOSTED_JEV_MODEL_ID = "jev-1.16.0"
-    HOSTED_JEV_ENDPOINT = "https://api.typesafe.ai/v1/systemone"
-    HOSTED_JEV_PRICING_BASIS = "typesafe_std_2027_0.042_per_1M_in_0_out"
-    TYPESAFE_STD_2027_INPUT_USD_PER_1M = 0.042
-    TYPESAFE_STD_2027_OUTPUT_USD_PER_1M = 0.0
-
-    def estimate_hosted_jev_cost_usd(
-        input_tokens: int | None,
-        output_tokens: int | None = 0,
-        *,
-        cache_hit: bool = False,
-    ) -> float | None:
-        """Fallback hosted jev-1.16.0 cost estimate under TypeSafe Std 2027 pricing."""
-        if cache_hit:
-            return 0.0
-        if input_tokens is None and output_tokens is None:
-            return None
-        in_tok = 0 if input_tokens is None else max(0, int(input_tokens))
-        out_tok = 0 if output_tokens is None else max(0, int(output_tokens))
-        cost = (
-            Decimal(in_tok) * Decimal(str(TYPESAFE_STD_2027_INPUT_USD_PER_1M)) / Decimal("1000000")
-            + Decimal(out_tok) * Decimal(str(TYPESAFE_STD_2027_OUTPUT_USD_PER_1M)) / Decimal("1000000")
-        )
-        return round(float(cost), 10)
+from fractalpus.budget.ledger import (
+    HOSTED_JEV_ENDPOINT,
+    HOSTED_JEV_MODEL_ID,
+    HOSTED_JEV_PRICING_BASIS,
+    TYPESAFE_STD_2027_INPUT_USD_PER_1M,
+    TYPESAFE_STD_2027_OUTPUT_USD_PER_1M,
+    estimate_hosted_jev_cost_usd,
+)
 
 
 LOCAL_CONFIG_PATH = Path(".ops") / "fractalpus.local.json"

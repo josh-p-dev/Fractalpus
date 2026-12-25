@@ -3,7 +3,7 @@
 Technical reference for the two pure Python 3.10+ stdlib modules implementing Epic G-2 (`#351`, parent `#346`):
 
 - [`fractalpus/modality_router.py`](../fractalpus/modality_router.py) — deterministic-first, cost- and latency-aware modality router with structured escalation receipts.
-- [`fractalpus/skill_compiler.py`](../fractalpus/skill_compiler.py) — System-2 → System-1 WAL/workflow skill compiler and guarded executor with automatic System-2 fallback.
+- `fractalpus/skill_compiler.py` (historical/removed module reference) — System-2 → System-1 WAL/workflow skill compiler and guarded executor with automatic System-2 fallback.
 
 Both modules have **zero third-party runtime dependencies** (Python 3.10+ standard library only).
 

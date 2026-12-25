@@ -1,6 +1,7 @@
-# Jev System-1 Setup Guide
+# Jev System-1 Setup Guide (`v3.6.0`)
 
-> **Single Source of Truth** for configuring, verifying, or cleanly skipping **Jev System-1** in Fractalpus.
+> **Single Source of Truth** for configuring, verifying, or cleanly skipping **Jev System-1** in Fractalpus `v3.6.0`.
+> **Hosted-Jev Honesty:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`), strictly optional with deterministic offline parity. Only local deterministic tiers (UIA/DXGI/DOM/SmartScripts) run at `$0` local.
 
 ---
 
@@ -64,7 +65,7 @@ Confirm that `jev` reports `ready` (healthy/ready).
 ### Cleanly Skip Jev (Offline-Safe Fail-Open)
 Jev System-1 is **strictly optional** and designed for **deterministic offline-safe fail-open** behavior:
 - If `JEV_API_KEY` is not set (or you are offline / air-gapped), Jev gates cleanly skip without blocking your agents, hooks, or CI.
-- No extra flags are required—Fractalpus automatically falls back to deterministic offline heuristics (`jev.adapter_offline` and `jev.gates_offline` probes in `fractalpus/live_probes.py`), **not** a local Jev model.
+- No extra flags are required—Fractalpus automatically falls back to deterministic offline heuristics (`jev.adapter_offline` and `jev.gates_offline` probes in `fractalpus/live_probes.py`); `jev-1.16.0` is strictly a hosted HTTPS API and never runs on-device.
 
 ## Full Jeverage Receipts & Offline Parity
 

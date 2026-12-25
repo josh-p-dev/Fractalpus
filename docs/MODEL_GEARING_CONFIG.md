@@ -1,6 +1,6 @@
-# Model Gearing & Mutable Ban Configuration
+# Model Gearing & Mutable Ban Configuration (`v3.6.0`)
 
-This guide documents Fractalpus's layered configuration precedence, mutable `banned_models`, custom `gears` / `gear_state` / `gear_order`, and the offline-default `jev` block.
+This guide documents Fractalpus `v3.6.0`'s layered configuration precedence, mutable `banned_models`, custom `gears` / `gear_state` / `gear_order`, and the `jev` block.
 
 > **Zero repo edits required:** Personal and machine-local overrides live in `~/.fractalpus/config.json` (or `~/.config/fractalpus/config.json`) without modifying any repository file.
 
@@ -50,7 +50,14 @@ By default in `fractalpus.config.json` and `fractalpus/config_loader.py`, extern
 
 ## 3. Custom `gears`, `gear_state`, and `gear_order`
 
-Operators and repos can define custom gears alongside the built-in ladder (`eco`, `cruise`, `high`, `overdrive`) configured in `fractalpus.config.json` and `scripts/gear_shifting.py` (`MODEL_TIERS = ("l0", "l1", "l2", "l3", "worker", "peer_sniper")`). Default `gear_state` in `fractalpus.config.json` is `"default": "eco"`, `"min_gear": "eco"`, `"max_gear": "high"`.
+Operators and repos can define custom gears alongside the built-in ladder (`eco`, `cruise`, `high`, `overdrive`) configured in `fractalpus.config.json` and `scripts/gear_shifting.py` (`MODEL_TIERS = ("l0", "l1", "l2", "l3", "worker", "peer_sniper")`). Canonical `v3.6.0` `gear_state` defaults in `fractalpus.config.json` are `"auto_transmission": true`, `"default": "cruise"`, `"min_gear": "eco"`, `"max_gear": "overdrive"`, with `"fanout_cap": null` across **all 4 gears** (`eco`, `cruise`, `high`, `overdrive`).
+
+Canonical default model tiers in `fractalpus.config.json`:
+- `l0`: `gemini-4-neon-high`
+- `l1`: `gemini-helium-high`
+- `l2` / `l3`: `gemini-helium-medium`
+- `worker` / `subagent` / `l3_subagent`: `gemini-helium-low`
+- `peer_sniper`: `gpt-6.3-astra` (`peer_sniper_enabled: false`, opt-in only)
 
 ### Slug Rules & Rank Defaults
 
@@ -113,9 +120,17 @@ Operators and repos can define custom gears alongside the built-in ladder (`eco`
 }
 ```
 
-## 4. Offline-Default `jev` Block
+## 4. `jev` Block & Rev-32 Shift Budgets
 
-The `jev` configuration block defaults to offline/fail-open mode with all live hooks disabled:
+`jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`), strictly optional with deterministic offline parity. In `fractalpus.config.json`, `jev.enabled` is `true` with `live_hooks: { "route_model": true, "done_audit": true }` (and fails open deterministically when `JEV_API_KEY` is unset).
+
+Rev-32 `shift_budgets` defaults in `fractalpus.config.json`:
+- `yellow_steps`: `75` · `red_steps`: `100`
+- `yellow_turns`: `15` · `red_turns`: `20` (L1/L2/L3) · `by_level.L0`: `yellow_turns: 50`, `red_turns: 60`
+- `yellow_context_pct`: `0.25` · `red_context_pct`: `0.4`
+- `yellow_age_hours`: `1.0` · `red_age_hours`: `2.0`
+- `yellow_transcript_mb`: `1.0` · `red_transcript_mb`: `2.5`
+- `pcp_rotation_compactions`: `1` · `red_compactions`: `2`
 
 ```json
 {
@@ -123,19 +138,9 @@ The `jev` configuration block defaults to offline/fail-open mode with all live h
     "enabled": true,
     "model": "jev-1.16.0",
     "live_hooks": {
-      "gear_shift": false,
-      "routing": false,
-      "verify": false
-    },
-    "budget": {
-      "max_tiles_per_call": 16,
-      "max_input_bytes": 131072,
-      "timeout_s": 4.0,
-      "max_retries": 1,
-      "verify_order": true
-    },
-    "fail_open": true,
-    "allow_shared_cache": false
+      "route_model": true,
+      "done_audit": true
+    }
   }
 }
 ```

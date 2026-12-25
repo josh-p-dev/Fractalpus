@@ -1,7 +1,7 @@
 # Compiled Operational Skills (`#1352`, Epic `#368`)
 
 > Addendum II §III — *Turn Experience Into Executable Knowledge*
-> Compiled via [`fractalpus/skill_compiler.py`](../fractalpus/skill_compiler.py) (`run_skill_compiler_r1_5` & `SkillExecutor`) without modifying `skill_compiler.py`.
+> Compiled via `fractalpus/skill_compiler.py` (historical/removed module reference) (`run_skill_compiler_r1_5` & `SkillExecutor`) without modifying `skill_compiler.py`.
 
 ## Ceremonies Compiled
 

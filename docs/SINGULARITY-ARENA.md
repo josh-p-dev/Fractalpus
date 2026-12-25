@@ -197,7 +197,9 @@ python -B scripts/friction_to_pr.py \
 
 ---
 
-## 3. Real `v3.0.0` (`cf9d928`) vs `v3.1.0` (`7926ced`) Baseline Scoreboard
+## 3. Historical Baseline Scoreboard: `v3.0.0` (`cf9d928`) vs `v3.1.0` (`7926ced`)
+
+> **Historical Snapshot:** The scoreboard below records the original Wave 5 baseline run comparing `v3.0.0` vs `v3.1.0` (current Fractalpus release: `v3.6.0`).
 
 Measured against real git archive extractions of `v3.0.0` (`cf9d9289093bc719e1c7be9a9c9c7075bb195de6`) and `v3.1.0` (`7926ced76a2a51d5d0fce3d262fda9c8e3f7fdff`) in `source` isolation mode:
 

@@ -42,6 +42,7 @@ README_BADGE_RE = re.compile(
 )
 _README_MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\((?P<target>[^)\s]+)(?:\s+\"[^\"]*\")?\)")
 _README_HTML_ATTR_RE = re.compile(r'(?:href|src)="(?P<target>[^"]+)"')
+_INLINE_CODE_SPAN_RE = re.compile(r"(?<!`)(`+)(?!`)(?:.*?)(?<!`)\1(?!`)")
 _EXTERNAL_SCHEMES = ("http://", "https://", "mailto:", "tel:", "data:", "javascript:")
 WHEEL_URL_RE = re.compile(
     rf"releases/download/v(?P<tag_version>{SEMVER_RE})/fractalpus-(?P<whl_version>{SEMVER_RE})-py3-none-any\.whl"
@@ -55,7 +56,7 @@ AGENT_SETUP_HEADER_RE = re.compile(
     re.MULTILINE,
 )
 CHANGELOG_HEADING_RE = re.compile(
-    rf"^##\s+\[(?P<heading>[^\]]+)\]",
+    r"^##\s+\[(?P<heading>[^\]]+)\]",
     re.MULTILINE,
 )
 
@@ -69,6 +70,16 @@ CHECKED_FILES: tuple[str, ...] = (
 )
 LIVING_DOCS_MANIFEST_REL = "docs/LIVING_DOCS_MANIFEST.json"
 LIVING_DOCS_REMEDIATION_CMD = "python -B scripts/sync_living_docs.py --write"
+ADVISORY_SYNC_PENDING = "ADVISORY_SYNC_PENDING"
+_INT_TOKEN_RE = re.compile(r"\d+")
+_SEMVER_FINDALL_RE = re.compile(SEMVER_RE)
+_LLMS_ADDITIVE_COUNT_IDS = frozenset(
+    {
+        "top_level_cli_heading",
+        "bundled_skills_heading",
+        "live_scripts_count",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -359,6 +370,11 @@ def _check_living_docs_parity(
                 entry["hint"] = f"{raw_hint} — Run: {LIVING_DOCS_REMEDIATION_CMD}"
             else:
                 entry["hint"] = _remediation_hint(entry)
+            if isinstance(item.get("_actual_block"), str) and isinstance(
+                item.get("_expected_block"), str
+            ):
+                entry["_actual_block"] = item["_actual_block"]
+                entry["_expected_block"] = item["_expected_block"]
             ld_mismatches.append(entry)
 
     has_nonzero_without_mismatches = (
@@ -375,13 +391,44 @@ def _check_living_docs_parity(
     return ld_matches, ld_mismatches
 
 
-def _check_readme_relative_links(
+def _collect_freshness_doc_paths(repo_root: Path) -> list[str]:
+    """Return sorted unique existing repo-relative POSIX doc paths for freshness checks."""
+    paths: set[str] = set()
+    if (repo_root / "README.md").is_file():
+        paths.add("README.md")
+    docs_dir = repo_root / "docs"
+    if docs_dir.is_dir():
+        for entry in sorted(docs_dir.iterdir()):
+            if entry.is_file() and entry.suffix.lower() == ".md":
+                rel = entry.relative_to(repo_root).as_posix()
+                if not rel.startswith("docs/reports/"):
+                    paths.add(rel)
+    cul_readme = repo_root / "docs" / "cul" / "README.md"
+    if cul_readme.is_file():
+        paths.add("docs/cul/README.md")
+    return sorted(paths)
+
+
+def _strip_inline_code_spans(line: str) -> str:
+    """Remove Markdown inline code spans (single or multi-backtick) from a line."""
+    return _INLINE_CODE_SPAN_RE.sub("", line)
+
+
+def _check_doc_relative_links(
     repo_root: Path,
+    rel_path: str,
     text: str,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Verify that relative file links in README.md resolve to existing repo paths."""
+    """Verify that relative file links in a Markdown doc resolve inside repo_root."""
     matches: list[dict[str, Any]] = []
     mismatches: list[dict[str, Any]] = []
+    norm_rel = rel_path.replace("\\", "/")
+    is_readme = norm_rel == "README.md"
+    ok_label = "readme.relative_link" if is_readme else "doc.relative_link"
+    fail_label = "readme.broken_relative_link" if is_readme else "doc.broken_relative_link"
+    repo_root_resolved = repo_root.resolve()
+    base_dir = (repo_root / norm_rel).parent
+
     in_fence = False
     for line_no, raw_line in enumerate(text.splitlines(), start=1):
         stripped = raw_line.lstrip()
@@ -390,9 +437,10 @@ def _check_readme_relative_links(
             continue
         if in_fence:
             continue
+        scan_line = _strip_inline_code_spans(raw_line)
         targets: list[str] = []
         for pattern in (_README_MD_LINK_RE, _README_HTML_ATTR_RE):
-            for match in pattern.finditer(raw_line):
+            for match in pattern.finditer(scan_line):
                 targets.append(match.group("target").strip())
         for raw_target in targets:
             if not raw_target or raw_target.startswith("#"):
@@ -403,17 +451,17 @@ def _check_readme_relative_links(
             rel_part = raw_target.split("#", 1)[0].split("?", 1)[0].strip()
             if not rel_part:
                 continue
-            resolved = (repo_root / rel_part).resolve()
+            resolved = (base_dir / rel_part).resolve()
             try:
-                resolved.relative_to(repo_root.resolve())
+                resolved.relative_to(repo_root_resolved)
                 inside_repo = True
             except ValueError:
                 inside_repo = False
             if inside_repo and resolved.exists():
                 matches.append(
                     {
-                        "file": "README.md",
-                        "label": "readme.relative_link",
+                        "file": norm_rel,
+                        "label": ok_label,
                         "line": line_no,
                         "found": raw_target,
                         "expected": rel_part,
@@ -421,8 +469,8 @@ def _check_readme_relative_links(
                 )
             else:
                 entry: dict[str, Any] = {
-                    "file": "README.md",
-                    "label": "readme.broken_relative_link",
+                    "file": norm_rel,
+                    "label": fail_label,
                     "line": line_no,
                     "found": raw_target,
                     "expected": "existing repo path",
@@ -432,12 +480,179 @@ def _check_readme_relative_links(
     return matches, mismatches
 
 
+def _check_readme_relative_links(
+    repo_root: Path,
+    text: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Verify that relative file links in README.md resolve to existing repo paths."""
+    return _check_doc_relative_links(repo_root, "README.md", text)
+
+
+def _check_doc_jev_honesty(
+    repo_root: Path,
+    doc_paths: list[str],
+    *,
+    skip_files: set[str],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Scan non-manifest docs against truth-invariant patterns from ``sync_living_docs``."""
+    mismatches: list[dict[str, Any]] = []
+    norm_skip = {p.replace("\\", "/") for p in skip_files}
+    targets = [
+        p.replace("\\", "/")
+        for p in doc_paths
+        if not p.replace("\\", "/").startswith("docs/reports/")
+        and p.replace("\\", "/") not in norm_skip
+    ]
+    if not targets:
+        return [], []
+
+    try:
+        loader = _load_sibling_loader()
+        sync_mod = loader.load_sibling_module(
+            "sync_living_docs",
+            base_dir=Path(__file__).resolve().parent,
+        )
+        load_patterns = getattr(sync_mod, "load_truth_invariant_patterns", None)
+        if not callable(load_patterns):
+            return [], []
+        patterns = load_patterns(repo_root)
+    except Exception:
+        return [], []
+
+    if not patterns:
+        return [], []
+
+    for rel_path in targets:
+        file_path = repo_root / rel_path
+        if not file_path.is_file():
+            continue
+        text = file_path.read_text(encoding="utf-8")
+        for rule_id, compiled_re, reason in patterns:
+            for match in compiled_re.finditer(text):
+                entry: dict[str, Any] = {
+                    "file": rel_path,
+                    "label": f"doc.truth_invariant.{rule_id}",
+                    "line": _line_number(text, match.start()),
+                    "found": match.group(0),
+                    "expected": "no forbidden phrase",
+                }
+                base_hint = _remediation_hint(entry)
+                if reason:
+                    entry["hint"] = f"{base_hint} ({reason})"
+                else:
+                    entry["hint"] = base_hint
+                mismatches.append(entry)
+    return [], mismatches
+
+
+def _resolve_strict_mode(strict: bool | None = None) -> bool:
+    """Resolve whether strict exact living-docs parity is enforced.
+
+    Strict mode is enabled when ``strict=True`` (e.g. ``--strict``),
+    ``FRACTALPUS_STRICT_DOC_PARITY`` is truthy, or ``GITHUB_REF_TYPE == "tag"``
+    (automated tag releases).
+    """
+    if strict is not None:
+        return bool(strict)
+    env_strict = os.environ.get("FRACTALPUS_STRICT_DOC_PARITY", "").strip().lower()
+    if env_strict in {"1", "true", "yes", "on"}:
+        return True
+    return os.environ.get("GITHUB_REF_TYPE", "").strip().lower() == "tag"
+
+
+def _check_additive_line_pair(found: str, expected: str) -> tuple[bool, bool]:
+    """Validate one doc-vs-live line pair for monotonic additive capability count drift.
+
+    Returns ``(is_valid, has_increase)`` where ``is_valid`` is True iff the two lines
+    are identical or differ solely in integer capability counts with zero regressions
+    (``live < doc``) and identical SemVer tokens.
+    """
+    if found == expected:
+        return True, False
+    if (
+        not found
+        or not expected
+        or found in {"<missing>", "<EOF>"}
+        or expected in {"<missing>", "<EOF>"}
+    ):
+        return False, False
+
+    # Never relax SemVer version mismatches.
+    if _SEMVER_FINDALL_RE.findall(found) != _SEMVER_FINDALL_RE.findall(expected):
+        return False, False
+
+    # Non-numeric text must be identical; only integer capability counts may differ.
+    if _INT_TOKEN_RE.sub("\x00", found) != _INT_TOKEN_RE.sub("\x00", expected):
+        return False, False
+
+    doc_counts = [int(tok) for tok in _INT_TOKEN_RE.findall(found)]
+    live_counts = [int(tok) for tok in _INT_TOKEN_RE.findall(expected)]
+    if not doc_counts or len(doc_counts) != len(live_counts):
+        return False, False
+
+    # Fail closed on any capability count regression (live < doc).
+    if any(live < doc for doc, live in zip(doc_counts, live_counts)):
+        return False, False
+
+    return True, any(live > doc for doc, live in zip(doc_counts, live_counts))
+
+
+def _is_additive_capability_count_drift(item: dict[str, Any]) -> bool:
+    """Return True iff *item* is a monotonic additive numeric count drift.
+
+    Feature PRs that add drop-in commands/skills/roles/scripts/modules should not
+    serialize on ``README.md`` / ``docs/ARCHITECTURE.md`` / ``llms.txt`` count blocks.
+    Version mismatches, missing/malformed markers, broken links, non-numeric
+    diffs, non-capability config drifts, and capability count regressions
+    (``live < doc``) always return False.
+    """
+    label = str(item.get("label") or "")
+    parts = label.split(".")
+    if len(parts) != 3 or parts[0] != "living_doc":
+        return False
+    if parts[1] == "llms":
+        if parts[2] not in _LLMS_ADDITIVE_COUNT_IDS:
+            return False
+    elif parts[1] not in {"autogen", "version_replacement"}:
+        return False
+
+    actual_block = item.get("_actual_block")
+    expected_block = item.get("_expected_block")
+    if isinstance(actual_block, str) and isinstance(expected_block, str):
+        if not actual_block or not expected_block:
+            return False
+        actual_lines = actual_block.splitlines()
+        expected_lines = expected_block.splitlines()
+        if not actual_lines or len(actual_lines) != len(expected_lines):
+            return False
+        saw_increase = False
+        for a_line, e_line in zip(actual_lines, expected_lines):
+            valid, increased = _check_additive_line_pair(a_line, e_line)
+            if not valid:
+                return False
+            if increased:
+                saw_increase = True
+        return saw_increase
+
+    found = item.get("found")
+    expected = item.get("expected")
+    if not isinstance(found, str) or not isinstance(expected, str):
+        return False
+    if not found or not expected:
+        return False
+
+    valid, increased = _check_additive_line_pair(found, expected)
+    return valid and increased
+
+
 def check_release_parity(
     repo_root: Path,
     expected_version: str | None = None,
     strict_exit: bool = False,
+    strict: bool | None = None,
 ) -> dict[str, Any]:
     """Scan release files under *repo_root* and compare versions."""
+    strict_mode = _resolve_strict_mode(strict)
     all_findings: list[VersionFinding] = []
     missing_files: list[str] = []
 
@@ -477,19 +692,44 @@ def check_release_parity(
             entry["hint"] = _remediation_hint(entry)
             mismatches.append(entry)
 
-    readme_path = repo_root / "README.md"
-    if readme_path.is_file():
-        rl_matches, rl_mismatches = _check_readme_relative_links(
-            repo_root, readme_path.read_text(encoding="utf-8")
+    freshness_doc_paths = _collect_freshness_doc_paths(repo_root)
+    for rel_doc in freshness_doc_paths:
+        doc_path = repo_root / rel_doc
+        if not doc_path.is_file():
+            continue
+        rl_matches, rl_mismatches = _check_doc_relative_links(
+            repo_root, rel_doc, doc_path.read_text(encoding="utf-8")
         )
         matches.extend(rl_matches)
         mismatches.extend(rl_mismatches)
 
+    manifest_scanned_files: set[str] = set()
+    advisories: list[dict[str, Any]] = []
     manifest_path = repo_root / LIVING_DOCS_MANIFEST_REL
     if manifest_path.is_file() or manifest_path.is_symlink():
         ld_matches, ld_mismatches = _check_living_docs_parity(repo_root, baseline)
         matches.extend(ld_matches)
-        mismatches.extend(ld_mismatches)
+        for item in ld_matches:
+            file_val = str(item.get("file", "")).replace("\\", "/")
+            if file_val:
+                manifest_scanned_files.add(file_val)
+        for item in ld_mismatches:
+            file_val = str(item.get("file", "")).replace("\\", "/")
+            if file_val:
+                manifest_scanned_files.add(file_val)
+            is_additive = not strict_mode and _is_additive_capability_count_drift(item)
+            public_item = {k: v for k, v in item.items() if not str(k).startswith("_")}
+            if is_additive:
+                public_item["code"] = ADVISORY_SYNC_PENDING
+                advisories.append(public_item)
+            else:
+                mismatches.append(public_item)
+
+    ti_matches, ti_mismatches = _check_doc_jev_honesty(
+        repo_root, freshness_doc_paths, skip_files=manifest_scanned_files
+    )
+    matches.extend(ti_matches)
+    mismatches.extend(ti_mismatches)
 
     if baseline is None or mismatches:
         status = "mismatch"
@@ -503,16 +743,19 @@ def check_release_parity(
     return {
         "status": status,
         "exit_code": exit_code,
+        "strict": strict_mode,
         "expected_version": baseline,
         "summary": {
-            "total_checked": len(matches) + len(mismatches),
+            "total_checked": len(matches) + len(mismatches) + len(advisories),
             "matches": len(matches),
             "mismatches": len(mismatches),
+            "advisories": len(advisories),
             "missing_files": len(missing_files),
             "exit_code": exit_code,
         },
         "matches": matches,
         "mismatches": mismatches,
+        "advisories": advisories,
         "missing_files": missing_files,
     }
 
@@ -526,6 +769,13 @@ def _remediation_hint(item: dict[str, Any]) -> str:
         return "Fix invalid JSON syntax in plugin.json"
     if label == "readme.broken_relative_link":
         return f"Fix or remove broken relative link '{item.get('found', '')}' in README.md"
+    if label == "doc.broken_relative_link":
+        return f"Fix or remove broken relative link '{item.get('found', '')}' in {file_name}"
+    if label.startswith("doc.truth_invariant."):
+        return (
+            f"Replace or remove forbidden Hosted-Jev phrase '{item.get('found', '')}' "
+            f"in {file_name}"
+        )
     if label == "living_doc.manifest_error":
         return f"Fix {LIVING_DOCS_MANIFEST_REL} and run: {LIVING_DOCS_REMEDIATION_CMD}"
     if label.startswith("living_doc."):
@@ -579,6 +829,15 @@ def _format_human(result: dict[str, Any], dry_run: bool) -> str:
             )
             hint = item.get("hint") or _remediation_hint(item)
             lines.append(f"    Fix: {hint}")
+    if result.get("advisories"):
+        lines.append(f"Advisories ({len(result['advisories'])}):")
+        for item in result["advisories"]:
+            code = item.get("code", ADVISORY_SYNC_PENDING)
+            lines.append(
+                f"  WARN [{code}] {item['file']}:{item['line']} [{item['label']}] = {item['found']} (live {item['expected']})"
+            )
+            hint = item.get("hint") or _remediation_hint(item)
+            lines.append(f"    Sync later: {hint}")
     if result["missing_files"]:
         lines.append(f"Missing optional files ({len(result['missing_files'])}): {', '.join(result['missing_files'])}")
     lines.append(f"Status: {result['status']}")
@@ -626,6 +885,13 @@ def _format_markdown(result: dict[str, Any], dry_run: bool) -> str:
         for item in result["mismatches"]:
             hint = item.get("hint") or _remediation_hint(item)
             lines.append(f"- `{item['file']}:{item['line']}` — {hint}")
+    if result.get("advisories"):
+        lines.extend(["", f"#### Advisories (`{ADVISORY_SYNC_PENDING}`)"])
+        for item in result["advisories"]:
+            hint = item.get("hint") or _remediation_hint(item)
+            lines.append(
+                f"- `{item['file']}:{item['line']}` [`{item['label']}`] — {hint}"
+            )
     if result["missing_files"]:
         missing = result["missing_files"]
         formatted_missing = ", ".join(f"`{name}`" for name in missing)
@@ -674,6 +940,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Append Markdown parity summary table to PATH (default: GITHUB_STEP_SUMMARY env var; clean no-op if unset/empty).",
     )
     parser.add_argument(
+        "--strict",
+        action="store_true",
+        default=None,
+        help="Enforce 100%% exact living-docs autogen parity (auto-enabled when GITHUB_REF_TYPE=tag or FRACTALPUS_STRICT_DOC_PARITY=1).",
+    )
+    parser.add_argument(
         "--strict-exit",
         action="store_true",
         default=False,
@@ -696,6 +968,7 @@ def main(argv: list[str] | None = None) -> int:
         repo_root,
         expected_version=args.expected_version,
         strict_exit=args.strict_exit,
+        strict=args.strict,
     )
 
     if args.step_summary is not None:

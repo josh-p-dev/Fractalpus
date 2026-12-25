@@ -8,7 +8,10 @@ import re
 import subprocess
 import sys
 import time
+import types
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Iterator
 
 import pytest
 
@@ -365,4 +368,173 @@ def test_ci_workflow_slim_job_gating_and_caching() -> None:
     # 6. pip cache configured in each test/static job block
     for job_id in ("fast-gate-static", "fast-gate-tests", "full-matrix"):
         assert "cache: pip" in jobs[job_id], f"Missing cache: pip in {job_id}"
+
+
+@contextmanager
+def _preserve_incremental_ci_state() -> Iterator[None]:
+    """Snapshot and restore dynamic ``_fractalpus_inc_ci_*`` modules and file cache."""
+    prefix = "_fractalpus_inc_ci_"
+    prev_modules = {k: v for k, v in sys.modules.items() if k.startswith(prefix)}
+    cache = getattr(ci_router, "_INCREMENTAL_CI_FILE_CACHE", None)
+    prev_cache = dict(cache) if isinstance(cache, dict) else None
+    try:
+        yield
+    finally:
+        for key in [k for k in list(sys.modules) if k.startswith(prefix)]:
+            if key in prev_modules:
+                sys.modules[key] = prev_modules[key]
+            else:
+                sys.modules.pop(key, None)
+        cache_after = getattr(ci_router, "_INCREMENTAL_CI_FILE_CACHE", None)
+        if isinstance(cache_after, dict) and prev_cache is not None:
+            cache_after.clear()
+            cache_after.update(prev_cache)
+
+
+def _write_fake_incremental_ci(
+    worktree_root: Path,
+    marker: str,
+    *,
+    with_dataclass: bool = False,
+) -> Path:
+    inc_path = worktree_root / "fractalpus" / "incremental_ci.py"
+    inc_path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        "from __future__ import annotations",
+        "",
+    ]
+    if with_dataclass:
+        lines.extend(
+            [
+                "from dataclasses import dataclass",
+                "",
+                "@dataclass",
+                "class WorktreeMarker:",
+                "    label: str",
+                "    count: int = 1",
+                "",
+            ]
+        )
+    lines.extend(
+        [
+            f"MARKER = {marker!r}",
+            "",
+            "def get_marker() -> str:",
+            f"    return {marker!r}",
+            "",
+        ]
+    )
+    inc_path.write_text("\n".join(lines), encoding="utf-8")
+    return inc_path
+
+
+def test_load_incremental_ci_worktree_first_ignores_stale_sys_modules(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wt = tmp_path / "wt"
+    wt_inc = _write_fake_incremental_ci(wt, "worktree-primary-v1")
+
+    stale_mod = types.ModuleType("fractalpus.incremental_ci")
+    stale_mod.MARKER = "stale-site-packages"  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "fractalpus.incremental_ci", stale_mod)
+
+    with _preserve_incremental_ci_state():
+        loaded = ci_router._load_incremental_ci(wt)
+        assert loaded is not stale_mod
+        assert loaded.MARKER == "worktree-primary-v1"
+        assert loaded.get_marker() == "worktree-primary-v1"
+        assert loaded.__file__ is not None
+        assert Path(loaded.__file__).resolve() == wt_inc.resolve()
+        assert sys.modules["fractalpus.incremental_ci"] is stale_mod
+
+
+def test_load_incremental_ci_multi_worktree_isolation_dataclass_and_cache_invalidation(
+    tmp_path: Path,
+) -> None:
+    wt_a = tmp_path / "wt_a"
+    wt_b = tmp_path / "wt_b"
+    inc_a = _write_fake_incremental_ci(wt_a, "marker-alpha-v1", with_dataclass=True)
+    inc_b = _write_fake_incremental_ci(wt_b, "marker-beta-v1", with_dataclass=True)
+
+    with _preserve_incremental_ci_state():
+        mod_a1 = ci_router._load_incremental_ci(wt_a)
+        mod_b1 = ci_router._load_incremental_ci(wt_b)
+
+        assert mod_a1 is not mod_b1
+        assert mod_a1.MARKER == "marker-alpha-v1"
+        assert mod_b1.MARKER == "marker-beta-v1"
+        assert mod_a1.__file__ is not None
+        assert mod_b1.__file__ is not None
+        assert Path(mod_a1.__file__).resolve() == inc_a.resolve()
+        assert Path(mod_b1.__file__).resolve() == inc_b.resolve()
+
+        # Confirm dataclass evaluation succeeded with `from __future__ import annotations`.
+        inst_a = mod_a1.WorktreeMarker(label="alpha", count=2)
+        inst_b = mod_b1.WorktreeMarker(label="beta", count=3)
+        assert (inst_a.label, inst_a.count) == ("alpha", 2)
+        assert (inst_b.label, inst_b.count) == ("beta", 3)
+        assert inst_a.__class__ is not inst_b.__class__
+
+        # Unchanged worktree returns the exact cached module object.
+        mod_a2 = ci_router._load_incremental_ci(wt_a)
+        assert mod_a2 is mod_a1
+
+        # In-place edit (changing size and mtime_ns) invalidates cache and reloads cleanly.
+        prev_stat = inc_a.stat()
+        _write_fake_incremental_ci(wt_a, "marker-alpha-updated-v2", with_dataclass=True)
+        os.utime(inc_a, ns=(prev_stat.st_atime_ns, prev_stat.st_mtime_ns + 1_000_000_000))
+
+        mod_a3 = ci_router._load_incremental_ci(wt_a)
+        assert mod_a3 is not mod_a1
+        assert mod_a3.MARKER == "marker-alpha-updated-v2"
+        assert mod_a3.get_marker() == "marker-alpha-updated-v2"
+        inst_a3 = mod_a3.WorktreeMarker(label="alpha-v2", count=4)
+        assert (inst_a3.label, inst_a3.count) == ("alpha-v2", 4)
+        assert mod_b1.MARKER == "marker-beta-v1"
+
+
+def test_load_incremental_ci_downstream_falls_back_to_checkout_sibling(tmp_path: Path) -> None:
+    downstream = tmp_path / "downstream"
+    (downstream / "tests").mkdir(parents=True)
+    (downstream / "app.py").write_text("def greet() -> str:\n    return 'hi'\n", encoding="utf-8")
+    (downstream / "tests" / "test_sample.py").write_text(
+        "import app\n\ndef test_greet() -> None:\n    assert app.greet() == 'hi'\n",
+        encoding="utf-8",
+    )
+    assert not (downstream / "fractalpus" / "incremental_ci.py").exists()
+
+    expected_sibling = (ROOT / "fractalpus" / "incremental_ci.py").resolve()
+    with _preserve_incremental_ci_state():
+        loaded = ci_router._load_incremental_ci(downstream)
+        assert loaded.__file__ is not None
+        assert Path(loaded.__file__).resolve() == expected_sibling
+
+        result = ci_router.select_impacted_tests(downstream, ["app.py"])
+        assert result["full_matrix_required"] is False
+        assert "tests/test_sample.py" in result["pytest_targets"]
+
+
+def test_load_incremental_ci_downstream_falls_back_to_installed_package(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    downstream = tmp_path / "downstream"
+    downstream.mkdir(parents=True)
+    assert not (downstream / "fractalpus" / "incremental_ci.py").exists()
+
+    isolated_router = tmp_path / "isolated_scripts" / "ci_router.py"
+    assert not (isolated_router.parent.parent / "fractalpus" / "incremental_ci.py").exists()
+    monkeypatch.setattr(ci_router, "__file__", str(isolated_router))
+
+    sentinel_mod = types.ModuleType("fractalpus.incremental_ci")
+    sentinel_mod.MARKER = "installed-package-fallback"  # type: ignore[attr-defined]
+    fake_pkg = types.ModuleType("fractalpus")
+    fake_pkg.incremental_ci = sentinel_mod  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "fractalpus", fake_pkg)
+    monkeypatch.setitem(sys.modules, "fractalpus.incremental_ci", sentinel_mod)
+
+    with _preserve_incremental_ci_state():
+        loaded = ci_router._load_incremental_ci(downstream)
+        assert loaded is sentinel_mod
 

@@ -14,6 +14,7 @@ Stdlib-only helper for chief_of_staff:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -1024,21 +1025,55 @@ def _route_polyglot_changes(
     )
 
 
-def _load_incremental_ci(repo_root: Path) -> Any:
-    """Import ``fractalpus.incremental_ci`` with a file-location fallback for ``python -I``."""
+_INCREMENTAL_CI_FILE_CACHE: dict[Path, tuple[int, int, Any]] = {}
+
+
+def _load_incremental_ci_from_file(inc_path: Path) -> Any:
+    """Load ``incremental_ci.py`` directly from disk with stat-validated caching."""
+    resolved = inc_path.resolve()
+    st = resolved.stat()
+    mod_name = f"_fractalpus_inc_ci_{hashlib.sha256(str(resolved).encode('utf-8')).hexdigest()[:12]}"
+
+    cached = _INCREMENTAL_CI_FILE_CACHE.get(resolved)
+    if cached is not None:
+        cached_mtime_ns, cached_size, cached_mod = cached
+        cached_file = getattr(cached_mod, "__file__", None)
+        if (
+            cached_mtime_ns == st.st_mtime_ns
+            and cached_size == st.st_size
+            and sys.modules.get(mod_name) is cached_mod
+            and cached_file is not None
+            and Path(cached_file).resolve() == resolved
+        ):
+            return cached_mod
+
+    spec = importlib.util.spec_from_file_location(mod_name, resolved)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load incremental_ci from {resolved}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
     try:
-        from fractalpus import incremental_ci as mod  # type: ignore[import-not-found]
-        return mod
-    except ImportError:
-        inc_path = repo_root / "fractalpus" / "incremental_ci.py"
-        if not inc_path.is_file():
-            inc_path = Path(__file__).resolve().parent.parent / "fractalpus" / "incremental_ci.py"
-        spec = importlib.util.spec_from_file_location("fractalpus_incremental_ci", inc_path)
-        if spec is None or spec.loader is None:
-            raise ImportError(f"Unable to load incremental_ci from {inc_path}")
-        mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        return mod
+    except BaseException:
+        sys.modules.pop(mod_name, None)
+        _INCREMENTAL_CI_FILE_CACHE.pop(resolved, None)
+        raise
+    _INCREMENTAL_CI_FILE_CACHE[resolved] = (st.st_mtime_ns, st.st_size, mod)
+    return mod
+
+
+def _load_incremental_ci(repo_root: Path) -> Any:
+    """Load ``fractalpus.incremental_ci`` with strict worktree-first precedence."""
+    wt_path = Path(repo_root).resolve() / "fractalpus" / "incremental_ci.py"
+    if wt_path.is_file():
+        return _load_incremental_ci_from_file(wt_path)
+
+    sibling_path = Path(__file__).resolve().parent.parent / "fractalpus" / "incremental_ci.py"
+    if sibling_path.is_file():
+        return _load_incremental_ci_from_file(sibling_path)
+
+    from fractalpus import incremental_ci as mod  # type: ignore[import-not-found]
+    return mod
 
 
 def _receipt_fields_from_inc(inc_result: dict[str, Any] | None) -> dict[str, Any]:

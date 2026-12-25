@@ -138,10 +138,11 @@
     "max_parallel_l3_per_l2": null,
     "max_subagents_per_l3": null,
     "l2_direct_edit_soft_limit": 0,
-    "l2_enforce_mode": "strict"
+    "l2_enforce_mode": "strict",
+    "sniper_max_files": 20
   },
   "adaptive_topology": {
-    "sniper_max_files": 10,
+    "sniper_max_files": 20,
     "direct_l1_cos_ops": true
   },
   "planning": {

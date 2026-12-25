@@ -1100,17 +1100,18 @@ def _invoke_web_rag_runner(
     *,
     topic: str,
     urls: list[str],
-    max_tabs: int,
+    max_tabs: int | None,
     mode: str,
     jev_live: bool,
 ) -> Mapping[str, Any]:
     sig = inspect.signature(runner)
     params = sig.parameters
     accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    effective_max_tabs = None if max_tabs is None else max(1, int(max_tabs))
 
     candidate_kwargs: dict[str, Any] = {
         "urls": urls,
-        "max_concurrency": max_tabs,
+        "max_concurrency": effective_max_tabs,
         "scout_mode": mode,
         "jev_live": jev_live,
     }
@@ -1133,13 +1134,15 @@ def build_digest_report(
     topic: str,
     urls: Sequence[str],
     *,
-    max_tabs: int = 6,
+    max_tabs: int | None = None,
     mode: str = "mock",
     jev_live: bool = False,
     web_rag_runner: Callable[..., Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build a Dad-Proof multi-URL digest report backed by ``web_rag_runner`` or ``cul_web_rag``."""
     clean_urls = [str(u).strip() for u in urls if str(u).strip()]
+    effective_max_tabs = None if max_tabs is None else max(1, int(max_tabs))
+    max_tabs_label = "unbounded/live_ram_adaptive" if effective_max_tabs is None else str(effective_max_tabs)
     now_iso = _utc_now_iso()
     highlights: list[str] = []
     issues: list[dict[str, str]] = []
@@ -1179,7 +1182,7 @@ def build_digest_report(
             sources=sources,
             receipts=receipts,
             honesty_label="unit_verified",
-            metadata={"topic": topic, "urls": [], "max_tabs": max_tabs, "mode": mode, "jev_live": jev_live},
+            metadata={"topic": topic, "urls": [], "max_tabs": effective_max_tabs, "mode": mode, "jev_live": jev_live},
         )
 
     runner = web_rag_runner
@@ -1193,7 +1196,7 @@ def build_digest_report(
                 runner,
                 topic=topic,
                 urls=clean_urls,
-                max_tabs=max_tabs,
+                max_tabs=effective_max_tabs,
                 mode=mode,
                 jev_live=jev_live,
             )
@@ -1253,7 +1256,7 @@ def build_digest_report(
             if runner_summary
             else f"Digested {len(sources)} source(s) across {len(clean_urls)} URL(s) for topic {topic!r}."
         )
-        highlights.append(f"Collected {len(sources)} evidence item(s) for {topic!r} (max_tabs={max_tabs}).")
+        highlights.append(f"Collected {len(sources)} evidence item(s) for {topic!r} (max_tabs={max_tabs_label}).")
         if not receipts:
             input_sha = _sha256_text(json.dumps({"topic": topic, "urls": clean_urls}, sort_keys=True))
             receipts.append(
@@ -1304,7 +1307,7 @@ def build_digest_report(
                     "timestamp_utc": now_iso,
                 }
             )
-        highlights.append(f"Prepared {len(clean_urls)} URL(s) for topic {topic!r} (max_tabs={max_tabs}, mode={mode}).")
+        highlights.append(f"Prepared {len(clean_urls)} URL(s) for topic {topic!r} (max_tabs={max_tabs_label}, mode={mode}).")
         summary = (
             f"Prepared offline digest for topic {topic!r} across {len(clean_urls)} URL(s). "
             "No live network fetch was performed."
@@ -1322,7 +1325,7 @@ def build_digest_report(
         metadata={
             "topic": topic,
             "urls": clean_urls,
-            "max_tabs": max_tabs,
+            "max_tabs": effective_max_tabs,
             "mode": mode,
             "jev_live": jev_live,
         },

@@ -1,8 +1,8 @@
-"""Deterministic offline test suite for the 16-32 source Hyper-Parallel SOTA Research Engine.
+"""Deterministic offline test suite for the unbounded Hyper-Parallel SOTA Research Engine.
 
-Covers all 10 frozen contract areas from Issue #1800 / Epic #1771:
-1. 16 & 32 concurrent source fan-out speedup + legacy 16-tab cap preservation.
-2. Per-domain politeness semaphores preventing starvation.
+Covers all 10 frozen contract areas from Issue #1800 / Epic #1771 and Issue #1859 / Epic #1749:
+1. Zero static hard caps + explicit 64/128 concurrent source fan-out honored verbatim.
+2. Live OS RAM-adaptive scaling, runtime memory-pressure backpressure, and adaptive per-domain politeness.
 3. SSRF & robots.txt fail-closed rejection (including offline-DNS resolver forwarding).
 4. CAPTCHA / Auth HUMAN_HANDOFF_REQUIRED isolation alongside healthy siblings.
 5. Prompt-injection fencing across scout capsules, web RAG markdown, and dossiers.
@@ -76,22 +76,48 @@ def _fake_hosted_jev_ok(payload: dict[str, Any], _questions: list[dict[str, Any]
 
 
 # ---------------------------------------------------------------------------
-# 1. 16 & 32 Concurrent Source Fan-Out Speedup
+# 1. Zero Static Hard Caps + Explicit 64/128 Fan-Out Honored Verbatim
 # ---------------------------------------------------------------------------
 
 
-def test_hyper_parallel_16_and_32_fanout_speedup_and_caps() -> None:
-    assert _scout.clamp_hyper_parallel_concurrency(64) == 32
-    assert _scout.clamp_hyper_parallel_concurrency(32) == 32
+def _healthy_probe() -> dict[str, Any]:
+    return {
+        "os": "test",
+        "cpu_count": 16,
+        "total_ram_mb": 65536.0,
+        "free_ram_mb": 65536.0,
+        "probe_source": "test_injected",
+    }
+
+
+def _make_ram_probe(total_mb: float, free_mb: float, cpu_count: int = 16) -> Any:
+    def _probe() -> dict[str, Any]:
+        return {
+            "os": "test",
+            "cpu_count": cpu_count,
+            "total_ram_mb": total_mb,
+            "free_ram_mb": free_mb,
+            "probe_source": "test_injected",
+        }
+
+    return _probe
+
+
+def test_zero_static_hard_caps_and_explicit_64_128_verbatim() -> None:
+    assert _scout.HARD_CAP_TABS is None
+    assert _scout.HYPER_PARALLEL_HARD_CAP is None
+    assert _web_rag._HYPER_PARALLEL_HARD_CAP is None
+    assert _scout.clamp_hyper_parallel_concurrency(64) == 64
+    assert _scout.clamp_hyper_parallel_concurrency(128) == 128
+    assert _scout.clamp_hyper_parallel_concurrency(256) == 256
     assert _scout.clamp_hyper_parallel_concurrency(0) == 1
     assert _scout.clamp_hyper_parallel_concurrency(-5) == 1
-    # Legacy scout_urls hard cap preserved at 16
-    assert _scout.HARD_CAP_TABS == 16
-    assert _scout._clamp_max_concurrency(99) == 16
+    assert _scout._clamp_max_concurrency(99) == 99
+    assert _scout._clamp_max_concurrency(0) == 1
 
-    for n_sources, min_in_flight in ((16, 12), (32, 20)):
+    for n_sources in (64, 128):
         urls = [f"https://h{i}.example/paper-{i}" for i in range(n_sources)]
-        transport = _scout.MockScoutCDPTransport(delay_s=0.04)
+        transport = _scout.MockScoutCDPTransport(delay_s=0.03)
         res = _scout.scout_sources_hyper_parallel(
             urls,
             mode="mock",
@@ -100,6 +126,7 @@ def test_hyper_parallel_16_and_32_fanout_speedup_and_caps() -> None:
             resolver=_synthetic_resolver,
             robots_fetcher=_allow_all_robots,
             mock_transport=transport,
+            resource_probe=_healthy_probe,
             no_cache=True,
         )
         assert res["tool"] == "cul_research_scout"
@@ -109,10 +136,105 @@ def test_hyper_parallel_16_and_32_fanout_speedup_and_caps() -> None:
         assert res["urls_failed"] == 0
         assert res["urls_blocked"] == 0
         telem = res["telemetry"]
+        assert telem["max_concurrency_requested"] == n_sources
         assert telem["max_concurrency_effective"] == n_sources
-        assert telem["max_in_flight"] >= min_in_flight
-        assert telem["wall_clock_speedup_x"] >= 4.0
+        assert telem["effective_concurrency"] == n_sources
+        assert telem["admission_mode"] == "explicit_verbatim"
+        assert telem["max_in_flight"] > 32
+        assert telem["pressure_throttled"] is False
         assert telem["bridge_used"] == "mock_cdp"
+
+
+def test_live_ram_adaptive_scaling_and_telemetry() -> None:
+    live = _scout.probe_host_resources()
+    assert live["cpu_count"] >= 1
+    assert live["free_ram_mb"] is not None and live["free_ram_mb"] > 0
+    assert live["total_ram_mb"] is not None and live["total_ram_mb"] >= live["free_ram_mb"]
+
+    for mode in ("http", "cdp_live"):
+        r4 = _scout.resolve_effective_concurrency(
+            None,
+            resource_probe=_make_ram_probe(4096.0, 4096.0),
+            mode=mode,
+        )
+        r64 = _scout.resolve_effective_concurrency(
+            None,
+            resource_probe=_make_ram_probe(65536.0, 65536.0),
+            mode=mode,
+        )
+        r256 = _scout.resolve_effective_concurrency(
+            None,
+            resource_probe=_make_ram_probe(262144.0, 262144.0),
+            mode=mode,
+        )
+        assert r4["effective_concurrency"] < r64["effective_concurrency"] < r256["effective_concurrency"]
+        assert r256["effective_concurrency"] > 100
+        assert r64["admission_mode"] == "live_ram_adaptive"
+        assert r64["host_free_ram_mb"] == 65536.0
+
+    urls = [f"https://ram{i}.example/item-{i}" for i in range(8)]
+    scout_res = _scout.scout_sources_hyper_parallel(
+        urls,
+        mode="mock",
+        max_concurrency=None,
+        resolver=_synthetic_resolver,
+        robots_fetcher=_allow_all_robots,
+        mock_transport=_scout.MockScoutCDPTransport(delay_s=0.01),
+        resource_probe=_make_ram_probe(65536.0, 65536.0),
+        no_cache=True,
+    )
+    st = scout_res["telemetry"]
+    assert st["admission_mode"] == "live_ram_adaptive"
+    assert st["host_free_ram_mb"] == 65536.0
+    assert st["max_concurrency_requested"] is None
+    assert st["max_concurrency_effective"] == st["effective_concurrency"]
+
+    sota_res = _web_rag.run_sota_prior_art_research(
+        "ram adaptive research",
+        urls=urls,
+        scout_mode="mock",
+        max_concurrency=None,
+        resolver=_synthetic_resolver,
+        robots_fetcher=_allow_all_robots,
+        mock_transport=_scout.MockScoutCDPTransport(delay_s=0.01),
+        resource_probe=_make_ram_probe(65536.0, 65536.0),
+        no_cache=True,
+    )
+    sota_t = sota_res["telemetry"]
+    assert sota_t["admission_mode"] == "live_ram_adaptive"
+    assert sota_t["host_free_ram_mb"] == 65536.0
+
+
+def test_runtime_memory_pressure_backpressure_recovers_without_deadlock() -> None:
+    calls = {"n": 0}
+
+    def _stateful_probe() -> dict[str, Any]:
+        calls["n"] += 1
+        free_mb = 512.0 if calls["n"] <= 6 else 12000.0
+        return {
+            "os": "test",
+            "cpu_count": 8,
+            "total_ram_mb": 16384.0,
+            "free_ram_mb": free_mb,
+            "probe_source": "test_stateful",
+        }
+
+    urls = [f"https://p{i}.example/doc-{i}" for i in range(24)]
+    res = _scout.scout_sources_hyper_parallel(
+        urls,
+        mode="mock",
+        max_concurrency=64,
+        resolver=_synthetic_resolver,
+        robots_fetcher=_allow_all_robots,
+        mock_transport=_scout.MockScoutCDPTransport(delay_s=0.01),
+        resource_probe=_stateful_probe,
+        no_cache=True,
+    )
+    assert res["urls_succeeded"] == 24
+    telem = res["telemetry"]
+    assert telem["max_concurrency_effective"] == 64
+    assert telem["pressure_throttled"] is True
+    assert telem["pressure_events"] >= 1
 
 
 # ---------------------------------------------------------------------------
@@ -144,6 +266,114 @@ def test_per_domain_politeness_semaphore_caps_single_host_without_starvation() -
     # Unrelated domains run concurrently while arxiv.org is throttled to <= 3
     assert telem["max_in_flight"] >= 10
     assert telem["wall_clock_speedup_x"] >= 3.0
+
+
+def test_per_domain_unbounded_and_http_429_retry_after() -> None:
+    same_host_urls = [f"https://unbounded.example/p-{i}" for i in range(8)]
+    transport = _scout.MockScoutCDPTransport(delay_s=0.03)
+    res_unbounded = _scout.scout_sources_hyper_parallel(
+        same_host_urls,
+        mode="mock",
+        max_concurrency=8,
+        max_per_domain=None,
+        resolver=_synthetic_resolver,
+        robots_fetcher=_allow_all_robots,
+        mock_transport=transport,
+        resource_probe=_healthy_probe,
+        no_cache=True,
+    )
+    assert res_unbounded["urls_succeeded"] == 8
+    assert transport.host_max_in_flight.get("unbounded.example", 0) > 3
+
+    rl_urls = [f"https://ratelimit.example/p-{i}" for i in range(2)]
+
+    def _fake_http_fetcher(url: str, **_kwargs: Any) -> dict[str, Any]:
+        if url == rl_urls[0]:
+            return {
+                "url": url,
+                "final_url": url,
+                "title": "Rate Limited",
+                "text": "Too many requests",
+                "http_status": 429,
+                "headers": {"Retry-After": "0.05"},
+            }
+        return {
+            "url": url,
+            "final_url": url,
+            "title": "OK",
+            "text": "Healthy response",
+            "http_status": 200,
+            "headers": {},
+        }
+
+    res_rl = _scout.scout_sources_hyper_parallel(
+        rl_urls,
+        mode="http",
+        max_concurrency=2,
+        max_per_domain=1,
+        resolver=_synthetic_resolver,
+        robots_fetcher=_allow_all_robots,
+        http_fetcher=_fake_http_fetcher,
+        resource_probe=_healthy_probe,
+        no_cache=True,
+    )
+    assert res_rl["telemetry"]["domain_rate_limit_events"].get("ratelimit.example", 0) >= 1
+
+
+def test_router_and_r7_unbounded_concurrency_forwarding() -> None:
+    urls_64 = [f"https://r{i}.example/doc-{i}" for i in range(64)]
+
+    routed_explicit = _router.route_urls_batch(
+        urls_64,
+        max_concurrency=64,
+        resource_probe=_healthy_probe,
+    )
+    assert routed_explicit["telemetry"]["max_concurrency_effective"] == 64
+
+    routed_adaptive = _router.route_urls_batch(
+        urls_64,
+        max_concurrency=None,
+        resource_probe=_healthy_probe,
+    )
+    assert routed_adaptive["telemetry"]["admission_mode"] == "live_ram_adaptive"
+
+    capsules_48 = [
+        {
+            "url": f"https://c{i}.example/paper-{i}",
+            "title": f"Benchmark paper {i}",
+            "text_blocks": [f"Benchmark evidence item {i}."],
+        }
+        for i in range(48)
+    ]
+    scored = _router.score_capsules_with_jev_or_bm25(
+        capsules_48,
+        "benchmark evidence",
+        jev_live=True,
+        max_workers=48,
+        jev_fn=_fake_hosted_jev_ok,
+        resource_probe=_healthy_probe,
+    )
+    assert scored["telemetry"]["workers_used"] == 48
+
+    captured: list[Any] = []
+
+    def _fake_runner(*_args: Any, **kwargs: Any) -> dict[str, Any]:
+        captured.append(kwargs.get("max_concurrency"))
+        return {"evidence": [], "urls_succeeded": 0, "urls_requested": 0}
+
+    _reports.build_digest_report(
+        "unbounded test",
+        urls_64[:2],
+        max_tabs=None,
+        web_rag_runner=_fake_runner,
+    )
+    _reports.build_digest_report(
+        "unbounded test",
+        urls_64[:2],
+        max_tabs=100,
+        web_rag_runner=_fake_runner,
+    )
+    assert captured == [None, 100]
 
 
 # ---------------------------------------------------------------------------

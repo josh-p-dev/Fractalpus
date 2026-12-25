@@ -25,7 +25,6 @@ if __name__ == "__main__":
 from fractalpus.incremental_ci import (
     ALWAYS_ON_INVARIANT_TESTS,
     discover_changed_files,
-    discover_changed_files_checked,
     is_full_suite_env_enabled,
     normalize_repo_path,
     select_pre_pr_impacted_tests,
@@ -252,9 +251,23 @@ def verify_pre_pr_receipt(repo_root: Path, head_sha: str | None = None) -> dict[
     }
 
 
+def _is_ops_runtime_path(path_str: str) -> bool:
+    """Return True if path_str is under `.ops/` runtime state."""
+    norm = normalize_repo_path(path_str)
+    return norm == ".ops" or norm.startswith(".ops/")
+
+
 def collect_changed_files(repo_root: Path, base_ref: str) -> list[str]:
-    """Collect changed files from base...HEAD, staged, working-tree modified, and untracked."""
-    return discover_changed_files(repo_root, base_ref=base_ref)
+    """Collect changed files from base...HEAD, staged, working-tree modified, and untracked.
+
+    Excludes `.ops/` runtime artifacts so untracked/ephemeral `.ops/` files never trigger
+    spurious security/risk escalations.
+    """
+    return [
+        path
+        for path in discover_changed_files(repo_root, base_ref=base_ref)
+        if not _is_ops_runtime_path(path)
+    ]
 
 
 def _load_ci_router(repo_root: Path) -> Any:
@@ -313,6 +326,47 @@ def has_xdist() -> bool:
     return importlib.util.find_spec("xdist") is not None
 
 
+def compute_dynamic_pytest_workers(repo_root: Path) -> int:
+    """Compute dynamic pytest-xdist worker count from host CPU and active git worktrees.
+
+    Respects explicit ``FRACTALPUS_PYTEST_WORKERS`` when set to a valid positive integer.
+    Otherwise divides ``os.cpu_count() or 4`` by active git worktree count (floor 2) with
+    zero invented hard caps.
+    """
+    env_raw = os.environ.get("FRACTALPUS_PYTEST_WORKERS", "").strip()
+    if env_raw:
+        try:
+            parsed = int(env_raw)
+            if parsed > 0:
+                return parsed
+        except ValueError:
+            pass
+
+    active_worktree_count = 1
+    try:
+        proc = subprocess.run(
+            ["git", "worktree", "list", "--porcelain"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5.0,
+        )
+        if proc.returncode == 0:
+            count = sum(
+                1
+                for line in (proc.stdout or "").splitlines()
+                if line.startswith("worktree ")
+            )
+            if count >= 1:
+                active_worktree_count = count
+    except (OSError, subprocess.TimeoutExpired):
+        active_worktree_count = 1
+
+    cpu_count = os.cpu_count() or 4
+    return max(2, cpu_count // max(1, active_worktree_count))
+
+
 def build_fast_gate_steps(repo_root: Path, pytest_targets: list[str]) -> list[dict[str, Any]]:
     """Build the 6-step Fast gate command sequence."""
     py = sys.executable
@@ -320,7 +374,8 @@ def build_fast_gate_steps(repo_root: Path, pytest_targets: list[str]) -> list[di
     if len(targets) == 1 and (repo_root / targets[0]).is_file():
         pytest_cmd = [py, "-m", "pytest", "-q", targets[0]]
     elif has_xdist():
-        pytest_cmd = [py, "-m", "pytest", "-n", "auto", "--dist", "loadfile", "-q", *targets]
+        workers = compute_dynamic_pytest_workers(repo_root)
+        pytest_cmd = [py, "-m", "pytest", "-n", str(workers), "--dist", "loadfile", "-q", *targets]
     else:
         pytest_cmd = [py, "-m", "pytest", "-q", *targets]
 
@@ -368,7 +423,8 @@ def build_pre_pr_parity_steps(
     py = sys.executable
     targets = _merge_invariant_and_targets(repo_root, pytest_targets)
     if has_xdist() and (len(targets) > 1 or any((repo_root / t).is_dir() for t in targets)):
-        pytest_cmd = [py, "-B", "-m", "pytest", "-n", "auto", "--dist", "worksteal", "-q", *targets]
+        workers = compute_dynamic_pytest_workers(repo_root)
+        pytest_cmd = [py, "-B", "-m", "pytest", "-n", str(workers), "--dist", "worksteal", "-q", *targets]
     else:
         pytest_cmd = [py, "-B", "-m", "pytest", "-q", *targets]
 
@@ -1639,6 +1695,7 @@ def main(argv: list[str] | None = None) -> int:
         changed, base_ref_error = incremental_ci.discover_changed_files_checked(
             repo_root, resolved_base
         )
+        changed = [path for path in changed if not _is_ops_runtime_path(path)]
         select_kwargs: dict[str, Any] = {"force_all": args.all}
         if base_ref_error is not None:
             select_kwargs["base_ref_error"] = base_ref_error

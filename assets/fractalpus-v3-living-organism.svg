@@ -1,11 +1,84 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 520" role="img" aria-labelledby="org-title org-desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 520" width="1200" height="520" role="img" aria-labelledby="org-title org-desc">
   <title id="org-title">Fractalpus v3 — 5-Organ Living Organism Architecture</title>
   <desc id="org-desc">Symmetric architecture diagram showing the Central Mantle and Arms hub connected via animated bioluminescent neural axons to five cooperating organs: Living RSI Organism, MAX CUL Eyes and Hands, Full Jeverage Reflexes, Collective IQ Engine, and Honesty and Hygiene Shield.</desc>
 
   <defs>
     <style><![CDATA[
-      .org-frame { stroke: url(#org-frame-dark); stroke-width: 1.8; }
+      .org-frame { fill: url(#org-bg); stroke: url(#org-frame-dark); stroke-width: 1.8; }
       .org-rim-glow { opacity: 0.72; }
+      .org-light-rim { opacity: 0; }
+      .org-nebula { opacity: 1; }
+      .org-grid { opacity: 1; }
+      .org-spores { opacity: 0.28; }
+      .org-header-title { fill: #f8fafc; }
+      .org-header-sub { fill: #94a3b8; }
+      .org-status-badge { fill: url(#org-badge-fill); stroke: #34d399; stroke-opacity: 0.58; }
+      .org-status-ping { fill: #34d399; }
+      .org-status-dot { fill: #34d399; filter: url(#org-glow); }
+      .org-status-text { fill: #6ee7b7; }
+      .org-divider-line { stroke: url(#org-divider); }
+      .org-divider-dot { fill: #c084fc; }
+      .org-under-conduits { opacity: 0.22; }
+      .org-mantle-card { fill: url(#org-mantle-card); stroke: url(#org-mantle-border); filter: url(#org-card-shadow); }
+      .org-hub-eyebrow { fill: #67e8f9; }
+      .org-hub-title { fill: #f8fafc; }
+      .org-hub-sub { fill: #cbd5e1; }
+      .org-hub-divider { stroke: #64748b; stroke-opacity: 0.28; }
+      .org-chip-1 { fill: #1e1b4b; fill-opacity: 0.82; stroke: #a855f7; stroke-opacity: 0.58; }
+      .org-chip-1-txt { fill: #e9d5ff; }
+      .org-chip-2 { fill: #083344; fill-opacity: 0.72; stroke: #22d3ee; stroke-opacity: 0.52; }
+      .org-chip-2-txt { fill: #a5f3fc; }
+      .org-chip-3 { fill: #062c22; fill-opacity: 0.72; stroke: #34d399; stroke-opacity: 0.52; }
+      .org-chip-3-txt { fill: #a7f3d0; }
+      .org-card { fill: url(#org-card-fill); filter: url(#org-card-shadow); }
+      .org-o1-card { stroke: url(#org-o1-border); }
+      .org-o2-card { stroke: url(#org-o2-border); }
+      .org-o3-card { stroke: url(#org-o3-border); }
+      .org-o4-card { stroke: url(#org-o4-border); }
+      .org-o5-card { stroke: url(#org-o5-border); }
+      .org-card-title { fill: #f8fafc; }
+      .org-card-body { fill: #cbd5e1; }
+      .org-o1-badge { fill: #2e1065; stroke: #a855f7; }
+      .org-o1-eyebrow { fill: #c084fc; }
+      .org-o1-b1 { fill: #a855f7; }
+      .org-o1-b2 { fill: #c084fc; }
+      .org-o1-b3 { fill: #34d399; }
+      .org-o1-icon-a { stroke: #c084fc; }
+      .org-o1-icon-b { stroke: #34d399; }
+      .org-o1-icon-dot { fill: #e9d5ff; }
+      .org-o2-badge { fill: #083344; stroke: #22d3ee; }
+      .org-o2-eyebrow { fill: #67e8f9; }
+      .org-o2-b1 { fill: #22d3ee; }
+      .org-o2-b2 { fill: #38bdf8; }
+      .org-o2-b3 { fill: #67e8f9; }
+      .org-o2-icon-a { stroke: #22d3ee; }
+      .org-o2-icon-b { stroke: #67e8f9; }
+      .org-o2-iris { fill: #fbbf24; }
+      .org-o3-badge { fill: #0c2a4a; stroke: #38bdf8; }
+      .org-o3-eyebrow { fill: #7dd3fc; }
+      .org-o3-b1 { fill: #38bdf8; }
+      .org-o3-b2 { fill: #22d3ee; }
+      .org-o3-b3 { fill: #7dd3fc; }
+      .org-o3-icon-a { stroke: #38bdf8; }
+      .org-o4-badge { fill: #1e1b4b; stroke: #818cf8; }
+      .org-o4-eyebrow { fill: #a5b4fc; }
+      .org-o4-b1 { fill: #818cf8; }
+      .org-o4-b2 { fill: #a855f7; }
+      .org-o4-b3 { fill: #c084fc; }
+      .org-o4-icon-a { stroke: #818cf8; }
+      .org-o4-icon-b { stroke: #a855f7; }
+      .org-o4-dot-a { fill: #c4b5fd; }
+      .org-o4-dot-b { fill: #818cf8; }
+      .org-o4-dot-c { fill: #a855f7; }
+      .org-o5-badge { fill: #062c22; stroke: #34d399; }
+      .org-o5-eyebrow { fill: #6ee7b7; }
+      .org-o5-b1 { fill: #34d399; }
+      .org-o5-b2 { fill: #fbbf24; }
+      .org-o5-b3 { fill: #6ee7b7; }
+      .org-o5-icon-a { stroke: #34d399; }
+      .org-o5-check { stroke: #fbbf24; }
+      .org-socket-bg { fill: #0d1527; }
+      .org-footer { fill: #7c8fa8; }
       .org-sans { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; }
       .org-mono { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; }
       .axon-flow {
@@ -52,14 +125,159 @@
         50% { opacity: 0.85; }
       }
       @media (prefers-color-scheme: light) {
-        .org-frame { stroke: #1e293b; stroke-width: 2.4; }
-        .org-rim-glow { opacity: 0.22; }
-        .org-light-rim { opacity: 0.9; }
+        .org-frame { fill: url(#org-bg-light); stroke: url(#org-frame-light); stroke-width: 1.6; }
+        .org-nebula { opacity: 0.20; }
+        .org-grid { opacity: 0.55; }
+        .org-rim-glow { opacity: 0.14; }
+        .org-light-rim { stroke: #cbd5e1; opacity: 0.55; }
+        .org-spores { opacity: 0; }
+        .org-header-title { fill: #0f172a; }
+        .org-header-sub { fill: #475569; }
+        .org-status-badge { fill: url(#org-badge-fill-light); stroke: #059669; stroke-opacity: 0.65; }
+        .org-status-ping { fill: #059669; }
+        .org-status-dot { fill: #059669; filter: none; }
+        .org-status-text { fill: #047857; }
+        .org-dark-sheen { opacity: 0; }
+        .org-divider-line { stroke: url(#org-divider-light); }
+        .org-divider-dot { fill: #7c3aed; }
+        .org-under-conduits { opacity: 0.14; }
+        .org-axon-glow { opacity: 0.14; }
+        .org-mantle-aura { animation: none; opacity: 0.18; }
+        .org-mantle-card { fill: url(#org-mantle-card-light); stroke: url(#org-mantle-border-light); filter: url(#org-card-shadow-light); }
+        .org-hub-eyebrow { fill: #0e7490; }
+        .org-hub-title { fill: #0f172a; }
+        .org-hub-sub { fill: #334155; }
+        .org-hub-divider { stroke: #cbd5e1; stroke-opacity: 0.85; }
+        .org-chip-1 { fill: #f5f3ff; fill-opacity: 1; stroke: #7c3aed; stroke-opacity: 0.58; }
+        .org-chip-1-txt { fill: #6d28d9; }
+        .org-chip-2 { fill: #ecfeff; fill-opacity: 1; stroke: #0891b2; stroke-opacity: 0.58; }
+        .org-chip-2-txt { fill: #0e7490; }
+        .org-chip-3 { fill: #ecfdf5; fill-opacity: 1; stroke: #059669; stroke-opacity: 0.58; }
+        .org-chip-3-txt { fill: #047857; }
+        .org-card { fill: url(#org-card-fill-light); stroke: #cbd5e1; filter: url(#org-card-shadow-light); }
+        .org-icon-halo { opacity: 0.16; }
+        .org-card-divider { stroke: #cbd5e1; stroke-opacity: 0.78; }
+        .org-card-title { fill: #0f172a; }
+        .org-card-body { fill: #334155; }
+        .org-o1-badge { fill: #f5f3ff; stroke: #7c3aed; }
+        .org-o1-eyebrow { fill: #6d28d9; }
+        .org-o1-b1 { fill: #7c3aed; }
+        .org-o1-b2 { fill: #7c3aed; }
+        .org-o1-b3 { fill: #059669; }
+        .org-o1-icon-a { stroke: #7c3aed; }
+        .org-o1-icon-b { stroke: #059669; }
+        .org-o1-icon-dot { fill: #6d28d9; }
+        .org-o2-badge { fill: #ecfeff; stroke: #0891b2; }
+        .org-o2-eyebrow { fill: #0e7490; }
+        .org-o2-b1 { fill: #0891b2; }
+        .org-o2-b2 { fill: #0284c7; }
+        .org-o2-b3 { fill: #0891b2; }
+        .org-o2-icon-a { stroke: #0891b2; }
+        .org-o2-icon-b { stroke: #0e7490; }
+        .org-o2-iris { fill: #d97706; }
+        .org-o3-badge { fill: #f0f9ff; stroke: #0284c7; }
+        .org-o3-eyebrow { fill: #0369a1; }
+        .org-o3-b1 { fill: #0284c7; }
+        .org-o3-b2 { fill: #0891b2; }
+        .org-o3-b3 { fill: #0284c7; }
+        .org-o3-icon-a { stroke: #0284c7; }
+        .org-o4-badge { fill: #eef2ff; stroke: #4f46e5; }
+        .org-o4-eyebrow { fill: #4f46e5; }
+        .org-o4-b1 { fill: #4f46e5; }
+        .org-o4-b2 { fill: #7c3aed; }
+        .org-o4-b3 { fill: #7c3aed; }
+        .org-o4-icon-a { stroke: #4f46e5; }
+        .org-o4-icon-b { stroke: #7c3aed; }
+        .org-o4-dot-a { fill: #6d28d9; }
+        .org-o4-dot-b { fill: #4f46e5; }
+        .org-o4-dot-c { fill: #7c3aed; }
+        .org-o5-badge { fill: #ecfdf5; stroke: #059669; }
+        .org-o5-eyebrow { fill: #047857; }
+        .org-o5-b1 { fill: #059669; }
+        .org-o5-b2 { fill: #d97706; }
+        .org-o5-b3 { fill: #059669; }
+        .org-o5-icon-a { stroke: #059669; }
+        .org-o5-check { stroke: #d97706; }
+        .org-socket-halo { opacity: 0.12; }
+        .org-socket-bg { fill: #ffffff; }
+        .org-footer { fill: #475569; }
       }
       @media (prefers-color-scheme: dark) {
-        .org-frame { stroke: url(#org-frame-dark); stroke-width: 1.8; }
+        .org-frame { fill: url(#org-bg); stroke: url(#org-frame-dark); stroke-width: 1.8; }
         .org-rim-glow { opacity: 0.92; }
         .org-light-rim { opacity: 0; }
+        .org-nebula { opacity: 1; }
+        .org-grid { opacity: 1; }
+        .org-spores { opacity: 0.28; }
+        .org-header-title { fill: #f8fafc; }
+        .org-header-sub { fill: #94a3b8; }
+        .org-status-badge { fill: url(#org-badge-fill); stroke: #34d399; stroke-opacity: 0.58; }
+        .org-status-ping { fill: #34d399; }
+        .org-status-dot { fill: #34d399; filter: url(#org-glow); }
+        .org-status-text { fill: #6ee7b7; }
+        .org-divider-line { stroke: url(#org-divider); }
+        .org-divider-dot { fill: #c084fc; }
+        .org-under-conduits { opacity: 0.22; }
+        .org-mantle-card { fill: url(#org-mantle-card); stroke: url(#org-mantle-border); filter: url(#org-card-shadow); }
+        .org-hub-eyebrow { fill: #67e8f9; }
+        .org-hub-title { fill: #f8fafc; }
+        .org-hub-sub { fill: #cbd5e1; }
+        .org-hub-divider { stroke: #64748b; stroke-opacity: 0.28; }
+        .org-chip-1 { fill: #1e1b4b; fill-opacity: 0.82; stroke: #a855f7; stroke-opacity: 0.58; }
+        .org-chip-1-txt { fill: #e9d5ff; }
+        .org-chip-2 { fill: #083344; fill-opacity: 0.72; stroke: #22d3ee; stroke-opacity: 0.52; }
+        .org-chip-2-txt { fill: #a5f3fc; }
+        .org-chip-3 { fill: #062c22; fill-opacity: 0.72; stroke: #34d399; stroke-opacity: 0.52; }
+        .org-chip-3-txt { fill: #a7f3d0; }
+        .org-card { fill: url(#org-card-fill); filter: url(#org-card-shadow); }
+        .org-o1-card { stroke: url(#org-o1-border); }
+        .org-o2-card { stroke: url(#org-o2-border); }
+        .org-o3-card { stroke: url(#org-o3-border); }
+        .org-o4-card { stroke: url(#org-o4-border); }
+        .org-o5-card { stroke: url(#org-o5-border); }
+        .org-card-title { fill: #f8fafc; }
+        .org-card-body { fill: #cbd5e1; }
+        .org-o1-badge { fill: #2e1065; stroke: #a855f7; }
+        .org-o1-eyebrow { fill: #c084fc; }
+        .org-o1-b1 { fill: #a855f7; }
+        .org-o1-b2 { fill: #c084fc; }
+        .org-o1-b3 { fill: #34d399; }
+        .org-o1-icon-a { stroke: #c084fc; }
+        .org-o1-icon-b { stroke: #34d399; }
+        .org-o1-icon-dot { fill: #e9d5ff; }
+        .org-o2-badge { fill: #083344; stroke: #22d3ee; }
+        .org-o2-eyebrow { fill: #67e8f9; }
+        .org-o2-b1 { fill: #22d3ee; }
+        .org-o2-b2 { fill: #38bdf8; }
+        .org-o2-b3 { fill: #67e8f9; }
+        .org-o2-icon-a { stroke: #22d3ee; }
+        .org-o2-icon-b { stroke: #67e8f9; }
+        .org-o2-iris { fill: #fbbf24; }
+        .org-o3-badge { fill: #0c2a4a; stroke: #38bdf8; }
+        .org-o3-eyebrow { fill: #7dd3fc; }
+        .org-o3-b1 { fill: #38bdf8; }
+        .org-o3-b2 { fill: #22d3ee; }
+        .org-o3-b3 { fill: #7dd3fc; }
+        .org-o3-icon-a { stroke: #38bdf8; }
+        .org-o4-badge { fill: #1e1b4b; stroke: #818cf8; }
+        .org-o4-eyebrow { fill: #a5b4fc; }
+        .org-o4-b1 { fill: #818cf8; }
+        .org-o4-b2 { fill: #a855f7; }
+        .org-o4-b3 { fill: #c084fc; }
+        .org-o4-icon-a { stroke: #818cf8; }
+        .org-o4-icon-b { stroke: #a855f7; }
+        .org-o4-dot-a { fill: #c4b5fd; }
+        .org-o4-dot-b { fill: #818cf8; }
+        .org-o4-dot-c { fill: #a855f7; }
+        .org-o5-badge { fill: #062c22; stroke: #34d399; }
+        .org-o5-eyebrow { fill: #6ee7b7; }
+        .org-o5-b1 { fill: #34d399; }
+        .org-o5-b2 { fill: #fbbf24; }
+        .org-o5-b3 { fill: #6ee7b7; }
+        .org-o5-icon-a { stroke: #34d399; }
+        .org-o5-check { stroke: #fbbf24; }
+        .org-socket-bg { fill: #0d1527; }
+        .org-footer { fill: #7c8fa8; }
       }
       @media (prefers-reduced-motion: reduce) {
         *, *::before, *::after { animation: none !important; transition: none !important; }
@@ -262,6 +480,53 @@
       <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#020617" flood-opacity="0.58"/>
     </filter>
 
+    <!-- Light-Mode Gradients & Filters -->
+    <linearGradient id="org-bg-light" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f8fafc" stop-opacity="1"/>
+      <stop offset="48%" stop-color="#f3f6fb" stop-opacity="1"/>
+      <stop offset="100%" stop-color="#f1f5f9" stop-opacity="1"/>
+    </linearGradient>
+
+    <linearGradient id="org-frame-light" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7c3aed" stop-opacity="0.45"/>
+      <stop offset="50%" stop-color="#0891b2" stop-opacity="0.40"/>
+      <stop offset="100%" stop-color="#059669" stop-opacity="0.40"/>
+    </linearGradient>
+
+    <linearGradient id="org-divider-light" gradientUnits="userSpaceOnUse" x1="28" y1="74" x2="1172" y2="74">
+      <stop offset="0%" stop-color="#0891b2" stop-opacity="0"/>
+      <stop offset="18%" stop-color="#0284c7" stop-opacity="0.28"/>
+      <stop offset="50%" stop-color="#7c3aed" stop-opacity="0.45"/>
+      <stop offset="82%" stop-color="#059669" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#059669" stop-opacity="0"/>
+    </linearGradient>
+
+    <linearGradient id="org-card-fill-light" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#f8fafc"/>
+    </linearGradient>
+
+    <linearGradient id="org-mantle-card-light" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f5f3ff"/>
+      <stop offset="52%" stop-color="#eef2ff"/>
+      <stop offset="100%" stop-color="#ecfeff"/>
+    </linearGradient>
+
+    <linearGradient id="org-mantle-border-light" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7c3aed" stop-opacity="0.78"/>
+      <stop offset="50%" stop-color="#6366f1" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#0891b2" stop-opacity="0.78"/>
+    </linearGradient>
+
+    <linearGradient id="org-badge-fill-light" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#ecfdf5"/>
+      <stop offset="100%" stop-color="#e6fffa"/>
+    </linearGradient>
+
+    <filter id="org-card-shadow-light" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="6" stdDeviation="10" flood-color="#0f172a" flood-opacity="0.08"/>
+    </filter>
+
     <!-- Axon Path Definitions (strictly inside open gaps & corridor) -->
     <path id="org-axon-1" d="M 420 182 C 402 182, 390 172, 372 172"/>
     <path id="org-axon-2" d="M 780 182 C 798 182, 810 172, 828 172"/>
@@ -271,17 +536,17 @@
   </defs>
 
   <!-- 1. Full-Bleed Dual-Theme Opaque Canvas -->
-  <rect x="1" y="1" width="1198" height="518" rx="18" fill="url(#org-bg)" class="org-frame" stroke-width="1.8"/>
-  <rect x="2" y="2" width="1196" height="516" rx="17" fill="url(#org-bg-violet)"/>
-  <rect x="2" y="2" width="1196" height="516" rx="17" fill="url(#org-bg-cyan)"/>
-  <rect x="2" y="2" width="1196" height="516" rx="17" fill="url(#org-bg-emerald)"/>
-  <rect x="4" y="4" width="1192" height="512" rx="15" fill="url(#org-dot-grid)"/>
+  <rect x="1" y="1" width="1198" height="518" rx="18" fill="url(#org-bg)" opacity="1" fill-opacity="1" class="org-frame" stroke-width="1.8"/>
+  <rect x="2" y="2" width="1196" height="516" rx="17" fill="url(#org-bg-violet)" class="org-nebula"/>
+  <rect x="2" y="2" width="1196" height="516" rx="17" fill="url(#org-bg-cyan)" class="org-nebula"/>
+  <rect x="2" y="2" width="1196" height="516" rx="17" fill="url(#org-bg-emerald)" class="org-nebula"/>
+  <rect x="4" y="4" width="1192" height="512" rx="15" fill="url(#org-dot-grid)" class="org-grid"/>
   <!-- Inner rim highlight for depth -->
   <rect x="3" y="3" width="1194" height="514" rx="16" fill="none" stroke="url(#org-frame-dark)" stroke-width="0.9" class="org-rim-glow"/>
   <rect x="3" y="3" width="1194" height="514" rx="16" fill="none" stroke="#334155" stroke-width="1.0" class="org-light-rim"/>
 
   <!-- Subtle deep-sea bioluminescent spores in background margins -->
-  <g fill="#cffafe" opacity="0.28">
+  <g fill="#cffafe" opacity="0.28" class="org-spores">
     <circle cx="395" cy="116" r="1.1"/>
     <circle cx="404" cy="242" r="0.9" fill="#c084fc"/>
     <circle cx="805" cy="120" r="1.1" fill="#22d3ee"/>
@@ -296,23 +561,23 @@
 
   <!-- 2. Top Header Strip (y=0..74) -->
   <g>
-    <text x="32" y="34" class="org-sans" font-size="18.5" font-weight="800" fill="#f8fafc" letter-spacing="0.45">FRACTALPUS v3 · 5-ORGAN LIVING ORGANISM ARCHITECTURE</text>
-    <text x="32" y="56" class="org-sans" font-size="13" font-weight="400" fill="#94a3b8">All five organs cooperate automatically during ordinary engineering work</text>
+    <text x="32" y="34" class="org-sans org-header-title" font-size="18.5" font-weight="800" fill="#f8fafc" letter-spacing="0.45">FRACTALPUS v3 · 5-ORGAN LIVING ORGANISM ARCHITECTURE</text>
+    <text x="32" y="56" class="org-sans org-header-sub" font-size="13" font-weight="400" fill="#94a3b8">All five organs cooperate automatically during ordinary engineering work</text>
 
     <!-- Live Status Badge (x=852..1168, y=20..52, optically centered dot+text) -->
-    <rect x="852" y="20" width="316" height="32" rx="16" fill="url(#org-badge-fill)" stroke="#34d399" stroke-opacity="0.58" stroke-width="1.2"/>
-    <rect x="853" y="21" width="314" height="15" rx="15" fill="#a7f3d0" opacity="0.075"/>
-    <line x1="870" y1="21.5" x2="1150" y2="21.5" stroke="#ffffff" stroke-opacity="0.14" stroke-width="0.9"/>
-    <circle cx="888" cy="36" r="4.0" fill="#34d399" opacity="0.45" class="status-ping motion-only"/>
-    <circle cx="888" cy="36" r="3.6" fill="#34d399" filter="url(#org-glow)"/>
-    <text x="1020" y="39.8" class="org-mono" font-size="10.6" font-weight="700" fill="#6ee7b7" text-anchor="middle" letter-spacing="0.45">LIVE SELF-HOSTING · 0 MANUAL CEREMONY</text>
+    <rect x="852" y="20" width="316" height="32" rx="16" fill="url(#org-badge-fill)" stroke="#34d399" stroke-opacity="0.58" stroke-width="1.2" class="org-status-badge"/>
+    <rect x="853" y="21" width="314" height="15" rx="15" fill="#a7f3d0" opacity="0.075" class="org-dark-sheen"/>
+    <line x1="870" y1="21.5" x2="1150" y2="21.5" stroke="#ffffff" stroke-opacity="0.14" stroke-width="0.9" class="org-dark-sheen"/>
+    <circle cx="888" cy="36" r="4.0" fill="#34d399" opacity="0.45" class="org-status-ping status-ping motion-only"/>
+    <circle cx="888" cy="36" r="3.6" fill="#34d399" filter="url(#org-glow)" class="org-status-dot"/>
+    <text x="1020" y="39.8" class="org-mono org-status-text" font-size="10.6" font-weight="700" fill="#6ee7b7" text-anchor="middle" letter-spacing="0.45">LIVE SELF-HOSTING · 0 MANUAL CEREMONY</text>
 
-    <line x1="28" y1="74" x2="1172" y2="74" stroke="url(#org-divider)" stroke-width="1.3"/>
-    <circle cx="600" cy="74" r="2.2" fill="#c084fc" opacity="0.85"/>
+    <line x1="28" y1="74" x2="1172" y2="74" stroke="url(#org-divider)" stroke-width="1.3" class="org-divider-line"/>
+    <circle cx="600" cy="74" r="2.2" fill="#c084fc" opacity="0.85" class="org-divider-dot"/>
   </g>
 
   <!-- 3. Subtle Neural Fiber Under-Conduits in Open Corridor -->
-  <g fill="none" stroke-linecap="round" opacity="0.22">
+  <g fill="none" stroke-linecap="round" opacity="0.22" class="org-under-conduits">
     <path d="M 420 198 C 402 198, 390 192, 372 192" stroke="#a855f7" stroke-width="1.1"/>
     <path d="M 780 198 C 798 198, 810 192, 828 192" stroke="#22d3ee" stroke-width="1.1"/>
     <path d="M 476 266 C 476 300, 178 278, 178 332" stroke="#38bdf8" stroke-width="1.0" stroke-dasharray="3 6"/>
@@ -324,37 +589,37 @@
   <!-- 4. Animated Neural Axons (Layer 1: Soft Glow Under-Stroke, Layer 2: Flowing Dashes) -->
   <g fill="none" stroke-linecap="round">
     <!-- Axon 1: Mantle <-> Organ 1 -->
-    <use href="#org-axon-1" stroke="url(#org-axon1-grad)" stroke-width="4.4" opacity="0.22"/>
+    <use href="#org-axon-1" stroke="url(#org-axon1-grad)" stroke-width="4.4" opacity="0.22" class="org-axon-glow"/>
     <use href="#org-axon-1" stroke="url(#org-axon1-grad)" stroke-width="1.8" class="axon-flow"/>
 
     <!-- Axon 2: Mantle <-> Organ 2 -->
-    <use href="#org-axon-2" stroke="url(#org-axon2-grad)" stroke-width="4.4" opacity="0.22"/>
+    <use href="#org-axon-2" stroke="url(#org-axon2-grad)" stroke-width="4.4" opacity="0.22" class="org-axon-glow"/>
     <use href="#org-axon-2" stroke="url(#org-axon2-grad)" stroke-width="1.8" class="axon-flow-rev"/>
 
     <!-- Axon 3: Mantle <-> Organ 3 -->
-    <use href="#org-axon-3" stroke="url(#org-axon3-grad)" stroke-width="4.4" opacity="0.22"/>
+    <use href="#org-axon-3" stroke="url(#org-axon3-grad)" stroke-width="4.4" opacity="0.22" class="org-axon-glow"/>
     <use href="#org-axon-3" stroke="url(#org-axon3-grad)" stroke-width="1.8" class="axon-flow"/>
 
     <!-- Axon 4: Mantle <-> Organ 4 -->
-    <use href="#org-axon-4" stroke="url(#org-axon4-grad)" stroke-width="4.8" opacity="0.24"/>
+    <use href="#org-axon-4" stroke="url(#org-axon4-grad)" stroke-width="4.8" opacity="0.24" class="org-axon-glow"/>
     <use href="#org-axon-4" stroke="url(#org-axon4-grad)" stroke-width="2.0" class="axon-flow-slow"/>
 
     <!-- Axon 5: Mantle <-> Organ 5 -->
-    <use href="#org-axon-5" stroke="url(#org-axon5-grad)" stroke-width="4.4" opacity="0.22"/>
+    <use href="#org-axon-5" stroke="url(#org-axon5-grad)" stroke-width="4.4" opacity="0.22" class="org-axon-glow"/>
     <use href="#org-axon-5" stroke="url(#org-axon5-grad)" stroke-width="1.8" class="axon-flow-rev"/>
   </g>
 
   <!-- 5. Central Mantle & Arms Hub (x=420..780, y=102..266) -->
   <g>
     <!-- Ambient bioluminescent aura halo -->
-    <ellipse cx="600" cy="184" rx="228" ry="102" fill="url(#org-mantle-aura)" class="mantle-breathe"/>
+    <ellipse cx="600" cy="184" rx="228" ry="102" fill="url(#org-mantle-aura)" class="org-mantle-aura mantle-breathe"/>
     <!-- Subtle outer rim glow -->
-    <rect x="417" y="99" width="366" height="170" rx="18" fill="none" stroke="url(#org-mantle-border)" stroke-width="2.6" opacity="0.22" filter="url(#org-glow-soft)"/>
+    <rect x="417" y="99" width="366" height="170" rx="18" fill="none" stroke="url(#org-mantle-border)" stroke-width="2.6" opacity="0.22" filter="url(#org-glow-soft)" class="org-dark-sheen"/>
     <!-- Hero Card Body -->
-    <rect x="420" y="102" width="360" height="164" rx="15" fill="url(#org-mantle-card)" stroke="url(#org-mantle-border)" stroke-width="1.65" filter="url(#org-card-shadow)"/>
+    <rect x="420" y="102" width="360" height="164" rx="15" fill="url(#org-mantle-card)" stroke="url(#org-mantle-border)" stroke-width="1.65" filter="url(#org-card-shadow)" class="org-mantle-card"/>
     <!-- Top glass sheen -->
-    <rect x="421" y="103" width="358" height="48" rx="14" fill="#c4b5fd" opacity="0.08"/>
-    <line x1="440" y1="104" x2="760" y2="104" stroke="#ffffff" stroke-opacity="0.16" stroke-width="0.9"/>
+    <rect x="421" y="103" width="358" height="48" rx="14" fill="#c4b5fd" opacity="0.08" class="org-dark-sheen"/>
+    <line x1="440" y1="104" x2="760" y2="104" stroke="#ffffff" stroke-opacity="0.16" stroke-width="0.9" class="org-dark-sheen"/>
     <rect x="444" y="102" width="312" height="2.4" rx="1.2" fill="url(#org-mantle-border)" opacity="0.95"/>
 
     <!-- Miniature Bioluminescent Mantle Emblem (echoing logo.svg) -->
@@ -398,222 +663,222 @@
     </g>
 
     <!-- Hub Titles -->
-    <text x="510" y="130" class="org-mono" font-size="9.6" font-weight="700" fill="#67e8f9" letter-spacing="0.9">CORE COORDINATOR · LIVING BUS</text>
-    <text x="510" y="150" class="org-sans" font-size="16" font-weight="800" fill="#f8fafc" letter-spacing="0.25">CENTRAL MANTLE &amp; ARMS</text>
-    <text x="510" y="169" class="org-sans" font-size="12" font-weight="500" fill="#cbd5e1">Adaptive 4-Tier Fractal Topology</text>
+    <text x="510" y="130" class="org-mono org-hub-eyebrow" font-size="9.6" font-weight="700" fill="#67e8f9" letter-spacing="0.9">CORE COORDINATOR · LIVING BUS</text>
+    <text x="510" y="150" class="org-sans org-hub-title" font-size="16" font-weight="800" fill="#f8fafc" letter-spacing="0.25">CENTRAL MANTLE &amp; ARMS</text>
+    <text x="510" y="169" class="org-sans org-hub-sub" font-size="12" font-weight="500" fill="#cbd5e1">Adaptive 4-Tier Fractal Topology</text>
 
-    <line x1="436" y1="184" x2="764" y2="184" stroke="#64748b" stroke-opacity="0.28" stroke-width="1"/>
+    <line x1="436" y1="184" x2="764" y2="184" stroke="#64748b" stroke-opacity="0.28" stroke-width="1" class="org-hub-divider"/>
 
     <!-- Inner Chips (generous padding, zero overflow) -->
-    <rect x="436" y="194" width="328" height="25" rx="12.5" fill="#1e1b4b" fill-opacity="0.82" stroke="#a855f7" stroke-opacity="0.58" stroke-width="1.05"/>
-    <text x="600" y="210.5" class="org-mono" font-size="11.2" font-weight="700" fill="#e9d5ff" text-anchor="middle" letter-spacing="0.2">L0 → L1 → L2 → L3 → /swarm</text>
+    <rect x="436" y="194" width="328" height="25" rx="12.5" fill="#1e1b4b" fill-opacity="0.82" stroke="#a855f7" stroke-opacity="0.58" stroke-width="1.05" class="org-chip-1"/>
+    <text x="600" y="210.5" class="org-mono org-chip-1-txt" font-size="11.2" font-weight="700" fill="#e9d5ff" text-anchor="middle" letter-spacing="0.2">L0 → L1 → L2 → L3 → /swarm</text>
 
-    <rect x="436" y="227" width="160" height="24" rx="12" fill="#083344" fill-opacity="0.72" stroke="#22d3ee" stroke-opacity="0.52" stroke-width="1.0"/>
-    <text x="516" y="242.5" class="org-mono" font-size="9.6" font-weight="600" fill="#a5f3fc" text-anchor="middle">≤10-File 1-Hop Sniper</text>
+    <rect x="436" y="227" width="160" height="24" rx="12" fill="#083344" fill-opacity="0.72" stroke="#22d3ee" stroke-opacity="0.52" stroke-width="1.0" class="org-chip-2"/>
+    <text x="516" y="242.5" class="org-mono org-chip-2-txt" font-size="9.6" font-weight="600" fill="#a5f3fc" text-anchor="middle">≤10-File 1-Hop Sniper</text>
 
-    <rect x="604" y="227" width="160" height="24" rx="12" fill="#062c22" fill-opacity="0.72" stroke="#34d399" stroke-opacity="0.52" stroke-width="1.0"/>
-    <text x="684" y="242.5" class="org-mono" font-size="9.3" font-weight="600" fill="#a7f3d0" text-anchor="middle">Lossless /pcp Shift Relay</text>
+    <rect x="604" y="227" width="160" height="24" rx="12" fill="#062c22" fill-opacity="0.72" stroke="#34d399" stroke-opacity="0.52" stroke-width="1.0" class="org-chip-3"/>
+    <text x="684" y="242.5" class="org-mono org-chip-3-txt" font-size="9.3" font-weight="600" fill="#a7f3d0" text-anchor="middle">Lossless /pcp Shift Relay</text>
   </g>
 
   <!-- 6. Organ 1 — Living RSI Organism (Top-Left, x=32..372, y=96..248) -->
   <g>
-    <rect x="32" y="96" width="340" height="152" rx="14" fill="url(#org-card-fill)" stroke="url(#org-o1-border)" stroke-width="1.3" filter="url(#org-card-shadow)"/>
+    <rect x="32" y="96" width="340" height="152" rx="14" fill="url(#org-card-fill)" stroke="url(#org-o1-border)" stroke-width="1.3" filter="url(#org-card-shadow)" class="org-card org-o1-card"/>
     <rect x="52" y="96" width="300" height="2.2" rx="1.1" fill="url(#org-o1-top)" opacity="0.88"/>
-    <rect x="33" y="97" width="338" height="40" rx="13" fill="#a855f7" opacity="0.075"/>
-    <line x1="50" y1="97.8" x2="354" y2="97.8" stroke="#ffffff" stroke-opacity="0.12" stroke-width="0.8"/>
-    <circle cx="65" cy="129" r="32" fill="url(#org-icon-halo-1)"/>
+    <rect x="33" y="97" width="338" height="40" rx="13" fill="#a855f7" opacity="0.075" class="org-dark-sheen"/>
+    <line x1="50" y1="97.8" x2="354" y2="97.8" stroke="#ffffff" stroke-opacity="0.12" stroke-width="0.8" class="org-dark-sheen"/>
+    <circle cx="65" cy="129" r="32" fill="url(#org-icon-halo-1)" class="org-icon-halo"/>
 
     <!-- Icon Badge -->
-    <rect x="48" y="112" width="34" height="34" rx="10" fill="#2e1065" stroke="#a855f7" stroke-opacity="0.65" stroke-width="1.0"/>
+    <rect x="48" y="112" width="34" height="34" rx="10" fill="#2e1065" stroke="#a855f7" stroke-opacity="0.65" stroke-width="1.0" class="org-o1-badge"/>
     <g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.7" transform="translate(55, 119)">
-      <path d="M 3 10 A 7 7 0 0 1 15 5" stroke="#c084fc"/>
-      <path d="M 17 10 A 7 7 0 0 1 5 15" stroke="#34d399"/>
-      <polyline points="12.5 5 15.5 5 15.5 2" stroke="#c084fc"/>
-      <polyline points="7.5 15 4.5 15 4.5 18" stroke="#34d399"/>
-      <circle cx="10" cy="10" r="1.8" fill="#e9d5ff" stroke="none"/>
+      <path d="M 3 10 A 7 7 0 0 1 15 5" stroke="#c084fc" class="org-o1-icon-a"/>
+      <path d="M 17 10 A 7 7 0 0 1 5 15" stroke="#34d399" class="org-o1-icon-b"/>
+      <polyline points="12.5 5 15.5 5 15.5 2" stroke="#c084fc" class="org-o1-icon-a"/>
+      <polyline points="7.5 15 4.5 15 4.5 18" stroke="#34d399" class="org-o1-icon-b"/>
+      <circle cx="10" cy="10" r="1.8" fill="#e9d5ff" stroke="none" class="org-o1-icon-dot"/>
     </g>
 
-    <text x="92" y="124" class="org-mono" font-size="9.8" font-weight="700" fill="#c084fc" letter-spacing="0.85">01 · EVOLUTION</text>
-    <text x="92" y="143" class="org-sans" font-size="15.5" font-weight="700" fill="#f8fafc">Living RSI Organism</text>
+    <text x="92" y="124" class="org-mono org-o1-eyebrow" font-size="9.8" font-weight="700" fill="#c084fc" letter-spacing="0.85">01 · EVOLUTION</text>
+    <text x="92" y="143" class="org-sans org-card-title" font-size="15.5" font-weight="700" fill="#f8fafc">Living RSI Organism</text>
 
-    <line x1="48" y1="158" x2="356" y2="158" stroke="#a855f7" stroke-opacity="0.22" stroke-width="1"/>
+    <line x1="48" y1="158" x2="356" y2="158" stroke="#a855f7" stroke-opacity="0.22" stroke-width="1" class="org-card-divider"/>
 
-    <g class="org-sans" font-size="12" fill="#cbd5e1">
-      <circle cx="55" cy="177" r="2.6" fill="#a855f7"/>
+    <g class="org-sans org-card-body" font-size="12" fill="#cbd5e1">
+      <circle cx="55" cy="177" r="2.6" fill="#a855f7" class="org-o1-b1"/>
       <text x="66" y="181">Causal Graveyard v2 (NC-RSI-1)</text>
-      <circle cx="55" cy="201" r="2.6" fill="#c084fc"/>
+      <circle cx="55" cy="201" r="2.6" fill="#c084fc" class="org-o1-b2"/>
       <text x="66" y="205">Self-Healing SmartScripts JIT + GEPA</text>
-      <circle cx="55" cy="225" r="2.6" fill="#34d399"/>
+      <circle cx="55" cy="225" r="2.6" fill="#34d399" class="org-o1-b3"/>
       <text x="66" y="229">32/32 Immutable Rails (exit 3)</text>
     </g>
   </g>
 
   <!-- 7. Organ 2 — MAX CUL · Eyes & Hands (Top-Right, x=828..1168, y=96..248) -->
   <g>
-    <rect x="828" y="96" width="340" height="152" rx="14" fill="url(#org-card-fill)" stroke="url(#org-o2-border)" stroke-width="1.3" filter="url(#org-card-shadow)"/>
+    <rect x="828" y="96" width="340" height="152" rx="14" fill="url(#org-card-fill)" stroke="url(#org-o2-border)" stroke-width="1.3" filter="url(#org-card-shadow)" class="org-card org-o2-card"/>
     <rect x="848" y="96" width="300" height="2.2" rx="1.1" fill="#22d3ee" opacity="0.88"/>
-    <rect x="829" y="97" width="338" height="40" rx="13" fill="#22d3ee" opacity="0.075"/>
-    <line x1="846" y1="97.8" x2="1150" y2="97.8" stroke="#ffffff" stroke-opacity="0.12" stroke-width="0.8"/>
-    <circle cx="861" cy="129" r="32" fill="url(#org-icon-halo-2)"/>
+    <rect x="829" y="97" width="338" height="40" rx="13" fill="#22d3ee" opacity="0.075" class="org-dark-sheen"/>
+    <line x1="846" y1="97.8" x2="1150" y2="97.8" stroke="#ffffff" stroke-opacity="0.12" stroke-width="0.8" class="org-dark-sheen"/>
+    <circle cx="861" cy="129" r="32" fill="url(#org-icon-halo-2)" class="org-icon-halo"/>
 
     <!-- Icon Badge -->
-    <rect x="844" y="112" width="34" height="34" rx="10" fill="#083344" stroke="#22d3ee" stroke-opacity="0.65" stroke-width="1.0"/>
+    <rect x="844" y="112" width="34" height="34" rx="10" fill="#083344" stroke="#22d3ee" stroke-opacity="0.65" stroke-width="1.0" class="org-o2-badge"/>
     <g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" transform="translate(851, 119)">
-      <path d="M 1.5 10 C 4.5 5, 15.5 5, 18.5 10 C 15.5 15, 4.5 15, 1.5 10 Z" stroke="#22d3ee"/>
-      <circle cx="10" cy="10" r="3" stroke="#67e8f9"/>
-      <circle cx="10" cy="10" r="1.2" fill="#fbbf24" stroke="none"/>
+      <path d="M 1.5 10 C 4.5 5, 15.5 5, 18.5 10 C 15.5 15, 4.5 15, 1.5 10 Z" stroke="#22d3ee" class="org-o2-icon-a"/>
+      <circle cx="10" cy="10" r="3" stroke="#67e8f9" class="org-o2-icon-b"/>
+      <circle cx="10" cy="10" r="1.2" fill="#fbbf24" stroke="none" class="org-o2-iris"/>
     </g>
 
-    <text x="888" y="124" class="org-mono" font-size="9.8" font-weight="700" fill="#67e8f9" letter-spacing="0.85">02 · SENSORY &amp; ACTUATION</text>
-    <text x="888" y="143" class="org-sans" font-size="15.5" font-weight="700" fill="#f8fafc">MAX CUL · Eyes &amp; Hands</text>
+    <text x="888" y="124" class="org-mono org-o2-eyebrow" font-size="9.8" font-weight="700" fill="#67e8f9" letter-spacing="0.85">02 · SENSORY &amp; ACTUATION</text>
+    <text x="888" y="143" class="org-sans org-card-title" font-size="15.5" font-weight="700" fill="#f8fafc">MAX CUL · Eyes &amp; Hands</text>
 
-    <line x1="844" y1="158" x2="1152" y2="158" stroke="#22d3ee" stroke-opacity="0.22" stroke-width="1"/>
+    <line x1="844" y1="158" x2="1152" y2="158" stroke="#22d3ee" stroke-opacity="0.22" stroke-width="1" class="org-card-divider"/>
 
-    <g class="org-sans" font-size="12" fill="#cbd5e1">
-      <circle cx="851" cy="177" r="2.6" fill="#22d3ee"/>
+    <g class="org-sans org-card-body" font-size="12" fill="#cbd5e1">
+      <circle cx="851" cy="177" r="2.6" fill="#22d3ee" class="org-o2-b1"/>
       <text x="862" y="181">Rust DXGI + Multi-Tab Browser QA</text>
-      <circle cx="851" cy="201" r="2.6" fill="#38bdf8"/>
+      <circle cx="851" cy="201" r="2.6" fill="#38bdf8" class="org-o2-b2"/>
       <text x="862" y="205">$0 Tier 0→1→2 → Tier 3 Vision</text>
-      <circle cx="851" cy="225" r="2.6" fill="#67e8f9"/>
+      <circle cx="851" cy="225" r="2.6" fill="#67e8f9" class="org-o2-b3"/>
       <text x="862" y="229">Owned-Window Policy &amp; Kill-Switch</text>
     </g>
   </g>
 
   <!-- 8. Organ 3 — Full Jeverage · Reflexes (Bottom-Left, x=32..392, y=332..486) -->
   <g>
-    <rect x="32" y="332" width="360" height="154" rx="14" fill="url(#org-card-fill)" stroke="url(#org-o3-border)" stroke-width="1.3" filter="url(#org-card-shadow)"/>
+    <rect x="32" y="332" width="360" height="154" rx="14" fill="url(#org-card-fill)" stroke="url(#org-o3-border)" stroke-width="1.3" filter="url(#org-card-shadow)" class="org-card org-o3-card"/>
     <rect x="52" y="332" width="320" height="2.2" rx="1.1" fill="#38bdf8" opacity="0.88"/>
-    <rect x="33" y="333" width="358" height="40" rx="13" fill="#38bdf8" opacity="0.075"/>
-    <line x1="50" y1="333.8" x2="374" y2="333.8" stroke="#ffffff" stroke-opacity="0.12" stroke-width="0.8"/>
-    <circle cx="65" cy="365" r="32" fill="url(#org-icon-halo-3)"/>
+    <rect x="33" y="333" width="358" height="40" rx="13" fill="#38bdf8" opacity="0.075" class="org-dark-sheen"/>
+    <line x1="50" y1="333.8" x2="374" y2="333.8" stroke="#ffffff" stroke-opacity="0.12" stroke-width="0.8" class="org-dark-sheen"/>
+    <circle cx="65" cy="365" r="32" fill="url(#org-icon-halo-3)" class="org-icon-halo"/>
 
     <!-- Icon Badge -->
-    <rect x="48" y="348" width="34" height="34" rx="10" fill="#0c2a4a" stroke="#38bdf8" stroke-opacity="0.65" stroke-width="1.0"/>
+    <rect x="48" y="348" width="34" height="34" rx="10" fill="#0c2a4a" stroke="#38bdf8" stroke-opacity="0.65" stroke-width="1.0" class="org-o3-badge"/>
     <g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.7" transform="translate(55, 355)">
-      <polygon points="11.5 1.5 3.5 11 10 11 8.5 18.5 16.5 9 10 9 11.5 1.5" stroke="#38bdf8" fill="#22d3ee" fill-opacity="0.18"/>
+      <polygon points="11.5 1.5 3.5 11 10 11 8.5 18.5 16.5 9 10 9 11.5 1.5" stroke="#38bdf8" fill="#22d3ee" fill-opacity="0.18" class="org-o3-icon-a"/>
     </g>
 
-    <text x="92" y="360" class="org-mono" font-size="9.8" font-weight="700" fill="#7dd3fc" letter-spacing="0.85">03 · SYSTEM-1 REFLEX</text>
-    <text x="92" y="379" class="org-sans" font-size="15.5" font-weight="700" fill="#f8fafc">Full Jeverage · Reflexes</text>
+    <text x="92" y="360" class="org-mono org-o3-eyebrow" font-size="9.8" font-weight="700" fill="#7dd3fc" letter-spacing="0.85">03 · SYSTEM-1 REFLEX</text>
+    <text x="92" y="379" class="org-sans org-card-title" font-size="15.5" font-weight="700" fill="#f8fafc">Full Jeverage · Reflexes</text>
 
-    <line x1="48" y1="394" x2="376" y2="394" stroke="#38bdf8" stroke-opacity="0.22" stroke-width="1"/>
+    <line x1="48" y1="394" x2="376" y2="394" stroke="#38bdf8" stroke-opacity="0.22" stroke-width="1" class="org-card-divider"/>
 
-    <g class="org-sans" font-size="12" fill="#cbd5e1">
-      <circle cx="55" cy="413" r="2.6" fill="#38bdf8"/>
+    <g class="org-sans org-card-body" font-size="12" fill="#cbd5e1">
+      <circle cx="55" cy="413" r="2.6" fill="#38bdf8" class="org-o3-b1"/>
       <text x="66" y="417">Sub-200ms jev-1.16.0 Text+Vision</text>
-      <circle cx="55" cy="437" r="2.6" fill="#22d3ee"/>
+      <circle cx="55" cy="437" r="2.6" fill="#22d3ee" class="org-o3-b2"/>
       <text x="66" y="441">System-1 Pyramid Gates &amp; Triage</text>
-      <circle cx="55" cy="461" r="2.6" fill="#7dd3fc"/>
+      <circle cx="55" cy="461" r="2.6" fill="#7dd3fc" class="org-o3-b3"/>
       <text x="66" y="465">Hash-Chained Raw-Byte SHA-256 Receipts</text>
     </g>
   </g>
 
   <!-- 9. Organ 4 — Collective IQ Engine (Bottom-Center, x=420..780, y=332..486) -->
   <g>
-    <rect x="420" y="332" width="360" height="154" rx="14" fill="url(#org-card-fill)" stroke="url(#org-o4-border)" stroke-width="1.3" filter="url(#org-card-shadow)"/>
+    <rect x="420" y="332" width="360" height="154" rx="14" fill="url(#org-card-fill)" stroke="url(#org-o4-border)" stroke-width="1.3" filter="url(#org-card-shadow)" class="org-card org-o4-card"/>
     <rect x="440" y="332" width="320" height="2.2" rx="1.1" fill="url(#org-o4-top)" opacity="0.88"/>
-    <rect x="421" y="333" width="358" height="40" rx="13" fill="#818cf8" opacity="0.08"/>
-    <line x1="438" y1="333.8" x2="762" y2="333.8" stroke="#ffffff" stroke-opacity="0.12" stroke-width="0.8"/>
-    <circle cx="453" cy="365" r="32" fill="url(#org-icon-halo-4)"/>
+    <rect x="421" y="333" width="358" height="40" rx="13" fill="#818cf8" opacity="0.08" class="org-dark-sheen"/>
+    <line x1="438" y1="333.8" x2="762" y2="333.8" stroke="#ffffff" stroke-opacity="0.12" stroke-width="0.8" class="org-dark-sheen"/>
+    <circle cx="453" cy="365" r="32" fill="url(#org-icon-halo-4)" class="org-icon-halo"/>
 
     <!-- Icon Badge -->
-    <rect x="436" y="348" width="34" height="34" rx="10" fill="#1e1b4b" stroke="#818cf8" stroke-opacity="0.65" stroke-width="1.0"/>
+    <rect x="436" y="348" width="34" height="34" rx="10" fill="#1e1b4b" stroke="#818cf8" stroke-opacity="0.65" stroke-width="1.0" class="org-o4-badge"/>
     <g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" transform="translate(443, 355)">
-      <line x1="10" y1="3.5" x2="4" y2="15" stroke="#818cf8"/>
-      <line x1="10" y1="3.5" x2="16" y2="15" stroke="#a855f7"/>
-      <line x1="4" y1="15" x2="16" y2="15" stroke="#818cf8"/>
-      <circle cx="10" cy="3.5" r="2.3" fill="#c4b5fd" stroke="none"/>
-      <circle cx="4" cy="15" r="2.3" fill="#818cf8" stroke="none"/>
-      <circle cx="16" cy="15" r="2.3" fill="#a855f7" stroke="none"/>
+      <line x1="10" y1="3.5" x2="4" y2="15" stroke="#818cf8" class="org-o4-icon-a"/>
+      <line x1="10" y1="3.5" x2="16" y2="15" stroke="#a855f7" class="org-o4-icon-b"/>
+      <line x1="4" y1="15" x2="16" y2="15" stroke="#818cf8" class="org-o4-icon-a"/>
+      <circle cx="10" cy="3.5" r="2.3" fill="#c4b5fd" stroke="none" class="org-o4-dot-a"/>
+      <circle cx="4" cy="15" r="2.3" fill="#818cf8" stroke="none" class="org-o4-dot-b"/>
+      <circle cx="16" cy="15" r="2.3" fill="#a855f7" stroke="none" class="org-o4-dot-c"/>
     </g>
 
-    <text x="480" y="360" class="org-mono" font-size="9.8" font-weight="700" fill="#a5b4fc" letter-spacing="0.85">04 · COORDINATION</text>
-    <text x="480" y="379" class="org-sans" font-size="15.5" font-weight="700" fill="#f8fafc">Collective IQ Engine</text>
+    <text x="480" y="360" class="org-mono org-o4-eyebrow" font-size="9.8" font-weight="700" fill="#a5b4fc" letter-spacing="0.85">04 · COORDINATION</text>
+    <text x="480" y="379" class="org-sans org-card-title" font-size="15.5" font-weight="700" fill="#f8fafc">Collective IQ Engine</text>
 
-    <line x1="436" y1="394" x2="764" y2="394" stroke="#818cf8" stroke-opacity="0.22" stroke-width="1"/>
+    <line x1="436" y1="394" x2="764" y2="394" stroke="#818cf8" stroke-opacity="0.22" stroke-width="1" class="org-card-divider"/>
 
-    <g class="org-sans" font-size="11.2" fill="#cbd5e1">
-      <circle cx="443" cy="413" r="2.6" fill="#818cf8"/>
+    <g class="org-sans org-card-body" font-size="11.2" fill="#cbd5e1">
+      <circle cx="443" cy="413" r="2.6" fill="#818cf8" class="org-o4-b1"/>
       <text x="454" y="417">CoDel / AIMD / USL Concurrency</text>
-      <circle cx="443" cy="437" r="2.6" fill="#a855f7"/>
+      <circle cx="443" cy="437" r="2.6" fill="#a855f7" class="org-o4-b2"/>
       <text x="454" y="441">Stigmergic Blackboard + RoleBoundaryFirewall</text>
-      <circle cx="443" cy="461" r="2.6" fill="#c084fc"/>
+      <circle cx="443" cy="461" r="2.6" fill="#c084fc" class="org-o4-b3"/>
       <text x="454" y="465">Mutable Model Gearing (eco→overdrive)</text>
     </g>
   </g>
 
   <!-- 10. Organ 5 — Honesty & Hygiene Shield (Bottom-Right, x=808..1168, y=332..486) -->
   <g>
-    <rect x="808" y="332" width="360" height="154" rx="14" fill="url(#org-card-fill)" stroke="url(#org-o5-border)" stroke-width="1.3" filter="url(#org-card-shadow)"/>
+    <rect x="808" y="332" width="360" height="154" rx="14" fill="url(#org-card-fill)" stroke="url(#org-o5-border)" stroke-width="1.3" filter="url(#org-card-shadow)" class="org-card org-o5-card"/>
     <rect x="828" y="332" width="320" height="2.2" rx="1.1" fill="url(#org-o5-top)" opacity="0.88"/>
-    <rect x="809" y="333" width="358" height="40" rx="13" fill="#34d399" opacity="0.075"/>
-    <line x1="826" y1="333.8" x2="1150" y2="333.8" stroke="#ffffff" stroke-opacity="0.12" stroke-width="0.8"/>
-    <circle cx="841" cy="365" r="32" fill="url(#org-icon-halo-5)"/>
+    <rect x="809" y="333" width="358" height="40" rx="13" fill="#34d399" opacity="0.075" class="org-dark-sheen"/>
+    <line x1="826" y1="333.8" x2="1150" y2="333.8" stroke="#ffffff" stroke-opacity="0.12" stroke-width="0.8" class="org-dark-sheen"/>
+    <circle cx="841" cy="365" r="32" fill="url(#org-icon-halo-5)" class="org-icon-halo"/>
 
     <!-- Icon Badge -->
-    <rect x="824" y="348" width="34" height="34" rx="10" fill="#062c22" stroke="#34d399" stroke-opacity="0.65" stroke-width="1.0"/>
+    <rect x="824" y="348" width="34" height="34" rx="10" fill="#062c22" stroke="#34d399" stroke-opacity="0.65" stroke-width="1.0" class="org-o5-badge"/>
     <g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.65" transform="translate(831, 355)">
-      <path d="M 10 2 L 17 4.8 V 9.8 C 17 14 14 16.8 10 18.2 C 6 16.8 3 14 3 9.8 V 4.8 L 10 2 Z" stroke="#34d399" fill="#34d399" fill-opacity="0.14"/>
-      <polyline points="6.8 10.2 9.1 12.5 13.4 7.8" stroke="#fbbf24"/>
+      <path d="M 10 2 L 17 4.8 V 9.8 C 17 14 14 16.8 10 18.2 C 6 16.8 3 14 3 9.8 V 4.8 L 10 2 Z" stroke="#34d399" fill="#34d399" fill-opacity="0.14" class="org-o5-icon-a"/>
+      <polyline points="6.8 10.2 9.1 12.5 13.4 7.8" stroke="#fbbf24" class="org-o5-check"/>
     </g>
 
-    <text x="868" y="360" class="org-mono" font-size="9.8" font-weight="700" fill="#6ee7b7" letter-spacing="0.85">05 · VERIFICATION</text>
-    <text x="868" y="379" class="org-sans" font-size="15.5" font-weight="700" fill="#f8fafc">Honesty &amp; Hygiene Shield</text>
+    <text x="868" y="360" class="org-mono org-o5-eyebrow" font-size="9.8" font-weight="700" fill="#6ee7b7" letter-spacing="0.85">05 · VERIFICATION</text>
+    <text x="868" y="379" class="org-sans org-card-title" font-size="15.5" font-weight="700" fill="#f8fafc">Honesty &amp; Hygiene Shield</text>
 
-    <line x1="824" y1="394" x2="1152" y2="394" stroke="#34d399" stroke-opacity="0.22" stroke-width="1"/>
+    <line x1="824" y1="394" x2="1152" y2="394" stroke="#34d399" stroke-opacity="0.22" stroke-width="1" class="org-card-divider"/>
 
-    <g class="org-sans" font-size="12" fill="#cbd5e1">
-      <circle cx="831" cy="413" r="2.6" fill="#34d399"/>
+    <g class="org-sans org-card-body" font-size="12" fill="#cbd5e1">
+      <circle cx="831" cy="413" r="2.6" fill="#34d399" class="org-o5-b1"/>
       <text x="842" y="417">99/99 WIRED_LIVE Borax Enforcer</text>
-      <circle cx="831" cy="437" r="2.6" fill="#fbbf24"/>
+      <circle cx="831" cy="437" r="2.6" fill="#fbbf24" class="org-o5-b2"/>
       <text x="842" y="441">0 Theater Guard · Unit ≠ Live</text>
-      <circle cx="831" cy="461" r="2.6" fill="#6ee7b7"/>
-      <text x="842" y="465">&lt;61s Targeted Delta Gate</text>
+      <circle cx="831" cy="461" r="2.6" fill="#6ee7b7" class="org-o5-b3"/>
+      <text x="842" y="465">Targeted Delta Gate (v3.0.0: 60.65s)</text>
     </g>
   </g>
 
   <!-- 11. Synaptic Socket Ports (rendered crisp on card edges with ambient glow halos) -->
   <g>
     <!-- Soft socket halos -->
-    <circle cx="420" cy="182" r="9.5" fill="#a855f7" opacity="0.20"/>
-    <circle cx="372" cy="172" r="9.5" fill="#34d399" opacity="0.20"/>
-    <circle cx="780" cy="182" r="9.5" fill="#818cf8" opacity="0.20"/>
-    <circle cx="828" cy="172" r="9.5" fill="#22d3ee" opacity="0.20"/>
-    <circle cx="492" cy="266" r="9.5" fill="#a855f7" opacity="0.20"/>
-    <circle cx="212" cy="332" r="9.5" fill="#38bdf8" opacity="0.20"/>
-    <circle cx="600" cy="266" r="10.0" fill="#22d3ee" opacity="0.24"/>
-    <circle cx="600" cy="332" r="10.0" fill="#a855f7" opacity="0.24"/>
-    <circle cx="708" cy="266" r="9.5" fill="#22d3ee" opacity="0.20"/>
-    <circle cx="988" cy="332" r="9.5" fill="#34d399" opacity="0.20"/>
+    <circle cx="420" cy="182" r="9.5" fill="#a855f7" opacity="0.20" class="org-socket-halo"/>
+    <circle cx="372" cy="172" r="9.5" fill="#34d399" opacity="0.20" class="org-socket-halo"/>
+    <circle cx="780" cy="182" r="9.5" fill="#818cf8" opacity="0.20" class="org-socket-halo"/>
+    <circle cx="828" cy="172" r="9.5" fill="#22d3ee" opacity="0.20" class="org-socket-halo"/>
+    <circle cx="492" cy="266" r="9.5" fill="#a855f7" opacity="0.20" class="org-socket-halo"/>
+    <circle cx="212" cy="332" r="9.5" fill="#38bdf8" opacity="0.20" class="org-socket-halo"/>
+    <circle cx="600" cy="266" r="10.0" fill="#22d3ee" opacity="0.24" class="org-socket-halo"/>
+    <circle cx="600" cy="332" r="10.0" fill="#a855f7" opacity="0.24" class="org-socket-halo"/>
+    <circle cx="708" cy="266" r="9.5" fill="#22d3ee" opacity="0.20" class="org-socket-halo"/>
+    <circle cx="988" cy="332" r="9.5" fill="#34d399" opacity="0.20" class="org-socket-halo"/>
 
     <!-- Axon 1 ports -->
-    <circle cx="420" cy="182" r="4.6" fill="#0d1527" stroke="#a855f7" stroke-width="1.8"/>
+    <circle cx="420" cy="182" r="4.6" fill="#0d1527" stroke="#a855f7" stroke-width="1.8" class="org-socket-bg"/>
     <circle cx="420" cy="182" r="1.9" fill="#e9d5ff"/>
-    <circle cx="372" cy="172" r="4.6" fill="#0d1527" stroke="#34d399" stroke-width="1.8"/>
+    <circle cx="372" cy="172" r="4.6" fill="#0d1527" stroke="#34d399" stroke-width="1.8" class="org-socket-bg"/>
     <circle cx="372" cy="172" r="1.9" fill="#a7f3d0"/>
 
     <!-- Axon 2 ports -->
-    <circle cx="780" cy="182" r="4.6" fill="#0d1527" stroke="#818cf8" stroke-width="1.8"/>
+    <circle cx="780" cy="182" r="4.6" fill="#0d1527" stroke="#818cf8" stroke-width="1.8" class="org-socket-bg"/>
     <circle cx="780" cy="182" r="1.9" fill="#c7d2fe"/>
-    <circle cx="828" cy="172" r="4.6" fill="#0d1527" stroke="#22d3ee" stroke-width="1.8"/>
+    <circle cx="828" cy="172" r="4.6" fill="#0d1527" stroke="#22d3ee" stroke-width="1.8" class="org-socket-bg"/>
     <circle cx="828" cy="172" r="1.9" fill="#cffafe"/>
 
     <!-- Axon 3 ports -->
-    <circle cx="492" cy="266" r="4.6" fill="#0d1527" stroke="#a855f7" stroke-width="1.8"/>
+    <circle cx="492" cy="266" r="4.6" fill="#0d1527" stroke="#a855f7" stroke-width="1.8" class="org-socket-bg"/>
     <circle cx="492" cy="266" r="1.9" fill="#e9d5ff"/>
-    <circle cx="212" cy="332" r="4.6" fill="#0d1527" stroke="#38bdf8" stroke-width="1.8"/>
+    <circle cx="212" cy="332" r="4.6" fill="#0d1527" stroke="#38bdf8" stroke-width="1.8" class="org-socket-bg"/>
     <circle cx="212" cy="332" r="1.9" fill="#bae6fd"/>
 
     <!-- Axon 4 ports -->
-    <circle cx="600" cy="266" r="4.8" fill="#0d1527" stroke="#22d3ee" stroke-width="1.8"/>
+    <circle cx="600" cy="266" r="4.8" fill="#0d1527" stroke="#22d3ee" stroke-width="1.8" class="org-socket-bg"/>
     <circle cx="600" cy="266" r="2.0" fill="#cffafe"/>
-    <circle cx="600" cy="332" r="4.8" fill="#0d1527" stroke="#a855f7" stroke-width="1.8"/>
+    <circle cx="600" cy="332" r="4.8" fill="#0d1527" stroke="#a855f7" stroke-width="1.8" class="org-socket-bg"/>
     <circle cx="600" cy="332" r="2.0" fill="#e9d5ff"/>
 
     <!-- Axon 5 ports -->
-    <circle cx="708" cy="266" r="4.6" fill="#0d1527" stroke="#22d3ee" stroke-width="1.8"/>
+    <circle cx="708" cy="266" r="4.6" fill="#0d1527" stroke="#22d3ee" stroke-width="1.8" class="org-socket-bg"/>
     <circle cx="708" cy="266" r="1.9" fill="#cffafe"/>
-    <circle cx="988" cy="332" r="4.6" fill="#0d1527" stroke="#34d399" stroke-width="1.8"/>
+    <circle cx="988" cy="332" r="4.6" fill="#0d1527" stroke="#34d399" stroke-width="1.8" class="org-socket-bg"/>
     <circle cx="988" cy="332" r="1.9" fill="#a7f3d0"/>
   </g>
 
@@ -661,5 +926,5 @@
   </g>
 
   <!-- 13. Subtle Bottom Caption -->
-  <text x="600" y="507" class="org-mono" font-size="9.5" font-weight="600" fill="#7c8fa8" text-anchor="middle" letter-spacing="1.4">BIOLUMINESCENT NEURAL BUS · AUTOMATIC CLOSED-LOOP TELEMETRY · ZERO MANUAL CEREMONY</text>
+  <text x="600" y="507" class="org-mono org-footer" font-size="9.5" font-weight="600" fill="#7c8fa8" text-anchor="middle" letter-spacing="1.4">BIOLUMINESCENT NEURAL BUS · AUTOMATIC CLOSED-LOOP TELEMETRY · ZERO MANUAL CEREMONY</text>
 </svg>

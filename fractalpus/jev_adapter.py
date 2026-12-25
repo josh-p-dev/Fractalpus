@@ -23,7 +23,8 @@ for _name, _val in vars(_mod).items():
         _reexported.append(_name)
 
 __all__ = sorted(
-    set(_reexported) | {"run_cli_jev_probe", "run_cli_jev_calibrate"}
+    set(_reexported)
+    | {"run_cli_jev_probe", "run_cli_jev_calibrate", "run_cli_jev_triage"}
 )
 
 
@@ -435,6 +436,43 @@ def run_cli_jev_calibrate(
         "chain_errors": chain_errors,
         "error": None if chain_valid else "Receipt hash chain verification failed",
     }
+
+
+def run_cli_jev_triage(
+    *,
+    repo_root: str | _Path | None = None,
+    base: str = "origin/main",
+    head: str = "HEAD",
+    files: list[str] | None = None,
+    pr_body: str = "",
+    pr_body_file: str | _Path | None = None,
+    traces_path: str | _Path | None = None,
+    receipts_path: str | _Path | None = None,
+    model: str | None = None,
+    live: bool = False,
+    force_live: bool = False,
+    offline: bool = False,
+    full_borax: bool = False,
+) -> dict[str, _Any]:
+    """Run the Jev System-1 pre-PR triage reflex and return a JSON-serializable dict."""
+    from .jev_triage_reflex import run_jev_triage_reflex as _run_jev_triage_reflex
+
+    report = _run_jev_triage_reflex(
+        repo_root=repo_root,
+        base=base,
+        head=head,
+        files=files,
+        pr_body=pr_body,
+        pr_body_file=pr_body_file,
+        traces_path=traces_path,
+        receipts_path=receipts_path,
+        model=model or _mod.DEFAULT_MODEL,
+        live=live,
+        force_live=force_live,
+        offline=offline,
+        full_borax=full_borax,
+    )
+    return report.to_dict()
 
 
 def __getattr__(name: str):

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 708" width="1280" height="708" role="img" aria-labelledby="honesty-title honesty-desc">
   <title id="honesty-title">The 14 Persistent Mega-Epics (A–N) and Brutal Honesty Ladder</title>
-  <desc id="honesty-desc">Dual-theme Fractalpus v3.x diagram of the 14 persistent Mega-Epics (A through N) grouped by scientific outcome: MEASURED_BENEFIT (I-2 BOED Autonomous Scientist, M Budget Ledger and Circuit Breakers), LIVE_VERIFIED (A-3 Self-Hosting Dogfood, D Vitals and Board, E/F/G Federated, Shadow RSI, Collective IQ), and NEGATIVE / INCONCLUSIVE breakthroughs (J-3 Active Tablets cured by J-4 #524, L-2 5-Topology Arena, H-2 Keyword Retrieval, K-2 1.0 Ceiling Trap), followed by the full A–N matrix strip and animated Honesty Ladder progression bar branching into Causal Graveyard v2 (graveyard.jsonl) and negative_ledger.jsonl.</desc>
+  <desc id="honesty-desc">Dual-theme Fractalpus v3.x diagram of the 14 persistent Mega-Epics (A through N) grouped by scientific outcome: MEASURED_BENEFIT (I-2 BOED Autonomous Scientist, K-3 1st-order lift +22.20% q=3.18e-6, M Budget Ledger and Circuit Breakers), LIVE_VERIFIED (A-3 Self-Hosting Dogfood, D Vitals and Board), UNIT_VERIFIED (E/F/G Federated, Shadow RSI, Collective IQ, and I-1/M-1 harnesses), and NEGATIVE / INCONCLUSIVE breakthroughs (J-3 Active Tablets, J-4 #524 mech. cured · acc. inconclusive, L-2 5-Topology Arena, H-2 Keyword Retrieval, K-2 1.0 Ceiling Trap), followed by the full A–N matrix strip and animated Honesty Ladder progression bar branching into Causal Graveyard v2 (graveyard.jsonl) and negative_ledger.jsonl.</desc>
 
   <defs>
     <style><![CDATA[
@@ -237,65 +237,75 @@
     <circle cx="70" cy="154" r="5" fill="var(--accent-emerald)" class="pulse-dot"/>
     <text x="84" y="158" class="font-mono txt-emerald" font-size="12.5" font-weight="700" letter-spacing="0.5">MEASURED_BENEFIT</text>
     <rect x="336" y="142" width="76" height="22" rx="11" fill="var(--tint-emerald)" stroke="var(--accent-emerald)" stroke-width="1"/>
-    <text x="374" y="157" text-anchor="middle" class="font-mono txt-emerald" font-size="10.5" font-weight="700">2 EPICS</text>
+    <text x="374" y="157" text-anchor="middle" class="font-mono txt-emerald" font-size="10.5" font-weight="700">3 TRACKS</text>
 
     <!-- I-2 -->
-    <rect x="64" y="178" width="348" height="116" rx="10" class="subcard-bg"/>
-    <rect x="78" y="192" width="44" height="22" rx="6" fill="var(--tint-emerald)" stroke="var(--accent-emerald)" stroke-width="1"/>
-    <text x="100" y="207" text-anchor="middle" class="font-mono txt-emerald" font-size="11" font-weight="700">I-2</text>
-    <text x="132" y="208" class="font-sans text-primary" font-size="14" font-weight="700">BOED Autonomous Scientist</text>
-    <text x="78" y="236" class="font-mono txt-emerald" font-size="12.5" font-weight="700">BOED active experiment design</text>
-    <text x="78" y="257" class="font-mono text-secondary" font-size="10.8">sensitivity &gt;= 0.90 · verified eval gate</text>
-    <text x="78" y="278" class="font-sans text-muted" font-size="11.2">specificity &gt;= 0.90 · goodhart_gap &lt;= 0.25</text>
+    <rect x="64" y="178" width="348" height="74" rx="10" class="subcard-bg"/>
+    <rect x="78" y="191" width="44" height="22" rx="6" fill="var(--tint-emerald)" stroke="var(--accent-emerald)" stroke-width="1"/>
+    <text x="100" y="206" text-anchor="middle" class="font-mono txt-emerald" font-size="11" font-weight="700">I-2</text>
+    <text x="132" y="207" class="font-sans text-primary" font-size="13.5" font-weight="700">BOED Autonomous Scientist</text>
+    <text x="78" y="236" class="font-mono txt-emerald" font-size="9.1" font-weight="600">sensitivity &gt;= 0.90 · specificity &gt;= 0.90 · goodhart &lt;= 0.25</text>
+
+    <!-- K-3 -->
+    <rect x="64" y="263" width="348" height="74" rx="10" class="subcard-bg"/>
+    <rect x="78" y="274" width="44" height="22" rx="6" fill="var(--tint-emerald)" stroke="var(--accent-emerald)" stroke-width="1"/>
+    <text x="100" y="289" text-anchor="middle" class="font-mono txt-emerald" font-size="11" font-weight="700">K-3</text>
+    <text x="132" y="290" class="font-sans text-primary" font-size="13.2" font-weight="700">Recursive Solver (1st-order)</text>
+    <text x="78" y="314" class="font-mono txt-emerald" font-size="9.9" font-weight="700">+22.20% lift · BH q=3.18e-6 · 20/20 &gt; oracle</text>
+    <text x="78" y="329" class="font-sans text-muted" font-size="9.2">gen_1 +22.20% measured · 2nd-order inconcl. (+0.15%, q=0.946)</text>
 
     <!-- M -->
-    <rect x="64" y="306" width="348" height="116" rx="10" class="subcard-bg"/>
-    <rect x="78" y="320" width="32" height="22" rx="6" fill="var(--tint-emerald)" stroke="var(--accent-emerald)" stroke-width="1"/>
-    <text x="94" y="335" text-anchor="middle" class="font-mono txt-emerald" font-size="11" font-weight="700">M</text>
-    <text x="120" y="336" class="font-sans text-primary" font-size="13.5" font-weight="700">Budget Ledger &amp; Circuit Breakers</text>
-    <text x="78" y="366" class="font-mono txt-emerald" font-size="15.5" font-weight="800">1.093ms WAL ledger receipt</text>
-    <text x="78" y="389" class="font-sans text-secondary" font-size="11.5">SQLite-WAL reserve / commit / rollback</text>
-    <text x="78" y="406" class="font-sans text-secondary" font-size="11.5">3-Class CircuitRegistry · zero runaway drain</text>
+    <rect x="64" y="348" width="348" height="74" rx="10" class="subcard-bg"/>
+    <rect x="78" y="361" width="32" height="22" rx="6" fill="var(--tint-emerald)" stroke="var(--accent-emerald)" stroke-width="1"/>
+    <text x="94" y="376" text-anchor="middle" class="font-mono txt-emerald" font-size="11" font-weight="700">M</text>
+    <text x="120" y="377" class="font-sans text-primary" font-size="13.2" font-weight="700">Budget Ledger &amp; Circuit Breakers</text>
+    <text x="78" y="406" class="font-mono txt-emerald" font-size="10.0" font-weight="600">1.093ms SQLite-WAL · 3-Class CircuitRegistry</text>
 
     <!-- Bottom Tag -->
     <rect x="64" y="436" width="348" height="32" rx="8" fill="var(--tint-emerald)" stroke="var(--accent-emerald)" stroke-width="1" stroke-opacity="0.65"/>
-    <text x="238" y="456" text-anchor="middle" class="font-mono txt-emerald" font-size="10.8" font-weight="700">Verified eval gates + WAL timing receipts</text>
+    <text x="238" y="456" text-anchor="middle" class="font-mono txt-emerald" font-size="10.2" font-weight="700">Verified eval gates, BH q-values &amp; WAL receipts</text>
   </g>
 
-  <!-- Column 2: LIVE_VERIFIED -->
+  <!-- Column 2: LIVE & UNIT VERIFIED -->
   <g id="col-live">
     <rect x="450" y="124" width="380" height="362" rx="14" class="card-bg"/>
     <rect x="450" y="124" width="380" height="5" fill="var(--accent-cyan)" clip-path="url(#clip-col-live)"/>
 
     <circle cx="472" cy="154" r="5" fill="var(--accent-cyan)" class="pulse-dot-slow"/>
-    <text x="486" y="158" class="font-mono txt-cyan" font-size="12.5" font-weight="700" letter-spacing="0.5">LIVE_VERIFIED</text>
-    <rect x="738" y="142" width="76" height="22" rx="11" fill="var(--tint-cyan)" stroke="var(--accent-cyan)" stroke-width="1"/>
-    <text x="776" y="157" text-anchor="middle" class="font-mono txt-cyan" font-size="10.5" font-weight="700">5 EPICS</text>
+    <text x="484" y="158" class="font-mono txt-cyan" font-size="11.5" font-weight="700" letter-spacing="0.4">LIVE &amp; UNIT VERIFIED</text>
+    <rect x="714" y="142" width="100" height="22" rx="11" fill="var(--tint-cyan)" stroke="var(--accent-cyan)" stroke-width="1"/>
+    <text x="764" y="157" text-anchor="middle" class="font-mono txt-cyan" font-size="9.5" font-weight="700">2 LIVE · 5 UNIT</text>
 
     <!-- A-3 -->
     <rect x="466" y="178" width="348" height="74" rx="10" class="subcard-bg"/>
     <rect x="480" y="191" width="44" height="22" rx="6" fill="var(--tint-cyan)" stroke="var(--accent-cyan)" stroke-width="1"/>
     <text x="502" y="206" text-anchor="middle" class="font-mono txt-cyan" font-size="11" font-weight="700">A-3</text>
-    <text x="534" y="207" class="font-sans text-primary" font-size="13.5" font-weight="700">Live Self-Hosting Dogfood</text>
-    <text x="480" y="236" class="font-mono txt-cyan" font-size="11.5" font-weight="600">6/6 stages ok · 1.093ms hook latency</text>
+    <text x="534" y="207" class="font-sans text-primary" font-size="13.0" font-weight="700">Self-Hosting Dogfood</text>
+    <rect x="710" y="192" width="90" height="20" rx="10" fill="var(--tint-cyan)" stroke="var(--accent-cyan)" stroke-width="0.9"/>
+    <text x="755" y="205.5" text-anchor="middle" class="font-mono txt-cyan" font-size="8.6" font-weight="700">LIVE_VERIFIED</text>
+    <text x="480" y="236" class="font-mono txt-cyan" font-size="10.8" font-weight="600">6/6 stages ok · 1.093ms hook latency</text>
 
     <!-- D -->
     <rect x="466" y="263" width="348" height="74" rx="10" class="subcard-bg"/>
     <rect x="480" y="276" width="32" height="22" rx="6" fill="var(--tint-cyan)" stroke="var(--accent-cyan)" stroke-width="1"/>
     <text x="496" y="291" text-anchor="middle" class="font-mono txt-cyan" font-size="11" font-weight="700">D</text>
-    <text x="522" y="292" class="font-sans text-primary" font-size="13.5" font-weight="700">Vitals &amp; Board</text>
-    <text x="480" y="320" class="font-mono text-secondary" font-size="11.5">0 P0 / 0 alarms · live telemetry health</text>
+    <text x="522" y="292" class="font-sans text-primary" font-size="13.0" font-weight="700">Vitals &amp; Board</text>
+    <rect x="710" y="277" width="90" height="20" rx="10" fill="var(--tint-cyan)" stroke="var(--accent-cyan)" stroke-width="0.9"/>
+    <text x="755" y="290.5" text-anchor="middle" class="font-mono txt-cyan" font-size="8.6" font-weight="700">LIVE_VERIFIED</text>
+    <text x="480" y="320" class="font-mono text-secondary" font-size="10.8">0 P0 / 0 alarms · live telemetry health</text>
 
-    <!-- E / F / G -->
-    <rect x="466" y="348" width="348" height="74" rx="10" class="subcard-bg"/>
-    <rect x="480" y="361" width="76" height="22" rx="6" fill="var(--tint-cyan)" stroke="var(--accent-cyan)" stroke-width="1"/>
-    <text x="518" y="376" text-anchor="middle" class="font-mono txt-cyan" font-size="11" font-weight="700">E / F / G</text>
-    <text x="566" y="377" class="font-sans text-primary" font-size="13.5" font-weight="700">Federated · RSI · CIQ</text>
-    <text x="480" y="405" class="font-sans text-secondary" font-size="11">Federated (E) · Shadow RSI (F) · Collective IQ (G)</text>
+    <!-- E/F/G · I-1/M-1 -->
+    <rect x="466" y="348" width="348" height="74" rx="10" fill="var(--subcard-fill)" stroke="var(--accent-violet)" stroke-width="1.15" stroke-opacity="0.7"/>
+    <rect x="480" y="361" width="58" height="22" rx="6" fill="var(--tint-violet)" stroke="var(--accent-violet)" stroke-width="1"/>
+    <text x="509" y="376" text-anchor="middle" class="font-mono txt-violet" font-size="10.2" font-weight="700">E/F/G</text>
+    <text x="546" y="377" class="font-sans text-primary" font-size="12.6" font-weight="700">Federated · RSI · CIQ</text>
+    <rect x="710" y="362" width="90" height="20" rx="10" fill="var(--tint-violet)" stroke="var(--accent-violet)" stroke-width="0.9"/>
+    <text x="755" y="375.5" text-anchor="middle" class="font-mono txt-violet" font-size="8.6" font-weight="700">UNIT_VERIFIED</text>
+    <text x="480" y="405" class="font-mono txt-violet" font-size="9.5">E/F/G + I-1/M-1 harnesses · UNIT_VERIFIED (not live)</text>
 
     <!-- Bottom Tag -->
     <rect x="466" y="436" width="348" height="32" rx="8" fill="var(--tint-cyan)" stroke="var(--accent-cyan)" stroke-width="1" stroke-opacity="0.65"/>
-    <text x="640" y="456" text-anchor="middle" class="font-mono txt-cyan" font-size="11" font-weight="700">End-to-end live integration receipt</text>
+    <text x="640" y="456" text-anchor="middle" class="font-mono txt-cyan" font-size="9.6" font-weight="700">A-3 &amp; D live-verified · E/F/G, I-1/M-1 unit-verified</text>
   </g>
 
   <!-- Column 3: NEGATIVE / INCONCLUSIVE -->
@@ -313,8 +323,8 @@
     <rect x="882" y="189" width="44" height="20" rx="6" fill="var(--tint-rose)" stroke="var(--accent-rose)" stroke-width="1"/>
     <text x="904" y="203" text-anchor="middle" class="font-mono txt-rose" font-size="10.5" font-weight="700">J-3</text>
     <text x="936" y="204" class="font-sans text-primary" font-size="13" font-weight="700">Active Tablets</text>
-    <text x="882" y="224" class="font-mono txt-rose" font-size="10.8" font-weight="700">1/24 = 4.17% → J-4 (#524) cured</text>
-    <text x="882" y="239" class="font-sans text-secondary" font-size="10.4">Double Premature Closure · 6/12 cannibalization</text>
+    <text x="882" y="224" class="font-mono txt-rose" font-size="9.5" font-weight="700">J-3: 1/24 (4.17%) · 6/12 probe cannibalization</text>
+    <text x="882" y="239" class="font-mono txt-amber" font-size="9.2" font-weight="600">J-4 (#524): mech. cured · acc. inconclusive (ceiling)</text>
 
     <!-- L-2 -->
     <rect x="868" y="254" width="348" height="68" rx="10" class="subcard-bg"/>
@@ -346,17 +356,19 @@
   <!-- Full A–N Mega-Epic Matrix Strip -->
   <g id="matrix-strip">
     <rect x="48" y="502" width="1184" height="86" rx="12" class="card-bg"/>
-    <text x="70" y="525" class="font-mono text-secondary" font-size="10.5" font-weight="700" letter-spacing="0.5">FULL A–N MEGA-EPIC MATRIX (14 PERSISTENT TRACKS)</text>
+    <text x="70" y="525" class="font-mono text-secondary" font-size="10.5" font-weight="700" letter-spacing="0.5">FULL A–N MATRIX (14 TRACKS)</text>
 
     <!-- Legend -->
-    <rect x="756" y="517" width="8" height="8" rx="2" fill="var(--accent-emerald)"/>
-    <text x="770" y="525" class="font-sans text-secondary" font-size="10.5" font-weight="600">Measured</text>
-    <rect x="838" y="517" width="8" height="8" rx="2" fill="var(--accent-cyan)"/>
-    <text x="852" y="525" class="font-sans text-secondary" font-size="10.5" font-weight="600">Live Verified</text>
-    <rect x="936" y="517" width="8" height="8" rx="2" fill="var(--accent-rose)"/>
-    <text x="950" y="525" class="font-sans text-secondary" font-size="10.5" font-weight="600">Negative / Inconcl.</text>
-    <rect x="1070" y="517" width="8" height="8" rx="2" fill="none" stroke="var(--accent-violet)" stroke-width="1.6"/>
-    <text x="1084" y="525" class="font-sans text-secondary" font-size="10.5" font-weight="600">Pool / Active Wave</text>
+    <rect x="612" y="517" width="8" height="8" rx="2" fill="var(--accent-emerald)"/>
+    <text x="625" y="525" class="font-sans text-secondary" font-size="10.5" font-weight="600">Measured</text>
+    <rect x="698" y="517" width="8" height="8" rx="2" fill="var(--accent-cyan)"/>
+    <text x="711" y="525" class="font-sans text-secondary" font-size="10.5" font-weight="600">Live Verified</text>
+    <rect x="800" y="517" width="8" height="8" rx="2" fill="var(--accent-violet)"/>
+    <text x="813" y="525" class="font-sans text-secondary" font-size="10.5" font-weight="600">Unit Verified</text>
+    <rect x="904" y="517" width="8" height="8" rx="2" fill="var(--accent-rose)"/>
+    <text x="917" y="525" class="font-sans text-secondary" font-size="10.5" font-weight="600">Negative / Inconcl.</text>
+    <rect x="1044" y="517" width="8" height="8" rx="2" fill="none" stroke="var(--text-muted)" stroke-width="1.4" stroke-dasharray="2 1.5"/>
+    <text x="1057" y="525" class="font-sans text-secondary" font-size="10.5" font-weight="600">Pool / Active Wave</text>
 
     <!-- 14 Tiles: width=74, gap=8, start x=70, end x=1210 -->
     <!-- A: Cyan -->
@@ -364,14 +376,14 @@
     <text x="107" y="554" text-anchor="middle" class="font-mono txt-cyan" font-size="12.5" font-weight="800">A</text>
     <text x="107" y="568" text-anchor="middle" class="font-sans text-secondary" font-size="9.5" font-weight="600">Dogfood</text>
 
-    <!-- B: Violet outline -->
-    <rect x="152" y="537" width="74" height="38" rx="8" fill="var(--tint-violet)" stroke="var(--accent-violet)" stroke-width="1.2" stroke-dasharray="3 2"/>
-    <text x="189" y="554" text-anchor="middle" class="font-mono txt-violet" font-size="12.5" font-weight="800">B</text>
+    <!-- B: Dashed muted -->
+    <rect x="152" y="537" width="74" height="38" rx="8" fill="none" stroke="var(--text-muted)" stroke-width="1.2" stroke-dasharray="3 2"/>
+    <text x="189" y="554" text-anchor="middle" class="font-mono text-secondary" font-size="12.5" font-weight="800">B</text>
     <text x="189" y="568" text-anchor="middle" class="font-sans text-secondary" font-size="9.5" font-weight="600">CUL Pool</text>
 
-    <!-- C: Violet outline -->
-    <rect x="234" y="537" width="74" height="38" rx="8" fill="var(--tint-violet)" stroke="var(--accent-violet)" stroke-width="1.2" stroke-dasharray="3 2"/>
-    <text x="271" y="554" text-anchor="middle" class="font-mono txt-violet" font-size="12.5" font-weight="800">C</text>
+    <!-- C: Dashed muted -->
+    <rect x="234" y="537" width="74" height="38" rx="8" fill="none" stroke="var(--text-muted)" stroke-width="1.2" stroke-dasharray="3 2"/>
+    <text x="271" y="554" text-anchor="middle" class="font-mono text-secondary" font-size="12.5" font-weight="800">C</text>
     <text x="271" y="568" text-anchor="middle" class="font-sans text-secondary" font-size="9.5" font-weight="600">FractalWire</text>
 
     <!-- D: Cyan -->
@@ -379,19 +391,19 @@
     <text x="353" y="554" text-anchor="middle" class="font-mono txt-cyan" font-size="12.5" font-weight="800">D</text>
     <text x="353" y="568" text-anchor="middle" class="font-sans text-secondary" font-size="9.5" font-weight="600">Vitals</text>
 
-    <!-- E: Cyan -->
-    <rect x="398" y="537" width="74" height="38" rx="8" fill="var(--tint-cyan)" stroke="var(--accent-cyan)" stroke-width="1.2"/>
-    <text x="435" y="554" text-anchor="middle" class="font-mono txt-cyan" font-size="12.5" font-weight="800">E</text>
+    <!-- E: Violet solid -->
+    <rect x="398" y="537" width="74" height="38" rx="8" fill="var(--tint-violet)" stroke="var(--accent-violet)" stroke-width="1.3"/>
+    <text x="435" y="554" text-anchor="middle" class="font-mono txt-violet" font-size="12.5" font-weight="800">E</text>
     <text x="435" y="568" text-anchor="middle" class="font-sans text-secondary" font-size="9.5" font-weight="600">Federated</text>
 
-    <!-- F: Cyan -->
-    <rect x="480" y="537" width="74" height="38" rx="8" fill="var(--tint-cyan)" stroke="var(--accent-cyan)" stroke-width="1.2"/>
-    <text x="517" y="554" text-anchor="middle" class="font-mono txt-cyan" font-size="12.5" font-weight="800">F</text>
+    <!-- F: Violet solid -->
+    <rect x="480" y="537" width="74" height="38" rx="8" fill="var(--tint-violet)" stroke="var(--accent-violet)" stroke-width="1.3"/>
+    <text x="517" y="554" text-anchor="middle" class="font-mono txt-violet" font-size="12.5" font-weight="800">F</text>
     <text x="517" y="568" text-anchor="middle" class="font-sans text-secondary" font-size="9.5" font-weight="600">Shadow RSI</text>
 
-    <!-- G: Cyan -->
-    <rect x="562" y="537" width="74" height="38" rx="8" fill="var(--tint-cyan)" stroke="var(--accent-cyan)" stroke-width="1.2"/>
-    <text x="599" y="554" text-anchor="middle" class="font-mono txt-cyan" font-size="12.5" font-weight="800">G</text>
+    <!-- G: Violet solid -->
+    <rect x="562" y="537" width="74" height="38" rx="8" fill="var(--tint-violet)" stroke="var(--accent-violet)" stroke-width="1.3"/>
+    <text x="599" y="554" text-anchor="middle" class="font-mono txt-violet" font-size="12.5" font-weight="800">G</text>
     <text x="599" y="568" text-anchor="middle" class="font-sans text-secondary" font-size="9.5" font-weight="600">CIQ</text>
 
     <!-- H: Rose -->
@@ -409,10 +421,10 @@
     <text x="845" y="554" text-anchor="middle" class="font-mono txt-rose" font-size="12.5" font-weight="800">J</text>
     <text x="845" y="568" text-anchor="middle" class="font-sans text-secondary" font-size="9.5" font-weight="600">Tablets</text>
 
-    <!-- K: Amber -->
-    <rect x="890" y="537" width="74" height="38" rx="8" fill="var(--tint-amber)" stroke="var(--accent-amber)" stroke-width="1.2"/>
-    <text x="927" y="554" text-anchor="middle" class="font-mono txt-amber" font-size="12.5" font-weight="800">K</text>
-    <text x="927" y="568" text-anchor="middle" class="font-sans text-secondary" font-size="9.5" font-weight="600">Ceiling</text>
+    <!-- K: Emerald -->
+    <rect x="890" y="537" width="74" height="38" rx="8" fill="var(--tint-emerald)" stroke="var(--accent-emerald)" stroke-width="1.4"/>
+    <text x="927" y="554" text-anchor="middle" class="font-mono txt-emerald" font-size="12.5" font-weight="800">K</text>
+    <text x="927" y="568" text-anchor="middle" class="font-sans text-secondary" font-size="9.5" font-weight="600">K-3 Lift</text>
 
     <!-- L: Amber -->
     <rect x="972" y="537" width="74" height="38" rx="8" fill="var(--tint-amber)" stroke="var(--accent-amber)" stroke-width="1.2"/>
@@ -424,9 +436,9 @@
     <text x="1091" y="554" text-anchor="middle" class="font-mono txt-emerald" font-size="12.5" font-weight="800">M</text>
     <text x="1091" y="568" text-anchor="middle" class="font-sans text-secondary" font-size="9.5" font-weight="600">Budget</text>
 
-    <!-- N: Violet outline -->
-    <rect x="1136" y="537" width="74" height="38" rx="8" fill="var(--tint-violet)" stroke="var(--accent-violet)" stroke-width="1.2" stroke-dasharray="3 2"/>
-    <text x="1173" y="554" text-anchor="middle" class="font-mono txt-violet" font-size="12.5" font-weight="800">N</text>
+    <!-- N: Dashed muted -->
+    <rect x="1136" y="537" width="74" height="38" rx="8" fill="none" stroke="var(--text-muted)" stroke-width="1.2" stroke-dasharray="3 2"/>
+    <text x="1173" y="554" text-anchor="middle" class="font-mono text-secondary" font-size="12.5" font-weight="800">N</text>
     <text x="1173" y="568" text-anchor="middle" class="font-sans text-secondary" font-size="9.5" font-weight="600">Active Wave</text>
   </g>
 

@@ -1,7 +1,9 @@
 """Behavioral tests for `_card_file_lock` context manager and `_stamp_retired_shift_cards`."""
 from __future__ import annotations
 
+import importlib.util
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -40,16 +42,27 @@ def test_card_file_lock_releases_on_exception(tmp_path: Path) -> None:
 def test_card_file_lock_fallback_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(common, "_bus_io_file_lock", None)
+    # Exercise the real ImportError fallback branch without mutating private attrs
+    # on the shared `fractalpus.supervisor.common` module.
+    monkeypatch.setitem(sys.modules, "fractalpus.bus_io", None)
+    spec = importlib.util.spec_from_file_location(
+        "_supervisor_common_fallback_test",
+        Path(common.__file__),
+    )
+    assert spec is not None and spec.loader is not None
+    fallback_common = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fallback_common)
+
     card_path = tmp_path / "card.json"
     card_path.write_text("{}", encoding="utf-8")
 
-    with _card_file_lock(card_path):
-        assert _is_card_lock_held(card_path)
-        with _card_file_lock(card_path):
-            assert _is_card_lock_held(card_path)
-        assert _is_card_lock_held(card_path)
-    assert not _is_card_lock_held(card_path)
+    with fallback_common._card_file_lock(card_path):
+        assert fallback_common._is_card_lock_held(card_path)
+        assert (tmp_path / ".card.json.lock").exists()
+        with fallback_common._card_file_lock(card_path):
+            assert fallback_common._is_card_lock_held(card_path)
+        assert fallback_common._is_card_lock_held(card_path)
+    assert not fallback_common._is_card_lock_held(card_path)
 
 
 def test_stamp_retired_shift_cards_end_to_end(tmp_path: Path) -> None:

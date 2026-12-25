@@ -86,7 +86,8 @@ def test_simulated_wheel_plugin_root_scripts_resolution(tmp_path: Path) -> None:
 
     probe = "\n".join(
         [
-            "import json",
+            "import json, sys",
+            f"sys.path.insert(0, {str(site_packages)!r})",
             "import fractalpus._paths as paths",
             "import fractalpus.bus_cells._deps as bus_deps",
             "import fractalpus.vitals.common as vitals_common",
@@ -108,7 +109,7 @@ def test_simulated_wheel_plugin_root_scripts_resolution(tmp_path: Path) -> None:
         ]
     )
     proc = subprocess.run(
-        [sys.executable, "-B", "-s", "-c", probe],
+        [sys.executable, "-B", "-S", "-c", probe],
         cwd=str(empty_cwd),
         env=env,
         capture_output=True,
@@ -149,8 +150,16 @@ def test_simulated_wheel_fallback_without_paths_import(tmp_path: Path) -> None:
 
     probe = "\n".join(
         [
-            "import importlib.util, json, pathlib",
+            "import importlib, importlib.util, json, pathlib, sys",
             f"sp = pathlib.Path({str(site_packages)!r})",
+            "sys.path.insert(0, str(sp))",
+            "sys.modules['fractalpus._paths'] = None",
+            "try:",
+            "    importlib.import_module('fractalpus._paths')",
+            "except ModuleNotFoundError:",
+            "    pass",
+            "else:",
+            "    raise AssertionError('fractalpus._paths must raise ModuleNotFoundError in fallback probe')",
             "def load_mod(name, path):",
             "    spec = importlib.util.spec_from_file_location(name, path)",
             "    mod = importlib.util.module_from_spec(spec)",
@@ -170,7 +179,7 @@ def test_simulated_wheel_fallback_without_paths_import(tmp_path: Path) -> None:
         ]
     )
     proc = subprocess.run(
-        [sys.executable, "-B", "-s", "-c", probe],
+        [sys.executable, "-B", "-S", "-c", probe],
         cwd=str(empty_cwd),
         env=env,
         capture_output=True,

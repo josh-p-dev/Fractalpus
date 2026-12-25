@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
+import importlib.util
 import json
 import pathlib
 import subprocess
@@ -40,8 +42,52 @@ from fractalpus.bus_cells import status_retire_helpers_cell
 from fractalpus.cartridges.composer import CARTRIDGE_FILE_SUFFIX, CartridgeV1
 from fractalpus.rsi import consult as rsi_consult
 from fractalpus.squads.speciation_engine import SquadBlueprintV1, SquadMemberV1
-from hooks import session_start
-from hooks.guards import _topology as guard_topology
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+def _load_hooks_modules() -> tuple[Any, Any]:
+    """Load hooks.session_start and hooks.guards._topology without mutating sys.path."""
+    hooks_dir = REPO_ROOT / "hooks"
+    guards_dir = hooks_dir / "guards"
+
+    if "hooks" not in sys.modules:
+        hooks_pkg = types.ModuleType("hooks")
+        hooks_pkg.__path__ = [str(hooks_dir)]
+        hooks_pkg.__package__ = "hooks"
+        sys.modules["hooks"] = hooks_pkg
+
+    session_start_mod = sys.modules.get("hooks.session_start")
+    if session_start_mod is None:
+        ss_path = hooks_dir / "session_start.py"
+        spec = importlib.util.spec_from_file_location("hooks.session_start", str(ss_path))
+        assert spec is not None and spec.loader is not None, f"Cannot load {ss_path}"
+        session_start_mod = importlib.util.module_from_spec(spec)
+        sys.modules["hooks.session_start"] = session_start_mod
+        setattr(sys.modules["hooks"], "session_start", session_start_mod)
+        spec.loader.exec_module(session_start_mod)
+
+    guards_mod = sys.modules.get("hooks.guards")
+    if guards_mod is None:
+        spec = importlib.util.spec_from_file_location(
+            "hooks.guards",
+            str(guards_dir / "__init__.py"),
+            submodule_search_locations=[str(guards_dir)],
+        )
+        assert spec is not None and spec.loader is not None, f"Cannot load {guards_dir}"
+        guards_mod = importlib.util.module_from_spec(spec)
+        sys.modules["hooks.guards"] = guards_mod
+        setattr(sys.modules["hooks"], "guards", guards_mod)
+        spec.loader.exec_module(guards_mod)
+
+    topology_mod = sys.modules.get("hooks.guards._topology")
+    if topology_mod is None:
+        topology_mod = importlib.import_module("hooks.guards._topology")
+
+    return session_start_mod, topology_mod
+
+
+session_start, guard_topology = _load_hooks_modules()
 
 config_loader = bus_deps.config_loader
 org_bus = resolve_org_bus()

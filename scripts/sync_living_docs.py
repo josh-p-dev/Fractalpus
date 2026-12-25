@@ -1269,6 +1269,7 @@ def collect_canonical_facts(
         "gears": config_defaults["gears"],
         "topology": config_defaults["topology"],
         "shift_budgets": config_defaults["shift_budgets"],
+        "repo_root": str(repo_root),
     }
 
     facts["roadmap_block"] = _fallback_roadmap_block(version, repo, facts)
@@ -1315,18 +1316,29 @@ def _render_capabilities_and_roadmap(facts: dict[str, Any]) -> str:
         lines.append(
             "| **Project Ghost Hands (MAX CUL v4, `v3.4.0+`)** | 3-tier Windows HDESK + Watchable Virtual Desktops + Dual-Mode Real Chrome/Edge Swarm Bridge + zero-Rust Windows binaries + Autonomic Tier A/B policy + **Hard Privacy Rail** (private local captures only; public repo contains approved synthetic artwork/SVGs only). | *\"Drive desktop apps or parallel browsers with Ghost Hands under Tier A/B safety rails.\"* | `fractalpus hands status` / `fractalpus cul status` |"
         )
+    root_path = Path(facts["repo_root"]) if facts.get("repo_root") else None
+    jev_setup_link = (
+        "./guide/JEV-SETUP.md"
+        if root_path is None or (root_path / "docs" / "guide" / "JEV-SETUP.md").is_file()
+        else "./JEV-SETUP.md"
+    )
+    peer_rev_link = (
+        "./reference/PEER-REVIEWERS.md"
+        if root_path is None or (root_path / "docs" / "reference" / "PEER-REVIEWERS.md").is_file()
+        else "./PEER-REVIEWERS.md"
+    )
     lines.extend([
         f"| **Rev 40 QualityMaxx Model Routing (`fractalpus.config.json`)** | Config-driven default tiers: L0 `{m_l0}`, L1 `{m_l1}`, L2 `{m_l2}`, L3 `{m_l3}`, Worker `{m_worker}` with auto-transmission gears (`eco` / `cruise` / `high` / `overdrive`). | *\"Inspect active model tiers and auto-transmission gear routing.\"* | `fractalpus models show` / `fractalpus gear show` |",
         "| **Sleep Consolidation & Living Brain Engine (`v3.0–v3.3`)** | Auto-graveyard antibody injection, cognitive-trace to `$0` local SmartScript mining, GEPA evolving specialization overlays, watch/shift compaction, and post-release sleep consolidation. | *\"Run sleep consolidation and inspect recent graveyard antibodies.\"* | `fractalpus rsi cycle` / `fractalpus script list` |",
         "| **RepoGraph Co-Change Disjoint Wave Planner & Box-A/Box-Z Tournament** | Incremental AST + co-change wave planner (`0` file overlaps) paired with Box-A/Box-Z speculative patch tournaments for safe parallel execution. | *\"Plan disjoint parallel waves from the RepoGraph co-change index.\"* | `fractalpus status` / `fractalpus capabilities --json` |",
         "| **Auto-CUL Visual PR Gate & MAX CUL v4 Offline Replay Lab** | Deterministic-first UI automation (`fractalpus/cul/`), zero-Rust Windows binaries, Playwright visual QA, and offline static `docs/cul/Fractalpus-CUL-Lab.html`. | *\"Run the CUL visual QA gate or offline replay validator.\"* | `fractalpus cul visual-qa` / `node docs/cul/check.mjs --self-test` |",
-        f"| **Hosted `jev-1.16.0` Auto-Transmission ({auto_tx}) + `$0` Local Deterministic Tiers** | Hosted HTTPS API (`https://api.typesafe.ai`, model `jev-1.16.0`, `gear_state.auto_transmission` {auto_tx}, with deterministic offline parity) for sub-200ms triage and vision; only local deterministic tiers (UIA/DXGI/DOM/SmartScripts) run at `$0` local. See [JEV-SETUP.md](./JEV-SETUP.md). | *\"Check hosted Jev API configuration or run deterministic offline parity.\"* | `fractalpus jev calibrate` / `fractalpus doctor --json` |",
+        f"| **Hosted `jev-1.16.0` Auto-Transmission ({auto_tx}) + `$0` Local Deterministic Tiers** | Hosted HTTPS API (`https://api.typesafe.ai`, model `jev-1.16.0`, `gear_state.auto_transmission` {auto_tx}, with deterministic offline parity) for sub-200ms triage and vision; only local deterministic tiers (UIA/DXGI/DOM/SmartScripts) run at `$0` local. See [JEV-SETUP.md]({jev_setup_link}). | *\"Check hosted Jev API configuration or run deterministic offline parity.\"* | `fractalpus jev calibrate` / `fractalpus doctor --json` |",
         "| **Unlimited Parallelism (`#unlimited` / `null` Default)** | Zero arbitrary slot caps across all orchestration tiers (`max_parallel_l1: null`, `max_parallel_l2_per_l1: null`, `max_workers_per_l2: null`, `max_parallel_l3_per_l2: null`, `max_subagents_per_l3: null`). Bounded only by disjoint file ownership and host resources. | *\"Fan out all disjoint specialist slices without artificial slot caps.\"* | `fractalpus capabilities --json` |",
         f"| **Strict 4-Tier Parallel Specialists & `<={sniper_max_files}`-File Sniper Fast Path** | Hierarchical **L0 -> L1 -> L2 -> Mode A L3 -> Native `/swarm`** orchestration with strictly disjoint file ownership and isolated git worktrees, plus a 1-hop sniper fast path for focused fixes (`topology.sniper_max_files: {sniper_max_files}`). | *\"Spin up specialist workers on disjoint files, or use a 1-hop sniper for `<={sniper_max_files}` files.\"* | `fractalpus dispatch --help` / `fractalpus bus launch-sniper` |",
         f"| **Automatic Context & Shift Rotation (`{level_count}x{role_count}` DRY PCP)** | Tracks token/turn budgets (`{sub_y}/{sub_r}` turns sub-L0, `{l0_y}/{l0_r}` turns L0), rotates stale shifts losslessly via `SHIFT_HANDOFF.md`/`.json`, and renders canonical Post-Compaction Prompts (**PCP `{level_count}x{role_count}`** matrix: {level_count} levels x {role_count} roles). | *\"Check shift budgets and rotate to a fresh shift with a lossless handoff.\"* | `fractalpus pcp render` |",
         "| **Living RSI & Hash-Sealed Receipts** | Closed-loop self-improvement (`fractalpus/rsi/`) with SHA-256 / HMAC-sealed holdout receipts (`fractalpus/holdout_gate.py`) and `SingularityArena` regression gating. | *\"Check RSI status and verify hash-sealed holdout receipts.\"* | `fractalpus rsi status` / `fractalpus doctor --json` |",
         "| **GitHub Issues & Project v2 Coordination** | Syncs Epics, native Sub-Issues, `level:L0..L3` labels, PR-closing links, and GitHub Project v2 status columns directly from the CLI. | *\"Sync this epic and its sub-issues with the GitHub Project board.\"* | `fractalpus board sync` / `fractalpus project-sync` |",
-        "| **Cross-Family Peer Review (Strictly Opt-In)** | External `peer_sniper`, **Codex**, and **Claude Code** reviewers are disabled by default (`models.peer_sniper_enabled: false`, `peer_reviewers.codex.enabled: false`, `peer_reviewers.claude_code.enabled: false`) — zero silent external API calls. See [PEER-REVIEWERS.md](./PEER-REVIEWERS.md). | *\"Only if explicitly opted in, run a cross-family peer review on this PR diff.\"* | `fractalpus review --cross-family` |",
+        f"| **Cross-Family Peer Review (Strictly Opt-In)** | External `peer_sniper`, **Codex**, and **Claude Code** reviewers are disabled by default (`models.peer_sniper_enabled: false`, `peer_reviewers.codex.enabled: false`, `peer_reviewers.claude_code.enabled: false`) — zero silent external API calls. See [PEER-REVIEWERS.md]({peer_rev_link}). | *\"Only if explicitly opted in, run a cross-family peer review on this PR diff.\"* | `fractalpus review --cross-family` |",
         f"| **Dad-Mode CLI & Live Probes (`{cli_count}` Commands, Honesty Ladder)** | Single-command health, repair, and `LIVE_VERIFIED` capability probes across `{cli_count}` top-level CLI commands, `{skill_count}` bundled skills, `{script_count}` scripts, and `{registered_organs_count}` registered organ probes (`fractalpus status`, `doctor --fix`, `capabilities --verify-live`). | *\"Check repo status, auto-fix safe drift, and run live capability probes.\"* | `fractalpus status` / `fractalpus doctor --fix` / `fractalpus capabilities --verify-live` |",
         "",
         "---",

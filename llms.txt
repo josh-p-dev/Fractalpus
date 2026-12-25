@@ -1,7 +1,7 @@
 # Fractalpus (`3.8.2`)
 
 > **Multi-level agent organization OS** (*Octopus fractalis agenticus*). Pure Python 3.10+ stdlib (`schema_version: "1.0"`). Strict 4-tier `L0 -> L1 -> L2 -> Mode A L3 -> Native /swarm` topology, `5x9` DRY PCP context recovery, GitHub Epics/Sub-Issues memory, lossless shift handoffs, and living RSI telemetry.
-> **Start here:** [`docs/AGENT-ONBOARDING-INTERVIEW.md`](docs/AGENT-ONBOARDING-INTERVIEW.md) | [`docs/README.md`](docs/README.md) | [`README.md`](README.md) | [`CHANGELOG.md`](CHANGELOG.md) | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md)
+> **Start here:** [`docs/AGENT-ONBOARDING-INTERVIEW.md`](docs/guide/AGENT-ONBOARDING-INTERVIEW.md) | [`docs/README.md`](docs/README.md) | [`README.md`](README.md) | [`CHANGELOG.md`](CHANGELOG.md) | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md)
 
 ## Quickstart & Release Wheel
 
@@ -97,10 +97,11 @@ Evolved from v2.8.0's 5x8 (40-pair) PCP matrix to 5x9 (45-pair) with mutation_ve
 <!-- FRACTALPUS:AUTOGEN:START -->
 ## Live `v3.8.2` Capabilities & Parity Snapshot
 
-- **Parity & Sync:** `v3.8.2` · `82` top-level CLI commands · `5` PCP levels × `9` core PCP roles · `18` bundled skills · `68` scripts · synced via `scripts/sync_living_docs.py` (offline CI gate).
-- **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`), plus `adaptive_topology.sniper_max_files: 10`.
+- **Parity & Sync:** `v3.8.2` · `82` top-level CLI commands · `5` PCP levels × `9` core PCP roles · `18` bundled skills · `68` scripts · `9` registered organ probes · synced via `scripts/sync_living_docs.py` (offline CI gate).
+- **Rev 40 QualityMaxx Model Defaults:** L0 `gemini-4-neon-xhigh` · L1 `gemini-4-neon-high` · L2 `gemini-4-neon-medium` · L3 `gemini-helium-high` · Worker `gemini-helium-medium` (`gear_default=cruise`).
+- **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`), plus `topology.sniper_max_files: 20`.
 - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
-- **Capability Index (`fractalpus.capability_discovery`):** `smartscripts_count=0`, `enabled_capabilities_count=0`.
+- **Capability Index (`fractalpus.capability_discovery`):** `smartscripts_count=0`, `enabled_capabilities_count=0` (verify live receipts via `fractalpus capabilities --verify-live`).
 - **`v3.8.2` Highlights (`CHANGELOG.md`):** **Topology Guard — Ban L0/L1/L2 `research` Subagents (`#2220`, `#2222`):** Hard-banned `invoke_subagent(research)` from L0/L1/L2 in… · **Exorcist Bus Manifest Emission & Dogfood Harvest Fixes (`#2220`, `#2222`):** Auto-emitted ready-to-launch `fractalpus bus` council… · **`bus_cells` Concurrent Lazy-Loading Race (`#2220`, `#2222`):** Fixed `fractalpus/bus_cells` concurrent lazy-cell loading race (`call_cs`…
 - **Release History:** Older release notes live in [`CHANGELOG.md`](CHANGELOG.md).
 <!-- FRACTALPUS:AUTOGEN:END -->
@@ -124,7 +125,7 @@ Deterministic 6-layer precedence (lowest to highest):
 
 ## Docs Index
 
-- **Onboarding & Ops:** [`README.md`](README.md), [`docs/README.md`](docs/README.md), [`CHANGELOG.md`](CHANGELOG.md), [`LICENSE`](LICENSE), [`docs/AGENT-ONBOARDING-INTERVIEW.md`](docs/AGENT-ONBOARDING-INTERVIEW.md), [`docs/AGENT-SETUP.md`](docs/AGENT-SETUP.md), [`docs/UPGRADING.md`](docs/UPGRADING.md), [`docs/UPGRADE-AND-MIGRATION.md`](docs/UPGRADE-AND-MIGRATION.md)
-- **Architecture & Philosophy:** [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/ORIGIN_AND_PHILOSOPHY.md`](docs/ORIGIN_AND_PHILOSOPHY.md), [`docs/CAPABILITIES-AND-ROADMAP.md`](docs/CAPABILITIES-AND-ROADMAP.md), [`docs/FRONTIER-RESEARCH.md`](docs/FRONTIER-RESEARCH.md), [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md)
-- **Gearing, Reviewers & Co-Swarm:** [`docs/GEAR_SHIFTING.md`](docs/GEAR_SHIFTING.md), [`docs/MODEL_GEARING_CONFIG.md`](docs/MODEL_GEARING_CONFIG.md), [`docs/PEER-REVIEWERS.md`](docs/PEER-REVIEWERS.md), [`docs/W23E_MULTI_HUMAN_COSWARM.md`](docs/W23E_MULTI_HUMAN_COSWARM.md), [`docs/wave11_cli.md`](docs/wave11_cli.md)
-- **Vitals, Jev & CUL:** [`docs/META_RSI_VITALS.md`](docs/META_RSI_VITALS.md), [`docs/borax_anti_stub_enforcer.md`](docs/borax_anti_stub_enforcer.md), [`docs/JEV-SETUP.md`](docs/JEV-SETUP.md), [`docs/JEV_HOT_LOOP.md`](docs/JEV_HOT_LOOP.md), [`docs/JEV_LIVE_INTEGRATION.md`](docs/JEV_LIVE_INTEGRATION.md), [`docs/cul/README.md`](docs/cul/README.md)
+- **Onboarding & Ops:** [`README.md`](README.md), [`docs/README.md`](docs/README.md), [`CHANGELOG.md`](CHANGELOG.md), [`LICENSE`](LICENSE), [`docs/AGENT-ONBOARDING-INTERVIEW.md`](docs/guide/AGENT-ONBOARDING-INTERVIEW.md), [`docs/AGENT-SETUP.md`](docs/AGENT-SETUP.md), [`docs/UPGRADING.md`](docs/reference/UPGRADING.md), [`docs/UPGRADE-AND-MIGRATION.md`](docs/reference/UPGRADE-AND-MIGRATION.md)
+- **Architecture & Philosophy:** [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/ORIGIN_AND_PHILOSOPHY.md`](docs/reference/ORIGIN_AND_PHILOSOPHY.md), [`docs/CAPABILITIES-AND-ROADMAP.md`](docs/CAPABILITIES-AND-ROADMAP.md), [`docs/FRONTIER-RESEARCH.md`](docs/reference/FRONTIER-RESEARCH.md), [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md)
+- **Gearing, Reviewers & Co-Swarm:** [`docs/GEAR_SHIFTING.md`](docs/guide/GEAR_SHIFTING.md), [`docs/MODEL_GEARING_CONFIG.md`](docs/reference/MODEL_GEARING_CONFIG.md), [`docs/PEER-REVIEWERS.md`](docs/reference/PEER-REVIEWERS.md), [`docs/W23E_MULTI_HUMAN_COSWARM.md`](docs/archive/research/W23E_MULTI_HUMAN_COSWARM.md), [`docs/wave11_cli.md`](docs/archive/research/wave11_cli.md)
+- **Vitals, Jev & CUL:** [`docs/META_RSI_VITALS.md`](docs/reference/META_RSI_VITALS.md), [`docs/borax_anti_stub_enforcer.md`](docs/reference/borax_anti_stub_enforcer.md), [`docs/JEV-SETUP.md`](docs/guide/JEV-SETUP.md), [`docs/JEV_HOT_LOOP.md`](docs/reference/JEV_HOT_LOOP.md), [`docs/JEV_LIVE_INTEGRATION.md`](docs/reference/JEV_LIVE_INTEGRATION.md), [`docs/cul/README.md`](docs/cul/README.md)

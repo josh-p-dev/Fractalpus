@@ -4,9 +4,9 @@
 
 This guide is for both human maintainers and autonomous AI agents (Antigravity, Codex, Claude Code, Cursor, or custom harnesses) installing, configuring, and verifying **Fractalpus `v3.8.2`** (*Octopus fractalis agenticus*).
 
-> **For Agents Reading This Repo:** If a user asks you to set up, onboard, configure, tune, or upgrade Fractalpus in their repository, **follow [`AGENT-ONBOARDING-INTERVIEW.md`](AGENT-ONBOARDING-INTERVIEW.md) first**. It provides the Phase 0 auto-inspection checklist, Day-1 branching setup interview, and Day-2+ lifecycle routing table, linking back here only for deep schema/CLI details.
+> **For Agents Reading This Repo:** If a user asks you to set up, onboard, configure, tune, or upgrade Fractalpus in their repository, **follow [`AGENT-ONBOARDING-INTERVIEW.md`](guide/AGENT-ONBOARDING-INTERVIEW.md) first**. It provides the Phase 0 auto-inspection checklist, Day-1 branching setup interview, and Day-2+ lifecycle routing table, linking back here only for deep schema/CLI details.
 
-> **Flagship docs:** [`../README.md`](../README.md) · [`ARCHITECTURE.md`](ARCHITECTURE.md) · [`FRONTIER-RESEARCH.md`](FRONTIER-RESEARCH.md) · [`../llms.txt`](../llms.txt) (ultra-compact machine manifest).
+> **Flagship docs:** [`../README.md`](../README.md) · [`ARCHITECTURE.md`](ARCHITECTURE.md) · [`FRONTIER-RESEARCH.md`](reference/FRONTIER-RESEARCH.md) · [`../llms.txt`](../llms.txt) (ultra-compact machine manifest).
 
 ---
 
@@ -111,14 +111,15 @@ Files stamped by `fractalpus init`:
 
 - **Polyglot profiling (`init --auto`):** Zero-config discovery across root and nested monorepo package manifests (**Python / TS / Rust / Go**), auto-wiring `merge_train.default_test_cmd` with the detected test runner(s) (never falling back to `pytest` on non-Python repositories) and seeding `merge_train.high_risk_globs` routed through `scripts/ci_router.py` and consumed by `merge_train.assess_risk`. When `git remote get-url origin` resolves to a GitHub `owner/repo` (SSH or HTTPS), `github.repo` is populated with `github.enforce_issue_binding: true` and `require_sub_issues_per_wave: true`; when `github.repo` is empty/unconfigured, both flags default to `false` for local-first operation.
 - **Offline-safe diagnostics (`fractalpus doctor`):** Reports detected repository binaries on `PATH` under `repo_toolchains` (`PASS`/`WARN`) and surfaces optional accelerators (`jev`, `astra`) under `accelerators` as `ready` or `degraded_offline_safe` (advisory only — never `FAIL`). Pass `--fix` to auto-fix `.ops/fractalpus.lock.json` version drift and orphaned staging directories.
-- **Capability discovery & bridges (`fractalpus discover`):** Probes agent harnesses, toolchains, and primitive gaps, and exports/checks idempotent cross-harness bridges (`--export-bridges [--harnesses codex,claude,cursor,generic] [--dry-run] [--check]`). See [`CROSS_HARNESS_DISCOVERY.md`](CROSS_HARNESS_DISCOVERY.md).
+- **Capability discovery & bridges (`fractalpus discover`):** Probes agent harnesses, toolchains, and primitive gaps, and exports/checks idempotent cross-harness bridges (`--export-bridges [--harnesses codex,claude,cursor,generic] [--dry-run] [--check]`). See [`CROSS_HARNESS_DISCOVERY.md`](guide/CROSS_HARNESS_DISCOVERY.md).
 - **Rev 40 QualityMaxx `eco` gear defaults:** `eco` routes `l0` to `gemini-4-neon-xhigh`, `l1` to `gemini-4-neon-high` / `gemini-helium-high`, `l2` / `l3` / `worker` to `gemini-helium-medium`, `peer_sniper` to `gemini-4-neon-medium`, and `native_verifier` to `gemini-4-neon-high`.
 
 <!-- FRACTALPUS:AUTOGEN:START -->
 > **Live Release Summary (`v3.8.2` — Auto-Synced):**
-> - **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`) — zero arbitrary slot caps; bounded only by disjoint file ownership and physical backpressure.
+> - **Parallelism & Adaptive Topology:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`) plus `topology.sniper_max_files: 20` — zero arbitrary slot caps; bounded only by disjoint file ownership and physical backpressure.
+> - **Rev 40 QualityMaxx Defaults:** L0 `gemini-4-neon-xhigh` · L1 `gemini-4-neon-high` · L2 `gemini-4-neon-medium` · L3 `gemini-helium-high` · Worker `gemini-helium-medium` (`models.peer_sniper_enabled: false`).
 > - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
-> - **Verified Surface Parity:** `82` top-level `fractalpus` CLI commands · `5` PCP levels × `9` core PCP roles · `18` bundled skills · `68` scripts.
+> - **Verified Surface Parity:** `82` top-level `fractalpus` CLI commands · `5` PCP levels × `9` core PCP roles · `18` bundled skills · `68` scripts · `9` registered organ probes (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`).
 > - **Latest Highlights (`v3.8.2` from `CHANGELOG.md`):**
 >   - **Topology Guard — Ban L0/L1/L2 `research` Subagents (`#2220`, `#2222`):** Hard-banned `invoke_subagent(research)` from L0/L1/L2 in `hooks/fractal_topology_guard.py` (and `rules/AGENTS.md`…
 >   - **Exorcist Bus Manifest Emission & Dogfood Harvest Fixes (`#2220`, `#2222`):** Auto-emitted ready-to-launch `fractalpus bus` council manifests from `fractalpus/exorcist.py` and fixed dogfood harvest bugs…
@@ -151,13 +152,13 @@ Key nested v3 surfaces:
 | `fractalpus capabilities` | `[--repo <dir>]`, `[--json]`, `[--out <path>]` | Machine-readable CLI & runtime capability manifest (`--out` writes UTF-8 without BOM) |
 | `fractalpus ci-local` | `[--repo <dir>] [--json] [options]` | Run local CI verification gates (lint, unit tests, hygiene) |
 | `fractalpus contribute` | `[subcmd] [options]` | Contributor economy ledger, bounty/attestation, and reward accounting |
-| `fractalpus crosscheck` | `--base <sha> --a <sha> --b <sha> [options]` | 4-variant behavioral crosscheck CLI backed by `behavioral_crosscheck` ([`docs/wave11_cli.md`](wave11_cli.md)) |
+| `fractalpus crosscheck` | `--base <sha> --a <sha> --b <sha> [options]` | 4-variant behavioral crosscheck CLI backed by `behavioral_crosscheck` ([`docs/wave11_cli.md`](archive/research/wave11_cli.md)) |
 | `fractalpus cul` | `status`, `topology`, `operator --owned-window-demo`, `capture --hwnd owned-demo`, `probe --text <query>`, `find --image <path> --query <text>`, `replay`, `auth`, `kill-switch {engage\|status\|clear}` | Fail-closed Computer Use Layer wrapper (with safety hook & optional Rust `cul_cli` binary) for owned-window perception, transactional input, atomic kill-switch, and `.ops/cul_outcomes.jsonl` telemetry ([`skills/cul/SKILL.md`](../skills/cul/SKILL.md)) |
 | `fractalpus hands` | `status`, `desktop`, `act`, `windows`, `capture`, `browse`, `attach`, `policy` | Ghost Hands universal OS Desktop Apps/GUIs across Isolated HDESKs, Virtual Desktops 2..N, and Co-Pilot (FIRST/EQUAL) + Parallel Real Browsers; Tier-A auto / Tier-B human-gated |
 | `fractalpus doctor` | `[--repo <dir>] [--fix] [--json]` | Verify config, schema, hooks, `git`/`gh` CLIs, core runtime scripts, `.ops/` health, offline-safe `repo_toolchains` (detected binaries on `PATH` as `PASS`/`WARN`), and advisory `accelerators` (`jev` and `astra` as `ready` vs `degraded_offline_safe` — never `FAIL`); `--fix` auto-fixes lockfile version drift and orphaned staging dirs |
 | `fractalpus dogfood` | `run [--ops-dir <dir>] [--repo-root <dir>] [--unit-only] [--json] [--json-out <path>]` | Run the self-host 6-engine dogfood cycle |
 | `fractalpus fleet` | `add`, `list`, `remove` | Manage the multi-repo fleet registry for batch upgrades |
-| `fractalpus gear` | `show\|set <eco\|cruise\|high\|overdrive> [--scope <org\|epic:N\|slot:name\|path:glob>] [--min-gear ...] [--max-gear ...] [--override]` | Inspect or set automatic transmission gears and envelopes ([`docs/GEAR_SHIFTING.md`](GEAR_SHIFTING.md)) |
+| `fractalpus gear` | `show\|set <eco\|cruise\|high\|overdrive> [--scope <org\|epic:N\|slot:name\|path:glob>] [--min-gear ...] [--max-gear ...] [--override]` | Inspect or set automatic transmission gears and envelopes ([`docs/GEAR_SHIFTING.md`](guide/GEAR_SHIFTING.md)) |
 | `fractalpus init` | `[repo_dir] [--auto] [--interactive] [--preset <name>] ...` | Bootstrap a repository (defaults to `.`) with `AGENTS.md`, `.ops/` (including Day-1 `.ops/fractalpus.lock.json`), and optional `.codex/` bridge |
 | `fractalpus install` | `[--mode symlink\|copy] [--target <dir>] [--force]` | Install the bundled plugin tree into your harness plugins directory |
 | `fractalpus jit` | `[--trials <n>] [--json]` | Run Trace JIT stack-descent ablation and guard checks |
@@ -170,13 +171,13 @@ Key nested v3 surfaces:
 | `fractalpus profile` | `[--ledger <path>] [--json]` | Inspect cognitive trace profiler ledger and spend summaries |
 | `fractalpus script` | `record`, `compile`, `run`, `list`, `inspect`, `heal`, `rollback`, `stats` | Record, compile, run, list, inspect, heal, rollback, and stat SmartScripts |
 | `fractalpus status` | `[--repo <dir>]` | Inspect plugin version, install mode/target, repo schema, overrides, and legacy conflicts |
-| `fractalpus team` | `join`, `lease`, `renew`, `release`, `status`, `branch` | Multi-human co-swarm coordination with GitHub-native TTL leases, fencing tokens, and `swarm/<handle>/<slug>` branches ([`docs/W23E_MULTI_HUMAN_COSWARM.md`](W23E_MULTI_HUMAN_COSWARM.md)) |
+| `fractalpus team` | `join`, `lease`, `renew`, `release`, `status`, `branch` | Multi-human co-swarm coordination with GitHub-native TTL leases, fencing tokens, and `swarm/<handle>/<slug>` branches ([`docs/W23E_MULTI_HUMAN_COSWARM.md`](archive/research/W23E_MULTI_HUMAN_COSWARM.md)) |
 | `fractalpus tablets` | `[--registry-dir <dir>] [--json]` | Inspect `FederatedRegistry` tablets and bundle hygiene |
 | `fractalpus top` | `[--ops-dir <dir>] [--json]` | Live supervisor & stall-recovery dashboard backed by `org_bus_supervisor.py` |
-| `fractalpus train` | `run --branches feature-a feature-b --crosscheck [--crosscheck-policy {advisory,gate,gate_p0}] [--crosscheck-cmd <cmd>]` | Merge-train execution with streamed `ci_router` checks, `gate_p0` default behavioral crosscheck for 2+ branches (`advisory` otherwise), and Live Jev perception ([`docs/wave11_cli.md`](wave11_cli.md)) |
+| `fractalpus train` | `run --branches feature-a feature-b --crosscheck [--crosscheck-policy {advisory,gate,gate_p0}] [--crosscheck-cmd <cmd>]` | Merge-train execution with streamed `ci_router` checks, `gate_p0` default behavioral crosscheck for 2+ branches (`advisory` otherwise), and Live Jev perception ([`docs/wave11_cli.md`](archive/research/wave11_cli.md)) |
 | `fractalpus upgrade` | `[--from-github] [--ref <ref>] [--repo <dir> \| --all-repos] [--dry-run] [--json]` | Pull updates from GitHub (pinning `.ops/fractalpus.lock.json`), run idempotent migrations, and verify with `doctor` |
-| `fractalpus vitals` | `[--assert-live] [--strict-advisory] [--json] [--repo-root <path>] [--config <path>]` | Organizational vitals, anti-dormancy, and `borax_stub_audit` checker with `--assert-live` enforcement (`CRITICAL` alarm on `p0_count > 0`), backed by `scripts/org_vitals.py` ([`docs/META_RSI_VITALS.md`](META_RSI_VITALS.md), [`docs/borax_anti_stub_enforcer.md`](borax_anti_stub_enforcer.md)) |
-| `fractalpus watch` | `<subcmd> [options]` | Standing evidence watch and idempotent wake CLI backed by `jev_watch` ([`docs/wave11_cli.md`](wave11_cli.md)) |
+| `fractalpus vitals` | `[--assert-live] [--strict-advisory] [--json] [--repo-root <path>] [--config <path>]` | Organizational vitals, anti-dormancy, and `borax_stub_audit` checker with `--assert-live` enforcement (`CRITICAL` alarm on `p0_count > 0`), backed by `scripts/org_vitals.py` ([`docs/META_RSI_VITALS.md`](reference/META_RSI_VITALS.md), [`docs/borax_anti_stub_enforcer.md`](reference/borax_anti_stub_enforcer.md)) |
+| `fractalpus watch` | `<subcmd> [options]` | Standing evidence watch and idempotent wake CLI backed by `jev_watch` ([`docs/wave11_cli.md`](archive/research/wave11_cli.md)) |
 | `fractalpus worktree` (alias: `fractalpus worktrees`) | `gc \| [subcmd] [options]` | Manage and garbage-collect (`gc`) isolated agent git worktrees |
 | `fractalpus wire` | `protocol`, `bridge` | Run wire protocol (`wire_protocol`) or shadow fleet bridge (`wire_fleet_bridge`) commands |
 | `fractalpus quorum` | `[--json]` | Run quorum consensus and voting checks |
@@ -226,11 +227,11 @@ Key nested v3 surfaces:
 | `fractalpus supervisor-daemon` | `[args...]` | `120s/240s` Heartbeat Supervisor daemon for non-freezing swarms |
 | `fractalpus voi-plan` | `[args...]` | Value-of-Information (VoI) Scout Allocator and wave planner |
 
-> **Merge-train crosscheck:** `fractalpus train run --branches feature-a feature-b --crosscheck [--crosscheck-policy {advisory,gate,gate_p0}] [--crosscheck-cmd <cmd>]` runs the 4-variant behavioral crosscheck during train execution (`--branches` is required; defaults to enabled with `gate_p0` for 2+ branches, `advisory` otherwise) and attaches `crosscheck_result` to the receipt (see [`docs/wave11_cli.md`](wave11_cli.md)).
+> **Merge-train crosscheck:** `fractalpus train run --branches feature-a feature-b --crosscheck [--crosscheck-policy {advisory,gate,gate_p0}] [--crosscheck-cmd <cmd>]` runs the 4-variant behavioral crosscheck during train execution (`--branches` is required; defaults to enabled with `gate_p0` for 2+ branches, `advisory` otherwise) and attaches `crosscheck_result` to the receipt (see [`docs/wave11_cli.md`](archive/research/wave11_cli.md)).
 
 ### Fleet Lifecycle & Upgrade (`v3.8.2`)
 
-See [`UPGRADING.md`](UPGRADING.md) or invoke `/upgrade` ([`skills/upgrade/SKILL.md`](../skills/upgrade/SKILL.md)) for full upgrade & `SessionStart` auto-sync details.
+See [`UPGRADING.md`](reference/UPGRADING.md) or invoke `/upgrade` ([`skills/upgrade/SKILL.md`](../skills/upgrade/SKILL.md)) for full upgrade & `SessionStart` auto-sync details.
 
 ```bash
 # Inspect plugin version, install mode/target, repo schema, and legacy conflicts
@@ -606,10 +607,10 @@ fractalpus models show --repo /path/to/your-repo --json
 
 ## 11. Deep-Dive Docs (Flagship & Wave 16/17/20)
 
-- **Flagship Overview & Research:** [`../README.md`](../README.md) · [`ARCHITECTURE.md`](ARCHITECTURE.md) · [`FRONTIER-RESEARCH.md`](FRONTIER-RESEARCH.md) · [`ORIGIN_AND_PHILOSOPHY.md`](ORIGIN_AND_PHILOSOPHY.md)
-- **Wave 20 (`v1.11.0` The Adaptive Organism):** [`EXPERIMENT-SCIENTIST.md`](EXPERIMENT-SCIENTIST.md) · [`ADAPTIVE-TOPOLOGY-ROUTER.md`](ADAPTIVE-TOPOLOGY-ROUTER.md) · [`INVENTION-SYNTHESIZER.md`](INVENTION-SYNTHESIZER.md) · [`BORAX-ZERO-SHELFWARE.md`](BORAX-ZERO-SHELFWARE.md)
-- **Wave 17 (`v1.9.0` Control Plane):** [`budget_ledger_and_resilience.md`](budget_ledger_and_resilience.md) · [`repo_graph_and_symbol_guard.md`](repo_graph_and_symbol_guard.md) · [`world_contract_pivot_quorum.md`](world_contract_pivot_quorum.md) · [`cul_element_store_and_bridge.md`](cul_element_store_and_bridge.md) · [`overlays_rollups_and_blind_review.md`](overlays_rollups_and_blind_review.md) · [`active_executable_tablets_j3.md`](active_executable_tablets_j3.md) · [`self_host_dogfood_loop.md`](self_host_dogfood_loop.md) · [`fractalwire_agent_comms.md`](fractalwire_agent_comms.md)
-- **Wave 16 (`v1.8.0` Evolution & Collective IQ):** [`shadow_evolution_f2.md`](shadow_evolution_f2.md) · [`federated_swarm_protocol_e2.md`](federated_swarm_protocol_e2.md) · [`cul_multi_agent_pool_b2.md`](cul_multi_agent_pool_b2.md) · [`blackboard_collective_iq.md`](blackboard_collective_iq.md) · [`boed_scientist_i1.md`](boed_scientist_i1.md) · [`topology_arena_l1.md`](topology_arena_l1.md) · [`mechanism_index_h1.md`](mechanism_index_h1.md) · [`cognitive_profiler_trace_jit.md`](cognitive_profiler_trace_jit.md) · [`alchemy_grid_lost_civilization.md`](alchemy_grid_lost_civilization.md) · [`second_order_recursion_k1.md`](second_order_recursion_k1.md)
+- **Flagship Overview & Research:** [`../README.md`](../README.md) · [`ARCHITECTURE.md`](ARCHITECTURE.md) · [`FRONTIER-RESEARCH.md`](reference/FRONTIER-RESEARCH.md) · [`ORIGIN_AND_PHILOSOPHY.md`](reference/ORIGIN_AND_PHILOSOPHY.md)
+- **Wave 20 (`v1.11.0` The Adaptive Organism):** [`EXPERIMENT-SCIENTIST.md`](reference/EXPERIMENT-SCIENTIST.md) · [`ADAPTIVE-TOPOLOGY-ROUTER.md`](guide/ADAPTIVE-TOPOLOGY-ROUTER.md) · [`INVENTION-SYNTHESIZER.md`](reference/INVENTION-SYNTHESIZER.md) · [`BORAX-ZERO-SHELFWARE.md`](guide/BORAX-ZERO-SHELFWARE.md)
+- **Wave 17 (`v1.9.0` Control Plane):** [`budget_ledger_and_resilience.md`](reference/budget_ledger_and_resilience.md) · [`repo_graph_and_symbol_guard.md`](reference/repo_graph_and_symbol_guard.md) · [`world_contract_pivot_quorum.md`](reference/world_contract_pivot_quorum.md) · [`cul_element_store_and_bridge.md`](reference/cul_element_store_and_bridge.md) · [`overlays_rollups_and_blind_review.md`](reference/overlays_rollups_and_blind_review.md) · [`active_executable_tablets_j3.md`](archive/research/active_executable_tablets_j3.md) · [`self_host_dogfood_loop.md`](archive/research/self_host_dogfood_loop.md) · [`fractalwire_agent_comms.md`](reference/fractalwire_agent_comms.md)
+- **Wave 16 (`v1.8.0` Evolution & Collective IQ):** [`shadow_evolution_f2.md`](archive/research/shadow_evolution_f2.md) · [`federated_swarm_protocol_e2.md`](archive/research/federated_swarm_protocol_e2.md) · [`cul_multi_agent_pool_b2.md`](archive/research/cul_multi_agent_pool_b2.md) · [`blackboard_collective_iq.md`](reference/blackboard_collective_iq.md) · [`boed_scientist_i1.md`](archive/research/boed_scientist_i1.md) · [`topology_arena_l1.md`](archive/research/topology_arena_l1.md) · [`mechanism_index_h1.md`](archive/research/mechanism_index_h1.md) · [`cognitive_profiler_trace_jit.md`](reference/cognitive_profiler_trace_jit.md) · [`alchemy_grid_lost_civilization.md`](archive/research/alchemy_grid_lost_civilization.md) · [`second_order_recursion_k1.md`](archive/research/second_order_recursion_k1.md)
 
 ---
 

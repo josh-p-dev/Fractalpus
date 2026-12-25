@@ -411,6 +411,6 @@ In keeping with Fractalpus's Honesty Ladder, the table below strictly separates 
 ## See Also
 
 - [`crates/fractalpus-cul/README.md`](../crates/fractalpus-cul/README.md) — Native Rust crate layout, offline tests, and `--features windows_live` invariants.
-- [`docs/JEV-SETUP.md`](JEV-SETUP.md) — Hosted Tier 3 `jev-1.16.0` System-1 Vision API (`https://api.typesafe.ai/v1/systemone`, paid TypeSafe Std 2027 pricing; local tile pre-crop/padding preprocessing) setup for visual pyramid grounding.
-- [`docs/jev_visual_pyramid.md`](jev_visual_pyramid.md) — Coarse-to-fine tile search and Tier-0 `ElementStore` write-back design.
-- [`docs/modality_router_skill_compiler_g2.md`](modality_router_skill_compiler_g2.md) — Deterministic-first `CulModalityRouter` internals.
+- [`docs/JEV-SETUP.md`](guide/JEV-SETUP.md) — Hosted Tier 3 `jev-1.16.0` System-1 Vision API (`https://api.typesafe.ai/v1/systemone`, paid TypeSafe Std 2027 pricing; local tile pre-crop/padding preprocessing) setup for visual pyramid grounding.
+- [`docs/jev_visual_pyramid.md`](reference/jev_visual_pyramid.md) — Coarse-to-fine tile search and Tier-0 `ElementStore` write-back design.
+- [`docs/modality_router_skill_compiler_g2.md`](archive/research/modality_router_skill_compiler_g2.md) — Deterministic-first `CulModalityRouter` internals.

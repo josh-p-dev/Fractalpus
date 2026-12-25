@@ -18,9 +18,9 @@ Every result is reported under its exact evidence tier:
 | Location | Contents |
 | :--- | :--- |
 | [`archive/research/README.md`](archive/research/README.md) | Historical wave experiment logs, mega-epic reports, negative/inconclusive trials, and archived research write-ups. |
-| [`experiments/`](experiments/) | Individual wave and mega-epic experiment reports (`wave19`–`wave22`, `epic_*`). |
-| [`reports/`](reports/) | Downstream crucible, arena, and public-surface audit reports. |
-| [`receipts/`](receipts/) | Structured verification and arena receipt artifacts. |
+| [`archive/research/experiments/`](archive/research/experiments/) | Individual wave and mega-epic experiment reports (`wave19`–`wave22`, `epic_*`). |
+| [`archive/research/reports/`](archive/research/reports/) | Downstream crucible, arena, and public-surface audit reports. |
+| [`archive/research/receipts/`](archive/research/receipts/) | Structured verification and arena receipt artifacts. |
 | [`../benchmarks/`](../benchmarks/) | Benchmark harness scripts and evaluation entry points. |
 | [`../CHANGELOG.md`](../CHANGELOG.md) | Release-by-release record of shipped changes and verified milestones. |
 

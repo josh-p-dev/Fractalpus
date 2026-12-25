@@ -1,0 +1,623 @@
+"""Zero-dependency Property-Based Testing Runner & PGS-Inspired Counterexample Shrinker."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, fields as dc_fields, is_dataclass
+import importlib
+import importlib.util
+import math
+from pathlib import Path
+import random
+import time
+import types
+from typing import Any
+
+from fractalpus.neuro_pbt.synthesizer import InvariantSpec, synthesize_invariants
+
+_BOUNDARY_INTS: tuple[int, ...] = (0, 1, -1, 2, -2, 7, -7, 42, -42, 1024, -1024)
+_BOUNDARY_FLOATS: tuple[float, ...] = (0.0, 1.0, -1.0, 0.5, -0.5, 1e-6, -1e-6, 1e6, -1e6)
+_BOUNDARY_STRS: tuple[str, ...] = ("", "a", " ", "  hello  ", "AbC", "0", "é🚀", "line1\nline2")
+_ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-"
+
+
+@dataclass(frozen=True)
+class ShrinkResult:
+    """Result of structurally shrinking a failing counterexample."""
+
+    original_input: dict[str, Any]
+    minimal_counterexample: dict[str, Any]
+    shrink_steps: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "original_input": self.original_input,
+            "minimal_counterexample": self.minimal_counterexample,
+            "shrink_steps": self.shrink_steps,
+        }
+
+
+@dataclass(frozen=True)
+class Counterexample:
+    """A failing invariant witness with both original and 1-minimal shrunk inputs."""
+
+    spec_name: str
+    kind: str
+    error: str
+    original_input: dict[str, Any]
+    minimal_counterexample: dict[str, Any]
+    shrink_steps: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "spec_name": self.spec_name,
+            "kind": self.kind,
+            "error": self.error,
+            "original_input": self.original_input,
+            "minimal_counterexample": self.minimal_counterexample,
+            "shrink_steps": self.shrink_steps,
+        }
+
+
+@dataclass(frozen=True)
+class SpecRunResult:
+    """Execution outcome for a single InvariantSpec."""
+
+    spec_name: str
+    kind: str
+    passed: bool
+    trials_run: int
+    counterexample: Counterexample | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "spec_name": self.spec_name,
+            "kind": self.kind,
+            "passed": self.passed,
+            "trials_run": self.trials_run,
+            "counterexample": self.counterexample.to_dict() if self.counterexample else None,
+        }
+
+
+@dataclass(frozen=True)
+class PBTReport:
+    """Aggregate report for a property-based test suite execution."""
+
+    passed: int
+    failed: int
+    total: int
+    results: tuple[SpecRunResult, ...]
+    counterexamples: tuple[Counterexample, ...]
+    seed: int
+    trials: int
+    elapsed_ms: float
+    extraction_mode: str = "deterministic_fallback"
+
+    @property
+    def ok(self) -> bool:
+        return self.failed == 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "passed": self.passed,
+            "failed": self.failed,
+            "total": self.total,
+            "seed": self.seed,
+            "trials": self.trials,
+            "elapsed_ms": round(self.elapsed_ms, 3),
+            "extraction_mode": self.extraction_mode,
+            "results": [r.to_dict() for r in self.results],
+            "counterexamples": [c.to_dict() for c in self.counterexamples],
+        }
+
+
+def _split_top_level(text: str, sep: str = ",") -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    buf: list[str] = []
+    for ch in text:
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth = max(0, depth - 1)
+        if ch == sep and depth == 0:
+            parts.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def generate_value(
+    type_hint: str | Any,
+    rng: random.Random,
+    size: int = 8,
+    *,
+    custom_generators: dict[str, Callable[[random.Random, int], Any]] | None = None,
+    _depth: int = 0,
+) -> Any:
+    """Deterministically generate a value conforming to ``type_hint``."""
+    hint_str = type_hint if isinstance(type_hint, str) else getattr(type_hint, "__name__", str(type_hint))
+    hint_str = hint_str.strip() or "Any"
+
+    if custom_generators and hint_str in custom_generators:
+        return custom_generators[hint_str](rng, size)
+
+    # Dataclass type object support
+    if not isinstance(type_hint, str) and is_dataclass(type_hint) and isinstance(type_hint, type):
+        kwargs = {
+            f.name: generate_value(f.type, rng, max(1, size // 2), custom_generators=custom_generators, _depth=_depth + 1)
+            for f in dc_fields(type_hint)
+        }
+        return type_hint(**kwargs)
+
+    # Union / Optional syntax: `A | B`, `Optional[T]`, `Union[A, B]`
+    if hint_str.startswith("Optional[") and hint_str.endswith("]"):
+        inner = hint_str[len("Optional[") : -1].strip()
+        if rng.random() < 0.25:
+            return None
+        return generate_value(inner, rng, size, custom_generators=custom_generators, _depth=_depth + 1)
+
+    if hint_str.startswith("Union[") and hint_str.endswith("]"):
+        options = _split_top_level(hint_str[len("Union[") : -1], ",")
+        chosen = rng.choice(options) if options else "Any"
+        return generate_value(chosen, rng, size, custom_generators=custom_generators, _depth=_depth + 1)
+
+    if "|" in hint_str and "[" not in hint_str:
+        options = _split_top_level(hint_str, "|")
+        chosen = rng.choice(options) if options else "Any"
+        return generate_value(chosen, rng, size, custom_generators=custom_generators, _depth=_depth + 1)
+
+    if hint_str in {"None", "NoneType"}:
+        return None
+
+    if hint_str == "bool":
+        return rng.choice((False, True))
+
+    if hint_str == "int":
+        if rng.random() < 0.35:
+            return rng.choice(_BOUNDARY_INTS)
+        bound = max(4, size * 8)
+        return rng.randint(-bound, bound)
+
+    if hint_str == "float":
+        if rng.random() < 0.35:
+            return rng.choice(_BOUNDARY_FLOATS)
+        val = rng.uniform(-float(max(4, size * 4)), float(max(4, size * 4)))
+        return val if math.isfinite(val) else 0.0
+
+    if hint_str == "str":
+        if rng.random() < 0.35:
+            return rng.choice(_BOUNDARY_STRS)
+        length = rng.randint(0, max(1, size))
+        return "".join(rng.choice(_ALPHABET) for _ in range(length))
+
+    if hint_str == "bytes":
+        length = rng.randint(0, max(1, size))
+        return bytes(rng.randint(0, 255) for _ in range(length))
+
+    # Parameterized collections
+    low = hint_str.lower()
+    if low.startswith("list"):
+        inner = "int"
+        if "[" in hint_str and hint_str.endswith("]"):
+            inner = hint_str[hint_str.index("[") + 1 : -1].strip()
+        max_len = 0 if _depth >= 3 else max(0, size)
+        length = rng.randint(0, max_len)
+        return [
+            generate_value(inner, rng, max(1, size // 2), custom_generators=custom_generators, _depth=_depth + 1)
+            for _ in range(length)
+        ]
+
+    if low.startswith("tuple"):
+        if "[" in hint_str and hint_str.endswith("]"):
+            inner = hint_str[hint_str.index("[") + 1 : -1].strip()
+            parts = _split_top_level(inner, ",")
+            if len(parts) == 2 and parts[1] == "...":
+                length = rng.randint(0, 0 if _depth >= 3 else max(0, size))
+                return tuple(
+                    generate_value(parts[0], rng, max(1, size // 2), custom_generators=custom_generators, _depth=_depth + 1)
+                    for _ in range(length)
+                )
+            return tuple(
+                generate_value(p, rng, max(1, size // 2), custom_generators=custom_generators, _depth=_depth + 1)
+                for p in parts
+            )
+        return tuple(rng.randint(-10, 10) for _ in range(rng.randint(0, max(1, size))))
+
+    if low.startswith("dict"):
+        k_type, v_type = "str", "int"
+        if "[" in hint_str and hint_str.endswith("]"):
+            parts = _split_top_level(hint_str[hint_str.index("[") + 1 : -1], ",")
+            if len(parts) == 2:
+                k_type, v_type = parts[0], parts[1]
+        length = rng.randint(0, 0 if _depth >= 3 else max(0, size // 2 + 1))
+        out: dict[Any, Any] = {}
+        for _ in range(length):
+            k = generate_value(k_type, rng, max(1, size // 2), custom_generators=custom_generators, _depth=_depth + 1)
+            v = generate_value(v_type, rng, max(1, size // 2), custom_generators=custom_generators, _depth=_depth + 1)
+            out[k] = v
+        return out
+
+    if low.startswith("set"):
+        inner = "int"
+        if "[" in hint_str and hint_str.endswith("]"):
+            inner = hint_str[hint_str.index("[") + 1 : -1].strip()
+        length = rng.randint(0, 0 if _depth >= 3 else max(0, size))
+        return {
+            generate_value(inner, rng, max(1, size // 2), custom_generators=custom_generators, _depth=_depth + 1)
+            for _ in range(length)
+        }
+
+    # Fallback for Any / unknown type
+    fallback_type = rng.choice(("int", "str", "float", "bool", "list[int]"))
+    return generate_value(fallback_type, rng, size, custom_generators=custom_generators, _depth=_depth + 1)
+
+
+def shrink_value(value: Any) -> Iterator[Any]:
+    """Yield strictly simpler structural candidates for ``value`` (PGS-inspired)."""
+    if isinstance(value, bool):
+        if value:
+            yield False
+        return
+
+    if isinstance(value, int):
+        if value == 0:
+            return
+        yield 0
+        if value < 0:
+            yield -value
+        # Binary-search toward 0
+        step = value // 2
+        if step != value and step != 0:
+            yield step
+        toward_zero = value - 1 if value > 0 else value + 1
+        if toward_zero != 0 and toward_zero != step:
+            yield toward_zero
+        return
+
+    if isinstance(value, float):
+        if value == 0.0 or not math.isfinite(value):
+            return
+        yield 0.0
+        if value < 0:
+            yield -value
+        half = value / 2.0
+        if abs(half) < abs(value):
+            yield half
+        truncated = float(int(value))
+        if truncated != value and abs(truncated) < abs(value):
+            yield truncated
+        return
+
+    if isinstance(value, str):
+        n = len(value)
+        if n == 0:
+            return
+        yield ""
+        if n > 1:
+            mid = n // 2
+            yield value[:mid]
+            yield value[mid:]
+        for i in range(n):
+            yield value[:i] + value[i + 1 :]
+        for i, ch in enumerate(value):
+            if ch != "a":
+                yield value[:i] + "a" + value[i + 1 :]
+        return
+
+    if isinstance(value, bytes):
+        n = len(value)
+        if n == 0:
+            return
+        yield b""
+        if n > 1:
+            mid = n // 2
+            yield value[:mid]
+            yield value[mid:]
+        for i in range(n):
+            yield value[:i] + value[i + 1 :]
+        return
+
+    if isinstance(value, list):
+        n = len(value)
+        if n == 0:
+            return
+        yield []
+        if n > 1:
+            mid = n // 2
+            yield value[:mid]
+            yield value[mid:]
+        for i in range(n):
+            yield value[:i] + value[i + 1 :]
+        for i, elem in enumerate(value):
+            for shrunk_elem in shrink_value(elem):
+                candidate = list(value)
+                candidate[i] = shrunk_elem
+                yield candidate
+        return
+
+    if isinstance(value, tuple):
+        for shrunk_list in shrink_value(list(value)):
+            yield tuple(shrunk_list)
+        return
+
+    if isinstance(value, dict):
+        keys = list(value.keys())
+        n = len(keys)
+        if n == 0:
+            return
+        yield {}
+        if n > 1:
+            mid = n // 2
+            yield {k: value[k] for k in keys[:mid]}
+            yield {k: value[k] for k in keys[mid:]}
+        for k in keys:
+            yield {kk: vv for kk, vv in value.items() if kk != k}
+        for k in keys:
+            for shrunk_v in shrink_value(value[k]):
+                candidate = dict(value)
+                candidate[k] = shrunk_v
+                yield candidate
+        return
+
+    if isinstance(value, set):
+        items = list(value)
+        if not items:
+            return
+        yield set()
+        for i in range(len(items)):
+            yield set(items[:i] + items[i + 1 :])
+        return
+
+
+def shrink_counterexample(
+    failing_inputs: dict[str, Any],
+    still_fails: Callable[[dict[str, Any]], bool],
+    *,
+    max_steps: int | None = None,
+) -> ShrinkResult:
+    """Shrink ``failing_inputs`` until a 1-minimal counterexample is reached."""
+    original = dict(failing_inputs)
+    current = dict(failing_inputs)
+    steps = 0
+
+    while True:
+        if max_steps is not None and steps >= max_steps:
+            break
+        improved = False
+        for key in list(current.keys()):
+            for candidate_val in shrink_value(current[key]):
+                trial = dict(current)
+                trial[key] = candidate_val
+                if still_fails(trial):
+                    current = trial
+                    steps += 1
+                    improved = True
+                    break
+            if improved:
+                break
+        if not improved:
+            break
+
+    return ShrinkResult(
+        original_input=original,
+        minimal_counterexample=current,
+        shrink_steps=steps,
+    )
+
+
+def _check_return_type(value: Any, return_type: str | None) -> bool:
+    if not return_type or return_type == "Any":
+        return True
+    rt = return_type.strip()
+    if rt == "None":
+        return value is None
+    if rt.startswith("Optional[") and rt.endswith("]"):
+        if value is None:
+            return True
+        return _check_return_type(value, rt[len("Optional[") : -1])
+    if rt == "bool":
+        return isinstance(value, bool)
+    if rt == "int":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if rt == "float":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if rt == "str":
+        return isinstance(value, str)
+    if rt == "bytes":
+        return isinstance(value, bytes)
+    if rt.lower().startswith("list"):
+        return isinstance(value, list)
+    if rt.lower().startswith("dict"):
+        return isinstance(value, dict)
+    if rt.lower().startswith("tuple"):
+        return isinstance(value, tuple)
+    if rt.lower().startswith("set"):
+        return isinstance(value, set)
+    return True
+
+
+def _load_module(module_or_path: types.ModuleType | str | Path) -> tuple[types.ModuleType, str | Path | None]:
+    if isinstance(module_or_path, types.ModuleType):
+        return module_or_path, getattr(module_or_path, "__file__", None)
+    p = Path(module_or_path)
+    if p.is_file():
+        spec = importlib.util.spec_from_file_location(f"_neuro_pbt_{p.stem}", p)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Unable to load Python module from {p}")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod, p
+    mod = importlib.import_module(str(module_or_path))
+    return mod, getattr(mod, "__file__", None)
+
+
+def _evaluate_spec_once(
+    mod: types.ModuleType,
+    spec: InvariantSpec,
+    inputs: dict[str, Any],
+) -> tuple[bool, str]:
+    """Evaluate ``spec`` on a single input mapping. Returns ``(ok, error_msg)``."""
+    expected_raises = set(spec.metadata.get("expected_raises", ()))
+    args = [inputs[k] for k in spec.param_types.keys()]
+
+    try:
+        if spec.kind == "round_trip":
+            fwd = getattr(mod, spec.target_functions[0])
+            inv = getattr(mod, spec.target_functions[1])
+            encoded = fwd(*args)
+            decoded = inv(encoded)
+            if decoded != args[0]:
+                return False, f"round_trip mismatch: {spec.target_functions[1]}({spec.target_functions[0]}(x))={decoded!r} != {args[0]!r}"
+            return True, ""
+
+        fn = getattr(mod, spec.target_functions[0])
+
+        if spec.kind == "idempotence":
+            first = fn(*args)
+            second = fn(first)
+            if second != first:
+                return False, f"idempotence violated: f(f(x))={second!r} != f(x)={first!r}"
+            return True, ""
+
+        if spec.kind == "commutativity":
+            r1 = fn(args[0], args[1])
+            r2 = fn(args[1], args[0])
+            if r1 != r2:
+                return False, f"commutativity violated: f(a,b)={r1!r} != f(b,a)={r2!r}"
+            return True, ""
+
+        if spec.kind == "length_preservation":
+            out = fn(*args)
+            if len(out) != len(args[0]):
+                return False, f"length_preservation violated: len(out)={len(out)} != len(in)={len(args[0])}"
+            return True, ""
+
+        if spec.kind == "monotonicity":
+            out = fn(*args)
+            for i in range(len(out) - 1):
+                if out[i] > out[i + 1]:
+                    return False, f"monotonicity violated at index {i}: {out[i]!r} > {out[i + 1]!r}"
+            return True, ""
+
+        if spec.kind == "permutation_invariance":
+            out1 = fn(list(args[0]))
+            out2 = fn(list(reversed(args[0])))
+            if out1 != out2:
+                return False, f"permutation_invariance violated: {out1!r} != {out2!r}"
+            return True, ""
+
+        if spec.kind == "non_negativity":
+            out = fn(*args)
+            if out < 0:
+                return False, f"non_negativity violated: {out!r} < 0"
+            return True, ""
+
+        if spec.kind == "boundedness":
+            out = fn(*args)
+            lo = spec.metadata.get("min_bound")
+            hi = spec.metadata.get("max_bound")
+            if (lo is not None and out < lo) or (hi is not None and out > hi):
+                return False, f"boundedness violated: {out!r} not in [{lo}, {hi}]"
+            return True, ""
+
+        if spec.kind == "type_contract":
+            out = fn(*args)
+            if not _check_return_type(out, spec.return_type):
+                return False, f"type_contract violated: got {type(out).__name__}, expected {spec.return_type}"
+            return True, ""
+
+        if spec.kind == "totality":
+            fn(*args)
+            return True, ""
+
+        return True, ""
+    except Exception as exc:
+        if type(exc).__name__ in expected_raises:
+            return True, ""
+        return False, f"{type(exc).__name__}: {exc}"
+
+
+def run_pbt_suite(
+    module_or_path: types.ModuleType | str | Path,
+    specs: tuple[InvariantSpec, ...] | list[InvariantSpec] | None = None,
+    *,
+    trials: int = 50,
+    seed: int = 42,
+    use_jev: bool = False,
+    custom_generators: dict[str, Callable[[random.Random, int], Any]] | None = None,
+) -> PBTReport:
+    """Execute a suite of InvariantSpecs against a Python module with shrinking."""
+    t0 = time.perf_counter()
+    mod, source_path = _load_module(module_or_path)
+    extraction_mode = "deterministic_fallback"
+
+    if specs is None:
+        if source_path is None:
+            raise ValueError("Cannot auto-synthesize specs for a module without __file__")
+        synth = synthesize_invariants(source_path, use_jev=use_jev)
+        active_specs = list(synth.specs)
+        extraction_mode = synth.extraction_mode
+    else:
+        active_specs = list(specs)
+
+    rng = random.Random(seed)
+    results: list[SpecRunResult] = []
+    counterexamples: list[Counterexample] = []
+
+    for spec in active_specs:
+        failed_ce: Counterexample | None = None
+        trials_run = 0
+        for trial_idx in range(trials):
+            trials_run = trial_idx + 1
+            size = min(32, 2 + trial_idx // 2)
+            inputs = {
+                p_name: generate_value(p_type, rng, size=size, custom_generators=custom_generators)
+                for p_name, p_type in spec.param_types.items()
+            }
+            ok, err = _evaluate_spec_once(mod, spec, inputs)
+            if not ok:
+                shrink_res = shrink_counterexample(
+                    inputs,
+                    lambda cand, _s=spec: not _evaluate_spec_once(mod, _s, cand)[0],
+                )
+                failed_ce = Counterexample(
+                    spec_name=spec.name,
+                    kind=spec.kind,
+                    error=err,
+                    original_input=shrink_res.original_input,
+                    minimal_counterexample=shrink_res.minimal_counterexample,
+                    shrink_steps=shrink_res.shrink_steps,
+                )
+                counterexamples.append(failed_ce)
+                break
+
+        results.append(
+            SpecRunResult(
+                spec_name=spec.name,
+                kind=spec.kind,
+                passed=failed_ce is None,
+                trials_run=trials_run,
+                counterexample=failed_ce,
+            )
+        )
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    passed_count = sum(1 for r in results if r.passed)
+    failed_count = len(results) - passed_count
+    return PBTReport(
+        passed=passed_count,
+        failed=failed_count,
+        total=len(results),
+        results=tuple(results),
+        counterexamples=tuple(counterexamples),
+        seed=seed,
+        trials=trials,
+        elapsed_ms=elapsed_ms,
+        extraction_mode=extraction_mode,
+    )

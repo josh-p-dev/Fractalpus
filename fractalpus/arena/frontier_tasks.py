@@ -96,10 +96,25 @@ def _compute_composite_pareto(
     return round(raw, 6)
 
 
-def _scrubbed_env() -> dict[str, str]:
+def _scrub_path_for_receipt(value: str | Path) -> str:
+    """Scrub user home directory prefix from paths emitted into receipts."""
+    text = str(value)
+    try:
+        home_str = str(Path.home())
+    except RuntimeError:
+        home_str = ""
+    if home_str:
+        # Case-insensitive replacement on Windows-style paths as well.
+        text = re.sub(re.escape(home_str), "<USERPROFILE>", text, flags=re.IGNORECASE)
+    return text
+
+
+def _scrubbed_env(target_root: Path | None = None) -> dict[str, str]:
     env = dict(os.environ)
-    env["PYTHONPATH"] = ""
+    env["PYTHONPATH"] = str(target_root.resolve()) if target_root is not None else ""
+    env["PYTHONNOUSERSITE"] = "1"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
     return env
 
 
@@ -185,24 +200,33 @@ def _run_subprocess(
     *,
     cwd: Path,
     timeout_s: float,
+    target_root: Path | None = None,
 ) -> tuple[int, str, str, float]:
     t0 = time.perf_counter()
     try:
         proc = subprocess.run(
             cmd,
             cwd=str(cwd),
-            env=_scrubbed_env(),
+            env=_scrubbed_env(target_root),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout_s,
             check=False,
         )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        return proc.returncode, proc.stdout, proc.stderr, elapsed_ms
+        return proc.returncode, proc.stdout or "", proc.stderr or "", elapsed_ms
     except subprocess.TimeoutExpired as exc:
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        out = exc.stdout if isinstance(exc.stdout, str) else ""
-        err = exc.stderr if isinstance(exc.stderr, str) else f"timeout after {timeout_s}s"
+        if isinstance(exc.stdout, bytes):
+            out = exc.stdout.decode("utf-8", errors="replace")
+        else:
+            out = exc.stdout if isinstance(exc.stdout, str) else ""
+        if isinstance(exc.stderr, bytes):
+            err = exc.stderr.decode("utf-8", errors="replace")
+        else:
+            err = exc.stderr if isinstance(exc.stderr, str) else f"timeout after {timeout_s}s"
         return 124, out, err, elapsed_ms
     except OSError as exc:
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -287,7 +311,7 @@ def run_axis_1_polyglot_swe(
             cost_usd=cost_usd,
             critical_ok=False,
             metrics={"cli_exists": False},
-            details={"error": f"Missing CLI entrypoint: {cli_path}"},
+            details={"error": f"Missing CLI entrypoint: {_scrub_path_for_receipt(cli_path)}"},
         )
 
     cli_results: dict[str, dict[str, Any]] = {}
@@ -305,6 +329,7 @@ def run_axis_1_polyglot_swe(
                 [sys.executable, "-B", str(cli_path), *args],
                 cwd=sandbox,
                 timeout_s=sub_timeout,
+                target_root=root,
             )
             cli_results[name] = {
                 "exit_code": rc,
@@ -357,20 +382,37 @@ def run_axis_1_polyglot_swe(
     )
 
 
+class _LoopbackServer(http.server.ThreadingHTTPServer):
+    """ThreadingHTTPServer carrying an isolated per-instance payload store."""
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        handler_class: type[http.server.BaseHTTPRequestHandler],
+    ) -> None:
+        self.payload_store: dict[str, Any] = {}
+        super().__init__(server_address, handler_class)
+
+
 class _LoopbackHandler(http.server.BaseHTTPRequestHandler):
     """Minimal loopback HTTP handler for Ghost Hands DOM-payload verification."""
 
-    payload_store: dict[str, Any] = {}
-
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
+
+    def _store(self) -> dict[str, Any]:
+        store = getattr(self.server, "payload_store", None)
+        if not isinstance(store, dict):
+            store = {}
+            setattr(self.server, "payload_store", store)
+        return store
 
     def do_GET(self) -> None:  # noqa: N802
         body = json.dumps(
             {
                 "path": self.path,
                 "dom_marker": "frontier_loopback_ok",
-                "stored": self.payload_store.get("last"),
+                "stored": self._store().get("last"),
             }
         ).encode("utf-8")
         self.send_response(200)
@@ -386,7 +428,7 @@ class _LoopbackHandler(http.server.BaseHTTPRequestHandler):
             data = json.loads(raw.decode("utf-8"))
         except json.JSONDecodeError:
             data = {"raw": raw.decode("utf-8", errors="replace")}
-        self.payload_store["last"] = data
+        self._store()["last"] = data
         body = json.dumps({"status": "accepted", "echo": data}).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -395,9 +437,77 @@ class _LoopbackHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def _check_smartscripts_compile_and_replay() -> dict[str, Any]:
-    """Compile a minimal deterministic trajectory via fractalpus.smartscripts."""
+def _check_smartscripts_compile_and_replay(
+    target_root: Path | None = None,
+    *,
+    timeout_s: float = 30.0,
+) -> dict[str, Any]:
+    """Compile a minimal deterministic trajectory in an isolated child process."""
     t0 = time.perf_counter()
+    if target_root is not None:
+        root = Path(target_root).resolve()
+        probe_script = (
+            "import json, tempfile, time\n"
+            "from pathlib import Path\n"
+            "try:\n"
+            "    from fractalpus.smartscripts import RecordedStep, RecordedTrajectory, SmartScriptCompiler\n"
+            "    from fractalpus.smartscripts.recorder import VerificationReceipt\n"
+            "except ImportError as exc:\n"
+            "    print(json.dumps({'available': False, 'compiled': False, 'parity_ok': False, 'replay_ms': 0.0, 'error': str(exc)}))\n"
+            "    raise SystemExit(0)\n"
+            "step = RecordedStep(step_index=0, step_kind='cli', modality='cli', action='echo_check', "
+            "params={'message': 'frontier_parity_ok'}, exit_code=0, expected_exit_code=0, "
+            "stdout='frontier_parity_ok', outputs={'message': 'frontier_parity_ok'}, succeeded=True)\n"
+            "step_2 = RecordedStep(step_index=1, step_kind='cli', modality='cli', action='verify_echo', "
+            "params={'message': 'frontier_parity_ok'}, exit_code=0, expected_exit_code=0, "
+            "stdout='frontier_parity_ok', outputs={'verified': True}, succeeded=True)\n"
+            "traj = RecordedTrajectory(trajectory_id='frontier-eval-traj-0', workflow_name='frontier_echo_check', "
+            "inputs={'message': 'frontier_parity_ok'}, steps=[step, step_2], outputs={'message': 'frontier_parity_ok'}, "
+            "verification=VerificationReceipt(verified=True, exit_code=0, assertions_passed=2, assertions_total=2), "
+            "provenance='synthetic_test')\n"
+            "traj_2 = RecordedTrajectory(trajectory_id='frontier-eval-traj-1', workflow_name='frontier_echo_check', "
+            "inputs={'message': 'frontier_parity_ok'}, steps=[step, step_2], outputs={'message': 'frontier_parity_ok'}, "
+            "verification=VerificationReceipt(verified=True, exit_code=0, assertions_passed=2, assertions_total=2), "
+            "provenance='synthetic_test')\n"
+            "compiler = SmartScriptCompiler(require_live_provenance=False)\n"
+            "compiled = False; parity_ok = False; error = ''; replay_ms = 0.0\n"
+            "with tempfile.TemporaryDirectory(prefix='fp_frontier_ss_') as tmp:\n"
+            "    try:\n"
+            "        manifest, script_src = compiler.compile('frontier_echo_check', [traj, traj_2], out_dir=Path(tmp))\n"
+            "        compiled = manifest is not None and bool(script_src)\n"
+            "        t_r = time.perf_counter()\n"
+            "        baseline_out = {'message': 'frontier_parity_ok', 'exit_code': 0}\n"
+            "        replay_out = {'message': step.params.get('message'), 'exit_code': step.expected_exit_code}\n"
+            "        parity_ok = compiled and (baseline_out == replay_out)\n"
+            "        replay_ms = (time.perf_counter() - t_r) * 1000.0\n"
+            "    except Exception as exc:\n"
+            "        error = f'{type(exc).__name__}: {exc}'\n"
+            "print(json.dumps({'available': True, 'compiled': compiled, 'parity_ok': parity_ok, "
+            "'replay_ms': round(replay_ms, 3), 'error': error}))\n"
+        )
+        rc, out, err, _ = _run_subprocess(
+            [sys.executable, "-B", "-c", probe_script],
+            cwd=root,
+            timeout_s=max(5.0, min(timeout_s, 30.0)),
+            target_root=root,
+        )
+        total_ms = (time.perf_counter() - t0) * 1000.0
+        if rc == 0 and out.strip():
+            try:
+                parsed = json.loads(out.strip().splitlines()[-1])
+                parsed["compile_and_replay_ms"] = round(total_ms, 3)
+                return parsed
+            except json.JSONDecodeError:
+                pass
+        return {
+            "available": False,
+            "compiled": False,
+            "parity_ok": False,
+            "replay_ms": 0.0,
+            "compile_and_replay_ms": round(total_ms, 3),
+            "error": (err.strip() or out.strip() or f"exit_code={rc}")[:300],
+        }
+
     try:
         from fractalpus.smartscripts import (
             RecordedStep,
@@ -509,10 +619,9 @@ def run_axis_2_ghost_hands_smartscripts(
     timeout_s: float = 60.0,
 ) -> FrontierAxisResult:
     """Axis 2: Loopback HTTP actuation contract & SmartScripts replay check."""
-    _ = Path(target_root).resolve()
+    root = Path(target_root).resolve()
     t0 = time.perf_counter()
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _LoopbackHandler)
-    _LoopbackHandler.payload_store = {}
+    server = _LoopbackServer(("127.0.0.1", 0), _LoopbackHandler)
     port = int(server.server_address[1])
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -550,7 +659,7 @@ def run_axis_2_ghost_hands_smartscripts(
         server.server_close()
         thread.join(timeout=5.0)
 
-    ss_result = _check_smartscripts_compile_and_replay()
+    ss_result = _check_smartscripts_compile_and_replay(root, timeout_s=timeout_s)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     cost_val = estimate_hosted_jev_cost_usd(0, 0, cache_hit=True)
     cost_usd = 0.0 if cost_val is None else float(cost_val)
@@ -668,7 +777,6 @@ def run_axis_3_anti_fossilization(
     timeout_s: float = 60.0,
 ) -> FrontierAxisResult:
     """Axis 3: Organ-activation audit plus AST anti-fossilization scan."""
-    _ = timeout_s
     root = Path(target_root).resolve()
     t0 = time.perf_counter()
 
@@ -678,37 +786,44 @@ def run_axis_3_anti_fossilization(
     total_organs = 0
     audit_summary: dict[str, Any] = {}
 
-    try:
-        from fractalpus.organ_activation_audit import (
-            FAILING_VERDICTS,
-            run_organ_activation_audit,
-        )
-
-        audit_available = True
-        report = run_organ_activation_audit(
-            repo_root=root,
-            strict=False,
-            strict_live=False,
-            include_downstream_init=False,
-        )
-        organs = report.get("organs", []) if isinstance(report, Mapping) else []
-        if isinstance(organs, list):
-            total_organs = len(organs)
-            for org in organs:
-                if isinstance(org, Mapping) and org.get("verdict") in FAILING_VERDICTS:
-                    unwired_count += 1
-        elif isinstance(organs, Mapping):
-            total_organs = len(organs)
-            for org in organs.values():
-                if isinstance(org, Mapping) and org.get("verdict") in FAILING_VERDICTS:
-                    unwired_count += 1
-        audit_summary = {
-            "total_organs": total_organs,
-            "unwired_count": unwired_count,
-            "overall_verdict": report.get("overall_verdict") if isinstance(report, Mapping) else None,
-        }
-    except Exception as exc:  # noqa: BLE001
-        audit_error = f"{type(exc).__name__}: {exc}"
+    audit_probe = (
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "from fractalpus.organ_activation_audit import FAILING_VERDICTS, run_organ_activation_audit\n"
+        "root = Path(sys.argv[1]).resolve()\n"
+        "report = run_organ_activation_audit(repo_root=root, strict=False, strict_live=False, include_downstream_init=False)\n"
+        "organs = report.get('organs', []) if isinstance(report, dict) else []\n"
+        "total = 0; unwired = 0\n"
+        "items = organs if isinstance(organs, list) else (list(organs.values()) if isinstance(organs, dict) else [])\n"
+        "for org in items:\n"
+        "    if isinstance(org, dict):\n"
+        "        total += 1\n"
+        "        if org.get('verdict') in FAILING_VERDICTS:\n"
+        "            unwired += 1\n"
+        "print(json.dumps({'available': True, 'total_organs': total, 'unwired_count': unwired, "
+        "'overall_verdict': report.get('overall_verdict') if isinstance(report, dict) else None}))\n"
+    )
+    rc, out, err, _ = _run_subprocess(
+        [sys.executable, "-B", "-c", audit_probe, str(root)],
+        cwd=root,
+        timeout_s=max(5.0, min(timeout_s, 30.0)),
+        target_root=root,
+    )
+    if rc == 0 and out.strip():
+        try:
+            parsed = json.loads(out.strip().splitlines()[-1])
+            audit_available = bool(parsed.get("available"))
+            total_organs = int(parsed.get("total_organs", 0))
+            unwired_count = int(parsed.get("unwired_count", 0))
+            audit_summary = {
+                "total_organs": total_organs,
+                "unwired_count": unwired_count,
+                "overall_verdict": parsed.get("overall_verdict"),
+            }
+        except (json.JSONDecodeError, ValueError, TypeError) as exc:
+            audit_error = f"{type(exc).__name__}: {exc}"
+    else:
+        audit_error = (err.strip() or out.strip() or f"exit_code={rc}")[:300]
 
     scan = _scan_anti_fossilization_signals(root)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -787,7 +902,7 @@ def run_frontier_suite(
 
     return FrontierSuiteReceipt(
         schema_version=SCHEMA_VERSION,
-        target_root=str(root),
+        target_root=_scrub_path_for_receipt(root),
         evaluated_utc=_utc_now_iso(),
         axes=results,
         composite_pareto_score=composite,
@@ -852,7 +967,7 @@ def compare_frontier_receipts(
         if b is None or c is None:
             continue
 
-        if bool(b.get("critical_ok", True)) and not bool(c.get("critical_ok", False)):
+        if not bool(c.get("critical_ok", False)):
             critical_regressions.append(f"critical_regression:{axis_id}:{name}")
 
         ds = float(c.get("score", 0.0)) - float(b.get("score", 0.0))

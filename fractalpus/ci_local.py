@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -22,14 +23,19 @@ if __name__ == "__main__":
         sys.path.insert(0, _repo_root)
 
 from fractalpus.incremental_ci import (
+    ALWAYS_ON_INVARIANT_TESTS,
     discover_changed_files,
     discover_changed_files_checked,
     is_full_suite_env_enabled,
     normalize_repo_path,
+    select_pre_pr_impacted_tests,
 )
 
 RECEIPT_SCHEMA_VERSION = "2.0"
 SUPPORTED_RECEIPT_SCHEMA_VERSIONS = ("1.0", "2.0")
+PRE_PR_RECEIPTS_RELDIR = Path(".ops") / "pre_pr_receipts"
+PRE_PR_RECEIPT_SCHEMA_VERSION = "1.0"
+_HEX_CHARS = frozenset("0123456789abcdef")
 
 PCP_REGRESSION_TESTS = (
     "tests/test_research_and_planning.py",
@@ -85,6 +91,165 @@ def resolve_base_ref(repo_root: Path, requested_base: str | None = None) -> str:
         if _git_ref_exists(repo_root, ref):
             return ref
     return candidates[0]
+
+
+def _is_valid_sha40(sha: str) -> bool:
+    return len(sha) == 40 and all(c in _HEX_CHARS for c in sha)
+
+
+def resolve_head_sha(repo_root: Path) -> str | None:
+    """Resolve current HEAD commit SHA as a 40-char lowercase hex string, or None."""
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    sha = (proc.stdout or "").strip().lower()
+    return sha if _is_valid_sha40(sha) else None
+
+
+def write_pre_pr_receipt(
+    repo_root: Path,
+    head_sha: str,
+    *,
+    all_passed: bool,
+    base_ref: str = "origin/main",
+    source: str = "ci-local",
+    checks: list[dict[str, Any]] | None = None,
+    selected_tests: list[str] | None = None,
+    timestamp_utc: str | None = None,
+) -> Path:
+    """Atomically write a SHA-bound pre-PR receipt JSON under .ops/pre_pr_receipts/."""
+    sha = str(head_sha).strip().lower()
+    if not _is_valid_sha40(sha):
+        raise ValueError(f"Invalid 40-char hex head_sha: {head_sha!r}")
+
+    target = Path(repo_root) / PRE_PR_RECEIPTS_RELDIR / f"{sha}.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    ts = (
+        timestamp_utc
+        if timestamp_utc is not None
+        else datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    )
+    payload: dict[str, Any] = {
+        "schema_version": PRE_PR_RECEIPT_SCHEMA_VERSION,
+        "head_sha": sha,
+        "timestamp_utc": ts,
+        "all_passed": bool(all_passed),
+        "base_ref": base_ref,
+        "source": source,
+        "selected_tests": list(selected_tests or []),
+        "checks": list(checks or []),
+    }
+
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target.parent),
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def verify_pre_pr_receipt(repo_root: Path, head_sha: str | None = None) -> dict[str, Any]:
+    """Verify that a valid, passing, timestamped SHA-bound pre-PR receipt exists."""
+    root = Path(repo_root)
+    sha = resolve_head_sha(root) if head_sha is None else str(head_sha).strip().lower()
+    if not sha or not _is_valid_sha40(sha):
+        return {
+            "valid": False,
+            "head_sha": None,
+            "receipt_path": None,
+            "reason": "invalid_or_missing_head_sha",
+            "receipt": None,
+        }
+
+    receipt_path = root / PRE_PR_RECEIPTS_RELDIR / f"{sha}.json"
+    if not receipt_path.is_file():
+        return {
+            "valid": False,
+            "head_sha": sha,
+            "receipt_path": str(receipt_path),
+            "reason": "receipt_missing",
+            "receipt": None,
+        }
+
+    try:
+        data = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {
+            "valid": False,
+            "head_sha": sha,
+            "receipt_path": str(receipt_path),
+            "reason": "invalid_receipt_json",
+            "receipt": None,
+        }
+
+    if not isinstance(data, dict):
+        return {
+            "valid": False,
+            "head_sha": sha,
+            "receipt_path": str(receipt_path),
+            "reason": "invalid_receipt_json",
+            "receipt": None,
+        }
+
+    if str(data.get("head_sha") or "").strip().lower() != sha:
+        return {
+            "valid": False,
+            "head_sha": sha,
+            "receipt_path": str(receipt_path),
+            "reason": "head_sha_mismatch",
+            "receipt": data,
+        }
+
+    if data.get("all_passed") is not True:
+        return {
+            "valid": False,
+            "head_sha": sha,
+            "receipt_path": str(receipt_path),
+            "reason": "receipt_not_passed",
+            "receipt": data,
+        }
+
+    ts = data.get("timestamp_utc") if data.get("timestamp_utc") is not None else data.get("timestamp")
+    if not isinstance(ts, str) or not ts.strip():
+        return {
+            "valid": False,
+            "head_sha": sha,
+            "receipt_path": str(receipt_path),
+            "reason": "missing_timestamp",
+            "receipt": data,
+        }
+
+    return {
+        "valid": True,
+        "head_sha": sha,
+        "receipt_path": str(receipt_path),
+        "reason": "ok",
+        "receipt": data,
+    }
 
 
 def collect_changed_files(repo_root: Path, base_ref: str) -> list[str]:
@@ -170,6 +335,104 @@ def build_fast_gate_steps(repo_root: Path, pytest_targets: list[str]) -> list[di
         {
             "name": "borax_stub_audit",
             "command": [py, "-I", "scripts/borax_stub_audit.py", "--strict", "--fail-on-p0"],
+        },
+        {"name": "pytest", "command": pytest_cmd},
+    ]
+
+
+def _merge_invariant_and_targets(repo_root: Path, pytest_targets: list[str]) -> list[str]:
+    cleaned = [t for t in pytest_targets if isinstance(t, str) and t.strip()]
+    if "tests" in cleaned:
+        return ["tests"]
+    merged: list[str] = []
+    seen: set[str] = set()
+    for inv in ALWAYS_ON_INVARIANT_TESTS:
+        if inv not in seen and (repo_root / inv).is_file():
+            seen.add(inv)
+            merged.append(inv)
+    for target in cleaned:
+        if target not in seen:
+            seen.add(target)
+            merged.append(target)
+    return merged or ["tests"]
+
+
+def build_pre_pr_parity_steps(
+    repo_root: Path,
+    pytest_targets: list[str],
+    *,
+    base_ref: str = "origin/main",
+    head_ref: str = "HEAD",
+) -> list[dict[str, Any]]:
+    """Build the 7-step GitHub Actions parity pre-PR gate command sequence."""
+    py = sys.executable
+    targets = _merge_invariant_and_targets(repo_root, pytest_targets)
+    if has_xdist() and (len(targets) > 1 or any((repo_root / t).is_dir() for t in targets)):
+        pytest_cmd = [py, "-B", "-m", "pytest", "-n", "auto", "--dist", "worksteal", "-q", *targets]
+    else:
+        pytest_cmd = [py, "-B", "-m", "pytest", "-q", *targets]
+
+    return [
+        {
+            "name": "oss_shield",
+            "command": [
+                py,
+                "-B",
+                "scripts/oss_shield_check.py",
+                "--base",
+                base_ref,
+                "--head",
+                head_ref,
+                "--json",
+                "--repo",
+                str(repo_root),
+            ],
+        },
+        {
+            "name": "public_hygiene",
+            "command": [py, "-B", "scripts/check_public_hygiene.py", "--repo", str(repo_root)],
+        },
+        {
+            "name": "borax_stub_audit",
+            "command": [
+                py,
+                "-B",
+                "scripts/borax_stub_audit.py",
+                "--repo-root",
+                str(repo_root),
+                "--strict",
+                "--json",
+            ],
+        },
+        {
+            "name": "anti_theater_guard",
+            "command": [
+                py,
+                "-I",
+                "-B",
+                "scripts/anti_theater_guard.py",
+                "--repo-root",
+                str(repo_root),
+                "--strict",
+                "--format",
+                "json",
+            ],
+            "env": {"PYTHONPATH": ""},
+        },
+        {
+            "name": "immutable_rails",
+            "command": [
+                py,
+                "-B",
+                "-m",
+                "fractalpus.rsi.immutable_rails",
+                "--self-check",
+                "--json",
+            ],
+        },
+        {
+            "name": "guard_universal_safety_self_test",
+            "command": [py, "-I", "hooks/guard_universal_safety.py", "--self-test"],
         },
         {"name": "pytest", "command": pytest_cmd},
     ]
@@ -759,14 +1022,41 @@ def run_fast_gate(
     baseline: str | None = None,
     run_tests: bool = False,
     test_timeout: float = 60.0,
+    pre_pr_parity: bool = False,
+    write_pre_pr_receipt_flag: bool | None = None,
 ) -> dict[str, Any]:
     """Run (or dry-run) the local Fast gate sequence and return a structured receipt."""
     workflow_meta = parse_ci_workflow(repo_root / ".github" / "workflows" / "ci.yml")
     resolved_base = resolve_base_ref(repo_root, base_ref)
     changed_files = collect_changed_files(repo_root, resolved_base)
-    selection = select_tests_with_pcp_rule(repo_root, changed_files, force_all=force_all)
-    pytest_targets: list[str] = list(selection.get("pytest_targets") or ["tests"])
-    steps = build_fast_gate_steps(repo_root, pytest_targets)
+    should_write_receipt = (
+        bool(pre_pr_parity)
+        if write_pre_pr_receipt_flag is None
+        else bool(write_pre_pr_receipt_flag)
+    )
+    if pre_pr_parity:
+        if not force_all and not changed_files:
+            selection = select_pre_pr_impacted_tests(repo_root, base_ref=resolved_base)
+            pytest_targets = _merge_invariant_and_targets(
+                repo_root,
+                list(selection.get("selected_tests") or []),
+            )
+        else:
+            selection = select_tests_with_pcp_rule(repo_root, changed_files, force_all=force_all)
+            pytest_targets = _merge_invariant_and_targets(
+                repo_root,
+                list(selection.get("pytest_targets") or ["tests"]),
+            )
+        steps = build_pre_pr_parity_steps(
+            repo_root,
+            pytest_targets,
+            base_ref=resolved_base,
+            head_ref="HEAD",
+        )
+    else:
+        selection = select_tests_with_pcp_rule(repo_root, changed_files, force_all=force_all)
+        pytest_targets = list(selection.get("pytest_targets") or ["tests"])
+        steps = build_fast_gate_steps(repo_root, pytest_targets)
 
     total_start = time.monotonic()
     step_results: list[dict[str, Any]] = []
@@ -788,7 +1078,11 @@ def run_fast_gate(
             continue
 
         t0 = time.monotonic()
-        proc = subprocess.run(cmd, cwd=str(repo_root), check=False)
+        step_env = step.get("env")
+        if isinstance(step_env, dict) and step_env:
+            proc = subprocess.run(cmd, cwd=str(repo_root), env={**os.environ, **step_env}, check=False)
+        else:
+            proc = subprocess.run(cmd, cwd=str(repo_root), check=False)
         elapsed = round(time.monotonic() - t0, 3)
         if proc.returncode != 0:
             all_passed = False
@@ -878,7 +1172,7 @@ def run_fast_gate(
         "selected_tests": list(selection.get("selected_tests") or pytest_targets),
         "total_tests": len(pytest_targets) if raw_total is None else int(raw_total),
         "selection_ratio": 0.0 if raw_ratio is None else float(raw_ratio),
-        "full_suite": bool(selection.get("full_matrix_required", False)),
+        "full_suite": bool(selection.get("full_matrix_required", selection.get("fallback_full_suite", False))),
         "fail_closed_reason": selection.get("fail_closed_reason"),
         "kill_switch_active": bool(selection.get("kill_switch_active", False)),
         "selection_reasons": dict(selection.get("selection_reasons") or {}),
@@ -886,7 +1180,7 @@ def run_fast_gate(
         "cache_key": str(selection.get("cache_key", "")),
         "cache_hit": bool(selection.get("cache_hit", False)),
         "deleted_tests": list(selection.get("deleted_tests") or []),
-        "selection_reason": selection.get("reason", ""),
+        "selection_reason": selection.get("reason") or selection.get("rationale", ""),
         "xdist_available": has_xdist(),
         "dry_run": dry_run,
         "passed": all_passed,
@@ -898,7 +1192,47 @@ def run_fast_gate(
         receipt["elegance"] = elegance_summary
     if run_tests_summary is not None:
         receipt["run_tests"] = run_tests_summary
+    if should_write_receipt and all_passed and not dry_run:
+        head_sha = resolve_head_sha(repo_root)
+        if head_sha is not None:
+            receipt_path = write_pre_pr_receipt(
+                repo_root,
+                head_sha,
+                all_passed=True,
+                base_ref=resolved_base,
+                source="ci-local",
+                checks=[
+                    {
+                        "name": s["name"],
+                        "exit_code": s["exit_code"],
+                        "passed": s["passed"],
+                        "duration_seconds": s["duration_seconds"],
+                    }
+                    for s in step_results
+                ],
+                selected_tests=pytest_targets,
+            )
+            receipt["head_sha"] = head_sha
+            receipt["pre_pr_receipt_path"] = str(receipt_path)
     return receipt
+
+
+def run_pre_pr_parity(
+    repo_root: Path,
+    base_ref: str = "origin/main",
+    dry_run: bool = False,
+    force_all: bool = False,
+    write_receipt: bool = True,
+) -> dict[str, Any]:
+    """Run the 7-step GitHub Actions parity pre-PR gate and optionally write a SHA-bound receipt."""
+    return run_fast_gate(
+        repo_root=repo_root,
+        base_ref=base_ref,
+        dry_run=dry_run,
+        force_all=force_all,
+        pre_pr_parity=True,
+        write_pre_pr_receipt_flag=write_receipt,
+    )
 
 
 def _format_human_summary(receipt: dict[str, Any]) -> str:
@@ -1263,6 +1597,18 @@ def main(argv: list[str] | None = None) -> int:
         help="Print deterministic Markdown comparison summary when --compare-receipt is set.",
     )
     parser.add_argument(
+        "--pre-pr-parity",
+        "--pre-pr",
+        dest="pre_pr_parity",
+        action="store_true",
+        help="Run the 7-step GitHub Actions parity pre-PR gate (writes SHA-bound receipt on pass).",
+    )
+    parser.add_argument(
+        "--write-pre-pr-receipt",
+        action="store_true",
+        help="Write a SHA-bound pre-PR receipt under .ops/pre_pr_receipts/ when all checks pass.",
+    )
+    parser.add_argument(
         "--github-summary",
         nargs="?",
         const="",
@@ -1391,6 +1737,8 @@ def main(argv: list[str] | None = None) -> int:
         baseline=args.baseline,
         run_tests=args.run_tests,
         test_timeout=args.test_timeout,
+        pre_pr_parity=args.pre_pr_parity,
+        write_pre_pr_receipt_flag=True if args.write_pre_pr_receipt else None,
     )
     comp_ok = True
     if args.compare_receipt:

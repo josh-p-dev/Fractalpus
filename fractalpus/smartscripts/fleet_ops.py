@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -151,16 +152,18 @@ def _run_cmd(
     timeout_s: float = 60.0,
 ) -> tuple[int, str, str]:
     try:
-        proc = subprocess.run(
-            argv,
-            cwd=str(cwd),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            shell=False,
-            timeout=timeout_s,
-        )
+        run_kwargs: dict[str, Any] = {
+            "cwd": str(cwd),
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "shell": False,
+            "timeout": timeout_s,
+        }
+        if any("anti_theater_guard.py" in str(a) for a in argv):
+            run_kwargs["env"] = {**os.environ, "PYTHONPATH": ""}
+        proc = subprocess.run(argv, **run_kwargs)
         return int(proc.returncode), proc.stdout, proc.stderr
     except FileNotFoundError as exc:
         return 127, "", f"command not found: {exc}"
@@ -911,30 +914,88 @@ def _fleet_retire_lane_and_prune(
 
 _SYS_PATH_MUTATION_TEST = "tests/test_no_sys_path_mutations.py"
 _BARE_SCRIPTS_IMPORT_TEST = "tests/test_no_bare_scripts_import.py"
+_PACKAGING_HYGIENE_TEST = "tests/test_packaging_and_hygiene.py"
 _PRE_PR_INVARIANT_TESTS: tuple[str, ...] = (
     _SYS_PATH_MUTATION_TEST,
     _BARE_SCRIPTS_IMPORT_TEST,
 )
 
 
-def _resolve_pre_pr_pytest_targets(root: Path, pytest_targets: list[Any] | None) -> list[str]:
+def _norm_rel_test_path(path_str: str) -> str:
+    norm = str(path_str).strip().replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def _is_changed_test_file(rel_path: str) -> bool:
+    norm = _norm_rel_test_path(rel_path)
+    if not norm.startswith("tests/") or norm.startswith("tests/fixtures/"):
+        return False
+    name = norm.rsplit("/", 1)[-1]
+    return (name.startswith("test_") and name.endswith(".py")) or name.endswith("_test.py")
+
+
+def _resolve_pre_pr_pytest_targets(
+    root: Path,
+    pytest_targets: list[Any] | None,
+    base_ref: str = "origin/main",
+) -> list[str]:
     """Build ordered, deduplicated pytest targets including always-on static invariants."""
     raw_targets = [str(t) for t in (pytest_targets or []) if str(t).strip()]
-    if not raw_targets:
-        return list(_PRE_PR_INVARIANT_TESTS)
-
     resolved: list[str] = []
     seen: set[str] = set()
-    for inv_test in _PRE_PR_INVARIANT_TESTS:
-        if (root / inv_test).is_file():
-            resolved.append(inv_test)
-            seen.add(inv_test)
 
-    for target in raw_targets:
-        key = target.replace("\\", "/")
-        if key not in seen:
+    def _add(target: str) -> None:
+        key = _norm_rel_test_path(target)
+        if key and key not in seen:
             seen.add(key)
             resolved.append(target)
+
+    if raw_targets:
+        for inv_test in (*_PRE_PR_INVARIANT_TESTS, _PACKAGING_HYGIENE_TEST):
+            if (root / inv_test).is_file():
+                _add(inv_test)
+        for target in raw_targets:
+            _add(target)
+        return resolved
+
+    for inv_test in _PRE_PR_INVARIANT_TESTS:
+        _add(inv_test)
+    if (root / _PACKAGING_HYGIENE_TEST).is_file():
+        _add(_PACKAGING_HYGIENE_TEST)
+
+    if (root / ".git").exists():
+        extra_targets: list[str] = []
+        try:
+            from fractalpus.ci_local import resolve_base_ref
+            from fractalpus.incremental_ci import select_pre_pr_impacted_tests
+
+            resolved_base = resolve_base_ref(root, base_ref)
+            sel = select_pre_pr_impacted_tests(root, base_ref=resolved_base)
+            if not sel.get("fallback_full_suite"):
+                extra_targets = [
+                    str(t) for t in (sel.get("selected_tests") or []) if str(t).strip()
+                ]
+            else:
+                for changed in sel.get("changed_files") or []:
+                    norm_changed = _norm_rel_test_path(str(changed))
+                    if _is_changed_test_file(norm_changed) and (root / norm_changed).is_file():
+                        extra_targets.append(norm_changed)
+        except Exception:
+            extra_targets = []
+
+        current_test_env = os.environ.get("PYTEST_CURRENT_TEST", "")
+        current_test_file = (
+            _norm_rel_test_path(current_test_env.split("::", 1)[0])
+            if current_test_env
+            else ""
+        )
+        for target in extra_targets:
+            if current_test_file and _norm_rel_test_path(target) == current_test_file:
+                continue
+            _add(target)
+
     return resolved
 
 
@@ -943,6 +1004,7 @@ def _fleet_pre_pr_checks(
     repo_root: str,
     skip_pytest: bool = False,
     pytest_targets: list[Any] | None = None,
+    base_ref: str = "origin/main",
     dry_run: bool = False,
     **_: Any,
 ) -> dict[str, Any]:
@@ -951,19 +1013,92 @@ def _fleet_pre_pr_checks(
         return err
     assert root is not None
 
-    cmds: list[list[str]] = []
+    from fractalpus.ci_local import (
+        has_xdist,
+        resolve_base_ref,
+        resolve_head_sha,
+        write_pre_pr_receipt,
+    )
+
+    effective_base = base_ref.strip() if isinstance(base_ref, str) and base_ref.strip() else "origin/main"
+    resolved_base = resolve_base_ref(root, effective_base) if (root / ".git").exists() else effective_base
+    resolved_targets = (
+        []
+        if skip_pytest
+        else _resolve_pre_pr_pytest_targets(root, pytest_targets, base_ref=resolved_base)
+    )
+
+    checks: list[tuple[str, list[str]]] = [
+        (
+            "oss_shield",
+            [
+                sys.executable,
+                "-B",
+                "scripts/oss_shield_check.py",
+                "--base",
+                resolved_base,
+                "--head",
+                "HEAD",
+                "--json",
+                "--repo",
+                str(root),
+            ],
+        ),
+    ]
     if not skip_pytest:
-        resolved_targets = _resolve_pre_pr_pytest_targets(root, pytest_targets)
-        cmds.append(
-            [sys.executable, "-B", "-m", "pytest", "-p", "no:cacheprovider", "-q", *resolved_targets]
-        )
-    cmds.extend(
+        if has_xdist() and len(resolved_targets) > 1:
+            pytest_cmd = [
+                sys.executable,
+                "-B",
+                "-m",
+                "pytest",
+                "-n",
+                "auto",
+                "--dist",
+                "worksteal",
+                "-p",
+                "no:cacheprovider",
+                "-q",
+                *resolved_targets,
+            ]
+        else:
+            pytest_cmd = [
+                sys.executable,
+                "-B",
+                "-m",
+                "pytest",
+                "-p",
+                "no:cacheprovider",
+                "-q",
+                *resolved_targets,
+            ]
+        checks.append(("pytest", pytest_cmd))
+    checks.extend(
         [
-            [sys.executable, "-B", "scripts/check_public_hygiene.py", "--repo", str(root)],
-            [sys.executable, "-B", "scripts/borax_stub_audit.py", "--repo-root", str(root), "--strict"],
-            [sys.executable, "-I", "-B", "scripts/anti_theater_guard.py", "--repo-root", str(root), "--strict"],
-            [sys.executable, "-B", "-m", "fractalpus.rsi.immutable_rails", "--self-check", "--json"],
-            ["git", "diff", "--stat"],
+            ("public_hygiene", [sys.executable, "-B", "scripts/check_public_hygiene.py", "--repo", str(root)]),
+            (
+                "borax_stub_audit",
+                [sys.executable, "-B", "scripts/borax_stub_audit.py", "--repo-root", str(root), "--strict", "--json"],
+            ),
+            (
+                "anti_theater_guard",
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    "scripts/anti_theater_guard.py",
+                    "--repo-root",
+                    str(root),
+                    "--strict",
+                    "--format",
+                    "json",
+                ],
+            ),
+            (
+                "immutable_rails",
+                [sys.executable, "-B", "-m", "fractalpus.rsi.immutable_rails", "--self-check", "--json"],
+            ),
+            ("git_diff_stat", ["git", "diff", "--stat"]),
         ]
     )
 
@@ -971,21 +1106,37 @@ def _fleet_pre_pr_checks(
         return {
             "exit_code": 0,
             "checks_passed": True,
+            "all_passed": True,
             "dry_run": True,
-            "planned_actions": [" ".join(cmd) for cmd in cmds],
+            "planned_actions": [" ".join(cmd) for _name, cmd in checks],
         }
+
+    def _execute_check(name: str, cmd: list[str]) -> tuple[str, list[str], int, str, str, float]:
+        t0 = time.monotonic()
+        rc, out, err_txt = _run_cmd(cmd, cwd=root, timeout_s=120.0)
+        elapsed = round(time.monotonic() - t0, 3)
+        return name, cmd, rc, out, err_txt, elapsed
 
     results: list[dict[str, Any]] = []
     first_failure: dict[str, Any] | None = None
-    with ThreadPoolExecutor(max_workers=len(cmds)) as pool:
-        futures = [pool.submit(_run_cmd, cmd, cwd=root, timeout_s=120.0) for cmd in cmds]
-        for cmd, future in zip(cmds, futures):
-            rc, out, err_txt = future.result()
-            results.append({"cmd": cmd, "exit_code": rc})
+    with ThreadPoolExecutor(max_workers=len(checks)) as pool:
+        futures = [pool.submit(_execute_check, name, cmd) for name, cmd in checks]
+        for future in futures:
+            name, cmd, rc, out, err_txt, elapsed = future.result()
+            results.append(
+                {
+                    "name": name,
+                    "cmd": cmd,
+                    "exit_code": rc,
+                    "passed": rc == 0,
+                    "duration_seconds": elapsed,
+                }
+            )
             if rc != 0 and first_failure is None:
                 first_failure = {
                     "exit_code": rc,
                     "checks_passed": False,
+                    "all_passed": False,
                     "failed_cmd": cmd,
                     "stderr": err_txt,
                     "stdout": out,
@@ -996,12 +1147,35 @@ def _fleet_pre_pr_checks(
     if first_failure is not None:
         return first_failure
 
-    return {
+    response: dict[str, Any] = {
         "exit_code": 0,
         "checks_passed": True,
+        "all_passed": True,
         "results": results,
         "dry_run": False,
     }
+    head_sha = resolve_head_sha(root)
+    if head_sha and len(head_sha) == 40 and all(c in "0123456789abcdef" for c in head_sha):
+        receipt_path = write_pre_pr_receipt(
+            root,
+            head_sha,
+            all_passed=True,
+            base_ref=resolved_base,
+            source="pre-pr-verify",
+            checks=[
+                {
+                    "name": r["name"],
+                    "exit_code": r["exit_code"],
+                    "passed": r["passed"],
+                    "duration_seconds": r["duration_seconds"],
+                }
+                for r in results
+            ],
+            selected_tests=resolved_targets,
+        )
+        response["head_sha"] = head_sha
+        response["receipt_path"] = str(receipt_path)
+    return response
 
 
 def _fleet_shift_validate_handoff(
@@ -1335,13 +1509,14 @@ def _build_catalog() -> dict[str, FleetScriptSpec]:
         "pre-pr-verify": FleetScriptSpec(
             skill_id="pre-pr-verify",
             workflow_name="Fleet Pre-PR Verify",
-            description="Run targeted pytest (including test_no_sys_path_mutations.py and test_no_bare_scripts_import.py), check_public_hygiene, borax_stub_audit --strict, anti_theater_guard --strict, immutable_rails --self-check, and git diff --stat in parallel at $0 tokens.",
+            description="Run oss_shield_check, impacted pytest (including test_no_sys_path_mutations.py, test_no_bare_scripts_import.py, and test_packaging_and_hygiene.py), check_public_hygiene, borax_stub_audit --strict, anti_theater_guard --strict, immutable_rails --self-check, and git diff --stat in parallel at $0 tokens, emitting a SHA-bound receipt on pass.",
             category="verification",
             mutating=False,
             input_schema=(
                 InputParamSpec(name="repo_root", param_type="str", required=True),
                 InputParamSpec(name="skip_pytest", param_type="bool", required=False, default=False),
                 InputParamSpec(name="pytest_targets", param_type="list", required=False, default=[]),
+                InputParamSpec(name="base_ref", param_type="str", required=False, default="origin/main"),
                 InputParamSpec(name="dry_run", param_type="bool", required=False, default=False),
             ),
             preconditions=(
@@ -1357,6 +1532,7 @@ def _build_catalog() -> dict[str, FleetScriptSpec]:
                         "repo_root": "{{repo_root}}",
                         "skip_pytest": "{{skip_pytest}}",
                         "pytest_targets": "{{pytest_targets}}",
+                        "base_ref": "{{base_ref}}",
                         "dry_run": "{{dry_run}}",
                     },
                 ),

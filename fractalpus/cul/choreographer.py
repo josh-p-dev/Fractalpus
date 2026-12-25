@@ -46,6 +46,10 @@ from fractalpus.cul.hdesk_barrier import (
     FocusViolationError,
     ForegroundFocusGuard,
 )
+from fractalpus.cul.jev_vision_pyramid import (
+    compute_dhash_64,
+    dhash_hamming_distance,
+)
 from fractalpus.cul.pool_scheduler import (
     PoolScheduler,
     SURFACE_BROWSER_TAB_GROUP,
@@ -59,7 +63,12 @@ from fractalpus.cul.swarm_choreographer import (
     ChoreographyGraph,
     ChoreographyNode,
     ReversibilityClass,
+    RollbackReceipt,
     SurfaceSpec,
+    SwarmChoreographer,
+    VisualAssertionError,
+    VisualAssertionReceipt,
+    VisualAssertionSpec,
 )
 from fractalpus.cul.tier_policy import (
     ActionTier,
@@ -99,6 +108,8 @@ __all__ = [
     "GhostTraceV2",
     "ChoreographyPlanReport",
     "MultiAppChoreographer",
+    "evaluate_visual_assertion_spec",
+    "SwarmChoreographer",
 ]
 
 HUMAN_HANDOFF_REQUIRED = "HUMAN_HANDOFF_REQUIRED"
@@ -445,6 +456,148 @@ def _normalize_trajectory_action(modality: str, action: str) -> str:
     return act or "invoke"
 
 
+def evaluate_visual_assertion_spec(
+    spec: VisualAssertionSpec,
+    *,
+    node_id: str,
+    lane_id: str,
+    phase: str,
+    frame_bytes: bytes | None = None,
+    capture_arg: Any = None,
+) -> VisualAssertionReceipt:
+    """Evaluate a :class:`VisualAssertionSpec` ($0 local dHash + forbidden signature check).
+
+    Raises :class:`VisualAssertionError` when the assertion fails.
+    """
+    t0 = time.perf_counter()
+    raw_frame = frame_bytes
+    if raw_frame is None and spec.capture_frame is not None:
+        raw_frame = spec.capture_frame(capture_arg)
+
+    if raw_frame is None:
+        duration_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        if spec.require_frame:
+            receipt = VisualAssertionReceipt(
+                node_id=node_id,
+                lane_id=lane_id,
+                phase=phase,
+                passed=False,
+                check_mode="skipped_no_frame",
+                failure_reason="required_frame_missing",
+                duration_ms=duration_ms,
+                abort_latency_ms=duration_ms,
+                label=spec.label,
+            )
+            raise VisualAssertionError(
+                f"Visual {phase}-assertion failed for {node_id!r}: required frame missing",
+                details={"receipt": receipt},
+            )
+        return VisualAssertionReceipt(
+            node_id=node_id,
+            lane_id=lane_id,
+            phase=phase,
+            passed=True,
+            check_mode="skipped_no_frame",
+            duration_ms=duration_ms,
+            label=spec.label,
+        )
+
+    frame_sha256 = hashlib.sha256(raw_frame).hexdigest()
+    observed_dhash = compute_dhash_64(raw_frame)
+
+    for forbidden in spec.forbidden_dhashes:
+        dist = dhash_hamming_distance(observed_dhash, forbidden)
+        if dist <= spec.forbidden_max_distance:
+            duration_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            receipt = VisualAssertionReceipt(
+                node_id=node_id,
+                lane_id=lane_id,
+                phase=phase,
+                passed=False,
+                check_mode="forbidden_signature",
+                failure_reason=(
+                    f"observed dHash {observed_dhash} matched forbidden {forbidden} "
+                    f"(distance={dist} <= {spec.forbidden_max_distance})"
+                ),
+                frame_sha256=frame_sha256,
+                observed_dhash=observed_dhash,
+                dhash_distance=dist,
+                matched_forbidden_dhash=forbidden,
+                duration_ms=duration_ms,
+                abort_latency_ms=duration_ms,
+                label=spec.label,
+            )
+            raise VisualAssertionError(
+                f"Visual {phase}-assertion failed for {node_id!r}: {receipt.failure_reason}",
+                details={"receipt": receipt},
+            )
+
+    dhash_dist: int | None = None
+    if spec.expected_dhash is not None:
+        dhash_dist = dhash_hamming_distance(observed_dhash, spec.expected_dhash)
+        if spec.max_dhash_distance is not None and dhash_dist > spec.max_dhash_distance:
+            duration_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            receipt = VisualAssertionReceipt(
+                node_id=node_id,
+                lane_id=lane_id,
+                phase=phase,
+                passed=False,
+                check_mode="local_dhash",
+                failure_reason=(
+                    f"dHash distance {dhash_dist} > max_dhash_distance {spec.max_dhash_distance}"
+                ),
+                frame_sha256=frame_sha256,
+                observed_dhash=observed_dhash,
+                expected_dhash=spec.expected_dhash,
+                dhash_distance=dhash_dist,
+                duration_ms=duration_ms,
+                abort_latency_ms=duration_ms,
+                label=spec.label,
+            )
+            raise VisualAssertionError(
+                f"Visual {phase}-assertion failed for {node_id!r}: {receipt.failure_reason}",
+                details={"receipt": receipt},
+            )
+        if spec.min_dhash_distance is not None and dhash_dist < spec.min_dhash_distance:
+            duration_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            receipt = VisualAssertionReceipt(
+                node_id=node_id,
+                lane_id=lane_id,
+                phase=phase,
+                passed=False,
+                check_mode="local_dhash",
+                failure_reason=(
+                    f"dHash distance {dhash_dist} < min_dhash_distance {spec.min_dhash_distance}"
+                ),
+                frame_sha256=frame_sha256,
+                observed_dhash=observed_dhash,
+                expected_dhash=spec.expected_dhash,
+                dhash_distance=dhash_dist,
+                duration_ms=duration_ms,
+                abort_latency_ms=duration_ms,
+                label=spec.label,
+            )
+            raise VisualAssertionError(
+                f"Visual {phase}-assertion failed for {node_id!r}: {receipt.failure_reason}",
+                details={"receipt": receipt},
+            )
+
+    duration_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    return VisualAssertionReceipt(
+        node_id=node_id,
+        lane_id=lane_id,
+        phase=phase,
+        passed=True,
+        check_mode="local_dhash",
+        frame_sha256=frame_sha256,
+        observed_dhash=observed_dhash,
+        expected_dhash=spec.expected_dhash,
+        dhash_distance=dhash_dist,
+        duration_ms=duration_ms,
+        label=spec.label,
+    )
+
+
 @dataclass(frozen=True)
 class ChoreographyLaneSpec:
     """Declarative specification for a single isolated lane in a plan."""
@@ -462,6 +615,9 @@ class ChoreographyLaneSpec:
     barrier_phase: str | None = None
     context: dict[str, Any] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
+    pre_visual_assertion: VisualAssertionSpec | None = None
+    post_visual_assertion: VisualAssertionSpec | None = None
+    rollback: Callable[[dict[str, Any], BaseException | None], Any] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.lane_id, str) or not self.lane_id.strip():
@@ -905,6 +1061,8 @@ class ChoreographyPlanReport:
     focus_receipts: list[dict[str, Any]] = field(default_factory=list)
     barrier_receipts: list[dict[str, Any]] = field(default_factory=list)
     teardown_report: dict[str, Any] | None = None
+    visual_assertion_receipts: list[dict[str, Any]] = field(default_factory=list)
+    rollback_receipts: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -928,6 +1086,8 @@ class ChoreographyPlanReport:
                 if self.teardown_report is not None
                 else None
             ),
+            "visual_assertion_receipts": list(self.visual_assertion_receipts),
+            "rollback_receipts": list(self.rollback_receipts),
         }
 
 
@@ -965,8 +1125,16 @@ class MultiAppChoreographer:
             kill_switch=self.tier_policy.is_kill_switch_engaged,
         )
         self.grounding_cascade: TieredGroundingCascade | None = grounding_cascade
-        self.focus_guard: ForegroundFocusGuard | None = focus_guard
-        self.teardown_registry: DeterministicTeardownRegistry | None = teardown_registry
+        self.focus_guard: ForegroundFocusGuard = (
+            focus_guard
+            if focus_guard is not None
+            else ForegroundFocusGuard(fail_closed=True, auto_restore=True)
+        )
+        self.teardown_registry: DeterministicTeardownRegistry = (
+            teardown_registry
+            if teardown_registry is not None
+            else DeterministicTeardownRegistry()
+        )
 
     def resolve_step_grounding(
         self,
@@ -1083,6 +1251,8 @@ class MultiAppChoreographer:
 
         results: dict[str, LaneExecutionResult] = {}
         artifacts: dict[str, dict[str, Any]] = {}
+        visual_assertion_receipts: list[dict[str, Any]] = []
+        rollback_receipts: list[dict[str, Any]] = []
         skipped_lanes: set[str] = set()
         kill_switch_tripped = False
         lock = threading.Lock()
@@ -1164,8 +1334,81 @@ class MultiAppChoreographer:
                 )
 
             fn = exec_map.get(lane.lane_id, fallback_exec)
+            pre_spec = lane.pre_visual_assertion or (
+                lane.context.get("pre_visual_assertion")
+                if isinstance(lane.context.get("pre_visual_assertion"), VisualAssertionSpec)
+                else None
+            )
+            post_spec = lane.post_visual_assertion or (
+                lane.context.get("post_visual_assertion")
+                if isinstance(lane.context.get("post_visual_assertion"), VisualAssertionSpec)
+                else None
+            )
+            rollback_fn = lane.rollback or (
+                lane.context.get("rollback")
+                if callable(lane.context.get("rollback"))
+                else None
+            )
+
+            def _run_rollback(exc_obj: BaseException, reason_str: str) -> None:
+                if rollback_fn is None:
+                    return
+                rb_t0 = time.perf_counter()
+                rb_status = "ROLLED_BACK"
+                rb_err_type: str | None = None
+                try:
+                    rollback_fn({"lane_id": lane.lane_id, "run_id": run_id}, exc_obj)
+                except Exception as rb_exc:
+                    rb_status = "ROLLBACK_FAILED"
+                    rb_err_type = type(rb_exc).__name__
+                rb_rec = RollbackReceipt(
+                    node_id=lane.lane_id,
+                    lane_id=lane.lane_id,
+                    checkpoint_id=f"chk-{run_id}-{lane.lane_id}",
+                    status=rb_status,
+                    rollback_registered=True,
+                    reason=reason_str,
+                    error_type=rb_err_type,
+                    duration_ms=round((time.perf_counter() - rb_t0) * 1000.0, 3),
+                    completed_at=time.time(),
+                )
+                with lock:
+                    rollback_receipts.append(
+                        {
+                            "node_id": rb_rec.node_id,
+                            "lane_id": rb_rec.lane_id,
+                            "checkpoint_id": rb_rec.checkpoint_id,
+                            "status": rb_rec.status,
+                            "rollback_registered": rb_rec.rollback_registered,
+                            "reason": rb_rec.reason,
+                            "error_type": rb_rec.error_type,
+                            "duration_ms": rb_rec.duration_ms,
+                            "completed_at": rb_rec.completed_at,
+                        }
+                    )
+
             try:
+                if pre_spec is not None:
+                    pre_rec = evaluate_visual_assertion_spec(
+                        pre_spec,
+                        node_id=lane.lane_id,
+                        lane_id=lane.lane_id,
+                        phase="pre",
+                        capture_arg=lane,
+                    )
+                    with lock:
+                        visual_assertion_receipts.append(vars(pre_rec))
                 output = fn(lane, consumed)
+                if post_spec is not None:
+                    post_rec = evaluate_visual_assertion_spec(
+                        post_spec,
+                        node_id=lane.lane_id,
+                        lane_id=lane.lane_id,
+                        phase="post",
+                        capture_arg=lane,
+                    )
+                    with lock:
+                        visual_assertion_receipts.append(vars(post_rec))
                 if lane.barrier_phase is not None:
                     barrier_coord.arrive(
                         lane.barrier_phase,
@@ -1177,6 +1420,27 @@ class MultiAppChoreographer:
                         lane_id=lane.lane_id,
                         surface_kind=lane.surface_kind,
                     )
+            except VisualAssertionError as exc:
+                failed_rec = (exc.details or {}).get("receipt")
+                if isinstance(failed_rec, VisualAssertionReceipt):
+                    with lock:
+                        visual_assertion_receipts.append(vars(failed_rec))
+                _run_rollback(exc, f"VisualAssertionError: {exc}")
+                barrier_coord.poison_all(
+                    f"VisualAssertionError: {exc}", source_lane=lane.lane_id
+                )
+                t1 = time.time()
+                return LaneExecutionResult(
+                    lane_id=lane.lane_id,
+                    surface_kind=lane.surface_kind,
+                    status="FAILED",
+                    started_at=t0,
+                    ended_at=t1,
+                    duration_ms=(t1 - t0) * 1000.0,
+                    policy_decision=policy_decision.to_dict(),
+                    error=f"VisualAssertionError: {exc}",
+                    browser_profile_dir=profile_dir,
+                )
             except (AuthGateError, PermissionDeniedError) as exc:
                 t1 = time.time()
                 return LaneExecutionResult(
@@ -1390,6 +1654,8 @@ class MultiAppChoreographer:
             ),
             barrier_receipts=barrier_coord.receipts(),
             teardown_report=teardown_report_dict,
+            visual_assertion_receipts=visual_assertion_receipts,
+            rollback_receipts=rollback_receipts,
         )
 
 

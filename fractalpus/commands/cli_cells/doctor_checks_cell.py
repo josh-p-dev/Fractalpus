@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -254,7 +255,23 @@ def _run_doctor_checks(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
 
     # 5c. Topology guard hook
     guard_hook = plugin_root / "hooks" / "fractal_topology_guard.py"
-    if guard_hook.is_file() and "fractal_topology_guard.py" in hooks_raw_text:
+    guard_wired = False
+    if guard_hook.is_file():
+        if "fractal_topology_guard.py" in hooks_raw_text:
+            guard_wired = True
+        elif hooks_raw_text:
+            hooks_dir = plugin_root / "hooks"
+            for ref_name in set(re.findall(r"hooks[/\\]([A-Za-z0-9_]+\.py)\b", hooks_raw_text)):
+                ref_script = hooks_dir / ref_name
+                if not ref_script.is_file():
+                    continue
+                try:
+                    if "fractal_topology_guard" in ref_script.read_text(encoding="utf-8", errors="replace"):
+                        guard_wired = True
+                        break
+                except OSError:
+                    continue
+    if guard_hook.is_file() and guard_wired:
         add_check("topology_guard_hook", "PASS", f"present and wired ({guard_hook})")
     elif not guard_hook.is_file():
         add_check("topology_guard_hook", "WARN", f"missing ({guard_hook})")

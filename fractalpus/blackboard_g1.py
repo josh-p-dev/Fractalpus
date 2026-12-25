@@ -16,6 +16,7 @@ import re
 import time
 from typing import Any, Callable, Iterable, Sequence
 
+from fractalpus.stigmergic_board.privacy import sanitize_public_text
 from fractalpus.storage_io import atomic_write_json, file_lock
 
 __all__ = [
@@ -1927,7 +1928,9 @@ class PeerReputationLedger:
 def publish_civic_event_to_blackboard(
     board: StigmergicBlackboard, event: CivicReputationEvent
 ) -> BlackboardEntry:
-    summary = f"civic:{event.event_type} ({event.delta:+.2f})"[:DEFAULT_INJECTION_BUDGET_CHARS]
+    summary = sanitize_public_text(f"civic:{event.event_type} ({event.delta:+.2f})")[
+        :DEFAULT_INJECTION_BUDGET_CHARS
+    ]
     entry = BlackboardEntry(
         artifact_id=f"civic:{event.event_id}",
         kind="attestation",

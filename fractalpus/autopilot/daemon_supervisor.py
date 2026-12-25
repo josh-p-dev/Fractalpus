@@ -1,0 +1,849 @@
+"""Unified Autopilot Daemon Supervisor for Fractalpus.
+
+Coordinates the 6 autonomic subsystems under a single crash-safe PID lock,
+dynamic RAM/CPU/429 backpressure governor (zero invented static caps), and
+atomic heartbeat status file (``.ops/autopilot_daemon.json``).
+"""
+
+from __future__ import annotations
+
+import ctypes
+import dataclasses
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any, Callable, Mapping
+
+from fractalpus.autopilot.ci_triage_v2 import CITriageSniperV2
+from fractalpus.autopilot.heartbeat_supervisor import (
+    DynamicResourceGovernor,
+    HeartbeatSupervisorDaemon,
+)
+from fractalpus.autopilot.merge_train_v2 import MergeTrainDaemonV2
+
+try:
+    import psutil  # type: ignore[import-untyped]
+except Exception:  # pragma: no cover - optional dependency
+    psutil = None
+
+SUBSYSTEM_NAMES: tuple[str, ...] = (
+    "merge_train",
+    "heartbeat",
+    "ci_triage",
+    "orphan_reaper",
+    "stigmergic_reaper",
+    "cerebellum",
+)
+
+DEFAULT_SUBSYSTEM_CADENCES: dict[str, float] = {
+    "merge_train": 5.0,
+    "heartbeat": 15.0,
+    "ci_triage": 30.0,
+    "orphan_reaper": 60.0,
+    "stigmergic_reaper": 60.0,
+    "cerebellum": 120.0,
+}
+
+
+def _now_ts() -> float:
+    return time.time()
+
+
+def _utc_iso(ts: float | None = None) -> str:
+    dt = datetime.fromtimestamp(ts if ts is not None else _now_ts(), tz=timezone.utc)
+    return dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> Path:
+    """Atomically write JSON via temp file in same directory + fsync + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def _read_json(path: Path, default: Any) -> Any:
+    if not path.is_file():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def is_pid_alive(pid: int) -> bool:
+    """Cross-platform live PID check (psutil -> Windows OpenProcess -> POSIX kill(0))."""
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if psutil is not None:
+        try:
+            if not psutil.pid_exists(pid):
+                return False
+            proc = psutil.Process(pid)
+            return proc.status() != psutil.STATUS_ZOMBIE
+        except Exception:
+            pass
+    if os.name == "nt":
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        ERROR_ACCESS_DENIED = 5
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            err = kernel32.GetLastError()
+            return err == ERROR_ACCESS_DENIED
+        try:
+            exit_code = ctypes.c_ulong()
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return exit_code.value == STILL_ACTIVE
+            return True
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _terminate_pid(pid: int) -> bool:
+    """Best-effort graceful termination of another process."""
+    if pid <= 0 or pid == os.getpid():
+        return False
+    if psutil is not None:
+        try:
+            proc = psutil.Process(pid)
+            proc.terminate()
+            return True
+        except Exception:
+            pass
+    try:
+        sig = getattr(signal, "SIGTERM", signal.SIGINT)
+        os.kill(pid, sig)
+        return True
+    except Exception:
+        return False
+
+
+@dataclass
+class PIDLockInfo:
+    """Metadata describing the daemon PID lock state."""
+
+    pid: int
+    started_utc: str
+    path: str
+    alive: bool
+    stale_recovered: bool = False
+    already_running: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+
+@dataclass
+class SubsystemReceipt:
+    """Structured execution receipt for a single coordinated subsystem."""
+
+    name: str
+    ok: bool
+    status: str
+    ran_utc: str
+    duration_ms: float
+    cadence_sec: float
+    summary: dict[str, Any] = field(default_factory=dict)
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+
+@dataclass
+class DaemonTickResult:
+    """Structured receipt for a single AutopilotDaemonSupervisor tick."""
+
+    pid: int
+    status: str
+    started_utc: str
+    last_tick_utc: str
+    tick_count: int
+    dry_run: bool
+    duration_ms: float
+    backpressure: dict[str, Any]
+    subsystems: dict[str, dict[str, Any]]
+    last_errors: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+
+class AutopilotDaemonSupervisor:
+    """Unified background daemon supervisor coordinating all 6 autopilot subsystems."""
+
+    def __init__(
+        self,
+        repo_dir: Path | str | None = None,
+        *,
+        interval_seconds: float = 5.0,
+        pid_path: Path | str | None = None,
+        status_path: Path | str | None = None,
+        stop_path: Path | str | None = None,
+        shifts_dir: Path | str | None = None,
+        governor: DynamicResourceGovernor | None = None,
+        cadences: Mapping[str, float] | None = None,
+        clock: Callable[[], float] = _now_ts,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        pid_alive_checker: Callable[[int], bool] = is_pid_alive,
+    ) -> None:
+        self.repo_dir = Path(repo_dir).expanduser().resolve() if repo_dir else Path.cwd().resolve()
+        self.interval_seconds = max(0.05, float(interval_seconds))
+        self.pid_path = Path(pid_path) if pid_path else (self.repo_dir / ".ops" / "autopilot_daemon.pid")
+        self.status_path = (
+            Path(status_path) if status_path else (self.repo_dir / ".ops" / "autopilot_daemon.json")
+        )
+        self.stop_path = (
+            Path(stop_path) if stop_path else (self.repo_dir / ".ops" / "autopilot_daemon.stop")
+        )
+        self.shifts_dir = (
+            Path(shifts_dir) if shifts_dir else (self.repo_dir / ".ops" / "shifts")
+        )
+        self._clock = clock
+        self._sleep = sleep_fn
+        self._pid_alive = pid_alive_checker
+        if governor is not None:
+            self.governor = governor
+        else:
+            def _fast_worktree_probe() -> int:
+                if not (self.repo_dir / ".git").exists():
+                    return 0
+                try:
+                    proc = subprocess.run(
+                        ["git", "-C", str(self.repo_dir), "worktree", "list", "--porcelain"],
+                        capture_output=True,
+                        text=True,
+                        timeout=1.5,
+                        check=False,
+                    )
+                    if proc.returncode == 0:
+                        return sum(1 for line in proc.stdout.splitlines() if line.startswith("worktree "))
+                except Exception:
+                    pass
+                return 0
+
+            self.governor = DynamicResourceGovernor(
+                repo_root=self.repo_dir,
+                worktree_probe=_fast_worktree_probe,
+                clock=self._clock,
+            )
+        self.cadences: dict[str, float] = dict(DEFAULT_SUBSYSTEM_CADENCES)
+        if cadences:
+            for k, v in cadences.items():
+                if k in self.cadences:
+                    self.cadences[k] = max(0.0, float(v))
+
+        self._started_utc: str = _utc_iso(self._clock())
+        self._tick_count: int = 0
+        self._last_run_ts: dict[str, float] = {}
+        self._last_receipts: dict[str, dict[str, Any]] = {}
+        self._stop_requested: bool = False
+
+    # ------------------------------------------------------------------
+    # PID Lock management
+    # ------------------------------------------------------------------
+    def _read_pid_lock(self) -> dict[str, Any] | None:
+        data = _read_json(self.pid_path, None)
+        if isinstance(data, dict) and isinstance(data.get("pid"), int):
+            return data
+        return None
+
+    def acquire_pid_lock(self) -> PIDLockInfo:
+        """Acquire crash-safe PID lock; idempotent if live, recovers stale dead PIDs."""
+        now_iso = _utc_iso(self._clock())
+        existing = self._read_pid_lock()
+        stale_recovered = False
+        if existing is not None:
+            existing_pid = int(existing["pid"])
+            if self._pid_alive(existing_pid):
+                return PIDLockInfo(
+                    pid=existing_pid,
+                    started_utc=str(existing.get("started_utc") or now_iso),
+                    path=str(self.pid_path),
+                    alive=True,
+                    stale_recovered=False,
+                    already_running=True,
+                )
+            stale_recovered = True
+
+        my_pid = os.getpid()
+        self._started_utc = now_iso
+        _atomic_write_json(
+            self.pid_path,
+            {
+                "pid": my_pid,
+                "started_utc": self._started_utc,
+                "repo_dir": str(self.repo_dir),
+            },
+        )
+        return PIDLockInfo(
+            pid=my_pid,
+            started_utc=self._started_utc,
+            path=str(self.pid_path),
+            alive=True,
+            stale_recovered=stale_recovered,
+            already_running=False,
+        )
+
+    def release_pid_lock(self) -> None:
+        """Remove PID lock file if owned by this process or already stale."""
+        existing = self._read_pid_lock()
+        if existing is None:
+            return
+        existing_pid = int(existing["pid"])
+        if existing_pid == os.getpid() or not self._pid_alive(existing_pid):
+            try:
+                self.pid_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    # ------------------------------------------------------------------
+    # Dynamic RAM / CPU / 429 Backpressure (ZERO static caps)
+    # ------------------------------------------------------------------
+    def evaluate_backpressure(self) -> dict[str, Any]:
+        """Compute dynamic backoff from live RAM/CPU/429 telemetry with zero static caps."""
+        gov = self.governor.evaluate()
+        can_spawn = bool(gov.get("can_spawn", True))
+        retry_after_sec = float(gov.get("retry_after_sec", 0.0) or 0.0)
+        free_ram_gb = float(gov.get("free_ram_gb", 0.0) or 0.0)
+        min_ram_gb = float(gov.get("min_ram_headroom_gb", self.governor.min_ram_headroom_gb))
+        cpu_percent = float(gov.get("cpu_percent", 0.0) or 0.0)
+        reason = str(gov.get("reason") or "headroom_available")
+
+        throttled = False
+        backoff_sec = 0.0
+        if retry_after_sec > 0.0:
+            throttled = True
+            backoff_sec = round(retry_after_sec, 3)
+            reason = "rate_limit_backoff_active"
+        elif not can_spawn:
+            throttled = True
+            if free_ram_gb < min_ram_gb:
+                deficit_ratio = (min_ram_gb - free_ram_gb) / max(0.5, min_ram_gb)
+                backoff_sec = round(max(1.0, self.interval_seconds * (1.0 + deficit_ratio * 2.0)), 3)
+                reason = "ram_below_headroom"
+            elif cpu_percent >= self.governor.cpu_pause_threshold:
+                backoff_sec = round(max(1.0, self.interval_seconds * 2.0), 3)
+                reason = "cpu_saturated"
+            else:
+                backoff_sec = round(max(1.0, self.interval_seconds), 3)
+
+        return {
+            "throttled": throttled,
+            "backoff_sec": backoff_sec,
+            "reason": reason,
+            "can_spawn": can_spawn,
+            "recommended_delta": gov.get("recommended_delta", 0),
+            "free_ram_gb": free_ram_gb,
+            "min_ram_headroom_gb": min_ram_gb,
+            "cpu_percent": cpu_percent,
+            "active_worktrees": gov.get("active_worktrees", 0),
+            "retry_after_sec": retry_after_sec,
+        }
+
+    # ------------------------------------------------------------------
+    # Subsystem execution (fail-open, bounded, fast dry-run)
+    # ------------------------------------------------------------------
+    def _run_merge_train(self, *, dry_run: bool) -> dict[str, Any]:
+        if dry_run:
+            return {
+                "dry_run": True,
+                "scanned_count": 0,
+                "merged_prs": [],
+                "planned_prs": [],
+                "reason": "dry_run_fast_path",
+            }
+        daemon = MergeTrainDaemonV2(
+            repo_dir=self.repo_dir,
+            dry_run=False,
+            interval_seconds=self.cadences["merge_train"],
+        )
+        cycle = daemon.run_once()
+        return cycle.to_dict()
+
+    def _run_heartbeat(self, *, dry_run: bool) -> dict[str, Any]:
+        daemon = HeartbeatSupervisorDaemon(
+            repo_root=self.repo_dir,
+            shifts_dir=self.shifts_dir,
+            dry_run=dry_run,
+            use_jev=not dry_run,
+            governor=self.governor,
+            clock=self._clock,
+        )
+        return daemon.run_once()
+
+    def _run_ci_triage(self, *, dry_run: bool) -> dict[str, Any]:
+        if dry_run:
+            return {
+                "dry_run": True,
+                "open_prs": 0,
+                "dispatched": [],
+                "reason": "dry_run_fast_path",
+            }
+        sniper = CITriageSniperV2(
+            repo_root=self.repo_dir,
+            dry_run=False,
+            use_jev=True,
+            clock=self._clock,
+        )
+        return sniper.run_once()
+
+    def _run_orphan_reaper(self, *, dry_run: bool) -> dict[str, Any]:
+        from fractalpus.bus.reap_orphans import sweep_orphans
+
+        try:
+            return sweep_orphans(
+                repo_root=str(self.repo_dir),
+                shifts_dir=str(self.shifts_dir),
+                dry_run=dry_run,
+                include_workspace_sweep=not dry_run,
+            )
+        except TypeError:
+            return sweep_orphans(
+                repo_root=str(self.repo_dir),
+                shifts_dir=str(self.shifts_dir),
+                dry_run=dry_run,
+            )
+
+    def _run_stigmergic_reaper(self, *, dry_run: bool) -> dict[str, Any]:
+        if dry_run:
+            return {
+                "dry_run": True,
+                "removed": 0,
+                "status": "skipped_dry_run",
+            }
+        from fractalpus.stigmergic_board import StigmergicBoard
+
+        try:
+            board = StigmergicBoard(repo_path=self.repo_dir)
+        except TypeError:
+            board = StigmergicBoard(board_dir=self.repo_dir / ".ops" / "stigmergy")
+        removed = board.sweep_expired(now=self._clock())
+        return {
+            "dry_run": False,
+            "removed": removed,
+            "board_dir": str(getattr(board, "board_dir", "")),
+        }
+
+    def _run_cerebellum(self, *, dry_run: bool) -> dict[str, Any]:
+        if dry_run:
+            return {
+                "dry_run": True,
+                "status": "skipped_dry_run",
+            }
+        from fractalpus.cul.cerebellum_daemon import CerebellumDistillerDaemon
+
+        daemon = CerebellumDistillerDaemon(repo_root=self.repo_dir)
+        report = daemon.run_distillation_cycle()
+        if hasattr(report, "to_dict"):
+            return report.to_dict()
+        if dataclasses.is_dataclass(report):
+            return dataclasses.asdict(report)
+        return {"report": str(report)}
+
+    def _dispatch_subsystem(
+        self,
+        name: str,
+        *,
+        dry_run: bool,
+        now_ts: float,
+        force: bool,
+    ) -> SubsystemReceipt:
+        cadence = self.cadences[name]
+        last_ts = self._last_run_ts.get(name)
+        if not force and last_ts is not None and (now_ts - last_ts) < cadence:
+            prev = self._last_receipts.get(name)
+            return SubsystemReceipt(
+                name=name,
+                ok=True,
+                status="skipped",
+                ran_utc=str(prev.get("ran_utc")) if isinstance(prev, dict) else _utc_iso(now_ts),
+                duration_ms=0.0,
+                cadence_sec=cadence,
+                summary={"reason": "cadence_not_elapsed"},
+                error=None,
+            )
+
+        handlers: dict[str, Callable[..., dict[str, Any]]] = {
+            "merge_train": self._run_merge_train,
+            "heartbeat": self._run_heartbeat,
+            "ci_triage": self._run_ci_triage,
+            "orphan_reaper": self._run_orphan_reaper,
+            "stigmergic_reaper": self._run_stigmergic_reaper,
+            "cerebellum": self._run_cerebellum,
+        }
+
+        t0 = time.perf_counter()
+        try:
+            summary = handlers[name](dry_run=dry_run)
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            self._last_run_ts[name] = now_ts
+            receipt = SubsystemReceipt(
+                name=name,
+                ok=True,
+                status="dry_run" if dry_run else "ok",
+                ran_utc=_utc_iso(now_ts),
+                duration_ms=elapsed_ms,
+                cadence_sec=cadence,
+                summary=summary if isinstance(summary, dict) else {"result": summary},
+                error=None,
+            )
+            self._last_receipts[name] = receipt.to_dict()
+            return receipt
+        except Exception as exc:
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            self._last_run_ts[name] = now_ts
+            receipt = SubsystemReceipt(
+                name=name,
+                ok=False,
+                status="error",
+                ran_utc=_utc_iso(now_ts),
+                duration_ms=elapsed_ms,
+                cadence_sec=cadence,
+                summary={},
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            self._last_receipts[name] = receipt.to_dict()
+            return receipt
+
+    # ------------------------------------------------------------------
+    # Lifecycle methods: tick, run_forever, start, stop, status
+    # ------------------------------------------------------------------
+    def _write_status(self, payload: dict[str, Any]) -> None:
+        _atomic_write_json(self.status_path, payload)
+
+    def tick(self, *, dry_run: bool = False, force_all: bool = True) -> dict[str, Any]:
+        """Run one coordinated pass across all 6 subsystems and persist atomic heartbeat."""
+        t0 = time.perf_counter()
+        now_ts = self._clock()
+        now_iso = _utc_iso(now_ts)
+        self._tick_count += 1
+
+        backpressure = self.evaluate_backpressure()
+        subsystems_out: dict[str, dict[str, Any]] = {}
+        errors: list[str] = []
+
+        for name in SUBSYSTEM_NAMES:
+            receipt = self._dispatch_subsystem(
+                name,
+                dry_run=dry_run,
+                now_ts=now_ts,
+                force=force_all,
+            )
+            subsystems_out[name] = receipt.to_dict()
+            if not receipt.ok and receipt.error:
+                errors.append(f"{name}: {receipt.error}")
+
+        status_str = "degraded" if errors else "running"
+        duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+        result = DaemonTickResult(
+            pid=os.getpid(),
+            status=status_str,
+            started_utc=self._started_utc,
+            last_tick_utc=now_iso,
+            tick_count=self._tick_count,
+            dry_run=dry_run,
+            duration_ms=duration_ms,
+            backpressure=backpressure,
+            subsystems=subsystems_out,
+            last_errors=errors,
+        )
+        payload = result.to_dict()
+        self._write_status(payload)
+        return payload
+
+    def _should_stop(self) -> bool:
+        return self._stop_requested or self.stop_path.is_file()
+
+    def run_forever(
+        self,
+        *,
+        dry_run: bool = False,
+        max_ticks: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Run the supervisor loop until SIGINT/SIGTERM, stop sentinel, or max_ticks."""
+        self._stop_requested = False
+        prev_handlers: dict[int, Any] = {}
+
+        def _handle_signal(signum: int, _frame: Any) -> None:
+            _ = signum
+            self._stop_requested = True
+
+        for sig_name in ("SIGINT", "SIGTERM"):
+            sig = getattr(signal, sig_name, None)
+            if sig is not None:
+                try:
+                    prev_handlers[sig] = signal.getsignal(sig)
+                    signal.signal(sig, _handle_signal)
+                except (ValueError, OSError):
+                    pass
+
+        ticks: list[dict[str, Any]] = []
+        try:
+            while not self._should_stop():
+                is_first = len(ticks) == 0
+                tick_res = self.tick(dry_run=dry_run, force_all=is_first)
+                ticks.append(tick_res)
+                if max_ticks is not None and len(ticks) >= max_ticks:
+                    break
+                if self._should_stop():
+                    break
+                bp = tick_res.get("backpressure") or {}
+                sleep_sec = self.interval_seconds
+                if bp.get("throttled") and float(bp.get("backoff_sec", 0.0) or 0.0) > 0.0:
+                    sleep_sec = max(sleep_sec, float(bp["backoff_sec"]))
+                self._sleep(sleep_sec)
+        finally:
+            for sig, prev in prev_handlers.items():
+                try:
+                    signal.signal(sig, prev)
+                except (ValueError, OSError):
+                    pass
+            if self._should_stop():
+                last_status = _read_json(self.status_path, {})
+                if not isinstance(last_status, dict):
+                    last_status = {}
+                last_status["status"] = "stopped"
+                last_status["pid"] = os.getpid()
+                last_status.setdefault("started_utc", self._started_utc)
+                last_status.setdefault("last_tick_utc", _utc_iso(self._clock()))
+                last_status.setdefault("tick_count", self._tick_count)
+                last_status.setdefault("backpressure", self.evaluate_backpressure())
+                last_status.setdefault("subsystems", dict(self._last_receipts))
+                last_status.setdefault("last_errors", [])
+                self._write_status(last_status)
+                try:
+                    self.stop_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self.release_pid_lock()
+        return ticks
+
+    def start(
+        self,
+        *,
+        background: bool = False,
+        dry_run: bool = False,
+        max_ticks: int | None = None,
+    ) -> dict[str, Any]:
+        """Start the autopilot daemon (idempotent if a live PID already holds the lock)."""
+        existing = self._read_pid_lock()
+        if existing is not None and self._pid_alive(int(existing["pid"])):
+            return {
+                "ok": True,
+                "already_running": True,
+                "pid": int(existing["pid"]),
+                "started_utc": str(existing.get("started_utc") or ""),
+                "status": "running",
+                "pid_path": str(self.pid_path),
+                "status_path": str(self.status_path),
+            }
+
+        try:
+            self.stop_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+        if background:
+            cmd = [
+                sys.executable,
+                "-m",
+                "fractalpus",
+                "autopilot",
+                "start",
+                "--foreground",
+                "--repo",
+                str(self.repo_dir),
+                "--interval",
+                str(self.interval_seconds),
+            ]
+            if dry_run:
+                cmd.append("--dry-run")
+            if max_ticks is not None:
+                cmd.extend(["--max-ticks", str(max_ticks)])
+
+            popen_kwargs: dict[str, Any] = {
+                "cwd": str(self.repo_dir),
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+            }
+            if os.name == "nt":
+                creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
+                    subprocess, "DETACHED_PROCESS", 0
+                )
+                popen_kwargs["creationflags"] = creationflags
+            else:
+                popen_kwargs["start_new_session"] = True
+
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if self.pid_path.is_file() or self.status_path.is_file():
+                    break
+                time.sleep(0.05)
+            return {
+                "ok": True,
+                "already_running": False,
+                "background": True,
+                "pid": proc.pid,
+                "status": "running",
+                "pid_path": str(self.pid_path),
+                "status_path": str(self.status_path),
+            }
+
+        lock = self.acquire_pid_lock()
+        if lock.already_running:
+            return {
+                "ok": True,
+                "already_running": True,
+                "pid": lock.pid,
+                "started_utc": lock.started_utc,
+                "status": "running",
+                "pid_path": str(self.pid_path),
+                "status_path": str(self.status_path),
+            }
+
+        ticks = self.run_forever(dry_run=dry_run, max_ticks=max_ticks)
+        return {
+            "ok": True,
+            "already_running": False,
+            "stale_recovered": lock.stale_recovered,
+            "pid": lock.pid,
+            "started_utc": lock.started_utc,
+            "status": "stopped" if self._stop_requested else "running",
+            "ticks_completed": len(ticks),
+            "last_tick": ticks[-1] if ticks else None,
+            "pid_path": str(self.pid_path),
+            "status_path": str(self.status_path),
+        }
+
+    def stop(self, timeout: float = 5.0) -> dict[str, Any]:
+        """Gracefully stop a running daemon, clear PID lock, and update status to stopped."""
+        now_iso = _utc_iso(self._clock())
+        existing = self._read_pid_lock()
+        stopped_pid: int | None = None
+        was_running = False
+
+        _atomic_write_json(self.stop_path, {"requested_utc": now_iso, "requested_by": os.getpid()})
+
+        if existing is not None:
+            pid = int(existing["pid"])
+            stopped_pid = pid
+            if self._pid_alive(pid):
+                was_running = True
+                if pid != os.getpid():
+                    _terminate_pid(pid)
+                    deadline = time.monotonic() + max(0.0, float(timeout))
+                    while time.monotonic() < deadline and self._pid_alive(pid):
+                        time.sleep(0.05)
+
+        try:
+            self.pid_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+        prev_status = _read_json(self.status_path, {})
+        if not isinstance(prev_status, dict):
+            prev_status = {}
+        updated_status = {
+            "pid": stopped_pid or os.getpid(),
+            "status": "stopped",
+            "started_utc": prev_status.get("started_utc") or self._started_utc,
+            "last_tick_utc": prev_status.get("last_tick_utc") or now_iso,
+            "tick_count": int(prev_status.get("tick_count") or self._tick_count),
+            "backpressure": prev_status.get("backpressure") or self.evaluate_backpressure(),
+            "subsystems": prev_status.get("subsystems") or {name: {} for name in SUBSYSTEM_NAMES},
+            "last_errors": list(prev_status.get("last_errors") or []),
+        }
+        self._write_status(updated_status)
+
+        if not was_running or (stopped_pid is not None and not self._pid_alive(stopped_pid)):
+            try:
+                self.stop_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        return {
+            "ok": True,
+            "status": "stopped",
+            "stopped_pid": stopped_pid,
+            "was_running": was_running,
+            "pid_path": str(self.pid_path),
+            "status_path": str(self.status_path),
+        }
+
+    def status(self) -> dict[str, Any]:
+        """Inspect live PID lock and atomic heartbeat status file."""
+        lock_data = self._read_pid_lock()
+        status_data = _read_json(self.status_path, {})
+        if not isinstance(status_data, dict):
+            status_data = {}
+
+        lock_pid = int(lock_data["pid"]) if lock_data is not None else None
+        alive = self._pid_alive(lock_pid) if lock_pid is not None else False
+
+        effective_status = str(status_data.get("status") or ("running" if alive else "stopped"))
+        if lock_pid is not None and not alive and effective_status == "running":
+            effective_status = "stopped"
+
+        return {
+            "pid": lock_pid or status_data.get("pid"),
+            "alive": alive,
+            "status": effective_status,
+            "started_utc": status_data.get("started_utc") or (lock_data or {}).get("started_utc"),
+            "last_tick_utc": status_data.get("last_tick_utc"),
+            "tick_count": int(status_data.get("tick_count") or 0),
+            "backpressure": status_data.get("backpressure") or self.evaluate_backpressure(),
+            "subsystems": status_data.get("subsystems") or {name: {} for name in SUBSYSTEM_NAMES},
+            "last_errors": list(status_data.get("last_errors") or []),
+            "pid_path": str(self.pid_path),
+            "status_path": str(self.status_path),
+        }
+
+
+__all__ = [
+    "AutopilotDaemonSupervisor",
+    "DEFAULT_SUBSYSTEM_CADENCES",
+    "DaemonTickResult",
+    "PIDLockInfo",
+    "SUBSYSTEM_NAMES",
+    "SubsystemReceipt",
+    "is_pid_alive",
+]

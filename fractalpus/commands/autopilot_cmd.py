@@ -6,11 +6,84 @@ import argparse
 import json
 from pathlib import Path
 
+from fractalpus.autopilot.daemon_supervisor import AutopilotDaemonSupervisor
 from fractalpus.autopilot.merge_train_v2 import (
     MergeTrainDaemonV2,
     NeverFreezeBranchCutRelease,
 )
 from fractalpus.commands import CommandSpec
+
+
+def _resolve_repo(repo_arg: str | None) -> Path:
+    return Path(repo_arg).expanduser().resolve() if repo_arg else Path.cwd().resolve()
+
+
+def cmd_autopilot_start(args: argparse.Namespace) -> int:
+    repo_dir = _resolve_repo(args.repo)
+    supervisor = AutopilotDaemonSupervisor(
+        repo_dir=repo_dir,
+        interval_seconds=float(args.interval),
+    )
+    result = supervisor.start(
+        background=bool(args.background),
+        dry_run=bool(args.dry_run),
+        max_ticks=args.max_ticks,
+    )
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(
+            f"[autopilot start] status={result.get('status')} pid={result.get('pid')} "
+            f"already_running={result.get('already_running', False)}"
+        )
+    return 0 if result.get("ok", True) else 1
+
+
+def cmd_autopilot_stop(args: argparse.Namespace) -> int:
+    repo_dir = _resolve_repo(args.repo)
+    supervisor = AutopilotDaemonSupervisor(repo_dir=repo_dir)
+    result = supervisor.stop(timeout=float(args.timeout))
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(
+            f"[autopilot stop] status={result.get('status')} "
+            f"stopped_pid={result.get('stopped_pid')} was_running={result.get('was_running')}"
+        )
+    return 0 if result.get("ok", True) else 1
+
+
+def cmd_autopilot_status(args: argparse.Namespace) -> int:
+    repo_dir = _resolve_repo(args.repo)
+    supervisor = AutopilotDaemonSupervisor(repo_dir=repo_dir)
+    result = supervisor.status()
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(
+            f"[autopilot status] status={result.get('status')} pid={result.get('pid')} "
+            f"alive={result.get('alive')} ticks={result.get('tick_count')}"
+        )
+    return 0
+
+
+def cmd_autopilot_tick(args: argparse.Namespace) -> int:
+    repo_dir = _resolve_repo(args.repo)
+    supervisor = AutopilotDaemonSupervisor(
+        repo_dir=repo_dir,
+        interval_seconds=float(args.interval),
+    )
+    result = supervisor.tick(dry_run=bool(args.dry_run), force_all=True)
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        mode = "DRY-RUN" if result.get("dry_run") else "LIVE"
+        print(
+            f"[autopilot tick {mode}] status={result.get('status')} "
+            f"ticks={result.get('tick_count')} duration_ms={result.get('duration_ms')} "
+            f"errors={len(result.get('last_errors') or [])}"
+        )
+    return 0 if not (result.get("last_errors") or []) else 1
 
 
 def cmd_autopilot_merge_train(args: argparse.Namespace) -> int:
@@ -67,7 +140,7 @@ def cmd_autopilot(args: argparse.Namespace) -> int:
     sub_handler = getattr(args, "autopilot_func", None)
     if callable(sub_handler):
         return int(sub_handler(args))
-    print("Usage: fractalpus autopilot {merge-train,release-cut} [options]")
+    print("Usage: fractalpus autopilot {start,stop,status,tick,merge-train,release-cut} [options]")
     return 2
 
 
@@ -76,9 +149,60 @@ def register_parser(
 ) -> argparse.ArgumentParser:
     p_auto = subparsers.add_parser(
         "autopilot",
-        help="Deterministic merge-train daemon and never-freeze branch-cut releases.",
+        help="Unified autopilot daemon supervisor, merge-train v2, and release-cut.",
     )
     auto_sub = p_auto.add_subparsers(dest="autopilot_command")
+
+    p_start = auto_sub.add_parser(
+        "start",
+        help="Start the unified AutopilotDaemonSupervisor (--foreground or --background).",
+    )
+    run_mode = p_start.add_mutually_exclusive_group()
+    run_mode.add_argument(
+        "--foreground",
+        action="store_true",
+        default=True,
+        help="Run supervisor in the foreground (default).",
+    )
+    run_mode.add_argument(
+        "--background",
+        action="store_true",
+        default=False,
+        help="Spawn supervisor as a detached background daemon.",
+    )
+    p_start.add_argument("--repo", default=None, help="Target repository directory.")
+    p_start.add_argument("--dry-run", action="store_true", default=False, help="Run without mutating external state.")
+    p_start.add_argument("--json", action="store_true", default=False, help="Emit JSON output.")
+    p_start.add_argument("--interval", type=float, default=5.0, help="Base tick interval in seconds (default: 5).")
+    p_start.add_argument("--max-ticks", type=int, default=None, help="Optional maximum number of ticks.")
+    p_start.set_defaults(autopilot_func=cmd_autopilot_start)
+
+    p_stop = auto_sub.add_parser(
+        "stop",
+        help="Gracefully stop a running AutopilotDaemonSupervisor.",
+    )
+    p_stop.add_argument("--repo", default=None, help="Target repository directory.")
+    p_stop.add_argument("--json", action="store_true", default=False, help="Emit JSON output.")
+    p_stop.add_argument("--timeout", type=float, default=5.0, help="Graceful stop wait timeout in seconds.")
+    p_stop.set_defaults(autopilot_func=cmd_autopilot_stop)
+
+    p_status = auto_sub.add_parser(
+        "status",
+        help="Inspect AutopilotDaemonSupervisor PID lock and atomic heartbeat status.",
+    )
+    p_status.add_argument("--repo", default=None, help="Target repository directory.")
+    p_status.add_argument("--json", action="store_true", default=False, help="Emit JSON output.")
+    p_status.set_defaults(autopilot_func=cmd_autopilot_status)
+
+    p_tick = auto_sub.add_parser(
+        "tick",
+        help="Execute one coordinated pass across all 6 autopilot subsystems.",
+    )
+    p_tick.add_argument("--repo", default=None, help="Target repository directory.")
+    p_tick.add_argument("--dry-run", action="store_true", default=False, help="Run without mutating external state.")
+    p_tick.add_argument("--json", action="store_true", default=False, help="Emit JSON output.")
+    p_tick.add_argument("--interval", type=float, default=5.0, help="Base interval used for backoff computation.")
+    p_tick.set_defaults(autopilot_func=cmd_autopilot_tick)
 
     p_mt = auto_sub.add_parser(
         "merge-train",

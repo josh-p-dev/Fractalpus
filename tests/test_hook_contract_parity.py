@@ -957,3 +957,104 @@ def test_defect_6_guard_universal_safety_allows_scoped_rm(tmp_path: Path, cmd: s
     )
     res = guard._evaluate_hook_event(event)
     assert res.get("decision") != "deny", f"Scoped rm must be allowed: {cmd!r} -> {res}"
+
+
+# ---------------------------------------------------------------------------
+# 11. Standalone plugin layout (no fractalpus/ package) regressions (#2018)
+# ---------------------------------------------------------------------------
+
+
+def test_standalone_plugin_layout_loads_jev_tile_search_without_fractalpus_pkg(
+    tmp_path: Path,
+) -> None:
+    """Standalone plugin copy (hooks/, scripts/, fractalpus.config.json, NO fractalpus/)
+    must load jev_tile_search cleanly and never emit jev_tile_search_unavailable on >16KB payloads.
+    """
+    import shutil
+
+    plugin_dir = tmp_path / "plugin"
+    plugin_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(REPO_ROOT / "hooks", plugin_dir / "hooks")
+    shutil.copytree(REPO_ROOT / "scripts", plugin_dir / "scripts")
+    cfg_src = REPO_ROOT / "fractalpus.config.json"
+    if cfg_src.is_file():
+        shutil.copy2(cfg_src, plugin_dir / "fractalpus.config.json")
+    assert not (plugin_dir / "fractalpus").exists()
+
+    work_dir = tmp_path / "work"
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    probe = (
+        "import importlib.util, json, sys\n"
+        f"sys.path[:] = [p for p in sys.path if {str(REPO_ROOT)!r}.lower() not in p.lower()]\n"
+        "for k in list(sys.modules):\n"
+        "    if k == 'fractalpus' or k.startswith('fractalpus.'):\n"
+        "        sys.modules.pop(k, None)\n"
+        f"jts_path = {str(plugin_dir / 'scripts' / 'jev_tile_search.py')!r}\n"
+        "jts_spec = importlib.util.spec_from_file_location('scripts.jev_tile_search', jts_path)\n"
+        "jts_mod = importlib.util.module_from_spec(jts_spec)\n"
+        "sys.modules['scripts.jev_tile_search'] = jts_mod\n"
+        "jts_spec.loader.exec_module(jts_mod)\n"
+        f"hook_path = {str(plugin_dir / 'hooks' / 'tool_output_spooled_filter.py')!r}\n"
+        "h_spec = importlib.util.spec_from_file_location('hooks.tool_output_spooled_filter', hook_path)\n"
+        "h_mod = importlib.util.module_from_spec(h_spec)\n"
+        "sys.modules['hooks.tool_output_spooled_filter'] = h_mod\n"
+        "h_spec.loader.exec_module(h_mod)\n"
+        "payload = ('log line ok\\n' * 1600)\n"
+        "res = h_mod.filter_tool_output(\n"
+        "    payload,\n"
+        "    threshold_bytes=16384,\n"
+        f"    spool_dir={str(work_dir / 'spools')!r},\n"
+        f"    ledger_path={str(work_dir / 'ledger.jsonl')!r},\n"
+        "    live=False,\n"
+        "    log_ledger=False,\n"
+        ")\n"
+        "print(json.dumps({\n"
+        "    'jts_loaded': h_mod.jev_tile_search is not None,\n"
+        "    'spooled': res.get('spooled'),\n"
+        "    'source': res.get('source'),\n"
+        "    'failure_reasons': res.get('failure_reasons', []),\n"
+        "    'usd_cost_zero_tokens': jts_mod.estimate_usd_cost(0),\n"
+        "    'usd_cost_1000_tokens': jts_mod.estimate_usd_cost(1000),\n"
+        "}))\n"
+    )
+    env = _clean_env(tmp_path)
+    env["PYTHONPATH"] = ""
+    proc = subprocess.run(
+        [sys.executable, "-B", "-S", "-c", probe],
+        capture_output=True,
+        cwd=str(work_dir),
+        env=env,
+        timeout=15.0,
+    )
+    stderr_text = proc.stderr.decode("utf-8", errors="replace")
+    stdout_text = proc.stdout.decode("utf-8", errors="replace")
+    _assert_no_traceback(stderr_text, "standalone_plugin_layout")
+    assert proc.returncode == 0, f"standalone plugin probe failed: rc={proc.returncode}; stderr={stderr_text}"
+    parsed = _assert_clean_stdout_json_or_empty(stdout_text, "standalone_plugin_layout")
+    assert isinstance(parsed, dict)
+    assert parsed["jts_loaded"] is True, f"jev_tile_search failed to load in standalone layout: {parsed}"
+    assert parsed["spooled"] is True, f"Expected >16KB payload to spool: {parsed}"
+    assert "jev_tile_search_unavailable" not in parsed["failure_reasons"], (
+        f"Unexpected jev_tile_search_unavailable in standalone layout: {parsed}"
+    )
+    assert isinstance(parsed["usd_cost_1000_tokens"], float)
+
+
+def test_load_script_module_preserves_diagnostic_on_missing_script(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When _load_script_module genuinely fails, it records a diagnostic error and
+    classify_keep_filter surfaces it alongside jev_tile_search_unavailable.
+    """
+    mod = _load_module(HOOKS_DIR / "tool_output_spooled_filter.py", "_test_tool_output_spooled_filter_diag")
+    missing_name = "_definitely_missing_script_w10_6"
+    mod._SCRIPT_LOAD_ERRORS.pop(missing_name, None)
+    assert mod._load_script_module(missing_name, required=False) is None
+    assert missing_name in mod._SCRIPT_LOAD_ERRORS
+    assert mod._SCRIPT_LOAD_ERRORS[missing_name]
+
+    sentinel_err = "file:FileNotFoundError:simulated missing ledger.py"
+    monkeypatch.setattr(mod, "jev_tile_search", None)
+    monkeypatch.setitem(mod._SCRIPT_LOAD_ERRORS, "jev_tile_search", sentinel_err)
+    res = mod.classify_keep_filter("some output", spool_path="spool.txt", receipts={})
+    assert "jev_tile_search_unavailable" in res["failure_reasons"]
+    assert sentinel_err in res["failure_reasons"]

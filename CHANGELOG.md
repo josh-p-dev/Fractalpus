@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.6.0] - 2026-12-25
+
+Minor release **Fractalpus v3.6.0** (Self-Dogfooded Cellular Monolith Surgery `-12,089+` Net LOC across 3 God-Files, Procedural Cerebellum Auto-Compiler & Layer-4 Sleep Autophagy, and 100% Cure of `v3.5.0` Crucible, Arena & Public-Surface Audit Defects).
+
+### Added, Changed & Fixed
+- **Self-Dogfooded Cellular Monolith Surgery (`-12,089+` Net LOC across 3 God-Files):** Split `fractalpus/specialization_selector.py` (`5,861 -> 140 LOC`, `-5,721` LOC across 18 cells + live emergent squads + hosted `jev-1.16.0` candidate scorer + zero-config polyglot domain synthesis, `#2003`/`#2048`), split `scripts/fractalpus_cli.py` (`10,278 -> 7,234 LOC`, `-3,044` LOC via self-dogfooded `fractalpus architect` + live `fractalpus architect` CLI `#2027` + single-class method-group splits `#2031` + AST command discovery in `sync_living_docs.py`, `#1997`/`#2049`), and split `scripts/org_bus.py` (`-3,324` LOC into 24 dynamic bus cells + unified `org_bus`/`scripts.org_bus` module alias eliminating dual-import xdist CI hangs, `#2036`/`#2046`/`#2051`/`#2052`).
+- **Procedural Cerebellum, Ghost Hands Choreography & Layer-4 Autophagy:** Shipped the `v3.6.0` Procedural Cerebellum Auto-Compiler (`#1996`/`#2039`), verified `v3.5.0` Ghost Hands Multi-App Choreographer + private `GhostTraceV2` + 28-tab SOTA Prior-Art Research Swarm with hosted `jev-1.16.0` receipts (`#1995`/`#2035`), cured Layer-4 Sleep Autophagy precision/latency & `<5s` Ops Autopilot hosted `jev-1.16.0` receipts (`#1993`/`#2037`), published the `v3.5.0` downstream crucibles & 3-axis arena report (`#1994`/`#2040`), and converted `fractalpus/smartscripts/__init__.py` to PEP 562 lazy `__getattr__` (`#2024`/`#2047`).
+- **100% of `v3.5.0` Crucible, Arena & Public-Surface Audit Defects Cured:** Fixed all public-surface audit drifts + permanent `README.md` link gate + dynamic `llms.txt` counts (`#2015`, `#2016`, `#2017`/`#2043`), cured standalone plugin install issues (`#2018`/`#2034`, `#2038`/`#2041`), added `fractalpus init` fail-open `<5s` Amdahl Contention Scan stdout (`#2028`/`#2050`), hardened Arena `d1_capabilities_live` clean git-archive tarball probes (`24/24 PASS`) & `3.26x` faster deduplicated parallel `doctor` (`45 -> 22` checks, `#2029`, `#2032`/`#2045`), and cured `exorcise` README/VISION Bucket B exclusion + `CLAUDE.md` H1 preservation + daemon-threaded `<5s` contention radar guard (`#2030`/`#2042`).
+
 ## [3.5.0] - 2026-12-25
 
 Minor release **Fractalpus v3.5.0** (2027 Swarm-Native Cellular Architecture, Rev 37/38 Autonomic Anti-Fossilization & Zero-Drag CI, Unified Living Organism & SmartScripts v2, and Downstream Crucible Fixes with `3.19x` `doctor` speedup).

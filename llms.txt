@@ -1,4 +1,4 @@
-# Fractalpus (`3.0.0`)
+# Fractalpus (`3.1.0`)
 
 > **For Agents Reading This Repo:** Start with [`docs/AGENT-ONBOARDING-INTERVIEW.md`](docs/AGENT-ONBOARDING-INTERVIEW.md) to run the interactive onboarding interview. See also [`docs/CAPABILITIES-AND-ROADMAP.md`](docs/CAPABILITIES-AND-ROADMAP.md), [`docs/JEV-SETUP.md`](docs/JEV-SETUP.md), and [`docs/UPGRADE-AND-MIGRATION.md`](docs/UPGRADE-AND-MIGRATION.md).
 
@@ -9,8 +9,8 @@
 ## Quickstart (Native `fractalpus` CLI)
 
 ```bash
-# Pinned v3.0.0 release wheel (recommended one-liner)
-pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v3.0.0/fractalpus-3.0.0-py3-none-any.whl
+# Pinned v3.1.0 release wheel (recommended one-liner)
+pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v3.1.0/fractalpus-3.1.0-py3-none-any.whl
 # Or track main directly:
 # pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
 fractalpus install --mode copy
@@ -41,7 +41,7 @@ fractalpus upgrade --all-repos
 - `L3` (Mode A Leads): `swarm:subagent`, `models.l3` / `models.l3_subagent`, `max_subagents_per_l3: null` (unlimited by default; positive integers still supported), label `level:L3`. Mandatory read-only verifier separation (`verifier` / `skeptic`).
 - `L4+`: Rejected by `scripts/org_bus.py` and hard-blocked by `hooks/fractal_topology_guard.py`.
 
-## 59 Top-Level CLI Commands (`scripts/fractalpus_cli.py`, v3.0.0)
+## 59 Top-Level CLI Commands (`scripts/fractalpus_cli.py`, v3.1.0)
 
 Key nested v3 surfaces:
 - Dad-mode diagnostics: `fractalpus v3-status`, `fractalpus v3-doctor`, `fractalpus live-probes`, `fractalpus capabilities --verify-live`
@@ -79,7 +79,7 @@ Key nested v3 surfaces:
 - `fractalpus profile`: `[--ledger <path>] [--json]` — inspect cognitive trace profiler ledger and spend summaries
 - `fractalpus script`: `record`, `compile`, `run`, `list`, `inspect`, `heal`, `rollback`, `stats` — record, compile, run, list, inspect, heal, rollback, and stat SmartScripts
 - `fractalpus ship`: `[--repo <dir>] [--json] [options]` — end-to-end PR, verification, and release shipping workflow
-- `fractalpus status`: report version `3.0.0`, install mode, repo schema, conflicts (`--repo`, `--json`)
+- `fractalpus status`: report version `3.1.0`, install mode, repo schema, conflicts (`--repo`, `--json`)
 - `fractalpus team`: `join`, `lease`, `renew`, `release`, `status`, `branch` — multi-human co-swarm coordination via GitHub-native TTL leases, monotonic fencing tokens, `.ops/fractalpus.local.json` gitignore firewall, and `swarm/<handle>/<slug>` branches (see `docs/W23E_MULTI_HUMAN_COSWARM.md`)
 - `fractalpus tablets`: `[--registry-dir <dir>] [--json]` — inspect `FederatedRegistry` tablets and bundle hygiene
 - `fractalpus top`: live supervisor and org-bus dashboard backed by `org_bus_supervisor.py`
@@ -139,6 +139,7 @@ Friction is a gift. Hone autonomic reflex. Improve through the work. Channel the
 
 ## Control Plane & Release Evolution (`fractalpus.config.json`)
 
+- **Shipped in `3.1.0` ("Adaptive Topology, Worktree Hygiene, Fast CI/Release, Live RSI & Fast Status"):** 5 Wave 4 PRs (`cf9d928..917d9c4`, `45 files changed, +6,637 / -243`): `#1596` (`8cec55e`) adaptive topology (`L1 chief_of_staff` merge/tag/release/upgrade/hook-sync + `topology.sniper_max_files` `<=10`-file 1-hop snipers); `#1592` (`936572e`) worktree `.ops/` inheritance (`resolve_primary_repo_root`), `ci_router` test isolation, harmonized `fractalpus bus` flags (`--registry-out`, `--repo-root`), and `fractalpus board pr-closes`; `#1594` (`627caa5`) `120x` `memory_rollup` speedup, `.ops/fractalpus.json` test override isolation guard, and `release.yml` CI Fast-gate SHA reuse; `#1599` (`a2bf0e8`) live RSI/SmartScripts/GEPA dogfood fixes (`reflective_mutator`, `retire`, `telemetry_miner`, `smartscripts` miner/recorder/compiler) and byte-exact `templates/AGENTS.project.md.tmpl` / `scripts/migrations.py` lockstep; `#1636` (`917d9c4`) `fractalpus status` fast-path (`__getattr__` dunder reject + `THREADPOOL_MIN_FILES` `4 -> 64`, `641.73 ms -> 192.23 ms`, `~3.3x` faster). Fast Delta Gate `14/14 PASS` in `64.57s` (`borax_stub_audit` `99/99 WIRED_LIVE`, `anti_theater_guard` `0` findings, `check_public_hygiene` `1,014` files / `0` findings / `doc_sync_ok=true`, `immutable_rails` `32/32`, `clean_room_acceptance --strict-release-gate --live` `36.49s`, `capabilities --verify-live` `949.53 ms` warm / `16 LIVE_VERIFIED`, `0 FAILED`, live Jev `152.44 ms` text / `156.28 ms` vision, `cul_cli.exe` `16.68 ms`).
 - **Shipped in `3.0.0` ("The Collective Intelligence Singularity & Living RSI Organism"):** Hooks/envelope parity, Living RSI Organism + bi-temporal Causal Graveyard v2 + SmartScripts JIT v3.0 + AST-backed `immutable_rails`, Collective IQ Singularity + `RoleBoundaryFirewall` + adaptive gears + unified S\* speculative races, MAX CUL + full Jeverage + hash-chained Jev receipts, Clean-Room UX + unified CLI hub, and the SemVer-major Borax Purge removing the Web Cockpit UI and legacy shims.
 - **Historical `2.16.0`:** Waves 1–2 (`#1513`–`#1518`, `#1535`–`#1538`) — Collective IQ (`#1513`), MAX CUL v3 runtime/visual QA/Web RAG (`#1514`), hooks envelope sync & safety/topology hardening (`#1515`), Jeverage hash-chained receipt ledger & streaming TrainGraph (`#1516`), uncheatable eval arena & AST-incremental CI (`#1517`), autonomous RSI organism (`#1518`), docs/skills/schema sync (`#1535`), unified CLI hub & live Jev 512x512 vision padding (`#1536`), single-writer `org_bus` + parallel `<2s` `bus status` (`#1537`), and strict `borax_stub_audit.py` restoration (`99/99 WIRED_LIVE`, `#1538`).
 - **Shipped in `2.15.0`:** Recommended canonical defaults (`l0: gemini-4-neon-high`, `l1: gemini-helium-high`, `l2/l3: gemini-helium-medium`, `l3_subagent/worker/subagent: gemini-helium-low`), unlimited default concurrency (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3: null`), per-tier `shift_budgets.by_level` (`#1456`) with `L0` `300/450` and lower tiers `150/240`, overhauled `README.md` + `docs/AGENT-SETUP.md` welcoming builders & contributors, plus `anti_theater_guard.py --strict`, `worktree_reaper.py --max-remove` + self-removal protection, `tests/test_judge_mutation.py`, CUL anti-theater fixes, and Race #1/#2 router calibration.

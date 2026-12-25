@@ -685,3 +685,162 @@ def test_ag63_non_git_dir_degrades_gracefully(tmp_path: Path) -> None:
         and f["path"] == "web/cockpit/index.html"
         for f in bloat_payload["findings"]
     ), bloat_payload["findings"]
+
+
+# ---------------------------------------------------------------------------
+# 5. Upgrade CUL binary auto-refresh (#1950)
+# ---------------------------------------------------------------------------
+
+
+def _make_upgrade_args(**overrides: object) -> object:
+    import argparse
+
+    defaults: dict[str, object] = {
+        "from_github": True,
+        "auto_upgrade": False,
+        "latest": False,
+        "check": False,
+        "dry_run": False,
+        "skip_cul_binaries": False,
+        "ref": "v3.5.0",
+        "json": True,
+    }
+    defaults.update(overrides)
+    return argparse.Namespace(**defaults)
+
+
+def _fake_cli_emitting(payload: dict[str, object], rc: int = 0) -> object:
+    import types
+
+    def _cmd_upgrade(_args: object) -> int:
+        print(json.dumps(payload, indent=2))
+        return rc
+
+    return types.SimpleNamespace(
+        cmd_upgrade=_cmd_upgrade,
+        get_plugin_version=lambda: "3.4.1",
+    )
+
+
+def test_upgrade_from_github_refreshes_cul_binaries_with_target_tag(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from fractalpus.commands import upgrade_cmd
+    from fractalpus.cul import binary_installer
+
+    calls: list[dict[str, object]] = []
+
+    def _fake_install(*, version: str | None = None, force: bool = False, **_kw: object) -> dict[str, object]:
+        calls.append({"version": version, "force": force})
+        return {"ok": True, "supported": True, "status": "installed", "tag": version}
+
+    monkeypatch.setattr(
+        upgrade_cmd,
+        "get_cli_module",
+        lambda: _fake_cli_emitting({"status": "upgraded", "installed_version": "3.5.0"}),
+    )
+    monkeypatch.setattr(binary_installer, "resolve_platform_support", lambda: {"supported": True, "status": "supported"})
+    monkeypatch.setattr(binary_installer, "install_ghost_hands_binaries", _fake_install)
+
+    rc = upgrade_cmd.cmd_upgrade(_make_upgrade_args(ref="v3.5.0"))
+    assert rc == 0
+    assert calls == [{"version": "v3.5.0", "force": True}]
+    out = json.loads(capsys.readouterr().out)
+    assert out["cul_binaries_refresh"] == "refreshed"
+    assert out["cul_binaries_tag"] == "v3.5.0"
+
+
+def test_upgrade_from_github_branch_ref_uses_installed_version_tag(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from fractalpus.commands import upgrade_cmd
+    from fractalpus.cul import binary_installer
+
+    calls: list[dict[str, object]] = []
+
+    def _fake_install(*, version: str | None = None, force: bool = False, **_kw: object) -> dict[str, object]:
+        calls.append({"version": version, "force": force})
+        return {"ok": True, "supported": True, "status": "installed", "tag": version}
+
+    monkeypatch.setattr(
+        upgrade_cmd,
+        "get_cli_module",
+        lambda: _fake_cli_emitting({"status": "upgraded", "installed_version": "3.5.0"}),
+    )
+    monkeypatch.setattr(binary_installer, "resolve_platform_support", lambda: {"supported": True, "status": "supported"})
+    monkeypatch.setattr(binary_installer, "install_ghost_hands_binaries", _fake_install)
+
+    rc = upgrade_cmd.cmd_upgrade(_make_upgrade_args(ref="main"))
+    assert rc == 0
+    assert calls == [{"version": "v3.5.0", "force": True}]
+    out = json.loads(capsys.readouterr().out)
+    assert out["cul_binaries_refresh"] == "refreshed"
+    assert out["cul_binaries_tag"] == "v3.5.0"
+
+
+def test_upgrade_from_github_warns_offline_without_aborting(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from fractalpus.commands import upgrade_cmd
+    from fractalpus.cul import binary_installer
+
+    def _boom(*, version: str | None = None, force: bool = False, **_kw: object) -> dict[str, object]:
+        raise binary_installer.BinaryInstallerError("network unreachable")
+
+    monkeypatch.setattr(
+        upgrade_cmd,
+        "get_cli_module",
+        lambda: _fake_cli_emitting({"status": "upgraded", "installed_version": "3.5.0"}),
+    )
+    monkeypatch.setattr(binary_installer, "resolve_platform_support", lambda: {"supported": True, "status": "supported"})
+    monkeypatch.setattr(binary_installer, "install_ghost_hands_binaries", _boom)
+
+    rc = upgrade_cmd.cmd_upgrade(_make_upgrade_args(ref="v3.5.0"))
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["cul_binaries_refresh"] == "warn_offline_fallback"
+    assert "network unreachable" in out["cul_binaries_warning"]
+
+
+def test_upgrade_cul_refresh_skips_non_windows_and_flags(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from fractalpus.commands import upgrade_cmd
+    from fractalpus.cul import binary_installer
+
+    called = False
+
+    def _should_not_run(**_kw: object) -> dict[str, object]:
+        nonlocal called
+        called = True
+        return {"ok": True}
+
+    monkeypatch.setattr(
+        upgrade_cmd,
+        "get_cli_module",
+        lambda: _fake_cli_emitting({"status": "upgraded", "installed_version": "3.5.0"}),
+    )
+    monkeypatch.setattr(
+        binary_installer,
+        "resolve_platform_support",
+        lambda: {"supported": False, "status": "unsupported_platform", "reason": "linux not supported"},
+    )
+    monkeypatch.setattr(binary_installer, "install_ghost_hands_binaries", _should_not_run)
+
+    # Non-Windows skips cleanly
+    assert upgrade_cmd.cmd_upgrade(_make_upgrade_args(ref="v3.5.0")) == 0
+    assert json.loads(capsys.readouterr().out)["cul_binaries_refresh"] == "skipped_non_windows"
+
+    # --skip-cul-binaries skips cleanly
+    assert upgrade_cmd.cmd_upgrade(_make_upgrade_args(ref="v3.5.0", skip_cul_binaries=True)) == 0
+    assert json.loads(capsys.readouterr().out)["cul_binaries_refresh"] == "skipped_flag"
+
+    # --dry-run does not attempt refresh
+    assert upgrade_cmd.cmd_upgrade(_make_upgrade_args(ref="v3.5.0", dry_run=True)) == 0
+    dry_out = json.loads(capsys.readouterr().out)
+    assert "cul_binaries_refresh" not in dry_out
+    assert called is False

@@ -1580,7 +1580,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         if ln.strip() and not ln.strip().startswith("#")
     }
     gi_additions: list[str] = []
-    for required_pat in (".env", "*.local.json"):
+    for required_pat in (".env", "*.local.json", "*.cul-capture.png", "*.cul-capture.mp4"):
         if required_pat not in gi_entries and required_pat not in existing_gi:
             gi_additions.append(required_pat)
     if ".ops/" not in existing_gi and ".ops/captures/" not in existing_gi:
@@ -7978,6 +7978,12 @@ def build_parser() -> argparse.ArgumentParser:
         version=f"%(prog)s {get_plugin_version()}",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+    _cell_registered_cmds: set[str] = set()
+    try:
+        from fractalpus.commands import register_all_commands as _register_cell_commands
+        _cell_registered_cmds = _register_cell_commands(sub)
+    except ImportError:
+        _cell_registered_cmds = set()
 
     # init
     p_init = sub.add_parser("init", help="Adapt a repository with .ops/, AGENTS.md, and optional .codex/ hooks.")
@@ -8024,62 +8030,64 @@ def build_parser() -> argparse.ArgumentParser:
     p_install.set_defaults(func=cmd_install)
 
     # status
-    p_status = sub.add_parser("status", help="Inspect plugin version, install mode/target, repo schema, and legacy conflicts.")
-    p_status.add_argument("--repo", help="Repository directory to inspect (defaults to cwd).")
-    p_status.add_argument("--plugins-dir", help="Plugins parent directory (defaults to ~/.gemini/config/plugins).")
-    p_status.add_argument("--json", action="store_true", help="Output JSON.")
-    p_status.set_defaults(func=cmd_status)
+    if "status" not in _cell_registered_cmds:
+        p_status = sub.add_parser("status", help="Inspect plugin version, install mode/target, repo schema, and legacy conflicts.")
+        p_status.add_argument("--repo", help="Repository directory to inspect (defaults to cwd).")
+        p_status.add_argument("--plugins-dir", help="Plugins parent directory (defaults to ~/.gemini/config/plugins).")
+        p_status.add_argument("--json", action="store_true", help="Output JSON.")
+        p_status.set_defaults(func=cmd_status)
 
     # upgrade
-    p_upgrade = sub.add_parser("upgrade", help="Refresh plugin install and run idempotent .ops/ and AGENTS.md migrations.")
-    p_upgrade.add_argument("--repo", help="Repository directory to upgrade (defaults to cwd).")
-    p_upgrade.add_argument("--all-repos", action="store_true", help="Upgrade all repositories registered in the fleet registry.")
-    p_upgrade.add_argument("--dry-run", action="store_true", help="Preview changes without modifying files or plugin install.")
-    p_upgrade.add_argument("--migrate-legacy", action="store_true", help="Merge missing keys from .ops/ORG_CONFIG.json and archive it.")
-    p_upgrade.add_argument("--plugins-dir", help="Plugins parent directory (defaults to ~/.gemini/config/plugins).")
-    p_upgrade.add_argument(
-        "--from-github",
-        action="store_true",
-        help="Fetch and install the latest wheel/source from GitHub, refresh plugin install, write lockfile, and run doctor.",
-    )
-    p_upgrade.add_argument(
-        "--auto-upgrade",
-        action="store_true",
-        help="Non-interactive downstream pull alias for --from-github.",
-    )
-    p_upgrade.add_argument(
-        "--ref",
-        default="main",
-        help="Git branch, tag, or commit SHA to install with --from-github (default: main).",
-    )
-    p_upgrade.add_argument(
-        "--mode",
-        choices=("link", "junction", "symlink", "copy"),
-        default=None,
-        help="Plugin install mode when installing/refreshing (default: link, or copy for wheel _plugin_root).",
-    )
-    p_upgrade.add_argument(
-        "--force",
-        action="store_true",
-        help="Force pip reinstall (--force-reinstall --no-deps) during --from-github even if commit SHA is unchanged.",
-    )
-    p_upgrade.add_argument(
-        "--check",
-        action="store_true",
-        help="Read-only check comparing installed version against the latest GitHub Release.",
-    )
-    p_upgrade.add_argument(
-        "--latest",
-        action="store_true",
-        help="Resolve the latest GitHub Release tag dynamically and upgrade to it (refuses silent downgrades unless --allow-downgrade is passed).",
-    )
-    p_upgrade.add_argument(
-        "--allow-downgrade",
-        action="store_true",
-        help="Allow `upgrade --latest` to install a release older than the currently installed version.",
-    )
-    p_upgrade.add_argument("--json", action="store_true", help="Output JSON.")
-    p_upgrade.set_defaults(func=cmd_upgrade)
+    if "upgrade" not in _cell_registered_cmds:
+        p_upgrade = sub.add_parser("upgrade", help="Refresh plugin install and run idempotent .ops/ and AGENTS.md migrations.")
+        p_upgrade.add_argument("--repo", help="Repository directory to upgrade (defaults to cwd).")
+        p_upgrade.add_argument("--all-repos", action="store_true", help="Upgrade all repositories registered in the fleet registry.")
+        p_upgrade.add_argument("--dry-run", action="store_true", help="Preview changes without modifying files or plugin install.")
+        p_upgrade.add_argument("--migrate-legacy", action="store_true", help="Merge missing keys from .ops/ORG_CONFIG.json and archive it.")
+        p_upgrade.add_argument("--plugins-dir", help="Plugins parent directory (defaults to ~/.gemini/config/plugins).")
+        p_upgrade.add_argument(
+            "--from-github",
+            action="store_true",
+            help="Fetch and install the latest wheel/source from GitHub, refresh plugin install, write lockfile, and run doctor.",
+        )
+        p_upgrade.add_argument(
+            "--auto-upgrade",
+            action="store_true",
+            help="Non-interactive downstream pull alias for --from-github.",
+        )
+        p_upgrade.add_argument(
+            "--ref",
+            default="main",
+            help="Git branch, tag, or commit SHA to install with --from-github (default: main).",
+        )
+        p_upgrade.add_argument(
+            "--mode",
+            choices=("link", "junction", "symlink", "copy"),
+            default=None,
+            help="Plugin install mode when installing/refreshing (default: link, or copy for wheel _plugin_root).",
+        )
+        p_upgrade.add_argument(
+            "--force",
+            action="store_true",
+            help="Force pip reinstall (--force-reinstall --no-deps) during --from-github even if commit SHA is unchanged.",
+        )
+        p_upgrade.add_argument(
+            "--check",
+            action="store_true",
+            help="Read-only check comparing installed version against the latest GitHub Release.",
+        )
+        p_upgrade.add_argument(
+            "--latest",
+            action="store_true",
+            help="Resolve the latest GitHub Release tag dynamically and upgrade to it (refuses silent downgrades unless --allow-downgrade is passed).",
+        )
+        p_upgrade.add_argument(
+            "--allow-downgrade",
+            action="store_true",
+            help="Allow `upgrade --latest` to install a release older than the currently installed version.",
+        )
+        p_upgrade.add_argument("--json", action="store_true", help="Output JSON.")
+        p_upgrade.set_defaults(func=cmd_upgrade)
 
     # fleet
     p_fleet = sub.add_parser("fleet", help="Manage the multi-repo fleet registry.")
@@ -8159,13 +8167,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_g_set.set_defaults(func=cmd_gear_set)
 
     # doctor
-    p_doctor = sub.add_parser("doctor", help="Validate config, git, gh CLI, hooks, repo state, and advisory vitals.")
-    p_doctor.add_argument("--repo", help="Repository directory to check.")
-    p_doctor.add_argument("--plugins-dir", help="Plugins parent directory (defaults to ~/.gemini/config/plugins).")
-    p_doctor.add_argument("--fix", action="store_true", help="Auto-fix lockfile version drift and orphaned staging dirs.")
-    p_doctor.add_argument("--json", action="store_true", help="Output JSON.")
-    p_doctor.add_argument("--out", default="", help="Optional output file path (written as UTF-8 without BOM).")
-    p_doctor.set_defaults(func=cmd_doctor)
+    if "doctor" not in _cell_registered_cmds:
+        p_doctor = sub.add_parser("doctor", help="Validate config, git, gh CLI, hooks, repo state, and advisory vitals.")
+        p_doctor.add_argument("--repo", help="Repository directory to check.")
+        p_doctor.add_argument("--plugins-dir", help="Plugins parent directory (defaults to ~/.gemini/config/plugins).")
+        p_doctor.add_argument("--fix", action="store_true", help="Auto-fix lockfile version drift and orphaned staging dirs.")
+        p_doctor.add_argument("--json", action="store_true", help="Output JSON.")
+        p_doctor.add_argument("--out", default="", help="Optional output file path (written as UTF-8 without BOM).")
+        p_doctor.set_defaults(func=cmd_doctor)
 
     # capabilities
     p_caps = sub.add_parser("capabilities", help="Report installed/repo versions, stale-checkout status, subsystems, and Windows env.")
@@ -8512,14 +8521,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_cul_digest.set_defaults(func=cmd_cul_digest)
 
     # bus
-    p_bus = sub.add_parser("bus", add_help=False, help="Forward commands verbatim to org_bus.")
-    p_bus.add_argument("bus_args", nargs=argparse.REMAINDER)
-    p_bus.set_defaults(func=cmd_bus)
+    if "bus" not in _cell_registered_cmds:
+        p_bus = sub.add_parser("bus", add_help=False, help="Forward commands verbatim to org_bus.")
+        p_bus.add_argument("bus_args", nargs=argparse.REMAINDER)
+        p_bus.set_defaults(func=cmd_bus)
 
     # board
-    p_board = sub.add_parser("board", add_help=False, help="Forward commands verbatim to gh_board.")
-    p_board.add_argument("board_args", nargs=argparse.REMAINDER)
-    p_board.set_defaults(func=cmd_board)
+    if "board" not in _cell_registered_cmds:
+        p_board = sub.add_parser("board", add_help=False, help="Forward commands verbatim to gh_board.")
+        p_board.add_argument("board_args", nargs=argparse.REMAINDER)
+        p_board.set_defaults(func=cmd_board)
 
     # train
     p_train = sub.add_parser("train", add_help=False, help="Forward commands verbatim to merge_train.")
@@ -8928,9 +8939,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_scar_draft.add_argument("scar_args", nargs=argparse.REMAINDER)
     p_scar_draft.set_defaults(func=cmd_scar_draft_repro)
 
-    p_smartscripts = sub.add_parser("smartscripts", add_help=False, help="Forward commands to fractalpus.smartscripts.__main__.")
-    p_smartscripts.add_argument("smartscripts_args", nargs=argparse.REMAINDER)
-    p_smartscripts.set_defaults(func=cmd_smartscripts)
+    if "smartscripts" not in _cell_registered_cmds:
+        p_smartscripts = sub.add_parser("smartscripts", add_help=False, help="Forward commands to fractalpus.smartscripts.__main__.")
+        p_smartscripts.add_argument("smartscripts_args", nargs=argparse.REMAINDER)
+        p_smartscripts.set_defaults(func=cmd_smartscripts)
 
     p_pheromones = sub.add_parser("pheromones", add_help=False, help="Forward commands to fractalpus.pheromones.")
     p_pheromones.add_argument("pheromones_args", nargs=argparse.REMAINDER)
@@ -9345,17 +9357,47 @@ def cmd_cul_review_ux(args: argparse.Namespace) -> int:
     return 0
 
 
+def _emit_cul_frame_io_error(
+    args: argparse.Namespace,
+    cmd_name: str,
+    path: str | Path,
+    exc: OSError,
+) -> int:
+    err_path = str(getattr(exc, "filename", None) or path)
+    payload: dict[str, Any] = {
+        "ok": False,
+        "error": str(exc),
+        "path": err_path,
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(payload, indent=2, default=str))
+    else:
+        print(f"cul {cmd_name} error: {payload['error']} ({err_path})", file=sys.stderr)
+    return 1
+
+
 def cmd_cul_check_frames(args: argparse.Namespace) -> int:
     jvp_mod = _import_fractalpus_module("cul.jev_vision_pyramid")
     prev_path = getattr(args, "prev", None)
     curr_path = getattr(args, "curr", None)
     threshold = int(getattr(args, "threshold", 4))
     if prev_path and curr_path:
-        short_circuit, reason, meta = jvp_mod.should_short_circuit_frames(
-            Path(prev_path),
-            Path(curr_path),
-            dhash_max_hamming=threshold,
-        )
+        for candidate in (prev_path, curr_path):
+            if not Path(candidate).is_file():
+                return _emit_cul_frame_io_error(
+                    args,
+                    "check-frames",
+                    candidate,
+                    FileNotFoundError(2, "No such file or directory", str(candidate)),
+                )
+        try:
+            short_circuit, reason, meta = jvp_mod.should_short_circuit_frames(
+                Path(prev_path),
+                Path(curr_path),
+                dhash_max_hamming=threshold,
+            )
+        except OSError as exc:
+            return _emit_cul_frame_io_error(args, "check-frames", prev_path, exc)
         payload: dict[str, Any] = {
             "ok": True,
             "short_circuit": short_circuit,
@@ -9381,14 +9423,25 @@ def cmd_cul_compare(args: argparse.Namespace) -> int:
     frame_b = getattr(args, "frame_b", None)
     threshold = int(getattr(args, "threshold", 4))
     if frame_a and frame_b:
-        dhash_a = jvp_mod.compute_dhash_64(Path(frame_a))
-        dhash_b = jvp_mod.compute_dhash_64(Path(frame_b))
-        hamming = jvp_mod.dhash_hamming_distance(dhash_a, dhash_b)
-        short_circuit, reason, _meta = jvp_mod.should_short_circuit_frames(
-            Path(frame_a),
-            Path(frame_b),
-            dhash_max_hamming=threshold,
-        )
+        for candidate in (frame_a, frame_b):
+            if not Path(candidate).is_file():
+                return _emit_cul_frame_io_error(
+                    args,
+                    "compare",
+                    candidate,
+                    FileNotFoundError(2, "No such file or directory", str(candidate)),
+                )
+        try:
+            dhash_a = jvp_mod.compute_dhash_64(Path(frame_a))
+            dhash_b = jvp_mod.compute_dhash_64(Path(frame_b))
+            hamming = jvp_mod.dhash_hamming_distance(dhash_a, dhash_b)
+            short_circuit, reason, _meta = jvp_mod.should_short_circuit_frames(
+                Path(frame_a),
+                Path(frame_b),
+                dhash_max_hamming=threshold,
+            )
+        except OSError as exc:
+            return _emit_cul_frame_io_error(args, "compare", frame_a, exc)
         payload: dict[str, Any] = {
             "ok": True,
             "frame_a": str(frame_a),
@@ -10137,9 +10190,24 @@ def _register_hands_subparser(subparsers: argparse._SubParsersAction[Any]) -> No
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        from fractalpus.commands._shared import set_cli_module
+
+        set_cli_module(sys.modules[__name__])
+    except ImportError:
+        pass
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "init-org":
         raw_argv[0] = "init"
+    if raw_argv:
+        try:
+            from fractalpus.commands import dispatch_passthrough as _cell_dispatch_passthrough
+        except ImportError:
+            _cell_dispatch_passthrough = None
+        if _cell_dispatch_passthrough is not None:
+            _cell_rc = _cell_dispatch_passthrough(raw_argv[0], raw_argv[1:])
+            if _cell_rc is not None:
+                return int(_cell_rc)
     if raw_argv and raw_argv[0] in _PASSTHROUGH_DISPATCH:
         return _PASSTHROUGH_DISPATCH[raw_argv[0]](raw_argv[1:])
     if len(raw_argv) >= 2 and raw_argv[0] == "script" and not raw_argv[1].startswith("-"):

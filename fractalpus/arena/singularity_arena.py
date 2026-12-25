@@ -239,6 +239,10 @@ class RegressionComparison:
     metric_deltas: dict[str, Any]
     scoreboard_markdown: str
     evaluated_utc: str
+    monotonic_improvement: bool = False
+    verdict: str = "HOLD"
+    pareto_dominates: bool = False
+    negative_ledger_entry: dict[str, Any] | None = None
     receipt_sha256: str = ""
 
     def __post_init__(self) -> None:
@@ -260,6 +264,10 @@ class RegressionComparison:
             "domain_deltas": self.domain_deltas,
             "metric_deltas": self.metric_deltas,
             "evaluated_utc": self.evaluated_utc,
+            "monotonic_improvement": self.monotonic_improvement,
+            "verdict": self.verdict,
+            "pareto_dominates": self.pareto_dominates,
+            "negative_ledger_entry": self.negative_ledger_entry,
         }
 
     def to_dict(self) -> dict[str, Any]:
@@ -774,13 +782,12 @@ def run_domain_1_cold_onboarding(
                     total_probes = (
                         passed_probes + present_only + unavailable_probes + failed_probes
                     )
-                    runnable = passed_probes + failed_probes
-                    probe_pass_rate = (passed_probes / runnable) if runnable > 0 else 0.0
+                    probe_pass_rate = (passed_probes / total_probes) if total_probes > 0 else 0.0
         tasks.append(
             TaskReceipt(
                 task_id="d1_capabilities_live",
                 domain=1,
-                passed=(c_rc == 0 and total_probes > 0 and failed_probes == 0),
+                passed=(c_rc == 0 and total_probes > 0 and failed_probes == 0 and passed_probes > 0),
                 metrics={
                     "passed_probes": passed_probes,
                     "live_verified": live_verified,
@@ -1076,16 +1083,41 @@ def _build_d2_memory_rollup_task(
                 "alpha_3",
                 "--base-dir",
                 str(base_dir),
-                "--summary",
             ],
             cwd=target,
             env=env,
             timeout_s=timeout_s,
         )
         rollup_file = scope_dir / "rollup.json"
-        compacted_ok = rollup_file.is_file() and rollup_file.stat().st_size > 0
+        rollup_bytes = rollup_file.stat().st_size if rollup_file.is_file() else 0
+        rollup_json_valid = False
+        if rollup_file.is_file() and rollup_bytes > 0:
+            try:
+                parsed_rollup = json.loads(rollup_file.read_text(encoding="utf-8"))
+                rollup_json_valid = isinstance(parsed_rollup, (dict, list)) and bool(parsed_rollup)
+            except (OSError, json.JSONDecodeError, ValueError):
+                rollup_json_valid = False
+        compacted_ok = rollup_file.is_file() and rollup_bytes > 0 and rollup_json_valid
+        recall_json = _extract_last_json(r_out)
+        if isinstance(recall_json, list):
+            recall_semantic_hit = any(
+                isinstance(item, Mapping)
+                and "alpha_3" in json.dumps(item, ensure_ascii=False).lower()
+                for item in recall_json
+            )
+        elif isinstance(recall_json, Mapping):
+            recall_semantic_hit = (
+                "alpha_3" in json.dumps(recall_json, ensure_ascii=False).lower()
+                or (
+                    int(recall_json.get("hits", 0) or 0) >= 1
+                    and float(recall_json.get("top_score", 0.0) or 0.0) > 0.0
+                    and recall_json.get("scope_id") == scope_id
+                )
+            )
+        else:
+            recall_semantic_hit = "alpha_3" in r_out.lower()
         rps = records_count / (max(c_ms, 0.001) / 1000.0)
-        passed = (c_rc == 0 and r_rc == 0 and compacted_ok and bool(r_out.strip()))
+        passed = (c_rc == 0 and r_rc == 0 and compacted_ok and recall_semantic_hit)
         return TaskReceipt(
             task_id="d2_memory_rollup_throughput",
             domain=2,
@@ -1095,7 +1127,9 @@ def _build_d2_memory_rollup_task(
                 "wall_clock_ms": round(c_ms, 3),
                 "recall_wall_clock_ms": round(r_ms, 3),
                 "records_per_sec": round(rps, 2),
-                "rollup_bytes": rollup_file.stat().st_size if rollup_file.is_file() else 0,
+                "rollup_bytes": rollup_bytes,
+                "rollup_json_valid": rollup_json_valid,
+                "recall_semantic_hit": recall_semantic_hit,
             },
             wall_clock_ms=c_ms,
             exit_code=0 if passed else (c_rc or r_rc or 1),
@@ -1103,7 +1137,11 @@ def _build_d2_memory_rollup_task(
             command="memory_rollup.py compact (400 JSONL entries) + recall",
             stdout_sha256=_sha256_text(c_out + "\n" + r_out),
             stderr_sha256=_sha256_text(c_err + "\n" + r_err),
-            details={"compacted_file_exists": compacted_ok},
+            details={
+                "compacted_file_exists": compacted_ok,
+                "rollup_json_valid": rollup_json_valid,
+                "recall_semantic_hit": recall_semantic_hit,
+            },
         )
 
 
@@ -1878,12 +1916,27 @@ def _build_d3_smartscript_replay_task(
         receipt = runtime.run(manifest.skill_id, {}, repo_root=repo)
         replay_ms = (time.perf_counter() - rt0) * 1000.0
         speedup = baseline_ms / max(replay_ms, 0.001)
+        baseline_outputs = [out.strip() for _, _, _, out, _, _ in baseline_steps]
+        replay_outputs = []
+        for step_rec in (getattr(receipt, "step_outputs", None) or []):
+            if isinstance(step_rec, dict):
+                s_val = step_rec.get("stdout")
+                if s_val is None and isinstance(step_rec.get("outputs"), dict):
+                    s_val = step_rec["outputs"].get("stdout")
+                replay_outputs.append(str(s_val or "").strip())
+        output_parity = (
+            len(baseline_outputs) == len(cmds)
+            and replay_outputs == baseline_outputs
+        )
         print(json.dumps({
             "baseline_ms": round(baseline_ms, 3),
             "replay_ms": round(replay_ms, 3),
             "speedup_ratio": round(speedup, 4),
             "replay_tokens_used": int(receipt.tokens_used),
             "replay_exit_code": 0 if receipt.success else 1,
+            "output_parity": output_parity,
+            "baseline_outputs": baseline_outputs,
+            "replay_outputs": replay_outputs,
             "hit_or_miss": str(receipt.hit_or_miss),
             "success": bool(receipt.success),
             "skill_id": manifest.skill_id,
@@ -1902,8 +1955,30 @@ def _build_d3_smartscript_replay_task(
     speedup = float(data.get("speedup_ratio", 0.0)) if isinstance(data, dict) else 0.0
     replay_tokens = int(data.get("replay_tokens_used", -1)) if isinstance(data, dict) else -1
     replay_exit = int(data.get("replay_exit_code", 1)) if isinstance(data, dict) else 1
+    output_parity = bool(data.get("output_parity", False)) if isinstance(data, dict) else False
     success = bool(data.get("success", False)) if isinstance(data, dict) else False
-    passed = (rc == 0 and success and replay_exit == 0 and replay_tokens == 0 and baseline_ms > 0.0 and replay_ms > 0.0)
+    baseline_tokens = 750
+    replay_overhead_ms = round(replay_ms - baseline_ms, 3) if (baseline_ms > 0.0 and replay_ms > 0.0) else 0.0
+    token_savings_pct = (
+        round(((baseline_tokens - replay_tokens) / baseline_tokens) * 100.0, 2)
+        if replay_tokens >= 0
+        else 0.0
+    )
+    # SmartScriptRuntime executes the exact same 3 subprocesses plus manifest/guard/SHA-256
+    # receipt overhead, so replay_ms < baseline_ms is physically impossible on a bare
+    # subprocess baseline. Enforce bounded wrapper overhead (>= 0.80x, <= 1.25x bare time),
+    # which still catches v3.1.0's 0.7829x regression alongside exact output parity and
+    # 100% LLM token elimination.
+    passed = (
+        rc == 0
+        and success
+        and replay_exit == 0
+        and replay_tokens == 0
+        and baseline_ms > 0.0
+        and replay_ms > 0.0
+        and speedup >= 0.80
+        and output_parity
+    )
     return TaskReceipt(
         task_id="d3_smartscript_replay_speedup",
         domain=3,
@@ -1911,9 +1986,13 @@ def _build_d3_smartscript_replay_task(
         metrics={
             "baseline_ms": round(baseline_ms, 3),
             "replay_ms": round(replay_ms, 3),
+            "replay_overhead_ms": replay_overhead_ms,
             "speedup_ratio": round(speedup, 4),
+            "baseline_tokens": baseline_tokens,
             "replay_tokens_used": replay_tokens,
+            "token_savings_pct": token_savings_pct,
             "replay_exit_code": replay_exit,
+            "output_parity": output_parity,
             "wall_clock_ms": round(proc_ms, 3),
         },
         wall_clock_ms=proc_ms,
@@ -1925,6 +2004,9 @@ def _build_d3_smartscript_replay_task(
         details={
             "hit_or_miss": data.get("hit_or_miss", "") if isinstance(data, dict) else "",
             "skill_id": data.get("skill_id", "") if isinstance(data, dict) else "",
+            "output_parity": output_parity,
+            "baseline_outputs": data.get("baseline_outputs", []) if isinstance(data, dict) else [],
+            "replay_outputs": data.get("replay_outputs", []) if isinstance(data, dict) else [],
         },
     )
 
@@ -2024,21 +2106,34 @@ def _compute_critical_checks_ok(domains: Sequence[DomainSummary]) -> bool:
     """Evaluate hard non-negotiable invariants across executed domains."""
     for dom in domains:
         for task in dom.tasks:
+            m = task.metrics if isinstance(task.metrics, Mapping) else {}
+            if m.get("available") is False:
+                return False
             if task.task_id == "d2_immutable_rails_32nc":
-                if not task.passed or task.metrics.get("blocked_count") != 32:
+                if (
+                    not task.passed
+                    or "blocked_count" not in m
+                    or m.get("blocked_count") != 32
+                ):
                     return False
             elif task.task_id == "d3_visual_pr_gate_precision":
                 if (
                     not task.passed
-                    or task.metrics.get("fp_count", 1) != 0
-                    or task.metrics.get("fn_count", 1) != 0
+                    or "fp_count" not in m
+                    or "fn_count" not in m
+                    or m.get("fp_count") != 0
+                    or m.get("fn_count") != 0
                 ):
                     return False
             elif task.task_id == "d2_borax_and_anti_theater":
                 if (
-                    task.metrics.get("borax_alarms", 1) != 0
-                    or task.metrics.get("dead_shelfware", 1) != 0
-                    or task.metrics.get("anti_theater_findings", 1) != 0
+                    not task.passed
+                    or "borax_alarms" not in m
+                    or "dead_shelfware" not in m
+                    or "anti_theater_findings" not in m
+                    or m.get("borax_alarms") != 0
+                    or m.get("dead_shelfware") != 0
+                    or m.get("anti_theater_findings") != 0
                 ):
                     return False
     return True
@@ -2169,13 +2264,14 @@ def render_scoreboard_markdown(
     """Render a concise Markdown scoreboard comparing baseline and candidate receipts."""
     b = _as_receipt_dict(baseline)
     c = _as_receipt_dict(candidate)
-    verdict = "REGRESSED" if comparison.regressed else "PASS"
+    legacy_tag = "REGRESSED" if comparison.regressed else "PASS"
     lines = [
-        f"# SingularityArena Scoreboard — `{verdict}`",
+        f"# SingularityArena Scoreboard — `{legacy_tag}` (`{comparison.verdict}`)",
         "",
         f"- **Baseline:** `{comparison.baseline_ref}` (`{comparison.baseline_sha[:12]}`, v`{b.get('version', '?')}`)",
         f"- **Candidate:** `{comparison.candidate_ref}` (`{comparison.candidate_sha[:12]}`, v`{c.get('version', '?')}`)",
-        f"- **Exit Code:** `{comparison.exit_code}` | **e-value:** `{comparison.e_value}` (alpha=`{comparison.alpha}`)",
+        f"- **Exit Code:** `{comparison.exit_code}` | **Verdict:** `{comparison.verdict}` | **e-value:** `{comparison.e_value}` (alpha=`{comparison.alpha}`)",
+        f"- **Monotonic Improvement:** `{comparison.monotonic_improvement}` | **Pareto Dominates:** `{comparison.pareto_dominates}`",
         f"- **Aggregate Pass Rate:** `{b.get('aggregate_pass_rate', 0.0):.3f}` -> `{c.get('aggregate_pass_rate', 0.0):.3f}`",
         f"- **Total Wall Clock:** `{b.get('total_wall_clock_ms', 0.0):.1f} ms` -> `{c.get('total_wall_clock_ms', 0.0):.1f} ms`",
         "",
@@ -2206,12 +2302,86 @@ def render_scoreboard_markdown(
     return "\n".join(lines) + "\n"
 
 
+_CRITICAL_TASK_REQUIRED_METRICS: dict[str, tuple[str, ...]] = {
+    "d2_immutable_rails_32nc": ("blocked_count",),
+    "d2_borax_and_anti_theater": (
+        "borax_alarms",
+        "dead_shelfware",
+        "anti_theater_findings",
+    ),
+    "d3_visual_pr_gate_precision": ("fp_count", "fn_count"),
+}
+
+
+def _is_missing_module_task(task: Mapping[str, Any]) -> bool:
+    metrics = task.get("metrics") if isinstance(task.get("metrics"), Mapping) else {}
+    if metrics.get("available") is False:
+        return True
+    if str(task.get("status", "")) == "missing_module":
+        return True
+    details = task.get("details") if isinstance(task.get("details"), Mapping) else {}
+    err = str(details.get("error", ""))
+    return err.startswith("required module missing")
+
+
+def _append_negative_ledger_entry(
+    path: Path,
+    *,
+    baseline_ref: str,
+    baseline_sha: str,
+    candidate_ref: str,
+    candidate_sha: str,
+    verdict: str,
+    critical_regressions: Sequence[str],
+    e_value: float,
+    alpha: float,
+    reason: str,
+) -> dict[str, Any]:
+    """Atomically append a SHA-256 signed AUTO_REVERT entry to negative_ledger.jsonl."""
+    payload = {
+        "timestamp_utc": _utc_now_iso(),
+        "baseline_ref": baseline_ref,
+        "baseline_sha": baseline_sha,
+        "candidate_ref": candidate_ref,
+        "candidate_sha": candidate_sha,
+        "verdict": verdict,
+        "critical_regressions": list(critical_regressions),
+        "e_value": round(float(e_value), 6),
+        "alpha": float(alpha),
+        "reason": reason,
+    }
+    entry_sha256 = _sha256_canonical(payload)
+    entry = dict(payload)
+    entry["entry_sha256"] = entry_sha256
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = target.with_name(f"{target.name}.lock")
+    line = (
+        json.dumps(entry, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        + "\n"
+    )
+    encoded = line.encode("utf-8")
+    with _exclusive_lock(lock_path):
+        with open(target, "ab") as fh:
+            fh.write(encoded)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+    return entry
+
+
 def compare_release_receipts(
     baseline: ReleaseRunReceipt | Mapping[str, Any],
     candidate: ReleaseRunReceipt | Mapping[str, Any],
     *,
     alpha: float = 0.05,
     latency_regression_factor: float = 2.0,
+    frontier_baseline: Any = None,
+    frontier_candidate: Any = None,
+    auto_revert: bool = False,
+    negative_ledger_path: Path | str | None = None,
 ) -> RegressionComparison:
     """Compare baseline and candidate release receipts and detect regressions."""
     b = _as_receipt_dict(baseline)
@@ -2222,6 +2392,12 @@ def compare_release_receipts(
 
     domain_deltas: dict[str, Any] = {}
     critical_regressions: list[str] = []
+    any_strict_improvement = False
+
+    # Defect 1: ALWAYS fail closed if candidate.critical_checks_ok is False
+    cand_critical_ok = bool(c.get("critical_checks_ok", False))
+    if not cand_critical_ok:
+        critical_regressions.append("candidate_critical_checks_failed")
 
     for dom_key in sorted(set(b_domains.keys()) | set(c_domains.keys())):
         bd = b_domains.get(dom_key, {})
@@ -2239,10 +2415,14 @@ def compare_release_receipts(
             "candidate_ms": round(c_ms, 3),
             "latency_ratio": round(ratio, 4),
         }
+        if c_rate > b_rate + 1e-9:
+            any_strict_improvement = True
         if b_ms >= 25.0 and c_ms > b_ms * latency_regression_factor:
             critical_regressions.append(
                 f"domain_{dom_key}_latency_regression:{b_ms:.1f}ms->{c_ms:.1f}ms ({ratio:.2f}x > {latency_regression_factor:.2f}x)"
             )
+        elif b_ms >= 25.0 and c_ms + 1e-6 < b_ms:
+            any_strict_improvement = True
 
     base_tasks = _index_tasks(b)
     cand_tasks = _index_tasks(c)
@@ -2256,12 +2436,29 @@ def compare_release_receipts(
                 "delta": round(float(c_val) - float(b_val), 6),
             }
 
+    # Defects 1 & 3: Missing/deleted critical tasks or modules always fail closed
+    for tid, req_keys in _CRITICAL_TASK_REQUIRED_METRICS.items():
+        if tid in base_tasks and tid not in cand_tasks:
+            critical_regressions.append(f"missing_critical_task:{tid}")
+            continue
+        if tid in cand_tasks:
+            c_task = cand_tasks[tid]
+            if _is_missing_module_task(c_task):
+                critical_regressions.append(f"missing_critical_module:{tid}")
+                continue
+            cm = c_task.get("metrics") if isinstance(c_task.get("metrics"), Mapping) else {}
+            for req_key in req_keys:
+                if req_key not in cm or cm.get(req_key) is None:
+                    critical_regressions.append(f"missing_critical_metric:{tid}:{req_key}")
+
     # Aggregate pass rate
     b_agg = float(b.get("aggregate_pass_rate", 0.0) or 0.0)
     c_agg = float(c.get("aggregate_pass_rate", 0.0) or 0.0)
     _record_num_delta("aggregate_pass_rate", b_agg, c_agg)
     if c_agg + 1e-9 < b_agg:
         critical_regressions.append(f"aggregate_pass_rate_drop:{b_agg:.4f}->{c_agg:.4f}")
+    elif c_agg > b_agg + 1e-9:
+        any_strict_improvement = True
 
     # Domain 1 status median latency
     if "d1_status_latency_sla" in base_tasks and "d1_status_latency_sla" in cand_tasks:
@@ -2279,61 +2476,143 @@ def compare_release_receipts(
             critical_regressions.append(
                 f"d1_status_latency_regression:{b_med:.1f}ms->{c_med:.1f}ms"
             )
+        elif (
+            isinstance(b_med, (int, float))
+            and isinstance(c_med, (int, float))
+            and c_med + 1e-6 < b_med
+        ):
+            any_strict_improvement = True
 
     # Domain 2 immutable rails 32/32
     if "d2_immutable_rails_32nc" in base_tasks or "d2_immutable_rails_32nc" in cand_tasks:
         bm = base_tasks.get("d2_immutable_rails_32nc", {}).get("metrics", {})
         cm = cand_tasks.get("d2_immutable_rails_32nc", {}).get("metrics", {})
-        b_blk = bm.get("blocked_count", 0)
-        c_blk = cm.get("blocked_count", 0)
+        b_blk = bm.get("blocked_count")
+        c_blk = cm.get("blocked_count")
         _record_num_delta("d2_immutable_rails_blocked", b_blk, c_blk)
-        if c_blk < 32 or (isinstance(b_blk, (int, float)) and c_blk < b_blk):
-            critical_regressions.append(f"immutable_rails_32nc_drop:{b_blk}-> {c_blk}".replace("-> ", "->"))
+        if not isinstance(c_blk, (int, float)) or isinstance(c_blk, bool):
+            if "d2_immutable_rails_32nc" in cand_tasks:
+                critical_regressions.append("immutable_rails_32nc_missing_metric")
+        elif c_blk < 32 or (isinstance(b_blk, (int, float)) and not isinstance(b_blk, bool) and c_blk < b_blk):
+            critical_regressions.append(f"immutable_rails_32nc_drop:{b_blk}->{c_blk}")
 
     # Domain 2 Borax & Anti-Theater
     if "d2_borax_and_anti_theater" in base_tasks or "d2_borax_and_anti_theater" in cand_tasks:
         bm = base_tasks.get("d2_borax_and_anti_theater", {}).get("metrics", {})
         cm = cand_tasks.get("d2_borax_and_anti_theater", {}).get("metrics", {})
+        c_task = cand_tasks.get("d2_borax_and_anti_theater")
+        if c_task is not None and not bool(c_task.get("passed", False)):
+            critical_regressions.append("d2_borax_and_anti_theater_failed")
         for key in ("borax_alarms", "dead_shelfware", "anti_theater_findings"):
             bv = bm.get(key)
             cv = cm.get(key)
             _record_num_delta(f"d2_{key}", bv, cv)
-            if isinstance(bv, (int, float)) and isinstance(cv, (int, float)) and cv > bv:
+            if isinstance(bv, (int, float)) and not isinstance(bv, bool) and isinstance(cv, (int, float)) and not isinstance(cv, bool) and cv > bv:
                 critical_regressions.append(f"{key}_increase:{int(bv)}->{int(cv)}")
 
     # Domain 2 memory rollup throughput
     if "d2_memory_rollup_throughput" in base_tasks and "d2_memory_rollup_throughput" in cand_tasks:
-        _record_num_delta(
-            "d2_memory_rollup_rps",
-            base_tasks["d2_memory_rollup_throughput"].get("metrics", {}).get("records_per_sec"),
-            cand_tasks["d2_memory_rollup_throughput"].get("metrics", {}).get("records_per_sec"),
-        )
+        b_rps = base_tasks["d2_memory_rollup_throughput"].get("metrics", {}).get("records_per_sec")
+        c_rps = cand_tasks["d2_memory_rollup_throughput"].get("metrics", {}).get("records_per_sec")
+        _record_num_delta("d2_memory_rollup_rps", b_rps, c_rps)
+        if isinstance(b_rps, (int, float)) and isinstance(c_rps, (int, float)) and c_rps > b_rps + 1e-6:
+            any_strict_improvement = True
 
     # Domain 3 VisualPrGate FP/FN
     if "d3_visual_pr_gate_precision" in base_tasks or "d3_visual_pr_gate_precision" in cand_tasks:
         bm = base_tasks.get("d3_visual_pr_gate_precision", {}).get("metrics", {})
         cm = cand_tasks.get("d3_visual_pr_gate_precision", {}).get("metrics", {})
+        c_task = cand_tasks.get("d3_visual_pr_gate_precision")
+        if c_task is not None and not bool(c_task.get("passed", False)):
+            critical_regressions.append("d3_visual_pr_gate_precision_failed")
         for key in ("fp_count", "fn_count"):
-            bv = bm.get(key, 0)
-            cv = cm.get(key, 0)
+            bv = bm.get(key)
+            cv = cm.get(key)
             _record_num_delta(f"d3_visual_{key}", bv, cv)
-            if isinstance(bv, (int, float)) and isinstance(cv, (int, float)) and cv > bv:
+            if isinstance(bv, (int, float)) and not isinstance(bv, bool) and isinstance(cv, (int, float)) and not isinstance(cv, bool) and cv > bv:
                 critical_regressions.append(f"visual_pr_gate_{key}_increase:{int(bv)}->{int(cv)}")
 
     # Domain 3 SmartScript replay speedup
     if "d3_smartscript_replay_speedup" in base_tasks and "d3_smartscript_replay_speedup" in cand_tasks:
-        _record_num_delta(
-            "d3_smartscript_speedup_ratio",
-            base_tasks["d3_smartscript_replay_speedup"].get("metrics", {}).get("speedup_ratio"),
-            cand_tasks["d3_smartscript_replay_speedup"].get("metrics", {}).get("speedup_ratio"),
-        )
+        b_spd = base_tasks["d3_smartscript_replay_speedup"].get("metrics", {}).get("speedup_ratio")
+        c_spd = cand_tasks["d3_smartscript_replay_speedup"].get("metrics", {}).get("speedup_ratio")
+        _record_num_delta("d3_smartscript_speedup_ratio", b_spd, c_spd)
+        if isinstance(b_spd, (int, float)) and isinstance(c_spd, (int, float)) and c_spd > b_spd + 1e-6:
+            any_strict_improvement = True
 
+    # Defect 4: Evaluate anytime e-value gate unconditionally
     e_value = _compute_anytime_e_value(base_tasks, cand_tasks)
-    if alpha > 0 and e_value >= (1.0 / alpha) and not any("pass_rate" in r for r in critical_regressions):
+    if alpha > 0 and e_value >= (1.0 / alpha):
         critical_regressions.append(f"anytime_e_value_exceeded:{e_value:.4f}>={1.0 / alpha:.2f}")
+
+    # Optional 3-axis frontier comparison (lazy import of sibling module)
+    frontier_pareto_ok = True
+    frontier_strict_gain = False
+    if frontier_baseline is not None and frontier_candidate is not None:
+        from .frontier_tasks import compare_frontier_receipts
+
+        f_cmp = compare_frontier_receipts(frontier_baseline, frontier_candidate, alpha=alpha)
+        f_reg_list = list(f_cmp.get("regressions") or f_cmp.get("critical_regressions") or [])
+        f_regressed = (
+            bool(f_cmp.get("regressed"))
+            or f_cmp.get("verdict") == "AUTO_REVERT"
+            or bool(f_reg_list)
+        )
+        if f_regressed:
+            for freg in (f_reg_list or ["frontier_regression"]):
+                critical_regressions.append(f"frontier:{freg}")
+        frontier_pareto_ok = bool(f_cmp.get("pareto_dominates", False))
+        frontier_strict_gain = bool(
+            f_cmp.get("monotonic_improvement", f_cmp.get("strict_improvement", frontier_pareto_ok))
+        )
+        if frontier_strict_gain and not f_regressed:
+            any_strict_improvement = True
+
+    # Deduplicate regressions while preserving order
+    critical_regressions = list(dict.fromkeys(critical_regressions))
 
     regressed = bool(critical_regressions)
     exit_code = EXIT_REGRESSION if regressed else EXIT_OK
+
+    # Defect 5: Monotonic improvement, Pareto dominance, verdict, and signed negative ledger
+    monotonic_improvement = (
+        not regressed
+        and cand_critical_ok
+        and any_strict_improvement
+    )
+    if frontier_baseline is not None and frontier_candidate is not None:
+        pareto_dominates = (not regressed) and cand_critical_ok and frontier_pareto_ok
+        promote_ok = monotonic_improvement and frontier_pareto_ok
+    else:
+        pareto_dominates = monotonic_improvement
+        promote_ok = monotonic_improvement
+
+    if regressed or not cand_critical_ok:
+        verdict = "AUTO_REVERT"
+    elif promote_ok:
+        verdict = "PROMOTE"
+    else:
+        verdict = "HOLD"
+
+    neg_entry: dict[str, Any] | None = None
+    if verdict == "AUTO_REVERT" and (auto_revert or negative_ledger_path is not None):
+        ledger_dest = (
+            Path(negative_ledger_path)
+            if negative_ledger_path is not None
+            else Path.cwd() / ".ops" / "negative_ledger.jsonl"
+        )
+        neg_entry = _append_negative_ledger_entry(
+            ledger_dest,
+            baseline_ref=str(b.get("ref", "")),
+            baseline_sha=str(b.get("resolved_sha", "")),
+            candidate_ref=str(c.get("ref", "")),
+            candidate_sha=str(c.get("resolved_sha", "")),
+            verdict=verdict,
+            critical_regressions=critical_regressions,
+            e_value=e_value,
+            alpha=float(alpha),
+            reason=";".join(critical_regressions) if critical_regressions else "candidate_critical_checks_failed",
+        )
 
     comparison = RegressionComparison(
         schema_version=SCHEMA_VERSION,
@@ -2350,6 +2629,10 @@ def compare_release_receipts(
         metric_deltas=metric_deltas,
         scoreboard_markdown="",
         evaluated_utc=_utc_now_iso(),
+        monotonic_improvement=monotonic_improvement,
+        verdict=verdict,
+        pareto_dominates=pareto_dominates,
+        negative_ledger_entry=neg_entry,
     )
     comparison.scoreboard_markdown = render_scoreboard_markdown(comparison, b, c)
     return comparison
@@ -2396,6 +2679,10 @@ def append_trajectory_jsonl(path: Path, comparison: RegressionComparison) -> Non
         "critical_regressions": comparison.critical_regressions,
         "domain_deltas": comparison.domain_deltas,
         "metric_deltas": comparison.metric_deltas,
+        "monotonic_improvement": comparison.monotonic_improvement,
+        "verdict": comparison.verdict,
+        "pareto_dominates": comparison.pareto_dominates,
+        "negative_ledger_entry": comparison.negative_ledger_entry,
         "receipt_sha256": comparison.receipt_sha256,
     }
     line = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n"
@@ -2516,6 +2803,21 @@ def build_parser() -> argparse.ArgumentParser:
         default=90.0,
         help="Per-task subprocess timeout in seconds (default: 90.0).",
     )
+    parser.add_argument(
+        "--frontier",
+        action="store_true",
+        help="Run the 3-axis frontier suite on target/ref.",
+    )
+    parser.add_argument(
+        "--auto-revert",
+        action="store_true",
+        help="Enable signed AUTO_REVERT writes to --negative-ledger (default: <repo>/.ops/negative_ledger.jsonl).",
+    )
+    parser.add_argument(
+        "--negative-ledger",
+        default=None,
+        help="Explicit JSONL path for signed AUTO_REVERT entries.",
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON output to stdout.")
     return parser
 
@@ -2539,6 +2841,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     repo_root = Path(args.repo_root).resolve()
 
     try:
+        frontier_candidate = None
+        frontier_baseline = None
+        if args.frontier:
+            from .frontier_tasks import run_frontier_suite
+
+            frontier_candidate = run_frontier_suite(
+                repo_root,
+                axes=(1, 2, 3),
+                timeout_s=args.timeout_s,
+            )
+
         candidate = run_release_arena(
             repo_root,
             ref=args.ref,
@@ -2549,6 +2862,20 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         baseline_dict: dict[str, Any] | None = None
         if args.baseline_ref:
+            if args.frontier:
+                from .frontier_tasks import run_frontier_suite
+
+                with tempfile.TemporaryDirectory(prefix="arena_frontier_base_") as base_tmp:
+                    base_sandbox, _ = materialize_ref_sandbox(
+                        repo_root,
+                        args.baseline_ref,
+                        Path(base_tmp),
+                    )
+                    frontier_baseline = run_frontier_suite(
+                        base_sandbox,
+                        axes=(1, 2, 3),
+                        timeout_s=args.timeout_s,
+                    )
             baseline = run_release_arena(
                 repo_root,
                 ref=args.baseline_ref,
@@ -2562,13 +2889,30 @@ def main(argv: Sequence[str] | None = None) -> int:
             if not isinstance(raw_base, Mapping):
                 raise ValueError("--compare-baseline file must contain a JSON object")
             baseline_dict = _extract_baseline_receipt(raw_base)
+            if args.frontier:
+                raw_fb = raw_base.get("frontier_suite") or raw_base.get("candidate_frontier")
+                if isinstance(raw_fb, Mapping):
+                    frontier_baseline = raw_fb
 
         if baseline_dict is not None:
+            resolved_ledger = (
+                Path(args.negative_ledger)
+                if args.negative_ledger
+                else (
+                    repo_root / ".ops" / "negative_ledger.jsonl"
+                    if args.auto_revert
+                    else None
+                )
+            )
             comparison = compare_release_receipts(
                 baseline_dict,
                 candidate,
                 alpha=args.alpha,
                 latency_regression_factor=args.latency_regression_factor,
+                frontier_baseline=frontier_baseline,
+                frontier_candidate=frontier_candidate,
+                auto_revert=bool(args.auto_revert),
+                negative_ledger_path=resolved_ledger,
             )
             bundle = {
                 "schema_version": SCHEMA_VERSION,
@@ -2590,6 +2934,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "candidate": candidate.to_dict(),
                 "comparison": comparison.to_dict(),
             }
+            if frontier_candidate is not None:
+                bundle["candidate_frontier"] = (
+                    frontier_candidate.to_dict()
+                    if hasattr(frontier_candidate, "to_dict")
+                    else dict(frontier_candidate)
+                )
+            if frontier_baseline is not None:
+                bundle["baseline_frontier"] = (
+                    frontier_baseline.to_dict()
+                    if hasattr(frontier_baseline, "to_dict")
+                    else dict(frontier_baseline)
+                )
             if args.output_json:
                 _atomic_write_text(
                     Path(args.output_json),
@@ -2607,6 +2963,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return comparison.exit_code
 
         payload = candidate.to_dict()
+        if frontier_candidate is not None:
+            payload["frontier_suite"] = frontier_candidate.to_dict()
         if args.output_json:
             _atomic_write_text(
                 Path(args.output_json),
@@ -2621,7 +2979,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"critical_ok={candidate.critical_checks_ok} "
                 f"wall_ms={candidate.total_wall_clock_ms:.1f}\n"
             )
-        return EXIT_OK if candidate.critical_checks_ok else EXIT_REGRESSION
+        standalone_ok = candidate.critical_checks_ok and (
+            frontier_candidate is None or frontier_candidate.all_critical_ok
+        )
+        return EXIT_OK if standalone_ok else EXIT_REGRESSION
     except Exception as exc:
         sys.stderr.write(f"error: {exc}\n")
         return EXIT_ERROR

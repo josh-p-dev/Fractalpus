@@ -212,6 +212,7 @@ try:
         RoleOutcomeEventV1,
         SelectionReceiptV1,
         SpecializationStore,
+        normalize_task_family,
         select_specialist,
     )
 except Exception:
@@ -220,6 +221,13 @@ except Exception:
     SelectionReceiptV1 = None  # type: ignore[assignment]
     SpecializationStore = None  # type: ignore[assignment]
     select_specialist = None  # type: ignore[assignment]
+
+    def normalize_task_family(value: Any, *, default: str = "general") -> str:  # type: ignore[misc]
+        fallback = str(default or "general").strip() or "general"
+        cleaned = str(value or "").strip().lstrip("#").strip()
+        if not cleaned or cleaned.isdigit():
+            return fallback
+        return cleaned
 
 try:
     from fractalpus.shift_capsule import (
@@ -1452,22 +1460,29 @@ def _enforce_gh_issue_binding(
     if norm_lvl == "l3":
         if has_issue or has_parent:
             return
-        raise ValueError(
+        raise BusUserError(
             f"Refusing to launch L3 slot {slot!r} without GitHub Issue binding "
-            f"(missing --issue or --parent-issue; `github.repo={gh_repo!r}`). "
-            "L3 leaves inherit their parent L2/Epic issue via `--parent-issue <N>` or bind `--issue <M>`, "
-            "or pass `--no-gh-issue` strictly for repo-meta chores."
-            f" {_MINIMAL_MANIFEST_HINT}"
+            f"(missing --issue or --parent-issue; `github.repo={gh_repo!r}`).",
+            exit_code=2,
+            hint=(
+                "L3 leaves inherit their parent L2/Epic issue via `--parent-issue <N>` "
+                "or bind `--issue <M>`, pass `--standalone-issue <M>` for standalone tasks, "
+                f"or pass `--no-gh-issue` strictly for repo-meta chores. {_MINIMAL_MANIFEST_HINT}"
+            ),
         )
     if not (has_epic and has_issue):
         missing = [name for flag, name in ((has_epic, "--epic"), (has_issue, "--issue")) if not flag]
-        raise ValueError(
+        raise BusUserError(
             f"Refusing to launch {norm_lvl.upper()} slot {slot!r} without GitHub Issue binding "
-            f"(missing {' and '.join(missing)}; `github.repo={gh_repo!r}`). "
-            "Plan on GitHub Epics & Sub-Issues via `fractalpus board` first and pass `--epic <N> --issue <M>` "
-            "(`epic_issue`/`ticket_issue` in manifest; for an L1 Epic owner you may pass `--epic <N> --issue <N>`), "
-            "or pass `--no-gh-issue` strictly for repo-meta chores."
-            f" {_MINIMAL_MANIFEST_HINT}"
+            f"(missing {' and '.join(missing)}; `github.repo={gh_repo!r}`).",
+            exit_code=2,
+            hint=(
+                "Plan on GitHub Epics & Sub-Issues via `fractalpus board` first and pass "
+                "`--epic <N> --issue <M>` (`epic_issue`/`ticket_issue` in manifest; for an L1 "
+                "Epic owner you may pass `--epic <N> --issue <N>`), pass `--standalone-issue <M>` "
+                "for standalone tasks, or pass `--no-gh-issue` strictly for repo-meta chores. "
+                f"{_MINIMAL_MANIFEST_HINT}"
+            ),
         )
 
 
@@ -3646,9 +3661,16 @@ def create_full_conversation(
     auto_pin: bool | None = None,
 ) -> tuple[dict[str, Any], str]:
     validate_child_model(model, allow_l0=allow_l0, cwd=cwd)
+    try:
+        from fractalpus.bus._title_guard import format_sidebar_title
+        clean_title = format_sidebar_title(title, level=level, prepend_level=False)
+    except ValueError:
+        raise
+    except Exception:
+        clean_title = str(title or "").strip()
     payload = {
         "projectId": project_id,
-        "title": title,
+        "title": clean_title,
         "model": model,
         "tags": tags,
         "prompt": [{"text": prompt_text}],
@@ -3668,7 +3690,7 @@ def create_full_conversation(
                     cid,
                     pinned=pin,
                     archived=False,
-                    title=title,
+                    title=clean_title,
                     tags=tags,
                     call_cs_fn=call_cs,
                 )
@@ -4895,7 +4917,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
                 card_extra["no_gh_issue"] = True
             if entry.get("budget_reservation_id"):
                 card_extra["budget_reservation_id"] = str(entry["budget_reservation_id"])
-            task_family_val = str(entry.get("task_family") or lane["epic_val"] or "general")
+            task_family_val = normalize_task_family(entry.get("task_family") or lane["epic_val"])
             effective_overlay, auto_overlay_id = _resolve_auto_specialist_overlay(
                 ops_dir=budget_ops_dir,
                 role=pcp_role,
@@ -5417,7 +5439,7 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
         card_extra["no_gh_issue"] = True
     if rec.get("budget_reservation_id"):
         card_extra["budget_reservation_id"] = str(rec["budget_reservation_id"])
-    task_family_val = str(epic_val or "general")
+    task_family_val = normalize_task_family(epic_val)
     effective_overlay, auto_overlay_id = _resolve_auto_specialist_overlay(
         ops_dir=budget_ops_dir,
         role=pcp_role,
@@ -7181,8 +7203,36 @@ def cmd_retire(args: argparse.Namespace) -> int:
             "role": delegation_mode,
         },
     )
+    if not dry_run_flag and archive_flag is not False and recursive_flag is not False:
+        _best_effort_reap_orphans(
+            shifts_dir=shifts_dir_arg,
+            repo_root=str(resolved_repo or ""),
+            dry_run=dry_run_flag,
+        )
     print(json.dumps(result), flush=True)
     return 1 if result.get("descendant_errors") else 0
+
+
+def _best_effort_reap_orphans(
+    *,
+    shifts_dir: str = "",
+    repo_root: str = "",
+    dry_run: bool = False,
+) -> dict[str, Any] | None:
+    if dry_run:
+        return None
+    try:
+        from fractalpus.bus.reap_orphans import sweep_orphans
+
+        return sweep_orphans(
+            shifts_dir=shifts_dir,
+            repo_root=repo_root,
+            dry_run=False,
+            org_bus_mod=sys.modules.get(__name__),
+        )
+    except Exception as exc:
+        print(f"[reap-orphans] fail-soft warning: {exc}", file=sys.stderr)
+        return None
 
 
 def cmd_metrics(args: argparse.Namespace) -> int:
@@ -8276,7 +8326,7 @@ def cmd_done(args: argparse.Namespace) -> int:
         ops_dir=_done_ops_dir,
         conversation_id=cid,
         role_id=str(card_data.get("composable_role") or payload.get("role") or "builder"),
-        task_family=str(card_data.get("task_family") or card_data.get("epic_issue") or "general"),
+        task_family=normalize_task_family(card_data.get("task_family") or card_data.get("epic_issue")),
         outcome_link_id=str(card_data.get("outcome_link_id") or ""),
         receipt_id=str(card_data.get("selection_receipt_id") or ""),
         prompt_sha256=str(card_data.get("prompt_sha256") or ""),
@@ -8336,7 +8386,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
                 ops_dir=_val_ops_dir,
                 conversation_id=str(data.get("conversation_id") or ""),
                 role_id=str(data.get("composable_role") or data.get("role") or "builder"),
-                task_family=str(data.get("task_family") or data.get("epic_issue") or "general"),
+                task_family=normalize_task_family(data.get("task_family") or data.get("epic_issue")),
                 outcome_link_id=str(data.get("outcome_link_id") or ""),
                 receipt_id=str(data.get("selection_receipt_id") or ""),
                 prompt_sha256=str(data.get("prompt_sha256") or ""),
@@ -8670,7 +8720,7 @@ def _run_lifecycle_action(**kwargs: Any) -> int:
 
 
 def cmd_close_wave(args: argparse.Namespace) -> int:
-    return org_bus_supervisor.cmd_close_wave(
+    rc = org_bus_supervisor.cmd_close_wave(
         args,
         snapshot_fn=collect_live_shift_snapshot,
         validate_packet_fn=validate_json_packet,
@@ -8680,6 +8730,13 @@ def cmd_close_wave(args: argparse.Namespace) -> int:
         resolve_shift_budgets_fn=config_loader.resolve_shift_budgets,
         resolve_shifts_dir_fn=_resolve_shifts_dir_for_manifest,
     )
+    if rc == 0 and not bool(getattr(args, "dry_run", False)):
+        _best_effort_reap_orphans(
+            shifts_dir=str(getattr(args, "shifts_dir", "") or ""),
+            repo_root=str(getattr(args, "repo_root", "") or ""),
+            dry_run=False,
+        )
+    return rc
 
 
 def cmd_rotate_shift(args: argparse.Namespace) -> int:
@@ -9108,215 +9165,31 @@ def main() -> int:
     ap.add_argument("--self-test", action="store_true")
     sub = ap.add_subparsers(dest="cmd")
 
-    p_launch = sub.add_parser(
-        "launch",
-        allow_abbrev=False,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=(
-            "Minimal manifest JSON schema:\n"
-            "  {\n"
-            "    \"conversations\": [\n"
-            "      {\n"
-            "        \"slot\": \"lane_1\",\n"
-            "        \"title\": \"My Task\",\n"
-            "        \"brief_file\": \".ops/briefs/lane_1.md\",\n"
-            "        \"owned_globs\": [\"src/module.py\"]\n"
-            "      }\n"
-            "    ]\n"
-            "  }"
-        ),
-    )
-    p_launch.add_argument("--manifest", "--registry-json", dest="manifest", required=True)
-    p_launch.add_argument("--registry-out", default="", help="Optional path to write/update a clean registry JSON of launched conversations")
-    p_launch.add_argument("--slot", default="")
-    p_launch.add_argument("--project-id", default="")
-    p_launch.add_argument("--repo-root", default="")
-    p_launch.add_argument("--shifts-dir", default="")
-    p_launch.add_argument("--no-central-index", action="store_true", help="Skip mirroring shift card to primary repo central .ops/shifts/ index")
-    p_launch.add_argument("--parent-cid", "--parent-id", dest="parent_cid", default="", help="Default parent conversation ID for manifest entries omitting parent_conversation_id")
-    p_launch.add_argument("--allow-unverified-parent", action="store_true", help="Skip fail-closed validation of explicit --parent-cid (for unit tests/offline bootstrapping)")
-    p_launch.add_argument("--force-relaunch", action="store_true")
-    p_launch.add_argument("--no-gh-issue", action="store_true", help="Bypass GitHub Epic/Issue binding requirement strictly for repo-meta chores")
-    p_launch.add_argument("--allow-peer-takeover", action="store_true", help="Explicitly allow binding a peer-swarm-labeled ticket ONLY after operator reassignment")
-    p_launch.add_argument("--allow-glob-overlap", action="store_true", help="Bypass pre-flight owned_globs overlap rejection")
-    p_launch.add_argument("--strict-topology", action="store_true", help="Fail closed (exit 2) when Brooks's Law topology warnings are detected")
-    p_launch.add_argument("--no-jev", action="store_true", help="Disable Jev System-1 scoring in stigmergic bridge and specialization selector")
-    p_launch.add_argument("--no-auto-overlay", action="store_true", help="Disable fail-open automatic specialist overlay injection")
-    p_launch.add_argument("--disk-warn-gb", type=float, default=None, help="Override disk guard warning threshold in GB")
-    p_launch.add_argument("--disk-block-gb", type=float, default=None, help="Override disk guard block threshold in GB")
-    p_launch.add_argument("--ignore-disk-guard", action="store_true", default=False, help="Downgrade disk guard block to a warning and proceed")
-    p_launch.set_defaults(func=cmd_launch)
+    bus_init = _THIS_DIR.parent / "fractalpus" / "bus" / "__init__.py"
+    if bus_init.is_file():
+        bus_mod = sys.modules.get("fractalpus.bus")
+        if bus_mod is None or pathlib.Path(getattr(bus_mod, "__file__", "")).resolve() != bus_init.resolve():
+            bus_spec = importlib.util.spec_from_file_location(
+                "fractalpus.bus",
+                str(bus_init),
+                submodule_search_locations=[str(bus_init.parent)],
+            )
+            if bus_spec is None or bus_spec.loader is None:
+                raise ImportError(f"Could not create module spec for {bus_init}")
+            bus_mod = importlib.util.module_from_spec(bus_spec)
+            sys.modules["fractalpus.bus"] = bus_mod
+            try:
+                bus_spec.loader.exec_module(bus_mod)
+            except BaseException:
+                sys.modules.pop("fractalpus.bus", None)
+                raise
+        register_all_bus_commands = bus_mod.register_all_bus_commands
+        set_org_bus_module = bus_mod.set_org_bus_module
+    else:
+        from fractalpus.bus import register_all_bus_commands, set_org_bus_module
 
-    p_one = sub.add_parser("launch-one", allow_abbrev=False)
-    p_one.add_argument("--slot", required=True)
-    p_one.add_argument("--title", required=True)
-    p_one.add_argument("--model", default="", help="Model slug; defaults from fractalpus.config.json / .ops/fractalpus.json tier routing")
-    p_one.add_argument("--tags", default="")
-    p_one.add_argument("--brief-file", required=True)
-    p_one.add_argument("--output-dir", default="", help="Child-writable output directory (defaults to .ops/shifts/<slot>/ or ops_runtime_dir/runs/<slot>/)")
-    p_one.add_argument("--registry-json", default="")
-    p_one.add_argument("--project-id", default="")
-    p_one.add_argument("--level", default="", help="PCP level (L0|L1|L2|L3|worker); inferred from slot/tags if omitted")
-    p_one.add_argument("--role", default="", help=f"PCP role ({'|'.join(COMPOSABLE_ROLES)}); inferred if omitted")
-    p_one.add_argument("--parent-cid", "--parent-id", dest="parent_cid", default="", help="Parent conversation ID for shift card")
-    p_one.add_argument("--allow-unverified-parent", action="store_true", help="Skip fail-closed validation of explicit --parent-cid (for unit tests/offline bootstrapping)")
-    p_one.add_argument("--child-manifest", default="", help="Child manifest path recorded in PCP shift card")
-    p_one.add_argument("--handoff-file", default="", help="Incoming shift handoff path recorded in PCP shift card")
-    p_one.add_argument("--epic", "--epic-issue", dest="epic", default="", help="GitHub Epic number recorded in PCP shift card")
-    p_one.add_argument("--issue", "--ticket-issue", dest="issue", default="", help="GitHub Ticket number recorded in PCP shift card")
-    p_one.add_argument("--standalone-issue", default="", help="Single GitHub issue number for standalone org/meta tasks without a parent Epic")
-    p_one.add_argument("--parent-issue", default="", help="Parent GitHub Epic number for read-only recon / chief_of_staff fast-path launches without a dedicated --issue")
-    p_one.add_argument("--pcp-pin", action="append", default=[], help="Initial PCP pin breadcrumb (repeatable)")
-    p_one.add_argument("--custom-layer", action="append", default=[], help="Extra PCP layer path or inline note (repeatable)")
-    p_one.add_argument("--repo-root", default="", help="Workspace root for shift card index lookup")
-    p_one.add_argument("--shifts-dir", default="", help="Override shifts index directory")
-    p_one.add_argument("--no-central-index", action="store_true", help="Skip mirroring shift card to primary repo central .ops/shifts/ index")
-    p_one.add_argument("--owned-glob", action="append", default=[], help="Repo-relative glob owned by this slot (repeatable; checked against registry for overlaps)")
-    p_one.add_argument("--allow-glob-overlap", action="store_true", help="Bypass pre-flight owned_globs overlap rejection")
-    p_one.add_argument("--auto-role-layer", action="store_true", help="Auto-prepend DRY pcp/levels/<level>.md + pcp/roles/<role>.md layers ahead of brief")
-    p_one.add_argument("--sniper", action="store_true", help=f"Direct sniper mode for <={DEFAULT_SNIPER_MAX_FILES}-file hotfixes (configurable via topology.sniper_max_files; defaults to L2/builder)")
-    p_one.add_argument("--sniper-file", action="append", default=[], help=f"Target file for sniper mode (1..{DEFAULT_SNIPER_MAX_FILES} files by default, configurable via topology.sniper_max_files; repeatable)")
-    p_one.add_argument("--allow-l0-model", action="store_true", help="Allow L0 model (gemini-4-neon-xhigh) strictly for L0 shift rotation (--level L0 required)")
-    p_one.add_argument("--retire-old-cid", default="", help="For L0 shift rotation (--level L0): non-recursively retire & archive the previous L0 CID after launch succeeds")
-    p_one.add_argument("--no-gh-issue", action="store_true", help="Bypass GitHub Epic/Issue binding requirement strictly for repo-meta chores")
-    p_one.add_argument("--allow-peer-takeover", action="store_true", help="Explicitly allow binding a peer-swarm-labeled ticket ONLY after operator reassignment")
-    p_one.add_argument("--no-jev", action="store_true", help="Disable Jev System-1 scoring in stigmergic bridge and specialization selector")
-    p_one.add_argument("--no-auto-overlay", action="store_true", help="Disable fail-open automatic specialist overlay injection")
-    p_one.add_argument("--disk-warn-gb", type=float, default=None, help="Override disk guard warning threshold in GB")
-    p_one.add_argument("--disk-block-gb", type=float, default=None, help="Override disk guard block threshold in GB")
-    p_one.add_argument("--ignore-disk-guard", action="store_true", default=False, help="Downgrade disk guard block to a warning and proceed")
-    p_one.set_defaults(func=cmd_launch_one)
-
-    p_sniper = sub.add_parser("launch-sniper", allow_abbrev=False, help=f"Launch a direct <={DEFAULT_SNIPER_MAX_FILES}-file L2 sniper hotfix conversation (configurable via topology.sniper_max_files; delegates to launch-one)")
-    p_sniper.add_argument("--slot", required=True)
-    p_sniper.add_argument("--title", required=True)
-    p_sniper.add_argument("--model", default="", help="Model slug; defaults from fractalpus.config.json / .ops/fractalpus.json tier routing")
-    p_sniper.add_argument("--tags", default="l2,sniper")
-    p_sniper.add_argument("--brief-file", required=True)
-    p_sniper.add_argument("--output-dir", default="", help="Child-writable output directory (defaults to .ops/shifts/<slot>/ or ops_runtime_dir/runs/<slot>/)")
-    p_sniper.add_argument("--registry-json", default="")
-    p_sniper.add_argument("--project-id", default="")
-    p_sniper.add_argument("--level", default="L2")
-    p_sniper.add_argument("--role", default="builder")
-    p_sniper.add_argument("--parent-cid", "--parent-id", dest="parent_cid", default="")
-    p_sniper.add_argument("--allow-unverified-parent", action="store_true", help="Skip fail-closed validation of explicit --parent-cid")
-    p_sniper.add_argument("--child-manifest", default="")
-    p_sniper.add_argument("--handoff-file", default="")
-    p_sniper.add_argument("--epic", "--epic-issue", dest="epic", default="")
-    p_sniper.add_argument("--issue", "--ticket-issue", dest="issue", default="")
-    p_sniper.add_argument("--standalone-issue", default="", help="Single GitHub issue number for standalone sniper tasks without a parent Epic")
-    p_sniper.add_argument("--parent-issue", default="")
-    p_sniper.add_argument("--pcp-pin", action="append", default=[])
-    p_sniper.add_argument("--custom-layer", action="append", default=[])
-    p_sniper.add_argument("--repo-root", default="")
-    p_sniper.add_argument("--shifts-dir", default="")
-    p_sniper.add_argument("--owned-glob", action="append", default=[])
-    p_sniper.add_argument("--allow-glob-overlap", action="store_true")
-    p_sniper.add_argument("--auto-role-layer", action="store_true")
-    p_sniper.add_argument("--sniper-file", action="append", default=[], required=True, help=f"Target file for sniper hotfix (1..{DEFAULT_SNIPER_MAX_FILES} files by default, configurable via topology.sniper_max_files; repeatable)")
-    p_sniper.add_argument("--no-gh-issue", action="store_true")
-    p_sniper.add_argument("--allow-peer-takeover", action="store_true")
-    p_sniper.add_argument("--no-jev", action="store_true", help="Disable Jev System-1 scoring in stigmergic bridge and specialization selector")
-    p_sniper.add_argument("--no-auto-overlay", action="store_true", help="Disable fail-open automatic specialist overlay injection")
-    p_sniper.add_argument("--disk-warn-gb", type=float, default=None, help="Override disk guard warning threshold in GB")
-    p_sniper.add_argument("--disk-block-gb", type=float, default=None, help="Override disk guard block threshold in GB")
-    p_sniper.add_argument("--ignore-disk-guard", action="store_true", default=False, help="Downgrade disk guard block to a warning and proceed")
-    p_sniper.set_defaults(func=cmd_launch_one, sniper=True, allow_l0_model=False)
-
-    p_status = sub.add_parser("status", allow_abbrev=False)
-    p_status.add_argument("--manifest", "--registry-json", dest="manifest", action=_ManifestCompatAction, default="", help="Optional manifest/registry JSON path (repeatable; omit to scan shifts_dir)")
-    p_status.add_argument("--all-active", action="store_true", help="Include all active shift cards (including standalone launch-sniper chats)")
-    p_status.add_argument("--tree", action="store_true", help="Render hierarchical parent-child depth tree (L0 -> L1 -> L2 -> L3); compact ASCII by default, JSON with --json")
-    p_status.add_argument("--ascii", action="store_true", help="Force compact 1-line-per-node ASCII tree output when used with --tree")
-    p_status.add_argument("--json", action="store_true", help="Emit full JSON tree when used with --tree (default flat status is always JSON)")
-    p_status.add_argument("--summary", action="store_true", help="Emit compact JSON summary counts (<2KB) with by_level and elapsed_ms")
-    p_status.add_argument("--format", choices=("json", "table"), default="json", help="Output format for flat status (json default, or compact aligned table)")
-    p_status.add_argument("--shifts-dir", default="", help="Override shifts index directory for --tree / bare status lookup")
-    p_status.add_argument("--repo-root", default="", help="Workspace root hint for --tree / bare status shift card lookup")
-    p_status.add_argument("--max-age-hours", type=float, default=24.0, help="Skip cards older than this many hours in active-only --tree mode (0 disables age filtering)")
-    p_status.add_argument("--include-retired", action="store_true", help="Include retired/archived shift cards in output")
-    p_status.add_argument("--only-active", "--active-only", dest="only_active", action="store_true", help="Hide retired/archived entries in both JSON and table status modes")
-    p_status.add_argument("--all", action="store_true", help="Show full history (retired, [SHIFT-ENDED], and stale-age cards)")
-    p_status.set_defaults(func=cmd_status)
-
-    p_prune = sub.add_parser("prune-cards", allow_abbrev=False, help="Backfill retired=true and active=false on archived or [SHIFT-ENDED] shift cards")
-    p_prune.add_argument("--shifts-dir", default="", help="Override shifts index directory")
-    p_prune.add_argument("--repo-root", default="", help="Workspace root hint for shift card lookup")
-    p_prune.add_argument("--dry-run", action="store_true", help="Report cards that would be updated without modifying them")
-    p_prune.add_argument("--json", action="store_true", help="No-op compat flag; stdout is always JSON")
-    p_prune.set_defaults(func=cmd_prune_cards)
-
-    p_watch = sub.add_parser("watch", allow_abbrev=False)
-    org_bus_supervisor.add_watch_cli_args(p_watch)
-    p_watch.add_argument("--parent-cid", "--parent-id", dest="parent_cid", default="", help="Watch all active children of a parent conversation ID without a manifest")
-    p_watch.add_argument("--timeout", "--timeout-sec", "--timeout-s", dest="max_wait", type=float, default=argparse.SUPPRESS, help="Alias for --max-wait")
-    p_watch.add_argument("--restore", action="store_true", help="Restore persisted watches from supervisor state")
-    p_watch.add_argument("--no-jev", action="store_true", help="Disable Jev System-1 scoring in stigmergic bridge")
-    p_watch.set_defaults(func=cmd_watch)
-
-    p_retire = sub.add_parser("retire", allow_abbrev=False)
-    p_retire.add_argument("--conversation-id", "--cid", dest="conversation_id", default="")
-    p_retire.add_argument("--slot", default="", help="Resolve conversation_id from shift cards or manifest by slot name")
-    p_retire.add_argument("--all-completed", action="store_true", help="Retire/archive all non-retired cards with valid DONE sentinel or [SHIFT-ENDED] title")
-    p_retire.add_argument("--archive", dest="archive", action="store_true")
-    p_retire.add_argument("--no-archive", dest="archive", action="store_false")
-    p_retire.add_argument("--recursive", dest="recursive", action="store_true")
-    p_retire.add_argument("--no-recursive", dest="recursive", action="store_false")
-    p_retire.add_argument("--prefix", default="[SHIFT-ENDED]")
-    p_retire.add_argument("--repo-root", default="", help="Optional repository root hint for locating shift cards")
-    p_retire.add_argument("--shifts-dir", default="", help="Optional override shifts index directory")
-    p_retire.add_argument("--manifest", default="", help="Optional manifest JSON path for locating linked shift cards or batch-retiring lanes")
-    p_retire.add_argument("--dry-run", action="store_true", help="Report planned retirements without mutating/archiving")
-    p_retire.add_argument("--budget-reservation-id", default="", help="Optional BudgetLedger reservation ID to settle on retire")
-    p_retire.add_argument("--actual-usd", type=float, default=None, help="Optional actual USD spend to commit on retire")
-    p_retire.add_argument("--rollback-budget", action="store_true", help="Roll back the budget reservation instead of committing")
-    p_retire.add_argument("--ops-dir", default="", help="Optional .ops runtime directory for BudgetLedger resolution")
-    p_retire.add_argument("--no-jev", action="store_true", help="Disable Jev System-1 scoring in stigmergic bridge")
-    p_retire.set_defaults(func=cmd_retire, archive=True, recursive=None)
-
-    p_rotate = sub.add_parser(
-        "rotate",
-        allow_abbrev=False,
-        help="Atomically rotate from an old coordinator CID with handoff artifacts and bottom-up retirement",
-    )
-    p_rotate.add_argument("--from-cid", required=True)
-    p_rotate.add_argument("--handoff-dir", required=True)
-    p_rotate.add_argument("--trigger", required=True, choices=["yellow", "red", "phase_boundary"])
-    p_rotate.add_argument("--new-cid", "--new-conversation-id", dest="new_cid", default="")
-    p_rotate.add_argument("--exclude-cid", action="append", default=[])
-    p_rotate.add_argument("--shifts-dir", default="")
-    p_rotate.add_argument("--repo-root", default="")
-    p_rotate.add_argument("--manifest", default="")
-    p_rotate.add_argument("--registry-json", default="")
-    p_rotate.add_argument("--project-id", default="")
-    p_rotate.add_argument("--level", default="L0")
-    p_rotate.add_argument("--role", default="")
-    p_rotate.add_argument("--model", default="")
-    p_rotate.add_argument("--prefix", default="[SHIFT-ENDED]")
-    p_rotate.add_argument("--archive", dest="archive", action="store_true")
-    p_rotate.add_argument("--no-archive", dest="archive", action="store_false")
-    p_rotate.add_argument("--recursive", dest="recursive", action="store_true")
-    p_rotate.add_argument("--no-recursive", dest="recursive", action="store_false")
-    p_rotate.add_argument("--dry-run", action="store_true")
-    p_rotate.set_defaults(func=cmd_rotate, archive=True, recursive=True)
-
-    p_rebind = sub.add_parser("rebind", allow_abbrev=False, help="Atomically rebind active child conversations and shift cards to a new parent CID")
-    p_rebind.add_argument("--manifest", "--registry-json", dest="manifest", action=_ManifestCompatAction, default="")
-    p_rebind.add_argument("--all-active", action="store_true", help="Include all active shift cards (including standalone launch-sniper chats)")
-    p_rebind.add_argument("--parent-cid", "--parent-id", dest="parent_cid", default="")
-    p_rebind.add_argument("--from-parent", default="", help="Old parent CID whose live active children should be discovered and rebound")
-    p_rebind.add_argument("--to-parent", default="", help="New parent CID (takes precedence over --parent-cid)")
-    p_rebind.add_argument("--out-manifest", default="", help="Write a clean ready-to-watch manifest JSON containing surviving live children")
-    p_rebind.add_argument("--dry-run", action="store_true")
-    p_rebind.add_argument("--no-notify", action="store_true")
-    p_rebind.add_argument("--only-live", action="store_true", help="Query ConversationService and exclude non-live conversations")
-    p_rebind.add_argument("--include-done-active", action="store_true", help="Do not skip cards solely for done_sentinel if ConversationService shows the conversation is still active")
-    p_rebind.add_argument("--exclude", action="append", default=[], help="Conversation ID to exclude from rebind (repeatable)")
-    p_rebind.add_argument("--shifts-dir", default="")
-    p_rebind.add_argument("--repo-root", default="")
-    p_rebind.add_argument("--slot", default="")
-    p_rebind.add_argument("--json", action="store_true", help="No-op compat flag; stdout is always JSON")
-    p_rebind.set_defaults(func=cmd_rebind)
+    prev_org_bus_mod = set_org_bus_module(sys.modules.get(__name__))
+    register_all_bus_commands(sub, org_bus_mod=sys.modules.get(__name__))
 
     p_send = sub.add_parser("send", allow_abbrev=False, help="Send a direct message to an active conversation")
     p_send.add_argument("cid_pos", nargs="?", default="", help="Target conversation ID")
@@ -9407,66 +9280,6 @@ def main() -> int:
     p_bclear.add_argument("--blackboard-dir", default="")
     p_bclear.set_defaults(func=cmd_board_clear)
 
-    p_awt = sub.add_parser("audit-worktrees", allow_abbrev=False)
-    p_awt.add_argument("--repo-root", default="")
-    p_awt.add_argument("--apply", action="store_true", help="Remove stale existing worktrees via `git worktree remove` (never --force or rm -rf)")
-    p_awt.add_argument("--prune", action="store_true", help="Run `git worktree prune` after audit/apply")
-    p_awt.add_argument("--manifest", default="")
-    p_awt.add_argument("--json", action="store_true")
-    p_awt.set_defaults(func=cmd_audit_worktrees)
-
-    p_cw = sub.add_parser("close-wave", allow_abbrev=False)
-    p_cw.add_argument("--wave", required=True)
-    p_cw.add_argument("--manifest", default="")
-    p_cw.add_argument("--repo-root", default="")
-    p_cw.add_argument("--shifts-dir", default="", help="Optional override shifts index directory")
-    p_cw.add_argument("--ops-dir", default="")
-    p_cw.add_argument("--current-md", default="")
-    p_cw.add_argument("--handoff-out", default="")
-    p_cw.add_argument("--intent", default="")
-    p_cw.add_argument("--next-move", action="append", default=[])
-    p_cw.add_argument("--no-retire", action="store_true")
-    p_cw.add_argument("--dry-run", action="store_true")
-    p_cw.add_argument("--archive", dest="archive", action="store_true")
-    p_cw.add_argument("--no-archive", dest="archive", action="store_false")
-    p_cw.add_argument("--recursive", dest="recursive", action="store_true")
-    p_cw.add_argument("--no-recursive", dest="recursive", action="store_false")
-    _add_telemetry_cli_args(p_cw)
-    p_cw.set_defaults(func=cmd_close_wave, archive=True, recursive=True)
-
-    p_rs = sub.add_parser("rotate-shift", allow_abbrev=False)
-    p_rs.add_argument("--shift-id", required=True)
-    p_rs.add_argument("--role-level", choices=["L0", "L1", "L2", "L3"], default="L0")
-    p_rs.add_argument("--conversation-id", default="")
-    p_rs.add_argument("--new-conversation-id", default="")
-    p_rs.add_argument("--parent-cid", default="")
-    p_rs.add_argument("--trigger-level", choices=sorted(VALID_TRIGGER_LEVELS), default="yellow")
-    p_rs.add_argument("--trigger-reason", action="append", default=[])
-    p_rs.add_argument("--intent", default="")
-    p_rs.add_argument("--next-move", action="append", default=[])
-    p_rs.add_argument("--manifest", default="")
-    p_rs.add_argument("--repo-root", default="")
-    p_rs.add_argument("--shifts-dir", default="", help="Optional override shifts index directory")
-    p_rs.add_argument("--ops-dir", default="")
-    p_rs.add_argument("--current-md", default="")
-    p_rs.add_argument("--handoff-out", default="")
-    p_rs.add_argument("--no-retire", action="store_true")
-    p_rs.add_argument("--auto-archive", action="store_true", help="Non-recursively retire & archive the previous shift conversation_id after rotation succeeds")
-    p_rs.add_argument("--dry-run", action="store_true")
-    p_rs.add_argument("--archive", dest="archive", action="store_true")
-    p_rs.add_argument("--no-archive", dest="archive", action="store_false")
-    p_rs.add_argument("--recursive", dest="recursive", action="store_true")
-    p_rs.add_argument("--no-recursive", dest="recursive", action="store_false")
-    p_rs.add_argument("--blind-excerpt-queue", default="", help="Optional JSON queue path for emitting a redacted blind excerpt packet on rotation")
-    p_rs.add_argument("--rollup-dir", default="", help="Optional override directory for O(1) memory rollup storage")
-    _add_telemetry_cli_args(p_rs)
-    p_rs.set_defaults(func=cmd_rotate_shift, archive=None, recursive=None)
-
-    p_metrics = sub.add_parser("metrics", allow_abbrev=False, help="Emit JSON control-plane metrics for BudgetLedger and CircuitRegistry")
-    p_metrics.add_argument("--scope-key", default="org_bus", help="BudgetLedger scope_key to snapshot")
-    p_metrics.add_argument("--ops-dir", default="", help="Optional .ops runtime directory for BudgetLedger resolution")
-    p_metrics.set_defaults(func=cmd_metrics)
-
     p_be = sub.add_parser("blind-excerpt", allow_abbrev=False, help="Redact and enqueue a blind excerpt review packet")
     p_be.add_argument("--text", default="", help="Raw excerpt text to redact and enqueue")
     p_be.add_argument("--file", default="", help="Optional file path whose text will be redacted and enqueued")
@@ -9477,7 +9290,7 @@ def main() -> int:
     p_be.set_defaults(func=cmd_blind_excerpt)
 
     args = ap.parse_args()
-    if getattr(args, "func", None) is cmd_watch:
+    if getattr(args, "cmd", None) == "watch" or getattr(args, "func", None) is cmd_watch:
         has_m = bool(getattr(args, "manifest", None))
         has_r = bool(getattr(args, "registry_json", None))
         if has_m and has_r:
@@ -9508,6 +9321,8 @@ def main() -> int:
             flush=True,
         )
         return int(getattr(exc, "exit_code", 2) or 2)
+    finally:
+        set_org_bus_module(prev_org_bus_mod)
 
 
 if __name__ == "__main__":

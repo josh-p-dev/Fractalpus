@@ -37,11 +37,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     repo_dir = Path(args.repo).expanduser().resolve() if getattr(args, "repo", None) else Path.cwd().resolve()
     plugins_dir = Path(args.plugins_dir).expanduser().resolve() if getattr(args, "plugins_dir", None) else None
+    strict_mode = bool(getattr(args, "strict", False))
     if bool(getattr(args, "dry_run", False)):
         report = doctor_mod.run_doctor(
             repo_dir,
             fix=bool(getattr(args, "fix", False)),
             dry_run=True,
+            strict=strict_mode,
             plugins_dir=plugins_dir,
         )
         out_path = getattr(args, "out", "") or ""
@@ -55,13 +57,34 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     cli = get_cli_module()
     resolved_plugins_dir = plugins_dir if plugins_dir is not None else cli._default_plugins_parent_dir()
     fix_mode = bool(getattr(args, "fix", False))
-    v3_report = doctor_mod.run_doctor(
-        repo_dir,
-        fix=fix_mode,
-        dry_run=False,
-        plugins_dir=resolved_plugins_dir,
-    )
-    result = cli._run_doctor_checks(repo_dir=repo_dir, plugins_dir=resolved_plugins_dir)
+    if not fix_mode:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_v3 = pool.submit(
+                doctor_mod.run_doctor,
+                repo_dir,
+                fix=False,
+                dry_run=False,
+                strict=strict_mode,
+                plugins_dir=resolved_plugins_dir,
+            )
+            f_leg = pool.submit(
+                cli._run_doctor_checks,
+                repo_dir=repo_dir,
+                plugins_dir=resolved_plugins_dir,
+            )
+            v3_report = f_v3.result()
+            result = f_leg.result()
+    else:
+        v3_report = doctor_mod.run_doctor(
+            repo_dir,
+            fix=True,
+            dry_run=False,
+            strict=strict_mode,
+            plugins_dir=resolved_plugins_dir,
+        )
+        result = cli._run_doctor_checks(repo_dir=repo_dir, plugins_dir=resolved_plugins_dir)
     checks = list(result.get("checks") or [])
     existing_names = {c.get("name") for c in checks if isinstance(c, dict)}
     suppressed_v2: set[str] = set()
@@ -88,7 +111,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             }
         )
     result["checks"] = checks
-    result["ok"] = all(str(c.get("status", "")).upper() != "FAIL" for c in checks if isinstance(c, dict))
+    has_fail = any(str(c.get("status", "")).upper() == "FAIL" for c in checks if isinstance(c, dict))
+    has_warn = any(str(c.get("status", "")).upper() == "WARN" for c in checks if isinstance(c, dict))
+    result["ok"] = (not has_fail) and (not (strict_mode and has_warn))
     out_path = getattr(args, "out", "") or ""
     if getattr(args, "json", False):
         text = json.dumps(result, indent=2)
@@ -116,6 +141,7 @@ def register_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPars
     p_doctor.add_argument("--plugins-dir", help="Plugins parent directory (defaults to ~/.gemini/config/plugins).")
     p_doctor.add_argument("--fix", action="store_true", help="Auto-fix lockfile version drift and orphaned staging dirs.")
     p_doctor.add_argument("--dry-run", action="store_true", help="Preview --fix actions without writing to disk.")
+    p_doctor.add_argument("--strict", action="store_true", help="Treat warnings as non-zero exit (exit=1).")
     p_doctor.add_argument("--json", action="store_true", help="Output JSON.")
     p_doctor.add_argument("--out", default="", help="Optional output file path (written as UTF-8 without BOM).")
     p_doctor.set_defaults(func=cmd_doctor)

@@ -575,3 +575,39 @@ def test_single_class_monolith_splits_into_disjoint_method_cells(tmp_path: Path)
     seen = [sym for cell in cells for sym in cell["symbols"]]
     assert len(seen) == len(set(seen))
     assert set(seen) == {f"MegaService.{m}" for m in method_names}
+
+
+def test_scan_and_plan_share_method_group_split_for_single_class_monolith(tmp_path: Path) -> None:
+    """Issue #2071: architect scan --json and plan --json emit identical disjoint method-group cells."""
+    repo = tmp_path / "monolith_router_repo"
+    app = repo / "app"
+    app.mkdir(parents=True)
+
+    lines = ['"""630-LOC single-class monolith router."""', "", "class MonolithRouter:"]
+    method_names = [f"_handle_op_{i}" for i in range(9)]
+    for name in method_names:
+        lines.extend([f"    def {name}(self, payload):", "        result = dict(payload)"])
+        for k in range(66):
+            lines.append(f"        # handler logic line {k} for {name}")
+        lines.extend(["        return result", ""])
+    (app / "monolith_router.py").write_text("\n".join(lines), encoding="utf-8")
+
+    scan_proc = _run_fractalpus_cli(REPO_ROOT, "architect", "scan", "--repo", str(repo), "--json")
+    assert scan_proc.returncode == 0, scan_proc.stderr
+    scan_report = json.loads(scan_proc.stdout)
+    lock = next(l for l in scan_report["top_locks"] if l["path"] == "app/monolith_router.py")
+    scan_cells = lock["recommendation"]["suggested_cells"]
+
+    plan_proc = _run_fractalpus_cli(
+        REPO_ROOT, "architect", "plan", "app/monolith_router.py", "--repo", str(repo), "--json"
+    )
+    assert plan_proc.returncode == 0, plan_proc.stderr
+    plan_report = json.loads(plan_proc.stdout)
+    plan_cells = plan_report["cells"]
+
+    assert len(plan_cells) == 3
+    assert len(scan_cells) == len(plan_cells)
+    assert [c["cell_name"] for c in scan_cells] == [c["cell_name"] for c in plan_cells]
+    assert [c["symbols"] for c in scan_cells] == [c["symbols"] for c in plan_cells]
+    assert [c["est_lines"] for c in scan_cells] == [c["est_lines"] for c in plan_cells]
+

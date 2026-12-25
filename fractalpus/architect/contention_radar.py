@@ -500,35 +500,61 @@ def _collect_git_churn(
     return True, commits_analyzed, touches, partners
 
 
-def _build_recommendation(rel_path: str, symbols: list[dict[str, Any]], total_lines: int) -> dict[str, Any]:
+def _build_recommendation(
+    rel_path: str,
+    symbols: list[dict[str, Any]],
+    total_lines: int,
+    *,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
     parent = posixpath.dirname(rel_path)
     stem = posixpath.splitext(posixpath.basename(rel_path))[0]
     cells_dir = posixpath.join(parent, f"{stem}_cells") if parent else f"{stem}_cells"
 
     suggested_cells: list[dict[str, Any]] = []
-    if symbols:
-        chunk_size = max(1, math.ceil(len(symbols) / MAX_CELLS))
-        for idx in range(0, len(symbols), chunk_size):
-            chunk = symbols[idx : idx + chunk_size]
-            cell_idx = (idx // chunk_size) + 1
-            first_name = chunk[0]["name"].lower().lstrip("_") or f"group{cell_idx}"
-            cell_name = f"{first_name}_cell"
-            est_lines = sum(max(1, s["end_line"] - s["start_line"] + 1) for s in chunk)
+    if repo_root is not None:
+        try:
+            from .strangler_planner import plan_strangler_split
+
+            plan = plan_strangler_split(rel_path, repo_path=repo_root)
+            cells_dir = str(plan.get("cells_dir") or cells_dir)
+            for cell in plan.get("cells") or []:
+                suggested_cells.append(
+                    {
+                        "cell_name": cell["cell_name"],
+                        "symbols": list(cell.get("symbols") or []),
+                        "est_lines": int(cell.get("est_lines", 0)),
+                        "start_line": int(cell.get("start_line", 1)),
+                        "end_line": int(cell.get("end_line", 1)),
+                    }
+                )
+        except (OSError, ValueError, FileNotFoundError):
+            suggested_cells = []
+
+    if not suggested_cells:
+        if symbols:
+            chunk_size = max(1, math.ceil(len(symbols) / MAX_CELLS))
+            for idx in range(0, len(symbols), chunk_size):
+                chunk = symbols[idx : idx + chunk_size]
+                cell_idx = (idx // chunk_size) + 1
+                first_name = chunk[0]["name"].lower().lstrip("_") or f"group{cell_idx}"
+                cell_name = f"{first_name}_cell"
+                est_lines = sum(max(1, s["end_line"] - s["start_line"] + 1) for s in chunk)
+                suggested_cells.append(
+                    {
+                        "cell_name": cell_name,
+                        "symbols": [s["name"] for s in chunk],
+                        "est_lines": est_lines,
+                    }
+                )
+        else:
             suggested_cells.append(
                 {
-                    "cell_name": cell_name,
-                    "symbols": [s["name"] for s in chunk],
-                    "est_lines": est_lines,
+                    "cell_name": "core_cell",
+                    "symbols": [],
+                    "est_lines": total_lines,
                 }
             )
-    else:
-        suggested_cells.append(
-            {
-                "cell_name": "core_cell",
-                "symbols": [],
-                "est_lines": total_lines,
-            }
-        )
 
     return {
         "strategy": "strangler_fig_cells",
@@ -689,7 +715,10 @@ def scan_contention(
     top_locks = records[: max(0, top_n)]
     for rec in top_locks:
         rec["recommendation"] = _build_recommendation(
-            rec["path"], full_symbols_by_path.get(rec["path"], rec["symbols"]), rec["lines"]
+            rec["path"],
+            full_symbols_by_path.get(rec["path"], rec["symbols"]),
+            rec["lines"],
+            repo_root=root,
         )
 
     if top_locks:

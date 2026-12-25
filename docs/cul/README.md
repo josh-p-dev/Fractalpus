@@ -2,10 +2,15 @@
 
 Offline visualization and verification tooling for **Cross-Agent Transfer (`cul`)** traces using the `trace-v1` and `predict-v1` wire contracts.
 
-## MAX CUL v3 Runtime Summary
+## MAX CUL v4 Runtime Summary (`v3.6.0` — Project Ghost Hands)
 
 The Python CUL control plane (`fractalpus/cul/`) provides:
-- **Visual QA & Vision Pyramid:** `jev_vision_pyramid.py`, `visual_pr_gate.py`, `ab_diff_runner.py`, and `counterfactual_harness.py` (with `W23D_CUL_VISUAL_PR_GATE.md` and `CUL_COUNTERFACTUAL_GAUNTLET.md`).
+- **Prebuilt Zero-Rust Windows Release Assets:** `binary_installer.py` downloads `cul_cli.exe` / `culd.exe` from allowlisted GitHub HTTPS release endpoints, verifies SHA-256 checksums before extraction, and installs atomically via `os.replace` — no local Rust toolchain required.
+- **3-Tier Desktop Matrix & Real Chrome Swarm Bridge:** `desktop_matrix.py` (isolated Win32 `HDESK`, Watchable Virtual Desktops `2..N`, preemptible Foreground Co-Pilot) + `real_browser_bridge.py` / `cdp_channel.py` (loopback `127.0.0.1:9222`, dynamic/unbounded tabs, user tabs untouched).
+- **Multi-App Choreographer & Procedural Cerebellum:** `choreographer.py` + `swarm_choreographer.py` (`ChoreographyGraph` DAG workflows) paired with `fractalpus/smartscripts/trajectory_cerebellum.py` and `cerebellum_compiler.py` for deterministic local replay with optional hosted `jev-1.16.0` API drift self-healing.
+- **Tier A/B Safety & Hard Privacy Rail:** `tier_policy.py` enforces autonomous reversible Tier A vs fail-closed per-surface Tier B pauses and `.ops/cul_kill_switch`. Real desktop/browser captures stay strictly local/private outside git (`.ops/`, `.ops/captures/`, `*.cul-capture.png`, `*.cul-capture.mp4` gitignored); the public repo contains approved synthetic artwork/SVGs only.
+- **Hosted-Jev Honesty:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional via `JEV_API_KEY` with deterministic offline parity). Only local deterministic tiers (UIA/DXGI/DOM/SmartScripts) run at `$0` local.
+- **Visual QA & Vision Pyramid:** `jev_vision_pyramid.py`, `visual_pr_gate.py`, `ab_diff_runner.py`, and `counterfactual_harness.py` (see [`../GHOST-HANDS-CUL.md`](../GHOST-HANDS-CUL.md) and [`../W23D_CUL_VISUAL_PR_GATE.md`](../W23D_CUL_VISUAL_PR_GATE.md)).
 - **Deterministic-First Routing & IPC:** `element_store.py`, `native_bridge.py`, `pool_scheduler.py`, `modality_router.py`, `cdp_channel.py`, and `culd_client.py`.
 - **Web RAG Scout Pipeline:** `scripts/cul_research_scout.py` -> `scripts/cul_jev_parser.py` for multi-tab CDP research and offline-safe Jev semantic compression.
 - **Preserved Static Offline Lab:** `docs/cul/Fractalpus-CUL-Lab.html` runs strictly offline under a zero-network CSP (`default-src 'none'; connect-src 'none'`). No background server or live daemon is required.

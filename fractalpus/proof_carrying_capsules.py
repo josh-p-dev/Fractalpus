@@ -15,9 +15,10 @@ import hashlib
 import hmac
 import json
 import math
+import secrets
 import time
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
 
@@ -812,3 +813,571 @@ class CapsuleLedger:
             for cid, rec_dict in data.get("receipts", {}).items():
                 self._receipts[cid] = CapsuleVerificationReceipt(**rec_dict)
             self._revoked.update(str(cid) for cid in data.get("revoked", ()))
+
+
+# ---------------------------------------------------------------------------
+# Eval Receipt Attestation (EvaluatorManifest + EvalReceiptCapsule + ReplayGuard)
+# ---------------------------------------------------------------------------
+
+EVAL_RECEIPT_SCHEMA_VERSION = "1.0"
+_EVAL_RECEIPT_ALLOWED_KEYS = frozenset(
+    {
+        "schema_version",
+        "capsule_id",
+        "receipt_kind",
+        "manifest_digest",
+        "evaluator_id",
+        "evaluator_version",
+        "nonce",
+        "issued_utc",
+        "expires_utc",
+        "payload_digest_sha256",
+        "receipt_payload",
+        "signature",
+    }
+)
+
+
+def _normalize_signing_key(signing_key: bytes | str | None) -> bytes:
+    if signing_key is None:
+        return b""
+    if isinstance(signing_key, str):
+        return signing_key.encode("utf-8")
+    if isinstance(signing_key, (bytes, bytearray)):
+        return bytes(signing_key)
+    raise TypeError("signing_key must be bytes or str")
+
+
+def _extract_receipt_payload(receipt_payload: Any) -> dict[str, Any]:
+    if isinstance(receipt_payload, Mapping):
+        return dict(receipt_payload)
+    to_dict = getattr(receipt_payload, "to_dict", None)
+    if callable(to_dict):
+        res = to_dict()
+        if isinstance(res, Mapping):
+            return dict(res)
+    raise TypeError("receipt_payload must be a mapping or expose a .to_dict() method")
+
+
+@dataclass(frozen=True)
+class EvaluatorManifest:
+    """Immutable manifest binding evaluator identity, code digest, policy digest, and allowed receipt kinds."""
+
+    evaluator_id: str
+    evaluator_version: str
+    code_digest_sha256: str
+    allowed_receipt_kinds: tuple[str, ...]
+    policy_digest_sha256: str
+
+    def canonical_dict(self) -> dict[str, Any]:
+        return {
+            "evaluator_id": str(self.evaluator_id),
+            "evaluator_version": str(self.evaluator_version),
+            "code_digest_sha256": str(self.code_digest_sha256),
+            "allowed_receipt_kinds": [str(k) for k in self.allowed_receipt_kinds],
+            "policy_digest_sha256": str(self.policy_digest_sha256),
+        }
+
+    @property
+    def manifest_digest(self) -> str:
+        digest = hashlib.sha256(_canonical_json_bytes(self.canonical_dict())).hexdigest()
+        return f"sha256:{digest}"
+
+    def to_dict(self) -> dict[str, Any]:
+        data = self.canonical_dict()
+        data["manifest_digest"] = self.manifest_digest
+        return data
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> EvaluatorManifest:
+        if not isinstance(data, Mapping):
+            raise ValueError("manifest data must be a mapping")
+        return cls(
+            evaluator_id=str(data["evaluator_id"]),
+            evaluator_version=str(data["evaluator_version"]),
+            code_digest_sha256=str(data["code_digest_sha256"]),
+            allowed_receipt_kinds=tuple(str(k) for k in data.get("allowed_receipt_kinds", ())),
+            policy_digest_sha256=str(data["policy_digest_sha256"]),
+        )
+
+
+@dataclass(frozen=True)
+class EvalReceiptVerificationResult:
+    """Fail-closed verification outcome for an ``EvalReceiptCapsule``."""
+
+    valid: bool
+    reason_code: str
+    detail: str
+    capsule_id: str
+    manifest_digest: str
+    receipt_kind: str
+    nonce: str
+    verified_utc: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "valid": bool(self.valid),
+            "reason_code": self.reason_code,
+            "detail": self.detail,
+            "capsule_id": self.capsule_id,
+            "manifest_digest": self.manifest_digest,
+            "receipt_kind": self.receipt_kind,
+            "nonce": self.nonce,
+            "verified_utc": self.verified_utc,
+        }
+
+
+class ReceiptReplayGuard:
+    """Fail-closed replay guard tracking seen nonces and capsule IDs."""
+
+    def __init__(
+        self,
+        seen_nonces: Iterable[str] = (),
+        seen_capsule_ids: Iterable[str] = (),
+    ) -> None:
+        self._seen_nonces: set[str] = {str(n) for n in seen_nonces if str(n)}
+        self._seen_capsule_ids: set[str] = {str(c) for c in seen_capsule_ids if str(c)}
+
+    def has_seen(self, nonce: str, capsule_id: str) -> bool:
+        return str(nonce) in self._seen_nonces or str(capsule_id) in self._seen_capsule_ids
+
+    def record(self, nonce: str, capsule_id: str) -> None:
+        if nonce:
+            self._seen_nonces.add(str(nonce))
+        if capsule_id:
+            self._seen_capsule_ids.add(str(capsule_id))
+
+    def check_and_record(self, nonce: str, capsule_id: str) -> bool:
+        if self.has_seen(nonce, capsule_id):
+            return False
+        self.record(nonce, capsule_id)
+        return True
+
+    @property
+    def seen_nonces(self) -> frozenset[str]:
+        return frozenset(self._seen_nonces)
+
+    @property
+    def seen_capsule_ids(self) -> frozenset[str]:
+        return frozenset(self._seen_capsule_ids)
+
+
+@dataclass(frozen=True)
+class EvalReceiptCapsule:
+    """Cryptographically attested eval receipt bound to an ``EvaluatorManifest`` and nonce."""
+
+    schema_version: str
+    capsule_id: str
+    receipt_kind: str
+    manifest_digest: str
+    evaluator_id: str
+    evaluator_version: str
+    nonce: str
+    issued_utc: str
+    expires_utc: str
+    payload_digest_sha256: str
+    receipt_payload: dict[str, Any]
+    signature: dict[str, Any] | None = None
+
+    def canonical_body(self) -> dict[str, Any]:
+        return {
+            "schema_version": str(self.schema_version),
+            "receipt_kind": str(self.receipt_kind),
+            "manifest_digest": str(self.manifest_digest),
+            "evaluator_id": str(self.evaluator_id),
+            "evaluator_version": str(self.evaluator_version),
+            "nonce": str(self.nonce),
+            "issued_utc": str(self.issued_utc),
+            "expires_utc": str(self.expires_utc),
+            "payload_digest_sha256": str(self.payload_digest_sha256),
+            "receipt_payload": dict(self.receipt_payload),
+        }
+
+    def signing_bytes(self) -> bytes:
+        payload = self.canonical_body()
+        payload["capsule_id"] = str(self.capsule_id)
+        return _canonical_json_bytes(payload)
+
+    def to_dict(self) -> dict[str, Any]:
+        data = self.canonical_body()
+        data["capsule_id"] = str(self.capsule_id)
+        data["signature"] = dict(self.signature) if self.signature is not None else None
+        return data
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> EvalReceiptCapsule:
+        if not isinstance(data, Mapping):
+            raise ValueError("eval receipt capsule must be a mapping")
+        extra_keys = set(data.keys()) - _EVAL_RECEIPT_ALLOWED_KEYS
+        if extra_keys:
+            raise ValueError(f"unexpected fields in eval receipt capsule: {sorted(extra_keys)}")
+        sig_raw = data.get("signature")
+        sig = dict(sig_raw) if isinstance(sig_raw, Mapping) else None
+        payload_raw = data.get("receipt_payload")
+        if not isinstance(payload_raw, Mapping):
+            raise ValueError("receipt_payload must be a mapping")
+        return cls(
+            schema_version=str(data.get("schema_version", EVAL_RECEIPT_SCHEMA_VERSION)),
+            capsule_id=str(data["capsule_id"]),
+            receipt_kind=str(data["receipt_kind"]),
+            manifest_digest=str(data["manifest_digest"]),
+            evaluator_id=str(data["evaluator_id"]),
+            evaluator_version=str(data["evaluator_version"]),
+            nonce=str(data["nonce"]),
+            issued_utc=str(data["issued_utc"]),
+            expires_utc=str(data["expires_utc"]),
+            payload_digest_sha256=str(data["payload_digest_sha256"]),
+            receipt_payload=dict(payload_raw),
+            signature=sig,
+        )
+
+
+def attest_eval_receipt(
+    receipt_payload: Any,
+    manifest: EvaluatorManifest,
+    signing_key: bytes | str,
+    *,
+    nonce: str | None = None,
+    receipt_kind: str = "release_run",
+    ttl_seconds: int = 3600,
+    issued_utc: str | None = None,
+    algorithm: str = "hmac-sha256",
+    key_id: str = "default",
+    ed25519_signer: Callable[[bytes], bytes] | None = None,
+) -> EvalReceiptCapsule:
+    """Sign and bind an evaluation receipt to an ``EvaluatorManifest``, nonce, and TTL."""
+    if not isinstance(manifest, EvaluatorManifest):
+        raise TypeError("manifest must be an EvaluatorManifest")
+    if receipt_kind not in manifest.allowed_receipt_kinds:
+        raise ValueError(f"receipt_kind {receipt_kind!r} not allowed by manifest")
+    if int(ttl_seconds) <= 0:
+        raise ValueError("ttl_seconds must be positive")
+
+    payload_dict = _extract_receipt_payload(receipt_payload)
+    active_nonce = nonce if nonce is not None else secrets.token_hex(16)
+    if not str(active_nonce).strip():
+        raise ValueError("nonce must be non-empty")
+
+    issued_ts = issued_utc or _utc_now_iso()
+    issued_dt = _parse_iso_utc(issued_ts)
+    expires_dt = issued_dt + timedelta(seconds=int(ttl_seconds))
+    expires_ts = expires_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    payload_digest = f"sha256:{hashlib.sha256(_canonical_json_bytes(payload_dict)).hexdigest()}"
+
+    draft = EvalReceiptCapsule(
+        schema_version=EVAL_RECEIPT_SCHEMA_VERSION,
+        capsule_id="",
+        receipt_kind=str(receipt_kind),
+        manifest_digest=manifest.manifest_digest,
+        evaluator_id=manifest.evaluator_id,
+        evaluator_version=manifest.evaluator_version,
+        nonce=str(active_nonce),
+        issued_utc=issued_ts,
+        expires_utc=expires_ts,
+        payload_digest_sha256=payload_digest,
+        receipt_payload=payload_dict,
+        signature=None,
+    )
+    capsule_id = _canonical_capsule_id(draft.canonical_body())
+    bound = replace(draft, capsule_id=capsule_id)
+
+    alg = str(algorithm).strip().lower()
+    if alg == "hmac-sha256":
+        raw_key = _normalize_signing_key(signing_key)
+        if not raw_key:
+            raise ValueError("signing_key must be non-empty for hmac-sha256")
+        sig_hex = hmac.new(raw_key, bound.signing_bytes(), hashlib.sha256).hexdigest()
+    elif alg == "ed25519-envelope":
+        if not callable(ed25519_signer):
+            raise ValueError("ed25519_signer callable is required for ed25519-envelope")
+        sig_hex = bytes(ed25519_signer(bound.signing_bytes())).hex()
+    else:
+        raise ValueError(f"unsupported algorithm: {algorithm}")
+
+    return replace(
+        bound,
+        signature={
+            "algorithm": alg,
+            "key_id": str(key_id),
+            "sig_hex": sig_hex,
+        },
+    )
+
+
+def verify_eval_receipt_capsule(
+    capsule: EvalReceiptCapsule | Mapping[str, Any],
+    expected_manifest: EvaluatorManifest | None,
+    signing_key: bytes | str | None,
+    *,
+    seen_nonces: ReceiptReplayGuard | set[str] | None = None,
+    now_utc: str | None = None,
+    max_clock_skew_seconds: int = 60,
+    ed25519_verifier: Callable[[bytes, bytes], bool] | None = None,
+) -> EvalReceiptVerificationResult:
+    """Fail-closed verification of an ``EvalReceiptCapsule`` against its expected manifest and replay guard."""
+    verified_ts = now_utc or _utc_now_iso()
+
+    def _fail(
+        reason_code: str,
+        detail: str,
+        *,
+        capsule_id: str = "",
+        manifest_digest: str = "",
+        receipt_kind: str = "",
+        nonce: str = "",
+    ) -> EvalReceiptVerificationResult:
+        return EvalReceiptVerificationResult(
+            valid=False,
+            reason_code=reason_code,
+            detail=detail,
+            capsule_id=capsule_id,
+            manifest_digest=manifest_digest,
+            receipt_kind=receipt_kind,
+            nonce=nonce,
+            verified_utc=verified_ts,
+        )
+
+    if not isinstance(expected_manifest, EvaluatorManifest):
+        return _fail("UNBOUND_MANIFEST", "expected_manifest must be an EvaluatorManifest")
+
+    try:
+        cap = (
+            capsule
+            if isinstance(capsule, EvalReceiptCapsule)
+            else EvalReceiptCapsule.from_dict(capsule)
+        )
+    except Exception as exc:
+        return _fail("MALFORMED_CAPSULE", f"malformed eval receipt capsule: {exc}")
+
+    if not cap.manifest_digest or not cap.manifest_digest.startswith("sha256:"):
+        return _fail(
+            "UNBOUND_MANIFEST",
+            "capsule is missing a valid manifest_digest",
+            capsule_id=cap.capsule_id,
+            manifest_digest=cap.manifest_digest,
+            receipt_kind=cap.receipt_kind,
+            nonce=cap.nonce,
+        )
+
+    if (
+        cap.manifest_digest != expected_manifest.manifest_digest
+        or cap.evaluator_id != expected_manifest.evaluator_id
+        or cap.evaluator_version != expected_manifest.evaluator_version
+    ):
+        return _fail(
+            "MANIFEST_MISMATCH",
+            "capsule manifest binding does not match expected_manifest",
+            capsule_id=cap.capsule_id,
+            manifest_digest=cap.manifest_digest,
+            receipt_kind=cap.receipt_kind,
+            nonce=cap.nonce,
+        )
+
+    if cap.receipt_kind not in expected_manifest.allowed_receipt_kinds:
+        return _fail(
+            "KIND_NOT_ALLOWED",
+            f"receipt_kind {cap.receipt_kind!r} is not permitted by manifest",
+            capsule_id=cap.capsule_id,
+            manifest_digest=cap.manifest_digest,
+            receipt_kind=cap.receipt_kind,
+            nonce=cap.nonce,
+        )
+
+    if not cap.nonce or not cap.nonce.strip():
+        return _fail(
+            "INVALID_NONCE",
+            "capsule nonce must be non-empty",
+            capsule_id=cap.capsule_id,
+            manifest_digest=cap.manifest_digest,
+            receipt_kind=cap.receipt_kind,
+            nonce=cap.nonce,
+        )
+
+    expected_payload_digest = (
+        f"sha256:{hashlib.sha256(_canonical_json_bytes(cap.receipt_payload)).hexdigest()}"
+    )
+    if not hmac.compare_digest(cap.payload_digest_sha256, expected_payload_digest):
+        return _fail(
+            "PAYLOAD_TAMPERED",
+            "receipt_payload digest does not match payload_digest_sha256",
+            capsule_id=cap.capsule_id,
+            manifest_digest=cap.manifest_digest,
+            receipt_kind=cap.receipt_kind,
+            nonce=cap.nonce,
+        )
+
+    expected_capsule_id = _canonical_capsule_id(cap.canonical_body())
+    if not hmac.compare_digest(cap.capsule_id, expected_capsule_id):
+        return _fail(
+            "CAPSULE_ID_MISMATCH",
+            "capsule_id does not match canonical body digest",
+            capsule_id=cap.capsule_id,
+            manifest_digest=cap.manifest_digest,
+            receipt_kind=cap.receipt_kind,
+            nonce=cap.nonce,
+        )
+
+    if not isinstance(cap.signature, Mapping):
+        return _fail(
+            "MISSING_SIGNATURE",
+            "capsule signature is missing",
+            capsule_id=cap.capsule_id,
+            manifest_digest=cap.manifest_digest,
+            receipt_kind=cap.receipt_kind,
+            nonce=cap.nonce,
+        )
+
+    alg = str(cap.signature.get("algorithm", "")).strip().lower()
+    sig_hex = str(cap.signature.get("sig_hex", "")).strip()
+    if not sig_hex:
+        return _fail(
+            "MISSING_SIGNATURE",
+            "capsule signature sig_hex is empty",
+            capsule_id=cap.capsule_id,
+            manifest_digest=cap.manifest_digest,
+            receipt_kind=cap.receipt_kind,
+            nonce=cap.nonce,
+        )
+
+    if alg == "hmac-sha256":
+        try:
+            raw_key = _normalize_signing_key(signing_key)
+        except TypeError as exc:
+            return _fail(
+                "KEY_MISSING",
+                str(exc),
+                capsule_id=cap.capsule_id,
+                manifest_digest=cap.manifest_digest,
+                receipt_kind=cap.receipt_kind,
+                nonce=cap.nonce,
+            )
+        if not raw_key:
+            return _fail(
+                "KEY_MISSING",
+                "signing_key must be non-empty",
+                capsule_id=cap.capsule_id,
+                manifest_digest=cap.manifest_digest,
+                receipt_kind=cap.receipt_kind,
+                nonce=cap.nonce,
+            )
+        expected_sig = hmac.new(raw_key, cap.signing_bytes(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected_sig, sig_hex.lower()):
+            return _fail(
+                "SIGNATURE_INVALID",
+                "HMAC-SHA256 signature verification failed",
+                capsule_id=cap.capsule_id,
+                manifest_digest=cap.manifest_digest,
+                receipt_kind=cap.receipt_kind,
+                nonce=cap.nonce,
+            )
+    elif alg == "ed25519-envelope":
+        if not callable(ed25519_verifier):
+            return _fail(
+                "SIGNATURE_INVALID",
+                "ed25519_verifier is required for ed25519-envelope capsules",
+                capsule_id=cap.capsule_id,
+                manifest_digest=cap.manifest_digest,
+                receipt_kind=cap.receipt_kind,
+                nonce=cap.nonce,
+            )
+        try:
+            sig_bytes = bytes.fromhex(sig_hex)
+            ok = bool(ed25519_verifier(cap.signing_bytes(), sig_bytes))
+        except Exception:
+            ok = False
+        if not ok:
+            return _fail(
+                "SIGNATURE_INVALID",
+                "ed25519-envelope signature verification failed",
+                capsule_id=cap.capsule_id,
+                manifest_digest=cap.manifest_digest,
+                receipt_kind=cap.receipt_kind,
+                nonce=cap.nonce,
+            )
+    else:
+        return _fail(
+            "ALGORITHM_UNSUPPORTED",
+            f"unsupported signature algorithm: {alg!r}",
+            capsule_id=cap.capsule_id,
+            manifest_digest=cap.manifest_digest,
+            receipt_kind=cap.receipt_kind,
+            nonce=cap.nonce,
+        )
+
+    try:
+        now_dt = _parse_iso_utc(verified_ts)
+        issued_dt = _parse_iso_utc(cap.issued_utc)
+        expires_dt = _parse_iso_utc(cap.expires_utc)
+    except Exception:
+        return _fail(
+            "INVALID_TIMESTAMP",
+            "capsule issued_utc or expires_utc is not a valid ISO-8601 UTC timestamp",
+            capsule_id=cap.capsule_id,
+            manifest_digest=cap.manifest_digest,
+            receipt_kind=cap.receipt_kind,
+            nonce=cap.nonce,
+        )
+
+    if expires_dt <= issued_dt:
+        return _fail(
+            "INVALID_TIMESTAMP",
+            "capsule expires_utc must be strictly after issued_utc",
+            capsule_id=cap.capsule_id,
+            manifest_digest=cap.manifest_digest,
+            receipt_kind=cap.receipt_kind,
+            nonce=cap.nonce,
+        )
+
+    if now_dt > expires_dt:
+        return _fail(
+            "EXPIRED",
+            "capsule has expired",
+            capsule_id=cap.capsule_id,
+            manifest_digest=cap.manifest_digest,
+            receipt_kind=cap.receipt_kind,
+            nonce=cap.nonce,
+        )
+
+    if issued_dt > now_dt + timedelta(seconds=int(max_clock_skew_seconds)):
+        return _fail(
+            "FUTURE_ISSUED",
+            "capsule issued_utc exceeds allowed future clock skew",
+            capsule_id=cap.capsule_id,
+            manifest_digest=cap.manifest_digest,
+            receipt_kind=cap.receipt_kind,
+            nonce=cap.nonce,
+        )
+
+    if isinstance(seen_nonces, ReceiptReplayGuard):
+        if not seen_nonces.check_and_record(cap.nonce, cap.capsule_id):
+            return _fail(
+                "REPLAY_DETECTED",
+                "nonce or capsule_id has already been verified",
+                capsule_id=cap.capsule_id,
+                manifest_digest=cap.manifest_digest,
+                receipt_kind=cap.receipt_kind,
+                nonce=cap.nonce,
+            )
+    elif isinstance(seen_nonces, set):
+        if cap.nonce in seen_nonces or cap.capsule_id in seen_nonces:
+            return _fail(
+                "REPLAY_DETECTED",
+                "nonce or capsule_id has already been seen",
+                capsule_id=cap.capsule_id,
+                manifest_digest=cap.manifest_digest,
+                receipt_kind=cap.receipt_kind,
+                nonce=cap.nonce,
+            )
+        seen_nonces.add(cap.nonce)
+
+    return EvalReceiptVerificationResult(
+        valid=True,
+        reason_code="OK",
+        detail="eval receipt capsule verified",
+        capsule_id=cap.capsule_id,
+        manifest_digest=cap.manifest_digest,
+        receipt_kind=cap.receipt_kind,
+        nonce=cap.nonce,
+        verified_utc=verified_ts,
+    )

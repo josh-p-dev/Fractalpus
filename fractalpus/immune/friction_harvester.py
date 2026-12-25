@@ -17,12 +17,13 @@ import json
 from pathlib import Path
 from typing import Any
 
+from fractalpus.immune.pipeline_core import (
+    normalize_posix_path,
+    normalize_severity,
+)
+from fractalpus.immune.rail_gate import validate_targets_immutable_rails
 from fractalpus.rsi._io import read_jsonl_safe, sha256_canonical_json
 from fractalpus.rsi.causal_memory import BiTemporalCausalGraph, CausalNode
-from fractalpus.rsi.immutable_rails import (
-    ImmutableRailViolation,
-    check_path_immutable,
-)
 
 _UNVERIFIED_MARKERS: frozenset[str] = frozenset(
     {
@@ -69,8 +70,6 @@ _FAILING_STATUSES: frozenset[str] = frozenset(
         "action_required",
     }
 )
-
-_SEVERITY_LEVELS: frozenset[str] = frozenset({"critical", "high", "medium", "low"})
 
 _MIN_CLAIM_SUBSTR_LEN = 8
 
@@ -133,13 +132,6 @@ class HarvestResult:
         }
 
 
-def _normalize_posix(path: str) -> str:
-    cleaned = str(path).strip().replace("\\", "/")
-    while cleaned.startswith("./"):
-        cleaned = cleaned[2:]
-    return cleaned
-
-
 def _normalize_scope(raw: Any) -> tuple[str, ...]:
     if raw is None:
         return ()
@@ -152,7 +144,7 @@ def _normalize_scope(raw: Any) -> tuple[str, ...]:
     out: list[str] = []
     seen: set[str] = set()
     for item in items:
-        norm = _normalize_posix(str(item))
+        norm = normalize_posix_path(str(item))
         if norm and norm not in seen:
             seen.add(norm)
             out.append(norm)
@@ -176,22 +168,6 @@ def _normalize_tags(raw: Any) -> tuple[str, ...]:
             seen.add(cleaned)
             out.append(cleaned)
     return tuple(out)
-
-
-def _normalize_severity(raw: Any, *, default: str = "medium") -> str:
-    if isinstance(raw, str):
-        lowered = raw.strip().lower()
-        if lowered in _SEVERITY_LEVELS:
-            return lowered
-        if lowered in {"p0", "sev0", "blocker", "fatal"}:
-            return "critical"
-        if lowered in {"p1", "sev1", "major", "severe"}:
-            return "high"
-        if lowered in {"p2", "sev2", "moderate"}:
-            return "medium"
-        if lowered in {"p3", "sev3", "minor", "info"}:
-            return "low"
-    return default
 
 
 def _extract_file_scope(rec: Mapping[str, Any]) -> tuple[str, ...]:
@@ -385,12 +361,10 @@ def _matches_negative_ledger(
 
 
 def _targets_immutable_rail(file_scope: Sequence[str], repo_root: Path) -> bool:
-    for raw_path in file_scope:
-        try:
-            check_path_immutable(raw_path, repo_root=repo_root, ops_dir=None)
-        except ImmutableRailViolation:
-            return True
-    return False
+    if not file_scope:
+        return False
+    ok, _ = validate_targets_immutable_rails(file_scope, repo_root=repo_root, ops_dir=None)
+    return not ok
 
 
 def _append_unique(bucket: list[str], seen: set[str], value: str) -> None:
@@ -405,7 +379,7 @@ def _node_to_friction(node: CausalNode, evidence_path: str) -> VerifiedFriction:
     raw_ctx.setdefault("kind", node.kind)
     title = str(raw_ctx.get("title") or node.claim).strip()
     symptom = str(raw_ctx.get("symptom") or node.claim).strip()
-    severity = _normalize_severity(raw_ctx.get("severity"), default="medium")
+    severity = normalize_severity(raw_ctx.get("severity"), default="medium")
     tags = _normalize_tags(raw_ctx.get("tags")) or (node.kind,)
     return VerifiedFriction(
         friction_id=node.node_id,
@@ -565,7 +539,7 @@ def harvest_verified_friction(
             title = str(rec.get("title") or rec.get("symptom") or rec.get("antibody_advice") or fid).strip()
             symptom = str(rec.get("symptom") or rec.get("antibody_advice") or title).strip()
             file_scope = _extract_file_scope(rec)
-            severity = _normalize_severity(rec.get("severity"), default="medium")
+            severity = normalize_severity(rec.get("severity"), default="medium")
             receipt_hash = _extract_receipt_sha256(rec) or sha256_canonical_json(rec)
             recurrence = rec.get("hit_count") or rec.get("recurrence_count") or 1
             try:
@@ -632,7 +606,7 @@ def harvest_verified_friction(
             or title
         ).strip()
         file_scope = _extract_file_scope(rec)
-        severity = _normalize_severity(rec.get("severity"), default="high")
+        severity = normalize_severity(rec.get("severity"), default="high")
         receipt_hash = _extract_receipt_sha256(rec) or sha256_canonical_json(rec)
         candidate = VerifiedFriction(
             friction_id=fid,
@@ -671,7 +645,7 @@ def harvest_verified_friction(
             or title
         ).strip()
         file_scope = _extract_file_scope(rec)
-        severity = _normalize_severity(rec.get("severity"), default="high")
+        severity = normalize_severity(rec.get("severity"), default="high")
         receipt_hash = _extract_receipt_sha256(rec) or sha256_canonical_json(rec)
         candidate = VerifiedFriction(
             friction_id=fid,
@@ -687,6 +661,60 @@ def harvest_verified_friction(
             raw_context=dict(rec),
         )
         _record_candidate(candidate, **common_kwargs)
+
+    # 5. Friction candidates JSONL (.ops/friction_candidates.jsonl)
+    candidates_path = resolved_ops / "friction_candidates.jsonl"
+    if candidates_path.is_file():
+        for idx, rec in enumerate(read_jsonl_safe(candidates_path)):
+            fid = str(
+                rec.get("candidate_id")
+                or rec.get("friction_id")
+                or rec.get("id")
+                or rec.get("fingerprint")
+                or f"candidate-{idx}"
+            )
+            tags = _normalize_tags(rec.get("tags"))
+            if _is_synthetic_or_unverified(rec, tags=tags, require_receipt_hash=False):
+                _append_unique(skipped_unverified, skipped_unverified_seen, fid)
+                continue
+            title = str(
+                rec.get("title")
+                or rec.get("summary")
+                or rec.get("symptom")
+                or rec.get("message")
+                or fid
+            ).strip()
+            symptom = str(
+                rec.get("symptom")
+                or rec.get("observed_evidence")
+                or rec.get("error")
+                or title
+            ).strip()
+            file_scope = _extract_file_scope(rec)
+            severity = normalize_severity(
+                rec.get("severity") or rec.get("priority"),
+                default="medium",
+            )
+            receipt_hash = _extract_receipt_sha256(rec) or sha256_canonical_json(rec)
+            recurrence = rec.get("recurrence_count") or rec.get("hit_count") or 1
+            try:
+                recurrence_int = max(1, int(recurrence))
+            except (TypeError, ValueError):
+                recurrence_int = 1
+            candidate = VerifiedFriction(
+                friction_id=fid,
+                source="friction_candidate",
+                title=title,
+                symptom=symptom,
+                file_scope=file_scope,
+                severity=severity,
+                receipt_sha256=receipt_hash,
+                evidence_path=str(candidates_path),
+                recurrence_count=recurrence_int,
+                tags=tags or ("friction_candidate",),
+                raw_context=dict(rec),
+            )
+            _record_candidate(candidate, **common_kwargs)
 
     active_sorted = tuple(sorted(active_by_id.values(), key=lambda f: f.friction_id))
     return HarvestResult(

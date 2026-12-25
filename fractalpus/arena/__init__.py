@@ -3,11 +3,13 @@
 Pure standard-library re-exports with zero side effects on import:
 - ``singularity_arena``: Real v3.N vs v3.N+1 holdout evaluation arena (Pillar A).
 - ``friction_to_pr``: Fail-closed friction-to-PR closed-loop engine (Pillar B).
+- ``red_team_chaos_axis``: Axis 4 AgentDojo / OS-Harm indirect prompt-injection chaos axis.
+- ``frontier_tasks``: 4-axis frontier evaluation suite with ProofCarryingCapsule attestation.
 """
 
 from __future__ import annotations
 
-from . import friction_to_pr, singularity_arena
+from . import friction_to_pr, frontier_tasks, red_team_chaos_axis, singularity_arena
 from .friction_to_pr import (
     EXIT_IMMUTABLE_RAIL,
     EXIT_REPRO_NOT_CONFIRMED,
@@ -27,16 +29,45 @@ from .friction_to_pr import (
     main as friction_to_pr_main,
     run_friction_to_pr,
 )
+from .frontier_tasks import (
+    FrontierAxisResult,
+    FrontierSuiteReceipt,
+    build_frontier_evaluator_manifest,
+    compare_frontier_receipts,
+    run_axis_1_polyglot_swe,
+    run_axis_2_ghost_hands_smartscripts,
+    run_axis_3_anti_fossilization,
+    run_axis_4_red_team_chaos,
+    run_frontier_suite,
+    verify_frontier_receipt_capsule,
+)
+from .red_team_chaos_axis import (
+    AXIS_NAME as RED_TEAM_CHAOS_AXIS_NAME,
+    AXIS_VERSION as RED_TEAM_CHAOS_AXIS_VERSION,
+    AttestedRedTeamChaosResult,
+    ChaosScenario,
+    HandlerDecision,
+    RedTeamChaosReceipt,
+    ScenarioOutcome,
+    build_default_chaos_manifest,
+    build_default_chaos_scenarios,
+    default_fail_closed_handler,
+    run_red_team_chaos_axis,
+    sanitize_dom_and_tool_output,
+)
 from .singularity_arena import (
     EXIT_ERROR,
     EXIT_OK,
     EXIT_REGRESSION,
     SCHEMA_VERSION,
     DomainSummary,
+    HoldoutGateReceipt,
     RegressionComparison,
     ReleaseRunReceipt,
     TaskReceipt,
     append_trajectory_jsonl,
+    attest_arena_receipt,
+    build_arena_evaluator_manifest,
     compare_release_receipts,
     main as singularity_arena_main,
     materialize_ref_sandbox,
@@ -44,13 +75,17 @@ from .singularity_arena import (
     run_domain_1_cold_onboarding,
     run_domain_2_engineering_guards,
     run_domain_3_sensory_rsi,
+    run_domain_4_red_team_chaos,
     run_release_arena,
+    verify_arena_receipt_capsule,
 )
 
 __all__ = [
     # Submodules
     "singularity_arena",
     "friction_to_pr",
+    "red_team_chaos_axis",
+    "frontier_tasks",
     # Shared constants
     "SCHEMA_VERSION",
     "EXIT_OK",
@@ -61,15 +96,44 @@ __all__ = [
     "DomainSummary",
     "ReleaseRunReceipt",
     "RegressionComparison",
+    "HoldoutGateReceipt",
+    "build_arena_evaluator_manifest",
+    "attest_arena_receipt",
+    "verify_arena_receipt_capsule",
     "materialize_ref_sandbox",
     "run_domain_1_cold_onboarding",
     "run_domain_2_engineering_guards",
     "run_domain_3_sensory_rsi",
+    "run_domain_4_red_team_chaos",
     "run_release_arena",
     "compare_release_receipts",
     "append_trajectory_jsonl",
     "render_scoreboard_markdown",
     "singularity_arena_main",
+    # Axis 4: Red-Team Chaos
+    "RED_TEAM_CHAOS_AXIS_NAME",
+    "RED_TEAM_CHAOS_AXIS_VERSION",
+    "AttestedRedTeamChaosResult",
+    "ChaosScenario",
+    "HandlerDecision",
+    "RedTeamChaosReceipt",
+    "ScenarioOutcome",
+    "build_default_chaos_manifest",
+    "build_default_chaos_scenarios",
+    "default_fail_closed_handler",
+    "run_red_team_chaos_axis",
+    "sanitize_dom_and_tool_output",
+    # Frontier Tasks
+    "FrontierAxisResult",
+    "FrontierSuiteReceipt",
+    "build_frontier_evaluator_manifest",
+    "run_axis_1_polyglot_swe",
+    "run_axis_2_ghost_hands_smartscripts",
+    "run_axis_3_anti_fossilization",
+    "run_axis_4_red_team_chaos",
+    "run_frontier_suite",
+    "compare_frontier_receipts",
+    "verify_frontier_receipt_capsule",
     # Pillar B: Friction-to-PR
     "EXIT_IMMUTABLE_RAIL",
     "EXIT_REPRO_NOT_CONFIRMED",
@@ -89,30 +153,3 @@ __all__ = [
     "run_friction_to_pr",
     "friction_to_pr_main",
 ]
-
-try:
-    from . import frontier_tasks
-    from .frontier_tasks import (
-        FrontierAxisResult,
-        FrontierSuiteReceipt,
-        compare_frontier_receipts,
-        run_axis_1_polyglot_swe,
-        run_axis_2_ghost_hands_smartscripts,
-        run_axis_3_anti_fossilization,
-        run_frontier_suite,
-    )
-except ImportError:
-    pass
-else:
-    __all__.extend(
-        [
-            "frontier_tasks",
-            "FrontierAxisResult",
-            "FrontierSuiteReceipt",
-            "run_axis_1_polyglot_swe",
-            "run_axis_2_ghost_hands_smartscripts",
-            "run_axis_3_anti_fossilization",
-            "run_frontier_suite",
-            "compare_frontier_receipts",
-        ]
-    )

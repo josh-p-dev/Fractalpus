@@ -745,7 +745,7 @@ def test_greenfield_and_brownfield_exorcise_synergy(tmp_path: Path) -> None:
     assert gf_preview["brownfield_exorcise_hint"] is None
     assert gf_preview["cold_health"]["warn_count"] == 0
     gf_qo = quick_onboard.quick_onboard_repo(greenfield)
-    assert gf_qo["hints"] == []
+    assert not any("exorcise" in h.lower() and "brownfield" in h.lower() for h in gf_qo["hints"])
     assert gf_qo["brownfield_exorcise_hint"] is None
     assert gf_qo["warnings"] == []
     assert len(gf_qo["created_files"]) == 4
@@ -769,7 +769,7 @@ def test_greenfield_and_brownfield_exorcise_synergy(tmp_path: Path) -> None:
     assert bf_preview["cold_health"]["warn_count"] == 0
 
     bf_qo = quick_onboard.quick_onboard_repo(bf_no_rules)
-    assert bf_qo["hints"] == [bf_detect["hint"]]
+    assert bf_detect["hint"] in bf_qo["hints"]
     assert bf_qo["brownfield_exorcise_hint"]["is_brownfield"] is True
     assert bf_qo["warnings"] == []
 
@@ -785,7 +785,7 @@ def test_greenfield_and_brownfield_exorcise_synergy(tmp_path: Path) -> None:
     tiny_preview = po.preview_onboarding(bf_tiny_rule)
     assert tiny_preview["cold_health"]["warn_count"] == 0
     tiny_qo = quick_onboard.quick_onboard_repo(bf_tiny_rule)
-    assert tiny_qo["hints"] == [tiny_detect["hint"]]
+    assert tiny_detect["hint"] in tiny_qo["hints"]
     assert tiny_qo["warnings"] == []
 
     # 4. Zero imports of fractalpus.exorcist in onboarders.

@@ -117,12 +117,7 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
         ],
         "allowed_peer_sniper_models": ["gpt-6.3-astra"],
         "aliases": {},
-        "role_overrides": {
-            "chief_of_staff": "worker",
-            "researcher": "worker",
-            "skeptic": "worker",
-            "verifier": "worker",
-        },
+        "role_overrides": {},
     },
     "banned_models": {
         "mode": "merge",
@@ -262,7 +257,7 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
         "default_test_cmd": "python -B -m pytest -q",
     },
     "adaptive_routing": {
-        "mode": "shadow",
+        "mode": "active",
         "ledger_path": ".ops/routing_ledger.jsonl",
         "high_risk_threshold": 0.7,
         "min_samples_for_rec": 5,

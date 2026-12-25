@@ -103,6 +103,18 @@ Onboarding stamps `ghost_hands` enabled by default in `.ops/fractalpus.json`:
 - **Hard Privacy `.gitignore`:** Onboarding ensures the repository `.gitignore` excludes `.ops/` and raw capture artifacts (`.ops/captures/`, `*.cul-capture.png`, `*.cul-capture.mp4`), keeping captures strictly outside git history (`captures_outside_git: true`, `hard_privacy_rail: true`).
 - **Hosted-Jev Honesty:** Jev Vision and System-1 triage call the hosted `jev-1.16.0` API with verifiable receipts; report exact hosted-API execution and receipts honestly rather than claiming offline or zero-cost inference.
 
+## Automatic Transmission (`jev-1.16.0`) & `JEV_API_KEY`
+Onboarding stamps Automatic Transmission enabled by default (`adaptive_routing.mode: "active"`, `gear_state.auto_transmission: true`, `jev.enabled: true`, `jev.model: "jev-1.16.0"`, all 4 gears with `fanout_cap: null`, and Rev 32 halved `shift_budgets`).
+
+- **Tier Gearing Range ROI:** Hosted `jev-1.16.0` System-1 classifies each task in `~134 ms` for `~$0.00003/call` and shifts `eco -> cruise -> high -> overdrive` dynamically inside each tier's configured model range.
+- **Setting up `JEV_API_KEY`:** Export `JEV_API_KEY` pointing to `https://api.typesafe.ai/v1/systemone` (TypeSafe Std 2027 `$0.042/1M` input tokens = ~30,000 System-1 calls per `$1`) to unlock:
+  - Live Automatic Transmission model routing (`live_hooks.route_model`)
+  - Real-time `done_audit` anti-theater verification (`live_hooks.done_audit`)
+  - Ghost Hands Vision grounding fallback
+  - Semantic Anti-Sandbagging / `/exorcise` councils
+- **Graceful Fallback:** When `JEV_API_KEY` is unset or offline, Fractalpus degrades cleanly to deterministic multi-signal gear shifting.
+- **Zero Secrets:** Never print or commit `JEV_API_KEY` values; onboarding performs a boolean presence check only (`configured: true|false`).
+
 ## Manual / Agent-Guided Flow
 ### Step 1: Discover Repo Ground Truth
 1. Inspect `git rev-parse --show-toplevel`, `AGENTS.md`, `GEMINI.md`, `.ops/`, `.codex/`, build/test manifests.

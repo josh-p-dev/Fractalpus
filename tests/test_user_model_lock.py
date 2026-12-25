@@ -33,10 +33,10 @@ def _setup_shift63_conflict(
 
     user_cfg: dict[str, object] = {
         "models": {
-            "l0": "gemini-helium-medium",
-            "l1": "gemini-helium-low",
-            "allowed_l0_models": ["gemini-helium-medium"],
-            "allowed_child_models": ["gemini-helium-low"],
+            "l0": "model-alpha",
+            "l1": "model-beta",
+            "allowed_l0_models": ["model-alpha"],
+            "allowed_child_models": ["model-beta"],
         }
     }
     if user_model_lock is not None:
@@ -48,10 +48,10 @@ def _setup_shift63_conflict(
 
     repo_cfg: dict[str, object] = {
         "models": {
-            "l0": "gemini-4-carbon-high",
-            "l1": "gemini-4-neon-medium",
-            "allowed_l0_models": ["gemini-4-carbon-high"],
-            "allowed_child_models": ["gemini-4-neon-medium"],
+            "l0": "model-gamma",
+            "l1": "model-delta",
+            "allowed_l0_models": ["model-gamma"],
+            "allowed_child_models": ["model-delta"],
         }
     }
     if include_github_repo:
@@ -73,10 +73,10 @@ def test_user_model_lock_blocks_repo_overrides(
     summary = config_loader._summarize_config(overrides, cfg)
 
     models = cfg["models"]
-    assert models["l0"] == "gemini-helium-medium"
-    assert models["l1"] == "gemini-helium-low"
-    assert models["allowed_l0_models"] == ["gemini-helium-medium"]
-    assert models["allowed_child_models"] == ["gemini-helium-low"]
+    assert models["l0"] == "model-alpha"
+    assert models["l1"] == "model-beta"
+    assert models["allowed_l0_models"] == ["model-alpha"]
+    assert models["allowed_child_models"] == ["model-beta"]
     assert summary["model_lock_active"] is True
 
 
@@ -92,10 +92,10 @@ def test_env_model_lock_blocks_repo_overrides(
     summary = config_loader._summarize_config(overrides, cfg)
 
     models = cfg["models"]
-    assert models["l0"] == "gemini-helium-medium"
-    assert models["l1"] == "gemini-helium-low"
-    assert models["allowed_l0_models"] == ["gemini-helium-medium"]
-    assert models["allowed_child_models"] == ["gemini-helium-low"]
+    assert models["l0"] == "model-alpha"
+    assert models["l1"] == "model-beta"
+    assert models["allowed_l0_models"] == ["model-alpha"]
+    assert models["allowed_child_models"] == ["model-beta"]
     assert summary["model_lock_active"] is True
 
 
@@ -109,10 +109,10 @@ def test_unlocked_allows_repo_overrides(
     summary = config_loader._summarize_config(overrides, cfg)
 
     models = cfg["models"]
-    assert models["l0"] == "gemini-4-carbon-high"
-    assert models["l1"] == "gemini-4-neon-medium"
-    assert models["allowed_l0_models"] == ["gemini-4-carbon-high"]
-    assert models["allowed_child_models"] == ["gemini-4-neon-medium"]
+    assert models["l0"] == "model-gamma"
+    assert models["l1"] == "model-delta"
+    assert models["allowed_l0_models"] == ["model-gamma"]
+    assert models["allowed_child_models"] == ["model-delta"]
     assert summary["model_lock_active"] is False
 
 
@@ -129,8 +129,8 @@ def test_model_lock_preserves_non_model_repo_config(
     cfg = config_loader.load_config(cwd=repo_root)
 
     assert cfg["github"]["repo"] == "example/shift63"
-    assert cfg["models"]["l0"] == "gemini-helium-medium"
-    assert cfg["models"]["l1"] == "gemini-helium-low"
+    assert cfg["models"]["l0"] == "model-alpha"
+    assert cfg["models"]["l1"] == "model-beta"
 
 
 def test_model_lock_blocks_repo_aliases_and_preserves_override_provenance(
@@ -143,8 +143,8 @@ def test_model_lock_blocks_repo_aliases_and_preserves_override_provenance(
         repo_root / ".ops" / "fractalpus.json",
         {
             "models": {
-                "l0": "gemini-4-carbon-high",
-                "aliases": {"gemini-helium-medium": "gemini-4-carbon-high"},
+                "l0": "model-gamma",
+                "aliases": {"model-alpha": "model-gamma"},
             }
         },
     )
@@ -154,10 +154,10 @@ def test_model_lock_blocks_repo_aliases_and_preserves_override_provenance(
     by_key = {item["key"]: item for item in overrides}
 
     assert cfg["models"].get("aliases", {}) == {}
-    assert config_loader.resolve_model_alias("gemini-helium-medium", cfg) == "gemini-helium-medium"
+    assert config_loader.resolve_model_alias("model-alpha", cfg) == "model-alpha"
     assert "models.aliases" not in by_key
     assert "models.l0" not in by_key or by_key["models.l0"]["layer"] == f"user:{user_cfg_path}"
-    assert by_key["models.allowed_l0_models"]["value"] == ["gemini-helium-medium"]
+    assert by_key["models.allowed_l0_models"]["value"] == ["model-alpha"]
     assert by_key["models.allowed_l0_models"]["layer"] == f"user:{user_cfg_path}"
 
 
@@ -194,6 +194,6 @@ def test_model_lock_discards_non_dict_repo_models(
     summary = config_loader._summarize_config(overrides, cfg)
 
     assert isinstance(cfg["models"], dict)
-    assert cfg["models"]["l0"] == "gemini-helium-medium"
-    assert cfg["models"]["l1"] == "gemini-helium-low"
+    assert cfg["models"]["l0"] == "model-alpha"
+    assert cfg["models"]["l1"] == "model-beta"
     assert summary["model_lock_active"] is True

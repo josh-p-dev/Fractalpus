@@ -179,7 +179,7 @@ class TestWorldDeterminismAndInvariants:
     def test_tech_tree_milestones_returns_five_tiers(self) -> None:
         world = ag.generate_world(29)
         milestones = world.tech_tree_milestones()
-        assert len(milestones) == 5
+        assert len(milestones) == len(ag.TECH_TIERS)
         assert [m["tier"] for m in milestones] == list(ag.TECH_TIERS)
 
     @pytest.mark.parametrize("shift_type", EXPECTED_SHIFT_TYPES)
@@ -607,7 +607,7 @@ class TestPackingAndMemoryWipeIsolation:
             calibrator=cal,
             allow_uncalibrated_controls=True,
         )
-        assert len(control_bundle["artifacts"]) == 3
+        assert {a["artifact_id"] for a in control_bundle["artifacts"]} == {a["artifact_id"] for a in mixed}
 
     def test_p1_3_budget_truncation_does_not_backfill_on_ablation(self) -> None:
         """P1-3: Ablating a retained tablet at 512 tokens must never backfill dropped tablets."""
@@ -847,7 +847,7 @@ class TestStaticSecurityAndPurity:
 
         assert view.world_id == world.world_id
         assert view.react("E0", "E1", 10.0) == world.react("E0", "E1", 10.0)
-        assert len(view.tech_tree_milestones()) == 5
+        assert view.tech_tree_milestones() == world.tech_tree_milestones()
 
         for hidden in (
             "seed",

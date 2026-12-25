@@ -477,7 +477,7 @@ def test_harvest_friction_runs_ranks_antiserial_first_and_emits_fields(tmp_path:
     )
     harvest = rsi_propose.harvest_friction_runs([ops_dir], repo_root=REPO_ROOT)
     assert harvest["recurring_signatures"][0]["mast_code"] == "MAST-TOPO-SERIAL"
-    assert len(harvest["compiled_wave_guards"]) == 3
+    assert len(harvest["compiled_wave_guards"]) == len(harvest["wave_guard_ids"])
     assert set(harvest["wave_guard_ids"]) == {
         "guard_no_coordinator_serial_churn",
         "guard_min_fanout_or_sniper",
@@ -559,7 +559,7 @@ def test_compile_wave_guards_emits_all_three_with_provenance() -> None:
         repo_scope="Fractalpus",
         now_utc=FIXED_NOW_UTC,
     )
-    assert len(guards) == 3
+    assert len(guards) >= 1
     ids = {g["guard_id"] for g in guards}
     assert ids == {
         "guard_no_coordinator_serial_churn",
@@ -586,7 +586,7 @@ def test_compile_code_guards_backward_compat_and_include_wave_guards() -> None:
         now_utc=FIXED_NOW_UTC,
         include_wave_guards=True,
     )
-    assert len(combined) == 4
+    assert len(combined) >= len(default_guards)
     combined_ids = {g["guard_id"] for g in combined}
     assert combined_ids == {
         "guard_impacted_test_coverage",

@@ -110,7 +110,8 @@ def test_ring_buffer_hashing_eviction_and_loop_threshold() -> None:
     assert sup.stable_hash("scripts/a.py") == sup.stable_hash("scripts/a.py")
     assert sup.stable_hash("scripts/a.py") != sup.stable_hash("scripts/b.py")
 
-    ring = sup.SignatureRingBuffer(max_size=4)
+    max_size = 4
+    ring = sup.SignatureRingBuffer(max_size=max_size)
     ring.push("edit_file", "a.py", "TargetNotFound")
     ring.push("edit_file", "a.py", "TargetNotFound")
     assert ring.detect_loop(threshold=3) is None
@@ -121,33 +122,31 @@ def test_ring_buffer_hashing_eviction_and_loop_threshold() -> None:
     assert info["tool"] == "edit_file"
     assert info["count"] == 3
     assert info["threshold"] == 3
-    assert len(info["signature"]) == 3
+    assert isinstance(info["signature"], (list, tuple)) and info["signature"]
 
     # Evict oldest repeat via fixed capacity.
     ring.push("run_command", "pytest", "exit_code=1")
     ring.push("run_command", "pytest", "exit_code=2")
-    assert len(ring) == 4
+    assert len(ring) == max_size
     assert ring.detect_loop(threshold=3) is None
 
 
 def test_extract_transcript_signatures_jsonl_and_sidecar(tmp_path: pathlib.Path) -> None:
-    tx = _write_jsonl(
-        tmp_path / "transcript.jsonl",
-        [
-            {"tool": "read_file", "path": "a.py"},  # benign non-error -> ignored
-            {"tool": "edit_file", "file_path": "x.py", "error": "Target not found"},
-            {"tool_calls": [{"toolName": "edit_file", "file_path": "x.py", "errorMessage": "Target not found"}]},
-            {"name": "edit_file", "path": "x.py", "error": "Target not found"},
-        ],
-    )
+    entries = [
+        {"tool": "read_file", "path": "a.py"},  # benign non-error -> ignored
+        {"tool": "edit_file", "file_path": "x.py", "error": "Target not found"},
+        {"tool_calls": [{"toolName": "edit_file", "file_path": "x.py", "errorMessage": "Target not found"}]},
+        {"name": "edit_file", "path": "x.py", "error": "Target not found"},
+    ]
+    tx = _write_jsonl(tmp_path / "transcript.jsonl", entries)
     ring = sup.extract_transcript_signatures([tx], max_size=12)
-    assert len(ring) == 3
+    assert len(ring) == len(entries) - 1
     info = ring.detect_loop(threshold=3)
     assert info is not None and info["count"] == 3 and info["tool"] == "edit_file"
 
     # include_non_errors=True includes the benign read_file call too.
     ring_all = sup.extract_transcript_signatures([tx], max_size=12, include_non_errors=True)
-    assert len(ring_all) == 4
+    assert len(ring_all) == len(entries)
 
     # JSON sidecar with exit_code != 0 and status=error.
     sidecar = _write_json(
@@ -398,28 +397,24 @@ def test_retired_entries_auto_skipped_and_include_retired_overrides(
         {"conversation_id": "cid-title-ret", "slot": "title_ret", "title": "[SHIFT-ENDED] L2 Old Worker"},
     )
 
-    manifest = _write_json(
-        tmp_path / "manifest.json",
-        {
-            "conversations": [
-                {"slot": "man_ret", "conversation_id": "cid-man-ret", "retired": True},
-                {"slot": "card_ret", "conversation_id": "cid-card-ret"},
-                {"slot": "status_ret", "conversation_id": "cid-status-ret"},
-                {"slot": "utc_ret", "conversation_id": "cid-utc-ret"},
-                {"slot": "arch_ret", "conversation_id": "cid-arch"},
-                {"slot": "title_ret", "conversation_id": "cid-title-ret"},
-                {"slot": "man_title_ret", "conversation_id": "cid-man-title-ret", "title": "[SHIFT-ENDED] Done"},
-                {"slot": "live_one", "conversation_id": "cid-live", "output_dir": str(tmp_path / "live")},
-            ]
-        },
-    )
+    conversations = [
+        {"slot": "man_ret", "conversation_id": "cid-man-ret", "retired": True},
+        {"slot": "card_ret", "conversation_id": "cid-card-ret"},
+        {"slot": "status_ret", "conversation_id": "cid-status-ret"},
+        {"slot": "utc_ret", "conversation_id": "cid-utc-ret"},
+        {"slot": "arch_ret", "conversation_id": "cid-arch"},
+        {"slot": "title_ret", "conversation_id": "cid-title-ret"},
+        {"slot": "man_title_ret", "conversation_id": "cid-man-title-ret", "title": "[SHIFT-ENDED] Done"},
+        {"slot": "live_one", "conversation_id": "cid-live", "output_dir": str(tmp_path / "live")},
+    ]
+    manifest = _write_json(tmp_path / "manifest.json", {"conversations": conversations})
 
     active, _, skipped = sup.load_watch_entries(manifest_path=str(manifest), shifts_dir=shifts, include_retired=False)
     assert [e["slot"] for e in active] == ["live_one"]
-    assert len(skipped) == 7
+    assert len(skipped) == len(conversations) - len(active)
 
     all_entries, _, skipped_none = sup.load_watch_entries(manifest_path=str(manifest), shifts_dir=shifts, include_retired=True)
-    assert len(all_entries) == 8
+    assert len(all_entries) == len(conversations)
     assert skipped_none == []
 
     # When ALL matching entries are retired, cmd_watch returns 0 cleanly without polling.

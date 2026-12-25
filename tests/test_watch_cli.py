@@ -309,10 +309,10 @@ def test_models_set_supports_ban_mode_and_unban(tmp_path: Path) -> None:
             {
                 "schema_version": "1.0",
                 "models": {
-                    "l0": "gemini-helium-medium",
-                    "l1": "gemini-helium-low",
-                    "l2": "gemini-helium-low",
-                    "worker": "gemini-helium-low",
+                    "l0": "synth-model-l0",
+                    "l1": "synth-model-l1",
+                    "l2": "synth-model-l2",
+                    "worker": "synth-model-worker",
                 },
                 "banned_models": {
                     "universal_substrings": ["alpha-ban", "beta-ban"],
@@ -359,7 +359,7 @@ def test_models_set_delegates_to_config_loader_is_model_banned(
         json.dumps(
             {
                 "schema_version": "1.0",
-                "models": {"worker": "gemini-helium-low"},
+                "models": {"worker": "synth-model-worker"},
                 "banned_models": {"universal_substrings": [], "child_only_substrings": []},
             }
         ),
@@ -417,10 +417,10 @@ def test_gear_show_reads_user_config_custom_gear(
                 "gears": {
                     "full-effort": {
                         "models": {
-                            "l0": "gemini-helium-medium",
-                            "l1": "gemini-helium-low",
-                            "l2": "gemini-helium-low",
-                            "worker": "gemini-helium-low",
+                            "l0": "synth-model-l0",
+                            "l1": "synth-model-l1",
+                            "l2": "synth-model-l2",
+                            "worker": "synth-model-worker",
                         },
                         "intelligence_range": [1, 3],
                         "shift_up_when": "never",

@@ -222,7 +222,7 @@ class TestModalityRouterEscalation:
         assert receipt.payload == {"answer": "resolved_by_s2", "ok": True}
         assert receipt.cost_units == pytest.approx(0.5 + 2.0 + 5.0 + 45.0)
         assert receipt.latency_ms == pytest.approx(1.0 + 8.0 + 15.0 + 120.0)
-        assert len(receipt.escalation_chain) == 4
+        assert len(receipt.escalation_chain) == len(DEFAULT_MODALITY_ORDER)
         assert [s["tier"] for s in receipt.escalation_chain] == [t.value for t in DEFAULT_MODALITY_ORDER]
         assert [s["outcome"] for s in receipt.escalation_chain] == [
             "declined",
@@ -230,7 +230,7 @@ class TestModalityRouterEscalation:
             "declined",
             "success",
         ]
-        assert len(receipt.errors) == 3
+        assert len(receipt.errors) == len(DEFAULT_MODALITY_ORDER) - 1
         assert "cli_api:declined:no cli endpoint" in receipt.escalation_reason
         assert "browser_dom_uia:declined:dom element absent" in receipt.escalation_reason
         assert "cul_dirty_tile_vision:declined:no dirty tile match" in receipt.escalation_reason

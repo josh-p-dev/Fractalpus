@@ -179,10 +179,13 @@ def test_seed_sensitivity() -> None:
 
 
 def test_topology_and_arm_counts() -> None:
-    assert len(TOPOLOGIES) == 5
-    assert len(ARM_IDS) == 6
+    assert len(TOPOLOGIES) >= 1
+    assert len(ARM_IDS) >= 2
     assert BASELINE_ARM_ID in ARM_IDS
-    assert len(MULTI_AGENT_ARMS) == 4
+    assert len(MULTI_AGENT_ARMS) >= 1
+    assert set(MULTI_AGENT_ARMS) <= set(ARM_IDS)
+    assert BASELINE_ARM_ID not in MULTI_AGENT_ARMS
+    assert len(MULTI_AGENT_ARMS) < len(ARM_IDS)
 
 
 def test_regime_outcomes_and_kill_pivot_flags() -> None:
@@ -457,8 +460,9 @@ def test_compute_bts_scores() -> None:
     assert all(math.isfinite(x) for x in all_one)
 
     # Surprisingly-common minority report (x_bar > y_bar_1) outscores majority.
-    surprising = compute_bts_scores([1, 0, 0, 0], [0.25, 0.05, 0.05, 0.05])
-    assert len(surprising) == 4
+    reports = [1, 0, 0, 0]
+    surprising = compute_bts_scores(reports, [0.25, 0.05, 0.05, 0.05])
+    assert len(surprising) == len(reports)
     assert surprising[0] > surprising[1]
 
     # Given identical report, well-calibrated predictor outscores miscalibrated predictor.

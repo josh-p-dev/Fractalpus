@@ -109,10 +109,11 @@ def test_live_wal_recording_context_manager(tmp_path: Path) -> None:
 
 def test_atomic_append_jsonl_multiple_records(tmp_path: Path) -> None:
     wal_path = tmp_path / "nested" / "wal.jsonl"
-    for i in range(5):
+    n_records = 5
+    for i in range(n_records):
         atomic_append_jsonl(wal_path, {"idx": i, "msg": f"entry-{i}"})
     lines = [ln for ln in wal_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    assert len(lines) == 5
+    assert len(lines) == n_records
     parsed = [json.loads(ln) for ln in lines]
     assert [p["idx"] for p in parsed] == [0, 1, 2, 3, 4]
 
@@ -142,7 +143,7 @@ def test_multi_step_session_helpers(tmp_path: Path) -> None:
 
     traj = finish_session(sid, session_dir=session_dir)
     assert traj.provenance == PROVENANCE_LIVE
-    assert len(traj.steps) == 2
+    assert len(traj.steps) == len((s0, s1))
     assert traj.verification.verified is True
     assert len(traj.verification.receipt_hash) == 64
 

@@ -185,9 +185,7 @@ def test_ledger_append_read_validate_roundtrip(tmp_path: Path) -> None:
     assert isinstance(out2, dict)
 
     loaded = read_ledger_records(ledger_path)
-    assert len(loaded) == 2
-    assert loaded[0]["task_id"] == "t1"
-    assert loaded[1]["task_id"] == "t2"
+    assert [r["task_id"] for r in loaded] == [rec1["task_id"], rec2["task_id"]]
 
     report = validate_ledger_file(ledger_path)
     assert report["ok"] is True

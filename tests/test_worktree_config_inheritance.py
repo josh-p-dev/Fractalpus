@@ -131,8 +131,8 @@ def test_linked_worktree_inherits_primary_config(
     primary_cfg = {
         "gear_state": {"active_gear": "overdrive"},
         "models": {
-            "l1": "gemini-4-neon-medium",
-            "l2": "gemini-helium-high",
+            "l1": "synth-model-l1",
+            "l2": "synth-model-l2",
         },
         "paths": {
             "worktree_root": "/primary/worktrees",
@@ -156,8 +156,8 @@ def test_linked_worktree_inherits_primary_config(
         user_config_path=_isolate_ambient_env,
     )
     assert loaded["gear_state"]["active_gear"] == "overdrive"
-    assert loaded["models"]["l1"] == "gemini-4-neon-medium"
-    assert loaded["models"]["l2"] == "gemini-helium-high"
+    assert loaded["models"]["l1"] == "synth-model-l1"
+    assert loaded["models"]["l2"] == "synth-model-l2"
     assert loaded["paths"]["worktree_root"] == "/primary/worktrees"
     assert loaded["paths"]["shifts_dir"] == "/primary/shifts"
     assert loaded["github"]["repo"] == "example-org/primary-repo"
@@ -199,9 +199,9 @@ def test_worktree_local_and_committed_configs_override_primary(
         primary_config={
             "gear_state": {"active_gear": "overdrive"},
             "models": {
-                "l1": "gemini-4-neon-medium",
-                "l2": "gemini-helium-high",
-                "worker": "gemini-helium-low",
+                "l1": "synth-model-l1",
+                "l2": "synth-model-l2",
+                "worker": "synth-model-worker",
             },
             "paths": {
                 "worktree_root": "/primary/worktrees",
@@ -213,7 +213,7 @@ def test_worktree_local_and_committed_configs_override_primary(
     _write_json(
         worktree / ".ops" / "fractalpus.json",
         {
-            "models": {"l2": "gemini-helium-medium"},
+            "models": {"l2": "synth-model-l2-override"},
             "paths": {"worktree_root": "/worktree/committed"},
         },
     )
@@ -231,12 +231,12 @@ def test_worktree_local_and_committed_configs_override_primary(
         user_config_path=_isolate_ambient_env,
     )
     # Overridden in worktree layers
-    assert loaded["models"]["l2"] == "gemini-helium-medium"
+    assert loaded["models"]["l2"] == "synth-model-l2-override"
     assert loaded["paths"]["worktree_root"] == "/worktree/local"
     # Non-overridden primary values remain inherited
     assert loaded["gear_state"]["active_gear"] == "overdrive"
-    assert loaded["models"]["l1"] == "gemini-4-neon-medium"
-    assert loaded["models"]["worker"] == "gemini-helium-low"
+    assert loaded["models"]["l1"] == "synth-model-l1"
+    assert loaded["models"]["worker"] == "synth-model-worker"
     assert loaded["paths"]["shifts_dir"] == "/primary/shifts"
     assert loaded["github"]["repo"] == "example-org/primary-repo"
 

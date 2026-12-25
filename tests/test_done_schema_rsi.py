@@ -22,7 +22,7 @@ def _write_valid_done(tmp_path: pathlib.Path, **overrides) -> tuple[pathlib.Path
         "slot": "l3_w8c_org_bus",
         "role": "builder",
         "level": "L3",
-        "model": "gemini-helium-low",
+        "model": "test-model-a",
         "status": "completed",
         "conversation_id": "conv-123",
         "deliverable_path": str(deliv),
@@ -125,7 +125,7 @@ def test_cmd_status_skips_rpc_when_card_has_status(tmp_path: pathlib.Path, monke
         "slot": "l3_known",
         "level": "L3",
         "role": "builder",
-        "model": "gemini-helium-low",
+        "model": "test-model-a",
         "status": "completed",
     }
     (shifts_dir / "cid-known.json").write_text(json.dumps(card), encoding="utf-8")

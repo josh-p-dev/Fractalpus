@@ -250,7 +250,8 @@ def test_discover_live_organs_real_fractalpus_repo(monkeypatch: pytest.MonkeyPat
 
     assert isinstance(graph, OrganGraph)
     assert graph.schema_version == SCHEMA_VERSION == "fractalpus.portal_composer.v1"
-    assert len(CANONICAL_ORGAN_IDS) == 11
+    assert len(CANONICAL_ORGAN_IDS) >= 1
+    assert len(set(CANONICAL_ORGAN_IDS)) == len(CANONICAL_ORGAN_IDS)
     assert set(graph.organs.keys()) == set(CANONICAL_ORGAN_IDS)
     assert graph.repo_profile.is_fractalpus_self is True
 
@@ -265,7 +266,7 @@ def test_discover_live_organs_real_fractalpus_repo(monkeypatch: pytest.MonkeyPat
         assert json.loads(dumped)["organ_id"] == oid
 
     summary = graph.summary
-    assert summary["total_organs"] == 11
+    assert summary["total_organs"] == len(CANONICAL_ORGAN_IDS)
     assert (
         summary["actuated_count"]
         + summary["available_unexercised_count"]

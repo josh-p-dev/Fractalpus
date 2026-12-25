@@ -376,7 +376,7 @@ def test_banned_models_merge_and_unban_substrings(
     )
     assert config_loader.is_model_banned("custom-merge-ban-exempt", cwd=repo) == (False, None)
     assert config_loader.is_model_banned("hydrogen-preview", cwd=repo) == (False, None)
-    assert config_loader.is_model_banned("gemini-4-neon-xhigh", allow_l0=False, cwd=repo) == (
+    assert config_loader.is_model_banned("syn-neon-xhigh", allow_l0=False, cwd=repo) == (
         False,
         None,
     )

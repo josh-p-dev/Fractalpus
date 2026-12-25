@@ -191,6 +191,13 @@
           "start_marker": "<!-- FRACTALPUS:AUTOGEN:START -->",
           "end_marker": "<!-- FRACTALPUS:AUTOGEN:END -->",
           "generator": "agent_setup_live_summary"
+        },
+        {
+          "id": "config_defaults",
+          "start_marker": "<!-- FRACTALPUS:AUTOGEN:CONFIG_DEFAULTS:START -->",
+          "end_marker": "<!-- FRACTALPUS:AUTOGEN:CONFIG_DEFAULTS:END -->",
+          "generator": "config_defaults",
+          "required": false
         }
       ],
       "forbidden_stale_live_headings": [
@@ -292,6 +299,21 @@
           "reason": "README latest live release heading must match the current release version."
         }
       ]
+    },
+    {
+      "path": "rules/AGENTS.md",
+      "required": false,
+      "version_replacements": [],
+      "autogen_blocks": [
+        {
+          "id": "slash_commands",
+          "start_marker": "<!-- FRACTALPUS:AUTOGEN:SLASH_COMMANDS:START -->",
+          "end_marker": "<!-- FRACTALPUS:AUTOGEN:SLASH_COMMANDS:END -->",
+          "generator": "slash_commands",
+          "required": false
+        }
+      ],
+      "forbidden_stale_live_headings": []
     }
   ]
 }

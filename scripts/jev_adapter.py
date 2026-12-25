@@ -751,6 +751,12 @@ def validate_request_payload(payload: Mapping[str, Any]) -> bytes:
             q_type = q_body.get("type")
             if q_type is not None and q_type not in {"noul", "choice", "score", "box"}:
                 raise ValueError(f"question {qid!r} has unsupported type: {q_type!r}")
+            if q_type == "choice" and "criteria" in q_body:
+                criteria = q_body["criteria"]
+                if not isinstance(criteria, Mapping) or not criteria:
+                    raise ValueError(
+                        f"question {qid!r} choice criteria must be a non-empty mapping"
+                    )
     encoded_str = json.dumps(
         payload,
         separators=(",", ":"),
@@ -935,6 +941,16 @@ def _parse_retry_after(headers: Any) -> float | None:
     return None
 
 
+def _normalize_choice_criteria_body(q_body: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy a question body, normalizing sequence choice.criteria to an ordered dict."""
+    out = copy.deepcopy(dict(q_body))
+    if out.get("type") == "choice" and "criteria" in out:
+        criteria = out["criteria"]
+        if isinstance(criteria, Sequence) and not isinstance(criteria, (str, bytes)):
+            out["criteria"] = {str(item): str(item) for item in criteria}
+    return out
+
+
 def _build_systemone_payload(
     model: str,
     state: Mapping[str, Any],
@@ -946,7 +962,10 @@ def _build_systemone_payload(
     payload: dict[str, Any] = {
         "model": model,
         "state": copy.deepcopy(dict(state)),
-        "questions": {str(qid): copy.deepcopy(dict(q_body)) for qid, q_body in normalized_questions.items()},
+        "questions": {
+            str(qid): _normalize_choice_criteria_body(q_body)
+            for qid, q_body in normalized_questions.items()
+        },
     }
     if assets:
         payload["assets"] = copy.deepcopy(dict(assets))
@@ -3016,7 +3035,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     sample_state: dict[str, Any] = {"task": "routing_probe"}
     sample_questions: list[dict[str, Any]] = [
-        {"id": "route", "type": "choice", "criteria": ["local", "escalate"]}
+        {
+            "id": "route",
+            "type": "choice",
+            "criteria": {
+                "local": "Handle locally with deterministic rules.",
+                "escalate": "Escalate for deeper verification.",
+            },
+        }
     ]
 
     if not args.live:

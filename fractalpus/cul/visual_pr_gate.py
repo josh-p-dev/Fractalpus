@@ -12,6 +12,7 @@ combining:
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import math
 import os
@@ -38,13 +39,15 @@ try:
         Image as _PILImage,
         ImageChops as _PILImageChops,
         ImageStat as _PILImageStat,
+        PngImagePlugin as _PILPngImagePlugin,
     )
 except Exception:  # pragma: no cover - optional fast-path
     _PILImage = None
     _PILImageChops = None
     _PILImageStat = None
+    _PILPngImagePlugin = None
 
-from fractalpus.cul.errors import KillSwitchError
+from fractalpus.cul.errors import BlockedOriginError, KillSwitchError
 from fractalpus.cul.jev_vision_pyramid import (
     JevVisualPyramid,
     VisionSearchBudget,
@@ -64,6 +67,8 @@ __all__ = [
     "VisualPrGate",
     "R7OracleResult",
     "run_visual_pr_gate",
+    "run_visual_pr_gate_safe",
+    "format_visual_gate_error",
     "run_cli_visual_qa",
     "run_cli_auto_pr_visual_reflex",
     "compute_image_diff_metrics",
@@ -197,6 +202,107 @@ def _read_raw_bytes(source: bytes | str | Path) -> bytes:
     if isinstance(source, (bytes, bytearray)):
         return bytes(source)
     return Path(source).read_bytes()
+
+
+def _decode_image_rgb_from_bytes(raw: bytes) -> tuple[int, int, bytes]:
+    """Decode PNG, PPM, or SVG bytes into ``(width, height, rgb_bytes)``."""
+    if raw.startswith(_PNG_MAGIC):
+        if _PILImage is not None:
+            if _PILPngImagePlugin is not None:
+                try:
+                    with _PILPngImagePlugin.PngImageFile(io.BytesIO(raw)) as im:
+                        im_rgb = im if im.mode == "RGB" else im.convert("RGB")
+                        w, h = im_rgb.size
+                        return w, h, im_rgb.tobytes()
+                except Exception:
+                    pass
+            try:
+                with _PILImage.open(io.BytesIO(raw), formats=("PNG",)) as im:
+                    im_rgb = im if im.mode == "RGB" else im.convert("RGB")
+                    w, h = im_rgb.size
+                    return w, h, im_rgb.tobytes()
+            except Exception:
+                pass
+        return load_png_rgb(raw)
+    if raw[:2] in (b"P6", b"P3"):
+        return load_ppm_rgb(raw)
+    text = raw.decode("utf-8", errors="replace")
+    if "<svg" in text.lower():
+        return rasterize_svg_to_rgb(text)
+    raise ValueError("Unsupported image format; expected PNG, PPM (P6/P3), or SVG")
+
+
+def _decode_image_rgb_fast(raw: bytes) -> tuple[int, int, Any]:
+    """Decode PNG/PPM/SVG bytes into ``(width, height, rgb_bytes_or_ndarray)``.
+
+    When Pillow and NumPy are both available, PNG frames are decoded via Pillow
+    directly into an ``(H, W, 3)`` uint8 NumPy array to avoid extra buffer copies.
+    Uses ``PngImagePlugin.PngImageFile`` directly to bypass cold ``Image.init()``
+    plugin scanning while honoring ``_PILImage is None`` monkeypatches.
+    """
+    if raw.startswith(_PNG_MAGIC) and _PILImage is not None:
+        if _PILPngImagePlugin is not None:
+            try:
+                with _PILPngImagePlugin.PngImageFile(io.BytesIO(raw)) as im:
+                    im_rgb = im if im.mode == "RGB" else im.convert("RGB")
+                    w, h = im_rgb.size
+                    if _np is not None:
+                        arr = _np.asarray(im_rgb, dtype=_np.uint8)
+                        return w, h, arr
+                    return w, h, im_rgb.tobytes()
+            except Exception:
+                pass
+        try:
+            with _PILImage.open(io.BytesIO(raw), formats=("PNG",)) as im:
+                im_rgb = im if im.mode == "RGB" else im.convert("RGB")
+                w, h = im_rgb.size
+                if _np is not None:
+                    arr = _np.asarray(im_rgb, dtype=_np.uint8)
+                    return w, h, arr
+                return w, h, im_rgb.tobytes()
+        except Exception:
+            pass
+    return _decode_image_rgb_from_bytes(raw)
+
+
+def _rgb_buffers_equal(a: Any, b: Any) -> bool:
+    """Compare two RGB buffers (bytes or uint8 ndarrays) for exact equality."""
+    if a is b:
+        return True
+    if _np is not None and (isinstance(a, _np.ndarray) or isinstance(b, _np.ndarray)):
+        arr_a = a if isinstance(a, _np.ndarray) else _np.frombuffer(a, dtype=_np.uint8)
+        arr_b = b if isinstance(b, _np.ndarray) else _np.frombuffer(b, dtype=_np.uint8)
+        if arr_a.shape != arr_b.shape:
+            if arr_a.size != arr_b.size:
+                return False
+            arr_a = arr_a.reshape(-1)
+            arr_b = arr_b.reshape(-1)
+        return bool(_np.array_equal(arr_a, arr_b))
+    return bool(a == b)
+
+
+def _is_uniform_rgb(rgb: Any) -> bool:
+    """Return True if all RGB pixels in ``rgb`` (bytes or ndarray) are identical."""
+    if _np is not None:
+        if isinstance(rgb, _np.ndarray):
+            if rgb.size < 3 or (rgb.size % 3) != 0:
+                return False
+            flat = rgb.reshape((-1, 3))
+        else:
+            if len(rgb) < 3 or (len(rgb) % 3) != 0:
+                return False
+            flat = _np.frombuffer(rgb, dtype=_np.uint8).reshape((-1, 3))
+        p0 = flat[0]
+        if not (
+            _np.array_equal(flat[-1], p0)
+            and _np.array_equal(flat[flat.shape[0] // 2], p0)
+        ):
+            return False
+        return bool(_np.all(flat == p0))
+    if len(rgb) < 3:
+        return False
+    first_px = rgb[:3]
+    return bool(rgb == first_px * (len(rgb) // 3))
 
 
 def load_ppm_rgb(source: bytes | str | Path) -> tuple[int, int, bytes]:
@@ -539,14 +645,40 @@ def _estimate_roi_shift(
     return best_shift
 
 
-def _rgb_to_luma_np(rgb: bytes, w: int, h: int) -> Any:
-    """Convert raw RGB bytes into a float32 2D luma matrix in ``[0, 1]``."""
-    arr = _np.frombuffer(rgb, dtype=_np.uint8).reshape((h, w, 3))
-    return (
-        0.299 * arr[:, :, 0]
-        + 0.587 * arr[:, :, 1]
-        + 0.114 * arr[:, :, 2]
-    ).astype(_np.float32) * _np.float32(1.0 / 255.0)
+def _rgb_to_luma_np(rgb: Any, w: int, h: int) -> Any:
+    """Convert raw RGB bytes or ``(H, W, 3)`` uint8 ndarray into float32 luma in ``[0, 1]``."""
+    if isinstance(rgb, _np.ndarray):
+        arr = (
+            rgb
+            if rgb.shape == (h, w, 3) and rgb.dtype == _np.uint8
+            else _np.asarray(rgb, dtype=_np.uint8).reshape((h, w, 3))
+        )
+    else:
+        arr = _np.frombuffer(rgb, dtype=_np.uint8).reshape((h, w, 3))
+    wr = _np.float32(0.299 / 255.0)
+    wg = _np.float32(0.587 / 255.0)
+    wb = _np.float32(0.114 / 255.0)
+    if h <= 32 or w == 0:
+        out = _np.multiply(arr[:, :, 0], wr, dtype=_np.float32)
+        tmp = _np.multiply(arr[:, :, 1], wg, dtype=_np.float32)
+        out += tmp
+        _np.multiply(arr[:, :, 2], wb, out=tmp)
+        out += tmp
+        return out
+    rows = 32
+    out = _np.empty((h, w), dtype=_np.float32)
+    tmp = _np.empty((rows, w), dtype=_np.float32)
+    for y0 in range(0, h, rows):
+        y1 = min(h, y0 + rows)
+        t = tmp[: y1 - y0]
+        o = out[y0:y1]
+        s = arr[y0:y1]
+        _np.multiply(s[:, :, 0], wr, out=o)
+        _np.multiply(s[:, :, 1], wg, out=t)
+        o += t
+        _np.multiply(s[:, :, 2], wb, out=t)
+        o += t
+    return out
 
 
 def _compute_tile_metrics_np(
@@ -560,21 +692,31 @@ def _compute_tile_metrics_np(
     """Vectorized NumPy tile metrics matching pure-stdlib semantics."""
     a = luma_a[y : y + h, x : x + w]
     b = luma_b[y : y + h, x : x + w]
-    if a.size == 0:
+    n = a.size
+    if n == 0:
         return 0.0, 1.0, 1.0
 
-    af = a.astype(_np.float64, copy=False)
-    bf = b.astype(_np.float64, copy=False)
+    af = a if a.dtype == _np.float32 else a.astype(_np.float32, copy=False)
+    bf = b if b.dtype == _np.float32 else b.astype(_np.float32, copy=False)
+    inv_n = 1.0 / n
 
-    mad = float(_np.mean(_np.abs(af - bf)))
-    mean_a = float(_np.mean(af))
-    mean_b = float(_np.mean(bf))
+    da = _np.subtract(af, bf)
+    _np.abs(da, out=da)
+    mad = float(da.sum(dtype=_np.float32)) * inv_n
+    if mad == 0.0:
+        return 0.0, 1.0, 1.0
 
-    da = af - mean_a
-    db = bf - mean_b
-    var_a = float(_np.mean(da * da))
-    var_b = float(_np.mean(db * db))
-    cov = float(_np.mean(da * db))
+    mean_a = float(af.sum(dtype=_np.float32)) * inv_n
+    mean_b = float(bf.sum(dtype=_np.float32)) * inv_n
+
+    # Reuse the contiguous (h, w) float32 buffer `da` and use BLAS sdot on 1D views.
+    _np.subtract(af, _np.float32(mean_a), out=da)
+    db = _np.subtract(bf, _np.float32(mean_b))
+    da_1d = da.ravel()
+    db_1d = db.ravel()
+    var_a = max(0.0, float(_np.dot(da_1d, da_1d)) * inv_n)
+    var_b = max(0.0, float(_np.dot(db_1d, db_1d)) * inv_n)
+    cov = float(_np.dot(da_1d, db_1d)) * inv_n
 
     denom_ncc = math.sqrt(var_a * var_b)
     if denom_ncc < 1e-12:
@@ -623,78 +765,97 @@ def _estimate_roi_shift_np(
     if patch_a.size == 0:
         return (0, 0)
 
+    pa_f32 = patch_a if patch_a.dtype == _np.float32 else patch_a.astype(_np.float32, copy=False)
+
     s = 4
     if w * h <= 16384 or h < s or w < s:
         best_shift = (0, 0)
         best_mad = float("inf")
-        pa = patch_a.astype(_np.float64, copy=False)
+        buf = _np.empty_like(pa_f32)
         for dx, dy in valid_shifts:
-            pb = luma_b[y + dy : y + dy + h, x + dx : x + dx + w].astype(
-                _np.float64, copy=False
-            )
-            mad = float(_np.mean(_np.abs(pa - pb)))
+            pb = luma_b[y + dy : y + dy + h, x + dx : x + dx + w]
+            pb_f32 = pb if pb.dtype == _np.float32 else pb.astype(_np.float32, copy=False)
+            _np.subtract(pa_f32, pb_f32, out=buf)
+            _np.abs(buf, out=buf)
+            mad = float(buf.mean(dtype=_np.float64))
             if mad < best_mad:
                 best_mad = mad
                 best_shift = (dx, dy)
+                if mad == 0.0:
+                    return best_shift
         return best_shift
 
-    # Stage 1: 4x4 box/area-averaged sweep via 2D summed-area table (integral image)
-    # to prevent thin-stroke aliasing; keep top-12 candidates (+ (0, 0)).
+    # Stage 1: Exact 4x4 box-sum sweep via separable 4-tap float32 sums
+    # (prevents thin-stroke aliasing; sums avoid multiplying the full box grid by 1/16).
     h_s = h // s
     w_s = w // s
     ch = h_s * s
     cw = w_s * s
-    pa_box = (
-        patch_a[:ch, :cw]
-        .astype(_np.float64, copy=False)
+    pa_sum = (
+        pa_f32[:ch, :cw]
         .reshape(h_s, s, w_s, s)
-        .mean(axis=(1, 3))
+        .sum(axis=(1, 3), dtype=_np.float32)
     )
 
     min_y = min(y + dy for _, dy in valid_shifts)
     max_y = max(y + dy for _, dy in valid_shifts) + ch
     min_x = min(x + dx for dx, _ in valid_shifts)
     max_x = max(x + dx for dx, _ in valid_shifts) + cw
-    sub_b = luma_b[min_y:max_y, min_x:max_x].astype(_np.float64, copy=False)
-    sat = _np.zeros((sub_b.shape[0] + 1, sub_b.shape[1] + 1), dtype=_np.float64)
-    sat[1:, 1:] = _np.cumsum(_np.cumsum(sub_b, axis=0), axis=1)
-    inv_area = 1.0 / float(s * s)
+    sub_b = luma_b[min_y:max_y, min_x:max_x]
+    sub_b_f32 = sub_b if sub_b.dtype == _np.float32 else sub_b.astype(_np.float32, copy=False)
+    hsum = _np.add(sub_b_f32[:, :-3], sub_b_f32[:, 1:-2])
+    hsum += sub_b_f32[:, 2:-1]
+    hsum += sub_b_f32[:, 3:]
+    box_f32 = _np.add(hsum[:-3, :], hsum[1:-2, :])
+    box_f32 += hsum[2:-1, :]
+    box_f32 += hsum[3:, :]
 
     coarse_scores: list[tuple[float, int, int, int]] = []
+    coarse_buf = _np.empty_like(pa_sum)
     for idx, (dx, dy) in enumerate(valid_shifts):
         y0 = (y + dy) - min_y
-        y1 = y0 + ch
         x0 = (x + dx) - min_x
-        x1 = x0 + cw
-        pb_box = (
-            sat[y0 + s : y1 + 1 : s, x0 + s : x1 + 1 : s]
-            - sat[y0 : y1 - s + 1 : s, x0 + s : x1 + 1 : s]
-            - sat[y0 + s : y1 + 1 : s, x0 : x1 - s + 1 : s]
-            + sat[y0 : y1 - s + 1 : s, x0 : x1 - s + 1 : s]
-        ) * inv_area
-        cmad = float(_np.mean(_np.abs(pa_box - pb_box)))
-        coarse_scores.append((cmad, idx, dx, dy))
+        _np.subtract(pa_sum, box_f32[y0 : y0 + ch : s, x0 : x0 + cw : s], out=coarse_buf)
+        _np.abs(coarse_buf, out=coarse_buf)
+        csum = float(coarse_buf.sum(dtype=_np.float32))
+        coarse_scores.append((csum, idx, dx, dy))
 
     coarse_scores.sort(key=lambda item: (item[0], item[1]))
-    top_map: dict[tuple[int, int], int] = {
-        (item[2], item[3]): item[1] for item in coarse_scores[:12]
-    }
-    if (0, 0) in valid_shifts and (0, 0) not in top_map:
-        top_map[(0, 0)] = valid_shifts.index((0, 0))
-    candidates = [shift for shift, _idx in sorted(top_map.items(), key=lambda kv: kv[1])]
+    # Order Stage 2 best-coarse-first to tighten monotonic early-exit bound immediately.
+    candidates: list[tuple[int, int, int]] = [
+        (item[2], item[3], item[1]) for item in coarse_scores[:6]
+    ]
+    if (0, 0) in valid_shifts and all((dx, dy) != (0, 0) for dx, dy, _idx in candidates):
+        candidates.append((0, 0, valid_shifts.index((0, 0))))
 
-    # Stage 2: exact full-resolution NumPy MAD over selected candidates
+    # Stage 2: exact full-resolution SAD over selected candidates with
+    # cache-friendly 32-row strips and exact monotonic early-exit pruning.
+    pa_full = _np.ascontiguousarray(pa_f32)
+    strip = min(32, h)
+    buf = _np.empty((strip, w), dtype=_np.float32)
     best_shift = (0, 0)
-    best_mad = float("inf")
-    pa_full = patch_a.astype(_np.float64, copy=False)
-    for dx, dy in candidates:
-        pb_full = luma_b[y + dy : y + dy + h, x + dx : x + dx + w].astype(
-            _np.float64, copy=False
-        )
-        mad = float(_np.mean(_np.abs(pa_full - pb_full)))
-        if mad < best_mad:
-            best_mad = mad
+    best_sum = float("inf")
+    best_idx = 10**9
+    for dx, dy, idx in candidates:
+        pb = luma_b[y + dy : y + dy + h, x + dx : x + dx + w]
+        pb_f32 = pb if pb.dtype == _np.float32 else pb.astype(_np.float32, copy=False)
+        running = 0.0
+        aborted = False
+        for r0 in range(0, h, strip):
+            r1 = min(h, r0 + strip)
+            b_sl = buf[: r1 - r0]
+            _np.subtract(pa_full[r0:r1], pb_f32[r0:r1], out=b_sl)
+            _np.abs(b_sl, out=b_sl)
+            running += float(b_sl.sum(dtype=_np.float32))
+            if running > best_sum:
+                aborted = True
+                break
+        if not aborted and (running < best_sum or (running == best_sum and idx < best_idx)):
+            best_sum = running
             best_shift = (dx, dy)
+            best_idx = idx
+            if running == 0.0:
+                return best_shift
     return best_shift
 
 
@@ -871,17 +1032,8 @@ class VisualPrGate:
     def _load_image_rgb(self, source: bytes | str | Path) -> tuple[int, int, bytes, bytes]:
         """Load PNG, PPM, or SVG into ``(width, height, rgb_bytes, raw_bytes)``."""
         raw = _read_raw_bytes(source)
-        if raw.startswith(_PNG_MAGIC):
-            w, h, rgb = load_png_rgb(raw)
-            return w, h, rgb, raw
-        if raw[:2] in (b"P6", b"P3"):
-            w, h, rgb = load_ppm_rgb(raw)
-            return w, h, rgb, raw
-        text = raw.decode("utf-8", errors="replace")
-        if "<svg" in text.lower():
-            w, h, rgb = rasterize_svg_to_rgb(text)
-            return w, h, rgb, raw
-        raise ValueError("Unsupported image format; expected PNG, PPM (P6/P3), or SVG")
+        w, h, rgb = _decode_image_rgb_from_bytes(raw)
+        return w, h, rgb, raw
 
     def format_pr_markdown(self, receipt: VisualPrReceipt) -> str:
         """Render a GitHub PR comment Markdown summary table from a receipt."""
@@ -909,11 +1061,11 @@ class VisualPrGate:
         *,
         w_base: int,
         h_base: int,
-        rgb_base: bytes,
+        rgb_base: Any,
         raw_base: bytes,
         w_cand: int,
         h_cand: int,
-        rgb_cand: bytes,
+        rgb_cand: Any,
         raw_cand: bytes,
         mode: str,
         target_label: str,
@@ -927,11 +1079,9 @@ class VisualPrGate:
         ts = datetime.now(timezone.utc).isoformat()
         zero_stealth = _verify_zero_stealth_consent()
 
-        if len(rgb_cand) >= 3 and rgb_cand != rgb_base:
-            first_px = rgb_cand[:3]
-            if rgb_cand == first_px * (len(rgb_cand) // 3):
-                tier0_passed = False
-                tier0_findings = list(tier0_findings) + ["blank_frame_collapse:candidate_uniform_frame"]
+        if not _rgb_buffers_equal(rgb_cand, rgb_base) and _is_uniform_rgb(rgb_cand):
+            tier0_passed = False
+            tier0_findings = list(tier0_findings) + ["blank_frame_collapse:candidate_uniform_frame"]
 
         if (w_base, h_base) != (w_cand, h_cand):
             findings = list(tier0_findings) + [
@@ -963,7 +1113,7 @@ class VisualPrGate:
         mutated_tiles: list[TileDiffResult] = []
         tier2_shifts: dict[str, tuple[int, int]] = {}
 
-        if base_sha == cand_sha and rgb_base == rgb_cand:
+        if base_sha == cand_sha and _rgb_buffers_equal(rgb_base, rgb_cand):
             # Tier 1 exact SHA-256 fast path: skip per-pixel tile math entirely
             tiles_total = len(tiles)
             tiles_pruned = tiles_total
@@ -1079,7 +1229,16 @@ class VisualPrGate:
         ):
             budget = VisionSearchBudget(max_cost_usd=self.config.paid_budget_usd)
             pyramid = JevVisualPyramid(ask_pack_fn=ask_pack_fn, default_budget=budget)
-            cand_png = raw_cand if raw_cand.startswith(_PNG_MAGIC) else encode_png_rgb(w_cand, h_cand, rgb_cand)
+            cand_bytes = (
+                rgb_cand.tobytes()
+                if (_np is not None and isinstance(rgb_cand, _np.ndarray))
+                else rgb_cand
+            )
+            cand_png = (
+                raw_cand
+                if raw_cand.startswith(_PNG_MAGIC)
+                else encode_png_rgb(w_cand, h_cand, cand_bytes)
+            )
             if hasattr(pyramid, "escalate_changed_rois"):
                 esc_res = pyramid.escalate_changed_rois(
                     cand_png,
@@ -1178,18 +1337,18 @@ class VisualPrGate:
             )
             receipt.markdown_table = self.format_pr_markdown(receipt)
             return receipt
-        raw_b_peek = _read_raw_bytes(baseline)
-        raw_c_peek = _read_raw_bytes(candidate)
-        if not raw_b_peek.startswith(_PNG_MAGIC) and raw_b_peek[:2] not in (b"P6", b"P3"):
-            text_b = raw_b_peek.decode("utf-8", errors="replace")
-            text_c = raw_c_peek.decode("utf-8", errors="replace")
+        raw_b = _read_raw_bytes(baseline)
+        raw_c = _read_raw_bytes(candidate)
+        if not raw_b.startswith(_PNG_MAGIC) and raw_b[:2] not in (b"P6", b"P3"):
+            text_b = raw_b.decode("utf-8", errors="replace")
+            text_c = raw_c.decode("utf-8", errors="replace")
             if "<html" in text_b.lower() or "<!doctype html" in text_b.lower() or "<html" in text_c.lower():
                 ok, findings = diff_html_snapshots(text_b, text_c)
                 receipt = VisualPrReceipt(
                     verdict="PASS" if ok else "FAIL",
                     mode=mode,
-                    baseline_sha256=hashlib.sha256(raw_b_peek).hexdigest(),
-                    candidate_sha256=hashlib.sha256(raw_c_peek).hexdigest(),
+                    baseline_sha256=hashlib.sha256(raw_b).hexdigest(),
+                    candidate_sha256=hashlib.sha256(raw_c).hexdigest(),
                     tier0_passed=ok,
                     tier0_findings=findings,
                     tier1_confidence=1.0 if ok else 0.0,
@@ -1199,8 +1358,11 @@ class VisualPrGate:
                 )
                 receipt.markdown_table = self.format_pr_markdown(receipt)
                 return receipt
-        w_b, h_b, rgb_b, raw_b = self._load_image_rgb(baseline)
-        w_c, h_c, rgb_c, raw_c = self._load_image_rgb(candidate)
+        w_b, h_b, rgb_b = _decode_image_rgb_fast(raw_b)
+        if raw_b == raw_c:
+            w_c, h_c, rgb_c = w_b, h_b, rgb_b
+        else:
+            w_c, h_c, rgb_c = _decode_image_rgb_fast(raw_c)
         tier0_passed = True
         tier0_findings: list[str] = []
         if not raw_c.startswith(_PNG_MAGIC) and raw_c[:2] not in (b"P6", b"P3"):
@@ -1356,17 +1518,8 @@ class VisualPrGate:
 def _load_image_rgb_any(source: bytes | str | Path) -> tuple[int, int, bytes, bytes]:
     """Load PNG, PPM, or SVG into ``(width, height, rgb_bytes, raw_bytes)``."""
     raw = _read_raw_bytes(source)
-    if raw.startswith(_PNG_MAGIC):
-        w, h, rgb = load_png_rgb(raw)
-        return w, h, rgb, raw
-    if raw[:2] in (b"P6", b"P3"):
-        w, h, rgb = load_ppm_rgb(raw)
-        return w, h, rgb, raw
-    text = raw.decode("utf-8", errors="replace")
-    if "<svg" in text.lower():
-        w, h, rgb = rasterize_svg_to_rgb(text)
-        return w, h, rgb, raw
-    raise ValueError("Unsupported image format; expected PNG, PPM (P6/P3), or SVG")
+    w, h, rgb = _decode_image_rgb_from_bytes(raw)
+    return w, h, rgb, raw
 
 
 def compute_image_diff_metrics(
@@ -1380,15 +1533,36 @@ def compute_image_diff_metrics(
     dhash_max_hamming: int = 4,
 ) -> dict[str, Any]:
     """Compute SHA-256, 64-bit dHash, and overlapping tile-grid perceptual diff metrics."""
-    w_b, h_b, rgb_b, raw_b = _load_image_rgb_any(baseline)
-    w_c, h_c, rgb_c, raw_c = _load_image_rgb_any(candidate)
+    raw_b = _read_raw_bytes(baseline)
+    raw_c = _read_raw_bytes(candidate)
+    w_b, h_b, rgb_b = _decode_image_rgb_fast(raw_b)
+    if raw_b == raw_c:
+        w_c, h_c, rgb_c = w_b, h_b, rgb_b
+    else:
+        w_c, h_c, rgb_c = _decode_image_rgb_fast(raw_c)
 
     base_sha = hashlib.sha256(raw_b).hexdigest()
     cand_sha = hashlib.sha256(raw_c).hexdigest()
     exact_match = base_sha == cand_sha
 
-    base_png = raw_b if raw_b.startswith(_PNG_MAGIC) else encode_png_rgb(w_b, h_b, rgb_b)
-    cand_png = raw_c if raw_c.startswith(_PNG_MAGIC) else encode_png_rgb(w_c, h_c, rgb_c)
+    if raw_b.startswith(_PNG_MAGIC):
+        base_png = raw_b
+    else:
+        b_bytes = (
+            rgb_b.tobytes()
+            if (_np is not None and isinstance(rgb_b, _np.ndarray))
+            else rgb_b
+        )
+        base_png = encode_png_rgb(w_b, h_b, b_bytes)
+    if raw_c.startswith(_PNG_MAGIC):
+        cand_png = raw_c
+    else:
+        c_bytes = (
+            rgb_c.tobytes()
+            if (_np is not None and isinstance(rgb_c, _np.ndarray))
+            else rgb_c
+        )
+        cand_png = encode_png_rgb(w_c, h_c, c_bytes)
 
     baseline_dhash: str | None = None
     candidate_dhash: str | None = None
@@ -1403,11 +1577,9 @@ def compute_image_diff_metrics(
         dhash_hamming = None
 
     dimension_mismatch = (w_b, h_b) != (w_c, h_c)
-    blank_frame_collapse = False
-    if len(rgb_c) >= 3 and rgb_c != rgb_b:
-        first_px = rgb_c[:3]
-        if rgb_c == first_px * (len(rgb_c) // 3):
-            blank_frame_collapse = True
+    blank_frame_collapse = (
+        not _rgb_buffers_equal(rgb_c, rgb_b) and _is_uniform_rgb(rgb_c)
+    )
 
     if dimension_mismatch:
         return {
@@ -1922,6 +2094,41 @@ def verify_r7_before_after(
     )
 
 
+def format_visual_gate_error(
+    exc: BaseException,
+    *,
+    context: str | None = None,
+) -> dict[str, Any]:
+    """Format an exception from the visual PR gate into a deterministic error dict."""
+    if isinstance(exc, FileNotFoundError):
+        code = "file_not_found"
+    elif isinstance(exc, PermissionError):
+        code = "permission_denied"
+    elif isinstance(exc, OSError):
+        code = "os_error"
+    elif isinstance(exc, ValueError):
+        code = "invalid_input"
+    elif isinstance(exc, KillSwitchError):
+        code = "kill_switch"
+    elif isinstance(exc, BlockedOriginError):
+        code = "blocked_origin"
+    else:
+        code = "runtime_error"
+
+    payload: dict[str, Any] = {
+        "ok": False,
+        "verdict": "FAIL",
+        "error": code,
+        "detail": str(exc),
+    }
+    filename = getattr(exc, "filename", None)
+    if filename is not None:
+        payload["path"] = str(filename)
+    if context is not None:
+        payload["context"] = context
+    return payload
+
+
 def run_visual_pr_gate(
     baseline: bytes | str | Path,
     candidate: bytes | str | Path,
@@ -1940,6 +2147,35 @@ def run_visual_pr_gate(
         target_label=target_label,
         ask_pack_fn=ask_pack_fn,
     )
+
+
+def run_visual_pr_gate_safe(
+    baseline: bytes | str | Path,
+    candidate: bytes | str | Path,
+    *,
+    config: VisualPrGateConfig | None = None,
+    mode: str = "headless_ci",
+    target_label: str = "frame",
+    ask_pack_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Run :func:`run_visual_pr_gate` and return a deterministic JSON-safe dict.
+
+    Input/filesystem errors are translated via :func:`format_visual_gate_error`.
+    Safety exceptions (``KillSwitchError``, ``BlockedOriginError``) propagate
+    fail-closed.
+    """
+    try:
+        receipt = run_visual_pr_gate(
+            baseline,
+            candidate,
+            config=config,
+            mode=mode,
+            target_label=target_label,
+            ask_pack_fn=ask_pack_fn,
+        )
+    except (FileNotFoundError, PermissionError, OSError, ValueError) as exc:
+        return format_visual_gate_error(exc, context=target_label)
+    return {"ok": receipt.verdict != "FAIL", **receipt.to_dict()}
 
 
 def run_cli_visual_qa(

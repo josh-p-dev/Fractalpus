@@ -587,11 +587,770 @@ def _add_elegance_subparser(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_hands_subparser(parser: argparse.ArgumentParser) -> None:
+    import argparse
+
+    subparsers: argparse._SubParsersAction[Any] | None = None
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            subparsers = action
+            break
+    if subparsers is None:
+        subparsers = parser.add_subparsers(dest="command")
+
+    if "hands" in subparsers.choices:
+        return
+
+    tier_choices = ["isolated_hdesk", "watchable_vd", "foreground_copilot"]
+    hands_parser = subparsers.add_parser(
+        "hands",
+        help=(
+            "Universal Ghost Hands actuation: ANY native OS desktop app/GUI "
+            "(mouse+keyboard across Isolated HDESKs, Virtual Desktops 2..N, Co-Pilot) "
+            "+ parallel real browsers."
+        ),
+    )
+    hands_sub = hands_parser.add_subparsers(dest="hands_command", required=True)
+
+    # 1. status
+    p_status = hands_sub.add_parser(
+        "status",
+        help=(
+            "Probe Universal Desktop readiness (Isolated HDESK, Virtual Desktops 2..N, "
+            "Co-Pilot) and dual-mode real browser readiness."
+        ),
+    )
+    p_status.add_argument("--repo", default=".")
+    p_status.add_argument("--port", type=int, default=9222)
+    p_status.add_argument("--host", default="127.0.0.1")
+    p_status.add_argument("--no-cache", action="store_true")
+    p_status.add_argument("--no-cdp-probe", action="store_true")
+    p_status.add_argument("--json", action="store_true")
+
+    # 2. desktop
+    p_desktop = hands_sub.add_parser(
+        "desktop",
+        help=(
+            "Actuate ANY native OS desktop app/GUI/canvas/IDE with real mouse+keyboard "
+            "across Isolated HDESKs, Watchable Virtual Desktops 2..N, or Foreground Co-Pilot."
+        ),
+    )
+    p_desktop.add_argument("--app", required=True)
+    p_desktop.add_argument("--action", action="append", default=[])
+    p_desktop.add_argument("--tier", choices=tier_choices, default="isolated_hdesk")
+    p_desktop.add_argument("--copilot-armed", action="store_true")
+    p_desktop.add_argument("--dry-run", action="store_true")
+    p_desktop.add_argument("--repo", default=".")
+    p_desktop.add_argument("--json", action="store_true")
+
+    # 3. act
+    p_act = hands_sub.add_parser(
+        "act",
+        help=(
+            "Execute a universal goal across native OS desktop apps/GUIs "
+            "and/or hyper-parallel real browser tabs."
+        ),
+    )
+    p_act.add_argument("--goal", required=True)
+    p_act.add_argument("--surface", choices=["auto", "desktop", "browser"], default="auto")
+    p_act.add_argument("--app", default="")
+    p_act.add_argument("--urls", nargs="+", default=None)
+    p_act.add_argument("--tier", choices=tier_choices, default="isolated_hdesk")
+    p_act.add_argument("--mode", choices=["auto", "attach", "swarm"], default="auto")
+    p_act.add_argument("--max-tabs", type=int, default=16)
+    p_act.add_argument("--copilot-armed", action="store_true")
+    p_act.add_argument("--dry-run", action="store_true")
+    p_act.add_argument("--repo", default=".")
+    p_act.add_argument("--json", action="store_true")
+
+    # 4. windows
+    p_windows = hands_sub.add_parser(
+        "windows",
+        help="Discover open native OS desktop windows on the selected isolation tier.",
+    )
+    p_windows.add_argument("--tier", choices=tier_choices, default="isolated_hdesk")
+    p_windows.add_argument("--query", default="")
+    p_windows.add_argument("--repo", default=".")
+    p_windows.add_argument("--json", action="store_true")
+
+    # 5. capture
+    p_capture = hands_sub.add_parser(
+        "capture",
+        help="Capture a native OS desktop window or surface on the selected tier.",
+    )
+    p_capture.add_argument("--app", default="")
+    p_capture.add_argument("--hwnd", default="")
+    p_capture.add_argument("--tier", choices=tier_choices, default="isolated_hdesk")
+    p_capture.add_argument("--out", default="")
+    p_capture.add_argument("--repo", default=".")
+    p_capture.add_argument("--json", action="store_true")
+
+    # 6. browse
+    p_browse = hands_sub.add_parser(
+        "browse",
+        help="Drive hyper-parallel real browser tabs in attach or swarm mode.",
+    )
+    p_browse.add_argument("--urls", nargs="+", default=None)
+    p_browse.add_argument("--query", default="")
+    p_browse.add_argument("--max-tabs", type=int, default=16)
+    p_browse.add_argument("--mode", choices=["auto", "attach", "swarm"], default="auto")
+    p_browse.add_argument("--dry-run", action="store_true")
+    p_browse.add_argument("--repo", default=".")
+    p_browse.add_argument("--json", action="store_true")
+
+    # 7. attach
+    p_attach = hands_sub.add_parser(
+        "attach",
+        help="Probe or guide live Chrome/Edge CDP browser attachment.",
+    )
+    p_attach.add_argument("--port", type=int, default=9222)
+    p_attach.add_argument("--host", default="127.0.0.1")
+    p_attach.add_argument("--repo", default=".")
+    p_attach.add_argument("--json", action="store_true")
+
+    # 8. policy
+    p_policy = hands_sub.add_parser(
+        "policy",
+        help="Evaluate universal Ghost Hands Tier A/B and kill-switch policy.",
+    )
+    p_policy.add_argument("--action", required=True)
+    p_policy.add_argument("--target", default="")
+    p_policy.add_argument("--surface", choices=["universal", "desktop", "browser"], default="universal")
+    p_policy.add_argument("--tier", choices=tier_choices, default="isolated_hdesk")
+    p_policy.add_argument("--copilot-armed", action="store_true")
+    p_policy.add_argument("--repo", default=".")
+    p_policy.add_argument("--json", action="store_true")
+
+
+def _load_hands_bootstrap() -> Any:
+    existing = sys.modules.get("fractalpus.cul.autonomic_bootstrap")
+    if existing is not None:
+        return existing
+    spec_name = "_gh4_autonomic_bootstrap"
+    cached = sys.modules.get(spec_name)
+    if cached is not None:
+        return cached
+    try:
+        import importlib.util
+        from pathlib import Path
+
+        mod_path = Path(__file__).resolve().parent / "cul" / "autonomic_bootstrap.py"
+        if mod_path.is_file():
+            spec = importlib.util.spec_from_file_location(spec_name, str(mod_path))
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                if spec.name not in sys.modules:
+                    sys.modules[spec.name] = mod
+                try:
+                    spec.loader.exec_module(mod)
+                except Exception:
+                    sys.modules.pop(spec.name, None)
+                    raise
+                return mod
+    except Exception:
+        pass
+    try:
+        from fractalpus.cul import autonomic_bootstrap
+
+        return autonomic_bootstrap
+    except Exception:
+        pass
+    try:
+        cli_mod = _get_cli_mod()
+        loader = getattr(cli_mod, "_load_autonomic_bootstrap", None)
+        return loader() if callable(loader) else None
+    except Exception:
+        return None
+
+
+def _parse_hands_status_fast_args(
+    rest: list[str],
+) -> tuple[str, int, str, bool, bool, bool] | None:
+    """Parse `fractalpus hands status` flags without importing argparse.
+
+    Returns ``(repo_arg, port, host, no_cache, no_cdp_probe, as_json)`` or
+    ``None`` to fall back to argparse (e.g. for ``-h``/``--help`` or invalid tokens).
+    """
+    repo_arg = "."
+    port = 9222
+    host = "127.0.0.1"
+    no_cache = False
+    no_cdp_probe = False
+    as_json = False
+    i = 0
+    n = len(rest)
+    while i < n:
+        tok = rest[i]
+        if tok in ("-h", "--help"):
+            return None
+        if tok == "--no-cache":
+            no_cache = True
+            i += 1
+        elif tok == "--no-cdp-probe":
+            no_cdp_probe = True
+            i += 1
+        elif tok == "--json":
+            as_json = True
+            i += 1
+        elif tok == "--repo":
+            if i + 1 >= n:
+                return None
+            repo_arg = rest[i + 1]
+            i += 2
+        elif tok.startswith("--repo="):
+            repo_arg = tok[len("--repo=") :]
+            i += 1
+        elif tok == "--host":
+            if i + 1 >= n:
+                return None
+            host = rest[i + 1]
+            i += 2
+        elif tok.startswith("--host="):
+            host = tok[len("--host=") :]
+            i += 1
+        elif tok == "--port":
+            if i + 1 >= n:
+                return None
+            try:
+                port = int(rest[i + 1])
+            except ValueError:
+                return None
+            i += 2
+        elif tok.startswith("--port="):
+            try:
+                port = int(tok[len("--port=") :])
+            except ValueError:
+                return None
+            i += 1
+        else:
+            return None
+    return (repo_arg, port, host, no_cache, no_cdp_probe, as_json)
+
+
+def _hands_is_policy_paused_or_blocked(payload: dict[str, Any]) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    if payload.get("kill_switch_engaged"):
+        return True
+    if payload.get("paused_tier_b"):
+        return True
+    if payload.get("requires_human_handoff"):
+        return True
+    paused_count = payload.get("paused_tier_b_count")
+    if isinstance(paused_count, int) and not isinstance(paused_count, bool) and paused_count > 0:
+        return True
+    handoffs = payload.get("handoffs")
+    if handoffs:
+        return True
+    policy = payload.get("policy")
+    if isinstance(policy, dict):
+        if policy.get("kill_switch_engaged"):
+            return True
+        if policy.get("requires_human_handoff"):
+            return True
+        if str(policy.get("tier") or "").upper() in ("BLOCKED", "TIER_B"):
+            return True
+        if policy.get("allowed") is False:
+            return True
+    return False
+
+
+def _hands_exit_code(subcmd: str, payload: dict[str, Any]) -> int:
+    if subcmd in ("status", "policy", "attach"):
+        return 0
+    if subcmd in ("desktop", "act", "windows", "capture", "browse"):
+        if isinstance(payload, dict) and payload.get("ok") is True:
+            return 0
+        if isinstance(payload, dict) and _hands_is_policy_paused_or_blocked(payload):
+            return 2
+        return 1
+    return 0 if (isinstance(payload, dict) and payload.get("ok") is True) else 1
+
+
+def _hands_pick(sources: list[dict[str, Any]], *keys: str, default: Any = None) -> Any:
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        for key in keys:
+            if key in src and src[key] is not None:
+                return src[key]
+    return default
+
+
+def _hands_fmt_val(value: Any) -> str:
+    if value is None:
+        return "(none)"
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if isinstance(value, dict):
+        if "available" in value:
+            state = "available" if value.get("available") else "unavailable"
+            detail = value.get("path") or value.get("reason") or value.get("mode") or ""
+            return f"{state} ({detail})" if detail else state
+        if "ready" in value:
+            state = "ready" if value.get("ready") else "not ready"
+            detail = value.get("reason") or value.get("mode") or value.get("description") or ""
+            return f"{state} ({detail})" if detail else state
+        if "enabled" in value:
+            state = "enabled" if value.get("enabled") else "disabled"
+            detail = value.get("reason") or value.get("mode") or ""
+            return f"{state} ({detail})" if detail else state
+        parts = [f"{k}={v}" for k, v in value.items() if v is not None]
+        return ", ".join(parts) if parts else "(empty)"
+    if isinstance(value, (list, tuple)):
+        return ", ".join(str(item) for item in value) if value else "(none)"
+    return str(value)
+
+
+def _format_hands_human(subcmd: str, payload: dict[str, Any]) -> str:
+    data = payload if isinstance(payload, dict) else {"value": payload}
+    lines: list[str] = []
+
+    if subcmd == "status":
+        lines.append("Ghost Hands Status (Universal Desktop + Dual-Mode Real Browser):")
+        hint = _hands_pick([data], "readiness_hint", "hint", "summary")
+        if hint:
+            lines.append(f"  readiness_hint    : {hint}")
+
+        # 1. Universal Desktop Matrix FIRST
+        desktop = data.get("desktop") if isinstance(data.get("desktop"), dict) else {}
+        if not desktop and isinstance(data.get("universal_desktop"), dict):
+            desktop = data["universal_desktop"]
+        d_sources = [desktop, data]
+        def _fmt_bin(
+            sources: list[dict[str, Any]],
+            obj_key: str,
+            avail_keys: tuple[str, ...],
+            path_key: str,
+        ) -> str:
+            obj_val = _hands_pick(sources, obj_key)
+            if isinstance(obj_val, dict):
+                return _hands_fmt_val(obj_val)
+            avail = obj_val if obj_val is not None else _hands_pick(sources, *avail_keys)
+            path = _hands_pick(sources, path_key)
+            if isinstance(avail, bool):
+                if avail and path:
+                    return f"yes ({path})"
+                return "yes" if avail else "no"
+            if path:
+                return str(path)
+            return _hands_fmt_val(avail)
+
+        cul_cli_str = _fmt_bin(d_sources, "cul_cli", ("cul_cli_available",), "cul_cli_path")
+        culd_str = _fmt_bin(d_sources, "culd", ("culd_available", "culd_running"), "culd_path")
+        native_backend = _hands_pick(
+            d_sources,
+            "native_backend_available",
+            "native_backend",
+            "backend_available",
+            "backend",
+        )
+        platform_val = _hands_pick(d_sources, "platform", "os")
+        tiers_raw = _hands_pick(d_sources, "tiers", "desktop_tiers")
+        tiers_dict = tiers_raw if isinstance(tiers_raw, dict) else {}
+        tiers_seq = tiers_raw if isinstance(tiers_raw, (list, tuple, set)) else None
+        lines.append("Universal Desktop Matrix (native OS apps/GUIs/canvas/IDEs via mouse+keyboard):")
+        lines.append(f"  cul_cli           : {cul_cli_str}")
+        lines.append(f"  culd              : {culd_str}")
+        lines.append(f"  native_backend    : {_hands_fmt_val(native_backend)}")
+        lines.append(f"  platform          : {_hands_fmt_val(platform_val)}")
+        tier_labels = (
+            ("isolated_hdesk", "Isolated HDESK"),
+            ("watchable_vd", "Watchable Virtual Desktops 2..N"),
+            ("foreground_copilot", "Foreground Co-Pilot"),
+        )
+        for tier_key, tier_label in tier_labels:
+            if tiers_seq is not None:
+                tier_val: Any = "available" if tier_key in tiers_seq else "unavailable"
+            elif tier_key in tiers_dict:
+                tier_val = tiers_dict.get(tier_key)
+            else:
+                tier_val = _hands_pick(d_sources, tier_key)
+            lines.append(f"  tier {tier_label:31s}: {_hands_fmt_val(tier_val)}")
+
+        # 2. Dual-Mode Real Browser
+        browser = data.get("browser") if isinstance(data.get("browser"), dict) else {}
+        if not browser and isinstance(data.get("real_browser"), dict):
+            browser = data["real_browser"]
+        b_sources = [browser, data]
+        binary_path = _hands_pick(b_sources, "binary_path", "binary_name", "binary")
+        cdp_live = _hands_pick(b_sources, "cdp_live")
+        cdp_endpoint = _hands_pick(b_sources, "cdp_endpoint", "endpoint")
+        if not cdp_endpoint:
+            cdp_host = _hands_pick(b_sources, "cdp_host", "host")
+            cdp_port = _hands_pick(b_sources, "cdp_port", "port")
+            if cdp_host and cdp_port:
+                cdp_endpoint = f"http://{cdp_host}:{cdp_port}"
+        profile_dir = _hands_pick(b_sources, "persistent_profile_dir", "profile_dir")
+        attach_hint = _hands_pick(b_sources, "attach_launch_hint", "launch_shortcut")
+        lines.append("Dual-Mode Real Browser:")
+        lines.append(f"  binary            : {_hands_fmt_val(binary_path)}")
+        lines.append(f"  cdp_endpoint      : {_hands_fmt_val(cdp_endpoint)}")
+        lines.append(f"  cdp_live          : {_hands_fmt_val(cdp_live)}")
+        lines.append(f"  profile_dir       : {_hands_fmt_val(profile_dir)}")
+        if attach_hint:
+            lines.append(f"  attach_launch_hint: {attach_hint}")
+
+        # 3. Ghost Hands Modules
+        modules = _hands_pick([data], "modules", "ghost_hands_modules")
+        lines.append("Ghost Hands Modules:")
+        if isinstance(modules, dict) and modules:
+            for mod_name, mod_state in modules.items():
+                lines.append(f"  {mod_name:24s}: {_hands_fmt_val(mod_state)}")
+        elif isinstance(modules, (list, tuple)) and modules:
+            for item in modules:
+                lines.append(f"  - {_hands_fmt_val(item)}")
+        else:
+            lines.append("  (none reported)")
+
+        # 4. Kill-Switch & Tier A/B Policy
+        authority = data.get("authority") if isinstance(data.get("authority"), dict) else {}
+        policy = data.get("policy") if isinstance(data.get("policy"), dict) else {}
+        if not policy and isinstance(data.get("safety"), dict):
+            policy = data["safety"]
+        p_sources = [s for s in (authority, policy, data) if s]
+        kill_switch = _hands_pick(p_sources, "kill_switch_engaged", "kill_switch")
+        kill_switch_path = _hands_pick(p_sources, "kill_switch_path")
+        autonomic_default = _hands_pick(p_sources, "autonomic_default")
+        tier_a = _hands_pick(p_sources, "tier_a_summary", "tier_a", "tier_a_enabled", "tier_a_policy")
+        tier_b = _hands_pick(p_sources, "tier_b_summary", "tier_b", "tier_b_mode", "tier_b_policy", "paused_tier_b")
+        lines.append("Policy & Kill-Switch:")
+        lines.append(f"  kill_switch       : {_hands_fmt_val(kill_switch)}")
+        if kill_switch_path is not None and kill_switch_path != "":
+            lines.append(f"  kill_switch_path  : {_hands_fmt_val(kill_switch_path)}")
+        if autonomic_default is not None:
+            lines.append(f"  autonomic_default : {_hands_fmt_val(autonomic_default)}")
+        if tier_a is not None and tier_a != "":
+            lines.append(f"  tier_a            : {_hands_fmt_val(tier_a)}")
+        if tier_b is not None and tier_b != "":
+            lines.append(f"  tier_b            : {_hands_fmt_val(tier_b)}")
+
+        # 5. Probe timing / cache
+        probe_ms = _hands_pick([data], "probe_ms")
+        cache_state = _hands_pick([data], "cache_hit", "from_cache", "cached")
+        cache_suffix = ""
+        if cache_state is not None:
+            cache_suffix = " (cached)" if cache_state else " (fresh)"
+        if probe_ms is not None:
+            lines.append(f"Probe: {probe_ms} ms{cache_suffix}")
+        elif cache_suffix:
+            lines.append(f"Probe:{cache_suffix}")
+        return "\n".join(lines)
+
+    if subcmd == "attach":
+        lines.append("Ghost Hands Browser Attach:")
+        cdp_live = data.get("cdp_live")
+        endpoint = _hands_pick([data], "cdp_endpoint", "endpoint")
+        if not endpoint:
+            host = data.get("host") or data.get("cdp_host")
+            port = data.get("port") or data.get("cdp_port")
+            if host and port:
+                endpoint = f"http://{host}:{port}"
+        ws_url = _hands_pick([data], "ws_debugger_url", "webSocketDebuggerUrl")
+        version = _hands_pick([data], "browser_version", "version")
+        profile_dir = _hands_pick([data], "persistent_profile_dir", "profile_dir")
+        launch_shortcut = _hands_pick([data], "launch_shortcut", "attach_launch_hint")
+        if cdp_live or ws_url or data.get("attached") is True:
+            lines.append(f"  status            : connected")
+            if endpoint:
+                lines.append(f"  cdp_endpoint      : {endpoint}")
+            if version is not None:
+                lines.append(f"  version           : {_hands_fmt_val(version)}")
+            if profile_dir:
+                lines.append(f"  profile_dir       : {profile_dir}")
+            if ws_url:
+                lines.append(f"  ws_debugger_url   : {ws_url}")
+        else:
+            lines.append(f"  status            : not attached")
+            if endpoint:
+                lines.append(f"  cdp_endpoint      : {endpoint}")
+            if profile_dir:
+                lines.append(f"  profile_dir       : {profile_dir}")
+            if launch_shortcut:
+                lines.append(f"  launch_shortcut   : {launch_shortcut}")
+            msg = _hands_pick([data], "guidance", "message", "reason", "hint")
+            if msg:
+                lines.append(f"  hint              : {msg}")
+        return "\n".join(lines)
+
+    if subcmd == "policy":
+        lines.append("Ghost Hands Policy Decision:")
+        for label, key in (
+            ("tier", "tier"),
+            ("allowed", "allowed"),
+            ("human_handoff", "requires_human_handoff"),
+            ("rule_id", "rule_id"),
+            ("reason", "reason"),
+            ("handoff_hint", "handoff_hint"),
+        ):
+            if key in data and data[key] not in (None, ""):
+                lines.append(f"  {label:18s}: {_hands_fmt_val(data[key])}")
+        if data.get("kill_switch_engaged"):
+            lines.append("  kill_switch       : engaged")
+        return "\n".join(lines)
+
+    # desktop, act, windows, capture, browse
+    if data.get("ok") is True:
+        status_word = "OK"
+    elif _hands_is_policy_paused_or_blocked(data):
+        status_word = "PAUSED/BLOCKED"
+    else:
+        status_word = "FAILED"
+    lines.append(f"Ghost Hands {subcmd.title()}: {status_word}")
+
+    for label, keys in (
+        ("surface", ("resolved_surface", "surface")),
+        ("backend", ("backend",)),
+        ("tier", ("desktop_tier", "tier")),
+        ("app", ("app",)),
+        ("goal", ("goal",)),
+        ("mode", ("mode",)),
+        ("dry_run", ("dry_run",)),
+        ("query", ("query",)),
+        ("out_path", ("out_path", "path")),
+        ("hwnd", ("hwnd",)),
+        ("summary", ("summary", "message")),
+        ("error", ("error",)),
+        ("reason", ("reason",)),
+    ):
+        val = _hands_pick([data], *keys)
+        if val is not None and val != "":
+            lines.append(f"  {label:18s}: {_hands_fmt_val(val)}")
+
+    if subcmd == "capture" and data.get("captured") not in (None, ""):
+        lines.append(f"  captured          : {_hands_fmt_val(data['captured'])}")
+
+    if subcmd == "windows":
+        windows = data.get("windows")
+        if isinstance(windows, list):
+            lines.append(f"  window_count      : {len(windows)}")
+            for win in windows[:20]:
+                if isinstance(win, dict):
+                    w_title = win.get("title") or win.get("name") or "(untitled)"
+                    w_hwnd = win.get("hwnd") or win.get("id") or ""
+                    w_app = win.get("app") or win.get("process") or ""
+                    meta = ", ".join(str(x) for x in (w_hwnd, w_app) if x)
+                    lines.append(f"  - {w_title} ({meta})" if meta else f"  - {w_title}")
+                else:
+                    lines.append(f"  - {win}")
+
+    if subcmd == "browse":
+        tabs = data.get("tabs")
+        if isinstance(tabs, list):
+            lines.append(f"  tab_count         : {len(tabs)}")
+        elif data.get("tab_count") is not None:
+            lines.append(f"  tab_count         : {data['tab_count']}")
+        urls = data.get("urls")
+        if isinstance(urls, list) and urls:
+            lines.append(f"  urls              : {len(urls)}")
+
+    if subcmd in ("desktop", "act"):
+        for list_key, label in (("actions", "action_count"), ("steps", "step_count"), ("results", "result_count")):
+            seq = data.get(list_key)
+            if isinstance(seq, list):
+                lines.append(f"  {label:18s}: {len(seq)}")
+
+    policy = data.get("policy") if isinstance(data.get("policy"), dict) else {}
+    if policy:
+        p_tier = policy.get("tier")
+        p_allowed = policy.get("allowed")
+        p_rule = policy.get("rule_id")
+        p_reason = policy.get("reason")
+        p_hint = policy.get("handoff_hint")
+        parts = []
+        if p_tier is not None:
+            parts.append(f"tier={p_tier}")
+        if p_allowed is not None:
+            parts.append(f"allowed={_hands_fmt_val(p_allowed)}")
+        if p_rule:
+            parts.append(f"rule={p_rule}")
+        if parts:
+            lines.append(f"  policy            : {', '.join(parts)}")
+        if p_reason:
+            lines.append(f"  policy_reason     : {p_reason}")
+        if p_hint:
+            lines.append(f"  handoff_hint      : {p_hint}")
+
+    if data.get("requires_human_handoff"):
+        lines.append("  human_handoff     : required")
+    paused_count = data.get("paused_tier_b_count")
+    if isinstance(paused_count, int) and not isinstance(paused_count, bool) and paused_count > 0:
+        lines.append(f"  paused_tier_b     : {paused_count}")
+    elif data.get("paused_tier_b"):
+        lines.append(f"  paused_tier_b     : {_hands_fmt_val(data['paused_tier_b'])}")
+    handoffs = data.get("handoffs")
+    if isinstance(handoffs, list) and handoffs:
+        lines.append(f"  handoffs          : {len(handoffs)}")
+        for h in handoffs[:5]:
+            lines.append(f"  - {_hands_fmt_val(h)}")
+    guidance = _hands_pick([data], "handoff_hint", "guidance", "next_step", "hint")
+    if guidance and (not policy or guidance != policy.get("handoff_hint")):
+        lines.append(f"  guidance          : {guidance}")
+
+    return "\n".join(lines)
+
+
+def _handle_hands_status_fast(
+    repo_arg: str,
+    port: int,
+    host: str,
+    no_cache: bool,
+    no_cdp_probe: bool,
+    as_json: bool,
+) -> int:
+    import json
+
+    ab = _load_hands_bootstrap()
+    if ab is None:
+        if as_json:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": "autonomic_bootstrap_unavailable",
+                        "message": "Ghost Hands autonomic_bootstrap module is unavailable.",
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(
+                "error: Ghost Hands autonomic_bootstrap module is unavailable.",
+                file=sys.stderr,
+            )
+        return 1
+    payload = ab.probe_ghost_hands_readiness(
+        repo_root=repo_arg,
+        use_cache=not no_cache,
+        cdp_host=host,
+        cdp_port=port,
+        probe_cdp_socket=not no_cdp_probe,
+    )
+    if as_json:
+        print(json.dumps(payload, indent=2, default=str))
+    else:
+        print(_format_hands_human("status", payload))
+    return 0
+
+
+def _handle_hands(args: argparse.Namespace) -> int:
+    import json
+
+    as_json = bool(getattr(args, "json", False))
+    subcmd = str(getattr(args, "hands_command", "") or "")
+    ab = _load_hands_bootstrap()
+    if ab is None:
+        if as_json:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": "autonomic_bootstrap_unavailable",
+                        "message": "Ghost Hands autonomic_bootstrap module is unavailable.",
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(
+                "error: Ghost Hands autonomic_bootstrap module is unavailable.",
+                file=sys.stderr,
+            )
+        return 1
+
+    if subcmd == "status":
+        payload = ab.probe_ghost_hands_readiness(
+            repo_root=args.repo,
+            use_cache=not args.no_cache,
+            cdp_host=args.host,
+            cdp_port=args.port,
+            probe_cdp_socket=not args.no_cdp_probe,
+        )
+    elif subcmd == "desktop":
+        payload = ab.dispatch_hands_desktop(
+            app=args.app,
+            actions=args.action or None,
+            desktop_tier=args.tier,
+            repo_root=args.repo,
+            dry_run=args.dry_run,
+            copilot_armed=args.copilot_armed,
+        )
+    elif subcmd == "act":
+        payload = ab.dispatch_hands_act(
+            goal=args.goal,
+            surface=args.surface,
+            app=args.app,
+            urls=args.urls,
+            desktop_tier=args.tier,
+            mode=args.mode,
+            max_tabs=args.max_tabs,
+            repo_root=args.repo,
+            dry_run=args.dry_run,
+            copilot_armed=args.copilot_armed,
+        )
+    elif subcmd == "windows":
+        payload = ab.discover_desktop_windows(
+            repo_root=args.repo,
+            desktop_tier=args.tier,
+            query=args.query,
+        )
+    elif subcmd == "capture":
+        payload = ab.capture_desktop_surface(
+            repo_root=args.repo,
+            app=args.app,
+            hwnd=args.hwnd,
+            desktop_tier=args.tier,
+            out_path=args.out,
+        )
+    elif subcmd == "browse":
+        payload = ab.dispatch_hands_browse(
+            urls=args.urls,
+            query=args.query,
+            max_tabs=args.max_tabs,
+            mode=args.mode,
+            repo_root=args.repo,
+            dry_run=args.dry_run,
+        )
+    elif subcmd == "attach":
+        payload = ab.dispatch_hands_attach(
+            port=args.port,
+            host=args.host,
+            repo_root=args.repo,
+        )
+    elif subcmd == "policy":
+        payload = ab.evaluate_hands_policy(
+            action=args.action,
+            target=args.target,
+            surface=args.surface,
+            desktop_tier=args.tier,
+            repo_root=args.repo,
+            context={"copilot_armed": bool(args.copilot_armed)},
+        )
+    else:
+        err_payload = {
+            "ok": False,
+            "error": "unknown_hands_command",
+            "message": f"Unknown hands subcommand: {subcmd}",
+        }
+        if as_json:
+            print(json.dumps(err_payload, indent=2))
+        else:
+            print(f"error: Unknown hands subcommand: {subcmd}", file=sys.stderr)
+        return 1
+
+    if as_json:
+        print(json.dumps(payload, indent=2, default=str))
+    else:
+        print(_format_hands_human(subcmd, payload))
+    return _hands_exit_code(subcmd, payload)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = _get_cli_mod().build_parser()
     _add_evolve_subparser(parser)
     _add_ci_local_subparser(parser)
     _add_elegance_subparser(parser)
+    _add_hands_subparser(parser)
     return parser
 
 
@@ -989,6 +1748,17 @@ def main(argv: list[str] | None = None) -> int:
         parsed_status = _parse_status_fast_args(effective_argv[1:])
         if parsed_status is not None:
             return _handle_status_fast(*parsed_status)
+    if effective_argv and effective_argv[0] == "hands":
+        if len(effective_argv) >= 2 and effective_argv[1] == "status":
+            parsed_hands_status = _parse_hands_status_fast_args(effective_argv[2:])
+            if parsed_hands_status is not None:
+                return _handle_hands_status_fast(*parsed_hands_status)
+        import argparse
+
+        hands_root = argparse.ArgumentParser(prog="fractalpus")
+        _add_hands_subparser(hands_root)
+        args = hands_root.parse_args(effective_argv)
+        return _handle_hands(args)
     if effective_argv and effective_argv[0] == "evolve":
         parser = build_parser()
         args = parser.parse_args(effective_argv)

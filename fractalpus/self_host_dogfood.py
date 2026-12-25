@@ -24,6 +24,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import subprocess
 import sys
 import tempfile
 import time
@@ -2006,6 +2007,392 @@ def _run_stage_rsi_empirical_checks(
 
 
 # ---------------------------------------------------------------------------
+# Public API: Downstream Onboarding Defaults Verification
+# ---------------------------------------------------------------------------
+
+_ONBOARD_CONCURRENCY_KEYS: tuple[tuple[str, str], ...] = (
+    ("topology", "max_parallel_l1"),
+    ("topology", "max_parallel_l2_per_l1"),
+    ("topology", "max_parallel_l3_per_l2"),
+    ("topology", "max_subagents_per_l3"),
+    ("topology", "max_workers_per_l2"),
+    ("planning", "default_max_l2_per_l1"),
+)
+_ONBOARD_GHOST_HANDS_KEYS: tuple[str, ...] = (
+    "enabled",
+    "tier_a_autonomous",
+    "tier_b_require_human_confirm",
+    "hard_privacy_rail",
+    "captures_outside_git",
+)
+_ONBOARD_GITIGNORE_ENTRIES: tuple[str, ...] = (
+    ".ops/",
+    ".ops/captures/",
+    "*.cul-capture.png",
+    "*.cul-capture.mp4",
+)
+_ONBOARD_CONSUMER_PYPROJECT = (
+    '[project]\n'
+    'name = "dogfood-consumer"\n'
+    'version = "0.1.0"\n'
+)
+_ONBOARD_PROBE_SCRIPT = """
+import json
+from pathlib import Path
+import sys
+
+temp_repo = Path(sys.argv[1]).resolve()
+import fractalpus
+from fractalpus.doctor import run_doctor
+from fractalpus.polyglot_onboard import apply_onboarding, synthesize_ops_config
+
+config_path = apply_onboarding(temp_repo)
+config = json.loads(config_path.read_text(encoding="utf-8"))
+synthesized = synthesize_ops_config(temp_repo)
+synthesize_consistent = (synthesized == config)
+gitignore_path = temp_repo / ".gitignore"
+gitignore_text = gitignore_path.read_text(encoding="utf-8") if gitignore_path.is_file() else ""
+
+doctor_clean_ok = False
+doctor_error = None
+try:
+    doctor_res = run_doctor(temp_repo, check="config.schema_valid")
+    doctor_clean_ok = (
+        isinstance(doctor_res, dict)
+        and "schema_version" in doctor_res
+        and isinstance(doctor_res.get("checks"), list)
+    )
+except Exception as exc:
+    doctor_clean_ok = False
+    doctor_error = f"{exc.__class__.__name__}: {exc}"
+
+print(json.dumps({
+    "fractalpus_file": str(Path(fractalpus.__file__).resolve()),
+    "config": config,
+    "synthesize_consistent": synthesize_consistent,
+    "gitignore_text": gitignore_text,
+    "doctor_clean_ok": doctor_clean_ok,
+    "doctor_error": doctor_error,
+}))
+""".strip()
+
+
+def _seed_onboarding_consumer_repo(temp_repo: Path) -> Path:
+    temp_repo.mkdir(parents=True, exist_ok=True)
+    (temp_repo / "pyproject.toml").write_text(
+        _ONBOARD_CONSUMER_PYPROJECT,
+        encoding="utf-8",
+        newline="\n",
+    )
+    return temp_repo
+
+
+def _evaluate_onboarding_payload(
+    *,
+    config: dict[str, Any],
+    gitignore_text: str,
+    doctor_clean_ok: bool,
+    synthesize_consistent: bool,
+) -> dict[str, Any]:
+    missing_or_capped_concurrency_keys: list[str] = []
+    for section_name, key in _ONBOARD_CONCURRENCY_KEYS:
+        section = config.get(section_name)
+        if not (isinstance(section, dict) and key in section and section[key] is None):
+            missing_or_capped_concurrency_keys.append(f"{section_name}.{key}")
+    all_6_concurrency_keys_unlimited = len(missing_or_capped_concurrency_keys) == 0
+
+    ghost_hands = config.get("ghost_hands")
+    ghost_hands_failed_keys: list[str] = []
+    if not isinstance(ghost_hands, dict):
+        ghost_hands_failed_keys = [f"ghost_hands.{k}" for k in _ONBOARD_GHOST_HANDS_KEYS]
+    else:
+        for key in _ONBOARD_GHOST_HANDS_KEYS:
+            if ghost_hands.get(key) is not True:
+                ghost_hands_failed_keys.append(f"ghost_hands.{key}")
+    ghost_hands_default_on = len(ghost_hands_failed_keys) == 0
+
+    gitignore_lines = {line.strip() for line in gitignore_text.splitlines()}
+    missing_gitignore_entries = [
+        entry for entry in _ONBOARD_GITIGNORE_ENTRIES if entry not in gitignore_lines
+    ]
+    gitignore_hard_privacy_ok = len(missing_gitignore_entries) == 0
+
+    return {
+        "all_6_concurrency_keys_unlimited": all_6_concurrency_keys_unlimited,
+        "missing_or_capped_concurrency_keys": missing_or_capped_concurrency_keys,
+        "ghost_hands_default_on": ghost_hands_default_on,
+        "ghost_hands_failed_keys": ghost_hands_failed_keys,
+        "gitignore_hard_privacy_ok": gitignore_hard_privacy_ok,
+        "missing_gitignore_entries": missing_gitignore_entries,
+        "doctor_clean_ok": bool(doctor_clean_ok),
+        "synthesize_consistent": bool(synthesize_consistent),
+    }
+
+
+def _run_onboarding_probe_subprocess(
+    *,
+    temp_repo: Path,
+    cwd: Path,
+    env: dict[str, str],
+) -> tuple[dict[str, Any] | None, str | None]:
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", _ONBOARD_PROBE_SCRIPT, str(temp_repo)],
+            cwd=str(cwd),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return None, f"{exc.__class__.__name__}: {exc}"
+
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        if len(detail) > 400:
+            detail = detail[-400:]
+        return None, f"returncode={proc.returncode}: {detail}"
+
+    try:
+        payload = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        return None, f"JSONDecodeError: {exc}"
+
+    if not isinstance(payload, dict):
+        return None, f"Unexpected probe JSON type: {type(payload).__name__}"
+    return payload, None
+
+
+def verify_downstream_onboarding_defaults(
+    ops_dir: str | Path,
+    *,
+    live_mode: bool = True,
+    repo_root: str | Path | None = None,
+) -> EngineStageReceipt:
+    """Verify downstream polyglot onboarding defaults, privacy rails, and clean PYTHONPATH."""
+    t0 = time.perf_counter()
+    repo_path = (
+        Path(__file__).resolve().parents[1]
+        if repo_root is None
+        else Path(repo_root).resolve()
+    )
+    ops_path = Path(ops_dir).resolve()
+    ops_path.mkdir(parents=True, exist_ok=True)
+
+    installed_wheel_available = False
+    pythonpath_empty_installed_ok = False
+    pythonpath_empty_subprocess_ok = False
+    subprocess_mode = "skipped_unit_only" if not live_mode else "subprocess_failed"
+    errors: list[str] = []
+    payload: dict[str, Any] | None = None
+
+    with tempfile.TemporaryDirectory(prefix="dogfood_onboard_", dir=str(ops_path)) as tmp_root:
+        tmp_base = Path(tmp_root)
+
+        if not live_mode:
+            temp_repo = _seed_onboarding_consumer_repo(tmp_base / "consumer_unit")
+            try:
+                from fractalpus.doctor import run_doctor
+                from fractalpus.polyglot_onboard import apply_onboarding, synthesize_ops_config
+
+                config_path = apply_onboarding(temp_repo)
+                config = json.loads(config_path.read_text(encoding="utf-8"))
+                synthesized = synthesize_ops_config(temp_repo)
+                gitignore_path = temp_repo / ".gitignore"
+                gitignore_text = (
+                    gitignore_path.read_text(encoding="utf-8")
+                    if gitignore_path.is_file()
+                    else ""
+                )
+                doctor_clean_ok = False
+                doctor_error: str | None = None
+                try:
+                    doctor_res = run_doctor(temp_repo, check="config.schema_valid")
+                    doctor_clean_ok = (
+                        isinstance(doctor_res, dict)
+                        and "schema_version" in doctor_res
+                        and isinstance(doctor_res.get("checks"), list)
+                    )
+                except Exception as exc:
+                    doctor_clean_ok = False
+                    doctor_error = f"{exc.__class__.__name__}: {exc}"
+                payload = {
+                    "config": config,
+                    "synthesize_consistent": bool(synthesized == config),
+                    "gitignore_text": gitignore_text,
+                    "doctor_clean_ok": doctor_clean_ok,
+                    "doctor_error": doctor_error,
+                }
+                if doctor_error:
+                    errors.append(doctor_error)
+            except Exception as exc:
+                errors.append(f"{exc.__class__.__name__}: {exc}")
+        else:
+            clean_env = dict(os.environ)
+            clean_env["PYTHONPATH"] = ""
+
+            temp_repo_installed = _seed_onboarding_consumer_repo(tmp_base / "consumer_installed")
+            attempt1_payload, attempt1_error = _run_onboarding_probe_subprocess(
+                temp_repo=temp_repo_installed,
+                cwd=temp_repo_installed,
+                env=clean_env,
+            )
+            if attempt1_payload is not None:
+                installed_wheel_available = True
+                pythonpath_empty_installed_ok = True
+            elif attempt1_error:
+                errors.append(f"installed_probe: {attempt1_error}")
+
+            target_pkg_dir = (repo_path / "fractalpus").resolve()
+            loaded_file = (
+                attempt1_payload.get("fractalpus_file")
+                if attempt1_payload is not None
+                else None
+            )
+            loaded_dir = (
+                Path(loaded_file).resolve().parent
+                if isinstance(loaded_file, str) and loaded_file
+                else None
+            )
+            needs_checkout_attempt = (not pythonpath_empty_installed_ok) or (
+                (repo_path / "fractalpus" / "polyglot_onboard.py").is_file()
+                and loaded_dir != target_pkg_dir
+            )
+
+            if needs_checkout_attempt:
+                temp_repo_checkout = _seed_onboarding_consumer_repo(tmp_base / "consumer_checkout")
+                attempt2_payload, attempt2_error = _run_onboarding_probe_subprocess(
+                    temp_repo=temp_repo_checkout,
+                    cwd=repo_path,
+                    env=clean_env,
+                )
+                if attempt2_payload is not None:
+                    payload = attempt2_payload
+                    pythonpath_empty_subprocess_ok = True
+                    subprocess_mode = (
+                        "installed_and_worktree_verified"
+                        if pythonpath_empty_installed_ok
+                        else "checkout_cwd_fallback"
+                    )
+                elif attempt1_payload is not None:
+                    payload = attempt1_payload
+                    pythonpath_empty_subprocess_ok = True
+                    subprocess_mode = "installed_site_packages"
+                    if attempt2_error:
+                        errors.append(f"checkout_probe: {attempt2_error}")
+                else:
+                    pythonpath_empty_subprocess_ok = False
+                    subprocess_mode = "subprocess_failed"
+                    if attempt2_error:
+                        errors.append(f"checkout_probe: {attempt2_error}")
+            else:
+                payload = attempt1_payload
+                pythonpath_empty_subprocess_ok = True
+                subprocess_mode = "installed_site_packages"
+
+    raw_config = payload.get("config") if isinstance(payload, dict) else None
+    eval_res = _evaluate_onboarding_payload(
+        config=raw_config if isinstance(raw_config, dict) else {},
+        gitignore_text=(
+            str(payload.get("gitignore_text", "")) if isinstance(payload, dict) else ""
+        ),
+        doctor_clean_ok=(
+            bool(payload.get("doctor_clean_ok")) if isinstance(payload, dict) else False
+        ),
+        synthesize_consistent=(
+            bool(payload.get("synthesize_consistent")) if isinstance(payload, dict) else False
+        ),
+    )
+    if isinstance(payload, dict) and payload.get("doctor_error"):
+        doctor_err_str = str(payload["doctor_error"])
+        if doctor_err_str not in errors:
+            errors.append(doctor_err_str)
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    defaults_ok = bool(
+        eval_res["all_6_concurrency_keys_unlimited"]
+        and eval_res["ghost_hands_default_on"]
+        and eval_res["gitignore_hard_privacy_ok"]
+        and eval_res["doctor_clean_ok"]
+    )
+
+    if not live_mode:
+        ok = defaults_ok
+        evidence_class: EvidenceClass = "synthetic_smoke" if ok else "degraded"
+        live_verified = False
+        unit_verified = bool(ok)
+        synthetic_smoke_ok = bool(ok)
+        status = "ok" if ok else "degraded"
+    else:
+        ok = bool(pythonpath_empty_subprocess_ok and defaults_ok)
+        if ok:
+            status = "ok"
+            evidence_class = "live_local_os_or_fs"
+            live_verified = True
+            unit_verified = True
+            synthetic_smoke_ok = True
+        else:
+            status = "degraded"
+            evidence_class = "degraded"
+            live_verified = False
+            unit_verified = False
+            synthetic_smoke_ok = False
+
+    metrics: dict[str, Any] = {
+        "installed_wheel_available": installed_wheel_available,
+        "pythonpath_empty_installed_ok": pythonpath_empty_installed_ok,
+        "pythonpath_empty_subprocess_ok": pythonpath_empty_subprocess_ok,
+        "all_6_concurrency_keys_unlimited": eval_res["all_6_concurrency_keys_unlimited"],
+        "ghost_hands_default_on": eval_res["ghost_hands_default_on"],
+        "gitignore_hard_privacy_ok": eval_res["gitignore_hard_privacy_ok"],
+        "doctor_clean_ok": eval_res["doctor_clean_ok"],
+        "synthesize_consistent": eval_res["synthesize_consistent"],
+        "subprocess_mode": subprocess_mode,
+        "missing_or_capped_concurrency_keys": eval_res["missing_or_capped_concurrency_keys"],
+        "ghost_hands_failed_keys": eval_res["ghost_hands_failed_keys"],
+        "missing_gitignore_entries": eval_res["missing_gitignore_entries"],
+    }
+
+    return EngineStageReceipt(
+        engine_id="downstream_onboarding_checks",
+        stage_name="Downstream Onboarding Defaults & Clean PYTHONPATH Verification",
+        status=status,
+        unit_verified=unit_verified,
+        live_verified=live_verified,
+        latency_ms=elapsed_ms,
+        metrics=metrics,
+        measured_benefit={
+            "all_6_concurrency_keys_unlimited": int(eval_res["all_6_concurrency_keys_unlimited"]),
+            "ghost_hands_default_on": int(eval_res["ghost_hands_default_on"]),
+            "gitignore_hard_privacy_ok": int(eval_res["gitignore_hard_privacy_ok"]),
+            "doctor_clean_ok": int(eval_res["doctor_clean_ok"]),
+            "pythonpath_empty_subprocess_ok": int(pythonpath_empty_subprocess_ok),
+        },
+        modeled_benefit={
+            "is_modeled": False,
+            "assumptions": "Direct downstream onboarding verification; zero modeled uplift.",
+            "estimated_tokens_saved": 0,
+        },
+        error="; ".join(errors) if errors else None,
+        evidence_class=evidence_class,
+        synthetic_smoke_ok=synthetic_smoke_ok,
+        provenance_summary=(
+            f"live_mode={live_mode}; subprocess_mode={subprocess_mode}; "
+            f"installed_wheel_available={installed_wheel_available}; "
+            f"pythonpath_empty_installed_ok={pythonpath_empty_installed_ok}; "
+            f"pythonpath_empty_subprocess_ok={pythonpath_empty_subprocess_ok}; "
+            f"all_6_concurrency_keys_unlimited={eval_res['all_6_concurrency_keys_unlimited']}; "
+            f"ghost_hands_default_on={eval_res['ghost_hands_default_on']}; "
+            f"gitignore_hard_privacy_ok={eval_res['gitignore_hard_privacy_ok']}; "
+            f"doctor_clean_ok={eval_res['doctor_clean_ok']}."
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
 # Public Orchestrator
 # ---------------------------------------------------------------------------
 
@@ -2095,6 +2482,24 @@ def run_self_host_dogfood_cycle(
         "metrics": rsi_empirical_stage.metrics,
     }
 
+    downstream_onboarding_stage = _run_stage_safely(
+        "downstream_onboarding_checks",
+        "Downstream Onboarding Defaults & Clean PYTHONPATH Verification",
+        lambda: verify_downstream_onboarding_defaults(
+            ops_path,
+            live_mode=live_mode,
+            repo_root=repo_path,
+        ),
+    )
+    validate_stage_honesty(downstream_onboarding_stage)
+    downstream_onboarding_summary = {
+        "status": downstream_onboarding_stage.status,
+        "unit_verified": downstream_onboarding_stage.unit_verified,
+        "live_verified": downstream_onboarding_stage.live_verified,
+        "evidence_class": downstream_onboarding_stage.evidence_class,
+        "metrics": downstream_onboarding_stage.metrics,
+    }
+
     statuses = {s.status for s in stages}
     if "error" in statuses:
         overall_status = "error"
@@ -2111,6 +2516,7 @@ def run_self_host_dogfood_cycle(
         "stages_total": len(stages),
         "by_stage": {s.engine_id: s.measured_benefit for s in stages},
         "rsi_empirical_checks": rsi_empirical_summary,
+        "downstream_onboarding_checks": downstream_onboarding_summary,
     }
     modeled_benefit = {
         "is_modeled": True,
@@ -2128,6 +2534,7 @@ def run_self_host_dogfood_cycle(
         "synthetic_smoke_ok": all(s.synthetic_smoke_ok for s in stages),
         "evidence_classes": {s.engine_id: s.evidence_class for s in stages},
         "rsi_empirical_checks": rsi_empirical_summary,
+        "downstream_onboarding_checks": downstream_onboarding_summary,
         "merged": False,
         "notes": (
             "Synthetic, mock, and degraded stages never report live_verified=True. "

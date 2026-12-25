@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -2581,12 +2582,17 @@ def run_doctor(
         "verbose": bool(verbose),
     }
 
-    checks: list[dict[str, Any]] = []
-    for cid in selected_ids:
+    def _run_one(cid: str) -> dict[str, Any]:
         ct0 = time.perf_counter()
         result = _CHECK_REGISTRY[cid](root, ctx)
         result["duration_ms"] = round((time.perf_counter() - ct0) * 1000.0, 3)
-        checks.append(result)
+        return result
+
+    if not apply_fix and len(selected_ids) > 1:
+        with ThreadPoolExecutor(max_workers=len(selected_ids)) as pool:
+            checks = list(pool.map(_run_one, selected_ids))
+    else:
+        checks = [_run_one(cid) for cid in selected_ids]
 
     live_probes_result: dict[str, Any] | None = None
     if verify_live:
@@ -2615,6 +2621,7 @@ def run_doctor(
     report: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "command": COMMAND_NAME,
+        "ok": exit_code == 0,
         "mode": mode,
         "dry_run": bool(dry_run),
         "duration_ms": round((time.perf_counter() - t0) * 1000.0, 3),

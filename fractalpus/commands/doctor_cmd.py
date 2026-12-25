@@ -19,15 +19,25 @@ def _run_doctor_checks(*args: Any, **kwargs: Any) -> Any:
     return cli._run_doctor_checks(*args, **kwargs)
 
 
+_LEGACY_TO_V2_OVERLAP: dict[str, tuple[str, ...]] = {
+    "plugin_conflicts": ("plugin.legacy_conflicts",),
+    "hooks_json": ("hooks.registration",),
+    "config_contradictions": ("config.banned_models",),
+    "repo_toolchains": ("prereq.toolchains",),
+    ".ops/MISSION.json": ("ops.state_files",),
+    ".ops/CURRENT.md": ("ops.state_files",),
+}
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
+    import json
+    from pathlib import Path
+
+    from fractalpus import doctor as doctor_mod
+
+    repo_dir = Path(args.repo).expanduser().resolve() if getattr(args, "repo", None) else Path.cwd().resolve()
+    plugins_dir = Path(args.plugins_dir).expanduser().resolve() if getattr(args, "plugins_dir", None) else None
     if bool(getattr(args, "dry_run", False)):
-        import json
-        from pathlib import Path
-
-        from fractalpus import doctor as doctor_mod
-
-        repo_dir = Path(args.repo).expanduser().resolve() if getattr(args, "repo", None) else Path.cwd().resolve()
-        plugins_dir = Path(args.plugins_dir).expanduser().resolve() if getattr(args, "plugins_dir", None) else None
         report = doctor_mod.run_doctor(
             repo_dir,
             fix=bool(getattr(args, "fix", False)),
@@ -41,8 +51,60 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         else:
             print(text)
         return int(report.get("exit_code", 0))
+
     cli = get_cli_module()
-    return int(cli.cmd_doctor(args))
+    resolved_plugins_dir = plugins_dir if plugins_dir is not None else cli._default_plugins_parent_dir()
+    fix_mode = bool(getattr(args, "fix", False))
+    v3_report = doctor_mod.run_doctor(
+        repo_dir,
+        fix=fix_mode,
+        dry_run=False,
+        plugins_dir=resolved_plugins_dir,
+    )
+    result = cli._run_doctor_checks(repo_dir=repo_dir, plugins_dir=resolved_plugins_dir)
+    checks = list(result.get("checks") or [])
+    existing_names = {c.get("name") for c in checks if isinstance(c, dict)}
+    suppressed_v2: set[str] = set()
+    for legacy_name, v2_ids in _LEGACY_TO_V2_OVERLAP.items():
+        if legacy_name in existing_names:
+            suppressed_v2.update(v2_ids)
+    for v3c in v3_report.get("checks") or []:
+        cid = str(v3c.get("id") or "")
+        if not cid or cid in existing_names or cid in suppressed_v2:
+            continue
+        raw_st = str(v3c.get("status") or "ok").lower()
+        mapped_status = {
+            "ok": "PASS",
+            "fixed": "PASS",
+            "warn": "WARN",
+            "error": "FAIL",
+            "confirm_required": "WARN",
+        }.get(raw_st, "WARN")
+        checks.append(
+            {
+                "name": cid,
+                "status": mapped_status,
+                "detail": str(v3c.get("symptom") or v3c.get("message") or ""),
+            }
+        )
+    result["checks"] = checks
+    result["ok"] = all(str(c.get("status", "")).upper() != "FAIL" for c in checks if isinstance(c, dict))
+    out_path = getattr(args, "out", "") or ""
+    if getattr(args, "json", False):
+        text = json.dumps(result, indent=2)
+    else:
+        lines = [
+            f"[{str(c.get('status', 'INFO')).upper():4s}] {str(c.get('name', '')):22s} - {str(c.get('detail', ''))}"
+            for c in checks
+            if isinstance(c, dict)
+        ]
+        lines.append(f"Result: {'OK' if result['ok'] else 'FAIL'}")
+        text = "\n".join(lines)
+    if out_path:
+        Path(out_path).write_text(text + "\n", encoding="utf-8", newline="\n")
+    else:
+        print(text)
+    return 0 if result["ok"] else 1
 
 
 def register_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> argparse.ArgumentParser:

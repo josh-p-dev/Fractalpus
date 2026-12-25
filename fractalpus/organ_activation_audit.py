@@ -359,15 +359,14 @@ def run_organ_activation_audit(
     if include_downstream_init:
         init_res = _run_shared_downstream_init(pkg_root)
 
-    organs: list[dict[str, Any]] = []
-    for rec in records:
+    def _run_probe(rec: dict[str, Any]) -> dict[str, Any]:
         spec = {
             "id": rec["id"],
             "name": rec["name"],
             "required": rec["required"],
             "optional_until_merged": rec["optional_until_merged"],
         }
-        entry = rec["audit_fn"](
+        return rec["audit_fn"](
             OrganProbeContext(
                 spec=spec,
                 repo_root=root,
@@ -379,7 +378,8 @@ def run_organ_activation_audit(
                 config_override=config_override,
             )
         )
-        organs.append(entry)
+
+    organs = [_run_probe(rec) for rec in records]
 
     counts = {v.lower(): 0 for v in VERDICTS}
     fail_set = STRICT_LIVE_FAILING_VERDICTS if strict_live else FAILING_VERDICTS

@@ -183,7 +183,7 @@ def test_mcp_error_handling_and_security_fail_closed(tmp_path: Path) -> None:
     assert serve_stdio(in_stream, out_stream, repo_root=tmp_path) == 0
 
     responses = _decode_ndjson(out_stream.getvalue())
-    assert len(responses) == 5
+    assert [r["id"] for r in responses] == [None, 10, 11, 12, 13]
 
     assert responses[0]["error"]["code"] == JSONRPC_PARSE_ERROR
     assert responses[1]["error"]["code"] == JSONRPC_METHOD_NOT_FOUND

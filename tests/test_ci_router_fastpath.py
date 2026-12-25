@@ -163,7 +163,6 @@ def _assert_full_matrix(result: dict[str, Any]) -> None:
         (
             "skills/demo/SKILL.md",
             (
-                "tests/test_wave7_skills_parity.py",
                 "tests/test_packaging_and_hygiene.py",
                 "tests/test_wave4_onboarding_hygiene.py",
                 "tests/test_svg_readme_showcase.py",
@@ -761,7 +760,7 @@ def _init_cli_repo(repo: Path) -> None:
     _git(repo, "config", "user.name", "CI Test")
     _git(repo, "config", "commit.gpgsign", "false")
     (repo / "fractalpus" / "cli.py").write_text("def main() -> int:\n    return 0\n", encoding="utf-8")
-    (repo / "tests" / "test_cli_wiring.py").write_text("def test_ok() -> None:\n    assert True\n", encoding="utf-8")
+    (repo / "tests" / "test_fractalpus_config_and_cli.py").write_text("def test_ok() -> None:\n    assert True\n", encoding="utf-8")
     (repo / "tests" / "test_no_sys_path_mutations.py").write_text(
         "def test_ok() -> None:\n    assert True\n", encoding="utf-8"
     )
@@ -788,7 +787,7 @@ def test_cli_additive_only_subcommand_routes_ast_scoped(tmp_path: Path) -> None:
     assert result["full_matrix_required"] is False
     assert result["shard_count"] == 1
     assert result["shard_matrix"] == _SINGLE_SHARD
-    assert "tests/test_cli_wiring.py" in result["pytest_targets"]
+    assert "tests/test_fractalpus_config_and_cli.py" in result["pytest_targets"]
 
 
 def test_cli_deletion_unsafe_token_or_hooks_fails_closed(tmp_path: Path) -> None:

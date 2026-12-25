@@ -854,7 +854,6 @@ _FAST_PATH_VERSION_METADATA_TESTS = (
     "tests/test_svg_readme_showcase.py",
 )
 _FAST_PATH_SKILLS_TESTS = (
-    "tests/test_wave7_skills_parity.py",
     "tests/test_packaging_and_hygiene.py",
     "tests/test_wave4_onboarding_hygiene.py",
     "tests/test_svg_readme_showcase.py",
@@ -2137,8 +2136,8 @@ def select_impacted_tests(
     has_config_schema_files = False
     for path_str in normalized:
         if cli_additive_bypass and path_str == "fractalpus/cli.py":
-            if (root / "tests/test_cli_wiring.py").is_file():
-                fast_targets.add("tests/test_cli_wiring.py")
+            if (root / "tests/test_fractalpus_config_and_cli.py").is_file():
+                fast_targets.add("tests/test_fractalpus_config_and_cli.py")
             continue
         if path_str in _CONFIG_SCHEMA_FILES:
             has_config_schema_files = True

@@ -106,14 +106,44 @@ def _fallback_locked_rewrite_jsonl(path: Path, records: Sequence[Mapping[str, An
 
 try:  # pragma: no cover - optional sibling import
     from fractalpus.storage_io import (
+        file_lock as _storage_file_lock,
         locked_append_jsonl as _locked_append_jsonl,
         locked_read_jsonl as _locked_read_jsonl,
         locked_rewrite_jsonl as _locked_rewrite_jsonl,
     )
 except ImportError:
+    _storage_file_lock = None  # type: ignore[assignment]
     _locked_append_jsonl = _fallback_locked_append_jsonl
     _locked_read_jsonl = _fallback_locked_read_jsonl
     _locked_rewrite_jsonl = _fallback_locked_rewrite_jsonl
+
+
+def _strict_locked_read_jsonl(path: Path) -> list[dict[str, Any]]:
+    """Read JSONL rows under cross-process file lock, failing closed on corruption."""
+    target = Path(path)
+    if _storage_file_lock is None:
+        return _fallback_locked_read_jsonl(target)
+    if not target.exists():
+        return []
+    with _storage_file_lock(target):
+        if not target.exists():
+            return []
+        rows: list[dict[str, Any]] = []
+        with target.open("r", encoding="utf-8") as fh:
+            for lineno, raw_line in enumerate(fh, start=1):
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    parsed = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"Malformed JSON in {target} line {lineno}: {exc}") from exc
+                if not isinstance(parsed, dict):
+                    raise ValueError(
+                        f"Expected JSON object in {target} line {lineno}, got {type(parsed).__name__}"
+                    )
+                rows.append(parsed)
+        return rows
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -3047,7 +3077,7 @@ class SpecializationStore:
         return self.receipts_path
 
     def load_receipts(self) -> list[SelectionReceiptV1]:
-        rows = _locked_read_jsonl(self.receipts_path)
+        rows = _strict_locked_read_jsonl(self.receipts_path)
         return [SelectionReceiptV1.from_dict(r) for r in rows]
 
     def load_outcomes(self) -> list[RoleOutcomeEventV1]:

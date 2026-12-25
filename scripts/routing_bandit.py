@@ -1607,18 +1607,20 @@ def summarize_ledger(ledger_path: str | Path | None) -> dict[str, Any]:
     total_records = valid_records + skipped_lines
 
     if valid_records == 0:
-        return {
+        out: dict[str, Any] = {
             "ledger_path": str(path),
             "exists": exists,
             "total_records": total_records,
             "valid_records": 0,
             "skipped_lines": skipped_lines,
-            "ignored_event_counts": ignored_event_counts,
             "overall_pass_first_try_rate": 0.0,
             "avg_steps": 0.0,
             "avg_token_estimate": 0.0,
             "by_tier": {},
         }
+        if ignored_event_counts:
+            out["ignored_event_counts"] = ignored_event_counts
+        return out
 
     total_passes = sum(1 for r in records if r["pass_first_try"])
     total_steps = sum(r["steps"] for r in records)
@@ -1644,18 +1646,20 @@ def summarize_ledger(ledger_path: str | Path | None) -> dict[str, Any]:
             "avg_token_estimate": round(tokens_sum / cnt, 2),
         }
 
-    return {
+    out = {
         "ledger_path": str(path),
         "exists": exists,
         "total_records": total_records,
         "valid_records": valid_records,
         "skipped_lines": skipped_lines,
-        "ignored_event_counts": ignored_event_counts,
         "overall_pass_first_try_rate": round(total_passes / valid_records, 4),
         "avg_steps": round(total_steps / valid_records, 2),
         "avg_token_estimate": round(total_tokens / valid_records, 2),
         "by_tier": by_tier,
     }
+    if ignored_event_counts:
+        out["ignored_event_counts"] = ignored_event_counts
+    return out
 
 
 def format_summary_text(summary: Mapping[str, Any]) -> str:

@@ -23,7 +23,6 @@ import os
 from pathlib import Path
 import re
 import stat
-import sys
 import tempfile
 import threading
 import time
@@ -37,6 +36,15 @@ from fractalpus.cul.errors import (
     AuthGateError,
     KillSwitchError,
     PermissionDeniedError,
+)
+from fractalpus.cul.hdesk_barrier import (
+    BarrierCoordinator,
+    BarrierPhase,
+    BarrierPoisonedError,
+    BarrierTimeoutError,
+    DeterministicTeardownRegistry,
+    FocusViolationError,
+    ForegroundFocusGuard,
 )
 from fractalpus.cul.pool_scheduler import (
     PoolScheduler,
@@ -451,6 +459,7 @@ class ChoreographyLaneSpec:
     browser_profile_dir: str | None = None
     produces_artifact: str | None = None
     consumes_artifacts: tuple[str, ...] = ()
+    barrier_phase: str | None = None
     context: dict[str, Any] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
 
@@ -486,6 +495,7 @@ class ChoreographyLaneSpec:
             "browser_profile_dir": self.browser_profile_dir,
             "produces_artifact": self.produces_artifact,
             "consumes_artifacts": list(self.consumes_artifacts),
+            "barrier_phase": self.barrier_phase,
             "context": dict(self.context),
             "metadata": dict(self.metadata),
         }
@@ -517,6 +527,11 @@ class ChoreographyLaneSpec:
             consumes_artifacts=tuple(
                 str(a) for a in data.get("consumes_artifacts", ())
             ),
+            barrier_phase=(
+                str(data["barrier_phase"])
+                if data.get("barrier_phase") is not None
+                else None
+            ),
             context=dict(data.get("context") or {}),
             metadata=dict(data.get("metadata") or {}),
         )
@@ -529,6 +544,7 @@ class ChoreographyPlan:
     plan_id: str
     lanes: tuple[ChoreographyLaneSpec, ...]
     description: str = ""
+    barriers: tuple[BarrierPhase, ...] = ()
     capture_dir: str | None = None
     capture_format: str = "jpeg"
     capture_quality: int = DEFAULT_CAPTURE_JPEG_QUALITY
@@ -572,6 +588,24 @@ class ChoreographyPlan:
                 fmt=self.capture_format,
                 quality=self.capture_quality,
             )
+
+        lane_ids = {lane.lane_id for lane in self.lanes}
+        barrier_ids: set[str] = set()
+        for barrier in self.barriers:
+            if barrier.phase_id in barrier_ids:
+                raise ValueError(f"Duplicate barrier phase_id: {barrier.phase_id!r}")
+            barrier_ids.add(barrier.phase_id)
+            unknown = [lid for lid in barrier.expected_lanes if lid not in lane_ids]
+            if unknown:
+                raise ValueError(
+                    f"Barrier {barrier.phase_id!r} references unknown lanes: {unknown}"
+                )
+        for lane in self.lanes:
+            if lane.barrier_phase is not None and lane.barrier_phase not in barrier_ids:
+                raise ValueError(
+                    f"Lane {lane.lane_id!r} references unknown barrier_phase "
+                    f"{lane.barrier_phase!r}"
+                )
         return order
 
     def to_dict(self) -> dict[str, Any]:
@@ -579,6 +613,7 @@ class ChoreographyPlan:
             "plan_id": self.plan_id,
             "description": self.description,
             "lanes": [lane.to_dict() for lane in self.lanes],
+            "barriers": [b.to_dict() for b in self.barriers],
             "capture_dir": self.capture_dir,
             "capture_format": self.capture_format,
             "capture_quality": self.capture_quality,
@@ -594,6 +629,10 @@ class ChoreographyPlan:
             lanes=tuple(
                 ChoreographyLaneSpec.from_dict(item)
                 for item in data.get("lanes", ())
+            ),
+            barriers=tuple(
+                BarrierPhase.from_dict(item)
+                for item in data.get("barriers", ())
             ),
             capture_dir=(
                 str(data["capture_dir"])
@@ -863,6 +902,9 @@ class ChoreographyPlanReport:
     artifact_dir: str = ""
     started_at: float = 0.0
     ended_at: float = 0.0
+    focus_receipts: list[dict[str, Any]] = field(default_factory=list)
+    barrier_receipts: list[dict[str, Any]] = field(default_factory=list)
+    teardown_report: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -879,6 +921,13 @@ class ChoreographyPlanReport:
             "artifact_dir": self.artifact_dir,
             "started_at": self.started_at,
             "ended_at": self.ended_at,
+            "focus_receipts": list(self.focus_receipts),
+            "barrier_receipts": list(self.barrier_receipts),
+            "teardown_report": (
+                dict(self.teardown_report)
+                if self.teardown_report is not None
+                else None
+            ),
         }
 
 
@@ -897,6 +946,8 @@ class MultiAppChoreographer:
         pool_scheduler: PoolScheduler | None = None,
         kill_switch_path: str | Path | None = None,
         grounding_cascade: TieredGroundingCascade | None = None,
+        focus_guard: ForegroundFocusGuard | None = None,
+        teardown_registry: DeterministicTeardownRegistry | None = None,
     ) -> None:
         self.repo_root = Path(repo_root) if repo_root is not None else Path.cwd()
         self.artifact_dir = (
@@ -914,6 +965,8 @@ class MultiAppChoreographer:
             kill_switch=self.tier_policy.is_kill_switch_engaged,
         )
         self.grounding_cascade: TieredGroundingCascade | None = grounding_cascade
+        self.focus_guard: ForegroundFocusGuard | None = focus_guard
+        self.teardown_registry: DeterministicTeardownRegistry | None = teardown_registry
 
     def resolve_step_grounding(
         self,
@@ -980,6 +1033,11 @@ class MultiAppChoreographer:
 
         # Fail-closed kill-switch check BEFORE validation/scheduling.
         if self.tier_policy.is_kill_switch_engaged():
+            teardown_dict: dict[str, Any] | None = None
+            if self.teardown_registry is not None:
+                teardown_dict = self.teardown_registry.teardown_all(
+                    reason="kill_switch_engaged"
+                ).to_dict()
             if raise_on_kill_switch:
                 raise KillSwitchError("Kill switch engaged before choreography run")
             return ChoreographyPlanReport(
@@ -996,6 +1054,7 @@ class MultiAppChoreographer:
                 artifact_dir=str(self.artifact_dir),
                 started_at=started_at,
                 ended_at=time.time(),
+                teardown_report=teardown_dict,
             )
 
         plan.validate(repo_root=self.repo_root)
@@ -1004,6 +1063,12 @@ class MultiAppChoreographer:
             repo_root=self.repo_root,
             label="artifact_dir",
         )
+
+        barrier_coord = BarrierCoordinator(plan.barriers)
+        active_focus_guard = self.focus_guard
+        if active_focus_guard is not None and active_focus_guard.baseline is None:
+            active_focus_guard.capture_baseline()
+        active_teardown = self.teardown_registry or DeterministicTeardownRegistry()
 
         lanes_by_id: dict[str, ChoreographyLaneSpec] = {
             lane.lane_id: lane for lane in plan.lanes
@@ -1101,6 +1166,17 @@ class MultiAppChoreographer:
             fn = exec_map.get(lane.lane_id, fallback_exec)
             try:
                 output = fn(lane, consumed)
+                if lane.barrier_phase is not None:
+                    barrier_coord.arrive(
+                        lane.barrier_phase,
+                        lane.lane_id,
+                        surface_kind=lane.surface_kind,
+                    )
+                if active_focus_guard is not None:
+                    active_focus_guard.verify(
+                        lane_id=lane.lane_id,
+                        surface_kind=lane.surface_kind,
+                    )
             except (AuthGateError, PermissionDeniedError) as exc:
                 t1 = time.time()
                 return LaneExecutionResult(
@@ -1115,6 +1191,7 @@ class MultiAppChoreographer:
                     browser_profile_dir=profile_dir,
                 )
             except KillSwitchError as exc:
+                barrier_coord.poison_all("kill_switch_engaged", source_lane=lane.lane_id)
                 t1 = time.time()
                 return LaneExecutionResult(
                     lane_id=lane.lane_id,
@@ -1127,7 +1204,26 @@ class MultiAppChoreographer:
                     error=str(exc),
                     browser_profile_dir=profile_dir,
                 )
+            except (BarrierTimeoutError, BarrierPoisonedError, FocusViolationError) as exc:
+                barrier_coord.poison_all(
+                    f"{type(exc).__name__}: {exc}", source_lane=lane.lane_id
+                )
+                t1 = time.time()
+                return LaneExecutionResult(
+                    lane_id=lane.lane_id,
+                    surface_kind=lane.surface_kind,
+                    status="FAILED",
+                    started_at=t0,
+                    ended_at=t1,
+                    duration_ms=(t1 - t0) * 1000.0,
+                    policy_decision=policy_decision.to_dict(),
+                    error=f"{type(exc).__name__}: {exc}",
+                    browser_profile_dir=profile_dir,
+                )
             except Exception as exc:
+                barrier_coord.poison_all(
+                    f"{type(exc).__name__}: {exc}", source_lane=lane.lane_id
+                )
                 t1 = time.time()
                 return LaneExecutionResult(
                     lane_id=lane.lane_id,
@@ -1170,81 +1266,97 @@ class MultiAppChoreographer:
             sorted(lid for lid, deps in remaining_deps.items() if not deps)
         )
         in_flight: dict[Future[LaneExecutionResult], str] = {}
+        teardown_report_dict: dict[str, Any] | None = None
 
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            while ready or in_flight:
-                while ready and not kill_switch_tripped:
-                    if self.tier_policy.is_kill_switch_engaged():
-                        kill_switch_tripped = True
+        try:
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                while ready or in_flight:
+                    while ready and not kill_switch_tripped:
+                        if self.tier_policy.is_kill_switch_engaged():
+                            kill_switch_tripped = True
+                            barrier_coord.poison_all("kill_switch_engaged")
+                            break
+                        lid = ready.popleft()
+                        if lid in skipped_lanes or lid in results:
+                            continue
+                        fut = pool.submit(_execute_lane, lanes_by_id[lid])
+                        in_flight[fut] = lid
+
+                    if not in_flight:
                         break
-                    lid = ready.popleft()
-                    if lid in skipped_lanes or lid in results:
-                        continue
-                    fut = pool.submit(_execute_lane, lanes_by_id[lid])
-                    in_flight[fut] = lid
 
-                if not in_flight:
-                    break
-
-                done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
-                for fut in done:
-                    lid = in_flight.pop(fut)
-                    res = fut.result()
-                    results[lid] = res
-                    lane_spec = lanes_by_id[lid]
-                    raw_receipt: Any = None
-                    if isinstance(res.output, Mapping) and res.output.get("grounding_receipt") is not None:
-                        raw_receipt = res.output.get("grounding_receipt")
-                    elif lane_spec.context.get("grounding_receipt") is not None:
-                        raw_receipt = lane_spec.context.get("grounding_receipt")
-                    elif (
-                        lane_spec.context.get("grounding_target") is not None
-                        and self.grounding_cascade is not None
-                    ):
-                        raw_receipt = self.resolve_step_grounding(
-                            lane_spec.context["grounding_target"],
-                            ax_nodes=lane_spec.context.get("ax_nodes"),
-                            image_bytes=lane_spec.context.get("image_bytes"),
-                            force_tier=lane_spec.context.get("force_tier"),
-                            visual_drift_detected=bool(
-                                lane_spec.context.get("visual_drift_detected", False)
-                            ),
+                    done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+                    for fut in done:
+                        lid = in_flight.pop(fut)
+                        res = fut.result()
+                        results[lid] = res
+                        lane_spec = lanes_by_id[lid]
+                        raw_receipt: Any = None
+                        if isinstance(res.output, Mapping) and res.output.get("grounding_receipt") is not None:
+                            raw_receipt = res.output.get("grounding_receipt")
+                        elif lane_spec.context.get("grounding_receipt") is not None:
+                            raw_receipt = lane_spec.context.get("grounding_receipt")
+                        elif (
+                            lane_spec.context.get("grounding_target") is not None
+                            and self.grounding_cascade is not None
+                        ):
+                            raw_receipt = self.resolve_step_grounding(
+                                lane_spec.context["grounding_target"],
+                                ax_nodes=lane_spec.context.get("ax_nodes"),
+                                image_bytes=lane_spec.context.get("image_bytes"),
+                                force_tier=lane_spec.context.get("force_tier"),
+                                visual_drift_detected=bool(
+                                    lane_spec.context.get("visual_drift_detected", False)
+                                ),
+                            )
+                        step_receipt: dict[str, Any] | None = None
+                        if isinstance(raw_receipt, Mapping):
+                            step_receipt = dict(raw_receipt)
+                        elif raw_receipt is not None and hasattr(raw_receipt, "to_dict"):
+                            converted = raw_receipt.to_dict()
+                            if isinstance(converted, Mapping):
+                                step_receipt = dict(converted)
+                        trace.record_step(
+                            lane_id=lid,
+                            modality=_modality_for_lane(lane_spec),
+                            action=lane_spec.action,
+                            target=lane_spec.target,
+                            status=res.status,
+                            grounding_receipt=step_receipt,
                         )
-                    step_receipt: dict[str, Any] | None = None
-                    if isinstance(raw_receipt, Mapping):
-                        step_receipt = dict(raw_receipt)
-                    elif raw_receipt is not None and hasattr(raw_receipt, "to_dict"):
-                        converted = raw_receipt.to_dict()
-                        if isinstance(converted, Mapping):
-                            step_receipt = dict(converted)
-                    trace.record_step(
-                        lane_id=lid,
-                        modality=_modality_for_lane(lane_spec),
-                        action=lane_spec.action,
-                        target=lane_spec.target,
-                        status=res.status,
-                        grounding_receipt=step_receipt,
-                    )
-                    if res.status == "HALTED_KILL_SWITCH":
-                        kill_switch_tripped = True
-                        _mark_dependents_skipped(lid, "kill_switch_engaged")
-                    elif res.status == HUMAN_HANDOFF_REQUIRED:
-                        _mark_dependents_skipped(
-                            lid, f"upstream_handoff:{lid}"
-                        )
-                    elif res.status == "FAILED":
-                        _mark_dependents_skipped(
-                            lid, f"upstream_failed:{lid}"
-                        )
-                    else:
-                        for child_id in sorted(dependents[lid]):
-                            remaining_deps[child_id].discard(lid)
-                            if (
-                                not remaining_deps[child_id]
-                                and child_id not in skipped_lanes
-                                and child_id not in results
-                            ):
-                                ready.append(child_id)
+                        if res.status == "HALTED_KILL_SWITCH":
+                            kill_switch_tripped = True
+                            barrier_coord.poison_all("kill_switch_engaged", source_lane=lid)
+                            _mark_dependents_skipped(lid, "kill_switch_engaged")
+                        elif res.status == HUMAN_HANDOFF_REQUIRED:
+                            _mark_dependents_skipped(
+                                lid, f"upstream_handoff:{lid}"
+                            )
+                        elif res.status == "FAILED":
+                            barrier_coord.poison_all(
+                                f"lane_failed:{lid}", source_lane=lid
+                            )
+                            _mark_dependents_skipped(
+                                lid, f"upstream_failed:{lid}"
+                            )
+                        else:
+                            for child_id in sorted(dependents[lid]):
+                                remaining_deps[child_id].discard(lid)
+                                if (
+                                    not remaining_deps[child_id]
+                                    and child_id not in skipped_lanes
+                                    and child_id not in results
+                                ):
+                                    ready.append(child_id)
+        finally:
+            teardown_reason = (
+                "kill_switch_engaged"
+                if kill_switch_tripped
+                else "choreography_run_complete"
+            )
+            teardown_report_dict = active_teardown.teardown_all(
+                reason=teardown_reason
+            ).to_dict()
 
         if kill_switch_tripped:
             if raise_on_kill_switch:
@@ -1271,6 +1383,13 @@ class MultiAppChoreographer:
             artifact_dir=str(self.artifact_dir),
             started_at=started_at,
             ended_at=time.time(),
+            focus_receipts=(
+                active_focus_guard.receipts()
+                if active_focus_guard is not None
+                else []
+            ),
+            barrier_receipts=barrier_coord.receipts(),
+            teardown_report=teardown_report_dict,
         )
 
 

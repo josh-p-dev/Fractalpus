@@ -1,0 +1,51 @@
+"""ScreenSpot-Pro / OSWorld-style visual grounding benchmark suite."""
+
+from benchmarks.screenspot.fixtures import (
+    ACTION_CLICK,
+    ACTION_DRAG,
+    ACTION_TYPE,
+    DPI_PRESETS,
+    RESOLUTION_PRESETS,
+    ScreenSpotTask,
+    build_screenspot_suite,
+    project_logical_to_physical,
+    project_physical_to_logical,
+    scale_point,
+)
+from benchmarks.screenspot.runner import (
+    PROVENANCE_LIVE_HOSTED_JEV,
+    PROVENANCE_SYNTHETIC_LOCAL,
+    PROVENANCE_SYNTHETIC_OFFLINE,
+    TIER_COARSE_TO_FINE_ZOOM,
+    ScreenSpotBenchmarkReport,
+    TaskResult,
+    TierMetrics,
+    compute_percentile,
+    compute_receipt_sha256,
+    run_screenspot_benchmark,
+    verify_redaction,
+)
+
+__all__ = [
+    "ACTION_CLICK",
+    "ACTION_DRAG",
+    "ACTION_TYPE",
+    "DPI_PRESETS",
+    "PROVENANCE_LIVE_HOSTED_JEV",
+    "PROVENANCE_SYNTHETIC_LOCAL",
+    "PROVENANCE_SYNTHETIC_OFFLINE",
+    "RESOLUTION_PRESETS",
+    "TIER_COARSE_TO_FINE_ZOOM",
+    "ScreenSpotBenchmarkReport",
+    "ScreenSpotTask",
+    "TaskResult",
+    "TierMetrics",
+    "build_screenspot_suite",
+    "compute_percentile",
+    "compute_receipt_sha256",
+    "project_logical_to_physical",
+    "project_physical_to_logical",
+    "run_screenspot_benchmark",
+    "scale_point",
+    "verify_redaction",
+]

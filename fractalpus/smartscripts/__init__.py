@@ -1,286 +1,264 @@
-"""Fractalpus SmartScripts Engine public exports."""
+"""Fractalpus SmartScripts Engine public exports (PEP 562 lazy imports)."""
 
 from __future__ import annotations
 
-from .compiler import (
-    SmartScriptCompiler,
-    SmartScriptManifest,
-    SmartScriptStep,
-    compile_action_trajectories,
-    generate_script_source,
-    mint_patched_version,
-    seal_cerebellum_playbook,
-    validate_step_safety,
-    verify_sealed_playbook,
+import importlib
+from typing import Any
+
+_SUBMODULES: frozenset[str] = frozenset(
+    {
+        "breakers",
+        "cerebellum_compiler",
+        "compiler",
+        "dag",
+        "dag_executor",
+        "fleet_ops",
+        "graduation",
+        "healer",
+        "jev_s1_adapter",
+        "miner",
+        "ops_autopilot",
+        "ops_pack",
+        "recorder",
+        "runtime",
+        "subplaybook",
+        "trajectory_cerebellum",
+    }
 )
-from .healer import (
-    HealResult,
-    RepairProposal,
-    RepairStrategy,
-    SelfHealingEngine,
-    StepFailureContext,
-    build_hosted_jev_drift_resolver,
-)
-from .recorder import (
-    PROVENANCE_LIVE,
-    PROVENANCE_SYNTHETIC,
-    VALID_PROVENANCES,
-    VALID_STEP_KINDS,
-    RecordedStep,
-    RecordedTrajectory,
-    TrajectoryRecorder,
-    append_session_step,
-    atomic_append_jsonl,
-    finish_session,
-    load_wal,
-    normalize_recorded_trajectory,
-    start_session,
-)
-from .runtime import (
-    SmartScriptExecutionReceipt,
-    SmartScriptRuntime,
-    SmartScriptStore,
-    get_skill_status,
-    retire_skill,
-    shadow_verify_skill,
-    update_capability_index,
-)
-from .trajectory_cerebellum import (
-    CEREBELLUM_SCHEMA_VERSION,
-    DEFAULT_SLA_MS,
-    HOSTED_JEV_VISION_EXECUTION_KIND,
-    HOSTED_JEV_VISION_MODEL,
-    JEV_INPUT_USD_PER_MTOK,
-    JEV_OUTPUT_USD_PER_MTOK,
-    VALID_ACTION_MODALITIES,
-    VALID_BROWSER_ACTIONS,
-    VALID_CLI_ACTIONS,
-    VALID_DESKTOP_ACTIONS,
-    VALID_DRIFT_KINDS,
-    VALID_HYBRID_NODE_TIERS,
-    ActionTrajectory,
-    BrowserAnchor,
-    CerebellumError,
-    CliAnchor,
-    CompiledPlaybook,
-    DesktopAnchor,
-    DriftDetectedError,
-    DriftResolution,
-    DriftResolver,
-    DriftSignal,
-    HealProvenanceReceipt,
-    HostedJevVisionDriftResolver,
-    HybridNodeAnchor,
-    PlaybookIntegrityError,
-    PlaybookRegistry,
-    PlaybookVerificationReceipt,
-    ProceduralCerebellumCompiler,
-    ProceduralCerebellumEngine,
-    StepExecutor,
-    SubPlaybookAnchor,
-    TierBCompilationBlockedError,
-    TrajectoryCluster,
-    TrajectoryStep,
-    cluster_trajectories,
-    compute_dhash_hamming,
-    compute_trajectory_fingerprint,
-    detect_step_drift,
-    is_tier_b_blocked_step,
-    normalize_trajectory,
-)
+
+_SYMBOL_TO_SUBMODULE: dict[str, str] = {
+    # recorder
+    "VALID_STEP_KINDS": "recorder",
+    "PROVENANCE_LIVE": "recorder",
+    "PROVENANCE_SYNTHETIC": "recorder",
+    "VALID_PROVENANCES": "recorder",
+    "atomic_append_jsonl": "recorder",
+    "load_wal": "recorder",
+    "RecordedStep": "recorder",
+    "RecordedTrajectory": "recorder",
+    "TrajectoryRecorder": "recorder",
+    "start_session": "recorder",
+    "append_session_step": "recorder",
+    "finish_session": "recorder",
+    "normalize_recorded_trajectory": "recorder",
+    # compiler
+    "SmartScriptStep": "compiler",
+    "SmartScriptManifest": "compiler",
+    "validate_step_safety": "compiler",
+    "generate_script_source": "compiler",
+    "mint_patched_version": "compiler",
+    "SmartScriptCompiler": "compiler",
+    "compile_action_trajectories": "compiler",
+    "seal_cerebellum_playbook": "compiler",
+    "verify_sealed_playbook": "compiler",
+    # runtime
+    "SmartScriptStore": "runtime",
+    "SmartScriptExecutionReceipt": "runtime",
+    "SmartScriptRuntime": "runtime",
+    "update_capability_index": "runtime",
+    "shadow_verify_skill": "runtime",
+    "retire_skill": "runtime",
+    "get_skill_status": "runtime",
+    # healer
+    "StepFailureContext": "healer",
+    "RepairProposal": "healer",
+    "HealResult": "healer",
+    "RepairStrategy": "healer",
+    "SelfHealingEngine": "healer",
+    "build_hosted_jev_drift_resolver": "healer",
+    # trajectory_cerebellum
+    "CEREBELLUM_SCHEMA_VERSION": "trajectory_cerebellum",
+    "VALID_ACTION_MODALITIES": "trajectory_cerebellum",
+    "VALID_DESKTOP_ACTIONS": "trajectory_cerebellum",
+    "VALID_BROWSER_ACTIONS": "trajectory_cerebellum",
+    "VALID_CLI_ACTIONS": "trajectory_cerebellum",
+    "VALID_DRIFT_KINDS": "trajectory_cerebellum",
+    "VALID_HYBRID_NODE_TIERS": "trajectory_cerebellum",
+    "HOSTED_JEV_VISION_MODEL": "trajectory_cerebellum",
+    "HOSTED_JEV_VISION_EXECUTION_KIND": "trajectory_cerebellum",
+    "JEV_INPUT_USD_PER_MTOK": "trajectory_cerebellum",
+    "JEV_OUTPUT_USD_PER_MTOK": "trajectory_cerebellum",
+    "DEFAULT_SLA_MS": "trajectory_cerebellum",
+    "CerebellumError": "trajectory_cerebellum",
+    "TierBCompilationBlockedError": "trajectory_cerebellum",
+    "PlaybookIntegrityError": "trajectory_cerebellum",
+    "DriftDetectedError": "trajectory_cerebellum",
+    "DesktopAnchor": "trajectory_cerebellum",
+    "BrowserAnchor": "trajectory_cerebellum",
+    "CliAnchor": "trajectory_cerebellum",
+    "SubPlaybookAnchor": "trajectory_cerebellum",
+    "HybridNodeAnchor": "trajectory_cerebellum",
+    "PlaybookRegistry": "trajectory_cerebellum",
+    "TrajectoryStep": "trajectory_cerebellum",
+    "ActionTrajectory": "trajectory_cerebellum",
+    "compute_dhash_hamming": "trajectory_cerebellum",
+    "normalize_trajectory": "trajectory_cerebellum",
+    "compute_trajectory_fingerprint": "trajectory_cerebellum",
+    "is_tier_b_blocked_step": "trajectory_cerebellum",
+    "TrajectoryCluster": "trajectory_cerebellum",
+    "cluster_trajectories": "trajectory_cerebellum",
+    "PlaybookVerificationReceipt": "trajectory_cerebellum",
+    "CompiledPlaybook": "trajectory_cerebellum",
+    "ProceduralCerebellumCompiler": "trajectory_cerebellum",
+    "DriftSignal": "trajectory_cerebellum",
+    "DriftResolution": "trajectory_cerebellum",
+    "HealProvenanceReceipt": "trajectory_cerebellum",
+    "DriftResolver": "trajectory_cerebellum",
+    "StepExecutor": "trajectory_cerebellum",
+    "detect_step_drift": "trajectory_cerebellum",
+    "HostedJevVisionDriftResolver": "trajectory_cerebellum",
+    "ProceduralCerebellumEngine": "trajectory_cerebellum",
+    # fleet_ops
+    "FLEET_SKILL_IDS": "fleet_ops",
+    "FleetScriptSpec": "fleet_ops",
+    "get_fleet_catalog": "fleet_ops",
+    "get_fleet_spec": "fleet_ops",
+    "build_fleet_manifest": "fleet_ops",
+    "materialize_fleet_skill": "fleet_ops",
+    "materialize_fleet_scripts": "fleet_ops",
+    "get_fleet_callable_registry": "fleet_ops",
+    "build_fleet_repair_callback": "fleet_ops",
+    "run_fleet_script": "fleet_ops",
+    # miner
+    "COMPILER_ABI": "miner",
+    "CURSOR_FILENAME": "miner",
+    "MANIFEST_VERSION": "miner",
+    "MOTIFS_FILENAME": "miner",
+    "compile_motif_to_store": "miner",
+    "load_motif": "miner",
+    "mine_traces": "miner",
+    # graduation
+    "COMPILER_ABI_V2": "graduation",
+    "DEFAULT_CURRENT_VERSION": "graduation",
+    "DEFAULT_SHADOW_THRESHOLD": "graduation",
+    "ActiveCASConflictError": "graduation",
+    "check_skill_shadowing": "graduation",
+    "promote_active_version_cas": "graduation",
+    "reverify_skills": "graduation",
+    "prepare_graduation": "graduation",
+    "validate_pre_candidate_contract_freeze": "graduation",
+    "select_winner_incumbent_tiebreak": "graduation",
+    "run_meaning_sensitivity_probes": "graduation",
+    # breakers
+    "BreakerResult": "breakers",
+    "LockContentionError": "breakers",
+    "fingerprint_cause": "breakers",
+    "fingerprint_diff": "breakers",
+    "extract_cli_subcommands": "breakers",
+    "decode_log_bytes": "breakers",
+    "file_lock": "breakers",
+    "probe_indexless_merge_tree": "breakers",
+    "check_g1_preflight": "breakers",
+    "check_g2_retry_cause": "breakers",
+    "check_g3_freshness_contract": "breakers",
+    "check_g4_author_loop": "breakers",
+    "check_g5_worktree_hygiene": "breakers",
+    "check_g6_payload_merge_gate": "breakers",
+    "main": "breakers",
+    # dag
+    "PLAN_SCHEMA_VERSION": "dag",
+    "ACTIVE_NODE_KINDS": "dag",
+    "OPTIONAL_NODE_KINDS": "dag",
+    "ALL_NODE_KINDS": "dag",
+    "ALLOWED_JEV_WIRE_TYPES": "dag",
+    "G8_VERDICT_PRECEDENCE": "dag",
+    "G8_VERDICT_ORDER": "dag",
+    "DagValidationError": "dag",
+    "G8ReducerResult": "dag",
+    "DagNode": "dag",
+    "DagPlan": "dag",
+    "LiftAdapter": "dag",
+    "canonical_json_dumps": "dag",
+    "canonical_hash": "dag",
+    "reduce_g8_verdicts": "dag",
+    "resolve_adaptive_concurrency": "dag",
+    "load_gear_shifting_module": "dag",
+    "build_ordinal_fit_views": "dag",
+    "resolve_escalate_s2_route": "dag",
+    "compile_dag": "dag",
+    "register_lift_adapter": "dag",
+    "get_lift_adapter": "dag",
+    "list_lift_adapters": "dag",
+    "lift_plan": "dag",
+    # ops_pack
+    "OPS_SMARTSCRIPT_IDS": "ops_pack",
+    "list_ops_pack_specs": "ops_pack",
+    "resolve_repo_slug": "ops_pack",
+    "run_ci_triage_sniper": "ops_pack",
+    "run_merge_train_autopilot": "ops_pack",
+    "run_ops_pack_skill": "ops_pack",
+    "run_shift_hygiene_reaper": "ops_pack",
+    # ops_autopilot
+    "VALID_MODES": "ops_autopilot",
+    "DEFAULT_LATENCY_BUDGET_MS": "ops_autopilot",
+    "run_milestone_release_check": "ops_autopilot",
+    "run_autopilot_cycle": "ops_autopilot",
+    "build_parser": "ops_autopilot",
+    # subplaybook
+    "SubPlaybookCache": "subplaybook",
+    "SubPlaybookComposer": "subplaybook",
+    "SubPlaybookContract": "subplaybook",
+    "SubPlaybookContractError": "subplaybook",
+    "SubPlaybookCycleError": "subplaybook",
+    "SubPlaybookDepthError": "subplaybook",
+    "SubPlaybookError": "subplaybook",
+    "SubPlaybookReceipt": "subplaybook",
+    "apply_output_namespace": "subplaybook",
+    "bind_parameters": "subplaybook",
+    "compute_acyclic_depth": "subplaybook",
+    "detect_call_graph_cycles": "subplaybook",
+    "parse_immutable_ref": "subplaybook",
+    "validate_contract_values": "subplaybook",
+    # dag_executor
+    "DagExecutionError": "dag_executor",
+    "TierBBlockedError": "dag_executor",
+    "BreakerTrippedError": "dag_executor",
+    "NodeExecutionReceipt": "dag_executor",
+    "SmartScriptDagReceipt": "dag_executor",
+    "compute_execution_waves": "dag_executor",
+    "HybridDagExecutor": "dag_executor",
+    # cerebellum_compiler
+    "CEREBELLUM_DAG_SCHEMA_VERSION": "cerebellum_compiler",
+    "CEREBELLUM_BUNDLE_FORMAT": "cerebellum_compiler",
+    "DEFAULT_CEREBELLUM_STORE_DIR": "cerebellum_compiler",
+    "TIER_LOCAL_CODE": "cerebellum_compiler",
+    "TIER_SYSTEM1_JEV": "cerebellum_compiler",
+    "TIER_SYSTEM2_ESCALATE": "cerebellum_compiler",
+    "OutcomeLabel": "cerebellum_compiler",
+    "FactoredSubPlaybook": "cerebellum_compiler",
+    "CompiledCerebellumDag": "cerebellum_compiler",
+    "CerebellumCompileReport": "cerebellum_compiler",
+    "CerebellumReplayReceipt": "cerebellum_compiler",
+    "load_outcome_labels": "cerebellum_compiler",
+    "ingest_ghost_trace_v2": "cerebellum_compiler",
+    "ingest_cognitive_traces": "cerebellum_compiler",
+    "ingest_multi_source_traces": "cerebellum_compiler",
+    "check_tier_b_compilation_safety": "cerebellum_compiler",
+    "assert_trajectory_compilation_safe": "cerebellum_compiler",
+    "factor_repeated_motifs": "cerebellum_compiler",
+    "CerebellumAutoCompiler": "cerebellum_compiler",
+    "CerebellumDagRunner": "cerebellum_compiler",
+}
 
 __all__ = [
-    # recorder
-    "VALID_STEP_KINDS",
-    "PROVENANCE_LIVE",
-    "PROVENANCE_SYNTHETIC",
-    "VALID_PROVENANCES",
-    "atomic_append_jsonl",
-    "load_wal",
-    "RecordedStep",
-    "RecordedTrajectory",
-    "TrajectoryRecorder",
-    "start_session",
-    "append_session_step",
-    "finish_session",
-    "normalize_recorded_trajectory",
-    # compiler
-    "SmartScriptStep",
-    "SmartScriptManifest",
-    "validate_step_safety",
-    "generate_script_source",
-    "mint_patched_version",
-    "SmartScriptCompiler",
-    "compile_action_trajectories",
-    "seal_cerebellum_playbook",
-    "verify_sealed_playbook",
-    # runtime
-    "SmartScriptStore",
-    "SmartScriptExecutionReceipt",
-    "SmartScriptRuntime",
-    "update_capability_index",
-    "shadow_verify_skill",
-    "retire_skill",
-    "get_skill_status",
-    # healer
-    "StepFailureContext",
-    "RepairProposal",
-    "HealResult",
-    "RepairStrategy",
-    "SelfHealingEngine",
-    "build_hosted_jev_drift_resolver",
-    # trajectory_cerebellum
-    "CEREBELLUM_SCHEMA_VERSION",
-    "VALID_ACTION_MODALITIES",
-    "VALID_DESKTOP_ACTIONS",
-    "VALID_BROWSER_ACTIONS",
-    "VALID_CLI_ACTIONS",
-    "VALID_DRIFT_KINDS",
-    "VALID_HYBRID_NODE_TIERS",
-    "HOSTED_JEV_VISION_MODEL",
-    "HOSTED_JEV_VISION_EXECUTION_KIND",
-    "JEV_INPUT_USD_PER_MTOK",
-    "JEV_OUTPUT_USD_PER_MTOK",
-    "DEFAULT_SLA_MS",
-    "CerebellumError",
-    "TierBCompilationBlockedError",
-    "PlaybookIntegrityError",
-    "DriftDetectedError",
-    "DesktopAnchor",
-    "BrowserAnchor",
-    "CliAnchor",
-    "SubPlaybookAnchor",
-    "HybridNodeAnchor",
-    "PlaybookRegistry",
-    "TrajectoryStep",
-    "ActionTrajectory",
-    "compute_dhash_hamming",
-    "normalize_trajectory",
-    "compute_trajectory_fingerprint",
-    "is_tier_b_blocked_step",
-    "TrajectoryCluster",
-    "cluster_trajectories",
-    "PlaybookVerificationReceipt",
-    "CompiledPlaybook",
-    "ProceduralCerebellumCompiler",
-    "DriftSignal",
-    "DriftResolution",
-    "HealProvenanceReceipt",
-    "DriftResolver",
-    "StepExecutor",
-    "detect_step_drift",
-    "HostedJevVisionDriftResolver",
-    "ProceduralCerebellumEngine",
+    *sorted(_SUBMODULES),
+    *_SYMBOL_TO_SUBMODULE.keys(),
 ]
 
-try:
-    from .fleet_ops import (
-        FLEET_SKILL_IDS,
-        FleetScriptSpec,
-        build_fleet_manifest,
-        build_fleet_repair_callback,
-        get_fleet_callable_registry,
-        get_fleet_catalog,
-        get_fleet_spec,
-        materialize_fleet_scripts,
-        materialize_fleet_skill,
-        run_fleet_script,
-    )
 
-    __all__.extend(
-        [
-            "FLEET_SKILL_IDS",
-            "FleetScriptSpec",
-            "get_fleet_catalog",
-            "get_fleet_spec",
-            "build_fleet_manifest",
-            "materialize_fleet_skill",
-            "materialize_fleet_scripts",
-            "get_fleet_callable_registry",
-            "build_fleet_repair_callback",
-            "run_fleet_script",
-        ]
-    )
-except ImportError:
-    pass
+def __getattr__(name: str) -> Any:
+    if name in _SUBMODULES:
+        mod = importlib.import_module(f"{__name__}.{name}")
+        globals()[name] = mod
+        return mod
+    submod_name = _SYMBOL_TO_SUBMODULE.get(name)
+    if submod_name is not None:
+        mod = importlib.import_module(f"{__name__}.{submod_name}")
+        value = getattr(mod, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-try:
-    from . import miner as _miner  # noqa: F401
-    for _sym in getattr(_miner, "__all__", ()):
-        if _sym not in globals():
-            globals()[_sym] = getattr(_miner, _sym)
-            __all__.append(_sym)
-except ImportError:
-    pass
 
-try:
-    from . import graduation as _graduation  # noqa: F401
-    for _sym in getattr(_graduation, "__all__", ()):
-        if _sym not in globals():
-            globals()[_sym] = getattr(_graduation, _sym)
-            __all__.append(_sym)
-except ImportError:
-    pass
-
-try:
-    from . import breakers as _breakers  # noqa: F401
-    for _sym in getattr(_breakers, "__all__", ()):
-        if _sym not in globals():
-            globals()[_sym] = getattr(_breakers, _sym)
-            __all__.append(_sym)
-except ImportError:
-    pass
-
-try:
-    from fractalpus.smartscripts import dag as _dag  # noqa: F401
-    for _sym in getattr(_dag, "__all__", ()):
-        if _sym not in globals():
-            globals()[_sym] = getattr(_dag, _sym)
-            __all__.append(_sym)
-except ImportError:
-    pass
-
-try:
-    from fractalpus.smartscripts import ops_pack as _ops_pack  # noqa: F401
-    for _sym in getattr(_ops_pack, "__all__", ()):
-        if _sym not in globals():
-            globals()[_sym] = getattr(_ops_pack, _sym)
-            __all__.append(_sym)
-except ImportError:
-    pass
-
-try:
-    from fractalpus.smartscripts import ops_autopilot as _ops_autopilot  # noqa: F401
-    for _sym in getattr(_ops_autopilot, "__all__", ()):
-        if _sym not in globals():
-            globals()[_sym] = getattr(_ops_autopilot, _sym)
-            __all__.append(_sym)
-except ImportError:
-    pass
-
-try:
-    from fractalpus.smartscripts import subplaybook as _subplaybook  # noqa: F401
-    for _sym in getattr(_subplaybook, "__all__", ()):
-        if _sym not in globals():
-            globals()[_sym] = getattr(_subplaybook, _sym)
-            __all__.append(_sym)
-except ImportError:
-    pass
-
-try:
-    from fractalpus.smartscripts import dag_executor as _dag_executor  # noqa: F401
-    for _sym in getattr(_dag_executor, "__all__", ()):
-        if _sym not in globals():
-            globals()[_sym] = getattr(_dag_executor, _sym)
-            __all__.append(_sym)
-except ImportError:
-    pass
-
-try:
-    from fractalpus.smartscripts import cerebellum_compiler as _cerebellum_compiler  # noqa: F401
-    for _sym in getattr(_cerebellum_compiler, "__all__", ()):
-        if _sym not in globals():
-            globals()[_sym] = getattr(_cerebellum_compiler, _sym)
-            __all__.append(_sym)
-except ImportError:
-    pass
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

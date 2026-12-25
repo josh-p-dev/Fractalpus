@@ -10,6 +10,7 @@ Covers Epic #1920 / Issue #1939 with real temporary repositories (no mocks of co
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import subprocess
 import sys
@@ -21,9 +22,21 @@ import pytest
 
 from fractalpus.architect import scan_contention
 from fractalpus.polyglot_onboard import preview_onboarding
-from scripts.quick_onboard import quick_onboard_repo
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_quick_onboard_repo():
+    script_path = REPO_ROOT / "scripts" / "quick_onboard.py"
+    spec = importlib.util.spec_from_file_location("_test_quick_onboard", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod.quick_onboard_repo
+
+
+quick_onboard_repo = _load_quick_onboard_repo()
 
 
 def _run_git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:

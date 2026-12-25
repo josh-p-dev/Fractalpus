@@ -1,0 +1,440 @@
+"""Extended health checks invoked by ``doctor_checks_cell._run_doctor_checks``."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+from pathlib import Path
+from typing import Any, Callable
+
+from fractalpus.commands.cli_cells._shared import (
+    _VALID_L2_ENFORCE_MODES,
+    _cli_attr,
+    _find_banned_substring,
+    _get_models_dict,
+    _load_effective_config,
+    _load_script_module,
+    _try_load_profiler_module,
+    _with_l3_model_defaults,
+    get_plugin_version,
+)
+
+AddCheckFn = Callable[[str, str, str], None]
+
+_LANG_TO_EXEC: dict[str, str] = {
+    "rust": "rustc", "python": "python", "typescript": "node", "javascript": "node",
+    "go": "go", "java": "java", "csharp": "dotnet", "c#": "dotnet", "ruby": "ruby",
+    "php": "php", "kotlin": "java", "elixir": "elixir", "zig": "zig",
+}
+
+
+def _collect_remediation_cmds(items: list[str]) -> list[str]:
+    cmds: list[str] = []
+    for text in items:
+        m_tier = re.search(r"\bmodels\.([a-z0-9_]+)\b", str(text))
+        if m_tier:
+            hint = f"fractalpus models set --{m_tier.group(1)} <allowed_model>"
+            if hint not in cmds:
+                cmds.append(hint)
+    return cmds
+
+
+def _is_nonneg_int_or_none(val: Any) -> bool:
+    return val is None or (isinstance(val, int) and not isinstance(val, bool) and val >= 0)
+
+
+def _check_config_contradictions(eff_cfg: dict[str, Any], plugin_root: Path, add_check: AddCheckFn) -> None:
+    cfg_loader = _cli_attr("_load_script_module", _load_script_module)("config_loader", plugin_root=plugin_root)
+    validate_eff_fn = getattr(cfg_loader, "validate_effective_config", None) if cfg_loader is not None else None
+    if not (callable(validate_eff_fn) and isinstance(eff_cfg, dict)):
+        return
+    raw_res = validate_eff_fn(eff_cfg)
+    if isinstance(raw_res, dict):
+        is_ok = bool(raw_res.get("ok", True))
+        errors = [str(e) for e in (raw_res.get("errors") or [])]
+        issues = list(errors)
+        remed_sources = list(errors)
+        for c in raw_res.get("contradictions") or []:
+            if isinstance(c, dict):
+                c_path = str(c.get("path") or "")
+                issues.append(f"{c_path}: {c.get('model')} ({c.get('reason')})")
+                remed_sources.append(c_path)
+            else:
+                issues.append(str(c))
+                remed_sources.append(str(c))
+        warn_items = [str(w) for w in list(raw_res.get("warnings") or []) + list(raw_res.get("provenance_issues") or [])]
+        if not is_ok or issues:
+            remed_cmds = _collect_remediation_cmds(remed_sources)
+            suffix = f" (remediate: {'; '.join(remed_cmds)})" if remed_cmds else ""
+            add_check("config_contradictions", "FAIL", f"{len(issues)} config contradiction(s): {'; '.join(issues[:5])}{suffix}")
+        elif warn_items:
+            add_check("config_contradictions", "WARN", f"{len(warn_items)} config warning(s): {'; '.join(warn_items[:5])}")
+        else:
+            add_check("config_contradictions", "PASS", "no tier/role/gear vs banned_models contradictions")
+        return
+
+    cfg_contradictions = [str(x) for x in (raw_res or [])]
+    if cfg_contradictions:
+        remed_cmds = _collect_remediation_cmds(cfg_contradictions)
+        suffix = f" (remediate: {'; '.join(remed_cmds)})" if remed_cmds else ""
+        add_check("config_contradictions", "FAIL", f"{len(cfg_contradictions)} config contradiction(s): {'; '.join(cfg_contradictions[:5])}{suffix}")
+    else:
+        add_check("config_contradictions", "PASS", "no tier/role/gear vs banned_models contradictions")
+
+
+def _check_topology_and_l3(repo_dir: Path, plugin_root: Path, add_check: AddCheckFn) -> dict[str, Any] | None:
+    """Validate effective config contradictions, topology schema, and L3 model tiers."""
+    load_eff = _cli_attr("_load_effective_config", _load_effective_config)
+    eff_cfg: dict[str, Any] | None = None
+    try:
+        eff_cfg = load_eff(repo_dir=repo_dir)
+        _check_config_contradictions(eff_cfg, plugin_root, add_check)
+        topo = eff_cfg.get("topology")
+        topo_errors: list[str] = []
+        l3_summary: list[str] = []
+        if not isinstance(topo, dict):
+            topo_errors.append("missing or non-object 'topology'")
+        else:
+            if not isinstance(topo.get("fanout_law"), dict):
+                topo_errors.append("fanout_law must be an object")
+            if not isinstance(topo.get("enforce_topology_hook"), bool):
+                topo_errors.append("enforce_topology_hook must be a boolean")
+            if not isinstance(topo.get("forbid_direct_code_edits_at"), list):
+                topo_errors.append("forbid_direct_code_edits_at must be a list")
+            if not isinstance(topo.get("allowed_coordinator_edit_globs"), list):
+                topo_errors.append("allowed_coordinator_edit_globs must be a list")
+            for k in ("max_parallel_l1", "max_parallel_l2_per_l1", "max_workers_per_l2"):
+                if not _is_nonneg_int_or_none(topo.get(k)):
+                    topo_errors.append(f"{k} must be null, 0 (unlimited), or a positive integer")
+            for k in ("max_parallel_l3_per_l2", "max_subagents_per_l3", "l2_direct_edit_soft_limit"):
+                if k not in topo:
+                    l3_summary.append(f"{k}=unset")
+                    continue
+                v = topo[k]
+                if k == "l2_direct_edit_soft_limit":
+                    if not (isinstance(v, int) and not isinstance(v, bool) and v >= 0):
+                        topo_errors.append(f"{k} must be a non-negative integer (>= 0)")
+                    else:
+                        l3_summary.append(f"{k}={v}")
+                elif not _is_nonneg_int_or_none(v):
+                    topo_errors.append(f"{k} must be null, 0 (unlimited), or a positive integer")
+                else:
+                    l3_summary.append(f"{k}={'unlimited' if not v else v}")
+            if "l2_enforce_mode" in topo:
+                mv = topo["l2_enforce_mode"]
+                if not (isinstance(mv, str) and mv.strip().lower() in _VALID_L2_ENFORCE_MODES):
+                    topo_errors.append(f"l2_enforce_mode must be one of {'|'.join(_VALID_L2_ENFORCE_MODES)}")
+                else:
+                    l3_summary.append(f"l2_enforce_mode={mv.strip().lower()}")
+            else:
+                l3_summary.append("l2_enforce_mode=unset")
+        if topo_errors:
+            add_check("topology_config", "FAIL", "; ".join(topo_errors))
+        else:
+            add_check("topology_config", "PASS", f"effective topology config valid ({', '.join(l3_summary)})")
+    except Exception as exc:
+        add_check("topology_config", "FAIL", f"error loading topology config: {exc}")
+
+    try:
+        if eff_cfg is None:
+            eff_cfg = load_eff(repo_dir=repo_dir)
+        raw_models = eff_cfg.get("models")
+        l3_errors: list[str] = []
+        l3_model_summary: list[str] = []
+        if not isinstance(raw_models, dict):
+            l3_errors.append("missing or non-object 'models'")
+        else:
+            fallback_map = _with_l3_model_defaults(_get_models_dict(eff_cfg))
+            for tier in ("l3", "l3_subagent"):
+                if tier in raw_models:
+                    val = raw_models[tier]
+                    if not isinstance(val, str) or not val.strip():
+                        l3_errors.append(f"models.{tier} must be a non-empty string")
+                    else:
+                        cleaned = val.strip()
+                        hit = _find_banned_substring(cleaned, eff_cfg, allow_l0=False)
+                        if hit is not None:
+                            l3_errors.append(
+                                f"models.{tier}={cleaned!r} matches banned substring {hit!r} "
+                                f"(remediate: fractalpus models set --{tier} <allowed_model>)"
+                            )
+                        else:
+                            l3_model_summary.append(f"{tier}={cleaned}")
+                else:
+                    fb = fallback_map.get(tier, "")
+                    l3_model_summary.append(f"{tier}={fb} (fallback)" if fb else f"{tier}=unset")
+        if l3_errors:
+            add_check("l3_models", "FAIL", "; ".join(l3_errors))
+        else:
+            add_check("l3_models", "PASS", f"effective L3 models valid ({', '.join(l3_model_summary)})")
+    except Exception as exc:
+        add_check("l3_models", "FAIL", f"error validating L3 models: {exc}")
+
+    return eff_cfg
+
+
+def _check_repo_toolchains(repo_dir: Path, eff_cfg: dict[str, Any] | None, add_check: AddCheckFn) -> dict[str, list[str]]:
+    """Advisory check of detected repo toolchain binaries."""
+    repo_profile = eff_cfg.get("repo_profile") if (eff_cfg and isinstance(eff_cfg.get("repo_profile"), dict)) else None
+    if repo_profile is None:
+        profiler_mod = _cli_attr("_try_load_profiler_module", _try_load_profiler_module)()
+        if profiler_mod is not None and callable(getattr(profiler_mod, "profile_repo", None)):
+            try:
+                repo_profile = profiler_mod.profile_repo(repo_dir)
+            except Exception:
+                repo_profile = None
+
+    raw_cmds: list[str] = []
+    detected_bins_set: set[str] = set()
+    if isinstance(repo_profile, dict):
+        prof_cmds = repo_profile.get("commands")
+        if isinstance(prof_cmds, dict):
+            for key in ("test", "lint", "typecheck", "build"):
+                if isinstance(prof_cmds.get(key), list):
+                    raw_cmds.extend(str(v).strip() for v in prof_cmds[key] if str(v).strip())
+        for lang in repo_profile.get("languages") or []:
+            mapped = _LANG_TO_EXEC.get(lang.strip().lower()) if isinstance(lang, str) else None
+            if mapped:
+                detected_bins_set.add(mapped)
+        for pkg in repo_profile.get("packages") or []:
+            if not isinstance(pkg, dict):
+                continue
+            pkg_lang = pkg.get("language")
+            mapped = _LANG_TO_EXEC.get(pkg_lang.strip().lower()) if isinstance(pkg_lang, str) else None
+            if mapped:
+                detected_bins_set.add(mapped)
+            pkg_cmds = pkg.get("commands")
+            if isinstance(pkg_cmds, dict):
+                for key in ("test", "lint", "typecheck", "build"):
+                    vals = pkg_cmds.get(key)
+                    if isinstance(vals, str) and vals.strip():
+                        raw_cmds.append(vals.strip())
+                    elif isinstance(vals, list):
+                        raw_cmds.extend(str(v).strip() for v in vals if isinstance(v, str) and v.strip())
+            elif isinstance(pkg_cmds, list):
+                raw_cmds.extend(str(v).strip() for v in pkg_cmds if isinstance(v, str) and v.strip())
+
+    for cmd_str in raw_cmds:
+        s = cmd_str.strip()
+        if not s or s.startswith("(") or s.startswith("cd "):
+            continue
+        head = s.split()[0]
+        if ("/" in head or "\\" in head) and not (head.startswith("./") or head.startswith(".\\")):
+            continue
+        detected_bins_set.add(head)
+
+    detected_bins = sorted(detected_bins_set)
+    found_bins: list[str] = []
+    missing_bins: list[str] = []
+    for bin_name in detected_bins:
+        if bin_name.startswith("./") or bin_name.startswith(".\\"):
+            (found_bins if (repo_dir / bin_name).is_file() else missing_bins).append(bin_name)
+        elif "/" in bin_name or "\\" in bin_name:
+            continue
+        elif shutil.which(bin_name) is not None:
+            found_bins.append(bin_name)
+        else:
+            missing_bins.append(bin_name)
+
+    if not detected_bins:
+        add_check("repo_toolchains", "PASS", "no repo toolchain commands detected")
+    elif not missing_bins:
+        add_check("repo_toolchains", "PASS", f"all detected toolchains available ({', '.join(found_bins)})")
+    else:
+        add_check("repo_toolchains", "WARN", f"missing optional toolchain(s): {', '.join(missing_bins)} (found: {', '.join(found_bins) or 'none'})")
+    return {"detected": detected_bins, "found": found_bins, "missing": missing_bins}
+
+
+def _check_accelerators(plugin_root: Path, add_check: AddCheckFn) -> dict[str, dict[str, str]]:
+    """Advisory check for optional JEV and Astra accelerators (offline-safe)."""
+    load_script = _cli_attr("_load_script_module", _load_script_module)
+    jev_status, jev_detail = "degraded_offline_safe", "JEV_API_KEY not configured (offline-safe)"
+    jev_mod = load_script("jev_adapter", plugin_root=plugin_root)
+    jev_key_present = False
+    if jev_mod is not None and callable(getattr(jev_mod, "resolve_api_key", None)):
+        try:
+            _jev_key, jev_src = jev_mod.resolve_api_key()
+            jev_key_present = bool(_jev_key)
+            if jev_key_present:
+                jev_detail = f"configured via {jev_src}"
+        except Exception:
+            jev_key_present = bool(os.environ.get("JEV_API_KEY", "").strip())
+            if jev_key_present:
+                jev_detail = "configured via env"
+    else:
+        jev_key_present = bool(os.environ.get("JEV_API_KEY", "").strip())
+        if jev_key_present:
+            jev_detail = "configured via env"
+
+    if jev_key_present:
+        try:
+            from fractalpus.jev_features import extract_topology_features
+
+            if callable(extract_topology_features):
+                jev_status = "ready"
+            else:
+                jev_status, jev_detail = "degraded", "fractalpus.jev_features.extract_topology_features is not callable"
+        except Exception as exc:  # noqa: BLE001
+            jev_status, jev_detail = "degraded", f"fractalpus.jev_features import failed: {exc}"
+
+    astra_status, astra_detail = "degraded_offline_safe", "codex executable not found (offline-safe)"
+    astra_mod = load_script("invoke_astra_portable", plugin_root=plugin_root)
+    codex_found = False
+    if astra_mod is not None and callable(getattr(astra_mod, "discover_codex_exe", None)):
+        try:
+            if astra_mod.discover_codex_exe():
+                codex_found, astra_detail = True, "codex executable available"
+        except Exception:
+            codex_found = False
+    elif shutil.which("codex") is not None:
+        codex_found, astra_detail = True, "codex executable available on PATH"
+    if codex_found:
+        astra_status = "ready"
+
+    add_check(
+        "accelerators",
+        "PASS" if (jev_status == "ready" and astra_status == "ready") else "WARN",
+        f"jev={jev_status}, astra={astra_status} (optional; offline-safe)",
+    )
+    return {
+        "jev": {"status": jev_status, "detail": jev_detail},
+        "astra": {"status": astra_status, "detail": astra_detail},
+    }
+
+
+def _check_wheel_plugin_parity(plugin_root: Path, plugins_dir: Path, add_check: AddCheckFn) -> None:
+    """Check wheel-vs-plugin version parity and leftover ~-* temp debris."""
+    debris: list[str] = []
+    if plugins_dir.is_dir():
+        try:
+            debris = sorted(p.name for p in plugins_dir.iterdir() if p.name.startswith("~-"))
+        except OSError:
+            debris = []
+
+    wheel_ver = ""
+    try:
+        import fractalpus as _fp
+
+        cand = getattr(_fp, "__version__", None)
+        if isinstance(cand, str) and cand.strip():
+            wheel_ver = cand.strip()
+    except Exception:  # noqa: BLE001
+        pass
+    if not wheel_ver:
+        try:
+            import importlib.metadata as _im
+
+            wheel_ver = _im.version("fractalpus").strip()
+        except Exception:  # noqa: BLE001
+            wheel_ver = ""
+
+    plugin_ver = _cli_attr("get_plugin_version", get_plugin_version)(plugin_root)
+    pyproject_ver = ""
+    pyproject_path = plugin_root / "pyproject.toml"
+    if pyproject_path.is_file():
+        try:
+            m = re.search(r'(?m)^\s*version\s*=\s*["\']([^"\']+)["\']', pyproject_path.read_text(encoding="utf-8-sig"))
+            if m:
+                pyproject_ver = m.group(1).strip()
+        except OSError:
+            pyproject_ver = ""
+
+    parity_errors: list[str] = []
+    if debris:
+        parity_errors.append(f"leftover ~-* temp debris in {plugins_dir}: {', '.join(debris)}")
+    if wheel_ver and plugin_ver and wheel_ver != plugin_ver:
+        parity_errors.append(f"wheel={wheel_ver} != plugin.json={plugin_ver}")
+    if wheel_ver and pyproject_ver and wheel_ver != pyproject_ver:
+        parity_errors.append(f"wheel={wheel_ver} != pyproject.toml={pyproject_ver}")
+
+    if parity_errors:
+        add_check("wheel_plugin_parity", "FAIL", "; ".join(parity_errors))
+    else:
+        add_check("wheel_plugin_parity", "PASS", f"wheel={wheel_ver or 'unknown'}, plugin={plugin_ver or 'unknown'} (no ~-* debris)")
+
+
+def _check_vitals_and_hygiene(repo_dir: Path, add_check: AddCheckFn) -> None:
+    """Advisory Meta-RSI vitals and registry/worktree hygiene checks."""
+    vitals_mod = None
+    try:
+        vitals_mod = _cli_attr("_load_script_module", _load_script_module)("org_vitals")
+        run_vitals_fn = getattr(vitals_mod, "run_vitals", None) if vitals_mod is not None else None
+        if not callable(run_vitals_fn):
+            add_check("vitals", "WARN", "advisory: org_vitals module unavailable")
+        else:
+            v_report = run_vitals_fn(repo_root=repo_dir, fast_local_only=True)
+            if not isinstance(v_report, dict):
+                add_check("vitals", "WARN", "advisory: org_vitals returned unexpected report type")
+            else:
+                v_status = str(v_report.get("status", "")).strip().lower()
+                v_health = str(v_report.get("health_state", "unknown")).strip() or "unknown"
+                alarm_list = v_report.get("alarms") if isinstance(v_report.get("alarms"), list) else []
+                if v_status == "ok" and not alarm_list and v_health not in {"degraded", "telemetry_unknown"}:
+                    add_check("vitals", "PASS", f"health={v_health}, alarms=0 (advisory)")
+                else:
+                    codes = [str(a.get("code", "")).strip() for a in alarm_list[:3] if isinstance(a, dict) and str(a.get("code", "")).strip()]
+                    suffix = f" ({', '.join(codes)})" if codes else ""
+                    add_check("vitals", "WARN", f"advisory: health={v_health}, alarms={len(alarm_list)}{suffix}")
+    except Exception as exc:  # noqa: BLE001
+        add_check("vitals", "WARN", f"advisory: vitals check error ({type(exc).__name__}: {exc})")
+
+    try:
+        hygiene_fn = getattr(vitals_mod, "check_registry_worktree_hygiene", None) if vitals_mod is not None else None
+        if not callable(hygiene_fn):
+            add_check("registry_worktree_hygiene", "WARN", "advisory: org_vitals.check_registry_worktree_hygiene unavailable")
+        else:
+            h_report = hygiene_fn(repo_root=repo_dir, fast_local_only=True)
+            if not isinstance(h_report, dict):
+                add_check("registry_worktree_hygiene", "WARN", "advisory: check_registry_worktree_hygiene returned unexpected report type")
+            else:
+                h_status = str(h_report.get("status", "")).strip().lower()
+                stale_cnt = int(h_report.get("stale_registry_count", 0) or 0)
+                corrupt_cnt = int(h_report.get("corrupt_registry_count", 0) or 0)
+                orphaned_cnt = int(h_report.get("orphaned_worktree_count", 0) or 0)
+                h_alarms = h_report.get("alarms") if isinstance(h_report.get("alarms"), list) else []
+                if h_status == "ok" and stale_cnt == 0 and corrupt_cnt == 0 and orphaned_cnt == 0 and not h_alarms:
+                    add_check("registry_worktree_hygiene", "PASS", "stale=0, corrupt=0, orphaned=0 (advisory)")
+                else:
+                    add_check("registry_worktree_hygiene", "WARN", f"advisory: stale={stale_cnt}, corrupt={corrupt_cnt}, orphaned={orphaned_cnt}")
+    except Exception as exc:  # noqa: BLE001
+        add_check("registry_worktree_hygiene", "WARN", f"advisory: hygiene check error ({type(exc).__name__}: {exc})")
+
+
+def _check_peer_reviewers(repo_dir: Path, plugin_root: Path, add_check: AddCheckFn) -> None:
+    """Advisory check for optional external peer reviewers."""
+    try:
+        pr_mod = _cli_attr("_load_script_module", _load_script_module)("peer_reviewer", plugin_root=plugin_root)
+        detect_fn = getattr(pr_mod, "detect_peer_reviewers", None) if pr_mod is not None else None
+        if callable(detect_fn):
+            pr_info = detect_fn(cwd=repo_dir)
+            if isinstance(pr_info, dict):
+                providers = pr_info.get("providers") or {}
+                enabled_names = [n for n, d in providers.items() if isinstance(d, dict) and d.get("enabled")]
+                avail_names = [n for n, d in providers.items() if isinstance(d, dict) and d.get("available")]
+                if enabled_names:
+                    add_check("peer_reviewers", "PASS", f"enabled: {', '.join(enabled_names)} (available: {', '.join(avail_names) or 'none'})")
+                else:
+                    add_check("peer_reviewers", "PASS", f"optional peer reviewers disabled (available: {', '.join(avail_names) or 'none'})")
+            else:
+                add_check("peer_reviewers", "PASS", "peer_reviewer available (status unknown)")
+        else:
+            add_check("peer_reviewers", "PASS", "optional peer_reviewer module not present (disabled)")
+    except Exception as exc:  # noqa: BLE001
+        add_check("peer_reviewers", "PASS", f"optional peer_reviewer check skipped ({type(exc).__name__}: {exc})")
+
+
+def _run_doctor_extra_checks(
+    repo_dir: Path,
+    plugin_root: Path,
+    plugins_dir: Path,
+    eff_cfg_for_checks: dict[str, Any] | None,
+    add_check: AddCheckFn,
+) -> tuple[dict[str, list[str]], dict[str, dict[str, str]]]:
+    """Run second-half doctor checks and return ``(repo_toolchains, accelerators)``."""
+    repo_toolchains = _check_repo_toolchains(repo_dir, eff_cfg_for_checks, add_check)
+    accelerators = _check_accelerators(plugin_root, add_check)
+    _check_wheel_plugin_parity(plugin_root, plugins_dir, add_check)
+    _check_vitals_and_hygiene(repo_dir, add_check)
+    _check_peer_reviewers(repo_dir, plugin_root, add_check)
+    return repo_toolchains, accelerators

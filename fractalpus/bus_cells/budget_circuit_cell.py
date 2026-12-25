@@ -1,0 +1,393 @@
+"""Budget ledger, GitHub issue binding, peer-swarm fairness, and CS circuit breaker cell."""
+
+from __future__ import annotations
+
+from ._shared import (
+    Any,
+    BudgetLedger,
+    BusUserError,
+    CircuitConfig,
+    CircuitRegistry,
+    InsufficientBudgetError,
+    _MINIMAL_MANIFEST_HINT,
+    _find_org_config,
+    config_loader,
+    get_org_bus,
+    gh_board,
+    json,
+    math,
+    normalize_bus_level,
+    os,
+    pathlib,
+    urllib,
+)
+
+
+def _enforce_gh_issue_binding(
+    *,
+    slot: str,
+    level: str,
+    epic_issue: str,
+    ticket_issue: str,
+    parent_issue: str = "",
+    no_gh_issue: bool = False,
+    cwd: pathlib.Path | None = None,
+) -> None:
+    """When config declares github.repo (and enforce_issue_binding is true), L1/L2 bind --epic/--issue and L3 binds --issue or --parent-issue."""
+    if no_gh_issue:
+        return
+    norm_lvl = normalize_bus_level(level)
+    if norm_lvl not in ("l1", "l2", "l3"):
+        return
+    gh_cfg = config_loader.resolve_github(cwd=cwd)
+    if not gh_cfg.get("enforce_issue_binding", True):
+        return
+    gh_repo = str(gh_cfg.get("repo") or "").strip()
+    if not gh_repo:
+        return
+    has_epic = bool(str(epic_issue or "").strip())
+    has_issue = bool(str(ticket_issue or "").strip())
+    has_parent = bool(str(parent_issue or "").strip())
+    if norm_lvl == "l3":
+        if has_issue or has_parent:
+            return
+        raise BusUserError(
+            f"Refusing to launch L3 slot {slot!r} without GitHub Issue binding "
+            f"(missing --issue or --parent-issue; `github.repo={gh_repo!r}`).",
+            exit_code=2,
+            hint=(
+                "L3 leaves inherit their parent L2/Epic issue via `--parent-issue <N>` "
+                "or bind `--issue <M>`, pass `--standalone-issue <M>` for standalone tasks, "
+                f"or pass `--no-gh-issue` strictly for repo-meta chores. {_MINIMAL_MANIFEST_HINT}"
+            ),
+        )
+    if not (has_epic and has_issue):
+        missing = [name for flag, name in ((has_epic, "--epic"), (has_issue, "--issue")) if not flag]
+        raise BusUserError(
+            f"Refusing to launch {norm_lvl.upper()} slot {slot!r} without GitHub Issue binding "
+            f"(missing {' and '.join(missing)}; `github.repo={gh_repo!r}`).",
+            exit_code=2,
+            hint=(
+                "Plan on GitHub Epics & Sub-Issues via `fractalpus board` first and pass "
+                "`--epic <N> --issue <M>` (`epic_issue`/`ticket_issue` in manifest; for an L1 "
+                "Epic owner you may pass `--epic <N> --issue <N>`), pass `--standalone-issue <M>` "
+                "for standalone tasks, or pass `--no-gh-issue` strictly for repo-meta chores. "
+                f"{_MINIMAL_MANIFEST_HINT}"
+            ),
+        )
+
+
+def check_peer_swarm_fairness_from_issues(
+    *,
+    slot: str,
+    level: str,
+    ticket_issue: str,
+    peer_swarms: list[dict[str, Any]],
+    open_issues: list[dict[str, Any]],
+    allow_peer_takeover: bool = False,
+) -> None:
+    """Mechanically prevent poaching peer-swarm tickets OR starving peer swarms of first-class feature work."""
+    norm_lvl = normalize_bus_level(level)
+    if norm_lvl not in ("l1", "l2") or not peer_swarms:
+        return
+    issue_by_num = {str(it.get("number")): it for it in open_issues if isinstance(it, dict)}
+    t_num = str(ticket_issue or "").strip()
+    if t_num and t_num in issue_by_num and not allow_peer_takeover:
+        t_lbs = {lb["name"] for lb in issue_by_num[t_num].get("labels", []) if isinstance(lb, dict) and "name" in lb}
+        for peer in peer_swarms:
+            owner_lb = str((peer or {}).get("owner_label") or "").strip()
+            if owner_lb and owner_lb in t_lbs:
+                pname = str(peer.get("name") or owner_lb)
+                raise ValueError(
+                    f"Refusing to poach peer-swarm ticket #{t_num} (labeled {owner_lb!r} for {pname}) on slot {slot!r}! "
+                    "Leave peer feature lanes for the peer swarm, or pass `--allow-peer-takeover` ONLY after explicit operator reassignment."
+                )
+    for rep in gh_board.evaluate_peer_swarm_lanes(open_issues, peer_swarms):
+        if not rep["healthy"]:
+            relay_note = f" and post menu on Relay Issue #{rep['relay_issue']}" if rep.get("relay_issue") else ""
+            raise ValueError(
+                f"Anti-hogging gate blocked launching {norm_lvl.upper()} slot {slot!r}: peer swarm {rep['name']!r} "
+                f"(`{rep['owner_label']}`) has only {rep['feature_count']}/{rep['min_ready_feature_tickets']} open first-class "
+                f"feature tickets (hygiene/docs grunt work excluded!). Curate & label `>={rep['min_ready_feature_tickets']}` "
+                f"high-agency `{rep['owner_label']}` feature tickets via `fractalpus board`{relay_note} BEFORE spawning more local shifts."
+            )
+
+
+def _enforce_peer_swarm_fairness(
+    *,
+    slot: str,
+    level: str,
+    ticket_issue: str,
+    no_gh_issue: bool = False,
+    allow_peer_takeover: bool = False,
+    cwd: pathlib.Path | None = None,
+) -> None:
+    if no_gh_issue:
+        return
+    norm_lvl = normalize_bus_level(level)
+    if norm_lvl not in ("l1", "l2"):
+        return
+    cfg = _find_org_config(cwd)
+    gh_repo = config_loader.resolve_github_repo(cfg=cfg)
+    peers = config_loader.resolve_peer_swarms(cfg=cfg)
+    if not gh_repo or not peers:
+        return
+    issues = json.loads(
+        gh_board.run_gh([
+            "issue", "list", "-R", gh_repo, "--state", "open", "--limit", "100",
+            "--json", "number,title,labels",
+        ])
+    )
+    ob = get_org_bus()
+    ob.check_peer_swarm_fairness_from_issues(
+        slot=slot,
+        level=level,
+        ticket_issue=ticket_issue,
+        peer_swarms=peers,
+        open_issues=issues,
+        allow_peer_takeover=allow_peer_takeover,
+    )
+
+
+_CS_CIRCUIT_NAME = "conversation_service"
+_CS_CIRCUIT_REGISTRY: Any | None = None
+if CircuitRegistry is not None and CircuitConfig is not None:
+    _CS_CIRCUIT_REGISTRY = CircuitRegistry()
+    _CS_CIRCUIT_REGISTRY.register(
+        _CS_CIRCUIT_NAME,
+        CircuitConfig.for_operation(
+            failure_threshold=5,
+            timeout_s=30.0,
+            half_open_max_calls=2,
+            permanent_threshold=10,
+            rate_limit_base_backoff_s=1.0,
+            rate_limit_max_backoff_s=60.0,
+        ),
+    )
+
+
+def resolve_budget_ledger_path(ops_runtime_dir: pathlib.Path | str | None = None) -> pathlib.Path:
+    """Resolve the SQLite-WAL BudgetLedger database path."""
+    env_path = os.environ.get("FRACTALPUS_BUDGET_LEDGER_DB", "").strip()
+    if env_path:
+        return pathlib.Path(env_path)
+    if ops_runtime_dir is not None and str(ops_runtime_dir).strip():
+        return pathlib.Path(ops_runtime_dir) / "budget_ledger.db"
+    return pathlib.Path(".ops") / "budget_ledger.db"
+
+
+def get_budget_ledger(
+    ops_runtime_dir: pathlib.Path | str | None = None,
+    *,
+    default_cap_usd: float = 100.0,
+) -> Any | None:
+    """Open or create the SQLite-WAL BudgetLedger (fail-open returning None on error)."""
+    if BudgetLedger is None:
+        return None
+    try:
+        ob = get_org_bus()
+        db_path = ob.resolve_budget_ledger_path(ops_runtime_dir)
+        return BudgetLedger(db_path, default_cap_usd=default_cap_usd)
+    except Exception:
+        return None
+
+
+def budget_reserve_launch(
+    agent_id: str,
+    *,
+    scope_key: str = "org_bus",
+    estimated_usd: float = 0.05,
+    lease_ttl_s: float = 300.0,
+    ops_runtime_dir: pathlib.Path | str | None = None,
+    ledger: Any | None = None,
+) -> tuple[Any | None, Any | None]:
+    """Reserve a budget lease before launching a conversation.
+
+    Fail-open on infrastructure errors (returning ``(ledger_or_None, None)``),
+    but re-raises :class:`InsufficientBudgetError` when an explicit cap is exceeded.
+    """
+    ob = get_org_bus()
+    active_ledger = ledger if ledger is not None else ob.get_budget_ledger(ops_runtime_dir)
+    if active_ledger is None:
+        return None, None
+    try:
+        handle = active_ledger.reserve(
+            str(agent_id or "org_bus"),
+            str(scope_key or "org_bus"),
+            float(estimated_usd),
+            float(lease_ttl_s),
+        )
+        return active_ledger, handle
+    except Exception as exc:
+        if (
+            (InsufficientBudgetError is not None and isinstance(exc, InsufficientBudgetError))
+            or type(exc).__name__ == "InsufficientBudgetError"
+        ):
+            raise
+        return active_ledger, None
+
+
+def budget_finalize_launch(
+    ledger: Any | None,
+    handle: Any | None,
+    *,
+    ok: bool,
+    actual_usd: float | None = None,
+    reason: str = "",
+) -> dict[str, Any] | None:
+    """Commit or roll back a budget reservation lease.
+
+    Accepts a ``ReservationHandle``, a raw ``reservation_id`` string, or ``None``.
+    Returns a JSON-safe receipt dict or ``None`` (fail-open on unexpected errors).
+    """
+    if ledger is None or handle is None:
+        return None
+    if isinstance(handle, str):
+        res_id = handle.strip()
+        default_est = 0.0
+    else:
+        res_id = str(getattr(handle, "reservation_id", "") or "").strip()
+        default_est = float(getattr(handle, "estimated_usd", 0.0) or 0.0)
+    if not res_id:
+        return None
+    try:
+        if ok:
+            eff_actual = float(actual_usd) if actual_usd is not None else default_est
+            receipt = ledger.commit(res_id, eff_actual)
+            return {
+                "action": "commit",
+                "reservation_id": str(getattr(receipt, "reservation_id", res_id)),
+                "scope_key": str(getattr(receipt, "scope_key", "")),
+                "estimated_usd": float(getattr(receipt, "estimated_usd", default_est)),
+                "actual_usd": float(getattr(receipt, "actual_usd", eff_actual)),
+                "overage_usd": float(getattr(receipt, "overage_usd", 0.0)),
+                "refund_usd": float(getattr(receipt, "refund_usd", 0.0)),
+                "spent_usd_after": float(getattr(receipt, "spent_usd_after", 0.0)),
+                "window_id": str(getattr(receipt, "window_id", "")),
+            }
+        rolled_back = bool(ledger.rollback(res_id, reason=str(reason or "")))
+        return {
+            "action": "rollback",
+            "reservation_id": res_id,
+            "rolled_back": rolled_back,
+            "reason": str(reason or ""),
+        }
+    except Exception:
+        return None
+
+
+def get_budget_ledger_summary(
+    ops_runtime_dir: pathlib.Path | str | None = None,
+    *,
+    scope_key: str = "org_bus",
+    ledger: Any | None = None,
+) -> dict[str, Any]:
+    """Return a JSON-safe snapshot dict of the BudgetLedger state."""
+    ob = get_org_bus()
+    db_path = ob.resolve_budget_ledger_path(ops_runtime_dir)
+    owns_ledger = False
+    active_ledger = ledger
+    if active_ledger is None:
+        active_ledger = ob.get_budget_ledger(ops_runtime_dir)
+        owns_ledger = active_ledger is not None
+    if active_ledger is None:
+        return {
+            "available": False,
+            "db_path": str(db_path),
+            "scope_key": scope_key,
+            "error": "BudgetLedger unavailable",
+        }
+    try:
+        snap = active_ledger.snapshot(scope_key)
+        return {
+            "available": True,
+            "db_path": str(db_path),
+            "scope_key": str(getattr(snap, "scope_key", scope_key)),
+            "window_id": str(getattr(snap, "window_id", "")),
+            "cap_usd": float(getattr(snap, "cap_usd", 0.0)),
+            "spent_usd": float(getattr(snap, "spent_usd", 0.0)),
+            "active_reserved_usd": float(getattr(snap, "active_reserved_usd", 0.0)),
+            "available_usd": float(getattr(snap, "available_usd", 0.0)),
+        }
+    except Exception as exc:
+        return {
+            "available": False,
+            "db_path": str(db_path),
+            "scope_key": scope_key,
+            "error": str(exc),
+        }
+    finally:
+        if owns_ledger and active_ledger is not None:
+            try:
+                active_ledger.close()
+            except Exception:
+                pass
+
+
+def get_cs_circuit_registry() -> Any | None:
+    """Return the module-level ConversationService CircuitRegistry."""
+    return _CS_CIRCUIT_REGISTRY
+
+
+def reset_cs_circuit_registry() -> None:
+    """Reset the ConversationService circuit breaker state back to CLOSED."""
+    if _CS_CIRCUIT_REGISTRY is not None:
+        _CS_CIRCUIT_REGISTRY.reset(_CS_CIRCUIT_NAME)
+
+
+def get_cs_circuit_summary() -> dict[str, Any]:
+    """Return a JSON-safe snapshot of the ConversationService circuit breaker."""
+    if _CS_CIRCUIT_REGISTRY is None:
+        return {
+            "available": False,
+            "name": _CS_CIRCUIT_NAME,
+            "state": "unavailable",
+            "consecutive_failures": 0,
+            "half_open_in_flight": 0,
+            "permanently_failed": False,
+            "cooldown_remaining_s": 0.0,
+            "key_states": {},
+        }
+    try:
+        snap = _CS_CIRCUIT_REGISTRY.snapshot(_CS_CIRCUIT_NAME)
+        state_val = getattr(snap, "state", "unknown")
+        state_str = state_val.value if hasattr(state_val, "value") else str(state_val)
+        return {
+            "available": True,
+            "name": str(getattr(snap, "name", _CS_CIRCUIT_NAME)),
+            "state": state_str,
+            "consecutive_failures": int(getattr(snap, "consecutive_failures", 0)),
+            "half_open_in_flight": int(getattr(snap, "half_open_in_flight", 0)),
+            "permanently_failed": bool(getattr(snap, "permanently_failed", False)),
+            "cooldown_remaining_s": float(getattr(snap, "cooldown_remaining_s", 0.0)),
+            "key_states": dict(getattr(snap, "key_states", {}) or {}),
+        }
+    except Exception as exc:
+        return {
+            "available": False,
+            "name": _CS_CIRCUIT_NAME,
+            "error": str(exc),
+        }
+
+
+def _parse_retry_after_header(exc: urllib.error.HTTPError) -> float | None:
+    """Extract a numeric Retry-After header (in seconds) from an HTTPError if present."""
+    headers = getattr(exc, "headers", None)
+    if headers is None:
+        return None
+    try:
+        raw = headers.get("Retry-After")
+    except Exception:
+        return None
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        val = float(text)
+    except ValueError:
+        return None
+    if not math.isfinite(val) or val < 0.0:
+        return None
+    return val

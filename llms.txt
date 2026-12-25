@@ -94,7 +94,7 @@ Evolved from v2.8.0's 5x8 (40-pair) PCP matrix to 5x9 (45-pair) with mutation_ve
 <!-- FRACTALPUS:AUTOGEN:START -->
 ## Live `v3.3.0` Capabilities & Parity Snapshot
 
-- **Parity & Sync:** `v3.3.0` · `59` top-level CLI commands · `5` PCP levels × `9` core PCP roles · `17` bundled skills · `64` scripts · synced via `scripts/sync_living_docs.py` (offline CI gate).
+- **Parity & Sync:** `v3.3.0` · `59` top-level CLI commands · `5` PCP levels × `9` core PCP roles · `17` bundled skills · `65` scripts · synced via `scripts/sync_living_docs.py` (offline CI gate).
 - **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`), plus `adaptive_topology.sniper_max_files: 10`.
 - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
 - **Capability Index (`fractalpus.capability_discovery`):** `smartscripts_count=0`, `enabled_capabilities_count=0`.

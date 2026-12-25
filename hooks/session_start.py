@@ -250,9 +250,72 @@ def _load_script_module(module_name: str) -> Any:
 config_loader = _load_script_module("config_loader")
 pcp_engine = _load_script_module("pcp_engine")
 
+_DEGRADED_ORGAN_RECORDER_LOADED = False
+_DEGRADED_ORGAN_RECORDER_FN: Any = None
+
+
+def _record_degraded_organ(
+    organ: str,
+    exc: BaseException,
+    *,
+    context: str = "",
+    ops_dir: Path | None = None,
+) -> None:
+    """Record a degraded optional organ (sk_13) without writing non-JSON to stdout."""
+    global _DEGRADED_ORGAN_RECORDER_LOADED, _DEGRADED_ORGAN_RECORDER_FN
+    if not _DEGRADED_ORGAN_RECORDER_LOADED:
+        _DEGRADED_ORGAN_RECORDER_LOADED = True
+        try:
+            deps_mod = sys.modules.get("fractalpus.bus_cells._deps")
+            if deps_mod is None:
+                import importlib
+
+                deps_mod = importlib.import_module("fractalpus.bus_cells._deps")
+            fn = getattr(deps_mod, "record_degraded_organ", None)
+            if callable(fn):
+                _DEGRADED_ORGAN_RECORDER_FN = fn
+        except Exception:  # noqa: BLE001
+            _DEGRADED_ORGAN_RECORDER_FN = None
+
+    if callable(_DEGRADED_ORGAN_RECORDER_FN):
+        try:
+            _DEGRADED_ORGAN_RECORDER_FN(organ, exc, context=context, ops_dir=ops_dir)
+            return
+        except Exception:  # noqa: BLE001
+            pass
+
+    if os.environ.get("FRACTALPUS_QUIET_DEGRADED_ORGANS") == "1":
+        return
+
+    ctx_label = context or "session_start"
+    err_type = type(exc).__name__
+    err_msg = str(exc)
+    try:
+        sys.stderr.write(f"[degraded-organ] {organ} ({ctx_label}): {err_type}: {err_msg}\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+    if ops_dir is not None:
+        try:
+            ops_path = Path(ops_dir)
+            if ops_path.is_dir():
+                entry = {
+                    "ts_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "organ": str(organ),
+                    "context": ctx_label,
+                    "error_type": err_type,
+                    "error": err_msg[:300],
+                }
+                with (ops_path / "degraded_organs.jsonl").open("a", encoding="utf-8", newline="\n") as fh:
+                    fh.write(json.dumps(entry, separators=(",", ":")) + "\n")
+        except Exception:  # noqa: BLE001
+            pass
+
+
 try:
     org_vitals = _load_script_module("org_vitals")
-except Exception:  # noqa: BLE001
+except Exception as _exc:  # noqa: BLE001
+    _record_degraded_organ("org_vitals", _exc, context="module_load")
     org_vitals = None  # type: ignore[assignment]
 
 MAX_CURRENT_CHARS = 4096
@@ -445,7 +508,8 @@ def _read_board_audit_cache(ws_root: Path) -> dict[str, Any] | None:
         if not cache_path.is_file():
             return None
         data = json.loads(cache_path.read_text(encoding="utf-8-sig"))
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        _record_degraded_organ("board_audit_cache", exc, context="read_cache", ops_dir=Path(ws_root) / ".ops")
         return None
     return data if isinstance(data, dict) else None
 
@@ -529,7 +593,8 @@ def build_ghost_hands_readiness_hint(ws_root: Path | None) -> str:
         return ""
     try:
         res = mod.format_ghost_hands_hint(ws_root, use_cache=True, probe_cdp_socket=False)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        _record_degraded_organ("ghost_hands_bootstrap", exc, context="readiness_hint", ops_dir=Path(ws_root) / ".ops")
         return ""
     return str(res or "").strip()
 
@@ -599,7 +664,8 @@ def build_portal_skill_reflex_hint(ws_root: Path | None, task_context: str = "")
             max_combos=1,
             max_chars=240,
         )
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        _record_degraded_organ("portal_composer", exc, context="skill_reflex", ops_dir=Path(ws_root) / ".ops")
         return ""
     skills = getattr(capsule, "active_skills", ()) or ()
     if not skills:
@@ -610,6 +676,157 @@ def build_portal_skill_reflex_hint(ws_root: Path | None, task_context: str = "")
     reason = " ".join(str(getattr(skills[0], "trigger_reason", "") or "").split())
     line = f"[PORTAL-REFLEX] {skill_ids}: {reason}" if reason else f"[PORTAL-REFLEX] {skill_ids}"
     return line[:220]
+
+
+_HIPPORAG_SCAR_FILES = (
+    "graveyard_scars_index.json",
+    "graveyard.jsonl",
+    "causal_memory.jsonl",
+    "causal_graveyard.json",
+    "blackboard_g1.json",
+)
+_PARETO_RECEIPT_FILES = (
+    "routing_ledger.jsonl",
+    "tier_outcomes.jsonl",
+    "role_outcomes.jsonl",
+    "jev_receipts.jsonl",
+    "budget_ledger.db",
+)
+
+
+def build_hipporag_preflight_hint(
+    ws_root: Path | None,
+    *,
+    task_context: str = "",
+    max_chars: int = 450,
+    budget_ms: float = 150.0,
+) -> str:
+    """Return compact bounded HippoRAG-2 PPR pre-flight scar/clue block (<200ms, zero subprocess)."""
+    if ws_root is None or max_chars <= 0 or budget_ms <= 0.0:
+        return ""
+    ops_dir = Path(ws_root) / ".ops"
+    if not ops_dir.is_dir():
+        return ""
+    has_any = any((ops_dir / name).is_file() for name in _HIPPORAG_SCAR_FILES) or (
+        ops_dir / "research" / "prior_art_pyramid.jsonl"
+    ).is_file()
+    if not has_any:
+        return ""
+    try:
+        from fractalpus.rsi.consult import consult_context
+
+        res = consult_context(
+            repo_root=ws_root,
+            ops_dir=ops_dir,
+            slot="session_start",
+            brief_text=str(task_context or "")[:1000],
+            max_chars=max_chars,
+            budget_ms=min(float(budget_ms), 180.0),
+            use_cache=True,
+            include_scars=True,
+        )
+    except Exception as exc:  # noqa: BLE001
+        _record_degraded_organ("hipporag_scars", exc, context="session_start_preflight", ops_dir=ops_dir)
+        return ""
+
+    if not isinstance(res, dict):
+        return ""
+    sections = res.get("sections")
+    scars_text = str(sections.get("scars") or "").strip() if isinstance(sections, dict) else ""
+    if not scars_text:
+        return ""
+    # Strip markdown heading if present and wrap under compact [HIPPORAG-2 SCARS] tag
+    lines = [ln.strip() for ln in scars_text.splitlines() if ln.strip() and not ln.strip().startswith("###")]
+    if not lines:
+        return ""
+    block = "[HIPPORAG-2 SCARS]\n" + "\n".join(lines)
+    if len(block) > max_chars:
+        block = block[: max(0, max_chars - 3)].rstrip() + "..."
+    return block
+
+
+def build_pareto_radar_hint(ws_root: Path | None, *, budget_ms: float = 50.0) -> str:
+    """Return compact 1-line `[PARETO-RADAR]` summary when telemetry receipts exist (<50ms, zero subprocess)."""
+    if ws_root is None or budget_ms <= 0.0:
+        return ""
+    ops_dir = Path(ws_root) / ".ops"
+    if not ops_dir.is_dir():
+        return ""
+    has_receipts = any((ops_dir / name).is_file() for name in _PARETO_RECEIPT_FILES) or (
+        ops_dir / "specialization" / "role_outcomes.jsonl"
+    ).is_file()
+    if not has_receipts:
+        return ""
+    try:
+        from fractalpus.vitals.pareto_radar import CANONICAL_GEARS, compute_pareto_radar
+
+        report = compute_pareto_radar(repo_root=ws_root, ops_dir=ops_dir)
+    except Exception as exc:  # noqa: BLE001
+        _record_degraded_organ("pareto_radar", exc, context="session_start_vitals", ops_dir=ops_dir)
+        return ""
+    if not isinstance(report, dict) or report.get("cold_start"):
+        return ""
+
+    parts: list[str] = []
+    per_gear = report.get("per_gear")
+    if isinstance(per_gear, dict):
+        frontier = [
+            g
+            for g in CANONICAL_GEARS
+            if isinstance(per_gear.get(g), dict) and per_gear[g].get("pareto_frontier")
+        ]
+        if frontier:
+            parts.append(f"frontier={','.join(frontier)}")
+    routing = report.get("routing_summary")
+    if isinstance(routing, dict):
+        dec = int(routing.get("total_decisions") or 0)
+        if dec > 0:
+            parts.append(f"routing={dec}")
+    jev = report.get("jev_telemetry")
+    if isinstance(jev, dict):
+        calls = int(jev.get("call_count") or 0)
+        if calls > 0:
+            j_cost = float(jev.get("total_cost_usd") or 0.0)
+            parts.append(f"jev={calls}(${j_cost:.4f})")
+    budget = report.get("budget_summary")
+    if isinstance(budget, dict):
+        spent = float(budget.get("total_spent_usd") or 0.0)
+        if spent > 0.0 or int(budget.get("committed_reservations") or 0) > 0:
+            parts.append(f"spent=${spent:.4f}")
+    if not parts:
+        return ""
+    line = "[PARETO-RADAR] " + " | ".join(parts)
+    return line[:220]
+
+
+def build_autopilot_readiness_hint(ws_root: Path | None) -> str:
+    """Read `.ops/autopilot_daemon.json` if present (<2ms, pure stdlib, fail-open)."""
+    if ws_root is None:
+        return ""
+    ops_dir = Path(ws_root) / ".ops"
+    daemon_path = ops_dir / "autopilot_daemon.json"
+    if not daemon_path.is_file():
+        return ""
+    try:
+        raw = json.loads(daemon_path.read_text(encoding="utf-8-sig"))
+    except Exception as exc:  # noqa: BLE001
+        _record_degraded_organ("autopilot_daemon", exc, context="read_status", ops_dir=ops_dir)
+        return ""
+    if not isinstance(raw, dict):
+        return ""
+    status = str(raw.get("status") or raw.get("state") or "ready").strip()
+    tokens = [f"status={status}"]
+    pid = raw.get("pid")
+    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+        tokens.append(f"pid={pid}")
+    mode = str(raw.get("mode") or raw.get("gear") or "").strip()
+    if mode:
+        tokens.append(f"mode={mode}")
+    wave = str(raw.get("wave_id") or raw.get("wave") or "").strip()
+    if wave:
+        tokens.append(f"wave={wave}")
+    line = "[AUTOPILOT] " + " ".join(tokens)
+    return line[:140]
 
 
 def _parse_semver(raw: Any) -> tuple[int, int, int, tuple[str, ...]] | None:
@@ -1578,7 +1795,8 @@ def build_astra_pass1_banner(ws_root: Path) -> str:
             f"[ASTRA PASS-1 REMINDER] Branch `{branch}` has {len(non_docs)} non-docs file(s) ahead of main "
             "with no astra_pass1 receipt — run 1 Pass-1 audit before PR merge (cap: max_astra_audits_per_pr=1; no Round-2+ loops)."
         )
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        _record_degraded_organ("astra_pass1_banner", exc, context="session_start", ops_dir=Path(ws_root) / ".ops")
         return ""
 
 
@@ -1779,7 +1997,8 @@ def _build_session_injection_with_pending(
         auto_sync_banner = auto_sync_plugin_if_needed(
             plugin_dir=Path(env_plugin_root) if env_plugin_root else None
         )
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        _record_degraded_organ("auto_sync_plugin", exc, context="session_start", ops_dir=ops_dir)
         auto_sync_banner = ""
     if auto_sync_banner:
         header_bits.append(auto_sync_banner)
@@ -1790,8 +2009,8 @@ def _build_session_injection_with_pending(
             vitals_banner = org_vitals.format_vitals_banner(vitals_report)
             if vitals_banner:
                 header_bits.append(vitals_banner)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            _record_degraded_organ("org_vitals", exc, context="run_vitals", ops_dir=ops_dir)
     astra_banner = build_astra_pass1_banner(ws_root)
     if astra_banner:
         header_bits.append(astra_banner)
@@ -1930,6 +2149,14 @@ def _build_session_injection_with_pending(
     portal_reflex_hint = build_portal_skill_reflex_hint(ws_root)
     if portal_reflex_hint:
         header_bits.append(portal_reflex_hint)
+    pareto_hint = build_pareto_radar_hint(ws_root)
+    autopilot_hint = build_autopilot_readiness_hint(ws_root)
+    if pareto_hint and autopilot_hint:
+        header_bits.append(f"{pareto_hint} | {autopilot_hint}")
+    elif pareto_hint:
+        header_bits.append(pareto_hint)
+    elif autopilot_hint:
+        header_bits.append(autopilot_hint)
 
     current_path, board_status = pcp_engine.resolve_validated_board_path(ws_root)
     if board_status == "board_path_escapes_workspace":
@@ -1947,6 +2174,10 @@ def _build_session_injection_with_pending(
             body = _truncate_current_md(body, max_chars, current_path.name)
             if staleness_banner:
                 body = f"{staleness_banner}\n\n{body}"
+
+    hipporag_hint = build_hipporag_preflight_hint(ws_root, task_context=body)
+    if hipporag_hint:
+        header_bits.append(hipporag_hint)
 
     if not body and not (ws_root / ".ops" / "bus_inbox").is_dir() and not (ws_root / ".ops" / "bus_watches.json").is_file():
         return {}, pending_inbox_writes
@@ -2037,8 +2268,8 @@ def _build_session_injection_with_pending(
             restore_fn = getattr(obs_mod, "restore_persisted_watches", None)
             if callable(restore_fn):
                 restore_fn(watches_path=watches_path, repo_root=ws_root)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            _record_degraded_organ("org_bus_supervisor", exc, context="restore_watches", ops_dir=ops_dir)
         try:
             now_ts = time.time()
             raw_watches = _hook_envelope.read_json_file(watches_path, None)
@@ -2046,8 +2277,8 @@ def _build_session_injection_with_pending(
             if did_prune:
                 try:
                     _hook_envelope.atomic_write_json(watches_path, pruned_watches)
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    _record_degraded_organ("bus_watches", exc, context="prune_write", ops_dir=ops_dir)
                 raw_watches = pruned_watches
             watch_list = _extract_watch_entries(raw_watches)
             rearm_lines: list[str] = []
@@ -2064,8 +2295,8 @@ def _build_session_injection_with_pending(
                     rearm_lines.append("- fractalpus bus watch")
             if rearm_lines:
                 header_bits.append("[ACTIVE BUS WATCHES]\n" + "\n".join(rearm_lines))
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            _record_degraded_organ("bus_watches", exc, context="read_watches", ops_dir=ops_dir)
 
     # F-1 / F-9: Compact 1-line capability/config-skew & SmartScript hint (degrades cleanly)
     try:
@@ -2073,8 +2304,8 @@ def _build_session_injection_with_pending(
             hint = str(org_vitals.format_compact_hint(ws_root) or "").strip()
             if hint:
                 header_bits.append(hint)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        _record_degraded_organ("org_vitals", exc, context="format_compact_hint", ops_dir=ops_dir)
 
     # Action-time capability & SmartScript index (fail-soft if unavailable)
     try:
@@ -2114,8 +2345,8 @@ def _build_session_injection_with_pending(
                             _hint_parts.append(f"Capabilities: {', '.join(_enabled_caps[:6])}")
                 if _hint_parts:
                     header_bits.append("[CAPABILITY INDEX] " + " | ".join(_hint_parts))
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        _record_degraded_organ("capability_discovery", exc, context="session_start", ops_dir=ops_dir)
 
     # F-5 / F-17: Bootstrap-to-Official-L0 auto-spawn & archive directive for interactive chats
     try:
@@ -2132,8 +2363,8 @@ def _build_session_injection_with_pending(
                 '(2) spawn a real bus-created pinned [L0] via `fractalpus bus launch-one --level L0 ...` carrying the full mission, and '
                 '(3) retire/archive this bootstrap chat after `[HANDOFF_ACK]`.'
             )
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        _record_degraded_organ("pcp_shift_card", exc, context="bootstrap_check", ops_dir=ops_dir)
 
     msg = ("\n".join(header_bits) + "\n\n" + body) if body else "\n".join(header_bits)
     response = _hook_envelope.format_hook_response(harness=harness, event_type=event_type, system_message=msg)
@@ -2243,7 +2474,11 @@ def _run_self_test() -> int:
             msg_gh = r_gh["injectSteps"][0]["systemMessage"]["systemMessage"]
             assert "GitHub Board Mandate (repo=owner/repo)" in msg_gh, r_gh
             assert "Epics & Sub-Issues" in msg_gh and "fractalpus board" in msg_gh, r_gh
-            assert "Model Routing Mandate: L0=gemini-4-neon-high | default L1=gemini-helium-high | default L2=gemini-helium-medium | default subagent/worker=gemini-helium-low" in msg_gh, r_gh
+            _cfg_gh = config_loader.load_config(root)
+            _exp_l0 = config_loader.resolve_model("l0", cfg=_cfg_gh)
+            _exp_l1 = config_loader.resolve_model("l1", cfg=_cfg_gh)
+            _exp_l2 = config_loader.resolve_model("l2", cfg=_cfg_gh)
+            assert f"Model Routing Mandate: L0={_exp_l0} | default L1={_exp_l1} | default L2={_exp_l2} |" in msg_gh, r_gh
             assert "Fractal Topology Mandate" in msg_gh, r_gh
             assert "fractalpus bus launch-one" in msg_gh, r_gh
             assert "org_bus.py" not in msg_gh and "gh_board.py" not in msg_gh, r_gh
@@ -2253,7 +2488,7 @@ def _run_self_test() -> int:
 
             # 7. Uninitialized repo -> silent {}
             plain = Path(td) / "plain_repo"
-            plain.mkdir()
+            (plain / ".git").mkdir(parents=True)
             assert build_session_injection({"cwd": str(plain)}) == {}
 
             # 8. Offline SemVer 2.0.0 update banner (.ops/fractalpus.lock.json)

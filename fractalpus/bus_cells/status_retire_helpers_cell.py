@@ -1,12 +1,25 @@
 """Status tree, watchdog, and conversation retirement helpers for org_bus."""
 from __future__ import annotations
 
-from ._shared import *  # noqa: F401,F403
 from ._shared import (
+    Any,
     _atomic_write_json,
     _is_shift_ended_title,
     _safe_dict,
     _safe_list,
+    config_loader,
+    datetime,
+    get_org_bus,
+    json,
+    normalize_bus_level,
+    org_bus_supervisor,
+    os,
+    pathlib,
+    pcp_engine,
+    re,
+    sys,
+    time,
+    timezone,
 )
 from graveyard_graph import _parse_iso_utc
 from org_bus_supervisor import _is_finite_num
@@ -364,22 +377,165 @@ def retire_conversation_tree(
     manifest_path: str = "",
     manifest: dict[str, Any] | None = None,
     now_utc: str = "",
+    cascade_active: bool = False,
+    exclude_cids: list[str] | set[str] | None = None,
 ) -> dict[str, Any]:
     ob = get_org_bus()
-    return org_bus_supervisor.retire_conversation_tree(
-        root_cid,
-        archive=archive,
-        recursive=recursive,
-        prefix=prefix,
-        shifts_dir=shifts_dir,
-        repo_root=repo_root,
-        manifest_path=manifest_path,
-        manifest=manifest,
-        now_utc=now_utc,
-        call_cs_fn=ob.call_cs,
-        resolve_shifts_dir_fn=ob._resolve_shifts_dir_for_manifest,
-        atomic_write_json_fn=ob._atomic_write_json,
-    )
+    clean_root = str(root_cid or "").strip()
+    excluded_set: set[str] = {
+        str(c).strip() for c in (exclude_cids or ()) if str(c).strip()
+    }
+    skipped_active_children: list[str] = []
+    skipped_rebound_children: list[str] = []
+    skipped_excluded_children: list[str] = []
+
+    if recursive and not cascade_active and clean_root:
+        # Discover child cards linked to root_cid and protect excluded, rebound,
+        # and live RUNNING (incomplete) children from accidental cascade retirement.
+        all_cards: dict[str, list[dict[str, Any]]] = {}
+        try:
+            loaded_manifest: dict[str, Any] = dict(manifest) if isinstance(manifest, dict) else {}
+            if not loaded_manifest and str(manifest_path or "").strip():
+                mp = pathlib.Path(str(manifest_path)).resolve()
+                if mp.is_file():
+                    loaded_manifest = json.loads(mp.read_text(encoding="utf-8-sig"))
+                    if not isinstance(loaded_manifest, dict):
+                        loaded_manifest = {}
+            sdirs = org_bus_supervisor._resolve_all_shifts_dirs_for_manifest(
+                loaded_manifest,
+                shifts_dir=shifts_dir,
+                repo_root=repo_root,
+                resolve_shifts_dir_fn=ob._resolve_shifts_dir_for_manifest,
+            )
+            seen_files: set[str] = set()
+            for sdir in sdirs:
+                if sdir is None or not sdir.is_dir():
+                    continue
+                try:
+                    cpaths = sorted(sdir.glob("*.json")) + sorted(sdir.glob("*/pcp_card.json"))
+                except OSError:
+                    cpaths = []
+                for cp in cpaths:
+                    if not cp.is_file():
+                        continue
+                    key = str(cp.resolve()) if cp.exists() else str(cp)
+                    if key in seen_files:
+                        continue
+                    seen_files.add(key)
+                    try:
+                        cdata = json.loads(cp.read_text(encoding="utf-8-sig"))
+                    except Exception:
+                        continue
+                    if not isinstance(cdata, dict):
+                        continue
+                    c_cid = str(cdata.get("conversation_id") or cdata.get("cid") or "").strip()
+                    if c_cid:
+                        all_cards.setdefault(c_cid, []).append(cdata)
+        except Exception:
+            all_cards = {}
+
+        # Also collect raw descendant candidates discovered by supervisor BFS
+        # (including any children referenced in manifest/registries).
+        try:
+            bfs_desc = org_bus_supervisor.discover_descendant_cids(
+                clean_root,
+                shifts_dir=shifts_dir,
+                repo_root=repo_root,
+                manifest_path=manifest_path,
+                manifest=manifest,
+                resolve_shifts_dir_fn=ob._resolve_shifts_dir_for_manifest,
+            )
+        except Exception:
+            bfs_desc = []
+
+        # Combine direct child cards and BFS descendants.
+        candidate_children: list[str] = []
+        seen_cand: set[str] = set()
+        for c_cid, clist in all_cards.items():
+            if c_cid == clean_root or c_cid in seen_cand:
+                continue
+            linked_to_root = any(
+                str(c.get("parent_conversation_id") or c.get("parent_cid") or "").strip() == clean_root
+                or str(c.get("previous_parent_cid") or c.get("rebound_from") or "").strip() == clean_root
+                for c in clist
+            )
+            if linked_to_root:
+                seen_cand.add(c_cid)
+                candidate_children.append(c_cid)
+        for d_cid in bfs_desc:
+            if d_cid and d_cid != clean_root and d_cid not in seen_cand:
+                seen_cand.add(d_cid)
+                candidate_children.append(d_cid)
+
+        subtree_nodes: set[str] = {clean_root, *bfs_desc}
+
+        for child_cid in candidate_children:
+            if child_cid in excluded_set:
+                skipped_excluded_children.append(child_cid)
+                continue
+
+            child_cards = all_cards.get(child_cid, [])
+            # Check if child's shift card now points to a parent outside root_cid's
+            # subtree (rebound/adopted by a newer shift!).
+            current_parents = {
+                str(c.get("parent_conversation_id") or c.get("parent_cid") or "").strip()
+                for c in child_cards
+                if str(c.get("parent_conversation_id") or c.get("parent_cid") or "").strip()
+            }
+            adopted_by = {
+                str(c.get("adopted_by") or "").strip()
+                for c in child_cards
+                if str(c.get("adopted_by") or "").strip()
+            }
+            if any(p not in subtree_nodes for p in current_parents) or any(
+                a not in subtree_nodes for a in adopted_by
+            ):
+                skipped_rebound_children.append(child_cid)
+                excluded_set.add(child_cid)
+                continue
+
+            # Check if child is live RUNNING and has NOT written a valid DONE.json.
+            has_done = any(
+                ob._is_card_completed(c, expected_cid=child_cid)
+                for c in child_cards
+            )
+            if not has_done:
+                live_state = ob.get_conv_state(child_cid)
+                if live_state == "RUNNING":
+                    skipped_active_children.append(child_cid)
+                    excluded_set.add(child_cid)
+                    continue
+
+    sup_kwargs: dict[str, Any] = {
+        "archive": archive,
+        "recursive": recursive,
+        "prefix": prefix,
+        "shifts_dir": shifts_dir,
+        "repo_root": repo_root,
+        "manifest_path": manifest_path,
+        "manifest": manifest,
+        "now_utc": now_utc,
+        "call_cs_fn": ob.call_cs,
+        "resolve_shifts_dir_fn": ob._resolve_shifts_dir_for_manifest,
+        "atomic_write_json_fn": ob._atomic_write_json,
+    }
+    if excluded_set:
+        sup_kwargs["exclude_cids"] = sorted(excluded_set)
+
+    try:
+        res = org_bus_supervisor.retire_conversation_tree(root_cid, **sup_kwargs)
+    except TypeError:
+        sup_kwargs.pop("exclude_cids", None)
+        res = org_bus_supervisor.retire_conversation_tree(root_cid, **sup_kwargs)
+
+    if isinstance(res, dict):
+        if skipped_active_children:
+            res["skipped_active_children"] = sorted(set(skipped_active_children))
+        if skipped_rebound_children:
+            res["skipped_rebound_children"] = sorted(set(skipped_rebound_children))
+        if skipped_excluded_children:
+            res["skipped_excluded_children"] = sorted(set(skipped_excluded_children))
+    return res
 
 
 def _is_card_completed(card: dict[str, Any], *, expected_cid: str = "") -> bool:

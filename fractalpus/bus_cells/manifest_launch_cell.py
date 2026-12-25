@@ -6,6 +6,7 @@ import json
 import os
 import pathlib
 import re
+import sys
 from typing import Any
 
 from ._shared import (
@@ -18,7 +19,43 @@ from ._shared import (
     config_loader,
     get_org_bus,
     pcp_engine,
+    record_degraded_organ,
 )
+
+try:
+    from fractalpus.architect.ast_conflict_cones import analyze_conflict_cones as _analyze_conflict_cones
+except Exception as _exc:
+    record_degraded_organ("ast_conflict_cones", _exc, context="manifest_launch_cell.import", emit_stderr=False)
+    _analyze_conflict_cones = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.economics.auction_scheduler import (
+        ConflictCone as _AuctionConflictCone,
+        ContinuousAuctionScheduler as _ContinuousAuctionScheduler,
+        TaskBid as _AuctionTaskBid,
+        score_to_dict as _auction_score_to_dict,
+    )
+except Exception as _exc:
+    record_degraded_organ("auction_scheduler", _exc, context="manifest_launch_cell.import", emit_stderr=False)
+    _AuctionConflictCone = None  # type: ignore[assignment]
+    _ContinuousAuctionScheduler = None  # type: ignore[assignment]
+    _AuctionTaskBid = None  # type: ignore[assignment]
+    _auction_score_to_dict = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.voi_planner.allocator import (
+        ScoutTarget as _VoIScoutTarget,
+        VoIScoutAllocator as _VoIScoutAllocator,
+        scan_repo_targets as _scan_repo_targets,
+    )
+except Exception as _exc:
+    record_degraded_organ("voi_planner", _exc, context="manifest_launch_cell.import", emit_stderr=False)
+    _VoIScoutTarget = None  # type: ignore[assignment]
+    _VoIScoutAllocator = None  # type: ignore[assignment]
+    _scan_repo_targets = None  # type: ignore[assignment]
+
+_RESEARCH_SCOUT_ROLES = frozenset({"researcher", "scout", "investigator", "architect"})
+_RESEARCH_SCOUT_TAGS = frozenset({"research", "scout", "research-plan", "recon", "investigator"})
 
 
 def _resolve_primary_repo_root(ws_root: pathlib.Path | None) -> pathlib.Path | None:
@@ -75,7 +112,8 @@ def _index_shift_card_to_central_dir(
             central_sdir = (pathlib.Path(raw_ops) / "shifts").resolve()
         else:
             central_sdir = pcp_engine.resolve_shifts_dir(primary_root, org_cfg=primary_cfg).resolve()
-    except Exception:
+    except Exception as exc:
+        record_degraded_organ("central_shift_index", exc, context="_index_shift_card_to_central_dir", emit_stderr=False)
         central_sdir = pcp_engine.resolve_shifts_dir(primary_root).resolve()
 
     central_card = central_sdir / f"{cid}.json"
@@ -245,8 +283,8 @@ def _validate_explicit_parent_cid(
         st = ob.get_conv_state(parent, timeout=5.0)
         if ob._is_live_conv_state(st):
             return True, ""
-    except Exception:
-        pass
+    except Exception as exc:
+        record_degraded_organ("parent_cid_check", exc, context=f"_validate_explicit_parent_cid:{parent}", emit_stderr=False)
     sorted_cids = sorted(live_cids)
     closest = ""
     for cand in sorted_cids:
@@ -286,8 +324,8 @@ def _resolve_default_output_dir(
             if not rt_path.is_absolute():
                 rt_path = (base / rt_path).resolve()
             return (rt_path / "runs" / slot).resolve()
-    except Exception:
-        pass
+    except Exception as exc:
+        record_degraded_organ("config_loader", exc, context="_resolve_default_output_dir", emit_stderr=False)
     if shifts_dir:
         return (pathlib.Path(shifts_dir).resolve() / slot).resolve()
     return (base / ".ops" / "shifts" / slot).resolve()
@@ -388,7 +426,8 @@ def _format_capability_hints_header(
     """Return a compact situational capability-hints header block, or '' on failure/empty."""
     try:
         from fractalpus.capability_discovery import build_action_time_capability_index
-    except Exception:
+    except Exception as exc:
+        record_degraded_organ("capability_discovery", exc, context="import", emit_stderr=False)
         return ""
     root = repo_root or pathlib.Path.cwd()
     try:
@@ -396,7 +435,8 @@ def _format_capability_hints_header(
             idx = build_action_time_capability_index(root, task_context=task_context)
         except TypeError:
             idx = build_action_time_capability_index(root)
-    except Exception:
+    except Exception as exc:
+        record_degraded_organ("capability_discovery", exc, context="_format_capability_hints_header", emit_stderr=False)
         return ""
     if not isinstance(idx, dict):
         return ""
@@ -426,3 +466,340 @@ def _disk_root_dedup_key(path: pathlib.Path) -> str:
         return f"dev:{os.stat(probe).st_dev}"
     except OSError:
         return os.path.normcase(os.fspath(resolved))
+
+
+def _plan_manifest_launch_order_with_auction(
+    prepared_lanes: list[dict[str, Any]],
+    *,
+    repo_root: pathlib.Path | None = None,
+    ops_dir: pathlib.Path | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Order target manifest lanes using AST conflict-cone analysis + ContinuousAuctionScheduler.
+
+    Never drops lanes; only prioritizes launch ordering and attaches ``auction_score``
+    and ``conflict_cone_warnings`` metadata to each lane's ``entry`` and ``dispatch_policy``.
+    """
+    if not prepared_lanes:
+        return [], []
+    if _ContinuousAuctionScheduler is None or _AuctionTaskBid is None or _AuctionConflictCone is None:
+        return list(prepared_lanes), []
+
+    all_warnings: list[dict[str, Any]] = []
+    lane_symbols: dict[str, tuple[str, ...]] = {}
+    lane_warnings: dict[str, list[dict[str, Any]]] = {}
+
+    # Bounded AST conflict-cone analysis (< 150ms): scope to common parent dir when all globs share one.
+    lanes_with_globs = [
+        {"slot": str(lane["entry"].get("slot") or f"lane_{i}"), "owned_globs": list(lane["entry"].get("owned_globs") or [])}
+        for i, lane in enumerate(prepared_lanes)
+        if lane["entry"].get("owned_globs")
+    ]
+    if (
+        len(lanes_with_globs) >= 2
+        and _analyze_conflict_cones is not None
+        and repo_root is not None
+        and pathlib.Path(repo_root).is_dir()
+    ):
+        try:
+            root_path = pathlib.Path(repo_root).resolve()
+            all_globs = [
+                str(g).replace("\\", "/").lstrip("./")
+                for item in lanes_with_globs
+                for g in item["owned_globs"]
+                if str(g).strip()
+            ]
+            # Find deepest common static directory prefix across all lane globs
+            split_dirs = [
+                g.split("/")[:-1] if ("/" in g and not any(c in g.split("/")[0] for c in "*?[")) else []
+                for g in all_globs
+            ]
+            common_parts: list[str] = []
+            if split_dirs and all(split_dirs):
+                for segs in zip(*split_dirs):
+                    if len(set(segs)) == 1 and not any(c in segs[0] for c in "*?["):
+                        common_parts.append(segs[0])
+                    else:
+                        break
+            # Prefer scanning from repo root when small (<=250 files) so package-qualified
+            # imports (`from pkg.mod import sym`) resolve accurately; narrow to common prefix
+            # on large monorepos to stay within <150ms budget.
+            seen_files = 0
+            root_budget_ok = True
+            for _dp, _dn, fns in os.walk(root_path):
+                _dn[:] = [d for d in _dn if d not in (".git", ".ops", "node_modules", "__pycache__", ".venv", "target", "dist", "build")]
+                seen_files += len(fns)
+                if seen_files > 250:
+                    root_budget_ok = False
+                    break
+
+            if root_budget_ok:
+                scan_root = root_path
+                scoped_lanes = lanes_with_globs
+                file_budget_ok = True
+            elif common_parts and root_path.joinpath(*common_parts).is_dir():
+                scan_root = root_path.joinpath(*common_parts)
+                prefix = "/".join(common_parts) + "/"
+                scoped_lanes = [
+                    {
+                        "slot": item["slot"],
+                        "owned_globs": [
+                            g[len(prefix) :] if g.replace("\\", "/").lstrip("./").startswith(prefix) else g
+                            for g in item["owned_globs"]
+                        ],
+                    }
+                    for item in lanes_with_globs
+                ]
+                file_budget_ok = True
+            else:
+                scan_root = root_path
+                scoped_lanes = lanes_with_globs
+                file_budget_ok = False
+
+            if file_budget_ok:
+                report = _analyze_conflict_cones(
+                    scan_root,
+                    scoped_lanes,
+                    exclude_tests=True,
+                    max_depth=2,
+                )
+                for cone in report.get("cones") or ():
+                    if not isinstance(cone, dict):
+                        continue
+                    lname = str(cone.get("lane") or "")
+                    syms = tuple(
+                        f"{s.get('file', '')}:{s.get('symbol', '')}"
+                        for s in (cone.get("exported_symbols") or ())[:32]
+                        if isinstance(s, dict) and s.get("symbol")
+                    )
+                    if lname and syms:
+                        lane_symbols[lname] = syms
+                    edges = cone.get("cross_lane_symbol_edges") or []
+                    risk_score = float(cone.get("risk_score") or 0.0)
+                    if edges or risk_score > 0.0:
+                        warn = {
+                            "lane": lname,
+                            "risk_score": risk_score,
+                            "risk_band": str(cone.get("risk_band") or "low"),
+                            "cross_lane_edges": len(edges),
+                            "recommendation": str(cone.get("recommended_split_or_facade") or ""),
+                        }
+                        lane_warnings.setdefault(lname, []).append(warn)
+                        all_warnings.append(warn)
+                if all_warnings:
+                    print(
+                        f"[conflict-cone] WARNING: {len(all_warnings)} lane(s) have cross-lane symbol conflict cones "
+                        f"(max_risk={report.get('max_risk_score', 0.0)})",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+        except Exception as exc:
+            record_degraded_organ(
+                "ast_conflict_cones",
+                exc,
+                context="_plan_manifest_launch_order_with_auction",
+                ops_dir=ops_dir,
+            )
+
+    try:
+        scheduler = _ContinuousAuctionScheduler(use_jev_refinement=False)
+        lane_by_id: dict[str, dict[str, Any]] = {}
+        ordered_ids: list[str] = []
+        for idx, lane in enumerate(prepared_lanes):
+            entry = lane["entry"]
+            slot = str(entry.get("slot") or f"lane_{idx}")
+            tid = slot if slot not in lane_by_id else f"{slot}__{idx}"
+            lane_by_id[tid] = lane
+            ordered_ids.append(tid)
+            globs = tuple(str(g) for g in (entry.get("owned_globs") or ()) if str(g).strip())
+            syms = lane_symbols.get(slot, ())
+            raw_val = entry.get("expected_value")
+            exp_val = float(raw_val) if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool) else (2.0 if entry.get("sniper") else 1.0)
+            raw_cost = entry.get("estimated_cost_usd")
+            est_cost = float(raw_cost) if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) else 0.05
+            raw_prio = entry.get("priority")
+            prio = float(raw_prio) if isinstance(raw_prio, (int, float)) and not isinstance(raw_prio, bool) else 1.0
+            deps = tuple(str(d) for d in (entry.get("dependencies") or ()) if str(d).strip())
+            bid = _AuctionTaskBid(
+                task_id=tid,
+                expected_value=exp_val,
+                estimated_cost_usd=est_cost,
+                conflict_cone=_AuctionConflictCone(owned_globs=globs, ast_symbols=syms),
+                priority=prio,
+                dependencies=deps,
+            )
+            scheduler.submit_bid(bid)
+
+        ranked_scores = scheduler.rank_bids(include_pending_contention=True)
+        ranked_lanes: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for sc in ranked_scores:
+            lane = lane_by_id.get(sc.task_id)
+            if lane is None or sc.task_id in seen_ids:
+                continue
+            seen_ids.add(sc.task_id)
+            entry = lane["entry"]
+            slot = str(entry.get("slot") or sc.task_id)
+            score_dict = _auction_score_to_dict(sc) if _auction_score_to_dict is not None else {"task_id": sc.task_id}
+            warns = list(lane_warnings.get(slot, ()))
+            entry["auction_score"] = score_dict
+            if warns:
+                entry["conflict_cone_warnings"] = warns
+            dp = entry.get("dispatch_policy")
+            if not isinstance(dp, dict):
+                dp = {}
+                entry["dispatch_policy"] = dp
+            dp["auction_score"] = score_dict
+            if warns:
+                dp["conflict_cone_warnings"] = warns
+            ranked_lanes.append(lane)
+
+        # Guarantee zero dropped lanes even if any ID was skipped
+        for tid in ordered_ids:
+            if tid not in seen_ids:
+                ranked_lanes.append(lane_by_id[tid])
+        return ranked_lanes, all_warnings
+    except Exception as exc:
+        record_degraded_organ(
+            "auction_scheduler",
+            exc,
+            context="_plan_manifest_launch_order_with_auction",
+            ops_dir=ops_dir,
+        )
+        return list(prepared_lanes), all_warnings
+
+
+def _is_research_scout_lane(lane: dict[str, Any]) -> bool:
+    """Detect whether a prepared manifest lane is a research/scout lane for VoI allocation."""
+    entry = lane.get("entry") if isinstance(lane.get("entry"), dict) else {}
+    role = str(lane.get("pcp_role") or entry.get("role") or "").strip().lower()
+    if role in _RESEARCH_SCOUT_ROLES:
+        return True
+    tags = {str(t).strip().lower() for t in (lane.get("tags") or entry.get("tags") or ()) if str(t).strip()}
+    if tags & _RESEARCH_SCOUT_TAGS:
+        return True
+    if entry.get("voi_targets"):
+        return True
+    return False
+
+
+def _apply_voi_scout_allocation(
+    prepared_lanes: list[dict[str, Any]],
+    *,
+    repo_root: pathlib.Path | None = None,
+    ops_dir: pathlib.Path | None = None,
+) -> dict[str, Any] | None:
+    """Rank research/scout lanes via deterministic VoIScoutAllocator and attach voi_allocation receipts.
+
+    Never drops lanes; returns a summary dict when scout lanes are present, else None.
+    """
+    if not prepared_lanes or _VoIScoutAllocator is None or _VoIScoutTarget is None:
+        return None
+    scout_positions = [i for i, lane in enumerate(prepared_lanes) if _is_research_scout_lane(lane)]
+    if not scout_positions:
+        return None
+
+    try:
+        targets: list[Any] = []
+        pos_by_target_id: dict[str, int] = {}
+        lane_by_target_id: dict[str, dict[str, Any]] = {}
+        for pos in scout_positions:
+            lane = prepared_lanes[pos]
+            entry = lane["entry"]
+            slot = str(entry.get("slot") or f"scout_{pos}")
+            tid = slot if slot not in pos_by_target_id else f"{slot}__{pos}"
+            pos_by_target_id[tid] = pos
+            lane_by_target_id[tid] = lane
+
+            raw_voi_targets = entry.get("voi_targets")
+            owned_globs = [str(g) for g in (entry.get("owned_globs") or ()) if str(g).strip()]
+            scanned: list[Any] = []
+            if isinstance(raw_voi_targets, list) and raw_voi_targets:
+                paths_to_scan = [str(p) for p in raw_voi_targets if str(p).strip()]
+                if _scan_repo_targets is not None and repo_root is not None and pathlib.Path(repo_root).is_dir():
+                    scanned = _scan_repo_targets(repo_root, paths=paths_to_scan)
+            elif owned_globs and _scan_repo_targets is not None and repo_root is not None and pathlib.Path(repo_root).is_dir():
+                concrete = [g for g in owned_globs if "*" not in g and "?" not in g]
+                if concrete:
+                    scanned = _scan_repo_targets(repo_root, paths=concrete[:8])
+
+            if scanned:
+                avg_risk = sum(t.posterior_risk_prob for t in scanned) / len(scanned)
+                total_impact = sum(t.impact_weight for t in scanned)
+                total_tokens = sum(t.estimated_tokens for t in scanned)
+                total_secs = sum(t.estimated_seconds for t in scanned)
+                targets.append(
+                    _VoIScoutTarget(
+                        target_id=tid,
+                        path_or_topic=str(entry.get("title") or slot),
+                        prior_risk_prob=avg_risk,
+                        impact_weight=total_impact,
+                        estimated_tokens=max(100, total_tokens),
+                        estimated_seconds=max(0.5, total_secs),
+                        tags=tuple(str(t) for t in (lane.get("tags") or ())),
+                    )
+                )
+            else:
+                targets.append(
+                    _VoIScoutTarget(
+                        target_id=tid,
+                        path_or_topic=str(entry.get("title") or slot),
+                        prior_risk_prob=float(entry.get("prior_risk_prob") or 0.5),
+                        impact_weight=float(entry.get("impact_weight") or 1.0),
+                        estimated_tokens=int(entry.get("estimated_tokens") or 1000),
+                        estimated_seconds=float(entry.get("estimated_seconds") or 5.0),
+                        tags=tuple(str(t) for t in (lane.get("tags") or ())),
+                    )
+                )
+
+        allocator = _VoIScoutAllocator(targets, use_jev=False)
+        decision = allocator.select_next_batch()
+        ranked_vals = list(decision.selected) + list(decision.skipped)
+        val_by_tid = {v.target_id: v for v in ranked_vals}
+        selected_ids = {v.target_id for v in decision.selected}
+
+        # Reorder only the scout positions in-place by VoI-per-cost (never dropping any lane).
+        ordered_scout_lanes = [
+            lane_by_target_id[v.target_id]
+            for v in ranked_vals
+            if v.target_id in lane_by_target_id
+        ]
+        if len(ordered_scout_lanes) == len(scout_positions):
+            for idx_slot, pos in enumerate(scout_positions):
+                prepared_lanes[pos] = ordered_scout_lanes[idx_slot]
+
+        for rank_idx, v in enumerate(ranked_vals, start=1):
+            lane_match = lane_by_target_id.get(v.target_id)
+            if lane_match is None:
+                continue
+            entry = lane_match["entry"]
+            voi_rec = {
+                "rank": rank_idx,
+                "selected": v.target_id in selected_ids,
+                "calibration_mode": decision.calibration_mode,
+                "valuation": v.to_dict(),
+            }
+            entry["voi_allocation"] = voi_rec
+            dp = entry.get("dispatch_policy")
+            if not isinstance(dp, dict):
+                dp = {}
+                entry["dispatch_policy"] = dp
+            dp["voi_allocation"] = voi_rec
+
+        return {
+            "scout_lane_count": len(scout_positions),
+            "should_stop": bool(decision.should_stop),
+            "stop_reason": decision.stop_reason,
+            "calibration_mode": decision.calibration_mode,
+            "selected_targets": [v.target_id for v in decision.selected],
+            "total_expected_voi": round(float(decision.total_expected_voi), 6),
+            "total_cost": round(float(decision.total_cost), 6),
+            "valuations": {tid: val_by_tid[tid].to_dict() for tid in val_by_tid},
+        }
+    except Exception as exc:
+        record_degraded_organ(
+            "voi_scout_allocator",
+            exc,
+            context="_apply_voi_scout_allocation",
+            ops_dir=ops_dir,
+        )
+        return None

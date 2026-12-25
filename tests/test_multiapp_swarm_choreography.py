@@ -2049,3 +2049,40 @@ def test_24_concurrent_heterogeneous_slots_without_static_cap(
     finally:
         sched_64.close()
 
+
+def test_pool_scheduler_paid_spent_usd_reconciliation_compat(tmp_path: Path) -> None:
+    sched = PoolScheduler(tmp_path / "reconcile.db", paid_budget_usd=0.10)
+    try:
+        scope = sched.budget_scope_key
+        sched.execute(
+            "w-est",
+            "https://reconcile.example.test",
+            3,
+            lambda: "ok",
+            estimated_cost_usd=0.01,
+        )
+        assert sched.stats()["paid_spent_usd"] == pytest.approx(0.01)
+        assert sched.budget_ledger.current_spend(scope) == pytest.approx(0.01)
+
+        # Positive reconciliation (mirrors CulModalityRouter actual > estimated).
+        with sched._budget_lock:
+            sched._paid_spent_usd = max(0.0, sched._paid_spent_usd + 0.04)
+        assert sched.stats()["paid_spent_usd"] == pytest.approx(0.05)
+        assert sched.remaining_paid_budget_usd == pytest.approx(0.05)
+        assert sched.budget_ledger.current_spend(scope) == pytest.approx(0.05)
+
+        # Negative reconciliation refund (actual < estimated).
+        with sched._budget_lock:
+            sched._paid_spent_usd = max(0.0, sched._paid_spent_usd - 0.03)
+        assert sched.stats()["paid_spent_usd"] == pytest.approx(0.02)
+        assert sched.remaining_paid_budget_usd == pytest.approx(0.08)
+
+        # Subsequent positive delta first offsets negative adjustment without double-charging ledger.
+        with sched._budget_lock:
+            sched._paid_spent_usd = max(0.0, sched._paid_spent_usd + 0.02)
+        assert sched.stats()["paid_spent_usd"] == pytest.approx(0.04)
+        assert sched.remaining_paid_budget_usd == pytest.approx(0.06)
+        assert sched.budget_ledger.current_spend(scope) == pytest.approx(0.05)
+    finally:
+        sched.close()
+

@@ -314,8 +314,9 @@ class PoolScheduler:
                 self._budget_ledger.set_cap(self._budget_scope_key, 0.0)
 
         init_budget_snap = self._budget_ledger.snapshot(self._budget_scope_key)
+        self._paid_spend_adjustment_usd = 0.0
         self._paid_budget_usd = init_budget_snap.cap_usd
-        self._paid_spent_usd = init_budget_snap.spent_usd
+        self._cached_paid_spent_usd = init_budget_snap.spent_usd
         self._paid_reserved_usd = init_budget_snap.active_reserved_usd
 
         self._surface_capacity: dict[str, int | None] = {
@@ -1274,27 +1275,85 @@ class PoolScheduler:
         """Return the BudgetLedger scope key used for Tier-3 spend."""
         return self._budget_scope_key
 
+    @property
+    def _paid_spent_usd(self) -> float:
+        ledger = getattr(self, "_budget_ledger", None)
+        if ledger is None or (self._closed and self._owns_budget_ledger):
+            return getattr(self, "_cached_paid_spent_usd", 0.0)
+        snap = ledger.snapshot(self._budget_scope_key)
+        effective = max(0.0, snap.spent_usd + self._paid_spend_adjustment_usd)
+        self._cached_paid_spent_usd = effective
+        return effective
+
+    @_paid_spent_usd.setter
+    def _paid_spent_usd(self, value: float) -> None:
+        target = max(0.0, float(value))
+        ledger = getattr(self, "_budget_ledger", None)
+        if ledger is None or (self._closed and self._owns_budget_ledger):
+            self._cached_paid_spent_usd = target
+            return
+        snap = ledger.snapshot(self._budget_scope_key)
+        current = max(0.0, snap.spent_usd + self._paid_spend_adjustment_usd)
+        delta = target - current
+        if delta > 1e-12:
+            rem = delta
+            if self._paid_spend_adjustment_usd < 0.0:
+                offset = min(rem, -self._paid_spend_adjustment_usd)
+                self._paid_spend_adjustment_usd += offset
+                rem -= offset
+            if rem > 1e-12:
+                snap = ledger.snapshot(self._budget_scope_key)
+                if snap.available_usd > 0.0:
+                    charge = min(rem, snap.available_usd)
+                    try:
+                        handle = ledger.reserve(
+                            "reconcile",
+                            self._budget_scope_key,
+                            charge,
+                            lease_ttl_s=5.0,
+                        )
+                        ledger.commit(handle.reservation_id, charge)
+                        rem -= charge
+                    except InsufficientBudgetError:
+                        pass
+                if rem > 1e-12:
+                    self._paid_spend_adjustment_usd += rem
+        elif delta < -1e-12:
+            self._paid_spend_adjustment_usd += delta
+        snap_after = ledger.snapshot(self._budget_scope_key)
+        self._paid_budget_usd = snap_after.cap_usd
+        self._paid_reserved_usd = snap_after.active_reserved_usd
+        self._cached_paid_spent_usd = max(
+            0.0, snap_after.spent_usd + self._paid_spend_adjustment_usd
+        )
+
     def _sync_budget_snapshot_locked(self) -> tuple[float, float, float, float]:
         if self._closed and self._owns_budget_ledger:
             remaining = max(
                 0.0,
-                self._paid_budget_usd - self._paid_spent_usd - self._paid_reserved_usd,
+                self._paid_budget_usd
+                - self._cached_paid_spent_usd
+                - self._paid_reserved_usd,
             )
             return (
                 self._paid_budget_usd,
-                self._paid_spent_usd,
+                self._cached_paid_spent_usd,
                 self._paid_reserved_usd,
                 remaining,
             )
         snap = self._budget_ledger.snapshot(self._budget_scope_key)
+        effective_spent = max(0.0, snap.spent_usd + self._paid_spend_adjustment_usd)
+        effective_available = max(
+            0.0, snap.cap_usd - effective_spent - snap.active_reserved_usd
+        )
         self._paid_budget_usd = snap.cap_usd
-        self._paid_spent_usd = snap.spent_usd
+        self._cached_paid_spent_usd = effective_spent
         self._paid_reserved_usd = snap.active_reserved_usd
         return (
             snap.cap_usd,
-            snap.spent_usd,
+            effective_spent,
             snap.active_reserved_usd,
-            snap.available_usd,
+            effective_available,
         )
 
     @staticmethod
